@@ -128,7 +128,7 @@ private struct SharedCustodyVector: Decodable {
         try host.status(s)
         let packet = try host.wrap(s, purpose: "installed-epoch-key", plaintext: bytes)
         check(packet.count == 61 && packet.first == 1, "32-byte A0 wrapper must have 61 bytes and v1 prefix")
-        let purposes = ["signing-private-key", "encryption-private-key", "device-credential", "installed-epoch-key", "rotation-candidate"]
+        let purposes = ["signature-seed", "transport-private-key", "encryption-private-key", "device-credential", "installed-epoch-key", "rotation-candidate"]
         for purpose in purposes {
             let blob = try host.wrap(s, purpose: purpose, plaintext: bytes)
             check(try host.unwrap(s, purpose: purpose, wrapped: blob) == bytes, "purpose did not round trip")
@@ -159,7 +159,7 @@ private struct SharedCustodyVector: Decodable {
         let retainedKey = store.keys[s.id], retainedReceipt = store.markers[s.id]
         try fresh.install(s) // Exact settled installation retry must reconcile without replacement.
         check(store.keys[s.id] == retainedKey && store.markers[s.id] == retainedReceipt, "retry replaced native identity")
-        rejects(.authentication) { _ = try fresh.unwrap(s, purpose: "signing-private-key", wrapped: packet) }
+        rejects(.authentication) { _ = try fresh.unwrap(s, purpose: "transport-private-key", wrapped: packet) }
         var corrupt = packet; corrupt[15] ^= 1
         rejects(.authentication) { _ = try fresh.unwrap(s, purpose: "installed-epoch-key", wrapped: corrupt) }
         rejects(.invalidRequest) { _ = try fresh.wrap(s, purpose: "installation-probe", plaintext: bytes) }

@@ -1,4 +1,6 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { xchacha20poly1305 } from '@noble/ciphers/chacha.js';
+import { deriveDeviceKeySet } from '../src/internal/crypto/device-keys';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Context, Effect, Layer, Result } from 'effect';
@@ -360,5 +362,109 @@ describe('E2eeWorkflows composition', () => {
       subtle.verify = originalVerify;
     }
     expect(openEncryptionHandleCountForTests()).toBe(beforeAll);
+  });
+  it('node custody stores the 112-byte v2 device body bound to its recomputed deviceId', async () => {
+    const { makeNodeE2eeCustody } = await import('@lody/e2ee-core/adapters/node-custody');
+    const f = envelopeFixture();
+    const dir = mkdtempSync(path.join(tmpdir(), 'e2ee-node-custody-v2-'));
+    dirs.push(dir);
+    const wrapper = {
+      protection: 'os-keystore' as const,
+      wrap: async (plain: string) => new Uint8Array(Buffer.from(plain, 'utf8')),
+      unwrap: async (blob: Uint8Array) => ({
+        result: Buffer.from(blob).toString('utf8'),
+        shouldReEncrypt: false,
+      }),
+    };
+    const genesis = f.context.genesis;
+    const file = path.join(
+      dir,
+      `${Buffer.from(genesis.toBytes()).toString('hex')}.personal.device`
+    );
+    const domain = Buffer.from('lody-e2ee/desktop-custody/v1\0');
+    const kek = () => Buffer.from(readFileSync(path.join(dir, 'kek.safe-storage'), 'utf8'), 'hex');
+    const open = (blob: Buffer) => {
+      const size = blob.readUInt16BE(domain.length);
+      const at = domain.length + 2 + size;
+      const header = blob.subarray(0, at + 24);
+      return {
+        aad: blob.subarray(domain.length + 2, at),
+        body: xchacha20poly1305(kek(), blob.subarray(at, at + 24), header).decrypt(
+          blob.subarray(at + 24)
+        ),
+      };
+    };
+    const reseal = (aad: Uint8Array, body: Uint8Array) => {
+      const nonce = new Uint8Array(24).fill(7);
+      const header = Buffer.concat([
+        domain,
+        Buffer.from([aad.length >> 8, aad.length & 255]),
+        aad,
+        nonce,
+      ]);
+      writeFileSync(
+        file,
+        Buffer.concat([header, xchacha20poly1305(kek(), nonce, header).encrypt(body)])
+      );
+    };
+    const run = <A, E>(
+      work: (custody: Effect.Success<ReturnType<typeof makeNodeE2eeCustody>>) => Effect.Effect<A, E>
+    ) =>
+      Effect.runPromise(
+        Effect.scoped(Effect.flatMap(makeNodeE2eeCustody({ directory: dir, wrapper }), work))
+      );
+
+    const created = await run((custody) => custody.createDevice(genesis, 'personal'));
+    const original = readFileSync(file);
+    const { aad, body } = open(original);
+    expect(body.length).toBe(112);
+    const set = Result.getOrThrow(
+      deriveDeviceKeySet({
+        transportSeed: body.subarray(16, 48),
+        encryptionSeed: body.subarray(48, 80),
+        signatureSeed: body.subarray(80),
+      })
+    );
+    expect(created.deviceId).toEqual(set.deviceId);
+    expect(created.keyBundle.transportPublicKey).toEqual(created.publicKey.toBytes());
+    expect(Buffer.from(aad)).toEqual(
+      Buffer.concat([
+        Buffer.from('lody-e2ee/local-device/v2\0'),
+        genesis.toBytes(),
+        set.deviceId,
+        created.enc.toBytes(),
+        Buffer.from([0]),
+      ])
+    );
+    const reopened = await run((custody) => custody.openDevice(genesis, 'personal'));
+    expect(reopened.deviceId).toEqual(set.deviceId);
+    const seed = await run((custody) =>
+      custody.withTransportSeed(genesis, created.publicKey, async (value) => Buffer.from(value))
+    );
+    expect(seed).toEqual(Buffer.from(body.subarray(16, 48)));
+
+    // A signature seed that does not reproduce the bound deviceId is corrupt, never adopted.
+    const swapped = new Uint8Array(body);
+    swapped[111]! ^= 1;
+    reseal(aad, swapped);
+    expect(
+      await run((custody) => Effect.flip(custody.openDevice(genesis, 'personal')))
+    ).toMatchObject({ code: 'corrupt' });
+    // The former 80-byte v1 layout is current-only history: no import or conversion.
+    const v1Aad = Buffer.concat([
+      Buffer.from('lody-e2ee/local-device/v1\0'),
+      genesis.toBytes(),
+      created.publicKey.toBytes(),
+      created.enc.toBytes(),
+      Buffer.from([0]),
+    ]);
+    reseal(v1Aad, body.subarray(0, 80));
+    expect(
+      await run((custody) => Effect.flip(custody.openDevice(genesis, 'personal')))
+    ).toMatchObject({ code: 'corrupt' });
+    writeFileSync(file, original);
+    expect((await run((custody) => custody.openDevice(genesis, 'personal'))).deviceId).toEqual(
+      set.deviceId
+    );
   });
 });

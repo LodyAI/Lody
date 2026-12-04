@@ -24,7 +24,8 @@ export interface ClientCustodyBinding extends ClientCustodyScope {
 
 /** Closed local-wrapping purposes; installed and unpublished keys remain distinct capabilities. */
 export const CLIENT_KEY_PURPOSES = Object.freeze([
-  'signing-private-key',
+  'signature-seed',
+  'transport-private-key',
   'encryption-private-key',
   'device-credential',
   'installed-epoch-key',
@@ -33,6 +34,18 @@ export const CLIENT_KEY_PURPOSES = Object.freeze([
 
 /** One of the fixed local-wrapping purpose strings shared by all platform adapters. */
 export type ClientKeyPurpose = (typeof CLIENT_KEY_PURPOSES)[number];
+
+/**
+ * Identity originals an installation must hold exactly once before it is
+ * protected or ready. `signature-seed` is a closed wrapping purpose but not
+ * yet an installation original: identity creation starts persisting it when
+ * ledger admission adopts the post-quantum key set.
+ */
+export const CLIENT_IDENTITY_PURPOSES = Object.freeze([
+  'transport-private-key',
+  'encryption-private-key',
+  'device-credential',
+] as const);
 
 /** Protection availability only; even available grants no ledger or runtime authority. */
 export type ClientCustodyStatus =
@@ -136,7 +149,7 @@ export class ClientCustodyWriter extends Context.Service<
 
 /** A local authenticated wrapper, never unprotected key material or a wire-format envelope. */
 export interface ClientWrappedKey {
-  readonly purpose: Exclude<ClientKeyPurpose, 'installed-epoch-key' | 'rotation-candidate'>;
+  readonly purpose: (typeof CLIENT_IDENTITY_PURPOSES)[number];
   readonly blob: Uint8Array;
 }
 
@@ -261,7 +274,7 @@ export class ClientInstallationStore extends Context.Service<
     };
     const complete = (row: ClientInstallation) =>
       row.wrapped.length === 3 &&
-      CLIENT_KEY_PURPOSES.slice(0, 3).every(
+      CLIENT_IDENTITY_PURPOSES.every(
         (purpose) => row.wrapped.filter((item) => item.purpose === purpose).length === 1
       );
     return Result.try({

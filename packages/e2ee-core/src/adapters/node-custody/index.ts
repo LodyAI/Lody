@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { xchacha20poly1305 } from '@noble/ciphers/chacha.js';
 import { Data, Effect, Layer, Result } from 'effect';
 import { Bytes, ContentError } from '../../protocol/index';
+import { deriveDeviceKeySet, type DeviceKeyBundle } from '../../internal/crypto/device-keys';
 import {
   deriveXWingPublicKey,
   openXWingHpkeBase,
@@ -62,7 +63,9 @@ const fail = (code: NodeE2eeCustodyError['code']) => new NodeE2eeCustodyError({ 
 const domain = Buffer.from('lody-e2ee/desktop-custody/v1\0');
 const installedPurpose = Buffer.from('lody-e2ee/local-epoch-key/v1\0');
 const candidatePurpose = Buffer.from('lody-e2ee/local-epoch-candidate/v1\0');
-const devicePurpose = Buffer.from('lody-e2ee/local-device/v1\0');
+const devicePurpose = Buffer.from('lody-e2ee/local-device/v2\0');
+/** Transport Ed25519 PKCS#8 (48) || X-Wing seed (32) || signature seed (32); formats-v1 §10.2. */
+const DEVICE_BODY_BYTES = 112;
 const credentialPurpose = Buffer.from('lody-e2ee/local-device-credential/v1\0');
 const equal = (a: Uint8Array, b: Uint8Array) => a.length === b.length && timingSafeEqual(a, b);
 const bytes = (value: Uint8Array, limit: number) => {
@@ -308,6 +311,10 @@ async function rewrapKek(
 /** Prepared local identity, retained under a genesis before publication. */
 export interface PreparedNodeE2eeDevice extends DeviceSigner {
   readonly enc: Bytes.EncryptionPublicKey;
+  /** Post-quantum key bundle derived from the retained seeds (formats-v1 §3.1); not yet used by the ledger. */
+  readonly keyBundle: DeviceKeyBundle;
+  /** SHA-256 fingerprint of `keyBundle` (formats-v1 §3.2), bound into the local-device AAD. */
+  readonly deviceId: Uint8Array;
 }
 /** Open device signer and nonextractable encryption handles; borrowed from the custody owner. */
 export interface NodeE2eeDevice extends PreparedNodeE2eeDevice {
@@ -340,16 +347,19 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
     readonly kind: 'personal' | 'machine';
     readonly publicKey: Uint8Array;
     readonly encryptionPublicKey: Uint8Array;
+    readonly deviceId: Uint8Array;
     signing?: CryptoKey;
     signingBytes?: Uint8Array;
     encryptionBytes?: Uint8Array;
+    signatureSeed?: Uint8Array;
     bound?: string;
   };
   const preparedDevices = new Map<PreparedNodeE2eeDevice, Prepared>();
   const clearPrepared = (value: Prepared) => {
     value.signingBytes?.fill(0);
     value.encryptionBytes?.fill(0);
-    value.signingBytes = value.encryptionBytes = undefined;
+    value.signatureSeed?.fill(0);
+    value.signingBytes = value.encryptionBytes = value.signatureSeed = undefined;
     value.signing = undefined;
   };
   let closed = false;
@@ -507,7 +517,7 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
     });
   const deviceContext = (
     genesis: Bytes.GenesisHash,
-    key: Uint8Array,
+    deviceId: Uint8Array,
     enc: Uint8Array,
     kind: 'personal' | 'machine'
   ) =>
@@ -515,31 +525,73 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
       Buffer.concat([
         devicePurpose,
         genesis.toBytes(),
-        key,
+        deviceId,
         enc,
         Buffer.from([kind === 'personal' ? 0 : 1]),
       ])
     );
   const ownGenesis = (value: Bytes.GenesisHash) =>
     Result.getOrThrow(Bytes.genesisHash(value.toBytes()));
+  /** Recomputes the key set from the three seeds; never trusts the stored deviceId alone. */
+  const keySetOf = (
+    transportPkcs8: Uint8Array,
+    encryptionSeed: Uint8Array,
+    signatureSeed: Uint8Array
+  ) => {
+    if (!equal(transportPkcs8.subarray(0, 16), ed25519Pkcs8Prefix)) throw fail('corrupt');
+    const set = deriveDeviceKeySet({
+      signatureSeed,
+      encryptionSeed,
+      transportSeed: transportPkcs8.subarray(16),
+    });
+    if (Result.isFailure(set))
+      throw set.failure._tag === 'NativeSignatureError'
+        ? fail('wasm-unavailable')
+        : fail('corrupt');
+    return set.success;
+  };
+  /** Authenticated local-device AAD v2 and 112-byte body whose seeds reproduce its deviceId. */
+  const checkDevice = (
+    genesis: Bytes.GenesisHash,
+    kind: 'personal' | 'machine',
+    opened: { readonly aad: Uint8Array; readonly body: Uint8Array }
+  ) => {
+    const at = devicePurpose.length + 32;
+    const deviceId = opened.aad.slice(at, at + 32);
+    const enc = opened.aad.slice(at + 32, at + 32 + Bytes.ENCRYPTION_PUBLIC_KEY_BYTES);
+    if (
+      !equal(opened.aad, deviceContext(genesis, deviceId, enc, kind)) ||
+      opened.body.length !== DEVICE_BODY_BYTES
+    )
+      throw fail('corrupt');
+    const set = keySetOf(
+      opened.body.subarray(0, 48),
+      opened.body.subarray(48, 80),
+      opened.body.subarray(80)
+    );
+    if (!equal(set.deviceId, deviceId) || !equal(set.bundle.encryptionPublicKey, enc))
+      throw fail('corrupt');
+    return { deviceId, enc, keySet: set };
+  };
   const decodeDevice = async (
     genesis: Bytes.GenesisHash,
     kind: 'personal' | 'machine',
     blob: Uint8Array,
     options?: {
       readonly retain?: boolean;
-      readonly expected?: { readonly publicKey: Uint8Array; readonly enc: Uint8Array };
+      readonly expected?: {
+        readonly publicKey: Uint8Array;
+        readonly enc: Uint8Array;
+        readonly deviceId: Uint8Array;
+      };
     }
   ): Promise<NodeE2eeDevice> => {
     const opened = unseal(blob);
     try {
-      const at = devicePurpose.length + 32;
-      const key = opened.aad.slice(at, at + 32);
-      const enc = opened.aad.slice(at + 32, at + 32 + Bytes.ENCRYPTION_PUBLIC_KEY_BYTES);
-      if (!equal(opened.aad, deviceContext(genesis, key, enc, kind)) || opened.body.length !== 80)
-        throw fail('corrupt');
+      const { deviceId, enc, keySet } = checkDevice(genesis, kind, opened);
+      const key = keySet.bundle.transportPublicKey;
       const ed = opened.body.slice(0, 48),
-        x = opened.body.slice(48);
+        x = opened.body.slice(48, 80);
       let signing: CryptoKey;
       let managed: ReturnType<typeof createEncryptionHandle> | undefined;
       try {
@@ -580,6 +632,7 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
         if (
           options?.expected &&
           (!equal(key, options.expected.publicKey) ||
+            !equal(deviceId, options.expected.deviceId) ||
             !equal(managed.success.enc.toBytes(), options.expected.enc))
         )
           throw fail('corrupt');
@@ -595,6 +648,8 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
       return Object.freeze({
         publicKey: Result.getOrThrow(Bytes.signingPublicKey(key)),
         enc: managed.success.enc,
+        keyBundle: keySet.bundle,
+        deviceId,
         sign: (message: Uint8Array) =>
           Effect.suspend(() => {
             const copied = bytes(message, 16 * 1024 * 1024);
@@ -623,19 +678,24 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
   async function prepareDevice(kind: 'personal' | 'machine'): Promise<PreparedNodeE2eeDevice> {
     if (!validKind(kind)) throw fail('invalid-input');
     const signing = (await generate('Ed25519', true, ['sign', 'verify'])) as CryptoKeyPair;
-    let ed: Uint8Array | undefined, x: Uint8Array | undefined;
+    let ed: Uint8Array | undefined, x: Uint8Array | undefined, seed: Uint8Array | undefined;
     let transferred = false;
     try {
       ed = new Uint8Array(await exportKey('pkcs8', signing.privateKey));
       x = random(new Uint8Array(32));
+      seed = random(new Uint8Array(32));
       if (ed.length !== 48 || x.length !== 32) throw fail('corrupt');
       const publicKey = new Uint8Array(await exportKey('raw', signing.publicKey));
       const encryptionPublicKey = deriveXWingPublicKey(x);
       if (encryptionPublicKey === undefined) throw fail('wasm-unavailable');
       if (!encryptionPublicKey) throw fail('corrupt');
+      const keySet = keySetOf(ed, x, seed);
+      if (!equal(keySet.bundle.transportPublicKey, publicKey)) throw fail('corrupt');
       const prepared: PreparedNodeE2eeDevice = Object.freeze({
         publicKey: Result.getOrThrow(Bytes.signingPublicKey(publicKey)),
         enc: Result.getOrThrow(Bytes.encryptionPublicKey(encryptionPublicKey)),
+        keyBundle: keySet.bundle,
+        deviceId: new Uint8Array(keySet.deviceId),
         sign: (message: Uint8Array) =>
           Effect.suspend(() =>
             native(() =>
@@ -658,9 +718,11 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
         kind,
         publicKey,
         encryptionPublicKey,
+        deviceId: keySet.deviceId,
         signing: signing.privateKey,
         signingBytes: ed,
         encryptionBytes: x,
+        signatureSeed: seed,
       });
       transferred = true;
       return prepared;
@@ -668,6 +730,7 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
       if (!transferred) {
         ed?.fill(0);
         x?.fill(0);
+        seed?.fill(0);
       }
     }
   }
@@ -678,14 +741,16 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
     if (value.bound && value.bound !== id) throw fail('invalid-input');
     const file = pathFor(genesis, value.kind);
     if (!value.bound) {
-      if (!value.signingBytes || !value.encryptionBytes) throw fail('closed');
-      const body = new Uint8Array(value.signingBytes.length + value.encryptionBytes.length);
+      if (!value.signingBytes || !value.encryptionBytes || !value.signatureSeed)
+        throw fail('closed');
+      const body = new Uint8Array(DEVICE_BODY_BYTES);
       body.set(value.signingBytes);
-      body.set(value.encryptionBytes, value.signingBytes.length);
+      body.set(value.encryptionBytes, 48);
+      body.set(value.signatureSeed, 80);
       try {
         await publish(
           file,
-          seal(body, deviceContext(genesis, value.publicKey, value.encryptionPublicKey, value.kind))
+          seal(body, deviceContext(genesis, value.deviceId, value.encryptionPublicKey, value.kind))
         );
       } finally {
         body.fill(0);
@@ -695,7 +760,11 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
       value.bound = id;
     }
     return await decodeDevice(genesis, value.kind, await readOwned(file, 32768), {
-      expected: { publicKey: value.publicKey, enc: value.encryptionPublicKey },
+      expected: {
+        publicKey: value.publicKey,
+        enc: value.encryptionPublicKey,
+        deviceId: value.deviceId,
+      },
     });
   }
   const credentialContext = (genesis: Bytes.GenesisHash, key: Bytes.SigningPublicKey) =>
@@ -825,16 +894,9 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
           const opened = unseal(await readOwned(pathFor(genesis, kind), 32768));
           const seed = new Uint8Array(32);
           try {
-            const at = devicePurpose.length + 32;
-            const retainedKey = opened.aad.slice(at, at + 32);
-            const enc = opened.aad.slice(at + 32, at + 32 + Bytes.ENCRYPTION_PUBLIC_KEY_BYTES);
-            if (
-              !equal(opened.aad, deviceContext(genesis, retainedKey, enc, kind)) ||
-              opened.body.length !== 80 ||
-              !equal(opened.body.subarray(0, 16), ed25519Pkcs8Prefix)
-            )
-              throw fail('corrupt');
-            if (!equal(retainedKey, key.toBytes())) throw fail('invalid-input');
+            const { keySet } = checkDevice(genesis, kind, opened);
+            if (!equal(keySet.bundle.transportPublicKey, key.toBytes()))
+              throw fail('invalid-input');
             seed.set(opened.body.subarray(16, 48));
             return await open(seed);
           } finally {

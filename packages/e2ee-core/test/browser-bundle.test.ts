@@ -61,7 +61,6 @@ it.each(['chromium', 'webkit'] as const)(
         };
       };
 
-      // 1. Native curves unavailable, WebAssembly available: X-Wing HPKE succeeds via WASM.
       const wasmPage = await browser.newPage();
       await wasmPage.addInitScript(disableNativeCurves);
       await wasmPage.goto(pathToFileURL(file).href);
@@ -83,8 +82,6 @@ it.each(['chromium', 'webkit'] as const)(
       });
       await wasmPage.close();
 
-      // 2. Native curves AND WebAssembly unavailable (e.g. iOS Lockdown Mode): fail closed,
-      //    while public-data Ed25519 verification still succeeds in pure JS.
       const noWasmPage = await browser.newPage();
       await noWasmPage.addInitScript(disableNativeCurves);
       await noWasmPage.addInitScript(() => {

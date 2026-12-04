@@ -17,9 +17,10 @@ import { fromHex } from './bytes';
 
 const copyRecoveryPackage = (value: RecoveryPrivatePackage): RecoveryPrivatePackage => ({
   ...value,
-  signingPublic: new Uint8Array(value.signingPublic),
+  signatureSeed: new Uint8Array(value.signatureSeed),
+  transportPublic: new Uint8Array(value.transportPublic),
   encryptionPublic: new Uint8Array(value.encryptionPublic),
-  signingPrivate: new Uint8Array(value.signingPrivate),
+  transportPrivate: new Uint8Array(value.transportPrivate),
   encryptionPrivate: new Uint8Array(value.encryptionPrivate),
   credentialSecret: new Uint8Array(value.credentialSecret),
   trust: { ...value.trust, genesisRecord: new Uint8Array(value.trust.genesisRecord) },
@@ -116,7 +117,7 @@ export const prepareVaultRestore = Effect.fnUntraced(function* (input: VaultRest
           anchor: {
             genesis: Result.getOrThrow(Bytes.genesisHash(fromHex(bundle.genesis))),
             membershipId: Result.getOrThrow(Bytes.membershipId(fromHex(bundle.membershipId))),
-            recovery: Result.getOrThrow(Bytes.signingPublicKey(bundle.signingPublic)),
+            recovery: Result.getOrThrow(Bytes.signingPublicKey(bundle.transportPublic)),
             genesisRecord: new Uint8Array(bundle.trust.genesisRecord),
           },
           trust: { ...bundle.trust, genesisRecord: new Uint8Array(bundle.trust.genesisRecord) },

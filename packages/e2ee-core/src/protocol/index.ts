@@ -42,6 +42,16 @@ export {
   sealXWingSealedBox,
   openXWingSealedBox,
 } from '../internal/crypto/xwing-sealed-box';
+/** Whether the post-quantum signature-key module runs in this isolate (false: key derivation and signing fail closed); for host diagnostics. */
+export { pqSignatureWasmActive } from '../internal/crypto/pq-signature-wasm';
+export {
+  deriveDeviceKeySet,
+  deviceIdOf,
+  deviceKeyBundle,
+  DEVICE_KEY_BUNDLE_BYTES,
+  type DeviceKeyBundle,
+  type DeviceKeySet,
+} from '../internal/crypto/device-keys';
 export {
   signVerified,
   nativeDeviceSigner,

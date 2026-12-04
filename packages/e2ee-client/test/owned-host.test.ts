@@ -22,7 +22,7 @@ import {
   verifyLedger,
 } from '@lody/e2ee-core/protocol';
 import {
-  CLIENT_KEY_PURPOSES,
+  CLIENT_IDENTITY_PURPOSES,
   ClientApprovalEvidenceStore,
   ClientCustodyWriter,
   ClientIdentityOriginals,
@@ -312,7 +312,7 @@ describe('makePersonalWorkspaceRuntime contentStreamsToken', () => {
               blob.set(iv, 1);
               blob.set(ct, 13);
               if (
-                CLIENT_KEY_PURPOSES.slice(0, 3).includes(purpose as ClientWrappedKey['purpose']) &&
+                (CLIENT_IDENTITY_PURPOSES as readonly string[]).includes(purpose) &&
                 !identityOriginals.has(purpose as ClientWrappedKey['purpose'])
               ) {
                 identityOriginals.set(purpose as ClientWrappedKey['purpose'], new Uint8Array(blob));

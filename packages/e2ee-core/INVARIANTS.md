@@ -27,6 +27,14 @@
   operations; without WebAssembly, X-Wing operations fail closed (`isWebAssemblyCryptoAvailable()`
   reports `false`, `test/xwing-hpke-wasm.test.ts`). Rationale:
   [X-Wing HPKE decision](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.md).
+  Post-quantum signature primitives (used by custody to derive every device key bundle
+  and deviceId: local-device v2, client custody and recovery package v2) derive ML-DSA-65 ξ, both
+  P-384 scalars and the Ed25519 transport key only inside `wasm/pq-signature` (rebuilt only
+  by its `build.mjs`); JavaScript never computes on secret scalars and has no private-key
+  fallback. P-384 private keys enter WebCrypto as non-extractable PKCS#8 that includes the
+  public key. Every P-384 verifier first requires a 97-byte on-curve point with coordinates
+  below p and a 96-byte `r||s` with 1 ≤ r < n, 1 ≤ s ≤ (n−1)/2; signers emit low-S
+  (`test/pq-signature.test.ts`).
 - Byte wrappers own copies. Epoch keys have no public byte export; private keys
   stay with the platform. Every key copy and plaintext buffer is disposed with
   `acquireUseRelease`; native calls are uninterruptible.

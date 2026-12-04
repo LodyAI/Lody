@@ -3,7 +3,11 @@
 `CLAUDE.md` is a symlink to this file. Parent core rules apply.
 
 - This host-only entry is never imported by protocol, host or browser barrels.
-- Keep existing blob domains, AAD, publication and rewrap formats unchanged.
+- Keep existing blob domains, AAD, publication and rewrap formats unchanged. Device
+  originals use the formats-v1 §10.2 layout: a 112-byte body (transport Ed25519 PKCS#8,
+  X-Wing seed, signature seed) under `lody-e2ee/local-device/v2\0` AAD bound to the
+  deviceId; opening recomputes that deviceId from the seeds and fails corrupt otherwise.
+  The former 80-byte v1 layout is not read or converted.
   Electron and CLI qualify their own KEK wrappers; generic custody never guesses OS backends.
 - File protection admits machine identities only. Personal devices require OS protection.
   The CLI owns permanent first-creation selection, file permissions and Windows ACL checks.

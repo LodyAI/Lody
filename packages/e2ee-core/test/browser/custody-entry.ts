@@ -237,7 +237,7 @@ export async function invoke(action: string) {
           case 'wrapOnlyAndHold': {
             const wrapped = [];
             for (const [i, purpose] of (
-              ['signing-private-key', 'encryption-private-key', 'device-credential'] as const
+              ['transport-private-key', 'encryption-private-key', 'device-credential'] as const
             ).entries())
               wrapped.push({ purpose, blob: yield* custody.wrap(purpose, secrets[i]) });
             if (action === 'wrapOnlyAndHold') {
@@ -514,7 +514,7 @@ export async function invoke(action: string) {
               Effect.gen(function* () {
                 const fiber = yield* Effect.forkChild(
                   custody
-                    .wrap('signing-private-key', secrets[0])
+                    .wrap('transport-private-key', secrets[0])
                     .pipe(Effect.onExit(() => Deferred.succeed(decided, undefined)))
                 );
                 yield* Deferred.await(decided);
@@ -575,17 +575,17 @@ export async function invoke(action: string) {
             };
           }
           case 'nestedWrap':
-            return yield* writer.run(custody.wrap('signing-private-key', secrets[0]));
+            return yield* writer.run(custody.wrap('transport-private-key', secrets[0]));
           case 'wrapEpoch':
             return yield* custody.wrap('installed-epoch-key', new Uint8Array(32).fill(0x44));
           case 'wrapSigning':
-            return yield* custody.wrap('signing-private-key', secrets[0]);
+            return yield* custody.wrap('transport-private-key', secrets[0]);
           case 'create':
             return yield* custody.create();
           case 'protect': {
             const wrapped = [];
             for (const [i, purpose] of (
-              ['signing-private-key', 'encryption-private-key', 'device-credential'] as const
+              ['transport-private-key', 'encryption-private-key', 'device-credential'] as const
             ).entries())
               wrapped.push({ purpose, blob: yield* custody.wrap(purpose, secrets[i]) });
             return yield* store.compareAndSet(0, {
