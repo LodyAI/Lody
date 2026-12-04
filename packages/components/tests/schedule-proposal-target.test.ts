@@ -556,8 +556,9 @@ describe('schedule-write-sync', () => {
     const write = vi.fn(() => 'saved');
     const pending = withScheduleWrite(cache, 'schedule', write);
     await cache.get('schedule');
+    const rejection = expect(pending).rejects.toThrow('Try again');
     await vi.advanceTimersByTimeAsync(5_000);
-    await expect(pending).rejects.toThrow('Try again');
+    await rejection;
     expect(write).not.toHaveBeenCalled();
     vi.useRealTimers();
     await cache.disposeAll();

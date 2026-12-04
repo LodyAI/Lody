@@ -189,6 +189,14 @@ export class ScheduleRepository {
         const current = scheduleDocumentFromMirrorState(mirror.getState(), row.scheduleId);
         if (current?.definition.activationId !== expectedActivationId)
           throw new ScheduleChangedError('Schedule changed since this edit was started');
+        const publishedRegistry = await this.repo.openFlockDoc(
+          getScheduleRegistryFlockDocId(this.workspaceId)
+        );
+        const published = publishedRegistry.flock.get(
+          scheduleRegistryKeys.schedule(row.scheduleId)
+        ) as { activationId?: string } | undefined;
+        if (published?.activationId !== expectedActivationId)
+          throw new ScheduleChangedError('Schedule changed since this edit was started');
       }
       mirror.setState({
         ...document,
@@ -517,12 +525,17 @@ export class ScheduleRepository {
   }): Promise<void> {
     if (!/^[a-zA-Z0-9_-]{1,50}$/.test(args.manualRunId)) throw new Error('Invalid manual run id');
     const document = await this.owned(args.scheduleId, args.actorId);
-    if (
-      args.expectedActivationId !== undefined &&
-      document.definition.activationId !== args.expectedActivationId
-    )
-      throw new ScheduleChangedError('Schedule changed since this run was requested');
     const registry = await this.repo.openFlockDoc(getScheduleRegistryFlockDocId(this.workspaceId));
+    if (args.expectedActivationId !== undefined) {
+      const published = registry.flock.get(
+        scheduleRegistryKeys.schedule(args.scheduleId)
+      ) as { activationId?: string } | undefined;
+      if (
+        document.definition.activationId !== args.expectedActivationId ||
+        published?.activationId !== args.expectedActivationId
+      )
+        throw new ScheduleChangedError('Schedule changed since this run was requested');
+    }
     const key = scheduleRegistryKeys.manual(args.scheduleId, args.manualRunId);
     const request = {
       scheduleId: args.scheduleId,

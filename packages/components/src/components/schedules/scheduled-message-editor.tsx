@@ -50,7 +50,6 @@ export function ScheduledMessageEditor({
   state,
   onCancel,
   onSaved,
-  expectedActivationId,
   onSaveError,
 }: {
   document: ScheduleDocument;
@@ -59,7 +58,6 @@ export function ScheduledMessageEditor({
   state?: ScheduleRuntimeRow['messageState'];
   onCancel: () => Promise<void>;
   onSaved: () => void;
-  expectedActivationId?: string;
   onSaveError?: (message: string) => void;
 }) {
   const { t } = useTranslation();
@@ -169,7 +167,7 @@ export function ScheduledMessageEditor({
           scheduleId,
           ...identity,
           create: false,
-          expectedActivationId,
+          expectedActivationId: document.definition.activationId,
           draft: {
             title,
             machineId,

@@ -863,7 +863,6 @@ function SupportedSchedulesWorkspace({
         <ScheduledMessageEditor
           key={`${runtime?.workspaceId}:${scheduleId}:${detail.document.definition.activationId}`}
           document={detail.document}
-          expectedActivationId={row.activationId}
           onSaveError={(message) =>
             setDetailSaveError({ scheduleId: scheduleId as string, message })
           }
@@ -883,7 +882,6 @@ function SupportedSchedulesWorkspace({
         <ScheduleEditor
           key={`${runtime?.workspaceId}:${scheduleId}:${detail.document.definition.activationId}`}
           document={detail.document}
-          expectedActivationId={row.activationId}
           onSaveError={(message) =>
             setDetailSaveError({ scheduleId: scheduleId as string, message })
           }
@@ -1000,7 +998,6 @@ function ScheduleEditor({
   onSaved,
   onCancel,
   onOpenSession,
-  expectedActivationId,
   onSaveError,
 }: {
   document?: ScheduleDocument;
@@ -1008,7 +1005,6 @@ function ScheduleEditor({
   onSaved: (id: string) => void;
   onCancel: () => void;
   onOpenSession: (id: string) => void;
-  expectedActivationId?: string;
   onSaveError?: (message: string) => void;
 }) {
   const { t } = useTranslation();
@@ -1263,7 +1259,7 @@ function ScheduleEditor({
             actorId: user.id,
             now: getServerNow(),
             create: !document,
-            expectedActivationId,
+            expectedActivationId: document?.definition.activationId,
             draft: {
               title: value.title,
               prompt: value.prompt,
