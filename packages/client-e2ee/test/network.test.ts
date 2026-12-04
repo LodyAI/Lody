@@ -743,7 +743,6 @@ it('binds an approved member to the credential of the package the session listed
     expect.objectContaining({
       workspaceId: scope.workspaceId,
       recordHex: hexOf(signed.admit),
-      // The admission travels with its exact possession evidence.
       evidenceHex: hexOf(signed.evidence),
       credentialHash: signed.credentialHash,
     }),
@@ -1196,7 +1195,6 @@ function syntheticStagedGroup() {
     signer,
     [7, 1, new Uint8Array(32).fill(0x44), new Uint8Array(72).fill(5)],
   ];
-  // A record-shaped v2 original: staging keys bind its body hash, not its signature.
   const record = Result.getOrThrow(encodeCbor([body, new Uint8Array(3405).fill(3)]));
   const aad = Result.getOrThrow(encodeCbor([new Uint8Array(32).fill(0x11), 1, signer, signer]));
   const envelope = Buffer.concat([aad, Buffer.alloc(1168, 6)]);

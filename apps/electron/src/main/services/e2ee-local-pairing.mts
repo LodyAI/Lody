@@ -108,7 +108,6 @@ export function makeDesktopLocalPairing(input: {
     )
     if (Result.isFailure(binding)) throw failure('invalid-input')
     const ownMembership = membership(view)
-    // The machine's possess/v3 evidence names its key bundle for this member's admission.
     const possession = verifyDevicePossession({
       genesis: input.genesis,
       membershipId: ownMembership,
@@ -147,7 +146,6 @@ export function makeDesktopLocalPairing(input: {
       possessionDigest: possession.possessionDigest
     }
     // The CLI uses prepareDeviceAdmission; this core gate independently checks
-    // membership and the approver's current authority; the evidence was verified above.
     const proposal = prepareLedgerCommand(
       view,
       Result.getOrThrow(Bytes.deviceId(input.ledgerSigner.deviceId)),
@@ -171,8 +169,6 @@ export function makeDesktopLocalPairing(input: {
       .all(view.length)
     if (!row.record && !row.request_id) {
       // A real admission settles unsigned staging even if the device was later
-      // revoked. checkedMaterial binds the retained evidence to this member before
-      // history is consulted; a used key or another member's admission cannot settle it.
       const { value, possession } = checkedMaterial(row, view)
       if (view.inspectState().devices.has(value.signingPublicKey)) return check(row, view).admitted
       return originals.some((item) => {
@@ -287,7 +283,6 @@ export function makeDesktopLocalPairing(input: {
         workspaceId: input.workspaceId,
         requestId: row.request_id,
         recordHex: hex(row.record),
-        // The machine's exact possession evidence, retained in the staged material.
         evidenceHex: checked.value.possessionEvidenceHex,
         credentialHash: checked.value.credentialHash
       } satisfies E2eeAppendRecordRequest

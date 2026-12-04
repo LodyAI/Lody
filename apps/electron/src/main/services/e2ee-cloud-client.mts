@@ -1309,7 +1309,6 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
                   workspaceId,
                   requestId: recordHash,
                   recordHex: hex(record),
-                  // An admission carries its exact possession evidence (formats-v1 §5).
                   ...(evidenceHex ? { evidenceHex } : {})
                 }),
               appended,

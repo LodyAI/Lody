@@ -752,7 +752,6 @@ void test('another OS process reopens encrypted identity and epoch data without 
         []
       )
       const prepared = yield* owner.prepareDevice()
-      // Custody binds originals to a genesis hash; it never reads the record itself.
       const created = { genesis: Bytes.genesisHash(new Uint8Array(32).fill(34)).success }
       genesisHex = Buffer.from(created.genesis.toBytes()).toString('hex')
       const retained = yield* owner.retainDevice(created.genesis, prepared)

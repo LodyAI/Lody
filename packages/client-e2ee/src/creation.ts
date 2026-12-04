@@ -766,7 +766,6 @@ export function portableCreation(input: PortableCreateOptions & { readonly accou
               signingPrivate: keys.signing,
               encryptionPrivate: keys.encryption,
             });
-            // Recomputes the deviceId from the unwrapped seeds; the record only names it.
             const ledgerSigner = yield* openLedgerSigner(keys.signature, device);
             const deviceId = Result.getOrThrow(Bytes.deviceId(ledgerSigner.deviceId));
             if (hex(deviceId.toBytes()) !== record.deviceId)

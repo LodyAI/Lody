@@ -115,7 +115,6 @@ const memberRequest = z.object({
   id: z.string().min(1),
   workspaceId: z.string().min(1),
   accountId: z.string().min(1),
-  // A version 2 key package is one JSON object (formats-v1 §18.1), not hex.
   keyPackageHex: z.string().min(1).max(40960),
   signingPublicKey: hash,
   requestId: z.string().regex(/^[0-9a-f]{32}$/),

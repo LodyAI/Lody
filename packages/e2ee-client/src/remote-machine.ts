@@ -190,7 +190,6 @@ export function makeRemoteMachinePairing(
     if (row.request) {
       const signed = yield* Effect.fromResult(decodeRecord(fromHex(row.request.recordHex)));
       const body = signed.body;
-      // Our own retained original: the ledger verifies its signature when appended.
       if (
         body.type !== 'ordinary' ||
         toHex(body.signer.toBytes()) !== toHex(input.ledgerSigner.deviceId) ||
@@ -331,7 +330,6 @@ export function makeRemoteMachinePairing(
         input.relay.append({
           workspaceId: input.workspaceId,
           ...pending.request,
-          // The admission's exact evidence, retained in the journal with the material.
           evidenceHex: pending.material!.possessionEvidenceHex,
           credentialHash: pending.material!.credentialHash,
           machinePairingSessionId: session,

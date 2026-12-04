@@ -116,7 +116,6 @@ export const openPreparedIdentity = Effect.fnUntraced(function* (
       signingPrivate: transportSeed,
       encryptionPrivate: encryptionSeed,
     });
-    // Holds its own seed copy until the caller's Scope closes.
     const ledgerSigner = yield* openLedgerSigner(signatureSeed, device);
     const credential = yield* Effect.acquireRelease(
       Effect.sync(() =>

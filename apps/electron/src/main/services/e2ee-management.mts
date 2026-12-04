@@ -366,7 +366,6 @@ export const makeDesktopE2eeManagement = Effect.fnUntraced(function* (input: {
         Bytes.signingPublicKey(new Uint8Array(Buffer.from(command.target, 'hex')))
       )
       const view = yield* input.verified.current()
-      // The management list names devices by transport key; records name them by deviceId.
       const entry = view.inspectState().devices.get(command.target)
       if (!entry) return 'Committed'
       const result = yield* control.execute({

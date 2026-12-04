@@ -252,7 +252,6 @@ it('resumes the original an earlier attempt landed instead of resubmitting a fre
           signingPrivate: new Uint8Array(32).fill(31),
           encryptionPrivate: new Uint8Array(32).fill(32),
         });
-        // The real signer: ML-DSA and ECDSA signatures differ on every call.
         const signer = yield* ledgerSignerFor(device);
         const genesis = yield* P.signGenesisRecord({
           signer,
@@ -281,7 +280,6 @@ it('resumes the original an earlier attempt landed instead of resubmitting a fre
       })
     )
   );
-  // Same body, so the same record hash and position, but other signature bytes.
   expect(toHex(first)).not.toBe(toHex(second));
   expect(P.hashRecordBytes(first).equals(P.hashRecordBytes(second))).toBe(true);
   const pages = [{ recordsHex: [toHex(genesisRecord), toHex(first)] }];

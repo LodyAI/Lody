@@ -109,8 +109,6 @@ export const pairingApprovalOf = (
   admissions: readonly PairingApprovalAdmission[]
 ): PairingApproval => ({
   requestDigest,
-  // Each row's record hash binds that workspace's signer; this field names the first
-  // one's deviceId so the approval has a single stable approver (formats-v1 §17.2).
   approverDeviceId: admissions[0]!.approver,
   rows: admissions.map((item) => ({
     genesis: item.genesis,
@@ -637,8 +635,6 @@ export function makeAccountPairing(input: {
           )
         : false;
     if (current && open && (options.pairingString === undefined || sameCode)) {
-      // An automatic request names its own deadline: another window's open request,
-      // which has a different one, is never adopted or replaced.
       if (options.expiresAt !== undefined && current.expires_at !== options.expiresAt)
         return yield* Effect.fail(
           fail(options.preserveExisting ? 'pairing-elsewhere' : 'pairing-tampered')
@@ -917,7 +913,6 @@ export function makeAccountPairing(input: {
       request.account !== input.account
     )
       return yield* Effect.fail(fail('pairing-tampered'));
-    // Every row must name a key bundle; each workspace verifies its evidence before signing.
     if (request.rows.some((row) => Result.isFailure(evidenceKeyBundle(row.possessionEvidence))))
       return yield* Effect.fail(fail('pairing-tampered'));
     const lifetime = checkPairingRequestLifetime(request, now());
