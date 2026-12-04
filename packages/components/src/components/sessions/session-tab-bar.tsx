@@ -3,10 +3,15 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { space, radius } from '@lody/ui/tokens/scales.stylex';
 import { tabPillStyles } from '../shared/tab-pill-strip';
-import { Plus, X, History, Undo2, FileDiff, Hand, ArchiveRestore } from 'lucide-react';
+import { Plus, X, History, Undo2, FileDiff, Hand, ArchiveRestore, CircleAlert } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import { WINDOW_DRAG_EXEMPT_CLASS, useWindowDragRegionStyle } from '@/ui/window-drag-region';
-import { getSessionLaunchConfigLegacyFields, type SessionId, type SessionMeta } from '@lody/shared';
+import {
+  getSessionLaunchConfigLegacyFields,
+  hasUnseenFailedLatestTurn,
+  type SessionId,
+  type SessionMeta,
+} from '@lody/shared';
 import { useTranslation } from 'react-i18next';
 import { useAtomValue } from 'jotai';
 import { getAgentMetaByIdAtomFamily } from '@/atoms/agents';
@@ -145,6 +150,11 @@ const styles = stylex.create({
     width: '12px',
     height: '12px',
     color: 'hsl(var(--status-warning))',
+  },
+  failedIcon: {
+    width: '12px',
+    height: '12px',
+    color: 'hsl(var(--destructive))',
   },
   closedUnreadMark: {
     display: 'block',
@@ -455,6 +465,7 @@ function TabContent({
      answer stays invisible until the user happens to click the tab. Suppressed
      on the ACTIVE tab because that surface is the one clearing unread — the dot
      would be a flash between the click and the read receipt landing. */
+  const isFailed = !isActive && hasUnseenFailedLatestTurn(session);
   const isUnread = !isActive && sessionHasUnreadMessages(session);
   const label = getTabLabel(session, isParent, defaultTitle, t);
   // A lone tab has no close button: there is nothing to switch to, and closing
@@ -507,7 +518,7 @@ function TabContent({
         }
       }}
     >
-      {/* ONE status slot, priority-ordered `waiting > working > unread > agent`,
+      {/* ONE status slot, priority-ordered `waiting > working > failed > unread > agent`,
           matching the sidebar row and the mobile tab sheet. `isWaiting` must be
           tested BEFORE `isWorking`: a permission request is also live presence,
           so the busy spinner would otherwise swallow the one state that needs
@@ -522,6 +533,12 @@ function TabContent({
           <Spinner
             diameter="calc(var(--spacing) * 3)"
             className={stylex.props(styles.workingSpinner).className}
+          />
+        ) : isFailed ? (
+          <CircleAlert
+            data-session-tab-failed=""
+            strokeWidth={2.25}
+            {...stylex.props(styles.failedIcon)}
           />
         ) : isUnread ? (
           <span

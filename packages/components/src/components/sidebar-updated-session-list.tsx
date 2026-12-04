@@ -1573,6 +1573,7 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
             isWaitingPermission={item.isWaitingPermission}
             needsAttention={item.deliveryStalled}
             isWorking={item.isWorking}
+            hasFailedTurn={item.hasFailedTurn}
             hasUnreadMessages={item.hasUnreadMessages}
             fadeClassName={stylex.props(updatedStyles.rowFade).className}
             restIcon={

@@ -777,6 +777,12 @@ export type SessionMeta = SessionPullRequestRecordFields & {
    * another write.
    */
   lastFailedUserMsgId?: string;
+  /**
+   * Latest `lastFailedUserMsgId` acknowledged by a viewer in the foreground.
+   * Read through {@link hasUnseenFailedLatestTurn} so viewing a failed tab retires
+   * its list and tab failure mark without mutating `lastFailedUserMsgId`.
+   */
+  lastSeenFailedUserMsgId?: string;
   /** User history entry id currently being processed by the machine. */
   processingUserMsgId?: string;
   /**
@@ -884,6 +890,29 @@ export function hasFailedLatestTurn(
     typeof meta.lastFailedUserMsgId === 'string' &&
     meta.lastFailedUserMsgId.length > 0 &&
     meta.lastFailedUserMsgId === meta.lastHandledUserMsgId
+  );
+}
+
+/**
+ * Whether the conversation's latest finished turn ended in failure and has not yet been
+ * closed, archived, or viewed in the foreground. Closed and archived conversations
+ * suppress failure alerts, matching unread suppression.
+ */
+export function hasUnseenFailedLatestTurn(
+  meta: Pick<
+    SessionMeta,
+    | 'lastFailedUserMsgId'
+    | 'lastHandledUserMsgId'
+    | 'lastSeenFailedUserMsgId'
+    | 'isTabClosed'
+    | 'isArchived'
+  >
+): boolean {
+  return (
+    meta.isTabClosed !== true &&
+    meta.isArchived !== true &&
+    hasFailedLatestTurn(meta) &&
+    meta.lastSeenFailedUserMsgId !== meta.lastFailedUserMsgId
   );
 }
 

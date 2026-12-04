@@ -463,6 +463,7 @@ import {
 import {
   getEffectiveSessionLastMessageAt,
   resolveManualUnreadLatch,
+  shouldAcknowledgeSessionFailure,
   shouldMarkSessionRead,
   type ReadReceiptSnapshot,
 } from '@/lib/session-read-receipt';
@@ -3515,6 +3516,7 @@ export const SessionChatInterface = memo(
     const queuedMessageBehavior = useAtomValue(queuedMessageBehaviorAtom);
     const {
       markSessionRead,
+      acknowledgeSessionFailure,
       requestSessionCancel,
       requestSessionDispatch,
       requestSessionGoal,
@@ -4916,9 +4918,8 @@ export const SessionChatInterface = memo(
       prevReadReceiptSnapshotRef.current = snapshot;
       manualUnreadAtMessageRef.current = manualUnreadAt;
 
-      if (manualUnreadAt !== null && lastMessageAt !== null && lastMessageAt <= manualUnreadAt) {
-        return;
-      }
+      const manualUnreadLatched =
+        manualUnreadAt !== null && lastMessageAt !== null && lastMessageAt <= manualUnreadAt;
 
       const liveEngagement = getLatestWindowReadEngagement();
       const readGate = {
@@ -4931,23 +4932,36 @@ export const SessionChatInterface = memo(
         session.parentSessionId && workspaceSession
           ? expiredSnoozeTimestamp(parseTimestamp(workspaceSession.snoozedUntil), getServerNow())
           : null;
-      if (
-        !shouldMarkSessionRead({ ...readGate, lastMessageAt, lastReadAt }) &&
-        !(
-          rootWokeAt !== null &&
-          shouldMarkSessionRead({
-            ...readGate,
-            lastMessageAt: rootWokeAt,
-            lastReadAt: parseTimestamp(workspaceSession?.lastReadAt),
-          })
-        )
-      ) {
-        return;
-      }
-      void markSessionRead(session.id, lastMessageAt).catch((error: unknown) => {
-        console.warn('Failed to mark session as read', error);
+      const needsRead =
+        !manualUnreadLatched &&
+        (shouldMarkSessionRead({ ...readGate, lastMessageAt, lastReadAt }) ||
+          (rootWokeAt !== null &&
+            shouldMarkSessionRead({
+              ...readGate,
+              lastMessageAt: rootWokeAt,
+              lastReadAt: parseTimestamp(workspaceSession?.lastReadAt),
+            })));
+      const needsFailureAck = shouldAcknowledgeSessionFailure({
+        ...readGate,
+        isTabClosed: session.isTabClosed,
+        isArchived: session.isArchived,
+        lastFailedUserMsgId: session.lastFailedUserMsgId,
+        lastHandledUserMsgId: session.lastHandledUserMsgId,
+        lastSeenFailedUserMsgId: session.lastSeenFailedUserMsgId,
       });
+      if (needsRead) {
+        void markSessionRead(session.id, lastMessageAt).catch((error: unknown) => {
+          console.warn('Failed to mark session as read', error);
+        });
+      } else if (needsFailureAck && session.lastFailedUserMsgId) {
+        void acknowledgeSessionFailure(session.id, session.lastFailedUserMsgId).catch(
+          (error: unknown) => {
+            console.warn('Failed to acknowledge session failure', error);
+          }
+        );
+      }
     }, [
+      acknowledgeSessionFailure,
       getLatestWindowReadEngagement,
       hasWindowReadInteraction,
       hideMessageArea,
@@ -4956,8 +4970,13 @@ export const SessionChatInterface = memo(
       markSessionRead,
       preparingWindow,
       session.id,
+      session.isArchived,
+      session.isTabClosed,
+      session.lastFailedUserMsgId,
+      session.lastHandledUserMsgId,
       session.lastMessageAt,
       session.lastReadAt,
+      session.lastSeenFailedUserMsgId,
       session.parentSessionId,
       session.snoozedUntil,
       windowReadEngagementRevision,
