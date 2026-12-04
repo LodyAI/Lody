@@ -33,12 +33,19 @@ export const DEVICE_ID_BYTES = 32;
 
 const DEVICE_ID_DOMAIN = new TextEncoder().encode('lody-e2ee/device-id/v1\0');
 
-/** The four public keys that identify a device. Validated by {@link deviceKeyBundle}. */
+declare const validatedBundle: unique symbol;
+
+/**
+ * The four public keys that identify a device. Branded: only
+ * {@link deviceKeyBundle} produces one, so every bundle hashed by
+ * {@link deviceIdOf} has the fixed field lengths 2,049, 97, 1,216 and 32.
+ */
 export type DeviceKeyBundle = {
   readonly controlPublicKey: Uint8Array<ArrayBuffer>;
   readonly signingPublicKey: Uint8Array<ArrayBuffer>;
   readonly encryptionPublicKey: Uint8Array<ArrayBuffer>;
   readonly transportPublicKey: Uint8Array<ArrayBuffer>;
+  readonly [validatedBundle]: true;
 };
 
 const bytesEqual = (a: Uint8Array, b: Uint8Array) =>
@@ -73,12 +80,16 @@ export function deviceKeyBundle(input: {
     bytesEqual(controlPoint, signingPublicKey)
   )
     return invalid;
-  return Result.map(encryptionPublicKey(input.encryptionPublicKey), (encryption) => ({
-    controlPublicKey: new Uint8Array(controlPublicKey),
-    signingPublicKey: new Uint8Array(signingPublicKey),
-    encryptionPublicKey: encryption.toBytes(),
-    transportPublicKey: new Uint8Array(transportPublicKey),
-  }));
+  return Result.map(
+    encryptionPublicKey(input.encryptionPublicKey),
+    (encryption) =>
+      ({
+        controlPublicKey: new Uint8Array(controlPublicKey),
+        signingPublicKey: new Uint8Array(signingPublicKey),
+        encryptionPublicKey: encryption.toBytes(),
+        transportPublicKey: new Uint8Array(transportPublicKey),
+      }) as DeviceKeyBundle
+  );
 }
 
 /**
@@ -116,34 +127,45 @@ const unavailable = () => new NativeSignatureError({ code: 'native-unavailable' 
 export function deriveSignatureKeys(
   signatureSeed: Uint8Array
 ): Effect.Effect<DerivedSignatureKeys, ValidationError | NativeSignatureError> {
-  return Effect.gen(function* () {
-    if (!(signatureSeed instanceof Uint8Array) || signatureSeed.length !== SIGNATURE_SEED_BYTES)
-      return yield* Effect.fail(new ValidationError({ code: 'invalid-key' }));
-    const mldsa = wasmMlDsa65PublicKey(signatureSeed);
-    if (!mldsa) return yield* Effect.fail(unavailable());
-    const control = wasmP384Key(signatureSeed, 'control');
-    if (!control) return yield* Effect.fail(unavailable());
-    const device = wasmP384Key(signatureSeed, 'device');
-    if (!device) {
-      control.pkcs8.fill(0);
-      return yield* Effect.fail(unavailable());
-    }
-    const [controlP384Key, deviceP384Key] = yield* Effect.all([
-      importP384SigningKey(control.pkcs8),
-      importP384SigningKey(device.pkcs8),
-    ]).pipe(
-      Effect.ensuring(
-        Effect.sync(() => {
-          control.pkcs8.fill(0);
-          device.pkcs8.fill(0);
-        })
-      )
-    );
-    const controlPublicKey = new Uint8Array(CONTROL_PUBLIC_KEY_BYTES);
-    controlPublicKey.set(mldsa, 0);
-    controlPublicKey.set(control.publicKey, MLDSA65_PUBLIC_KEY_BYTES);
-    return { controlPublicKey, signingPublicKey: device.publicKey, controlP384Key, deviceP384Key };
-  });
+  if (!(signatureSeed instanceof Uint8Array) || signatureSeed.length !== SIGNATURE_SEED_BYTES)
+    return Effect.fail(new ValidationError({ code: 'invalid-key' }));
+  // Both PKCS#8 copies carry a private scalar: derive them in the acquire step
+  // and wipe them in release, whatever happens between.
+  return Effect.acquireUseRelease(
+    Effect.try({
+      try: () => {
+        const mldsa = wasmMlDsa65PublicKey(signatureSeed);
+        const control = mldsa ? wasmP384Key(signatureSeed, 'control') : undefined;
+        const device = control ? wasmP384Key(signatureSeed, 'device') : undefined;
+        if (!mldsa || !control || !device) {
+          control?.pkcs8.fill(0);
+          throw unavailable();
+        }
+        return { mldsa, control, device };
+      },
+      catch: (error) => (error instanceof NativeSignatureError ? error : unavailable()),
+    }),
+    ({ mldsa, control, device }) =>
+      Effect.map(
+        Effect.all([importP384SigningKey(control.pkcs8), importP384SigningKey(device.pkcs8)]),
+        ([controlP384Key, deviceP384Key]) => {
+          const controlPublicKey = new Uint8Array(CONTROL_PUBLIC_KEY_BYTES);
+          controlPublicKey.set(mldsa, 0);
+          controlPublicKey.set(control.publicKey, MLDSA65_PUBLIC_KEY_BYTES);
+          return {
+            controlPublicKey,
+            signingPublicKey: device.publicKey,
+            controlP384Key,
+            deviceP384Key,
+          };
+        }
+      ),
+    ({ control, device }) =>
+      Effect.sync(() => {
+        control.pkcs8.fill(0);
+        device.pkcs8.fill(0);
+      })
+  );
 }
 
 /** Ed25519 transport public key (iroh EndpointId) for the 32-byte transport seed, derived in WebAssembly. */

@@ -2,6 +2,8 @@ import { createECDH, createHash, createPrivateKey, createPublicKey, verify } fro
 import { readFileSync } from 'node:fs';
 import { getPublicKey } from '@noble/ed25519';
 import { hkdf } from '@noble/hashes/hkdf.js';
+import { hmac } from '@noble/hashes/hmac.js';
+import { shake256 } from '@noble/hashes/sha3.js';
 import { sha512 } from '@noble/hashes/sha2.js';
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import { Effect, Result } from 'effect';
@@ -145,6 +147,58 @@ describe('signature-key WebAssembly module', () => {
     } finally {
       (WebAssembly as { Module: unknown }).Module = Original;
     }
+  });
+});
+
+describe('signature-key module memory hygiene', () => {
+  it('leaves no seed-derived secret in module memory after pqsig_wipe', () => {
+    const ex = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(packagedWasm)))
+      .exports as Record<string, Function> & { memory: WebAssembly.Memory };
+    const run = (parts: Uint8Array[], op: () => number) => {
+      const total = parts.reduce((sum, part) => sum + part.length, 0);
+      const at = ex.pqsig_input!(total) as number;
+      let offset = at;
+      for (const part of parts) {
+        new Uint8Array(ex.memory.buffer).set(part, offset);
+        offset += part.length;
+      }
+      expect(op()).toBe(1);
+    };
+    const prk = (seed: Uint8Array) => hmac(sha512, new Uint8Array(64), seed);
+    const xi = hkdf(sha512, SEED, undefined, text('lody-e2ee/key/control-ml-dsa-65/v1\0'), 32);
+    const expanded = shake256(new Uint8Array([...xi, 6, 5]), { dkLen: 128 });
+    const scalars = (['control-p384', 'device-p384'] as const).map((name) => {
+      const c = big(hkdf(sha512, SEED, undefined, text(`lody-e2ee/key/${name}/v1\0`), 56));
+      return be48((c % (N - 1n)) + 1n);
+    });
+    const secrets: Record<string, Uint8Array> = {
+      seed: SEED,
+      prk: prk(SEED),
+      xi,
+      rhoPrime: expanded.slice(32, 96),
+      K: expanded.slice(96, 128),
+      ...Object.fromEntries(
+        scalars.flatMap((d, i) => [
+          [`d${i} big-endian`, d],
+          [`d${i} little-endian`, d.slice().reverse()],
+        ])
+      ),
+    };
+    const present = () => {
+      const memory = Buffer.from(ex.memory.buffer);
+      return Object.keys(secrets).filter((name) => memory.includes(Buffer.from(secrets[name]!)));
+    };
+    for (const purpose of [0, 1]) run([SEED], () => ex.pqsig_p384_key!(purpose) as number);
+    run([SEED], () => ex.pqsig_mldsa_public_key!() as number);
+    const ctx = text('lody-e2ee/sig/v2\0');
+    run(
+      [SEED, new Uint8Array(32).fill(3), ctx, text('m')],
+      () => ex.pqsig_mldsa_sign!(ctx.length) as number
+    );
+    // The scan detects secrets in dead frames before the wipe.
+    expect(present().length).toBeGreaterThan(0);
+    ex.pqsig_wipe!();
+    expect(present()).toEqual([]);
   });
 });
 
@@ -501,27 +555,28 @@ describe('independent pq-signature vectors', () => {
 
   it('builds the same M′, reproduces the deterministic ML-DSA component and verifies every composite vector', async () => {
     for (const v of independent.compositeSignatures) {
-      const key = seedOf(v.keyName);
+      // Boundary cases carry their own constructed key instead of a seed.
+      const key = v.keyName === undefined ? undefined : seedOf(v.keyName);
+      const controlPublicKey = key?.controlPublicKey ?? v.controlPublicKey!;
       const ctx = fromHex(v.ctx);
       const message = fromHex(v.message);
       const representative = compositeMessageRepresentative(ctx, message)!;
       expect(toHex(representative), v.name).toBe(v.messageRepresentative);
       const signature = fromHex(v.signature);
       expect(p384SignatureValid(signature.subarray(MLDSA65_SIGNATURE_BYTES)), v.name).toBe(true);
-      expect(
-        toHex(
-          wasmMlDsa65Sign(
-            fromHex(key.signatureSeed),
-            new Uint8Array(32),
-            COMPOSITE_LABEL,
-            representative
-          )!
-        ),
-        v.name
-      ).toBe(v.signature.slice(0, 2 * MLDSA65_SIGNATURE_BYTES));
-      await Effect.runPromise(
-        verifyComposite(fromHex(key.controlPublicKey), ctx, message, signature)
-      );
+      if (key)
+        expect(
+          toHex(
+            wasmMlDsa65Sign(
+              fromHex(key.signatureSeed),
+              new Uint8Array(32),
+              COMPOSITE_LABEL,
+              representative
+            )!
+          ),
+          v.name
+        ).toBe(v.signature.slice(0, 2 * MLDSA65_SIGNATURE_BYTES));
+      await Effect.runPromise(verifyComposite(fromHex(controlPublicKey), ctx, message, signature));
     }
   });
 
@@ -539,19 +594,27 @@ describe('independent pq-signature vectors', () => {
       );
       const ctx = fromHex(v.ctx);
       expect(toHex(compositeMessageRepresentative(ctx, message)!)).toBe(v.messageRepresentative);
-      await Effect.runPromise(verifyComposite(pk, ctx, message, fromHex(v.lodySignatureLowS)));
+      const verdict = async (signature: string) =>
+        Result.isSuccess(
+          await Effect.runPromise(
+            Effect.result(verifyComposite(pk, ctx, message, fromHex(signature)))
+          )
+        );
+      expect(await verdict(v.lodySignatureRaw), v.name).toBe(v.lodyAcceptsRaw);
+      expect(await verdict(v.lodySignatureLowS), v.name).toBe(v.lodyAcceptsLowS);
     }
   });
 
   it('verifies every device signature vector over domain || encoding', async () => {
     for (const v of independent.deviceSignatures) {
-      const key = seedOf(v.keyName);
+      const publicKey =
+        v.keyName === undefined ? v.publicKey! : seedOf(v.keyName).deviceP384PublicKey;
       expect(toHex(deviceSigningInput(fromHex(v.domain), fromHex(v.encoding)))).toBe(
         v.signingInput
       );
       await Effect.runPromise(
         verifyDeviceP384(
-          fromHex(key.deviceP384PublicKey),
+          fromHex(publicKey),
           fromHex(v.domain),
           fromHex(v.encoding),
           fromHex(v.signature)
@@ -560,10 +623,34 @@ describe('independent pq-signature vectors', () => {
     }
   });
 
-  it('rejects all 47 independent counterexamples', async () => {
+  it('accepts the s = (n − 1)/2 boundary and rejects its (n + 1)/2 twin only by low-S', async () => {
+    const boundary = (signature: Uint8Array) => big(signature.subarray(48)) === HALF_N;
+    const device = independent.deviceSignatures.find((v) => v.name === 'low-s-exact-half-n')!;
+    const composite = independent.compositeSignatures.find((v) => v.name === 'low-s-exact-half-n')!;
+    expect(boundary(fromHex(device.signature))).toBe(true);
+    expect(boundary(fromHex(composite.signature).subarray(MLDSA65_SIGNATURE_BYTES))).toBe(true);
+    const twin = independent.invalidCases.invalidDeviceSignatures.find(
+      (v) => v.name === 's-just-above-half-n'
+    )!;
+    const twinSignature = fromHex(twin.signature);
+    expect(big(twinSignature.subarray(48))).toBe(HALF_N + 1n);
+    // The twin is mathematically valid ECDSA: OpenSSL accepts it, Lody's low-S rule does not.
+    const key = fromHex(twin.publicKey!);
+    expect(
+      verify(
+        'sha384',
+        new Uint8Array([...fromHex(twin.domain), ...fromHex(twin.encoding)]),
+        { key: ecdsaPublicKey(key), dsaEncoding: 'ieee-p1363' },
+        twinSignature
+      )
+    ).toBe(true);
+    expect(normalizeP384LowS(twinSignature).subarray(48)).toEqual(be48(HALF_N));
+  });
+
+  it('rejects every independent counterexample', async () => {
     const invalid = independent.invalidCases;
     const total = Object.values(invalid).reduce((sum, cases) => sum + cases.length, 0);
-    expect(total).toBe(47);
+    expect(total).toBe(48);
     const standard = seedOf('standard-01');
     const anySignature = fromHex(independent.deviceSignatures[0]!.signature);
     for (const v of invalid.invalidP384PublicKeys) {
@@ -587,7 +674,9 @@ describe('independent pq-signature vectors', () => {
       expect(Result.isFailure(bundle), v.name).toBe(true);
     }
     for (const v of invalid.invalidDeviceSignatures) {
-      const pk = fromHex(seedOf(v.keyName).deviceP384PublicKey);
+      const pk = fromHex(
+        v.keyName === undefined ? v.publicKey! : seedOf(v.keyName).deviceP384PublicKey
+      );
       expect(
         await failureCode(
           verifyDeviceP384(pk, fromHex(v.domain), fromHex(v.encoding), fromHex(v.signature))
@@ -597,11 +686,14 @@ describe('independent pq-signature vectors', () => {
     }
     for (const v of invalid.invalidCompositeSignatures) {
       const override = 'controlPublicKey' in v ? v.controlPublicKey : undefined;
-      const pk = override ?? seedOf(v.keyName).controlPublicKey;
+      const pk = override ?? seedOf(v.keyName!).controlPublicKey;
       const code = await failureCode(
         verifyComposite(fromHex(pk), fromHex(v.ctx), fromHex(v.message), fromHex(v.signature))
       );
-      expect(code, v.name).toBe(override === undefined ? 'bad-signature' : 'invalid-key');
+      // Malformed control keys fail the key check; every other case is a bad signature.
+      expect(code, v.name).toBe(
+        /control-(p384-)?pk/.test(v.name) ? 'invalid-key' : 'bad-signature'
+      );
     }
     // A context over 255 bytes is refused when signing too, never truncated.
     const k = await keys();
