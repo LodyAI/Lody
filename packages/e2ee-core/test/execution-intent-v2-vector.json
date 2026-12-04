@@ -1,0 +1,145 @@
+{
+  "source": "Independent Python reference for specs/e2ee/formats-v1.md \u00a714 (execution intents v2 & schedule declarations) using cryptography==51.0.1, dilithium-py==1.5.1, and kyber-py==1.2.0.",
+  "domain": "lody-e2ee/execution-intent/v2\u0000",
+  "genesis": "2121212121212121212121212121212121212121212121212121212121212121",
+  "validCases": [
+    {
+      "name": "member-input-kind-1-key-order-boundaries",
+      "kind": 1,
+      "signerDeviceId": "f0715332ec14684e3bf9e599ba9bb1168adb974bdfda391a0574805303b229cc",
+      "signerSigningPublicKey": "045c1409c424d394be2e7696660bc00c92dcb24aebc103ef2382353412f95a579e761dad82362e6bec678fa93814eee6774146dbdaadb96d5e2739fc9bca621e94b5ac7c649f2f041ed337b30874b838a912f93fcbc1465b2800fa59c687a8d478",
+      "workspaceId": "ws_01JTEST",
+      "targetMachineId": "machine/\u00e9",
+      "scope": "session:sess-01",
+      "messageId": "msg-001",
+      "rawContent": {
+        "v": 1,
+        "input": {
+          "prompt": "run tests",
+          "meta": {
+            "4294967295": "not-array-index",
+            "a": "alpha",
+            "10": "ten",
+            "01": "leading-zero-string",
+            "4294967294": "max-array-index",
+            "2": "two"
+          }
+        }
+      },
+      "canonicalJson": "{\"input\":{\"meta\":{\"2\":\"two\",\"10\":\"ten\",\"4294967294\":\"max-array-index\",\"01\":\"leading-zero-string\",\"4294967295\":\"not-array-index\",\"a\":\"alpha\"},\"prompt\":\"run tests\"},\"v\":1}",
+      "contentDigest": "68abb07a81e896e0e3e59b3df6ba314bd6eab6731e07d61d84f976211303b12d",
+      "ledgerPosition": 129,
+      "ledgerHead": "2929292929292929292929292929292929292929292929292929292929292929",
+      "signingBytesHex": "6c6f64792d653265652f657865637574696f6e2d696e74656e742f763200012121212121212121212121212121212121212121212121212121212121212121000a77735f30314a54455354000a6d616368696e652fc3a9000f73657373696f6e3a736573732d303100076d73672d30303168abb07a81e896e0e3e59b3df6ba314bd6eab6731e07d61d84f976211303b12d00000000000000812929292929292929292929292929292929292929292929292929292929292929",
+      "signature": "8f1f91b878c6fff9b90e851e23250134d99d47ccb613749d6cf73106a8202c5c0c6604b739e253e29a1f257b17ceb7661d4e269730ad8567802bd8750080df8a19203c75d328aa6bd6b56cd8911146959b7cd241f3c6421da523cc1d8b1786c8",
+      "recordHex": "0201f0715332ec14684e3bf9e599ba9bb1168adb974bdfda391a0574805303b229cc000000000000008129292929292929292929292929292929292929292929292929292929292929298f1f91b878c6fff9b90e851e23250134d99d47ccb613749d6cf73106a8202c5c0c6604b739e253e29a1f257b17ceb7661d4e269730ad8567802bd8750080df8a19203c75d328aa6bd6b56cd8911146959b7cd241f3c6421da523cc1d8b1786c8",
+      "recordBase64url": "AgHwcVMy7BRoTjv55Zm6m7EWituXS9_aORoFdIBTA7IpzAAAAAAAAACBKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSmPH5G4eMb_-bkOhR4jJQE02Z1HzLYTdJ1s9zEGqCAsXAxmBLc54lPimh8lexfOt2YdTiaXMK2FZ4Ar2HUAgN-KGSA8ddMoqmvWtWzYkRFGlZt80kHzxkIdpSPMHYsXhsg"
+    },
+    {
+      "name": "machine-input-kind-2",
+      "kind": 2,
+      "signerDeviceId": "1f7ad6b9c3829e736ac50dcecf5974f9f93e771beb374c4ea13c4f3d5ac818ae",
+      "signerSigningPublicKey": "04d1d73bebbd0d76cb92fdc8c8f4f0a36966584eab7030a349409f2e577fb94cbc6bf13e5d307e48997c7209908c3ca97bc4530682bdcc7ddfb5b5323b685251fd33c7569f90488868633b1ce74c4b20fe28c833fef8dd2605835509b65dfdb178",
+      "workspaceId": "ws_01JTEST",
+      "targetMachineId": "machine/\u00e9",
+      "scope": "session:sess-01",
+      "messageId": "msg-002",
+      "rawContent": {
+        "v": 1,
+        "input": {
+          "prompt": "automated follow-up"
+        },
+        "derivedFrom": {
+          "sessionId": "sess-01",
+          "messageId": "msg-001"
+        }
+      },
+      "canonicalJson": "{\"derivedFrom\":{\"messageId\":\"msg-001\",\"sessionId\":\"sess-01\"},\"input\":{\"prompt\":\"automated follow-up\"},\"v\":1}",
+      "contentDigest": "17544efd0415e977ec91919cacb808242aa58480823ca68ca0cba6f68f20ec32",
+      "ledgerPosition": 129,
+      "ledgerHead": "2929292929292929292929292929292929292929292929292929292929292929",
+      "signingBytesHex": "6c6f64792d653265652f657865637574696f6e2d696e74656e742f763200022121212121212121212121212121212121212121212121212121212121212121000a77735f30314a54455354000a6d616368696e652fc3a9000f73657373696f6e3a736573732d303100076d73672d30303217544efd0415e977ec91919cacb808242aa58480823ca68ca0cba6f68f20ec3200000000000000812929292929292929292929292929292929292929292929292929292929292929",
+      "signature": "91c53325a07fbf632c64dc4d7c4bce29f04ca00e9455d4af0dcae8d187c1d95400c024f8447dd8ae010ed08eaa509e213190be11d01b5e13fe6df2c254a39648bbf4410017554dae6491adf0cf652030ea96759085bbcc724e7b1da23ec8daf9",
+      "recordHex": "02021f7ad6b9c3829e736ac50dcecf5974f9f93e771beb374c4ea13c4f3d5ac818ae0000000000000081292929292929292929292929292929292929292929292929292929292929292991c53325a07fbf632c64dc4d7c4bce29f04ca00e9455d4af0dcae8d187c1d95400c024f8447dd8ae010ed08eaa509e213190be11d01b5e13fe6df2c254a39648bbf4410017554dae6491adf0cf652030ea96759085bbcc724e7b1da23ec8daf9",
+      "recordBase64url": "AgIfeta5w4Kec2rFDc7PWXT5-T53G-s3TE6hPE89WsgYrgAAAAAAAACBKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSmRxTMloH-_Yyxk3E18S84p8EygDpRV1K8NyujRh8HZVADAJPhEfdiuAQ7QjqpQniExkL4R0BteE_5t8sJUo5ZIu_RBABdVTa5kka3wz2UgMOqWdZCFu8xyTnsdoj7I2vk"
+    },
+    {
+      "name": "schedule-declaration-kind-3",
+      "kind": 3,
+      "signerDeviceId": "f0715332ec14684e3bf9e599ba9bb1168adb974bdfda391a0574805303b229cc",
+      "signerSigningPublicKey": "045c1409c424d394be2e7696660bc00c92dcb24aebc103ef2382353412f95a579e761dad82362e6bec678fa93814eee6774146dbdaadb96d5e2739fc9bca621e94b5ac7c649f2f041ed337b30874b838a912f93fcbc1465b2800fa59c687a8d478",
+      "workspaceId": "ws_01JTEST",
+      "targetMachineId": "machine/\u00e9",
+      "scope": "schedule:sched-01",
+      "messageId": "decl-001",
+      "rawContent": {
+        "definition": {
+          "title": "Nightly check (cosmetic, stripped)",
+          "createdAt": 1700000000000,
+          "updatedAt": 1700000001000,
+          "createdBy": "user_owner",
+          "cron": "0 3 * * *",
+          "timezone": "UTC",
+          "enabled": true
+        },
+        "prompt": "Run nightly health check",
+        "message": "scheduled run"
+      },
+      "canonicalJson": "{\"definition\":{\"cron\":\"0 3 * * *\",\"enabled\":true,\"timezone\":\"UTC\"},\"message\":\"scheduled run\",\"prompt\":\"Run nightly health check\"}",
+      "contentDigest": "e272432ac2609ba1fb585119140d9af4def4e5eef91a707b90b5afda148d877e",
+      "ledgerPosition": 0,
+      "ledgerHead": "2121212121212121212121212121212121212121212121212121212121212121",
+      "signingBytesHex": "6c6f64792d653265652f657865637574696f6e2d696e74656e742f763200032121212121212121212121212121212121212121212121212121212121212121000a77735f30314a54455354000a6d616368696e652fc3a900117363686564756c653a73636865642d303100086465636c2d303031e272432ac2609ba1fb585119140d9af4def4e5eef91a707b90b5afda148d877e00000000000000002121212121212121212121212121212121212121212121212121212121212121",
+      "signature": "6ad39087fbd222c21d58153b56050be6e4efd28745f263cfc0f3ae5c4cbfcc0bcd6db924c141e2790dd2b6be4e5f1b937f070b26837f464844f1736678aebbb482231bc8da3cc887728a51694a4f243fa32c77813211a11bd48b597e4cd3ae17",
+      "recordHex": "0203f0715332ec14684e3bf9e599ba9bb1168adb974bdfda391a0574805303b229cc000000000000000021212121212121212121212121212121212121212121212121212121212121216ad39087fbd222c21d58153b56050be6e4efd28745f263cfc0f3ae5c4cbfcc0bcd6db924c141e2790dd2b6be4e5f1b937f070b26837f464844f1736678aebbb482231bc8da3cc887728a51694a4f243fa32c77813211a11bd48b597e4cd3ae17",
+      "recordBase64url": "AgPwcVMy7BRoTjv55Zm6m7EWituXS9_aORoFdIBTA7IpzAAAAAAAAAAAISEhISEhISEhISEhISEhISEhISEhISEhISEhISEhISFq05CH-9Iiwh1YFTtWBQvm5O_Sh0XyY8_A865cTL_MC81tuSTBQeJ5DdK2vk5fG5N_Bwsmg39GSETxc2Z4rru0giMbyNo8yIdyilFpSk8kP6Msd4EyEaEb1ItZfkzTrhc"
+    }
+  ],
+  "invalidCases": [
+    {
+      "name": "tampered-ledger-position",
+      "reason": "Modifying ledgerPosition from 129 to 130 invalidates signature",
+      "recordHex": "0201f0715332ec14684e3bf9e599ba9bb1168adb974bdfda391a0574805303b229cc000000000000008229292929292929292929292929292929292929292929292929292929292929298f1f91b878c6fff9b90e851e23250134d99d47ccb613749d6cf73106a8202c5c0c6604b739e253e29a1f257b17ceb7661d4e269730ad8567802bd8750080df8a19203c75d328aa6bd6b56cd8911146959b7cd241f3c6421da523cc1d8b1786c8"
+    },
+    {
+      "name": "wrong-domain-v1",
+      "reason": "Signed under retired lody-e2ee/execution-intent/v1\\0 instead of /v2\\0",
+      "recordHex": "0201f0715332ec14684e3bf9e599ba9bb1168adb974bdfda391a0574805303b229cc00000000000000812929292929292929292929292929292929292929292929292929292929292929e330740d44be19b897852af02415e6ec75ad743103c7823b5842bb26c829301c2e9e7e56908a655ed3955598bee6ca4c61ce805e6285481e054d0160ed1b1ce437625b229e5b85732959bfe6f0f2f43388df796d9f8482205d6d0dede80fb13f"
+    },
+    {
+      "name": "wrong-record-version-1",
+      "reason": "Stored record version must be 2, not retired 1 (\u00a714.2)",
+      "recordHex": "0101f0715332ec14684e3bf9e599ba9bb1168adb974bdfda391a0574805303b229cc000000000000008129292929292929292929292929292929292929292929292929292929292929298f1f91b878c6fff9b90e851e23250134d99d47ccb613749d6cf73106a8202c5c0c6604b739e253e29a1f257b17ceb7661d4e269730ad8567802bd8750080df8a19203c75d328aa6bd6b56cd8911146959b7cd241f3c6421da523cc1d8b1786c8"
+    },
+    {
+      "name": "out-of-bounds-kind-4",
+      "reason": "Intent kind must be 1, 2, or 3; kind 4 is invalid (\u00a714.2)",
+      "recordHex": "0204f0715332ec14684e3bf9e599ba9bb1168adb974bdfda391a0574805303b229cc000000000000008129292929292929292929292929292929292929292929292929292929292929298f1f91b878c6fff9b90e851e23250134d99d47ccb613749d6cf73106a8202c5c0c6604b739e253e29a1f257b17ceb7661d4e269730ad8567802bd8750080df8a19203c75d328aa6bd6b56cd8911146959b7cd241f3c6421da523cc1d8b1786c8"
+    },
+    {
+      "name": "out-of-bounds-ledger-position-2-pow-53",
+      "reason": "ledgerPosition 2^53 exceeds JS safe-integer limit 2^53 - 1 (\u00a714.1)",
+      "recordHex": "0201f0715332ec14684e3bf9e599ba9bb1168adb974bdfda391a0574805303b229cc002000000000000029292929292929292929292929292929292929292929292929292929292929298f1f91b878c6fff9b90e851e23250134d99d47ccb613749d6cf73106a8202c5c0c6604b739e253e29a1f257b17ceb7661d4e269730ad8567802bd8750080df8a19203c75d328aa6bd6b56cd8911146959b7cd241f3c6421da523cc1d8b1786c8"
+    },
+    {
+      "name": "high-s-signature",
+      "reason": "Mathematically valid ECDSA (r, n - s) must be rejected by low-S rule",
+      "recordHex": "0201f0715332ec14684e3bf9e599ba9bb1168adb974bdfda391a0574805303b229cc000000000000008129292929292929292929292929292929292929292929292929292929292929298f1f91b878c6fff9b90e851e23250134d99d47ccb613749d6cf73106a8202c5c0c6604b739e253e29a1f257b17ceb766e2b1d968cf527a987fd4278aff7f2075e6dfc38a2cd75593f0ade0a96325e749bc9d3b7054ea655d47c84d4d41ada2ab"
+    },
+    {
+      "name": "non-canonical-base64url-trailing-bits",
+      "reason": "227-char base64url with non-zero trailing bits fails decode/re-encode equality (\u00a714.2)",
+      "recordBase64url": "AgHwcVMy7BRoTjv55Zm6m7EWituXS9_aORoFdIBTA7IpzAAAAAAAAACBKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSmPH5G4eMb_-bkOhR4jJQE02Z1HzLYTdJ1s9zEGqCAsXAxmBLc54lPimh8lexfOt2YdTiaXMK2FZ4Ar2HUAgN-KGSA8ddMoqmvWtWzYkRFGlZt80kHzxkIdpSPMHYsXhsh"
+    },
+    {
+      "name": "padded-base64url-228-chars",
+      "reason": "Padded base64url (228 chars) must be rejected; exact 227 unpadded chars required (\u00a714.2)",
+      "recordBase64url": "AgHwcVMy7BRoTjv55Zm6m7EWituXS9_aORoFdIBTA7IpzAAAAAAAAACBKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSkpKSmPH5G4eMb_-bkOhR4jJQE02Z1HzLYTdJ1s9zEGqCAsXAxmBLc54lPimh8lexfOt2YdTiaXMK2FZ4Ar2HUAgN-KGSA8ddMoqmvWtWzYkRFGlZt80kHzxkIdpSPMHYsXhsg="
+    },
+    {
+      "name": "truncated-record-169b",
+      "reason": "Stored record must be exact 170 bytes",
+      "recordHex": "0201f0715332ec14684e3bf9e599ba9bb1168adb974bdfda391a0574805303b229cc000000000000008129292929292929292929292929292929292929292929292929292929292929298f1f91b878c6fff9b90e851e23250134d99d47ccb613749d6cf73106a8202c5c0c6604b739e253e29a1f257b17ceb7661d4e269730ad8567802bd8750080df8a19203c75d328aa6bd6b56cd8911146959b7cd241f3c6421da523cc1d8b1786"
+    }
+  ]
+}
