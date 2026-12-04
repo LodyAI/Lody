@@ -100,8 +100,8 @@ index still references them. One workspace's progress does not advance another.
 
 Expose paired, current envelope available and recoverable as separate states.
 Recoverable requires active ledger R, an actually decryptable R package whose
-genesis is this workspace's genesis and whose pinned head and length lie on the
-device's verified ledger, and a current key whose commitment was checked. Keep last test
+genesis and membership match this workspace, and a current key whose commitment
+was checked. The package's pinned head and length serve the restore replay, not this check. Keep last test
 time and tested epoch separately; a successful old test does not cover a later
 epoch. The user may explicitly skip setup after acknowledging recovery-path loss.
 
