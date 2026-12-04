@@ -790,6 +790,24 @@ describe('Chat-mode schedules carry no project', () => {
     ).rejects.toThrow('interrupted publication');
     expect(published('guarded')?.activationId).toBe('activation-2');
     interruptPublication = false;
+    await expect(
+      repository.save({
+        ...edit('guarded'),
+        draft: { ...chatDraft(), title: 'Retitled again' },
+        now: 5,
+        activationId: 'activation-4',
+        activityId: 'edit-y',
+        expectedActivationId: 'activation-3',
+      })
+    ).rejects.toThrow('Schedule changed');
+    await repository.save({
+      ...edit('guarded'),
+      now: 4,
+      activationId: 'activation-3',
+      activityId: 'edit-x',
+      expectedActivationId: 'activation-2',
+    });
+    expect(published('guarded')?.activationId).toBe('activation-3');
     await repository.save({
       ...edit('guarded'),
       draft: { ...chatDraft(), title: 'Retitled again' },
@@ -871,17 +889,18 @@ describe('Chat-mode schedules carry no project', () => {
     ).rejects.toThrow('Schedule changed');
     expect(published().activationId).toBe('activation-2');
     expect((await repository.read('guarded'))?.definition.enabled).toBe(true);
-    await repository.save({
-      scheduleId: 'guarded',
-      draft: { ...chatDraft(), title: 'Renamed after resume' },
-      actorId: 'owner',
-      now: 5,
-      activationId: 'activation-5',
-      activityId: 'edit-2',
-      expectedActivationId: 'activation-3',
-    });
-    expect(published().activationId).toBe('activation-5');
-    expect((await repository.read('guarded'))?.definition.title).toBe('Renamed after resume');
+    await expect(
+      repository.save({
+        scheduleId: 'guarded',
+        draft: { ...chatDraft(), title: 'Renamed after resume' },
+        actorId: 'owner',
+        now: 5,
+        activationId: 'activation-5',
+        activityId: 'edit-2',
+        expectedActivationId: 'activation-3',
+      })
+    ).rejects.toThrow('Schedule changed');
+    expect(published().activationId).toBe('activation-2');
   });
 
   it('purges terminal one-time messages after retention and retries a busy purge', async () => {

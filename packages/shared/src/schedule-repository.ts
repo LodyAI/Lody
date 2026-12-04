@@ -198,18 +198,12 @@ export class ScheduleRepository {
           scheduleRegistryKeys.schedule(row.scheduleId)
         ) as { activationId?: string } | undefined;
         const documentVersion = current?.definition.activationId;
-        const publishPending =
-          documentVersion !== undefined &&
-          documentVersion === expectedActivationId &&
-          published?.activationId !== undefined &&
-          published.activationId === current?.timeline.at(-1)?.baseActivationId;
         const documentMoved =
           documentVersion !== expectedActivationId &&
           !(replayActivationId !== undefined && documentVersion === replayActivationId);
         const rowMoved =
           published?.activationId !== expectedActivationId &&
-          !(replayActivationId !== undefined && published?.activationId === replayActivationId) &&
-          !publishPending;
+          !(replayActivationId !== undefined && published?.activationId === replayActivationId);
         if (documentMoved || rowMoved)
           throw new ScheduleChangedError('Schedule changed since this edit was started');
       }
@@ -370,7 +364,6 @@ export class ScheduleRepository {
       actorId: args.actorId,
       createdAt: args.now,
       activationId: definition.activationId,
-      baseActivationId: previous?.definition.activationId,
     });
     const document = {
       definition,
@@ -414,7 +407,6 @@ export class ScheduleRepository {
       );
       return;
     }
-    const resumeBase = document.definition.activationId;
     document.definition = {
       ...document.definition,
       enabled: args.enabled,
@@ -430,7 +422,6 @@ export class ScheduleRepository {
         actorId: args.actorId,
         createdAt: args.now,
         activationId: args.activationId,
-        baseActivationId: resumeBase,
       })
     );
     await this.write(document, !args.enabled, undefined, args.expectedActivationId);

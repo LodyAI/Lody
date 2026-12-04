@@ -1,4 +1,11 @@
 import { describe, expect, it, beforeAll, vi } from 'vitest';
+import { LoroDoc } from 'loro-crdt';
+import {
+  scheduleRegistryKeys,
+  type ScheduleRepositoryPort,
+} from '@lody/shared';
+import { ScheduleRepository } from '@lody/shared/schedule-repository';
+import { withPendingScheduleWrite } from '../src/lib/pending-schedule-write';
 import {
   ScheduleAgentSchema,
   type AgentConfigMeta,
@@ -578,6 +585,86 @@ describe('schedule-write-sync', () => {
       'created'
     );
     await cache.disposeAll();
+  });
+});
+
+describe('pending schedule write retry', () => {
+  const draft = {
+    title: 'Test',
+    machineId: 'machine',
+    trigger: { kind: 'interval', everyMs: 60_000, anchorAt: '2026-01-01T00:00:00Z' },
+    misfirePolicy: { kind: 'skip' },
+    overlapPolicy: 'queue_one',
+    agent: { agentConfigId: 'agent', modeId: 'safe' },
+    retryPolicy: { dispatchMaxAttempts: 5, dispatchMaxAgeMs: 86_400_000 },
+    prompt: 'hello',
+  } as const;
+
+  it('the next write attempt replays a failed write so an interrupted publish completes', async () => {
+    const docs = new Map<string, LoroDoc>();
+    const rows = new Map<string, unknown>();
+    let interruptPublication = false;
+    const port: ScheduleRepositoryPort = {
+      openPersistedDoc: async (id) => {
+        if (!docs.has(id)) docs.set(id, new LoroDoc());
+        return { doc: docs.get(id)! };
+      },
+      openFlockDoc: async () => ({
+        flock: {
+          scan: () => [...rows].map(([key, value]) => ({ key: JSON.parse(key), value })),
+          get: (key) => rows.get(JSON.stringify(key)),
+          set: (key, value) => {
+            if (interruptPublication) throw new Error('interrupted publication');
+            rows.set(JSON.stringify(key), value);
+          },
+        },
+      }),
+      flush: async () => {},
+    };
+    const open = () => new ScheduleRepository(port, 'workspace' as never);
+    const rowFor = () =>
+      rows.get(JSON.stringify(scheduleRegistryKeys.schedule('guarded'))) as
+        | { activationId: string }
+        | undefined;
+    await open().save({
+      scheduleId: 'guarded',
+      draft,
+      actorId: 'owner',
+      now: 1,
+      activationId: 'activation-1',
+      activityId: 'created',
+      create: true,
+    });
+    const edit = {
+      scheduleId: 'guarded',
+      draft: { ...draft, title: 'Retitled' },
+      actorId: 'owner',
+      now: 2,
+      activationId: 'activation-2',
+      activityId: 'edit',
+      expectedActivationId: 'activation-1',
+    };
+    interruptPublication = true;
+    await expect(
+      withPendingScheduleWrite('workspace:guarded:editor', () => open().save(edit))
+    ).rejects.toThrow('interrupted publication');
+    expect(rowFor()?.activationId).toBe('activation-1');
+    interruptPublication = false;
+    // A remounted editor saves a fresh operation based on the moved document;
+    // the replayed failure finishes the interrupted publish first.
+    await withPendingScheduleWrite('workspace:guarded:editor', () =>
+      open().save({
+        ...edit,
+        draft: { ...draft, title: 'Retitled again' },
+        now: 3,
+        activationId: 'activation-3',
+        activityId: 'edit-2',
+        expectedActivationId: 'activation-2',
+      })
+    );
+    expect(rowFor()?.activationId).toBe('activation-3');
+    const current = await open().read('guarded');
+    expect(current?.definition.title).toBe('Retitled again');
   });
 });
 

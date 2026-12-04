@@ -150,6 +150,7 @@ import {
 } from './message-queue';
 import { useTranslation } from 'react-i18next';
 import { toast } from '@/lib/toast';
+import { withPendingScheduleWrite } from '@/lib/pending-schedule-write';
 import type {
   LocalProjectId,
   LineChange,
@@ -6580,27 +6581,31 @@ export const SessionChatInterface = memo(
         setScheduledTimeEdit(null);
         const definition = document.definition;
         try {
-          await saveScheduledMessage({
-            runtime,
-            actorId: currentUser.id,
-            scheduleId: item.scheduleId,
-            activationId: uuidv4(),
-            activityId: uuidv4(),
-            create: false,
-            expectedActivationId: document.definition.activationId,
-            draft: {
-              title: definition.title,
-              machineId: definition.machineId,
-              agent: definition.agent,
-              destination: definition.destination,
-              misfirePolicy: definition.misfirePolicy,
-              overlapPolicy: definition.overlapPolicy,
-              retryPolicy: definition.retryPolicy,
-              prompt: document.prompt,
-              ...(document.message ? { message: document.message } : {}),
-              trigger: { kind: 'once', at },
-            },
-          });
+          await withPendingScheduleWrite(
+            `${runtime.workspaceId}:${item.scheduleId}:message`,
+            () =>
+              saveScheduledMessage({
+                runtime,
+                actorId: currentUser.id,
+                scheduleId: item.scheduleId,
+                activationId: uuidv4(),
+                activityId: uuidv4(),
+                create: false,
+                expectedActivationId: document.definition.activationId,
+                draft: {
+                  title: definition.title,
+                  machineId: definition.machineId,
+                  agent: definition.agent,
+                  destination: definition.destination,
+                  misfirePolicy: definition.misfirePolicy,
+                  overlapPolicy: definition.overlapPolicy,
+                  retryPolicy: definition.retryPolicy,
+                  prompt: document.prompt,
+                  ...(document.message ? { message: document.message } : {}),
+                  trigger: { kind: 'once', at },
+                },
+              })
+          );
         } catch (error) {
           toast.error(
             error instanceof Error && error.name === 'ScheduleChangedError'

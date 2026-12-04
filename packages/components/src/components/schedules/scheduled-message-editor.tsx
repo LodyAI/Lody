@@ -1,4 +1,5 @@
 import { getDroppedFileLocalPath } from '@/lib/dropped-local-path';
+import { withPendingScheduleWrite } from '@/lib/pending-schedule-write';
 import { space } from '@lody/ui/tokens/scales.stylex';
 import { useRef, useState } from 'react';
 import { useAtomValue } from 'jotai';
@@ -161,26 +162,30 @@ export function ScheduledMessageEditor({
           overlapPolicy,
           retryPolicy,
         } = document.definition;
-        await saveScheduledMessage({
-          runtime,
-          actorId: user.id,
-          scheduleId,
-          ...identity,
-          create: false,
-          expectedActivationId: document.definition.activationId,
-          draft: {
-            title,
-            machineId,
-            agent,
-            destination,
-            misfirePolicy,
-            overlapPolicy,
-            retryPolicy,
-            prompt: text,
-            message,
-            trigger: { kind: 'once', at },
-          },
-        });
+        await withPendingScheduleWrite(
+          `${runtime.workspaceId}:${scheduleId}:message`,
+          () =>
+            saveScheduledMessage({
+              runtime,
+              actorId: user.id,
+              scheduleId,
+              ...identity,
+              create: false,
+              expectedActivationId: document.definition.activationId,
+              draft: {
+                title,
+                machineId,
+                agent,
+                destination,
+                misfirePolicy,
+                overlapPolicy,
+                retryPolicy,
+                prompt: text,
+                message,
+                trigger: { kind: 'once', at },
+              },
+            })
+        );
       });
       onSaved();
     } catch (cause) {

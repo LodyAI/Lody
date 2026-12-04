@@ -2,6 +2,7 @@ import { useGithubWorkspaceQuery } from '@/hooks/use-github-workspace';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import { ScheduleMentionForm } from './schedule-mention-form';
 import { resolveLinkedWorkspaceGitHubRepo } from '@/lib/session-repo';
+import { withPendingScheduleWrite } from '@/lib/pending-schedule-write';
 import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
 import { WorkspaceFeatureNotice } from '@/components/workspace-feature-notice';
 import { ScheduledMessageEditor } from './scheduled-message-editor';
@@ -341,16 +342,20 @@ function SupportedSchedulesWorkspace({
         throw new Error(
           t('schedules.upgrade', 'Update the target machine’s CLI to edit schedules.')
         );
-      await runtime!.withScheduleStore(row.scheduleId, () =>
-        repository.setEnabled({
-          scheduleId: row.scheduleId,
-          enabled: !row.enabled,
-          actorId: user.id,
-          now: getServerNow(),
-          activationId: uuid(),
-          requestId: uuid(),
-          expectedActivationId: row.activationId,
-        })
+      await withPendingScheduleWrite(
+        `${runtime!.workspaceId}:${row.scheduleId}:toggle`,
+        () =>
+          runtime!.withScheduleStore(row.scheduleId, () =>
+            repository.setEnabled({
+              scheduleId: row.scheduleId,
+              enabled: !row.enabled,
+              actorId: user.id,
+              now: getServerNow(),
+              activationId: uuid(),
+              requestId: uuid(),
+              expectedActivationId: row.activationId,
+            })
+          )
       );
     };
     // Resuming does not re-ask about the permission mode. The mode is chosen and
@@ -600,16 +605,20 @@ function SupportedSchedulesWorkspace({
   };
   const cancelMessage = (row: ScheduleRegistryRow) => async () => {
     if (!repository || !user) return;
-    await runtime!.withScheduleStore(row.scheduleId, () =>
-      repository.setEnabled({
-        scheduleId: row.scheduleId,
-        actorId: user.id,
-        enabled: false,
-        now: getServerNow(),
-        activationId: uuid(),
-        requestId: uuid(),
-        expectedActivationId: row.activationId,
-      })
+    await withPendingScheduleWrite(
+      `${runtime!.workspaceId}:${row.scheduleId}:cancel`,
+      () =>
+        runtime!.withScheduleStore(row.scheduleId, () =>
+          repository.setEnabled({
+            scheduleId: row.scheduleId,
+            actorId: user.id,
+            enabled: false,
+            now: getServerNow(),
+            activationId: uuid(),
+            requestId: uuid(),
+            expectedActivationId: row.activationId,
+          })
+        )
     );
   };
   // From the list, idle or new-chat schedules start at once with a toast;
@@ -1248,33 +1257,37 @@ function ScheduleEditor({
     try {
       const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
       const savedAgent = reconcileScheduleAgentRunRef(agent, selected, machine);
-      await runtime.withScheduleStore(
-        identity.scheduleId,
+      await withPendingScheduleWrite(
+        `${runtime.workspaceId}:${identity.scheduleId}:editor`,
         () =>
-          new ScheduleRepository(runtime.repo, runtime.workspaceId, {
-            protectedContent: runtime.contentMode === 'e2ee',
-            signDeclaration: runtime.signScheduleDeclaration,
-          }).save({
-            ...identity,
-            actorId: user.id,
-            now: getServerNow(),
-            create: !document,
-            expectedActivationId: document?.definition.activationId,
-            draft: {
-              title: value.title,
-              prompt: value.prompt,
-              trigger: value.trigger,
-              machineId: selected.machineId,
-              agent: savedAgent,
-              ...(project && destination.kind === 'new_session' ? { project } : {}),
-              ...(mcpServerIds !== undefined ? { mcpServerIds } : {}),
-              destination,
-              misfirePolicy: { kind: value.misfire },
-              overlapPolicy: value.overlap,
-              retryPolicy: { dispatchMaxAttempts: 5, dispatchMaxAgeMs: 86_400_000 },
-            },
-          }),
-        { create: !document }
+          runtime.withScheduleStore(
+            identity.scheduleId,
+            () =>
+              new ScheduleRepository(runtime.repo, runtime.workspaceId, {
+                protectedContent: runtime.contentMode === 'e2ee',
+                signDeclaration: runtime.signScheduleDeclaration,
+              }).save({
+                ...identity,
+                actorId: user.id,
+                now: getServerNow(),
+                create: !document,
+                expectedActivationId: document?.definition.activationId,
+                draft: {
+                  title: value.title,
+                  prompt: value.prompt,
+                  trigger: value.trigger,
+                  machineId: selected.machineId,
+                  agent: savedAgent,
+                  ...(project && destination.kind === 'new_session' ? { project } : {}),
+                  ...(mcpServerIds !== undefined ? { mcpServerIds } : {}),
+                  destination,
+                  misfirePolicy: { kind: value.misfire },
+                  overlapPolicy: value.overlap,
+                  retryPolicy: { dispatchMaxAttempts: 5, dispatchMaxAgeMs: 86_400_000 },
+                },
+              }),
+            { create: !document }
+          )
       );
       onSaved(identity.scheduleId);
     } catch (e) {
