@@ -18,6 +18,7 @@ import {
   type AccountPairingStore,
 } from '../src/account-pairing';
 import { accountPairingStoreChecks } from './account-pairing-store-contract';
+import { pairingEvidence, syntheticRecord } from './pairing-evidence';
 
 /** The product's exact access-loss results only, as `e2eeAccessLoss` recognizes them. */
 const exactAccessLoss = (error: unknown) =>
@@ -280,9 +281,7 @@ describe('portable account pairing workflow', () => {
               genesis: new Uint8Array(32).fill(hint.workspaceId === 'w1' ? 0x11 : 0x22),
               identity: () =>
                 Effect.succeed({
-                  signingPublicKey: new Uint8Array(32).fill(0x30),
-                  encryptionPublicKey: new Uint8Array(1216).fill(0x40),
-                  possessionProof: new Uint8Array(64).fill(0x50),
+                  possessionEvidence: pairingEvidence(0x30),
                   credentialHash: new Uint8Array(32).fill(0x60),
                 }),
               accept: () => Effect.void,
@@ -577,9 +576,7 @@ describe('portable account pairing workflow', () => {
               genesis: fill(0x11),
               identity: () =>
                 Effect.succeed({
-                  signingPublicKey: fill(0x30),
-                  encryptionPublicKey: fill(0x40, 1216),
-                  possessionProof: fill(0x50, 64),
+                  possessionEvidence: pairingEvidence(0x30),
                   credentialHash: fill(0x60),
                 }),
               accept: () => Effect.sync(() => void installed.push('w1')),
@@ -600,8 +597,8 @@ describe('portable account pairing workflow', () => {
               workspaceId: 'w1',
               name: 'Alpha',
               genesis: fill(0x11),
-              signingPublicKey: fill(0x70),
-              sign: () => Effect.succeed({ requestId: 'admit-1', record: new Uint8Array([9, 9]) }),
+              deviceId: fill(0x70),
+              sign: () => Effect.succeed({ requestId: 'admit-1', record: syntheticRecord(9) }),
               append: () => Effect.void,
               invitation: () => Effect.succeed(invitation),
               access: () => Effect.succeed({ workspaceId: 'w1', credential: '99'.repeat(32) }),
@@ -1142,9 +1139,7 @@ describe('approval coverage across workspaces', () => {
             genesis: genesis[workspaceId],
             identity: () =>
               Effect.succeed({
-                signingPublicKey: fill(0x30 + index),
-                encryptionPublicKey: fill(0x40 + index, 1216),
-                possessionProof: fill(0x50 + index, 64),
+                possessionEvidence: pairingEvidence(0x30 + index),
                 credentialHash: fill(0x60 + index),
               }),
             accept: () =>
@@ -1178,9 +1173,9 @@ describe('approval coverage across workspaces', () => {
             workspaceId,
             name: workspaceId,
             genesis: genesis[workspaceId as 'w1' | 'w2'],
-            signingPublicKey: fill(0x70),
+            deviceId: fill(0x70),
             sign: () =>
-              Effect.succeed({ requestId: `admit-${workspaceId}`, record: new Uint8Array([9]) }),
+              Effect.succeed({ requestId: `admit-${workspaceId}`, record: syntheticRecord(9) }),
             append: () => Effect.void,
             invitation: () =>
               around(

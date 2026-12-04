@@ -75,11 +75,8 @@ describe('shared desktop and portable personal pairing proofs', () => {
       prepareDeviceAdmission({
         genesis: f.context.genesis,
         membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(10))),
-        encryptionPublicKey: Result.getOrThrow(
-          Bytes.encryptionPublicKey(Buffer.from(hpke.epoch.pkR, 'hex'))
-        ),
         kind: 'personal',
-        signer: f.phone.signer,
+        signer: f.phone.ledgerSigner,
       })
     );
     const credentialHash = sha256(new Uint8Array(32).fill(0x73));
@@ -94,10 +91,11 @@ describe('shared desktop and portable personal pairing proofs', () => {
     );
     const request = {
       ...offer,
+      deviceId: hex(f.phone.deviceId.toBytes()),
       signingPublicKey: hex(f.phone.raw),
       encryptionPublicKey: hpke.epoch.pkR,
       credentialHash: hex(credentialHash),
-      possessionSignature: hex(proof.possessionSignature.toBytes()),
+      possessionEvidence: hex(proof.evidence),
       bindingSignature: hex(bound.toBytes()),
       protection: 'os-keystore',
     };
@@ -114,7 +112,9 @@ describe('shared desktop and portable personal pairing proofs', () => {
       { signingPublicKey: hex(f.owner.raw) },
       { credentialHash: '55'.repeat(32) },
       { bindingSignature: '00'.repeat(64) },
-      { possessionSignature: '00'.repeat(64) },
+      // Evidence names another device's keys, or is not the device's own signature.
+      { deviceId: hex(f.owner.deviceId.toBytes()) },
+      { possessionEvidence: hex(proof.evidence).slice(0, -2) + '00' },
       { protection: 'file' },
     ])
       expect(Result.isFailure(verifyPersonalRequest(offer, encode({ ...request, ...wrong })))).toBe(
