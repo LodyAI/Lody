@@ -36,8 +36,8 @@ Verified against `specs/e2ee/whitepaper.md` (0.21), `specs/e2ee/formats-v1.md`, 
   D = genesis(32) || orgEpoch(u32be) || docEpoch(u16be) || u16be(len(resource)) || resource
   ```
   Document purposes (`1=doc-update`, `2=doc-snapshot`, `3=flock-update`, `4=flock-snapshot`, `10=roost-update`) derive a 32-byte `docKey` via HKDF-SHA-256 over `K_e` with `info = "lody-document-key/v1\0" || D`. Non-document purposes (`8=rpc-request`, `9=rpc-response`) derive separate 32-byte subkeys with `info = "lody-content-key/v1\0" || D || purposeCode`. HKDF is one-way, so sealing derived subkeys never exposes `K_e`.
-- **Stream ID vs HKDF encryption resource.** Existing code (`packages/shared/src/workspace-streams-content.ts`, `packages/loro-streams-rpc/src/e2ee-resource.ts`) maps each logical room to an HKDF `resource` that differs from its Loro Streams `streamId` (e.g. Roost stream `{w}:sh:{s}` encrypts under `roost:{w}:sh:{s}`, Flocks encrypt under `flock:{flockDocId}`, and RPC responses write to a per-requester stream `{w}:e2ee-rpc:res:<requesterDeviceIdHex>`). Grants MUST bind the exact HKDF `resource` (§2.3 table) so unwrapped keys match real clients. Attachments already use per-file random keys (`packages/shared/src/encrypted-attachment.ts`).
-- **Binding `grantId` without changing `ContentFrameV1` wire layout.** `formats-v1` §11.2 already supports optional `additionalData` (`0..1024 B`) authenticated in both AEAD AAD (`lody-content-aad-bound/v1\0`) and the device signature (`lody-content-signature-bound/v1\0`). Under capability 3, `kind = 3` write frames to granted sessions can carry `additionalData = "lody-e2ee/scoped-grant/v1\0" || grantId(16)` (`42 B`), binding each frame to one exact grant with zero v1 byte-layout change.
+- **Stream ID vs HKDF encryption resource.** Existing code (`packages/shared/src/workspace-streams-content.ts`, `packages/shared/src/loro-streams-routing.ts`, `packages/shared/src/preview-comment-types.ts`, `packages/loro-streams-rpc/src/e2ee-resource.ts`) maps each logical room to an HKDF `resource` that differs from its Loro Streams `streamId` (e.g. session doc `{w}:s:{s}` encrypts under `doc:session-{s}`, preview comments `{w}:pc:{s}` under `doc:preview-comment-{s}`, Roost `{w}:sh:{s}` under `roost:{w}:sh:{s}`, Flocks under `flock:{flockDocId}`, and RPC responses write to a per-requester stream `{w}:e2ee-rpc:res:<requesterDeviceIdHex>`). Grants MUST bind the exact HKDF `resource` (§2.3 table) so unwrapped keys match real clients. Attachments already use per-file random keys (`packages/shared/src/encrypted-attachment.ts`).
+- **Binding `grantId` without changing `ContentFrameV1` wire layout or overwriting SDK `additionalData`.** `formats-v1` §11.2 already supports optional `additionalData` (`0..1024 B`) authenticated in both AEAD AAD (`lody-content-aad-bound/v1\0`) and the device signature (`lody-content-signature-bound/v1\0`). Because transports like Roost already pass a 51-byte `lsce::envelope_aad` in `additionalData`, capability 3 defines a composite encoding committing **both** `grantId(16)` and the original SDK `baseAdditionalData` (§2.3), with the outer stream envelope carrying `scopedGrantId` so readers can reconstruct it before verifying — zero change to the inner `ContentFrameV1` wire layout.
 - **`docEpoch(u16be)` enables channel rotation on rekey.** `docEpoch` is already in `D` (HKDF) and `HeaderPrefix` (AEAD AAD and device signature), fixed to `0` in v1 (`unsupported-document-epoch`). Capability 3 uses `docEpoch` derived deterministically from the ledger to rotate `MachineFlock` and RPC channel keys on in-place rekey without a registry. Per-session `docEpoch` revocation is deferred beyond capability 3 v1.
 
 ### 1.3 Ledger, Merkle State Digest, and Snapshot Evolution
@@ -66,7 +66,10 @@ Until capability 3 is implemented, audited, and enabled, **E2EE workspaces MUST 
 - **Admission and in-place rekey (`tag 4`, `kind = 3`):**
   - Layout: `[4, 3, keyBundle, possessionDigest(32), machineId(bstr 1..256), replaces(deviceId(32) | null)]`.
   - Signer MUST be an active `personal` (`kind = 0`) device of an `owner` or `admin`.
-  - **Post-activation cross-kind `machineId` uniqueness (preserving v1 history):** Pre-`[9, [3]]` history (which may legally contain revoked-and-readmitted `kind = 1` entries with the same `machineId`) is preserved as-is. For any new `kind = 3` admission (`replaces == null`) after `[9, [3]]`, `machineId` MUST NOT match any active or historical `machineId` of any device kind (`kind = 1` or `kind = 3`) in the ledger, preventing reuse of a revoked `kind = 1` machine's `machineId` to obtain its old `MachineFlock` keys (an alternative is a separate `kind = 3` channel namespace; see Open Decisions).
+  - **Post-activation bidirectional cross-kind `machineId` uniqueness (preserving v1 history):** Pre-`[9, [3]]` pure-`kind = 1` history (which may legally contain revoked-and-readmitted `kind = 1` entries with the same `machineId`) is preserved as-is. After `[9, [3]]`, uniqueness is enforced in **both directions**:
+    - Any new `kind = 3` admission (`replaces == null`) MUST reject any `machineId` ever used (active or historical) by any `kind = 1` or `kind = 3` device.
+    - Any new `kind = 1` admission (`replaces == null`) MUST ALSO reject any `machineId` ever used (active or historical) by any `kind = 3` device (closing the reverse attack where a `tag 5`-revoked `kind = 3` machine could decrypt a newly admitted `kind = 1` machine's `MachineFlock` and RPC under the same `(orgEpoch, 0)` before rotation).
+    *(Alternative: a dedicated `kind = 3` channel resource namespace; see Open Decision 9.)*
   - **Atomic rekey and 16-bit `channelDocEpoch` bound:** When `replaces != null`, the replaced device MUST be an active `kind = 3` device with the same `machineId`. Atomic replacement preserves `generationId`, increments `replacementCount`, and preserves the active count. Because `docEpoch` is `u16be` (`0..65,535`), `replacementCount` MUST NOT wrap: at `replacementCount == 65,535`, further in-place atomic rekey is rejected (`invalid-operation` / `device-quota-exceeded`) and the admin must revoke and admit a new `machineId` identity.
   - Strict `KeyBundle` validation (`formats-v1` §3.1, including strict Ed25519 `transportPublicKey`) and global component-key uniqueness (§3.3) apply unchanged.
 - **Revocation, eviction, and honest post-revocation read semantics (`tag 12` and `tag 5`):**
@@ -115,9 +118,9 @@ Let `w = workspaceId`, `s = sessionId`, `m = machineId`, `m_b64 = unpadded-base6
 | MachineFlock | `{w}:mf:{m}` | `flock:{w}:mf:{m}` | `3` (`flock-update`), `4` (`flock-snapshot`) at `(orgEpoch, channelDocEpoch)` | Read/write (own machine only) |
 | Machine RPC request | `{w}:e2ee-rpc:req:{m_b64}` | `rpc:{m_b64}` | *(read only; `8` forbidden for write)* | Read-only (own request stream) |
 | Machine RPC response | `{w}:e2ee-rpc:res:{requesterDeviceIdHex}` | `rpc:{m_b64}` | `9` (`rpc-response`) at `(orgEpoch, channelDocEpoch)` | Write **bound to authorized pending request** (never wildcard `res:*`) |
-| Session doc | `{w}:s:{s}` | `doc:{w}:s:{s}` | `1` (`doc-update`), `2` (`doc-snapshot`) | Read-only or read-write per grant |
+| Session doc | `{w}:s:{s}` | `doc:session-{s}` | `1` (`doc-update`), `2` (`doc-snapshot`) | Read-only or read-write per grant |
 | Roost session history | `{w}:sh:{s}` | `roost:{w}:sh:{s}` | `10` (`roost-update`) only (no snapshots) | Read-only or read-write per grant |
-| Preview comments | `{w}:pc:{s}` | `doc:{w}:pc:{s}` | `1` (`doc-update`), `2` (`doc-snapshot`) | Read-only or read-write per grant |
+| Preview comments | `{w}:pc:{s}` | `doc:preview-comment-{s}` | `1` (`doc-update`), `2` (`doc-snapshot`) | Read-only or read-write per grant |
 | Code Collab file index *(separate shared resource)* | `{w}:fi:{ownerSessionId}`, `{w}:fis:{ownerSessionId}` | `flock:{w}:fi:{ownerSessionId}`, `flock:{w}:fis:{ownerSessionId}` | `3` (`flock-update`), `4` (`flock-snapshot`) | **Omitted by default for sub-sessions**; granted only if explicitly approved |
 
 - **Parent-session file index rule (P1-2):** For sub-sessions, `ownerSessionId` resolves to `parentSessionId` (`apps/cli/src/lib/message-handler.ts`), so `fi:`/`fis:` expose shared file trees and allow writes to a shared index. Granting a sub-session MUST omit `fi:`/`fis:` by default unless the user explicitly approves the shared parent index (or a sub-session-isolated index is used). Every signed grant explicitly enumerates the approved session and any separately approved shared resources.
@@ -126,44 +129,82 @@ Let `w = workspaceId`, `s = sessionId`, `m = machineId`, `m_b64 = unpadded-base6
 #### Sealed Key-Grant Envelope (`ScopedKeyGrantV1`), Mailbox, and Registry Ordering (P1-3, P1-4)
 
 - **Grantor rule:** Only an active `personal` (`kind = 0`) device may issue, renew, or close a grant (never `kind = 1` local machines, `guest`, `recovery`, or `kind = 3`). Any active Owner/Admin `kind = 0` device or the original grantor's `kind = 0` device may close a grant.
-- **Grant body** (canonical CBOR):
+- **Grant body** (canonical CBOR, separating machine-channel grants from session grants so `sessionId` is explicitly signed):
   ```text
-  ScopedKeyGrantBodyV1 = [
+  ScopedChannelGrantBodyV1 = [
     1,                // grantVersion = 1
+    1,                // grantKind = 1 (machine channel)
     genesis,          // bstr(32)
     grantId,          // bstr(16)
     grantorDeviceId,  // bstr(32) (must be active kind = 0)
     granteeDeviceId,  // bstr(32) (must be active kind = 3)
     granteeMachineId, // bstr(1..256), strict UTF-8
     orgEpoch,         // uint (u32)
-    access,           // uint (1 = read-only, 2 = read-write)
     expiresAt,        // uint (Unix UTC ms)
     ledgerPosition,   // uint (u64)
     ledgerHead,       // bstr(32)
     entries,          // array(1..N) of [hkdfResource(tstr), purposeScope(uint), docEpoch(u16), keyCheck(bstr(32))]
   ]
+
+  ScopedSessionGrantBodyV1 = [
+    1,                // grantVersion = 1
+    2,                // grantKind = 2 (session)
+    genesis,          // bstr(32)
+    grantId,          // bstr(16)
+    grantorDeviceId,  // bstr(32) (must be active kind = 0)
+    granteeDeviceId,  // bstr(32) (must be active kind = 3)
+    granteeMachineId, // bstr(1..256), strict UTF-8
+    sessionId,        // tstr: explicitly bound approved session ID
+    orgEpoch,         // uint (u32)
+    access,           // uint (1 = read-only, 2 = read-write)
+    expiresAt,        // uint (Unix UTC ms)
+    ledgerPosition,   // uint (u64)
+    ledgerHead,       // bstr(32)
+    entries,          // array(1..N) of [hkdfResource(tstr), purposeScope(uint), docEpoch(u16), keyCheck(bstr(32))]
+                      // (session's own resources: doc:session-{s}, roost:{w}:sh:{s}, doc:preview-comment-{s})
+    sharedEntries,    // array(0..M) of [hkdfResource(tstr), purposeScope(uint), docEpoch(u16), keyCheck(bstr(32))]
+                      // (separately approved shared resources, e.g. parent flock:{w}:fi:{owner} / fis:{owner})
+  ]
   ```
-  where `entries` is strictly sorted by `(hkdfResource, purposeScope, docEpoch)`, enforces the hard resource allowlist above, carries exact HKDF `resource` strings (not raw stream IDs), and binds `keyCheck = SHA-256("lody-e2ee/scoped-subkey-check/v1\0" || genesis || hkdfResource || purposeScope || orgEpoch || docEpoch || subkey)`. The grantee verifies freshness and fork-claim rules on `(ledgerPosition, ledgerHead)`.
-- **Sealed payload & envelope signature:** `XWingSealedBox` (`formats-v1` §19.1, `info = "lody-e2ee/scoped-key-grant/v1\0"`, `aad = encodeCbor(ScopedKeyGrantBodyV1)`) sealing concatenated 32-byte subkeys in `entries` order, signed by `grantorDeviceId` with ECDSA-P384 (`96 B`, low-S) over `"lody-e2ee/scoped-key-grant/v1\0" || encodeCbor(ScopedKeyGrantBodyV1) || sealedBox`.
-- **Existing-session historical visibility (P1-4, Open Decision 2):** When granting an existing session spanning earlier `orgEpoch`s (where Roost forbids snapshots) or earlier frames in the current `orgEpoch`, owner chooses between: (a) explicit historical-epoch selection (issuing one `ScopedKeyGrantV1` per selected `orgEpoch`, acknowledging that granting the current `orgEpoch` also exposes pre-grant frames in that epoch), vs (b) post-handoff-only access (requiring a separate handoff summary payload or deferred per-session `docEpoch` boundary).
+  where `entries` and `sharedEntries` are strictly sorted by `(hkdfResource, purposeScope, docEpoch)`, enforce the hard resource allowlist above, carry exact HKDF `resource` strings (not raw stream IDs), and bind `keyCheck = SHA-256("lody-e2ee/scoped-subkey-check/v1\0" || genesis || hkdfResource || purposeScope || orgEpoch || docEpoch || subkey)`. The invoking client's pre-dispatch check (§2.2) verifies `sessionId` directly from `ScopedSessionGrantBodyV1`. The grantee verifies freshness and fork-claim rules on `(ledgerPosition, ledgerHead)`.
+- **Sealed payload & envelope signature:** `XWingSealedBox` (`formats-v1` §19.1, `info = "lody-e2ee/scoped-key-grant/v1\0"`, `aad = encodeCbor(grantBody)`) sealing concatenated 32-byte subkeys in `entries` followed by `sharedEntries` order, signed by `grantorDeviceId` with ECDSA-P384 (`96 B`, low-S) over `"lody-e2ee/scoped-key-grant/v1\0" || encodeCbor(grantBody) || sealedBox`.
+- **Existing-session historical visibility (P1-4, Open Decision 2):** When granting an existing session spanning earlier `orgEpoch`s (where Roost forbids snapshots) or earlier frames in the current `orgEpoch`, owner chooses among: (a) explicit historical-epoch selection (issuing one `ScopedKeyGrantV1` per selected `orgEpoch`, acknowledging that granting the current `orgEpoch` also exposes pre-grant frames in that epoch), (b) **summary-only handoff** (sending a handoff summary payload over the machine channel without delivering the original session's `docKey` at all), or (c) **continuous read-write with an isolated post-handoff key** (advancing to an independent post-handoff key boundary or new session stream, explicitly defining what history the first post-handoff snapshot includes so raw pre-handoff ciphertext stays unreadable).
 - **Write-ahead ordering between registry and mailbox (P1-3):**
   - Grants are delivered via a `K_e`-independent backend mailbox keyed by `(genesis, granteeDeviceId)` (eliminating post-rotation renewal deadlock; initial channel grants are posted immediately at admission/rekey).
   - **Strict ordering (idempotent by `grantId`):** The `kind = 0` grantor MUST persist the verifiable grant entry in the member-readable, cloud-machine-unreadable grant registry (e.g., `WorkspaceFlock`) and submit the signed public grant metadata **before** the mailbox permits pickup of the sealed `ScopedKeyGrantV1` envelope. Audit records distinguish `"granted"` from `"picked-up"`.
   - Renewal MUST re-check current eligibility of the session, grantor, and grantee `kind = 3` device. If owner chooses not to register `read-only` grants in the registry, audit and auto-renewal guarantees are explicitly scoped to `read-write` grants only.
 
-#### `grantId` Frame Binding, Write Notices, and Frame-Digest Close Records (P0-2, P0-3)
+#### `grantId` Frame Binding, Write Notices, and Pre-Revocation Frame-Digest Roots (P0-2, P0-3)
 
-- **Binding `kind = 3` writes to `grantId` via `ContentFrameV1` `additionalData`:** Every `kind = 3` content frame written to a granted session MUST set `additionalData = "lody-e2ee/scoped-grant/v1\0" || grantId(16)` (`42 B`), using the existing bound AAD and signature domains of `formats-v1` §11.2 (zero wire-layout change). This prevents frames from an earlier closed grant from being accepted under a later re-grant in the same `(orgEpoch, docEpoch)`.
-- **Write notice (`ScopedWriteGrantNoticeV1`):** For `read-write` grants (`access == 2`), the grantor signs `encodeCbor(ScopedKeyGrantBodyV1)` alone with a **composite control signature** (`ML-DSA-65 + ECDSA-P384`) under dedicated domain `"lody-e2ee/scoped-write-notice/v1\0"` and appends it to an append-only, signature-verified set (ignoring CRDT deletes).
+- **Composite `additionalData` binding `grantId` + SDK AAD (preserving Roost and inner `ContentFrameV1`):** Every `kind = 3` content frame written to a granted session MUST pass the following composite `additionalData` into `ContentFrameV1` (§11.2, zero inner wire-layout change):
+  ```text
+  ScopedFrameAdditionalData =
+    "lody-e2ee/scoped-grant-aad/v1\0" (30 B)
+    || grantId(16)
+    || u16be(len(baseAdditionalData))
+    || baseAdditionalData
+  ```
+  where `baseAdditionalData` is the room's existing SDK authentication data (e.g., Roost's 51-byte `lsce::envelope_aad`, or empty when the room has none; total `48 + len(baseAdditionalData) <= 1,024 B`). The outer stream envelope carries `scopedGrantId` (`16 B` / 32 hex chars) alongside the `ContentFrameV1` bytes so readers and gateways reconstruct `ScopedFrameAdditionalData` before verifying the `ContentFrameV1` signature and AEAD tag (any tampering with `scopedGrantId` fails verification). This prevents frames from an earlier closed grant from being replayed under a later re-grant in the same `(orgEpoch, docEpoch)`.
+- **Write notice (`ScopedWriteGrantNoticeV1`):** For `read-write` session grants (`access == 2`), the grantor signs `encodeCbor(ScopedSessionGrantBodyV1)` alone with a **composite control signature** (`ML-DSA-65 + ECDSA-P384`) under dedicated domain `"lody-e2ee/scoped-write-notice/v1\0"` and appends it to an append-only, signature-verified set (ignoring CRDT deletes).
 - **Honest write-cutoff boundary (P0-2):**
   - **Hard cutoff in capability 3 v1:** Only a **verified ledger epoch rotation (`K_e -> K_{e+1}`) or `kind = 3` revocation/rekey** is a cryptographically enforced write cutoff against operator + VM collusion.
   - **Mid-epoch explicit close:** Closing a grant mid-epoch while `kind = 3` remains active and `orgEpoch` has not rotated depends on **honest hosted-backend delivery** of the close record (a malicious backend withholding the close record could let a newly joined reader who only sees the original write notice accept writes until the next ledger rotation or revocation). Stronger mid-epoch collusion resistance requires anchoring close state in a verifiable continuous log (deferred beyond v1).
-- **Frame-digest close record (`ScopedGrantCloseV1`, P0-3):**
-  - When a grant closes (at rotation, revocation/rekey, or explicit close), a `kind = 0` personal device fetches and verifies the stream tail, then signs a **composite-signed** `ScopedGrantCloseV1` (`"lody-e2ee/scoped-grant-close/v1\0"`) binding `(genesis, grantId, granteeDeviceId, orgEpoch, docEpoch, ledgerPosition, ledgerHead)` and an **accepted frame-digest list or RFC 9162 Merkle digest root** where every entry binds `(genesis, hkdfResource, granteeDeviceId, grantId, orgEpoch, docEpoch, SHA-256(completeFrame))`. *(Loro peer counter ceilings are explicitly rejected because they do not bind specific frame content, snapshots do not prove per-update authorship, and Roost has no Loro peer counter.)*
-  - **Backfilling unverified historical frames:** If a legitimate pre-close frame was not yet visible to the closer when `ScopedGrantCloseV1` was signed, it may be admitted only via a subsequent **composite-signed close addendum** (`ScopedGrantCloseAddendumV1`) issued by an authorized `kind = 0` personal device after verifying that frame's signature, `grantId` binding, and workspace context — never via unverified cloud-machine or backend backfills.
-- **Reader verification rule:** Readers accept a `kind = 3` session frame ONLY when:
-  1. Its `additionalData` binds a valid `grantId` matching a composite-signed `ScopedWriteGrantNoticeV1` (`access == 2`) for `(hkdfResource, orgEpoch, docEpoch)` AND the signer is **currently active** on the verified ledger AND `orgEpoch` is the **current** verified org epoch (and no close record has been observed for `grantId`), **OR**
-  2. For a closed grant (or retired `orgEpoch` / revoked or rekeyed signer), the frame's exact digest is proven in a valid composite-signed `ScopedGrantCloseV1` (or `ScopedGrantCloseAddendumV1`) for that `(hkdfResource, granteeDeviceId, grantId, orgEpoch, docEpoch)`.
+- **Pre-revocation frame-digest root & post-hoc approval separation (P0-3):**
+  - To prove that historical frames existed **before** revocation/rotation (not signed after revocation and slipped in as "delayed delivery"), the revocation or rotation record itself (capability 3 extension on `tag 5 / 7 / 12`, or an immutable trusted commitment referenced by that ledger record) commits an RFC 9162 Merkle digest root `closedFramesRoot(32)` over all already-accepted pre-close `kind = 3` frames, where each leaf binds `(genesis, hkdfResource, granteeDeviceId, grantId, orgEpoch, docEpoch, SHA-256(completeFrame))`. When building `closedFramesRoot`, the closing `kind = 0` personal device MUST enforce the exact same signer identity and per-entry checks as live verification (`frame.signerDeviceId == notice.granteeDeviceId`, matching `(hkdfResource, purpose, docEpoch)` and `orgEpoch`).
+  - **Delayed pre-close frames vs post-revocation approvals:**
+    - After revocation/rotation, delayed frames may be backfilled as pre-close history **only** if they verify under `closedFramesRoot` with a valid Merkle inclusion proof.
+    - If a `kind = 0` personal device later chooses to accept content that was **not** under `closedFramesRoot`, it MUST NOT be disguised as pre-revocation history; it MUST be recorded as a distinct **new post-hoc user approval** (`ScopedPostHocApprovalV1`, composite-signed by that `kind = 0` personal device over the specific frame digest(s)), making the post-revocation approval explicit to every reader.
+  - *(Loro peer counter ceilings are explicitly rejected because they do not bind specific frame content, snapshots do not prove per-update authorship, and Roost has no Loro peer counter.)*
+- **Reader verification rule (P0-2 fix):** Readers accept a `kind = 3` session frame ONLY when:
+  1. **Live branch:**
+     - Outer `scopedGrantId` reconstructs `ScopedFrameAdditionalData` and `ContentFrameV1` signature + AEAD verify;
+     - A valid composite-signed `ScopedWriteGrantNoticeV1` (`access == 2`) exists for `grantId`;
+     - **`frame.signerDeviceId == notice.granteeDeviceId`** (prevents a `read-only` cloud machine from citing another machine's `read-write` `grantId`);
+     - The frame's `(hkdfResource, purpose, docEpoch)` matches a specific entry in `notice.entries` or `notice.sharedEntries`, and `frame.orgEpoch == notice.orgEpoch`;
+     - `frame.signerDeviceId` is **currently active** on the verified ledger, `frame.orgEpoch` is the **current** verified org epoch, `notice.expiresAt` is not expired, and no close record has been observed for `grantId`.
+  2. **Closed / historical branch:**
+     - Either the frame's exact leaf `(genesis, hkdfResource, frame.signerDeviceId, grantId, orgEpoch, docEpoch, SHA-256(completeFrame))` verifies via a Merkle inclusion proof against the `closedFramesRoot` committed by the ledger revocation/rotation record (with `frame.signerDeviceId == notice.granteeDeviceId`), **OR**
+     - It carries an explicit composite-signed `ScopedPostHocApprovalV1` by an authorized `kind = 0` personal device.
 - **Per-session `docEpoch` revocation (deferred):** Deferred past capability 3 v1; v1 uses ledger rotation (`tag 12` / `tag 7`) for session revocation and ledger-derived `channelDocEpoch` for rekey channel rotation.
 
 ### 2.4 Hosted Backend and Application Contract
@@ -202,8 +243,9 @@ Each item lists options and trade-offs:
    - *Option 2 (stricter isolation):* Writers immediately stop sealing under the old epoch upon verifying a `kind = 3` revocation (keeping drafts local until `K_{e+1}` installs). *Trade-off:* stronger cutoff on synced devices, reduced availability when `K_{e+1}` delivery is delayed (still bounded by unsynced devices' freshness).
    - *Rekey session keys:* Confirm rekey rotates channels automatically (`channelDocEpoch`) and requires re-granting sessions (never migrating keys locally), with suspected volume compromise paired with a `K_e` rotation.
 2. **Existing-session historical visibility on first grant (P1-4):**
-   - *Option A:* User selects at grant time whether to include historical `orgEpoch`s (issuing one grant per epoch, knowing current-epoch pre-grant frames are also readable). *Trade-off:* full session context on Roost/Loro without new crypto boundaries; exposes pre-grant history in granted epochs.
-   - *Option B:* Post-handoff-only access via a separate handoff summary payload (or deferred `docEpoch` boundary). *Trade-off:* zero pre-grant exposure, but the cloud machine cannot read full original history.
+   - *Option A (Explicit historical epochs):* User selects at grant time whether to include historical `orgEpoch`s (issuing one grant per epoch, knowing current-epoch pre-grant frames are also readable). *Trade-off:* full session context on Roost/Loro without new crypto boundaries; exposes pre-grant history in granted epochs.
+   - *Option B1 (Summary-only handoff):* Send a handoff summary payload over the machine channel without delivering the original session's `docKey` at all. *Trade-off:* zero original-session exposure, but the cloud machine cannot directly read or write the original session stream.
+   - *Option B2 (Continuous read-write with isolated post-handoff key):* Enable an independent post-handoff key boundary (or new post-handoff session stream) for continuous read-write, explicitly defining what user-selected state the first post-handoff snapshot contains. *Trade-off:* zero exposure of raw pre-handoff frames while keeping continuous read-write, at the cost of a new key boundary/stream handoff mechanism.
 3. **Parent-session file indexes (`fi:` / `fis:`) for sub-sessions (P1-2):**
    - *Option A (recommended):* Omit `fi:`/`fis:` by default when granting a sub-session; require explicit separate approval for shared parent indexes. *Trade-off:* prevents silent cross-session file-tree exposure; Code Collab index features on sub-sessions need an extra approval or sub-session-isolated index.
 4. **Grant registry location and `read-only` auditability (P1-3):**
@@ -216,8 +258,9 @@ Each item lists options and trade-offs:
    - Allow `kind = 3` to sign `kind = 2` (`machineInput`) ONLY for `targetMachineId == own machineId` inside an active `read-write` session (keeps session inbox, workflows, edit-and-resend, in-session automations working) vs disable all `kind = 3` intents in v1. Schedules remain off in v1 either way.
 8. **Workspace `kind = 3` quota & rekey accounting (P1-7):**
    - Suggested starting point: `<= 64` active and `<= 512` lifetime per workspace (separate from 4,096 org-key-holding active cap); decide whether atomic rekeys consume lifetime slots (noting `channelDocEpoch` hard-caps at `65,535` replacements regardless).
-9. **Post-activation `machineId` uniqueness vs separate `kind = 3` channel namespace (P1-7):**
-   - Enforce global cross-kind uniqueness for new `kind = 3` bindings after `[9, [3]]` (preserving pre-activation v1 history; recommended) vs namespacing `kind = 3` channel resources (`flock:{w}:smf:{m}`, `srpc:{m_b64}`).
+9. **Post-activation bidirectional `machineId` uniqueness vs separate `kind = 3` channel namespace (P1-7):**
+   - *Recommended:* Enforce bidirectional cross-kind historical uniqueness for new bindings after `[9, [3]]` (preserving pre-activation pure-`kind = 1` history, rejecting both `kind = 3` reusing any `kind = 1/3` ID and `kind = 1` reusing any `kind = 3` ID). *Trade-off:* keeps uniform `flock:{w}:mf:{m}` and `rpc:{m_b64}` names; requires checking historical `kind = 3` IDs during `kind = 1` admission.
+   - *Alternative:* Namespace `kind = 3` channel resources separately (`flock:{w}:smf:{m}`, `srpc:{m_b64}`). *Trade-off:* eliminates cross-kind key collision structurally without bidirectional ID checks, at the cost of a second channel naming convention.
 10. **Channel subkey renewal trigger after `K_e -> K_{e+1}` & `tag 13` disallow:**
     - Automatic channel subkey renewal by the rotating admin's client upon committing `K_{e+1}` (keeps unattended work alive; recommended) vs lazy renewal; confirm disallowing `kind = 3` from signing `tag 13`.
 
@@ -236,15 +279,15 @@ Capability 3 lands **after** the 0.21 migration (Phases 1–7); it does not bloc
 ### Specs and Formats to Revise or Add
 
 - **Spec revisions:** [whitepaper](../../../../specs/e2ee/whitepaper.md) (0.22+), [foundations](../../../../specs/e2ee-foundations.md), [machine sharing](../../../../specs/e2ee/machine-sharing.md), [execution freshness during a backend outage](../../../../specs/e2ee/execution-freshness-outage.md), [control-plane availability](../../../../specs/e2ee/control-plane-availability.md), [permission ledger](../../../../specs/e2ee/permission-ledger.zh.md).
-- **New byte-layout Spec:** `kind = 3` admission/replacement/revocation (`tag 4 / 5 / 12`), `possess-scoped/v1`, `stateDigestVersion = 2`, `SnapshotV8`, `ScopedKeyGrantV1`, `ScopedWriteGrantNoticeV1`, `ScopedGrantCloseV1` + `ScopedGrantCloseAddendumV1`, `additionalData` `grantId` binding, and `OrgMachineSharingPolicyV1`.
+- **New byte-layout Spec:** `kind = 3` admission/replacement/revocation (`tag 4 / 5 / 12` with `closedFramesRoot`), `possess-scoped/v1`, `stateDigestVersion = 2`, `SnapshotV8`, `ScopedChannelGrantBodyV1` / `ScopedSessionGrantBodyV1`, `ScopedWriteGrantNoticeV1`, `ScopedPostHocApprovalV1`, composite `ScopedFrameAdditionalData` (`grantId` + `baseAdditionalData`) + outer `scopedGrantId`, and `OrgMachineSharingPolicyV1`.
 
 ### Implementation Phases
 
 | Capability-3 Phase | Scope | Depends on 0.21 Phase |
 | --- | --- | --- |
-| **C3-1: Spec & vectors** | Settle the 10 open decisions above; author byte-layout Spec and independent Python test vectors (`kind = 3` ledger, `SnapshotV8`, `channelDocEpoch` + `65,535` cap, `ScopedKeyGrantV1`, `ScopedWriteGrantNoticeV1`, `ScopedGrantCloseV1`, `grantId`-bound frames). | 0.21 Phase 1 (done) & Phase 3 |
-| **C3-2: Ledger, eviction & snapshot** | Implement `[9, [3]]`, `kind = 3` admission/replacement/revocation **together with** `tag 12` on `kind = 3`, `rotationRequired` on `tag 5`, ledger-derived `channelDocEpoch` (hard cap `65,535`), zero-`K_e` recipient exclusion, post-activation cross-kind `machineId` uniqueness (preserving v1 history), `possess-scoped/v1`, VM join anchor, `stateDigestVersion = 2`, `SnapshotV8`, and independent `kind = 3` quota. | 0.21 Phase 3 & Phase 5 |
-| **C3-3: Grant mailbox, registry, notices & close records** | Implement `ScopedKeyGrantV1` (`XWingSealedBox` with exact HKDF resource table), write-ahead grant registry + `K_e`-independent sealed-grant mailbox, admission channel bootstrap, post-rotation renewal, composite-signed `ScopedWriteGrantNoticeV1` and frame-digest `ScopedGrantCloseV1` / `ScopedGrantCloseAddendumV1`, and `OrgMachineSharingPolicyV1`. | 0.21 Phase 4, Phase 6 & C3-2 |
+| **C3-1: Spec & vectors** | Settle the 10 open decisions above; author byte-layout Spec and independent Python test vectors (`kind = 3` ledger, `SnapshotV8`, `channelDocEpoch` + `65,535` cap, `ScopedChannelGrantBodyV1` / `ScopedSessionGrantBodyV1`, `ScopedWriteGrantNoticeV1`, `closedFramesRoot` inclusion proofs, `ScopedFrameAdditionalData`). | 0.21 Phase 1 (done) & Phase 3 |
+| **C3-2: Ledger, eviction & snapshot** | Implement `[9, [3]]`, `kind = 3` admission/replacement/revocation **together with** `tag 12` on `kind = 3`, `rotationRequired` on `tag 5`, `closedFramesRoot` commitment, ledger-derived `channelDocEpoch` (hard cap `65,535`), zero-`K_e` recipient exclusion, post-activation bidirectional cross-kind `machineId` uniqueness (preserving v1 history), `possess-scoped/v1`, VM join anchor, `stateDigestVersion = 2`, `SnapshotV8`, and independent `kind = 3` quota. | 0.21 Phase 3 & Phase 5 |
+| **C3-3: Grant mailbox, registry, notices & close proofs** | Implement `ScopedKeyGrantV1` (`XWingSealedBox` with exact HKDF resource table), write-ahead grant registry + `K_e`-independent sealed-grant mailbox, admission channel bootstrap, post-rotation renewal, composite-signed `ScopedWriteGrantNoticeV1`, `closedFramesRoot` Merkle inclusion proofs + `ScopedPostHocApprovalV1`, and `OrgMachineSharingPolicyV1`. | 0.21 Phase 4, Phase 6 & C3-2 |
 | **C3-4: Execution, write allowlist & hosted isolation** | Enforce one-way control in `authorizeMachineExecution`, sender-side grant check & scoped MCP credentials, 15-minute freshness without outage grace, Owner/Admin fork-claim authority, gateway + reader `grantId`-bound write allowlist + close-record cutoff enforcement, device-bound VM org credentials, exact Loro Streams + per-request RPC response token scoping, and per-turn Role/MCP injection. | 0.21 Phase 4, Phase 5 & C3-3 |
 | **C3-5: Verification, external audit & rollout** | Cross-implementation vector tests, negative tests (v1 client `upgrade-required` halt on `[9, [3]]` and `SnapshotV8`, zero `K_e` leakage, copied-volume rekey/revoke eviction, post-close & re-grant replay rejection, `read-only` write rejection, parent `fi:`/`fis:` isolation, reverse-control & Guest wake refusal), extend external cryptographic audit to capability 3, then enable cloud machines in E2EE workspaces. | 0.21 Phase 7 & C3-4 |
 
