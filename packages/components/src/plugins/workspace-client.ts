@@ -217,7 +217,7 @@ export class WorkspacePluginReads {
           );
         return () => controller.abort();
       }, [current, history, key, revision]);
-      const refresh = () => {}; // The workspace store pushes every change.
+      const refresh = () => {};
       if (signal.aborted || target.workspaceId !== this.workspaceId)
         return { status: 'unavailable', reason: 'forbidden', refresh };
       if (history)

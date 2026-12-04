@@ -93,7 +93,6 @@ export function snapshotBindings(
         ? { status: 'unavailable', reason: 'forbidden', refresh: invalidate }
         : { status: 'error', message: String(e), refresh: invalidate };
     }
-    // Commits only mark the slice dirty. Reading the external store starts materialization.
     function get() {
       if (!listeners.size || !dirty || inFlight) return result;
       dirty = false;
@@ -197,7 +196,6 @@ export function snapshotBindings(
     isEqual?: (a: T, b: T) => boolean
   ) => {
     const key = JSON.stringify(target);
-    // Resolve the shared lease at subscription time: multiple consumers can render before either mounts.
     const slot = useMemo(() => {
       let live: ReturnType<typeof createSlot> | undefined;
       const loading: QueryResult<UnstableDocumentSnapshot> = { status: 'loading' };

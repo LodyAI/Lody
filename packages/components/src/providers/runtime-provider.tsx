@@ -16,7 +16,6 @@ import {
 import {
   encryptedLocalInstance,
   readEncryptedLocalIdentity,
-  encryptedLocalInstance,
   retainEncryptedLocalIdentity,
   type E2eeLocalDataIdentity,
   type E2eeLocalDataScope,
