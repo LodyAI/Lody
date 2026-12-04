@@ -266,12 +266,17 @@ describe('native Workspace Meta', () => {
       const dataDir = await emptyDir();
       cleanups.push(() => killHost(dataDir, 'SIGTERM'));
       await holding(dataDir, false);
+      let launches = 0;
+      const counting = () => {
+        launches += 1;
+        return launcher();
+      };
       let waiting!: () => void;
       const waited = new Promise<void>((resolve) => (waiting = resolve));
       let finish!: () => void;
       const finished = new Promise<void>((resolve) => (finish = resolve));
       const connecting = connectNativeRepo({
-        launcher,
+        launcher: counting,
         dataDir,
         wait: async () => {
           waiting();
@@ -280,7 +285,7 @@ describe('native Workspace Meta', () => {
         },
       });
       await waited;
-      expect((await events(dataDir)).hostLaunch).toBeUndefined();
+      expect(launches).toBe(0);
       /** The holder finishes starting: a host this test starts itself. */
       startProcessLegacy({
         command: process.execPath,
@@ -290,7 +295,7 @@ describe('native Workspace Meta', () => {
       finish();
       const connection = await connecting;
       cleanups.push(() => connection.close());
-      expect((await events(dataDir)).hostLaunch).toBeUndefined();
+      expect(launches).toBe(0);
     });
 
     it('records a stalled holder and leaves the next attempt to the caller', async () => {
