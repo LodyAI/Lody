@@ -218,9 +218,15 @@ export class TonboHoldManager implements TonboHoldHandle {
     }
   }
 
-  /** Wait for any queued hold HTTP calls to settle; primarily for tests. */
+  /** Wait for any queued hold HTTP calls (including follow-up reconciles) to settle; primarily for tests. */
   async flush(): Promise<void> {
-    await this.opChain;
+    while (true) {
+      const current = this.opChain;
+      await current;
+      if (this.opChain === current) {
+        return;
+      }
+    }
   }
 
   async stop(): Promise<void> {
@@ -268,6 +274,10 @@ export class TonboHoldManager implements TonboHoldHandle {
     if (forceRenew || (wantsHold(next) && this.remoteHold !== 'present') || !wantsHold(next)) {
       this.scheduleReconcile(forceRenew);
     }
+  }
+
+  private isStopped(): boolean {
+    return this.state.kind === 'stopped';
   }
 
   private isIdleWindowExpired(nowMs: number = this.timers.now()): boolean {
@@ -332,20 +342,35 @@ export class TonboHoldManager implements TonboHoldHandle {
       if (!forceRenew) {
         this.reconcileQueued = false;
       }
-      if (this.state.kind === 'stopped') return;
+      if (this.isStopped()) return;
       if (this.isIdleWindowExpired()) {
         this.state = { kind: 'idle' };
         this.clearRenewTimer();
         this.clearIdleTimer();
       }
+      let didTryPut = false;
+      let didTryDelete = false;
       if (wantsHold(this.state)) {
         if (this.remoteHold !== 'present' || forceRenew) {
+          didTryPut = true;
           await this.sendPut();
         }
-        return;
-      }
-      if (this.remoteHold === 'present') {
+      } else if (this.remoteHold !== 'absent') {
+        didTryDelete = true;
         await this.sendDelete();
+      }
+
+      if (this.isStopped()) return;
+      if (this.isIdleWindowExpired()) {
+        this.state = { kind: 'idle' };
+        this.clearRenewTimer();
+        this.clearIdleTimer();
+      }
+      const needsFollowUpPut = wantsHold(this.state) && this.remoteHold !== 'present' && !didTryPut;
+      const needsFollowUpDelete =
+        !wantsHold(this.state) && this.remoteHold !== 'absent' && !didTryDelete;
+      if (needsFollowUpPut || needsFollowUpDelete) {
+        this.scheduleReconcile(false);
       }
     });
   }

@@ -35,6 +35,7 @@ type WakeMachineState =
       kind: 'cooldown';
       untilMs: number;
       timeoutTimer: ReturnType<typeof setTimeout> | null;
+      cleanupTimer: ReturnType<typeof setTimeout> | null;
     };
 
 export type CloudMachineWakeCoordinator = {
@@ -74,16 +75,44 @@ export function createCloudMachineWakeCoordinator(options?: {
   const states = new Map<string, WakeMachineState>();
   const lastObservedPowerStates = new Map<string, CloudMachinePowerState>();
 
-  const clearStateTimer = (state: WakeMachineState | undefined) => {
-    if (state && (state.kind === 'waking' || state.kind === 'cooldown') && state.timeoutTimer) {
+  const clearStateTimers = (state: WakeMachineState | undefined) => {
+    if (!state) return;
+    if ((state.kind === 'waking' || state.kind === 'cooldown') && state.timeoutTimer) {
       clearTimeout(state.timeoutTimer);
       state.timeoutTimer = null;
     }
+    if (state.kind === 'cooldown' && state.cleanupTimer) {
+      clearTimeout(state.cleanupTimer);
+      state.cleanupTimer = null;
+    }
   };
 
-  const transitionToIdle = (key: string) => {
-    clearStateTimer(states.get(key));
-    states.delete(key);
+  const transitionToCooldown = (
+    key: string,
+    untilMs: number,
+    inheritedTimeoutTimer: ReturnType<typeof setTimeout> | null
+  ) => {
+    const remainingCooldownMs = Math.max(0, untilMs - now());
+    if (remainingCooldownMs === 0 && inheritedTimeoutTimer === null) {
+      states.delete(key);
+      return;
+    }
+    const cooldownState: Extract<WakeMachineState, { kind: 'cooldown' }> = {
+      kind: 'cooldown',
+      untilMs: remainingCooldownMs > 0 ? untilMs : 0,
+      timeoutTimer: inheritedTimeoutTimer,
+      cleanupTimer: null,
+    };
+    if (remainingCooldownMs > 0) {
+      cooldownState.cleanupTimer = setTimeout(() => {
+        if (states.get(key) !== cooldownState) return;
+        cooldownState.cleanupTimer = null;
+        if (cooldownState.timeoutTimer === null) {
+          states.delete(key);
+        }
+      }, remainingCooldownMs);
+    }
+    states.set(key, cooldownState);
   };
 
   const notePowerState = (
@@ -98,6 +127,10 @@ export function createCloudMachineWakeCoordinator(options?: {
     if (prior !== powerState && (powerState === 'asleep' || powerState === 'stopping')) {
       const current = states.get(key);
       if (current?.kind === 'cooldown') {
+        if (current.cleanupTimer) {
+          clearTimeout(current.cleanupTimer);
+          current.cleanupTimer = null;
+        }
         if (current.timeoutTimer === null) {
           states.delete(key);
         } else {
@@ -163,7 +196,7 @@ export function createCloudMachineWakeCoordinator(options?: {
           current?.kind === 'deferred_send' &&
           lifecycleState === 'updating_spec' &&
           !skipAlreadyOnline;
-        clearStateTimer(current);
+        clearStateTimers(current);
         if (isExplicitSend && lifecycleState === 'updating_spec') {
           states.set(key, { kind: 'deferred_send' });
         } else if (!shouldKeepDeferred) {
@@ -185,7 +218,7 @@ export function createCloudMachineWakeCoordinator(options?: {
         return;
       }
 
-      clearStateTimer(current);
+      clearStateTimers(current);
       onMarkWaking(machineId);
 
       const wakingState: Extract<WakeMachineState, { kind: 'waking' }> = {
@@ -195,13 +228,21 @@ export function createCloudMachineWakeCoordinator(options?: {
         timeoutTimer: null,
         cooldownCleared: false,
       };
-      wakingState.timeoutTimer = setTimeout(() => {
+      const ownTimeoutTimer = setTimeout(() => {
         const active = states.get(key);
-        if (active === wakingState || active?.kind === 'cooldown') {
+        if (active === wakingState) {
           active.timeoutTimer = null;
+          onClearWaking(machineId);
+        } else if (active?.kind === 'cooldown' && active.timeoutTimer === ownTimeoutTimer) {
+          active.timeoutTimer = null;
+          onClearWaking(machineId);
+          if (now() >= active.untilMs) {
+            clearStateTimers(active);
+            states.delete(key);
+          }
         }
-        onClearWaking(machineId);
       }, timeoutMs);
+      wakingState.timeoutTimer = ownTimeoutTimer;
       states.set(key, wakingState);
 
       const rawPromise = (async () => {
@@ -209,19 +250,24 @@ export function createCloudMachineWakeCoordinator(options?: {
           await requestEnsureAwake();
         } catch (error) {
           if (states.get(key) === wakingState) {
-            transitionToIdle(key);
+            clearStateTimers(wakingState);
+            onClearWaking(machineId);
+            transitionToCooldown(
+              key,
+              wakingState.cooldownCleared ? 0 : wakingState.startedAtMs + cooldownMs,
+              null
+            );
           } else {
-            clearStateTimer(wakingState);
+            clearStateTimers(wakingState);
           }
-          onClearWaking(machineId);
           throw error;
         }
         if (states.get(key) === wakingState) {
-          states.set(key, {
-            kind: 'cooldown',
-            untilMs: wakingState.cooldownCleared ? 0 : wakingState.startedAtMs + cooldownMs,
-            timeoutTimer: wakingState.timeoutTimer,
-          });
+          transitionToCooldown(
+            key,
+            wakingState.cooldownCleared ? 0 : wakingState.startedAtMs + cooldownMs,
+            wakingState.timeoutTimer
+          );
         }
       })();
 
@@ -235,7 +281,7 @@ export function createCloudMachineWakeCoordinator(options?: {
     },
     reset: () => {
       for (const state of states.values()) {
-        clearStateTimer(state);
+        clearStateTimers(state);
       }
       states.clear();
       lastObservedPowerStates.clear();

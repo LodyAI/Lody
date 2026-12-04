@@ -424,4 +424,51 @@ describe('TonboHoldManager (assumes Tonbo suspends idle machines when /holds/lod
     expect(defaultManager.ttlSeconds).toBe(300);
     expect(defaultManager.renewIntervalMs).toBe(60_000);
   });
+
+  it('re-acquires the hold immediately when new work begins while an idle DELETE is in flight', async () => {
+    const dir = makeTempDir();
+    const socketPath = path.join(dir, 'hold.sock');
+    let releaseDeleteResponse: (() => void) | null = null;
+    let deleteArrived!: () => void;
+    const deleteArrivedPromise = new Promise<void>((resolve) => {
+      deleteArrived = resolve;
+    });
+
+    const server = await startUnixHoldServer(socketPath, (req, res) => {
+      if (req.method === 'DELETE' && !releaseDeleteResponse) {
+        releaseDeleteResponse = () => {
+          res.writeHead(200);
+          res.end('ok');
+        };
+        deleteArrived();
+        return;
+      }
+      res.writeHead(200);
+      res.end('ok');
+    });
+    cleanups.push(server.close);
+
+    const { timers } = createFakeClockAndTimers();
+    const manager = new TonboHoldManager({
+      env: { LODY_TONBO_HOLD_SOCKET: socketPath, LODY_TONBO_HOLD_IDLE_MS: '0' },
+      timers,
+    });
+    cleanups.push(() => manager.stop());
+
+    manager.beginWork('turn-a');
+    await manager.flush();
+    expect(server.requests.map((r) => r.method)).toEqual(['PUT']);
+
+    // Ending turn-a with idleWindowMs=0 starts an immediate DELETE.
+    manager.endWork('turn-a');
+    await deleteArrivedPromise;
+
+    // New work arrives while DELETE is still in flight.
+    manager.beginWork('turn-b');
+    releaseDeleteResponse?.();
+    await manager.flush();
+
+    // Once DELETE finishes, TonboHoldManager must immediately re-PUT instead of waiting for renewInterval.
+    expect(server.requests.map((r) => r.method)).toEqual(['PUT', 'DELETE', 'PUT']);
+  });
 });
