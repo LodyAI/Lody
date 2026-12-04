@@ -23,6 +23,7 @@ type Exports = {
 };
 
 let loaded: Exports | null | undefined;
+let compiledModule: WebAssembly.Module | undefined;
 let provided: WebAssembly.Module | undefined;
 let enabled = true;
 
@@ -101,6 +102,13 @@ function hpkeExports(value: WebAssembly.Exports): Exports | null {
     : null;
 }
 
+function discardTrapped(exports: Exports): void {
+  new Uint8Array(exports.memory.buffer).fill(0);
+  if (loaded === exports) {
+    loaded = undefined;
+  }
+}
+
 function runWithOutput(
   exports: Exports,
   parts: readonly Uint8Array[],
@@ -108,6 +116,7 @@ function runWithOutput(
   run: () => number
 ): Uint8Array<ArrayBuffer> | null {
   const total = parts.reduce((sum, part) => sum + part.length, 0);
+  let trapped = false;
   try {
     const ptr = exports.xwing_input(total);
     const dst = new Uint8Array(exports.memory.buffer, ptr, total);
@@ -122,13 +131,29 @@ function runWithOutput(
     const out = new Uint8Array(outLen);
     out.set(new Uint8Array(exports.memory.buffer, outPtr, outLen));
     return out;
+  } catch (error) {
+    if (error instanceof WebAssembly.RuntimeError) {
+      trapped = true;
+      discardTrapped(exports);
+    }
+    throw error;
   } finally {
-    exports.xwing_wipe();
+    if (!trapped) {
+      try {
+        exports.xwing_wipe();
+      } catch (error) {
+        if (error instanceof WebAssembly.RuntimeError) {
+          discardTrapped(exports);
+        }
+        throw error;
+      }
+    }
   }
 }
 
 function runBool(exports: Exports, parts: readonly Uint8Array[], run: () => number): boolean {
   const total = parts.reduce((sum, part) => sum + part.length, 0);
+  let trapped = false;
   try {
     const ptr = exports.xwing_input(total);
     const dst = new Uint8Array(exports.memory.buffer, ptr, total);
@@ -138,8 +163,23 @@ function runBool(exports: Exports, parts: readonly Uint8Array[], run: () => numb
       offset += part.length;
     }
     return run() === 1;
+  } catch (error) {
+    if (error instanceof WebAssembly.RuntimeError) {
+      trapped = true;
+      discardTrapped(exports);
+    }
+    throw error;
   } finally {
-    exports.xwing_wipe();
+    if (!trapped) {
+      try {
+        exports.xwing_wipe();
+      } catch (error) {
+        if (error instanceof WebAssembly.RuntimeError) {
+          discardTrapped(exports);
+        }
+        throw error;
+      }
+    }
   }
 }
 
@@ -209,7 +249,9 @@ function instance(): Exports | null {
   if (loaded === undefined) {
     loaded = null;
     try {
-      const module = provided ?? new WebAssembly.Module(decodeBase64(XWING_HPKE_WASM_BASE64));
+      const module =
+        provided ??
+        (compiledModule ??= new WebAssembly.Module(decodeBase64(XWING_HPKE_WASM_BASE64)));
       const exports = hpkeExports(new WebAssembly.Instance(module).exports);
       loaded = exports && passesKnownAnswers(exports) ? exports : null;
     } catch {
@@ -312,5 +354,29 @@ export function setXWingHpkeWasmEnabled(value: boolean): void {
 /** Tests only: forget the loaded module so the next call loads again. */
 export function resetXWingHpkeWasmForTests(): void {
   loaded = undefined;
+  compiledModule = undefined;
   provided = undefined;
+}
+
+/**
+ * Tests only: inspect the active WASM instance's memory and optionally inject a trap
+ * into its next `xwing_open` call (after executing the real op, before wipe). Not exported
+ * by any public entry.
+ */
+export function inspectXWingHpkeWasmForTests(): {
+  readonly memory: WebAssembly.Memory;
+  readonly trapNextOpen: (trap: () => never) => void;
+} | null {
+  const exports = instance();
+  if (!exports) return null;
+  return {
+    memory: exports.memory,
+    trapNextOpen: (trap) => {
+      const original = exports.xwing_open;
+      exports.xwing_open = (infoLen, aadLen) => {
+        original(infoLen, aadLen);
+        return trap();
+      };
+    },
+  };
 }
