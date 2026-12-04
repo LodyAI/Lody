@@ -569,6 +569,7 @@ function CloudIntegrationsSettings() {
 
   return (
     <GitHubSettingsView
+      embedded
       installationNotice={
         <GitHubInstallationNotice
           needsAuthorization={
