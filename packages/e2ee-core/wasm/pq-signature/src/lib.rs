@@ -399,6 +399,48 @@ mod tests {
         let _ = reduce_p384_scalar(&[0xff; P384_WIDE_LEN]);
     }
 
+    fn hex(value: &str) -> Vec<u8> {
+        (0..value.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&value[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// Values of `"field": "hex"` within one JSON object text, in order.
+    fn fields<'a>(object: &'a str, field: &str) -> Vec<&'a str> {
+        let key = format!("\"{field}\": \"");
+        object
+            .match_indices(&key)
+            .map(|(at, _)| {
+                let start = at + key.len();
+                &object[start..start + object[start..].find('"').unwrap()]
+            })
+            .collect()
+    }
+
+    /// Independent Python vectors (`test/pq-signature-vector.json`): 56-byte reduction edges.
+    #[test]
+    fn scalar_reduction_matches_independent_vectors() {
+        let json = include_str!("../../../test/pq-signature-vector.json");
+        let start = json.find("\"scalarReductionEdgeCases\"").unwrap();
+        let section = &json[start..start + json[start..].find(']').unwrap()];
+        let raws = fields(section, "raw56");
+        let scalars = fields(section, "privateScalar");
+        let points = fields(section, "publicKey");
+        assert_eq!(raws.len(), 7);
+        assert_eq!((scalars.len(), points.len()), (7, 7));
+        for i in 0..raws.len() {
+            let wide: [u8; P384_WIDE_LEN] = hex(raws[i]).try_into().unwrap();
+            let scalar = reduce_p384_scalar(&wide);
+            assert_eq!(scalar.to_repr().to_vec(), hex(scalars[i]), "case {i}");
+            let point = (ProjectivePoint::GENERATOR * scalar).to_affine();
+            let mut encoded = vec![0x04];
+            encoded.extend_from_slice(&point.x());
+            encoded.extend_from_slice(&point.y());
+            assert_eq!(encoded, hex(points[i]), "case {i}");
+        }
+    }
+
     #[test]
     fn mldsa_roundtrip_with_context() {
         let seed = [7u8; SEED_LEN];
