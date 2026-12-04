@@ -129,8 +129,9 @@ active-device cap, C's admission waits until a slot frees; R cannot revoke the l
 device itself. C's admission also counts toward the membership's limits of 32 active
 devices and 128 lifetime admissions ([control-plane availability](control-plane-availability.md));
 at either limit it fails, and the recovery state reports that this membership can add
-no device, distinct from waiting for a workspace slot. Guest memberships may admit only
-personal devices, so a Guest cannot register R. Continue as C and drop temporary R handles and wipe owned secret
+no device, distinct from waiting for a workspace slot. Guest memberships may admit
+personal devices and their own R, so Guests can use recovery; a restored device keeps the
+Guest's read-only role. Continue as C and drop temporary R handles and wipe owned secret
 byte buffers, including R's signature seed. WebCrypto exposes no native-handle
 zeroization API; adapters must not retain those handles, including R's
 non-extractable P-384 keys, or export R into a persistent ordinary device store.
