@@ -64,8 +64,17 @@ explains why exact opener navigation and root-row indentation use separate ids.
 A child Tab may open an independent Session: the row sits under the root, but its
 navigation must still return to the precise creating Tab.
 
-Updated organize mode is a mixed recency list. The sidebar filter menu is one
-flat list: the View and Tasks pickers open submenus that carry the current
+Updated organize mode is a flat mixed-recency list; Status uses the same rows
+split into status groups. Unlike Workspace mode, neither includes per-repository
+collapse/reorder groups, project headers with rename/remove, per-group new-session
+buttons, or GitHub Worktrees / Local Projects section headers. Users who need
+that structure select Workspace through the sidebar filter popover;
+`sidebar-state.sidebarOrganizeModeAtom` persists the choice. Individual session
+actions remain available in every mode: rename, pin, archive, copy URL, copy
+branch, and open PR. [`loro-sidebar.tsx`](loro-sidebar.tsx) passes these actions
+to the corresponding row lists.
+
+The sidebar filter menu is one flat list: the View and Tasks pickers open submenus that carry the current
 value beside their labels, and each second-line segment has a switch row —
 `Show Project` (folder / muted GitHub owner mark + project name) and
 `Show Branch`. Both switches are persistent content preferences and stay

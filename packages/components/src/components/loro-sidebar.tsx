@@ -2166,18 +2166,7 @@ export const LoroSidebar = memo(function LoroSidebar({
               </div>
             ) : null}
             {organizeMode !== 'workspace' ? (
-              // Design intent: 'updated' mode is a flat firehose of recent
-              // sessions. It deliberately drops Workspace-mode structure
-              // (per-repo groups with collapse/reorder, per-project headers
-              // with rename/remove, per-group "+" new-session affordance,
-              // GitHub Worktrees / Local Projects section headers). Users who
-              // need that structure switch back via the footer popover; the
-              // sidebar-state.sidebarOrganizeModeAtom persists the choice.
-              // Per-row actions (rename, pin, archive, copy URL, copy branch,
-              // open PR) are wired through the props below so the two modes
-              // are at parity for individual sessions even though section-
-              // level affordances diverge. 'status' mode lists the same rows,
-              // split into status groups.
+              // Organize-mode structure and action parity: README.md#sidebar-and-session-rows.
               !hasPinnedItems || updatedIsLoading || Boolean(updatedItems?.length) ? (
                 <div
                   className={
