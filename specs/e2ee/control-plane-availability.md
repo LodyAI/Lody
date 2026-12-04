@@ -34,7 +34,7 @@ The ledger cannot verify that nobody holds a given epoch key; the Owner decides.
 
 ### 2. A quota for self-service records
 
-The host rate-limits each membership instance's self-service records (admitting or revoking its own devices, registering a recovery device) by their size in bytes, with 96 KiB per hour and 256 KiB per day as initial values. Over the limit it returns a recognisable error and the client shows when to retry. Owner/Admin management records (removal, role changes, rotation, abandoning epochs, capability declarations) do not count, and neither do checkpoints, which any active device appends at their fixed positions. Rate limits depend on time and cannot be expressed as ledger rules, so they are a host responsibility; the host is already trusted for availability.
+The host rate-limits each membership instance's self-service records (admitting or revoking its own devices, registering a recovery device) by their size in bytes, with 96 KiB per hour and 256 KiB per day as initial values. Over the limit it returns a recognisable error and the client shows when to retry. Owner/Admin management records (removal, role changes, rotation, abandoning epochs, capability declarations) do not count, and neither do checkpoints, which any active device appends at their fixed positions. A tag 12 record, in which an Owner or Admin revokes another of its own devices and publishes the next epoch, counts as a self-service revocation: it is charged once by the size of its whole original record, while a standalone tag 7 stays exempt. Rate limits depend on time and cannot be expressed as ledger rules, so they are a host responsibility; the host is already trusted for availability.
 
 A client verifies the ledger from its verified starting point (normally a checkpoint its entry path vouches for, or its rollback pin) in resumable pages of at most 8 MiB, with no hard limit on total length ([whitepaper §5.2](whitepaper.md#52-a-verifiable-sequential-ledger)). A long-lived workspace does not stop as a whole because of its cumulative record count.
 
@@ -46,7 +46,7 @@ The host uses rolling one-hour/24-hour windows, initially 96 KiB/256 KiB, and ch
 
 ### 3. Reject low-order encryption public keys at admission
 
-Ledger rules reject low-order or non-canonically encoded X25519 public keys when admitting a device or a member. This changes ledger v1 validation rules and must land before locking the v1 backward-compatibility baseline for production.
+When admitting a device or a member, ledger rules run core's check on the full 1,216-byte X-Wing encryption public key and reject it unless its ML-KEM-768 component is canonically encoded (every coefficient below the modulus) and its X25519 component is neither low-order nor non-canonical. This changes ledger v1 validation rules and must land before locking the v1 backward-compatibility baseline for production.
 
 ## Guarantees
 

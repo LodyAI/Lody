@@ -86,8 +86,12 @@ verify their current device/key binding and the actual HPKE/commitment before
 installation. Later-joined devices use the existing mailbox and repair path.
 
 The storage adapter must authenticate device possession, bind the staging caller
-to R's signing device, verify R and every envelope's fixed outer signature/context,
-and make the full group immutable at its locator. A retry either matches every
+to R's signing device and make the full group immutable at its locator. Verifying R
+and every envelope's fixed outer signature/context at staging is an optional tier of
+the reference host; the hosted backend applies structural checks only
+([backend guide](../../packages/e2ee-core/docs/backend-guide.md#3-epoch-staging)). The honest
+publisher reads the group back byte for byte, and recipients verify R, every envelope
+signature and the key commitment before installing. A retry either matches every
 original byte or fails; it never replaces or shrinks a group. Account membership
 or an account's management role alone is not device possession. Where cloud
 credentials identify only an account, stage/delete requests need a device-signed
