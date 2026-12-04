@@ -94,6 +94,29 @@ describe('encrypted ACP interaction owner', () => {
     ).toBe(false);
   });
 
+  it('carries progress and input up to the v1 plaintext limit (12,272 bytes) under v2', async () => {
+    const initiator = await createV2Recipient();
+    const target = await createV2Recipient();
+    const plaintext = JSON.stringify({ padding: 'x'.repeat(12_272 - 14) });
+    expect(new TextEncoder().encode(plaintext).byteLength).toBe(12_272);
+    const result = E2eeAcpInteractionResultSchema.parse({
+      type: 'machine/acp-interaction',
+      interactionRequestId: id,
+      state: 'running',
+      inputPublicKey: target.publicKey,
+      responseEnvelope: await encryptV2(initiator.publicKey, plaintext, 'response-context'),
+    });
+    expect(await initiator.decrypt(result.responseEnvelope!, 'response-context')).toBe(plaintext);
+    const submit = E2eeAcpInteractionParamsSchema.parse({
+      action: 'submit',
+      interactionRequestId: id,
+      interactionId: 'input',
+      inputEnvelope: await encryptV2(target.publicKey, plaintext, 'input-context'),
+    });
+    if (submit.action !== 'submit') throw new Error('unexpected action');
+    expect(await target.decrypt(submit.inputEnvelope, 'input-context')).toBe(plaintext);
+  });
+
   it('reserves without work, fences cancellation and refuses old activation after restart', async () => {
     const initiator = await createV2Recipient();
     let starts = 0;

@@ -5180,6 +5180,238 @@ describe('rpc-secret v2 across released and updated peers in ordinary workspaces
     }
   );
 
+  it.each(cases)(
+    'simulator and emulator viewer URLs return to the caller key: $name',
+    async (scenario) => {
+      setXWingHpkeWasmEnabled(scenario.wasm);
+      const { sent, replies, serverStream, clientStream } = wire();
+      const viewerUrl = 'https://viewer.example/?token=synthetic-viewer-secret';
+      const server = new LoroStreamsMachineRpcServer({
+        logger: createSilentLogger(),
+        workspaceId,
+        machineId,
+        streamClient: serverStream,
+        getMachineStatus: vi.fn(),
+        refreshMachineAcpCapabilities: vi.fn(),
+        controlIosSimulator: async (params) => ({
+          type: 'ios-simulator/control_response',
+          sessionId: params.sessionId,
+          success: true,
+          preview: {
+            operationId: 'op',
+            udid: '5519cb11-71c9-46d9-aeff-73c96f1104e0',
+            phase: 'ready',
+            transport: 'remote',
+            viewerUrl,
+          },
+        }),
+        controlAndroidEmulator: async (params) => ({
+          type: 'android-emulator/control_response',
+          sessionId: params.sessionId,
+          success: true,
+          preview: {
+            operationId: 'op',
+            id: 'Pixel_8',
+            phase: 'ready',
+            transport: 'remote',
+            viewerUrl,
+          },
+        }),
+      });
+      const client = new LoroStreamsMachineRpcClient({
+        workspaceId,
+        machineId,
+        streamClient: clientStream,
+      });
+      await server.start();
+      try {
+        const version = scenario.released ? 1 : await selectRpcSecretVersion(scenario.caps);
+        const ios = await createRpcSecretRecipient(version);
+        expect(
+          await client.requestIosSimulatorControl({
+            sessionId: 'session-1',
+            requestedByUserId: 'user-1',
+            command: { action: 'start', udid: '5519cb11-71c9-46d9-aeff-73c96f1104e0' },
+            proof: previewProof,
+            responseRecipient: ios,
+          })
+        ).toMatchObject({ preview: { phase: 'ready', viewerUrl } });
+        const android = await createRpcSecretRecipient(version);
+        expect(
+          await client.requestAndroidEmulatorControl({
+            sessionId: 'session-1',
+            requestedByUserId: 'user-1',
+            command: { action: 'start', id: 'Pixel_8' },
+            proof: previewProof,
+            responseRecipient: android,
+          })
+        ).toMatchObject({ preview: { phase: 'ready', viewerUrl } });
+        const all = JSON.stringify([sent, replies]);
+        expect(all).not.toContain('synthetic-viewer-secret');
+        for (const request of sent)
+          expect(
+            RpcSecretPublicKeySchema.safeParse(
+              (request.params as { responseKey: unknown }).responseKey
+            ).success
+          ).toBe(scenario.v === 1);
+        expect(all).toContain(
+          scenario.v === 2 ? 'rpc-secret-envelope-v2' : 'rpc-secret-envelope-v1'
+        );
+        expect(all).not.toContain(
+          scenario.v === 2 ? 'rpc-secret-envelope-v1' : 'rpc-secret-envelope-v2'
+        );
+      } finally {
+        client.stop();
+        server.stop();
+      }
+    }
+  );
+
+  it.each(cases)(
+    'ACP authentication input reaches the machine (request direction): $name',
+    async (scenario) => {
+      setXWingHpkeWasmEnabled(scenario.wasm);
+      const { sent, serverStream, clientStream } = wire();
+      let releaseStart: () => void = () => {};
+      const startGate = new Promise<void>((resolve) => (releaseStart = resolve));
+      let submitted: (input: string | undefined) => void = () => {};
+      const submittedInput = new Promise<string | undefined>((resolve) => (submitted = resolve));
+      const input = JSON.stringify({
+        action: 'accept',
+        content: { code: 'synthetic-form-secret' },
+      });
+      const server = new LoroStreamsMachineRpcServer({
+        logger: createSilentLogger(),
+        workspaceId,
+        machineId,
+        streamClient: serverStream,
+        getMachineStatus: vi.fn(),
+        refreshMachineAcpCapabilities: vi.fn(),
+        authenticateMachineAcp: async (args): Promise<MachineAcpAuthenticateResponse> => {
+          const response = {
+            type: 'machine/acp-authenticate_response' as const,
+            machineId,
+            requestId: args.requestId,
+            agentType: 'custom-agent',
+            success: true as const,
+          };
+          if (args.action === 'start') {
+            args.onProgress?.({
+              type: 'machine/acp-authentication-progress',
+              machineId,
+              requestId: 'auth-2',
+              agentType: 'custom-agent',
+              status: 'input-required',
+              interactionId: 'form-1',
+              message: 'Complete sign-in',
+              form: { fields: [{ id: 'code', type: 'secret', label: 'Code', required: true }] },
+            });
+            await startGate;
+            return { ...response, disposition: 'authenticated' };
+          }
+          submitted(args.action === 'submit-input' ? args.authenticationInput : undefined);
+          return { ...response, disposition: 'input-accepted' };
+        },
+      });
+      const client = new LoroStreamsMachineRpcClient({
+        workspaceId,
+        machineId,
+        streamClient: clientStream,
+      });
+      await server.start();
+      try {
+        const version = scenario.released ? 1 : await selectRpcSecretVersion(scenario.caps);
+        let advertised: (value: unknown) => void = () => {};
+        const keyAdvertised = new Promise((resolve) => (advertised = resolve));
+        const started = client.requestMachineAcpAuthenticate({
+          requestId: 'auth-2',
+          action: 'start',
+          configId,
+          rpcSecretVersion: version,
+          onProgress: (progress) => advertised(progress.authenticationInputPublicKey),
+        });
+        const key = (await keyAdvertised) as Parameters<typeof rpcSecretKeyVersion>[0];
+        expect(rpcSecretKeyVersion(key)).toBe(scenario.v);
+        await client.requestMachineAcpAuthenticate({
+          requestId: 'auth-2-input',
+          action: 'submit-input',
+          authenticationRequestId: 'auth-2',
+          interactionId: 'form-1',
+          authenticationInput: input,
+        });
+        await expect(submittedInput).resolves.toBe(input);
+        releaseStart();
+        await started;
+        expect(JSON.stringify(sent)).not.toContain('synthetic-form-secret');
+        expect(JSON.stringify(sent)).toContain(
+          scenario.v === 2 ? 'rpc-secret-envelope-v2' : 'rpc-secret-envelope-v1'
+        );
+      } finally {
+        releaseStart();
+        client.stop();
+        server.stop();
+      }
+    }
+  );
+
+  it.each([1, 2] as const)(
+    'Sorbet results up to the v1 plaintext limit (12,272 bytes) fit under rpc-secret v%s',
+    async (version) => {
+      const { serverStream, clientStream } = wire();
+      const padding = 'x'.repeat(12_272 - JSON.stringify({ result: { echoed: '' } }).length);
+      const server = new LoroStreamsMachineRpcServer({
+        logger: createSilentLogger(),
+        workspaceId,
+        machineId,
+        streamClient: serverStream,
+        getMachineStatus: vi.fn(),
+        refreshMachineAcpCapabilities: vi.fn(),
+        controlSorbet: async () => ({ echoed: padding }),
+      });
+      const client = new LoroStreamsMachineRpcClient({
+        workspaceId,
+        machineId,
+        streamClient: clientStream,
+      });
+      await server.start();
+      try {
+        const requestId = crypto.randomUUID();
+        const prepared = await client.requestMachineSorbetControl({
+          action: 'prepare',
+          requestId,
+          ...(version === 2 ? { rpcSecretVersion: 2 as const } : {}),
+        });
+        if (prepared?.action !== 'prepare') throw new Error('not prepared');
+        const context = JSON.stringify([
+          'machine/sorbet-control',
+          workspaceId,
+          machineId,
+          requestId,
+          prepared.runtimeNonce,
+        ]);
+        const responseRecipient = await createRpcSecretRecipient(version);
+        const executed = await client.requestMachineSorbetControl({
+          action: 'execute',
+          requestId,
+          runtimeNonce: prepared.runtimeNonce,
+          operationEnvelope: await encryptRpcSecret(
+            prepared.operationPublicKey,
+            JSON.stringify({ method: 'sorbet/credentials-list', params: {} }),
+            context
+          ),
+          responseKey: responseRecipient.publicKey,
+        });
+        if (executed?.action !== 'execute') throw new Error('not executed');
+        const plaintext = await responseRecipient.decrypt(executed.resultEnvelope, context);
+        expect(new TextEncoder().encode(plaintext).byteLength).toBe(12_272);
+        expect(JSON.parse(plaintext)).toEqual({ result: { echoed: padding } });
+      } finally {
+        client.stop();
+        server.stop();
+      }
+    }
+  );
+
   it('a recipient opens only its own version, key and context', async () => {
     const v1 = await createRpcSecretRecipient(1);
     const v2 = await createRpcSecretRecipient(2);

@@ -68,7 +68,11 @@ export const RPC_SECRET_ENVELOPE_V2_TYPE = 'rpc-secret-envelope-v2';
 export const RPC_SECRET_V2_ALGORITHM = 'XWING-HPKE-CHACHA20POLY1305';
 /** base64url length of a 1216-byte X-Wing public key. */
 const XWING_PUBLIC_KEY_BASE64URL_LENGTH = 1622;
-/** v1 allows 16,384 ciphertext characters; v2 keeps that plaintext capacity plus its 1,184-byte overhead. */
+/**
+ * v1 allows 16,384 ciphertext characters; v2 keeps that plaintext capacity plus its
+ * 1,184-byte overhead. `sealed` is therefore not derived from the shared base64url
+ * schema, whose 16,384-character cap would still apply alongside a larger `max`.
+ */
 export const RPC_SECRET_V2_MAX_SEALED_CHARS = 16_384 + 1_600;
 
 export const RpcSecretPublicKeyV2Schema = z
@@ -89,7 +93,12 @@ export const RpcSecretEnvelopeV2Schema = z
     type: z.literal(RPC_SECRET_ENVELOPE_V2_TYPE),
     algorithm: z.literal(RPC_SECRET_V2_ALGORITHM),
     keyId: Base64UrlSchema.max(128),
-    sealed: Base64UrlSchema.min(1579).max(RPC_SECRET_V2_MAX_SEALED_CHARS),
+    sealed: z
+      .string()
+      .trim()
+      .min(1579)
+      .max(RPC_SECRET_V2_MAX_SEALED_CHARS)
+      .regex(/^[A-Za-z0-9_-]+$/),
   })
   .strict();
 export type RpcSecretEnvelopeV2 = z.infer<typeof RpcSecretEnvelopeV2Schema>;
@@ -105,6 +114,17 @@ export const AnyRpcSecretEnvelopeSchema = z.discriminatedUnion('type', [
   RpcSecretEnvelopeV2Schema,
 ]);
 export type AnyRpcSecretEnvelope = z.infer<typeof AnyRpcSecretEnvelopeSchema>;
+
+/**
+ * Whether the hosted backend accepts v2 in what it validates or signs: an
+ * `rpc-secret` v2 `responseKey` in automation and preview-control intents, and
+ * `deliveryXWingPublicKey` / share delivery version 2. Off until the hosted
+ * backend deploys those validators; a follow-up turns it on. While off, those
+ * hosted-signed flows and share requests keep v1. Flows only between a client and
+ * a machine (Sorbet control, ACP authentication, encrypted ACP interaction)
+ * negotiate through `rpcSecretV2` regardless, and machines still accept v2.
+ */
+export const HOSTED_BACKEND_ACCEPTS_RPC_SECRET_V2 = false;
 
 export type RpcSecretVersion = 1 | 2;
 export const RpcSecretVersionSchema = z.union([z.literal(1), z.literal(2)]);

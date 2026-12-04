@@ -14,6 +14,7 @@ import {
   type AndroidEmulatorResponse,
 } from '@lody/shared';
 import {
+  HOSTED_BACKEND_ACCEPTS_RPC_SECRET_V2,
   rpcSecretKeyVersion,
   type FileDownloadRequest,
   type FileDownloadResponse,
@@ -201,6 +202,8 @@ export type WorkspaceMachineRpcFacadeDeps = {
   getMachineProtocolCapabilities: (
     machineId: MachineId
   ) => Promise<MachineProtocolCapabilities | undefined>;
+  /** Defaults to `HOSTED_BACKEND_ACCEPTS_RPC_SECRET_V2`; tests set both states. */
+  hostedBackendAcceptsRpcSecretV2?: boolean;
   getMachineRpcClient: (machineId: MachineId) => Promise<LoroStreamsMachineRpcClient>;
 };
 
@@ -215,6 +218,11 @@ const getPlatformLocalMachineRpcSender = (): LocalMachineRpcSender | undefined =
   getIpcServices()?.machineRpc.send;
 
 export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeDeps) {
+  /** The `responseKey` version for intents the hosted backend signs (automation, preview). */
+  const hostedSignedSecretVersion = async (machineId: MachineId) =>
+    (deps.hostedBackendAcceptsRpcSecretV2 ?? HOSTED_BACKEND_ACCEPTS_RPC_SECRET_V2)
+      ? await selectRpcSecretVersion(await deps.getMachineProtocolCapabilities(machineId))
+      : (1 as const);
   const { workspaceId, targetRouter, getMachineRpcClient } = deps;
   const getLocalMachineRpcSender = (): LocalMachineRpcSender | undefined => {
     const sender = getPlatformLocalMachineRpcSender();
@@ -1424,10 +1432,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     if (!handshake?.success) throw new Error('Remote automation owner is unavailable.');
     let current = operation;
     const waits: Extract<RemoteAutomationResult, { type: 'list' }>['waits'] = [];
-    // The response is encrypted to this key, so its version follows what the machine accepts.
-    const secretVersion = await selectRpcSecretVersion(
-      await deps.getMachineProtocolCapabilities(machineId)
-    );
+    const secretVersion = await hostedSignedSecretVersion(machineId);
     while (true) {
       const responseRecipient = await createRpcSecretRecipient(secretVersion);
       let response: Awaited<ReturnType<typeof client.requestSessionAutomationControl>>;
@@ -1765,7 +1770,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
         return result;
       }
       const responseRecipient = await createRpcSecretRecipient(
-        await selectRpcSecretVersion(await deps.getMachineProtocolCapabilities(machineId))
+        await hostedSignedSecretVersion(machineId)
       );
       let response: Awaited<ReturnType<LoroStreamsMachineRpcClient['requestIosSimulatorControl']>>;
       try {
@@ -1866,7 +1871,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
         return result;
       }
       const responseRecipient = await createRpcSecretRecipient(
-        await selectRpcSecretVersion(await deps.getMachineProtocolCapabilities(machineId))
+        await hostedSignedSecretVersion(machineId)
       );
       let response: Awaited<
         ReturnType<LoroStreamsMachineRpcClient['requestAndroidEmulatorControl']>

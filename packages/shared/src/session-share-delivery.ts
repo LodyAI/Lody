@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+export { HOSTED_BACKEND_ACCEPTS_RPC_SECRET_V2 } from './rpc-secret';
+
 // Only a 32-byte reader secret is encrypted. Both versions bind request and origin
 // (v1 OAEP label, v2 AAD) to prevent envelope substitution.
 const hex = (bytes: ArrayBuffer) =>

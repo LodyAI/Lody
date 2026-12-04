@@ -142,52 +142,93 @@ const releasedClient = async (
   secret: string
 ) => await encryptShareDelivery(request.deliveryPublicKey, requestId, origin, secret);
 
-it.each([
-  { name: 'updated CLI and client', cli: xwingSealedBoxPort, client: 'updated', version: 2 },
+const shareCases: Array<{
+  name: string;
+  cli: XWingSealedBoxPort;
+  client: 'updated' | 'no-wasm' | 'released';
+  hosted: boolean;
+  version: 1 | 2;
+}> = [
+  {
+    name: 'updated CLI and client',
+    cli: xwingSealedBoxPort,
+    client: 'updated',
+    hosted: true,
+    version: 2,
+  },
   {
     name: 'updated client without WebAssembly',
     cli: xwingSealedBoxPort,
     client: 'no-wasm',
+    hosted: true,
     version: 1,
   },
-  { name: 'released client', cli: xwingSealedBoxPort, client: 'released', version: 1 },
-  { name: 'updated CLI without WebAssembly', cli: noWasm, client: 'updated', version: 1 },
-] as const)('delivers the reader secret: $name', async ({ cli, client, version }) => {
-  const secret = createSessionShareSecret();
-  const requests: SessionShareRequestInput[] = [];
-  const port: CloudSessionSharingPort = {
-    request: async (request) => {
-      requests.push(request);
-      return { requestId: request.requestId, shareRequestId: 'record', status: 'confirmed' };
-    },
-    getResult: async () => {
-      const request = requests[0]!;
-      const delivery =
-        client === 'released'
-          ? await releasedClient(request, 'record', 'https://share.test', secret)
-          : await encryptShareDeliveryForRequest(
-              request,
-              'record',
-              'https://share.test',
-              secret,
-              client === 'no-wasm' ? noWasm : xwingSealedBoxPort
-            );
-      expect(delivery.version).toBe(version);
-      return {
-        requestId: 'request',
-        shareRequestId: 'record',
-        status: 'published',
-        shareId: 'share',
-        delivery,
-      };
-    },
-  };
-  const result = await requestSessionShare(port, input, 'alice', undefined, { box: cli });
-  expect(result).toMatchObject({ url: `https://share.test/s/share#access=v1.${secret}` });
-  // Every request keeps the RSA key so released clients can still deliver.
-  expect(requests[0]?.deliveryPublicKey).toMatch(/^[a-f0-9]{588}$/);
-  expect(requests[0]?.deliveryXWingPublicKey !== undefined).toBe(cli === xwingSealedBoxPort);
-});
+  {
+    name: 'released client',
+    cli: xwingSealedBoxPort,
+    client: 'released',
+    hosted: true,
+    version: 1,
+  },
+  {
+    name: 'updated CLI without WebAssembly',
+    cli: noWasm,
+    client: 'updated',
+    hosted: true,
+    version: 1,
+  },
+  {
+    name: 'hosted backend not yet accepting X-Wing',
+    cli: xwingSealedBoxPort,
+    client: 'updated',
+    hosted: false,
+    version: 1,
+  },
+];
+it.each(shareCases)(
+  'delivers the reader secret: $name',
+  async ({ cli, client, hosted, version }) => {
+    const secret = createSessionShareSecret();
+    const requests: SessionShareRequestInput[] = [];
+    const port: CloudSessionSharingPort = {
+      request: async (request) => {
+        requests.push(request);
+        return { requestId: request.requestId, shareRequestId: 'record', status: 'confirmed' };
+      },
+      getResult: async () => {
+        const request = requests[0]!;
+        const delivery =
+          client === 'released'
+            ? await releasedClient(request, 'record', 'https://share.test', secret)
+            : await encryptShareDeliveryForRequest(
+                request,
+                'record',
+                'https://share.test',
+                secret,
+                client === 'no-wasm' ? noWasm : xwingSealedBoxPort
+              );
+        expect(delivery.version).toBe(version);
+        return {
+          requestId: 'request',
+          shareRequestId: 'record',
+          status: 'published',
+          shareId: 'share',
+          delivery,
+        };
+      },
+    };
+    const result = await requestSessionShare(port, input, 'alice', undefined, {
+      box: cli,
+      hostedBackendAcceptsXWing: hosted,
+    });
+    expect(result).toMatchObject({ url: `https://share.test/s/share#access=v1.${secret}` });
+    // Every request keeps the RSA key so released clients can still deliver.
+    expect(requests[0]?.deliveryPublicKey).toMatch(/^[a-f0-9]{588}$/);
+    expect(requests[0]?.deliveryXWingPublicKey !== undefined).toBe(
+      hosted && cli === xwingSealedBoxPort
+    );
+  }
+);
 
 it('keeps a request on the keys it was created with after a CLI update', async () => {
   // A key file written before version 2 holds only RSA; the resumed request must not gain a
@@ -218,6 +259,7 @@ it('keeps a request on the keys it was created with after a CLI update', async (
   };
   const result = await requestSessionShare(port, input, 'alice', undefined, {
     box: xwingSealedBoxPort,
+    hostedBackendAcceptsXWing: true,
   });
   expect(sent[0]).toMatchObject({ deliveryPublicKey: legacy.publicKey });
   expect(sent[0]).not.toHaveProperty('deliveryXWingPublicKey');
@@ -225,7 +267,7 @@ it('keeps a request on the keys it was created with after a CLI update', async (
 });
 
 it('binds version 2 to the request ID and origin and refuses it without the X-Wing key', async () => {
-  const key = await loadShareDeliveryKey('scope', directory, xwingSealedBoxPort);
+  const key = await loadShareDeliveryKey('scope', directory, xwingSealedBoxPort, true);
   const request = { deliveryPublicKey: key.publicKey, deliveryXWingPublicKey: key.xwingPublicKey };
   const secret = 'b'.repeat(64);
   const envelope = await encryptShareDeliveryForRequest(
