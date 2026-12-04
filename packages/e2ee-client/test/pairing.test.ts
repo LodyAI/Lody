@@ -22,6 +22,7 @@ import {
 import {
   MemberOfferSchema,
   memberOfferCheckpoint,
+  memberCheckpointHolds,
   memberOfferWithGenesis,
   memberPairingOffer,
   signMemberOffer,
@@ -232,5 +233,10 @@ describe('member invitation v2 (formats-v1 §18.1)', () => {
     ])
       expect(Result.isFailure(verifyMemberOffer(view, 'workspace-A', tampered))).toBe(true);
     expect(Result.isFailure(verifyMemberOffer(view, 'workspace-B', signed))).toBe(true);
+    // A joiner's downloaded history must hold the linked checkpoint: same hash at 129.
+    expect(memberCheckpointHolds(view, signed)).toBe(true);
+    const other = hex(hashRecordBytes(f.records()[130]!).toBytes());
+    expect(memberCheckpointHolds(view, { ...signed, checkpointHash: other })).toBe(false);
+    expect(memberCheckpointHolds(view, { ...signed, checkpointPosition: 258 })).toBe(false);
   });
 });

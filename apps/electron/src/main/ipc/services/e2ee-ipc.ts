@@ -719,7 +719,7 @@ export class E2eeIpc extends ProductWindowIpcService {
     const scope = this.memberScope(workspaceId)
     return scope((owner) =>
       Effect.map(owner.bootstrap.pendingMemberJoin(workspaceId), (pending) =>
-        pending
+        pending && !pending.legacy
           ? {
               offer: pending.offer,
               requestId: pending.keyPackageHex

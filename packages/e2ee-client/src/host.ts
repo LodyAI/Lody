@@ -17,6 +17,7 @@ import {
   decodeMemberKeyPackage,
   encodeMemberKeyPackage,
   memberPairingOffer,
+  memberCheckpointHolds,
   memberPairingOfferFor,
   MemberOfferSchema,
 } from './member';
@@ -26,7 +27,7 @@ import {
   scopedRecoveryVault,
   type PersonalHostRecoveryInput,
 } from './recovery-restore';
-import { Bytes, requireLedgerContinuation } from '@lody/e2ee-core/protocol';
+import { Bytes, requireLedgerContinuation, type LedgerView } from '@lody/e2ee-core/protocol';
 import {
   ClientApprovalEvidenceStore,
   ClientCustodyWriter,
@@ -666,7 +667,12 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
    * signed history and this device's admission, then retain the pages and approval. */
   /** Verify the complete signed history and this identity's admission, then retain
    * the pages and the approval original. */
-  const acceptHistoryFor = (p: PreparedPersonalIdentity, source: unknown) =>
+  const acceptHistoryFor = (
+    p: PreparedPersonalIdentity,
+    source: unknown,
+    /** A further condition on the verified history, checked before anything is retained. */
+    holds?: (view: LedgerView) => boolean
+  ) =>
     Effect.gen(function* () {
       if (yield* pairings.load(key(p, 'approval'))) return yield* loadApproval(p);
       const pages = yield* Effect.fromResult(captureHistoryPages(source));
@@ -674,6 +680,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
       return yield* withIdentity(p, (identity) =>
         Effect.gen(function* () {
           const approval = yield* verifyApproval(p, descriptor, pages);
+          if (holds && !holds(approval.view)) return yield* fail('conflict');
           const store = yield* evidence(p, identity);
           yield* store.retain(
             p.offer.pairingSessionId,
@@ -1067,7 +1074,12 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           return pages;
         })
       );
-      yield* acceptHistoryFor(p, pages);
+      const invitation = yield* Effect.try({
+        try: () => MemberOfferSchema.parse(saved.offer),
+        catch: (cause) => fail('corrupt', cause),
+      });
+      // The history must hold the checkpoint the inviter vouched for in the link.
+      yield* acceptHistoryFor(p, pages, (view) => memberCheckpointHolds(view, invitation));
       return { state: 'committed' as const };
     });
   return Object.freeze({

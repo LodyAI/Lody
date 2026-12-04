@@ -1310,7 +1310,7 @@ async function twoDeviceMemberJoin(t, { latency = () => Effect.void } = {}) {
       })
     )
   // Relay behaviour toward members: removal and an unbounded history chain.
-  const relay = { memberRemoved: false, endlessHistory: false }
+  const relay = { memberRemoved: false, endlessHistory: false, retired: [] }
   const history = (device) =>
     Effect.andThen(
       latency('history', { device }),
@@ -1472,6 +1472,11 @@ async function twoDeviceMemberJoin(t, { latency = () => Effect.void } = {}) {
         }),
       memberClaim: ({ requestId }) =>
         relayed('member', 'memberClaim', () => ({ ...requests.get(requestId) })),
+      memberRetire: (input) =>
+        relayed('member', 'memberRetire', () => {
+          relay.retired.push(input)
+          return { state: 'cancelled' }
+        }),
       history: () =>
         relay.memberRemoved
           ? Effect.fail(new Error('synthetic unauthorized history'))
