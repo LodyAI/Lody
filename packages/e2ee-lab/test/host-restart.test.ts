@@ -281,10 +281,11 @@ it('closes and reopens the actual whole host, reconciles committed CAS/Pending s
             )
           );
           expect(originals.at(-1)).toEqual(pendingRecord);
+          // Genesis, the creator's initial [9, [1, 2]], the first admission and the pending one.
           expect(
             ok(verifyLedger({ anchor: genesis.genesis, records: originals, checkpoint: point() }))
               .length
-          ).toBe(3);
+          ).toBe(4);
           expect(Result.isFailure(yield* Effect.result(host.current()))).toBe(true);
           const localOwner = (yield* first.current()).view;
           const localPeer = (yield* second.current()).view;
@@ -321,12 +322,12 @@ it('closes and reopens the actual whole host, reconciles committed CAS/Pending s
           });
           try {
             expect(reopenedCheckpoint.prepare('SELECT count FROM creation').get()).toEqual({
-              count: 3,
+              count: 4,
             });
           } finally {
             reopenedCheckpoint.close();
           }
-          expect((yield* reopenedHost.current()).view.length).toBe(3);
+          expect((yield* reopenedHost.current()).view.length).toBe(4);
           expect((yield* reopenedHost.registry.get(genesis.genesis))?.record).toEqual(
             genesis.record
           );
@@ -343,7 +344,7 @@ it('closes and reopens the actual whole host, reconciles committed CAS/Pending s
           expect(resumed?.outcome).toBe('Committed');
           expect(resumed?.record).toEqual(pendingRecord);
           yield* ownerAgain.acknowledge(resumed!);
-          expect((yield* reopenedHost.current()).view.length).toBe(3);
+          expect((yield* reopenedHost.current()).view.length).toBe(4);
           const credentialDb = new Database(join(hostDirectory, 'credentials.sqlite'), {
             readonly: true,
           });

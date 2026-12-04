@@ -2213,7 +2213,8 @@ describe('encrypted recovery vault and genuine workflow', () => {
             expect((yield* a.status()).recoverable).toBe(true);
             expect((yield* b.status()).recoverable).toBe(true);
             expect(f.view().inspectState().devices.size).toBe(2);
-            expect(f.records).toHaveLength(2);
+            // Genesis, the initial [9, [1, 2]] and the single winning R admission.
+            expect(f.records).toHaveLength(3);
             const rows = (yield* created.vault.readIndex()).value.entries.filter(
               (row) => !row.retired
             );

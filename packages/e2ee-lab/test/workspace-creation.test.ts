@@ -340,6 +340,8 @@ describe('current signed-genesis workspace publication', () => {
             });
             let failAfterNativeCas = true;
             let witnessedPublication: Uint8Array | undefined;
+            // The creator's first writer declares [9, [1, 2]] at position 1 before the admission.
+            const witnessedPrefix: Uint8Array[] = [];
             const creation = yield* makeLabWorkspaceCreation({
               path: join(dir, 'creation.sqlite'),
               mode: 'create',
@@ -355,8 +357,28 @@ describe('current signed-genesis workspace publication', () => {
                     ? new Uint8Array(await outgoing.clone().arrayBuffer())
                     : undefined;
                 const response = await fetch(outgoing);
+                const admission =
+                  publication !== undefined &&
+                  publication.length > 4 &&
+                  (() => {
+                    const decoded = decodeRecord(publication.slice(4));
+                    return (
+                      Result.isSuccess(decoded) &&
+                      decoded.success.body.type === 'ordinary' &&
+                      decoded.success.body.operation.type === 'admitDevice'
+                    );
+                  })();
                 if (
                   failAfterNativeCas &&
+                  !admission &&
+                  publication !== undefined &&
+                  publication.length > 4 &&
+                  response.ok
+                )
+                  witnessedPrefix.push(publication.slice(4));
+                if (
+                  failAfterNativeCas &&
+                  admission &&
                   outgoing.method === 'POST' &&
                   new URL(outgoing.url).pathname.endsWith('/append-cas')
                 ) {
@@ -493,7 +515,16 @@ describe('current signed-genesis workspace publication', () => {
               path: join(dir, 'local-feed.sqlite'),
               journalPath: join(dir, 'local-p09.sqlite'),
               mode: 'create',
-              checkpoint: () => Effect.succeed(initialPoint),
+              // Independently witnessed endpoint: advances once the initial [9, [1, 2]] is acknowledged.
+              checkpoint: () =>
+                Effect.succeed(
+                  witnessedPrefix.length === 0
+                    ? initialPoint
+                    : {
+                        head: hashRecordBytes(witnessedPrefix.at(-1)!),
+                        length: 1 + witnessedPrefix.length,
+                      }
+                ),
               budget: { maxRecords: 100, maxBytes: 1024 * 1024 },
             });
             expect((yield* workspace.control.current()).view.head.equals(initialPoint.head)).toBe(
@@ -551,7 +582,8 @@ describe('current signed-genesis workspace publication', () => {
             );
             const durable = new Database(join(dir, 'creation.sqlite'));
             try {
-              expect(durable.prepare('SELECT count FROM creation').get()).toEqual({ count: 1 });
+              // The acknowledged declaration advanced the journal; the lost admission ACK did not.
+              expect(durable.prepare('SELECT count FROM creation').get()).toEqual({ count: 2 });
               durable.exec('DROP TRIGGER ignore_after_cas');
             } finally {
               durable.close();
@@ -561,15 +593,20 @@ describe('current signed-genesis workspace publication', () => {
             // host receipt is never used as the client's independent checkpoint.
             if (!witnessedPublication)
               throw new Error('independently captured actual original publication required');
-            const resumedPoint = { head: hashRecordBytes(witnessedPublication), length: 2 };
+            const witnessedRecords = [f.genesis, ...witnessedPrefix, witnessedPublication];
+            const resumedPoint = {
+              head: hashRecordBytes(witnessedPublication),
+              length: witnessedRecords.length,
+            };
             const witnessed = ok(
               verifyLedger({
                 anchor: f.anchor,
-                records: [f.genesis, witnessedPublication],
+                records: witnessedRecords,
                 checkpoint: resumedPoint,
               })
             );
-            expect(witnessed.length).toBe(2);
+            expect(witnessed.length).toBe(3);
+            expect(witnessed.inspectState().capabilities).toEqual([1, 2]);
             const witnessedRecord = ok(decodeRecord(witnessedPublication));
             if (
               witnessedRecord.body.type !== 'ordinary' ||
@@ -589,13 +626,14 @@ describe('current signed-genesis workspace publication', () => {
               path: join(dir, 'local-feed.sqlite'),
               journalPath: join(dir, 'local-p09.sqlite'),
               mode: 'open',
-              expected: initialPoint,
+              // The local feed already holds the acknowledged declaration.
+              expected: { head: hashRecordBytes(witnessedPrefix.at(-1)!), length: 2 },
               checkpoint: () => Effect.succeed(resumedPoint),
               budget: { maxRecords: 100, maxBytes: 1024 * 1024 },
             });
             const committed = yield* reopenedWorkspace.control.resume();
             expect(committed?.outcome).toBe('Committed');
-            expect((yield* reopenedWorkspace.control.current()).view.length).toBe(2);
+            expect((yield* reopenedWorkspace.control.current()).view.length).toBe(3);
             if (committed) yield* reopenedWorkspace.control.acknowledge(committed);
             const finalRead = yield* Effect.promise(() =>
               new StreamsClient({
