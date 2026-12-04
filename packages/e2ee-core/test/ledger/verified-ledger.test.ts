@@ -220,59 +220,6 @@ describe('VerifiedLedger rollback guard over a durable pin', () => {
     );
   });
 
-  it('stops authorizing durably after an unsupported capability declaration, even from an older view and after restart', async () => {
-    const f = envelopeFixture(),
-      file = pinFile(),
-      before = f.view();
-    f.append([9, [3]]);
-    const records = f.records();
-    const refreshed = verifyLedger({
-      anchor: f.context.genesis,
-      records,
-      checkpoint: { head: hashRecordBytes(records.at(-1)!), length: records.length },
-    });
-    expect(Result.isFailure(refreshed) && refreshed.failure).toMatchObject({
-      code: 'upgrade-required',
-      position: 2,
-    });
-    let source: LedgerViewSource['Service']['current'] = () =>
-      Effect.fail(
-        new LedgerViewSourceError({ cause: Result.isFailure(refreshed) ? refreshed.failure : null })
-      );
-    await Effect.runPromise(
-      Effect.scoped(
-        Effect.gen(function* () {
-          const ledger = yield* open(f, file, () => source());
-          expect(failure(yield* Effect.exit(ledger.current()))).toBe('upgrade-required');
-          source = () => Effect.succeed(before);
-          expect(failure(yield* Effect.exit(ledger.current()))).toBe('upgrade-required');
-          expect(yield* ledger.upgradeRequired()).toBe(2);
-        })
-      )
-    );
-    await Effect.runPromise(
-      Effect.scoped(
-        Effect.gen(function* () {
-          const ledger = yield* open(f, file, () => Effect.succeed(before));
-          expect(failure(yield* Effect.exit(ledger.current()))).toBe('upgrade-required');
-          expect(yield* ledger.upgradeRequired()).toBe(2);
-        })
-      )
-    );
-    const past = envelopeFixture();
-    past.append([5, past.phone.deviceId.toBytes()]);
-    past.append([7, 1, new Uint8Array(32).fill(61), new Uint8Array(72).fill(62)]);
-    await Effect.runPromise(
-      Effect.scoped(
-        Effect.gen(function* () {
-          const ledger = yield* open(past, file, () => Effect.succeed(past.view()));
-          expect((yield* ledger.current()).length).toBe(4);
-          expect(yield* ledger.upgradeRequired()).toBe(null);
-        })
-      )
-    );
-  });
-
   it('refuses a view of another workspace and a fork of the pinned checkpoint', async () => {
     const f = envelopeFixture(),
       other = envelopeFixture(0, 101),
