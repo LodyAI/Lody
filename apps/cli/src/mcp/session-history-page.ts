@@ -1,3 +1,4 @@
+import { estimateTextTokens } from '@lody/shared';
 import { LodyOperationStoreError } from '@/orchestration/operation-store';
 
 /**
@@ -44,6 +45,8 @@ export type SessionHistoryPageRequest = {
   /** The store still has raw rows older than this page. */
   hasOlder: boolean;
   maxBytes: number;
+  /** Optional total estimated-token cap for the page response. */
+  maxTokens?: number;
   /**
    * Forward pages read oldest-first from a start position or opaque cursor.
    * `nextPosition` / `nextCursor` resumes after this page even at the end.
@@ -241,7 +244,15 @@ export function buildSessionHistoryPage(
     };
   };
 
-  while (rows.length > 1 && jsonBytes(makeResponse()) > request.maxBytes) {
+  const exceedsBudget = (response: SessionHistoryPageResponse): boolean => {
+    const serialized = JSON.stringify(response);
+    if (Buffer.byteLength(serialized, 'utf8') > request.maxBytes) return true;
+    if (request.maxTokens !== undefined && estimateTextTokens(serialized) > request.maxTokens)
+      return true;
+    return false;
+  };
+
+  while (rows.length > 1 && exceedsBudget(makeResponse())) {
     if (forward) {
       rows.pop();
       trimmed = true;
@@ -250,7 +261,7 @@ export function buildSessionHistoryPage(
     rows.shift();
     trimmed = true;
   }
-  if (rows.length === 1 && jsonBytes(makeResponse()) > request.maxBytes) {
+  if (rows.length === 1 && exceedsBudget(makeResponse())) {
     const first = rows[0]!;
     const entry = first.item;
     const originalText = typeof entry.text === 'string' ? entry.text : '';
@@ -261,7 +272,7 @@ export function buildSessionHistoryPage(
       const middle = Math.floor((low + high) / 2);
       const candidate = truncateSessionHistoryText(originalText, middle);
       rows = [{ ...first, item: { ...entry, ...candidate } }];
-      if (jsonBytes(makeResponse()) <= request.maxBytes) {
+      if (!exceedsBudget(makeResponse())) {
         best = candidate;
         low = middle + 1;
       } else {

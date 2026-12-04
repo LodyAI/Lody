@@ -7,7 +7,9 @@ import type {
   OperationCompletionContent,
 } from '@lody/shared';
 
-export const INBOX_PREVIEW_BYTES = 64 * 1024;
+export const INBOX_PREVIEW_BYTES = 128 * 1024;
+/** Session history copy stays bounded to 64 KiB for Loro/mobile sync. */
+const INBOX_HISTORY_PREVIEW_BYTES = 64 * 1024;
 /** Inline context is a preview; batch_get reads the complete fixed membership. */
 export const INBOX_INLINE_MEMBERS = 50;
 export type InboxScope = { workspaceId: string; sessionId: string; userId: string };
@@ -88,7 +90,7 @@ export const batchHistoryMembers = (
       ),
     };
     const size = Buffer.byteLength(JSON.stringify(item), 'utf8');
-    if (bytes + size > INBOX_PREVIEW_BYTES) break;
+    if (bytes + size > INBOX_HISTORY_PREVIEW_BYTES) break;
     shown.push(item);
     bytes += size;
   }

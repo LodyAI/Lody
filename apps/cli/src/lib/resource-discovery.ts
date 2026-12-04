@@ -186,16 +186,35 @@ export class ResourceDiscovery {
     throw new Error(`Machine not found or not readable.${hints}`);
   }
 
-  private catalogSyncing(resource: DiscoveryResource): boolean {
+  /** Whether a missing lookup by id may still arrive once cold catalogs finish first sync. */
+  private missingLookupSyncing(resource: DiscoveryResource, machineId?: string): boolean {
     const state = this.source.catalogReadiness?.();
     if (!state) return false;
     if (resource === 'mcp') return !state.workspace;
     if (!state.metadata) return true;
     if (resource === 'machine') return false;
-    return (
-      (resource === 'agent_role' && !state.workspace) ||
-      [...state.machines.values()].some((ready) => !ready)
-    );
+    if (resource === 'agent_role' && !state.workspace) return true;
+    if (machineId) return state.machines.get(machineId as MachineId) === false;
+    return [...state.machines.values()].some((ready) => !ready);
+  }
+
+  /**
+   * Local-first list readiness: never let one cold remote machine poison an already-populated
+   * Role catalog (per-row `availability` reports individual machine readiness).
+   */
+  private listCatalogSyncing(
+    resource: DiscoveryResource,
+    itemCount: number,
+    machineId?: string
+  ): boolean {
+    const state = this.source.catalogReadiness?.();
+    if (!state) return false;
+    if (resource === 'mcp') return !state.workspace;
+    if (!state.metadata) return true;
+    if (resource === 'machine') return false;
+    if (resource === 'agent_role') return !state.workspace;
+    if (machineId) return state.machines.get(machineId as MachineId) === false;
+    return itemCount === 0 && [...state.machines.values()].some((ready) => !ready);
   }
 
   private async rows(
@@ -417,8 +436,9 @@ export class ResourceDiscovery {
     return {
       ok: true as const,
       workspaceId: this.source.workspaceId,
-      ...(this.catalogSyncing(resource) && !(resource === 'project' && query.kind === 'github')
-        ? { sync: { state: 'syncing' as const, reason: 'catalog_syncing', retryable: true } }
+      ...(this.listCatalogSyncing(resource, page.items.length, effectiveQuery.machineId) &&
+      !(resource === 'project' && query.kind === 'github')
+        ? { sync: { state: 'syncing' as const, reason: 'catalog_syncing', listComplete: false } }
         : {}),
       ...page,
     };
@@ -470,7 +490,7 @@ export class ResourceDiscovery {
     let resolvedId = id;
     let preferredMachineId: string | undefined;
     const failNotFound = (cands: Array<{ id: string; name: string }>): never => {
-      if (this.catalogSyncing(resource)) throw new CatalogSyncingError();
+      if (this.missingLookupSyncing(resource, resolvedMachineId)) throw new CatalogSyncingError();
       throw new Error(
         `RESOURCE_NOT_FOUND: resource does not exist or is not readable.${formatDidYouMeanSuffix(id, cands)}`
       );
@@ -528,9 +548,6 @@ export class ResourceDiscovery {
       ok: true as const,
       workspaceId: this.source.workspaceId,
       item: row!,
-      ...(this.catalogSyncing(resource)
-        ? { sync: { state: 'syncing' as const, reason: 'catalog_syncing', retryable: true } }
-        : {}),
       ...(rows.length > 1 ? { targets: rows } : {}),
     };
   }

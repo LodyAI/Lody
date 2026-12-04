@@ -52,12 +52,14 @@ note tools or change result delivery timing.
 
 ## Agent chat to a busy Session
 
-An orchestrating Agent sends corrections or new information to a Session that is
-still working. `lody_session_chat`, in single or batch mode, steers that input
-into the running turn on either Machine when its agent accepts steering, regardless
-of the human's queue or guide preference and of who started the running turn. A
-target whose agent cannot acknowledge a steer queues the input as its next ordinary
-turn. The steered input gets its own reply, which becomes its Operation result.
+An orchestrating Agent sends follow-up work or corrections to a Session that is
+still working. `lody_session_chat`, in single or batch mode, defaults to
+`deliveryMode: "queue"`, safely queueing the input behind any active turn without
+interrupting it. Passing `deliveryMode: "steer"` steers that input into the
+running turn on either Machine when its agent accepts steering, regardless of the
+human's queue or guide preference and of who started the running turn. A target
+whose agent cannot acknowledge a steer queues the input as its next ordinary turn.
+The steered input gets its own reply, which becomes its Operation result.
 
 Steering hands off the running work; it does not fail it. A delegated input whose
 running turn is handed off to a steered input continues through that successor.
@@ -129,11 +131,13 @@ lock tasks or reject sends as duplicates.
   many later inputs the target received meanwhile. Lody does not mark results
   as superseded; the coordinating Agent judges staleness.
 - **History reads.** `lody_session_history` accepts `direction` (`backward`, the
-  default newest-first paging, or `forward` from the oldest), `role`, `since` and
-  `maxChars`. Cursors keep absolute positions, so later inputs never shift a page.
-  Text over `maxChars` is truncated with `truncated` and the original length,
-  never dropped. `turnId` reads one entry from a character `offset` instead of a
-  page. A truncated Operation output preview names the omitted range and the
+  default newest-first paging, or `forward` from the oldest), `role`, `since`,
+  `maxChars`, `maxTokens` (default 8,000, maximum 32,000), and `format` (`json` or
+  `compact`). Paged reads summarize `system` `operation_completion` rows instead of
+  inlining raw JSON payloads. Cursors keep absolute positions, so later inputs never
+  shift a page. Text over `maxChars` is truncated with `truncated` and the original
+  length, never dropped. `turnId` reads one entry from a character `offset` instead
+  of a page. A truncated Operation output preview names the omitted range and the
   `turnId`/`offset` read that returns it, so no part of a result is unreachable.
 - **Short Session ids.** A unique prefix of a Session id in the workspace
   resolves to that Session. An ambiguous prefix fails with
@@ -329,7 +333,8 @@ and queued input identities remain distinct.
 
 Members and batchId are fixed. Preserve human text, attachments, config and causal
 depth; results are reference data. Automatic depth advances the maximum current/member
-depth by one. Never submit an empty automatic batch. Preview is bounded to 64 KiB;
+depth by one. Never submit an empty automatic batch. Preview is bounded to 128 KiB
+(64 KiB for the synced history copy);
 read complete contents through Session/user-bound pages of at most 128 KiB. Large
 individual members use ordered JSON fragments, not additional model turns.
 

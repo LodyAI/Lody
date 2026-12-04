@@ -19,11 +19,9 @@ Root/CLI rules apply; `specs/session-orchestration.md` owns behavior.
   `FiberMap` fibers with Effect Clock timeout and bounded concurrency so slow
   syncs never block unrelated reconciliation; retries arm bounded backoff and
   recheck the fixed user Turn id first.
-- Successful item completion copies only visible assistant text into an 8 KiB
-  `output` preview. The store may further head/tail-bound it to keep the whole
-  completion at 64 KiB; preserve both per-output and aggregate omission metadata.
-  Previews name the omitted code-point range and the history read that returns it;
-  the Session history copy keeps the older strict preview shape ([previews](README.md#output-previews)).
+- Successful item completion copies visible assistant text into an 8,000-token (48 KiB cap)
+  `output` preview; the store bounds completions to 128 KiB and keeps the synced history copy
+  at 8 KiB per item in the legacy strict shape ([previews](README.md#output-previews)).
 - Operation files hold prompts and assistant output; keep them account-private
   (0700/0600 on Unix).
 - Create Operations freeze each target's effective dispatch config at

@@ -44,10 +44,10 @@ Operation 续跑可以在深度 16 运行：它能读取结果并汇报，但不
 
 ## Agent chat 发给正在工作的会话
 
-编排 Agent 会向仍在工作的会话补充纠正或新信息。只要目标的 agent 接受 steer，无论在本机还是另一台
-Machine 上运行，`lody_session_chat` 和
-`lody_session_chat`（单条或批量模式）就把输入 steer 进当前 turn，不受用户排队或引导偏好
-影响，也不管当前 turn 由谁发起。目标 agent 无法确认 steer 时，输入排队成为它的
+编排 Agent 会向仍在工作的会话补充后续工作或纠正信息。`lody_session_chat`（单条或批量模式）默认使用
+`deliveryMode: "queue"`，安全排在活跃 turn 之后而不打断当前工作。显式传入 `deliveryMode: "steer"`
+时，只要目标 agent 接受 steer，无论在本机还是另一台 Machine 上运行，都会将输入 steer 进当前 turn，
+不受用户排队或引导偏好影响，也不管当前 turn 由谁发起。目标 agent 无法确认 steer 时，输入排队成为它的
 下一个普通 turn。被 steer 的输入有自己的回复，作为它自己的 Operation 结果。
 
 steer 是交接正在进行的工作，而不是让它失败。被委派的输入，其运行中的 turn 交接给

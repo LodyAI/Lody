@@ -1,7 +1,8 @@
-import type {
-  LodyOperationCompletion,
-  LodyOperationItemResult,
-  LodyOperationOutputPreview,
+import {
+  estimateTextTokens,
+  type LodyOperationCompletion,
+  type LodyOperationItemResult,
+  type LodyOperationOutputPreview,
 } from '@lody/shared';
 
 /**
@@ -12,24 +13,33 @@ import type {
 
 const MARKER = '\n…\n';
 const MARKER_CHARS = Array.from(MARKER).length;
+/** Legacy Loro Session history copy stays compact for desktop/mobile readers. */
+export const HISTORY_OUTPUT_PREVIEW_MAX_BYTES = 8 * 1024;
 
 export type OutputContinuation = { sessionId: string; turnId: string };
+export type OutputPreviewBudget = { maxBytes: number; maxTokens?: number };
 
 const bytes = (value: string) => Buffer.byteLength(value, 'utf8');
+const normalizeBudget = (budget: number | OutputPreviewBudget): OutputPreviewBudget =>
+  typeof budget === 'number' ? { maxBytes: budget } : budget;
+const withinBudget = (value: string, budget: OutputPreviewBudget): boolean =>
+  bytes(value) <= budget.maxBytes &&
+  (budget.maxTokens === undefined || estimateTextTokens(value) <= budget.maxTokens);
 
 /**
  * `head` is a prefix and `tail` a suffix of an output of `total` characters. The
- * largest preview within `maxBytes` keeps about half its characters from each end.
+ * largest preview within `budget` keeps ~45% from the start and ~55% from the end
+ * so conclusions/summaries at the tail survive.
  */
 function fit(
   head: readonly string[],
   tail: readonly string[],
   total: number,
-  maxBytes: number
+  budget: OutputPreviewBudget
 ): { text: string; from: number; to: number } {
-  if (bytes(MARKER) > maxBytes) return { text: '', from: 0, to: total };
+  if (!withinBudget(MARKER, budget)) return { text: '', from: 0, to: total };
   const split = (kept: number) => {
-    let headCount = Math.min(Math.ceil(kept / 2), head.length);
+    let headCount = Math.min(Math.floor(kept * 0.45), head.length);
     const tailCount = Math.min(kept - headCount, tail.length);
     headCount = Math.min(kept - tailCount, head.length);
     return { headCount, tailCount };
@@ -43,7 +53,7 @@ function fit(
   let best = 0;
   while (low <= high) {
     const middle = Math.floor((low + high) / 2);
-    if (bytes(render(middle)) <= maxBytes) {
+    if (withinBudget(render(middle), budget)) {
       best = middle;
       low = middle + 1;
     } else high = middle - 1;
@@ -69,15 +79,16 @@ const preview = (
         text,
       };
 
-/** A preview of `text` within `maxBytes`, with the read that continues it. */
+/** A preview of `text` within `budget`, with the read that continues it. */
 export function previewOutput(
   text: string,
-  maxBytes: number,
+  budget: number | OutputPreviewBudget,
   continuation?: OutputContinuation
 ): LodyOperationOutputPreview {
-  if (bytes(text) <= maxBytes) return { text };
+  const normalized = normalizeBudget(budget);
+  if (withinBudget(text, normalized)) return { text };
   const chars = Array.from(text);
-  const bounded = fit(chars, chars, chars.length, maxBytes);
+  const bounded = fit(chars, chars, chars.length, normalized);
   return preview(bounded.text, chars.length, bounded.from, bounded.to, continuation);
 }
 
@@ -88,13 +99,14 @@ export function previewOutput(
  */
 export function reboundOutputPreview(
   output: LodyOperationOutputPreview,
-  maxBytes: number,
+  budget: number | OutputPreviewBudget,
   continuation: OutputContinuation
 ): LodyOperationOutputPreview | undefined {
+  const normalized = normalizeBudget(budget);
   const chars = Array.from(output.text);
   if (!output.truncated) {
-    if (bytes(output.text) <= maxBytes) return output;
-    const bounded = fit(chars, chars, chars.length, maxBytes);
+    if (withinBudget(output.text, normalized)) return output;
+    const bounded = fit(chars, chars, chars.length, normalized);
     return preview(bounded.text, chars.length, bounded.from, bounded.to, continuation);
   }
   const { omitted, totalChars } = output;
@@ -102,24 +114,40 @@ export function reboundOutputPreview(
   const head = chars.slice(0, omitted.from);
   const tail = chars.length === 0 ? [] : chars.slice(omitted.from + MARKER_CHARS);
   if (tail.length !== totalChars - omitted.to) return undefined;
-  if (bytes(output.text) <= maxBytes) return output;
-  const bounded = fit(head, tail, totalChars, maxBytes);
+  if (withinBudget(output.text, normalized)) return output;
+  const bounded = fit(head, tail, totalChars, normalized);
   return preview(bounded.text, totalChars, bounded.from, bounded.to, continuation);
 }
 
-const historyItem = (item: LodyOperationItemResult): LodyOperationItemResult =>
-  item.status === 'succeeded' && item.output
-    ? {
-        ...item,
-        output: {
-          text: item.output.text,
-          ...(item.output.truncated ? { truncated: true as const } : {}),
-          ...(item.output.omittedBytes !== undefined
-            ? { omittedBytes: item.output.omittedBytes }
-            : {}),
-        },
-      }
-    : item;
+const historyItem = (item: LodyOperationItemResult): LodyOperationItemResult => {
+  if (item.status !== 'succeeded' || !item.output) return item;
+  const original = item.output;
+  if (bytes(original.text) <= HISTORY_OUTPUT_PREVIEW_MAX_BYTES) {
+    return {
+      ...item,
+      output: {
+        text: original.text,
+        ...(original.truncated ? { truncated: true as const } : {}),
+        ...(original.omittedBytes !== undefined ? { omittedBytes: original.omittedBytes } : {}),
+      },
+    };
+  }
+  const rebounded =
+    reboundOutputPreview(original, HISTORY_OUTPUT_PREVIEW_MAX_BYTES, {
+      sessionId: item.target.sessionId,
+      turnId: item.assistantTurnId,
+    }) ?? previewOutput(original.text, HISTORY_OUTPUT_PREVIEW_MAX_BYTES);
+  const extraOmittedBytes = Math.max(0, bytes(original.text) - bytes(rebounded.text));
+  const omittedBytes = (original.omittedBytes ?? 0) + extraOmittedBytes;
+  return {
+    ...item,
+    output: {
+      text: rebounded.text,
+      truncated: true as const,
+      ...(omittedBytes > 0 ? { omittedBytes } : {}),
+    },
+  };
+};
 
 /**
  * A completion copied into Session history keeps the preview shape that every client

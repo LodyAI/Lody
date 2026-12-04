@@ -2356,11 +2356,23 @@ describe('MCP chat steering', () => {
     );
     fixture.setActiveTurn('assistant:earlier-turn');
 
+    // Default deliveryMode is 'queue': safely queues behind an active turn without steering.
+    const queued = await fixture.runMcp(requesterSessionId, () =>
+      __lodyMcpServerInternals.startSessionChatOperation({
+        operationId: 'chat-receipt-queued-default',
+        sessionId,
+        prompt: 'Follow up after current work',
+      })
+    );
+    expect(queued).toHaveProperty('delivery', 'queued');
+    expect(fixture.steered).toHaveLength(0);
+
     const single = await fixture.runMcp(requesterSessionId, () =>
       __lodyMcpServerInternals.startSessionChatOperation({
         operationId: 'chat-receipt-single',
         sessionId,
         prompt: 'Change direction',
+        deliveryMode: 'steer',
       })
     );
     expect(single).toHaveProperty('delivery', 'steered');
@@ -2460,6 +2472,7 @@ describe('MCP chat steering', () => {
         operationId,
         sessionId,
         prompt: 'Change direction',
+        deliveryMode: 'steer',
       })
     );
     expect(accepted).not.toHaveProperty('delivery');

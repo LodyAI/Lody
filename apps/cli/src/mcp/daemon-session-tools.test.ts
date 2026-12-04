@@ -1922,11 +1922,27 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         initialCatalogWaitMs: 0,
       };
       const discovery = await runWithDaemonWorkspace(daemon, () => createResourceDiscovery(args));
-      expect(await discovery.list('agent_role')).toMatchObject({
-        sync: { state: 'syncing', retryable: true },
+      const roleList = await discovery.list('agent_role');
+      expect(roleList).toMatchObject({
+        // Detached workspace flock has neither a baseline nor a persisted remote checkpoint yet.
+        sync: { state: 'syncing', reason: 'catalog_syncing', listComplete: false },
         items: [{ availability: { state: 'unknown', reason: 'catalog_syncing' } }],
       });
+      expect(roleList.sync).not.toHaveProperty('retryable');
       await expect(discovery.get('agent_config', 'cold-config')).rejects.toThrow('CATALOG_SYNCING');
+
+      // Local-first: when local SQLite already has a persisted checkpoint, a sync timeout
+      // must keep the catalog usable without flagging top-level syncing.
+      const persistedSpy = vi.spyOn(manager, 'hasPersistedCatalogFlock').mockReturnValue(true);
+      try {
+        const localFirst = await runWithDaemonWorkspace(daemon, () =>
+          createResourceDiscovery(args)
+        );
+        const persistedRoles = await localFirst.list('agent_role');
+        expect(persistedRoles.sync).toBeUndefined();
+      } finally {
+        persistedSpy.mockRestore();
+      }
       const local = await manager.repo.openFlockDoc(id);
       const received = testSignal();
       unsubscribe = local.flock.subscribe(() => {

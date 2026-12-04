@@ -1019,10 +1019,22 @@ export class WorktreeManager {
     const candidates: string[] = [];
 
     if (preferredBranch) {
-      if (this.repoUrl) {
-        candidates.push(`origin/${preferredBranch}`);
+      const explicitCandidates = this.repoUrl
+        ? [`origin/${preferredBranch}`, preferredBranch]
+        : [preferredBranch];
+      for (const candidate of explicitCandidates) {
+        if (await this.hasCommitish(candidate, env)) {
+          return candidate;
+        }
       }
-      candidates.push(preferredBranch);
+      // `main` / `master` may be synthesized when a caller omitted `branch` on a repo
+      // whose default branch differs; any other explicit branch must fail closed.
+      if (preferredBranch !== 'main' && preferredBranch !== 'master') {
+        throw new Error(
+          `BRANCH_NOT_FOUND: GitHub branch "${preferredBranch}" was not found on origin. Push the branch first, or omit branch to use the repository default branch.`
+        );
+      }
+      candidates.push(...explicitCandidates);
     } else if (this.repoUrl) {
       const primary = await this.resolvePrimaryRemoteBaseRef(env);
       if (primary) {

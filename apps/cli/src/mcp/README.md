@@ -82,7 +82,7 @@ The same path covers Session/catalog, Schedule, automation, preview and upload
 tools. Skills keep their existing resource-loading path.
 
 The help rule is one owner-approved sentence, `LODY_HELP_INSTRUCTIONS`: read help before
-first using a command in `LODY_HELP_FIRST_COMMANDS` (create, chat, automation) in a
+first using a command in `LODY_HELP_FIRST_COMMANDS` (create, automation) in a
 conversation, and read other commands' help on demand. It appears in the server
 instructions and in the reminder that only the first prompt of an ACP session carries;
 tool descriptions do not repeat it. This is an agent instruction, not a persisted
@@ -289,7 +289,7 @@ behavior, code bases, file visibility and context transfer before dispatch.
 | `useCurrentSessionAsParent=true`                            | A same-machine Tab shares the current workspace, including its existing worktree and uncommitted files. No `workContext` or nested Tab is allowed.                         |
 | `false`, `workContext.kind=local`, `worktree` omitted/false | Uses the registered project's original directory on the target machine. It does not select a session-owned worktree; an explicit branch can switch the original directory. |
 | `false`, `workContext.kind=local`, `worktree=true`          | Creates a separate worktree from the selected committed base; it does not copy uncommitted files.                                                                          |
-| `false`, `workContext.kind=github`                          | Creates a separate repository worktree on the target machine. Its preferred base is not the caller's current session branch; unavailable GitHub bases can fall back.       |
+| `false`, `workContext.kind=github`                          | Creates a separate repository worktree on the target machine. Its base defaults to the repo default; an explicit `branch` must exist on `origin` (otherwise `BRANCH_NOT_FOUND`). |
 | `false`, `workContext.kind=chat`                            | Uses a separate chat directory without a project.                                                                                                                          |
 
 Omitting `workContext` starts a plain chat for non-Role independent creation.

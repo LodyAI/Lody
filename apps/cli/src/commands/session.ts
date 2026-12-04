@@ -605,7 +605,47 @@ function formatTranscriptImage(item: Extract<MessageContent, { type: 'image' }>)
   return fileName ? `[image: ${fileName}]` : '[image]';
 }
 
-function formatVisibleTranscriptItem(item: MessageContent): string | undefined {
+function formatOperationCompletionSummary(
+  item: Extract<MessageContent, { type: 'operation_completion' }>
+): string {
+  const { completion } = item;
+  if (completion.type === 'error') {
+    const msg = completion.error.message.replace(/\s+/g, ' ').trim().slice(0, 200);
+    return `[operation_completion ${item.operationId} (${item.operationKind}): error ${completion.error.code}${msg ? ` - ${msg}` : ''}]`;
+  }
+  const items =
+    completion.type === 'result' ? completion.value.items : (completion.partial?.items ?? []);
+  let succeeded = 0;
+  let failed = 0;
+  let cancelled = 0;
+  const targets: string[] = [];
+  for (const entry of items) {
+    if (entry.status === 'succeeded') succeeded += 1;
+    else if (entry.status === 'failed') failed += 1;
+    else if (entry.status === 'cancelled') cancelled += 1;
+    if (targets.length < 5 && entry.target?.sessionId) {
+      targets.push(
+        entry.label ? `${entry.label}(${entry.target.sessionId})` : entry.target.sessionId
+      );
+    }
+  }
+  const counts = [
+    succeeded ? `${succeeded} succeeded` : undefined,
+    failed ? `${failed} failed` : undefined,
+    cancelled ? `${cancelled} cancelled` : undefined,
+  ]
+    .filter(Boolean)
+    .join(', ');
+  const targetSuffix = targets.length
+    ? `; targets: ${targets.join(', ')}${items.length > targets.length ? `, +${items.length - targets.length} more` : ''}`
+    : '';
+  return `[operation_completion ${item.operationId} (${item.operationKind}): ${completion.type}${counts ? ` (${counts})` : ''}${targetSuffix}]`;
+}
+
+function formatVisibleTranscriptItem(
+  item: MessageContent,
+  options?: { summarizeOperationCompletions?: boolean }
+): string | undefined {
   if (item.type === 'text') {
     return normalizeCliValue(item.text);
   }
@@ -620,6 +660,9 @@ function formatVisibleTranscriptItem(item: MessageContent): string | undefined {
   }
 
   if (item.type === 'operation_completion') {
+    if (options?.summarizeOperationCompletions) {
+      return formatOperationCompletionSummary(item);
+    }
     return JSON.stringify({
       type: item.type,
       deliveryId: item.deliveryId,
@@ -635,12 +678,13 @@ function formatVisibleTranscriptItem(item: MessageContent): string | undefined {
 
 function extractTranscriptText(
   items: MessageContent[] | undefined,
-  role: SessionTranscriptRole
+  role: SessionTranscriptRole,
+  options?: { summarizeOperationCompletions?: boolean }
 ): string | undefined {
   if (role === 'assistant') {
     let lastVisible: string | undefined;
     for (const item of items ?? []) {
-      const visible = formatVisibleTranscriptItem(item);
+      const visible = formatVisibleTranscriptItem(item, options);
       if (visible) {
         lastVisible = visible;
       }
@@ -650,7 +694,7 @@ function extractTranscriptText(
 
   const parts: string[] = [];
   for (const item of items ?? []) {
-    const visible = formatVisibleTranscriptItem(item);
+    const visible = formatVisibleTranscriptItem(item, options);
     if (visible) {
       parts.push(visible);
     }
@@ -685,10 +729,15 @@ export function isVisibleTranscriptTurn(
 /** Format one raw row at its raw position, or `undefined` when not displayable. */
 export function toSessionTranscriptEntry(
   index: number,
-  entry: SessionTurn
+  entry: SessionTurn,
+  options?: { summarizeOperationCompletions?: boolean }
 ): SessionTranscriptEntry | undefined {
   if (!isVisibleTranscriptTurn(entry)) return undefined;
-  const text = extractTranscriptText(entry.items as MessageContent[] | undefined, entry.role);
+  const text = extractTranscriptText(
+    entry.items as MessageContent[] | undefined,
+    entry.role,
+    options
+  );
   if (!text) return undefined;
   return {
     index,
@@ -4877,13 +4926,13 @@ export async function sendSessionChatResult(
   const derivedFrom = derivation?.derivedFrom;
   const maySteer = derivation?.principal !== 'member';
   const remoteMachine = session.machineId !== auth.machineId;
+  const activeTurnId = maySteer
+    ? remoteMachine
+      ? resolveActiveAssistantTurnId(historyForDefaults)
+      : localHost?.readActiveTurnId(sessionId)
+    : undefined;
   // A shared member's derivation never steers another principal's running turn.
-  const steerTurnId =
-    orchestration?.steerActiveTurn && maySteer
-      ? remoteMachine
-        ? resolveActiveAssistantTurnId(historyForDefaults)
-        : localHost?.readActiveTurnId(sessionId)
-      : undefined;
+  const steerTurnId = orchestration?.steerActiveTurn ? activeTurnId : undefined;
   const userTurn = await appendUserPromptHistory({
     steer: steerTurnId !== undefined,
     ...(derivedFrom ? { derivedFrom } : {}),
@@ -5038,12 +5087,15 @@ export async function sendSessionChatResult(
     });
     return withDelivery(result, deliveryFromSteerResponse(response));
   }
-  // A busy target without an applied steer (including an unconfirmed remote one)
-  // runs this input after the current turn. Retries keep their earlier outcome.
+  // A busy target without an applied steer (including explicit queue mode or an
+  // unconfirmed remote steer) runs this input after the current turn. Retries
+  // and daemon replays leave delivery unset.
   const ordinaryDelivery: SessionChatDelivery | undefined =
-    !orchestration?.steerActiveTurn || !maySteer || userTurn.existingStatus !== undefined
+    orchestration?.steerActiveTurn === undefined ||
+    !maySteer ||
+    userTurn.existingStatus !== undefined
       ? undefined
-      : steerTurnId === undefined
+      : activeTurnId === undefined
         ? 'dispatched'
         : 'queued';
   const completionAbortController = structuredOutput ? new AbortController() : undefined;

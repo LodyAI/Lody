@@ -84,13 +84,17 @@ const remoteCursor = z.object({
  * Local row writes and replica acquisition can create a generation, but no cursor.
  * Remote cursor saves follow the matching replica's durable receive barrier.
  */
-export function hasPersistedFlockRemoteState(dbPath: string, flockDocId: string): boolean {
+export function hasPersistedCatalogRemoteState(
+  dbPath: string,
+  flockDocId: string | undefined
+): boolean {
   const database = new Database(dbPath, { readonly: true, fileMustExist: true, timeout: 0 });
   try {
+    const resourceKey = flockDocId === undefined ? 'meta' : `flock:${flockDocId}`;
     const row = checkpointRow.safeParse(
       database
         .prepare('SELECT generation, cursors FROM replica_checkpoints WHERE resource_key = ?')
-        .get(`flock:${flockDocId}`)
+        .get(resourceKey)
     );
     if (!row.success) return false;
     let cursors: unknown;
@@ -105,6 +109,10 @@ export function hasPersistedFlockRemoteState(dbPath: string, flockDocId: string)
   } finally {
     database.close();
   }
+}
+
+export function hasPersistedFlockRemoteState(dbPath: string, flockDocId: string): boolean {
+  return hasPersistedCatalogRemoteState(dbPath, flockDocId);
 }
 
 export type CliSqliteRepoStore = {
