@@ -1560,12 +1560,10 @@ describe('machine execution authorization freshness', () => {
           const declaration = yield* signRaw(fixture.records.at(-1)!, [9, [3]]);
           const revocation = yield* signRaw(declaration, [5, fixture.owner.deviceId]);
           const newer = [...fixture.records, declaration, revocation];
-          // An in-flight turn authorized before the halt.
           const running = yield* gate.authorizeExecution('workspace', sender);
           expect(running._tag === 'Authorized' && running.isCurrent?.()).toBe(true);
           io.respond = async () => page(newer);
           expect(Result.isFailure(yield* Effect.result(gate.refreshLedger))).toBe(true);
-          // The halt stops the running turn and every outbound intent signature.
           expect(running._tag === 'Authorized' && running.isCurrent?.()).toBe(false);
           expect(
             yield* Effect.flip(
@@ -1576,7 +1574,6 @@ describe('machine execution authorization freshness', () => {
             _tag: 'Denied',
             reason: 'e2ee_upgrade_required',
           });
-          // The last verified view still lists the signer as active, yet nothing is authorized.
           const status = yield* runtime.status();
           expect(status.upgradeRequired).toBe(fixture.records.length);
           expect(status.length).toBe(fixture.records.length);
@@ -1636,7 +1633,6 @@ describe('machine execution authorization freshness', () => {
       agentCancels.push(acpSessionId);
       answer.resolve({ stopReason: 'cancelled' });
     };
-    // The production machine runtime and handler cancel path over the real execution service.
     const machine = new MachineRuntime({
       sessionManagerFactory: () => {
         throw new Error('not used');
@@ -1659,7 +1655,6 @@ describe('machine execution authorization freshness', () => {
       expect(turns.service.getExecutionSnapshot(sessionId).hasActiveTurn).toBe(true);
       await execute(
         Effect.gen(function* () {
-          // Wired as Lody wires its encrypted workspace: the halt cancels active turns.
           const { fixture, gate, io } = yield* executionFixture(directory, 2, false, () => {
             haltCancel = machine.cancelActiveTurns();
           });
