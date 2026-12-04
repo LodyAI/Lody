@@ -655,15 +655,32 @@ it('binds an approved member to the credential of the package the session listed
           credentialHash: Buffer.from(credentialHash, 'hex'),
           signer: applicant,
         });
+        const ownerId = Result.getOrThrow(Bytes.deviceId(ownerLedger.deviceId));
+        const declaration = yield* signLedgerRecord(
+          Result.getOrThrow(
+            prepareLedgerCommand(
+              Result.getOrThrow(
+                verifyLedger({
+                  anchor: genesis.genesis,
+                  records: [genesis.record],
+                  checkpoint: { length: 1, head: hashRecordBytes(genesis.record) },
+                })
+              ),
+              ownerId,
+              { _tag: 'DeclareCapabilities', capabilities: [1, 2] }
+            )
+          ),
+          ownerLedger
+        );
         const view = Result.getOrThrow(
           verifyLedger({
             anchor: genesis.genesis,
-            records: [genesis.record],
-            checkpoint: { length: 1, head: hashRecordBytes(genesis.record) },
+            records: [genesis.record, declaration],
+            checkpoint: { length: 2, head: hashRecordBytes(declaration) },
           })
         );
         const proposal = Result.getOrThrow(
-          prepareLedgerCommand(view, Result.getOrThrow(Bytes.deviceId(ownerLedger.deviceId)), {
+          prepareLedgerCommand(view, ownerId, {
             _tag: 'AdmitMember',
             membershipId: Result.getOrThrow(Bytes.membershipId(join.requestId.toBytes())),
             request: join,
@@ -671,6 +688,7 @@ it('binds an approved member to the credential of the package the session listed
         );
         return {
           genesis,
+          declaration,
           admit: yield* signLedgerRecord(proposal, ownerLedger),
           keyPackageHex: encodeMemberKeyPackage({
             evidence: joined.evidence,
@@ -693,12 +711,12 @@ it('binds an approved member to the credential of the package the session listed
         workspaceId: scope.workspaceId,
         genesisHash: hexOf(signed.genesis.genesis.toBytes()),
         checkpoint: {
-          length: 1,
-          headHash: hexOf(hashRecordBytes(signed.genesis.record).toBytes()),
+          length: 2,
+          headHash: hexOf(hashRecordBytes(signed.declaration).toBytes()),
         },
         startIndex: 0,
-        recordsHex: [hexOf(signed.genesis.record)],
-        position: 'p/1',
+        recordsHex: [hexOf(signed.genesis.record), hexOf(signed.declaration)],
+        position: 'p/2',
         nextCursor: null,
       };
     if (name === 'e2eeMembers:pending')
@@ -760,7 +778,7 @@ it('binds an approved member to the credential of the package the session listed
         .ledger('cc'.repeat(32))
         .log.appendCas(
           signed.genesis.genesis,
-          { length: 1, head: hashRecordBytes(signed.genesis.record) },
+          { length: 2, head: hashRecordBytes(signed.declaration) },
           signed.admit,
           signed.evidence
         )
@@ -972,7 +990,7 @@ async function appendOriginal() {
         const proposal = Result.getOrThrow(
           prepareLedgerCommand(view, Result.getOrThrow(Bytes.deviceId(ownerLedger.deviceId)), {
             _tag: 'DeclareCapabilities',
-            capabilities: [1],
+            capabilities: [1, 2],
           })
         );
         const record = yield* signLedgerRecord(proposal, ownerLedger);

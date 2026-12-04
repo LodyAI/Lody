@@ -677,7 +677,7 @@ describe('owner-signed complete machine sharing policies', () => {
 
   it('requires ledger-included initial admission and an unbroken replacement chain, never a server generation hint', async () => {
     const f = await fixture(),
-      root = { record: f.records()[1]!, length: 2 };
+      root = { record: f.records()[2]!, length: 3 };
     expect(
       ok(
         P.verifyMachineSharingGeneration({
@@ -703,7 +703,7 @@ describe('owner-signed complete machine sharing policies', () => {
     corrupted[8]! ^= 1;
     for (const admissionChain of [
       [],
-      [{ ...root, length: 3 }],
+      [{ ...root, length: 4 }],
       [{ ...root, record: corrupted }],
       [root, root],
     ])
@@ -762,7 +762,7 @@ describe('owner-signed complete machine sharing policies', () => {
     const replacedAt = f.current().length;
     await f.command({ _tag: 'RevokeDevice', target: f.second.deviceId });
     const admissionChain = [
-      { record: f.ledgerRecords()[1]!, length: 2 },
+      { record: f.ledgerRecords()[2]!, length: 3 },
       { record: f.ledgerRecords()[replacedAt - 1]!, length: replacedAt },
     ];
     const qualify = (ledger: P.LedgerView) =>

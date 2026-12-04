@@ -70,7 +70,7 @@ it('uses public proposal/signing and unchanged P09; an unacknowledged result for
           const result = yield* actor.execute(command.command, command.evidence);
           expect(result.outcome).toBe('Committed');
           expect(signs).toBe(1);
-          expect((yield* actor.current()).view.length).toBe(3);
+          expect((yield* actor.current()).view.length).toBe(4);
           const blocked = yield* Effect.result(actor.execute(command.command, command.evidence));
           expect(Result.isFailure(blocked)).toBe(true);
           expect(signs).toBe(1);
@@ -82,7 +82,7 @@ it('uses public proposal/signing and unchanged P09; an unacknowledged result for
     expect(
       ok(verifyLedger({ anchor: f.anchor, records: originals, checkpoint: checkpoint(originals) }))
         .length
-    ).toBe(3);
+    ).toBe(4);
   } finally {
     await f.close();
   }
@@ -136,9 +136,9 @@ it('retains the exact terminal result when feed persistence fails, then resumes 
               )
             ).toBe(true);
             // The unchanged P09 terminal row remains present while feed/cursor stays older.
-            const result = { outcome: 'Committed' as const, record: originals[2]! };
+            const result = { outcome: 'Committed' as const, record: originals[3]! };
             expect(Result.isFailure(yield* Effect.result(actor.acknowledge(result)))).toBe(true);
-            expect((yield* actor.current()).view.length).toBe(2);
+            expect((yield* actor.current()).view.length).toBe(3);
             db.exec('DROP TRIGGER deny_feed');
             expect(signs).toBe(1);
           } finally {
@@ -169,8 +169,8 @@ it('retains the exact terminal result when feed persistence fails, then resumes 
     );
     expect(JSON.parse(stdout)).toEqual({
       outcome: 'Committed',
-      record: Buffer.from(originals[2]!).toString('hex'),
-      length: 3,
+      record: Buffer.from(originals[3]!).toString('hex'),
+      length: 4,
       empty: true,
     });
   } finally {
@@ -330,14 +330,14 @@ it('opens an admitted workspace through actual HTTP/public SDK, cleans failed ac
             mode: 'open',
             expected: { head: hashRecordBytes(f.genesis), length: 1 },
           });
-          expect((yield* session.control.current()).view.length).toBe(2);
+          expect((yield* session.control.current()).view.length).toBe(3);
           const exposed = session.genesisRecord();
           exposed.fill(0);
           expect(session.genesisRecord()).toEqual(f.genesis);
           const result = yield* session.control.execute(command.command, command.evidence);
           expect(result.outcome).toBe('Committed');
           const saved = yield* session.control.current();
-          expect(saved.view.length).toBe(3);
+          expect(saved.view.length).toBe(4);
           expect(saved.view.head.equals(checkpoint(originals).head)).toBe(true);
           yield* session.control.acknowledge(result);
           const healthyPath = join(f.dir, 'healthy-feed.sqlite');
@@ -421,7 +421,7 @@ it('opens an admitted workspace through actual HTTP/public SDK, cleans failed ac
             // Another simultaneously live owner uses its own database and real route.
             const other = yield* healthy.control.refresh();
             expect(other.view.head.equals(saved.view.head)).toBe(true);
-            expect(other.view.length).toBe(3);
+            expect(other.view.length).toBe(4);
             expect(persisted(healthyPath)).toEqual(healthyBefore);
             const faultManifest = join(f.dir, `${scenario}-child.json`);
             const head = Buffer.from(saved.view.head.toBytes()).toString('hex');
@@ -445,7 +445,7 @@ it('opens an admitted workspace through actual HTTP/public SDK, cleans failed ac
               faultManifest,
             ]);
             expect(JSON.parse(reopened)).toEqual({
-              length: 3,
+              length: 4,
               head,
               offset: saved.offset,
               pending: false,
@@ -467,7 +467,7 @@ it('opens an admitted workspace through actual HTTP/public SDK, cleans failed ac
               journalPath: join(f.dir, 'healthy-journal.sqlite'),
               anchor: org,
               head: Buffer.from(saved.view.head.toBytes()).toString('hex'),
-              length: 3,
+              length: 4,
               offset: (yield* session.control.current()).offset,
               device: tabletFixture,
             }),
@@ -481,7 +481,7 @@ it('opens an admitted workspace through actual HTTP/public SDK, cleans failed ac
           ]);
           expect(JSON.parse(tabletOutput)).toEqual({
             device: Buffer.from(tablet.publicKey.toBytes()).toString('hex'),
-            length: 3,
+            length: 4,
             head: Buffer.from(saved.view.head.toBytes()).toString('hex'),
             offset: saved.offset,
             pending: false,
@@ -499,7 +499,7 @@ it('opens an admitted workspace through actual HTTP/public SDK, cleans failed ac
               journalPath,
               anchor: org,
               head: Buffer.from(saved.view.head.toBytes()).toString('hex'),
-              length: 3,
+              length: 4,
               offset: saved.offset,
             })
           );
@@ -510,7 +510,7 @@ it('opens an admitted workspace through actual HTTP/public SDK, cleans failed ac
             manifest,
           ]);
           expect(JSON.parse(output)).toEqual({
-            length: 3,
+            length: 4,
             head: Buffer.from(saved.view.head.toBytes()).toString('hex'),
             offset: saved.offset,
             pending: false,

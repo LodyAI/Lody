@@ -567,6 +567,24 @@ async function personalJoinFixture(t) {
             nextCursor: null
           })
         )
+        const prefix = await Effect.runPromise(owner.host.prepareWriterPrefix(id))
+        if (prefix)
+          await Effect.runPromise(
+            owner.host.ingestLedgerRecords(id, {
+              workspaceId: id,
+              genesisHash: prepared.genesisHashHex,
+              checkpoint: {
+                length: 2,
+                headHash: Buffer.from(
+                  hashRecordBytes(Buffer.from(prefix.recordHex, 'hex')).toBytes()
+                ).toString('hex')
+              },
+              startIndex: 1,
+              recordsHex: [prefix.recordHex],
+              position: `p1:${id}:2:source-2:0`,
+              nextCursor: null
+            })
+          )
       }
     }
     owners.add(value)
@@ -602,6 +620,8 @@ async function personalJoinFixture(t) {
   const admit = async (owner, recipient, offer) => {
     const request = await Effect.runPromise(recipient.bootstrap.preparePersonalJoin(offer))
     await Effect.runPromise(owner.host.previewPersonalAdmission(workspaceId, request.requestHex))
+    const prefix = await Effect.runPromise(owner.host.prepareWriterPrefix(workspaceId))
+    if (prefix) await append(owner, offer.genesisHash, prefix.recordHex)
     const admission = await Effect.runPromise(
       owner.host.preparePersonalAdmission(workspaceId, request.requestHex)
     )
@@ -915,6 +935,7 @@ async function personalApprovalFixture({
     host: {
       previewPersonalAdmission: () =>
         Effect.succeed({ pairingSessionId: session, signingPublicKey: approvalDevice }),
+      prepareWriterPrefix: () => Effect.succeed(null),
       preparePersonalAdmission: () =>
         Effect.promise(async () => {
           if (prepareGate) {
@@ -1016,6 +1037,7 @@ async function memberApprovalFixture(keyRound, ledger = { relayHasAdmission: tru
         Effect.succeed({ invitations: [], items: [], hasMore: false, seatPreview: null })
     },
     host: {
+      prepareWriterPrefix: () => Effect.succeed(null),
       prepareMemberAdmission: () => Effect.succeed({ workspaceId: 'team', recordHex: 'ab' }),
       ingestLedgerRecords: (_workspace, page) =>
         Effect.sync(() => {

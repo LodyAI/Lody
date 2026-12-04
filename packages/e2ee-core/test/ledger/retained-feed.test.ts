@@ -162,7 +162,6 @@ describe('retained ledger feed', () => {
 
   it('catches up a nonempty genesis-origin cache at three records to its independent pin at five', async () => {
     const f = envelopeFixture();
-    f.append([9, [1]]);
     const prefix = { head: f.view().head, length: 3 };
     f.append([7, 1, new Uint8Array(32).fill(31), new Uint8Array(72)]);
     f.append([7, 2, new Uint8Array(32).fill(32), new Uint8Array(72)]);
@@ -422,7 +421,7 @@ describe('retained ledger feed', () => {
                     Result.isFailure(result) &&
                       'position' in result.failure &&
                       result.failure.position
-                  ).toBe(2);
+                  ).toBe(3);
                 expect(yield* store.load(100)).toEqual(before);
               } finally {
                 if (native) resetPqSignatureWasmForTests();
@@ -653,7 +652,7 @@ describe('retained ledger feed', () => {
               {
                 requestOffset: 'after:2',
                 nextOffset: 'after:3',
-                records: f.records().slice(2),
+                records: f.records().slice(3),
                 upToDate: true,
               },
               { head: view.head, length: view.length }
@@ -736,12 +735,12 @@ describe('retained ledger feed', () => {
               {
                 requestOffset: 'after:2',
                 nextOffset: 'after:3',
-                records: f.records().slice(2),
+                records: f.records().slice(3),
                 upToDate: true,
               },
               { head: f.view().head, length: f.view().length }
             );
-            expect((yield* feed.current()).view.length).toBe(3);
+            expect((yield* feed.current()).view.length).toBe(4);
           })
         )
       );
@@ -947,7 +946,7 @@ describe('retained ledger feed', () => {
                             return {
                               requestOffset: offset,
                               nextOffset: 'after:3',
-                              records: f.records().slice(2),
+                              records: f.records().slice(3),
                               upToDate: true,
                             };
                           }),
@@ -968,7 +967,7 @@ describe('retained ledger feed', () => {
           const disk = new Database(join(directory, 'feed.sqlite'));
           try {
             expect(disk.prepare('SELECT count,offset FROM feed_meta').get()).toEqual({
-              count: 2,
+              count: 3,
               offset: 'after:2',
             });
           } finally {

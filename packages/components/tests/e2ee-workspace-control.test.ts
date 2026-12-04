@@ -90,8 +90,10 @@ function historyFixture(commitment = 6) {
     fill(32, 5),
   ]);
   const genesisHash = bytesToHex(hashRecordBytes(genesis).toBytes());
+  // Every ledger declares [1, 2] at position 1 (formats-v1 §4.5).
+  const initial = signed([hashRecordBytes(genesis).toBytes(), publicKey, [9, [1, 2]]]);
   const second = signed([
-    hashRecordBytes(genesis).toBytes(),
+    hashRecordBytes(initial).toBytes(),
     publicKey,
     [7, 1, fill(32, commitment), fill(72, 7)],
   ]);
@@ -102,7 +104,7 @@ function historyFixture(commitment = 6) {
   ]);
   // A genuine Owner capability declaration that this client version cannot verify past.
   const declaration = signed([hashRecordBytes(second).toBytes(), publicKey, [9, [3]]]);
-  const checkpoint = { headHash: bytesToHex(hashRecordBytes(second).toBytes()), length: 2 };
+  const checkpoint = { headHash: bytesToHex(hashRecordBytes(second).toBytes()), length: 3 };
   const firstPage: E2eeWorkspaceHistoryPage = {
     workspaceId: 'workspace-1',
     genesisHash,
@@ -115,7 +117,7 @@ function historyFixture(commitment = 6) {
   const secondPage: E2eeWorkspaceHistoryPage = {
     ...firstPage,
     startIndex: 1,
-    recordsHex: [bytesToHex(second)],
+    recordsHex: [bytesToHex(initial), bytesToHex(second)],
     nextCursor: null,
   };
   return {
@@ -135,10 +137,10 @@ describe('encrypted workspace history', () => {
     expect(prefix.records[0]?.body.type).toBe('genesis');
     expect(prefix.locallyPinned).toBe(true);
     const complete = appendLedgerHistory(prefix, fixture.secondPage, fixture.expected);
-    expect(complete.view.length).toBe(2);
+    expect(complete.view.length).toBe(3);
     expect(complete.page.nextCursor).toBeNull();
     expect(complete.view.inspectState().epoch.number).toBe(1);
-    expect(ledgerRecordFields(complete.records[1]!.body)).toMatchObject({
+    expect(ledgerRecordFields(complete.records[2]!.body)).toMatchObject({
       epoch: 1,
       commitment: bytesToHex(fill(32, 6)),
     });
@@ -169,7 +171,7 @@ describe('encrypted workspace history', () => {
     expect(() =>
       appendLedgerHistory(
         prefix,
-        { ...fixture.secondPage, checkpoint: { ...fixture.secondPage.checkpoint, length: 3 } },
+        { ...fixture.secondPage, checkpoint: { ...fixture.secondPage.checkpoint, length: 4 } },
         fixture.expected
       )
     ).toThrow();
@@ -220,7 +222,7 @@ describe('encrypted workspace history', () => {
     expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')).toEqual(observed);
     const checkpoint = {
       headHash: bytesToHex(hashRecordBytes(fixture.third).toBytes()),
-      length: 3,
+      length: 4,
     };
     const refreshedPrefix = appendLedgerHistory(
       null,
@@ -240,11 +242,11 @@ describe('encrypted workspace history', () => {
       expected
     );
     expect(retainObservedLedgerCheckpoint(storage, 'account', 'workspace-1', longer)).toBe(true);
-    expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')?.length).toBe(3);
+    expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')?.length).toBe(4);
     expect(retainObservedLedgerCheckpoint(storage, 'account', 'workspace-1', refreshedPrefix)).toBe(
       false
     );
-    expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')?.length).toBe(3);
+    expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')?.length).toBe(4);
   });
 });
 
@@ -391,6 +393,16 @@ const failureOf = (run: () => unknown) => {
   }
   throw new Error('expected a failure');
 };
+it('a portable host halted after upgrade-required asks for an update, as desktop does', () => {
+  expect(classifyE2eeControlFailure(new PersonalHostError({ code: 'upgrade-required' }))).toEqual({
+    kind: 'upgrade',
+    code: 'upgrade-required',
+  });
+  expect(classifyE2eeControlFailure(new Error('e2ee_upgrade-required'))).toEqual({
+    kind: 'upgrade',
+    code: 'upgrade-required',
+  });
+});
 it('does not infer custody recovery from an error message or unwrap a mixed runtime failure', () => {
   expect(classifyE2eeControlFailure(new Error('LOCKED indeterminate'))).toMatchObject({
     kind: 'network',
@@ -409,7 +421,7 @@ describe('encrypted workspace recovery classification', () => {
     const fixture = historyFixture();
     const checkpoint = {
       headHash: bytesToHex(hashRecordBytes(fixture.declaration).toBytes()),
-      length: 3,
+      length: 4,
     };
     const single = appendLedgerHistory(
       null,
@@ -425,12 +437,12 @@ describe('encrypted workspace recovery classification', () => {
       },
       fixture.expected
     );
-    expect(single.upgradeRequiredAt).toBe(2);
-    expect(single.view.length).toBe(2);
-    expect(single.records.map((record) => record.index)).toEqual([0, 1]);
+    expect(single.upgradeRequiredAt).toBe(3);
+    expect(single.view.length).toBe(3);
+    expect(single.records.map((record) => record.index)).toEqual([0, 1, 2]);
     const storage = new MemoryStorage();
     expect(retainObservedLedgerCheckpoint(storage, 'account', 'workspace-1', single)).toBe(true);
-    expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')?.length).toBe(2);
+    expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')?.length).toBe(3);
 
     const first = appendLedgerHistory(
       null,
@@ -446,13 +458,13 @@ describe('encrypted workspace recovery classification', () => {
       {
         ...fixture.secondPage,
         checkpoint,
-        startIndex: 2,
+        startIndex: 3,
         recordsHex: [bytesToHex(fixture.declaration)],
       },
       fixture.expected
     );
-    expect(paged.upgradeRequiredAt).toBe(2);
-    expect(paged.records).toHaveLength(2);
+    expect(paged.upgradeRequiredAt).toBe(3);
+    expect(paged.records).toHaveLength(3);
     expect(paged.view).toBe(first.view);
   });
 
@@ -783,7 +795,7 @@ it('checks observed checkpoints against the verified view when native originals 
         ...fixture.secondPage.recordsHex,
         bytesToHex(fixture.third),
       ],
-      checkpoint: { length: 3, headHash: bytesToHex(hashRecordBytes(fixture.third).toBytes()) },
+      checkpoint: { length: 4, headHash: bytesToHex(hashRecordBytes(fixture.third).toBytes()) },
       nextCursor: null,
     },
     fixture.expected
@@ -793,7 +805,7 @@ it('checks observed checkpoints against the verified view when native originals 
   expect(
     retainObservedLedgerCheckpoint(storage, 'account', 'workspace-1', { ...extended, records: [] })
   ).toBe(true);
-  expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')?.length).toBe(3);
+  expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')?.length).toBe(4);
   const fork = historyFixture(8);
   const forked = appendLedgerHistory(
     null,
@@ -804,7 +816,7 @@ it('checks observed checkpoints against the verified view when native originals 
         ...fork.secondPage.recordsHex,
         bytesToHex(fork.third),
       ],
-      checkpoint: { length: 3, headHash: bytesToHex(hashRecordBytes(fork.third).toBytes()) },
+      checkpoint: { length: 4, headHash: bytesToHex(hashRecordBytes(fork.third).toBytes()) },
       nextCursor: null,
     },
     fork.expected
@@ -819,7 +831,7 @@ it('checks observed checkpoints against the verified view when native originals 
   expect(
     retainObservedLedgerCheckpoint(storage, 'account', 'workspace-1', { ...extended, records: [] })
   ).toBe(true);
-  expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')?.length).toBe(3);
+  expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')?.length).toBe(4);
 });
 
 it('shows a portable continuity conflict as stopped verification rather than a network failure', () => {

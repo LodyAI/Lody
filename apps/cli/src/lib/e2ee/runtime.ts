@@ -12,6 +12,7 @@ import {
   KeyRepair,
   LedgerFeed,
   VerifiedLedger,
+  upgradeHaltOf,
 } from '@lody/e2ee-core';
 import {
   epochHistoryPacket,
@@ -143,6 +144,8 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
     view: import('@lody/e2ee-core/protocol').LedgerView,
     generation: number
   ) => void;
+  /** The formats-v1 §4.5 halt was recorded: running turns must stop. */
+  onUpgradeRequired?: () => void;
   staging?: Pick<EpochStagingStore['Service'], 'readGroup'>;
 }) {
   const genesisRecord = new Uint8Array(options.genesisRecord);
@@ -640,22 +643,22 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
             .pipe(
               // A genuine unsupported capability declaration stops all authorization
               // durably, including from the last verified view (core LedgerPinStore).
-              Effect.tapError((error) =>
-                error.code === 'upgrade-required'
-                  ? pins.upgradeRequired
-                      .record(Math.max(1, error.position ?? state.view.length))
-                      .pipe(
-                        Effect.mapError(pinFailure),
-                        Effect.andThen(
-                          Effect.sync(() =>
-                            console.warn('[E2EE] Update Lody to keep using this workspace', {
-                              code: 'e2ee_upgrade_required',
-                            })
-                          ).pipe(Effect.ignoreCause)
-                        )
+              Effect.tapError((error) => {
+                const halt = upgradeHaltOf(error);
+                return halt
+                  ? pins.upgradeRequired.record(halt).pipe(
+                      Effect.mapError(pinFailure),
+                      Effect.andThen(
+                        Effect.sync(() => {
+                          console.warn('[E2EE] Update Lody to keep using this workspace', {
+                            code: 'e2ee_upgrade_required',
+                          });
+                          options.onUpgradeRequired?.();
+                        }).pipe(Effect.ignoreCause)
                       )
-                  : Effect.void
-              )
+                    )
+                  : Effect.void;
+              })
             );
           const updatedVerifiedView = yield* verified.current();
           options.onVerifiedLedger?.(updatedVerifiedView, executionGeneration);

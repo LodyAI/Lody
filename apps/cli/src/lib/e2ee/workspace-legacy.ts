@@ -437,6 +437,8 @@ type CliE2eeWorkspaceOptions = {
   /** Stop and drain the document/execution owner. Invoked outside the refresh flight.
    * `recorded` is true only when the exact removal receipt was durably written. */
   onRemoved?: (reason: 'member-removed' | 'device-revoked', recorded: boolean) => Promise<void>;
+  /** The durable `upgrade-required` halt was recorded; cancel running turns. */
+  onUpgradeRequired?: () => void;
   keyring?: MachineKeyring;
   signal?: AbortSignal;
 };
@@ -693,11 +695,12 @@ async function openWorkspaceOwned(
   // The active owner's callbacks; an in-place promotion receives them on `adopt`.
   const hooks: Pick<
     CliE2eeWorkspaceOptions,
-    'onUnavailable' | 'onAuthorityConfirmed' | 'onRemoved'
+    'onUnavailable' | 'onAuthorityConfirmed' | 'onRemoved' | 'onUpgradeRequired'
   > = {
     onUnavailable: options.onUnavailable,
     onAuthorityConfirmed: options.onAuthorityConfirmed,
     onRemoved: options.onRemoved,
+    ...(options.onUpgradeRequired ? { onUpgradeRequired: options.onUpgradeRequired } : {}),
   };
   let authorityConfirmedAt: AuthorityStamp | undefined;
   let credentialFailureHandler: (cause: unknown) => void = () => {};
@@ -789,6 +792,7 @@ async function openWorkspaceOwned(
         custody,
         device,
         genesisRecord: bytes(binding.genesisRecordHex),
+        onUpgradeRequired: () => hooks.onUpgradeRequired?.(),
         ...(daemonLossProbeEnabled
           ? {
               onVerifiedLedger: (
@@ -2179,7 +2183,10 @@ async function openWorkspaceOwned(
      * bounded authority check. A live read already confirmed during activation is
      * reported once; otherwise (a local handoff) one background read confirms it. */
     adopt: (
-      next: Pick<CliE2eeWorkspaceOptions, 'onUnavailable' | 'onAuthorityConfirmed' | 'onRemoved'>
+      next: Pick<
+        CliE2eeWorkspaceOptions,
+        'onUnavailable' | 'onAuthorityConfirmed' | 'onRemoved' | 'onUpgradeRequired'
+      >
     ) => {
       if (closed || pairing || !requireActivation) throw new Error('e2ee_closed');
       Object.assign(hooks, next);

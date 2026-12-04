@@ -988,13 +988,13 @@ void test('account pairing keeps a control-page observation made before approval
   const published = hostLedgerHistory(
     await Effect.runPromise(newDevice.host.ledgerView(f.workspaceId))
   )
-  assert.equal(published.view.length, 2)
+  assert.equal(published.view.length, 3)
   assert.ok(published.records.length < published.view.length)
   assert.equal(
     retainObservedLedgerCheckpoint(storage, newDevice.accountId, f.workspaceId, published),
     true
   )
-  assert.equal(readObservedLedgerCheckpoint(storage, newDevice.accountId, f.workspaceId).length, 2)
+  assert.equal(readObservedLedgerCheckpoint(storage, newDevice.accountId, f.workspaceId).length, 3)
 
   // The approved desktop still receives the current epoch key. A later key
   // round, not the control-page read, installs it.
@@ -1831,6 +1831,7 @@ void test('approveMemberJoin surfaces allowlisted errors and masks unallowlisted
       appendRecord: () => Effect.fail(appendFailure)
     },
     host: {
+      prepareWriterPrefix: () => Effect.succeed(null),
       prepareMemberAdmission: () =>
         Effect.succeed({ workspaceId: 'team', requestId: approvalRequest, recordHex: 'bb' })
     }

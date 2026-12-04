@@ -638,7 +638,7 @@ export async function invoke(action: string) {
           case 'open': {
             const row = yield* store.read();
             if (!row) throw new Error('missing receipt');
-            const raw = [];
+            const raw: Uint8Array[] = [];
             try {
               for (const item of row.wrapped)
                 raw.push(yield* custody.unwrap(item.purpose, item.blob));

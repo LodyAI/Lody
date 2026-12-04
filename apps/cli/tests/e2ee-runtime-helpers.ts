@@ -116,12 +116,24 @@ const setup = (
       keyring: noKeyring,
     });
     const machine = yield* machineCustody.createDevice(signed.genesis);
-    const view = Result.getOrThrow(
+    const genesisView = Result.getOrThrow(
       verifyLedger({
         anchor: signed.genesis,
         records: [signed.record],
         checkpoint: { length: 1, head: hashRecordBytes(signed.record) },
       })
+    );
+    const declaration = yield* signLedgerRecord(
+      Result.getOrThrow(
+        prepareLedgerCommand(genesisView, owner.publicKey, {
+          _tag: 'DeclareCapabilities',
+          capabilities: [1, 2],
+        })
+      ),
+      owner
+    );
+    const view = Result.getOrThrow(
+      extendLedger(genesisView, [declaration], { length: 2, head: hashRecordBytes(declaration) })
     );
     const admission = yield* prepareDeviceAdmission({
       genesis: signed.genesis,
@@ -135,9 +147,9 @@ const setup = (
       Result.getOrThrow(prepareLedgerCommand(view, owner.publicKey, admission)),
       owner
     );
-    const records = [signed.record, record];
+    const records = [signed.record, declaration, record];
     let current = Result.getOrThrow(
-      extendLedger(view, [record], { length: 2, head: hashRecordBytes(record) })
+      extendLedger(view, [record], { length: 3, head: hashRecordBytes(record) })
     );
     let guestMachine:
       | { device: typeof machine; custody: typeof machineCustody; requester: string }
@@ -359,7 +371,8 @@ const page = (records: Uint8Array[], start = 0, end = records.length) => ({
 const executionFixture = Effect.fnUntraced(function* (
   directory: string,
   count = 2,
-  accountIds = false
+  accountIds = false,
+  onUpgradeRequired?: () => void
 ) {
   let observedAuthority: Parameters<typeof readDaemonLossAuthority>[0];
   const fixture = yield* setup(
@@ -385,6 +398,7 @@ const executionFixture = Effect.fnUntraced(function* (
     onVerifiedLedger: (view, generation) => {
       observedAuthority = { view, generation };
     },
+    ...(onUpgradeRequired ? { onUpgradeRequired } : {}),
   });
   for (let start = 0; start < fixture.records.length; start += 64)
     yield* runtime.ingest(

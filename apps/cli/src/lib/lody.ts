@@ -200,6 +200,11 @@ export class Lody {
       const callbacks = {
         onUnavailable: () => options.logger.debug('e2ee_background_unavailable'),
         onAuthorityConfirmed: options.onEncryptedAuthorityConfirmed,
+        onUpgradeRequired: () => {
+          void removalOwner
+            .then((owner) => owner?.runtime.cancelActiveTurns())
+            .catch((cause) => options.logger.warn('e2ee_upgrade_cancel_failed', { cause }));
+        },
         onRemoved: async (
           reason: 'member-removed' | 'device-revoked',
           recorded: boolean

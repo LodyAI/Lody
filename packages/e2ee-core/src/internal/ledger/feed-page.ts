@@ -14,6 +14,8 @@ import {
 export class LedgerFeedError extends Data.TaggedError('LedgerFeedError')<{
   readonly cause?: unknown;
   readonly position?: number;
+  /** For `upgrade-required`: the hash of the record at `position` that started the halt. */
+  readonly head?: Uint8Array;
   readonly code:
     | 'upgrade-required'
     | 'retained-cache-invalid'
@@ -211,6 +213,9 @@ export const prepareLedgerPageEffect = Effect.fnUntraced(function* (
                 : 'wrong-parent',
           ...(error.code === 'upgrade-required' && error.position !== undefined
             ? { position: error.position }
+            : {}),
+          ...(error.code === 'upgrade-required' && error.head !== undefined
+            ? { head: error.head }
             : {}),
         })
     )

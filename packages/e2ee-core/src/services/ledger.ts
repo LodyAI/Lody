@@ -1,5 +1,5 @@
 import { Context, type Effect } from 'effect';
-import type { GenesisHash } from '../internal/foundation/bytes';
+import type { GenesisHash, RecordHash } from '../internal/foundation/bytes';
 import type { LedgerCheckpoint, LedgerView } from '../internal/ledger';
 import type {
   LedgerFeedError,
@@ -124,6 +124,16 @@ export class LedgerViewSource extends Context.Service<
 >()('@lody/e2ee-core/LedgerViewSource') {}
 
 /**
+ * A durable `upgrade-required` authorization halt (formats-v1 §4.5): the position and
+ * hash of the record (or snapshot head) a genuine verification stopped at. Only a view
+ * that verified exactly that record at that position lifts it.
+ */
+export interface UpgradeHalt {
+  readonly position: number;
+  readonly head: RecordHash;
+}
+
+/**
  * Durable local memory of the newest ledger checkpoint this device accepted.
  *
  * It is a rollback guard, not a permission certificate: after restart the
@@ -152,19 +162,19 @@ export class LedgerPinStore extends Context.Service<
       ): Effect.Effect<boolean, LocalStoreError>;
     };
     /**
-     * Durable `upgrade-required` stop: the position of a genuine capability declaration
-     * this code does not support. While set, `VerifiedLedger.current()` refuses, so no
+     * Durable {@link UpgradeHalt}. While set, `VerifiedLedger.current()` refuses, so no
      * workflow or host authorizes anything, even from an older verified view (a device
-     * revoked after the declaration still looks active there). It survives restarts and
-     * cache rebuilds and is cleared only once a verified view extends past it (an upgraded
-     * client). Never reset it from remote hints.
+     * revoked after the declaration still looks active there). Every read returns the
+     * persisted value, so all instances over the same store agree. It survives restarts
+     * and cache rebuilds and is cleared only once a verified view contains the exact
+     * record it names (an upgraded client). Never reset it from remote hints.
      */
     readonly upgradeRequired: {
-      /** The recorded position, or `null` when verification never stopped; failure is never absence. */
-      read(): Effect.Effect<number | null, LocalStoreError>;
-      /** Persist the stop; an existing earlier position is kept. Success follows durable readback. */
-      record(position: number): Effect.Effect<void, LocalStoreError>;
-      /** Remove the stop; only after a verified view extends past it. */
+      /** The persisted halt, or `null` when verification never stopped; failure is never absence. */
+      read(): Effect.Effect<UpgradeHalt | null, LocalStoreError>;
+      /** Persist the halt; an existing earlier one is kept. Success follows durable readback. */
+      record(halt: UpgradeHalt): Effect.Effect<void, LocalStoreError>;
+      /** Remove the halt; only after a verified view contains the record it names. */
       clear(): Effect.Effect<void, LocalStoreError>;
     };
   }

@@ -31,6 +31,7 @@ import {
   admitDeviceOperation,
   admitMemberOperation,
   genesisBody,
+  initialDeclaration,
   ordinaryBody,
   signRecord,
   testDevice,
@@ -48,6 +49,7 @@ const owner = testDevice(1),
 const ownerMembership = bytes(1, 16);
 const genesisRecord = signRecord(owner, genesisBody(owner, bytes(10), ownerMembership, bytes(77)));
 const genesisHash = ok(Bytes.genesisHash(hashRecordBytes(genesisRecord).toBytes()));
+const declarationRecord = initialDeclaration(genesisRecord, owner);
 const admit = (
   target: TestDevice,
   machineId: string,
@@ -65,12 +67,12 @@ describe('signed machine bindings and current-only state', () => {
   const signed = (view: Protocol.LedgerView, op: CborValue) =>
     signRecord(owner, ordinaryBody(view.head.toBytes(), owner, op));
   const initial = () => {
-    const head = hashRecordBytes(genesisRecord);
+    const head = hashRecordBytes(declarationRecord);
     return ok(
       Protocol.verifyLedger({
         anchor: genesisHash,
-        records: [genesisRecord],
-        checkpoint: { head, length: 1 },
+        records: [genesisRecord, declarationRecord],
+        checkpoint: { head, length: 2 },
       })
     );
   };
@@ -158,7 +160,7 @@ describe('signed machine bindings and current-only state', () => {
       [4, 0, ...common.slice(2), ok(encodeMachineId('machine')), null],
     ]) {
       expect(Result.isFailure(extend(before, signed(before, op)))).toBe(true);
-      expect(before.length).toBe(1);
+      expect(before.length).toBe(2);
       expect(before.inspectState().devices.size).toBe(1);
     }
     expect(
@@ -234,7 +236,7 @@ describe('signed machine bindings and current-only state', () => {
           })
         )
       ).toBe(true);
-      expect(view.length).toBe(2);
+      expect(view.length).toBe(3);
     }
   });
 

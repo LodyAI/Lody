@@ -358,66 +358,69 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
           throw failure('EpochWriteObservations', 'corrupt');
         return new Uint8Array(value);
       };
-      const upgradeKey = 'upgrade-required';
-      const upgradeStop = (value: unknown): number | null => {
+      const upgradeKey = 'upgrade-halt';
+      const upgradeHalt = (value: unknown) => {
         if (value === undefined) return null;
-        if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1)
+        const row = value as { position?: unknown; head?: unknown } | null;
+        const head = Bytes.recordHash(row?.head);
+        if (
+          typeof row?.position !== 'number' ||
+          !Number.isSafeInteger(row.position) ||
+          row.position < 0 ||
+          Result.isFailure(head)
+        )
           throw failure('LedgerPinStore', 'corrupt');
-        return value;
+        return { position: row.position, head: head.success };
       };
-      let knownStop: number | null | undefined;
-      const forgetStop = Effect.sync(() => {
-        knownStop = undefined;
-      });
+      let prefetchedHalt: ReturnType<typeof upgradeHalt> | undefined;
       const pins = LedgerPinStore.of({
         upgradeRequired: {
-          read: () =>
-            knownStop !== undefined
-              ? Effect.succeed(knownStop)
-              : run<number | null>('LedgerPinStore', ['meta'], 'readonly', (tx, done) =>
-                  tx.request(tx.store('meta').get(upgradeKey), (value) => done(upgradeStop(value)))
-                ).pipe(
-                  Effect.tap((stop) =>
-                    Effect.sync(() => {
-                      knownStop = stop;
-                    })
-                  )
-                ),
-          record: (position) =>
-            Effect.ensuring(
-              attempt('LedgerPinStore', () => {
-                if (!Number.isSafeInteger(position) || position < 1)
-                  return Effect.fail(failure('LedgerPinStore', 'corrupt'));
-                return run<void>('LedgerPinStore', ['meta'], 'readwrite', (tx, done) =>
-                  tx.request(tx.store('meta').get(upgradeKey), (value) => {
-                    const before = upgradeStop(value);
-                    if (before !== null && before <= position) {
-                      done(undefined);
-                      return;
-                    }
-                    tx.request(tx.store('meta').put(position, upgradeKey), () =>
-                      tx.request(tx.store('meta').get(upgradeKey), (saved) => {
-                        if (upgradeStop(saved) !== position)
-                          throw failure('LedgerPinStore', 'corrupt');
-                        done(undefined);
-                      })
-                    );
-                  })
+          read: () => {
+            const prefetched = prefetchedHalt;
+            prefetchedHalt = undefined;
+            return prefetched !== undefined
+              ? Effect.succeed(prefetched)
+              : run<ReturnType<typeof upgradeHalt>>(
+                  'LedgerPinStore',
+                  ['meta'],
+                  'readonly',
+                  (tx, done) =>
+                    tx.request(tx.store('meta').get(upgradeKey), (value) =>
+                      done(upgradeHalt(value))
+                    )
                 );
-              }),
-              forgetStop
-            ),
-          clear: () =>
-            Effect.ensuring(
-              run<void>('LedgerPinStore', ['meta'], 'readwrite', (tx, done) =>
-                tx.request(tx.store('meta').delete(upgradeKey), () =>
-                  tx.request(tx.store('meta').get(upgradeKey), (saved) => {
-                    if (upgradeStop(saved) !== null) throw failure('LedgerPinStore', 'corrupt');
+          },
+          record: (halt) =>
+            attempt('LedgerPinStore', () => {
+              if (!Number.isSafeInteger(halt.position) || halt.position < 0)
+                return Effect.fail(failure('LedgerPinStore', 'corrupt'));
+              const stored = { position: halt.position, head: halt.head.toBytes() };
+              return run<void>('LedgerPinStore', ['meta'], 'readwrite', (tx, done) =>
+                tx.request(tx.store('meta').get(upgradeKey), (value) => {
+                  const before = upgradeHalt(value);
+                  if (before !== null && before.position <= halt.position) {
                     done(undefined);
-                  })
-                )
-              ),
-              forgetStop
+                    return;
+                  }
+                  tx.request(tx.store('meta').put(stored, upgradeKey), () =>
+                    tx.request(tx.store('meta').get(upgradeKey), (saved) => {
+                      const checked = upgradeHalt(saved);
+                      if (checked?.position !== halt.position || !checked.head.equals(halt.head))
+                        throw failure('LedgerPinStore', 'corrupt');
+                      done(undefined);
+                    })
+                  );
+                })
+              );
+            }),
+          clear: () =>
+            run<void>('LedgerPinStore', ['meta'], 'readwrite', (tx, done) =>
+              tx.request(tx.store('meta').delete(upgradeKey), () =>
+                tx.request(tx.store('meta').get(upgradeKey), (saved) => {
+                  if (upgradeHalt(saved) !== null) throw failure('LedgerPinStore', 'corrupt');
+                  done(undefined);
+                })
+              )
             ),
         },
         writeGrace: {
@@ -455,8 +458,14 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
             }),
         },
         read: () =>
-          run<typeof Pin.Type>('LedgerPinStore', ['pin'], 'readonly', (tx, done) =>
-            tx.request(tx.store('pin').get(0), (v) => done(pinRow(v)))
+          run<typeof Pin.Type>('LedgerPinStore', ['pin', 'meta'], 'readonly', (tx, done) =>
+            tx.request(tx.store('meta').get(upgradeKey), (halt) => {
+              prefetchedHalt = upgradeHalt(halt);
+              setTimeout(() => {
+                prefetchedHalt = undefined;
+              }, 0);
+              tx.request(tx.store('pin').get(0), (v) => done(pinRow(v)));
+            })
           ).pipe(
             Effect.map((r) => {
               pinRevision = r.revision;

@@ -521,7 +521,7 @@ describe('repair authority observations survive failed pin writes', () => {
                 );
               else
                 pins.exec(
-                  `CREATE TRIGGER fail_pin AFTER UPDATE ON ledger_pin BEGIN UPDATE ledger_pin SET ${fault === 'rewrite-head' ? `head=x'${hex(old.head.toBytes())}',count=2` : "genesis='" + '00'.repeat(32) + "'"} WHERE id=1; END`
+                  `CREATE TRIGGER fail_pin AFTER UPDATE ON ledger_pin BEGIN UPDATE ledger_pin SET ${fault === 'rewrite-head' ? `head=x'${hex(old.head.toBytes())}',count=3` : "genesis='" + '00'.repeat(32) + "'"} WHERE id=1; END`
                 );
               f.append([5, f.phone.deviceId.toBytes()]);
               const high = f.view();
@@ -530,7 +530,7 @@ describe('repair authority observations survive failed pin writes', () => {
               expect(pins.prepare('SELECT genesis,count FROM ledger_pin WHERE id=1').get()).toEqual(
                 {
                   genesis: hex(f.context.genesis.toBytes()),
-                  count: 2,
+                  count: 3,
                 }
               );
               expect(db.prepare('SELECT id,phase FROM repair_tasks').all()).toEqual([

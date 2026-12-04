@@ -1,5 +1,5 @@
 import { LedgerError } from './errors';
-import { VerifiedLedger } from './verified-ledger';
+import { VerifiedLedger, upgradeHaltOf } from './verified-ledger';
 import { own } from '../lifecycle';
 import { Context, Effect, Layer, Option, Result, Semaphore } from 'effect';
 import * as Bytes from '../foundation/bytes';
@@ -53,13 +53,18 @@ const fromStore = (error: LocalStoreError) =>
             ? 'read-too-large'
             : 'corrupt'
   );
-const toLedgerError = (error: { readonly code: string; readonly position?: number }) =>
+const toLedgerError = (error: {
+  readonly code: string;
+  readonly position?: number;
+  readonly head?: Uint8Array;
+}) =>
   new LedgerFeedError({
     code:
       error.code === 'native-unavailable' || error.code === 'upgrade-required'
         ? error.code
         : 'wrong-parent',
     ...(error.position === undefined ? {} : { position: error.position }),
+    ...(error.head === undefined ? {} : { head: error.head }),
   });
 
 /**
@@ -268,9 +273,10 @@ export class LedgerFeed extends Context.Service<
           Option.isSome(pins)
         )
           yield* local(
-            pins.value.upgradeRequired.record(
-              Math.max(1, originResult.failure.position ?? expected.length - 1)
-            )
+            pins.value.upgradeRequired.record({
+              position: expected.length - 1,
+              head: expected.head,
+            })
           );
         if (
           Result.isFailure(originResult) &&
@@ -658,15 +664,12 @@ export class LedgerFeed extends Context.Service<
           accept: Effect.fn('@lody/e2ee-core/LedgerFeed.accept')(function* (page, checkpoint) {
             return yield* serial.withPermit(
               accept(page, checkpoint).pipe(
-                Effect.tapError((error) =>
-                  error.code === 'upgrade-required' && Option.isSome(pins)
-                    ? local(
-                        pins.value.upgradeRequired.record(
-                          Math.max(1, error.position ?? state.view.length)
-                        )
-                      )
-                    : Effect.void
-                )
+                Effect.tapError((error) => {
+                  const halt = upgradeHaltOf(error);
+                  return halt && Option.isSome(pins)
+                    ? local(pins.value.upgradeRequired.record(halt))
+                    : Effect.void;
+                })
               )
             );
           }),

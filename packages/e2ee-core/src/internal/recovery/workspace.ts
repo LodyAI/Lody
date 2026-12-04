@@ -241,6 +241,7 @@ export const makeWorkspaceRecovery = Effect.fnUntraced(function* (input: Workspa
     return (
       !!device &&
       device.kind === 'recovery' &&
+      bytesEqual(device.deviceId.toBytes(), identity.deviceId) &&
       device.membershipId.equals(membership) &&
       device.encryptionPublicKey.equals(identity.encryptionPublicKey) &&
       state.members.has(hex(membership.toBytes()))

@@ -45,6 +45,7 @@ export const E2EE_PUBLIC_FAILURE_CODES = new Set([
   'pairing_key_revoked',
   'storage',
   'invalid-ledger',
+  'upgrade-required',
   'machine_not_owned',
   'machine_not_shared',
   'sharing_conflict',

@@ -504,9 +504,27 @@ export async function boot(
         endorser: toHex(owner.publicKey.toBytes()),
         pairingSessionId: '11'.repeat(16),
       };
+      const declaration = yield* signLedgerRecord(
+        Result.getOrThrow(
+          prepareLedgerCommand(
+            Result.getOrThrow(
+              verifyLedger({
+                anchor: genesis.genesis,
+                records: [genesis.record],
+                checkpoint: { head: hashRecordBytes(genesis.record), length: 1 },
+              })
+            ),
+            Result.getOrThrow(Bytes.deviceId(ownerLedger.deviceId)),
+            { _tag: 'DeclareCapabilities', capabilities: [1, 2] }
+          )
+        ),
+        ownerLedger
+      );
       records = localStorage.getItem('remote-records')
         ? JSON.parse(localStorage.getItem('remote-records')!).map(fromHex)
-        : [genesis.record];
+        : [genesis.record, declaration];
+      // ML-DSA signing is hedged: keep the first boot's declaration bytes for later boots.
+      retain();
       const ws = Layer.succeed(WorkspaceScope, { genesis: genesis.genesis });
       const options = {
         databaseName: `${databasePrefix}-ledger`,

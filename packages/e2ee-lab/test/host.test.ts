@@ -150,7 +150,7 @@ describe('real loopback Lab credentials and control HTTP composition', () => {
             const bad = frame.slice();
             bad[bad.length - 1] ^= 1;
             expect((yield* append(path, bad, token)).status).toBe(403);
-            expect(originals.length).toBe(2);
+            expect(originals.length).toBe(3);
             for (const [code, status] of [
               ['self-service-rate-limited', 429],
               ['quota-storage', 500],
@@ -183,7 +183,7 @@ describe('real loopback Lab credentials and control HTTP composition', () => {
             if (!accepted.ok || accepted.result.kind !== 'ok')
               throw new Error('published SDK rejected host acknowledgement');
             expect(typeof accepted.result.value.nextOffset).toBe('string');
-            expect(originals.length).toBe(3);
+            expect(originals.length).toBe(4);
             expect(originals.at(-1)).toEqual(record);
             expect((yield* append(path, frame, token)).status).toBe(403);
             // A real SDK read proves hostile lifecycle headers did not close/delete the stream.

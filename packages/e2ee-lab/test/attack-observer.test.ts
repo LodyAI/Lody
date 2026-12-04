@@ -203,7 +203,7 @@ it('measures real backend bytes, refused signed control/content and the actual b
             laterSamples: 1,
             laterOpened: 0,
           });
-          expect(measured.fingerprint.related.ledgerRecords).toBe(4);
+          expect(measured.fingerprint.related.ledgerRecords).toBe(5);
           expect((yield* client.control.current()).view.head.equals(f.point().head)).toBe(true);
           const wrongReasonProbes = [
             // The claimed original was already unauthorized: this does not

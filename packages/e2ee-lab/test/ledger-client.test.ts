@@ -64,7 +64,7 @@ describe('real Riverrun, released SDK and public ledger feed', () => {
             expect(Result.isFailure(result)).toBe(true);
             const unchanged = yield* client.current();
             expect(unchanged.offset).toBe(originalOffset);
-            expect(unchanged.view.length).toBe(2);
+            expect(unchanged.view.length).toBe(3);
             expect(unchanged.view.head.equals(f.view.head)).toBe(true);
           })
         )
@@ -78,7 +78,7 @@ describe('real Riverrun, released SDK and public ledger feed', () => {
           genesis: Buffer.from(f.genesis).toString('hex'),
           anchor: Buffer.from(f.anchor.toBytes()).toString('hex'),
           head: Buffer.from(f.checkpoint.head.toBytes()).toString('hex'),
-          length: 2,
+          length: 3,
           offset: originalOffset,
         }),
         { mode: 0o600 }
@@ -86,7 +86,7 @@ describe('real Riverrun, released SDK and public ledger feed', () => {
       const stdout = await Effect.runPromise(
         runOwnedChild(['--import', 'tsx', 'test/ledger-reopen.mts', config])
       );
-      expect(JSON.parse(stdout)).toEqual({ offset: originalOffset, length: 2, rejected: true });
+      expect(JSON.parse(stdout)).toEqual({ offset: originalOffset, length: 3, rejected: true });
     } finally {
       await f.close();
     }
@@ -165,7 +165,7 @@ describe('real Riverrun, released SDK and public ledger feed', () => {
                 n: 0,
               });
               db.exec('DROP TRIGGER deny_cursor');
-              expect((yield* client.read(f.checkpoint)).view.length).toBe(2);
+              expect((yield* client.read(f.checkpoint)).view.length).toBe(3);
             } finally {
               db.close();
             }
@@ -327,7 +327,7 @@ describe('v1 snapshot byte cache with separate independent trust', () => {
           authenticateLedgerSnapshotEvidence(selfClaimed, {
             genesis: f.anchor,
             head: f.checkpoint.head,
-            length: 2,
+            length: 3,
             endorser: other.owner.publicKey,
             headSignature: selfHead,
           })
@@ -390,7 +390,7 @@ describe('v1 snapshot byte cache with separate independent trust', () => {
         runOwnedChild(['--import', 'tsx', 'test/snapshot-cache-reopen.mts', config])
       );
       expect(JSON.parse(reopened)).toEqual({
-        length: 2,
+        length: 3,
         head: Buffer.from(pin.head.toBytes()).toString('hex'),
         verification: 'endorsed-snapshot',
         snapshot: Buffer.from(produced.snapshot).toString('hex'),
@@ -461,7 +461,7 @@ describe('v1 snapshot byte cache with separate independent trust', () => {
                 catch: (e) => e,
               });
               expect(appended.ok).toBe(true);
-              const next = { head: hashRecordBytes(record), length: 3 };
+              const next = { head: hashRecordBytes(record), length: 4 };
               const feedDb = new Database(f.path, { fileMustExist: true });
               try {
                 feedDb.exec(
@@ -480,7 +480,7 @@ describe('v1 snapshot byte cache with separate independent trust', () => {
                 expect(retained.offset).toBe(before.offset);
                 expect(retained.view.head.equals(before.view.head)).toBe(true);
                 expect(feedDb.prepare('SELECT count(*) AS n FROM feed_records').get()).toEqual({
-                  n: 1,
+                  n: 2,
                 });
                 feedDb.exec('DROP TRIGGER blocked_meta;');
                 const fixed = yield* restoreLabLedgerFromCacheOrHistory({
@@ -490,7 +490,7 @@ describe('v1 snapshot byte cache with separate independent trust', () => {
                   history: () => feed.read(next).pipe(Effect.map((saved) => saved.view)),
                 });
                 expect(fixed.source).toBe('full-history');
-                expect(fixed.view.length).toBe(3);
+                expect(fixed.view.length).toBe(4);
                 expect(fixed.view.head.equals(next.head)).toBe(true);
               } finally {
                 feedDb.close();
@@ -628,7 +628,7 @@ describe('explicit snapshot-origin ledger consumer', () => {
           })
         ).ok
       ).toBe(true);
-      const expected = { head: hashRecordBytes(record), length: 3 };
+      const expected = { head: hashRecordBytes(record), length: 4 };
       let savedOffset = '';
       await Effect.runPromise(
         Effect.scoped(

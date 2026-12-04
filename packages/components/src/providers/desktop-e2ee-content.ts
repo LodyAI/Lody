@@ -417,6 +417,10 @@ export function createE2eeContent(input: {
         input.runtime.prepareDispatch &&
         input.runtime.acceptDispatchResponse
       ),
+      admitSend: async () => {
+        const status = await input.runtime.status(input.workspaceId);
+        if (status.upgradeRequiredAt !== undefined) throw new Error('e2ee_upgrade-required');
+      },
       attachmentToken: () =>
         withinContent(async () => {
           if (lost || transition.phase() === 'closed') throw new Error('e2ee_closed');

@@ -257,7 +257,7 @@ logout 和安装替换保留旧交换。Receive/key/outbox、repair、snapshot j
 WebKit 测试不能替代 iOS 16.4 实机或断电验收，也不保证浏览器或用户不会清除存储；
 持久身份保护丢失仍由宿主按已批准 custody 合同处理。
 
-`LedgerPinStore.upgradeRequired` 持久记录本代码不支持的真实能力声明所在位置（formats-v1 §4.5 授权停止）。`LedgerFeed.accept` 记录它，此后 `VerifiedLedger.current()` 一律以 `upgrade-required` 失败（旧的已验证视图也一样），直到升级后的客户端验证出越过该位置的视图才清除。SQLite 和 IndexedDB 把它存在已绑定 pin 旁，从不依据远端输入重置。
+`LedgerPinStore.upgradeRequired` 持久记录验证以 `upgrade-required` 停止时那条记录（或快照头）的位置和哈希（formats-v1 §4.5 授权停止）。`LedgerFeed.accept` 和账本打开时记录它，此后 `VerifiedLedger.current()` 一律以 `upgrade-required` 失败（旧的已验证视图也一样），直到某个连续视图验证了这条记录本身才清除。每次读取都返回持久化的值，同一存储上的多个实例结论一致。SQLite 和 IndexedDB 把它存在已绑定 pin 旁，从不依据远端输入重置。
 
 `LedgerPinStore.writeGrace` 可选地存储有界、仅含计时信息的字节，使用原子 CAS 并持久读回。SQLite 和 IndexedDB 在已绑定 pin 旁实现，读取返回独立副本，冲突不修改行。缺失或损坏的观察记录、未知的时钟连续性不能在已有 pin 重开时授予新宽限。该日志不包含 key，也不是账本/写入权限；不提供时禁用旧 key 宽限。
 

@@ -284,7 +284,7 @@ it('resumes the original an earlier attempt landed instead of resubmitting a fre
         const proposal = Result.getOrThrow(
           P.prepareLedgerCommand(view, Result.getOrThrow(P.Bytes.deviceId(signer.deviceId)), {
             _tag: 'DeclareCapabilities',
-            capabilities: [1],
+            capabilities: [1, 2],
           })
         );
         return [

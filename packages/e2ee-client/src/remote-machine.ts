@@ -5,6 +5,7 @@ import {
   decodeRecord,
   hashRecordBytes,
   hasVerifiedRecordHash,
+  checkLedgerCommand,
   prepareLedgerCommand,
   signLedgerRecord,
   signVerified,
@@ -90,6 +91,8 @@ export function makeRemoteMachinePairing(
     ledgerSigner: DeviceKeySigner;
     current(): Effect.Effect<LedgerView, unknown>;
     refresh(): Effect.Effect<unknown, unknown>;
+    /** Append the due position-1 declaration or checkpoint before this host signs its own record. */
+    appendDuePrefix(): Effect.Effect<unknown, unknown>;
     local<A>(work: Effect.Effect<A, unknown>): Effect.Effect<A, unknown>;
     keyRound(recipient: string): Effect.Effect<unknown, unknown>;
   }
@@ -215,23 +218,27 @@ export function makeRemoteMachinePairing(
     const previous = [...view.inspectState().devices.values()].find(
       (d) => d.kind === 'machine' && d.machineId === material.machineId
     );
-    const proposal = prepareLedgerCommand(
-      view,
-      Result.getOrThrow(Bytes.deviceId(input.ledgerSigner.deviceId)),
-      {
-        _tag: 'AdmitDevice',
-        kind: 'machine',
-        machineId: material.machineId,
-        replaces: previous ? previous.deviceId : null,
-        keyBundle: possession.keyBundle,
-        possessionDigest: possession.possessionDigest,
-      }
-    );
-    if (Result.isFailure(proposal))
+    const signer = Result.getOrThrow(Bytes.deviceId(input.ledgerSigner.deviceId));
+    const command = {
+      _tag: 'AdmitDevice',
+      kind: 'machine',
+      machineId: material.machineId,
+      replaces: previous ? previous.deviceId : null,
+      keyBundle: possession.keyBundle,
+      possessionDigest: possession.possessionDigest,
+    } as const;
+    const eligible = checkLedgerCommand(view, signer, command);
+    if (Result.isFailure(eligible))
       return yield* Effect.fail(
-        fail(proposal.failure.code === 'replay' ? 'pairing_key_revoked' : 'invalid-input')
+        fail(eligible.failure.code === 'replay' ? 'pairing_key_revoked' : 'invalid-input')
       );
-    return { view, admitted: false, proposal: proposal.success, evidence: possession.evidence };
+    const proposal = prepareLedgerCommand(view, signer, command);
+    return {
+      view,
+      admitted: false,
+      proposal: Result.isSuccess(proposal) ? proposal.success : null,
+      evidence: possession.evidence,
+    };
   });
   const inspect = Effect.fnUntraced(function* (session: string) {
     const row = yield* input.local(required(session));
@@ -304,7 +311,7 @@ export function makeRemoteMachinePairing(
     return { ...result, command: `lody machine pair --offer ${encoded}` };
   });
   const approve = Effect.fnUntraced(function* (session: string, summary: string) {
-    yield* input.refresh();
+    yield* input.appendDuePrefix();
     const preview = yield* inspect(session);
     if (!preview.summary || preview.summary !== summary || !staged.has(preview.status))
       return yield* Effect.fail(fail());

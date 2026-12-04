@@ -388,7 +388,7 @@ describe('authenticated SQLite key mailbox', () => {
     expect(Result.isFailure(result)).toBe(true);
     const db = new Database(dbPath);
     try {
-      expect(db.prepare('SELECT count FROM mailbox_meta').get()).toEqual({ count: 3 });
+      expect(db.prepare('SELECT count FROM mailbox_meta').get()).toEqual({ count: 4 });
     } finally {
       db.close();
     }
@@ -642,13 +642,13 @@ describe('verified mailbox observations across failed pin writes', () => {
                 );
               else
                 db.exec(
-                  `CREATE TRIGGER fail_pin AFTER UPDATE ON mailbox_meta BEGIN UPDATE mailbox_meta SET ${fault === 'rewrite-head' ? `head=x'${hex(old.head.toBytes())}',count=2` : "genesis='" + '00'.repeat(32) + "'"} WHERE id=1; END`
+                  `CREATE TRIGGER fail_pin AFTER UPDATE ON mailbox_meta BEGIN UPDATE mailbox_meta SET ${fault === 'rewrite-head' ? `head=x'${hex(old.head.toBytes())}',count=3` : "genesis='" + '00'.repeat(32) + "'"} WHERE id=1; END`
                 );
               f.append([5, f.phone.deviceId.toBytes()]);
               current = f.view();
               expect(Exit.isFailure(yield* Effect.exit(receiver.fetch(0, null, 100)))).toBe(true);
               expect(db.prepare('SELECT genesis,count FROM mailbox_meta WHERE id=1').get()).toEqual(
-                { genesis: hex(f.context.genesis.toBytes()), count: 2 }
+                { genesis: hex(f.context.genesis.toBytes()), count: 3 }
               );
               db.exec('DROP TRIGGER fail_pin');
               current = old;

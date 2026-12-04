@@ -22,7 +22,11 @@
 export { E2eeWorkflows } from './workflows';
 
 // Ledger
-export { VerifiedLedger, VerifiedLedgerError } from './internal/ledger/verified-ledger';
+export {
+  VerifiedLedger,
+  VerifiedLedgerError,
+  upgradeHaltOf,
+} from './internal/ledger/verified-ledger';
 export {
   LedgerFeed,
   type LedgerFeedOptions,

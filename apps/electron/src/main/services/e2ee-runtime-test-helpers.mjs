@@ -162,20 +162,65 @@ const bind = (owner) =>
     return prepared
   })
 
-const makeRecords = (custody, prepared, count) =>
+/** The genesis followed by the mandatory position-1 `[9, [1, 2]]` declaration (formats-v1 §4.5). */
+const declaredRecords = (custody, prepared) =>
   Effect.gen(function* () {
     const genesis = Result.getOrThrow(
       Bytes.genesisHash(Buffer.from(prepared.genesisHashHex, 'hex'))
     )
     const signer = yield* custody.openDevice(genesis)
-    const records = [new Uint8Array(Buffer.from(prepared.genesisRecordHex, 'hex'))]
-    let view = Result.getOrThrow(
+    const first = new Uint8Array(Buffer.from(prepared.genesisRecordHex, 'hex'))
+    const initial = Result.getOrThrow(
       verifyLedger({
         anchor: genesis,
-        records,
-        checkpoint: { head: hashRecordBytes(records[0]), length: 1 }
+        records: [first],
+        checkpoint: { head: hashRecordBytes(first), length: 1 }
       })
     )
+    const declaration = yield* signLedgerRecord(
+      Result.getOrThrow(
+        prepareLedgerCommand(initial, ledgerId(signer), {
+          _tag: 'DeclareCapabilities',
+          capabilities: [1, 2]
+        })
+      ),
+      signer.ledgerSigner
+    )
+    const records = [first, declaration]
+    const view = Result.getOrThrow(
+      extendLedger(initial, [declaration], { head: hashRecordBytes(declaration), length: 2 })
+    )
+    return { genesis, signer, records, view }
+  })
+
+/** Appends the host's own position-1 declaration, as the IPC layer does before a direct admission. */
+const declareThroughHost = (owner, prepared) =>
+  Effect.gen(function* () {
+    const prefix = yield* owner.host.prepareWriterPrefix(workspaceId)
+    const records = [new Uint8Array(Buffer.from(prepared.genesisRecordHex, 'hex'))]
+    if (prefix) records.push(new Uint8Array(Buffer.from(prefix.recordHex, 'hex')))
+    yield* owner.host.ingestLedgerRecords(workspaceId, page(records, prepared.genesisHashHex, 0))
+    return records
+  })
+
+/**
+ * `count` records in total: genesis, the declaration, a member admission, then role changes.
+ * `prefix` reuses an already published `[genesis, declaration]` instead of signing a new one.
+ */
+const makeRecords = (custody, prepared, count, prefix) =>
+  Effect.gen(function* () {
+    const declared = yield* declaredRecords(custody, prepared)
+    const { genesis, signer } = declared
+    const records = prefix ? prefix.map((record) => new Uint8Array(record)) : declared.records
+    let view = prefix
+      ? Result.getOrThrow(
+          verifyLedger({
+            anchor: genesis,
+            records,
+            checkpoint: { head: hashRecordBytes(records.at(-1)), length: records.length }
+          })
+        )
+      : declared.view
     const joining = yield* custody.prepareDevice()
     const membershipId = Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(17)))
     const request = (yield* prepareMemberJoin({
@@ -186,10 +231,10 @@ const makeRecords = (custody, prepared, count) =>
       signer: joining.ledgerSigner
     })).request
     let roleChanges = 0
-    for (let index = 1; index < count; index++) {
+    for (let index = 2; index < count; index++) {
       const command = isCheckpointPosition(index)
         ? { _tag: 'Checkpoint' }
-        : index === 1
+        : index === 2
           ? { _tag: 'AdmitMember', membershipId, request }
           : { _tag: 'SetRole', membershipId, role: roleChanges++ % 2 ? 'member' : 'admin' }
       const record = yield* signLedgerRecord(
@@ -251,8 +296,8 @@ async function managementFailureFixture(t, commandType) {
         )
         let records =
           commandType === 'removeMember'
-            ? yield* makeRecords(owner.custody, prepared, 2)
-            : [Buffer.from(prepared.genesisRecordHex, 'hex')]
+            ? yield* makeRecords(owner.custody, prepared, 3)
+            : (yield* declaredRecords(owner.custody, prepared)).records
         let view = Result.getOrThrow(
           verifyLedger({
             anchor: genesis,
@@ -504,12 +549,12 @@ const maintenanceFixture = (directory) =>
     const genesis = Result.getOrThrow(
       Bytes.genesisHash(Buffer.from(prepared.genesisHashHex, 'hex'))
     )
-    const record = Buffer.from(prepared.genesisRecordHex, 'hex')
+    const records = yield* declareThroughHost(owner, prepared)
     let view = Result.getOrThrow(
       verifyLedger({
         anchor: genesis,
-        records: [record],
-        checkpoint: { head: hashRecordBytes(record), length: 1 }
+        records,
+        checkpoint: { head: hashRecordBytes(records.at(-1)), length: records.length }
       })
     )
     const device = yield* owner.custody.openDevice(genesis)
@@ -574,6 +619,7 @@ const maintenanceFixture = (directory) =>
       device,
       genesis,
       prepared,
+      records,
       keys,
       view: () => view,
       setView: (next) => {
@@ -592,7 +638,7 @@ const sharingCacheFixture = Effect.fnUntraced(function* (directory) {
   const owner = yield* ownerWithHost(directory)
   const prepared = yield* bind(owner)
   yield* owner.host.open(workspaceId)
-  const records = yield* makeRecords(owner.custody, prepared, 2)
+  const records = yield* makeRecords(owner.custody, prepared, 3)
   const genesis = Result.getOrThrow(Bytes.genesisHash(Buffer.from(prepared.genesisHashHex, 'hex')))
   const signer = yield* owner.custody.openDevice(genesis)
   const machine = yield* owner.custody.prepareDevice()
@@ -757,6 +803,8 @@ export {
   ledgerId,
   ownerWithHost,
   bind,
+  declaredRecords,
+  declareThroughHost,
   makeRecords,
   page,
   historyDb,

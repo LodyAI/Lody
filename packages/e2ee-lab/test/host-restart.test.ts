@@ -18,6 +18,7 @@ import { hashRecordBytes, verifyLedger } from '@lody/e2ee-core/protocol';
 import { signLedgerRecord } from '@lody/e2ee-core/protocol';
 import { frameLedgerRecord } from '@lody/e2ee-core/protocol';
 import { makeSqliteProtectedEpochKeys } from '@lody/e2ee-core/internal';
+import { withInitialDeclaration } from './ledger-fixture';
 import { generateDevice } from '../src/platform/device';
 import { makeLabHostSession } from '../src/platform/host-session';
 import { makeLabHttpIdentity } from '../src/platform/http-identity';
@@ -426,13 +427,18 @@ it('denies output while a witnessed revocation checkpoint cannot persist, then p
           });
           const unbound = yield* identity.authenticate(owner, 'unbound');
           yield* unbound.createWorkspace(genesis.record);
-          const initial = ok(
-            verifyLedger({
-              anchor: genesis.genesis,
-              records: [genesis.record],
-              checkpoint: { head: hashRecordBytes(genesis.record), length: 1 },
-            })
+          const declared = yield* withInitialDeclaration(
+            ok(
+              verifyLedger({
+                anchor: genesis.genesis,
+                records: [genesis.record],
+                checkpoint: { head: hashRecordBytes(genesis.record), length: 1 },
+              })
+            ),
+            owner.deviceId,
+            owner.ledgerSigner
           );
+          const initial = declared.view;
           const proof = yield* prepareDeviceAdmission({
             genesis: genesis.genesis,
             membershipId: membership,
@@ -444,9 +450,20 @@ it('denies output while a witnessed revocation checkpoint cannot persist, then p
             owner.ledgerSigner
           );
           const position = (yield* host.current()).offset;
-          const inserted = yield* Effect.promise(() =>
+          const declaredAt = yield* Effect.promise(() =>
             host.creation.stream.appendCas({
               expectedOffset: position,
+              part: {
+                contentType: 'application/octet-stream',
+                body: ok(frameLedgerRecord(declared.record)),
+              },
+            })
+          );
+          if (!declaredAt.ok || declaredAt.result.kind !== 'ok')
+            throw new Error('declaration append refused');
+          const inserted = yield* Effect.promise(() =>
+            host.creation.stream.appendCas({
+              expectedOffset: declaredAt.result.value.nextOffset,
               part: {
                 contentType: 'application/octet-stream',
                 body: ok(frameLedgerRecord(admitted)),
@@ -458,8 +475,8 @@ it('denies output while a witnessed revocation checkpoint cannot persist, then p
           const before = ok(
             verifyLedger({
               anchor: genesis.genesis,
-              records: [genesis.record, admitted],
-              checkpoint: { head: hashRecordBytes(admitted), length: 2 },
+              records: [genesis.record, declared.record, admitted],
+              checkpoint: { head: hashRecordBytes(admitted), length: 3 },
             })
           );
           const revoked = yield* signLedgerRecord(
@@ -513,7 +530,7 @@ it('denies output while a witnessed revocation checkpoint cannot persist, then p
           expect(actual.ok && actual.result.payload.body).toEqual(
             new Uint8Array(
               Buffer.concat(
-                [genesis.record, admitted, revoked].map((record) =>
+                [genesis.record, declared.record, admitted, revoked].map((record) =>
                   Buffer.from(ok(frameLedgerRecord(record)))
                 )
               )
@@ -553,8 +570,8 @@ it('denies output while a witnessed revocation checkpoint cannot persist, then p
           const removed = ok(
             verifyLedger({
               anchor: genesis.genesis,
-              records: [genesis.record, admitted, revoked],
-              checkpoint: { head: hashRecordBytes(revoked), length: 3 },
+              records: [genesis.record, declared.record, admitted, revoked],
+              checkpoint: { head: hashRecordBytes(revoked), length: 4 },
             })
           );
           expect(

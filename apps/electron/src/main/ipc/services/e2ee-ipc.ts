@@ -102,7 +102,11 @@ import { observeClientLossOperation } from '../../services/e2ee-client-loss-prob
 import { getIpcServiceDeps } from '../ipc-service-deps'
 import { PersonalPairingOfferSchema } from '../../services/e2ee-personal-pairing.mjs'
 import { IPC_PUSH_CHANNELS } from '@lody/shared/electron-ipc'
-import type { E2eeJoinSession, E2eePersonalPairingOffer } from '@lody/cloud-api'
+import type {
+  E2eeAppendRecordRequest,
+  E2eeJoinSession,
+  E2eePersonalPairingOffer
+} from '@lody/cloud-api'
 import type {
   E2eeMemberOffer,
   E2eeWorkspaceHistoryPage,
@@ -414,6 +418,30 @@ export class E2eeIpc extends ProductWindowIpcService {
     clear: (timer: unknown) => clearTimeout(timer as ReturnType<typeof setTimeout>)
   }
   private readonly pendingInlineHistory = new Map<string, E2eeWorkspaceHistoryPage>()
+  /**
+   * Appends the record every directly signed admission must follow (the position-1
+   * `[9, [1, 2]]` declaration or a due checkpoint) and reads it back. An uncertain
+   * append is reconciled by the verified refresh; the admission itself then fails
+   * closed if the prefix is still missing.
+   */
+  private async appendWriterPrefix(
+    workspaceId: string,
+    cloud: Awaited<ReturnType<typeof desktopE2eeCloudClient>>,
+    prepare: () => Promise<E2eeAppendRecordRequest | null>
+  ) {
+    for (let step = 0; step < 2; step++) {
+      const pending = await prepare()
+      if (!pending) return
+      try {
+        const appended = await Effect.runPromise(cloud.client.appendRecord(pending))
+        if (appended?.status === 'committed')
+          this.retainInlineHistory(workspaceId, appended.historyPage)
+      } catch (cause) {
+        this.pairingFailure = cause
+      }
+      await this.refresh(workspaceId, { keyMode: 'none' })
+    }
+  }
   private retainInlineHistory(workspaceId: string, page: E2eeWorkspaceHistoryPage | undefined) {
     if (page && page.workspaceId === workspaceId && page.recordsHex.length > 0)
       this.pendingInlineHistory.set(workspaceId, page)
@@ -874,6 +902,13 @@ export class E2eeIpc extends ProductWindowIpcService {
     )
     if (material.workspaceId !== workspaceId || material.requestId !== requestId)
       throw new Error('e2ee_conflict')
+    await this.appendWriterPrefix(workspaceId, cloud, () =>
+      scope((owner) =>
+        owner.accountId === access.accountId && owner.readers.get(workspaceId)?.has(id)
+          ? owner.host.prepareWriterPrefix(workspaceId)
+          : Effect.fail(new Error('e2ee_account_mismatch'))
+      )
+    )
     const pending = await scope((owner) =>
       owner.accountId === access.accountId && owner.readers.get(workspaceId)?.has(id)
         ? owner.host.prepareMemberAdmission(workspaceId, material.keyPackageHex)
@@ -1499,6 +1534,19 @@ export class E2eeIpc extends ProductWindowIpcService {
         workspaceId,
         false
       )
+      await this.appendWriterPrefix(workspaceId, cloud, () =>
+        withDesktopE2eeAccount(
+          (owner) =>
+            owner.accountId === cloud.accountId &&
+            owner.readers.get(workspaceId)?.has(id) &&
+            this.personalApprovalLive(approval, owner)
+              ? owner.host.prepareWriterPrefix(workspaceId)
+              : Effect.fail(new Error('e2ee_account_mismatch')),
+          workspaceId,
+          false
+        )
+      )
+      this.assertPersonalApproval(approval)
       const pending = await withDesktopE2eeAccount(
         (owner) =>
           owner.accountId === cloud.accountId &&

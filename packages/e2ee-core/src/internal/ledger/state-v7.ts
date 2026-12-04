@@ -15,7 +15,7 @@ import { deviceIdOf, deviceKeyBundle } from '../crypto/device-keys';
 import { p384PublicKeyValid } from '../crypto/p384';
 import { LedgerError, type LedgerErrorCode } from './errors';
 import { decodeMachineId } from './machine-id';
-import { decodeRecord, isEpochPublication } from './records';
+import { decodeRecord, INITIAL_CAPABILITIES, isEpochPublication } from './records';
 
 /**
  * Epoch ranges skipped by tag 11 abandonment links: inclusive `[start, end]`,
@@ -650,6 +650,8 @@ function decodeSnapshotValue(
     const genesis = yield* bytesAt(fields[1], 32);
     if ((yield* uintAt(fields[2])) !== SUITE_ID) return yield* fail('unknown-version');
     const position = yield* uintAt(fields[3]);
+    if (position >= 1 && INITIAL_CAPABILITIES.some((code) => !capabilities.includes(code)))
+      return yield* fail('invalid-operation');
     const head = yield* bytesAt(fields[4], 32);
     const rotationRequired = fields[5];
     if (typeof rotationRequired !== 'boolean') return yield* fail('canonical');
@@ -1237,7 +1239,9 @@ export function decodeRetainedStateV7(
       const value = yield* liftCbor(decodeRetainedCbor(bytes));
       if (!Array.isArray(value) || value.length === 0) return yield* fail('canonical');
       const fields: readonly CborValue[] = value;
-      if ((yield* uintAt(fields[0])) !== RETAINED_VERSION_V7) return yield* fail('unknown-version');
+      const retainedVersion = yield* uintAt(fields[0]);
+      if (retainedVersion > RETAINED_VERSION_V7) return yield* fail('upgrade-required');
+      if (retainedVersion !== RETAINED_VERSION_V7) return yield* fail('unknown-version');
       if (fields.length !== 7) return yield* fail('canonical');
       const { tables } = yield* decodeSnapshotValue(fields[1], {
         expectedStateDigest: expected.stateDigest,

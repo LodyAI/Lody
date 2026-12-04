@@ -450,8 +450,37 @@ it('persists per-membership byte quotas, exempts management and charges an exact
     body: appendBody(candidate.record, candidate.evidence),
   });
   let seed = 1,
+    revocations = 0,
     refused: { record: Uint8Array; evidence: Uint8Array | null };
+  const membershipHex = Buffer.from(f.membership.toBytes()).toString('hex');
+  /** Keeps the member under its active-device bound; the revocations go straight to the host, outside the gateway quota under test. */
+  const retireOldest = Effect.fnUntraced(function* () {
+    const own = [...view().inspectState().devices.values()].filter(
+      (device) =>
+        Buffer.from(device.membershipId.toBytes()).toString('hex') === membershipHex &&
+        !device.deviceId.equals(f.device.deviceId)
+    );
+    if (own.length < 30) return;
+    const revoke = yield* signLedgerRecord(
+      ok(
+        prepareLedgerCommand(view(), f.device.deviceId, {
+          _tag: 'RevokeDevice',
+          target: own[0]!.deviceId,
+        })
+      ),
+      f.owner.ledgerSigner
+    );
+    const appended = yield* Effect.promise(() =>
+      f.sdk.append({
+        part: { contentType: 'application/octet-stream', body: ok(frameLedgerRecord(revoke)) },
+      })
+    );
+    expect(appended.ok).toBe(true);
+    records.push(revoke);
+    revocations++;
+  });
   const candidate = Effect.fnUntraced(function* () {
+    yield* retireOldest();
     const consent = yield* prepareDeviceAdmission({
       genesis: f.anchor,
       membershipId: f.membership,
@@ -526,7 +555,8 @@ it('persists per-membership byte quotas, exempts management and charges an exact
           limited(yield* Effect.result(gateway.append(request(refused))), 86401000);
           now = 86401000;
           yield* gateway.append(request(refused));
-          expect(records.length).toBe(f.records.length + daily + 2);
+          expect(revocations).toBeGreaterThan(0);
+          expect(records.length).toBe(f.records.length + daily + 2 + revocations);
         })
       )
     );

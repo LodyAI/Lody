@@ -92,6 +92,18 @@ export const CHECKPOINT_INTERVAL = 129;
 /** Whether a zero-based position must hold a checkpoint. */
 export const isCheckpointPosition = (position: number) =>
   position > 0 && position % CHECKPOINT_INTERVAL === 0;
+/** Capabilities the position-1 declaration of every ledger must include. */
+export const INITIAL_CAPABILITIES: readonly number[] = Object.freeze([1, 2]);
+/**
+ * Fixed-position rules of an ordinary record: position 1 is a tag 9 declaring at least
+ * capabilities 1 and 2, and positions 129·k hold exactly the tag 13 checkpoints.
+ * Replay, unsigned-record authorization and therefore every host apply it alike.
+ */
+export const fixedPositionHolds = (position: number, operation: Operation): boolean =>
+  isCheckpointPosition(position) === (operation.type === 'checkpoint') &&
+  (position !== 1 ||
+    (operation.type === 'declareCapabilities' &&
+      INITIAL_CAPABILITIES.every((code) => operation.capabilities.includes(code))));
 /** Unverified decoded record body (genesis or ordinary). */
 export type RecordBody =
   | {

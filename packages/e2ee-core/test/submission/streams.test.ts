@@ -12,7 +12,7 @@ import {
   makeLedgerStreamReader,
 } from '@lody/e2ee-core/adapters/loro-streams';
 import { LedgerLog, SubmissionJournal } from '@lody/e2ee-core/services';
-import { submitRecord, resumeSubmission } from './fixture';
+import { declaration, submitRecord, resumeSubmission } from './fixture';
 import { sqliteSubmissionJournal } from '@lody/e2ee-core/adapters/node-sqlite';
 import { frameLedgerRecord, parseLedgerAppend } from '@lody/e2ee-core/protocol';
 import { extendLedger, hashRecordBytes, requireLedgerContinuation } from '@lody/e2ee-core/protocol';
@@ -213,24 +213,29 @@ describe('released SDK CAS bound to independently verified ledger endpoint', () 
           Effect.gen(function* () {
             const remote = yield* f.make();
             const history = yield* remote.read(anchor);
-            expect(history.records).toEqual([genesis]);
-            expect(history.checkpoint).toEqual(checkpoint([genesis]));
+            expect(history.records).toEqual([genesis, declaration]);
+            expect(history.checkpoint).toEqual(checkpoint([genesis, declaration]));
             expect(history.view.genesis.equals(anchor)).toBe(true);
             expect(history.view.head.equals(history.checkpoint.head)).toBe(true);
             expect(history.view.length).toBe(history.checkpoint.length);
             const next = ok(
-              extendLedger(history.view, [rotate()], checkpoint([genesis, rotate()]))
+              extendLedger(history.view, [rotate()], checkpoint([genesis, declaration, rotate()]))
             );
-            expect(next.length).toBe(2);
+            expect(next.length).toBe(3);
             expect(Result.isSuccess(requireLedgerContinuation(history.view, next))).toBe(true);
             history.records[0]!.fill(0);
             f.mode('corrupt');
             expect(Result.isFailure(yield* Effect.result(remote.read(anchor)))).toBe(true);
-            expect(history.view.head.equals(checkpoint([genesis]).head)).toBe(true);
+            expect(history.view.head.equals(checkpoint([genesis, declaration]).head)).toBe(true);
             expect(
               Result.isFailure(
                 yield* Effect.result(
-                  remote.appendCas(anchor, checkpoint([genesis, rotate()]), rotate(), null)
+                  remote.appendCas(
+                    anchor,
+                    checkpoint([genesis, declaration, rotate()]),
+                    rotate(),
+                    null
+                  )
                 )
               )
             ).toBe(true);
@@ -239,8 +244,8 @@ describe('released SDK CAS bound to independently verified ledger endpoint', () 
           })
         )
       );
-      expect(f.store.read()).toEqual([genesis, rotate()]);
-      expect(f.requests).toEqual([{ expected: 'tail/1', body: ok(frameLedgerRecord(rotate())) }]);
+      expect(f.store.read()).toEqual([genesis, declaration, rotate()]);
+      expect(f.requests).toEqual([{ expected: 'tail/2', body: ok(frameLedgerRecord(rotate())) }]);
     } finally {
       await f.close();
     }
@@ -261,29 +266,34 @@ describe('released SDK CAS bound to independently verified ledger endpoint', () 
           Effect.gen(function* () {
             const remote = yield* f.make();
             const history = yield* remote.read(anchor);
-            f.store.db.prepare('DELETE FROM records WHERE position = 1').run();
+            f.store.db.prepare('DELETE FROM records WHERE position = 2').run();
             expect(Result.isFailure(yield* Effect.result(remote.read(anchor)))).toBe(true);
-            f.store.db.prepare('INSERT INTO records VALUES(1, ?)').run(fork);
+            f.store.db.prepare('INSERT INTO records VALUES(2, ?)').run(fork);
             expect(Result.isFailure(yield* Effect.result(remote.read(anchor)))).toBe(true);
             expect(
               Result.isFailure(
                 yield* Effect.result(
-                  remote.appendCas(anchor, checkpoint([genesis, fork]), successor, null)
+                  remote.appendCas(
+                    anchor,
+                    checkpoint([genesis, declaration, fork]),
+                    successor,
+                    null
+                  )
                 )
               )
             ).toBe(true);
-            f.store.db.prepare('UPDATE records SET record = ? WHERE position = 1').run(record);
+            f.store.db.prepare('UPDATE records SET record = ? WHERE position = 2').run(record);
             yield* remote.appendCas(anchor, history.checkpoint, successor, null);
             const after = yield* remote.read(anchor);
-            expect(after.records).toEqual([genesis, record, successor]);
+            expect(after.records).toEqual([genesis, declaration, record, successor]);
             expect(Result.isSuccess(requireLedgerContinuation(history.view, after.view))).toBe(
               true
             );
           })
         )
       );
-      expect(f.store.read()).toEqual([genesis, record, successor]);
-      expect(f.requests).toEqual([{ expected: 'tail/2', body: ok(frameLedgerRecord(successor)) }]);
+      expect(f.store.read()).toEqual([genesis, declaration, record, successor]);
+      expect(f.requests).toEqual([{ expected: 'tail/3', body: ok(frameLedgerRecord(successor)) }]);
     } finally {
       await f.close();
     }
@@ -299,8 +309,8 @@ describe('released SDK CAS bound to independently verified ledger endpoint', () 
           outcome: 'Committed',
           record,
         });
-        expect(f.store.read()).toEqual([genesis, record]);
-        expect(f.requests).toEqual([{ expected: 'tail/1', body: ok(frameLedgerRecord(record)) }]);
+        expect(f.store.read()).toEqual([genesis, declaration, record]);
+        expect(f.requests).toEqual([{ expected: 'tail/2', body: ok(frameLedgerRecord(record)) }]);
         expect(await Effect.runPromise(using(f, resumeSubmission(anchor)))).toEqual({
           outcome: 'Committed',
           record,
@@ -317,7 +327,7 @@ describe('released SDK CAS bound to independently verified ledger endpoint', () 
                 path: path.join(f.dir, 'journal.sqlite'),
                 genesis: Buffer.from(anchor.toBytes()).toString('hex'),
                 head: Buffer.from(checkpoint(f.store.read()).head.toBytes()).toString('hex'),
-                count: 2,
+                count: 3,
               }),
             ],
             { cwd: process.cwd() }
@@ -352,7 +362,7 @@ describe('released SDK CAS bound to independently verified ledger endpoint', () 
           await Effect.runPromise(Effect.result(using(f, submitRecord(anchor, record))))
         )
       ).toBe(true);
-      expect(f.store.read()).toEqual([genesis]);
+      expect(f.store.read()).toEqual([genesis, declaration]);
       const db = new Database(path.join(f.dir, 'journal.sqlite'));
       try {
         const row = db.prepare('SELECT pending,outcome FROM submission_journal').get() as {
@@ -369,7 +379,7 @@ describe('released SDK CAS bound to independently verified ledger endpoint', () 
         outcome: 'Committed',
         record,
       });
-      expect(f.requests.every((row) => row.expected === 'tail/1')).toBe(true);
+      expect(f.requests.every((row) => row.expected === 'tail/2')).toBe(true);
     } finally {
       await f.close();
     }
@@ -383,7 +393,7 @@ describe('released SDK CAS bound to independently verified ledger endpoint', () 
         outcome: 'Conflict',
         record,
       });
-      expect(f.store.read()).toEqual([genesis, rotate(undefined, 22)]);
+      expect(f.store.read()).toEqual([genesis, declaration, rotate(undefined, 22)]);
     } finally {
       await f.close();
     }
@@ -398,7 +408,7 @@ describe('released SDK CAS bound to independently verified ledger endpoint', () 
             expect(
               Result.isFailure(
                 yield* Effect.result(
-                  remote.appendCas(anchor, checkpoint([genesis]), rotate(), null)
+                  remote.appendCas(anchor, checkpoint([genesis, declaration]), rotate(), null)
                 )
               )
             ).toBe(true);
@@ -410,18 +420,20 @@ describe('released SDK CAS bound to independently verified ledger endpoint', () 
             bad[bad.length - 1] ^= 1;
             expect(
               Result.isFailure(
-                yield* Effect.result(remote.appendCas(anchor, checkpoint([genesis]), bad, null))
+                yield* Effect.result(
+                  remote.appendCas(anchor, checkpoint([genesis, declaration]), bad, null)
+                )
               )
             ).toBe(true);
             f.mode('corrupt');
             expect(Result.isFailure(yield* Effect.result(remote.read(anchor)))).toBe(true);
             f.mode('normal');
-            yield* remote.appendCas(anchor, checkpoint([genesis]), rotate(), null);
+            yield* remote.appendCas(anchor, checkpoint([genesis, declaration]), rotate(), null);
           })
         )
       );
-      expect(f.store.read()).toEqual([genesis, rotate()]);
-      expect(f.requests).toEqual([{ expected: 'tail/1', body: ok(frameLedgerRecord(rotate())) }]);
+      expect(f.store.read()).toEqual([genesis, declaration, rotate()]);
+      expect(f.requests).toEqual([{ expected: 'tail/2', body: ok(frameLedgerRecord(rotate())) }]);
     } finally {
       await f.close();
     }
@@ -437,13 +449,13 @@ describe('released SDK CAS bound to independently verified ledger endpoint', () 
             expect(Result.isFailure(yield* Effect.result(reader.readAfter('-1')))).toBe(true);
             f.mode('normal');
             const page = yield* reader.readAfter('-1');
-            expect(page.records).toEqual([genesis]);
-            expect(page.nextOffset).toBe('tail/1');
+            expect(page.records).toEqual([genesis, declaration]);
+            expect(page.nextOffset).toBe('tail/2');
             expect(page.upToDate).toBe(true);
           })
         )
       );
-      expect(f.store.read()).toEqual([genesis]);
+      expect(f.store.read()).toEqual([genesis, declaration]);
     } finally {
       await f.close();
     }
@@ -460,18 +472,18 @@ describe('released SDK CAS bound to independently verified ledger endpoint', () 
             expect(
               Result.isFailure(
                 yield* Effect.result(
-                  remote.appendCas(anchor, checkpoint([genesis]), rotate(), null)
+                  remote.appendCas(anchor, checkpoint([genesis, declaration]), rotate(), null)
                 )
               )
             ).toBe(true);
             f.mode('normal');
             yield* remote.read(anchor);
-            yield* remote.appendCas(anchor, checkpoint([genesis]), rotate(), null);
+            yield* remote.appendCas(anchor, checkpoint([genesis, declaration]), rotate(), null);
           })
         )
       );
-      expect(f.store.read()).toEqual([genesis, rotate()]);
-      expect(f.requests).toEqual([{ expected: 'tail/1', body: ok(frameLedgerRecord(rotate())) }]);
+      expect(f.store.read()).toEqual([genesis, declaration, rotate()]);
+      expect(f.requests).toEqual([{ expected: 'tail/2', body: ok(frameLedgerRecord(rotate())) }]);
     } finally {
       await f.close();
     }
@@ -485,14 +497,14 @@ describe('released SDK CAS bound to independently verified ledger endpoint', () 
             const tooSmall = yield* makeStreamsLedgerLog({
               genesis: anchor,
               stream: f.sdk,
-              checkpoint: () => Effect.succeed(checkpoint([genesis])),
+              checkpoint: () => Effect.succeed(checkpoint([genesis, declaration])),
               budget: { maxRecords: 100, maxBytes: genesis.length - 1 },
             });
             expect(Result.isFailure(yield* Effect.result(tooSmall.read(anchor)))).toBe(true);
             expect(
               Result.isFailure(
                 yield* Effect.result(
-                  tooSmall.appendCas(anchor, checkpoint([genesis]), rotate(), null)
+                  tooSmall.appendCas(anchor, checkpoint([genesis, declaration]), rotate(), null)
                 )
               )
             ).toBe(true);
@@ -504,12 +516,12 @@ describe('released SDK CAS bound to independently verified ledger endpoint', () 
               throw new Error('replaced CAS');
             };
             yield* remote.read(anchor);
-            yield* remote.appendCas(anchor, checkpoint([genesis]), rotate(), null);
+            yield* remote.appendCas(anchor, checkpoint([genesis, declaration]), rotate(), null);
           })
         )
       );
-      expect(f.store.read()).toEqual([genesis, rotate()]);
-      expect(f.requests).toEqual([{ expected: 'tail/1', body: ok(frameLedgerRecord(rotate())) }]);
+      expect(f.store.read()).toEqual([genesis, declaration, rotate()]);
+      expect(f.requests).toEqual([{ expected: 'tail/2', body: ok(frameLedgerRecord(rotate())) }]);
     } finally {
       await f.close();
     }
@@ -529,7 +541,9 @@ describe('released SDK CAS bound to independently verified ledger endpoint', () 
             );
             yield* remote.read(anchor);
             const writing = yield* Effect.forkChild(
-              Effect.result(remote.appendCas(anchor, checkpoint([genesis]), rotate(), null))
+              Effect.result(
+                remote.appendCas(anchor, checkpoint([genesis, declaration]), rotate(), null)
+              )
             );
             yield* Effect.promise(() => f.received);
             const closing = yield* Effect.forkChild(Scope.close(scope, Exit.void));
@@ -543,7 +557,7 @@ describe('released SDK CAS bound to independently verified ledger endpoint', () 
           })
         )
       );
-      expect(f.store.read()).toEqual([genesis, rotate()]);
+      expect(f.store.read()).toEqual([genesis, declaration, rotate()]);
     } finally {
       await f.close();
     }
@@ -571,7 +585,7 @@ it.each(['quota', 'generic-quota'] as const)(
             const journal = yield* SubmissionJournal;
             const entry = yield* journal.load(anchor);
             expect(entry.record).toEqual(mode === 'quota' ? null : selfAdmission());
-            expect(f.store.read()).toEqual([genesis]);
+            expect(f.store.read()).toEqual([genesis, declaration]);
             expect(ok(parseLedgerAppend(f.requests.at(-1)!.body))).toEqual({
               record: selfAdmission(),
               evidence: selfAdmissionEvidence(),

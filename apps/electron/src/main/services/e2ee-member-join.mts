@@ -19,6 +19,7 @@ import {
   deviceIdOf,
   hashRecordBytes,
   prepareMemberJoin,
+  checkLedgerCommand,
   prepareLedgerCommand,
   signLedgerRecord,
   signDeviceCredentialBinding,
@@ -273,7 +274,7 @@ export function makeDesktopMemberApprovals(input: {
       if (!proof.genesis.equals(input.genesis)) return yield* Effect.fail(fail('conflict'))
       if (!view.inspectState().devices.has(hex(proof.request.keyBundle.transportPublicKey)))
         yield* Effect.fromResult(
-          prepareLedgerCommand(view, selfDeviceId, {
+          checkLedgerCommand(view, selfDeviceId, {
             _tag: 'AdmitMember',
             membershipId: ok(Bytes.membershipId(proof.request.requestId.toBytes())),
             request: proof.request

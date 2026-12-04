@@ -27,6 +27,7 @@ import {
   possessionDigestOf,
   verifyDeviceEvidence,
   prepareDeviceAdmission,
+  checkLedgerCommand,
   prepareLedgerCommand,
   signLedgerRecord,
   signLedgerSnapshot,
@@ -766,7 +767,7 @@ export function makeDesktopPersonalPairing(input: {
         return yield* Effect.fail(fail('conflict'))
     } else {
       yield* Effect.fromResult(
-        prepareLedgerCommand(view, selfDeviceId, {
+        checkLedgerCommand(view, selfDeviceId, {
           _tag: 'AdmitDevice',
           kind: 'personal',
           keyBundle: possession.keyBundle,

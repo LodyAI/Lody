@@ -105,9 +105,20 @@ describe('current signed-genesis workspace publication', () => {
             });
             const first = yield* Effect.promise(() => sdk.read({ offset: '-1' }));
             expect(first.ok && first.result.payload.body).toEqual(ok(frameLedgerRecord(f.genesis)));
-            const append = yield* Effect.promise(() =>
+            const declared = yield* Effect.promise(() =>
               sdk.appendCas({
                 expectedOffset: receipt.offset,
+                part: {
+                  contentType: 'application/octet-stream',
+                  body: ok(frameLedgerRecord(f.declaration)),
+                },
+              })
+            );
+            if (!declared.ok || declared.result.kind !== 'ok')
+              throw new Error('declaration append refused');
+            const append = yield* Effect.promise(() =>
+              sdk.appendCas({
+                expectedOffset: declared.result.value.nextOffset,
                 part: {
                   contentType: 'application/octet-stream',
                   body: ok(frameLedgerRecord(f.rotate)),
@@ -118,9 +129,9 @@ describe('current signed-genesis workspace publication', () => {
             // A real remote write happened while the old durable host floor remains.
             expect((yield* owner.current()).view.length).toBe(1);
             const recovered = yield* owner.refresh();
-            expect(recovered.view.length).toBe(2);
+            expect(recovered.view.length).toBe(3);
             expect(recovered.view.head.equals(f.checkpoint.head)).toBe(true);
-            expect((yield* owner.create(credential)).count).toBe(2);
+            expect((yield* owner.create(credential)).count).toBe(3);
             expect(
               Result.isFailure(
                 yield* Effect.result(
@@ -141,11 +152,11 @@ describe('current signed-genesis workspace publication', () => {
           server.baseUrl,
           Buffer.from(f.genesis).toString('hex'),
           Buffer.from(f.checkpoint.head.toBytes()).toString('hex'),
-          '2',
+          '3',
         ])
       );
       expect(JSON.parse(output)).toEqual({
-        count: 2,
+        count: 3,
         head: Buffer.from(f.checkpoint.head.toBytes()).toString('hex'),
         original: Buffer.from(f.genesis).toString('hex'),
       });
@@ -226,10 +237,21 @@ describe('current signed-genesis workspace publication', () => {
                 url: `${server.baseUrl}/ds/${receipt.genesisHex}/control`,
                 retry: { maxAttempts: 1 },
               });
+              const declared = yield* Effect.promise(() =>
+                sdk.appendCas({
+                  expectedOffset: receipt.offset,
+                  part: {
+                    contentType: 'application/octet-stream',
+                    body: ok(frameLedgerRecord(f.declaration)),
+                  },
+                })
+              );
+              if (!declared.ok || declared.result.kind !== 'ok')
+                throw new Error('declaration append refused');
               expect(
                 (yield* Effect.promise(() =>
                   sdk.appendCas({
-                    expectedOffset: receipt.offset,
+                    expectedOffset: declared.result.value.nextOffset,
                     part: {
                       contentType: 'application/octet-stream',
                       body: ok(frameLedgerRecord(f.rotate)),
@@ -243,7 +265,7 @@ describe('current signed-genesis workspace publication', () => {
                 .get();
               rollback = true;
               expect(Result.isFailure(yield* Effect.result(owner.refresh()))).toBe(true);
-              expect((yield* owner.current()).view.length).toBe(2);
+              expect((yield* owner.current()).view.length).toBe(3);
               expect(
                 db.prepare('SELECT original,phase,head,count,offset FROM creation').get()
               ).toEqual(before);
@@ -815,13 +837,13 @@ describe('current signed-genesis workspace publication', () => {
               yield* Effect.promise(() => refused.body?.cancel() ?? Promise.resolve());
               expect(Result.isFailure(yield* Effect.result(creation.current()))).toBe(true);
               expect(Result.isFailure(yield* Effect.result(creation.checkpoint()))).toBe(true);
-              expect(db.prepare('SELECT count FROM creation').get()).toEqual({ count: 2 });
+              expect(db.prepare('SELECT count FROM creation').get()).toEqual({ count: 3 });
               replayOldPrefix = true;
               expect(Result.isFailure(yield* Effect.result(creation.refresh()))).toBe(true);
               expect(Result.isFailure(yield* Effect.result(creation.current()))).toBe(true);
               db.exec('DROP TRIGGER ignore_revocation_checkpoint');
               replayOldPrefix = false;
-              expect((yield* creation.refresh()).view.length).toBe(3);
+              expect((yield* creation.refresh()).view.length).toBe(4);
               const stillRefused = yield* Effect.promise(() =>
                 peerAuth.fetch(streamUrl, {
                   method: 'POST',

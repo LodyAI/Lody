@@ -77,6 +77,7 @@ import {
   testDevice,
   type TestDevice,
 } from '../ledger-devices';
+import { MAX_MEMBER_ACTIVE_DEVICES } from '../../src/internal/ledger/policy';
 const ok = Result.getOrThrow;
 const memberDevice = (seed: number) => testDevice(seed);
 const dirs: string[] = [];
@@ -133,7 +134,21 @@ function fixture(kind: 0 | 1 | 2 = 0, activeDevices = 2) {
     append(signOrdinary([5, device.deviceId.toBytes()]));
   };
   requestRotation();
-  for (let index = 2; index < activeDevices; index++) admitDevice(50 + index);
+  const admitMember = (seed: number) =>
+    append(
+      signOrdinary(
+        admitMemberOperation(memberDevice(seed), {
+          genesis: f.context.genesis.toBytes(),
+          membershipId: new Uint8Array(16).fill(seed),
+          requestId: new Uint8Array(16).fill(seed),
+          userId: new Uint8Array(32).fill(seed),
+          expiresAt: null,
+        })
+      )
+    );
+  for (let index = 2; index < activeDevices; index++)
+    if (index <= MAX_MEMBER_ACTIVE_DEVICES - 2) admitDevice(50 + index);
+    else admitMember(50 + index);
   const groups = new Map<string, EpochStagedGroup>();
   let stageFailure = false,
     stageRewrite = false;
@@ -809,14 +824,14 @@ describe('durable local epoch rotation', () => {
           f.stageFailure(true);
           expect(Exit.isFailure(yield* Effect.exit(rotation.publish()))).toBe(true);
           const original = f.row()!;
-          expect(f.records()).toHaveLength(4);
+          expect(f.records()).toHaveLength(5);
           expect((yield* journal.load(f.context.genesis)).record).toBeNull();
           f.stageFailure(false);
           f.stageRewrite(true);
           failureCode(yield* Effect.exit(rotation.resume()), 'stage-readback');
           expect(f.row()!.record).toEqual(original.record);
           expect(f.row()!.blob).toEqual(original.blob);
-          expect(f.records()).toHaveLength(4);
+          expect(f.records()).toHaveLength(5);
           expect((yield* journal.load(f.context.genesis)).record).toBeNull();
           f.stageRewrite(false);
           const result = yield* rotation.resume();
@@ -1469,13 +1484,13 @@ describe('durable local epoch rotation', () => {
             );
             failureCode(yield* Effect.exit(rotation.publish()), 'corrupt');
             expect(f.row()).toBeUndefined();
-            expect(f.records()).toHaveLength(4);
+            expect(f.records()).toHaveLength(5);
             db.exec(
               'DROP TRIGGER ignore_candidate;CREATE TRIGGER rewrite_candidate AFTER INSERT ON epoch_rotation_candidates BEGIN UPDATE epoch_rotation_candidates SET epoch=99 WHERE id=NEW.id;END'
             );
             failureCode(yield* Effect.exit(rotation.publish()), 'corrupt');
             expect(f.row()).toBeUndefined();
-            expect(f.records()).toHaveLength(4);
+            expect(f.records()).toHaveLength(5);
             db.exec('DROP TRIGGER rewrite_candidate');
             const keydb = new Database(f.files.keys);
             try {
@@ -1485,7 +1500,7 @@ describe('durable local epoch rotation', () => {
               failureCode(yield* Effect.exit(rotation.publish()), 'missing-key');
               const original = f.row()!;
               expect(original.outcome).toBeNull();
-              expect(f.records()).toHaveLength(5);
+              expect(f.records()).toHaveLength(6);
               const signed = f.signed();
               keydb.exec('DROP TRIGGER ignore_install');
               const done = yield* rotation.resume();
@@ -1718,12 +1733,12 @@ describe('durable local epoch rotation', () => {
           failureCode(yield* Fiber.join(publishing), 'busy');
           expect(f.row()!.record).toEqual(winner.record);
           expect(f.row()!.blob).toEqual(winner.blob);
-          expect(f.records()).toHaveLength(4);
+          expect(f.records()).toHaveLength(5);
           f.mode('ok');
           expect(yield* first.rotation.publish()).toMatchObject({ outcome: 'Committed', epoch: 1 });
           expect(f.row()!.record).toEqual(winner.record);
           expect(f.signed()).toBe(2);
-          expect(f.records()).toHaveLength(5);
+          expect(f.records()).toHaveLength(6);
         })
       )
     );
@@ -1806,7 +1821,7 @@ describe('durable local epoch rotation', () => {
             const original = f.row()!;
             expect(original.outcome).toBeNull();
             expect(original.consumed).toBe(0);
-            expect(f.records()).toHaveLength(5);
+            expect(f.records()).toHaveLength(6);
             db.exec('DROP TRIGGER change_terminal');
             const result = yield* rotation.resume();
             expect(result?.record).toEqual(new Uint8Array(original.record));
@@ -1846,7 +1861,7 @@ describe('durable local epoch rotation', () => {
           const original = f.row()!;
           expect(original.outcome).toBeNull();
           expect((yield* journal.load(f.context.genesis)).record).toBeNull();
-          expect(f.records()).toHaveLength(4);
+          expect(f.records()).toHaveLength(5);
           refuse = false;
           expect(yield* rotation.publish()).toMatchObject({ outcome: 'Committed', epoch: 1 });
           expect(f.row()!.blob).toEqual(original.blob);
@@ -1878,7 +1893,7 @@ describe('durable local epoch rotation', () => {
               expect(db.prepare('SELECT genesis FROM epoch_rotation_meta').get()).toEqual({
                 genesis: Buffer.from(f.context.genesis.toBytes()).toString('hex'),
               });
-              expect(f.records()).toHaveLength(5);
+              expect(f.records()).toHaveLength(6);
               db.exec('DROP TRIGGER terminal_fault');
               const done = yield* rotation.resume();
               expect(done?.record).toEqual(new Uint8Array(original.record));
@@ -1936,7 +1951,7 @@ describe('durable local epoch rotation', () => {
               Effect.provideService(LedgerLog, f.remote)
             );
             failureCode(yield* Effect.exit(rotation.publish()), 'unauthorized');
-            expect(f.records()).toHaveLength(4);
+            expect(f.records()).toHaveLength(5);
           })
         )
       );
@@ -1969,7 +1984,7 @@ describe('durable local epoch rotation', () => {
               'CREATE TRIGGER ignore_pin BEFORE UPDATE ON ledger_pin BEGIN SELECT RAISE(IGNORE);END'
             );
             failureCode(yield* Effect.exit(rotation.resume()), 'corrupt');
-            expect(db.prepare('SELECT count FROM ledger_pin').get()).toEqual({ count: 4 });
+            expect(db.prepare('SELECT count FROM ledger_pin').get()).toEqual({ count: 5 });
             selected = before;
             failureCode(yield* Effect.exit(rotation.resume()), 'rollback');
             db.exec('DROP TRIGGER ignore_pin');
@@ -2030,7 +2045,7 @@ describe('durable local epoch rotation', () => {
           yield* Deferred.await(closed);
           expect(nativeBody?.every((x) => x === 0)).toBe(true);
           expect(f.row()).toBeUndefined();
-          expect(f.records()).toHaveLength(4);
+          expect(f.records()).toHaveLength(5);
           failureCode(yield* Effect.exit(rotation.publish()), 'closed');
         })
       )

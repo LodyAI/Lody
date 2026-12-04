@@ -6,6 +6,7 @@ import {
   hashRecordBytes,
   decodeRecord,
   deviceIdOf,
+  checkLedgerCommand,
   prepareLedgerCommand,
   signLedgerRecord,
   verifyDeviceCredentialBinding,
@@ -146,18 +147,16 @@ export function makeDesktopLocalPairing(input: {
       possessionDigest: possession.possessionDigest
     }
     // The CLI uses prepareDeviceAdmission; this core gate independently checks
-    const proposal = prepareLedgerCommand(
-      view,
-      Result.getOrThrow(Bytes.deviceId(input.ledgerSigner.deviceId)),
-      command
-    )
+    const signer = Result.getOrThrow(Bytes.deviceId(input.ledgerSigner.deviceId))
+    const eligible = checkLedgerCommand(view, signer, command)
     // Core never readmits a key from device history: the machine must create a new identity.
-    if (Result.isFailure(proposal))
-      throw failure(proposal.failure.code === 'replay' ? 'pairing_key_revoked' : 'invalid-input')
+    if (Result.isFailure(eligible))
+      throw failure(eligible.failure.code === 'replay' ? 'pairing_key_revoked' : 'invalid-input')
+    const proposal = prepareLedgerCommand(view, signer, command)
     return {
       value,
       admitted: false,
-      proposal: proposal.success,
+      proposal: Result.isSuccess(proposal) ? proposal.success : null,
       evidence: possession.evidence
     }
   }

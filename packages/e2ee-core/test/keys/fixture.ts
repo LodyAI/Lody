@@ -7,6 +7,7 @@ import { type CborValue } from '../../src/internal/foundation/cbor';
 import {
   admitDeviceOperation,
   genesisBody,
+  initialDeclaration,
   ordinaryBody,
   signRecord,
   testDevice,
@@ -36,7 +37,11 @@ export function envelopeFixture(
   const tag = (name: string, body: Uint8Array) =>
     concat([new TextEncoder().encode(`lody-e2ee/${name}\0`), body]);
   const member = new Uint8Array(16).fill(10);
-  const records = [signRecord(owner, genesisBody(owner, ownerUser, member, commitment.toBytes()))];
+  const genesisRecord = signRecord(
+    owner,
+    genesisBody(owner, ownerUser, member, commitment.toBytes())
+  );
+  const records = [genesisRecord, initialDeclaration(genesisRecord, owner)];
   const genesis = ok(Public.Bytes.genesisHash(Ledger.hashRecordBytes(records[0]!).toBytes()));
   const view = () =>
     ok(
