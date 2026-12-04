@@ -238,6 +238,7 @@
       "import": "./src/local-loro-writer/legacy.ts"
     },
     "./e2ee-remote-pairing": "./src/e2ee-remote-pairing.ts",
+    "./e2ee-device-signature": "./src/e2ee-device-signature.ts",
     "./e2ee-rpc": "./src/e2ee-rpc.ts",
     "./ios-simulator": "./src/ios-simulator.ts",
     "./android-emulator": "./src/android-emulator.ts",

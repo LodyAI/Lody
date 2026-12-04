@@ -3,7 +3,8 @@ import { z } from 'zod';
 /** This route is served exclusively on the same-user local control socket, never a network listener. */
 export const LOCAL_E2EE_PAIRING_PATH = '/e2ee/pairing';
 const identifier = z.string().min(1).max(128);
-const machineId = z
+/** A machine identifier: 1..256 bytes of well-formed UTF-8, never normalized. */
+export const machineId = z
   .string()
   .min(1)
   .max(256)
@@ -156,3 +157,77 @@ export const LocalE2eePairingFailureSchema = z
     ]),
   })
   .strict();
+
+/** formats-v1 §16.2 (`version: 2`): the handoff names the approving device by its
+ * deviceId and P-384 key, pins its latest verified checkpoint, and no longer carries the
+ * genesis record. Every field is an independent pin the machine checks; none grants
+ * ledger authority. */
+const p384Key = z.string().regex(/^[0-9a-f]{194}$/);
+export const checkpointPosition = z
+  .number()
+  .int()
+  .min(0)
+  .max(Number.MAX_SAFE_INTEGER)
+  .refine((position) => position % 129 === 0);
+const approverPins = {
+  machineId,
+  accountId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
+  workspaceId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
+  genesisHash: hex32,
+  approverDeviceId: hex32,
+  approverSigningPublicKey: p384Key,
+  checkpointPosition,
+  checkpointHash: hex32,
+};
+/** A checkpoint at position `0` is the genesis itself. */
+const genesisCheckpoint = (value: {
+  genesisHash: string;
+  checkpointPosition: number;
+  checkpointHash: string;
+}) => value.checkpointPosition !== 0 || value.checkpointHash === value.genesisHash;
+export const LocalE2eePrepareRequestV2Schema = z
+  .object({
+    version: z.literal(2),
+    type: z.literal('prepare'),
+    ...approverPins,
+    membershipId: hex16,
+    pairingSessionId: hex16,
+  })
+  .strict()
+  .refine(genesisCheckpoint);
+export const LocalE2eeActivateRequestV2Schema = z
+  .object({
+    version: z.literal(2),
+    type: z.literal('activate'),
+    ...approverPins,
+    pairingSessionId: hex16,
+    machineDeviceId: hex32,
+  })
+  .strict()
+  .refine(genesisCheckpoint);
+export const LocalE2eePairingRequestV2Schema = z.union([
+  LocalE2eePrepareRequestV2Schema,
+  LocalE2eeActivateRequestV2Schema,
+]);
+/** The machine's public material (also `RemoteMachineStatus.material`). Its key bundle is
+ * read from the possession evidence, which the approver verifies with the deviceId. */
+export const LocalE2eePrepareResponseV2Schema = z
+  .object({
+    ok: z.literal(true),
+    version: z.literal(2),
+    type: z.literal('prepare'),
+    machineId,
+    pairingSessionId: hex16,
+    deviceId: hex32,
+    /** Canonical CBOR `possess/v3` evidence (formats-v1 §5.3), at most 32,768 hex chars. */
+    possessionEvidenceHex: z.string().regex(/^(?:[0-9a-f]{2}){1,16384}$/),
+    credentialHash: hex32,
+    /** P-384 device credential binding v2 (formats-v1 §15). */
+    bindingSignature: z.string().regex(/^[0-9a-f]{192}$/),
+    protection: z.enum(['os-keystore', 'file']),
+  })
+  .strict();
+export type LocalE2eePrepareRequestV2 = z.infer<typeof LocalE2eePrepareRequestV2Schema>;
+export type LocalE2eeActivateRequestV2 = z.infer<typeof LocalE2eeActivateRequestV2Schema>;
+export type LocalE2eePairingRequestV2 = z.infer<typeof LocalE2eePairingRequestV2Schema>;
+export type LocalE2eePrepareResponseV2 = z.infer<typeof LocalE2eePrepareResponseV2Schema>;
