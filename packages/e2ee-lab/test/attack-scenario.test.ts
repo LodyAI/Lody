@@ -8,7 +8,7 @@ import { StreamsClient } from '@loro-dev/streams-client';
 import { Bytes } from '@lody/e2ee-core';
 import { inspectContentFrame, type ContentScope } from '@lody/e2ee-core/protocol';
 import { scopedDocumentKey, openDocument } from '@lody/e2ee-core/protocol';
-import { prepareJoinRequest, prepareLedgerCommand } from '@lody/e2ee-core/protocol';
+import { prepareMemberJoin, prepareLedgerCommand } from '@lody/e2ee-core/protocol';
 import { signLedgerRecord } from '@lody/e2ee-core/protocol';
 import { hashRecordBytes } from '@lody/e2ee-core/protocol';
 import { frameLedgerRecord } from '@lody/e2ee-core/protocol';
@@ -65,13 +65,13 @@ it('runs JSON native storage attacks with exact Org/stream scope, rejects change
           const accepted = yield* client.read(f.point());
           const original = yield* signLedgerRecord(
             ok(
-              prepareLedgerCommand(f.view(), f.owner.publicKey, {
+              prepareLedgerCommand(f.view(), f.owner.deviceId, {
                 _tag: 'SetRole',
                 membershipId: f.memberships.get('peer')!,
                 role: 'guest',
               })
             ),
-            f.owner
+            f.owner.ledgerSigner
           );
           expect(
             (yield* Effect.promise(() =>
@@ -334,13 +334,12 @@ it('measures three actual members, tag8 exclusion, independent comparison and re
             ok(Bytes.membershipId(new Uint8Array(16).fill(202))),
           ];
           for (const [index, device] of [bob, carol].entries()) {
-            const request = yield* prepareJoinRequest({
+            const request = yield* prepareMemberJoin({
               genesis: f.genesis,
               requestId: ok(Bytes.requestId(new Uint8Array(16).fill(index + 203))),
               userId: ok(Bytes.userId(new Uint8Array(32).fill(index + 205))),
-              encryptionPublicKey: device.enc,
               expiresAt: null,
-              signer: device,
+              signer: device.ledgerSigner,
             });
             const admitted = yield* owner.approveJoin(request, memberships[index]!);
             yield* owner.acknowledge(admitted);

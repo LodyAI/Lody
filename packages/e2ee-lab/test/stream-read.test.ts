@@ -1,5 +1,4 @@
 import { join } from 'node:path';
-import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { Bytes } from '@lody/e2ee-core';
 import { extendLedger, hashRecordBytes } from '@lody/e2ee-core/protocol';
 import { prepareDeviceAdmission, prepareLedgerCommand } from '@lody/e2ee-core/protocol';
@@ -15,6 +14,7 @@ import { makeLabStreamReader } from '../src/platform/stream-read';
 import { makeAuthenticatedLabMailbox } from './authenticated-mailbox-fixture';
 import { makeLabSdkOwner } from '../src/platform/sdk-owner';
 import { makeLabLedgerClient } from '../src/platform/ledger-client';
+import { testDevice } from '../../e2ee-core/test/ledger-devices';
 const ok = Result.getOrThrow;
 async function readFixture() {
   const f = await fixture(),
@@ -324,23 +324,8 @@ describe('actual authenticated finite SDK read routes, not snapshot authority', 
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    const key = createPrivateKey({
-      key: Buffer.concat([
-        Buffer.from('302e020100300506032b657004220420', 'hex'),
-        Buffer.alloc(32, 121),
-      ]),
-      format: 'der',
-      type: 'pkcs8',
-    });
-    const machine = {
-      publicKey: ok(
-        Bytes.signingPublicKey(
-          new Uint8Array(createPublicKey(key).export({ format: 'der', type: 'spki' }).subarray(-32))
-        )
-      ),
-      sign: (message: Uint8Array) =>
-        Effect.sync(() => ok(Bytes.signature(new Uint8Array(sign(null, message, key))))),
-    };
+    const fixtureMachine = testDevice(121);
+    const machine = { ...fixtureMachine, sign: fixtureMachine.signer.sign };
     try {
       await Effect.runPromise(
         Effect.scoped(
@@ -348,14 +333,13 @@ describe('actual authenticated finite SDK read routes, not snapshot authority', 
             const admit = yield* prepareDeviceAdmission({
               genesis: f.anchor,
               membershipId: f.membership,
-              encryptionPublicKey: xwingPk(122),
               kind: 'machine',
               machineId: 'synthetic-machine',
-              signer: machine,
+              signer: machine.ledgerSigner,
             });
             const admission = yield* signLedgerRecord(
-              ok(prepareLedgerCommand(f.view, f.owner.publicKey, admit)),
-              f.owner
+              ok(prepareLedgerCommand(f.view, f.owner.deviceId, admit.command)),
+              f.owner.ledgerSigner
             );
             let current = ok(
               extendLedger(f.view, [admission], { head: hashRecordBytes(admission), length: 3 })
@@ -420,12 +404,12 @@ describe('actual authenticated finite SDK read routes, not snapshot authority', 
             yield* Deferred.await(entered);
             const revoked = yield* signLedgerRecord(
               ok(
-                prepareLedgerCommand(current, f.owner.publicKey, {
+                prepareLedgerCommand(current, f.owner.deviceId, {
                   _tag: 'RevokeDevice',
-                  target: machine.publicKey,
+                  target: machine.deviceId,
                 })
               ),
-              f.owner
+              f.owner.ledgerSigner
             );
             expect(
               (yield* Effect.promise(() =>

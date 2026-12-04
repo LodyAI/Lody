@@ -229,7 +229,7 @@ it('uses the public facade to set up/test a real R via HTTP, then restores into 
                           });
                           temporaryInstalled = installed;
                           return {
-                            personalSigner: fresh,
+                            personalSigner: fresh.ledgerSigner,
                             ledger: f.ledger,
                             installed,
                             fetchCurrentEnvelope,

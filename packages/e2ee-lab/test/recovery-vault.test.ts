@@ -106,9 +106,8 @@ const fixture = Effect.fnUntraced(function* () {
   const initial = yield* signGenesisRecord({
     userId: ok(Bytes.userId(new Uint8Array(32).fill(59))),
     membershipId: membership,
-    encryptionPublicKey: owner.enc,
     initialKey: epochKey,
-    signer: owner,
+    signer: owner.ledgerSigner,
   });
   const records = [initial.record];
   const view = () =>
@@ -181,20 +180,19 @@ const replacementFixture = Effect.fnUntraced(function* (dir: string) {
       const admission = yield* prepareDeviceAdmission({
         genesis: f.initial.genesis,
         membershipId: f.membership,
-        encryptionPublicKey: peer.enc,
         kind: 'personal',
-        signer: peer,
+        signer: peer.ledgerSigner,
       });
       const commands =
         n === 32
-          ? [admission]
-          : [admission, { _tag: 'RevokeDevice', target: peer.publicKey } as const];
+          ? [admission.command]
+          : [admission.command, { _tag: 'RevokeDevice', target: peer.deviceId } as const];
       for (const command of commands)
         f.records.push(
           new Uint8Array(
             yield* signLedgerRecord(
-              ok(prepareLedgerCommand(f.view(), f.owner.publicKey, command)),
-              f.owner
+              ok(prepareLedgerCommand(f.view(), f.owner.deviceId, command)),
+              f.owner.ledgerSigner
             )
           )
         );
@@ -316,7 +314,7 @@ const replacementFixture = Effect.fnUntraced(function* (dir: string) {
       local: storage.local,
       genesis: f.initial.genesis,
       membershipId: f.membership,
-      personalSigner: f.owner,
+      personalSigner: f.owner.ledgerSigner,
       ledger,
       submitOriginal: submit,
       installed: keys,
@@ -437,15 +435,14 @@ describe('encrypted recovery vault and genuine workflow', () => {
                     const command = yield* prepareDeviceAdmission({
                       genesis: r.f.initial.genesis,
                       membershipId: r.f.membership,
-                      encryptionPublicKey: peer.enc,
                       kind: 'personal',
-                      signer: peer,
+                      signer: peer.ledgerSigner,
                     });
                     r.f.records.push(
                       new Uint8Array(
                         yield* signLedgerRecord(
-                          ok(prepareLedgerCommand(r.f.view(), r.f.owner.publicKey, command)),
-                          r.f.owner
+                          ok(prepareLedgerCommand(r.f.view(), r.f.owner.deviceId, command.command)),
+                          r.f.owner.ledgerSigner
                         )
                       )
                     );
@@ -528,7 +525,9 @@ describe('encrypted recovery vault and genuine workflow', () => {
                     body.operation.type === oldBody.operation.type &&
                     (body.operation.type === 'admitDevice' &&
                     oldBody.operation.type === 'admitDevice'
-                      ? body.operation.signingPublicKey.equals(oldBody.operation.signingPublicKey)
+                      ? Buffer.from(body.operation.keyBundle.transportPublicKey).equals(
+                          Buffer.from(oldBody.operation.keyBundle.transportPublicKey)
+                        )
                       : body.operation.type === 'revokeDevice' &&
                         oldBody.operation.type === 'revokeDevice' &&
                         body.operation.target.equals(oldBody.operation.target))
@@ -916,7 +915,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
                   )
                 )
               ),
-              f.owner
+              f.owner.ledgerSigner
             );
             f.records.push(new Uint8Array(publication));
             const installed = yield* makeSqliteProtectedEpochKeys({
@@ -986,7 +985,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
                 local: interrupting,
                 genesis: f.initial.genesis,
                 membershipId: f.membership,
-                personalSigner: f.owner,
+                personalSigner: f.owner.ledgerSigner,
                 ledger: () => Effect.sync(f.view),
                 submitOriginal: submit,
                 installed,
@@ -1095,7 +1094,6 @@ describe('encrypted recovery vault and genuine workflow', () => {
             const index = yield* created.vault.readIndex();
             expect(index.value.entries.filter((ref) => !ref.retired)).toHaveLength(1);
             const original = yield* created.vault.readEntry(index.value.entries[0]!);
-            const rPublic = ok(Bytes.signingPublicKey(original.transportPublic));
             wipeRecoveryPackage(original);
             const result = yield* workflow.restoreFromRecovery({
               personal: { ...f.personal, encryptionPublicKey: f.personal.enc },
@@ -1114,12 +1112,12 @@ describe('encrypted recovery vault and genuine workflow', () => {
             ).toBe(true);
             const revoke = yield* signLedgerRecord(
               ok(
-                prepareLedgerCommand(f.view(), f.owner.publicKey, {
+                prepareLedgerCommand(f.view(), f.owner.deviceId, {
                   _tag: 'RevokeDevice',
-                  target: rPublic,
+                  target: ok(Bytes.deviceId(new Uint8Array(Buffer.from(original.deviceId, 'hex')))),
                 })
               ),
-              f.owner
+              f.owner.ledgerSigner
             );
             yield* submit(revoke);
             const refused = yield* Effect.result(
@@ -1182,7 +1180,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
               local: storage.local,
               genesis: f.initial.genesis,
               membershipId: f.membership,
-              personalSigner: f.owner,
+              personalSigner: f.owner.ledgerSigner,
               ledger: () => Effect.sync(f.view),
               submitOriginal: submit,
               installed,
@@ -1291,13 +1289,12 @@ describe('encrypted recovery vault and genuine workflow', () => {
                 const command = yield* prepareDeviceAdmission({
                   genesis: r.f.initial.genesis,
                   membershipId: r.f.membership,
-                  encryptionPublicKey: stranger.enc,
                   kind: 'personal',
-                  signer: stranger,
+                  signer: stranger.ledgerSigner,
                 });
                 const admission = yield* signLedgerRecord(
-                  ok(prepareLedgerCommand(r.f.view(), r.f.owner.publicKey, command)),
-                  r.f.owner
+                  ok(prepareLedgerCommand(r.f.view(), r.f.owner.deviceId, command.command)),
+                  r.f.owner.ledgerSigner
                 );
                 r.interceptSubmit(null);
                 yield* r.submit(admission);
@@ -1453,7 +1450,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
               local: r.local,
               genesis: r.f.initial.genesis,
               membershipId: r.f.membership,
-              personalSigner: r.f.owner,
+              personalSigner: r.f.owner.ledgerSigner,
               ledger: () => Effect.sync(r.f.view),
               submitOriginal: r.submit,
               genesisRecord: r.f.initial.record,
@@ -1499,8 +1496,10 @@ describe('encrypted recovery vault and genuine workflow', () => {
     await Effect.runPromise(
       Effect.gen(function* () {
         const hash = new Uint8Array(32).fill(9);
-        expect((yield* submit(record, { recoveryCredentialHash: hash })).outcome).toBe('Committed');
-        expect((yield* submit(record, null)).outcome).toBe('Conflict');
+        expect((yield* submit(record, { recoveryCredentialHash: hash }, null)).outcome).toBe(
+          'Committed'
+        );
+        expect((yield* submit(record, null, null)).outcome).toBe('Conflict');
       })
     );
     expect(refreshed).toBe(2);
@@ -1710,19 +1709,18 @@ describe('encrypted recovery vault and genuine workflow', () => {
           const admit = yield* prepareDeviceAdmission({
             genesis: f.initial.genesis,
             membershipId: f.membership,
-            encryptionPublicKey: device.enc,
             kind: 'personal',
-            signer: device,
+            signer: device.ledgerSigner,
           });
           for (const command of [
-            admit,
-            { _tag: 'RevokeDevice', target: device.publicKey } as const,
+            admit.command,
+            { _tag: 'RevokeDevice', target: device.deviceId } as const,
           ])
             f.records.push(
               new Uint8Array(
                 yield* signLedgerRecord(
-                  ok(prepareLedgerCommand(f.view(), f.owner.publicKey, command)),
-                  f.owner
+                  ok(prepareLedgerCommand(f.view(), f.owner.deviceId, command)),
+                  f.owner.ledgerSigner
                 )
               )
             );
@@ -1767,7 +1765,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
               hasIdentity: () => hasIdentity,
               connect: (anchor: VaultRestoreAnchor) =>
                 Effect.succeed({
-                  personalSigner: r.f.personal,
+                  personalSigner: r.f.personal.ledgerSigner,
                   personal: { ...r.f.personal, encryptionPublicKey: r.f.personal.enc },
                   ledger: () => Effect.sync(r.f.view),
                   installed: keys,
@@ -1831,7 +1829,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
                 hasIdentity: () => hasIdentity,
                 connect: () =>
                   Effect.succeed({
-                    personalSigner: device,
+                    personalSigner: device.ledgerSigner,
                     personal: { ...device, encryptionPublicKey: device.enc },
                     ledger: () => Effect.sync(r.f.view),
                     installed: keys,
@@ -1954,7 +1952,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
                 Effect.sync(() => {
                   connected += 1;
                   return {
-                    personalSigner: r.f.personal,
+                    personalSigner: r.f.personal.ledgerSigner,
                     personal: { ...r.f.personal, encryptionPublicKey: r.f.personal.enc },
                     ledger: () => Effect.sync(r.f.view),
                     installed: keys,
@@ -2135,7 +2133,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
             const common = {
               genesis: f.initial.genesis,
               membershipId: f.membership,
-              personalSigner: f.owner,
+              personalSigner: f.owner.ledgerSigner,
               ledger: () => Effect.sync(f.view),
               submitOriginal: submit,
               installed,

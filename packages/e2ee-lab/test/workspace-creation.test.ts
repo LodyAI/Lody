@@ -292,9 +292,8 @@ describe('current signed-genesis workspace publication', () => {
       signGenesisRecord({
         userId: ok(Bytes.userId(new Uint8Array(32).fill(32))),
         membershipId,
-        encryptionPublicKey: device.enc,
         initialKey,
-        signer: device,
+        signer: device.ledgerSigner,
       })
     );
     const f = {
@@ -532,11 +531,14 @@ describe('current signed-genesis workspace publication', () => {
               genesis: f.anchor,
               membershipId,
               kind: 'personal',
-              encryptionPublicKey: newDevice.enc,
-              signer: newDevice,
+              signer: newDevice.ledgerSigner,
             });
             expect(
-              Result.isFailure(yield* Effect.result(workspace.control.execute(admission)))
+              Result.isFailure(
+                yield* Effect.result(
+                  workspace.control.execute(admission.command, admission.evidence)
+                )
+              )
             ).toBe(true);
             const actual = yield* Effect.promise(() =>
               new StreamsClient({
@@ -575,7 +577,9 @@ describe('current signed-genesis workspace publication', () => {
             )
               throw new Error('witnessed admission required');
             expect(
-              witnessedRecord.body.operation.signingPublicKey.equals(newDevice.publicKey)
+              Buffer.from(witnessedRecord.body.operation.keyBundle.transportPublicKey).equals(
+                Buffer.from(newDevice.publicKey.toBytes())
+              )
             ).toBe(true);
             yield* workspace.close();
             const reopenedWorkspace = yield* openLabExistingWorkspace({
@@ -727,12 +731,12 @@ describe('current signed-genesis workspace publication', () => {
             body.set(sealed.sealed, 4 + prefix.length);
             const record = yield* signLedgerRecord(
               ok(
-                prepareLedgerCommand(f.view(), f.owner.publicKey, {
+                prepareLedgerCommand(f.view(), f.owner.deviceId, {
                   _tag: 'RevokeDevice',
-                  target: f.peer.publicKey,
+                  target: f.peer.deviceId,
                 })
               ),
-              f.owner
+              f.owner.ledgerSigner
             );
             const native = new StreamsClient({
               url: `${f.server.baseUrl}/ds/${Buffer.from(f.genesis.toBytes()).toString('hex')}/loro`,

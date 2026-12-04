@@ -451,12 +451,11 @@ describe('v1 snapshot byte cache with separate independent trust', () => {
                 genesis: f.anchor,
                 membershipId: f.membership,
                 kind: 'personal',
-                signer: other.owner,
-                encryptionPublicKey: xwingPk(82),
+                signer: other.owner.ledgerSigner,
               });
               const record = yield* signLedgerRecord(
-                ok(prepareLedgerCommand(f.view, f.owner.publicKey, command)),
-                f.owner
+                ok(prepareLedgerCommand(f.view, f.owner.deviceId, command.command)),
+                f.owner.ledgerSigner
               );
               const appended = yield* Effect.tryPromise({
                 try: () =>
@@ -621,12 +620,11 @@ describe('explicit snapshot-origin ledger consumer', () => {
             genesis: f.anchor,
             membershipId: f.membership,
             kind: 'personal',
-            signer: device.owner,
-            encryptionPublicKey: xwingPk(84),
+            signer: device.owner.ledgerSigner,
           });
           return yield* signLedgerRecord(
-            ok(prepareLedgerCommand(f.view, f.owner.publicKey, command)),
-            f.owner
+            ok(prepareLedgerCommand(f.view, f.owner.deviceId, command.command)),
+            f.owner.ledgerSigner
           );
         })
       );
