@@ -14,7 +14,7 @@ import {
   type SpawnSyncOptions,
   type SpawnSyncReturns,
 } from 'node:child_process';
-import { closeSync, openSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -1850,104 +1850,6 @@ export const startProcessLegacy = (
         options.signal?.removeEventListener('abort', abort);
       }),
   };
-};
-
-/** The descriptor slots a detached launch covers; Lody processes stay far below this. */
-const DETACHED_STDIO_SLOTS = 1024;
-
-/**
- * Every slot from 3 up to the highest one open here, as /dev/null: `'ignore'`
- * replaces only 0 to 2, and a runtime may leave inherited descriptors without
- * close-on-exec (Electron main does).
- */
-const detachedStdio = (devNull: number): (number | 'ignore')[] | 'ignore' => {
-  let open: number[] = [];
-  try {
-    open = readdirSync(process.platform === 'linux' ? '/proc/self/fd' : '/dev/fd').map(Number);
-  } catch {
-    return 'ignore';
-  }
-  const highest = Math.min(Math.max(2, ...open.filter(Number.isInteger)), DETACHED_STDIO_SLOTS - 1);
-  return Array.from({ length: highest + 1 }, (_, fd) => (fd < 3 ? 'ignore' : devNull));
-};
-
-/** Windows: starts `command` through ShellExecuteEx, which passes the child no handles. */
-const START_DETACHED_SCRIPT =
-  '$a = $env:LODY_DETACHED_ARGS; ' +
-  'if ($a) { Start-Process -FilePath $env:LODY_DETACHED_COMMAND -ArgumentList $a -WindowStyle Hidden } ' +
-  'else { Start-Process -FilePath $env:LODY_DETACHED_COMMAND -WindowStyle Hidden }';
-
-/**
- * Starts a process that outlives this one and keeps none of its handles: a
- * pipe it held would keep this process's own parent (a test runner, a script,
- * an IDE) waiting for end-of-file. Fire and forget; the process owns its
- * lifetime.
- *
- * POSIX maps every inherited descriptor slot to /dev/null. Windows needs a
- * different launch: libuv creates every child with handle inheritance on, so a
- * direct child gets each inheritable handle this process holds, including pipes
- * Electron main received from its parent. PowerShell's Start-Process goes
- * through ShellExecuteEx, which passes none; PowerShell exits once the process
- * has started.
- * @deprecated Only for unmigrated Promise callers that launch an independent
- * process (the native repo host).
- */
-export const startDetachedProcessLegacy = (
-  spec: {
-    readonly command: string;
-    readonly args: readonly string[];
-    readonly env: NodeJS.ProcessEnv;
-  },
-  options: ProcessFacadeOptions = {}
-): void => {
-  if (process.platform === 'win32') {
-    if (spec.args.some((arg) => arg.includes('"')))
-      throw new Error('A detached process argument cannot contain a double quote');
-    const systemRoot = spec.env.SystemRoot ?? process.env.SystemRoot ?? 'C:\\Windows';
-    const handle = startProcessLegacy(
-      {
-        command: path.win32.join(
-          systemRoot,
-          'System32',
-          'WindowsPowerShell',
-          'v1.0',
-          'powershell.exe'
-        ),
-        args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', START_DETACHED_SCRIPT],
-        options: {
-          stdio: 'ignore',
-          windowsHide: true,
-          env: {
-            ...spec.env,
-            LODY_DETACHED_COMMAND: spec.command,
-            LODY_DETACHED_ARGS: spec.args.map((arg) => `"${arg}"`).join(' '),
-          },
-        },
-        processGroup: false,
-      },
-      options
-    );
-    handle.child.unref();
-    handle.child.once('error', () => {});
-    return;
-  }
-  const devNull = openSync('/dev/null', 'r');
-  let handle: ProcessHandleLegacy;
-  try {
-    handle = startProcessLegacy(
-      {
-        command: spec.command,
-        args: [...spec.args],
-        options: { stdio: detachedStdio(devNull), env: spec.env },
-        processGroup: true,
-      },
-      options
-    );
-  } finally {
-    closeSync(devNull);
-  }
-  handle.child.unref();
-  handle.child.once('error', () => {});
 };
 
 /**
