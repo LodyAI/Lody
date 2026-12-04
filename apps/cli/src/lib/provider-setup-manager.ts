@@ -280,7 +280,8 @@ export class ProviderSetupManager {
         verifying.id,
         attempt,
         (verifying.config.agentType === 'bub' && isMissingBubRuntimeError(response.error)) ||
-          (verifying.config.agentType === 'dimcode' && isMissingDimcodeRuntimeError(response.error)) ||
+          (verifying.config.agentType === 'dimcode' &&
+            isMissingDimcodeRuntimeError(response.error)) ||
           (verifying.config.agentType === 'mcode' && isMissingMcodeRuntimeError(response.error))
           ? 'runtime-unavailable'
           : 'verification-failed'
