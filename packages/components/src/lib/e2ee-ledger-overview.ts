@@ -44,7 +44,17 @@ export type LedgerEventSummary =
       epoch: number;
     }
   | { type: 'removeMember'; actor: LedgerMemberLabel | null; member: LedgerMemberLabel }
-  | { type: 'declareCapabilities'; actor: LedgerMemberLabel | null; capabilities: string };
+  | { type: 'declareCapabilities'; actor: LedgerMemberLabel | null; capabilities: string }
+  | {
+      /** Tag 12: a device revocation and the next epoch in one record. */
+      type: 'revokeDeviceAndPublishEpoch';
+      actor: LedgerMemberLabel | null;
+      device: string;
+      owner: LedgerMemberLabel | null;
+      epoch: number;
+    }
+  /** Tag 13: a checkpoint of the authorization state after `parentPosition`. */
+  | { type: 'checkpoint'; actor: LedgerMemberLabel | null; parentPosition: number };
 
 export interface LedgerOverview {
   members: LedgerMemberOverview[];
@@ -85,6 +95,19 @@ export function ledgerOverview(history: VerifiedLedgerHistory): LedgerOverview {
       ? null
       : label(bytesToHex(identity.success.memberInstance.toBytes()));
   };
+  /** The revoked device and, when its admission or content identity is known, its member. */
+  const revoked = (target: import('@lody/e2ee-core/protocol').Bytes.DeviceId) => {
+    const device = bytesToHex(target.toBytes());
+    const identity = Result.flatMap(deviceTransportKey(history.view, target), (key) =>
+      historicalContentIdentity(history.view, key)
+    );
+    const owner =
+      deviceMember.get(device) ??
+      (Result.isSuccess(identity)
+        ? bytesToHex(identity.success.memberInstance.toBytes())
+        : undefined);
+    return { device, owner: owner === undefined ? null : label(owner) };
+  };
   const events = history.records.map((record, index): LedgerEventSummary => {
     if (record.index !== index) contiguousPrefix = false;
     const body = record.body;
@@ -117,23 +140,17 @@ export function ledgerOverview(history: VerifiedLedgerHistory): LedgerOverview {
         if (actor) deviceMember.set(device, actor.membershipId);
         return { type: 'admitDevice', actor, device, kind: op.kind };
       }
-      case 'revokeDevice': {
-        const device = bytesToHex(op.target.toBytes());
-        const identity = Result.flatMap(deviceTransportKey(history.view, op.target), (key) =>
-          historicalContentIdentity(history.view, key)
-        );
-        const owner =
-          deviceMember.get(device) ??
-          (Result.isSuccess(identity)
-            ? bytesToHex(identity.success.memberInstance.toBytes())
-            : undefined);
+      case 'revokeDevice':
+        return { type: 'revokeDevice', actor, ...revoked(op.target) };
+      case 'revokeDeviceAndPublishEpoch':
         return {
-          type: 'revokeDevice',
+          type: 'revokeDeviceAndPublishEpoch',
           actor,
-          device,
-          owner: owner === undefined ? null : label(owner),
+          ...revoked(op.target),
+          epoch: op.epoch,
         };
-      }
+      case 'checkpoint':
+        return { type: 'checkpoint', actor, parentPosition: op.parentPosition };
       case 'transferOwner':
         return {
           type: 'transferOwner',

@@ -864,6 +864,19 @@ function eventSentence(t: TFunction, name: ResolveMember, event: LedgerEventSumm
         member: name(event.member),
         epoch: event.epoch,
       });
+    case 'revokeDeviceAndPublishEpoch':
+      return event.owner === null
+        ? t('e2ee.summary.revokeUnknownDeviceAndPublishEpoch', {
+            actor,
+            device: shortId(event.device),
+          })
+        : t('e2ee.summary.revokeDeviceAndPublishEpoch', {
+            actor,
+            owner: name(event.owner),
+            device: shortId(event.device),
+          });
+    case 'checkpoint':
+      return t('e2ee.summary.checkpoint', { actor, position: event.parentPosition });
     case 'declareCapabilities':
     default:
       return t('e2ee.summary.declareCapabilities', { actor, capabilities: event.capabilities });

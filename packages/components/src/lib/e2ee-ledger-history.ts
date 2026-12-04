@@ -236,6 +236,19 @@ export function ledgerRecordFields(
       };
     case 'declareCapabilities':
       return { ...base, capabilities: op.capabilities.join(', ') };
+    case 'revokeDeviceAndPublishEpoch':
+      return {
+        ...base,
+        target: bytesToHex(op.target.toBytes()),
+        epoch: op.epoch,
+        commitment: bytesToHex(op.commitment.toBytes()),
+      };
+    case 'checkpoint':
+      return {
+        ...base,
+        parentPosition: op.parentPosition,
+        stateDigest: bytesToHex(op.stateDigest.toBytes()),
+      };
   }
   throw new Error('Unsupported ledger operation');
 }

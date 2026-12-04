@@ -1,16 +1,15 @@
 import { unexpectedE2eeWorkspaceOperation } from './fixtures/e2ee-workspaces';
-import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { Result } from 'effect';
 import { ClientCustodyError } from '@lody/e2ee-core/services';
 import { PersonalHostError } from '@lody/e2ee-client';
 import {
+  RECORD_SIGNATURE_CONTEXT,
   encodeCbor,
   hashRecordBytes,
-  recordSigningBytes,
   type CborValue,
 } from '@lody/e2ee-core/protocol';
-import { deriveXWingPublicKey } from '@lody/e2ee-core/internal';
+import { testDevice } from '../../e2ee-core/test/ledger-devices';
 import type { E2eeWorkspaceHistoryPage } from '@lody/cloud-api';
 import type { PlatformE2eeWorkspaces } from '@lody/platform';
 import {
@@ -69,30 +68,25 @@ class MemoryStorage implements Storage {
 
 const fill = (size: number, value: number) => new Uint8Array(size).fill(value);
 function historyFixture(commitment = 6) {
-  const privateKey = createPrivateKey({
-    key: Buffer.concat([
-      Buffer.from('302e020100300506032b657004220420', 'hex'),
-      Buffer.from(fill(32, 1)),
-    ]),
-    format: 'der',
-    type: 'pkcs8',
-  });
-  const publicKey = new Uint8Array(
-    createPublicKey(privateKey).export({ format: 'der', type: 'spki' }).subarray(-32)
-  );
+  // A synthetic owner device; ledger v2 records name it by deviceId and carry its
+  // composite control signature (formats-v1 §4.1).
+  const owner = testDevice(1);
+  const publicKey = owner.deviceId.toBytes();
   const signed = (body: CborValue) => {
     const bytes = Result.getOrThrow(encodeCbor(body));
-    return Result.getOrThrow(
-      encodeCbor([body, new Uint8Array(sign(null, recordSigningBytes(bytes), privateKey))])
-    );
+    return Result.getOrThrow(encodeCbor([body, owner.control(RECORD_SIGNATURE_CONTEXT, bytes)]));
   };
   const genesis = signed([
+    2,
     1,
-    1,
-    publicKey,
+    [
+      owner.bundle.controlPublicKey,
+      owner.bundle.signingPublicKey,
+      owner.bundle.encryptionPublicKey,
+      owner.bundle.transportPublicKey,
+    ],
     fill(32, 2),
     fill(16, 3),
-    deriveXWingPublicKey(fill(32, 4))!,
     fill(32, 5),
   ]);
   const genesisHash = bytesToHex(hashRecordBytes(genesis).toBytes());
