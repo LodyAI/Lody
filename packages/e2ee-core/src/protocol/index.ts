@@ -27,6 +27,16 @@ export { verifySignature, verifyContentSignature } from '../internal/foundation/
 export { ed25519WasmActive } from '../internal/foundation/ed25519-wasm';
 /** Whether fixed X-Wing HPKE runs in WebAssembly in this isolate (false: the pure-JS fallback is in use); for host diagnostics. */
 export { xwingHpkeWasmActive } from '../internal/crypto/xwing-hpke-wasm';
+/** Whether the post-quantum signature-key module runs in this isolate (false: key derivation and signing fail closed); for host diagnostics. */
+export { pqSignatureWasmActive } from '../internal/crypto/pq-signature-wasm';
+export {
+  deriveDeviceKeySet,
+  deviceIdOf,
+  deviceKeyBundle,
+  DEVICE_KEY_BUNDLE_BYTES,
+  type DeviceKeyBundle,
+  type DeviceKeySet,
+} from '../internal/crypto/device-keys';
 export {
   signVerified,
   nativeDeviceSigner,

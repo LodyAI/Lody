@@ -1,6 +1,7 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import { Effect, Result } from 'effect';
 import { encryptionPublicKey } from '../foundation/bytes';
+import { deriveXWingPublicKey } from './xwing';
 import { ValidationError } from '../foundation/errors';
 import { NativeSignatureError } from '../foundation/signature';
 import { importP384SigningKey, p384PublicKeyValid } from './p384';
@@ -154,4 +155,50 @@ export function deriveTransportPublicKey(
     return Result.fail(new ValidationError({ code: 'invalid-key' }));
   const key = wasmEd25519PublicKey(transportSeed);
   return key ? Result.succeed(key) : Result.fail(unavailable());
+}
+
+/** A device's complete public key set and its identifier. */
+export type DeviceKeySet = {
+  readonly bundle: DeviceKeyBundle;
+  readonly deviceId: Uint8Array<ArrayBuffer>;
+};
+
+/**
+ * Derives a device's complete public key bundle and deviceId from its three
+ * 32-byte seeds (formats-v1 §2.1, §3): the signature seed (ML-DSA-65 and both
+ * P-384 keys), the X-Wing encryption seed and the Ed25519 transport seed.
+ * Public derivation only; no private key leaves WebAssembly and nothing is
+ * imported into WebCrypto (use {@link deriveSignatureKeys} to sign). Seeds stay
+ * owned by the caller. `native-unavailable` without the signature-key module.
+ */
+export function deriveDeviceKeySet(seeds: {
+  readonly signatureSeed: Uint8Array;
+  readonly encryptionSeed: Uint8Array;
+  readonly transportSeed: Uint8Array;
+}): Result.Result<DeviceKeySet, ValidationError | NativeSignatureError> {
+  const { signatureSeed, encryptionSeed, transportSeed } = seeds;
+  for (const seed of [signatureSeed, encryptionSeed, transportSeed])
+    if (!(seed instanceof Uint8Array) || seed.length !== SIGNATURE_SEED_BYTES)
+      return Result.fail(new ValidationError({ code: 'invalid-key' }));
+  const mldsa = wasmMlDsa65PublicKey(signatureSeed);
+  const control = wasmP384Key(signatureSeed, 'control');
+  control?.pkcs8.fill(0);
+  const device = wasmP384Key(signatureSeed, 'device');
+  device?.pkcs8.fill(0);
+  const transport = wasmEd25519PublicKey(transportSeed);
+  if (!mldsa || !control || !device || !transport) return Result.fail(unavailable());
+  const encryption = deriveXWingPublicKey(encryptionSeed);
+  if (!encryption) return Result.fail(new ValidationError({ code: 'invalid-key' }));
+  const controlPublicKey = new Uint8Array(CONTROL_PUBLIC_KEY_BYTES);
+  controlPublicKey.set(mldsa, 0);
+  controlPublicKey.set(control.publicKey, MLDSA65_PUBLIC_KEY_BYTES);
+  return Result.map(
+    deviceKeyBundle({
+      controlPublicKey,
+      signingPublicKey: device.publicKey,
+      encryptionPublicKey: encryption,
+      transportPublicKey: transport,
+    }),
+    (bundle) => ({ bundle, deviceId: deviceIdOf(bundle) })
+  );
 }

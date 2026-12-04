@@ -16,6 +16,7 @@ import {
 import {
   CONTROL_PUBLIC_KEY_BYTES,
   DEVICE_KEY_BUNDLE_BYTES,
+  deriveDeviceKeySet,
   deriveSignatureKeys,
   deriveTransportPublicKey,
   deviceIdOf,
@@ -47,6 +48,7 @@ import {
   wasmP384Key,
 } from '../src/internal/crypto/pq-signature-wasm';
 import { deriveXWingPublicKey } from '../src/internal/crypto/xwing';
+import hpke from './hpke-vector.json';
 import independent from './pq-signature-vector.json';
 import rfc from './rfc10073-composite-vector.json';
 
@@ -480,6 +482,33 @@ describe('independent pq-signature vectors', () => {
       expect(toHex(derivedKeys.controlPublicKey), v.name).toBe(v.controlPublicKey);
       expect(toHex(derivedKeys.signingPublicKey), v.name).toBe(v.deviceP384PublicKey);
     }
+  });
+
+  it('derives the complete key set and deviceId from the three seeds', () => {
+    for (const v of independent.deviceIds) {
+      // encryptionPublicKeySource names the hpke-vector key pair the vector used.
+      const encryptionSeed = v.encryptionPublicKeySource.includes('epoch.pkR')
+        ? hpke.epoch.skR
+        : hpke.xwing.skR;
+      const set = Result.getOrThrow(
+        deriveDeviceKeySet({
+          signatureSeed: fromHex(seedOf(v.keyName).signatureSeed),
+          encryptionSeed: fromHex(encryptionSeed),
+          transportSeed: fromHex(v.transportSeed),
+        })
+      );
+      expect(toHex(set.bundle.encryptionPublicKey), v.name).toBe(v.encryptionPublicKey);
+      expect(toHex(set.deviceId), v.name).toBe(v.deviceId);
+    }
+    expect(
+      Result.isFailure(
+        deriveDeviceKeySet({
+          signatureSeed: SEED,
+          encryptionSeed: new Uint8Array(31),
+          transportSeed: SEED,
+        })
+      )
+    ).toBe(true);
   });
 
   it('computes both deviceIds from transport seeds and key bundles', () => {
