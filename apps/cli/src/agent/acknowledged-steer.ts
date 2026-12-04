@@ -1,4 +1,4 @@
-import type * as acp from '@agentclientprotocol/sdk';
+import type { PromptRequest, SessionConfigOption } from './drivers/protocol-driver';
 import type { AcpConfigOptionValue, SessionTurnInputConfig } from '@lody/shared';
 import { LODY_EXTENSION_METHODS, type LodySteeringCapability } from 'acp-extension-core';
 import { z } from 'zod';
@@ -93,7 +93,7 @@ export function parseAcknowledgedSteerCapability(
 export function buildSteerRequestMeta(
   capability: AcknowledgedSteerCapability,
   steerId: string
-): acp.PromptRequest['_meta'] | undefined {
+): PromptRequest['_meta'] | undefined {
   if (capability.promptMetaNamespace === 'lody') {
     return { lody: { steer: { id: steerId } } };
   }
@@ -112,7 +112,7 @@ export function parseSteerAppliedParams(
 
 export function findActiveSteerConfigMismatch(
   input: SessionTurnInputConfig,
-  configOptions: readonly acp.SessionConfigOption[],
+  configOptions: readonly SessionConfigOption[],
   currentModelId: string | undefined,
   activeTurnInputConfig?: SessionTurnInputConfig
 ): string | null {
