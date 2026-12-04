@@ -50,6 +50,16 @@ export function parseMachineId(input: string): MachineId {
   return trimmed as MachineId;
 }
 
+/**
+ * Read and validate `LODY_MACHINE_ID` when explicitly provided in the environment.
+ * Returns `null` when unset or whitespace-only; throws via `parseMachineId` when invalid.
+ */
+export function getEnvMachineId(env: NodeJS.ProcessEnv = process.env): MachineId | null {
+  const raw = env.LODY_MACHINE_ID?.trim();
+  if (!raw) return null;
+  return parseMachineId(raw);
+}
+
 export function getMachineIdFilePath(dataDir: string = getLodyDataDir()): string {
   return path.join(dataDir, MACHINE_ID_FILE_NAME);
 }
@@ -241,6 +251,12 @@ function createMachineIdFile(candidate: MachineId, dataDir: string): MachineId {
 
 /** Read-only lookup for telemetry/analytics: never creates files or spawns OS probes. */
 export function readExistingMachineId(dataDir: string = getLodyDataDir()): MachineId | null {
+  try {
+    const envMachineId = getEnvMachineId();
+    if (envMachineId) return envMachineId;
+  } catch {
+    // Telemetry lookup stays fail-safe if an invalid env override is present.
+  }
   return readCredentialsFile(dataDir)?.machine.machineId ?? readPersistedMachineId(dataDir);
 }
 
@@ -378,6 +394,22 @@ export function createMachineIdentityStore(
   }
 
   function getSystemMachineId(): MachineId | null {
+    const envMachineId = getEnvMachineId();
+    if (envMachineId) {
+      // Deterministic cloud/container identity: keep `machine-id` aligned without
+      // depending on host hardware probes that containers intentionally skip.
+      try {
+        const dataDir = getLodyDataDir();
+        if (readPersistedMachineId(dataDir) !== envMachineId) {
+          fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+          writePrivateCredentialFile(getMachineIdFilePath(dataDir), envMachineId);
+        }
+      } catch {
+        // Degrade file-write errors silently while still returning the validated env ID.
+      }
+      return envMachineId;
+    }
+
     try {
       const dataDir = getLodyDataDir();
       const persisted = readPersistedMachineId(dataDir);

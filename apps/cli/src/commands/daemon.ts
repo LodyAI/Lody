@@ -194,11 +194,13 @@ export const daemonCommand = new Command('daemon')
           createHybridLogger({ level: 'info' });
           const logger = getLogger('daemon');
           const authClient = new AuthClient(logger);
+          const machineName =
+            options.machineName?.trim() || process.env.LODY_MACHINE_NAME?.trim() || undefined;
 
           if (options.auth) {
             const loginResult = await performLoginWithAuthCredential(authClient, logger, {
               credential: options.auth,
-              machineName: options.machineName,
+              machineName,
             });
             if (!loginResult.success) {
               captureDaemonEvent('daemon_start_failed', { reason_code: 'auth_credential' });
@@ -210,7 +212,7 @@ export const daemonCommand = new Command('daemon')
             const preflight = await ensureDaemonBackendAuth({
               authClient,
               logger,
-              machineName: options.machineName,
+              machineName,
             });
             if (preflight.status === 'failed') {
               captureDaemonEvent('daemon_start_failed', { reason_code: preflight.reason });

@@ -18,7 +18,6 @@ import {
 import { closeLoginShellApplicationLegacy } from '@/agent/login-shell-env';
 import { Command } from 'commander';
 import chalk from 'chalk';
-import os from 'os';
 import { randomUUID } from 'node:crypto';
 import { version } from '@/pkg';
 import { Logger, createHybridLogger, getLogger } from '../utils/logger';
@@ -28,6 +27,7 @@ import {
   isMachinePairingCredential,
   performLogin,
   performLoginWithAuthCredential,
+  resolveDefaultMachineName,
 } from '@/lib/auth';
 import { LodyFleet, syncCliServerTime } from '@/lib/lody-fleet';
 import { CliType, MachineId } from '@lody/shared';
@@ -37,7 +37,7 @@ import { CliRuntimeStateReporter } from '@/lib/cli-runtime-state';
 import { formatErrorMessage } from '@/utils/format-error';
 import { createStartShutdownController, handleLoroMemoryRestart } from './start-shutdown';
 import { LODY_AUTH_SITE_URL, LODY_AUTH_URL, LODY_SERVER_URL, SITE_URL } from '@/utils/const';
-import { getOrCreateMachineId } from '@/lib/machine-identity';
+import { getEnvMachineId, getOrCreateMachineId } from '@/lib/machine-identity';
 import {
   applyLocalPlatformEnv,
   getCliPlatformKind,
@@ -250,8 +250,7 @@ export const startCommand = new Command('start')
       logger.info('Starting in local platform mode (no account, no cloud services).');
     }
 
-    const machineNameOverride = options.machineName?.trim();
-    const defaultMachineName = machineNameOverride || os.hostname();
+    const defaultMachineName = resolveDefaultMachineName(options.machineName);
     const authClient =
       platformKind === 'cloud' && !options.pairedWorkspace ? new AuthClient(logger) : null;
     const requireCloudAuthClient = (): AuthClient => {
@@ -438,7 +437,7 @@ export const startCommand = new Command('start')
         logger.debug('Found existing authentication; restoring cached local identity');
         token = existingAuth.token;
         userId = existingAuth.user.id;
-        machineId = existingAuth.machine.machineId;
+        machineId = getEnvMachineId() ? getOrCreateMachineId() : existingAuth.machine.machineId;
         machineName = defaultMachineName;
         authMethod = 'existing_credentials';
       } else {

@@ -878,6 +878,10 @@ export type PerformLoginResult =
     }
   | { success: false; error: string };
 
+export function resolveDefaultMachineName(machineName?: string): string {
+  return machineName?.trim() || process.env.LODY_MACHINE_NAME?.trim() || os.hostname();
+}
+
 /**
  * Perform the complete login flow including machine name prompt.
  * This function is reusable by both login and start commands.
@@ -887,9 +891,7 @@ export async function performLogin(
   logger: Logger,
   options?: { machineName?: string }
 ): Promise<PerformLoginResult> {
-  const machineNameOverride = options?.machineName?.trim();
-
-  const machineName = machineNameOverride || os.hostname();
+  const machineName = resolveDefaultMachineName(options?.machineName);
 
   logger.info('  Machine Name: ' + chalk.cyan(machineName));
 
@@ -912,8 +914,7 @@ export async function performLoginWithApiKey(
   logger: Logger,
   options: { apiKey: string; machineName?: string }
 ): Promise<PerformLoginResult> {
-  const machineNameOverride = options.machineName?.trim();
-  const machineName = machineNameOverride || os.hostname();
+  const machineName = resolveDefaultMachineName(options.machineName);
 
   logger.info('Using provided API key for non-interactive login.');
   logger.info('  Machine Name: ' + chalk.cyan(machineName));
@@ -937,7 +938,7 @@ export async function performLoginWithMachinePairingToken(
   logger: Logger,
   options: { pairingToken: string; machineName?: string }
 ): Promise<PerformLoginResult> {
-  const machineName = options.machineName?.trim() || os.hostname();
+  const machineName = resolveDefaultMachineName(options.machineName);
 
   logger.info('Connecting this machine to Lody.');
   logger.info('  Machine Name: ' + chalk.cyan(machineName));

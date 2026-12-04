@@ -6,6 +6,7 @@ import {
   AuthClient,
   isRetryableTokenValidationFailure,
   performLoginWithAuthCredential,
+  resolveDefaultMachineName,
   saveAuthInfo,
   validateExistingToken,
 } from './auth';
@@ -446,5 +447,17 @@ describe('validateExistingToken', () => {
       retryable: false,
       reason: 'invalid_response',
     });
+  });
+});
+
+describe('resolveDefaultMachineName', () => {
+  it('prefers explicit override, then LODY_MACHINE_NAME, then os.hostname()', () => {
+    vi.stubEnv('LODY_MACHINE_NAME', '  tonbo-cloud-box  ');
+    expect(resolveDefaultMachineName('  cli-flag-name  ')).toBe('cli-flag-name');
+    expect(resolveDefaultMachineName(undefined)).toBe('tonbo-cloud-box');
+    expect(resolveDefaultMachineName('   ')).toBe('tonbo-cloud-box');
+
+    vi.stubEnv('LODY_MACHINE_NAME', '   ');
+    expect(resolveDefaultMachineName(undefined)).toBe(os.hostname());
   });
 });

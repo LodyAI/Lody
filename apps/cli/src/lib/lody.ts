@@ -41,6 +41,7 @@ import type { CloudPort } from '@lody/platform';
 import { assertRetainedE2eeModeAllowsOpen } from '@/lib/e2ee/retained-binding';
 import { encryptedRuntimeCloudPort } from '@/lib/e2ee/runtime-cloud-port';
 import type { DaemonWorkspaceAccess } from '@/lib/session-command-environment';
+import type { TonboHoldHandle } from '@/lib/tonbo-hold';
 
 const BUILTIN_AGENT_CONFIG_INITIAL_RETRY_DELAY_MS = 10_000;
 const BUILTIN_AGENT_CONFIG_MAX_RETRY_DELAY_MS = 5 * 60_000;
@@ -107,6 +108,7 @@ interface LodyOptions {
   sealMachineIdentityRestore?: () => boolean;
   workspaceWatchCoordinator?: WorkspaceWatchCoordinatorApi;
   readWorkspaceAccess?: () => DaemonWorkspaceAccess;
+  tonboHold?: TonboHoldHandle;
   cloudPort: CloudPort;
   /** A verified encrypted owner promoted in place by local pairing activation. `create`
    * takes ownership: it closes this handle itself if it fails before returning. */
@@ -458,6 +460,7 @@ export class Lody {
         workspaceWatchCoordinator: options.workspaceWatchCoordinator,
         readWorkspaceAccess: options.readWorkspaceAccess,
         remoteAutomation: options.remoteAutomation,
+        tonboHold: options.tonboHold,
         cloudPort: options.cloudPort,
       },
       logger: this.logger,

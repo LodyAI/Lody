@@ -1,0 +1,248 @@
+#!/usr/bin/env bash
+set -euo pipefail
+set +x
+
+SYNC_ONLY=0
+if [ "${1:-}" = "--sync-only" ]; then
+  SYNC_ONLY=1
+fi
+
+export LODY_DATA_DIR="${LODY_DATA_DIR:-${HOME}/.lody}"
+SECRETS_DIR="${TONBO_SECRETS_DIR:-/run/tonbo/secrets}"
+export LODY_SECRET_TOKEN_FILE="${SECRETS_DIR}/LODY_CLI_TOKEN"
+HOLD_SOCKET="${LODY_TONBO_HOLD_SOCKET:-/run/tonbo-hold.sock}"
+
+mkdir -p "${LODY_DATA_DIR}"
+chmod 0700 "${LODY_DATA_DIR}"
+
+# Sync machine-id and credentials.json in Node so token bytes never appear on
+# process command lines or in logs.
+MACHINE_ID="$(node --input-type=module -e '
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const dataDir = process.env.LODY_DATA_DIR;
+const secretTokenFile = process.env.LODY_SECRET_TOKEN_FILE;
+const machineIdPath = path.join(dataDir, "machine-id");
+const credentialsPath = path.join(dataDir, "credentials.json");
+const MACHINE_ID_PATTERN = /^[A-Za-z0-9._:-]+$/;
+
+function parseMachineId(raw) {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed || trimmed.length > 128 || !MACHINE_ID_PATTERN.test(trimmed)) {
+    throw new Error(`Invalid LODY_MACHINE_ID "${raw}".`);
+  }
+  return trimmed;
+}
+
+function readOptional(filePath) {
+  try {
+    return fs.readFileSync(filePath, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function writeAtomicPrivate(filePath, contents) {
+  const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(8).toString("hex")}.tmp`;
+  const fd = fs.openSync(tmpPath, "wx", 0o600);
+  try {
+    try {
+      fs.writeFileSync(fd, contents, "utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmpPath, filePath);
+  } finally {
+    fs.rmSync(tmpPath, { force: true });
+  }
+}
+
+function parseJsonObject(raw) {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function deriveSiteUrl(authUrl) {
+  if (!authUrl) return null;
+  const trimmed = authUrl.trim().replace(/\/+$/, "");
+  if (!trimmed) return null;
+  try {
+    const url = new URL(trimmed);
+    if (url.hostname.endsWith(".convex.cloud")) {
+      url.hostname = `${url.hostname.slice(0, -".convex.cloud".length)}.convex.site`;
+    }
+    return url.toString().replace(/\/+$/, "");
+  } catch {
+    return null;
+  }
+}
+
+async function resolveUserFromAuth(token) {
+  const siteUrl =
+    process.env.LODY_AUTH_SITE_URL?.trim().replace(/\/+$/, "") ||
+    deriveSiteUrl(process.env.LODY_AUTH_URL);
+  if (!siteUrl) return null;
+  try {
+    const response = await fetch(`${siteUrl}/api/query`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: "deviceAuth:validateCliToken", args: { token } }),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!response.ok) return null;
+    const data = await response.json();
+    if (!data?.valid || !data?.user?.id) return null;
+    return {
+      id: String(data.user.id),
+      email: typeof data.user.email === "string" ? data.user.email : "",
+      name: typeof data.user.name === "string" || data.user.name === null ? data.user.name : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+const existingCreds = parseJsonObject(readOptional(credentialsPath));
+const envMachineIdRaw = process.env.LODY_MACHINE_ID?.trim();
+const envMachineId = envMachineIdRaw ? parseMachineId(envMachineIdRaw) : null;
+const persistedMachineIdRaw = readOptional(machineIdPath)?.trim();
+const existingCredMachineId =
+  typeof existingCreds?.machine?.machineId === "string" && existingCreds.machine.machineId.trim()
+    ? existingCreds.machine.machineId.trim()
+    : null;
+
+const machineId = envMachineId || persistedMachineIdRaw || existingCredMachineId || crypto.randomUUID();
+if (persistedMachineIdRaw !== machineId) {
+  writeAtomicPrivate(machineIdPath, machineId);
+}
+
+const rawSecret = readOptional(secretTokenFile)?.trim();
+if (rawSecret) {
+  let token = rawSecret;
+  let secretJson = null;
+  if (rawSecret.startsWith("{")) {
+    secretJson = parseJsonObject(rawSecret);
+    if (typeof secretJson?.token === "string" && secretJson.token.trim()) {
+      token = secretJson.token.trim();
+    }
+  }
+
+  if (token) {
+    const envUserId = process.env.LODY_USER_ID?.trim();
+    const envUserEmail = process.env.LODY_USER_EMAIL;
+    const envUserName = process.env.LODY_USER_NAME;
+    const existingUser =
+      existingCreds?.user && typeof existingCreds.user === "object" ? existingCreds.user : null;
+
+    let user = null;
+    if (envUserId) {
+      user = {
+        ...(existingUser ?? {}),
+        id: envUserId,
+        email: typeof envUserEmail === "string" ? envUserEmail : (typeof existingUser?.email === "string" ? existingUser.email : ""),
+        name: envUserName !== undefined ? envUserName : (existingUser?.name ?? null),
+      };
+    } else if (typeof secretJson?.user?.id === "string" && secretJson.user.id.trim()) {
+      user = {
+        ...(existingUser ?? {}),
+        ...secretJson.user,
+        id: secretJson.user.id.trim(),
+        email: typeof secretJson.user.email === "string" ? secretJson.user.email : "",
+      };
+    } else if (typeof existingUser?.id === "string" && existingUser.id.trim() && existingUser.id !== "cloud") {
+      user = {
+        ...existingUser,
+        email: typeof existingUser.email === "string" ? existingUser.email : "",
+      };
+    } else {
+      const validatedUser = await resolveUserFromAuth(token);
+      user = validatedUser ?? {
+        id: "cloud",
+        email: typeof envUserEmail === "string" ? envUserEmail : "",
+        name: envUserName ?? null,
+      };
+    }
+
+    const machineName =
+      process.env.LODY_MACHINE_NAME?.trim() ||
+      (typeof secretJson?.machine?.machineName === "string" && secretJson.machine.machineName.trim()) ||
+      (typeof existingCreds?.machine?.machineName === "string" && existingCreds.machine.machineName.trim()) ||
+      os.hostname();
+
+    const nextCreds = {
+      ...(existingCreds ?? {}),
+      version: 3,
+      token,
+      user,
+      machine: {
+        ...(existingCreds?.machine && typeof existingCreds.machine === "object" ? existingCreds.machine : {}),
+        machineName,
+        machineId,
+      },
+      createdAt:
+        typeof existingCreds?.createdAt === "string" && existingCreds.createdAt
+          ? existingCreds.createdAt
+          : new Date().toISOString(),
+    };
+
+    const changed =
+      !existingCreds ||
+      existingCreds.version !== 3 ||
+      existingCreds.token !== nextCreds.token ||
+      existingCreds.user?.id !== nextCreds.user.id ||
+      existingCreds.user?.email !== nextCreds.user.email ||
+      existingCreds.user?.name !== nextCreds.user.name ||
+      existingCreds.machine?.machineId !== nextCreds.machine.machineId ||
+      existingCreds.machine?.machineName !== nextCreds.machine.machineName;
+
+    if (changed) {
+      writeAtomicPrivate(credentialsPath, JSON.stringify(nextCreds, null, 2));
+    }
+  }
+}
+
+process.stdout.write(machineId);
+')"
+
+if [ "${SYNC_ONLY}" -eq 1 ]; then
+  exit 0
+fi
+
+if [ -S "${HOLD_SOCKET}" ]; then
+  curl --unix-socket "${HOLD_SOCKET}" -sf -m 5 -X PUT \
+    -H "Host: tonbo" \
+    -H "Content-Type: application/json" \
+    -d '{"seconds":300}' \
+    "http://tonbo/holds/lody-wake-warmup" >/dev/null 2>&1 || true
+fi
+
+if lody daemon status >/dev/null 2>&1; then
+  jq -cn --arg machineId "${MACHINE_ID}" '{ok: true, daemon: "running", machineId: $machineId}'
+  exit 0
+fi
+
+daemon_args=(daemon start --skip-auth-check)
+if [ -n "${LODY_MACHINE_NAME:-}" ]; then
+  daemon_args+=(--machine-name "${LODY_MACHINE_NAME}")
+fi
+
+lody "${daemon_args[@]}" >&2 || true
+
+for _ in $(seq 1 30); do
+  if lody daemon status >/dev/null 2>&1; then
+    jq -cn --arg machineId "${MACHINE_ID}" '{ok: true, daemon: "started", machineId: $machineId}'
+    exit 0
+  fi
+  sleep 0.5
+done
+
+jq -cn --arg machineId "${MACHINE_ID}" '{ok: false, daemon: "stopped", machineId: $machineId, error: "lody daemon failed to become ready"}'
+exit 1
