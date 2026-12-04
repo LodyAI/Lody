@@ -10,6 +10,7 @@ import { Logger } from '@/utils/logger';
 import * as acp from '@agentclientprotocol/sdk/unstable';
 import { Effect, type Layer } from 'effect';
 import {
+  LODY_EXTENSION_METHODS,
   LODY_TOOL_NAMES,
   type LodyExtensionCapabilities,
   type LodyElicitationMeta,
@@ -124,6 +125,19 @@ import {
   shouldDropV1DevinSubagentInternalUpdate,
   usesLegacyV1ProtocolSetMode,
 } from './drivers/v1/quirks/v1-provider-quirks';
+import {
+  MCODE_CLIENT_EXTENSIONS_META,
+  MCODE_GOAL_CLEAR_METHOD,
+  MCODE_GOAL_PATCH_METHOD,
+  MCODE_STEER_METHOD,
+  isBuiltinMcode,
+  readMcodeExtensionMethods,
+  steerPromptToText,
+  translateMcodeGoalUpdate,
+  withMcodeGoalCapability,
+  isMcodeSteerRefusal,
+  installMcodeGoalRequestTranslation,
+} from './mcode-extensions';
 import {
   upliftV1ContentBlock,
   upliftV1NegotiatedCapabilities,
@@ -1660,6 +1674,13 @@ export class AgentClient {
   }
 
   async extNotification?(method: string, params: Record<string, unknown>): Promise<void> {
+    const mcodeGoal = isBuiltinMcode(this.options.agentConfig)
+      ? translateMcodeGoalUpdate(method, params)
+      : undefined;
+    if (mcodeGoal) {
+      await this.sessionUpdate(mcodeGoal as unknown as acp.SessionNotification);
+      return;
+    }
     try {
       await this.handleExtensionMessage(method, params);
     } catch (error) {
@@ -2019,6 +2040,7 @@ export class AgentClient {
       this.options.agentConfig
     );
     const devinClientCapabilitiesMeta = getV1DevinClientCapabilitiesMeta(this.options.agentConfig);
+    const mcodeEnabled = isBuiltinMcode(this.options.agentConfig);
     this.worktreeProject = undefined;
     this.additionalDirectories = [];
     this.logger.debug(
@@ -2082,6 +2104,7 @@ export class AgentClient {
         },
         _meta: {
           ...devinClientCapabilitiesMeta,
+          ...(mcodeEnabled ? MCODE_CLIENT_EXTENSIONS_META : {}),
           lody: {
             elicitation: { version: 1, answerNotes: true },
             subagentEvents: { version: 1 },
@@ -2255,8 +2278,32 @@ export class AgentClient {
         | Record<string, unknown>
         | null
         | undefined;
-      const lodyCapabilities = parseLodyExtensionCapabilities(extensionMeta);
-      const acknowledgedSteer = parseAcknowledgedSteerCapability(extensionMeta);
+      const mcodeMethods = mcodeEnabled
+        ? readMcodeExtensionMethods({
+            ...((initResponse as { _meta?: Record<string, unknown> | null })._meta ?? {}),
+            ...(extensionMeta ?? {}),
+          })
+        : [];
+      const lodyCapabilities = withMcodeGoalCapability(
+        parseLodyExtensionCapabilities(extensionMeta),
+        mcodeMethods
+      );
+      if (
+        mcodeMethods.includes(MCODE_GOAL_PATCH_METHOD) ||
+        mcodeMethods.includes(MCODE_GOAL_CLEAR_METHOD)
+      ) {
+        installMcodeGoalRequestTranslation(v1Conn);
+      }
+      const mcodeSteer = mcodeMethods.includes(MCODE_STEER_METHOD);
+      const acknowledgedSteer: AcknowledgedSteerCapability | null = mcodeSteer
+        ? {
+            transport: 'request',
+            requestMethod: MCODE_STEER_METHOD,
+            appliedNotificationMethod: LODY_EXTENSION_METHODS.sessionSteerApplied.replace(/^_/, ''),
+            upstreamTurn: 'same',
+            configPolicy: 'active',
+          }
+        : parseAcknowledgedSteerCapability(extensionMeta);
       const capabilities = upliftV1NegotiatedCapabilities({
         initResponse,
         lodyCapabilities,
@@ -2835,14 +2882,41 @@ export class AgentClient {
       if (signal?.aborted) {
         throw new Error('Agent steer aborted');
       }
-      request = this.transport.connection.request<
-        unknown,
-        {
-          sessionId: string;
-          prompt: acp.ContentBlock[];
-          steerId: string;
+      if (method === MCODE_STEER_METHOD) {
+        const text = steerPromptToText(prompt);
+        if (text === undefined) {
+          throw new AgentSteerNotDeliveredError(
+            `MiniMax Code steering only accepts text; steer ${steerId} was not sent`
+          );
         }
-      >(method, { sessionId, prompt, steerId });
+        request = this.transport.connection
+          .request<unknown, { sessionId: string; text: string; clientRequestId: string }>(method, {
+            sessionId,
+            text,
+            clientRequestId: steerId,
+          })
+          .then(async (response) => {
+            const mode =
+              response && typeof response === 'object'
+                ? (response as { mode?: unknown }).mode
+                : undefined;
+            if (mode !== 'steered') return { outcome: 'failed' };
+            await this.handleSteerApplied(LODY_EXTENSION_METHODS.sessionSteerApplied, {
+              sessionId,
+              steerId,
+            });
+            return { outcome: 'injected' };
+          });
+      } else {
+        request = this.transport.connection.request<
+          unknown,
+          {
+            sessionId: string;
+            prompt: acp.ContentBlock[];
+            steerId: string;
+          }
+        >(method, { sessionId, prompt, steerId });
+      }
       this.trackPendingExecution(request);
     } catch (error) {
       // Nothing was written to the agent, so the prompt is provably still ours.
@@ -2859,7 +2933,8 @@ export class AgentClient {
       // connection, a dead agent process, or an internal error may have left
       // the prompt inside the live turn, so those stay ambiguous — re-sending
       // one of those would deliver the user's message twice.
-      throw isAcpInvalidRequestError(error)
+      throw isAcpInvalidRequestError(error) ||
+        (method === MCODE_STEER_METHOD && isMcodeSteerRefusal(error))
         ? new AgentSteerNotDeliveredError(
             `Agent refused the acknowledged steer request ${method}: ${formatErrorMessage(error)}`,
             error
