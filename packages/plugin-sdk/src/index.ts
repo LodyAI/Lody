@@ -395,8 +395,6 @@ export interface InstalledPluginSummary {
   readonly enabled: boolean;
   readonly state: 'disabled' | 'starting' | 'running' | 'stopping' | 'faulted';
   readonly clientDigest?: string;
-  /** True when linked via `lody plugin link --dev`, eligible for scoped Trusted Dev Session HMR. */
-  readonly devMode?: boolean;
   readonly machine?: MachineRef;
 }
 

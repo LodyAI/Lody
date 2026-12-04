@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { Switch } from '@lody/ui/switch';
 import {
   developerModeEnabledAtom,
+  internalExtensionsBetaEnabledAtom,
   e2eeWorkspaceCreationEnabledAtom,
   inboxBetaEnabledAtom,
   lodyAgentBetaEnabledAtom,
@@ -27,6 +28,7 @@ import { CompactRow, CompactSection } from './compact-layout';
  */
 export function BetaFeaturesSection() {
   const { t } = useTranslation();
+  const [internalExtensions, setInternalExtensions] = useAtom(internalExtensionsBetaEnabledAtom);
   const developerModeEnabled = useAtomValue(developerModeEnabledAtom);
   const [lodyAgentEnabled, setLodyAgentEnabled] = useAtom(lodyAgentBetaEnabledAtom);
   const [inboxBetaEnabled, setInboxBetaEnabled] = useAtom(inboxBetaEnabledAtom);
@@ -41,6 +43,13 @@ export function BetaFeaturesSection() {
 
   return (
     <CompactSection title={t('settings.beta.title', 'Beta features')}>
+      <CompactRow label={t('settings.beta.internalExtensions', 'Internal extensions')}>
+        <Switch
+          checked={internalExtensions}
+          onCheckedChange={setInternalExtensions}
+          aria-label={t('settings.beta.internalExtensions', 'Internal extensions')}
+        />
+      </CompactRow>
       <CompactRow label={t('settings.beta.lodyAgent', 'Lody Agent')}>
         <Switch
           checked={lodyAgentEnabled}

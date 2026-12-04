@@ -125,11 +125,6 @@ runPublishedInternalCommandSmoke();
 runWorkspaceWatchWorkerSmoke();
 runDiffWorkerSmoke();
 runTurnDiffStoreWorkerSmoke();
-execFileSync(process.execPath, [path.join(__dirname, 'probe-plugin-workers.mjs'), distDir], {
-  timeout: 30_000,
-  stdio: 'inherit',
-});
-
 console.log('Published CLI bundle import check passed.');
 
 function listJsFiles(rootDir) {

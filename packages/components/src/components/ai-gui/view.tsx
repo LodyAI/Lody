@@ -1,5 +1,4 @@
 import { cn } from '@/lib/utils';
-import { PluginProposalNotice } from './plugin-proposal-notice';
 import { SessionFileImagePreview } from '../sessions/session-file-image-preview';
 import { collectFileDownload } from '@/lib/file-download';
 import { saveBytesAsFile } from '@/lib/download-file';
@@ -390,9 +389,9 @@ function useTranscriptTarget(sessionId: SessionId) {
   const meta = useAtomValue(sessionMetaAtomFamily(getSessionRoomId(sessionId)));
   return workspaceId && meta ? eventRefs(workspaceId, meta) : undefined;
 }
-function PluginTurnActions({sessionId,turnId}:{sessionId:SessionId;turnId:string}) {
-  const target=useTranscriptTarget(sessionId);
-  return target ? <PluginSessionActions session={target.session} turnId={turnId}/> : null;
+function PluginTurnActions({ sessionId, turnId }: { sessionId: SessionId; turnId: string }) {
+  const target = useTranscriptTarget(sessionId);
+  return target ? <PluginSessionActions session={target.session} turnId={turnId} /> : null;
 }
 function PluginMarkdown({
   sessionId,
@@ -4479,14 +4478,7 @@ const SystemMessageRowView = ({
   return (
     <div {...stylex.props(viewStyles.columnGap2)}>
       {systemItems.map(({ item, itemIndex }) =>
-        item.type === 'system_notice' && item.name === 'plugin_proposal' && item.meta ? (
-          <PluginProposalNotice
-            key={`plugin-${itemIndex}`}
-            meta={item.meta}
-            sessionId={sessionId}
-            entryId={message.id}
-          />
-        ) : item.type === 'system_notice' && item.name === 'agent_role_proposal' && item.meta ? (
+        item.type === 'system_notice' && item.name === 'agent_role_proposal' && item.meta ? (
           <AgentRoleProposalNotice
             key={`role-proposal-${itemIndex}`}
             meta={item.meta as AgentRoleProposalMeta}

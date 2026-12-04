@@ -1,7 +1,6 @@
 import type { WebContents } from 'electron'
 import { LocalFileResources } from './local-file-resource'
 import { LocalHtmlPreviewSites } from './local-html-preview'
-import { releasePluginModules } from './plugin-module-store'
 
 export const localFileResources = new LocalFileResources()
 export const localHtmlPreviewSites = new LocalHtmlPreviewSites()
@@ -33,7 +32,6 @@ export function getResourceOwner(owner: WebContents): number {
 }
 
 function releaseResources(generation: number) {
-  releasePluginModules(generation)
   localFileResources.releaseOwner(generation)
   localHtmlPreviewSites.releaseOwner(generation)
 }

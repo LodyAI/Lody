@@ -48,15 +48,13 @@ the same Session, and configures native quota recovery, merge archive and idle
 compaction. See the [module guide](src/automations/README.md) for the API, execution
 authority and examples. Existing recurring Schedules retain their execution owner.
 
-## Installing plugins on this machine
+## Internal extensions
 
-`lody plugin link ./my-plugin --dev` installs into the implicit local workspace. To install into a running encrypted workspace instead, use `lody plugin link ./my-plugin --dev --encrypted-workspace <id>` from an interactive owner terminal. Pass the same selector to `reload`, `disable`, or `logs`. An unavailable encrypted workspace is an error, not a fallback to the local installation.
+Extension definitions are statically registered and bundled with the CLI. External source directories, archives and npm releases cannot install executable extensions. Built-in workflows start disabled and use the same business authorization as other callers.
 
-The encrypted runtime restores only its own account, workspace, genesis and signing device’s installations. A catalog request cannot start a host. Confirmed device revocation or membership removal fences the host and erases its plugin custody; the source checkout and other identities’ installations are untouched.
+Use `lody plugin logs <id>`, `reload <id>` or `disable <id>` for the implicit local workspace. Pass `--encrypted-workspace <id>` to select a running encrypted workspace identity; an unavailable identity is an error, never a fallback to the local workspace. Reload does not grant background execution authority.
 
-Plaintext installations retain their existing per-field OS keychain entries. Encrypted installations never import or delete those entries: configure their secrets separately. Encrypted private settings are ciphertext in the verified identity directory, with one OS keychain wrapping key for that directory. Revocation deletes that key before removing the directory; a locked keychain leaves cleanup pending for retry.
-
-For Role and Skill IDs, MCP transports and child process configuration, see [Workflow contributions](src/plugins/workflow/README.md) ([中文](src/plugins/workflow/README.zh.md)).
+For contribution ownership, MCP/ACP isolation and workflow authorization, see [Workflow contributions](src/plugins/workflow/README.md) ([中文](src/plugins/workflow/README.zh.md)).
 
 ## Encrypted remote execution authorization
 

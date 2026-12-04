@@ -1,12 +1,12 @@
+import { builtinClientCatalog } from './builtins/catalog';
 import { usePlatform } from '@lody/platform/react';
 import { useStore } from 'jotai';
 import { userAtom } from '../atoms';
 import { getMachineMetaMapAtom } from '../atoms/machines';
 import { writeProjectConfig } from './project-config-write';
 import { type MachineId } from '@lody/shared';
-import { subscribePluginOwnerSync, uploadWorkspaceCatalog } from '../lib/workspace-catalog-write';
+import { uploadWorkspaceCatalog } from '../lib/workspace-catalog-write';
 import { getWorkspaceFlockDocId, getMachineFlockRateLimits } from '@lody/shared';
-import { useWorkspaceCatalog } from '../hooks/use-workspace-catalog';
 import { workspaceSnapshotSource } from './workspace-snapshot-source';
 import { PendingInteractionObserver } from './pending-interaction';
 import { useState, useCallback, useSyncExternalStore } from 'react';
@@ -127,7 +127,7 @@ export function PluginCatalogSubscriber() {
                 i.sourceKey === entry.sourceKey &&
                 i.pluginId === entry.pluginId &&
                 i.digest === entry.digest &&
-                (i.sourceKey !== 'workspace' || !!owner.trustState(i))
+                !!i.definition
             ) ||
           store.get(activeWorkspaceRuntimeAtom) !== runtime ||
           (encrypted
@@ -172,21 +172,6 @@ export function PluginCatalogSubscriber() {
       owner.projectWriter = undefined;
     };
   }, [owner, runtime, account, sharing, store]);
-  const workspaceCatalog = useWorkspaceCatalog();
-  useEffect(() => {
-    if (!owner || !runtime || runtime.workspaceId !== owner.workspaceId) return;
-    return subscribePluginOwnerSync(
-      runtime,
-      owner.ownerSync,
-      () => store.get(activeWorkspaceRuntimeAtom) === runtime
-    );
-  }, [runtime, owner, store]);
-  useEffect(() => {
-    if (owner && runtime?.workspaceId === owner.workspaceId)
-      void owner
-        .setWorkspacePlugins(workspaceCatalog.plugins)
-        .catch((e) => console.error('Workspace plugin disclosure failed', e));
-  }, [owner, runtime, workspaceCatalog.plugins]);
   const { roles, synced } = useWorkspaceAgentRoles();
   const { projects } = useVisibleLocalProjects();
   const { members } = useWorkspaceMembers();
@@ -244,7 +229,6 @@ export function PluginCatalogSubscriber() {
           enabled: i.enabled,
           state,
           clientDigest: i.digest,
-          devMode: i.dev.devMode,
           machine: { workspaceId: owner.workspaceId, machineId: i.dev.machineId } as MachineRef,
         };
       }),
@@ -381,7 +365,6 @@ export function PluginCatalogSubscriber() {
     local,
     revision,
     pending,
-    workspaceCatalog,
     schedule.rows,
     schedule.runtimes,
     flock,
@@ -404,60 +387,46 @@ export function PluginCatalogSubscriber() {
   useEffect(() => {
     if (!owner || !runtime || runtime.workspaceId !== owner.workspaceId) return;
     owner.setOnlineMachines(targets.map((t) => t.machineId));
+    const entries = builtinClientCatalog(
+      runtime.workspaceId,
+      targets[0]?.machineId ?? 'workspace',
+      (entry) => createWorkspacePluginRegistry(entry, reads, owner)
+    );
     let active = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const snapshots = new Map<string, Awaited<ReturnType<typeof readPluginCatalog>>>();
-    for (const i of owner.installations()) {
-      if (
-        i.sourceKey !== 'workspace' &&
-        targets.some((t) => t.machineId === i.dev.machineId && t.owner === i.dev.owner)
-      ) {
-        const group = snapshots.get(i.dev.machineId) ?? [];
-        group.push(i);
-        snapshots.set(i.dev.machineId, group);
+    const publish = async () => {
+      if (!active) return;
+      try {
+        await owner!.update([...entries, ...snapshots.values()].flat());
+        if (active) owner!.finishCatalogPoll();
+      } catch (error) {
+        console.error('Built-in extension registration failed', error);
       }
-    }
+    };
+    void publish();
     async function refresh() {
       await Promise.all(
         targets.map(async (target) => {
           try {
-            const entries = await readPluginCatalog(
+            const catalog = await readPluginCatalog(
               runtime!.workspaceId,
               target,
               runtime!.requestPlugin,
-              (entry) => createWorkspacePluginRegistry(entry, reads, owner!),
-              (await runtime!.repo.openFlockDoc(getWorkspaceFlockDocId(runtime!.workspaceId))).flock
+              (entry) => createWorkspacePluginRegistry(entry, reads, owner!)
             );
-            if (!active) return;
-            snapshots.set(target.machineId, entries);
-            void owner!
-              .rememberCatalog(target.machineId, entries)
-              .catch((e) => console.error('Plugin source cache unavailable', e));
-          } catch {
-            // A failed poll cannot prove the installation disappeared; keep serving its last catalog.
-            if (!active) return;
+            if (active) {
+              snapshots.set(target.machineId, catalog);
+              await publish();
+            }
+          } catch (error) {
+            if (active) console.error('Built-in machine catalog unavailable', error);
           }
-          await owner!
-            .update([...snapshots.values()].flat())
-            .catch((e) => console.error('Plugin reconciliation failed', e));
         })
       );
-      if (active) {
-        owner!.finishCatalogPoll();
-        timer = setTimeout(() => void refresh(), 2000);
-      }
+      if (active) timer = setTimeout(() => void refresh(), 2000);
     }
-    void owner
-      .update([...snapshots.values()].flat())
-      .catch((e) => console.error('Plugin cleanup failed', e));
-    void owner
-      .restore((entry) => createWorkspacePluginRegistry(entry, reads, owner))
-      .catch((e) => {
-        if (active) console.error('Workspace plugin restore failed', e);
-      })
-      .finally(() => {
-        if (active) void refresh();
-      });
+    void refresh();
     return () => {
       active = false;
       clearTimeout(timer);

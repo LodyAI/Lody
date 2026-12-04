@@ -216,7 +216,7 @@ describe('createWorkspaceMachineRpcFacade', () => {
                     machine: 'machine.js',
                   },
                   enabled: true,
-                  source: { kind: 'local', origin: 'dir' },
+                  source: { kind: 'builtin' },
                   workflowInstallation,
                 },
               ],

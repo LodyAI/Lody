@@ -3,13 +3,12 @@ import {
   endShellGeneration,
   finishShellGeneration,
 } from './shell-generation';
-import type { ClientPluginRegistry, ClientPluginCleanup } from '@lody/plugin-sdk/client';
-import {
-  verifiedPackedBytes,
-  VerifiedBundleCache,
-  type ReadBundlePage,
-  type VerifiedBundle,
-} from './bundle-cache';
+import type {
+  ClientPluginDefinition,
+  ClientPluginRegistry,
+  ClientPluginCleanup,
+} from '@lody/plugin-sdk/client';
+export type StaticAssetFiles = (path: string) => Uint8Array;
 import { PluginQueryRegistry } from './query-registry';
 import { pluginSafeMode } from './safe-mode';
 
@@ -19,19 +18,17 @@ export interface InstallationKey {
   pluginId: string;
 }
 export interface ClientInstallation extends InstallationKey {
+  definition?: ClientPluginDefinition;
+  assets?: StaticAssetFiles;
   digest: string;
   /** Machine-side nonce bumped by `ctx.invalidate`; a change refreshes this plugin's queries. */
   invalidations?: number | string;
   machineId?: string;
-  localModule?: boolean;
-  workspaceManifest?: import('@lody/shared/plugins/manifest-schema').PluginManifest;
   primary?: boolean;
   admissionKey?: string;
   configurationKey?: string;
-  client?: string;
-  page: ReadBundlePage;
   registry: (
-    files: VerifiedBundle,
+    files: StaticAssetFiles,
     signal: AbortSignal,
     queries: PluginQueryRegistry,
     primary?: boolean
@@ -46,11 +43,12 @@ interface Slot {
   queries?: PluginQueryRegistry;
   ready: Promise<void>;
   cleanup?: ClientPluginCleanup;
+  release?: Promise<void>;
 }
-/** Reconcile only admitted catalog entries. Disabling fences even a pending bundle import. */
+/** Reconcile compiled definitions within the admitted workspace lifetime. */
 export class ClientPluginHost {
   private readonly slots = new Map<string, Slot>();
-  constructor(private readonly bundles = new VerifiedBundleCache()) {}
+
   reconcile(key: InstallationKey, install: ClientInstallation | null): Promise<void> {
     if (pluginSafeMode()) install = null;
     const id = JSON.stringify([key.workspaceId, key.sourceKey, key.pluginId]);
@@ -98,46 +96,37 @@ export class ClientPluginHost {
     previous?.controller.abort();
     this.slots.set(id, slot);
     slot.ready = (async () => {
-      // Abort already fences the previous module: a late-resolving import rejects before it can
-      // register. Awaiting its `ready` would let a stuck evaluation block every replacement.
-      if (previous?.cleanup) await previous.cleanup();
+      if (previous?.cleanup) {
+        slot.cleanup = () => {
+          if (!previous.release) {
+            previous.release = Promise.resolve()
+              .then(() => previous.cleanup?.())
+              .then(() => {
+                previous.cleanup = undefined;
+              })
+              .finally(() => {
+                previous.release = undefined;
+              });
+          }
+          return previous.release;
+        };
+        await slot.cleanup();
+        slot.cleanup = undefined;
+      }
       const signal = slot.controller.signal;
       if (!install || signal.aborted) return;
-      const files = await this.bundles.load(install.pluginId, install.digest, install.page, signal);
+      const files =
+        install.assets ??
+        (() => {
+          throw new Error('Unknown built-in asset');
+        });
       signal.throwIfAborted();
       if (pluginSafeMode()) {
         endShellGeneration(signal);
         slot.controller.abort();
         return;
       }
-      const definition = install.client
-        ? await (
-            await import('./module-loader')
-          ).evaluateClientModule(
-            new TextDecoder('utf-8', { fatal: true }).decode(files(install.client)),
-            signal,
-            install.machineId
-              ? {
-                  machineId: install.machineId,
-                  workspaceId: install.workspaceId,
-                  pluginId: install.pluginId,
-                  digest: install.digest,
-                  workspace:
-                    install.sourceKey === 'workspace'
-                      ? {
-                          manifest: install.workspaceManifest!,
-                          local: !!install.localModule,
-                          bytes: () => verifiedPackedBytes(files),
-                        }
-                      : undefined,
-                  packed:
-                    install.sourceKey === 'local' || install.localModule
-                      ? undefined
-                      : () => verifiedPackedBytes(files),
-                }
-              : undefined
-          )
-        : undefined;
+      const definition = install.definition;
       signal.throwIfAborted();
       if (pluginSafeMode()) {
         endShellGeneration(signal);
@@ -156,9 +145,25 @@ export class ClientPluginHost {
         throw error;
       })
       .finally(() => {
-        if ((!install || slot.controller.signal.aborted) && this.slots.get(id) === slot)
+        if (
+          !slot.cleanup &&
+          (!install || slot.controller.signal.aborted) &&
+          this.slots.get(id) === slot
+        )
           this.slots.delete(id);
       });
     return slot.ready;
+  }
+  async close() {
+    const results = await Promise.allSettled(
+      [...this.slots.keys()].map((id) => {
+        const [workspaceId, sourceKey, pluginId] = JSON.parse(id);
+        return this.reconcile({ workspaceId, sourceKey, pluginId }, null);
+      })
+    );
+    const failures = results
+      .filter((result) => result.status === 'rejected')
+      .map((result) => result.reason);
+    if (failures.length) throw new AggregateError(failures, 'Extension cleanup failed');
   }
 }

@@ -1,3 +1,4 @@
+import { registerTestExtension } from './internal-extension-fixture';
 import { mkdirSync, writeFileSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -592,42 +593,10 @@ describe('Lody workspace cloud-port composition', () => {
       rmSync(directory, { recursive: true, force: true });
     }
   });
-  it('opens plugin custody before serving RPC and installs only into the selected encrypted identity', async () => {
+  it('opens internal extension custody before RPC and isolates enablement by encrypted identity', async () => {
+    registerTestExtension();
     const directory = mkdtempSync(join(tmpdir(), 'lody-plugin-custody-'));
-    const { nodeProcessLive, processLayer } = await import('@lody/shared/node/process');
-    const platform = vi
-      .spyOn(await import('../src/platform/process-options'), 'platformLayer')
-      .mockReturnValue(
-        processLayer({
-          nodeProcess: {
-            ...nodeProcessLive,
-            spawnIpcChild: (spec) =>
-              nodeProcessLive.spawnIpcChild({
-                ...spec,
-                args: [
-                  ...spec.args.slice(0, -1),
-                  '--import',
-                  import.meta.resolve('tsx'),
-                  new URL('../src/plugins/plugin-compiler-worker.ts', import.meta.url).pathname,
-                ],
-              }),
-          },
-        })
-      );
     const controller = new AbortController();
-    const source = join(directory, 'source');
-    mkdirSync(source);
-    writeFileSync(
-      join(source, 'lody.plugin.json'),
-      JSON.stringify({
-        id: 'identity-demo',
-        version: '1.0.0',
-        title: 'Test',
-        sdk: '^1.0.0',
-        client: 'client.ts',
-      })
-    );
-    writeFileSync(join(source, 'client.ts'), 'export default 1');
     const docs = vi.spyOn(LoroDocumentManager, 'create').mockResolvedValue({
       sessions: new Map(),
       ensureMachineFlockDocJoined: () => {},
@@ -684,13 +653,21 @@ describe('Lody workspace cloud-port composition', () => {
           await expect(catalog()).rejects.toThrow('unavailable');
           await owner.start();
           if (index === 0)
-            await owner.dispatchEncryptedPluginControl({
-              action: 'link',
-              path: source,
-              dev: false,
-            });
+            await rpc(
+              {
+                workspaceId: 'workspace',
+                machineId: 'm',
+                method: 'plugin/control',
+                params: {
+                  pluginId: 'test-extension',
+                  action: 'enable',
+                  changes: { featureEnabled: false },
+                },
+              },
+              { machineOwner: true, userId: id }
+            );
           expect(await catalog()).toMatchObject({
-            installations: index === 1 ? [] : [{ manifest: { id: 'identity-demo' } }],
+            installations: [{ manifest: { id: 'test-extension' }, enabled: index !== 1 }],
           });
           if (index === 2) {
             controller.abort();
@@ -704,7 +681,6 @@ describe('Lody workspace cloud-port composition', () => {
         }
       }
     } finally {
-      platform.mockRestore();
       native.mockRestore();
       docs.mockRestore();
       rmSync(directory, { recursive: true, force: true });

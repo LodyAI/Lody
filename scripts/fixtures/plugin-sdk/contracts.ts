@@ -443,13 +443,13 @@ export async function verifyExtensibilityAndRawSnapshots(
 
   const pluginsRead = useLodyQuery(workspace, lodyQueries.plugins);
   if (pluginsRead.status === 'ready') {
-    const isDevLinked: boolean | undefined = pluginsRead.data.items[0]?.devMode;
-    void isDevLinked;
+    const enabled: boolean | undefined = pluginsRead.data.items[0]?.enabled;
+    void enabled;
   }
 
   const incrementalSessions = useLodyQuery(workspace, lodyQueries.sessions, {
     sessionIds: ['sess_1'],
-    agentRoleId: 'plugin:sorbet-workflow:sorbet-architect',
+    agentRoleId: 'plugin:test-extension:test-role',
     updatedAfter: 1_700_000_000_000,
   });
   void incrementalSessions;

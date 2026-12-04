@@ -1,6 +1,6 @@
 import { getImageMimeTypeForPath } from '@lody/shared/image-file-types';
 import { getVideoMimeTypeForPath } from '../lib/video-file-preview';
-import type { VerifiedBundle } from './bundle-cache';
+import type { StaticAssetFiles } from './client-host';
 
 const audio = new Map(
   Object.entries({
@@ -16,7 +16,7 @@ const audio = new Map(
 /** Object URLs live only as long as this installation, even when another uses the same bytes. */
 export function createPluginAssets(
   declared: readonly string[],
-  files: VerifiedBundle,
+  files: StaticAssetFiles,
   signal: AbortSignal
 ) {
   const assets = new Set(declared);

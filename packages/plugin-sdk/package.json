@@ -1,6 +1,8 @@
 {
   "name": "@lody/plugin-sdk",
   "version": "1.0.0",
+  "private": true,
+  "description": "Internal Lody extension contracts, versioned with the application.",
   "type": "module",
   "exports": {
     ".": {

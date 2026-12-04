@@ -1,10 +1,3 @@
-import {
-  nativeReleaseEvidence,
-  observePluginCatalog,
-  openAuthenticatedPluginSource
-} from '../../services/plugin-catalog-evidence'
-import { publishPluginModule, releasePluginGraph } from '../../services/plugin-module-store'
-import { getResourceOwner } from '../../services/document-resource-owner'
 import { recoveryHistoryBatcher } from '../../services/e2ee-recovery-history.mjs'
 import { ProductWindowIpcService } from '../product-window-ipc-service'
 import {
@@ -17,13 +10,7 @@ import { randomUUID } from 'node:crypto'
 import { chmodSync, mkdirSync } from 'node:fs'
 import { open as openFile, readFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
-import {
-  workspaceModuleProof,
-  scopeHash,
-  type WorkspaceModuleOperation
-} from '../../services/workspace-plugin-proof'
-import type { PluginManifest } from '@lody/shared/plugins/manifest-schema'
-import { dirname, join } from 'node:path'
+import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { app, BrowserWindow, dialog } from 'electron'
 import {
@@ -2202,23 +2189,6 @@ export class E2eeIpc extends ProductWindowIpcService {
       )
     )
   }
-  @IpcMethod()
-  async signPluginOwnerSync(
-    workspaceId: string,
-    pin: import('@lody/shared/plugins/workspace-entry').WorkspacePluginEntry
-  ) {
-    const id = sender()
-    return observeClientLossOperation('seal', workspaceId, id, () =>
-      withDesktopE2eeAccount(
-        (owner) =>
-          owner.readers.get(workspaceId)?.has(id)
-            ? owner.host.signPluginOwnerSync(workspaceId, pin)
-            : refuseUnopened(owner, workspaceId),
-        workspaceId,
-        false
-      )
-    )
-  }
   /** Sign a schedule declaration this window is writing; the host derives the digest. */
   @IpcMethod()
   async signScheduleDeclaration(
@@ -2351,122 +2321,11 @@ export class E2eeIpc extends ProductWindowIpcService {
     frame: string
   ) {
     const id = sender()
-    const document = readerLifetimes.get(getIpcContext().event.sender)!
     return withDesktopE2eeAccount(
       (owner) =>
         owner.readers.get(workspaceId)?.has(id)
-          ? owner.host.acceptFeatureRpcResponse(workspaceId, input, frame).pipe(
-              Effect.tap((reply) =>
-                Effect.sync(() => {
-                  if (input.request.method === 'plugin/catalog' && reply?.ok)
-                    observePluginCatalog(
-                      owner.readers.get(workspaceId)!,
-                      document,
-                      input.request.machineId,
-                      reply.result
-                    )
-                })
-              )
-            )
+          ? owner.host.acceptFeatureRpcResponse(workspaceId, input, frame)
           : refuseUnopened(owner, workspaceId),
-      workspaceId,
-      false
-    )
-  }
-  @IpcMethod()
-  async workspacePluginModule(
-    workspaceId: string,
-    machine: string,
-    manifest: PluginManifest,
-    digest: string,
-    op: WorkspaceModuleOperation
-  ) {
-    const id = sender(),
-      contents = getIpcContext().event.sender,
-      doc = readerLifetimes.get(contents)!,
-      generation = getResourceOwner(contents)
-    if (
-      process.argv.includes('--safe-mode') ||
-      new URL(contents.getURL()).searchParams.getAll('safeMode').includes('1')
-    )
-      throw Error('Plugins disabled in safe mode')
-    return withDesktopE2eeAccount(
-      (owner) =>
-        Effect.gen(function* () {
-          const readers = owner.readers.get(workspaceId)
-          if (!readers?.has(id)) return yield* Effect.fail(new Error('Workspace reader closed'))
-          const status = yield* owner.host.status(workspaceId)
-          if (!status.hasCurrentKey || !status.signingPublicKey)
-            return yield* Effect.fail(new Error('Workspace key unavailable'))
-          const directory = join(
-            owner.directory,
-            'workspaces',
-            workspaceId,
-            'plugins',
-            scopeHash([status.genesisHash, status.signingPublicKey])
-          )
-          return yield* Effect.tryPromise(async () => {
-            const current = () => readerLifetimes.get(contents) === doc && readers.has(id)
-            const source = await workspaceModuleProof(
-              directory,
-              manifest,
-              digest,
-              op,
-              async () => nativeReleaseEvidence(readers, doc, machine, manifest.id),
-              current
-            )
-            if (source === null || op.action !== 'open') return null
-            const url = await publishPluginModule(generation, source, op.names)
-            if (!current()) {
-              releasePluginGraph(generation, url)
-              throw Error('Plugin reader closed')
-            }
-            return url
-          })
-        }),
-      workspaceId,
-      false
-    )
-  }
-  @IpcMethod()
-  async openRemotePluginModule(
-    workspaceId: string,
-    machineId: string,
-    pluginId: string,
-    digest: string,
-    bytes: Uint8Array,
-    names: Record<string, string[]>
-  ) {
-    const id = sender(),
-      contents = getIpcContext().event.sender,
-      document = readerLifetimes.get(contents)!,
-      generation = getResourceOwner(contents)
-    if (
-      process.argv.includes('--safe-mode') ||
-      new URL(contents.getURL()).searchParams.getAll('safeMode').includes('1')
-    )
-      throw Error('Plugins disabled in safe mode')
-    return withDesktopE2eeAccount(
-      (owner) => {
-        const readers = owner.readers.get(workspaceId)
-        if (!readers?.has(id)) return refuseUnopened(owner, workspaceId)
-        return Effect.tryPromise(async () => {
-          const source = openAuthenticatedPluginSource(
-            readers,
-            document,
-            machineId,
-            pluginId,
-            digest,
-            bytes
-          )
-          const url = await publishPluginModule(generation, source, names)
-          if (readerLifetimes.get(contents) !== document || !readers.has(id)) {
-            releasePluginGraph(generation, url)
-            throw Error('Plugin reader closed')
-          }
-          return url
-        })
-      },
       workspaceId,
       false
     )

@@ -547,7 +547,6 @@ export class LodyFleet {
             (m) => this.logger.warn(m),
             undefined,
             composeMachineHostDispatch(this.resolveStandalonePluginOperation),
-            undefined,
             async (frame) =>
               (await this.runtimes.get(workspace.id)?.lody.admitPluginEvent(frame)) ?? false,
             projectConfigStore(

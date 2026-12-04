@@ -1,7 +1,10 @@
 import type { LucideIcon } from 'lucide-react';
 import type { PlatformCapability } from '@lody/platform';
 import { useAtomValue } from 'jotai';
-import { lodyAgentFeatureEnabledAtom } from '../../atoms/settings';
+import {
+  lodyAgentFeatureEnabledAtom,
+  internalExtensionsFeatureEnabledAtom,
+} from '../../atoms/settings';
 import { useAppCapabilityCheck } from '../../lib/app-platform';
 import { getIpcServices } from '../../lib/electron-ipc-client';
 import { useWorkspaceFeature } from '../../hooks/use-workspace-feature';
@@ -304,12 +307,14 @@ export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = [
 ];
 
 export function useVisibleSettingsTabs(): SettingsTabConfig[] {
+  const internalExtensions = useAtomValue(internalExtensionsFeatureEnabledAtom);
   const hasCapability = useAppCapabilityCheck();
   const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
   const shortcutsAllowed = useWorkspaceFeature('shortcuts');
   const sharingAllowed = useWorkspaceFeature('sharing');
   return SETTINGS_TAB_CONFIGS.filter(
     (tab) =>
+      (tab.id !== 'plugins' || internalExtensions) &&
       (tab.capability === undefined || hasCapability(tab.capability)) &&
       (!tab.lodyAgent || lodyAgentEnabled) &&
       (!tab.workspaceBundleHost || Boolean(getIpcServices()?.workspaceBundle)) &&

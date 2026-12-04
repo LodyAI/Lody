@@ -393,3 +393,13 @@ export const lodyAgentBetaEnabledAtom = atomWithStorage<boolean>(
 export const lodyAgentFeatureEnabledAtom = atom(
   (get) => get(developerModeEnabledAtom) && get(lodyAgentBetaEnabledAtom)
 );
+
+export const internalExtensionsBetaEnabledAtom = atomWithStorage<boolean>(
+  'lody-internal-extensions-beta-enabled',
+  false,
+  undefined,
+  { getOnInit: true }
+);
+export const internalExtensionsFeatureEnabledAtom = atom(
+  (get) => get(developerModeEnabledAtom) && get(internalExtensionsBetaEnabledAtom)
+);

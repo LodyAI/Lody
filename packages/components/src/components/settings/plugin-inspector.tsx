@@ -1,31 +1,23 @@
-import { Link } from '@tanstack/react-router';
-import { currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
-import { WorkspacePluginImport } from './workspace-plugin-import';
-import { useAtomValue } from 'jotai';
-import { settingsPluginTargetAtom } from '@/atoms/settings';
+import { useTranslation } from 'react-i18next';
+import { useState, useRef, type FormEvent } from 'react';
+import { Button } from '@lody/ui/button';
+import { Dialog } from '@/ui/dialog';
 import { pluginCapabilities } from '@lody/shared/plugins/capabilities';
+import { pluginSafeMode } from '../../plugins/safe-mode';
+import type { ClientCatalogInstallation } from '../../plugins/client-host-provider';
 import { useVisibleLocalProjects } from '@/hooks/use-visible-local-projects';
 import type { WorkspaceId } from '@lody/shared';
-import type { ClientCatalogInstallation } from '../../plugins/client-host-provider';
-import { PluginInstallationSettings } from '../../plugins/shell-surfaces';
-import { clientDiagnostics } from '../../plugins/client-diagnostics';
-import { activatePluginTheme } from '../../plugins/appearance';
-import { Button } from '@lody/ui/button';
-import { useTranslation } from 'react-i18next';
-import { Dialog } from '@/ui/dialog';
-import { useWorkspaceClientPlugins } from '../../plugins/client-host-provider';
-import { pluginSafeMode } from '../../plugins/safe-mode';
-import { useSyncExternalStore, useState, useRef, type FormEvent } from 'react';
+import { WorkflowSharingSetting } from './workflow-sharing-setting';
 import type { PluginManifest } from '@lody/shared/plugins/manifest-schema';
-
+import { useSyncExternalStore } from 'react';
+import { useWorkspaceClientPlugins } from '../../plugins/client-host-provider';
+import { PluginInstallationSettings } from '../../plugins/shell-surfaces';
 type Value = string | number | boolean;
 export interface PluginInspection {
   manifest: PluginManifest;
   lifecycle: string;
   pid?: number;
   clientDigest?: string;
-  devSessionNonce?: string;
-  trusted: 'release' | 'dev' | false;
   registrations: readonly string[];
   diagnostics: readonly string[];
   logs: readonly string[];
@@ -34,14 +26,7 @@ export interface PluginInspection {
   projectValues?: Readonly<Record<string, Readonly<Record<string, Value>>>>;
   configured: readonly string[];
 }
-export type InspectorAction =
-  | 'approve-release'
-  | 'approve-dev'
-  | 'revoke'
-  | 'enable'
-  | 'configure'
-  | 'disable'
-  | 'reload';
+export type InspectorAction = 'enable' | 'configure' | 'disable' | 'reload';
 export function PluginInspector({
   inspection: p,
   projects,
@@ -63,7 +48,7 @@ export function PluginInspector({
 }) {
   return (
     <Inspection
-      key={JSON.stringify([p.manifest.id, p.clientDigest, p.devSessionNonce])}
+      key={JSON.stringify([p.manifest.id, p.clientDigest])}
       projects={projects}
       inspection={p}
       clientConfig={clientConfig}
@@ -139,14 +124,6 @@ function Inspection({
         {p.pid !== undefined && ` · PID ${p.pid}`}
       </p>
       <p>
-        {p.clientDigest} ·{' '}
-        {p.trusted === 'dev'
-          ? t('settings.plugins.trustedDev')
-          : p.trusted
-            ? t('settings.plugins.approved')
-            : t('settings.plugins.unapproved')}
-      </p>
-      <p>
         {t('settings.plugins.caps')}{' '}
         {pluginCapabilities(p.manifest)
           .map((cap) => {
@@ -180,24 +157,6 @@ function Inspection({
               {theme.label}
             </Button>
           ))}
-        {p.trusted ? (
-          <Button variant="secondary" onClick={() => void run('revoke')}>
-            {t('settings.plugins.revokeTrust')}
-          </Button>
-        ) : (
-          <>
-            {p.clientDigest && (
-              <Button variant="secondary" onClick={() => void run('approve-release')}>
-                {t('settings.plugins.approveRelease')}
-              </Button>
-            )}
-            {p.devSessionNonce && (
-              <Button variant="secondary" onClick={() => void run('approve-dev')}>
-                {t('settings.plugins.trustDev')}
-              </Button>
-            )}
-          </>
-        )}
         {canControl ? (
           <>
             <Button
@@ -488,157 +447,55 @@ export function WorkflowApproval({ entry }: { entry: ClientCatalogInstallation }
     </fieldset>
   );
 }
-const noopSubscribe = () => () => {};
-const zero = () => 0;
-export function PluginsSettings({
-  pluginId: routeId,
-  page: routePage,
-}: { pluginId?: string; page?: string } = {}) {
-  const workspaceName = useAtomValue(currentWorkspaceSlugAtom);
-  const modalId = useAtomValue(settingsPluginTargetAtom);
-  const pluginId = routeId ?? modalId?.pluginId;
-  const page = routeId ? routePage : modalId?.page;
-  const [machines, selectMachine] = useState<Record<string, string>>({});
-  const { t } = useTranslation();
+type PluginsSettingsProps = { pluginId?: string; page?: string; machineId?: string };
+export function PluginsSettings(props: PluginsSettingsProps = {}) {
   const owner = useWorkspaceClientPlugins();
-  useSyncExternalStore(owner?.subscribe ?? noopSubscribe, owner?.snapshot ?? zero, zero);
-  useSyncExternalStore(
-    clientDiagnostics.subscribe,
-    clientDiagnostics.snapshot,
-    clientDiagnostics.snapshot
-  );
-  const all = (owner?.installations() ?? []).filter((i) => !pluginId || i.pluginId === pluginId);
-  const groups = new Map<string, ClientCatalogInstallation[]>();
-  for (const i of all) {
-    const group = groups.get(i.pluginId);
-    if (group) group.push(i);
-    else groups.set(i.pluginId, [i]);
-  }
-  const entries = [...groups.values()].map(
-    (group) => group.find((i) => i.dev.machineId === machines[group[0]!.pluginId]) ?? group[0]!
-  );
-  const { projects } = useVisibleLocalProjects({
-    workspaceId: entries[0]?.workspaceId as WorkspaceId | undefined,
-    enabled: entries.some(
-      (i) =>
-        !!i.configureProject &&
-        Object.values(i.dev.manifest.config ?? {}).some((f) => f.scope === 'project')
-    ),
-  });
+  if (!owner) return null;
+  return <WorkspacePluginsSettings {...props} owner={owner} />;
+}
+function WorkspacePluginsSettings({
+  pluginId,
+  page,
+  machineId,
+  owner,
+}: PluginsSettingsProps & { owner: NonNullable<ReturnType<typeof useWorkspaceClientPlugins>> }) {
+  const { projects } = useVisibleLocalProjects();
+  useSyncExternalStore(owner.subscribe, owner.snapshot, owner.snapshot);
   return (
-    <section aria-label={t('settings.tabs.plugins')}>
-      <h2>{t('settings.tabs.plugins')}</h2>
-      {owner && !pluginId && <WorkspacePluginImport />}
-      {pluginSafeMode() && <p>{t('settings.plugins.safe')}</p>}
-      {!entries.length && <p>{t('settings.plugins.empty')}</p>}
-      {owner &&
-        entries.map((i) => (
-          <section key={JSON.stringify([i.workspaceId, i.sourceKey, i.pluginId])}>
-            {!pluginId && workspaceName && (
-              <Link
-                to="/$workspaceName/settings/plugins/$pluginId"
-                params={{ workspaceName, pluginId: i.pluginId }}
-              >
-                {i.dev.manifest.title}
-              </Link>
+    <>
+      {!pluginId && !machineId && <WorkflowSharingSetting />}
+      {owner
+        .installations()
+        .filter(
+          (entry) =>
+            (!pluginId || entry.pluginId === pluginId) &&
+            (!machineId || entry.machineId === machineId)
+        )
+        .map((entry) => (
+          <section key={JSON.stringify([entry.sourceKey, entry.pluginId])}>
+            {entry.inspection ? (
+              <PluginInspector
+                inspection={{ ...entry.inspection, manifest: entry.dev.manifest }}
+                projects={[...projects.values()]
+                  .filter((project) => project.machineId === entry.machineId)
+                  .map(({ project }) => ({ id: project.id, name: project.name }))}
+                canControl={!!entry.control && entry.dev.owner}
+                perform={async (action, changes, projectId) => {
+                  if (!entry.control || !owner.installations().includes(entry) || !entry.dev.owner)
+                    throw Error('Extension control unavailable');
+                  await entry.control(action, changes, projectId);
+                }}
+              />
+            ) : (
+              <h2>{entry.dev.manifest.title}</h2>
             )}
-            {groups.get(i.pluginId)!.length > 1 && (
-              <select
-                aria-label={t('settings.tabs.machines')}
-                value={i.dev.machineId}
-                onChange={(e) => selectMachine({ ...machines, [i.pluginId]: e.target.value })}
-              >
-                {groups.get(i.pluginId)!.map((j) => (
-                  <option key={j.dev.machineId}>{j.dev.machineId}</option>
-                ))}
-              </select>
-            )}
-            <PluginInspector
-              chooseTheme={
-                i.enabled &&
-                !!i.digest &&
-                !pluginSafeMode() &&
-                (i.sourceKey === 'local' || owner.trustState(i))
-                  ? (id) => {
-                      if (
-                        !owner.installations().includes(i) ||
-                        pluginSafeMode() ||
-                        (i.sourceKey !== 'local' && !owner.trustState(i))
-                      )
-                        throw Error('Unavailable');
-                      activatePluginTheme(i, id);
-                    }
-                  : undefined
-              }
-              projects={[...projects.values()]
-                .filter(
-                  (p) =>
-                    Object.values(i.dev.manifest.config ?? {}).some((f) => f.scope === 'project') &&
-                    (i.sourceKey === 'workspace' || p.machine.id === i.machineId)
-                )
-                .map((p) => ({
-                  name: p.project.name,
-                  id: JSON.stringify([p.machine.id, p.project.id]),
-                }))}
-              clientConfig={!!i.configureClient}
-              canControl={!!i.control}
-              inspection={{
-                lifecycle: i.enabled ? 'Enabled' : 'Disabled',
-                registrations: [],
-                logs: [],
-                configured: [],
-                preferences: {},
-                ...i.inspection,
-                projectValues: Object.fromEntries(
-                  [...projects.values()].map((p) => [
-                    JSON.stringify([p.machine.id, p.project.id]),
-                    i.readProject?.(p.machine.id, p.project.id) ??
-                      i.projectValues?.[p.project.id] ??
-                      {},
-                  ])
-                ),
-                diagnostics: [...(i.inspection?.diagnostics ?? []), ...clientDiagnostics.read(i)],
-                manifest: i.dev.manifest,
-                clientDigest: i.digest,
-                devSessionNonce: i.dev.owner && i.dev.devMode ? i.dev.devSessionNonce : undefined,
-                trusted: owner.trustState(i),
-              }}
-              perform={async (action, changes, projectId) => {
-                if (action === 'approve-dev') return owner.trustDev(i);
-                if (action === 'approve-release') return owner.trustRelease(i);
-                if (action === 'revoke') return owner.revoke(i);
-                if (action === 'configure' && projectId) {
-                  if (!i.configureProject) throw Error('Project configuration unavailable');
-                  const [machine, id] = JSON.parse(projectId);
-                  return i.configureProject(machine, id, changes ?? {});
-                }
-                if (action === 'configure' && i.configureClient)
-                  return i.configureClient(changes ?? {});
-                if (!i.control) throw new Error('Plugin control unavailable on this machine');
-                await i.control(action, changes);
-              }}
-            />
-            {i.workflowBinding && i.workflowApproval && (
-              <WorkflowApproval key={i.workflowBinding} entry={i} />
-            )}
-            {pluginId && <PluginInstallationSettings entry={i} page={page} />}
+            {entry.workflowApproval && <WorkflowApproval entry={entry} />}
+            <PluginInstallationSettings entry={entry} page={page} />
           </section>
         ))}
-    </section>
+    </>
   );
 }
-
 export function MachinePluginSettings({ machineId }: { machineId: string }) {
-  const owner = useWorkspaceClientPlugins();
-  useSyncExternalStore(owner?.subscribe ?? noopSubscribe, owner?.snapshot ?? zero, zero);
-  return owner
-    ?.installations()
-    .filter((i) => i.dev.machineId === machineId)
-    .map((i) => (
-      <PluginInstallationSettings
-        key={i.sourceKey + ':' + i.pluginId}
-        entry={i}
-        workspacePages={false}
-      />
-    ));
+  return <PluginsSettings machineId={machineId} />;
 }

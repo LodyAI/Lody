@@ -131,109 +131,7 @@ test('sound-effects client plugin composes events, assets.url, signal, and stand
   }
 });
 
-test('Sorbet preserves parent and signed origin and stores verifier status for a completed architect turn', async () => {
-  function mountWorkflowInstance() {
-    let startHook = null;
-    const eventHandlers = new Map();
-    const queries = new Map();
-
-    function loadTs(relPath) {
-      const fullPath = path.join(fixtureDir, relPath);
-      const compiled = ts.transpileModule(readFileSync(fullPath, 'utf8'), {
-        compilerOptions: {
-          module: ts.ModuleKind.CommonJS,
-          target: ts.ScriptTarget.ES2023,
-          esModuleInterop: true,
-        },
-      }).outputText;
-      const mod = { exports: {} };
-      new Function('require', 'module', 'exports', compiled)(
-        (id) => {
-          if (id.startsWith('node:')) return require(id);
-          if (id === 'zod') return requireShared('zod');
-          if (id === '@lody/plugin-sdk') {
-            return {
-              defineQuery: (scope, qid, sc) => ({ scope, id: qid, ...sc }),
-            };
-          }
-          if (id === '@lody/plugin-sdk/machine') {
-            return {
-              defineMachinePlugin: (register) => ({ register }),
-            };
-          }
-          if (id === './shared') {
-            return loadTs('examples/sorbet-workflow/shared.ts');
-          }
-          throw new Error(`Unexpected import: ${id}`);
-        },
-        mod,
-        mod.exports
-      );
-      return mod.exports;
-    }
-
-    loadTs('examples/sorbet-workflow/machine.ts').default.register({
-      onStart(fn) {
-        startHook = fn;
-      },
-      query(desc, fn) {
-        queries.set(desc.id, fn);
-      },
-      mutation() {},
-      tool() {},
-      attachmentSource() {},
-      events: {
-        on(type, fn, options) {
-          assert.equal(options?.resumeFromCursor, true);
-          eventHandlers.set(type, fn);
-        },
-      },
-    });
-    return { startHook, eventHandlers, queries };
-  }
-
-  const session = { workspaceId: 'w', machineId: 'm', projectId: 'p', sessionId: 's' },
-    project = { workspaceId: 'w', machineId: 'm', projectId: 'p' };
-  const values = new Map(),
-    calls = [];
-  const ctx = {
-    config: {},
-    storage: values,
-    lody: {
-      sessions: {
-        create: async (t, r) => {
-          calls.push({ t, r });
-          return { ...session, sessionId: 'v' };
-        },
-      },
-    },
-    invalidate() {},
-  };
-  const plugin = mountWorkflowInstance();
-  const complete = plugin.eventHandlers.get('session.turn.completed');
-  const event = { session, project, stopReason: 'end_turn', turnId: 't', userTurnId: 'u' };
-  await complete(ctx, event);
-  assert.equal(calls.length, 0);
-  const architect = { ...event, agentRoleId: 'plugin:sorbet-workflow:sorbet-architect' };
-  await complete(ctx, architect);
-  await complete(ctx, architect);
-  assert.equal(calls.length, 2);
-  assert.deepEqual(calls[0].r, calls[1].r);
-  assert.equal(calls[0].r.requestId, 'verify-s-t');
-  assert.equal(calls[0].r.businessKey, 'verify/s/t');
-  assert.equal(calls[0].r.roleId, 'plugin:sorbet-workflow:sorbet-verifier');
-  assert.deepEqual(calls[0].r.skillIds, ['sorbet-verifier']);
-  assert.deepEqual(calls[0].r.originTurn, { session, userTurnId: 'u' });
-  assert.deepEqual(calls[0].r.parentSession, session);
-  assert.deepEqual(calls[0].t, project);
-  assert.deepEqual(await plugin.queries.get('workflow.status')({ ...ctx, target: session }), {
-    lastVerifiedTurnId: 't',
-    verifierSessionId: 'v',
-  });
-});
-test('sorbet-workflow messages.renderBlock preserves interactive component state across incremental streaming updates under stable blockId', () => {
-  const openedDrafts = [];
-  // Minimal stateful hook harness keyed by stable blockId to verify Stateful Incremental Updates
+test('messages.renderBlock preserves interactive component state across incremental streaming updates under stable blockId', () => {
   const hookStateByBlock = new Map();
   let currentBlockKey = null;
 
@@ -256,7 +154,7 @@ test('sorbet-workflow messages.renderBlock preserves interactive component state
     jsxs: (type, props) => ({ type, props }),
   };
 
-  const source = readFileSync(path.join(fixtureDir, 'examples/sorbet-workflow/client.tsx'), 'utf8');
+  const source = readFileSync(path.join(fixtureDir, 'examples/block-state/client.tsx'), 'utf8');
   const compiled = ts.transpileModule(source, {
     compilerOptions: {
       module: ts.ModuleKind.CommonJS,
@@ -271,22 +169,9 @@ test('sorbet-workflow messages.renderBlock preserves interactive component state
     (id) => {
       if (id === 'react') return mockReact;
       if (id === 'react/jsx-runtime') return jsxRuntime;
-      if (id === '@lody/ui') {
-        return {
-          Badge: 'Badge',
-          Button: 'Button',
-        };
-      }
       if (id === '@lody/plugin-sdk/client') {
         return {
           defineClientPlugin: (register) => ({ register }),
-          useLody: () => ({
-            drafts: {
-              open(target, draft) {
-                openedDrafts.push({ target, draft });
-              },
-            },
-          }),
         };
       }
       throw new Error(`Unexpected import: ${id}`);
@@ -297,13 +182,11 @@ test('sorbet-workflow messages.renderBlock preserves interactive component state
 
   let registeredBlockSpec = null;
   mod.exports.default.register({
-    tools: { matchRender() {} },
     messages: {
       renderBlock(spec) {
         registeredBlockSpec = spec;
       },
     },
-    screens: { add() {} },
   });
   assert.ok(registeredBlockSpec);
 
@@ -327,7 +210,7 @@ test('sorbet-workflow messages.renderBlock preserves interactive component state
 
   function findButtons(node, out = []) {
     if (!node || typeof node !== 'object') return out;
-    if (node.type === 'Button') out.push(node);
+    if (node.type === 'button') out.push(node);
     const children = node.props?.children;
     if (Array.isArray(children)) {
       for (const c of children) findButtons(c, out);
@@ -337,12 +220,12 @@ test('sorbet-workflow messages.renderBlock preserves interactive component state
     return out;
   }
 
-  // Chunk 1 (streaming: true): user selects "1. Audit schema" while Agent is still streaming!
+  // Chunk 1 (streaming: true): user selects "1. Alpha" while Agent is still streaming!
   const tree1 = renderWithStableMount({
     turnId,
     blockId,
-    language: 'sorbet-plan',
-    code: '1. Audit schema',
+    language: 'test-items',
+    code: '1. Alpha',
     streaming: true,
     session,
     project,
@@ -355,22 +238,28 @@ test('sorbet-workflow messages.renderBlock preserves interactive component state
   const tree2 = renderWithStableMount({
     turnId,
     blockId,
-    language: 'sorbet-plan',
-    code: '1. Audit schema\n2. Ship migration',
+    language: 'test-items',
+    code: '1. Alpha\n2. Beta',
     streaming: false,
     session,
     project,
     appendToDraft() {},
   });
   const buttonsAfterComplete = findButtons(tree2);
-  assert.equal(buttonsAfterComplete.length, 3); // 2 step buttons + 1 Launch button
-  buttonsAfterComplete[2].props.onClick();
-
-  assert.equal(openedDrafts.length, 1);
-  assert.match(
-    openedDrafts[0].draft.prompt,
-    /Execute approved plan \(turn_99:block:0\) from sess_1:\n1\. Audit schema$/
-  );
+  assert.equal(buttonsAfterComplete.length, 2);
+  assert.equal(buttonsAfterComplete[0].props['data-selected'], true);
+  assert.equal(buttonsAfterComplete[1].props['data-selected'], false);
+  const fresh = renderWithStableMount({
+    turnId,
+    blockId: 'another-block',
+    language: 'test-items',
+    code: '1. Alpha',
+    streaming: false,
+    session,
+    project,
+    appendToDraft() {},
+  });
+  assert.equal(findButtons(fresh)[0].props['data-selected'], false);
 });
 test('issue-context pins through scoped host storage and its public descriptors', async () => {
   const plugin = await loadExample('issue-context/machine.ts');

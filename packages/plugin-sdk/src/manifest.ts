@@ -147,7 +147,7 @@ export type PluginPermission =
 export interface PluginManifest {
   readonly id: string;
   readonly version: string;
-  readonly sdk: string;
+  readonly sdk?: string;
   readonly permissions?: readonly PluginPermission[];
   readonly title: string;
   readonly description?: string;

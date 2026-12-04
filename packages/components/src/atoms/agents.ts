@@ -1,3 +1,4 @@
+import { internalExtensionsFeatureEnabledAtom } from './settings';
 import { isMagpieGatewayUrl } from '@lody/shared';
 import { atom } from 'jotai';
 import {
@@ -317,11 +318,16 @@ export const getAgentMetaByIdAtomFamily = atomFamily((agentId?: AgentConfigId) =
   })
 );
 
-export const workflowCatalogAtom = atom<{
+type WorkflowCatalog = {
   workspaceId: string;
   providers: AgentConfigMeta[];
   servers: import('@lody/shared').WorkspaceMcpServerMeta[];
-} | null>(null);
+} | null;
+const workflowCatalogStateAtom = atom<WorkflowCatalog>(null);
+export const workflowCatalogAtom = atom(
+  (get) => (get(internalExtensionsFeatureEnabledAtom) ? get(workflowCatalogStateAtom) : null),
+  (_get, set, value: WorkflowCatalog) => set(workflowCatalogStateAtom, value)
+);
 export const getAllAgentConfigAtom = atom((get) => {
   const runtime = get(activeWorkspaceRuntimeAtom);
   const machineFlockRowsByWorkspace = get(machineFlockRowsByWorkspaceAtom);

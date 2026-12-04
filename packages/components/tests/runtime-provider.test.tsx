@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { atom, createStore, Provider } from 'jotai';
 import { unexpectedE2eeWorkspaceOperation } from './fixtures/e2ee-workspaces';
 import {
   authorizePlaintextAttachmentUpload,
@@ -24,7 +25,7 @@ import {
   Outlet,
   RouterProvider,
 } from '@tanstack/react-router';
-import { atom, createStore, Provider } from 'jotai';
+import { developerModeEnabledAtom, internalExtensionsBetaEnabledAtom } from '../src/atoms/settings';
 import {
   afterEach,
   beforeAll,
@@ -342,6 +343,58 @@ describe('RuntimeProvider warm workspace preparation', () => {
     store.set(currentWorkspaceIdAtom, 'local:workspace');
   }
 
+  it('does not admit extensions until both beta switches are enabled and releases them when the master is off', async () => {
+    ordinaryCloud();
+    store.set(developerModeEnabledAtom, false);
+    store.set(internalExtensionsBetaEnabledAtom, false);
+    await render();
+    expect(pluginOwner).toBeNull();
+    await act(async () => store.set(developerModeEnabledAtom, true));
+    expect(pluginOwner).toBeNull();
+    await act(async () => store.set(internalExtensionsBetaEnabledAtom, true));
+    expect(pluginOwner?.workspaceId).toBe('local:workspace');
+    const prior = pluginOwner!;
+    let registered = false;
+    await act(async () =>
+      prior.update([
+        {
+          workspaceId: prior.workspaceId,
+          sourceKey: 'workspace',
+          pluginId: 'beta-test',
+          digest: 'compiled',
+          enabled: true,
+          dev: {
+            workspaceId: prior.workspaceId,
+            machineId: 'm',
+            owner: false,
+            manifest: { id: 'beta-test', title: 'Beta test', version: '1.0.0' },
+          },
+          registry: () => ({}) as never,
+          definition: {
+            kind: 'client-plugin',
+            register: () => {
+              registered = true;
+              return () => {
+                registered = false;
+              };
+            },
+          },
+        },
+      ])
+    );
+    expect(registered).toBe(true);
+    await act(async () => store.set(internalExtensionsBetaEnabledAtom, false));
+    expect(pluginOwner).toBeNull();
+    expect(registered).toBe(false);
+    await act(async () => store.set(internalExtensionsBetaEnabledAtom, true));
+    expect(pluginOwner?.workspaceId).toBe(prior.workspaceId);
+    await act(async () => store.set(developerModeEnabledAtom, false));
+    expect(pluginOwner).toBeNull();
+    expect(prior.installations()).toEqual([]);
+    expect(store.get(internalExtensionsBetaEnabledAtom)).toBe(true);
+    expect(store.get(runtimeAtom)).toBe(prepared);
+  });
+
   it.each(['success', 'transport failure', 'other AbortError', 'same-message Error'] as const)(
     'handles superseded login admission and preserves the new token outcome: %s',
     async (outcome) => {
@@ -625,8 +678,11 @@ describe('RuntimeProvider warm workspace preparation', () => {
   });
 
   it.each(['genesisHash', 'signingPublicKey'] as const)(
-    'retires plugin trust when native %s changes under the same workspace id',
+    'retires built-in extension registrations when native %s changes under the same workspace id',
     async (field) => {
+    store.set(developerModeEnabledAtom, true);
+    store.set(internalExtensionsBetaEnabledAtom, true);
+
       ordinaryCloud();
       listEncrypted();
       const original = {
@@ -658,6 +714,7 @@ describe('RuntimeProvider warm workspace preparation', () => {
         sourceKey: 'machine:m',
         pluginId: 'demo',
         enabled: false,
+        definition: { kind: 'client-plugin', register: () => undefined },
         digest: 'f'.repeat(64),
         dev: {
           workspaceId: first.workspaceId,
@@ -673,29 +730,24 @@ describe('RuntimeProvider warm workspace preparation', () => {
             client: 'client.js',
           },
         },
-        page: async () => {
-          throw Error('disabled');
-        },
         registry: () => {
           throw Error('disabled');
         },
       };
       await act(async () => {
         await first.update([entry]);
-        await first.trustDev(entry);
       });
-      expect(first.trustState(entry)).toBe('dev');
+      expect(first.installations()).toEqual([entry]);
       current = { ...original, [field]: '33'.repeat(32) };
       await act(async () => notifyE2eeLedgerChanged('local:user', 'local:workspace'));
       expect(pluginOwner).toBeNull();
-      expect(first.trustState(entry)).toBe(false);
       expect(first.installations()).toEqual([]);
       await act(async () => replacement.resolve(current));
       if (field === 'genesisHash') expect(pluginOwner).toBeNull();
       else {
         expect(pluginOwner?.workspaceId).toBe(first.workspaceId);
         expect(pluginOwner).not.toBe(first);
-        expect(pluginOwner?.trustState(entry)).toBe(false);
+        expect(pluginOwner?.installations()).toEqual([]);
       }
     }
   );
@@ -846,6 +898,8 @@ describe('RuntimeProvider warm workspace preparation', () => {
     async (code) => {
       vi.stubGlobal('indexedDB', new IDBFactory());
       vi.stubGlobal('IDBKeyRange', IDBKeyRange);
+    store.set(developerModeEnabledAtom, true);
+    store.set(internalExtensionsBetaEnabledAtom, true);
       ordinaryCloud();
       listEncrypted();
       const status = {

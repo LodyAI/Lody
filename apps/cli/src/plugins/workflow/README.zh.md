@@ -1,15 +1,19 @@
-# 工作流插件的贡献项
+# 内部工作流贡献
 
 [English](README.md)
 
-启用插件后，其 Role、Skill、MCP server 和 ACP provider 的 ID 均为 `plugin:<plugin-id>:<contribution-id>`。Role 的 `promptPath` 从当前安装版本读取；`skills` 引用同一插件包中的 `skills/<name>/SKILL.md`，`mcpServers` 引用同一 manifest 中的局部 ID。编辑插件提供的 Role 会创建用户自己的副本。只要贡献的 Role、Skill、MCP/ACP 定义及对应文件未变，安装就沿用同一代际，因此仅修改客户端不会重启 MCP 或 ACP 子进程。禁用插件会撤下其贡献项，并关闭该安装版本拥有的 MCP 和 ACP 子进程。
+daemon 只接受 [`internal/index.ts`](../internal/index.ts) 显式注册的定义。定义随 Lody 打包；catalog 文件只保存启用状态、配置和授权，不授予加载代码的权限。系统不再包含第三方编译器、包安装器、动态 machine 入口或扩展 worker。内置扩展默认禁用；当前生产注册表没有机器扩展定义。
 
-Node MCP 入口通过标准输入和标准输出交换消息时，使用 `transport: "stdio"`。使用 `transport: "http"` 时，在 `process.env.LODY_MCP_SOCKET` 指定的地址监听，通过 `/mcp` 提供 Streamable HTTP 服务，并在开始监听的回调中发送 `process.send('lody:mcp-ready')`。十秒内未就绪，Lody 会报告启动失败。Lody 向 ACP 客户端提供当前 Session 专用且需要认证的回环 URL，插件不需要开放公共端口。两种 MCP 传输和随包提供的 ACP provider 均在 daemon 之外运行。子进程只继承必要的环境变量；要让子进程读取某个字符串或 secret 配置值，须在 `envKeys` 中显式列出对应的键。
+[`plugin-registry.ts`](plugin-registry.ts) 以 `plugin:<plugin-id>:<contribution-id>` 发布已启用的 Role、Skill 和托管 ACP provider 引用。Role prompt 与 Skill Markdown 来自注册定义，而非 manifest 文件路径。禁用扩展会移除贡献并关闭所属工作流子进程；配置和业务存储在禁用、重新启用之间保留。
 
-## 机器所有者授权
+[`plugin-host.ts`](plugin-host.ts) 管理内部函数的直接调用、取消和事件投递。[`internal-machine-runtime.ts`](../internal-machine-runtime.ts) 注册处理器、构造上下文，不模拟子进程消息。Host 调用仍经过原有 machine-host dispatcher 和授权检查。业务存储与重放游标仍由扩展状态存储管理。
 
-在加密工作区中，机器所有者在个人设备上打开 **设置 → 插件**，选择操作、项目和 Role 后授权。`*` 表示该机器的所有项目或所有 Role。所有者可以单独撤销授权，不需要卸载插件。安装、链接插件或收到事件都不会产生授权。
+[`plugin-workflow-harness.ts`](plugin-workflow-harness.ts) 独立负责 MCP 和 ACP 进程隔离，复用未变化的贡献代次并关闭被替换的子进程。内部 MCP 注册必须显式指定打包入口，不允许加载调用方提供的代码。
 
-后台写入同时需要 manifest 中的 `workflow.autonomous` 和对应操作的 `sessions.write` 或 `sessions.approve`。daemon 在此安装所属的加密工作区内重新核验签名、当前所有者及实际目标的授权范围。已结束的回合只记录来源，不能授权新输入。禁用或替换安装后，原授权失效。
+## 有界清理
 
-Sorbet 根据 `session.turn.completed` 事件中的 `agentRoleId` 筛选架构师，以 `{ resumeFromCursor: true }` 订阅，无需原始快照权限，也不在 `onStart` 扫描历史。重放沿用同一验证请求 ID 和业务键，并保留父 Session 和事件提供的来源轮次。创建成功后，`ctx.storage` 保存该父 Session 的验证状态。加密工作区的后台交付需要机器所有者授权；仅有来源轮次不能授权执行。
+禁用、移除和 host disposal 会立即撤销代次的权限，最多等待两秒让既有工作和清理完成。超时会报告关闭未完成，而非声称资源已释放；其他代次仍继续清理。未结束代次的实际完成 Promise 由进程级记录持有，按 workspace、machine、extension 和 data directory 阻止重叠替换，新建 host 也不能绕过。实际完成后解除限制；清理失败时，由原 host 显式重试，或等待 daemon 进程退出。超时不代表已取消执行中的 repository 写入。
+
+## Owner 授权
+
+打包、启用或收到事件均不会签发加密工作区工作流授权。后台写入必须同时声明 `workflow.autonomous` 和对应操作权限（`sessions.write` 或 `sessions.approve`）。daemon 通过现有 authorizer 核验 owner 签名授权、当前安装身份和实际 project/role 目标。完成的 turn 只提供来源，不授权新输入。禁用会清除授权。
