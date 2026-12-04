@@ -36,7 +36,6 @@ import {
   NATIVE_ENGINE_SOURCE_ENV,
   nativeEngineSwitchPath,
   writeNativeEngineRemote,
-  writeNativeEngineSetting,
 } from '@lody/shared/node/native-engine-switch';
 import { META_ROOM, type RepoClient } from '@loro-dev/loro-repo-client';
 import { startDevServer } from '@loro-dev/sqlite-riverrun';
@@ -146,19 +145,19 @@ describe('native Workspace Meta in the CLI daemon', () => {
   };
 
   /**
-   * A fresh start with the desktop setting stored as `enabled` and, when given,
-   * a cached remote switch: the switch is resolved exactly as desktop main
-   * resolves it at startup.
+   * A fresh start with the environment variables set to `enabled` (the only way
+   * to turn the engine on) and, when given, a cached remote switch: the switch is
+   * resolved exactly as desktop main resolves it at startup.
    */
-  const startWithSetting = (enabled: boolean, remoteDisabled?: boolean) => {
-    for (const name of ['LODY_NATIVE_WORKSPACE_META', 'LODY_NATIVE_E2EE', NATIVE_ENGINE_SOURCE_ENV])
-      delete process.env[name];
+  const startWithSwitch = (enabled: boolean, remoteDisabled?: boolean) => {
+    delete process.env[NATIVE_ENGINE_SOURCE_ENV];
+    for (const name of ['LODY_NATIVE_WORKSPACE_META', 'LODY_NATIVE_E2EE'])
+      process.env[name] = enabled ? '1' : '0';
     const switchPath = nativeEngineSwitchPath('local');
-    writeNativeEngineSetting(switchPath, enabled);
     if (remoteDisabled !== undefined) writeNativeEngineRemote(switchPath, remoteDisabled);
     expect(applyNativeEngineSwitch(process.env, switchPath)).toMatchObject({
       workspaceMeta: enabled && !remoteDisabled,
-      source: remoteDisabled ? 'remote' : 'setting',
+      source: remoteDisabled ? 'remote' : 'environment',
     });
   };
 
@@ -246,7 +245,7 @@ describe('native Workspace Meta in the CLI daemon', () => {
     await legacy.manager.repo.deleteDoc(getSessionRoomId(removed));
     await legacy.close();
 
-    startWithSetting(true);
+    startWithSwitch(true);
     const connection = await connectNativeRepo({
       launcher: () => ({ command: process.execPath, args: [hostScript] }),
     });
@@ -301,7 +300,7 @@ describe('native Workspace Meta in the CLI daemon', () => {
     }
 
     // The remote switch overrides the setting, which stays on.
-    startWithSetting(true, true);
+    startWithSwitch(true, true);
     const legacyAgain = await open(workspace, identity.userId);
     try {
       expect(legacyAgain.manager.repo.metadataMode).toBe('legacy');
@@ -341,7 +340,7 @@ describe('native Workspace Meta in the CLI daemon', () => {
       await legacyAgain.close();
     }
 
-    startWithSetting(true, false);
+    startWithSwitch(true, false);
     const nativeAgain = await open(workspace, identity.userId);
     try {
       expect((await nativeAgain.manager.repo.getDocMeta(getSessionRoomId(kept)))?.meta.title).toBe(
@@ -449,7 +448,7 @@ describe('native Workspace Meta in the CLI daemon', () => {
         .toJSON()
         .map((turn: { id: string }) => turn.id);
 
-    startWithSetting(true);
+    startWithSwitch(true);
     await connectNativeRepo({
       launcher: () => ({ command: process.execPath, args: [hostScript] }),
     });
