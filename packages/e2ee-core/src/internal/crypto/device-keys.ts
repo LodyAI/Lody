@@ -1,6 +1,6 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import { Effect, Result } from 'effect';
-import { encryptionPublicKey } from '../foundation/bytes';
+import { encryptionPublicKey, signingPublicKey as ed25519PublicKey } from '../foundation/bytes';
 import { deriveXWingPublicKey } from './xwing';
 import { ValidationError } from '../foundation/errors';
 import { NativeSignatureError } from '../foundation/signature';
@@ -55,7 +55,12 @@ const bytesEqual = (a: Uint8Array, b: Uint8Array) =>
 /**
  * Validates and copies a key bundle: exact lengths; both P-384 points pass the
  * strict point check and differ (RFC 10073 forbids standalone use of a
- * composite component key); the X-Wing key passes the ML-KEM modulus check.
+ * composite component key); the X-Wing key passes the ML-KEM modulus check;
+ * the Ed25519 transport key passes the same strict check every envelope and
+ * device object signer must pass (`Bytes.signingPublicKey`: canonical RFC 8032
+ * encoding with y < p and no x = 0 / sign-bit-1 form, a point on the curve,
+ * not of small order and in the prime-order subgroup). A ledger therefore never
+ * admits a recipient that key rotation could not address.
  * ML-DSA-65 public keys have no invalid encodings beyond their length.
  */
 export function deviceKeyBundle(input: {
@@ -78,7 +83,8 @@ export function deviceKeyBundle(input: {
   if (
     !p384PublicKeyValid(controlPoint) ||
     !p384PublicKeyValid(signingPublicKey) ||
-    bytesEqual(controlPoint, signingPublicKey)
+    bytesEqual(controlPoint, signingPublicKey) ||
+    Result.isFailure(ed25519PublicKey(transportPublicKey))
   )
     return invalid;
   return Result.map(

@@ -362,6 +362,36 @@ describe('E2eeWorkflows composition', () => {
     }
     expect(openEncryptionHandleCountForTests()).toBe(beforeAll);
   });
+  it('node custody close revokes signing through a ledger signer borrowed before close', async () => {
+    const { makeNodeE2eeCustody } = await import('@lody/e2ee-core/adapters/node-custody');
+    const f = envelopeFixture();
+    const dir = mkdtempSync(path.join(tmpdir(), 'e2ee-node-custody-close-'));
+    dirs.push(dir);
+    const wrapper = {
+      protection: 'os-keystore' as const,
+      wrap: async (plain: string) => new Uint8Array(Buffer.from(plain, 'utf8')),
+      unwrap: async (blob: Uint8Array) => ({
+        result: Buffer.from(blob).toString('utf8'),
+        shouldReEncrypt: false,
+      }),
+    };
+    const domain = new TextEncoder().encode('lody-e2ee/test/v1\0');
+    const message = new TextEncoder().encode('device object');
+    const borrowed = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const custody = yield* makeNodeE2eeCustody({ directory: dir, wrapper });
+          const created = yield* custody.createDevice(f.context.genesis, 'personal');
+          expect((yield* created.ledgerSigner.signDevice(domain, message)).length).toBe(96);
+          return created.ledgerSigner;
+        })
+      )
+    );
+    const closed = (effect: Effect.Effect<unknown, { readonly code: string }>) =>
+      Effect.runPromise(Effect.map(Effect.flip(effect), (error) => error.code));
+    expect(await closed(borrowed.signDevice(domain, message))).toBe('closed');
+    expect(await closed(borrowed.signControl(domain, message))).toBe('closed');
+  });
   it('node custody stores the 112-byte v2 device body bound to its recomputed deviceId', async () => {
     const { makeNodeE2eeCustody } = await import('@lody/e2ee-core/adapters/node-custody');
     const f = envelopeFixture();

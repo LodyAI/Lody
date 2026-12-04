@@ -9,12 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { Context, Deferred, Effect, Exit, Fiber, Layer, Result, Scope } from 'effect';
 import { afterEach, describe, expect, it } from 'vitest';
 import * as Bytes from '../../src/internal/foundation/bytes';
-import {
-  bytesEqual,
-  encodeCbor,
-  MAX_SNAPSHOT_BYTES,
-  type CborValue,
-} from '../../src/internal/foundation/cbor';
+import { bytesEqual, encodeCbor, type CborValue } from '../../src/internal/foundation/cbor';
 import { disposeEpochKey } from '../../src/internal/foundation/epoch-key';
 import {
   decodeRecord,
@@ -2322,7 +2317,7 @@ describe('durable local epoch rotation', () => {
 
     const persisted = f.row();
     expect(persisted).not.toBeNull();
-    expect(persisted!.envelopes.byteLength).toBeGreaterThan(MAX_SNAPSHOT_BYTES);
+    expect(persisted!.envelopes.byteLength).toBeGreaterThan(2 * 1024 * 1024);
 
     failStage = false;
     await Effect.runPromise(

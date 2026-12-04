@@ -502,6 +502,23 @@ describe('independently encoded recovery vault', () => {
       Effect.map((error) => (error as { code?: string }).code)
     );
 
+  it('a disposed recovery identity can no longer sign ledger records or device objects through its borrowed signer', async () => {
+    const { importRecoveryIdentity, disposeRecoveryIdentity } =
+      await import('../src/internal/recovery/identity');
+    const identity = await Effect.runPromise(importRecoveryIdentity(vectorPackage()));
+    const borrowed = identity.ledgerSigner;
+    const message = new TextEncoder().encode('after dispose');
+    const domain = new TextEncoder().encode('lody-e2ee/test/v1\0');
+    expect((await Effect.runPromise(borrowed.signDevice(domain, message))).length).toBe(96);
+    await Effect.runPromise(disposeRecoveryIdentity(identity));
+    expect(await Effect.runPromise(failureCode(borrowed.signDevice(domain, message)))).toBe(
+      'closed'
+    );
+    expect(await Effect.runPromise(failureCode(borrowed.signControl(domain, message)))).toBe(
+      'closed'
+    );
+  });
+
   it('imports R only when the package seeds reproduce its deviceId and public keys', async () => {
     const { importRecoveryIdentity, disposeRecoveryIdentity } =
       await import('../src/internal/recovery/identity');
