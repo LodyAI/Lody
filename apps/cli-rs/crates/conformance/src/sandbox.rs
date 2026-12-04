@@ -64,11 +64,16 @@ pub struct ConformanceSandbox {
 
 impl ConformanceSandbox {
     pub fn new(scripted_acp_bin: PathBuf) -> io::Result<Self> {
-        let temp = tempfile::Builder::new()
-            .prefix("lody-conformance-")
-            .tempdir()?;
-        let home_dir = temp.path().join("home");
-        let data_dir = temp.path().join("lody-data");
+        let temp = if cfg!(unix)
+            && std::env::temp_dir().to_string_lossy().len() > 20
+            && Path::new("/tmp").is_dir()
+        {
+            tempfile::Builder::new().prefix("lc-").tempdir_in("/tmp")?
+        } else {
+            tempfile::Builder::new().prefix("lc-").tempdir()?
+        };
+        let home_dir = temp.path().join("h");
+        let data_dir = temp.path().join("d");
         let project_dir = temp.path().join("synthetic-repo");
         let acp_event_log = temp.path().join("scripted-acp-events.jsonl");
 

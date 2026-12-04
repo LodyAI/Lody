@@ -625,6 +625,22 @@ pub fn try_execute_via_live_daemon(
 }
 
 fn extract_first_ndjson_response(body: &str) -> Result<String, String> {
+    if let Ok(envelope) = serde_json::from_str::<Value>(body) {
+        if envelope.get("ok").and_then(Value::as_bool) == Some(false) {
+            let err = envelope
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("ipc error");
+            return Err(err.to_string());
+        }
+        if let Some(first) = envelope
+            .get("responses")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+        {
+            return serde_json::to_string(first).map_err(|e| e.to_string());
+        }
+    }
     for line in body.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {

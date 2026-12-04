@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const LOCAL_CONTROL_HEADER: &str = "x-lody-local-control";
-pub const LOCAL_IPC_TOKEN_HEADER: &str = "x-lody-ipc-token";
+pub const LOCAL_IPC_TOKEN_HEADER: &str = "x-lody-local-token";
 pub const LOCAL_PROBE_HEALTH_PATH: &str = "/healthz";
 pub const LOCAL_PROBE_STATE_PATH: &str = "/state";
 pub const LOCAL_SESSION_CONTROL_PATH: &str = "/session-control";

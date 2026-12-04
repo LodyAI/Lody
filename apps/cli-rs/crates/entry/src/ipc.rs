@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 
-pub const IPC_TOKEN_HEADER: &str = "x-lody-ipc-token";
+pub const IPC_TOKEN_HEADER: &str = "x-lody-local-token";
 pub const LOCAL_CONTROL_HEADER: &str = "x-lody-local-control";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,13 +105,16 @@ struct ServerState {
     shutdown: Arc<Notify>,
 }
 
-fn check_token(headers: &HeaderMap, expected: &str) -> Result<(), (StatusCode, String)> {
+fn check_token(headers: &HeaderMap, expected: &str) -> Result<(), (StatusCode, Json<Value>)> {
     let supplied = headers
         .get(IPC_TOKEN_HEADER)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if supplied != expected {
-        return Err((StatusCode::UNAUTHORIZED, "invalid ipc token".to_string()));
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "local_ipc_unauthorized" })),
+        ));
     }
     Ok(())
 }
@@ -169,8 +172,9 @@ pub fn format_history_json(session_id: &str, turns: &[HistoryTurnRecord]) -> Val
                 .collect();
             entries.push(json!({
                 "id": format!("assistant:{}", turn.turn_id.0),
+                "userTurnId": turn.turn_id.0,
                 "role": "assistant",
-                "finished": matches!(turn.outcome, Some(TurnTerminalOutcome::Finished)),
+                "finished": turn.outcome.is_some(),
                 "items": items,
             }));
         }
@@ -195,6 +199,41 @@ fn parse_custom_acp(cfg: Option<&Value>) -> Option<CustomCommandSpec> {
         })
         .unwrap_or_default();
     Some(CustomCommandSpec { command, args })
+}
+
+fn wants_ndjson(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_ascii_lowercase().contains("application/x-ndjson"))
+        .unwrap_or(false)
+}
+
+fn session_control_ok(headers: &HeaderMap, responses: &[Value]) -> axum::response::Response {
+    if wants_ndjson(headers) {
+        ndjson_frames(responses).into_response()
+    } else {
+        Json(json!({
+            "ok": true,
+            "responses": responses,
+        }))
+        .into_response()
+    }
+}
+
+fn session_control_err(headers: &HeaderMap, msg: &str) -> axum::response::Response {
+    if wants_ndjson(headers) {
+        ndjson_error(msg).into_response()
+    } else {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": msg,
+            })),
+        )
+            .into_response()
+    }
 }
 
 fn ndjson_frames(responses: &[Value]) -> impl IntoResponse {
@@ -225,8 +264,12 @@ fn ndjson_error(msg: &str) -> impl IntoResponse {
     )
 }
 
-async fn handle_healthz(State(st): State<Arc<ServerState>>) -> Json<Value> {
-    Json(json!({
+async fn handle_healthz(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_token(&headers, &st.token)?;
+    Ok(Json(json!({
         "ok": true,
         "machineId": st.machine_id,
         "pid": std::process::id(),
@@ -236,11 +279,15 @@ async fn handle_healthz(State(st): State<Arc<ServerState>>) -> Json<Value> {
             "localProjectFileSearch": true,
             "localProjectBranchPagination": true,
         }
-    }))
+    })))
 }
 
-async fn handle_probe_state(State(st): State<Arc<ServerState>>) -> Json<Value> {
-    Json(json!({
+async fn handle_probe_state(
+    State(st): State<Arc<ServerState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_token(&headers, &st.token)?;
+    Ok(Json(json!({
         "schemaVersion": 1,
         "phase": "running",
         "startupStage": "ready",
@@ -252,13 +299,13 @@ async fn handle_probe_state(State(st): State<Arc<ServerState>>) -> Json<Value> {
             "localProjectFileSearch": true,
             "localProjectBranchPagination": true,
         }
-    }))
+    })))
 }
 
 async fn handle_daemon_shutdown(
     State(st): State<Arc<ServerState>>,
     headers: HeaderMap,
-) -> Result<Json<Value>, (StatusCode, String)> {
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_token(&headers, &st.token)?;
     st.shutdown.notify_waiters();
     Ok(Json(json!({ "ok": true })))
@@ -320,8 +367,20 @@ async fn handle_project_control(
     State(st): State<Arc<ServerState>>,
     headers: HeaderMap,
     Json(payload): Json<Value>,
+) -> impl IntoResponse {
+    if let Err(err) = check_token(&headers, &st.token) {
+        return err.into_response();
+    }
+    match handle_project_control_inner(st, payload).await {
+        Ok(resp) => resp.into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn handle_project_control_inner(
+    st: Arc<ServerState>,
+    payload: Value,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    check_token(&headers, &st.token)?;
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: None,
         account_id: None,
@@ -359,6 +418,13 @@ async fn handle_project_control(
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "project".to_string());
+            let ws = payload
+                .get("workspace")
+                .or_else(|| payload.get("workspaceId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("local")
+                .to_string();
             let resp = tokio::task::spawn_blocking(move || {
                 service.execute(&caller, AppCommand::RegisterProject { name, root_path })
             })
@@ -373,7 +439,7 @@ async fn handle_project_control(
                         "localProjectId": rec.project_id.0,
                         "name": rec.name,
                         "rootPath": rec.root_path,
-                        "workspaceIds": ["local"],
+                        "workspaceIds": [ws],
                     }
                 })))
             } else {
@@ -1113,13 +1179,8 @@ async fn handle_session_control(
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> impl IntoResponse {
-    if let Err((code, msg)) = check_token(&headers, &st.token) {
-        return (
-            code,
-            [(header::CONTENT_TYPE, "application/json")],
-            json!({ "error": msg }).to_string(),
-        )
-            .into_response();
+    if let Err(err) = check_token(&headers, &st.token) {
+        return err.into_response();
     }
 
     let req_type = payload
@@ -1203,23 +1264,24 @@ async fn handle_session_control(
             };
             let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;
             match res {
-                Ok(Ok(_)) => ndjson_frames(&[
-                    json!({ "type": "session/create_ack", "sessionId": session_id_str }),
-                    json!({ "type": "session/create_response", "sessionId": session_id_str, "success": true }),
-                ])
-                .into_response(),
-                Ok(Err(e)) => ndjson_error(&e.to_string()).into_response(),
-                Err(e) => ndjson_error(&e.to_string()).into_response(),
+                Ok(Ok(_)) => session_control_ok(
+                    &headers,
+                    &[
+                        json!({ "type": "session/create_ack", "sessionId": session_id_str }),
+                        json!({ "type": "session/create_response", "sessionId": session_id_str, "success": true }),
+                    ],
+                ),
+                Ok(Err(e)) => session_control_err(&headers, &e.to_string()),
+                Err(e) => session_control_err(&headers, &e.to_string()),
             }
         }
         "session/chat" => {
-            let turn_id = TurnId(
-                payload
-                    .get("userTurnId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("turn-chat")
-                    .to_string(),
-            );
+            let turn_id_str = payload
+                .get("userTurnId")
+                .and_then(Value::as_str)
+                .unwrap_or("turn-chat")
+                .to_string();
+            let turn_id = TurnId(turn_id_str.clone());
             let acp_cfg = payload.get("acpSessionConfig");
             let prompt = acp_cfg
                 .and_then(|c| c.get("prompt"))
@@ -1236,13 +1298,15 @@ async fn handle_session_control(
             };
             let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;
             match res {
-                Ok(Ok(_)) => ndjson_frames(&[
-                    json!({ "type": "session/chat_ack", "sessionId": session_id_str }),
-                    json!({ "type": "session/chat_response", "sessionId": session_id_str, "success": true }),
-                ])
-                .into_response(),
-                Ok(Err(e)) => ndjson_error(&e.to_string()).into_response(),
-                Err(e) => ndjson_error(&e.to_string()).into_response(),
+                Ok(Ok(_)) => session_control_ok(
+                    &headers,
+                    &[
+                        json!({ "type": "session/chat_ack", "sessionId": session_id_str, "userTurnId": turn_id_str }),
+                        json!({ "type": "session/chat_response", "sessionId": session_id_str, "userTurnId": turn_id_str, "success": true }),
+                    ],
+                ),
+                Ok(Err(e)) => session_control_err(&headers, &e.to_string()),
+                Err(e) => session_control_err(&headers, &e.to_string()),
             }
         }
         "session/cancel" => {
@@ -1257,14 +1321,16 @@ async fn handle_session_control(
             };
             let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;
             match res {
-                Ok(Ok(_)) => ndjson_frames(&[json!({
-                    "type": "session/cancel_response",
-                    "sessionId": session_id_str,
-                    "success": true
-                })])
-                .into_response(),
-                Ok(Err(e)) => ndjson_error(&e.to_string()).into_response(),
-                Err(e) => ndjson_error(&e.to_string()).into_response(),
+                Ok(Ok(_)) => session_control_ok(
+                    &headers,
+                    &[json!({
+                        "type": "session/cancel_response",
+                        "sessionId": session_id_str,
+                        "success": true
+                    })],
+                ),
+                Ok(Err(e)) => session_control_err(&headers, &e.to_string()),
+                Err(e) => session_control_err(&headers, &e.to_string()),
             }
         }
         "session/permission_response" => {
@@ -1294,14 +1360,16 @@ async fn handle_session_control(
             };
             let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;
             match res {
-                Ok(Ok(_)) => ndjson_frames(&[json!({
-                    "type": "session/permission_ack",
-                    "sessionId": session_id_str,
-                    "success": true
-                })])
-                .into_response(),
-                Ok(Err(e)) => ndjson_error(&e.to_string()).into_response(),
-                Err(e) => ndjson_error(&e.to_string()).into_response(),
+                Ok(Ok(_)) => session_control_ok(
+                    &headers,
+                    &[json!({
+                        "type": "session/permission_ack",
+                        "sessionId": session_id_str,
+                        "success": true
+                    })],
+                ),
+                Ok(Err(e)) => session_control_err(&headers, &e.to_string()),
+                Err(e) => session_control_err(&headers, &e.to_string()),
             }
         }
         "session/archive" => {
@@ -1311,14 +1379,16 @@ async fn handle_session_control(
             };
             let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;
             match res {
-                Ok(Ok(_)) => ndjson_frames(&[json!({
-                    "type": "session/archive_response",
-                    "sessionId": session_id_str,
-                    "success": true
-                })])
-                .into_response(),
-                Ok(Err(e)) => ndjson_error(&e.to_string()).into_response(),
-                Err(e) => ndjson_error(&e.to_string()).into_response(),
+                Ok(Ok(_)) => session_control_ok(
+                    &headers,
+                    &[json!({
+                        "type": "session/archive_response",
+                        "sessionId": session_id_str,
+                        "success": true
+                    })],
+                ),
+                Ok(Err(e)) => session_control_err(&headers, &e.to_string()),
+                Err(e) => session_control_err(&headers, &e.to_string()),
             }
         }
         "session/history" => {
@@ -1330,13 +1400,157 @@ async fn handle_session_control(
             match res {
                 Ok(Ok(AppResponse::SessionHistory { turns })) => {
                     let hist = format_history_json(&session_id_str, &turns);
-                    ndjson_frames(&[hist]).into_response()
+                    session_control_ok(&headers, &[hist])
                 }
-                Ok(Ok(_)) => ndjson_error("unexpected query response").into_response(),
-                Ok(Err(e)) => ndjson_error(&e.to_string()).into_response(),
-                Err(e) => ndjson_error(&e.to_string()).into_response(),
+                Ok(Ok(_)) => session_control_err(&headers, "unexpected query response"),
+                Ok(Err(e)) => session_control_err(&headers, &e.to_string()),
+                Err(e) => session_control_err(&headers, &e.to_string()),
             }
         }
+        "session/history-read" => {
+            let query_obj = payload.get("query").cloned().unwrap_or_else(|| json!({}));
+            let query_kind = query_obj
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("readAll")
+                .to_string();
+            let q = AppQuery::GetSessionHistory {
+                workspace_id,
+                session_id,
+            };
+            let res = tokio::task::spawn_blocking(move || service.query(&caller, q)).await;
+            match res {
+                Ok(Ok(AppResponse::SessionHistory { turns })) => {
+                    let hist = format_history_json(&session_id_str, &turns);
+                    let entries = hist
+                        .get("items")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let count = entries.len();
+                    let result_val = match query_kind.as_str() {
+                        "count" => {
+                            if query_obj
+                                .get("withCheckpoint")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                            {
+                                json!({ "count": count, "checkpoint": format!("rev:{count}") })
+                            } else {
+                                json!(count)
+                            }
+                        }
+                        "readAt" => {
+                            let pos = query_obj
+                                .get("position")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0) as usize;
+                            entries.get(pos).cloned().unwrap_or(Value::Null)
+                        }
+                        "readRange" => {
+                            let from =
+                                query_obj.get("from").and_then(Value::as_u64).unwrap_or(0) as usize;
+                            let to = query_obj
+                                .get("to")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(count as u64)
+                                as usize;
+                            let slice: Vec<Value> = entries
+                                .iter()
+                                .skip(from)
+                                .take(to.saturating_sub(from))
+                                .cloned()
+                                .collect();
+                            Value::Array(slice)
+                        }
+                        "readTurn" => {
+                            let target_id = query_obj
+                                .get("turnId")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            entries
+                                .iter()
+                                .find(|e| e.get("id").and_then(Value::as_str) == Some(target_id))
+                                .cloned()
+                                .unwrap_or(Value::Null)
+                        }
+                        "readTurnOutput" => {
+                            let target_user = query_obj
+                                .get("userTurnId")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let target_asst = format!("assistant:{target_user}");
+                            entries
+                                .iter()
+                                .find(|e| {
+                                    e.get("userTurnId").and_then(Value::as_str) == Some(target_user)
+                                        || e.get("id").and_then(Value::as_str)
+                                            == Some(target_asst.as_str())
+                                })
+                                .cloned()
+                                .unwrap_or(Value::Null)
+                        }
+                        _ => Value::Array(entries),
+                    };
+                    session_control_ok(
+                        &headers,
+                        &[json!({
+                            "type": "session/history-read_response",
+                            "sessionId": session_id_str,
+                            "success": true,
+                            "result": result_val,
+                            "historyRevision": count,
+                            "historyCount": count,
+                            "historyChange": Value::Null,
+                        })],
+                    )
+                }
+                Ok(Ok(_)) => session_control_ok(
+                    &headers,
+                    &[json!({
+                        "type": "session/history-read_response",
+                        "sessionId": session_id_str,
+                        "success": false,
+                        "error": "unexpected query response",
+                    })],
+                ),
+                Ok(Err(e)) => session_control_ok(
+                    &headers,
+                    &[json!({
+                        "type": "session/history-read_response",
+                        "sessionId": session_id_str,
+                        "success": false,
+                        "error": e.to_string(),
+                    })],
+                ),
+                Err(e) => session_control_err(&headers, &e.to_string()),
+            }
+        }
+        "machine/ping" => {
+            let request_id = payload
+                .get("requestId")
+                .and_then(Value::as_str)
+                .unwrap_or("ping")
+                .to_string();
+            session_control_ok(
+                &headers,
+                &[json!({
+                    "type": "machine/ping_response",
+                    "machineId": st.machine_id,
+                    "requestId": request_id,
+                    "success": true,
+                    "message": "pong",
+                })],
+            )
+        }
+        "machine/status" => session_control_ok(
+            &headers,
+            &[json!({
+                "type": "machine/status_response",
+                "machineId": st.machine_id,
+                "success": true,
+            })],
+        ),
         "session/turn_diff" => {
             let turn_id = TurnId(
                 payload
@@ -1352,20 +1566,23 @@ async fn handle_session_control(
             };
             let res = tokio::task::spawn_blocking(move || service.query(&caller, q)).await;
             match res {
-                Ok(Ok(AppResponse::TurnDiff { diff })) => ndjson_frames(&[json!({
-                    "type": "session/turn_diff_response",
-                    "sessionId": session_id_str,
-                    "diff": diff,
-                })])
-                .into_response(),
-                Ok(Ok(_)) => ndjson_error("unexpected query response").into_response(),
-                Ok(Err(e)) => ndjson_error(&e.to_string()).into_response(),
-                Err(e) => ndjson_error(&e.to_string()).into_response(),
+                Ok(Ok(AppResponse::TurnDiff { diff })) => session_control_ok(
+                    &headers,
+                    &[json!({
+                        "type": "session/turn_diff_response",
+                        "sessionId": session_id_str,
+                        "diff": diff,
+                    })],
+                ),
+                Ok(Ok(_)) => session_control_err(&headers, "unexpected query response"),
+                Ok(Err(e)) => session_control_err(&headers, &e.to_string()),
+                Err(e) => session_control_err(&headers, &e.to_string()),
             }
         }
-        other => {
-            ndjson_error(&format!("unsupported session control type '{other}'")).into_response()
-        }
+        other => session_control_err(
+            &headers,
+            &format!("unsupported session control type '{other}'"),
+        ),
     }
 }
 
@@ -1424,15 +1641,8 @@ async fn handle_automation_control(
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> impl IntoResponse {
-    if let Err((code, msg)) = check_token(&headers, &st.token) {
-        return (
-            code,
-            Json(json!({
-                "ok": false,
-                "error": msg,
-            })),
-        )
-            .into_response();
+    if let Err(err) = check_token(&headers, &st.token) {
+        return err.into_response();
     }
     let req_machine = payload
         .get("machineId")
@@ -1581,20 +1791,32 @@ pub async fn serve_local_daemon(
 
     let catalog_path = data_dir.join("workspace-catalog.json");
     if !catalog_path.exists() {
+        let now_ms = current_epoch_ms();
         let tmp_catalog = data_dir.join("workspace-catalog.json.tmp");
         let default_catalog = json!({
             "version": 1,
+            "identity": {
+                "userId": "local:owner"
+            },
+            "machine": {
+                "machineId": machine_id
+            },
             "workspaces": [
                 {
-                    "id": "local",
                     "workspaceId": "local",
-                    "name": "Local",
+                    "name": "Lody",
                     "slug": "local",
                     "role": "owner",
                     "contentMode": "plaintext",
-                    "state": "active"
+                    "state": "active",
+                    "cachedAt": now_ms,
+                    "machine": {
+                        "machineId": machine_id,
+                        "cachedAt": now_ms
+                    }
                 }
-            ]
+            ],
+            "sessions": []
         });
         if let Ok(raw_cat) = serde_json::to_vec_pretty(&default_catalog)
             && fs::write(&tmp_catalog, raw_cat).is_ok()

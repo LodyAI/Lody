@@ -223,7 +223,7 @@ fn local_ipc_client_speaks_http_and_ndjson_over_unix_socket() {
             let mut h = String::new();
             reader.read_line(&mut h).unwrap();
             if h.to_ascii_lowercase()
-                .starts_with("x-lody-ipc-token: secret-token")
+                .starts_with("x-lody-local-token: secret-token")
             {
                 saw_token = true;
             }

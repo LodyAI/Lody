@@ -45,7 +45,7 @@ pub fn run_shared_data_dir_handoff(
 
     let ipc_a = sandbox.start_daemon(node_target)?;
     let (workspace_id, machine_id) = discover_local_identity(&sandbox, &ipc_a)?;
-    let project_id = register_project(&sandbox, node_target)?;
+    let project_id = register_project(&sandbox, &ipc_a, &workspace_id, &machine_id)?;
 
     let session_id = "00000000-0000-4000-8000-000000000101";
     create_custom_acp_session(
@@ -95,7 +95,7 @@ pub fn scenario_project_and_multi_turn_conversation(
         .map_err(|e| format!("sandbox init: {e}"))?;
     let ipc = sandbox.start_daemon(target)?;
     let (workspace_id, machine_id) = discover_local_identity(&sandbox, &ipc)?;
-    let project_id = register_project(&sandbox, target)?;
+    let project_id = register_project(&sandbox, &ipc, &workspace_id, &machine_id)?;
 
     let session_id = "00000000-0000-4000-8000-000000000001";
     create_custom_acp_session(
@@ -277,7 +277,7 @@ pub fn scenario_worktree_isolated_edit_and_archive(
         .map_err(|e| format!("sandbox init: {e}"))?;
     let ipc = sandbox.start_daemon(target)?;
     let (workspace_id, machine_id) = discover_local_identity(&sandbox, &ipc)?;
-    let project_id = register_project(&sandbox, target)?;
+    let project_id = register_project(&sandbox, &ipc, &workspace_id, &machine_id)?;
 
     let session_id = "00000000-0000-4000-8000-000000000004";
     create_custom_acp_session(
@@ -379,7 +379,7 @@ fn discover_local_identity(
         .get("workspaces")
         .and_then(Value::as_array)
         .and_then(|arr| arr.first())
-        .and_then(|w| w.get("id"))
+        .and_then(|w| w.get("workspaceId").or_else(|| w.get("id")))
         .and_then(Value::as_str)
         .ok_or_else(|| format!("no local workspace in catalog: {catalog}"))?
         .to_string();
@@ -387,18 +387,24 @@ fn discover_local_identity(
     Ok((workspace_id, machine_id))
 }
 
-fn register_project(sandbox: &ConformanceSandbox, target: &TargetBinary) -> Result<String, String> {
+fn register_project(
+    sandbox: &ConformanceSandbox,
+    ipc: &LocalIpcClient,
+    workspace_id: &str,
+    machine_id: &str,
+) -> Result<String, String> {
     let repo_str = sandbox.project_dir.to_string_lossy().into_owned();
-    let out = sandbox
-        .run_cli(target, &["project", "add", &repo_str, "--json"])
-        .map_err(|e| format!("project add invoke: {e}"))?;
-    if out.status_code != 0 {
-        return Err(format!(
-            "project add failed ({}): {} {}",
-            out.status_code, out.stdout, out.stderr
-        ));
+    let parsed = ipc
+        .project_control(&json!({
+            "type": "local-project/add",
+            "machineId": machine_id,
+            "rootPath": repo_str,
+            "workspace": workspace_id,
+        }))
+        .map_err(|e| format!("project add IPC failed: {e}"))?;
+    if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(format!("project add IPC error: {parsed}"));
     }
-    let parsed = out.parse_json()?;
     parsed
         .get("result")
         .and_then(|r| r.get("localProjectId").or_else(|| r.get("id")))
