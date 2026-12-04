@@ -82,7 +82,8 @@ Every device kind uses the same key set: personal devices, machines, recovery de
 - **Custody.**
   - The Node custody body grows from 80 to 112 bytes.
   - Client custody (web, iOS and Android) gains a wrapped `signature-seed` purpose. This changes the shared custody vector and the native keychain plugins.
-  - Recovery packages move to format version 2, which stores the new seed; version 1 stores a 48-byte Ed25519 PKCS#8.
+  - Recovery packages move to format version 2, which adds the new seed. The 48-byte Ed25519 PKCS#8 and the X-Wing seed that version 1 stores remain; the Ed25519 key now serves as R's transport key. The phase 1 layouts fix the exact package and the custody purposes.
+  - The platform host-identity interface ([host identity keys](../../../../specs/host-identity-keys.md)) is not connected and still exposes an Ed25519/X25519 pair. It adopts this key set when it is connected and is not part of v1.
 - **Key separation.** The two P-384 keys are distinct because RFC 10073 forbids using composite component keys standalone; a bundle whose two P-384 points are equal is invalid.
 
 ### 3. Device ID and key uniqueness
@@ -144,6 +145,7 @@ deviceId = SHA-256("lody-e2ee/device-id/v1\0" || controlPublicKey || signingPubl
 - The composite signature covers the complete policy, bound to its machine, generation, version and grants.
 - Existing rules keep a policy valid after its signing device is revoked, but snapshots keep control keys only for active devices. Each policy therefore carries its signer's full public key bundle. The verifier recomputes the deviceId from the bundle and checks it against the verified table of devices ever admitted, before applying the existing machine-sharing rules.
 - Inside the sealed frame the plaintext becomes `[policy, signerKeyBundle, compositeSignature]`. The frame keeps its outer device signature, which the hosted backend checks without decrypting, as today.
+- A machine's generation, today its initial signing key, becomes its initial deviceId. A device that joined from a checkpoint takes machine bindings and generation facts from its verified state (§10) instead of from ledger-included admission originals.
 
 **Envelope outer signature.** It stays a device signature, not a composite. After decryption, recipients already check the epoch key against the commitment in the composite-signed ledger, so a forged outer signature cannot inject a different key.
 
@@ -161,9 +163,10 @@ deviceId = SHA-256("lody-e2ee/device-id/v1\0" || controlPublicKey || signingPubl
 - **New tag 12 `revokeDeviceAndPublishEpoch`.** Fields: `[12, targetDeviceId, epoch, commitment, history(72)]`.
   - It is exactly tag 5 followed by tag 7 in one record. It is valid only if both would be valid in that order at its position, so it grants no new authority: the target must be another device of the signer's own membership, never the signer itself, and the signer must be allowed to rotate (an Owner or Admin personal device).
   - It inherits tag 7's staging, read-back and commit rules; its envelope recipients are the active devices after the revocation.
+  - For the self-service quota it counts like the tag 5 it contains.
   - Tag 5 followed by tag 7 stays valid. A Member revoking its own device still uses tag 5, and an Owner or Admin later publishes tag 7.
 - **New tag 13 `checkpoint`.** Fields: `[13, parentPosition, stateDigest(32)]`; see §8 and §10.
-- **Base operation set.** Tags 12 and 13 belong to the v1 base set and are not gated by a capability declaration, because the format is not yet frozen.
+- **Base operation set.** Tags 12 and 13 belong to the v1 base set and are not gated by a capability declaration, because the format is not yet frozen. A new workspace declares capability 2 together with capability 1 at creation, so the per-membership device limits apply from the start (§10).
 
 **Estimated sizes**, from the vector records in `packages/e2ee-core/test/ledger-v1-vector.json` plus the new fields:
 
@@ -220,16 +223,16 @@ Keeping evidence in the ledger instead would push admissions over the 8 KiB reco
 | --- | --- | --- |
 | Account pairing | The approval MAC, keyed by the pairing secret, binds each workspace row's genesis and the hash of the admission record the approving device appended | Joins from the latest checkpoint before that record, replays to it, and checks that its hash matches and that it admits this device's own key bundle |
 | Remote machine pairing | The command the user pastes on the machine pins genesis, the approving personal device's deviceId and the position and hash of the latest checkpoint that device verified. It also carries that device's P-384 key, so the machine can check the command's signature before any network step | Replays from that checkpoint to its own admission record, checking on the way that the signer is an active personal device of the expected membership. As today, another personal device of the same member may finish an interrupted pairing |
-| Same-machine pairing | The desktop app hands the local CLI genesis and its latest verified checkpoint over the same-user local socket, which does not pass through the server | As for remote machine pairing |
+| Same-machine pairing | The desktop app hands the local CLI genesis, its own deviceId and P-384 key, and its latest verified checkpoint over the same-user local socket, which does not pass through the server | As for remote machine pairing |
 | Member invitation by link | The inviting device generates the link, and the administrator sends it outside the server. Next to today's genesis pin it carries the position and hash of the latest checkpoint that device verified | Replays from that checkpoint, verifying on the way the authority of whoever approved the admission (the inviter or another administrator), paging archived records if the hot segment has moved on |
 | Email invitation | None beyond the server, as the [invitation trust](../../../../specs/e2ee/invitation-trust.md) Spec states | Keeps today's first-use trust in server-provided state until the user compares a safety code |
 
 - Before the first checkpoint, the anchor chain starts at genesis.
-- Links, deep links, machine pairing commands and local handoffs carry the genesis hash instead of the genesis record. A v2 genesis record is about 6.9 KB, more than a QR code holds (at most 2,953 bytes); the joining device fetches the record and checks its hash. Before admission a machine needs only the hash, which its evidence names; it fetches the genesis record with the rest of its anchor during activation.
+- Links, deep links, machine pairing commands and local handoffs carry the genesis hash instead of the genesis record. A v2 genesis record is about 6.9 KB, more than a QR code holds (at most 2,953 bytes); the joining device fetches the record and checks its hash. Before admission a machine needs only the hash, which its evidence names; it fetches the genesis record with the rest of its anchor during activation. The signed member-invitation offer also stays off the link, as today: the link carries the offer without its composite signature, which the approving device checks before automatic admission.
 - A machine keeps the anchor from the first command of a pairing, which always precedes its admission. When another device finishes an interrupted pairing with a newer command, the machine still replays from that first anchor, so it keeps checking who signed its admission against its retained preparation, as today.
 - The same paths serve devices approved by Members, which today replay the full history.
 - A device whose admission is older than the hot segment pages archived records from its anchor. Before installing keys it confirms it is still active at the head, as today.
-- Possession evidence names the device's membership before any anchor exists. A new account-pairing device therefore takes its membership ID from the workspace list, and the approving device, which belongs to that membership, checks it before admitting. Until its admission verifies, the device treats that ID as unconfirmed. When a request expires or the membership changes, the approving device first looks for the prepared keys in its verified ledger: an admission still in force is delivered again, keys admitted and later revoked are replaced with new keys, and only keys never admitted are reused with new evidence.
+- Possession evidence names the device's membership before any anchor exists. A new account-pairing device therefore takes its membership ID from the workspace list, and the approving device, which belongs to that membership, checks it before admitting. Until its admission verifies, the device treats that ID as unconfirmed. When a request expires or the membership changes, the approving device first looks for the prepared keys in its verified ledger. An admission still in force is delivered again; otherwise the new device sends a new request, with new keys if those keys were admitted and later revoked, or with the same keys and new evidence if they were never admitted.
 - A device whose identity was admitted before catches up from its own pin to decide whether that identity was lost, instead of replaying from genesis. An identity that was prepared but never admitted has no pin and is handled as new.
 - Replay from genesis becomes an audit operation for administrator devices and auditors.
 
@@ -261,6 +264,8 @@ At about 4.4 KB per record on average, a hot segment of one checkpoint and up to
 | Unknown | The machine has no hash for that position: it is behind, or joined from a later checkpoint | Proceed, and recheck when the position becomes verifiable |
 | Conflict | The machine has a different verified head at that position | Refuse that input and record the signed intent as evidence |
 
+**Positions before the anchor.** A machine that joined from a later checkpoint makes an earlier position verifiable by fetching the archived records between that position and its anchor and checking the hash chain back from the anchor, which needs no signature checks. It does this in the background, in the same resumable pages as catch-up, so claims in long-lived schedule declarations are checked too.
+
 **Halting.** Two validly signed records with the same parent do not prove that the server forked the ledger: every writer that loses a compare-and-swap leaves one behind, and any signer can produce such a pair on purpose. The hosted backend signs nothing, so no record pair proves a fork.
 - A conflicting claim from another member's device only refuses that input. The machine records it and shows it to the machine owner.
 - A conflicting claim from a device of the machine owner's own membership also stops the machine from starting inputs for that workspace, because the owner decides for their own machine. It resumes once the owner resolves the conflict, for example by comparing safety codes.
@@ -288,9 +293,11 @@ At about 4.4 KB per record on average, a hot segment of one checkpoint and up to
 **Snapshot format v7** is the first transport for this state; later transports must reproduce the same digest.
 - `DEVICE_ROW` is keyed by `deviceId`. Every device ever admitted keeps its component key digests and its device P-384 key (97 B), so content it signed can still be attributed after revocation.
 - Each active device also stores its encryption key (1,216 B), control key (2,049 B) and transport key (32 B).
+- Archived snapshots stay immutable for the workspace's life. A later transport either keeps a reader for v7 or re-encodes archived snapshots; the transport-independent digest verifies either result.
 
 **Capacity.**
 - An active device costs about 3.4 KB, and active devices per workspace are capped at 4,096. That is the existing limit of the epoch-staging protocol (a rotation must stage an envelope for every active device). The cap applies to the active count after an operation, so an atomic machine-key replacement still works at the cap. Any other admission waits until a slot frees, including one that recovery device R signs; R cannot revoke the lost device itself.
+  - New workspaces therefore declare capability 2 together with capability 1 at creation, so the [control-plane availability](../../../../specs/e2ee/control-plane-availability.md) limit of 32 active devices per membership applies from the start. Without it, one member's self-service admissions could fill the cap within the byte quota in a few months, and an Owner left with only R could not restore until someone freed a slot.
 - 4,096 active devices take about 14 MB. History keeps growing even when the device count does not: about 300 B per revoked device and 104 B per rotation. A maximal workspace replacing devices every 2.5 years passes 16 MiB after about four years.
 - Snapshots therefore have no format size limit. They are stored and sent in chunks of at most 2 MiB, and the 16 MiB figure is a planning budget, not a cap: refusing admissions could not stop rotations from growing the history, and a checkpoint must always be able to store its snapshot. Client retention budgets scale with the snapshot.
 - A client still bounds every download before it can verify it. Each record adds at most one membership, device, join and epoch, so the snapshot at an authenticated position n is at most n times the largest such contribution, about 4 KB. Where the position is not authenticated, as on the first use of an email invitation, the client applies its own download budget instead. The client checks chunks as they arrive within the budget, and replaces its stored snapshot and anchor atomically only after the digest matches.
@@ -299,7 +306,7 @@ At about 4.4 KB per record on average, a hot segment of one checkpoint and up to
 ### 11. Pairing
 
 **The change.** The automatic P-256 comparison exchange (`packages/e2ee-client/src/automatic-pairing-crypto.ts`) is removed.
-- Automatic requests remain. Approval requires scanning or pasting the existing 128-bit pairing code: a QR code, or 28 characters with a checksum. Both approved directions of the [manual protocol](2026-11-01-e2ee-account-personal-pairing.md) still apply.
+- Automatic requests remain. Approval requires scanning or pasting the existing 128-bit pairing code: a QR code, or 28 characters with a checksum. Both approved directions of the [manual protocol](2026-11-01-e2ee-account-personal-pairing.md) still apply, including deselecting any workspace before approving. The approval MAC identifies the approving device by its deviceId.
 - Instant QR, the bearer-code mode removed on 2026-11-27, stays removed.
 
 **Why.**
@@ -317,7 +324,7 @@ At about 4.4 KB per record on average, a hot segment of one checkpoint and up to
 - **Choosing a version.** Each direction uses the version of the public key it actually encrypts to: requests use the machine's advertised key, and responses use the `responseKey` the caller supplied.
 - **What v2 authenticates.** Each v2 envelope authenticates its own version label, its `keyId`, and the context its call site binds in v1. Several flows encrypt only one direction, and not every context carries a nonce.
 - **Encrypted workspaces.** Both sides refuse v1, based on the verified workspace mode.
-- **Ordinary workspaces.** These also use v1 today, for remote automation control, simulator viewer URLs, and OAuth code and authentication-input envelopes. It is unknown whether those flows have live users, so all four combinations of old and new clients and machines keep working during a transition. v1 is dropped once released clients and CLIs that speak only v1 have aged out; the cutoff is set from release data.
+- **Ordinary workspaces.** These also use v1 today, for remote automation control, Sorbet provider management (`machine/sorbet-control`), simulator viewer URLs, and OAuth code and authentication-input envelopes. It is unknown whether those flows have live users, so all four combinations of old and new clients and machines keep working during a transition. v1 is dropped once released clients and CLIs that speak only v1 have aged out; the cutoff is set from release data.
 
 **Session-share delivery.** RSA-2048 OAEP becomes `version: 2`, X-Wing HPKE, keeping version 1's binding of request ID and origin.
 - **Direction.** The CLI that will read the share creates the key pair and sends its public key in the request; the web or desktop client encrypts to that key.
@@ -331,7 +338,8 @@ At about 4.4 KB per record on average, a hot segment of one checkpoint and up to
 
 ### 13. Runtime
 
-- **Private-key operations.** X-Wing, ML-DSA-65, P-384 key derivation and transport public-key derivation run only in WebAssembly; P-384 signing runs only in WebCrypto. Native iroh derives its own EndpointId from the same transport seed.
+- **Private-key operations.** X-Wing, ML-DSA-65, P-384 key derivation and transport public-key derivation run only in WebAssembly; P-384 signing runs only in WebCrypto, except in the native engine below. Native iroh derives its own EndpointId from the same transport seed.
+  - The [native engine](../../../../specs/native-engine-cloud-e2ee.md) on desktops and machines seals and signs content itself. Core installs only the device P-384 private key it derives, never the signature seed, so the engine cannot derive the control key or produce a control signature. The engine signs with the same RustCrypto `p384` code and normalizes to low-S.
   - Clients have no pure-JavaScript fallback. Without WebAssembly they fail closed with guidance, so iOS Lockdown Mode is unsupported in v1 ([WebKit bug 273824](https://bugs.webkit.org/show_bug.cgi?id=273824)) until the planned native iOS follow-up.
   - The client X-Wing JavaScript fallback (`xwing-hpke-js.ts`) is removed.
 - **Verification only.** Code that verifies with public data alone may use JavaScript from an established library where WebAssembly is unavailable, for example in hosted backend isolates.
@@ -360,6 +368,7 @@ At about 4.4 KB per record on average, a hot segment of one checkpoint and up to
 | Catch-up page | — | At most 8 MiB, resumable |
 | Recovery history read | 256 pages | Paged and resumable, no total cap |
 | Realtime RPC body (frame cap 1 MiB unchanged) | 1 MiB − 143 B | 1 MiB − 175 B |
+| Snapshot continuation offset (under the SDK's 4,096-byte sealing overhead) | 3,950 B | 3,918 B |
 | Machine-sharing policy frame | 256 KiB + 143 B | 256 KiB + 175 B + about 6.8 KB for the signer's key bundle (3,394 B) and composite signature (3,405 B), carried next to the encoded policy so the policy's own CBOR limits stay unchanged |
 | Account-pairing row proof (client) | 1,024 B | 16 KiB |
 | Member-join key package (client) | Request 8,192 hex characters, wrapped hex in JSON in hex, 24,576 characters overall | One hex layer; fits 16 KiB of evidence |
@@ -419,6 +428,9 @@ The WebAssembly ML-DSA build is unmeasured.
 - **Formats.** All E2EE ledger, frame, intent, envelope, snapshot, policy, custody and recovery formats change. Vectors are regenerated from an independent implementation, and development and staging encrypted workspaces are recreated.
 - **Reversals.** The proposal reverses:
   - the X-Wing note's rejection of signature migration in v1;
+  - the X-Wing change's client JavaScript fallback (§13);
+  - the 2026-10-29 client custody approval's pure-JavaScript Ed25519 and X25519 private keys;
+  - the 2026-10-28 approvals that kept `possess/v2` and recovery package `formatVersion: 1` with its 48-byte PKCS#8 key;
   - the 2026-11-27 decision that automatic pairing uses only the six-digit path;
   - the v1 execution-intent format;
   - the iroh rule that EndpointId equals the ledger signing key;
@@ -453,9 +465,8 @@ flowchart LR
 
 ### Phase 1: Specs and byte layouts
 
-- Whitepaper revision 0.21 (with this proposal).
-- Revise the foundations Spec, [snapshot-first invitations](../../../../specs/e2ee/snapshot-join.md) (replaced by checkpoint joins), [invitation trust](../../../../specs/e2ee/invitation-trust.md) (links pin a checkpoint), [recovery vault](../../../../specs/e2ee/recovery-vault.md) (package format version 2), [client custody](../../../../specs/e2ee/client-custody.md) (`signature-seed` purpose, no JavaScript fallback for private-key operations), [desktop custody](../../../../specs/e2ee/desktop-custody.md) (the signature seed and deviceId binding), [machine sharing](../../../../specs/e2ee/machine-sharing.md) (policy signature and signer bundle), [atomic removal](../../../../specs/e2ee/atomic-removal.md) (tag 12 staging and envelopes), [control-plane availability](../../../../specs/e2ee/control-plane-availability.md) (the byte-based self-service quota) and the [permission ledger](../../../../specs/e2ee/permission-ledger.zh.md).
-- Fix the exact byte layouts: genesis, admissions, the key bundle, both evidence formats, tags 12 and 13, the canonical state digest, snapshot v7 chunks, content frame v1, execution intent v2, envelopes and remote pairing commands.
+- Whitepaper revision 0.21 and the companion Spec revisions land with this proposal: the foundations Spec, [checkpoint joins](../../../../specs/e2ee/snapshot-join.md) (formerly snapshot-first invitations), [invitation trust](../../../../specs/e2ee/invitation-trust.md), [recovery vault](../../../../specs/e2ee/recovery-vault.md), [client custody](../../../../specs/e2ee/client-custody.md), [desktop custody](../../../../specs/e2ee/desktop-custody.md), [machine sharing](../../../../specs/e2ee/machine-sharing.md), [atomic removal](../../../../specs/e2ee/atomic-removal.md), [control-plane availability](../../../../specs/e2ee/control-plane-availability.md), the [permission ledger](../../../../specs/e2ee/permission-ledger.zh.md), the [native engine](../../../../specs/native-engine-cloud-e2ee.md), the [Roost stream format](../../../../specs/roost-streams-format.md) and [host identity keys](../../../../specs/host-identity-keys.md). Approved Specs among them return to draft until the owner approves this revision.
+- Fix the exact byte layouts: genesis, admissions, the key bundle, both evidence formats, tags 12 and 13, the canonical state digest, snapshot v7 chunks, content frame v1, execution intent v2, envelopes, remote pairing commands, account-pairing requests and approvals, recovery package version 2 and the custody purposes. Settle the record version field and the name of the v1 baseline, and whether retained local state reuses the state digest.
 - Write an independent vector generator (Python) from those layouts.
 
 **Exit:** owner approval of the Spec revisions; vectors generated independently of the TypeScript code.
@@ -473,6 +484,7 @@ flowchart LR
 ### Phase 3: ledger and admission
 
 - Record v2 with a hash over the signed body, composite signatures and deviceId signers; tags 12 and 13; the state digest; snapshot v7 in chunks; per-component key uniqueness; the 4,096 active-device cap on the count after an operation.
+- New workspaces declare capability 2 together with capability 1 at creation.
 - Possession evidence: both formats signed by the joining device; every admission append carries its evidence; the hosted backend verifies it, stores it before the compare-and-swap and keeps it for the workspace's life.
 - Account pairing by code only: the approval MAC binds the admission record hash; request rows drop fields the evidence carries; client and hosted limits; unconfirmed membership IDs before admission.
 - Member joins: one hex layer for the key package; links and previews carry the genesis hash and the inviter's checkpoint.
@@ -487,6 +499,7 @@ flowchart LR
 - Content frame v1 with every content domain at `/v1`; RPC frames; epoch envelopes (`epoch-env/v3`); execution intents v2 and schedule declarations with ledger claims; installation reports, staging requests, credential bindings, machine offers, summaries and bootstrap records, and client writer records.
 - Machine-sharing policies with the composite signature and signer bundle inside the sealed plaintext, and the larger frame limit; member-invitation offers with composite signatures.
 - Inventory every signing and verification site (57 non-test verification calls today); remove Ed25519 E2EE signature paths and retire `ed25519-strict` from them.
+- The native engine keyring receives the derived device P-384 key instead of a seed and signs content frame v1 natively.
 - Tag 12 end to end, now that envelopes and staging requests use the new signatures: staging and envelope checks accept it, then staging, read-back, commit, and the remaining devices install the new key.
 
 **Exit:** every phase 4 object signs with P-384 or the composite signature; frame, intent and envelope vectors pass; tag 12 completes a rotation.
@@ -498,6 +511,7 @@ flowchart LR
 - Remote machine pairing commands with the genesis hash, the approving deviceId, its P-384 key and a checkpoint pin; the same-machine handoff; keeping the first command's anchor across takeovers.
 - Every writer, including recovery device R through its credential path, appends or adopts the pending checkpoint before signing its own record when the next position is a checkpoint position.
 - Retire `snapshot/v1`, `head-attest/v1` and the inline invitation snapshot of account pairing.
+- Rename the code's existing uses of "checkpoint" for a caller's pinned head and count, so the word means only tag 13 records.
 - Fork claims: classification, refusal and records, a recheck once an unknown position becomes verifiable, a halt only on the machine owner's own conflicting claim, and recorded resolutions; safety codes with the new digest.
 
 **Exit:** every entry path joins from a checkpoint; recovery completes with only R online when the next position is a checkpoint position; a claim that is unknown at first and conflicts after catch-up is handled; the catch-up and fork scenarios in the verification plan pass.
@@ -558,14 +572,21 @@ Planned verification; all of it is unverified while this is a proposal:
 ## Related notes
 
 The following are partially superseded once this proposal is adopted:
-- [X-Wing HPKE](../../implemented/architecture/2026-12-03-e2ee-xwing-hpke.md): its signature alternative is reversed.
-- [Account personal pairing](2026-11-01-e2ee-account-personal-pairing.md): the automatic comparison path is replaced.
+- [X-Wing HPKE](../../implemented/architecture/2026-12-03-e2ee-xwing-hpke.md): its signature alternative and its client JavaScript fallback are reversed.
+- [Account personal pairing](2026-11-01-e2ee-account-personal-pairing.md): the automatic comparison path, the inline snapshot invitation and the endorser pin are replaced.
 - [Signed execution intents](../../implemented/architecture/2026-11-10-e2ee-signed-execution-intent.md): the record format changes.
 - [iroh transport](../../implemented/architecture/2026-11-10-e2ee-iroh-transport.md): EndpointId is no longer the signing key.
 - [Ledger records](../../implemented/architecture/2026-10-11-e2ee-ledger-records.md): the record envelope, signing and hash domains change.
 - [Format freeze review](2026-10-28-e2ee-format-freeze-review.md): the v1 record format is no longer frozen as reviewed there.
 - [WebAssembly Ed25519](../../implemented/architecture/2026-10-20-e2ee-wasm-ed25519.md): retired from E2EE signature paths once nothing verifies Ed25519 E2EE signatures.
 - [MCP share link delivery](../../implemented/feature/2026-09-16-mcp-share-link-delivery.md): delivery moves from RSA-2048 to X-Wing as `version: 2`.
+- [Current decisions](../../implemented/architecture/2026-10-15-e2ee-current-decisions.md) and [Spec approvals](../../implemented/architecture/2026-10-28-e2ee-spec-approval.md): the approvals listed under Consequences change.
+- [Compact ledger state](2026-10-20-e2ee-compact-ledger-state.md): the shared state encoding becomes the authorization-state digest and snapshot v7.
+- [Machine sharing](2026-10-28-e2ee-machine-sharing.md), [machine ledger binding](2026-10-27-e2ee-machine-ledger-binding.md), [remote machine pairing](../feature/2026-10-27-e2ee-remote-machine-pairing.md) and [machine pairing journal](2026-10-26-e2ee-machine-pairing-journal.md): policy signatures, possession and pairing anchors change.
+- [Team joining](../feature/2026-10-28-e2ee-team-joining-native.md), [open contracts](2026-10-15-e2ee-open-contracts.md) and [realtime contract](2026-10-26-e2ee-realtime-contract.md): joins start from checkpoints, and the iroh key becomes a transport key.
+- [Recovery vault desktop](../feature/2026-10-30-e2ee-recovery-vault-desktop.md): package keys move to format version 2.
+- [Host identity keys](2026-10-10-host-identity-keys.md): the interface adopts the new key set when it is connected.
+- [Personal desktop join](2026-10-26-e2ee-personal-desktop-join.md): fully replaced by checkpoint joins; to be rejected once this proposal is approved.
 
 ## Evidence
 

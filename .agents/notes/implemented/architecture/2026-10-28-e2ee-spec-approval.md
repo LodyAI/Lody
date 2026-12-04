@@ -7,7 +7,7 @@ Translation: current
 
 ## Abstract
 
-Owner Zixuan Chen (zxch3n) approved the listed E2EE Spec revisions on 2026-10-28 and the exact client custody Spec revision below on 2026-10-29. The permission ledger approval covers only confirmed or implemented portions; unresolved format details require separate review before ledger v1 is frozen. Desktop custody requires real-device acceptance before product activation. Client custody approval establishes intent, not platform acceptance. On 2026-10-31 the owner approved the recovery vault Spec revision recorded below, on 2026-11-01 the account-wide personal device pairing increments, and on 2026-11-02 the machine sharing Spec.
+Owner Zixuan Chen (zxch3n) approved the listed E2EE Spec revisions on 2026-10-28 and the exact client custody Spec revision below on 2026-10-29. The permission ledger approval covers only confirmed or implemented portions; unresolved format details require separate review before ledger v1 is frozen. Desktop custody requires real-device acceptance before product activation. Client custody approval establishes intent, not platform acceptance. On 2026-10-31 the owner approved the recovery vault Spec revision recorded below, on 2026-11-01 the account-wide personal device pairing increments, and on 2026-11-02 the machine sharing Spec. A [2026-12-03 proposal](../../proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md) would change several decisions approved below: snapshot join, retained `possess/v2` and the recovery package format, client custody's pure-JavaScript keys, the iroh EndpointId rule and six-digit automatic pairing; these approvals stand until revised Specs are approved.
 
 ## Decision
 

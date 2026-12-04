@@ -7,6 +7,8 @@ Translation: current
 
 Roost 会话历史将从专用桶里的按机器发布流迁入工作区统一流，由 Web 浏览器、手机 WebView、CLI 守护进程通过 `@loro-dev/streams-crdt/effect`（`makeDurableStream`）同步，并供日后的 Rust 原生引擎（`loro-repo-engine` / `loro-repo-crypto`）共同遵守。本规范定稿各端共享的流命名、明文批次编解码、单批大小上限以及 `LSCE v2` + `content-v0` 加密契约；本规范本身不启用第二段加密 Roost 同步，也尚未修订 `specs/native-engine-cloud-e2ee.md` 第 7 节。
 
+格式冻结前，[白皮书 0.21](e2ee/whitepaper.zh.md#42-内容更新) 用内容帧 v1 取代 `content-v0`：签名者字段改为 32 字节 deviceId，Ed25519 签名改为 96 字节 ECDSA-P384 签名，所有内容域从 `/v0` 升到 `/v1`（[提案第 5 节](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#5-设备签名)）。下文的 `content-v0` 字节、Ed25519 签名、`/v0` 域、开销数字和固定测试向量描述的是当前实现。v1 字节在该提案[实施计划](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#实施计划)的第 1 阶段定稿，测试向量随之重新生成。
+
 ## 流标识与桶
 
 - **桶**：Roost 会话历史复用现有工作区桶——普通工作区用 `lody`，加密工作区用 `lody-ec`，不使用专用 Roost 桶。

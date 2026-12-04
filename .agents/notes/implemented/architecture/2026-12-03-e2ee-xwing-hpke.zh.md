@@ -17,7 +17,7 @@ Owner Zixuan Chen（zxch3n）批准在生产格式冻结前将 Lody 固定 HPKE 
 
 - **固定 HPKE 套件：** Base 模式 `(KEM 0x647A / HKDF-SHA256 0x0001 / ChaCha20Poly1305 0x0003)`，info 域为 `lody-e2ee/hpke-epoch/v2\0`，外层 Ed25519 签名域为 `lody-e2ee/epoch-env/v2\0`。不做运行时算法协商，也不允许经典算法降级。
 - **Rust→WASM 主引擎：** `packages/e2ee-core/wasm/xwing-hpke` 通过 `rust-toolchain.toml` 固定稳定版 Rust `1.95.0`，将 `hpke 0.15.2`、`x-wing 0.1.1`（显式开启 `zeroize` 特性并传递启用 `ml-kem/zeroize`、`module-lattice/zeroize` 与 `x25519-dalek/zeroize`）、`ml-kem 0.3.4`、`x25519-dalek 3.0.0`、`chacha20poly1305 0.11.0` 和 `zeroize 1.9.2` 编译为 `wasm32-unknown-unknown`，不使用 `wasm-bindgen` 胶水代码，支持路径重映射的逐字节可复现校验（`build.mjs --check`），直接导出原始符号（`xwing_input`、`xwing_output_ptr`、`xwing_pk_ok`、`xwing_derive_pk`、`xwing_seal`、`xwing_open`、`xwing_wipe`）。选用 `hpke::kem::XWingRejectNonContrib`，确保双后端一致拒绝非贡献型 X25519 点。
-- **纯 JS 回退：** 当 `WebAssembly` 不可用或实例化被策略阻止（例如受限 CSP）时，`@lody/e2ee-core` 回退到 `@noble/post-quantum`（`ml_kem768_x25519`）与基于 `@noble/hashes`/`@noble/ciphers` 的 RFC 9180 Base 模式实现，严格校验 ML-KEM-768 公钥编码（所有 12 位系数严格 `< 3329`）、拒绝非贡献型 X25519 公钥，并通过与 WASM 相同的已知答案校验。
+- **纯 JS 回退：** 当 `WebAssembly` 不可用或实例化被策略阻止（例如受限 CSP）时，`@lody/e2ee-core` 回退到 `@noble/post-quantum`（`ml_kem768_x25519`）与基于 `@noble/hashes`/`@noble/ciphers` 的 RFC 9180 Base 模式实现，严格校验 ML-KEM-768 公钥编码（所有 12 位系数严格 `< 3329`）、拒绝非贡献型 X25519 公钥，并通过与 WASM 相同的已知答案校验。[2026-12-03 提案](../../proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)拟从客户端移除这一回退，没有 WebAssembly 时客户端直接拒绝并给出指引。
 - **Cloudflare Workers 入口：** `@lody/e2ee-core/cloudflare` 与 `ed25519_strict.wasm` 一并静态导入 `wasm/xwing-hpke/xwing_hpke.wasm`，使 `workerd` 无需运行时 Wasm 编译即可运行双模块，并导出 `xwingHpkeWasmActive`。
 - **依赖清理：** 移除 `@hpke/core`、`@hpke/dhkem-x25519`、`@hpke/chacha20poly1305` 及 `patches/@hpke__common@1.10.1.patch`；新增 `@noble/post-quantum` 与位于 `packages/e2ee-core/wasm/xwing-hpke/licenses/` 的编译期 Rust crate 许可证声明。
 
@@ -45,7 +45,7 @@ Owner Zixuan Chen（zxch3n）批准在生产格式冻结前将 Lody 固定 HPKE 
 - **基于 `@hpke/core` 使用 `@hpke/hybridkem-x-wing`：** 上游仍将 X-Wing 扩展标为实验性，并引入独立 JS 密码依赖树，不如统一到 `@lody/e2ee-core` 已采用的 RustCrypto + `@noble` 技术栈。
 - **仅使用纯 JS `@noble/post-quantum`（不含 WASM）：** 可省去 Rust 构建，但热路径 KEM 停留在 JS 且偏离既有 `wasm/ed25519-strict` 的 Rust→WASM 模式。将 `@noble/post-quantum` 仅保留为无 WASM 时的回退，既兼顾受限 CSP/无 WASM 宿主的可移植性，又让主运行时使用带显式 `zeroize` 的常量时间 Rust 实现。
 - **仅预留算法敏捷字段、暂不切换 X-Wing：** 可降低日后迁移成本，但无法保护早期生产环境已发出的 X25519 代次信封免受“先录后解”威胁。
-- **同步将签名迁移至 ML-DSA：** v1 暂不采纳。量子伪造签名属于实时攻击而非先录后解风险，而 ML-DSA 公钥与签名（各约 2.4–3.3 KB）会显著放大每条账本记录、内容帧和 iroh/RPC 消息。先通过创世 `suiteId = 1` 与 R 的独立 `credentialSecret` 做好铺垫，待生态成熟后再平滑演进。后续[提案](../../proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)只针对控制面记录重新考虑这一点，内容帧仍保持小体积。
+- **同步将签名迁移至 ML-DSA：** v1 暂不采纳。量子伪造签名属于实时攻击而非先录后解风险，而 ML-DSA 公钥与签名（各约 2.4–3.3 KB）会显著放大每条账本记录、内容帧和 iroh/RPC 消息。先通过创世 `suiteId = 1` 与 R 的独立 `credentialSecret` 做好铺垫，待生态成熟后再平滑演进。后续[提案](../../proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)重新考虑这一点：账本记录等信任根对象使用 ML-DSA-65 + ECDSA-P384 复合签名，内容帧和其他设备签名改用 ECDSA-P384 取代 Ed25519。
 
 ## 验证与剩余限制
 

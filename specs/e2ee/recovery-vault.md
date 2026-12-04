@@ -1,6 +1,6 @@
 # Recovery vault
 
-Status: draft · pre-freeze X-Wing / credentialSecret revision ([decision note](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.md))
+Status: draft · pre-freeze X-Wing / credentialSecret revision ([decision note](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.md)) and whitepaper 0.21 post-quantum signature revision with package format version 2 ([proposal](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md))
 Previously approved revision: [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#recovery-file-service-locator) · [earlier](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#same-origin-web-recovery)
 Translation: current
 
@@ -8,9 +8,9 @@ Translation: current
 
 ## Approved format boundaries
 
-On 2026-10-28, owner Zixuan Chen (zxch3n) approved only these boundaries, recorded in the [approval note](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md) ([approval update #2032](https://github.com/LodyAI/Lody/pull/2032)). Recovery admission keeps the existing ledger tag 4 and `lody-e2ee/possess/v2\0` bytes; genesis is unchanged. The encrypted recovery package uses `formatVersion: 1` and contains the recovery generation and trusted ledger material; the trust anchor comes from an authenticated package, as [set out below](#trust-anchor). A source locator or a server response alone does not establish that anchor, and no package proves the latest ledger head.
+On 2026-10-28, owner Zixuan Chen (zxch3n) approved only these boundaries, recorded in the [approval note](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md) ([approval update #2032](https://github.com/LodyAI/Lody/pull/2032)). Recovery admission uses the existing ledger tag 4 and needs no genesis change of its own. The encrypted recovery package contains the recovery generation and trusted ledger material; the trust anchor comes from an authenticated package, as [set out below](#trust-anchor). A source locator or a server response alone does not establish that anchor, and no package proves the latest ledger head. That approval kept the `lody-e2ee/possess/v2\0` bytes and `formatVersion: 1`; the proposed [post-quantum signature revision](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#7-possession-evidence-off-the-ledger) replaces both. Like every admission, R's tag 4 admission carries R's key bundle and the digest of R's possession evidence, signed under `lody-e2ee/possess/v3\0`, whose exact bytes travel with the append but stay off the ledger; the package moves to `formatVersion: 2`.
 
-Before recovery is accepted, import R's keys, replay the ledger from the package's genesis, actually decrypt a current-epoch envelope addressed to R and verify the recovered key against its ledger commitment. The R signature binds the encryption public key but alone does not prove possession of its private key. The package version and these boundaries were approved on 2026-10-28; on 2026-10-31 the owner approved this Spec as a whole ([approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#recovery-vault-desktop-integration)). The recovery vault remains outside the MVP. The core package carries `formatVersion: 1` and rejects any other or missing version; `signingPrivate` is the exact 48-byte RFC 8410 PKCS#8 Ed25519 encoding, `encryptionPublic` is the 1,216-byte X-Wing public key, `encryptionPrivate` is the 32-byte X-Wing seed, and `credentialSecret` is an independent 32-byte random secret. Approval does not establish deployed or real-device behavior.
+Before recovery is accepted, import R's keys, replay the ledger from the package's genesis and check that it contains the package's pinned head at its pinned length, actually decrypt a current-epoch envelope addressed to R and verify the recovered key against its ledger commitment. R's possession evidence binds its encryption public key but proves possession only of its two signing keys; only the decrypted envelope proves R holds the encryption private key. Package format version 1 and these boundaries were approved on 2026-10-28; on 2026-10-31 the owner approved this Spec as a whole ([approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#recovery-vault-desktop-integration)). The recovery vault remains outside the MVP. The core package carries `formatVersion: 2` and rejects any other or missing version; version 1 packages are not migrated, because no production E2EE workspace exists. Version 2 stores R's 32-byte signature seed where version 1 stored a 48-byte RFC 8410 PKCS#8 Ed25519 signing key; its other key material is listed under [package keys](#desktop-product-integration). Approval does not establish deployed or real-device behavior.
 
 ## Recovery material and ciphertext
 
@@ -53,10 +53,12 @@ authenticated encrypted header hides purpose and predecessor while the inner
 AEAD binds the full AAD tuple; both layers use fresh random nonces and separate
 HKDF purpose keys. The service never receives workspace identity, roles or keys. Ciphertext
 is immutable under its entryId. A recovery package binds genesis, current
-membership instance, independent R signing/encryption key pairs, generation and
-the origin of trusted genesis/ledger material. The encrypted index binds the same
-workspace/member identity and exact package digest. Import verifies both actual
-public/private key pairs. A decrypted claim does not establish ledger authority.
+membership instance, R's independent device key set, generation, and trusted
+genesis/ledger material (genesis, pinned head and length) with its origin. The
+encrypted index binds the same workspace/member identity and exact package digest.
+Import derives R's signing keys from its signature seed, verifies every actual
+public/private key pair and recomputes R's deviceId. A decrypted claim does not
+establish ledger authority.
 
 ## Concurrency and durable setup
 
@@ -81,33 +83,46 @@ Setup consists of four resumable steps, not a cross-store transaction:
 
 1. Generate an independent workspace R and unlock V through the file or verified PRF.
 2. Encrypt/upload/read back/decrypt its private package; select it through index CAS.
-3. The current active personal device signs the public Recovery admission. Persist
-   the original signed record and intended position before P09 dispatch; reconcile
-   unknown outcomes using these exact bytes. Verify genuine committed membership.
+3. R's new keys sign its possession evidence, and the current active personal device
+   verifies it. If the next position is a checkpoint position, the device first
+   appends or adopts that checkpoint; it then signs the public Recovery admission,
+   which carries R's key bundle and the evidence digest. Persist the original signed
+   record, its exact evidence bytes and intended position before P09 dispatch; the
+   append carries that evidence for the service to verify and retain, and unknown
+   outcomes reconcile using these exact bytes. Verify genuine committed membership.
 4. Open R's current mailbox or committed staged envelope, check commitment and
    recover the complete signed key-history chain. Save/read back protected keys.
 
 The durable journal retains candidate entryId, encrypted index-CAS intent,
-selected entry, original ledger bytes, position and stage. A crash resumes that
+selected entry, original ledger bytes with their evidence, position and stage. A crash resumes that
 identity. Failed candidates cannot be cleaned while any pending intent or current
 index still references them. One workspace's progress does not advance another.
 
 Expose paired, current envelope available and recoverable as separate states.
-Recoverable requires active ledger R, an actually decryptable R package, trusted
-genesis material and a current key whose commitment was checked. Keep last test
+Recoverable requires active ledger R, an actually decryptable R package whose
+genesis is this workspace's genesis and whose pinned head and length lie on the
+device's verified ledger, and a current key whose commitment was checked. Keep last test
 time and tested epoch separately; a successful old test does not cover a later
 epoch. The user may explicitly skip setup after acknowledging recovery-path loss.
 
 ## New-device recovery and retention
 
-A new device decrypts the selected R package, independently verifies the current
-ledger and active R, opens the current key envelope and verifies every historical
-packet. It generates its own independent personal device C. R signs C's
-same-membership personal admission with real proof of possession; persist/retry
-that original record through P09 and verify actual committed C. Continue as C and
-drop temporary R handles and wipe owned secret byte buffers. WebCrypto exposes no
-native-handle zeroization API; adapters must not retain those handles or export
-R into a persistent ordinary device store. C inherits the user's current role.
+A new device decrypts the selected R package, verifies the ledger from the
+package's genesis as [set out below](#trust-anchor), confirms R is active, opens the
+current key envelope and verifies every historical packet. It generates its own
+independent personal device C, whose new keys sign its possession evidence. R
+verifies that evidence and signs C's same-membership personal admission, whose
+append carries it. When C's admission would land on a checkpoint position, R first
+appends that checkpoint through its credential path, or adopts one another writer
+appended. Writing a checkpoint grants no authority and any active device may write
+one, so recovery still needs no online administrator. Persist/retry the original
+record and its evidence through P09 and verify actual committed C. At the 4,096
+active-device cap, C's admission waits until a slot frees; R cannot revoke the lost
+device itself. Continue as C and drop temporary R handles and wipe owned secret
+byte buffers, including R's signature seed. WebCrypto exposes no native-handle
+zeroization API; adapters must not retain those handles, including R's
+non-extractable P-384 keys, or export R into a persistent ordinary device store.
+C inherits the user's current role.
 Revoked R cannot admit another device. Historical sender revocation is not
 silently relaxed for ordinary mailbox envelopes.
 
@@ -156,11 +171,12 @@ setup of a new workspace and per-epoch tests run without the file.
 **Recovery-device authentication.** R's service access credential is derived with
 HKDF-SHA256 from R's independent random 32-byte `credentialSecret` stored in the
 encrypted recovery package, salt = genesis hash and info =
-`lody-e2ee/recovery-credential/v2\0` followed by `membershipId` (decoupled from
-R's Ed25519 signing seed). The personal device registers SHA-256 of the derived
+`lody-e2ee/recovery-credential/v2\0` followed by `membershipId` (independent of
+R's signature seed and signing keys). The personal device registers SHA-256 of the derived
 credential through the existing `credentialHash` field when it appends R's admission.
 On restore the new device derives the same credential from the decrypted package,
-uses it for R's mailbox read and C's admission append, then discards it. Holding
+uses it for R's mailbox read, any checkpoint R appends and C's admission append,
+then discards it. Holding
 R's recovery package already confers R's ledger authority, so the credential adds
 no new capability.
 
@@ -178,11 +194,17 @@ The R-signed admission remains visible in the verified ledger.
 module, as part of [passkey unlock](#passkey-unlock). Windows and Linux
 desktops use the file.
 
-**Package keys.** `signingPrivate` uses the exact 48-byte RFC 8410 PKCS#8 Ed25519
-encoding, `encryptionPublic` is the 1,216-byte X-Wing public key, `encryptionPrivate`
+**Package keys.** Format version 2 stores R's 32-byte signature seed, from which R's
+control key (ML-DSA-65 plus ECDSA-P384) and its ECDSA-P384 device signing key are
+derived as for every device ([proposal §2](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#2-device-keys));
+version 1 stored the exact 48-byte RFC 8410 PKCS#8 Ed25519 signing key as
+`signingPrivate`. `encryptionPublic` is the 1,216-byte X-Wing public key, `encryptionPrivate`
 is the 32-byte X-Wing seed, and `credentialSecret` is an independent 32-byte random
 secret (pre-freeze X-Wing revision; supersedes the earlier 48-byte X25519 PKCS#8
-choice in [#2124](https://github.com/LodyAI/Lody/pull/2124)).
+choice in [#2124](https://github.com/LodyAI/Lody/pull/2124)). R's key bundle and
+deviceId also include an Ed25519 transport key, which R's role does not use. The exact
+version 2 layout, including how it carries that key, is not yet specified; it is fixed
+with the independent version 2 vectors in phase 2 of the [implementation plan](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#implementation-plan).
 
 **Service and current gap.** The service stores only opaque immutable entries and
 the index CAS declared in `packages/cloud-api`, isolated per account. CAS checks in
@@ -274,7 +296,7 @@ lists each passkey (entry ID, credential ID, label), and CAS references those en
 so the service refuses to delete a listed wrap as unreferenced. A vault holds at most
 eight passkeys. Enrollment wraps, uploads, reads back, decrypts, commits the index, and
 only then reports success. The index addition is a vault-side change made before any
-production vault exists. It does not change `formatVersion: 1`, the recovery file or
+production vault exists. It does not change the package format, the recovery file or
 any ledger record.
 
 **Opening without the file.** The ceremony sends an empty `allowCredentials`. The
@@ -333,7 +355,7 @@ suspected passkey or sync-account compromise is treated like a leaked file: repl
 vault and R, and revoke the old R. Sync means the provider account joins the trust base,
 so its takeover plus Lody account access can open V.
 
-**Unchanged.** Ledger records and `formatVersion: 1` are unchanged. A passkey grants
+**Unchanged.** Passkeys change neither ledger records nor the package format. A passkey grants
 R's existing authority and nothing more. Restore notifications, with no forced
 replacement, approval or cooldown, apply the same way and name the passkey path.
 Recovery and passkey work proceed in parallel with the MVP but are not part of its
@@ -361,10 +383,15 @@ ledger change, because the genesis record already binds the workspace.
 
 **Restore flow.** The client authenticates the vault, takes the genesis from the package,
 verifies the ledger, then has R admit the new device. Ledger verification replays the
-complete signed history from that genesis. The history must contain the package's `head`
-and `length` checkpoint and must show R active; a shorter or forked history stops. The
-client must also decrypt R's current-epoch envelope and check the recovered key against
-its ledger commitment. Retained state exported from another device is still not trust.
+complete signed history from that genesis, recomputing every checkpoint's state digest on
+the way. Restore does not start from a checkpoint as a new device's join does: the package
+holds genesis and a pinned head and length, not the authorization state there. The replay reads archived
+and hot records by position in resumable pages with no total cap, and needs no online
+administrator ([proposal §8](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#8-checkpoints-joins-and-catch-up)).
+The history must contain the package's pinned `head` at its pinned `length` and must show
+R active; a shorter or forked history stops. The client must also decrypt R's
+current-epoch envelope and check the recovered key against its ledger commitment.
+Retained state exported from another device is still not trust.
 
 **Why this is enough.** A package is a sealed note from the user's own earlier device to
 their later one. That device verified the workspace before writing it, and only a holder
@@ -412,8 +439,8 @@ vault. The device then:
 
 The new vault needs no V from the old one. The device finds each old R in the verified
 ledger: an active recovery device of this membership that is not the new package's R.
-Admission and revocation use existing ledger records, so the ledger format and
-`formatVersion: 1` do not change. The flow is default-off behind the same gates.
+Admission and revocation use existing ledger records, so replacement changes neither
+the ledger format nor the package format. The flow is default-off behind the same gates.
 
 **Failure.** Until step 4 starts, the old vault and file work exactly as before, and a
 failure leaves the unfinished vault in the `replacing` state. Steps run from durable local
@@ -533,7 +560,10 @@ written by an independent generator, fixes the recovery file, the file-wrap, prf
 workspace-entry and index ciphertexts, the `formatVersion: 1` package and the passkey
 index, with inputs that must be rejected. `recovery-package.test.ts` opens it through
 the recovery file and through a passkey PRF. Its nonces are fixed only for
-reproducibility.
+reproducibility. This code and vector predate the post-quantum signature revision: they
+fix `formatVersion: 1` with an Ed25519 signing key, and nothing implements version 2,
+possession evidence or R's checkpoint appends yet. Version 2 vectors come from the
+independent generator in the proposal's [implementation plan](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#implementation-plan).
 
 Inspected and executed on 2026-11-23 against synthetic services only: `openRecoveryVault`
 takes the caller's locator and rejects a different file locator as `locator-mismatch`

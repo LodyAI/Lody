@@ -7,6 +7,8 @@ Translation: current
 
 Roost session history moves from per-machine publication streams in a dedicated bucket to a shared workspace stream synchronized through `@loro-dev/streams-crdt/effect` (`makeDurableStream`) across web browsers, mobile WebViews, the CLI daemon, and the future Rust native engine (`loro-repo-engine` / `loro-repo-crypto`). This specification fixes the stream naming, plaintext batch framing, size ceilings, and `LSCE v2` + `content-v0` encryption contract shared by all implementations. It does not enable Stage 2 encrypted Roost sync or replace `specs/native-engine-cloud-e2ee.md` §7 yet.
 
+Before the format freeze, [whitepaper 0.21](e2ee/whitepaper.md#42-content-updates) replaces `content-v0` with content frame v1: a 32-byte deviceId signer field, a 96-byte ECDSA-P384 signature instead of Ed25519, and every content domain moved from `/v0` to `/v1` ([proposal §5](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#5-device-signatures)). The `content-v0` bytes, Ed25519 signatures, `/v0` domains, overhead figures and fixed vector below describe the current implementation. Phase 1 of the proposal's [implementation plan](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#implementation-plan) fixes the v1 bytes, and the vector is regenerated from them.
+
 ## Stream identity and buckets
 
 - **Buckets**: Roost session history uses the existing workspace buckets — `lody` for ordinary workspaces and `lody-ec` for encrypted workspaces — never a dedicated Roost bucket.

@@ -1,6 +1,7 @@
 # Encrypted machine sharing
 
-Status: approved · [approval](https://github.com/LodyAI/Lody/pull/2228) (merge `9b24c65ee`) · [record](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#machine-sharing)
+Status: draft · whitepaper 0.21 post-quantum policy signature revision ([proposal](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md))
+Previously approved revision: [approval](https://github.com/LodyAI/Lody/pull/2228) (merge `9b24c65ee`) · [record](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#machine-sharing)
 Translation: current
 
 [中文](machine-sharing.zh.md)
@@ -13,7 +14,13 @@ default. A machine's owner may share it with the team, project by project.
 ## Who can grant access
 
 - Only the machine's owner, by signing the complete sharing policy on one of
-  their active personal devices.
+  their active personal devices. Because a policy grants execution, it carries a
+  [control signature](whitepaper.md#2-key-architecture) (composite ML-DSA-65 +
+  ECDSA-P384) and the signer's full public keys. A verifier recomputes the
+  deviceId from those keys and checks it against the devices ever admitted in its
+  verified ledger state, so the policy stays verifiable after that device is
+  revoked. The policy travels in an encrypted frame that keeps its outer device
+  signature, which the server checks without decrypting.
 - The server, workspace Owners/Admins and other members cannot share someone
   else's machine; they see the policy read-only.
 - Sharing is not recorded in the membership ledger.
@@ -47,8 +54,8 @@ withholding the newer policy could delay it. The owner accepted this risk on
 
 - A removed and re-paired machine is a new _generation_ (a fresh identity in the
   ledger). It starts private with no old grants; the owner must share it again.
-- Atomic key replacement (swapping the machine's key without removal) keeps the
-  same generation and its policy.
+- Atomic key replacement (swapping the machine's keys, and so its deviceId,
+  without removal) keeps the same generation and its policy.
 
 ## Out of scope
 
@@ -78,3 +85,6 @@ No two-member, two-machine product run is claimed.
   [host](../../packages/e2ee-machine-sharing/test/host.test.ts),
   [visibility](../../packages/components/tests/encrypted-shared-machines.test.ts),
   [CLI execution](../../apps/cli/tests/session-execution-service.test.ts).
+- Gap: the control signature and signer keys are proposed, not implemented;
+  current code authenticates a policy only by its encrypted frame's Ed25519
+  device signature ([proposal §5](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#5-device-signatures)).

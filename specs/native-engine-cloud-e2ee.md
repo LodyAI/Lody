@@ -1,6 +1,7 @@
 # Cloud sync and encrypted workspaces on the native engine
 
-Status: approved · [approval](https://github.com/LodyAI/Lody/pull/2955#issuecomment-7028570219)
+Status: draft · whitepaper 0.21 post-quantum content frame and signing-key revision ([proposal](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md))
+Previously approved revision: [approval](https://github.com/LodyAI/Lody/pull/2955#issuecomment-7028570219)
 Translation: current
 
 [中文](native-engine-cloud-e2ee.zh.md)
@@ -25,7 +26,9 @@ The owner gave these on 2026-11-20, and this document does not reopen them.
 1. The engine seals, signs and opens encrypted content with the SDK keyring.
    Core installs keys and the device signing seed into it through one dedicated
    path, and provides no general export. The data process is trusted, so an
-   extra holder is acceptable.
+   extra holder is acceptable. Under whitepaper 0.21 the signing material
+   installed is the device P-384 key that core derives, never the signature
+   seed (§5).
 2. Encrypted workspaces ship before plaintext cloud workspaces.
 3. Writer-bound connections (K1) are a phase 1 prerequisite. Peer-process
    verification is not planned.
@@ -46,11 +49,16 @@ formats**:
 - length-prefixed update appends, the shared snapshot codec and HEAD/bootstrap
   catch-up;
 - for encrypted workspaces, LSCE v2 with provider headers `[3]`/`[4]`, the
-  loro-repo room AAD wrapper over namespace `lody-e2ee:<genesis>`, and
-  content-v0 frames.
+  loro-repo room AAD wrapper over namespace `lody-e2ee:<genesis>`, and the
+  current E2EE content frame. That is content-v0 today;
+  [whitepaper 0.21](e2ee/whitepaper.md#42-content-updates) replaces it before
+  the format freeze with content frame v1 (deviceId signers, ECDSA-P384
+  signatures).
 
 No existing wire or persisted format changes. Nothing in this design requires
-one. Because the formats match:
+one. The post-quantum revision changes the content frame for every client, not
+because of this design; the engine writes the same frame as the JS client.
+Because the formats match:
 
 - **Cloud data is not migrated.** Old and new clients write the same streams,
   and convergence is the ordinary Loro/Flock merge it is today.
@@ -140,8 +148,8 @@ uploaded, so the legacy path uploads them.
 ### 5. Encrypted workspaces: the engine does the crypto
 
 The engine seals, signs and opens content itself, using the SDK keyring
-(`LodyKeyringProtector`: LSCE v2, the `[3]`/`[4]` headers and content-v0). No
-crypto reverse RPC remains.
+(`LodyKeyringProtector`: LSCE v2, the `[3]`/`[4]` headers and the content frame
+of section 1). No crypto reverse RPC remains.
 
 Core in main and the daemon keeps every authority decision: ledger
 verification, key receipt and distribution, rotation, recovery and machine
@@ -154,7 +162,9 @@ material when its state changes.
 - the verified epoch keys, excluding abandoned epochs;
 - the seal epoch;
 - every historically admitted device public key;
-- this process's writer signing seed, if the device may write.
+- this process's device P-384 signing key, if the device may write. Core
+  derives it from the signature seed and never installs the seed, so the engine
+  cannot derive the control key or produce a control signature.
 
 **Who installs.** Electron main installs for the personal device and the daemon
 for its machine identity. A renderer never installs anything and never
@@ -184,11 +194,11 @@ frames stay readable as core requires. Rows written before keys arrive wait in
 - **One channel.** Keys travel only from main or the daemon to the engine, in
   binary frames. They never pass through a renderer, disk, JSON or logs.
 - **Writer-bound connections (K1).** Only the connection that installed a
-  writer's seed can seal content as that writer. Another local process has no
-  seed to install and cannot use one installed by someone else.
+  writer's signing key can seal content as that writer. Another local process
+  has no key to install and cannot use one installed by someone else.
 
-**Accepted cost.** The host is a third process holding keys and device seeds in
-memory. The owner accepts this because the data process is trusted and managed
+**Accepted cost.** The host is a third process holding keys and device signing
+keys in memory. The owner accepts this because the data process is trusted and managed
 by Lody. Its one mitigation is that the host process disables core dumps and
 attaches no crash reporter.
 
@@ -228,7 +238,8 @@ approved by owner decision 1).
 export":
 
 > The single exception is `installIntoEngineKeyring`. It copies verified epoch
-> keys, admitted public keys and the caller's own writer seed only into the
+> keys, admitted public keys and the caller's own device signing key (never
+> the signature seed) only into the
 > local native engine connection of the same installation, in binary install
 > frames. It wipes every copy afterwards. The engine exposes content sealing
 > and opening only: it never signs ledger or governance records, never returns
@@ -307,8 +318,8 @@ of Lody domain concepts.
 
 | ID | Blocks | Primitive (draft) |
 | -- | ------ | ----------------- |
-| K0 | E2EE | **Host-resident keyring.** Today `ContentKeyring` runs in the napi client process, and the host protocol has no install request. Add install requests in binary frames: `keyringConfigure(ns, genesis)`, `keyringInstallEpoch`, `keyringSetSigner(ns, writer, seed)`, `keyringAdmit` and `keyringClear`. The host zeroizes on clear, drop, handoff and exit, and no request returns key material. |
-| K1 | E2EE | **Writer-bound connections.** Only the connection that installed writer W's seed may write or seal as W. |
+| K0 | E2EE | **Host-resident keyring.** Today `ContentKeyring` runs in the napi client process, and the host protocol has no install request. Add install requests in binary frames: `keyringConfigure(ns, genesis)`, `keyringInstallEpoch`, `keyringSetSigner(ns, writer, signingKey)`, `keyringAdmit` and `keyringClear`. The host zeroizes on clear, drop, handoff and exit, and no request returns key material. |
+| K1 | E2EE | **Writer-bound connections.** Only the connection that installed writer W's signing key may write or seal as W. |
 | K2 | E2EE | **Seal policy separate from admission:** `keyringSetSealEpoch(ns, epoch)` and `keyringHoldSealing(ns, writer)` / `release`. A hold keeps admission and older epochs, unlike `revokeWriterPubkey`. |
 | S1 | cloud | Per-room live interest and pull: `setRoomInterest(ns, rooms, {live})` and `syncRooms(ns, rooms)`. Fix the binary Loro-update subscription so that it counts as interest. |
 | S2 | cloud | The token reply carries `{token, expiresAt?, baseUrl?, bucket?, shardUrls?}`. Refresh the token before it expires. Encrypted content tokens last 8 minutes and carry their own bucket. |
@@ -345,7 +356,7 @@ None.
     permission checks, no format change, availability first.
   - Owner decisions 1–4 given in the coordinating session on 2026-11-20 and
     recorded on [#2955](https://github.com/LodyAI/Lody/pull/2955).
-  - The owner approved this revision (`f4bd8d1c0`) on 2026-11-20 ([record](https://github.com/LodyAI/Lody/pull/2955#issuecomment-7028570219)).
+  - The owner approved the previous revision (`f4bd8d1c0`) on 2026-11-20 ([record](https://github.com/LodyAI/Lody/pull/2955#issuecomment-7028570219)).
 - **Inspected.**
   - The native stack: draft PRs #2902–#2942 (top `native-desktop-acceptance-fixes`
     @ `840f6d05`) and its design doc `.agents/docs/native-workspace-meta.md`.

@@ -7,7 +7,7 @@ Translation: current
 
 ## Abstract
 
-Machine preparation previously recreated public proofs on retry, and activation checked the machine key without remembering which personal frontend approved it. The existing same-user socket now carries the main process's frontend key and pairing session through preparation and activation. A scoped local journal retains exact context, proofs and the accepted ledger record; core authenticates the complete record chain before the receiver can install a key. This is preparation for remote pairing, not a remote command or credential protocol: independent authentication of a future command, service credentials and location policy remain unresolved.
+Machine preparation previously recreated public proofs on retry, and activation checked the machine key without remembering which personal frontend approved it. The existing same-user socket now carries the main process's frontend key and pairing session through preparation and activation. A scoped local journal retains exact context, proofs and the accepted ledger record; core authenticates the complete record chain before the receiver can install a key. This is preparation for remote pairing, not a remote command or credential protocol: independent authentication of a future command, service credentials and location policy remain unresolved. A [2026-12-03 proposal](2026-12-03-e2ee-pq-signatures-and-checkpoints.md) would add the desktop's latest verified checkpoint to this same-user handoff, so activation replays from that checkpoint rather than authenticating the complete chain from genesis.
 
 ## Responsibility and lifecycle
 
