@@ -62,6 +62,22 @@ From `signatureSeed`, derive the three signing private keys using HKDF-SHA-512 w
 | `controlP384Raw` ($c$) | `lody-e2ee/key/control-p384/v1\0` | 56 B | Big-endian $c \mapsto d = (c \bmod (n - 1)) + 1$ (FIPS 186-5) | `controlP384PublicKey` (`97 B`, SEC1 uncompressed) |
 | `deviceP384Raw` ($c$) | `lody-e2ee/key/device-p384/v1\0` | 56 B | Big-endian $c \mapsto d = (c \bmod (n - 1)) + 1$ (FIPS 186-5) | `signingPublicKey` (`97 B`, SEC1 uncompressed) |
 
+**P-384 private-key PKCS#8 encoding (`185 B`, RFC 5915 / OpenSSL DER):**
+When the WebAssembly module emits a derived P-384 private key for WebCrypto `importKey('pkcs8', ...)`, it uses the exact 185-byte DER `PrivateKeyInfo` matching OpenSSL:
+- Outer `AlgorithmIdentifier` carries `id-ecPublicKey` (`1.2.840.10045.2.1`) and `secp384r1` (`1.3.132.0.34`).
+- Inner RFC 5915 `ECPrivateKey` **omits** `[0] parameters` (already present in `AlgorithmIdentifier`) and **includes** `[1] publicKey` (the 97-byte SEC1 uncompressed point, required by WebKit):
+  ```text
+  P384Pkcs8 (185 B) =
+    30 81 b6                                                 // PrivateKeyInfo SEQUENCE (182 B)
+    02 01 00                                                 // version = 0
+    30 10 06 07 2a 86 48 ce 3d 02 01 06 05 2b 81 04 00 22    // AlgorithmIdentifier (id-ecPublicKey, secp384r1)
+    04 81 9e                                                 // privateKey OCTET STRING (158 B)
+      30 81 9b                                               // ECPrivateKey SEQUENCE (155 B)
+        02 01 01                                             // version = 1
+        04 30 <scalar d, 48 B big-endian>                    // privateKey
+        a1 64 03 62 00 <publicKey, 97 B SEC1 uncompressed>   // [1] publicKey BIT STRING
+  ```
+
 ### 2.2 NIST P-384 Parameters and Strict Preflight
 
 Verifiers MUST run strict input checks before invoking any cryptographic library, ensuring identical acceptance across WebCrypto, WebAssembly, and JavaScript:
@@ -88,7 +104,7 @@ Constructed per RFC 10073 `id-MLDSA65-ECDSA-P384-SHA512`:
 
 - `Prefix` = `"CompositeAlgorithmSignatures2025"` (32 ASCII bytes, no NUL).
 - `Label` = `"COMPSIG-MLDSA65-ECDSA-P384-SHA512"` (33 ASCII bytes, no NUL).
-- `ctx` = object's Lody domain string (including trailing `\0`), with `0 <= len(ctx) <= 255`.
+- `ctx` = object's Lody domain string (including trailing `\0`), with `0 <= len(ctx) <= 255`. Per RFC 10073, `len(ctx)` is encoded as a single byte (`u8`); both signers and verifiers MUST reject `len(ctx) > 255` and MUST NEVER truncate `ctx`.
 - `M` = bare canonical encoding of the signed object (without prepending `ctx`).
 - Message representative:
   ```text
@@ -96,11 +112,12 @@ Constructed per RFC 10073 `id-MLDSA65-ECDSA-P384-SHA512`:
   ```
 - **Component 1 (ML-DSA-65)**: FIPS 204 pure ML-DSA-65 signing/verifying `M'` with ML-DSA context string `Label` (33 bytes). Output: `mldsaSignature` (`3,309 B`).
 - **Component 2 (ECDSA-P384)**: ECDSA-P384 with SHA-384 signing/verifying `M'`, normalized to low-S, encoded as fixed `r(48 B) || s(48 B)`. Output: `ecdsaSignature` (`96 B`).
+- **Determinism**: in production, signers MAY use ML-DSA hedged (randomized) mode and randomized ECDSA, requiring only that the ECDSA component is low-S; verifiers MUST accept any valid low-S composite signature. Independent test vectors fix deterministic signing (ML-DSA deterministic mode + RFC 6979 deterministic ECDSA) for reproducibility.
 - **Wire encoding (`3,405 B`)**:
   ```text
   controlSignature = mldsaSignature(3,309 B) || ecdsaSignature(96 B)
   ```
-- **Verification**: check exact lengths (`controlPublicKey` = 2,049 B, `controlSignature` = 3,405 B), run strict P-384 public-key and low-S signature preflight, then verify both ML-DSA-65 and ECDSA-P384 over `M'`. Verification succeeds if and only if both succeed.
+- **Verification**: check exact lengths (`controlPublicKey` = 2,049 B, `controlSignature` = 3,405 B) and `len(ctx) <= 255`, run strict P-384 public-key and low-S signature preflight, then verify both ML-DSA-65 and ECDSA-P384 over `M'`. Verification succeeds if and only if both succeed.
 - *(Note: RFC 10073 encodes the ECDSA component in ASN.1 DER; Lody uses fixed 96-byte `r||s`. Standard RFC 10073 test vectors are checked after DER ↔ `r||s` conversion.)*
 
 ### 2.4 Device Signature (`96 B`)
@@ -108,6 +125,7 @@ Constructed per RFC 10073 `id-MLDSA65-ECDSA-P384-SHA512`:
 - Algorithm: ECDSA-P384 with SHA-384.
 - Signed input: `domain || encoding` (where `domain` includes its trailing `\0`).
 - Wire encoding: fixed 96-byte `r(48 B big-endian) || s(48 B big-endian)`, normalized to low-S.
+- Determinism: in production, randomized ECDSA (e.g. WebCrypto) is permitted provided the output is normalized to low-S; verifiers MUST accept any valid low-S signature. Independent test vectors use RFC 6979 deterministic ECDSA for reproducibility.
 - Verification: run strict P-384 public-key and low-S signature preflight, then verify ECDSA-P384-SHA384 over `domain || encoding`.
 
 ---

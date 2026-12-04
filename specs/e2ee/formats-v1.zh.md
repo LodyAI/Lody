@@ -62,6 +62,22 @@ Translation: current
 | `controlP384Raw`（$c$） | `lody-e2ee/key/control-p384/v1\0` | 56 B | 大端整数 $c \mapsto d = (c \bmod (n - 1)) + 1$（FIPS 186-5） | `controlP384PublicKey`（`97 B`，SEC1 非压缩） |
 | `deviceP384Raw`（$c$） | `lody-e2ee/key/device-p384/v1\0` | 56 B | 大端整数 $c \mapsto d = (c \bmod (n - 1)) + 1$（FIPS 186-5） | `signingPublicKey`（`97 B`，SEC1 非压缩） |
 
+**P-384 私钥的 PKCS#8 编码（`185 B`，RFC 5915 / OpenSSL DER）：**
+WebAssembly 模块输出派生后的 P-384 私钥供 WebCrypto `importKey('pkcs8', ...)` 导入时，采用与 OpenSSL 输出一致的精确 185 字节 DER `PrivateKeyInfo`：
+- 外层 `AlgorithmIdentifier` 携带 `id-ecPublicKey`（`1.2.840.10045.2.1`）与 `secp384r1`（`1.3.132.0.34`）。
+- 内层 RFC 5915 `ECPrivateKey` **不带** `[0] parameters`（外层 `AlgorithmIdentifier` 已指定曲线），但**必须带上** `[1] publicKey`（97 字节 SEC1 非压缩公钥，否则 WebKit 拒绝导入）：
+  ```text
+  P384Pkcs8 (185 B) =
+    30 81 b6                                                 // PrivateKeyInfo SEQUENCE (182 B)
+    02 01 00                                                 // version = 0
+    30 10 06 07 2a 86 48 ce 3d 02 01 06 05 2b 81 04 00 22    // AlgorithmIdentifier (id-ecPublicKey, secp384r1)
+    04 81 9e                                                 // privateKey OCTET STRING (158 B)
+      30 81 9b                                               // ECPrivateKey SEQUENCE (155 B)
+        02 01 01                                             // version = 1
+        04 30 <标量 d，48 B 大端>                             // privateKey
+        a1 64 03 62 00 <公钥，97 B SEC1 非压缩>                // [1] publicKey BIT STRING
+  ```
+
 ### 2.2 NIST P-384 参数与严格前置校验
 
 验证器在调用任何密码库之前必须执行严格输入校验，确保 WebCrypto、WebAssembly 与 JavaScript 接受完全一致的输入集合：
@@ -88,7 +104,7 @@ Translation: current
 
 - `Prefix` = `"CompositeAlgorithmSignatures2025"`（32 字节 ASCII，无 NUL）。
 - `Label` = `"COMPSIG-MLDSA65-ECDSA-P384-SHA512"`（33 字节 ASCII，无 NUL）。
-- `ctx` = 对象的 Lody 域字符串（含末尾 `\0`），满足 `0 <= len(ctx) <= 255`。
+- `ctx` = 对象的 Lody 域字符串（含末尾 `\0`），满足 `0 <= len(ctx) <= 255`。按 RFC 10073，`len(ctx)` 编码为单字节（`u8`），`ctx` 最长 255 字节；超长时签名方与验证方均必须拒绝，绝不可截断。
 - `M` = 被签名对象的裸规范编码（不前置 `ctx`）。
 - 消息代表值：
   ```text
@@ -96,11 +112,12 @@ Translation: current
   ```
 - **分量 1（ML-DSA-65）**：FIPS 204 纯 ML-DSA-65 对 `M'` 签名/验签，ML-DSA 上下文字符串为 `Label`（33 字节）。输出 `mldsaSignature`（`3,309 B`）。
 - **分量 2（ECDSA-P384）**：ECDSA-P384 + SHA-384 对 `M'` 签名/验签，规范化为 low-S，编码为定长 `r(48 B) || s(48 B)`。输出 `ecdsaSignature`（`96 B`）。
+- **确定性**：生产环境允许 ML-DSA 使用 hedged（带随机数）模式、ECDSA 使用随机签名，仅要求 ECDSA 分量为 low-S；验证方必须接受任意有效的 low-S 复合签名。独立测试向量固定使用确定性签名（ML-DSA 确定性模式 + RFC 6979 确定性 ECDSA）以保证可复现。
 - **线缆编码（`3,405 B`）**：
   ```text
   controlSignature = mldsaSignature(3,309 B) || ecdsaSignature(96 B)
   ```
-- **验证**：检查精确长度（`controlPublicKey` = 2,049 B，`controlSignature` = 3,405 B），执行严格 P-384 公钥与 low-S 签名前置校验，再对 `M'` 同时验证 ML-DSA-65 与 ECDSA-P384。两个分量均通过方为有效。
+- **验证**：检查精确长度（`controlPublicKey` = 2,049 B，`controlSignature` = 3,405 B）及 `len(ctx) <= 255`，执行严格 P-384 公钥与 low-S 签名前置校验，再对 `M'` 同时验证 ML-DSA-65 与 ECDSA-P384。两个分量均通过方为有效。
 - *（注：RFC 10073 对 ECDSA 分量使用 ASN.1 DER 编码；Lody 刻意采用定长 96 字节 `r||s`，对照 RFC 10073 标准测试向量时在 DER 与 `r||s` 之间转换。）*
 
 ### 2.4 设备签名（`96 B`）
@@ -108,6 +125,7 @@ Translation: current
 - 算法：ECDSA-P384 + SHA-384。
 - 签名输入：`domain || encoding`（`domain` 含末尾 `\0`）。
 - 线缆编码：定长 96 字节 `r(48 B 大端) || s(48 B 大端)`，规范化为 low-S。
+- 确定性：生产环境允许随机 ECDSA（例如 WebCrypto），仅要求输出规范化为 low-S；验证方必须接受任意有效的 low-S 签名。独立测试向量固定使用 RFC 6979 确定性 ECDSA 以保证可复现。
 - 验证：执行严格 P-384 公钥与 low-S 签名前置校验，再对 `domain || encoding` 验证 ECDSA-P384-SHA384。
 
 ---
