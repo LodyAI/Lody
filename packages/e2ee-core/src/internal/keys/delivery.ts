@@ -78,7 +78,7 @@ export const prepareEpochDelivery = Effect.fnUntraced(function* <E, R>(input: {
   const saved = yield* outbox.load(slot);
   let frame: Uint8Array;
   if (saved) {
-    if (!(saved instanceof Uint8Array) || saved.length < 1 || saved.length > 512)
+    if (!(saved instanceof Uint8Array) || saved.length < 1 || saved.length > 2048)
       return yield* new DeliveryError({ reason: 'corrupt' });
     frame = new Uint8Array(saved);
   } else {
@@ -90,7 +90,7 @@ export const prepareEpochDelivery = Effect.fnUntraced(function* <E, R>(input: {
       ledger: currentLedger,
     });
     const original = yield* outbox.saveOriginal(slot, proposed);
-    if (!(original instanceof Uint8Array) || original.length < 1 || original.length > 512)
+    if (!(original instanceof Uint8Array) || original.length < 1 || original.length > 2048)
       return yield* new DeliveryError({ reason: 'corrupt' });
     frame = new Uint8Array(original);
   }

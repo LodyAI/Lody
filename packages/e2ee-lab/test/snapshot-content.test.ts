@@ -3,6 +3,7 @@ import Database from 'better-sqlite3';
 import { Deferred, Effect, Exit, Fiber, Result, Scope } from 'effect';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { setEd25519WasmEnabled } from '@lody/e2ee-core/internal';
+import { xwingPk } from './ledger-fixture';
 import { StreamsClient } from '@loro-dev/streams-client';
 import { Bytes } from '@lody/e2ee-core';
 import {
@@ -39,7 +40,7 @@ describe('current content-v0 protected snapshots with the released SDK', () => {
               const genesis = yield* signGenesisRecord({
                 userId: ok(Bytes.userId(new Uint8Array(32).fill(92))),
                 membershipId: f.membership,
-                encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(93))),
+                encryptionPublicKey: xwingPk(93),
                 initialKey: ok(Bytes.epochKey(material)),
                 signer: f.owner,
               });
@@ -294,7 +295,7 @@ describe('on the Web Crypto fallback (no WebAssembly verifier)', () => {
               const genesis = yield* signGenesisRecord({
                 userId: ok(Bytes.userId(new Uint8Array(32).fill(63))),
                 membershipId: ok(Bytes.membershipId(new Uint8Array(16).fill(64))),
-                encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(65))),
+                encryptionPublicKey: xwingPk(65),
                 initialKey: old,
                 signer: owner,
               });
@@ -525,7 +526,7 @@ it('reopens an uncertain snapshot and confirms only its original bytes; older re
           const genesis = yield* signGenesisRecord({
             userId: ok(Bytes.userId(new Uint8Array(32).fill(102))),
             membershipId: f.membership,
-            encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(103))),
+            encryptionPublicKey: xwingPk(103),
             initialKey: ok(Bytes.epochKey(secret)),
             signer: f.owner,
           });

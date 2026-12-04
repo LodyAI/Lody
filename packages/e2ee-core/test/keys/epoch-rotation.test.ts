@@ -1,5 +1,11 @@
 import Database from 'better-sqlite3';
-import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
+import {
+  createHash,
+  createPrivateKey,
+  createPublicKey,
+  generateKeyPairSync,
+  sign,
+} from 'node:crypto';
 import { runNativeChild } from '../native-child';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -8,7 +14,14 @@ import { fileURLToPath } from 'node:url';
 import { Context, Deferred, Effect, Exit, Fiber, Layer, Result, Scope } from 'effect';
 import { afterEach, describe, expect, it } from 'vitest';
 import * as Bytes from '../../src/internal/foundation/bytes';
-import { decodeCbor, encodeCbor } from '../../src/internal/foundation/cbor';
+import {
+  decodeCbor,
+  decodeRetainedCbor,
+  encodeCbor,
+  encodeRetainedCbor,
+  MAX_SNAPSHOT_BYTES,
+  type CborValue,
+} from '../../src/internal/foundation/cbor';
 import { disposeEpochKey } from '../../src/internal/foundation/epoch-key';
 import {
   decodeRecord,
@@ -58,6 +71,8 @@ import { makeSqliteKeyDistribution } from './harness';
 import { makeSqliteKeyMailbox } from '@lody/e2ee-core/adapters/node-sqlite';
 import { makeSqliteRecipientMailbox } from './harness';
 import { envelopeFixture, recipientPair } from './fixture';
+import { deriveXWingPublicKey } from '../../src/internal/crypto/xwing';
+import { createEncryptionHandle } from '../../src/internal/foundation/encryption-handle';
 import { synthetic } from './protection-fixture';
 import { makeWorkspaceControlHandle } from '../../src/internal/testing/workspace';
 const ok = Result.getOrThrow;
@@ -80,22 +95,7 @@ function memberDevice(seed: number) {
   return {
     publicKey,
     encryptionPublicKey: ok(
-      Bytes.encryptionPublicKey(
-        new Uint8Array(
-          createPublicKey(
-            createPrivateKey({
-              key: Buffer.concat([
-                Buffer.from('302e020100300506032b656e04220420', 'hex'),
-                Buffer.alloc(32, seed),
-              ]),
-              format: 'der',
-              type: 'pkcs8',
-            })
-          )
-            .export({ format: 'der', type: 'spki' })
-            .subarray(-32)
-        )
-      )
+      Bytes.encryptionPublicKey(deriveXWingPublicKey(new Uint8Array(32).fill(seed))!)
     ),
     signBytes: (message: Uint8Array) => new Uint8Array(sign(null, message, privateKey)),
     signer: {
@@ -285,7 +285,14 @@ function fixture(kind: 0 | 1 | 2 = 0, activeDevices = 2) {
       return db
         .prepare('SELECT * FROM epoch_rotation_candidates ORDER BY rowid DESC LIMIT 1')
         .get() as
-        | { record: Buffer; blob: Buffer; outcome: string | null; consumed: number; epoch: number }
+        | {
+            record: Buffer;
+            envelopes: Buffer;
+            blob: Buffer;
+            outcome: string | null;
+            consumed: number;
+            epoch: number;
+          }
         | undefined;
     } finally {
       db.close();
@@ -947,14 +954,9 @@ describe('durable local epoch rotation', () => {
   it('includes a genuine Guest personal device in the complete poststate group and opens its real HPKE frame', async () => {
     const f = fixture(),
       guest = memberDevice(47);
-    const pair = (await crypto.subtle.generateKey({ name: 'X25519' }, true, [
-      'deriveBits',
-    ])) as CryptoKeyPair;
-    const encryptionPublicKey = ok(
-      Bytes.encryptionPublicKey(
-        new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey))
-      )
-    );
+    const guestEncryption = ok(createEncryptionHandle(new Uint8Array(32).fill(47)));
+    const pair = guestEncryption.encryption;
+    const encryptionPublicKey = guestEncryption.enc;
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
@@ -2219,4 +2221,158 @@ describe('durable local epoch rotation', () => {
       )
     );
   });
+
+  it('persists, reopens, and resumes an X-Wing rotation candidate above the old 2 MiB limit', async () => {
+    const f = fixture(0, 1);
+    const saved = ok(exportVerifiedState(f.view()));
+    const root = ok(decodeRetainedCbor(saved.bytes)) as CborValue[];
+    const state = root[4] as CborValue[];
+    const existingDevices = state[1] as Uint8Array;
+    const existingJoins = state[2] as Uint8Array;
+    const existingActiveEnc = state[9] as Uint8Array;
+
+    const existingCount = existingDevices.length / 70;
+    const rows: { pk: Uint8Array; row: Uint8Array; enc?: Uint8Array; oldIndex?: number }[] = [];
+    let encOffset = 0;
+    for (let i = 0; i < existingCount; i++) {
+      const row = existingDevices.slice(i * 70, (i + 1) * 70);
+      const active = row[69] === 1;
+      const enc = active
+        ? existingActiveEnc.slice(encOffset * 1216, (encOffset + 1) * 1216)
+        : undefined;
+      if (active) encOffset++;
+      rows.push({ pk: row.slice(0, 32), row, enc, oldIndex: i });
+    }
+    const baseEnc = deriveXWingPublicKey(new Uint8Array(32).fill(91))!;
+    const extraDevices = 1600;
+    for (let i = 0; i < extraDevices; i++) {
+      const { publicKey } = generateKeyPairSync('ed25519');
+      const pk = new Uint8Array(publicKey.export({ format: 'der', type: 'spki' }).subarray(-32));
+      const enc = new Uint8Array(baseEnc);
+      enc[0] = i & 0xff;
+      enc[1] = (i >> 8) & 0x07;
+      enc[2] = 0;
+      const digest = createHash('sha256').update(enc).digest();
+      const row = new Uint8Array(70);
+      row.set(pk, 0);
+      row.set(digest, 32);
+      row[69] = 1;
+      rows.push({ pk, row, enc });
+    }
+    rows.sort((a, b) => Buffer.compare(a.pk, b.pk));
+    const oldToNew = new Map<number, number>();
+    const devices = new Uint8Array(rows.length * 70);
+    const activeEncs: Uint8Array[] = [];
+    rows.forEach((item, index) => {
+      if (item.oldIndex !== undefined) oldToNew.set(item.oldIndex, index);
+      devices.set(item.row, index * 70);
+      if (item.enc) activeEncs.push(item.enc);
+    });
+    const activeEnc = new Uint8Array(activeEncs.length * 1216);
+    activeEncs.forEach((enc, index) => activeEnc.set(enc, index * 1216));
+    const joins = new Uint8Array(existingJoins);
+    const joinView = new DataView(joins.buffer, joins.byteOffset, joins.byteLength);
+    for (let offset = 0; offset < joins.length; offset += 20) {
+      joinView.setUint32(offset, oldToNew.get(joinView.getUint32(offset))!);
+    }
+    const targetLength = rows.length + 10;
+    const largeState = [...state];
+    largeState[1] = devices;
+    largeState[2] = joins;
+    largeState[9] = activeEnc;
+    const largeRoot = [...root];
+    largeRoot[2] = targetLength;
+    largeRoot[4] = largeState;
+    largeRoot[6] = targetLength - 1;
+    largeRoot[7] = saved.head.toBytes();
+    largeRoot[8] = new Uint8Array(0);
+    const largeBytes = ok(encodeRetainedCbor(largeRoot));
+
+    let currentView = ok(
+      restoreVerifiedState({
+        genesis: saved.genesis,
+        head: saved.head,
+        length: targetLength,
+        bytes: largeBytes,
+      })
+    );
+    const expectedRecipients = currentView.inspectState().devices.size;
+    expect(expectedRecipients).toBeGreaterThan(1600);
+
+    const staged: EpochStagedGroup[] = [];
+    let failStage = true;
+    const staging: EpochStagingPort = {
+      stageGroup: (group) =>
+        Effect.suspend(() => {
+          if (failStage) return Effect.fail(new Error('stage-unavailable'));
+          staged.push(ok(ownEpochStagedGroup(group)));
+          return Effect.void;
+        }),
+      readGroup: (key) =>
+        Effect.sync(() => staged.find((group) => group.recordHash === key.recordHash) ?? null),
+      deleteGroup: () => Effect.void,
+    };
+    const appended: Uint8Array[] = [];
+    const remote = LedgerLog.of({
+      read: () =>
+        Effect.sync(() => ({
+          records: [...f.records(), ...appended],
+          checkpoint: { head: currentView.head, length: currentView.length },
+        })),
+      readFrom: (_anchor, base) =>
+        Effect.sync(() => ({
+          records: base.length === targetLength ? [...appended] : [],
+          checkpoint: { head: currentView.head, length: currentView.length },
+        })),
+      appendCas: (_anchor, expected, record) =>
+        Effect.suspend(() => {
+          if (!currentView.head.equals(expected.head) || currentView.length !== expected.length)
+            return Effect.fail(new LedgerLogError());
+          currentView = ok(
+            extendLedger(currentView, [record], {
+              head: hashRecordBytes(record),
+              length: currentView.length + 1,
+            })
+          );
+          appended.push(new Uint8Array(record));
+          return Effect.void;
+        }),
+    });
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { rotation } = yield* f.open('create', {
+            lookup: () => Effect.sync(() => currentView),
+            remote,
+            staging,
+          });
+          expect(Result.isFailure(yield* Effect.result(rotation.publish()))).toBe(true);
+        })
+      )
+    );
+
+    const persisted = f.row();
+    expect(persisted).not.toBeNull();
+    expect(persisted!.envelopes.byteLength).toBeGreaterThan(MAX_SNAPSHOT_BYTES);
+
+    failStage = false;
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { rotation } = yield* f.open('open', {
+            lookup: () => Effect.sync(() => currentView),
+            remote,
+            staging,
+          });
+          const resumed = yield* rotation.resume();
+          expect(resumed?.outcome).toBe('Committed');
+          expect(resumed?.epoch).toBe(1);
+          expect(staged).toHaveLength(1);
+          expect(staged[0]!.envelopes).toHaveLength(expectedRecipients);
+          yield* rotation.acknowledge(resumed!);
+        })
+      )
+    );
+  }, 30_000);
 });

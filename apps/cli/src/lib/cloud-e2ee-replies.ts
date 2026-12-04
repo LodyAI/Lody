@@ -36,12 +36,12 @@ export const mailboxStatusSchema = slot.extend({
 export const e2eeMailboxReplySchemas: {
   [K in keyof E2eeMailboxReplies]: z.ZodType<E2eeMailboxReplies[K]>;
 } = {
-  put: z.union([z.null(), z.object({ frameHex: bytesHex(512), slot: mailboxStatusSchema })]),
+  put: z.union([z.null(), z.object({ frameHex: bytesHex(2048), slot: mailboxStatusSchema })]),
   report: z.null(),
   repair: z.null(),
-  read: bytesHex(512).nullable(),
+  read: bytesHex(2048).nullable(),
   fetch: z.object({
-    items: z.array(z.object({ sender: hash, frameHex: bytesHex(512) })).max(100),
+    items: z.array(z.object({ sender: hash, frameHex: bytesHex(2048) })).max(100),
     next: z
       .string()
       .regex(/^[0-9a-f]{64}:[0-9a-f]{64}$/)

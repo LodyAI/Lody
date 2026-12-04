@@ -259,7 +259,7 @@ export class KeyReceiver extends Context.Service<
           Reports.mailboxDigest(body) !== row.id
         )
           throw fail('corrupt');
-        const frame = bounded(row.frame, 512) ? new Uint8Array(row.frame) : null;
+        const frame = bounded(row.frame, 2048) ? new Uint8Array(row.frame) : null;
         const publication = bounded(row.publication, 8192) ? new Uint8Array(row.publication) : null;
         const signed = bounded(row.report, 512) ? new Uint8Array(row.report) : null;
         if (
@@ -560,7 +560,7 @@ export class KeyReceiver extends Context.Service<
         inputFrame: Uint8Array,
         rejected?: () => void
       ) {
-        if (!bounded(inputFrame, 512)) return yield* fail('invalid-input');
+        if (!bounded(inputFrame, 2048)) return yield* fail('invalid-input');
         const frame = new Uint8Array(inputFrame);
         const sender = yield* Effect.fromResult(Bytes.signingPublicKey(senderInput.toBytes()));
         const view = yield* current(),
@@ -687,7 +687,7 @@ export class KeyReceiver extends Context.Service<
           if (!row) return yield* fail('invalid-page');
           const sender = row.sender,
             frame = row.frame;
-          if (!Reports.isHash(sender) || !bounded(frame, 512)) return yield* fail('invalid-page');
+          if (!Reports.isHash(sender) || !bounded(frame, 2048)) return yield* fail('invalid-page');
           const key = Bytes.signingPublicKey(Reports.fromHex(sender));
           if (Result.isFailure(key)) return yield* fail('invalid-page');
           items.push({ sender: key.success, frame: new Uint8Array(frame) });
