@@ -1,5 +1,6 @@
 import { createPrivateKey, createPublicKey } from 'node:crypto';
 import { createServer, request as httpRequest } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
 import type { AddressInfo } from 'node:net';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -53,6 +54,7 @@ import {
   type LegacyBacklogScope,
 } from '../src/native-legacy-backlog';
 import { createNativeWorkspaceMeta } from '../src/node/native-workspace-meta';
+import { collectNativeEngineDiagnostics } from '../src/node/native-diagnostics';
 import { createRemoteHistoryCommands } from '../src/session-data/remote-document';
 import { commitFlockPayloads } from '../src/node/native-flock-docs';
 import {
@@ -273,6 +275,41 @@ const revoke = (
   });
 
 describe('native encrypted workspace', () => {
+  it('reports a content remote whose certificate nobody trusts as tls_untrusted, never its URL', async () => {
+    const pem = (name: string) =>
+      readFile(fileURLToPath(new URL(`./fixtures/untrusted-tls/${name}`, import.meta.url)));
+    const server = createHttpsServer(
+      { key: await pem('key.pem'), cert: await pem('cert.pem') },
+      (_request, response) => response.end()
+    );
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    cleanups.push(
+      () => new Promise<void>((resolve) => server.close(() => resolve()).closeAllConnections())
+    );
+    const a = await device('a', `https://127.0.0.1:${(server.address() as AddressInfo).port}`);
+    const wa = await a.attach();
+    cleanups.push(async () => wa.close());
+    await createDocRoom(a.client, ws, room.id);
+    await write(a.client, 'over a certificate nobody trusts');
+    const report = () =>
+      collectNativeEngineDiagnostics({
+        switch: { workspaceMeta: true, encrypted: true, source: 'environment' },
+        dataDir: a.dataDir,
+        workspaceId: ws,
+        client: a.client,
+      });
+    await expect
+      .poll(async () => (await report()).workspace.remotes.map((each) => each.lastErrorClass), {
+        timeout: 30_000,
+      })
+      .toContain('tls_untrusted');
+    const [status] = await a.client.getRemoteStatus(ws, NATIVE_CONTENT_REMOTE_ID);
+    expect(status?.lastError).toMatch(/certificate/i);
+    const text = JSON.stringify(await report());
+    for (const secret of ['127.0.0.1', 'https', 'UnknownIssuer'])
+      expect(text).not.toContain(secret);
+  }, 60_000);
+
   it('replicates encrypted rooms through the legacy stream URL, and the server sees only ciphertext', async () => {
     const baseUrl = await streamsServer();
     const a = await device('a', baseUrl);

@@ -263,6 +263,10 @@ describe('native engine diagnostics', () => {
         'tls_untrusted',
       ],
       [
+        'error sending request for url (https://gw.test/ds/b/ws%3Ameta/bootstrap): client error (Connect): invalid peer certificate: UnknownIssuer',
+        'tls_untrusted',
+      ],
+      [
         'network error: error sending request for url (https://gw.test/ds/b/s/bootstrap)',
         'network',
       ],
