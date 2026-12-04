@@ -95,13 +95,13 @@ while [ "${stop_requested}" -eq 0 ]; do
     continue
   fi
 
-  probe_rc=0
+  daemon_state="UNKNOWN"
   if lody daemon status 9>&- >/dev/null 2>&1; then
-    probe_rc=10
+    daemon_state="HEALTHY"
   elif [ "${last_healthy_since}" -ne 0 ] && [ $(( $(date +%s) - last_healthy_since )) -lt 30 ]; then
-    probe_rc=14
+    daemon_state="CRASH_LOOP"
   elif [ ! -f "${DATA_DIR}/credentials.json" ]; then
-    probe_rc=11
+    daemon_state="MISSING_CREDS"
   elif [ "${stop_requested}" -ne 0 ]; then
     exec 9>&-
     break
@@ -111,15 +111,15 @@ while [ "${stop_requested}" -eq 0 ]; do
       daemon_args+=(--machine-name "${LODY_MACHINE_NAME}")
     fi
     if lody "${daemon_args[@]}" 9>&- >/dev/null 2>&1; then
-      probe_rc=12
+      daemon_state="STARTED"
     else
-      probe_rc=13
+      daemon_state="START_FAILED"
     fi
   fi
   exec 9>&-
 
-  case "${probe_rc}" in
-    10)
+  case "${daemon_state}" in
+    HEALTHY)
       missing_creds_logged=0
       now_epoch="$(date +%s)"
       if [ "${last_healthy_since}" -eq 0 ]; then
@@ -130,7 +130,7 @@ while [ "${stop_requested}" -eq 0 ]; do
       interruptible_sleep 5
       continue
       ;;
-    14)
+    CRASH_LOOP)
       now_epoch="$(date +%s)"
       uptime_seconds=$((now_epoch - last_healthy_since))
       last_healthy_since=0
@@ -139,7 +139,7 @@ while [ "${stop_requested}" -eq 0 ]; do
       bump_backoff
       continue
       ;;
-    11)
+    MISSING_CREDS)
       if [ "${last_healthy_since}" -ne 0 ]; then
         last_healthy_since=0
         backoff_seconds=2
@@ -152,7 +152,7 @@ while [ "${stop_requested}" -eq 0 ]; do
       bump_backoff
       continue
       ;;
-    12)
+    STARTED)
       if [ "${last_healthy_since}" -ne 0 ]; then
         backoff_seconds=2
       fi
@@ -160,7 +160,7 @@ while [ "${stop_requested}" -eq 0 ]; do
       last_healthy_since="$(date +%s)"
       interruptible_sleep 5
       ;;
-    13)
+    START_FAILED)
       if [ "${last_healthy_since}" -ne 0 ]; then
         backoff_seconds=2
       fi
@@ -170,15 +170,9 @@ while [ "${stop_requested}" -eq 0 ]; do
       interruptible_sleep "${backoff_seconds}"
       bump_backoff
       ;;
-    15)
-      echo "[lody-cloud-entrypoint] lifecycle lock busy or failed; retrying in ${backoff_seconds}s" >&2
-      interruptible_sleep "${backoff_seconds}"
-      bump_backoff
-      continue
-      ;;
     *)
       last_healthy_since=0
-      echo "[lody-cloud-entrypoint] daemon supervision step failed (exit ${probe_rc}); retrying in ${backoff_seconds}s" >&2
+      echo "[lody-cloud-entrypoint] daemon supervision step failed (state ${daemon_state}); retrying in ${backoff_seconds}s" >&2
       interruptible_sleep "${backoff_seconds}"
       bump_backoff
       ;;
