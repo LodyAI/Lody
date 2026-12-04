@@ -1,6 +1,19 @@
 import { anchorOfRow, deriveAnchor, resolveAnchor } from './anchor';
 import { Geometry } from './geometry';
 import {
+  decideOriginShift,
+  hasReaderEvidence,
+  IDLE_INPUT,
+  inputGesture,
+  isTouchInput,
+  recordInputBottom,
+  shouldAbsorbPendingShift,
+  withInputGesture,
+  type InputState,
+  type MomentumStats,
+  type ScrollGesture,
+} from './input-state';
+import {
   FIXED_ROW_KINDS,
   type CycleDiagnostic,
   type EngineRow,
@@ -11,6 +24,8 @@ import {
   type ScrollSnapshot,
   type StickyMode,
 } from './types';
+
+export type { InputState, MomentumStats } from './input-state';
 
 /**
  * The conversation scroll engine's transaction logic, independent of React and
@@ -111,16 +126,6 @@ export interface ControllerCallbacks {
   onMomentumEnd?(stats: MomentumStats): void;
 }
 
-/**
- * Compensation writes during post-touch momentum, the data P4 needs to decide
- * whether WebKit's fling interruption matters. A write counts as having ended
- * the fling when `scrollend` arrives with no scroll event after it.
- */
-export interface MomentumStats {
-  compensations: number;
-  interruptions: number;
-}
-
 export interface RenderPlan {
   /** Row indexes to mount, ascending. */
   indices: number[];
@@ -139,19 +144,6 @@ interface Glide {
   frame: number;
   /** The intent to settle into when the glide ends. */
   settle: Intent;
-}
-
-/**
- * One scroll sequence, from its first scroll event to `scrollend`. The
- * compositor clamps a fling against the scroll range of the last frame it
- * received; rows measured during the fling can grow the range after that, so
- * the fling stops at a bottom that was real while it ran. `bottoms` holds
- * every maximum offset the range had during the sequence.
- */
-interface ScrollGesture {
-  bottoms: number[];
-  /** The last movement in the sequence was downward. */
-  down: boolean;
 }
 
 interface Transaction {
@@ -215,18 +207,7 @@ export class ScrollController {
   private mustMount: readonly number[] = [];
   private firstCycleComplete = false;
   private sticky: boolean;
-  private pointerHeld = false;
-  private touchActive = false;
-  /** Touch ended and no `scrollend` yet: any scrolling now is momentum. */
-  private momentum = false;
-  /** Wheel/key input in the current native scroll sequence. */
-  private readerInput = false;
-  /** Unconfirmed input expires against the animation clock, without layout retries. */
-  private readerInputFrame: number | null = null;
-  private gesture: ScrollGesture | null = null;
-  private momentumStats: MomentumStats = { compensations: 0, interruptions: 0 };
-  private compensationPendingCheck = false;
-  private scrolledSinceCompensation = false;
+  private input: InputState = IDLE_INPUT;
   private sourceGeneration = 0;
   private disposed = false;
   /** The viewport has no layout box (a `display: none` tab or a collapsed panel). */
@@ -420,14 +401,16 @@ export class ScrollController {
     this.sampleViewportHeight();
     const scrollTop = this.readScrollTop();
     const inBounds = Math.abs(this.host.readScrollTop() - scrollTop) < 0.5;
-    if (this.contentShift !== 0 && inBounds && !this.momentum && !this.touchActive) {
-      this.run('origin-settle', true);
-      return;
-    }
     const last = this.lastObserved;
     // Our own write's event reports the offset we accepted: not movement.
-    if (last && Math.abs(scrollTop - last.scrollTop) < 0.5 && !this.pendingExternalMove) return;
-    if (this.compensationPendingCheck) this.scrolledSinceCompensation = true;
+    if (last && Math.abs(scrollTop - last.scrollTop) < 0.5 && !this.pendingExternalMove) {
+      const absorption = this.pendingShiftAbsorption(scrollTop, inBounds);
+      if (absorption !== 'none') this.run(absorption, true);
+      return;
+    }
+    if (this.input.kind === 'touch-momentum' && this.input.compensation === 'pending') {
+      this.input = { ...this.input, compensation: 'moved' };
+    }
     const previous = last?.scrollTop ?? scrollTop;
     const movement = this.classify(scrollTop);
     this.applyMovement(movement, scrollTop, this.committedPlan);
@@ -446,8 +429,9 @@ export class ScrollController {
       // near-edge snapping and stale-range recovery wait for scrollend.
       this.setIntent({ kind: 'follow' }, true);
     }
-    if (inBounds && this.shiftGapNear(scrollTop, this.contentShift)) {
-      this.run('origin-boundary', true);
+    const absorption = this.pendingShiftAbsorption(scrollTop, inBounds);
+    if (absorption !== 'none') {
+      this.run(absorption, true);
       return;
     }
     if (this.intent.kind !== 'read') {
@@ -496,74 +480,116 @@ export class ScrollController {
   }
 
   setPointerHeld(held: boolean): void {
-    this.pointerHeld = held;
+    if (held) {
+      this.cancelDiscreteFrame();
+      this.input = {
+        kind: 'pointer',
+        gesture: this.input.kind === 'pointer' ? this.input.gesture : null,
+      };
+      return;
+    }
+    if (this.input.kind === 'pointer') {
+      this.input = this.input.gesture
+        ? { kind: 'settling', gesture: this.input.gesture }
+        : IDLE_INPUT;
+    }
   }
 
   /** A wheel or navigation key routed to this conversation, before scrolling. */
   onReaderInput(upward: boolean, { confirmOnly = false }: { confirmOnly?: boolean } = {}): void {
-    this.clearReaderInput();
-    this.readerInput = true;
+    const previousGesture = this.input.kind === 'discrete' ? this.input.gesture : null;
+    this.cancelDiscreteFrame();
     let startedAt: number | null = null;
     const expire = (time: number) => {
+      if (this.input.kind !== 'discrete' || this.input.frame === null) return;
       startedAt ??= time;
       if (time - startedAt < INPUT_CONFIRMATION_MS) {
-        this.readerInputFrame = this.host.requestFrame(expire);
+        this.input = { ...this.input, frame: this.host.requestFrame(expire) };
         return;
       }
-      this.readerInputFrame = null;
-      this.readerInput = false;
+      this.input = IDLE_INPUT;
     };
     // Native wheel/key motion can start after multiple rendering callbacks.
     // A short confirmation window handles that delay without an indefinite latch.
-    this.readerInputFrame = this.host.requestFrame(expire);
+    const frame = this.host.requestFrame(expire);
+    this.input = { kind: 'discrete', frame, gesture: previousGesture };
     if (upward && !confirmOnly) this.release('reader-up');
   }
 
-  private clearReaderInput(): void {
-    this.readerInput = false;
-    if (this.readerInputFrame !== null) this.host.cancelFrame(this.readerInputFrame);
-    this.readerInputFrame = null;
+  private cancelDiscreteFrame(): void {
+    if (this.input.kind === 'discrete' && this.input.frame !== null) {
+      this.host.cancelFrame(this.input.frame);
+      this.input = { ...this.input, frame: null };
+    }
   }
 
   /** Focus/navigation outside the conversation supersedes its input evidence. */
   resetReaderInput(): void {
-    this.clearReaderInput();
-    this.pointerHeld = false;
-    this.touchActive = false;
-    this.momentum = false;
-    this.gesture = null;
-    this.compensationPendingCheck = false;
-    this.momentumStats = { compensations: 0, interruptions: 0 };
+    this.cancelDiscreteFrame();
+    this.input = IDLE_INPUT;
   }
 
   /** A tap, pinch or cancelled touch has no conversation momentum. */
   setTouchActive(active: boolean, continuesAfterRelease = true): void {
-    this.touchActive = active;
-    this.momentum = !active && continuesAfterRelease;
-    if (active || !continuesAfterRelease) {
-      this.clearReaderInput();
-      this.gesture = null;
-      this.compensationPendingCheck = false;
-      this.momentumStats = { compensations: 0, interruptions: 0 };
+    if (this.disposed) return;
+    if (active) {
+      this.cancelDiscreteFrame();
+      this.input = { kind: 'touch-dragging', gesture: null };
+      if (!this.hidden && this.contentShift !== 0 && this.rows.length > 0) {
+        const scrollTop = this.readScrollTop();
+        const inBounds = Math.abs(this.host.readScrollTop() - scrollTop) < 0.5;
+        const absorption = this.pendingShiftAbsorption(scrollTop, inBounds);
+        if (absorption !== 'none') this.run(absorption, true);
+      }
+      return;
     }
-    if (!active && !continuesAfterRelease && this.contentShift !== 0) {
+    this.cancelDiscreteFrame();
+    if (continuesAfterRelease) {
+      const gesture = this.input.kind === 'touch-dragging' ? this.input.gesture : null;
+      this.input = {
+        kind: 'touch-momentum',
+        gesture,
+        stats: { compensations: 0, interruptions: 0 },
+        compensation: 'none',
+      };
+      return;
+    }
+    this.input = IDLE_INPUT;
+    if (this.contentShift !== 0) {
       this.run('origin-settle', true);
     }
   }
 
-  /** The native `scrollend` event. */
+  /** The native `scrollend` event or bounded adapter idle expiry. */
   onScrollEnd(): void {
-    if (this.compensationPendingCheck && !this.scrolledSinceCompensation) {
-      this.momentumStats.interruptions += 1;
+    const previous = this.input;
+    if (previous.kind === 'touch-momentum') {
+      const stats =
+        previous.compensation === 'pending'
+          ? {
+              compensations: previous.stats.compensations,
+              interruptions: previous.stats.interruptions + 1,
+            }
+          : previous.stats;
+      if (stats.compensations > 0) {
+        this.callbacks.onMomentumEnd?.({ ...stats });
+      }
+      this.input = IDLE_INPUT;
+      this.rearmAtGestureBottom(previous.gesture);
+      if (this.contentShift !== 0) this.run('origin-settle', true);
+      return;
     }
-    if (this.momentum && this.momentumStats.compensations > 0) {
-      this.callbacks.onMomentumEnd?.({ ...this.momentumStats });
+    if (previous.kind === 'touch-dragging') {
+      return;
     }
-    this.momentum = false;
-    this.clearReaderInput();
-    this.compensationPendingCheck = false;
-    this.momentumStats = { compensations: 0, interruptions: 0 };
-    this.rearmAtGestureBottom();
+    if (previous.kind === 'pointer') {
+      this.input = { kind: 'pointer', gesture: null };
+      return;
+    }
+    this.cancelDiscreteFrame();
+    const gesture = inputGesture(previous);
+    this.input = IDLE_INPUT;
+    this.rearmAtGestureBottom(gesture);
     if (this.contentShift !== 0) this.run('origin-settle', true);
   }
 
@@ -594,7 +620,6 @@ export class ScrollController {
     }
     this.resetReaderInput();
     this.cancelGlide();
-    this.gesture = null;
     this.setIntent({ kind: 'read', anchor: anchorOfRow(row, offsetPx), screenY });
     this.disclosureSpace = true;
     // The click's state update and this commit are batched; measure the new body.
@@ -689,6 +714,28 @@ export class ScrollController {
 
   get currentIntent(): Intent {
     return this.intent;
+  }
+
+  get inputState(): InputState {
+    return this.input;
+  }
+
+  get hasPendingShift(): boolean {
+    return this.contentShift !== 0;
+  }
+
+  get hasActiveTouchGesture(): boolean {
+    return this.input.kind === 'touch-dragging' && this.input.gesture !== null;
+  }
+
+  /** Whether the DOM's current scroll offset already matches the last accepted position. */
+  isExpectedScrollEvent(): boolean {
+    if (this.disposed || this.hidden || this.reshown || this.pendingExternalMove) return false;
+    const last = this.lastObserved;
+    if (!last) return false;
+    const raw = this.host.readScrollTop();
+    const bounded = this.readScrollTop();
+    return Math.abs(raw - bounded) < 0.5 && Math.abs(bounded - last.scrollTop) < 0.5;
   }
 
   get physicalScrollOffset(): number {
@@ -911,44 +958,34 @@ export class ScrollController {
     // Layout changes above a touch reader must not write the native offset:
     // WebKit ends its fling on compensation and discards writes while
     // overscrolled. Shift the content origin instead until the gesture ends in
-    // bounds; a shrink's gap above the first row stays an overscan away.
-    const nativeTouch = this.momentum || this.touchActive;
-    const elastic = Math.abs(tx.sampled - tx.logicalSampled) >= 0.5;
-    const keepable =
-      tx.relative ||
-      (this.intent.kind === 'follow' && !this.glide && !NAVIGATION_REASONS.has(tx.reason));
+    // bounds or hits a shift boundary.
     let releasedShift = false;
-    const absorbShift = () => {
+    const shiftAction = decideOriginShift({
+      supportsShift: Boolean(this.host.setContentShift),
+      currentShift: this.contentShift,
+      baseContentTop: this.contentTop + this.contentShift,
+      overscan: this.overscan,
+      input: this.input,
+      intentKind: this.intent.kind,
+      isGliding: this.glide !== null,
+      isNavigationReason: NAVIGATION_REASONS.has(tx.reason),
+      isRelativeTx: tx.relative,
+      rawSampled: tx.sampled,
+      logicalSampled: tx.logicalSampled,
+      target,
+    });
+    if (shiftAction.kind === 'absorb') {
       this.contentTop += this.contentShift;
       // Removing a shrink's gap shrinks the scroll range: write first.
       if (this.contentShift < 0) releasedShift = true;
       else this.host.setContentShift?.(0);
       this.contentShift = 0;
       target = this.targetScrollTop();
-    };
-    if (
-      this.contentShift !== 0 &&
-      (!keepable ||
-        (!elastic && (!nativeTouch || this.shiftGapNear(tx.logicalSampled, this.contentShift))))
-    ) {
-      absorbShift();
-    }
-    if (
-      this.host.setContentShift &&
-      (nativeTouch || elastic) &&
-      (this.gesture !== null || this.contentShift !== 0 || elastic) &&
-      tx.relative &&
-      Math.abs(target - tx.logicalSampled) >= 0.5
-    ) {
-      const change = target - tx.logicalSampled;
-      if (!elastic && this.shiftGapNear(tx.logicalSampled, this.contentShift + change)) {
-        if (this.contentShift !== 0) absorbShift();
-      } else {
-        this.contentShift += change;
-        this.contentTop -= change;
-        this.host.setContentShift(this.contentShift);
-        target = this.targetScrollTop();
-      }
+    } else if (shiftAction.kind === 'shift') {
+      this.contentShift += shiftAction.delta;
+      this.contentTop -= shiftAction.delta;
+      this.host.setContentShift?.(this.contentShift);
+      target = this.targetScrollTop();
     }
     let expected: number;
     if (tx.relative) {
@@ -960,10 +997,15 @@ export class ScrollController {
         // WebKit scrollBy starts from the raw rubber-band offset. Use it for
         // the write baseline, but do not correct elasticity alone.
         this.host.scrollBy(target - tx.sampled);
-        if (this.momentum) {
-          this.momentumStats.compensations += 1;
-          this.compensationPendingCheck = true;
-          this.scrolledSinceCompensation = false;
+        if (this.input.kind === 'touch-momentum') {
+          this.input = {
+            ...this.input,
+            stats: {
+              ...this.input.stats,
+              compensations: this.input.stats.compensations + 1,
+            },
+            compensation: 'pending',
+          };
         }
       }
     } else {
@@ -1010,7 +1052,11 @@ export class ScrollController {
     // (sent → follow, reply-room) after the prospective coverage check; mount
     // the worst-case window instead of reporting the hole to React.
     const covered = this.isCovered(actual, this.committedPlan);
-    if (!covered && this.requestCoverageCommit(tx)) return;
+    if (!covered) {
+      tx.sampled = this.host.readScrollTop();
+      tx.logicalSampled = actual;
+      if (this.requestCoverageCommit(tx)) return;
+    }
     if (covered) {
       this.lastObserved = {
         scrollTop: actual,
@@ -1069,6 +1115,8 @@ export class ScrollController {
     }
     this.refreshViewport(true);
     const scrollTop = this.readScrollTop();
+    const inBounds = Math.abs(this.host.readScrollTop() - scrollTop) < 0.5;
+    if (this.pendingShiftAbsorption(scrollTop, inBounds) !== 'none') return false;
     if (Math.abs(scrollTop - last.scrollTop) >= 0.5) return false;
     if (!this.isCovered(scrollTop, plan)) return false;
     return Math.abs(this.targetScrollTop() - scrollTop) <= EPSILON_PX;
@@ -1086,11 +1134,18 @@ export class ScrollController {
     return true;
   }
 
-  /** Whether a negative `shift` leaves its gap above row 0 within an overscan of `scrollTop`. */
-  private shiftGapNear(scrollTop: number, shift: number): boolean {
-    if (shift >= 0) return false;
-    const shiftedTop = this.contentTop + this.contentShift - shift;
-    return scrollTop - this.overscan < shiftedTop;
+  private pendingShiftAbsorption(
+    scrollTop: number,
+    inBounds: boolean
+  ): 'none' | 'origin-settle' | 'origin-boundary' {
+    return shouldAbsorbPendingShift(
+      scrollTop,
+      inBounds,
+      this.contentShift,
+      this.contentTop + this.contentShift,
+      this.overscan,
+      this.input
+    );
   }
 
   private reportScroll(physicalOffset: number): void {
@@ -1288,7 +1343,7 @@ export class ScrollController {
     // A fast touch scroll can deliver its first offset after the finger lifts.
     // It is still the reader's movement, including when a resize samples it
     // before its scroll event. Correcting it back to follow would fight the fling.
-    if (this.pointerHeld || this.touchActive || this.momentum || this.readerInput) return 'reader';
+    if (hasReaderEvidence(this.input)) return 'reader';
     return 'unknown';
   }
 
@@ -1303,15 +1358,18 @@ export class ScrollController {
       this.disclosureSpace = false;
       // Scroll steps precede animation callbacks. Actual movement confirms the
       // input for this sequence; a no-op input expires without needing scrollend.
-      if (this.readerInputFrame !== null) this.host.cancelFrame(this.readerInputFrame);
-      this.readerInputFrame = null;
-      this.gesture ??= { bottoms: last ? [last.maxScrollTop] : [], down: false };
-      this.gesture.down = scrollTop > (last?.scrollTop ?? scrollTop);
+      this.cancelDiscreteFrame();
+      const gesture: ScrollGesture = inputGesture(this.input) ?? {
+        bottoms: last ? [last.maxScrollTop] : [],
+        down: false,
+      };
+      gesture.down = scrollTop > (last?.scrollTop ?? scrollTop);
+      this.input = withInputGesture(this.input, gesture);
       this.recordBottom(Math.max(0, this.host.readScrollHeight() - this.viewportHeight));
     } else {
       // A layout clamp or browser move cannot complete a previous downward
       // gesture just because it lands on one of that gesture's old bottoms.
-      this.gesture = null;
+      this.input = withInputGesture(this.input, null);
     }
     // Reader evidence includes a held pointer and post-touch momentum.
     if (
@@ -1367,10 +1425,7 @@ export class ScrollController {
   }
 
   private recordBottom(maxScrollTop: number): void {
-    const bottoms = this.gesture?.bottoms;
-    if (!bottoms || bottoms[bottoms.length - 1] === maxScrollTop) return;
-    bottoms.push(maxScrollTop);
-    if (bottoms.length > MAX_GESTURE_BOTTOMS) bottoms.shift();
+    recordInputBottom(this.input, maxScrollTop, MAX_GESTURE_BOTTOMS);
   }
 
   /**
@@ -1378,9 +1433,7 @@ export class ScrollController {
    * while it ran reached the end the reader was scrolling to: follow again,
    * even though the rows measured on the way have moved the end further.
    */
-  private rearmAtGestureBottom(): void {
-    const gesture = this.gesture;
-    this.gesture = null;
+  private rearmAtGestureBottom(gesture: ScrollGesture | null): void {
     if (
       !gesture?.down ||
       this.disposed ||
@@ -1389,8 +1442,8 @@ export class ScrollController {
       this.tx ||
       this.intent.kind !== 'read' ||
       this.glide ||
-      this.pointerHeld ||
-      this.touchActive ||
+      this.input.kind === 'pointer' ||
+      isTouchInput(this.input) ||
       this.host.isSuppressed() ||
       this.replyRoom !== 0
     ) {
