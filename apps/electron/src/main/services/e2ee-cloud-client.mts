@@ -2,7 +2,7 @@ import { SeatInvitePreviewSchema } from '@lody/cloud-api/seat-invite-preview'
 import { makeInlineVersionReadHead, sharingReplySchemas } from '@lody/e2ee-machine-sharing/schemas'
 import type { SharingRemote } from '@lody/e2ee-machine-sharing'
 import { E2eeDeviceRevokedError, E2eeMemberRemovedError } from './e2ee-cloud-errors.mjs'
-import { RemoteMachineStatusSchema } from '@lody/shared/e2ee-remote-pairing'
+import { RemoteMachineStatusV2Schema } from '@lody/shared/e2ee-remote-pairing'
 import {
   isTransientGatewayStatus,
   TRANSIENT_GATEWAY_RETRY_DELAYS_MS
@@ -1110,28 +1110,28 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
     machineBegin: (requestInput: E2eeMachinePairingRequests['begin']) =>
       request(
         (client) => client.mutation(api.e2eeMachinePairing.begin, requestInput),
-        RemoteMachineStatusSchema,
+        RemoteMachineStatusV2Schema,
         undefined,
         true
       ),
     machineInspect: (requestInput: E2eeMachinePairingRequests['inspect']) =>
       request(
         (client) => client.query(api.e2eeMachinePairing.inspect, requestInput),
-        RemoteMachineStatusSchema,
+        RemoteMachineStatusV2Schema,
         undefined,
         true
       ),
     machineAuthorizeExisting: (requestInput: E2eeMachinePairingRequests['inspect']) =>
       request(
         (client) => client.mutation(api.e2eeMachinePairing.authorizeExisting, requestInput),
-        RemoteMachineStatusSchema,
+        RemoteMachineStatusV2Schema,
         undefined,
         true
       ),
     machineCancel: (requestInput: E2eeMachinePairingRequests['cancel']) =>
       request(
         (client) => client.mutation(api.e2eeMachinePairing.cancel, requestInput),
-        RemoteMachineStatusSchema,
+        RemoteMachineStatusV2Schema,
         undefined,
         true
       ),

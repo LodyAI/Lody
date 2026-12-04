@@ -131,7 +131,7 @@ function boot(run: Parameters<typeof mobilePersonalHost>[1] = Effect.runPromise)
         state.workspaces
           .get(String(body.args[0]?.workspaceId))!
           .records.push(String(body.args[0]?.recordHex));
-        value = { ok: true };
+        value = { status: 'committed', recordHash: String(body.args[0]?.requestId) };
       } else if (
         body.path === 'e2eeWorkspaces:history' &&
         state.workspaces.has(String(body.args[0]?.workspaceId))
@@ -153,14 +153,22 @@ function boot(run: Parameters<typeof mobilePersonalHost>[1] = Effect.runPromise)
         };
       } else if (body.path === 'e2eeWorkspaces:appendRecord') {
         const recordHex = String(body.args[0]?.recordHex);
+        if (recordHex && !state.records.length && state.genesis)
+          state.records.push(state.genesis.recordHex);
         if (recordHex) state.records.push(recordHex);
         const landed = state.appendLandsUnanswered;
-        if (landed) {
+        const decoded = recordHex ? decodeRecord(raw(recordHex)) : undefined;
+        const admission =
+          decoded !== undefined &&
+          Result.isSuccess(decoded) &&
+          decoded.success.body.type === 'ordinary' &&
+          decoded.success.body.operation.type === 'admitDevice';
+        if (landed && admission) {
           state.appendLandsUnanswered = undefined;
           landed();
           return new Promise<Response>(() => {});
         }
-        value = { ok: true };
+        value = { status: 'committed', recordHash: String(body.args[0]?.requestId) };
       } else if (body.path === 'e2eeWorkspaces:history' && state.genesis) {
         const all = state.records.length ? state.records : [state.genesis.recordHex];
         const start = body.args[0]?.after ? Number(String(body.args[0].after).split(':')[2]) : 0;
@@ -680,8 +688,8 @@ it('lets the phone approve a desktop account-pairing request for the workspace i
       workspaceIds: ['workspace-H'],
     });
     expect(approved.workspaces).toEqual([{ workspaceId: 'workspace-H', outcome: 'admitted' }]);
-    expect(app.state.records).toHaveLength(2);
-    const admission = decodeRecord(raw(app.state.records[1]!));
+    expect(app.state.records).toHaveLength(3);
+    const admission = decodeRecord(raw(app.state.records[2]!));
     expect(Result.isSuccess(admission)).toBe(true);
     if (Result.isSuccess(admission) && admission.success.body.type === 'ordinary') {
       expect(admission.success.body.operation.type).toBe('admitDevice');
@@ -832,7 +840,7 @@ it('a relaunched phone approves a desktop request for every workspace it is read
     { workspaceId: 'workspace-W2', outcome: 'admitted' },
   ]);
   for (const workspaceId of ['workspace-W1', 'workspace-W2'])
-    expect(app.state.workspaces.get(workspaceId)!.records).toHaveLength(2);
+    expect(app.state.workspaces.get(workspaceId)!.records).toHaveLength(3);
 });
 
 it('an unopened workspace that cannot open never stops the phone approving its healthy ones', async () => {
@@ -892,5 +900,5 @@ it('an append that lands but is never answered ends at its bound, and the approv
   await expect(approving).resolves.toEqual({
     workspaces: [{ workspaceId: 'workspace-H', outcome: 'admitted' }],
   });
-  expect(app.state.records).toHaveLength(2);
+  expect(app.state.records).toHaveLength(3);
 });

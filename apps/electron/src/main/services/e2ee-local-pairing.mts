@@ -7,18 +7,20 @@ import {
   decodeRecord,
   deviceIdOf,
   checkLedgerCommand,
+  evidenceKeyBundle,
+  latestVerifiedCheckpoint,
   prepareLedgerCommand,
   signLedgerRecord,
-  verifyDeviceCredentialBinding,
   type DeviceKeySigner,
   type DeviceSigner,
   type LedgerView
 } from '@lody/e2ee-core/protocol'
 import { verifyDevicePossession } from '@lody/e2ee-client/pairing'
 import {
-  LocalE2eePrepareResponseSchema,
-  type LocalE2eePrepareResponse
+  LocalE2eePrepareResponseV2Schema as LocalE2eePrepareResponseSchema,
+  type LocalE2eePrepareResponseV2 as LocalE2eePrepareResponse
 } from '@lody/shared/e2ee-local-pairing'
+import { verifyDeviceCredentialBindingV2 } from '@lody/shared/e2ee-device-signature'
 import type { E2eeAppendRecordRequest } from '@lody/cloud-api'
 
 const hex = (value: Uint8Array) => Buffer.from(value).toString('hex')
@@ -40,7 +42,6 @@ export function makeDesktopLocalPairing(input: {
   journal?: 'remote'
   workspaceId: string
   genesis: Bytes.GenesisHash
-  genesisRecord: Uint8Array
   /** Ed25519 transport signer: names this device in the verified device table. */
   signer: DeviceSigner
   /** Post-quantum signer of the admission record. */
@@ -76,6 +77,11 @@ export function makeDesktopLocalPairing(input: {
   )
   // Only empty unsigned attempts enter this archive. Machine originals remain in CLI.
   input.db.exec(`CREATE TABLE IF NOT EXISTS ${retiredTable}(session TEXT PRIMARY KEY)`)
+  // The checkpoint each session's handoff pinned; `activate` echoes it (formats-v1 §16.2).
+  const anchorTable = `${pairingTable}_anchors`
+  input.db.exec(
+    `CREATE TABLE IF NOT EXISTS ${anchorTable}(session TEXT PRIMARY KEY, position INTEGER NOT NULL, hash TEXT NOT NULL)`
+  )
   const read = () =>
     input.db.prepare(`SELECT * FROM ${pairingTable} WHERE id=1`).get() as PairingRow | undefined
   const membership = (view: LedgerView) => {
@@ -95,19 +101,31 @@ export function makeDesktopLocalPairing(input: {
     if (!parsed.success || parsed.data.pairingSessionId !== row.session) throw failure('corrupt')
     return parsed.data
   }
-  const checkedMaterial = (row: PairingRow, view: LedgerView) => {
-    const value = material(row)
-    const publicKey = Result.getOrThrow(Bytes.signingPublicKey(raw(value.signingPublicKey)))
-    const binding = verifyDeviceCredentialBinding(
+  /** The P-384 credential binding v2 (formats-v1 §15) under the key the machine's own
+   * evidence names. Checked before any synchronous use of the row's material. */
+  const bound = Effect.fnUntraced(function* (row: PairingRow | undefined) {
+    if (!row?.material) return
+    const value = yield* sql(() => material(row))
+    const bundle = evidenceKeyBundle(raw(value.possessionEvidenceHex))
+    if (Result.isFailure(bundle)) return yield* Effect.fail(failure('invalid-input'))
+    const valid = yield* verifyDeviceCredentialBindingV2(
       {
-        genesis: input.genesis,
+        genesis: input.genesis.toBytes(),
         pairingSessionId: raw(row.session),
-        signingPublicKey: publicKey,
+        deviceId: raw(value.deviceId),
         credentialHash: raw(value.credentialHash)
       },
+      bundle.success.signingPublicKey,
       raw(value.bindingSignature)
-    )
-    if (Result.isFailure(binding)) throw failure('invalid-input')
+    ).pipe(Effect.mapError((cause) => failure('storage', cause)))
+    if (!valid) return yield* Effect.fail(failure('invalid-input'))
+  })
+  /** Synchronous checks of material whose binding `bound` already verified. */
+  const checkedMaterial = (row: PairingRow, view: LedgerView) => {
+    const value = material(row)
+    const bundle = evidenceKeyBundle(raw(value.possessionEvidenceHex))
+    if (Result.isFailure(bundle)) throw failure('invalid-input')
+    const publicKey = Result.getOrThrow(Bytes.signingPublicKey(bundle.success.transportPublicKey))
     const ownMembership = membership(view)
     const possession = verifyDevicePossession({
       genesis: input.genesis,
@@ -117,14 +135,14 @@ export function makeDesktopLocalPairing(input: {
       evidence: raw(value.possessionEvidenceHex),
       deviceId: raw(value.deviceId),
       transportPublicKey: publicKey.toBytes(),
-      encryptionPublicKey: raw(value.encryptionPublicKey)
+      encryptionPublicKey: bundle.success.encryptionPublicKey
     })
     if (Result.isFailure(possession)) throw failure('invalid-input')
     return { value, publicKey, ownMembership, possession: possession.success }
   }
   const check = (row: PairingRow, view: LedgerView) => {
-    const { value, ownMembership, possession } = checkedMaterial(row, view)
-    const admitted = view.inspectState().devices.get(value.signingPublicKey)
+    const { value, publicKey, ownMembership, possession } = checkedMaterial(row, view)
+    const admitted = view.inspectState().devices.get(hex(publicKey.toBytes()))
     if (admitted) {
       if (
         admitted.kind !== 'machine' ||
@@ -168,8 +186,9 @@ export function makeDesktopLocalPairing(input: {
       .all(view.length)
     if (!row.record && !row.request_id) {
       // A real admission settles unsigned staging even if the device was later
-      const { value, possession } = checkedMaterial(row, view)
-      if (view.inspectState().devices.has(value.signingPublicKey)) return check(row, view).admitted
+      const { value, publicKey, possession } = checkedMaterial(row, view)
+      if (view.inspectState().devices.has(hex(publicKey.toBytes())))
+        return check(row, view).admitted
       return originals.some((item) => {
         const body = Result.getOrThrow(decodeRecord(item.record as Uint8Array)).body
         return (
@@ -195,6 +214,7 @@ export function makeDesktopLocalPairing(input: {
   const context = Effect.fnUntraced(function* () {
     const view = yield* input.current()
     const membershipId = yield* sql(() => hex(membership(view).toBytes()))
+    yield* bound(yield* sql(read))
     const row = yield* sql(() => {
       input.db
         .prepare(`INSERT OR IGNORE INTO ${pairingTable}(id,session) VALUES(1,?)`)
@@ -213,12 +233,30 @@ export function makeDesktopLocalPairing(input: {
     return {
       workspaceId: input.workspaceId,
       genesisHash: hex(input.genesis.toBytes()),
-      genesisRecordHex: hex(input.genesisRecord),
       membershipId,
-      frontendSigningPublicKey: hex(input.signer.publicKey.toBytes()),
+      ...(yield* sql(() => approverPins(view, row.session))),
       pairingSessionId: row.session
     }
   })
+  /** The approving device and the checkpoint this session's handoff pinned: the latest one
+   * this device verified when the session first handed off, retained so `activate` echoes it
+   * even after a later checkpoint lands (formats-v1 §16.2). */
+  const approverPins = (view: LedgerView, session: string) => {
+    const checkpoint = Result.getOrThrow(latestVerifiedCheckpoint(view))
+    input.db
+      .prepare(`INSERT OR IGNORE INTO ${anchorTable}(session,position,hash) VALUES(?,?,?)`)
+      .run(session, checkpoint.position, hex(checkpoint.hash.toBytes()))
+    const anchor = input.db
+      .prepare(`SELECT position,hash FROM ${anchorTable} WHERE session=?`)
+      .get(session) as { position: number; hash: string } | undefined
+    if (!anchor) throw failure('corrupt')
+    return {
+      approverDeviceId: hex(input.ledgerSigner.deviceId),
+      approverSigningPublicKey: hex(input.ledgerSigner.keyBundle.signingPublicKey),
+      checkpointPosition: Number(anchor.position),
+      checkpointHash: anchor.hash
+    }
+  }
   const retireSuperseded = Effect.fnUntraced(function* (session: string) {
     yield* input.current()
     return yield* sql(() => {
@@ -257,10 +295,22 @@ export function makeDesktopLocalPairing(input: {
     const parsed = LocalE2eePrepareResponseSchema.safeParse(response)
     if (!parsed.success) return yield* Effect.fail(failure('invalid-input'))
     const view = yield* input.current()
+    const original = JSON.stringify(parsed.data)
+    // A session holds one material: a different one is a conflict before any verification.
+    yield* sql(() => {
+      const row = read()
+      if (!row || row.session !== parsed.data.pairingSessionId) throw failure('conflict')
+      if (row.material && row.material !== original) throw failure('conflict')
+    })
+    yield* bound({
+      session: parsed.data.pairingSessionId,
+      material: original,
+      request_id: null,
+      record: null
+    })
     return yield* sql(() => {
       const row = read()
       if (!row || row.session !== parsed.data.pairingSessionId) throw failure('conflict')
-      const original = JSON.stringify(parsed.data)
       if (row.material && row.material !== original) throw failure('conflict')
       const checked = check({ ...row, material: original }, view)
       input.db.prepare(`UPDATE ${pairingTable} SET material=? WHERE id=1`).run(original)
@@ -275,6 +325,7 @@ export function makeDesktopLocalPairing(input: {
     const view = yield* input.current()
     const row = yield* sql(read)
     if (!row || row.session !== session) return yield* Effect.fail(failure('conflict'))
+    yield* bound(row)
     const checked = yield* sql(() => check(row, view))
     if (checked.admitted) return null
     if (row.record && row.request_id)
@@ -306,6 +357,7 @@ export function makeDesktopLocalPairing(input: {
   })
   const confirmed = Effect.fnUntraced(function* (session: string) {
     const view = yield* input.current()
+    yield* bound(yield* sql(read))
     return yield* sql(() => {
       const row = read()
       if (!row || row.session !== session) throw failure('conflict')
@@ -326,9 +378,9 @@ export function makeDesktopLocalPairing(input: {
       return {
         machineId: checked.value.machineId,
         pairingSessionId: row.session,
-        frontendSigningPublicKey: hex(input.signer.publicKey.toBytes()),
         genesisHash: hex(input.genesis.toBytes()),
-        signingPublicKey: checked.value.signingPublicKey
+        ...approverPins(view, row.session),
+        machineDeviceId: checked.value.deviceId
       }
     })
   })

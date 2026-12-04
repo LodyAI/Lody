@@ -14,8 +14,8 @@ import { worktreeGitLegacy } from '@/session/worktree/git-execution-legacy';
 import type {
   LocalE2eeResetRequest,
   LocalE2eeResetResponse,
-  LocalE2eePairingRequest,
-  LocalE2eePrepareReply,
+  LocalE2eePairingRequestV2,
+  LocalE2eePrepareReplyV2,
   LocalE2eeActivateResponse,
 } from '@lody/shared/e2ee-local-pairing';
 import { workspaceSupports } from '@lody/shared/workspace-streams-content';
@@ -2655,8 +2655,8 @@ export class LodyFleet {
   }
 
   private async dispatchLocalE2eePairing(
-    message: LocalE2eePairingRequest
-  ): Promise<LocalE2eePrepareReply | LocalE2eeActivateResponse> {
+    message: LocalE2eePairingRequestV2
+  ): Promise<LocalE2eePrepareReplyV2 | LocalE2eeActivateResponse> {
     if (
       this.stopped ||
       this.localPlatform ||
@@ -2707,16 +2707,12 @@ export class LodyFleet {
       workspaceId: workspace.id,
       genesisHash: message.genesisHash,
       pairingSessionId: message.pairingSessionId,
-      frontendSigningPublicKey: message.frontendSigningPublicKey,
-      signingPublicKey: message.signingPublicKey,
+      approverDeviceId: message.approverDeviceId,
+      deviceId: message.machineDeviceId,
+      checkpointPosition: message.checkpointPosition,
+      checkpointHash: message.checkpointHash,
     };
-    // The ledger handoff is a transport hint, not intent: retries with or without it
-    // join the same flight.
     const intent = JSON.stringify(captured);
-    const ledgerHandoff =
-      message.ledgerRecordsHex && message.ledgerPosition
-        ? { recordsHex: message.ledgerRecordsHex, position: message.ledgerPosition }
-        : undefined;
     let flight = this.e2eeActivationInFlight.get(workspace.id);
     if (flight && flight.intent !== intent) throw new Error('e2ee_binding_conflict');
     if (!flight) {
@@ -2733,12 +2729,11 @@ export class LodyFleet {
           accountId: captured.accountId,
           workspaceId: captured.workspaceId,
           genesisHash: captured.genesisHash,
-          expectedSigningPublicKey: captured.signingPublicKey,
+          expectedDeviceId: captured.deviceId,
           pairingSessionId: captured.pairingSessionId,
-          frontendSigningPublicKey: captured.frontendSigningPublicKey,
+          approverDeviceId: captured.approverDeviceId,
           cloud: e2eeCloud,
           onUnavailable: () => this.logger.debug('e2ee_background_unavailable'),
-          ledgerHandoff,
         });
         this.waitingForPairing.delete(workspace.id);
         // Activation verified admission and installed the current key; the runtime start
