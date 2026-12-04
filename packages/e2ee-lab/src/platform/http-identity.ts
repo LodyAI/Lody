@@ -47,7 +47,7 @@ const JoinWire = Schema.Struct({
   requestId: Schema.String.check(Schema.isPattern(/^[0-9a-f]{32}$/)),
   userId: HashHex,
   signingPublicKey: HashHex,
-  encryptionPublicKey: HashHex,
+  encryptionPublicKey: Schema.String.check(Schema.isPattern(/^[0-9a-f]{2432}$/)),
   expiresAt: Schema.NullOr(Timestamp),
   signature: Schema.String.check(Schema.isPattern(/^[0-9a-f]{128}$/)),
 });

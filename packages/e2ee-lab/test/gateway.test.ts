@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { Effect, Result } from 'effect';
 import { describe, expect, it } from 'vitest';
 import { Bytes } from '@lody/e2ee-core';
+import { xwingPk } from './ledger-fixture';
 import { encodeCbor } from '@lody/e2ee-core/protocol';
 
 import { hashRecordBytes } from '@lody/e2ee-core/protocol';
@@ -86,7 +87,7 @@ describe('genuine ledger Lab gateway policy (HTTP authentication not implemented
               const consent = yield* prepareDeviceAdmission({
                 genesis: f.anchor,
                 membershipId: f.membership,
-                encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(enc))),
+                encryptionPublicKey: xwingPk(enc),
                 kind,
                 ...(kind === 'machine' ? { machineId: 'synthetic-machine' } : {}),
                 signer,
@@ -133,7 +134,7 @@ describe('genuine ledger Lab gateway policy (HTTP authentication not implemented
             const consent = yield* prepareDeviceAdmission({
               genesis: f.anchor,
               membershipId: f.membership,
-              encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(98))),
+              encryptionPublicKey: xwingPk(98),
               kind: 'personal',
               signer: personal,
             });
@@ -215,7 +216,7 @@ describe('genuine ledger Lab gateway policy (HTTP authentication not implemented
               genesis: f.anchor,
               requestId: ok(Bytes.requestId(new Uint8Array(16).fill(93))),
               userId: ok(Bytes.userId(new Uint8Array(32).fill(94))),
-              encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(95))),
+              encryptionPublicKey: xwingPk(95),
               expiresAt: null,
               signer: guest,
             });
@@ -259,7 +260,7 @@ describe('genuine ledger Lab gateway policy (HTTP authentication not implemented
             const machineConsent = yield* prepareDeviceAdmission({
               genesis: f.anchor,
               membershipId: f.membership,
-              encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(51))),
+              encryptionPublicKey: xwingPk(51),
               kind: 'machine',
               machineId: 'synthetic-machine',
               signer: replacement,
@@ -351,7 +352,7 @@ describe('public submission consumer behind the Lab control gateway', () => {
             const command = yield* prepareDeviceAdmission({
               genesis: f.anchor,
               membershipId: f.membership,
-              encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(108))),
+              encryptionPublicKey: xwingPk(108),
               kind: 'personal',
               signer: extra,
             });
@@ -448,7 +449,7 @@ it('persists per-membership hourly/daily self-service quotas, exempts management
       membershipId: f.membership,
       signer,
       kind: 'personal',
-      encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(seed))),
+      encryptionPublicKey: xwingPk(seed),
     });
     return yield* signLedgerRecord(
       ok(prepareLedgerCommand(view(), f.owner.publicKey, consent)),

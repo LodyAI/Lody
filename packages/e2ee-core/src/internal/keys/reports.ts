@@ -126,10 +126,10 @@ export function decodeInstallationReport(bytes: Uint8Array) {
     };
   });
 }
-/** Routing metadata only, never signature/authorization evidence. Wire remains unchanged. */
+/** Routing metadata only, never signature/authorization evidence. */
 export function envelopeRouting(frame: Uint8Array) {
   return Result.gen(function* () {
-    const a = yield* decodeCbor(frame.subarray(0, -144));
+    const a = yield* decodeCbor(frame.subarray(0, -1232));
     if (!Array.isArray(a) || a.length !== 4) return yield* invalid();
     const genesis = yield* genesisHash(a[0]);
     const epoch = yield* epochNumber(a[1]);

@@ -36,6 +36,7 @@ import {
   encodeCandidateEnvelopesCbor,
   decodeSnapshotCbor,
   encodeSnapshotCbor,
+  MAX_CANDIDATE_ENVELOPES_BYTES,
   MAX_SNAPSHOT_BYTES,
 } from '../src/internal/foundation/cbor';
 import vector from './content-vector.json';
@@ -86,9 +87,10 @@ describe('owned public bytes and secrets', () => {
       expect(Result.isFailure(Bytes.encryptionPublicKey(value))).toBe(true);
     }
   );
-  it('checks X25519 wire shape without claiming a key agreement', () => {
-    expect(Result.isFailure(Bytes.encryptionPublicKey(new Uint8Array(32)))).toBe(true);
-    expect(Result.isSuccess(Bytes.encryptionPublicKey(new Uint8Array(32).fill(1)))).toBe(true);
+  it('checks X-Wing wire shape without claiming a key agreement', () => {
+    expect(Result.isFailure(Bytes.encryptionPublicKey(new Uint8Array(1216)))).toBe(true);
+    expect(Result.isFailure(Bytes.encryptionPublicKey(new Uint8Array(32).fill(1)))).toBe(true);
+    expect(Result.isSuccess(Bytes.encryptionPublicKey(new Uint8Array(1216).fill(1)))).toBe(true);
   });
   it.each([-1, 1.5, NaN, Infinity, 2 ** 32])('rejects invalid epoch %s', (epoch) => {
     expect(Result.isFailure(Bytes.epochNumber(epoch))).toBe(true);
@@ -113,11 +115,11 @@ describe('bounded canonical CBOR', () => {
     for (const wire of [
       '81'.repeat(10) + '00',
       '9821' + '00'.repeat(33),
-      '590101' + '00'.repeat(257),
+      '590801' + '00'.repeat(2049),
     ])
       expect(Result.isFailure(decodeCbor(hex(wire)))).toBe(true);
     expect(Result.isFailure(decodeCbor(new Uint8Array(8193)))).toBe(true);
-    expect(Result.isFailure(encodeCbor([new Uint8Array(257)]))).toBe(true);
+    expect(Result.isFailure(encodeCbor([new Uint8Array(2049)]))).toBe(true);
   });
   it('keeps candidate envelopes compatible while isolating their count and byte budgets', () => {
     const entry = [new Uint8Array(32), new Uint8Array(256)];
@@ -148,16 +150,35 @@ describe('bounded canonical CBOR', () => {
     ])
       expect(Result.isFailure(result) && result.failure.code).toBe('oversize');
 
+    const xwingEntry = [new Uint8Array(32).fill(0x11), new Uint8Array(1370).fill(0x22)];
+    const xwingEnvelopes = Array.from({ length: 4096 }, () => xwingEntry);
+    const xwingBytes = ok(encodeCandidateEnvelopesCbor(xwingEnvelopes));
+    expect(xwingBytes.byteLength).toBeGreaterThan(MAX_SNAPSHOT_BYTES);
+    expect(xwingBytes.byteLength).toBeLessThanOrEqual(MAX_CANDIDATE_ENVELOPES_BYTES);
+    const decodedXwing = ok(decodeCandidateEnvelopesCbor(xwingBytes)) as readonly Uint8Array[][];
+    expect(decodedXwing).toHaveLength(4096);
+    expect(Buffer.from(decodedXwing[0]![0]!).equals(xwingEntry[0]!)).toBe(true);
+    expect(Buffer.from(decodedXwing[0]![1]!).equals(xwingEntry[1]!)).toBe(true);
+    expect(Buffer.from(decodedXwing[4095]![1]!).equals(xwingEntry[1]!)).toBe(true);
+    const snapshotAttempt = decodeSnapshotCbor(xwingBytes);
+    expect(Result.isFailure(snapshotAttempt) && snapshotAttempt.failure.code).toBe('oversize');
+
     // Array header + bstr header + payload exactly fills the local candidate budget.
-    const exact = [new Uint8Array(MAX_SNAPSHOT_BYTES - 6)];
+    const exact = [new Uint8Array(MAX_CANDIDATE_ENVELOPES_BYTES - 6)];
     const full = ok(encodeCandidateEnvelopesCbor(exact));
-    expect(full.byteLength).toBe(MAX_SNAPSHOT_BYTES);
-    expect(ok(decodeCandidateEnvelopesCbor(full))).toEqual(exact);
+    expect(full.byteLength).toBe(MAX_CANDIDATE_ENVELOPES_BYTES);
+    const decodedFull = ok(decodeCandidateEnvelopesCbor(full)) as readonly Uint8Array[];
+    expect(decodedFull).toHaveLength(1);
+    expect(Buffer.from(decodedFull[0]!).equals(exact[0]!)).toBe(true);
     expect(
-      Result.isFailure(encodeCandidateEnvelopesCbor([new Uint8Array(MAX_SNAPSHOT_BYTES - 5)]))
+      Result.isFailure(
+        encodeCandidateEnvelopesCbor([new Uint8Array(MAX_CANDIDATE_ENVELOPES_BYTES - 5)])
+      )
     ).toBe(true);
     expect(
-      Result.isFailure(decodeCandidateEnvelopesCbor(new Uint8Array(MAX_SNAPSHOT_BYTES + 1)))
+      Result.isFailure(
+        decodeCandidateEnvelopesCbor(new Uint8Array(MAX_CANDIDATE_ENVELOPES_BYTES + 1))
+      )
     ).toBe(true);
     for (const wire of ['9817' + '80'.repeat(23), '9f80ff', '80ff', '824100'])
       expect(Result.isFailure(decodeCandidateEnvelopesCbor(hex(wire)))).toBe(true);
@@ -959,7 +980,14 @@ describe('account user ID encoding', () => {
   });
 });
 
-it('rejects the complete canonical X25519 low-order set and noncanonical field aliases', () => {
+it('rejects the complete canonical X25519 low-order set, noncanonical aliases, and invalid ML-KEM moduli in X-Wing keys', () => {
+  const validPrefix = new Uint8Array(1184).fill(1);
+  const withTail = (tail: Uint8Array) => {
+    const out = new Uint8Array(1216);
+    out.set(validPrefix, 0);
+    out.set(tail, 1184);
+    return out;
+  };
   const rejected = [
     '00'.repeat(32),
     '01' + '00'.repeat(31),
@@ -970,6 +998,11 @@ it('rejects the complete canonical X25519 low-order set and noncanonical field a
     'ff'.repeat(32),
   ];
   for (const value of rejected)
-    expect(Result.isFailure(Bytes.encryptionPublicKey(hex(value)))).toBe(true);
-  expect(Result.isSuccess(Bytes.encryptionPublicKey(hex('09' + '00'.repeat(31))))).toBe(true);
+    expect(Result.isFailure(Bytes.encryptionPublicKey(withTail(hex(value))))).toBe(true);
+  const validKey = withTail(hex('09' + '00'.repeat(31)));
+  expect(Result.isSuccess(Bytes.encryptionPublicKey(validKey))).toBe(true);
+  const badModulus = validKey.slice();
+  badModulus[0] = 0x01;
+  badModulus[1] = 0x0d; // 0x0d01 = 3329 >= q
+  expect(Result.isFailure(Bytes.encryptionPublicKey(badModulus))).toBe(true);
 });

@@ -39,7 +39,7 @@ Follow the package [boundary](../../../AGENTS.md) and [record/replay contract](R
   historical replay and rollback protection remain mandatory.
 
 - I/O owners use cooperative fixed-native verification; the same pure replay owns
-  authority. Persisted suffix bytes are reverified on open; a caller-owned retained v5 origin restores without replay. SQL is not authority;
+  authority. Persisted suffix bytes are reverified on open; a caller-owned retained v6 origin restores without replay. SQL is not authority;
   compare the verified head/count pin and current metadata point without scanning
   old rows or SQLite schema/write counters on every operation. Local OS/database
   tampering is outside the whitepaper threat model. Shared SQLite helpers own file
@@ -53,9 +53,10 @@ Follow the package [boundary](../../../AGENTS.md) and [record/replay contract](R
   caller's own export: no signature or curve-point recheck, no acceptance from
   another party, no unretained fact invented. A supplied `stateDigest` is
   recomputed from the bytes after decoding. Restore results equal full replay.
-- State formats are versioned and current-only. Local retained v5 preserves existing
+- State formats are versioned and current-only. Local retained v6 preserves existing
   verified hashes and publication originals through compaction; it never invents
-  pre-snapshot evidence. Snapshot bodies, digests and local retained envelopes use v5.
+  pre-snapshot evidence. Snapshot bodies, digests and local retained envelopes use v6
+  (32-byte SHA-256 digests in 70-byte `DEVICE_ROW` for all historical devices; raw 1,216-byte X-Wing keys only for active devices).
   Changing authorization state `S` bumps its wire formats together; local evidence
   changes only the retained envelope.
 - `VerifiedLedger` is the single rollback guard: genuine view, same workspace,
@@ -77,6 +78,6 @@ it never clears pins or workflow journals. Verification provenance is never upgr
   Only a same-member personal device can atomically replace its exact active machine;
   retain old keys/history. rotationRequired advises key updates; it must not block sends.
   Current-only, no legacy
-  machine record reader. Snapshot/retained/digest v5 preserve every historical binding.
+  machine record reader. Snapshot/retained/digest v6 preserve every historical binding.
 
-- Capability 2 enables Owner-personal tag11 abandonment and per-membership 32-active/128-lifetime device limits. Preserve earlier replay rules; retain abandoned keys and author history, but refuse new seals in abandoned epochs. Snapshot/retained/digest v5 retain every explicit base-epoch link.
+- Capability 2 enables Owner-personal tag11 abandonment and per-membership 32-active/128-lifetime device limits. Preserve earlier replay rules; retain abandoned keys and author history, but refuse new seals in abandoned epochs. Snapshot/retained/digest v6 retain every explicit base-epoch link.

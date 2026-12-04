@@ -1,7 +1,7 @@
 # Web 与移动端个人设备保管
 
-Status: approved · [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#同源网页恢复)
-Previously approved revision: [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#网页自助解锁)
+Status: draft · 冻结前 X-Wing 保管对齐（[决策记录](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.zh.md)）
+Previously approved revision: [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#同源网页恢复) · [更早版本](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#网页自助解锁)
 
 此前批准的基线： [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#client-custody-修订批准)
 Translation: current
@@ -9,10 +9,10 @@ Translation: current
 [English](client-custody.md)
 
 既有加密工作区通过现有桌面审批流程接纳浏览器 profile 或手机安装作为个人设备。
-登录不等于设备获准。每个安装持有独立 Ed25519/X25519 密钥，同 profile 的标签与
-worker 共用一个受控安装。本 Spec 扩展平台边界，不改变账本 v1、HPKE、签名字节或
-内容格式，也不启用产品组合。[Owner 批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#client-custody-修订批准)
-列明获批的确切修订及范围。恢复库另行批准，不属于本次工作。
+登录不等于设备获准。每个安装持有独立的 Ed25519 签名密钥与 X-Wing（32 字节种子）加密密钥，
+同 profile 的标签与 worker 共用一个受控安装。本 Spec 沿用 core 当前的账本 v1、X-Wing HPKE、
+签名字节和内容格式扩展平台边界，也不启用产品组合。[Owner 批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#client-custody-修订批准)
+列明此前获批基线的确切修订及范围。恢复库另行批准，不属于本次工作。
 
 ## 信任与保护
 
@@ -21,7 +21,8 @@ Web 信任服务端下发的应用代码。界面与文档须说明：同源代�
 XSS、扩展或被攻陷的浏览器，不承诺 profile 复制的硬件防护或 JS 可靠零化。
 CSP、经审依赖与发布权限控制缓解这个已接受的边界。
 
-纯 JS Ed25519/X25519 沿用 core 固定严格验签器、现有 HPKE 参数和安全随机源。
+使用 Ed25519 签名与 X-Wing（`0x647A`）HPKE（WASM 为主路径，无 WASM 时回退纯 JS），
+沿用 core 固定严格验签器、当前 HPKE 参数和安全随机源。
 原生曲线支持是可选优化，仍支持 iOS/iPadOS 16.4。禁止全局替换 WebCrypto 或注入
 可改变信任的验签器。数学验签不授予当前设备权限或执行权；host 仍以真正验证的账本、
 独立钉住的 genesis 和预期设备为依据。
