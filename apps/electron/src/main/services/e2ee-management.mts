@@ -249,10 +249,10 @@ export const makeDesktopE2eeManagement = Effect.fnUntraced(function* (input: {
             )
         }
       : {}),
-    appendCas: (anchor, point, source) =>
+    appendCas: (anchor, point, source, evidence) =>
       Effect.gen(function* () {
         yield* invalidateTurnSync
-        yield* input.ports.log.appendCas(anchor, point, source)
+        yield* input.ports.log.appendCas(anchor, point, source, evidence)
         const local = yield* Effect.result(input.verified.current())
         if (Result.isSuccess(local) && local.success.length > point.length)
           yield* Ref.set(
@@ -362,14 +362,15 @@ export const makeDesktopE2eeManagement = Effect.fnUntraced(function* (input: {
     // Only rotate recovers an uncommitted candidate. Every independent command
     // still reconciles a pending CAS above using its exact signed original.
     if (command.type === 'revoke') {
-      const target = yield* Effect.fromResult(
+      yield* Effect.fromResult(
         Bytes.signingPublicKey(new Uint8Array(Buffer.from(command.target, 'hex')))
       )
       const view = yield* input.verified.current()
-      if (!view.inspectState().devices.has(command.target)) return 'Committed'
+      const entry = view.inspectState().devices.get(command.target)
+      if (!entry) return 'Committed'
       const result = yield* control.execute({
         _tag: 'RevokeDevice',
-        target,
+        target: entry.deviceId,
         confirmedRecoveryOnly: command.confirmedRecoveryOnly === true
       })
       yield* control.acknowledge(result)

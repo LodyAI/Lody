@@ -1,4 +1,5 @@
 import { expect, it } from 'vitest';
+import { ledgerSignerFor } from './ledger-signer';
 import { Cause, Effect, Exit, ManagedRuntime, Result } from 'effect';
 import { TestClock } from 'effect/testing';
 import { getFunctionName } from 'convex/server';
@@ -8,8 +9,7 @@ import {
   accountUserId,
   encodeCbor,
   hashRecordBytes,
-  recordSigningBytes,
-  prepareJoinRequest,
+  prepareMemberJoin,
   prepareLedgerCommand,
   signDeviceCredentialBinding,
   signGenesisRecord,
@@ -169,6 +169,34 @@ it('requires contiguous bounded history with an unchanged endpoint and exact wor
       )
     ).toBe(true);
   }
+});
+it('begins and reads back a v2 pairing request at its schema maximum', async () => {
+  const pairing = {
+    version: 1,
+    workspaceId: scope.workspaceId,
+    genesisHash: hash,
+    genesisRecordHex: 'ab'.repeat(8192),
+    endorser: '22'.repeat(32),
+    membershipId: '33'.repeat(16),
+    pairingSessionId: request.pairingSessionId,
+    deviceId: '44'.repeat(32),
+    signingPublicKey: hash,
+    encryptionPublicKey: '55'.repeat(1216),
+    credentialHash: hash,
+    possessionEvidence: 'cd'.repeat(16384),
+    bindingSignature: '66'.repeat(64),
+    protection: 'web-crypto',
+  };
+  const requestHex = Buffer.from(JSON.stringify(pairing)).toString('hex');
+  expect(requestHex.length).toBeGreaterThan(104_000);
+  expect(requestHex.length).toBeLessThanOrEqual(131_072);
+  const { network } = fixture(async (name, args) => {
+    expect(name).toBe('e2eeJoinMailbox:begin');
+    return { ...(args as object), accountId: scope.accountId, status: 'pending' };
+  });
+  expect(
+    await Effect.runPromise(network.remote.exchange({ ...request, action: 'begin', requestHex }))
+  ).toMatchObject({ status: 'pending', requestHex });
 });
 it('does not interpret an admitted relay projection as desktop approval', async () => {
   const { network } = fixture(async () => ({
@@ -366,7 +394,7 @@ it.each([{ paymentAction: 'unknown' }, { addedSeats: 'one' }, { invoiceAt: 'tomo
 
 it('keeps the member list usable when it holds an unsigned or unreadable invitation', async () => {
   const offer = {
-    version: 1,
+    version: 2,
     workspaceId: scope.workspaceId,
     genesisHash: hash,
     genesisRecordHex: 'abcd',
@@ -374,6 +402,8 @@ it('keeps the member list usable when it holds an unsigned or unreadable invitat
     token: '44'.repeat(32),
     mode: 'email',
     expiresAt: 1,
+    checkpointPosition: 0,
+    checkpointHash: hash,
   };
   const legacy = { ...offer, token: '45'.repeat(32) };
   const item = {
@@ -436,19 +466,22 @@ it('sends the endorser-signed invitation offer to the relay unchanged and keeps 
         signingPrivate: new Uint8Array(32).fill(61),
         encryptionPrivate: new Uint8Array(32).fill(62),
       }).pipe(
+        Effect.flatMap(ledgerSignerFor),
         Effect.flatMap((device) =>
           signMemberOffer(
             {
-              version: 1,
+              version: 2,
               workspaceId: scope.workspaceId,
               genesisHash: hash,
               genesisRecordHex: 'abcd',
-              endorser: Array.from(device.publicKey.toBytes(), (b) =>
-                b.toString(16).padStart(2, '0')
-              ).join(''),
+              endorser: Array.from(device.deviceId, (b) => b.toString(16).padStart(2, '0')).join(
+                ''
+              ),
               token: '33'.repeat(32),
               mode: 'email',
               expiresAt: 2_000_000_000_000,
+              checkpointPosition: 0,
+              checkpointHash: hash,
             },
             device
           )
@@ -456,7 +489,7 @@ it('sends the endorser-signed invitation offer to the relay unchanged and keeps 
       )
     )
   );
-  expect(endorser.signature).toMatch(/^[0-9a-f]{128}$/);
+  expect(endorser.signature).toMatch(/^[0-9a-f]{6810}$/);
   const sent: unknown[] = [];
   const { network } = fixture(async (name, args) => {
     if (name !== 'e2eeMembers:createInvitation') throw new Error('unexpected ' + name);
@@ -599,21 +632,21 @@ it('binds an approved member to the credential of the package the session listed
           signingPrivate: new Uint8Array(32).fill(41),
           encryptionPrivate: new Uint8Array(32).fill(42),
         });
+        const ownerLedger = yield* ledgerSignerFor(owner);
         const genesis = yield* signGenesisRecord({
-          signer: owner,
-          encryptionPublicKey: owner.enc,
+          signer: ownerLedger,
           initialKey: Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(7))),
           membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(10))),
           userId: Result.getOrThrow(accountUserId('abc')),
         });
-        const join = yield* prepareJoinRequest({
+        const joined = yield* prepareMemberJoin({
           genesis: genesis.genesis,
           requestId: Result.getOrThrow(Bytes.requestId(new Uint8Array(16).fill(0x51))),
           userId: Result.getOrThrow(accountUserId('teammate')),
-          encryptionPublicKey: applicant.enc,
           expiresAt: Date.now() + 3_600_000,
-          signer: applicant,
+          signer: yield* ledgerSignerFor(applicant),
         });
+        const join = joined.request;
         const credentialHash = '33'.repeat(32);
         const binding = yield* signDeviceCredentialBinding({
           genesis: genesis.genesis,
@@ -622,15 +655,32 @@ it('binds an approved member to the credential of the package the session listed
           credentialHash: Buffer.from(credentialHash, 'hex'),
           signer: applicant,
         });
+        const ownerId = Result.getOrThrow(Bytes.deviceId(ownerLedger.deviceId));
+        const declaration = yield* signLedgerRecord(
+          Result.getOrThrow(
+            prepareLedgerCommand(
+              Result.getOrThrow(
+                verifyLedger({
+                  anchor: genesis.genesis,
+                  records: [genesis.record],
+                  checkpoint: { length: 1, head: hashRecordBytes(genesis.record) },
+                })
+              ),
+              ownerId,
+              { _tag: 'DeclareCapabilities', capabilities: [1, 2] }
+            )
+          ),
+          ownerLedger
+        );
         const view = Result.getOrThrow(
           verifyLedger({
             anchor: genesis.genesis,
-            records: [genesis.record],
-            checkpoint: { length: 1, head: hashRecordBytes(genesis.record) },
+            records: [genesis.record, declaration],
+            checkpoint: { length: 2, head: hashRecordBytes(declaration) },
           })
         );
         const proposal = Result.getOrThrow(
-          prepareLedgerCommand(view, owner.publicKey, {
+          prepareLedgerCommand(view, ownerId, {
             _tag: 'AdmitMember',
             membershipId: Result.getOrThrow(Bytes.membershipId(join.requestId.toBytes())),
             request: join,
@@ -638,13 +688,15 @@ it('binds an approved member to the credential of the package the session listed
         );
         return {
           genesis,
-          admit: yield* signLedgerRecord(proposal, owner),
+          declaration,
+          admit: yield* signLedgerRecord(proposal, ownerLedger),
           keyPackageHex: encodeMemberKeyPackage({
-            request: join,
+            evidence: joined.evidence,
             credentialHash,
             bindingSignature: binding.toBytes(),
           }),
           credentialHash,
+          evidence: joined.evidence,
           requestId: hexOf(join.requestId.toBytes()),
           signingPublicKey: hexOf(applicant.publicKey.toBytes()),
         };
@@ -659,12 +711,12 @@ it('binds an approved member to the credential of the package the session listed
         workspaceId: scope.workspaceId,
         genesisHash: hexOf(signed.genesis.genesis.toBytes()),
         checkpoint: {
-          length: 1,
-          headHash: hexOf(hashRecordBytes(signed.genesis.record).toBytes()),
+          length: 2,
+          headHash: hexOf(hashRecordBytes(signed.declaration).toBytes()),
         },
         startIndex: 0,
-        recordsHex: [hexOf(signed.genesis.record)],
-        position: 'p/1',
+        recordsHex: [hexOf(signed.genesis.record), hexOf(signed.declaration)],
+        position: 'p/2',
         nextCursor: null,
       };
     if (name === 'e2eeMembers:pending')
@@ -726,8 +778,9 @@ it('binds an approved member to the credential of the package the session listed
         .ledger('cc'.repeat(32))
         .log.appendCas(
           signed.genesis.genesis,
-          { length: 1, head: hashRecordBytes(signed.genesis.record) },
-          signed.admit
+          { length: 2, head: hashRecordBytes(signed.declaration) },
+          signed.admit,
+          signed.evidence
         )
     );
   // Never listed by the relay: no credential is known, so nothing is appended unbound.
@@ -741,6 +794,7 @@ it('binds an approved member to the credential of the package the session listed
     expect.objectContaining({
       workspaceId: scope.workspaceId,
       recordHex: hexOf(signed.admit),
+      evidenceHex: hexOf(signed.evidence),
       credentialHash: signed.credentialHash,
     }),
   ]);
@@ -922,9 +976,9 @@ async function appendOriginal() {
           signingPrivate: new Uint8Array(32).fill(10),
           encryptionPrivate: new Uint8Array(32).fill(9),
         });
+        const ownerLedger = yield* ledgerSignerFor(owner);
         const genesis = yield* signGenesisRecord({
-          signer: owner,
-          encryptionPublicKey: owner.enc,
+          signer: ownerLedger,
           initialKey: Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(7))),
           membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(10))),
           userId: Result.getOrThrow(accountUserId('abc')),
@@ -934,12 +988,12 @@ async function appendOriginal() {
           verifyLedger({ anchor: genesis.genesis, records: [genesis.record], checkpoint: expected })
         );
         const proposal = Result.getOrThrow(
-          prepareLedgerCommand(view, owner.publicKey, {
+          prepareLedgerCommand(view, Result.getOrThrow(Bytes.deviceId(ownerLedger.deviceId)), {
             _tag: 'DeclareCapabilities',
-            capabilities: [1],
+            capabilities: [1, 2],
           })
         );
-        const record = yield* signLedgerRecord(proposal, owner);
+        const record = yield* signLedgerRecord(proposal, ownerLedger);
         const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
         return {
           scope: { ...scope, genesis: genesis.genesis },
@@ -998,7 +1052,7 @@ it.each([true, false])(
     const base = Result.getOrThrow(
       verifyLedger({ anchor: f.scope.genesis, records: [f.genesisRecord], checkpoint: f.expected })
     );
-    await Effect.runPromise(ledger.log.appendCas(f.scope.genesis, f.expected, f.record));
+    await Effect.runPromise(ledger.log.appendCas(f.scope.genesis, f.expected, f.record, null));
     const suffix = await Effect.runPromise(ledger.log.readFrom!(f.scope.genesis, base));
     const verified = Result.getOrThrow(
       verifyLedger({
@@ -1034,7 +1088,7 @@ it.each([
       });
     }, f.scope);
     const exit = await Effect.runPromiseExit(
-      network.ledger('cc'.repeat(32)).log.appendCas(f.scope.genesis, f.expected, f.record)
+      network.ledger('cc'.repeat(32)).log.appendCas(f.scope.genesis, f.expected, f.record, null)
     );
     const failure = failureOf(exit) as { _tag?: string; reason?: string; retryAt?: number };
     expect(failure._tag).toBe('LedgerLogError');
@@ -1057,7 +1111,7 @@ it.each(['workspace_transfer_active_subscription', 'workspace_transfer_payment_r
       });
     }, f.scope);
     const exit = await Effect.runPromiseExit(
-      network.ledger('cc'.repeat(32)).log.appendCas(f.scope.genesis, f.expected, f.record)
+      network.ledger('cc'.repeat(32)).log.appendCas(f.scope.genesis, f.expected, f.record, null)
     );
     const failure = failureOf(exit) as { cause?: BackendRefusal };
     expect(failure.cause).toBeInstanceOf(BackendRefusal);
@@ -1079,7 +1133,7 @@ it.each(['committed', 'conflict'] as const)(
     }, f.scope);
     const ledger = network.ledger('cc'.repeat(32));
     const appended = await Effect.runPromiseExit(
-      ledger.log.appendCas(f.scope.genesis, f.expected, f.record)
+      ledger.log.appendCas(f.scope.genesis, f.expected, f.record, null)
     );
     expect(Exit.isSuccess(appended)).toBe(status === 'committed');
     if (status === 'conflict')
@@ -1144,7 +1198,7 @@ it.each([
     }, f.scope);
     const ledger = network.ledger('cc'.repeat(32));
     const appended = await Effect.runPromiseExit(
-      ledger.log.appendCas(f.scope.genesis, f.expected, f.record)
+      ledger.log.appendCas(f.scope.genesis, f.expected, f.record, null)
     );
     expect(Exit.isSuccess(appended)).toBe(variant !== 'recordHash');
     const offset = `p1:${scope.workspaceId}:${variant === 'offset' ? 0 : 1}:original-tail:0`;
@@ -1166,7 +1220,7 @@ it('cached inline history still rejects an account switch before any record leav
     f.scope
   );
   const ledger = network.ledger('cc'.repeat(32));
-  await Effect.runPromise(ledger.log.appendCas(f.scope.genesis, f.expected, f.record));
+  await Effect.runPromise(ledger.log.appendCas(f.scope.genesis, f.expected, f.record, null));
   switchAccount('account-B');
   const read = await Effect.runPromiseExit(
     ledger.source.readAfter(`p1:${scope.workspaceId}:1:original-tail:0`)
@@ -1192,14 +1246,7 @@ function syntheticStagedGroup() {
     signer,
     [7, 1, new Uint8Array(32).fill(0x44), new Uint8Array(72).fill(5)],
   ];
-  const record = Result.getOrThrow(
-    encodeCbor([
-      body,
-      new Uint8Array(
-        sign(null, recordSigningBytes(Result.getOrThrow(encodeCbor(body))), privateKey)
-      ),
-    ])
-  );
+  const record = Result.getOrThrow(encodeCbor([body, new Uint8Array(3405).fill(3)]));
   const aad = Result.getOrThrow(encodeCbor([new Uint8Array(32).fill(0x11), 1, signer, signer]));
   const envelope = Buffer.concat([aad, Buffer.alloc(1168, 6)]);
   const frame = new Uint8Array(
@@ -1541,7 +1588,7 @@ it('after workspace creation, appendCas then readAfter(-1) consumes inline recor
     { genesisRecordHex: f.genesisRecordHex }
   );
   const ledger = network.ledger('cc'.repeat(32));
-  await Effect.runPromise(ledger.log.appendCas(f.scope.genesis, f.expected, f.record));
+  await Effect.runPromise(ledger.log.appendCas(f.scope.genesis, f.expected, f.record, null));
   const page = await Effect.runPromise(ledger.source.readAfter('-1'));
   expect(page.records).toEqual([f.genesisRecord, f.record]);
   expect(page.requestOffset).toBe('-1');
@@ -1580,12 +1627,15 @@ it.each([undefined, 'zz', 'ordinary', 'wrong-pin'])(
           genesisRecordHex === 'ordinary'
             ? Buffer.from(f.record).toString('hex')
             : genesisRecordHex === 'wrong-pin'
-              ? f.genesisRecordHex.slice(0, -2) + (f.genesisRecordHex.endsWith('00') ? '01' : '00')
+              ? // A body byte: the v2 record hash covers the body, never the signature.
+                f.genesisRecordHex.slice(0, 40) +
+                (f.genesisRecordHex.slice(40, 42) === '00' ? '01' : '00') +
+                f.genesisRecordHex.slice(42)
               : genesisRecordHex,
       }
     );
     const ledger = network.ledger('cc'.repeat(32));
-    await Effect.runPromise(ledger.log.appendCas(f.scope.genesis, f.expected, f.record));
+    await Effect.runPromise(ledger.log.appendCas(f.scope.genesis, f.expected, f.record, null));
     expect((await Effect.runPromise(ledger.source.readAfter('-1'))).records).toEqual([
       f.genesisRecord,
       f.record,

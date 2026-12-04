@@ -36,6 +36,9 @@
   distinct Operation `sourceTurnId` through its human root under these rules, keeps refused
   results queued and waits on pending evidence
   ([continuations](../../../../../.agents/notes/implemented/architecture/2026-10-31-e2ee-shared-member-derivation.md#inbox-result-continuations)).
+- An ingest `upgrade-required` records the durable core halt; the runtime still opens and reports
+  it in `status`; execution, RPC, bindings, intent signing and keys refuse (`e2ee_upgrade_required`)
+  and running turns are cancelled until an upgraded client verifies the halting record (formats-v1 §4.5).
 - Retain originals before feed/pin. Pin before compaction, attempted every
   64 records; its failures only warn. Retired cache cleanup must fail closed.
 - Iroh and Streams receivers share journal claims and live write completions, registered before
@@ -73,7 +76,7 @@
 ## Local machine pairing
 
 - `pairing-journal.ts` owns `pairings.sqlite` exclusively (never open it elsewhere) and retains immutable frontend/session proofs and admissions before key receipt. Verify full history and current same-member personal authority; new sessions require consent and preserve signer/keys/credential. Preflight latest session before Fleet ownership changes and reject late sessions.
-- Publish ownership before replacement originals; publish material and current identity atomically. Same-scope takeover atomically marks old `creating=-1` and new `creating=1`, retaining bytes, matching account/machine/workspace/genesis/member; superseded sessions cannot publish or retake. Unpublished generations with retained credentials cannot replace missing devices; fresh explicit sessions may replace lost published identities with signing-key-scoped credentials. Ledger-only owners cannot receive keys; same-identity retries keep healthy owners; only identical intents share flights; cancellation never guesses remote settlement ([rationale](../../../../../.agents/notes/implemented/bug-fix/2026-10-27-e2ee-local-pairing-recovery.md)).
+- Publish ownership before replacement originals; publish material and current identity atomically. Same-scope takeover atomically marks old `creating=-1` and new `creating=1`, retaining bytes, matching account/machine/workspace/genesis/member; superseded sessions cannot publish or retake. Unpublished generations with retained credentials cannot replace missing devices; fresh explicit sessions may replace lost published identities with deviceId-scoped credentials, whose deviceId the published material carries. Material carries `possess/v3` evidence signed by the machine's ledger signer; its signatures are randomized, so confirmation matches the admitted deviceId and machine fields, never evidence bytes. Ledger-only owners cannot receive keys; same-identity retries keep healthy owners; only identical intents share flights; cancellation never guesses remote settlement ([rationale](../../../../../.agents/notes/implemented/bug-fix/2026-10-27-e2ee-local-pairing-recovery.md)).
 - Remote pairing uses workspace custody and scoped grants ([contract](../../../../../.agents/notes/proposed/feature/2026-10-27-e2ee-remote-machine-pairing.md)), retries only `RetryablePairingError` within bounded budget, and never re-calls `claim` after admission. Pass `AbortSignal` explicitly on `CloudE2eePort` (no `AsyncLocalStorage`/hidden symbols) and fence `publishActivation` (`link`/`rename`) and `completeRemotePairing` against cancellation and expiry.
 
 ## Catalog and Fleet containment

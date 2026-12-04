@@ -40,8 +40,12 @@ import {
   test,
   verifyLedger,
   workspaceId,
-  writeFile
+  writeFile,
+  ledgerId,
+  prepareMemberJoin,
+  declareThroughHost
 } from './e2ee-runtime-test-helpers.mjs'
+import { memberOfferWithGenesis } from '@lody/e2ee-client/member'
 
 for (const damage of ['history', 'pin']) {
   void test(`damaged authoritative ${damage} has a distinct recovery code and preserves originals`, async (t) => {
@@ -65,7 +69,7 @@ for (const damage of ['history', 'pin']) {
     if (damage === 'pin') pin.exec('UPDATE ledger_pin SET count=0')
     pin.close()
     const damaged = records[2].slice()
-    damaged[damaged.length - 1] ^= 1
+    damaged[8] ^= 1
     if (damage === 'history')
       historyDb(directory, (db) =>
         db.prepare('UPDATE records SET record=? WHERE position=2').run(damaged)
@@ -201,7 +205,7 @@ void test('a different account retains its KeyPackage, joins as Member, exchange
   const directory = await fixture(t)
   const memberDirectory = join(directory, 'member')
   const openMember = (folder = memberDirectory) => memberWithHost(folder)
-  let offer, original, admission, prepared, encrypted
+  let offer, original, admission, prepared, encrypted, declared
   const room = { kind: 'meta' }
   const context = {
     protocol: 'loro-streams-crdt-payload-protection',
@@ -215,8 +219,21 @@ void test('a different account retains its KeyPackage, joins as Member, exchange
       const owner = yield* ownerWithHost(directory)
       prepared = yield* bind(owner)
       yield* owner.host.open(workspaceId)
-      offer = yield* owner.host.memberOffer(workspaceId, 'email', 9_000_000_000_000)
+      const issued = yield* owner.host.memberOffer(workspaceId, 'email', 9_000_000_000_000)
+      assert.equal(issued.version, 2)
+      assert.equal(issued.checkpointPosition, 0)
+      assert.equal(issued.checkpointHash, issued.genesisHash)
+      // The link carries only the genesis hash; the record comes from the relay preview.
+      const { signature: _signature, genesisRecordHex: previewGenesis, ...link } = issued
+      const tamperedBody =
+        previewGenesis.slice(0, 200) +
+        (previewGenesis[200] === '0' ? '1' : '0') +
+        previewGenesis.slice(201)
+      for (const forged of [tamperedBody, previewGenesis.slice(2), undefined])
+        assert.throws(() => memberOfferWithGenesis(link, forged), /e2ee_invalid-input/)
+      offer = memberOfferWithGenesis(link, previewGenesis)
       const member = yield* openMember()
+      assert.ok(Result.isFailure(yield* Effect.result(member.bootstrap.prepareMemberJoin(link))))
       original = yield* member.bootstrap.prepareMemberJoin(offer)
       assert.deepEqual(yield* member.bootstrap.prepareMemberJoin(offer), original)
       assert.equal(
@@ -225,20 +242,22 @@ void test('a different account retains its KeyPackage, joins as Member, exchange
       )
       assert.ok(Result.isFailure(yield* Effect.result(member.host.open(workspaceId))))
       yield* owner.host.inspectMemberAdmission(workspaceId, original.keyPackageHex)
+      const undeclared = yield* Effect.result(
+        owner.host.prepareMemberAdmission(workspaceId, original.keyPackageHex)
+      )
+      assert.equal(undeclared.failure.code, 'invalid-ledger')
+      declared = yield* declareThroughHost(owner, prepared)
       admission = yield* owner.host.prepareMemberAdmission(workspaceId, original.keyPackageHex)
       assert.deepEqual(
         yield* owner.host.prepareMemberAdmission(workspaceId, original.keyPackageHex),
         admission
       )
-      const changed = JSON.parse(Buffer.from(original.keyPackageHex, 'hex').toString())
+      const changed = JSON.parse(original.keyPackageHex)
       changed.credentialHash = '00'.repeat(32)
       assert.ok(
         Result.isFailure(
           yield* Effect.result(
-            owner.host.prepareMemberAdmission(
-              workspaceId,
-              Buffer.from(JSON.stringify(changed)).toString('hex')
-            )
+            owner.host.prepareMemberAdmission(workspaceId, JSON.stringify(changed))
           )
         )
       )
@@ -254,10 +273,17 @@ void test('a different account retains its KeyPackage, joins as Member, exchange
         yield* owner.host.prepareMemberAdmission(workspaceId, original.keyPackageHex),
         admission
       )
-      const records = [
-        Buffer.from(prepared.genesisRecordHex, 'hex'),
-        Buffer.from(admission.recordHex, 'hex')
-      ]
+      const genesisRecord = Buffer.from(prepared.genesisRecordHex, 'hex')
+      const admitted = Buffer.from(admission.recordHex, 'hex')
+      const undeclared = [genesisRecord, admitted]
+      assert.ok(
+        Result.isFailure(
+          yield* Effect.result(
+            member.bootstrap.acceptMemberJoin(workspaceId, [page(undeclared, offer.genesisHash, 0)])
+          )
+        )
+      )
+      const records = [genesisRecord, declared[1], admitted]
       const pages = [page(records, offer.genesisHash, 0)]
       const bad = [
         { ...pages[0], checkpoint: { ...pages[0].checkpoint, headHash: '00'.repeat(32) } }
@@ -268,7 +294,7 @@ void test('a different account retains its KeyPackage, joins as Member, exchange
       assert.ok(Result.isFailure(yield* Effect.result(member.host.open(workspaceId))))
       yield* member.bootstrap.acceptMemberJoin(workspaceId, pages)
       const joined = yield* member.host.open(workspaceId)
-      assert.equal(joined.length, 2)
+      assert.equal(joined.length, 3)
       assert.equal(joined.deviceKind, 'personal')
       assert.equal(joined.hasCurrentKey, false)
       yield* owner.host.ingestLedgerRecords(workspaceId, pages[0])
@@ -277,11 +303,12 @@ void test('a different account retains its KeyPackage, joins as Member, exchange
         verifyLedger({
           anchor: genesis,
           records,
-          checkpoint: { length: 2, head: hashRecordBytes(records[1]) }
+          checkpoint: { length: 3, head: hashRecordBytes(records[2]) }
         })
       )
-      const memberKey = decodeMemberKeyPackage(original.keyPackageHex).request.signingPublicKey
-      const memberState = view.inspectState().devices.get(hex(memberKey.toBytes()))
+      const memberKey = decodeMemberKeyPackage(original.keyPackageHex).request.keyBundle
+        .transportPublicKey
+      const memberState = view.inspectState().devices.get(hex(memberKey))
       assert.equal(
         view.inspectState().members.get(hex(memberState.membershipId.toBytes())).role,
         'member'
@@ -298,12 +325,14 @@ void test('a different account retains its KeyPackage, joins as Member, exchange
         KeyMailbox
       )
       const memberPort = Context.get(
-        yield* Layer.build(referenceKeyMailbox(mailbox, memberKey)),
+        yield* Layer.build(
+          referenceKeyMailbox(mailbox, Result.getOrThrow(Bytes.signingPublicKey(memberKey)))
+        ),
         KeyMailbox
       )
       // A blocked target is not delivered: the round still succeeds, so only the
       // mailbox's envelope for that recipient is positive evidence.
-      const memberDevice = hex(memberKey.toBytes())
+      const memberDevice = hex(memberKey)
       // The host builds its delivery layer from the first round's port, so one port
       // refuses envelope storage only while `refusing` is set.
       let refusing = true
@@ -428,7 +457,7 @@ void test('a different account retains its KeyPackage, joins as Member, exchange
       const expanded = [...records, Buffer.from(personalAdmission.recordHex, 'hex')]
       const expandedPage = page(expanded, offer.genesisHash, 0)
       yield* additional.bootstrap.acceptPersonalHistory(workspaceId, [expandedPage])
-      assert.equal((yield* additional.host.open(workspaceId)).length, 3)
+      assert.equal((yield* additional.host.open(workspaceId)).length, 4)
       yield* member.host.ingestLedgerRecords(workspaceId, expandedPage)
       assert.equal(
         yield* member.host.personalInvitation(workspaceId, personalOffer.pairingSessionId),
@@ -438,7 +467,7 @@ void test('a different account retains its KeyPackage, joins as Member, exchange
         verifyLedger({
           anchor: genesis,
           records: expanded,
-          checkpoint: { length: 3, head: hashRecordBytes(expanded[2]) }
+          checkpoint: { length: 4, head: hashRecordBytes(expanded[3]) }
         })
       )
       const additionalDevice = yield* additional.custody.openDevice(genesis)
@@ -495,18 +524,17 @@ void test('a different account retains its KeyPackage, joins as Member, exchange
         Result.getOrThrow(
           prepareLedgerCommand(
             view,
-            memberSigner.publicKey,
-            yield* prepareDeviceAdmission({
+            ledgerId(memberSigner),
+            (yield* prepareDeviceAdmission({
               genesis,
               membershipId: memberState.membershipId,
-              encryptionPublicKey: machine.enc,
               kind: 'machine',
               machineId: 'member-machine',
-              signer: machine
-            })
+              signer: machine.ledgerSigner
+            })).command
           )
         ),
-        memberSigner
+        memberSigner.ledgerSigner
       )
       yield* owner.host.ingestLedgerRecords(
         workspaceId,
@@ -557,15 +585,13 @@ for (const completion of ['invitation', 'promoted', 'crash-before-invitation']) 
         const offer = yield* owner.host.memberOffer(workspaceId, 'email', 9_000_000_000_000)
         const request = yield* member.bootstrap.prepareMemberJoin(offer)
         yield* owner.host.inspectMemberAdmission(workspaceId, request.keyPackageHex)
+        const declared = yield* declareThroughHost(owner, prepared)
         const admission = yield* owner.host.prepareMemberAdmission(
           workspaceId,
           request.keyPackageHex
         )
         genesisHash = offer.genesisHash
-        records = [
-          Buffer.from(prepared.genesisRecordHex, 'hex'),
-          Buffer.from(admission.recordHex, 'hex')
-        ]
+        records = [...declared, Buffer.from(admission.recordHex, 'hex')]
         yield* member.bootstrap.acceptMemberJoin(workspaceId, [history()])
         const status = yield* member.host.open(workspaceId)
         assert.equal(status.memberRole, 'member')
@@ -580,7 +606,7 @@ for (const completion of ['invitation', 'promoted', 'crash-before-invitation']) 
         records.push(Buffer.from(personalAdmission.recordHex, 'hex'))
         yield* member.host.ingestLedgerRecords(workspaceId, history())
         yield* second.bootstrap.acceptPersonalHistory(workspaceId, [history()])
-        assert.equal((yield* second.host.open(workspaceId)).length, 3)
+        assert.equal((yield* second.host.open(workspaceId)).length, 4)
         if (completion !== 'crash-before-invitation') {
           assert.equal(
             yield* member.host.personalInvitation(workspaceId, personalOffer.pairingSessionId),
@@ -616,13 +642,13 @@ for (const completion of ['invitation', 'promoted', 'crash-before-invitation']) 
           )
           const signer = yield* owner.custody.openDevice(genesis)
           const proposal = yield* Effect.fromResult(
-            prepareLedgerCommand(view, signer.publicKey, {
+            prepareLedgerCommand(view, ledgerId(signer), {
               _tag: 'SetRole',
               membershipId: Result.getOrThrow(Bytes.membershipId(Buffer.from(membershipId, 'hex'))),
               role: 'admin'
             })
           )
-          records.push(yield* signLedgerRecord(proposal, signer))
+          records.push(yield* signLedgerRecord(proposal, signer.ledgerSigner))
           yield* member.host.ingestLedgerRecords(workspaceId, history())
           assert.equal((yield* member.host.status(workspaceId)).memberRole, 'admin')
         }
@@ -678,14 +704,12 @@ for (const installation of ['member', 'personal-history', 'personal-snapshot']) 
         const firstOffer = yield* owner.host.memberOffer(workspaceId, 'email', 9_000_000_000_000)
         const firstRequest = yield* removed.bootstrap.prepareMemberJoin(firstOffer)
         yield* owner.host.inspectMemberAdmission(workspaceId, firstRequest.keyPackageHex)
+        const declared = yield* declareThroughHost(owner, prepared)
         const firstAdmission = yield* owner.host.prepareMemberAdmission(
           workspaceId,
           firstRequest.keyPackageHex
         )
-        const records = [
-          Buffer.from(prepared.genesisRecordHex, 'hex'),
-          Buffer.from(firstAdmission.recordHex, 'hex')
-        ]
+        const records = [...declared, Buffer.from(firstAdmission.recordHex, 'hex')]
         const history = () => page(records, firstOffer.genesisHash, 0)
         yield* removed.bootstrap.acceptMemberJoin(workspaceId, [history()])
         const first = yield* removed.host.open(workspaceId)
@@ -770,7 +794,7 @@ for (const installation of ['member', 'personal-history', 'personal-snapshot']) 
           hex(decodeMemberKeyPackage(firstRequest.keyPackageHex).request.userId.toBytes())
         )
         const proof = decodeMemberKeyPackage(nextRequest.keyPackageHex)
-        assert.notEqual(hex(proof.request.signingPublicKey.toBytes()), original.signingPublicKey)
+        assert.notEqual(hex(proof.request.keyBundle.transportPublicKey), original.signingPublicKey)
         assert.notEqual(
           proof.credentialHash,
           decodeMemberKeyPackage(firstRequest.keyPackageHex).credentialHash
@@ -1038,6 +1062,53 @@ void test('binding is immutable, retained reopen asks only for a suffix, and cor
   await assert.rejects(readFile(join(directory, 'workspaces', workspaceId, oldFeed)), {
     code: 'ENOENT'
   })
+})
+
+void test('a retained origin from a newer Lody halts as upgrade-required instead of rebuilding the cache', async (t) => {
+  const directory = await fixture(t)
+  let saved
+  let records
+  await execute(
+    Effect.gen(function* () {
+      const owner = yield* ownerWithHost(directory)
+      saved = yield* bind(owner)
+      records = yield* makeRecords(owner.custody, saved, 200)
+      yield* owner.host.open(workspaceId)
+      for (let start = 0; start < records.length; start += 64)
+        yield* owner.host.ingestLedgerRecords(
+          workspaceId,
+          page(records, saved.genesisHashHex, start, Math.min(start + 64, records.length))
+        )
+    })
+  )
+  await execute(
+    Effect.gen(function* () {
+      const { host } = yield* ownerWithHost(directory)
+      assert.equal((yield* host.open(workspaceId)).length, 200)
+    })
+  )
+  const before = historyDb(directory, (db) => db.prepare('SELECT name, origin FROM cache').get())
+  const origin = JSON.parse(before.origin)
+  const bytes = Buffer.from(origin.stateHex, 'hex')
+  const versionAt = bytes[0] === 0x98 ? 2 : 1
+  assert.equal(bytes[versionAt], 7)
+  bytes[versionAt] = 8
+  historyDb(directory, (db) =>
+    db
+      .prepare('UPDATE cache SET origin=?')
+      .run(JSON.stringify({ ...origin, stateHex: bytes.toString('hex') }))
+  )
+  for (let attempt = 0; attempt < 2; attempt++)
+    await execute(
+      Effect.gen(function* () {
+        const { host } = yield* ownerWithHost(directory)
+        const opened = yield* Effect.result(host.open(workspaceId))
+        assert.equal(opened.failure?.code, 'upgrade-required')
+      })
+    )
+  const after = historyDb(directory, (db) => db.prepare('SELECT name, origin FROM cache').get())
+  assert.equal(after.name, before.name)
+  await readFile(join(directory, 'workspaces', workspaceId, before.name))
 })
 
 void test('a remote machine offer reports non-HTTPS endpoints as bad input before signing', async (t) => {
@@ -1632,10 +1703,11 @@ void test('local machine approval retains its exact signed original across resta
       const owner = yield* ownerWithHost(directory)
       const prepared = yield* bind(owner)
       yield* owner.host.open(workspaceId)
+      const declared = yield* declareThroughHost(owner, prepared)
       const context = yield* owner.host.localPairingContext(workspaceId)
       assert.match(context.pairingSessionId, /^[0-9a-f]{32}$/)
       assert.deepEqual(yield* owner.host.localPairingContext(workspaceId), context)
-      assert.equal((yield* owner.host.status(workspaceId)).length, 1)
+      assert.equal((yield* owner.host.status(workspaceId)).length, 2)
       const other = yield* openOwner(join(directory, 'machine'))
       const machine = yield* other.custody.prepareDevice()
       const genesis = Result.getOrThrow(Bytes.genesisHash(Buffer.from(context.genesisHash, 'hex')))
@@ -1645,10 +1717,9 @@ void test('local machine approval retains its exact signed original across resta
         membershipId: Result.getOrThrow(
           Bytes.membershipId(Buffer.from(context.membershipId, 'hex'))
         ),
-        encryptionPublicKey: machine.enc,
         kind: 'machine',
         machineId: 'synthetic-local-machine',
-        signer: machine
+        signer: machine.ledgerSigner
       })
       const signature = yield* signDeviceCredentialBinding({
         genesis,
@@ -1662,9 +1733,10 @@ void test('local machine approval retains its exact signed original across resta
         type: 'prepare',
         machineId: 'synthetic-local-machine',
         pairingSessionId: context.pairingSessionId,
+        deviceId: hex(machine.deviceId),
         signingPublicKey: hex(machine.publicKey.toBytes()),
         encryptionPublicKey: hex(machine.enc.toBytes()),
-        possessionSignature: hex(possession.possessionSignature.toBytes()),
+        possessionEvidenceHex: hex(possession.evidence),
         credentialHash: hex(credentialHash),
         bindingSignature: hex(signature.toBytes()),
         protection: 'file'
@@ -1676,7 +1748,7 @@ void test('local machine approval retains its exact signed original across resta
         })
       )
       assert.ok(Result.isFailure(wrongSession))
-      assert.equal((yield* owner.host.status(workspaceId)).length, 1)
+      assert.equal((yield* owner.host.status(workspaceId)).length, 2)
       const alteredHash = yield* Effect.result(
         owner.host.stageLocalPairing(workspaceId, {
           ...material,
@@ -1705,7 +1777,7 @@ void test('local machine approval retains its exact signed original across resta
         })
       )
       assert.ok(Result.isFailure(changedMachine))
-      assert.equal((yield* owner.host.status(workspaceId)).length, 1)
+      assert.equal((yield* owner.host.status(workspaceId)).length, 2)
       const staged = yield* owner.host.stageLocalPairing(workspaceId, material)
       assert.deepEqual(staged, {
         pairingSessionId: context.pairingSessionId,
@@ -1718,19 +1790,20 @@ void test('local machine approval retains its exact signed original across resta
       assert.deepEqual(yield* owner.host.stageLocalPairing(workspaceId, material), staged)
       assert.deepEqual(yield* owner.host.localPairingContext(workspaceId), context)
       // Preparing and cancelling the UI does not sign or append a ledger record.
-      assert.equal((yield* owner.host.ledgerView(workspaceId)).recordsHex.length, 1)
+      assert.equal((yield* owner.host.ledgerView(workspaceId)).recordsHex.length, 2)
       const request = yield* owner.host.approveLocalPairing(workspaceId, context.pairingSessionId)
       assert.deepEqual(
         yield* owner.host.approveLocalPairing(workspaceId, context.pairingSessionId),
         request
       )
       assert.equal(request.credentialHash, material.credentialHash)
-      assert.equal((yield* owner.host.status(workspaceId)).length, 1)
+      assert.equal((yield* owner.host.status(workspaceId)).length, 2)
       return {
         request,
         session: context.pairingSessionId,
         frontendSigningPublicKey: context.frontendSigningPublicKey,
         prepared,
+        declared,
         material
       }
     })
@@ -1747,10 +1820,7 @@ void test('local machine approval retains its exact signed original across resta
         yield* owner.host.approveLocalPairing(workspaceId, original.session),
         original.request
       )
-      const records = [
-        Buffer.from(original.prepared.genesisRecordHex, 'hex'),
-        Buffer.from(original.request.recordHex, 'hex')
-      ]
+      const records = [...original.declared, Buffer.from(original.request.recordHex, 'hex')]
       yield* owner.host.ingestLedgerRecords(
         workspaceId,
         page(records, original.prepared.genesisHashHex, 0)
@@ -1763,7 +1833,7 @@ void test('local machine approval retains its exact signed original across resta
         signingPublicKey: original.material.signingPublicKey
       })
       assert.equal(yield* owner.host.approveLocalPairing(workspaceId, original.session), null)
-      assert.equal((yield* owner.host.status(workspaceId)).length, 2)
+      assert.equal((yield* owner.host.status(workspaceId)).length, 3)
     })
   )
 })

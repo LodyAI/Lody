@@ -382,6 +382,11 @@ export class MachineRuntime {
     });
   }
 
+  /** Cancel every running turn, keeping pending input (the formats-v1 §4.5 halt). */
+  async cancelActiveTurns(): Promise<void> {
+    await this.handler?.cancelActiveTurnsForRemoteRevocation();
+  }
+
   stopNewIdentityRestoreDispatch(): void {
     this.messageProcessor.stop();
     this.handler?.stopNewIdentityRestoreDispatch();

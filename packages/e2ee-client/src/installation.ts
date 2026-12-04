@@ -4,8 +4,10 @@ import { importBrowserDevice } from '@lody/e2ee-core/adapters/browser-crypto';
 import {
   Bytes,
   isWebAssemblyCryptoAvailable,
+  makeDeviceKeySigner,
   prepareDeviceAdmission,
   signDeviceCredentialBinding,
+  type DeviceKeySigner,
 } from '@lody/e2ee-core/protocol';
 import {
   CLIENT_IDENTITY_PURPOSES,
@@ -37,12 +39,14 @@ export const sameBinding = (a: ClientCustodyBinding, b: ClientCustodyBinding) =>
   a.workspaceId === b.workspaceId &&
   a.genesis.equals(b.genesis) &&
   a.device.equals(b.device) &&
+  a.deviceId.equals(b.deviceId) &&
   a.installationId === b.installationId;
 const rawBinding = (b: ClientCustodyBinding) => ({
   accountId: b.accountId,
   workspaceId: b.workspaceId,
   genesis: toHex(b.genesis.toBytes()),
   device: toHex(b.device.toBytes()),
+  deviceId: toHex(b.deviceId.toBytes()),
   installationId: b.installationId,
 });
 export interface PreparedPersonalIdentity {
@@ -107,25 +111,29 @@ export const openPreparedIdentity = Effect.fnUntraced(function* (
         )
       );
     }
+    const [signatureSeed, transportSeed, encryptionSeed, credentialPacketBody] = bodies;
     const device = yield* importBrowserDevice({
-      signingPrivate: bodies[0],
-      encryptionPrivate: bodies[1],
+      signingPrivate: transportSeed,
+      encryptionPrivate: encryptionSeed,
     });
+    const ledgerSigner = yield* openLedgerSigner(signatureSeed, device);
     const credential = yield* Effect.acquireRelease(
-      Effect.sync(() => openCredentialPacket(prepared.binding, prepared.offer, bodies[2])).pipe(
-        Effect.flatMap(Effect.fromResult)
-      ),
+      Effect.sync(() =>
+        openCredentialPacket(prepared.binding, prepared.offer, credentialPacketBody)
+      ).pipe(Effect.flatMap(Effect.fromResult)),
       (value) => Effect.sync(() => value.fill(0))
     );
     if (
       !device.publicKey.equals(prepared.binding.device) ||
+      toHex(ledgerSigner.deviceId) !== toHex(prepared.binding.deviceId.toBytes()) ||
+      toHex(ledgerSigner.deviceId) !== request.deviceId ||
       toHex(device.publicKey.toBytes()) !== request.signingPublicKey ||
       toHex(device.enc.toBytes()) !== request.encryptionPublicKey ||
       toHex(sha256(credential)) !== request.credentialHash
     )
       return yield* fail('corrupt');
     for (const body of bodies) body.fill(0);
-    return { device, credential, request };
+    return { device, ledgerSigner, credential, request };
   }
 });
 const saveWrappers = Effect.fnUntraced(function* (
@@ -182,9 +190,26 @@ const advanceReady = Effect.fnUntraced(function* (
   return undefined;
 });
 
+/** Opens the scoped post-quantum ledger signer of a client identity from its seed. */
+export const openLedgerSigner = (
+  signatureSeed: Uint8Array,
+  device: import('@lody/e2ee-core/adapters/browser-crypto').BrowserDevice
+) =>
+  makeDeviceKeySigner({
+    signatureSeed,
+    encryptionPublicKey: device.enc.toBytes(),
+    transportPublicKey: device.publicKey.toBytes(),
+  }).pipe(
+    Effect.mapError((cause) =>
+      cause._tag === 'NativeSignatureError'
+        ? fail('keys-unavailable', cause)
+        : fail('corrupt', cause)
+    )
+  );
 const signRequest = Effect.fnUntraced(function* (
   offer: PersonalPairingOffer,
   device: import('@lody/e2ee-core/adapters/browser-crypto').BrowserDevice,
+  ledgerSigner: DeviceKeySigner,
   credential: Uint8Array,
   protection: 'web-crypto' | 'os-keystore'
 ) {
@@ -192,9 +217,8 @@ const signRequest = Effect.fnUntraced(function* (
   const proof = yield* prepareDeviceAdmission({
     genesis,
     membershipId: Result.getOrThrow(Bytes.membershipId(fromHex(offer.membershipId))),
-    encryptionPublicKey: device.enc,
     kind: 'personal',
-    signer: device,
+    signer: ledgerSigner,
   });
   const credentialHash = sha256(credential);
   const bound = yield* signDeviceCredentialBinding({
@@ -207,10 +231,11 @@ const signRequest = Effect.fnUntraced(function* (
   return toHex(
     encode({
       ...offer,
+      deviceId: toHex(ledgerSigner.deviceId),
       signingPublicKey: toHex(device.publicKey.toBytes()),
       encryptionPublicKey: toHex(device.enc.toBytes()),
       credentialHash: toHex(credentialHash),
-      possessionSignature: toHex(proof.possessionSignature.toBytes()),
+      possessionEvidence: toHex(proof.evidence),
       bindingSignature: toHex(bound.toBytes()),
       protection,
     })
@@ -276,6 +301,7 @@ export const preparePersonalIdentityWithOpened = Effect.fnUntraced(function* (
                 ...saved.binding,
                 genesis: Result.getOrThrow(Bytes.genesisHash(fromHex(saved.binding.genesis))),
                 device: Result.getOrThrow(Bytes.signingPublicKey(fromHex(saved.binding.device))),
+                deviceId: Result.getOrThrow(Bytes.deviceId(fromHex(saved.binding.deviceId))),
               }));
               const replacing = sameBinding(binding, current.binding) ? null : current.binding;
               if (
@@ -310,7 +336,8 @@ export const preparePersonalIdentityWithOpened = Effect.fnUntraced(function* (
             const { custody, originals } = yield* acquirePersonalCustody(retained);
             if (retained.wrapped.length === 0) {
               const wrapped = yield* originals.read();
-              if (wrapped.length !== 3) return yield* fail('identity-lost');
+              if (wrapped.length !== CLIENT_IDENTITY_PURPOSES.length)
+                return yield* fail('identity-lost');
               retained = { ...retained, wrapped };
               yield* saveWrappers(pairings, current.binding, retained);
             }
@@ -340,6 +367,7 @@ export const preparePersonalIdentityWithOpened = Effect.fnUntraced(function* (
                 ...saved.binding,
                 genesis: Result.getOrThrow(Bytes.genesisHash(fromHex(saved.binding.genesis))),
                 device: Result.getOrThrow(Bytes.signingPublicKey(fromHex(saved.binding.device))),
+                deviceId: Result.getOrThrow(Bytes.deviceId(fromHex(saved.binding.deviceId))),
               }));
               const claim = yield* pairings.load({
                 ...binding,
@@ -428,6 +456,7 @@ export const preparePersonalIdentityWithOpened = Effect.fnUntraced(function* (
             const requestHex = yield* signRequest(
               offer,
               identity.device,
+              identity.ledgerSigner,
               identity.credential,
               platform.protection
             );
@@ -450,6 +479,10 @@ export const preparePersonalIdentityWithOpened = Effect.fnUntraced(function* (
           if (!platform.drainOld) return yield* fail('unsupported');
         } else if (replacement) return yield* fail('conflict');
         if (!isWebAssemblyCryptoAvailable()) return yield* fail('wasm-unavailable');
+        const signatureSeed = yield* Effect.acquireRelease(
+          Effect.sync(() => crypto.getRandomValues(new Uint8Array(32))),
+          (body) => Effect.sync(() => body.fill(0))
+        );
         const signing = yield* Effect.acquireRelease(
           Effect.sync(() => crypto.getRandomValues(new Uint8Array(32))),
           (body) => Effect.sync(() => body.fill(0))
@@ -467,12 +500,20 @@ export const preparePersonalIdentityWithOpened = Effect.fnUntraced(function* (
             signingPrivate: signing,
             encryptionPrivate: encryption,
           });
+          const ledgerSigner = yield* openLedgerSigner(signatureSeed, device);
           const binding: ClientCustodyBinding = {
             ...scope,
             device: device.publicKey,
+            deviceId: Result.getOrThrow(Bytes.deviceId(ledgerSigner.deviceId)),
             installationId: toHex(crypto.getRandomValues(new Uint8Array(32))),
           };
-          const requestHex = yield* signRequest(offer, device, credential, platform.protection);
+          const requestHex = yield* signRequest(
+            offer,
+            device,
+            ledgerSigner,
+            credential,
+            platform.protection
+          );
           const prepared: PreparedPersonalIdentity = {
             binding,
             offer,
@@ -515,6 +556,7 @@ export const preparePersonalIdentityWithOpened = Effect.fnUntraced(function* (
           );
           const wrapped: ClientWrappedKey[] = [];
           for (const [purpose, body] of [
+            ['signature-seed', signatureSeed],
             ['transport-private-key', signing],
             ['encryption-private-key', encryption],
             ['device-credential', packet],
@@ -524,6 +566,7 @@ export const preparePersonalIdentityWithOpened = Effect.fnUntraced(function* (
           yield* saveWrappers(pairings, current?.binding ?? binding, complete);
           const opened = yield* openPreparedIdentity(complete, custody);
           if (!current) yield* advanceReady(store, (yield* store.read())!, complete);
+          signatureSeed.fill(0);
           signing.fill(0);
           encryption.fill(0);
           credential.fill(0);

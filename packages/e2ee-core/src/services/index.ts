@@ -49,6 +49,7 @@ export {
   type SubmissionEntry,
   type SubmissionOutcome,
   type SubmissionResult,
+  type UpgradeHalt,
 } from './ledger';
 export {
   DeliveryOutbox,

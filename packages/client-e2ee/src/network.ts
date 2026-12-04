@@ -74,6 +74,8 @@ export const historyPage = z.object({
   position: z.string().min(1).max(1024),
   nextCursor: z.string().min(1).max(4096).nullable(),
 });
+/** Pairing request bytes the relay accepts: 131,072 hex characters. */
+export const PAIRING_REQUEST_MAX_BYTES = 65536;
 const join = z.object({
   workspaceId: z.string(),
   accountId: z.string(),
@@ -81,7 +83,7 @@ const join = z.object({
   pairingSessionId: z.string().regex(/^[0-9a-f]{32}$/),
   signingPublicKey: hash,
   credentialHash: hash,
-  requestHex: bytes(32768),
+  requestHex: bytes(PAIRING_REQUEST_MAX_BYTES),
   status: z.enum(['pending', 'cancelled', 'admitting', 'admitted', 'conflict', 'published']),
 });
 const grant = z.object({
@@ -115,7 +117,7 @@ const memberRequest = z.object({
   id: z.string().min(1),
   workspaceId: z.string().min(1),
   accountId: z.string().min(1),
-  keyPackageHex: bytes(4096),
+  keyPackageHex: z.string().min(1).max(40960),
   signingPublicKey: hash,
   requestId: z.string().regex(/^[0-9a-f]{32}$/),
   source: z.enum(['email', 'link']),
@@ -514,7 +516,7 @@ export function makePersonalCloudNetwork(
     try {
       const { request, credentialHash } = decodeMemberKeyPackage(keyPackageHex);
       memberCredentials.set(
-        `${hex(request.requestId.toBytes())}:${hex(request.signingPublicKey.toBytes())}`,
+        `${hex(request.requestId.toBytes())}:${hex(request.keyBundle.transportPublicKey)}`,
         credentialHash
       );
     } catch {
@@ -693,7 +695,7 @@ export function makePersonalCloudNetwork(
             Effect.mapError(() => new LedgerLogError({}))
           );
         },
-        appendCas: (anchor, expected, body) => {
+        appendCas: (anchor, expected, body, evidence) => {
           const original = hex(body);
           return Effect.gen(function* () {
             inline = undefined;
@@ -709,7 +711,7 @@ export function makePersonalCloudNetwork(
             const credentialHash =
               operation.type === 'admitMember'
                 ? memberCredentials.get(
-                    `${hex(operation.request.requestId.toBytes())}:${hex(operation.request.signingPublicKey.toBytes())}`
+                    `${hex(operation.request.requestId.toBytes())}:${hex(operation.request.keyBundle.transportPublicKey)}`
                   )
                 : undefined;
             if (operation.type === 'admitMember' && !credentialHash) return yield* failure();
@@ -719,6 +721,7 @@ export function makePersonalCloudNetwork(
                   workspaceId: scope.workspaceId,
                   requestId: id,
                   recordHex: original,
+                  ...(evidence ? { evidenceHex: hex(evidence) } : {}),
                   ...(credentialHash ? { credentialHash } : {}),
                 }),
               z.object({

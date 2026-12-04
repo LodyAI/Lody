@@ -322,6 +322,9 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
       writeEpoch,
       hasDeviceCredential: true,
       continuityPending: false,
+      ...('upgradeRequired' in current && typeof current.upgradeRequired === 'number'
+        ? { upgradeRequiredAt: current.upgradeRequired }
+        : {}),
     };
   });
   const hasKey = Effect.fnUntraced(function* (session: Session) {
@@ -362,7 +365,7 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
     const operation = decoded.success.body.operation;
     return operation.type === 'admitMember' &&
       toHex(operation.request.requestId.toBytes()) === requestId
-      ? toHex(operation.request.signingPublicKey.toBytes())
+      ? toHex(operation.request.keyBundle.transportPublicKey)
       : undefined;
   };
   /** Whether a journaled original carries exactly this governance command. */
@@ -610,7 +613,7 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
                 if (device === undefined) {
                   const verified = yield* session.members.admission(requestId, mode);
                   if (verified.command) {
-                    const result = yield* session.execute(verified.command);
+                    const result = yield* session.execute(verified.command, verified.evidence);
                     yield* session.acknowledge(result);
                     if (result.outcome !== 'Committed')
                       return { admitted: false, keyPending: true };
@@ -829,11 +832,8 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
           return {
             release,
             device: toHex(lease.session.binding.device.toBytes()),
-            sign: (row: {
-              signingPublicKey: Uint8Array;
-              encryptionPublicKey: Uint8Array;
-              possessionProof: Uint8Array;
-            }) => run(approval.sign(row)),
+            deviceId: toHex(lease.session.binding.deviceId.toBytes()),
+            sign: (row: { possessionEvidence: Uint8Array }) => run(approval.sign(row)),
             settle: (record: Uint8Array, refresh = true) => run(approval.settle(record, refresh)),
             checkpoint: () => run(approval.checkpoint()),
             ingest: (page: Parameters<typeof approval.ingest>[0]) => run(approval.ingest(page)),
@@ -1261,7 +1261,7 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
               yield* finish(session, {
                 _tag: 'RevokeDevice',
                 confirmedRecoveryOnly: confirmation?.confirmedRecoveryOnly === true,
-                target: Result.getOrThrow(Bytes.signingPublicKey(fromHex(key))),
+                target: yield* session.currentDeviceId(key),
               });
               return undefined;
             }),

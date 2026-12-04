@@ -43,7 +43,11 @@ import {
   verifyLedger,
   signLedgerSnapshot,
   prepareLedgerCommand,
-  prepareJoinRequest,
+  prepareMemberJoin,
+  makeDeviceKeySigner,
+  evidenceKeyBundle,
+  possessionDigestOf,
+  type DeviceKeySigner,
   signDeviceCredentialBinding,
   prepareDeviceAdmission,
   signLedgerRecord,
@@ -153,6 +157,8 @@ let scope: Scope.Closeable,
   session: Effect.Success<ReturnType<typeof host.open>> | undefined;
 let offer: PersonalPairingOffer,
   owner: BrowserDevice,
+  /** The owner's post-quantum ledger signer; records name the owner by its deviceId. */
+  ownerLedger: DeviceKeySigner,
   records: Uint8Array[],
   mode: 'create-or-open' | 'open-existing',
   events: string[] = [],
@@ -246,6 +252,8 @@ let memberRelay: {
   /** The latest invitation this device endorsed, as the relay stored it. */
   invitation?: E2eeMemberOffer;
   invitedEmail?: string;
+  /** The item listed before a swap, restored byte for byte. */
+  listed?: E2eeMemberRequest;
 } = { calls: [], others: [] };
 let loseNextAppendReply = false;
 let failNextAppend = false;
@@ -262,7 +270,7 @@ function memberRelayAccess(access: { workspaceId: string; credential: string }) 
  * unless the relay is set to claim it early. */
 function memberRequestFor(keyPackageHex: string, accountId: string): E2eeMemberRequest {
   const { request } = decodeMemberKeyPackage(keyPackageHex);
-  const signingPublicKey = toHex(request.signingPublicKey.toBytes());
+  const signingPublicKey = toHex(request.keyBundle.transportPublicKey);
   const admitted = view().inspectState().devices.has(signingPublicKey);
   return {
     id: 'relay-join',
@@ -291,7 +299,8 @@ const memberApplicant = (seed: number, requestByte: number, email?: E2eeMemberOf
       signingPrivate: new Uint8Array(32).fill(seed),
       encryptionPrivate: new Uint8Array(32).fill(seed + 1),
     }).pipe(Scope.provide(scope));
-    const request = yield* prepareJoinRequest({
+    const applicantLedger = yield* ledgerSignerOf(applicant, seed + 4);
+    const joined = yield* prepareMemberJoin({
       genesis,
       requestId: Result.getOrThrow(
         Bytes.requestId(
@@ -301,10 +310,10 @@ const memberApplicant = (seed: number, requestByte: number, email?: E2eeMemberOf
         )
       ),
       userId: Result.getOrThrow(Bytes.userId(new Uint8Array(32).fill(seed + 2))),
-      encryptionPublicKey: applicant.enc,
       expiresAt: FIXED_NOW + 3_600_000,
-      signer: applicant,
+      signer: applicantLedger,
     });
+    const request = joined.request;
     const credentialHash = toHex(sha256(new Uint8Array(32).fill(seed + 3)));
     const binding = yield* signDeviceCredentialBinding({
       genesis,
@@ -314,7 +323,7 @@ const memberApplicant = (seed: number, requestByte: number, email?: E2eeMemberOf
       signer: applicant,
     });
     const keyPackageHex = encodeMemberKeyPackage({
-      request,
+      evidence: joined.evidence,
       credentialHash,
       bindingSignature: binding.toBytes(),
     });
@@ -346,6 +355,17 @@ const view = () =>
     })
   );
 const retain = () => localStorage.setItem('remote-records', JSON.stringify(records.map(toHex)));
+/** A synthetic device's scoped ledger signer from a fixed signature seed. */
+const ledgerSignerOf = (device: BrowserDevice, seed: number) =>
+  makeDeviceKeySigner({
+    signatureSeed: new Uint8Array(32).fill(seed),
+    encryptionPublicKey: device.enc.toBytes(),
+    transportPublicKey: device.publicKey.toBytes(),
+  }).pipe(Scope.provide(scope));
+const ownerDeviceId = () => Result.getOrThrow(Bytes.deviceId(ownerLedger.deviceId));
+/** The deviceId records use for a current device named by its transport key hex. */
+const currentDeviceId = (transportKeyHex: string) =>
+  view().inspectState().devices.get(transportKeyHex)!.deviceId;
 /** The owner's other device publishes epoch 1, the next key 0x72 sealed under epoch 0's. */
 const remoteRotation = () =>
   Effect.gen(function* () {
@@ -354,7 +374,7 @@ const remoteRotation = () =>
     const body = Result.getOrThrow(
       encodeCbor([
         view().head.toBytes(),
-        owner.publicKey.toBytes(),
+        ownerLedger.deviceId,
         [
           7,
           1,
@@ -365,7 +385,10 @@ const remoteRotation = () =>
         ],
       ])
     );
-    return yield* signLedgerRecord(Result.getOrThrow(prepareLedgerRecord(view(), body)), owner);
+    return yield* signLedgerRecord(
+      Result.getOrThrow(prepareLedgerRecord(view(), body)),
+      ownerLedger
+    );
   });
 let raceNextAppend = false;
 const stagingDeletes: { recordHash: string; occupiedEpoch: number }[] = [],
@@ -466,27 +489,48 @@ export async function boot(
         signingPrivate: new Uint8Array(32).fill(10),
         encryptionPrivate: new Uint8Array(32).fill(9),
       }).pipe(Scope.provide(scope));
+      ownerLedger = yield* ledgerSignerOf(owner, 0x5a);
       const genesis = yield* signGenesisRecord({
-        signer: owner,
-        encryptionPublicKey: owner.enc,
+        signer: ownerLedger,
         initialKey: key,
         membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(10))),
         userId: genesisAccount
           ? Result.getOrThrow(accountUserId(genesisAccount))
           : Result.getOrThrow(Bytes.userId(new Uint8Array(32).fill(8))),
       });
+      // Composite signatures are randomized: a reopened page keeps the genesis bytes it
+      // published instead of signing the same body again.
+      records = localStorage.getItem('remote-records')
+        ? JSON.parse(localStorage.getItem('remote-records')!).map(fromHex)
+        : [
+            genesis.record,
+            yield* signLedgerRecord(
+              Result.getOrThrow(
+                prepareLedgerCommand(
+                  Result.getOrThrow(
+                    verifyLedger({
+                      anchor: genesis.genesis,
+                      records: [genesis.record],
+                      checkpoint: { head: hashRecordBytes(genesis.record), length: 1 },
+                    })
+                  ),
+                  Result.getOrThrow(Bytes.deviceId(ownerLedger.deviceId)),
+                  { _tag: 'DeclareCapabilities', capabilities: [1, 2] }
+                )
+              ),
+              ownerLedger
+            ),
+          ];
+      if (!localStorage.getItem('remote-records')) retain();
       offer = {
         version: 1,
         workspaceId: 'workspace-A',
         genesisHash: toHex(genesis.genesis.toBytes()),
-        genesisRecordHex: toHex(genesis.record),
+        genesisRecordHex: toHex(records[0]!),
         membershipId: '0a'.repeat(16),
         endorser: toHex(owner.publicKey.toBytes()),
         pairingSessionId: '11'.repeat(16),
       };
-      records = localStorage.getItem('remote-records')
-        ? JSON.parse(localStorage.getItem('remote-records')!).map(fromHex)
-        : [genesis.record];
       const ws = Layer.succeed(WorkspaceScope, { genesis: genesis.genesis });
       const options = {
         databaseName: `${databasePrefix}-ledger`,
@@ -1206,21 +1250,16 @@ export async function invoke(action: string) {
             const prepared = yield* host.prepare(offer),
               request = decodePersonalRequest(prepared.requestHex);
             const proposal = Result.getOrThrow(
-              prepareLedgerCommand(view(), owner.publicKey, {
+              prepareLedgerCommand(view(), ownerDeviceId(), {
                 _tag: 'AdmitDevice',
                 kind: 'personal',
-                signingPublicKey: Result.getOrThrow(
-                  Bytes.signingPublicKey(fromHex(request.signingPublicKey))
+                keyBundle: Result.getOrThrow(
+                  evidenceKeyBundle(fromHex(request.possessionEvidence))
                 ),
-                encryptionPublicKey: Result.getOrThrow(
-                  Bytes.encryptionPublicKey(fromHex(request.encryptionPublicKey))
-                ),
-                possessionSignature: Result.getOrThrow(
-                  Bytes.signature(fromHex(request.possessionSignature))
-                ),
+                possessionDigest: possessionDigestOf(fromHex(request.possessionEvidence)),
               })
             );
-            records.push(yield* signLedgerRecord(proposal, owner));
+            records.push(yield* signLedgerRecord(proposal, ownerLedger));
             retain();
             const receipt = yield* signLedgerSnapshot({
               signer: owner,
@@ -1250,21 +1289,16 @@ export async function invoke(action: string) {
             const prepared = yield* host.prepareAccount(pin),
               request = decodePersonalRequest(prepared.requestHex);
             const proposal = Result.getOrThrow(
-              prepareLedgerCommand(view(), owner.publicKey, {
+              prepareLedgerCommand(view(), ownerDeviceId(), {
                 _tag: 'AdmitDevice',
                 kind: 'personal',
-                signingPublicKey: Result.getOrThrow(
-                  Bytes.signingPublicKey(fromHex(request.signingPublicKey))
+                keyBundle: Result.getOrThrow(
+                  evidenceKeyBundle(fromHex(request.possessionEvidence))
                 ),
-                encryptionPublicKey: Result.getOrThrow(
-                  Bytes.encryptionPublicKey(fromHex(request.encryptionPublicKey))
-                ),
-                possessionSignature: Result.getOrThrow(
-                  Bytes.signature(fromHex(request.possessionSignature))
-                ),
+                possessionDigest: possessionDigestOf(fromHex(request.possessionEvidence)),
               })
             );
-            records.push(yield* signLedgerRecord(proposal, owner));
+            records.push(yield* signLedgerRecord(proposal, ownerLedger));
             retain();
             const receipt = yield* signLedgerSnapshot({
               signer: owner,
@@ -1291,21 +1325,16 @@ export async function invoke(action: string) {
             const prepared = yield* host.prepareAccount(pin),
               request = decodePersonalRequest(prepared.requestHex);
             const proposal = Result.getOrThrow(
-              prepareLedgerCommand(view(), owner.publicKey, {
+              prepareLedgerCommand(view(), ownerDeviceId(), {
                 _tag: 'AdmitDevice',
                 kind: 'personal',
-                signingPublicKey: Result.getOrThrow(
-                  Bytes.signingPublicKey(fromHex(request.signingPublicKey))
+                keyBundle: Result.getOrThrow(
+                  evidenceKeyBundle(fromHex(request.possessionEvidence))
                 ),
-                encryptionPublicKey: Result.getOrThrow(
-                  Bytes.encryptionPublicKey(fromHex(request.encryptionPublicKey))
-                ),
-                possessionSignature: Result.getOrThrow(
-                  Bytes.signature(fromHex(request.possessionSignature))
-                ),
+                possessionDigest: possessionDigestOf(fromHex(request.possessionEvidence)),
               })
             );
-            records.push(yield* signLedgerRecord(proposal, owner));
+            records.push(yield* signLedgerRecord(proposal, ownerLedger));
             retain();
             yield* host.acceptAccountHistory({
               ...pin,
@@ -1338,12 +1367,13 @@ export async function invoke(action: string) {
               signingPrivate: new Uint8Array(32).fill(14),
               encryptionPrivate: new Uint8Array(32).fill(15),
             }).pipe(Scope.provide(scope));
+            const freshLedger = yield* ledgerSignerOf(fresh, 0x61);
             const proof = yield* prepareDeviceAdmission({
               genesis: Result.getOrThrow(Bytes.genesisHash(fromHex(offer.genesisHash))),
               membershipId: Result.getOrThrow(Bytes.membershipId(fromHex(offer.membershipId))),
-              encryptionPublicKey: fresh.enc,
               kind: 'personal',
-              signer: fresh,
+
+              signer: freshLedger,
             });
             const deliveries: string[] = [];
             const sleeps: number[] = [];
@@ -1380,16 +1410,15 @@ export async function invoke(action: string) {
             const [workspace] = yield* approver();
             const signed = yield* workspace!.sign({
               genesis: fromHex(offer.genesisHash),
-              signingPublicKey: fresh.publicKey.toBytes(),
-              encryptionPublicKey: fresh.enc.toBytes(),
-              possessionProof: proof.possessionSignature.toBytes(),
+              possessionEvidence: proof.evidence,
               credentialHash: new Uint8Array(32).fill(0x66),
             });
             const before = yield* session!.accountApproval.settle(signed.record);
             yield* workspace!.append(
               signed.requestId,
               signed.record,
-              new Uint8Array(32).fill(0x66)
+              new Uint8Array(32).fill(0x66),
+              proof.evidence
             );
             // After the admission commits the approver sends the current key to the new
             // device in the background. The first store is refused; the approver's own due
@@ -1437,12 +1466,12 @@ export async function invoke(action: string) {
           // The owner revokes the device this host currently opened.
           case 'revokeOpened': {
             const command = Result.getOrThrow(
-              prepareLedgerCommand(view(), owner.publicKey, {
+              prepareLedgerCommand(view(), ownerDeviceId(), {
                 _tag: 'RevokeDevice',
-                target: session!.binding.device,
+                target: session!.binding.deviceId,
               })
             );
-            records.push(yield* signLedgerRecord(command, owner));
+            records.push(yield* signLedgerRecord(command, ownerLedger));
             retain();
             return true;
           }
@@ -1479,7 +1508,7 @@ export async function invoke(action: string) {
                 Result.isSuccess(decoded) &&
                 decoded.success.body.type === 'ordinary' &&
                 decoded.success.body.operation.type === 'revokeDevice' &&
-                decoded.success.body.operation.target.equals(owner.publicKey)
+                decoded.success.body.operation.target.equals(ownerDeviceId())
               );
             }).length;
           case 'rememberBinding': {
@@ -1553,21 +1582,16 @@ export async function invoke(action: string) {
             const prepared = yield* host.prepareAccount(pin),
               request = decodePersonalRequest(prepared.requestHex);
             const proposal = Result.getOrThrow(
-              prepareLedgerCommand(view(), owner.publicKey, {
+              prepareLedgerCommand(view(), ownerDeviceId(), {
                 _tag: 'AdmitDevice',
                 kind: 'personal',
-                signingPublicKey: Result.getOrThrow(
-                  Bytes.signingPublicKey(fromHex(request.signingPublicKey))
+                keyBundle: Result.getOrThrow(
+                  evidenceKeyBundle(fromHex(request.possessionEvidence))
                 ),
-                encryptionPublicKey: Result.getOrThrow(
-                  Bytes.encryptionPublicKey(fromHex(request.encryptionPublicKey))
-                ),
-                possessionSignature: Result.getOrThrow(
-                  Bytes.signature(fromHex(request.possessionSignature))
-                ),
+                possessionDigest: possessionDigestOf(fromHex(request.possessionEvidence)),
               })
             );
-            records.push(yield* signLedgerRecord(proposal, owner));
+            records.push(yield* signLedgerRecord(proposal, ownerLedger));
             retain();
             yield* host.acceptAccountHistory({
               ...pin,
@@ -1617,21 +1641,16 @@ export async function invoke(action: string) {
             const p = yield* host.prepare({ ...offer, pairingSessionId: '22'.repeat(16) }, true),
               request = decodePersonalRequest(p.requestHex);
             const proposal = Result.getOrThrow(
-              prepareLedgerCommand(view(), owner.publicKey, {
+              prepareLedgerCommand(view(), ownerDeviceId(), {
                 _tag: 'AdmitDevice',
                 kind: 'personal',
-                signingPublicKey: Result.getOrThrow(
-                  Bytes.signingPublicKey(fromHex(request.signingPublicKey))
+                keyBundle: Result.getOrThrow(
+                  evidenceKeyBundle(fromHex(request.possessionEvidence))
                 ),
-                encryptionPublicKey: Result.getOrThrow(
-                  Bytes.encryptionPublicKey(fromHex(request.encryptionPublicKey))
-                ),
-                possessionSignature: Result.getOrThrow(
-                  Bytes.signature(fromHex(request.possessionSignature))
-                ),
+                possessionDigest: possessionDigestOf(fromHex(request.possessionEvidence)),
               })
             );
-            records.push(yield* signLedgerRecord(proposal, owner));
+            records.push(yield* signLedgerRecord(proposal, ownerLedger));
             retain();
             localStorage.setItem(
               'candidate-history',
@@ -1655,12 +1674,12 @@ export async function invoke(action: string) {
                 const binding = session!.binding,
                   genesis = binding.genesis;
                 const proposal = Result.getOrThrow(
-                  prepareLedgerCommand(view(), owner.publicKey, {
+                  prepareLedgerCommand(view(), ownerDeviceId(), {
                     _tag: 'DeclareCapabilities',
                     capabilities: [1],
                   })
                 );
-                const original = yield* signLedgerRecord(proposal, owner);
+                const original = yield* signLedgerRecord(proposal, ownerLedger);
                 const context = yield* Layer.build(
                   indexedDbClientStores({
                     databaseName: databasePrefix + '-submission-' + binding.installationId,
@@ -1669,7 +1688,7 @@ export async function invoke(action: string) {
                     mode: 'open-existing',
                   }).pipe(Layer.provide(Layer.succeed(WorkspaceScope, { genesis })))
                 );
-                yield* Context.get(context, SubmissionJournal).prepare(genesis, original);
+                yield* Context.get(context, SubmissionJournal).prepare(genesis, original, null);
                 return true;
               })
             );
@@ -1678,31 +1697,31 @@ export async function invoke(action: string) {
           case 'forkBeforeApproval':
           case 'addMachine': {
             const machineId = action === 'forkBeforeApproval' ? 'fork-machine' : 'fixture-machine';
-            if (action === 'forkBeforeApproval') records = records.slice(0, 1);
+            if (action === 'forkBeforeApproval') records = records.slice(0, 2);
             const machine = yield* importBrowserDevice({
               signingPrivate: new Uint8Array(32).fill(12),
               encryptionPrivate: new Uint8Array(32).fill(13),
             }).pipe(Scope.provide(scope));
+            const machineLedger = yield* ledgerSignerOf(machine, 0x62);
             const proof = yield* prepareDeviceAdmission({
               genesis: Result.getOrThrow(Bytes.genesisHash(fromHex(offer.genesisHash))),
               membershipId: Result.getOrThrow(Bytes.membershipId(fromHex(offer.membershipId))),
-              encryptionPublicKey: machine.enc,
               kind: 'machine',
               machineId,
-              signer: machine,
+
+              signer: machineLedger,
             });
             const proposal = Result.getOrThrow(
-              prepareLedgerCommand(view(), owner.publicKey, {
+              prepareLedgerCommand(view(), ownerDeviceId(), {
                 _tag: 'AdmitDevice',
                 kind: 'machine',
                 machineId,
                 replaces: null,
-                signingPublicKey: machine.publicKey,
-                encryptionPublicKey: machine.enc,
-                possessionSignature: proof.possessionSignature,
+                keyBundle: proof.command.keyBundle,
+                possessionDigest: proof.command.possessionDigest,
               })
             );
-            records.push(yield* signLedgerRecord(proposal, owner));
+            records.push(yield* signLedgerRecord(proposal, ownerLedger));
             retain();
             if (machineId === 'fixture-machine')
               irohFixture.machine = toHex(machine.publicKey.toBytes());
@@ -1715,26 +1734,26 @@ export async function invoke(action: string) {
               signingPrivate: new Uint8Array(32).fill(seed),
               encryptionPrivate: new Uint8Array(32).fill(seed + 40),
             }).pipe(Scope.provide(scope));
+            const machineLedger = yield* ledgerSignerOf(machine, 0xa0 + seed);
             const proof = yield* prepareDeviceAdmission({
               genesis: Result.getOrThrow(Bytes.genesisHash(fromHex(offer.genesisHash))),
               membershipId: Result.getOrThrow(Bytes.membershipId(fromHex(offer.membershipId))),
-              encryptionPublicKey: machine.enc,
               kind: 'machine',
               machineId,
-              signer: machine,
+
+              signer: machineLedger,
             });
             const proposal = Result.getOrThrow(
-              prepareLedgerCommand(view(), owner.publicKey, {
+              prepareLedgerCommand(view(), ownerDeviceId(), {
                 _tag: 'AdmitDevice',
                 kind: 'machine',
                 machineId,
                 replaces: null,
-                signingPublicKey: machine.publicKey,
-                encryptionPublicKey: machine.enc,
-                possessionSignature: proof.possessionSignature,
+                keyBundle: proof.command.keyBundle,
+                possessionDigest: proof.command.possessionDigest,
               })
             );
-            records.push(yield* signLedgerRecord(proposal, owner));
+            records.push(yield* signLedgerRecord(proposal, ownerLedger));
             retain();
             irohFixture.machine = toHex(machine.publicKey.toBytes());
             return true;
@@ -1777,7 +1796,7 @@ export async function invoke(action: string) {
           case 'quotaThenGovern': {
             localStorage.setItem('quota-once', '1');
             const refused = yield* Effect.result(
-              session!.execute({ _tag: 'RevokeDevice', target: session!.binding.device })
+              session!.execute({ _tag: 'RevokeDevice', target: session!.binding.deviceId })
             );
             const result = yield* session!.execute({
               _tag: 'DeclareCapabilities',
@@ -1819,12 +1838,15 @@ export async function invoke(action: string) {
               const body = Result.getOrThrow(
                 encodeCbor([
                   view().head.toBytes(),
-                  owner.publicKey.toBytes(),
+                  ownerLedger.deviceId,
                   operation as import('@lody/e2ee-core/protocol').CborValue,
                 ])
               );
               records.push(
-                yield* signLedgerRecord(Result.getOrThrow(prepareLedgerRecord(view(), body)), owner)
+                yield* signLedgerRecord(
+                  Result.getOrThrow(prepareLedgerRecord(view(), body)),
+                  ownerLedger
+                )
               );
             }
             retain();
@@ -1915,12 +1937,12 @@ export async function invoke(action: string) {
           case 'revoke': {
             const p = yield* host.prepare(offer);
             const command = Result.getOrThrow(
-              prepareLedgerCommand(view(), owner.publicKey, {
+              prepareLedgerCommand(view(), ownerDeviceId(), {
                 _tag: 'RevokeDevice',
-                target: Result.getOrThrow(Bytes.signingPublicKey(fromHex(p.signingPublicKey))),
+                target: currentDeviceId(p.signingPublicKey),
               })
             );
-            records.push(yield* signLedgerRecord(command, owner));
+            records.push(yield* signLedgerRecord(command, ownerLedger));
             retain();
             return true;
           }
@@ -2158,17 +2180,18 @@ let joinInvite: import('@lody/cloud-api').E2eeMemberOffer;
 let retainedJoin: PersonalPairingOffer;
 export async function bootJoiner(accountId: string) {
   memberRelay = { calls: [], others: [] };
-  // Retained without an endorsement, as builds before signed invitations wrote it: joining
-  // never relies on the signature, so such a join stays preparable and claimable.
+  // Retained without an endorsement: joining never relies on the signature.
   joinInvite = {
-    version: 1,
+    version: 2,
     workspaceId: offer.workspaceId,
     genesisHash: offer.genesisHash,
     genesisRecordHex: offer.genesisRecordHex,
-    endorser: toHex(owner.publicKey.toBytes()),
+    endorser: toHex(ownerLedger.deviceId),
     token: 'cd'.repeat(32),
     mode: 'link',
     expiresAt: FIXED_NOW + 3_600_000,
+    checkpointPosition: 0,
+    checkpointHash: offer.genesisHash,
   };
   // The application retains the derived identity offer before preparing the join.
   retainedJoin = memberPairingOffer(accountId, joinInvite);
@@ -2242,24 +2265,30 @@ export async function joinInvoke(action: string, accountId: string) {
         break;
       case 'signingKey':
         value = toHex(
-          decodeMemberKeyPackage(memberRelay.submitted!.at(-1)!).request.signingPublicKey.toBytes()
+          decodeMemberKeyPackage(memberRelay.submitted!.at(-1)!).request.keyBundle
+            .transportPublicKey
         );
         break;
       case 'relayHonest':
         memberRelay.claimLies = false;
         value = true;
         break;
+      case 'divergentCheckpoint':
+        // The link names a checkpoint hash the ledger the relay serves does not hold.
+        joinInvite = { ...joinInvite, checkpointHash: 'ab'.repeat(32) };
+        value = true;
+        break;
       case 'ownerAdmits': {
         // The genesis owner signs the real AdmitMember for exactly the submitted package.
         const { request } = decodeMemberKeyPackage(memberRelay.submitted!.at(-1)!);
         const proposal = Result.getOrThrow(
-          prepareLedgerCommand(view(), owner.publicKey, {
+          prepareLedgerCommand(view(), ownerDeviceId(), {
             _tag: 'AdmitMember',
             membershipId: Result.getOrThrow(Bytes.membershipId(request.requestId.toBytes())),
             request,
           })
         );
-        records.push(await Effect.runPromise(signLedgerRecord(proposal, owner)));
+        records.push(await Effect.runPromise(signLedgerRecord(proposal, ownerLedger)));
         retain();
         value = records.length;
         break;
@@ -2637,12 +2666,14 @@ export async function runtimeInvoke(action: string) {
       case 'memberSwap': {
         // Same request id, a different device: what a relay could try after the preview.
         const other = await Effect.runPromise(memberApplicant(61, 0x51));
+        memberRelay.listed = memberRelay.item;
         memberRelay.item = { ...memberRelay.item!, keyPackageHex: other.keyPackageHex };
         value = true;
         break;
       }
       case 'memberRestore':
-        memberRelay.item = await Effect.runPromise(memberApplicant(41, 0x51));
+        // The exact package listed before the swap: signing it again would yield new bytes.
+        memberRelay.item = memberRelay.listed!;
         value = true;
         break;
       case 'memberPreviewThird':
@@ -2653,13 +2684,13 @@ export async function runtimeInvoke(action: string) {
         const admittedElsewhere = await Effect.runPromise(memberApplicant(51, 0x59));
         const { request } = decodeMemberKeyPackage(admittedElsewhere.keyPackageHex);
         const proposal = Result.getOrThrow(
-          prepareLedgerCommand(view(), owner.publicKey, {
+          prepareLedgerCommand(view(), ownerDeviceId(), {
             _tag: 'AdmitMember',
             membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(0x5a))),
             request,
           })
         );
-        records.push(await Effect.runPromise(signLedgerRecord(proposal, owner)));
+        records.push(await Effect.runPromise(signLedgerRecord(proposal, ownerLedger)));
         retain();
         memberRelay.item = admittedElsewhere;
         value = admittedElsewhere.requestId;
@@ -2669,13 +2700,13 @@ export async function runtimeInvoke(action: string) {
         const other = await Effect.runPromise(memberApplicant(47, 0x55));
         const { request } = decodeMemberKeyPackage(other.keyPackageHex);
         const proposal = Result.getOrThrow(
-          prepareLedgerCommand(view(), owner.publicKey, {
+          prepareLedgerCommand(view(), ownerDeviceId(), {
             _tag: 'AdmitMember',
             membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(0x57))),
             request,
           })
         );
-        records.push(await Effect.runPromise(signLedgerRecord(proposal, owner)));
+        records.push(await Effect.runPromise(signLedgerRecord(proposal, ownerLedger)));
         retain();
         memberRelay.item = { ...memberRelay.item!, keyPackageHex: other.keyPackageHex };
         value = other.signingPublicKey;
@@ -2721,23 +2752,29 @@ export async function runtimeInvoke(action: string) {
       case 'memberInvitationToken':
         value = memberRelay.invitation!.token;
         break;
+      case 'memberInvitationCheckpoint': {
+        const { checkpointPosition, checkpointHash } = memberRelay.invitation!;
+        value = { checkpointPosition, checkpointHash, genesisHash: offer.genesisHash };
+        break;
+      }
       case 'memberEmailApplicant':
         memberRelay.item = await Effect.runPromise(memberApplicant(91, 0, memberRelay.invitation!));
         value = memberRelay.item.requestId;
         break;
       case 'memberRelaySignedInvitation': {
         // The relay endorses the same pins with a key of its own.
-        const relayKey = await Effect.runPromise(
+        const relayDevice = await Effect.runPromise(
           importBrowserDevice({
             signingPrivate: new Uint8Array(32).fill(97),
             encryptionPrivate: new Uint8Array(32).fill(98),
           }).pipe(Scope.provide(scope))
         );
+        const relayKey = await Effect.runPromise(ledgerSignerOf(relayDevice, 97));
         const { signature: _genuine, ...pins } = memberRelay.invitation!;
         memberRelay.item = {
           ...memberRelay.item!,
           offer: await Effect.runPromise(
-            signMemberOffer({ ...pins, endorser: toHex(relayKey.publicKey.toBytes()) }, relayKey)
+            signMemberOffer({ ...pins, endorser: toHex(relayKey.deviceId) }, relayKey)
           ),
         };
         value = true;
@@ -3013,14 +3050,14 @@ export async function runtimeInvoke(action: string) {
           await Effect.runPromise(
             signLedgerRecord(
               Result.getOrThrow(
-                prepareLedgerCommand(view(), owner.publicKey, {
+                prepareLedgerCommand(view(), ownerDeviceId(), {
                   _tag: 'TransferOwner',
                   successorMembershipId: Result.getOrThrow(
                     Bytes.membershipId(new Uint8Array(16).fill(0x51))
                   ),
                 })
               ),
-              owner
+              ownerLedger
             )
           )
         );
@@ -3264,7 +3301,7 @@ export async function recoverBrowser(
           local,
           genesis: view().genesis,
           membershipId: Result.getOrThrow(Bytes.membershipId(fromHex(offer.membershipId))),
-          personalSigner: owner,
+          personalSigner: ownerLedger,
           ledger: () => Effect.succeed(view()),
           installed: sourceKeys,
           trust: {
@@ -3288,7 +3325,7 @@ export async function recoverBrowser(
           const body = Result.getOrThrow(
             encodeCbor([
               view().head.toBytes(),
-              owner.publicKey.toBytes(),
+              ownerLedger.deviceId,
               [
                 7,
                 1,
@@ -3300,7 +3337,10 @@ export async function recoverBrowser(
             ])
           );
           records.push(
-            yield* signLedgerRecord(Result.getOrThrow(prepareLedgerRecord(view(), body)), owner)
+            yield* signLedgerRecord(
+              Result.getOrThrow(prepareLedgerRecord(view(), body)),
+              ownerLedger
+            )
           );
           retain();
         }
@@ -3310,12 +3350,12 @@ export async function recoverBrowser(
             ([, row]) => row.kind === 'recovery'
           )![0];
           const proposal = yield* Effect.fromResult(
-            prepareLedgerCommand(view(), owner.publicKey, {
+            prepareLedgerCommand(view(), ownerDeviceId(), {
               _tag: 'RevokeDevice',
-              target: Result.getOrThrow(Bytes.signingPublicKey(fromHex(recovery))),
+              target: currentDeviceId(recovery),
             })
           );
-          records.push(yield* signLedgerRecord(proposal, owner));
+          records.push(yield* signLedgerRecord(proposal, ownerLedger));
           retain();
         }
         if (options.tamperedPackage) entries.get(reference.entryId)!.body[25] ^= 1;
@@ -3518,12 +3558,12 @@ export async function recoverBrowser(
             const installed = yield* Context.get(baseContext, ClientInstallationStore).read();
             revokedKey = toHex(installed!.binding.device.toBytes());
             const command = yield* Effect.fromResult(
-              prepareLedgerCommand(view(), owner.publicKey, {
+              prepareLedgerCommand(view(), ownerDeviceId(), {
                 _tag: 'RevokeDevice',
-                target: installed!.binding.device,
+                target: installed!.binding.deviceId,
               })
             );
-            records.push(yield* signLedgerRecord(command, owner));
+            records.push(yield* signLedgerRecord(command, ownerLedger));
             retain();
           }
           const repaired = yield* Effect.result(

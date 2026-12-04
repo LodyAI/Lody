@@ -475,7 +475,7 @@ describe('authorized signed epoch envelopes through the public subentry', () => 
       publicKey: f.owner.publicKey,
       sign: (message) =>
         Effect.sync(() => {
-          f.append([5, f.phone.raw]);
+          f.append([5, f.phone.deviceId.toBytes()]);
           return ok(Public.Bytes.signature(f.owner.signBytes(message)));
         }),
     };
@@ -528,7 +528,7 @@ describe('authorized signed epoch envelopes through the public subentry', () => 
     const ledger = () =>
       Effect.sync(() => {
         if (first) first = false;
-        else f.append([5, f.phone.raw]);
+        else f.append([5, f.phone.deviceId.toBytes()]);
         return f.view();
       });
     expect(

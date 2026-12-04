@@ -164,7 +164,7 @@ async function retireRevokedMachineIdentity(
         const key = hex(current.publicKey.toBytes());
         if (matchingReceipt?.signingPublicKey === key) return key;
         if (!cloud) return undefined;
-        const credential = yield* custody.deviceCredential(genesis, current.publicKey);
+        const credential = yield* custody.deviceCredential(genesis, current.deviceId);
         const exact = yield* Effect.tryPromise({
           try: () => cloud.getContentToken({ workspaceId: options.workspaceId, credential }),
           catch: (cause) => cause,
@@ -437,6 +437,8 @@ type CliE2eeWorkspaceOptions = {
   /** Stop and drain the document/execution owner. Invoked outside the refresh flight.
    * `recorded` is true only when the exact removal receipt was durably written. */
   onRemoved?: (reason: 'member-removed' | 'device-revoked', recorded: boolean) => Promise<void>;
+  /** The durable `upgrade-required` halt was recorded; cancel running turns. */
+  onUpgradeRequired?: () => void;
   keyring?: MachineKeyring;
   signal?: AbortSignal;
 };
@@ -693,11 +695,12 @@ async function openWorkspaceOwned(
   // The active owner's callbacks; an in-place promotion receives them on `adopt`.
   const hooks: Pick<
     CliE2eeWorkspaceOptions,
-    'onUnavailable' | 'onAuthorityConfirmed' | 'onRemoved'
+    'onUnavailable' | 'onAuthorityConfirmed' | 'onRemoved' | 'onUpgradeRequired'
   > = {
     onUnavailable: options.onUnavailable,
     onAuthorityConfirmed: options.onAuthorityConfirmed,
     onRemoved: options.onRemoved,
+    ...(options.onUpgradeRequired ? { onUpgradeRequired: options.onUpgradeRequired } : {}),
   };
   let authorityConfirmedAt: AuthorityStamp | undefined;
   let credentialFailureHandler: (cause: unknown) => void = () => {};
@@ -781,7 +784,7 @@ async function openWorkspaceOwned(
         revoked.signingPublicKey === hex(device.publicKey.toBytes())
       )
         throw new Error('e2ee_device_revoked');
-      const credential = yield* custody.deviceCredential(genesis, device.publicKey);
+      const credential = yield* custody.deviceCredential(genesis, device.deviceId);
       const readEpochGroup = options.cloud.readEpochGroup?.bind(options.cloud);
       const runtime = yield* makeCliE2eeRuntime({
         directory: join(directory, 'runtime', hex(device.publicKey.toBytes())),
@@ -789,6 +792,7 @@ async function openWorkspaceOwned(
         custody,
         device,
         genesisRecord: bytes(binding.genesisRecordHex),
+        onUpgradeRequired: () => hooks.onUpgradeRequired?.(),
         ...(daemonLossProbeEnabled
           ? {
               onVerifiedLedger: (
@@ -2179,7 +2183,10 @@ async function openWorkspaceOwned(
      * bounded authority check. A live read already confirmed during activation is
      * reported once; otherwise (a local handoff) one background read confirms it. */
     adopt: (
-      next: Pick<CliE2eeWorkspaceOptions, 'onUnavailable' | 'onAuthorityConfirmed' | 'onRemoved'>
+      next: Pick<
+        CliE2eeWorkspaceOptions,
+        'onUnavailable' | 'onAuthorityConfirmed' | 'onRemoved' | 'onUpgradeRequired'
+      >
     ) => {
       if (closed || pairing || !requireActivation) throw new Error('e2ee_closed');
       Object.assign(hooks, next);
@@ -2404,7 +2411,7 @@ async function loadMachineBootstrap(
           )
         )
           return yield* Effect.fail(new Error('e2ee_binding_conflict'));
-        return yield* custody.deviceCredential(genesis, device.publicKey);
+        return yield* custody.deviceCredential(genesis, device.deviceId);
       })
     )
   );

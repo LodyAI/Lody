@@ -12,12 +12,15 @@ import {
 import {
   Bytes,
   decodeRecord,
+  deviceIdOf,
+  deviceTransportKey,
+  evidenceKeyBundle,
   hashRecordBytes,
+  possessionDigestOf,
   prepareDeviceAdmission,
   signDeviceCredentialBinding,
   verifyDeviceCredentialBinding,
-  possessionSigningBytes,
-  verifySignature,
+  verifyDeviceEvidence,
   verifyLedgerEffect,
   type LedgerView,
 } from '@lody/e2ee-core/protocol';
@@ -192,22 +195,25 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
       },
       raw(material.bindingSignature)
     );
-    const possession = Result.getOrThrow(
-      possessionSigningBytes({
-        genesis,
-        targetMembershipId: Result.getOrThrow(Bytes.membershipId(raw(expected.membershipId))),
-        signingPublicKey,
-        encryptionPublicKey: Result.getOrThrow(
-          Bytes.encryptionPublicKey(raw(material.encryptionPublicKey))
-        ),
-        kind: 'machine',
-        machineId: expected.machineId,
-      })
-    );
+    // possess/v3 evidence (formats-v1 §5.3): both signatures over this exact
+    // admission, and a key bundle naming the material's deviceId and keys.
+    const evidence = raw(material.possessionEvidenceHex);
+    const keyBundle = evidenceKeyBundle(evidence);
     if (
       Result.isFailure(bound) ||
+      Result.isFailure(keyBundle) ||
+      hex(deviceIdOf(keyBundle.success)) !== material.deviceId ||
+      hex(keyBundle.success.transportPublicKey) !== material.signingPublicKey ||
+      hex(keyBundle.success.encryptionPublicKey) !== material.encryptionPublicKey ||
       Result.isFailure(
-        verifySignature(signingPublicKey.toBytes(), possession, raw(material.possessionSignature))
+        verifyDeviceEvidence(evidence, {
+          genesis,
+          targetMembershipId: Result.getOrThrow(Bytes.membershipId(raw(expected.membershipId))),
+          kind: 'machine',
+          machineId: expected.machineId,
+          keyBundle: keyBundle.success,
+          possessionDigest: possessionDigestOf(evidence),
+        })
       )
     )
       throw failure('corrupt');
@@ -358,11 +364,13 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
         }
       }
       if (missing && original.creating) {
+        // Node custody names each credential by its device's deviceId, which the
+        // published material carries.
         const published = yield* sql(() =>
           db
             .prepare('SELECT material FROM pairings WHERE material IS NOT NULL')
             .all()
-            .map((row) => MaterialSchema.parse(JSON.parse(String(row.material))))
+            .map((row) => MaterialSchema.parse(JSON.parse(String(row.material))).deviceId)
         );
         const names = yield* io(async () => {
           try {
@@ -374,9 +382,7 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
         });
         const scopedName = (key: string) =>
           `device-credential-${expected.genesisHash}-${key}.sealed`;
-        const publishedNames = new Set(
-          published.map((value) => scopedName(value.signingPublicKey))
-        );
+        const publishedNames = new Set(published.map(scopedName));
         // Old published credentials survive deliberate replacement. Only a
         // credential outside that history belongs to the unfinished generation.
         if (
@@ -414,17 +420,18 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
       const custody = yield* acquireCustody;
       const device = yield* reopen ? custody.openDevice(genesis) : custody.createDevice(genesis);
       const credential = yield* reopen
-        ? custody.deviceCredential(genesis, device.publicKey).pipe(
+        ? custody.deviceCredential(genesis, device.deviceId).pipe(
             Effect.map((value) => ({
               credentialHash: createHash('sha256').update(raw(value)).digest('hex'),
             }))
           )
-        : custody.prepareDeviceCredential(genesis, device.publicKey);
+        : custody.prepareDeviceCredential(genesis, device.deviceId);
       if (reopen) {
         const prior = yield* sql(() =>
           MaterialSchema.parse(JSON.parse(String(original.retained?.material)))
         );
         if (
+          prior.deviceId !== hex(device.deviceId) ||
           prior.signingPublicKey !== hex(device.publicKey.toBytes()) ||
           prior.encryptionPublicKey !== hex(device.enc.toBytes()) ||
           prior.credentialHash !== credential.credentialHash
@@ -436,10 +443,9 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
         const admission = yield* prepareDeviceAdmission({
           genesis,
           membershipId: Result.getOrThrow(Bytes.membershipId(raw(expected.membershipId))),
-          encryptionPublicKey: device.enc,
           kind: 'machine',
           machineId: expected.machineId,
-          signer: device,
+          signer: device.ledgerSigner,
         });
         const binding = yield* signDeviceCredentialBinding({
           genesis,
@@ -450,10 +456,11 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
         });
         const material: MachinePairingMaterial = {
           pairingSessionId: expected.pairingSessionId,
+          deviceId: hex(device.deviceId),
           signingPublicKey: hex(device.publicKey.toBytes()),
           encryptionPublicKey: hex(device.enc.toBytes()),
+          possessionEvidenceHex: hex(admission.evidence),
           credentialHash: credential.credentialHash,
-          possessionSignature: hex(admission.possessionSignature.toBytes()),
           bindingSignature: hex(binding.toBytes()),
           protection: custody.protection,
         };
@@ -502,6 +509,7 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
         const { material } = load(expected);
         verifyMaterial(expected, material);
         if (
+          material.deviceId !== hex(device.deviceId) ||
           material.signingPublicKey !== hex(device.publicKey.toBytes()) ||
           material.encryptionPublicKey !== hex(device.enc.toBytes()) ||
           material.credentialHash !== credential.credentialHash
@@ -552,6 +560,7 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
           !own ||
           own.kind !== 'machine' ||
           own.machineId !== expected.machineId ||
+          hex(own.deviceId.toBytes()) !== material.deviceId ||
           hex(own.membershipId.toBytes()) !== expected.membershipId ||
           hex(own.encryptionPublicKey.toBytes()) !== material.encryptionPublicKey ||
           !state.members.has(expected.membershipId)
@@ -566,6 +575,11 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
             'SELECT context,material,admission,creating FROM pairings WHERE material IS NOT NULL'
           )
           .all() as Row[];
+        // Records name signers by deviceId; the frontend is pinned by its transport key.
+        const signerTransport = (signer: Bytes.DeviceId) => {
+          const key = deviceTransportKey(audited, signer);
+          return Result.isSuccess(key) ? hex(key.success.toBytes()) : null;
+        };
         const found = records.find((record) => {
           const body = Result.getOrThrow(decodeRecord(record)).body;
           return (
@@ -573,9 +587,7 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
             body.operation.type === 'admitDevice' &&
             body.operation.kind === 'machine' &&
             body.operation.machineId === expected.machineId &&
-            hex(body.operation.signingPublicKey.toBytes()) === material.signingPublicKey &&
-            hex(body.operation.encryptionPublicKey.toBytes()) === material.encryptionPublicKey &&
-            hex(body.operation.possessionSignature.toBytes()) === material.possessionSignature &&
+            hex(deviceIdOf(body.operation.keyBundle)) === material.deviceId &&
             preparations.some((original) => {
               const prior = context(ContextSchema.parse(JSON.parse(original.context)));
               if (
@@ -585,7 +597,7 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
                 prior.genesisHash !== expected.genesisHash ||
                 prior.genesisRecordHex !== expected.genesisRecordHex ||
                 prior.membershipId !== expected.membershipId ||
-                prior.frontendSigningPublicKey !== hex(body.signer.toBytes())
+                signerTransport(body.signer) !== prior.frontendSigningPublicKey
               )
                 return false;
               const retained = load(prior);
@@ -594,7 +606,10 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
                 retained.material.signingPublicKey !== material.signingPublicKey ||
                 retained.material.encryptionPublicKey !== material.encryptionPublicKey ||
                 retained.material.credentialHash !== material.credentialHash ||
-                retained.material.possessionSignature !== material.possessionSignature
+                // Evidence signatures are randomized, so two sessions of one device carry
+                // different evidence bytes over the same body; the admitted deviceId,
+                // kind and machineId bind the admission to this identity instead.
+                retained.material.deviceId !== material.deviceId
               )
                 return false;
               if (

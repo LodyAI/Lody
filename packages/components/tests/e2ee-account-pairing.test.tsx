@@ -452,7 +452,7 @@ describe('automatic pairing product flow', () => {
         workspaceId: 'w1',
         workspaceName: 'Alpha',
         deviceName: 'Phone',
-        comparisonCode: '123456',
+        pairingString: CODE,
         expiresAt: NOW + 300_000,
         phase,
       }),
@@ -578,7 +578,7 @@ describe('automatic pairing product flow', () => {
     });
     await renderWaiting(runtime, lostAccess());
     // The main pairing flow stays in place beside the way out.
-    expect(text()).toContain('123 456');
+    expect(text()).toContain(CODE);
     await click('e2ee.lostAccess.entry');
     await pressInDialog('e2ee.lostAll.continue');
     // Another workspace's success never ends this workspace's pending approval,
@@ -963,7 +963,7 @@ describe('automatic pairing product flow', () => {
         workspaceId: 'w1',
         workspaceName: 'Old Alpha',
         deviceName: 'Phone',
-        comparisonCode: '987654',
+        pairingString: TYPO,
         expiresAt: NOW + 600_000,
         phase: 'joined',
       })
@@ -971,7 +971,7 @@ describe('automatic pairing product flow', () => {
     expect(opened).toBe(false);
     expect(text()).toContain('Current Beta');
     expect(text()).not.toContain('Old Alpha');
-    expect(text()).not.toContain('987 654');
+    expect(text()).not.toContain(TYPO);
     await click('e2ee.auto.previous.review');
     expect(text()).toContain('e2ee.auto.previous.confirm');
   });
@@ -1035,13 +1035,13 @@ describe('automatic pairing product flow', () => {
         workspaceId: 'w1',
         workspaceName: 'Old Alpha',
         deviceName: 'Phone',
-        comparisonCode: '654321',
+        pairingString: CODE,
         expiresAt: NOW + 600_000,
         phase: 'joined',
       })
     );
     expect(joined).toBe(0);
-    expect(text()).not.toContain('654 321');
+    expect(text()).not.toContain(CODE);
   });
   it.each(['restart', 'replacement', 'during-confirmation', 'legacy'] as const)(
     'requires explicit confirmation for an existing device request and preserves replacements: %s',
@@ -1077,7 +1077,7 @@ describe('automatic pairing product flow', () => {
             workspaceId: 'w1',
             workspaceName: 'Alpha',
             deviceName: 'Phone',
-            comparisonCode: '654321',
+            pairingString: CODE,
             expiresAt: NOW + 600_000,
             phase: 'waiting',
           });
@@ -1127,7 +1127,7 @@ describe('automatic pairing product flow', () => {
           ? 'b2'.repeat(16)
           : 'a1'.repeat(16),
       ]);
-      expect(text()).toContain('654 321');
+      expect(text()).toContain(CODE);
     }
   );
   it('shows the native request immediately and advances after verified admission without a check button', async () => {
@@ -1141,7 +1141,7 @@ describe('automatic pairing product flow', () => {
       workspaceName: 'Synthetic team',
       deviceName: 'Phone',
       expiresAt: NOW + 600_000,
-      comparisonCode: '123456',
+      pairingString: CODE,
       phase: 'waiting',
     };
     const runtime = {
@@ -1163,7 +1163,7 @@ describe('automatic pairing product flow', () => {
         />
       )
     );
-    expect(text()).toContain('123 456');
+    expect(text()).toContain(CODE);
     expect(text()).toContain('Synthetic team');
     saved = { ...waiting, phase: 'syncing' };
     await tick(2000);
@@ -1181,7 +1181,7 @@ describe('automatic pairing product flow', () => {
         workspaceName: 'Synthetic team',
         deviceName: 'Phone',
         expiresAt: NOW + 600_000,
-        comparisonCode: null,
+        pairingString: null,
         phase: 'syncing',
       };
       let saved = syncing;
@@ -1193,7 +1193,7 @@ describe('automatic pairing product flow', () => {
           return (saved = {
             ...syncing,
             id: 'again',
-            comparisonCode: '123456',
+            pairingString: CODE,
             phase: 'waiting',
           });
         },
@@ -1224,11 +1224,11 @@ describe('automatic pairing product flow', () => {
       }
       await click('e2ee.devices.pairAgain');
       expect(starts).toBe(1);
-      expect(text()).toContain('123 456');
+      expect(text()).toContain(CODE);
       expect(text()).not.toContain('e2ee.auto.syncing.title');
     }
   );
-  it('retains a deferred approval behind the device requests entry and authorizes only after the new device code is typed', async () => {
+  it('retains a deferred approval behind the device requests entry and authorizes only after the new device code is checked', async () => {
     const { E2eeAutomaticPairingInbox, E2eeDeviceRequestsButton } =
       await import('../src/components/pages/e2ee-automatic-pairing');
     const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
@@ -1240,25 +1240,30 @@ describe('automatic pairing product flow', () => {
         properties: { $snapshot_data: ['synthetic private surface'] },
       });
     let authorized = false;
+    const checked: string[] = [];
     const review = {
       id: 'request',
-      requestId: 'native-request',
       workspaceId: 'w1',
       workspaceName: 'Synthetic team',
       deviceName: 'Phone',
       expiresAt: Date.now() + 600_000,
       phase: 'waiting' as const,
     };
+    const verified = {
+      ...review,
+      requestId: 'native-request',
+      workspaces: [{ workspaceId: 'w1', name: 'Synthetic team' }],
+    };
     const runtime = {
-      pendingAutomaticPairing: async () => (authorized ? [] : [review]),
-      // The host compares against its own derived code; the UI never receives it.
-      approveAutomaticPairing: async (id: string, code: string) => {
+      pendingAutomaticPairing: async () => (authorized ? [] : [checked.length ? verified : review]),
+      // The host verifies the request under the entered code; the relay never carries it.
+      verifyAutomaticPairingCode: async (id: string, code: string) => {
         if (id !== review.id) throw Error('wrong request');
-        if (code !== '123456')
-          throw Object.assign(Error('mismatch'), {
-            code: 'pairing-code-mismatch',
-            attemptsLeft: 2,
-          });
+        checked.push(code);
+        return verified;
+      },
+      approveAutomaticPairing: async (id: string) => {
+        if (id !== review.id || !checked.length) throw Error('approved before the code');
         authorized = true;
       },
       declineAutomaticPairing: async () => {},
@@ -1277,8 +1282,10 @@ describe('automatic pairing product flow', () => {
       );
       const codeInput = () =>
         document.querySelector<HTMLInputElement>('[data-testid="e2ee-approval-code"]')!;
+      const check = () =>
+        document.querySelector<HTMLButtonElement>('[data-testid="e2ee-approval-check"]')!;
       const authorize = () =>
-        document.querySelector<HTMLButtonElement>('[data-testid="e2ee-approval-authorize"]')!;
+        document.querySelector<HTMLButtonElement>('[data-testid="e2ee-approval-authorize"]');
       const type = async (value: string) =>
         act(async () => {
           const input = codeInput();
@@ -1299,19 +1306,22 @@ describe('automatic pairing product flow', () => {
       expect(document.body.textContent).toContain('Synthetic team');
       expect(replay()).toBeNull();
       await act(async () => find('e2ee.auto.review').click());
-      expect(authorize().disabled).toBe(true);
-      await type('654321');
-      await act(async () => authorize().click());
-      expect(authorized).toBe(false);
+      expect(check().disabled).toBe(true);
+      expect(authorize()).toBeNull();
+      // A typing mistake is caught by the code's checksum before anything is sent.
+      await type(TYPO);
+      await act(async () => check().click());
+      expect(checked).toEqual([]);
       expect(document.querySelector('[role="alert"]')?.textContent).toContain(
-        'e2ee.auto.codeMismatch'
+        'e2ee.accountPair.code.'
       );
-      expect(codeInput().value).toBe('');
-      await type('123 456');
-      expect(codeInput().value).toBe('123456');
+      expect(codeInput().getAttribute('aria-invalid')).toBe('true');
+      await type(CODE);
       expect(codeInput().getAttribute('aria-invalid')).toBeNull();
-      expect(document.body.textContent).not.toContain('e2ee.auto.codeMismatch');
-      await act(async () => authorize().click());
+      await act(async () => check().click());
+      expect(checked).toEqual([CODE]);
+      expect(authorized).toBe(false);
+      await act(async () => authorize()!.click());
       await tick(2000);
       expect(authorized).toBe(true);
       expect(container.textContent).toBe('');
@@ -1321,13 +1331,12 @@ describe('automatic pairing product flow', () => {
       focus.mockRestore();
     }
   });
-  it('keeps a partly typed approval code across a poll that briefly omits the request, and accepts full-width digits', async () => {
+  it('keeps a partly typed approval code across a poll that briefly omits the request', async () => {
     const { E2eeAutomaticPairingInbox } =
       await import('../src/components/pages/e2ee-automatic-pairing');
     const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
     const review = {
       id: 'request',
-      requestId: 'native-request',
       workspaceId: 'w1',
       workspaceName: 'Synthetic team',
       deviceName: 'Phone',
@@ -1335,17 +1344,14 @@ describe('automatic pairing product flow', () => {
       phase: 'waiting' as const,
     };
     let rows = [review];
-    const approved: string[] = [];
+    const checked: string[] = [];
     const runtime = {
       pendingAutomaticPairing: async () => rows,
-      approveAutomaticPairing: async (_id: string, code: string) => {
-        if (code !== '123456')
-          throw Object.assign(Error('mismatch'), {
-            code: 'pairing-code-mismatch',
-            attemptsLeft: 2,
-          });
-        approved.push(code);
+      verifyAutomaticPairingCode: async (_id: string, code: string) => {
+        checked.push(code);
+        return { ...review, requestId: 'native-request', workspaces: [] };
       },
+      approveAutomaticPairing: async () => {},
       declineAutomaticPairing: async () => {},
     } as unknown as E2eeWorkspaceRuntime;
     const codeInput = () =>
@@ -1367,23 +1373,20 @@ describe('automatic pairing product flow', () => {
           </E2eeAutomaticPairingInbox>
         )
       );
-      // A full-width IME entry is read as the same digits.
-      await type('１２３');
-      expect(codeInput()!.value).toBe('123');
+      const partial = CODE.slice(0, 9);
+      await type(partial);
       // One discovery round transiently fails for this request, then it returns.
       rows = [];
       await tick(2000);
       expect(codeInput()).toBeNull();
       rows = [review];
       await tick(2000);
-      expect(codeInput()!.value).toBe('123');
-      await type('１２３４５６');
+      expect(codeInput()!.value).toBe(partial);
+      await type(CODE);
       await act(async () =>
-        document
-          .querySelector<HTMLButtonElement>('[data-testid="e2ee-approval-authorize"]')!
-          .click()
+        document.querySelector<HTMLButtonElement>('[data-testid="e2ee-approval-check"]')!.click()
       );
-      expect(approved).toEqual(['123456']);
+      expect(checked).toEqual([CODE]);
     } finally {
       focus.mockRestore();
     }

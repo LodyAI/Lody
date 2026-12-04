@@ -1,17 +1,15 @@
 import { Data, Effect, Result, Schema } from 'effect';
 import { Bytes } from '@lody/e2ee-core';
-import { verifySignature } from '@lody/e2ee-core/protocol';
 import {
   decodeRecord,
   hashRecordBytes,
   verifyLedger,
-  joinRequestSigningBytes,
-  type JoinRequest,
+  verifyMemberEvidence,
 } from '@lody/e2ee-core/protocol';
 import { type DeviceSigner } from '@lody/e2ee-core';
 import { signVerified } from '@lody/e2ee-core/protocol';
 import { labPossessionMessage } from './credentials';
-import { labJoinWire, parseLabJoin } from './join-mailbox';
+import { labJoinWire, parseLabJoin, type LabJoin } from './join-mailbox';
 import { makeLabSdkOwner } from './sdk-owner';
 import {
   invitationSnapshotWire,
@@ -46,10 +44,8 @@ const GenesisReply = Schema.Struct({
 const JoinWire = Schema.Struct({
   requestId: Schema.String.check(Schema.isPattern(/^[0-9a-f]{32}$/)),
   userId: HashHex,
-  signingPublicKey: HashHex,
-  encryptionPublicKey: Schema.String.check(Schema.isPattern(/^[0-9a-f]{2432}$/)),
   expiresAt: Schema.NullOr(Timestamp),
-  signature: Schema.String.check(Schema.isPattern(/^[0-9a-f]{128}$/)),
+  evidence: Schema.String.check(Schema.isPattern(/^(?:[0-9a-f]{2}){1,16384}$/)),
 });
 const JoinList = Schema.Struct({ requests: Schema.Array(JoinWire) });
 const JoinReceipt = Schema.Struct({ ok: Schema.Literal(true) });
@@ -198,17 +194,11 @@ export const makeLabHttpIdentity = Effect.fnUntraced(function* (input: {
             fail('invalid-response')
           )
         );
-        const request = yield* Effect.fromResult(parseLabJoin(wire));
-        yield* Effect.fromResult(
-          verifySignature(
-            request.signingPublicKey.toBytes(),
-            yield* Effect.fromResult(joinRequestSigningBytes(genesis, request)),
-            request.signature.toBytes()
-          )
-        );
-        return Object.freeze(request);
+        const join = yield* Effect.fromResult(parseLabJoin(wire));
+        yield* Effect.fromResult(verifyMemberEvidence(join.evidence, { genesis, ...join.request }));
+        return Object.freeze(join);
       });
-      const submitJoin = Effect.fnUntraced(function* (request: JoinRequest) {
+      const submitJoin = Effect.fnUntraced(function* (request: LabJoin) {
         if (owner.signal.aborted) return yield* fail('closed');
         const owned = yield* validateJoin(
           yield* Effect.try({
@@ -216,7 +206,11 @@ export const makeLabHttpIdentity = Effect.fnUntraced(function* (input: {
             catch: () => fail('invalid-response'),
           })
         );
-        if (!owned.signingPublicKey.equals(captured.publicKey))
+        if (
+          !Buffer.from(owned.request.keyBundle.transportPublicKey).equals(
+            Buffer.from(captured.publicKey.toBytes())
+          )
+        )
           return yield* fail('invalid-response');
         yield* Effect.fromResult(
           Result.mapError(
@@ -228,7 +222,7 @@ export const makeLabHttpIdentity = Effect.fnUntraced(function* (input: {
                     headers: { 'content-type': 'application/json' },
                     body: JSON.stringify(labJoinWire(owned)),
                   }),
-                16 * 1024
+                64 * 1024
               )
             ),
             () => fail('invalid-response')
@@ -245,14 +239,14 @@ export const makeLabHttpIdentity = Effect.fnUntraced(function* (input: {
             Schema.decodeUnknownResult(JoinList)(
               yield* readJson(
                 () => authenticatedFetch(`${origin}/v1/spaces/${genesisHex}/joins`),
-                256 * 1024
+                4 * 1024 * 1024
               )
             ),
             () => fail('invalid-response')
           )
         );
         const ids = new Set<string>(),
-          requests: JoinRequest[] = [];
+          requests: LabJoin[] = [];
         for (const value of reply.requests) {
           if (ids.has(value.requestId)) return yield* fail('invalid-response');
           ids.add(value.requestId);
@@ -344,7 +338,9 @@ export const makeLabHttpIdentity = Effect.fnUntraced(function* (input: {
         if (
           original.byteLength > 8192 ||
           decoded.body.type !== 'genesis' ||
-          !decoded.body.signer.equals(captured.publicKey) ||
+          !Buffer.from(decoded.body.keyBundle.transportPublicKey).equals(
+            Buffer.from(captured.publicKey.toBytes())
+          ) ||
           !Buffer.from(head.toBytes()).equals(Buffer.from(genesis.toBytes()))
         )
           return yield* fail('invalid-response');

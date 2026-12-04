@@ -78,7 +78,7 @@ it.each(
         await (globalThis as Surface).HostFixture.bootRuntime();
       }, scenario);
       expect((await raw(page, 'addMachine')).ok).toBe(true);
-      expect(await good(page, 'observeCheckpoint')).toMatchObject({ length: 2 });
+      expect(await good(page, 'observeCheckpoint')).toMatchObject({ length: 3 });
       if (scenario === 'fork') expect((await raw(page, 'forkBeforeApproval')).ok).toBe(true);
       await good(page, 'prepare');
       expect((await raw(page, 'approve')).ok).toBe(true);
@@ -106,8 +106,8 @@ it.each(
         });
         await good(page, 'claim');
       }
-      expect(await good(page, 'openObserved')).toMatchObject({ length: 3 });
-      expect(await good(page, 'ledger')).toMatchObject({ recordPositions: [0, 1, 2] });
+      expect(await good(page, 'openObserved')).toMatchObject({ length: 4 });
+      expect(await good(page, 'ledger')).toMatchObject({ recordPositions: [0, 1, 2, 3] });
       expect((await call(page, 'wrongCheckpoint')).reason).toBe('history-conflict');
       await good(page, 'close');
       await context.close();
@@ -119,8 +119,8 @@ it.each(
         await (globalThis as Surface).HostFixture.boot('open-existing');
         await (globalThis as Surface).HostFixture.bootRuntime();
       });
-      expect(await good(page, 'openObserved')).toMatchObject({ length: 3 });
-      expect(await good(page, 'ledger')).toMatchObject({ recordPositions: [0, 1, 2] });
+      expect(await good(page, 'openObserved')).toMatchObject({ length: 4 });
+      expect(await good(page, 'ledger')).toMatchObject({ recordPositions: [0, 1, 2, 3] });
       await good(page, 'close');
     } finally {
       await context?.close();
@@ -440,6 +440,13 @@ it.each(['chromium', 'webkit'] as const)(
       // Unattended email admission is disabled: both forged and genuine signed email
       // invitations refuse 'automatic' mode and wait for explicit administrator approval.
       expect(await good(page, 'memberEmailInvite')).toBe('email');
+      // A ledger shorter than one checkpoint interval vouches for its genesis (formats-v1 §18.1).
+      const pinned = (await good(page, 'memberInvitationCheckpoint')) as Record<string, unknown>;
+      expect(pinned).toEqual({
+        checkpointPosition: 0,
+        checkpointHash: pinned.genesisHash,
+        genesisHash: pinned.genesisHash,
+      });
       // Inviting the same email again re-sends the pending invitation; that is not a conflict.
       expect(await good(page, 'memberEmailReinvite')).toBe(
         await good(page, 'memberInvitationToken')
@@ -1823,6 +1830,65 @@ it.each(['chromium', 'webkit'] as const)(
       expect(await ok('claim')).toEqual({ ready: true, state: 'committed' });
       // A reopened join page learns this device is already joined before it claims.
       expect(await ok('pending')).toMatchObject({ requestId: request.requestId, joined: true });
+    } finally {
+      await context?.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  }
+);
+
+it.each(['chromium', 'webkit'] as const)(
+  'a teammate refuses a signed history that diverges from the invitation checkpoint in %s',
+  async (engine) => {
+    const directory = await mkdtemp(join(tmpdir(), 'lody-member-checkpoint-'));
+    let context: BrowserContext | undefined;
+    try {
+      const output = await build({
+        entryPoints: [fileURLToPath(new URL('./browser/host-fixture.ts', import.meta.url))],
+        bundle: true,
+        platform: 'browser',
+        format: 'iife',
+        globalName: 'HostFixture',
+        target: 'safari16.4',
+        write: false,
+        logLevel: 'silent',
+      });
+      const file = join(directory, 'index.html');
+      await writeFile(
+        file,
+        '<!doctype html><script>' +
+          output.outputFiles[0].text.replaceAll('</script', '<\\/script') +
+          '</script>'
+      );
+      context = await (engine === 'chromium' ? chromium : webkit).launchPersistentContext(
+        join(directory, 'profile'),
+        { headless: true }
+      );
+      const page = await context.newPage();
+      await page.goto(pathToFileURL(file).href);
+      const teammate = 'teammate';
+      await page.evaluate(async (account) => {
+        localStorage.setItem('qualify-approval-history', 'true');
+        await (globalThis as Surface).HostFixture.boot(
+          'create-or-open',
+          false,
+          'joiner',
+          account,
+          'abc'
+        );
+        await (globalThis as Surface).HostFixture.bootJoiner(account);
+      }, teammate);
+      const joining = (action: string) =>
+        page.evaluate(
+          ([a, account]) => (globalThis as Surface).HostFixture.joinInvoke(a, account),
+          [action, teammate] as const
+        );
+      expect((await joining('divergentCheckpoint')).ok).toBe(true);
+      expect((await joining('prepare')).ok).toBe(true);
+      expect((await joining('ownerAdmits')).ok).toBe(true);
+      // The history is genuine and admits this device, but not the ledger the link names.
+      expect(await joining('claim')).toEqual({ ok: false, reason: 'conflict' });
+      expect((await joining('open')).ok).toBe(false);
     } finally {
       await context?.close();
       await rm(directory, { recursive: true, force: true });

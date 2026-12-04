@@ -72,7 +72,9 @@ export const makeLabWorkspaceCreation = Effect.fnUntraced(function* (input: {
   const original = new Uint8Array(input.genesisRecord);
   const decoded = yield* Effect.fromResult(decodeRecord(original));
   if (decoded.body.type !== 'genesis') return yield* fail('invalid-input');
-  const signer = decoded.body.signer;
+  const signer = yield* Effect.fromResult(
+    Bytes.signingPublicKey(decoded.body.keyBundle.transportPublicKey)
+  );
   const genesis = yield* Effect.fromResult(Bytes.genesisHash(hashRecordBytes(original).toBytes()));
   const initial = { head: hashRecordBytes(original), length: 1 };
   let view = yield* verifyLedgerEffect({

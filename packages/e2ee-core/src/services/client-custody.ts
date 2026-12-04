@@ -1,5 +1,5 @@
 import { Context, type Effect, Result, Schema } from 'effect';
-import type { GenesisHash, SigningPublicKey } from '../internal/foundation/bytes';
+import type { DeviceId, GenesisHash, SigningPublicKey } from '../internal/foundation/bytes';
 import { LocalStoreError } from './errors';
 
 /** Routing slot known before reading an installation; genesis is independently pinned, not a server label. */
@@ -18,7 +18,14 @@ export interface ClientCustodyScope {
  * timestamp or substitute for desktop approval.
  */
 export interface ClientCustodyBinding extends ClientCustodyScope {
+  /** The Ed25519 transport public key, which the v1 ledger still records as the device key. */
   readonly device: SigningPublicKey;
+  /**
+   * The device's deviceId (formats-v1 §3.2), derived from its signature, encryption and
+   * transport seeds. Client wrapping AAD binds this value (formats-v1 §10.1); a reopen
+   * recomputes it from the unwrapped seeds.
+   */
+  readonly deviceId: DeviceId;
   readonly installationId: string;
 }
 
@@ -37,11 +44,11 @@ export type ClientKeyPurpose = (typeof CLIENT_KEY_PURPOSES)[number];
 
 /**
  * Identity originals an installation must hold exactly once before it is
- * protected or ready. `signature-seed` is a closed wrapping purpose but not
- * yet an installation original: identity creation starts persisting it when
- * ledger admission adopts the post-quantum key set.
+ * protected or ready: the signature seed, the transport and encryption seeds
+ * from which the deviceId is derived, and the device credential.
  */
 export const CLIENT_IDENTITY_PURPOSES = Object.freeze([
+  'signature-seed',
   'transport-private-key',
   'encryption-private-key',
   'device-credential',
@@ -263,9 +270,12 @@ export class ClientInstallationStore extends Context.Service<
     const sameScope = (a: ClientCustodyBinding, b: ClientCustodyBinding) =>
       a.accountId === b.accountId && a.workspaceId === b.workspaceId && a.genesis.equals(b.genesis);
     const sameBinding = (a: ClientCustodyBinding, b: ClientCustodyBinding) =>
-      sameScope(a, b) && a.device.equals(b.device) && a.installationId === b.installationId;
+      sameScope(a, b) &&
+      a.device.equals(b.device) &&
+      a.deviceId.equals(b.deviceId) &&
+      a.installationId === b.installationId;
     const own = (row: ClientInstallation): ClientInstallation => {
-      if (row.wrapped.length > 3) throw error('corrupt');
+      if (row.wrapped.length > CLIENT_IDENTITY_PURPOSES.length) throw error('corrupt');
       return {
         ...row,
         binding: { ...row.binding },
@@ -273,7 +283,7 @@ export class ClientInstallationStore extends Context.Service<
       };
     };
     const complete = (row: ClientInstallation) =>
-      row.wrapped.length === 3 &&
+      row.wrapped.length === CLIENT_IDENTITY_PURPOSES.length &&
       CLIENT_IDENTITY_PURPOSES.every(
         (purpose) => row.wrapped.filter((item) => item.purpose === purpose).length === 1
       );
@@ -300,6 +310,7 @@ export class ClientInstallationStore extends Context.Service<
           !sameBinding(old.binding, expected.binding) ||
           !sameScope(old.binding, replacement.binding) ||
           replacement.binding.device.equals(old.binding.device) ||
+          replacement.binding.deviceId.equals(old.binding.deviceId) ||
           replacement.binding.installationId === old.binding.installationId ||
           replacement.revision !== old.revision + 1 ||
           replacement.phase !== 'protected' ||

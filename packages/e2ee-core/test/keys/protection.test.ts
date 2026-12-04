@@ -141,7 +141,7 @@ describe('host-only epoch protection', () => {
             throw Error('mutated callback');
           };
           yield* host.open(0, blob);
-          f.append([5, f.phone.raw]);
+          f.append([5, f.phone.deviceId.toBytes()]);
           expect(Exit.isFailure(yield* Effect.exit(host.open(0, blob)))).toBe(true);
         })
       )
@@ -280,7 +280,7 @@ describe('host-only epoch protection', () => {
     expect(child.trim()).toBe(
       Buffer.from(ok(commitEpochKey(f.context.genesis, 0, f.secret)).toBytes()).toString('hex')
     );
-    f.append([5, f.owner.raw]);
+    f.append([5, f.owner.deviceId.toBytes()]);
     expect(ok(contentPermissions(f.view(), f.owner.publicKey))).toMatchObject({
       mayWriteDocument: false,
       maySealNewContent: false,
@@ -380,7 +380,7 @@ describe('host-only epoch protection', () => {
           check.exec('DROP TRIGGER reject_key');
           check.close();
           yield* store.saveAndReload(0, f.secret);
-          f.append([5, f.phone.raw]);
+          f.append([5, f.phone.deviceId.toBytes()]);
           expect(Exit.isFailure(yield* Effect.exit(store.read(0)))).toBe(true);
         })
       )
@@ -422,7 +422,7 @@ describe('verified host observations and durable authority readback', () => {
           expect(ok(commitEpochKey(f.context.genesis, 0, yield* host.open(0, blob)))).toEqual(
             ok(commitEpochKey(f.context.genesis, 0, f.secret))
           );
-          f.append([5, f.phone.raw]);
+          f.append([5, f.phone.deviceId.toBytes()]);
           current = f.view();
           expect(Exit.isFailure(yield* Effect.exit(host.open(1, blob)))).toBe(true);
           current = old;
@@ -498,7 +498,7 @@ it('recovers and durably reloads all old keys from only installed latest K, vali
           db.close();
         }
         const prior = selected;
-        f.append([5, f.phone.raw]);
+        f.append([5, f.phone.deviceId.toBytes()]);
         selected = f.view();
         expect(Result.isFailure(yield* Effect.result(history.read(99)))).toBe(true);
         selected = prior;
@@ -632,7 +632,7 @@ it('separates a missing pre-snapshot key from an unauthorized device on an endor
           ok(commitEpochKey(f.context.genesis, 1, keys[1]!))
         );
         disposeEpochKey(restored);
-        f.append([5, f.phone.raw]);
+        f.append([5, f.phone.deviceId.toBytes()]);
         const after = f.view();
         selected = ok(
           extendLedger(snapshot, f.records().slice(before.length), {
@@ -873,7 +873,7 @@ it.each([0, 2] as const)(
             ok(commitEpochKey(f.context.genesis, 0, f.secret))
           );
           // Revoke on one valid branch and publish on the other, both at count 3.
-          f.append([5, f.phone.raw]);
+          f.append([5, f.phone.deviceId.toBytes()]);
           current = f.view();
           // Reading an existing blob actually observes the genuine revocation.
           expect(Result.isFailure(yield* Effect.result(store.read(0)))).toBe(true);
@@ -1049,7 +1049,7 @@ describe('protected store repair and read-only authority pins', () => {
             disposeEpochKey(afterEpochAdvance);
             expect(unprotectCalls).toBe(3);
 
-            f.append([5, f.phone.raw]);
+            f.append([5, f.phone.deviceId.toBytes()]);
             const revoked = yield* Effect.exit(history.read(0));
             expect(Exit.isFailure(revoked)).toBe(true);
           })
@@ -1183,7 +1183,7 @@ describe('protected store repair and read-only authority pins', () => {
           pauseFirst = true;
           const fiberRevoked = yield* Effect.forkChild(history.read(0));
           yield* Effect.promise(() => pEntered2);
-          f.append([5, f.phone.raw]);
+          f.append([5, f.phone.deviceId.toBytes()]);
           history.invalidate();
           releaseA();
           const revokedExit = yield* Fiber.await(fiberRevoked);

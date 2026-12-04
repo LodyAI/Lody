@@ -4,9 +4,12 @@ import {
   type AutomaticPairingRelay,
 } from '../src/automatic-pairing-runtime';
 import type { E2eeAutomaticPairingRecord } from '@lody/cloud-api';
-import { makeAutomaticPairingExchange } from '../src/automatic-pairing-crypto';
-import { decodePairingRequest } from '@lody/e2ee-core/protocol';
-import { Deferred, Effect } from 'effect';
+import {
+  decodePairingRequest,
+  encodePairingSecret,
+  formatPairingString,
+} from '@lody/e2ee-core/protocol';
+import { Deferred, Effect, Result } from 'effect';
 import { describe, expect, it, vi } from 'vitest';
 import {
   makeAccountPairing,
@@ -15,6 +18,7 @@ import {
   type AccountPairingStore,
 } from '../src/account-pairing';
 import { accountPairingStoreChecks } from './account-pairing-store-contract';
+import { pairingEvidence, syntheticRecord } from './pairing-evidence';
 
 /** The product's exact access-loss results only, as `e2eeAccessLoss` recognizes them. */
 const exactAccessLoss = (error: unknown) =>
@@ -22,6 +26,29 @@ const exactAccessLoss = (error: unknown) =>
   (error.message === 'e2ee_device_revoked' || error.message === 'e2ee_member_removed')
     ? error.message
     : null;
+
+/** A well-formed pairing code under which no request was ever submitted. */
+const unknownPairingCode = () =>
+  formatPairingString(
+    Result.getOrThrow(encodePairingSecret(crypto.getRandomValues(new Uint8Array(16))))
+  );
+
+/** A requester-shows request a native host returns for an automatic request. */
+const shownRequest = (
+  input: { expiresAt?: number },
+  workspaceIds: readonly string[] = ['w1']
+): import('@lody/platform').E2eeAccountPairingRequestState => ({
+  lookupId: 'c3'.repeat(16),
+  direction: 'requester-shows',
+  pairingString: unknownPairingCode(),
+  expiresAt: input.expiresAt ?? 600_000,
+  status: 'waiting',
+  workspaces: workspaceIds.map((workspaceId) => ({
+    workspaceId,
+    name: workspaceId,
+    state: 'pending' as const,
+  })),
+});
 
 /** Reference store for tests: the same semantics as the durable adapters. */
 function memoryStore(): AccountPairingStore {
@@ -138,6 +165,7 @@ describe('portable account pairing workflow', () => {
         },
         runtime: {
           accountPairingRequest: async () => structuredClone(state),
+          requestAccountPairing: async (input: { expiresAt?: number }) => shownRequest(input),
           cancelAccountPairing: async (input?: { expectedLookupId: string }) => {
             expect(input).toEqual({ expectedLookupId: lookupId });
             entered();
@@ -177,7 +205,7 @@ describe('portable account pairing workflow', () => {
           };
           release();
         }
-        expect((await result).phase).toBe(timing === 'other-workspace' ? 'preparing' : 'joined');
+        expect((await result).phase).toBe(timing === 'other-workspace' ? 'waiting' : 'joined');
         expect(state.status).toBe('joined');
         expect(state.lookupId).toBe(lookupId);
         expect(readers).toBe(0);
@@ -214,9 +242,6 @@ describe('portable account pairing workflow', () => {
               row = { context: structuredClone(command.context), state: 'pending' };
               contexts.set(command.id, row);
             }
-            if (command.commitment) row.commitment ??= structuredClone(command.commitment);
-            if (command.requesterKey) row.requesterKey ??= command.requesterKey;
-            if (command.reveal) row.reveal ??= structuredClone(command.reveal);
             if (command.terminal) row.state = command.terminal;
             return structuredClone(row);
           }),
@@ -224,15 +249,6 @@ describe('portable account pairing workflow', () => {
       const store = memoryStore();
       type Submitted = Parameters<Parameters<typeof makeAccountPairing>[0]['relay']['submit']>[0];
       const submitted = new Map<string, Submitted>();
-      let available = hints.slice(0, 1);
-      let inventoryEntered!: () => void;
-      const preparingFirst = new Promise<void>((resolve) => {
-        inventoryEntered = resolve;
-      });
-      let releaseInventory!: () => void;
-      const inventoryReady = new Promise<void>((resolve) => {
-        releaseInventory = resolve;
-      });
       const native = makeAccountPairing({
         store,
         now: () => time,
@@ -258,39 +274,22 @@ describe('portable account pairing workflow', () => {
         },
         approverWorkspaces: () => Effect.succeed([]),
         requesterWorkspaces: () =>
-          Effect.promise(async () => {
-            inventoryEntered();
-            await inventoryReady;
-            return available.map((hint) => ({
+          Effect.succeed(
+            hints.map((hint) => ({
               workspaceId: hint.workspaceId,
               name: hint.name,
               genesis: new Uint8Array(32).fill(hint.workspaceId === 'w1' ? 0x11 : 0x22),
               identity: () =>
                 Effect.succeed({
-                  signingPublicKey: new Uint8Array(32).fill(0x30),
-                  encryptionPublicKey: new Uint8Array(1216).fill(0x40),
-                  possessionProof: new Uint8Array(64).fill(0x50),
+                  possessionEvidence: pairingEvidence(0x30),
                   credentialHash: new Uint8Array(32).fill(0x60),
                 }),
               accept: () => Effect.void,
-            }));
-          }),
-      });
-      let emptyReaders = 0;
-      let releaseReaders!: () => void;
-      const bothReadEmpty = new Promise<void>((resolve) => {
-        releaseReaders = resolve;
+            }))
+          ),
       });
       const host = {
-        accountPairingRequest: async () => {
-          const original = await Effect.runPromise(native.accountPairingRequest());
-          if (!original && emptyReaders < 2) {
-            emptyReaders += 1;
-            if (emptyReaders === 2) releaseReaders();
-            await bothReadEmpty;
-          }
-          return original;
-        },
+        accountPairingRequest: () => Effect.runPromise(native.accountPairingRequest()),
         requestAccountPairing: async (
           input: Parameters<NonNullable<E2eeWorkspaceRuntime['requestAccountPairing']>>[0]
         ) =>
@@ -305,14 +304,16 @@ describe('portable account pairing workflow', () => {
         cancelAccountPairing: (input?: { expectedLookupId: string }) =>
           Effect.runPromise(native.cancelAccountPairing(input)),
       } as unknown as E2eeWorkspaceRuntime;
+      let secondReachedHost!: () => void, releaseSecond!: () => void;
+      const secondAtHost = new Promise<void>((resolve) => (secondReachedHost = resolve));
+      const secondMayContinue = new Promise<void>((resolve) => (releaseSecond = resolve));
       const secondHost = {
         ...host,
         requestAccountPairing: async (
           input: Parameters<NonNullable<E2eeWorkspaceRuntime['requestAccountPairing']>>[0]
         ) => {
-          await preparingFirst;
-          available = hints;
-          releaseInventory();
+          secondReachedHost();
+          await secondMayContinue;
           return host.requestAccountPairing!(input);
         },
       } as E2eeWorkspaceRuntime;
@@ -331,36 +332,18 @@ describe('portable account pairing workflow', () => {
       // slot cannot protect the shared host from this interleaving.
       const first = makeAutomaticPairingRuntime({ ...common, runtime: host });
       const second = makeAutomaticPairingRuntime({ ...common, runtime: secondHost });
-      const desktop = makeAutomaticPairingRuntime({
-        ...common,
-        runtime: {
-          readIdentity: async ({ workspaceId }: { workspaceId: string }) => ({
-            workspaceId,
-            genesisHash: hints.find((hint) => hint.workspaceId === workspaceId)!.genesisHash,
-          }),
-          inspectAccountPairing: async () => null,
-          approveAccountPairing: async () => ({ workspaces: [] }),
-        } as unknown as E2eeWorkspaceRuntime,
-      });
       try {
-        await second.startAutomaticPairing('w2');
+        const secondStart = second.startAutomaticPairing('w2');
+        await secondAtHost;
         time = 1_000;
-        await first.startAutomaticPairing('w1');
-        await desktop.pendingAutomaticPairing();
-        await first.automaticPairingState('w1');
-        await second.automaticPairingState('w2');
-        await desktop.pendingAutomaticPairing();
-        const results = await Promise.allSettled([
-          first.automaticPairingState('w1'),
-          second.automaticPairingState('w2'),
-        ]);
-        expect(results[0]).toMatchObject({ status: 'fulfilled', value: { phase: 'waiting' } });
-        expect(results[1]).toMatchObject({
-          status: 'rejected',
-          reason: { message: 'e2ee_pairing-elsewhere' },
-        });
+        const shown = await first.startAutomaticPairing('w1');
+        expect(shown.phase).toBe('waiting');
+        releaseSecond();
+        await expect(secondStart).rejects.toThrow('e2ee_pairing-elsewhere');
+        await expect(second.automaticPairingState('w2')).rejects.toThrow('e2ee_pairing-elsewhere');
         expect(submitted.size).toBe(1);
         const original = [...submitted.values()][0]!;
+        expect(original.expiresAt).toBe(601_000);
         expect(original.workspaces).toEqual([
           { workspaceId: 'w1', genesisHash: hints[0]!.genesisHash },
           { workspaceId: 'w2', genesisHash: hints[1]!.genesisHash },
@@ -368,8 +351,7 @@ describe('portable account pairing workflow', () => {
         const saved = await Effect.runPromise(store.latestRequest());
         expect(saved?.lookupId).toBe(original.lookupId);
         expect(await Effect.runPromise(store.terminal(original.lookupId))).toBeNull();
-        const decoded = decodePairingRequest(saved!.request);
-        expect(decoded).toMatchObject({
+        expect(decodePairingRequest(saved!.request)).toMatchObject({
           _tag: 'Success',
           success: {
             rows: [
@@ -378,6 +360,7 @@ describe('portable account pairing workflow', () => {
             ],
           },
         });
+        expect(JSON.stringify([...contexts.values()])).not.toContain(shown.pairingString);
         if (
           cleanup === 'renderer-recovery' ||
           cleanup === 'replacement' ||
@@ -421,11 +404,7 @@ describe('portable account pairing workflow', () => {
           } as E2eeWorkspaceRuntime;
           const reopened = makeAutomaticPairingRuntime({ ...common, runtime: recoveringHost });
           try {
-            await reopened.startAutomaticPairing('w1');
-            await desktop.pendingAutomaticPairing();
-            await reopened.automaticPairingState('w1');
-            await desktop.pendingAutomaticPairing();
-            await expect(reopened.automaticPairingState('w1')).rejects.toThrow(
+            await expect(reopened.startAutomaticPairing('w1')).rejects.toThrow(
               'e2ee_pairing-elsewhere'
             );
             if (cleanup === 'concurrent-poll') {
@@ -452,7 +431,6 @@ describe('portable account pairing workflow', () => {
               const pending = await Effect.runPromise(native.accountPairingRequest());
               expect(pending?.lookupId).not.toBe(original.lookupId);
               expect(pending?.status).toBe('waiting');
-              // Recovery cannot retire a still-valid local exchange after a late submit.
               expect((await reopened.automaticPairingState('w1'))?.phase).toBe('waiting');
             } else if (cleanup === 'old-host') {
               await expect(
@@ -471,17 +449,11 @@ describe('portable account pairing workflow', () => {
               ).rejects.toThrow('e2ee_pairing-elsewhere');
               expect(await Effect.runPromise(native.accountPairingRequest())).toEqual(replacement);
             } else {
-              expect(
-                (
-                  await reopened.restartAutomaticPairing('w1', {
-                    expectedLookupId: original.lookupId,
-                  })
-                ).phase
-              ).toBe('preparing');
-              await desktop.pendingAutomaticPairing();
-              await reopened.automaticPairingState('w1');
-              await desktop.pendingAutomaticPairing();
-              expect((await reopened.automaticPairingState('w1'))?.phase).toBe('waiting');
+              const restarted = await reopened.restartAutomaticPairing('w1', {
+                expectedLookupId: original.lookupId,
+              });
+              expect(restarted.phase).toBe('waiting');
+              expect(restarted.pairingString).not.toBe(shown.pairingString);
               expect((await Effect.runPromise(native.accountPairingRequest()))?.lookupId).not.toBe(
                 original.lookupId
               );
@@ -496,7 +468,9 @@ describe('portable account pairing workflow', () => {
         if (cleanup === 'cancel') await second.cancelAutomaticPairing('w2');
         else {
           time = 600_001;
-          expect((await second.startAutomaticPairing('w2')).phase).toBe('preparing');
+          await expect(second.startAutomaticPairing('w2')).rejects.toThrow(
+            'e2ee_pairing-elsewhere'
+          );
         }
         expect(await Effect.runPromise(store.terminal(original.lookupId))).toBeNull();
         expect((await first.automaticPairingState('w1'))?.phase).toBe('waiting');
@@ -504,11 +478,9 @@ describe('portable account pairing workflow', () => {
         await first.cancelAutomaticPairing('w1');
         expect(await Effect.runPromise(store.terminal(original.lookupId))).toBe('cancelled');
       } finally {
-        releaseReaders();
-        releaseInventory();
+        releaseSecond();
         first.disposeAutomaticPairing();
         second.disposeAutomaticPairing();
-        desktop.disposeAutomaticPairing();
       }
     }
   );
@@ -518,7 +490,6 @@ describe('portable account pairing workflow', () => {
     ['an automatic Admin approval', new Uint8Array([7]), 'w1', true, 'approve'],
     ['an automatic Member approval', null, 'history:w1', true, 'approve'],
     ['a Member approver through full history', null, 'history:w1', false, 'approve'],
-    ['an old host ignoring the original deadline', null, 'history:w1', true, 'old-host'],
     ['an automatic decline', null, 'history:w1', true, 'decline'],
     ['an automatic cancellation', null, 'history:w1', true, 'cancel'],
     [
@@ -530,11 +501,11 @@ describe('portable account pairing workflow', () => {
     ],
     ['an expired automatic approval', null, 'history:w1', true, 'expire'],
     [
-      'an automatic request ended after three wrong codes on the approver',
+      'an automatic approval first given a code from no request',
       null,
       'history:w1',
       true,
-      'wrong-code',
+      'other-code',
     ],
     [
       'a background device notification followed by foreground approval',
@@ -583,6 +554,7 @@ describe('portable account pairing workflow', () => {
           })),
       };
       const installed: string[] = [];
+      const appendedEvidence: Uint8Array[] = [];
       const requester = makeAccountPairing({
         store: memoryStore(),
         now,
@@ -598,9 +570,7 @@ describe('portable account pairing workflow', () => {
               genesis: fill(0x11),
               identity: () =>
                 Effect.succeed({
-                  signingPublicKey: fill(0x30),
-                  encryptionPublicKey: fill(0x40, 1216),
-                  possessionProof: fill(0x50, 64),
+                  possessionEvidence: pairingEvidence(0x30),
                   credentialHash: fill(0x60),
                 }),
               accept: () => Effect.sync(() => void installed.push('w1')),
@@ -621,9 +591,10 @@ describe('portable account pairing workflow', () => {
               workspaceId: 'w1',
               name: 'Alpha',
               genesis: fill(0x11),
-              signingPublicKey: fill(0x70),
-              sign: () => Effect.succeed({ requestId: 'admit-1', record: new Uint8Array([9, 9]) }),
-              append: () => Effect.void,
+              deviceId: fill(0x70),
+              sign: () => Effect.succeed({ requestId: 'admit-1', record: syntheticRecord(9) }),
+              append: (_requestId, _record, _credentialHash, evidence) =>
+                Effect.sync(() => void appendedEvidence.push(evidence)),
               invitation: () => Effect.succeed(invitation),
               access: () => Effect.succeed({ workspaceId: 'w1', credential: '99'.repeat(32) }),
             },
@@ -631,11 +602,9 @@ describe('portable account pairing workflow', () => {
       });
       if (automatic) {
         const contexts = new Map<string, E2eeAutomaticPairingRecord>();
-        let relayOutage = false;
         // A hosted client queues mutations while offline: a held terminal write never settles.
         let releaseTerminal: (() => void) | undefined;
         let terminalHold: Promise<void> | undefined;
-        let terminalWrites = 0;
         const discovery: AutomaticPairingRelay = {
           pending: () =>
             Effect.sync(() =>
@@ -643,35 +612,27 @@ describe('portable account pairing workflow', () => {
             ),
           read: (id) => Effect.sync(() => structuredClone(contexts.get(id) ?? null)),
           exchange: (command) => {
-            if (command.terminal) terminalWrites += 1;
             const held = command.terminal ? terminalHold : undefined;
             const write = () =>
-              relayOutage
-                ? Effect.fail(new Error('synthetic relay outage'))
-                : Effect.sync(() => {
-                    let row = contexts.get(command.id);
-                    if (!row) {
-                      if (!command.context) throw new Error('missing discovery original');
-                      row = { context: structuredClone(command.context), state: 'pending' };
-                      contexts.set(command.id, row);
-                    }
-                    if (command.commitment) row.commitment ??= structuredClone(command.commitment);
-                    if (command.requesterKey) row.requesterKey ??= command.requesterKey;
-                    if (command.reveal) row.reveal ??= structuredClone(command.reveal);
-                    if (command.terminal) row.state = command.terminal;
-                    return structuredClone(row);
-                  });
+              Effect.sync(() => {
+                let row = contexts.get(command.id);
+                if (!row) {
+                  if (!command.context) throw new Error('missing discovery original');
+                  row = { context: structuredClone(command.context), state: 'pending' };
+                  contexts.set(command.id, row);
+                }
+                if (command.terminal) row.state = command.terminal;
+                return structuredClone(row);
+              });
             return held ? Effect.promise(() => held).pipe(Effect.flatMap(write)) : write();
           },
         };
         let lostReply = true;
         const requestingRuntime = {
-          requestAccountPairing: async (input: { pairingString?: string }) => {
-            const result = await Effect.runPromise(
-              requester.requestAccountPairing(
-                action === 'old-host' ? { pairingString: input.pairingString } : input
-              )
-            );
+          requestAccountPairing: async (
+            input: Parameters<typeof requester.requestAccountPairing>[0]
+          ) => {
+            const result = await Effect.runPromise(requester.requestAccountPairing(input));
             if (lostReply) {
               lostReply = false;
               throw new Error('synthetic lost IPC reply');
@@ -724,75 +685,36 @@ describe('portable account pairing workflow', () => {
         const phone = makeAutomaticPairingRuntime({ ...common, runtime: requestingRuntime });
         const desktop = makeAutomaticPairingRuntime({ ...common, runtime: approvingRuntime });
         try {
-          expect((await phone.startAutomaticPairing('w1')).phase).toBe('preparing');
+          await expect(phone.startAutomaticPairing('w1')).rejects.toThrow(
+            'synthetic lost IPC reply'
+          );
+          expect(await desktop.pendingAutomaticPairing()).toEqual([]);
+          time = 5000;
+          const waiting = await phone.automaticPairingState('w1');
+          expect(waiting?.phase).toBe('waiting');
+          const shown = waiting!.pairingString!;
+          expect(requests.size).toBe(1);
+          expect([...requests.values()][0]!.expiresAt).toBe(600_000);
+          expect(JSON.stringify([...contexts.values()])).not.toContain(shown);
           if (action === 'background') {
             expect(await desktop.pendingAutomaticPairing()).toEqual([]);
             expect(await desktop.pendingAutomaticPairing()).toEqual([]);
             expect(notices).toHaveLength(1);
-            expect((await phone.automaticPairingState('w1'))?.comparisonCode).toBeNull();
             foreground = true;
           }
-          expect(await desktop.pendingAutomaticPairing()).toEqual([]);
-          time = 5000;
-          await phone.automaticPairingState('w1');
-          expect(await desktop.pendingAutomaticPairing()).toEqual([]);
-          await expect(phone.automaticPairingState('w1')).rejects.toThrow(
-            'synthetic lost IPC reply'
-          );
-          if (action === 'old-host') {
-            await expect(phone.automaticPairingState('w1')).rejects.toThrow(
-              'e2ee_pairing-update-required'
-            );
-            expect(await desktop.pendingAutomaticPairing()).toEqual([]);
-            expect(installed).toEqual([]);
-            return;
-          }
-          const waiting = await phone.automaticPairingState('w1');
-          expect(waiting?.phase).toBe('waiting');
-          expect(requests.size).toBe(1);
-          expect([...requests.values()][0]!.expiresAt).toBe(600_000);
           const reviews = await desktop.pendingAutomaticPairing();
           expect(reviews).toHaveLength(1);
-          // The approver never displays its code: the person must type the new device's.
-          expect(reviews[0]).not.toHaveProperty('comparisonCode');
           expect(reviews[0]!.workspaceId).toBe('w1');
-          const shown = waiting!.comparisonCode!;
-          const wrong = String((Number(shown) + 1) % 1_000_000).padStart(6, '0');
-          if (action === 'wrong-code') {
-            for (const attemptsLeft of [2, 1])
-              await expect(
-                desktop.approveAutomaticPairing(reviews[0]!.id, wrong)
-              ).rejects.toMatchObject({ code: 'pairing-code-mismatch', attemptsLeft });
-            // Offline: the relay holds the `declined` write. Lockout still returns at once,
-            // the native decline runs exactly once, and discovery is not blocked or flooded.
-            terminalHold = new Promise((resolve) => (releaseTerminal = resolve));
-            const writesBefore = terminalWrites;
-            await expect(desktop.approveAutomaticPairing(reviews[0]!.id, wrong)).rejects.toThrow(
-              'e2ee_pairing-code-locked'
-            );
-            expect(nativeDeclines).toBe(1);
-            expect(await desktop.pendingAutomaticPairing()).toEqual([]);
-            expect(await desktop.pendingAutomaticPairing()).toEqual([]);
-            expect(terminalWrites - writesBefore).toBe(1);
-            terminalHold = undefined;
-            expect((await phone.automaticPairingState('w1'))?.phase).toBe('waiting');
-            // The held write finally fails; the next discovery round resends it.
-            relayOutage = true;
-            releaseTerminal!();
-            await new Promise((resolve) => setTimeout(resolve, 0));
-            relayOutage = false;
-            expect((await phone.automaticPairingState('w1'))?.phase).toBe('waiting');
-            // The request is void: even the right code can no longer admit the device.
-            await expect(desktop.approveAutomaticPairing(reviews[0]!.id, shown)).rejects.toThrow();
-            // The next discovery round delivers the undelivered decline to the new device.
-            expect(await desktop.pendingAutomaticPairing()).toEqual([]);
-            expect((await phone.automaticPairingState('w1'))?.phase).toBe('declined');
-            expect(approvals.size).toBe(0);
-            expect(installed).toEqual([]);
-            return;
-          }
+          expect(reviews[0]).not.toHaveProperty('workspaces');
+          expect(reviews[0]).not.toHaveProperty('pairingString');
+          await expect(desktop.approveAutomaticPairing(reviews[0]!.id)).rejects.toThrow(
+            'e2ee_pairing-tampered'
+          );
+          expect(approvals.size).toBe(0);
           if (action === 'decline') {
+            await desktop.verifyAutomaticPairingCode(reviews[0]!.id, shown);
             await desktop.declineAutomaticPairing(reviews[0]!.id);
+            expect(nativeDeclines).toBe(1);
             expect((await phone.automaticPairingState('w1'))?.phase).toBe('declined');
             expect(installed).toEqual([]);
             return;
@@ -804,8 +726,9 @@ describe('portable account pairing workflow', () => {
             // Returning to automatic pairing starts over instead of showing the ended one.
             expect(await phone.automaticPairingState('w1')).toBeNull();
             const fresh = await phone.startAutomaticPairing('w1');
-            expect(fresh.phase).toBe('preparing');
+            expect(fresh.phase).toBe('waiting');
             expect(fresh.id).not.toBe(waiting!.id);
+            expect(fresh.pairingString).not.toBe(shown);
             return;
           }
           if (action === 'offline-cancel') {
@@ -818,7 +741,7 @@ describe('portable account pairing workflow', () => {
             // The local cancellation is done; nothing waits on the relay for this request.
             expect(await phone.automaticPairingState('w1')).toBeNull();
             const fresh = await phone.startAutomaticPairing('w1');
-            expect(fresh.phase).toBe('preparing');
+            expect(fresh.phase).toBe('waiting');
             expect(fresh.id).not.toBe(waiting!.id);
             expect(cancelled).toBe(false);
             terminalHold = undefined;
@@ -829,18 +752,25 @@ describe('portable account pairing workflow', () => {
           }
           if (action === 'expire') {
             time = 600_001;
-            await expect(desktop.approveAutomaticPairing(reviews[0]!.id, shown)).rejects.toThrow(
+            await expect(desktop.verifyAutomaticPairingCode(reviews[0]!.id, shown)).rejects.toThrow(
               'e2ee_pairing-expired'
             );
             expect((await phone.automaticPairingState('w1'))?.phase).toBe('expired');
             expect(installed).toEqual([]);
             return;
           }
-          await expect(
-            desktop.approveAutomaticPairing(reviews[0]!.id, wrong)
-          ).rejects.toMatchObject({ code: 'pairing-code-mismatch' });
-          expect(approvals.size).toBe(0);
-          await expect(desktop.approveAutomaticPairing(reviews[0]!.id, shown)).rejects.toThrow(
+          if (action === 'other-code') {
+            for (let attempt = 0; attempt < 4; attempt++)
+              await expect(
+                desktop.verifyAutomaticPairingCode(reviews[0]!.id, unknownPairingCode())
+              ).rejects.toMatchObject({ code: 'pairing-code-mismatch' });
+            expect(approvals.size).toBe(0);
+            expect((await phone.automaticPairingState('w1'))?.phase).toBe('waiting');
+          }
+          const verified = await desktop.verifyAutomaticPairingCode(reviews[0]!.id, shown);
+          expect(verified.workspaces).toEqual([{ workspaceId: 'w1', name: 'Alpha' }]);
+          expect(verified.deviceName).toBe('Synthetic browser');
+          await expect(desktop.approveAutomaticPairing(reviews[0]!.id)).rejects.toThrow(
             'synthetic lost approval reply'
           );
           expect(await desktop.pendingAutomaticPairing()).toEqual([]);
@@ -866,6 +796,7 @@ describe('portable account pairing workflow', () => {
       expect(result.workspaces).toEqual([{ workspaceId: 'w1', outcome: 'admitted' }]);
       expect((await Effect.runPromise(requester.accountPairingRequest()))?.status).toBe('joined');
       expect(installed).toEqual([install]);
+      expect(appendedEvidence).toEqual([pairingEvidence(0x30)]);
     }
   );
 });
@@ -896,9 +827,7 @@ describe('automatic pairing requester wake-ups', () => {
       makeAutomaticPairingRuntime({
         relay,
         runtime: {
-          requestAccountPairing: async () => {
-            throw new Error('unused');
-          },
+          requestAccountPairing: async (input: { expiresAt?: number }) => shownRequest(input),
           accountPairingRequest: async () => null,
           cancelAccountPairing: async () => {},
         } as unknown as E2eeWorkspaceRuntime,
@@ -977,9 +906,8 @@ describe('automatic pairing requester after access loss', () => {
           throw new Error('unused');
         },
         close: async () => {},
-        requestAccountPairing: async () => {
-          throw new Error('e2ee_network');
-        },
+        requestAccountPairing: async (input: { expiresAt?: number }) =>
+          shownRequest(input, ['w1', 'w2']),
         accountPairingRequest: async () => null,
         cancelAccountPairing: async () => {},
       } as unknown as E2eeWorkspaceRuntime,
@@ -1021,7 +949,7 @@ describe('automatic pairing requester after access loss', () => {
       host.status.mockRejectedValueOnce(new Error('e2ee_network'));
       expect(await pairing.startAutomaticPairing('w2')).toMatchObject({
         workspaceId: 'w2',
-        phase: 'preparing',
+        phase: 'waiting',
       });
     }
   );
@@ -1040,11 +968,11 @@ describe('automatic pairing requester after access loss', () => {
     // Its retained credential still reads as present; that is no current admission.
     host.refresh.mockResolvedValue({ ...retained, hasCurrentKey: true } as Status);
     const again = await pairing.startAutomaticPairing('w1');
-    expect(again).toMatchObject({ phase: 'preparing' });
+    expect(again).toMatchObject({ phase: 'waiting' });
     expect(again.id).not.toBe(lost!.id);
     expect(await pairing.automaticPairingState('w1')).toMatchObject({
       id: again.id,
-      phase: 'preparing',
+      phase: 'waiting',
     });
   });
 
@@ -1081,7 +1009,7 @@ describe('automatic pairing requester after access loss', () => {
         // Only the person's explicit start acts: a revoked device asks as a new pairing,
         // a removed member's start re-verifies and still finds the loss.
         expect(await pairing.startAutomaticPairing('w1')).toMatchObject({
-          phase: phase === 'revoked' ? 'preparing' : 'removed',
+          phase: phase === 'revoked' ? 'waiting' : 'removed',
         });
         expect(host.refresh.mock.calls.length).toBe(refreshes);
       } finally {
@@ -1102,7 +1030,7 @@ describe('automatic pairing requester after access loss', () => {
         // starts fresh against a device whose access is gone.
         host.status.mockRejectedValue(exactLoss(code));
         const shown = await pairing.startAutomaticPairing('w1');
-        expect(shown).toMatchObject({ phase, comparisonCode: null });
+        expect(shown).toMatchObject({ phase, pairingString: null });
         expect(await pairing.automaticPairingState('w1')).toMatchObject({ id: shown.id, phase });
         expect(host.refresh).not.toHaveBeenCalled();
       } finally {
@@ -1132,90 +1060,6 @@ describe('automatic pairing requester after access loss', () => {
   });
 });
 
-describe('automatic device verification before account admission', () => {
-  const context = {
-    version: 1 as const,
-    id: '11'.repeat(16),
-    accountId: 'account-A',
-    workspaceId: 'w1',
-    genesisHash: '22'.repeat(32),
-    deviceName: 'Synthetic phone',
-    expiresAt: 1_900_000_000_000,
-  };
-  const create = (role: 'requester' | 'approver', start = context) =>
-    Effect.runPromise(makeAutomaticPairingExchange({ role, context: start, crypto }));
-  it('gives the phone and approving desktop the same code and secret only after the committed reveal', async () => {
-    const phone = await create('requester'),
-      desktop = await create('approver');
-    try {
-      await expect(
-        Effect.runPromise(
-          phone.finish({ publicKey: '04' + '00'.repeat(64), nonce: '00'.repeat(32) })
-        )
-      ).rejects.toThrow();
-      const publicKey = await Effect.runPromise(phone.requestKey(desktop.commitment!));
-      const reveal = await Effect.runPromise(desktop.reveal(publicKey));
-      const a = await Effect.runPromise(phone.finish(reveal)),
-        b = await Effect.runPromise(desktop.finish(publicKey));
-      expect(a.comparisonCode).toMatch(/^\d{6}$/);
-      expect(a.comparisonCode).toBe(b.comparisonCode);
-      expect(a.secret).toEqual(b.secret);
-      expect(a.secret).toHaveLength(16);
-      phone.dispose();
-      expect([...a.secret]).toEqual(Array(16).fill(0));
-      await expect(Effect.runPromise(phone.requestKey(desktop.commitment!))).rejects.toThrow();
-    } finally {
-      phone.dispose();
-      desktop.dispose();
-    }
-  });
-  it.each(['accountId', 'workspaceId', 'genesisHash', 'deviceName', 'expiresAt'] as const)(
-    'rejects a service rewriting the request %s',
-    async (field) => {
-      const changed = {
-        ...context,
-        [field]:
-          field === 'expiresAt'
-            ? context.expiresAt - 1
-            : field === 'genesisHash'
-              ? '33'.repeat(32)
-              : 'different',
-      };
-      const phone = await create('requester'),
-        desktop = await create('approver', changed);
-      try {
-        const key = await Effect.runPromise(phone.requestKey(desktop.commitment!));
-        await expect(
-          Effect.runPromise(phone.finish(await Effect.runPromise(desktop.reveal(key))))
-        ).rejects.toThrow();
-      } finally {
-        phone.dispose();
-        desktop.dispose();
-      }
-    }
-  );
-  it('freezes both peer originals and rejects responder substitution after the phone reveals its key', async () => {
-    const phone = await create('requester'),
-      a = await create('approver'),
-      replacement = await create('approver');
-    try {
-      const key = await Effect.runPromise(phone.requestKey(a.commitment!));
-      await expect(Effect.runPromise(phone.requestKey(replacement.commitment!))).rejects.toThrow();
-      const reveal = await Effect.runPromise(a.reveal(key));
-      await expect(
-        Effect.runPromise(phone.finish({ ...reveal, nonce: 'ff'.repeat(32) }))
-      ).rejects.toThrow();
-      await expect(Effect.runPromise(a.reveal('04' + '11'.repeat(64)))).rejects.toThrow();
-      const accepted = await Effect.runPromise(phone.finish(reveal));
-      expect(accepted.secret).toEqual((await Effect.runPromise(a.finish(key))).secret);
-    } finally {
-      phone.dispose();
-      a.dispose();
-      replacement.dispose();
-    }
-  });
-});
-
 describe('approval coverage across workspaces', () => {
   const fill = (byte: number, size = 32) => new Uint8Array(size).fill(byte);
   const setup = (options: {
@@ -1227,6 +1071,8 @@ describe('approval coverage across workspaces', () => {
       workspaceId: string
     ) => Effect.Effect<Effect.Effect<void, never> | void, unknown>;
     firstKeyDeliveryWaitMs?: number;
+    /** How many approver appends fail with an unknown outcome before they succeed. */
+    failAppends?: number;
     /** Wraps each per-workspace invitation and access call. */
     around?: <A>(step: string, work: Effect.Effect<A, unknown>) => Effect.Effect<A, unknown>;
   }) => {
@@ -1269,6 +1115,10 @@ describe('approval coverage across workspaces', () => {
     };
     const genesis = { w1: fill(0x11), w2: fill(0x12) } as const;
     const failingInstalls = new Map<string, number>();
+    let identities = 0,
+      signs = 0,
+      failAppends = options.failAppends ?? 0;
+    const appended: { record: Uint8Array; evidence: Uint8Array }[] = [];
     const installed: string[] = [];
     const requester = makeAccountPairing({
       store: memoryStore(),
@@ -1284,12 +1134,10 @@ describe('approval coverage across workspaces', () => {
             name: workspaceId,
             genesis: genesis[workspaceId],
             identity: () =>
-              Effect.succeed({
-                signingPublicKey: fill(0x30 + index),
-                encryptionPublicKey: fill(0x40 + index, 1216),
-                possessionProof: fill(0x50 + index, 64),
+              Effect.sync(() => ({
+                possessionEvidence: pairingEvidence(0x30 + index, Math.floor(identities++ / 2)),
                 credentialHash: fill(0x60 + index),
-              }),
+              })),
             accept: () =>
               Effect.suspend(() => {
                 const left = failingInstalls.get(workspaceId) ?? 0;
@@ -1321,10 +1169,19 @@ describe('approval coverage across workspaces', () => {
             workspaceId,
             name: workspaceId,
             genesis: genesis[workspaceId as 'w1' | 'w2'],
-            signingPublicKey: fill(0x70),
+            deviceId: fill(0x70),
             sign: () =>
-              Effect.succeed({ requestId: `admit-${workspaceId}`, record: new Uint8Array([9]) }),
-            append: () => Effect.void,
+              Effect.sync(() => ({
+                requestId: `admit-${workspaceId}-${++signs}`,
+                record: syntheticRecord(9 + signs),
+              })),
+            append: (_requestId, record, _credentialHash, evidence) =>
+              Effect.suspend(() => {
+                appended.push({ record, evidence });
+                return failAppends-- > 0
+                  ? Effect.fail(new Error('synthetic unknown append outcome'))
+                  : Effect.void;
+              }),
             invitation: () =>
               around(
                 `invitation:${workspaceId}`,
@@ -1349,6 +1206,8 @@ describe('approval coverage across workspaces', () => {
       installed,
       failingInstalls,
       invitationFails,
+      appended,
+      signs: () => signs,
       publishes: () => publishes,
       published: () =>
         [...approvals.values()].flat() as { invitations: { genesisHash: string }[] }[],
@@ -1360,6 +1219,32 @@ describe('approval coverage across workspaces', () => {
     Object.fromEntries(
       (state?.workspaces ?? []).map((item) => [item.workspaceId, `${item.state}/${item.approval}`])
     );
+
+  it('signs a new admission for a new request of the same keys instead of resubmitting an earlier record with new evidence', async () => {
+    const harness = setup({ approverHas: ['w1'], failAppends: 1 });
+    const approve = async () => {
+      const state = await Effect.runPromise(harness.requester.requestAccountPairing({}));
+      await Effect.runPromise(
+        harness.approver.approveAccountPairing({
+          pairingString: state.pairingString!,
+          requestId: 'request-1',
+          workspaceIds: ['w1'],
+        })
+      );
+      return state;
+    };
+    const first = await approve();
+    await Effect.runPromise(
+      harness.requester.cancelAccountPairing({ expectedLookupId: first.lookupId! })
+    );
+    await approve();
+    expect(harness.signs()).toBe(2);
+    expect(harness.appended.map(({ evidence }) => evidence)).toEqual([
+      pairingEvidence(0x30, 0),
+      pairingEvidence(0x30, 1),
+    ]);
+    expect(harness.appended[0]!.record).not.toEqual(harness.appended[1]!.record);
+  });
 
   it('keeps an approved workspace installing through transient failures, and names one left out', async () => {
     const harness = setup({ approverHas: ['w1'] });
@@ -1566,9 +1451,6 @@ describe('approval coverage across workspaces', () => {
             };
             rows.set(command.id, row);
           }
-          if (command.commitment) row.commitment ??= structuredClone(command.commitment);
-          if (command.requesterKey) row.requesterKey ??= command.requesterKey;
-          if (command.reveal) row.reveal ??= structuredClone(command.reveal);
           if (command.terminal) row.state = command.terminal;
           return structuredClone(row);
         }),
@@ -1642,20 +1524,15 @@ describe('approval coverage across workspaces', () => {
         }),
       } as unknown as E2eeWorkspaceRuntime,
     });
-    /** Runs the handshake until the computer sees the verified request. */
+    /** The phone requests; the computer finds the announcement and enters the shown code. */
     const review = async (workspaceId = 'w1') => {
-      await phone.startAutomaticPairing(workspaceId);
-      for (let round = 0; round < 8; round++) {
-        const found = (await desktop.pendingAutomaticPairing()).find(
-          (item) => item.workspaceId === workspaceId
-        );
-        if (found?.workspaces) {
-          const shown = (await phone.automaticPairingState(workspaceId))!.comparisonCode!;
-          return { review: found, shown };
-        }
-        await phone.automaticPairingState(workspaceId);
-      }
-      throw new Error('the request never reached the computer');
+      const shown = (await phone.startAutomaticPairing(workspaceId)).pairingString!;
+      const announced = (await desktop.pendingAutomaticPairing()).find(
+        (item) => item.workspaceId === workspaceId
+      );
+      if (!announced) throw new Error('the request never reached the computer');
+      expect(announced.workspaces).toBeUndefined();
+      return { review: await desktop.verifyAutomaticPairingCode!(announced.id, shown), shown };
     };
     return { phone, desktop, signed, review };
   };
@@ -1665,7 +1542,7 @@ describe('approval coverage across workspaces', () => {
     try {
       const { review, shown } = await pair.review();
       expect(review.workspaces).toEqual([{ workspaceId: 'w1', name: 'w1' }]);
-      await pair.desktop.approveAutomaticPairing!(review.id, shown, ['w1', 'w2']);
+      await pair.desktop.approveAutomaticPairing!(review.id, ['w1', 'w2']);
       expect(pair.signed).toEqual([['w1']]);
     } finally {
       pair.phone.disposeAutomaticPairing();
@@ -1682,7 +1559,7 @@ describe('approval coverage across workspaces', () => {
         { workspaceId: 'w1', name: 'w1' },
         { workspaceId: 'w2', name: 'w2' },
       ]);
-      await pair.desktop.approveAutomaticPairing!(review.id, shown);
+      await pair.desktop.approveAutomaticPairing!(review.id);
       expect(pair.signed).toEqual([['w1', 'w2']]);
       expect((await pair.phone.automaticPairingState('w1'))?.phase).toBe('joined');
       expect([...harness.installed].sort()).toEqual(['w1', 'w2']);
@@ -1697,10 +1574,10 @@ describe('approval coverage across workspaces', () => {
     const pair = automatic(harness, { loseFirstApprovalReply: true });
     try {
       const { review, shown } = await pair.review();
-      await expect(pair.desktop.approveAutomaticPairing!(review.id, shown, ['w9'])).rejects.toThrow(
+      await expect(pair.desktop.approveAutomaticPairing!(review.id, ['w9'])).rejects.toThrow(
         'synthetic lost approval reply'
       );
-      await pair.desktop.approveAutomaticPairing!(review.id, shown, ['w1', 'w2']);
+      await pair.desktop.approveAutomaticPairing!(review.id, ['w1', 'w2']);
       expect(pair.signed).toEqual([['w1'], ['w1']]);
       expect((await pair.phone.automaticPairingState('w1'))?.phase).toBe('joined');
       expect(harness.installed).toEqual(['w1']);
@@ -1718,15 +1595,9 @@ describe('approval coverage across workspaces', () => {
     const harness = setup({ approverHas: ['w1', 'w2'] });
     const pair = automatic(harness, { onlyRequest: 'w2' });
     try {
-      await pair.phone.startAutomaticPairing('w1');
-      let refused: unknown;
-      for (let round = 0; round < 8 && !refused; round++) {
-        await pair.desktop.pendingAutomaticPairing();
-        await pair.phone.automaticPairingState('w1').catch((cause: unknown) => {
-          refused = cause;
-        });
-      }
-      expect(refused).toMatchObject({ message: 'e2ee_pairing-unavailable' });
+      await expect(pair.phone.startAutomaticPairing('w1')).rejects.toThrow(
+        'e2ee_pairing-unavailable'
+      );
       expect(await Effect.runPromise(harness.requester.accountPairingRequest())).toMatchObject({
         status: 'expired',
       });
@@ -1737,22 +1608,25 @@ describe('approval coverage across workspaces', () => {
     }
   });
 
-  it('still ends the request after three wrong codes, signing no workspace', async () => {
+  it('approves only after the shown code, and a code from no request ends nothing', async () => {
     const harness = setup({ approverHas: ['w1', 'w2'] });
     const pair = automatic(harness);
     try {
-      const { review, shown } = await pair.review();
-      const wrong = String((Number(shown) + 1) % 1_000_000).padStart(6, '0');
-      for (const attemptsLeft of [2, 1])
+      const shown = (await pair.phone.startAutomaticPairing('w1')).pairingString!;
+      const [announced] = await pair.desktop.pendingAutomaticPairing();
+      await expect(pair.desktop.approveAutomaticPairing!(announced!.id)).rejects.toThrow(
+        'e2ee_pairing-tampered'
+      );
+      for (let attempt = 0; attempt < 4; attempt++)
         await expect(
-          pair.desktop.approveAutomaticPairing!(review.id, wrong, ['w1', 'w2'])
-        ).rejects.toMatchObject({ code: 'pairing-code-mismatch', attemptsLeft });
-      await expect(
-        pair.desktop.approveAutomaticPairing!(review.id, wrong, ['w1', 'w2'])
-      ).rejects.toThrow('e2ee_pairing-code-locked');
-      await expect(pair.desktop.approveAutomaticPairing!(review.id, shown)).rejects.toThrow();
+          pair.desktop.verifyAutomaticPairingCode!(announced!.id, unknownPairingCode())
+        ).rejects.toMatchObject({ code: 'pairing-code-mismatch' });
       expect(pair.signed).toEqual([]);
-      expect(harness.installed).toEqual([]);
+      const verified = await pair.desktop.verifyAutomaticPairingCode!(announced!.id, shown);
+      await pair.desktop.approveAutomaticPairing!(verified.id, ['w1']);
+      expect(pair.signed).toEqual([['w1']]);
+      expect((await pair.phone.automaticPairingState('w1'))?.phase).toBe('joined');
+      expect(harness.installed).toEqual(['w1']);
     } finally {
       pair.phone.disposeAutomaticPairing();
       pair.desktop.disposeAutomaticPairing();
@@ -1764,14 +1638,14 @@ describe('approval coverage across workspaces', () => {
     const pair = automatic(harness);
     try {
       const first = await pair.review('w1');
-      await pair.desktop.approveAutomaticPairing!(first.review.id, first.shown, ['w1']);
+      await pair.desktop.approveAutomaticPairing!(first.review.id, ['w1']);
       expect((await pair.phone.automaticPairingState('w1'))?.phase).toBe('joined');
       const settled = await Effect.runPromise(harness.requester.accountPairingRequest());
       expect(settled?.status).not.toBe('waiting');
       expect(coverageOf(settled)).toEqual({ w1: 'joined/approved', w2: 'pending/omitted' });
 
       const second = await pair.review('w2');
-      await pair.desktop.approveAutomaticPairing!(second.review.id, second.shown, ['w2']);
+      await pair.desktop.approveAutomaticPairing!(second.review.id, ['w2']);
       expect((await pair.phone.automaticPairingState('w2'))?.phase).toBe('joined');
       expect([...harness.installed].sort()).toEqual(['w1', 'w2']);
     } finally {
@@ -1800,7 +1674,7 @@ describe('approval coverage across workspaces', () => {
     });
     try {
       const { review, shown } = await pair.review('w1');
-      await pair.desktop.approveAutomaticPairing!(review.id, shown, ['w1', 'w2']);
+      await pair.desktop.approveAutomaticPairing!(review.id, ['w1', 'w2']);
       expect((await pair.phone.automaticPairingState('w1'))?.phase).toBe('joined');
       expect(harness.installed).toEqual(['w1']);
 

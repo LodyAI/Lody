@@ -28,6 +28,8 @@ export type ExecutionAuthorization =
         | 'e2ee_signature_missing'
         | 'e2ee_signature_invalid'
         | 'e2ee_machine_not_shared'
+        /** The ledger declared a capability this version cannot verify; update Lody. */
+        | 'e2ee_upgrade_required'
         | 'unavailable'
         | 'closed';
     };
@@ -71,7 +73,7 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
     onWindowNotice?: (active: boolean, window?: E2eeAccessWindow) => void;
     runtime: Pick<
       Effect.Success<ReturnType<typeof makeCliE2eeRuntime>>,
-      'status' | 'ingest' | 'executionLedger' | 'executionGeneration'
+      'status' | 'ingest' | 'executionLedger' | 'executionGeneration' | 'upgradeRequired'
     >;
   }) {
     const scope = yield* Effect.scope;
@@ -228,6 +230,12 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
           if (relaxed) start = lastRead;
         }
         if (closed) return denied('closed');
+        // A durable upgrade stop refuses everything, including cached grants and the
+        // last verified view (a device revoked after the declaration still looks active).
+        if ((yield* options.runtime.upgradeRequired()) !== null) {
+          grants.clear();
+          return denied('e2ee_upgrade_required');
+        }
         if (!start || (!relaxed && !fresh(start, yield* stamp))) return denied('unavailable');
         const grantedFrom = start;
         const grantedInWindow = windowGeneration;

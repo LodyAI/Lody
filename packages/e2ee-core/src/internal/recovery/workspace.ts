@@ -13,9 +13,15 @@ import {
 } from '../ledger';
 import { prepareDeviceAdmission, prepareLedgerCommand } from '../ledger/admission';
 import { decodeRecord } from '../ledger/records';
+import {
+  appendDueCheckpoint,
+  isWriterPrefixDue,
+  isWriterPrefixRecord,
+} from '../submission/checkpoint';
 import { historicalContentIdentity } from '../ledger/replay';
 import { signLedgerRecord } from '../ledger/signing';
 import type { DeviceSigner } from '../foundation/signing';
+import type { DeviceKeySigner } from '../crypto/device-signer';
 import { openEpochEnvelope, authenticateEpochEnvelopeSignature } from '../keys/envelope';
 import {
   authenticateEpochStagedGroup,
@@ -68,14 +74,17 @@ export interface WorkspaceRecoveryInput {
   readonly local: RecoveryVaultLocalStore;
   readonly genesis: Bytes.GenesisHash;
   readonly membershipId: Bytes.MembershipId;
-  readonly personalSigner: DeviceSigner;
+  /** The restoring personal device's post-quantum ledger signer. */
+  readonly personalSigner: DeviceKeySigner;
   readonly ledger: () => Effect.Effect<LedgerView, unknown>;
   /** Submit the exact original record. R's own admission carries the hash of R's
    * derived access credential so the service can register it with that append;
    * every other record (for example a revocation) passes null. */
   readonly submitOriginal: (
     record: Uint8Array,
-    registration: RecoveryCredentialRegistration | null
+    registration: RecoveryCredentialRegistration | null,
+    /** Exact possession evidence of an admission original; null for other records. */
+    evidence: Uint8Array | null
   ) => Effect.Effect<RecoverySubmitResult, unknown>;
   readonly fetchCurrentEnvelope: (
     recipient: Bytes.SigningPublicKey,
@@ -108,6 +117,8 @@ const ProgressSchema = Schema.Struct({
   reference: Schema.NullOr(RefSchema),
   recoveryDevice: Schema.optionalKey(Schema.String),
   record: Schema.NullOr(Schema.Uint8Array),
+  /** Possession evidence of R's admission, journaled with its original. */
+  evidence: Schema.optionalKey(Schema.NullOr(Schema.Uint8Array)),
   recordPosition: Schema.optionalKey(Schema.NullOr(Schema.Number)),
   stage: Schema.Literals([
     'candidate',
@@ -123,9 +134,12 @@ const ProgressSchema = Schema.Struct({
   skipped: Schema.Boolean,
 });
 type Progress = typeof ProgressSchema.Type;
+const ledgerDeviceId = (signer: DeviceKeySigner) =>
+  Result.getOrThrow(Bytes.deviceId(signer.deviceId));
 const RestoreSchema = Schema.Struct({
   personal: Schema.String,
   record: Schema.Uint8Array,
+  evidence: Schema.Uint8Array,
   position: Schema.Number,
 });
 const isPending = (error: unknown) =>
@@ -181,6 +195,29 @@ export const makeWorkspaceRecovery = Effect.fnUntraced(function* (input: Workspa
     observed = view;
     return view;
   });
+  const checkpointed = (
+    seen: LedgerView,
+    signer: DeviceKeySigner,
+    send: (record: Uint8Array) => Effect.Effect<RecoverySubmitResult, unknown>
+  ): Effect.Effect<LedgerView, unknown> =>
+    isWriterPrefixDue(seen)
+      ? appendDueCheckpoint(
+          current,
+          signer,
+          (record) =>
+            send(record).pipe(
+              Effect.flatMap((result) =>
+                result.outcome === 'Pending' ||
+                !(bytesEqual(result.record, record) || isWriterPrefixRecord(result.record))
+                  ? Effect.fail(vaultError('pending'))
+                  : Effect.void
+              )
+            ),
+          () => vaultError('pending')
+        )
+      : Effect.succeed(seen);
+  const personalCheckpoint = (seen: LedgerView) =>
+    checkpointed(seen, personalSigner, (record) => submit(record, null, null));
   const load = Effect.fnUntraced(function* () {
     const raw = yield* local.read(key);
     return {
@@ -204,6 +241,7 @@ export const makeWorkspaceRecovery = Effect.fnUntraced(function* (input: Workspa
     return (
       !!device &&
       device.kind === 'recovery' &&
+      bytesEqual(device.deviceId.toBytes(), identity.deviceId) &&
       device.membershipId.equals(membership) &&
       device.encryptionPublicKey.equals(identity.encryptionPublicKey) &&
       state.members.has(hex(membership.toBytes()))
@@ -599,16 +637,23 @@ export const makeWorkspaceRecovery = Effect.fnUntraced(function* (input: Workspa
                 progress = state.value!;
               }
               if (progress.record && progress.stage === 'registration' && active(view, identity)) {
-                const resumed = yield* submit(new Uint8Array(progress.record), registration);
+                const resumed = yield* submit(
+                  new Uint8Array(progress.record),
+                  registration,
+                  progress.evidence ? new Uint8Array(progress.evidence) : null
+                );
                 if (!bytesEqual(resumed.record, progress.record))
                   return yield* vaultError('authentication');
-                if (resumed.outcome !== 'Committed')
-                  return { outcome: resumed.outcome, status: yield* checkedStatus() };
                 view = yield* current();
+                const adoptedResume = resumed.outcome === 'Conflict' && active(view, identity);
+                if (resumed.outcome !== 'Committed' && !adoptedResume)
+                  return { outcome: resumed.outcome, status: yield* checkedStatus() };
                 if (!active(view, identity)) return yield* vaultError('authentication');
-                if (progress.recordPosition == null) {
+                if (!adoptedResume && progress.recordPosition == null) {
                   if (view.historyStart === 0) return yield* vaultError('authentication');
                 } else if (
+                  !adoptedResume &&
+                  progress.recordPosition != null &&
                   view.historyStart < progress.recordPosition &&
                   !(yield* Effect.fromResult(
                     hasVerifiedCheckpoint(view, {
@@ -626,30 +671,36 @@ export const makeWorkspaceRecovery = Effect.fnUntraced(function* (input: Workspa
                   .inspectState()
                   .devices.get(hex(identity.publicKey.toBytes()));
                 if (previousDevice) return yield* vaultError('unauthorized');
-                const signAdmission = Effect.fnUntraced(function* (view: LedgerView) {
-                  const command = yield* prepareDeviceAdmission({
+                const signAdmission = Effect.fnUntraced(function* (seen: LedgerView) {
+                  const view = yield* personalCheckpoint(seen);
+                  const { command, evidence } = yield* prepareDeviceAdmission({
                     genesis,
                     membershipId: membership,
-                    encryptionPublicKey: identity.encryptionPublicKey,
                     kind: 'recovery',
-                    signer: identity,
+                    signer: identity.ledgerSigner,
                   });
                   const proposal = yield* Effect.fromResult(
-                    prepareLedgerCommand(view, personalSigner.publicKey, command)
+                    prepareLedgerCommand(view, ledgerDeviceId(personalSigner), command)
                   );
                   const record = yield* signLedgerRecord(proposal, personalSigner);
                   state = yield* save(state.raw, {
                     ...progress,
                     record,
+                    evidence,
                     recordPosition: view.length + 1,
                     stage: 'registration',
                   });
                   progress = state.value!;
                 });
                 if (!progress.record) yield* signAdmission(view);
-                const result = yield* submit(new Uint8Array(progress.record!), registration);
+                const result = yield* submit(
+                  new Uint8Array(progress.record!),
+                  registration,
+                  progress.evidence ? new Uint8Array(progress.evidence) : null
+                );
                 if (!bytesEqual(result.record, progress.record!))
                   return yield* vaultError('authentication');
+                let adopted = false;
                 if (result.outcome !== 'Committed') {
                   if (result.outcome === 'Conflict') {
                     const after = yield* current();
@@ -659,6 +710,7 @@ export const makeWorkspaceRecovery = Effect.fnUntraced(function* (input: Workspa
                         length: progress.recordPosition!,
                       })
                     );
+                    adopted = active(after, identity);
                     // Only verified facts make the original impossible. After retention,
                     // complete device history still proves this R was never admitted.
                     if (
@@ -673,17 +725,18 @@ export const makeWorkspaceRecovery = Effect.fnUntraced(function* (input: Workspa
                       yield* signAdmission(after);
                     }
                   }
-                  return { outcome: result.outcome, status: yield* checkedStatus() };
+                  if (!adopted) return { outcome: result.outcome, status: yield* checkedStatus() };
                 }
                 view = yield* current();
                 if (
                   !active(view, identity) ||
-                  !(yield* Effect.fromResult(
-                    hasVerifiedCheckpoint(view, {
-                      head: hashRecordBytes(progress.record!),
-                      length: progress.recordPosition!,
-                    })
-                  ))
+                  (!adopted &&
+                    !(yield* Effect.fromResult(
+                      hasVerifiedCheckpoint(view, {
+                        head: hashRecordBytes(progress.record!),
+                        length: progress.recordPosition!,
+                      })
+                    )))
                 )
                   return yield* vaultError('authentication');
               }
@@ -711,12 +764,18 @@ export const makeWorkspaceRecovery = Effect.fnUntraced(function* (input: Workspa
     );
   });
   const restore = Effect.fnUntraced(function* (request: {
-    readonly personal: DeviceSigner & { readonly encryptionPublicKey: Bytes.EncryptionPublicKey };
+    readonly personal: DeviceSigner & {
+      readonly encryptionPublicKey: Bytes.EncryptionPublicKey;
+      /** The new personal device's post-quantum signer; its transport key is `publicKey`. */
+      readonly ledgerSigner: DeviceKeySigner;
+    };
     readonly submitOriginalAsRecovery: (
       record: Uint8Array,
       identity: RecoveryIdentity,
       /** R's derived service credential, for the admission append. Owned by the callee. */
-      credential: Uint8Array
+      credential: Uint8Array,
+      /** Exact possession evidence of the new personal device's admission; null for R's checkpoint. */
+      evidence: Uint8Array | null
     ) => Effect.Effect<RecoverySubmitResult, unknown>;
   }) {
     yield* current();
@@ -800,19 +859,31 @@ export const makeWorkspaceRecovery = Effect.fnUntraced(function* (input: Workspa
           before = yield* local.read(restoreKey);
         let raw = before;
         let intent: typeof RestoreSchema.Type;
-        const signAdmission = Effect.fnUntraced(function* (view: LedgerView) {
-          const command = yield* prepareDeviceAdmission({
+        const signAdmission = Effect.fnUntraced(function* (seen: LedgerView) {
+          const view = yield* checkpointed(seen, identity.ledgerSigner, (record) =>
+            request.submitOriginalAsRecovery(
+              record,
+              identity,
+              new Uint8Array(credentials.get(identity)!),
+              null
+            )
+          );
+          const { command, evidence } = yield* prepareDeviceAdmission({
             genesis,
             membershipId: membership,
-            encryptionPublicKey: personal.encryptionPublicKey,
             kind: 'personal',
-            signer: personal,
+            signer: personal.ledgerSigner,
           });
           const proposal = yield* Effect.fromResult(
-            prepareLedgerCommand(view, identity.publicKey, command)
+            prepareLedgerCommand(view, ledgerDeviceId(identity.ledgerSigner), command)
           );
-          const record = yield* signLedgerRecord(proposal, identity);
-          return { personal: hex(personal.publicKey.toBytes()), record, position: view.length + 1 };
+          const record = yield* signLedgerRecord(proposal, identity.ledgerSigner);
+          return {
+            personal: hex(personal.publicKey.toBytes()),
+            record,
+            evidence,
+            position: view.length + 1,
+          };
         });
         if (before) {
           intent = yield* attempt(() =>
@@ -844,7 +915,8 @@ export const makeWorkspaceRecovery = Effect.fnUntraced(function* (input: Workspa
         const result = yield* request.submitOriginalAsRecovery(
           new Uint8Array(intent.record),
           identity,
-          new Uint8Array(credentials.get(identity)!)
+          new Uint8Array(credentials.get(identity)!),
+          new Uint8Array(intent.evidence)
         );
         if (!bytesEqual(result.record, intent.record)) return yield* vaultError('authentication');
         if (result.outcome !== 'Committed') {
@@ -932,7 +1004,7 @@ export const makeWorkspaceRecovery = Effect.fnUntraced(function* (input: Workspa
       const body = (yield* Effect.fromResult(decodeRecord(record))).body;
       if (body.type !== 'ordinary' || body.operation.type !== 'admitDevice')
         return yield* vaultError('authentication');
-      target = hex(body.operation.signingPublicKey.toBytes());
+      target = hex(body.operation.keyBundle.transportPublicKey);
     }
     return yield* revokeRecoveryDevices((id) => id === target, 'revoke-own');
   });
@@ -948,14 +1020,15 @@ export const makeWorkspaceRecovery = Effect.fnUntraced(function* (input: Workspa
           .map(([id]) => id),
         journaled = (yield* local.list(prefix)).map((row) => row.key.slice(prefix.length));
       const signRevocation = Effect.fnUntraced(function* (target: string) {
-        const latest = yield* current(),
-          targetKey = yield* Effect.fromResult(Bytes.signingPublicKey(fromHex(target))),
-          proposal = yield* Effect.fromResult(
-            prepareLedgerCommand(latest, personalSigner.publicKey, {
-              _tag: 'RevokeDevice',
-              target: targetKey,
-            })
-          );
+        const latest = yield* personalCheckpoint(yield* current()),
+          targetDevice = latest.inspectState().devices.get(target);
+        if (!targetDevice) return yield* vaultError('unauthorized');
+        const proposal = yield* Effect.fromResult(
+          prepareLedgerCommand(latest, ledgerDeviceId(personalSigner), {
+            _tag: 'RevokeDevice',
+            target: targetDevice.deviceId,
+          })
+        );
         return {
           target,
           record: yield* signLedgerRecord(proposal, personalSigner),
@@ -981,7 +1054,7 @@ export const makeWorkspaceRecovery = Effect.fnUntraced(function* (input: Workspa
           raw = next;
         }
         for (let attempts = 0; ; attempts++) {
-          const outcome = yield* submit(new Uint8Array(intent.record), null);
+          const outcome = yield* submit(new Uint8Array(intent.record), null, null);
           if (!bytesEqual(outcome.record, intent.record))
             return yield* vaultError('authentication');
           if (outcome.outcome === 'Pending') return { outcome: outcome.outcome };
@@ -1069,18 +1142,19 @@ export const makeWorkspaceRecovery = Effect.fnUntraced(function* (input: Workspa
           const view = yield* current();
           if (!active(view, oldIdentity)) {
             if (intent.revoke) {
-              const reconciled = yield* submit(new Uint8Array(intent.revoke), null);
+              const reconciled = yield* submit(new Uint8Array(intent.revoke), null, null);
               if (!bytesEqual(reconciled.record, intent.revoke))
                 return yield* vaultError('authentication');
               return reconciled.outcome;
             }
             return 'Committed' as const;
           }
-          const signRevocation = Effect.fnUntraced(function* (view: LedgerView) {
+          const signRevocation = Effect.fnUntraced(function* (seen: LedgerView) {
+            const view = yield* personalCheckpoint(seen);
             const proposal = yield* Effect.fromResult(
-              prepareLedgerCommand(view, personalSigner.publicKey, {
+              prepareLedgerCommand(view, ledgerDeviceId(personalSigner), {
                 _tag: 'RevokeDevice',
-                target: oldIdentity.publicKey,
+                target: ledgerDeviceId(oldIdentity.ledgerSigner),
               })
             );
             intent = {
@@ -1091,7 +1165,7 @@ export const makeWorkspaceRecovery = Effect.fnUntraced(function* (input: Workspa
             yield* persistIntent();
           });
           if (!intent.revoke) yield* signRevocation(view);
-          const outcome = yield* submit(new Uint8Array(intent.revoke!), null);
+          const outcome = yield* submit(new Uint8Array(intent.revoke!), null, null);
           if (!bytesEqual(outcome.record, intent.revoke!))
             return yield* vaultError('authentication');
           if (outcome.outcome !== 'Committed') {

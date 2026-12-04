@@ -58,14 +58,17 @@ import {
   extendLedger,
   hashRecordBytes,
   inspectContentFrame,
-  prepareDeviceAdmission,
   prepareEpochEnvelope,
-  prepareLedgerCommand,
   signExecutionIntent,
-  signGenesisRecord,
-  signLedgerRecord,
   verifyLedger,
 } from '@lody/e2ee-core/protocol';
+import {
+  prepareDeviceAdmission,
+  prepareLedgerCommand,
+  signGenesisRecord,
+  signLedgerRecord,
+  machineAdmissionFromMaterial,
+} from './e2ee-ledger-v2';
 import * as rpcLedgerCatchUp from '../src/lib/e2ee/rpc-ledger-catch-up';
 import { makeNodeE2eeCustody } from '@lody/e2ee-core/adapters/node-custody';
 import { makeCliE2eeCustody } from '../src/lib/e2ee/custody';
@@ -82,7 +85,16 @@ import {
 import type { CloudE2eePort } from '@lody/platform';
 import type { E2eeMailboxRequests } from '@lody/cloud-api';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
-import { execute, hex, iroh, noKeyring, page, setup, wrapper } from './e2ee-runtime-helpers';
+import {
+  execute,
+  hex,
+  iroh,
+  noKeyring,
+  page,
+  setup,
+  soleCredentialFile,
+  wrapper,
+} from './e2ee-runtime-helpers';
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
@@ -1519,7 +1531,7 @@ describe('machine E2EE local runtime', () => {
           createHash('sha256').update(accountId).digest('hex'),
           'workspace'
         );
-        let records = [fixture.genesisRecord];
+        let records = fixture.records.slice(0, 2);
         let frame: Uint8Array | undefined;
         let report = false;
         const prepare = (session: string) =>
@@ -1554,26 +1566,17 @@ describe('machine E2EE local runtime', () => {
               );
               const record = yield* signLedgerRecord(
                 Result.getOrThrow(
-                  prepareLedgerCommand(view, owner.publicKey, {
-                    _tag: 'AdmitDevice',
-                    kind: 'machine',
-                    machineId: 'machine',
-                    replaces: (() => {
-                      const previous = [...view.inspectState().devices].find(
-                        ([, device]) => device.kind === 'machine' && device.machineId === 'machine'
-                      )?.[0];
-                      return previous
-                        ? Result.getOrThrow(Bytes.signingPublicKey(Buffer.from(previous, 'hex')))
-                        : null;
-                    })(),
-                    signingPublicKey: recipient,
-                    encryptionPublicKey: Result.getOrThrow(
-                      Bytes.encryptionPublicKey(Buffer.from(material.encryptionPublicKey, 'hex'))
-                    ),
-                    possessionSignature: Result.getOrThrow(
-                      Bytes.signature(Buffer.from(material.possessionSignature, 'hex'))
-                    ),
-                  })
+                  prepareLedgerCommand(
+                    view,
+                    owner.publicKey,
+                    machineAdmissionFromMaterial(
+                      material,
+                      'machine',
+                      [...view.inspectState().devices.values()].find(
+                        (device) => device.kind === 'machine' && device.machineId === 'machine'
+                      )?.deviceId ?? null
+                    )
+                  )
                 ),
                 owner
               );
@@ -1753,11 +1756,7 @@ describe('machine E2EE local runtime', () => {
             })
           );
         const original = await prepare('01');
-        const credentialPath = join(
-          root,
-          'custody',
-          `device-credential-${context.genesisHash}-${original.signingPublicKey}.sealed`
-        );
+        const credentialPath = await soleCredentialFile(join(root, 'custody'), context.genesisHash);
         const protectedCredential = await readFile(credentialPath);
         await fs.unlink(join(root, 'custody', `${context.genesisHash}.machine.device`));
         const failure = new Error('synthetic transient failure before device publication');
@@ -1910,7 +1909,7 @@ describe('machine E2EE local runtime', () => {
         frontendSigningPublicKey: fixture.sender,
       };
       let fail = false;
-      let original: { signingPublicKey: string; credentialHash: string } | undefined;
+      let original: { deviceId: string; credentialHash: string } | undefined;
       const custody = makeCliE2eeCustody({
         directory: join(root, 'custody'),
         keyring: noKeyring,
@@ -1923,7 +1922,7 @@ describe('machine E2EE local runtime', () => {
                 if (fail) {
                   fail = false;
                   original = {
-                    signingPublicKey: hex(key.toBytes()),
+                    deviceId: hex(key),
                     credentialHash: credential.credentialHash,
                   };
                   return Effect.fail(new Error('synthetic custody result lost'));
@@ -1954,7 +1953,7 @@ describe('machine E2EE local runtime', () => {
       const credentialPath = join(
         root,
         'custody',
-        `device-credential-${context.genesisHash}-${original.signingPublicKey}.sealed`
+        `device-credential-${context.genesisHash}-${original.deviceId}.sealed`
       );
       const protectedCredential = await readFile(credentialPath);
       await fs.rename(devicePath, devicePath + '.retained');
@@ -1963,7 +1962,7 @@ describe('machine E2EE local runtime', () => {
       expect(await readFile(credentialPath)).toEqual(protectedCredential);
       await fs.rename(devicePath + '.retained', devicePath);
       const recovered = await prepare('03'.repeat(16));
-      expect(recovered).toMatchObject(original);
+      expect(recovered.credentialHash).toBe(original.credentialHash);
       expect(recovered.signingPublicKey).not.toBe(previous.signingPublicKey);
       await expect(prepare('02'.repeat(16))).rejects.toThrow();
       expect(await prepare('03'.repeat(16))).toEqual(recovered);
@@ -2216,14 +2215,14 @@ describe('machine E2EE local runtime', () => {
         try { await Effect.runPromise(Effect.scoped(Effect.gen(function*(){
           const journal=yield* openMachinePairingJournal(root);
           const custody=makeCliE2eeCustody({directory:root+'/custody',keyring:async()=>{throw new Error('synthetic absent keyring');}}).pipe(Effect.map(owner=>({...owner,prepareDeviceCredential:(genesis,key)=>owner.prepareDeviceCredential(genesis,key).pipe(Effect.tap(credential=>Effect.sync(()=>{
-            process.send({signingPublicKey:Buffer.from(key.toBytes()).toString('hex'),credentialHash:credential.credentialHash});
+            process.send({deviceId:Buffer.from(key).toString('hex'),credentialHash:credential.credentialHash});
             Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0);
             throw new Error('crash fixture unexpectedly resumed');
           })))})));
           yield* journal.prepare(context,custody);
         }))); }catch(error){process.send({failure:String(error.stack??error)});process.exitCode=1;}
       `;
-      const phase = Promise.withResolvers<{ signingPublicKey: string; credentialHash: string }>();
+      const phase = Promise.withResolvers<{ deviceId: string; credentialHash: string }>();
       const deadline = AbortSignal.timeout(15_000);
       const abort = () =>
         phase.reject(new Error('generating child did not retain custody originals'));
@@ -2257,13 +2256,10 @@ describe('machine E2EE local runtime', () => {
             )
           );
           process.on('message', (message: unknown) => {
-            const value = message as { signingPublicKey?: string; credentialHash?: string };
-            if (
-              typeof value.signingPublicKey === 'string' &&
-              typeof value.credentialHash === 'string'
-            )
+            const value = message as { deviceId?: string; credentialHash?: string };
+            if (typeof value.deviceId === 'string' && typeof value.credentialHash === 'string')
               phase.resolve({
-                signingPublicKey: value.signingPublicKey,
+                deviceId: value.deviceId,
                 credentialHash: value.credentialHash,
               });
             else phase.reject(new Error('generation fixture failed: ' + JSON.stringify(message)));
@@ -2284,11 +2280,7 @@ describe('machine E2EE local runtime', () => {
             join(
               root,
               'custody',
-              'device-credential-' +
-                context.genesisHash +
-                '-' +
-                original.signingPublicKey +
-                '.sealed'
+              'device-credential-' + context.genesisHash + '-' + original.deviceId + '.sealed'
             )
           );
           return { original, device, credential };
@@ -2309,7 +2301,7 @@ describe('machine E2EE local runtime', () => {
           );
         })
       );
-      expect(recovered).toMatchObject(retained.original);
+      expect(recovered.credentialHash).toBe(retained.original.credentialHash);
       expect(
         await readFile(join(root, 'custody', context.genesisHash + '.machine.device'))
       ).toEqual(retained.device);
@@ -2321,7 +2313,7 @@ describe('machine E2EE local runtime', () => {
             'device-credential-' +
               context.genesisHash +
               '-' +
-              retained.original.signingPublicKey +
+              retained.original.deviceId +
               '.sealed'
           )
         )
@@ -2365,22 +2357,27 @@ describe('machine E2EE local runtime', () => {
             verifyLedger({
               anchor: fixture.genesis,
               records: fixture.records,
-              checkpoint: { length: 2, head: hashRecordBytes(fixture.record) },
+              checkpoint: { length: 3, head: hashRecordBytes(fixture.record) },
             })
           );
           const admission = yield* prepareDeviceAdmission({
             genesis: fixture.genesis,
             membershipId,
-            signer: second,
-            encryptionPublicKey: second.enc,
+            signer: second.ledgerSigner,
             kind: 'personal',
           });
           const admitted = yield* signLedgerRecord(
-            Result.getOrThrow(prepareLedgerCommand(view, owner.publicKey, admission)),
-            owner
+            Result.getOrThrow(
+              prepareLedgerCommand(
+                view,
+                Result.getOrThrow(Bytes.deviceId(owner.deviceId)),
+                admission.command
+              )
+            ),
+            owner.ledgerSigner
           );
           view = Result.getOrThrow(
-            extendLedger(view, [admitted], { length: 3, head: hashRecordBytes(admitted) })
+            extendLedger(view, [admitted], { length: 4, head: hashRecordBytes(admitted) })
           );
           const desktop = (name: string, signer: typeof owner) => {
             const db = new DatabaseSync(join(directory, name + '.sqlite'));
@@ -2396,6 +2393,7 @@ describe('machine E2EE local runtime', () => {
                 genesis: fixture.genesis,
                 genesisRecord: fixture.genesisRecord,
                 signer,
+                ledgerSigner: signer.ledgerSigner,
                 current: () => Effect.succeed(view),
               }),
             };
@@ -2624,11 +2622,7 @@ describe('machine E2EE local runtime', () => {
           pairingSessionId: '01'.repeat(16),
         });
         if ('superseded' in first) throw new Error('unexpected superseded');
-        const credentialPath = join(
-          root,
-          'custody',
-          `device-credential-${input.genesisHash}-${first.signingPublicKey}.sealed`
-        );
+        const credentialPath = await soleCredentialFile(join(root, 'custody'), input.genesisHash);
         if (damage === 'credential-missing') await rm(credentialPath);
         if (damage === 'credential-corrupt') await fs.writeFile(credentialPath, 'damaged');
         if (damage === 'device-corrupt')

@@ -8,16 +8,20 @@ stateful workflows in this directory; see [workflows](../../../docs/workflows.md
 ```text
 caller-pinned genesis + expected (head, length) + raw records
   bounded canonical parsing
-  predecessor check + [P07](../../../README.md)-a strict signature verification
-  Org/member/kind-bound join or possession proof
+  predecessor check + checkpoint position (129·k) and state-digest check
+  composite ML-DSA-65 + ECDSA-P384 signature by the signer's control key
+  (possession evidence is verified off the ledger before admission)
   permission from preceding state
   private state transition
   expected endpoint check
   opaque verified view
 ```
 
-`decodeRecord` returns **unverified** inspection data. `hashRecordBytes` and the
-three signing-byte helpers compute bytes, never authority. `verifyLedger` audits
+`decodeRecord` returns **unverified** inspection data. `hashRecordBytes` and
+`hashRecordBody` compute bytes, never authority. Records are `[body,
+controlSignature]` (formats-v1 §4); the record hash covers the body only, and records
+name devices by deviceId. Possession evidence (`verifyMemberEvidence`,
+`verifyDeviceEvidence`) is checked by the admitting device and the host, never by replay. `verifyLedger` audits
 from the caller's independently pinned genesis. `extendLedger` accepts only an
 actual view returned by this module, clones its private state, and publishes a new
 view only after the entire suffix and checkpoint pass. Failure reports the record
@@ -48,10 +52,10 @@ extends exactly like the exported one; the next record must name its head. It
 keeps every device's historical author but reports original epoch publication
 records as unavailable. Never restore another party's bytes;
 that is what endorsed snapshots are for. Retained bytes are current-format only
-(envelope version 6); any other version fails with `unknown-version`, and the
-caller rebuilds them by one full replay.
+(retained state v7, formats-v1 §8); any other version fails with `unknown-version`,
+and the caller rebuilds them by one full replay.
 
-Preserved candidate v1 arrays/domains: genesis, admit Member, set role, admit own
+Ledger v2 operations (formats-v1 §4.4): genesis, admit Member, set role, admit own
 device, revoke own device, transfer Owner, publish epoch. Owner/Admin personal
 devices may invite and rotate; only Owner personal devices change roles or transfer
 Owner. Recovery devices only admit their own personal devices. Revocation affects
@@ -60,9 +64,11 @@ a personal/recovery path. Retired signing/encryption keys, member IDs, closed jo
 requests and epoch commitments remain replay facts. Legacy tag 2 removal is rejected:
 independent removal uses capability-gated tag 10, while [P12](../../../README.md) retains the tag8 transition.
 Tag 9 declares capabilities: Owner/Admin personal devices list strictly ascending
-nonzero u32 codes, monotonically. Capability 1 enables tag10 `[10, membershipId]`: Owner may remove any non-Owner; Admin may remove only Member/Guest. Removal drops all current devices, retains retired identities and authors, preserves the epoch and sets advisory rotationRequired. Unknown genuine declarations end verification with `upgrade-required`. Declared capabilities are monotonic and preserved by snapshot/retained state v5. The v1 arrays and domains current at the
-first production creation become permanent; see the
-[frozen vector](../../../test/ledger-v1-vector.json) and
+nonzero u32 codes, monotonically. Capability 1 enables tag10 `[10, membershipId]`: Owner may remove any non-Owner; Admin may remove only Member/Guest. Removal drops all current devices, retains retired identities and authors, preserves the epoch and sets advisory rotationRequired. Unknown genuine declarations end verification with `upgrade-required`. Declared capabilities are monotonic and preserved by snapshot/retained state v7. Tag 12
+revokes another own device and publishes the next epoch in one record, valid exactly when
+tag 5 then tag 7 would be; tag 13 checkpoints occupy positions 129·k only. The arrays and
+domains above become permanent at the first production creation; see the
+[independent vector](../../../test/ledger-v2-vector.json) and
 [format compatibility](../../../../../specs/e2ee-foundations.md#format-compatibility).
 The [post-quantum signature proposal](../../../../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)
 would change the arrays, domains and signatures above before then.

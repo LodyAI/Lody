@@ -121,6 +121,7 @@ const portableKinds: Partial<Record<string, E2eeControlFailureKind>> = {
   'protection-unavailable': 'local-identity',
   'restart-required': 'local-identity',
   unsupported: 'upgrade',
+  'upgrade-required': 'upgrade',
   'wasm-unavailable': 'wasm-unavailable',
   unauthorized: 'auth',
   'scope-mismatch': 'auth',
@@ -158,6 +159,8 @@ export function classifyE2eeControlFailure(error: unknown): E2eeControlFailure {
       code: portableKind === 'local-identity' ? `e2ee_${portable}` : portable!,
     };
   const message = error instanceof Error ? error.message : '';
+  if (/\be2ee_upgrade-required\b/.test(message))
+    return { kind: 'upgrade', code: 'upgrade-required' };
   if (/\be2ee_wasm_unavailable\b/.test(message))
     return { kind: 'wasm-unavailable', code: 'e2ee_wasm_unavailable' };
   // Main erased only this device's identity; the member pairs a new device key.

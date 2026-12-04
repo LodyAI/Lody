@@ -81,7 +81,56 @@ export const sqliteLedgerPinStore = (options: SqliteFileOptions) =>
           throw fail('corrupt');
         return new Uint8Array(row.blob);
       };
+      const upgradeHalt = () => {
+        decode();
+        db.exec(
+          'CREATE TABLE IF NOT EXISTS upgrade_halt(id INTEGER PRIMARY KEY CHECK(id=1),position INTEGER NOT NULL,head BLOB NOT NULL CHECK(length(head)=32))'
+        );
+        const row = db.prepare('SELECT position,head FROM upgrade_halt WHERE id=1').get() as
+          | { position: unknown; head: unknown }
+          | undefined;
+        if (!row) return null;
+        const head = Bytes.recordHash(row.head);
+        if (
+          typeof row.position !== 'number' ||
+          !Number.isSafeInteger(row.position) ||
+          row.position < 0 ||
+          Result.isFailure(head)
+        )
+          throw fail('corrupt');
+        return { position: row.position, head: head.success };
+      };
       return LedgerPinStore.of({
+        upgradeRequired: {
+          read: () => sql(upgradeHalt),
+          record: (halt) =>
+            sql(() =>
+              db
+                .transaction(() => {
+                  if (!Number.isSafeInteger(halt.position) || halt.position < 0)
+                    throw fail('corrupt');
+                  const before = upgradeHalt();
+                  if (before !== null && before.position <= halt.position) return;
+                  db.prepare(
+                    'INSERT INTO upgrade_halt(id,position,head) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET position=excluded.position,head=excluded.head'
+                  ).run(halt.position, halt.head.toBytes());
+                  const saved = upgradeHalt();
+                  if (saved?.position !== halt.position || !saved.head.equals(halt.head))
+                    throw fail('corrupt');
+                })
+                .immediate()
+            ),
+          clear: () =>
+            sql(() =>
+              db
+                .transaction(() => {
+                  upgradeHalt();
+                  db.prepare('DELETE FROM upgrade_halt WHERE id=1').run();
+                  if (upgradeHalt() !== null) throw fail('corrupt');
+                })
+                .immediate()
+            ),
+        },
         writeGrace: {
           read: () => sql(observation),
           compareAndSet: (expected, next) =>

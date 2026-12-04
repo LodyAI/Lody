@@ -168,18 +168,22 @@ const binding = (replacement = false): ClientCustodyBinding => ({
       )
     )
   ),
+  deviceId: Result.getOrThrow(Bytes.deviceId(new Uint8Array(32).fill(replacement ? 0xd2 : 0xd1))),
   installationId: (replacement ? '22' : '11').repeat(32),
 });
 const original = (replacement = false): ClientInstallation => ({
   binding: binding(replacement),
   revision: replacement ? 5 : 4,
   phase: replacement ? 'protected' : 'retired',
-  wrapped: ['transport-private-key', 'encryption-private-key', 'device-credential'].map(
-    (purpose, index) => ({
-      purpose: purpose as ClientInstallation['wrapped'][number]['purpose'],
-      blob: new Uint8Array([1, ...new Uint8Array(60).fill((replacement ? 20 : 10) + index)]),
-    })
-  ),
+  wrapped: [
+    'signature-seed',
+    'transport-private-key',
+    'encryption-private-key',
+    'device-credential',
+  ].map((purpose, index) => ({
+    purpose: purpose as ClientInstallation['wrapped'][number]['purpose'],
+    blob: new Uint8Array([1, ...new Uint8Array(60).fill((replacement ? 20 : 10) + index)]),
+  })),
 });
 
 describe('client installation replacement contract', () => {
@@ -262,6 +266,7 @@ describe('client installation replacement contract', () => {
   it.each([
     'live',
     'same-device',
+    'same-device-id',
     'same-installation',
     'wrong-scope',
     'old-revision',
@@ -276,17 +281,30 @@ describe('client installation replacement contract', () => {
       const changed =
         kind === 'same-device'
           ? { ...next, binding: { ...next.binding, device: old.binding.device } }
-          : kind === 'same-installation'
-            ? { ...next, binding: { ...next.binding, installationId: old.binding.installationId } }
-            : kind === 'wrong-scope'
-              ? { ...next, binding: { ...next.binding, workspaceId: 'other' } }
-              : kind === 'old-revision'
-                ? { ...next, revision: 0 }
-                : kind === 'empty'
-                  ? { ...next, wrapped: [] }
-                  : kind === 'duplicate-purpose'
-                    ? { ...next, wrapped: [next.wrapped[0]!, next.wrapped[0]!, next.wrapped[2]!] }
-                    : next;
+          : kind === 'same-device-id'
+            ? { ...next, binding: { ...next.binding, deviceId: old.binding.deviceId } }
+            : kind === 'same-installation'
+              ? {
+                  ...next,
+                  binding: { ...next.binding, installationId: old.binding.installationId },
+                }
+              : kind === 'wrong-scope'
+                ? { ...next, binding: { ...next.binding, workspaceId: 'other' } }
+                : kind === 'old-revision'
+                  ? { ...next, revision: 0 }
+                  : kind === 'empty'
+                    ? { ...next, wrapped: [] }
+                    : kind === 'duplicate-purpose'
+                      ? {
+                          ...next,
+                          wrapped: [
+                            next.wrapped[0]!,
+                            next.wrapped[0]!,
+                            next.wrapped[2]!,
+                            next.wrapped[3]!,
+                          ],
+                        }
+                      : next;
       expect(
         Result.isFailure(
           ClientInstallationStore.prepareReplacement(

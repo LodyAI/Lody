@@ -22,13 +22,8 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import type { CloudE2eePort, LoroStreamsTokenProviderLegacy } from '@lody/platform';
-import {
-  Bytes,
-  extendLedger,
-  hashRecordBytes,
-  prepareLedgerCommand,
-  signLedgerRecord,
-} from '@lody/e2ee-core/protocol';
+import { Bytes, extendLedger, hashRecordBytes } from '@lody/e2ee-core/protocol';
+import { prepareLedgerCommand, signLedgerRecord } from '../../../tests/e2ee-ledger-v2';
 import {
   cliE2eeIdentityDirectory,
   openCliE2eeWorkspaceLegacy,

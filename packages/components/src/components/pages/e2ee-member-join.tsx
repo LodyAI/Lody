@@ -24,6 +24,7 @@ import { useStableSession } from '@/hooks/useStableSession';
 import { E2eeMemberWaitingArt } from '../e2ee/e2ee-illustrations';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import { desktopMemberJoinLink, sameMemberOffer } from '@/lib/e2ee-member-offer';
+import { memberOfferWithGenesis } from '@lody/e2ee-client/member';
 import {
   attemptDesktopInviteHandoff,
   canAttemptDesktopInviteHandoff,
@@ -449,7 +450,9 @@ function JoinSession({
     setBusy(true);
     setError(null);
     try {
-      const result = await runtime.prepareMemberJoin(offer);
+      const result = await runtime.prepareMemberJoin(
+        memberOfferWithGenesis(offer, available?.genesisRecordHex)
+      );
       if (current()) setRequest({ requestId: result.requestId, state: result.state });
     } catch (cause) {
       if (current()) setError(memberJoinFailureKey(cause));

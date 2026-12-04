@@ -230,6 +230,7 @@ export function makeDesktopAgentPairing(ports: DesktopAgentPairingPorts) {
       const current = yield* inspectRemoteMachineEffect(workspaceId, pairingSessionId, id)
       if (current.summary !== summary || !REMOTE_STAGED.includes(current.status))
         return yield* Effect.fail(new Error('e2ee_conflict'))
+      yield* appendWriterPrefix(workspaceId, id)
       const pending = yield* opened(workspaceId, id, (owner) =>
         Effect.map(
           owner.host.approveRemoteMachine(workspaceId, pairingSessionId, summary),
@@ -351,8 +352,28 @@ export function makeDesktopAgentPairing(ports: DesktopAgentPairingPorts) {
         owner.host.stageLocalPairing(workspaceId, material)
       )
     })
+  /** Appends the position-1 declaration or a due checkpoint before a directly signed admission. */
+  const appendWriterPrefix = (workspaceId: string, id: number) =>
+    Effect.gen(function* () {
+      for (let step = 0; step < 2; step++) {
+        const prefix = yield* opened(workspaceId, id, (owner) =>
+          Effect.map(owner.host.prepareWriterPrefix(workspaceId), (request) => ({
+            accountId: owner.accountId,
+            request
+          }))
+        )
+        if (!prefix.request) return
+        const cloud = yield* cloudOf(prefix.accountId)
+        const appended = yield* Effect.exit(cloud.client.appendRecord(prefix.request))
+        if (Exit.isFailure(appended)) ports.remember(Cause.squash(appended.cause))
+        else if (appended.value?.status === 'committed')
+          ports.retainInlineHistory?.(workspaceId, appended.value.historyPage)
+        yield* promised(() => ports.refresh(workspaceId, { keyMode: 'none' }))
+      }
+    })
   const admitLocalAgentEffect = (workspaceId: string, pairingSessionId: string, id: number) =>
     Effect.gen(function* () {
+      yield* appendWriterPrefix(workspaceId, id)
       const pending = yield* opened(workspaceId, id, (owner) =>
         Effect.map(owner.host.approveLocalPairing(workspaceId, pairingSessionId), (request) => ({
           accountId: owner.accountId,
@@ -369,7 +390,7 @@ export function makeDesktopAgentPairing(ports: DesktopAgentPairingPorts) {
           decoded.success.body.operation.type === 'admitDevice'
         ) {
           admittedRecipients = [
-            Buffer.from(decoded.success.body.operation.signingPublicKey.toBytes()).toString('hex')
+            Buffer.from(decoded.success.body.operation.keyBundle.transportPublicKey).toString('hex')
           ]
         }
         const cloud = yield* cloudOf(pending.accountId)

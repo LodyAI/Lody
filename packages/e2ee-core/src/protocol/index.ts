@@ -52,6 +52,7 @@ export {
   type DeviceKeyBundle,
   type DeviceKeySet,
 } from '../internal/crypto/device-keys';
+export { makeDeviceKeySigner, type DeviceKeySigner } from '../internal/crypto/device-signer';
 export {
   signVerified,
   nativeDeviceSigner,
@@ -161,16 +162,20 @@ export {
 } from '../internal/ledger/signing';
 export * from '../internal/ledger/snapshot';
 export {
-  prepareJoinRequest,
+  prepareMemberJoin,
   prepareDeviceAdmission,
   prepareLedgerCommand,
+  checkLedgerCommand,
   signGenesisRecord,
   type LedgerCommand,
 } from '../internal/ledger/admission';
+export { signWriterPrefix, isWriterPrefixDue } from '../internal/submission/checkpoint';
 export {
   LedgerFeedError,
   validLedgerOffset,
   frameLedgerRecord,
+  frameLedgerAppend,
+  parseLedgerAppend,
   prepareLedgerPage,
   prepareLedgerPageEffect,
   type LedgerReadPage,
@@ -227,6 +232,7 @@ export {
   PAIRING_REQUEST_MAX_LIFETIME_MS,
   PAIRING_CLOCK_SKEW_MS,
   PAIRING_MAX_WORKSPACES,
+  PAIRING_MAX_EVIDENCE_BYTES,
   PairingError,
   encodePairingSecret,
   formatPairingString,

@@ -16,6 +16,8 @@ export class PersonalHostError extends Data.TaggedError('PersonalHostError')<{
     | 'key-pending'
     | 'revoked'
     | 'unsupported'
+    /** formats-v1 §4.5 authorization halt: a genuine record needs a newer Lody. */
+    | 'upgrade-required'
     | 'wasm-unavailable'
     | 'storage'
     | 'network'

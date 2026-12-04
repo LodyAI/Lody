@@ -1,17 +1,33 @@
 export { LedgerError, type LedgerErrorCode } from './errors';
 export {
   decodeRecord,
-  recordSigningBytes,
   hashRecordBytes,
-  joinRequestSigningBytes,
-  possessionSigningBytes,
+  hashRecordBody,
+  isCheckpointPosition,
+  isEpochPublication,
+  isSelfServiceRecord,
+  type EpochPublication,
+  CHECKPOINT_INTERVAL,
+  RECORD_SIGNATURE_CONTEXT,
   type DecodedRecord,
   type RecordBody,
   type Operation,
-  type JoinRequest,
+  type MemberAdmission,
   type Role,
   type DeviceKind,
 } from './records';
+export {
+  possessionDigestOf,
+  verifyMemberEvidence,
+  verifyDeviceEvidence,
+  evidenceKeyBundle,
+  decodeMemberEvidence,
+  checkAdmissionEvidence,
+  JOIN_EVIDENCE_DOMAIN,
+  DEVICE_EVIDENCE_DOMAIN,
+  type MemberEvidenceFields,
+  type DeviceEvidenceFields,
+} from './evidence';
 export {
   verifyLedger,
   verifyLedgerEffect,
@@ -34,4 +50,14 @@ export type {
   HistoricalContentAuthor,
   EpochHistoryPacket,
 } from './policy';
-export { requireLedgerContinuation, hasVerifiedRecordHash, hasVerifiedCheckpoint } from './replay';
+export {
+  requireLedgerContinuation,
+  hasVerifiedRecordHash,
+  hasVerifiedCheckpoint,
+  deviceTransportKey,
+  historicalDeviceIdentity,
+  latestVerifiedCheckpoint,
+  verifyDeviceControlSignature,
+  verifiedRecordLength,
+  checkpointDigestOfView,
+} from './replay';

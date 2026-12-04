@@ -91,14 +91,27 @@ export const RemoteMachineStatusSchema = z
   })
   .strict();
 export type RemoteMachineStatus = z.infer<typeof RemoteMachineStatusSchema>;
-/** Both screens hash all public material, including protection and immutable credential binding. */
+/** formats-v1 §5.1: `possessionDigest = SHA-256(domain || evidence)`. */
+const POSSESS_EVIDENCE_DOMAIN = new TextEncoder().encode('lody-e2ee/possess-evidence/v1\0');
+/** Both screens hash all public material, including protection, the possession-evidence
+ * digest and the immutable credential binding. */
 export async function remoteMachineSummary(
   offer: RemoteMachineOffer,
   material: z.infer<typeof LocalE2eePrepareResponseSchema>
 ) {
+  const evidence = Uint8Array.from(material.possessionEvidenceHex.match(/../g) ?? [], (h) =>
+    parseInt(h, 16)
+  );
+  const digestInput = new Uint8Array(POSSESS_EVIDENCE_DOMAIN.length + evidence.length);
+  digestInput.set(POSSESS_EVIDENCE_DOMAIN);
+  digestInput.set(evidence, POSSESS_EVIDENCE_DOMAIN.length);
+  const possessionDigest = Array.from(
+    new Uint8Array(await crypto.subtle.digest('SHA-256', digestInput)),
+    (x) => x.toString(16).padStart(2, '0')
+  ).join('');
   const bytes = new TextEncoder().encode(
     JSON.stringify([
-      'lody-e2ee-machine-summary-v1',
+      'lody-e2ee-machine-summary-v2',
       offer.accountId,
       offer.workspaceId,
       offer.genesisHash,
@@ -106,9 +119,10 @@ export async function remoteMachineSummary(
       offer.frontendSigningPublicKey,
       offer.pairingSessionId,
       material.machineId,
+      material.deviceId,
       material.signingPublicKey,
       material.encryptionPublicKey,
-      material.possessionSignature,
+      possessionDigest,
       material.credentialHash,
       material.bindingSignature,
       material.protection,

@@ -121,6 +121,8 @@ export interface E2eeRuntimeStatus {
   readonly readerOwner?: string;
   /** Current self membership, derived only from the host's verified ledger. */
   readonly signingPublicKey?: string;
+  /** This device's deviceId (lowercase hex), the signer its ledger records name. */
+  readonly deviceId?: string;
   readonly membershipId?: string | null;
   readonly memberRole?: 'owner' | 'admin' | 'member' | 'guest' | null;
   readonly deviceKind: 'personal' | 'machine' | 'recovery' | null;
@@ -169,13 +171,15 @@ export interface E2eeManagementState {
  * one already-open personal session needs to approve another device; no general
  * signing, ledger write or custody capability crosses this port. */
 export interface E2eeAccountApprovalSession {
-  /** This session's admitted personal-device signing key, lowercase hex. */
+  /** This session's admitted personal-device transport key, lowercase hex. */
   readonly device: string;
+  /** This session's deviceId, lowercase hex: the signer its admission records name. */
+  readonly deviceId: string;
+  /** Signs the tag 4 admission for one request row after verifying its `possess/v3`
+   * evidence; returns the record and the exact evidence it must be submitted with. */
   sign(row: {
-    signingPublicKey: Uint8Array;
-    encryptionPublicKey: Uint8Array;
-    possessionProof: Uint8Array;
-  }): Promise<{ requestId: string; record: Uint8Array }>;
+    possessionEvidence: Uint8Array;
+  }): Promise<{ requestId: string; record: Uint8Array; evidence: Uint8Array }>;
   settle(record: Uint8Array, refresh?: boolean): Promise<'committed' | 'lost' | 'unknown'>;
   /** Optional local transport optimizations; all originals pass the existing verifier. */
   checkpoint?(): Promise<{ headHash: string; length: number; position?: string }>;

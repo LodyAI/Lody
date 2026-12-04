@@ -9,7 +9,11 @@ import {
   WorkspaceScope,
 } from '@lody/e2ee-core/services';
 import * as Bytes from '../../src/internal/foundation/bytes';
-import vector from '../ledger-v1-vector.json';
+import ledgerV2 from '../ledger-v2-vector.json';
+const vector = {
+  anchor: ledgerV2.genesis.recordHash,
+  records: ledgerV2.records.map((hex, index) => ({ hex, hash: ledgerV2.recordHashes[index]! })),
+};
 import {
   verifyLedger,
   exportVerifiedState,
@@ -56,6 +60,7 @@ const key = {
       bytes('d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a')
     )
   ),
+  deviceId: ok(Bytes.deviceId(new Uint8Array(32).fill(0x5d))),
   installationId: '11'.repeat(32),
   pairingSessionId: '22'.repeat(16),
   purpose: 'request' as const,
@@ -166,7 +171,7 @@ export async function invoke(action: string, n = 0) {
               : { rejected: true };
           }
           case 'prepare':
-            return yield* submissions.prepare(genesis, record(n || 1));
+            return yield* submissions.prepare(genesis, record(n || 1), null);
           case 'finish':
             return yield* submissions.finish(genesis, record(1), 'Committed', null, checkpoint(1));
           case 'rollbackSubmission':
@@ -236,7 +241,7 @@ export async function invoke(action: string, n = 0) {
           case 'capacity':
             return yield* feed.load(0);
           case 'prepareAndHold': {
-            yield* submissions.prepare(genesis, record(1));
+            yield* submissions.prepare(genesis, record(1), null);
             (globalThis as unknown as { commitReached: boolean }).commitReached = true;
             return yield* Effect.never;
           }

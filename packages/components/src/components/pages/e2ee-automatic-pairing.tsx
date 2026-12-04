@@ -26,21 +26,16 @@ import { Dialog } from '@/ui/dialog';
 import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
 import { WINDOW_CAPTION_CLEAR_TOP, WindowDragStrip } from '@/ui/window-drag-region';
 import { Drawer } from '@lody/ui/drawer';
-import { E2eeAccountPairingRequest } from './e2ee-account-pairing';
 import {
-  autoPairQrPayload,
-  parseAutoPairQr,
-  PrivatePairingSurface,
-  usePairingPrivacy,
-} from './e2ee-instant-qr';
+  CopyCodeButton,
+  E2eeAccountPairingRequest,
+  localCodeError,
+  qrPayload,
+} from './e2ee-account-pairing';
+import { PrivatePairingSurface, usePairingPrivacy } from './e2ee-instant-qr';
 import { LedgerQrCode, useQrCamera } from './e2ee-ledger-verification';
 import { useIsHandheldScanner } from '@/hooks/use-mobile';
-import {
-  E2eeDeviceRequestsContext,
-  registerE2eePairLinkHandler,
-  retryE2eePairLink,
-  useE2eeDeviceRequests,
-} from './e2ee-device-requests';
+import { E2eeDeviceRequestsContext, useE2eeDeviceRequests } from './e2ee-device-requests';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import { E2eeLostAccessEntry, type E2eeLostAccessProps } from './e2ee-lost-access';
 import { E2eeDevicePairArt } from '../e2ee/e2ee-illustrations';
@@ -92,14 +87,20 @@ export function automaticPairingErrorKey(cause: unknown): string {
   if (code === 'closed' || isRequestUnavailable(cause)) return 'e2ee.auto.connectionRetry';
   return 'e2ee.accountPair.error.failed';
 }
-const ComparisonCode = ({ code, hint }: { code: string; hint: string }) => {
+/** The new device's own 128-bit pairing code; another device types or scans it to approve. */
+const PairingCodeDisplay = ({ code }: { code: string }) => {
   const { t } = useTranslation();
   return (
     <div {...stylex.props(themeStyles.hint)}>
-      <p {...stylex.props(pairingStyles.code)} aria-live="polite">
-        {`${code.slice(0, 3)} ${code.slice(3)}`}
+      <p
+        data-testid="e2ee-auto-pair-code"
+        data-text-selectable=""
+        {...stylex.props(pairingStyles.code)}
+      >
+        {code}
       </p>
-      <p {...stylex.props(themeStyles.hint2)}>{t(hint)}</p>
+      <CopyCodeButton value={code} />
+      <p {...stylex.props(themeStyles.hint2)}>{t('e2ee.auto.showCode')}</p>
     </div>
   );
 };
@@ -170,7 +171,7 @@ export function E2eeAutomaticPairingPage({
   const completed = useRef(false);
   const joinedRef = useRef(onJoined);
   joinedRef.current = onJoined;
-  // Every new device shows its six-digit code; a computer also shows it as a QR code a
+  // Every new device shows its pairing code; a computer also shows it as a QR code a
   // signed-in phone can scan instead of typing.
   const mobile = useIsHandheldScanner();
   // This device's exact access loss here ends any earlier approval: it is never shown as
@@ -504,18 +505,14 @@ export function E2eeAutomaticPairingPage({
                 <p {...stylex.props(themeStyles.layout)}>{state.workspaceName}</p>
               </>
             )}
-            {state?.comparisonCode ? (
+            {state?.pairingString ? (
               <>
-                <p role="status" {...stylex.props(themeStyles.row2)}>
-                  <CircleCheck size={15} aria-hidden="true" />
-                  {t('e2ee.auto.prompted')}
-                </p>
-                <ComparisonCode code={state.comparisonCode} hint="e2ee.auto.showCode" />
+                <PairingCodeDisplay code={state.pairingString} />
                 {!mobile && (
                   <div data-testid="e2ee-auto-pair-qr" {...stylex.props(themeStyles.column2)}>
                     <div {...stylex.props(themeStyles.panel2)}>
                       <LedgerQrCode
-                        payload={autoPairQrPayload(state.id, state.comparisonCode)}
+                        payload={qrPayload(state.pairingString)}
                         size={168}
                         label={t('e2ee.auto.desktopQr.label')}
                       />
@@ -682,18 +679,17 @@ export function E2eeAutomaticPairingInbox({
   const [selected, setSelected] = useState<string | null>(null);
   const [inbox, setInbox] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<
-    { kind: 'retry' | 'refused'; key: string } | { kind: 'mismatch'; attemptsLeft: number } | null
-  >(null);
+  const [error, setError] = useState<{
+    kind: 'retry' | 'refused' | 'code';
+    key: string;
+  } | null>(null);
   const [code, setCode] = useState('');
   // The typed code belongs to one request. A poll that briefly omits it closes the dialog,
-  // but reopening the same request keeps the digits and the attempts-left notice.
+  // but reopening the same request keeps the entered code.
   const codeOwner = useRef<string | null>(null);
-  /** A request this device ended after too many wrong codes; shown until dismissed. */
-  const [ended, setEnded] = useState<E2eeAutomaticPairingReview | null>(null);
   const deferred = useRef(new Set<string>());
   /** Monotonic set of request IDs that have reached a terminal outcome in this session
-   * (approved, declined or code-locked); never cleared by transient poll gaps. */
+   * (approved or declined); never cleared by transient poll gaps. */
   const settled = useRef(new Set<string>());
   const actionOwner = useRef({ runtime });
   if (actionOwner.current.runtime !== runtime) actionOwner.current = { runtime };
@@ -707,18 +703,11 @@ export function E2eeAutomaticPairingInbox({
   selectedRef.current = selected;
   const inboxRef = useRef(inbox);
   inboxRef.current = inbox;
-  const busyRef = useRef(busy);
-  busyRef.current = busy;
-  const codeRef = useRef(code);
-  codeRef.current = code;
   const dialog = useRef<HTMLDivElement>(null);
   // Every device types the new device's code; a phone may scan that screen instead.
   const mobile = useIsHandheldScanner();
   const [scanning, setScanning] = useState(false);
   const [scanNotice, setScanNotice] = useState<string | null>(null);
-  /** The code an external auto-pair link carried for one request. While the field still
-   * holds it, the window shows the code to compare instead of an input to fill. */
-  const [linked, setLinked] = useState<{ id: string; code: string } | null>(null);
   /** Workspaces the person unticked for the open request; every other one is approved. */
   const [excluded, setExcluded] = useState<ReadonlySet<string>>(new Set());
   const requestsRef = useRef(requests);
@@ -728,13 +717,10 @@ export function E2eeAutomaticPairingInbox({
       running = false,
       queued = false;
     setRequests([]);
-    busyRef.current = null;
     setBusy(null);
     setError(null);
-    codeRef.current = '';
     setCode('');
     codeOwner.current = null;
-    setEnded(null);
     selectedRef.current = null;
     setSelected(null);
     deferred.current.clear();
@@ -755,15 +741,12 @@ export function E2eeAutomaticPairingInbox({
           if (!alive) return;
           const rows = rawRows.filter((row) => !settled.current.has(row.id));
           setRequests(rows);
+          requestsRef.current = rows;
           const ids = new Set(rows.map((row) => row.id));
           if (selectedRef.current && !ids.has(selectedRef.current)) {
             selectedRef.current = null;
             setSelected(null);
           }
-          // A link scanned with the system camera may name a request fetched only now; claim it
-          // before the default first-waiting popup chooses a different row.
-          requestsRef.current = rows;
-          retryE2eePairLink();
           // A visible window presents even without keyboard focus (another app or a
           // second screen); a hidden one leaves the request to the system notification.
           // It opens over Settings or the encryption console, but never over another
@@ -818,16 +801,13 @@ export function E2eeAutomaticPairingInbox({
   }, [runtime]);
   const current = requests.find((row) => row.id === selected);
   const currentSecondsLeft = useSecondsLeft(current?.expiresAt);
-  const candidates =
-    current?.workspaces ??
-    (current ? [{ workspaceId: current.workspaceId, name: current.workspaceName }] : []);
+  // Workspaces are known only once the host verified the request under the entered code.
+  const candidates = current?.workspaces ?? [];
+  const verified = candidates.length > 0;
   // The request's own workspace is always approved; the others follow the ticks.
   const chosenIds = candidates
     .map((item) => item.workspaceId)
     .filter((id) => id === current?.workspaceId || !excluded.has(id));
-  // A wrong code clears the field, which returns the window to ordinary entry.
-  const linkedCode =
-    linked && current && linked.id === current.id && code === linked.code ? linked.code : null;
   useEffect(() => {
     if (!selected || selected === codeOwner.current) return;
     codeOwner.current = selected;
@@ -837,26 +817,62 @@ export function E2eeAutomaticPairingInbox({
   useEffect(() => {
     setScanning(false);
     setScanNotice(null);
-    setLinked((value) => (value && value.id !== selected ? null : value));
     setExcluded(new Set());
   }, [selected]);
   const later = () => {
     if (selected) deferred.current.add(selected);
     setSelected(null);
-    setEnded(null);
     setError(null);
-    setLinked(null);
   };
-  const act = async (approve: boolean, entered = code) => {
+  const refusalError = (cause: unknown) => {
+    const refusal =
+      accountPairingErrorCode(cause) ??
+      accountPairingErrorCode({ code: requestFailureCode(cause) });
+    if (refusal === 'pairing-code-mismatch')
+      return { kind: 'code' as const, key: 'e2ee.auto.codeMismatch' };
+    const key = automaticPairingErrorKey(cause);
+    const terminal =
+      refusal === 'pairing-expired' ||
+      refusal === 'pairing-used' ||
+      refusal === 'pairing-tampered' ||
+      refusal === 'pairing-elsewhere' ||
+      refusal === 'pairing-update-required';
+    return {
+      kind: terminal ? ('refused' as const) : ('retry' as const),
+      key: key === 'e2ee.auto.connectionRetry' ? 'e2ee.accountPair.error.unavailable' : key,
+    };
+  };
+  /** Checks the typed or scanned code locally, then asks the host to verify the request
+   * under it. Only a request the host verified shows its workspaces and can be approved. */
+  const verify = async (entered = code) => {
+    const target = current;
+    if (!target || busy || !runtime?.verifyAutomaticPairingCode || error?.kind === 'refused')
+      return;
+    const local = localCodeError(entered);
+    if (local) return setError({ kind: 'code', key: local });
+    const owner = actionOwner.current;
+    setBusy(target.id);
+    setError(null);
+    try {
+      const review = await runtime.verifyAutomaticPairingCode(target.id, entered.trim());
+      if (owner !== actionOwner.current) return;
+      setRequests((rows) => rows.map((row) => (row.id === review.id ? review : row)));
+    } catch (cause) {
+      if (owner === actionOwner.current) setError(refusalError(cause));
+    } finally {
+      if (owner === actionOwner.current) setBusy(null);
+    }
+  };
+  const act = async (approve: boolean) => {
     const target = current;
     if (!target || busy || !runtime || error?.kind === 'refused') return;
-    if (approve && (target.phase !== 'waiting' || !/^\d{6}$/.test(entered))) return;
+    if (approve && (target.phase !== 'waiting' || !target.workspaces?.length)) return;
     const owner = actionOwner.current;
     setBusy(target.id);
     setError(null);
     try {
       // Exactly what the window shows, so a list that changed meanwhile signs nothing unseen.
-      if (approve) await runtime.approveAutomaticPairing!(target.id, entered, chosenIds);
+      if (approve) await runtime.approveAutomaticPairing!(target.id, chosenIds);
       else await runtime.declineAutomaticPairing!(target.id);
       if (owner !== actionOwner.current) return;
       deferred.current.add(target.id);
@@ -866,87 +882,22 @@ export function E2eeAutomaticPairingInbox({
         setRequests((rows) => rows.filter((row) => row.id !== target.id));
       }
     } catch (cause) {
-      if (owner !== actionOwner.current) return;
-      const refusal =
-        accountPairingErrorCode(cause) ??
-        accountPairingErrorCode({ code: requestFailureCode(cause) });
-      if (refusal === 'pairing-code-locked') {
-        settled.current.add(target.id);
-        deferred.current.add(target.id);
-        setRequests((rows) => rows.filter((row) => row.id !== target.id));
-        setSelected(null);
-        setEnded(target);
-      } else if (refusal === 'pairing-code-mismatch') {
-        const left = (cause as { attemptsLeft?: unknown }).attemptsLeft;
-        setCode('');
-        setError({ kind: 'mismatch', attemptsLeft: typeof left === 'number' ? left : 1 });
-      } else {
-        const key = automaticPairingErrorKey(cause);
-        const terminal =
-          refusal === 'pairing-expired' ||
-          refusal === 'pairing-used' ||
-          refusal === 'pairing-tampered' ||
-          refusal === 'pairing-elsewhere' ||
-          refusal === 'pairing-update-required';
-        setError({
-          kind: terminal ? 'refused' : 'retry',
-          key: key === 'e2ee.auto.connectionRetry' ? 'e2ee.accountPair.error.unavailable' : key,
-        });
-      }
+      if (owner === actionOwner.current) setError(refusalError(cause));
     } finally {
       if (owner === actionOwner.current) setBusy(null);
     }
   };
   const { video: scanVideo, state: scanState } = useQrCamera(
-    scanning && Boolean(current),
+    scanning && Boolean(current) && !verified,
     (scanned) => {
       setScanning(false);
-      const parsed = parseAutoPairQr(scanned);
-      // Another request's code is not a wrong entry: nothing is sent, no attempt is used.
-      if (!parsed)
-        return setScanNotice(
-          /^lody:\/\/pair\//i.test(scanned.trim())
-            ? 'e2ee.auto.scan.wrongRole'
-            : 'e2ee.auto.scan.unreadable'
-        );
-      if (!current || parsed.id !== current.id) return setScanNotice('e2ee.auto.scan.otherRequest');
+      // Anything but a pairing code is not a wrong entry: nothing is sent.
+      if (localCodeError(scanned)) return setScanNotice('e2ee.auto.scan.unreadable');
       setScanNotice(null);
-      setCode(parsed.code);
-      void act(true, parsed.code);
+      setCode(scanned.trim());
+      void verify(scanned);
     }
   );
-  // External links (for example from a system camera or Android BROWSABLE intent) are
-  // untrusted: an approval link only opens the matching request when no other pairing
-  // surface is active, and approving it still takes an explicit click.
-  useEffect(() => {
-    if (!runtime) return undefined;
-    return registerE2eePairLinkHandler(
-      (url) => {
-        const approval = parseAutoPairQr(url);
-        if (!approval) return false;
-        if (busyRef.current) return true;
-        if (!runtime.approveAutomaticPairing) return false;
-        const row = requestsRef.current.find(
-          (item) => item.id === approval.id && item.phase === 'waiting'
-        );
-        if (!row) return selectedRef.current !== null || hasVisiblePairingSurface();
-        const sameEmpty = selectedRef.current === row.id && codeRef.current === '';
-        const idle = selectedRef.current === null && !hasVisiblePairingSurface();
-        if (!sameEmpty && !idle) return true;
-        inboxRef.current = false;
-        setInbox(false);
-        selectedRef.current = row.id;
-        setSelected(row.id);
-        codeOwner.current = row.id;
-        codeRef.current = approval.code;
-        setCode(approval.code);
-        setLinked({ id: row.id, code: approval.code });
-        setError(null);
-        return true;
-      },
-      { fallback: true }
-    );
-  }, [runtime]);
   const requestCount = requests.length;
   const requestsUi = useMemo(
     () => ({
@@ -993,7 +944,7 @@ export function E2eeAutomaticPairingInbox({
         </Drawer.Content>
       </Drawer.Root>
       <Dialog.Root
-        open={Boolean(current || ended)}
+        open={Boolean(current)}
         onOpenChange={(open) => {
           if (!open) later();
         }}
@@ -1009,17 +960,6 @@ export function E2eeAutomaticPairingInbox({
         >
           <PrivatePairingSurface>
             <div {...stylex.props(themeStyles.dialogBody)}>
-              {ended && !current && (
-                <>
-                  <Dialog.Title>{t('e2ee.auto.codeLocked.title')}</Dialog.Title>
-                  <Dialog.Description>
-                    {t('e2ee.auto.codeLocked.help', { workspace: ended.workspaceName })}
-                  </Dialog.Description>
-                  <Button xstyle={themeStyles.spaced5} onClick={() => setEnded(null)}>
-                    {t('e2ee.auto.codeLocked.ok')}
-                  </Button>
-                </>
-              )}
               {current && (
                 <>
                   <div {...stylex.props(themeStyles.row4)}>
@@ -1107,17 +1047,15 @@ export function E2eeAutomaticPairingInbox({
                       </span>
                     </div>
                   </div>
-                  {linkedCode ? (
-                    <div role="status" data-testid="e2ee-approval-linked">
-                      <p {...stylex.props(themeStyles.linkedTitle)}>
-                        <CircleCheck size={15} aria-hidden="true" />
-                        {t('e2ee.auto.linked.title')}
-                      </p>
-                      <p {...stylex.props(pairingStyles.code)}>
-                        {`${linkedCode.slice(0, 3)} ${linkedCode.slice(3)}`}
-                      </p>
-                      <p {...stylex.props(themeStyles.hint2)}>{t('e2ee.auto.linked.help')}</p>
-                    </div>
+                  {verified ? (
+                    <p
+                      role="status"
+                      data-testid="e2ee-approval-verified"
+                      {...stylex.props(themeStyles.linkedTitle)}
+                    >
+                      <CircleCheck size={15} aria-hidden="true" />
+                      {t('e2ee.auto.codeVerified')}
+                    </p>
                   ) : scanning ? (
                     <div {...stylex.props(themeStyles.layout5)} data-testid="e2ee-approval-scan">
                       <video
@@ -1130,7 +1068,7 @@ export function E2eeAutomaticPairingInbox({
                         <p role="alert" {...stylex.props(themeStyles.hint14)}>
                           {t(
                             scanState === 'denied'
-                              ? 'e2ee.verify.cameraDenied'
+                              ? 'e2ee.pairing.cameraDenied'
                               : 'e2ee.verify.cameraUnavailable'
                           )}
                         </p>
@@ -1148,7 +1086,7 @@ export function E2eeAutomaticPairingInbox({
                       {...stylex.props(themeStyles.codeForm)}
                       onSubmit={(event) => {
                         event.preventDefault();
-                        void act(true);
+                        void verify();
                       }}
                     >
                       <label htmlFor="e2ee-approval-code" {...stylex.props(themeStyles.copy6)}>
@@ -1159,29 +1097,27 @@ export function E2eeAutomaticPairingInbox({
                         data-testid="e2ee-approval-code"
                         size="large"
                         value={code}
-                        inputMode="numeric"
-                        autoComplete="one-time-code"
-                        placeholder="000000"
-                        aria-invalid={error?.kind === 'mismatch' || undefined}
+                        autoComplete="off"
+                        autoCapitalize="characters"
+                        spellCheck={false}
+                        placeholder={t('e2ee.accountPair.code.placeholder')}
+                        aria-invalid={error?.kind === 'code' || undefined}
                         aria-describedby={error ? 'e2ee-approval-code-error' : undefined}
                         disabled={
                           Boolean(busy) || current.phase !== 'waiting' || error?.kind === 'refused'
                         }
                         onChange={(event) => {
-                          // Full-width IME digits (１２３) become ASCII before filtering.
-                          setCode(
-                            event.target.value.normalize('NFKC').replace(/\D/g, '').slice(0, 6)
-                          );
-                          if (error?.kind === 'retry' || error?.kind === 'mismatch') setError(null);
+                          setCode(event.target.value.slice(0, 200));
+                          if (error?.kind === 'retry' || error?.kind === 'code') setError(null);
                         }}
                       />
-                      {error?.kind === 'mismatch' && (
+                      {error?.kind === 'code' && (
                         <p
                           id="e2ee-approval-code-error"
                           role="alert"
                           {...stylex.props(themeStyles.copy7)}
                         >
-                          {t('e2ee.auto.codeMismatch', { count: error.attemptsLeft })}
+                          {t(error.key)}
                         </p>
                       )}
                       {mobile && cameraSupported() && (
@@ -1226,26 +1162,42 @@ export function E2eeAutomaticPairingInbox({
                   >
                     {t('e2ee.auto.notMine')}
                   </Button>
-                  <Button
-                    // Grow only beside "not mine": in the stacked phone layout a
-                    // zero flex-basis would override the button height and crush it.
-                    xstyle={themeStyles.row5}
-                    data-testid="e2ee-approval-authorize"
-                    disabled={
-                      Boolean(busy) ||
-                      current.phase !== 'waiting' ||
-                      error?.kind === 'refused' ||
-                      !/^\d{6}$/.test(code) ||
-                      currentSecondsLeft === 0
-                    }
-                    onClick={() => void act(true)}
-                  >
-                    {busy
-                      ? t('e2ee.auto.confirming')
-                      : candidates.length > 1
-                        ? t('e2ee.auto.authorizeSelected', { count: chosenIds.length })
-                        : t('e2ee.auto.authorize')}
-                  </Button>
+                  {verified ? (
+                    <Button
+                      // Grow only beside "not mine": in the stacked phone layout a
+                      // zero flex-basis would override the button height and crush it.
+                      xstyle={themeStyles.row5}
+                      data-testid="e2ee-approval-authorize"
+                      disabled={
+                        Boolean(busy) ||
+                        current.phase !== 'waiting' ||
+                        error?.kind === 'refused' ||
+                        currentSecondsLeft === 0
+                      }
+                      onClick={() => void act(true)}
+                    >
+                      {busy
+                        ? t('e2ee.auto.confirming')
+                        : candidates.length > 1
+                          ? t('e2ee.auto.authorizeSelected', { count: chosenIds.length })
+                          : t('e2ee.auto.authorize')}
+                    </Button>
+                  ) : (
+                    <Button
+                      xstyle={themeStyles.row5}
+                      data-testid="e2ee-approval-check"
+                      disabled={
+                        Boolean(busy) ||
+                        current.phase !== 'waiting' ||
+                        error?.kind === 'refused' ||
+                        !code.trim() ||
+                        currentSecondsLeft === 0
+                      }
+                      onClick={() => void verify()}
+                    >
+                      {t('e2ee.accountPair.approve.check')}
+                    </Button>
+                  )}
                 </div>
                 {(error?.kind === 'retry' || error?.kind === 'refused') && (
                   <p
@@ -1694,10 +1646,12 @@ const themeStyles = stylex.create({
 const pairingStyles = stylex.create({
   code: {
     fontFamily: 'var(--font-mono)',
-    fontSize: '2.25rem',
-    lineHeight: '2.5rem',
+    fontSize: '1.25rem',
+    lineHeight: '1.75rem',
     fontWeight: 600,
-    letterSpacing: '0.15em',
-    fontVariantNumeric: 'tabular-nums',
+    letterSpacing: '0.04em',
+    overflowWrap: 'anywhere',
+    userSelect: 'all',
+    marginBottom: appSpace[3],
   },
 });

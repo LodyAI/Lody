@@ -60,14 +60,15 @@ approval_key = hkdf(secret, salt, b"approval-mac", 32)
 
 rows = sorted(
     [
-        [bytes([0x22]) * 32, bytes([0x23]) * 32, bytes([0x24]) * 1216, bytes([0x25]) * 64, bytes([0x26]) * 32],
-        [bytes([0x11]) * 32, bytes([0x12]) * 32, bytes([0x13]) * 1216, bytes([0x14]) * 64, bytes([0x15]) * 32],
+        # [genesis, possessionEvidence (opaque here, 1..16384 B), credentialHash]
+        [bytes([0x22]) * 32, bytes([0x25]) * 7200, bytes([0x26]) * 32],
+        [bytes([0x11]) * 32, bytes([0x14]) * 7200, bytes([0x15]) * 32],
     ],
     key=lambda row: row[0],
 )
 request = cbor(
     [
-        "lody-e2ee/pair-request/v1",
+        "lody-e2ee/pair-request/v2",
         "synthetic-account",
         lookup,
         "requester-shows",
@@ -86,7 +87,7 @@ approval_rows = sorted(
     key=lambda row: row[0],
 )
 approval = cbor(
-    ["lody-e2ee/pair-approval/v1", request_digest, bytes([0x33]) * 32, approval_rows]
+    ["lody-e2ee/pair-approval/v2", request_digest, bytes([0x33]) * 32, approval_rows]
 )
 approval_tag = hmac.new(approval_key, approval, hashlib.sha256).digest()
 

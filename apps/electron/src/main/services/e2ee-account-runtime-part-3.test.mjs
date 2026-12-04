@@ -988,13 +988,13 @@ void test('account pairing keeps a control-page observation made before approval
   const published = hostLedgerHistory(
     await Effect.runPromise(newDevice.host.ledgerView(f.workspaceId))
   )
-  assert.equal(published.view.length, 2)
+  assert.equal(published.view.length, 3)
   assert.ok(published.records.length < published.view.length)
   assert.equal(
     retainObservedLedgerCheckpoint(storage, newDevice.accountId, f.workspaceId, published),
     true
   )
-  assert.equal(readObservedLedgerCheckpoint(storage, newDevice.accountId, f.workspaceId).length, 2)
+  assert.equal(readObservedLedgerCheckpoint(storage, newDevice.accountId, f.workspaceId).length, 3)
 
   // The approved desktop still receives the current epoch key. A later key
   // round, not the control-page read, installs it.
@@ -1529,6 +1529,92 @@ void test(
 )
 
 void test(
+  'a joiner refuses a signed history that diverges from the invitation checkpoint',
+  { timeout: 30_000 },
+  async (t) => {
+    const f = await twoDeviceMemberJoin(t)
+    await f.approver.open('team')
+    const submitted = await f.submit()
+    await f.approver.memberJoinRequests('team')
+    await f.approver.approveMemberJoin('team', submitted.requestId, 'explicit')
+    await f.approver.keyDeliveryIdle('acc1', 'team')
+    const find = async (directory) => {
+      for (const entry of await readdir(directory, { withFileTypes: true, recursive: true }))
+        if (entry.isFile() && entry.name === 'creations.sqlite')
+          return join(entry.parentPath, entry.name)
+      return null
+    }
+    const path = await find(f.memberDirectory)
+    const rewrite = (change) => {
+      const db = new DatabaseSync(path)
+      try {
+        const row = db.prepare('SELECT offer FROM member_joins WHERE workspace_id=?').get('team')
+        const next = change(row.offer)
+        db.prepare('UPDATE member_joins SET offer=? WHERE workspace_id=?').run(next, 'team')
+        return row.offer
+      } finally {
+        db.close()
+      }
+    }
+    // The invitation names a checkpoint hash the genuine, self-admitting history lacks.
+    const original = rewrite((offer) =>
+      JSON.stringify({ ...JSON.parse(offer), checkpointHash: 'ab'.repeat(32) })
+    )
+    await assert.rejects(f.joiner.claimMemberJoin('team', submitted.requestId), /invalid-ledger/)
+    rewrite(() => original)
+    assert.equal((await f.joiner.claimMemberJoin('team', submitted.requestId)).ready, true)
+  }
+)
+
+void test(
+  'a pending join saved from a v1 invitation is retired by a reissued v2 invitation',
+  { timeout: 30_000 },
+  async (t) => {
+    const f = await twoDeviceMemberJoin(t)
+    const first = await f.submit()
+    const find = async (directory) => {
+      for (const entry of await readdir(directory, { withFileTypes: true, recursive: true }))
+        if (entry.isFile() && entry.name === 'creations.sqlite')
+          return join(entry.parentPath, entry.name)
+      return null
+    }
+    const db = new DatabaseSync(await find(f.memberDirectory))
+    let keyPackageHex
+    try {
+      const row = db
+        .prepare('SELECT offer,key_package FROM member_joins WHERE workspace_id=?')
+        .get('team')
+      keyPackageHex = row.key_package
+      const {
+        signature: _signature,
+        checkpointPosition: _position,
+        checkpointHash: _hash,
+        ...pins
+      } = JSON.parse(row.offer)
+      db.prepare('UPDATE member_joins SET offer=? WHERE workspace_id=?').run(
+        JSON.stringify({ ...pins, version: 1, endorser: 'ee'.repeat(32) }),
+        'team'
+      )
+    } finally {
+      db.close()
+    }
+    // The v1 row can never be admitted: it is not offered as a pending join.
+    assert.equal(await f.joiner.pendingMemberJoin('team'), null)
+    const again = await f.invite()
+    const second = await f.joiner.prepareMemberJoin(again)
+    assert.equal(
+      JSON.stringify(f.relay.retired),
+      JSON.stringify([{ token: f.offer.token, keyPackageHex }])
+    )
+    assert.notEqual(second.requestId, first.requestId)
+    assert.equal(
+      JSON.stringify(await f.joiner.pendingMemberJoin('team')),
+      JSON.stringify({ offer: again, requestId: second.requestId })
+    )
+  }
+)
+
+void test(
   'a member whose retained join predates signed invitations still reopens its workspace',
   { timeout: 30_000 },
   async (t) => {
@@ -1831,6 +1917,7 @@ void test('approveMemberJoin surfaces allowlisted errors and masks unallowlisted
       appendRecord: () => Effect.fail(appendFailure)
     },
     host: {
+      prepareWriterPrefix: () => Effect.succeed(null),
       prepareMemberAdmission: () =>
         Effect.succeed({ workspaceId: 'team', requestId: approvalRequest, recordHex: 'bb' })
     }

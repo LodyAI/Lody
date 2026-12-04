@@ -200,7 +200,6 @@ export function encodeMachineSharingPolicy(
     const signer = yield* rawHex(policy.signer, 32),
       request = yield* rawHex(policy.requestId, 16);
     const generation = yield* rawHex(policy.generation, 32);
-    yield* mapped(Bytes.signingPublicKey(generation));
     yield* mapped(Bytes.signingPublicKey(signer));
     if (
       !Number.isSafeInteger(policy.revision) ||
@@ -322,7 +321,7 @@ export function machineSharingContentScope(
     yield* identity(binding.workspaceId);
     yield* rawHex(binding.genesisHash, 32);
     yield* rawHex(binding.ownerMembershipId, 16);
-    yield* mapped(Bytes.signingPublicKey(yield* rawHex(binding.generation, 32)));
+    yield* rawHex(binding.generation, 32);
     const machine = yield* identity(binding.machineId);
     const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
     let encoded = '';
@@ -574,6 +573,8 @@ export type MachineExecutionDecision =
         | 'project-not-shared'
         | 'invalid-project';
     };
+/** Device kinds that may request machine execution (allowlist; a target must be a `machine`). */
+const EXECUTION_REQUESTER_KINDS: ReadonlySet<string> = new Set(['personal', 'machine']);
 /** Pure execution gate. All current/future qualified members may use explicitly shared machines/projects.
  * Recovery/Guest never execute; same-owner execution needs no sharing policy. Each later action must call again
  * with the newest verified policy/ledger. Host freshness, actual project resolution and durable-start deduplication remain mandatory. */
@@ -599,6 +600,9 @@ export function authorizeMachineExecution(input: {
   if (!permissions.success.mayWriteDocument) return deny('requester-ineligible');
   const state = input.ledger.inspectState(),
     target = input.target;
+  const requesterKind = state.devices.get(keyId(input.signer.toBytes()))?.kind;
+  if (requesterKind === undefined || !EXECUTION_REQUESTER_KINDS.has(requesterKind))
+    return deny('requester-ineligible');
   const machine = state.devices.get(keyId(target.device.toBytes()));
   const targetPermissions = contentPermissions(input.ledger, target.device);
   if (

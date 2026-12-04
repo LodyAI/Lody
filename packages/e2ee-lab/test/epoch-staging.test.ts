@@ -43,30 +43,43 @@ const fixture = async () => {
       const genesis = yield* signGenesisRecord({
         userId: ok(Bytes.userId(new Uint8Array(32).fill(37))),
         membershipId,
-        encryptionPublicKey: owner.enc,
         initialKey: secret,
-        signer: owner,
+        signer: owner.ledgerSigner,
       });
-      const initial = ok(
+      const genesisOnly = ok(
         verifyLedger({
           anchor: genesis.genesis,
           records: [genesis.record],
           checkpoint: { head: hashRecordBytes(genesis.record), length: 1 },
         })
       );
+      const declaration = yield* signLedgerRecord(
+        ok(
+          prepareLedgerCommand(genesisOnly, owner.deviceId, {
+            _tag: 'DeclareCapabilities',
+            capabilities: [1, 2],
+          })
+        ),
+        owner.ledgerSigner
+      );
+      const initial = ok(
+        extendLedger(genesisOnly, [declaration], {
+          head: hashRecordBytes(declaration),
+          length: 2,
+        })
+      );
       const admission = yield* prepareDeviceAdmission({
         genesis: genesis.genesis,
         membershipId,
-        encryptionPublicKey: recipient.enc,
         kind: 'personal',
-        signer: recipient,
+        signer: recipient.ledgerSigner,
       });
       const record = yield* signLedgerRecord(
-        ok(prepareLedgerCommand(initial, owner.publicKey, admission)),
-        owner
+        ok(prepareLedgerCommand(initial, owner.deviceId, admission.command)),
+        owner.ledgerSigner
       );
       const before = ok(
-        extendLedger(initial, [record], { head: hashRecordBytes(record), length: 2 })
+        extendLedger(initial, [record], { head: hashRecordBytes(record), length: 3 })
       );
       return {
         context: { genesis: genesis.genesis },
@@ -102,13 +115,13 @@ const fixture = async () => {
               ok(
                 encodeCbor([
                   before.head.toBytes(),
-                  f.owner.publicKey.toBytes(),
+                  f.ownerDevice.deviceId.toBytes(),
                   [7, epoch, commitment.toBytes(), packet],
                 ])
               )
             )
           ),
-          f.owner.signer
+          f.ownerDevice.ledgerSigner
         );
         const view = ok(
           extendLedger(before, [record], {

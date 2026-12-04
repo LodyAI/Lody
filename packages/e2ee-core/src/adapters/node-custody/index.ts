@@ -7,6 +7,7 @@ import { xchacha20poly1305 } from '@noble/ciphers/chacha.js';
 import { Data, Effect, Layer, Result } from 'effect';
 import { Bytes, ContentError } from '../../protocol/index';
 import { deriveDeviceKeySet, type DeviceKeyBundle } from '../../internal/crypto/device-keys';
+import { openDeviceKeySigner, type DeviceKeySigner } from '../../internal/crypto/device-signer';
 import {
   deriveXWingPublicKey,
   openXWingHpkeBase,
@@ -315,10 +316,19 @@ export interface PreparedNodeE2eeDevice extends DeviceSigner {
   readonly keyBundle: DeviceKeyBundle;
   /** SHA-256 fingerprint of `keyBundle` (formats-v1 §3.2), bound into the local-device AAD. */
   readonly deviceId: Uint8Array;
+  /**
+   * Post-quantum ledger signer over this device's seeds, so a new workspace's genesis
+   * can be signed before the device is retained under it. A preparation's signer is
+   * valid until it is retained (the retained device opens its own), discarded, or the
+   * custody closes.
+   */
+  readonly ledgerSigner: DeviceKeySigner;
 }
 /** Open device signer and nonextractable encryption handles; borrowed from the custody owner. */
 export interface NodeE2eeDevice extends PreparedNodeE2eeDevice {
   readonly enc: Bytes.EncryptionPublicKey;
+  /** Post-quantum ledger signer over this device's seeds; valid until the custody closes. */
+  readonly ledgerSigner: DeviceKeySigner;
   readonly encryption: Readonly<CryptoKeyPair>;
 }
 /** No IPC or startup registration. Its Scope owns the KEK and raw native work. */
@@ -352,6 +362,7 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
     signingBytes?: Uint8Array;
     encryptionBytes?: Uint8Array;
     signatureSeed?: Uint8Array;
+    closeLedger?: () => Promise<void>;
     bound?: string;
   };
   const preparedDevices = new Map<PreparedNodeE2eeDevice, Prepared>();
@@ -361,6 +372,12 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
     value.signatureSeed?.fill(0);
     value.signingBytes = value.encryptionBytes = value.signatureSeed = undefined;
     value.signing = undefined;
+    const closeLedger = value.closeLedger;
+    value.closeLedger = undefined;
+    if (closeLedger) {
+      openedEncryptionClosers.delete(closeLedger);
+      void closeLedger();
+    }
   };
   let closed = false;
   let kek: Uint8Array | undefined;
@@ -640,16 +657,33 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
         await managed.success.closeAsync();
         throw cause;
       }
+      const ledger = await Effect.runPromise(
+        Effect.result(
+          openDeviceKeySigner({
+            signatureSeed: opened.body.subarray(80),
+            encryptionPublicKey: enc,
+            transportPublicKey: key,
+          })
+        )
+      );
+      if (Result.isFailure(ledger)) {
+        await managed.success.closeAsync();
+        throw fail(ledger.failure._tag === 'NativeSignatureError' ? 'unavailable' : 'corrupt');
+      }
+      const closeLedger = () => Effect.runPromise(ledger.success.close);
       if (options?.retain === false) {
         await managed.success.closeAsync();
+        await closeLedger();
       } else {
         openedEncryptionClosers.add(managed.success.closeAsync);
+        openedEncryptionClosers.add(closeLedger);
       }
       return Object.freeze({
         publicKey: Result.getOrThrow(Bytes.signingPublicKey(key)),
         enc: managed.success.enc,
         keyBundle: keySet.bundle,
         deviceId,
+        ledgerSigner: ledger.success.signer,
         sign: (message: Uint8Array) =>
           Effect.suspend(() => {
             const copied = bytes(message, 16 * 1024 * 1024);
@@ -691,11 +725,27 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
       if (!encryptionPublicKey) throw fail('corrupt');
       const keySet = keySetOf(ed, x, seed);
       if (!equal(keySet.bundle.transportPublicKey, publicKey)) throw fail('corrupt');
+      // The preparation's ledger signer holds its own seed copy until it is retained,
+      // discarded or the custody closes.
+      const ledger = await Effect.runPromise(
+        Effect.result(
+          openDeviceKeySigner({
+            signatureSeed: seed,
+            encryptionPublicKey,
+            transportPublicKey: publicKey,
+          })
+        )
+      );
+      if (Result.isFailure(ledger))
+        throw fail(ledger.failure._tag === 'NativeSignatureError' ? 'unavailable' : 'corrupt');
+      const closeLedger = () => Effect.runPromise(ledger.success.close);
+      openedEncryptionClosers.add(closeLedger);
       const prepared: PreparedNodeE2eeDevice = Object.freeze({
         publicKey: Result.getOrThrow(Bytes.signingPublicKey(publicKey)),
         enc: Result.getOrThrow(Bytes.encryptionPublicKey(encryptionPublicKey)),
         keyBundle: keySet.bundle,
         deviceId: new Uint8Array(keySet.deviceId),
+        ledgerSigner: ledger.success.signer,
         sign: (message: Uint8Array) =>
           Effect.suspend(() =>
             native(() =>
@@ -723,6 +773,7 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
         signingBytes: ed,
         encryptionBytes: x,
         signatureSeed: seed,
+        closeLedger,
       });
       transferred = true;
       return prepared;
@@ -767,18 +818,19 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
       },
     });
   }
-  const credentialContext = (genesis: Bytes.GenesisHash, key: Bytes.SigningPublicKey) =>
-    new Uint8Array(Buffer.concat([credentialPurpose, genesis.toBytes(), key.toBytes()]));
-  const credentialPath = (genesis: Bytes.GenesisHash, key: Bytes.SigningPublicKey) =>
+  /** The credential original is bound to, and named by, the owning device's deviceId (formats-v1 §3.2). */
+  const ownDeviceId = (value: Uint8Array) => {
+    if (!(value instanceof Uint8Array) || value.length !== 32) throw fail('invalid-input');
+    return Uint8Array.from(value);
+  };
+  const credentialContext = (genesis: Bytes.GenesisHash, deviceId: Uint8Array) =>
+    new Uint8Array(Buffer.concat([credentialPurpose, genesis.toBytes(), deviceId]));
+  const credentialPath = (genesis: Bytes.GenesisHash, deviceId: Uint8Array) =>
     join(
       directory,
-      `device-credential-${Buffer.from(genesis.toBytes()).toString('hex')}-${Buffer.from(key.toBytes()).toString('hex')}.sealed`
+      `device-credential-${Buffer.from(genesis.toBytes()).toString('hex')}-${Buffer.from(deviceId).toString('hex')}.sealed`
     );
-  const readCredential = async (
-    genesis: Bytes.GenesisHash,
-    key: Bytes.SigningPublicKey,
-    preparing = false
-  ) => {
+  const readCredential = async (genesis: Bytes.GenesisHash, key: Uint8Array, preparing = false) => {
     let blob: Uint8Array;
     try {
       blob = await readOwned(credentialPath(genesis, key), 1024);
@@ -803,11 +855,13 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
   return Object.freeze({
     protection,
     /** Explicit first preparation only. Publish encrypted original before returning;
-     * exact retries read the winner, never replace a credential or identity. */
-    prepareDeviceCredential: (inputGenesis: Bytes.GenesisHash, key: Bytes.SigningPublicKey) =>
+     * exact retries read the winner, never replace a credential or identity. The
+     * original is named by, and its AAD bound to, the device's 32-byte deviceId. */
+    prepareDeviceCredential: (inputGenesis: Bytes.GenesisHash, deviceId: Uint8Array) =>
       native(() =>
         track(async () => {
-          const genesis = ownGenesis(inputGenesis);
+          const genesis = ownGenesis(inputGenesis),
+            key = ownDeviceId(deviceId);
           const retained = await readCredential(genesis, key, true);
           if (retained !== undefined)
             return {
@@ -829,10 +883,10 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
         })
       ),
     /** Reopen a previously retained access credential. Missing/corrupt data never regenerates it. */
-    deviceCredential: (inputGenesis: Bytes.GenesisHash, key: Bytes.SigningPublicKey) =>
+    deviceCredential: (inputGenesis: Bytes.GenesisHash, deviceId: Uint8Array) =>
       native(() =>
         track(async () => {
-          const credential = await readCredential(ownGenesis(inputGenesis), key);
+          const credential = await readCredential(ownGenesis(inputGenesis), ownDeviceId(deviceId));
           if (credential === undefined) throw fail('corrupt');
           return credential;
         })
@@ -907,7 +961,9 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
       ),
     /** Terminal host-confirmed removal only, after all workspace users drain. Deletes
      * this exact incarnation; a different retained key is a later identity and is spared.
-     * Missing originals make cleanup retryable, never recreate them. Shared KEK remains. */
+     * The credential original is named by the retained device's deviceId, so it is
+     * deleted together with that device; without a retained device it cannot be
+     * attributed and is left in place. Missing originals are never recreated. Shared KEK remains. */
     forgetDevice: (
       inputGenesis: Bytes.GenesisHash,
       key: Bytes.SigningPublicKey,
@@ -918,20 +974,23 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
           if (!validKind(kind)) throw fail('invalid-input');
           const genesis = ownGenesis(inputGenesis);
           const file = pathFor(genesis, kind);
+          let deviceId: Uint8Array | undefined;
           try {
             const retained = await decodeDevice(genesis, kind, await readOwned(file, 32768), {
               retain: false,
             });
             if (!retained.publicKey.equals(key)) return false;
+            deviceId = retained.deviceId;
           } catch (cause) {
             if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') throw cause;
           }
           await unlink(file).catch((cause) => {
             if (cause.code !== 'ENOENT') throw cause;
           });
-          await unlink(credentialPath(genesis, key)).catch((cause) => {
-            if (cause.code !== 'ENOENT') throw cause;
-          });
+          if (deviceId)
+            await unlink(credentialPath(genesis, deviceId)).catch((cause) => {
+              if (cause.code !== 'ENOENT') throw cause;
+            });
           return true;
         })
       ),
@@ -956,5 +1015,9 @@ export const nodeE2eePorts = (custody: NodeE2eeCustody, device: NodeE2eeDevice) 
   Layer.mergeAll(
     KeyProtector.layerFromPromises(custody.installed),
     CandidateProtector.layerFromPromises(custody.candidate),
-    Layer.succeed(DeviceIdentity, { signer: device, encryptionKeyPair: device.encryption })
+    Layer.succeed(DeviceIdentity, {
+      signer: device,
+      ledgerSigner: device.ledgerSigner,
+      encryptionKeyPair: device.encryption,
+    })
   );

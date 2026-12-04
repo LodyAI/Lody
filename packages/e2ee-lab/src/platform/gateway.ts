@@ -84,9 +84,8 @@ export function authorizeLabStream(input: {
           (sub === undefined || sub === 'snapshot' || sub === 'bootstrap')
         )
           return undefined;
-        // The settled exception is R authorizing its own new personal device.
-        // Core derives ownership from the actor's member instance and verifies
-        // the new device's bound PoP; this route screening is never admission.
+        // R may append only its own new personal device or a due checkpoint
+        // (proposal §8); this route screening is never admission.
         if (active.kind === 'recovery') {
           if (
             method !== 'POST' ||
@@ -99,11 +98,14 @@ export function authorizeLabStream(input: {
             decodeRecord(input.controlRecord),
             () => new LabGatewayError({ status: 403, code: 'unauthorized' })
           );
+          const operation = decoded.body.type === 'ordinary' ? decoded.body.operation : undefined;
           if (
             decoded.body.type !== 'ordinary' ||
-            !decoded.body.signer.equals(device) ||
-            decoded.body.operation.type !== 'admitDevice' ||
-            decoded.body.operation.kind !== 'personal'
+            !decoded.body.signer.equals(active.deviceId) ||
+            !(
+              operation?.type === 'checkpoint' ||
+              (operation?.type === 'admitDevice' && operation.kind === 'personal')
+            )
           )
             return yield* deny('unauthorized');
           return undefined;

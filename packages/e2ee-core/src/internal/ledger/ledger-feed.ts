@@ -1,5 +1,5 @@
 import { LedgerError } from './errors';
-import { VerifiedLedger } from './verified-ledger';
+import { VerifiedLedger, upgradeHaltOf } from './verified-ledger';
 import { own } from '../lifecycle';
 import { Context, Effect, Layer, Option, Result, Semaphore } from 'effect';
 import * as Bytes from '../foundation/bytes';
@@ -10,6 +10,7 @@ import {
   LedgerViewSource,
   LedgerPinStore,
 } from '../../services/ledger';
+import { claimedRetainedHead } from './state-v7';
 import { LedgerViewSourceError } from '../../services/errors';
 import { LedgerFeedStore, type LedgerFeedTail } from '../../services/stores';
 import { WorkspaceScope } from '../../services/workspace';
@@ -39,7 +40,6 @@ import {
   type VerifiedViewSnapshotTrust,
 } from './snapshot';
 
-const MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024;
 const fail = (code: LedgerFeedError['code']) => new LedgerFeedError({ code });
 const fromStore = (error: LocalStoreError) =>
   fail(
@@ -53,13 +53,18 @@ const fromStore = (error: LocalStoreError) =>
             ? 'read-too-large'
             : 'corrupt'
   );
-const toLedgerError = (error: { readonly code: string; readonly position?: number }) =>
+const toLedgerError = (error: {
+  readonly code: string;
+  readonly position?: number;
+  readonly head?: Uint8Array;
+}) =>
   new LedgerFeedError({
     code:
       error.code === 'native-unavailable' || error.code === 'upgrade-required'
         ? error.code
         : 'wrong-parent',
     ...(error.position === undefined ? {} : { position: error.position }),
+    ...(error.head === undefined ? {} : { head: error.head }),
   });
 
 /**
@@ -107,7 +112,7 @@ const sameTail = (a: LedgerFeedTail, b: LedgerFeedTail) =>
   a.bootstrap === b.bootstrap &&
   a.bytes === b.bytes;
 
-const verifyOrigin = (anchor: Bytes.GenesisHash, origin: LedgerFeedOrigin) =>
+const verifyOrigin = (anchor: Bytes.GenesisHash, origin: LedgerFeedOrigin, maxBytes: number) =>
   Result.try({
     try: () => {
       if (origin.kind === 'genesis') {
@@ -147,7 +152,7 @@ const verifyOrigin = (anchor: Bytes.GenesisHash, origin: LedgerFeedOrigin) =>
       if (
         !(source.bytes instanceof Uint8Array) ||
         source.bytes.length < 1 ||
-        source.bytes.length > MAX_SNAPSHOT_BYTES ||
+        source.bytes.length > maxBytes ||
         !validLedgerOffset(source.offset)
       )
         throw fail('invalid-frame');
@@ -180,7 +185,9 @@ const verifyOrigin = (anchor: Bytes.GenesisHash, origin: LedgerFeedOrigin) =>
                   }
                 : {}),
             });
-      const view = Result.getOrThrow(verifyLedgerSnapshot({ snapshot: bytes, trust }));
+      const view = Result.getOrThrow(
+        verifyLedgerSnapshot({ snapshot: bytes, trust, budget: maxBytes })
+      );
       if (!anchor.equals(view.genesis)) throw fail('wrong-parent');
       return { bytes, view, offset: source.offset, bootstrap: false };
     },
@@ -259,7 +266,18 @@ export class LedgerFeed extends Context.Service<
           }
         }
         let retained = options.origin.kind === 'retained';
-        let originResult = verifyOrigin(anchor, options.origin);
+        let originResult = verifyOrigin(anchor, options.origin, budget.maxBytes);
+        if (
+          Result.isFailure(originResult) &&
+          originResult.failure.code === 'upgrade-required' &&
+          Option.isSome(pins)
+        )
+          yield* local(
+            pins.value.upgradeRequired.record({
+              position: expected.length - 1,
+              head: expected.head,
+            })
+          );
         if (
           Result.isFailure(originResult) &&
           !(retained && originResult.failure.code === 'retained-cache-invalid')
@@ -277,12 +295,11 @@ export class LedgerFeed extends Context.Service<
             !bytesEqual(contents.origin, originResult.success.bytes))
         ) {
           const root = decodeRetainedCbor(contents.origin);
-          if (
-            Result.isSuccess(root) &&
-            Array.isArray(root.success) &&
-            root.success[3] instanceof Uint8Array
-          ) {
-            const head = Bytes.recordHash(root.success[3]);
+          const claimedHead = Result.isSuccess(root)
+            ? claimedRetainedHead(root.success)
+            : undefined;
+          if (claimedHead) {
+            const head = Bytes.recordHash(claimedHead);
             if (Result.isSuccess(head)) {
               const restored = restoreVerifiedState({
                 bytes: contents.origin,
@@ -645,7 +662,16 @@ export class LedgerFeed extends Context.Service<
             return { ...state };
           }),
           accept: Effect.fn('@lody/e2ee-core/LedgerFeed.accept')(function* (page, checkpoint) {
-            return yield* serial.withPermit(accept(page, checkpoint));
+            return yield* serial.withPermit(
+              accept(page, checkpoint).pipe(
+                Effect.tapError((error) => {
+                  const halt = upgradeHaltOf(error);
+                  return halt && Option.isSome(pins)
+                    ? local(pins.value.upgradeRequired.record(halt))
+                    : Effect.void;
+                })
+              )
+            );
           }),
         });
       })

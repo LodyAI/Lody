@@ -1,3 +1,12 @@
+import {
+  admitDeviceOperation,
+  admitMemberOperation,
+  genesisBody,
+  initialDeclaration,
+  ordinaryBody,
+  signRecord,
+  testDevice,
+} from './ledger-devices';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -546,53 +555,31 @@ describe('operation-owned document leaf resources', () => {
 });
 
 describe('ledger-bound signed document workflows', () => {
-  function identity(seed: number) {
-    const privateKey = createPrivateKey({
-      key: Buffer.concat([
-        Buffer.from('302e020100300506032b657004220420', 'hex'),
-        Buffer.alloc(32, seed),
-      ]),
-      format: 'der',
-      type: 'pkcs8',
-    });
-    const raw = new Uint8Array(
-      createPublicKey(privateKey).export({ format: 'der', type: 'spki' }).subarray(-32)
-    );
-    const publicKey = read(Bytes.signingPublicKey(raw));
-    const signBytes = (message: Uint8Array) => new Uint8Array(sign(null, message, privateKey));
-    const signer: Signing.DeviceSigner = {
-      publicKey,
-      sign: (message) => Effect.succeed(read(Bytes.signature(signBytes(message)))),
-    };
-    return { privateKey, raw, publicKey, signBytes, signer };
-  }
+  const identity = (seed: number, encryptionSeed: number) => testDevice(seed, { encryptionSeed });
   function ledgerFixture(realCommitment = false) {
-    const owner = identity(1),
-      phone = identity(2),
-      attacker = identity(3);
-    const tag = (name: string, payload: Uint8Array) =>
-      new Uint8Array(Buffer.concat([Buffer.from(`lody-e2ee/${name}\0`), payload]));
-    const record = (body: readonly CborValue[]) =>
-      read(encodeCbor([body, owner.signBytes(tag('sig/v1', read(encodeCbor(body))))]));
+    const owner = identity(1, 100),
+      phone = identity(2, 102),
+      attacker = identity(3, 103);
     const rows = [
-      record([
-        1,
-        1,
-        owner.raw,
-        new Uint8Array(32).fill(10),
-        new Uint8Array(16).fill(10),
-        deriveXWingPublicKey(new Uint8Array(32).fill(100))!,
-        realCommitment
-          ? read(
-              EpochKeys.commitEpochKey(
-                read(Bytes.genesisHash(new Uint8Array(32))),
-                0,
-                read(Bytes.epochKey(source))
-              )
-            ).toBytes()
-          : new Uint8Array(32).fill(20),
-      ]),
+      signRecord(
+        owner,
+        genesisBody(
+          owner,
+          new Uint8Array(32).fill(10),
+          new Uint8Array(16).fill(10),
+          realCommitment
+            ? read(
+                EpochKeys.commitEpochKey(
+                  read(Bytes.genesisHash(new Uint8Array(32))),
+                  0,
+                  read(Bytes.epochKey(source))
+                )
+              ).toBytes()
+            : new Uint8Array(32).fill(20)
+        )
+      ),
     ];
+    rows.push(initialDeclaration(rows[0]!, owner));
     const anchor = read(Bytes.genesisHash(Ledger.hashRecordBytes(rows[0]!).toBytes()));
     const view = () =>
       read(
@@ -603,17 +590,20 @@ describe('ledger-bound signed document workflows', () => {
         })
       );
     const append = (op: readonly CborValue[]) =>
-      rows.push(record([Ledger.hashRecordBytes(rows.at(-1)!).toBytes(), owner.raw, op]));
-    const addPhone = () => {
-      const enc = deriveXWingPublicKey(new Uint8Array(32).fill(102))!;
-      const proof = phone.signBytes(
-        tag(
-          'possess/v2',
-          read(encodeCbor([anchor.toBytes(), new Uint8Array(16).fill(10), phone.raw, enc, 0]))
+      rows.push(
+        signRecord(
+          owner,
+          ordinaryBody(Ledger.hashRecordBytes(rows.at(-1)!).toBytes(), owner, op as CborValue)
         )
       );
-      append([4, 0, phone.raw, enc, proof]);
-    };
+    const addPhone = () =>
+      append(
+        admitDeviceOperation(phone, {
+          genesis: anchor.toBytes(),
+          membershipId: new Uint8Array(16).fill(10),
+          kind: 'personal',
+        }) as readonly CborValue[]
+      );
     const scope: ContentScope = {
       genesis: hex(anchor.toBytes()),
       epoch: 0,
@@ -733,7 +723,7 @@ describe('ledger-bound signed document workflows', () => {
         admitStreamsUpdateBatch({ ...options, body: body.subarray(0, body.length - 1) })
       )
     ).toBe(true);
-    f.append([5, f.phone.raw]);
+    f.append([5, f.phone.deviceId.toBytes()]);
     // A legitimately historical author still authenticates old bytes, but cannot
     // use that historical identity for a fresh write through the host API.
     expect(
@@ -1150,7 +1140,7 @@ describe('ledger-bound signed document workflows', () => {
           expect(backwardPage.items).toEqual(rawItems);
           expect(backwardPage.atStart).toBe(true);
 
-          f.append([5, f.phone.raw]);
+          f.append([5, f.phone.deviceId.toBytes()]);
           expect(code(admitStreamsUpdateBatch({ ...admission, view: f.view() }))).toBe(
             'unauthorized'
           );
@@ -1172,20 +1162,15 @@ describe('ledger-bound signed document workflows', () => {
       f.addPhone();
       const removedMembership = new Uint8Array(16).fill(11);
       if (transition === 'tag8') {
-        const request = [
-          new Uint8Array(16).fill(11),
-          new Uint8Array(32).fill(11),
-          f.attacker.raw,
-          deriveXWingPublicKey(new Uint8Array(32).fill(103))!,
-          null,
-        ] as const;
-        const message = new Uint8Array(
-          Buffer.concat([
-            Buffer.from('lody-e2ee/join/v1\0'),
-            read(encodeCbor([f.view().genesis.toBytes(), ...request])),
-          ])
+        f.append(
+          admitMemberOperation(f.attacker, {
+            genesis: f.view().genesis.toBytes(),
+            membershipId: removedMembership,
+            requestId: new Uint8Array(16).fill(11),
+            userId: new Uint8Array(32).fill(11),
+            expiresAt: null,
+          }) as readonly CborValue[]
         );
-        f.append([1, removedMembership, [...request, f.attacker.signBytes(message)]]);
       }
       const oldView = f.view();
       const nextSecret = new Uint8Array(32).fill(8);
@@ -1256,7 +1241,7 @@ describe('ledger-bound signed document workflows', () => {
                 disposeEpochKey(previousKey);
                 disposeEpochKey(currentKey);
               }
-            } else f.append([5, f.phone.raw]);
+            } else f.append([5, f.phone.deviceId.toBytes()]);
             const view = f.view();
             expect(view.inspectState().epoch).toMatchObject(
               transition === 'rotation-required'
@@ -1545,7 +1530,7 @@ describe('ledger-bound signed document workflows', () => {
                 )
               ).toBe('invalid-snapshot-offset');
             f.addPhone();
-            f.append([5, f.phone.raw]);
+            f.append([5, f.phone.deviceId.toBytes()]);
             expect(read(admitStreamsSnapshot({ ...input, view: f.view() }))).toEqual(body);
             const pendingSeal = yield* binding.seal({
               ...updateInput,
@@ -1666,7 +1651,7 @@ describe('ledger-bound signed document workflows', () => {
           const owner = yield* makeStreamsUpdateBinding(options);
           const phone = yield* makeStreamsUpdateBinding({ ...options, signer: f.phone.signer });
           const old = yield* phone.seal(updateInput);
-          f.append([5, f.phone.raw]);
+          f.append([5, f.phone.deviceId.toBytes()]);
           const pending = yield* owner.seal(updateInput);
           expect(
             yield* owner.open({
@@ -1704,7 +1689,7 @@ describe('ledger-bound signed document workflows', () => {
               readEpochKey: () =>
                 Effect.sync(() => {
                   if (revokeDuringRead) {
-                    f.append([5, f.phone.raw]);
+                    f.append([5, f.phone.deviceId.toBytes()]);
                     revokeDuringRead = false;
                   }
                   return read(Bytes.epochKey(source));
@@ -1723,7 +1708,7 @@ describe('ledger-bound signed document workflows', () => {
             const update = yield* writer.seal(updateInput);
             const request = { ...snapshot, context, additionalData: new Uint8Array([1, 2]) };
             expect(yield* reader.open(request)).toEqual(updateInput.plaintext);
-            if (revocation === 'before-open') f.append([5, f.phone.raw]);
+            if (revocation === 'before-open') f.append([5, f.phone.deviceId.toBytes()]);
             else revokeDuringRead = true;
             expect(yield* reader.open(request)).toEqual(updateInput.plaintext);
             expect(
@@ -2025,7 +2010,7 @@ describe('ledger-bound signed document workflows', () => {
                 ? Effect.fromResult(Bytes.epochKey(source))
                 : Effect.fail(new InstalledKeyError({ reason: 'missing-key' })),
           }).pipe(Effect.provideService(VerifiedLedger, ledger));
-          f.append([5, f.phone.raw]);
+          f.append([5, f.phone.deviceId.toBytes()]);
           expect(code(yield* Effect.result(phone.seal(request)))).toBe('unauthorized');
           crossesDeadline = true;
           expect(code(yield* Effect.result(binding.seal(request)))).toBe('key-update-required');
@@ -2342,7 +2327,7 @@ describe('ledger-bound signed document workflows', () => {
       plaintext: new Uint8Array([4, 5]),
     };
     const frame = await Effect.runPromise(Documents.sealDocument(input));
-    f.append([5, f.phone.raw]);
+    f.append([5, f.phone.deviceId.toBytes()]);
     const full = f.view();
     const produced = await Effect.runPromise(
       Snapshots.signLedgerSnapshot({ signer: f.owner.signer, ledger: () => Effect.succeed(full) })
@@ -2480,7 +2465,7 @@ describe('ledger-bound signed document workflows', () => {
     const f = ledgerFixture();
     const privateKey = await globalThis.crypto.subtle.importKey(
       'pkcs8',
-      new Uint8Array(f.owner.privateKey.export({ format: 'der', type: 'pkcs8' })),
+      new Uint8Array(f.owner.ed25519Pkcs8),
       'Ed25519',
       false,
       ['sign']
@@ -2542,7 +2527,7 @@ describe('ledger-bound signed document workflows', () => {
       plaintext: new Uint8Array([4]),
     };
     const frame = await Effect.runPromise(Documents.sealDocument(input));
-    f.append([5, f.phone.raw]);
+    f.append([5, f.phone.deviceId.toBytes()]);
     expect(read(Documents.openDocument(f.view(), f.scope, f.key, frame)).plaintext).toEqual(
       new Uint8Array([4])
     );
@@ -2622,7 +2607,7 @@ describe('ledger-bound signed document workflows', () => {
             )
           );
           yield* Deferred.await(entered);
-          f.append([5, f.phone.raw]);
+          f.append([5, f.phone.deviceId.toBytes()]);
           yield* Deferred.succeed(release, undefined);
           expect(Result.isFailure(yield* Fiber.join(worker))).toBe(true);
         })
@@ -2633,7 +2618,7 @@ describe('ledger-bound signed document workflows', () => {
     const f = ledgerFixture();
     const privateKey = await globalThis.crypto.subtle.importKey(
       'pkcs8',
-      new Uint8Array(f.owner.privateKey.export({ format: 'der', type: 'pkcs8' })),
+      new Uint8Array(f.owner.ed25519Pkcs8),
       'Ed25519',
       false,
       ['sign']
@@ -2673,13 +2658,9 @@ describe('ledger-bound signed document workflows', () => {
   describe('canonical epoch commitment, history and volatile installation', () => {
     const opaque = (n: number) => read(Bytes.epochKey(new Uint8Array(32).fill(n)));
     function epochFixture() {
-      const owner = identity(1),
-        phone = identity(2),
-        recovery = identity(3);
-      const domain = (name: string, payload: Uint8Array) =>
-        new Uint8Array(Buffer.concat([Buffer.from(`lody-e2ee/${name}\0`), payload]));
-      const record = (body: readonly CborValue[]) =>
-        read(encodeCbor([body, owner.signBytes(domain('sig/v1', read(encodeCbor(body))))]));
+      const owner = identity(1, 100),
+        phone = identity(2, 120),
+        recovery = identity(3, 122);
       const k0 = opaque(7),
         k1 = opaque(8),
         k2 = opaque(9);
@@ -2687,16 +2668,17 @@ describe('ledger-bound signed document workflows', () => {
         EpochKeys.commitEpochKey(read(Bytes.genesisHash(new Uint8Array(32))), 0, k0)
       );
       const records = [
-        record([
-          1,
-          1,
-          owner.raw,
-          new Uint8Array(32).fill(10),
-          new Uint8Array(16).fill(10),
-          deriveXWingPublicKey(new Uint8Array(32).fill(100))!,
-          zero.toBytes(),
-        ]),
+        signRecord(
+          owner,
+          genesisBody(
+            owner,
+            new Uint8Array(32).fill(10),
+            new Uint8Array(16).fill(10),
+            zero.toBytes()
+          )
+        ),
       ];
+      records.push(initialDeclaration(records[0]!, owner));
       const genesis = read(Bytes.genesisHash(Ledger.hashRecordBytes(records[0]!).toBytes()));
       const view = () =>
         read(
@@ -2707,19 +2689,21 @@ describe('ledger-bound signed document workflows', () => {
           })
         );
       const append = (op: readonly CborValue[]) =>
-        records.push(record([Ledger.hashRecordBytes(records.at(-1)!).toBytes(), owner.raw, op]));
-      const admit = (target: ReturnType<typeof identity>, kind: number) => {
-        const enc = deriveXWingPublicKey(new Uint8Array(32).fill(120 + kind))!;
-        const proof = target.signBytes(
-          domain(
-            'possess/v2',
-            read(
-              encodeCbor([genesis.toBytes(), new Uint8Array(16).fill(10), target.raw, enc, kind])
-            )
+        records.push(
+          signRecord(
+            owner,
+            ordinaryBody(Ledger.hashRecordBytes(records.at(-1)!).toBytes(), owner, op as CborValue)
           )
         );
-        append([4, kind, target.raw, enc, proof]);
-      };
+      const record = (body: readonly CborValue[]) => signRecord(owner, body as CborValue);
+      const admit = (target: ReturnType<typeof identity>, kind: number) =>
+        append(
+          admitDeviceOperation(target, {
+            genesis: genesis.toBytes(),
+            membershipId: new Uint8Array(16).fill(10),
+            kind: kind === 0 ? 'personal' : kind === 1 ? 'machine' : 'recovery',
+          }) as readonly CborValue[]
+        );
       const rotate = (
         epoch: number,
         currentKey: Bytes.EpochKey,

@@ -1,3 +1,4 @@
+import type { DeviceKeySigner } from '@lody/e2ee-core/protocol';
 import { StreamsClient } from '@loro-dev/streams-client';
 import { Effect, Exit, Scope } from 'effect';
 import { Bytes } from '@lody/e2ee-core';
@@ -20,7 +21,8 @@ import type { WorkspaceInvitation } from '@lody/e2ee-core';
 export const openLabExistingWorkspace = Effect.fnUntraced(function* (input: {
   readonly baseUrl: string;
   readonly genesis: Bytes.GenesisHash;
-  readonly signer: DeviceSigner;
+  /** Transport identity for credentials; its `ledgerSigner` signs records. */
+  readonly signer: DeviceSigner & { readonly ledgerSigner: DeviceKeySigner };
   readonly path: string;
   readonly journalPath: string;
   readonly mode: 'create' | 'open';
@@ -45,7 +47,9 @@ export const openLabExistingWorkspace = Effect.fnUntraced(function* (input: {
   const signer = Object.freeze({
     publicKey: yield* Effect.fromResult(Bytes.signingPublicKey(input.signer.publicKey.toBytes())),
     sign: input.signer.sign.bind(input.signer),
+    ledgerSigner: input.signer.ledgerSigner,
   });
+  const ledgerSigner = input.signer.ledgerSigner;
   const { baseUrl, path, journalPath, mode, checkpoint } = input;
   const transport = input.fetch;
   const budget = Object.freeze({ ...input.budget });
@@ -129,6 +133,7 @@ export const openLabExistingWorkspace = Effect.fnUntraced(function* (input: {
         snapshot,
         checkpoint,
         signer,
+        ledgerSigner,
         stream: { read: sdk.read.bind(sdk), appendCas: sdk.appendCas.bind(sdk) },
       });
       // SDK0.9 CAS has no per-call signal: revoke the native fetch admission before

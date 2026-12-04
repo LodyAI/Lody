@@ -8,6 +8,7 @@ import {
   prepareDeviceAdmission,
   signDeviceCredentialBinding,
   signGenesisRecord,
+  type DeviceKeySigner,
 } from '@lody/e2ee-core/protocol';
 import { browserClientWriter } from '@lody/e2ee-core/adapters/browser-custody';
 import {
@@ -25,12 +26,14 @@ import {
   WorkspaceScope,
   type ClientCustodyBinding,
   ClientIdentityOriginals,
+  CLIENT_IDENTITY_PURPOSES,
   type ClientKeyPurpose,
   type ClientWrappedKey,
 } from '@lody/e2ee-core/services';
 import {
   accountPairingOffer,
   credentialPacket,
+  openLedgerSigner,
   makeOwnedPersonalDeviceHost,
 } from '@lody/e2ee-client';
 import { personalEntryPins } from './entry-pins';
@@ -117,6 +120,8 @@ type CreationRecord = PortableCreationIntent & {
   readonly genesisHashHex: string;
   readonly membershipId: string;
   readonly device: string;
+  /** deviceId (formats-v1 §3.2) of the creating identity; bound into every custody AAD. */
+  readonly deviceId: string;
   readonly encryptionPublicKey: string;
   readonly installationId: string;
   readonly credentialHash: string;
@@ -297,12 +302,14 @@ const creationNames = (namespace: 'web' | 'mobile', requestId: string) => {
 
 const wrapIdentity = (
   custody: ClientKeyCustody['Service'],
+  signature: Uint8Array,
   signing: Uint8Array,
   encryption: Uint8Array,
   packet: Uint8Array
 ) =>
   Effect.gen(function* () {
     const wrapped: ClientWrappedKey[] = [
+      { purpose: 'signature-seed', blob: yield* custody.wrap('signature-seed', signature) },
       {
         purpose: 'transport-private-key',
         blob: yield* custody.wrap('transport-private-key', signing),
@@ -324,6 +331,7 @@ export function portableCreation(input: PortableCreateOptions & { readonly accou
   const finishCreation = (
     record: CreationRecord,
     rawKeys?: {
+      signature: Uint8Array;
       signing: Uint8Array;
       encryption: Uint8Array;
       credential: Uint8Array;
@@ -339,6 +347,7 @@ export function portableCreation(input: PortableCreateOptions & { readonly accou
         workspaceId: `creation-${record.requestId}`,
         genesis,
         device: devicePublic,
+        deviceId: Result.getOrThrow(Bytes.deviceId(raw(record.deviceId))),
         installationId: record.installationId,
       };
       const names = creationNames(input.namespace, record.requestId);
@@ -351,6 +360,7 @@ export function portableCreation(input: PortableCreateOptions & { readonly accou
           current.binding.workspaceId !== binding.workspaceId ||
           !current.binding.genesis.equals(binding.genesis) ||
           !current.binding.device.equals(binding.device) ||
+          !current.binding.deviceId.equals(binding.deviceId) ||
           current.binding.installationId !== binding.installationId)
       )
         return yield* Effect.fail(fail('conflict'));
@@ -371,9 +381,9 @@ export function portableCreation(input: PortableCreateOptions & { readonly accou
       const custody = Context.get(custodyScope, ClientKeyCustody);
       yield* custody.create();
       let wrapped: ClientWrappedKey[] =
-        current.wrapped.length === 3
+        current.wrapped.length === CLIENT_IDENTITY_PURPOSES.length
           ? current.wrapped.map((row) => ({ ...row }))
-          : record.wrapped.length === 3
+          : record.wrapped.length === CLIENT_IDENTITY_PURPOSES.length
             ? record.wrapped.map((row) => ({
                 purpose: row.purpose as ClientWrappedKey['purpose'],
                 blob: raw(row.blob),
@@ -383,17 +393,22 @@ export function portableCreation(input: PortableCreateOptions & { readonly accou
         const originals = yield* Effect.result(
           Context.get(custodyScope, ClientIdentityOriginals).read()
         );
-        if (Result.isSuccess(originals) && originals.success.length === 3)
+        if (
+          Result.isSuccess(originals) &&
+          originals.success.length === CLIENT_IDENTITY_PURPOSES.length
+        )
           wrapped = originals.success.map((row) => ({ ...row }));
       }
       if (wrapped.length === 0 && rawKeys)
         wrapped = yield* wrapIdentity(
           custody,
+          rawKeys.signature,
           rawKeys.signing,
           rawKeys.encryption,
           rawKeys.credential
         );
-      if (wrapped.length !== 3) return yield* Effect.fail(fail('identity_lost'));
+      if (wrapped.length !== CLIENT_IDENTITY_PURPOSES.length)
+        return yield* Effect.fail(fail('identity_lost'));
       if (current.phase === 'prepared') {
         yield* installations.compareAndSet(current.revision, {
           binding,
@@ -443,6 +458,7 @@ export function portableCreation(input: PortableCreateOptions & { readonly accou
           workspaceId: `creation-${record.requestId}`,
           genesis,
           device: Result.getOrThrow(Bytes.signingPublicKey(raw(record.device))),
+          deviceId: Result.getOrThrow(Bytes.deviceId(raw(record.deviceId))),
           installationId: record.installationId,
         };
         const names = creationNames(input.namespace, record.requestId);
@@ -491,7 +507,7 @@ export function portableCreation(input: PortableCreateOptions & { readonly accou
           genesisHashHex: existing.genesisHashHex,
           deviceCredentialHash: existing.credentialHash,
         };
-      if (existing.wrapped.length === 3 && existing.epochBlob) {
+      if (existing.wrapped.length === CLIENT_IDENTITY_PURPOSES.length && existing.epochBlob) {
         try {
           const completed = (await Effect.runPromise(
             Effect.scoped(finishCreation(existing))
@@ -512,6 +528,7 @@ export function portableCreation(input: PortableCreateOptions & { readonly accou
     }
     const userId = accountUserId(input.accountId);
     if (Result.isFailure(userId)) throw fail('account_identity_required');
+    const signature = random(32);
     const signing = random(32);
     const encryption = random(32);
     const credential = random(32);
@@ -525,9 +542,10 @@ export function portableCreation(input: PortableCreateOptions & { readonly accou
               signingPrivate: signing,
               encryptionPrivate: encryption,
             });
+            const ledgerSigner = yield* openLedgerSigner(signature, device);
+            const deviceId = Result.getOrThrow(Bytes.deviceId(ledgerSigner.deviceId));
             const signed = yield* signGenesisRecord({
-              signer: device,
-              encryptionPublicKey: device.enc,
+              signer: ledgerSigner,
               initialKey: Result.getOrThrow(Bytes.epochKey(epoch)),
               userId: userId.success,
               membershipId: Result.getOrThrow(Bytes.membershipId(membershipId)),
@@ -545,6 +563,7 @@ export function portableCreation(input: PortableCreateOptions & { readonly accou
               genesisHashHex,
               membershipId: hex(membershipId),
               device: hex(device.publicKey.toBytes()),
+              deviceId: hex(deviceId.toBytes()),
               encryptionPublicKey: hex(device.enc.toBytes()),
               installationId,
               credentialHash: hex(sha256(credential)),
@@ -559,7 +578,13 @@ export function portableCreation(input: PortableCreateOptions & { readonly accou
               try: () => initialStore.write(preparing),
               catch: (cause) => cause,
             });
-            return yield* finishCreation(preparing, { signing, encryption, credential, epoch });
+            return yield* finishCreation(preparing, {
+              signature,
+              signing,
+              encryption,
+              credential,
+              epoch,
+            });
           })
         )
       )) as CreationRecord;
@@ -570,6 +595,7 @@ export function portableCreation(input: PortableCreateOptions & { readonly accou
         deviceCredentialHash: createdRecord.credentialHash,
       };
     } finally {
+      signature.fill(0);
       signing.fill(0);
       encryption.fill(0);
       credential.fill(0);
@@ -610,6 +636,7 @@ export function portableCreation(input: PortableCreateOptions & { readonly accou
     binding: ClientCustodyBinding,
     offer: ReturnType<typeof accountPairingOffer>,
     device: BrowserDevice,
+    ledgerSigner: DeviceKeySigner,
     credential: Uint8Array
   ) =>
     Effect.gen(function* () {
@@ -624,9 +651,8 @@ export function portableCreation(input: PortableCreateOptions & { readonly accou
       const proof = yield* prepareDeviceAdmission({
         genesis: binding.genesis,
         membershipId: Result.getOrThrow(Bytes.membershipId(raw(offer.membershipId))),
-        encryptionPublicKey: device.enc,
         kind: 'personal',
-        signer: device,
+        signer: ledgerSigner,
       });
       const bound = yield* signDeviceCredentialBinding({
         genesis: binding.genesis,
@@ -639,10 +665,11 @@ export function portableCreation(input: PortableCreateOptions & { readonly accou
         new TextEncoder().encode(
           JSON.stringify({
             ...offer,
+            deviceId: hex(ledgerSigner.deviceId),
             signingPublicKey: hex(device.publicKey.toBytes()),
             encryptionPublicKey: hex(device.enc.toBytes()),
             credentialHash: hex(credentialHash),
-            possessionSignature: hex(proof.possessionSignature.toBytes()),
+            possessionEvidence: hex(proof.evidence),
             bindingSignature: hex(bound.toBytes()),
             protection: input.protection,
           })
@@ -658,6 +685,7 @@ export function portableCreation(input: PortableCreateOptions & { readonly accou
               workspaceId: binding.workspaceId,
               genesis: hex(binding.genesis.toBytes()),
               device: hex(binding.device.toBytes()),
+              deviceId: hex(binding.deviceId.toBytes()),
               installationId: binding.installationId,
             },
             offer,
@@ -678,6 +706,7 @@ export function portableCreation(input: PortableCreateOptions & { readonly accou
           workspaceId: `creation-${record.requestId}`,
           genesis,
           device: Result.getOrThrow(Bytes.signingPublicKey(raw(record.device))),
+          deviceId: Result.getOrThrow(Bytes.deviceId(raw(record.deviceId))),
           installationId: record.installationId,
         };
         const names = creationNames(input.namespace, record.requestId);
@@ -700,6 +729,7 @@ export function portableCreation(input: PortableCreateOptions & { readonly accou
           return custody.unwrap(purpose, blob);
         };
         return {
+          signature: yield* body('signature-seed'),
           signing: yield* body('transport-private-key'),
           encryption: yield* body('encryption-private-key'),
           credential: yield* body('device-credential'),
@@ -736,6 +766,10 @@ export function portableCreation(input: PortableCreateOptions & { readonly accou
               signingPrivate: keys.signing,
               encryptionPrivate: keys.encryption,
             });
+            const ledgerSigner = yield* openLedgerSigner(keys.signature, device);
+            const deviceId = Result.getOrThrow(Bytes.deviceId(ledgerSigner.deviceId));
+            if (hex(deviceId.toBytes()) !== record.deviceId)
+              return yield* Effect.fail(fail('identity_lost'));
             const installationId = installationIdFor(
               record.accountId,
               record.requestId,
@@ -746,6 +780,7 @@ export function portableCreation(input: PortableCreateOptions & { readonly accou
               workspaceId: created.workspaceId,
               genesis,
               device: device.publicKey,
+              deviceId,
               installationId,
             };
             const offer = accountPairingOffer(
@@ -765,6 +800,7 @@ export function portableCreation(input: PortableCreateOptions & { readonly accou
                 current.binding.workspaceId !== binding.workspaceId ||
                 !current.binding.genesis.equals(binding.genesis) ||
                 !current.binding.device.equals(binding.device) ||
+                !current.binding.deviceId.equals(binding.deviceId) ||
                 current.binding.installationId !== binding.installationId)
             )
               return yield* Effect.fail(fail('conflict'));
@@ -785,12 +821,20 @@ export function portableCreation(input: PortableCreateOptions & { readonly accou
             const custody = Context.get(custodyScope, ClientKeyCustody);
             yield* custody.create();
             let wrapped: ClientWrappedKey[] =
-              current.wrapped.length === 3 ? current.wrapped.map((row) => ({ ...row })) : [];
+              current.wrapped.length === CLIENT_IDENTITY_PURPOSES.length
+                ? current.wrapped.map((row) => ({ ...row }))
+                : [];
             if (wrapped.length === 0) {
               const packet = yield* Effect.fromResult(
                 credentialPacket(binding, offer, keys.credential)
               ).pipe(Effect.mapError(() => fail('corrupt')));
-              wrapped = yield* wrapIdentity(custody, keys.signing, keys.encryption, packet);
+              wrapped = yield* wrapIdentity(
+                custody,
+                keys.signature,
+                keys.signing,
+                keys.encryption,
+                packet
+              );
               packet.fill(0);
             }
             if (current.phase === 'prepared') {
@@ -812,7 +856,14 @@ export function portableCreation(input: PortableCreateOptions & { readonly accou
               current = (yield* installations.read())!;
             }
             if (current.phase !== 'ready') return yield* Effect.fail(fail('identity_lost'));
-            yield* writeInitialRequest(stores, binding, offer, device, keys.credential);
+            yield* writeInitialRequest(
+              stores,
+              binding,
+              offer,
+              device,
+              ledgerSigner,
+              keys.credential
+            );
             const epochBlob = yield* sealEpochKey(custody, binding, keys.epoch);
             const keyScope = yield* Layer.build(
               indexedDbClientKeyStores({
@@ -824,6 +875,7 @@ export function portableCreation(input: PortableCreateOptions & { readonly accou
                   Layer.mergeAll(
                     Layer.succeed(DeviceIdentity, {
                       signer: device,
+                      ledgerSigner,
                       encryptionKeyPair: device.encryption,
                     }),
                     Layer.succeed(WorkspaceScope, { genesis })
@@ -893,6 +945,7 @@ export function portableCreation(input: PortableCreateOptions & { readonly accou
               }
             }
           } finally {
+            keys.signature.fill(0);
             keys.signing.fill(0);
             keys.encryption.fill(0);
             keys.credential.fill(0);

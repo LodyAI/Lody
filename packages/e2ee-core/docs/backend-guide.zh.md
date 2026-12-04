@@ -4,11 +4,11 @@
 
 你需要三种远端能力，任何技术栈都可以（HTTP、Convex、Durable Objects、Postgres 服务等）。库从不把密钥或权限托付给这些服务器：它们返回的一切都由客户端重新验证。以下规则的作用，是让服务器无法被用于刷量、重放或隐藏投递状态，并让诚实的服务器行为一致。
 
-| 能力 | 客户端端口 | 服务器需要账本视图吗？ | 合同辅助 |
-| --- | --- | --- | --- |
-| 账本日志 | `LedgerLog`、`LedgerFeedSource` | 不需要（与内容无关） | — |
-| 密钥邮箱 | `KeyMailbox` | **需要**，用于检查资格 | `@lody/e2ee-core/host` |
-| 纪元暂存 | `EpochStagingStore` | 不需要 | `@lody/e2ee-core/host` |
+| 能力     | 客户端端口                      | 服务器需要账本视图吗？ | 合同辅助               |
+| -------- | ------------------------------- | ---------------------- | ---------------------- |
+| 账本日志 | `LedgerLog`、`LedgerFeedSource` | 不需要（与内容无关）   | —                      |
+| 密钥邮箱 | `KeyMailbox`                    | **需要**，用于检查资格 | `@lody/e2ee-core/host` |
+| 纪元暂存 | `EpochStagingStore`             | 不需要                 | `@lody/e2ee-core/host` |
 
 `@lody/e2ee-core/host` 与平台无关（不依赖 Node API），可在后端内运行。邮箱规则的完整可运行参考实现是 `@lody/e2ee-core/adapters/node-sqlite` 中的 `makeSqliteKeyMailbox`（`src/adapters/node-sqlite/reference-mailbox-host.ts`）。
 
@@ -26,7 +26,7 @@
 
 Loro / Durable Streams 直接提供这些能力：`@lody/e2ee-core/adapters/loro-streams` 中的适配器使用带 offset CAS 的控制流和 u32be 分帧记录。
 
-应用层账本宿主必须先验证签名、权限与父节点，并按成员实例持久限制自助设备操作（每滚动小时 10 条、每 24 小时 30 条）。首次 CAS 派发前预留，未知结果保留预留，相同原始记录不重复扣额；管理操作不计入。返回 `self-service-rate-limited` 与绝对毫秒时间 `retryAt`。公开参考实现是 Lab `control-gateway.ts` 的 SQLite 配额；私有 Cloud 的实现与部署须独立验证。见[控制面可用性](../../../specs/e2ee/control-plane-availability.zh.md)。
+应用层账本宿主按以下顺序处理一次追加。(1) 用 `parseLedgerAppend` 解析请求体：`u32be` 长度加确切记录；仅准入记录（tag 1 或 tag 4）随后再带 `u32be` 长度加确切持有证据（不超过 16 KiB）。(2) 按已验证历史验证签名、权限与父节点，并运行 `verifyAppendEvidence`：证据摘要必须等于记录的 `possessionDigest`，其签名必须覆盖记录自身的字段；其它记录不得携带证据。(3) 在同一个事务里持久保存确切证据（保留到工作区生命周期结束），并为 tag 4、5、12 预留自助字节配额（`selfServiceChargeBytes`、`selfServiceRetryAt`；默认每个成员身份每滚动小时 96 KiB、每 24 小时 256 KiB）；预留被拒时不保存证据。同一份原件只计一次是宿主的义务：按原件的确切字节去重，不能按记录哈希，因为同一正文可以有两份合法签名。结果未知时保留预留；检查点和管理操作不计入。(4) 尝试 CAS 追加。拒绝时返回 `self-service-rate-limited` 与绝对毫秒时间 `retryAt`。公开参考实现是 Lab `control-gateway.ts` 的 SQLite 存储；私有 Cloud 的实现与部署须独立验证。见[控制面可用性](../../../specs/e2ee/control-plane-availability.zh.md)。
 
 ## 2. 密钥邮箱
 

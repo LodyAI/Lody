@@ -509,6 +509,33 @@ describe('independently encoded recovery vault', () => {
       Effect.map((error) => (error as { code?: string }).code)
     );
 
+  it('a disposed recovery identity can no longer sign ledger records, device objects or transport messages, even through effects built before dispose', async () => {
+    const { importRecoveryIdentity, disposeRecoveryIdentity } =
+      await import('../src/internal/recovery/identity');
+    const identity = await Effect.runPromise(importRecoveryIdentity(vectorPackage()));
+    const borrowed = identity.ledgerSigner;
+    const message = new TextEncoder().encode('after dispose');
+    const domain = new TextEncoder().encode('lody-e2ee/test/v1\0');
+    expect((await Effect.runPromise(borrowed.signDevice(domain, message))).length).toBe(96);
+    expect((await Effect.runPromise(identity.sign(message))).toBytes().length).toBe(64);
+    // Built while open, run only after dispose (as a retry would).
+    const pending = [
+      borrowed.signDevice(domain, message),
+      borrowed.signControl(domain, message),
+      identity.sign(message),
+    ] as const;
+    await Effect.runPromise(disposeRecoveryIdentity(identity));
+    for (const effect of [
+      ...pending,
+      borrowed.signDevice(domain, message),
+      borrowed.signControl(domain, message),
+      identity.sign(message),
+    ])
+      expect(await Effect.runPromise(failureCode(effect as Effect.Effect<unknown, unknown>))).toBe(
+        'closed'
+      );
+  });
+
   it('imports R only when the package seeds reproduce its deviceId and public keys', async () => {
     const { importRecoveryIdentity, disposeRecoveryIdentity } =
       await import('../src/internal/recovery/identity');
@@ -684,6 +711,7 @@ describe('recovery admission during an undelivered epoch', () => {
     'readback-failure',
     'native-failure',
     'unavailable',
+    'checkpoint',
   ] as const)('restores only authenticated committed keys: %s', async (mode) => {
     const { envelopeFixture } = await import('./keys/fixture');
     const { Bytes, makeWorkspaceRecovery } = await import('@lody/e2ee-core');
@@ -706,6 +734,20 @@ describe('recovery admission during an undelivered epoch', () => {
     const { prepareLedgerRecord: prepareRecord } = await import('@lody/e2ee-core/protocol');
     const ok = Result.getOrThrow;
     const f = envelopeFixture();
+    if (mode === 'checkpoint') {
+      const { testDevice, admitDeviceOperation } = await import('./ledger-devices');
+      for (let n = 110; f.records().length < 127; n++) {
+        const device = testDevice(n);
+        f.append(
+          admitDeviceOperation(device, {
+            genesis: f.context.genesis.toBytes(),
+            membershipId: new Uint8Array(16).fill(10),
+            kind: 'personal',
+          })
+        );
+        if (f.records().length < 127) f.append([5, device.deviceId.toBytes()]);
+      }
+    }
     const records: Uint8Array[] = f.records();
     const view = () =>
       ok(
@@ -735,17 +777,16 @@ describe('recovery admission during an undelivered epoch', () => {
           const reference = yield* vault.upload(bundle);
           yield* vault.reserve(reference);
           wipeRecoveryPackage(bundle);
-          const admit = yield* prepareDeviceAdmission({
+          const { command: admit } = yield* prepareDeviceAdmission({
             genesis: f.context.genesis,
             membershipId: ok(Bytes.membershipId(new Uint8Array(16).fill(10))),
-            encryptionPublicKey: identity.encryptionPublicKey,
             kind: 'recovery',
-            signer: identity,
+            signer: identity.ledgerSigner,
           });
           records.push(
             yield* signLedgerRecord(
-              ok(prepareLedgerCommand(view(), f.owner.publicKey, admit)),
-              f.owner.signer
+              ok(prepareLedgerCommand(view(), f.owner.deviceId, admit)),
+              f.owner.ledgerSigner
             )
           );
           const envelopes = new Map<number, Uint8Array>();
@@ -782,11 +823,13 @@ describe('recovery admission during an undelivered epoch', () => {
             const body = ok(
               encodeCbor([
                 view().head.toBytes(),
-                f.owner.raw,
+                f.owner.deviceId.toBytes(),
                 op as import('../src/internal/foundation/cbor').CborValue,
               ])
             );
-            records.push(yield* signLedgerRecord(ok(prepareRecord(view(), body)), f.owner.signer));
+            records.push(
+              yield* signLedgerRecord(ok(prepareRecord(view(), body)), f.owner.ledgerSigner)
+            );
             if (mode !== 'missing') {
               const frame = yield* prepareEpochEnvelope({
                 context: {
@@ -808,7 +851,7 @@ describe('recovery admission during an undelivered epoch', () => {
             const body = ok(
               encodeCbor([
                 view().head.toBytes(),
-                f.owner.raw,
+                f.owner.deviceId.toBytes(),
                 [
                   7,
                   2,
@@ -824,7 +867,9 @@ describe('recovery admission during an undelivered epoch', () => {
                 ],
               ])
             );
-            records.push(yield* signLedgerRecord(ok(prepareRecord(view(), body)), f.owner.signer));
+            records.push(
+              yield* signLedgerRecord(ok(prepareRecord(view(), body)), f.owner.ledgerSigner)
+            );
           }
           if (mode === 'unavailable') envelopes.clear();
           const installed = new Map<number, Uint8Array>();
@@ -833,7 +878,7 @@ describe('recovery admission during an undelivered epoch', () => {
             local: stores.local,
             genesis: f.context.genesis,
             membershipId: ok(Bytes.membershipId(new Uint8Array(16).fill(10))),
-            personalSigner: f.owner.signer,
+            personalSigner: f.owner.ledgerSigner,
             ledger: () => Effect.sync(view),
             trust: {
               source: 'synthetic',
@@ -876,9 +921,8 @@ describe('recovery admission during an undelivered epoch', () => {
           });
           const personal = {
             ...f.ed(23).signer,
-            encryptionPublicKey: ok(
-              Bytes.encryptionPublicKey(deriveXWingPublicKey(new Uint8Array(32).fill(23))!)
-            ),
+            encryptionPublicKey: f.ed(23).encryptionPublicKey,
+            ledgerSigner: f.ed(23).ledgerSigner,
           };
           const restore = () =>
             workflow.restoreFromRecovery({
@@ -928,13 +972,28 @@ describe('recovery admission during an undelivered epoch', () => {
             }
             return;
           }
+          const complete = mode === 'complete' || mode === 'checkpoint';
           expect(restored.outcome).toBe('Committed');
           expect(admitted).toBe(true);
-          expect(restored.partialEpochKey).toBe(mode !== 'complete');
-          expect(restored.epoch).toBe(mode === 'complete' || mode === 'intermediate' ? 1 : 0);
+          expect(restored.partialEpochKey).toBe(!complete);
+          expect(restored.epoch).toBe(complete || mode === 'intermediate' ? 1 : 0);
           expect([...installed.keys()].sort()).toEqual(
-            mode === 'complete' || mode === 'intermediate' ? [0, 1] : [0]
+            complete || mode === 'intermediate' ? [0, 1] : [0]
           );
+          if (mode === 'checkpoint') {
+            const { decodeRecord } = yield* Effect.promise(
+              () => import('@lody/e2ee-core/protocol')
+            );
+            const checkpoint = ok(decodeRecord(records[129]!)).body;
+            expect(checkpoint.type === 'ordinary' && checkpoint.operation.type).toBe('checkpoint');
+            expect(
+              checkpoint.type === 'ordinary' &&
+                Buffer.from(checkpoint.signer.toBytes()).equals(
+                  Buffer.from(identity.ledgerSigner.deviceId)
+                )
+            ).toBe(true);
+            expect(records).toHaveLength(131);
+          }
         })
       )
     );
@@ -1014,7 +1073,7 @@ describe('recovery admission during an undelivered epoch', () => {
             local: countedLocal,
             genesis: f.context.genesis,
             membershipId: ok(Bytes.membershipId(new Uint8Array(16).fill(10))),
-            personalSigner: f.owner.signer,
+            personalSigner: f.owner.ledgerSigner,
             ledger: () => Effect.sync(view),
             trust: {
               source: 'synthetic',
@@ -1179,7 +1238,7 @@ describe('recovery admission during an undelivered epoch', () => {
             local: stores.local,
             genesis: f.context.genesis,
             membershipId: ok(Bytes.membershipId(new Uint8Array(16).fill(10))),
-            personalSigner: f.owner.signer,
+            personalSigner: f.owner.ledgerSigner,
             ledger: () => Effect.sync(view),
             trust: {
               source: 'synthetic',
@@ -1202,6 +1261,7 @@ describe('recovery admission during an undelivered epoch', () => {
                 personal: {
                   ...f.owner.signer,
                   encryptionPublicKey: ok(Bytes.encryptionPublicKey(bundle.encryptionPublic)),
+                  ledgerSigner: f.owner.ledgerSigner,
                 },
                 submitOriginalAsRecovery: () => Effect.die('unexpected submit'),
               })

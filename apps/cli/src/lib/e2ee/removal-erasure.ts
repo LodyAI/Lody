@@ -132,7 +132,7 @@ export const recordRemovalReceipt = Effect.fnUntraced(function* (options: {
   const current = yield* options.custody.openDevice(genesis);
   if (
     hex(current.publicKey.toBytes()) !== options.signingPublicKey ||
-    (yield* options.custody.deviceCredential(genesis, current.publicKey)) !== options.credential
+    (yield* options.custody.deviceCredential(genesis, current.deviceId)) !== options.credential
   )
     return false;
 

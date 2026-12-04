@@ -1,4 +1,3 @@
-import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,66 +6,69 @@ import { startDevServer } from '@loro-dev/sqlite-riverrun';
 import { StreamsClient } from '@loro-dev/streams-client';
 import { Bytes } from '@lody/e2ee-core';
 import { deriveXWingPublicKey } from '@lody/e2ee-core/internal';
-import { encodeCbor, type CborValue } from '@lody/e2ee-core/protocol';
-import { hashRecordBytes, verifyLedger } from '@lody/e2ee-core/protocol';
-import { frameLedgerRecord } from '@lody/e2ee-core/protocol';
+import {
+  extendLedger,
+  hashRecordBytes,
+  prepareLedgerCommand,
+  signLedgerRecord,
+  verifyLedger,
+  type LedgerView,
+} from '@lody/e2ee-core/protocol';
+import { frameLedgerRecord, parseLedgerAppend } from '@lody/e2ee-core/protocol';
 import { expect } from 'vitest';
+import {
+  genesisBody,
+  initialDeclaration,
+  ordinaryBody,
+  signRecord,
+  testDevice,
+} from '../../e2ee-core/test/ledger-devices';
 const ok = Result.getOrThrow;
 export const xwingPk = (n: number) =>
   ok(Bytes.encryptionPublicKey(deriveXWingPublicKey(new Uint8Array(32).fill(n))!));
-/** Synthetic account and signing seed, real Ed25519 and public protocol codec. */
+/** Synthetic account and seeds, real ledger v2 signatures and public protocol codec. */
 export function history(syntheticSigningSeed = 51) {
-  const key = createPrivateKey({
-    key: Buffer.concat([
-      Buffer.from('302e020100300506032b657004220420', 'hex'),
-      Buffer.alloc(32, syntheticSigningSeed),
-    ]),
-    format: 'der',
-    type: 'pkcs8',
+  const device = testDevice(syntheticSigningSeed, {
+    encryptionSeed: syntheticSigningSeed === 51 ? 54 : syntheticSigningSeed,
   });
-  const publicKey = new Uint8Array(
-    createPublicKey(key).export({ format: 'der', type: 'spki' }).subarray(-32)
+  const owner = Object.freeze({
+    ...device.signer,
+    ledgerSigner: device.ledgerSigner,
+    deviceId: device.deviceId,
+  });
+  const genesis = signRecord(
+    device,
+    genesisBody(
+      device,
+      new Uint8Array(32).fill(52),
+      new Uint8Array(16).fill(53),
+      new Uint8Array(32).fill(55)
+    )
   );
-  const owner = {
-    publicKey: ok(Bytes.signingPublicKey(publicKey)),
-    sign: (message: Uint8Array) =>
-      Effect.sync(() => ok(Bytes.signature(new Uint8Array(sign(null, message, key))))),
-  };
-  const signed = (body: readonly CborValue[]) =>
-    ok(
-      encodeCbor([
-        body,
-        new Uint8Array(
-          sign(null, Buffer.concat([Buffer.from('lody-e2ee/sig/v1\0'), ok(encodeCbor(body))]), key)
-        ),
-      ])
-    );
-  const genesis = signed([
-    1,
-    1,
-    publicKey,
-    new Uint8Array(32).fill(52),
-    new Uint8Array(16).fill(53),
-    xwingPk(54).toBytes(),
-    new Uint8Array(32).fill(55),
-  ]);
   const anchor = ok(Bytes.genesisHash(hashRecordBytes(genesis).toBytes()));
-  const rotate = signed([
-    hashRecordBytes(genesis).toBytes(),
-    publicKey,
-    [7, 1, new Uint8Array(32).fill(56), new Uint8Array(72).fill(57)],
-  ]);
-  const records = [genesis, rotate];
-  const checkpoint = { head: hashRecordBytes(rotate), length: 2 };
+  const declaration = initialDeclaration(genesis, device);
+  const rotate = signRecord(
+    device,
+    ordinaryBody(hashRecordBytes(declaration).toBytes(), device, [
+      7,
+      1,
+      new Uint8Array(32).fill(56),
+      new Uint8Array(72).fill(57),
+    ])
+  );
+  const records = [genesis, declaration, rotate];
+  const checkpoint = { head: hashRecordBytes(rotate), length: 3 };
   const view = ok(verifyLedger({ anchor, records, checkpoint }));
   return {
     genesis,
+    declaration,
     anchor,
     rotate,
     records,
     checkpoint,
     view,
     owner,
+    device,
     membership: ok(Bytes.membershipId(new Uint8Array(16).fill(53))),
   };
 }
@@ -126,3 +128,36 @@ export function options(
     stream,
   };
 }
+/** What a host stores for one append: the record frame only; admission evidence is kept apart. */
+export function recordOnly<T extends { readonly part: { readonly body: Uint8Array } }>(
+  input: T
+): T {
+  const { record } = ok(parseLedgerAppend(input.part.body));
+  return { ...input, part: { ...input.part, body: ok(frameLedgerRecord(record)) } };
+}
+/** The record an append request carries. */
+export const appendedRecord = (input: { readonly part: { readonly body: Uint8Array } }) =>
+  ok(parseLedgerAppend(input.part.body)).record;
+/** Appends the mandatory position-1 `[9, [1, 2]]` declaration to a genesis-only view. */
+export const withInitialDeclaration = (
+  view: LedgerView,
+  deviceId: Parameters<typeof prepareLedgerCommand>[1],
+  ledgerSigner: Parameters<typeof signLedgerRecord>[1]
+) =>
+  Effect.gen(function* () {
+    const record = yield* signLedgerRecord(
+      ok(
+        prepareLedgerCommand(view, deviceId, {
+          _tag: 'DeclareCapabilities',
+          capabilities: [1, 2],
+        })
+      ),
+      ledgerSigner
+    );
+    return {
+      record,
+      view: ok(
+        extendLedger(view, [record], { head: hashRecordBytes(record), length: view.length + 1 })
+      ),
+    };
+  });

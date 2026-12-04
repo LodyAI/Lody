@@ -59,6 +59,8 @@ const Submission = Schema.Struct({
   version: Schema.Literal(1),
   revision: Schema.Int,
   record: Schema.NullOr(Schema.Uint8Array),
+  /** Possession evidence journaled with an admission original. */
+  evidence: Schema.optionalKey(Schema.NullOr(Schema.Uint8Array)),
   outcome: Schema.NullOr(Schema.Literals(['Committed', 'Conflict'])),
   checkpoint: Schema.NullOr(Checkpoint),
 });
@@ -67,6 +69,7 @@ const Binding = Schema.Struct({
   workspaceId: Schema.String,
   genesis: Schema.String,
   device: Schema.String,
+  deviceId: Schema.String,
   installationId: Schema.String,
 });
 const Pairing = Schema.Struct({
@@ -178,6 +181,7 @@ const submissionRow = (value: unknown) =>
     if (
       !integer(r.revision) ||
       (r.record !== null && !blob(r.record, 8192)) ||
+      (r.evidence != null && (r.record === null || !blob(r.evidence, 16384))) ||
       (r.outcome !== null && (r.record === null || r.checkpoint === null)) ||
       (r.revision === 0 && (r.record !== null || r.outcome !== null || r.checkpoint !== null)) ||
       (r.revision > 0 && r.record === null && r.checkpoint === null) ||
@@ -191,6 +195,7 @@ const sameBinding = (a: typeof Binding.Type, b: typeof Binding.Type) =>
   a.workspaceId === b.workspaceId &&
   a.genesis === b.genesis &&
   a.device === b.device &&
+  a.deviceId === b.deviceId &&
   a.installationId === b.installationId;
 const pairingId = (b: typeof Binding.Type, purpose: string, session: string) =>
   JSON.stringify([
@@ -353,7 +358,71 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
           throw failure('EpochWriteObservations', 'corrupt');
         return new Uint8Array(value);
       };
+      const upgradeKey = 'upgrade-halt';
+      const upgradeHalt = (value: unknown) => {
+        if (value === undefined) return null;
+        const row = value as { position?: unknown; head?: unknown } | null;
+        const head = Bytes.recordHash(row?.head);
+        if (
+          typeof row?.position !== 'number' ||
+          !Number.isSafeInteger(row.position) ||
+          row.position < 0 ||
+          Result.isFailure(head)
+        )
+          throw failure('LedgerPinStore', 'corrupt');
+        return { position: row.position, head: head.success };
+      };
+      let prefetchedHalt: ReturnType<typeof upgradeHalt> | undefined;
       const pins = LedgerPinStore.of({
+        upgradeRequired: {
+          read: () => {
+            const prefetched = prefetchedHalt;
+            prefetchedHalt = undefined;
+            return prefetched !== undefined
+              ? Effect.succeed(prefetched)
+              : run<ReturnType<typeof upgradeHalt>>(
+                  'LedgerPinStore',
+                  ['meta'],
+                  'readonly',
+                  (tx, done) =>
+                    tx.request(tx.store('meta').get(upgradeKey), (value) =>
+                      done(upgradeHalt(value))
+                    )
+                );
+          },
+          record: (halt) =>
+            attempt('LedgerPinStore', () => {
+              if (!Number.isSafeInteger(halt.position) || halt.position < 0)
+                return Effect.fail(failure('LedgerPinStore', 'corrupt'));
+              const stored = { position: halt.position, head: halt.head.toBytes() };
+              return run<void>('LedgerPinStore', ['meta'], 'readwrite', (tx, done) =>
+                tx.request(tx.store('meta').get(upgradeKey), (value) => {
+                  const before = upgradeHalt(value);
+                  if (before !== null && before.position <= halt.position) {
+                    done(undefined);
+                    return;
+                  }
+                  tx.request(tx.store('meta').put(stored, upgradeKey), () =>
+                    tx.request(tx.store('meta').get(upgradeKey), (saved) => {
+                      const checked = upgradeHalt(saved);
+                      if (checked?.position !== halt.position || !checked.head.equals(halt.head))
+                        throw failure('LedgerPinStore', 'corrupt');
+                      done(undefined);
+                    })
+                  );
+                })
+              );
+            }),
+          clear: () =>
+            run<void>('LedgerPinStore', ['meta'], 'readwrite', (tx, done) =>
+              tx.request(tx.store('meta').delete(upgradeKey), () =>
+                tx.request(tx.store('meta').get(upgradeKey), (saved) => {
+                  if (upgradeHalt(saved) !== null) throw failure('LedgerPinStore', 'corrupt');
+                  done(undefined);
+                })
+              )
+            ),
+        },
         writeGrace: {
           read: () =>
             run<Uint8Array | null>('EpochWriteObservations', ['meta'], 'readonly', (tx, done) =>
@@ -389,8 +458,14 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
             }),
         },
         read: () =>
-          run<typeof Pin.Type>('LedgerPinStore', ['pin'], 'readonly', (tx, done) =>
-            tx.request(tx.store('pin').get(0), (v) => done(pinRow(v)))
+          run<typeof Pin.Type>('LedgerPinStore', ['pin', 'meta'], 'readonly', (tx, done) =>
+            tx.request(tx.store('meta').get(upgradeKey), (halt) => {
+              prefetchedHalt = upgradeHalt(halt);
+              setTimeout(() => {
+                prefetchedHalt = undefined;
+              }, 0);
+              tx.request(tx.store('pin').get(0), (v) => done(pinRow(v)));
+            })
           ).pipe(
             Effect.map((r) => {
               pinRevision = r.revision;
@@ -451,6 +526,29 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
               const r = feedRow(v);
               done(r.tail ? copyTail('LedgerFeedStore', r.tail) : null);
             })
+          ),
+        recordAt: (count) =>
+          attempt('LedgerFeedStore', () =>
+            run<Uint8Array | null>('LedgerFeedStore', ['feed', 'records'], 'readonly', (tx, done) =>
+              tx.request(tx.store('feed').get(0), (v) => {
+                const r = feedRow(v);
+                if (
+                  !r.origin ||
+                  !r.tail ||
+                  !integer(count) ||
+                  count <= r.originCount ||
+                  count > r.tail.count
+                ) {
+                  done(null);
+                  return;
+                }
+                tx.request(tx.store('records').get(count), (record) => {
+                  if (!(record instanceof Uint8Array) || !blob(record, 8192))
+                    throw failure('LedgerFeedStore', 'corrupt');
+                  done(new Uint8Array(record));
+                });
+              })
+            )
           ),
         load: (maxRecords) =>
           attempt('LedgerFeedStore', () => {
@@ -696,6 +794,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
             a.revision === b.revision &&
             a.outcome === b.outcome &&
             sameBytes(a.record, b.record) &&
+            sameBytes(a.evidence ?? null, b.evidence ?? null) &&
             sameCheckpoint(a.checkpoint, b.checkpoint),
           () => done(undefined),
           'SubmissionJournal'
@@ -755,21 +854,26 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
                 const r = submissionRow(v);
                 done({
                   record: r.record === null ? null : new Uint8Array(r.record),
+                  evidence: r.evidence == null ? null : new Uint8Array(r.evidence),
                   outcome: r.outcome,
                   checkpoint: publicCheckpoint(r.checkpoint),
                 });
               })
             );
           }),
-        prepare: (anchor, input) =>
+        prepare: (anchor, input, evidenceInput) =>
           attempt('SubmissionJournal', () => {
             checkAnchor(anchor);
             const record = ownedRecord(input);
+            if (evidenceInput !== null && !blob(evidenceInput, 16384))
+              throw failure('SubmissionJournal', 'corrupt');
+            const evidence = evidenceInput && new Uint8Array(evidenceInput);
             return submission<number | null>((tx, done) =>
               tx.request(tx.store('submission').get(0), (v) => {
                 const r = submissionRow(v);
                 if (r.record !== null) {
-                  if (!bytesEqual(r.record, record)) throw failure('SubmissionJournal', 'conflict');
+                  if (!bytesEqual(r.record, record) || !sameBytes(r.evidence ?? null, evidence))
+                    throw failure('SubmissionJournal', 'conflict');
                   done(null);
                   return;
                 }
@@ -779,6 +883,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
                     ...r,
                     revision: nextRevision('SubmissionJournal', r.revision),
                     record,
+                    evidence,
                     outcome: null,
                   },
                   () => done(r.revision + 1)
@@ -816,6 +921,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
                     ...r,
                     revision: nextRevision('SubmissionJournal', r.revision),
                     record: null,
+                    evidence: null,
                     outcome: null,
                   },
                   () => done(true)
@@ -839,6 +945,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
                     ...r,
                     revision: nextRevision('SubmissionJournal', r.revision),
                     record: null,
+                    evidence: null,
                     outcome: null,
                   },
                   done
@@ -850,7 +957,8 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
       const ownBinding = (binding: ClientCustodyBinding) =>
         parse('ClientPairingOriginalStore', () => {
           const g = Result.getOrThrow(Bytes.genesisHash(binding.genesis.toBytes())),
-            device = Result.getOrThrow(Bytes.signingPublicKey(binding.device.toBytes()));
+            device = Result.getOrThrow(Bytes.signingPublicKey(binding.device.toBytes())),
+            deviceId = Result.getOrThrow(Bytes.deviceId(binding.deviceId.toBytes()));
           if (
             binding.accountId !== bound.accountId ||
             binding.workspaceId !== bound.workspaceId ||
@@ -861,6 +969,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
           const raw = {
             ...bound,
             device: keyId(device.toBytes()),
+            deviceId: keyId(deviceId.toBytes()),
             installationId: binding.installationId,
           };
           return {
@@ -870,6 +979,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
               workspaceId: bound.workspaceId,
               genesis: g,
               device,
+              deviceId,
               installationId: binding.installationId,
             },
           };

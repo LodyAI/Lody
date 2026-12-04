@@ -210,6 +210,8 @@ export const makeOwnedPersonalDeviceHost = Effect.fnUntraced(function* <E>(
           call(raw.keyPending(...args)),
         status: () => call(raw.status()),
         execute: (...args: Parameters<RawSession['execute']>) => call(raw.execute(...args)),
+        currentDeviceId: (...args: Parameters<RawSession['currentDeviceId']>) =>
+          call(raw.currentDeviceId(...args)),
         resume: () => call(raw.resume()),
         acknowledge: (...args: Parameters<RawSession['acknowledge']>) =>
           call(raw.acknowledge(...args)),

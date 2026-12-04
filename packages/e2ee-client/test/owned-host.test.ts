@@ -17,6 +17,8 @@ import {
   hashRecordBytes,
   prepareEpochEnvelope,
   prepareLedgerCommand,
+  evidenceKeyBundle,
+  possessionDigestOf,
   signLedgerRecord,
   signLedgerSnapshot,
   verifyLedger,
@@ -469,21 +471,14 @@ describe('makePersonalWorkspaceRuntime contentStreamsToken', () => {
           if (exchange.action === 'begin' && !invitationHex) {
             const parsed = decodePersonalRequest(exchange.requestHex);
             const proposal = Result.getOrThrow(
-              prepareLedgerCommand(view(), f.owner.publicKey, {
+              prepareLedgerCommand(view(), f.owner.deviceId, {
                 _tag: 'AdmitDevice',
                 kind: 'personal',
-                signingPublicKey: Result.getOrThrow(
-                  Bytes.signingPublicKey(unhex(parsed.signingPublicKey))
-                ),
-                encryptionPublicKey: Result.getOrThrow(
-                  Bytes.encryptionPublicKey(unhex(parsed.encryptionPublicKey))
-                ),
-                possessionSignature: Result.getOrThrow(
-                  Bytes.signature(unhex(parsed.possessionSignature))
-                ),
+                keyBundle: Result.getOrThrow(evidenceKeyBundle(unhex(parsed.possessionEvidence))),
+                possessionDigest: possessionDigestOf(unhex(parsed.possessionEvidence)),
               })
             );
-            records.push(yield* signLedgerRecord(proposal, f.owner.signer));
+            records.push(yield* signLedgerRecord(proposal, f.owner.ledgerSigner));
             const signed = yield* signLedgerSnapshot({
               signer: f.owner.signer,
               ledger: () => Effect.succeed(view()),

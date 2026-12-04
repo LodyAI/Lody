@@ -1,4 +1,3 @@
-import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { runOwnedChild } from './native-child';
@@ -16,39 +15,24 @@ import { contentPermissions, hashRecordBytes, verifyLedger } from '@lody/e2ee-co
 import {
   signGenesisRecord,
   prepareDeviceAdmission,
-  prepareJoinRequest,
+  prepareMemberJoin,
   prepareLedgerCommand,
 } from '@lody/e2ee-core/protocol';
 import { prepareLedgerRecord, signLedgerRecord } from '@lody/e2ee-core/protocol';
 import { makeSqliteKeyMailbox } from '@lody/e2ee-core/adapters/node-sqlite';
 import { makeSqliteProtectedEpochKeys } from '@lody/e2ee-core/internal';
 import { makeSqliteKeyDistribution } from '@lody/e2ee-core/internal';
+import { withInitialDeclaration } from './ledger-fixture';
 import { runLabKeyRound, LabKeyRoundError } from '../src/platform/key-round';
 import { makeLabMailboxRemote } from '../src/platform/key-mailbox';
 import { makeLabJoinMailbox, labJoinWire } from '../src/platform/join-mailbox';
 import { makeAuthenticatedLabMailbox } from './authenticated-mailbox-fixture';
 import { labSyntheticProtector } from '../src/platform/synthetic-protection';
+import { testDevice } from '../../e2ee-core/test/ledger-devices';
 const ok = Result.getOrThrow;
-const signer = (seed: number) => {
-  const privateKey = createPrivateKey({
-    key: Buffer.concat([
-      Buffer.from('302e020100300506032b657004220420', 'hex'),
-      Buffer.alloc(32, seed),
-    ]),
-    format: 'der',
-    type: 'pkcs8',
-  });
-  return {
-    publicKey: ok(
-      Bytes.signingPublicKey(
-        new Uint8Array(
-          createPublicKey(privateKey).export({ format: 'der', type: 'spki' }).subarray(-32)
-        )
-      )
-    ),
-    sign: (message: Uint8Array) =>
-      Effect.sync(() => ok(Bytes.signature(new Uint8Array(sign(null, message, privateKey))))),
-  };
+const signer = (seed: number, encryptionPublicKey?: Uint8Array) => {
+  const device = testDevice(seed, encryptionPublicKey ? { encryptionPublicKey } : {});
+  return { ...device, sign: device.signer.sign };
 };
 describe('Lab finite key rounds using public HPKE/SQLite/HTTP owners', () => {
   it('delivers original epoch0/1 envelopes over HTTP, reopens installation/report and restores history from only the latest key; Recovery cannot send', async () => {
@@ -64,8 +48,8 @@ describe('Lab finite key rounds using public HPKE/SQLite/HTTP owners', () => {
     const ownerPair = managedOwner.encryption;
     const ownerEncryptionPublicKey = managedOwner.enc;
     const encryptionPublicKey = managedPair.enc;
-    const owner = signer(101),
-      recovery = signer(102),
+    const owner = signer(101, ownerEncryptionPublicKey.toBytes()),
+      recovery = signer(102, encryptionPublicKey.toBytes()),
       membershipId = ok(Bytes.membershipId(new Uint8Array(16).fill(103)));
     const key = ok(Bytes.epochKey(new Uint8Array(32).fill(104)));
     const file = (name: string) => join(dir, `${name}.sqlite`);
@@ -75,9 +59,8 @@ describe('Lab finite key rounds using public HPKE/SQLite/HTTP owners', () => {
         signGenesisRecord({
           userId: ok(Bytes.userId(new Uint8Array(32).fill(105))),
           membershipId,
-          encryptionPublicKey: ownerEncryptionPublicKey,
           initialKey: key,
-          signer: owner,
+          signer: owner.ledgerSigner,
         })
       );
       const records: Uint8Array[] = [genesis.record];
@@ -98,18 +81,27 @@ describe('Lab finite key rounds using public HPKE/SQLite/HTTP owners', () => {
         }
         return cachedView;
       };
+      records.push(
+        (
+          await Effect.runPromise(
+            withInitialDeclaration(view(), owner.deviceId, owner.ledgerSigner)
+          )
+        ).record
+      );
       const command = await Effect.runPromise(
         prepareDeviceAdmission({
           genesis: genesis.genesis,
           membershipId,
-          encryptionPublicKey,
           kind: 'recovery',
-          signer: recovery,
+          signer: recovery.ledgerSigner,
         })
       );
       records.push(
         await Effect.runPromise(
-          signLedgerRecord(ok(prepareLedgerCommand(view(), owner.publicKey, command)), owner)
+          signLedgerRecord(
+            ok(prepareLedgerCommand(view(), owner.deviceId, command.command)),
+            owner.ledgerSigner
+          )
         )
       );
       // Explicit synthetic device export for this OS-child fixture only, file0600.
@@ -173,13 +165,12 @@ describe('Lab finite key rounds using public HPKE/SQLite/HTTP owners', () => {
               expect(unauthenticated.failure.code).toBe('unauthorized');
             const ownerSession = yield* http.authenticate(owner);
             const receiverSession = yield* http.authenticate(recovery);
-            const recoveryJoin = yield* prepareJoinRequest({
+            const recoveryJoin = yield* prepareMemberJoin({
               genesis: genesis.genesis,
               requestId: ok(Bytes.requestId(new Uint8Array(16).fill(147))),
               userId: ok(Bytes.userId(new Uint8Array(32).fill(148))),
-              encryptionPublicKey,
               expiresAt: null,
-              signer: recovery,
+              signer: recovery.ledgerSigner,
             });
             const deniedJoin = yield* Effect.promise(() =>
               receiverSession.fetch(http.url.replace('/key-mailbox', '/joins'), {
@@ -219,6 +210,7 @@ describe('Lab finite key rounds using public HPKE/SQLite/HTTP owners', () => {
               mode: 'create',
               genesis: genesis.genesis,
               signer: owner,
+              ledgerSigner: owner.ledgerSigner,
               pair: ownerPair,
               ledger,
               remote,
@@ -281,6 +273,7 @@ describe('Lab finite key rounds using public HPKE/SQLite/HTTP owners', () => {
               mode: 'create',
               genesis: genesis.genesis,
               signer: recovery,
+              ledgerSigner: recovery.ledgerSigner,
               pair,
               ledger,
               remote: receiverRemote,
@@ -443,6 +436,7 @@ describe('Lab finite key rounds using public HPKE/SQLite/HTTP owners', () => {
               mode: 'open',
               genesis: genesis.genesis,
               signer: recovery,
+              ledgerSigner: recovery.ledgerSigner,
               pair,
               ledger,
               remote,
@@ -490,13 +484,13 @@ describe('Lab finite key rounds using public HPKE/SQLite/HTTP owners', () => {
               ok(
                 encodeCbor([
                   view().head.toBytes(),
-                  owner.publicKey.toBytes(),
+                  owner.deviceId.toBytes(),
                   [7, 1, commitment1.toBytes(), packet1],
                 ])
               )
             )
           ),
-          owner
+          owner.ledgerSigner
         )
       );
       records.push(epochOne);
@@ -517,7 +511,7 @@ describe('Lab finite key rounds using public HPKE/SQLite/HTTP owners', () => {
           ok(
             encodeCbor([
               view().head.toBytes(),
-              device.publicKey.toBytes(),
+              device.deviceId.toBytes(),
               [7, 2, commitment2.toBytes(), packet2],
             ])
           )
@@ -566,6 +560,7 @@ describe('Lab finite key rounds using public HPKE/SQLite/HTTP owners', () => {
               mode: 'open',
               genesis: genesis.genesis,
               signer: owner,
+              ledgerSigner: owner.ledgerSigner,
               pair: ownerPair,
               ledger,
               remote: senderRemote,
@@ -625,6 +620,7 @@ describe('Lab finite key rounds using public HPKE/SQLite/HTTP owners', () => {
               mode: 'open',
               genesis: genesis.genesis,
               signer: recovery,
+              ledgerSigner: recovery.ledgerSigner,
               pair,
               ledger,
               remote: receiverRemote,
@@ -648,12 +644,12 @@ describe('Lab finite key rounds using public HPKE/SQLite/HTTP owners', () => {
             records.push(
               yield* signLedgerRecord(
                 ok(
-                  prepareLedgerCommand(view(), owner.publicKey, {
+                  prepareLedgerCommand(view(), owner.deviceId, {
                     _tag: 'RevokeDevice',
-                    target: owner.publicKey,
+                    target: owner.deviceId,
                   })
                 ),
-                owner
+                owner.ledgerSigner
               )
             );
             expect(ok(contentPermissions(view(), owner.publicKey))).toMatchObject({

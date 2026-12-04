@@ -1,18 +1,25 @@
-import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { join } from 'node:path';
+import Database from 'better-sqlite3';
 import { Effect, Result } from 'effect';
 import { describe, expect, it } from 'vitest';
 import { Bytes } from '@lody/e2ee-core';
-import { xwingPk } from './ledger-fixture';
-import { encodeCbor } from '@lody/e2ee-core/protocol';
-
-import { hashRecordBytes } from '@lody/e2ee-core/protocol';
 import {
+  frameLedgerAppend,
+  frameLedgerRecord,
+  parseLedgerAppend,
+  hashRecordBytes,
   verifyLedger,
   prepareDeviceAdmission,
-  prepareJoinRequest,
+  prepareMemberJoin,
   prepareLedgerCommand,
 } from '@lody/e2ee-core/protocol';
+import {
+  admitDeviceOperation,
+  ordinaryBody,
+  recordHashOf,
+  signRecord,
+  testDevice,
+} from '../../e2ee-core/test/ledger-devices';
 import type { LedgerSubmissionStream } from '@lody/e2ee-core/adapters/loro-streams';
 import { authorizeLabStream } from '../src/platform/gateway';
 import { makeLabControlGateway } from '../src/platform/control-gateway';
@@ -29,38 +36,23 @@ function assertDenied(
   expect(Result.isFailure(result)).toBe(true);
   if (Result.isFailure(result)) expect(result.failure).toMatchObject({ status, code });
 }
-function syntheticSigner(seed: number) {
-  const privateKey = createPrivateKey({
-    key: Buffer.concat([
-      Buffer.from('302e020100300506032b657004220420', 'hex'),
-      Buffer.alloc(32, seed),
-    ]),
-    format: 'der',
-    type: 'pkcs8',
-  });
-  return {
-    publicKey: ok(
-      Bytes.signingPublicKey(
-        new Uint8Array(
-          createPublicKey(privateKey).export({ format: 'der', type: 'spki' }).subarray(-32)
-        )
-      )
-    ),
-    sign: (message: Uint8Array) =>
-      Effect.sync(() => ok(Bytes.signature(new Uint8Array(sign(null, message, privateKey))))),
-  };
-}
+const syntheticSigner = (seed: number) => testDevice(seed);
+const appendBody = (record: Uint8Array, evidence: Uint8Array | null = null) =>
+  ok(frameLedgerAppend(record, evidence));
 describe('genuine ledger Lab gateway policy (HTTP authentication not implemented here)', () => {
   it('uses real public admission, SDK CAS and durable feed for current Recovery/machine roles and revocation', async () => {
     const f = await fixture();
     try {
-      const originals = [...f.records];
+      const originals: Uint8Array[] = [...f.records];
       const stream = {
         read: f.sdk.read.bind(f.sdk),
         appendCas: async (input: Parameters<LedgerSubmissionStream['appendCas']>[0]) => {
-          const output = await f.sdk.appendCas(input);
-          if (output.ok && output.result.kind === 'ok')
-            originals.push(new Uint8Array(input.part.body.subarray(4)));
+          const { record } = ok(parseLedgerAppend(input.part.body));
+          const output = await f.sdk.appendCas({
+            ...input,
+            part: { ...input.part, body: ok(frameLedgerRecord(record)) },
+          });
+          if (output.ok && output.result.kind === 'ok') originals.push(record);
           return output;
         },
       };
@@ -77,22 +69,22 @@ describe('genuine ledger Lab gateway policy (HTTP authentication not implemented
                   length: originals.length,
                 })),
               signer: f.owner,
+              ledgerSigner: f.owner.ledgerSigner,
             });
             const recovery = syntheticSigner(88),
               machine = syntheticSigner(89);
-            for (const [signer, kind, enc] of [
-              [recovery, 'recovery', 90],
-              [machine, 'machine', 91],
+            for (const [signer, kind] of [
+              [recovery, 'recovery'],
+              [machine, 'machine'],
             ] as const) {
               const consent = yield* prepareDeviceAdmission({
                 genesis: f.anchor,
                 membershipId: f.membership,
-                encryptionPublicKey: xwingPk(enc),
                 kind,
                 ...(kind === 'machine' ? { machineId: 'synthetic-machine' } : {}),
-                signer,
+                signer: signer.ledgerSigner,
               });
-              const result = yield* actor.execute(consent);
+              const result = yield* actor.execute(consent.command, consent.evidence);
               expect(result.outcome).toBe('Committed');
               yield* actor.acknowledge(result);
             }
@@ -134,44 +126,40 @@ describe('genuine ledger Lab gateway policy (HTTP authentication not implemented
             const consent = yield* prepareDeviceAdmission({
               genesis: f.anchor,
               membershipId: f.membership,
-              encryptionPublicKey: xwingPk(98),
               kind: 'personal',
-              signer: personal,
+              signer: personal.ledgerSigner,
             });
             const record = yield* signLedgerRecord(
-              ok(prepareLedgerCommand(input.view, recovery.publicKey, consent)),
-              recovery
+              ok(prepareLedgerCommand(input.view, recovery.deviceId, consent.command)),
+              recovery.ledgerSigner
             );
             const control = { ...input, stream: 'control', method: 'POST', sub: 'append-cas' };
             expect(ok(authorizeLabStream({ ...control, controlRecord: record }))).toBeUndefined();
             // Screening checks the candidate's signer and personal-device kind.
             // Only the public submission consumer verifies signatures and bound PoP.
-            for (const kind of [1, 2])
+            for (const kind of ['machine', 'recovery'] as const)
               assertDenied(
                 authorizeLabStream({
                   ...control,
-                  controlRecord: ok(
-                    encodeCbor([
-                      [
-                        input.view.head.toBytes(),
-                        recovery.publicKey.toBytes(),
-                        [
-                          4,
-                          kind,
-                          personal.publicKey.toBytes(),
-                          consent.encryptionPublicKey.toBytes(),
-                          consent.possessionSignature.toBytes(),
-                        ],
-                      ],
-                      new Uint8Array(64),
-                    ])
+                  controlRecord: signRecord(
+                    recovery,
+                    ordinaryBody(
+                      input.view.head.toBytes(),
+                      recovery,
+                      admitDeviceOperation(personal, {
+                        genesis: f.anchor.toBytes(),
+                        membershipId: f.membership.toBytes(),
+                        kind,
+                        ...(kind === 'machine' ? { machineId: new TextEncoder().encode('m') } : {}),
+                      })
+                    )
                   ),
                 }),
                 'unauthorized'
               );
             const otherSignerRecord = yield* signLedgerRecord(
-              ok(prepareLedgerCommand(input.view, f.owner.publicKey, consent)),
-              f.owner
+              ok(prepareLedgerCommand(input.view, f.device.deviceId, consent.command)),
+              f.owner.ledgerSigner
             );
             assertDenied(
               authorizeLabStream({ ...control, controlRecord: otherSignerRecord }),
@@ -194,12 +182,14 @@ describe('genuine ledger Lab gateway policy (HTTP authentication not implemented
             const personalRequest = {
               authenticatedCredential: control.authenticatedCredential,
               requestGenesis: f.anchor,
-              record,
+              body: appendBody(record, consent.evidence),
             };
             const before = originals.map((bytes) => new Uint8Array(bytes));
             expect(
               Result.isFailure(
-                yield* Effect.result(gateway.append({ ...personalRequest, record: bad }))
+                yield* Effect.result(
+                  gateway.append({ ...personalRequest, body: appendBody(bad, consent.evidence) })
+                )
               )
             ).toBe(true);
             expect(originals).toEqual(before);
@@ -212,20 +202,18 @@ describe('genuine ledger Lab gateway policy (HTTP authentication not implemented
                 ?.membershipId.equals(f.membership)
             ).toBe(true);
             const guest = syntheticSigner(92);
-            const request = yield* prepareJoinRequest({
+            const { request, evidence: joinEvidence } = yield* prepareMemberJoin({
               genesis: f.anchor,
               requestId: ok(Bytes.requestId(new Uint8Array(16).fill(93))),
               userId: ok(Bytes.userId(new Uint8Array(32).fill(94))),
-              encryptionPublicKey: xwingPk(95),
               expiresAt: null,
-              signer: guest,
+              signer: guest.ledgerSigner,
             });
             const guestMembership = ok(Bytes.membershipId(new Uint8Array(16).fill(96)));
-            const joined = yield* actor.execute({
-              _tag: 'AdmitMember',
-              membershipId: guestMembership,
-              request,
-            });
+            const joined = yield* actor.execute(
+              { _tag: 'AdmitMember', membershipId: guestMembership, request },
+              joinEvidence
+            );
             expect(joined.outcome).toBe('Committed');
             yield* actor.acknowledge(joined);
             const setRole = yield* actor.execute({
@@ -260,16 +248,15 @@ describe('genuine ledger Lab gateway policy (HTTP authentication not implemented
             const machineConsent = yield* prepareDeviceAdmission({
               genesis: f.anchor,
               membershipId: f.membership,
-              encryptionPublicKey: xwingPk(51),
               kind: 'machine',
               machineId: 'synthetic-machine',
-              signer: replacement,
+              signer: replacement.ledgerSigner,
             });
             expect((yield* actor.current()).view.inspectState().epoch.rotationRequired).toBe(false);
-            const replaced = yield* actor.execute({
-              ...machineConsent,
-              replaces: machine.publicKey,
-            });
+            const replaced = yield* actor.execute(
+              { ...machineConsent.command, replaces: machine.deviceId },
+              machineConsent.evidence
+            );
             expect(replaced.outcome).toBe('Committed');
             yield* actor.acknowledge(replaced);
             const replacementView = (yield* actor.current()).view;
@@ -287,7 +274,7 @@ describe('genuine ledger Lab gateway policy (HTTP authentication not implemented
             expect(replacementView.inspectState().epoch.rotationRequired).toBe(true);
             const revoked = yield* actor.execute({
               _tag: 'RevokeDevice',
-              target: recovery.publicKey,
+              target: recovery.deviceId,
             });
             expect(revoked.outcome).toBe('Committed');
             yield* actor.acknowledge(revoked);
@@ -349,27 +336,40 @@ describe('public submission consumer behind the Lab control gateway', () => {
               budget: { maxRecords: 100, maxBytes: 1024 * 1024 },
             });
             const extra = syntheticSigner(107);
-            const command = yield* prepareDeviceAdmission({
+            const consent = yield* prepareDeviceAdmission({
               genesis: f.anchor,
               membershipId: f.membership,
-              encryptionPublicKey: xwingPk(108),
               kind: 'personal',
-              signer: extra,
+              signer: extra.ledgerSigner,
             });
             const original = yield* signLedgerRecord(
-              ok(prepareLedgerCommand(f.view, f.owner.publicKey, command)),
-              f.owner
+              ok(prepareLedgerCommand(f.view, f.device.deviceId, consent.command)),
+              f.owner.ledgerSigner
             );
             const request = {
               authenticatedCredential: { device: f.owner.publicKey, genesis: f.anchor },
               requestGenesis: f.anchor,
-              record: original,
+              body: appendBody(original, consent.evidence),
             };
             const bad = new Uint8Array(original);
             bad[bad.length - 1] = bad[bad.length - 1]! ^ 1;
-            expect(
-              Result.isFailure(yield* Effect.result(gateway.append({ ...request, record: bad })))
-            ).toBe(true);
+            const forged = new Uint8Array(consent.evidence);
+            forged[forged.length - 1] = forged[forged.length - 1]! ^ 1;
+            const other = yield* prepareDeviceAdmission({
+              genesis: f.anchor,
+              membershipId: f.membership,
+              kind: 'personal',
+              signer: syntheticSigner(110).ledgerSigner,
+            });
+            for (const body of [
+              appendBody(bad, consent.evidence),
+              appendBody(original),
+              appendBody(original, forged),
+              appendBody(original, other.evidence),
+            ])
+              expect(
+                Result.isFailure(yield* Effect.result(gateway.append({ ...request, body })))
+              ).toBe(true);
             expect(
               Result.isFailure(
                 yield* Effect.result(
@@ -395,6 +395,15 @@ describe('public submission consumer behind the Lab control gateway', () => {
             const result = yield* gateway.append(request);
             const after = yield* reader.readAfter('-1');
             expect(after.records).toEqual([...f.records, original]);
+            const db = new Database(join(f.dir, 'ledger-quota.sqlite'), { readonly: true });
+            try {
+              const stored = db.prepare('SELECT evidence FROM admission_evidence').all() as {
+                evidence: Buffer;
+              }[];
+              expect(stored.map((row) => new Uint8Array(row.evidence))).toEqual([consent.evidence]);
+            } finally {
+              db.close();
+            }
             expect(after.nextOffset).toBe(result.nextOffset);
             expect(Result.isFailure(yield* Effect.result(gateway.append(request)))).toBe(true);
             expect((yield* reader.readAfter('-1')).records).toEqual(after.records);
@@ -407,7 +416,7 @@ describe('public submission consumer behind the Lab control gateway', () => {
   });
 });
 
-it('persists per-membership hourly/daily self-service quotas, exempts management and preserves exact retries', async () => {
+it('persists per-membership byte quotas, exempts management and charges an exact retry once', async () => {
   const f = await fixture();
   const records = [...f.records];
   let now = 1000,
@@ -433,28 +442,56 @@ it('persists per-membership hourly/daily self-service quotas, exempts management
     stream,
     checkpoint: () => Effect.sync(checkpoint),
     now: () => now,
-    budget: { maxRecords: 100, maxBytes: 1024 * 1024 },
+    budget: { maxRecords: 200, maxBytes: 4 * 1024 * 1024 },
   };
-  const request = (record: Uint8Array) => ({
+  const request = (candidate: { record: Uint8Array; evidence: Uint8Array | null }) => ({
     authenticatedCredential: { device: f.owner.publicKey, genesis: f.anchor },
     requestGenesis: f.anchor,
-    record,
+    body: appendBody(candidate.record, candidate.evidence),
   });
   let seed = 1,
-    refused: Uint8Array;
+    revocations = 0,
+    refused: { record: Uint8Array; evidence: Uint8Array | null };
+  const membershipHex = Buffer.from(f.membership.toBytes()).toString('hex');
+  /** Keeps the member under its active-device bound; the revocations go straight to the host, outside the gateway quota under test. */
+  const retireOldest = Effect.fnUntraced(function* () {
+    const own = [...view().inspectState().devices.values()].filter(
+      (device) =>
+        Buffer.from(device.membershipId.toBytes()).toString('hex') === membershipHex &&
+        !device.deviceId.equals(f.device.deviceId)
+    );
+    if (own.length < 30) return;
+    const revoke = yield* signLedgerRecord(
+      ok(
+        prepareLedgerCommand(view(), f.device.deviceId, {
+          _tag: 'RevokeDevice',
+          target: own[0]!.deviceId,
+        })
+      ),
+      f.owner.ledgerSigner
+    );
+    const appended = yield* Effect.promise(() =>
+      f.sdk.append({
+        part: { contentType: 'application/octet-stream', body: ok(frameLedgerRecord(revoke)) },
+      })
+    );
+    expect(appended.ok).toBe(true);
+    records.push(new Uint8Array(revoke));
+    revocations++;
+  });
   const candidate = Effect.fnUntraced(function* () {
-    const signer = syntheticSigner(++seed + 100);
+    yield* retireOldest();
     const consent = yield* prepareDeviceAdmission({
       genesis: f.anchor,
       membershipId: f.membership,
-      signer,
+      signer: syntheticSigner(++seed + 100).ledgerSigner,
       kind: 'personal',
-      encryptionPublicKey: xwingPk(seed),
     });
-    return yield* signLedgerRecord(
-      ok(prepareLedgerCommand(view(), f.owner.publicKey, consent)),
-      f.owner
+    const record = yield* signLedgerRecord(
+      ok(prepareLedgerCommand(view(), f.device.deviceId, consent.command)),
+      f.owner.ledgerSigner
     );
+    return { record, evidence: consent.evidence };
   });
   const limited = (result: Result.Result<unknown, unknown>, retryAt: number) => {
     expect(Result.isFailure(result) && result.failure).toMatchObject({
@@ -462,28 +499,43 @@ it('persists per-membership hourly/daily self-service quotas, exempts management
       retryAt,
     });
   };
+  let hourly = 0,
+    daily = 0;
   try {
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
           const gateway = yield* makeLabControlGateway(config);
           const first = yield* candidate();
+          hourly = Math.floor((96 * 1024) / first.record.length);
+          daily = Math.floor((256 * 1024) / first.record.length);
+          expect(hourly).toBeGreaterThan(1);
           expect(Result.isFailure(yield* Effect.result(gateway.append(request(first))))).toBe(true);
           yield* gateway.append(request(first));
-          now = 999; // NTP rollback: the second admission clamps to the persisted 1000.
-          for (let i = 1; i < 10; i++) yield* gateway.append(request(yield* candidate()));
+          now = 999; // NTP rollback: the next admission clamps to the persisted 1000.
+          for (let i = 1; i < hourly; i++) yield* gateway.append(request(yield* candidate()));
           refused = yield* candidate();
           limited(yield* Effect.result(gateway.append(request(refused))), 3601000);
+          const db = new Database(config.quotaPath, { readonly: true });
+          try {
+            const stored = (
+              db.prepare('SELECT evidence FROM admission_evidence').all() as { evidence: Buffer }[]
+            ).map((row) => Buffer.from(row.evidence).toString('hex'));
+            expect(stored).toHaveLength(hourly);
+            expect(stored).not.toContain(Buffer.from(refused.evidence!).toString('hex'));
+          } finally {
+            db.close();
+          }
           const management = yield* signLedgerRecord(
             ok(
-              prepareLedgerCommand(view(), f.owner.publicKey, {
+              prepareLedgerCommand(view(), f.device.deviceId, {
                 _tag: 'DeclareCapabilities',
                 capabilities: [1],
               })
             ),
-            f.owner
+            f.owner.ledgerSigner
           );
-          yield* gateway.append(request(management));
+          yield* gateway.append(request({ record: management, evidence: null }));
           refused = yield* candidate();
         })
       )
@@ -493,15 +545,121 @@ it('persists per-membership hourly/daily self-service quotas, exempts management
         Effect.gen(function* () {
           const gateway = yield* makeLabControlGateway(config);
           limited(yield* Effect.result(gateway.append(request(refused!))), 3601000);
-          for (let hour = 1; hour <= 2; hour++) {
+          let charged = hourly;
+          for (let hour = 1; charged < daily; hour++) {
             now = 1000 + hour * 3600000;
-            for (let i = 0; i < 10; i++) yield* gateway.append(request(yield* candidate()));
+            for (let i = 0; i < hourly && charged < daily; i++, charged++)
+              yield* gateway.append(request(yield* candidate()));
           }
           refused = yield* candidate();
           limited(yield* Effect.result(gateway.append(request(refused))), 86401000);
           now = 86401000;
           yield* gateway.append(request(refused));
-          expect(records.length).toBe(f.records.length + 32);
+          expect(revocations).toBeGreaterThan(0);
+          expect(records.length).toBe(f.records.length + daily + 2 + revocations);
+        })
+      )
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+it('lets R alone append the due checkpoint at 129 and then admit its personal device', async () => {
+  const f = await fixture();
+  const records: Uint8Array[] = [...f.records];
+  const recovery = syntheticSigner(88),
+    personal = syntheticSigner(97);
+  const append = async (record: Uint8Array) => {
+    records.push(record);
+    const output = await f.sdk.append({
+      part: { contentType: 'application/octet-stream', body: ok(frameLedgerRecord(record)) },
+    });
+    expect(output.ok).toBe(true);
+  };
+  const byOwner = (operation: Parameters<typeof ordinaryBody>[2]) =>
+    signRecord(
+      f.device,
+      ordinaryBody(recordHashOf(records.at(-1)!).toBytes(), f.device, operation)
+    );
+  try {
+    await append(
+      byOwner(
+        admitDeviceOperation(recovery, {
+          genesis: f.anchor.toBytes(),
+          membershipId: f.membership.toBytes(),
+          kind: 'recovery',
+        })
+      )
+    );
+    for (let epoch = 2; records.length < 128; epoch++) {
+      const commitment = new Uint8Array(32).fill(200);
+      commitment[0] = epoch;
+      await append(byOwner([7, epoch, commitment, new Uint8Array(72).fill(57)]));
+    }
+    await append(byOwner([5, f.device.deviceId.toBytes()]));
+    const view = () =>
+      ok(
+        verifyLedger({
+          anchor: f.anchor,
+          records,
+          checkpoint: { head: hashRecordBytes(records.at(-1)!), length: records.length },
+        })
+      );
+    expect(view().length).toBe(129);
+    expect([...view().inspectState().devices.values()].map((device) => device.kind)).toEqual([
+      'recovery',
+    ]);
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const gateway = yield* makeLabControlGateway({
+            quotaPath: join(f.dir, 'recovery-quota.sqlite'),
+            genesis: f.anchor,
+            stream: {
+              read: f.sdk.read.bind(f.sdk),
+              appendCas: async (input) => {
+                const output = await f.sdk.appendCas(input);
+                if (output.ok && output.result.kind === 'ok')
+                  records.push(ok(parseLedgerAppend(input.part.body)).record);
+                return output;
+              },
+            },
+            checkpoint: () =>
+              Effect.sync(() => ({
+                head: hashRecordBytes(records.at(-1)!),
+                length: records.length,
+              })),
+            now: () => 0,
+            budget: { maxRecords: 200, maxBytes: 4 * 1024 * 1024 },
+          });
+          const request = (record: Uint8Array, evidence: Uint8Array | null) => ({
+            authenticatedCredential: { device: recovery.publicKey, genesis: f.anchor },
+            requestGenesis: f.anchor,
+            body: appendBody(record, evidence),
+          });
+          const checkpoint = yield* signLedgerRecord(
+            ok(prepareLedgerCommand(view(), recovery.deviceId, { _tag: 'Checkpoint' })),
+            recovery.ledgerSigner
+          );
+          yield* gateway.append(request(checkpoint, null));
+          expect(records.length).toBe(130);
+          const consent = yield* prepareDeviceAdmission({
+            genesis: f.anchor,
+            membershipId: f.membership,
+            kind: 'personal',
+            signer: personal.ledgerSigner,
+          });
+          const admission = yield* signLedgerRecord(
+            ok(prepareLedgerCommand(view(), recovery.deviceId, consent.command)),
+            recovery.ledgerSigner
+          );
+          yield* gateway.append(request(admission, consent.evidence));
+          expect(
+            view()
+              .inspectState()
+              .devices.get(Buffer.from(personal.publicKey.toBytes()).toString('hex'))?.kind
+          ).toBe('personal');
         })
       )
     );

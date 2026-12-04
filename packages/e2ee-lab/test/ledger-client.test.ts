@@ -64,7 +64,7 @@ describe('real Riverrun, released SDK and public ledger feed', () => {
             expect(Result.isFailure(result)).toBe(true);
             const unchanged = yield* client.current();
             expect(unchanged.offset).toBe(originalOffset);
-            expect(unchanged.view.length).toBe(2);
+            expect(unchanged.view.length).toBe(3);
             expect(unchanged.view.head.equals(f.view.head)).toBe(true);
           })
         )
@@ -78,7 +78,7 @@ describe('real Riverrun, released SDK and public ledger feed', () => {
           genesis: Buffer.from(f.genesis).toString('hex'),
           anchor: Buffer.from(f.anchor.toBytes()).toString('hex'),
           head: Buffer.from(f.checkpoint.head.toBytes()).toString('hex'),
-          length: 2,
+          length: 3,
           offset: originalOffset,
         }),
         { mode: 0o600 }
@@ -86,7 +86,7 @@ describe('real Riverrun, released SDK and public ledger feed', () => {
       const stdout = await Effect.runPromise(
         runOwnedChild(['--import', 'tsx', 'test/ledger-reopen.mts', config])
       );
-      expect(JSON.parse(stdout)).toEqual({ offset: originalOffset, length: 2, rejected: true });
+      expect(JSON.parse(stdout)).toEqual({ offset: originalOffset, length: 3, rejected: true });
     } finally {
       await f.close();
     }
@@ -165,7 +165,7 @@ describe('real Riverrun, released SDK and public ledger feed', () => {
                 n: 0,
               });
               db.exec('DROP TRIGGER deny_cursor');
-              expect((yield* client.read(f.checkpoint)).view.length).toBe(2);
+              expect((yield* client.read(f.checkpoint)).view.length).toBe(3);
             } finally {
               db.close();
             }
@@ -311,16 +311,9 @@ describe('v1 snapshot byte cache with separate independent trust', () => {
       const pin = independentTrust(f, produced.headSignature),
         otherPin = independentTrust(other, foreign.headSignature);
       // Same Org/head and real attacker signatures, but only self-claimed Owner.
-      // Small synthetic v1 fixture fits the public bounded CBOR entry; no private
-      // parser/verifier or accepted signature hook is imported.
       const proposal = ok(prepareLedgerSnapshot(f.view, f.owner.publicKey));
       const body = ok(decodeCbor(proposal.bodyBytes)) as CborValue[];
       body[4] = other.owner.publicKey.toBytes();
-      const state = body[5] as CborValue[];
-      // The device table's first row starts with that device's signing key.
-      const devices = new Uint8Array(state[1] as Uint8Array);
-      devices.set(other.owner.publicKey.toBytes(), 0);
-      state[1] = devices;
       const selfBody = ok(encodeCbor(body));
       const selfSignature = await Effect.runPromise(
         other.owner.sign(snapshotSigningBytes(selfBody))
@@ -329,17 +322,17 @@ describe('v1 snapshot byte cache with separate independent trust', () => {
       const selfHead = await Effect.runPromise(
         other.owner.sign(headAttestationSigningBytes(f.anchor, f.checkpoint.head))
       );
-      const evidence = ok(
-        authenticateLedgerSnapshotEvidence(selfClaimed, {
-          genesis: f.anchor,
-          head: f.checkpoint.head,
-          length: 2,
-          endorser: other.owner.publicKey,
-          headSignature: selfHead,
-        })
-      );
-      expect(evidence.stage).toBe('signature-evidence');
-      expect(evidence.claims.role).toBe('owner');
+      expect(
+        Result.isFailure(
+          authenticateLedgerSnapshotEvidence(selfClaimed, {
+            genesis: f.anchor,
+            head: f.checkpoint.head,
+            length: 3,
+            endorser: other.owner.publicKey,
+            headSignature: selfHead,
+          })
+        )
+      ).toBe(true);
 
       await Effect.runPromise(
         Effect.scoped(
@@ -397,7 +390,7 @@ describe('v1 snapshot byte cache with separate independent trust', () => {
         runOwnedChild(['--import', 'tsx', 'test/snapshot-cache-reopen.mts', config])
       );
       expect(JSON.parse(reopened)).toEqual({
-        length: 2,
+        length: 3,
         head: Buffer.from(pin.head.toBytes()).toString('hex'),
         verification: 'endorsed-snapshot',
         snapshot: Buffer.from(produced.snapshot).toString('hex'),
@@ -451,12 +444,11 @@ describe('v1 snapshot byte cache with separate independent trust', () => {
                 genesis: f.anchor,
                 membershipId: f.membership,
                 kind: 'personal',
-                signer: other.owner,
-                encryptionPublicKey: xwingPk(82),
+                signer: other.owner.ledgerSigner,
               });
               const record = yield* signLedgerRecord(
-                ok(prepareLedgerCommand(f.view, f.owner.publicKey, command)),
-                f.owner
+                ok(prepareLedgerCommand(f.view, f.owner.deviceId, command.command)),
+                f.owner.ledgerSigner
               );
               const appended = yield* Effect.tryPromise({
                 try: () =>
@@ -469,7 +461,7 @@ describe('v1 snapshot byte cache with separate independent trust', () => {
                 catch: (e) => e,
               });
               expect(appended.ok).toBe(true);
-              const next = { head: hashRecordBytes(record), length: 3 };
+              const next = { head: hashRecordBytes(record), length: 4 };
               const feedDb = new Database(f.path, { fileMustExist: true });
               try {
                 feedDb.exec(
@@ -488,7 +480,7 @@ describe('v1 snapshot byte cache with separate independent trust', () => {
                 expect(retained.offset).toBe(before.offset);
                 expect(retained.view.head.equals(before.view.head)).toBe(true);
                 expect(feedDb.prepare('SELECT count(*) AS n FROM feed_records').get()).toEqual({
-                  n: 1,
+                  n: 2,
                 });
                 feedDb.exec('DROP TRIGGER blocked_meta;');
                 const fixed = yield* restoreLabLedgerFromCacheOrHistory({
@@ -498,7 +490,7 @@ describe('v1 snapshot byte cache with separate independent trust', () => {
                   history: () => feed.read(next).pipe(Effect.map((saved) => saved.view)),
                 });
                 expect(fixed.source).toBe('full-history');
-                expect(fixed.view.length).toBe(3);
+                expect(fixed.view.length).toBe(4);
                 expect(fixed.view.head.equals(next.head)).toBe(true);
               } finally {
                 feedDb.close();
@@ -621,12 +613,11 @@ describe('explicit snapshot-origin ledger consumer', () => {
             genesis: f.anchor,
             membershipId: f.membership,
             kind: 'personal',
-            signer: device.owner,
-            encryptionPublicKey: xwingPk(84),
+            signer: device.owner.ledgerSigner,
           });
           return yield* signLedgerRecord(
-            ok(prepareLedgerCommand(f.view, f.owner.publicKey, command)),
-            f.owner
+            ok(prepareLedgerCommand(f.view, f.owner.deviceId, command.command)),
+            f.owner.ledgerSigner
           );
         })
       );
@@ -637,7 +628,7 @@ describe('explicit snapshot-origin ledger consumer', () => {
           })
         ).ok
       ).toBe(true);
-      const expected = { head: hashRecordBytes(record), length: 3 };
+      const expected = { head: hashRecordBytes(record), length: 4 };
       let savedOffset = '';
       await Effect.runPromise(
         Effect.scoped(

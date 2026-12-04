@@ -27,6 +27,21 @@ import * as Protocol from '../../src/protocol';
 import fixture from '../client-custody-vector.json';
 import { copyEpochKeyBytes, disposeEpochKey } from '../../src/internal/foundation/epoch-key';
 import hpke from '../hpke-vector.json';
+import { deriveDeviceKeySet } from '../../src/internal/crypto/device-keys';
+import type { DeviceKeySigner } from '../../src/internal/crypto/device-signer';
+import { ContentError } from '../../src/internal/foundation/errors';
+/** These stores never sign ledger records; any attempt is refused. */
+const storesOnlyLedgerSigner = (): DeviceKeySigner => {
+  const set = Result.getOrThrow(
+    deriveDeviceKeySet({
+      signatureSeed: new Uint8Array(32).fill(0xe1),
+      encryptionSeed: new Uint8Array(32).fill(0xe2),
+      transportSeed: new Uint8Array(32).fill(0xe3),
+    })
+  );
+  const refuse = () => Effect.fail(new ContentError({ code: 'sign-failed' }));
+  return { deviceId: set.deviceId, keyBundle: set.bundle, signControl: refuse, signDevice: refuse };
+};
 const bytes = (hex: string) => Uint8Array.from(hex.match(/../g)!, (x) => parseInt(x, 16));
 const hex = (value: Uint8Array) =>
   Array.from(value, (x) => x.toString(16).padStart(2, '0')).join('');
@@ -35,8 +50,11 @@ let binding = {
   workspaceId: fixture.binding.workspaceId,
   genesis: Result.getOrThrow(Protocol.Bytes.genesisHash(bytes(fixture.binding.genesisHex))),
   device: Result.getOrThrow(Protocol.Bytes.signingPublicKey(bytes(fixture.binding.deviceHex))),
+  // The shared vector's 32-byte AAD device field is the deviceId (formats-v1 §10.1).
+  deviceId: Result.getOrThrow(Protocol.Bytes.deviceId(bytes(fixture.binding.deviceHex))),
   installationId: fixture.binding.installationId,
 };
+const signatureSeed = new Uint8Array(32).fill(0x5e);
 const secrets = [
   bytes('9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60'),
   bytes(hpke.epoch.skR),
@@ -114,6 +132,11 @@ export async function boot(
           )
         ),
         device: device.publicKey,
+        deviceId: Result.getOrThrow(
+          Protocol.Bytes.deviceId(
+            variant === 0 ? bytes(fixture.binding.deviceHex) : bytes('78'.repeat(32))
+          )
+        ),
         installationId: variant === 0 ? fixture.binding.installationId : '77'.repeat(32),
       };
       expectedEnc = hex(device.enc.toBytes());
@@ -127,7 +150,11 @@ export async function boot(
         }),
         indexedDbClientKeyStores({ databaseName, binding, mode, maxTasks }).pipe(
           Layer.provide(
-            Layer.succeed(DeviceIdentity, { signer: device, encryptionKeyPair: device.encryption })
+            Layer.succeed(DeviceIdentity, {
+              signer: device,
+              ledgerSigner: storesOnlyLedgerSigner(),
+              encryptionKeyPair: device.encryption,
+            })
           )
         ),
         indexedDbClientInstallationStore({
@@ -181,6 +208,7 @@ export async function invoke(action: string) {
                     Layer.succeed(WorkspaceScope, { genesis: binding.genesis }),
                     Layer.succeed(DeviceIdentity, {
                       signer: device,
+                      ledgerSigner: storesOnlyLedgerSigner(),
                       encryptionKeyPair: device.encryption,
                     })
                   )
@@ -236,10 +264,13 @@ export async function invoke(action: string) {
           case 'wrapOnly':
           case 'wrapOnlyAndHold': {
             const wrapped = [];
-            for (const [i, purpose] of (
-              ['transport-private-key', 'encryption-private-key', 'device-credential'] as const
-            ).entries())
-              wrapped.push({ purpose, blob: yield* custody.wrap(purpose, secrets[i]) });
+            for (const [purpose, secret] of [
+              ['signature-seed', signatureSeed],
+              ['transport-private-key', secrets[0]],
+              ['encryption-private-key', secrets[1]],
+              ['device-credential', secrets[2]],
+            ] as const)
+              wrapped.push({ purpose, blob: yield* custody.wrap(purpose, secret) });
             if (action === 'wrapOnlyAndHold') {
               (globalThis as unknown as { wrappersCommitted: boolean }).wrappersCommitted = true;
               return yield* Effect.never;
@@ -251,7 +282,7 @@ export async function invoke(action: string) {
           case 'restoreProtected': {
             const row = yield* store.read(),
               originals = yield* (yield* ClientIdentityOriginals).read();
-            if (!row || originals.length !== 3) throw new Error('incomplete originals');
+            if (!row || originals.length !== 4) throw new Error('incomplete originals');
             return yield* store.compareAndSet(row.revision, {
               ...row,
               revision: row.revision + 1,
@@ -307,6 +338,9 @@ export async function invoke(action: string) {
               device: Result.getOrThrow(
                 Protocol.Bytes.signingPublicKey(bytes(fixture.binding.deviceHex))
               ),
+              deviceId: Result.getOrThrow(
+                Protocol.Bytes.deviceId(bytes(fixture.binding.deviceHex))
+              ),
               installationId: fixture.binding.installationId,
             });
           case 'delete':
@@ -318,6 +352,9 @@ export async function invoke(action: string) {
               ...binding,
               device: Result.getOrThrow(
                 Protocol.Bytes.signingPublicKey(bytes(fixture.binding.deviceHex))
+              ),
+              deviceId: Result.getOrThrow(
+                Protocol.Bytes.deviceId(bytes(fixture.binding.deviceHex))
               ),
               installationId: '88'.repeat(32),
             };
@@ -584,10 +621,13 @@ export async function invoke(action: string) {
             return yield* custody.create();
           case 'protect': {
             const wrapped = [];
-            for (const [i, purpose] of (
-              ['transport-private-key', 'encryption-private-key', 'device-credential'] as const
-            ).entries())
-              wrapped.push({ purpose, blob: yield* custody.wrap(purpose, secrets[i]) });
+            for (const [purpose, secret] of [
+              ['signature-seed', signatureSeed],
+              ['transport-private-key', secrets[0]],
+              ['encryption-private-key', secrets[1]],
+              ['device-credential', secrets[2]],
+            ] as const)
+              wrapped.push({ purpose, blob: yield* custody.wrap(purpose, secret) });
             return yield* store.compareAndSet(0, {
               binding,
               revision: 1,
@@ -598,13 +638,15 @@ export async function invoke(action: string) {
           case 'open': {
             const row = yield* store.read();
             if (!row) throw new Error('missing receipt');
-            const raw = [];
+            const raw: Uint8Array[] = [];
             try {
               for (const item of row.wrapped)
                 raw.push(yield* custody.unwrap(item.purpose, item.blob));
+              const at = (purpose: string) =>
+                raw[row.wrapped.findIndex((w) => w.purpose === purpose)]!;
               const device = yield* importBrowserDevice({
-                signingPrivate: raw[0],
-                encryptionPrivate: raw[1],
+                signingPrivate: at('transport-private-key'),
+                encryptionPrivate: at('encryption-private-key'),
               });
               if (
                 !device.publicKey.equals(binding.device) ||

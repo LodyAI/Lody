@@ -8,6 +8,7 @@ import { disposeEpochKey } from '../foundation/epoch-key';
 import { verifySignature } from '../foundation/signature';
 import { signVerified, type DeviceSigner } from '../foundation/signing';
 import {
+  isEpochPublication,
   decodeRecord,
   epochHistoryPacket,
   extendLedger,
@@ -15,7 +16,7 @@ import {
   requireLedgerContinuation,
   type LedgerView,
 } from '../ledger';
-import { internalViewState } from '../ledger/replay';
+import { deviceHasTransportKey, internalViewState } from '../ledger/replay';
 import {
   HPKE_CT_BYTES,
   HPKE_ENC_BYTES,
@@ -31,6 +32,25 @@ const ENVELOPE_OVERHEAD = HPKE_ENC_BYTES + HPKE_CT_BYTES + 64;
 const MAX_ENVELOPE_BYTES = 2048;
 const signingBytes = (bytes: Uint8Array) =>
   concat([new TextEncoder().encode('lody-e2ee/epoch-env/v2\0'), bytes]);
+/**
+ * The sender transport key a frame's AAD claims. AAD is the canonical CBOR
+ * `[genesis, epoch, sender, recipient]`, so it ends with two 34-byte
+ * `0x58 0x20 || key` items. A claim only: callers must bind it to a ledger
+ * device (by digest) and then authenticate the frame against the full context.
+ */
+export function claimedEnvelopeSender(frame: Uint8Array): Bytes.SigningPublicKey | undefined {
+  if (!(frame instanceof Uint8Array)) return undefined;
+  const aad = frame.length - ENVELOPE_OVERHEAD;
+  if (aad < 1 + 34 + 1 + 68 || frame.length > MAX_ENVELOPE_BYTES) return undefined;
+  if (
+    frame[aad - 68] !== 0x58 ||
+    frame[aad - 67] !== 0x20 ||
+    frame[aad - 34] !== 0x58 ||
+    frame[aad - 33] !== 0x20
+  )
+    return undefined;
+  return Result.getOrUndefined(Bytes.signingPublicKey(frame.subarray(aad - 66, aad - 34)));
+}
 /** Independently expected routing, not values decoded from the incoming frame. */
 export type EpochEnvelopeContext = EpochHpkeContext;
 function ownContext(input: EpochEnvelopeContext) {
@@ -174,11 +194,12 @@ export const prepareEpochEnvelope = Effect.fnUntraced(function* <E, R>(input: {
     const record = yield* Effect.fromResult(decodeRecord(candidate.record));
     if (
       record.body.type !== 'ordinary' ||
-      (record.body.operation.type !== 'abandonEpoch' &&
-        record.body.operation.type !== 'publishEpoch' &&
-        record.body.operation.type !== 'removeMemberAndPublishEpoch') ||
+      !isEpochPublication(record.body.operation) ||
       record.body.operation.epoch !== context.epoch ||
-      !record.body.signer.equals(context.sender)
+      !Result.getOrElse(
+        deviceHasTransportKey(candidate.before, record.body.signer, context.sender),
+        () => false
+      )
     )
       return yield* Effect.fail(new ContentError({ code: 'unauthorized' }));
   }
