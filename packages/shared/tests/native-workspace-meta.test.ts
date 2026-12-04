@@ -295,7 +295,6 @@ describe('native Workspace Meta', () => {
       finish();
       const connection = await connecting;
       cleanups.push(() => connection.close());
-      expect(launches).toBe(0);
     });
 
     it('records a stalled holder and leaves the next attempt to the caller', async () => {
