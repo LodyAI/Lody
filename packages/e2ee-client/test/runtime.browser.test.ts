@@ -424,6 +424,19 @@ it.each(['chromium', 'webkit'] as const)(
       expect(await good(page, 'memberApprove')).toMatchObject({ admitted: true });
       expect(await good(page, 'memberRecordCount')).toBe(beforeAdmission + 1);
       expect(await good(page, 'memberSecondAdmitted')).toBe(false);
+      // A previewed device's request id was signed by another device that a different
+      // administrator admitted; the relay then serves that package. Approving the preview
+      // reports no success and delivers no key to the other device.
+      const third = await good(page, 'memberPreviewThird');
+      expect(await good(page, 'memberList')).toContain(third);
+      await good(page, 'memberAdmitSameRequestElsewhere');
+      await good(page, 'refresh');
+      expect((await call(page, 'memberApprove')).reason).toBe('conflict');
+      expect(
+        ((await good(page, 'memberDeliveries')) as { items: { requestId: string }[] }).items.some(
+          (item) => item.requestId === third
+        )
+      ).toBe(false);
       // Unattended email admission is disabled: both forged and genuine signed email
       // invitations refuse 'automatic' mode and wait for explicit administrator approval.
       expect(await good(page, 'memberEmailInvite')).toBe('email');
@@ -772,6 +785,45 @@ it('a later key round on the approving device delivers to a member its approval 
     expect(((await good(opened.page, 'memberDeliveries')) as Deliveries).items).toEqual([
       { requestId: opened.requestId, state: 'delivered' },
     ]);
+  } finally {
+    await context?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it('approval refuses a device admitted by another admission and a journaled original for another device', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'lody-member-preview-'));
+  let context: BrowserContext | undefined;
+  try {
+    const opened = await openedOwnerRuntime(directory);
+    context = opened.context;
+    const page = opened.page;
+    const noDelivery = async (requestId: string) =>
+      expect(
+        ((await good(page, 'memberDeliveries')) as Deliveries).items.some(
+          (item) => item.requestId === requestId
+        )
+      ).toBe(false);
+    // The previewed device is in the ledger, but under another membership than this request.
+    const elsewhere = (await good(page, 'memberPreviewAdmittedElsewhere')) as string;
+    expect(await good(page, 'memberList')).toContain(elsewhere);
+    await good(page, 'refresh');
+    expect((await call(page, 'memberApprove')).reason).toBe('conflict');
+    await noDelivery(elsewhere);
+    // The journal holds device A's original; after a reload this session previews device B.
+    const requestId = (await good(page, 'memberApplicant')) as string;
+    await good(page, 'memberList');
+    await good(page, 'memberFailNextAppend');
+    expect((await call(page, 'memberApprove')).ok).toBe(false);
+    await good(page, 'close');
+    await page.evaluate(async () => {
+      await (globalThis as Surface).HostFixture.bootRuntime();
+    });
+    await good(page, 'open');
+    await good(page, 'memberSwap');
+    expect(await good(page, 'memberList')).toContain(requestId);
+    expect((await call(page, 'memberApprove')).reason).toBe('conflict');
+    await noDelivery(requestId);
   } finally {
     await context?.close();
     await rm(directory, { recursive: true, force: true });
@@ -1778,6 +1830,65 @@ it.each(['chromium', 'webkit'] as const)(
       expect(await ok('claim')).toEqual({ ready: true, state: 'committed' });
       // A reopened join page learns this device is already joined before it claims.
       expect(await ok('pending')).toMatchObject({ requestId: request.requestId, joined: true });
+    } finally {
+      await context?.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  }
+);
+
+it.each(['chromium', 'webkit'] as const)(
+  'a teammate refuses a signed history that diverges from the invitation checkpoint in %s',
+  async (engine) => {
+    const directory = await mkdtemp(join(tmpdir(), 'lody-member-checkpoint-'));
+    let context: BrowserContext | undefined;
+    try {
+      const output = await build({
+        entryPoints: [fileURLToPath(new URL('./browser/host-fixture.ts', import.meta.url))],
+        bundle: true,
+        platform: 'browser',
+        format: 'iife',
+        globalName: 'HostFixture',
+        target: 'safari16.4',
+        write: false,
+        logLevel: 'silent',
+      });
+      const file = join(directory, 'index.html');
+      await writeFile(
+        file,
+        '<!doctype html><script>' +
+          output.outputFiles[0].text.replaceAll('</script', '<\\/script') +
+          '</script>'
+      );
+      context = await (engine === 'chromium' ? chromium : webkit).launchPersistentContext(
+        join(directory, 'profile'),
+        { headless: true }
+      );
+      const page = await context.newPage();
+      await page.goto(pathToFileURL(file).href);
+      const teammate = 'teammate';
+      await page.evaluate(async (account) => {
+        localStorage.setItem('qualify-approval-history', 'true');
+        await (globalThis as Surface).HostFixture.boot(
+          'create-or-open',
+          false,
+          'joiner',
+          account,
+          'abc'
+        );
+        await (globalThis as Surface).HostFixture.bootJoiner(account);
+      }, teammate);
+      const joining = (action: string) =>
+        page.evaluate(
+          ([a, account]) => (globalThis as Surface).HostFixture.joinInvoke(a, account),
+          [action, teammate] as const
+        );
+      expect((await joining('divergentCheckpoint')).ok).toBe(true);
+      expect((await joining('prepare')).ok).toBe(true);
+      expect((await joining('ownerAdmits')).ok).toBe(true);
+      // The history is genuine and admits this device, but not the ledger the link names.
+      expect(await joining('claim')).toEqual({ ok: false, reason: 'conflict' });
+      expect((await joining('open')).ok).toBe(false);
     } finally {
       await context?.close();
       await rm(directory, { recursive: true, force: true });

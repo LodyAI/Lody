@@ -4,6 +4,7 @@ import {
   decodeMemberKeyPackage,
   emailMemberRequestId,
   encodeMemberKeyPackage,
+  memberCheckpointHolds,
   MemberOfferPinsSchema,
   memberOfferCheckpoint,
   MemberOfferSchema,
@@ -12,6 +13,7 @@ import {
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { Effect, Result } from 'effect'
+import { z } from 'zod'
 import type { E2eeMemberOffer, E2eeWorkspaceHistoryPage } from '@lody/cloud-api'
 import {
   Bytes,
@@ -67,6 +69,14 @@ export const verifyMemberHistory = Effect.fnUntraced(function* (
   )
 })
 
+/** A join row retained from a v1 invitation: only what retiring it needs. */
+const LegacyMemberOfferSchema = z
+  .object({
+    version: z.literal(1),
+    workspaceId: z.string().min(1),
+    token: z.string().regex(/^[0-9a-f]{64}$/)
+  })
+  .loose()
 type JoinRow = { offer: string; key_package: string | null; history: string | null }
 /** Account-bootstrap-owned native journal. Every public request is saved before it can leave the host. */
 export function makeDesktopMemberJoins(input: { db: DatabaseSync; custody: DesktopE2eeCustody }) {
@@ -76,12 +86,23 @@ export function makeDesktopMemberJoins(input: { db: DatabaseSync; custody: Deskt
   )
   const rowFor = (id: string) =>
     db.prepare('SELECT * FROM member_joins WHERE workspace_id=?').get(id) as JoinRow | undefined
+  /** The unaccepted join of a workspace. A row saved from a v1 invitation can never be
+   * admitted; it is reported as `legacy`, with its exact original, so a new invitation
+   * can retire it. Joining itself only accepts v2 offers. */
   const pending = (workspaceId: string) =>
     sql(() => {
       const row = rowFor(workspaceId)
       if (!row || row.history) return null
-      const offer = MemberOfferSchema.parse(JSON.parse(row.offer))
-      return { offer, keyPackageHex: row.key_package }
+      const value: unknown = JSON.parse(row.offer)
+      const current = MemberOfferSchema.safeParse(value)
+      if (current.success)
+        return { offer: current.data, keyPackageHex: row.key_package, legacy: false as const }
+      LegacyMemberOfferSchema.parse(value)
+      return {
+        offer: value as E2eeMemberOffer,
+        keyPackageHex: row.key_package,
+        legacy: true as const
+      }
     })
   const origin = Effect.fnUntraced(function* (workspaceId: string) {
     const row = yield* sql(() => rowFor(workspaceId))
@@ -121,7 +142,7 @@ export function makeDesktopMemberJoins(input: { db: DatabaseSync; custody: Deskt
   })
   return {
     pending,
-    retire: (expected: { offer: E2eeMemberOffer; keyPackageHex: string | null }) =>
+    retire: (expected: { offer: { workspaceId: string }; keyPackageHex: string | null }) =>
       sql(() => {
         const row = rowFor(expected.offer.workspaceId)
         if (
@@ -212,7 +233,11 @@ export function makeDesktopMemberJoins(input: { db: DatabaseSync; custody: Deskt
       if (!row?.key_package) return yield* Effect.fail(fail('missing-binding'))
       // Store only a fully verified, self-admitting endpoint. Existing originals remain immutable.
       const offer = yield* sql(() => MemberOfferPinsSchema.parse(JSON.parse(row.offer)))
+      const invitation = MemberOfferSchema.safeParse(JSON.parse(row.offer))
       const view = yield* verifyMemberHistory(offer, pages)
+      // The history must hold the checkpoint the inviter vouched for in the link.
+      if (!invitation.success || !memberCheckpointHolds(view, invitation.data))
+        return yield* Effect.fail(fail('invalid-ledger'))
       const proof = yield* sql(() => decodeMemberKeyPackage(row.key_package!))
       const own = view.inspectState().devices.get(hex(proof.request.keyBundle.transportPublicKey))
       const member = own && view.inspectState().members.get(hex(own.membershipId.toBytes()))

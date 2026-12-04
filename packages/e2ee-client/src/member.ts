@@ -131,6 +131,31 @@ export const signMemberOffer = Effect.fnUntraced(function* (
 });
 
 /**
+ * Whether a verified ledger holds the invitation's genesis and, at `checkpointPosition`,
+ * the record hash `checkpointHash` the inviter vouched for (formats-v1 §18.1). A joiner
+ * accepts downloaded history only when this holds: a valid history that diverges from
+ * the inviter's checkpoint is another ledger. A view that does not reach the position,
+ * or no longer retains its hash, does not hold it.
+ */
+export function memberCheckpointHolds(
+  view: LedgerView,
+  offer: Pick<E2eeMemberOffer, 'genesisHash' | 'checkpointPosition' | 'checkpointHash'>
+): boolean {
+  const genesis = toHex(view.inspectState().genesis.toBytes());
+  if (offer.genesisHash !== genesis) return false;
+  if (offer.checkpointPosition === 0) return offer.checkpointHash === genesis;
+  if (!/^[0-9a-f]{64}$/.test(offer.checkpointHash) || offer.checkpointPosition >= view.length)
+    return false;
+  return Result.getOrElse(
+    hasVerifiedCheckpoint(view, {
+      head: ok(Bytes.recordHash(fromHex(offer.checkpointHash))),
+      length: offer.checkpointPosition + 1,
+    }),
+    () => false
+  );
+}
+
+/**
  * Verify an endorsed invitation against a verified ledger (formats-v1 §18.1): it names this
  * workspace and genesis, its checkpoint is one this view verified (the genesis at `0`), and
  * its composite signature verifies under the control key the ledger admitted for the
@@ -145,21 +170,9 @@ export function verifyMemberOffer(
   if (!parsed.success) return Result.fail('invitation-invalid');
   const offer = parsed.data;
   const genesis = toHex(view.inspectState().genesis.toBytes());
-  const checkpointKnown =
-    offer.checkpointPosition === 0
-      ? offer.checkpointHash === genesis
-      : offer.checkpointPosition < view.length &&
-        Result.getOrElse(
-          hasVerifiedCheckpoint(view, {
-            head: ok(Bytes.recordHash(fromHex(offer.checkpointHash))),
-            length: offer.checkpointPosition + 1,
-          }),
-          () => false
-        );
   if (
     offer.workspaceId !== workspaceId ||
-    offer.genesisHash !== genesis ||
-    !checkpointKnown ||
+    !memberCheckpointHolds(view, offer) ||
     (offer.genesisRecordHex !== undefined &&
       !Result.getOrElse(
         Result.try(

@@ -252,8 +252,11 @@ let memberRelay: {
   /** The latest invitation this device endorsed, as the relay stored it. */
   invitation?: E2eeMemberOffer;
   invitedEmail?: string;
+  /** The item listed before a swap, restored byte for byte. */
+  listed?: E2eeMemberRequest;
 } = { calls: [], others: [] };
 let loseNextAppendReply = false;
+let failNextAppend = false;
 /** The relay authenticates the admitted device's own credential, as the real one does. */
 function memberRelayAccess(access: { workspaceId: string; credential: string }) {
   const claim = decodePersonalRequest(localStorage.getItem('last-request')!);
@@ -495,36 +498,39 @@ export async function boot(
           ? Result.getOrThrow(accountUserId(genesisAccount))
           : Result.getOrThrow(Bytes.userId(new Uint8Array(32).fill(8))),
       });
+      // Composite signatures are randomized: a reopened page keeps the genesis bytes it
+      // published instead of signing the same body again.
+      records = localStorage.getItem('remote-records')
+        ? JSON.parse(localStorage.getItem('remote-records')!).map(fromHex)
+        : [
+            genesis.record,
+            yield* signLedgerRecord(
+              Result.getOrThrow(
+                prepareLedgerCommand(
+                  Result.getOrThrow(
+                    verifyLedger({
+                      anchor: genesis.genesis,
+                      records: [genesis.record],
+                      checkpoint: { head: hashRecordBytes(genesis.record), length: 1 },
+                    })
+                  ),
+                  Result.getOrThrow(Bytes.deviceId(ownerLedger.deviceId)),
+                  { _tag: 'DeclareCapabilities', capabilities: [1, 2] }
+                )
+              ),
+              ownerLedger
+            ),
+          ];
+      if (!localStorage.getItem('remote-records')) retain();
       offer = {
         version: 1,
         workspaceId: 'workspace-A',
         genesisHash: toHex(genesis.genesis.toBytes()),
-        genesisRecordHex: toHex(genesis.record),
+        genesisRecordHex: toHex(records[0]!),
         membershipId: '0a'.repeat(16),
         endorser: toHex(owner.publicKey.toBytes()),
         pairingSessionId: '11'.repeat(16),
       };
-      const declaration = yield* signLedgerRecord(
-        Result.getOrThrow(
-          prepareLedgerCommand(
-            Result.getOrThrow(
-              verifyLedger({
-                anchor: genesis.genesis,
-                records: [genesis.record],
-                checkpoint: { head: hashRecordBytes(genesis.record), length: 1 },
-              })
-            ),
-            Result.getOrThrow(Bytes.deviceId(ownerLedger.deviceId)),
-            { _tag: 'DeclareCapabilities', capabilities: [1, 2] }
-          )
-        ),
-        ownerLedger
-      );
-      records = localStorage.getItem('remote-records')
-        ? JSON.parse(localStorage.getItem('remote-records')!).map(fromHex)
-        : [genesis.record, declaration];
-      // ML-DSA signing is hedged: keep the first boot's declaration bytes for later boots.
-      retain();
       const ws = Layer.succeed(WorkspaceScope, { genesis: genesis.genesis });
       const options = {
         databaseName: `${databasePrefix}-ledger`,
@@ -734,6 +740,10 @@ export async function boot(
                       });
                     }
                     if (hang === 'append') return yield* hung<never>();
+                    if (failNextAppend) {
+                      failNextAppend = false;
+                      return yield* new LedgerLogError({});
+                    }
                     if (raceNextAppend) {
                       raceNextAppend = false;
                       records.push(yield* Effect.orDie(remoteRotation()));
@@ -1724,7 +1734,7 @@ export async function invoke(action: string) {
               signingPrivate: new Uint8Array(32).fill(seed),
               encryptionPrivate: new Uint8Array(32).fill(seed + 40),
             }).pipe(Scope.provide(scope));
-            const machineLedger = yield* ledgerSignerOf(machine, 0x63);
+            const machineLedger = yield* ledgerSignerOf(machine, 0xa0 + seed);
             const proof = yield* prepareDeviceAdmission({
               genesis: Result.getOrThrow(Bytes.genesisHash(fromHex(offer.genesisHash))),
               membershipId: Result.getOrThrow(Bytes.membershipId(fromHex(offer.membershipId))),
@@ -2263,6 +2273,11 @@ export async function joinInvoke(action: string, accountId: string) {
         memberRelay.claimLies = false;
         value = true;
         break;
+      case 'divergentCheckpoint':
+        // The link names a checkpoint hash the ledger the relay serves does not hold.
+        joinInvite = { ...joinInvite, checkpointHash: 'ab'.repeat(32) };
+        value = true;
+        break;
       case 'ownerAdmits': {
         // The genesis owner signs the real AdmitMember for exactly the submitted package.
         const { request } = decodeMemberKeyPackage(memberRelay.submitted!.at(-1)!);
@@ -2651,14 +2666,52 @@ export async function runtimeInvoke(action: string) {
       case 'memberSwap': {
         // Same request id, a different device: what a relay could try after the preview.
         const other = await Effect.runPromise(memberApplicant(61, 0x51));
+        memberRelay.listed = memberRelay.item;
         memberRelay.item = { ...memberRelay.item!, keyPackageHex: other.keyPackageHex };
         value = true;
         break;
       }
       case 'memberRestore':
-        memberRelay.item = await Effect.runPromise(memberApplicant(41, 0x51));
+        // The exact package listed before the swap: signing it again would yield new bytes.
+        memberRelay.item = memberRelay.listed!;
         value = true;
         break;
+      case 'memberPreviewThird':
+        memberRelay.item = await Effect.runPromise(memberApplicant(45, 0x55));
+        value = memberRelay.item.requestId;
+        break;
+      case 'memberPreviewAdmittedElsewhere': {
+        const admittedElsewhere = await Effect.runPromise(memberApplicant(51, 0x59));
+        const { request } = decodeMemberKeyPackage(admittedElsewhere.keyPackageHex);
+        const proposal = Result.getOrThrow(
+          prepareLedgerCommand(view(), ownerDeviceId(), {
+            _tag: 'AdmitMember',
+            membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(0x5a))),
+            request,
+          })
+        );
+        records.push(await Effect.runPromise(signLedgerRecord(proposal, ownerLedger)));
+        retain();
+        memberRelay.item = admittedElsewhere;
+        value = admittedElsewhere.requestId;
+        break;
+      }
+      case 'memberAdmitSameRequestElsewhere': {
+        const other = await Effect.runPromise(memberApplicant(47, 0x55));
+        const { request } = decodeMemberKeyPackage(other.keyPackageHex);
+        const proposal = Result.getOrThrow(
+          prepareLedgerCommand(view(), ownerDeviceId(), {
+            _tag: 'AdmitMember',
+            membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(0x57))),
+            request,
+          })
+        );
+        records.push(await Effect.runPromise(signLedgerRecord(proposal, ownerLedger)));
+        retain();
+        memberRelay.item = { ...memberRelay.item!, keyPackageHex: other.keyPackageHex };
+        value = other.signingPublicKey;
+        break;
+      }
       case 'memberList':
         value = (await runtime.memberJoinRequests!(offer.workspaceId)).items.map(
           (item) => item.requestId
@@ -2759,6 +2812,10 @@ export async function runtimeInvoke(action: string) {
         break;
       case 'memberSecondAdmitted':
         value = view().inspectState().devices.has(memberRelay.others[0]!.signingPublicKey);
+        break;
+      case 'memberFailNextAppend':
+        failNextAppend = true;
+        value = true;
         break;
       case 'memberLoseReply':
         loseNextAppendReply = true;
