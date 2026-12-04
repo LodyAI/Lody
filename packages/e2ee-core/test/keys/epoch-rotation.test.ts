@@ -298,6 +298,59 @@ const failureCode = (exit: Exit.Exit<unknown, unknown>, code: string) => {
   if (Exit.isFailure(exit)) expect(JSON.stringify(exit.cause)).toContain(code);
 };
 describe('durable local epoch rotation', () => {
+  it.each(['upgrade-required', 'stale-view'] as const)(
+    'stages no epoch key for a device admitted after an unsupported capability declaration (%s)',
+    async (lookupMode) => {
+      const f = fixture();
+      const before = f.view();
+      const late = memberDevice(77);
+      // A genuine Owner-signed declaration of capability 3, which this code does not implement, then a later admission.
+      const declaration = f.signOrdinary([9, [3]]);
+      const admission = signRecord(
+        f.owner,
+        ordinaryBody(
+          hashRecordBytes(declaration).toBytes(),
+          f.owner,
+          admitDeviceOperation(late, {
+            genesis: f.context.genesis.toBytes(),
+            membershipId: before.inspectState().owner.toBytes(),
+            kind: 'personal',
+          })
+        )
+      );
+      const remoteRecords = [...f.records(), declaration, admission];
+      const remoteHead = { head: hashRecordBytes(admission), length: remoteRecords.length };
+      const latest = extendLedger(before, [declaration, admission], remoteHead);
+      expect(Result.isFailure(latest) && latest.failure.code).toBe('upgrade-required');
+      const lookup = () =>
+        lookupMode === 'upgrade-required' ? Effect.fromResult(latest) : Effect.succeed(before);
+      const remote = LedgerLog.of({
+        read: () => Effect.sync(() => ({ records: remoteRecords, checkpoint: remoteHead })),
+        appendCas: () => Effect.fail(new LedgerLogError()),
+      });
+      // Install the current key while the ledger is still readable, then reopen.
+      await Effect.runPromise(Effect.scoped(f.open('create')));
+      const published = await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const { rotation } = yield* f.open('open', { lookup, remote });
+            return Exit.isSuccess(yield* Effect.exit(rotation.publish()));
+          })
+        )
+      );
+      expect(published).toBe(false);
+      const recipients = [...f.groups.values()].flatMap((group) =>
+        group.envelopes.map((row) => row.recipient)
+      );
+      expect(recipients).not.toContain(Buffer.from(late.raw).toString('hex'));
+      if (lookupMode === 'upgrade-required') {
+        expect(f.groups.size).toBe(0);
+        expect(f.row()).toBeUndefined();
+        // The stale host stages only for devices of its last genuine view.
+      } else expect(recipients.length).toBeGreaterThan(0);
+    }
+  );
+
   it('rebases with a staged candidate, pending submission and pending receiver, preserving every original', async () => {
     const f = fixture(),
       pair = await recipientPair();

@@ -80,6 +80,17 @@
   Hosts own latest-head freshness,
   resource-bound durable pins and actual local-project resolution. See the
   [sharing proposal](../../.agents/notes/proposed/architecture/2026-10-28-e2ee-machine-sharing.md).
+- An epoch key leaves a device only as an epoch envelope from `prepareEpochEnvelope`:
+  rotation staging (tags 7, 8, 11, 12), redistribution, join and account-pairing
+  deliveries all reach it, and its recipient must be a current device of a genuine
+  `LedgerView` at the current epoch. No genuine view (replay, snapshot or retained
+  restore) contains or passes an unsupported capability declaration: each stops with
+  `upgrade-required`. Therefore a device admitted after such a declaration (for
+  example a future capability 3 kind) never receives an epoch key from this code, and
+  a host whose refresh fails with `upgrade-required` sends nothing. Recovery only
+  receives envelopes addressed to R and installs keys on its own host. Never add a
+  path that picks recipients from storage, a server list or caller input instead of
+  that view (`test/keys/distribution.test.ts`, `test/keys/epoch-rotation.test.ts`).
 - Key rounds attempt receive and distribution independently; report each outcome
   and retain the failed phase's retry cursor. Unknown senders request ledger refresh.
 - Durable workflows persist exact originals before any network step, retry
