@@ -29,7 +29,6 @@ import {
   hasVerifiedCheckpoint,
   hasVerifiedRecordHash,
   type LedgerView,
-  type Operation,
 } from '../ledger';
 import { internalViewState } from '../ledger/replay';
 import { prepareLedgerRecord, signLedgerRecord } from '../ledger/signing';

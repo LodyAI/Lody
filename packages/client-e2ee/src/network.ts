@@ -115,7 +115,8 @@ const memberRequest = z.object({
   id: z.string().min(1),
   workspaceId: z.string().min(1),
   accountId: z.string().min(1),
-  keyPackageHex: bytes(4096),
+  // A version 2 key package is one JSON object (formats-v1 §18.1), not hex.
+  keyPackageHex: z.string().min(1).max(40960),
   signingPublicKey: hash,
   requestId: z.string().regex(/^[0-9a-f]{32}$/),
   source: z.enum(['email', 'link']),
@@ -514,7 +515,7 @@ export function makePersonalCloudNetwork(
     try {
       const { request, credentialHash } = decodeMemberKeyPackage(keyPackageHex);
       memberCredentials.set(
-        `${hex(request.requestId.toBytes())}:${hex(request.signingPublicKey.toBytes())}`,
+        `${hex(request.requestId.toBytes())}:${hex(request.keyBundle.transportPublicKey)}`,
         credentialHash
       );
     } catch {
@@ -709,7 +710,7 @@ export function makePersonalCloudNetwork(
             const credentialHash =
               operation.type === 'admitMember'
                 ? memberCredentials.get(
-                    `${hex(operation.request.requestId.toBytes())}:${hex(operation.request.signingPublicKey.toBytes())}`
+                    `${hex(operation.request.requestId.toBytes())}:${hex(operation.request.keyBundle.transportPublicKey)}`
                   )
                 : undefined;
             if (operation.type === 'admitMember' && !credentialHash) return yield* failure();

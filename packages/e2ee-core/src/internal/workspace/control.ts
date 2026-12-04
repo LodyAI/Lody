@@ -1,6 +1,5 @@
 import { Context, Effect, Layer, Result, Schema, Semaphore } from 'effect';
 import * as Bytes from '../foundation/bytes';
-import { keyId } from '../foundation/identifiers';
 import { deviceKeyBundle } from '../crypto/device-keys';
 import { prepareLedgerCommand, type LedgerCommand } from '../ledger/admission';
 import { signLedgerRecord } from '../ledger/signing';

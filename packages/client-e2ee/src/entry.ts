@@ -611,6 +611,7 @@ export function personalEntry(options: PersonalEntryOptions) {
       }
       const session: ModeApprovalSession = {
         device: approval.device,
+        deviceId: approval.deviceId,
         sign: (row) => guarded(() => approval.sign(row)),
         settle: (record, refresh) => guarded(() => approval.settle(record, refresh)),
         ...(approval.checkpoint ? { checkpoint: () => guarded(() => approval.checkpoint!()) } : {}),
@@ -1084,7 +1085,10 @@ export function personalEntry(options: PersonalEntryOptions) {
                 const promise = <A>(work: () => Promise<A>) =>
                   Effect.tryPromise({ try: work, catch: (cause) => cause });
                 return {
-                  binding: { device: { toBytes: () => fromHex(approval.device) } },
+                  binding: {
+                    device: { toBytes: () => fromHex(approval.device) },
+                    deviceId: { toBytes: () => fromHex(approval.deviceId) },
+                  },
                   accountApproval: {
                     sign: (row) => promise(() => approval.sign(row)),
                     settle: (bytes, refresh) => promise(() => approval.settle(bytes, refresh)),

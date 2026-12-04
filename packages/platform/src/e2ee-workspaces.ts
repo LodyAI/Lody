@@ -171,6 +171,8 @@ export interface E2eeManagementState {
 export interface E2eeAccountApprovalSession {
   /** This session's admitted personal-device transport key, lowercase hex. */
   readonly device: string;
+  /** This session's deviceId, lowercase hex: the signer its admission records name. */
+  readonly deviceId: string;
   /** Signs the tag 4 admission for one request row after verifying its `possess/v3`
    * evidence; returns the record and the exact evidence it must be submitted with. */
   sign(row: {

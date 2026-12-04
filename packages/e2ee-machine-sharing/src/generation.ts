@@ -1,6 +1,7 @@
 import { Effect, Result } from 'effect';
 import { hex as bytesHex } from './hex';
 import {
+  deviceIdOf,
   decodeRecord,
   verifyLedgerEffect,
   verifyMachineSharingGeneration,
@@ -17,8 +18,8 @@ export const machineSharingGenerationFromHistory = Effect.fnUntraced(function* (
   device: Bytes.SigningPublicKey;
   originals: readonly MachineSharingAdmission[];
 }) {
+  // Records name machines by deviceId; `device` is the current transport key (phase 4 moves it).
   const admissions = new Map<string, { step: MachineSharingAdmission; replaces: string | null }>();
-  const hex = (key: Bytes.SigningPublicKey) => bytesHex(key.toBytes());
   for (const step of input.originals) {
     const decoded = yield* Effect.fromResult(decodeRecord(step.record));
     const body = decoded.body;
@@ -28,14 +29,15 @@ export const machineSharingGenerationFromHistory = Effect.fnUntraced(function* (
       body.operation.kind === 'machine' &&
       body.operation.machineId === input.machineId
     ) {
-      admissions.set(hex(body.operation.signingPublicKey), {
+      admissions.set(bytesHex(deviceIdOf(body.operation.keyBundle)), {
         step,
-        replaces: body.operation.replaces ? hex(body.operation.replaces) : null,
+        replaces: body.operation.replaces ? bytesHex(body.operation.replaces.toBytes()) : null,
       });
     }
   }
   const admissionChain: MachineSharingAdmission[] = [];
-  let device: string | null = hex(input.device);
+  const current = input.ledger.inspectState().devices.get(bytesHex(input.device.toBytes()));
+  let device: string | null = current ? bytesHex(current.deviceId.toBytes()) : null;
   while (device !== null && admissionChain.length <= 4096) {
     const admission = admissions.get(device);
     if (!admission) break;
