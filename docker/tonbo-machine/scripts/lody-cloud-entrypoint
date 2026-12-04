@@ -42,6 +42,13 @@ max_backoff_seconds=60
 last_healthy_since=0
 missing_creds_logged=0
 
+bump_backoff() {
+  backoff_seconds=$((backoff_seconds * 2))
+  if [ "${backoff_seconds}" -gt "${max_backoff_seconds}" ]; then
+    backoff_seconds="${max_backoff_seconds}"
+  fi
+}
+
 while [ "${stop_requested}" -eq 0 ]; do
   /usr/local/bin/lody-cloud-ensure-running --sync-only
 
@@ -57,7 +64,18 @@ while [ "${stop_requested}" -eq 0 ]; do
     continue
   fi
 
-  last_healthy_since=0
+  if [ "${last_healthy_since}" -ne 0 ]; then
+    now_epoch="$(date +%s)"
+    uptime_seconds=$((now_epoch - last_healthy_since))
+    last_healthy_since=0
+    if [ "${uptime_seconds}" -lt 30 ]; then
+      echo "[lody-cloud-entrypoint] lody daemon exited after ${uptime_seconds}s; restarting in ${backoff_seconds}s" >&2
+      interruptible_sleep "${backoff_seconds}"
+      bump_backoff
+      continue
+    fi
+    backoff_seconds=2
+  fi
 
   if [ ! -f "${DATA_DIR}/credentials.json" ]; then
     if [ "${missing_creds_logged}" -eq 0 ]; then
@@ -65,10 +83,7 @@ while [ "${stop_requested}" -eq 0 ]; do
       missing_creds_logged=1
     fi
     interruptible_sleep "${backoff_seconds}"
-    backoff_seconds=$((backoff_seconds * 2))
-    if [ "${backoff_seconds}" -gt "${max_backoff_seconds}" ]; then
-      backoff_seconds="${max_backoff_seconds}"
-    fi
+    bump_backoff
     continue
   fi
 
@@ -84,10 +99,7 @@ while [ "${stop_requested}" -eq 0 ]; do
   else
     echo "[lody-cloud-entrypoint] lody daemon start failed; retrying in ${backoff_seconds}s" >&2
     interruptible_sleep "${backoff_seconds}"
-    backoff_seconds=$((backoff_seconds * 2))
-    if [ "${backoff_seconds}" -gt "${max_backoff_seconds}" ]; then
-      backoff_seconds="${max_backoff_seconds}"
-    fi
+    bump_backoff
   fi
 done
 

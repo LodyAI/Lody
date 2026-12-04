@@ -6,6 +6,7 @@ ARG LODY_UID=1001
 ARG LODY_GID=1001
 
 ENV DEBIAN_FRONTEND=noninteractive \
+    COREPACK_HOME=/usr/local/share/corepack \
     LODY_PLATFORM=cloud \
     LODY_MACHINE_HOST_TYPE=cloud \
     TONBO_SECRETS_DIR=/run/tonbo/secrets \
@@ -32,7 +33,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get install -y --no-install-recommends gh \
     && rm -rf /var/lib/apt/lists/*
 
-RUN corepack enable && corepack prepare pnpm@latest --activate
+RUN mkdir -p "${COREPACK_HOME}" \
+    && corepack enable \
+    && corepack prepare pnpm@latest --activate \
+    && chmod -R a+rX "${COREPACK_HOME}"
 
 RUN npm install -g "lody@${LODY_CLI_VERSION}" && npm cache clean --force
 
