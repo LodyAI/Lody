@@ -45,6 +45,7 @@ import {
   WorkspaceDataWait,
 } from '@/components/workspace-data-wait';
 import { BillingOverviewPreload } from '../../hooks/use-billing-overview-preload';
+import { useWorkspaceCloudMachinesSync } from '../../hooks/use-workspace-cloud-machines';
 
 const AUTH_ROUTE_PUSH_LOGIN_IDLE_TIMEOUT_MS = 10_000;
 
@@ -357,6 +358,12 @@ function BillingOverviewPreloadHost() {
   return <BillingOverviewPreload workspaceId={user ? workspaceId : null} />;
 }
 
+/** Keeps ready cloud machines always-online for every workspace member. */
+function WorkspaceCloudMachinesSyncHost() {
+  useWorkspaceCloudMachinesSync();
+  return null;
+}
+
 function AuthedLayoutContent({
   hasLocalToken,
   workspaceName,
@@ -369,6 +376,7 @@ function AuthedLayoutContent({
       <LodyLiveActivityHost workspaceName={workspaceName} />
       <WorkspaceSyncStuckReporter />
       <BillingOverviewPreloadHost />
+      <WorkspaceCloudMachinesSyncHost />
       <AuthedLayoutRoutes hasLocalToken={hasLocalToken} workspaceName={workspaceName} />
     </>
   );

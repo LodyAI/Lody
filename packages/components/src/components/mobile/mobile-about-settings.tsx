@@ -8,10 +8,12 @@ import { useAtom } from 'jotai';
 import { Button } from '@lody/ui/button';
 import { Switch } from '@lody/ui/switch';
 import {
+  cloudMachinesBetaEnabledAtom,
   developerModeEnabledAtom,
   e2eeWorkspaceCreationEnabledAtom,
   inboxBetaEnabledAtom,
 } from '@/atoms/settings';
+import { CloudMachinesBetaPanel } from '@/components/settings/cloud-machines-beta-panel';
 import { useElectronUpdaterState } from '@/hooks/use-electron-updater-state';
 import { OpenSourceAttributionsDialog } from '@/components/settings/open-source-attributions-dialog';
 import { JoinCommunityButton } from '@/components/settings/join-community-dialog';
@@ -153,6 +155,9 @@ export function MobileAboutSettings() {
   const [developerModeEnabled, setDeveloperModeEnabled] = useAtom(developerModeEnabledAtom);
   const [inboxBetaEnabled, setInboxBetaEnabled] = useAtom(inboxBetaEnabledAtom);
   const [e2eeCreationEnabled, setE2eeCreationEnabled] = useAtom(e2eeWorkspaceCreationEnabledAtom);
+  const [cloudMachinesBetaEnabled, setCloudMachinesBetaEnabled] = useAtom(
+    cloudMachinesBetaEnabledAtom
+  );
   const [revealTaps, setRevealTaps] = useState(0);
   const updaterState = useElectronUpdaterState();
   const [isInstalling, setIsInstalling] = useState(false);
@@ -367,6 +372,26 @@ export function MobileAboutSettings() {
                     aria-label={t('settings.beta.inbox', 'Inbox')}
                   />
                 </MobileSettingsRow>
+                <div>
+                  <MobileSettingsRow
+                    hasDivider
+                    label={t('settings.beta.cloudMachines', 'Lody Cloud Machines (Experimental)')}
+                    helper={t(
+                      'settings.beta.cloudMachinesHelper',
+                      'Provision and manage cloud sandboxes for this workspace.'
+                    )}
+                  >
+                    <Switch
+                      checked={cloudMachinesBetaEnabled}
+                      onCheckedChange={setCloudMachinesBetaEnabled}
+                      aria-label={t(
+                        'settings.beta.cloudMachines',
+                        'Lody Cloud Machines (Experimental)'
+                      )}
+                    />
+                  </MobileSettingsRow>
+                  {cloudMachinesBetaEnabled ? <CloudMachinesBetaPanel mobile /> : null}
+                </div>
               </MobileSettingsRowGroup>
             </MobileSettingsSection>
           ) : null}

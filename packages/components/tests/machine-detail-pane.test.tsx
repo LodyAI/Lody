@@ -544,3 +544,101 @@ describe('E2EE remote machine detail fallback', () => {
     expect(onBack).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('MachineDetailPane Cloud Compute section', () => {
+  let root: Root;
+  let container: HTMLDivElement;
+
+  beforeEach(async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    await initI18n('en');
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  const cloudMachineSummary = {
+    id: 'cm-1',
+    workspaceId: 'ws-1',
+    lodyMachineId: machine.id,
+    displayName: 'Cloud Box',
+    provider: 'tonbo' as const,
+    shape: 'm-4' as const,
+    appliedShape: 'm-4' as const,
+    lifecycleState: 'ready' as const,
+    powerState: 'asleep' as const,
+    tonboRegion: 'iad',
+    lastWokenAt: null,
+    lastError: null,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+
+  it('shows power state to all members while gating compute mutations to controlsEnabled and triggering Wake', async () => {
+    const onWakeCloudMachine = vi.fn(async () => {});
+
+    await act(async () => {
+      root.render(
+        <Tooltip.Provider>
+          <MachineDetailPane
+            machine={{ ...machine, hostType: 'cloud' }}
+            mode="devices"
+            configs={[]}
+            isOwn={false}
+            isLocal={false}
+            isOnline
+            isRealOnline={false}
+            cloudMachine={cloudMachineSummary}
+            cloudMachineControlsEnabled={false}
+            onAddConfig={vi.fn()}
+            onEditConfig={vi.fn()}
+            onWakeCloudMachine={onWakeCloudMachine}
+          />
+        </Tooltip.Provider>
+      );
+    });
+
+    expect(container.textContent).toContain('Cloud Compute');
+    expect(container.textContent).toContain('Sleeping · auto-wakes on use');
+    expect(container.textContent).toContain('4 vCPU · 8 GB');
+    // Spec/Sleep/Remove mutation buttons are hidden when developer beta gate is off.
+    expect(
+      Array.from(container.querySelectorAll('button')).some(
+        (btn) => btn.textContent?.trim() === 'Wake'
+      )
+    ).toBe(false);
+
+    await act(async () => {
+      root.render(
+        <Tooltip.Provider>
+          <MachineDetailPane
+            machine={{ ...machine, hostType: 'cloud' }}
+            mode="devices"
+            configs={[]}
+            isOwn={false}
+            isLocal={false}
+            isOnline
+            isRealOnline={false}
+            cloudMachine={cloudMachineSummary}
+            cloudMachineControlsEnabled
+            onAddConfig={vi.fn()}
+            onEditConfig={vi.fn()}
+            onWakeCloudMachine={onWakeCloudMachine}
+          />
+        </Tooltip.Provider>
+      );
+    });
+
+    const wakeButton = Array.from(container.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Wake'
+    );
+    expect(wakeButton).toBeDefined();
+    await click(wakeButton!);
+    expect(onWakeCloudMachine).toHaveBeenCalledWith(machine.id);
+  });
+});

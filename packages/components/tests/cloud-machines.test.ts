@@ -1,0 +1,315 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import i18next from 'i18next';
+import type { CloudMachineRedemptionErrorCode, CloudMachineSummary } from '@lody/cloud-api';
+import { api as cloudApi } from '@lody/cloud-api';
+import { getFunctionName } from 'convex/server';
+import type { MachineId, MachineViewMeta } from '@lody/shared';
+import { cloudOperations } from '../src/lib/cloud-api-operations';
+import {
+  formatCloudMachineShapeLabel,
+  mapCloudMachineOperationError,
+  mapCloudMachineRedemptionError,
+} from '../src/lib/cloud-machines';
+import { buildVisibleMachineIndex } from '../src/lib/visible-machine-index';
+import {
+  CLOUD_MACHINE_WAKE_COOLDOWN_MS,
+  CLOUD_MACHINE_WAKE_TIMEOUT_MS,
+  createCloudMachineWakeCoordinator,
+} from '../src/hooks/use-ensure-cloud-machine-awake';
+import { resolveSessionStatusStripState } from '../src/components/sessions/session-status-strip';
+
+const t = ((_key: string, defaultValueOrOptions?: unknown, maybeOptions?: unknown) => {
+  const template =
+    typeof defaultValueOrOptions === 'string'
+      ? defaultValueOrOptions
+      : typeof maybeOptions === 'string'
+        ? maybeOptions
+        : _key;
+  const vars =
+    typeof defaultValueOrOptions === 'object' && defaultValueOrOptions !== null
+      ? (defaultValueOrOptions as Record<string, unknown>)
+      : typeof maybeOptions === 'object' && maybeOptions !== null
+        ? (maybeOptions as Record<string, unknown>)
+        : undefined;
+  if (!vars) return template;
+  return template.replace(/\{\{(\w+)\}\}/g, (_m, name) => String(vars[name] ?? ''));
+}) as unknown as typeof i18next.t;
+
+function makeCloudMachine(
+  overrides: Partial<CloudMachineSummary> & { lodyMachineId: string }
+): CloudMachineSummary {
+  return {
+    id: `cm-${overrides.lodyMachineId}`,
+    workspaceId: 'ws-1',
+    displayName: 'Lody Cloud Machine',
+    provider: 'tonbo',
+    shape: 'm-4',
+    appliedShape: 'm-4',
+    lifecycleState: 'ready',
+    powerState: 'asleep',
+    tonboRegion: 'iad',
+    lastWokenAt: null,
+    lastError: null,
+    createdAt: 1,
+    updatedAt: 1,
+    ...overrides,
+  };
+}
+
+describe('cloudMachines contract and error-code mapping', () => {
+  it('registers all cloudMachines operations under cloudAccount capability and matching Convex names', () => {
+    const entries = [
+      [
+        cloudOperations.cloudMachines.getWorkspaceAccess,
+        cloudApi.cloudMachines.getWorkspaceAccess,
+        'cloudMachines:getWorkspaceAccess',
+      ],
+      [
+        cloudOperations.cloudMachines.listReadyForWorkspace,
+        cloudApi.cloudMachines.listReadyForWorkspace,
+        'cloudMachines:listReadyForWorkspace',
+      ],
+      [
+        cloudOperations.cloudMachines.redeemAccessSignature,
+        cloudApi.cloudMachines.redeemAccessSignature,
+        'cloudMachines:redeemAccessSignature',
+      ],
+      [
+        cloudOperations.cloudMachines.provision,
+        cloudApi.cloudMachines.provision,
+        'cloudMachines:provision',
+      ],
+      [
+        cloudOperations.cloudMachines.ensureAwake,
+        cloudApi.cloudMachines.ensureAwake,
+        'cloudMachines:ensureAwake',
+      ],
+      [
+        cloudOperations.cloudMachines.updateSpec,
+        cloudApi.cloudMachines.updateSpec,
+        'cloudMachines:updateSpec',
+      ],
+      [cloudOperations.cloudMachines.sleep, cloudApi.cloudMachines.sleep, 'cloudMachines:sleep'],
+      [cloudOperations.cloudMachines.remove, cloudApi.cloudMachines.remove, 'cloudMachines:remove'],
+    ] as const;
+
+    for (const [descriptor, ref, expectedName] of entries) {
+      expect(descriptor.capability).toBe('cloudAccount');
+      expect(descriptor.name).toBe(expectedName);
+      expect(getFunctionName(ref)).toBe(expectedName);
+    }
+  });
+
+  it('maps every redemption ConvexError.data.code to a distinct user-friendly message', () => {
+    const codes: CloudMachineRedemptionErrorCode[] = [
+      'e2ee_workspace_unsupported',
+      'rate_limited',
+      'invalid_signature_format',
+      'invalid_signature',
+      'signature_expired',
+      'signature_workspace_mismatch',
+      'workspace_not_whitelisted',
+      'grant_revoked',
+      'signature_nonce_mismatch',
+      'signing_not_configured',
+    ];
+
+    const fallback = mapCloudMachineRedemptionError(new Error('opaque'), t);
+    const seen = new Set<string>();
+    for (const code of codes) {
+      const error = Object.assign(new Error('ConvexError'), {
+        name: 'ConvexError',
+        data: { code },
+        [Symbol.for('ConvexError')]: true,
+      });
+      const message = mapCloudMachineRedemptionError(error, t);
+      expect(message).not.toBe(fallback);
+      expect(message.length).toBeGreaterThan(0);
+      expect(seen.has(message)).toBe(false);
+      seen.add(message);
+    }
+  });
+
+  it('does not leak raw Convex server error prefixes on operation failures', () => {
+    const rawConvexError = new Error('[CONVEX A(cloudMachines:provision)] Server Error');
+    expect(mapCloudMachineOperationError(rawConvexError, 'Provision failed', t)).toBe(
+      'Provision failed'
+    );
+    expect(formatCloudMachineShapeLabel('m-4', t)).toBe('4 vCPU · 8 GB');
+    expect(formatCloudMachineShapeLabel('m-8', t)).toBe('8 vCPU · 16 GB');
+    expect(formatCloudMachineShapeLabel('b-16', t)).toBe('16 vCPU · 32 GB');
+  });
+});
+
+describe('buildVisibleMachineIndex cloud synthesis', () => {
+  it('synthesizes minimal MachineViewMeta with hostType cloud when Convex rows exist before Loro MachineMeta arrives', () => {
+    const cloudId = 'cloud-1' as MachineId;
+    const index = buildVisibleMachineIndex({
+      rawMachines: new Map<MachineId, MachineViewMeta>(),
+      convexAccessRows: [
+        {
+          machineId: cloudId,
+          ownerUserId: 'user-1',
+          sharedWithTeam: true,
+          updatedAt: 100,
+        },
+      ],
+      currentUserId: 'user-2',
+      isLoading: false,
+      cloudMachines: [
+        makeCloudMachine({
+          lodyMachineId: cloudId,
+          displayName: 'Team Cloud Box',
+          lifecycleState: 'ready',
+        }),
+      ],
+    });
+
+    const synthesized = index.machines.get(cloudId);
+    expect(synthesized).toMatchObject({
+      id: cloudId,
+      name: 'Team Cloud Box',
+      ownerUserId: 'user-1',
+      hostType: 'cloud',
+    });
+  });
+});
+
+describe('createCloudMachineWakeCoordinator', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('debounces concurrent calls, enforces per-machine cooldown, and clears waking state on timeout or real online', async () => {
+    vi.useFakeTimers();
+    let nowMs = 1_000;
+    const coordinator = createCloudMachineWakeCoordinator({ now: () => nowMs });
+    const machineId = 'cloud-1' as MachineId;
+    const waking = new Set<MachineId>();
+    const wakeRequests: string[] = [];
+
+    let resolveWake!: () => void;
+    const makeRequest = () =>
+      new Promise<void>((resolve) => {
+        wakeRequests.push(`${nowMs}`);
+        resolveWake = resolve;
+      });
+
+    // 1. Concurrent calls deduplicate into one wake request while in-flight.
+    const first = coordinator.ensureAwake({
+      workspaceId: 'ws-1',
+      machineId,
+      isReadyCloudMachine: true,
+      isRealOnline: false,
+      requestEnsureAwake: makeRequest,
+      onMarkWaking: (id) => waking.add(id),
+      onClearWaking: (id) => waking.delete(id),
+    });
+    const concurrent = coordinator.ensureAwake({
+      workspaceId: 'ws-1',
+      machineId,
+      isReadyCloudMachine: true,
+      isRealOnline: false,
+      requestEnsureAwake: makeRequest,
+      onMarkWaking: (id) => waking.add(id),
+      onClearWaking: (id) => waking.delete(id),
+    });
+
+    expect(waking.has(machineId)).toBe(true);
+    expect(wakeRequests).toHaveLength(1);
+    resolveWake();
+    await Promise.all([first, concurrent]);
+
+    // 2. Subsequent call within cooldown window is skipped.
+    nowMs += CLOUD_MACHINE_WAKE_COOLDOWN_MS - 1;
+    await coordinator.ensureAwake({
+      workspaceId: 'ws-1',
+      machineId,
+      isReadyCloudMachine: true,
+      isRealOnline: false,
+      requestEnsureAwake: async () => {
+        wakeRequests.push(`${nowMs}`);
+      },
+      onMarkWaking: (id) => waking.add(id),
+      onClearWaking: (id) => waking.delete(id),
+    });
+    expect(wakeRequests).toHaveLength(1);
+
+    // 3. Call after cooldown triggers a fresh wake request.
+    nowMs += 2;
+    await coordinator.ensureAwake({
+      workspaceId: 'ws-1',
+      machineId,
+      isReadyCloudMachine: true,
+      isRealOnline: false,
+      requestEnsureAwake: async () => {
+        wakeRequests.push(`${nowMs}`);
+      },
+      onMarkWaking: (id) => waking.add(id),
+      onClearWaking: (id) => waking.delete(id),
+    });
+    expect(wakeRequests).toHaveLength(2);
+    expect(waking.has(machineId)).toBe(true);
+
+    // 4. Timeout clears waking indicator if presence never arrived.
+    vi.advanceTimersByTime(CLOUD_MACHINE_WAKE_TIMEOUT_MS);
+    expect(waking.has(machineId)).toBe(false);
+
+    // 5. Real online skips wake and clears any waking mark immediately.
+    waking.add(machineId);
+    nowMs += CLOUD_MACHINE_WAKE_COOLDOWN_MS + 1;
+    await coordinator.ensureAwake({
+      workspaceId: 'ws-1',
+      machineId,
+      isReadyCloudMachine: true,
+      isRealOnline: true,
+      requestEnsureAwake: async () => {
+        wakeRequests.push(`${nowMs}`);
+      },
+      onMarkWaking: (id) => waking.add(id),
+      onClearWaking: (id) => waking.delete(id),
+    });
+    expect(wakeRequests).toHaveLength(2);
+    expect(waking.has(machineId)).toBe(false);
+  });
+});
+
+describe('resolveSessionStatusStripState cloud waking indicator', () => {
+  it('surfaces cloud-machine-waking without overriding browser-offline or machine-removed', () => {
+    expect(
+      resolveSessionStatusStripState({
+        browserOnline: true,
+        presenceAvailable: true,
+        machineRemoved: false,
+        machineOnlineStatus: 'online',
+        cloudMachineWaking: true,
+        machineName: 'Lody Cloud Machine',
+      })
+    ).toEqual({
+      kind: 'cloud-machine-waking',
+      machineName: 'Lody Cloud Machine',
+    });
+
+    expect(
+      resolveSessionStatusStripState({
+        browserOnline: false,
+        presenceAvailable: true,
+        machineRemoved: false,
+        machineOnlineStatus: 'online',
+        cloudMachineWaking: true,
+        machineName: 'Lody Cloud Machine',
+      })
+    ).toEqual({ kind: 'browser-offline' });
+
+    expect(
+      resolveSessionStatusStripState({
+        browserOnline: true,
+        presenceAvailable: true,
+        machineRemoved: true,
+        machineOnlineStatus: 'online',
+        cloudMachineWaking: true,
+        machineName: 'Lody Cloud Machine',
+      })
+    ).toEqual({ kind: 'machine-removed' });
+  });
+});
