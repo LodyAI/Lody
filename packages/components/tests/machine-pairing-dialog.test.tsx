@@ -73,7 +73,37 @@ it('copies the explicitly selected target-shell command and removes both credent
   expect(document.body.textContent).not.toContain('windows-secret');
 });
 
-it('provisions a cloud machine from the Cloud · Beta card and shows 1/1 quota limit when full', async () => {
+const openCloudTab = async () => {
+  const cloudTab = [...document.querySelectorAll('[role="tab"]')].find((tab) =>
+    tab.textContent?.includes('Cloud')
+  ) as HTMLElement | undefined;
+  expect(cloudTab).toBeDefined();
+  await act(async () => cloudTab?.click());
+};
+
+it('lists only the pairing methods the workspace can use', async () => {
+  await act(async () =>
+    root.render(
+      <MachinePairingDialog
+        open
+        onOpenChange={() => {}}
+        requestId="synthetic"
+        status="pending"
+        command="curl synthetic-shell --auth unix-secret"
+        expiresAt={60000}
+        creating={false}
+        createError={null}
+        onRetry={() => {}}
+        onCancelRequest={async () => {}}
+        onConfigureAgents={() => {}}
+      />
+    )
+  );
+  const tabs = [...document.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent);
+  expect(tabs).toEqual(['Command line', 'Lody Desktop']);
+});
+
+it('provisions a cloud machine from the Cloud · Beta tab and shows 1/1 quota limit when full', async () => {
   const onProvision = vi.fn(
     async ({ displayName, shape }: { displayName: string; shape: 'm-4' | 'm-8' | 'b-16' }) => ({
       id: 'cm-new',
@@ -127,7 +157,8 @@ it('provisions a cloud machine from the Cloud · Beta card and shows 1/1 quota l
   };
 
   await act(async () => root.render(<MachinePairingDialog {...props} />));
-  expect(document.body.textContent).toContain('Lody Machines (Cloud · Beta)');
+  expect(document.body.textContent).not.toContain('8 vCPU · 16 GB');
+  await openCloudTab();
 
   const shape8Btn = [...document.querySelectorAll('button')].find((button) =>
     button.textContent?.includes('8 vCPU · 16 GB')
@@ -169,6 +200,7 @@ it('provisions a cloud machine from the Cloud · Beta card and shows 1/1 quota l
       />
     )
   );
+  await openCloudTab();
   expect(document.body.textContent).toContain('1/1 cloud machine added');
   const settingsBtn = [...document.querySelectorAll('button')].find((button) =>
     button.textContent?.includes('Settings → Machines')

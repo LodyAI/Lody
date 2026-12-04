@@ -33,6 +33,42 @@ type Story = StoryObj<typeof meta>;
 
 export const Pending: Story = {};
 
+const cloudAccess = {
+  workspaceId: 'workspace-story',
+  supported: true,
+  status: 'active' as const,
+  maxMachines: 1,
+  activeMachineCount: 0,
+  defaultShape: 'm-4' as const,
+  allowedShapes: ['m-4' as const, 'm-8' as const, 'b-16' as const],
+  tonboRegion: 'iad',
+  activatedAt: 1,
+};
+
+export const PendingWithCloudMachines: Story = {
+  args: {
+    cloudMachineProvision: {
+      access: cloudAccess,
+      onProvision: async () => {
+        throw new Error('Storybook does not provision machines');
+      },
+      onOpenMachineSettings: () => {},
+    },
+  },
+};
+
+export const CloudMachineQuotaFull: Story = {
+  args: {
+    cloudMachineProvision: {
+      access: { ...cloudAccess, activeMachineCount: 1 },
+      onProvision: async () => {
+        throw new Error('Storybook does not provision machines');
+      },
+      onOpenMachineSettings: () => {},
+    },
+  },
+};
+
 export const Claimed: Story = {
   args: { status: 'claimed', command: null },
 };
