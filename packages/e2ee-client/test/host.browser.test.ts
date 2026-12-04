@@ -513,7 +513,7 @@ it.each(['chromium', 'webkit'] as const)(
                 new TextDecoder().decode(aad).includes(selectedPurpose) &&
                 // Exclude the public KEK availability probe from credential acquisitions.
                 (selectedPurpose !== 'device-credential' || result.byteLength > 64) &&
-                ++seen === 2
+                ++seen === 1
               ) {
                 held = result;
                 enter();

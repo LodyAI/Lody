@@ -268,7 +268,10 @@ Genesis and ordinary bodies are unambiguously distinguished by length (`6` vs `3
 
 ### 4.5 Capability Declarations and Device Limits
 
-- **New workspace creation**: immediately after genesis (position `0`), the creator appends `[9, [1, 2]]` at position `1` so capabilities `1` and `2` are active from the start.
+- **Mandatory position-1 capability declaration (v2 ledger verifier rule)**:
+  - Position `1` of any v2 ledger MUST be `tag 9` (`declareCapabilities`) whose declared capability set includes both `1` and `2` (e.g., `[9, [1, 2]]`); any position-`1` record that is not `tag 9` or omits `1` or `2` MUST be rejected with `invalid-operation`.
+  - **Enforced everywhere**: full replay, snapshot and checkpoint join (any snapshot/checkpoint at `position >= 1` MUST include both `1` and `2` in `capabilities`, and any tail starting at `position == 1` MUST satisfy the position-`1` rule; otherwise reject with `invalid-operation`), and the hosted backend MUST all enforce this rule.
+  - **Writer behavior**: any writer appending to a v2 ledger at `position == 1` automatically emits `[9, [1, 2]]` at position `1` first before signing subsequent operations (such as member admission at position `2+`).
 - **Capability 2 rules (amended for 0.21)**:
   - Enables tag 11 (`abandonEpoch`).
   - Per-membership limits: at most **32 active devices** and **128 lifetime device admissions** (including the founding/joining device and all device kinds). An atomic machine replacement (`tag 4`, `kind = 1`, `replaces != null`) consumes 1 lifetime slot and 0 additional active slots. Over-limit admissions fail with `device-quota-exceeded`.
