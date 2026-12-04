@@ -52,9 +52,12 @@ CLI 工作区目录列表改为分页安全摘要，支持 `--all-pages`，保�
 daemon 当前的目录，不强制同步 metadata 或 Flock。daemon 持续持有工作区 Flock 的读取订阅，
 即使没有 renderer 或未选择外部 MCP 也会建立。实际查询的已授权机器目录也会获得后台读取订阅，
 每个 key 在 daemon 生命周期内只持有一份。加载在后台进行，I/O 失败按有上限的退避间隔重试；
-重连由已有传输恢复负责。启动不等网络追平；读取共用一次短暂的首次同步预算。
-首次同步未完成时，返回缓存行并附带 `sync.state: syncing`，将依赖目录的负面判定改为
-`unknown/catalog_syncing`，缺少 get 结果则返回可重试的 `CATALOG_SYNCING`。完成首次同步后不再等待。
+重连由已有传输恢复负责。启动不等网络追平；读取遵循本地优先（local-first）：共用一次短暂同步等待预算以获取最新远端变更，
+但本机自身 Flock 及本地 SQLite 已有持久化远端 checkpoint 的目录在超时后立即可用，不受远端状态影响。
+仅当本地无持久化状态且首次同步未完成时，才在列表返回 `sync: { state: "syncing", reason: "catalog_syncing", listComplete: false }`
+（`ok: true` 响应不附带 `retryable: true`）、将依赖目录的负面判定降级为 `unknown/catalog_syncing`，
+并在缺少 get 结果时返回可重试的 `CATALOG_SYNCING`；单台远端机器冷同步仅影响其自身行，不污染已就绪的 Role 列表。
+完成首次同步后不再等待。
 Role 提议的目标校验单独同步 metadata 与已授权目标机器目录；失败可重试，不发布提议。
 workspace 退出流程先释放读取订阅，再销毁同一个 Repo。
 独立 CLI 的目录同步失败会使读取失败，不能报告为空列表。
