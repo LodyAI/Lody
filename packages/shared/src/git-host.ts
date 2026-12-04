@@ -1,0 +1,488 @@
+import { z } from 'zod';
+
+export type GitHostKind = 'github' | 'gitlab';
+
+export type GitHostAuthMode = 'pat' | 'env' | 'cli' | 'auto';
+export type GitHostInstanceSource = 'builtin' | 'manual' | 'cli';
+export type GitHostConnectionStatus =
+  | 'connected'
+  | 'unauthenticated'
+  | 'unreachable'
+  | 'unconfigured';
+
+export type GitHostTlsConfig = {
+  caFile?: string;
+  insecureSkipVerify?: boolean;
+};
+
+export type GitHostInstanceDescriptor = {
+  id: string;
+  kind: GitHostKind;
+  baseUrl: string;
+  sshHosts?: readonly string[];
+};
+
+export type GitHostInstanceConfig = GitHostInstanceDescriptor & {
+  displayName?: string;
+  sshHosts?: string[];
+  authMode: GitHostAuthMode;
+  envVar?: string;
+  tls?: GitHostTlsConfig;
+};
+
+export type MachineGitHostSummary = GitHostInstanceConfig & {
+  source: GitHostInstanceSource;
+  hasToken: boolean;
+  status: GitHostConnectionStatus;
+  account?: string;
+  serverVersion?: string;
+  graphqlSupported?: boolean;
+  lastError?: string;
+  checkedAtMs?: number;
+};
+
+export type RemoteRepoRef = {
+  provider: GitHostKind;
+  baseUrl: string;
+  repoPath: string;
+};
+
+export const DEFAULT_GITHUB_BASE_URL = 'https://github.com';
+export const DEFAULT_GITLAB_BASE_URL = 'https://gitlab.com';
+
+const MAX_BASE_URL_LEN = 512;
+const MAX_REPO_PATH_LEN = 512;
+const REPO_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+const SCP_REMOTE_RE = /^(?:([^@/\s]+)@)?([^:/\s]+):(.+)$/;
+
+export function normalizeGitHostBaseUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_BASE_URL_LEN) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+  if (!parsed.hostname || parsed.username || parsed.password || parsed.search || parsed.hash) {
+    return null;
+  }
+  const pathname = parsed.pathname.replace(/\/+$/g, '');
+  const origin = `${parsed.protocol}//${parsed.host.toLowerCase()}`;
+  return pathname && pathname !== '/' ? `${origin}${pathname}` : origin;
+}
+
+/**
+ * Normalize user-entered Git host URL input, defaulting bare hostnames to `https://`.
+ */
+export function normalizeUserGitHostUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  return normalizeGitHostBaseUrl(candidate);
+}
+
+/** Stable identifier for a Git host instance derived from its canonical `baseUrl`. */
+export function deriveGitHostInstanceId(kind: GitHostKind, baseUrl: string): string {
+  const normalized = normalizeGitHostBaseUrl(baseUrl);
+  if (!normalized) {
+    throw new Error(`Invalid Git host base URL: ${JSON.stringify(baseUrl)}`);
+  }
+  const parsed = new URL(normalized);
+  const pathSuffix = parsed.pathname.replace(/^\/+|\/+$/g, '');
+  const hostPart = parsed.host.toLowerCase();
+  if (kind === 'github' && normalized === DEFAULT_GITHUB_BASE_URL) return 'github.com';
+  if (kind === 'gitlab' && normalized === DEFAULT_GITLAB_BASE_URL) return 'gitlab.com';
+  const base = pathSuffix ? `${hostPart}/${pathSuffix.toLowerCase()}` : hostPart;
+  return parsed.protocol === 'http:' ? `${kind}:http://${base}` : `${kind}:${base}`;
+}
+
+export function normalizeRepoPathSegments(rawPath: string): string[] | null {
+  const cleaned = rawPath
+    .trim()
+    .replace(/^\/+/, '')
+    .replace(/\/+$/, '')
+    .replace(/\.git$/i, '');
+  if (!cleaned || cleaned.length > MAX_REPO_PATH_LEN) return null;
+  const segments = cleaned.split('/').filter(Boolean);
+  if (segments.length < 2) return null;
+  for (const segment of segments) {
+    if (segment === '.' || segment === '..' || !REPO_SEGMENT_RE.test(segment)) {
+      return null;
+    }
+  }
+  return segments;
+}
+
+export function isValidRemoteRepoRef(value: unknown): value is RemoteRepoRef {
+  return normalizeRemoteRepoRef(value) !== undefined;
+}
+
+export function normalizeRemoteRepoRef(value: unknown): RemoteRepoRef | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const record = value as Record<string, unknown>;
+  const provider = record.provider;
+  if (provider !== 'github' && provider !== 'gitlab') return undefined;
+  if (typeof record.baseUrl !== 'string' || typeof record.repoPath !== 'string') return undefined;
+  const baseUrl = normalizeGitHostBaseUrl(record.baseUrl);
+  if (!baseUrl) return undefined;
+  const segments = normalizeRepoPathSegments(record.repoPath);
+  if (!segments) return undefined;
+  if (provider === 'github' && segments.length !== 2) return undefined;
+  return {
+    provider,
+    baseUrl,
+    repoPath: segments.join('/'),
+  };
+}
+
+export function githubRemoteRepoRef(repoFullName: string): RemoteRepoRef {
+  return {
+    provider: 'github',
+    baseUrl: DEFAULT_GITHUB_BASE_URL,
+    repoPath: repoFullName.trim(),
+  };
+}
+
+export function isDefaultGitHubRemoteRepo(ref: RemoteRepoRef | null | undefined): boolean {
+  return !!ref && ref.provider === 'github' && ref.baseUrl.toLowerCase() === DEFAULT_GITHUB_BASE_URL;
+}
+
+/** Case-folded unique identity for a remote repository across hosts and providers. */
+export function remoteRepoKey(ref: RemoteRepoRef): string {
+  return `${ref.provider}|${ref.baseUrl.toLowerCase()}|${ref.repoPath.toLowerCase()}`;
+}
+
+export function remoteReposEqual(
+  a: RemoteRepoRef | null | undefined,
+  b: RemoteRepoRef | null | undefined
+): boolean {
+  if (!a || !b) return false;
+  return remoteRepoKey(a) === remoteRepoKey(b);
+}
+
+/** Display label for a remote repository: omits host for github.com / gitlab.com. */
+export function formatRemoteRepoLabel(ref: RemoteRepoRef): string {
+  const normalizedBase = ref.baseUrl.toLowerCase();
+  if (normalizedBase === DEFAULT_GITHUB_BASE_URL || normalizedBase === DEFAULT_GITLAB_BASE_URL) {
+    return ref.repoPath;
+  }
+  try {
+    const parsed = new URL(ref.baseUrl);
+    const subpath = parsed.pathname.replace(/^\/+|\/+$/g, '');
+    const prefix = subpath ? `${parsed.host}/${subpath}` : parsed.host;
+    return `${prefix}/${ref.repoPath}`;
+  } catch {
+    return ref.repoPath;
+  }
+}
+
+export type ParsedGitRemoteUrl = {
+  scheme: 'http' | 'https' | 'ssh' | 'scp';
+  /** Hostname with non-default port for HTTP(S), or `hostname:port` for SSH when explicit. */
+  host: string;
+  hostname: string;
+  port?: string;
+  /** Leading/trailing slashes and `.git` suffix stripped. */
+  path: string;
+};
+
+export function parseGitRemoteUrl(remoteUrl: string): ParsedGitRemoteUrl | null {
+  const trimmed = remoteUrl.trim().replace(/^['"]+|['"]+$/g, '');
+  if (!trimmed) return null;
+
+  if (/^(?:https?|ssh):\/\//i.test(trimmed)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return null;
+    }
+    const protocol = parsed.protocol.slice(0, -1).toLowerCase();
+    if (protocol !== 'http' && protocol !== 'https' && protocol !== 'ssh') return null;
+    const hostname = parsed.hostname.toLowerCase();
+    if (!hostname) return null;
+    const path = parsed.pathname.replace(/^\/+/, '').replace(/\/+$/, '').replace(/\.git$/i, '');
+    if (!path) return null;
+    return {
+      scheme: protocol,
+      host: parsed.host.toLowerCase(),
+      hostname,
+      ...(parsed.port ? { port: parsed.port } : {}),
+      path,
+    };
+  }
+
+  if (/^[A-Za-z]:[\\/]/.test(trimmed)) return null;
+
+  const scp = SCP_REMOTE_RE.exec(trimmed);
+  if (!scp) return null;
+  const host = scp[2]?.toLowerCase();
+  const rawPath = scp[3]?.replace(/^\/+/, '').replace(/\/+$/, '').replace(/\.git$/i, '');
+  if (!host || !rawPath) return null;
+  return {
+    scheme: 'scp',
+    host,
+    hostname: host,
+    path: rawPath,
+  };
+}
+
+function splitBaseUrl(baseUrl: string): {
+  protocol: string;
+  host: string;
+  hostname: string;
+  port: string;
+  basePath: string;
+} | null {
+  const normalized = normalizeGitHostBaseUrl(baseUrl);
+  if (!normalized) return null;
+  const parsed = new URL(normalized);
+  return {
+    protocol: parsed.protocol,
+    host: parsed.host.toLowerCase(),
+    hostname: parsed.hostname.toLowerCase(),
+    port: parsed.port,
+    basePath: parsed.pathname.replace(/^\/+|\/+$/g, ''),
+  };
+}
+
+function stripBasePathPrefix(remotePath: string, basePath: string): string | null {
+  if (!basePath) return remotePath;
+  const lowerPath = remotePath.toLowerCase();
+  const lowerBase = basePath.toLowerCase();
+  if (!lowerPath.startsWith(`${lowerBase}/`)) return null;
+  return remotePath.slice(basePath.length + 1);
+}
+
+function matchesSshHostEntry(parsed: ParsedGitRemoteUrl, entry: string): boolean {
+  const normalized = entry.trim().toLowerCase();
+  if (!normalized) return false;
+  if (normalized === parsed.host || normalized === parsed.hostname) return true;
+  if (parsed.port && normalized === `${parsed.hostname}:${parsed.port}`) return true;
+  return false;
+}
+
+function matchRemoteAgainstInstance(
+  parsed: ParsedGitRemoteUrl,
+  instance: GitHostInstanceDescriptor
+): RemoteRepoRef | null {
+  const base = splitBaseUrl(instance.baseUrl);
+  if (!base) return null;
+
+  let candidatePath: string | null = null;
+  if (parsed.scheme === 'http' || parsed.scheme === 'https') {
+    if (parsed.host !== base.host) return null;
+    candidatePath = stripBasePathPrefix(parsed.path, base.basePath);
+  } else {
+    const sshMatch =
+      parsed.hostname === base.hostname ||
+      (instance.sshHosts?.some((entry) => matchesSshHostEntry(parsed, entry)) ?? false);
+    if (!sshMatch) return null;
+    // Subpath-hosted GitLab SSH remotes usually omit the web subpath, but strip it if present.
+    candidatePath =
+      base.basePath && parsed.path.toLowerCase().startsWith(`${base.basePath.toLowerCase()}/`)
+        ? parsed.path.slice(base.basePath.length + 1)
+        : parsed.path;
+  }
+
+  if (!candidatePath) return null;
+  const segments = normalizeRepoPathSegments(candidatePath);
+  if (!segments) return null;
+  if (instance.kind === 'github' && segments.length !== 2) return null;
+
+  const normalizedBaseUrl = normalizeGitHostBaseUrl(instance.baseUrl);
+  if (!normalizedBaseUrl) return null;
+
+  return {
+    provider: instance.kind,
+    baseUrl: normalizedBaseUrl,
+    repoPath: segments.join('/'),
+  };
+}
+
+function looksLikeGitLabHostname(hostname: string): boolean {
+  if (hostname === 'gitlab.com' || hostname === 'www.gitlab.com') return true;
+  return hostname.split('.').includes('gitlab');
+}
+
+/**
+ * Resolve a Git remote URL into a canonical `RemoteRepoRef`.
+ *
+ * Explicit `instances` take precedence (ordered longest basePath first so
+ * subpath-mounted self-hosted instances beat bare origins), followed by
+ * built-in `github.com`, `gitlab.com`, and `*.gitlab.*` heuristics.
+ */
+export function resolveRemoteRepoFromUrl(
+  remoteUrl: string,
+  instances: readonly GitHostInstanceDescriptor[] = []
+): RemoteRepoRef | null {
+  const parsed = parseGitRemoteUrl(remoteUrl);
+  if (!parsed) return null;
+
+  const orderedInstances = [...instances].sort((a, b) => b.baseUrl.length - a.baseUrl.length);
+  for (const instance of orderedInstances) {
+    const matched = matchRemoteAgainstInstance(parsed, instance);
+    if (matched) return matched;
+  }
+
+  if (parsed.hostname === 'github.com' || parsed.hostname === 'www.github.com') {
+    const segments = normalizeRepoPathSegments(parsed.path);
+    if (!segments || segments.length !== 2) return null;
+    return {
+      provider: 'github',
+      baseUrl: DEFAULT_GITHUB_BASE_URL,
+      repoPath: segments.join('/'),
+    };
+  }
+
+  if (looksLikeGitLabHostname(parsed.hostname)) {
+    const segments = normalizeRepoPathSegments(parsed.path);
+    if (!segments) return null;
+    let baseUrl = DEFAULT_GITLAB_BASE_URL;
+    if (parsed.hostname !== 'gitlab.com' && parsed.hostname !== 'www.gitlab.com') {
+      baseUrl =
+        parsed.scheme === 'http' || parsed.scheme === 'https'
+          ? `${parsed.scheme}://${parsed.host}`
+          : `https://${parsed.hostname}`;
+    }
+    return {
+      provider: 'gitlab',
+      baseUrl,
+      repoPath: segments.join('/'),
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Extract the host/origin hint of a remote URL that did not match any known
+ * Git host instance, so UI can offer one-click self-hosted GitLab setup.
+ */
+export function extractUnmatchedRemoteHost(remoteUrl: string): string | null {
+  const parsed = parseGitRemoteUrl(remoteUrl);
+  if (!parsed) return null;
+  return parsed.scheme === 'http' || parsed.scheme === 'https'
+    ? `${parsed.scheme}://${parsed.host}`
+    : parsed.hostname;
+}
+
+export function formatPullRequestNumber(provider: GitHostKind, number: number): string {
+  return provider === 'gitlab' ? `!${number}` : `#${number}`;
+}
+
+export function pullRequestShortLabel(provider: GitHostKind): 'PR' | 'MR' {
+  return provider === 'gitlab' ? 'MR' : 'PR';
+}
+
+export const GitHostKindSchema = z.enum(['github', 'gitlab']);
+export const ConfigurableGitHostKindSchema = z.enum(['gitlab']);
+export const GitHostAuthModeSchema = z.enum(['pat', 'env', 'cli', 'auto']);
+export const GitHostInstanceSourceSchema = z.enum(['builtin', 'manual', 'cli']);
+export const GitHostConnectionStatusSchema = z.enum([
+  'connected',
+  'unauthenticated',
+  'unreachable',
+  'unconfigured',
+]);
+
+export const GitHostTlsConfigSchema = z
+  .object({
+    caFile: z.string().trim().min(1).max(1024).optional(),
+    insecureSkipVerify: z.boolean().optional(),
+  })
+  .strict();
+
+export const MachineGitHostSummarySchema = z
+  .object({
+    id: z.string().trim().min(1).max(256),
+    kind: GitHostKindSchema,
+    baseUrl: z.string().trim().min(1).max(1024),
+    displayName: z.string().trim().min(1).max(256).optional(),
+    sshHosts: z.array(z.string().trim().min(1).max(256)).max(32).optional(),
+    authMode: GitHostAuthModeSchema,
+    envVar: z.string().trim().min(1).max(128).optional(),
+    tls: GitHostTlsConfigSchema.optional(),
+    source: GitHostInstanceSourceSchema,
+    hasToken: z.boolean(),
+    status: GitHostConnectionStatusSchema,
+    account: z.string().trim().min(1).max(256).optional(),
+    serverVersion: z.string().trim().min(1).max(128).optional(),
+    graphqlSupported: z.boolean().optional(),
+    lastError: z.string().trim().min(1).max(1024).optional(),
+    checkedAtMs: z.number().int().nonnegative().optional(),
+  })
+  .strict();
+
+export const GitHostConnectionTestResultSchema = z
+  .object({
+    ok: z.boolean(),
+    status: GitHostConnectionStatusSchema,
+    account: z.string().trim().min(1).max(256).optional(),
+    serverVersion: z.string().trim().min(1).max(128).optional(),
+    graphqlSupported: z.boolean().optional(),
+    error: z.string().trim().min(1).max(1024).optional(),
+  })
+  .strict();
+export type GitHostConnectionTestResult = z.infer<typeof GitHostConnectionTestResultSchema>;
+
+export const GitHostUpsertInputSchema = z
+  .object({
+    id: z.string().trim().min(1).max(256).optional(),
+    kind: ConfigurableGitHostKindSchema.optional(),
+    displayName: z.string().trim().min(1).max(256).optional(),
+    baseUrl: z.string().trim().min(1).max(1024),
+    sshHosts: z.array(z.string().trim().min(1).max(256)).max(32).optional(),
+    authMode: GitHostAuthModeSchema.optional(),
+    envVar: z.string().trim().min(1).max(128).optional(),
+    tls: GitHostTlsConfigSchema.nullable().optional(),
+    /** Write-only PAT. Omit to preserve existing token; null clears saved PAT. */
+    token: z.string().max(4096).nullable().optional(),
+  })
+  .strict();
+export type GitHostUpsertInput = z.infer<typeof GitHostUpsertInputSchema>;
+
+export const MachineGitHostControlOperationSchema = z.discriminatedUnion('action', [
+  z
+    .object({
+      action: z.literal('list'),
+      probe: z.boolean().optional(),
+      forceRefresh: z.boolean().optional(),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal('upsert'),
+      input: GitHostUpsertInputSchema,
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal('remove'),
+      instanceId: z.string().trim().min(1).max(256),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal('test'),
+      instanceId: z.string().trim().min(1).max(256).optional(),
+      input: GitHostUpsertInputSchema.optional(),
+    })
+    .strict(),
+]);
+export type MachineGitHostControlOperation = z.infer<typeof MachineGitHostControlOperationSchema>;
+
+export const MachineGitHostControlResultSchema = z
+  .object({
+    type: z.literal('machine/git-host-control'),
+    ok: z.boolean(),
+    hosts: z.array(MachineGitHostSummarySchema).optional(),
+    host: MachineGitHostSummarySchema.optional(),
+    removed: z.boolean().optional(),
+    testResult: GitHostConnectionTestResultSchema.optional(),
+    error: z.string().optional(),
+  })
+  .strict();
+export type MachineGitHostControlResult = z.infer<typeof MachineGitHostControlResultSchema>;

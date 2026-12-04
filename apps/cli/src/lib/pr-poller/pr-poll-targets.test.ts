@@ -73,6 +73,7 @@ describe('enumeratePrPollTargets', () => {
       {
         memberId: 'api',
         repoFullName: 'owner/api',
+        remoteRepo: { provider: 'github', baseUrl: 'https://github.com', repoPath: 'owner/api' },
         branch: 'feature/task',
         nativeCredentials: true,
       },
@@ -129,7 +130,11 @@ describe('enumeratePrPollTargets', () => {
     ]);
 
     expect(entry?.statusTargets).toHaveLength(1);
-    expect(entry?.discoveryTarget).toEqual({ repoFullName: 'owner/repo', branch: 'feat/x' });
+    expect(entry?.discoveryTarget).toEqual({
+      repoFullName: 'owner/repo',
+      remoteRepo: { provider: 'github', baseUrl: 'https://github.com', repoPath: 'owner/repo' },
+      branch: 'feat/x',
+    });
   });
 
   it('invalidates legacy checkpoints and folds child activity independently of enumeration order', () => {
@@ -184,7 +189,13 @@ it('keeps one terminal refresh until the compatibility status is projected', () 
   const meta = makeMeta({ pullRequests: [{ url, status: 'open' }], [write.field]: write.value });
   const [entry] = enumeratePrPollTargets([alive('s1', meta)]);
   expect(entry?.statusTargets).toEqual([
-    { url, repoFullName: 'owner/repo', prNumber: 42, status: 'merged' },
+    {
+      url,
+      repoFullName: 'owner/repo',
+      remoteRepo: { provider: 'github', baseUrl: 'https://github.com', repoPath: 'owner/repo' },
+      prNumber: 42,
+      status: 'merged',
+    },
   ]);
   const projected = { ...meta, pullRequests: [{ url, status: 'merged' as const }] };
   expect(computePrPollMetaSignature(projected)).not.toBe(computePrPollMetaSignature(meta));

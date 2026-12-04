@@ -1,4 +1,9 @@
 import type { AgentConfigCliType, AgentType } from './ai';
+import {
+  githubRemoteRepoRef,
+  normalizeRemoteRepoRef,
+  type RemoteRepoRef,
+} from './git-host';
 import type { AgentConfigId } from './ids';
 
 export type LocalProjectId = string & { __brand: 'LocalProjectId' };
@@ -57,6 +62,10 @@ export type LocalProjectGitState =
       defaultBranch: string | null;
       branches: string[];
       githubRepoFullName: string | null;
+      /** Provider-neutral remote repository identity (GitHub or GitLab, including self-hosted). */
+      remoteRepo?: RemoteRepoRef | null;
+      /** Remote host hint when a Git remote exists but matched no known Git host instance. */
+      unmatchedRemoteHost?: string | null;
       workingTree?: LocalProjectWorkingTreeState;
     };
 
@@ -67,6 +76,8 @@ export type LocalProjectGitSummary =
       currentBranch: string | null;
       defaultBranch: string | null;
       githubRepoFullName: string | null;
+      remoteRepo?: RemoteRepoRef | null;
+      unmatchedRemoteHost?: string | null;
     };
 
 export type LocalProjectListBranchesOptions = {
@@ -160,6 +171,8 @@ export type ProjectRef =
       localProjectId: LocalProjectId;
       branch?: string;
       githubRepoFullName?: string;
+      /** Provider-neutral remote repository identity observed for this local project. */
+      remoteRepo?: RemoteRepoRef;
       /** When true, create the session in an isolated git worktree for this local project. */
       useWorktree?: boolean;
     };
@@ -177,6 +190,11 @@ export type LocalProjectMeta = {
    * Absent for folders without one and from older daemons.
    */
   githubRepoFullName?: string;
+  /**
+   * Provider-neutral remote repository identity (GitHub or GitLab, including self-hosted),
+   * observed by the owning daemon.
+   */
+  remoteRepo?: RemoteRepoRef;
   /** Explicit standalone membership; false for folder-only imports. Legacy rows default true. */
   standaloneVisible?: boolean;
   git?: boolean;
@@ -217,12 +235,41 @@ export function resolveProjectGitHubRepo(project: unknown): string | undefined {
     kind?: unknown;
     repoFullName?: unknown;
     githubRepoFullName?: unknown;
+    remoteRepo?: unknown;
   };
   if (typedProject.kind === 'github') {
     return getTrimmedRepoFullName(typedProject.repoFullName);
   }
   if (typedProject.kind === 'local') {
-    return getTrimmedRepoFullName(typedProject.githubRepoFullName);
+    const direct = getTrimmedRepoFullName(typedProject.githubRepoFullName);
+    if (direct) return direct;
+    const remoteRepo = normalizeRemoteRepoRef(typedProject.remoteRepo);
+    if (remoteRepo?.provider === 'github' && remoteRepo.baseUrl === 'https://github.com') {
+      return remoteRepo.repoPath;
+    }
+  }
+  return undefined;
+}
+
+export function resolveProjectRemoteRepo(project: unknown): RemoteRepoRef | undefined {
+  if (!project || typeof project !== 'object') {
+    return undefined;
+  }
+  const typedProject = project as {
+    kind?: unknown;
+    repoFullName?: unknown;
+    githubRepoFullName?: unknown;
+    remoteRepo?: unknown;
+  };
+  if (typedProject.kind === 'github') {
+    const repoFullName = getTrimmedRepoFullName(typedProject.repoFullName);
+    return repoFullName ? githubRemoteRepoRef(repoFullName) : undefined;
+  }
+  if (typedProject.kind === 'local') {
+    const explicit = normalizeRemoteRepoRef(typedProject.remoteRepo);
+    if (explicit) return explicit;
+    const githubRepo = getTrimmedRepoFullName(typedProject.githubRepoFullName);
+    return githubRepo ? githubRemoteRepoRef(githubRepo) : undefined;
   }
   return undefined;
 }

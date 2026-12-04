@@ -86,6 +86,32 @@ describe('getSessionGitHubState', () => {
     expect(getPullRequestNumber(pr)).toBe(123);
     expect(getPullRequestRepoFullName(pr)).toBe('loro-dev/lody');
   });
+
+  it('resolves self-hosted GitLab local project context and MR state cleanly', () => {
+    const mrUrl = 'https://git.corp.internal/org/team/app/-/merge_requests/19';
+    const session = createSession({
+      project: {
+        kind: 'local',
+        localProjectId: 'local-gl-1' as never,
+        remoteRepo: {
+          provider: 'gitlab',
+          baseUrl: 'https://git.corp.internal',
+          repoPath: 'org/team/app',
+        },
+      },
+      pullRequests: [{ url: mrUrl, status: 'open' }],
+      pullRequestState: { [mrUrl]: { s: 's', m: 'c', u: 1 } },
+    });
+
+    const state = getSessionGitHubState(session);
+    expect(state.provider).toBe('gitlab');
+    expect(state.repoFullName).toBe('org/team/app');
+    expect(state.canShowGitHubActions).toBe(true);
+    expect(state.hasExistingPr).toBe(true);
+    expect(state.latestPrView?.provider).toBe('gitlab');
+    expect(getPullRequestNumber(state.latestPr)).toBe(19);
+    expect(getPullRequestRepoFullName(state.latestPr)).toBe('org/team/app');
+  });
 });
 
 describe('multi-repository sessions', () => {

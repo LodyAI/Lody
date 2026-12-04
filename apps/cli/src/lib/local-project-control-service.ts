@@ -1539,7 +1539,10 @@ export class LocalProjectControlService {
   }
 
   async getProjectGitState(rootPath: string): Promise<LocalProjectGitState> {
-    return await localProjectsLegacy.getLocalProjectGitStateAtRootPath(rootPath);
+    const { getDefaultGitHostService } = await import('@/lib/git-hosts');
+    return await localProjectsLegacy.getLocalProjectGitStateAtRootPath(rootPath, {
+      gitHostInstances: getDefaultGitHostService().listDescriptors(),
+    });
   }
 
   async listProjectBranches(

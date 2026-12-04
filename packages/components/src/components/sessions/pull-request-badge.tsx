@@ -1,6 +1,8 @@
 import {
+  formatPullRequestNumber,
   getSessionPullRequestLegacyFields,
-  parseGitHubPrNumber,
+  parsePullRequestUrl,
+  pullRequestShortLabel,
   type SessionPullRequestMeta,
   type PrStatus,
 } from '@lody/shared';
@@ -126,11 +128,15 @@ export const PullRequestBadge = ({
   const statusMeta = PR_STATUS_META[pr.status ?? 'open'] ?? PR_STATUS_META.open;
   const Icon = statusMeta.icon;
   const legacy = getSessionPullRequestLegacyFields(pr);
+  const parsed = parsePullRequestUrl(pr.url);
   const prNumber =
     typeof legacy.number === 'number' && Number.isFinite(legacy.number)
       ? legacy.number
-      : parseGitHubPrNumber(pr.url);
-  const prLabel = prNumber ? `#${prNumber}` : 'PR';
+      : (parsed?.number ?? null);
+  const provider = parsed?.provider ?? 'github';
+  const prLabel = prNumber
+    ? formatPullRequestNumber(provider, prNumber)
+    : pullRequestShortLabel(provider);
   const statusLabel = t(statusMeta.labelKey, statusMeta.labelFallback);
 
   const badgeProps = stylex.props(

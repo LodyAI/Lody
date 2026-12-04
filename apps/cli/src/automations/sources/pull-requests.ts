@@ -156,7 +156,7 @@ export function observePullRequests(
       ledger,
       meta,
       {
-        provider: 'github',
+        provider: inferPullRequestProvider(observation.url),
         url: observation.url,
         repoFullName,
         number: observation.number,

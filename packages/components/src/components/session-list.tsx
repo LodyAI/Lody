@@ -834,7 +834,7 @@ function normalizePrUrl(value: SessionListRow['prUrl']): string | null {
 function parseGitHubPrNumber(url: string): number | null {
   try {
     const parsed = new URL(url);
-    const match = parsed.pathname.match(/\/pull\/(\d+)(?:\/|$)/);
+    const match = parsed.pathname.match(/(?:\/pull\/|\/-\/merge_requests\/)(\d+)(?:\/|$)/);
     if (!match) return null;
     const value = Number(match[1]);
     return Number.isFinite(value) ? value : null;

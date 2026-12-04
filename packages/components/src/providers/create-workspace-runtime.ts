@@ -2395,6 +2395,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestLocalSorbetProviders,
     requestLocalSorbetHostSettings,
     requestMemoryProvider,
+    requestMachineGitHostControl,
     requestMachinePiExtensions,
   } = createWorkspaceMachineRpcFacade({
     waitForContentAdmission,
@@ -7202,6 +7203,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestLocalSorbetProviders,
     requestLocalSorbetHostSettings,
     requestMemoryProvider,
+    requestMachineGitHostControl,
     requestMachinePiExtensions,
     dispose,
   };

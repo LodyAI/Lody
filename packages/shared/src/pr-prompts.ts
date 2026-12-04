@@ -13,6 +13,26 @@ export const CREATE_PR_BASE_PROMPT = `Create a PR (not a draft) for the current 
 
 export const CREATE_DRAFT_PR_BASE_PROMPT = `Create a draft PR for the current worktree. ${GH_AUTH_FACT}`;
 
+export function buildCreatePrBasePrompt(provider?: PrPromptProvider): string {
+  if (provider === 'gitlab') {
+    return 'Create a merge request (not a draft) for the current worktree.';
+  }
+  if (provider === 'other') {
+    return 'Create a pull request (not a draft) for the current worktree.';
+  }
+  return CREATE_PR_BASE_PROMPT;
+}
+
+export function buildCreateDraftPrBasePrompt(provider?: PrPromptProvider): string {
+  if (provider === 'gitlab') {
+    return 'Create a draft merge request for the current worktree.';
+  }
+  if (provider === 'other') {
+    return 'Create a draft pull request for the current worktree.';
+  }
+  return CREATE_DRAFT_PR_BASE_PROMPT;
+}
+
 /**
  * Standing instruction appended to the PR-creation prompts. Turn finalization does
  * not commit on the session's behalf, so this keeps the PR head current; the Info

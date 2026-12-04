@@ -12,8 +12,10 @@ import {
   type SessionHistorySubscription,
   type SessionHistorySubscriptionRequest,
   isContainedSession,
+  normalizeRemoteRepoRef,
   withAgentSessionDefaults,
 } from '@lody/shared';
+import { getDefaultGitHostService, handleMachineGitHostControl } from '@/lib/git-hosts';
 import { setTimeout as backfillWait } from 'node:timers/promises';
 import { publishRoostHistorySubscription } from '@/session/roost-history-subscription';
 import {
@@ -1142,6 +1144,7 @@ export class MessageHandler {
               localProjectId?: unknown;
               branch?: unknown;
               githubRepoFullName?: unknown;
+              remoteRepo?: unknown;
               useWorktree?: unknown;
             }
         )
@@ -1175,10 +1178,12 @@ export class MessageHandler {
         typeof rawProject.githubRepoFullName === 'string' && rawProject.githubRepoFullName.trim()
           ? rawProject.githubRepoFullName.trim()
           : (meta?.repoFullName?.trim() ?? undefined);
+      const remoteRepo = normalizeRemoteRepoRef(rawProject.remoteRepo);
       return {
         kind: 'local',
         localProjectId: rawProject.localProjectId as LocalProjectId,
         ...(githubRepoFullName ? { githubRepoFullName } : {}),
+        ...(remoteRepo ? { remoteRepo } : {}),
         ...(projectBranch ? { branch: projectBranch } : {}),
         ...(typeof rawProject.useWorktree === 'boolean'
           ? { useWorktree: rawProject.useWorktree }
@@ -3119,7 +3124,9 @@ export class MessageHandler {
     }
 
     try {
-      const state = await localProjectsLegacy.getLocalProjectGitStateAtRootPath(rootPath);
+      const state = await localProjectsLegacy.getLocalProjectGitStateAtRootPath(rootPath, {
+        gitHostInstances: getDefaultGitHostService().listDescriptors(),
+      });
       if (!this.encryptedQueryServer)
         void updateMachineLocalProjectGitSummaryFields(
           this.workspaceDocument.repo,
@@ -3132,6 +3139,7 @@ export class MessageHandler {
                 defaultBranch: state.defaultBranch,
                 currentBranch: state.currentBranch,
                 githubRepoFullName: state.githubRepoFullName,
+                remoteRepo: state.remoteRepo ?? null,
               }
             : { git: false },
           this.workspaceDocument
@@ -4279,6 +4287,9 @@ export class MessageHandler {
                 if (!response.ok) throw new Error('Sorbet remote operation failed.');
                 return response.result;
               },
+        controlGitHost: this.encryptedAttachments
+          ? undefined
+          : async (operation) => await handleMachineGitHostControl(operation),
         getMachineStatus: async (args) =>
           await this.readMachineStatus({
             type: 'machine/status',
@@ -9095,6 +9106,8 @@ export class MessageHandler {
         return await this.terminateAcpSession(request.params.sessionId as SessionId);
       case 'machine/memory':
         return await handleMemoryProviderRequest(request.params);
+      case 'machine/git-host-control':
+        return await handleMachineGitHostControl(request.params);
       case 'machine/pi-extensions':
         return await this.executionService.listMachinePiExtensions(
           request.params.configId as AgentConfigId | undefined

@@ -1060,6 +1060,12 @@ describe('local-project helpers', () => {
         currentBranch: 'fix/search-target',
         defaultBranch: 'lody:branch:local:main',
         githubRepoFullName: 'loro-dev/lody',
+        remoteRepo: {
+          provider: 'github',
+          baseUrl: 'https://github.com',
+          repoPath: 'loro-dev/lody',
+        },
+        unmatchedRemoteHost: null,
       });
 
       const page1 = await localProjectsLegacy.listLocalProjectBranchesAtRootPath(projectDir, {

@@ -1,7 +1,7 @@
 import {
   isPullRequestExplicitlyLinked,
   isPullRequestUnlinked,
-  parseGitHubPullRequestUrl,
+  parsePullRequestUrl,
   planPullRequestLifecycle,
   readPullRequestLifecycle,
   resolveSessionPullRequests,
@@ -59,7 +59,7 @@ export function selectCurrentPullRequestUrl(args: {
       observation && runtimeBranch && observation.headRefName === runtimeBranch ? 1 : 0;
     const open = isTerminal(status) ? 0 : 1;
     const updatedAtMs = observation ? Date.parse(observation.updatedAt) || 0 : -1;
-    const prNumber = observation?.number ?? parseGitHubPullRequestUrl(pr.url)?.prNumber ?? -1;
+    const prNumber = observation?.number ?? parsePullRequestUrl(pr.url)?.number ?? -1;
     const rank: [number, number, number, number, number] = [
       branchMatch,
       open,
@@ -121,8 +121,7 @@ export function planAssociation(args: {
     .filter(
       (pr) =>
         !args.repoFullName ||
-        parseGitHubPullRequestUrl(pr.url)?.repoFullName.toLowerCase() ===
-          args.repoFullName.toLowerCase()
+        parsePullRequestUrl(pr.url)?.repoFullName.toLowerCase() === args.repoFullName.toLowerCase()
     )
     .map((pr) => ({
       url: pr.url,
@@ -255,7 +254,7 @@ export function planPullRequestMetaWrite(args: {
   //    runtime branch replace an older one and a terminal PR yield to an open one.
   const inScope = (url: string) =>
     !args.repoFullName ||
-    parseGitHubPullRequestUrl(url)?.repoFullName.toLowerCase() === args.repoFullName.toLowerCase();
+    parsePullRequestUrl(url)?.repoFullName.toLowerCase() === args.repoFullName.toLowerCase();
   const scopedPrs = nextPrs.filter((pr) => inScope(pr.url));
   const appendedInScope = appendedUrls.filter(inScope);
   const previousCurrent = scopedPrs.at(-1);
@@ -277,7 +276,7 @@ export function planPullRequestMetaWrite(args: {
     const lastIndex = args.repoFullName
       ? nextPrs.reduce(
           (last, pr, position) =>
-            parseGitHubPullRequestUrl(pr.url)?.repoFullName.toLowerCase() ===
+            parsePullRequestUrl(pr.url)?.repoFullName.toLowerCase() ===
             args.repoFullName!.toLowerCase()
               ? position
               : last,

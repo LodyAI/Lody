@@ -14,6 +14,10 @@ import { FileDownloadRequestSchema, FileDownloadResponseSchema } from './file-do
 import { ProjectLocalMemberProbeSchema } from './workspace-project';
 import { MemoryProviderRequestSchema, MemoryProviderResponseSchema } from './memory-provider';
 import {
+  MachineGitHostControlOperationSchema,
+  MachineGitHostControlResultSchema,
+} from './git-host';
+import {
   IosSimulatorCommandSchema,
   IosSimulatorRequestSchema,
   IosSimulatorResponseSchema,
@@ -415,6 +419,35 @@ export const SorbetRemoteControlResponseSchema = z.discriminatedUnion('action', 
     .strict(),
 ]);
 export type SorbetRemoteControlResponse = z.infer<typeof SorbetRemoteControlResponseSchema>;
+
+export const MachineGitHostRemoteControlResponseSchema = z.discriminatedUnion('action', [
+  z
+    .object({
+      type: z.literal('machine/git-host-control_response'),
+      machineId: MachineIdSchema,
+      success: z.literal(true),
+      action: z.literal('prepare'),
+      requestId: z.string().uuid(),
+      runtimeNonce: z.string().uuid(),
+      operationPublicKey: RpcSecretPublicKeySchema,
+      expiresAt: z.number().int().nonnegative(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('machine/git-host-control_response'),
+      machineId: MachineIdSchema,
+      success: z.literal(true),
+      action: z.literal('execute'),
+      requestId: z.string().uuid(),
+      runtimeNonce: z.string().uuid(),
+      resultEnvelope: RpcSecretEnvelopeSchema,
+    })
+    .strict(),
+]);
+export type MachineGitHostRemoteControlResponse = z.infer<
+  typeof MachineGitHostRemoteControlResponseSchema
+>;
 
 export const E2eeAcpInteractionParamsSchema = z.union([
   z
@@ -882,6 +915,10 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
     params: MemoryProviderRequestSchema,
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('machine/git-host-control'),
+    params: MachineGitHostControlOperationSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('machine/pi-extensions'),
     params: z
       .object({
@@ -1060,6 +1097,7 @@ export const LocalMachineRpcResultSchema = z.union([
   ProjectProbeLocalMemberResultSchema,
   LocalProjectListBranchesRpcResponseSchema,
   MemoryProviderResponseSchema,
+  MachineGitHostControlResultSchema,
   IosSimulatorResponseSchema,
   AndroidEmulatorResponseSchema,
   McpToolListResultSchema,

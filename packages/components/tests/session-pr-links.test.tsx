@@ -98,9 +98,11 @@ describe('linked pull requests panel', () => {
       'prLink:https://github.com/o/r/pull/78': { k: 'l', o: 'a', t: 2 },
       'prLinkCheck:https://github.com/o/r/pull/78': { r: 'u', t: 3 },
       'prLink:https://gitlab.com/a/b/-/merge_requests/1': { k: 'l', o: 'a', t: 4 },
+      'prLink:https://bitbucket.org/a/b/pull-requests/1': { k: 'l', o: 'a', t: 5 },
     });
     const text = view.container.textContent ?? '';
     expect(text).toContain('o/r#77');
+    expect(text).toContain('a/b!1');
     expect(text).toContain('Checking');
     expect(text).toContain('GitHub did not return this pull request');
     expect(text).toContain('This provider is not supported yet.');

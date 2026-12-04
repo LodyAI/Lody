@@ -25,11 +25,13 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import {
+  formatPullRequestNumber,
   getSessionPullRequestLegacyFields,
   hasWorkspaceChanges,
   isSessionGoalCleared,
   isSessionGoalResumable,
-  parseGitHubPrNumber,
+  parsePullRequestUrl,
+  pullRequestShortLabel,
   sanitizeGoalObjective,
   type GitHubCheckRun,
   type GitHubMergeMethod,
@@ -1097,13 +1099,21 @@ export function ContextChip({
   // cluster stays uniform-width (the "#1234" label lived only here and caused
   // the layout jump on hand-off).
   const StatusIcon = statusMeta?.icon ?? LocationIcon;
+  const parsedPr = pr ? parsePullRequestUrl(pr.url) : null;
+  const prProvider = parsedPr?.provider ?? 'github';
   const prNumber = pr
-    ? (parseGitHubPrNumber(pr.url) ?? getSessionPullRequestLegacyFields(pr).number)
+    ? (parsedPr?.number ?? getSessionPullRequestLegacyFields(pr).number)
     : null;
-  const value = pr ? (prNumber ? `#${prNumber}` : 'PR') : undefined;
+  const value = pr
+    ? prNumber
+      ? formatPullRequestNumber(prProvider, prNumber)
+      : pullRequestShortLabel(prProvider)
+    : undefined;
   const label =
     pr || hasPrLinks
-      ? t('sessions.pr.openTab', 'Open pull request')
+      ? prProvider === 'gitlab'
+        ? t('sessions.pr.openMr', 'Open merge request')
+        : t('sessions.pr.openTab', 'Open pull request')
       : trimmedBranch || projectName || t('sessions.infoBar.context', 'Work context');
 
   if (itemMode.mode === 'cluster') {
@@ -1133,11 +1143,17 @@ export function ContextChip({
       <span {...stylex.props(themeStyles.layout)}>
         {leadLinkItem.kind === 'associated'
           ? leadLinkItem.view.number != null
-            ? `#${leadLinkItem.view.number}`
-            : 'PR'
-          : leadLinkItem.number != null
-            ? `#${leadLinkItem.number}`
-            : 'PR'}
+            ? formatPullRequestNumber(
+                leadLinkItem.view.provider ?? 'github',
+                leadLinkItem.view.number
+              )
+            : pullRequestShortLabel(leadLinkItem.view.provider ?? 'github')
+          : (() => {
+              const p = parsePullRequestUrl(leadLinkItem.url)?.provider ?? 'github';
+              return leadLinkItem.number != null
+                ? formatPullRequestNumber(p, leadLinkItem.number)
+                : pullRequestShortLabel(p);
+            })()}
       </span>
     </>
   ) : null;
@@ -1350,7 +1366,9 @@ function PrHistoryControl({
                 <>
                   <SessionPrIcon prStatus={view.status} prCiState={view.ci} />
                   <span {...stylex.props(prHistoryStyles.number)}>
-                    {view.number != null ? `#${view.number}` : 'PR'}
+                    {view.number != null
+                      ? formatPullRequestNumber(view.provider ?? 'github', view.number)
+                      : pullRequestShortLabel(view.provider ?? 'github')}
                   </span>
                   {isCurrent ? <Badge>{t('sessions.pr.historyCurrent', 'Current')}</Badge> : null}
                 </>

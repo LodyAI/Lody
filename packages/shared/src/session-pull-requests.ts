@@ -1,7 +1,6 @@
-import { parseGitHubPullRequestUrl } from './github-url';
-import { resolveProjectGitHubRepo } from './project';
+import { resolveProjectGitHubRepo, resolveProjectRemoteRepo } from './project';
 import { isPullRequestUnlinked, readSessionPullRequestLinks } from './session-pull-request-links';
-import { parsePullRequestUrl } from './pull-request-url';
+import { parsePullRequestUrl, type PullRequestProvider } from './pull-request-url';
 // The PR field types/helpers live in a loro-free module so boot-path consumers
 // of this file (session list atoms, notifications) do not pull the
 // loro-mirror/loro-crdt graph through `./schema`.
@@ -35,10 +34,8 @@ export function pullRequestLifecycleField(
   url: string,
   source: 'machine' | 'webhook' = 'machine'
 ): `prLifecycle:${string}` | null {
-  const pr = parseGitHubPullRequestUrl(url);
-  return pr
-    ? `prLifecycle:${source}:https://github.com/${pr.repoFullName.toLowerCase()}/pull/${pr.prNumber}`
-    : null;
+  const pr = parsePullRequestUrl(url);
+  return pr ? `prLifecycle:${source}:${pr.key}` : null;
 }
 
 function parseLifecycle(value: unknown): SessionPullRequestLifecycle | undefined {
@@ -118,6 +115,8 @@ export function resolveSessionPullRequests(
  *  `repository`/`number` fields apply only when the URL does not parse. */
 export type SessionPullRequestView = {
   url: string;
+  provider: PullRequestProvider | null;
+  baseUrl: string | null;
   repoFullName: string | null;
   number: number | null;
   status: PrStatus;
@@ -139,33 +138,41 @@ export function resolveSessionPullRequestViews(
 ): SessionPullRequestView[] {
   const prs = resolveSessionPullRequests(meta);
   const identities = prs.map((pr) => {
-    const parts = parseGitHubPullRequestUrl(pr.url);
+    const parts = parsePullRequestUrl(pr.url);
     const legacy = getSessionPullRequestLegacyFields(pr);
     return {
+      provider: parts?.provider ?? null,
+      baseUrl: parts?.baseUrl ?? null,
       repoFullName: parts?.repoFullName ?? (legacy.repository?.trim() || null),
       number:
-        parts?.prNumber ??
+        parts?.number ??
         (typeof legacy.number === 'number' && Number.isFinite(legacy.number)
           ? legacy.number
           : null),
     };
   });
   const lastIndexByRepo = new Map<string, number>();
-  identities.forEach(({ repoFullName }, index) => {
-    if (repoFullName) lastIndexByRepo.set(repoFullName.toLowerCase(), index);
+  identities.forEach(({ baseUrl, repoFullName }, index) => {
+    if (repoFullName) {
+      const repoKey = `${(baseUrl ?? '').toLowerCase()}|${repoFullName.toLowerCase()}`;
+      lastIndexByRepo.set(repoKey, index);
+    }
   });
   return prs.map((pr, index) => {
-    const { repoFullName, number } = identities[index]!;
+    const { provider, baseUrl, repoFullName, number } = identities[index]!;
     const state = meta?.pullRequestState?.[pr.url] ?? null;
+    const repoKey = `${(baseUrl ?? '').toLowerCase()}|${(repoFullName ?? '').toLowerCase()}`;
     return {
       url: pr.url,
+      provider,
+      baseUrl,
       repoFullName,
       number,
       status: pr.status,
       ci: state?.s ?? null,
       merge: state?.m ?? null,
       readiness: deriveSessionPullRequestReadiness(state),
-      current: !!repoFullName && lastIndexByRepo.get(repoFullName.toLowerCase()) === index,
+      current: !!repoFullName && lastIndexByRepo.get(repoKey) === index,
       pr,
       state,
     };
@@ -226,7 +233,12 @@ function resolveDescribedRepository(
   views: readonly SessionPullRequestView[]
 ): string | null | undefined {
   if (activeRepository !== undefined) return activeRepository?.trim() || null;
-  const project = (resolveProjectGitHubRepo(meta?.project) ?? meta?.repoFullName)?.trim() || null;
+  const project =
+    (
+      resolveProjectRemoteRepo(meta?.project)?.repoPath ??
+      resolveProjectGitHubRepo(meta?.project) ??
+      meta?.repoFullName
+    )?.trim() || null;
   return project && views.some((view) => view.repoFullName?.toLowerCase() === project.toLowerCase())
     ? project
     : undefined;

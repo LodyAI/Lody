@@ -1,6 +1,7 @@
 import { isSensitiveAcpConfigOptionId } from './acp-config-option-sensitivity';
 import { isMagpieGatewayUrl, normalizeMagpieGateway } from './magpie-import';
 import { MemoryAssociationSchema, type MemoryAssociation } from './memory-provider';
+import { normalizeRemoteRepoRef } from './git-host';
 import type { RateLimit } from 'acp-extension-core';
 import { CodexAuthProfileSchema, assertManagedCodexProfileConfig } from './codex-auth-profile';
 import {
@@ -1982,6 +1983,10 @@ const normalizeLocalProjectMeta = (value: unknown): LocalProjectMeta | undefined
     /^[\w.-]+\/[\w.-]+$/.test(value.githubRepoFullName)
   ) {
     project.githubRepoFullName = value.githubRepoFullName;
+  }
+  const normalizedRemoteRepo = normalizeRemoteRepoRef(value.remoteRepo);
+  if (normalizedRemoteRepo) {
+    project.remoteRepo = normalizedRemoteRepo;
   }
   if (typeof value.git === 'boolean') {
     project.git = value.git;

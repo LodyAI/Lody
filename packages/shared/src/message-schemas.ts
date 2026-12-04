@@ -614,6 +614,14 @@ export const normalizeSessionTurnInputConfig = (
   return Object.keys(normalized).length > 0 ? normalized : undefined;
 };
 
+export const RemoteRepoRefSchema = z
+  .object({
+    provider: z.enum(['github', 'gitlab']),
+    baseUrl: z.string().trim().min(1).max(512),
+    repoPath: z.string().trim().min(1).max(512),
+  })
+  .strict();
+
 export const ProjectRefSchema = z.discriminatedUnion('kind', [
   z
     .object({
@@ -628,6 +636,7 @@ export const ProjectRefSchema = z.discriminatedUnion('kind', [
       localProjectId: LocalProjectIdSchema,
       branch: z.string().trim().min(1).optional(),
       githubRepoFullName: z.string().trim().min(1).optional(),
+      remoteRepo: RemoteRepoRefSchema.optional(),
       useWorktree: z.boolean().optional(),
     })
     .strict(),
@@ -3013,6 +3022,8 @@ export const LocalProjectGitStateSchema = z.discriminatedUnion('git', [
       currentBranch: z.string().nullable(),
       defaultBranch: z.string().nullable(),
       githubRepoFullName: z.string().nullable(),
+      remoteRepo: RemoteRepoRefSchema.nullable().optional(),
+      unmatchedRemoteHost: z.string().nullable().optional(),
       workingTree: z
         .object({
           clean: z.boolean(),
@@ -4427,6 +4438,7 @@ function normalizeLegacySessionProject(message: UnknownRecord): UnknownRecord {
   const localGitHubRepoFullName = projectRecord
     ? getTrimmedString(projectRecord.githubRepoFullName)
     : undefined;
+  const localRemoteRepo = projectRecord?.remoteRepo;
   const localUseWorktree = projectRecord?.useWorktree;
   const branch = explicitBranch ?? (repoFullName ? LEGACY_DEFAULT_BRANCH : undefined);
 
@@ -4438,6 +4450,7 @@ function normalizeLegacySessionProject(message: UnknownRecord): UnknownRecord {
       localProjectId,
       ...(branch ? { branch } : {}),
       ...(localGitHubRepoFullName ? { githubRepoFullName: localGitHubRepoFullName } : {}),
+      ...(localRemoteRepo !== undefined ? { remoteRepo: localRemoteRepo } : {}),
       ...(typeof localUseWorktree === 'boolean' ? { useWorktree: localUseWorktree } : {}),
     };
   }

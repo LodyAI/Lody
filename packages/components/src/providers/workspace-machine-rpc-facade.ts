@@ -25,6 +25,11 @@ import {
   machineSupportsBugReportClientLog,
   machineSupportsLocalProjectBranchListing,
   machineSupportsMemoryProviders,
+  machineSupportsGitHostControl,
+  MachineGitHostControlOperationSchema,
+  MachineGitHostControlResultSchema,
+  type MachineGitHostControlOperation,
+  type MachineGitHostControlResult,
   type BugReportClientLog,
   type LocalProjectBranchListResult,
   type MemoryProviderRequest,
@@ -2458,6 +2463,95 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     return SorbetRemoteControlResultSchema.parse(decoded.result);
   };
 
+  const requestMachineGitHostControl = async (
+    machineId: MachineId,
+    operation: MachineGitHostControlOperation
+  ): Promise<MachineGitHostControlResult> => {
+    const fail = (error: string): MachineGitHostControlResult => ({
+      type: 'machine/git-host-control',
+      ok: false,
+      error,
+    });
+    try {
+      const parsedOperation = MachineGitHostControlOperationSchema.parse(operation);
+      await targetRouter.resolvePlaneForMachine(machineId, {
+        timeoutMs: LOCAL_MACHINE_ID_READY_TIMEOUT_MS,
+      });
+      const capabilities = await deps.getMachineProtocolCapabilities(machineId);
+      if (!machineSupportsGitHostControl({ protocolCapabilities: capabilities ?? undefined })) {
+        return fail('Update Lody on this machine to configure Git hosts.');
+      }
+      const plane = targetRouter.getPlaneForMachine(machineId);
+      if (plane === null) return fail('Machine RPC routing is not available.');
+      if (plane === 'local') {
+        const sender = getLocalMachineRpcSender();
+        if (!sender) return fail('Local Machine RPC is not available.');
+        const response = await sender({
+          machineId,
+          workspaceId,
+          method: 'machine/git-host-control',
+          params: parsedOperation,
+          timeoutMs: 35_000,
+        });
+        return response.ok
+          ? MachineGitHostControlResultSchema.parse(response.result)
+          : fail(response.error);
+      }
+      if (deps.requestEncryptedFeature) {
+        const response = await deps.requestEncryptedFeature({
+          machineId,
+          workspaceId,
+          method: 'machine/git-host-control',
+          params: parsedOperation,
+          timeoutMs: 35_000,
+        });
+        return response.ok
+          ? MachineGitHostControlResultSchema.parse(response.result)
+          : fail(response.error);
+      }
+      const client = await getMachineRpcClient(machineId);
+      const requestId = crypto.randomUUID();
+      const prepared = await client.requestMachineGitHostControl({ action: 'prepare', requestId });
+      if (!prepared || prepared.action !== 'prepare' || prepared.machineId !== machineId) {
+        return fail('Git host remote request could not be prepared.');
+      }
+      const responseRecipient = await createRpcSecretRecipient();
+      const context = JSON.stringify([
+        'machine/git-host-control',
+        workspaceId,
+        machineId,
+        requestId,
+        prepared.runtimeNonce,
+      ]);
+      const operationEnvelope = await encryptRpcSecret(
+        prepared.operationPublicKey,
+        JSON.stringify(parsedOperation),
+        context
+      );
+      const executed = await client.requestMachineGitHostControl({
+        action: 'execute',
+        requestId,
+        runtimeNonce: prepared.runtimeNonce,
+        operationEnvelope,
+        responseKey: responseRecipient.publicKey,
+      });
+      if (
+        !executed ||
+        executed.action !== 'execute' ||
+        executed.machineId !== machineId ||
+        executed.requestId !== requestId
+      ) {
+        return fail('Git host remote operation returned an invalid response.');
+      }
+      const decoded = JSON.parse(
+        await responseRecipient.decrypt(executed.resultEnvelope, context)
+      ) as { result?: unknown };
+      return MachineGitHostControlResultSchema.parse(decoded.result);
+    } catch (error) {
+      return fail(error instanceof Error ? error.message : String(error));
+    }
+  };
+
   const requestLocalSorbetCredentials = async (
     machineId: MachineId,
     request:
@@ -2701,6 +2795,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     requestLocalProjectControl,
     requestMachineBugReport,
     requestMemoryProvider,
+    requestMachineGitHostControl,
     requestMachinePiExtensions,
   };
 }

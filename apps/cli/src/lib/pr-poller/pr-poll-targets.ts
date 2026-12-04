@@ -1,8 +1,13 @@
 import {
-  parseGitHubPullRequestUrl,
+  githubRemoteRepoRef,
+  isDefaultGitHubRemoteRepo,
   parsePullRequestUrl,
   readSessionPullRequestLinks,
+  remoteRepoKey,
+  resolveProjectRemoteRepo,
   resolveSessionPullRequests,
+  type GitHostInstanceDescriptor,
+  type RemoteRepoRef,
   type SessionPullRequestSource,
   resolveProjectGitHubRepo,
   type SessionId,
@@ -27,6 +32,7 @@ export type PrPollStatusTarget = {
   nativeCredentials?: boolean;
   url: string;
   repoFullName: string;
+  remoteRepo?: RemoteRepoRef;
   prNumber: number;
   status: PrStatus;
   /**
@@ -47,6 +53,7 @@ export type PrPollStatusTarget = {
 export type PrPollDiscoveryTarget = {
   nativeCredentials?: boolean;
   repoFullName: string;
+  remoteRepo?: RemoteRepoRef;
   branch: string;
   memberId?: string;
   /** Activity observed before dispatch; never advance this from fresh writeback metadata. */
@@ -79,6 +86,16 @@ export type ResolveSessionGitHubRepo = (meta: SessionMeta) => string | undefined
 const defaultResolveGitHubRepo: ResolveSessionGitHubRepo = (meta) =>
   resolveProjectGitHubRepo(meta.project);
 
+function resolveEffectiveRemoteRepo(
+  meta: SessionMeta,
+  resolveGitHubRepo: ResolveSessionGitHubRepo = defaultResolveGitHubRepo
+): RemoteRepoRef | undefined {
+  const fromProject = resolveProjectRemoteRepo(meta.project);
+  if (fromProject) return fromProject;
+  const fallback = resolveGitHubRepo(meta);
+  return fallback ? githubRemoteRepoRef(fallback) : undefined;
+}
+
 /**
  * Working branch for discovery: the runtime branch ONLY. Never fall back to
  * `baseBranch` — that is the session's starting ref (often `main`), and
@@ -94,8 +111,12 @@ export function resolveDiscoveryBranch(meta: SessionMeta): string | undefined {
 export function computeDiscoveryFingerprint(
   repoFullName: string,
   branch: string,
-  activityAtMs: number | null = null
+  activityAtMs: number | null = null,
+  remoteRepo?: RemoteRepoRef
 ): string {
+  if (remoteRepo && !isDefaultGitHubRemoteRepo(remoteRepo)) {
+    return JSON.stringify(['v2', remoteRepoKey(remoteRepo), branch, activityAtMs]);
+  }
   return JSON.stringify(['v2', repoFullName, branch, activityAtMs]);
 }
 
@@ -107,9 +128,11 @@ export function computeDiscoveryFingerprint(
 export function resolveOwnerRepositoryContext(
   meta: SessionMeta,
   resolveGitHubRepo: ResolveSessionGitHubRepo = defaultResolveGitHubRepo
-): { repoFullName: string | null; branch: string | null } {
+): { repoFullName: string | null; remoteRepo: RemoteRepoRef | null; branch: string | null } {
+  const remoteRepo = resolveEffectiveRemoteRepo(meta, resolveGitHubRepo) ?? null;
   return {
-    repoFullName: resolveGitHubRepo(meta) ?? null,
+    repoFullName: remoteRepo?.repoPath ?? null,
+    remoteRepo,
     branch: resolveDiscoveryBranch(meta) ?? null,
   };
 }
@@ -118,22 +141,29 @@ export function projectMemberRepositoryContext(
   meta: SessionMeta,
   memberId?: string,
   repository?: string
-): { repoFullName: string | null; branch: string | null } {
+): { repoFullName: string | null; remoteRepo: RemoteRepoRef | null; branch: string | null } {
   if (!meta.projectRun) return resolveOwnerRepositoryContext(meta);
   const entries = Object.entries(meta.projectRun.members);
+  const memberRemoteRepo = (value: (typeof entries)[number][1]): RemoteRepoRef | null => {
+    if (value.src.kind === 'github') return githubRemoteRepoRef(value.src.repoFullName);
+    if (value.remoteRepo) return value.remoteRepo;
+    if (value.repoFullName) return githubRemoteRepoRef(value.repoFullName);
+    return null;
+  };
   const member = memberId
     ? entries.find(([id]) => id === memberId)?.[1]
-    : entries.find(
-        ([, value]) =>
-          (value.src.kind === 'github'
-            ? value.src.repoFullName
-            : value.repoFullName
-          )?.toLowerCase() === repository?.toLowerCase()
-      )?.[1];
+    : entries.find(([, value]) => {
+        const remote = memberRemoteRepo(value);
+        if (!remote || !repository) return false;
+        return (
+          remote.repoPath.toLowerCase() === repository.toLowerCase() ||
+          remoteRepoKey(remote) === repository.toLowerCase()
+        );
+      })?.[1];
+  const remoteRepo = member ? memberRemoteRepo(member) : null;
   return {
-    repoFullName: member
-      ? ((member.src.kind === 'github' ? member.src.repoFullName : member.repoFullName) ?? null)
-      : null,
+    repoFullName: remoteRepo?.repoPath ?? null,
+    remoteRepo,
     branch: member?.branch?.trim() || null,
   };
 }
@@ -187,13 +217,20 @@ export function computePrPollMetaSignature(
     meta.autoDelivery ? '1' : '0',
     meta.lastMessageAt ?? '',
     resolveDiscoveryBranch(meta) ?? '',
-    resolveGitHubRepo(meta) ?? '',
+    (() => {
+      const remote = resolveEffectiveRemoteRepo(meta, resolveGitHubRepo);
+      return remote ? remoteRepoKey(remote) : '';
+    })(),
     pullRequests,
     meta.projectRun
       ? JSON.stringify(
           Object.entries(meta.projectRun.members).map(([id, member]) => [
             id,
-            member.src.kind === 'github' ? member.src.repoFullName : member.repoFullName,
+            member.src.kind === 'github'
+              ? member.src.repoFullName
+              : member.remoteRepo
+                ? remoteRepoKey(member.remoteRepo)
+                : member.repoFullName,
             member.branch,
             member.repositoryCheckout,
             member.src.kind,
@@ -216,7 +253,8 @@ export function computePrPollMetaSignature(
 export function enumeratePrPollTargets(
   sessions: readonly AliveSessionMeta[],
   discoveryFingerprints: Readonly<Record<string, string>> = {},
-  resolveGitHubRepo: ResolveSessionGitHubRepo = defaultResolveGitHubRepo
+  resolveGitHubRepo: ResolveSessionGitHubRepo = defaultResolveGitHubRepo,
+  knownInstances: readonly GitHostInstanceDescriptor[] = []
 ): PrPollSessionEntry[] {
   const metaBySessionId = new Map<SessionId, SessionMeta>();
   for (const { sessionId, meta } of sessions) {
@@ -249,7 +287,7 @@ export function enumeratePrPollTargets(
         sessionId === ownerSessionId ? null : (meta.lastMessageAt ?? null)
       ),
       runtimeBranch,
-      statusTargets: collectStatusTargets(ownerMeta),
+      statusTargets: collectStatusTargets(ownerMeta, false, knownInstances),
       discoveryTarget: null,
     });
   }
@@ -271,26 +309,45 @@ export function enumeratePrPollTargets(
     const discoveryTargets: PrPollDiscoveryTarget[] = [];
     for (const [memberId, member] of Object.entries(ownerMeta.projectRun.members)) {
       const context = projectMemberRepositoryContext(ownerMeta, memberId);
-      if (!context.repoFullName) continue;
+      if (!context.repoFullName || !context.remoteRepo) continue;
       const nativeCredentials =
-        member.src.kind === 'local' || member.repositoryCheckout?.kind === 'local';
+        member.src.kind === 'local' ||
+        member.repositoryCheckout?.kind === 'local' ||
+        context.remoteRepo.provider === 'gitlab';
       for (const status of entry.statusTargets) {
-        if (status.repoFullName.toLowerCase() === context.repoFullName.toLowerCase())
+        if (
+          status.remoteRepo
+            ? remoteRepoKey(status.remoteRepo) === remoteRepoKey(context.remoteRepo)
+            : status.repoFullName.toLowerCase() === context.repoFullName.toLowerCase()
+        )
           status.nativeCredentials = nativeCredentials;
       }
       if (!context.branch) continue;
       const memberMeta = {
         ...ownerMeta,
-        project: {
-          kind: 'github' as const,
-          repoFullName: context.repoFullName,
-          branch: member.base,
-        },
-        pullRequests: resolveSessionPullRequests(ownerMeta).filter(
-          (pr) =>
-            parseGitHubPullRequestUrl(pr.url)?.repoFullName.toLowerCase() ===
-            context.repoFullName!.toLowerCase()
-        ),
+        project:
+          context.remoteRepo.provider === 'github'
+            ? {
+                kind: 'github' as const,
+                repoFullName: context.repoFullName,
+                branch: member.base,
+              }
+            : {
+                kind: 'local' as const,
+                localProjectId:
+                  member.src.kind === 'local' ? member.src.localProjectId : ('' as never),
+                branch: member.base,
+                remoteRepo: context.remoteRepo,
+              },
+        pullRequests: resolveSessionPullRequests(ownerMeta).filter((pr) => {
+          const parsed = parsePullRequestUrl(pr.url, knownInstances);
+          if (!parsed) return false;
+          return (
+            parsed.provider === context.remoteRepo!.provider &&
+            parsed.baseUrl.toLowerCase() === context.remoteRepo!.baseUrl.toLowerCase() &&
+            parsed.repoFullName.toLowerCase() === context.remoteRepo!.repoPath.toLowerCase()
+          );
+        }),
       };
       const target = collectDiscoveryTarget(
         memberMeta,
@@ -318,7 +375,8 @@ function maxNullable(a: number | null, b: number | null): number | null {
 
 export function collectStatusTargets(
   ownerMeta: SessionMeta,
-  includeTerminal = false
+  includeTerminal = false,
+  knownInstances: readonly GitHostInstanceDescriptor[] = []
 ): PrPollStatusTarget[] {
   const targets: PrPollStatusTarget[] = [];
   const seen = new Set<string>();
@@ -329,41 +387,58 @@ export function collectStatusTargets(
     if (!includeTerminal && pr.status !== 'open' && pr.status !== 'draft' && !needsProjection) {
       continue;
     }
-    const parsed = parseGitHubPullRequestUrl(pr.url);
+    const parsed = parsePullRequestUrl(pr.url, knownInstances);
     if (!parsed || seen.has(pr.url)) {
       // Malformed/duplicate association: target-local skip, never fatal.
       continue;
     }
     seen.add(pr.url);
+    const remoteRepo: RemoteRepoRef = {
+      provider: parsed.provider,
+      baseUrl: parsed.baseUrl,
+      repoPath: parsed.repoFullName,
+    };
     targets.push({
       url: pr.url,
       repoFullName: parsed.repoFullName,
-      prNumber: parsed.prNumber,
+      remoteRepo,
+      prNumber: parsed.number,
       status: pr.status,
+      ...(parsed.provider === 'gitlab' ? { nativeCredentials: true } : {}),
       ...(includeTerminal && ownerMeta.projectRun
         ? {
-            nativeCredentials: Object.entries(ownerMeta.projectRun.members).some(
-              ([memberId, member]) =>
-                projectMemberRepositoryContext(ownerMeta, memberId).repoFullName?.toLowerCase() ===
-                  parsed.repoFullName.toLowerCase() &&
-                (member.src.kind === 'local' || member.repositoryCheckout?.kind === 'local')
-            ),
+            nativeCredentials:
+              parsed.provider === 'gitlab' ||
+              Object.entries(ownerMeta.projectRun.members).some(
+                ([memberId, member]) =>
+                  projectMemberRepositoryContext(
+                    ownerMeta,
+                    memberId
+                  ).repoFullName?.toLowerCase() === parsed.repoFullName.toLowerCase() &&
+                  (member.src.kind === 'local' || member.repositoryCheckout?.kind === 'local')
+              ),
           }
         : {}),
     });
   }
   const associatedKeys = new Set(
-    resolved.map((pr) => parsePullRequestUrl(pr.url)?.key ?? pr.url.toLowerCase())
+    resolved.map((pr) => parsePullRequestUrl(pr.url, knownInstances)?.key ?? pr.url.toLowerCase())
   );
   for (const link of readSessionPullRequestLinks(ownerMeta)) {
-    const parts = link.supported ? parsePullRequestUrl(link.url) : null;
+    const parts = link.supported ? parsePullRequestUrl(link.url, knownInstances) : null;
     if (link.state !== 'linked' || !parts || associatedKeys.has(parts.key)) continue;
     associatedKeys.add(parts.key);
     targets.push({
       url: parts.canonicalUrl,
       repoFullName: parts.repoFullName,
+      remoteRepo: {
+        provider: parts.provider,
+        baseUrl: parts.baseUrl,
+        repoPath: parts.repoFullName,
+      },
       prNumber: parts.number,
       status: 'open',
+      ...(parts.provider === 'gitlab' ? { nativeCredentials: true } : {}),
       pendingLink: link.unreadableAt === null ? 'checking' : 'unreadable',
     });
   }
@@ -377,11 +452,12 @@ function collectDiscoveryTarget(
   resolveGitHubRepo: ResolveSessionGitHubRepo,
   activityAtMs: number | null
 ): PrPollDiscoveryTarget | null {
-  const repoFullName = resolveGitHubRepo(ownerMeta);
-  if (!repoFullName || !runtimeBranch) {
+  const remoteRepo = resolveEffectiveRemoteRepo(ownerMeta, resolveGitHubRepo);
+  if (!remoteRepo || !runtimeBranch) {
     // Unresolvable repository context: explicit skip, no guessing.
     return null;
   }
+  const repoFullName = remoteRepo.repoPath;
   // Idle-terminal: the current PR (last array item) is terminal AND this exact
   // (repo, branch, activity) snapshot has had a successful discovery. New
   // owner/child activity re-enables each repository independently.
@@ -389,12 +465,15 @@ function collectDiscoveryTarget(
   if (
     current &&
     (current.status === 'merged' || current.status === 'closed') &&
-    ownerFingerprint === computeDiscoveryFingerprint(repoFullName, runtimeBranch, activityAtMs)
+    ownerFingerprint ===
+      computeDiscoveryFingerprint(repoFullName, runtimeBranch, activityAtMs, remoteRepo)
   ) {
     return null;
   }
   return {
     repoFullName,
+    remoteRepo,
+    ...(remoteRepo.provider === 'gitlab' ? { nativeCredentials: true } : {}),
     branch: runtimeBranch,
     ...(activityAtMs === null ? {} : { activityAtMs }),
   };

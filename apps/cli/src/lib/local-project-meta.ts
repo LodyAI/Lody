@@ -11,6 +11,7 @@ import {
   type LocalProjectMeta,
   type MachineDeleteLocalProjectCommand,
   type MachineId,
+  type RemoteRepoRef,
   type SessionMeta,
   type WorkspaceId,
   type WorkspaceProject,
@@ -21,6 +22,7 @@ import type { LoroRepo } from 'loro-repo';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { localProjectsLegacy } from '@lody/shared/node/local-project';
 
+import { getDefaultGitHostService } from './git-hosts';
 import { readTimeoutEnv, withTimeout } from './loro/timeout-utils';
 
 export type MachineFlockSyncScheduler = {
@@ -131,7 +133,9 @@ export async function upsertMachineLocalProject(
   if (observedSummary === undefined && options.refreshGitHubRemote) {
     if (existsSync(rootPath)) {
       try {
-        observedSummary = await localProjectsLegacy.getLocalProjectGitSummaryAtRootPath(rootPath);
+        observedSummary = await localProjectsLegacy.getLocalProjectGitSummaryAtRootPath(rootPath, {
+          gitHostInstances: getDefaultGitHostService().listDescriptors(),
+        });
       } catch {
         observedSummary = null;
       }
@@ -150,6 +154,14 @@ export async function upsertMachineLocalProject(
       : current
         ? current.githubRepoFullName
         : project.githubRepoFullName;
+  const remoteRepo =
+    observedSummary !== undefined
+      ? observedSummary?.git
+        ? (observedSummary.remoteRepo ?? undefined)
+        : undefined
+      : current
+        ? current.remoteRepo
+        : project.remoteRepo;
   const git =
     observedSummary !== undefined
       ? observedSummary === null
@@ -178,11 +190,13 @@ export async function upsertMachineLocalProject(
     standaloneVisible:
       options.standaloneVisible ?? current?.standaloneVisible ?? project.standaloneVisible,
     githubRepoFullName,
+    remoteRepo,
     git,
     defaultBranch,
     currentBranch,
   };
   if (canonicalProject.githubRepoFullName === undefined) delete canonicalProject.githubRepoFullName;
+  if (canonicalProject.remoteRepo === undefined) delete canonicalProject.remoteRepo;
   if (canonicalProject.git === undefined) delete canonicalProject.git;
   if (canonicalProject.defaultBranch === undefined) delete canonicalProject.defaultBranch;
   if (canonicalProject.currentBranch === undefined) delete canonicalProject.currentBranch;
@@ -293,6 +307,7 @@ export async function updateMachineLocalProjectGitSummaryFields(
     defaultBranch?: string | null;
     currentBranch?: string | null;
     githubRepoFullName?: string | null;
+    remoteRepo?: RemoteRepoRef | null;
   },
   sync: MachineFlockSyncScheduler
 ): Promise<void> {
@@ -310,12 +325,17 @@ export async function updateMachineLocalProjectGitSummaryFields(
       delete next.defaultBranch;
       delete next.currentBranch;
       delete next.githubRepoFullName;
+      delete next.remoteRepo;
     } else {
       if (patch.defaultBranch !== undefined) next.defaultBranch = patch.defaultBranch;
       if (patch.currentBranch !== undefined) next.currentBranch = patch.currentBranch;
       if (patch.githubRepoFullName !== undefined) {
         if (patch.githubRepoFullName) next.githubRepoFullName = patch.githubRepoFullName;
         else delete next.githubRepoFullName;
+      }
+      if (patch.remoteRepo !== undefined) {
+        if (patch.remoteRepo) next.remoteRepo = patch.remoteRepo;
+        else delete next.remoteRepo;
       }
     }
     const changed = writeMachineFlockRowToFlock(

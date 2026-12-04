@@ -1,5 +1,5 @@
 import { computeDiscoveryFingerprint } from './pr-poll-targets';
-import { planPullRequestLifecycle } from '@lody/shared';
+import { planPullRequestLifecycle, planSessionPullRequestLink } from '@lody/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   installWasmFaultMonitor,
@@ -1693,6 +1693,200 @@ describe('PrPollScheduler', () => {
       const writes = workspace.writtenPatches.length;
       await advance(config.lowDiscoveryIntervalMs);
       expect(workspace.writtenPatches.length).toBe(writes);
+    });
+  });
+
+  describe('self-hosted GitLab MR polling', () => {
+    it('discovers and updates self-hosted GitLab MRs with nested subgroups and never calls hosted GitHub association', async () => {
+      const fs = await import('node:fs');
+      const os = await import('node:os');
+      const path = await import('node:path');
+      const { GitHostService } = await import('@/lib/git-hosts');
+      const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-gl-poller-test-'));
+      try {
+        const mrUrl = 'https://git.corp.internal/gitlab/org/team/app/-/merge_requests/19';
+        const gitHostService = new GitHostService({
+          dataDir,
+          nowMs: () => now,
+          glabDiscovery: { readFileText: () => null },
+          client: {
+            nowMs: () => now,
+            fetchImpl: (async (url: string | URL | Request) => {
+              const href = String(url);
+              if (href.endsWith('/api/v4/user')) {
+                return new Response(JSON.stringify({ id: 7, username: 'dev' }), { status: 200 });
+              }
+              if (href.endsWith('/api/v4/version')) {
+                return new Response(JSON.stringify({ version: '17.6.0-ee' }), { status: 200 });
+              }
+              return new Response(
+                JSON.stringify({
+                  data: {
+                    project: {
+                      fullPath: 'org/team/app',
+                      dOpen0: {
+                        nodes: [
+                          {
+                            iid: '19',
+                            webUrl: mrUrl,
+                            state: 'opened',
+                            draft: false,
+                            sourceBranch: 'feat/self-hosted',
+                            updatedAt: '2026-07-17T10:00:00Z',
+                            diffHeadSha: 'deadbeef',
+                            conflicts: false,
+                            mergeStatus: 'can_be_merged',
+                            detailedMergeStatus: 'mergeable',
+                            headPipeline: { status: 'SUCCESS' },
+                          },
+                        ],
+                      },
+                      dMerged0: { nodes: [] },
+                      dClosed0: { nodes: [] },
+                    },
+                  },
+                }),
+                { status: 200, headers: { 'content-type': 'application/json' } }
+              );
+            }) as typeof fetch,
+          },
+        });
+        await gitHostService.upsertInstance({
+          kind: 'gitlab',
+          baseUrl: 'https://git.corp.internal/gitlab',
+          authMode: 'pat',
+          token: 'glpat-internal-1',
+        });
+
+        const workspace = new FakeWorkspace('ws1');
+        workspace.metas.set(
+          sid('s1'),
+          makeMeta({
+            project: {
+              kind: 'local',
+              localProjectId: 'local-project-gl' as never,
+              remoteRepo: {
+                provider: 'gitlab',
+                baseUrl: 'https://git.corp.internal/gitlab',
+                repoPath: 'org/team/app',
+              },
+            },
+            branchName: 'feat/self-hosted',
+          })
+        );
+
+        scheduler = new PrPollScheduler({
+          config,
+          stateStore: stateStore.store,
+          logger,
+          client: {
+            executeBatch: async () => {
+              throw new Error('GitHub client must not run for GitLab');
+            },
+          },
+          gitHostService,
+          nowMs: () => now,
+        });
+        scheduler.start();
+        scheduler.registerWorkspace(workspace.handle());
+        await advance(1);
+
+        const meta = workspace.metas.get(sid('s1'));
+        expect(meta?.pullRequests).toEqual([{ url: mrUrl, status: 'open' }]);
+        expect(meta?.pullRequestState?.[mrUrl]).toMatchObject({ s: 's', m: 'c' });
+        // Hosted GitHub CloudPrAssociationPort must NEVER be called for GitLab MRs.
+        expect(workspace.associateCalls).toEqual([]);
+      } finally {
+        fs.rmSync(dataDir, { recursive: true, force: true });
+      }
+    });
+
+    it('resolves explicit prLink for a self-hosted GitLab MR via status polling', async () => {
+      const fs = await import('node:fs');
+      const os = await import('node:os');
+      const path = await import('node:path');
+      const { GitHostService } = await import('@/lib/git-hosts');
+      const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-gl-link-test-'));
+      try {
+        const mrUrl = 'https://git.corp.internal/gitlab/org/team/app/-/merge_requests/42';
+        const gitHostService = new GitHostService({
+          dataDir,
+          nowMs: () => now,
+          glabDiscovery: { readFileText: () => null },
+          client: {
+            nowMs: () => now,
+            fetchImpl: (async (url: string | URL | Request) => {
+              const href = String(url);
+              if (href.endsWith('/api/v4/user')) {
+                return new Response(JSON.stringify({ id: 7, username: 'dev' }), { status: 200 });
+              }
+              return new Response(
+                JSON.stringify({
+                  data: {
+                    project: {
+                      fullPath: 'org/team/app',
+                      statusMrs: {
+                        nodes: [
+                          {
+                            iid: '42',
+                            webUrl: mrUrl,
+                            state: 'merged',
+                            draft: false,
+                            sourceBranch: 'feat/linked',
+                            updatedAt: '2026-07-17T11:00:00Z',
+                            diffHeadSha: 'cafebabe',
+                            conflicts: false,
+                            mergeStatus: 'can_be_merged',
+                            detailedMergeStatus: 'merged',
+                            headPipeline: { status: 'SUCCESS' },
+                          },
+                        ],
+                      },
+                    },
+                  },
+                }),
+                { status: 200, headers: { 'content-type': 'application/json' } }
+              );
+            }) as typeof fetch,
+          },
+        });
+        await gitHostService.upsertInstance({
+          kind: 'gitlab',
+          baseUrl: 'https://git.corp.internal/gitlab',
+          authMode: 'pat',
+          token: 'glpat-internal-2',
+        });
+
+        const workspace = new FakeWorkspace('ws1');
+        const linkPlan = planSessionPullRequestLink(undefined, mrUrl, 'user', T0);
+        if (!linkPlan.ok) throw new Error(`unexpected link failure: ${linkPlan.reason}`);
+        workspace.metas.set(
+          sid('s1'),
+          makeMeta({ [linkPlan.field]: linkPlan.value } as Partial<SessionMeta>)
+        );
+
+        scheduler = new PrPollScheduler({
+          config,
+          stateStore: stateStore.store,
+          logger,
+          client: {
+            executeBatch: async () => {
+              throw new Error('GitHub client must not run for GitLab');
+            },
+          },
+          gitHostService,
+          nowMs: () => now,
+        });
+        scheduler.start();
+        scheduler.registerWorkspace(workspace.handle());
+        await advance(1);
+
+        const meta = workspace.metas.get(sid('s1'));
+        expect(meta?.pullRequests).toEqual([{ url: mrUrl, status: 'merged' }]);
+        expect(workspace.associateCalls).toEqual([]);
+      } finally {
+        fs.rmSync(dataDir, { recursive: true, force: true });
+      }
     });
   });
 });
