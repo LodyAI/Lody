@@ -430,7 +430,7 @@ The WebAssembly ML-DSA build is unmeasured.
 
 ## Implementation plan
 
-Phases run in order; each lists its scope and what must be true before the next starts. `rpc-secret`, session-share delivery and the iroh upgrade (phase 6) run in parallel with phases 2–5. Every phase lands as reviewable pull requests against the public repository, with hosted-backend changes landing alongside in the hosted service.
+Phases 0 to 3 run in order; phases 4 and 5 then run in parallel, and `rpc-secret`, session-share delivery and the iroh upgrade (phase 6) run alongside phases 2 to 5. Each phase lists its scope and what must be true when it ends. Phase 7 starts only when no E2EE path signs or verifies with Ed25519 and the endorser-signed join entry is retired, which needs both phase 4 and phase 5. Every phase lands as reviewable pull requests against the public repository, with hosted-backend changes landing alongside in the hosted service.
 
 ```mermaid
 flowchart LR
@@ -454,7 +454,7 @@ flowchart LR
 ### Phase 1: Specs and byte layouts
 
 - Whitepaper revision 0.21 (with this proposal).
-- Revise the foundations Spec, [snapshot-first invitations](../../../../specs/e2ee/snapshot-join.md) (replaced by checkpoint joins), [invitation trust](../../../../specs/e2ee/invitation-trust.md) (links pin a checkpoint), [recovery vault](../../../../specs/e2ee/recovery-vault.md) (package format version 2), [client custody](../../../../specs/e2ee/client-custody.md) (`signature-seed` purpose), [machine sharing](../../../../specs/e2ee/machine-sharing.md) (policy signature and signer bundle) and the [permission ledger](../../../../specs/e2ee/permission-ledger.zh.md).
+- Revise the foundations Spec, [snapshot-first invitations](../../../../specs/e2ee/snapshot-join.md) (replaced by checkpoint joins), [invitation trust](../../../../specs/e2ee/invitation-trust.md) (links pin a checkpoint), [recovery vault](../../../../specs/e2ee/recovery-vault.md) (package format version 2), [client custody](../../../../specs/e2ee/client-custody.md) (`signature-seed` purpose), [machine sharing](../../../../specs/e2ee/machine-sharing.md) (policy signature and signer bundle), [atomic removal](../../../../specs/e2ee/atomic-removal.md) (tag 12 staging and envelopes), [control-plane availability](../../../../specs/e2ee/control-plane-availability.md) (the byte-based self-service quota) and the [permission ledger](../../../../specs/e2ee/permission-ledger.zh.md).
 - Fix the exact byte layouts: genesis, admissions, the key bundle, both evidence formats, tags 12 and 13, the canonical state digest, snapshot v7 chunks, content frame v1, execution intent v2, envelopes and remote pairing commands.
 - Write an independent vector generator (Python) from those layouts.
 
@@ -476,8 +476,11 @@ flowchart LR
 - Possession evidence: both formats signed by the joining device; every admission append carries its evidence; the hosted backend verifies it, stores it before the compare-and-swap and keeps it for the workspace's life.
 - Account pairing by code only: the approval MAC binds the admission record hash; request rows drop fields the evidence carries; client and hosted limits; unconfirmed membership IDs before admission.
 - Member joins: one hex layer for the key package; links and previews carry the genesis hash and the inviter's checkpoint.
+- Tag 12 end to end: staging and envelope checks accept it, envelopes go to the devices active after the revocation, and remaining devices install the new key.
+- iroh dialing reads the machine's `transportPublicKey` from its verified ledger entry, because the device-table key becomes the deviceId.
+- The byte-based self-service quota in the reference gateway and the hosted backend: charged by record size, once per exact original, with checkpoints exempt.
 
-**Exit:** ledger vectors pass, including maximum-size admissions and evidence.
+**Exit:** ledger vectors pass, including maximum-size admissions and evidence; tag 12 completes a rotation; a machine whose deviceId differs from its EndpointId is dialed successfully; the quota cases pass.
 
 ### Phase 4: device signatures
 
@@ -485,17 +488,18 @@ flowchart LR
 - Machine-sharing policies with the composite signature and signer bundle inside the sealed plaintext, and the larger frame limit; member-invitation offers with composite signatures.
 - Inventory every signing and verification site (57 non-test verification calls today); remove Ed25519 E2EE signature paths and retire `ed25519-strict` from them.
 
-**Exit:** no E2EE signature uses Ed25519; frame, intent and envelope vectors pass.
+**Exit:** every phase 4 object signs with P-384 or the composite signature; frame, intent and envelope vectors pass.
 
 ### Phase 5: checkpoints, joins and fork handling
 
 - Hosted backend: enforce checkpoint positions; build and store each checkpoint snapshot before accepting it; hot segment from the latest checkpoint; immutable cold archive; position-indexed reads across both; recovery history reads without the 256-page cap.
 - Clients: the five entry paths and their anchors; snapshot download budgets; paged, resumable catch-up from the rollback pin; recovery device R replaying from genesis; keeping the join anchor for local rebuilds.
 - Remote machine pairing commands with the genesis hash, the approving deviceId, its P-384 key and a checkpoint pin; the same-machine handoff; keeping the first command's anchor across takeovers.
+- Every writer, including recovery device R through its credential path, appends or adopts the pending checkpoint before signing its own record when the next position is a checkpoint position.
 - Retire `snapshot/v1`, `head-attest/v1` and the inline invitation snapshot of account pairing.
-- Fork claims: classification, refusal and records, a halt only on the machine owner's own conflicting claim, and recorded resolutions; safety codes with the new digest.
+- Fork claims: classification, refusal and records, a recheck once an unknown position becomes verifiable, a halt only on the machine owner's own conflicting claim, and recorded resolutions; safety codes with the new digest.
 
-**Exit:** every entry path joins from a checkpoint; catch-up and fork scenarios in the verification plan pass.
+**Exit:** every entry path joins from a checkpoint; recovery completes with only R online when the next position is a checkpoint position; a claim that is unknown at first and conflicts after catch-up is handled; the catch-up and fork scenarios in the verification plan pass.
 
 ### Phase 6: other encryption paths (parallel)
 
