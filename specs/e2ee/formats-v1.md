@@ -274,6 +274,14 @@ Genesis and ordinary bodies are unambiguously distinguished by length (`6` vs `3
   - Per-membership limits: at most **32 active devices** and **128 lifetime device admissions** (including the founding/joining device and all device kinds). An atomic machine replacement (`tag 4`, `kind = 1`, `replaces != null`) consumes 1 lifetime slot and 0 additional active slots. Over-limit admissions fail with `device-quota-exceeded`.
   - **Guest amendment**: under capability 2, a `guest` membership may admit `personal` (`0`) and `recovery` (`2`) devices, NEVER `machine` (`1`) devices.
 - **Workspace-wide active-device cap (v1 base rule)**: after applying any operation, the total number of active devices across the workspace MUST be `<= 4,096`. An atomic machine replacement preserves the active count and therefore succeeds at 4,096; any other admission at 4,096 fails with `device-quota-exceeded`.
+- **Org-key recipient set**: recipients for epoch-key staging and backfill are all **org-key-holding active devices**. Under v1 (base + capabilities `1` and `2`), all defined device kinds (`0 = personal`, `1 = machine`, `2 = recovery`) hold org keys; semantics are unchanged.
+- **Post-freeze extension and fail-closed rules**:
+  - **Fail-closed**: any unknown device `kind` (`>= 3`), unknown operation tag, or unknown capability code MUST fail immediately and stop. An unknown capability MUST return `upgrade-required` and halt **before** computing any derived state, authorization-state digest, or key-recipient set. Verifiers MUST NOT skip unknown records and MUST NOT treat an unknown device `kind` as any known `kind`.
+  - **Position-scoped capability extensions**: future declared capabilities take effect only at positions strictly after the declaration record; verifiers select rules according to the capabilities active at each position. A future capability may introduce:
+    - new device `kind`s with their own Merkle leaf encoding and binding-table entries;
+    - new state tables or a new `stateDigestVersion`;
+    - new snapshot versions;
+    - device kinds that do not hold org epoch keys, which are excluded from both epoch-rotation staging recipient sets and epoch-key backfill queues.
 
 ### 4.6 Tag 12 (`revokeDeviceAndPublishEpoch`)
 
@@ -286,7 +294,7 @@ Genesis and ordinary bodies are unambiguously distinguished by length (`6` vs `3
   - `targetDeviceId` MUST be another active device of the signer's own membership (`targetDeviceId != signerDeviceId`).
   - `epoch == currentEpoch + 1` (no `u32` overflow), `commitment` unused, `historyPacket` is exact 72 bytes.
 - State transition: revokes `targetDeviceId` (and removes its active `machineDevices` entry if it was a machine), advances `epoch` to `epoch`, records `(commitment, historyPacket)`, and sets `rotationRequired = false`.
-- Staging recipients for the new epoch are the active devices *after* `targetDeviceId` is revoked.
+- Staging recipients for the new epoch are the org-key-holding active devices *after* `targetDeviceId` is revoked (under v1, all active device kinds hold org keys).
 
 ### 4.7 Tag 13 (`checkpoint`)
 
