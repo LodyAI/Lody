@@ -43,15 +43,22 @@ describe('the experimental native engine setting', () => {
     container.remove();
     ipc.view = undefined;
   });
+  /** Mounts afresh: the row reads the switch once when it mounts. */
   const shown = async () => {
+    await act(async () => root.unmount());
+    root = createRoot(container);
     await act(async () => root.render(<NativeEngineSettingRow />));
     await act(async () => {});
     return container.textContent?.includes('Experimental: native engine') ?? false;
   };
 
-  it('shows on every desktop by default, also with the engine off', async () => {
+  it('shows to nobody, also where the environment turned the engine on', async () => {
     ipc.view = off;
-    expect(await shown()).toBe(true);
+    expect(await shown()).toBe(false);
+    ipc.view = { ...off, enabled: true, source: 'environment', nextSource: 'environment' };
+    expect(await shown()).toBe(false);
+    ipc.view = { ...off, setting: true };
+    expect(await shown()).toBe(false);
   });
 
   it('shows nothing without the desktop bridge', async () => {
@@ -68,5 +75,9 @@ describe('the experimental native engine setting', () => {
     expect(isNativeEngineSettingVisible({ desktop: false, engaged: true }, 'all-desktops')).toBe(
       false
     );
+    expect(isNativeEngineSettingVisible({ desktop: true, engaged: false }, 'all-desktops')).toBe(
+      true
+    );
+    expect(isNativeEngineSettingVisible({ desktop: true, engaged: true }, 'nobody')).toBe(false);
   });
 });
