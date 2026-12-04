@@ -1,0 +1,892 @@
+use lody_app::{
+    DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, PortError, PortErrorKind, PortResult,
+    WorkspaceId,
+};
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+use std::collections::hash_map::DefaultHasher;
+use std::fs;
+use std::hash::{Hash, Hasher};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{Notify, mpsc};
+
+pub const LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION: u64 = 7;
+pub const LOCAL_LORO_DATA_PLANE_MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+pub const LOCAL_LORO_DATA_PLANE_MAX_PAYLOAD_BYTES: usize =
+    LOCAL_LORO_DATA_PLANE_MAX_FRAME_BYTES - 64 * 1024;
+pub const LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE: &str = "payload_too_large";
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const HANDSHAKE_MAX_BYTES: usize = 1024;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn constant_time_eq(left: &str, right: &str) -> bool {
+    let a = left.as_bytes();
+    let b = right.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn hash_path(path: &Path) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    path.hash(&mut hasher);
+    hasher.finish()
+}
+
+pub fn resolve_data_plane_socket_path(data_dir: &Path, namespace: &str) -> io::Result<PathBuf> {
+    let run_dir = data_dir.join("run");
+    fs::create_dir_all(&run_dir)?;
+    let candidate = run_dir.join(format!("{namespace}-loro-data-plane.sock"));
+    if candidate.to_string_lossy().len() <= 96 {
+        return Ok(candidate);
+    }
+    let short_hash = hash_path(data_dir);
+    Ok(std::env::temp_dir().join(format!("lody-{short_hash:x}-dp.sock")))
+}
+
+#[derive(Clone)]
+struct PeerSubscription {
+    conn_id: u64,
+    peer_id: String,
+    last_sent_version: Option<String>,
+    tx: mpsc::UnboundedSender<String>,
+}
+
+#[derive(Default)]
+struct ChunkAssembly {
+    transfer_id: String,
+    chunk_count: usize,
+    parts: BTreeMap<usize, String>,
+}
+
+struct DataPlaneHub {
+    sync_port: Arc<dyn DataPlaneSyncPort>,
+    rooms: Mutex<BTreeMap<(String, DataPlaneRoom), Vec<PeerSubscription>>>,
+    connections: Mutex<BTreeMap<u64, mpsc::UnboundedSender<String>>>,
+    transfer_seq: AtomicU64,
+}
+
+impl DataPlaneHub {
+    fn new(sync_port: Arc<dyn DataPlaneSyncPort>) -> Arc<Self> {
+        Arc::new(Self {
+            sync_port,
+            rooms: Mutex::new(BTreeMap::new()),
+            connections: Mutex::new(BTreeMap::new()),
+            transfer_seq: AtomicU64::new(1),
+        })
+    }
+
+    fn next_transfer_id(&self) -> String {
+        let n = self.transfer_seq.fetch_add(1, Ordering::Relaxed);
+        format!("rs-xfer-{n}")
+    }
+
+    fn register_connection(&self, conn_id: u64, tx: mpsc::UnboundedSender<String>) {
+        self.connections
+            .lock()
+            .expect("dp conn lock")
+            .insert(conn_id, tx);
+    }
+
+    fn unregister_connection(&self, conn_id: u64) {
+        self.connections
+            .lock()
+            .expect("dp conn lock")
+            .remove(&conn_id);
+        let mut rooms = self.rooms.lock().expect("dp rooms lock");
+        rooms.retain(|_, subs| {
+            subs.retain(|s| s.conn_id != conn_id);
+            !subs.is_empty()
+        });
+    }
+
+    fn subscribe(
+        &self,
+        conn_id: u64,
+        workspace_id: &str,
+        peer_id: &str,
+        room: &DataPlaneRoom,
+        last_sent_version: Option<String>,
+        tx: mpsc::UnboundedSender<String>,
+    ) {
+        let mut rooms = self.rooms.lock().expect("dp rooms lock");
+        let list = rooms
+            .entry((workspace_id.to_string(), room.clone()))
+            .or_default();
+        if let Some(existing) = list
+            .iter_mut()
+            .find(|s| s.conn_id == conn_id && s.peer_id == peer_id)
+        {
+            existing.last_sent_version = last_sent_version;
+            existing.tx = tx;
+        } else {
+            list.push(PeerSubscription {
+                conn_id,
+                peer_id: peer_id.to_string(),
+                last_sent_version,
+                tx,
+            });
+        }
+    }
+
+    fn update_peer_version(
+        &self,
+        conn_id: u64,
+        workspace_id: &str,
+        peer_id: &str,
+        room: &DataPlaneRoom,
+        version: Option<String>,
+    ) {
+        let mut rooms = self.rooms.lock().expect("dp rooms lock");
+        if let Some(list) = rooms.get_mut(&(workspace_id.to_string(), room.clone()))
+            && let Some(sub) = list
+                .iter_mut()
+                .find(|s| s.conn_id == conn_id && s.peer_id == peer_id)
+        {
+            sub.last_sent_version = version;
+        }
+    }
+
+    fn leave(&self, conn_id: u64, workspace_id: &str, peer_id: &str, room: &DataPlaneRoom) {
+        let mut rooms = self.rooms.lock().expect("dp rooms lock");
+        if let Some(list) = rooms.get_mut(&(workspace_id.to_string(), room.clone())) {
+            list.retain(|s| !(s.conn_id == conn_id && s.peer_id == peer_id));
+            if list.is_empty() {
+                rooms.remove(&(workspace_id.to_string(), room.clone()));
+            }
+        }
+    }
+
+    fn detach(&self, conn_id: u64, workspace_id: &str, peer_id: &str) {
+        let mut rooms = self.rooms.lock().expect("dp rooms lock");
+        rooms.retain(|(ws, _), list| {
+            if ws == workspace_id {
+                list.retain(|s| !(s.conn_id == conn_id && s.peer_id == peer_id));
+            }
+            !list.is_empty()
+        });
+    }
+
+    fn other_subscribers(
+        &self,
+        workspace_id: &str,
+        room: &DataPlaneRoom,
+        exclude_peer_id: &str,
+    ) -> Vec<PeerSubscription> {
+        let rooms = self.rooms.lock().expect("dp rooms lock");
+        rooms
+            .get(&(workspace_id.to_string(), room.clone()))
+            .map(|list| {
+                list.iter()
+                    .filter(|s| s.peer_id != exclude_peer_id)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn broadcast_raw(&self, line: &str) {
+        let conns = self.connections.lock().expect("dp conn lock");
+        for tx in conns.values() {
+            let _ = tx.send(line.to_string());
+        }
+    }
+}
+
+fn chunk_flock_bundle(bundle: &Value, max_bytes: usize) -> Option<Vec<Value>> {
+    let serialized = serde_json::to_string(bundle).ok()?;
+    if serialized.len() <= max_bytes {
+        return Some(vec![bundle.clone()]);
+    }
+    let obj = bundle.as_object()?;
+    let version = obj.get("version").cloned().unwrap_or_else(|| json!(0));
+    let entries = obj.get("entries")?.as_object()?;
+    let mut chunks = Vec::new();
+    let mut current = Map::new();
+    let mut current_bytes = 32usize;
+    for (k, v) in entries {
+        let entry_size =
+            serde_json::to_string(k).ok()?.len() + serde_json::to_string(v).ok()?.len() + 4;
+        if 32 + entry_size > max_bytes {
+            return None;
+        }
+        if !current.is_empty() && current_bytes + entry_size > max_bytes {
+            chunks.push(json!({
+                "version": version,
+                "entries": Value::Object(std::mem::take(&mut current)),
+            }));
+            current_bytes = 32;
+        }
+        current.insert(k.clone(), v.clone());
+        current_bytes += entry_size;
+    }
+    if !current.is_empty() {
+        chunks.push(json!({
+            "version": version,
+            "entries": Value::Object(current),
+        }));
+    }
+    Some(chunks)
+}
+
+fn chunk_doc_base64(data_base64: &str, max_bytes: usize, transfer_id: &str) -> Vec<Value> {
+    if data_base64.len() <= max_bytes {
+        return vec![json!({
+            "kind": "doc-update",
+            "dataBase64": data_base64,
+        })];
+    }
+    let step = max_bytes.max(1024);
+    let total = data_base64.len().div_ceil(step);
+    let mut out = Vec::with_capacity(total);
+    for idx in 0..total {
+        let start = idx * step;
+        let end = (start + step).min(data_base64.len());
+        out.push(json!({
+            "kind": "doc-update-chunk",
+            "transferId": transfer_id,
+            "chunkIndex": idx,
+            "chunkCount": total,
+            "dataBase64": &data_base64[start..end],
+        }));
+    }
+    out
+}
+
+fn encode_delta_payloads(
+    hub: &DataPlaneHub,
+    delta: DataPlaneDelta,
+) -> Result<Vec<Value>, &'static str> {
+    match delta {
+        DataPlaneDelta::DocUpdate { data_base64 } => {
+            let xfer = hub.next_transfer_id();
+            Ok(chunk_doc_base64(
+                &data_base64,
+                LOCAL_LORO_DATA_PLANE_MAX_PAYLOAD_BYTES,
+                &xfer,
+            ))
+        }
+        DataPlaneDelta::FlockJson { bundle } => {
+            let Some(chunks) = chunk_flock_bundle(&bundle, LOCAL_LORO_DATA_PLANE_MAX_PAYLOAD_BYTES)
+            else {
+                return Err(LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE);
+            };
+            Ok(chunks
+                .into_iter()
+                .map(|b| json!({ "kind": "flock-json", "bundle": b }))
+                .collect())
+        }
+    }
+}
+
+fn send_json(tx: &mpsc::UnboundedSender<String>, value: &Value) {
+    if let Ok(mut line) = serde_json::to_string(value) {
+        line.push('\n');
+        let _ = tx.send(line);
+    }
+}
+
+async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<Option<Result<String, ()>>> {
+    let mut buf = Vec::new();
+    let mut overflow = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() && !overflow {
+                return Ok(None);
+            }
+            if overflow {
+                return Ok(Some(Err(())));
+            }
+            let text = String::from_utf8_lossy(&buf).into_owned();
+            return Ok(Some(Ok(text)));
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if !overflow {
+                if buf.len() + pos > max_bytes {
+                    overflow = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(&available[..pos]);
+                }
+            }
+            reader.consume(pos + 1);
+            if overflow {
+                return Ok(Some(Err(())));
+            }
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            let text = String::from_utf8_lossy(&buf).into_owned();
+            return Ok(Some(Ok(text)));
+        }
+        let n = available.len();
+        if !overflow {
+            if buf.len() + n > max_bytes {
+                overflow = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(available);
+            }
+        }
+        reader.consume(n);
+    }
+}
+
+async fn handle_client_line(
+    hub: &Arc<DataPlaneHub>,
+    conn_id: u64,
+    tx: &mpsc::UnboundedSender<String>,
+    assemblies: &mut BTreeMap<(String, String, DataPlaneRoom), ChunkAssembly>,
+    line: &str,
+) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+        send_json(
+            tx,
+            &json!({
+                "type": "error",
+                "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+                "code": "invalid_message",
+                "message": "Invalid JSON message",
+            }),
+        );
+        return;
+    };
+    let proto = msg.get("protocolVersion").and_then(Value::as_u64);
+    if proto != Some(LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION) {
+        send_json(
+            tx,
+            &json!({
+                "type": "error",
+                "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+                "code": "protocol_version_mismatch",
+                "message": "Unsupported local Loro data-plane protocolVersion",
+            }),
+        );
+        return;
+    }
+    let msg_type = msg.get("type").and_then(Value::as_str).unwrap_or("");
+    match msg_type {
+        "ping" => {
+            send_json(
+                tx,
+                &json!({
+                    "type": "pong",
+                    "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+                }),
+            );
+        }
+        "join" => {
+            let Some(workspace_id) = msg.get("workspaceId").and_then(Value::as_str) else {
+                return;
+            };
+            let Some(peer_id) = msg.get("peerId").and_then(Value::as_str) else {
+                return;
+            };
+            let Some(request_id) = msg.get("requestId").and_then(Value::as_str) else {
+                return;
+            };
+            let Ok(room) = serde_json::from_value::<DataPlaneRoom>(
+                msg.get("room").cloned().unwrap_or(Value::Null),
+            ) else {
+                return;
+            };
+            let have_version = msg
+                .get("haveVersion")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let sync_port = Arc::clone(&hub.sync_port);
+            let ws_owned = WorkspaceId(workspace_id.to_string());
+            let room_owned = room.clone();
+            let export_res = tokio::task::spawn_blocking(move || {
+                sync_port.export_room_delta(&ws_owned, &room_owned, have_version.as_deref())
+            })
+            .await;
+
+            match export_res {
+                Ok(Ok(sync_res)) => {
+                    let room_val = serde_json::to_value(&room).unwrap_or(Value::Null);
+                    hub.subscribe(
+                        conn_id,
+                        workspace_id,
+                        peer_id,
+                        &room,
+                        sync_res.server_version.clone(),
+                        tx.clone(),
+                    );
+                    let payloads = match sync_res.payload {
+                        Some(delta) => match encode_delta_payloads(hub, delta) {
+                            Ok(list) => list,
+                            Err(code) => {
+                                send_json(
+                                    tx,
+                                    &json!({
+                                        "type": "error",
+                                        "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+                                        "workspaceId": workspace_id,
+                                        "peerId": peer_id,
+                                        "requestId": request_id,
+                                        "room": room_val,
+                                        "code": code,
+                                        "message": "Flock entry exceeds local data-plane frame budget",
+                                        "terminal": true,
+                                    }),
+                                );
+                                send_json(
+                                    tx,
+                                    &json!({
+                                        "type": "room-status",
+                                        "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+                                        "workspaceId": workspace_id,
+                                        "peerId": peer_id,
+                                        "room": room_val,
+                                        "status": "error",
+                                    }),
+                                );
+                                return;
+                            }
+                        },
+                        None => Vec::new(),
+                    };
+                    let mut joined = Map::new();
+                    joined.insert("type".to_string(), json!("joined"));
+                    joined.insert(
+                        "protocolVersion".to_string(),
+                        json!(LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION),
+                    );
+                    joined.insert("workspaceId".to_string(), json!(workspace_id));
+                    joined.insert("peerId".to_string(), json!(peer_id));
+                    joined.insert("requestId".to_string(), json!(request_id));
+                    joined.insert("room".to_string(), room_val.clone());
+                    if let Some(sv) = &sync_res.server_version {
+                        joined.insert("serverVersion".to_string(), json!(sv));
+                    }
+                    let mut extra_updates = Vec::new();
+                    if payloads.len() == 1
+                        && payloads[0].get("kind").and_then(Value::as_str)
+                            != Some("doc-update-chunk")
+                    {
+                        joined.insert("payload".to_string(), payloads[0].clone());
+                    } else if !payloads.is_empty() {
+                        extra_updates = payloads;
+                    }
+                    send_json(tx, &Value::Object(joined));
+                    for extra in extra_updates {
+                        let mut upd = Map::new();
+                        upd.insert("type".to_string(), json!("update"));
+                        upd.insert(
+                            "protocolVersion".to_string(),
+                            json!(LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION),
+                        );
+                        upd.insert("workspaceId".to_string(), json!(workspace_id));
+                        upd.insert("peerId".to_string(), json!(peer_id));
+                        upd.insert("room".to_string(), room_val.clone());
+                        if let Some(sv) = &sync_res.server_version {
+                            upd.insert("serverVersion".to_string(), json!(sv));
+                        }
+                        upd.insert("payload".to_string(), extra);
+                        send_json(tx, &Value::Object(upd));
+                    }
+                    send_json(
+                        tx,
+                        &json!({
+                            "type": "room-status",
+                            "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+                            "workspaceId": workspace_id,
+                            "peerId": peer_id,
+                            "room": room_val,
+                            "status": "joined",
+                        }),
+                    );
+                }
+                Ok(Err(err)) => {
+                    let room_val = serde_json::to_value(&room).unwrap_or(Value::Null);
+                    send_json(
+                        tx,
+                        &json!({
+                            "type": "error",
+                            "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+                            "workspaceId": workspace_id,
+                            "peerId": peer_id,
+                            "requestId": request_id,
+                            "room": room_val,
+                            "code": "room_join_failed",
+                            "message": err.message,
+                        }),
+                    );
+                }
+                Err(err) => {
+                    let room_val = serde_json::to_value(&room).unwrap_or(Value::Null);
+                    send_json(
+                        tx,
+                        &json!({
+                            "type": "error",
+                            "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+                            "workspaceId": workspace_id,
+                            "peerId": peer_id,
+                            "requestId": request_id,
+                            "room": room_val,
+                            "code": "internal_error",
+                            "message": err.to_string(),
+                        }),
+                    );
+                }
+            }
+        }
+        "update" => {
+            let Some(workspace_id) = msg.get("workspaceId").and_then(Value::as_str) else {
+                return;
+            };
+            let Some(peer_id) = msg.get("peerId").and_then(Value::as_str) else {
+                return;
+            };
+            let Ok(room) = serde_json::from_value::<DataPlaneRoom>(
+                msg.get("room").cloned().unwrap_or(Value::Null),
+            ) else {
+                return;
+            };
+            let Some(payload_val) = msg.get("payload") else {
+                return;
+            };
+            let payload_kind = payload_val
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let delta = match payload_kind {
+                "doc-update" => {
+                    let Some(b64) = payload_val.get("dataBase64").and_then(Value::as_str) else {
+                        return;
+                    };
+                    DataPlaneDelta::DocUpdate {
+                        data_base64: b64.to_string(),
+                    }
+                }
+                "doc-update-chunk" => {
+                    let Some(transfer_id) = payload_val.get("transferId").and_then(Value::as_str)
+                    else {
+                        return;
+                    };
+                    let Some(chunk_index) = payload_val.get("chunkIndex").and_then(Value::as_u64)
+                    else {
+                        return;
+                    };
+                    let Some(chunk_count) = payload_val.get("chunkCount").and_then(Value::as_u64)
+                    else {
+                        return;
+                    };
+                    let Some(data_base64) = payload_val.get("dataBase64").and_then(Value::as_str)
+                    else {
+                        return;
+                    };
+                    let count = chunk_count as usize;
+                    let idx = chunk_index as usize;
+                    if count == 0 || idx >= count {
+                        return;
+                    }
+                    let key = (workspace_id.to_string(), peer_id.to_string(), room.clone());
+                    let entry = assemblies.entry(key.clone()).or_default();
+                    if entry.transfer_id != transfer_id || entry.chunk_count != count {
+                        entry.transfer_id = transfer_id.to_string();
+                        entry.chunk_count = count;
+                        entry.parts.clear();
+                    }
+                    entry.parts.insert(idx, data_base64.to_string());
+                    if entry.parts.len() < count {
+                        return;
+                    }
+                    let mut combined = String::new();
+                    for i in 0..count {
+                        let Some(part) = entry.parts.get(&i) else {
+                            return;
+                        };
+                        combined.push_str(part);
+                    }
+                    assemblies.remove(&key);
+                    DataPlaneDelta::DocUpdate {
+                        data_base64: combined,
+                    }
+                }
+                "flock-json" => {
+                    let Some(bundle) = payload_val.get("bundle").cloned() else {
+                        return;
+                    };
+                    DataPlaneDelta::FlockJson { bundle }
+                }
+                _ => return,
+            };
+
+            let sync_port = Arc::clone(&hub.sync_port);
+            let ws_owned = WorkspaceId(workspace_id.to_string());
+            let room_owned = room.clone();
+            let import_res = tokio::task::spawn_blocking(move || {
+                sync_port.import_room_delta(&ws_owned, &room_owned, delta)
+            })
+            .await;
+
+            let new_version = match import_res {
+                Ok(Ok(v)) => v,
+                Ok(Err(err)) => {
+                    let room_val = serde_json::to_value(&room).unwrap_or(Value::Null);
+                    send_json(
+                        tx,
+                        &json!({
+                            "type": "error",
+                            "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+                            "workspaceId": workspace_id,
+                            "peerId": peer_id,
+                            "room": room_val,
+                            "code": "import_failed",
+                            "message": err.message,
+                        }),
+                    );
+                    return;
+                }
+                Err(_) => return,
+            };
+
+            hub.update_peer_version(conn_id, workspace_id, peer_id, &room, new_version);
+
+            let others = hub.other_subscribers(workspace_id, &room, peer_id);
+            let room_val = serde_json::to_value(&room).unwrap_or(Value::Null);
+            for sub in others {
+                let sync_port = Arc::clone(&hub.sync_port);
+                let ws_owned = WorkspaceId(workspace_id.to_string());
+                let room_owned = room.clone();
+                let last_ver = sub.last_sent_version.clone();
+                let exp = tokio::task::spawn_blocking(move || {
+                    sync_port.export_room_delta(&ws_owned, &room_owned, last_ver.as_deref())
+                })
+                .await;
+                if let Ok(Ok(res)) = exp {
+                    hub.update_peer_version(
+                        sub.conn_id,
+                        workspace_id,
+                        &sub.peer_id,
+                        &room,
+                        res.server_version.clone(),
+                    );
+                    if let Some(delta) = res.payload
+                        && let Ok(payloads) = encode_delta_payloads(hub, delta)
+                    {
+                        for pl in payloads {
+                            let mut upd = Map::new();
+                            upd.insert("type".to_string(), json!("update"));
+                            upd.insert(
+                                "protocolVersion".to_string(),
+                                json!(LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION),
+                            );
+                            upd.insert("workspaceId".to_string(), json!(workspace_id));
+                            upd.insert("peerId".to_string(), json!(sub.peer_id));
+                            upd.insert("room".to_string(), room_val.clone());
+                            if let Some(sv) = &res.server_version {
+                                upd.insert("serverVersion".to_string(), json!(sv));
+                            }
+                            upd.insert("payload".to_string(), pl);
+                            send_json(&sub.tx, &Value::Object(upd));
+                        }
+                    }
+                }
+            }
+        }
+        "leave" => {
+            if let (Some(workspace_id), Some(peer_id)) = (
+                msg.get("workspaceId").and_then(Value::as_str),
+                msg.get("peerId").and_then(Value::as_str),
+            ) && let Ok(room) = serde_json::from_value::<DataPlaneRoom>(
+                msg.get("room").cloned().unwrap_or(Value::Null),
+            ) {
+                assemblies.remove(&(workspace_id.to_string(), peer_id.to_string(), room.clone()));
+                hub.leave(conn_id, workspace_id, peer_id, &room);
+            }
+        }
+        "detach" => {
+            if let (Some(workspace_id), Some(peer_id)) = (
+                msg.get("workspaceId").and_then(Value::as_str),
+                msg.get("peerId").and_then(Value::as_str),
+            ) {
+                assemblies.retain(|(ws, p, _), _| !(ws == workspace_id && p == peer_id));
+                hub.detach(conn_id, workspace_id, peer_id);
+            }
+        }
+        "machine-monitor" => {
+            if let (Some(workspace_id), Some(data_b64)) = (
+                msg.get("workspaceId").and_then(Value::as_str),
+                msg.get("dataBase64").and_then(Value::as_str),
+            ) {
+                let frame = json!({
+                    "type": "machine-monitor",
+                    "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+                    "workspaceId": workspace_id,
+                    "dataBase64": data_b64,
+                });
+                if let Ok(mut line) = serde_json::to_string(&frame) {
+                    line.push('\n');
+                    hub.broadcast_raw(&line);
+                }
+            }
+        }
+        _ => {
+            send_json(
+                tx,
+                &json!({
+                    "type": "error",
+                    "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+                    "code": "invalid_message",
+                    "message": format!("Unsupported data-plane message type '{msg_type}'"),
+                }),
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+pub async fn start_local_loro_data_plane_server(
+    data_dir: &Path,
+    namespace: &str,
+    token: String,
+    sync_port: Arc<dyn DataPlaneSyncPort>,
+    shutdown: Arc<Notify>,
+) -> PortResult<(PathBuf, tokio::task::JoinHandle<()>)> {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::net::UnixListener;
+
+    let socket_path = resolve_data_plane_socket_path(data_dir, namespace)
+        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+    let _ = fs::remove_file(&socket_path);
+    let listener = UnixListener::bind(&socket_path)
+        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+    let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600));
+
+    let hub = DataPlaneHub::new(sync_port);
+    let conn_seq = Arc::new(AtomicU64::new(1));
+    let sock_for_cleanup = socket_path.clone();
+
+    let handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown.notified() => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break; };
+                    let conn_id = conn_seq.fetch_add(1, Ordering::Relaxed);
+                    let hub = Arc::clone(&hub);
+                    let expected_token = token.clone();
+                    let conn_shutdown = Arc::clone(&shutdown);
+                    tokio::spawn(async move {
+                        let (read_half, mut write_half) = stream.into_split();
+                        let mut reader = BufReader::new(read_half);
+
+                        let auth_line = match tokio::time::timeout(
+                            HANDSHAKE_TIMEOUT,
+                            read_bounded_line(&mut reader, HANDSHAKE_MAX_BYTES),
+                        )
+                        .await
+                        {
+                            Ok(Ok(Some(Ok(line)))) => line,
+                            _ => return,
+                        };
+                        let Ok(hello) = serde_json::from_str::<Value>(&auth_line) else {
+                            return;
+                        };
+                        let hello_type = hello.get("type").and_then(Value::as_str);
+                        let supplied_token = hello.get("token").and_then(Value::as_str).unwrap_or("");
+                        if hello_type != Some("authenticate")
+                            || !constant_time_eq(&expected_token, supplied_token)
+                        {
+                            return;
+                        }
+                        if write_half
+                            .write_all(b"{\"type\":\"authenticated\"}\n")
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+
+                        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+                        hub.register_connection(conn_id, tx.clone());
+
+                        let writer_task = tokio::spawn(async move {
+                            while let Some(line) = rx.recv().await {
+                                if write_half.write_all(line.as_bytes()).await.is_err() {
+                                    break;
+                                }
+                            }
+                        });
+
+                        let mut assemblies = BTreeMap::new();
+                        loop {
+                            let next = tokio::select! {
+                                _ = conn_shutdown.notified() => None,
+                                res = tokio::time::timeout(
+                                    IDLE_TIMEOUT,
+                                    read_bounded_line(&mut reader, LOCAL_LORO_DATA_PLANE_MAX_FRAME_BYTES),
+                                ) => match res {
+                                    Ok(Ok(Some(item))) => Some(item),
+                                    _ => None,
+                                }
+                            };
+                            let Some(item) = next else {
+                                break;
+                            };
+                            match item {
+                                Ok(line) => {
+                                    handle_client_line(&hub, conn_id, &tx, &mut assemblies, &line)
+                                        .await;
+                                }
+                                Err(()) => {
+                                    send_json(
+                                        &tx,
+                                        &json!({
+                                            "type": "error",
+                                            "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+                                            "code": LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE,
+                                            "message": "Loro data-plane frame exceeded buffer limit; frame dropped",
+                                        }),
+                                    );
+                                }
+                            }
+                        }
+
+                        hub.unregister_connection(conn_id);
+                        drop(tx);
+                        let _ = writer_task.await;
+                    });
+                }
+            }
+        }
+        let _ = fs::remove_file(&sock_for_cleanup);
+    });
+
+    Ok((socket_path, handle))
+}
+
+#[cfg(not(unix))]
+pub async fn start_local_loro_data_plane_server(
+    _data_dir: &Path,
+    _namespace: &str,
+    _token: String,
+    _sync_port: Arc<dyn DataPlaneSyncPort>,
+    _shutdown: Arc<Notify>,
+) -> PortResult<(PathBuf, tokio::task::JoinHandle<()>)> {
+    Err(PortError::new(
+        PortErrorKind::Unavailable,
+        "local Loro data-plane server currently requires Unix domain sockets",
+    ))
+}

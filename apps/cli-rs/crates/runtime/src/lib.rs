@@ -167,10 +167,11 @@ impl DaemonRuntime {
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
     ) -> Option<SessionHandle> {
-        self.workspaces
-            .read()
-            .expect("workspaces lock")
-            .get_session(workspace_id, session_id)
+        let guard = self.workspaces.read().expect("workspaces lock");
+        if workspace_id.0.is_empty() || workspace_id.0 == "*" {
+            return guard.find_session_by_id(session_id).map(|(_, h)| h);
+        }
+        guard.get_session(workspace_id, session_id)
     }
 
     pub async fn is_session_gc_protected(

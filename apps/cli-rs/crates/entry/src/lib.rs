@@ -1,14 +1,20 @@
 #![forbid(unsafe_code)]
 
+pub mod data_plane;
 pub mod ipc;
 pub mod mcp_http;
 pub mod runner;
 pub mod terminal;
 
 use clap::{Parser, Subcommand};
+pub use data_plane::{
+    LOCAL_LORO_DATA_PLANE_MAX_FRAME_BYTES, LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+    resolve_data_plane_socket_path, start_local_loro_data_plane_server,
+};
 pub use ipc::{
     DaemonRunMetadata, format_history_json, probe_live_daemon, query_live_daemon_machine_id,
     send_unix_http, send_unix_http_with_headers, serve_local_daemon,
+    serve_local_daemon_with_data_plane,
 };
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService, MachineIdentityRestoreOutcome,
@@ -45,6 +51,10 @@ struct CliRoot {
 enum CliCommand {
     Version,
     Status,
+    Start {
+        #[arg(long)]
+        debug: bool,
+    },
     McpStdio,
     Login {
         #[arg(long)]
@@ -197,6 +207,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<DispatchPlan, String> {
 
     match parsed.command {
         None | Some(CliCommand::Status) => Ok(DispatchPlan::OneShot(OneShotAction::Status)),
+        Some(CliCommand::Start { .. }) => Ok(DispatchPlan::RunDaemonForeground),
         Some(CliCommand::Version) => Ok(DispatchPlan::PrintVersion),
         Some(CliCommand::McpStdio) => Ok(DispatchPlan::OneShot(OneShotAction::McpStdio)),
         Some(CliCommand::Login { server, json }) => Ok(DispatchPlan::Login { server, json }),

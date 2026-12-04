@@ -381,6 +381,106 @@ fn encrypted_workspace_signs_machine_intents_and_enforces_schedule_authorization
     engine.remove_workspace_remote(&ws, "lody-cloud").unwrap();
 }
 
+#[test]
+fn data_plane_sync_port_round_trips_doc_and_flock_deltas_persistently() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use lody_ports::{DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = WorkspaceId("lw_dataplane_test".to_string());
+    let mid = MachineId("m_dataplane".to_string());
+    let hub = LoroEngineHub::open_dir(tmp.path(), mid.clone()).unwrap();
+
+    let doc_room = DataPlaneRoom::Doc {
+        doc_id: "session-dp-1".to_string(),
+    };
+    let peer_doc = loro::LoroDoc::new();
+    peer_doc
+        .get_text("notes")
+        .insert(0, "hello rust data plane")
+        .unwrap();
+    peer_doc.commit();
+    let update1 = peer_doc.export(loro::ExportMode::all_updates()).unwrap();
+    let v1 = hub
+        .import_room_delta(
+            &ws,
+            &doc_room,
+            DataPlaneDelta::DocUpdate {
+                data_base64: STANDARD.encode(&update1),
+            },
+        )
+        .unwrap();
+    assert!(v1.is_some());
+
+    let cold = hub.export_room_delta(&ws, &doc_room, None).unwrap();
+    assert_eq!(cold.server_version, v1);
+    let Some(DataPlaneDelta::DocUpdate { data_base64 }) = cold.payload else {
+        panic!("expected doc-update payload on cold export");
+    };
+    let follower = loro::LoroDoc::new();
+    follower
+        .import(&STANDARD.decode(&data_base64).unwrap())
+        .unwrap();
+    assert_eq!(
+        follower.get_text("notes").to_string(),
+        "hello rust data plane"
+    );
+
+    let up_to_date = hub
+        .export_room_delta(&ws, &doc_room, cold.server_version.as_deref())
+        .unwrap();
+    assert!(up_to_date.payload.is_none());
+
+    let flock_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: "machine-dp-1".to_string(),
+    };
+    let mut peer_flock = flock::Flock::create_v2_native("peer-a").unwrap();
+    peer_flock
+        .put(
+            vec![serde_json::json!("project"), serde_json::json!("p1")],
+            serde_json::json!({"name": "demo"}),
+            None,
+        )
+        .unwrap();
+    let bundle = peer_flock.export_json(None, None, None);
+    let fv1 = hub
+        .import_room_delta(
+            &ws,
+            &flock_room,
+            DataPlaneDelta::FlockJson {
+                bundle: serde_json::to_value(&bundle).unwrap(),
+            },
+        )
+        .unwrap();
+    assert!(fv1.is_some());
+
+    let f_cold = hub.export_room_delta(&ws, &flock_room, None).unwrap();
+    assert!(matches!(
+        f_cold.payload,
+        Some(DataPlaneDelta::FlockJson { .. })
+    ));
+    let f_same = hub
+        .export_room_delta(&ws, &flock_room, f_cold.server_version.as_deref())
+        .unwrap();
+    assert!(f_same.payload.is_none());
+
+    drop(hub);
+    let reopened = LoroEngineHub::open_dir(tmp.path(), mid).unwrap();
+    let after_reopen = reopened.export_room_delta(&ws, &doc_room, None).unwrap();
+    let Some(DataPlaneDelta::DocUpdate { data_base64 }) = after_reopen.payload else {
+        panic!("expected persisted doc delta after reopen");
+    };
+    let restored = loro::LoroDoc::new();
+    restored
+        .import(&STANDARD.decode(&data_base64).unwrap())
+        .unwrap();
+    assert_eq!(
+        restored.get_text("notes").to_string(),
+        "hello rust data plane"
+    );
+}
+
 fn hex_encode_32(bytes: &[u8; 32]) -> String {
     let mut out = String::with_capacity(64);
     for b in bytes {

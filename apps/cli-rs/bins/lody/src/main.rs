@@ -10,15 +10,16 @@ use lody_engine::{
 use lody_entry::{
     DispatchPlan, McpRequestContext, OneShotAction, execute_offline_oneshot,
     format_restore_machine_id_error, format_restore_machine_id_output, parse_cli_args,
-    probe_live_daemon, run_daemon_runner_foreground, run_mcp_stdio_bridge, serve_local_daemon,
-    start_daemon_detached, stop_running_daemon, try_execute_via_live_daemon,
+    probe_live_daemon, run_daemon_runner_foreground, run_mcp_stdio_bridge,
+    serve_local_daemon_with_data_plane, start_daemon_detached, stop_running_daemon,
+    try_execute_via_live_daemon,
 };
 use lody_env::{HostEnv, McpStdioEnv};
 use lody_ports::{
-    AutomationSandboxPort, AutomationStorePort, BackendPort, GithubPollerClientPort,
-    MachineIdentityPort, ManagedArtifactSource, McpEnvVar, McpServerMount, McpServerTransport,
-    PortErrorKind, PortResult, PrPollerStorePort, ScheduleLedgerPort, ScheduleRepoPort, SessionId,
-    StorageLeaseMode, StorageLeasePort, WorkspaceId,
+    AutomationSandboxPort, AutomationStorePort, BackendPort, DataPlaneSyncPort,
+    GithubPollerClientPort, MachineIdentityPort, ManagedArtifactSource, McpEnvVar, McpServerMount,
+    McpServerTransport, PortErrorKind, PortResult, PrPollerStorePort, ScheduleLedgerPort,
+    ScheduleRepoPort, SessionId, StorageLeaseMode, StorageLeasePort, WorkspaceId,
 };
 use lody_runtime::{DaemonDependencies, DaemonRuntime};
 use lody_sandbox::QuickJsAutomationSandbox;
@@ -112,7 +113,7 @@ fn compose_runtime(
     effective_data_dir: PathBuf,
     backend: Option<Arc<dyn BackendPort>>,
     lease_mode: StorageLeaseMode,
-) -> PortResult<DaemonRuntime> {
+) -> PortResult<(DaemonRuntime, Arc<dyn DataPlaneSyncPort>)> {
     let locks_dir = host_env.locks_dir(&effective_data_dir);
     let wait_timeout = match lease_mode {
         StorageLeaseMode::OnlineHost => Duration::from_secs(10),
@@ -170,7 +171,8 @@ fn compose_runtime(
         history: Arc::new(RoostHistoryStore::new(Arc::clone(&engine_hub))),
         inbox: sqlite as Arc<dyn lody_ports::InboxStorePort>,
         projects: Arc::new(FlockProjectStore::local(Arc::clone(&engine_hub))),
-        schedule_repo: Arc::new(EngineScheduleRepo::new(engine_hub)) as Arc<dyn ScheduleRepoPort>,
+        schedule_repo: Arc::new(EngineScheduleRepo::new(Arc::clone(&engine_hub)))
+            as Arc<dyn ScheduleRepoPort>,
         schedule_ledger,
         automation_store,
         automation_sandbox,
@@ -214,7 +216,7 @@ fn compose_runtime(
         }));
     }
 
-    Ok(runtime)
+    Ok((runtime, engine_hub as Arc<dyn DataPlaneSyncPort>))
 }
 
 fn main() -> ExitCode {
@@ -388,13 +390,13 @@ fn main() -> ExitCode {
                 }
             };
             tokio_rt.block_on(async move {
-                let runtime = match compose_runtime(
+                let (runtime, data_plane) = match compose_runtime(
                     &host_env,
                     effective_data_dir.clone(),
                     backend,
                     StorageLeaseMode::OnlineHost,
                 ) {
-                    Ok(rt) => Arc::new(rt),
+                    Ok((rt, dp)) => (Arc::new(rt), dp),
                     Err(err) => {
                         eprintln!("{err}");
                         return ExitCode::FAILURE;
@@ -405,13 +407,14 @@ fn main() -> ExitCode {
                     .clone()
                     .unwrap_or_else(|| effective_data_dir.clone());
                 let svc = Arc::clone(&runtime) as Arc<dyn ApplicationService>;
-                let res = serve_local_daemon(
+                let res = serve_local_daemon_with_data_plane(
                     &effective_data_dir,
                     &home_dir,
                     host_env.platform.namespace(),
                     env!("CARGO_PKG_VERSION"),
                     !host_env.mcp_http_disabled,
                     svc,
+                    Some(data_plane),
                 )
                 .await;
                 match res {
@@ -494,7 +497,7 @@ fn main() -> ExitCode {
                 backend,
                 StorageLeaseMode::StorageOnly,
             ) {
-                Ok(rt) => rt,
+                Ok((rt, _)) => rt,
                 Err(err) if err.kind == PortErrorKind::Conflict => {
                     if let Some(live_result) =
                         try_execute_via_live_daemon(&effective_data_dir, &action)

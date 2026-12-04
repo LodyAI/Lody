@@ -541,3 +541,51 @@ impl ScheduleRepoPort for UnavailableScheduleRepo {
         ))
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "scope", rename_all = "kebab-case")]
+pub enum DataPlaneRoom {
+    Meta,
+    Doc {
+        #[serde(rename = "docId")]
+        doc_id: String,
+    },
+    FlockDoc {
+        #[serde(rename = "flockDocId")]
+        flock_doc_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum DataPlaneDelta {
+    DocUpdate {
+        #[serde(rename = "dataBase64")]
+        data_base64: String,
+    },
+    FlockJson {
+        bundle: Value,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DataPlaneSyncResult {
+    pub server_version: Option<String>,
+    pub payload: Option<DataPlaneDelta>,
+}
+
+pub trait DataPlaneSyncPort: Send + Sync {
+    fn export_room_delta(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &DataPlaneRoom,
+        have_version: Option<&str>,
+    ) -> PortResult<DataPlaneSyncResult>;
+
+    fn import_room_delta(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &DataPlaneRoom,
+        payload: DataPlaneDelta,
+    ) -> PortResult<Option<String>>;
+}

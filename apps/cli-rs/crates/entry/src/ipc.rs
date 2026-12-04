@@ -35,6 +35,8 @@ pub struct DaemonRunMetadata {
     pub version: String,
     pub started_at: String,
     pub token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_plane_socket_path: Option<String>,
 }
 
 impl DaemonRunMetadata {
@@ -1334,6 +1336,12 @@ async fn handle_session_control(
             }
         }
         "session/permission_response" => {
+            let perm_ws = payload
+                .get("workspaceId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| WorkspaceId(s.to_string()))
+                .unwrap_or_else(|| WorkspaceId("*".to_string()));
             let request_id = payload
                 .get("requestId")
                 .and_then(Value::as_str)
@@ -1349,7 +1357,7 @@ async fn handle_session_control(
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
             let cmd = AppCommand::ReplyPermission {
-                workspace_id,
+                workspace_id: perm_ws,
                 session_id,
                 decision: PermissionDecision {
                     request_id,
@@ -1373,8 +1381,14 @@ async fn handle_session_control(
             }
         }
         "session/archive" => {
+            let archive_ws = payload
+                .get("workspaceId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| WorkspaceId(s.to_string()))
+                .unwrap_or_else(|| WorkspaceId("*".to_string()));
             let cmd = AppCommand::ArchiveSession {
-                workspace_id,
+                workspace_id: archive_ws,
                 session_id,
             };
             let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;
@@ -1720,6 +1734,19 @@ async fn handle_automation_control(
     }
 }
 
+fn derive_local_hex_id(domain: &str, seed: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(domain.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(seed.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(32);
+    for b in &digest[..16] {
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
 #[cfg(unix)]
 pub async fn serve_local_daemon(
     data_dir: &Path,
@@ -1728,6 +1755,28 @@ pub async fn serve_local_daemon(
     version: &str,
     enable_mcp_http: bool,
     service: Arc<dyn ApplicationService>,
+) -> PortResult<()> {
+    serve_local_daemon_with_data_plane(
+        data_dir,
+        home_dir,
+        namespace,
+        version,
+        enable_mcp_http,
+        service,
+        None,
+    )
+    .await
+}
+
+#[cfg(unix)]
+pub async fn serve_local_daemon_with_data_plane(
+    data_dir: &Path,
+    home_dir: &Path,
+    namespace: &str,
+    version: &str,
+    enable_mcp_http: bool,
+    service: Arc<dyn ApplicationService>,
+    data_plane: Option<Arc<dyn lody_app::DataPlaneSyncPort>>,
 ) -> PortResult<()> {
     use std::os::unix::fs::PermissionsExt;
     use tokio::net::UnixListener;
@@ -1768,6 +1817,8 @@ pub async fn serve_local_daemon(
     let _ = fs::set_permissions(&control_path, fs::Permissions::from_mode(0o600));
 
     let shutdown = Arc::new(Notify::new());
+    let token = generate_ipc_token(data_dir);
+
     let mcp_task = if enable_mcp_http {
         let (_mcp_ep, task) = crate::mcp_http::start_mcp_http_server(
             Arc::clone(&service),
@@ -1789,21 +1840,43 @@ pub async fn serve_local_daemon(
     )
     .await?;
 
+    let (dp_path, dp_task) = if let Some(sync_port) = data_plane {
+        let (path, task) = crate::data_plane::start_local_loro_data_plane_server(
+            data_dir,
+            namespace,
+            token.clone(),
+            sync_port,
+            Arc::clone(&shutdown),
+        )
+        .await?;
+        (Some(path), Some(task))
+    } else {
+        (None, None)
+    };
+
     let catalog_path = data_dir.join("workspace-catalog.json");
     if !catalog_path.exists() {
         let now_ms = current_epoch_ms();
+        let local_user_id = format!(
+            "local:{}",
+            derive_local_hex_id("lody/local-user-id/v1", &machine_id)
+        );
+        let local_workspace_id = format!(
+            "lw_{}",
+            derive_local_hex_id("lody/local-workspace-id/v1", &machine_id)
+        );
         let tmp_catalog = data_dir.join("workspace-catalog.json.tmp");
         let default_catalog = json!({
             "version": 1,
             "identity": {
-                "userId": "local:owner"
+                "userId": local_user_id
             },
             "machine": {
                 "machineId": machine_id
             },
             "workspaces": [
                 {
-                    "workspaceId": "local",
+                    "workspaceId": local_workspace_id,
                     "name": "Lody",
                     "slug": "local",
                     "role": "owner",
@@ -1826,7 +1899,6 @@ pub async fn serve_local_daemon(
         }
     }
 
-    let token = generate_ipc_token(data_dir);
     let meta = DaemonRunMetadata {
         pid: my_pid,
         socket_path: probe_path.to_string_lossy().into_owned(),
@@ -1834,6 +1906,7 @@ pub async fn serve_local_daemon(
         version: version.to_string(),
         started_at: "2026-11-22T00:00:00Z".to_string(),
         token: Some(token.clone()),
+        data_plane_socket_path: dp_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
     };
     let run_file = DaemonRunMetadata::file_path(data_dir);
     let tmp_file = run_file.with_extension("json.tmp");
@@ -1874,11 +1947,24 @@ pub async fn serve_local_daemon(
 
     let probe_shutdown = Arc::clone(&shutdown);
     let control_shutdown = Arc::clone(&shutdown);
-    let ctrl_c_shutdown = Arc::clone(&shutdown);
+    let signal_shutdown = Arc::clone(&shutdown);
 
     tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            ctrl_c_shutdown.notify_waiters();
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                signal_shutdown.notify_waiters();
+            }
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                signal_shutdown.notify_waiters();
+            }
         }
     });
 
@@ -1891,6 +1977,9 @@ pub async fn serve_local_daemon(
         });
 
     let _ = tokio::join!(probe_srv, control_srv, term_task);
+    if let Some(task) = dp_task {
+        let _ = task.await;
+    }
     if let Some(task) = mcp_task {
         let _ = task.await;
     }
@@ -1902,18 +1991,43 @@ pub async fn serve_local_daemon(
         let _ = fs::remove_file(&run_file);
         let _ = fs::remove_file(&probe_path);
         let _ = fs::remove_file(&control_path);
+        if let Some(p) = dp_path {
+            let _ = fs::remove_file(&p);
+        }
     }
     Ok(())
 }
 
 #[cfg(not(unix))]
 pub async fn serve_local_daemon(
+    data_dir: &Path,
+    home_dir: &Path,
+    namespace: &str,
+    version: &str,
+    enable_mcp_http: bool,
+    service: Arc<dyn ApplicationService>,
+) -> PortResult<()> {
+    serve_local_daemon_with_data_plane(
+        data_dir,
+        home_dir,
+        namespace,
+        version,
+        enable_mcp_http,
+        service,
+        None,
+    )
+    .await
+}
+
+#[cfg(not(unix))]
+pub async fn serve_local_daemon_with_data_plane(
     _data_dir: &Path,
     _home_dir: &Path,
     _namespace: &str,
     _version: &str,
     _enable_mcp_http: bool,
     _service: Arc<dyn ApplicationService>,
+    _data_plane: Option<Arc<dyn lody_app::DataPlaneSyncPort>>,
 ) -> PortResult<()> {
     Err(PortError::new(
         PortErrorKind::Unavailable,
