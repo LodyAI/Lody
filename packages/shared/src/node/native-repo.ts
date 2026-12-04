@@ -863,6 +863,26 @@ export async function readLegacyBacklogProgress(
   }
 }
 
+/**
+ * Forgets a replica's backlog progress, so its next replay reads all of it
+ * again: the replica was written on the legacy path after its last complete
+ * replay. Replaying is safe to repeat (turns already present are skipped; Meta
+ * and Flock merge).
+ */
+export async function resetLegacyBacklogProgress(
+  client: RepoClient,
+  namespace: string,
+  source: string
+) {
+  const settled = await readLegacyBacklogProgress(client, namespace, source);
+  if (settled.size === 0) return;
+  await client.flockBatch(
+    namespace,
+    MIGRATIONS_ROOM,
+    [...settled].map((key) => ({ op: 'delete' as const, key: ['backlog', source, key] }))
+  );
+}
+
 export async function settleLegacyBacklogItem(
   client: RepoClient,
   namespace: string,
