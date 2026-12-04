@@ -1270,6 +1270,67 @@ describe('LoroStreamsMachineRpcServer', () => {
     server.stop();
   });
 
+  it('aborts in-flight session/generate-title work when the RPC server stops', async () => {
+    const workspaceId = 'workspace-1' as WorkspaceId;
+    const machineId = 'machine-1' as MachineId;
+    const fake = createFakeStreamClient();
+    let observedSignal: AbortSignal | undefined;
+    let startedResolve: () => void = () => {};
+    const started = new Promise<void>((resolve) => {
+      startedResolve = resolve;
+    });
+    const server = new LoroStreamsMachineRpcServer({
+      logger: createSilentLogger(),
+      workspaceId,
+      machineId,
+      streamClient: fake.streamClient,
+      getMachineStatus: vi.fn(),
+      refreshMachineAcpCapabilities: vi.fn(),
+      generateSessionTitle: async (args, options) => {
+        observedSignal = options?.signal;
+        startedResolve();
+        await new Promise<void>((resolve) => {
+          options?.signal?.addEventListener('abort', () => resolve(), { once: true });
+        });
+        return {
+          type: 'session/generate-title_response' as const,
+          sessionId: args.sessionId,
+          success: false as const,
+          error: { code: 'CANCELLED' as const, message: 'Cancelled' },
+        };
+      },
+    });
+
+    fake.pushBatch({
+      messages: [
+        {
+          jsonrpc: '2.0',
+          id: 'gen-title-stop',
+          method: 'session/generate-title',
+          rpcVersion: '1',
+          machineId,
+          workspaceId,
+          replyTo: 'workspace-1:rpc:res:client-1',
+          sentAt: Date.now(),
+          expiresAt: Date.now() + 30_000,
+          params: {
+            sessionId: 'session-1',
+            requestedByUserId: 'user-1',
+          },
+        },
+      ],
+      nextOffset: '1',
+      cursor: 'cursor-1',
+      upToDate: true,
+    });
+
+    await server.start();
+    await started;
+    expect(observedSignal?.aborted).toBe(false);
+    server.stop();
+    expect(observedSignal?.aborted).toBe(true);
+  });
+
   it('decrypts auth code input on the target machine without waiting for the active login', async () => {
     const workspaceId = 'workspace-1' as WorkspaceId;
     const machineId = 'machine-1' as MachineId;

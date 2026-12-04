@@ -185,8 +185,8 @@ lody 网页版就和它一致，这样可以吗”“然后就都在网页端里
 
 未来的登录 passkey 必须使用不同 RP ID，并在与该 RP 匹配的 origin 上进行仪式；
 `lody.ai` 下换路径或改凭据名称不构成 RP 隔离。不得把登录断言/PRF 当作恢复授权。
-Mac/iOS 使用 `webcredentials:lody.ai`；官网关联文件只能含 `webcredentials`，不得
-恢复 `applinks`，Android App 链接撤销文件继续为空。
+Mac/iOS 恢复关联仅依赖 `webcredentials:lody.ai`；官网关联文件中发布的移动端
+`applinks` 严格收敛到对话会话 URL，不得拦截 `/recovery` 或普通网页浏览。
 
 按 owner 提供的上线前状态，E2EE 尚未上生产且没有已登记的恢复 passkey。只认最新
 RP/格式，不做迁移、旧 RP 重试或兼容包装；若已有凭据，换 RP 会使它们失效，这不是

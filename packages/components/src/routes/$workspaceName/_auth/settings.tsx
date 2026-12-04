@@ -81,11 +81,25 @@ export function SettingsLayoutComponent() {
       return;
     }
 
+    const parentPath = activeTab?.parent
+      ? SETTINGS_TAB_CONFIGS.find((tab) => tab.id === activeTab.parent)?.path
+      : undefined;
     const destination = getSettingsBackDestination({
       isMobile,
       settingsListPage,
+      parentPath,
       from: settingsFrom,
     });
+
+    if (destination.kind === 'settings-page') {
+      void navigate({
+        to: destination.to,
+        params: { workspaceName },
+        search: (prev) => prev,
+        replace: true,
+      });
+      return;
+    }
 
     if (destination.kind === 'settings-list') {
       void navigate({
@@ -107,7 +121,15 @@ export function SettingsLayoutComponent() {
       to: '/$workspaceName/chat',
       params: { workspaceName },
     });
-  }, [isMobile, isMobileMachineDetail, navigate, settingsFrom, settingsListPage, workspaceName]);
+  }, [
+    activeTab,
+    isMobile,
+    isMobileMachineDetail,
+    navigate,
+    settingsFrom,
+    settingsListPage,
+    workspaceName,
+  ]);
 
   // Close (exit) settings entirely — back to where it was opened from (the `from` search
   // param, preserved across tabs) or the chat landing. Used by ⌘, (toggle) and Esc.
