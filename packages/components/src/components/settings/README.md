@@ -12,9 +12,10 @@ group with no visible entry is not drawn. Settings opens on Preferences.
 
 A tab with `parent` is a sub-page: it keeps its route, tab id and deep-link name,
 is not a nav entry, and is opened from a `SettingsSubpageRow` on its parent page
-(Keyboard shortcuts from Preferences, GitHub connection from Projects, Shared
-links and Import & export from workspace General). While it is open the nav
-highlights the parent, the desktop pane title names the parent as a way back,
+(Keyboard shortcuts from Preferences, Shared links and Import & export from
+workspace General). Git integrations (`github`) is a top-level entry under
+Workspace covering both GitHub and machine-scoped GitLab hosts. While a sub-page
+is open the nav highlights the parent, the desktop pane title names the parent as a way back,
 and mobile Back returns to the parent page. The row is absent wherever the
 sub-page could not open. Appearance is no longer a tab: its rows live in
 Preferences, and `/settings/appearance` and `lody://settings/appearance` open
