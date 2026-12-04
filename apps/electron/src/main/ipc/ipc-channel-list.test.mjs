@@ -154,6 +154,7 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     assert.equal(running, false)
   }
   const { mkdtemp, rm, readFile: readText } = await import('node:fs/promises')
+  const { existsSync } = await import('node:fs')
   const { tmpdir } = await import('node:os')
   const { join } = await import('node:path')
   const { fileURLToPath } = await import('node:url')
@@ -204,6 +205,56 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
   const scope = { workspaceId: 'lw_test' }
   try {
     assert.equal(await handlers.get('nativeWorkspaceMeta.available')(primary, scope), false)
+    // Switched off, every engine behavior refuses before it connects: no host starts.
+    const off = '00000000-0000-4000-8000-0000000000f0'
+    const flockDocId = nativeIpc.nativeFlockDocIds('lw_test')[0]
+    const offSession = { ...scope, docId: 'session-off' }
+    const offReplica = { ...scope, docId: 'preview-comment-off' }
+    const offCalls = {
+      open: { ...scope, observationId: off },
+      commit: { ...scope, command: { kind: 'ensure-doc', docId: 'session-off' } },
+      needsLegacy: { ...scope, source: 'renderer:off' },
+      importLegacy: { ...scope, source: 'renderer:off', bundle: { version: 0, entries: {} } },
+      openFlockDoc: { ...scope, flockDocId, observationId: off },
+      commitFlockDoc: { ...scope, flockDocId, payloads: [new Uint8Array([1])] },
+      openDoc: { ...offReplica, observationId: off },
+      commitDoc: { ...offReplica, updates: [new Uint8Array([1])] },
+      needsLegacyDoc: { ...offReplica, source: 'renderer:off' },
+      importLegacyDoc: {
+        ...offReplica,
+        source: 'renderer:off',
+        snapshot: new Uint8Array([1]),
+        version: {}
+      },
+      readDocPath: { ...offSession, path: ['history'] },
+      readDocListFields: { ...offSession, start: 0, fields: [{ path: ['id'] }] },
+      observeDocPaths: { ...offSession, observationId: off },
+      beginLegacyBacklog: { ...scope, source: 'renderer:off' },
+      settleLegacyBacklog: { ...scope, source: 'renderer:off', key: 'k', outcome: 'written' },
+      sessionVersion: offSession,
+      waitForContentRemote: { ...scope, timeoutMs: 1 },
+      applyDocPatch: {
+        ...offSession,
+        ops: [{ op: 'set', path: ['mq'], value: [] }],
+        precondition: { mode: 'cas', expected_room_tx_id: 0 }
+      }
+    }
+    const inert = ['available', 'release', 'endLegacyBacklog']
+    assert.deepEqual(
+      [...handlers.keys()]
+        .filter((key) => key.startsWith('nativeWorkspaceMeta.'))
+        .map((key) => key.slice('nativeWorkspaceMeta.'.length))
+        .filter((method) => !inert.includes(method))
+        .sort(),
+      Object.keys(offCalls).sort()
+    )
+    for (const [method, input] of Object.entries(offCalls))
+      await assert.rejects(
+        handlers.get(`nativeWorkspaceMeta.${method}`)(primary, input),
+        /native_meta_disabled/,
+        method
+      )
+    assert.equal(existsSync(join(nativeDir, 'engine.json')), false)
     nativeEnabled = true
     await assert.rejects(
       handlers.get('nativeWorkspaceMeta.available')(unknown, scope),
