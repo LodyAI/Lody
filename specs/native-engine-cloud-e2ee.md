@@ -358,7 +358,8 @@ plaintext.
 workspace on the desktop may upload native engine diagnostics: counts, whole
 minutes since events, states and each remote's last-error class from a fixed
 list, with no content, keys, tokens, IDs, absolute times or error text. The
-error class was added in the coordination session on 2026-12-04. The user sends it deliberately and sees the exact text first,
+error class is a state field within the scope the owner approved on
+2026-11-30, added in the coordination session on 2026-12-04. The user sends it deliberately and sees the exact text first,
 included by default and removable with one click. The server accepts this
 attachment, and no other, from encrypted workspaces, under a strict shape and
 size limit (`@lody/cloud-api/native-engine-diagnostics`). The owner approved
