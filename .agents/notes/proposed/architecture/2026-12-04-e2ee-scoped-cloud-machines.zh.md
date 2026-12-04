@@ -7,7 +7,7 @@ Translation: current
 
 ## 摘要
 
-平台托管的云端机器运行在服务端管理的计算环境中，容器内没有 OS 钥匙串。若在 E2EE 工作区直接沿用普通机器（`kind = 1`），会把工作区组织密钥 `K_e` 与全部历史交给平台，使被攻破的云机能够反向签发执行意图控制用户本地设备，并把团队云机的生命周期与配额错误地绑定在单个成员身上。2026-12-05，owner 最终拍板采用 **（i）-精化版，并随 v1 基础格式在 GA 前一次性发出**：在主权限账本中直接新增专用的 `cloudMachines` 登记表（**不需要 `capability 3`**、**不需要 `SnapshotV8`**、**不需要 `stateDigestVersion = 2`**）。因 18 项 `SnapshotV7` 仅在预发布开发版本中存在过（已发布的 `v0.119.0` 与 `nightly.3` 均为 v5），版本号保持不变；客户端与托管后端同步切换至新格式，用旧格式签过检查点的预发布/开发工作区按第 7 阶段既定流程重建，旧实现遇到新格式时按 §4.5 停机并跨重启持续生效。云机**不算设备（`devices`）**、默认**零权限**、绝不持有 `K_e`、绝不能签检查点（`tag 13`）、绝不能发起跨机执行；其全部会话访问权均来自合格 `kind = 0` 会话写者签发的委托 X-Wing 子钥授权。主账本天然保证清单进入 CAS 与安全码、撤机与换代在单条原子操作（`tag 16`）中完成、配额由账本重放强制执行（每工作区最多 `64` 台活跃 / 建议 `512` 台累计，与 `4,096` 持钥活跃上限及能力 2 的 `32/128` 个人上限完全独立），以及 `devices`（`kind = 1`）与 `cloudMachines` 之间的双向 `machineId` 唯一性。本文给出完整设计、对 [`formats-v1`](../../../../specs/e2ee/formats-v1.zh.md) 的精确改动清单、已合入第 3 阶段 / 后端 `#4596` / `e2ee-lab` 的返工范围，以及按 4x/5x 编号切分的新增实现项。v1 基础格式的外部审计为首次开放 E2EE 的前置条件；云机运行时可在完成自身审计后单独开关。
+平台托管的云端机器运行在服务端管理的计算环境中，容器内没有 OS 钥匙串。若在 E2EE 工作区直接沿用普通机器（`kind = 1`），会把工作区组织密钥 `K_e` 与全部历史交给平台，使被攻破的云机能够反向签发执行意图控制用户本地设备，并把团队云机的生命周期与配额错误地绑定在单个成员身上。2026-12-05，owner 最终拍板采用 **（i）-精化版，并随 v1 基础格式在 GA 前一次性发出**：在主权限账本中直接新增专用的 `cloudMachines` 登记表（**不需要 `capability 3`**、**不需要 `SnapshotV8`**、**不需要 `stateDigestVersion = 2`**）。因 18 项 `SnapshotV7` 仅在预发布开发版本中存在过（已发布的 `v0.119.0` 与 `nightly.3` 均为 v5），版本号保持不变；托管后端上线云机格式时同步启用**最低客户端版本门槛**，对早于云机格式的旧构建在账本读写时一律返回 `upgrade-required`（进入旧构建自身的 §4.5 持久停机路径），用旧格式签过检查点的预发布/开发工作区按第 7 阶段既定流程重建。云机**不算设备（`devices`）**、默认**零权限**、绝不持有 `K_e`、绝不能签检查点（`tag 13`）、绝不能发起跨机执行；其全部会话访问权均来自合格 `kind = 0` 会话写者签发的委托 X-Wing 子钥授权。主账本天然保证清单进入 CAS 与安全码、撤机与换代在单条原子操作（`tag 16`）中完成、配额由账本重放强制执行（每工作区最多 `64` 台活跃 / 建议 `512` 台累计，与 `4,096` 持钥活跃上限及能力 2 的 `32/128` 个人上限完全独立），以及 `devices`（`kind = 1`）与 `cloudMachines` 之间的双向 `machineId` 唯一性。本文给出完整设计、对 [`formats-v1`](../../../../specs/e2ee/formats-v1.zh.md) 的精确改动清单、已合入第 3 阶段 / 后端 `#4596` / `e2ee-lab` 的返工范围，以及按 4x/5x 编号切分的新增实现项。v1 基础格式的外部审计（闸门 1）为首次开放 E2EE 的前置条件；云机运行时（闸门 2）可单独开关与审计。
 
 ## 背景与 owner 拍板的决定
 
@@ -56,22 +56,24 @@ Lody 正在引入平台托管的云端机器，运行在服务端管理的计算
   - 由活跃 `owner` 或 `admin` 的 `kind = 0` 个人设备签发。`tag 15` 与 `tag 16` 对不存在或已撤销（`active == false`）的 `targetCloudDeviceId` 均必须明确以 `invalid-operation` **拒绝**。
   - **`tag 15`：** 将 `targetCloudDeviceId` 在 `cloudMachines` 中标为非活跃并置 `rotationRequired = true`（与 `tag 5` 对称）。
   - **`tag 16`（原子硬驱逐）：** 当且仅当 `tag 15` 紧接 `tag 7` 在此位置按序均有效时有效；原子地将 `targetCloudDeviceId` 标为非活跃、推进 `currentEpoch` 至 `epoch`、清除 `rotationRequired = false` 并记录 `(commitment, historyPacket)`。按第 1 项决定，保留白皮书 0.21 的 15 分钟旧代宽限，撤机保证如实限定为“被撤销云机无法解密以 `K_{e+1}` 封装的内容”。
-- **VM 首次启动的经认证锚点交付（`CloudMachineBootstrapAnchorV1`）：** 为避免 VM 首次启动时依赖服务端自称“该公钥是 Admin”，批准的 Owner/Admin `kind = 0` 设备签发开通交付对象（账本规范 CBOR 子集，域 `"lody-e2ee/cloud-machine-anchor/v1\0"` 下的 ECDSA-P384 `96 B` 设备签名，类比 `RemoteMachineOffer` §16.1）：
-  ```text
-  CloudMachineBootstrapAnchorBodyV1 = [
-    1,                        // version = 1
-    workspaceIdUtf8,          // bstr(1..128)
-    genesis,                  // bstr(32)
-    approverDeviceId,         // bstr(32)
-    approverSigningPublicKey, // bstr(97): SEC1 非压缩 P-384
-    targetCloudDeviceId,      // bstr(32)
-    provisioningId,           // bstr(16)
-    checkpointPosition,       // uint (0 或 129 * k)
-    checkpointHash,           // bstr(32)（checkpointPosition == 0 时等于 genesis）
-    expiresAt,                // uint（Unix UTC 毫秒）
-  ]
-  ```
-  VM 在信任任何网络响应前，核对 `targetCloudDeviceId` 等于自身生成的 `cloudDeviceId` 且 `provisioningId` 等于本次开通请求，用 `approverSigningPublicKey` 验签，再从 `(checkpointPosition, checkpointHash)` 拉取并核验 `approverDeviceId` 在该链上为活跃 Owner/Admin `kind = 0` 设备及自身 `tag 14` 准入。VM 绝不接收 `K_e` 或 `historyPacket`。
+- **VM 首次启动的经认证锚点交付（`CloudMachineBootstrapAnchorV1`）：**
+  - *独立锚点交付渠道（选用：开通时用户侧带外交付，对比将工作区参数写进 VM 镜像）：* 批准的 Owner/Admin `kind = 0` 设备签发 `CloudMachineBootstrapAnchorV1`，并在用户侧一次性开通引导载荷中直接交付给 VM（类比 `RemoteMachineOffer` §16.1）。*理由：* 避免把工作区专属状态烤进共享 VM 镜像，同时使创世与检查点信任完全独立于不可信的运行时账本响应。
+  - *格式*（账本规范 CBOR 子集，域 `"lody-e2ee/cloud-machine-anchor/v1\0"` 下的 ECDSA-P384 `96 B` 设备签名）：
+    ```text
+    CloudMachineBootstrapAnchorBodyV1 = [
+      1,                        // version = 1
+      workspaceIdUtf8,          // bstr(1..128)
+      genesis,                  // bstr(32)
+      approverDeviceId,         // bstr(32)
+      approverSigningPublicKey, // bstr(97): SEC1 非压缩 P-384
+      targetCloudDeviceId,      // bstr(32)
+      provisioningId,           // bstr(16)
+      checkpointPosition,       // uint (0 或 129 * k)
+      checkpointHash,           // bstr(32)（checkpointPosition == 0 时等于 genesis）
+      expiresAt,                // uint（Unix UTC 毫秒）
+    ]
+    ```
+  - *VM 必做校验：* 在信任任何网络响应前，VM 必须：（1）核对 `targetCloudDeviceId == ownCloudDeviceId`、`provisioningId == ownProvisioningId` 且 `now < expiresAt`；（2）**一次性消费 `provisioningId`**（首次验签通过即持久化标记已消费，防止开通请求被重放）；（3）用 `approverSigningPublicKey` 验签；（4）从 `(checkpointPosition, checkpointHash)` 拉取并确认 `approverDeviceId` 在该链上为活跃 Owner/Admin `kind = 0` 设备，**且逐字节校验 `approverSigningPublicKey == ledger.devices[approverDeviceId].signingPublicKey`**；（5）核验自身 `tag 14` 准入。VM 绝不接收 `K_e` 或 `historyPacket`。
 
 ### 1.2 执行鉴权、分叉处理与写权
 
@@ -81,8 +83,8 @@ Lody 正在引入平台托管的云端机器，运行在服务端管理的计算
   - **零发起权：** 云机不在 `devices` 中，任何由 `cloudDeviceId` 签发的主账本 `ExecutionIntent`（`kind = 1, 2, 3`）、Machine RPC 请求（用途 `8`）或跨机定时任务均自动被拒绝。
   - **自指输入与定时任务（第 7 项决定）：** 首版一律禁用（定时任务亦关闭）；后续若需支持，采用用户 `kind = 0` 设备批准的 `"propose"` 流程。
   - **允许的控制方：** 主账本 `devices` 中活跃 `owner`、`admin`、`member` 的活跃 `personal`（`kind = 0`）或本地 `machine`（`kind = 1`）设备；硬拒绝 `guest`、`recovery`（`kind = 2`）与其他云机。托管端唤醒入口与 `authorizeCloudMachineExecution` 双重拒绝 `guest`。
-  - **VM 执行前必查清单：** 执行任意任务前，VM 必须核对全部五项：（1）调用者在已验证主账本（`<= 15 分钟` 新鲜度）中为活跃非 Guest 的 `kind = 0/1` 设备；（2）当前已验证的 `OrgMachineSharingPolicyV1` 允许该调用者访问本 `(machineId, generationId)` 与项目/会话；（3）签名意图显式绑定本 VM **当前活跃的 `cloudDeviceId`**（会话轮次同时绑定 `grantId`），使原地 `tag 14` 换钥后旧意图立即失效；（4）对应会话存在活跃、未过期且匹配的 `ScopedKeyGrantV1`（`grantId`、`sessionId`、`orgEpoch == currentOrgEpoch`、`access`）；（5）任务去重标识（`requestId` / `intentId`）未被执行过。
-  - **网关可验证的 RPC 回复绑定：** 因 `requestId` 与 `requestDigest` 在加密 RPC 密文内，RPC 请求外层认证（未加密）流信封携带 `(rpcRequestId(16), requesterDeviceId(32), targetCloudDeviceId(32))`，并同步通过 `additionalData` 绑定到内层 `ContentFrameV1` 的 AEAD 与设备签名（防网关篡改）。云机回复 `purpose = 9`（`rpc-response`）时在外层信封回显 `rpcRequestId`（同样绑定进 `additionalData`），使无钥网关可在不解密的情况下核验已授权待处理请求，仅放行向 `{w}:e2ee-rpc:res:{requesterDeviceIdHex}` 的单次回复写入。
+  - **VM 执行前必查清单：** 执行任意任务前，VM 必须核对全部五项：（1）调用者在已验证主账本（`<= 15 分钟` 新鲜度）中为活跃非 Guest 的 `kind = 0/1` 设备；（2）当前已验证的 `OrgMachineSharingPolicyV1` 允许该调用者访问本 `(machineId, generationId)` 与项目/会话；（3）云机执行意图（`kind = 5`，第 2 部分 §14.1）显式绑定本 VM **当前活跃的 `targetCloudDeviceId`** 与 **`grantId`**，使原地 `tag 14` 换钥后旧意图立即失效；（4）对应会话存在活跃、未过期且匹配的 `ScopedKeyGrantV1`（`(grantorDeviceId, grantId)`、`sessionId`、`orgEpoch == currentOrgEpoch`、`access`）；（5）任务去重标识（`requestId` / `intentId`）未被执行过。
+  - **支持多帧（`progress` + 最终帧）的网关可验证 RPC 回复：** 因 `requestId` 与 `requestDigest` 在加密 RPC 密文内，RPC 请求外层认证（未加密）流信封携带 `(rpcRequestId(16), requesterDeviceId(32), targetCloudDeviceId(32))`，并同步通过 `additionalData` 绑定到内层 `ContentFrameV1` 的 AEAD 与设备签名（防网关篡改）。每条 `purpose = 9`（`rpc-response`）外层信封携带 **`(rpcRequestId(16), responseSeq(u32 >= 0), isFinal(bool))`**（三者同样绑定进内层回复帧的 `additionalData`）。对每个已授权待处理的 `rpcRequestId`，无钥网关按单调递增序号 `responseSeq = 0, 1, 2, ...` 放行 `isFinal = false` 的 `progress` 帧，直至唯一一条 `isFinal = true` 终态帧后永久关闭该 `rpcRequestId` 的写权；若 VM 因超时重试已接受的 `(rpcRequestId, responseSeq)`，仅当 `SHA-256(frame)` 与该序号原件完全一致时幂等放行，冲突载荷一律拒绝。
 - **发送任务与秘密前的调用端校验：** 调用方客户端经云机通道发送任何会话任务载荷、Role 提示词或 MCP 配置**之前**，必须先核对当前活跃的 `(sessionId, granteeDeviceId, grantId, access)`。能操作其他设备或管理工作区的长期 bearer 凭据（`packages/shared/src/mcp-authentication.ts`）不得通过 `rpc-secret` 注入云机，注入的 MCP 凭据必须限权委托或明确排除。
 - **工作区级共享策略（第 6 项决定）：** `OrgMachineSharingPolicyV1` 由活跃 `owner`/`admin` 的 `kind = 0` 设备在 `"lody-e2ee/org-machine-sharing/v1\0"` 下复合签名，绑定 `(workspaceId, genesis, machineId, generationId)`，存于该云机的 `MachineFlock`（云机可直接读取），以单调 `revision` + `previousDigest` CAS 处理并发编辑；与[机器共享规范](../../../../specs/e2ee/machine-sharing.zh.md)（43–58 行）一致，降级管理员的提交时资格由托管端 CAS 校验。
 - **分叉声明冲突：** 主账本任意 `owner` 或 `admin` 成员发出的冲突分叉声明即暂停云机工作区，由 Owner/Admin 的 `kind = 0` 个人设备按 `lody-e2ee/fork-resolution/v1\0` 解决。
@@ -101,7 +103,7 @@ Lody 正在引入平台托管的云端机器，运行在服务端管理的计算
 | --- | --- | --- | --- | --- |
 | 云机 `MachineFlock` | `{w}:cmf:{d}` | `flock:{w}:cmf:{d}` | `3`（`flock-update`）、`4`（`flock-snapshot`） | 读写（仅自身通道） |
 | 云机 RPC 请求 | `{w}:e2ee-crpc:req:{d}` | `crpc:{d}` | *（只读；禁止写用途 `8`）* | 只读（仅自身请求流） |
-| 云机 RPC 回复 | `{w}:e2ee-rpc:res:{requesterDeviceIdHex}` | `crpc:{d}` | `9`（`rpc-response`） | **按已授权待处理请求绑定写权**（绝不给 `res:*` 通配写权） |
+| 云机 RPC 回复 | `{w}:e2ee-rpc:res:{requesterDeviceIdHex}` | `crpc:{d}` | `9`（`rpc-response`） | **按待处理请求单调 `responseSeq` 放行（`progress` + 唯一 `isFinal = true`）**（绝不给 `res:*`） |
 | 会话文档 | `{w}:s:{s}` | `doc:session-{s}` | `1`（`doc-update`）、`2`（`doc-snapshot`） | 按授权给只读或读写 |
 | Roost 会话历史 | `{w}:sh:{s}` | `roost:{w}:sh:{s}` | 仅 `10`（`roost-update`，无快照） | 按授权给只读或读写 |
 | 预览评论 | `{w}:pc:{s}` | `doc:preview-comment-{s}` | `1`（`doc-update`）、`2`（`doc-snapshot`） | 按授权给只读或读写 |
@@ -111,12 +113,18 @@ Lody 正在引入平台托管的云端机器，运行在服务端管理的计算
 
 #### 密封授钥对象（`ScopedKeyGrantV1`）、先写式登记表与最小权限可见范围
 
-- **授权方资格与可验证会话写者来源（第 5 项决定）：**
+- **授权方资格、四类授权生效条件、关闭权限与 `(grantorDeviceId, grantId)` 归属（第 5 项决定）：**
   - 任何主账本中有写权的非 Guest 成员（且为**该会话写者**）均可从活跃 `kind = 0` 个人设备签发或续期会话授权（通道授权在 `tag 14` 准入/换钥或换代后由活跃 Owner/Admin `kind = 0` 设备签发/续期，或由看到 `K_{e+1}` 与主账本的在线成员设备幂等补发）。
   - **可验证写者来源：** 读端先对照**主账本**确认 `grantorDeviceId` 为活跃非 Guest 成员（`owner`/`admin`/`member`）的活跃 `kind = 0` 个人设备，再对照会话已验证的授权元数据确认该 `membershipId` 为 `sessionId` 的写者（工作区可见会话授权全部活跃非 Guest 成员；受限/私密会话记录由会话创建者 `kind = 0` 设备签名的写者 `membershipId` 集合）。
-  - **生效、关闭与失格先后凭据：** 授权在 `ScopedWriteGrantNoticeV1` 与先写式 `WorkspaceFlock` 登记表持久化后生效；显式关闭由 `ScopedGrantCloseV1`（`"lody-e2ee/scoped-grant-close/v1\0"`）证明；授权方失格由主账本（`tag 3` 降级 Guest、`tag 5`/`tag 12` 撤设备、`tag 8`/`tag 10` 移除成员）证明。
-  - **同 `grantId` 不同正文一律拒绝：** 若两条 `ScopedWriteGrantNoticeV1`（或 `ScopedKeyGrantV1`/登记记录）携带**相同 `grantId` 但规范 `grantBody` 字节不同**，所有验证方必须**同时拒绝两条**（闭门失败）。
-- **授权正文**（严格采用**账本 CBOR 子集**——不含 `tstr`；`sessionIdUtf8` 与 `hkdfResourceUtf8` 统一编码为严格 UTF-8 的 `bstr(1..256)`，与 `tag 4`/`tag 14` 的 `machineId` 及 §18.2 的 `MachineSharingPolicyV4` 一致，无需新增 CBOR 解码器配置）：
+  - **给 VM 的可验证登记凭据（`ScopedGrantRegistrationReceiptV1`）：** 因 VM 没有 `WorkspaceFlock` 的读权限，`kind = 0` 授权方在将任意授权写入 `WorkspaceFlock` 后立即签发登记回执（域 `"lody-e2ee/scoped-grant-receipt/v1\0"`，ECDSA-P384 `96 B`，规范 CBOR `[1, genesis(32), grantId(16), grantorDeviceId(32), granteeDeviceId(32), grantBodyHash(32), ledgerPosition(uint), ledgerHead(32)]`），随 `ScopedKeyGrantV1` 经信箱一同投递。VM 须先验签该回执再激活任何授权。
+  - **按四类授权分别定义的生效条件：**
+    1. **通道（`grantKind = 1`）：** `ScopedKeyGrantV1` 与匹配的 `ScopedGrantRegistrationReceiptV1` 均验签通过（且 `grantorDeviceId` 在主账本中为活跃 `kind = 0` 合格设备）即生效。
+    2. **B1 摘要（`grantKind = 2, access = 0`）：** `ScopedKeyGrantV1`（`sealedBox = null`、`entries`/`sharedEntries` 为空）与 `ScopedGrantRegistrationReceiptV1` 均验签通过即生效——**无需 `ScopedWriteGrantNoticeV1`**，不给原会话密钥，也不给原会话流令牌。
+    3. **只读（`grantKind = 2, access = 1`）：** `ScopedKeyGrantV1`（含会话读密钥的 `XWingSealedBox`）与 `ScopedGrantRegistrationReceiptV1` 均验签通过即生效——**无需 `ScopedWriteGrantNoticeV1`**，仅授只读流令牌。
+    4. **读写（`grantKind = 2, access = 2`）：** `ScopedKeyGrantV1` 与 `ScopedGrantRegistrationReceiptV1` 验签通过**且** `ScopedWriteGrantNoticeV1` 已持久化于会话文档（供读端与无钥网关核验写权）后生效。
+  - **显式关闭授权的权限规则（`ScopedGrantCloseV1`）：** 只有活跃 `owner`/`admin` 的 `kind = 0` 个人设备或**原授权方（`grantorDeviceId`）**可以签发 `ScopedGrantCloseV1`（域 `"lody-e2ee/scoped-grant-close/v1\0"`，对 `[1, genesis(32), grantorDeviceId(32), grantId(16), closerDeviceId(32), ledgerPosition(uint), ledgerHead(32)]` 的复合控制签名）。验证方必须校验 `closerDeviceId` 的身份、活跃 `kind = 0` 资格（Owner/Admin 或 `closerDeviceId == grantorDeviceId`）与复合签名。授权方在主账本中失格（`tag 3` 降级 Guest、`tag 5`/`tag 12` 撤设备、`tag 8`/`tag 10` 移除成员）也会自动关闭其实时写权。
+  - **`grantId` 归属键 `(grantorDeviceId, grantId)` 与冲突拒绝：** 每份授权以 **`(grantorDeviceId, grantId)`** 为唯一归属键（非裸 `grantId`）。仅当**同一 `(grantorDeviceId, grantId)`** 对应不同规范 `grantBody` 字节时才双向拒绝，防止其他成员借复用同号 `grantId` 让已有授权失效。
+- **授权正文**（严格采用**账本 CBOR 子集**——不含 `tstr`；`sessionIdUtf8` 为严格 UTF-8 `bstr(1..256)`，`hkdfResourceUtf8` 按最终拼接资源名长度限定为严格 UTF-8 **`bstr(1..320)`**，可完整容纳如 `doc:session-{s(<=256)}`（`268 B`）或 `doc:preview-comment-{s(<=256)}`（`276 B`），与 `tag 4`/`tag 14` 及 §18.2 一致且无需新增 CBOR 解码器配置）：
   ```text
   ScopedChannelGrantBodyV1 = [
     1,                // grantVersion = 1
@@ -130,7 +138,7 @@ Lody 正在引入平台托管的云端机器，运行在服务端管理的计算
     expiresAt,        // uint（Unix UTC 毫秒）
     ledgerPosition,   // uint (u64)
     ledgerHead,       // bstr(32)
-    entries,          // array(1..N) of [hkdfResourceUtf8(bstr 1..256), purposeScope(u16 位掩码), docEpoch(u16 = 0), keyCheck(bstr(32))]
+    entries,          // array(1..N) of [hkdfResourceUtf8(bstr 1..320), purposeScope(u16 位掩码), docEpoch(u16 = 0), keyCheck(bstr(32))]
   ]
 
   ScopedSessionGrantBodyV1 = [
@@ -147,13 +155,13 @@ Lody 正在引入平台托管的云端机器，运行在服务端管理的计算
     expiresAt,        // uint（Unix UTC 毫秒）
     ledgerPosition,   // uint (u64)
     ledgerHead,       // bstr(32)
-    entries,          // array(0..N) of [hkdfResourceUtf8(bstr 1..256), purposeScope(u16 位掩码), docEpoch(u16 = 0), keyCheck(bstr(32))]
+    entries,          // array(0..N) of [hkdfResourceUtf8(bstr 1..320), purposeScope(u16 位掩码), docEpoch(u16 = 0), keyCheck(bstr(32))]
                       // （access == 0 时必须为空；access in {1, 2} 时至少 1 条会话资源）
-    sharedEntries,    // array(0..M) of [hkdfResourceUtf8(bstr 1..256), purposeScope(u16 位掩码), docEpoch(u16 = 0), keyCheck(bstr(32))]
+    sharedEntries,    // array(0..M) of [hkdfResourceUtf8(bstr 1..320), purposeScope(u16 位掩码), docEpoch(u16 = 0), keyCheck(bstr(32))]
                       // （access == 0 时必须为空；单独批准的共享资源，如父级 fi:/fis:）
   ]
   ```
-  - **`purposeScope`（`u16` 位掩码，取值 `1..1023`）：** 第 `p - 1` 位（`1 << (p - 1)`）对应 `ContentFrameV1` 用途 `p in {1..10}`（文档 `{1, 2}` 为 `0x0003`、Flock `{3, 4}` 为 `0x000C`、Roost `{10}` 为 `0x0200`、RPC 回复 `{9}` 为 `0x0100`；高 6 位 `10..15` 必须为 `0`，`purposeScope == 0` 拒绝）。每条必须严格匹配上表中该 `hkdfResourceUtf8` 的白名单掩码。
+  - **`purposeScope`（`u16` 位掩码，取值 `1..1023`）：** 第 `p - 1` 位（`1 << (p - 1)`）对应 `ContentFrameV1` 用途 `p in {1..10}`：文档 `{1, 2}` 为 `0x0003`、Flock `{3, 4}` 为 `0x000C`、**RPC 请求读钥 `{8}` 为 `0x0080`（云机只读）**、**RPC 回复写钥 `{9}` 为 `0x0100`**、Roost `{10}` 为 `0x0200`；高 6 位 `10..15` 必须为 `0`，`purposeScope == 0` 拒绝。每条必须严格匹配上表中该 `hkdfResourceUtf8` 的白名单掩码。
   - `entries` 与 `sharedEntries` 按 `(hkdfResourceUtf8 字节序, purposeScope, docEpoch)` 严格升序且无重复，绑定 `keyCheck = SHA-256("lody-e2ee/scoped-subkey-check/v1\0" || genesis || hkdfResourceUtf8 || u16be(purposeScope) || u32be(orgEpoch) || u16be(docEpoch) || subkey)`。
 - **密封载荷与信封签名（B1 省略 `sealedBox`）：**
   - `access in {1, 2}`（或 `grantKind == 1`）时：`XWingSealedBox`（`formats-v1` §19.1，`info = "lody-e2ee/scoped-key-grant/v1\0"`，`aad = encodeCbor(grantBody)`）密封按 `entries` 继以 `sharedEntries` 顺序拼接的 32 字节子密钥；信封为 `encodeCbor([encodeCbor(grantBody), sealedBox, deviceSignature(96)])`，`deviceSignature` 签署 `"lody-e2ee/scoped-key-grant/v1\0" || encodeCbor(grantBody) || sealedBox`。
@@ -183,7 +191,10 @@ Lody 正在引入平台托管的云端机器，运行在服务端管理的计算
 - **复合签名读写通知（`ScopedWriteGrantNoticeV1`）：** 签发 `read-write` 会话授权（`access == 2`）时，授权方在 `"lody-e2ee/scoped-write-notice/v1\0"` 下对 `encodeCbor(ScopedSessionGrantBodyV1)` 复合签名并追加到会话文档的只增验签集合（忽略 CRDT 删除）。
 - **写入历史模型——方案 (a)（第 10 项决定）：**
   - **实时接受：** `scopedGrantId` 重建 `ScopedFrameAdditionalData` 且以 `cloudMachines[frame.signerDeviceId].signingPublicKey` 验签与 AEAD 校验通过；`frame.signerDeviceId` 在主账本 `cloudMachines` 中当前**活跃**；存在有效的 `ScopedWriteGrantNoticeV1`（`access == 2`）；**强制 `frame.signerDeviceId == notice.granteeDeviceId`**；`(hkdfResource, purpose, docEpoch)` 逐项匹配 `notice.entries` 或 `notice.sharedEntries`；`frame.orgEpoch == notice.orgEpoch == currentOrgEpoch`；授权方在主账本 `devices` 中仍具资格；`notice.expiresAt` 未过期；且未收到该 `grantId` 的 `ScopedGrantCloseV1`。
-  - **截止后历史重放：** 读端仅在满足以下全部条件时接受历史云机帧：`frame.signerDeviceId == notice.granteeDeviceId`、`frame.signerDeviceId` 存在于主账本 `cloudMachines`（活跃或历史）、同一 `grantId` 不存在冲突正文，且覆盖该签名者、纪元与资源的有效复合签名 `ScopedWriteGrantNoticeV1`（`access == 2`，匹配 `grantId`、`(hkdfResourceUtf8, purpose, docEpoch)`、`orgEpoch`）**在授权方失去资格前已登记**（即在授权方失格前已持久化于先写式 `WorkspaceFlock` 登记表/会话通知集合，且 `notice.ledgerPosition` 严格早于主账本中令授权方撤销/移除/降级的记录——绝不允许凭一个过去的 `ledgerHead` 在撤销后事后补造授权）。这与白皮书 0.21 约 138 行对已撤销 `kind = 0/1` 设备的规则一致。截止后首次收到的旧帧可在本地标为 `"late"` 仅作提示，仍然并入状态以保证因果依赖的成员编辑可重放。
+  - **截止后历史重放（方案 (a)，不新增排序凭据——按[白皮书 0.21](../../../../specs/e2ee/whitepaper.zh.md)约第 138 行让步，范围限定在 `orgEpoch`）：** 读端仅在满足以下条件时接受历史云机帧：`frame.signerDeviceId == notice.granteeDeviceId`、`frame.signerDeviceId` 存在于主账本 `cloudMachines`（活跃或历史）、同一 `(notice.grantorDeviceId, notice.grantId)` 不存在冲突正文，且存在有效的复合签名 `ScopedWriteGrantNoticeV1`（`access == 2`，匹配 `(grantorDeviceId, grantId)`、`(hkdfResourceUtf8, purpose, docEpoch)`、`orgEpoch`），其 **`notice.orgEpoch` 等于所引用 `notice.ledgerHead` 所在的 `orgEpoch`**（且 `notice.grantorDeviceId` 在 `notice.ledgerHead` 处具资格）。不另增账本外排序凭据：
+    - 授权通知只对其引用的 `ledgerHead` 所在的 `orgEpoch` 有效；换代（`K_e -> K_{e+1}`）之后，被移除/撤销/降级的成员绝无法再为新纪元（`e+1`）补造授权。
+    - 私密会话写者名单变化时，同一 `orgEpoch` 内的风险与“被撤销设备仍能用旧纪元密钥写帧”（[白皮书 0.21](../../../../specs/e2ee/whitepaper.zh.md)约第 138 行让步）严格等价，因为被移除的写者本来就持有该纪元的会话密钥。
+    - 截止后首次收到的旧帧可在本地标为 `"late"` 仅作提示，仍然并入状态以保证因果依赖的成员编辑可重放。
   - **显式剩余风险：** 共谋运营方可在该云机曾获 `read-write` 写权的资源、用途和纪元（含显式关闭、`tag 15` 或 `tag 14` 换钥未推进 `orgEpoch` 时的当前纪元）补写云机签名帧；但仍**无法**写入未授权会话、`read-only`/`access = 0` 会话或新纪元（`K_{e+1}`），旧帧不能冒用新 `grantId`，不能伪造成员（`kind = 0/1`）签名，对 `K_e` 机密性与单向控制零影响。
 
 ### 1.4 托管端与应用契约
@@ -202,12 +213,13 @@ Lody 正在引入平台托管的云端机器，运行在服务端管理的计算
 | --- | --- |
 | **§3.3 密钥唯一性** | 将全局分量公钥唯一性（`controlMlDsa`、共用 `p384`（含 `controlP384` 与 `signingP384`）、`encryption`、`transport`）及 `deviceId` 唯一性扩展到 **`devices ∪ cloudMachines`**（含活跃与历史）。 |
 | **§4.3 / §4.4 新增基础 tag `14`、`15`、`16`** | 新增 3 个基础操作 tag（无 capability 门槛）：<br>• `14` `admitCloudMachine`：`[14, keyBundle, possessionDigest(32), machineId(bstr 1..256), replaces(cloudDeviceId(32) \| null)]` —— Owner/Admin `kind = 0` 复合签名；`replaces == null` 校验 `devices`（`kind = 1`）与 `cloudMachines` 双向活跃 `machineId` 唯一，置 `generationId = cloudDeviceId`，强制 `activeCloudMachines + 1 <= 64` 且 `lifetimeCloudMachines + 1 <= 512`；`replaces != null` 原子退役 `oldCloudDeviceId`（`old.machineId == machineId`），继承 `generationId = old.generationId`，消耗 `0` 活跃名额与 `1` 累计名额（`<= 512`）。<br>• `15` `revokeCloudMachine`：`[15, targetCloudDeviceId(32)]` —— Owner/Admin `kind = 0`；目标不存在或已撤销时以 `invalid-operation` 拒绝；将 `targetCloudDeviceId` 标为非活跃并置 `rotationRequired = true`。<br>• `16` `revokeCloudMachineAndPublishEpoch`：`[16, targetCloudDeviceId(32), epoch(u32 >= 1), commitment(32), historyPacket(72)]` —— Owner/Admin `kind = 0`；原子 `tag 15` + `tag 7`（与 `tag 12` 对称；目标不存在或已撤销时明确拒绝）。<br>• 同步更新 `tag 4`（`admitDevice`，`kind = 1`，`replaces == null`）：若 `machineId` 在 `cloudMachines` 中当前活跃则拒绝（**双向唯一**）。<br>• 确认 `tag 13`（`checkpoint`）：签名者查找严格限定在活跃 `devices`（`kind in {0, 1, 2}`），结构上天然拒绝 `cloudMachines`。 |
-| **§4.5 上限、切换条件与停机规则** | 写入工作区级云机配额（`<= 64` 活跃、`<= 512` 累计，独立于 `4,096` 活跃持钥上限及能力 2 的 `32/128` 个人上限）；确认组织密钥收件集合严格为活跃 `devices`（排除 `cloudMachines`）。**预发布切换条件与 §4.5 停机行为：** 版本号不变（18 项 v7 仅存在于预发布开发版；已发布的 `v0.119.0` 与 `nightly.3` 均为 v5）。客户端与后端同时切到新格式，用旧格式签过检查点的预发布/开发工作区按第 7 阶段既定流程重建（空云机表根也会改变摘要，如位置 128 摘要前缀从 `e565f7a8…` 变为 `e9b72c7e…`）。旧实现遇到新格式时按 §4.5 停机并跨重启持续生效（停止执行、授钥与发帧）；未知 `kind >= 3`、未知 tag `>= 17` 与未知能力码 `>= 3` 的失败即停规则保持 100% 完整。 |
+| **§4.5 上限、切换门槛与停机规则** | 写入工作区级云机配额（`<= 64` 活跃、`<= 512` 累计，独立于 `4,096` 活跃持钥上限及能力 2 的 `32/128` 个人上限）；确认组织密钥收件集合严格为活跃 `devices`（排除 `cloudMachines`）。**预发布切换与最低客户端版本门槛：** 版本号不变（18 项 v7 仅存在于预发布开发版；已发布的 `v0.119.0` 与 `nightly.3` 均为 v5）。由于 `8fe41cf1a` 遇 `tag 14` 报 `unknown-operation`、遇 23 项快照报 `canonical`（均不触发持久停机），托管后端上线云机格式时必须同时启用**最低客户端版本门槛**：凡是早于云机格式的构建（**拦截构建范围：** 全部 v5 构建含 `v0.119.0`/`nightly.3`，以及截至 `8fe41cf1a` 的全部 18 项 `SnapshotV7` 预发布开发构建），账本读写一律返回 **`upgrade-required`**，从而进入它们自己的 §4.5 持久停机路径（跨重启停止执行、授钥与发帧）。用旧格式签过检查点的预发布/开发工作区按第 7 阶段方案重建（空云机表根也会改变摘要，如位置 128 摘要前缀 `e565f7a8…` → `e9b72c7e…`）。 |
 | **§5.4 新增持有证据（`possess-cloud/v1`）** | 规范 CBOR `[genesis(32), keyBundle, machineId(bstr 1..256)]`，在 `"lody-e2ee/possess-cloud/v1\0"` 下双签（`deviceSignature` + `controlSignature`）；`possessionDigest = SHA-256("lody-e2ee/possess-evidence/v1\0" || evidence)`；批准端与托管后端均逐字节核对工作区 `genesis`、`tag 14` 的 `keyBundle`、`machineId` 与证据摘要，后端不可变留存至工作区删除。 |
 | **§6.2 / §6.3 状态摘要（保持 `stateDigestVersion = 1`）** | 新增第 5 棵 RFC 9162 §2.1 Merkle 根 **`cloudMachinesRoot`**，叶子 `CloudMachineLeaf (227 + len B) = cloudDeviceId(32) \|\| active(u8) \|\| generationId(32) \|\| u16be(len) \|\| machineId \|\| controlMlDsaDigest(32) \|\| controlP384Digest(32) \|\| signingP384Digest(32) \|\| encryptionKeyDigest(32) \|\| transportKeyDigest(32)`，按 `cloudDeviceId` 严格升序。将 `cloudMachinesRoot` 追加为 `stateDigestInput` 第 `[11]` 项（12 元数组，保持 `stateDigestVersion = 1`）。 |
 | **§7.1 快照 v7（保持 `snapshotVersion = 7`）** | 将 `SnapshotV7` 从 18 元素扩展为 **23 元素**（`[18..22]`）：`[18] cloudMachinesTable`、`[19] cloudMachineSigningKeys`（`N_c * 97 B`，与 `[18]` 按行对齐）、`[20] activeCloudControlKeys`（`N_ca * 2049 B`）、`[21] activeCloudEncryptionKeys`（`N_ca * 1216 B`）、`[22] activeCloudTransportKeys`（`N_ca * 32 B`，`[20..22]` 与 `[18]` 中活跃行对齐），无云机时均为空 `bstr`。解码校验新增：`N_ca <= 64`、`N_c <= 512`、逐行严格 P-384 预检并核对 `SHA-256(cloudMachineSigningKeys[i]) == signingP384Digest`、逐活跃行校验公钥（§3.1）+ 其余 4 项摘要 + **重算活跃 `cloudDeviceId`（§3.2）**与 `[18]` 一致、双向活跃 `machineId` 唯一、`devices ∪ cloudMachines` 全局密钥唯一及 `cloudMachinesRoot` 重算。`SnapshotManifestV7`（§7.2）与 `RetainedStateV7`（§8.1）**零格式改动**。 |
+| **§14.1 云机执行意图（`kind = 5`）** | 在 §14.1 基础上新增 `kind = 5`（`cloudMachineInput`）：签名字节在 `ledgerHead(32)` 之后紧跟追加 **`targetCloudDeviceId(32) \|\| grantId(16)`**（`"lody-e2ee/execution-intent/v2\0" \|\| 5 \|\| genesis(32) \|\| ... \|\| ledgerPosition(u64be) \|\| ledgerHead(32) \|\| targetCloudDeviceId(32) \|\| grantId(16)`），由调用方 ECDSA-P384 设备密钥签名（`96 B`，§2.4）。持久化记录仍为 `ExecutionIntentRecordV2`（`170 B`，`kind = 5`，`227` 字符 base64url）。 |
 | **§15 纪元暂存请求** | `epoch-staging-request/v2` 的 `recordHex` 允许 tag 由 `{7, 8, 11, 12}` 扩展为 **`{7, 8, 11, 12, 16}`**（收件行仍严格仅含活跃 `devices`）。 |
-| **§20 域串注册表** | **A 部分：** `lody-e2ee/possess-cloud/v1\0`。**B 部分：** `lody-e2ee/cloud-machine-anchor/v1\0`、`lody-e2ee/scoped-subkey-check/v1\0`、`lody-e2ee/scoped-key-grant/v1\0`、`lody-e2ee/scoped-write-notice/v1\0`、`lody-e2ee/scoped-grant-close/v1\0`、`lody-e2ee/scoped-grant-aad/v1\0`、`lody-e2ee/org-machine-sharing/v1\0`。 |
+| **§20 域串注册表** | **A 部分：** `lody-e2ee/possess-cloud/v1\0`。**B 部分：** `lody-e2ee/cloud-machine-anchor/v1\0`、`lody-e2ee/scoped-grant-receipt/v1\0`、`lody-e2ee/scoped-subkey-check/v1\0`、`lody-e2ee/scoped-key-grant/v1\0`、`lody-e2ee/scoped-write-notice/v1\0`、`lody-e2ee/scoped-grant-close/v1\0`、`lody-e2ee/scoped-grant-aad/v1\0`、`lody-e2ee/org-machine-sharing/v1\0`。 |
 
 ---
 
@@ -217,20 +229,21 @@ Lody 正在引入平台托管的云端机器，运行在服务端管理的计算
 
 | 编号 | 涉及模块与文件 | 具体返工内容 | 依赖 | 规模 |
 | --- | --- | --- | --- | --- |
-| **3R-1** | **Spec + Python 测试向量**（`specs/e2ee/formats-v1.{md,zh.md}`、`packages/e2ee-core/test/generate-ledger-v2-vector.py`、`ledger-v2-vector.json`） | 将第 2 部分改动直接合入 `formats-v1`；重生成 `ledger-v2-vector.json`（12 元 `stateDigestInput`、23 元 `SnapshotV7` 及 `tag 14/15/16`（含拒绝不存在/已撤销目标）、`possess-cloud/v1`、64/512 配额、双向 `machineId` 碰撞、`tag 13` 拒签云机，以及普通授权与 B1 `access = 0`/`sealedBox = null` 跨实现向量）。 | #3807 确认 | **S**（约 1–2 天） |
+| **3R-1** | **Spec + Python 测试向量**（`specs/e2ee/formats-v1.{md,zh.md}`、`packages/e2ee-core/test/generate-ledger-v2-vector.py`、`ledger-v2-vector.json`） | 将第 2 部分改动直接合入 `formats-v1`；重生成 `ledger-v2-vector.json`（12 元 `stateDigestInput`、23 元 `SnapshotV7`、`kind = 5` 云机意图向量，及 `tag 14/15/16`（含拒绝不存在/已撤销目标）、`possess-cloud/v1`、64/512 配额、双向 `machineId` 碰撞、`tag 13` 拒签云机，以及普通授权与 B1 `access = 0`/`sealedBox = null` 跨实现向量）。 | #3807 确认 | **S**（约 1–2 天） |
 | **3R-2** | **第 3 阶段 `e2ee-core` 账本、快照与摘要**（`packages/e2ee-core/src/internal/ledger/{records,policy,replay,snapshot-codec,admission,verified-ledger}.ts`、`packages/e2ee-core/src/host/staging.ts`） | 新增 `tag 14/15/16`（`15`/`16` 拒绝不存在或已撤销目标）与 `possess-cloud/v1` 逐字节验证器；新增 `cloudMachines` 状态表、`64 活跃 / 512 累计` 配额、双向 `machineId` 查重（含更新 `tag 4` `kind = 1` 路径）、`devices ∪ cloudMachines` 全局密钥唯一性；完整覆盖 **`tag 16` 换代与恢复路径**（换代分类、`epochsRoot` 叶子、本地持久换代原件、retained 校验识别 `tag 16` 为换代原件、暂存信封回读、精确 CAS 恢复及“提交后重启”验收用例）；在 `stateDigest` 中计算 `cloudMachinesRoot`（`227 + len B` 叶子）；扩展 `SnapshotV7` 编解码（`[18..22]`）与逐行公钥/摘要/`cloudDeviceId` 绑定校验。 | `3R-1` | **M**（约 3–4 天） |
-| **3R-3** | **托管后端 `#4596`**（账本 CAS、快照构建、证据存储、暂存） | 账本追加 CAS 接受 `tag 14/15/16`；`tag 14` 逐字节校验并不可变留存 `possess-cloud/v1` 证据；接入新版 `e2ee-core` 执行 64/512 配额与双向 `machineId` 校验；检查点 `SnapshotV7` 构建器写入 `cloudMachines` 表（`[18..22]`）；完整覆盖 **`tag 16` 暂存、回读与精确 CAS 恢复**；确保 `cloudMachines` 排除在 `K_e` 收件集合与 `tag 13` 签名者之外。 | `3R-2` | **M**（约 2–3 天） |
-| **3R-4** | **`packages/e2ee-lab`** | 更新 lab 快照/摘要夹具与黄金测试适配 12 元 `stateDigestInput` 与 23 元 `SnapshotV7`；新增 `tag 14`（准入与原地换钥）、`tag 15` 与 `tag 16`（原子撤机换代 + “提交后重启”恢复）端到端场景。 | `3R-2` | **S**（约 1–2 天） |
+| **3R-3** | **托管后端 `#4596`**（账本 CAS、快照构建、证据存储、暂存、版本门槛） | 账本追加 CAS 接受 `tag 14/15/16`；`tag 14` 逐字节校验并不可变留存 `possess-cloud/v1` 证据；接入新版 `e2ee-core` 执行 64/512 配额与双向 `machineId` 校验；检查点 `SnapshotV7` 构建器写入 `cloudMachines` 表（`[18..22]`）；完整覆盖 **`tag 16` 暂存、回读与精确 CAS 恢复**；确保 `cloudMachines` 排除在 `K_e` 收件集合与 `tag 13` 签名者之外；同步启用**最低客户端版本门槛**，对全部旧构建（v5 及 `<= 8fe41cf1a`）返回 `upgrade-required`。 | `3R-2` | **M**（约 2–3 天） |
+| **3R-4** | **`packages/e2ee-lab`** | 更新 lab 快照/摘要夹具与黄金测试适配 12 元 `stateDigestInput` 与 23 元 `SnapshotV7`；新增 `tag 14`（准入与原地换钥）、`tag 15`、`tag 16`（原子撤机换代 + “提交后重启”恢复）以及**旧构建切换验收**（*旧构建遇到新格式返回 `upgrade-required` → 重启 → 仍然拒绝授权/加密/发钥*）。 | `3R-2`、`3R-3` | **S**（约 1–2 天） |
 
-### 3.2 新增实现项（按 4x / 5x 编号风格切分）
+### 3.2 新增实现项（4x / 5x 切分与两道独立审计闸门）
 
 | 编号 | 范围 | 核心交付物 | 依赖 | 规模 |
 | --- | --- | --- | --- | --- |
-| **4C-1** | **委托授钥与策略密码学（`packages/e2ee-core`）** | `CloudMachineBootstrapAnchorV1`、`ScopedChannelGrantBodyV1` / `ScopedSessionGrantBodyV1`（账本 CBOR 子集 `bstr` UTF-8、`u16` `purposeScope` 位掩码、B1 `access = 0` 省略 `sealedBox`）、`ScopedKeyGrantV1`、`ScopedWriteGrantNoticeV1`、`ScopedGrantCloseV1`、`ScopedFrameAdditionalData`、`OrgMachineSharingPolicyV1` 编解码与验证器；`authorizeCloudMachineExecution`（硬单向控制、逐任务核验清单、绑定 `cloudDeviceId`/`grantId` 的意图、拒绝 Guest）；同 `grantId` 冲突正文拒绝；实时新写拒收 + 方案 (a) 失格前已登记历史重放验证器。 | `3R-2`、第 4 阶段设备签名原语 | **M**（约 4–5 天） |
-| **4C-2** | **托管端云机隔离、信箱与限权令牌（托管后端）** | 设备绑定 VM 工作区凭证；按 `(genesis, cloudDeviceId)` 索引的不依赖 `K_e` 密封授权信箱及先写 `WorkspaceFlock` 元数据闸门；无钥网关 `grantId` 绑定帧验签与白名单拦截；外层 `(rpcRequestId, requesterDeviceId, targetCloudDeviceId)` 网关可验证 RPC 回复绑定；精确 Loro Streams（`cmf:{d}`、`e2ee-crpc:req:{d}`、按请求 `res:{requester}`）与会话令牌范围（默认省略 `fi:`/`fis:`、`access = 0` 零令牌）；唤醒入口拒绝 Guest。 | `3R-3`、`4C-1` | **M–L**（约 5–7 天） |
-| **5C-1** | **客户端登记表、通道续期与会话交接（`e2ee-client`、`apps/cli`、桌面/Web）** | 先写式 `WorkspaceFlock` 授权登记表（含只读）；`tag 14` 签发 `CloudMachineBootstrapAnchorV1`；`tag 14` 准入/换钥后的 `cmf:{d}`/`crpc:{d}` 通道初始化与 `tag 7/8/11/12/16` 换代后的 `e+1` 通道续期（直接读取已验证主账本 `cloudMachines`）；会话授权交互（默认方案 A 当前 `orgEpoch` + 可选历史 `orgEpoch`、B1 `access = 0` 摘要模式、父级 `fi:`/`fis:` 单独显式批准）；发任务前活跃授权核验与经 `rpc-secret` v2 按轮次注入 Role/限权 MCP；`OrgMachineSharingPolicyV1` 管理员界面。 | `4C-1`、`4C-2`、第 5 阶段检查点加入、**第 6 阶段（`rpc-secret` v2）** | **L**（约 6–8 天） |
-| **5C-2** | **云机运行时接入（`apps/cli` 云机模式）** | `possess-cloud/v1` 生成；`CloudMachineBootstrapAnchorV1` 首次启动验签与检查点锚点主账本加入（零 `K_e` 接收）；严格 15 分钟主账本无宽限新鲜度；VM 逐任务必查清单（调用者、策略、`cloudDeviceId`、授权、去重 ID）；Owner/Admin 分叉暂停与 `lody-e2ee/fork-resolution/v1\0` 解除；信箱领取与子钥安装；`ScopedFrameAdditionalData` + `scopedGrantId` 组帧与 `rpcRequestId` 绑定 RPC 回复；`cmf:`/RPC/iroh 任务接收。 | `4C-2`、`5C-1`、第 5 阶段检查点加入 | **M**（约 4–5 天） |
-| **7C** | **跨实现向量、负向测试与分阶段审计闸门** | **闸门 1（首次开放 E2EE 的前置条件）：** v1 基础格式外部密码学审计（含 `tag 14–16`、`cloudMachinesRoot`、23 元 `SnapshotV7` 与 `tag 16` “提交后重启”恢复）。**闸门 2（云机运行时可单独开关）：** 跨实现向量（含普通授权与 B1 `sealedBox = null`）与负向/重放测试（零 `K_e` 投递、`tag 13` 拒签、64/512 配额、双向 `machineId` 碰撞、复制卷在 `tag 16` 后被 `K_{e+1}` 与 `cmf:`/`crpc:` 驱逐、原地换钥令旧 `cloudDeviceId` 意图失效、同 `grantId` 冲突正文被拒、失格后补造授权被拒、截止后实时新写被拒、失格前登记历史帧可重放、旧帧冒用新 `grantId` 被拒、`read-only`/`access = 0` 写与令牌拒绝、父级 `fi:`/`fis:` 隔离、授权方失格自动关闭、反向控制与 Guest 唤醒拒绝）+ 运行时审计，通过后再开放 E2EE 云机接入。 | `5C-1`、`5C-2`、第 7 阶段 | **M**（约 3–4 天） |
+| **7C-G1** | **闸门 1 —— v1 基础格式外部审计*（首次开放 E2EE 的前置项）*** | v1 基础格式外部密码学审计（含 `tag 14–16`、`cloudMachinesRoot`、23 元 `SnapshotV7`、`kind = 5` 意图布局、`tag 16` “提交后重启”恢复与旧构建 `upgrade-required` 停机验收）。**阻塞首次开放 E2EE，不等待 `4C`/`5C` 云机运行时。** | `3R-1`、`3R-2`、`3R-3`、`3R-4`、第 7 阶段 | **S–M**（约 2–3 天） |
+| **4C-1** | **委托授钥与策略密码学（`packages/e2ee-core`）** | `CloudMachineBootstrapAnchorV1`、`ScopedGrantRegistrationReceiptV1`、`ScopedChannelGrantBodyV1` / `ScopedSessionGrantBodyV1`（账本 CBOR 子集、`bstr(1..320)` `hkdfResourceUtf8`、拆分 `0x0080`/`0x0100` 的 `u16` `purposeScope`、B1 `access = 0` 省略 `sealedBox`）、`ScopedKeyGrantV1`、`ScopedWriteGrantNoticeV1`、`ScopedGrantCloseV1`（Owner/Admin 或原授权方）、`ScopedFrameAdditionalData`、`kind = 5` 云机意图、`OrgMachineSharingPolicyV1`；`authorizeCloudMachineExecution`；`(grantorDeviceId, grantId)` 冲突拒绝；实时新写拒收 + 方案 (a) 绑定 `orgEpoch` 历史重放验证器。 | `3R-2`、第 4 阶段设备签名原语 | **M**（约 4–5 天） |
+| **4C-2** | **托管端云机隔离、信箱与限权令牌（托管后端）** | 设备绑定 VM 工作区凭证；按 `(genesis, cloudDeviceId)` 索引的不依赖 `K_e` 密封授权信箱（同投 `ScopedKeyGrantV1` + `ScopedGrantRegistrationReceiptV1`）及先写 `WorkspaceFlock` 元数据闸门；无钥网关 `grantId` 绑定帧验签与白名单拦截；支持多帧 RPC 回复的网关校验（`(rpcRequestId, responseSeq, isFinal)` 单调序号 + 同摘要原件幂等重试）；精确 Loro Streams（`cmf:{d}`、`e2ee-crpc:req:{d}`、按请求 `res:{requester}`）与会话令牌范围（默认省略 `fi:`/`fis:`、`access = 0` 零令牌）；唤醒入口拒绝 Guest。 | `3R-3`、`4C-1` | **M–L**（约 5–7 天） |
+| **5C-1** | **客户端登记表、通道续期与会话交接（`e2ee-client`、`apps/cli`、桌面/Web）** | 先写式 `WorkspaceFlock` 授权登记表（含只读）与 `ScopedGrantRegistrationReceiptV1` 签发；`tag 14` 签发 `CloudMachineBootstrapAnchorV1`；`tag 14` 准入/换钥后的 `cmf:{d}`/`crpc:{d}` 通道初始化与 `tag 7/8/11/12/16` 换代后的 `e+1` 通道续期（直接读取已验证主账本 `cloudMachines`）；会话授权交互（默认方案 A 当前 `orgEpoch` + 可选历史 `orgEpoch`、B1 `access = 0` 摘要模式、父级 `fi:`/`fis:` 单独显式批准）；发任务前活跃授权核验、`kind = 5` 意图签名与经 `rpc-secret` v2 按轮次注入 Role/限权 MCP；`OrgMachineSharingPolicyV1` 管理员界面。 | `4C-1`、`4C-2`、第 5 阶段检查点加入、**第 6 阶段（`rpc-secret` v2）** | **L**（约 6–8 天） |
+| **5C-2** | **云机运行时接入（`apps/cli` 云机模式）** | `possess-cloud/v1` 生成；`CloudMachineBootstrapAnchorV1` 首次启动验签（一次性 `provisioningId`、`expiresAt`、与账本 `approverSigningPublicKey` 逐字节核对）与检查点锚点主账本加入（零 `K_e` 接收）；严格 15 分钟主账本无宽限新鲜度；VM 逐任务必查清单（调用者、策略、`cloudDeviceId`、授权、去重 ID）；Owner/Admin 分叉暂停与 `lody-e2ee/fork-resolution/v1\0` 解除；信箱领取、回执核验与子钥安装；`ScopedFrameAdditionalData` + `scopedGrantId` 组帧与多帧 `(rpcRequestId, responseSeq, isFinal)` RPC 回复；`cmf:`/RPC/iroh 任务接收。 | `4C-2`、`5C-1`、第 5 阶段检查点加入 | **M**（约 4–5 天） |
+| **7C-G2** | **闸门 2 —— 云机运行时验证与审计*（独立功能开关）*** | 跨实现向量（含普通授权与 B1 `sealedBox = null`）与负向/重放测试（零 `K_e` 投递、`tag 13` 拒签、64/512 配额、双向 `machineId` 碰撞、复制卷在 `tag 16` 后被 `K_{e+1}` 与 `cmf:`/`crpc:` 驱逐、原地换钥令旧 `cloudDeviceId` `kind = 5` 意图失效、一次性 `provisioningId` 重放被拒、`(grantorDeviceId, grantId)` 冲突拒绝与跨授权方互不干扰、`ScopedGrantCloseV1` 权限校验、多帧 RPC 序号与冲突重试被拒、截止后实时新写被拒、方案 (a) 绑定 `orgEpoch` 历史重放、旧帧冒用新 `grantId` 被拒、`read-only`/`access = 0` 写与令牌拒绝、父级 `fi:`/`fis:` 隔离、授权方失格自动关闭、反向控制与 Guest 唤醒拒绝）+ 运行时审计，通过后再开启独立云机开关。 | `5C-1`、`5C-2`、`7C-G1` | **M**（约 3–4 天） |
 
 ## 证据
 
