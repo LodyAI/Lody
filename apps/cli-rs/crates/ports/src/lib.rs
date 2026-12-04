@@ -5,6 +5,7 @@ pub mod data_plane;
 pub mod error;
 pub mod execution;
 pub mod identity;
+pub mod machine_monitor;
 pub mod storage;
 
 pub use backend::{
@@ -42,9 +43,11 @@ pub use execution::{
     CheckoutBranchOutcome, CustomCommandSpec, DirectoryChildEntry, DirectoryListPage,
     FileSearchResult, GithubPollError, GithubPollerClientPort, GithubPullRequestSnapshot,
     GithubWorkflowRunItem, GithubWorkflowRunsSnapshot, InstalledArtifact, LocalProjectGitSummary,
-    ManagedArtifactSource, McpEnvVar, McpHttpHeader, McpServerMount, McpServerTransport,
-    PermissionDecision, PreparedProjectAdd, PreviewCandidateRecord, ProjectFileReadResult,
-    ProjectSkillEntry, ProjectSkillGroupEntry, ProjectSkillsListing, PtyPort, ScannedFileEntry,
+    LocalProjectRemovalPreflight, LocalProjectWorktreeCleanupItem, ManagedArtifactSource,
+    McpEnvVar, McpHttpHeader, McpServerMount, McpServerTransport, PermissionDecision,
+    PreparedProjectAdd, PreviewCandidateRecord, ProjectFileReadResult, ProjectLocalMemberProbe,
+    ProjectSkillEntry, ProjectSkillGroupEntry, ProjectSkillsListing, ProjectSubmoduleProbe,
+    PtyPort, ScannedFileEntry,
     ScannedFileIndex, SteerVerdict, TERMINAL_MAX_PER_SESSION, TerminalAttachReplay,
     TerminalEventSink, TerminalOpenOutcome, TerminalOpenSpec, TerminalOutboundEvent,
     TerminalSnapshot, UnavailableAutomationSandbox, UnavailableGithubPollerClient,
@@ -55,6 +58,14 @@ pub use identity::{
     MachineIdentityPort, MachineIdentityRestoreOutcome, PlatformCapability, ProfileId, SessionId,
     StaticMachineIdentity, TurnId, UserId, VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode,
     parse_machine_id,
+};
+pub use machine_monitor::{
+    AcpSessionMonitorSnapshot, LODY_MACHINE_MONITOR_MACOS_SAMPLE_MS,
+    LODY_MACHINE_MONITOR_MAX_SESSION_ROWS, LODY_MACHINE_MONITOR_STATE_TTL_MS,
+    LODY_MACHINE_MONITOR_UNIX_SAMPLE_MS, LODY_MACHINE_MONITOR_WINDOWS_SAMPLE_MS,
+    MachineMonitorObserverState, MachineMonitorResourceUsage, MachineMonitorSampler,
+    MachineMonitorSnapshot, get_machine_monitor_observer_key, get_machine_monitor_snapshot_key,
+    platform_machine_monitor_sample_ms,
 };
 pub use storage::{
     AdmissionVerdict, AdmittedTurnInput, AutomationActivityCursor, AutomationActivityPage,

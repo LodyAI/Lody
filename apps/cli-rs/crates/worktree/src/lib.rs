@@ -6,14 +6,15 @@ pub mod scan;
 pub mod turn_diff;
 
 pub use git_meta::{
-    inspect_git_summary, list_branches, parse_github_repo_full_name, rank_project_file_paths,
-    score_local_project_file_path, search_project_files,
+    inspect_git_summary, list_branches, parse_github_repo_full_name, probe_local_project_member,
+    rank_project_file_paths, score_local_project_file_path, search_project_files,
 };
 use lody_ports::{
     BranchListPage, BranchListQuery, BrowseDirectoryPage, BrowseDirectoryQuery, BrowseRootsInfo,
     CheckoutBranchOutcome, DirectoryListPage, FileSearchResult, LocalProjectGitSummary,
     LocalProjectId, PortError, PortErrorKind, PortResult, ProjectFileReadResult,
-    ProjectSkillsListing, ScannedFileIndex, SessionId, WorktreeLease, WorktreePort,
+    ProjectLocalMemberProbe, ProjectSkillsListing, ScannedFileIndex, SessionId, WorktreeLease,
+    WorktreePort,
 };
 pub use project_fs::{
     DEFAULT_BROWSE_DIR_LIMIT, DEFAULT_LIST_DIR_LIMIT, DEFAULT_PROJECT_MAX_FILES,
@@ -226,6 +227,10 @@ impl WorktreePort for GitWorktreeManager {
 
     fn inspect_git_summary(&self, root: &Path) -> LocalProjectGitSummary {
         inspect_git_summary(root)
+    }
+
+    fn probe_local_project_member(&self, root: &Path) -> ProjectLocalMemberProbe {
+        probe_local_project_member(root)
     }
 
     fn list_branches(&self, root: &Path, query: &BranchListQuery) -> PortResult<BranchListPage> {

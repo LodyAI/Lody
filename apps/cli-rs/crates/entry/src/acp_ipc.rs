@@ -154,6 +154,26 @@ pub(crate) fn format_acp_capabilities_refresh_response(
     obj.insert("success".to_string(), json!(out.success));
     obj.insert("modes".to_string(), json!(out.modes));
     obj.insert("models".to_string(), json!(out.models));
+    if out.success || !out.config_options.is_empty() {
+        let summaries: Vec<Value> = out
+            .config_options
+            .iter()
+            .map(|opt| {
+                let mut item = Map::new();
+                item.insert("id".to_string(), json!(opt.id));
+                item.insert("name".to_string(), json!(opt.name));
+                if let Some(cat) = &opt.category {
+                    item.insert("category".to_string(), json!(cat));
+                }
+                item.insert("optionCount".to_string(), json!(opt.options.len()));
+                Value::Object(item)
+            })
+            .collect();
+        obj.insert("configOptions".to_string(), Value::Array(summaries));
+    }
+    if !out.available_commands.is_empty() {
+        obj.insert("availableCommands".to_string(), json!(out.available_commands));
+    }
     if out.auth_required {
         obj.insert("authRequired".to_string(), json!(true));
     }

@@ -91,6 +91,9 @@ pub trait ProjectStorePort: Send + Sync {
     ) -> PortResult<LocalProjectRecord>;
     fn get_project(&self, project_id: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>>;
     fn list_projects(&self) -> PortResult<Vec<LocalProjectRecord>>;
+    fn delete_project(&self, _project_id: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>> {
+        Ok(None)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

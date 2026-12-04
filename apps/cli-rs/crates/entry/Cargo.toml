@@ -12,6 +12,7 @@ base64.workspace = true
 clap.workspace = true
 futures-core.workspace = true
 lody-app.workspace = true
+loro.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

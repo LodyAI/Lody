@@ -421,7 +421,8 @@ fn live_daemon_mounts_mcp_stdio_fallback_and_serves_desktop_project_control_rout
             .unwrap()
             .starts_with("local-project-")
     );
-    assert_eq!(prep_json["result"]["inspection"]["git"], false);
+    assert_eq!(prep_json["result"]["inspection"]["isGit"], false);
+    assert_eq!(prep_json["result"]["inspection"]["submodules"], json!([]));
 
     let (_, read_body) = send_unix_http(
         control_sock,

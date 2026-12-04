@@ -32,16 +32,28 @@ impl FlockProjectStore {
     }
 }
 
+fn normalize_canonical_path_string(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if raw == "/" {
+        return "/".to_string();
+    }
+    if cfg!(windows) && raw.len() == 3 && raw.ends_with(":\\") {
+        return raw.into_owned();
+    }
+    raw.trim_end_matches(['/', '\\']).to_string()
+}
+
 fn canonical_root(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    PathBuf::from(normalize_canonical_path_string(&canonical))
 }
 
 fn derive_project_id(canonical_path: &Path) -> LocalProjectId {
+    let normalized = normalize_canonical_path_string(canonical_path);
     let mut hasher = Sha256::new();
-    hasher.update(b"lody/local-project-id/v1\0");
-    hasher.update(canonical_path.to_string_lossy().as_bytes());
+    hasher.update(normalized.as_bytes());
     let digest = hasher.finalize();
-    LocalProjectId(format!("proj_{}", &hex_encode(&digest)[..16]))
+    LocalProjectId(format!("local-project-{}", &hex_encode(&digest)[..24]))
 }
 
 impl ProjectStorePort for FlockProjectStore {
@@ -106,5 +118,18 @@ impl ProjectStorePort for FlockProjectStore {
         }
         out.sort_by(|a, b| a.project_id.0.cmp(&b.project_id.0));
         Ok(out)
+    }
+
+    fn delete_project(&self, project_id: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>> {
+        let existing = self.get_project(project_id)?;
+        let Some(record) = existing else {
+            return Ok(None);
+        };
+        self.hub.flock_delete(
+            &self.workspace_id,
+            &self.machine_flock_room(),
+            &["localProject", &project_id.0],
+        )?;
+        Ok(Some(record))
     }
 }

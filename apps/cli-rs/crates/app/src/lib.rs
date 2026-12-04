@@ -5,7 +5,8 @@ pub use lody_ports::{
     AcpAuthenticationProgress, AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus,
     AcpCapabilityRefreshOutcome, AcpCapabilityRefreshRequest, AcpCommandSummary,
     AcpConfigOptionChoice, AcpConfigOptionSummary, AcpModeSummary, AcpModelSummary,
-    AcpProtocolVersion, AgentConfigRecord, AnchorSyncStatus, AutomationActivityCursor,
+    AcpProtocolVersion, AcpSessionMonitorSnapshot, AgentConfigRecord, AnchorSyncStatus,
+    AutomationActivityCursor,
     AutomationActivityPage, AutomationRegistrationInput, AutomationRunInput, AutomationWaitRecord,
     BackendProfile, BranchListPage, BranchListQuery, BrowseDirectoryEntry, BrowseDirectoryPage,
     BrowseDirectoryQuery, BrowseEntryHints, BrowseRootsInfo, CapabilitySet, CheckoutBranchOutcome,
@@ -13,18 +14,23 @@ pub use lody_ports::{
     DataPlaneSyncResult, DelegatedResultRecord, DiffCaptureScope, DiffFileEntry,
     DirectoryChildEntry, DirectoryListPage, EntitlementStatus, FileSearchResult, HistoryBlock,
     HistoryTurnRecord, InboxCategory, LocalMachineRegistration, LocalProjectGitSummary,
-    LocalProjectId, LocalProjectRecord, LoroMetaSessionInfo, LoroPendingUserTurn,
-    LoroSessionControlSnapshot, LoroSessionDocMutation, MAX_SCHEDULE_PROMPT_BYTES,
-    MachineFlockSessionCommand, MachineId, MachineIdentityRestoreOutcome, McpEnvVar, McpHttpHeader,
+    LocalProjectId, LocalProjectRecord, LocalProjectRemovalPreflight,
+    LocalProjectWorktreeCleanupItem, LoroMetaSessionInfo, LoroPendingUserTurn,
+    LoroSessionControlSnapshot, LoroSessionDocMutation, LODY_MACHINE_MONITOR_STATE_TTL_MS,
+    MAX_SCHEDULE_PROMPT_BYTES, MachineFlockSessionCommand, MachineId,
+    MachineIdentityRestoreOutcome, MachineMonitorObserverState, MachineMonitorResourceUsage,
+    MachineMonitorSampler, MachineMonitorSnapshot, McpEnvVar, McpHttpHeader,
     McpServerMount, McpServerTransport, PendingInboxInputSummary, PermissionDecision,
     PlatformCapability, PortError, PortErrorKind, PortResult, PreparedProjectAdd,
-    PreviewCandidateRecord, ProfileId, ProjectFileReadResult, ProjectSkillEntry,
-    ProjectSkillGroupEntry, ProjectSkillsListing, ScannedFileEntry, ScannedFileIndex,
+    PreviewCandidateRecord, ProfileId, ProjectFileReadResult, ProjectLocalMemberProbe,
+    ProjectSkillEntry, ProjectSkillGroupEntry, ProjectSkillsListing, ProjectSubmoduleProbe,
+    ScannedFileEntry, ScannedFileIndex,
     ScheduleEditPatch, ScheduleProposalOutcome, ScheduleRecord, SessionId, SessionMetaSnapshot,
     SteerVerdict, StorageLeaseMode, TERMINAL_MAX_PER_SESSION, TerminalAttachReplay,
     TerminalEventSink, TerminalOpenOutcome, TerminalOutboundEvent, TerminalSnapshot,
     TurnDiffSummary, TurnId, TurnTerminalOutcome, UserId, VerifiedPrincipal, WorkspaceId,
-    WorkspaceSecurityMode,
+    WorkspaceSecurityMode, get_machine_monitor_observer_key, get_machine_monitor_snapshot_key,
+    platform_machine_monitor_sample_ms,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -67,6 +73,10 @@ pub enum AppCommand {
     RegisterProject {
         name: String,
         root_path: PathBuf,
+    },
+    DeleteProject {
+        workspace_id: WorkspaceId,
+        local_project_id: LocalProjectId,
     },
     CreateLocalDirectory {
         parent_path: PathBuf,
@@ -231,6 +241,7 @@ impl AppCommand {
             | Self::AutomationCancel { workspace_id, .. }
             | Self::TickWorkspaceSchedulers { workspace_id, .. }
             | Self::CheckoutProjectBranch { workspace_id, .. }
+            | Self::DeleteProject { workspace_id, .. }
             | Self::WithdrawQueuedInput { workspace_id, .. }
             | Self::ReportPreviewCandidate { workspace_id, .. } => Some(workspace_id),
             Self::ConfigureBackendProfile { .. }
@@ -256,6 +267,7 @@ impl AppCommand {
                 | Self::AttachWorkspace { .. }
                 | Self::DetachWorkspace { .. }
                 | Self::RegisterProject { .. }
+                | Self::DeleteProject { .. }
                 | Self::CreateLocalDirectory { .. }
                 | Self::CheckoutProjectBranch { .. }
                 | Self::TickWorkspaceSchedulers { .. }
@@ -295,6 +307,10 @@ pub enum AppQuery {
     PrepareProjectAdd {
         root_path: PathBuf,
         inspect: bool,
+    },
+    PreflightProjectRemoval {
+        workspace_id: WorkspaceId,
+        local_project_id: LocalProjectId,
     },
     ListBrowseRoots {
         home_dir: PathBuf,
@@ -443,6 +459,7 @@ impl AppQuery {
     pub fn target_workspace(&self) -> Option<&WorkspaceId> {
         match self {
             Self::InspectProjectGitSummary { workspace_id, .. }
+            | Self::PreflightProjectRemoval { workspace_id, .. }
             | Self::ListProjectBranches { workspace_id, .. }
             | Self::SearchProjectFiles { workspace_id, .. }
             | Self::ListProjectFiles { workspace_id, .. }
@@ -517,7 +534,9 @@ pub enum AppResponse {
         workspaces: Vec<AttachedWorkspaceView>,
     },
     ProjectRegistered(LocalProjectRecord),
+    ProjectDeleted(LocalProjectRecord),
     ProjectAddPrepared(PreparedProjectAdd),
+    ProjectRemovalPreflight(LocalProjectRemovalPreflight),
     BrowseRootsListed(BrowseRootsInfo),
     LocalDirectoryBrowsed(BrowseDirectoryPage),
     LocalDirectoryCreated {
@@ -830,4 +849,7 @@ pub trait ApplicationService: Send + Sync {
     }
     fn set_data_plane_push_sink(&self, _sink: Arc<dyn DataPlanePushSink>) {}
     fn notify_data_plane_room_changed(&self, _workspace_id: &WorkspaceId, _room: &DataPlaneRoom) {}
+    fn machine_monitor_sampler(&self) -> Option<Arc<dyn MachineMonitorSampler>> {
+        None
+    }
 }

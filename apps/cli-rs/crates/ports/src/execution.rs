@@ -555,13 +555,59 @@ pub struct ScannedFileIndex {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ProjectSubmoduleProbe {
+    pub path: String,
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_full_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectLocalMemberProbe {
+    pub is_git: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_full_name: Option<String>,
+    pub submodules: Vec<ProjectSubmoduleProbe>,
+}
+
+impl ProjectLocalMemberProbe {
+    pub fn non_git() -> Self {
+        Self {
+            is_git: false,
+            repo_full_name: None,
+            submodules: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalProjectWorktreeCleanupItem {
+    pub session_id: String,
+    pub title: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalProjectRemovalPreflight {
+    pub clean: Vec<LocalProjectWorktreeCleanupItem>,
+    pub dirty: Vec<LocalProjectWorktreeCleanupItem>,
+    pub failed: Vec<LocalProjectWorktreeCleanupItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PreparedProjectAdd {
     pub local_project_id: LocalProjectId,
     pub name: String,
     pub root_path: String,
     pub already_registered: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub inspection: Option<LocalProjectGitSummary>,
+    pub inspection: Option<ProjectLocalMemberProbe>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -704,6 +750,9 @@ pub trait WorktreePort: Send + Sync {
     fn release_worktree(&self, lease: &WorktreeLease) -> PortResult<()>;
     fn inspect_git_summary(&self, _root: &Path) -> LocalProjectGitSummary {
         LocalProjectGitSummary::non_git()
+    }
+    fn probe_local_project_member(&self, _root: &Path) -> ProjectLocalMemberProbe {
+        ProjectLocalMemberProbe::non_git()
     }
     fn list_branches(&self, _root: &Path, _query: &BranchListQuery) -> PortResult<BranchListPage> {
         Ok(BranchListPage {

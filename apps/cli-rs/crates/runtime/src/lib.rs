@@ -4,7 +4,9 @@
 pub mod actor;
 pub mod automation_runner;
 mod loro_session_runner;
+pub mod machine_monitor;
 pub mod pr_poller_runner;
+mod project_ops;
 pub mod remote_sync_runner;
 pub mod schedule_runner;
 pub mod workspace;
@@ -19,8 +21,7 @@ use automation_runner::{
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService, AttachedWorkspaceView, CapabilitySet,
     CustomCommandSpec, DaemonStatusView, HistoryTurnRecord, LocalProjectId, MachineId,
-    McpHttpEndpointConfig, PortError, PortErrorKind, PortResult, PreparedProjectAdd, ProfileId,
-    ScheduleEditPatch, SessionId, SessionRuntimeStatus, StorageLeaseMode, TerminalEventSink,
+    McpHttpEndpointConfig, PortError, PortErrorKind, PortResult, ProfileId, ScheduleEditPatch, SessionId, SessionRuntimeStatus, StorageLeaseMode, TerminalEventSink,
     TurnId, UserId, VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode, enforce_command_policy,
     enforce_query_policy,
 };
@@ -35,7 +36,8 @@ use lody_ports::{
     ArtifactRegistryPort, AutomationProgramContext, AutomationSandboxPort, AutomationStorePort,
     AutomationWaitRecord, AutomationWorkspaceScope, BackendPort, DataPlaneSyncPort, DiffStorePort,
     EnginePort, GithubPollerClientPort, HistoryPort, InboxCategory, InboxStorePort,
-    MachineIdentityPort, McpServerMount, PrPollerStorePort, PreviewCandidateRecord,
+    MachineIdentityPort, MachineMonitorSampler, McpServerMount, PrPollerStorePort,
+    PreviewCandidateRecord,
     ProjectStorePort, PtyPort, ScheduleLedgerPort, ScheduleProposalInput, ScheduleRepoPort,
     SessionRunStatus, StorageLeasePort, TerminalOpenSpec, WorktreePort,
     validate_schedule_identifier, validate_schedule_prompt, validate_schedule_rule,
@@ -91,6 +93,7 @@ pub struct DaemonDependencies {
 #[derive(Clone)]
 pub struct DaemonRuntime {
     deps: Arc<DaemonDependencies>,
+    machine_monitor: Arc<dyn MachineMonitorSampler>,
     data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
     loro_runner: Option<loro_session_runner::LoroSessionRunner>,
     mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
@@ -140,8 +143,12 @@ impl DaemonRuntime {
                 .ok()
                 .map(Arc::new)
         });
+        let machine_monitor: Arc<dyn MachineMonitorSampler> = Arc::new(
+            machine_monitor::HostMachineMonitorSampler::new(deps.machine_id.0.clone()),
+        );
         Self {
             deps: Arc::new(deps),
+            machine_monitor,
             data_plane: None,
             loro_runner: None,
             mcp_endpoint: Arc::new(RwLock::new(None)),
@@ -1153,6 +1160,12 @@ impl DaemonRuntime {
                 }
                 Ok(AppResponse::ProjectRegistered(rec))
             }
+            AppCommand::DeleteProject {
+                local_project_id, ..
+            } => {
+                let rec = project_ops::delete_project(&self.deps, &local_project_id)?;
+                Ok(AppResponse::ProjectDeleted(rec))
+            }
             AppCommand::CreateLocalDirectory { parent_path, name } => {
                 let path = self.deps.worktree.create_directory(&parent_path, &name)?;
                 Ok(AppResponse::LocalDirectoryCreated { path })
@@ -2132,22 +2145,19 @@ impl DaemonRuntime {
                 Ok(AppResponse::ProjectsListed { projects })
             }
             AppQuery::PrepareProjectAdd { root_path, inspect } => {
-                let (local_project_id, name, canonical_root) =
-                    self.deps.worktree.prepare_project_root(&root_path)?;
-                let already_registered = match self.deps.projects.list_projects() {
-                    Ok(list) => list.iter().any(|p| p.project_id == local_project_id),
-                    Err(err) if err.kind == PortErrorKind::Unavailable => false,
-                    Err(err) => return Err(err),
-                };
-                let inspection =
-                    inspect.then(|| self.deps.worktree.inspect_git_summary(&canonical_root));
-                Ok(AppResponse::ProjectAddPrepared(PreparedProjectAdd {
-                    local_project_id,
-                    name,
-                    root_path: canonical_root.to_string_lossy().into_owned(),
-                    already_registered,
-                    inspection,
-                }))
+                let prepared = project_ops::prepare_project_add(&self.deps, &root_path, inspect)?;
+                Ok(AppResponse::ProjectAddPrepared(prepared))
+            }
+            AppQuery::PreflightProjectRemoval {
+                workspace_id,
+                local_project_id,
+            } => {
+                let preflight = project_ops::preflight_project_removal(
+                    &self.deps,
+                    &workspace_id,
+                    &local_project_id,
+                )?;
+                Ok(AppResponse::ProjectRemovalPreflight(preflight))
             }
             AppQuery::ListBrowseRoots { home_dir } => {
                 let info = self.deps.worktree.list_browse_roots(&home_dir)?;
@@ -2867,5 +2877,9 @@ impl ApplicationService for DaemonRuntime {
         if let Some(runner) = &self.loro_runner {
             runner.notify_room_changed(workspace_id, room);
         }
+    }
+
+    fn machine_monitor_sampler(&self) -> Option<Arc<dyn MachineMonitorSampler>> {
+        Some(Arc::clone(&self.machine_monitor))
     }
 }

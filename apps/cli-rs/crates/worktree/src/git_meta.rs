@@ -1,7 +1,9 @@
 use crate::scan::collect_project_file_paths;
 use lody_ports::{
     BranchListPage, BranchListQuery, FileSearchResult, LocalProjectGitSummary, PortResult,
+    ProjectLocalMemberProbe, ProjectSubmoduleProbe,
 };
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -93,6 +95,84 @@ pub fn inspect_git_summary(root: &Path) -> LocalProjectGitSummary {
         current_branch,
         default_branch,
         github_repo_full_name,
+    }
+}
+
+fn is_safe_submodule_path(value: &str) -> bool {
+    !value.is_empty()
+        && value.split('/').all(|part| {
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && !part.chars().any(|c| (c as u32) < 32)
+                && !part.contains(['\\', '<', '>', ':', '"', '|', '?', '*'])
+                && !part.ends_with(['.', ' '])
+                && !part.eq_ignore_ascii_case(".git")
+        })
+}
+
+fn redact_local_submodule_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.starts_with("file://")
+        || (trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':')
+    {
+        return String::new();
+    }
+    trimmed.to_string()
+}
+
+pub fn probe_local_project_member(root: &Path) -> ProjectLocalMemberProbe {
+    let summary = inspect_git_summary(root);
+    if !summary.git {
+        return ProjectLocalMemberProbe::non_git();
+    }
+    let mut submodules = Vec::new();
+    let gitmodules_path = root.join(".gitmodules");
+    if gitmodules_path.is_file()
+        && let Some(raw) = run_git_text(
+            root,
+            &[
+                "config",
+                "--file",
+                ".gitmodules",
+                "--get-regexp",
+                "^submodule\\.",
+            ],
+        )
+    {
+        let mut by_name: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
+        for line in raw.lines() {
+            let Some((key, val)) = line.split_once(' ') else {
+                continue;
+            };
+            let Some(rest) = key.strip_prefix("submodule.") else {
+                continue;
+            };
+            if let Some(name) = rest.strip_suffix(".path") {
+                by_name.entry(name.to_string()).or_default().0 = Some(val.trim().to_string());
+            } else if let Some(name) = rest.strip_suffix(".url") {
+                by_name.entry(name.to_string()).or_default().1 = Some(val.trim().to_string());
+            }
+        }
+        for (_name, (path_opt, url_opt)) in by_name {
+            let Some(path) = path_opt.filter(|p| is_safe_submodule_path(p)) else {
+                continue;
+            };
+            let raw_url = url_opt.unwrap_or_default();
+            let repo_full_name = parse_github_repo_full_name(&raw_url);
+            submodules.push(ProjectSubmoduleProbe {
+                path,
+                url: redact_local_submodule_url(&raw_url),
+                repo_full_name,
+            });
+        }
+    }
+    ProjectLocalMemberProbe {
+        is_git: true,
+        repo_full_name: summary.github_repo_full_name,
+        submodules,
     }
 }
 

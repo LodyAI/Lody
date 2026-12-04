@@ -3,7 +3,9 @@
 mod acp_ipc;
 pub mod data_plane;
 pub mod ipc;
+mod machine_monitor_plane;
 pub mod mcp_http;
+mod project_ipc;
 pub mod runner;
 pub mod terminal;
 

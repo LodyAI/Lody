@@ -1971,6 +1971,7 @@ dependencies = [
  "clap",
  "futures-core",
  "lody-app",
+ "loro",
  "serde",
  "serde_json",
  "sha2 0.11.1",

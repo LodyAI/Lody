@@ -1,6 +1,7 @@
+use crate::machine_monitor_plane::{MachineMonitorBroadcastFn, MachineMonitorPlane};
 use lody_app::{
     DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, LocalMachineRegistration,
-    PortError, PortErrorKind, PortResult, WorkspaceId,
+    MachineMonitorSampler, PortError, PortErrorKind, PortResult, WorkspaceId,
 };
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -26,10 +27,11 @@ const HANDSHAKE_MAX_BYTES: usize = 1024;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const PRESENCE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LocalMachineDataPlaneConfig {
     pub registration: LocalMachineRegistration,
     pub workspace_owners: BTreeMap<String, String>,
+    pub machine_monitor_sampler: Option<Arc<dyn MachineMonitorSampler>>,
 }
 
 fn current_epoch_ms() -> u64 {
@@ -133,6 +135,7 @@ struct DataPlaneHub {
     rooms: Mutex<BTreeMap<(String, DataPlaneRoom), Vec<PeerSubscription>>>,
     room_push_locks: Mutex<RoomPushLockMap>,
     connections: Mutex<BTreeMap<u64, mpsc::UnboundedSender<String>>>,
+    machine_monitor: Mutex<Option<Arc<MachineMonitorPlane>>>,
     transfer_seq: AtomicU64,
 }
 
@@ -140,11 +143,17 @@ impl DataPlaneHub {
     fn new(
         sync_port: Arc<dyn DataPlaneSyncPort>,
         local_machine: Option<LocalMachineDataPlaneConfig>,
+        shutdown: Arc<Notify>,
     ) -> Arc<Self> {
         let presence_instance_id = local_machine
             .as_ref()
             .map(|cfg| generate_presence_instance_id(&cfg.registration.machine_id));
-        Arc::new(Self {
+        let monitor_setup = local_machine.as_ref().and_then(|cfg| {
+            cfg.machine_monitor_sampler
+                .as_ref()
+                .map(|s| (cfg.registration.machine_id.clone(), Arc::clone(s)))
+        });
+        let hub = Arc::new(Self {
             sync_port,
             local_machine,
             presence_instance_id,
@@ -155,8 +164,30 @@ impl DataPlaneHub {
             rooms: Mutex::new(BTreeMap::new()),
             room_push_locks: Mutex::new(BTreeMap::new()),
             connections: Mutex::new(BTreeMap::new()),
+            machine_monitor: Mutex::new(None),
             transfer_seq: AtomicU64::new(1),
-        })
+        });
+        if let Some((machine_id, sampler)) = monitor_setup {
+            let hub_weak = Arc::downgrade(&hub);
+            let broadcast: MachineMonitorBroadcastFn = Arc::new(move |ws_id, data_b64| {
+                let Some(hub) = hub_weak.upgrade() else {
+                    return;
+                };
+                let frame = json!({
+                    "type": "machine-monitor",
+                    "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+                    "workspaceId": ws_id,
+                    "dataBase64": data_b64,
+                });
+                if let Ok(mut line) = serde_json::to_string(&frame) {
+                    line.push('\n');
+                    hub.broadcast_raw(&line);
+                }
+            });
+            let plane = MachineMonitorPlane::new(machine_id, sampler, shutdown, broadcast);
+            *hub.machine_monitor.lock().expect("dp mm lock") = Some(plane);
+        }
+        hub
     }
 
     fn fire_room_changed(&self, workspace_id: &str, room: &DataPlaneRoom) {
@@ -1142,6 +1173,10 @@ async fn handle_client_line(
                     line.push('\n');
                     hub.broadcast_raw(&line);
                 }
+                let plane = hub.machine_monitor.lock().expect("dp mm lock").clone();
+                if let Some(plane) = plane {
+                    plane.handle_incoming(workspace_id, data_b64);
+                }
             }
         }
         _ => {
@@ -1216,7 +1251,7 @@ pub async fn start_local_loro_data_plane_server_with_broadcaster(
         .as_ref()
         .map(|cfg| cfg.workspace_owners.keys().cloned().collect())
         .unwrap_or_default();
-    let hub = DataPlaneHub::new(sync_port, local_machine);
+    let hub = DataPlaneHub::new(sync_port, local_machine, Arc::clone(&shutdown));
     let broadcaster = DataPlaneBroadcaster {
         hub: Arc::clone(&hub),
     };
