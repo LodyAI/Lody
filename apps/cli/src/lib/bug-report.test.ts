@@ -8,7 +8,13 @@ import {
   NATIVE_REMOTE_ERROR_CLASSES,
   NativeEngineDiagnosticsSchema,
 } from '@lody/cloud-api/native-engine-diagnostics';
-import { classifyRemoteError, recordNativeNamespace } from '@lody/shared/node/native-diagnostics';
+import type { RepoClient } from '@loro-dev/loro-repo-client';
+import {
+  classifyRemoteError,
+  collectNativeEngineDiagnostics,
+  recordNativeEvent,
+  recordNativeNamespace,
+} from '@lody/shared/node/native-diagnostics';
 import {
   BUG_REPORT_CLIENT_LOG_FILE_NAME,
   collectBugReportLogs,
@@ -243,6 +249,76 @@ describe('submitBugReportFromMachine client log', () => {
     for (const each of classes)
       expect(NativeEngineDiagnosticsSchema.safeParse(report(each)).success).toBe(true);
     expect(NativeEngineDiagnosticsSchema.safeParse(report(samples[0])).success).toBe(false);
+  });
+
+  it("accepts the engine's sync counts and every lifecycle event the device reports, and no IDs or absolute times", async () => {
+    const now = Date.parse('2026-12-04T12:00:00.000Z');
+    recordNativeNamespace('ws_sync', 'sse');
+    recordNativeEvent('hostStall', now - 60_000);
+    const client = {
+      connectionState: 'connected',
+      engineInfo: async () => ({
+        protocolVersion: 2,
+        version: '0.2.0-next.2',
+        build: 'b',
+        capabilities: ['diagnostics'],
+      }),
+      getRemoteStatus: async () => [
+        {
+          namespace: 'ws_sync',
+          remoteId: 'cloud',
+          health: 'current',
+          pendingOutbox: 0,
+          unsealedOutbox: 0,
+          sealedOutbox: 0,
+          blockedRooms: [],
+        },
+      ],
+      getDiagnostics: async () => ({
+        namespace: 'ws_sync',
+        engineStartedAtMs: now - 3_600_000,
+        liveTransport: 'sse',
+        remotes: [
+          {
+            remoteId: 'cloud',
+            liveRooms: { websocket: 0, sse: 3, longPoll: 1 },
+            websocketFallbacks: 1,
+            websocketReconnects: 2,
+            lastPullAtMs: now - 120_000,
+            lastPushAtMs: null,
+          },
+        ],
+        openFailures: {
+          decryptFailed: 1,
+          badSignature: 0,
+          unadmittedWriter: 0,
+          missingKey: 0,
+          noProvider: 0,
+        },
+      }),
+    } as unknown as RepoClient;
+    const report = await collectNativeEngineDiagnostics({
+      switch: { workspaceMeta: true, encrypted: true, source: 'environment' },
+      dataDir: path.join(os.tmpdir(), 'lody-bug-report-no-engine'),
+      workspaceId: 'ws_sync',
+      client,
+      now,
+    });
+    const [remote] = report.workspace.remotes;
+    expect(remote).toMatchObject({ lastPullMinutesAgo: 2, lastPushMinutesAgo: null });
+    expect(report.events.hostStall).toEqual({ count: 1, minutesAgo: [1] });
+    expect(NativeEngineDiagnosticsSchema.safeParse(report).success).toBe(true);
+    const withRemote = (fields: Record<string, unknown>) => ({
+      ...report,
+      workspace: { ...report.workspace, remotes: [{ ...remote, ...fields }] },
+    });
+    expect(NativeEngineDiagnosticsSchema.safeParse(withRemote({ remoteId: 'cloud' })).success).toBe(
+      false
+    );
+    expect(
+      NativeEngineDiagnosticsSchema.safeParse(withRemote({ lastPullMinutesAgo: now - 120_000 }))
+        .success
+    ).toBe(false);
   });
 
   it('keeps the report when the client log does not decode, and says so', async () => {

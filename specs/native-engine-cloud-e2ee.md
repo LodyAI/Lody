@@ -190,7 +190,7 @@ reversible.
   Local builds make no product-cloud request and have no remote switch.
 - _Diagnostics._ The machine bug report gains a native engine section: the switch
   and its source; the engine version and connection state; host launches,
-  takeovers, disconnects, reconnects, migration and write-back failures, with
+  takeovers, disconnects, reconnects, stalls, migration and write-back failures, with
   whole minutes since the latest ones; the host's hardening records; and, for the
   reported workspace, the live transport requested and each remote's health,
   pending, sealed and unsealed outbox rows, blocked rooms, open failures and the
@@ -198,8 +198,12 @@ reversible.
   `other`, classified on the device; the error's text is never sent). It
   holds only counts, minutes, states and short codes, never IDs, absolute times,
   key material, plaintext, tokens, URLs or free-text errors. Encrypted
-  workspaces' reports carry this section alone (section 6). The live transport in use, WebSocket-to-SSE fallbacks, the last
-  successful sync and cumulative open failures need SDK additions.
+  workspaces' reports carry this section alone (section 6). From the engine's
+  sync counters (0.2.0-next.2) it also reports each remote's live rooms by the
+  transport they actually use, WebSocket-to-SSE fallbacks and WebSocket
+  reconnects, whole minutes since its last successful pull and push, and the
+  workspace's open failures by reason (decryption, signature, unadmitted writer,
+  missing key, no provider). An engine without them leaves these out.
 
 ### 5. Encrypted workspaces: the engine does the crypto
 
