@@ -1,7 +1,6 @@
 import {
   deviceIdOf,
-  deviceTransportKey,
-  historicalContentIdentity,
+  historicalDeviceIdentity,
   type DeviceKind,
   type Role,
 } from '@lody/e2ee-core/protocol';
@@ -88,9 +87,8 @@ export function ledgerOverview(history: VerifiedLedgerHistory): LedgerOverview {
   const actorOf = (signer: ReadableSigner) => {
     const membership = deviceMember.get(bytesToHex(signer.toBytes()));
     if (membership !== undefined) return label(membership);
-    const identity = Result.flatMap(deviceTransportKey(history.view, signer), (key) =>
-      historicalContentIdentity(history.view, key)
-    );
+    // Verified state keeps every historical device's deviceId and membership.
+    const identity = historicalDeviceIdentity(history.view, signer);
     return Result.isFailure(identity)
       ? null
       : label(bytesToHex(identity.success.memberInstance.toBytes()));
@@ -98,9 +96,7 @@ export function ledgerOverview(history: VerifiedLedgerHistory): LedgerOverview {
   /** The revoked device and, when its admission or content identity is known, its member. */
   const revoked = (target: import('@lody/e2ee-core/protocol').Bytes.DeviceId) => {
     const device = bytesToHex(target.toBytes());
-    const identity = Result.flatMap(deviceTransportKey(history.view, target), (key) =>
-      historicalContentIdentity(history.view, key)
-    );
+    const identity = historicalDeviceIdentity(history.view, target);
     const owner =
       deviceMember.get(device) ??
       (Result.isSuccess(identity)

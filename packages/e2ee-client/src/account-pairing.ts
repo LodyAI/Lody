@@ -20,6 +20,8 @@ import {
   formatPairingString,
   hashRecordBytes,
   evidenceKeyBundle,
+  deviceIdOf,
+  possessionDigestOf,
   pairingApprovalTag,
   pairingRequestDigest,
   pairingRequestTag,
@@ -61,6 +63,20 @@ const WORKSPACE_CONCURRENCY = 4;
 /** The new device's Ed25519 transport key, from the row's evidence (validated on decode). */
 const rowTransportKey = (row: PairingRequestRow): Uint8Array =>
   Result.getOrThrow(evidenceKeyBundle(row.possessionEvidence)).transportPublicKey;
+/**
+ * The approver journal key of a row: its deviceId followed by its `possessionDigest`.
+ * Evidence signatures are randomized, so a later request for the same keys carries new
+ * evidence and needs its own admission; a journaled record is only ever resubmitted
+ * with the exact evidence its digest binds.
+ */
+const rowAdmissionKey = (row: PairingRequestRow): Uint8Array => {
+  const id = deviceIdOf(Result.getOrThrow(evidenceKeyBundle(row.possessionEvidence)));
+  const digest = possessionDigestOf(row.possessionEvidence).toBytes();
+  const key = new Uint8Array(id.length + digest.length);
+  key.set(id);
+  key.set(digest, id.length);
+  return key;
+};
 
 /**
  * The hash an approval row binds for each admitted workspace, and that the new device
@@ -299,7 +315,8 @@ export interface AccountPairingRequestRecord {
   readonly direction: string;
   readonly expiresAt: number;
 }
-/** One journaled admission, keyed by workspace and the new device's signing key. */
+/** One journaled admission, keyed by workspace and the admission key: the new device's
+ * deviceId followed by the row evidence's `possessionDigest` (128 hex characters). */
 export interface AccountPairingAdmissionRecord {
   readonly workspaceId: string;
   readonly signingKey: string;
@@ -1081,7 +1098,7 @@ export function makeAccountPairing(input: {
               [];
             for (const item of selected) {
               const { workspace, row } = item!;
-              const existing = yield* sql(admission(workspace.workspaceId, rowTransportKey(row)));
+              const existing = yield* sql(admission(workspace.workspaceId, rowAdmissionKey(row)));
               if (existing) {
                 if (existing.genesis !== hex(workspace.genesis))
                   return yield* Effect.fail(fail('corrupt'));
@@ -1156,7 +1173,7 @@ export function makeAccountPairing(input: {
               yield* sql(
                 store.insertAdmission({
                   workspaceId: workspace.workspaceId,
-                  signingKey: hex(rowTransportKey(row)),
+                  signingKey: hex(rowAdmissionKey(row)),
                   genesis: hex(workspace.genesis),
                   lookupId,
                   requestId: signed.success.requestId,
@@ -1172,7 +1189,7 @@ export function makeAccountPairing(input: {
             }[] = [];
             for (const item of selected) {
               const { workspace, row } = item!;
-              const journaled = yield* sql(admission(workspace.workspaceId, rowTransportKey(row)));
+              const journaled = yield* sql(admission(workspace.workspaceId, rowAdmissionKey(row)));
               // Not signed in this pass; its outcome is already recorded.
               if (!journaled) continue;
               toAppend.push({ workspace, row, journaled });

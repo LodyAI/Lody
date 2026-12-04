@@ -276,12 +276,12 @@ describe('e2ee-ledger-verification', () => {
         stateDigest: '00'.repeat(32),
       })
     ).toEqual({ kind: 'theirs-older', version: 1, prefixConfirmed: true });
-    // Retained v7 state keeps transport keys only for active devices, and core offers no
-    // deviceId-to-membership lookup, so a device revoked in the unloaded range has no owner.
+    // Retained v7 state keeps every historical device's deviceId and membership, so a
+    // device revoked in the unloaded range still shows its owner.
     expect(ledgerOverview(loaded).events[1]).toMatchObject({
       type: 'revokeDevice',
       actor: { membershipId: '0a'.repeat(16) },
-      owner: null,
+      owner: { membershipId: '0a'.repeat(16) },
     });
     expect(() => hostLedgerHistory({ ...received, recordPositions: [0, 0] })).toThrow(
       'incomplete-local'
