@@ -327,7 +327,8 @@ export const mapV2AvailableCommands = (
 export const mapV2AuthMethod = (rawMethod: v2.AuthMethod): DomainAuthMethod => {
   const raw = rawMethod as Record<string, unknown>;
   const type = typeof raw.type === 'string' ? raw.type : 'agent';
-  const id = typeof raw.id === 'string' ? raw.id : type;
+  const id =
+    typeof raw.methodId === 'string' ? raw.methodId : typeof raw.id === 'string' ? raw.id : type;
   const name = typeof raw.name === 'string' ? raw.name : id;
   return {
     id,

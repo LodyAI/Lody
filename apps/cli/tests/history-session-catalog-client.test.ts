@@ -15,6 +15,7 @@ import {
   dedupeHistorySessionsById,
   listPaginatedHistorySessions,
   requestHistorySessionReplay,
+  requestHistorySessionReplayV2,
   resolveHistoryACPProcessLaunch,
   listHistorySessionsForLocalProject,
 } from '../src/lib/history-session-catalog-client';
@@ -300,6 +301,49 @@ describe('requestHistorySessionReplay', () => {
       acpSessionId,
       modelId: 'model-a',
       configOptionValues: { model: 'model-a' },
+    });
+  });
+
+  it('replays V2 sessions via resumeSession(replayFrom: start), closes the temporary session, and extracts runtime config', async () => {
+    const resumeSession = vi.fn(async () => ({
+      configOptions: [
+        {
+          configId: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'v2-pro',
+          options: [{ value: 'v2-pro', name: 'V2 Pro' }],
+        },
+      ],
+    }));
+    const closeSession = vi.fn(async () => ({}));
+    const request = vi.fn(async () => ({}));
+
+    const runtimeConfig = await requestHistorySessionReplayV2({
+      provider: { cliType: 'builtin', agentType: 'codex' },
+      acpSessionId,
+      cwd: '/repo/project',
+      connection: { resumeSession, closeSession, request } as never,
+      initResponse: {
+        protocolVersion: 2,
+        info: { name: 'codex-v2', version: '2.0.0' },
+        capabilities: { session: {} },
+      } as never,
+    });
+
+    expect(request).not.toHaveBeenCalled();
+    expect(resumeSession).toHaveBeenCalledWith({
+      sessionId: acpSessionId,
+      cwd: '/repo/project',
+      mcpServers: [],
+      replayFrom: { type: 'start' },
+    });
+    expect(closeSession).toHaveBeenCalledWith({ sessionId: acpSessionId });
+    expect(runtimeConfig).toEqual({
+      acpSessionId,
+      modelId: 'v2-pro',
+      configOptionValues: { model: 'v2-pro' },
     });
   });
 });

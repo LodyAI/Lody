@@ -2,11 +2,23 @@ import type { ChildProcess } from 'child_process';
 import path from 'path';
 import * as fs from 'fs/promises';
 import * as acp from '@agentclientprotocol/sdk/unstable';
+import type * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import { ndJsonStream, type Stream } from '@agentclientprotocol/sdk/unstable';
 import type { SessionInfo } from '@agentclientprotocol/sdk/unstable';
-import { connectV1WireDriver, type V1WireConnection } from '@/agent/drivers/v1/v1-driver';
+import {
+  negotiateWireDriverOnStream,
+  type NegotiatedWireHandshake,
+} from '@/agent/drivers/negotiate-connection';
+import type { V1WireConnection } from '@/agent/drivers/v1/v1-driver';
+import type { V2WireConnection } from '@/agent/drivers/v2/v2-driver';
+import {
+  asKnownV2,
+  projectV2NotificationToLegacyNotifications,
+  toLegacyConfigOptions,
+} from '@/agent/drivers/v2/v2-event-mapper';
 
 import {
+  daemonProtocolVersionCache,
   spawnAcpProcess,
   prepareAcpProcessEnvironmentLegacy,
   terminateAcpProcessTree,
@@ -83,21 +95,55 @@ async function withTimeout<T>(promise: Promise<T>, label: string): Promise<T> {
 
 class AcpReplayCollectorClient {
   readonly notifications: AcpSessionNotification[] = [];
+  private readonly seenV2ToolCallIds = new Set<string>();
+  private replayCompleted = false;
+  private replayCompleteWaiters: Array<() => void> = [];
 
   async requestPermission(): Promise<acp.RequestPermissionResponse> {
+    return { outcome: { outcome: 'cancelled' } };
+  }
+
+  async v2RequestPermission(): Promise<v2.RequestPermissionResponse> {
     return { outcome: { outcome: 'cancelled' } };
   }
 
   async sessionUpdate(params: acp.SessionNotification): Promise<void> {
     this.notifications.push(parseSessionNotification(params));
   }
+
+  async v2SessionUpdate(params: v2.UpdateSessionNotification): Promise<void> {
+    const known = asKnownV2(params.update);
+    if (known.sessionUpdate === 'replay_complete') {
+      this.replayCompleted = true;
+      for (const resolve of this.replayCompleteWaiters.splice(0)) {
+        resolve();
+      }
+      return;
+    }
+    const projected = projectV2NotificationToLegacyNotifications(params, this.seenV2ToolCallIds);
+    for (const notification of projected) {
+      this.notifications.push(parseSessionNotification(notification));
+    }
+  }
+
+  waitForV2ReplayComplete(timeoutMs = 250): Promise<void> {
+    if (this.replayCompleted) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, timeoutMs);
+      this.replayCompleteWaiters.push(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
 }
 
 type HistoryAcpConnection = {
   agentProcess: ChildProcess;
-  connection: V1WireConnection;
+  handshake: NegotiatedWireHandshake;
   collector: AcpReplayCollectorClient;
-  initResponse: acp.InitializeResponse;
 };
 
 function getProviderLabel(provider: LocalProjectHistoryProvider): string {
@@ -215,10 +261,6 @@ async function createHistoryAcpConnection(args: {
       const input = createStdinWritableStream(agentProcess.stdin);
       const stream: Stream = ndJsonStream(input, output);
       const collector = new AcpReplayCollectorClient();
-      const connection = connectV1WireDriver(stream, {
-        sessionUpdate: (params) => collector.sessionUpdate(params),
-        requestPermission: () => collector.requestPermission(),
-      });
       const monitor = createAcpStartupMonitor(
         {
           onExit: (listener) => {
@@ -239,23 +281,48 @@ async function createHistoryAcpConnection(args: {
       );
 
       try {
-        const initResponse = await withTimeout(
+        const handshake = await withTimeout(
           Promise.race([
             monitor.abortPromise,
-            connection.initialize({
-              protocolVersion: acp.PROTOCOL_VERSION,
-              clientCapabilities: {
-                terminal: false,
-                fs: {
-                  readTextFile: false,
-                  writeTextFile: false,
+            negotiateWireDriverOnStream({
+              target: stream,
+              v2InitRequest: {
+                protocolVersion: 2,
+                info: { name: 'lody-history-sync', title: 'Lody', version: '2.0.0' },
+                capabilities: {},
+              },
+              v1InitRequest: {
+                protocolVersion: acp.PROTOCOL_VERSION,
+                clientCapabilities: {
+                  terminal: false,
+                  fs: {
+                    readTextFile: false,
+                    writeTextFile: false,
+                  },
                 },
               },
+              v2Callbacks: {
+                sessionUpdate: (params) => collector.v2SessionUpdate(params),
+                requestPermission: () => collector.v2RequestPermission(),
+              },
+              v1Callbacks: {
+                sessionUpdate: (params) => collector.sessionUpdate(params),
+                requestPermission: () => collector.requestPermission(),
+              },
+              ...(launch.capabilitySourceVersion
+                ? {
+                    versionCache: daemonProtocolVersionCache,
+                    cacheKey: {
+                      agentIdentityKey: `${args.provider.cliType}:${args.provider.agentType}`,
+                      versionKey: launch.capabilitySourceVersion,
+                    },
+                  }
+                : {}),
             }),
           ]),
           `${getProviderLabel(args.provider)} ACP initialize`
         );
-        return { agentProcess, connection, collector, initResponse };
+        return { agentProcess, handshake, collector };
       } catch (error) {
         await terminateHistoryAcpProcess(agentProcess, args.logger, args.provider);
         throw monitor.resolveError(error);
@@ -293,16 +360,74 @@ export type HistorySessionCatalogPage = {
 };
 
 type HistoryReplayConnection = Pick<V1WireConnection, 'loadSession' | 'request'>;
+type HistoryReplayV2Connection = Pick<
+  V2WireConnection,
+  'resumeSession' | 'closeSession' | 'request'
+>;
 
-function getLodyReadSessionHistoryMethod(initResponse: acp.InitializeResponse): string | null {
-  const meta = initResponse.agentCapabilities?._meta;
+function extractLodyHistoryMethodFromMeta(meta: unknown): string | null {
   if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return null;
-  const lody = (meta as Record<string, unknown>).lody;
+  const record = meta as Record<string, unknown>;
+  const namespaced = record['ai.lody/session_history'];
+  if (namespaced && typeof namespaced === 'object' && !Array.isArray(namespaced)) {
+    if ((namespaced as Record<string, unknown>).version === 1) {
+      return LODY_EXTENSION_METHODS.sessionHistoryRead;
+    }
+  }
+  const lody = record.lody;
   if (!lody || typeof lody !== 'object' || Array.isArray(lody)) return null;
   const capability = (lody as Record<string, unknown>).sessionHistory;
   if (!capability || typeof capability !== 'object' || Array.isArray(capability)) return null;
-  const record = capability as Record<string, unknown>;
-  return record.version === 1 ? LODY_EXTENSION_METHODS.sessionHistoryRead : null;
+  return (capability as Record<string, unknown>).version === 1
+    ? LODY_EXTENSION_METHODS.sessionHistoryRead
+    : null;
+}
+
+function getLodyReadSessionHistoryMethod(initResponse: acp.InitializeResponse): string | null {
+  return extractLodyHistoryMethodFromMeta(initResponse.agentCapabilities?._meta);
+}
+
+export async function requestHistorySessionReplayV2(args: {
+  provider: LocalProjectHistoryProvider;
+  acpSessionId: ACPSessionId;
+  cwd: string;
+  connection: HistoryReplayV2Connection;
+  initResponse: v2.InitializeResponse;
+  waitForReplayComplete?: () => Promise<void>;
+}): Promise<SessionAcpRuntimeConfigPatch | undefined> {
+  const method = extractLodyHistoryMethodFromMeta(args.initResponse.capabilities?._meta);
+  if (method) {
+    await withTimeout(
+      args.connection.request(method, {
+        sessionId: args.acpSessionId,
+      }),
+      `${getProviderLabel(args.provider)} ACP V2 session history read (${args.acpSessionId})`
+    );
+    return undefined;
+  }
+
+  if (!args.initResponse.capabilities?.session) {
+    throw new Error(
+      `${getProviderLabel(args.provider)} ACP V2 agent does not advertise capabilities.session`
+    );
+  }
+  const response = await withTimeout(
+    args.connection.resumeSession({
+      sessionId: args.acpSessionId,
+      cwd: args.cwd,
+      mcpServers: [],
+      replayFrom: { type: 'start' },
+    }),
+    `${getProviderLabel(args.provider)} ACP V2 resumeSession (${args.acpSessionId})`
+  );
+  if (args.waitForReplayComplete) {
+    await args.waitForReplayComplete();
+  }
+  await args.connection.closeSession({ sessionId: args.acpSessionId }).catch(() => {});
+  const legacyOptions = toLegacyConfigOptions(
+    response.configOptions ?? []
+  ) as unknown as acp.SessionConfigOption[];
+  return getAcpRuntimeConfigPatchFromOptions(args.acpSessionId, legacyOptions);
 }
 
 export async function requestHistorySessionReplay(args: {
@@ -401,30 +526,72 @@ export async function listHistorySessionsForLocalProject(args: {
   const requiredSessionIds = new Set(args.requiredSessionIds);
 
   for (const cwd of queryPaths) {
-    const { agentProcess, connection, initResponse } = await createHistoryAcpConnection({
+    const { agentProcess, handshake } = await createHistoryAcpConnection({
       provider: args.provider,
       workdir: cwd,
       logger: args.logger,
     });
     try {
-      if (!initResponse.agentCapabilities?.sessionCapabilities?.list) {
-        throw new Error(
-          `${getProviderLabel(args.provider)} ACP agent does not advertise sessionCapabilities.list`
+      if (handshake.protocolVersion === 2) {
+        if (!handshake.initResponse.capabilities?.session) {
+          throw new Error(
+            `${getProviderLabel(args.provider)} ACP V2 agent does not advertise capabilities.session`
+          );
+        }
+        const v2Conn = handshake.connection;
+        const hasArchiveFilter = handshake.initResponse.capabilities.session.archive != null;
+        const sessions = await listPaginatedHistorySessions(
+          cwd,
+          async ({ cursor }) => {
+            const res = await withTimeout(
+              v2Conn.listSessions({
+                cwd,
+                ...(cursor ? { cursor } : {}),
+                ...(hasArchiveFilter ? { archived: 'exclude' } : {}),
+              }),
+              `${getProviderLabel(args.provider)} ACP V2 listSessions (${cwd})`
+            );
+            return {
+              sessions: res.sessions.map(
+                (item) =>
+                  ({
+                    sessionId: item.sessionId,
+                    cwd: item.cwd,
+                    ...(item.title != null ? { title: item.title } : {}),
+                    ...(item.updatedAt != null ? { updatedAt: item.updatedAt } : {}),
+                    ...(item._meta ? { _meta: item._meta } : {}),
+                  }) as SessionInfo
+              ),
+              nextCursor: res.nextCursor ?? null,
+            };
+          },
+          { maxSessions: maxSessionsPerPath, requiredSessionIds }
         );
-      }
-      const sessions = await listPaginatedHistorySessions(
-        cwd,
-        async ({ cursor }) =>
-          withTimeout(
-            connection.listSessions({ cwd, cursor }),
-            `${getProviderLabel(args.provider)} ACP listSessions (${cwd})`
-          ),
-        { maxSessions: maxSessionsPerPath, requiredSessionIds }
-      );
-      for (const session of sessions) {
-        bySessionId.set(session.sessionId, session);
+        for (const session of sessions) {
+          bySessionId.set(session.sessionId, session);
+        }
+      } else {
+        if (!handshake.initResponse.agentCapabilities?.sessionCapabilities?.list) {
+          throw new Error(
+            `${getProviderLabel(args.provider)} ACP agent does not advertise sessionCapabilities.list`
+          );
+        }
+        const v1Conn = handshake.connection;
+        const sessions = await listPaginatedHistorySessions(
+          cwd,
+          async ({ cursor }) =>
+            withTimeout(
+              v1Conn.listSessions({ cwd, cursor }),
+              `${getProviderLabel(args.provider)} ACP listSessions (${cwd})`
+            ),
+          { maxSessions: maxSessionsPerPath, requiredSessionIds }
+        );
+        for (const session of sessions) {
+          bySessionId.set(session.sessionId, session);
+        }
       }
     } finally {
+      handshake.connection.close();
       await terminateHistoryAcpProcess(agentProcess, args.logger, args.provider);
     }
   }
@@ -445,20 +612,30 @@ export async function loadHistorySessionReplay(args: {
   runtimeConfig?: SessionAcpRuntimeConfigPatch;
 }> {
   const cwd = path.resolve(args.rootPath);
-  const { agentProcess, connection, collector, initResponse } = await createHistoryAcpConnection({
+  const { agentProcess, handshake, collector } = await createHistoryAcpConnection({
     provider: args.provider,
     workdir: cwd,
     logger: args.logger,
   });
 
   try {
-    const runtimeConfig = await requestHistorySessionReplay({
-      provider: args.provider,
-      acpSessionId: args.acpSessionId,
-      cwd,
-      connection,
-      initResponse,
-    });
+    const runtimeConfig =
+      handshake.protocolVersion === 2
+        ? await requestHistorySessionReplayV2({
+            provider: args.provider,
+            acpSessionId: args.acpSessionId,
+            cwd,
+            connection: handshake.connection,
+            initResponse: handshake.initResponse,
+            waitForReplayComplete: () => collector.waitForV2ReplayComplete(),
+          })
+        : await requestHistorySessionReplay({
+            provider: args.provider,
+            acpSessionId: args.acpSessionId,
+            cwd,
+            connection: handshake.connection,
+            initResponse: handshake.initResponse,
+          });
     return { notifications: collector.notifications, runtimeConfig };
   } catch (error) {
     const message = `Failed to load ${getProviderLabel(args.provider)} session ${
@@ -466,6 +643,7 @@ export async function loadHistorySessionReplay(args: {
     }: ${formatErrorMessage(error)}`;
     throw new Error(message, { cause: error });
   } finally {
+    handshake.connection.close();
     await terminateHistoryAcpProcess(agentProcess, args.logger, args.provider);
   }
 }

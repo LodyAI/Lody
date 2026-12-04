@@ -52,6 +52,11 @@ export interface V1WireConnection extends WireConnectionHandle {
     params: acp.InitializeRequest,
     options?: SendRequestOptions
   ): Promise<acp.InitializeResponse>;
+  authenticate(
+    params: acp.AuthenticateRequest,
+    options?: SendRequestOptions
+  ): Promise<acp.AuthenticateResponse>;
+  logout(params?: acp.LogoutRequest, options?: SendRequestOptions): Promise<acp.LogoutResponse>;
   newSession(
     params: acp.NewSessionRequest,
     options?: SendRequestOptions
@@ -234,6 +239,9 @@ export const connectV1WireDriver: V1WireConnector = (
       conn.agent.notify<Params>(method, params),
     initialize: (params, options) =>
       conn.agent.request(acp.methods.agent.initialize, params, options),
+    authenticate: (params, options) =>
+      conn.agent.request(acp.methods.agent.authenticate, params, options),
+    logout: (params = {}, options) => conn.agent.request(acp.methods.agent.logout, params, options),
     newSession: (params, options) =>
       conn.agent.request(acp.methods.agent.session.new, params, options),
     loadSession: (params, options) =>

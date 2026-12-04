@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import * as acp from '@agentclientprotocol/sdk';
+import * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import { ACP_AUTHORIZATION_URL_MAX_LENGTH, type AgentConfigMeta } from '@lody/shared';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -1269,6 +1270,106 @@ describe('AcpAuthenticationManager', () => {
       );
     }
   );
+
+  it('authenticates against an ACP v2 agent using auth/login and connection-scoped elicitation', async () => {
+    const child = createFakeChild();
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    child.stdin = stdin;
+    child.stdout = stdout;
+    child.stderr = new PassThrough();
+
+    const loggedInMethod = createDeferred<string>();
+    const elicitationReply = createDeferred<v2.CreateElicitationResponse>();
+
+    const v2Agent = v2
+      .agent({ name: 'v2-auth-agent', version: '2.0.0' })
+      .onRequest(v2.methods.agent.initialize, async ({ params }) => {
+        expect(params.protocolVersion).toBe(2);
+        expect(params.capabilities?.auth?.terminal).toBeUndefined();
+        return {
+          protocolVersion: 2,
+          info: { name: 'v2-auth-agent', version: '2.0.0' },
+          authMethods: [{ methodId: 'v2-api-key', name: 'V2 API Key', type: 'agent' }],
+        };
+      })
+      .onRequest(v2.methods.agent.auth.login, async ({ params, client, requestId }) => {
+        const reply = await client.request(v2.methods.client.elicitation.create, {
+          mode: 'form',
+          requestId,
+          message: 'Enter V2 API Key',
+          requestedSchema: {
+            type: 'object',
+            properties: {
+              apiKey: {
+                type: 'string',
+                title: 'API Key',
+                _meta: { secret: true },
+              },
+            },
+            required: ['apiKey'],
+          },
+        });
+        elicitationReply.resolve(reply);
+        if (reply.action !== 'accept') {
+          throw new v2.RequestError(-32000, 'Login declined');
+        }
+        loggedInMethod.resolve(params.methodId);
+        return {};
+      });
+
+    v2Agent.connect(
+      acp.ndJsonStream(createStdinWritableStream(stdout), createStdoutReadableStream(stdin))
+    );
+
+    const formReceived = createDeferred<{ interactionId: string }>();
+    const manager = new AcpAuthenticationManager(createSilentLogger(), {
+      nodeProcess: fakeNodeProcess(vi.fn(() => child)),
+      resolveLoginShellEnv: async () => ({}),
+    });
+
+    const authentication = manager.authenticate({
+      requestId: 'auth-v2-login',
+      cliType: 'custom',
+      agentType: 'v2-custom-auth',
+      customAcp: { command: '/test/v2-custom-acp', args: [] },
+      onProgress: (event) => {
+        if (event.status === 'input-required') {
+          expect(event.form.fields).toEqual([
+            { id: 'apiKey', type: 'secret', label: 'API Key', required: true },
+          ]);
+          formReceived.resolve({ interactionId: event.interactionId });
+        }
+      },
+    });
+
+    const { interactionId } = await Promise.race([
+      formReceived.promise,
+      authentication.then((early) => {
+        throw new Error(`Authentication settled before elicitation: ${JSON.stringify(early)}`);
+      }),
+    ]);
+    expect(
+      manager.submitAuthenticationInput(
+        'auth-v2-login',
+        interactionId,
+        JSON.stringify({
+          action: 'accept',
+          content: { apiKey: 'sk-v2-secret' },
+        })
+      )
+    ).toEqual({ success: true, disposition: 'input-accepted' });
+
+    await expect(elicitationReply.promise).resolves.toEqual({
+      action: 'accept',
+      content: { apiKey: 'sk-v2-secret' },
+    });
+    await expect(loggedInMethod.promise).resolves.toBe('v2-api-key');
+    await expect(authentication).resolves.toEqual({
+      success: true,
+      disposition: 'authenticated',
+    });
+  });
 });
 
 describe('probeBuiltinAuthentication', () => {
