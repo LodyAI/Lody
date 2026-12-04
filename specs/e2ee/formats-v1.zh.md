@@ -797,30 +797,57 @@ ExecutionIntentV2SigningBytes =
 
 由设备 `signingPublicKey` 签名（ECDSA-P384/SHA-384 low-S，`96 B`，§2.4）。
 
-**按意图类型区分的规范 `contentDigest`（`32 B`）：**
-所有规范 JSON 投影均递归省略 `undefined` 属性，按排序后的条目经 `Object.fromEntries` 重建对象并调用 `JSON.stringify` 序列化为紧凑 UTF-8（无多余空白），再取 `SHA-256`（`packages/shared/src/e2ee-execution-intent.ts` `canonicalIntentJson`）。由于 `Object.fromEntries` + `JSON.stringify` 遵循 ECMAScript 自有属性枚举顺序（`OrdinaryOwnPropertyKeys`），最终输出的键顺序为：
-1. 数组索引键——即 `0` 到 `2^32 - 2`（`"0"` 到 `"4294967294"`，除 `"0"` 外无前导零）的规范十进制字符串——排在前面，按**数值升序**；
-2. 其余所有键按 **UTF-16 码元升序**（`a < b`）。
-- **`kind = 1`（`memberInput`）与 `kind = 2`（`machineInput`）**（`packages/shared/src/e2ee-execution-intent.ts` `turnExecutionContent`）：
-  对 `inputConfig` 执行旧版 ACP 配置规范化与 `SessionHistoryInputConfigSchema` 解析，去掉 `resume`（存在 `queuedInputEvidence` 时解析之），对下述投影求哈希：
-  ```text
-  SHA-256(utf8(canonicalJson({
-    v: 1,
-    input: <不含 resume 的所选输入，或解析后的 queuedInputEvidence>,
-    derivedFrom?: <存在时包含>,
-    scheduleRun?: <存在时包含>,
-  })))
-  ```
-- **`kind = 3`（`scheduleDeclaration`）**（`packages/shared/src/schedule-registry.ts` `scheduleDefinitionFingerprint`）：
-  校验 `definition`、`prompt` 与可选 `message`，从 `definition` 中去掉外观字段（`title`、`createdAt`、`updatedAt`、`createdBy`），对下述投影求哈希：
-  ```text
-  SHA-256(utf8(canonicalJson({
-    definition: <去掉 title/createdAt/updatedAt/createdBy 后的执行定义>,
-    prompt: <字符串>,
-    message?: <存在时包含>,
-  })))
-  ```
-*（测试向量要求：执行意图向量必须从原始输入或定时任务对象出发，按上述规范 JSON 规则计算 `contentDigest`，不得直接给出预计算摘要；且必须覆盖键序边界用例：`"2"` 排在 `"10"` 之前、`"01"`（非数组索引，作为普通字符串排在数组索引之后），以及 `"4294967294"`（`2^32 - 2`，数组索引）与 `"4294967295"`（`2^32 - 1`，非数组索引）。）*
+**规范 JSON 与数字序列化（可供独立实现的自包含规则）：**
+所有规范 JSON 投影（`canonicalIntentJson` / `canonicalScheduleJson`）均先做一次 JSON 往返（递归省略 `undefined` 属性，非有限数转为 `null`），按排序键经 `Object.fromEntries` 重建对象并调用紧凑 UTF-8 `JSON.stringify`（无多余空白），再取 `SHA-256`：
+1. **键顺序（ECMAScript `OrdinaryOwnPropertyKeys`）：**
+   - 数组索引键——`0` 到 `2^32 - 2`（`"0"` 到 `"4294967294"`，除 `"0"` 外无前导零）的规范十进制字符串——排在前面，按**数值升序**；
+   - 其余所有键按 **UTF-16 码元升序**（`a < b`）。
+2. **数字编码规则（ECMAScript `Number::toString` / IEEE-754 binary64）：** 所有 JSON 数字均先按 IEEE-754 双精度浮点数（`Number`）表示，再按 ECMAScript `Number::toString`（RFC 8785 / ES `JSON.stringify`）格式化；特别地，超过 `2^53 - 1` 的整数会先舍入到最近的 binary64 值再输出——例如 `1000000000000000128` 必须输出为 **`1000000000000000100`**——`-0` 输出为 `0`。
+
+**按意图类型区分的规范 `contentDigest`（`32 B`）与签名主体字段：**
+
+- **`kind = 1`（`memberInput`）与 `kind = 2`（`machineInput`）**（对应 `turnExecutionContent` / `queuedInputEvidence` 的自包含规则）：
+  - **签名主体字段：** `targetMachineId` = 目标机器 `machineId`（非空）；`scope` = `sessionId`；`messageId` = turn ID。
+  - **第 1 步——旧版 ACP 配置规范化（`normalizeLegacyAcpSessionConfig`）：** 要求 `inputConfig` 为普通 JSON 对象（非 `null`、非数组，否则不可执行）。浅拷贝并**删除 `chatMode`**；对 `cliType` 与 `agentType` 去首尾空白。若缺少 `cliType` 且 `agentType` 为旧版内置值（`"claude"` 或 `"codex"`），默认补 `cliType = "builtin"`；若 `cliType` 为旧版内置值且缺少 `agentType`，设为 `cliType = "builtin"`、`agentType = <原 cliType>`；若两者均为旧版内置值，设为 `cliType = "builtin"` 并保留 `agentType`。
+  - **第 2 步——历史模式裁剪（`SessionHistoryInputConfigSchema`）：** 解析通过时仅保留已知轮次配置字段 `{ prompt, inputBlocks, cliType, agentType, modeId, modelId, configOptionValues, memory, mcpServerIds, agentRoleId, agentRoleRevision, agentRoleSnapshot, issuePRMentions, resume, chainDepth, _lodyDeliveryKind, _lodyAutomation }`，删除其余未知键。
+  - **第 3 步——输入投影（`queuedInputEvidence`）：** 当且仅当 `cliType` 为合法 `AgentConfigCliType`、去空白后的 `agentType` 非空，且规范化后的 `inputBlocks` 至少包含 `1` 个块时生效：
+    - 若 `inputBlocks` 缺失或为空且 `prompt.trim()` 非空，自动生成 **`inputBlocks = [{ type: "text", text: prompt.trim() }]`**；对文本块去首尾空白（丢弃纯空白块并向左重锚 `spans` 偏移量）；拒绝非法的本地附件块。
+    - 投影为 `{ prompt, inputBlocks, cliType, agentType, modeId, modelId, configOptionValues, memory, mcpServerIds, agentRoleId, agentRoleRevision, agentRoleSnapshot, issuePRMentions, _lodyAutomation }`，并执行以下精确字段规则：
+      - **删除** `resume`、`chainDepth` 与 `_lodyDeliveryKind`；
+      - 缺失 `prompt` 时由规范化 `inputBlocks` 的文本预览补齐；
+      - `configOptionValues` 为空对象 `{}` 时省略；`mcpServerIds` 缺失或为空数组 `[]` 时统一省略（使两者摘要一致）；
+      - 保留 `agentRoleId`（含显式 `null`），仅当 `agentRoleId` 为非空字符串时保留 `agentRoleRevision`，仅当 `agentRoleSnapshot.id === agentRoleId` 且 `agentRoleSnapshot.revision === agentRoleRevision` 时保留 `agentRoleSnapshot`。
+  - **第 4 步——机器预备输入回退：** 若第 3 步不满足（例如省略了 `cliType` 或 `agentType`、交由会话决定 agent），禁止作为 `kind = 1`（`memberInput`）签名；`kind = 2`（`machineInput`）直接使用第 2 步对象并仅删除 `resume`。
+  - **第 5 步——求哈希：**
+    ```text
+    SHA-256(utf8(canonicalJson({
+      v: 1,
+      input: <第 3 步投影（存在时），否则为第 4 步对象>,
+      derivedFrom?: <非 undefined 时包含>,
+      scheduleRun?: <非 undefined 时包含>,
+    })))
+    ```
+
+- **`kind = 3`（`scheduleDeclaration`）**（对应 `scheduleDeclarationSubject` / `scheduleDefinitionFingerprint` 的自包含规则）：
+  - **签名主体字段：** `targetMachineId = document.definition.machineId`；`scope = document.definition.scheduleId`；`messageId = manualRunKey ? "manual:" + manualRunKey : "definition"`。
+  - **哈希前校验与组合约束（必须全部通过）：**
+    1. 按 `ScheduleDefinitionSchema` 校验 `document.definition`，按 `validateScheduleTrigger` 校验 `definition.trigger`。
+    2. 若 `definition.messageVersion === 1`，`document.message` 必须存在。
+    3. 当 `document.message` 存在（定时消息）时：
+       - `definition.mcpServerIds` 必须为 `undefined`（MCP 选择存放在 `document.message` 内）；
+       - `document.message` 必须通过 `ScheduledMessageSchema`，其提取出的提示词文本必须与 `document.prompt` 逐字一致，且去空白后非空时须通过 `validateSchedulePrompt`；
+       - **组合校验：** `definition.trigger.kind` 必须为 `"once"` **且** `definition.destination.kind` 必须为 `"existing_session"`。
+    4. 当 `document.message` 不存在时，`document.prompt` 必须通过 `validateSchedulePrompt`。
+  - **外观字段裁剪与求哈希：** 从 `definition` 中删除 `title`、`createdAt`、`updatedAt` 与 `createdBy`，然后求哈希：
+    ```text
+    SHA-256(utf8(canonicalJson({
+      definition: <删除 title/createdAt/updatedAt/createdBy 后的定义>,
+      prompt: document.prompt,
+      message?: <document.message 存在时包含>,
+    })))
+    ```
+
+*（测试向量要求：执行意图向量必须从原始输入或定时任务对象出发，按上述自包含规则计算 `contentDigest`，不得直接给出预计算摘要；且必须覆盖：键序边界 `"2"` 在 `"10"` 前、`"01"` 在数组索引后、`"4294967294"` 与 `"4294967295"`；ECMAScript 数字舍入 `1000000000000000128` → `1000000000000000100`；旧版 `cliType` 默认补 `"builtin"` + 自动生成 `inputBlocks` + 省略空 `mcpServerIds: []`；以及带 `message` 计划任务的 `"once" + "existing_session"` 组合校验。）*
 
 ### 14.2 持久化意图记录（`170 B` / 227 字符 Base64url）
 

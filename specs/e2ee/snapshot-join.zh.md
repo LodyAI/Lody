@@ -44,7 +44,10 @@ Translation: current
    limit?: number;     // 可选条数上限（1..129），仍受单页 8 MiB 字节上限约束
    ```
    - 服务端返回从 `startIndex === fromIndex` 开始的连续原始记录，透明跨越冷归档段与热段，单页不超过 `8 MiB`（`8,388,608 B`）。
-   - **旧客户端（`#3802`）兼容与上线顺序：** **先发布**支持新分页与续跑的读取器（第 5 阶段同步更新移动端、桌面端与恢复路径的页长与 16,384 总长度校验）。旧客户端共存期间，未显式要求新分页（省略 `fromIndex` 与 `limit`）的请求仍每页最多返回 **64 条记录**；若工作区历史超出旧客户端能力范围（总长度 `> 16,384` 或超过 `32 MiB`），服务端必须明确返回**需要升级**错误，绝不返回截短的假链头。
+   - **旧客户端（`#3802`）兼容与上线顺序：** **先发布**支持新分页与续跑的读取器（第 5 阶段同步更新移动端、桌面端与恢复路径的页长与 16,384 总长度校验）。旧客户端共存期间：
+     - **续页分页模式继承：** 第一页返回的 `nextCursor` 必须自带并继承第一页的分页模式（新版 vs 旧版），使仅携带 `cursor` 的续页请求不会被误判成旧版请求；同时要求新版读取器在**每次续页与续跑请求**中都显式发送 `limit`。
+     - 仅当请求既未显式传 `fromIndex`/`limit`、也未携带新版模式 `cursor` 时，才按旧版每页最多返回 **64 条记录**。
+     - **旧版容量按本轮可读历史长度判断**（而非工作区总长度，见下方统一可读范围）：若调用方本轮可读的历史长度超出旧客户端能力范围（`> 16,384` 条或超过 `32 MiB`），服务端必须明确返回**需要升级**错误，绝不返回截短的假链头。
    - `E2eeWorkspaceHistoryPage` 字段不变（`workspaceId`、`genesisHash`、`checkpoint`、`startIndex`、`recordsHex`、`position`、`nextCursor`）。注意记录索引为 `p = startIndex + i`（分页 DTO 中的 `position` 字段是不透明续跑游标，不是数字索引）。客户端仍须校验 `startIndex == expectedNextPosition`、`previousHash == expectedHead`、位置 `0` 为创世记录，以及仅在 **`p > 0`** 时执行检查点节奏校验（`p % 129 === 0` 当且仅当 `tag 13`，见 [formats-v1 §4.7](formats-v1.zh.md#47-tag-13checkpoint)）。
 
 2. **快照清单（`e2eeWorkspaces.snapshotManifest`）：**
@@ -118,8 +121,8 @@ Translation: current
   - *两步核验（账本不存 `credentialHash`）：*
     1. **托管端凭据绑定：** 用托管端维护的设备凭据绑定表，认证出示的凭据对应 `(workspaceId, deviceId)`。
     2. **已验证账本身份：** 在同一工作区的已验证账本中确认该 `deviceId` 存在于 `deviceHistory`——覆盖**创世（genesis）登记的创建设备**、`tag 1` 成员准入、`tag 4` 设备准入以及**机器原地替换**（`tag 4`、`kind = 1`、`replaces != null`）——并读取其已验证的 `kind` 与失效位置。（快照接口拒绝 `R` 严格依据此处已验证的 `kind == 2`。）
-  - *撤销后读取截止点（新旧 `history` 接口及 `cursor`、`after`、`fromIndex`、批量读取均须按此执行；后端实现排在第 5 阶段 5A）：*
-    - **`history`：** 截止到**第一条令该设备失效的账本记录（含该条）**（其 `tag 5`/`tag 12` 撤销、`tag 4` 原子替换或所属成员的 `tag 8`/`tag 10` 移除），以便设备密码学核验自己被移除。新旧接口返回的 `checkpoint`（`headHash`、`length`）都必须按**调用方能看到的最后一条记录**生成——例如设备在位置 `150` 被撤销而真实链长为 `201` 时，返回 `checkpoint = { headHash: recordHash(150), length: 151 }` 且读到位置 `150` 时 `nextCursor = null`；`cursor`、`after`、`fromIndex` 与批量读取均遵守同一边界。
+  - *统一可读范围与撤销后读取截止点（新旧 `history` 接口及 `cursor`、`after`、`fromIndex`、批量读取均须按此执行；后端实现排在第 5 阶段 5A）：*
+    - **`history`（统一上界计算）：** 每次请求先取**“本轮固定的链头（`checkpoint`）”与“撤销截止点（首条令该设备失效的记录，含该条：`tag 5`/`tag 12` 撤销、`tag 4` 原子替换或所属成员 `tag 8`/`tag 10` 移除）”中较早的一个**作为本轮可读上界，再统一用这个上界生成返回的 `checkpoint`（`headHash`、`length`）与结束游标 `nextCursor = null`，并按**本轮可读的历史长度**（而非工作区总长度）判断旧客户端容量（`> 16,384` 条或 `> 32 MiB`）。若本轮固定链头早于撤销记录，需等到下一轮刷新时可读范围才推进到撤销记录。*示例：* 在位置 `150` 被撤销、工作区已有 `20,000` 条记录的设备，本轮可读长度为 `151`（`<= 16,384`），应当能读到位置 `150` 的撤销记录（返回 `checkpoint = { headHash: recordHash(150), length: 151 }` 且读完位置 `150` 时 `nextCursor = null`），绝不应收到升级错误。`cursor`、`after`、`fromIndex` 与批量读取均遵守同一边界。
     - **`snapshotManifest` / `snapshotChunk`：** 仅允许读取**严格早于该失效记录的检查点**（`checkpointPosition < invalidationPosition`）。
     - 撤销之后新增的成员、角色与 `machineId` 均不得再通过该被撤销设备凭据读到。
   - *其他严格边界：* **绝不**授予任何加密内容流、附件、密钥投递邮箱、纪元密钥信封、记录追加或快照上传权限，也**绝不**适用于未知、未绑定或从未准入的设备（如待审/被拒加入请求、未加入受邀者）。

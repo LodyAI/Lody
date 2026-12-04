@@ -112,12 +112,20 @@ position-based ledger paging, aligned with [formats-v1 §7.2](formats-v1.md#72-c
    - **Backward compatibility & rollout order for legacy clients (`#3802`):**
      Ship the new paged, resumable history readers across mobile, desktop, and
      recovery **first** (Phase 5 lifting both the 64-record page cap and the
-     16,384 total-length check). While legacy clients remain in use, any request
-     that does NOT explicitly opt into the new paging (i.e., omits `fromIndex`
-     and `limit`) MUST receive **at most 64 records per page**; if a workspace's
-     history exceeds a legacy client's capacity (total length `> 16,384` or
-     `> 32 MiB`), the server MUST return an explicit **upgrade-required** error
-     and MUST NEVER return a silently truncated fake ledger head.
+     16,384 total-length check). While legacy clients remain in use:
+     - **Continuation-page mode preservation:** The opaque `nextCursor` returned
+       from page 1 MUST carry and inherit page 1's paging mode (new vs legacy),
+       so continuation requests sending `cursor` are never misclassified as
+       legacy requests; in addition, new readers MUST send `limit` on **every**
+       continuation page and resume request.
+     - Only requests that neither explicitly opt into new paging (`fromIndex` /
+       `limit`) nor carry a new-mode `cursor` receive legacy 64-record pages.
+     - **Legacy capacity check uses the caller's readable history length** (not
+       the workspace's total length — see unified readable range below): if the
+       caller's readable history for this round exceeds legacy capacity (length
+       `> 16,384` or `> 32 MiB`), the server MUST return an explicit
+       **upgrade-required** error and MUST NEVER return a silently truncated
+       fake ledger head.
    - `E2eeWorkspaceHistoryPage` is unchanged (`workspaceId`, `genesisHash`,
      `checkpoint`, `startIndex`, `recordsHex`, `position`, `nextCursor`). Note that
      the record index is `p = startIndex + i` (whereas the DTO's `position` string
@@ -254,18 +262,25 @@ position-based ledger paging, aligned with [formats-v1 §7.2](formats-v1.md#72-c
        `kind = 1`, `replaces != null`) — and read its verified `kind` and
        invalidation position. (`R` denial on snapshot endpoints is enforced
        strictly from this verified `kind == 2`.)
-  - *Post-revocation read cutoff (enforced on both new and legacy `history` endpoints, including `cursor`, `after`, `fromIndex`, and batch reads; backend work in Phase 5A):*
-    - **`history`:** Capped at **up to and including** the first ledger record
-      that invalidated the device (its `tag 5`/`tag 12` revocation, `tag 4`
-      atomic replacement, or its membership's `tag 8`/`tag 10` removal), so the
-      device can cryptographically verify its own invalidation. Both new and
-      legacy `history` endpoints MUST compute the returned `checkpoint`
-      (`headHash`, `length`) from the **last record visible to that caller** —
-      for example, if the device was invalidated at position `150` while the
-      true ledger length is `201`, `history` returns
-      `checkpoint = { headHash: recordHash(150), length: 151 }` and
-      `nextCursor = null` once position `150` is returned. `cursor`, `after`,
-      `fromIndex`, and batch reads all enforce this exact boundary.
+  - *Unified readable range & post-revocation read cutoff (enforced on both new and legacy `history` endpoints, including `cursor`, `after`, `fromIndex`, and batch reads; backend work in Phase 5A):*
+    - **`history` (unified upper bound):** For every request, first compute the
+      caller's **readable upper bound** as the **earlier** of (a) the ledger head
+      pinned for this paging round (`checkpoint`) and (b) the revocation cutoff
+      (up to and including the first ledger record that invalidated the device:
+      its `tag 5`/`tag 12` revocation, `tag 4` atomic replacement, or its
+      membership's `tag 8`/`tag 10` removal). Use this single readable upper
+      bound both to produce the returned `checkpoint` (`headHash`, `length`) and
+      terminal `nextCursor = null`, AND to evaluate legacy client capacity
+      (`> 16,384` records or `> 32 MiB` is checked against the caller's readable
+      history length for this round, never the workspace's total length). If the
+      current round's pinned head is earlier than the revocation record, the
+      readable range advances to the revocation record on the next refresh round.
+      *Example:* a device revoked at position `150` in a workspace with `20,000`
+      total records has readable length `151` (`<= 16,384`), so it MUST be able
+      to read up to its revocation record (`checkpoint = { headHash: recordHash(150), length: 151 }`,
+      `nextCursor = null` once position `150` is returned) and MUST NOT receive
+      an upgrade-required error. `cursor`, `after`, `fromIndex`, and batch reads
+      all enforce this exact boundary.
     - **`snapshotManifest` / `snapshotChunk`:** Restricted to checkpoints
       **strictly before** that first invalidating record (`checkpointPosition < invalidationPosition`).
     - Members, roles, and `machineId`s added after that invalidating record are
