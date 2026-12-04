@@ -16,8 +16,8 @@ function record(event, details = {}) {
 
 const agent = acp
   .agent({ name: 'lody-session-fork-e2e-agent' })
-  .onRequest(acp.methods.agent.initialize, async ({ params }) => ({
-    protocolVersion: params.protocolVersion,
+  .onRequest(acp.methods.agent.initialize, async () => ({
+    protocolVersion: acp.PROTOCOL_VERSION,
     agentCapabilities: {
       sessionCapabilities: { fork: {} },
       _meta: { lody: { forkAtTurn: { version: 1 } } },

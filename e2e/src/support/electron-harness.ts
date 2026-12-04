@@ -205,6 +205,7 @@ export class ElectronHarness {
       LODY_DATA_DIR: this.lodyDataDir,
       LODY_E2E: '1',
       LODY_E2E_BOOT_PROFILE: '1',
+      ...(this.artifacts.stableId === 'LODY-FORK-001' ? { LODY_SESSION_GC_ENABLED: 'false' } : {}),
       ...(this.hostPort !== null ? { LODY_E2E_LOCAL_CLI_HOST_PORT: String(this.hostPort) } : {}),
       ...(this.hostPipe ? { LODY_E2E_LOCAL_CLI_HOST_PIPE: this.hostPipe } : {}),
       LODY_ELECTRON_DISABLE_SHELL_ENV: '1',
