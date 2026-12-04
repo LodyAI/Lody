@@ -406,6 +406,13 @@ describe('recovery access credential', () => {
         transportPrivate: input.transportPrivate.slice(0, 47),
       })
     ).toThrow(expect.objectContaining({ code: 'invalid-input' }));
+    for (const extended of [
+      { ...input, transportSeed: new Uint8Array(32) },
+      { ...input, trust: { ...input.trust, endpoint: 'https://other.example' } },
+    ])
+      expect(() => ownRecoveryPackage(extended as RecoveryPrivatePackage)).toThrow(
+        expect.objectContaining({ code: 'invalid-input' })
+      );
   });
 });
 

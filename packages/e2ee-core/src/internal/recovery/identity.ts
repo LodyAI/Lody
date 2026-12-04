@@ -4,15 +4,19 @@ import { deriveXWingPublicKey } from '../crypto/xwing';
 import * as Bytes from '../foundation/bytes';
 import { createEncryptionHandle } from '../foundation/encryption-handle';
 import { nativeDeviceSigner, type DeviceSigner } from '../foundation/signing';
-import { attempt, random, vaultError } from './crypto';
+import { attempt, random, RecoveryVaultError, vaultError } from './crypto';
 import type { RecoveryPrivatePackage } from './vault';
 
 const native = <A>(work: () => Promise<A>) =>
   Effect.uninterruptible(
-    Effect.tryPromise({ try: work, catch: () => vaultError('authentication') })
+    Effect.tryPromise({
+      try: work,
+      catch: (cause) =>
+        cause instanceof RecoveryVaultError && cause.code === 'unavailable'
+          ? cause
+          : vaultError('authentication'),
+    })
   );
-const b64 = (value: string) =>
-  Uint8Array.from(atob(value.replaceAll('-', '+').replaceAll('_', '/')), (v) => v.charCodeAt(0));
 const closers = new WeakMap<RecoveryIdentity, Effect.Effect<void>>();
 
 /** The recovery device's signer and encryption key pair, imported from a private package. */
@@ -39,7 +43,10 @@ const keySetOf = (
     encryptionSeed,
     transportSeed: transportPkcs8.subarray(16),
   });
-  if (Result.isFailure(set)) throw vaultError('authentication');
+  if (Result.isFailure(set))
+    throw vaultError(
+      set.failure._tag === 'NativeSignatureError' ? 'unavailable' : 'authentication'
+    );
   return set.success;
 };
 
@@ -122,29 +129,14 @@ export const importRecoveryIdentity = Effect.fnUntraced(function* (value: Recove
       !same(set.bundle.encryptionPublicKey, value.encryptionPublic)
     )
       throw vaultError('authentication');
-    const signingPrivate = await crypto.subtle.importKey(
-      'pkcs8',
-      new Uint8Array(value.transportPrivate),
-      'Ed25519',
-      true,
-      ['sign']
-    );
-    const signingJwk = await crypto.subtle.exportKey('jwk', signingPrivate);
-    if (typeof signingJwk.x !== 'string' || !same(b64(signingJwk.x), value.transportPublic))
-      throw vaultError('authentication');
     const managed = createEncryptionHandle(value.encryptionPrivate);
     if (Result.isFailure(managed) || !same(managed.success.enc.toBytes(), value.encryptionPublic)) {
       if (Result.isSuccess(managed)) await managed.success.closeAsync();
       throw vaultError('authentication');
     }
+    const pkcs8 = new Uint8Array(value.transportPrivate);
     try {
-      const signing = await crypto.subtle.importKey(
-        'pkcs8',
-        new Uint8Array(value.transportPrivate),
-        'Ed25519',
-        false,
-        ['sign']
-      );
+      const signing = await crypto.subtle.importKey('pkcs8', pkcs8, 'Ed25519', false, ['sign']);
       const signer = Result.getOrThrow(
         nativeDeviceSigner(
           Result.getOrThrow(Bytes.signingPublicKey(value.transportPublic)),
@@ -163,6 +155,8 @@ export const importRecoveryIdentity = Effect.fnUntraced(function* (value: Recove
     } catch (cause) {
       await managed.success.closeAsync();
       throw cause;
+    } finally {
+      pkcs8.fill(0);
     }
   });
 });

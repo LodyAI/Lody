@@ -82,7 +82,9 @@ const pkcs8Prefix = (oid: number) =>
 const isRfc8410Pkcs8 = (bytes: Uint8Array, oid: number) =>
   bytes.length === 48 && bytesEqual(bytes.subarray(0, 16), pkcs8Prefix(oid));
 export function ownRecoveryPackage(input: RecoveryPrivatePackage): RecoveryPrivatePackage {
-  const value = Result.getOrThrow(Schema.decodeUnknownResult(PackageSchema)(input));
+  const decoded = Schema.decodeUnknownResult(PackageSchema)(input, { onExcessProperty: 'error' });
+  if (Result.isFailure(decoded)) throw vaultError('invalid-input');
+  const value = decoded.success;
   fromHex(value.genesis);
   fromHex(value.membershipId, 16);
   fromHex(value.deviceId);
