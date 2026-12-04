@@ -132,6 +132,7 @@ export function EngineConversationScroller({
   keepMounted,
   initialWindowReady,
   hidden = false,
+  entryAnchor = null,
   suppressAutoScrollRef,
   onAtBottomChange,
   onScroll,
@@ -155,8 +156,10 @@ export function EngineConversationScroller({
   const inLayoutEffect = useRef(false);
   const widthRef = useRef(0);
   const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null);
-  const [isSticky, setIsSticky] = useState(
-    () => getSavedScrollState(sessionId)?.intent.kind !== 'read'
+  const [isSticky, setIsSticky] = useState(() =>
+    entryAnchor && entryAnchor.token > 0 && entryAnchor.rowKey !== null
+      ? false
+      : getSavedScrollState(sessionId)?.intent.kind !== 'read'
   );
   const [revealed, setRevealed] = useState(false);
   const lastReportedScroll = useRef<number | null>(null);
@@ -233,10 +236,17 @@ export function EngineConversationScroller({
     controllerRef.current = new ScrollController({
       host: hostRef.current,
       savedState: saved,
+      entryAnchor,
       initialViewportHeight: typeof window === 'undefined' ? 800 : window.innerHeight,
       overscanPx: bufferSize,
     });
-    scrollDebug('engine-mount', { sessionId, restored: saved?.intent.kind ?? 'none' });
+    scrollDebug('engine-mount', {
+      sessionId,
+      restored:
+        entryAnchor && entryAnchor.token > 0
+          ? 'entry-anchor'
+          : (saved?.intent.kind ?? 'none'),
+    });
   }
   const controller = controllerRef.current;
   const callbacks: ControllerCallbacks = {
@@ -284,6 +294,7 @@ export function EngineConversationScroller({
   controller.setCallbacks(callbacks);
   controller.setHidden(hidden);
   controller.syncRows(rowMeta, 1);
+  controller.syncEntryAnchor(entryAnchor);
   controller.setMustMount(keepMounted ?? []);
   const plan = controller.plan();
 
