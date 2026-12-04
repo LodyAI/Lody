@@ -81,7 +81,7 @@ const join = z.object({
   pairingSessionId: z.string().regex(/^[0-9a-f]{32}$/),
   signingPublicKey: hash,
   credentialHash: hash,
-  requestHex: bytes(8192),
+  requestHex: bytes(32768),
   status: z.enum(['pending', 'cancelled', 'admitting', 'admitted', 'conflict', 'published']),
 });
 const grant = z.object({
@@ -786,7 +786,7 @@ export function makePersonalCloudNetwork(
               inlineMailboxPut({ ...device, id, frameHex }, (args) =>
                 client.mutation(api.e2eeMailbox.put, args)
               ),
-            z.union([z.null(), z.object({ frameHex: bytes(512), slot: mailboxStatus })])
+            z.union([z.null(), z.object({ frameHex: bytes(2048), slot: mailboxStatus })])
           );
         }).pipe(
           Effect.tap((receipt) =>
@@ -815,7 +815,7 @@ export function makePersonalCloudNetwork(
           }
           return boundRequest(
             () => client.query(api.e2eeMailbox.read, { ...device, id }),
-            bytes(512).nullable()
+            bytes(2048).nullable()
           ).pipe(Effect.map((value) => (value === null ? null : raw(value))));
         }),
       fetch: (epoch, cursor, limit) =>
@@ -825,7 +825,7 @@ export function makePersonalCloudNetwork(
               client.query(api.e2eeMailbox.fetch, args)
             ),
           z.object({
-            items: z.array(z.object({ sender: hash, frameHex: bytes(512) })).max(100),
+            items: z.array(z.object({ sender: hash, frameHex: bytes(2048) })).max(100),
             next: z
               .string()
               .regex(/^[0-9a-f]{64}:[0-9a-f]{64}$/)

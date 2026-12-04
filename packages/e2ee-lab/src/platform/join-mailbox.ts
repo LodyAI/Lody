@@ -59,7 +59,7 @@ export function parseLabJoin(value: unknown) {
           Bytes.signingPublicKey(bytes(wire.signingPublicKey, 32))
         ),
         encryptionPublicKey: Result.getOrThrow(
-          Bytes.encryptionPublicKey(bytes(wire.encryptionPublicKey, 32))
+          Bytes.encryptionPublicKey(bytes(wire.encryptionPublicKey, 1216))
         ),
         expiresAt: wire.expiresAt,
         signature: Result.getOrThrow(Bytes.signature(bytes(wire.signature, 64))),
@@ -113,7 +113,7 @@ export function makeLabJoinMailbox(input: {
             connection.exec(`CREATE TABLE join_meta(id INTEGER PRIMARY KEY CHECK(id=1),genesis TEXT NOT NULL) STRICT;
           CREATE TABLE join_users(user_id TEXT PRIMARY KEY,account TEXT NOT NULL) STRICT;
           CREATE TABLE join_snapshots(request_id TEXT PRIMARY KEY,endorser TEXT NOT NULL,body TEXT NOT NULL) STRICT;
-          CREATE TABLE join_requests(request_id TEXT PRIMARY KEY,user_id TEXT NOT NULL,account TEXT NOT NULL,signer TEXT NOT NULL,body TEXT NOT NULL CHECK(length(body)<=2048)) STRICT;`);
+          CREATE TABLE join_requests(request_id TEXT PRIMARY KEY,user_id TEXT NOT NULL,account TEXT NOT NULL,signer TEXT NOT NULL,body TEXT NOT NULL CHECK(length(body)<=8192)) STRICT;`);
             connection.prepare('INSERT INTO join_meta(id,genesis) VALUES(1,?)').run(org);
           })
           .immediate();
@@ -157,7 +157,7 @@ export function makeLabJoinMailbox(input: {
       body: string;
     }) => {
       try {
-        if (typeof row.body !== 'string' || row.body.length > 2048) throw fail('corrupt');
+        if (typeof row.body !== 'string' || row.body.length > 8192) throw fail('corrupt');
         const request = Result.getOrThrow(parseLabJoin(JSON.parse(row.body)));
         const binding = db
           .prepare('SELECT account FROM join_users WHERE user_id=?')

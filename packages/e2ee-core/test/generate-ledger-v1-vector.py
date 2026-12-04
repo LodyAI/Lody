@@ -1,14 +1,17 @@
-"""Frozen ledger v1 vector: Python hashlib SHA256 and PyNaCl==1.6.2 Ed25519.
+"""Frozen ledger v1 vector: Python hashlib SHA256, PyNaCl Ed25519, and X-Wing (kyber-py + cryptography).
 
 No production encoder or noble implementation is used here. The output is a
 compatibility contract. After the production freeze (the first production
 creation, see specs/e2ee-foundations.md) never regenerate it: a failing vector
 test then means the change breaks ledgers that already exist. Before the freeze,
 regenerate it only in an owner-approved format change.
+Run: uv run --with cryptography --with kyber-py --with pynacl python test/generate-ledger-v1-vector.py > test/ledger-v1-vector.json
 """
 import hashlib
 import json
 
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+from kyber_py.ml_kem import ML_KEM_768
 from nacl.signing import SigningKey
 
 
@@ -42,11 +45,18 @@ def filled(n, size=32):
     return bytes([n]) * size
 
 
+def xwing_pk(seed):
+    expanded = hashlib.shake_256(seed).digest(96)
+    pk_m, _ = ML_KEM_768.key_derive(expanded[:64])
+    pk_x = X25519PrivateKey.from_private_bytes(expanded[64:96]).public_key().public_bytes_raw()
+    return pk_m + pk_x
+
+
 class Device:
     def __init__(self, n):
         self.key = SigningKey(filled(n))
         self.pk = bytes(self.key.verify_key)
-        self.enc = filled(n + 100)
+        self.enc = xwing_pk(filled(n + 100))
 
     def sign(self, message):
         return self.key.sign(message).signature
@@ -64,7 +74,7 @@ owner, bob, carol, phone = Device(1), Device(2), Device(3), Device(4)
 old_machine, replacement_machine = Device(5), Device(8)
 machine_id = "machine/é".encode("utf-8")
 membership = {name: filled(n, 16) for name, n in (('owner', 10), ('bob', 11), ('carol', 12))}
-genesis = signed([1, owner.pk, filled(10), membership['owner'], owner.enc, filled(20)], owner)
+genesis = signed([1, 1, owner.pk, filled(10), membership['owner'], owner.enc, filled(20)], owner)
 anchor = record_hash(genesis)
 records = [genesis]
 
@@ -98,7 +108,7 @@ append(carol, [10, membership['owner']])
 append(carol, [9, [2]])
 
 print(json.dumps({
-    'source': 'Python hashlib SHA256 and PyNaCl 1.6.2 Ed25519; independent ledger v1 encoding',
+    'source': 'Python hashlib SHA256, PyNaCl Ed25519, kyber-py + cryptography X-Wing; independent ledger v1 (suiteId=1) encoding',
     'anchor': anchor.hex(),
     'records': [{'hex': record.hex(), 'hash': record_hash(record).hex()} for record in records],
     'expected': {

@@ -542,7 +542,7 @@ describe('local E2EE pairing transport', () => {
       machineId: 'machine-1',
       pairingSessionId: '12'.repeat(16),
       signingPublicKey: '23'.repeat(32),
-      encryptionPublicKey: '34'.repeat(32),
+      encryptionPublicKey: '34'.repeat(1216),
       possessionSignature: '45'.repeat(64),
       bindingSignature: '56'.repeat(64),
       credentialHash: '67'.repeat(32),

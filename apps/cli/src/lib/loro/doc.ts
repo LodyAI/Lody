@@ -160,7 +160,7 @@ import type { RemoteCursorStore } from '@loro-dev/streams-crdt';
 import {
   createCliSqliteRepoStore,
   getLoroRepoStorageBaseDir,
-  hasPersistedFlockRemoteState,
+  hasPersistedCatalogRemoteState,
   createDocumentRemoteCursorStore,
   createCliIncompleteRecoveryStore,
   createSqliteRepoMaintenanceStore,
@@ -1123,15 +1123,17 @@ export class LoroDocumentManager {
     return this.catalogSync !== undefined;
   }
 
-  /** Past remote receipt, not current connectivity or a fresh authorization verdict. */
-  hasPersistedWorkspaceCatalog(): boolean {
+  /** Past remote receipt for metadata (`undefined`) or a catalog Flock doc. */
+  hasPersistedCatalogRemoteState(flockDocId: string | undefined): boolean {
     return (
       this.sqliteRepoStore !== null &&
-      hasPersistedFlockRemoteState(
-        this.sqliteRepoStore.dbPath,
-        getWorkspaceFlockDocId(this.workspaceId)
-      )
+      hasPersistedCatalogRemoteState(this.sqliteRepoStore.dbPath, flockDocId)
     );
+  }
+
+  /** Past remote receipt, not current connectivity or a fresh authorization verdict. */
+  hasPersistedWorkspaceCatalog(): boolean {
+    return this.hasPersistedCatalogRemoteState(getWorkspaceFlockDocId(this.workspaceId));
   }
 
   static async create(

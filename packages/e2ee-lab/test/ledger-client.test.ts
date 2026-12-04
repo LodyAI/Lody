@@ -9,6 +9,7 @@ import { signLedgerRecord } from '@lody/e2ee-core/protocol';
 import { type LedgerView } from '@lody/e2ee-core';
 import { hashRecordBytes } from '@lody/e2ee-core/protocol';
 import { Bytes } from '@lody/e2ee-core';
+import { xwingPk } from './ledger-fixture';
 import { decodeCbor, encodeCbor, type CborValue } from '@lody/e2ee-core/protocol';
 import { frameLedgerRecord } from '@lody/e2ee-core/protocol';
 import { describe, expect, it } from 'vitest';
@@ -451,7 +452,7 @@ describe('v1 snapshot byte cache with separate independent trust', () => {
                 membershipId: f.membership,
                 kind: 'personal',
                 signer: other.owner,
-                encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(82))),
+                encryptionPublicKey: xwingPk(82),
               });
               const record = yield* signLedgerRecord(
                 ok(prepareLedgerCommand(f.view, f.owner.publicKey, command)),
@@ -621,7 +622,7 @@ describe('explicit snapshot-origin ledger consumer', () => {
             membershipId: f.membership,
             kind: 'personal',
             signer: device.owner,
-            encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(84))),
+            encryptionPublicKey: xwingPk(84),
           });
           return yield* signLedgerRecord(
             ok(prepareLedgerCommand(f.view, f.owner.publicKey, command)),

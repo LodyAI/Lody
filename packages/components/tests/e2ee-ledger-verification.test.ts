@@ -25,8 +25,8 @@ describe('e2ee-ledger-verification', () => {
   // Frozen synthetic ledger v1 vector signed by fixed test keys.
   const vector = JSON.parse(
     readFileSync(join(import.meta.dirname, '../../e2ee-core/test/ledger-v1-vector.json'), 'utf8')
-  ) as { anchor: string; records: { hex: string }[] };
-  const head = '2d479a23a222cdb7c843845aa83ee36c9a6a773638db6db7bb0b57ac182628a3';
+  ) as { anchor: string; records: { hash: string; hex: string }[] };
+  const head = vector.records[10]!.hash;
   const history = appendLedgerHistory(
     null,
     {
@@ -294,9 +294,9 @@ describe('e2ee-ledger-verification', () => {
 describe('e2ee-ledger-audit', () => {
   const vector = JSON.parse(
     readFileSync(join(import.meta.dirname, '../../e2ee-core/test/ledger-v1-vector.json'), 'utf8')
-  ) as { anchor: string; records: { hex: string }[] };
+  ) as { anchor: string; records: { hash: string; hex: string }[] };
   const checkpoint = {
-    headHash: '2d479a23a222cdb7c843845aa83ee36c9a6a773638db6db7bb0b57ac182628a3',
+    headHash: vector.records[10]!.hash,
     length: 11,
   };
   const page: E2eeWorkspaceHistoryPage = {

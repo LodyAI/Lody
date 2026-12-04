@@ -70,7 +70,7 @@ async function main() {
       signGenesisRecord({
         signer,
         encryptionPublicKey: Result.getOrThrow(
-          Bytes.encryptionPublicKey(new Uint8Array(32).fill(22))
+          Bytes.encryptionPublicKey(new Uint8Array(1216).fill(22))
         ),
         initialKey: Result.getOrThrow(Bytes.epochKey(new Uint8Array(key))),
         membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(23))),

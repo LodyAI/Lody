@@ -7,6 +7,12 @@ import { xchacha20poly1305 } from '@noble/ciphers/chacha.js';
 import { Data, Effect, Layer, Result } from 'effect';
 import { Bytes, ContentError } from '../../protocol/index';
 import {
+  deriveXWingPublicKey,
+  openXWingHpkeBase,
+  sealXWingHpkeBase,
+} from '../../internal/crypto/xwing';
+import { createEncryptionHandle } from '../../internal/foundation/encryption-handle';
+import {
   CandidateProtector,
   DeviceIdentity,
   KeyProtector,
@@ -325,9 +331,9 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
   const importKey = subtle.importKey.bind(subtle);
   const sign = subtle.sign.bind(subtle);
   const verify = subtle.verify.bind(subtle);
-  const derive = subtle.deriveBits.bind(subtle);
   const random = globalThis.crypto.getRandomValues.bind(globalThis.crypto);
   const active = new Set<Promise<unknown>>();
+  const openedEncryptionClosers = new Set<() => Promise<void>>();
   type Prepared = {
     readonly kind: 'personal' | 'machine';
     readonly publicKey: Uint8Array;
@@ -358,7 +364,9 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
   }
   const close = async () => {
     closed = true;
-    await Promise.allSettled([...active]);
+    while (active.size > 0) await Promise.allSettled([...active]);
+    await Promise.allSettled([...openedEncryptionClosers].map((closeHandle) => closeHandle()));
+    openedEncryptionClosers.clear();
     for (const value of preparedDevices.values()) clearPrepared(value);
     preparedDevices.clear();
     kek?.fill(0);
@@ -515,46 +523,73 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
   const decodeDevice = async (
     genesis: Bytes.GenesisHash,
     kind: 'personal' | 'machine',
-    blob: Uint8Array
+    blob: Uint8Array,
+    options?: {
+      readonly retain?: boolean;
+      readonly expected?: { readonly publicKey: Uint8Array; readonly enc: Uint8Array };
+    }
   ): Promise<NodeE2eeDevice> => {
     const opened = unseal(blob);
     try {
       const at = devicePurpose.length + 32;
       const key = opened.aad.slice(at, at + 32);
-      const enc = opened.aad.slice(at + 32, at + 64);
-      if (!equal(opened.aad, deviceContext(genesis, key, enc, kind)) || opened.body.length !== 96)
+      const enc = opened.aad.slice(at + 32, at + 32 + Bytes.ENCRYPTION_PUBLIC_KEY_BYTES);
+      if (!equal(opened.aad, deviceContext(genesis, key, enc, kind)) || opened.body.length !== 80)
         throw fail('corrupt');
       const ed = opened.body.slice(0, 48),
         x = opened.body.slice(48);
-      let signing: CryptoKey, encryption: CryptoKey;
+      let signing: CryptoKey;
+      let managed: ReturnType<typeof createEncryptionHandle> | undefined;
       try {
         signing = await importKey('pkcs8', ed, 'Ed25519', false, ['sign']);
-        encryption = await importKey('pkcs8', x, 'X25519', false, ['deriveBits']);
+        managed = createEncryptionHandle(x);
+        if (Result.isFailure(managed) || !equal(managed.success.enc.toBytes(), enc))
+          throw fail('corrupt');
+        const probeInfo = new Uint8Array([69, 50, 69, 69]);
+        const probeAad = new Uint8Array(0);
+        const probeEkm = random(new Uint8Array(64));
+        const probePt = random(new Uint8Array(32));
+        let roundtrip: Uint8Array | null = null;
+        try {
+          const sealed = sealXWingHpkeBase(enc, probeEkm, probeInfo, probeAad, probePt);
+          if (!sealed) throw fail('corrupt');
+          roundtrip = openXWingHpkeBase(x, sealed.enc, probeInfo, probeAad, sealed.ct);
+          if (!roundtrip || !equal(roundtrip, probePt)) throw fail('corrupt');
+        } finally {
+          probeEkm.fill(0);
+          probePt.fill(0);
+          roundtrip?.fill(0);
+        }
+      } catch (cause) {
+        if (managed && Result.isSuccess(managed)) await managed.success.closeAsync();
+        throw cause;
       } finally {
         ed.fill(0);
         x.fill(0);
       }
-      const publicSigning = await importKey('raw', key, 'Ed25519', true, ['verify']);
-      const proof = new Uint8Array([69, 50, 69, 69]);
-      if (!(await verify('Ed25519', publicSigning, await sign('Ed25519', signing, proof), proof)))
-        throw fail('corrupt');
-      const temporary = (await generate('X25519', true, ['deriveBits'])) as CryptoKeyPair;
-      const publicEncryption = await importKey('raw', enc, 'X25519', true, []);
-      const a = new Uint8Array(
-        await derive({ name: 'X25519', public: temporary.publicKey }, encryption, 256)
-      );
-      const b = new Uint8Array(
-        await derive({ name: 'X25519', public: publicEncryption }, temporary.privateKey, 256)
-      );
       try {
-        if (!equal(a, b)) throw fail('corrupt');
-      } finally {
-        a.fill(0);
-        b.fill(0);
+        const publicSigning = await importKey('raw', key, 'Ed25519', true, ['verify']);
+        const proof = new Uint8Array([69, 50, 69, 69]);
+        if (!(await verify('Ed25519', publicSigning, await sign('Ed25519', signing, proof), proof)))
+          throw fail('corrupt');
+        if (
+          options?.expected &&
+          (!equal(key, options.expected.publicKey) ||
+            !equal(managed.success.enc.toBytes(), options.expected.enc))
+        )
+          throw fail('corrupt');
+      } catch (cause) {
+        await managed.success.closeAsync();
+        throw cause;
+      }
+      if (options?.retain === false) {
+        await managed.success.closeAsync();
+      } else {
+        openedEncryptionClosers.add(managed.success.closeAsync);
       }
       return Object.freeze({
         publicKey: Result.getOrThrow(Bytes.signingPublicKey(key)),
-        enc: Result.getOrThrow(Bytes.encryptionPublicKey(enc)),
+        enc: managed.success.enc,
         sign: (message: Uint8Array) =>
           Effect.suspend(() => {
             const copied = bytes(message, 16 * 1024 * 1024);
@@ -570,7 +605,7 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
               })
             ).pipe(Effect.mapError(() => new ContentError({ code: 'sign-failed' })));
           }),
-        encryption: Object.freeze({ publicKey: publicEncryption, privateKey: encryption }),
+        encryption: managed.success.encryption,
       });
     } finally {
       opened.body.fill(0);
@@ -582,21 +617,16 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
     kind === 'machine' || (kind === 'personal' && protection === 'os-keystore');
   async function prepareDevice(kind: 'personal' | 'machine'): Promise<PreparedNodeE2eeDevice> {
     if (!validKind(kind)) throw fail('invalid-input');
-    const settled = await Promise.allSettled([
-      generate('Ed25519', true, ['sign', 'verify']),
-      generate('X25519', true, ['deriveBits']),
-    ]);
-    for (const value of settled) if (value.status === 'rejected') throw value.reason;
-    const signing = (settled[0] as PromiseFulfilledResult<CryptoKeyPair>).value;
-    const encryption = (settled[1] as PromiseFulfilledResult<CryptoKeyPair>).value;
+    const signing = (await generate('Ed25519', true, ['sign', 'verify'])) as CryptoKeyPair;
     let ed: Uint8Array | undefined, x: Uint8Array | undefined;
     let transferred = false;
     try {
       ed = new Uint8Array(await exportKey('pkcs8', signing.privateKey));
-      x = new Uint8Array(await exportKey('pkcs8', encryption.privateKey));
-      if (ed.length !== 48 || x.length !== 48) throw fail('corrupt');
+      x = random(new Uint8Array(32));
+      if (ed.length !== 48 || x.length !== 32) throw fail('corrupt');
       const publicKey = new Uint8Array(await exportKey('raw', signing.publicKey));
-      const encryptionPublicKey = new Uint8Array(await exportKey('raw', encryption.publicKey));
+      const encryptionPublicKey = deriveXWingPublicKey(x);
+      if (!encryptionPublicKey) throw fail('corrupt');
       const prepared: PreparedNodeE2eeDevice = Object.freeze({
         publicKey: Result.getOrThrow(Bytes.signingPublicKey(publicKey)),
         enc: Result.getOrThrow(Bytes.encryptionPublicKey(encryptionPublicKey)),
@@ -658,13 +688,9 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
       // A committed local original remains recoverable even if readback fails.
       value.bound = id;
     }
-    const actual = await decodeDevice(genesis, value.kind, await readOwned(file, 32768));
-    if (
-      !equal(actual.publicKey.toBytes(), value.publicKey) ||
-      !equal(actual.enc.toBytes(), value.encryptionPublicKey)
-    )
-      throw fail('corrupt');
-    return actual;
+    return await decodeDevice(genesis, value.kind, await readOwned(file, 32768), {
+      expected: { publicKey: value.publicKey, enc: value.encryptionPublicKey },
+    });
   }
   const credentialContext = (genesis: Bytes.GenesisHash, key: Bytes.SigningPublicKey) =>
     new Uint8Array(Buffer.concat([credentialPurpose, genesis.toBytes(), key.toBytes()]));
@@ -795,10 +821,10 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
           try {
             const at = devicePurpose.length + 32;
             const retainedKey = opened.aad.slice(at, at + 32);
-            const enc = opened.aad.slice(at + 32, at + 64);
+            const enc = opened.aad.slice(at + 32, at + 32 + Bytes.ENCRYPTION_PUBLIC_KEY_BYTES);
             if (
               !equal(opened.aad, deviceContext(genesis, retainedKey, enc, kind)) ||
-              opened.body.length !== 96 ||
+              opened.body.length !== 80 ||
               !equal(opened.body.subarray(0, 16), ed25519Pkcs8Prefix)
             )
               throw fail('corrupt');
@@ -825,7 +851,9 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
           const genesis = ownGenesis(inputGenesis);
           const file = pathFor(genesis, kind);
           try {
-            const retained = await decodeDevice(genesis, kind, await readOwned(file, 32768));
+            const retained = await decodeDevice(genesis, kind, await readOwned(file, 32768), {
+              retain: false,
+            });
             if (!retained.publicKey.equals(key)) return false;
           } catch (cause) {
             if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') throw cause;
