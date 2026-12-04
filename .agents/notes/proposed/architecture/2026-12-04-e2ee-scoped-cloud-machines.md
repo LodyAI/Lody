@@ -7,7 +7,7 @@ Translation: current
 
 ## Abstract
 
-Platform-hosted cloud machines run on infrastructure managed by the service operator without an OS keychain, so admitting them as ordinary `kind = 1` machines in an encrypted workspace would hand the workspace epoch key `K_e` and full history to the platform, allow compromised cloud machines to issue reverse execution intents against user devices, and tie team assets to a single member's lifecycle and device quota. This proposal first verifies that supporting restricted cloud machines does not block the E2EE v1 format freeze (whitepaper 0.21 and `formats-v1`), and then outlines a post-freeze `capability 3` design introducing an org-owned `kind = 3` (`scoped_machine`) device class with zero org epoch keys, hard one-way execution control, explicit per-session subkey grants sealed with X-Wing, strict 15-minute freshness, and tightly scoped stream tokens. None of the capability 3 formats or runtime paths are implemented yet; several encoding and governance choices remain open for owner decision, and encrypted workspaces must not attach platform-hosted cloud machines until capability 3 lands.
+Platform-hosted cloud machines run on infrastructure managed by the service operator without an OS keychain, so admitting them as ordinary `kind = 1` machines in an encrypted workspace would hand the workspace epoch key `K_e` and full history to the platform, allow compromised cloud machines to issue reverse execution intents against user devices, and tie team assets to a single member's lifecycle and device quota. This proposal first verifies that supporting restricted cloud machines does not block the E2EE v1 format freeze (whitepaper 0.21 and `formats-v1`, with the pre-freeze halt and higher-version rules clarified in #3806 and #3813), and then specifies a post-freeze `capability 3` design introducing an org-owned `kind = 3` (`scoped_machine`) device class with zero org epoch keys, hard one-way cross-machine control, explicit per-session subkey grants delivered via a `K_e`-independent sealed-grant mailbox, composite-signed write notices and close records so write access actually lapses, `tag 12` revoke-and-rotate plus ledger-derived channel `docEpoch` on rekey, strict 15-minute freshness, and device-bound org credentials with tightly scoped stream tokens. Per-session `docEpoch` revocation is deferred beyond capability 3 v1; none of the capability 3 formats or runtime paths are implemented yet, and encrypted workspaces must not attach platform-hosted cloud machines until capability 3 lands.
 
 ## Context
 
@@ -21,43 +21,42 @@ Plaintext workspaces are unaffected by these E2EE constraints.
 
 ## Part 1: Pre-Freeze Check (v1 Freeze Readiness)
 
-Verified against `specs/e2ee/whitepaper.md` (0.21), `specs/e2ee/formats-v1.md`, and the current `packages/e2ee-core` implementation, **this requirement does not block the v1 format freeze**. Every extension needed for `scoped_machine` can land incrementally under `capability 3` after v1 freezes.
+Verified against `specs/e2ee/whitepaper.md` (0.21), `specs/e2ee/formats-v1.md`, and `packages/e2ee-core`, **this requirement does not block the v1 format freeze**. No v1 byte layout needs to change; only two pre-freeze rule clarifications (zero byte changes, landed in #3806 and #3813, implemented in #3802) are needed before freezing v1.
 
-### 1.1 Capability Gating Prevents Old Clients from Leaking `K_e`
+### 1.1 Capability Gating and Persisted Halt Prevent `K_e` Leakage
 
-- **Monotonic declaration and fail-closed replay.** In `packages/e2ee-core/src/internal/ledger/policy.ts` (`declareCapabilities`), any active personal device of an Owner or Admin can append `[9, [3]]` at any position. Any verifier whose `SUPPORTED_CAPABILITIES` does not contain `3` immediately fails with `upgrade-required` instead of skipping the record or continuing replay.
-- **Identical gate across all entry paths.** `specs/e2ee/formats-v1.md` requires full replay, checkpoint/snapshot join (§7.1 step 1), and retained-state restore (§8.2) to validate `capabilities` first and halt with `upgrade-required` before computing any derived state, `stateDigest`, or key-recipient set.
-- **No accidental `K_e` delivery.** All epoch-key staging and backfill paths derive recipients exclusively from a verified `LedgerView`, and backend compare-and-swap (CAS) rejects appends from clients halted at an older position. Therefore, a v1-only client can never observe a post-`[9, [3]]` ledger state and can never seal `K_e` to a `kind = 3` device.
-- **Pre-freeze documentation clarification (no byte changes).** `formats-v1` §4.5 and §4.6 explicitly record fail-closed behavior for unknown `kind >= 3`, unknown operation tags, and unknown capabilities, define position-scoped capability extensions (new device kinds, leaf encodings, binding tables, state tables / `stateDigestVersion`, snapshot versions, and non-key-holding device kinds), and phrase org-key recipients as "all org-key-holding active devices" (under v1, all three kinds hold org keys).
+- **Monotonic declaration and fail-closed replay.** In `packages/e2ee-core/src/internal/ledger/policy.ts` (`declareCapabilities`), only an active personal device of an Owner or Admin can append `[9, [3]]`. Any verifier whose `SUPPORTED_CAPABILITIES` lacks `3` fails immediately with `upgrade-required` instead of skipping the record or continuing replay.
+- **Identical gate across replay, snapshot join, and retained restore.** `formats-v1` requires full replay, snapshot/checkpoint join (§7.1, §7.2), and retained-state restore (§8.2) to map any higher snapshot/manifest/retained version (`> 7`) and any unsupported capability to `upgrade-required` (never `unknown-version`) and enter the persisted §4.5 halt state before computing any derived state, `stateDigest`, or key-recipient set.
+- **No accidental `K_e` delivery or stale-epoch sealing.** Recipient public keys come exclusively from the verified ledger, so a halted v1 client never even learns a `kind = 3` encryption key. Because backfill envelopes are not ledger CAS appends, the real guards are the persisted §4.5 authorization halt (which stops both incoming authorization/key delivery and outgoing content sealing, intent signing, RPC requests, `rpc-secret` envelopes, share deliveries, and in-flight turns — preventing a halted device from sealing indefinitely under a retired epoch after a post-declaration revocation + rotation) and the host's verified-ledger recipient check (`formats-v1` §4.5, §4.6).
 
 ### 1.2 Content Frame v1 and Subkey Derivation
 
-- **Per-session key derivation already exists.** In `specs/e2ee/formats-v1.md` §11.2 (and `packages/e2ee-core/src/internal/foundation/content-format.ts`), canonical document context is:
+- **Per-resource key derivation already exists.** In `formats-v1` §11.2 (`packages/e2ee-core/src/internal/foundation/content-format.ts`), canonical document context is:
   ```text
   D = genesis(32) || orgEpoch(u32be) || docEpoch(u16be) || u16be(len(resource)) || resource
   ```
-  Document purposes (`1=doc-update`, `2=doc-snapshot`, `3=flock-update`, `4=flock-snapshot`, `10=roost-update`) derive a 32-byte `docKey` via HKDF-SHA-256 over `K_e` with `info = "lody-document-key/v1\0" || D`. Granting access to a session therefore requires sealing only the derived 32-byte key(s), never `K_e`.
-- **Two distinct session resources.** Per [Loro Streams UserSpace](../../../docs/loro-streams-user-space.md), a session uses two stream resources: `{workspaceId}:s:{sessionId}` (session state/history) and `{workspaceId}:sh:{sessionId}` (Roost session history). Because `resource` is part of `D`, they derive two distinct 32-byte `docKey`s; a session grant must carry both derived keys (or explicitly scope which resource(s) it covers). Attachments already use per-attachment random keys inside the session document.
-- **`docEpoch` single-session revocation.** `docEpoch(u16be)` is already in both `D` (HKDF) and `HeaderPrefix` (AEAD AAD and device signature), fixed to `0` in v1 (`unsupported-document-epoch` in `content-format.ts`). Capability 3 can relax `docEpoch > 0` to revoke a single session without rotating `K_e`, paired with a signed session-level `docEpoch` registry so readers reject `kind = 3` frames written under an obsolete `docEpoch`.
-- **Machine-private channels.** `MachineFlock` (`{workspaceId}:mf:{machineId}`, purposes `3`/`4`) derives one 32-byte `docKey` per `orgEpoch`; `rpc:<unpadded-base64url(machineIdUtf8)>` uses non-document purposes `8` (`rpc-request`) and `9` (`rpc-response`) with `info = "lody-content-key/v1\0" || D || purposeCode`, deriving two separate 32-byte subkeys per `orgEpoch`. All three can be granted independently and must be renewed after each org-epoch rotation (`K_e -> K_{e+1}`).
+  Document purposes (`1=doc-update`, `2=doc-snapshot`, `3=flock-update`, `4=flock-snapshot`, `10=roost-update`) derive a 32-byte `docKey` via HKDF-SHA-256 over `K_e` with `info = "lody-document-key/v1\0" || D`. Non-document purposes (`8=rpc-request`, `9=rpc-response`) derive separate 32-byte subkeys with `info = "lody-content-key/v1\0" || D || purposeCode`. HKDF is one-way, so sealing derived subkeys never exposes `K_e`.
+- **Full set of session resources.** A single session spans more than `s:` and `sh:`:
+  - `{workspaceId}:s:{sessionId}` (session state/history, purposes `1`/`2`);
+  - `{workspaceId}:sh:{sessionId}` (Roost session history, purpose `10`);
+  - `{workspaceId}:fi:{ownerSessionId}` and `{workspaceId}:fis:{ownerSessionId}` (Code Collab file-index Flocks, purposes `3`/`4`);
+  - `{workspaceId}:pc:{sessionId}` (preview comments, purposes `1`/`2`).
+  Because `resource` enters `D`, each resource derives its own 32-byte key; a session grant must cover the required subset explicitly. Attachments already use per-file random keys (`packages/shared/src/encrypted-attachment.ts`).
+- **`docEpoch(u16be)` enables channel rotation on rekey.** `docEpoch` is already in `D` (HKDF) and `HeaderPrefix` (AEAD AAD and device signature), fixed to `0` in v1 (`unsupported-document-epoch`). Capability 3 uses `docEpoch` derived deterministically from the ledger to rotate `MachineFlock` and RPC channel keys on in-place rekey without a registry. Per-session `docEpoch` revocation is deferred until a dedicated append-only revocation registry is designed.
 
 ### 1.3 Ledger, Merkle State Digest, and Snapshot Evolution
 
-- **Per-kind leaf encoding already exists.** `formats-v1.md` §6.2 already branches `DeviceLeaf` by `kind` (`210 B` `DeviceLeafBase` for `kind = 0, 2`; `244 + len(machineId)` B appending `generationId(32)` and `machineId` for `kind = 1`).
-- **Encoding org-owned `membershipId` (trade-off).** `DeviceLeafBase` currently contains a fixed 16-byte `membershipId`. Two options exist for `kind = 3`:
-  - **Option A — All-zero sentinel (`0x00 * 16`) in `DeviceLeafBase`.** Preserves the fixed 210-byte row stride in `devicesTable`, minimizing snapshot decoder churn. Downside: every consumer iterating `devicesTable` must remember that `0x00 * 16` is not a member in `membershipsTable`, creating a permanent footgun if a check forgets to exclude the sentinel (and requires forbidding `0x00 * 16` as a real `membershipId`).
-  - **Option B — Dedicated `kind = 3` leaf encoding (omitting `membershipId`) or separate `scopedMachinesTable` under `stateDigestVersion = 2` + `SnapshotV8`.** Makes org-ownership explicit in the wire and state model so member-scoped loops cannot accidentally treat a cloud machine as member-owned. Downside: bumps `stateDigestVersion` to `2` and snapshot transport to `SnapshotV8` once capability 3 is active.
-  - **Recommendation:** Option B (explicit org-owned leaf without `membershipId`, activated only at positions after `[9, [3]]`).
-- **Bindings and structural invariants.** `machineBindingsTable` (`formats-v1.md` §7.1) currently holds rows only for `kind == 1`. Under capability 3, unique active `machineId` must span both `kind = 1` and `kind = 3` (either by allowing `kind in {1, 3}` in `machineBindingsTable` or checking disjointness against a dedicated `scopedMachineBindingsTable`). Structural invariants in §7.1 rule 3 must also exempt `kind = 3` from member ownership while keeping `owner` governance checks (`canGovern` in `policy.ts`) restricted to `kind in {0, 2}`.
+- **Dedicated `kind = 3` leaf (no v1 reservation needed).** `formats-v1` §6.2 already branches `DeviceLeaf` by `kind`. Rather than overloading `DeviceLeafBase.membershipId(16)` with an all-zero sentinel (rejected; see Alternatives), capability 3 defines a dedicated `kind = 3` leaf encoding omitting `membershipId`, activated under `stateDigestVersion = 2` and `SnapshotV8` strictly after `[9, [3]]`. Nothing needs to be reserved in v1.
+- **Bindings and structural invariants.** Under capability 3, `machineId` uniqueness spans all device kinds (`kind = 1` and `kind = 3`) across all history. `SnapshotV8` carries `kind = 3` rows and binding metadata (including `generationId`, `machineId`, and `replacementCount`) in dedicated tables, exempting `kind = 3` from member ownership while keeping `canGovern` restricted to `kind in {0, 2}`.
 
 ### 1.4 Quotas and the 4,096 Active-Device Cap
 
-- **Capability 2's 32/128 limit stays unchanged.** Because `kind = 3` is org-owned, it does not belong to any `membershipId` and never consumes personal quotas or blocks recovery device `R`.
-- **Workspace 4,096 active-device cap.** `packages/e2ee-core/src/host/staging.ts` caps `EpochStagedGroupDto.envelopes` at `4,096` specifically because each org-key-holding active device needs one X-Wing envelope per rotation. Because `kind = 3` never receives `K_e` envelopes, it does not occupy staging slots. Under capability 3, the 4,096 cap should govern **org-key-holding active devices** (`kind in {0, 1, 2}`), while `kind = 3` gets an independent workspace-wide quota (e.g., active cap and lifetime cap) so cloud-machine churn cannot starve ordinary devices or staging.
+- **Capability 2's 32/128 per-member limit stays unchanged.** `kind = 3` is org-owned and never consumes any member's personal quota or blocks recovery device `R`.
+- **Workspace 4,096 cap applies to org-key-holding active devices.** `packages/e2ee-core/src/host/staging.ts` caps `EpochStagedGroupDto.envelopes` at `4,096` because every org-key-holding active device needs an X-Wing envelope per rotation. Because `kind = 3` never receives `K_e` envelopes, it does not occupy staging slots and gets an independent workspace-wide quota under capability 3.
 
 ### 1.5 Pre-Capability-3 Product Rule
 
-Until capability 3 is implemented and enabled, **E2EE workspaces MUST NOT attach platform-hosted cloud machines**, because admitting one as `kind = 1` would hand `K_e` to the platform. Plaintext workspaces are unaffected.
+Until capability 3 is implemented, audited, and enabled, **E2EE workspaces MUST NOT attach platform-hosted cloud machines**, because admitting one as `kind = 1` hands `K_e` to the platform. Plaintext workspaces are unaffected.
 
 ---
 
@@ -65,130 +64,166 @@ Until capability 3 is implemented and enabled, **E2EE workspaces MUST NOT attach
 
 ### 2.1 Ledger Model (`kind = 3`, `scoped_machine`)
 
-**Guarantees:** Every member can cryptographically audit which cloud machines exist in the workspace, confirm they hold no `K_e`, and rely on Owner/Admin governance independent of any individual member's tenure.
+**Guarantees:** Every member can cryptographically audit cloud machines from the verified ledger, confirm they hold no `K_e`, rely on Owner/Admin governance independent of any individual member, and genuinely evict a revoked or rekeyed cloud machine's read access.
 
-- **Activation:** Declared monotonically via `[9, [3]]` by an active `personal` device of an Owner or Admin. Takes effect strictly after the declaration position.
-- **Admission and atomic replacement (`tag 4`, `kind = 3`):**
+- **Activation:** Declared monotonically via `[9, [3]]` by an active `personal` (`kind = 0`) device of an Owner or Admin; takes effect strictly after the declaration position.
+- **Admission and in-place rekey (`tag 4`, `kind = 3`):**
   - Layout: `[4, 3, keyBundle, possessionDigest(32), machineId(bstr 1..256), replaces(deviceId(32) | null)]`.
-  - Signer MUST be an active `personal` (`kind = 0`) device of an `owner` or `admin`. Ordinary `member`, `guest`, `recovery`, `machine`, and `scoped_machine` devices are rejected (`unauthorized`).
-  - `machineId` MUST be unique across all active `kind = 1` and `kind = 3` bindings. When `replaces != null`, the replaced device MUST be an active `kind = 3` device with the same `machineId` (atomic key replacement preserves `generationId` and active count).
-  - Global component-key uniqueness (`formats-v1.md` §3.3) and strict `KeyBundle` validation (§3.1, including strict Ed25519 `transportPublicKey`) apply unchanged.
-- **Revocation (`tag 5`):**
-  - Any active `personal` device of an `owner` or `admin` may revoke any active `kind = 3` device via `[5, targetDeviceId]`.
-  - **No `K_e` rotation required:** Because `kind = 3` never holds `K_e`, revoking or replacing a `kind = 3` device MUST NOT set `epoch.rotationRequired = true`, and `tag 12` (`revokeDeviceAndPublishEpoch`) is neither required nor appropriate for `kind = 3` (though rotating `K_e` separately remains allowed if an admin wants to invalidate all outstanding subkeys at once).
+  - Signer MUST be an active `personal` (`kind = 0`) device of an `owner` or `admin`.
+  - **Historical `machineId` uniqueness:** `machineId` MUST be unique across **all device kinds (`kind = 1` and `kind = 3`) and across all history** (not just active devices), preventing an operator from reusing a revoked `kind = 1` machine's `machineId` to receive channel keys for that old machine's `MachineFlock`. When `replaces != null`, the replaced device MUST be an active `kind = 3` device with the same `machineId`; atomic replacement preserves `generationId`, increments `replacementCount` (used to derive the next channel `docEpoch`), and preserves the active count.
+  - Strict `KeyBundle` validation (`formats-v1` §3.1, including strict Ed25519 `transportPublicKey`) and global component-key uniqueness (§3.3) apply unchanged.
+- **Revocation and eviction (`tag 12` and `tag 5`):**
+  - Because derived subkeys (`docKey`, `MachineFlock`, `rpc-*`) contain no `deviceId` in `D`, a revoked or rekeyed cloud machine's keys remain cryptographically valid until `K_e` rotates or `docEpoch` advances.
+  - **Default hard revoke (`tag 12`):** Capability 3 extends `tag 12` (`revokeDeviceAndPublishEpoch`) so any active `personal` (`kind = 0`) device of an `owner` or `admin` can revoke an active `kind = 3` target and atomically publish `K_{e+1}`, immediately evicting all outstanding session and channel keys.
+  - **Soft revoke (`tag 5`):** Any active `personal` device of an `owner` or `admin` may revoke a `kind = 3` target via `[5, targetDeviceId]`. `tag 5` retains `epoch.rotationRequired = true` (matching v1) so clients know a rotation is still required to evict the machine's previously granted keys.
+  - **In-place rekey channel rotation:** On atomic replacement (`tag 4`, `kind = 3`, `replaces != null`), the machine's channel `docEpoch` for `MachineFlock` and `rpc-request`/`rpc-response` is derived deterministically from the ledger as `channelDocEpoch = replacementCount` within its `generationId` (0 on initial admission, 1 on first rekey, etc.). Honest clients immediately switch to `(orgEpoch, channelDocEpoch)` without needing a registry, so a copied old VM volume cannot decrypt new tasks or injected Role/MCP payloads. Previously granted sessions are **not** migrated locally; they must be re-granted to the new `deviceId` (and if volume compromise is suspected, the admin rotates `K_e` to evict old session keys).
 - **Zero org-key exclusion:** `kind = 3` devices are permanently excluded from epoch-rotation staging recipient lists (`tag 7 / 8 / 11 / 12`) and epoch-key backfill queues.
-- **Possession evidence:** New domain `lody-e2ee/possess-scoped/v1\0` (or `possess/v4`) with `evidenceBody = [genesis, 3, keyBundle, machineId, custodyTag]` (where `custodyTag = "cloud-hosted-file"`), dual-signed by the joining cloud machine (`deviceSignature` + `controlSignature`). Binding `custodyTag` into the signed evidence ensures the approving Owner/Admin UI displays a cryptographically bound "platform-hosted, file custody" confirmation rather than a server-supplied label.
-- **Checkpoints (`tag 13`):** Recommend **disallowing** `kind = 3` from signing `tag 13` so cloud machines have zero ledger write authority of any kind (see Open Decisions).
-- **Digest and snapshot evolution:** At positions where capability 3 is active, checkpoints commit `stateDigestVersion = 2` (incorporating `kind = 3` leaves / `scopedMachinesTable` without `membershipId`) and checkpoint snapshots use `SnapshotV8` (extending `SnapshotV7` with `kind = 3` metadata and updated structural invariants). Positions before `[9, [3]]` retain `stateDigestVersion = 1` and `SnapshotV7`.
+- **Possession evidence and VM join anchor:**
+  - New domain `lody-e2ee/possess-scoped/v1\0` with `evidenceBody = [genesis, 3, keyBundle, machineId, provisioningId, expiresAt]`, dual-signed (`deviceSignature` + `controlSignature`). Binding `provisioningId` (platform provisioning record ID) and `expiresAt` replaces self-asserted custody labels; `kind = 3` itself cryptographically identifies the device as a platform-hosted cloud machine in the approving Owner/Admin UI.
+  - Define the VM's join anchor (an Owner/Admin-signed admission-record hash + checkpoint anchor) as a sixth entry path alongside 0.21 Phase 5's five entry paths.
+- **Checkpoints (`tag 13`):** Disallow `kind = 3` from signing `tag 13` so cloud machines have zero ledger write authority.
+- **Digest and snapshot evolution:** At positions after `[9, [3]]`, checkpoints commit `stateDigestVersion = 2` (dedicated `kind = 3` leaves omitting `membershipId` and carrying `generationId`, `replacementCount`, `machineId`) and checkpoint snapshots use `SnapshotV8`. Higher snapshot/manifest/retained versions fail with `upgrade-required` on v1 clients (§1.1).
 
-### 2.2 Execution and Write Authority
+### 2.2 Execution, Fork Handling, and Write Authority
 
-**Guarantees:** A compromised cloud machine cannot control any other device, cannot be triggered by a Guest, cannot operate on stale ledger state, and cannot pollute arbitrary workspace streams.
+**Guarantees:** A compromised cloud machine cannot control any other machine, cannot be triggered by a Guest, cannot operate on stale ledger state, cannot forge writes after a grant closes, and cannot write outside its strict resource/purpose allowlist.
 
-- **Hard one-way control (`authorizeMachineExecution`):**
-  - **Never an initiator:** Reject `kind = 3` unconditionally as the signer/requester of any `ExecutionIntent` (`kind = 1, 2, 3`), any Machine RPC request (`purpose = 8`), or any cross-machine scheduled task.
-  - **Eligible callers:** Active `personal` (`kind = 0`) or local `machine` (`kind = 1`) devices belonging to an active `owner`, `admin`, or `member`. `guest`, `recovery` (`kind = 2`), and other `kind = 3` devices are unconditionally denied.
-  - **Org-owned sharing policy:** Because `kind = 3` has no `ownerMembershipId`, its sharing policy (if project/session-scoped beyond "all non-guest members") is signed by any active `personal` device of an `owner` or `admin`, bound to `(workspaceId, genesis, machineId, generationId)` without a single member owner.
-  - **No Guest wake/trigger:** Both the hosted backend wake path and `authorizeMachineExecution` reject `guest` callers.
-- **Strict 15-minute freshness:** Cloud machines do **not** receive the 4h/24h backend-outage grace windows of [execution freshness during a backend outage](../../../../specs/e2ee/execution-freshness-outage.md). Execution fails closed if verified ledger freshness exceeds 15 minutes or the ledger cannot be reached.
-- **Signed-frame write allowlist:** Both the hosted gateway and client readers enforce that any Content Frame v1 signed by a `kind = 3` device MUST match one of three targets:
-  1. Its own `MachineFlock`: resource `{workspaceId}:mf:{machineId}`, purpose `3` (`flock-update`) or `4` (`flock-snapshot`).
-  2. Its own RPC responses: resource `rpc:<unpadded-base64url(machineIdUtf8)>`, purpose `9` (`rpc-response`) only (never `8`).
-  3. An explicitly `read-write`-granted session: resource `{workspaceId}:s:{sessionId}` or `{workspaceId}:sh:{sessionId}`, purpose `1` (`doc-update`), `2` (`doc-snapshot`), or `10` (`roost-update`), verified against an active `read-write` grant notice and current `docEpoch`.
-  All other frames signed by `kind = 3` (including `{workspaceId}:meta`, `WorkspaceFlock`, other machines' channels, or `read-only` sessions) are rejected.
+- **One-way cross-machine control (`authorizeMachineExecution`):**
+  - **Cross-machine control hard-banned:** Reject `kind = 3` unconditionally as requester of any cross-machine `ExecutionIntent`, any Machine RPC request (`purpose = 8`), or any cross-machine scheduled task.
+  - **Self-targeted `kind = 2` machine inputs & schedules:** Local CLI flows (`session-inbox-deliver`, `declared-workflow`, `session-edit-and-resend-service`, in-session automations) sign `ExecutionIntent` `kind = 2` (`machineInput`) targeting their own `machineId`. Capability 3 either (a) allows `kind = 3` to sign `kind = 2` intents **only** when `targetMachineId == own machineId` inside an active `read-write` granted session (never targeting any other machine), or (b) disables those flows on `kind = 3` in v1 (see Open Decisions). Workspace-wide **schedules** (`{workspaceId}:sr`, `ExecutionIntent` `kind = 3`) are **disabled on `kind = 3` in capability 3 v1**, because they depend on `{workspaceId}:sr`, fresh session grants per run, and unattended Role/MCP injection.
+  - **Eligible callers:** Active `personal` (`kind = 0`) or local `machine` (`kind = 1`) devices of an active `owner`, `admin`, or `member`. `guest`, `recovery` (`kind = 2`), and other `kind = 3` devices are denied. Both the hosted wake path and `authorizeMachineExecution` reject `guest`.
+- **Org-owned sharing policy:** Because `kind = 3` has no `ownerMembershipId` and cannot decrypt v4 `machine-access:…:<ownerMembershipIdHex>:…` frames, its sharing policy (`OrgMachineSharingPolicyV1`) carries a composite control signature by any active `personal` (`kind = 0`) device of an `owner` or `admin`, bound to `(workspaceId, genesis, machineId, generationId)`. It is stored where the machine can read it (either inside `MachineFlock` or in a dedicated `kind = 3` policy resource included in the machine's default channel key set; see Open Decisions). Concurrent edits by multiple Admins resolve via monotonic `revision` + `previousDigest` CAS (matching v4); a policy remains valid if its signing Admin is later demoted or revoked until a newer revision supersedes it.
+- **Fork-claim conflicts:** For org-owned `kind = 3`, halt authority shifts from single-member `ownerMembershipId` to any `owner` or `admin` membership: a conflicting fork claim from an Owner or Admin device halts the cloud machine's workspace until resolved by an Owner/Admin personal device.
+- **Strict 15-minute freshness:** Cloud machines receive **no** 4h/24h backend-outage grace window ([outage Spec](../../../../specs/e2ee/execution-freshness-outage.md)); execution fails closed whenever verified ledger freshness exceeds 15 minutes.
+- **Strict resource + purpose write allowlist** (enforced at both gateway and client readers for any frame signed by `kind = 3`):
+  - `{workspaceId}:mf:{machineId}`: purposes `3` (`flock-update`), `4` (`flock-snapshot`) only, at `(orgEpoch, channelDocEpoch)`.
+  - `rpc:<unpadded-base64url(machineIdUtf8)>`: purpose `9` (`rpc-response`) only (never `8`), at `(orgEpoch, channelDocEpoch)`.
+  - Granted `read-write` session resources (matching active notice + current `(orgEpoch, docEpoch)`):
+    - `{workspaceId}:s:{sessionId}`: purposes `1` (`doc-update`), `2` (`doc-snapshot`) only;
+    - `{workspaceId}:sh:{sessionId}`: purpose `10` (`roost-update`) only;
+    - `{workspaceId}:fi:{ownerSessionId}` and `{workspaceId}:fis:{ownerSessionId}`: purposes `3` (`flock-update`), `4` (`flock-snapshot`) only;
+    - `{workspaceId}:pc:{sessionId}`: purposes `1` (`doc-update`), `2` (`doc-snapshot`) only.
+  - Clients MUST NOT re-sign `kind = 3`-originated content into resources `kind = 3` is forbidden to write (such as `{workspaceId}:meta` or `WorkspaceFlock`).
 
-### 2.3 Explicit Per-Session Key-Grant Protocol
+### 2.3 Explicit Key-Grant Protocol, Mailbox, Registry, and Write Cutoff
 
-**Guarantees:** A cloud machine only decrypts explicitly approved sessions and its own channels; `read-only` grants cannot be escalated to writes; org-epoch rotation naturally expires unrenewed sessions; and `docEpoch` enables instant single-session revocation.
+**Guarantees:** Renewal cannot deadlock after rotation; `read-only` grants cannot write; write authority cryptographically lapses on rotation, revocation, or close; and members can audit and renew active grants.
 
-- **Key-grant envelope (`ScopedKeyGrantV1`):**
+- **Grantor rule:** Only an active `personal` (`kind = 0`) device may issue or renew a grant (never `kind = 1` local machines, `guest`, `recovery`, or `kind = 3`).
+- **Sealed key-grant envelope (`ScopedKeyGrantV1`):**
   - **Grant body** (canonical CBOR):
     ```text
     ScopedKeyGrantBodyV1 = [
       1,                // grantVersion = 1
       genesis,          // bstr(32)
       grantId,          // bstr(16)
-      grantorDeviceId,  // bstr(32)
+      grantorDeviceId,  // bstr(32) (must be active kind = 0)
       granteeDeviceId,  // bstr(32) (must be active kind = 3)
       granteeMachineId, // bstr(1..256), strict UTF-8
       orgEpoch,         // uint (u32)
-      docEpoch,         // uint (u16)
       access,           // uint (1 = read-only, 2 = read-write)
       expiresAt,        // uint (Unix UTC ms)
       ledgerPosition,   // uint (u64)
       ledgerHead,       // bstr(32)
-      entries,          // array(1..N) of [resource(tstr), purposeScope(uint)]
+      entries,          // array(1..N) of [resource(tstr), purposeScope(uint), docEpoch(u16), keyCheck(bstr(32))]
     ]
     ```
-    where `purposeScope` identifies whether the sealed 32-byte key is a document key (`docKey`) or a specific non-document key (`rpc-request` / `rpc-response`), and `entries` is strictly sorted by `(resource, purposeScope)`.
-  - **Sealed payload:** `XWingSealedBox` (`formats-v1.md` §19.1) sealed to `granteeDeviceId`'s verified `encryptionPublicKey` (`info = "lody-e2ee/scoped-key-grant/v1\0"`, `aad = encodeCbor(ScopedKeyGrantBodyV1)`), containing the concatenated 32-byte derived subkeys matching `entries` in order.
-  - **Grantor signature:** ECDSA-P384 device signature (`96 B`, low-S) by `grantorDeviceId` over `"lody-e2ee/scoped-key-grant/v1\0" || encodeCbor(ScopedKeyGrantBodyV1) || sealedBox`.
-  - **Historical epochs on existing sessions:** When a user explicitly grants an existing session spanning multiple `orgEpoch`s, the grantor issues one `ScopedKeyGrantV1` per selected `orgEpoch` (e.g., current `orgEpoch` only, or selected historical `orgEpoch`s as well).
-- **Renewal after org-epoch rotation (`K_e -> K_{e+1}`):**
-  - **Own channels (`MachineFlock`, `rpc-request`, `rpc-response`):** Any online Owner/Admin (or authorized member) device re-grants the three `e+1` channel subkeys upon observing `K_{e+1}` (or on next wake/RPC dispatch).
-  - **Sessions:** Not bulk-renewed. Unrenewed sessions naturally lose access to `e+1` frames; a session is renewed only when an authorized user sends a new turn or explicitly re-grants it on the cloud machine.
-- **Reader verification of `read-write` authority (`ScopedWriteGrantNotice`):**
-  - When issuing a `read-write` session grant, the grantor also writes the public signed grant notice (`[ScopedKeyGrantBodyV1, grantorSignature]` without the X-Wing ciphertext, or signed over `ScopedKeyGrantBodyV1` alone so readers do not need the ciphertext) into the session document (e.g., a dedicated `scopedGrants` map inside the session CRDT).
-  - Before accepting any content frame signed by `kind = 3` in that session, every reader verifies:
-    1. A matching `ScopedWriteGrantNotice` exists with `access == 2` (`read-write`), matching `genesis`, `granteeDeviceId`, `resource`, `orgEpoch`, and `docEpoch`.
-    2. `grantorDeviceId` was an active non-guest, non-`kind=3`, non-recovery device at the grant's verified ledger state (and is still valid under the session's authorization rules).
-    3. `frame.docEpoch` equals the session's current `docEpoch` (not revoked).
-- **Enforcing `read-only` grants:**
-  - A `read-only` grant (`access == 1`) is never published as a `read-write` notice, and the hosted backend issues only a read-only Loro Streams token for that session. Even if a compromised cloud machine or malicious gateway attempts to inject a frame signed by `kind = 3`, every client reader rejects it for lacking a valid `read-write` notice.
-- **`docEpoch` single-session revocation:**
-  - To revoke a cloud machine's access to one session without rotating `K_e`, any authorized member publishes a signed `SessionDocEpochRecord` (`[genesis, sessionId, orgEpoch, newDocEpoch, ledgerPosition, ledgerHead]` signed with P-384) inside the session document (and in a lightweight signed revocation pointer readable before opening new frames).
-  - All ordinary clients switch to encrypting new frames under `newDocEpoch` (deriving a fresh `docKey` the cloud machine does not have) and reject any frame signed by `kind = 3` with `frame.docEpoch < newDocEpoch` (after the revocation cutover). Historical frames already written before the cutover remain readable by ordinary clients.
+    where `entries` is strictly sorted by `(resource, purposeScope, docEpoch)`, enforces a hard entry allowlist (rejecting `{workspaceId}:meta`, `WorkspaceFlock`, `{workspaceId}:shortcut-index`, `{workspaceId}:sr`), carries per-entry `docEpoch`, and binds a 32-byte `keyCheck = SHA-256("lody-e2ee/scoped-subkey-check/v1\0" || genesis || resource || purposeScope || orgEpoch || docEpoch || subkey)` so the grantee verifies each unwrapped subkey against the signed metadata. The grantee verifies freshness and fork-claim rules on `(ledgerPosition, ledgerHead)`.
+  - **Sealed payload:** `XWingSealedBox` (`formats-v1` §19.1) sealed to `granteeDeviceId`'s verified `encryptionPublicKey` (`info = "lody-e2ee/scoped-key-grant/v1\0"`, `aad = encodeCbor(ScopedKeyGrantBodyV1)`), carrying the concatenated 32-byte subkeys in `entries` order.
+  - **Envelope signature:** ECDSA-P384 device signature (`96 B`, low-S) by `grantorDeviceId` over `"lody-e2ee/scoped-key-grant/v1\0" || encodeCbor(ScopedKeyGrantBodyV1) || sealedBox`.
+- **`K_e`-independent sealed-grant mailbox and bootstrap:**
+  - Grants are delivered through a dedicated backend mailbox keyed by `(genesis, granteeDeviceId)` that does **not** depend on `K_e` (each item is a `ScopedKeyGrantV1` sealed directly to the cloud machine's X-Wing key).
+  - **Admission bootstrap:** Immediately upon admitting a `kind = 3` device (or committing a rekey), the admitting Owner/Admin personal device posts the initial channel grant (`MachineFlock`, `rpc-request`, `rpc-response` for `(orgEpoch, channelDocEpoch)`) to the mailbox.
+  - **Post-rotation renewal:** When `K_e -> K_{e+1}` commits, honest clients post the new `e+1` channel grant (and any in-flight session renewals listed in the grant registry) to the mailbox, avoiding any deadlock where the machine cannot open `e+1` RPC frames. Unrenewed sessions naturally lose access to `e+1` frames.
+- **Grant registry (member-readable, cloud-machine-unreadable):**
+  - An append-only, composite-signature-verified registry stored where members can read it and `kind = 3` cannot (e.g., `WorkspaceFlock`), recording active grants so admins and members can audit what a cloud machine holds, renew active sessions across rotations, and emit close records on revocation/rotation.
+- **Composite-signed write notices and close records (enforcing write lapse):**
+  - **Write notice (`ScopedWriteGrantNoticeV1`):** For `read-write` grants (`access == 2`), the grantor signs `encodeCbor(ScopedKeyGrantBodyV1)` alone (no X-Wing ciphertext) with a **composite control signature** (`ML-DSA-65 + ECDSA-P384`) under its own domain `"lody-e2ee/scoped-write-notice/v1\0"` and appends it to an **append-only, signature-verified set** (ignoring CRDT deletes so a `read-write` cloud machine cannot erase notices or close records).
+  - **Close record (`ScopedGrantCloseV1`):** When a grant closes (at org-epoch rotation, machine revocation/rekey, or explicit close), an authorized `kind = 0` personal device appends a **composite-signed** close record (`"lody-e2ee/scoped-grant-close/v1\0"`, covering `genesis`, `grantId`, `granteeDeviceId`, `orgEpoch`, `docEpoch`, `ledgerPosition`, `ledgerHead`, and a **cutoff** — e.g., the machine's Loro peer counter ceiling or accepted frame-digest list).
+  - **Reader verification rule (P0-2 fix):** Readers accept a `kind = 3` frame ONLY when:
+    1. Its `(orgEpoch, docEpoch)` matches a valid `ScopedWriteGrantNoticeV1` (`access == 2`) for an **active** `kind = 3` signer at the current granted epoch/docEpoch, **OR**
+    2. For a closed grant, the frame falls within the cutoff pinned by a valid composite-signed `ScopedGrantCloseV1`.
+    Frames from a `read-only` grant (`access == 1`, no write notice) or beyond a close-record cutoff are unconditionally rejected even under operator collusion.
+- **Per-session `docEpoch` revocation (deferred):** Deferred past capability 3 v1 until an append-only, non-withholdable `docEpoch` registry and writer freshness rule are specified; capability 3 v1 uses org-epoch rotation (`tag 12` / `tag 7`) for session revocation and ledger-derived `channelDocEpoch` for rekey channel rotation.
 
 ### 2.4 Hosted Backend and Application Contract
 
-**Guarantees:** Even metadata exposure is minimized, and the cloud machine runs with zero access to workspace-wide catalogs.
+**Guarantees:** Even metadata exposure is minimized, the VM cannot mint workspace-wide tokens, and cloud machines run with zero access to global workspace catalogs.
 
-- **Loro Streams token scoping:** Tokens minted for a `kind = 3` device MUST restrict `streamId` claims strictly to:
+- **Device-bound org credential:** The VM authenticates to the hosted backend ONLY with a workspace-scoped credential bound to its `deviceId` (never a member's account session or legacy CLI token).
+- **Backend-visible grant metadata for token scoping:** When a `kind = 0` personal device posts a `ScopedKeyGrantV1` to the mailbox, it accompanies it with grantor-signed public grant metadata so the token minter can verify eligibility and scope Loro Streams tokens to `read-only` vs `read-write` without decrypting session content.
+- **Complete Loro Streams and transport scope for `kind = 3`:**
+  - `{workspaceId}:ledger:{genesisHash}` (read-only, for 15-minute freshness and intent verification);
+  - Its own sealed-grant mailbox (`granteeDeviceId`, read/ack);
   - `{workspaceId}:mf:{machineId}` (read/write);
-  - `rpc:<base64url(machineId)>` (read requests, write responses);
-  - Explicitly granted `{workspaceId}:s:{sessionId}` and `{workspaceId}:sh:{sessionId}` (read-only or read-write matching the grant).
-- **Hard exclusions:** Never issue tokens or keys for `{workspaceId}:meta` (`doc-metadata`), `WorkspaceFlock`, `{workspaceId}:shortcut-index`, or any ungranted session.
-- **Task intake:** Cloud machines receive work exclusively via their own `MachineFlock` and `rpc:<machineId>` channels; they never enumerate or subscribe to workspace-wide session lists.
-- **Per-turn Role and MCP injection:** Because cloud machines cannot read `WorkspaceFlock` or workspace Role/MCP definitions, the invoking client resolves the active Role prompt and MCP configuration locally and injects them per turn inside the encrypted execution payload (and `rpc-secret` v2 for secret values).
+  - Machine RPC transport channel & iroh dialing via its verified `transportPublicKey` (note: `rpc:<base64url(machineId)>` is a **key-derivation resource name**, not a Loro Streams `streamId`);
+  - Presence publishing (scoped to the machine's own presence);
+  - Explicitly granted session streams (`{workspaceId}:s:{sessionId}`, `{workspaceId}:sh:{sessionId}`, `{workspaceId}:fi:{ownerSessionId}`, `{workspaceId}:fis:{ownerSessionId}`, `{workspaceId}:pc:{sessionId}`) with read-only or read-write scope matching the grant;
+  - Attachment relay scoped to granted sessions only.
+- **Hard exclusions:** Never grant tokens or keys for `{workspaceId}:meta` (`doc-metadata`), `WorkspaceFlock`, `{workspaceId}:shortcut-index`, `{workspaceId}:sr`, or ungranted sessions.
+- **Task intake and durable dispatch:** Cloud machines receive tasks exclusively via their own `MachineFlock` and RPC/iroh channel — never via `{workspaceId}:meta` durable dispatch fallback.
+- **Per-turn Role and MCP injection:** Because cloud machines cannot read `WorkspaceFlock` or global Role/MCP catalogs, the invoking client resolves Role instructions and MCP definitions locally and injects them per turn inside the encrypted execution payload (and `rpc-secret` v2 for secret values).
+
+---
+
+## Alternatives Considered
+
+1. **Reusing `kind = 1` with server-side stream filtering.** Rejected: `kind = 1` receives `K_e` and `historyPacket`, so the hosting operator still holds cryptographic access to the entire workspace history regardless of token filtering.
+2. **All-zero `membershipId` sentinel (`0x00 * 16`) in `DeviceLeafBase` (former Option A).** Rejected: v1 does not reserve `0x00 * 16`; `machine-sharing.ts:627-628` (`requester.membershipId.equals(machine.membershipId)`) would treat any two `kind = 3` machines as owners of each other; and `policy.ts:247-252` capability-2 quota counters would pool all `kind = 3` devices into one 32/128 bucket. A dedicated `kind = 3` leaf under `stateDigestVersion = 2` / `SnapshotV8` avoids all of these with zero v1 reservation.
+3. **Allowing `kind = 3` revocation/rekey without `K_e` rotation or channel `docEpoch` bump.** Rejected (P0-1): derived keys contain no `deviceId`, so a copied VM volume would continue decrypting `MachineFlock`, RPC payloads (including injected Role/MCP secrets), and granted sessions indefinitely.
+4. **Mutable session-CRDT notices without close records.** Rejected (P0-2 / P1-3): a `read-write` cloud machine could delete notices in the CRDT, and readers could not distinguish pre-cutoff from post-revocation forged frames under operator collusion.
+5. **Shipping per-session `docEpoch` revocation in capability 3 v1.** Deferred: requires a non-withholdable registry and writer freshness rule; org-epoch rotation (`tag 12`) plus ledger-derived `channelDocEpoch` gives the simplest sound v1 path.
 
 ---
 
 ## Open Decisions for Owner
 
-1. **Org-owned device encoding in ledger/snapshot:** Option B (explicit `kind = 3` leaf without `membershipId` under `stateDigestVersion = 2` + `SnapshotV8`, recommended) vs Option A (`0x00 * 16` sentinel in `DeviceLeafBase`).
-2. **Workspace-wide `kind = 3` quota numbers:** Suggested starting point: `<= 64` active and `<= 512` lifetime per workspace (separate from the 4,096 org-key-holding active device cap).
-3. **Checkpoint (`tag 13`) signing by `kind = 3`:** Recommend disallowing `kind = 3` from signing `tag 13` so cloud machines have zero ledger write privileges, versus keeping v1's "any active device" rule.
-4. **Who may issue session grants (`ScopedKeyGrantV1`):** Any non-guest member with access to the session (recommended for smooth UX), or restricted to Owner/Admin? And should `read-write` grant notices use P-384 device signatures (compact, matches execution intents) or composite control signatures (post-quantum durable in long-lived session history)?
-5. **Channel subkey renewal trigger after org-epoch rotation:** Automatic renewal by the rotating admin's client immediately after committing `K_{e+1}` (for active `kind = 3` machines), or lazy renewal on next user interaction?
-6. **Grant expiry enforcement on historical playback:** Confirm that `expiresAt` is enforced at write/gateway acceptance time (and soft-checked on live receipt), while readers opening archived history still verify historical frames that were valid when written (analogous to revoked devices' historical frames).
+1. **Revoke & rekey policy:** Confirm hard revoke via `tag 12` as default (with `tag 5` keeping `rotationRequired = true`) and ledger-derived `channelDocEpoch` on rekey, and confirm that rekey requires re-granting sessions rather than migrating keys locally (secure eviction vs seamless continuity).
+2. **Grant registry location and `read-only` auditability:** Store the append-only grant registry in `WorkspaceFlock` (reuses existing member-only stream) vs a dedicated encrypted registry stream, and decide whether `read-only` grants are recorded in the registry for workspace-wide auditability.
+3. **Grantor eligibility and lifecycle:** Confirm `kind = 0` personal devices only (already decided) and decide: (a) any non-guest member with access to the session vs Owner/Admin only; (b) whether the grantor must be the session's creator or a writer; (c) whether an active grant survives the grantor's removal, demotion to Guest, or device revocation (recommended: close on grantor removal/demotion).
+4. **Org-owned sharing policy location:** Store `OrgMachineSharingPolicyV1` in `MachineFlock` (zero extra key resources) vs a dedicated default-keyed policy resource; confirm multi-Admin CAS resolution and historical-Admin validity.
+5. **Self-targeted `kind = 2` machine inputs:** Allow `kind = 3` to sign `kind = 2` (`machineInput`) ONLY when `targetMachineId == own machineId` inside an active `read-write` session (preserves session inbox, workflows, edit-and-resend, in-session automations without enabling cross-machine control) vs disable all `kind = 3` intents in capability 3 v1 (simpler, disables those features on cloud machines). Schedules remain off in v1 either way.
+6. **Workspace `kind = 3` quota and rekey accounting:** Suggested starting point: `<= 64` active and `<= 512` lifetime per workspace (separate from the 4,096 org-key-holding active cap); decide whether atomic rekeys consume lifetime slots given cloud rebuild and region-migration churn.
+7. **Close-record cutoff format:** Loro peer counter ceiling (compact, ties directly to CRDT history) vs explicit accepted frame-digest list (works uniformly across non-CRDT streams like `sh:`).
+8. **Channel subkey renewal trigger after `K_e -> K_{e+1}`:** Automatic renewal by the rotating admin's client immediately upon committing `K_{e+1}` (keeps unattended work alive; recommended) vs lazy renewal on next user interaction (leaves channels unreadable until someone interacts).
+9. **Checkpoints (`tag 13`) by `kind = 3`:** Confirm disallowing `kind = 3` from signing `tag 13` (zero ledger write privilege, no liveness cost).
+10. **Historical `machineId` uniqueness vs separate namespace, and VM org credential:** Confirm global historical `machineId` uniqueness across `kind = 1` and `kind = 3` (recommended over separate channel namespaces) and approve the device-bound org-credential contract.
 
 ---
 
 ## Phasing and Dependencies
 
-Capability 3 is scheduled **after** the current 0.21 migration Phases 1–5 (and does not block v1 freeze or opening).
+Capability 3 lands **after** the 0.21 migration (Phases 1–7); it does not block v1 freeze or opening.
+
+### Cheap Hooks in Current 0.21 Phases (Zero v1 Behavior Change)
+
+- **0.21 Phase 3 / 3a-R (#3802):** Implement the outgoing `upgrade-required` halt rules (#3813).
+- **0.21 Phase 4:** Switch `contentPermissions` (`replay.ts`) and `authorizeMachineExecution` (`machine-sharing.ts`) from device-kind deny-lists to explicit allowlists.
+- **0.21 Phase 5:** Return `upgrade-required` on higher snapshot/manifest/retained versions (#3813), and keep fork-claim halt authority and entry-path anchors pluggable.
 
 ### Specs and Formats to Revise or Add
 
 - **Spec revisions:** [whitepaper](../../../../specs/e2ee/whitepaper.md) (0.22+), [foundations](../../../../specs/e2ee-foundations.md), [machine sharing](../../../../specs/e2ee/machine-sharing.md), [execution freshness during a backend outage](../../../../specs/e2ee/execution-freshness-outage.md), [control-plane availability](../../../../specs/e2ee/control-plane-availability.md), [permission ledger](../../../../specs/e2ee/permission-ledger.zh.md).
-- **New byte-layout Spec (or `formats-v1` capability-3 companion):** `kind = 3` admission/revocation/evidence (`possess-scoped/v1`), `stateDigestVersion = 2` and `SnapshotV8`, `ScopedKeyGrantV1` + `ScopedWriteGrantNotice`, `SessionDocEpochRecord`, and org-owned machine-sharing policy framing.
+- **New byte-layout Spec:** `kind = 3` admission/replacement/revocation (`tag 4 / 5 / 12`), `possess-scoped/v1`, `stateDigestVersion = 2`, `SnapshotV8`, `ScopedKeyGrantV1`, `ScopedWriteGrantNoticeV1`, `ScopedGrantCloseV1`, and `OrgMachineSharingPolicyV1`.
 
 ### Implementation Phases
 
 | Capability-3 Phase | Scope | Depends on 0.21 Phase |
 | --- | --- | --- |
-| **C3-1: Spec & vectors** | Settle the 6 open decisions above; author byte-layout Spec and independent Python test vectors (`kind = 3` ledger, `SnapshotV8`, `ScopedKeyGrantV1`, `docEpoch > 0`). | 0.21 Phase 1 (done) & Phase 3 |
-| **C3-2: Ledger & snapshot** | Implement `[9, [3]]`, `kind = 3` admission/replacement/revocation, zero-`K_e` recipient exclusion, `possess-scoped/v1`, `stateDigestVersion = 2`, `SnapshotV8`, and independent `kind = 3` quota. | 0.21 Phase 3 & Phase 5 |
-| **C3-3: Execution, write allowlist & `docEpoch`** | Enforce one-way control in `authorizeMachineExecution`, 15-minute freshness without outage grace, gateway + reader write allowlist, and `docEpoch > 0` support + `SessionDocEpochRecord`. | 0.21 Phase 4 & C3-2 |
-| **C3-4: Key-grant protocol & hosted scoping** | Implement `ScopedKeyGrantV1` (using `XWingSealedBox`), `ScopedWriteGrantNotice` in session docs, channel subkey renewal, Loro Streams token scoping, and per-turn Role/MCP injection. | 0.21 Phase 4, Phase 6 & C3-3 |
-| **C3-5: Verification & rollout** | Cross-implementation vector tests, negative tests (old client `upgrade-required`, zero `K_e` leakage, reverse-control refusal, `read-only` write rejection, `docEpoch` revocation, Guest wake refusal), then enable cloud machines in E2EE workspaces. | 0.21 Phase 7 & C3-4 |
+| **C3-1: Spec & vectors** | Settle the 10 open decisions above; author byte-layout Spec and independent Python test vectors (`kind = 3` ledger, `SnapshotV8`, `channelDocEpoch`, `ScopedKeyGrantV1`, `ScopedWriteGrantNoticeV1`, `ScopedGrantCloseV1`). | 0.21 Phase 1 (done) & Phase 3 |
+| **C3-2: Ledger, eviction & snapshot** | Implement `[9, [3]]`, `kind = 3` admission/replacement/revocation **together with** `tag 12` on `kind = 3`, `rotationRequired` on `tag 5`, ledger-derived `channelDocEpoch`, zero-`K_e` recipient exclusion, historical `machineId` uniqueness, `possess-scoped/v1`, VM join anchor, `stateDigestVersion = 2`, `SnapshotV8`, and independent `kind = 3` quota. | 0.21 Phase 3 & Phase 5 |
+| **C3-3: Grant mailbox, registry, notices & close records** | Implement `ScopedKeyGrantV1` (`XWingSealedBox`), `K_e`-independent sealed-grant mailbox, admission channel bootstrap, post-rotation renewal, member-readable grant registry, composite-signed `ScopedWriteGrantNoticeV1` and `ScopedGrantCloseV1` in append-only sets, and `OrgMachineSharingPolicyV1`. | 0.21 Phase 4, Phase 6 & C3-2 |
+| **C3-4: Execution, write allowlist & hosted isolation** | Enforce one-way control in `authorizeMachineExecution`, 15-minute freshness without outage grace, Owner/Admin fork-claim authority, gateway + reader write allowlist + close-record cutoff enforcement across `s:`/`sh:`/`fi:`/`fis:`/`pc:`/`mf:`/`rpc:`, device-bound VM org credentials, Loro Streams token scoping, and per-turn Role/MCP injection. | 0.21 Phase 4, Phase 5 & C3-3 |
+| **C3-5: Verification, external audit & rollout** | Cross-implementation vector tests, negative tests (v1 client `upgrade-required` halt on `[9, [3]]` and `SnapshotV8`, zero `K_e` leakage, copied-volume rekey/revoke eviction, post-close write rejection, `read-only` write rejection, reverse-control & Guest wake refusal), extend external cryptographic audit to capability 3, then enable cloud machines in E2EE workspaces. | 0.21 Phase 7 & C3-4 |
 
 ## Evidence
 
-- `packages/e2ee-core/src/internal/ledger/policy.ts`: `SUPPORTED_CAPABILITIES = new Set([1, 2])`, `declareCapabilities` (`upgrade-required` on unknown capability), `admitDevice` capability-2 32/128 quota, `canGovern`.
-- `packages/e2ee-core/src/internal/foundation/content-format.ts`: `encodeDocumentContext` (`docEpoch` already in `D`, rejected when `!= 0` in v1), `contentKeyInfo` (document vs non-document HKDF `info`).
-- `packages/e2ee-core/src/internal/machine-sharing.ts`: `authorizeMachineExecution` (currently permits active `kind = 1` devices as requesters and relies on single-member `ownerMembershipId`).
-- `packages/e2ee-core/src/host/staging.ts`: `EpochStagedGroupDto` 4,096-envelope cap tied to org-key recipients.
-- [Loro Streams UserSpace](../../../docs/loro-streams-user-space.md): `{workspaceId}:meta`, `{workspaceId}:s:{sessionId}`, `{workspaceId}:sh:{sessionId}` stream separation.
-- [Whitepaper 0.21](../../../../specs/e2ee/whitepaper.md), [formats-v1](../../../../specs/e2ee/formats-v1.md), and [0.21 proposal](2026-12-03-e2ee-pq-signatures-and-checkpoints.md).
+- `packages/e2ee-core/src/internal/ledger/policy.ts`: `SUPPORTED_CAPABILITIES = new Set([1, 2])`, `declareCapabilities` (`upgrade-required`), capability-2 32/128 counters, `rotationRequired` on revoke/replace, `canGovern`.
+- `packages/e2ee-core/src/internal/ledger/snapshot-codec.ts`: version check before capability check (addressed by #3813).
+- `packages/e2ee-core/src/internal/foundation/content-format.ts`: `encodeDocumentContext` (`docEpoch` in `D`, rejected when `!= 0` in v1), `contentKeyInfo`.
+- `packages/e2ee-core/src/internal/machine-sharing.ts`: `authorizeMachineExecution` (same-membership shortcut and `kind = 1` requester eligibility).
+- `packages/e2ee-core/src/host/staging.ts`: `EpochStagedGroupDto` 4,096-envelope limit tied to org-key recipients.
+- `packages/shared/src/encrypted-attachment.ts`: per-file random attachment keys.
+- [Loro Streams UserSpace](../../../docs/loro-streams-user-space.md): `{workspaceId}:meta`, `{workspaceId}:s:{sessionId}`, `{workspaceId}:sh:{sessionId}`, `{workspaceId}:fi:{owner}`, `{workspaceId}:fis:{owner}`, `{workspaceId}:ledger:{genesisHash}`.
+- [Whitepaper 0.21](../../../../specs/e2ee/whitepaper.md), [formats-v1](../../../../specs/e2ee/formats-v1.md) (with #3806 and #3813), and [0.21 proposal](2026-12-03-e2ee-pq-signatures-and-checkpoints.md).
 - Verification status: proposal only; no capability 3 formats, vectors, or runtime paths are implemented or verified yet.
