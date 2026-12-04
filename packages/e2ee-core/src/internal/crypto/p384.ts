@@ -272,9 +272,7 @@ export function verifyP384Sync(
       })
     )
       return Result.succeed(undefined);
-  } catch {
-    // Pre-checked inputs never throw; any library refusal is a bad signature.
-  }
+  } catch {}
   return Result.fail(new ValidationError({ code: 'bad-signature' }));
 }
 

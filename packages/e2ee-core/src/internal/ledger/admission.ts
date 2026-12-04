@@ -44,7 +44,6 @@ export const prepareMemberJoin = Effect.fnUntraced(function* (input: {
   const genesis = yield* Effect.fromResult(lift(Bytes.genesisHash(input.genesis.toBytes())));
   const requestId = yield* Effect.fromResult(lift(Bytes.requestId(input.requestId.toBytes())));
   const userId = yield* Effect.fromResult(lift(Bytes.userId(input.userId.toBytes())));
-  // Capture every field before the borrowed signer can await.
   const signer = input.signer,
     expiresAt = input.expiresAt;
   const signed = yield* signMemberEvidence(signer, { genesis, requestId, userId, expiresAt });
@@ -74,7 +73,6 @@ export const prepareDeviceAdmission = Effect.fnUntraced(function* (input: {
   const targetMembershipId = yield* Effect.fromResult(
     lift(Bytes.membershipId(input.membershipId.toBytes()))
   );
-  // Capture every field before the borrowed signer can await.
   const kind = input.kind,
     machineId = input.machineId,
     signer = input.signer;

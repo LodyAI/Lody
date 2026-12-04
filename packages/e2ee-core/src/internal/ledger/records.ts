@@ -247,7 +247,6 @@ function parseOperation(value: CborValue): Result.Result<Operation, LedgerError>
           previousEpochKey: yield* packet(p[4]),
         });
       case 9: {
-        // The shape is permanent; support for each code is decided at replay.
         yield* array(p, 2);
         const codes = yield* array(p[1]!);
         if (codes.length < 1 || codes.length > MAX_DECLARED_CAPABILITIES)

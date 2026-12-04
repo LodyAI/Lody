@@ -199,7 +199,6 @@ export function encodeMachineSharingPolicy(
       owner = yield* rawHex(policy.ownerMembershipId, 16);
     const signer = yield* rawHex(policy.signer, 32),
       request = yield* rawHex(policy.requestId, 16);
-    // Generation is the machine's initial admission deviceId (32 bytes).
     const generation = yield* rawHex(policy.generation, 32);
     yield* mapped(Bytes.signingPublicKey(signer));
     if (

@@ -631,7 +631,6 @@ export const makeWorkspaceRecovery = Effect.fnUntraced(function* (input: Workspa
                   .devices.get(hex(identity.publicKey.toBytes()));
                 if (previousDevice) return yield* vaultError('unauthorized');
                 const signAdmission = Effect.fnUntraced(function* (view: LedgerView) {
-                  // Evidence submission belongs to the admission append path (not yet carried here).
                   const { command } = yield* prepareDeviceAdmission({
                     genesis,
                     membershipId: membership,

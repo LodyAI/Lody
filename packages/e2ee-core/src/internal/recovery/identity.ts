@@ -154,7 +154,6 @@ export const importRecoveryIdentity = Effect.fnUntraced(function* (value: Recove
           signing
         )
       );
-      // R's ledger signer holds its own seed copy until the identity is disposed.
       const ledger = await Effect.runPromise(
         openDeviceKeySigner({
           signatureSeed: value.signatureSeed,

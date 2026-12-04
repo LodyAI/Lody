@@ -636,7 +636,6 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
         await managed.success.closeAsync();
         throw cause;
       }
-      // The ledger signer holds its own seed copy until custody closes.
       const ledger = await Effect.runPromise(
         Effect.result(
           openDeviceKeySigner({

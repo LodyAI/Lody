@@ -219,9 +219,6 @@ function sortedUnique<T>(rows: readonly T[], key: (row: T) => Uint8Array): Res<T
   return Result.succeed(sorted);
 }
 
-// ---------------------------------------------------------------------------
-// §6.1 Merkle tree hash and §6.2 leaves
-
 /**
  * RFC 9162 §2.1 Merkle Tree Hash with SHA-256 (formats-v1 §6.1): `SHA-256("")`
  * for no leaves, `SHA-256(0x00 || d)` for a leaf, `SHA-256(0x01 || left || right)`
@@ -341,9 +338,6 @@ export function epochLeaf(entry: EpochEntry): Res<Uint8Array<ArrayBuffer>> {
   });
 }
 
-// ---------------------------------------------------------------------------
-// §6.3 digest
-
 /** The four §6.2 table roots. */
 export interface AuthorizationStateRoots {
   readonly membershipsRoot: Uint8Array;
@@ -452,9 +446,6 @@ export function authorizationStateDigest(
     })
   );
 }
-
-// ---------------------------------------------------------------------------
-// §7.1 snapshot v7
 
 /** Options for {@link decodeSnapshotV7}. */
 export interface DecodeSnapshotV7Options {
@@ -596,7 +587,6 @@ function decodeSnapshotValue(
     const fields: readonly CborValue[] = value;
     if ((yield* uintAt(fields[0])) !== SNAPSHOT_VERSION_V7) return yield* fail('unknown-version');
     if (fields.length !== 18) return yield* fail('canonical');
-    // Rule 1: capabilities first, exactly as full replay.
     const capsValue = fields[6];
     if (!Array.isArray(capsValue)) return yield* fail('canonical');
     const capabilities = yield* checkCapabilities(capsValue as number[]);
@@ -610,7 +600,6 @@ function decodeSnapshotValue(
     const rotationRequired = fields[5];
     if (typeof rotationRequired !== 'boolean') return yield* fail('canonical');
 
-    // Rule 2: ordering and alignment.
     const membershipTable = yield* rowsOf(fields[7], MEMBERSHIP_ROW);
     const memberships: MembershipEntry[] = [];
     for (let at = 0; at < membershipTable.length; at += MEMBERSHIP_ROW) {
@@ -712,7 +701,6 @@ function decodeSnapshotValue(
     for (let at = 0; at < linkTable.length; at += ABANDONMENT_ROW) {
       const epoch = linkView.getUint32(at);
       const baseEpoch = linkView.getUint32(at + 4);
-      // tag 11: nextEpoch = currentEpoch + 1 and baseEpoch < currentEpoch.
       if (epoch <= previousLink || epoch >= epochCount || baseEpoch >= epoch - 1)
         return yield* fail('canonical');
       baseEpochs.set(epoch, baseEpoch);
@@ -727,7 +715,6 @@ function decodeSnapshotValue(
         ...(baseEpochs.has(e) ? { baseEpoch: baseEpochs.get(e)! } : {}),
       });
 
-    // Rule 3: structural invariants.
     if (active.length > MAX_ACTIVE_DEVICES || memberships.length < 1)
       return yield* fail('canonical');
     const owners = memberships.filter((m) => m.role === 'owner');
@@ -760,14 +747,12 @@ function decodeSnapshotValue(
     if (baseEpochs.size > 0 && !capabilities.includes(2)) return yield* fail('canonical');
     if (closedJoins.length !== memberships.length - 1) return yield* fail('canonical');
 
-    // Rule 4: every device's signing key.
     for (const d of devices) {
       if (options.revalidateKeys && !p384PublicKeyValid(d.signingPublicKey))
         return yield* fail('invalid-key');
       if (!bytesEqual(hash(d.signingPublicKey), d.signingP384KeyDigest))
         return yield* fail('invalid-key');
     }
-    // Rule 5: active device bundles, component digests and deviceId.
     for (const d of active) {
       const control = d.controlPublicKey!;
       const keys = [control, d.signingPublicKey, d.encryptionPublicKey!, d.transportPublicKey!];
@@ -793,8 +778,6 @@ function decodeSnapshotValue(
       )
         return yield* fail('invalid-key');
     }
-    // Rule 6: global component-key uniqueness (§3.3). Both P-384 components share
-    // one namespace, which also forbids controlP384 == signingP384 on one device.
     const mlDsa = new Set<string>();
     const p384 = new Set<string>();
     const encryption = new Set<string>();
@@ -826,7 +809,6 @@ function decodeSnapshotValue(
       closedJoins,
       epochs,
     };
-    // Rule 7.
     const { stateDigest } = yield* authorizationStateDigest(tables);
     if (
       options.expectedStateDigest !== undefined &&
@@ -859,9 +841,6 @@ export function decodeSnapshotV7(
     )
   );
 }
-
-// ---------------------------------------------------------------------------
-// §7.2 chunking
 
 /** A decoded chunk manifest. `stateDigest` is unauthenticated until compared with a checkpoint. */
 export interface SnapshotManifestV7 {
@@ -1018,9 +997,6 @@ export function assembleSnapshotV7(
     })
   );
 }
-
-// ---------------------------------------------------------------------------
-// §8 retained local state v7
 
 /** How the retained state was verified. */
 export type RetainedVerificationSource =

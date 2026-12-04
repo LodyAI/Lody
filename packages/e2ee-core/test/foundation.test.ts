@@ -119,7 +119,6 @@ describe('bounded canonical CBOR', () => {
     ])
       expect(Result.isFailure(decodeCbor(hex(wire)))).toBe(true);
     expect(Result.isFailure(decodeCbor(new Uint8Array(8193)))).toBe(true);
-    // formats-v1 §1.1: a 2,049-byte control key fits; 4,097 bytes do not.
     expect(Result.isSuccess(encodeCbor([new Uint8Array(4096)]))).toBe(true);
     expect(Result.isFailure(encodeCbor([new Uint8Array(4097)]))).toBe(true);
   });

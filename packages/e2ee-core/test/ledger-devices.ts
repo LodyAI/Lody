@@ -88,7 +88,6 @@ export function testDevice(
   const signBytes = (message: Uint8Array) => new Uint8Array(sign(null, message, ed));
   const control = wasmP384Key(seed, 'control')!;
   const deviceKey = wasmP384Key(seed, 'device')!;
-  // RFC 6979 deterministic ECDSA so a re-signed test record has identical bytes.
   const scalar = (pkcs8: Uint8Array) => pkcs8.slice(35, 83);
   const controlKey = scalar(control.pkcs8);
   const deviceP384 = scalar(deviceKey.pkcs8);

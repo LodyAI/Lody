@@ -163,7 +163,6 @@ export function checkLocalPublication(
     )
       return yield* invalid();
     const decoded = yield* decodeRecord(record);
-    // Installation reports name the recipient by its Ed25519 transport key.
     const signer = Result.getOrUndefined(deviceTransportKey(view, decoded.body.signer));
     if (!signer || keyId(signer.toBytes()) !== c.recipient) return yield* invalid();
     const b = decoded.body;

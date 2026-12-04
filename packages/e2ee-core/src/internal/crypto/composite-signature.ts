@@ -29,9 +29,6 @@ import {
 
 export const COMPOSITE_SIGNATURE_BYTES = MLDSA65_SIGNATURE_BYTES + P384_SIGNATURE_BYTES;
 
-// Only the complete asynchronous verification path (WebAssembly ML-DSA plus
-// WebCrypto ECDSA after the strict pre-checks) adds exact successful tuples, so
-// synchronous replay can skip recomputing them. A hit proves mathematics only.
 const VERIFIED_CACHE_LIMIT = 1024;
 const verifiedComposites = new Set<string>();
 const tupleId = (key: Uint8Array, ctx: Uint8Array, message: Uint8Array, signature: Uint8Array) => {

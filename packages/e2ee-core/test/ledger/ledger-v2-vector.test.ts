@@ -34,7 +34,6 @@ import {
 } from '../../src/host/quota';
 import vector from '../ledger-v2-vector.json';
 
-// Independent Python vector (#3796) generated from formats-v1 Part A; never regenerated from this code.
 const fromHex = (value: string) => new Uint8Array(Buffer.from(value, 'hex'));
 const toHex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
 const records = vector.records.map(fromHex);
@@ -160,7 +159,6 @@ describe('ledger v2 independent vector', () => {
         possessionDigest: op.possessionDigest,
       };
       Result.getOrThrow(verifyDeviceEvidence(evidence, fields));
-      // Any field mismatch fails the proof, never silently admits.
       const other = verifyDeviceEvidence(evidence, {
         ...fields,
         targetMembershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16))),
@@ -204,19 +202,16 @@ describe('ledger v2 independent vector', () => {
       Result.getOrThrow(selfServiceChargeBytes(records[position]!));
     for (const position of [k.admitOwnerPhone, k.admitMachine1, k.revokeMachine2Tag5])
       expect(charge(position), `position ${position}`).toBe(records[position]!.length);
-    // Tag 12 counts like the tag 5 it contains.
     expect(charge(k.revokePhoneAndPublishEpoch1Tag12)).toBe(
       records[k.revokePhoneAndPublishEpoch1Tag12]!.length
     );
     for (const position of [k.genesis, k.checkpoint129Tag13, k.admitBob, k.setRoleBobAdmin])
       expect(charge(position), `position ${position}`).toBeNull();
-    // A ~7 KB admission: as many as fit in the hourly window pass; the next waits for the oldest.
     const size = charge(k.admitOwnerPhone)!;
     const fit = Math.floor(SELF_SERVICE_QUOTA.hourlyBytes / size);
     const history = Array.from({ length: fit }, (_, i) => ({ issuedAt: 1_000 + i, bytes: size }));
     expect(selfServiceRetryAt(history.slice(0, fit - 1), 2_000, size)).toBeNull();
     expect(selfServiceRetryAt(history, 2_000, size)).toBe(1_000 + 3_600_000);
-    // Two charges per hour stay under the hourly limit; the daily 256 KiB window binds.
     const daily = Math.floor(SELF_SERVICE_QUOTA.dailyBytes / size);
     const spread = Array.from({ length: daily }, (_, i) => ({
       issuedAt: i * 1_800_000,

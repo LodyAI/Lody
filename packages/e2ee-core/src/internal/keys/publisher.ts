@@ -202,7 +202,6 @@ export class EpochPublisher extends Context.Service<
       const signer = identity.signer;
       const publicKey = signer.publicKey;
       const ledgerSigner = identity.ledgerSigner;
-      // Ledger records name this device by deviceId; envelopes still use `signer`.
       const deviceId = Result.getOrThrow(Bytes.deviceId(ledgerSigner.deviceId));
       const ledger = yield* VerifiedLedger;
       const installed = yield* InstalledEpochKeys;

@@ -60,7 +60,6 @@ export function selfServiceRetryAt(
     day = 86_400_000;
   if (bytes > limits.hourlyBytes || bytes > limits.dailyBytes) return Infinity;
   const sorted = [...history].sort((a, b) => a.issuedAt - b.issuedAt);
-  // The earliest time at which the charges still inside `window` leave room for `bytes`.
   const readyAt = (window: number, limit: number) => {
     let spent = 0;
     const inside = sorted.filter((row) => row.issuedAt > now - window);

@@ -143,7 +143,6 @@ function verify(
     if (!Array.isArray(root) || root.length !== 3) return yield* Result.fail(proofFailure());
     const bodyBytes = yield* Result.mapError(encodeEvidenceCbor(root[0]!), () => proofFailure());
     const expectedBytes = yield* lift(encodeEvidenceCbor(expectedBody));
-    // Field-by-field equality with the admission record, compared as canonical bytes.
     if (!bytesEqual(bodyBytes, expectedBytes)) return yield* Result.fail(proofFailure());
     yield* Result.mapError(
       verifyDeviceP384Sync(keyBundle.signingPublicKey, evidenceDomain, bodyBytes, root[1]),

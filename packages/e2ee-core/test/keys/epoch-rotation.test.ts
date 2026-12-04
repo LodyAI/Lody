@@ -203,7 +203,6 @@ function fixture(kind: 0 | 1 | 2 = 0, activeDevices = 2) {
       }),
   });
   const signer = f.owner.signer;
-  // Counts ledger record signatures (composite control signatures over `sig/v2`).
   const ledgerSigner: DeviceKeySigner = {
     ...f.owner.ledgerSigner,
     signControl: (ctx, message) =>
@@ -2185,8 +2184,6 @@ describe('durable local epoch rotation', () => {
       })
     );
     const owner = retained.tables.memberships.find((m) => m.role === 'owner')!.membershipId;
-    // Own retained state skips curve and X-Wing re-validation but keeps every
-    // digest and deviceId binding, so synthetic rows carry valid points and consistent digests.
     const sha = (bytes: Uint8Array) => new Uint8Array(createHash('sha256').update(bytes).digest());
     const tagged = (length: number, tag: number, i: number) => {
       const bytes = new Uint8Array(length).fill(tag);

@@ -166,7 +166,6 @@ function replay(
           if (body.type !== 'ordinary') return yield* fail('genesis-mismatch');
           if (!body.previousHash.equals(hashAt(state, state.hashes.length - 1)!))
             return yield* fail('wrong-parent');
-          // Checkpoints occupy exactly the positions 129·k; nothing else may.
           if (isCheckpointPosition(position) !== (body.operation.type === 'checkpoint'))
             return yield* fail('invalid-operation');
           const signer = activeDevice(state, keyId(body.signer.toBytes()));
@@ -285,9 +284,6 @@ const auditLedgerEffect = Effect.fnUntraced(function* (
   for (let start = 0; start < count; start += 32) {
     yield* Effect.yieldNow;
     const batch = records.slice(start, start + 32);
-    // Warm only exact mathematical signature successes through the native
-    // (WebCrypto) path. The shared strict replay kernel still decides chain
-    // order, permission failures and positions, and re-verifies anything not warmed.
     const known = view ? states.get(view) : undefined;
     for (const bytes of batch) {
       const parsed = decodeRecord(bytes);
@@ -303,11 +299,7 @@ const auditLedgerEffect = Effect.fnUntraced(function* (
         RECORD_SIGNATURE_CONTEXT,
         parsed.success.bodyBytes,
         parsed.success.signature.toBytes()
-      ).pipe(
-        // No warm result is never a verdict: the synchronous kernel decides,
-        // including `native-unavailable` when ML-DSA cannot run at all.
-        Effect.catch(() => Effect.void)
-      );
+      ).pipe(Effect.catch(() => Effect.void));
     }
     const end = start + batch.length;
     const point = {
@@ -489,7 +481,6 @@ export function authorizeUnsignedRecord(
   const state = states.get(view);
   if (!state) return fail('unauthorized');
   if (!bytesEqual(body.previousHash.toBytes(), view.head.toBytes())) return fail('wrong-parent');
-  // Same position rules as replay, before any signer work.
   const position = view.length;
   if (isCheckpointPosition(position) !== (body.operation.type === 'checkpoint'))
     return fail('invalid-operation');

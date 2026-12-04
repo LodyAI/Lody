@@ -124,7 +124,6 @@ export function authenticateEpochStagedGroup(
       record.body.type !== 'ordinary'
     )
       return yield* Result.fail(fail('uncommitted'));
-    // Envelopes are still signed by the publishing device's Ed25519 transport key.
     const sender = yield* Result.mapError(deviceTransportKey(view, record.body.signer), () =>
       fail('invalid-group')
     );

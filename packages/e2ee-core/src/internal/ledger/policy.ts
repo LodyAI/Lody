@@ -378,7 +378,6 @@ export function applyOperation(
     const op = body.operation;
     switch (op.type) {
       case 'checkpoint':
-        // Any active device may write one; the replay kernel checks position and digest.
         break;
       case 'admitMember': {
         if (!manage) return yield* fail('unauthorized');
@@ -491,7 +490,6 @@ export function applyOperation(
         yield* revoke(s, actor, op.target);
         break;
       case 'revokeDeviceAndPublishEpoch': {
-        // Exactly tag 5 followed by tag 7: both must be valid in that order.
         if (!manage || op.target.equals(body.signer)) return yield* fail('unauthorized');
         yield* revoke(s, actor, op.target);
         yield* publish(s, op);
@@ -549,7 +547,6 @@ export function applyOperation(
         if (!cap2) return yield* fail('invalid-operation');
         if (!owner) return yield* fail('unauthorized');
         if (op.baseEpoch >= s.epoch.number) return yield* fail('invalid-operation');
-        // A recovery link cannot select a key already abandoned by an earlier link.
         if (
           [...s.historyPackets].some(
             ([, row]) =>

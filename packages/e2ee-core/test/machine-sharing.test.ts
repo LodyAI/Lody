@@ -660,7 +660,6 @@ describe('owner-signed complete machine sharing policies', () => {
         })
       )
     ).toBe(true);
-    // The record hash covers only the body, so damage a body byte (inside previousHash).
     corrupted[8]! ^= 1;
     for (const admissionChain of [
       [],

@@ -109,14 +109,12 @@ describe('authorization-state digest (formats-v1 §6)', () => {
     expect(leavesOf(t.memberships, membershipLeaf)).toEqual(pos128.membershipsLeaves);
     expect(leavesOf(t.devices, deviceLeaf)).toEqual(pos128.devicesLeaves);
     expect(leavesOf(t.closedJoins, closedJoinLeaf)).toEqual(pos128.closedJoinsLeaves);
-    // Epochs 0..2 are unchanged between positions 14 and 128 (includes the tag 11 form).
     const pos14 = vector.stateDigests.pos14;
     expect(leavesOf(t.epochs.slice(0, 3), epochLeaf)).toEqual(pos14.epochsLeaves);
     expect(leavesOf(t.epochs.slice(0, 1), epochLeaf)).toEqual(
       vector.stateDigests.pos0.epochsLeaves
     );
     expect(hex(merkleTreeHash(t.epochs.map((e) => ok(epochLeaf(e)))))).toBe(pos128.epochsRoot);
-    // At genesis the creator's (now still recorded) device leaf was the only active row.
     const creator = t.devices.find((d) => hex(d.deviceId) === vector.genesis.creatorDeviceId)!;
     expect(leavesOf([{ ...creator, active: true }], deviceLeaf)).toEqual(
       vector.stateDigests.pos0.devicesLeaves
@@ -179,7 +177,6 @@ describe('snapshot v7 (formats-v1 §7.1)', () => {
   });
 
   it('checks capabilities before anything else', () => {
-    // Unsupported capability wins over a broken device order.
     const broken = decodeRaw((f) => {
       f[6] = [1, 2, 3];
       f[8] = swapRows(f[8] as Uint8Array, 210, 0, 1);
@@ -202,13 +199,11 @@ describe('snapshot v7 (formats-v1 §7.1)', () => {
     expect(code(decodeRaw((f) => (f[14] = swapRows(f[14] as Uint8Array, 48, 0, 1))))).toBe(
       'canonical'
     );
-    // Missing machine binding for a historical machine device.
     const bindings = (f: CborValue[]) => f[9] as Uint8Array;
     const firstBindingLength = (b: Uint8Array) => 38 + ((b[36]! << 8) | b[37]!);
     expect(
       code(decodeRaw((f) => (f[9] = bindings(f).slice(firstBindingLength(bindings(f))))))
     ).toBe('canonical');
-    // A binding pointing at a non-machine row.
     const t = decoded();
     const personal = t.devices.findIndex((d) => d.kind !== 'machine');
     expect(
@@ -220,7 +215,6 @@ describe('snapshot v7 (formats-v1 §7.1)', () => {
         })
       )
     ).toBe('canonical');
-    // Signing-key column one row short, active columns misaligned.
     expect(code(decodeRaw((f) => (f[10] = (f[10] as Uint8Array).slice(97))))).toBe('canonical');
     expect(code(decodeRaw((f) => (f[13] = (f[13] as Uint8Array).slice(32))))).toBe('canonical');
     expect(code(decodeRaw((f) => (f[16] = (f[16] as Uint8Array).slice(72))))).toBe('canonical');
@@ -238,7 +232,6 @@ describe('snapshot v7 (formats-v1 §7.1)', () => {
         }))
       )
     ).toBe('canonical');
-    // Owner keeps only machine / retired devices.
     expect(
       code(
         decodeEdited((t) => {
@@ -283,7 +276,6 @@ describe('snapshot v7 (formats-v1 §7.1)', () => {
         }))
       )
     ).toBe('canonical');
-    // Abandonment needs capability 2 and baseEpoch < epoch − 1.
     expect(code(decodeEdited((t) => ({ ...t, capabilities: [1] })))).toBe('canonical');
     expect(
       code(
@@ -315,7 +307,6 @@ describe('snapshot v7 (formats-v1 §7.1)', () => {
         }));
       });
     expect(code(reactivate(true))).toBe('canonical');
-    // With a distinct machineId the structure passes and the borrowed keys fail their digests.
     expect(code(reactivate(false))).toBe('invalid-key');
   });
 
@@ -354,7 +345,6 @@ describe('snapshot v7 (formats-v1 §7.1)', () => {
       );
     };
     expect(code(synthetic(4097))).toBe('canonical');
-    // At the cap the structure passes; the zero signing keys then fail strict P-384.
     expect(code(synthetic(4096))).toBe('invalid-key');
   });
 
@@ -363,7 +353,6 @@ describe('snapshot v7 (formats-v1 §7.1)', () => {
     const retired = t.devices.findIndex((d) => !d.active);
     const active = t.devices.findIndex((d) => d.active);
     const otherRetired = t.devices.findIndex((d, i) => !d.active && i !== retired);
-    // Valid P-384 points in the wrong rows: digest mismatch.
     expect(
       code(
         decodeEdited((x) =>
@@ -374,7 +363,6 @@ describe('snapshot v7 (formats-v1 §7.1)', () => {
         )
       )
     ).toBe('invalid-key');
-    // Off-curve signing key with a matching digest: strict preflight.
     const offCurve = new Uint8Array(97).fill(1);
     offCurve[0] = 4;
     expect(
@@ -403,7 +391,6 @@ describe('snapshot v7 (formats-v1 §7.1)', () => {
         )
       )
     ).toBe('invalid-key');
-    // An active row whose deviceId does not hash from its keys (not referenced by a join).
     const joined = new Set(t.closedJoins.map((j) => hex(j.deviceId)));
     const unjoined = t.devices.findIndex((d) => d.active && !joined.has(hex(d.deviceId)));
     expect(
@@ -423,7 +410,6 @@ describe('snapshot v7 (formats-v1 §7.1)', () => {
     const t = decoded();
     const retired = t.devices.findIndex((d) => !d.active);
     const other = t.devices.findIndex((d) => d.active);
-    // Retired rows carry digests only, so uniqueness is the check that catches them.
     expect(
       code(
         decodeEdited((x) =>
@@ -495,13 +481,11 @@ describe('snapshot chunking (formats-v1 §7.2)', () => {
     expect(code(decodeSnapshotManifestV7(manifestBytes, vector.snapshotV7.totalBytes - 1))).toBe(
       'oversize'
     );
-    // A many-chunk manifest exceeds the response cap for a small budget before decoding.
     const big = ok(
       snapshotManifestV7(new Uint8Array(3 * MAX_SNAPSHOT_CHUNK_BYTES), expectedDigest)
     );
     expect(big.manifestBytes.length).toBeGreaterThan(maxSnapshotManifestBytes(1000));
     expect(code(decodeSnapshotManifestV7(big.manifestBytes, 1000))).toBe('oversize');
-    // Wrong chunk size or digest count.
     const fields = ok(decodeRetainedCbor(manifestBytes)) as CborValue[];
     const altered = (i: number, value: CborValue) =>
       decodeSnapshotManifestV7(
@@ -531,7 +515,6 @@ describe('snapshot chunking (formats-v1 §7.2)', () => {
     const tampered = new Uint8Array(c1!);
     tampered[7]! ^= 1;
     expect(code(verifySnapshotChunkV7(manifest, 1, tampered))).toBe('checkpoint-mismatch');
-    // Same-length chunks in the wrong slots fail their index-bound digest.
     expect(code(assembleSnapshotV7(manifest, [c1!, c0!, c2!]))).toBe('checkpoint-mismatch');
     expect(code(assembleSnapshotV7(manifest, [c0!, c1!]))).toBe('canonical');
   });
@@ -631,11 +614,8 @@ describe('retained state v7 (formats-v1 §8)', () => {
       return code(decodeRetainedStateV7(ok(encodeRetainedCbor(copy)), expected));
     };
     expect(altered((f) => (f[0] = 6))).toBe('unknown-version');
-    // hashesOffset + K − 1 must equal position.
     expect(altered((f) => (f[5] = (f[5] as Uint8Array).slice(32)))).toBe('checkpoint-mismatch');
-    // Last hash must be head.
     expect(altered((f) => (f[5] = (f[5] as Uint8Array).slice(0, -32)))).toBe('checkpoint-mismatch');
-    // joinAnchor shape follows verificationSource.
     expect(altered((f) => (f[2] = 1))).toBe('canonical');
     expect(altered((f) => (f[3] = [0, genesis, genesis]))).toBe('canonical');
     expect(altered((f) => (f[2] = 2))).toBe('canonical');
@@ -653,13 +633,11 @@ describe('retained state v7 (formats-v1 §8)', () => {
       altered((f) => (f[6] = new Uint8Array([...publication(2, r11), ...publication(1, r10)])))
     ).toBe('canonical');
     expect(altered((f) => (f[6] = publication(500, r10)))).toBe('canonical');
-    // A publication whose record hash is not among the retained hashes.
     expect(altered((f) => (f[6] = publication(1, unhex(vector.records[129]!))))).toBe(
       'checkpoint-mismatch'
     );
     expect(altered((f) => (f[6] = publication(1, r10).slice(0, -1)))).toBe('canonical');
 
-    // The encoder refuses what decode would refuse.
     expect(code(encodeRetainedStateV7({ ...state(), hashes: hashes.slice(1) }))).toBe(
       'checkpoint-mismatch'
     );
