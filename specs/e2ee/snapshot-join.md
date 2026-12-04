@@ -80,10 +80,23 @@ position-based ledger paging, aligned with [formats-v1 §7.2](formats-v1.md#72-c
   *Rationale:* matches the proposal's content-addressed model, uniquely identifies
   immutable archived snapshots across retries and hot-segment rotation, enables
   safe object-storage caching, and supports future snapshot transports without
-  changing the lookup key. To discover `stateDigest`, a joining device first reads
-  the `tag 13` checkpoint record at `checkpointPosition` via `history` (`fromIndex`),
-  verifies `recordHash == checkpointHash` (when anchored), and extracts `stateDigest`
-  from that record.
+  changing the lookup key.
+  - **When `p == 0` (genesis anchor):** Position `0` is the genesis record (never
+    a `tag 13` checkpoint and has no `stateDigest`). The joining device fetches
+    index `0` via `history` (`fromIndex = 0`), verifies the genesis record against
+    its pinned `genesisHash`, and replays forward from index `1` — no
+    `snapshotManifest` or `snapshotChunk` fetch is needed.
+  - **When `p > 0` (checkpoint anchor, `p = 129 * k`, `k >= 1`):** For machine
+    pairing and link invitations, the joining device reads index `p` via `history`
+    (`fromIndex = p`), verifies `recordHash == checkpointHash`, and extracts
+    `stateDigest` from the `tag 13` record. For **account pairing**, the approval
+    MAC authenticates `(genesis, admissionRecordHash)` without a checkpoint field:
+    using any server-provided locator hint only as an untrusted index, the client
+    verifies the admission record against `admissionRecordHash`, walks
+    `previousHash` strictly backward to the nearest `tag 13` checkpoint (or
+    genesis at `0`), adopts that record's `stateDigest` (or replays from genesis
+    when `p == 0`), and computes the download budget from that authenticated chain
+    as `(parentPosition + 1) * 4,096 B`.
 
 ### `cloud-api` DTO shapes (`packages/cloud-api`)
 
@@ -96,10 +109,19 @@ position-based ledger paging, aligned with [formats-v1 §7.2](formats-v1.md#72-c
    - The server returns contiguous raw records starting at `startIndex === fromIndex`,
      spanning archived cold segments and the hot segment transparently, capped at
      `<= 8 MiB` (`8,388,608 B`) per page.
+   - **Backward compatibility for legacy clients (`#3802`):** When a request does
+     NOT explicitly opt into the new paging (i.e., omits `fromIndex` and `limit`),
+     the server MUST continue returning **at most 64 records per page** so existing
+     clients (which reject pages `> 64` records or total length `> 16,384`) do not
+     break. Phase 5 MUST update mobile, desktop, and recovery history readers in
+     lockstep to lift both the 64-record page limit and the 16,384 total-length check.
    - `E2eeWorkspaceHistoryPage` is unchanged (`workspaceId`, `genesisHash`,
-     `checkpoint`, `startIndex`, `recordsHex`, `position`, `nextCursor`). Clients
-     still verify `startIndex == expectedNextPosition`, `previousHash == expectedHead`,
-     and exact checkpoint cadence (`position % 129 === 0` iff `tag 13`).
+     `checkpoint`, `startIndex`, `recordsHex`, `position`, `nextCursor`). Note that
+     the record index is `p = startIndex + i` (whereas the DTO's `position` string
+     is an opaque resume cursor, never a numeric index). Clients still verify
+     `startIndex == expectedNextPosition`, `previousHash == expectedHead`, genesis
+     at `p == 0`, and exact checkpoint cadence **for `p > 0`** (`p % 129 === 0`
+     iff `tag 13`, per [formats-v1 §4.7](formats-v1.md#47-tag-13-checkpoint)).
 
 2. **Snapshot manifest (`e2eeWorkspaces.snapshotManifest`):**
    ```ts
@@ -149,13 +171,19 @@ position-based ledger paging, aligned with [formats-v1 §7.2](formats-v1.md#72-c
    RPC transport.)*
 
 4. **Client verification sequence (aligned with `formats-v1` §7.2):**
-   - Fetch `snapshotManifest`, enforce the pre-decode manifest byte cap
-     `64 + ceil(B / 2,097,152) * 32` **before** CBOR decoding, check
+   - **Streaming & pre-decode bounds:** Enforce cumulative byte limits **during
+     transport receive, decompression, and JSON/field parsing** (never buffering
+     an unbounded response before checking), and cap encoded field lengths
+     **before** decoding:
+     - `manifestHex`: at most `2 * (64 + ceil(B / 2,097,152) * 32)` hex chars
+       (**`<= 1,152` hex chars** under the `32 MiB` email budget).
+     - `chunkBase64`: at most `4 * ceil(expectedChunkBytes / 3)` base64 chars.
+   - Fetch `snapshotManifest`, enforce the receive/pre-decode limits above, check
      `snapshotVersion` (`> 7 -> upgrade-required` halt), and require
      `SnapshotManifestV7[1] == expectedStateDigest` and `0 < totalBytes <= B`.
    - Fetch `snapshotChunk` for `chunkIndex = 0 .. totalChunks - 1` (resumably),
-     verifying exact decoded byte length and `chunkDigest[chunkIndex]` per
-     `formats-v1` §7.2 before retaining each chunk.
+     enforcing the receive/pre-decode base64 limit, exact decoded byte length, and
+     `chunkDigest[chunkIndex]` per `formats-v1` §7.2 before retaining each chunk.
    - Reassemble `snapshotBytes`, decode `SnapshotV7`, verify all §7.1 invariants
      and recomputed `stateDigest == expectedStateDigest`, and only then atomically
      persist the snapshot and join anchor.
@@ -165,8 +193,8 @@ position-based ledger paging, aligned with [formats-v1 §7.2](formats-v1.md#72-c
 | Caller | `history` (`fromIndex`) | `snapshotManifest` / `snapshotChunk` | Rationale |
 | --- | --- | --- | --- |
 | **Active workspace member** (account session) & **active bound device** (`kind = 0` personal, `kind = 1` machine, via `credential` / `cliToken`) | Allowed | Allowed | Standard workspace participants catching up or joining an admitted device. |
-| **Revoked historically bound device** (proven registered by a genuine ledger) | Allowed | Allowed | Narrow control-plane read so the device can observe its removal (no content, mailbox, epoch-key, write, or snapshot-upload access). |
-| **Recovery device `R`** (`kind = 2`, `R`-only credential) | Allowed | **Denied** | `R` always replays from genesis via paged `history` (`fromIndex = 0`) and never joins from a checkpoint snapshot; denying snapshot reads enforces least privilege. |
+| **Revoked historically bound device** (two-step verified, below) | Allowed **up to & including** its first invalidating record | Allowed **only for checkpoints strictly before** its first invalidating record | Narrow, time-bounded control-plane read so the device can verify its own removal without learning post-revocation members, roles, or `machineId`s. |
+| **Recovery device `R`** (`kind = 2` on verified ledger, `R`-only credential) | Allowed | **Denied** | `R` always replays from genesis via paged `history` (`fromIndex = 0`) and never joins from a checkpoint snapshot; denying snapshot reads enforces least privilege. |
 | **Unjoined invitee** (holding a link or email invite token before `tag 1` commits) | **Denied** | **Denied** | See trade-off below. |
 
 - **Unjoined invitees trade-off & email first-use timeline (no contradiction with the `32 MiB` budget):**
@@ -188,18 +216,41 @@ position-based ledger paging, aligned with [formats-v1 §7.2](formats-v1.md#72-c
     the client cannot derive `B = (p + 1) * 4,096 B` from an authenticated position
     and therefore enforces the fixed `32 MiB` local budget until safety codes are
     compared.
-- **Meaning and boundaries of "revoked historically bound device":**
-  - *Meaning:* A device whose `deviceId` (and `credentialHash` binding) appears in
-    the workspace's verified ledger history (`deviceHistory`, i.e., genuinely admitted
-    by `tag 1` or `tag 4`) and presents that bound device credential, even after
-    revocation (`tag 5` / `tag 12`) or membership removal (`tag 8` / `tag 10`).
-  - *Strict boundaries:* Grants read-only access to **signed control-plane bytes
-    only** (`history`, `snapshotManifest`, `snapshotChunk`) solely so the device
-    can cryptographically verify its own removal and transition to a revoked state.
-    It grants **zero** access to encrypted content streams, attachments, key-delivery
-    mailboxes, epoch-key envelopes, record appends, or snapshot uploads, and **never**
-    applies to unknown, unbound, or never-admitted devices (such as pending/rejected
-    join requests or unjoined invitees) or to `R`-only credentials on snapshot endpoints.
+  - *Over-budget recovery path (no duplicate `tag 1`):* If an email invitee hits
+    `snapshot-budget-exceeded`, `tag 1` has already committed — starting a new
+    link invitation would be rejected by the ledger as `replay`. Instead, the
+    client uses an **"attach out-of-band anchor to existing admission"** recovery
+    flow: keeping its existing key material, join request, device, and membership,
+    the user enters an Admin-provided out-of-band checkpoint anchor
+    `(genesisHash, checkpointPosition, checkpointHash)`, verifies it to unlock
+    `B = (p + 1) * 4,096 B`, and resumes snapshot download without submitting a
+    new `tag 1`.
+- **Two-step verification & post-revocation cutoff for "revoked historically bound device":**
+  - *Two-step authentication (the ledger does not store `credentialHash`):*
+    1. **Hosted credential binding:** Authenticate the presented credential
+       against the hosted backend's device-credential binding record for
+       `(workspaceId, deviceId)`.
+    2. **Verified ledger identity:** Confirm on the workspace's verified ledger
+       that this `deviceId` exists in `deviceHistory` for the same workspace —
+       covering **genesis-admitted creator devices**, `tag 1` member admissions,
+       `tag 4` device admissions, and **atomic machine replacements** (`tag 4`,
+       `kind = 1`, `replaces != null`) — and read its verified `kind` and
+       invalidation position. (`R` denial on snapshot endpoints is enforced
+       strictly from this verified `kind == 2`.)
+  - *Post-revocation read cutoff (enforced on both new and existing `history` endpoints; backend work in Phase 5A):*
+    - **`history`:** Capped at **up to and including** the first ledger record
+      that invalidated the device (its `tag 5`/`tag 12` revocation, `tag 4`
+      atomic replacement, or its membership's `tag 8`/`tag 10` removal), so the
+      device can cryptographically verify its own invalidation.
+    - **`snapshotManifest` / `snapshotChunk`:** Restricted to checkpoints
+      **strictly before** that first invalidating record (`checkpointPosition < invalidationPosition`).
+    - Members, roles, and `machineId`s added after that invalidating record are
+      never readable by the revoked device.
+  - *Other strict boundaries:* Grants **zero** access to encrypted content
+    streams, attachments, key-delivery mailboxes, epoch-key envelopes, record
+    appends, or snapshot uploads, and **never** applies to unknown, unbound, or
+    never-admitted devices (such as pending/rejected join requests or unjoined
+    invitees).
 
 ## Durable reopening and revocation
 
