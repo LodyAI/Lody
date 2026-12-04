@@ -877,7 +877,11 @@ impl StdioAcpSession {
                 .mcp_mounts
                 .iter()
                 .map(|m| match &m.transport {
-                    McpServerTransport::Http { url, headers, .. } => {
+                    McpServerTransport::Http {
+                        url,
+                        bearer_token,
+                        headers,
+                    } => {
                         if protocol_version == AcpProtocolVersion::V2
                             && negotiated.mcp_acp_channel
                         {
@@ -887,10 +891,22 @@ impl StdioAcpSession {
                                 "serverId": m.name,
                             })
                         } else {
-                            let headers_json: Vec<Value> = headers
+                            let mut headers_json: Vec<Value> = headers
                                 .iter()
                                 .map(|h| json!({ "name": h.name, "value": h.value }))
                                 .collect();
+                            let has_auth = headers
+                                .iter()
+                                .any(|h| h.name.eq_ignore_ascii_case("authorization"));
+                            if !has_auth
+                                && let Some(tok) = bearer_token
+                                && !tok.trim().is_empty()
+                            {
+                                headers_json.push(json!({
+                                    "name": "Authorization",
+                                    "value": format!("Bearer {tok}"),
+                                }));
+                            }
                             json!({
                                 "name": m.name,
                                 "type": "http",

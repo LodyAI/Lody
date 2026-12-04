@@ -588,6 +588,8 @@ pub struct LocalMachineRegistration {
 pub struct LoroMetaSessionInfo {
     pub session_id: String,
     pub machine_id: String,
+    #[serde(default)]
+    pub owner_user_id: Option<String>,
     pub agent_config_id: Option<String>,
     pub cli_type: String,
     pub agent_type: String,

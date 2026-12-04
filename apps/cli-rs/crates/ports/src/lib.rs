@@ -9,6 +9,7 @@ pub mod identity;
 pub mod machine_monitor;
 pub mod session_history;
 pub mod storage;
+pub mod workspace_bundle;
 
 pub use attachments::{
     LocalImageSource, PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
@@ -93,4 +94,9 @@ pub use storage::{
     ScheduleRunState, StorageLeaseMode, StorageLeasePort, SubmissionStage, TurnDiffCompression,
     TurnDiffEventInput, TurnDiffSummary, UnavailableAutomationStore, UnavailablePrPollerStore,
     UnavailableScheduleLedger,
+};
+pub use workspace_bundle::{
+    WorkspaceBundleExportSummary, WorkspaceBundleGap, WorkspaceBundleImportCounts,
+    WorkspaceBundleImportOutcome, WorkspaceBundlePlan, WorkspaceBundlePlanRoom,
+    WorkspaceBundlePort,
 };

@@ -33,9 +33,11 @@ pub use lody_ports::{
     SessionLiveStatus, SessionMetaSnapshot,
     SteerVerdict, StorageLeaseMode, TERMINAL_MAX_PER_SESSION, TerminalAttachReplay,
     TerminalEventSink, TerminalOpenOutcome, TerminalOutboundEvent, TerminalSnapshot,
-    TurnDiffSummary, TurnId, TurnTerminalOutcome, UserId, VerifiedPrincipal, WorkspaceId,
-    WorkspaceSecurityMode, get_machine_monitor_observer_key, get_machine_monitor_snapshot_key,
-    platform_machine_monitor_sample_ms,
+    TurnDiffSummary, TurnId, TurnTerminalOutcome, UserId, VerifiedPrincipal,
+    WorkspaceBundleExportSummary, WorkspaceBundleGap, WorkspaceBundleImportCounts,
+    WorkspaceBundleImportOutcome, WorkspaceBundlePlan, WorkspaceBundlePlanRoom,
+    WorkspaceBundlePort, WorkspaceId, WorkspaceSecurityMode, get_machine_monitor_observer_key,
+    get_machine_monitor_snapshot_key, platform_machine_monitor_sample_ms,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -875,6 +877,9 @@ pub trait ApplicationService: Send + Sync {
         None
     }
     fn session_attachments(&self) -> Option<Arc<dyn SessionAttachmentPort>> {
+        None
+    }
+    fn workspace_bundle(&self) -> Option<Arc<dyn WorkspaceBundlePort>> {
         None
     }
 }

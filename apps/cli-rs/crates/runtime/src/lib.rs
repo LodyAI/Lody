@@ -13,6 +13,7 @@ pub mod remote_sync_runner;
 mod roost_history;
 pub mod schedule_runner;
 pub mod workspace;
+mod workspace_bundle;
 
 use acp_helpers::{
     build_acp_capability_cache_entry, normalize_auth_methods_json, parse_agent_config_record,
@@ -47,7 +48,7 @@ use lody_ports::{
     PreviewCandidateRecord,
     ProjectStorePort, PtyPort, ScheduleLedgerPort, ScheduleProposalInput, ScheduleRepoPort,
     SessionAttachmentPort, SessionHistoryRpcPort, SessionLiveStatus, SessionRunStatus,
-    StorageLeasePort, TerminalOpenSpec, WorktreePort,
+    StorageLeasePort, TerminalOpenSpec, WorkspaceBundlePort, WorktreePort,
     validate_schedule_identifier, validate_schedule_prompt, validate_schedule_rule,
     validate_schedule_title,
 };
@@ -104,6 +105,7 @@ pub struct DaemonRuntime {
     machine_monitor: Arc<dyn MachineMonitorSampler>,
     roost_history: Arc<roost_history::RoostHistoryService>,
     attachments: Arc<attachments::LocalSessionAttachmentStore>,
+    workspace_bundle: Arc<workspace_bundle::LocalWorkspaceBundleService>,
     data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
     loro_runner: Option<loro_session_runner::LoroSessionRunner>,
     mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
@@ -161,11 +163,15 @@ impl DaemonRuntime {
             deps.machine_id.0.clone(),
             std::env::temp_dir().join("lody-attachments"),
         ));
+        let workspace_bundle = Arc::new(workspace_bundle::LocalWorkspaceBundleService::new(
+            deps.machine_id.0.clone(),
+        ));
         Self {
             deps: Arc::new(deps),
             machine_monitor,
             roost_history,
             attachments,
+            workspace_bundle,
             data_plane: None,
             loro_runner: None,
             mcp_endpoint: Arc::new(RwLock::new(None)),
@@ -185,6 +191,8 @@ impl DaemonRuntime {
 
     pub fn with_data_plane(mut self, data_plane: Arc<dyn DataPlaneSyncPort>) -> Self {
         self.roost_history
+            .attach_data_plane(Arc::clone(&data_plane));
+        self.workspace_bundle
             .attach_data_plane(Arc::clone(&data_plane));
         let runner = loro_session_runner::LoroSessionRunner::new(
             Arc::clone(&self.deps),
@@ -2771,5 +2779,13 @@ impl ApplicationService for DaemonRuntime {
 
     fn session_attachments(&self) -> Option<Arc<dyn SessionAttachmentPort>> {
         Some(Arc::clone(&self.attachments) as Arc<dyn SessionAttachmentPort>)
+    }
+
+    fn workspace_bundle(&self) -> Option<Arc<dyn WorkspaceBundlePort>> {
+        if self.data_plane.is_some() {
+            Some(Arc::clone(&self.workspace_bundle) as Arc<dyn WorkspaceBundlePort>)
+        } else {
+            None
+        }
     }
 }

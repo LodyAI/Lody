@@ -5,8 +5,9 @@ use crate::intent::{
     sign_execution_intent, verify_execution_intent,
 };
 use lody_ports::{
-    EnginePort, EpochKeyMaterial, MachineSignTurnRequest, MachineSignedTurnIntent, PortError,
-    PortErrorKind, PortResult, QueuedDraftItem, SessionId, SessionMetaSnapshot, WorkspaceId,
+    EnginePort, EpochKeyMaterial, LocalProjectId, LoroMetaSessionInfo, MachineId,
+    MachineSignTurnRequest, MachineSignedTurnIntent, PortError, PortErrorKind, PortResult,
+    QueuedDraftItem, SessionId, SessionMetaSnapshot, SessionRunStatus, TurnId, UserId, WorkspaceId,
     WorkspaceRemoteSyncConfig, WorkspaceRemoteSyncOutcome, WorkspaceSecurityMode,
 };
 use loro_json_patch::{JsonOp, JsonPatch, JsonPath, JsonValue, PathSeg};
@@ -30,6 +31,39 @@ fn session_doc_room(session_id: &SessionId) -> RoomKey {
 
 fn schedule_doc_room(schedule_id: &str) -> RoomKey {
     RoomKey::doc(format!("schedule-{schedule_id}"))
+}
+
+fn meta_info_to_snapshot(
+    workspace_id: &WorkspaceId,
+    info: LoroMetaSessionInfo,
+) -> SessionMetaSnapshot {
+    let status = if info.is_archived {
+        SessionRunStatus::Archived
+    } else {
+        SessionRunStatus::Idle
+    };
+    SessionMetaSnapshot {
+        workspace_id: workspace_id.clone(),
+        session_id: SessionId(info.session_id.clone()),
+        root_session_id: SessionId(info.session_id),
+        owner_user_id: UserId(
+            info.owner_user_id
+                .unwrap_or_else(|| "local-host".to_string()),
+        ),
+        owner_machine_id: MachineId(info.machine_id),
+        deleted: false,
+        local_project_id: info.local_project_id.map(LocalProjectId),
+        base_branch: None,
+        title: None,
+        status,
+        queue_paused: false,
+        queued_count: 0,
+        agent_config_id: info.agent_config_id,
+        agent_config_fingerprint: None,
+        latest_user_msg_id: info.latest_user_msg_id.map(TurnId),
+        last_handled_user_msg_id: info.last_handled_user_msg_id.map(TurnId),
+        linked_pull_requests: Vec::new(),
+    }
 }
 
 fn session_root_containers() -> BTreeMap<String, DocRootContainerKind> {
@@ -201,17 +235,21 @@ impl EnginePort for RepoEngineClient {
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
     ) -> PortResult<Option<SessionMetaSnapshot>> {
-        let Some(val) = self.hub.flock_get_optional(
+        if let Some(val) = self.hub.flock_get_optional(
             workspace_id,
             &RoomKey::meta(),
             &["session", &session_id.0],
-        )?
+        )? {
+            let meta = serde_json::from_value::<SessionMetaSnapshot>(val)
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+            return Ok(Some(meta));
+        }
+        let Some(info) =
+            crate::session_loro::read_session_meta_entry(&self.hub, workspace_id, &session_id.0)?
         else {
             return Ok(None);
         };
-        let meta = serde_json::from_value::<SessionMetaSnapshot>(val)
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-        Ok(Some(meta))
+        Ok(Some(meta_info_to_snapshot(workspace_id, info)))
     }
 
     fn list_session_metas(
@@ -221,14 +259,27 @@ impl EnginePort for RepoEngineClient {
         let rows = self
             .hub
             .flock_scan_prefix(workspace_id, &RoomKey::meta(), &["session"])?;
-        let mut out = Vec::new();
+        let mut by_id = std::collections::BTreeMap::new();
         for (_k, val) in rows {
             if let Ok(meta) = serde_json::from_value::<SessionMetaSnapshot>(val) {
-                out.push(meta);
+                by_id.insert(meta.session_id.0.clone(), meta);
             }
         }
-        out.sort_by(|a, b| a.session_id.0.cmp(&b.session_id.0));
-        Ok(out)
+        let meta_room = RoomKey::meta();
+        if let Ok(existence_rows) = self.hub.flock_scan_prefix(workspace_id, &meta_room, &["e"]) {
+            for (key, val) in existence_rows {
+                if key.len() == 2
+                    && let Some(sid) = key[1].strip_prefix("session-")
+                    && val.as_bool() == Some(true)
+                    && !by_id.contains_key(sid)
+                    && let Ok(Some(info)) =
+                        crate::session_loro::read_session_meta_entry(&self.hub, workspace_id, sid)
+                {
+                    by_id.insert(sid.to_string(), meta_info_to_snapshot(workspace_id, info));
+                }
+            }
+        }
+        Ok(by_id.into_values().collect())
     }
 
     fn upsert_session_meta(&self, meta: &SessionMetaSnapshot) -> PortResult<()> {

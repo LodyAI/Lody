@@ -276,9 +276,16 @@ fn parse_meta_session_info(
     let message_queue_updated_at = fields
         .get("messageQueueUpdatedAt")
         .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)));
+    let owner_user_id = fields
+        .get("userId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     LoroMetaSessionInfo {
         session_id: session_id.to_string(),
         machine_id: owner_mid,
+        owner_user_id,
         agent_config_id: fields
             .get("agentConfigId")
             .and_then(Value::as_str)

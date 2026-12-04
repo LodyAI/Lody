@@ -1,14 +1,14 @@
 use crate::{DaemonDependencies, McpStdioMountBuilder, parse_agent_config_record};
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use chrono::SecondsFormat;
 use lody_app::McpHttpEndpointConfig;
 use lody_ports::{
     AcpEventSink, AcpInboundEvent, AcpPromptBlock, AcpSessionPort, AgentConfigRecord,
     DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, LoroMetaSessionInfo, LoroPendingUserTurn,
-    LoroSessionDocMutation, MachineFlockSessionCommand, McpServerMount, McpServerTransport,
-    PermissionDecision, ResolveLocalImageRequest, SessionAttachmentPort, SessionId,
-    SessionLiveActivity, SessionLiveStatus, WorkspaceId,
+    LoroSessionDocMutation, MachineFlockSessionCommand, McpHttpHeader, McpServerMount,
+    McpServerTransport, PermissionDecision, ResolveLocalImageRequest, SessionAttachmentPort,
+    SessionId, SessionLiveActivity, SessionLiveStatus, WorkspaceId,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -646,12 +646,35 @@ impl LoroSessionRunner {
         cwd: &Path,
     ) -> Vec<McpServerMount> {
         if let Some(endpoint) = self.mcp_endpoint.read().expect("mcp endpoint lock").clone() {
+            let workdir_b64 = URL_SAFE_NO_PAD.encode(cwd.to_string_lossy().as_bytes());
+            let headers = vec![
+                McpHttpHeader {
+                    name: "Authorization".to_string(),
+                    value: format!("Bearer {}", endpoint.token),
+                },
+                McpHttpHeader {
+                    name: "x-lody-mcp-session-id".to_string(),
+                    value: session_id.to_string(),
+                },
+                McpHttpHeader {
+                    name: "x-lody-mcp-workspace-id".to_string(),
+                    value: workspace_id.0.clone(),
+                },
+                McpHttpHeader {
+                    name: "x-lody-mcp-machine-id".to_string(),
+                    value: self.deps.machine_id.0.clone(),
+                },
+                McpHttpHeader {
+                    name: "x-lody-mcp-workdir-b64".to_string(),
+                    value: workdir_b64,
+                },
+            ];
             return vec![McpServerMount {
                 name: "lody".to_string(),
                 transport: McpServerTransport::Http {
                     url: endpoint.url,
                     bearer_token: Some(endpoint.token),
-                    headers: Vec::new(),
+                    headers,
                 },
             }];
         }

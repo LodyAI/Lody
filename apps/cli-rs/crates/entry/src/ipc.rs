@@ -112,6 +112,7 @@ pub(crate) struct ServerState {
     mcp_dispatcher: Arc<crate::mcp_http::McpDispatcher>,
     data_plane: Option<crate::data_plane::DataPlaneBroadcaster>,
     pub(crate) machine_id: String,
+    pub(crate) local_user_id: String,
     pub(crate) data_dir: PathBuf,
     pub(crate) home_dir: String,
     version: String,
@@ -334,6 +335,7 @@ async fn handle_probe_state(
         "phase": "running",
         "startupStage": "ready",
         "machineId": st.machine_id,
+        "userId": st.local_user_id,
         "pid": std::process::id(),
         "updatedAtMs": current_epoch_ms(),
         "issues": [],
@@ -383,7 +385,9 @@ async fn handle_session_control(
     let user_id = payload
         .get("userId")
         .and_then(Value::as_str)
-        .map(|s| UserId(s.to_string()));
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| UserId(s.to_string()))
+        .or_else(|| Some(UserId(st.local_user_id.clone())));
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: None,
         account_id: user_id,
@@ -668,6 +672,30 @@ async fn handle_session_control(
                 &payload,
             )
             .await
+        }
+        "session/preview-candidate-report" => {
+            crate::preview_ipc::handle_preview_candidate_report(
+                &st,
+                &headers,
+                &caller,
+                workspace_id,
+                session_id,
+                &payload,
+            )
+            .await
+        }
+        "session/preview-status" => {
+            crate::preview_ipc::handle_preview_status(
+                &st,
+                &headers,
+                &caller,
+                workspace_id,
+                session_id,
+            )
+            .await
+        }
+        "session/preview-revoke" => {
+            crate::preview_ipc::handle_preview_revoke(&headers, session_id).await
         }
         "machine/ping" => {
             let request_id = payload
@@ -1258,90 +1286,6 @@ async fn handle_mcp_control(
     }
 }
 
-async fn handle_automation_control(
-    State(st): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    Json(payload): Json<Value>,
-) -> impl IntoResponse {
-    if let Err(err) = check_token(&headers, &st.token) {
-        return err.into_response();
-    }
-    let req_machine = payload
-        .get("machineId")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if !req_machine.is_empty() && req_machine != st.machine_id {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "ok": false,
-                "error": "AUTOMATION_MACHINE_MISMATCH",
-            })),
-        )
-            .into_response();
-    }
-    let Some(ws_str) = payload
-        .get("workspaceId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "ok": false,
-                "error": "workspaceId is required",
-            })),
-        )
-            .into_response();
-    };
-    let requester_sid = payload
-        .get("requesterSessionId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| SessionId(s.to_string()));
-    let Some(command_val) = payload.get("command") else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "ok": false,
-                "error": "command is required",
-            })),
-        )
-            .into_response();
-    };
-    let caller = VerifiedPrincipal::LocalHost {
-        caller_pid: None,
-        account_id: None,
-    };
-    let workspace_id = WorkspaceId(ws_str.to_string());
-    match crate::mcp_http::dispatch_automation_command(
-        Arc::clone(&st.service),
-        caller,
-        &workspace_id,
-        requester_sid.as_ref(),
-        command_val,
-    )
-    .await
-    {
-        Ok(result) => (
-            StatusCode::OK,
-            Json(json!({
-                "ok": true,
-                "result": result,
-            })),
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::OK,
-            Json(json!({
-                "ok": false,
-                "error": err.message,
-            })),
-        )
-            .into_response(),
-    }
-}
-
 fn derive_local_hex_id(domain: &str, seed: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(domain.as_bytes());
@@ -1540,10 +1484,35 @@ pub async fn serve_local_daemon_with_data_plane(
     )
     .await?;
 
-    let default_user_id = format!(
-        "local:{}",
-        derive_local_hex_id("lody/local-user-id/v1", &machine_id)
-    );
+    let identity_path = data_dir.join("local-identity.json");
+    let default_user_id = fs::read_to_string(&identity_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|parsed| {
+            parsed
+                .get("userId")
+                .and_then(Value::as_str)
+                .filter(|s| s.starts_with("local:"))
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| {
+            let uid = format!(
+                "local:{}",
+                derive_local_hex_id("lody/local-user-id/v1", &machine_id)
+            );
+            let tmp_id = data_dir.join("local-identity.json.tmp");
+            let doc = json!({
+                "userId": uid,
+                "createdAt": "2026-11-22T00:00:00.000Z"
+            });
+            if let Ok(raw_id) = serde_json::to_vec_pretty(&doc)
+                && fs::write(&tmp_id, raw_id).is_ok()
+            {
+                let _ = fs::set_permissions(&tmp_id, fs::Permissions::from_mode(0o600));
+                let _ = fs::rename(&tmp_id, &identity_path);
+            }
+            uid
+        });
     let default_machine_name = resolve_local_machine_name(&machine_id);
     let catalog_path = data_dir.join("workspace-catalog.json");
     if !catalog_path.exists() {
@@ -1599,6 +1568,7 @@ pub async fn serve_local_daemon_with_data_plane(
         &default_user_id,
         &default_machine_name,
     );
+    let local_user_id = local_machine_cfg.registration.owner_user_id.clone();
     local_machine_cfg.machine_monitor_sampler = service.machine_monitor_sampler();
 
     let (dp_path, dp_broadcaster, dp_task) = if let Some(sync_port) = data_plane {
@@ -1655,6 +1625,7 @@ pub async fn serve_local_daemon_with_data_plane(
         mcp_dispatcher,
         data_plane: dp_broadcaster,
         machine_id,
+        local_user_id,
         data_dir: data_dir.to_path_buf(),
         home_dir: home_dir.to_string_lossy().into_owned(),
         version: version.to_string(),
@@ -1679,7 +1650,18 @@ pub async fn serve_local_daemon_with_data_plane(
         )
         .route("/session-control", post(handle_session_control))
         .route("/mcp-control", post(handle_mcp_control))
-        .route("/automation-control", post(handle_automation_control))
+        .route(
+            "/schedule-control",
+            post(crate::controls_ipc::handle_schedule_control),
+        )
+        .route(
+            "/automation-control",
+            post(crate::controls_ipc::handle_automation_control),
+        )
+        .route(
+            "/workspace-bundle",
+            post(crate::controls_ipc::handle_workspace_bundle),
+        )
         .with_state(Arc::clone(&shared));
 
     let probe_shutdown = Arc::clone(&shutdown);

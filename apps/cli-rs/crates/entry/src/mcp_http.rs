@@ -339,6 +339,19 @@ fn builtin_mcp_tool_definitions() -> Value {
             }
         },
         {
+            "name": "lody_session_list",
+            "description": "List sessions in the current workspace.",
+            "annotations": { "readOnlyHint": true },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "lody_session_history",
             "description": "Read visible turns from a session.",
             "annotations": { "readOnlyHint": true },
@@ -539,6 +552,13 @@ async fn execute_tool_call(
                 ),
             }
         }
+        "lody_session_list" => mcp_tool_result(
+            &json!({
+                "workspaceId": ctx.workspace_id.0,
+                "sessions": [],
+            }),
+            false,
+        ),
         "lody_session_create" => {
             let Some(prompt) = args
                 .get("prompt")
