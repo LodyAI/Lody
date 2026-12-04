@@ -20,6 +20,8 @@ import {
 import { cloudOperations } from '../src/lib/cloud-api-operations';
 import {
   formatCloudMachineShapeLabel,
+  isCloudMachineWakeable,
+  isReadyCloudMachineLifecycle,
   mapCloudMachineOperationError,
   mapCloudMachineRedemptionError,
 } from '../src/lib/cloud-machines';
@@ -354,6 +356,90 @@ describe('createCloudMachineWakeCoordinator', () => {
       })
     ).rejects.toThrow('backend wake failed');
     expect(waking.has(machineId)).toBe(false);
+  });
+
+  it('wakes on reason=send despite stale heartbeat, resets cooldown on sleep transition, and separates wakeable vs selectable lifecycles', async () => {
+    let nowMs = 20_000;
+    const coordinator = createCloudMachineWakeCoordinator({ now: () => nowMs });
+    const machineId = 'cloud-send' as MachineId;
+    const waking = new Set<MachineId>();
+    const wakeRequests: string[] = [];
+
+    expect(isReadyCloudMachineLifecycle('ready')).toBe(true);
+    expect(isReadyCloudMachineLifecycle('updating_spec')).toBe(true);
+    expect(
+      isCloudMachineWakeable(
+        makeCloudMachine({ lodyMachineId: machineId, lifecycleState: 'ready' })
+      )
+    ).toBe(true);
+    expect(
+      isCloudMachineWakeable(
+        makeCloudMachine({ lodyMachineId: machineId, lifecycleState: 'updating_spec' })
+      )
+    ).toBe(false);
+
+    await coordinator.ensureAwake({
+      workspaceId: 'ws-1',
+      machineId,
+      isReadyCloudMachine: true,
+      powerState: 'awake',
+      isRealOnline: true,
+      reason: 'intent',
+      requestEnsureAwake: async () => {
+        wakeRequests.push('intent');
+      },
+      onMarkWaking: (id) => waking.add(id),
+      onClearWaking: (id) => waking.delete(id),
+    });
+    expect(wakeRequests).toEqual([]);
+
+    await coordinator.ensureAwake({
+      workspaceId: 'ws-1',
+      machineId,
+      isReadyCloudMachine: true,
+      powerState: 'awake',
+      isRealOnline: true,
+      reason: 'send',
+      requestEnsureAwake: async () => {
+        wakeRequests.push('send-1');
+      },
+      onMarkWaking: (id) => waking.add(id),
+      onClearWaking: (id) => waking.delete(id),
+    });
+    expect(wakeRequests).toEqual(['send-1']);
+
+    nowMs += 1_000;
+    await coordinator.ensureAwake({
+      workspaceId: 'ws-1',
+      machineId,
+      isReadyCloudMachine: true,
+      powerState: 'awake',
+      isRealOnline: true,
+      reason: 'send',
+      requestEnsureAwake: async () => {
+        wakeRequests.push('send-suppressed-by-cooldown');
+      },
+      onMarkWaking: (id) => waking.add(id),
+      onClearWaking: (id) => waking.delete(id),
+    });
+    expect(wakeRequests).toEqual(['send-1']);
+
+    coordinator.notePowerState('ws-1', machineId, 'asleep');
+    nowMs += 100;
+    await coordinator.ensureAwake({
+      workspaceId: 'ws-1',
+      machineId,
+      isReadyCloudMachine: true,
+      powerState: 'asleep',
+      isRealOnline: true,
+      reason: 'send',
+      requestEnsureAwake: async () => {
+        wakeRequests.push('send-after-sleep-reset');
+      },
+      onMarkWaking: (id) => waking.add(id),
+      onClearWaking: (id) => waking.delete(id),
+    });
+    expect(wakeRequests).toEqual(['send-1', 'send-after-sleep-reset']);
   });
 });
 

@@ -2762,7 +2762,7 @@ const SessionDetail = ({
         // tab whose message never entered the session doc) cannot exist. The
         // dispatch RPC below only accelerates; the durable pointer written by
         // requestSessionDispatch remains recovery truth.
-        void ensureCloudMachineAwake(activeSession.machineId);
+        void ensureCloudMachineAwake(activeSession.machineId, { reason: 'send' });
         const { historyEntry } = await startSession(
           {
             sessionId: childSessionId,

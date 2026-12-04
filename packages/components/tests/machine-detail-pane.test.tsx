@@ -849,5 +849,23 @@ describe('useAutoWakeCloudMachineOnIntent & useEnsureCloudMachineAwake', () => {
     vi.advanceTimersByTime(10_000);
     await renderHarness('sess-2:cloud-intent-1', machineId);
     expect(actionCalls).toHaveLength(3);
+
+    vi.advanceTimersByTime(10_000);
+    await act(async () => {
+      store.set(setWorkspaceCloudMachinesAtom, {
+        workspaceId: 'ws-intent',
+        machines: [{ ...cloudSummary, lifecycleState: 'updating_spec' }],
+      });
+    });
+    await renderHarness('sess-3:cloud-intent-1', machineId);
+    expect(actionCalls).toHaveLength(3);
+
+    await act(async () => {
+      store.set(setWorkspaceCloudMachinesAtom, {
+        workspaceId: 'ws-intent',
+        machines: [{ ...cloudSummary, lifecycleState: 'ready' }],
+      });
+    });
+    expect(actionCalls).toHaveLength(4);
   });
 });

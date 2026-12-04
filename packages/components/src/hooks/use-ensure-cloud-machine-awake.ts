@@ -11,10 +11,12 @@ import {
 } from '@/atoms/cloud-machines';
 import { useRealOnlineMachineIds } from '@/hooks/use-machine-online-status';
 import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
-import { isReadyCloudMachineLifecycle } from '@/lib/cloud-machines';
+import { isCloudMachineWakeable } from '@/lib/cloud-machines';
 
 export const CLOUD_MACHINE_WAKE_COOLDOWN_MS = 5_000;
 export const CLOUD_MACHINE_WAKE_TIMEOUT_MS = 90_000;
+
+export type CloudMachineWakeReason = 'intent' | 'send' | 'manual';
 
 type WakeEntry = {
   lastRequestedAtMs: number;
@@ -29,11 +31,17 @@ export type CloudMachineWakeCoordinator = {
     isReadyCloudMachine: boolean;
     powerState?: CloudMachinePowerState;
     isRealOnline: boolean;
+    reason?: CloudMachineWakeReason;
     force?: boolean;
     requestEnsureAwake: () => Promise<unknown>;
     onMarkWaking: (machineId: MachineId) => void;
     onClearWaking: (machineId: MachineId) => void;
   }) => Promise<void>;
+  notePowerState: (
+    workspaceId: string,
+    machineId: MachineId,
+    powerState: CloudMachinePowerState | undefined
+  ) => void;
   reset: () => void;
 };
 
@@ -46,6 +54,7 @@ export function createCloudMachineWakeCoordinator(options?: {
   const timeoutMs = options?.timeoutMs ?? CLOUD_MACHINE_WAKE_TIMEOUT_MS;
   const now = options?.now ?? (() => Date.now());
   const entries = new Map<string, WakeEntry>();
+  const lastObservedPowerStates = new Map<string, CloudMachinePowerState>();
 
   const clearEntryTimer = (entry: WakeEntry) => {
     if (entry.timeoutTimer !== null) {
@@ -54,22 +63,49 @@ export function createCloudMachineWakeCoordinator(options?: {
     }
   };
 
+  const notePowerState = (
+    workspaceId: string,
+    machineId: MachineId,
+    powerState: CloudMachinePowerState | undefined
+  ) => {
+    if (!powerState) return;
+    const key = `${workspaceId}:${machineId}`;
+    const prior = lastObservedPowerStates.get(key);
+    lastObservedPowerStates.set(key, powerState);
+    if (prior !== powerState && (powerState === 'asleep' || powerState === 'stopping')) {
+      const existing = entries.get(key);
+      if (existing) {
+        if (!existing.inFlight && existing.timeoutTimer === null) {
+          entries.delete(key);
+        } else {
+          existing.lastRequestedAtMs = 0;
+        }
+      }
+    }
+  };
+
   return {
+    notePowerState,
     ensureAwake: async ({
       workspaceId,
       machineId,
       isReadyCloudMachine,
       powerState,
       isRealOnline,
+      reason = 'intent',
       force = false,
       requestEnsureAwake,
       onMarkWaking,
       onClearWaking,
     }) => {
       const key = `${workspaceId}:${machineId}`;
+      notePowerState(workspaceId, machineId, powerState);
+
       const existing = entries.get(key);
+      const isForced = force || reason === 'manual';
+      const isExplicitSend = reason === 'send';
       const explicitlySleeping = powerState === 'asleep' || powerState === 'stopping';
-      const skipAlreadyOnline = !force && isRealOnline && !explicitlySleeping;
+      const skipAlreadyOnline = !isForced && !isExplicitSend && isRealOnline && !explicitlySleeping;
 
       if (!isReadyCloudMachine || skipAlreadyOnline) {
         if (existing) {
@@ -81,14 +117,14 @@ export function createCloudMachineWakeCoordinator(options?: {
       }
 
       if (existing?.inFlight) {
-        if (force) {
+        if (isForced) {
           return existing.inFlight;
         }
         return existing.inFlight.catch(() => {});
       }
 
       const currentTime = now();
-      if (!force && existing && currentTime - existing.lastRequestedAtMs < cooldownMs) {
+      if (!isForced && existing && currentTime - existing.lastRequestedAtMs < cooldownMs) {
         return;
       }
 
@@ -122,7 +158,7 @@ export function createCloudMachineWakeCoordinator(options?: {
       })();
 
       entry.inFlight = rawPromise;
-      if (force) {
+      if (isForced) {
         return rawPromise;
       }
       return rawPromise.catch((error) => {
@@ -134,6 +170,7 @@ export function createCloudMachineWakeCoordinator(options?: {
         clearEntryTimer(entry);
       }
       entries.clear();
+      lastObservedPowerStates.clear();
     },
   };
 }
@@ -141,6 +178,7 @@ export function createCloudMachineWakeCoordinator(options?: {
 const sharedWakeCoordinator = createCloudMachineWakeCoordinator();
 
 export type EnsureCloudMachineAwakeOptions = {
+  reason?: CloudMachineWakeReason;
   force?: boolean;
 };
 
@@ -151,6 +189,18 @@ export function useEnsureCloudMachineAwake() {
   const ensureAwakeAction = useCloudAction(cloudOperations.cloudMachines.ensureAwake);
   const cloudMachinesById = useAtomValue(workspaceCloudMachinesByIdAtom);
   const realOnlineMachineIds = useRealOnlineMachineIds();
+
+  useEffect(() => {
+    const workspaceId = store.get(currentWorkspaceIdAtom);
+    if (!workspaceId) return;
+    for (const machine of cloudMachinesById.values()) {
+      sharedWakeCoordinator.notePowerState(
+        workspaceId,
+        machine.lodyMachineId as MachineId,
+        machine.powerState
+      );
+    }
+  }, [cloudMachinesById, store]);
 
   const cloudAccountAvailableRef = useRef(cloudAccountAvailable);
   cloudAccountAvailableRef.current = cloudAccountAvailable;
@@ -172,17 +222,16 @@ export function useEnsureCloudMachineAwake() {
 
       const typedMachineId = machineId as MachineId;
       const cloudMachine = cloudMachinesByIdRef.current.get(typedMachineId);
-      const isReadyCloudMachine = Boolean(
-        cloudMachine && isReadyCloudMachineLifecycle(cloudMachine.lifecycleState)
-      );
+      const isWakeable = isCloudMachineWakeable(cloudMachine);
       const isRealOnline = realOnlineMachineIdsRef.current.has(typedMachineId);
 
       await sharedWakeCoordinator.ensureAwake({
         workspaceId,
         machineId: typedMachineId,
-        isReadyCloudMachine,
+        isReadyCloudMachine: isWakeable,
         powerState: cloudMachine?.powerState,
         isRealOnline,
+        reason: options?.reason,
         force: options?.force,
         requestEnsureAwake: () =>
           ensureAwakeActionRef.current({
@@ -211,9 +260,7 @@ export function useAutoWakeCloudMachineOnIntent({
   const cloudMachinesById = useAtomValue(workspaceCloudMachinesByIdAtom);
   const typedMachineId = machineId ? (machineId as MachineId) : null;
   const cloudMachine = typedMachineId ? cloudMachinesById.get(typedMachineId) : undefined;
-  const isReadyCloudMachine = Boolean(
-    cloudMachine && isReadyCloudMachineLifecycle(cloudMachine.lifecycleState)
-  );
+  const isWakeable = isCloudMachineWakeable(cloudMachine);
   const lastWokenIntentKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -225,11 +272,11 @@ export function useAutoWakeCloudMachineOnIntent({
     if (lastWokenIntentKeyRef.current === resolvedKey) {
       return;
     }
-    if (!isReadyCloudMachine) {
+    if (!isWakeable) {
       lastWokenIntentKeyRef.current = null;
       return;
     }
     lastWokenIntentKeyRef.current = resolvedKey;
-    void ensureCloudMachineAwake(typedMachineId);
-  }, [enabled, ensureCloudMachineAwake, intentKey, isReadyCloudMachine, typedMachineId]);
+    void ensureCloudMachineAwake(typedMachineId, { reason: 'intent' });
+  }, [enabled, ensureCloudMachineAwake, intentKey, isWakeable, typedMachineId]);
 }

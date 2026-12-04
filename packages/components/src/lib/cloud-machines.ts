@@ -35,6 +35,12 @@ export function isReadyCloudMachineLifecycle(
   return lifecycleState === 'ready' || lifecycleState === 'updating_spec';
 }
 
+export function isCloudMachineWakeable(
+  machine: { lifecycleState: CloudMachineLifecycleState | string } | null | undefined
+): boolean {
+  return machine?.lifecycleState === 'ready';
+}
+
 export function getCloudMachineErrorCode(error: unknown): string | null {
   if (typeof error !== 'object' || error === null || !('data' in error)) {
     return null;

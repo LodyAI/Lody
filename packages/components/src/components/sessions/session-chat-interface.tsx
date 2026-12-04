@@ -5743,7 +5743,7 @@ export const SessionChatInterface = memo(
             },
           });
         }
-        void ensureCloudMachineAwake(session.machineId);
+        void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
         return await dispatchInputBlocks(inputBlocks, { ...options, agentRole });
       },
       [

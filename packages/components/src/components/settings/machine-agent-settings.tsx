@@ -889,7 +889,7 @@ export function MachineAgentSettings({
 
   const handleWakeCloudMachine = useCallback(
     async (lodyMachineId: string) => {
-      await ensureCloudMachineAwake(lodyMachineId, { force: true });
+      await ensureCloudMachineAwake(lodyMachineId, { reason: 'manual', force: true });
     },
     [ensureCloudMachineAwake]
   );

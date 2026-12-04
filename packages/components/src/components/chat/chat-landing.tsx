@@ -3898,7 +3898,7 @@ function WorkspaceChatLanding({
         throw new Error('Initial session history missing effective items');
       }
       startFailureReason = 'session_create_failed';
-      void ensureCloudMachineAwake(selectedAgent.machineId);
+      void ensureCloudMachineAwake(selectedAgent.machineId, { reason: 'send' });
       const { sessionId, historyEntry } = await startSession(
         {
           sessionId: sessionIdForStart,
