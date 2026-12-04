@@ -2762,17 +2762,11 @@ function WorkspaceChatLanding({
     [machinePairing, machinePairingStatus]
   );
 
-  // The hook uses this to ensure the current selection still resolves; falling
-  // back to a valid default when machines stream in late (e.g. relogin) or go
-  // offline.
-  const selectableMachines = useMemo(() => {
-    const machineIdsWithConfigs = new Set<MachineId>();
-    for (const config of executorConfigs) {
-      machineIdsWithConfigs.add(config.machineId);
-    }
+  // Reachable machines (online machines and ready cloud machines) always appear
+  // in the machine selector even before any agent configs are registered on them.
+  const reachableMachines = useMemo(() => {
     const next = new Map<MachineId, MachineViewMeta>();
     for (const [machineId, machine] of machines) {
-      if (!machineIdsWithConfigs.has(machineId)) continue;
       if (
         !isChatLandingMachineReachable({
           machineId,
@@ -2786,7 +2780,23 @@ function WorkspaceChatLanding({
       next.set(machineId, machine);
     }
     return next;
-  }, [executorConfigs, isPresenceMachineOnline, machines, visibleLocalMachineId]);
+  }, [isPresenceMachineOnline, machines, visibleLocalMachineId]);
+
+  // The hook uses this to ensure the current selection still resolves; falling
+  // back to a valid default when machines stream in late (e.g. relogin) or go
+  // offline.
+  const selectableMachines = useMemo(() => {
+    const machineIdsWithConfigs = new Set<MachineId>();
+    for (const config of executorConfigs) {
+      machineIdsWithConfigs.add(config.machineId);
+    }
+    const next = new Map<MachineId, MachineViewMeta>();
+    for (const [machineId, machine] of reachableMachines) {
+      if (!machineIdsWithConfigs.has(machineId)) continue;
+      next.set(machineId, machine);
+    }
+    return next;
+  }, [executorConfigs, reachableMachines]);
 
   // Suppress empty-state flashes during cold start, but do not let a stalled
   // Convex visibility query mask machine/agent data already available from the
@@ -2797,7 +2807,7 @@ function WorkspaceChatLanding({
     isVisibleMachinesLoading: visibleMachinesLoading,
     isDocMetaCacheReady: docMetaCacheReady,
     localMachineStateAttempted: localProbeAttempted,
-    hasSelectableMachine: selectableMachines.size > 0,
+    hasSelectableMachine: reachableMachines.size > 0,
   });
 
   const { defaultsReady, repoDefaultsReady } = useChatLandingDefaults({
@@ -2807,6 +2817,7 @@ function WorkspaceChatLanding({
     setContextType,
     executorConfigs,
     machines,
+    reachableMachines,
     selectableMachines,
     presenceSynced,
     visibleMachinesLoading,
@@ -4758,14 +4769,14 @@ function WorkspaceChatLanding({
   const onlineMachineResources = useAtomValue(onlineMachineResourcesAtom);
   const desktopMachineOptions = useMemo(
     () =>
-      Array.from(selectableMachines.values()).map((machine) => ({
+      Array.from(reachableMachines.values()).map((machine) => ({
         value: machine.id,
         label: machine.name,
         isPrivate:
           showProjectSharing && accessByMachineId.get(machine.id)?.sharedWithTeam === false,
         resources: onlineMachineResources.get(machine.id),
       })),
-    [accessByMachineId, onlineMachineResources, selectableMachines, showProjectSharing]
+    [accessByMachineId, onlineMachineResources, reachableMachines, showProjectSharing]
   );
   // An offline selection stays visible and marked rather than reading as unset.
   const desktopSelectedMachineId =
