@@ -2640,6 +2640,26 @@ export async function runtimeInvoke(action: string) {
         memberRelay.item = await Effect.runPromise(memberApplicant(41, 0x51));
         value = true;
         break;
+      case 'memberPreviewThird':
+        memberRelay.item = await Effect.runPromise(memberApplicant(45, 0x55));
+        value = memberRelay.item.requestId;
+        break;
+      case 'memberAdmitSameRequestElsewhere': {
+        const other = await Effect.runPromise(memberApplicant(47, 0x55));
+        const { request } = decodeMemberKeyPackage(other.keyPackageHex);
+        const proposal = Result.getOrThrow(
+          prepareLedgerCommand(view(), owner.publicKey, {
+            _tag: 'AdmitMember',
+            membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(0x57))),
+            request,
+          })
+        );
+        records.push(await Effect.runPromise(signLedgerRecord(proposal, owner)));
+        retain();
+        memberRelay.item = { ...memberRelay.item!, keyPackageHex: other.keyPackageHex };
+        value = other.signingPublicKey;
+        break;
+      }
       case 'memberList':
         value = (await runtime.memberJoinRequests!(offer.workspaceId)).items.map(
           (item) => item.requestId

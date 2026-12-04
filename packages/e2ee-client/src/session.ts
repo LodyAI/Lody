@@ -1479,8 +1479,10 @@ export const openPersonalSession = Effect.fnUntraced(function* (
             return { ...result, items };
           })
         ),
-      /** The ledger command admitting this explicitly approved request, or null when the
-       * verified ledger already admits this device. Unattended automatic admission is refused. */
+      /** The verified device of this explicitly approved request and the ledger command
+       * admitting it, or a null command when the verified ledger already admits it. The
+       * relay's package must equal, byte for byte, the one this session previewed for the
+       * request before either is decided. Unattended automatic admission is refused. */
       admission: (requestId: string, mode: 'automatic' | 'explicit') =>
         run(
           Effect.gen(function* () {
@@ -1489,16 +1491,16 @@ export const openPersonalSession = Effect.fnUntraced(function* (
             const material = yield* port.read(memberAccess(), requestId);
             if (
               material.workspaceId !== prepared.binding.workspaceId ||
-              material.requestId !== requestId
+              material.requestId !== requestId ||
+              memberPreviews.get(requestId) !== material.keyPackageHex
             )
               return yield* fail('conflict');
-            const keyPackageHex = material.keyPackageHex;
-            const proof = yield* memberProof(keyPackageHex);
-            // The signed request's own id must be the approved id.
+            const proof = yield* memberProof(material.keyPackageHex);
             if (toHex(proof.request.requestId.toBytes()) !== requestId)
               return yield* fail('conflict');
+            const device = toHex(proof.request.signingPublicKey.toBytes());
             const state = (yield* admitted()).inspectState();
-            const existing = state.devices.get(toHex(proof.request.signingPublicKey.toBytes()));
+            const existing = state.devices.get(device);
             if (existing) {
               const member = state.members.get(toHex(existing.membershipId.toBytes()));
               if (
@@ -1506,11 +1508,9 @@ export const openPersonalSession = Effect.fnUntraced(function* (
                 !existing.encryptionPublicKey.equals(proof.request.encryptionPublicKey)
               )
                 return yield* fail('conflict');
-              return null;
+              return { device, command: null };
             }
-            // Only the package this session listed and showed for this very request may be signed.
-            if (memberPreviews.get(requestId) !== keyPackageHex) return yield* fail('conflict');
-            return admitMember(proof.request);
+            return { device, command: admitMember(proof.request) };
           })
         ),
       read: (requestId: string) =>

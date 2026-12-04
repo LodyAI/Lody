@@ -424,6 +424,19 @@ it.each(['chromium', 'webkit'] as const)(
       expect(await good(page, 'memberApprove')).toMatchObject({ admitted: true });
       expect(await good(page, 'memberRecordCount')).toBe(beforeAdmission + 1);
       expect(await good(page, 'memberSecondAdmitted')).toBe(false);
+      // A previewed device's request id was signed by another device that a different
+      // administrator admitted; the relay then serves that package. Approving the preview
+      // reports no success and delivers no key to the other device.
+      const third = await good(page, 'memberPreviewThird');
+      expect(await good(page, 'memberList')).toContain(third);
+      await good(page, 'memberAdmitSameRequestElsewhere');
+      await good(page, 'refresh');
+      expect((await call(page, 'memberApprove')).reason).toBe('conflict');
+      expect(
+        ((await good(page, 'memberDeliveries')) as { items: { requestId: string }[] }).items.some(
+          (item) => item.requestId === third
+        )
+      ).toBe(false);
       // Unattended email admission is disabled: both forged and genuine signed email
       // invitations refuse 'automatic' mode and wait for explicit administrator approval.
       expect(await good(page, 'memberEmailInvite')).toBe('email');
