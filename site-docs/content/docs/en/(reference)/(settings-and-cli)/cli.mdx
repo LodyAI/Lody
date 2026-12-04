@@ -185,7 +185,7 @@ lody workspace list --json
 ## GitHub Commands
 
 Use GitHub commands to inspect which repositories have already been linked to a workspace from
-Settings → GitHub.
+Settings → Projects → GitHub connection.
 
 | Command            | What it does                                   | Help command              |
 | ------------------ | ---------------------------------------------- | ------------------------- |
@@ -298,7 +298,7 @@ catalog, without connection values.
 
 ## Configure Git commit identity
 
-Each workspace member can configure the Git author/committer identity used by sessions they start in that workspace (also available in **Settings → Preferences → Git commit identity**):
+Each workspace member can configure the Git author/committer identity used by sessions they start in that workspace (also available in **Settings → Preferences → Advanced → Git commit identity**):
 
 ```bash
 # Inspect your saved preference and effective identity in the current directory
@@ -409,7 +409,7 @@ See [Agent Roles](/docs/agent-roles) for how saved Roles are used.
 ### Recovering a frozen desktop window
 
 If the desktop window stops responding — or comes back to the same broken state after a restart —
-its local cache may be the cause, and you cannot reach **Settings → Clear cache** to repair it.
+its local cache may be the cause, and you cannot reach **Settings → Preferences → Advanced → Clear local cache** to repair it.
 Arm the same repair from a terminal instead:
 
 ```bash

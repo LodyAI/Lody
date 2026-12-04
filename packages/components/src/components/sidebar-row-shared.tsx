@@ -196,6 +196,7 @@ const rowParts = stylex.create({
       default: null,
       [GROUP_HOVER]: { '@media (hover: hover)': 'auto' },
       [GROUP_OPEN]: 'auto',
+      ':focus-visible': 'auto',
     },
   },
   fade: {
@@ -237,14 +238,16 @@ const rowParts = stylex.create({
       default: 0,
       [GROUP_HOVER]: { '@media (hover: hover)': 1 },
       [GROUP_OPEN]: 1,
+      ':focus-visible': 1,
     },
     pointerEvents: {
       default: 'none',
       [GROUP_HOVER]: { '@media (hover: hover)': 'auto' },
       [GROUP_OPEN]: 'auto',
+      ':focus-visible': 'auto',
     },
   },
-  hoverActionFocus: { boxShadow: { default: null, ':focus-visible': 'none' } },
+  hoverActionFocus: { boxShadow: { default: null, ':focus-visible': 'inset 0 0 0 2px hsl(var(--sidebar-ring))' } },
   verdictSuccess: { color: themeColors.statusSuccess },
   verdictFailure: { color: themeColors.destructive },
   verdictWarning: { color: themeColors.statusWarning },
@@ -410,6 +413,16 @@ const rowParts = stylex.create({
   },
   /** The tree row's trailing slot. */
   treeAction: { marginRight: themeSpace[2], flexShrink: 0 },
+  loadingStatus: {
+    position: 'absolute',
+    width: 1,
+    height: 1,
+    padding: 0,
+    margin: -1,
+    overflow: 'hidden',
+    clipPath: 'inset(50%)',
+    whiteSpace: 'nowrap',
+  },
   listStack: { display: 'flex', flexDirection: 'column' },
   listSpacing: { marginBottom: { default: themeSpace[2.5], ':last-child': 0 } },
   /** The tree trunk's own pixel: it owns the list's 1px gap. */
@@ -1895,12 +1908,16 @@ export function SidebarListSkeleton({
   showHeaderIcon?: boolean;
   sectionClassName?: string;
 }) {
+  const { t } = useTranslation();
   return (
     <div
       className={cn(stylex.props(rowParts.listStack, xstyle).className, className)}
       style={stylex.props(rowParts.listStack, xstyle).style}
       data-sidebar-loading-skeleton=""
     >
+      <span role="status" {...stylex.props(rowParts.loadingStatus)}>
+        {t('common.loading', 'Loading…')}
+      </span>
       <div className={cn(stylex.props(rowParts.skeletonSection).className, sectionClassName)}>
         <div className={cn('group', stylex.props(rowParts.skeletonHeaderRow).className)}>
           <div {...stylex.props(rowParts.skeletonHeader)}>

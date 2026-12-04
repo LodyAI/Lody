@@ -84,7 +84,7 @@ reports only that share, so a conversation published inside someone else's
 share still reads as unshared, and it never claims "not shared" before the
 control plane answers. Publication still starts only from the editor.
 
-Settings → Share management lists successfully published shares, not unfinished
+Settings → General → Shared links lists successfully published shares, not unfinished
 uploads. Ordinary members see their own shares; administrators see the workspace
 inventory. The list is paginated and shows title, status, conversation count and
 last update. Source removal does not remove the published copy or its management

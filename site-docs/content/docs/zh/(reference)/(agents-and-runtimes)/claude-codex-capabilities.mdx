@@ -7,14 +7,14 @@ description: Lody 为 Claude Code 和 Codex 展示的能力，包括运行中引
 
 Lody 会根据当前选中的 Agent Config 识别运行时能力，并把 Claude Code 与 Codex 已支持的能力直接展示在对话界面中。
 
-如果调整 Agent 配置后没有看到对应能力，可以在 **设置**-**Agent 配置** 中刷新该配置的能力，或在对应机器上运行 `lody agent-config refresh-capabilities <idOrName>`。
+如果调整 Agent 配置后没有看到对应能力，可以在 **设置**-**AI Providers** 中刷新该配置的能力，或在对应机器上运行 `lody agent-config refresh-capabilities <idOrName>`。
 
 ## Claude Code
 
 ### Steer 运行中的任务
 
 Claude Code 工作期间，你可以使用 **Steer** 调整方向，而不必停止当前任务并重新开始。在 **设置** ->
-**通用** -> **排队消息行为** 中选择 **Guide**，忙碌期间发送的新消息就会用于 Steer；使用 Queue 时，也可以对
+**偏好设置** -> **排队消息行为** 中选择 **Guide**，忙碌期间发送的新消息就会用于 Steer；使用 Queue 时，也可以对
 第一条排队消息选择 **Steer**。Lody 会让消息保持等待状态，直到 Claude Code 确认已经应用这条新指令，再把
 后续响应持续写入 Steer 后的对话轮次。
 

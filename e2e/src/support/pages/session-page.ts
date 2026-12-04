@@ -17,7 +17,7 @@ export class SessionPage {
       has: this.page.getByRole('navigation', { name: /^(Settings|设置)$/u }),
     });
     await expect(settings).toBeVisible();
-    await settings.getByRole('button', { name: 'Agents', exact: true }).click();
+    await settings.locator('[data-settings-tab-id="agents"]').click();
 
     const addProvider = this.page.getByRole('button', {
       name: /^(Add provider|添加 Provider)$/u,

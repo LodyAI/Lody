@@ -106,6 +106,8 @@ import type {
   SessionEditAndResendSpec,
   SessionForkResponse,
   SessionForkSpec,
+  SessionGenerateTitleResponse,
+  SessionGenerateTitleSpec,
   SessionSteerResponse,
   SessionGoalAction,
   SessionGoalResponse,
@@ -535,6 +537,10 @@ type RpcServerDeps = {
   }) => Promise<SessionGoalResponse>;
   terminateSession?: (args: { sessionId: SessionId }) => Promise<SessionTerminateResponse>;
   forkSession?: (args: SessionForkSpec) => Promise<SessionForkResponse>;
+  generateSessionTitle?: (
+    args: SessionGenerateTitleSpec,
+    options?: { signal?: AbortSignal }
+  ) => Promise<SessionGenerateTitleResponse>;
   editAndResendSession?: (
     args: SessionEditAndResendSpec & { inputConfig: SessionTurnInputConfig }
   ) => Promise<SessionEditAndResendResponse>;
@@ -1872,6 +1878,28 @@ export class LoroStreamsMachineRpcServer {
           await appendResultResponse(request.replyTo, request.id, request.method, response);
           return;
         }
+        case 'session/generate-title': {
+          if (!this.deps.generateSessionTitle) {
+            await appendErrorResponse(request.replyTo, request.id, request.method, {
+              code: LORO_STREAMS_RPC_ERROR_CODES.methodUnavailable,
+              message: 'Session title generation is not available on this machine.',
+            });
+            return;
+          }
+          const remainingMs = request.expiresAt - this.now();
+          const requestSignal = Number.isFinite(remainingMs)
+            ? AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, remainingMs))])
+            : signal;
+          const response = await this.deps.generateSessionTitle(
+            {
+              sessionId: request.params.sessionId,
+              requestedByUserId: request.params.requestedByUserId,
+            },
+            { signal: requestSignal }
+          );
+          await appendResultResponse(request.replyTo, request.id, request.method, response);
+          return;
+        }
         case 'session/edit-and-resend': {
           if (!this.deps.editAndResendSession) {
             await appendErrorResponse(request.replyTo, request.id, request.method, {
@@ -2807,6 +2835,7 @@ export class LoroStreamsMachineRpcServer {
       | SessionGoalResponse
       | SessionTerminateResponse
       | SessionForkResponse
+      | SessionGenerateTitleResponse
       | SessionEditAndResendResponse
       | SessionDispatchTurnResponse
       | SessionHistoryReadResponse

@@ -280,16 +280,21 @@ jobs:
           pnpm --filter @lody/mobile-capacitor exec vite build --mode "${MOBILE_VITE_MODE}"
 
           pnpm --filter @lody/mobile-capacitor exec cap sync android
-      - name: Build signed Android APK
+      - name: Build signed Android APK and production AAB
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          BUILD_GOOGLE_PLAY_AAB: ${{ github.ref == 'refs/heads/release' && 'true' || 'false' }}
         working-directory: apps/mobile-capacitor/android
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew --no-daemon :app:assembleRelease \
+          gradle_tasks=(:app:assembleRelease)
+          if [[ "${BUILD_GOOGLE_PLAY_AAB}" == "true" ]]; then
+            gradle_tasks+=(:app:bundleRelease)
+          fi
+          ./gradlew --no-daemon "${gradle_tasks[@]}" \
             -PmobileVersionName="${MOBILE_VERSION_NAME}" \
             -PmobileVersionCode="${MOBILE_VERSION_CODE}"
       - name: Collect Android APK
@@ -308,11 +313,41 @@ jobs:
           fi
 
           cp "${apk_path}" mobile-android-release/app.apk
+      - name: Collect Android AAB (production)
+        if: github.ref == 'refs/heads/release'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p mobile-android-aab
+          aab_path="$(find apps/mobile-capacitor/android/app/build/outputs/bundle/release -type f -name '*.aab' | head -n 1)"
+          if [[ -z "${aab_path}" || ! -f "${aab_path}" ]]; then
+            echo "No Android AAB found"
+            exit 1
+          fi
+          cp "${aab_path}" mobile-android-aab/app.aab
+          aab_sha256="$(sha256sum mobile-android-aab/app.aab | awk '{print $1}')"
+          AAB_SHA256="${aab_sha256}" node --input-type=module <<'NODE'
+          import { writeFileSync } from 'node:fs';
+          const metadata = {
+            packageName: 'ai.lody.android',
+            versionName: process.env.MOBILE_VERSION_NAME,
+            versionCode: process.env.MOBILE_VERSION_CODE,
+            sha256: process.env.AAB_SHA256,
+          };
+          writeFileSync('mobile-android-aab/metadata.json', `${JSON.stringify(metadata, null, 2)}\n`);
+          NODE
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: mobile-android-apk
           path: mobile-android-release/app.apk
+          if-no-files-found: error
+      - name: Upload Android AAB artifact (production)
+        if: github.ref == 'refs/heads/release'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mobile-android-aab
+          path: mobile-android-aab
           if-no-files-found: error
       - name: Ensure AWS CLI
         shell: bash
@@ -327,6 +362,70 @@ jobs:
         if: always()
         shell: bash
         run: rm -f "${RUNNER_TEMP}/lody-mobile-release.keystore" "${RUNNER_TEMP}/lody-mobile-release.keystore.base64"
+  publish-android-google-play:
+    needs:
+      - validate-target
+      - publish-android
+    if: >-
+      needs.validate-target.result == 'success' &&
+      needs.publish-android.result == 'success' &&
+      github.ref == 'refs/heads/release' &&
+      vars.MOBILE_ANDROID_PLAY_RELEASE_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: mobile-android-google-play-release
+      cancel-in-progress: false
+    environment: cloud-production
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ needs.validate-target.outputs.checkout_sha }}
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Download frozen Android AAB artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: mobile-android-aab
+          path: mobile-android-aab
+      - name: Validate Google Play WIF configuration
+        env:
+          GCP_PLAY_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_PLAY_WORKLOAD_IDENTITY_PROVIDER }}
+          GCP_PLAY_SERVICE_ACCOUNT: ${{ vars.GCP_PLAY_SERVICE_ACCOUNT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for key in GCP_PLAY_WORKLOAD_IDENTITY_PROVIDER GCP_PLAY_SERVICE_ACCOUNT; do
+            if [[ -z "${!key:-}" ]]; then
+              echo "Missing required Google Play WIF variable: ${key}"
+              exit 1
+            fi
+          done
+      - name: Authenticate to Google Cloud via WIF
+        id: google-auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_PLAY_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_PLAY_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/androidpublisher
+          create_credentials_file: false
+      - name: Publish signed Android AAB to Google Play
+        env:
+          GOOGLE_PLAY_ACCESS_TOKEN: ${{ steps.google-auth.outputs.access_token }}
+          GOOGLE_PLAY_PACKAGE_NAME: ${{ vars.GOOGLE_PLAY_PACKAGE_NAME || 'ai.lody.android' }}
+          GOOGLE_PLAY_TRACK: ${{ vars.GOOGLE_PLAY_TRACK || 'production' }}
+          GOOGLE_PLAY_RELEASE_STATUS: ${{ vars.GOOGLE_PLAY_RELEASE_STATUS || 'completed' }}
+          GOOGLE_PLAY_USER_FRACTION: ${{ vars.GOOGLE_PLAY_USER_FRACTION || '' }}
+          GOOGLE_PLAY_CHANGES_NOT_SENT_FOR_REVIEW: ${{ vars.GOOGLE_PLAY_CHANGES_NOT_SENT_FOR_REVIEW || 'false' }}
+          GOOGLE_PLAY_IN_REVIEW_BEHAVIOR: ${{ vars.GOOGLE_PLAY_IN_REVIEW_BEHAVIOR || 'CANCEL_IN_REVIEW_AND_SUBMIT' }}
+        run: node .github/scripts/publish-google-play.mjs
 concurrency:
   group: ${{ github.ref == 'refs/heads/release' && 'lody-production-release' || 'lody-staging-release' }}
   cancel-in-progress: false
