@@ -193,25 +193,38 @@ export class ScheduleRepository {
           : await this.repo.openFlockDoc(getScheduleRegistryFlockDocId(this.workspaceId));
       assertCurrent?.();
       if (expectedActivationId !== undefined) {
-        const current = scheduleDocumentFromMirrorState(mirror.getState(), row.scheduleId);
-        let published = guardRegistry?.flock.get(
-          scheduleRegistryKeys.schedule(row.scheduleId)
-        ) as { activationId?: string } | undefined;
+        const readDocument = () =>
+          scheduleDocumentFromMirrorState(mirror.getState(), row.scheduleId);
+        const readRow = () =>
+          guardRegistry?.flock.get(scheduleRegistryKeys.schedule(row.scheduleId)) as
+            | { activationId?: string }
+            | undefined;
+        let current = readDocument();
+        let published = readRow();
         const documentVersion = current?.definition.activationId;
-        if (current && published && published.activationId !== documentVersion) {
+        const timeline = current?.timeline ?? [];
+        const interruptedFrom =
+          timeline.length > 1 ? timeline[timeline.length - 2]?.activationId : undefined;
+        if (
+          current &&
+          published &&
+          published.activationId !== documentVersion &&
+          interruptedFrom !== undefined &&
+          published.activationId === interruptedFrom
+        ) {
           guardRegistry?.flock.set(
             scheduleRegistryKeys.schedule(row.scheduleId),
             buildScheduleRegistryRow(current) as never
           );
           await this.repo.flush();
-          published = guardRegistry?.flock.get(
-            scheduleRegistryKeys.schedule(row.scheduleId)
-          ) as { activationId?: string } | undefined;
+          current = readDocument();
+          published = readRow();
         }
+        const documentVersionNow = current?.definition.activationId;
         const publishedVersion = published?.activationId;
         const documentMoved =
-          documentVersion !== expectedActivationId &&
-          !(replayActivationId !== undefined && documentVersion === replayActivationId);
+          documentVersionNow !== expectedActivationId &&
+          !(replayActivationId !== undefined && documentVersionNow === replayActivationId);
         const rowMoved =
           publishedVersion !== expectedActivationId &&
           !(replayActivationId !== undefined && publishedVersion === replayActivationId);

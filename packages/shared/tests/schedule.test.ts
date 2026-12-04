@@ -637,19 +637,22 @@ describe('Chat-mode schedules carry no project', () => {
     const registry = await port.openFlockDoc('registry');
     const scheduleKey = scheduleRegistryKeys.schedule('guarded');
     const publishedRow = registry.flock.get(scheduleKey) as { activationId: string };
-    registry.flock.set(scheduleKey, { ...publishedRow, activationId: 'row-lagging' } as never);
-    await repository.setEnabled({
-      scheduleId: 'guarded',
-      enabled: true,
-      actorId: 'owner',
-      now: 5,
-      activationId: 'activation-3',
-      requestId: 'resume-1',
-      expectedActivationId: 'activation-2',
-    });
-    expect((await repository.read('guarded'))?.definition.enabled).toBe(true);
-    const healed = registry.flock.get(scheduleKey) as { activationId: string };
-    expect(healed.activationId).toBe('activation-3');
+    registry.flock.set(scheduleKey, { ...publishedRow, enabled: false, activationId: 'row-lagging' } as never);
+    await expect(
+      repository.setEnabled({
+        scheduleId: 'guarded',
+        enabled: true,
+        actorId: 'owner',
+        now: 5,
+        activationId: 'activation-3',
+        requestId: 'resume-1',
+        expectedActivationId: 'activation-2',
+      })
+    ).rejects.toThrow('Schedule changed');
+    expect((await repository.read('guarded'))?.definition.enabled).toBe(false);
+    expect((registry.flock.get(scheduleKey) as { activationId: string }).activationId).toBe(
+      'row-lagging'
+    );
   });
 
   it('rejects a stale draft when a concurrent edit lands while the guard opens the registry', async () => {
@@ -797,6 +800,43 @@ describe('Chat-mode schedules carry no project', () => {
     });
     expect(published('guarded')?.activationId).toBe('activation-4');
     expect((await repository.read('guarded'))?.definition.title).toBe('Retitled again');
+    interruptPublication = true;
+    await expect(
+      repository.save({
+        ...edit('guarded'),
+        now: 6,
+        activationId: 'activation-5',
+        activityId: 'edit-z',
+        expectedActivationId: 'activation-4',
+      })
+    ).rejects.toThrow('interrupted publication');
+    interruptPublication = false;
+    const flush = port.flush;
+    let mutateOnFlush = false;
+    port.flush = async () => {
+      if (mutateOnFlush) {
+        mutateOnFlush = false;
+        const scheduleDoc = docs.get('schedule-guarded')!;
+        scheduleDoc.getText('prompt').update('Remote body');
+        scheduleDoc.getMap('definition')?.set('activationId', 'activation-D');
+        scheduleDoc.commit();
+      }
+      return flush();
+    };
+    mutateOnFlush = true;
+    await expect(
+      repository.save({
+        ...edit('guarded'),
+        draft: { ...chatDraft(), title: 'Stale title only' },
+        now: 7,
+        activationId: 'activation-6',
+        activityId: 'edit-w',
+        expectedActivationId: 'activation-5',
+      })
+    ).rejects.toThrow('Schedule changed');
+    const drifted = await repository.read('guarded');
+    expect(drifted?.prompt).toBe('Remote body');
+    expect(drifted?.definition.activationId).toBe('activation-D');
   });
 
   it('purges terminal one-time messages after retention and retries a busy purge', async () => {
