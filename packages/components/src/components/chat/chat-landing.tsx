@@ -81,7 +81,7 @@ import {
   type WorkspaceId,
   deriveDraftSessionTitle,
 } from '@lody/shared';
-import { useCloudMutation, useCloudQuery, usePlatform } from '@lody/platform/react';
+import { useCloudAction, useCloudMutation, useCloudQuery, usePlatform } from '@lody/platform/react';
 import { usePostHog } from '@/lib/posthog-context';
 import {
   ArrowUp,
@@ -119,7 +119,9 @@ import {
   runtimeInitializingAtom,
   setMobileDrawerOpenAtom,
   mainPageAtWindowEdgeAtom,
+  settingsSelectedMachineIdAtom,
   showNavigationSidebarAtom,
+  cloudMachinesDeveloperGateAtom,
   userAtom,
   workspaceReposCacheAtomFamily,
 } from '@/atoms';
@@ -163,7 +165,20 @@ import {
   useAcpSessionConfigSelectionState,
   useResolvedAcpSessionConfigSelection,
 } from '@/hooks/use-acp-session-config-selection';
-import { useMachineOnlineStatus, useOnlineMachineIds } from '@/hooks/use-machine-online-status';
+import {
+  useMachineOnlineStatus,
+  useOnlineMachineIds,
+  useRealOnlineMachineIds,
+} from '@/hooks/use-machine-online-status';
+import {
+  useCloudMachineDeveloperAccess,
+  useWorkspaceCloudMachines,
+} from '@/hooks/use-workspace-cloud-machines';
+import {
+  useAutoWakeCloudMachineOnIntent,
+  useEnsureCloudMachineAwake,
+} from '@/hooks/use-ensure-cloud-machine-awake';
+import { isReadyCloudMachineLifecycle } from '@/lib/cloud-machines';
 import { useResolvedWorkspaceScope } from '@/hooks/use-resolved-workspace-scope';
 import {
   getChatLandingAgentSelectionsForMachine,
@@ -983,6 +998,14 @@ function WorkspaceChatLanding({
   } | null>(null);
   const machinePairingSuccessNotifiedRef = useRef<string | null>(null);
   const machinePairingSelectedRef = useRef<string | null>(null);
+  const pendingCloudMachineSelectRef = useRef<MachineId | null>(null);
+  const setSettingsSelectedMachineId = useSetAtom(settingsSelectedMachineIdAtom);
+  const cloudMachinesDeveloperGate = useAtomValue(cloudMachinesDeveloperGateAtom);
+  const { machinesById: cloudMachinesById, wakingMachineIds: wakingCloudMachineIds } =
+    useWorkspaceCloudMachines();
+  const realOnlineMachineIds = useRealOnlineMachineIds();
+  const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
+  const provisionCloudMachine = useCloudAction(cloudOperations.cloudMachines.provision);
   const observedMachinePairing = useCloudQuery(
     cloudOperations.machinePairing.getRequest,
     !isE2eeWorkspace && machinePairing ? { requestId: machinePairing.requestId } : 'skip'
@@ -1008,6 +1031,10 @@ function WorkspaceChatLanding({
     controlConnectionState === 'syncing';
   const executorConfigs = useAtomValue(getAllAgentConfigAtom);
   const { workspaceId } = useResolvedWorkspaceScope();
+  const { access: cloudMachineWorkspaceAccess } = useCloudMachineDeveloperAccess({
+    enabled: cloudMachinesDeveloperGate && machinePairingDialogOpen && !isE2eeWorkspace,
+    workspaceId,
+  });
   const e2eeRemoteMachinePairingRuntime =
     isE2eeWorkspace && workspaceId && hasE2eeRemoteMachinePairing(nativeE2ee) ? nativeE2ee : null;
   const legacyQueryStatus = useLegacyWorkspaceQueryStatus(workspaceId);
@@ -1144,11 +1171,15 @@ function WorkspaceChatLanding({
   const presenceSynced = useAtomValue(lodyPresenceSyncStateAtom) === 'synced';
   const presenceSyncedRef = useRef(presenceSynced);
   presenceSyncedRef.current = presenceSynced;
-  const onlineMachineIdsRef = useRef(onlineMachineIds);
-  onlineMachineIdsRef.current = onlineMachineIds;
+  const realOnlineMachineIdsRef = useRef(realOnlineMachineIds);
+  realOnlineMachineIdsRef.current = realOnlineMachineIds;
   const isPresenceMachineOnline = useCallback(
     (machineId: string) => onlineMachineIds.has(machineId as MachineId),
     [onlineMachineIds]
+  );
+  const isRealPresenceMachineOnline = useCallback(
+    (machineId: string) => realOnlineMachineIds.has(machineId as MachineId),
+    [realOnlineMachineIds]
   );
   const freshRepositories = useGithubWorkspaceQuery(
     cloudOperations.github.getWorkspaceRepositories,
@@ -2703,6 +2734,18 @@ function WorkspaceChatLanding({
     handleMachineChange(pairedMachineId);
   }, [handleMachineChange, machinePairing, machinePairingStatus, machines, pairedMachineId]);
 
+  useEffect(() => {
+    const pendingId = pendingCloudMachineSelectRef.current;
+    if (!pendingId || !machines.has(pendingId)) return;
+    pendingCloudMachineSelectRef.current = null;
+    handleMachineChange(pendingId);
+  }, [handleMachineChange, machines]);
+
+  useAutoWakeCloudMachineOnIntent({
+    intentKey: selectedMachineId,
+    machineId: selectedMachineId,
+  });
+
   const handleMachinePairingOpenChange = useCallback(
     (open: boolean) => {
       setMachinePairingDialogOpen(open);
@@ -3008,7 +3051,7 @@ function WorkspaceChatLanding({
           visibleLocalMachineId,
           targetMachine: machinesRef.current.get(project.machineId),
           presenceSynced: presenceSyncedRef.current,
-          isMachineOnline: (machineId) => onlineMachineIdsRef.current.has(machineId),
+          isMachineOnline: (machineId) => realOnlineMachineIdsRef.current.has(machineId),
         })
       ) {
         throw new Error(
@@ -3092,10 +3135,10 @@ function WorkspaceChatLanding({
       visibleLocalMachineId,
       targetMachine: machines.get(selectedLocalProjectMachineId),
       presenceSynced,
-      isMachineOnline: isPresenceMachineOnline,
+      isMachineOnline: isRealPresenceMachineOnline,
     });
   }, [
-    isPresenceMachineOnline,
+    isRealPresenceMachineOnline,
     machines,
     presenceSynced,
     selectedLocalProjectMachineId,
@@ -3877,6 +3920,7 @@ function WorkspaceChatLanding({
         throw new Error('Initial session history missing effective items');
       }
       startFailureReason = 'session_create_failed';
+      void ensureCloudMachineAwake(selectedAgent.machineId, { reason: 'send' });
       const { sessionId, historyEntry } = await startSession(
         {
           sessionId: sessionIdForStart,
@@ -5289,16 +5333,32 @@ function WorkspaceChatLanding({
                   'Update Lody on this machine to use its copies of these repositories.'
                 )
               : null;
+  const selectedCloudMachine = selectedMachineId
+    ? cloudMachinesById.get(selectedMachineId)
+    : undefined;
+  const isSelectedCloudMachineWaking = Boolean(
+    selectedMachineId &&
+    selectedCloudMachine &&
+    isReadyCloudMachineLifecycle(selectedCloudMachine.lifecycleState) &&
+    !realOnlineMachineIds.has(selectedMachineId) &&
+    (wakingCloudMachineIds.has(selectedMachineId) || selectedCloudMachine.powerState === 'waking')
+  );
   const visibleComposerStatus = projectGroupStatusMessage
     ? { message: projectGroupStatusMessage, tone: 'warning' as const }
-    : getChatLandingVisibleComposerStatus({
+    : (getChatLandingVisibleComposerStatus({
         contextType,
         composerStatus,
         localGitStateError,
         selectedMachineProjectStatus: selectedMachineProjectStatusMessage
           ? { message: selectedMachineProjectStatusMessage, tone: 'warning' }
           : null,
-      });
+      }) ??
+      (isSelectedCloudMachineWaking
+        ? {
+            message: t('cloudMachines.wakingIndicator', 'Waking cloud machine…'),
+            tone: 'info' as const,
+          }
+        : null));
 
   // Rotate the landing heading once per (UTC) day: stable within a day, no
   // flicker across re-renders, no Math.random().
@@ -8104,6 +8164,40 @@ function WorkspaceChatLanding({
             await cancelMachinePairingRequest({ requestId: machinePairing.requestId });
           }}
           onConfigureAgents={() => openSettings('agents')}
+          cloudMachineProvision={
+            cloudMachinesDeveloperGate &&
+            workspaceId &&
+            cloudMachineWorkspaceAccess?.supported &&
+            cloudMachineWorkspaceAccess.status === 'active'
+              ? {
+                  access: cloudMachineWorkspaceAccess,
+                  onProvision: async ({ displayName, shape }) => {
+                    const result = await provisionCloudMachine({
+                      workspaceId,
+                      displayName,
+                      shape,
+                    });
+                    const newMachineId = result.machine.lodyMachineId as MachineId;
+                    if (machines.has(newMachineId)) {
+                      handleMachineChange(newMachineId);
+                    } else {
+                      pendingCloudMachineSelectRef.current = newMachineId;
+                    }
+                    if (machinePairing) {
+                      void cancelMachinePairingRequest({
+                        requestId: machinePairing.requestId,
+                      }).catch(() => {});
+                    }
+                    return result.machine;
+                  },
+                  onOpenMachineSettings: () => openSettings('machines'),
+                  onConfigureAgents: (newMachineId) => {
+                    setSettingsSelectedMachineId(newMachineId as MachineId);
+                    openSettings('agents');
+                  },
+                }
+              : null
+          }
         />
       )}
       <AgentRoleEditorDialog

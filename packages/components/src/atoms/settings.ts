@@ -400,6 +400,20 @@ export const internalExtensionsBetaEnabledAtom = atomWithStorage<boolean>(
   undefined,
   { getOnInit: true }
 );
+
 export const internalExtensionsFeatureEnabledAtom = atom(
   (get) => get(developerModeEnabledAtom) && get(internalExtensionsBetaEnabledAtom)
+);
+
+export const CLOUD_MACHINES_BETA_STORAGE_KEY = 'lody-cloud-machines-beta-enabled';
+
+export const cloudMachinesBetaEnabledAtom = atomWithStorage<boolean>(
+  CLOUD_MACHINES_BETA_STORAGE_KEY,
+  false,
+  undefined,
+  { getOnInit: true }
+);
+
+export const cloudMachinesDeveloperGateAtom = atom(
+  (get) => get(developerModeEnabledAtom) && get(cloudMachinesBetaEnabledAtom)
 );

@@ -120,12 +120,13 @@ import { useIsMobile } from '@/hooks/use-mobile';
 import { usePublishSessionViewing } from '@/hooks/use-publish-session-viewing';
 import { useFireOncePerKey } from '@/hooks/use-fire-once';
 import { useMachineOnlineStatus } from '@/hooks/use-machine-online-status';
+import {
+  useAutoWakeCloudMachineOnIntent,
+  useEnsureCloudMachineAwake,
+} from '@/hooks/use-ensure-cloud-machine-awake';
 import { useStableCallback } from '@/hooks/use-stable-callback';
 import { atom, useAtomValue, useSetAtom, useStore } from 'jotai';
-import {
-  dismissOptimisticFork,
-  optimisticForkRegistryAtom,
-} from '@/lib/optimistic-session-fork';
+import { dismissOptimisticFork, optimisticForkRegistryAtom } from '@/lib/optimistic-session-fork';
 import {
   useOptimisticForkRecord,
   useOptimisticRootForkSessions,
@@ -1775,6 +1776,12 @@ const SessionDetail = ({
     return visibleChildSessions.find((s) => s.id === activeTabSessionId) ?? activeSession;
   }, [activeTabSessionId, sessionId, activeSession, visibleChildSessions]);
   const activeTabSessionMachineOnlineStatus = useMachineOnlineStatus(activeTabSession?.machineId);
+  const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
+
+  useAutoWakeCloudMachineOnIntent({
+    intentKey: activeTabSession ? `${activeTabSession.id}:${activeTabSession.machineId}` : null,
+    machineId: activeTabSession?.machineId,
+  });
   const activeDraftTab = useMemo(
     () => draftTabs.find((draft) => draft.id === activeTabSessionId) ?? null,
     [activeTabSessionId, draftTabs]
@@ -2771,6 +2778,7 @@ const SessionDetail = ({
         // tab whose message never entered the session doc) cannot exist. The
         // dispatch RPC below only accelerates; the durable pointer written by
         // requestSessionDispatch remains recovery truth.
+        void ensureCloudMachineAwake(activeSession.machineId, { reason: 'send' });
         const { historyEntry } = await startSession(
           {
             sessionId: childSessionId,
@@ -2961,6 +2969,7 @@ const SessionDetail = ({
       runtime?.contentMode,
       activeSession,
       captureSessionDetailEvent,
+      ensureCloudMachineAwake,
       hidesBillingUi,
       isMobile,
       navigateToSessionTab,
@@ -5390,7 +5399,12 @@ const SessionDetail = ({
       return;
     }
     setActiveSideSessionId(null);
-  }, [activeSideSessionId, docMetaCacheReady, effectiveActiveSideSessionId, forkController.isOptimisticFork]);
+  }, [
+    activeSideSessionId,
+    docMetaCacheReady,
+    effectiveActiveSideSessionId,
+    forkController.isOptimisticFork,
+  ]);
   const handleCloseSideSession = useCallback(
     async (sideSessionId: SessionId) => {
       if (forkController.isOptimisticFork(sideSessionId)) {
@@ -7571,8 +7585,7 @@ const SessionDetail = ({
   const desktopSideSessionSurfaces = visibleSideSessions
     .filter(
       (sideSession) =>
-        mountedSideSessionIds.has(sideSession.id) ||
-        forkController.isOptimisticFork(sideSession.id)
+        mountedSideSessionIds.has(sideSession.id) || forkController.isOptimisticFork(sideSession.id)
     )
     .map((sideSession) => {
       const isActive = sideSession.id === effectiveActiveSideSessionId;
