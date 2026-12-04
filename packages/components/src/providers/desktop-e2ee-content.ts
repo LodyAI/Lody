@@ -123,9 +123,9 @@ export function createE2eeContent(input: {
     const reason = e2eeAccessLoss(error);
     if (!reason) return false;
     if (!lost) {
-      setMemberRole(null);
       lost = reason;
       stopped.abort(new Error('e2ee_closed'));
+      setMemberRole(null);
       try {
         input.onMemberRemoved?.(reason);
       } catch {
@@ -222,14 +222,16 @@ export function createE2eeContent(input: {
   // Display gate only. Missing or unverified roles read as `read`; the receiving
   // machine still applies its own ledger check to every signed request.
   let memberRole: E2eeRuntimeStatus['memberRole'] = null;
+  let notifiedMemberRole: E2eeRuntimeStatus['memberRole'] = null;
   const roleListeners = new Set<() => void>();
   const verifiedMemberRole = () => (!closed && !lost ? (memberRole ?? null) : null);
   const codeCollabRole = (): 'read' | 'write' =>
     !closed && !lost && memberRole && memberRole !== 'guest' ? 'write' : 'read';
   const setMemberRole = (next: E2eeRuntimeStatus['memberRole']) => {
-    const before = verifiedMemberRole();
     memberRole = next;
-    if (verifiedMemberRole() === before) return;
+    const effective = verifiedMemberRole();
+    if (effective === notifiedMemberRole) return;
+    notifiedMemberRole = effective;
     for (const listener of [...roleListeners]) {
       try {
         listener();
@@ -458,9 +460,9 @@ export function createE2eeContent(input: {
     phase: transition.phase,
     needsUpdate: transition.needsUpdate,
     close: () => {
-      setMemberRole(null);
       closed = true;
       stopped.abort(new Error('e2ee_closed'));
+      setMemberRole(null);
       return transition.close();
     },
     e2ee: {
@@ -528,9 +530,7 @@ export function createE2eeContent(input: {
       ) => {
         if (!input.runtime.signPermissionResponse)
           return Promise.reject(new Error('e2ee_signature_unavailable'));
-        return withinContent(() =>
-          input.runtime.signPermissionResponse!(input.workspaceId, args)
-        );
+        return withinContent(() => input.runtime.signPermissionResponse!(input.workspaceId, args));
       },
       acceptDispatchResponse: (
         machineId: string,

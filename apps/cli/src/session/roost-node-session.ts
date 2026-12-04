@@ -420,6 +420,9 @@ const createNodeServicesForLease = async (
   const pendingRemovedIds = new Set<string>();
   let pendingStructuralFrom: number | undefined;
 
+  const bytesEqual = (left: Uint8Array, right: Uint8Array): boolean =>
+    left.length === right.length && left.every((value, index) => value === right[index]);
+
   const isOwnedByLocal = (message: HistoryProjectedMessage): boolean =>
     bytesHex(message.owner) === ownerHex;
 
@@ -437,6 +440,80 @@ const createNodeServicesForLease = async (
     const content = toApplicationJson(message.content);
     decodedContents.set(message, content);
     return content;
+  };
+
+  const isAssistantPrimary = (primary: HistoryProjectedMessage): boolean => {
+    const content = decodedContent(primary);
+    return record(content) && content.role === 'assistant';
+  };
+
+  const effectiveStatesForEntry = (entry: VisibleMessageEntry): HistoryProjectedMessage[] => {
+    if (!entry.primary.sealed) {
+      return entry.states.filter((state) => bytesEqual(state.owner, entry.primary.owner));
+    }
+    if (sessionDoc.encryptedRepositoryDirectory && isAssistantPrimary(entry.primary)) {
+      return entry.states.filter((state) => bytesEqual(state.owner, entry.primary.owner));
+    }
+    return entry.states;
+  };
+
+  const choosePreferredPrimaryMessage = (
+    candidates: readonly HistoryProjectedMessage[]
+  ): HistoryProjectedMessage | undefined => {
+    if (candidates.length === 0) return undefined;
+    if (candidates.length === 1 || !sessionDoc.encryptedRepositoryDirectory) {
+      return candidates.at(-1);
+    }
+    let latestLocalAssistant: HistoryProjectedMessage | undefined;
+    let earliestAssistant: HistoryProjectedMessage | undefined;
+    for (const candidate of candidates) {
+      if (!isAssistantPrimary(candidate)) continue;
+      earliestAssistant ??= candidate;
+      if (isOwnedByLocal(candidate)) latestLocalAssistant = candidate;
+    }
+    return latestLocalAssistant ?? earliestAssistant ?? candidates.at(-1);
+  };
+
+  const choosePreferredVisibleEntry = (
+    candidates: readonly VisibleMessageEntry[]
+  ): VisibleMessageEntry | undefined => {
+    if (candidates.length === 0) return undefined;
+    if (candidates.length === 1 || !sessionDoc.encryptedRepositoryDirectory) {
+      return candidates.at(-1);
+    }
+    const winner = choosePreferredPrimaryMessage(candidates.map((item) => item.primary));
+    return winner ? candidates.find((item) => item.primary === winner) : candidates.at(-1);
+  };
+
+  const selectPreferredPrimaryTurnIds = async (
+    source: NodeLodyHistory,
+    idsByBusiness: ReadonlyMap<string, readonly Uint8Array[]>
+  ): Promise<Map<string, Uint8Array>> => {
+    const selected = new Map<string, Uint8Array>();
+    const duplicateGroups: Array<{ businessId: string; turnIds: readonly Uint8Array[] }> = [];
+    const duplicateTurnIds: Uint8Array[] = [];
+    for (const [businessId, turnIds] of idsByBusiness) {
+      if (turnIds.length === 0) continue;
+      if (turnIds.length === 1 || !sessionDoc.encryptedRepositoryDirectory) {
+        selected.set(businessId, turnIds.at(-1)!);
+        continue;
+      }
+      duplicateGroups.push({ businessId, turnIds });
+      duplicateTurnIds.push(...turnIds);
+    }
+    if (duplicateTurnIds.length > 0) {
+      const hydrated = await source.readVisibleMessagesByTurnIds(duplicateTurnIds);
+      const byHex = new Map(hydrated.map((message) => [bytesHex(message.turnId), message]));
+      for (const { businessId, turnIds } of duplicateGroups) {
+        const primaries = turnIds
+          .map((turnId) => byHex.get(bytesHex(turnId)))
+          .filter((message): message is HistoryProjectedMessage => message !== undefined);
+        const winner = choosePreferredPrimaryMessage(primaries);
+        const winningTurnId = winner?.turnId ?? turnIds.at(-1);
+        if (winningTurnId) selected.set(businessId, winningTurnId);
+      }
+    }
+    return selected;
   };
 
   const readPermissionResponses = (
@@ -476,7 +553,7 @@ const createNodeServicesForLease = async (
 
   const projectVisibleEntryWithoutPermissions = (entry: VisibleMessageEntry): SessionEntry => {
     const primaryContent = decodedContent(entry.primary);
-    const stateContents = entry.states.map((state) => decodedContent(state));
+    const stateContents = effectiveStatesForEntry(entry).map((state) => decodedContent(state));
     const projected = projectRoostEntry(
       primaryContent,
       bytesHex(entry.primary.turnId),
@@ -749,7 +826,8 @@ const createNodeServicesForLease = async (
       const businessId = cursor.slice(3);
       if (businessId) {
         const found = await source.readVisiblePrimaryTurnIdsByBusinessIds([businessId]);
-        const turnId = found.get(businessId)?.at(-1);
+        const selected = await selectPreferredPrimaryTurnIds(source, found);
+        const turnId = selected.get(businessId);
         if (turnId) return turnId;
       }
     }
@@ -788,17 +866,32 @@ const createNodeServicesForLease = async (
   };
 
   const dedupeVisibleEntries = (items: readonly VisibleMessageEntry[]): VisibleMessageEntry[] => {
-    const seen = new Set<string>();
-    const kept: VisibleMessageEntry[] = [];
-    for (let i = items.length - 1; i >= 0; i -= 1) {
-      const item = items[i]!;
-      const id = item.primary.businessId;
-      if (seen.has(id)) continue;
-      seen.add(id);
-      kept.push(item);
+    if (!sessionDoc.encryptedRepositoryDirectory) {
+      const seen = new Set<string>();
+      const kept: VisibleMessageEntry[] = [];
+      for (let i = items.length - 1; i >= 0; i -= 1) {
+        const item = items[i]!;
+        const id = item.primary.businessId;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        kept.push(item);
+      }
+      kept.reverse();
+      return kept;
     }
-    kept.reverse();
-    return kept;
+    const groups = new Map<string, VisibleMessageEntry[]>();
+    for (const item of items) {
+      const id = item.primary.businessId;
+      const group = groups.get(id);
+      if (group) group.push(item);
+      else groups.set(id, [item]);
+    }
+    const winners = new Map<string, VisibleMessageEntry>();
+    for (const [id, group] of groups) {
+      const winner = choosePreferredVisibleEntry(group);
+      if (winner) winners.set(id, winner);
+    }
+    return items.filter((item) => winners.get(item.primary.businessId) === item);
   };
   const filterLatestVisibleEntries = async (
     source: NodeLodyHistory,
@@ -806,16 +899,16 @@ const createNodeServicesForLease = async (
   ): Promise<VisibleMessageEntry[]> => {
     const businessIds = [...new Set(items.map((item) => item.primary.businessId))];
     if (businessIds.length === 0) return [];
-    const latestByBusinessId = new Map<string, Uint8Array>();
+    const idsByBusiness = new Map<string, readonly Uint8Array[]>();
     for (let offset = 0; offset < businessIds.length; offset += 256) {
       const batch = await source.readVisiblePrimaryTurnIdsByBusinessIds(
         businessIds.slice(offset, offset + 256)
       );
       for (const [businessId, turnIds] of batch) {
-        const latest = turnIds.at(-1);
-        if (latest) latestByBusinessId.set(businessId, latest);
+        idsByBusiness.set(businessId, turnIds);
       }
     }
+    const latestByBusinessId = await selectPreferredPrimaryTurnIds(source, idsByBusiness);
     return items.filter((item) => {
       const latest = latestByBusinessId.get(item.primary.businessId);
       return latest !== undefined && bytesHex(latest) === bytesHex(item.primary.turnId);
@@ -864,6 +957,7 @@ const createNodeServicesForLease = async (
     const previous = loadedSegments;
     const previousEntries = entries;
     const previousStart = loadedStartPosition;
+    const previousCursor = knownCursor;
     await roostHistory.catchUpIndex();
     const cursor = await roostHistory.observedEventCursor();
     await publication.read();
@@ -872,7 +966,13 @@ const createNodeServicesForLease = async (
       roostHistory.countVisiblePrimaries(),
     ]);
     if (disposed) throw new Error('Roost session backend is disposed');
-    const dedupedPageEntries = dedupeVisibleEntries(rawNextPage.entries);
+    let dedupedPageEntries = dedupeVisibleEntries(rawNextPage.entries);
+    if (
+      sessionDoc.encryptedRepositoryDirectory &&
+      dedupedPageEntries.some((item) => !isOwnedByLocal(item.primary))
+    ) {
+      dedupedPageEntries = await filterLatestVisibleEntries(roostHistory, dedupedPageEntries);
+    }
     const windowDupes = rawNextPage.entries.length - dedupedPageEntries.length;
     const nextPage: VisiblePrimaryPage =
       windowDupes > 0 ? { ...rawNextPage, entries: dedupedPageEntries } : rawNextPage;
@@ -931,6 +1031,13 @@ const createNodeServicesForLease = async (
     if (change) {
       notifyHistoryChange(change);
       pendingModelSummary = true;
+    } else if (
+      sessionDoc.encryptedRepositoryDirectory &&
+      previousCursor !== undefined &&
+      cursor !== previousCursor
+    ) {
+      notifyHistoryChange({ kind: 'structure', from: 0, to: totalHistoryCount });
+      for (const wake of checkpointObservers) wake();
     }
     return change;
   };
@@ -1366,7 +1473,7 @@ const createNodeServicesForLease = async (
       if (
         !item.primary.sealed &&
         changes.ids.includes(item.primary.businessId) &&
-        item.states.length > 0
+        effectiveStatesForEntry(item).length > 0
       )
         return changes;
     }
@@ -1404,9 +1511,10 @@ const createNodeServicesForLease = async (
           idsByBusiness.set(businessId, list);
         }
       }
+      const preferredByBusiness = await selectPreferredPrimaryTurnIds(source, idsByBusiness);
       const selectedTurnIds: Uint8Array[] = [];
       for (const businessId of uncached) {
-        const turnId = idsByBusiness.get(businessId)?.at(-1);
+        const turnId = preferredByBusiness.get(businessId);
         if (turnId) selectedTurnIds.push(turnId);
       }
       const visible = await hydrateVisibleByTurnIds(source, selectedTurnIds);
@@ -1518,8 +1626,9 @@ const createNodeServicesForLease = async (
           leftTurnId,
           rightTurnId,
         ]);
-        const left = found.get(leftTurnId)?.at(-1);
-        const right = found.get(rightTurnId)?.at(-1);
+        const selected = await selectPreferredPrimaryTurnIds(roostHistory, found);
+        const left = selected.get(leftTurnId);
+        const right = selected.get(rightTurnId);
         if (!left || !right) return null;
         return Buffer.compare(Buffer.from(left), Buffer.from(right));
       }),
@@ -1637,24 +1746,14 @@ const createNodeServicesForLease = async (
     } catch (error) {
       if (error !== duplicatePrimarySentinel) throw error;
       const rawCount = await source.countVisiblePrimaries();
-      const collectedNewestFirst: {
-        entry: SessionEntry;
-        primary: VisibleMessageEntry['primary'];
-      }[] = [];
-      const seen = new Set<string>();
+      const rawPagesNewestFirst: VisibleMessageEntry[][] = [];
       let rawSeen = 0;
       let page = await source.readVisiblePrimaryPage({ latest: true, limit: branchPageSize });
       for (;;) {
         if (closing || disposed) throw new Error('Roost session backend is disposed');
         if (!page.entries.length) break;
-        const projected = await projectVisibleEntries(source, page.entries, false, false);
-        rawSeen += projected.length;
-        for (let i = projected.length - 1; i >= 0; i -= 1) {
-          const entry = projected[i]!;
-          if (seen.has(entry.id)) continue;
-          seen.add(entry.id);
-          collectedNewestFirst.push({ entry, primary: page.entries[i]!.primary });
-        }
+        rawPagesNewestFirst.push([...page.entries]);
+        rawSeen += page.entries.length;
         if (!page.hasMore || !page.oldestTurnId) break;
         page = await source.readVisiblePrimaryPage({
           before: page.oldestTurnId,
@@ -1662,9 +1761,15 @@ const createNodeServicesForLease = async (
         });
       }
       if (rawSeen !== rawCount) throw staleRead();
-      collectedNewestFirst.reverse();
-      const dedupedRows: RoostDispatchRow[] = collectedNewestFirst.map(
-        ({ entry, primary }, position) => ({
+      const rawVisible: VisibleMessageEntry[] = [];
+      for (let i = rawPagesNewestFirst.length - 1; i >= 0; i -= 1) {
+        rawVisible.push(...rawPagesNewestFirst[i]!);
+      }
+      const dedupedVisible = dedupeVisibleEntries(rawVisible);
+      const projected = await projectVisibleEntries(source, dedupedVisible, false, false);
+      const dedupedRows: RoostDispatchRow[] = projected.map((entry, position) => {
+        const primary = dedupedVisible[position]!.primary;
+        return {
           position,
           entry: dispatchEntry(entry),
           inspection: inspectHistoryEntry(entry),
@@ -1675,8 +1780,8 @@ const createNodeServicesForLease = async (
               ...(primary.segmentId !== 'primary' ? { physicalSegmentId: primary.segmentId } : {}),
             },
           ],
-        })
-      );
+        };
+      });
       const singleStream = async function* (): AsyncGenerator<readonly RoostDispatchRow[]> {
         for (let offset = 0; offset < dedupedRows.length; offset += branchPageSize) {
           yield dedupedRows.slice(offset, offset + branchPageSize);
@@ -2188,11 +2293,16 @@ const createNodeServicesForLease = async (
     if (windowEntries) {
       for (let i = windowEntries.length - 1; i >= 0; i -= 1) {
         const item = windowEntries[i]!;
-        if (item.primary.businessId === businessId) return item;
+        if (item.primary.businessId === businessId) {
+          if (sessionDoc.encryptedRepositoryDirectory && !isOwnedByLocal(item.primary)) {
+            break;
+          }
+          return item;
+        }
       }
     }
     const found = await roostHistory.readVisibleByBusinessId(businessId);
-    return found.at(-1);
+    return choosePreferredVisibleEntry(found);
   };
 
   const lookupAllVisibleEntries = async (businessId: string): Promise<VisibleMessageEntry[]> =>
@@ -2454,7 +2564,7 @@ const createNodeServicesForLease = async (
   ): Write[] => {
     const writes: Write[] = [];
     const { primary, states } = visible;
-    const latestState = states.at(-1);
+    const latestState = effectiveStatesForEntry(visible).at(-1);
     if (latestState && !latestState.sealed && isOwnedByLocal(latestState)) {
       const stateContent = createRoostMessageState(
         decodedContent(primary),
@@ -2599,8 +2709,8 @@ const createNodeServicesForLease = async (
       const visible = await lookupVisibleEntry(entry.id);
       if (!visible) throw new Error(`Roost turn ${entry.id} not found`);
       resolvedEntries.set(entry.id, visible);
-      const { primary, states } = visible;
-      const latestState = states.at(-1);
+      const { primary } = visible;
+      const latestState = effectiveStatesForEntry(visible).at(-1);
       const target = latestState ?? primary;
       if (target.sealed || !isOwnedByLocal(target)) {
         canPatch = false;
@@ -2665,16 +2775,19 @@ const createNodeServicesForLease = async (
       let stagedWrites = 0;
       for (const write of patchWrites) {
         if (write.kind === 'seal') {
-          const found = [...staged].find(([, value]) => {
-            const candidate = value.states.at(-1) ?? value.message;
-            return bytesHex(candidate.turnId) === bytesHex(write.turnId);
-          });
+          const writeTurnHex = bytesHex(write.turnId);
+          const found = [...staged].find(
+            ([, value]) =>
+              bytesHex(value.message.turnId) === writeTurnHex ||
+              value.states.some((state) => bytesHex(state.turnId) === writeTurnHex)
+          );
           if (!found) break;
           const [key, value] = found;
-          const isState =
-            value.states.length > 0 &&
-            bytesHex(value.states.at(-1)!.turnId) === bytesHex(write.turnId);
-          const target = isState ? value.states.at(-1)! : value.message;
+          const stateIndex = value.states.findIndex(
+            (state) => bytesHex(state.turnId) === writeTurnHex
+          );
+          const isState = stateIndex >= 0;
+          const target = isState ? value.states[stateIndex]! : value.message;
           if (target.nextSeq !== write.expectedNextSeq) break;
           const sealed: HistoryProjectedMessage = {
             ...target,
@@ -2687,7 +2800,10 @@ const createNodeServicesForLease = async (
           staged.set(
             key,
             isState
-              ? { ...value, states: [...value.states.slice(0, -1), sealed] }
+              ? {
+                  ...value,
+                  states: value.states.map((state, idx) => (idx === stateIndex ? sealed : state)),
+                }
               : {
                   ...value,
                   message: sealed,
@@ -2729,7 +2845,11 @@ const createNodeServicesForLease = async (
           entry: prepared.find((entry) => entry.id === winItem.primary.businessId) as
             | SessionEntry
             | undefined,
-          states: plan.state ? [...winItem.states.slice(0, -1), target] : winItem.states,
+          states: plan.state
+            ? winItem.states.map((state) =>
+                bytesHex(state.turnId) === bytesHex(plan.target.turnId) ? target : state
+              )
+            : winItem.states,
         });
         stagedWrites++;
       }
@@ -2844,7 +2964,10 @@ const createNodeServicesForLease = async (
         currentWindow() === win &&
         readGeneration === generation &&
         stagedWrites === patchWrites.length &&
-        (![...staged.values()].some((value) => value.states.length > 0) ||
+        (![...staged.values()].some(
+          (value) =>
+            effectiveStatesForEntry({ primary: value.message, states: value.states }).length > 0
+        ) ||
           commit.derivedIndexesApplied);
       if (stagedReady) {
         for (const seal of seals) {
@@ -2862,7 +2985,15 @@ const createNodeServicesForLease = async (
             stagedReady = false;
             break;
           }
-          const target = seal.isState ? value.states.at(-1)! : value.message;
+          const sealTurnHex = bytesHex(seal.turnId);
+          const stateIndex = seal.isState
+            ? value.states.findIndex((state) => bytesHex(state.turnId) === sealTurnHex)
+            : -1;
+          const target = seal.isState ? value.states[stateIndex] : value.message;
+          if (!target) {
+            stagedReady = false;
+            break;
+          }
           const sealed: HistoryProjectedMessage = {
             ...target,
             sealedHash: header.turn.sealed.slice(),
@@ -2870,7 +3001,10 @@ const createNodeServicesForLease = async (
           staged.set(
             seal.key,
             seal.isState
-              ? { ...value, states: [...value.states.slice(0, -1), sealed] }
+              ? {
+                  ...value,
+                  states: value.states.map((state, idx) => (idx === stateIndex ? sealed : state)),
+                }
               : { ...value, message: sealed }
           );
         }
@@ -2943,7 +3077,7 @@ const createNodeServicesForLease = async (
       for (const { entry, visible } of pendingEdits) {
         changed.push(entry.id);
         const { primary, states } = visible;
-        const latestState = states.at(-1);
+        const latestState = effectiveStatesForEntry(visible).at(-1);
         if (latestState && !latestState.sealed && isOwnedByLocal(latestState)) {
           const stateContent = createRoostMessageState(
             decodedContent(primary),
@@ -3122,7 +3256,9 @@ const createNodeServicesForLease = async (
           pendingModelSummary = true;
         }
         for (const { entry, segmentId } of appendedMeta) {
-          const visible = (await roostHistory.readVisibleByBusinessId(entry.id)).at(-1);
+          const visible = choosePreferredVisibleEntry(
+            await roostHistory.readVisibleByBusinessId(entry.id)
+          );
           if (visible) {
             appendedAccepted.push({ entry, turnId: visible.primary.turnId, segmentId });
           }
@@ -3615,7 +3751,7 @@ const createNodeServicesForLease = async (
     const cached = position === undefined ? pageEntries.get(turnId)?.turn : entries[position];
     if (cached) return { state: 'ready' as const, turn: cached };
     const found = await roostHistory.readVisibleByBusinessId(turnId);
-    const visible = found.at(-1);
+    const visible = choosePreferredVisibleEntry(found);
     if (!visible) return { state: 'missing' as const };
     const [entry] = await projectVisibleEntries(roostHistory, [visible], false);
     return entry ? { state: 'ready' as const, turn: entry } : { state: 'missing' as const };

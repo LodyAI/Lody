@@ -83,6 +83,7 @@ import {
   encryptedWorkspaceResolver,
   encryptedWorkspaceRoom,
   createWorkspaceEpochTransitionLegacy,
+  type WorkspaceEpochPhase,
   type WorkspaceStreamsContent,
 } from '@lody/shared/workspace-streams-content';
 import { makeCliE2eeCustody, type MachineKeyring } from './custody';
@@ -918,9 +919,35 @@ async function openWorkspaceOwned(
   const tokensInUse = new Set<
     Awaited<Effect.Success<ReturnType<NonNullable<CloudE2eePort['createContentTokenProvider']>>>>
   >();
+  const epochReadyListeners = new Set<() => void>();
+  const notifyEpochReady = () => {
+    if (closed || epochReadyListeners.size === 0) return;
+    for (const listener of [...epochReadyListeners]) {
+      try {
+        listener();
+      } catch {
+        /* Observational only. */
+      }
+    }
+  };
+  let sawPendingKeyOpen = false;
+  let lastEpochPhase: WorkspaceEpochPhase | 'initial-non-ready' = initialStatus.hasCurrentKey
+    ? 'ready'
+    : 'initial-non-ready';
+  let lastReadyEpoch = initialStatus.writeEpoch ?? initialStatus.epoch;
   const epochTransition = createWorkspaceEpochTransitionLegacy({
     ...initialStatus,
-    epoch: initialStatus.writeEpoch ?? initialStatus.epoch,
+    epoch: lastReadyEpoch,
+    onPhase: (phase) => {
+      const previousPhase = lastEpochPhase;
+      lastEpochPhase = phase;
+      const currentEpoch = epochTransition.epoch();
+      if (phase === 'ready' && (previousPhase !== 'ready' || currentEpoch !== lastReadyEpoch)) {
+        lastReadyEpoch = currentEpoch;
+        sawPendingKeyOpen = false;
+        notifyEpochReady();
+      }
+    },
     // Select the epoch a slow key install finished, through a fresh verified read.
     onLateInstallation: () => void refreshInBackground(false),
   });
@@ -1017,7 +1044,10 @@ async function openWorkspaceOwned(
   const contentCatchUp = makeContentLedgerCatchUp({
     isClosed: () => closed,
     keyPending: (epoch, unknownAuthority) =>
-      run(opened.runtime.keyPending(epoch, unknownAuthority)),
+      run(opened.runtime.keyPending(epoch, unknownAuthority)).then((pendingKey) => {
+        if (pendingKey) sawPendingKeyOpen = true;
+        return pendingKey;
+      }),
     catchUp: async () => {
       // Join an older round without extending it; if that round left the current
       // key missing, run at most one follow-up inside this spaced reception.
@@ -1365,16 +1395,27 @@ async function openWorkspaceOwned(
       } catch (cause) {
         failures.push(cause);
       }
+      let onRemovedFailed = false;
       try {
         // Even a local persistence failure must stop the execution owner.
         await hooks.onRemoved?.(reason, recorded);
       } catch (cause) {
+        onRemovedFailed = true;
         if (!failures.includes(cause)) failures.push(cause);
       }
-      try {
-        await close();
-      } catch (cause) {
-        if (!failures.includes(cause)) failures.push(cause);
+      if (!onRemovedFailed) {
+        try {
+          await close();
+        } catch (cause) {
+          if (!failures.includes(cause)) failures.push(cause);
+        }
+      } else {
+        if (evidenceTimer !== undefined) clearImmediate(evidenceTimer);
+        evidenceTimer = undefined;
+        evidenceListeners.clear();
+        epochReadyListeners.clear();
+        await stopRpc().catch(() => undefined);
+        await epochTransition.close().catch(() => undefined);
       }
       if (failures.length === 1) throw failures[0];
       if (failures.length > 1) throw new AggregateError(failures, 'e2ee_removal_failed');
@@ -1552,7 +1593,19 @@ async function openWorkspaceOwned(
             });
             if (!transitioned && !closed) waitingForKey = true;
           } else if (requireActivation || pairing) {
+            const beforeReceive = await run(opened.runtime.status());
             await run(opened.runtime.receiveKeys());
+            const afterReceive = await run(opened.runtime.status());
+            if (
+              !closed &&
+              afterReceive.hasCurrentKey &&
+              (!beforeReceive.hasCurrentKey || sawPendingKeyOpen)
+            ) {
+              sawPendingKeyOpen = false;
+              lastEpochPhase = 'ready';
+              lastReadyEpoch = afterReceive.writeEpoch ?? afterReceive.epoch;
+              notifyEpochReady();
+            }
           }
         }
         if (waitingForKey) {
@@ -1648,6 +1701,7 @@ async function openWorkspaceOwned(
     if (evidenceTimer !== undefined) clearImmediate(evidenceTimer);
     evidenceTimer = undefined;
     evidenceListeners.clear();
+    epochReadyListeners.clear();
     opened.executionAuthorization.invalidate();
     opened.sharing.stop();
     clearLedgerRetry();
@@ -2118,6 +2172,13 @@ async function openWorkspaceOwned(
       evidenceListeners.add(listener);
       return () => {
         evidenceListeners.delete(listener);
+      };
+    },
+    subscribeEpochReady: (listener: () => void) => {
+      if (closed) return () => {};
+      epochReadyListeners.add(listener);
+      return () => {
+        epochReadyListeners.delete(listener);
       };
     },
     readMachineSharing: (machineId: string) =>

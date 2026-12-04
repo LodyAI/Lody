@@ -6,6 +6,7 @@ import {
   stripPermissionOutcomeE2eeIntent,
   turnExecutionDigest,
   type PermissionOutcome,
+  type PermissionResponsePromptBinding,
 } from '@lody/shared';
 import { Effect, Result } from 'effect';
 import { isContainer, type LoroDoc, type LoroMap } from 'loro-crdt';
@@ -219,7 +220,7 @@ export type VerifiedPermissionResponseResult =
 /**
  * Verifies one `permissionResponse` (`E2EE_INTENT_KIND.permissionResponse`) stored beside a
  * pending tool permission outcome. Requires:
- * 1. Valid Ed25519 signature bound to `(genesis, workspaceId, thisMachineId, sessionId, requestId, canonicalOutcome)`.
+ * 1. Valid Ed25519 signature bound to `(genesis, workspaceId, thisMachineId, sessionId, requestId, canonicalPromptAndOutcome)`.
  * 2. Active non-recovery, non-guest member device in the verified ledger (refreshing once on unknown signer).
  * 3. Execution authorization on this machine and every local project the session reaches (machine owner or
  *    current sharing grant).
@@ -241,6 +242,7 @@ export function makeVerifiedPermissionResponse(options: {
     readonly sessionId: string;
     readonly requestId: string;
     readonly outcome: PermissionOutcome;
+    readonly prompt: PermissionResponsePromptBinding;
     readonly localProjectIds: readonly string[];
   }): Effect.Effect<VerifiedPermissionResponseResult, unknown> =>
     Effect.gen(function* () {
@@ -266,6 +268,7 @@ export function makeVerifiedPermissionResponse(options: {
           sessionId: input.sessionId,
           requestId: input.requestId,
           outcome: input.outcome,
+          prompt: input.prompt,
         });
       } catch {
         return { allowed: false, reason: 'e2ee_signature_invalid' } as const;

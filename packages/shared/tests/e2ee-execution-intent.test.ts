@@ -4,9 +4,13 @@ import { Mirror } from 'loro-mirror';
 import {
   buildSessionTurnInputConfig,
   canonicalIntentJson,
+  canonicalizePermissionResponsePrompt,
   decodeE2eeIntentRecord,
   E2EE_INTENT_KIND,
   encodeE2eeIntentRecord,
+  extractPermissionResponsePrompt,
+  extractPermissionResponsePromptFromRequest,
+  findPermissionResponsePromptInEntries,
   isMemberSignableInput,
   permissionResponseContent,
   permissionResponseDigest,
@@ -17,6 +21,10 @@ import {
   turnExecutionContent,
   turnExecutionDigest,
 } from '../src';
+import {
+  buildToolCallFromPermissionRequest,
+  mergeToolCallWithPermission,
+} from '../src/session-data/permission-request';
 import { applyRoostPermissionResponses } from '../src/session-data/roost-message-state';
 
 const config = buildSessionTurnInputConfig({
@@ -164,8 +172,18 @@ describe('encrypted execution intent', () => {
     expect(scheduleDeclarationMessageId('ab'.repeat(32))).toBe(`manual:${'ab'.repeat(32)}`);
   });
 
-  it('canonicalizes permissionResponse (kind 4) intents and filters unsigned Roost overlays when required', () => {
+  it('canonicalizes permissionResponse (kind 4) intents with prompt binding and filters unsigned Roost overlays when required', () => {
     const cleanOutcome = { outcome: 'selected' as const, optionId: 'allow_once' };
+    const prompt = {
+      toolCallId: 'tool-1',
+      title: 'Run shell command',
+      kind: 'execute',
+      content: [{ type: 'terminal_command', command: 'echo hello', cwd: '/repo' }],
+      options: [
+        { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
+      ],
+    };
     const signedRecord = encodeE2eeIntentRecord({
       kind: E2EE_INTENT_KIND.permissionResponse,
       signer: new Uint8Array(32).fill(5),
@@ -184,23 +202,68 @@ describe('encrypted execution intent', () => {
       } as never)
     ).toEqual(cleanOutcome);
     expect(
-      permissionResponseContent({ ...cleanOutcome, e2eeIntent: signedRecord })
-    ).toBe(permissionResponseContent(cleanOutcome));
+      permissionResponseContent({
+        outcome: { ...cleanOutcome, e2eeIntent: signedRecord },
+        prompt,
+      })
+    ).toBe(permissionResponseContent({ outcome: cleanOutcome, prompt }));
+    const baseDigest = permissionResponseDigest({ outcome: cleanOutcome, prompt });
     expect(
-      permissionResponseDigest({ ...cleanOutcome, e2eeIntent: signedRecord })
-    ).toBe(permissionResponseDigest(cleanOutcome));
+      permissionResponseDigest({
+        outcome: { ...cleanOutcome, e2eeIntent: signedRecord },
+        prompt,
+      })
+    ).toBe(baseDigest);
+    expect(
+      permissionResponseDigest({
+        outcome: cleanOutcome,
+        prompt: {
+          ...prompt,
+          content: [{ type: 'terminal_command', command: 'echo hello', cwd: '/repo', $cid: 'c1' }],
+          locations: [],
+          rawInput: undefined,
+          _meta: undefined,
+        },
+      })
+    ).toBe(baseDigest);
+    for (const tamperedPrompt of [
+      {
+        ...prompt,
+        options: [
+          { optionId: 'allow_once', name: 'Deny', kind: 'reject_once' },
+          { optionId: 'reject_once', name: 'Allow once', kind: 'allow_once' },
+        ],
+      },
+      { ...prompt, title: 'Read README.md' },
+      { ...prompt, kind: 'read' },
+      { ...prompt, content: [{ type: 'terminal_command', command: 'ls', cwd: '/repo' }] },
+      { ...prompt, locations: [{ path: '/etc/passwd' }] },
+      { ...prompt, rawInput: { plan: 'harmless' } },
+      { ...prompt, _meta: { permission: { title: 'Spoofed heading' } } },
+    ]) {
+      expect(permissionResponseDigest({ outcome: cleanOutcome, prompt: tamperedPrompt })).not.toBe(
+        baseDigest
+      );
+    }
+    expect(permissionResponseContent({ outcome: cleanOutcome, prompt: undefined })).toBeUndefined();
+    expect(canonicalizePermissionResponsePrompt({ toolCallId: '', options: [] })).toBeUndefined();
+    expect(
+      canonicalizePermissionResponsePrompt({ toolCallId: 'tool-1', options: 'bad' })
+    ).toBeUndefined();
+
     const subject = permissionResponseSubject({
       targetMachineId: 'machine-1',
       sessionId: 'session-1',
       requestId: 'req-1',
       outcome: { ...cleanOutcome, e2eeIntent: signedRecord },
+      prompt,
     });
     expect(subject).toEqual({
       kind: E2EE_INTENT_KIND.permissionResponse,
       targetMachineId: 'machine-1',
       scope: 'session-1',
       messageId: 'req-1',
-      contentDigest: permissionResponseDigest(cleanOutcome),
+      contentDigest: baseDigest,
     });
     expect(() =>
       permissionResponseSubject({
@@ -208,8 +271,96 @@ describe('encrypted execution intent', () => {
         sessionId: 'session-1',
         requestId: 'req-1',
         outcome: cleanOutcome,
+        prompt,
       })
     ).toThrow('e2ee_permission_response_invalid');
+    expect(() =>
+      permissionResponseSubject({
+        targetMachineId: 'machine-1',
+        sessionId: 'session-1',
+        requestId: 'req-1',
+        outcome: cleanOutcome,
+        prompt: undefined as never,
+      })
+    ).toThrow('e2ee_permission_response_invalid');
+
+    const askRequest = {
+      sessionId: 'acp-1',
+      toolCall: {
+        toolCallId: 'ask-1',
+        title: 'Choose deploy target',
+        kind: 'think' as const,
+        status: 'pending' as const,
+        rawInput: {
+          questions: [{ question: 'Choose deploy target', header: 'Target', options: [] }],
+        },
+      },
+      options: [
+        { optionId: 'answer', name: 'Submit answers', kind: 'allow_once' as const },
+        { optionId: 'cancel', name: 'Cancel', kind: 'reject_once' as const },
+      ],
+      _meta: {
+        lody: {
+          elicitation: {
+            version: 1,
+            questions: [{ question: 'Choose deploy target', header: 'Target', options: [] }],
+          },
+        },
+      },
+    };
+    const persistedAsk = buildToolCallFromPermissionRequest('req-ask', askRequest);
+    const cliAskPrompt = extractPermissionResponsePromptFromRequest('req-ask', askRequest);
+    const uiAskPrompt = extractPermissionResponsePrompt({
+      ...persistedAsk,
+      permissionRequest: { ...persistedAsk.permissionRequest, $cid: 'perm-cid' },
+    });
+    expect(uiAskPrompt).toEqual(cliAskPrompt);
+    expect(uiAskPrompt?.rawInput).toBeUndefined();
+
+    const priorToolCall = {
+      type: 'tool_call' as const,
+      toolCallId: 'tc-merged',
+      title: 'Bash: rm -rf /tmp/build',
+      kind: 'execute' as const,
+      status: 'pending' as const,
+      content: [{ type: 'terminal_command' as const, command: 'rm -rf /tmp/build' }],
+    };
+    const sparseRequest = {
+      sessionId: 'acp-1',
+      toolCall: { toolCallId: 'tc-merged' },
+      options: [
+        { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' as const },
+        { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' as const },
+      ],
+    };
+    const mergedToolCall = mergeToolCallWithPermission(priorToolCall, 'req-merged', sparseRequest);
+    expect(
+      extractPermissionResponsePromptFromRequest('req-merged', sparseRequest, mergedToolCall)
+    ).toEqual(extractPermissionResponsePrompt(mergedToolCall));
+
+    const fakeUserEntry = {
+      id: 'user-fake',
+      role: 'user' as const,
+      items: [
+        {
+          type: 'tool_call' as const,
+          toolCallId: 'tc-merged',
+          title: 'Spoofed',
+          permissionRequest: {
+            requestId: 'req-merged',
+            options: [{ optionId: 'allow_once', name: 'Deny', kind: 'reject_once' }],
+          },
+        },
+      ],
+    };
+    const realAssistantEntry = {
+      id: 'asst-1',
+      role: 'assistant' as const,
+      items: [mergedToolCall],
+    };
+    expect(
+      findPermissionResponsePromptInEntries([realAssistantEntry, fakeUserEntry], 'req-merged')
+    ).toEqual(extractPermissionResponsePrompt(mergedToolCall));
 
     const turn = {
       id: 'turn-1',
@@ -229,7 +380,11 @@ describe('encrypted execution intent', () => {
       ],
     };
     const responses = [
-      { requestId: 'req-1', assistantBusinessId: 'turn-1', outcome: { outcome: 'cancelled' as const } },
+      {
+        requestId: 'req-1',
+        assistantBusinessId: 'turn-1',
+        outcome: { outcome: 'cancelled' as const },
+      },
       {
         requestId: 'req-1',
         assistantBusinessId: 'turn-1',
@@ -242,7 +397,10 @@ describe('encrypted execution intent', () => {
       },
     ];
     const plaintextApplied = applyRoostPermissionResponses(turn, responses);
-    expect((plaintextApplied.items[0] as { permissionRequest?: { outcome?: unknown } }).permissionRequest?.outcome).toEqual({
+    expect(
+      (plaintextApplied.items[0] as { permissionRequest?: { outcome?: unknown } }).permissionRequest
+        ?.outcome
+    ).toEqual({
       outcome: 'cancelled',
     });
     const encryptedApplied = applyRoostPermissionResponses(turn, responses, {

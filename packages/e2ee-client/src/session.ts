@@ -1906,7 +1906,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
           })
         ),
       /** Sign one permission prompt response with this admitted non-guest device. The host
-       * computes the canonical outcome digest; callers never supply a digest or signer. */
+       * computes the canonical prompt+outcome digest; callers never supply a digest or signer. */
       signPermissionResponse: (input: Parameters<typeof permissionResponseSubject>[0]) =>
         run(
           Effect.gen(function* () {

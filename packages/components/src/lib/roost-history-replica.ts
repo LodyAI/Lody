@@ -33,6 +33,7 @@ import {
 } from './roost-replica/channel-rpc';
 import { createDirectWriteOperations } from './roost-replica/direct-writes';
 import {
+  RoostLocalReadOnlyError,
   deserializeChannelError,
   isTerminalRefusalStatus,
   normalizeReplicaFailure,
@@ -52,6 +53,8 @@ import {
   decodeCursor,
   filterLatestVisibleEntries,
   projectVisibleEntries,
+  selectAuthoritativePrimaryTurnIds,
+  selectAuthoritativeVisibleEntry,
   toDirectoryPage,
 } from './roost-replica/projection';
 import {
@@ -728,18 +731,38 @@ export function createRoostHistoryReplica(
       return;
     }
     if (msg.kind === 'request-upload-ack') {
-      if (options.canWrite && !options.canWrite() && usesWebLocks) {
-        // Yield leadership so a writable tab can take over and upload instead of
-        // replying 403 writeBlocked from a stale read-only tab.
-        yieldActiveLeader?.();
+      const replyUnacked = () =>
+        channel.post({
+          kind: 'upload-acked',
+          fromTabId: channel.tabId,
+          requestId: msg.requestId,
+          acked: false,
+        });
+      const handleLocalReadOnly = () => {
+        if (usesWebLocks) {
+          yieldActiveLeader?.();
+          return;
+        }
+        replyUnacked();
+      };
+      if (!core.isSyncAllowed()) {
+        replyUnacked();
+        return;
+      }
+      if (options.canWrite && !options.canWrite()) {
+        handleLocalReadOnly();
         return;
       }
       void (async () => {
         try {
           const activeLeader = await awaitReadyLeaderOnChannel();
           if (core.refusedError) throw core.refusedError;
-          if (options.canWrite && !options.canWrite() && usesWebLocks) {
-            yieldActiveLeader?.();
+          if (!core.isSyncAllowed()) {
+            replyUnacked();
+            return;
+          }
+          if (options.canWrite && !options.canWrite()) {
+            handleLocalReadOnly();
             return;
           }
           if (!msg.resumeWriteBlocked && core.writeBlockedError) throw core.writeBlockedError;
@@ -748,6 +771,14 @@ export function createRoostHistoryReplica(
                 resumeWriteBlocked: msg.resumeWriteBlocked,
               })
             : false;
+          if (!core.isSyncAllowed()) {
+            replyUnacked();
+            return;
+          }
+          if (options.canWrite && !options.canWrite()) {
+            handleLocalReadOnly();
+            return;
+          }
           channel.post({
             kind: 'upload-acked',
             fromTabId: channel.tabId,
@@ -765,6 +796,13 @@ export function createRoostHistoryReplica(
               httpStatus: core.refusedError.status,
               refused: true,
             });
+          } else if (!core.isSyncAllowed()) {
+            replyUnacked();
+          } else if (
+            error instanceof RoostLocalReadOnlyError ||
+            (options.canWrite && !options.canWrite())
+          ) {
+            handleLocalReadOnly();
           } else if (error instanceof RoostCloudHistoryRequestError) {
             channel.post({
               kind: 'upload-acked',
@@ -776,12 +814,7 @@ export function createRoostHistoryReplica(
               writeBlocked: true,
             });
           } else {
-            channel.post({
-              kind: 'upload-acked',
-              fromTabId: channel.tabId,
-              requestId: msg.requestId,
-              acked: false,
-            });
+            replyUnacked();
           }
         }
       })();
@@ -1046,7 +1079,7 @@ export function createRoostHistoryReplica(
       (opened) => opened.history.readVisibleByBusinessId(turnId),
       (entries) => entries.length > 0
     );
-    const entry = visible.at(-1);
+    const entry = selectAuthoritativeVisibleEntry(local, visible);
     if (!entry) return { state: 'missing' };
     const [projected] = await projectVisibleEntries(local, [entry]);
     return projected
@@ -1088,8 +1121,9 @@ export function createRoostHistoryReplica(
         idsMap.set(businessId, list);
       }
     }
+    const selectedIds = await selectAuthoritativePrimaryTurnIds(local, idsMap);
     const physicalIds = turnIds
-      .map((id) => idsMap.get(id)?.at(-1))
+      .map((id) => selectedIds.get(id))
       .filter((id): id is Uint8Array => id !== undefined);
     const primaries = physicalIds.length
       ? await local.history.readVisibleMessagesByTurnIds(physicalIds)
@@ -1113,13 +1147,14 @@ export function createRoostHistoryReplica(
     leftTurnId: string,
     rightTurnId: string
   ): Promise<number | null> => {
-    const { value: found } = await readWithBackwardFill(
+    const { local, value: found } = await readWithBackwardFill(
       core.localWrittenIds.has(leftTurnId) && core.localWrittenIds.has(rightTurnId),
       (opened) => opened.history.readVisiblePrimaryTurnIdsByBusinessIds([leftTurnId, rightTurnId]),
       (map) => Boolean(map.get(leftTurnId)?.length && map.get(rightTurnId)?.length)
     );
-    const left = found.get(leftTurnId)?.at(-1);
-    const right = found.get(rightTurnId)?.at(-1);
+    const selected = await selectAuthoritativePrimaryTurnIds(local, found);
+    const left = selected.get(leftTurnId);
+    const right = selected.get(rightTurnId);
     if (!left || !right) return null;
     const len = Math.min(left.length, right.length);
     for (let i = 0; i < len; i += 1) {

@@ -73,6 +73,22 @@ export class RoostSyncDrainIncompleteError extends Error {
   }
 }
 
+const UNCONFIRMED_ROOST_HANDLE_RELEASE_PHASES = new Set<string>([
+  'lease-release',
+  'owner-acquire',
+  'client-acquire',
+  'active-ensure',
+  'active-join',
+  'scope-close',
+  'runtime-dispose',
+]);
+
+export function isRoostHandleReleaseUnconfirmed(error: unknown): boolean {
+  if (!(error instanceof RoostSyncDrainIncompleteError)) return true;
+  if (error.cause !== undefined || error.phases.length === 0) return true;
+  return error.phases.some((phase) => UNCONFIRMED_ROOST_HANDLE_RELEASE_PHASES.has(phase));
+}
+
 function awaitBounded(
   effect: Effect.Effect<unknown, unknown>,
   timeoutMs: number
@@ -540,8 +556,10 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
   let closeDeferred: Deferred.Deferred<void, RoostSyncDrainIncompleteError> | undefined;
   let ownerLease: RoostStreamsSyncOwner | undefined;
   let ownerAcquiring: Deferred.Deferred<RoostStreamsSyncOwner, unknown> | undefined;
+  let lateLeaseReleaseFailed = false;
   let activeEnsureCount = 0;
   let activeEnsureIdle: Deferred.Deferred<void> | undefined;
+  let abortedEnsureCleanupFailed = false;
 
   const rooms = new Map<SessionId, SessionRoom>();
   const joiningRooms = new Map<SessionId, symbol>();
@@ -606,10 +624,24 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
         const deferred = Deferred.makeUnsafe<RoostStreamsSyncOwner, unknown>();
         ownerAcquiring = deferred;
         const releaseQuietly = (lease: RoostStreamsSyncOwner) =>
-          Effect.tryPromise({
-            try: () => lease.release(),
-            catch: () => undefined,
-          }).pipe(Effect.ignore);
+          Effect.exit(
+            Effect.tryPromise({
+              try: () => lease.release(),
+              catch: (error) => error,
+            })
+          ).pipe(
+            Effect.tap((releaseExit) =>
+              Exit.isFailure(releaseExit)
+                ? Effect.sync(() => {
+                    lateLeaseReleaseFailed = true;
+                    options.logger.warn(
+                      `[${options.workspaceId}] Late Roost owner release failed after close: ${formatErrorMessage(Cause.pretty(releaseExit.cause))}`
+                    );
+                  })
+                : Effect.void
+            ),
+            Effect.asVoid
+          );
         yield* Effect.uninterruptible(
           Effect.gen(function* () {
             const exit = yield* Effect.exit(
@@ -1043,7 +1075,10 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
                       deferredTriggers.delete(sessionId);
                       yield* cancelRetry(sessionId);
                       const stale = rooms.get(sessionId);
-                      if (stale) yield* closeRoom(stale);
+                      if (stale) {
+                        const staleClosed = yield* closeRoom(stale);
+                        if (closed && !staleClosed) abortedEnsureCleanupFailed = true;
+                      }
                       return { status: 'not-owned' as const };
                     }
                     const ownerExit = yield* Effect.exit(restore(getOwner));
@@ -1109,6 +1144,7 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
                       }
                       const roomClosedCleanly = yield* closeRoom(existing);
                       if (!roomClosedCleanly) {
+                        if (closed) abortedEnsureCleanupFailed = true;
                         return { status: 'retry-capacity' as const };
                       }
                     } else if (hasCap && !ownsSlot) {
@@ -1259,25 +1295,26 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
                       )
                     );
                     if (Exit.isFailure(joinExit)) {
-                      yield* closeScopeQuietly(roomScope, sessionId);
+                      const scopeOk = yield* closeScopeQuietly(roomScope, sessionId);
+                      if (closed && !scopeOk) abortedEnsureCleanupFailed = true;
                       return yield* Effect.failCause(joinExit.cause);
                     }
                     if (subscribeError !== undefined) {
-                      yield* Effect.exit(
-                        joinExit.value.stream.close.pipe(
-                          Effect.timeoutOption(Duration.millis(releaseTimeoutMs))
-                        )
+                      const streamOk = yield* awaitBounded(
+                        joinExit.value.stream.close,
+                        releaseTimeoutMs
                       );
-                      yield* closeScopeQuietly(roomScope, sessionId);
+                      const scopeOk = yield* closeScopeQuietly(roomScope, sessionId);
+                      if (closed && (!streamOk || !scopeOk)) abortedEnsureCleanupFailed = true;
                       return yield* Effect.fail(subscribeError);
                     }
                     if (closed || isRemoving(sessionId)) {
-                      yield* Effect.exit(
-                        joinExit.value.stream.close.pipe(
-                          Effect.timeoutOption(Duration.millis(releaseTimeoutMs))
-                        )
+                      const streamOk = yield* awaitBounded(
+                        joinExit.value.stream.close,
+                        releaseTimeoutMs
                       );
-                      yield* closeScopeQuietly(roomScope, sessionId);
+                      const scopeOk = yield* closeScopeQuietly(roomScope, sessionId);
+                      if (closed && (!streamOk || !scopeOk)) abortedEnsureCleanupFailed = true;
                       return { status: 'closed' as const };
                     }
 
@@ -2084,6 +2121,9 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
           const ensureOk = yield* awaitBounded(Deferred.await(activeEnsureIdle), ensureBudgetMs);
           if (!ensureOk) incompletePhases.push('active-ensure');
         }
+        if (abortedEnsureCleanupFailed && !incompletePhases.includes('active-ensure')) {
+          incompletePhases.push('active-ensure');
+        }
 
         const roomsToClose = [...new Set([...rooms.values(), ...closingRooms])];
         if (roomsToClose.length > 0) {
@@ -2143,6 +2183,9 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
             releaseTimeoutMs
           );
           if (!releaseOk) incompletePhases.push('lease-release');
+        }
+        if (lateLeaseReleaseFailed && !incompletePhases.includes('lease-release')) {
+          incompletePhases.push('lease-release');
         }
 
         if (incompletePhases.length > 0) {

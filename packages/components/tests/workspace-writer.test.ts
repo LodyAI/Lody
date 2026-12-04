@@ -236,12 +236,50 @@ it('persists machine memory associations through the real Flock writer without t
   expect(await read('machine-a')).toEqual([]);
 });
 
-it('signs respondSessionPermission on encrypted workspaces and fails closed without signer or machineId', async () => {
-  const recorded: Array<{ requestId: string; outcome: unknown }> = [];
+it('signs respondSessionPermission with canonical prompt binding and fails closed when signer, machineId, or prompt is missing', async () => {
+  const recorded: Array<{ requestId: string; outcome: unknown; options?: { turnId?: string } }> =
+    [];
   const signedInputs: Array<Record<string, unknown>> = [];
+  const assistantTurn = {
+    id: 'assistant-1',
+    role: 'assistant' as const,
+    timestamp: '2026-12-03T00:00:05.000Z',
+    items: [
+      {
+        $cid: 'cid-tool-1',
+        type: 'tool_call' as const,
+        toolCallId: 'tool-1',
+        title: 'Run shell command',
+        kind: 'execute',
+        rawInput: { command: 'ls -la', $cid: 'cid-raw' },
+        permissionRequest: {
+          $cid: 'cid-perm',
+          requestId: 'req-1',
+          toolCall: { toolCallId: 'tool-1' },
+          options: [
+            { $cid: 'cid-opt-1', optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+            { $cid: 'cid-opt-2', optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+          ],
+          _meta: { source: 'acp', $cid: 'cid-meta' },
+        },
+      },
+    ],
+  };
+  const expectedPrompt = {
+    toolCallId: 'tool-1',
+    title: 'Run shell command',
+    kind: 'execute',
+    rawInput: { command: 'ls -la' },
+    options: [
+      { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+      { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+    ],
+    _meta: { source: 'acp' },
+  };
   const makeWriter = (opts: {
     machineId?: string;
     signPermissionResponse?: (input: Record<string, unknown>) => Promise<string>;
+    history?: Record<string, unknown>;
   }) =>
     createDirectWorkspaceWriter({
       protectedContent: true,
@@ -253,9 +291,21 @@ it('signs respondSessionPermission on encrypted workspaces and fails closed with
       acquireSessionStore: async () =>
         ({
           sessionData: {
+            history: opts.history ?? {
+              readTurn: async (turnId: string) =>
+                turnId === 'assistant-1'
+                  ? { state: 'ready', turn: assistantTurn }
+                  : { state: 'missing' },
+              count: async () => 1,
+              readRange: async () => [{ state: 'ready', turn: assistantTurn }],
+            },
             commands: {
-              respondPermission: async (requestId: string, outcome: unknown) => {
-                recorded.push({ requestId, outcome });
+              respondPermission: async (
+                requestId: string,
+                outcome: unknown,
+                respondOptions?: { turnId?: string }
+              ) => {
+                recorded.push({ requestId, outcome, options: respondOptions });
                 return true;
               },
             },
@@ -284,17 +334,81 @@ it('signs respondSessionPermission on encrypted workspaces and fails closed with
     })
   ).rejects.toThrow('Session execution machine is unavailable');
 
+  let failClosedSignerCalls = 0;
+  await expect(
+    makeWriter({
+      machineId: 'machine-a',
+      signPermissionResponse: async () => {
+        failClosedSignerCalls += 1;
+        return 'should-not-sign';
+      },
+      history: {
+        readTurn: async () => ({ state: 'missing' }),
+        count: async () => 1,
+        readRange: async () => [
+          {
+            state: 'ready',
+            turn: { ...assistantTurn, id: 'user-spoof', role: 'user' },
+          },
+        ],
+      },
+    }).respondSessionPermission('session-1', 'req-1', {
+      outcome: 'selected',
+      optionId: 'allow_once',
+    })
+  ).rejects.toThrow('Permission request not found');
+  expect(failClosedSignerCalls).toBe(0);
+  expect(recorded).toHaveLength(0);
+
+  await expect(
+    makeWriter({
+      machineId: 'machine-a',
+      signPermissionResponse: async () => {
+        failClosedSignerCalls += 1;
+        return 'should-not-sign';
+      },
+      history: {
+        readTurn: async () => ({
+          state: 'ready',
+          turn: {
+            id: 'assistant-bad',
+            role: 'assistant',
+            timestamp: '2026-12-03T00:00:05.000Z',
+            items: [
+              {
+                type: 'tool_call',
+                toolCallId: '',
+                permissionRequest: { requestId: 'req-bad', options: [] },
+              },
+            ],
+          },
+        }),
+      },
+    }).respondSessionPermission(
+      'session-1',
+      'req-bad',
+      { outcome: 'selected', optionId: 'allow_once' },
+      { turnId: 'assistant-bad' }
+    )
+  ).rejects.toThrow('Permission request not found');
+  expect(failClosedSignerCalls).toBe(0);
+
   await makeWriter({
     machineId: 'machine-a',
     signPermissionResponse: async (input) => {
       signedInputs.push(input);
       return 'signed-intent-token';
     },
-  }).respondSessionPermission('session-1', 'req-1', {
-    outcome: 'selected',
-    optionId: 'allow_once',
-    e2eeIntent: 'spoofed',
-  } as never);
+  }).respondSessionPermission(
+    'session-1',
+    'req-1',
+    {
+      outcome: 'selected',
+      optionId: 'allow_once',
+      e2eeIntent: 'spoofed',
+    } as never,
+    { turnId: 'assistant-1' }
+  );
 
   expect(signedInputs).toEqual([
     {
@@ -302,6 +416,7 @@ it('signs respondSessionPermission on encrypted workspaces and fails closed with
       sessionId: 'session-1',
       requestId: 'req-1',
       outcome: { outcome: 'selected', optionId: 'allow_once' },
+      prompt: expectedPrompt,
     },
   ]);
   expect(recorded).toEqual([
@@ -312,6 +427,57 @@ it('signs respondSessionPermission on encrypted workspaces and fails closed with
         optionId: 'allow_once',
         e2eeIntent: 'signed-intent-token',
       },
+      options: { turnId: 'assistant-1' },
+    },
+  ]);
+
+  signedInputs.length = 0;
+  recorded.length = 0;
+  await makeWriter({
+    machineId: 'machine-a',
+    signPermissionResponse: async (input) => {
+      signedInputs.push(input);
+      return 'signed-paged-token';
+    },
+    history: {
+      readLatestDirectoryPage: async () => ({
+        rows: [{ turnId: 'user-2', scalars: { role: 'user' } }],
+        hasMoreOlder: true,
+        cursor: 'page-1',
+      }),
+      readOlderDirectoryPage: async () => ({
+        rows: [{ turnId: 'assistant-1', scalars: { role: 'assistant' } }],
+        hasMoreOlder: false,
+        cursor: null,
+      }),
+      readTurns: async (ids: readonly string[]) =>
+        ids.map((id) =>
+          id === 'assistant-1' ? { state: 'ready', turn: assistantTurn } : { state: 'missing' }
+        ),
+    },
+  }).respondSessionPermission('session-1', 'req-1', {
+    outcome: 'selected',
+    optionId: 'reject_once',
+  });
+
+  expect(signedInputs).toEqual([
+    {
+      targetMachineId: 'machine-a',
+      sessionId: 'session-1',
+      requestId: 'req-1',
+      outcome: { outcome: 'selected', optionId: 'reject_once' },
+      prompt: expectedPrompt,
+    },
+  ]);
+  expect(recorded).toEqual([
+    {
+      requestId: 'req-1',
+      outcome: {
+        outcome: 'selected',
+        optionId: 'reject_once',
+        e2eeIntent: 'signed-paged-token',
+      },
+      options: { turnId: 'assistant-1' },
     },
   ]);
 });

@@ -1233,7 +1233,7 @@ void test('signs a schedule declaration over the fingerprint it computes itself'
   )
 })
 
-void test('signs a permissionResponse intent (kind 4) over canonical outcome and rejects bad inputs', async (t) => {
+void test('signs a permissionResponse intent (kind 4) over canonical prompt+outcome and rejects bad inputs', async (t) => {
   const { permissionResponseSubject } = await import('@lody/shared')
   const directory = await fixture(t)
   await execute(
@@ -1242,11 +1242,22 @@ void test('signs a permissionResponse intent (kind 4) over canonical outcome and
       yield* bind(owner)
       yield* owner.host.open(workspaceId)
       const status = yield* owner.host.status(workspaceId)
+      const prompt = {
+        toolCallId: 'tool-perm-1',
+        title: 'Run shell command',
+        kind: 'execute',
+        content: [{ type: 'terminal_command', command: 'echo ok' }],
+        options: [
+          { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' }
+        ]
+      }
       const input = {
         targetMachineId: 'fixture-machine',
         sessionId: 'session-perm-1',
         requestId: 'req-perm-1',
-        outcome: { outcome: 'selected', optionId: 'allow_once', e2eeIntent: 'ignored-spoof' }
+        outcome: { outcome: 'selected', optionId: 'allow_once', e2eeIntent: 'ignored-spoof' },
+        prompt
       }
       const record = decodeE2eeIntentRecord(
         yield* owner.host.signPermissionResponse(workspaceId, input)
@@ -1274,13 +1285,45 @@ void test('signs a permissionResponse intent (kind 4) over canonical outcome and
         ),
         true
       )
-      const refused = yield* Effect.result(
+      const swappedSubject = permissionResponseSubject({
+        ...input,
+        prompt: {
+          ...prompt,
+          options: [
+            { optionId: 'allow_once', name: 'Deny', kind: 'reject_once' },
+            { optionId: 'reject_once', name: 'Allow once', kind: 'allow_once' }
+          ]
+        }
+      })
+      assert.equal(
+        Result.isFailure(
+          verifyExecutionIntent(
+            {
+              ...swappedSubject,
+              genesis: intent.genesis,
+              workspaceId,
+              contentDigest: Buffer.from(swappedSubject.contentDigest, 'hex')
+            },
+            record.signer,
+            record.signature
+          )
+        ),
+        true
+      )
+      const refusedOutcome = yield* Effect.result(
         owner.host.signPermissionResponse(workspaceId, {
           ...input,
           outcome: { outcome: 'unknown' }
         })
       )
-      assert.equal(refused.failure.code, 'invalid-input')
+      assert.equal(refusedOutcome.failure.code, 'invalid-input')
+      const refusedMissingPrompt = yield* Effect.result(
+        owner.host.signPermissionResponse(workspaceId, {
+          ...input,
+          prompt: undefined
+        })
+      )
+      assert.equal(refusedMissingPrompt.failure.code, 'invalid-input')
     })
   )
 })

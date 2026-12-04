@@ -13,7 +13,11 @@ import { WorkspaceCatalogSyncLegacy } from './workspace-catalog-sync-legacy';
 import { createSessionBackend, disposeSessionBackend } from '@/session/session-backend';
 import { acquireRoostStreamsSyncOwner } from '@/session/roost-node-session';
 import { RoostRemoteReadSyncLegacy } from '@/session/roost-remote-read-sync';
-import { RoostStreamsSyncLegacy, type RoostStreamsSyncAuth } from '@/session/roost-streams-sync';
+import {
+  RoostStreamsSyncLegacy,
+  isRoostHandleReleaseUnconfirmed,
+  type RoostStreamsSyncAuth,
+} from '@/session/roost-streams-sync';
 import type { SessionBackend, SessionBackendFactory } from '@/session/session-backend';
 import { readLatestTurn, type SessionDataChangeListener } from '@lody/shared/session-data';
 import { isContainer, type LoroDoc, type LoroList, type LoroMap } from 'loro-crdt';
@@ -452,7 +456,12 @@ export interface LoroDocumentManagerOptions {
     | 'requestFeature'
     | 'resolveVerifiedExecutionOriginal'
   > &
-    Partial<Pick<CliE2eeWorkspaceLegacy, 'resolveRoostProvider' | 'verifyPermissionResponse'>>;
+    Partial<
+      Pick<
+        CliE2eeWorkspaceLegacy,
+        'resolveRoostProvider' | 'verifyPermissionResponse' | 'subscribeEpochReady' | 'stopRpc'
+      >
+    >;
   streamsTokens?: CloudStreamsTokenPort | null;
   cloudBilling?: CloudBillingPort | null;
   /** One-shot clients route history to the owner; daemons use installed local factories. */
@@ -552,7 +561,12 @@ export class LoroDocumentManager {
     | 'requestFeature'
     | 'resolveVerifiedExecutionOriginal'
   > &
-    Partial<Pick<CliE2eeWorkspaceLegacy, 'resolveRoostProvider' | 'verifyPermissionResponse'>>;
+    Partial<
+      Pick<
+        CliE2eeWorkspaceLegacy,
+        'resolveRoostProvider' | 'verifyPermissionResponse' | 'subscribeEpochReady' | 'stopRpc'
+      >
+    >;
   private readonly streamsTokens: CloudStreamsTokenPort | null;
   public readonly cloudBilling: CloudBillingPort | null;
   private readonly sessionHistoryFactory?: SessionBackendFactory;
@@ -566,10 +580,11 @@ export class LoroDocumentManager {
     settled: boolean;
     errors: Error[];
   };
-  private encryptedRoostDrainErrors: Error[] = [];
+  private unresolvedEncryptedRoostHandleError: Error | undefined;
+  private deferredEncryptedWorkspaceCloseAttached = false;
   private readonly auxiliaryRoostSyncs = new Set<{
     readonly sync: RoostStreamsSyncLegacy;
-    readonly onDetach?: () => void;
+    readonly onDetach?: (drainPromise?: Promise<void>) => void;
   }>();
   private readonly roostRemoteReadSubscriptions = new Map<
     SessionId,
@@ -589,6 +604,7 @@ export class LoroDocumentManager {
     pendingRemotePurges?: Set<SessionId>;
     unsubscribe: () => void;
     unsubscribeOnline?: () => void;
+    unsubscribeEpochReady?: () => void;
   };
 
   getRoostRemoteReadSync(): RoostRemoteReadSyncLegacy | undefined {
@@ -612,7 +628,10 @@ export class LoroDocumentManager {
     return this.roostCloudHistory?.remoteReadSync;
   }
 
-  trackAuxiliaryRoostSync(sync: RoostStreamsSyncLegacy, onDetach?: () => void): () => void {
+  trackAuxiliaryRoostSync(
+    sync: RoostStreamsSyncLegacy,
+    onDetach?: (drainPromise?: Promise<void>) => void
+  ): () => void {
     if (this.cleaningUp) throw new Error('Workspace document manager is closing');
     const entry = { sync, onDetach };
     this.auxiliaryRoostSyncs.add(entry);
@@ -635,7 +654,11 @@ export class LoroDocumentManager {
     };
     readonly logger: Logger;
     readonly fetch?: typeof fetch;
-    readonly trackSync: (sync: RoostStreamsSyncLegacy, onDetach?: () => void) => () => void;
+    readonly trackSync: (
+      sync: RoostStreamsSyncLegacy,
+      onDetach?: (drainPromise?: Promise<void>) => void
+    ) => () => void;
+    readonly reportDrainFailure?: (error: unknown) => void;
   }> {
     if (this.cleaningUp) throw new Error('Workspace document manager is closing');
     if (!this.encryptedWorkspace) {
@@ -669,6 +692,7 @@ export class LoroDocumentManager {
       payloadProtection: { resolveProvider },
       logger: this.logger,
       trackSync: (sync, onDetach) => this.trackAuxiliaryRoostSync(sync, onDetach),
+      reportDrainFailure: (error) => this.recordEncryptedRoostHandleError(error),
     };
   }
 
@@ -761,7 +785,15 @@ export class LoroDocumentManager {
   private startRoostCloudHistory(): void {
     const machineId = this.roostCloudHistoryMachineId;
     const config = this.remoteStreamsConfig;
-    if (this.cleaningUp || !machineId || !this.remoteStreamsAttached || !config) return;
+    if (
+      this.cleaningUp ||
+      !machineId ||
+      !this.remoteStreamsAttached ||
+      !config ||
+      (this.encryptedWorkspace && this.unresolvedEncryptedRoostHandleError)
+    ) {
+      return;
+    }
     if (this.roostCloudHistory) {
       const state = this.roostCloudHistory;
       if (state.sync || state.remoteReadSync || state.draining) return;
@@ -983,13 +1015,19 @@ export class LoroDocumentManager {
       this.roostCloudHistory?.sync?.nudgeOnline();
       this.roostCloudHistory?.remoteReadSync?.nudgeOnline();
     });
-    const sync = this.roostCloudHistoryRemoteOnly ? undefined : createSync();
+    const unsubscribeEpochReady = this.encryptedWorkspace?.subscribeEpochReady?.(() => {
+      this.roostCloudHistory?.sync?.nudgeOnline();
+      this.roostCloudHistory?.remoteReadSync?.nudgeOnline();
+    });
+    let sync: RoostStreamsSyncLegacy | undefined;
     let remoteReadSync: RoostRemoteReadSyncLegacy;
     try {
+      sync = this.roostCloudHistoryRemoteOnly ? undefined : createSync();
       remoteReadSync = createRemoteReadSync();
     } catch (error) {
       observation.unsubscribe();
       unsubscribeOnline();
+      unsubscribeEpochReady?.();
       if (sync) void sync.close().catch(() => {});
       throw error;
     }
@@ -1002,6 +1040,7 @@ export class LoroDocumentManager {
       pendingRemotePurges: new Set(),
       unsubscribe: observation.unsubscribe,
       unsubscribeOnline,
+      ...(unsubscribeEpochReady ? { unsubscribeEpochReady } : {}),
     };
     this.bindRoostRemoteReadSubscriptions(remoteReadSync, true);
     if (!this.roostCloudHistoryRemoteOnly) {
@@ -1077,6 +1116,12 @@ export class LoroDocumentManager {
     return await sync.syncSession(sessionId, options);
   }
 
+  private recordEncryptedRoostHandleError(error: unknown): void {
+    if (!this.encryptedWorkspace || !isRoostHandleReleaseUnconfirmed(error)) return;
+    const wrapped = error instanceof Error ? error : new Error(formatErrorMessage(error));
+    this.unresolvedEncryptedRoostHandleError ??= wrapped;
+  }
+
   private trackRoostDrain(promise: Promise<Error[]>): {
     readonly promise: Promise<Error[]>;
     settled: boolean;
@@ -1087,18 +1132,14 @@ export class LoroDocumentManager {
         (errors) => {
           tracked.settled = true;
           tracked.errors = errors;
-          if (this.encryptedWorkspace && errors.length > 0) {
-            this.encryptedRoostDrainErrors.push(...errors);
-          }
+          for (const error of errors) this.recordEncryptedRoostHandleError(error);
           return errors;
         },
         (error) => {
           const wrapped = error instanceof Error ? error : new Error(formatErrorMessage(error));
           tracked.settled = true;
           tracked.errors = [wrapped];
-          if (this.encryptedWorkspace) {
-            this.encryptedRoostDrainErrors.push(wrapped);
-          }
+          this.recordEncryptedRoostHandleError(wrapped);
           return [wrapped];
         }
       ),
@@ -1106,6 +1147,58 @@ export class LoroDocumentManager {
       errors: [] as Error[],
     };
     return tracked;
+  }
+
+  private joinTrackedRoostDrains(
+    drains: ReadonlyArray<{
+      readonly promise: Promise<Error[]>;
+      settled: boolean;
+      errors: Error[];
+    }>
+  ): {
+    readonly promise: Promise<Error[]>;
+    settled: boolean;
+    errors: Error[];
+  } {
+    if (drains.length === 1) return drains[0]!;
+    const allSettled = drains.every((drain) => drain.settled);
+    const joined = {
+      promise: Promise.all(drains.map((drain) => drain.promise)).then((lists) => {
+        const errors = lists.flat();
+        joined.settled = true;
+        joined.errors = errors;
+        return errors;
+      }),
+      settled: allSettled,
+      errors: allSettled ? drains.flatMap((drain) => drain.errors) : ([] as Error[]),
+    };
+    return joined;
+  }
+
+  private detachAndDrainAuxiliaryRoostSyncs(): Array<{
+    readonly promise: Promise<Error[]>;
+    settled: boolean;
+    errors: Error[];
+  }> {
+    const extraEntries = [...this.auxiliaryRoostSyncs];
+    this.auxiliaryRoostSyncs.clear();
+    const drains = extraEntries.map((entry) => {
+      const drain = this.trackRoostDrain(
+        this.drainRoostCloudHistory(undefined, undefined, [entry.sync])
+      );
+      const drainPromise = drain.promise.then((errors) => {
+        const failure = errors.find(isRoostHandleReleaseUnconfirmed) ?? errors[0];
+        if (failure) throw failure;
+      });
+      void drainPromise.catch(() => {});
+      return { entry, drain, drainPromise };
+    });
+    for (const { entry, drainPromise } of drains) {
+      try {
+        entry.onDetach?.(drainPromise);
+      } catch {}
+    }
+    return drains.map((item) => item.drain);
   }
 
   private drainRoostCloudHistory(
@@ -1173,26 +1266,15 @@ export class LoroDocumentManager {
   }
 
   private pauseRoostCloudHistory(): Promise<void> {
-    const extraEntries = [...this.auxiliaryRoostSyncs];
-    this.auxiliaryRoostSyncs.clear();
-    for (const entry of extraEntries) {
-      try {
-        entry.onDetach?.();
-      } catch {
-        /* Detach notification must not prevent draining auxiliary syncs. */
-      }
-    }
-    const extraSyncs = extraEntries.map((entry) => entry.sync);
+    const extraDrains = this.detachAndDrainAuxiliaryRoostSyncs();
     const extraDrain =
-      extraSyncs.length > 0
-        ? this.trackRoostDrain(this.drainRoostCloudHistory(undefined, undefined, extraSyncs))
-        : undefined;
+      extraDrains.length > 0 ? this.joinTrackedRoostDrains(extraDrains) : undefined;
 
     const state = this.roostCloudHistory;
     const waitList: Array<{
       readonly promise: Promise<Error[]>;
-      readonly settled: boolean;
-      readonly errors: Error[];
+      settled: boolean;
+      errors: Error[];
     }> = [];
     if (state) {
       const sync = state.sync;
@@ -1212,13 +1294,19 @@ export class LoroDocumentManager {
         void draining.promise
           .then((errors) => {
             if (state.draining === draining) state.draining = undefined;
-            if (errors.length > 0 && this.encryptedWorkspace) {
+            if (errors.some(isRoostHandleReleaseUnconfirmed) && this.encryptedWorkspace) {
               this.logger.warn(
-                `[${this.workspaceId}] Skipping encrypted Roost cloud history resume after incomplete drain`
+                `[${this.workspaceId}] Skipping encrypted Roost cloud history resume after unconfirmed handle release`
               );
               return;
             }
-            if (this.roostCloudHistory === state) this.startRoostCloudHistory();
+            if (
+              this.roostCloudHistory === state &&
+              !this.cleaningUp &&
+              this.remoteStreamsAttached
+            ) {
+              this.startRoostCloudHistory();
+            }
           })
           .catch((error) => {
             this.logger.warn('Roost cloud history could not resume', formatErrorMessage(error));
@@ -1231,18 +1319,11 @@ export class LoroDocumentManager {
       waitList.push(this.roostCloudHistoryDraining);
     }
     if (waitList.length === 0) return Promise.resolve();
-    const combined =
-      waitList.length === 1
-        ? waitList[0]!
-        : this.trackRoostDrain(
-            Promise.all(waitList.map((item) => item.promise)).then((lists) => lists.flat())
-          );
+    const combined = this.joinTrackedRoostDrains(waitList);
     if (extraDrain) {
       const previous = this.roostCloudHistoryDraining;
       const trackedExtra = previous
-        ? this.trackRoostDrain(
-            Promise.all([previous.promise, extraDrain.promise]).then(([a, b]) => [...a, ...b])
-          )
+        ? this.joinTrackedRoostDrains([previous, extraDrain])
         : extraDrain;
       this.roostCloudHistoryDraining = trackedExtra;
       void trackedExtra.promise.finally(() => {
@@ -1270,16 +1351,7 @@ export class LoroDocumentManager {
     this.roostCloudHistory = undefined;
     this.detachRoostRemoteReadSubscriptions();
     this.roostRemoteReadSubscriptions.clear();
-    const extraEntries = [...this.auxiliaryRoostSyncs];
-    this.auxiliaryRoostSyncs.clear();
-    for (const entry of extraEntries) {
-      try {
-        entry.onDetach?.();
-      } catch {
-        /* Detach notification must not abort close. */
-      }
-    }
-    const extraSyncs = extraEntries.map((entry) => entry.sync);
+    const extraDrains = this.detachAndDrainAuxiliaryRoostSyncs();
     let draining:
       | {
           readonly promise: Promise<Error[]>;
@@ -1290,19 +1362,25 @@ export class LoroDocumentManager {
     try {
       state?.unsubscribe();
       state?.unsubscribeOnline?.();
+      state?.unsubscribeEpochReady?.();
     } finally {
-      const tasks: Promise<Error[]>[] = [];
-      if (this.roostCloudHistoryDraining) tasks.push(this.roostCloudHistoryDraining.promise);
+      const trackedDrains: Array<{
+        readonly promise: Promise<Error[]>;
+        settled: boolean;
+        errors: Error[];
+      }> = [];
+      if (this.roostCloudHistoryDraining) trackedDrains.push(this.roostCloudHistoryDraining);
       if (state?.draining && state.draining !== this.roostCloudHistoryDraining) {
-        tasks.push(state.draining.promise);
+        trackedDrains.push(state.draining);
       }
-      if (state?.sync || state?.remoteReadSync || extraSyncs.length > 0) {
-        tasks.push(this.drainRoostCloudHistory(state?.sync, state?.remoteReadSync, extraSyncs));
-      }
-      if (tasks.length > 0) {
-        draining = this.trackRoostDrain(
-          tasks.length === 1 ? tasks[0]! : Promise.all(tasks).then((lists) => lists.flat())
+      trackedDrains.push(...extraDrains);
+      if (state?.sync || state?.remoteReadSync) {
+        trackedDrains.push(
+          this.trackRoostDrain(this.drainRoostCloudHistory(state?.sync, state?.remoteReadSync))
         );
+      }
+      if (trackedDrains.length > 0) {
+        draining = this.joinTrackedRoostDrains(trackedDrains);
         this.roostCloudHistoryDraining = draining;
         const tracked = draining;
         void tracked.promise.finally(() => {
@@ -1434,7 +1512,12 @@ export class LoroDocumentManager {
         | 'requestFeature'
         | 'resolveVerifiedExecutionOriginal'
       > &
-        Partial<Pick<CliE2eeWorkspaceLegacy, 'resolveRoostProvider' | 'verifyPermissionResponse'>>;
+        Partial<
+          Pick<
+            CliE2eeWorkspaceLegacy,
+            'resolveRoostProvider' | 'verifyPermissionResponse' | 'subscribeEpochReady' | 'stopRpc'
+          >
+        >;
       streamsTokens?: CloudStreamsTokenPort | null;
       cloudBilling?: CloudBillingPort | null;
       sessionHistoryFactory?: SessionBackendFactory;
@@ -2798,7 +2881,15 @@ export class LoroDocumentManager {
       try {
         return await (await createSessionBackend(sessionDoc)).readHistory();
       } finally {
-        await sessionDoc.destroy({ preserveStatus: true });
+        const isRoostSession = sessionDoc.historyBackend === 'roost';
+        try {
+          await sessionDoc.destroy({ preserveStatus: true });
+        } catch (error) {
+          if (this.encryptedWorkspace && isRoostSession) {
+            this.recordEncryptedRoostHandleError(error);
+          }
+          throw error;
+        }
       }
     });
   }
@@ -2880,7 +2971,11 @@ export class LoroDocumentManager {
       if (room) this.retainTransientDocRoom(sessionId, docId, room);
       // The read already completed; a failed wrapper cleanup only leaves the
       // doc loaded for its next holder and must not replace that result.
+      const isRoostSession = sessionDoc.historyBackend === 'roost';
       await sessionDoc.destroy({ preserveStatus: true }).catch((error: unknown) => {
+        if (this.encryptedWorkspace && isRoostSession) {
+          this.recordEncryptedRoostHandleError(error);
+        }
         this.logger.debug(
           `[${sessionId}] Transient session doc cleanup failed: ${formatErrorMessage(error)}`
         );
@@ -3395,11 +3490,16 @@ export class LoroDocumentManager {
     await this.sqliteRepoMaintenance?.close();
     await this.machineFlockSync.cleanUp();
     await this.connectionRecovery.cleanUp();
-    const attempt = async (scope: string, close: () => Promise<unknown>) => {
+    const attempt = async (
+      scope: string,
+      close: () => Promise<unknown>,
+      onError?: (cause: unknown) => void
+    ) => {
       try {
         await close();
       } catch (cause) {
         recordFailure(scope, cause, true);
+        onError?.(cause);
       }
     };
     // An init rejection has no registered doc. A destroy rejection must be reported.
@@ -3411,9 +3511,18 @@ export class LoroDocumentManager {
     }
     this.localFlockRoomBridges.clear();
 
+    let encryptedRoostHandleUnconfirmed = false;
     for (const sessionId of this.sessions.keys()) {
-      await attempt(`Session ${sessionId}`, () =>
-        this.cleanSessionDoc(sessionId, { preserveStatus: options.preserveSessionStatus })
+      const isRoostSession = this.sessions.get(sessionId)?.historyBackend === 'roost';
+      await attempt(
+        `Session ${sessionId}`,
+        () => this.cleanSessionDoc(sessionId, { preserveStatus: options.preserveSessionStatus }),
+        (cause) => {
+          if (this.encryptedWorkspace && isRoostSession && isRoostHandleReleaseUnconfirmed(cause)) {
+            this.recordEncryptedRoostHandleError(cause);
+            encryptedRoostHandleUnconfirmed = true;
+          }
+        }
       );
     }
     await attempt('Machine document', async () => this.machine?.destroy());
@@ -3426,26 +3535,28 @@ export class LoroDocumentManager {
     this.remoteStreamsStatusUnsubscribe = null;
     await this.destroyRepo({ fast: options.fast });
     const finalEncryptedDrain = encryptedRoostDrain ?? this.roostCloudHistoryDraining;
-    let recordedEncryptedDrainFailure = false;
+    let encryptedRoostDrainUnsettled = false;
     if (this.encryptedWorkspace && finalEncryptedDrain) {
       const drainResult = await this.awaitBoundedRoostDrain(finalEncryptedDrain);
-      if (!drainResult.settled || drainResult.errors.length > 0) {
+      const handleError = drainResult.errors.find(isRoostHandleReleaseUnconfirmed);
+      if (!drainResult.settled || handleError) {
         this.roostCloudHistoryDrainBudgetMs = 0;
-        recordedEncryptedDrainFailure = true;
+        encryptedRoostHandleUnconfirmed = true;
+        encryptedRoostDrainUnsettled = !drainResult.settled;
+        if (handleError) this.recordEncryptedRoostHandleError(handleError);
         recordFailure(
           'Roost cloud history drain',
-          drainResult.errors[0] ??
+          handleError ??
             new Error('Encrypted Roost cloud history sync did not finish draining before close'),
           true
         );
       }
     }
-    if (this.encryptedWorkspace && this.encryptedRoostDrainErrors.length > 0) {
-      const latched = this.encryptedRoostDrainErrors;
-      this.encryptedRoostDrainErrors = [];
-      if (!recordedEncryptedDrainFailure) {
-        recordFailure('Roost cloud history drain', latched[0], true);
+    if (this.encryptedWorkspace && this.unresolvedEncryptedRoostHandleError) {
+      if (!encryptedRoostHandleUnconfirmed) {
+        recordFailure('Roost cloud history drain', this.unresolvedEncryptedRoostHandleError, true);
       }
+      encryptedRoostHandleUnconfirmed = true;
     }
     let cleanupFailure: AggregateError | undefined;
     if (failures.length) {
@@ -3460,7 +3571,35 @@ export class LoroDocumentManager {
         `[${this.workspaceId}] ${failures.map((error) => formatErrorMessage(error)).join('; ')}`
       );
     }
-    await this.encryptedWorkspace?.close();
+    if (this.encryptedWorkspace && encryptedRoostHandleUnconfirmed) {
+      await this.encryptedWorkspace.stopRpc?.().catch(() => undefined);
+      if (
+        encryptedRoostDrainUnsettled &&
+        finalEncryptedDrain &&
+        !this.unresolvedEncryptedRoostHandleError &&
+        !this.deferredEncryptedWorkspaceCloseAttached
+      ) {
+        this.deferredEncryptedWorkspaceCloseAttached = true;
+        const encryptedWorkspace = this.encryptedWorkspace;
+        void finalEncryptedDrain.promise
+          .then((errors) => {
+            if (
+              errors.some(isRoostHandleReleaseUnconfirmed) ||
+              this.unresolvedEncryptedRoostHandleError
+            ) {
+              return;
+            }
+            return encryptedWorkspace.close().catch((error) => {
+              this.logger.warn(
+                `[${this.workspaceId}] Deferred encrypted workspace close failed: ${formatErrorMessage(error)}`
+              );
+            });
+          })
+          .catch(() => {});
+      }
+    } else {
+      await this.encryptedWorkspace?.close();
+    }
     if (cleanupFailure) throw cleanupFailure;
   }
 

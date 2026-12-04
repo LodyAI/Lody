@@ -15,9 +15,11 @@ import { LEADER_RPC_TIMEOUT_MS, type SyncChannelMessage } from './channel-rpc';
 import { deserializeChannelError, isFatalUploadAckError } from './errors';
 import { nudgeLeaderWrites, type LeaderRuntime, type ReplicaCore } from './leader-runtime';
 import {
+  filterLatestVisibleEntries,
   findMatchingPrimarySegment,
   projectVisibleEntries,
   projectVisibleEntryWithoutPermissions,
+  selectAuthoritativeVisibleEntry,
 } from './projection';
 import {
   LOCAL_UPLOAD_PENDING_TABLE,
@@ -91,11 +93,12 @@ export function createDirectWriteOperations(
       if (core.leaderReadyPromise) await raceAbort(core.leaderReadyPromise);
       assertUploadAllowed();
       if (controller.signal.aborted || !core.leaderRuntime) return false;
-      return (
+      const acked =
         (await raceAbort(
           awaitUploadedOnLeader(core.leaderRuntime, controller.signal, uploadOptions)
-        )) ?? false
-      );
+        )) ?? false;
+      assertUploadAllowed();
+      return acked;
     };
 
     try {
@@ -361,7 +364,8 @@ export function createDirectWriteOperations(
         latest: true,
         limit: PAGE_SIZE,
       });
-      const entries = await projectVisibleEntries(localForScan, page.entries);
+      const latestVisible = await filterLatestVisibleEntries(localForScan, page.entries);
+      const entries = await projectVisibleEntries(localForScan, latestVisible);
       for (let i = entries.length - 1; i >= 0; i -= 1) {
         const candidate = entries[i]!;
         if (candidate.role !== 'assistant') continue;
@@ -383,9 +387,9 @@ export function createDirectWriteOperations(
     let authoritativeEntry = targetEntry;
     if (local.encrypted) {
       const visible = await local.history.readVisibleByBusinessId(targetTurnId);
-      const latest = visible.at(-1);
-      if (!latest) return false;
-      authoritativeEntry = projectVisibleEntryWithoutPermissions(latest);
+      const selected = selectAuthoritativeVisibleEntry(local, visible);
+      if (!selected) return false;
+      authoritativeEntry = projectVisibleEntryWithoutPermissions(selected, { encrypted: true });
     }
     const toolCall = authoritativeEntry.items?.find(
       (item) => item.type === 'tool_call' && item.permissionRequest?.requestId === requestId
@@ -427,7 +431,7 @@ export function createDirectWriteOperations(
     }
     const local = await core.ensureLocal();
     const visible = await local.history.readVisibleByBusinessId(turnId);
-    const latest = visible.at(-1);
+    const latest = selectAuthoritativeVisibleEntry(local, visible);
     if (!latest) throw new Error(`Roost turn ${turnId} not found`);
     const suffix =
       typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'

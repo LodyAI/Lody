@@ -880,4 +880,114 @@ describe('shared portable content lifetime', () => {
       await access.close();
     }
   });
+
+  it('marks content closed or lost and aborts stopped before notifying role listeners on close and removal', async () => {
+    const removalAccess = createDesktopE2eeContent({
+      runtime: {
+        contentStreamsToken: async () => {
+          throw new PersonalHostError({ code: 'revoked' });
+        },
+      } as unknown as E2eeWorkspaceRuntime,
+      workspaceId: 'ws-removal-order',
+      genesisHash: '33'.repeat(32),
+      epoch: 0,
+      authToken: () => 'account-token',
+    });
+    const removalSnapshots: Array<{
+      memberRole: unknown;
+      codeCollabRole: string;
+      canUpload: boolean;
+      attachmentRejected: Promise<string>;
+    }> = [];
+    const unsubRemoval = removalAccess.e2ee.codeCollabRole.subscribe(() => {
+      if (removalAccess.e2ee.codeCollabRole.get() !== 'read') return;
+      removalSnapshots.push({
+        memberRole: removalAccess.e2ee.memberRole.get(),
+        codeCollabRole: removalAccess.e2ee.codeCollabRole.get(),
+        canUpload:
+          removalAccess.content.mode === 'protected'
+            ? removalAccess.content.snapshotUpload.canUpload()
+            : true,
+        attachmentRejected: removalAccess.e2ee.attachmentToken().then(
+          () => 'resolved',
+          (error: unknown) => (error instanceof Error ? error.message : String(error))
+        ),
+      });
+    });
+    try {
+      removalAccess.updateStatus({
+        epoch: 0,
+        rotationRequired: false,
+        hasCurrentKey: true,
+        memberRole: 'member',
+      });
+      await expect(removalAccess.e2ee.attachmentToken()).rejects.toThrow();
+      expect(removalSnapshots).toHaveLength(1);
+      expect(removalSnapshots[0]!.memberRole).toBeNull();
+      expect(removalSnapshots[0]!.codeCollabRole).toBe('read');
+      expect(removalSnapshots[0]!.canUpload).toBe(false);
+      expect(await removalSnapshots[0]!.attachmentRejected).toBe('e2ee_closed');
+      await removalAccess.close();
+      expect(removalSnapshots).toHaveLength(1);
+    } finally {
+      unsubRemoval();
+      await removalAccess.close();
+    }
+
+    const closeAccess = createDesktopE2eeContent({
+      runtime: {
+        contentStreamsToken: async () => ({
+          token: 'tok',
+          bucketId: 'lody-ec',
+          gatewayBaseUrl: 'https://streams.example.test',
+          expiresIn: 600,
+          expiresAt: 1_900_000_000_000,
+          attachmentToken: 'att-tok',
+        }),
+      } as unknown as E2eeWorkspaceRuntime,
+      workspaceId: 'ws-close-order',
+      genesisHash: '44'.repeat(32),
+      epoch: 0,
+      authToken: () => 'account-token',
+    });
+    const closeSnapshots: Array<{
+      memberRole: unknown;
+      codeCollabRole: string;
+      canUpload: boolean;
+      attachmentRejected: Promise<string>;
+    }> = [];
+    const unsubClose = closeAccess.e2ee.codeCollabRole.subscribe(() => {
+      if (closeAccess.e2ee.codeCollabRole.get() !== 'read') return;
+      closeSnapshots.push({
+        memberRole: closeAccess.e2ee.memberRole.get(),
+        codeCollabRole: closeAccess.e2ee.codeCollabRole.get(),
+        canUpload:
+          closeAccess.content.mode === 'protected'
+            ? closeAccess.content.snapshotUpload.canUpload()
+            : true,
+        attachmentRejected: closeAccess.e2ee.attachmentToken().then(
+          () => 'resolved',
+          (error: unknown) => (error instanceof Error ? error.message : String(error))
+        ),
+      });
+    });
+    try {
+      closeAccess.updateStatus({
+        epoch: 0,
+        rotationRequired: false,
+        hasCurrentKey: true,
+        memberRole: 'admin',
+      });
+      await closeAccess.close();
+      expect(closeSnapshots).toHaveLength(1);
+      expect(closeSnapshots[0]!.memberRole).toBeNull();
+      expect(closeSnapshots[0]!.codeCollabRole).toBe('read');
+      expect(closeSnapshots[0]!.canUpload).toBe(false);
+      expect(await closeSnapshots[0]!.attachmentRejected).toBe('e2ee_closed');
+      await closeAccess.close();
+      expect(closeSnapshots).toHaveLength(1);
+    } finally {
+      unsubClose();
+    }
+  });
 });

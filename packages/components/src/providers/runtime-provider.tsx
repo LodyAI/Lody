@@ -964,16 +964,16 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         if (!contentDisposal) {
           const contentAttempt = initialization.then(async () => {
             const results = await Promise.allSettled([
-              contentClosed ? undefined : encryptedAccess?.close(),
               workspaceClosed ? undefined : workspaceRuntime?.dispose(),
+              contentClosed ? undefined : encryptedAccess?.close(),
             ]);
             const failures: unknown[] = [];
             for (const [index, result] of results.entries()) {
               if (result.status === 'fulfilled') {
-                if (index === 0) contentClosed = true;
-                else workspaceClosed = true;
+                if (index === 0) workspaceClosed = true;
+                else contentClosed = true;
               } else {
-                const stage = index === 0 ? 'content' : 'runtime';
+                const stage = index === 0 ? 'runtime' : 'content';
                 if (!reportedCloseFailures.has(stage)) {
                   reportedCloseFailures.add(stage);
                   reportWorkspaceCloseFailure(stage, result.reason);

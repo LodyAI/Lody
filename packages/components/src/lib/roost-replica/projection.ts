@@ -20,17 +20,128 @@ import {
   type SessionHistoryDirectoryPage,
 } from '@lody/shared/session-data';
 import { jsonValueEqual } from '../json-value-equal';
-import {
-  HEX_32,
-  hex,
-  readCurrentBackwardState,
-  unhex,
-  type OpenedLocalReplica,
-} from './storage';
+import { HEX_32, hex, readCurrentBackwardState, unhex, type OpenedLocalReplica } from './storage';
 
-export function projectVisibleEntryWithoutPermissions(item: VisibleMessageEntry): SessionEntry {
+function isAssistantPrimaryContent(content: unknown): boolean {
+  return (
+    content !== null &&
+    typeof content === 'object' &&
+    !Array.isArray(content) &&
+    (content as Record<string, unknown>).role === 'assistant'
+  );
+}
+
+function requiresSameOwnerStates(
+  item: VisibleMessageEntry,
+  primaryContent: unknown,
+  encrypted: boolean
+): boolean {
+  if (!item.primary.sealed) return true;
+  if (!encrypted) return false;
+  if (isAssistantPrimaryContent(primaryContent)) return true;
+  const role =
+    primaryContent !== null && typeof primaryContent === 'object' && !Array.isArray(primaryContent)
+      ? (primaryContent as Record<string, unknown>).role
+      : undefined;
+  return role !== 'user' && role !== 'system';
+}
+
+function filterTrustedStateContents(
+  item: VisibleMessageEntry,
+  primaryContent: unknown,
+  encrypted: boolean
+): unknown[] {
+  if (!requiresSameOwnerStates(item, primaryContent, encrypted)) {
+    return item.states.map((state) => toApplicationJson(state.content));
+  }
+  const primaryOwnerHex = hex(item.primary.owner);
+  return item.states
+    .filter((state) => hex(state.owner) === primaryOwnerHex)
+    .map((state) => toApplicationJson(state.content));
+}
+
+export function selectAuthoritativeVisibleEntry(
+  local: OpenedLocalReplica,
+  entries: readonly VisibleMessageEntry[]
+): VisibleMessageEntry | undefined {
+  if (entries.length === 0) return undefined;
+  if (entries.length === 1) return entries[0];
+  if (
+    local.encrypted &&
+    isAssistantPrimaryContent(toApplicationJson(entries[0]!.primary.content))
+  ) {
+    return entries[0];
+  }
+  return entries.at(-1);
+}
+
+export async function selectAuthoritativePrimaryTurnIds(
+  local: OpenedLocalReplica,
+  batch: ReadonlyMap<string, readonly Uint8Array[]>,
+  knownItems?: readonly VisibleMessageEntry[]
+): Promise<Map<string, Uint8Array>> {
+  const selected = new Map<string, Uint8Array>();
+  const encryptedDuplicates: Array<{
+    readonly businessId: string;
+    readonly first: Uint8Array;
+    readonly last: Uint8Array;
+  }> = [];
+  const knownByTurnHex = new Map<string, VisibleMessageEntry>();
+  if (knownItems) {
+    for (const item of knownItems) {
+      knownByTurnHex.set(hex(item.primary.turnId), item);
+    }
+  }
+  const missingFirstTurnIds: Uint8Array[] = [];
+  const missingSeen = new Set<string>();
+
+  for (const [businessId, turnIds] of batch) {
+    if (turnIds.length === 0) continue;
+    if (!local.encrypted || turnIds.length === 1) {
+      selected.set(businessId, turnIds.at(-1)!);
+      continue;
+    }
+    const first = turnIds[0]!;
+    const last = turnIds.at(-1)!;
+    encryptedDuplicates.push({ businessId, first, last });
+    const firstHex = hex(first);
+    if (!knownByTurnHex.has(firstHex) && !missingSeen.has(firstHex)) {
+      missingSeen.add(firstHex);
+      missingFirstTurnIds.push(first);
+    }
+  }
+
+  if (encryptedDuplicates.length > 0) {
+    const loadedByTurnHex = new Map<string, unknown>();
+    if (missingFirstTurnIds.length > 0) {
+      const loaded = await local.history.readVisibleMessagesByTurnIds(missingFirstTurnIds);
+      for (const msg of loaded) {
+        loadedByTurnHex.set(hex(msg.turnId), toApplicationJson(msg.content));
+      }
+    }
+    for (const { businessId, first, last } of encryptedDuplicates) {
+      const firstHex = hex(first);
+      const known = knownByTurnHex.get(firstHex);
+      const firstContent = known
+        ? toApplicationJson(known.primary.content)
+        : loadedByTurnHex.get(firstHex);
+      selected.set(businessId, isAssistantPrimaryContent(firstContent) ? first : last);
+    }
+  }
+
+  return selected;
+}
+
+export function projectVisibleEntryWithoutPermissions(
+  item: VisibleMessageEntry,
+  options?: { readonly encrypted?: boolean }
+): SessionEntry {
   const primaryContent = toApplicationJson(item.primary.content);
-  const stateContents = item.states.map((state) => toApplicationJson(state.content));
+  const stateContents = filterTrustedStateContents(
+    item,
+    primaryContent,
+    options?.encrypted === true
+  );
   const projected = projectRoostEntry(
     primaryContent,
     hex(item.primary.turnId),
@@ -70,7 +181,7 @@ export async function projectVisibleEntries(
   const entries: SessionEntry[] = [];
   for (const item of visible) {
     const primaryContent = toApplicationJson(item.primary.content);
-    const stateContents = item.states.map((state) => toApplicationJson(state.content));
+    const stateContents = filterTrustedStateContents(item, primaryContent, local.encrypted);
     let projected = projectRoostEntry(
       primaryContent,
       hex(item.primary.turnId),
@@ -173,16 +284,14 @@ export async function classifyAppliedRemoteUpdates(
   }
 }
 
-export async function decodeCursor(
-  local: OpenedLocalReplica,
-  cursor: string
-): Promise<Uint8Array> {
+export async function decodeCursor(local: OpenedLocalReplica, cursor: string): Promise<Uint8Array> {
   if (HEX_32.test(cursor)) return unhex(cursor);
   if (cursor.startsWith('id:')) {
     const businessId = cursor.slice(3);
     if (businessId) {
       const found = await local.history.readVisiblePrimaryTurnIdsByBusinessIds([businessId]);
-      const turnId = found.get(businessId)?.at(-1);
+      const selected = await selectAuthoritativePrimaryTurnIds(local, found);
+      const turnId = selected.get(businessId);
       if (turnId) return turnId;
     }
   }
@@ -200,9 +309,12 @@ export async function filterLatestVisibleEntries(
     const batch = await local.history.readVisiblePrimaryTurnIdsByBusinessIds(
       businessIds.slice(offset, offset + 256)
     );
-    for (const [businessId, turnIds] of batch) {
-      const latest = turnIds.at(-1);
-      if (latest) latestByBusinessId.set(businessId, latest);
+    for (const [businessId, selected] of await selectAuthoritativePrimaryTurnIds(
+      local,
+      batch,
+      items
+    )) {
+      latestByBusinessId.set(businessId, selected);
     }
   }
   return items.filter((item) => {
@@ -267,7 +379,7 @@ export async function findMatchingPrimarySegment(
   }
   if (fallbackMatch) {
     const visible = await local.history.readVisibleByBusinessId(businessId);
-    const latestVisible = visible.at(-1);
+    const latestVisible = selectAuthoritativeVisibleEntry(local, visible);
     const sameInput =
       latestVisible !== undefined &&
       jsonValueEqual(

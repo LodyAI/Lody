@@ -120,6 +120,8 @@ import {
   HistoryEntryWriteSchema,
   parseHistoryWrite,
   PermissionOutcomeSchema,
+  extractPermissionResponsePromptFromRequest,
+  planAgentHistoryMutation,
   stripPermissionOutcomeE2eeIntent,
   MachineId,
   WorkspaceId,
@@ -269,6 +271,7 @@ import {
   type StoredLodyOperation,
   hasPendingUserTurnActivation,
   getDeviceTimeZone,
+  ToolCallContentSchema,
 } from '@lody/shared';
 import { getHostMachineProtocolCapabilities } from '../agent/managed-agent-runtime';
 import { ISession, SessionManager } from '../session/session-manager';
@@ -982,6 +985,10 @@ export class MessageHandler {
   // Track permission wait time: requestId -> timestamp when permission was requested
   private readonly permissionRequestStartTimes = new Map<string, number>();
   private readonly pendingPermissionRequests = new Map<SessionId, Set<string>>();
+  private readonly authenticToolCallsBySession = new Map<
+    SessionId,
+    { turnId: string; entries: SessionHistoryInput[]; kindsByToolCallId: Map<string, string> }
+  >();
   private static readonly MACHINE_ACCESS_REGISTRATION_CACHE_TTL_MS = 20 * 60_000;
   private machineAccessRegistrationInFlight: Promise<void> | null = null;
   private machineAccessRegistrationExpiresAtMs = 0;
@@ -5430,6 +5437,7 @@ export class MessageHandler {
     // Some best-effort deletion tails may consult transient session state for
     // diagnostics. Re-assert the deletion barrier before returning so those
     // reads cannot leave an empty state record behind.
+    this.authenticToolCallsBySession?.delete(sessionId);
     this.store.deleteSession(sessionId);
     void this.worktreeGc.schedule();
   }
@@ -5917,6 +5925,7 @@ export class MessageHandler {
       state.acpUpdateBuffer = [];
     }
     await this.quiesceCodeCollabTurnPersistenceForDeletion(sessionId);
+    this.authenticToolCallsBySession?.delete(sessionId);
     this.store.deleteSession(sessionId);
   }
 
@@ -6177,6 +6186,112 @@ export class MessageHandler {
     return out;
   }
 
+  private recordAuthenticEncryptedToolCalls(
+    sessionId: SessionId,
+    assistantEntryId: string,
+    notifications: readonly AcpSessionNotification[],
+    model?: ModelInfo
+  ): void {
+    if (!this.workspaceDocument.isEncryptedWorkspace?.()) return;
+    const prefixKinds: ReadonlyArray<readonly [string, string]> = [
+      ['Shell', 'execute'],
+      ['ReadFile', 'read'],
+      ['StrReplaceFile', 'edit'],
+      ['WriteFile', 'write'],
+      ['SearchText', 'search'],
+      ['ListDir', 'search'],
+    ];
+    const current = this.authenticToolCallsBySession?.get(sessionId);
+    const sameTurn = current && current.turnId === assistantEntryId;
+    const kindsByToolCallId = sameTurn ? current.kindsByToolCallId : new Map<string, string>();
+    const toolUpdates: AcpSessionNotification[] = [];
+    for (const notification of notifications) {
+      if (
+        notification.update.sessionUpdate !== 'tool_call' &&
+        notification.update.sessionUpdate !== 'tool_call_update'
+      ) {
+        continue;
+      }
+      const update = notification.update as {
+        sessionUpdate: 'tool_call' | 'tool_call_update';
+        toolCallId?: unknown;
+        kind?: string;
+        title?: string;
+        status?: string;
+        content?: unknown;
+      };
+      if (typeof update.toolCallId !== 'string' || update.toolCallId.length === 0) continue;
+      if (
+        update.content != null &&
+        !ToolCallContentSchema.array().safeParse(update.content).success
+      ) {
+        continue;
+      }
+      const isTerminal = update.status === 'completed' || update.status === 'failed';
+      if (!isTerminal) {
+        if (typeof update.kind === 'string' && update.kind.length > 0) {
+          kindsByToolCallId.set(update.toolCallId, update.kind);
+        } else if (typeof update.title === 'string') {
+          const matched = prefixKinds.find(
+            ([prefix]) =>
+              update.title === prefix ||
+              update.title!.startsWith(`${prefix}:`) ||
+              update.title!.startsWith(`${prefix} `)
+          );
+          if (matched) kindsByToolCallId.set(update.toolCallId, matched[1]);
+        }
+      }
+      const rememberedKind = !isTerminal ? kindsByToolCallId.get(update.toolCallId) : undefined;
+      toolUpdates.push(
+        rememberedKind && !update.kind
+          ? ({
+              ...notification,
+              update: { ...notification.update, kind: rememberedKind },
+            } as AcpSessionNotification)
+          : notification
+      );
+    }
+    if (toolUpdates.length === 0) return;
+    const seed: SessionHistoryInput[] = sameTurn
+      ? current.entries
+      : [
+          {
+            id: assistantEntryId,
+            role: 'assistant',
+            timestamp: new Date(getServerNow()).toISOString(),
+            items: [],
+            fileDiff: [],
+          },
+        ];
+    const next = planAgentHistoryMutation(
+      seed,
+      toolUpdates.map((value) => ({ kind: 'notification' as const, value })),
+      model,
+      { targetAssistantEntryId: assistantEntryId }
+    ).history;
+    this.authenticToolCallsBySession?.set(sessionId, {
+      turnId: assistantEntryId,
+      entries: next,
+      kindsByToolCallId,
+    });
+  }
+
+  private findAuthenticEncryptedToolCall(
+    sessionId: SessionId,
+    turnId: string | undefined,
+    toolCallId: string
+  ): unknown {
+    const tracked = this.authenticToolCallsBySession?.get(sessionId);
+    if (!tracked || (turnId && tracked.turnId !== turnId)) return undefined;
+    for (const entry of tracked.entries) {
+      if (entry.role !== 'assistant' || !Array.isArray(entry.items)) continue;
+      for (const item of entry.items) {
+        if (item.type === 'tool_call' && item.toolCallId === toolCallId) return item;
+      }
+    }
+    return undefined;
+  }
+
   private async appendACPUpdatesToAssistantEntry(args: {
     sessionId: SessionId;
     sessionDoc: SessionDocument;
@@ -6242,6 +6357,12 @@ export class MessageHandler {
       if (args.progress) {
         args.progress.persistedNotifications += notifications.length;
       }
+      this.recordAuthenticEncryptedToolCalls(
+        args.sessionId,
+        args.assistantEntryId,
+        notifications,
+        args.modelInfo
+      );
       await this.markACPNotificationsUnread(args.sessionId, args.sessionDoc, notifications);
       if (args.targetSource === 'finalized_turn') {
         await this.persistLateCodeCollabTurnDiffs(args.sessionId, args.turnId);
@@ -11829,6 +11950,41 @@ export class MessageHandler {
       return { outcome: automaticOutcome };
     }
 
+    const expectedPermissionPrompt = this.workspaceDocument.isEncryptedWorkspace?.()
+      ? extractPermissionResponsePromptFromRequest(
+          requestId,
+          request,
+          this.findAuthenticEncryptedToolCall(
+            sessionId,
+            permissionTurnId,
+            request.toolCall.toolCallId
+          ) ??
+            (backend.kind === 'roost' && permissionTurnId
+              ? await (async () => {
+                  try {
+                    const read = await backend.readTurn(permissionTurnId);
+                    if (
+                      read.state !== 'ready' ||
+                      read.turn.role !== 'assistant' ||
+                      !Array.isArray(read.turn.items)
+                    ) {
+                      return undefined;
+                    }
+                    return read.turn.items.find(
+                      (item) =>
+                        item.type === 'tool_call' &&
+                        item.toolCallId === request.toolCall.toolCallId &&
+                        (item.permissionRequest as { requestId?: unknown } | undefined)
+                          ?.requestId === requestId
+                    );
+                  } catch {
+                    return undefined;
+                  }
+                })()
+              : undefined)
+        )
+      : undefined;
+
     const pendingRequests = this.pendingPermissionRequests.get(sessionId) ?? new Set<string>();
     pendingRequests.add(requestId);
     this.pendingPermissionRequests.set(sessionId, pendingRequests);
@@ -12136,11 +12292,18 @@ export class MessageHandler {
           );
           return undefined;
         }
+        if (!expectedPermissionPrompt) {
+          this.logger.debug(
+            `[${sessionId}] Refusing encrypted permission outcome ${requestId}: prompt binding unavailable`
+          );
+          return undefined;
+        }
         for (const candidate of candidates) {
           const verified = await this.workspaceDocument.verifyEncryptedPermissionResponse({
             sessionId,
             requestId,
             outcome: candidate,
+            prompt: expectedPermissionPrompt,
             localProjectIds,
           });
           if (verified.allowed) {
@@ -13094,6 +13257,7 @@ export class MessageHandler {
   cancelPendingPermissionRequests(): void {
     this.permissionRequestStartTimes.clear();
     this.pendingPermissionRequests.clear();
+    this.authenticToolCallsBySession?.clear();
   }
 
   /**
@@ -13749,6 +13913,7 @@ export class MessageHandler {
 
     // 4. Drop transient tracking last — only after all cleanup succeeded,
     //    so getTrackedSessionIds() can still see it for retry if steps above throw.
+    this.authenticToolCallsBySession?.delete(sessionId);
     this.store.deleteSession(sessionId);
 
     this.logger.debug(`[GC] Session ${sessionId} cleaned`);

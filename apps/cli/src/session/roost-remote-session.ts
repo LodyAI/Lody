@@ -44,7 +44,7 @@ import {
 } from '@loro-dev/roost/lody-history';
 import type { LoroDocumentManager, SessionDocument } from '@/lib/loro/doc';
 import { acquireRoostStreamsSyncOwner, createRoostNodeSessionServices } from './roost-node-session';
-import { RoostStreamsSyncLegacy } from './roost-streams-sync';
+import { RoostStreamsSyncLegacy, isRoostHandleReleaseUnconfirmed } from './roost-streams-sync';
 import {
   createRoostSessionBackendFactory,
   type RoostSessionBackendServices,
@@ -63,6 +63,62 @@ const HEX_32 = /^[0-9a-f]{32}$/;
 const hex = (bytes: Uint8Array): string => Buffer.from(bytes).toString('hex');
 const unhex = (value: string): Uint8Array => Uint8Array.from(Buffer.from(value, 'hex'));
 const clone = <T>(value: T): T => structuredClone(value);
+const bytesEqual = (a: Uint8Array, b: Uint8Array): boolean =>
+  a.byteLength === b.byteLength && a.every((byte, idx) => byte === b[idx]);
+const isAssistantPrimary = (content: unknown): boolean =>
+  typeof content === 'object' &&
+  content !== null &&
+  !Array.isArray(content) &&
+  (content as Record<string, unknown>).role === 'assistant';
+
+async function selectCanonicalPrimaryTurnIds(
+  history: NodeLodyHistory,
+  turnIdsByBusinessId: ReadonlyMap<string, readonly Uint8Array[]>,
+  encrypted: boolean,
+  knownPrimariesByTurnHex?: ReadonlyMap<string, VisibleMessageEntry['primary']>
+): Promise<Map<string, Uint8Array>> {
+  const selected = new Map<string, Uint8Array>();
+  const duplicates: Array<{ businessId: string; turnIds: readonly Uint8Array[] }> = [];
+  for (const [businessId, turnIds] of turnIdsByBusinessId) {
+    if (turnIds.length === 0) continue;
+    if (!encrypted || turnIds.length === 1) {
+      selected.set(businessId, turnIds.at(-1)!);
+      continue;
+    }
+    duplicates.push({ businessId, turnIds });
+  }
+  if (duplicates.length === 0) return selected;
+
+  const toFetch: Uint8Array[] = [];
+  const fetchedKeys = new Set<string>();
+  for (const { turnIds } of duplicates) {
+    const earliest = turnIds[0]!;
+    const key = hex(earliest);
+    if (!knownPrimariesByTurnHex?.has(key) && !fetchedKeys.has(key)) {
+      fetchedKeys.add(key);
+      toFetch.push(earliest);
+    }
+  }
+  const fetchedByHex = new Map<string, VisibleMessageEntry['primary']>();
+  for (let offset = 0; offset < toFetch.length; offset += 256) {
+    const primaries = await history.readVisibleMessagesByTurnIds(
+      toFetch.slice(offset, offset + 256)
+    );
+    for (const primary of primaries) {
+      fetchedByHex.set(hex(primary.turnId), primary);
+    }
+  }
+  for (const { businessId, turnIds } of duplicates) {
+    const earliest = turnIds[0]!;
+    const key = hex(earliest);
+    const earliestPrimary = knownPrimariesByTurnHex?.get(key) ?? fetchedByHex.get(key);
+    const earliestContent = earliestPrimary
+      ? toApplicationJson(earliestPrimary.content)
+      : undefined;
+    selected.set(businessId, isAssistantPrimary(earliestContent) ? earliest : turnIds.at(-1)!);
+  }
+  return selected;
+}
 
 const queryRow = (entry: SessionHistoryInput, visibility = false): HistoryQueryRow =>
   historyQueryRow(
@@ -79,18 +135,26 @@ const queryRow = (entry: SessionHistoryInput, visibility = false): HistoryQueryR
 
 async function filterLatestVisibleEntries(
   history: NodeLodyHistory,
-  items: readonly VisibleMessageEntry[]
+  items: readonly VisibleMessageEntry[],
+  encrypted = false
 ): Promise<VisibleMessageEntry[]> {
   const businessIds = [...new Set(items.map((item) => item.primary.businessId))];
   if (businessIds.length === 0) return [];
+  const knownByTurnHex = new Map<string, VisibleMessageEntry['primary']>();
+  for (const item of items) knownByTurnHex.set(hex(item.primary.turnId), item.primary);
   const latestByBusinessId = new Map<string, Uint8Array>();
   for (let offset = 0; offset < businessIds.length; offset += 256) {
     const batch = await history.readVisiblePrimaryTurnIdsByBusinessIds(
       businessIds.slice(offset, offset + 256)
     );
-    for (const [businessId, turnIds] of batch) {
-      const latest = turnIds.at(-1);
-      if (latest) latestByBusinessId.set(businessId, latest);
+    const canonical = await selectCanonicalPrimaryTurnIds(
+      history,
+      batch,
+      encrypted,
+      knownByTurnHex
+    );
+    for (const [businessId, turnId] of canonical) {
+      latestByBusinessId.set(businessId, turnId);
     }
   }
   return items.filter((item) => {
@@ -128,7 +192,12 @@ async function projectVisibleEntries(
   const entries: SessionEntry[] = [];
   for (const item of visible) {
     const primaryContent = toApplicationJson(item.primary.content);
-    const stateContents = item.states.map((state) => toApplicationJson(state.content));
+    const ignoreForeignStates =
+      item.primary.sealed === false || (encrypted && isAssistantPrimary(primaryContent));
+    const states = ignoreForeignStates
+      ? item.states.filter((state) => bytesEqual(state.owner, item.primary.owner))
+      : item.states;
+    const stateContents = states.map((state) => toApplicationJson(state.content));
     let projected = projectRoostEntry(
       primaryContent,
       hex(item.primary.turnId),
@@ -154,17 +223,20 @@ async function projectVisibleEntries(
 
 async function decodeCursor(
   handle: RoostRemoteReadRoomHandle,
-  cursor: string
+  cursor: string,
+  encrypted = false
 ): Promise<Uint8Array> {
   if (HEX_32.test(cursor)) return unhex(cursor);
   if (cursor.startsWith('id:')) {
     const businessId = cursor.slice(3);
     if (businessId) {
       await handle.history.catchUpIndex();
-      const lookup = async () =>
-        (await handle.history.readVisiblePrimaryTurnIdsByBusinessIds([businessId]))
-          .get(businessId)
-          ?.at(-1);
+      const lookup = async () => {
+        const batch = await handle.history.readVisiblePrimaryTurnIdsByBusinessIds([businessId]);
+        return (await selectCanonicalPrimaryTurnIds(handle.history, batch, encrypted)).get(
+          businessId
+        );
+      };
       let turnId = await lookup();
       if (!turnId && handle.ready) {
         await handle.ensureBackwardSatisfied(async () => (await lookup()) !== undefined);
@@ -198,7 +270,7 @@ async function toDirectoryPage(
   forward?: { readonly hasPreviousCursor: boolean },
   encrypted = false
 ): Promise<SessionHistoryDirectoryPage> {
-  const latestEntries = await filterLatestVisibleEntries(handle.history, page.entries);
+  const latestEntries = await filterLatestVisibleEntries(handle.history, page.entries, encrypted);
   const projected = await projectVisibleEntries(handle.history, latestEntries, encrypted);
   const rows: SessionDirectoryRow[] = projected.map((entry, idx) =>
     createRoostDirectoryRow(
@@ -336,7 +408,8 @@ export function createRoostRemoteReadSessionServices(
       await handle.history.catchUpIndex();
       const visible = await filterLatestVisibleEntries(
         handle.history,
-        await handle.history.readVisiblePrimaries()
+        await handle.history.readVisiblePrimaries(),
+        encrypted
       );
       return await projectVisibleEntries(handle.history, visible, encrypted);
     });
@@ -368,7 +441,7 @@ export function createRoostRemoteReadSessionServices(
   ): Promise<SessionHistoryDirectoryPage> => {
     const bounded = Math.max(1, Math.min(limit, SESSION_HISTORY_READ_MAX_PAGE));
     return await withRoom(async (handle) => {
-      const before = await decodeCursor(handle, cursor);
+      const before = await decodeCursor(handle, cursor, encrypted);
       if (handle.ready) {
         await handle.ensureBackwardSatisfied(
           async () =>
@@ -401,7 +474,7 @@ export function createRoostRemoteReadSessionServices(
       if (handle.ready && !(await handle.readBackwardState()).reachedStart) {
         await handle.ensureBackfilledToStart();
       }
-      const after = await decodeCursor(handle, cursor);
+      const after = await decodeCursor(handle, cursor, encrypted);
       await handle.history.catchUpIndex();
       const page = await handle.history.readVisiblePrimaryPage({ after, limit: bounded });
       return await toDirectoryPage(handle, page, { hasPreviousCursor: true }, encrypted);
@@ -424,7 +497,12 @@ export function createRoostRemoteReadSessionServices(
           visible = await handle.history.readVisibleByBusinessId(turnId);
         }
       }
-      const entry = visible.at(-1);
+      const entry =
+        encrypted &&
+        visible.length > 1 &&
+        isAssistantPrimary(toApplicationJson(visible[0]!.primary.content))
+          ? visible[0]
+          : visible.at(-1);
       if (!entry) return { state: 'missing' as const };
       const [projected] = await projectVisibleEntries(handle.history, [entry], encrypted);
       return projected
@@ -480,8 +558,9 @@ export function createRoostRemoteReadSessionServices(
           }
         }
       }
+      const canonicalIds = await selectCanonicalPrimaryTurnIds(handle.history, idsMap, encrypted);
       const physicalIds = turnIds
-        .map((id) => idsMap.get(id)?.at(-1))
+        .map((id) => canonicalIds.get(id))
         .filter((id): id is Uint8Array => id !== undefined);
       const primaries = physicalIds.length
         ? await handle.history.readVisibleMessagesByTurnIds(physicalIds)
@@ -541,8 +620,9 @@ export function createRoostRemoteReadSessionServices(
           ]);
         }
       }
-      const left = found.get(leftTurnId)?.at(-1);
-      const right = found.get(rightTurnId)?.at(-1);
+      const canonical = await selectCanonicalPrimaryTurnIds(handle.history, found, encrypted);
+      const left = canonical.get(leftTurnId);
+      const right = canonical.get(rightTurnId);
       if (!left || !right) return null;
       const len = Math.min(left.length, right.length);
       for (let i = 0; i < len; i += 1) {
@@ -568,7 +648,8 @@ export function createRoostRemoteReadSessionServices(
       }
       const visible = await filterLatestVisibleEntries(
         handle.history,
-        await handle.history.readVisiblePrimaries()
+        await handle.history.readVisiblePrimaries(),
+        encrypted
       );
       const entries = await projectVisibleEntries(handle.history, visible, encrypted);
       const rows = entries.map((entry, idx) => createRoostDirectoryRow(idx, entry));
@@ -609,7 +690,8 @@ export function createRoostRemoteReadSessionServices(
         return (
           await filterLatestVisibleEntries(
             handle.history,
-            await handle.history.readVisiblePrimaries()
+            await handle.history.readVisiblePrimaries(),
+            encrypted
           )
         ).length;
       }),
@@ -882,9 +964,54 @@ export function createEncryptedRoostDirectWriteFactory(
     let baseServices: RoostSessionBackendServices | undefined;
     let activeSync: RoostStreamsSyncLegacy | undefined;
     let untrackSync: (() => void) | undefined;
+    const detachedSyncs = new Set<RoostStreamsSyncLegacy>();
+    const detachedDrainPromises = new Set<Promise<void>>();
+    let detachedSyncFailed = false;
+    let detachedSyncFailure: unknown;
+    let reportDrainFailure: ((error: unknown) => void) | undefined =
+      initialConfig.reportDrainFailure;
+
+    const recordDetachedFailure = (error: unknown): void => {
+      if (!isRoostHandleReleaseUnconfirmed(error)) return;
+      detachedSyncFailed = true;
+      detachedSyncFailure ??= error;
+      reportDrainFailure?.(error);
+    };
+
+    const drainDetachedSyncs = async (): Promise<{
+      readonly clean: boolean;
+      readonly firstError: unknown;
+    }> => {
+      for (;;) {
+        const pendingSyncs = [...detachedSyncs];
+        const pendingPromises = [...detachedDrainPromises];
+        if (pendingSyncs.length === 0 && pendingPromises.length === 0) break;
+        for (const sync of pendingSyncs) {
+          try {
+            await sync.close();
+          } catch (error) {
+            recordDetachedFailure(error);
+          } finally {
+            detachedSyncs.delete(sync);
+          }
+        }
+        for (const drainPromise of pendingPromises) {
+          try {
+            await drainPromise;
+          } catch (error) {
+            recordDetachedFailure(error);
+          } finally {
+            detachedDrainPromises.delete(drainPromise);
+          }
+        }
+      }
+      return { clean: !detachedSyncFailed, firstError: detachedSyncFailure };
+    };
+
     const createTrackedSync = (
       config: Awaited<ReturnType<typeof manager.resolveEncryptedRoostDirectWriteConfig>>
     ): RoostStreamsSyncLegacy => {
+      if (config.reportDrainFailure) reportDrainFailure = config.reportDrainFailure;
       const sync = new RoostStreamsSyncLegacy({
         workspaceId: config.workspaceId,
         streamsBaseUrl: config.streamsBaseUrl,
@@ -901,10 +1028,25 @@ export function createEncryptedRoostDirectWriteFactory(
         ...(config.fetch ? { fetch: config.fetch } : {}),
         logger: config.logger,
       });
-      const detach = config.trackSync(sync, () => {
+      const detach = config.trackSync(sync, (drainPromise) => {
         if (activeSync === sync) {
           activeSync = undefined;
           untrackSync = undefined;
+        }
+        detachedSyncs.add(sync);
+        if (drainPromise) {
+          detachedDrainPromises.add(drainPromise);
+          void drainPromise.then(
+            () => {
+              detachedDrainPromises.delete(drainPromise);
+              detachedSyncs.delete(sync);
+            },
+            (error) => {
+              detachedDrainPromises.delete(drainPromise);
+              detachedSyncs.delete(sync);
+              recordDetachedFailure(error);
+            }
+          );
         }
       });
       activeSync = sync;
@@ -912,13 +1054,27 @@ export function createEncryptedRoostDirectWriteFactory(
       return sync;
     };
     const ensureActiveSync = async (): Promise<RoostStreamsSyncLegacy> => {
-      if (activeSync) return activeSync;
-      const freshConfig = await manager.resolveEncryptedRoostDirectWriteConfig();
-      if (disposed) throw new Error('Encrypted Roost write backend is disposed');
-      if (activeSync) return activeSync;
-      return createTrackedSync(freshConfig);
+      for (;;) {
+        if (disposed) throw new Error('Encrypted Roost write backend is disposed');
+        if (activeSync) return activeSync;
+        const drained = await drainDetachedSyncs();
+        if (!drained.clean) {
+          throw (
+            drained.firstError ??
+            new Error('Prior encrypted Roost write sync failed to drain cleanly')
+          );
+        }
+        if (disposed) throw new Error('Encrypted Roost write backend is disposed');
+        if (activeSync) return activeSync;
+        const freshConfig = await manager.resolveEncryptedRoostDirectWriteConfig();
+        if (disposed) throw new Error('Encrypted Roost write backend is disposed');
+        if (activeSync) return activeSync;
+        if (detachedSyncs.size > 0 || detachedDrainPromises.size > 0) continue;
+        return createTrackedSync(freshConfig);
+      }
     };
     let disposed = false;
+    let disposePromise: Promise<void> | undefined;
     try {
       createTrackedSync(initialConfig);
       baseServices = await createRoostNodeSessionServices(doc, {
@@ -926,17 +1082,27 @@ export function createEncryptedRoostDirectWriteFactory(
         overrideEncryptedDbPath: true,
       });
     } catch (error) {
-      let cleanRelease = true;
-      await Promise.resolve(baseServices?.dispose?.()).catch(() => {
+      disposed = true;
+      let cleanRelease = !detachedSyncFailed;
+      await Promise.resolve(baseServices?.dispose?.()).catch((disposeError) => {
         cleanRelease = false;
+        reportDrainFailure?.(disposeError);
       });
       const pendingSync = activeSync;
       activeSync = undefined;
-      await pendingSync?.close().catch(() => {
-        cleanRelease = false;
-      });
-      untrackSync?.();
+      const releaseTrack = untrackSync;
       untrackSync = undefined;
+      if (pendingSync) {
+        await pendingSync.close().catch((closeError) => {
+          if (isRoostHandleReleaseUnconfirmed(closeError)) {
+            cleanRelease = false;
+            reportDrainFailure?.(closeError);
+          }
+        });
+      }
+      const detachedResult = await drainDetachedSyncs();
+      if (!detachedResult.clean) cleanRelease = false;
+      releaseTrack?.();
       if (cleanRelease) await cleanupDbFiles();
       throw error;
     }
@@ -987,34 +1153,48 @@ export function createEncryptedRoostDirectWriteFactory(
         const syncForWait = await ensureActiveSync();
         return await syncForWait.syncSession(doc.sessionId, options);
       },
-      dispose: async () => {
-        if (disposed) return;
+      dispose: () => {
+        if (disposePromise) return disposePromise;
         disposed = true;
-        let cleanRelease = true;
-        try {
-          await writeSerial;
-        } finally {
-          const pendingSync = activeSync;
-          activeSync = undefined;
-          const releaseTrack = untrackSync;
-          untrackSync = undefined;
+        disposePromise = (async () => {
+          let cleanRelease = !detachedSyncFailed;
+          let firstError: unknown = detachedSyncFailure;
           try {
-            await activeServices.dispose?.();
-          } catch (error) {
-            cleanRelease = false;
-            throw error;
+            await writeSerial;
           } finally {
+            const pendingSync = activeSync;
+            activeSync = undefined;
+            const releaseTrack = untrackSync;
+            untrackSync = undefined;
             try {
-              await pendingSync?.close();
+              await activeServices.dispose?.();
             } catch (error) {
               cleanRelease = false;
-              throw error;
-            } finally {
-              releaseTrack?.();
-              if (cleanRelease) await cleanupDbFiles();
+              firstError ??= error;
+              reportDrainFailure?.(error);
             }
+            if (pendingSync) {
+              try {
+                await pendingSync.close();
+              } catch (error) {
+                if (isRoostHandleReleaseUnconfirmed(error)) {
+                  cleanRelease = false;
+                  firstError ??= error;
+                  reportDrainFailure?.(error);
+                }
+              }
+            }
+            const detachedResult = await drainDetachedSyncs();
+            if (!detachedResult.clean) {
+              cleanRelease = false;
+              firstError ??= detachedResult.firstError;
+            }
+            releaseTrack?.();
+            if (cleanRelease) await cleanupDbFiles();
           }
-        }
+          if (firstError !== undefined) throw firstError;
+        })();
+        return disposePromise;
       },
     };
   });

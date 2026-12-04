@@ -170,12 +170,13 @@ export function roostRemoteLocalStreamId(workspaceId: WorkspaceId, sessionId: Se
 async function releaseRemoteClient(key: string, entry: RemoteClientPoolEntry): Promise<void> {
   if (--entry.refs > 0) return;
   if (remoteClientPools.get(key) === entry) remoteClientPools.delete(key);
-  const closing = entry.client.close().catch(() => undefined);
-  closingRemoteClients.set(key, closing);
+  const closing = entry.client.close();
+  const closingSafe = closing.catch(() => undefined);
+  closingRemoteClients.set(key, closingSafe);
   try {
     await closing;
   } finally {
-    if (closingRemoteClients.get(key) === closing) closingRemoteClients.delete(key);
+    if (closingRemoteClients.get(key) === closingSafe) closingRemoteClients.delete(key);
   }
 }
 
@@ -695,9 +696,11 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
   let closeDeferred: Deferred.Deferred<void, RoostSyncDrainIncompleteError> | undefined;
   let clientLease: RoostRemoteReadClientLease | undefined;
   let clientAcquiring: Deferred.Deferred<RoostRemoteReadClientLease, unknown> | undefined;
+  let lateLeaseReleaseFailed = false;
   let idleSweepFiber: Fiber.Fiber<void, never> | undefined;
   let activeJoinCount = 0;
   let activeJoinIdle: Deferred.Deferred<void> | undefined;
+  let abortedJoinCleanupFailed = false;
 
   const rooms = new Map<SessionId, RemoteReadRoom>();
   const closingRooms = new Set<RemoteReadRoom>();
@@ -845,10 +848,24 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
         const deferred = Deferred.makeUnsafe<RoostRemoteReadClientLease, unknown>();
         clientAcquiring = deferred;
         const releaseQuietly = (lease: RoostRemoteReadClientLease) =>
-          Effect.tryPromise({
-            try: () => lease.release(),
-            catch: () => undefined,
-          }).pipe(Effect.ignore);
+          Effect.exit(
+            Effect.tryPromise({
+              try: () => lease.release(),
+              catch: (error) => error,
+            })
+          ).pipe(
+            Effect.tap((releaseExit) =>
+              Exit.isFailure(releaseExit)
+                ? Effect.sync(() => {
+                    lateLeaseReleaseFailed = true;
+                    options.logger.warn(
+                      `[${options.workspaceId}] Late Roost remote read client release failed after close: ${formatErrorMessage(Cause.pretty(releaseExit.cause))}`
+                    );
+                  })
+                : Effect.void
+            ),
+            Effect.asVoid
+          );
         yield* Effect.uninterruptible(
           Effect.gen(function* () {
             const exit = yield* Effect.exit(
@@ -1648,10 +1665,13 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
             Effect.gen(function* () {
               bootAborted = true;
               closeAbortController.abort();
-              if (streamToClose) {
-                yield* awaitBounded(streamToClose.close, releaseTimeoutMs);
+              const streamOk = streamToClose
+                ? yield* awaitBounded(streamToClose.close, releaseTimeoutMs)
+                : true;
+              const scopeOk = yield* closeScopeQuietly(roomScope, sessionId);
+              if (closed && (!streamOk || !scopeOk)) {
+                abortedJoinCleanupFailed = true;
               }
-              yield* closeScopeQuietly(roomScope, sessionId);
             });
 
           const durableStreamExit = yield* Effect.exit(
@@ -2425,6 +2445,9 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
           const joinOk = yield* awaitBounded(Deferred.await(activeJoinIdle), joinBudgetMs);
           if (!joinOk) incompletePhases.push('active-join');
         }
+        if (abortedJoinCleanupFailed && !incompletePhases.includes('active-join')) {
+          incompletePhases.push('active-join');
+        }
         const roomsToClose = [...new Set([...rooms.values(), ...closingRooms])];
         if (roomsToClose.length > 0) {
           const roomsBudgetMs = yield* remainingPreLeaseMs(roomsFloorBudgetMs);
@@ -2468,13 +2491,28 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
         clientLease = undefined;
         if (lease) {
           const releaseOk = yield* awaitBounded(
-            Effect.tryPromise({
-              try: () => lease.release(),
-              catch: (error) => error,
-            }),
+            Effect.exit(
+              Effect.tryPromise({
+                try: () => lease.release(),
+                catch: (error) => error,
+              })
+            ).pipe(
+              Effect.flatMap((releaseExit) => {
+                if (Exit.isFailure(releaseExit)) {
+                  options.logger.warn(
+                    `[${options.workspaceId}] Roost remote read client release failed: ${formatErrorMessage(Cause.pretty(releaseExit.cause))}`
+                  );
+                  return Effect.failCause(releaseExit.cause);
+                }
+                return Effect.void;
+              })
+            ),
             releaseTimeoutMs
           );
           if (!releaseOk) incompletePhases.push('lease-release');
+        }
+        if (lateLeaseReleaseFailed && !incompletePhases.includes('lease-release')) {
+          incompletePhases.push('lease-release');
         }
         if (incompletePhases.length > 0) {
           const drainError = new RoostSyncDrainIncompleteError(incompletePhases);

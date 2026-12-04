@@ -2446,7 +2446,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             })
           })
         ).pipe(boundary),
-      /** Sign one permission prompt response. The host computes the canonical outcome
+      /** Sign one permission prompt response. The host computes the canonical prompt+outcome
        * digest and rejects guest/recovery devices; the renderer never supplies a digest. */
       signPermissionResponse: (
         workspaceId: string,

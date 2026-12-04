@@ -314,12 +314,9 @@ export type WorkspaceE2eeTransport = {
     document: Pick<import('@lody/shared').ScheduleDocument, 'definition' | 'prompt' | 'message'>,
     manualRunKey?: string
   ) => Promise<string>;
-  signPermissionResponse?: (input: {
-    readonly targetMachineId: string;
-    readonly sessionId: string;
-    readonly requestId: string;
-    readonly outcome: unknown;
-  }) => Promise<string>;
+  signPermissionResponse?: (
+    input: import('@lody/platform').SignPermissionResponseInput
+  ) => Promise<string>;
   acceptDispatchResponse?: (
     machineId: string,
     args: import('@lody/shared/e2ee-rpc').E2eeDispatchInput,
@@ -751,7 +748,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   const closingRoostReplicas = new Set<Promise<void>>();
   const unsubscribeRoostRole = protectedContent
     ? deps.e2ee?.codeCollabRole?.subscribe(() => {
-        if (disposePromise) return;
+        if (disposePromise || deps.e2ee?.codeCollabRole?.get() !== 'write') return;
         for (const replica of activeRoostReplicas) replica.refresh();
       })
     : undefined;
