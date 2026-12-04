@@ -7,6 +7,7 @@ import { xchacha20poly1305 } from '@noble/ciphers/chacha.js';
 import { Data, Effect, Layer, Result } from 'effect';
 import { Bytes, ContentError } from '../../protocol/index';
 import { deriveDeviceKeySet, type DeviceKeyBundle } from '../../internal/crypto/device-keys';
+import { openDeviceKeySigner, type DeviceKeySigner } from '../../internal/crypto/device-signer';
 import {
   deriveXWingPublicKey,
   openXWingHpkeBase,
@@ -317,6 +318,8 @@ export interface PreparedNodeE2eeDevice extends DeviceSigner {
 /** Open device signer and nonextractable encryption handles; borrowed from the custody owner. */
 export interface NodeE2eeDevice extends PreparedNodeE2eeDevice {
   readonly enc: Bytes.EncryptionPublicKey;
+  /** Post-quantum ledger signer over this device's seeds; valid until the custody closes. */
+  readonly ledgerSigner: DeviceKeySigner;
   readonly encryption: Readonly<CryptoKeyPair>;
 }
 /** No IPC or startup registration. Its Scope owns the KEK and raw native work. */
@@ -633,16 +636,34 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
         await managed.success.closeAsync();
         throw cause;
       }
+      // The ledger signer holds its own seed copy until custody closes.
+      const ledger = await Effect.runPromise(
+        Effect.result(
+          openDeviceKeySigner({
+            signatureSeed: opened.body.subarray(80),
+            encryptionPublicKey: enc,
+            transportPublicKey: key,
+          })
+        )
+      );
+      if (Result.isFailure(ledger)) {
+        await managed.success.closeAsync();
+        throw fail(ledger.failure._tag === 'NativeSignatureError' ? 'unavailable' : 'corrupt');
+      }
+      const closeLedger = () => Effect.runPromise(ledger.success.close);
       if (options?.retain === false) {
         await managed.success.closeAsync();
+        await closeLedger();
       } else {
         openedEncryptionClosers.add(managed.success.closeAsync);
+        openedEncryptionClosers.add(closeLedger);
       }
       return Object.freeze({
         publicKey: Result.getOrThrow(Bytes.signingPublicKey(key)),
         enc: managed.success.enc,
         keyBundle: keySet.bundle,
         deviceId,
+        ledgerSigner: ledger.success.signer,
         sign: (message: Uint8Array) =>
           Effect.suspend(() => {
             const copied = bytes(message, 16 * 1024 * 1024);
@@ -956,5 +977,9 @@ export const nodeE2eePorts = (custody: NodeE2eeCustody, device: NodeE2eeDevice) 
   Layer.mergeAll(
     KeyProtector.layerFromPromises(custody.installed),
     CandidateProtector.layerFromPromises(custody.candidate),
-    Layer.succeed(DeviceIdentity, { signer: device, encryptionKeyPair: device.encryption })
+    Layer.succeed(DeviceIdentity, {
+      signer: device,
+      ledgerSigner: device.ledgerSigner,
+      encryptionKeyPair: device.encryption,
+    })
   );

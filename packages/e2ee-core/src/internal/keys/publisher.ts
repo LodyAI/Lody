@@ -21,6 +21,7 @@ import {
 import { copyEpochKeyBytes, disposeEpochKey } from '../foundation/epoch-key';
 import { keyId } from '../foundation/identifiers';
 import {
+  isEpochPublication,
   decodeRecord,
   epochHistoryPacket,
   extendLedger,
@@ -136,15 +137,7 @@ const MAX_BLOB = 24576;
 const MAX_ENVELOPES = MAX_CANDIDATE_ENVELOPES_BYTES;
 const purpose = new TextEncoder().encode('lody-e2ee/local-epoch-candidate/v1\0');
 const HEADER = purpose.length + 32 * 6 + 4 * 3;
-const publication = (
-  operation: Operation
-): operation is Extract<
-  Operation,
-  { type: 'publishEpoch' | 'removeMemberAndPublishEpoch' | 'abandonEpoch' }
-> =>
-  operation.type === 'abandonEpoch' ||
-  operation.type === 'publishEpoch' ||
-  operation.type === 'removeMemberAndPublishEpoch';
+const publication = isEpochPublication;
 const fromHex = (hex: string) => Uint8Array.from(hex.match(/../g) ?? [], (x) => parseInt(x, 16));
 const same = (a: EpochCandidateRow, b: EpochCandidateRow) =>
   a.id === b.id &&
@@ -205,8 +198,12 @@ export class EpochPublisher extends Context.Service<
     EpochPublisher,
     Effect.gen(function* () {
       const anchor = (yield* WorkspaceScope).genesis;
-      const signer = ownIdentity(yield* DeviceIdentity).signer;
+      const identity = ownIdentity(yield* DeviceIdentity);
+      const signer = identity.signer;
       const publicKey = signer.publicKey;
+      const ledgerSigner = identity.ledgerSigner;
+      // Ledger records name this device by deviceId; envelopes still use `signer`.
+      const deviceId = Result.getOrThrow(Bytes.deviceId(ledgerSigner.deviceId));
       const ledger = yield* VerifiedLedger;
       const installed = yield* InstalledEpochKeys;
       const protector = own(yield* CandidateProtector);
@@ -275,7 +272,7 @@ export class EpochPublisher extends Context.Service<
         const decoded = Result.getOrThrow(decodeRecord(row.record));
         if (
           decoded.body.type !== 'ordinary' ||
-          !decoded.body.signer.equals(publicKey) ||
+          !decoded.body.signer.equals(deviceId) ||
           !bytesEqual(decoded.body.previousHash.toBytes(), row.parent) ||
           !publication(decoded.body.operation) ||
           decoded.body.operation.epoch !== row.epoch ||
@@ -527,7 +524,7 @@ export class EpochPublisher extends Context.Service<
         if (!entry.record) return null;
         const parsed = yield* Effect.fromResult(decodeRecord(entry.record));
         if (parsed.body.type !== 'ordinary' || !publication(parsed.body.operation)) return null;
-        if (!parsed.body.signer.equals(publicKey)) return yield* fail('corrupt');
+        if (!parsed.body.signer.equals(deviceId)) return yield* fail('corrupt');
         const known = yield* current();
         const locator = getCommittedEpochStagingKey(known, parsed.body.operation.epoch);
         const published =
@@ -650,7 +647,7 @@ export class EpochPublisher extends Context.Service<
         const body = yield* Effect.fromResult(
           encodeCbor([
             view.head.toBytes(),
-            publicKey.toBytes(),
+            deviceId.toBytes(),
             baseEpoch !== undefined
               ? [11, epoch, commitment.toBytes(), baseEpoch, packet]
               : target
@@ -659,7 +656,7 @@ export class EpochPublisher extends Context.Service<
           ])
         );
         const proposal = yield* Effect.fromResult(prepareLedgerRecord(view, body));
-        const record = yield* signLedgerRecord(proposal, signer);
+        const record = yield* signLedgerRecord(proposal, ledgerSigner);
         const proposed = yield* Effect.fromResult(
           extendLedger(view, [record], { head: hashRecordBytes(record), length: view.length + 1 })
         );

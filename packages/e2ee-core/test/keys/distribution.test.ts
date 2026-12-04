@@ -77,6 +77,7 @@ async function setup(kind: 0 | 1 | 2 = 0) {
     mode: 'create' as 'create' | 'open',
     genesis: f.context.genesis,
     signer: f.owner.signer,
+    ledgerSigner: f.owner.ledgerSigner,
     pair,
     ledger: f.ledger,
     keyStore: { path: file('keys'), mode: 'open' as const, protector: protect },
@@ -158,6 +159,7 @@ describe('verified targets and durable finite distribution', () => {
           const client = yield* makeSqliteKeyDistribution({
             ...config,
             signer: f.phone.signer,
+            ledgerSigner: f.phone.ledgerSigner,
             keyStore: { ...config.keyStore, path: file('recovery-keys') },
             currentPublication: () => Effect.succeed(null),
             remote,
@@ -388,7 +390,7 @@ describe('verified targets and durable finite distribution', () => {
           yield* client.reconcileCurrentEpoch();
           expect((yield* client.resumePendingDeliveries()).blocked).toHaveLength(1);
           expect(rows(file('send'))[0]!.phase).toBe('Pending');
-          f.append([5, f.phone.raw]);
+          f.append([5, f.phone.deviceId.toBytes()]);
           view = f.view();
           expect((yield* client.resumePendingDeliveries()).blocked).toEqual([]);
           expect((yield* client.deliveryResults()).items[0]!.outcome).toBe('Revoked');

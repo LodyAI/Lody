@@ -1,5 +1,5 @@
 import { sha512 } from '@noble/hashes/sha2.js';
-import { Effect } from 'effect';
+import { Effect, Result } from 'effect';
 import { ValidationError } from '../foundation/errors';
 import { NativeSignatureError } from '../foundation/signature';
 import { CONTROL_PUBLIC_KEY_BYTES } from './device-keys';
@@ -9,6 +9,7 @@ import {
   p384SignatureValid,
   signP384,
   verifyP384,
+  verifyP384Sync,
 } from './p384';
 import {
   MLDSA65_PUBLIC_KEY_BYTES,
@@ -27,6 +28,24 @@ import {
  */
 
 export const COMPOSITE_SIGNATURE_BYTES = MLDSA65_SIGNATURE_BYTES + P384_SIGNATURE_BYTES;
+
+// Only the complete asynchronous verification path (WebAssembly ML-DSA plus
+// WebCrypto ECDSA after the strict pre-checks) adds exact successful tuples, so
+// synchronous replay can skip recomputing them. A hit proves mathematics only.
+const VERIFIED_CACHE_LIMIT = 1024;
+const verifiedComposites = new Set<string>();
+const tupleId = (key: Uint8Array, ctx: Uint8Array, message: Uint8Array, signature: Uint8Array) => {
+  const h = sha512.create();
+  for (const part of [key, Uint8Array.of(ctx.length), ctx, signature]) h.update(part);
+  h.update(sha512(message));
+  return Array.from(h.digest().subarray(0, 32), (b) => b.toString(16).padStart(2, '0')).join('');
+};
+function remember(id: string) {
+  if (verifiedComposites.has(id)) return;
+  if (verifiedComposites.size === VERIFIED_CACHE_LIMIT)
+    verifiedComposites.delete(verifiedComposites.values().next().value!);
+  verifiedComposites.add(id);
+}
 const MAX_CTX_BYTES = 255;
 
 const encoder = new TextEncoder();
@@ -121,5 +140,49 @@ export function verifyComposite(
       representative,
       signature.subarray(MLDSA65_SIGNATURE_BYTES)
     );
+    remember(tupleId(controlPublicKey, ctx, message, signature));
   });
+}
+
+/**
+ * Synchronous form of {@link verifyComposite} for pure replay: ML-DSA-65 in
+ * WebAssembly and ECDSA-P384 through {@link verifyP384Sync}. Identical
+ * acceptance; `native-unavailable` without the signature-key module.
+ */
+export function verifyCompositeSync(
+  controlPublicKey: unknown,
+  ctx: Uint8Array,
+  message: Uint8Array,
+  signature: unknown
+): Result.Result<void, ValidationError | NativeSignatureError> {
+  if (
+    !(controlPublicKey instanceof Uint8Array) ||
+    controlPublicKey.length !== CONTROL_PUBLIC_KEY_BYTES ||
+    !p384PublicKeyValid(controlPublicKey.subarray(MLDSA65_PUBLIC_KEY_BYTES))
+  )
+    return Result.fail(new ValidationError({ code: 'invalid-key' }));
+  if (
+    !(signature instanceof Uint8Array) ||
+    signature.length !== COMPOSITE_SIGNATURE_BYTES ||
+    !p384SignatureValid(signature.subarray(MLDSA65_SIGNATURE_BYTES))
+  )
+    return Result.fail(new ValidationError({ code: 'bad-signature' }));
+  const representative = compositeMessageRepresentative(ctx, message);
+  if (!representative) return Result.fail(new ValidationError({ code: 'bad-signature' }));
+  if (verifiedComposites.has(tupleId(controlPublicKey, ctx, message, signature)))
+    return Result.succeed(undefined);
+  const mldsa = wasmMlDsa65Verify(
+    controlPublicKey.subarray(0, MLDSA65_PUBLIC_KEY_BYTES),
+    signature.subarray(0, MLDSA65_SIGNATURE_BYTES),
+    COMPOSITE_LABEL,
+    representative
+  );
+  if (mldsa === undefined)
+    return Result.fail(new NativeSignatureError({ code: 'native-unavailable' }));
+  if (!mldsa) return Result.fail(new ValidationError({ code: 'bad-signature' }));
+  return verifyP384Sync(
+    controlPublicKey.subarray(MLDSA65_PUBLIC_KEY_BYTES),
+    representative,
+    signature.subarray(MLDSA65_SIGNATURE_BYTES)
+  );
 }

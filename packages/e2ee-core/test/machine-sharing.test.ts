@@ -3,6 +3,7 @@ import { Deferred, Effect, Fiber, Result } from 'effect';
 import * as P from '@lody/e2ee-core/protocol';
 import { admitMachineSharingFrame } from '@lody/e2ee-core/host';
 import { envelopeFixture } from './keys/fixture';
+import type { TestDevice } from './ledger-devices';
 import { deriveXWingPublicKey } from '../src/internal/crypto/xwing';
 import { disposeEpochKey } from '../src/internal/foundation/epoch-key';
 import {
@@ -32,9 +33,9 @@ async function fixture() {
   cleanup.push(() => disposeEpochKey(f.secret));
   let view = f.view();
   const records: Uint8Array[] = f.records();
-  const command = async (intent: P.LedgerCommand, signer = f.owner.signer) => {
-    const prepared = ok(P.prepareLedgerCommand(view, signer.publicKey, intent));
-    const original = await Effect.runPromise(P.signLedgerRecord(prepared, signer));
+  const command = async (intent: P.LedgerCommand, signer: TestDevice = f.owner) => {
+    const prepared = ok(P.prepareLedgerCommand(view, signer.deviceId, intent));
+    const original = await Effect.runPromise(P.signLedgerRecord(prepared, signer.ledgerSigner));
     records.push(original);
     view = ok(
       P.extendLedger(view, [original], {
@@ -43,35 +44,35 @@ async function fixture() {
       })
     );
   };
-  const bob = f.ed(20),
-    second = f.ed(21),
-    recovery = f.ed(22);
+  const bob = f.ed(20, xwingPk(120)),
+    second = f.ed(21, xwingPk(121)),
+    recovery = f.ed(22, xwingPk(122));
   const bobMembership = ok(P.Bytes.membershipId(filled(20, 16)));
   const request = await Effect.runPromise(
-    P.prepareJoinRequest({
+    P.prepareMemberJoin({
       genesis: view.genesis,
       requestId: ok(P.Bytes.requestId(filled(20, 16))),
       userId: ok(P.Bytes.userId(filled(20))),
-      encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(xwingPk(120))),
       expiresAt: null,
-      signer: bob.signer,
+      signer: bob.ledgerSigner,
     })
   );
-  await command({ _tag: 'AdmitMember', membershipId: bobMembership, request });
-  for (const [target, kind, n] of [
-    [second, 'personal', 121],
-    [recovery, 'recovery', 122],
+  await command({ _tag: 'AdmitMember', membershipId: bobMembership, request: request.request });
+  for (const [target, kind] of [
+    [second, 'personal'],
+    [recovery, 'recovery'],
   ] as const) {
     await command(
-      await Effect.runPromise(
-        P.prepareDeviceAdmission({
-          genesis: view.genesis,
-          membershipId: view.inspectState().owner,
-          encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(xwingPk(n))),
-          kind,
-          signer: target.signer,
-        })
-      )
+      (
+        await Effect.runPromise(
+          P.prepareDeviceAdmission({
+            genesis: view.genesis,
+            membershipId: view.inspectState().owner,
+            kind,
+            signer: target.ledgerSigner,
+          })
+        )
+      ).command
     );
   }
   const machineGeneration = (device = f.phone.publicKey) => {
@@ -83,14 +84,14 @@ async function fixture() {
         body.operation.type === 'admitDevice' &&
         body.operation.kind === 'machine'
       )
-        byKey.set(hex(body.operation.signingPublicKey), {
+        byKey.set(hex(ok(P.Bytes.deviceId(P.deviceIdOf(body.operation.keyBundle)))), {
           record,
           length: i + 1,
           replaces: body.operation.replaces ? hex(body.operation.replaces) : null,
         });
     });
     const admissionChain: P.MachineSharingAdmission[] = [];
-    let key: string | null = hex(device);
+    let key: string | null = hex(view.inspectState().devices.get(hex(device))!.deviceId);
     while (key !== null) {
       const step: P.MachineSharingAdmission & { replaces: string | null } = byKey.get(key)!;
       admissionChain.unshift(step);
@@ -364,19 +365,22 @@ describe('owner-signed complete machine sharing policies', () => {
       reason: 'project-not-shared',
     });
     expect(f.authorize(null)).toEqual({ allowed: false, reason: 'policy-unavailable' });
-    const future = f.ed(23),
+    const future = f.ed(23, xwingPk(123)),
       futureMembership = ok(P.Bytes.membershipId(filled(23, 16)));
     const request = await Effect.runPromise(
-      P.prepareJoinRequest({
+      P.prepareMemberJoin({
         genesis: f.current().genesis,
         requestId: ok(P.Bytes.requestId(filled(23, 16))),
         userId: ok(P.Bytes.userId(filled(23))),
-        encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(xwingPk(123))),
         expiresAt: null,
-        signer: future.signer,
+        signer: future.ledgerSigner,
       })
     );
-    await f.command({ _tag: 'AdmitMember', membershipId: futureMembership, request });
+    await f.command({
+      _tag: 'AdmitMember',
+      membershipId: futureMembership,
+      request: request.request,
+    });
     expect(f.authorize(verified, future.publicKey).allowed).toBe(true);
     await f.command({ _tag: 'SetRole', membershipId: f.bobMembership, role: 'admin' });
     expect(f.authorize(verified).allowed).toBe(true);
@@ -454,7 +458,7 @@ describe('owner-signed complete machine sharing policies', () => {
     const f = await fixture(),
       original = await f.seal({ ...f.policy, projects: ['project-a', 'project-z'] });
     const verified = ok(f.open(original));
-    await f.command({ _tag: 'RevokeDevice', target: f.owner.publicKey }, f.second.signer);
+    await f.command({ _tag: 'RevokeDevice', target: f.owner.deviceId }, f.second);
     expect(f.authorize(verified)).toEqual({ allowed: true, reason: 'team' });
     expect(ok(f.open(original)).inspect().projects).toEqual(['project-a', 'project-z']);
     await expect(f.seal()).rejects.toMatchObject({ code: 'policy-signer-ineligible' });
@@ -473,18 +477,17 @@ describe('owner-signed complete machine sharing policies', () => {
   it('rejects a retired machine key while preserving policy across same-member replacement', async () => {
     const f = await fixture(),
       verified = ok(f.open(await f.seal()));
-    const replacement = f.ed(24);
+    const replacement = f.ed(24, xwingPk(124));
     const admission = await Effect.runPromise(
       P.prepareDeviceAdmission({
         genesis: f.current().genesis,
         membershipId: f.current().inspectState().owner,
-        encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(xwingPk(124))),
         kind: 'machine',
         machineId: f.binding.machineId,
-        signer: replacement.signer,
+        signer: replacement.ledgerSigner,
       })
     );
-    await f.command({ ...admission, replaces: f.phone.publicKey });
+    await f.command({ ...admission.command, replaces: f.phone.deviceId });
     expect(f.machineGeneration(replacement.publicKey).generation).toBe(f.binding.generation);
     expect(f.authorize(verified)).toEqual({ allowed: false, reason: 'target-ineligible' });
     expect(
@@ -508,19 +511,20 @@ describe('owner-signed complete machine sharing policies', () => {
       previousDigest: oldPolicy.head.digest,
       requestId: '42'.repeat(16),
     });
-    await f.command({ _tag: 'RevokeDevice', target: f.phone.publicKey });
-    const machine = f.ed(27);
+    await f.command({ _tag: 'RevokeDevice', target: f.phone.deviceId });
+    const machine = f.ed(27, xwingPk(127));
     await f.command(
-      await Effect.runPromise(
-        P.prepareDeviceAdmission({
-          genesis: f.current().genesis,
-          membershipId: f.current().inspectState().owner,
-          kind: 'machine',
-          machineId: f.binding.machineId,
-          encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(xwingPk(127))),
-          signer: machine.signer,
-        })
-      )
+      (
+        await Effect.runPromise(
+          P.prepareDeviceAdmission({
+            genesis: f.current().genesis,
+            membershipId: f.current().inspectState().owner,
+            kind: 'machine',
+            machineId: f.binding.machineId,
+            signer: machine.ledgerSigner,
+          })
+        )
+      ).command
     );
     const generation = f.machineGeneration(machine.publicKey);
     expect(generation.generation).not.toBe(f.binding.generation);
@@ -656,7 +660,8 @@ describe('owner-signed complete machine sharing policies', () => {
         })
       )
     ).toBe(true);
-    corrupted[corrupted.length - 1]! ^= 1;
+    // The record hash covers only the body, so damage a body byte (inside previousHash).
+    corrupted[8]! ^= 1;
     for (const admissionChain of [
       [],
       [{ ...root, length: 3 }],
@@ -743,34 +748,35 @@ describe('owner-signed complete machine sharing policies', () => {
       verified = ok(f.open(await f.seal()));
     const retiredMembership = f.current().inspectState().owner;
     await f.command({ _tag: 'TransferOwner', successorMembershipId: f.bobMembership });
-    await f.command({ _tag: 'DeclareCapabilities', capabilities: [1] }, f.bob.signer);
-    await f.command({ _tag: 'RemoveMember', membershipId: retiredMembership }, f.bob.signer);
+    await f.command({ _tag: 'DeclareCapabilities', capabilities: [1] }, f.bob);
+    await f.command({ _tag: 'RemoveMember', membershipId: retiredMembership }, f.bob);
     expect(f.authorize(verified)).toEqual({ allowed: false, reason: 'target-ineligible' });
-    const rejoined = f.ed(25),
-      machine = f.ed(26),
+    const rejoined = f.ed(25, xwingPk(125)),
+      machine = f.ed(26, xwingPk(126)),
       newMembership = ok(P.Bytes.membershipId(filled(25, 16)));
     const request = await Effect.runPromise(
-      P.prepareJoinRequest({
+      P.prepareMemberJoin({
         genesis: f.current().genesis,
         requestId: ok(P.Bytes.requestId(filled(25, 16))),
         userId: ok(P.Bytes.userId(filled(10))),
-        encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(xwingPk(125))),
         expiresAt: null,
-        signer: rejoined.signer,
+        signer: rejoined.ledgerSigner,
       })
     );
-    await f.command({ _tag: 'AdmitMember', membershipId: newMembership, request }, f.bob.signer);
+    await f.command(
+      { _tag: 'AdmitMember', membershipId: newMembership, request: request.request },
+      f.bob
+    );
     const admission = await Effect.runPromise(
       P.prepareDeviceAdmission({
         genesis: f.current().genesis,
         membershipId: newMembership,
-        encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(xwingPk(126))),
         kind: 'machine',
         machineId: f.binding.machineId,
-        signer: machine.signer,
+        signer: machine.ledgerSigner,
       })
     );
-    await f.command(admission, rejoined.signer);
+    await f.command(admission.command, rejoined);
     const input = {
       machineGeneration: f.machineGeneration(machine.publicKey),
       ledger: f.current(),
@@ -896,7 +902,7 @@ describe('owner-signed complete machine sharing policies', () => {
       );
       expect(Result.isFailure(admitMachineSharingFrame({ ...input, frame: forged }))).toBe(true);
     }
-    await f.command({ _tag: 'RevokeDevice', target: f.owner.publicKey }, f.second.signer);
+    await f.command({ _tag: 'RevokeDevice', target: f.owner.deviceId }, f.second);
     expect(failure(admitMachineSharingFrame({ ...input, ledger: f.current() }))).toBe(
       'policy-signer-ineligible'
     );
@@ -1010,7 +1016,7 @@ describe('owner-signed complete machine sharing policies', () => {
           );
           yield* Deferred.await(entered);
           yield* Effect.promise(() =>
-            f.command({ _tag: 'RevokeDevice', target: f.owner.publicKey }, f.second.signer)
+            f.command({ _tag: 'RevokeDevice', target: f.owner.deviceId }, f.second)
           );
           yield* Deferred.succeed(release, undefined);
           expect(Result.isFailure(yield* Fiber.join(fiber))).toBe(true);

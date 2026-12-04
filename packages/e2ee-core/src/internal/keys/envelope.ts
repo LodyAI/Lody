@@ -8,6 +8,7 @@ import { disposeEpochKey } from '../foundation/epoch-key';
 import { verifySignature } from '../foundation/signature';
 import { signVerified, type DeviceSigner } from '../foundation/signing';
 import {
+  isEpochPublication,
   decodeRecord,
   epochHistoryPacket,
   extendLedger,
@@ -15,7 +16,7 @@ import {
   requireLedgerContinuation,
   type LedgerView,
 } from '../ledger';
-import { internalViewState } from '../ledger/replay';
+import { deviceTransportKey, internalViewState } from '../ledger/replay';
 import {
   HPKE_CT_BYTES,
   HPKE_ENC_BYTES,
@@ -174,11 +175,11 @@ export const prepareEpochEnvelope = Effect.fnUntraced(function* <E, R>(input: {
     const record = yield* Effect.fromResult(decodeRecord(candidate.record));
     if (
       record.body.type !== 'ordinary' ||
-      (record.body.operation.type !== 'abandonEpoch' &&
-        record.body.operation.type !== 'publishEpoch' &&
-        record.body.operation.type !== 'removeMemberAndPublishEpoch') ||
+      !isEpochPublication(record.body.operation) ||
       record.body.operation.epoch !== context.epoch ||
-      !record.body.signer.equals(context.sender)
+      !Result.getOrUndefined(deviceTransportKey(candidate.before, record.body.signer))?.equals(
+        context.sender
+      )
     )
       return yield* Effect.fail(new ContentError({ code: 'unauthorized' }));
   }

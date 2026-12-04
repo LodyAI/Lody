@@ -9,7 +9,12 @@ import {
   WorkspaceScope,
 } from '@lody/e2ee-core/services';
 import * as Bytes from '../../src/internal/foundation/bytes';
-import vector from '../ledger-v1-vector.json';
+import ledgerV2 from '../ledger-v2-vector.json';
+// Independent ledger v2 records (formats-v1 Part A) with their record hashes.
+const vector = {
+  anchor: ledgerV2.genesis.recordHash,
+  records: ledgerV2.records.map((hex, index) => ({ hex, hash: ledgerV2.recordHashes[index]! })),
+};
 import {
   verifyLedger,
   exportVerifiedState,

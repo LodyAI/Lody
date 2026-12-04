@@ -276,13 +276,12 @@ export class LedgerFeed extends Context.Service<
           (Result.isFailure(originResult) ||
             !bytesEqual(contents.origin, originResult.success.bytes))
         ) {
+          // Retained state v7 (formats-v1 §8.1): the head is index 4 of its snapshot array.
           const root = decodeRetainedCbor(contents.origin);
-          if (
-            Result.isSuccess(root) &&
-            Array.isArray(root.success) &&
-            root.success[3] instanceof Uint8Array
-          ) {
-            const head = Bytes.recordHash(root.success[3]);
+          const snapshot =
+            Result.isSuccess(root) && Array.isArray(root.success) ? root.success[1] : undefined;
+          if (Array.isArray(snapshot) && snapshot[4] instanceof Uint8Array) {
+            const head = Bytes.recordHash(snapshot[4]);
             if (Result.isSuccess(head)) {
               const restored = restoreVerifiedState({
                 bytes: contents.origin,

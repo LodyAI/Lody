@@ -14,13 +14,13 @@ import {
   type CborValue,
 } from '../../src/internal/foundation/cbor';
 import { describe, expect, it, vi } from 'vitest';
+import { ordinaryBody, signRecord } from '../ledger-devices';
 import { LedgerFeed, VerifiedLedger } from '../../src/index';
 import {
   Bytes,
   exportVerifiedState,
   restoreVerifiedState,
   hashRecordBytes,
-  recordSigningBytes,
   ledgerStateDigest,
   epochPublicationRecord,
   signLedgerSnapshot,
@@ -38,7 +38,11 @@ import {
 } from '../../src/services';
 import { sqliteLedgerFeedStore, sqliteLedgerPinStore } from '../../src/adapters/node-sqlite';
 import { envelopeFixture } from '../keys/fixture';
-import { setEd25519WasmEnabled } from '../../src/internal/foundation/ed25519-wasm';
+import {
+  providePqSignatureWasmModule,
+  resetPqSignatureWasmForTests,
+} from '../../src/internal/crypto/pq-signature-wasm';
+const EMPTY_WASM = Uint8Array.of(0, 0x61, 0x73, 0x6d, 1, 0, 0, 0);
 const ok = Result.getOrThrow;
 
 describe('retained ledger feed', () => {
@@ -71,7 +75,8 @@ describe('retained ledger feed', () => {
       );
     // Lengths, order and inclusion must be checked before accepting a binary table.
     const root = ok(decodeRetainedCbor(saved.bytes)) as CborValue[];
-    const table = root[8] as Uint8Array;
+    // Retained state v7 (formats-v1 §8.1) stores the publication table at index 6.
+    const table = root[6] as Uint8Array;
     for (const fault of ['truncated', 'length', 'order', 'hash'] as const) {
       const bad = new Uint8Array(
         table.subarray(0, fault === 'truncated' ? table.length - 1 : table.length)
@@ -80,7 +85,7 @@ describe('retained ledger feed', () => {
       if (fault === 'length') fields.setUint16(4, 8193);
       if (fault === 'order') fields.setUint32(6 + fields.getUint16(4), 1);
       if (fault === 'hash') bad[6] ^= 1;
-      root[8] = bad;
+      root[6] = bad;
       expect(
         Result.isFailure(restoreVerifiedState({ ...saved, bytes: ok(encodeRetainedCbor(root)) })),
         fault
@@ -240,7 +245,10 @@ describe('retained ledger feed', () => {
     };
     const snapshot = ok(decodeSnapshotCbor(signed.snapshot)) as CborValue[],
       body = snapshot[0] as CborValue[];
-    (body[5] as CborValue[])[7] = [3];
+    // Capabilities are index 6 of the snapshot v7 bytes inside the endorsement.
+    const inner = ok(decodeRetainedCbor(body[5])) as CborValue[];
+    inner[6] = [3];
+    body[5] = ok(encodeRetainedCbor(inner));
     const unsupported = ok(
       encodeSnapshotCbor([
         body,
@@ -251,7 +259,7 @@ describe('retained ledger feed', () => {
     badGenesis[badGenesis.length - 1] ^= 1;
     const saved = ok(exportVerifiedState(f.view())),
       root = ok(decodeRetainedCbor(saved.bytes)) as CborValue[];
-    (root[4] as CborValue[])[7] = [3];
+    (root[1] as CborValue[])[6] = [3];
     const variants = [
       { origin: { kind: 'genesis' as const, record: badGenesis }, code: 'wrong-parent' },
       {
@@ -362,13 +370,13 @@ describe('retained ledger feed', () => {
                 bootstrap: false,
               });
               const before = yield* store.load(100);
-              const native =
-                failure === 'native-unavailable'
-                  ? vi
-                      .spyOn(globalThis.crypto.subtle, 'verify')
-                      .mockRejectedValue(new Error('injected native failure'))
-                  : undefined;
-              if (native) setEd25519WasmEnabled(false);
+              // ML-DSA-65 runs only in WebAssembly: a module that fails its known
+              // answers leaves record verification without a verdict.
+              const native = failure === 'native-unavailable';
+              if (native) {
+                resetPqSignatureWasmForTests();
+                providePqSignatureWasmModule(new WebAssembly.Module(EMPTY_WASM));
+              }
               try {
                 const result = yield* Effect.result(
                   Layer.build(
@@ -398,8 +406,7 @@ describe('retained ledger feed', () => {
                   ).toBe(2);
                 expect(yield* store.load(100)).toEqual(before);
               } finally {
-                native?.mockRestore();
-                setEd25519WasmEnabled(true);
+                if (native) resetPqSignatureWasmForTests();
               }
             })
           )
@@ -464,17 +471,19 @@ describe('retained ledger feed', () => {
     }
   });
 
-  it('accepts a bounded suffix beyond sequence 16384 from an independently verified retained origin', async () => {
+  it('accepts a bounded suffix after a long independently verified retained origin', async () => {
     const f = envelopeFixture();
     const checkpoint = () => ({
       head: hashRecordBytes(f.records().at(-1)!),
       length: f.records().length,
     });
-    for (let i = 0; i < 16384; i++) f.append([9, [1]]);
+    // Far longer than maxRecords and across two checkpoint positions: the
+    // record budget counts only the suffix after the verified origin.
+    for (let i = 0; i < 300; i++) f.append([9, [1]]);
     const base = f.view(),
       saved = ok(exportVerifiedState(base));
     const dir = mkdtempSync(join(tmpdir(), 'long-retained-feed-'));
-    f.append([5, f.phone.raw]);
+    f.append([5, f.phone.deviceId.toBytes()]);
     const next = checkpoint();
     const scope = Layer.succeed(WorkspaceScope, { genesis: f.context.genesis });
     const stores = sqliteLedgerFeedStore({
@@ -595,7 +604,7 @@ describe('retained ledger feed', () => {
           })
         )
       );
-      f.append([5, f.phone.raw]);
+      f.append([5, f.phone.deviceId.toBytes()]);
       const view = f.view();
       await Effect.runPromise(
         Effect.scoped(
@@ -692,7 +701,7 @@ describe('retained ledger feed', () => {
             );
             const feed = Context.get(ctx, LedgerFeed);
             expect((yield* feed.current()).view.head.equals(f.view().head)).toBe(true);
-            f.append([5, f.phone.raw]);
+            f.append([5, f.phone.deviceId.toBytes()]);
             yield* feed.accept(
               {
                 requestOffset: 'after:2',
@@ -768,13 +777,9 @@ describe('retained ledger feed', () => {
           disk.close();
           const originals = f.records();
           if (response === 'fork') {
-            const body = [
-              hashRecordBytes(f.genesisRecord).toBytes(),
-              f.owner.raw,
-              [9, [1]],
-            ] as CborValue[];
-            originals[1] = ok(
-              encodeCbor([body, f.owner.signBytes(recordSigningBytes(ok(encodeCbor(body))))])
+            originals[1] = signRecord(
+              f.owner,
+              ordinaryBody(hashRecordBytes(f.genesisRecord).toBytes(), f.owner, [9, [1]])
             );
           }
           const source = Layer.succeed(LedgerFeedSource, {
@@ -883,7 +888,7 @@ describe('retained ledger feed', () => {
   it('recovers a pin ahead of the saved origin and rejects an incorrect pinned hash without appending', async () => {
     const f = envelopeFixture();
     const saved = ok(exportVerifiedState(f.view()));
-    f.append([5, f.phone.raw]);
+    f.append([5, f.phone.deviceId.toBytes()]);
     const endpoint = { head: f.view().head, length: f.view().length };
     for (const bad of [false, true]) {
       const directory = mkdtempSync(join(tmpdir(), 'retained-crash-'));
@@ -1033,7 +1038,7 @@ describe('retained ledger feed', () => {
             const feed = Context.get(context, LedgerFeed);
             const before = yield* feed.current();
             expect(before.view.verification).toBe(snapshotView.verification);
-            f.append([5, f.phone.raw]);
+            f.append([5, f.phone.deviceId.toBytes()]);
             const record = f.records().at(-1)!;
             record[record.length - 1] ^= 1;
             const result = yield* Effect.result(

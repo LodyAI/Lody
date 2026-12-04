@@ -199,8 +199,8 @@ export function encodeMachineSharingPolicy(
       owner = yield* rawHex(policy.ownerMembershipId, 16);
     const signer = yield* rawHex(policy.signer, 32),
       request = yield* rawHex(policy.requestId, 16);
+    // Generation is the machine's initial admission deviceId (32 bytes).
     const generation = yield* rawHex(policy.generation, 32);
-    yield* mapped(Bytes.signingPublicKey(generation));
     yield* mapped(Bytes.signingPublicKey(signer));
     if (
       !Number.isSafeInteger(policy.revision) ||
@@ -322,7 +322,7 @@ export function machineSharingContentScope(
     yield* identity(binding.workspaceId);
     yield* rawHex(binding.genesisHash, 32);
     yield* rawHex(binding.ownerMembershipId, 16);
-    yield* mapped(Bytes.signingPublicKey(yield* rawHex(binding.generation, 32)));
+    yield* rawHex(binding.generation, 32);
     const machine = yield* identity(binding.machineId);
     const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
     let encoded = '';

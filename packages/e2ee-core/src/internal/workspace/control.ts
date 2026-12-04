@@ -1,6 +1,7 @@
 import { Context, Effect, Layer, Result, Schema, Semaphore } from 'effect';
 import * as Bytes from '../foundation/bytes';
 import { keyId } from '../foundation/identifiers';
+import { deviceKeyBundle } from '../crypto/device-keys';
 import { prepareLedgerCommand, type LedgerCommand } from '../ledger/admission';
 import { signLedgerRecord } from '../ledger/signing';
 import { decodeRecord, hasVerifiedCheckpoint } from '../ledger';
@@ -50,10 +51,9 @@ function captureCommand(command: LedgerCommand) {
           request: Object.freeze({
             requestId: yield* Bytes.requestId(r.requestId.toBytes()),
             userId: yield* Bytes.userId(r.userId.toBytes()),
-            signingPublicKey: yield* Bytes.signingPublicKey(r.signingPublicKey.toBytes()),
-            encryptionPublicKey: yield* Bytes.encryptionPublicKey(r.encryptionPublicKey.toBytes()),
+            keyBundle: yield* deviceKeyBundle(r.keyBundle),
             expiresAt: r.expiresAt,
-            signature: yield* Bytes.signature(r.signature.toBytes()),
+            possessionDigest: yield* Bytes.possessionDigest(r.possessionDigest.toBytes()),
           }),
         });
       }
@@ -61,18 +61,15 @@ function captureCommand(command: LedgerCommand) {
         return Object.freeze({
           _tag: command._tag,
           kind: command.kind,
-          signingPublicKey: yield* Bytes.signingPublicKey(command.signingPublicKey.toBytes()),
-          encryptionPublicKey: yield* Bytes.encryptionPublicKey(
-            command.encryptionPublicKey.toBytes()
-          ),
-          possessionSignature: yield* Bytes.signature(command.possessionSignature.toBytes()),
+          keyBundle: yield* deviceKeyBundle(command.keyBundle),
+          possessionDigest: yield* Bytes.possessionDigest(command.possessionDigest.toBytes()),
           ...(command.machineId !== undefined ? { machineId: command.machineId } : {}),
           ...(command.replaces !== undefined
             ? {
                 replaces:
                   command.replaces === null
                     ? null
-                    : yield* Bytes.signingPublicKey(command.replaces.toBytes()),
+                    : yield* Bytes.deviceId(command.replaces.toBytes()),
               }
             : {}),
         });
@@ -95,7 +92,7 @@ function captureCommand(command: LedgerCommand) {
       case 'RevokeDevice':
         return Object.freeze({
           _tag: command._tag,
-          target: yield* Bytes.signingPublicKey(command.target.toBytes()),
+          target: yield* Bytes.deviceId(command.target.toBytes()),
           confirmedRecoveryOnly: command.confirmedRecoveryOnly === true,
         });
       case 'TransferOwner':
@@ -103,6 +100,8 @@ function captureCommand(command: LedgerCommand) {
           _tag: command._tag,
           successorMembershipId: yield* Bytes.membershipId(command.successorMembershipId.toBytes()),
         });
+      case 'Checkpoint':
+        return Object.freeze({ _tag: command._tag });
     }
     return yield* Result.fail(fail('invalid-command'));
   });
@@ -141,7 +140,8 @@ export class WorkspaceControl extends Context.Service<
   static readonly layer = Layer.effect(
     WorkspaceControl,
     Effect.gen(function* () {
-      const signer = ownIdentity(yield* DeviceIdentity).signer;
+      const ledgerSigner = ownIdentity(yield* DeviceIdentity).ledgerSigner;
+      const deviceId = Result.getOrThrow(Bytes.deviceId(ledgerSigner.deviceId));
       const submission = own(yield* LedgerSubmission);
       const sync = own(yield* LedgerSync);
       const serial = yield* Semaphore.make(1);
@@ -165,7 +165,7 @@ export class WorkspaceControl extends Context.Service<
             return yield* serial.withPermit(
               Effect.gen(function* () {
                 yield* noPending();
-                if (parsed.body.type !== 'ordinary' || !parsed.body.signer.equals(signer.publicKey))
+                if (parsed.body.type !== 'ordinary' || !parsed.body.signer.equals(deviceId))
                   return yield* fail('invalid-command');
                 yield* refresh();
                 const result = yield* submission.submit(parsed.recordBytes);
@@ -193,23 +193,25 @@ export class WorkspaceControl extends Context.Service<
               )
                 return yield* fail('owner-personal-device-required');
               const proposal = yield* Effect.fromResult(
-                prepareLedgerCommand(current.view, signer.publicKey, owned)
+                prepareLedgerCommand(current.view, deviceId, owned)
               );
               if (owned._tag === 'RevokeDevice') {
-                const target = state.devices.get(keyId(owned.target.toBytes()));
+                const target = [...state.devices.values()].find((device) =>
+                  device.deviceId.equals(owned.target)
+                );
                 if (
                   target?.kind === 'personal' &&
                   !owned.confirmedRecoveryOnly &&
-                  ![...state.devices.entries()].some(
-                    ([key, device]) =>
+                  ![...state.devices.values()].some(
+                    (device) =>
                       device.kind === 'personal' &&
                       device.membershipId.equals(target.membershipId) &&
-                      key !== keyId(owned.target.toBytes())
+                      !device.deviceId.equals(owned.target)
                   )
                 )
                   return yield* fail('recovery-only-confirmation-required');
               }
-              const record = yield* signLedgerRecord(proposal, signer);
+              const record = yield* signLedgerRecord(proposal, ledgerSigner);
               yield* gate.guard;
               const result = yield* submission.submit(record);
               yield* refresh();

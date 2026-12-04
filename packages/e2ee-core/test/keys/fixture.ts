@@ -1,14 +1,19 @@
-import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { Effect, Result } from 'effect';
 import * as Public from '../../src/protocol';
 import * as Envelopes from '@lody/e2ee-core/protocol';
 import * as Ledger from '@lody/e2ee-core/protocol';
 import * as EpochKeys from '@lody/e2ee-core/protocol';
-import { deriveXWingPublicKey } from '../../src/internal/crypto/xwing';
-import { encodeCbor, type CborValue } from '../../src/internal/foundation/cbor';
+import { type CborValue } from '../../src/internal/foundation/cbor';
+import {
+  admitDeviceOperation,
+  genesisBody,
+  ordinaryBody,
+  signRecord,
+  testDevice,
+  type TestDevice,
+} from '../ledger-devices';
 import { concat } from '../../src/internal/foundation/concat';
 import { createEncryptionHandle } from '../../src/internal/foundation/encryption-handle';
-import type { DeviceSigner } from '@lody/e2ee-core/protocol';
 import vector from '../hpke-vector.json';
 const v = vector.epoch;
 const bytes = (hex: string) => new Uint8Array(Buffer.from(hex, 'hex'));
@@ -21,39 +26,19 @@ export function envelopeFixture(
   org = 100,
   ownerUser: Uint8Array = new Uint8Array(32).fill(10)
 ) {
-  const ed = (n: number) => {
-    const privateKey = createPrivateKey({
-      key: Buffer.concat([
-        Buffer.from('302e020100300506032b657004220420', 'hex'),
-        Buffer.alloc(32, n),
-      ]),
-      format: 'der',
-      type: 'pkcs8',
-    });
-    const raw = new Uint8Array(
-      createPublicKey(privateKey).export({ format: 'der', type: 'spki' }).subarray(-32)
-    );
-    const publicKey = ok(Public.Bytes.signingPublicKey(raw));
-    const signBytes = (message: Uint8Array) => new Uint8Array(sign(null, message, privateKey));
-    const signer: DeviceSigner = {
-      publicKey,
-      sign: (message) => Effect.sync(() => ok(Public.Bytes.signature(signBytes(message)))),
-    };
-    return { raw, publicKey, signBytes, signer };
-  };
-  const owner = ed(10),
-    phone = ed(11);
+  // Ed25519 transport keys still sign envelopes; ledger records use the post-quantum key set.
+  // Every device has its own X-Wing key: replay rejects any reused component key.
+  const ed = (n: number, encryptionPublicKey?: Uint8Array) =>
+    testDevice(n, encryptionPublicKey ? { encryptionPublicKey } : { encryptionSeed: n });
+  const owner = testDevice(10, { encryptionSeed: org }),
+    phone = ed(11, bytes(v.pkR));
   const secret = ok(Public.Bytes.epochKey(bytes(v.pt)));
   const dummy = ok(Public.Bytes.genesisHash(new Uint8Array(32).fill(1)));
   const commitment = ok(EpochKeys.commitEpochKey(dummy, 0, secret));
   const tag = (name: string, body: Uint8Array) =>
     concat([new TextEncoder().encode(`lody-e2ee/${name}\0`), body]);
-  const signed = (body: CborValue, signer = owner) =>
-    ok(encodeCbor([body, signer.signBytes(tag('sig/v1', ok(encodeCbor(body))))]));
   const member = new Uint8Array(16).fill(10);
-  const ownerEnc = deriveXWingPublicKey(new Uint8Array(32).fill(org));
-  if (!ownerEnc) throw new Error('failed to derive fixture owner X-Wing public key');
-  const records = [signed([1, 1, owner.raw, ownerUser, member, ownerEnc, commitment.toBytes()])];
+  const records = [signRecord(owner, genesisBody(owner, ownerUser, member, commitment.toBytes()))];
   const genesis = ok(Public.Bytes.genesisHash(Ledger.hashRecordBytes(records[0]!).toBytes()));
   const view = () =>
     ok(
@@ -66,30 +51,47 @@ export function envelopeFixture(
         },
       })
     );
-  const append = (operation: CborValue, signer = owner) =>
+  const signedAppend = (operation: CborValue, signer: TestDevice) =>
     records.push(
-      signed(
-        [Ledger.hashRecordBytes(records[records.length - 1]!).toBytes(), signer.raw, operation],
-        signer
+      signRecord(
+        signer,
+        ordinaryBody(
+          Ledger.hashRecordBytes(records[records.length - 1]!).toBytes(),
+          signer,
+          operation
+        )
       )
     );
+  // Incrementally extended view, used only to compute due checkpoint digests.
+  let digestView: { view: Ledger.LedgerView; length: number } | undefined;
+  const currentDigest = () => {
+    const head = Ledger.hashRecordBytes(records[records.length - 1]!);
+    const next = digestView
+      ? ok(
+          Ledger.extendLedger(digestView.view, records.slice(digestView.length), {
+            head,
+            length: records.length,
+          })
+        )
+      : view();
+    digestView = { view: next, length: records.length };
+    return ok(Ledger.checkpointDigestOfView(next)).toBytes();
+  };
+  // Like every writer, the fixture first appends the checkpoint due at position 129·k.
+  const append = (operation: CborValue, signer: TestDevice = owner) => {
+    if (Ledger.isCheckpointPosition(records.length))
+      signedAppend([13, records.length - 1, currentDigest()], owner);
+    return signedAppend(operation, signer);
+  };
   const machineId = new TextEncoder().encode('fixture-machine');
-  const proof = phone.signBytes(
-    tag(
-      'possess/v2',
-      ok(
-        encodeCbor([
-          genesis.toBytes(),
-          member,
-          phone.raw,
-          bytes(v.pkR),
-          kind,
-          ...(kind === 1 ? [machineId] : []),
-        ])
-      )
-    )
+  append(
+    admitDeviceOperation(phone, {
+      genesis: genesis.toBytes(),
+      membershipId: member,
+      kind: kind === 0 ? 'personal' : kind === 1 ? 'machine' : 'recovery',
+      ...(kind === 1 ? { machineId, replaces: null } : {}),
+    })
   );
-  append([4, kind, phone.raw, bytes(v.pkR), proof, ...(kind === 1 ? [machineId, null] : [])]);
   const envelopeContext: Envelopes.EpochEnvelopeContext = {
     genesis,
     epoch: ok(Public.Bytes.epochNumber(0)),

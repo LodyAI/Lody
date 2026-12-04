@@ -40,6 +40,7 @@ import {
   xwingPk,
 } from './fixture';
 import { hashRecordBytes } from '../../src/internal/ledger';
+import { admitDeviceOperation } from '../ledger-devices';
 const fixture = () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'p09-'));
   const journal = path.join(dir, 'journal.sqlite');
@@ -269,7 +270,7 @@ describe('durable submission', () => {
                 },
               });
               const signer = {
-                publicKey: ok(Bytes.signingPublicKey(owner.pk)),
+                publicKey: ok(Bytes.signingPublicKey(owner.raw)),
                 sign: (bytes: Uint8Array) => Effect.succeed(ok(Bytes.signature(owner.sign(bytes)))),
               };
               const installed = memoryRecoveryEpochKeys();
@@ -281,7 +282,7 @@ describe('durable submission', () => {
                 local,
                 genesis: anchor,
                 membershipId: ok(Bytes.membershipId(filled(10, 16))),
-                personalSigner: signer,
+                personalSigner: owner.ledgerSigner,
                 installed,
                 ledger: () =>
                   Effect.sync(() =>
@@ -324,20 +325,16 @@ describe('durable submission', () => {
               if (stage !== 'displaced') f.remote.append(original);
               const view = yield* input.ledger();
               const peer = keys(2);
-              const command = yield* prepareDeviceAdmission({
+              const { command } = yield* prepareDeviceAdmission({
                 genesis: anchor,
                 membershipId: input.membershipId,
-                encryptionPublicKey: ok(Bytes.encryptionPublicKey(xwingPk(102))),
                 kind: 'personal',
-                signer: {
-                  publicKey: ok(Bytes.signingPublicKey(peer.pk)),
-                  sign: (bytes) => Effect.succeed(ok(Bytes.signature(peer.sign(bytes)))),
-                },
+                signer: peer.ledgerSigner,
               });
               f.remote.append(
                 yield* signLedgerRecord(
-                  ok(prepareLedgerCommand(view, signer.publicKey, command)),
-                  signer
+                  ok(prepareLedgerCommand(view, owner.deviceId, command)),
+                  owner.ledgerSigner
                 )
               );
               if (stage !== 'displaced') {
@@ -352,33 +349,27 @@ describe('durable submission', () => {
                 };
                 for (let n = 0; n < 34; n++) {
                   const device = keys(n + 3);
-                  const signer = {
-                    publicKey: ok(Bytes.signingPublicKey(device.pk)),
-                    sign: (bytes: Uint8Array) =>
-                      Effect.succeed(ok(Bytes.signature(device.sign(bytes)))),
-                  };
-                  const admission = yield* prepareDeviceAdmission({
+                  const { command: admission } = yield* prepareDeviceAdmission({
                     genesis: anchor,
                     membershipId: input.membershipId,
-                    encryptionPublicKey: ok(Bytes.encryptionPublicKey(xwingPk(n + 3))),
                     kind: 'personal',
-                    signer,
+                    signer: device.ledgerSigner,
                   });
                   for (const command of n === 33
                     ? [admission]
-                    : [admission, { _tag: 'RevokeDevice', target: signer.publicKey } as const]) {
+                    : [admission, { _tag: 'RevokeDevice', target: device.deviceId } as const]) {
                     const view = yield* input.ledger();
                     f.remote.append(
                       yield* signLedgerRecord(
-                        ok(prepareLedgerCommand(view, input.personalSigner.publicKey, command)),
-                        input.personalSigner
+                        ok(prepareLedgerCommand(view, owner.deviceId, command)),
+                        owner.ledgerSigner
                       )
                     );
                   }
                   if (n === 0) {
                     const snapView = yield* input.ledger();
                     const endorsed = yield* signLedgerSnapshot({
-                      signer: input.personalSigner,
+                      signer,
                       ledger: () => Effect.succeed(snapView),
                     });
                     snapOrigin = {
@@ -389,7 +380,7 @@ describe('durable submission', () => {
                         genesis: anchor,
                         head: snapView.head,
                         length: snapView.length,
-                        endorser: input.personalSigner.publicKey,
+                        endorser: signer.publicKey,
                         membershipId: input.membershipId,
                         role: 'owner',
                         kind: 'personal',
@@ -1024,21 +1015,14 @@ describe('durable submission', () => {
     const f = fixture();
     const phone = keys(2);
     try {
-      const enc = xwingPk(102);
-      const proofBody = Result.getOrThrow(
-        (await import('../../src/internal/foundation/cbor')).encodeCbor([
-          anchor.toBytes(),
-          filled(10, 16),
-          phone.pk,
-          enc,
-          0,
-        ])
-      );
-      const proof = phone.sign(Buffer.concat([Buffer.from('lody-e2ee/possess/v2\0'), proofBody]));
       const admitted = signed([
         hashRecordBytes(genesis).toBytes(),
         owner.pk,
-        [4, 0, phone.pk, enc, proof],
+        admitDeviceOperation(phone, {
+          genesis: anchor.toBytes(),
+          membershipId: filled(10, 16),
+          kind: 'personal',
+        }),
       ]);
       f.remote.append(admitted);
       const original = signed(

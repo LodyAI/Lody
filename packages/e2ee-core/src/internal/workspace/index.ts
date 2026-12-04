@@ -242,6 +242,7 @@ export const makeE2eeWorkspace = Effect.fn('E2eeWorkspace.acquire')(function* (
         Context.get(services, tag);
       const genesis = get(WorkspaceScope).genesis;
       const signer: DeviceSigner = get(DeviceIdentity).signer;
+      const ledgerSigner = get(DeviceIdentity).ledgerSigner;
       const control = get(WorkspaceControl),
         verified = get(VerifiedLedger),
         installed = get(InstalledEpochKeys),
@@ -350,7 +351,7 @@ export const makeE2eeWorkspace = Effect.fn('E2eeWorkspace.acquire')(function* (
         ? yield* makeWorkspaceRecovery({
             ...recoveryConfiguration,
             genesis,
-            personalSigner: signer,
+            personalSigner: ledgerSigner,
             ledger,
             installed,
             submitOriginal: Effect.fnUntraced(function* (
