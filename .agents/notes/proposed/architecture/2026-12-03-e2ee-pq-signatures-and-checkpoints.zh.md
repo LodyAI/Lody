@@ -482,7 +482,7 @@ flowchart LR
 ### 第 1 阶段：Spec 与字节布局
 
 - 白皮书修订到 0.21（与本提案同一个 PR）。
-- 修订 foundations Spec、[快照优先邀请](../../../../specs/e2ee/snapshot-join.zh.md)（由检查点加入取代）、[邀请信任](../../../../specs/e2ee/invitation-trust.zh.md)（链接固定检查点）、[恢复保险库](../../../../specs/e2ee/recovery-vault.zh.md)（恢复包格式版本 2）、[客户端保管](../../../../specs/e2ee/client-custody.zh.md)（`signature-seed` 用途）、[机器共享](../../../../specs/e2ee/machine-sharing.zh.md)（策略签名与签发者密钥组）、[原子移除](../../../../specs/e2ee/atomic-removal.zh.md)（tag 12 的暂存和信封）、[控制面可用性](../../../../specs/e2ee/control-plane-availability.zh.md)（按字节计的自助配额）和[权限账本](../../../../specs/e2ee/permission-ledger.zh.md)。
+- 修订 foundations Spec、[快照优先邀请](../../../../specs/e2ee/snapshot-join.zh.md)（由检查点加入取代）、[邀请信任](../../../../specs/e2ee/invitation-trust.zh.md)（链接固定检查点）、[恢复保险库](../../../../specs/e2ee/recovery-vault.zh.md)（恢复包格式版本 2）、[客户端保管](../../../../specs/e2ee/client-custody.zh.md)（`signature-seed` 用途，私钥操作不再有 JavaScript 回退）、[桌面密钥保管](../../../../specs/e2ee/desktop-custody.zh.md)（签名种子与 deviceId 绑定）、[机器共享](../../../../specs/e2ee/machine-sharing.zh.md)（策略签名与签发者密钥组）、[原子移除](../../../../specs/e2ee/atomic-removal.zh.md)（tag 12 的暂存和信封）、[控制面可用性](../../../../specs/e2ee/control-plane-availability.zh.md)（按字节计的自助配额）和[权限账本](../../../../specs/e2ee/permission-ledger.zh.md)。
 - 确定精确字节布局：创世、准入记录、密钥组、两种证据格式、tag 12 和 tag 13、规范状态摘要、快照 v7 分块、内容帧 v1、执行意图 v2、信封和远程配对命令。
 - 按这些布局编写独立的测试向量生成器（Python）。
 
