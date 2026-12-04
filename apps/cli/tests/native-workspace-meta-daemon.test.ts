@@ -24,6 +24,7 @@ import {
 } from '@lody/shared/node/native-encrypted-workspace';
 import { createNativeWorkspaceMeta } from '@lody/shared/node/native-workspace-meta';
 import { LoroRepo, type JsonObject } from 'loro-repo';
+import { LoroDoc } from 'loro-crdt';
 import {
   connectNativeRepo,
   importLegacyRoom,
@@ -32,7 +33,11 @@ import {
 } from '@lody/shared/node/native-repo';
 import { META_ROOM, type RepoClient } from '@loro-dev/loro-repo-client';
 import { startDevServer } from '@loro-dev/sqlite-riverrun';
-import { createNativeRemoteHistoryPort } from '@lody/shared/node/native-docs';
+import {
+  commitDocUpdates,
+  createDocRoom,
+  createNativeRemoteHistoryPort,
+} from '@lody/shared/node/native-docs';
 import { createRemoteHistoryCommands } from '@lody/shared/session-data';
 import { connectEngine } from '@loro-dev/loro-repo-client/node';
 import { bindTestPresenceApplication } from './presence-application-fixture';
@@ -720,6 +725,113 @@ describe('native Workspace Meta in the CLI daemon', () => {
       await streams.close();
     }
   }, 90_000);
+
+  it('a turn a desktop wrote on a first native start offline survives the switch turning off before it ever uploaded', async () => {
+    process.env.LODY_PLATFORM = 'cloud';
+    const ws = 'ws-e2ee-first-offline';
+    const sessionDoc = getSessionRoomId('first-offline' as SessionId);
+    const dataDir = nativeRepoDataDir('cloud');
+    const storeDir = await fs.mkdtemp(path.join(tempDir, 'replica-'));
+    const openStore = () => createCliSqliteRepoStore(ws as WorkspaceId, undefined, storeDir);
+    const turn = (id: string) =>
+      ({
+        id,
+        role: 'user',
+        timestamp: '2026-01-01T00:00:00Z',
+        items: [{ type: 'text', text: id }],
+        fileDiff: [],
+      }) as SessionHistory;
+    const turnsIn = async (repo: LoroRepo<JsonObject>) =>
+      (
+        (await repo.openDetachedDoc(sessionDoc)).getList('history').toJSON() as { id: string }[]
+      ).map((each) => each.id);
+
+    // The released version knew the Session; the daemon never migrated it.
+    const released = await LoroRepo.create<JsonObject>({
+      storageAdapter: (await openStore()).storageAdapter,
+      metaDebounceCommitMs: 0,
+    });
+    await released.upsertDocMeta(sessionDoc, { title: 'known' });
+    const { doc: legacyDoc } = await released.openPersistedDoc(sessionDoc);
+    createHistoryWriter(legacyDoc).append(turn('legacy-turn'));
+    await released.persistDocNow(sessionDoc, legacyDoc);
+    await released.flush();
+    await released.destroy();
+
+    // Native on, offline from its first start: no content token, so no remote yet.
+    for (const name of ['LODY_NATIVE_WORKSPACE_META', 'LODY_NATIVE_E2EE']) process.env[name] = '1';
+    const { client } = await connectNativeRepo({
+      launcher: () => ({ command: process.execPath, args: [hostScript] }),
+      dataDir,
+    });
+    const seed = new Uint8Array(32).fill(0x33);
+    const signer = new Uint8Array(
+      createPublicKey(
+        createPrivateKey({
+          key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), seed]),
+          format: 'der',
+          type: 'pkcs8',
+        })
+      )
+        .export({ format: 'der', type: 'spki' })
+        .subarray(-32)
+    );
+    let wipe = false;
+    const desktop = await attachNativeEncryptedWorkspace({
+      client,
+      workspaceId: ws,
+      genesisHash: '42'.repeat(32),
+      writer: 'personal:desktop',
+      contentToken: async () => {
+        throw new Error('synthetic_offline');
+      },
+      syncKeyring: async () => {
+        await client.keyringConfigure(ws, new Uint8Array(32).fill(0x42));
+        await client.keyringAdmit(ws, [signer]);
+        await client.keyringInstallEpoch(ws, 0, new Uint8Array(32).fill(0x07));
+        await client.keyringSetSigner(ws, 'personal:desktop', seed);
+        await client.keyringSetSealEpoch(ws, 0);
+        return { mayWrite: true };
+      },
+      pendingWipe: {
+        read: async () => wipe,
+        write: async () => void (wipe = true),
+        clear: async () => void (wipe = false),
+      },
+      identities: nativeLocalIdentities(dataDir, ws),
+      scheduleRetry: () => () => {},
+    });
+    try {
+      const nativeDoc = new LoroDoc();
+      nativeDoc.import(legacyDoc.export({ mode: 'snapshot' }));
+      createHistoryWriter(nativeDoc).append(turn('offline-turn'));
+      await createDocRoom(client, ws, sessionDoc);
+      await commitDocUpdates(client, ws, sessionDoc, [nativeDoc.export({ mode: 'update' })]);
+    } finally {
+      desktop.close();
+    }
+
+    // Switched off before any upload: the daemon writes the turn back for the legacy client.
+    for (const name of ['LODY_NATIVE_WORKSPACE_META', 'LODY_NATIVE_E2EE']) process.env[name] = '0';
+    const backStore = await openStore();
+    const back = await LoroRepo.create<JsonObject>({
+      storageAdapter: backStore.storageAdapter,
+      metaDebounceCommitMs: 0,
+    });
+    try {
+      await writeBackNativeWorkspaceMeta(
+        ws,
+        back,
+        backStore.storageAdapter,
+        backStore.dbPath,
+        logger(),
+        true
+      );
+      expect(await turnsIn(back)).toEqual(['legacy-turn', 'offline-turn']);
+    } finally {
+      await back.destroy();
+    }
+  }, 60_000);
 
   it('an encrypted upgrade queues only what the legacy remote never confirmed', async () => {
     process.env.LODY_PLATFORM = 'cloud';
