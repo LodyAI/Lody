@@ -1,4 +1,9 @@
 {
+  "harness.support.tab": "支持",
+  "harness.support.feedback": "工具反馈",
+  "harness.support.description": "允许 Agent 使用 harness_feedback 报告工具问题。更改仅对这台设备上的新会话生效，不影响已打开的会话。",
+  "harness.support.unavailable": "这台设备上的此项设置不可用。",
+  "harness.support.failed": "无法确认更改。请检查设置后重试。",
   "harness.bootstrap.failed": "无法完成设置操作，请重试。",
   "plugins.sidebar.default": "默认",
   "lodyAgentConnections.addKey": "添加 API 密钥",

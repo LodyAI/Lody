@@ -1,30 +1,42 @@
 /**
  * Protocol-neutral core value types for Lody's V2-native Agent Domain.
  *
- * This module has zero runtime or type dependencies on `@agentclientprotocol/sdk`
- * or `acp-extension-core`. Wire drivers (`drivers/v2` and `drivers/v1`) translate
+ * Zero runtime or type dependencies on `@agentclientprotocol/sdk` or
+ * `acp-extension-core`. Wire drivers (`drivers/v2` and `drivers/v1`) translate
  * protocol frames into these canonical structures at the boundary.
  */
 
 /** Negotiated major ACP protocol version for a connection. */
 export type AgentProtocolVersion = 1 | 2;
 
-/** Opaque session identifier assigned by the upstream ACP agent on the wire. */
-export type AgentWireSessionId = string;
+/** Branded session identifier assigned by the upstream ACP agent on the wire. */
+export type AgentWireSessionId = string & { readonly __brand: 'AgentWireSessionId' };
+
+/** Tag an upstream wire session ID string with the `AgentWireSessionId` brand. */
+export const asAgentWireSessionId = (id: string): AgentWireSessionId => id as AgentWireSessionId;
 
 /**
  * Hierarchical session coordinates within a session tree.
- * Root sessions set `sessionId === rootSessionId` and `parentSessionId === null`.
- * Child subagent sessions reference both their immediate parent and root session.
+ * Discriminated by `kind` so root sessions cannot carry a parent and child
+ * sessions always carry a concrete `parentSessionId`.
  */
-export interface SessionScope {
-  readonly rootSessionId: AgentWireSessionId;
-  readonly sessionId: AgentWireSessionId;
-  readonly parentSessionId: AgentWireSessionId | null;
-}
+export type SessionScope =
+  | {
+      readonly kind: 'root';
+      readonly rootSessionId: AgentWireSessionId;
+      readonly sessionId: AgentWireSessionId;
+      readonly parentSessionId: null;
+    }
+  | {
+      readonly kind: 'child';
+      readonly rootSessionId: AgentWireSessionId;
+      readonly sessionId: AgentWireSessionId;
+      readonly parentSessionId: AgentWireSessionId;
+    };
 
 /** Construct a root `SessionScope` for a top-level wire session. */
 export const rootSessionScope = (sessionId: AgentWireSessionId): SessionScope => ({
+  kind: 'root',
   rootSessionId: sessionId,
   sessionId,
   parentSessionId: null,
@@ -35,86 +47,11 @@ export const childSessionScope = (
   parent: SessionScope,
   childSessionId: AgentWireSessionId
 ): SessionScope => ({
+  kind: 'child',
   rootSessionId: parent.rootSessionId,
   sessionId: childSessionId,
   parentSessionId: parent.sessionId,
 });
-
-/**
- * Explicit three-state field patch matching ACP v2 entity upsert semantics:
- * - `keep`: field omitted on the wire (`undefined`); retain stored value.
- * - `clear`: field explicitly set to `null`; clear optional stored value.
- * - `set`: field provided with a concrete value; replace stored value.
- */
-export type Patch<T> =
-  | { readonly kind: 'keep' }
-  | { readonly kind: 'clear' }
-  | { readonly kind: 'set'; readonly value: T };
-
-const KEEP_PATCH: Patch<never> = Object.freeze({ kind: 'keep' });
-const CLEAR_PATCH: Patch<never> = Object.freeze({ kind: 'clear' });
-
-/** Singleton `keep` patch (`undefined` on wire). */
-export const keepPatch = <T = never>(): Patch<T> => KEEP_PATCH;
-
-/** Singleton `clear` patch (`null` on wire). */
-export const clearPatch = <T = never>(): Patch<T> => CLEAR_PATCH;
-
-/** Construct a `set` patch with `value`. */
-export const setPatch = <T>(value: T): Patch<T> => ({ kind: 'set', value });
-
-/**
- * Lift a JSON-RPC optional/nullable wire property into a `Patch<T>`:
- * `undefined` -> `keep`, `null` -> `clear`, otherwise `set(value)`.
- */
-export const patchFromWire = <T>(value: T | null | undefined): Patch<T> => {
-  if (value === undefined) return KEEP_PATCH;
-  if (value === null) return CLEAR_PATCH;
-  return { kind: 'set', value };
-};
-
-/**
- * Lift a required or non-nullable optional wire property into a `Patch<T>`:
- * `undefined` -> `keep`, otherwise `set(value)`.
- */
-export const patchFromOptional = <T>(value: T | undefined): Patch<T> =>
-  value === undefined ? KEEP_PATCH : { kind: 'set', value };
-
-/** Apply a `Patch<T>` to a nullable/optional field value. */
-export const applyNullablePatch = <T>(current: T | null, patch: Patch<T>): T | null => {
-  switch (patch.kind) {
-    case 'keep':
-      return current;
-    case 'clear':
-      return null;
-    case 'set':
-      return patch.value;
-  }
-};
-
-/** Apply a `Patch<T>` to an optional field value (`clear` maps to `undefined`). */
-export const applyOptionalPatch = <T>(current: T | undefined, patch: Patch<T>): T | undefined => {
-  switch (patch.kind) {
-    case 'keep':
-      return current;
-    case 'clear':
-      return undefined;
-    case 'set':
-      return patch.value;
-  }
-};
-
-/** Apply a `Patch<T>` to a required field with fallback when `clear` arrives. */
-export const applyRequiredPatch = <T>(current: T, patch: Patch<T>, fallbackOnClear: T): T => {
-  switch (patch.kind) {
-    case 'keep':
-      return current;
-    case 'clear':
-      return fallbackOnClear;
-    case 'set':
-      return patch.value;
-  }
-};
 
 /**
  * Apply ACP v2 top-level key-level `_meta` patch semantics:
@@ -176,13 +113,16 @@ export const readLodyExtensionMeta = (
   return undefined;
 };
 
-/** Optional content block annotations. */
-export interface DomainAnnotations {
-  readonly audience?: readonly ('assistant' | 'user')[];
-  readonly lastModified?: string;
-  readonly priority?: number;
-  readonly meta?: Record<string, unknown> | null;
+/** Typed worktree origin descriptor passed at session setup when the adapter supports it. */
+export interface DomainWorktreeProject {
+  readonly version: 1;
+  readonly originProjectPath: string;
 }
+
+/** Typed goal control directive carried on a prompt submission. */
+export type DomainGoalControl =
+  | { readonly action: 'set'; readonly objective: string }
+  | { readonly action: 'resume' | 'pause' | 'clear' };
 
 /** Embedded resource payload inside a `resource` content block. */
 export type DomainEmbeddedResource =
@@ -209,7 +149,6 @@ export type DomainContentBlock =
   | {
       readonly type: 'text';
       readonly text: string;
-      readonly annotations?: DomainAnnotations;
       readonly meta?: Record<string, unknown> | null;
     }
   | {
@@ -217,14 +156,12 @@ export type DomainContentBlock =
       readonly data: string;
       readonly mimeType: string;
       readonly uri?: string | null;
-      readonly annotations?: DomainAnnotations;
       readonly meta?: Record<string, unknown> | null;
     }
   | {
       readonly type: 'audio';
       readonly data: string;
       readonly mimeType: string;
-      readonly annotations?: DomainAnnotations;
       readonly meta?: Record<string, unknown> | null;
     }
   | {
@@ -235,19 +172,16 @@ export type DomainContentBlock =
       readonly description?: string | null;
       readonly mimeType?: string | null;
       readonly size?: number | null;
-      readonly annotations?: DomainAnnotations;
       readonly meta?: Record<string, unknown> | null;
     }
   | {
       readonly type: 'resource';
       readonly resource: DomainEmbeddedResource;
-      readonly annotations?: DomainAnnotations;
       readonly meta?: Record<string, unknown> | null;
     }
   | {
       readonly type: 'skill';
       readonly name: string;
-      readonly argumentsText?: string;
       readonly meta?: Record<string, unknown> | null;
     };
 
@@ -297,6 +231,7 @@ export type CanonicalDiff =
       readonly kind: 'git_patch';
       readonly patch: string;
       readonly rootPath?: string;
+      readonly changes?: readonly CanonicalFileChange[];
       readonly meta?: Record<string, unknown> | null;
     };
 
@@ -317,10 +252,7 @@ export type DomainToolKind =
   | 'write'
   | 'mcp';
 
-/**
- * Full V2 tool call lifecycle status.
- * Includes V2's `paused` and `cancelled` states alongside the four V1 states.
- */
+/** Full V2 tool call lifecycle status. */
 export type DomainToolCallStatus =
   | 'pending'
   | 'in_progress'
@@ -329,18 +261,10 @@ export type DomainToolCallStatus =
   | 'failed'
   | 'cancelled';
 
-/** Whether a `DomainToolCallStatus` represents a terminal (settled) state. */
-export const isTerminalDomainToolStatus = (status: DomainToolCallStatus): boolean =>
-  status === 'completed' || status === 'failed' || status === 'cancelled';
-
 /** File/line location referenced by a tool call. */
 export interface DomainToolCallLocation {
   readonly path: string;
   readonly line?: number | null;
-  readonly startLine?: number;
-  readonly endLine?: number;
-  readonly startColumn?: number;
-  readonly endColumn?: number;
   readonly meta?: Record<string, unknown> | null;
 }
 
@@ -370,14 +294,13 @@ export interface DomainTerminalExitStatus {
 
 /** Single checklist entry inside an `items` plan. */
 export interface DomainPlanEntry {
-  readonly id?: string;
   readonly content: string;
   readonly priority: 'high' | 'medium' | 'low';
   readonly status: 'pending' | 'in_progress' | 'completed' | 'cancelled';
   readonly meta?: Record<string, unknown> | null;
 }
 
-/** Normalized plan document supporting item lists, markdown plans, and file URI plans. */
+/** Normalized plan document supporting item lists and markdown plans. */
 export type DomainPlanDocument =
   | {
       readonly type: 'items';
@@ -389,11 +312,6 @@ export type DomainPlanDocument =
       readonly planId: string;
       readonly content: string;
       readonly status?: 'delta' | 'completed';
-    }
-  | {
-      readonly type: 'file';
-      readonly planId: string;
-      readonly uri: string;
     };
 
 /**
@@ -429,19 +347,29 @@ export interface DomainConfigSelectChoice {
 
 /**
  * Protocol-neutral session configuration control.
- * Unifies V1 (`id`, `type: 'select' | 'boolean'`, `group`) and V2 (`configId`,
- * `type: 'id' | 'boolean'`, `groupId`) into one canonical model.
+ * Discriminated by `type` so `boolean` controls carry boolean values without
+ * dummy `options` and `select` controls always carry string values and choices.
  */
-export interface DomainConfigOption {
-  readonly configId: string;
-  readonly name: string;
-  readonly description?: string;
-  readonly category?: string;
-  readonly type: 'select' | 'boolean';
-  readonly currentValue: string | boolean;
-  readonly options: readonly DomainConfigSelectChoice[];
-  readonly meta?: Record<string, unknown> | null;
-}
+export type DomainConfigOption =
+  | {
+      readonly configId: string;
+      readonly name: string;
+      readonly description?: string;
+      readonly category?: string;
+      readonly type: 'boolean';
+      readonly currentValue: boolean;
+      readonly meta?: Record<string, unknown> | null;
+    }
+  | {
+      readonly configId: string;
+      readonly name: string;
+      readonly description?: string;
+      readonly category?: string;
+      readonly type: 'select';
+      readonly currentValue: string;
+      readonly options: readonly DomainConfigSelectChoice[];
+      readonly meta?: Record<string, unknown> | null;
+    };
 
 /** Advertised sign-in method descriptor normalized across V1 and V2 `authMethods`. */
 export interface DomainAuthMethod {
@@ -450,28 +378,7 @@ export interface DomainAuthMethod {
   readonly name: string;
   readonly description?: string;
   readonly args?: readonly string[];
-  readonly envVars?: readonly string[];
   readonly meta?: Record<string, unknown> | null;
-}
-
-/** Agent authentication snapshot reported by `auth/status` or `auth/status_update`. */
-export interface DomainAuthStatusSnapshot {
-  readonly state: 'authenticated' | 'unauthenticated' | 'expired' | 'unknown';
-  readonly accountLabel?: string;
-  readonly methodId?: string;
-  readonly methods?: readonly DomainAuthMethod[];
-  readonly meta?: Record<string, unknown> | null;
-}
-
-/** Per-model token/cost breakdown item. */
-export interface DomainModelUsageBreakdown {
-  readonly modelId: string;
-  readonly inputTokens: number;
-  readonly outputTokens: number;
-  readonly cachedReadTokens?: number;
-  readonly cachedWriteTokens?: number;
-  readonly thoughtTokens?: number;
-  readonly cost?: { readonly amount: number; readonly currency: string };
 }
 
 /** Session/turn token usage and context window telemetry. */
@@ -485,5 +392,4 @@ export interface DomainUsageBreakdown {
   readonly thoughtTokens?: number;
   readonly totalTokens?: number;
   readonly cost?: { readonly amount: number; readonly currency: string } | null;
-  readonly byModel?: readonly DomainModelUsageBreakdown[];
 }

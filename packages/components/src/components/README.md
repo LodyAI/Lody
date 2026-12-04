@@ -13,6 +13,10 @@ Child directories such as `sessions/`, `mobile/`, `chat/`, and `archive/` own th
 | Session controls    | [`shared/workdir-mode-selector.tsx`](shared/workdir-mode-selector.tsx), [`shared/session-relation-card.tsx`](shared/session-relation-card.tsx) | Selects workdir mode and navigates session provenance.           |
 | Conversation access | [`session-sharing.tsx`](session-sharing.tsx), [`sharing/`](sharing/)                                                                           | Presents team visibility and static sharing controls.            |
 
+## Workspace code warm-up
+
+After the workspace is ready, Web and the main Electron window [warm UI code](workspace-code-warmup.ts) one import per idle turn. Lazy page modules come from the [router](../lib/workspace-route-code.ts); independently split controls, editors and previews belong in the [surface list](workspace-surface-code.ts) for the layouts that use them. Warming code does not navigate, run route data loaders or mount the features. User navigation does not wait for the queue.
+
 ## About notices
 
 [`settings/open-source-attributions-dialog.tsx`](settings/open-source-attributions-dialog.tsx)

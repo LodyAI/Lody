@@ -203,8 +203,7 @@ import {
   E2EE_SESSION_FORK_PROTOCOL_VERSION,
   SORBET_CREDENTIALS_PROTOCOL_VERSION,
   SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
-  SORBET_HOST_SETTINGS_PROTOCOL_VERSION,
-  SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION,
+  SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
   SORBET_PROVIDERS_PROTOCOL_VERSION,
   SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
   SORBET_REMOTE_RPC_PROTOCOL_VERSION,
@@ -289,11 +288,11 @@ import {
   readHistoryEntry,
   type SessionBackend,
 } from '@/session/session-backend';
-import {
-  type ContentBlock,
+import type {
+  ContentBlock,
   RequestPermissionRequest,
   RequestPermissionResponse,
-} from '@agentclientprotocol/sdk';
+} from '@/agent/drivers/protocol-driver';
 import {
   publishCodeCollabFileIndexFlock,
   publishCodeCollabFileIndexSignalFlock,
@@ -763,7 +762,10 @@ export interface MessageHandlerConfig {
       Array<{ selector: string; providerId: string; modelId: string; displayName: string }>
     >;
     /** Machine-wide Sorbet Host settings; not bound to a config. */
-    getHostSettings: (signal?: AbortSignal) => Promise<SorbetHostSettings>;
+    getHostSettings: (
+      includeHarnessFeedback: boolean,
+      signal?: AbortSignal
+    ) => Promise<SorbetHostSettings>;
     updateHostSettings: (
       patch: SorbetHostSettingsUpdate,
       signal?: AbortSignal
@@ -4953,12 +4955,13 @@ export class MessageHandler {
             ? {
                 sorbetCredentials: SORBET_CREDENTIALS_PROTOCOL_VERSION,
                 sorbetProviders: SORBET_PROVIDERS_PROTOCOL_VERSION,
-                sorbetHostSettings: SORBET_HOST_SETTINGS_PROTOCOL_VERSION,
+                sorbetHostSettings: SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
                 ...(this.encryptedAttachments
                   ? {
                       sorbetCredentialsRemote: SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
                       sorbetProvidersRemote: SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
-                      sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION,
+                      sorbetHostSettingsRemote:
+                        SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
                     }
                   : {
                       [MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc]:
@@ -7589,12 +7592,13 @@ export class MessageHandler {
             ? {
                 sorbetCredentials: SORBET_CREDENTIALS_PROTOCOL_VERSION,
                 sorbetProviders: SORBET_PROVIDERS_PROTOCOL_VERSION,
-                sorbetHostSettings: SORBET_HOST_SETTINGS_PROTOCOL_VERSION,
+                sorbetHostSettings: SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
                 ...(this.encryptedAttachments
                   ? {
                       sorbetCredentialsRemote: SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
                       sorbetProvidersRemote: SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
-                      sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION,
+                      sorbetHostSettingsRemote:
+                        SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
                     }
                   : {
                       [MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc]:
@@ -9269,7 +9273,10 @@ export class MessageHandler {
             if (request.method === 'sorbet/host-settings-get') {
               return SorbetHostSettingsResultSchema.parse({
                 type: 'sorbet/host-settings-get',
-                settings: await this.sorbetCredentials.getHostSettings(signal),
+                settings: await this.sorbetCredentials.getHostSettings(
+                  request.params.includeHarnessFeedback === true,
+                  signal
+                ),
               });
             }
             return SorbetHostSettingsResultSchema.parse({
