@@ -526,10 +526,14 @@ SnapshotV7 = [
   ```text
   chunkDigest[i] = SHA-256("lody-e2ee/snapshot-chunk/v1\0" || u32be(i) || chunkBytes[i])
   ```
-- **Download budget enforcement (covering manifest and chunks)**:
-  1. Let `B` be the client's local download budget (at an authenticated position `p`: `(p + 1) * 4,096 B` upper bound, or local budget on unauthenticated email first-use). Derive `maxChunks = ceil(B / 2,097,152)` and cap the **manifest response itself** at `64 + maxChunks * 32` bytes before decoding.
+- **Download budget enforcement (covering transport receive, manifest, and chunks)**:
+  1. Let `B` be the client's local download budget:
+     - At an **authenticated checkpoint position `p`** — uniformly defined across all entry paths as `p = parentPosition + 1 = checkpointPosition` (for machine pairing, link invitation, and email anchor recovery, `p = checkpointPosition`; for account pairing, the client verifies the admission record against the MAC-pinned `admissionRecordHash`, walks `previousHash` strictly backward to the nearest `tag 13` checkpoint or genesis, and takes `p = parentPosition + 1 = checkpointPosition`): `B = (p + 1) * 4,096 B`.
+     - On **unauthenticated email-invitation first use** (which runs **after** `tag 1` commits, without an out-of-band checkpoint anchor): `B = EMAIL_FIRST_USE_SNAPSHOT_BUDGET_BYTES = 33,554,432` (**32 MiB**, `maxChunks = 16`, manifest cap `64 + 16 * 32 = 576 B`), and the unauthenticated suffix download after the latest checkpoint is capped at **`<= 128` records and `<= 8 MiB`** (one hot segment). If a server-advertised snapshot exceeds `B`, fail closed with `snapshot-budget-exceeded` (never raise `B` from server headers). Because `tag 1` has already been committed (so a new link invitation would fail as `replay`), recovery attaches an Admin-provided **out-of-band checkpoint anchor** `(genesisHash, checkpointPosition, checkpointHash)` pointing to the **nearest checkpoint before the original `tag 1` admission** (or genesis `0`): the client keeps its existing key material, request, device, and membership, unlocks `B = (p + 1) * 4,096 B`, replays from that checkpoint to verify its original `tag 1` admission (request, membership, and own device public keys), and catches up to the head without submitting a new `tag 1`.
+     - *Budget trade-off (email first use):* **16 MiB** (`8` chunks) matches the planning budget but rejects legitimate maximal 4,096-device workspaces (~14 MiB active) after ~4 years of device rotation; **64 MiB** (`32` chunks) doubles unauthenticated mobile DoS memory pressure (~2–3× wire size during CBOR decode). **32 MiB (Recommended)** covers a maximal 4,096-device workspace plus >10 years of retired-device and epoch history (~18 MiB headroom) while keeping unauthenticated first-use downloads bounded on mobile devices.
+     - Derive `maxChunks = ceil(B / 2,097,152)` and cap the **manifest response itself** at `64 + maxChunks * 32` raw bytes (`2 * (64 + maxChunks * 32)` hex chars; `<= 1,152` hex chars under the 32 MiB email budget) during receive, decompression, and parsing **before** decoding. See [checkpoint joins](snapshot-join.md#snapshot-read-interface-cloud-api) for the `cloud-api` read DTOs (`fromIndex`, `snapshotManifest`, `snapshotChunk`).
   2. After decoding the manifest, if `snapshotVersion > 7`, fail immediately with `upgrade-required` (NOT `unknown-version`) and enter the §4.5 authorization halt (`snapshotVersion < 7` fails with `unknown-version`). Otherwise require `0 < totalBytes <= B`, `chunkSize == 2,097,152`, `totalChunks = ceil(totalBytes / 2,097,152)`, and `chunkDigests.length == totalChunks * 32`.
-  3. As each chunk `i` arrives, require exact length (`2,097,152` for `i < totalChunks - 1`; `totalBytes - (totalChunks - 1) * 2,097,152` for `i == totalChunks - 1`), verify `chunkDigest[i]`, and track cumulative received bytes (never exceeding `totalBytes`).
+  3. As each chunk `i` arrives, enforce cumulative receive/decompression/parsing limits and encoded length (`<= 4 * ceil(expectedChunkBytes / 3)` base64 chars) **before** decoding, require exact decoded length (`2,097,152` for `i < totalChunks - 1`; `totalBytes - (totalChunks - 1) * 2,097,152` for `i == totalChunks - 1`), verify `chunkDigest[i]`, and track cumulative received bytes (never exceeding `totalBytes`).
   4. After all `totalChunks` chunks arrive (cumulative bytes `== totalBytes`), reassemble `snapshotBytes`, decode `SnapshotV7`, and atomically replace stored snapshot and anchor only after `stateDigest` matches.
 
 ---
@@ -788,30 +792,25 @@ ExecutionIntentV2SigningBytes =
 
 Signed with the device's `signingPublicKey` (ECDSA-P384/SHA-384 low-S, `96 B`, §2.4).
 
-**Canonical `contentDigest` (`32 B`) by intent kind:**
-All canonical JSON projections recursively omit `undefined` properties, rebuild each object with sorted keys via `Object.fromEntries`, serialize via `JSON.stringify` (compact UTF-8, no extra whitespace), and hash with `SHA-256` (`packages/shared/src/e2ee-execution-intent.ts` `canonicalIntentJson`). Because `Object.fromEntries` + `JSON.stringify` follows ECMAScript own-property enumeration order (`OrdinaryOwnPropertyKeys`), the emitted key order is:
-1. Canonical array-index keys — canonical base-10 integer strings `"0"` through `"4294967294"` (`0` to `2^32 - 2`, no leading zeros except `"0"`) — first, in **numeric ascending** order;
-2. All remaining keys in **UTF-16 code-unit ascending** order (`a < b`).
-- **`kind = 1` (`memberInput`) and `kind = 2` (`machineInput`)** (`packages/shared/src/e2ee-execution-intent.ts` `turnExecutionContent`):
-  Normalize `inputConfig` (legacy ACP config normalization + `SessionHistoryInputConfigSchema` parse), strip `resume` (or parse `queuedInputEvidence` when present), and hash:
-  ```text
-  SHA-256(utf8(canonicalJson({
-    v: 1,
-    input: <chosen input without resume, or parsed queuedInputEvidence>,
-    derivedFrom?: <present when set>,
-    scheduleRun?: <present when set>,
-  })))
-  ```
-- **`kind = 3` (`scheduleDeclaration`)** (`packages/shared/src/schedule-registry.ts` `scheduleDefinitionFingerprint`):
-  Validate `definition`, `prompt`, and optional `message`, strip cosmetic fields (`title`, `createdAt`, `updatedAt`, `createdBy`) from `definition`, and hash:
-  ```text
-  SHA-256(utf8(canonicalJson({
-    definition: <execution definition without title/createdAt/updatedAt/createdBy>,
-    prompt: <string>,
-    message?: <present when set>,
-  })))
-  ```
-*(Required test vectors: execution-intent vectors MUST start from raw input / schedule objects and derive `contentDigest` through these canonical JSON rules rather than supplying precomputed digests, and MUST cover key-order boundary cases: `"2"` before `"10"`, `"01"` (not an array index, sorted after array indices as a string), and `"4294967294"` (`2^32 - 2`, array index) vs `"4294967295"` (`2^32 - 1`, not an array index).)*
+**Scope boundary (cryptographic layer vs product-layer normalization):**
+This specification defines only the **cryptographic layer**: how a **pre-normalized** intent object is serialized to canonical JSON, hashed to `contentDigest`, and bound into `ExecutionIntentV2SigningBytes`. Product-layer normalization (input projection, legacy config conversion, signing-eligibility checks, and schedule definition parsing/validation) is non-cryptographic versioned product logic owned by `packages/shared` (`turnExecutionContent` / `isMemberSignableInput` in `packages/shared/src/e2ee-execution-intent.ts`, `queuedInputEvidence` in `packages/shared/src/session-input.ts`, and `scheduleDeclarationSubject` / `scheduleDefinitionFingerprint` in `packages/shared/src/schedule-registry.ts`) and verified by TypeScript unit tests.
+
+**Canonical JSON & Number Serialization:**
+Given a pre-normalized JSON object, canonical JSON (`canonicalIntentJson` / `canonicalScheduleJson`) performs a JSON round-trip (recursively omitting `undefined` object properties and turning non-finite numbers into `null`), rebuilds every plain object with sorted keys via `Object.fromEntries`, serializes via compact UTF-8 `JSON.stringify` (no extra whitespace), and computes `contentDigest = SHA-256(utf8(canonicalJson(obj)))`:
+1. **Key order (ECMAScript `OrdinaryOwnPropertyKeys`):**
+   - Canonical array-index keys — canonical base-10 integer strings `"0"` through `"4294967294"` (`0` to `2^32 - 2`, no leading zeros except `"0"`) — first, in **numeric ascending** order;
+   - All remaining keys in **UTF-16 code-unit ascending** order (`a < b`).
+2. **Number serialization (ECMAScript `Number::toString` / IEEE-754 binary64):** Every JSON number is represented as IEEE-754 binary64 (`Number`) and formatted per ECMAScript `Number::toString` (RFC 8785 / ES `JSON.stringify`). In particular, integers above `2^53 - 1` round to the nearest IEEE-754 binary64 value before formatting — for example, `1000000000000000128` MUST serialize as **`1000000000000000100`** — and `-0` serializes as `0`.
+
+**Subject fields and `contentDigest` (`32 B`) input shape by intent kind:**
+- **`kind = 1` (`memberInput`) and `kind = 2` (`machineInput`):**
+  - **Subject fields:** `targetMachineId` = target machine's `machineId` (non-empty); `scope` = `sessionId`; `messageId` = turn ID.
+  - **`contentDigest`:** `SHA-256(utf8(canonicalJson({ v: 1, input: <normalized turn input>, derivedFrom?: <present when defined>, scheduleRun?: <present when defined> })))`.
+- **`kind = 3` (`scheduleDeclaration`):**
+  - **Subject fields:** `targetMachineId = definition.machineId`; `scope = definition.scheduleId`; `messageId = manualRunKey ? "manual:" + manualRunKey : "definition"`.
+  - **`contentDigest`:** `SHA-256(utf8(canonicalJson({ definition: <normalized execution definition>, prompt: <string>, message?: <present when set> })))`.
+
+*(Required test vectors: independent cross-implementation vectors start from **pre-normalized** intent objects and verify canonical JSON serialization, `contentDigest`, and the ECDSA-P384 signature, covering key-order boundaries `"2"` before `"10"`, `"01"` after array indices, `"4294967294"` vs `"4294967295"`, and ECMAScript number rounding `1000000000000000128` → `1000000000000000100`.)*
 
 ### 14.2 Stored Intent Record (`170 B` / 227 Base64url Chars)
 
@@ -836,12 +835,23 @@ All objects below use ECDSA-P384/SHA-384 low-S (`96 B`, `192` lowercase hex char
 | Object | Domain (`ASCII + \0`) | Exact signed encoding after domain | Notes |
 | --- | --- | --- | --- |
 | **Epoch staging request** | `lody-e2ee/epoch-staging-request/v2\0` | UTF-8 `JSON.stringify(tuple)` where `tuple` is `["stage", workspaceId, genesisHex, epoch, commitmentHex, recordHashHex, recordHex, [[recipientDeviceIdHex, frameHex], ...]]` (1..4,096 rows sorted ascending by `recipientDeviceIdHex`; `recordHex` accepts tags 7, 8, 11, or **12**) or `["delete", workspaceId, genesisHex, epoch, commitmentHex, recordHashHex, occupiedEpoch, occupiedCommitmentHex]` | Replaces `v1` |
-| **Installation report** | `lody-e2ee/key-installed/v2\0` | `bodyBytes = encodeCbor([2, genesis(32), epoch(u32), recipientDeviceId(32), commitment(32), source, revision(uint)])`, where `source` is `[0, senderDeviceId(32), frameDigest(32)]` or `[1, recordHash(32)]`. Envelope is `encodeCbor([bodyBytes, deviceSignature(96)])` | Replaces `v1`; body version `1 -> 2` |
-| **Device credential binding** | `lody-e2ee/device-credential-binding/v2\0` | `genesis(32) || pairingSessionId(16) || deviceId(32) || credentialHash(32)` (`112 B` fixed) | Replaces `v1` |
-| **Machine offer** | `lody-e2ee/machine-offer/v2\0` | UTF-8 `JSON.stringify([accountId, workspaceId, genesisHash, membershipId, approverDeviceId, approverSigningPublicKey, checkpointPosition, checkpointHash, pairingSessionId, deploymentUrl, ingressUrl, expiresAt, token])` | See §16.1 |
-| **Machine bootstrap record** | `lody-e2ee/machine-bootstrap/v2\0` | UTF-8 `JSON.stringify([accountId, workspaceId, genesisHash, deviceId, machineId, deploymentUrl, ...(ingressUrl !== undefined ? [ingressUrl] : [])])` | Replaces `lody-e2ee-machine-bootstrap-v1` |
+| **Installation report** | `lody-e2ee/key-installed/v2\0` | `bodyBytes = encodeCbor([2, genesis(32), epoch(u32), recipientDeviceId(32), commitment(32), source, revision(uint)])`, where `source` is `[0, senderDeviceId(32), frameDigest(32)]` or `[1, recordHash(32)]`. Envelope is `encodeCbor([bodyBytes, deviceSignature(96)])` | Replaces `v1`; body version `1 -> 2`; outer envelope wraps `bodyBytes` as a CBOR `bstr` (unlike ledger records in §4.1 where `body` is an inline CBOR `array`) |
+| **Device credential binding** | `lody-e2ee/device-credential-binding/v2\0` | `genesis(32) || pairingSessionId(16) || deviceId(32) || credentialHash(32)` (`112 B` fixed) | Replaces `v1`; for member-join key packages (§18.1), `pairingSessionId` is `join-evidence/v1`'s `requestId` |
+| **Machine offer** | `lody-e2ee/machine-offer/v2\0` | UTF-8 `JSON.stringify([accountId, workspaceId, genesisHash, membershipId, approverDeviceId, approverSigningPublicKey, checkpointPosition, checkpointHash, pairingSessionId, deploymentUrl, ingressUrl, expiresAt, token])` | See §16.1; prepends raw domain bytes ending in literal `0x00` before `JSON.stringify(...)` |
+| **Machine bootstrap record** | `lody-e2ee/machine-bootstrap/v2\0` | UTF-8 `JSON.stringify([accountId, workspaceId, genesisHash, deviceId, machineId, deploymentUrl, ...(ingressUrl !== undefined ? [ingressUrl] : [])])` | Replaces `lody-e2ee-machine-bootstrap-v1`; signed by the **machine's own P-384 device key** (`deviceId`); prepends raw domain bytes ending in literal `0x00` before `JSON.stringify(...)` |
+| **Fork-claim resolution** | `lody-e2ee/fork-resolution/v1\0` | `bodyBytes = encodeCbor([1, workspaceIdUtf8(bstr 1..128), genesis(32), targetMachineDeviceId(32), resolverDeviceId(32), conflictSignerDeviceId(32), conflictPosition(uint), localHead(32), claimedHead(32), requestId(16)])`. Envelope is `encodeCbor([bodyBytes, deviceSignature(96)])` | See §15.1; signed by an active `kind = 0` personal device of the machine owner's membership; outer envelope wraps `bodyBytes` as a CBOR `bstr` |
 
 *Unsigned items (not in the table above)*: `browser-custody/writer.ts`'s `lody-e2ee/client-writer/v1` is a Web Locks lock name only (never signed), and `lody-e2ee/machine-summary/v2\0` (§16.1) is a display-only SHA-256 confirmation fingerprint (never signed), matching the proposal revision (`1cb0fe609`).
+
+### 15.1 Fork-Claim Resolution
+
+Per [proposal §9](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#9-fork-detection), a conflicting ledger claim from a device of the machine owner's own membership halts the machine from starting new inputs for that workspace until the owner resolves the conflict.
+
+- **Authentication and delivery:** After confirming the machine's chain (e.g., via safety codes), an active `personal` (`kind = 0`) device of the machine owner's membership signs a `ForkClaimResolutionV1` (`lody-e2ee/fork-resolution/v1\0`, §15 table) with its **ECDSA-P384 device signature** (`96 B`, §2.4) and delivers it over the machine's RPC / `MachineFlock` control channel. *Rationale:* fork-claim resolution is a leaf-level operational device message, consistent with the settled rule "composite signatures for control-plane authority, P-384 for leaf messages"; lifting a local machine halt is a live real-time action with no harvest-now-forge-later risk, works for both remote/headless and local machines, and cannot be forged by the hosted backend.
+- **Machine verification, conflict matching, and persistence (anti-replay):** While halted for normal inputs, the machine still accepts this single owner-authenticated control message, verifying ledger freshness, checking that `workspaceId`, `genesis`, and `targetMachineDeviceId` match its own workspace/device, checking that `resolverDeviceId` is an active `kind = 0` personal device of its own `ownerMembershipId` on its verified ledger, and verifying the ECDSA-P384 signature. The machine MUST match `(workspaceId, genesis, conflictSignerDeviceId, conflictPosition, localHead, claimedHead)` against its **currently pending** owner-membership conflicts and clear **only** that exact matching conflict:
+  - If the conflict was already resolved previously, re-delivering the signed resolution is idempotent (returns the prior resolution outcome) and MUST NOT clear any other pending conflict or resume execution.
+  - The machine resumes normal inputs **only when zero pending owner-membership conflicts remain** for that workspace.
+  - Each resolved conflict is persisted keyed by `(workspaceId, conflictSignerDeviceId, conflictPosition, localHead, claimedHead)` so that exact conflict never halts the machine again (even when a schedule declaration re-verifies it on its next run), while inputs carrying that conflicting claim remain permanently refused. (If safety-code comparison shows the *machine* itself is on the wrong fork, the owner resets/re-pairs the machine instead of issuing a resolution.)
 
 ---
 
@@ -887,6 +897,7 @@ SHA-256(utf8(JSON.stringify([
   material.protection,
 ])))
 ```
+- **NUL-byte serialization distinction:** Because `"lody-e2ee/machine-summary/v2\0"` is element `0` **inside** `JSON.stringify([...])`, `JSON.stringify` serializes `\0` as the 6-character ASCII JSON escape `\u0000` (`5c 75 30 30 30 30`), NOT a raw `0x00` byte. By contrast, `machine-offer/v2` and `machine-bootstrap/v2` (§15) prepend the raw domain string ending in a literal `0x00` byte **before** `utf8(JSON.stringify([...]))`. Both existing byte layouts are normative and MUST be preserved verbatim.
 
 ### 16.2 Same-Machine Handoff (`/e2ee/pairing` Local Socket, `version: 2`)
 
@@ -894,6 +905,11 @@ Carried over the same-user local control socket (never through the server):
 - **`prepare` request**: `{ version: 2, type: "prepare", machineId, accountId, workspaceId, genesisHash(64 hex), approverDeviceId(64 hex), approverSigningPublicKey(194 hex), checkpointPosition(uint), checkpointHash(64 hex), membershipId(32 hex), pairingSessionId(32 hex) }`. Drops `genesisRecordHex`.
 - **`prepare` response** (also used as `material` in `RemoteMachineStatus`): `{ ok: true, version: 2, type: "prepare", machineId, pairingSessionId(32 hex), deviceId(64 hex), possessionEvidenceHex(<= 32768 hex chars), credentialHash(64 hex), bindingSignature(192 hex), protection: "os-keystore" | "file" }`. The approving device extracts `KeyBundle` from `possessionEvidenceHex`, verifies both evidence signatures and `deviceId`, and computes `possessionDigest`.
 - **`activate` request**: `{ version: 2, type: "activate", machineId, accountId, workspaceId, genesisHash(64 hex), approverDeviceId(64 hex), approverSigningPublicKey(194 hex), checkpointPosition(uint), checkpointHash(64 hex), pairingSessionId(32 hex), machineDeviceId(64 hex) }`.
+- **Anchor rule for `activate`'s checkpoint fields and relationship to remote machine pairing (§16.1):**
+  - *Distinct transport paths:* Same-machine pairing (§16.2) uses the local socket (`prepare` → `activate`); remote machine pairing (§16.1) uses pasted `RemoteMachineOffer` commands and never sends a local `activate` request.
+  - *Trade-off for `activate`'s `(checkpointPosition, checkpointHash)`:* **(1) Echo `prepare`'s anchor and verify equality (Recommended)** vs **(2) Carry the desktop's latest checkpoint as an advisory hint that the CLI ignores**. Option (2) invites an implementation bug where a CLI jumps past its own `tag 4` admission record if a checkpoint landed between `prepare` and `activate`.
+  - *Normative rule:* `prepare` pins the CLI's join anchor `(checkpointPosition, checkpointHash)` for `pairingSessionId` (guaranteed at or before `tag 4` admission). `activate` MUST echo that exact `(checkpointPosition, checkpointHash)` (consistent with its other echoed binding fields `genesisHash`, `approverDeviceId`, `approverSigningPublicKey`, and `pairingSessionId`). The CLI MUST verify `activate.checkpointPosition == prepared.checkpointPosition` and `activate.checkpointHash == prepared.checkpointHash` (rejecting mismatches) and replay from that pinned `prepare` anchor to its own `tag 4` admission.
+  - *Unified invariant with §16.1:* Across both same-machine (§16.2) and remote (§16.1) pairing, the machine ALWAYS retains the anchor from the pairing's initial step (`prepare` for same-machine; the first `RemoteMachineOffer` command for remote, even when another personal device of the same member finishes an interrupted pairing with a newer command) and never advances its join anchor past its `tag 4` admission before verifying it.
 
 ---
 
@@ -946,6 +962,7 @@ PairingApprovalRowV2 = [
 ```
 
 - **Multi-workspace `approverDeviceId` rule**: because an approving physical device holds an independent key set (and therefore a distinct `deviceId`) per workspace, `approverDeviceId` in `PairingApprovalV2` is the approving device's `deviceId` for the **first row after sorting `rows` strictly ascending by `genesis(32)`** (matching existing multi-workspace pairing behavior). Each individual workspace's actual approving device is bound by that row's `admissionRecordHash` in that workspace's verified ledger. *(Required test vector: a 2-workspace approval where workspace 1 and workspace 2 have distinct `approverDeviceId`s.)*
+- **Anchor derivation from `admissionRecordHash`:** Because `PairingApprovalV2` authenticates `(genesis, admissionRecordHash)` without a checkpoint field, the joining device uses any server-provided locator hint only as an untrusted index, fetches the admission record and preceding records back to the nearest `tag 13` checkpoint (or genesis at `0`), verifies `recordHash == admissionRecordHash`, walks `previousHash` strictly backward to that `tag 13` (or genesis), adopts its `stateDigest` (or replays from genesis when `p == 0`), and computes the §7.2 snapshot download budget using the unified position `p = parentPosition + 1 = checkpointPosition` as `B = (p + 1) * 4,096 B`.
 - `approvalTag` (`32 B`) = `HMAC-SHA256(approvalKey, encodeDagCbor(PairingApprovalV2))`.
 
 ---
@@ -978,6 +995,7 @@ PairingApprovalRowV2 = [
     "bindingSignature": "<192 lowercase hex chars (96 B ECDSA-P384)>"
   }
   ```
+  - **`bindingSignature` input:** Computed under `lody-e2ee/device-credential-binding/v2\0` (§15) using the joining device's P-384 device key, with `pairingSessionId(16)` set to the `16`-byte `requestId` from `join-evidence/v1` (§5.2) (`genesis(32) || requestId(16) || deviceId(32) || credentialHash(32)`).
 
 ### 18.2 Machine-Sharing Policy Frame (`v4`)
 
@@ -1016,7 +1034,8 @@ PairingApprovalRowV2 = [
       sessions,           // [14] array(0..4096) of [sessionIdUtf8, audience, 1]
     ]
     ```
-    - **`sessions` sorting and deduplication** (`packages/e2ee-core/src/internal/machine-sharing.ts` `sessionSet`): each element is `[sessionIdUtf8(bstr 1..256), audience, 1]`, where `audience` is `0` (`team`) or `userIdUtf8` (`bstr 1..256`). Compute each row's full composite ASCII sort key `hex(sessionIdUtf8) + ":" + (audience === 0 ? "0" : "1" + hex(userIdUtf8))` and compare keys by ASCII code-unit order (`a < b`). Rows MUST be strictly ascending under this composite key with no duplicates. For example, under `team` (`0`), session ID `"aa"` (`"6161:0"`) sorts **before** `"a"` (`"61:0"`) because `'6' (0x36) < ':' (0x3a)`.
+    - **`projects` (`[9]`) sorting and deduplication**: each element is a `bstr(1..256)` UTF-8 project ID, sorted **strictly ascending by raw unsigned bytewise lexicographic order** with no duplicates.
+    - **`sessions` (`[14]`) sorting and deduplication** (`packages/e2ee-core/src/internal/machine-sharing.ts` `sessionSet`): each element is `[sessionIdUtf8(bstr 1..256), audience, 1]`, where `audience` is `0` (`team`) or `userIdUtf8` (`bstr 1..256`). Compute each row's full composite ASCII hex sort key `hex(sessionIdUtf8) + ":" + (audience === 0 ? "0" : "1" + hex(userIdUtf8))` and compare keys by ASCII code-unit order (`a < b`). Rows MUST be strictly ascending under this composite key with no duplicates. For example, under `team` (`0`), session ID `"aa"` (`"6161:0"`) sorts **before** `"a"` (`"61:0"`) because `'6' (0x36) < ':' (0x3a)`. *(Unlike `projects`, `sessions` uses this composite ASCII hex sort key rather than raw bytewise order.)*
 - **Receiver verification order** (all binding, signer-equality, and version checks MUST run **before** composite signature verification, preserving `readPolicyFrame` / `openMachineSharingPolicy` invariants so an old generation's policy can never authorize a re-paired generation):
   1. Verify `machineGeneration` against the current verified ledger (`requireMachineSharingGeneration`: active machine binding matches `binding.machineId`, `binding.ownerMembershipId`, and `binding.generation`).
   2. Compute `digest = SHA-256(frame)` and require `digest == expectedHead.digest`.
@@ -1132,6 +1151,7 @@ JSON objects with unpadded base64url strings (`^[A-Za-z0-9_-]+$`):
 | `lody-e2ee/machine-offer/v2\0` | B | Remote machine pairing offer signature prefix |
 | `lody-e2ee/machine-summary/v2\0` | B | Machine pairing confirmation summary SHA-256 tag |
 | `lody-e2ee/machine-bootstrap/v2\0` | B | Machine bootstrap record signature prefix |
+| `lody-e2ee/fork-resolution/v1\0` | B | Fork-claim resolution device signature prefix |
 | `lody-e2ee/pair-check/v1\0` | B | Pairing string checksum SHA-256 prefix (unchanged) |
 | `lody-e2ee/pair/v1\0` | B | Account pairing HKDF-SHA-256 salt (unchanged) |
 | `lody-e2ee/pair-request/v2` *(CBOR `tstr`, no NUL)* | B | Account pairing request v2 tuple tag |
