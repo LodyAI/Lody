@@ -13,7 +13,7 @@ import {
   epochHistoryPacket,
   type LedgerView,
 } from '../ledger';
-import { deviceTransportKey } from '../ledger/replay';
+import { deviceHasTransportKey } from '../ledger/replay';
 import { verifySignature } from '../foundation/signature';
 
 /** SHA-256 hex digest used to name envelope frames and reports. */
@@ -164,8 +164,15 @@ export function checkLocalPublication(
       return yield* invalid();
     const decoded = yield* decodeRecord(record);
     // Installation reports name the recipient by its Ed25519 transport key.
-    const signer = Result.getOrUndefined(deviceTransportKey(view, decoded.body.signer));
-    if (!signer || keyId(signer.toBytes()) !== c.recipient) return yield* invalid();
+    // By digest: a restored view keeps only the digest of a retired device's key.
+    const recipient = Result.getOrUndefined(
+      signingPublicKey(Uint8Array.from(c.recipient.match(/../g) ?? [], (x) => parseInt(x, 16)))
+    );
+    if (
+      !recipient ||
+      !Result.getOrElse(deviceHasTransportKey(view, decoded.body.signer, recipient), () => false)
+    )
+      return yield* invalid();
     const b = decoded.body;
     const commitment =
       b.type === 'genesis'

@@ -1,19 +1,20 @@
 import { createECDH, createHash, createPrivateKey, createPublicKey, verify } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { getPublicKey } from '@noble/ed25519';
+import { getPublicKey, Point as EdPoint } from '@noble/ed25519';
 import { hkdf } from '@noble/hashes/hkdf.js';
 import { hmac } from '@noble/hashes/hmac.js';
 import { shake256 } from '@noble/hashes/sha3.js';
 import { sha512 } from '@noble/hashes/sha2.js';
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import { Effect, Result } from 'effect';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   COMPOSITE_LABEL,
   COMPOSITE_SIGNATURE_BYTES,
   compositeMessageRepresentative,
   signComposite,
   verifyComposite,
+  verifyCompositeSync,
 } from '../src/internal/crypto/composite-signature';
 import {
   CONTROL_PUBLIC_KEY_BYTES,
@@ -312,7 +313,7 @@ describe('P-384 and transport key derivation', () => {
       controlPublicKey: a.controlPublicKey,
       signingPublicKey: a.signingPublicKey,
       encryptionPublicKey: deriveXWingPublicKey(ENCRYPTION_SEED),
-      transportPublicKey: new Uint8Array(32),
+      transportPublicKey: getPublicKey(TRANSPORT_SEED),
     };
     const invalid = (input: Record<string, unknown>) =>
       Result.isFailure(deviceKeyBundle({ ...base, ...input }));
@@ -324,6 +325,37 @@ describe('P-384 and transport key derivation', () => {
     expect(invalid({ controlPublicKey: a.controlPublicKey.subarray(0, 2048) })).toBe(true);
     expect(invalid({ encryptionPublicKey: new Uint8Array(1216).fill(0xff) })).toBe(true);
     expect(invalid({ transportPublicKey: new Uint8Array(31) })).toBe(true);
+  });
+
+  it('admits only transport keys every rotation can address: canonical prime-order Ed25519 points', async () => {
+    const a = await keys();
+    const base = {
+      controlPublicKey: a.controlPublicKey,
+      signingPublicKey: a.signingPublicKey,
+      encryptionPublicKey: deriveXWingPublicKey(ENCRYPTION_SEED),
+    };
+    const admitted = (transportPublicKey: Uint8Array) =>
+      Result.isSuccess(deviceKeyBundle({ ...base, transportPublicKey }));
+    expect(admitted(getPublicKey(TRANSPORT_SEED))).toBe(true);
+    const le = (value: bigint) => fromHex(value.toString(16).padStart(64, '0')).reverse();
+    const p = 2n ** 255n - 19n;
+    // Identity (y = 1) and the order-4 point (y = 0): small order.
+    expect(admitted(le(1n))).toBe(false);
+    expect(admitted(new Uint8Array(32))).toBe(false);
+    // y = p + 1 is the identity again, but not canonically encoded (y >= p).
+    expect(admitted(le(p + 1n))).toBe(false);
+    // x = 0 with the sign bit set (the non-canonical encoding of the identity).
+    const negativeZero = le(1n);
+    negativeZero[31]! |= 0x80;
+    expect(admitted(negativeZero)).toBe(false);
+    // y = 2 has no x on the curve.
+    expect(admitted(le(2n))).toBe(false);
+    // A valid point plus an order-8 torsion component is outside the prime-order subgroup.
+    const torsion = EdPoint.fromBytes(
+      fromHex('c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a')
+    );
+    const mixed = EdPoint.fromBytes(getPublicKey(TRANSPORT_SEED)).add(torsion);
+    expect(admitted(mixed.toBytes())).toBe(false);
   });
 });
 
@@ -359,6 +391,37 @@ describe('composite control signature (RFC 10073 id-MLDSA65-ECDSA-P384-SHA512)',
         'bad-signature'
       );
     }
+  });
+
+  it('caches a successful asynchronous verification only for the bytes it verified, even if the caller rewrites them during the WebCrypto wait', async () => {
+    const k = await keys();
+    const original = text('ledger record body: genuine');
+    const forged = text('ledger record body: FORGED!');
+    const signature = await Effect.runPromise(
+      signComposite({ signatureSeed: SEED, controlP384Key: k.controlP384Key }, LEDGER_CTX, original)
+    );
+    const message = original.slice();
+    const subtle = globalThis.crypto.subtle;
+    const importKey = subtle.importKey.bind(subtle);
+    // The P-384 component waits on WebCrypto; the caller rewrites its buffer meanwhile.
+    const spy = vi.spyOn(subtle, 'importKey').mockImplementationOnce(((
+      ...args: Parameters<SubtleCrypto['importKey']>
+    ) => {
+      message.set(forged);
+      return importKey(...args);
+    }) as SubtleCrypto['importKey']);
+    try {
+      await Effect.runPromise(verifyComposite(k.controlPublicKey, LEDGER_CTX, message, signature));
+    } finally {
+      spy.mockRestore();
+    }
+    expect(message).toEqual(forged);
+    expect(
+      Result.isFailure(verifyCompositeSync(k.controlPublicKey, LEDGER_CTX, forged, signature))
+    ).toBe(true);
+    expect(
+      Result.isSuccess(verifyCompositeSync(k.controlPublicKey, LEDGER_CTX, original, signature))
+    ).toBe(true);
   });
 
   it('signs over M′ with the label as ML-DSA context and verifies only intact signatures', async () => {

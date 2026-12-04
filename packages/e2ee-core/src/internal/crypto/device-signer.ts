@@ -20,12 +20,13 @@ import { SIGNATURE_SEED_BYTES } from './pq-signature-wasm';
 export interface DeviceKeySigner {
   readonly deviceId: Uint8Array<ArrayBuffer>;
   readonly keyBundle: DeviceKeyBundle;
-  /** Composite ML-DSA-65 + ECDSA-P384 signature over `message` with the object domain as `ctx`. */
+  /** Composite ML-DSA-65 + ECDSA-P384 signature over `message` with the object domain as `ctx`.
+   * Fails with ContentError `closed` once the owner closed the signer. */
   signControl(
     ctx: Uint8Array,
     message: Uint8Array
   ): Effect.Effect<Uint8Array<ArrayBuffer>, ContentError>;
-  /** Low-S ECDSA-P384 device signature over `domain || encoding`. */
+  /** Low-S ECDSA-P384 device signature over `domain || encoding`; `closed` after close. */
   signDevice(
     domain: Uint8Array,
     encoding: Uint8Array
@@ -33,6 +34,15 @@ export interface DeviceKeySigner {
 }
 
 const signFailed = () => new ContentError({ code: 'sign-failed' });
+/** The owner closed this signer: its private handles are gone. */
+const closedSigner = () => new ContentError({ code: 'closed' });
+const copyBundle = (bundle: DeviceKeyBundle): DeviceKeyBundle =>
+  Object.freeze({
+    controlPublicKey: new Uint8Array(bundle.controlPublicKey),
+    signingPublicKey: new Uint8Array(bundle.signingPublicKey),
+    encryptionPublicKey: new Uint8Array(bundle.encryptionPublicKey),
+    transportPublicKey: new Uint8Array(bundle.transportPublicKey),
+  }) as DeviceKeyBundle;
 
 /**
  * Builds a signer from a device's signature seed and the public halves of its
@@ -82,7 +92,7 @@ export function makeDeviceKeySigner(input: {
       (owned) => Effect.sync(() => owned.fill(0))
     );
     const keys = yield* deriveSignatureKeys(seed);
-    const keyBundle = yield* Effect.fromResult(
+    const ownBundle = yield* Effect.fromResult(
       deviceKeyBundle({
         controlPublicKey: keys.controlPublicKey,
         signingPublicKey: keys.signingPublicKey,
@@ -90,34 +100,59 @@ export function makeDeviceKeySigner(input: {
         transportPublicKey: input.transportPublicKey,
       })
     );
+    // The private handles are reachable only through `live`. Closing the Scope
+    // drops them before the seed is wiped, so a borrowed signer refuses to sign
+    // afterwards instead of keeping a usable WebCrypto key alive.
+    let live:
+      | {
+          readonly seed: Uint8Array;
+          readonly controlP384Key: CryptoKey;
+          readonly deviceP384Key: CryptoKey;
+        }
+      | undefined = {
+      seed,
+      controlP384Key: keys.controlP384Key,
+      deviceP384Key: keys.deviceP384Key,
+    };
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        live = undefined;
+      })
+    );
+    const borrowed = () => (live ? Effect.succeed(live) : Effect.fail(closedSigner()));
+    // Verification uses the signer's own bundle; callers get an independent copy.
     const signer: DeviceKeySigner = Object.freeze({
-      deviceId: deviceIdOf(keyBundle),
-      keyBundle,
+      deviceId: deviceIdOf(ownBundle),
+      keyBundle: copyBundle(ownBundle),
       signControl: (ctx: Uint8Array, message: Uint8Array) =>
-        signComposite(
-          { signatureSeed: seed, controlP384Key: keys.controlP384Key },
-          ctx,
-          message
-        ).pipe(
-          Effect.flatMap((signature) =>
-            Result.isSuccess(
-              verifyCompositeSync(keyBundle.controlPublicKey, ctx, message, signature)
-            )
-              ? Effect.succeed(signature)
-              : Effect.fail(signFailed())
-          ),
-          Effect.mapError(() => signFailed())
+        Effect.flatMap(borrowed(), (owned) =>
+          signComposite(
+            { signatureSeed: owned.seed, controlP384Key: owned.controlP384Key },
+            ctx,
+            message
+          ).pipe(
+            Effect.flatMap((signature) =>
+              Result.isSuccess(
+                verifyCompositeSync(ownBundle.controlPublicKey, ctx, message, signature)
+              )
+                ? Effect.succeed(signature)
+                : Effect.fail(signFailed())
+            ),
+            Effect.mapError(() => signFailed())
+          )
         ),
       signDevice: (domain: Uint8Array, encoding: Uint8Array) =>
-        signDeviceP384(keys.deviceP384Key, domain, encoding).pipe(
-          Effect.flatMap((signature) =>
-            Result.isSuccess(
-              verifyDeviceP384Sync(keyBundle.signingPublicKey, domain, encoding, signature)
-            )
-              ? Effect.succeed(signature)
-              : Effect.fail(signFailed())
-          ),
-          Effect.mapError(() => signFailed())
+        Effect.flatMap(borrowed(), (owned) =>
+          signDeviceP384(owned.deviceP384Key, domain, encoding).pipe(
+            Effect.flatMap((signature) =>
+              Result.isSuccess(
+                verifyDeviceP384Sync(ownBundle.signingPublicKey, domain, encoding, signature)
+              )
+                ? Effect.succeed(signature)
+                : Effect.fail(signFailed())
+            ),
+            Effect.mapError(() => signFailed())
+          )
         ),
     });
     return signer;

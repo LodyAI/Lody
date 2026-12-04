@@ -16,6 +16,7 @@ import { sqliteSubmissionJournal } from '@lody/e2ee-core/adapters/node-sqlite';
 import * as SubmissionFixture from '../submission/fixture';
 import { createHash } from 'node:crypto';
 import { p384 } from '@noble/curves/nist.js';
+import { Point as EdPoint } from '@noble/ed25519';
 import {
   admitDeviceOperation,
   admitMemberOperation,
@@ -39,6 +40,7 @@ import { encodeCbor, type CborValue } from '../../src/internal/foundation/cbor';
 import { keyId } from '../../src/internal/foundation/identifiers';
 import * as Ledger from '@lody/e2ee-core/protocol';
 import { keyBundleCbor, kindTag } from '../../src/internal/ledger/records';
+import { HPKE_CT_BYTES, HPKE_ENC_BYTES, epochHpkeAad } from '../../src/internal/crypto/hpke';
 
 const ok = <A, E>(r: Result.Result<A, E>): A => Result.getOrThrow(r);
 const filled = (n: number, size = 32) => new Uint8Array(size).fill(n);
@@ -204,6 +206,29 @@ describe('strict records and caller-pinned chain', () => {
       expect(actual.failure.position).toBe(expected.failure.position);
     }
     expect(comparable(view)).toEqual(comparable(ok(o.verify())));
+  });
+
+  it('reports malformed CBOR at a cooperative batch boundary with the same positioned error as synchronous replay', async () => {
+    const o = org();
+    o.append(owner, o.join(bob, 11));
+    for (let index = 0; index < 40; index++) o.append(owner, [3, id(11), index % 2 ? 2 : 1]);
+    const input = { anchor: o.anchor, records: o.records, checkpoint: checkpoint(o.records) };
+    // Record 31 closes the first batch of 32: the async path needs its hash as an intermediate endpoint.
+    const bad = o.records.map((row) => new Uint8Array(row));
+    bad[31] = bad[31]!.subarray(0, bad[31]!.length - 1);
+    const expected = Ledger.verifyLedger({ ...input, records: bad });
+    const actual = await Effect.runPromise(
+      Effect.result(
+        Ledger.verifyLedgerEffect({ ...input, records: bad }).pipe(
+          Effect.mapError((error) => ({ mapped: true as const, error }))
+        )
+      )
+    );
+    expect(Result.isFailure(expected) && expected.failure.position).toBe(31);
+    expect(Result.isFailure(actual) && actual.failure).toEqual({
+      mapped: true,
+      error: Result.isFailure(expected) ? expected.failure : undefined,
+    });
   });
 
   it('hashes the body under rec/v2 and accepts the composite signature only under sig/v2', () => {
@@ -838,6 +863,26 @@ describe('verified view is a runtime boundary', () => {
         Ledger.extendLedger(view, [good], { head: Ledger.hashRecordBytes(good), length: 2 })
       ).inspectState().epoch.number
     ).toBe(1);
+  });
+  it('inspection returns detached keys: rewriting an inspected control key cannot let another key sign as that device', () => {
+    const o = org();
+    const view = ok(o.verify());
+    const inspected = view.inspectState().devices.get(keyId(owner.raw))!;
+    inspected.keyBundle.controlPublicKey.set(attacker.bundle.controlPublicKey);
+    inspected.keyBundle.transportPublicKey.fill(0);
+    expect(view.inspectState().devices.get(keyId(owner.raw))!.keyBundle).toEqual(owner.bundle);
+    const op = [7, 1, filled(21), filled(30, 72)];
+    // Body names the owner's deviceId; the composite signature is the attacker's.
+    const forged = signed([view.head.toBytes(), owner.pk, op], attacker);
+    expect(
+      code(Ledger.extendLedger(view, [forged], { head: Ledger.hashRecordBytes(forged), length: 2 }))
+    ).toBe('bad-signature');
+    const genuine = signed([view.head.toBytes(), owner.pk, op], owner);
+    expect(
+      code(
+        Ledger.extendLedger(view, [genuine], { head: Ledger.hashRecordBytes(genuine), length: 2 })
+      )
+    ).toBe('accepted');
   });
   it('refuses structural/prototype clones and cannot expose a constructor to mint trusted state', () => {
     const o = org();
@@ -1781,9 +1826,14 @@ describe('authenticated snapshot migration reproduction', () => {
     expect(Result.isFailure(encodeSnapshotCbor(new Array(16385).fill(null)))).toBe(true);
     const o = org(),
       data = endorsed(ok(o.verify()));
+    // The receiver's download budget bounds the bytes; there is no fixed total.
     expect(
       code(
-        Snapshots.verifyLedgerSnapshot({ ...data, snapshot: new Uint8Array(2 * 1024 * 1024 + 1) })
+        Snapshots.verifyLedgerSnapshot({
+          ...data,
+          snapshot: new Uint8Array(2 * 1024 * 1024 + 1),
+          budget: 2 * 1024 * 1024,
+        })
       )
     ).toBe('oversize');
     expect(Result.isFailure(encodeCbor(Array.from({ length: 33 }, () => null)))).toBe(true);
@@ -2509,7 +2559,7 @@ describe('retained verified state', () => {
     );
   });
 
-  it('computes stateDigest and exports retained state when active device keys exceed 2 MiB', () => {
+  it('round-trips retained state and an endorsed snapshot of 600 active devices (over 2 MiB): only a download budget bounds a snapshot', () => {
     const o = org();
     o.append(owner, o.device(phone, 0));
     const base = ok(Ledger.exportVerifiedState(ok(o.verify())));
@@ -2547,7 +2597,8 @@ describe('retained verified state', () => {
       control.set(mark(filled(0x11, 1952), 1));
       control.set(nextPoint(), 1952);
       const signing = nextPoint();
-      const transport = mark(filled(0x44, 32), 5);
+      // Distinct prime-order Ed25519 points: admission requires a strict transport key.
+      const transport = EdPoint.BASE.multiply(BigInt(i + 2)).toBytes();
       const enc = new Uint8Array(baseEnc);
       enc[0] = i & 0xff;
       enc[1] = (i >> 8) & 0x07;
@@ -2601,7 +2652,57 @@ describe('retained verified state', () => {
     );
     const roundtripped = ok(Ledger.restoreVerifiedState(exported));
     expect(roundtripped.inspectState().devices.size).toBe(rows.length);
-    expect(code(Snapshots.prepareLedgerSnapshot(restored, publicKey(owner)))).toBe('oversize');
+    // Device rows and key columns alone exceed the 2 MiB of one §7.2 chunk.
+    const data = endorsed(restored);
+    expect(data.snapshot.byteLength).toBeGreaterThan(2 * 1024 * 1024);
+    const joined = ok(Snapshots.verifyLedgerSnapshot(data));
+    expect(joined.inspectState().devices.size).toBe(rows.length);
+    expect(hex(ok(Snapshots.ledgerStateDigest(joined)))).toBe(hex(exported.stateDigest));
+    expect(
+      code(Snapshots.verifyLedgerSnapshot({ ...data, budget: data.snapshot.byteLength }))
+    ).toBe('accepted');
+    expect(
+      code(Snapshots.verifyLedgerSnapshot({ ...data, budget: data.snapshot.byteLength - 1 }))
+    ).toBe('oversize');
+  });
+
+  it('authenticates a staged group from a since-revoked publisher identically before and after restart', () => {
+    const f = envelopeFixture(0);
+    // The owner's phone publishes epoch 1, then the owner revokes the phone.
+    f.append([7, 1, filled(61), filled(62, 72)], f.phone);
+    const record = f.records().at(-1)!;
+    f.append([5, f.phone.deviceId.toBytes()]);
+    const live = f.view();
+    const restarted = ok(Ledger.restoreVerifiedState(ok(Ledger.exportVerifiedState(live))));
+    const frame = (sender: TestDevice) => {
+      const aad = ok(
+        epochHpkeAad({
+          genesis: live.genesis,
+          epoch: ok(Bytes.epochNumber(1)),
+          sender: sender.publicKey,
+          recipient: f.owner.publicKey,
+        })
+      );
+      const unsigned = new Uint8Array([...aad, ...new Uint8Array(HPKE_ENC_BYTES + HPKE_CT_BYTES)]);
+      const signature = sender.signBytes(new Uint8Array([...domain('epoch-env/v2'), ...unsigned]));
+      return new Uint8Array([...unsigned, ...signature]);
+    };
+    const group = (sender: TestDevice): EpochKeys.EpochStagedGroup => ({
+      genesis: hex(live.genesis),
+      epoch: 1,
+      commitment: keyId(filled(61)),
+      recordHash: hex(Ledger.hashRecordBytes(record)),
+      record,
+      envelopes: [{ recipient: keyId(f.owner.raw), frame: frame(sender) }],
+    });
+    for (const view of [live, restarted]) {
+      const authenticated = ok(EpochKeys.authenticateEpochStagedGroup(view, group(f.phone)));
+      expect(keyId(authenticated.sender.toBytes())).toBe(keyId(f.phone.raw));
+      // Frames claiming another sender never match the publisher's recorded key digest.
+      expect(code(EpochKeys.authenticateEpochStagedGroup(view, group(f.owner)))).not.toBe(
+        'accepted'
+      );
+    }
   });
 
   it('keeps every author and original epoch publication for pending workflows', () => {

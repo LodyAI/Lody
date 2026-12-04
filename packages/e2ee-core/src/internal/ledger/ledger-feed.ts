@@ -39,7 +39,6 @@ import {
   type VerifiedViewSnapshotTrust,
 } from './snapshot';
 
-const MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024;
 const fail = (code: LedgerFeedError['code']) => new LedgerFeedError({ code });
 const fromStore = (error: LocalStoreError) =>
   fail(
@@ -147,7 +146,7 @@ const verifyOrigin = (anchor: Bytes.GenesisHash, origin: LedgerFeedOrigin) =>
       if (
         !(source.bytes instanceof Uint8Array) ||
         source.bytes.length < 1 ||
-        source.bytes.length > MAX_SNAPSHOT_BYTES ||
+        source.bytes.length > MAX_RETAINED_STATE_BYTES ||
         !validLedgerOffset(source.offset)
       )
         throw fail('invalid-frame');

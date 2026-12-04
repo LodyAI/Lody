@@ -112,17 +112,34 @@ export function verifyComposite(
   signature: unknown
 ): Effect.Effect<void, ValidationError | NativeSignatureError> {
   return Effect.gen(function* () {
+    // One owned copy before any check or native wait: both components and the
+    // success cache key describe exactly these bytes, whatever a caller does
+    // with its buffers while WebCrypto runs.
+    const key =
+      controlPublicKey instanceof Uint8Array && controlPublicKey.length === CONTROL_PUBLIC_KEY_BYTES
+        ? new Uint8Array(controlPublicKey)
+        : null;
+    const sig =
+      signature instanceof Uint8Array && signature.length === COMPOSITE_SIGNATURE_BYTES
+        ? new Uint8Array(signature)
+        : null;
+    return yield* verifyOwnedComposite(key, new Uint8Array(ctx), new Uint8Array(message), sig);
+  });
+}
+
+const verifyOwnedComposite = (
+  controlPublicKey: Uint8Array | null,
+  ctx: Uint8Array,
+  message: Uint8Array,
+  signature: Uint8Array | null
+): Effect.Effect<void, ValidationError | NativeSignatureError> =>
+  Effect.gen(function* () {
     if (
-      !(controlPublicKey instanceof Uint8Array) ||
-      controlPublicKey.length !== CONTROL_PUBLIC_KEY_BYTES ||
+      !controlPublicKey ||
       !p384PublicKeyValid(controlPublicKey.subarray(MLDSA65_PUBLIC_KEY_BYTES))
     )
       return yield* Effect.fail(new ValidationError({ code: 'invalid-key' }));
-    if (
-      !(signature instanceof Uint8Array) ||
-      signature.length !== COMPOSITE_SIGNATURE_BYTES ||
-      !p384SignatureValid(signature.subarray(MLDSA65_SIGNATURE_BYTES))
-    )
+    if (!signature || !p384SignatureValid(signature.subarray(MLDSA65_SIGNATURE_BYTES)))
       return yield* Effect.fail(new ValidationError({ code: 'bad-signature' }));
     const representative = compositeMessageRepresentative(ctx, message);
     if (!representative) return yield* Effect.fail(new ValidationError({ code: 'bad-signature' }));
@@ -142,7 +159,6 @@ export function verifyComposite(
     );
     remember(tupleId(controlPublicKey, ctx, message, signature));
   });
-}
 
 /**
  * Synchronous form of {@link verifyComposite} for pure replay: ML-DSA-65 in
