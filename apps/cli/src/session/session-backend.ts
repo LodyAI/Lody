@@ -28,7 +28,7 @@ import {
 } from '@lody/shared/session-data';
 import type { LoroDocumentManager, SessionDocument } from '@/lib/loro/doc';
 import type { AcpSessionNotification, MessageContent, ModelInfo, SessionId } from '@lody/shared';
-import { selectTranscriptTail, type SessionSnapshot } from '@lody/shared/session-data';
+import type { SessionSnapshot } from '@lody/shared/session-data';
 import {
   readDispatchHistory,
   readDispatchSelection,
@@ -64,6 +64,8 @@ export interface SessionBackend {
   ) => Promise<import('@lody/shared').ReplayPromptResult>;
   /** The last `limit` visible turns; `hasMore` when an earlier visible turn exists. */
   readonly readHistoryTranscript?: (options: { limit?: number; reverse?: boolean }) => Promise<{
+    /** Visible turns in all, when the reader knows them without reading every turn. */
+    total?: number;
     hasMore: boolean;
     positions: number[];
     entries: SessionHistoryInput[];
@@ -293,16 +295,6 @@ class LoroSessionBackend implements SessionBackend {
   }
 
   /** Reads back from the tail only as far as the limit needs. */
-  async readHistoryTranscript(options: { limit?: number; reverse?: boolean }) {
-    const { writer } = this.sessionDoc.sessionData;
-    const selected = await selectTranscriptTail(
-      await this.readHistoryCount(),
-      (from, to) => writer.readQuery({ transcriptVisibility: true, from, to }),
-      options
-    );
-    return { ...selected, entries: writer.readAt(selected.positions) };
-  }
-
   async readHistorySelection(
     select: (rows: readonly HistoryQueryRow[]) => readonly number[],
     options?: { transcriptVisibility?: boolean }
