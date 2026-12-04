@@ -283,6 +283,18 @@ describe('encrypted workspace native diagnostics', () => {
     expect(document.body.textContent).toContain('report-1');
   });
 
+  it('offers nothing for a workspace this desktop does not run on the engine', async () => {
+    ipc.native = async () => ({
+      ...NATIVE,
+      switch: { workspaceMeta: false, encrypted: false, source: 'default' },
+      workspace: { attached: false, remotes: [] },
+    });
+    const { urls, submit } = await setup('e2ee');
+    expect(await preview()).toBeNull();
+    await submit();
+    expect(urls).toEqual(['https://auth.test/api/bug-reports/create']);
+  });
+
   it('offers nothing when the diagnostics fall outside the protocol', async () => {
     ipc.native = async () => ({ ...NATIVE, workspaceId: 'ws-leaked-id' });
     const { urls, submit } = await setup('e2ee');
