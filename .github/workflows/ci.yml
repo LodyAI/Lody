@@ -313,3 +313,79 @@ jobs:
         run: |
           echo "Test groups: $RESULT"
           [ "$RESULT" = "success" ]
+
+  # Advisory, not a required check and not part of `Tests`: E2EE browser suites
+  # (Playwright Chromium and WebKit) for PRs touching E2EE, client-e2ee,
+  # loro-streams-rpc or shared, plus every full scope. Same steps as the manual
+  # E2EE acceptance workflow.
+  e2ee-browser:
+    name: E2EE browser suites (advisory)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Select CI scope
+        id: scope
+        continue-on-error: true
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          node .github/scripts/select-ci-scope.mjs \
+            --event "${{ github.event_name }}" \
+            --base-sha "${PR_BASE_SHA}" \
+            --head-sha "${{ github.sha }}" \
+            --workspace-root . \
+            --labels "${PR_LABELS}" \
+            --json-out "$RUNNER_TEMP/ci-scope.json"
+
+      - name: Plan E2EE browser suites
+        id: plan
+        # Fail open: a missing `run` output runs the suites.
+        continue-on-error: true
+        run: node .github/scripts/plan-e2ee-browser.mjs --scope "$RUNNER_TEMP/ci-scope.json" >> "$GITHUB_OUTPUT"
+
+      - name: Skip for unrelated changes
+        if: steps.plan.outputs.run == 'false'
+        run: echo "No E2EE, client-e2ee, loro-streams-rpc or shared change"
+
+      - name: Set up workspace toolchain
+        if: steps.plan.outputs.run != 'false'
+        uses: ./.github/actions/setup-workspace
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install browser suite dependencies
+        if: steps.plan.outputs.run != 'false'
+        run: pnpm --filter @lody/e2ee-client... --filter @lody/components... --filter acp-extension-core... --filter acp-extension-dsh... install --frozen-lockfile --ignore-scripts
+
+      - name: Install Chromium and WebKit
+        if: steps.plan.outputs.run != 'false'
+        run: pnpm --filter @lody/e2ee-core exec playwright install --with-deps chromium webkit
+
+      - name: Browser bundle and fixed crypto
+        if: steps.plan.outputs.run != 'false'
+        run: pnpm --filter @lody/e2ee-core test:browser-crypto
+
+      - name: IndexedDB persistence, CAS and failure rollback
+        if: ${{ !cancelled() && steps.plan.outputs.run != 'false' }}
+        run: pnpm --filter @lody/e2ee-core test:browser-idb
+
+      - name: Persisted KEK, installation recovery, journals and exclusion
+        if: ${{ !cancelled() && steps.plan.outputs.run != 'false' }}
+        run: pnpm --filter @lody/e2ee-core test:browser-custody
+
+      - name: Build shared RPC schema dependencies
+        if: ${{ !cancelled() && steps.plan.outputs.run != 'false' }}
+        run: |
+          pnpm --filter acp-extension-core build
+          pnpm --filter acp-extension-dsh build
+
+      - name: Portable personal host and immutable client originals
+        if: ${{ !cancelled() && steps.plan.outputs.run != 'false' }}
+        run: pnpm --filter @lody/e2ee-client test:browser
