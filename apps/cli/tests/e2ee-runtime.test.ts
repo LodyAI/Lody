@@ -2363,13 +2363,18 @@ describe('machine E2EE local runtime', () => {
           const admission = yield* prepareDeviceAdmission({
             genesis: fixture.genesis,
             membershipId,
-            signer: second,
-            encryptionPublicKey: second.enc,
+            signer: second.ledgerSigner,
             kind: 'personal',
           });
           const admitted = yield* signLedgerRecord(
-            Result.getOrThrow(prepareLedgerCommand(view, owner.publicKey, admission)),
-            owner
+            Result.getOrThrow(
+              prepareLedgerCommand(
+                view,
+                Result.getOrThrow(Bytes.deviceId(owner.deviceId)),
+                admission.command
+              )
+            ),
+            owner.ledgerSigner
           );
           view = Result.getOrThrow(
             extendLedger(view, [admitted], { length: 3, head: hashRecordBytes(admitted) })
@@ -2388,6 +2393,7 @@ describe('machine E2EE local runtime', () => {
                 genesis: fixture.genesis,
                 genesisRecord: fixture.genesisRecord,
                 signer,
+                ledgerSigner: signer.ledgerSigner,
                 current: () => Effect.succeed(view),
               }),
             };

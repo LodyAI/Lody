@@ -761,6 +761,7 @@ describe('machine E2EE local runtime', () => {
               genesis: signed.genesis,
               genesisRecord: signed.record,
               signer: b,
+              ledgerSigner: b.ledgerSigner,
               current: () => Effect.succeed(view),
             });
             const bContext = { ...context, ...(yield* desktop.context()) };
@@ -3343,6 +3344,7 @@ describe('remote machine command', () => {
             genesis: signed.genesis,
             genesisRecord: signed.record,
             signer,
+            ledgerSigner: signer.ledgerSigner,
             current: () => Effect.succeed(view),
           });
           const args = {
@@ -3492,6 +3494,7 @@ describe('remote machine command', () => {
             genesis: signed.genesis,
             genesisRecord: signed.record,
             signer,
+            ledgerSigner: signer.ledgerSigner,
             current: () => Effect.succeed(view),
           };
           const local = makeDesktopLocalPairing(input);
@@ -3582,9 +3585,12 @@ describe('remote machine command', () => {
             signingPublicKey: material.signingPublicKey,
           });
           yield* remote.retire(resumedOffer.pairingSessionId);
-          expect(db.prepare('SELECT record FROM remote_pairing_archive').get()?.record).toEqual(
-            record
-          );
+          // Each retired session keeps its own original (composite signatures are randomized).
+          expect(
+            db
+              .prepare('SELECT record FROM remote_pairing_archive WHERE session=?')
+              .get(resumedOffer.pairingSessionId)?.record
+          ).toEqual(record);
           const next = yield* remote.offer(args);
           expect(next.pairingSessionId).not.toBe(offer.pairingSessionId);
           const retried = yield* Effect.promise(() =>

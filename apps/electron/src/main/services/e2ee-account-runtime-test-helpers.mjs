@@ -987,7 +987,7 @@ async function memberApprovalFixture(keyRound, ledger = { relayHasAdmission: tru
       '../../services/e2ee-member-join.mjs': {
         MemberOfferSchema: memberJoining.MemberOfferSchema,
         decodeMemberKeyPackage: () => ({
-          request: { signingPublicKey: { toBytes: () => Buffer.from(approvalDevice, 'hex') } }
+          request: { keyBundle: { transportPublicKey: Buffer.from(approvalDevice, 'hex') } }
         })
       }
     },
@@ -1252,7 +1252,8 @@ function blockedApproverListing() {
     gates.get(workspaceId)({
       deviceKind: 'personal',
       genesisHash,
-      signingPublicKey: 'cd'.repeat(32)
+      signingPublicKey: 'cd'.repeat(32),
+      deviceId: 'ce'.repeat(32)
     })
   return {
     hints,
@@ -1456,7 +1457,7 @@ async function twoDeviceMemberJoin(t, { latency = () => Effect.void } = {}) {
             workspaceId: 'team',
             accountId,
             keyPackageHex,
-            signingPublicKey: hexOf(proof.request.signingPublicKey.toBytes()),
+            signingPublicKey: hexOf(proof.request.keyBundle.transportPublicKey),
             requestId,
             source: 'email',
             state: 'pending',

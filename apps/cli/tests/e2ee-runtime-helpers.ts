@@ -1090,6 +1090,7 @@ const admittedBeforeKey = async (directory: string) => {
         genesis: signed.genesis,
         genesisRecord: signed.record,
         signer,
+        ledgerSigner: signer.ledgerSigner,
         current: () => Effect.succeed(view),
       }).offer({
         accountId: 'remote-account',

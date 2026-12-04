@@ -48,7 +48,8 @@ import {
   sqliteLedgerPinStore,
   test,
   verifyLedger,
-  workspaceId
+  workspaceId,
+  ledgerId
 } from './e2ee-runtime-test-helpers.mjs'
 
 for (const outcome of ['unsigned', 'uncertain', 'committed', 'competing', 'admitted', 'revoked']) {
@@ -71,10 +72,9 @@ for (const outcome of ['unsigned', 'uncertain', 'committed', 'competing', 'admit
           membershipId: Result.getOrThrow(
             Bytes.membershipId(Buffer.from(context.membershipId, 'hex'))
           ),
-          encryptionPublicKey: machine.enc,
           kind: 'machine',
           machineId: 'synthetic-machine',
-          signer: machine
+          signer: machine.ledgerSigner
         })
         const signature = yield* signDeviceCredentialBinding({
           genesis,
@@ -88,9 +88,10 @@ for (const outcome of ['unsigned', 'uncertain', 'committed', 'competing', 'admit
           type: 'prepare',
           machineId: 'synthetic-machine',
           pairingSessionId: context.pairingSessionId,
+          deviceId: hex(machine.deviceId),
           signingPublicKey: hex(machine.publicKey.toBytes()),
           encryptionPublicKey: hex(machine.enc.toBytes()),
-          possessionSignature: hex(possession.possessionSignature.toBytes()),
+          possessionEvidenceHex: hex(possession.evidence),
           credentialHash: hex(credentialHash),
           bindingSignature: hex(signature.toBytes()),
           protection: 'file'
@@ -114,16 +115,15 @@ for (const outcome of ['unsigned', 'uncertain', 'committed', 'competing', 'admit
           const signer = yield* owner.custody.openDevice(genesis)
           const record = yield* signLedgerRecord(
             Result.getOrThrow(
-              prepareLedgerCommand(view, signer.publicKey, {
+              prepareLedgerCommand(view, ledgerId(signer), {
                 _tag: 'AdmitDevice',
                 kind: 'machine',
                 machineId: material.machineId,
-                signingPublicKey: machine.publicKey,
-                encryptionPublicKey: machine.enc,
-                possessionSignature: possession.possessionSignature
+                keyBundle: possession.command.keyBundle,
+                possessionDigest: possession.command.possessionDigest
               })
             ),
-            signer
+            signer.ledgerSigner
           )
           request = { recordHex: hex(record) }
         }
@@ -144,12 +144,12 @@ for (const outcome of ['unsigned', 'uncertain', 'committed', 'competing', 'admit
             records.push(
               yield* signLedgerRecord(
                 Result.getOrThrow(
-                  prepareLedgerCommand(view, signer.publicKey, {
+                  prepareLedgerCommand(view, ledgerId(signer), {
                     _tag: 'RevokeDevice',
-                    target: machine.publicKey
+                    target: ledgerId(machine)
                   })
                 ),
-                signer
+                signer.ledgerSigner
               )
             )
           }
@@ -211,10 +211,9 @@ for (const outcome of ['unsigned', 'uncertain', 'committed', 'competing', 'admit
             membershipId: Result.getOrThrow(
               Bytes.membershipId(Buffer.from(context.membershipId, 'hex'))
             ),
-            encryptionPublicKey: replacement.enc,
             kind: 'machine',
             machineId: original.material.machineId,
-            signer: replacement
+            signer: replacement.ledgerSigner
           })
           const signature = yield* signDeviceCredentialBinding({
             genesis,
@@ -226,9 +225,10 @@ for (const outcome of ['unsigned', 'uncertain', 'committed', 'competing', 'admit
           const staged = yield* owner.host.stageLocalPairing(workspaceId, {
             ...original.material,
             pairingSessionId: context.pairingSessionId,
+            deviceId: hex(replacement.deviceId),
             signingPublicKey: hex(replacement.publicKey.toBytes()),
             encryptionPublicKey: hex(replacement.enc.toBytes()),
-            possessionSignature: hex(possession.possessionSignature.toBytes()),
+            possessionEvidenceHex: hex(possession.evidence),
             credentialHash: hex(credentialHash),
             bindingSignature: hex(signature.toBytes())
           })
@@ -679,13 +679,13 @@ void test('a snapshot-joined desktop installs only the current epoch and derives
             const body = Result.getOrThrow(
               encodeCbor([
                 view.head.toBytes(),
-                signer.publicKey.toBytes(),
+                signer.deviceId,
                 [7, 1, commitment.toBytes(), previousEpochKey]
               ])
             )
             const rotation = yield* signLedgerRecord(
               Result.getOrThrow(prepareLedgerRecord(view, body)),
-              signer
+              signer.ledgerSigner
             )
             records.push(rotation)
             view = Result.getOrThrow(
@@ -1016,15 +1016,11 @@ for (const source of ['staging', 'temporary-io'])
           )
           const commitment = Result.getOrThrow(commitEpochKey(genesis, 1, next))
           const body = Result.getOrThrow(
-            encodeCbor([
-              view.head.toBytes(),
-              signer.publicKey.toBytes(),
-              [7, 1, commitment.toBytes(), packet]
-            ])
+            encodeCbor([view.head.toBytes(), signer.deviceId, [7, 1, commitment.toBytes(), packet]])
           )
           const record = yield* signLedgerRecord(
             Result.getOrThrow(prepareLedgerRecord(view, body)),
-            signer
+            signer.ledgerSigner
           )
           records.push(record)
           view = Result.getOrThrow(
@@ -1163,17 +1159,16 @@ for (const damaged of [false, true, 'header'])
         )
         const signer = yield* owner.custody.openDevice(genesis)
         const machine = yield* owner.custody.prepareDevice()
-        const command = yield* prepareDeviceAdmission({
+        const command = (yield* prepareDeviceAdmission({
           genesis,
           membershipId: view.inspectState().owner,
-          signer: machine,
-          encryptionPublicKey: machine.enc,
+          signer: machine.ledgerSigner,
           kind: 'machine',
           machineId: 'synthetic-machine'
-        })
+        })).command
         const record = yield* signLedgerRecord(
-          Result.getOrThrow(prepareLedgerCommand(view, signer.publicKey, command)),
-          signer
+          Result.getOrThrow(prepareLedgerCommand(view, ledgerId(signer), command)),
+          signer.ledgerSigner
         )
         records.push(record)
         view = Result.getOrThrow(
@@ -1467,17 +1462,16 @@ void test('manual rotation retains turnSync across inline push-ingested appendCa
       )
       const signer = yield* owner.custody.openDevice(genesis)
       const machine = yield* owner.custody.prepareDevice()
-      const admitCommand = yield* prepareDeviceAdmission({
+      const admitCommand = (yield* prepareDeviceAdmission({
         genesis,
         membershipId: view.inspectState().owner,
-        signer: machine,
-        encryptionPublicKey: machine.enc,
+        signer: machine.ledgerSigner,
         kind: 'machine',
         machineId: 'synthetic-machine'
-      })
+      })).command
       const admitRecord = yield* signLedgerRecord(
-        Result.getOrThrow(prepareLedgerCommand(view, signer.publicKey, admitCommand)),
-        signer
+        Result.getOrThrow(prepareLedgerCommand(view, ledgerId(signer), admitCommand)),
+        signer.ledgerSigner
       )
       records = [...records, admitRecord]
       view = Result.getOrThrow(
@@ -1488,13 +1482,13 @@ void test('manual rotation retains turnSync across inline push-ingested appendCa
       )
       const revokeRecord = yield* signLedgerRecord(
         Result.getOrThrow(
-          prepareLedgerCommand(view, signer.publicKey, {
+          prepareLedgerCommand(view, ledgerId(signer), {
             _tag: 'RevokeDevice',
-            target: machine.publicKey,
+            target: ledgerId(machine),
             confirmedRecoveryOnly: true
           })
         ),
-        signer
+        signer.ledgerSigner
       )
       records = [...records, revokeRecord]
       view = Result.getOrThrow(

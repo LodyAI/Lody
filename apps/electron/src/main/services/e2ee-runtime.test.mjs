@@ -40,7 +40,9 @@ import {
   test,
   verifyLedger,
   workspaceId,
-  writeFile
+  writeFile,
+  ledgerId,
+  prepareMemberJoin
 } from './e2ee-runtime-test-helpers.mjs'
 
 for (const damage of ['history', 'pin']) {
@@ -64,8 +66,9 @@ for (const damage of ['history', 'pin']) {
     const trusted = pin.prepare('SELECT * FROM ledger_pin').all()
     if (damage === 'pin') pin.exec('UPDATE ledger_pin SET count=0')
     pin.close()
+    // Flip a byte inside the record body: v2 record hashes cover the body, not the signature.
     const damaged = records[2].slice()
-    damaged[damaged.length - 1] ^= 1
+    damaged[8] ^= 1
     if (damage === 'history')
       historyDb(directory, (db) =>
         db.prepare('UPDATE records SET record=? WHERE position=2').run(damaged)
@@ -230,15 +233,13 @@ void test('a different account retains its KeyPackage, joins as Member, exchange
         yield* owner.host.prepareMemberAdmission(workspaceId, original.keyPackageHex),
         admission
       )
-      const changed = JSON.parse(Buffer.from(original.keyPackageHex, 'hex').toString())
+      // A version 2 key package is one JSON object (formats-v1 §18.1).
+      const changed = JSON.parse(original.keyPackageHex)
       changed.credentialHash = '00'.repeat(32)
       assert.ok(
         Result.isFailure(
           yield* Effect.result(
-            owner.host.prepareMemberAdmission(
-              workspaceId,
-              Buffer.from(JSON.stringify(changed)).toString('hex')
-            )
+            owner.host.prepareMemberAdmission(workspaceId, JSON.stringify(changed))
           )
         )
       )
@@ -280,8 +281,9 @@ void test('a different account retains its KeyPackage, joins as Member, exchange
           checkpoint: { length: 2, head: hashRecordBytes(records[1]) }
         })
       )
-      const memberKey = decodeMemberKeyPackage(original.keyPackageHex).request.signingPublicKey
-      const memberState = view.inspectState().devices.get(hex(memberKey.toBytes()))
+      const memberKey = decodeMemberKeyPackage(original.keyPackageHex).request.keyBundle
+        .transportPublicKey
+      const memberState = view.inspectState().devices.get(hex(memberKey))
       assert.equal(
         view.inspectState().members.get(hex(memberState.membershipId.toBytes())).role,
         'member'
@@ -298,12 +300,14 @@ void test('a different account retains its KeyPackage, joins as Member, exchange
         KeyMailbox
       )
       const memberPort = Context.get(
-        yield* Layer.build(referenceKeyMailbox(mailbox, memberKey)),
+        yield* Layer.build(
+          referenceKeyMailbox(mailbox, Result.getOrThrow(Bytes.signingPublicKey(memberKey)))
+        ),
         KeyMailbox
       )
       // A blocked target is not delivered: the round still succeeds, so only the
       // mailbox's envelope for that recipient is positive evidence.
-      const memberDevice = hex(memberKey.toBytes())
+      const memberDevice = hex(memberKey)
       // The host builds its delivery layer from the first round's port, so one port
       // refuses envelope storage only while `refusing` is set.
       let refusing = true
@@ -495,18 +499,17 @@ void test('a different account retains its KeyPackage, joins as Member, exchange
         Result.getOrThrow(
           prepareLedgerCommand(
             view,
-            memberSigner.publicKey,
-            yield* prepareDeviceAdmission({
+            ledgerId(memberSigner),
+            (yield* prepareDeviceAdmission({
               genesis,
               membershipId: memberState.membershipId,
-              encryptionPublicKey: machine.enc,
               kind: 'machine',
               machineId: 'member-machine',
-              signer: machine
-            })
+              signer: machine.ledgerSigner
+            })).command
           )
         ),
-        memberSigner
+        memberSigner.ledgerSigner
       )
       yield* owner.host.ingestLedgerRecords(
         workspaceId,
@@ -616,13 +619,13 @@ for (const completion of ['invitation', 'promoted', 'crash-before-invitation']) 
           )
           const signer = yield* owner.custody.openDevice(genesis)
           const proposal = yield* Effect.fromResult(
-            prepareLedgerCommand(view, signer.publicKey, {
+            prepareLedgerCommand(view, ledgerId(signer), {
               _tag: 'SetRole',
               membershipId: Result.getOrThrow(Bytes.membershipId(Buffer.from(membershipId, 'hex'))),
               role: 'admin'
             })
           )
-          records.push(yield* signLedgerRecord(proposal, signer))
+          records.push(yield* signLedgerRecord(proposal, signer.ledgerSigner))
           yield* member.host.ingestLedgerRecords(workspaceId, history())
           assert.equal((yield* member.host.status(workspaceId)).memberRole, 'admin')
         }
@@ -770,7 +773,7 @@ for (const installation of ['member', 'personal-history', 'personal-snapshot']) 
           hex(decodeMemberKeyPackage(firstRequest.keyPackageHex).request.userId.toBytes())
         )
         const proof = decodeMemberKeyPackage(nextRequest.keyPackageHex)
-        assert.notEqual(hex(proof.request.signingPublicKey.toBytes()), original.signingPublicKey)
+        assert.notEqual(hex(proof.request.keyBundle.transportPublicKey), original.signingPublicKey)
         assert.notEqual(
           proof.credentialHash,
           decodeMemberKeyPackage(firstRequest.keyPackageHex).credentialHash
@@ -1645,10 +1648,9 @@ void test('local machine approval retains its exact signed original across resta
         membershipId: Result.getOrThrow(
           Bytes.membershipId(Buffer.from(context.membershipId, 'hex'))
         ),
-        encryptionPublicKey: machine.enc,
         kind: 'machine',
         machineId: 'synthetic-local-machine',
-        signer: machine
+        signer: machine.ledgerSigner
       })
       const signature = yield* signDeviceCredentialBinding({
         genesis,
@@ -1662,9 +1664,10 @@ void test('local machine approval retains its exact signed original across resta
         type: 'prepare',
         machineId: 'synthetic-local-machine',
         pairingSessionId: context.pairingSessionId,
+        deviceId: hex(machine.deviceId),
         signingPublicKey: hex(machine.publicKey.toBytes()),
         encryptionPublicKey: hex(machine.enc.toBytes()),
-        possessionSignature: hex(possession.possessionSignature.toBytes()),
+        possessionEvidenceHex: hex(possession.evidence),
         credentialHash: hex(credentialHash),
         bindingSignature: hex(signature.toBytes()),
         protection: 'file'

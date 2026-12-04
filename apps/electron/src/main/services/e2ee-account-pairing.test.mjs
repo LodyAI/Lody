@@ -559,7 +559,7 @@ void test('the new device ignores forged or foreign approvals and refuses late o
   const invitation = new Uint8Array([1, 2, 3])
   const approval = {
     requestDigest: fill(0x01),
-    approverSigningPublicKey: fill(0x02),
+    approverDeviceId: fill(0x02),
     rows: [
       { genesis: fill(0x11), admissionRecordHash: fill(0x03), invitationDigest: sha(invitation) }
     ]

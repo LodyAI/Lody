@@ -2,7 +2,7 @@ import { E2eeDeviceRevokedError, E2eeMemberRemovedError } from './e2ee-cloud-err
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createPrivateKey, createPublicKey, sign } from 'node:crypto'
-import { Bytes, encodeCbor, hashRecordBytes, recordSigningBytes } from '@lody/e2ee-core/protocol'
+import { Bytes, encodeCbor, hashRecordBytes } from '@lody/e2ee-core/protocol'
 import { encodeEpochStagedGroup } from '@lody/e2ee-core/host'
 import { Effect, Fiber, Result, Scope, Exit } from 'effect'
 import { TestClock } from 'effect/testing'
@@ -43,14 +43,8 @@ function stagedGroup() {
     signer,
     [7, 1, new Uint8Array(32).fill(0x44), new Uint8Array(72).fill(5)]
   ]
-  const record = Result.getOrThrow(
-    encodeCbor([
-      body,
-      new Uint8Array(
-        sign(null, recordSigningBytes(Result.getOrThrow(encodeCbor(body))), privateKey)
-      )
-    ])
-  )
+  // The client transports the record opaquely: a composite-sized placeholder signature.
+  const record = Result.getOrThrow(encodeCbor([body, new Uint8Array(3405).fill(9)]))
   const aad = Result.getOrThrow(encodeCbor([new Uint8Array(32).fill(0x11), 1, signer, signer]))
   const envelope = Buffer.concat([aad, Buffer.alloc(1168, 6)])
   const frame = new Uint8Array(

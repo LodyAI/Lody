@@ -17,7 +17,7 @@ import { RecoveryVaults } from '@lody/e2ee-core'
 import { RecoveryVaultLocalStore, RecoveryVaultStore } from '@lody/e2ee-core/services'
 import { decodeRecoveryVaultCiphertext } from '@lody/e2ee-core/host'
 import { sqliteRecoveryVaultLocalStore } from '@lody/e2ee-core/adapters/node-sqlite'
-import { parseRecoveryFile, vaultCiphertextDigest } from '@lody/e2ee-core/protocol'
+import { encodeCbor, parseRecoveryFile, vaultCiphertextDigest } from '@lody/e2ee-core/protocol'
 import {
   LODY_CLOUD_RECOVERY_SERVICE_LOCATOR,
   recoveryServiceLocator
@@ -852,7 +852,8 @@ void test('a restore sends both credentials and names the R as endorser', async 
   }
   const ports = await Effect.runPromise(Effect.scoped(target.connect(anchor)))
   assert.equal(ports.personal.encryptionPublicKey, 'encryption')
-  const record = new Uint8Array(64).fill(4)
+  // A synthetic `[body, signature]` original: v2 record hashes cover the body.
+  const record = Result.getOrThrow(encodeCbor([[4], new Uint8Array(64).fill(4)]))
   const credential = new Uint8Array(32).fill(5)
   const result = await Effect.runPromise(
     ports.submitOriginalAsRecovery(record, undefined, credential)

@@ -40,6 +40,7 @@ import {
   verifyLedger,
   writeFile
 } from './e2ee-account-runtime-test-helpers.mjs'
+import { evidenceKeyBundle, possessionDigestOf } from '@lody/e2ee-core/protocol'
 
 void test('passive account inspection never reopens an absent or closed owner', async () => {
   let leases = 0,
@@ -1423,6 +1424,7 @@ void test('a proven lost approval renews its offer and the same recipient can ca
   )
   const competing = await Effect.runPromise(third.bootstrap.preparePersonalJoin(offer))
   const material = JSON.parse(Buffer.from(competing.requestHex, 'hex').toString())
+  const evidence = new Uint8Array(Buffer.from(material.possessionEvidence, 'hex'))
   const ledger = await Effect.runPromise(first.host.ledgerView(f.workspaceId))
   const records = ledger.recordsHex.map((value) => Buffer.from(value, 'hex'))
   const genesis = Result.getOrThrow(Bytes.genesisHash(Buffer.from(offer.genesisHash, 'hex')))
@@ -1437,21 +1439,14 @@ void test('a proven lost approval renews its offer and the same recipient can ca
   const winner = await Effect.runPromise(
     signLedgerRecord(
       Result.getOrThrow(
-        prepareLedgerCommand(view, signer.publicKey, {
+        prepareLedgerCommand(view, Result.getOrThrow(Bytes.deviceId(signer.deviceId)), {
           _tag: 'AdmitDevice',
           kind: 'personal',
-          signingPublicKey: Result.getOrThrow(
-            Bytes.signingPublicKey(Buffer.from(material.signingPublicKey, 'hex'))
-          ),
-          encryptionPublicKey: Result.getOrThrow(
-            Bytes.encryptionPublicKey(Buffer.from(material.encryptionPublicKey, 'hex'))
-          ),
-          possessionSignature: Result.getOrThrow(
-            Bytes.signature(Buffer.from(material.possessionSignature, 'hex'))
-          )
+          keyBundle: Result.getOrThrow(evidenceKeyBundle(evidence)),
+          possessionDigest: possessionDigestOf(evidence)
         })
       ),
-      signer
+      signer.ledgerSigner
     )
   )
   assert.notEqual(Buffer.from(winner).toString('hex'), losing.recordHex)
