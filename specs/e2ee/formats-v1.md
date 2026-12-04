@@ -798,57 +798,25 @@ ExecutionIntentV2SigningBytes =
 
 Signed with the device's `signingPublicKey` (ECDSA-P384/SHA-384 low-S, `96 B`, §2.4).
 
-**Canonical JSON & Number Serialization (self-contained rules for independent implementations):**
-All canonical JSON projections (`canonicalIntentJson` / `canonicalScheduleJson`) perform a JSON round-trip (recursively omitting `undefined` object properties, turning non-finite numbers into `null`), rebuild every plain object with sorted keys via `Object.fromEntries`, serialize via compact UTF-8 `JSON.stringify` (no extra whitespace), and hash with `SHA-256`:
+**Scope boundary (cryptographic layer vs product-layer normalization):**
+This specification defines only the **cryptographic layer**: how a **pre-normalized** intent object is serialized to canonical JSON, hashed to `contentDigest`, and bound into `ExecutionIntentV2SigningBytes`. Product-layer normalization (input projection, legacy config conversion, signing-eligibility checks, and schedule definition parsing/validation) is non-cryptographic versioned product logic owned by `packages/shared` (`turnExecutionContent` / `isMemberSignableInput` in `packages/shared/src/e2ee-execution-intent.ts`, `queuedInputEvidence` in `packages/shared/src/session-input.ts`, and `scheduleDeclarationSubject` / `scheduleDefinitionFingerprint` in `packages/shared/src/schedule-registry.ts`) and verified by TypeScript unit tests.
+
+**Canonical JSON & Number Serialization:**
+Given a pre-normalized JSON object, canonical JSON (`canonicalIntentJson` / `canonicalScheduleJson`) performs a JSON round-trip (recursively omitting `undefined` object properties and turning non-finite numbers into `null`), rebuilds every plain object with sorted keys via `Object.fromEntries`, serializes via compact UTF-8 `JSON.stringify` (no extra whitespace), and computes `contentDigest = SHA-256(utf8(canonicalJson(obj)))`:
 1. **Key order (ECMAScript `OrdinaryOwnPropertyKeys`):**
    - Canonical array-index keys — canonical base-10 integer strings `"0"` through `"4294967294"` (`0` to `2^32 - 2`, no leading zeros except `"0"`) — first, in **numeric ascending** order;
    - All remaining keys in **UTF-16 code-unit ascending** order (`a < b`).
-2. **Number serialization (ECMAScript `Number::toString` / IEEE-754 binary64):** Every JSON number is converted to IEEE-754 binary64 (`Number`) and formatted per ECMAScript `Number::toString` (RFC 8785 / ES `JSON.stringify`). In particular, integers above `2^53 - 1` round to the nearest IEEE-754 binary64 value before formatting — for example, `1000000000000000128` MUST serialize as **`1000000000000000100`** — and `-0` serializes as `0`.
+2. **Number serialization (ECMAScript `Number::toString` / IEEE-754 binary64):** Every JSON number is represented as IEEE-754 binary64 (`Number`) and formatted per ECMAScript `Number::toString` (RFC 8785 / ES `JSON.stringify`). In particular, integers above `2^53 - 1` round to the nearest IEEE-754 binary64 value before formatting — for example, `1000000000000000128` MUST serialize as **`1000000000000000100`** — and `-0` serializes as `0`.
 
-**Canonical `contentDigest` (`32 B`) and subject fields by intent kind:**
-
-- **`kind = 1` (`memberInput`) and `kind = 2` (`machineInput`)** (self-contained projection matching `turnExecutionContent` / `queuedInputEvidence`):
+**Subject fields and `contentDigest` (`32 B`) input shape by intent kind:**
+- **`kind = 1` (`memberInput`) and `kind = 2` (`machineInput`):**
   - **Subject fields:** `targetMachineId` = target machine's `machineId` (non-empty); `scope` = `sessionId`; `messageId` = turn ID.
-  - **Step 1 — Legacy ACP config normalization (`normalizeLegacyAcpSessionConfig`):** Require `inputConfig` to be a plain JSON object (non-null, non-array; otherwise not executable). Shallow-copy and **delete `chatMode`**. Trim `cliType` and `agentType`. If `cliType` is absent and `agentType` is a legacy builtin (`"claude"` or `"codex"`), default `cliType = "builtin"`; if `cliType` is a legacy builtin and `agentType` is absent, set `cliType = "builtin"` and `agentType = <old cliType>`; if both are legacy builtins, set `cliType = "builtin"` and keep `agentType`.
-  - **Step 2 — History schema strip (`SessionHistoryInputConfigSchema`):** If valid under the turn-config schema, strip unknown keys keeping only `{ prompt, inputBlocks, cliType, agentType, modeId, modelId, configOptionValues, memory, mcpServerIds, agentRoleId, agentRoleRevision, agentRoleSnapshot, issuePRMentions, resume, chainDepth, _lodyDeliveryKind, _lodyAutomation }`.
-  - **Step 3 — Composer-input projection (`queuedInputEvidence`):** Applies iff `cliType` is a valid `AgentConfigCliType`, trimmed `agentType` is non-empty, AND normalizing `inputBlocks` produces `>= 1` block:
-    - If `inputBlocks` is absent/empty and `prompt.trim()` is non-empty, synthesize **`inputBlocks = [{ type: "text", text: prompt.trim() }]`**; trim text blocks (dropping whitespace-only blocks and re-anchoring `spans` offsets left by trimmed leading whitespace); reject invalid local-attachment blocks.
-    - Project to `{ prompt, inputBlocks, cliType, agentType, modeId, modelId, configOptionValues, memory, mcpServerIds, agentRoleId, agentRoleRevision, agentRoleSnapshot, issuePRMentions, _lodyAutomation }`, applying these exact field rules:
-      - **Omit** `resume`, `chainDepth`, and `_lodyDeliveryKind`;
-      - Fill absent `prompt` from the normalized `inputBlocks` text preview;
-      - Omit `configOptionValues` when empty (`{}`); omit `mcpServerIds` when absent or empty (`[]`) so absent and `[]` produce identical digests;
-      - Keep `agentRoleId` (including explicit `null`), keep `agentRoleRevision` ONLY when `agentRoleId` is a non-empty string, and keep `agentRoleSnapshot` ONLY when `agentRoleSnapshot.id === agentRoleId` and `agentRoleSnapshot.revision === agentRoleRevision`.
-  - **Step 4 — Machine-prepared fallback:** If Step 3 does not apply (e.g., `cliType` or `agentType` omitted because the turn delegates agent selection to the Session), `kind = 1` (`memberInput`) is forbidden; `kind = 2` (`machineInput`) uses the Step 2 object with only `resume` stripped.
-  - **Step 5 — Hash:**
-    ```text
-    SHA-256(utf8(canonicalJson({
-      v: 1,
-      input: <Step 3 projection if present, else Step 4 object>,
-      derivedFrom?: <present when defined>,
-      scheduleRun?: <present when defined>,
-    })))
-    ```
+  - **`contentDigest`:** `SHA-256(utf8(canonicalJson({ v: 1, input: <normalized turn input>, derivedFrom?: <present when defined>, scheduleRun?: <present when defined> })))`.
+- **`kind = 3` (`scheduleDeclaration`):**
+  - **Subject fields:** `targetMachineId = definition.machineId`; `scope = definition.scheduleId`; `messageId = manualRunKey ? "manual:" + manualRunKey : "definition"`.
+  - **`contentDigest`:** `SHA-256(utf8(canonicalJson({ definition: <normalized execution definition>, prompt: <string>, message?: <present when set> })))`.
 
-- **`kind = 3` (`scheduleDeclaration`)** (self-contained rules matching `scheduleDeclarationSubject` / `scheduleDefinitionFingerprint`):
-  - **Subject fields:** `targetMachineId = document.definition.machineId`; `scope = document.definition.scheduleId`; `messageId = manualRunKey ? "manual:" + manualRunKey : "definition"`.
-  - **Pre-hash validation & combination rules (MUST pass before hashing):**
-    1. Validate `document.definition` (`ScheduleDefinitionSchema`) and `definition.trigger` (`validateScheduleTrigger`).
-    2. If `definition.messageVersion === 1`, `document.message` MUST be present.
-    3. When `document.message` is present (scheduled message):
-       - `definition.mcpServerIds` MUST be `undefined` (MCP selection lives inside `document.message`);
-       - `document.message` MUST satisfy `ScheduledMessageSchema`, its extracted prompt text MUST equal `document.prompt` exactly, and if non-empty after trim MUST pass `validateSchedulePrompt`;
-       - **Combination rule:** `definition.trigger.kind` MUST be `"once"` AND `definition.destination.kind` MUST be `"existing_session"`.
-    4. When `document.message` is absent, `document.prompt` MUST pass `validateSchedulePrompt`.
-  - **Cosmetic stripping & hash:** Strip `title`, `createdAt`, `updatedAt`, and `createdBy` from `definition`, then hash:
-    ```text
-    SHA-256(utf8(canonicalJson({
-      definition: <definition without title/createdAt/updatedAt/createdBy>,
-      prompt: document.prompt,
-      message?: <present when document.message is set>,
-    })))
-    ```
-
-*(Required test vectors: execution-intent vectors MUST start from raw input / schedule objects and derive `contentDigest` through these self-contained rules rather than supplying precomputed digests, and MUST cover: key-order boundaries `"2"` before `"10"`, `"01"` after array indices, `"4294967294"` vs `"4294967295"`; ECMAScript number rounding `1000000000000000128` → `1000000000000000100`; legacy `cliType` defaulting to `"builtin"` + synthesized `inputBlocks` + `mcpServerIds: []` omission; and scheduled-message `"once" + "existing_session"` combination validation.)*
+*(Required test vectors: independent cross-implementation vectors start from **pre-normalized** intent objects and verify canonical JSON serialization, `contentDigest`, and the ECDSA-P384 signature, covering key-order boundaries `"2"` before `"10"`, `"01"` after array indices, `"4294967294"` vs `"4294967295"`, and ECMAScript number rounding `1000000000000000128` → `1000000000000000100`.)*
 
 ### 14.2 Stored Intent Record (`170 B` / 227 Base64url Chars)
 
