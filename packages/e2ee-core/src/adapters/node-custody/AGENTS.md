@@ -11,6 +11,9 @@
   `ledgerSigner` so a new workspace's genesis can be signed before retention; it closes
   on retain, discard or custody close, and the retained device opens its own.
   Electron and CLI qualify their own KEK wrappers; generic custody never guesses OS backends.
+  Retained device handles live until custody closes, so `openDevice` reuses the device it
+  decoded from the same original bytes instead of opening new handles on every call; a
+  changed original is decoded and checked again.
 - File protection admits machine identities only. Personal devices require OS protection.
   The CLI owns permanent first-creation selection, file permissions and Windows ACL checks.
 - An explicit Scope owns the KEK and native promises. Stop admission, await actual

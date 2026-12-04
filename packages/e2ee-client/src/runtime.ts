@@ -895,6 +895,8 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
         })
       ),
     status: (id) => run(withSession(id, status)),
+    upgradeHalt: (id) =>
+      run(withSession(id, (session) => session.upgradeHalt(), undefined, 'read')),
     activateAccountPairing: (id, preview) =>
       run(withSession(id, (session) => session.activateAccountPairing(preview))),
     refresh: (id, input) =>

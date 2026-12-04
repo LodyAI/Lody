@@ -353,6 +353,11 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
   const random = globalThis.crypto.getRandomValues.bind(globalThis.crypto);
   const active = new Set<Promise<unknown>>();
   const openedEncryptionClosers = new Set<() => Promise<void>>();
+  /** The retained device decoded from each original's exact bytes, reused by `openDevice`. */
+  const openedDevices = new Map<
+    string,
+    { readonly blob: Uint8Array; readonly device: Promise<NodeE2eeDevice> }
+  >();
   type Prepared = {
     readonly kind: 'personal' | 'machine';
     readonly publicKey: Uint8Array;
@@ -396,6 +401,7 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
     while (active.size > 0) await Promise.allSettled([...active]);
     await Promise.allSettled([...openedEncryptionClosers].map((closeHandle) => closeHandle()));
     openedEncryptionClosers.clear();
+    openedDevices.clear();
     for (const value of preparedDevices.values()) clearPrepared(value);
     preparedDevices.clear();
     kek?.fill(0);
@@ -925,7 +931,16 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
         track(async () => {
           if (!validKind(kind)) throw fail('invalid-input');
           const genesis = ownGenesis(inputGenesis);
-          return decodeDevice(genesis, kind, await readOwned(pathFor(genesis, kind), 32768));
+          const file = pathFor(genesis, kind);
+          const blob = await readOwned(file, 32768);
+          const opened = openedDevices.get(file);
+          if (opened && equal(opened.blob, blob)) return opened.device;
+          const device = decodeDevice(genesis, kind, new Uint8Array(blob));
+          openedDevices.set(file, { blob, device });
+          device.catch(() => {
+            if (openedDevices.get(file)?.device === device) openedDevices.delete(file);
+          });
+          return device;
         })
       ),
     /**

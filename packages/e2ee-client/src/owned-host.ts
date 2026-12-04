@@ -229,6 +229,7 @@ export const makeOwnedPersonalDeviceHost = Effect.fnUntraced(function* <E>(
           call(raw.readMachineSharing(...args)),
         updateMachineSharing: (...args: Parameters<RawSession['updateMachineSharing']>) =>
           call(raw.updateMachineSharing(...args)),
+        upgradeHalt: () => call(raw.upgradeHalt()),
         ledgerState: () => call(raw.ledgerState()),
         ingest: (page: Parameters<RawSession['ingest']>[0]) => call(raw.ingest(page)),
         activateAccountPairing: (...args: Parameters<RawSession['activateAccountPairing']>) =>

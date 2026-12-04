@@ -7456,6 +7456,7 @@
   "e2ee.team.waitingKeyGuide": "您已通過核准！請聯繫邀請您的工作區管理員，請對方在已授權的裝置上開啟 Lody，系統即可安全傳送您的工作區金鑰。",
   "sessions.sendError.e2eeTimeout": "由於加密驗證逾時，訊息未能傳送。您的草稿已保留，請檢查網路連線後再試一次。",
   "sessions.sendError.e2eeRevoked": "由於此裝置已不再具備此工作區的加密存取權限，訊息未能傳送。您的草稿已保留，請重新配對裝置或聯繫管理員。",
+  "sessions.sendError.e2eeUpgradeRequired": "訊息未送出：這個加密工作區需要較新版本的 Lody。草稿已保留——請更新 Lody 後重試。",
   "sessions.sendError.e2eeNotReady": "由於此裝置仍在同步工作區加密金鑰，訊息未能傳送。您的草稿已保留，請稍候片刻再試一次。",
   "e2ee.offline.lessThanMinute": "不到 1 分鐘",
   "e2ee.control.memberCount": "{{count}} 位成員",

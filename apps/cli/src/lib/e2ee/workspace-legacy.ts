@@ -1117,6 +1117,10 @@ async function openWorkspaceOwned(
             client,
             acceptResponse: async (_prepared, call, frame) =>
               (await run(dispatchNative.acceptFeatureResponse(call.input, frame))) ?? undefined,
+            admit: async () => {
+              if ((await run(opened.runtime.upgradeRequired())) !== null)
+                throw new Error('e2ee_upgrade_required');
+            },
           });
         }).pipe(
           Scope.provide(channelScope),

@@ -7461,6 +7461,7 @@
   "e2ee.team.waitingKeyGuide": "你的加入已获批准！请邀请你的工作区管理员在已授权设备上打开 Lody，系统会自动将工作区安全钥匙安全发送到你的设备。",
   "sessions.sendError.e2eeTimeout": "加密签名超时，消息未能发出。你的输入内容已保留，请检查网络或本机状态后重试。",
   "sessions.sendError.e2eeRevoked": "这台设备已失去此工作区的加密访问权限，消息未能发出。你的输入内容已保留，请重新配对或联系管理员。",
+  "sessions.sendError.e2eeUpgradeRequired": "消息未发送：这个加密工作区需要更新版本的 Lody。草稿已保留——请更新 Lody 后重试。",
   "sessions.sendError.e2eeNotReady": "这台设备仍在同步工作区安全钥匙，消息暂未发出。你的输入内容已保留，请稍候片刻再试。",
   "e2ee.recovery.methodSaved": "已保存",
   "e2ee.recovery.methodVerified": "已验证",

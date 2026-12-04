@@ -418,8 +418,10 @@ export function createE2eeContent(input: {
         input.runtime.acceptDispatchResponse
       ),
       admitSend: async () => {
-        const status = await input.runtime.status(input.workspaceId);
-        if (status.upgradeRequiredAt !== undefined) throw new Error('e2ee_upgrade-required');
+        const halted = input.runtime.upgradeHalt
+          ? await input.runtime.upgradeHalt(input.workspaceId)
+          : ((await input.runtime.status(input.workspaceId)).upgradeRequiredAt ?? null);
+        if (halted !== null) throw new Error('e2ee_upgrade-required');
       },
       attachmentToken: () =>
         withinContent(async () => {

@@ -186,6 +186,73 @@ describe('VerifiedLedger rollback guard over a durable pin', () => {
     );
   });
 
+  it('clearing a verified earlier halt keeps a later halt recorded behind it', async () => {
+    const f = envelopeFixture(),
+      file = pinFile();
+    f.append([5, f.phone.deviceId.toBytes()]);
+    const records = f.records();
+    const verified = f.view();
+    const pinsOf = () =>
+      Effect.map(
+        Layer.build(
+          sqliteLedgerPinStore({ path: file, mode: 'create-or-open' }).pipe(
+            Layer.provide(Layer.succeed(WorkspaceScope, { genesis: f.context.genesis }))
+          )
+        ),
+        (context) => Context.get(context, LedgerPinStore)
+      );
+    const earlier = { position: 3, head: hashRecordBytes(records[3]!) };
+    const later = { position: 4, head: hashRecordBytes(records[0]!) };
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const pins = yield* pinsOf();
+          yield* pins.upgradeRequired.record(earlier);
+          yield* pins.upgradeRequired.record(later);
+          const ledger = yield* open(f, file, () => Effect.succeed(verified));
+          expect(failure(yield* Effect.exit(ledger.current()))).toBe('upgrade-required');
+          expect(yield* ledger.upgradeRequired()).toBe(4);
+          yield* pins.upgradeRequired.clear(earlier);
+          expect(yield* pins.upgradeRequired.read()).toMatchObject({ position: 4 });
+        })
+      )
+    );
+  });
+
+  it('carries a single-slot halt from an earlier build into the halt list', async () => {
+    const f = envelopeFixture(),
+      file = pinFile();
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const ledger = yield* open(f, file, () => Effect.succeed(f.view()));
+          expect((yield* ledger.current()).length).toBe(3);
+        })
+      )
+    );
+    const db = new Database(file);
+    try {
+      db.exec(
+        'CREATE TABLE upgrade_halt(id INTEGER PRIMARY KEY CHECK(id=1),position INTEGER NOT NULL,head BLOB NOT NULL CHECK(length(head)=32))'
+      );
+      db.prepare('INSERT INTO upgrade_halt(id,position,head) VALUES(1,?,?)').run(
+        7,
+        Buffer.alloc(32, 9)
+      );
+    } finally {
+      db.close();
+    }
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const ledger = yield* open(f, file, () => Effect.succeed(f.view()));
+          expect(failure(yield* Effect.exit(ledger.current()))).toBe('upgrade-required');
+          expect(yield* ledger.upgradeRequired()).toBe(7);
+        })
+      )
+    );
+  });
+
   it('a halt raised through one instance stops every other instance over the same pin', async () => {
     const f = envelopeFixture(),
       file = pinFile(),

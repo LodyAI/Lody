@@ -1756,6 +1756,8 @@ export const openPersonalSession = Effect.fnUntraced(function* (
           )
         ),
       close: () => close,
+      /** The durable `upgrade-required` halt position, or null: one pin-store read. */
+      upgradeHalt: () => run(rawVerified.upgradeRequired()),
       ledgerState: () =>
         run(
           Effect.gen(function* () {

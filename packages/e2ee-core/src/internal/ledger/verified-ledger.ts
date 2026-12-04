@@ -136,22 +136,25 @@ export class VerifiedLedger extends Context.Service<
               reject(error.reason === 'corrupt' ? 'corrupt' : 'storage', error)
             )
           );
-      /** Refuses while the durable halt stands, unless `view` verifies its exact record; only a
-       * freshly accepted view may clear it. Read on every call, never cached per instance. */
+      /** Refuses while any durable halt stands. Only a freshly accepted view (`clear`) removes
+       * halts, earliest first and each only once `view` verifies its exact record; a halt
+       * recorded meanwhile stays. `ensureCurrent` removes none, so any remaining halt refuses.
+       * Read on every call, never cached per instance. */
       const admitHalt = Effect.fnUntraced(function* (view: LedgerView, clear: boolean) {
-        const halt = yield* haltRead();
-        if (halt === null) return undefined;
-        const verifiedPast = hasVerifiedTip(view, {
-          head: halt.head,
-          length: halt.position + 1,
-        });
-        if (Result.isFailure(verifiedPast) || !verifiedPast.success)
-          return yield* reject('upgrade-required');
-        if (clear)
+        for (let cleared = 0; cleared < 1024; cleared++) {
+          const halt = yield* haltRead();
+          if (halt === null) return undefined;
+          const verifiedPast = hasVerifiedTip(view, {
+            head: halt.head,
+            length: halt.position + 1,
+          });
+          if (!clear || Result.isFailure(verifiedPast) || !verifiedPast.success)
+            return yield* reject('upgrade-required');
           yield* pins.upgradeRequired
-            .clear()
+            .clear(halt)
             .pipe(Effect.mapError((error) => reject('storage', error)));
-        return undefined;
+        }
+        return yield* reject('upgrade-required');
       });
       const ensureCurrent = Effect.fnUntraced(function* (view: LedgerView) {
         if (!continues(view)) return yield* reject('rollback');

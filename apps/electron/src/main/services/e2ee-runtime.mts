@@ -360,6 +360,9 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
         personalPairing: ReturnType<typeof makeDesktopPersonalPairing>
         memberApprovals: ReturnType<typeof makeDesktopMemberApprovals>
         status: () => Effect.Effect<E2eeRuntimeStatus, unknown>
+        /** The durable `upgrade-required` halt position, or null: one pin-store read, no
+         * state export, key check, custody or lock. Every send path checks it. */
+        upgradeHalt: () => Effect.Effect<number | null, unknown>
         ledgerView: () => Effect.Effect<E2eeRuntimeLedgerView, unknown>
         /** The position-1 declaration or due checkpoint this device must append first, or null. */
         writerPrefix: () => Effect.Effect<
@@ -1969,6 +1972,11 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           personalPairing,
           memberApprovals,
           status,
+          upgradeHalt: () =>
+            Effect.map(
+              verified.upgradeRequired(),
+              (stopped) => stopped ?? upgradeRequiredAt ?? null
+            ),
           ledgerView,
           writerPrefix: () =>
             Effect.gen(function* () {
@@ -2350,6 +2358,12 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
         run(Effect.flatMap(openWorkspace(workspaceId, observed, proof), (entry) => entry.status())),
       status: (workspaceId: string) =>
         run(Effect.flatMap(openWorkspace(workspaceId), (entry) => entry.status())),
+      /** Reads only an already open workspace's halt, outside the host's serial queue. */
+      upgradeHalt: (workspaceId: string) =>
+        Effect.suspend(() => {
+          const entry = entries.get(workspaceId)
+          return entry && !entry.isClosing() ? entry.upgradeHalt() : Effect.fail(fail('closed'))
+        }),
       // The lookup is serialized locally; mailbox/network work deliberately
       // runs after releasing the host's resource lock.
       keyRound: (
