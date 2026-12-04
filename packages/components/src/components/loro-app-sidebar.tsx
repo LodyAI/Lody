@@ -586,7 +586,7 @@ import {
   type SidebarNavigationLocalSection,
 } from '@/components/sidebar-navigation-model';
 import {
-  RenameSessionDialogView,
+  RenameSessionDialog,
   type RenameSessionDialogTarget,
 } from '@/components/sessions/rename-session-dialog';
 import { copyTextToClipboard } from '@/lib/clipboard';
@@ -1118,7 +1118,7 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
   );
 
   const renameDialog = (
-    <RenameSessionDialogView
+    <RenameSessionDialog
       target={renameTarget}
       onClose={() => setRenameTarget(null)}
       onRename={(sessionId, nextTitle) => onRename?.(sessionId, nextTitle)}
@@ -1823,7 +1823,7 @@ export const LocalProjectItem = memo(function LocalProjectItem({
               data-id={`show-less:${groupKey}`}
               data-scope-item="row"
               data-sidebar-show-less={groupKey}
-              {...stylex.props(appStyles.showMore)}
+              className={cn(SIDEBAR_CAPTION_TEXT_CLASS, stylex.props(appStyles.showMore).className)}
               aria-label={showLessLabel}
               onClick={() => onShowLess(groupKey)}
             >
@@ -4622,7 +4622,7 @@ export function LoroAppSidebar({
   const handleInviteClicked = useCallback(() => {
     if (!workspaceSlug) return;
     closeMobileDrawer();
-    openSettings('workspace');
+    openSettings('people');
   }, [closeMobileDrawer, openSettings, workspaceSlug]);
 
   const handleLinkRepoClicked = useCallback(() => {

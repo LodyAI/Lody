@@ -136,3 +136,5 @@ entry carries its signed `e2eeIntent`. Read grants cannot authorize either write
 - rawOutput shapes are per-provider payload quirks (Codex aggregated output,
   Claude Code string output for search tools, Pi truncated flag); treat shape
   detection as best-effort and prefer explicit fields over guesses.
+
+See [agent-domain contracts](agent-domain/AGENTS.md) for the protocol-neutral subpath.

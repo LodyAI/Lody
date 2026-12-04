@@ -19,7 +19,10 @@ import { getWebWorkspaceLayoutRootClassName, isSettingsRoute } from './workspace
 import { FocusScope } from '@/ui/focus-scope';
 import { WindowDragStrip } from '@/ui/window-drag-region';
 import { cn } from '@/lib/utils';
-import { getNavigationSidebarMinWidth } from '@/lib/boot-shell-script';
+import {
+  getNavigationSidebarDefaultWidth,
+  getNavigationSidebarMinWidth,
+} from '@/lib/boot-shell-script';
 import { CompactNavigationDialog } from './compact-navigation-dialog';
 import { WorkspaceCard } from './workspace-frame';
 import { todayPinnedAtom } from '@/atoms/sidebar-state';
@@ -114,7 +117,9 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
   // that same actual width, or an old out-of-range preference leaves a gap.
   const sidebarSlideWidth = Math.min(
     Math.max(
-      sidebarLastWidth > 0 ? sidebarLastWidth : DEFAULT_DESKTOP_SIDEBAR_WIDTH,
+      sidebarLastWidth > 0
+        ? sidebarLastWidth
+        : getNavigationSidebarDefaultWidth(DEFAULT_DESKTOP_SIDEBAR_WIDTH),
       getNavigationSidebarMinWidth()
     ),
     MAX_DESKTOP_SIDEBAR_WIDTH

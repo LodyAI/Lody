@@ -15,11 +15,13 @@ tuning shortcut are in [`README.md`](README.md).
 - Content SSOT for docs/blog/changelog/legal is `content/**`. Edit those MDX
   files directly. Public document images and compatibility files are tracked in
   `public/_docs-assets/` and `public/.well-known/`.
-- Ordinary site HTTPS navigation must remain in the browser. The global head owns
-  an app-id-only iOS Smart App Banner; never add an `app-argument`. The empty files
-  in `public/.well-known/` deliberately revoke previously published iOS/Android
-  app-link associations; keep Android associations empty and allow only the recovery
-  `webcredentials` exception below for Apple. Universal links remain revoked.
+- Ordinary site HTTPS navigation (marketing, docs, auth, invite, share, and recovery)
+  must remain in the browser. The global head owns an app-id-only iOS Smart App Banner;
+  never add an `app-argument`. `public/.well-known/apple-app-site-association` grants
+  recovery `webcredentials` and strictly conversation-scoped mobile `applinks`
+  (`/<workspaceSlug>/sessions/<sessionId>` only, excluding reserved prefixes);
+  `public/.well-known/assetlinks.json` authorizes `ai.lody.android` for the same
+  conversation-only App Links.
 
 ## Marketing shell (pricing / download / changelog)
 
@@ -124,12 +126,13 @@ tuning shortcut are in [`README.md`](README.md).
   `components/mdx.tsx`; rationale:
   [docs preview note](../.agents/notes/implemented/feature/2026-10-06-docs-embedded-product-previews.md).
 
-## Recovery passkey association exception
+## Domain association policy
 
-Owner's 2026-11-10 Web recovery direction permits
-`public/.well-known/apple-app-site-association` (relative to `site-docs`) to contain
-only `webcredentials.apps` for the reviewed native app identifiers. This is a
-passkey-only exception to empty association revocations. Never add `applinks`,
-`appclips`, universal-link handlers or Android website VIEW filters. Keep
-`.well-known/assetlinks.json` as the empty array. Ordinary HTTPS links still open
-in the browser; this exception grants no app-link navigation.
+`public/.well-known/apple-app-site-association` (relative to `site-docs`) carries
+`webcredentials.apps` for recovery passkeys plus `applinks` for
+`YTRMX32C99.ai.lody.mobile` scoped strictly to conversation session URLs
+(`/<workspaceSlug>/sessions/<sessionId>`), excluding reserved landing, locale, auth,
+and `/recovery` prefixes. Never add `appclips` or broad site-wide `applinks`.
+`public/.well-known/assetlinks.json` authorizes `ai.lody.android` with its release
+signing SHA-256 certificate fingerprint(s) for conversation-only Android App Links;
+never commit debug or placeholder fingerprints.

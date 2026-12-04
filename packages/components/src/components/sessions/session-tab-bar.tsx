@@ -212,6 +212,7 @@ const styles = stylex.create({
   hiddenAction: {
     opacity: {
       default: 0,
+      ':focus-visible': 1,
       [stylex.when.ancestor(':where([role="tab"]):hover')]: {
         default: null,
         '@media (hover: hover)': 1,
@@ -490,6 +491,7 @@ function TabContent({
         if (!isEditing) void onTabSelect(session.id);
       }}
       onKeyDown={(event) => {
+        if (event.target !== event.currentTarget) return;
         if (isEditing) return;
         if (event.key === 'Enter' || event.key === ' ') {
           event.preventDefault();
@@ -623,6 +625,7 @@ function DraftTabContent({
         void onSelect(draft.id);
       }}
       onKeyDown={(event) => {
+        if (event.target !== event.currentTarget) return;
         if (event.key === 'Enter' || event.key === ' ') {
           event.preventDefault();
           void onSelect(draft.id);
@@ -706,6 +709,7 @@ function ViewerTabContent({
         void onSelect(tab.id);
       }}
       onKeyDown={(event) => {
+        if (event.target !== event.currentTarget) return;
         if (event.key === 'Enter' || event.key === ' ') {
           event.preventDefault();
           void onSelect(tab.id);

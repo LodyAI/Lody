@@ -67,11 +67,50 @@ await test('site-owned aliases and prose mentions are allowed', () => {
   }
 });
 
-await test('published association grants recovery webcredentials only and keeps app links revoked', () => {
+await test('published association preserves webcredentials and scopes applinks to mobile conversation URLs only', () => {
   const read = (name) =>
     JSON.parse(readFileSync(path.join(packageRoot, 'public/.well-known', name), 'utf8'));
-  assert.deepEqual(read('apple-app-site-association'), {
-    webcredentials: { apps: ['YTRMX32C99.ai.lody.desktop', 'YTRMX32C99.ai.lody.mobile'] },
+  const aasa = read('apple-app-site-association');
+  assert.deepEqual(aasa.webcredentials, {
+    apps: ['YTRMX32C99.ai.lody.desktop', 'YTRMX32C99.ai.lody.mobile'],
   });
-  assert.deepEqual(read('assetlinks.json'), []);
+  assert.equal(aasa.appclips, undefined);
+  assert.equal(aasa.applinks?.details?.length, 1);
+  const [detail] = aasa.applinks.details;
+  assert.deepEqual(detail.appIDs, ['YTRMX32C99.ai.lody.mobile']);
+  const includes = detail.components.filter((component) => !component.exclude);
+  assert.deepEqual(
+    includes.map((component) => component['/']),
+    ['/?*/sessions/?*']
+  );
+  const excludes = new Set(
+    detail.components.filter((component) => component.exclude).map((component) => component['/'])
+  );
+  for (const required of [
+    '/docs/*',
+    '/zh/*',
+    '/recovery/*',
+    '/sessions/*',
+    '/*/sessions/',
+    '/*/sessions/*/?*',
+  ]) {
+    assert.ok(excludes.has(required), `missing AASA exclude for ${required}`);
+  }
+  const headers = readFileSync(path.join(packageRoot, 'public/_headers'), 'utf8');
+  assert.ok(headers.includes('/.well-known/apple-app-site-association'));
+  assert.ok(headers.includes('Content-Type: application/json'));
+  const assetlinks = read('assetlinks.json');
+  assert.deepEqual(assetlinks, [
+    {
+      relation: ['delegate_permission/common.handle_all_urls'],
+      target: {
+        namespace: 'android_app',
+        package_name: 'ai.lody.android',
+        sha256_cert_fingerprints: [
+          'D3:96:54:3A:90:E4:E2:32:FD:1B:25:5F:CB:7C:06:5B:5C:A4:40:04:33:8A:06:22:C1:70:B7:10:FA:85:C9:E1',
+          'CC:D6:64:51:7B:C8:18:79:96:1B:85:85:13:FF:FB:4E:96:EE:AE:58:A7:98:2B:D9:C7:05:E4:1B:AC:B5:B1:31',
+        ],
+      },
+    },
+  ]);
 });

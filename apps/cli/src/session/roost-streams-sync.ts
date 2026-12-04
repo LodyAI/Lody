@@ -39,7 +39,6 @@ import {
   getLoroSessionHistoryStreamId,
   getLoroStreamsShardUrls,
   loroStreamsWebSocketOptions,
-  roostHistorySourceId,
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
@@ -371,9 +370,10 @@ export function createRoostExplicitAdapter(args: {
 const defaultResolveGenerationChain = async (
   client: RoostNativeClient,
   owner: Uint8Array,
-  sessionId: SessionId
+  sessionId: SessionId,
+  workspaceId: WorkspaceId
 ): Promise<readonly string[]> => {
-  const generation = new RoostHistoryGeneration(client, owner, sessionId);
+  const generation = new RoostHistoryGeneration(client, owner, sessionId, workspaceId);
   await generation.resolve();
   return generation.generationStreams;
 };
@@ -450,15 +450,18 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
   const maxHoleRepairs = options.maxHoleRepairs ?? DEFAULT_MAX_HOLE_REPAIRS;
   const fetchImpl = options.fetch ?? getCliHttpFetch({ logger: options.logger });
   const acquireOwner = options.acquireOwner ?? acquireRoostStreamsSyncOwner;
+  const usesCustomStreamResolver =
+    options.resolveGenerationChain !== undefined || options.resolveLocalStream !== undefined;
   const resolveGenerationChain =
     options.resolveGenerationChain ??
     (options.resolveLocalStream
       ? async (client: RoostNativeClient, owner: Uint8Array, sessionId: SessionId) => {
           const tip = await options.resolveLocalStream!(client, owner, sessionId);
-          const root = roostHistorySourceId(sessionId, 'root');
+          const root = getLoroSessionHistoryStreamId(options.workspaceId, sessionId);
           return tip === root ? [root] : [root, tip];
         }
-      : defaultResolveGenerationChain);
+      : (client: RoostNativeClient, owner: Uint8Array, sessionId: SessionId) =>
+          defaultResolveGenerationChain(client, owner, sessionId, options.workspaceId));
   const shardUrls = getLoroStreamsShardUrls(options.streamsBaseUrl, options.shardHostSuffix);
 
   let closed = false;
@@ -960,8 +963,11 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
                     );
                     if (Exit.isFailure(chainExit)) return yield* Effect.failCause(chainExit.cause);
                     const chain = chainExit.value;
-                    const localStreamId =
-                      chain[chain.length - 1] ?? roostHistorySourceId(sessionId, 'root');
+                    const physicalStreamId = getLoroSessionHistoryStreamId(
+                      options.workspaceId,
+                      sessionId
+                    );
+                    const localStreamId = chain[chain.length - 1] ?? physicalStreamId;
                     const existing = rooms.get(sessionId);
                     if (existing && !existing.closed) {
                       if (existing.localStreamId === localStreamId) {
@@ -982,10 +988,6 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
                     }
                     if (closed || isRemoving(sessionId)) return { status: 'closed' as const };
 
-                    const physicalStreamId = getLoroSessionHistoryStreamId(
-                      options.workspaceId,
-                      sessionId
-                    );
                     const streamUrl = createLoroStreamUrl({
                       bucketId,
                       streamId: physicalStreamId,
@@ -1021,24 +1023,29 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
                     if (closed || isRemoving(sessionId)) return { status: 'closed' as const };
 
                     if (chain.length > 1) {
-                      let ancestorSynced = priorGenerationSynced;
-                      if (!ancestorSynced) {
-                        const ancestorExit = yield* Effect.exit(
-                          restore(hasSyncedAncestor(owner.client, chain.slice(0, -1), remoteId))
-                        );
-                        if (Exit.isFailure(ancestorExit)) {
-                          return yield* Effect.failCause(ancestorExit.cause);
+                      let incompatible =
+                        !usesCustomStreamResolver && localStreamId !== physicalStreamId;
+                      if (!incompatible) {
+                        let ancestorSynced = priorGenerationSynced;
+                        if (!ancestorSynced) {
+                          const ancestorExit = yield* Effect.exit(
+                            restore(hasSyncedAncestor(owner.client, chain.slice(0, -1), remoteId))
+                          );
+                          if (Exit.isFailure(ancestorExit)) {
+                            return yield* Effect.failCause(ancestorExit.cause);
+                          }
+                          ancestorSynced = ancestorExit.value;
                         }
-                        ancestorSynced = ancestorExit.value;
+                        incompatible = ancestorSynced;
                       }
-                      if (ancestorSynced) {
+                      if (incompatible) {
                         retryAttempts.delete(sessionId);
                         deferredTriggers.delete(sessionId);
                         yield* cancelRetry(sessionId);
                         if (!generationBlockedSessions.has(sessionId)) {
                           generationBlockedSessions.add(sessionId);
                           options.logger.warn(
-                            `[${sessionId}] Roost local generation rotated after cloud sync; pausing sync on ${physicalStreamId} to prevent single-writer branch conflict`
+                            `[${sessionId}] Roost local generation (${localStreamId}) diverges from canonical stream ${physicalStreamId}; pausing sync to preserve Ed25519 seal verification`
                           );
                         }
                         return { status: 'generation-incompatible' as const };
@@ -1509,7 +1516,7 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
                   sessionId
                 );
                 const remoteId = roostStreamsSyncRemoteId(bucketId, physicalStreamId);
-                const rootStreamId = roostHistorySourceId(sessionId, 'root');
+                const rootStreamId = physicalStreamId;
                 const chain = yield* Effect.tryPromise({
                   try: () => resolveGenerationChain(owner.client, owner.owner, sessionId),
                   catch: (error) => error,
@@ -1720,20 +1727,18 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
           try: () => resolveGenerationChain(owner.client, owner.owner, sessionId),
           catch: (error) => error,
         });
-        const localStreamId = chain[chain.length - 1] ?? roostHistorySourceId(sessionId, 'root');
         const physicalStreamId = getLoroSessionHistoryStreamId(options.workspaceId, sessionId);
+        const localStreamId = chain[chain.length - 1] ?? physicalStreamId;
         const remoteId = roostStreamsSyncRemoteId(bucketId, physicalStreamId);
         if (chain.length > 1) {
-          const ancestorSynced = yield* hasSyncedAncestor(
-            owner.client,
-            chain.slice(0, -1),
-            remoteId
-          );
-          if (ancestorSynced) {
+          const incompatible =
+            (!usesCustomStreamResolver && localStreamId !== physicalStreamId) ||
+            (yield* hasSyncedAncestor(owner.client, chain.slice(0, -1), remoteId));
+          if (incompatible) {
             if (!generationBlockedSessions.has(sessionId)) {
               generationBlockedSessions.add(sessionId);
               options.logger.warn(
-                `[${sessionId}] Roost local generation rotated after cloud sync; pausing sync on ${physicalStreamId} to prevent single-writer branch conflict`
+                `[${sessionId}] Roost local generation (${localStreamId}) diverges from canonical stream ${physicalStreamId}; pausing sync to preserve Ed25519 seal verification`
               );
             }
             return;
