@@ -526,6 +526,22 @@ describe('schedule-write-sync', () => {
     await cache.disposeAll();
   });
 
+  it('writes a deletion tombstone without waiting for remote hydration', async () => {
+    const cache = createManagedStoreCache({
+      releaseDelayMs: 60_000,
+      create: async () => ({
+        dispose() {},
+        getState: () => ({ definition: { activationId: 'stale' } }),
+        firstSynced: new Promise<void>(() => {}),
+        waitUntilSynced: async () => {},
+      }),
+    });
+    const write = vi.fn(() => 'deleted');
+    expect(await withScheduleWrite(cache, 'schedule', write, { deletion: true })).toBe('deleted');
+    expect(write).toHaveBeenCalledOnce();
+    await cache.disposeAll();
+  });
+
   it('creates a new definition offline without waiting for remote hydration', async () => {
     const cache = createManagedStoreCache({
       releaseDelayMs: 60_000,

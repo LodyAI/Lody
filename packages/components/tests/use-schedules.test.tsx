@@ -477,4 +477,29 @@ describe('Schedule document detail readiness', () => {
     await act(async () => {});
     expect(seen.at(-1)).toMatchObject({ ready: true, document: null });
   });
+
+  it('reports a retryable offline state when first sync outlives the wait', async () => {
+    vi.useFakeTimers();
+    const hydrate = deferred();
+    const stale = { definition: { activationId: 'stale' } };
+    const h = documentHarness(stale, hydrate.promise);
+    const seen: Array<{ ready: boolean; syncTimedOut: boolean; document: unknown }> = [];
+    await act(async () => {
+      store.set(activeWorkspaceRuntimeAtom, h.runtime);
+      root.render(
+        <Provider store={store}>
+          <DocumentHost onValue={(value) => seen.push(value as never)} />
+        </Provider>
+      );
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    expect(seen.at(-1)).toMatchObject({ ready: false, syncTimedOut: true, document: stale });
+    await act(async () => {
+      hydrate.resolve();
+    });
+    expect(seen.at(-1)).toMatchObject({ ready: true, syncTimedOut: false });
+    vi.useRealTimers();
+  });
 });

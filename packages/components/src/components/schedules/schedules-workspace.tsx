@@ -231,6 +231,11 @@ function SupportedSchedulesWorkspace({
   const store = useStore();
   const detail = useScheduleDocument(scheduleId);
   const [error, setError] = useState<string>();
+  const [detailSaveError, setDetailSaveError] = useState<{
+    scheduleId: string;
+    message: string;
+  } | null>(null);
+  useEffect(() => setDetailSaveError(null), [scheduleId]);
   const [confirmation, setConfirmation] = useState<{
     title: string;
     description: string;
@@ -344,6 +349,7 @@ function SupportedSchedulesWorkspace({
           now: getServerNow(),
           activationId: uuid(),
           requestId: uuid(),
+          expectedActivationId: row.activationId,
         })
       );
     };
@@ -584,7 +590,11 @@ function SupportedSchedulesWorkspace({
   };
   const deleteSchedule = (id: string) => async () => {
     if (!repository || !user) return;
-    await runtime!.withScheduleStore(id, () => repository.delete(id, user.id, getServerNow()));
+    await runtime!.withScheduleStore(
+      id,
+      () => repository.delete(id, user.id, getServerNow()),
+      { deletion: true }
+    );
     if (scheduleId === id) open();
   };
   const cancelMessage = (row: ScheduleRegistryRow) => async () => {
@@ -597,6 +607,7 @@ function SupportedSchedulesWorkspace({
         now: getServerNow(),
         activationId: uuid(),
         requestId: uuid(),
+        expectedActivationId: row.activationId,
       })
     );
   };
@@ -804,7 +815,19 @@ function SupportedSchedulesWorkspace({
       onOpenSession={openSession}
     />
   ) : !detail.ready ? (
-    <p {...stylex.props(styles.loadingMessage)}>{t('schedules.loading', 'Loading schedules…')}</p>
+    detail.syncTimedOut ? (
+      <p {...stylex.props(styles.loadingMessage)}>
+        {t(
+          'schedules.syncPending',
+          'Waiting for the latest schedule state to sync. It updates automatically once connected.'
+        )}
+        <button type="button" onClick={detail.retry}>
+          {t('common.retry', 'Retry')}
+        </button>
+      </p>
+    ) : (
+      <p {...stylex.props(styles.loadingMessage)}>{t('schedules.loading', 'Loading schedules…')}</p>
+    )
   ) : !detail.document || !row ? (
     <p {...stylex.props(styles.loadingMessage)}>
       {t('schedules.notFound', 'This schedule is unavailable or deleted.')}
@@ -830,6 +853,11 @@ function SupportedSchedulesWorkspace({
           </span>
         </p>
       ) : null}
+      {detailSaveError?.scheduleId === scheduleId ? (
+        <p {...stylex.props(styles.errorNotice)} role="alert">
+          {detailSaveError.message}
+        </p>
+      ) : null}
       {detail.document.message ? (
         <ScheduledMessageEditor
           key={`${runtime?.workspaceId}:${scheduleId}:${detail.document.definition.activationId}`}
@@ -850,6 +878,9 @@ function SupportedSchedulesWorkspace({
         <ScheduleEditor
           key={`${runtime?.workspaceId}:${scheduleId}:${detail.document.definition.activationId}`}
           document={detail.document}
+          onSaveError={(message) =>
+            setDetailSaveError({ scheduleId: scheduleId as string, message })
+          }
           disabledReason={
             !isOwner
               ? t('schedules.ownerOnly', 'Only the schedule owner can save changes.')
@@ -963,12 +994,14 @@ function ScheduleEditor({
   onSaved,
   onCancel,
   onOpenSession,
+  onSaveError,
 }: {
   document?: ScheduleDocument;
   disabledReason?: string;
   onSaved: (id: string) => void;
   onCancel: () => void;
   onOpenSession: (id: string) => void;
+  onSaveError?: (message: string) => void;
 }) {
   const { t } = useTranslation();
   const mobile = useIsMobile();
@@ -1222,6 +1255,7 @@ function ScheduleEditor({
             actorId: user.id,
             now: getServerNow(),
             create: !document,
+            expectedActivationId: document?.definition.activationId,
             draft: {
               title: value.title,
               prompt: value.prompt,
@@ -1240,11 +1274,11 @@ function ScheduleEditor({
       );
       onSaved(identity.scheduleId);
     } catch (e) {
-      setError(
-        e instanceof Error
-          ? e.message
-          : t('schedules.saveError', 'The schedule could not be saved.')
-      );
+      const message =
+        e instanceof Error ? e.message : t('schedules.saveError', 'The schedule could not be saved.');
+      setError(undefined);
+      if (onSaveError) onSaveError(message);
+      else setError(message);
     } finally {
       setSaving(false);
     }

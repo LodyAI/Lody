@@ -504,6 +504,54 @@ describe('Chat-mode schedules carry no project', () => {
     expect(await repository.list()).toHaveLength(0);
   });
 
+  it('fails a definition write when the document moved since the caller read it', async () => {
+    const port = memoryPort();
+    const repository = new ScheduleRepository(port, 'workspace' as never);
+    await repository.save({
+      scheduleId: 'guarded',
+      draft: chatDraft(),
+      actorId: 'owner',
+      now: 1,
+      activationId: 'activation-1',
+      activityId: 'created',
+      create: true,
+    });
+    await expect(
+      repository.setEnabled({
+        scheduleId: 'guarded',
+        enabled: false,
+        actorId: 'owner',
+        now: 2,
+        activationId: 'activation-2',
+        requestId: 'pause-1',
+        expectedActivationId: 'activation-stale',
+      })
+    ).rejects.toThrow('Schedule changed');
+    expect((await repository.read('guarded'))?.definition.enabled).toBe(true);
+    await repository.setEnabled({
+      scheduleId: 'guarded',
+      enabled: false,
+      actorId: 'owner',
+      now: 2,
+      activationId: 'activation-2',
+      requestId: 'pause-1',
+      expectedActivationId: 'activation-1',
+    });
+    expect((await repository.read('guarded'))?.definition.enabled).toBe(false);
+    await expect(
+      repository.save({
+        scheduleId: 'guarded',
+        draft: chatDraft(),
+        actorId: 'owner',
+        now: 3,
+        activationId: 'activation-3',
+        activityId: 'edit-1',
+        expectedActivationId: 'activation-1',
+      })
+    ).rejects.toThrow('Schedule changed');
+    expect((await repository.read('guarded'))?.definition.activationId).toBe('activation-2');
+  });
+
   it('purges terminal one-time messages after retention and retries a busy purge', async () => {
     const docs = new Map<string, LoroDoc>();
     const rows = new Map<string, unknown>();

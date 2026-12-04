@@ -29,8 +29,8 @@ import {
 } from './schedule-types';
 
 export class ScheduleChangedError extends Error {
-  constructor() {
-    super('Schedule changed since removal was requested');
+  constructor(message = 'Schedule changed since removal was requested') {
+    super(message);
   }
 }
 
@@ -170,7 +170,8 @@ export class ScheduleRepository {
   private async write(
     document: ScheduleDocument,
     pause = false,
-    assertCurrent?: () => void
+    assertCurrent?: () => void,
+    expectedActivationId?: string
   ): Promise<void> {
     if (pause && document.definition.enabled)
       throw new Error('Schedule pause must disable execution');
@@ -184,6 +185,11 @@ export class ScheduleRepository {
     });
     try {
       assertCurrent?.();
+      if (expectedActivationId !== undefined) {
+        const current = scheduleDocumentFromMirrorState(mirror.getState(), row.scheduleId);
+        if (current?.definition.activationId !== expectedActivationId)
+          throw new ScheduleChangedError('Schedule changed since this edit was started');
+      }
       mirror.setState({
         ...document,
         message: { payload: document.message },
@@ -241,6 +247,8 @@ export class ScheduleRepository {
     activationId: string;
     activityId: string;
     create?: boolean;
+    /** Version the caller's view was based on; a moved document fails the write. */
+    expectedActivationId?: string;
     /** Creation only; omitted preserves the ordinary enabled-by-default contract. */
     initialEnabled?: boolean;
     assertCurrent?: () => void;
@@ -307,7 +315,7 @@ export class ScheduleRepository {
       )
         throw new Error('Idempotency key conflict');
       // Explicit replay completes a doc-first write; discovery never publishes it.
-      await this.write(previous!, false, args.assertCurrent);
+      await this.write(previous!, false, args.assertCurrent, args.expectedActivationId);
       return previous!;
     }
     if (args.create && previous) throw new Error('Schedule id already exists');
@@ -339,7 +347,7 @@ export class ScheduleRepository {
       ...(message ? { message } : {}),
       timeline: [...(previous?.timeline ?? []), activity],
     };
-    await this.write(document, false, args.assertCurrent);
+    await this.write(document, false, args.assertCurrent, args.expectedActivationId);
     return document;
   }
 
@@ -351,6 +359,8 @@ export class ScheduleRepository {
     activationId: string;
     requestId: string;
     requesterSessionId?: string;
+    /** Version the caller's view was based on; a moved document fails the write. */
+    expectedActivationId?: string;
   }): Promise<void> {
     const document = await this.owned(args.scheduleId, args.actorId);
     const prior = document.timeline.find((entry) => entry.id === args.requestId);
@@ -364,7 +374,7 @@ export class ScheduleRepository {
         throw new Error('Idempotency key conflict');
       // An old pause retry must never undo a later human resume.
       if (!args.enabled && document.definition.enabled) return;
-      await this.write(document, !args.enabled);
+      await this.write(document, !args.enabled, undefined, args.expectedActivationId);
       return;
     }
     document.definition = {
@@ -383,7 +393,7 @@ export class ScheduleRepository {
         createdAt: args.now,
       })
     );
-    await this.write(document, !args.enabled);
+    await this.write(document, !args.enabled, undefined, args.expectedActivationId);
   }
 
   /**

@@ -53,11 +53,11 @@ export async function withScheduleWrite<
   cache: ManagedStoreCache<string, S>,
   id: string,
   write: (store: S) => T | Promise<T>,
-  options?: { create?: boolean }
+  options?: { create?: boolean; deletion?: boolean }
 ): Promise<T> {
   const store = await cache.acquire(id);
   try {
-    if (!options?.create) await store.firstSynced;
+    if (!options?.create && !options?.deletion) await store.firstSynced;
     return await write(store);
   } finally {
     void store

@@ -219,7 +219,7 @@ export type WorkspaceRuntime = {
   withScheduleStore: <T>(
     scheduleId: string,
     fn: (store: ScheduleDocStore) => Promise<T> | T,
-    options?: { create?: boolean }
+    options?: { create?: boolean; deletion?: boolean }
   ) => Promise<T>;
   acquireScheduleStore: (scheduleId: string) => Promise<ScheduleDocStore>;
   /** Today outline pages and member date indexes (specs/today-outline.md). */
