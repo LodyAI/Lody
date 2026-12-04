@@ -172,9 +172,10 @@ function fixture(kind: 0 | 1 | 2 = 0, activeDevices = 2) {
       ),
     appendCas: (_anchor, expected, record) =>
       Effect.suspend(() => {
-        // Observe both actual durable originals at the transport boundary, not
-        // only the eventual result after publication has already happened.
-        expect(row()?.record).toEqual(Buffer.from(record));
+        const decoded = ok(decodeRecord(record)).body;
+        const checkpointRecord =
+          decoded.type === 'ordinary' && decoded.operation.type === 'checkpoint';
+        if (!checkpointRecord) expect(row()?.record).toEqual(Buffer.from(record));
         const journalDb = new Database(files.journal);
         try {
           const pending = journalDb.prepare('SELECT pending FROM submission_journal').get() as {
@@ -186,13 +187,14 @@ function fixture(kind: 0 | 1 | 2 = 0, activeDevices = 2) {
         }
         const candidatePurpose = new TextEncoder().encode('lody-e2ee/local-epoch-candidate/v1\0');
         expect(
-          native.plains.some(
-            (plain) =>
-              plain.length > candidatePurpose.length &&
-              plain
-                .subarray(0, candidatePurpose.length)
-                .every((value, index) => value === candidatePurpose[index])
-          )
+          checkpointRecord ||
+            native.plains.some(
+              (plain) =>
+                plain.length > candidatePurpose.length &&
+                plain
+                  .subarray(0, candidatePurpose.length)
+                  .every((value, index) => value === candidatePurpose[index])
+            )
         ).toBe(true);
         if (mode === 'unavailable') return Effect.fail(new LedgerLogError());
         if (!view.head.equals(expected.head) || view.length !== expected.length)
@@ -553,7 +555,7 @@ describe('durable local epoch rotation', () => {
               )
             )
               return Effect.sync(() => f.append(record));
-            return f.remote.appendCas(anchor, point, record);
+            return f.remote.appendCas(anchor, point, record, null);
           }),
       });
       await Effect.runPromise(
@@ -593,7 +595,7 @@ describe('durable local epoch rotation', () => {
                 kind: 'personal',
                 signer: device.ledgerSigner,
               });
-              yield* control.acknowledge(yield* control.execute(consent.command));
+              yield* control.acknowledge(yield* control.execute(consent.command, consent.evidence));
               yield* control.acknowledge(
                 yield* control.execute({ _tag: 'RevokeDevice', target: device.deviceId })
               );
@@ -1271,6 +1273,29 @@ describe('durable local epoch rotation', () => {
           } finally {
             db.close();
           }
+        })
+      )
+    );
+  });
+  it('appends and acknowledges the due checkpoint at 129 before signing the publication', async () => {
+    const f = fixture();
+    while (f.view().length < 127) f.requestRotation();
+    if (f.view().length === 128) f.append(f.signOrdinary([9, [1]]));
+    else f.requestRotation();
+    expect(f.view().length).toBe(129);
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { rotation, journal } = yield* f.open();
+          const result = yield* rotation.publish();
+          expect(result).toMatchObject({ outcome: 'Committed', epoch: 1, binding: 'current' });
+          const records = f.records();
+          expect(records).toHaveLength(131);
+          const checkpoint = ok(decodeRecord(records[129]!)).body;
+          expect(checkpoint.type === 'ordinary' && checkpoint.operation.type).toBe('checkpoint');
+          expect(records[130]).toEqual(result.record);
+          expect((yield* journal.load(f.context.genesis)).record).toEqual(result.record);
+          expect(f.signed()).toBe(2);
         })
       )
     );

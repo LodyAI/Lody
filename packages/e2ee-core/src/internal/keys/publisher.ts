@@ -36,6 +36,7 @@ import { prepareLedgerRecord, signLedgerRecord } from '../ledger/signing';
 import { VerifiedLedger, type VerifiedLedgerError } from '../ledger/verified-ledger';
 import { makeAdmissionGate, own, ownIdentity } from '../lifecycle';
 import { LedgerSubmission, SubmissionError, type SubmissionFailure } from '../submission';
+import { appendDueCheckpoint, isCheckpointRecord } from '../submission/checkpoint';
 import type { ContentError, ValidationError } from '../foundation/errors';
 import type { LedgerError } from '../ledger/errors';
 import type { HpkePrimitiveError } from '../crypto/hpke';
@@ -728,6 +729,18 @@ export class EpochPublisher extends Context.Service<
         return { ...row, blob };
       });
 
+      const settleCheckpoint = Effect.fnUntraced(function* (
+        submitted: Effect.Effect<SubmissionResult | null, SubmissionFailure>
+      ) {
+        const done = yield* submit(submitted);
+        if (!done) return yield* fail('context-changed');
+        const entry = yield* submit(submission.pending());
+        const view = yield* current();
+        if (!entry.checkpoint || !Result.getOrThrow(hasVerifiedCheckpoint(view, entry.checkpoint)))
+          return yield* fail('context-changed');
+        yield* submit(submission.acknowledge(done));
+      });
+
       const publish = Effect.fnUntraced(function* (
         removing?: Bytes.MembershipId,
         baseEpoch?: number
@@ -735,7 +748,7 @@ export class EpochPublisher extends Context.Service<
         const target = removing
           ? yield* Effect.fromResult(Bytes.membershipId(removing.toBytes()))
           : undefined;
-        const view = yield* current();
+        let view = yield* current();
         const existing = yield* loadActive();
         if (existing) {
           const decoded = yield* Effect.fromResult(decodeRecord(existing.record));
@@ -765,7 +778,9 @@ export class EpochPublisher extends Context.Service<
           }
         }
         const pending = yield* submit(submission.pending());
-        if (pending.record) {
+        if (pending.record && isCheckpointRecord(pending.record))
+          yield* settleCheckpoint(submission.resume());
+        else if (pending.record) {
           const decoded = yield* Effect.fromResult(decodeRecord(pending.record));
           if (decoded.body.type !== 'ordinary' || !publication(decoded.body.operation))
             return yield* fail('busy');
@@ -782,6 +797,12 @@ export class EpochPublisher extends Context.Service<
           const recovered = yield* recoverMissing();
           return recovered ?? (yield* fail('candidate-missing'));
         }
+        view = yield* appendDueCheckpoint(
+          current,
+          ledgerSigner,
+          (record) => settleCheckpoint(submission.submit(record)),
+          () => fail('context-changed')
+        );
         yield* manager(view, target);
         const viewState = internalViewState(view);
         if (!viewState) return yield* fail('unauthorized');

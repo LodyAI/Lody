@@ -1148,7 +1148,7 @@ it('submits prepared signed bytes through real SQLite and recovers without a liv
         record: Uint8Array
       ) =>
         Effect.gen(function* () {
-          yield* remote.service.appendCas(anchor, expected, record);
+          yield* remote.service.appendCas(anchor, expected, record, null);
           return yield* new LedgerLogError();
         }),
     };

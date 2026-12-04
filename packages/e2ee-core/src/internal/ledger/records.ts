@@ -358,6 +358,16 @@ export function hashRecordBytes(record: Uint8Array): Bytes.RecordHash {
   if (!decoded) throw new LedgerError({ code: 'canonical' });
   return hashRecordBody(decoded);
 }
+/**
+ * Whether a decoded record is a self-service operation charged against the
+ * membership quota: tag 4, tag 5 and tag 12 (which contains a tag 5).
+ * Checkpoints and every other operation are exempt.
+ */
+export const isSelfServiceRecord = (decoded: DecodedRecord) =>
+  decoded.body.type === 'ordinary' &&
+  (decoded.body.operation.type === 'admitDevice' ||
+    decoded.body.operation.type === 'revokeDevice' ||
+    decoded.body.operation.type === 'revokeDeviceAndPublishEpoch');
 /** Body bytes of a 2-element record without parsing its operation, or undefined. */
 export function decodeRecordBody(record: Uint8Array): Uint8Array | undefined {
   const root = decodeCbor(record);

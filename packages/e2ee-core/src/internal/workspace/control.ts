@@ -4,6 +4,7 @@ import { keyId } from '../foundation/identifiers';
 import { deviceKeyBundle } from '../crypto/device-keys';
 import { prepareLedgerCommand, type LedgerCommand } from '../ledger/admission';
 import { signLedgerRecord } from '../ledger/signing';
+import { appendDueCheckpoint } from '../submission/checkpoint';
 import { decodeRecord, hasVerifiedCheckpoint } from '../ledger';
 import { makeCloseGuard, own, ownIdentity } from '../lifecycle';
 import { LedgerSubmission } from '../submission';
@@ -112,7 +113,9 @@ function captureCommand(command: LedgerCommand) {
  * revoke device, transfer owner) for this device, one at a time.
  *
  * Each command is prepared against a freshly refreshed genuine view and signed
- * once; the original is submitted through {@link LedgerSubmission}. A pending or
+ * once; the original is submitted through {@link LedgerSubmission}. When the
+ * next position is a checkpoint position, the checkpoint is appended (or another
+ * writer's adopted) and acknowledged first. A pending or
  * unacknowledged submission blocks all new signing. Results are acknowledged
  * only after the local feed contains the checkpoint the submission observed.
  * No automatic rebase or re-sign: a conflict needs a fresh user intent.
@@ -127,9 +130,16 @@ export class WorkspaceControl extends Context.Service<
     /** Refresh the verified feed through LedgerSync; source-specific failures propagate without authorizing a command. */
     refresh(): Effect.Effect<Effect.Success<ReturnType<LedgerSync['Service']['refresh']>>, unknown>;
     /** Prepare and sign once against a refreshed view, then submit; pending or unacknowledged work blocks new signing. */
-    execute(command: LedgerCommand): Effect.Effect<SubmissionResult, unknown>;
-    /** Submit the exact caller-supplied signed record; conflicts never trigger rebase or re-signing. */
-    executeOriginal(record: Uint8Array): Effect.Effect<SubmissionResult, unknown>;
+    execute(
+      command: LedgerCommand,
+      /** Exact possession evidence for AdmitMember/AdmitDevice; null or absent otherwise. */
+      evidence?: Uint8Array | null
+    ): Effect.Effect<SubmissionResult, unknown>;
+    /** Submit the exact caller-supplied signed record (with an admission's evidence); conflicts never trigger rebase or re-signing. */
+    executeOriginal(
+      record: Uint8Array,
+      evidence?: Uint8Array | null
+    ): Effect.Effect<SubmissionResult, unknown>;
     /** Resume the journaled original, or return null; never signs a replacement for an uncertain outcome. */
     resume(): Effect.Effect<SubmissionResult | null, unknown>;
     /** Consume only after the local feed durably contains the observed submission checkpoint; otherwise fail feed-not-persisted. */
@@ -152,6 +162,18 @@ export class WorkspaceControl extends Context.Service<
         if ((yield* submission.pending()).record) return yield* fail('pending');
         return undefined;
       });
+      const settleCheckpoint = Effect.fnUntraced(function* (record: Uint8Array) {
+        yield* gate.guard;
+        const result = yield* submission.submit(record, null);
+        const current = yield* refresh();
+        const entry = yield* submission.pending();
+        if (
+          !entry.checkpoint ||
+          !(yield* Effect.fromResult(hasVerifiedCheckpoint(current.view, entry.checkpoint)))
+        )
+          return yield* fail('feed-not-persisted');
+        yield* submission.acknowledge(result);
+      });
       return WorkspaceControl.of({
         current: Effect.fn('@lody/e2ee-core/WorkspaceControl.current')(function* () {
           return yield* sync.current();
@@ -159,30 +181,39 @@ export class WorkspaceControl extends Context.Service<
         refresh: Effect.fn('@lody/e2ee-core/WorkspaceControl.refresh')(function* () {
           return yield* serial.withPermit(refresh());
         }),
-        executeOriginal: Effect.fn('@lody/e2ee-core/WorkspaceControl.executeOriginal')(
-          function* (source) {
-            const parsed = yield* Effect.fromResult(decodeRecord(new Uint8Array(source)));
-            return yield* serial.withPermit(
-              Effect.gen(function* () {
-                yield* noPending();
-                if (parsed.body.type !== 'ordinary' || !parsed.body.signer.equals(deviceId))
-                  return yield* fail('invalid-command');
-                yield* refresh();
-                const result = yield* submission.submit(parsed.recordBytes);
-                yield* refresh();
-                return result;
-              })
-            );
-          }
-        ),
-        execute: Effect.fn('@lody/e2ee-core/WorkspaceControl.execute')(function* (command) {
+        executeOriginal: Effect.fn('@lody/e2ee-core/WorkspaceControl.executeOriginal')(function* (
+          source,
+          evidence = null
+        ) {
+          const parsed = yield* Effect.fromResult(decodeRecord(new Uint8Array(source)));
+          return yield* serial.withPermit(
+            Effect.gen(function* () {
+              yield* noPending();
+              if (parsed.body.type !== 'ordinary' || !parsed.body.signer.equals(deviceId))
+                return yield* fail('invalid-command');
+              yield* refresh();
+              const result = yield* submission.submit(parsed.recordBytes, evidence);
+              yield* refresh();
+              return result;
+            })
+          );
+        }),
+        execute: Effect.fn('@lody/e2ee-core/WorkspaceControl.execute')(function* (
+          command,
+          evidence = null
+        ) {
           const owned = yield* Effect.fromResult(captureCommand(command));
           return yield* serial.withPermit(
             Effect.gen(function* () {
               // A retained pending or unacknowledged result forbids all new signing.
               yield* noPending();
-              const current = yield* refresh();
-              const state = current.view.inspectState();
+              const view = yield* appendDueCheckpoint(
+                () => refresh().pipe(Effect.map((current) => current.view)),
+                ledgerSigner,
+                settleCheckpoint,
+                () => fail('feed-not-persisted')
+              );
+              const state = view.inspectState();
               if (
                 owned._tag === 'TransferOwner' &&
                 ![...state.devices.values()].some(
@@ -193,7 +224,7 @@ export class WorkspaceControl extends Context.Service<
               )
                 return yield* fail('owner-personal-device-required');
               const proposal = yield* Effect.fromResult(
-                prepareLedgerCommand(current.view, deviceId, owned)
+                prepareLedgerCommand(view, deviceId, owned)
               );
               if (owned._tag === 'RevokeDevice') {
                 const target = [...state.devices.values()].find((device) =>
@@ -213,7 +244,7 @@ export class WorkspaceControl extends Context.Service<
               }
               const record = yield* signLedgerRecord(proposal, ledgerSigner);
               yield* gate.guard;
-              const result = yield* submission.submit(record);
+              const result = yield* submission.submit(record, evidence);
               yield* refresh();
               return result;
             })

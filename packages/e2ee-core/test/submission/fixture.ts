@@ -4,7 +4,13 @@ import * as Bytes from '../../src/internal/foundation/bytes';
 import { deriveXWingPublicKey } from '../../src/internal/crypto/xwing';
 import { bytesEqual, type CborValue } from '../../src/internal/foundation/cbor';
 import { hashRecordBytes, verifyLedger, type LedgerCheckpoint } from '../../src/internal/ledger';
-import { admitDeviceOperation, genesisBody, signRecord, testDevice } from '../ledger-devices';
+import {
+  admitDeviceOperation,
+  deviceEvidence,
+  genesisBody,
+  signRecord,
+  testDevice,
+} from '../ledger-devices';
 import { LedgerLog, LedgerLogError } from '@lody/e2ee-core/services';
 const ok = Result.getOrThrow;
 export const filled = (n: number, length = 32) => new Uint8Array(length).fill(n);
@@ -96,6 +102,14 @@ export {
   acknowledgeSubmission,
 } from '../../src/internal/testing/submission';
 
+/** The exact possession evidence `selfAdmission()` names by digest. */
+export function selfAdmissionEvidence() {
+  return deviceEvidence(keys(2), {
+    genesis: anchor.toBytes(),
+    membershipId: filled(10, 16),
+    kind: 'personal',
+  }).evidence;
+}
 export function selfAdmission() {
   const target = keys(2);
   return signed([

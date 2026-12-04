@@ -5,6 +5,7 @@ import {
   bytesEqual,
   decodeEvidenceCbor,
   encodeEvidenceCbor,
+  MAX_EVIDENCE_BYTES,
   type CborValue,
 } from '../foundation/cbor';
 import type { ContentError } from '../foundation/errors';
@@ -15,7 +16,14 @@ import type { DeviceKeySigner } from '../crypto/device-signer';
 import { verifyDeviceP384Sync } from '../crypto/p384';
 import { LedgerError } from './errors';
 import { encodeMachineId } from './machine-id';
-import { domain, keyBundleCbor, kindTag, parseKeyBundle, type DeviceKind } from './records';
+import {
+  decodeRecord,
+  domain,
+  keyBundleCbor,
+  kindTag,
+  parseKeyBundle,
+  type DeviceKind,
+} from './records';
 
 /**
  * Off-ledger possession evidence (formats-v1 §5). The joining device signs the
@@ -188,5 +196,32 @@ export function evidenceKeyBundle(evidence: unknown): Result.Result<DeviceKeyBun
       return yield* Result.fail(proofFailure());
     const body = root[0];
     return yield* parseKeyBundle(body[3]!);
+  });
+}
+
+/**
+ * Whether `evidence` may accompany `record` on an append: an admission (tag 1
+ * or tag 4) requires the exact evidence whose digest is its `possessionDigest`;
+ * every other record carries none. This checks the binding only; the writer
+ * still verifies the evidence signatures and fields.
+ */
+export function checkAdmissionEvidence(
+  record: Uint8Array,
+  evidence: Uint8Array | null
+): Result.Result<void, LedgerError> {
+  return Result.gen(function* () {
+    const decoded = yield* decodeRecord(record);
+    const op = decoded.body.type === 'ordinary' ? decoded.body.operation : undefined;
+    const digest =
+      op?.type === 'admitMember'
+        ? op.request.possessionDigest
+        : op?.type === 'admitDevice'
+          ? op.possessionDigest
+          : undefined;
+    if (!digest) return evidence === null ? undefined : yield* Result.fail(proofFailure());
+    if (!(evidence instanceof Uint8Array) || evidence.length > MAX_EVIDENCE_BYTES)
+      return yield* Result.fail(proofFailure());
+    if (!possessionDigestOf(evidence).equals(digest)) return yield* Result.fail(proofFailure());
+    return undefined;
   });
 }

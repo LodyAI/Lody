@@ -1,5 +1,5 @@
 import { Result } from 'effect';
-import { decodeRecord, LedgerError } from '../internal/ledger';
+import { decodeRecord, isSelfServiceRecord, LedgerError } from '../internal/ledger';
 
 /**
  * Starting values of the byte-based self-service quota per membership
@@ -31,15 +31,9 @@ export interface SelfServiceCharge {
 export function selfServiceChargeBytes(
   record: Uint8Array
 ): Result.Result<number | null, LedgerError> {
-  return Result.map(decodeRecord(record), (decoded) => {
-    if (decoded.body.type !== 'ordinary') return null;
-    const type = decoded.body.operation.type;
-    return type === 'admitDevice' ||
-      type === 'revokeDevice' ||
-      type === 'revokeDeviceAndPublishEpoch'
-      ? decoded.recordBytes.length
-      : null;
-  });
+  return Result.map(decodeRecord(record), (decoded) =>
+    isSelfServiceRecord(decoded) ? decoded.recordBytes.length : null
+  );
 }
 
 /**

@@ -56,11 +56,17 @@ export class LedgerLog extends Context.Service<
       { readonly records: readonly Uint8Array[]; readonly checkpoint: LedgerCheckpoint },
       LedgerLogError
     >;
-    /** Atomically append at `expected`; only an explicitly typed pre-CAS quota refusal establishes non-dispatch for this attempt. */
+    /**
+     * Atomically append at `expected`; only an explicitly typed pre-CAS quota refusal
+     * establishes non-dispatch for this attempt. `evidence` is the exact off-ledger
+     * possession evidence of an admission (tag 1/4) and null for every other record;
+     * the writer verifies and retains it before the CAS and never appends it to the log.
+     */
     appendCas(
       anchor: GenesisHash,
       expected: LedgerCheckpoint,
-      record: Uint8Array
+      record: Uint8Array,
+      evidence: Uint8Array | null
     ): Effect.Effect<void, LedgerLogError>;
   }
 >()('@lody/e2ee-core/LedgerLog') {}
@@ -184,6 +190,8 @@ export interface SubmissionResult {
  */
 export interface SubmissionEntry {
   readonly record: Uint8Array | null;
+  /** Exact possession evidence saved with an admission original; null otherwise. */
+  readonly evidence: Uint8Array | null;
   readonly outcome: SubmissionOutcome | null;
   readonly checkpoint: LedgerCheckpoint | null;
 }
@@ -217,8 +225,12 @@ export class SubmissionJournal extends Context.Service<
   {
     /** Read the bound workspace's slot and retained checkpoint; an unused slot contains null fields. */
     load(anchor: GenesisHash): Effect.Effect<SubmissionEntry, LocalStoreError>;
-    /** Persist before I/O. Return the unique creation revision, or null for an identical occupied original; another record conflicts. */
-    prepare(anchor: GenesisHash, record: Uint8Array): Effect.Effect<number | null, LocalStoreError>;
+    /** Persist the original and its evidence before I/O. Return the unique creation revision, or null for an identical occupied original (same evidence); anything else conflicts. */
+    prepare(
+      anchor: GenesisHash,
+      record: Uint8Array,
+      evidence: Uint8Array | null
+    ): Effect.Effect<number | null, LocalStoreError>;
     /** Clear a freshly prepared, explicitly refused self-service original only if no competing attempt changed its revision. Preserve the checkpoint. */
     rejectUnsent(
       anchor: GenesisHash,

@@ -421,20 +421,13 @@ export function makeLabHttpHost(input: {
         const genesis = yield* Effect.fromResult(Bytes.genesisHash(hex(match[1], 32)));
         const gateway = control(genesis);
         if (!gateway) return yield* reject(404);
-        const framed = yield* body(request, 8196);
-        if (
-          framed.length < 5 ||
-          new DataView(framed.buffer, framed.byteOffset, 4).getUint32(0) !== framed.length - 4
-        )
-          return yield* reject(400);
-        // No caller headers enter the public SDK CAS capability. Exactly one original
-        // record; candidate validation and trusted tail pinning belong to public core.
+        const appended = yield* body(request, 8 + 8192 + 16384);
         return yield* write(
           genesis,
           gateway.append({
             authenticatedCredential: credential,
             requestGenesis: genesis,
-            record: framed.subarray(4),
+            body: appended,
           })
         );
       });

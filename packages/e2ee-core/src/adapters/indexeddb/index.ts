@@ -59,6 +59,8 @@ const Submission = Schema.Struct({
   version: Schema.Literal(1),
   revision: Schema.Int,
   record: Schema.NullOr(Schema.Uint8Array),
+  /** Possession evidence journaled with an admission original. */
+  evidence: Schema.optionalKey(Schema.NullOr(Schema.Uint8Array)),
   outcome: Schema.NullOr(Schema.Literals(['Committed', 'Conflict'])),
   checkpoint: Schema.NullOr(Checkpoint),
 });
@@ -178,6 +180,7 @@ const submissionRow = (value: unknown) =>
     if (
       !integer(r.revision) ||
       (r.record !== null && !blob(r.record, 8192)) ||
+      (r.evidence != null && (r.record === null || !blob(r.evidence, 16384))) ||
       (r.outcome !== null && (r.record === null || r.checkpoint === null)) ||
       (r.revision === 0 && (r.record !== null || r.outcome !== null || r.checkpoint !== null)) ||
       (r.revision > 0 && r.record === null && r.checkpoint === null) ||
@@ -696,6 +699,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
             a.revision === b.revision &&
             a.outcome === b.outcome &&
             sameBytes(a.record, b.record) &&
+            sameBytes(a.evidence ?? null, b.evidence ?? null) &&
             sameCheckpoint(a.checkpoint, b.checkpoint),
           () => done(undefined),
           'SubmissionJournal'
@@ -755,21 +759,26 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
                 const r = submissionRow(v);
                 done({
                   record: r.record === null ? null : new Uint8Array(r.record),
+                  evidence: r.evidence == null ? null : new Uint8Array(r.evidence),
                   outcome: r.outcome,
                   checkpoint: publicCheckpoint(r.checkpoint),
                 });
               })
             );
           }),
-        prepare: (anchor, input) =>
+        prepare: (anchor, input, evidenceInput) =>
           attempt('SubmissionJournal', () => {
             checkAnchor(anchor);
             const record = ownedRecord(input);
+            if (evidenceInput !== null && !blob(evidenceInput, 16384))
+              throw failure('SubmissionJournal', 'corrupt');
+            const evidence = evidenceInput && new Uint8Array(evidenceInput);
             return submission<number | null>((tx, done) =>
               tx.request(tx.store('submission').get(0), (v) => {
                 const r = submissionRow(v);
                 if (r.record !== null) {
-                  if (!bytesEqual(r.record, record)) throw failure('SubmissionJournal', 'conflict');
+                  if (!bytesEqual(r.record, record) || !sameBytes(r.evidence ?? null, evidence))
+                    throw failure('SubmissionJournal', 'conflict');
                   done(null);
                   return;
                 }
@@ -779,6 +788,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
                     ...r,
                     revision: nextRevision('SubmissionJournal', r.revision),
                     record,
+                    evidence,
                     outcome: null,
                   },
                   () => done(r.revision + 1)
@@ -816,6 +826,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
                     ...r,
                     revision: nextRevision('SubmissionJournal', r.revision),
                     record: null,
+                    evidence: null,
                     outcome: null,
                   },
                   () => done(true)
@@ -839,6 +850,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
                     ...r,
                     revision: nextRevision('SubmissionJournal', r.revision),
                     record: null,
+                    evidence: null,
                     outcome: null,
                   },
                   done

@@ -356,7 +356,8 @@ export const makeE2eeWorkspace = Effect.fn('E2eeWorkspace.acquire')(function* (
             installed,
             submitOriginal: Effect.fnUntraced(function* (
               record: Uint8Array,
-              registration: RecoveryCredentialRegistration | null
+              registration: RecoveryCredentialRegistration | null,
+              evidence: Uint8Array | null
             ) {
               if (registration)
                 yield* recoveryConfiguration.registerRecoveryCredential({
@@ -364,7 +365,7 @@ export const makeE2eeWorkspace = Effect.fn('E2eeWorkspace.acquire')(function* (
                   recoveryCredentialHash: new Uint8Array(registration.recoveryCredentialHash),
                 });
               const resumed = yield* control.resume();
-              const result = resumed ?? (yield* control.executeOriginal(record));
+              const result = resumed ?? (yield* control.executeOriginal(record, evidence));
               if (
                 result.record.length !== record.length ||
                 result.record.some((byte, index) => byte !== record[index])
@@ -384,9 +385,10 @@ export const makeE2eeWorkspace = Effect.fn('E2eeWorkspace.acquire')(function* (
         current: () => run(control.current()),
         refresh: () => ordered(control.refresh()),
         rotationStatus: () => ordered(rotationStatus()),
-        execute: (command: Parameters<typeof control.execute>[0]) =>
-          ordered(control.execute(command)),
-        executeOriginal: (record: Uint8Array) => ordered(control.executeOriginal(record)),
+        execute: (command: Parameters<typeof control.execute>[0], evidence?: Uint8Array | null) =>
+          ordered(control.execute(command, evidence)),
+        executeOriginal: (record: Uint8Array, evidence?: Uint8Array | null) =>
+          ordered(control.executeOriginal(record, evidence)),
         resume: () => ordered(control.resume()),
         acknowledge: (result: Parameters<typeof control.acknowledge>[0]) =>
           ordered(control.acknowledge(result)),
