@@ -4,6 +4,9 @@ import { colors, colors as uiColors } from '@lody/ui/tokens/colors.stylex';
 import { button as buttonTokens } from '@lody/ui/button/button.tokens.stylex';
 import { tooltip, tooltip as searchTooltipTokens } from '@lody/ui/tooltip/tooltip.tokens.stylex';
 import { field as searchFieldTokens } from '@lody/ui/field/field.tokens.stylex';
+import { usePluginTurnEvents } from '../../plugins/use-session-events';
+import { clientPluginEvents } from '../../plugins/client-events';
+import { eventRefs } from '../../plugins/session-events';
 import { useSessionOwnerAccess } from '@/hooks/use-session-owner-access';
 import { useFireOncePerKey } from '@/hooks/use-fire-once';
 import { capturePaywallShown, capturePaywallUpgradeClicked } from '@/lib/billing-funnel-analytics';
@@ -3792,6 +3795,16 @@ export const SessionChatInterface = memo(
 
     /** The hydrated tail; every reader below that scans backwards for the latest turn uses it. */
     const sessionHistory = sessionTailHistory;
+    usePluginTurnEvents(
+      workspaceId,
+      session,
+      !hideMessageArea &&
+        isVisible &&
+        sessionDocSynced &&
+        !!conversationView &&
+        sessionHistory.length === conversationView.turnCount - sessionTailFrom,
+      sessionHistory
+    );
     const turnFacts = useSessionTurnFacts(conversationView, isVisible && !hideMessageArea);
     const conversationIndexRows = useConversationIndexRows(conversationView, {
       includeSummary: false,
@@ -8286,6 +8299,17 @@ export const SessionChatInterface = memo(
 
                       {/* The one place a pending permission request is answered; it stands in for the composer. */}
                       <FloatingPermissionRequest
+                        onResolved={(requestId, kind) => {
+                          if (workspaceId) {
+                            const { workspace, session: ref } = eventRefs(workspaceId, session);
+                            clientPluginEvents.publish('ui.interaction.resolved', {
+                              workspace,
+                              session: ref,
+                              requestId,
+                              kind,
+                            });
+                          }
+                        }}
                         liftAboveKeyboard={isMobile}
                         sessionId={session.id}
                         sessionStatus={liveSessionStatus ?? undefined}

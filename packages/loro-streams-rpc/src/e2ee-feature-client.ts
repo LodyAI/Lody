@@ -1,3 +1,4 @@
+import { isPluginMachineRequest, pluginMethods } from '@lody/shared/plugins/machine-rpc';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { hex, unhex, equalJson } from './e2ee-client-bytes';
 import { Clock, Effect, Semaphore, type Scope } from 'effect';
@@ -7,6 +8,7 @@ import type { makeRealtimeContentBinding } from '@lody/e2ee-core/adapters/loro-s
 import {
   E2eeFeatureInputSchema,
   e2eeFeatureTarget,
+  isE2eeSharedPluginRequest,
   isE2eeFeatureMethod,
   isE2eeReadQuery,
   type E2eeFeatureInput,
@@ -159,7 +161,12 @@ export function makeE2eeFeatureRpcClient(options: {
         );
         const index = view.getUint32(0),
           count = view.getUint32(4);
-        if (!count || count > 128 || index >= count)
+        if (
+          !count ||
+          count > 128 ||
+          index >= count ||
+          (pluginMethods.has(body.method) && count !== 1)
+        )
           return yield* Effect.fail(new Error('e2ee_feature_part'));
         const bytes = yield* Effect.acquireRelease(
           Effect.sync(() => Uint8Array.from(body.params.subarray(8))),
@@ -301,8 +308,8 @@ export function makeE2eeFeatureRpcClient(options: {
     const machineId = args.request.machineId;
     // Only Session, project and history work may target another member's machine.
     const target = e2eeFeatureTarget(args.request).kind;
-    const sharedExecution = target === 'session' || target === 'project';
-    const signer = yield* options.targetSigner(machineId, target !== 'machine');
+    const sharedExecution = target === 'session' || target === 'project' || isE2eeSharedPluginRequest(args.request);
+    const signer = yield* options.targetSigner(machineId, target !== 'machine' || sharedExecution);
     if (
       sharedExecution &&
       !(yield* (options.authorizeSharedExecution?.(machineId) ?? Effect.succeed(true)).pipe(
@@ -318,7 +325,10 @@ export function makeE2eeFeatureRpcClient(options: {
           const frames: Uint8Array[] = [];
           yield* Effect.addFinalizer(() => Effect.sync(() => bytes.fill(0)));
           try {
-            if (bytes.length > E2EE_FEATURE_MAX_REQUEST_BYTES)
+            if (
+              bytes.length > E2EE_FEATURE_MAX_REQUEST_BYTES ||
+              (isPluginMachineRequest(args.request) && bytes.length > chunkBytes)
+            )
               return yield* Effect.fail(new Error('e2ee_feature_size'));
             const count = Math.ceil(bytes.length / chunkBytes);
             if (count > 128) return yield* Effect.fail(new Error('e2ee_feature_size'));
@@ -581,7 +591,7 @@ export function makeE2eeFeatureRpcClient(options: {
       saved.signer !==
         (yield* options.targetSigner(
           saved.target,
-          e2eeFeatureTarget(args.request).kind !== 'machine'
+          e2eeFeatureTarget(args.request).kind !== 'machine' || isE2eeSharedPluginRequest(args.request)
         ))
     )
       return yield* Effect.fail(new Error('e2ee_rpc_original_missing'));

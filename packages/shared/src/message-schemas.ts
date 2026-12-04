@@ -3019,6 +3019,12 @@ export const LocalProjectGitStateSchema = z.discriminatedUnion('git', [
       githubRepoFullName: z.string().nullable(),
       workingTree: z
         .object({
+          upstream: z
+            .object({
+              ahead: z.number().int().nonnegative(),
+              behind: z.number().int().nonnegative(),
+            })
+            .optional(),
           clean: z.boolean(),
           staged: z.boolean(),
           unstaged: z.boolean(),
