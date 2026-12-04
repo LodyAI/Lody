@@ -10,7 +10,7 @@ import {
   type CustomAcpLaunchSpec,
 } from '@lody/shared';
 import type { Logger } from '@/utils/logger';
-import type { AuthMethod } from '@agentclientprotocol/sdk';
+import type { AuthMethod } from '@/agent/drivers/protocol-driver';
 import { shutdownLocalAcpAgent, startLocalAcpAgent } from '@/agent/acp-runner';
 import { scrubInheritedClaudeAuthEnv, shouldScrubClaudeAuthEnv } from '@/agent/claude-env-conflict';
 import { normalizeAgentProcessEnv } from '@/agent/setting';
@@ -318,6 +318,7 @@ export async function fetchAcpCapabilities(
       terminalManager: noopTerminalManager,
       terminalEnabled: false,
       discoverAuthenticationMethods: cliType === 'builtin' && agentType === 'sorbet',
+      probeOptionsOnly: !options.sessionDefaults && !options.readModelOptions,
       onUpdateMessage: () => {},
       onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
     });

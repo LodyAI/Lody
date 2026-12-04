@@ -136,6 +136,10 @@ holds, not what it would accept. The page offers sign-in only where it can read 
 runtime's authentication directory and confirm the result. With RPC available its
 answer always wins; the rows are never merged with it.
 
+The Support tab patches only `harnessFeedback.enabled` in Sorbet Host settings on the
+selected machine. It defaults to off; ACP and TUI register `harness_feedback` when
+assembling a new Session, so changing it leaves existing tool lists intact.
+
 ### Session defaults
 
 The Models and Permissions pages write the Sorbet Provider's `sessionDefaults`
