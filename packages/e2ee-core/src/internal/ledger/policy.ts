@@ -352,16 +352,26 @@ function inspectedDevice(device: Device): Device {
  * verifies against. Byte wrappers (`OwnedBytes`) already own private copies.
  */
 export function inspectState(s: InternalState): LedgerState {
-  return Object.freeze({
+  const deviceIds = new Map<string, DeviceIdHex>();
+  for (const [deviceId, transport] of s.activeDeviceIds)
+    deviceIds.set(transport, deviceId as DeviceIdHex);
+  const devices = new Map<DeviceIdHex, Device>(),
+    byTransport = new Map<string, Device>();
+  for (const [transport, device] of s.devices) {
+    const inspected = inspectedDevice(device);
+    devices.set(deviceIds.get(transport) ?? deviceIdHex(device.deviceId), inspected);
+    byTransport.set(transport, inspected);
+  }
+  const state: LedgerState = Object.freeze({
     genesis: s.genesis,
     owner: s.owner,
     capabilities: Object.freeze([...s.capabilities].sort((a, b) => a - b)),
     members: new Map(s.members),
-    devices: new Map(
-      [...s.devices].map(([, device]) => [deviceIdHex(device.deviceId), inspectedDevice(device)])
-    ),
+    devices,
     epoch: s.epoch,
   });
+  transportIndexes.set(state, byTransport);
+  return state;
 }
 function canGovern(s: InternalState, membership: string, excluding?: string): boolean {
   return [...s.devices].some(
