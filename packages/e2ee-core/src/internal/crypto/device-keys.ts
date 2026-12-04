@@ -129,8 +129,6 @@ export function deriveSignatureKeys(
 ): Effect.Effect<DerivedSignatureKeys, ValidationError | NativeSignatureError> {
   if (!(signatureSeed instanceof Uint8Array) || signatureSeed.length !== SIGNATURE_SEED_BYTES)
     return Effect.fail(new ValidationError({ code: 'invalid-key' }));
-  // Both PKCS#8 copies carry a private scalar: derive them in the acquire step
-  // and wipe them in release, whatever happens between.
   return Effect.acquireUseRelease(
     Effect.try({
       try: () => {
