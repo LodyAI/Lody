@@ -34,7 +34,6 @@ import {
   verifiedAccessLoss,
 } from './errors';
 import { fromHex, toHex } from './bytes';
-import { decodeMemberKeyPackage } from './member';
 import { captureSeal, captureOpen, capturePage } from './runtime-input';
 import type { PersonalKeyRoundMode } from './maintenance';
 
