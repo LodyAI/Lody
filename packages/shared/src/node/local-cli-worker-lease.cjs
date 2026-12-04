@@ -22,21 +22,6 @@ function getLocalDaemonRunDir(platform) {
   return path.join(getLodyDataDir(platform), 'run');
 }
 
-function ensureLocalDaemonRunDir(runDir = getLocalDaemonRunDir()) {
-  const existed = fs.existsSync(runDir);
-  fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
-  if (process.platform !== 'win32' && (!existed || runDir === getLocalDaemonRunDir())) {
-    fs.chmodSync(runDir, 0o700);
-    if (typeof process.getuid === 'function') {
-      const stat = fs.statSync(runDir);
-      const uid = process.getuid();
-      if (stat.uid !== uid) {
-        throw new Error(`local_ipc_run_dir_not_owned:${runDir}:uid=${stat.uid}:expected=${uid}`);
-      }
-    }
-  }
-}
-
 function getLocalCliWorkerEndpoint(platform) {
   const profile = getInstallationProfile(platform);
   if (process.platform === 'win32') {
@@ -72,45 +57,6 @@ function unixSocketExists(socketPath) {
   return true;
 }
 
-function unlinkSocketIfPresent(socketPath) {
-  if (!unixSocketExists(socketPath)) return;
-  try {
-    fs.unlinkSync(socketPath);
-  } catch (error) {
-    if (!error || error.code !== 'ENOENT') throw error;
-  }
-}
-
-function isLockOwnerStale(lockPath) {
-  try {
-    return Date.now() - fs.statSync(lockPath).mtimeMs > 5_000;
-  } catch {
-    return false;
-  }
-}
-
-function acquireAcquireLock(lockPath) {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const fd = fs.openSync(lockPath, 'wx', 0o600);
-      fs.writeSync(fd, `${process.pid}\n`);
-      return fd;
-    } catch (error) {
-      if (!error || error.code !== 'EEXIST') throw error;
-      if (attempt === 0 && isLockOwnerStale(lockPath)) {
-        try {
-          fs.unlinkSync(lockPath);
-        } catch (unlinkError) {
-          if (!unlinkError || unlinkError.code !== 'ENOENT') throw unlinkError;
-        }
-        continue;
-      }
-      return null;
-    }
-  }
-  return null;
-}
-
 async function probeWorkerEndpoint(endpoint, timeoutMs) {
   if (endpoint.kind === 'unix' && !unixSocketExists(endpoint.path)) {
     return 'gone';
@@ -142,96 +88,7 @@ async function isLocalCliWorkerAlive(options = {}) {
   return (await probeWorkerEndpoint(endpoint, timeoutMs)) === 'alive';
 }
 
-async function acquireLocalCliWorkerLease(options = {}) {
-  const endpoint = options.endpoint ?? getLocalCliWorkerEndpoint(options.platform);
-  const timeoutMs = options.timeoutMs ?? WORKER_PROBE_TIMEOUT_MS;
-
-  let lockFd = null;
-  const lockPath = endpoint.kind === 'unix' ? `${endpoint.path}.lock` : null;
-  if (endpoint.kind === 'unix' && lockPath) {
-    ensureLocalDaemonRunDir(path.dirname(endpoint.path));
-    lockFd = acquireAcquireLock(lockPath);
-    if (lockFd === null) {
-      return { status: 'occupied' };
-    }
-  }
-
-  try {
-    const probe = await probeWorkerEndpoint(endpoint, timeoutMs);
-    if (probe === 'alive') {
-      return { status: 'occupied' };
-    }
-    if (endpoint.kind === 'unix') {
-      unlinkSocketIfPresent(endpoint.path);
-    }
-
-    const sockets = new Set();
-    const server = net.createServer((socket) => {
-      sockets.add(socket);
-      socket.once('close', () => sockets.delete(socket));
-      socket.on('error', () => socket.destroy());
-      socket.destroy();
-    });
-
-    const listening = await new Promise((resolve, reject) => {
-      const onError = (error) => {
-        if (error && error.code === 'EADDRINUSE') {
-          resolve(false);
-          return;
-        }
-        reject(error);
-      };
-      server.once('error', onError);
-      server.once('listening', () => {
-        server.off('error', onError);
-        resolve(true);
-      });
-      server.listen(endpoint.path);
-    });
-
-    if (!listening) {
-      return { status: 'occupied' };
-    }
-
-    if (endpoint.kind === 'unix') {
-      fs.chmodSync(endpoint.path, 0o600);
-    }
-    server.unref();
-
-    let closed = false;
-    return {
-      status: 'acquired',
-      lease: {
-        endpoint,
-        close: async () => {
-          if (closed) return;
-          closed = true;
-          await new Promise((resolve) => {
-            server.close(() => resolve());
-            for (const socket of sockets) socket.destroy();
-          });
-          if (endpoint.kind === 'unix') {
-            try {
-              unlinkSocketIfPresent(endpoint.path);
-            } catch {}
-          }
-        },
-      },
-    };
-  } finally {
-    if (lockFd !== null && lockPath) {
-      try {
-        fs.closeSync(lockFd);
-      } catch {}
-      try {
-        fs.unlinkSync(lockPath);
-      } catch {}
-    }
-  }
-}
-
 module.exports = {
   getLocalCliWorkerEndpoint,
   isLocalCliWorkerAlive,
-  acquireLocalCliWorkerLease,
 };
