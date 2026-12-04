@@ -424,4 +424,60 @@ describe('TonboHoldManager (assumes Tonbo suspends idle machines when /holds/lod
     expect(defaultManager.ttlSeconds).toBe(300);
     expect(defaultManager.renewIntervalMs).toBe(60_000);
   });
+
+  it('re-acquires the hold immediately when new work begins while an idle DELETE is in flight or drops its response', async () => {
+    const dir = makeTempDir();
+    const socketPath = path.join(dir, 'hold.sock');
+    let deleteCount = 0;
+    let resolveDeleteArrived!: (release: (dropConnection?: boolean) => void) => void;
+    let deleteArrivedPromise = new Promise<(dropConnection?: boolean) => void>((resolve) => {
+      resolveDeleteArrived = resolve;
+    });
+
+    const server = await startUnixHoldServer(socketPath, (req, res) => {
+      if (req.method === 'DELETE' && deleteCount < 2) {
+        deleteCount += 1;
+        resolveDeleteArrived((dropConnection = false) => {
+          if (dropConnection) {
+            res.destroy();
+            return;
+          }
+          res.writeHead(200);
+          res.end('ok');
+        });
+        return;
+      }
+      res.writeHead(200);
+      res.end('ok');
+    });
+    cleanups.push(server.close);
+
+    const { timers } = createFakeClockAndTimers();
+    const manager = new TonboHoldManager({
+      env: { LODY_TONBO_HOLD_SOCKET: socketPath, LODY_TONBO_HOLD_IDLE_MS: '0' },
+      timers,
+    });
+    cleanups.push(() => manager.stop());
+
+    manager.beginWork('turn-a');
+    await manager.flush();
+    expect(server.requests.map((r) => r.method)).toEqual(['PUT']);
+
+    manager.endWork('turn-a');
+    const releaseFirstDelete = await deleteArrivedPromise;
+    manager.beginWork('turn-b');
+    releaseFirstDelete(false);
+    await manager.flush();
+    expect(server.requests.map((r) => r.method)).toEqual(['PUT', 'DELETE', 'PUT']);
+
+    deleteArrivedPromise = new Promise<(dropConnection?: boolean) => void>((resolve) => {
+      resolveDeleteArrived = resolve;
+    });
+    manager.endWork('turn-b');
+    const releaseSecondDelete = await deleteArrivedPromise;
+    manager.beginWork('turn-c');
+    releaseSecondDelete(true);
+    await manager.flush();
+    expect(server.requests.map((r) => r.method)).toEqual(['PUT', 'DELETE', 'PUT', 'DELETE', 'PUT']);
+  });
 });

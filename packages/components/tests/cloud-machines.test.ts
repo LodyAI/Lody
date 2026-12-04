@@ -497,6 +497,113 @@ describe('createCloudMachineWakeCoordinator', () => {
     });
     expect(coordinator.consumePendingSendWakes('ws-1', new Map())).toEqual([]);
   });
+
+  it('preserves failure cooldown for automatic wakes and prevents stale failures from clearing a newer waking hint', async () => {
+    vi.useFakeTimers();
+    let nowMs = 50_000;
+    const coordinator = createCloudMachineWakeCoordinator({ now: () => nowMs });
+    const machineId = 'cloud-fail-cooldown' as MachineId;
+    const waking = new Set<MachineId>();
+    const wakeRequests: string[] = [];
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    try {
+      await coordinator.ensureAwake({
+        workspaceId: 'ws-1',
+        machineId,
+        isReadyCloudMachine: true,
+        powerState: 'asleep',
+        isRealOnline: false,
+        reason: 'send',
+        requestEnsureAwake: async () => {
+          wakeRequests.push('send-fail-1');
+          throw new Error('temporary wake error');
+        },
+        onMarkWaking: (id) => waking.add(id),
+        onClearWaking: (id) => waking.delete(id),
+      });
+      expect(wakeRequests).toEqual(['send-fail-1']);
+      expect(waking.has(machineId)).toBe(false);
+
+      nowMs += 1;
+      await coordinator.ensureAwake({
+        workspaceId: 'ws-1',
+        machineId,
+        isReadyCloudMachine: true,
+        powerState: 'asleep',
+        isRealOnline: false,
+        reason: 'send',
+        requestEnsureAwake: async () => {
+          wakeRequests.push('suppressed-during-cooldown');
+        },
+        onMarkWaking: (id) => waking.add(id),
+        onClearWaking: (id) => waking.delete(id),
+      });
+      expect(wakeRequests).toEqual(['send-fail-1']);
+
+      nowMs += CLOUD_MACHINE_WAKE_COOLDOWN_MS;
+      vi.advanceTimersByTime(CLOUD_MACHINE_WAKE_COOLDOWN_MS);
+      let rejectFirst!: (error: Error) => void;
+      const firstInFlight = coordinator.ensureAwake({
+        workspaceId: 'ws-1',
+        machineId,
+        isReadyCloudMachine: true,
+        powerState: 'asleep',
+        isRealOnline: false,
+        reason: 'send',
+        requestEnsureAwake: () =>
+          new Promise<void>((_resolve, reject) => {
+            wakeRequests.push('stale-request');
+            rejectFirst = reject;
+          }),
+        onMarkWaking: (id) => waking.add(id),
+        onClearWaking: (id) => waking.delete(id),
+      });
+      expect(wakeRequests).toEqual(['send-fail-1', 'stale-request']);
+      expect(waking.has(machineId)).toBe(true);
+
+      await coordinator.ensureAwake({
+        workspaceId: 'ws-1',
+        machineId,
+        isReadyCloudMachine: false,
+        lifecycleState: 'updating_spec',
+        powerState: 'asleep',
+        isRealOnline: false,
+        reason: 'send',
+        requestEnsureAwake: async () => {},
+        onMarkWaking: (id) => waking.add(id),
+        onClearWaking: (id) => waking.delete(id),
+      });
+      let resolveSecond!: () => void;
+      const secondInFlight = coordinator.ensureAwake({
+        workspaceId: 'ws-1',
+        machineId,
+        isReadyCloudMachine: true,
+        lifecycleState: 'ready',
+        powerState: 'asleep',
+        isRealOnline: false,
+        reason: 'send',
+        requestEnsureAwake: () =>
+          new Promise<void>((resolve) => {
+            wakeRequests.push('fresh-request');
+            resolveSecond = resolve;
+          }),
+        onMarkWaking: (id) => waking.add(id),
+        onClearWaking: (id) => waking.delete(id),
+      });
+      expect(waking.has(machineId)).toBe(true);
+
+      rejectFirst(new Error('stale failure'));
+      await firstInFlight;
+      expect(waking.has(machineId)).toBe(true);
+
+      resolveSecond();
+      await secondInFlight;
+      coordinator.reset();
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
 });
 
 describe('Home branch RPC real heartbeat gating', () => {

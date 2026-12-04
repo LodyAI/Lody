@@ -22,11 +22,21 @@ export const CLOUD_MACHINE_WAKE_TIMEOUT_MS = 90_000;
 
 export type CloudMachineWakeReason = 'intent' | 'send' | 'manual';
 
-type WakeEntry = {
-  lastRequestedAtMs: number;
-  inFlight: Promise<void> | null;
-  timeoutTimer: ReturnType<typeof setTimeout> | null;
-};
+type WakeMachineState =
+  | { kind: 'deferred_send' }
+  | {
+      kind: 'waking';
+      startedAtMs: number;
+      inFlight: Promise<void>;
+      timeoutTimer: ReturnType<typeof setTimeout> | null;
+      cooldownCleared: boolean;
+    }
+  | {
+      kind: 'cooldown';
+      untilMs: number;
+      timeoutTimer: ReturnType<typeof setTimeout> | null;
+      cleanupTimer: ReturnType<typeof setTimeout> | null;
+    };
 
 export type CloudMachineWakeCoordinator = {
   ensureAwake: (args: {
@@ -62,15 +72,47 @@ export function createCloudMachineWakeCoordinator(options?: {
   const cooldownMs = options?.cooldownMs ?? CLOUD_MACHINE_WAKE_COOLDOWN_MS;
   const timeoutMs = options?.timeoutMs ?? CLOUD_MACHINE_WAKE_TIMEOUT_MS;
   const now = options?.now ?? (() => Date.now());
-  const entries = new Map<string, WakeEntry>();
+  const states = new Map<string, WakeMachineState>();
   const lastObservedPowerStates = new Map<string, CloudMachinePowerState>();
-  const pendingSendWakeKeys = new Set<string>();
 
-  const clearEntryTimer = (entry: WakeEntry) => {
-    if (entry.timeoutTimer !== null) {
-      clearTimeout(entry.timeoutTimer);
-      entry.timeoutTimer = null;
+  const clearStateTimers = (state: WakeMachineState | undefined) => {
+    if (!state) return;
+    if ((state.kind === 'waking' || state.kind === 'cooldown') && state.timeoutTimer) {
+      clearTimeout(state.timeoutTimer);
+      state.timeoutTimer = null;
     }
+    if (state.kind === 'cooldown' && state.cleanupTimer) {
+      clearTimeout(state.cleanupTimer);
+      state.cleanupTimer = null;
+    }
+  };
+
+  const transitionToCooldown = (
+    key: string,
+    untilMs: number,
+    inheritedTimeoutTimer: ReturnType<typeof setTimeout> | null
+  ) => {
+    const remainingCooldownMs = Math.max(0, untilMs - now());
+    if (remainingCooldownMs === 0 && inheritedTimeoutTimer === null) {
+      states.delete(key);
+      return;
+    }
+    const cooldownState: Extract<WakeMachineState, { kind: 'cooldown' }> = {
+      kind: 'cooldown',
+      untilMs: remainingCooldownMs > 0 ? untilMs : 0,
+      timeoutTimer: inheritedTimeoutTimer,
+      cleanupTimer: null,
+    };
+    if (remainingCooldownMs > 0) {
+      cooldownState.cleanupTimer = setTimeout(() => {
+        if (states.get(key) !== cooldownState) return;
+        cooldownState.cleanupTimer = null;
+        if (cooldownState.timeoutTimer === null) {
+          states.delete(key);
+        }
+      }, remainingCooldownMs);
+    }
+    states.set(key, cooldownState);
   };
 
   const notePowerState = (
@@ -83,13 +125,19 @@ export function createCloudMachineWakeCoordinator(options?: {
     const prior = lastObservedPowerStates.get(key);
     lastObservedPowerStates.set(key, powerState);
     if (prior !== powerState && (powerState === 'asleep' || powerState === 'stopping')) {
-      const existing = entries.get(key);
-      if (existing) {
-        if (!existing.inFlight && existing.timeoutTimer === null) {
-          entries.delete(key);
-        } else {
-          existing.lastRequestedAtMs = 0;
+      const current = states.get(key);
+      if (current?.kind === 'cooldown') {
+        if (current.cleanupTimer) {
+          clearTimeout(current.cleanupTimer);
+          current.cleanupTimer = null;
         }
+        if (current.timeoutTimer === null) {
+          states.delete(key);
+        } else {
+          current.untilMs = 0;
+        }
+      } else if (current?.kind === 'waking') {
+        current.cooldownCleared = true;
       }
     }
   };
@@ -100,19 +148,19 @@ export function createCloudMachineWakeCoordinator(options?: {
   ): MachineId[] => {
     const prefix = `${workspaceId}:`;
     const readyMachineIds: MachineId[] = [];
-    for (const key of [...pendingSendWakeKeys]) {
-      if (!key.startsWith(prefix)) continue;
+    for (const [key, state] of [...states.entries()]) {
+      if (state.kind !== 'deferred_send' || !key.startsWith(prefix)) continue;
       const machineId = key.slice(prefix.length) as MachineId;
       const machine = machinesById.get(machineId);
       if (!machine) {
-        pendingSendWakeKeys.delete(key);
+        states.delete(key);
         continue;
       }
       if (isCloudMachineWakeable(machine)) {
-        pendingSendWakeKeys.delete(key);
+        states.delete(key);
         readyMachineIds.push(machineId);
       } else if (machine.lifecycleState !== 'updating_spec') {
-        pendingSendWakeKeys.delete(key);
+        states.delete(key);
       }
     }
     return readyMachineIds;
@@ -137,70 +185,93 @@ export function createCloudMachineWakeCoordinator(options?: {
       const key = `${workspaceId}:${machineId}`;
       notePowerState(workspaceId, machineId, powerState);
 
-      const existing = entries.get(key);
+      const current = states.get(key);
       const isForced = force || reason === 'manual';
       const isExplicitSend = reason === 'send';
       const explicitlySleeping = powerState === 'asleep' || powerState === 'stopping';
       const skipAlreadyOnline = !isForced && !isExplicitSend && isRealOnline && !explicitlySleeping;
 
       if (!isReadyCloudMachine || skipAlreadyOnline) {
+        const shouldKeepDeferred =
+          current?.kind === 'deferred_send' &&
+          lifecycleState === 'updating_spec' &&
+          !skipAlreadyOnline;
+        clearStateTimers(current);
         if (isExplicitSend && lifecycleState === 'updating_spec') {
-          pendingSendWakeKeys.add(key);
-        } else if (lifecycleState !== 'updating_spec' || skipAlreadyOnline) {
-          pendingSendWakeKeys.delete(key);
-        }
-        if (existing) {
-          clearEntryTimer(existing);
-          entries.delete(key);
+          states.set(key, { kind: 'deferred_send' });
+        } else if (!shouldKeepDeferred) {
+          states.delete(key);
         }
         onClearWaking(machineId);
         return;
       }
 
-      pendingSendWakeKeys.delete(key);
-
-      if (existing?.inFlight) {
+      if (current?.kind === 'waking') {
         if (isForced) {
-          return existing.inFlight;
+          return current.inFlight;
         }
-        return existing.inFlight.catch(() => {});
+        return current.inFlight.catch(() => {});
       }
 
       const currentTime = now();
-      if (!isForced && existing && currentTime - existing.lastRequestedAtMs < cooldownMs) {
+      if (!isForced && current?.kind === 'cooldown' && currentTime < current.untilMs) {
         return;
       }
 
-      const entry: WakeEntry = existing ?? {
-        lastRequestedAtMs: currentTime,
-        inFlight: null,
-        timeoutTimer: null,
-      };
-      entry.lastRequestedAtMs = currentTime;
-      clearEntryTimer(entry);
-      entries.set(key, entry);
-
+      clearStateTimers(current);
       onMarkWaking(machineId);
-      entry.timeoutTimer = setTimeout(() => {
-        entry.timeoutTimer = null;
-        onClearWaking(machineId);
+
+      const wakingState: Extract<WakeMachineState, { kind: 'waking' }> = {
+        kind: 'waking',
+        startedAtMs: currentTime,
+        inFlight: Promise.resolve(),
+        timeoutTimer: null,
+        cooldownCleared: false,
+      };
+      const ownTimeoutTimer = setTimeout(() => {
+        const active = states.get(key);
+        if (active === wakingState) {
+          active.timeoutTimer = null;
+          onClearWaking(machineId);
+        } else if (active?.kind === 'cooldown' && active.timeoutTimer === ownTimeoutTimer) {
+          active.timeoutTimer = null;
+          onClearWaking(machineId);
+          if (now() >= active.untilMs) {
+            clearStateTimers(active);
+            states.delete(key);
+          }
+        }
       }, timeoutMs);
+      wakingState.timeoutTimer = ownTimeoutTimer;
+      states.set(key, wakingState);
 
       const rawPromise = (async () => {
         try {
           await requestEnsureAwake();
         } catch (error) {
-          clearEntryTimer(entry);
-          onClearWaking(machineId);
-          throw error;
-        } finally {
-          if (entries.get(key) === entry) {
-            entry.inFlight = null;
+          if (states.get(key) === wakingState) {
+            clearStateTimers(wakingState);
+            onClearWaking(machineId);
+            transitionToCooldown(
+              key,
+              wakingState.cooldownCleared ? 0 : wakingState.startedAtMs + cooldownMs,
+              null
+            );
+          } else {
+            clearStateTimers(wakingState);
           }
+          throw error;
+        }
+        if (states.get(key) === wakingState) {
+          transitionToCooldown(
+            key,
+            wakingState.cooldownCleared ? 0 : wakingState.startedAtMs + cooldownMs,
+            wakingState.timeoutTimer
+          );
         }
       })();
 
-      entry.inFlight = rawPromise;
+      wakingState.inFlight = rawPromise;
       if (isForced) {
         return rawPromise;
       }
@@ -209,12 +280,11 @@ export function createCloudMachineWakeCoordinator(options?: {
       });
     },
     reset: () => {
-      for (const entry of entries.values()) {
-        clearEntryTimer(entry);
+      for (const state of states.values()) {
+        clearStateTimers(state);
       }
-      entries.clear();
+      states.clear();
       lastObservedPowerStates.clear();
-      pendingSendWakeKeys.clear();
     },
   };
 }
