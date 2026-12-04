@@ -23,6 +23,7 @@ import {
   evidenceKeyBundle,
   possessionDigestOf,
   signLedgerRecord,
+  signWriterPrefix,
   signLedgerSnapshot,
   prepareEpochEnvelope,
   authenticateInstallationReport,
@@ -207,6 +208,8 @@ async function fixture() {
       })
     );
   const position = () => `p1:workspace-A:${records.length}:synthetic:0`;
+  const writerPrefix = await run(signWriterPrefix(current(), desktopLedger));
+  if (writerPrefix) records.push(writerPrefix);
   // Ledger user IDs are canonical base32 account IDs.
   const memberAccount = 'a1b2';
   const memberKey = () =>

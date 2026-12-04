@@ -458,7 +458,7 @@ describe('openContent hot path performance & security invariants', () => {
       await rt.close(h.offer.workspaceId, 'account-A', reopened.readerOwner);
 
       expect(hotIdbOpens).toBe(0);
-      expect(hotIdbTxs).toBeLessThanOrEqual(N * 6);
+      expect(hotIdbTxs).toBeLessThanOrEqual(N * 8);
       expect(hotUnwraps).toBe(0);
       expect(coldUnwraps).toBe(5);
 

@@ -57,19 +57,22 @@ export function deviceByTransportKey(
   state: LedgerState,
   key: Bytes.SigningPublicKey | Uint8Array | string
 ): Device | undefined {
-  let index = transportIndexes.get(state);
-  if (!index) {
-    index = new Map([...state.devices.values()].map((device) => [transportKeyHex(device), device]));
-    transportIndexes.set(state, index);
+  const wanted =
+    typeof key === 'string' ? key : keyId(key instanceof Uint8Array ? key : key.toBytes());
+  const replayed = transportIndexes.get(state);
+  if (replayed) {
+    const device = stateGet(replayed, wanted);
+    return device && inspectedDevice(device);
   }
-  return index.get(
-    typeof key === 'string' ? key : keyId(key instanceof Uint8Array ? key : key.toBytes())
-  );
+  for (const device of state.devices.values())
+    if (transportKeyHex(device) === wanted) return device;
+  return undefined;
 }
-const transportIndexes = new WeakMap<LedgerState, ReadonlyMap<string, Device>>();
+const transportIndexes = new WeakMap<LedgerState, HashMap.HashMap<string, Device>>();
+const transportHexes = new WeakMap<Device, string>();
 /** Lowercase hex of a device's Ed25519 transport key, the identity device objects still use until phase 4G. */
 export const transportKeyHex = (device: Device): string =>
-  keyId(device.keyBundle.transportPublicKey);
+  transportHexes.get(device) ?? keyId(device.keyBundle.transportPublicKey);
 /** Identity established at admission, retained after revocation/role changes. */
 export interface HistoricalContentAuthor {
   /** Ed25519 transport key that signs device objects until they move to deviceIds. */
@@ -343,24 +346,22 @@ function inspectedDevice(device: Device): Device {
       }) as Device
     );
     inspectedDevices.set(device, wrapper);
+    transportHexes.set(wrapper, keyId(keyBundle.transportPublicKey));
+    deviceIdHexes.set(wrapper, deviceIdHex(device.deviceId));
   }
   return wrapper;
 }
+const deviceIdHexes = new WeakMap<Device, DeviceIdHex>();
 /**
  * Detached inspection: every key byte array is a fresh copy (made when read),
  * so a caller that edits the result cannot change the keys later replay
  * verifies against. Byte wrappers (`OwnedBytes`) already own private copies.
  */
 export function inspectState(s: InternalState): LedgerState {
-  const deviceIds = new Map<string, DeviceIdHex>();
-  for (const [deviceId, transport] of s.activeDeviceIds)
-    deviceIds.set(transport, deviceId as DeviceIdHex);
-  const devices = new Map<DeviceIdHex, Device>(),
-    byTransport = new Map<string, Device>();
-  for (const [transport, device] of s.devices) {
+  const devices = new Map<DeviceIdHex, Device>();
+  for (const [, device] of s.devices) {
     const inspected = inspectedDevice(device);
-    devices.set(deviceIds.get(transport) ?? deviceIdHex(device.deviceId), inspected);
-    byTransport.set(transport, inspected);
+    devices.set(deviceIdHexes.get(inspected)!, inspected);
   }
   const state: LedgerState = Object.freeze({
     genesis: s.genesis,
@@ -370,7 +371,7 @@ export function inspectState(s: InternalState): LedgerState {
     devices,
     epoch: s.epoch,
   });
-  transportIndexes.set(state, byTransport);
+  transportIndexes.set(state, s.devices);
   return state;
 }
 function canGovern(s: InternalState, membership: string, excluding?: string): boolean {
