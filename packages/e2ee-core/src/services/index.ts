@@ -74,6 +74,7 @@ export {
   ClientCustodyError,
   ClientKeyCustody,
   ClientInstallationStore,
+  CLIENT_IDENTITY_PURPOSES,
   CLIENT_KEY_PURPOSES,
   type ClientCustodyBinding,
   type ClientCustodyScope,

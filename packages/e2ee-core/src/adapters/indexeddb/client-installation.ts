@@ -1,7 +1,7 @@
 import { Effect, Layer, Result, Schema } from 'effect';
 import {
   ClientInstallationStore,
-  CLIENT_KEY_PURPOSES,
+  CLIENT_IDENTITY_PURPOSES,
   type ClientInstallation,
 } from '../../services/client-custody';
 import { failure } from './database';
@@ -23,7 +23,7 @@ import {
 import type { IndexedDbStoreOptions } from './index';
 
 const Wrapped = Schema.Struct({
-  purpose: Schema.Literals(['signing-private-key', 'encryption-private-key', 'device-credential']),
+  purpose: Schema.Literals(CLIENT_IDENTITY_PURPOSES),
   blob: Schema.Uint8Array,
 });
 const Installation = Schema.Struct({
@@ -58,9 +58,7 @@ const own = (row: typeof Installation.Type): ClientInstallation => ({
 });
 const complete = (row: typeof Installation.Type) =>
   row.wrapped.length === 3 &&
-  CLIENT_KEY_PURPOSES.slice(0, 3).every(
-    (p) => row.wrapped.filter((w) => w.purpose === p).length === 1
-  );
+  CLIENT_IDENTITY_PURPOSES.every((p) => row.wrapped.filter((w) => w.purpose === p).length === 1);
 const valid = (row: typeof Installation.Type) => {
   const b = bindingRaw(publicBinding(row.binding));
   if (

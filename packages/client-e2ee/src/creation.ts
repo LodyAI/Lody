@@ -303,7 +303,10 @@ const wrapIdentity = (
 ) =>
   Effect.gen(function* () {
     const wrapped: ClientWrappedKey[] = [
-      { purpose: 'signing-private-key', blob: yield* custody.wrap('signing-private-key', signing) },
+      {
+        purpose: 'transport-private-key',
+        blob: yield* custody.wrap('transport-private-key', signing),
+      },
       {
         purpose: 'encryption-private-key',
         blob: yield* custody.wrap('encryption-private-key', encryption),
@@ -697,7 +700,7 @@ export function portableCreation(input: PortableCreateOptions & { readonly accou
           return custody.unwrap(purpose, blob);
         };
         return {
-          signing: yield* body('signing-private-key'),
+          signing: yield* body('transport-private-key'),
           encryption: yield* body('encryption-private-key'),
           credential: yield* body('device-credential'),
           epoch: yield* custody.unwrap('installed-epoch-key', raw(record.epochBlob ?? '')),

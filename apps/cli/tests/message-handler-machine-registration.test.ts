@@ -211,7 +211,7 @@ describe('MessageHandler machine registration', () => {
         )
       ).rejects.toThrow('e2ee_feature_unavailable');
       expect(registeredMeta.protocolCapabilities?.e2eeAcpInteraction).toBe(
-        encryptedWorkspace ? 1 : undefined
+        encryptedWorkspace ? 2 : undefined
       );
       // Exhaustive on purpose: registration is where a capability key and its
       // version reach every client, so adding one must be acknowledged here.
@@ -251,7 +251,7 @@ describe('MessageHandler machine registration', () => {
         acpAuthenticationMethodSelection: 1,
         ...(encryptedWorkspace
           ? {
-              e2eeAcpInteraction: 1,
+              e2eeAcpInteraction: 2,
               e2eeSessionFork: 1,
               e2eeSessionEditAndResend: 1,
               e2eeRemoteControl: 1,
@@ -293,6 +293,7 @@ describe('MessageHandler machine registration', () => {
         sessionTitleRegeneration: 1,
         localProjectFileSearch: 1,
         localProjectSkillsFingerprint: 1,
+        rpcSecretV2: 1,
       });
 
       await handler.cleanup();

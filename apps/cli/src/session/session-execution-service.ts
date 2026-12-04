@@ -264,7 +264,9 @@ function resolveRestoreAcpPlan(input: {
   return { plan: { kind: 'fresh' }, storedOwnedAcpSessionId };
 }
 
+type PluginStopReason = import('@lody/plugin-sdk').TurnStopReason;
 type FinalizeTurnContext = {
+  stopReason?: PluginStopReason;
   sessionId: SessionId;
   session: ISession;
   sessionDoc: SessionDocument;
@@ -356,7 +358,19 @@ const SILENT_TURN_FAILURE_MESSAGE =
   'new session if this conversation has grown too long.';
 
 type TurnFinalizationEffects = {
-  finalizeACPState: (sessionId: SessionId, turnId?: string) => Promise<void>;
+  onRecoveredTurnFinished?: (
+    sessionId: SessionId,
+    sessionDoc: SessionDocument,
+    backend: SessionBackend,
+    turnId: string,
+    endedAt: number,
+    stopReason: 'cancelled' | 'error' | 'unknown'
+  ) => void;
+  finalizeACPState: (
+    sessionId: SessionId,
+    turnId?: string,
+    stopReason?: PluginStopReason
+  ) => Promise<void>;
   persistCodeCollabTurnDiffs?: (
     sessionId: SessionId,
     turnId: string,
@@ -422,6 +436,7 @@ type SessionStopFailurePhase = 'cancel' | 'timeout' | 'terminate';
 
 type TurnRuntimeState = {
   readonly handle: TurnHandle<TurnRuntimeState>;
+  pluginStopReason?: PluginStopReason;
   sessionId: SessionId;
   /** Logical chain tail exposed to Web, cancel, and optimistic steer validation. */
   readonly turnId: string;
@@ -1670,7 +1685,7 @@ export class SessionExecutionService {
     runtime: TurnRuntimeState,
     initialRun: PromptHandoffRun
   ): Promise<void> {
-    await Effect.runPromise(
+    const stopReason = await Effect.runPromise(
       awaitPromptHandoffTailEffect({
         initialRun,
         setActiveRun: (run) => {
@@ -1717,6 +1732,7 @@ export class SessionExecutionService {
             : Effect.void,
       })
     );
+    if (stopReason !== undefined) runtime.pluginStopReason = stopReason;
   }
 
   private getAssistantEntryIdForUserTurn(userTurnId: string): string {
@@ -2494,6 +2510,9 @@ export class SessionExecutionService {
     const steerCapability = agentClient?.getAcknowledgedSteerCapability();
     if (!agentClient || !acpSessionId || !steerCapability) {
       return await rejectAndPromote('unsupported');
+    }
+    if (this.deps.sessionManager.hasTurnScopedPluginTools?.(runtime.session)) {
+      return await rejectAndPromote('unsupported', 'Turn-scoped plugin tools require a new turn.');
     }
     if (steerCapability.configPolicy === 'active') {
       const mismatch = agentClient.findSteerConfigMismatch(
@@ -4053,7 +4072,11 @@ export class SessionExecutionService {
           options.sessionId,
           'Failed to settle context compaction after cancelled ACP prompt stopped',
           self.tryPromise(async () => {
-            await self.deps.turnFinalization.finalizeACPState(options.sessionId, options.turnId);
+            await self.deps.turnFinalization.finalizeACPState(
+              options.sessionId,
+              options.turnId,
+              'cancelled'
+            );
             await self.runWorkspaceFinalization(
               options.sessionId,
               options.turnId,
@@ -4222,12 +4245,23 @@ export class SessionExecutionService {
       await backend.flushLocalWrites();
     }
     for (const entry of output) {
-      if (entry.role === 'assistant' && typeof entry.endedAt !== 'number')
-        await backend.applyHistoryAction({
+      if (entry.role === 'assistant' && typeof entry.endedAt !== 'number') {
+        const endedAt = Date.now();
+        const persisted = await backend.applyHistoryAction({
           kind: 'finish-assistant',
           turnId: entry.id,
-          endedAt: Date.now(),
+          endedAt,
         });
+        if (persisted.matched)
+          this.deps.turnFinalization.onRecoveredTurnFinished?.(
+            sessionId,
+            sessionDoc,
+            backend,
+            entry.id,
+            endedAt,
+            'error'
+          );
+      }
     }
     await this.setTerminalUserTurnStatus(sessionId, sessionDoc, userTurnId, 'failed');
     const meta = await this.getSessionMeta(sessionId);
@@ -4667,7 +4701,7 @@ export class SessionExecutionService {
     const providerDisconnected = error ? isAgentDisconnectedError(error) : false;
     const turnId = this.turnControl.get(sessionId)?.turnId;
     try {
-      await this.deps.turnFinalization.finalizeACPState(sessionId, turnId);
+      await this.deps.turnFinalization.finalizeACPState(sessionId, turnId, 'error');
     } catch (finalizationError) {
       // The normal path fails on unfinished history. Error settlement must still
       // run independent status, failure attention and release bookkeeping.
@@ -4910,7 +4944,7 @@ export class SessionExecutionService {
   private async finalizeTurn(ctx: FinalizeTurnContext): Promise<void> {
     const { sessionId, sessionDoc, turnId } = ctx;
     await this.runTurnFinalizationStage(sessionId, turnId, 'finalizeACPState', () =>
-      this.deps.turnFinalization.finalizeACPState(sessionId, turnId)
+      this.deps.turnFinalization.finalizeACPState(sessionId, turnId, ctx.stopReason)
     );
     const notificationRuntime = this.getTurnRuntime(sessionId, turnId);
     if (notificationRuntime)
@@ -6667,6 +6701,33 @@ export class SessionExecutionService {
     return undefined;
   }
 
+  capturePluginToolTurn(sessionId: SessionId) {
+    // Released ACP processes may still serve ordinary Session tools, never this turn's lease.
+    const runtime = this.readInvokingRuntime(sessionId);
+    const principal = this.getActiveInvocationContext(sessionId);
+    if (
+      !runtime ||
+      !principal ||
+      principal.sender?.kind !== 'user' ||
+      ((this.deps.encryptedExecution || this.deps.encryptedWorkspace) &&
+        runtime.encryptedPrincipal !== 'owner' &&
+        runtime.encryptedPrincipal !== 'member')
+    )
+      return;
+    const invocation = runtime.invocation;
+    const turnId = runtime.turnId;
+    return {
+      turnId,
+      sourceTurnId: principal.sourceTurnId,
+      userId: principal.requesterUserId,
+      isCurrent: () =>
+        runtime.turnId === turnId &&
+        this.readInvokingRuntime(sessionId) === runtime &&
+        runtime.invocation === invocation &&
+        this.getActiveInvocationContext(sessionId)?.sourceTurnId === principal.sourceTurnId,
+    };
+  }
+
   getActiveInvocationContext(sessionId: SessionId):
     | {
         requesterUserId: string;
@@ -8165,6 +8226,7 @@ export class SessionExecutionService {
           { sessionId, turnId: completedTurnId },
           async () =>
             await self.finalizeTurn({
+              stopReason: runtime.pluginStopReason,
               sessionId,
               session: activeSession,
               sessionDoc,
@@ -8313,6 +8375,7 @@ export class SessionExecutionService {
           const retireIfReconfigured = (mounted: ISession) =>
             Effect.gen(function* () {
               const reconfigure =
+                self.deps.sessionManager.pluginToolMountExpired?.(mounted) ||
                 JSON.stringify(mounted.getMemoryBinding?.() ?? null) !==
                   JSON.stringify(acpSessionConfig.memory ?? null) ||
                 (yield* self.tryPromise(() =>
@@ -9013,6 +9076,7 @@ export class SessionExecutionService {
               { sessionId, turnId: completedTurnId },
               async () =>
                 await self.finalizeTurn({
+                  stopReason: runtime.pluginStopReason,
                   sessionId,
                   session,
                   sessionDoc,
@@ -9204,12 +9268,22 @@ export class SessionExecutionService {
           });
         }
       }
-      await backend.applyHistoryAction({
+      const endedAt = getServerNow();
+      const persisted = await backend.applyHistoryAction({
         kind: 'finish-assistant',
         turnId,
-        endedAt: getServerNow(),
+        endedAt,
         force: true,
       });
+      if (persisted.matched)
+        this.deps.turnFinalization.onRecoveredTurnFinished?.(
+          sessionId,
+          sessionDoc,
+          backend,
+          turnId,
+          endedAt,
+          userSettled ? 'unknown' : 'cancelled'
+        );
       await sessionDoc.setStatus(SessionStatusFactory.idle());
       return true;
     } finally {

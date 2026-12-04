@@ -174,7 +174,7 @@ const original = (replacement = false): ClientInstallation => ({
   binding: binding(replacement),
   revision: replacement ? 5 : 4,
   phase: replacement ? 'protected' : 'retired',
-  wrapped: ['signing-private-key', 'encryption-private-key', 'device-credential'].map(
+  wrapped: ['transport-private-key', 'encryption-private-key', 'device-credential'].map(
     (purpose, index) => ({
       purpose: purpose as ClientInstallation['wrapped'][number]['purpose'],
       blob: new Uint8Array([1, ...new Uint8Array(60).fill((replacement ? 20 : 10) + index)]),

@@ -4,6 +4,10 @@ import {
   localStorageFailureKey,
   requestFailureCode,
 } from '../../lib/e2ee-actionable-failure';
+import { isWasmUnavailableError } from '@/lib/e2ee-control-failure';
+import { isElectronRenderer } from '@/lib/electron';
+import { isWebAssemblyCryptoAvailable } from '@lody/e2ee-core/protocol';
+import { E2eeWasmUnavailableCard } from '../e2ee/e2ee-wasm-unavailable-card';
 import { useEffect, useRef, useState, useSyncExternalStore, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
@@ -245,6 +249,7 @@ export function E2eeMemberJoinSurface(
   );
 }
 function memberJoinFailureKey(cause: unknown) {
+  if (isWasmUnavailableError(cause)) return 'e2ee.failure.wasmUnavailable.body';
   if (isLocalStorageFailure(cause)) return localStorageFailureKey('team');
   if (
     /^(?:e2ee_)?(?:invite|invitation|member_invitation|member_join)_(?:expired|invalid|not_found|unavailable|rejected)$/.test(
@@ -485,6 +490,9 @@ function JoinSession({
   else if (!available) message = 'e2ee.team.inviteExpired';
   else if (!pinMatches) message = 'e2ee.team.pinMismatch';
   else if (available?.matchesRecipient === false) message = 'e2ee.team.wrongEmail';
+  const wasmUnavailable =
+    (!isElectronRenderer() && !isWebAssemblyCryptoAvailable()) ||
+    error === 'e2ee.failure.wasmUnavailable.body';
   const canOpenDesktop = canAttemptDesktopInviteHandoff();
   const descriptionText =
     message === 'e2ee.team.wrongEmail' && available?.recipientEmailMasked
@@ -543,7 +551,9 @@ function JoinSession({
                 </a>
               </p>
             )}
-            {message === 'e2ee.team.waitingKey' ? (
+            {wasmUnavailable ? (
+              <E2eeWasmUnavailableCard />
+            ) : message === 'e2ee.team.waitingKey' ? (
               <div {...stylex.props(styles.waitingPanel)}>
                 <h2 {...stylex.props(styles.waitingTitle)}>
                   <Spinner size="small" />
@@ -601,6 +611,7 @@ function JoinSession({
                 </>
               )}
               {!loading &&
+                !wasmUnavailable &&
                 accountId &&
                 emailVerified &&
                 native &&

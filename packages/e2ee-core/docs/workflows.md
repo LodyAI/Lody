@@ -277,11 +277,15 @@ current (setup, test, replace, skip) and performs a restore. `revokeOtherRecover
 revokes every other recovery device of the membership from the verified ledger, for
 whole-vault replacement. A restore stops unless the
 ledger contains the package's `head` and `length` checkpoint. A recovery device
-admits a new personal device after installing authenticated epoch keys. It tries the current epoch first, then the highest available committed epoch and its complete history chain. Missing or invalid envelopes do not prevent admission when an older committed key is available; at epoch zero the authenticated recovery identity alone permits admission. `partialEpochKey` distinguishes this governance recovery from current-key readiness; `epoch` is the highest recovered epoch, or null if none. Newer epochs still need repair or abandonment; account restore retains a retryable `partial` marker until current-key recovery finishes. An epoch-zero envelope still in flight remains `Pending` without admitting a zero-key device. Ledger, native-crypto and storage failures remain failures. Each private package is canonical CBOR with `formatVersion: 1`; a missing or
-other version, a `signingPrivate` that is not the exact 48-byte RFC 8410 PKCS#8
+admits a new personal device after installing authenticated epoch keys. It tries the current epoch first, then the highest available committed epoch and its complete history chain. Missing or invalid envelopes do not prevent admission when an older committed key is available; at epoch zero the authenticated recovery identity alone permits admission. `partialEpochKey` distinguishes this governance recovery from current-key readiness; `epoch` is the highest recovered epoch, or null if none. Newer epochs still need repair or abandonment; account restore retains a retryable `partial` marker until current-key recovery finishes. An epoch-zero envelope still in flight remains `Pending` without admitting a zero-key device. Ledger, native-crypto and storage failures remain failures. Each private package is canonical CBOR with `formatVersion: 2`; a missing or
+other version, a `deviceId` that is not 64 lowercase hex characters, a `signatureSeed` that is
+not 32 bytes, a `transportPrivate` that is not the exact 48-byte RFC 8410 PKCS#8
 Ed25519 encoding, an `encryptionPublic` that is not a valid 1,216-byte X-Wing
 public key, an `encryptionPrivate` that is not a 32-byte X-Wing seed, or a
 `credentialSecret` that is not 32 bytes fail with `invalid-input` before upload and on read.
+Importing R derives its key set from `signatureSeed`, the X-Wing seed and the transport key, and
+fails with `authentication` unless the recomputed deviceId, `transportPublic` and `encryptionPublic`
+all match (formats-v1 §9).
 `deriveRecoveryAccessCredential` derives R's service access credential (HKDF-SHA256
 over R's independent 32-byte `credentialSecret`, salt genesis, info
 `lody-e2ee/recovery-credential/v2\0` plus `membershipId`). Setup passes its SHA-256 to `submitOriginal` with R's admission and
