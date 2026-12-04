@@ -6914,6 +6914,8 @@
   "e2ee.failure.auth.title": "Войдите снова",
   "e2ee.failure.server.title": "Записи участников не совпадают, поэтому процесс приостановлен",
   "e2ee.failure.upgrade.title": "Обновите приложение, чтобы увидеть последние изменения",
+  "e2ee.failure.wasmUnavailable.title": "Для зашифрованных рабочих пространств требуется WebAssembly",
+  "e2ee.failure.wasmUnavailable.body": "В этом браузере или WebView отключён WebAssembly, поэтому открыть зашифрованное рабочее пространство невозможно. Режим блокировки iOS пока не поддерживается; нативная поддержка iOS запланирована в дальнейшем.",
   "e2ee.failure.identityConflict.title": "Записи этого устройства не совпадают с данными сервера",
   "e2ee.failure.progressConflict.title": "На сервере меньше записей, чем раньше, поэтому процесс приостановлен",
   "e2ee.failure.localCorrupt.title": "Некоторые кэши не удаётся прочитать",

@@ -6912,6 +6912,8 @@
   "e2ee.failure.auth.title": "Vuelve a iniciar sesión",
   "e2ee.failure.server.title": "Los registros de miembros no coinciden, por lo que esto está en pausa",
   "e2ee.failure.upgrade.title": "Actualiza para ver los últimos cambios",
+  "e2ee.failure.wasmUnavailable.title": "Se requiere WebAssembly para los espacios de trabajo cifrados",
+  "e2ee.failure.wasmUnavailable.body": "Este navegador o WebView tiene WebAssembly desactivado, por lo que no puede abrir espacios de trabajo cifrados. El Modo de aislamiento de iOS aún no es compatible; la compatibilidad nativa para iOS está prevista como paso siguiente.",
   "e2ee.failure.identityConflict.title": "Los registros de este dispositivo no coinciden con el servidor",
   "e2ee.failure.progressConflict.title": "El servidor tiene menos registros que antes, por lo que esto está en pausa",
   "e2ee.failure.localCorrupt.title": "No se pueden leer algunas cachés",

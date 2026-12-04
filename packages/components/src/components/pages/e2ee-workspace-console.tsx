@@ -83,6 +83,8 @@ import {
   e2eeControlDiagnostics,
   type E2eeControlFailure,
 } from '@/lib/e2ee-control-failure';
+import { isWebAssemblyCryptoAvailable } from '@lody/e2ee-core/protocol';
+import { E2eeWebAssemblyUnavailableError } from '../../providers/cloud-e2ee-workspaces';
 
 // Retain actual incomplete reader owners across control-page unmounts.
 const retiredReaders = createWorkspaceRuntimeRetirements();
@@ -340,6 +342,9 @@ export function E2eeWorkspaceConsole({
     const isCurrent = () => !disposed && scopeRef.current === scope && readOwner.current === owner;
     void (async () => {
       try {
+        if (!isElectronRenderer() && !isWebAssemblyCryptoAvailable()) {
+          throw new E2eeWebAssemblyUnavailableError();
+        }
         const retained = readEncryptedLocalIdentity(accountId, workspaceId);
         if (retained) cleanup = { ...retained, windowId: desktopWindowId() };
         if (port.runtime) {

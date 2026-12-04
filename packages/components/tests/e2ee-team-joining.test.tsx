@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Result } from 'effect';
 import { exportVerifiedState } from '@lody/e2ee-core/protocol';
+import { setXWingHpkeWasmEnabled } from '@lody/e2ee-core/internal';
 import { appendLedgerHistory, bytesToHex } from '../src/lib/e2ee-ledger-history';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -1192,5 +1193,48 @@ describe('encrypted team joining', () => {
     );
     await settle();
     expect(container.textContent).toContain('e2ee.team.pinMismatch');
+  });
+
+  it('shows WebAssembly guidance card and blocks joining when WebAssembly is unavailable', async () => {
+    setXWingHpkeWasmEnabled(false);
+    try {
+      const runtime = {
+        memberJoinPrepare: async () => {
+          throw new Error('must not prepare join without WebAssembly');
+        },
+        memberJoinSubmit: async () => {
+          throw new Error('must not submit join without WebAssembly');
+        },
+        memberJoinStatus: async () => null,
+      } as unknown as E2eeWorkspaceRuntime;
+      await render(
+        <E2eeMemberJoin
+          offer={offer}
+          runtime={runtime}
+          accountId="u1"
+          emailVerified
+          preview={{
+            status: 'available',
+            workspaceName: 'Team',
+            workspaceSlug: 'team-slug',
+            offer,
+            recipientEmailMasked: null,
+            matchesRecipient: true,
+          }}
+          onSignInRequested={() => {}}
+          onEmailVerificationRequested={() => {}}
+          onWorkspaceRequested={() => {}}
+          onHomeRequested={() => {}}
+        />
+      );
+      await settle();
+      const card = container.querySelector('[data-testid="e2ee-wasm-unavailable-card"]');
+      expect(card).not.toBeNull();
+      expect(card!.textContent).toContain('e2ee.failure.wasmUnavailable.title');
+      expect(card!.textContent).toContain('e2ee.failure.wasmUnavailable.body');
+      expect(container.querySelector('[data-testid="e2ee-invitation-submit"]')).toBeNull();
+    } finally {
+      setXWingHpkeWasmEnabled(true);
+    }
   });
 });

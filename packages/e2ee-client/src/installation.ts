@@ -3,6 +3,7 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { importBrowserDevice } from '@lody/e2ee-core/adapters/browser-crypto';
 import {
   Bytes,
+  isWebAssemblyCryptoAvailable,
   prepareDeviceAdmission,
   signDeviceCredentialBinding,
 } from '@lody/e2ee-core/protocol';
@@ -90,6 +91,7 @@ export const openPreparedIdentity = Effect.fnUntraced(function* (
   prepared: PreparedPersonalIdentity,
   custody: ClientKeyCustody['Service']
 ) {
+  if (!isWebAssemblyCryptoAvailable()) return yield* fail('wasm-unavailable');
   const request = yield* Effect.fromResult(
     verifyPersonalRequest(prepared.offer, prepared.requestHex)
   );
@@ -447,6 +449,7 @@ export const preparePersonalIdentityWithOpened = Effect.fnUntraced(function* (
           }
           if (!platform.drainOld) return yield* fail('unsupported');
         } else if (replacement) return yield* fail('conflict');
+        if (!isWebAssemblyCryptoAvailable()) return yield* fail('wasm-unavailable');
         const signing = yield* Effect.acquireRelease(
           Effect.sync(() => crypto.getRandomValues(new Uint8Array(32))),
           (body) => Effect.sync(() => body.fill(0))

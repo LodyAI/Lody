@@ -145,13 +145,13 @@ Earlier protocol and durability decisions:
 The opt-in browser adapter supplies independent Ed25519 signing and X-Wing (`0x647A`)
 encryption capabilities matching ledger v1 and the fixed epoch HPKE suite/domain/AAD.
 Ed25519 uses the pinned noble backend; epoch HPKE uses the Rust→WASM X-Wing module
-(`wasm/xwing-hpke`, `hpke 0.15` + `XWingRejectNonContrib`) with a pure-JS
-`@noble/post-quantum` fallback when WASM is unavailable (recorded in the
-[X-Wing HPKE decision](../../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.md)).
+(`wasm/xwing-hpke`, `hpke 0.15` + `XWingRejectNonContrib`) exclusively, with no
+pure-JS fallback (clients without WebAssembly, such as iOS Lockdown Mode, fail
+closed with guidance; `isWebAssemblyCryptoAvailable()` reports availability).
 Without WASM, only explicit native Ed25519 non-support (or absent
-SubtleCrypto) selects the fixed strict JS verifier; a false signature or other
-backend failure never selects another acceptance rule. The WASM verifier and its
-differential evidence are recorded in the
+SubtleCrypto) selects the fixed strict JS verifier for public-data signature
+verification; a false signature or other backend failure never selects another
+acceptance rule. The WASM verifier and its differential evidence are recorded in the
 [WASM Ed25519 decision](../../../.agents/notes/implemented/architecture/2026-10-20-e2ee-wasm-ed25519.md).
 
 Raw private key material must not escape behind the `CryptoKeyPair` type.
@@ -166,7 +166,9 @@ application code. The platform still owns persistent KEK protection and admissio
 All supported Node versions provide global WebCrypto;
 missing browser WebCrypto fails instead of importing Node.
 `test:browser-crypto` builds for Safari 16.4 with no external imports and executes
-in Chromium/WebKit with native curves and WASM disabled. Its separate CI job
+in Chromium/WebKit both with native curves disabled (WASM enabled, verifying
+end-to-end X-Wing HPKE) and with WebAssembly disabled (verifying fail-closed
+rejection while public-data Ed25519 verification still succeeds). Its separate CI job
 installs both engines; normal unit tests need no browser. This is desktop engine
 compatibility evidence, not minimum-OS real-device or custody acceptance.
 

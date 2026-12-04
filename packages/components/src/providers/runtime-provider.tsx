@@ -98,6 +98,9 @@ import { maybeClearLodyCacheOnBoot } from '@/lib/clear-local-cache';
 import { describeErrorType } from '@/lib/workspace-data-scope';
 import { isElectronRenderer } from '@/lib/electron';
 import { isNativeAppShell } from '@/lib/native-platform';
+import { isWebAssemblyCryptoAvailable } from '@lody/e2ee-core/protocol';
+import { personalHostFailureCode } from '@/lib/e2ee-control-failure';
+import { E2eeWebAssemblyUnavailableError } from './cloud-e2ee-workspaces';
 import { usePlatform } from '@lody/platform/react';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { subscribeLocalAuthStateCleared } from '@/lib/auth';
@@ -1275,6 +1278,9 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           admit(descriptor);
           admitting = false;
           if (isEncryptedDescriptor(descriptor)) {
+            if (!isElectronRenderer() && !isWebAssemblyCryptoAvailable()) {
+              throw new E2eeWebAssemblyUnavailableError();
+            }
             const native = encryptedRuntime;
             if (!native) {
               setRuntime(null);
@@ -1559,7 +1565,17 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           handleMemberRemoval(lost);
           return;
         }
-        if (admitting) {
+        if (
+          error instanceof E2eeWebAssemblyUnavailableError ||
+          personalHostFailureCode(error) === 'wasm-unavailable'
+        ) {
+          setRuntimeInitFailure({
+            workspaceSlug,
+            errorType: E2eeWebAssemblyUnavailableError.name,
+            workspaceId: effectiveWorkspaceId,
+            modeAdmission: { workspaceId: effectiveWorkspaceId, knownEncrypted: true },
+          });
+        } else if (admitting) {
           // Only a failed admission withdraws the mode; an ordinary runtime
           // failure keeps the pre-E2EE workspace failure presentation.
           setContentMode(null);

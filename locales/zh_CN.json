@@ -7048,6 +7048,8 @@
   "e2ee.failure.auth.title": "需要重新登录",
   "e2ee.failure.server.title": "成员记录对不上，先暂停",
   "e2ee.failure.upgrade.title": "升级后才能看到最新变动",
+  "e2ee.failure.wasmUnavailable.title": "加密工作区需要 WebAssembly",
+  "e2ee.failure.wasmUnavailable.body": "当前浏览器或 WebView 未启用 WebAssembly，因此无法打开加密工作区。iOS 锁定模式暂不支持；原生 iOS 版本已在后续计划中。",
   "e2ee.failure.identityConflict.title": "这台设备的记录和服务器对不上",
   "e2ee.failure.progressConflict.title": "服务器的记录变少了，先暂停",
   "e2ee.failure.localCorrupt.title": "部分缓存读不出来",

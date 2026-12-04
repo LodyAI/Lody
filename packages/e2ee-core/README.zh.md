@@ -61,7 +61,7 @@ Web/移动端保管已有 [已批准合同](../../specs/e2ee/client-custody.zh.m
 | `@lody/e2ee-core/adapters/indexeddb` | 绑定账号/工作区/genesis 的账本与原件存储；不负责密钥保管 | 公开 |
 | `@lody/e2ee-core/adapters/node-sqlite` | 每个本地存储的 SQLite 实现、参考邮箱后端 | 公开 |
 | `@lody/e2ee-core/adapters/loro-streams` | 基于 Loro / Durable Streams 控制流的 `LedgerLog` / `LedgerFeedSource` | 公开 |
-| `@lody/e2ee-core/cloudflare` | 在 Cloudflare Worker 中导入一次，使严格 Ed25519 与 X-Wing HPKE 在 WebAssembly 中运行（workerd 禁止运行时编译）；其他运行时无需导入（[X-Wing 决定](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.zh.md)） | 公开 |
+| `@lody/e2ee-core/cloudflare` | 在 Cloudflare Worker 中导入一次，使严格 Ed25519 与 X-Wing HPKE 在 WebAssembly 中运行（workerd 禁止运行时编译；X-Wing 无纯 JS 回退）；其他运行时无需导入（[X-Wing 决定](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.zh.md)） | 公开 |
 | `@lody/e2ee-core/internal` | 供本仓库测试和 Lab 使用的内部实现 | **不稳定** |
 
 ## 一屏看懂组合方式

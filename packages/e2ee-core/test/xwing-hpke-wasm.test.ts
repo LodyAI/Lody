@@ -1,7 +1,12 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { Effect, Result } from 'effect';
 import * as Protocol from '@lody/e2ee-core/protocol';
+import { makeNodeE2eeCustody } from '@lody/e2ee-core/adapters/node-custody';
 import {
   XWING_HPKE_WASM_BASE64,
   XWING_HPKE_WASM_SHA256,
@@ -16,12 +21,6 @@ import {
   wasmXWingSeal,
   xwingHpkeWasmActive,
 } from '../src/internal/crypto/xwing-hpke-wasm';
-import { Result } from 'effect';
-import {
-  jsXWingDerivePublicKey,
-  jsXWingOpen,
-  jsXWingSeal,
-} from '../src/internal/crypto/xwing-hpke-js';
 import { encryptionPublicKey } from '../src/internal/foundation/bytes';
 import {
   deriveXWingPublicKey,
@@ -41,12 +40,15 @@ afterEach(() => {
 describe('WebAssembly X-Wing HPKE', () => {
   it('reports through the protocol entry whether X-Wing WebAssembly is active', () => {
     expect(Protocol.xwingHpkeWasmActive()).toBe(true);
+    expect(Protocol.isWebAssemblyCryptoAvailable()).toBe(true);
     resetXWingHpkeWasmForTests();
     setXWingHpkeWasmEnabled(false);
     expect(Protocol.xwingHpkeWasmActive()).toBe(false);
+    expect(Protocol.isWebAssemblyCryptoAvailable()).toBe(false);
     setXWingHpkeWasmEnabled(true);
     resetXWingHpkeWasmForTests();
     expect(Protocol.xwingHpkeWasmActive()).toBe(true);
+    expect(Protocol.isWebAssemblyCryptoAvailable()).toBe(true);
   });
 
   it('embeds and packages the exact module recorded by its build', () => {
@@ -56,7 +58,7 @@ describe('WebAssembly X-Wing HPKE', () => {
     expect(wasmXWingPublicKeyValid(new Uint8Array(1216))).toBe(false);
   });
 
-  it('matches pure JS bit-for-bit on key derivation, validation, sealing, opening, and rejections', () => {
+  it('matches independent KAT vectors on key derivation, validation, sealing, opening, and rejections', () => {
     const k = vector.xwing;
     const info = fromHex(k.info);
     const aad = fromHex(k.aad);
@@ -65,33 +67,22 @@ describe('WebAssembly X-Wing HPKE', () => {
     const ekm = fromHex(k.ikmE);
 
     const pkWasm = wasmXWingDerivePublicKey(sk)!;
-    const pkJs = jsXWingDerivePublicKey(sk)!;
-    expect(pkWasm).toEqual(pkJs);
     expect(Buffer.from(pkWasm).toString('hex')).toBe(k.pkR);
     expect(wasmXWingPublicKeyValid(pkWasm)).toBe(true);
     expect(Result.isSuccess(encryptionPublicKey(pkWasm))).toBe(true);
 
     const sealedWasm = wasmXWingSeal(pkWasm, ekm, info, aad, pt)!;
-    const sealedJs = jsXWingSeal(pkJs, ekm, info, aad, pt)!;
-    expect(sealedWasm).toEqual(sealedJs);
     expect(Buffer.from(sealedWasm.enc).toString('hex')).toBe(k.enc);
     expect(Buffer.from(sealedWasm.ct).toString('hex')).toBe(k.ct);
-
-    expect(wasmXWingOpen(sk, sealedJs.enc, info, aad, sealedJs.ct)).toEqual(pt);
-    expect(jsXWingOpen(sk, sealedWasm.enc, info, aad, sealedWasm.ct)).toEqual(pt);
+    expect(wasmXWingOpen(sk, sealedWasm.enc, info, aad, sealedWasm.ct)).toEqual(pt);
 
     for (let i = 0; i < 4; i++) {
       const seed = new Uint8Array(randomBytes(32));
       const randEkm = new Uint8Array(randomBytes(64));
       const randPt = new Uint8Array(randomBytes(32));
       const wPk = wasmXWingDerivePublicKey(seed)!;
-      const jPk = jsXWingDerivePublicKey(seed)!;
-      expect(wPk).toEqual(jPk);
       const wSeal = wasmXWingSeal(wPk, randEkm, info, aad, randPt)!;
-      const jSeal = jsXWingSeal(jPk, randEkm, info, aad, randPt)!;
-      expect(wSeal).toEqual(jSeal);
-      expect(wasmXWingOpen(seed, jSeal.enc, info, aad, jSeal.ct)).toEqual(randPt);
-      expect(jsXWingOpen(seed, wSeal.enc, info, aad, wSeal.ct)).toEqual(randPt);
+      expect(wasmXWingOpen(seed, wSeal.enc, info, aad, wSeal.ct)).toEqual(randPt);
     }
 
     const badMod = pkWasm.slice();
@@ -100,7 +91,6 @@ describe('WebAssembly X-Wing HPKE', () => {
     expect(wasmXWingPublicKeyValid(badMod)).toBe(false);
     expect(Result.isSuccess(encryptionPublicKey(badMod))).toBe(false);
     expect(wasmXWingSeal(badMod, ekm, info, aad, pt)).toBeNull();
-    expect(jsXWingSeal(badMod, ekm, info, aad, pt)).toBeNull();
 
     const lowPk = pkWasm.slice();
     lowPk.fill(0, 1184, 1216);
@@ -109,10 +99,9 @@ describe('WebAssembly X-Wing HPKE', () => {
     const lowEnc = sealedWasm.enc.slice();
     lowEnc.fill(0, 1088, 1120);
     expect(wasmXWingOpen(sk, lowEnc, info, aad, sealedWasm.ct)).toBeNull();
-    expect(jsXWingOpen(sk, lowEnc, info, aad, sealedWasm.ct)).toBeNull();
   });
 
-  it('falls back to pure JS when compiling WASM from bytes is forbidden, and accepts an injected module', () => {
+  it('fails closed when compiling WASM from bytes is forbidden, and accepts an injected module', () => {
     const compiled = new WebAssembly.Module(readFileSync(packagedWasm));
     const Original = WebAssembly.Module;
     const k = vector.xwing;
@@ -122,7 +111,30 @@ describe('WebAssembly X-Wing HPKE', () => {
     };
     try {
       expect(xwingHpkeWasmActive()).toBe(false);
-      expect(Buffer.from(deriveXWingPublicKey(fromHex(k.skR))!).toString('hex')).toBe(k.pkR);
+      expect(Protocol.isWebAssemblyCryptoAvailable()).toBe(false);
+      expect(deriveXWingPublicKey(fromHex(k.skR))).toBeUndefined();
+      expect(
+        sealXWingHpkeBase(
+          fromHex(k.pkR),
+          fromHex(k.ikmE),
+          fromHex(k.info),
+          fromHex(k.aad),
+          fromHex(k.pt)
+        )
+      ).toBeUndefined();
+      expect(
+        openXWingHpkeBase(
+          fromHex(k.skR),
+          fromHex(k.enc),
+          fromHex(k.info),
+          fromHex(k.aad),
+          fromHex(k.ct)
+        )
+      ).toBeUndefined();
+
+      provideXWingHpkeWasmModule(compiled);
+      expect(xwingHpkeWasmActive()).toBe(true);
+      expect(Protocol.isWebAssemblyCryptoAvailable()).toBe(true);
       const sealed = sealXWingHpkeBase(
         fromHex(k.pkR),
         fromHex(k.ikmE),
@@ -131,8 +143,6 @@ describe('WebAssembly X-Wing HPKE', () => {
         fromHex(k.pt)
       )!;
       expect(Buffer.from(sealed.ct).toString('hex')).toBe(k.ct);
-      provideXWingHpkeWasmModule(compiled);
-      expect(xwingHpkeWasmActive()).toBe(true);
       const opened = openXWingHpkeBase(
         fromHex(k.skR),
         sealed.enc,
@@ -144,6 +154,61 @@ describe('WebAssembly X-Wing HPKE', () => {
     } finally {
       (WebAssembly as { Module: unknown }).Module = Original;
       resetXWingHpkeWasmForTests();
+    }
+  });
+
+  it('distinguishes wasm-unavailable from invalid input in recovery identity and node custody', async () => {
+    const binding = {
+      genesis: '01'.repeat(32),
+      membershipId: '02'.repeat(16),
+      generation: 1,
+      trust: {
+        source: 'test',
+        genesisRecord: new Uint8Array([1, 2, 3]),
+        head: '03'.repeat(32),
+        length: 1,
+      },
+    };
+    const pkg = await Effect.runPromise(Protocol.generateRecoveryPackage(binding));
+    setXWingHpkeWasmEnabled(false);
+    try {
+      const genErr = await Effect.runPromise(
+        Effect.flip(Protocol.generateRecoveryPackage(binding))
+      );
+      expect(genErr).toMatchObject({ _tag: 'RecoveryVaultError', code: 'wasm-unavailable' });
+
+      const importErr = await Effect.runPromise(Effect.flip(Protocol.importRecoveryIdentity(pkg)));
+      expect(importErr).toMatchObject({ _tag: 'RecoveryVaultError', code: 'wasm-unavailable' });
+
+      const dir = mkdtempSync(join(tmpdir(), 'lody-wasm-custody-'));
+      try {
+        const custodyErr = await Effect.runPromise(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const custody = yield* makeNodeE2eeCustody({
+                directory: dir,
+                wrapper: {
+                  protection: 'os-keystore',
+                  wrap: async (value) => new TextEncoder().encode(value),
+                  unwrap: async (value) => ({
+                    result: new TextDecoder().decode(value),
+                    shouldReEncrypt: false,
+                  }),
+                },
+              });
+              return yield* Effect.flip(custody.prepareDevice('personal'));
+            })
+          )
+        );
+        expect(custodyErr).toMatchObject({
+          _tag: 'NodeE2eeCustodyError',
+          code: 'wasm-unavailable',
+        });
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    } finally {
+      Protocol.wipeRecoveryPackage(pkg);
     }
   });
 });

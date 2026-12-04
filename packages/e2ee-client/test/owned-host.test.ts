@@ -5,6 +5,7 @@ import { Cause, Deferred, Effect, Exit, Fiber, Layer, Result, Scope } from 'effe
 import { TestClock } from 'effect/testing';
 import { describe, expect, it } from 'vitest';
 import { Bytes } from '@lody/e2ee-core';
+import { setXWingHpkeWasmEnabled } from '@lody/e2ee-core/internal';
 import {
   sqliteLedgerFeedStore,
   sqliteLedgerPinStore,
@@ -600,6 +601,17 @@ describe('makePersonalWorkspaceRuntime contentStreamsToken', () => {
       }
 
       await runtime.close(workspaceId);
+
+      // Without WebAssembly (e.g. iOS Lockdown Mode), opening fails closed immediately.
+      setXWingHpkeWasmEnabled(false);
+      try {
+        await expect(runtime.open(workspaceId)).rejects.toMatchObject({
+          _tag: 'PersonalHostError',
+          code: 'wasm-unavailable',
+        } satisfies Partial<PersonalHostError>);
+      } finally {
+        setXWingHpkeWasmEnabled(true);
+      }
     } finally {
       await Effect.runPromise(Scope.close(scope, Exit.void));
       disposeEpochKey(f.secret);
