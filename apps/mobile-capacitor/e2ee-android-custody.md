@@ -107,13 +107,13 @@ API 36 headers; the real Capacitor Android app passed
 resource/manifest processing). Web assets came from the same P baseline build.
 `pnpm check:affected` and repository formatting also passed. No VM was started.
 
-The shared fixture is copied **byte for byte** from public A0 #2038, source SHA
-`e1e3b5a10f65d94655d097cd262f008a35c2688e`, path
-`packages/e2ee-core/test/client-custody-vector.json`, to
+The shared fixture is copied **byte for byte** from
+`packages/e2ee-core/test/client-custody-vector.json` (six purposes since the
+post-quantum custody change, #3797; first published in public A0 #2038) to
 `tests/fixtures/client-custody-vector.json`. SHA-256:
-`df29e783c922c419e195f53351526975f390c9ed2bf448b9089c67275e4c597c`.
+`661155be3759d9d0ab29d38697f36df72965b646f44a499094933fef60c914e7`.
 The runner pins these bytes; it never regenerates expected AAD or ciphertext.
-Both native suites compare all five AADs and full fixed-nonce wrappers bytewise,
+Both native suites compare all six AADs and full fixed-nonce wrappers bytewise,
 unwrap the original blobs, and compare real random-nonce wrap output against the
 fixture binding/key/payload. Tag/version tampering is rejected. JVM input is a
 lossless TSV projection of this same JSON, not independently generated vectors.
