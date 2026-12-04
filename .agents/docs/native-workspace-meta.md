@@ -601,11 +601,16 @@ normally belong to the same member and change role together.
 
 The daemon imports its legacy encrypted replica when the engine first opens the
 workspace. What the legacy remote confirmed (each stream's cursor lower bound,
-`readStreamServerVersion`) imports as synced; the rest is queued under the
+`cliLegacyConfirmedVersions`) imports as synced; the rest is queued under the
 daemon's machine writer, exactly what the legacy client would have uploaded
 next, so a write made offline or refused reaches other devices once the remote
 accepts it, and nothing already confirmed is re-signed. A stream with no cursor
-was never synced and is queued whole.
+was never synced and is queued whole. Cursors are keyed by the content bucket,
+which is read at each lookup: the live token's, or before the first token the one
+encrypted bucket the replica's own cursors recorded. When neither is known, no
+lookup guesses (`LegacyConfirmationUnavailableError`): the daemon attaches
+nothing and runs that start on the legacy path, migrating on a later start, and a
+desktop window retries its replay until the bucket is known.
 
 A desktop window replays its own legacy replica's backlog through main
 (`replayRendererLegacyBacklog`): main still refuses the replica as an import,

@@ -30,22 +30,43 @@ export type ConfirmedVersion = Record<string, unknown>;
  * `loadFlockDocReplica`) and looked up by full stream URL, under every gateway
  * origin configured (`gatewayOrigins`) or named by the replica's document cursors.
  */
+export class LegacyConfirmationUnavailableError extends Error {
+  override readonly name = 'LegacyConfirmationUnavailableError';
+  constructor() {
+    super('legacy_confirmation_unavailable');
+  }
+}
+
+/** The replica's remote is not known yet, so nothing can be confirmed: try again later. */
+export const isLegacyConfirmationUnavailable = (error: unknown) =>
+  (error as { name?: unknown } | null)?.name === 'LegacyConfirmationUnavailableError';
+
 export function legacyConfirmedVersions(input: {
   workspaceId: string;
-  bucketId: string;
+  /**
+   * The content bucket the replica synced with, read at each lookup: it is often
+   * unknown when the workspace opens. Undefined throws
+   * `LegacyConfirmationUnavailableError` rather than treating the replica as unsynced.
+   */
+  bucketId: () => string | undefined;
   storage: StorageAdapter;
   docCursors: RemoteCursorStore;
   /** Stream URLs this replica recorded for a document (any gateway or alias). */
   docStreamUrls(docId: string): Promise<readonly string[]>;
-  /** Gateway base URLs the replica may have synced with, from configuration. */
-  gatewayOrigins?: readonly string[];
+  /** Gateway base URLs the replica may have synced with, read at the first lookup. */
+  gatewayOrigins?: () => readonly string[];
 }) {
   const ws = input.workspaceId as WorkspaceId;
+  const bucket = () => {
+    const id = input.bucketId();
+    if (!id) throw new LegacyConfirmationUnavailableError();
+    return id;
+  };
   let origins: Promise<string[]> | undefined;
   const knownOrigins = () =>
     (origins ??= (async () => {
       const found = new Set<string>();
-      for (const base of input.gatewayOrigins ?? [])
+      for (const base of input.gatewayOrigins?.() ?? [])
         try {
           found.add(new URL(base).origin);
         } catch {}
@@ -78,14 +99,20 @@ export function legacyConfirmedVersions(input: {
       const flock = await plain();
       return flock ? { flock, confirmed: undefined } : undefined;
     }
+    const bucketId = bucket();
     const loaded = await load();
     const urls = (await knownOrigins()).map((baseUrl) =>
-      createLoroStreamUrl({ bucketId: input.bucketId, baseUrl, streamId })
+      createLoroStreamUrl({ bucketId, baseUrl, streamId })
     );
     return { flock: loaded.flock, confirmed: await latest(loaded.checkpointStore, urls) };
   };
   return {
-    doc: async (docId: string) => latest(input.docCursors, await input.docStreamUrls(docId)),
+    /** Whether the bucket is known now, so every lookup can answer. */
+    known: () => !!input.bucketId(),
+    doc: async (docId: string) => {
+      bucket();
+      return latest(input.docCursors, await input.docStreamUrls(docId));
+    },
     meta: () =>
       replica(
         input.storage.loadMetaReplica?.bind(input.storage),
@@ -481,10 +508,15 @@ export async function replayLegacyBacklogUntilDone(input: {
   const wait = (ms: number) => input.waitForRemote(ms).catch(() => false);
   let scope: LegacyBacklogScope | undefined;
   for (let delay = input.firstDelayMs ?? 2_000; !signal.aborted;) {
-    const replay = await input.round(scope);
-    if (replay) input.onRound?.(replay);
-    if (!replay?.deferred.length || signal.aborted) return replay;
-    scope = deferredScope(replay.deferred);
+    const replay = await input.round(scope).catch((error: unknown) => {
+      if (isLegacyConfirmationUnavailable(error)) return 'unavailable' as const;
+      throw error;
+    });
+    if (replay !== 'unavailable') {
+      if (replay) input.onRound?.(replay);
+      if (!replay?.deferred.length || signal.aborted) return replay;
+      scope = deferredScope(replay.deferred);
+    }
     if (await wait(1)) await pause(delay);
     else await Promise.race([wait(delay), pause(delay)]);
     delay = Math.min(delay * 2, input.maxDelayMs ?? 5 * 60_000);

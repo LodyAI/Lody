@@ -6,6 +6,7 @@ import {
   SessionCreateReceipts,
   type CreateScope,
 } from '../../plugins/session-create-receipts';
+import { isLegacyConfirmationUnavailable } from '@lody/shared/native-legacy-backlog';
 import { createHistoryWriter } from '@lody/shared/history-writer';
 import { createSessionControlPlaneMirror } from '@lody/shared/session-control-plane';
 import { isNativeSessionDocId } from '@lody/shared/native-workspace-meta-ipc';
@@ -1385,12 +1386,18 @@ export class LoroDocumentManager {
             encryptedWorkspace && {
               attachNativeEngine: (client, dataDir) =>
                 encryptedWorkspace.attachNativeEngine(client, dataDir),
-              confirmed: cliLegacyConfirmedVersions(
-                cliSqliteRepoStore,
-                encryptedWorkspace.bucketId() ?? ''
+              confirmed: cliLegacyConfirmedVersions(cliSqliteRepoStore, () =>
+                encryptedWorkspace.bucketId()
               ),
             }
-          )
+          ).catch((error: unknown) => {
+            if (!isLegacyConfirmationUnavailable(error)) throw error;
+            logger.warn(
+              `[${workspaceId}] Native engine deferred: the legacy replica's content bucket is not known yet; ` +
+                'this start stays on the legacy path and the next start migrates'
+            );
+            return undefined;
+          })
         : undefined;
       nativeMeta = native?.meta ?? null;
       const repoOptions = {

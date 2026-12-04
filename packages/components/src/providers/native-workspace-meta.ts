@@ -334,7 +334,7 @@ export function createRendererRemoteSessionPort(
 export async function replayRendererLegacyBacklog(input: {
   workspaceId: string;
   replicaName: string;
-  bucketId: string;
+  bucketId: () => string | undefined;
   gatewayOrigins: readonly string[];
   storage: StorageAdapter;
   docCursors: Parameters<typeof legacyConfirmedVersions>[0]['docCursors'];
@@ -358,7 +358,7 @@ export async function replayRendererLegacyBacklog(input: {
           storage,
           docCursors: input.docCursors,
           docStreamUrls: async (docId) => (await storage.docCursorIndex?.load(docId)) ?? [],
-          gatewayOrigins: input.gatewayOrigins,
+          gatewayOrigins: () => input.gatewayOrigins,
         }),
         progress: {
           settled: new Set(settled),

@@ -749,13 +749,14 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
 
   // Writes the encrypted legacy replica never uploaded reach the engine as this
   // window's ordinary writes; startup never waits for it.
-  const legacyBucketId = protectedContent ? deps.e2ee?.bucketId() : undefined;
   const legacyBacklogReplay = new AbortController();
-  if (nativeMeta && legacyBucketId)
+  const e2ee = protectedContent ? deps.e2ee : undefined;
+  if (nativeMeta && e2ee)
     void replayRendererLegacyBacklog({
       workspaceId: deps.workspaceId,
       replicaName: cacheIdentity.repoDbName,
-      bucketId: legacyBucketId,
+      // Read per round: the bucket is known only after the first content token.
+      bucketId: () => e2ee.bucketId() ?? undefined,
       gatewayOrigins: [import.meta.env.VITE_LORO_STREAMS_BASE_URL].filter(
         (url): url is string => typeof url === 'string' && url.length > 0
       ),
