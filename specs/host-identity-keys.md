@@ -1,6 +1,6 @@
 # Host identity key lifecycle
 
-Status: draft
+Status: approved · [approval](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
 Translation: current
 
 [中文](host-identity-keys.zh.md)

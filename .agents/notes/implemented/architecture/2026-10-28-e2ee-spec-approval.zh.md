@@ -229,3 +229,14 @@ Owner 批准了[原子移除](../../../../specs/e2ee/atomic-removal.zh.md)、[�
 3. **后端故障期间的执行新鲜度。** 按当前已实现范围批准[后端故障期间的执行新鲜度](../../../../specs/e2ee/execution-freshness-outage.zh.md)纳入 GA：CLI `lody daemon status` 展示断联窗口警告，桌面端与移动端 UI 断联提示条明确延后至 Post-GA。
 
 生产功能总锁（`developerMode`、`activation: 'control-only'`）与真机验收仍单独把关。
+
+## 后量子签名与带检查点账本（白皮书 0.21）
+
+2026-12-04，owner Zixuan Chen（zxch3n）在[来源会话](lody://session/d02d493a-0eb2-460e-847c-3505e6fed35e?workspace=jh72yg4msgbn3rzzfbtxxeb1rn84zhhm)批准了 [PR #3782](https://github.com/LodyAI/Lody/pull/3782) 中的白皮书 0.21 修订及其配套 Spec 修订。Lody 历史核实了人类消息 `9a2d485a-371b-43c7-b8da-0cf07f9f44c3`，时间 `2026-12-04T07:15:33.244Z`，开头为“都批准了”，回复的是请求批准白皮书 0.21 与配套 Spec 的问题。同一会话更早的消息接受了原生引擎只拿派生出的设备 P-384 私钥（`f405e021-a25d-4eed-83e4-7ac0776e16e2`，`2026-12-04T06:45:16.461Z`），并对“新工作区创建时声明能力 2”和“允许 Guest 登记自己的恢复设备 R”选择了推荐方案（`e67c91bd-64a3-4484-8b8e-c244098376b8`，`2026-12-04T07:01:55.319Z`，“都按推荐”）。
+
+批准范围包括：
+
+1. **白皮书 0.21**（[白皮书](../../../../specs/e2ee/whitepaper.zh.md)，接续 0.20 的 X-Wing 修订）及[后量子提案](../../proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)中的决定：ML-DSA-65 + ECDSA-P384 复合控制签名、独立的 ECDSA-P384 设备签名、deviceId 指纹、持有证据移出账本、位置为 129 倍数的检查点与按加入路径的锚点、自动配对只用配对码、执行意图携带分叉声明、私钥运算不再有 JavaScript 回退、原生引擎只拿派生出的设备 P-384 私钥，以及新工作区声明能力 2、在其下 Guest 可准入自己的恢复设备 R 但不能准入机器。
+2. **配套 Spec 修订**：[基础边界](../../../../specs/e2ee-foundations.zh.md)、[检查点加入](../../../../specs/e2ee/snapshot-join.zh.md)、[邀请信任](../../../../specs/e2ee/invitation-trust.zh.md)（仍延后至 Post-GA）、[恢复保险库](../../../../specs/e2ee/recovery-vault.zh.md)、[客户端保管](../../../../specs/e2ee/client-custody.zh.md)、[桌面密钥保管](../../../../specs/e2ee/desktop-custody.zh.md)、[机器共享](../../../../specs/e2ee/machine-sharing.zh.md)、[原子移除](../../../../specs/e2ee/atomic-removal.zh.md)、[控制面可用性](../../../../specs/e2ee/control-plane-availability.zh.md)、[权限账本](../../../../specs/e2ee/permission-ledger.zh.md)、[原生引擎](../../../../specs/native-engine-cloud-e2ee.zh.md)、[Roost 流格式](../../../../specs/roost-streams-format.zh.md)和[主机身份密钥](../../../../specs/host-identity-keys.zh.md)。
+
+同一条消息要求本计划后续步骤不再请求审批，除非出现新的、未决定的重大决策。第 1 阶段的精确字节布局另行起草。批准只记录意图，不代表已实现、已部署、已完成外部审计或真机验收。

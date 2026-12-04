@@ -1,6 +1,6 @@
 # 恢复 vault
 
-Status: draft · 冻结前 X-Wing 与 credentialSecret 修订（[决策记录](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.zh.md)）及白皮书 0.21 后量子签名修订、恢复包格式版本 2（[提案](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)）
+Status: approved · 冻结前 X-Wing 与 credentialSecret 修订（[决策记录](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.zh.md)）及白皮书 0.21 后量子签名修订、恢复包格式版本 2（[提案](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)） · [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)
 Previously approved revision: [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#恢复文件服务定位符) · [更早版本](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#同源网页恢复)
 Translation: current
 

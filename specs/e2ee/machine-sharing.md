@@ -1,6 +1,6 @@
 # Encrypted machine sharing
 
-Status: draft · whitepaper 0.21 post-quantum policy signature revision ([proposal](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md))
+Status: approved · whitepaper 0.21 post-quantum policy signature revision ([proposal](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)) · [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
 Previously approved revision: [approval](https://github.com/LodyAI/Lody/pull/2228) (merge `9b24c65ee`) · [record](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#machine-sharing)
 Translation: current
 

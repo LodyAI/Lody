@@ -1,6 +1,6 @@
 # Lody 安全白皮书
 
-Status: draft · 版本 0.21（冻结前后量子签名与带检查点账本修订，接续 0.20 的 X-Wing HPKE 修订；此前已批准修订至 2026-11-24：[批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#ga-控制面可用性故障窗口与邮件邀请显式审批)） · [修订记录](#修订记录) · [English](whitepaper.md)
+Status: approved · 版本 0.21（冻结前后量子签名与带检查点账本修订，接续 0.20 的 X-Wing HPKE 修订；此前已批准修订至 2026-11-24：[批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#ga-控制面可用性故障窗口与邮件邀请显式审批)） · [修订记录](#修订记录) · [English](whitepaper.md) · [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)
 Translation: current
 
 端到端加密、设备信任与团队协作。本文描述拟采用的安全架构，不是现有产品保证或独立安全审计；批准不代表已实现、已部署或真机验收，生产 E2EE 入口未开放。文档范围见[文末](#参考与文档范围)。
@@ -259,7 +259,7 @@ Org 执行权限常规使用最坏 15 分钟撤权上限，由机器从自己经
 
 中英文描述同一设计。权限与交互的确认边界见[权限账本](permission-ledger.zh.md)，其中建议和待确认项不是已批准规则；实际迁移与未定协议见[迁移指南](../../.agents/docs/e2ee-migration.zh.md)（归档记录，不逐项更新状态）；逐项实施清单未公开。
 
-0.21 版是草案修订。同一变更也修订了受影响的配套 Spec：[基础边界](../e2ee-foundations.zh.md)、[检查点加入](snapshot-join.zh.md)、[邀请信任](invitation-trust.zh.md)、[恢复保险库](recovery-vault.zh.md)、[客户端保管](client-custody.zh.md)、[桌面密钥保管](desktop-custody.zh.md)、[机器共享](machine-sharing.zh.md)、[原子移除](atomic-removal.zh.md)、[控制面可用性](control-plane-availability.zh.md)、[权限账本](permission-ledger.zh.md)、[原生引擎](../native-engine-cloud-e2ee.zh.md)、[Roost 流格式](../roost-streams-format.zh.md)和[主机身份密钥](../host-identity-keys.zh.md)。其中原已批准的 Spec 回到草案，等 owner 与本文一起批准。在[实施计划](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#实施计划)各阶段落地之前，实现仍沿用旧格式。
+0.21 版是草案修订。同一变更也修订了受影响的配套 Spec：[基础边界](../e2ee-foundations.zh.md)、[检查点加入](snapshot-join.zh.md)、[邀请信任](invitation-trust.zh.md)、[恢复保险库](recovery-vault.zh.md)、[客户端保管](client-custody.zh.md)、[桌面密钥保管](desktop-custody.zh.md)、[机器共享](machine-sharing.zh.md)、[原子移除](atomic-removal.zh.md)、[控制面可用性](control-plane-availability.zh.md)、[权限账本](permission-ledger.zh.md)、[原生引擎](../native-engine-cloud-e2ee.zh.md)、[Roost 流格式](../roost-streams-format.zh.md)和[主机身份密钥](../host-identity-keys.zh.md)。owner 已于 2026-12-04 批准本文及这些修订（[批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)）。在[实施计划](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#实施计划)各阶段落地之前，实现仍沿用旧格式。
 
 本公开 Spec 保留固定来源的设计意图。文中的独立包实现指来源原型，不表示本公共仓已完成。私有设计线的 22 项决策记录未公开，本文已同步其方案方向。[恢复保险库](recovery-vault.zh.md)（2026-10-31 整体批准，2026-11-06 修订）与[桌面密钥保管](desktop-custody.zh.md) Spec 有已批准基线；批准不代表已实现、已部署或真机验收，恢复保险库仍不在 MVP 内。
 
@@ -282,7 +282,7 @@ Org 执行权限常规使用最坏 15 分钟撤权上限，由机器从自己经
 
 | 日期       | 修订                                                                                                                                                           | 批准                                                                                                                         |
 | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| 2026-12-04 | 冻结前后量子签名与带检查点账本（版本 0.21）：ML-DSA-65 + ECDSA-P384 复合控制签名（RFC 10073）、独立的 ECDSA-P384 设备签名、deviceId 指纹、持有证据移出账本、位置为 129 倍数的检查点取代快照背书、按加入路径区分的锚点、自动配对只用配对码、执行意图中的分叉声明、快照不设格式大小上限、涉及私钥的运算不再有 JavaScript 回退 | 草案，待确认精确 Spec 修订（[提案](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)） |
+| 2026-12-04 | 冻结前后量子签名与带检查点账本（版本 0.21）：ML-DSA-65 + ECDSA-P384 复合控制签名（RFC 10073）、独立的 ECDSA-P384 设备签名、deviceId 指纹、持有证据移出账本、位置为 129 倍数的检查点取代快照背书、按加入路径区分的锚点、自动配对只用配对码、执行意图中的分叉声明、快照不设格式大小上限、涉及私钥的运算不再有 JavaScript 回退 | [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021) |
 | 2026-12-03 | 冻结前迁移至后量子混合 X-Wing（`0x647A`）HPKE（`hpke-epoch/v2\0`、`epoch-env/v2\0`、1,216B 公钥 / 1,120B enc / 2,048B 信封上限）、创世七元组（`suiteId = 1`）、快照/保留状态 v6 压缩与恢复设备 R 独立 `credentialSecret`（`recovery-credential/v2\0`） | 草案，待确认精确 Spec 修订（[决策记录](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.zh.md)）        |
 | 2026-11-24 | 邮件邀请统一改为 Owner/Admin 显式手动批准（禁用无人值守自动接纳）；GA 基线与控制面规范批准                                                                      | [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#ga-控制面可用性故障窗口与邮件邀请显式审批) |
 | 2026-11-11 | 结构整理与如实化：头部压缩、新增 §1.1 信任表与 §1.3 元数据、§2 补充承诺与信封定义、§4.2／§7 细节移入基础规范附录、纠正历史包描述，不改变已批准行为             | 待 owner 确认（[PR #2547](https://github.com/LodyAI/Lody/pull/2547)）                                                        |

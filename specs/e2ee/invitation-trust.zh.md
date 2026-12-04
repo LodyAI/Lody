@@ -1,6 +1,6 @@
 # 邀请的信任来源：服务端投递与自己发送
 
-Status: draft · 延后至 Post-GA（[2026-11-24 决定](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#ga-控制面可用性故障窗口与邮件邀请显式审批)）· 按检查点加入与带控制签名的邀请 offer 对齐（[提案](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)）
+Status: approved · 延后至 Post-GA（[2026-11-24 决定](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#ga-控制面可用性故障窗口与邮件邀请显式审批)）· 按检查点加入与带控制签名的邀请 offer 对齐（[提案](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)） · [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)
 Translation: current
 
 > **GA 范围说明（2026-11-24）：** GA 阶段已关闭邮件邀请的无人值守自动接纳（邮件与链接邀请一律进入待审列表，须由 Owner/Admin 显式批准）。持续显示“未核对”状态标牌及自投递链接 128 位 fragment 秘密自动放行均延后至 Post-GA，且不改变账本 v1 格式。

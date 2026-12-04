@@ -1,6 +1,6 @@
 # Web and mobile personal-device custody
 
-Status: draft · pre-freeze X-Wing custody alignment ([decision note](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.md)) and whitepaper 0.21 post-quantum signature revision: `signature-seed` purpose, no JavaScript fallback for private-key operations ([proposal](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md))
+Status: approved · pre-freeze X-Wing custody alignment ([decision note](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.md)) and whitepaper 0.21 post-quantum signature revision: `signature-seed` purpose, no JavaScript fallback for private-key operations ([proposal](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)) · [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
 Previously approved revision: [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#same-origin-web-recovery) · [earlier](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#browser-self-unlock)
 
 Previously approved baseline: [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#client-custody-revision-approval)
