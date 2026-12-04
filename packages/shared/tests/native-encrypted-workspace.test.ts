@@ -316,6 +316,28 @@ describe('native encrypted workspace', () => {
     expect(connected).toBe(false);
   }, 60_000);
 
+  it('counts the writes of a first attach made offline as not uploaded, until the remote takes them', async () => {
+    const baseUrl = await streamsServer();
+    const a = await device('a', baseUrl);
+    a.network.online = false;
+    const wa = await a.attach();
+    cleanups.push(async () => wa.close());
+    await createDocRoom(a.client, ws, room.id);
+    await write(a.client, 'offline-first');
+    const connect = async () => ({ client: a.client });
+    await expect(a.client.getRemoteStatus(ws, NATIVE_CONTENT_REMOTE_ID)).rejects.toThrow(
+      /not configured/
+    );
+    expect(await nativeEncryptedPendingUpload(a.dataDir, ws, connect)).toBeGreaterThan(0);
+
+    a.network.online = true;
+    await wa.refresh();
+    expect((await a.client.syncNamespace(ws, NATIVE_CONTENT_REMOTE_ID)).blockedRooms).toBe(0);
+    await expect
+      .poll(() => nativeEncryptedPendingUpload(a.dataDir, ws, connect), { timeout: 20_000 })
+      .toBe(0);
+  }, 60_000);
+
   it('a first read of a room another device wrote pulls it before answering', async () => {
     const baseUrl = await streamsServer();
     const a = await device('a', baseUrl);
