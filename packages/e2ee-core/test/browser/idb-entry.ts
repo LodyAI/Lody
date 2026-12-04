@@ -117,6 +117,38 @@ export async function invoke(action: string, n = 0) {
         switch (action) {
           case 'readPin':
             return yield* pins.read();
+          case 'haltPrefetch': {
+            const earlier = { position: 5, head: ok(Bytes.recordHash(new Uint8Array(32).fill(5))) };
+            const later = { position: 9, head: ok(Bytes.recordHash(new Uint8Array(32).fill(9))) };
+            const seen: (number | null)[] = [];
+            const halt = () => Effect.map(pins.upgradeRequired.read(), (h) => h?.position ?? null);
+            // Hold the prefetch's one-tick expiry so only explicit invalidation can drop it.
+            const realSetTimeout = globalThis.setTimeout;
+            const held: (() => void)[] = [];
+            globalThis.setTimeout = ((callback: () => void, delay?: number, ...rest: unknown[]) => {
+              if (!delay && String(callback).includes('prefetchedHalt')) {
+                held.push(callback);
+                return 0;
+              }
+              return realSetTimeout(callback, delay, ...rest);
+            }) as typeof setTimeout;
+            try {
+              yield* pins.read();
+              yield* pins.upgradeRequired.record(earlier);
+              seen.push(yield* halt());
+              yield* pins.upgradeRequired.record(later);
+              yield* pins.read();
+              yield* pins.upgradeRequired.clear(earlier);
+              seen.push(yield* halt());
+              yield* pins.read();
+              yield* pins.upgradeRequired.clear(later);
+              seen.push(yield* halt());
+            } finally {
+              globalThis.setTimeout = realSetTimeout;
+            }
+            for (const callback of held) callback();
+            return { seen, heldExpiries: held.length };
+          }
           case 'writePin':
             return yield* pins.write(checkpoint(n));
           case 'initialize':

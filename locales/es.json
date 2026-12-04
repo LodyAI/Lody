@@ -7325,6 +7325,7 @@
   "e2ee.team.waitingKeyGuide": "¡Se aprobó tu acceso! Pídele al administrador del espacio de trabajo que te invitó que abra Lody en su dispositivo autorizado para que pueda enviar de forma segura las claves de tu espacio de trabajo.",
   "sessions.sendError.e2eeTimeout": "No se envió el mensaje porque expiró el tiempo de espera de verificación de cifrado. Se conserva tu borrador; comprueba tu conexión e inténtalo de nuevo.",
   "sessions.sendError.e2eeRevoked": "No se envió el mensaje porque este dispositivo ya no tiene acceso cifrado a este espacio de trabajo. Se conserva tu borrador; vuelve a vincular este dispositivo o contacta a un administrador.",
+  "sessions.sendError.e2eeUpgradeRequired": "El mensaje no se envió porque este espacio de trabajo cifrado necesita una versión más reciente de Lody. Tu borrador se conserva: actualiza Lody y vuelve a intentarlo.",
   "sessions.sendError.e2eeNotReady": "No se envió el mensaje porque este dispositivo aún está sincronizando las claves de cifrado del espacio de trabajo. Se conserva tu borrador; espera un momento e inténtalo de nuevo.",
   "e2ee.offline.lessThanMinute": "menos de un minuto",
   "e2ee.control.memberCount": "{{count}} miembros",

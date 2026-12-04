@@ -7462,6 +7462,7 @@
   "e2ee.team.waitingKeyGuide": "You're approved! Ask the workspace admin who invited you to open Lody on their authorized device so it can securely send your workspace keys.",
   "sessions.sendError.e2eeTimeout": "Message wasn't sent because encryption verification timed out. Your draft is kept—check your connection and retry.",
   "sessions.sendError.e2eeRevoked": "Message wasn't sent because this device no longer has encrypted access to this workspace. Your draft is kept—pair this device again or contact an admin.",
+  "sessions.sendError.e2eeUpgradeRequired": "Message wasn't sent because this encrypted workspace needs a newer version of Lody. Your draft is kept—update Lody, then retry.",
   "sessions.sendError.e2eeNotReady": "Message wasn't sent because this device is still syncing workspace encryption keys. Your draft is kept—wait a moment and retry.",
   "e2ee.recovery.methodSaved": "Saved",
   "e2ee.recovery.methodVerified": "Verified",

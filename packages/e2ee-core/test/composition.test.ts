@@ -508,5 +508,19 @@ describe('E2eeWorkflows composition', () => {
     expect((await run((custody) => custody.openDevice(genesis, 'personal'))).deviceId).toEqual(
       set.deviceId
     );
+    const reuse = await run((custody) =>
+      Effect.gen(function* () {
+        const first = yield* custody.openDevice(genesis, 'personal');
+        const again = yield* custody.openDevice(genesis, 'personal');
+        reseal(aad, swapped);
+        const changed = yield* Effect.flip(custody.openDevice(genesis, 'personal'));
+        writeFileSync(file, original);
+        const restored = yield* custody.openDevice(genesis, 'personal');
+        return { same: first === again, changed, restored: restored.deviceId };
+      })
+    );
+    expect(reuse.same).toBe(true);
+    expect(reuse.changed).toMatchObject({ code: 'corrupt' });
+    expect(reuse.restored).toEqual(set.deviceId);
   });
 });

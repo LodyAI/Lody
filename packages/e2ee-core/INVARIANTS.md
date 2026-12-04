@@ -97,6 +97,7 @@
   verified view, across restarts and for every instance over the same store (each
   authorization reads the persisted value). Only a continuous view that verified that
   exact record at that position clears it; a different, longer history never does.
+  Clearing removes only that exact halt: a later halt recorded meanwhile is kept.
   A higher snapshot, manifest or retained-state version is `upgrade-required` too. Hosts then authorize no execution intent or schedule, serve no
   machine RPC, accept no new content frame and deliver no key. Outbound they seal or
   publish no content frame or snapshot (drafts stay local), sign no execution intent,

@@ -1,3 +1,4 @@
+import { requestFailureCode } from '../lib/e2ee-actionable-failure';
 import {
   recordIrohObservation,
   hasIrohDailyRecorder,
@@ -413,7 +414,11 @@ export function createEncryptedDispatchLegacy(options: {
             if (cause instanceof Error && /(?:^|: )e2ee_machine_not_shared$/.test(cause.message))
               withdrawn.add(machineId);
             throw new Error(
-              withdrawn.has(machineId) ? E2EE_MACHINE_NOT_SHARED : 'e2ee_rpc_prepare'
+              withdrawn.has(machineId)
+                ? E2EE_MACHINE_NOT_SHARED
+                : /^(?:e2ee_)?upgrade[-_]required$/.test(requestFailureCode(cause) ?? '')
+                  ? 'e2ee_upgrade-required'
+                  : 'e2ee_rpc_prepare'
             );
           }
         );
