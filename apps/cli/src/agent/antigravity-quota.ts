@@ -1,6 +1,16 @@
-import type { ClientSideConnection, SessionNotification } from '@agentclientprotocol/sdk';
+import type { AcpSessionNotification } from '@lody/shared';
 import type { LodyRateLimitsCapability, RateLimitsSnapshot } from 'acp-extension-core';
 import { z } from 'zod';
+
+export type AntigravityQuotaConnection = {
+  newSession(params: { cwd: string; mcpServers: [] }): Promise<{ sessionId: string }>;
+  prompt(params: {
+    sessionId: string;
+    prompt: Array<{ type: 'text'; text: string }>;
+  }): Promise<{ stopReason?: string }>;
+  deleteSession(params: { sessionId: string }): Promise<unknown>;
+  closed: Promise<void>;
+};
 
 export function isAntigravityRegistryAgent(agent: { cliType: string; agentType: string }): boolean {
   return agent.cliType === 'registry' && agent.agentType === 'antigravity-acp';
@@ -50,7 +60,7 @@ function parseQuota(text: string): RateLimitsSnapshot {
 const QUOTA_SESSION_DELETE_TIMEOUT_MS = 3_000;
 
 /** Best effort: the quota session is scratch, and a failed delete must not discard the reading. */
-async function deleteQuotaSession(connection: ClientSideConnection, sessionId: string) {
+async function deleteQuotaSession(connection: AntigravityQuotaConnection, sessionId: string) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   await Promise.race([
     connection.deleteSession({ sessionId }),
@@ -73,7 +83,7 @@ export function createAntigravityQuotaReader() {
   let text = '';
   let oversized = false;
   return {
-    update: async (params: SessionNotification) => {
+    update: async (params: AcpSessionNotification) => {
       if (sessionId && params.sessionId !== sessionId) return;
       const update = params.update;
       if (update.sessionUpdate === 'available_commands_update') {
@@ -93,7 +103,7 @@ export function createAntigravityQuotaReader() {
       }
     },
     read: async (
-      connection: ClientSideConnection,
+      connection: AntigravityQuotaConnection,
       workdir: string,
       options: { deleteSession: boolean }
     ): Promise<RateLimitsSnapshot> => {

@@ -125,6 +125,7 @@ export const SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION = 3;
 export const SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION = SORBET_PROVIDERS_PROTOCOL_VERSION;
 /** `sorbet/host-settings-get`/`sorbet/host-settings-update` over Local Machine RPC. */
 export const SORBET_HOST_SETTINGS_PROTOCOL_VERSION = 1;
+export const SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION = 2;
 /** The encrypted feature path forwards the same machine-wide host-settings methods. */
 export const SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION = SORBET_HOST_SETTINGS_PROTOCOL_VERSION;
 /** Closed Sorbet management operations over encrypted payloads on ordinary workspace RPC. */

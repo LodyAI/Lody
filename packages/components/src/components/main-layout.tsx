@@ -1,6 +1,5 @@
-import { SETTINGS_DEFAULT_TAB } from './settings/settings-tabs';
-import { loadSettingsModal, preloadSettings } from './settings/settings-code';
-import { scheduleIdleTask } from '@/lib/idle-task';
+import { loadSettingsModal } from './settings/settings-code';
+import { WorkspaceCodeWarmup } from './workspace-code-warmup';
 import { MagpieImportDialogContainer } from './settings/magpie-import-dialog-container';
 import { useWorkspaceBadge } from '@/hooks/use-workspace-badge';
 import { useAgentRoleSchemaReconciliation } from '@/hooks/use-agent-role-schema-reconciliation';
@@ -32,14 +31,6 @@ const DesktopSettingsModal = lazy(loadSettingsModal);
 
 function DeferredDesktopSettingsModal() {
   const open = useAtomValue(settingsDialogOpenAtom);
-  const mobile = useIsMobile();
-  useEffect(
-    () =>
-      scheduleIdleTask(() => {
-        void preloadSettings(SETTINGS_DEFAULT_TAB, mobile).catch(() => {});
-      }),
-    [mobile]
-  );
   const [opened, setOpened] = useState(false);
   useEffect(() => {
     if (open) setOpened(true);
@@ -121,6 +112,7 @@ export function MainLayout({
   return (
     <WorkspaceWindowOwnerContext value={owner}>
       <PromptShortcutProvider enabled={workspaceReady}>
+        {workspaceReady ? <WorkspaceCodeWarmup /> : null}
         <CompactDesktopLayoutSync />
         <WorkspaceRuntimeShell workspaceReady={workspaceReady}>
           {children}

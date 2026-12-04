@@ -395,11 +395,13 @@ export type AcpConfigOptionSummary = {
 };
 
 /**
- * Cached summary of an ACP AvailableCommand returned by Lody's NewSessionResponse extension.
+ * Cached summary of an ACP `AvailableCommand` or ACP v2 `skill` command entry.
  */
 export type AcpCommandSummary = {
   name: string;
   description?: string;
+  kind?: 'command' | 'skill';
+  inputHint?: string;
 };
 
 // Bump when cached ACP probes need to be invalidated across clients.
