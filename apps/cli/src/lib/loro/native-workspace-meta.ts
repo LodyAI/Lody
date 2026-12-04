@@ -159,7 +159,8 @@ const redactUrls = (text: string) => text.replace(/\?[^\s"']*/g, '?…');
 const opaqueRoomId = (id: string) => createHash('sha256').update(id).digest('hex').slice(0, 12);
 
 /**
- * The bug report's native engine section for `workspaceId`: the switch this
+ * The bug report's native engine section for `workspaceId`, only when this
+ * process runs it on the engine (none otherwise): the switch this
  * process runs with, engine and workspace state from the connection it already
  * holds (never a new host), lifecycle counts and the host's hardening records.
  * The same v1 shape encrypted workspaces attach (`@lody/cloud-api`).
@@ -173,6 +174,7 @@ export async function nativeEngineBugReportPart(workspaceId: string) {
     workspaceId,
     ...(connection ? { client: connection.client } : {}),
   });
+  if (!diagnostics.workspace.attached) return undefined;
   return {
     fileName: 'native-engine.json',
     content: JSON.stringify(diagnostics, null, 2),
