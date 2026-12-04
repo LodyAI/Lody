@@ -20,6 +20,11 @@
   writes; list/parent edits invalidate membership. Authoritative reads stay detached.
 - Repeated identity lookups reuse an unchanged pending transaction. Reads must not
   commit writes; uncommitted structural/ID edits and checkout still invalidate lookup.
+- Opening reads the latest directory page; the Loro adapter computes a whole
+  `initial` directory only for a consumer that reads it. It caches directory rows by
+  position and finds turn ids through the shared id index; synchronous document
+  events keep both exact, a stale committed-state stamp or pending transaction
+  bypasses them, and a complete directory read seeds the index.
 - Subscribe and capture the initial directory without a gap. Notifications carry
   structural ranges or changed turn ids. A content batch reports the EXACT
   positions it touched, never the span between the lowest and highest: one batch
@@ -57,12 +62,7 @@
   with a commit-time guard against regressing an advanced execution status.
 - Test the real Loro reader and writer. Delayed reads use small injected Promise
   gates; there is no test-only implementation of the complete command API.
-- Roost content patches require independent capability negotiation and an exact
-  cached base checkpoint bound to every retained body. Unprotected cache writes
-  invalidate patch eligibility; a retained recovery cursor permits only complete
-  change replies. Older cache writers must stay isolated. Prepare detached bodies and commit them with membership
-  and checkpoint atomically; unusable patches require checkpoint-protected body
-  reads. Never reinterpret raw segment edits as logical state/permission projection.
+- Roost projection shares pure `roost-message-state.ts` (v1 state patches and earliest-sealed multi-author `permission_response`) and ID/cursor-addressed pages (protocol v5). Content patches need independent capability negotiation and an exact cached checkpoint bound to retained bodies; unprotected writes invalidate patch eligibility, recovery cursors allow complete replies only, and older cache writers stay isolated. Commit bodies, membership and checkpoint atomically; never reinterpret raw edits as logical state/permission projection.
 - Normalized subagent events persist inside `subagent_task.run`, keyed by root ACP
   session plus run id. Bind the initiating turn once; child output never changes root
   turn identity, plan, tools, or accounting. Ignore unregistered/terminal output,

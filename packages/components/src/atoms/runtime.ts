@@ -5,6 +5,7 @@ import type {
   CodeCollabOpenDiffManifestResponse,
   CodeCollabReadBlobRequest,
   CodeCollabReadBlobResponse,
+  RoostHistorySyncState,
 } from '@lody/shared';
 import type { FileDownloadRequest, FileDownloadResponse } from '@lody/shared';
 import type {
@@ -32,6 +33,7 @@ import type {
   SessionCancelResponse,
   SessionChatResponse,
   SessionDispatchTurnResponse,
+  SessionLiveStatusResponse,
   SessionSteerResponse,
   SessionGoalAction,
   SessionGoalResponse,
@@ -125,6 +127,8 @@ export type SessionDocStore = {
   acquireSync: () => () => void;
   getSyncState: () => RoomSyncState;
   subscribeSyncState: (listener: (state: RoomSyncState) => void) => () => void;
+  getHistorySync?: () => RoostHistorySyncState | undefined;
+  subscribeHistorySync?: (listener: () => void) => () => void;
   getState: () => SessionDocState;
   setState: (updater: SessionDocUpdater) => void;
   subscribe: (listener: (state: SessionDocState) => void) => () => void;
@@ -244,8 +248,12 @@ export type WorkspaceRuntime = {
   readonly shortcutRole?: { get(): 'read' | 'write'; subscribe(listener: () => void): () => void };
   readonly cloudStreamsEnabled?: boolean;
   readonly streamsWebSocketEnabled?: boolean;
+  readonly streamsWebSocketAuth?: NonNullable<
+    import('@lody/shared').LoroStreamsWebSocketOptions['auth']
+  >;
   readonly getWorkspaceStreamsGrant?: (options?: {
     forceRefresh?: boolean;
+    previousToken?: string;
     signal?: AbortSignal;
     write?: boolean;
   }) => Promise<{
@@ -423,6 +431,11 @@ export type WorkspaceRuntime = {
       pauseInbox?: boolean;
     }
   ) => Promise<SessionCancelResponse | null>;
+  requestSessionLiveStatus?: (
+    machineId: MachineId,
+    sessionId: SessionId,
+    options?: { timeoutMs?: number }
+  ) => Promise<SessionLiveStatusResponse | null>;
   requestSessionSteer: (
     machineId: MachineId,
     args: {
@@ -455,6 +468,11 @@ export type WorkspaceRuntime = {
     args: import('@lody/shared').SessionForkSpec,
     options?: { timeoutMs?: number }
   ) => Promise<import('@lody/shared').SessionForkResponse | null>;
+  requestSessionGenerateTitle: (
+    machineId: MachineId,
+    args: import('@lody/shared').SessionGenerateTitleSpec,
+    options?: { timeoutMs?: number }
+  ) => Promise<import('@lody/shared').SessionGenerateTitleResponse | null>;
   requestSessionEditAndResend: (
     machineId: MachineId,
     args: import('@lody/shared').SessionEditAndResendSpec,

@@ -39,15 +39,14 @@ import { mainPageAtWindowEdgeAtom, showNavigationSidebarAtom } from '@/atoms/lay
 import { useIsMobile } from '@/hooks/use-mobile';
 import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
 import { isNativeAppShell } from '@/lib/native-platform';
-import { withClassName } from '@/lib/stylex';
 import { cn } from '@/lib/utils';
 import { SidebarHistoryControls } from '../sidebar-history-controls';
 import {
   WINDOW_DRAG_EXEMPT_CLASS,
-  useMacTrafficLightRowPadClass,
-  useWindowDragRegionClass,
-  useWindowsCaptionPadClass,
-  useWindowsCaptionRowPadClass,
+  useMacTrafficLightRowPadStyle,
+  useWindowDragRegionStyle,
+  useWindowsCaptionPadStyle,
+  useWindowsCaptionRowPadStyle,
 } from '@/ui/window-drag-region';
 import {
   describeScheduleState,
@@ -949,25 +948,17 @@ export function ScheduleListView({
   const isLeftSidebarHidden = useAtomValue(mainPageAtWindowEdgeAtom);
   const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
   const isElectronFullscreen = useElectronFullscreen();
-  const windowDrag = useWindowDragRegionClass();
-  const windowsCaptionPadClass = useWindowsCaptionPadClass();
-  const macTrafficLightRowPadClass = useMacTrafficLightRowPadClass({
+  const windowDragStyle = useWindowDragRegionStyle();
+  const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
+  const macTrafficLightRowPadStyle = useMacTrafficLightRowPadStyle({
     insideWorkspaceFrame: true,
     includeDesktopWeb: !isMobile,
   });
-  const windowsCaptionRowPadClass = useWindowsCaptionRowPadClass();
+  const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
   const hasMacOSTitlebarInset =
     !isNativeAppShell() && isMacOSElectronRenderer() && !isElectronFullscreen;
   const showSidebarToggle = !isMobile && isLeftSidebarHidden;
   const besideTrafficLights = showSidebarToggle && hasMacOSTitlebarInset;
-  const headerChromeClassName = [
-    windowDrag,
-    windowsCaptionPadClass,
-    windowsCaptionRowPadClass,
-    macTrafficLightRowPadClass,
-  ]
-    .filter(Boolean)
-    .join(' ');
   const [localQuery, setLocalQuery] = useState('');
   const query = (controlledQuery ?? localQuery).trim().toLowerCase();
   const [project, setProject] = useState<ScheduleListProjectFilter>(
@@ -1125,13 +1116,14 @@ export function ScheduleListView({
           // Joins the Electron window's drag strip, which would otherwise
           // swallow clicks on the search and New button under it.
           <header
-            {...withClassName(
-              stylex.props(
-                styles.header,
-                insetSafeArea && styles.headerSafeArea,
-                besideTrafficLights && styles.headerBesideTrafficLights
-              ),
-              headerChromeClassName
+            {...stylex.props(
+              styles.header,
+              insetSafeArea && styles.headerSafeArea,
+              besideTrafficLights && styles.headerBesideTrafficLights,
+              windowDragStyle,
+              windowsCaptionPadStyle,
+              windowsCaptionRowPadStyle,
+              macTrafficLightRowPadStyle
             )}
             data-safe-area-inset={insetSafeArea ? '' : undefined}
             data-beside-traffic-lights={besideTrafficLights ? '' : undefined}

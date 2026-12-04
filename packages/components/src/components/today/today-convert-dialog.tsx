@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useAtomValue, useStore } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import type { SessionId } from '@lody/shared';
@@ -9,6 +9,7 @@ import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { ChatLanding, type ChatLandingEmbedding } from '@/components/chat/chat-landing';
 import { isImeComposingNativeKeyboardEvent } from '@/lib/ime';
 import { Dialog } from '@/ui/dialog';
+import { Drawer, DrawerContent, DrawerDescription, DrawerTitle } from '@/ui/drawer';
 import * as stylex from '@stylexjs/stylex';
 import { Checkbox } from '@lody/ui/checkbox';
 import { colors } from '@lody/ui/tokens/colors.stylex';
@@ -17,6 +18,7 @@ import {
   TODAY_CONVERT_DIALOG_WIDTH,
   TodayConvertDialogHeader,
 } from './today-convert-dialog-header';
+import { TodayMobileContext } from './outline.stylex';
 
 export type TodayConvertDialogProps = {
   open: boolean;
@@ -31,6 +33,7 @@ export type TodayConvertDialogProps = {
   /** Called once `startSession` has accepted the first turn, before the dialog closes. */
   onAccepted: (sessionId: SessionId) => void;
   onOpenChange: (open: boolean) => void;
+  onPresented?: () => void;
 };
 
 const SURFACE = 'today-convert' as const;
@@ -47,6 +50,13 @@ const styles = stylex.create({
     userSelect: 'none',
   },
   hint: { color: colors.tertiaryLabel },
+  mobileSheet: {
+    display: 'flex',
+    flexDirection: 'column',
+    height: 'calc(100dvh - var(--safe-area-top, 0px) - 12px)',
+    maxHeight: 'none',
+    overflow: 'hidden',
+  },
 });
 
 /**
@@ -63,6 +73,7 @@ export function TodayConvertDialog({
   promptWithAncestors = null,
   onAccepted,
   onOpenChange,
+  onPresented,
 }: TodayConvertDialogProps) {
   const { t } = useTranslation();
   const store = useStore();
@@ -112,6 +123,8 @@ export function TodayConvertDialog({
   onAcceptedRef.current = onAccepted;
   const onOpenChangeRef = useRef(onOpenChange);
   onOpenChangeRef.current = onOpenChange;
+  const onPresentedRef = useRef(onPresented);
+  onPresentedRef.current = onPresented;
   const submitLabel = t('today.convertSubmit', 'Start task');
   const embedding = useMemo<ChatLandingEmbedding>(
     () => ({
@@ -129,6 +142,7 @@ export function TodayConvertDialog({
       onCancel: () => {
         if (!pendingRef.current) onOpenChangeRef.current(false);
       },
+      onPresented: () => onPresentedRef.current?.(),
     }),
     [submitLabel]
   );
@@ -144,7 +158,8 @@ export function TodayConvertDialog({
       // An Esc that ends an IME composition belongs to the input method.
       const event = details?.event;
       if (
-        event && 'key' in event &&
+        event &&
+        'key' in event &&
         isImeComposingNativeKeyboardEvent({
           key: (event as KeyboardEvent).key,
           isComposing: (event as KeyboardEvent).isComposing,
@@ -158,6 +173,62 @@ export function TodayConvertDialog({
     },
     [onOpenChange]
   );
+
+  const mobile = useContext(TodayMobileContext);
+
+  const ancestorsControl =
+    promptWithAncestors !== null ? (
+      <label {...stylex.props(styles.ancestors)} data-testid="today-convert-ancestors">
+        <Checkbox
+          checked={ancestorsIncluded}
+          disabled={!ancestorsSwitchable || pending}
+          onCheckedChange={(checked) =>
+            store.set(draftAtom, (previous) => ({
+              ...previous,
+              prompt: checked ? promptWithAncestors : prompt,
+              mentionRanges: [],
+            }))
+          }
+        />
+        <span>{t('today.convertIncludeAncestors', 'Include parent nodes')}</span>
+        {ancestorsSwitchable ? null : (
+          <span {...stylex.props(styles.hint)}>
+            {t('today.convertAncestorsEdited', 'Prompt edited')}
+          </span>
+        )}
+      </label>
+    ) : null;
+
+  if (mobile) {
+    return (
+      <Drawer
+        open={open}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen && pendingRef.current) return;
+          if (!nextOpen) setLandingMounted(false);
+          onOpenChange(nextOpen);
+        }}
+        repositionInputs={false}
+      >
+        <DrawerContent xstyle={styles.mobileSheet} data-testid="today-convert-dialog">
+          <DrawerTitle visuallyHidden>{t('today.convertTitle', 'Convert to task')}</DrawerTitle>
+          <DrawerDescription visuallyHidden>
+            {t('today.convertTitle', 'Convert to task')}
+          </DrawerDescription>
+          {landingMounted && workspaceSlug ? (
+            <ChatLanding
+              workspaceSlug={workspaceSlug}
+              embedding={{
+                ...embedding,
+                title: t('today.convertTitle', 'Convert to task'),
+                accessory: ancestorsControl,
+              }}
+            />
+          ) : null}
+        </DrawerContent>
+      </Drawer>
+    );
+  }
 
   return (
     <Dialog.Root
@@ -177,27 +248,7 @@ export function TodayConvertDialog({
           parent={t('today.nav', 'Today')}
           title={t('today.convertTitle', 'Convert to task')}
         />
-        {promptWithAncestors !== null ? (
-          <label {...stylex.props(styles.ancestors)} data-testid="today-convert-ancestors">
-            <Checkbox
-              checked={ancestorsIncluded}
-              disabled={!ancestorsSwitchable || pending}
-              onCheckedChange={(checked) =>
-                store.set(draftAtom, (previous) => ({
-                  ...previous,
-                  prompt: checked ? promptWithAncestors : prompt,
-                  mentionRanges: [],
-                }))
-              }
-            />
-            <span>{t('today.convertIncludeAncestors', 'Include parent nodes')}</span>
-            {ancestorsSwitchable ? null : (
-              <span {...stylex.props(styles.hint)}>
-                {t('today.convertAncestorsEdited', 'Prompt edited')}
-              </span>
-            )}
-          </label>
-        ) : null}
+        {ancestorsControl}
         {landingMounted && workspaceSlug ? (
           <ChatLanding workspaceSlug={workspaceSlug} embedding={embedding} />
         ) : null}

@@ -16,6 +16,13 @@ Parent `AGENTS.md` files and the [Settings rules](../settings/AGENTS.md) also ap
 - The device switcher in the pane header is the surface's only machine selection
   (`harness.select`, keyed by `MachineId`). The Sorbet bridge, the Providers rows and
   the scoped pages all read that selection; never add a second machine picker.
+- Sorbet access follows advertised versions: local capabilities serve the local
+  daemon; remote access uses the encrypted `Remote` capabilities or
+  `sorbetRemoteRpc` with the operation's ordinary capability. Unsupported access
+  stays explicit through `sorbetStoreAccess`.
+- Without a supported RPC path, machine Flock `sorbetStore` rows are read-only
+  mirrors. Only the daemon publishes them; never merge them with an RPC answer
+  or treat an unpublished family as empty.
 - Providers, custom endpoints and the model catalog are Sorbet's on the selected
   machine, read and written over Machine RPC. Model, effort and autonomy are the Sorbet
   Provider's `sessionDefaults`; the local harness store (`lody-harness-v1`) keeps only

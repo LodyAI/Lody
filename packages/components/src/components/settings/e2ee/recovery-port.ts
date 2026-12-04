@@ -125,6 +125,14 @@ export type RecoveryPort = {
   readonly replacement: RecoveryReplacementPort | null;
 };
 
+export type RecoveryReplacementStep = 'setup' | 'revoke';
+export type RecoveryReplacementResult = {
+  readonly outcome: RecoveryCommitOutcome;
+  /** Workspace that stopped the replacement when `outcome === 'Pending'`. */
+  readonly workspace?: string;
+  readonly step?: RecoveryReplacementStep;
+};
+
 export type RecoveryReplacementPort = {
   /** Save a new file and reserve its vault; the current one keeps working. */
   readonly begin: () => Promise<RecoveryCancelled | { readonly outcome: 'begun' }>;
@@ -132,9 +140,22 @@ export type RecoveryReplacementPort = {
    * leak (`compromised`) revokes the old file first. */
   readonly finish: (input: {
     readonly compromised: boolean;
-  }) => Promise<RecoveryCancelled | { readonly outcome: RecoveryCommitOutcome }>;
+  }) => Promise<RecoveryCancelled | RecoveryReplacementResult>;
+  /** One-step whole-vault replacement with a new file, passkey, or password. */
+  readonly replace: (input: {
+    readonly method: RecoveryUnlockMethod;
+    readonly compromised: boolean;
+    readonly password?: string;
+    readonly label?: string;
+  }) => Promise<RecoveryCancelled | RecoveryReplacementResult>;
+  /** Continue an unfinished replacement by unlocking the replacing vault. */
+  readonly continue: (input: {
+    readonly method?: RecoveryUnlockMethod;
+    readonly compromised: boolean;
+    readonly options?: RecoveryUnlockOptions;
+  }) => Promise<RecoveryCancelled | RecoveryReplacementResult>;
   /** Give up an unfinished replacement. */
-  readonly abandon: () => Promise<{ readonly outcome: RecoveryCommitOutcome }>;
+  readonly abandon: () => Promise<RecoveryReplacementResult>;
 };
 
 export type RecoveryUnlockMethod = 'file' | 'passkey' | 'password';
@@ -196,6 +217,8 @@ export type RecoveryPlan = {
   readonly replacing: boolean;
   /** Known active unlock methods on the current account vault, when available. */
   readonly methods?: RecoveryMethodsSummary;
+  /** Known unlock methods on the in-progress replacement vault, when replacing. */
+  readonly replacingMethods?: RecoveryMethodsSummary;
   /** Workspaces this host can set up or holds recovery for, with their status. */
   readonly covered: readonly {
     readonly id: string;

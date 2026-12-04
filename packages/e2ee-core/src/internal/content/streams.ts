@@ -21,11 +21,16 @@ import {
   inspectContentFrame,
   parseContentFrame,
   contentSigningBytes,
+  type ContentPurpose,
   type ContentScope,
 } from '../foundation/content-format';
-import { documentKeyForScope, scopedDocumentKey } from './document-key';
-import { openContentAead } from '../crypto/content';
-import { admitDocument, authenticateDocument, openDocument, sealDocument } from './index';
+import { scopedDocumentKey } from './document-key';
+import {
+  admitDocument,
+  authenticateDocument,
+  openAuthenticatedDocument,
+  sealDocument,
+} from './index';
 import { verifySignatureEffect, NativeSignatureError } from '../foundation/signature';
 import { bytesEqual } from '../foundation/cbor';
 
@@ -35,12 +40,12 @@ const error = (code: string) => new ContentError({ code });
 const STREAMS_MAX_SEAL_OVERHEAD_BYTES = 4096;
 const STREAMS_MAX_SNAPSHOT_OFFSET_BYTES =
   STREAMS_MAX_SEAL_OVERHEAD_BYTES - CONTENT_OVERHEAD_BYTES - 2 - 1;
-/** Header3 marks updates; header4 marks snapshots. The authoritative snapshot
- * position lives in the signed content header, never the provider marker. */
+/** Header3 marks updates; header4 marks Loro/Flock snapshots (Roost rejects snapshots).
+ * The authoritative snapshot position lives in the signed content header, never the provider marker. */
 export function makeStreamsUpdateBinding(input: {
   readonly genesis: Bytes.GenesisHash;
   readonly resource: string;
-  readonly model: 'loro' | 'flock';
+  readonly model: 'loro' | 'flock' | 'roost';
   /** A number pins writes to that epoch; current prefers each genuine ledger’s current key.
    * Only genuinely missing keys may use the optional VerifiedLedger retained-key grace. */
   readonly writeEpoch: number | 'current';
@@ -57,7 +62,8 @@ export function makeStreamsUpdateBinding(input: {
         : yield* Effect.fromResult(Bytes.epochNumber(input.writeEpoch));
     const resource = input.resource;
     const model = input.model;
-    if (model !== 'loro' && model !== 'flock') return yield* error('invalid-streams-model');
+    if (model !== 'loro' && model !== 'flock' && model !== 'roost')
+      return yield* error('invalid-streams-model');
     const signer: DeviceSigner = Object.freeze({
       publicKey: yield* Effect.fromResult(Bytes.signingPublicKey(input.signer.publicKey.toBytes())),
       sign: input.signer.sign.bind(input.signer),
@@ -125,6 +131,7 @@ export function makeStreamsUpdateBinding(input: {
         return Result.fail(error('unsupported-streams-context'));
       if (value.kind === 'update_batch' && value.continuationOffset === undefined)
         return Result.succeed({ kind: value.kind, header: new Uint8Array([3]) });
+      if (model === 'roost') return Result.fail(error('unsupported-streams-context'));
       if (
         value.kind === 'snapshot' &&
         typeof value.continuationOffset === 'string' &&
@@ -145,13 +152,15 @@ export function makeStreamsUpdateBinding(input: {
       epoch: number,
       docEpoch: 0,
       purpose:
-        model === 'loro'
-          ? kind === 'snapshot'
-            ? 'doc-snapshot'
-            : 'doc-update'
-          : kind === 'snapshot'
-            ? 'flock-snapshot'
-            : 'flock-update',
+        model === 'roost'
+          ? 'roost-update'
+          : model === 'loro'
+            ? kind === 'snapshot'
+              ? 'doc-snapshot'
+              : 'doc-update'
+            : kind === 'snapshot'
+              ? 'flock-snapshot'
+              : 'flock-update',
     });
     const useKey = <A, E, R>(
       view: LedgerView,
@@ -253,34 +262,15 @@ export function makeStreamsUpdateBinding(input: {
             copyContentAdditionalData(request.additionalData)
           );
           const view = yield* ledger();
+          const frameScope = scope(metadata.epoch, selected.kind);
           // Untrusted epoch metadata cannot trigger key lookup until fixed historical authentication succeeds.
           const authenticated = yield* Effect.fromResult(
-            authenticateDocument(view, scope(metadata.epoch, selected.kind), frame, binding)
+            authenticateDocument(view, frameScope, frame, binding)
           );
           return yield* withKey(view, metadata.epoch, selected.kind, (key) =>
             Effect.gen(function* () {
               const opened = yield* Effect.fromResult(
-                selected.kind === 'snapshot'
-                  ? Result.gen(function* () {
-                      // frame and binding are owned copies already authenticated above.
-                      const parsed = yield* parseContentFrame(
-                        frame,
-                        scope(metadata.epoch, selected.kind).purpose
-                      );
-                      const leaf = yield* documentKeyForScope(
-                        key,
-                        scope(metadata.epoch, selected.kind)
-                      );
-                      const plaintext = yield* openContentAead(
-                        leaf,
-                        authenticated.header,
-                        parsed.nonce,
-                        parsed.ciphertext,
-                        binding
-                      );
-                      return { header: authenticated.header, plaintext };
-                    })
-                  : openDocument(view, scope(metadata.epoch, selected.kind), key, frame, binding)
+                openAuthenticatedDocument(authenticated, key)
               );
               return yield* Effect.acquireUseRelease(
                 Effect.succeed(opened.plaintext),
@@ -292,17 +282,13 @@ export function makeStreamsUpdateBinding(input: {
                     )
                       return yield* error('invalid-snapshot-offset');
                     const latest = yield* ledger();
-                    // The owned snapshot frame was authenticated before key lookup.
-                    // Genuine ledger continuation preserves its historical author.
-                    if (selected.kind !== 'snapshot')
-                      yield* Effect.fromResult(
-                        authenticateDocument(
-                          latest,
-                          scope(metadata.epoch, selected.kind),
-                          frame,
-                          binding
-                        )
-                      );
+                    // The owned frame was authenticated before key lookup; genuine ledger
+                    // continuation preserves its historical author and epoch history.
+                    yield* Effect.fromResult(
+                      Result.mapError(requireLedgerContinuation(view, latest), () =>
+                        error('unauthorized')
+                      )
+                    );
                     return { plaintext: new Uint8Array(plaintext), author: authenticated.author };
                   }),
                 (plaintext) => Effect.sync(() => plaintext.fill(0))
@@ -369,7 +355,7 @@ export function makeStreamsUpdateBinding(input: {
 function captureStreamsUpdateBatch(input: {
   readonly genesis: Bytes.GenesisHash;
   readonly resource: string;
-  readonly model: 'loro' | 'flock';
+  readonly model: 'loro' | 'flock' | 'roost';
   readonly view: LedgerView;
   readonly device: Bytes.SigningPublicKey;
   readonly body: Uint8Array;
@@ -385,9 +371,11 @@ function captureStreamsUpdateBatch(input: {
       !(candidate instanceof Uint8Array) ||
       candidate.length > MAX_CONTENT_BYTES ||
       !candidate.length ||
-      !['loro', 'flock'].includes(model)
+      !['loro', 'flock', 'roost'].includes(model)
     )
       return yield* Result.fail(error('invalid-streams-batch'));
+    const purpose: ContentPurpose =
+      model === 'loro' ? 'doc-update' : model === 'flock' ? 'flock-update' : 'roost-update';
     // Own before inspecting; one capture cannot be substituted during processing.
     const body = new Uint8Array(candidate);
     const admissions: { scope: ContentScope; frame: Uint8Array; aad: Uint8Array }[] = [];
@@ -418,7 +406,7 @@ function captureStreamsUpdateBatch(input: {
       )
         return yield* Result.fail(error('unsupported-streams-header'));
       const frame = item.subarray(11);
-      const metadata = yield* inspectContentFrame(frame);
+      const metadata = yield* inspectContentFrame(frame, purpose);
       const aad = new Uint8Array(aadDomain.length + 11);
       aad.set(aadDomain);
       aad.set(item.subarray(0, 11), aadDomain.length);
@@ -428,7 +416,7 @@ function captureStreamsUpdateBatch(input: {
           resource,
           epoch: metadata.epoch,
           docEpoch: 0,
-          purpose: model === 'loro' ? 'doc-update' : 'flock-update',
+          purpose,
         },
         frame,
         aad,
@@ -447,7 +435,8 @@ export function admitStreamsUpdateBatch(input: StreamsAdmission) {
     return captured.body;
   });
 }
-type SnapshotAdmission = Omit<StreamsAdmission, 'body'> & {
+type SnapshotAdmission = Omit<StreamsAdmission, 'body' | 'model'> & {
+  readonly model: 'loro' | 'flock';
   readonly body: Uint8Array;
   /** Actual host-selected snapshot path position, never inferred from the frame. */
   readonly continuationOffset: string;

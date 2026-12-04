@@ -11,6 +11,7 @@ import {
   getServerNow,
   getSessionRoomId,
   isLoroRepoDocDeleted,
+  machineSupportsScheduleMcpProtocol,
   machineSupportsSchedulesProtocol,
   ScheduleRuntimeRowSchema,
   previewSchedule,
@@ -233,10 +234,14 @@ export async function executeScheduleCommand(
     await channel.confirm();
     return { ok: true, requestId: command.requestId, scheduleId: id, ...outcome };
   }
+  const existingDocument =
+    command.action === 'create' || command.action === 'edit'
+      ? undefined
+      : await repository.read(id);
   const machineId =
     command.action === 'create' || command.action === 'edit'
       ? command.draft.machineId
-      : (await repository.read(id))?.definition.machineId;
+      : existingDocument?.definition.machineId;
   if (!machineId) throw new Error('Schedule not found');
   const machineRecord = await manager.repo.getDocMeta(getMachineRoomId(machineId as MachineId));
   const machine = machineRecord?.meta as MachineMeta | undefined;
@@ -248,6 +253,12 @@ export async function executeScheduleCommand(
     throw new Error('Schedules can run only on a machine owned by the creator');
   if (needsTarget && !machineSupportsSchedulesProtocol(machine))
     throw new Error('Update the target machine CLI to manage schedules');
+  const needsScheduleMcp =
+    command.action === 'create' || command.action === 'edit'
+      ? command.draft.mcpServerIds !== undefined
+      : existingDocument?.definition.mcpServerIds !== undefined;
+  if (needsTarget && needsScheduleMcp && !machineSupportsScheduleMcpProtocol(machine))
+    throw new Error('Update the target machine CLI to configure MCP servers for schedules');
   const now = getServerNow();
   if (command.action === 'create' || command.action === 'edit') {
     if (!machine) throw new Error('Target machine is unavailable');
@@ -303,7 +314,11 @@ export async function executeScheduleCommand(
           agentConfig: configId,
           ...buildProjectOptions(draft.project),
         },
-        dispatchConfig: { ...resolveTurnDispatchConfig({}), ...draft.agent },
+        dispatchConfig: {
+          ...resolveTurnDispatchConfig({}),
+          ...draft.agent,
+          ...(draft.mcpServerIds !== undefined ? { mcpServerIds: draft.mcpServerIds } : {}),
+        },
         skipMachineAvailabilityCheck: true,
       });
     }

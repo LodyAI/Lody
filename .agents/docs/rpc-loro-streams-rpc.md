@@ -9,6 +9,12 @@ Workspace/machine-level JSON RPC over Loro Streams. Code Collab v2 uses it as
 ordinary Machine RPC; the old session-scoped Code Collab Host RPC ingress has
 been removed.
 
+`machine/sorbet-control` is available to shared members only in ordinary
+workspaces whose target advertises `sorbetRemoteRpc`. It accepts the closed
+Sorbet management DTO set, not arbitrary method names. A prepare/execute
+handshake seals both DTO and result to one-time ECDH keys before they enter the
+shared streams. Encrypted workspaces continue using the owner-verified E2EE path.
+
 ## File responsibilities
 
 - `src/rpc.ts` — method schemas, request/response stream helpers, client transport,
@@ -31,6 +37,14 @@ A full ordinary pool never waits at intake: excess requests get a protocol busy
 response through another bounded four-slot pool. At most 128 busy responses are
 retained; further overload is logged and left to the caller's timeout/recovery.
 No overload result proves the outcome of an earlier duplicate dispatched write.
+
+The plaintext client repeats a request append after a gateway 502/503/504 only
+for the pure reads `machine/status` and `machine/ping`, using the shared short
+backoff in `@lody/shared/transient-gateway` while the request deadline allows.
+Every other method fails at once: a 502/504 can follow an append that was
+delivered, and the plaintext server does not deduplicate requests. The backoff
+covers a brief gateway fault; a longer outage is left to the caller, as in the
+batch update dialog, which retries its status reads for about a minute.
 
 Local Electron history reads instead use their own pool (at most eight active
 sessions) in `MessageProcessor`. Writes remain ordered on the session writer lane.

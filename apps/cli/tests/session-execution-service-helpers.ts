@@ -1,4 +1,9 @@
 import { nativeSessionCredentials } from '@/session/session-credentials';
+import type {
+  PendingInputCancellationPolicy,
+  TurnHandle,
+  TurnRegistry,
+} from '../src/session/turn-control';
 import { EventEmitter } from 'node:events';
 import { encodeStreamsRoomAdditionalData } from 'loro-repo/transport/streams';
 import { bindTestPresenceApplication } from './presence-application-fixture';
@@ -279,7 +284,6 @@ const createBaseDeps = (
     beginConversationTurn: vi.fn(() => 'turn-1'),
     activateConversationTurnForACPUpdates: vi.fn(),
     clearConversationTurn: vi.fn(),
-    getActiveTurnId: vi.fn(() => undefined),
     clearActiveTurnId: vi.fn(() => {}),
     buildAcpPromptBlocks: vi.fn(async () => [{ type: 'text', text: 'hello' }] as any),
     applyAcpModeAndModel: vi.fn(async () => {}),
@@ -1541,7 +1545,8 @@ function inboxExecutionFixture(
   prompt: (blocks: ContentBlock[]) => Promise<unknown>,
   build?: (blocks: SessionInputBlock[]) => Promise<ContentBlock[]>,
   automaticFinished?: () => void,
-  sessionId = 'inbox-session' as SessionId
+  sessionId = 'inbox-session' as SessionId,
+  encryptedExecution?: ReturnType<typeof makeEncryptedAgentExecution>
 ) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-inbox-execution-'));
   const now = () => Date.parse('2026-10-12T00:00:00Z');
@@ -1615,6 +1620,7 @@ function inboxExecutionFixture(
   };
   let liveSession: typeof session | undefined = session;
   const deps = createBaseDeps({
+    ...(encryptedExecution ? { encryptedExecution } : {}),
     sessionManager: {
       getSession: () => liveSession,
       detachSession: (old: typeof session) => {
@@ -1709,7 +1715,14 @@ function inboxExecutionFixture(
     userName: 'User',
     userEmail: 'user@example.com',
   };
-  const add = (id: string, depth = 0, origins: string[] = [], finish = true, userId = 'user-1') => {
+  const add = (
+    id: string,
+    depth = 0,
+    origins: string[] = [],
+    finish = true,
+    userId = 'user-1',
+    sourceTurnId = 'older-source'
+  ) => {
     store.accept({
       workspaceId: 'workspace-1' as WorkspaceId,
       ownerMachineId: 'machine-1' as MachineId,
@@ -1720,7 +1733,7 @@ function inboxExecutionFixture(
       canonicalCommand: { id },
       frozenContinuationConfig: {
         inputConfig: { prompt: 'OBSOLETE_REQUEST' },
-        sourceTurnId: 'older-source',
+        sourceTurnId,
         notificationOriginTurnIds: origins,
       },
       initiatorChainDepth: depth,
@@ -1830,6 +1843,83 @@ function quotaHarness(query = true, overrides: Partial<AgentConfigMeta> = {}) {
     },
   };
 }
+
+function registerTestTurnRuntime(
+  service: SessionExecutionService,
+  sessionId: SessionId,
+  fields: {
+    turnId: string;
+    userTurnId?: string;
+    session?: unknown;
+    invocation?: unknown;
+    promptStarted?: boolean;
+    promptInFlight?: boolean;
+    activePromptRun?: unknown;
+    cancelRequested?: boolean;
+    pendingInputOnCancel?: PendingInputCancellationPolicy;
+    yieldedFinalization?: Promise<void>;
+    [key: string]: unknown;
+  }
+): TurnHandle<Record<string, unknown>> {
+  const control = (service as unknown as { turnControl: TurnRegistry<Record<string, unknown>> })
+    .turnControl;
+  const handle = Effect.runSync(
+    control.tryRegister(sessionId, fields.turnId, (createdHandle) => {
+      if (fields.promptInFlight) {
+        Effect.runSync(createdHandle.setPhase('prompting'));
+      }
+      if (fields.cancelRequested) {
+        Effect.runSync(
+          createdHandle.stopAnyTurn({
+            _tag: 'UserStop',
+            pendingInput: fields.pendingInputOnCancel ?? 'preserve',
+            prePromptSession: 'discard',
+          })
+        );
+      }
+      const {
+        turnId: _turnId,
+        promptInFlight: _promptInFlight,
+        cancelRequested: _cancelRequested,
+        pendingInputOnCancel: _pendingInputOnCancel,
+        ...rest
+      } = fields;
+      return {
+        handle: createdHandle,
+        sessionId,
+        get turnId() {
+          return createdHandle.turnId;
+        },
+        get promptInFlight() {
+          return createdHandle.phase === 'prompting';
+        },
+        get finalizeStarted() {
+          return createdHandle.phase === 'finalizing';
+        },
+        get cancelRequested() {
+          return createdHandle.isCancelled;
+        },
+        get pendingInputOnCancel() {
+          return createdHandle.pendingInputOnCancel;
+        },
+        get interruptedByProcessEnd() {
+          return createdHandle.interruptedByProcessEnd;
+        },
+        get initializationStalled() {
+          return createdHandle.isInitStalled;
+        },
+        yieldedFinalization: Promise.resolve(),
+        afterRelease: [],
+        ...rest,
+      };
+    })
+  );
+  if (!handle) {
+    throw new Error(`Session ${sessionId} already has a registered test turn`);
+  }
+  return handle;
+}
+
 export {
   cancelCompletions,
   capabilityConfigId,
@@ -1852,6 +1942,7 @@ export {
   PresenceEvent,
   PRIOR_CONVERSATION_HISTORY,
   quotaHarness,
+  registerTestTurnRuntime,
   runGit,
   runProductionSignedTurn,
   runSilentPromptTurn,

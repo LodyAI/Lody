@@ -23,10 +23,12 @@ and the isolation of Roost reads alongside authorization and execution boundarie
   `CloudPort` profiles: 60s deadline, retry failures, reject placeholders.
   Attribution preserves ACP. Owner changes replace ACP before prompt submission.
 
+- Non-owner sessions skip `RYUGI_HOSTS_CONFIG` injection ([spec](../../../../specs/ryugi-feedback-delivery.md)).
+
 ## Dispatch
 
 - Metadata reconciliation keeps four global slots and fills each free slot without waiting for siblings.
-- [Queue promotion](README.md#queue-promotion) preserves frozen fields; remove only after history+activation succeed.
+- [Queue promotion](README.md#queue-promotion) preserves frozen fields and author; remove only after history+activation succeed.
 - Queue dispatch uses the same normalized input config as history dispatch. JavaScript-only
   undefined fields must not make an unchanged encrypted original fail equality.
 - Encrypted promotion marks the row `queuedInput` and copies the queue item's signed
@@ -77,7 +79,7 @@ and the isolation of Roost reads alongside authorization and execution boundarie
 - Promote only proven non-delivery via `steerTurnStatuses`, never producer pointers.
   Unknown never replays; RPC ACKs never revive history. Encrypted recovery preserves terminal
   decisions and newer pointers, closes partial replies with one notice, and isolates unrelated failures.
-- MCP selection changes retire ACP between prompts; changed-selection steer returns to dispatch for a new turn.
+- MCP selection or mounted-configuration changes retire ACP between prompts; such steers become new turns.
 - Config uses its owner signal; fence mutations after interrupt.
 - Resume must REOPEN the in-progress assistant entry, clearing
   `finished`/`endedAt`/`permissionWaitMs` there only; never write `finished=false` from teardown.
@@ -98,14 +100,16 @@ and the isolation of Roost reads alongside authorization and execution boundarie
 - Workspace-reading turn results finish before release within one bounded budget; timeout or shutdown cancels remaining statistics and prevents late result writes. Presentation and turn-bound image uploads may follow release with bounded owned waits. Shutdown prioritizes active release receipts; its final second bypasses stuck finalizers with failed Inbox releases and clears live execution IDs. Never force this release during normal operation.
   Every release/shutdown wait comes from `turn-budgets.ts`; keep its tested ordering and Desktop's larger quit grace. A turn frees its slot only through `freeTurnSlot`.
 
-- [Roost](README.md#roost-history-paging): gate owner/backend. No keyring/rotation/fallback,
-  removed-history revival, uncertain steer replay/retry or log/receipt pruning. Atomic edits/digests/metadata;
-  agent v2/renderer v3. SDK owns input/permission/branch; local causes+RPC stage/code/ID.
+- [Roost](README.md#roost-history-paging): gate owner/backend. Writers forbid keyring/rotation/fallback,
+  removed-history revival, uncertain steer replay/retry and log/receipt pruning. Atomic edits/digests/metadata;
+  agent v2/renderer v3. Roost 0.4.0 `NodeLodyHistory` owns multi-writer input, `adoptPermissionOutcome` and
+  `supersede`/`supersedeAndAppend` (rollback unsupported); local causes+RPC stage/code/ID.
   Native proofs gate path reuse/goal read elision; head/watch replaces Loro cursor.
   Scan catch-up receipts outside the writer queue and yield between body pages.
-  Verify retained bodies against one checkpoint. Capture limits preserve verified coverage.
-  Repairs from the same applied checkpoint and retained window share bounded preparation through
-  caller timeouts. Generation retirement and owner shutdown cancel pending preparation.
+  Verify retained bodies against one checkpoint; shared bounded repair cancels on retirement/shutdown.
+  Sync plaintext Roost streams via Effect `makeDurableStream` on `{workspaceId}:sh:{sessionId}`;
+  remote-owned daemon reads use isolated read-only partial replicas (`roost-remote-cache.sqlite3`)
+  while Stage 1 writes stay on owner RPC.
 - `Session.createAgent` gates ACP spawn; failures reject JSON-RPC. Terminals: argv (shell for
   unsplit lines only), direct exit and bounded drain. Managed Codex reused-refresh retries once after process cleanup, delay and live Provider recheck; other auth errors do not.
 - Child tabs reuse parent workspace. No per-session paths in `MachineMeta`:
@@ -122,7 +126,7 @@ and the isolation of Roost reads alongside authorization and execution boundarie
   ([decision](../../../../.agents/notes/implemented/simplification/2026-10-16-remove-draft-session-preparation.md)).
 - Credentials are runtime leases: a failed creation releases that generation; local has none.
 - Nested child Sessions are rejected: ownership resolves one parent hop only.
-- Fork and continuation share `resolveSessionAcpTargetId`; source runtime config copies only at its matching user-turn fence.
+- Resume/archive use `resolveSessionAcpTargetId` (never `pendingAcpFork`); fork uses `resolveForkableAcpOrigin`, and materialization clears `pendingAcpFork` via `setACPSessionId`. Source runtime config copies only at its user-turn fence.
 - Fork commits at `persistPendingChanges()`, never cloud sync. Persist its placeholder
   before ACP; failed commits terminate and durably delete the target. Post-commit
   display projections stay outside compensation.
@@ -131,8 +135,7 @@ and the isolation of Roost reads alongside authorization and execution boundarie
   New-worktree forks require native support, persist target-doc `forkOperation` before return,
   publish target meta only after final commit, clean ACP/worktree/branch with a durable failed
   receipt, and stay idempotent on retry.
-- Fork recovery fail-closes interrupted operations and finds them ONLY in machine-local markers
-  under `withForkOperationLock`; never enumerate rooms/open docs for candidates or clean an unowned doc.
+- Fork recovery fail-closes via machine-local markers under `withForkOperationLock`; never enumerate rooms or clean unowned docs ([details](README.md#fork-saga-recovery)).
 - Edit-and-resend prepares `forkAtTurn` (`session/new` for the first User), cancels the exact
   turn, waits for release, then commits history/meta. Its barrier excludes queue promotion,
   dispatch and steer. Keep the queue, User attribution/config/attachments; use new turn/ACP ids.

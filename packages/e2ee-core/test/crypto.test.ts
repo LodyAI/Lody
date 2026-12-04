@@ -18,6 +18,8 @@ import {
 } from '@lody/e2ee-core/host';
 import { makeStreamsUpdateBinding } from '@lody/e2ee-core/adapters/loro-streams';
 import type { PayloadProtectionProvider } from '@loro-dev/streams-crdt';
+import { makeDurableStream, streamsAuthLegacy } from '@loro-dev/streams-crdt/effect';
+import { BACKWARD_FRAMES_CONTENT_TYPE } from '@loro-dev/streams-client/effect';
 import * as Signing from '@lody/e2ee-core/protocol';
 import * as Ledger from '@lody/e2ee-core/protocol';
 import * as Snapshots from '@lody/e2ee-core/protocol';
@@ -41,6 +43,7 @@ import {
 } from '@lody/e2ee-core/protocol';
 import vectors from './crypto-vector.json';
 import epochVector from './epoch-history-vector.json';
+import roostVector from './roost-stream-vector.json';
 import * as EpochKeys from '@lody/e2ee-core/protocol';
 import { copyEpochKeyBytes, disposeEpochKey } from '../src/internal/foundation/epoch-key';
 
@@ -196,7 +199,15 @@ describe('public scoped content crypto', () => {
       'presence',
       'rpc-request',
       'rpc-response',
+      'roost-update',
     ] as const;
+    const documentPurposes = new Set<ContentScope['purpose']>([
+      'doc-update',
+      'doc-snapshot',
+      'flock-update',
+      'flock-snapshot',
+      'roost-update',
+    ]);
     const platform = globalThis.crypto;
     fixedRandom();
     const nativeMaterial = await platform.subtle.importKey('raw', source, 'HKDF', false, [
@@ -224,14 +235,14 @@ describe('public scoped content crypto', () => {
       if (purpose !== 'doc-update') {
         const result = openContentAead(keyFor(scope), header, sealed.nonce, sealed.ciphertext);
         expect(code(result)).toBe(
-          purposes.indexOf(purpose) < 4
+          documentPurposes.has(purpose)
             ? 'content-authentication-failed'
             : 'content-key-scope-mismatch'
         );
       }
     }
     const shared = keyFor();
-    for (const purpose of purposes.slice(0, 4))
+    for (const purpose of documentPurposes)
       expect(
         Result.isSuccess(
           sealContentAead(
@@ -729,6 +740,428 @@ describe('ledger-bound signed document workflows', () => {
       )
     ).toBe(true);
     expect(code(admitStreamsUpdateBatch({ ...options, view: f.view() }))).toBe('unauthorized');
+  });
+  it('matches independent Python vectors for roost-update and end-to-end LSCE v2 streams-crdt explicit-ack round-trip', async () => {
+    const epochKeyBytes = bytes(roostVector.epochKey);
+    const signerPublicKey = read(Bytes.signingPublicKey(bytes(roostVector.signerPublicKey)));
+    fixedRandom();
+    for (const parity of roostVector.purposeParityCases) {
+      const parityScope: ContentHeader = {
+        ...header,
+        purpose: 'roost-update',
+      };
+      expect(hex(read(Documents.encodeDocumentContext(parityScope)))).toBe(parity.documentContext);
+      expect(hex(read(Documents.encodeContentContext(parityScope)))).toBe(parity.contentContext);
+      expect(parity.contentContext.endsWith('0a')).toBe(true);
+      const key = keyFor(parityScope, epochKeyBytes);
+      expect(hex(nativeKey(parityScope))).toBe(parity.key);
+      const binding = bytes(parity.binding);
+      const sealed = read(sealContentAead(key, parityScope, bytes(parity.plaintext), binding));
+      expect(hex(sealed.nonce)).toBe(roostVector.nonce);
+      expect(hex(sealed.ciphertext)).toBe(parity.ciphertext);
+      expect(
+        hex(read(openContentAead(key, parityScope, sealed.nonce, sealed.ciphertext, binding)))
+      ).toBe(parity.plaintext);
+      expect(
+        read(verifyContentSignature(bytes(parity.frame), parityScope, signerPublicKey, binding))
+      ).toMatchObject({ epoch: parityScope.epoch, device: roostVector.signerPublicKey });
+      expect(
+        Result.isFailure(
+          verifyContentSignature(
+            bytes(parity.frame),
+            { ...parityScope, purpose: 'doc-update' },
+            signerPublicKey,
+            binding
+          )
+        )
+      ).toBe(true);
+      expect(
+        Result.isFailure(
+          verifyContentSignature(
+            bytes(parity.frame),
+            { ...parityScope, purpose: 'flock-update' },
+            signerPublicKey,
+            binding
+          )
+        )
+      ).toBe(true);
+    }
+
+    const batchVec = roostVector.roostStreamBatch;
+    const batchScope: ContentHeader = {
+      genesis: batchVec.genesis,
+      epoch: batchVec.epoch,
+      docEpoch: 0,
+      resource: batchVec.resource,
+      purpose: 'roost-update',
+      device: roostVector.signerPublicKey,
+    };
+    expect(hex(read(Documents.encodeDocumentContext(batchScope)))).toBe(batchVec.documentContext);
+    expect(hex(read(Documents.encodeContentContext(batchScope)))).toBe(batchVec.contentContext);
+    const batchKey = keyFor(batchScope, epochKeyBytes);
+    expect(hex(nativeKey(batchScope))).toBe(batchVec.documentKey);
+    const lsceAad = bytes(batchVec.lsceEnvelopeAad);
+    expect(lsceAad.byteLength).toBe(51);
+    const batchSealed = read(
+      sealContentAead(batchKey, batchScope, bytes(batchVec.clearBatch), lsceAad)
+    );
+    const vectorContentFrame = bytes(batchVec.contentFrame);
+    expect(vectorContentFrame.subarray(39, 63)).toEqual(batchSealed.nonce);
+    expect(vectorContentFrame.subarray(63, -64)).toEqual(batchSealed.ciphertext);
+    expect(
+      read(verifyContentSignature(vectorContentFrame, batchScope, signerPublicKey, lsceAad))
+    ).toMatchObject({ epoch: 0, device: roostVector.signerPublicKey });
+    expect(
+      hex(
+        read(
+          openContentAead(
+            batchKey,
+            batchScope,
+            vectorContentFrame.subarray(39, 63),
+            vectorContentFrame.subarray(63, -64),
+            lsceAad
+          )
+        )
+      )
+    ).toBe(batchVec.clearBatch);
+    expect(hex(bytes(batchVec.lscePrefix))).toBe('4c53434502010001000003');
+    expect(batchVec.lsceEnvelope).toBe(batchVec.lscePrefix + batchVec.contentFrame);
+    expect(bytes(batchVec.wireBatch).byteLength).toBe(bytes(batchVec.clearBatch).byteLength + 158);
+    expect(
+      Result.isFailure(encodeContentHeader({ ...batchScope, continuationOffset: '0_1' }))
+    ).toBe(true);
+
+    vi.unstubAllGlobals();
+    const f = ledgerFixture(true);
+    f.addPhone();
+    const resource = 'roost:ws-roost-01:sh:sess-01';
+    const roostOptions = {
+      ...bindingOptions(f),
+      resource,
+      model: 'roost' as const,
+      signer: f.phone.signer,
+    };
+    const postedBodies: Uint8Array[] = [];
+    const offsets: number[] = [];
+    let totalBytes = 0;
+    const encodeUleb128 = (value: number): number[] => {
+      const out: number[] = [];
+      let v = value >>> 0;
+      do {
+        let byte = v & 0x7f;
+        v >>>= 7;
+        if (v !== 0) byte |= 0x80;
+        out.push(byte);
+      } while (v !== 0);
+      return out;
+    };
+    const formatOffset = (value: number) => String(value).padStart(20, '0');
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      );
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'PUT') {
+        return new Response(null, {
+          status: 201,
+          headers: { 'Stream-Next-Offset': formatOffset(totalBytes) },
+        });
+      }
+      if (method === 'POST') {
+        const body =
+          init?.body instanceof Uint8Array
+            ? new Uint8Array(init.body)
+            : new Uint8Array(await new Response(init?.body).arrayBuffer());
+        const prev = totalBytes;
+        postedBodies.push(body);
+        offsets.push(prev);
+        totalBytes += body.byteLength;
+        return new Response(null, {
+          status: 204,
+          headers: {
+            'Stream-Next-Offset': formatOffset(totalBytes),
+            'Stream-Prev-Offset': formatOffset(prev),
+          },
+        });
+      }
+      if (
+        url.searchParams.get('direction') === 'backward' ||
+        url.searchParams.get('reverse') === 'true'
+      ) {
+        const beforeParam = url.searchParams.get('before') ?? url.searchParams.get('offset');
+        const end = beforeParam ? Number(beforeParam) : totalBytes;
+        const selected: Uint8Array[] = [];
+        let start = end;
+        for (let i = postedBodies.length - 1; i >= 0; i--) {
+          const msg = postedBodies[i]!;
+          const msgStart = offsets[i]!;
+          if (msgStart + msg.byteLength <= end) {
+            selected.unshift(msg);
+            start = msgStart;
+          }
+        }
+        const chunks: number[] = [1];
+        for (const msg of selected) {
+          chunks.push(0, ...encodeUleb128(msg.byteLength), ...msg);
+        }
+        return new Response(new Uint8Array(chunks), {
+          status: 200,
+          headers: {
+            'Content-Type': BACKWARD_FRAMES_CONTENT_TYPE,
+            'Stream-Prev-Offset': formatOffset(start),
+            'Stream-End-Offset': formatOffset(end),
+            'Stream-At-Start': start === 0 ? 'true' : 'false',
+            'Stream-At-Retained-Start': start === 0 ? 'true' : 'false',
+          },
+        });
+      }
+      const offsetParam = url.searchParams.get('offset');
+      const from = offsetParam && offsetParam !== '-1' ? Number(offsetParam) : 0;
+      const slice = postedBodies.filter((_, i) => offsets[i]! >= from);
+      const merged = new Uint8Array(slice.reduce((sum, item) => sum + item.byteLength, 0));
+      let pos = 0;
+      for (const item of slice) {
+        merged.set(item, pos);
+        pos += item.byteLength;
+      }
+      return new Response(merged, {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'Stream-Next-Offset': formatOffset(totalBytes),
+          'Stream-Up-To-Date': 'true',
+        },
+      });
+    };
+
+    const rawItems = [
+      new TextEncoder().encode('roost-op-create-turn-1'),
+      new TextEncoder().encode('roost-op-seal-turn-1'),
+    ];
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const writerBinding = yield* makeStreamsUpdateBinding(roostOptions);
+          const readerBinding = yield* makeStreamsUpdateBinding({
+            ...roostOptions,
+            signer: f.owner.signer,
+          });
+          const snapshotCtx = {
+            ...updateContext,
+            kind: 'snapshot' as const,
+            continuationOffset: '0_1',
+          };
+          expect(
+            code(
+              yield* Effect.result(
+                writerBinding.seal({
+                  context: snapshotCtx,
+                  plaintext: rawItems[0]!,
+                  additionalData: () => new Uint8Array([1]),
+                })
+              )
+            )
+          ).toBe('unsupported-streams-context');
+          expect(
+            code(
+              yield* Effect.result(
+                readerBinding.openAuthenticated({
+                  context: snapshotCtx,
+                  header: new Uint8Array([4]),
+                  sealed: new Uint8Array(150),
+                  additionalData: new Uint8Array([1]),
+                })
+              )
+            )
+          ).toBe('unsupported-streams-context');
+          expect(
+            code(
+              yield* Effect.result(
+                readerBinding.openAuthenticated({
+                  context: updateContext,
+                  header: new Uint8Array([4]),
+                  sealed: new Uint8Array(150),
+                  additionalData: new Uint8Array([1]),
+                })
+              )
+            )
+          ).toBe('unsupported-streams-header');
+
+          const toProvider = (
+            binding: Effect.Success<ReturnType<typeof makeStreamsUpdateBinding>>
+          ): PayloadProtectionProvider => ({
+            maxSealOverheadBytes: binding.maxSealOverheadBytes,
+            seal: (req) => Effect.runPromise(binding.seal(req)),
+            open: (req) => Effect.runPromise(binding.open(req)),
+          });
+
+          let sent = false;
+          let acked = false;
+          const writerStream = yield* makeDurableStream({
+            mode: 'explicit',
+            streamUrl: 'https://streams.invalid/ds/lody-ec/ws-roost-01%3Ash%3Asess-01',
+            fetch: mockFetch,
+            payloadProtectionRequired: true,
+            e2ee: {
+              provider: toProvider(writerBinding),
+              readPolicy: 'encrypted-only',
+              writePolicy: 'encrypt',
+            },
+            adapter: {
+              pullPendingBatch: () =>
+                Effect.sync(() => {
+                  if (sent) return null;
+                  sent = true;
+                  return { items: rawItems, receipt: 'batch-1' };
+                }),
+              ackPendingBatch: (receipt) =>
+                Effect.sync(() => {
+                  expect(receipt).toBe('batch-1');
+                  acked = true;
+                }),
+              applyRemoteBatch: () => Effect.void,
+            },
+          });
+          const writerSub = yield* writerStream.join;
+          const writeSync = yield* writerSub.sync;
+          expect(writeSync.kind).toBe('confirmed');
+          expect(acked).toBe(true);
+          expect(postedBodies).toHaveLength(1);
+          const wireBody = postedBodies[0]!;
+          expect(wireBody.byteLength).toBe(
+            4 + rawItems[0]!.byteLength + 4 + rawItems[1]!.byteLength + 158
+          );
+
+          const admission = {
+            genesis: f.view().genesis,
+            resource,
+            model: 'roost' as const,
+            view: f.view(),
+            device: f.phone.publicKey,
+            body: wireBody,
+          };
+          expect(read(admitStreamsUpdateBatch(admission))).toEqual(wireBody);
+          expect(yield* admitStreamsUpdateBatchEffect(admission)).toEqual(wireBody);
+          expect(Result.isFailure(admitStreamsUpdateBatch({ ...admission, model: 'loro' }))).toBe(
+            true
+          );
+          expect(Result.isFailure(admitStreamsUpdateBatch({ ...admission, model: 'flock' }))).toBe(
+            true
+          );
+          expect(
+            Result.isFailure(
+              admitStreamsUpdateBatch({ ...admission, resource: 'roost:other:sh:sess-01' })
+            )
+          ).toBe(true);
+          expect(
+            code(
+              admitStreamsSnapshot({
+                ...admission,
+                model: 'roost' as unknown as 'loro',
+                continuationOffset: '0_1',
+              })
+            )
+          ).toBe('invalid-streams-snapshot');
+          expect(
+            code(
+              yield* Effect.result(
+                admitStreamsSnapshotEffect({
+                  ...admission,
+                  model: 'roost' as unknown as 'loro',
+                  continuationOffset: '0_1',
+                })
+              )
+            )
+          ).toBe('invalid-streams-snapshot');
+          expect(
+            code(
+              yield* Effect.result(
+                authenticateStreamsSnapshotEffect({
+                  ...admission,
+                  model: 'roost' as unknown as 'loro',
+                  continuationOffset: '0_1',
+                })
+              )
+            )
+          ).toBe('invalid-streams-snapshot');
+
+          const loroBinding = yield* makeStreamsUpdateBinding({
+            ...roostOptions,
+            model: 'loro',
+            signer: f.owner.signer,
+          });
+          const lscePayload = wireBody.subarray(4);
+          const lsceFrame = lscePayload.subarray(11);
+          const expectedAad = new Uint8Array(
+            Buffer.concat([
+              Buffer.from('loro-streams-crdt-payload-protection/v2\0'),
+              lscePayload.subarray(0, 11),
+            ])
+          );
+          expect(
+            Result.isFailure(
+              yield* Effect.result(
+                loroBinding.open({
+                  context: updateContext,
+                  header: new Uint8Array([3]),
+                  sealed: lsceFrame,
+                  additionalData: expectedAad,
+                })
+              )
+            )
+          ).toBe(true);
+          const authenticated = yield* readerBinding.openAuthenticated({
+            context: updateContext,
+            header: new Uint8Array([3]),
+            sealed: lsceFrame,
+            additionalData: expectedAad,
+          });
+          expect(hex(authenticated.author.device.toBytes())).toBe(hex(f.phone.raw));
+
+          const receivedTailJoin: Uint8Array[] = [];
+          const readerStream = yield* makeDurableStream({
+            mode: 'explicit',
+            initialReadStrategy: 'tail-join',
+            streamUrl: 'https://streams.invalid/ds/lody-ec/ws-roost-01%3Ash%3Asess-01',
+            fetch: mockFetch,
+            payloadProtectionRequired: true,
+            e2ee: {
+              provider: toProvider(readerBinding),
+              readPolicy: 'encrypted-only',
+              writePolicy: 'encrypt',
+            },
+            adapter: {
+              pullPendingBatch: () => Effect.succeed(null),
+              ackPendingBatch: () => Effect.void,
+              applyRemoteBatch: (items) =>
+                Effect.sync(() => {
+                  receivedTailJoin.push(...items);
+                  return { stopBackward: true };
+                }),
+            },
+          });
+          const readerSub = yield* readerStream.join;
+          const readSync = yield* readerSub.sync;
+          expect(readSync.kind).toBe('confirmed');
+          expect(receivedTailJoin).toEqual(rawItems);
+          const backwardPage = yield* readerSub.readBackwardMessages();
+          expect(backwardPage.items).toEqual(rawItems);
+          expect(backwardPage.atStart).toBe(true);
+
+          f.append([5, f.phone.raw]);
+          expect(code(admitStreamsUpdateBatch({ ...admission, view: f.view() }))).toBe(
+            'unauthorized'
+          );
+          const reopenedAfterRevoke = yield* readerBinding.openAuthenticated({
+            context: updateContext,
+            header: new Uint8Array([3]),
+            sealed: lsceFrame,
+            additionalData: expectedAad,
+          });
+          expect(hex(reopenedAfterRevoke.author.device.toBytes())).toBe(hex(f.phone.raw));
+        })
+      ).pipe(Effect.provide(streamsAuthLegacy(undefined)))
+    );
   });
   it.each(['tag7', 'tag8', 'rotation-required'] as const)(
     'admits original sealed updates and snapshots after %s while retaining active writer access',
@@ -1370,6 +1803,41 @@ describe('ledger-bound signed document workflows', () => {
               )
             ).toBe(true);
           }
+        })
+      )
+    );
+  });
+  it('rejects post-decrypt ledger forks when opening update_batch frames', async () => {
+    const f = ledgerFixture(true);
+    const otherWs = ledgerFixture(true);
+    f.addPhone();
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const writer = yield* makeStreamsUpdateBinding({
+            ...bindingOptions(f),
+            signer: f.phone.signer,
+          });
+          const aad = new Uint8Array([1, 2]);
+          const sealed = yield* writer.seal(updateInput);
+          let first = true;
+          const rollingBack = yield* makeStreamsUpdateBinding({
+            ...bindingOptions(f),
+            ledger: () => {
+              if (first) {
+                first = false;
+                return Effect.succeed(f.view());
+              }
+              return Effect.succeed(otherWs.view());
+            },
+          });
+          expect(
+            code(
+              yield* Effect.result(
+                rollingBack.open({ ...sealed, context: updateContext, additionalData: aad })
+              )
+            )
+          ).toBe('unauthorized');
         })
       )
     );

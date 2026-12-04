@@ -39,20 +39,45 @@ export function encodeRoostContentText(value: unknown): string {
   return applicationJsonText(storageJson(value));
 }
 
+type LegacyProjectedHistory = {
+  readProjectedMessages(): Promise<readonly HistoryProjectedMessage[]>;
+};
+
+type MultiWriterProjectedHistory = {
+  readVisiblePrimaries(): Promise<
+    readonly {
+      readonly primary: HistoryProjectedMessage;
+      readonly stateSegments?: readonly HistoryProjectedMessage[];
+    }[]
+  >;
+  listSegments(kind: 'message', businessId: string): Promise<readonly HistoryProjectedMessage[]>;
+};
+
 /**
  * Bind the published Roost projection to the Lody history port. The caller owns
  * change subscription and lifecycle; this adapter performs no polling or fallback.
  */
 export function createRoostReadPort(
-  history: Pick<
-    { readProjectedMessages(): Promise<readonly HistoryProjectedMessage[]> },
-    'readProjectedMessages'
-  >,
+  history: LegacyProjectedHistory | MultiWriterProjectedHistory,
   observe: RoostHistoryPort['observe']
 ): RoostHistoryPort {
   return {
-    readProjectedMessages: async () =>
-      adaptRoostProjectedMessages(await history.readProjectedMessages()),
+    readProjectedMessages: async () => {
+      if ('readProjectedMessages' in history) {
+        return adaptRoostProjectedMessages(await history.readProjectedMessages());
+      }
+      const primaries = await history.readVisiblePrimaries();
+      const rows: HistoryProjectedMessage[] = [];
+      const seenBusinessIds = new Set<string>();
+      for (const item of primaries) {
+        if (seenBusinessIds.has(item.primary.businessId)) continue;
+        seenBusinessIds.add(item.primary.businessId);
+        const segments = await history.listSegments('message', item.primary.businessId);
+        if (segments.length > 0) rows.push(...segments);
+        else rows.push(item.primary);
+      }
+      return adaptRoostProjectedMessages(rows);
+    },
     observe,
   };
 }

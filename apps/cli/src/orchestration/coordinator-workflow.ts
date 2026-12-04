@@ -19,6 +19,7 @@ import { Cause, Context, Effect, Exit, FiberMap, Layer, Scope, Semaphore } from 
 import { CoordinatorActivity } from './coordinator-activity';
 import {
   assistantOutputPreview,
+  buildHeldResultsNotice,
   findSteerSuccessor,
   isTerminalAssistantEntry,
   MAX_STEER_HANDOFF_HOPS,
@@ -32,6 +33,7 @@ import {
   TargetCatchUpTimeoutError,
   type CoordinatorHistory,
 } from './coordinator-ports';
+import type { DepthLimitedIntent } from './inbox/model';
 import { OperationRepository } from './operation-repository';
 
 /** Where a delegated target's work stands after following applied steer handoffs. */
@@ -113,6 +115,7 @@ export class CoordinatorWorkflow {
     function* (this: CoordinatorWorkflow, _reason: string): Effect.fn.Return<void, unknown> {
       if (!this.started) return;
       yield* this.projectInboxReceipts();
+      yield* this.reportDepthLimitedResults();
       const active = yield* this.operations.listActive(
         this.options.workspaceId,
         this.options.machineId
@@ -167,6 +170,38 @@ export class CoordinatorWorkflow {
         });
         this.projectedBatches.add(key);
       }
+    }.bind(this)
+  );
+  reportDepthLimitedResults = Effect.fnUntraced(
+    function* (this: CoordinatorWorkflow): Effect.fn.Return<void, unknown> {
+      for (const limited of yield* this.ports.depthLimited) {
+        yield* this.reportHeldResults(limited).pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterrupts(cause)
+              ? Effect.failCause(cause)
+              : this.ports.warn(
+                  `[inbox] Chain-cap notice for ${limited.sessionId} not written`,
+                  Cause.squash(cause)
+                )
+          )
+        );
+      }
+    }.bind(this)
+  );
+  reportHeldResults = Effect.fnUntraced(
+    function* (
+      this: CoordinatorWorkflow,
+      limited: DepthLimitedIntent
+    ): Effect.fn.Return<void, unknown> {
+      const sessionId = limited.sessionId as SessionId;
+      if (!(yield* this.ports.metadata(sessionId))?.meta) return;
+      const backend = yield* this.ports.session(sessionId);
+      if (!this.started) return;
+      yield* backend.applyHistoryAction({
+        kind: 'upsert-turn',
+        turn: buildHeldResultsNotice(limited, new Date(this.now()).toISOString()),
+      });
+      yield* this.ports.acknowledgeDepthLimited(limited.intentId);
     }.bind(this)
   );
   reconcileOperation = Effect.fnUntraced(
@@ -231,7 +266,6 @@ export class CoordinatorWorkflow {
       this: CoordinatorWorkflow,
       operation: StoredLodyOperation
     ): Effect.fn.Return<void, unknown> {
-      if (operation.kind !== 'session_create' && operation.kind !== 'session_create_many') return;
       const metaRecord = yield* this.ports.metadata(operation.requesterSessionId);
       if (!metaRecord?.meta) return;
       const sessionDoc = yield* this.ports.session(operation.requesterSessionId);
@@ -302,7 +336,7 @@ export class CoordinatorWorkflow {
               (entry) => entry.role === 'assistant' && entry.userTurnId === target.userTurnId
             );
             const key = getOperationProgressTargetKey(target);
-            if (userTurn.status === 'failed') {
+            if (userTurn.status === 'failed' || userTurn.status === 'delivery_unknown') {
               statuses.set(key, 'failed');
               return;
             }
@@ -641,7 +675,10 @@ export class CoordinatorWorkflow {
       if (handoff?._tag === 'Failed') return targetFailed();
       if (handoff?._tag === 'Cancelled') return targetCancelled(handoff.cancellationReason);
       if (handoff?._tag === 'Done') {
-        const output = assistantOutputPreview(handoff.assistant);
+        const output = assistantOutputPreview(handoff.assistant, {
+          sessionId: item.target.sessionId,
+          turnId: handoff.assistant.id,
+        });
         return {
           status: 'succeeded',
           ...(item.label ? { label: item.label } : {}),

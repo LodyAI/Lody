@@ -1,3 +1,4 @@
+import { Button as AuthButton } from '@lody/ui/button';
 /*
  * The four configuration panels. Setup walks through them one at a time;
  * settings shows them as pages. Same components, so what you chose during
@@ -6,7 +7,9 @@
  * Every panel takes a `scope`: the shared profile, or one device. In device
  * scope a value that differs from the profile is marked and can be reset.
  */
-import { useState, type ReactNode } from 'react';
+import { ProviderBootstrap, useProviderBootstrap } from './bootstrap';
+import { useMemo, useState, type ReactNode } from 'react';
+import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { AnimatePresence, motion } from 'framer-motion';
 import { useAtomValue } from 'jotai';
@@ -14,18 +17,19 @@ import {
   Globe,
   HardDrive,
   Lock,
+  LogIn,
   LogOut,
   Pencil,
   Plus,
   RefreshCw,
-  Search,
   Trash2,
 } from 'lucide-react';
 import { Input, Select } from '@lody/ui';
 
-import { getServerNow, type WorkspaceMcpServerMeta } from '@lody/shared';
+import { describeMcpServer, getServerNow, type WorkspaceMcpServerMeta } from '@lody/shared';
 
 import { localMachineIdAtom } from '@/atoms/local-probe';
+import { SearchableSelect } from '@/components/shared/searchable-select';
 import {
   useWorkspaceMcpCatalog,
   useWorkspaceMcpCatalogActions,
@@ -35,8 +39,8 @@ import { AcpAuthenticationPanel } from '@/components/settings/acp-authentication
 import {
   AUTONOMY,
   GUARDED_ACTIONS,
-  MODELS,
-  PROVIDERS,
+  providerRows,
+  type AuthenticationMethod,
   type Autonomy,
   type Provider,
   type ProviderKind,
@@ -61,8 +65,26 @@ import {
 import { parts } from './parts';
 import { panelStyles as ps } from './panels.styles';
 import { settingsStyles as page } from './settings.styles';
-import { sorbet, supportsSorbetEndpointEdit, useHarnessMachine, useSorbetTarget } from './sorbet';
-import { useHarness, type Scope, type CustomProvider, type EndpointProtocol } from './store';
+import {
+  formatMirrorAge,
+  sorbet,
+  captureSorbetActions,
+  supportsSorbetEndpointEdit,
+  useHarnessMachine,
+  useSorbetTarget,
+  useSorbetManagementTarget,
+} from './sorbet';
+import {
+  storeLocked,
+  storeMirrored,
+  storeUnreadable,
+  useHarness,
+  getHarness,
+  type HarnessState,
+  type Scope,
+  type CustomProvider,
+  type EndpointProtocol,
+} from './store';
 import { ENDPOINT_PROTOCOLS, PROTOCOL_LABEL } from './endpoint-models';
 
 /** A titled section: its name, what it is for, and the block under it. */
@@ -117,14 +139,76 @@ const PROVIDER_GROUPS: { kind: ProviderKind; label: string; hint: string }[] = [
   },
 ];
 
+/**
+ * Why a store's write controls cannot be used from here, in the page's own
+ * words. Two situations look alike and must not be told alike: a store nothing
+ * was published from, and a machine's own read that this client can see but not
+ * write back to.
+ */
+function lockedReason(state: HarnessState): string {
+  return storeMirrored(state)
+    ? 'This is the machine’s last synced list; change it on the machine that owns the store.'
+    : 'This machine’s connections cannot be read from this app.';
+}
+
 export function ProvidersPanel() {
+  return (
+    <ProviderBootstrap>
+      <ProvidersContent />
+    </ProviderBootstrap>
+  );
+}
+
+function ProvidersContent() {
+  const { t } = useTranslation();
   const state = useHarness();
   const [adding, setAdding] = useState(false);
+  const bootstrap = useProviderBootstrap();
+  const managementTarget = useSorbetManagementTarget();
+  const unreadable = storeUnreadable(state);
+  const mirrored = storeMirrored(state);
+  const locked = storeLocked(state);
+  const { machine } = useHarnessMachine();
+  const machineName = machine?.name || machine?.id || 'this machine';
 
   return (
     <div {...stylex.props(parts.panel)}>
+      {mirrored && state.mirroredAt !== null ? (
+        <p {...stylex.props(parts.provMeta)}>
+          Read-only · synced from {machineName} {formatMirrorAge(state.mirroredAt)}. Sign in, add or
+          edit a connection on that machine.
+        </p>
+      ) : null}
+      {state.authenticationStatus !== 'ready' ? (
+        <p role="status" {...stylex.props(parts.footnote)}>
+          {state.authenticationStatus === 'loading'
+            ? t('common.loading', 'Loading…')
+            : state.authenticationStatus === 'error'
+              ? t('agents.acpCapabilities.refreshError', 'Refresh failed')
+              : t(
+                  'settings.agent.setup.unsupportedTarget',
+                  'Update Lody on the target machine to finish this provider setup.'
+                )}
+          {state.authenticationStatus === 'error' ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                // refresh always re-reads the catalog; that read owns the visible outcome.
+                void sorbet.refresh().catch(() => undefined);
+              }}
+            >
+              <RefreshCw size={13} /> {t('common.retry', 'Retry')}
+            </Button>
+          ) : null}
+        </p>
+      ) : null}
       {PROVIDER_GROUPS.map((group) => {
-        const providers = PROVIDERS.filter((provider) => provider.kind === group.kind);
+        const providers = providerRows(
+          state.authenticationMethods,
+          Object.keys(state.credentials),
+          state.customs.map((custom) => custom.id)
+        ).filter((provider) => provider.kind === group.kind);
         const customs = group.kind === 'custom' ? state.customs : [];
         if (!providers.length && !customs.length && group.kind !== 'custom') return null;
         return (
@@ -134,15 +218,44 @@ export function ProvidersPanel() {
               <span {...stylex.props(ps.plugroupHint)}>{group.hint}</span>
               {group.kind === 'custom' ? (
                 <span style={{ marginInlineStart: 'auto' }}>
-                  <Button size="sm" variant="ghost" onClick={() => setAdding(true)}>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={locked && !(state.status === 'no-agent' && bootstrap?.supported)}
+                    title={locked && !bootstrap?.supported ? lockedReason(state) : undefined}
+                    onClick={() => {
+                      setAdding(true);
+                      if (!managementTarget) void bootstrap?.prepare(null, null);
+                    }}
+                  >
                     <Plus size={13} /> Add endpoint
                   </Button>
                 </span>
               ) : null}
             </header>
+            {group.kind === 'custom' &&
+            managementTarget &&
+            bootstrap?.setup?.status === 'failed' ? (
+              <p role="alert" {...stylex.props(parts.footnote)}>
+                {t('harness.bootstrap.failed', 'Could not complete setup action. Try again.')}
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={bootstrap.busy}
+                  onClick={() => void bootstrap.prepare(null, null)}
+                >
+                  {t('common.retry', 'Retry')}
+                </Button>
+              </p>
+            ) : null}
             <div {...stylex.props(parts.list)}>
               {providers.map((provider, index) => (
-                <ProviderRow key={provider.id} provider={provider} ruled={index > 0} />
+                <ProviderRow
+                  key={provider.id}
+                  provider={provider}
+                  ruled={index > 0}
+                  showSetupFailure={!adding}
+                />
               ))}
               {customs.map((custom, index) => (
                 <CustomRow
@@ -156,7 +269,11 @@ export function ProvidersPanel() {
               ) : null}
               {group.kind === 'custom' && !customs.length && !adding ? (
                 <div {...stylex.props(parts.emptyInline)}>
-                  No endpoints yet. Add one when your gateway speaks the OpenAI or Anthropic API.
+                  {mirrored
+                    ? 'No endpoints on this machine.'
+                    : unreadable
+                      ? 'Endpoints on this machine cannot be read from this app.'
+                      : 'No endpoints yet. Add one when your gateway speaks the OpenAI or Anthropic API.'}
                 </div>
               ) : null}
             </div>
@@ -176,32 +293,84 @@ export function ProvidersPanel() {
  * the key field or the browser hand-off itself — the key never passes through
  * this row — and the agent's store answers the next read, which settles the row.
  */
-function SignInAction({ provider, method }: { provider: Provider; method: 'api_key' | 'oauth' }) {
+function SignInAction({
+  provider,
+  method,
+}: {
+  provider: Pick<Provider, 'id' | 'name'>;
+  method: AuthenticationMethod;
+}) {
+  const { t } = useTranslation();
   const target = useSorbetTarget();
-  if (!target) return null;
+  const bootstrap = useProviderBootstrap();
+  const setup = bootstrap?.setup;
+  const authTarget =
+    target ??
+    (setup?.status === 'awaiting-auth'
+      ? { machineId: setup.machineId, configId: setup.config.id, config: setup.config }
+      : null);
+  if (!authTarget)
+    return (
+      <AuthButton
+        type="button"
+        size="small"
+        variant="secondary"
+        disabled={!bootstrap?.supported || bootstrap.busy || (!!setup && setup.status !== 'failed')}
+        onClick={() => void bootstrap?.prepare(provider.id, method.id)}
+        title={
+          bootstrap?.failed || setup?.status === 'failed'
+            ? t('harness.bootstrap.failed', 'Could not complete setup action. Try again.')
+            : undefined
+        }
+      >
+        {bootstrap?.busy || (setup && setup.status !== 'failed') ? <Spinner size={13} /> : null}
+        {method.type === 'api_key'
+          ? t('lodyAgentConnections.addKey', 'Add API key')
+          : t('agents.authentication.signInShort', 'Sign in')}
+      </AuthButton>
+    );
   return (
     <AcpAuthenticationPanel
-      machineId={target.machineId}
-      configId={target.configId}
-      cliType={target.config.cliType}
-      agentType={target.config.agentType}
+      key={`${authTarget.machineId}:${authTarget.configId}`}
+      machineId={authTarget.machineId}
+      configId={authTarget.configId}
+      cliType={authTarget.config.cliType}
+      agentType={authTarget.config.agentType}
       providerName={provider.name}
-      runtimeOverrides={target.config.runtimeOverrides}
-      env={target.config.env}
+      runtimeOverrides={authTarget.config.runtimeOverrides}
+      env={authTarget.config.env}
       compact
       layout="action"
-      onlyMethodId={`sorbet:${provider.id}:${method}`}
+      onlyMethodId={method.id}
+      onlyMethodType={method.type}
+      autoStart={
+        bootstrap?.selectedProvider === provider.id && bootstrap.selectedMethod === method.id
+      }
+      onAutoStart={bootstrap?.consumeAuthentication}
       onAuthenticated={sorbet.refresh}
+      onAuthenticatedWithoutCapabilities={sorbet.refresh}
     />
   );
 }
 
-function ProviderRow({ provider, ruled }: { provider: Provider; ruled: boolean }) {
+function ProviderRow({
+  provider,
+  ruled,
+  showSetupFailure,
+}: {
+  provider: Provider;
+  ruled: boolean;
+  showSetupFailure: boolean;
+}) {
   const state = useHarness();
+  const { t } = useTranslation();
   const credential = state.credentials[provider.id];
   const [pending, setPending] = useState(false);
+  const bootstrap = useProviderBootstrap();
+  const target = useSorbetTarget();
+  const locked = storeLocked(state) && (!!target || !bootstrap?.supported);
 
-  const providerModels = MODELS.filter((model) => model.provider === provider.id).length;
+  const providerModels = state.models.filter((model) => model.providerId === provider.id).length;
 
   return (
     <div {...stylex.props(parts.prov, ruled && parts.listRuled, credential && parts.provConnected)}>
@@ -229,22 +398,31 @@ function ProviderRow({ provider, ruled }: { provider: Provider; ruled: boolean }
           </AnimatePresence>
         </div>
         <div {...stylex.props(parts.provSub)}>
-          {credential ? `${credential.account} · ${providerModels} models` : provider.blurb}
+          {credential
+            ? [credential.account, providerModels ? `${providerModels} models` : null]
+                .filter(Boolean)
+                .join(' · ')
+            : provider.methods.map((method) => method.name).join(' · ')}
         </div>
-        {provider.runtime || provider.endpoints?.length ? (
-          <div {...stylex.props(parts.provMeta)}>
-            {[
-              provider.runtime ? `via ${provider.runtime}` : null,
-              provider.endpoints?.length
-                ? provider.allowCustomEndpoint
-                  ? 'brand endpoints or your own base URL'
-                  : 'brand endpoints'
-                : null,
-              provider.scope === 'machine' ? 'per device' : null,
-            ]
-              .filter(Boolean)
-              .join(' · ')}
-          </div>
+        {showSetupFailure &&
+        (bootstrap?.selectedProvider ??
+          providerRows(
+            state.authenticationMethods,
+            Object.keys(state.credentials),
+            state.customs.map((custom) => custom.id)
+          )[0]?.id) === provider.id &&
+        (bootstrap?.failed || bootstrap?.setup?.status === 'failed') ? (
+          <p role="alert" {...stylex.props(parts.error)}>
+            {t('harness.bootstrap.failed', 'Could not complete setup action. Try again.')}
+          </p>
+        ) : bootstrap?.selectedProvider === provider.id &&
+          (bootstrap.busy ||
+            bootstrap.setup?.status === 'queued' ||
+            bootstrap.setup?.status === 'preparing-runtime' ||
+            bootstrap.setup?.status === 'verifying') ? (
+          <p role="status" {...stylex.props(parts.rowHint)}>
+            {t('settings.agent.setup.verifying', 'Verifying provider…')}
+          </p>
         ) : null}
       </div>
 
@@ -254,8 +432,8 @@ function ProviderRow({ provider, ruled }: { provider: Provider; ruled: boolean }
             type="button"
             {...stylex.props(parts.iconBtn)}
             aria-label={`Disconnect ${provider.name}`}
-            title="Disconnect"
-            disabled={pending}
+            title={locked ? lockedReason(state) : 'Disconnect'}
+            disabled={pending || locked}
             onClick={() => {
               setPending(true);
               sorbet.disconnect(provider.id).finally(() => setPending(false));
@@ -263,24 +441,15 @@ function ProviderRow({ provider, ruled }: { provider: Provider; ruled: boolean }
           >
             <LogOut size={13} />
           </button>
+        ) : locked && state.status !== 'error' ? (
+          <Button size="sm" variant="secondary" disabled title={lockedReason(state)}>
+            <LogIn size={13} /> Sign in
+          </Button>
         ) : (
           <>
-            {provider.auth.includes('key') ? (
-              <SignInAction provider={provider} method="api_key" />
-            ) : null}
-            {provider.auth.includes('oauth') ? (
-              <SignInAction provider={provider} method="oauth" />
-            ) : null}
-            {/*
-             * Detecting a local runtime has no Sorbet RPC — Sorbet reports a
-             * `local` credential once it finds one. The button stays visible
-             * as the design drew it but does nothing until that lands.
-             */}
-            {provider.auth.includes('local') ? (
-              <Button size="sm" variant="secondary" disabled title="Detection is not available yet">
-                <Search size={13} /> Detect
-              </Button>
-            ) : null}
+            {provider.methods.map((method) => (
+              <SignInAction key={method.id} provider={provider} method={method} />
+            ))}
           </>
         )}
       </div>
@@ -297,11 +466,13 @@ const ENDPOINT_MODEL_PREVIEW = 12;
  * daemon that supports it, edits the endpoint in place.
  */
 function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }) {
+  const bootstrap = useProviderBootstrap();
   const state = useHarness();
   const credential = state.credentials[custom.id];
   const { machine } = useHarnessMachine();
   const localMachineId = useAtomValue(localMachineIdAtom);
-  const canEdit = !!machine && supportsSorbetEndpointEdit(machine, localMachineId);
+  const locked = storeLocked(state);
+  const canEdit = !locked && !!machine && supportsSorbetEndpointEdit(machine, localMachineId);
   const [editing, setEditing] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [showAll, setShowAll] = useState(false);
@@ -315,11 +486,14 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
   const models = discovered.length ? discovered : custom.models;
   const shown = showAll ? models : models.slice(0, ENDPOINT_MODEL_PREVIEW);
 
-  const refresh = async () => {
+  const refresh = async (actions = captureSorbetActions()) => {
     setRefreshing(true);
     setError('');
     try {
-      await sorbet.refresh(custom.id);
+      await actions.refresh(custom.id);
+      if (bootstrap?.setup?.status === 'failed' && captureSorbetActions() === actions) {
+        await bootstrap.prepare(null, null);
+      }
     } catch {
       setError('Could not refresh models on this machine.');
     } finally {
@@ -337,9 +511,10 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
           hint="Models stay as discovered; refresh after changing the URL or protocol."
           onCancel={() => setEditing(false)}
           onSubmit={async (endpoint) => {
-            await sorbet.updateEndpoint(custom.id, endpoint);
+            const actions = captureSorbetActions();
+            await actions.updateEndpoint(custom.id, endpoint);
             setEditing(false);
-            void refresh();
+            void refresh(actions);
           }}
           failure="Could not save the endpoint on this machine."
         />
@@ -350,14 +525,12 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
   return (
     <div {...stylex.props(parts.prov, ruled && parts.listRuled, credential && parts.provConnected)}>
       <ProviderMark
-        provider={
-          {
-            id: custom.id,
-            name: custom.name,
-            mark: custom.name[0] ?? 'E',
-            tint: '#64748b',
-          } as Provider
-        }
+        provider={{
+          id: custom.id,
+          name: custom.name,
+          mark: custom.name[0] ?? 'E',
+          tint: '#64748b',
+        }}
       />
       <div {...stylex.props(parts.provText)}>
         <div {...stylex.props(parts.provName)}>
@@ -388,11 +561,13 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
             </>
           ) : (
             <span {...stylex.props(parts.provMeta)}>
-              {refreshing
-                ? 'Discovering models…'
-                : credential
-                  ? 'No models discovered yet — refresh to ask the endpoint again.'
-                  : 'Add a key, then refresh to discover models.'}
+              {locked
+                ? 'Models on this endpoint are read on the machine that owns it.'
+                : refreshing
+                  ? 'Discovering models…'
+                  : credential
+                    ? 'No models discovered yet — refresh to ask the endpoint again.'
+                    : 'Add a key, then refresh to discover models.'}
             </span>
           )}
         </div>
@@ -403,28 +578,25 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
         ) : null}
       </div>
       <div {...stylex.props(parts.provActions)}>
-        {credential ? null : (
-          <SignInAction
-            provider={
-              {
-                id: custom.id,
-                name: custom.name,
-                mark: custom.name[0] ?? 'E',
-                tint: '#64748b',
-                kind: 'custom',
-                auth: ['key'],
-                blurb: custom.baseUrl,
-              } as Provider
-            }
-            method="api_key"
-          />
+        {credential ? null : locked ? (
+          <Button size="sm" variant="secondary" disabled title={lockedReason(state)}>
+            <LogIn size={13} /> Add key
+          </Button>
+        ) : (
+          <>
+            {state.authenticationMethods
+              .filter((method) => method.providerId === custom.id)
+              .map((method) => (
+                <SignInAction key={method.id} provider={custom} method={method} />
+              ))}
+          </>
         )}
         <button
           type="button"
           {...stylex.props(parts.iconBtn)}
           aria-label={`Refresh models for ${custom.name}`}
-          title="Refresh models"
-          disabled={refreshing}
+          title={locked ? lockedReason(state) : 'Refresh models'}
+          disabled={refreshing || locked}
           onClick={() => void refresh()}
         >
           {refreshing ? <Spinner size={12} /> : <RefreshCw size={13} />}
@@ -444,7 +616,8 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
           type="button"
           {...stylex.props(parts.iconBtn)}
           aria-label={`Remove ${custom.name}`}
-          title="Remove"
+          title={locked ? lockedReason(state) : 'Remove'}
+          disabled={locked}
           onClick={() => {
             void sorbet.deleteEndpoint(custom.id);
           }}
@@ -462,23 +635,62 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
  * is discovered once it answers, and edited afterwards on its row.
  */
 function AddEndpointForm({ onDone }: { onDone: () => void }) {
+  const { t } = useTranslation();
+  const bootstrap = useProviderBootstrap();
+  const target = useSorbetManagementTarget();
+  const [created, setCreated] = useState(false);
+  const [refreshFailed, setRefreshFailed] = useState(false);
+  if (created)
+    return (
+      <div>
+        <p>
+          {refreshFailed
+            ? 'Endpoint saved, but sign-in methods could not be refreshed. Refresh the provider list before signing in.'
+            : 'Endpoint saved. Refreshing sign-in methods…'}
+        </p>
+        <Button onClick={onDone}>Close</Button>
+      </div>
+    );
   return (
     <EndpointForm
       submitLabel="Add endpoint"
+      disabled={!target}
+      preparation={
+        !target ? (
+          <p role="status" {...stylex.props(parts.footnote)}>
+            {bootstrap?.failed || bootstrap?.setup?.status === 'failed' ? (
+              <>
+                {t('harness.bootstrap.failed', 'Could not complete setup action. Try again.')}
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => void bootstrap?.prepare(null, null)}
+                >
+                  {t('common.retry', 'Retry')}
+                </Button>
+              </>
+            ) : (
+              t('settings.agent.setup.verifying', 'Verifying provider…')
+            )}
+          </p>
+        ) : null
+      }
       busyLabel="Adding"
       hint="The endpoint is stored on the agent; its row then takes the key."
-      failure="Could not reach the agent. The endpoint is not stored."
+      failure="Could not finish adding the endpoint. Check the connection list before trying again."
       onCancel={onDone}
       onSubmit={async (endpoint) => {
         // Sorbet assigns the endpoint's id and can discover its models; the key
         // is the sign-in the row then offers on its own.
-        await sorbet.createEndpoint(endpoint);
+        const actions = captureSorbetActions();
+        await actions.createEndpoint(endpoint);
+        setCreated(true);
         try {
-          await sorbet.reprobe();
+          await actions.reprobe();
+          onDone();
         } catch {
-          // The endpoint is stored; its sign-in method simply lands on the next probe.
+          setRefreshFailed(true);
         }
-        onDone();
       }}
     />
   );
@@ -493,7 +705,11 @@ function EndpointForm({
   failure,
   onCancel,
   onSubmit,
+  disabled = false,
+  preparation,
 }: {
+  disabled?: boolean;
+  preparation?: ReactNode;
   initial?: { name: string; protocol: EndpointProtocol; baseUrl: string };
   submitLabel: string;
   busyLabel: string;
@@ -517,7 +733,7 @@ function EndpointForm({
   const valid = name.trim() && /^https?:\/\/\S+$/.test(baseUrl.trim());
 
   const submit = async () => {
-    if (!valid || busy) return;
+    if (!valid || busy || disabled) return;
     setBusy(true);
     setError('');
     try {
@@ -537,6 +753,7 @@ function EndpointForm({
         void submit();
       }}
     >
+      {preparation}
       <div {...stylex.props(ps.endpointFields)}>
         <label {...stylex.props(ps.field)}>
           <span {...stylex.props(ps.fieldLabel)}>Name</span>
@@ -584,7 +801,7 @@ function EndpointForm({
           <Button size="sm" variant="ghost" type="button" onClick={onCancel} disabled={busy}>
             Cancel
           </Button>
-          <Button size="sm" variant="primary" type="submit" disabled={!valid || busy}>
+          <Button size="sm" variant="primary" type="submit" disabled={!valid || busy || disabled}>
             {busy ? (
               <>
                 <Spinner size={12} /> {busyLabel}
@@ -660,6 +877,7 @@ function DefaultsStatus({ defaults }: { defaults: SessionDefaults }) {
 }
 
 export function ModelsPanel({ scope }: { scope: Scope }) {
+  const { status } = useHarness();
   const capabilities = useDeviceCapabilities();
   const defaults = useSessionDefaults(scope);
   const host = useHostSettings();
@@ -691,7 +909,11 @@ export function ModelsPanel({ scope }: { scope: Scope }) {
     return (
       <div {...stylex.props(parts.panel)}>
         <div {...stylex.props(parts.emptyInline)}>
-          Connect a provider first — the models it offers will show up here.
+          {storeMirrored({ status })
+            ? 'This machine has no models to read yet.'
+            : storeUnreadable({ status })
+              ? 'Models on this machine cannot be read from this app.'
+              : 'Connect a provider first — the models it offers will show up here.'}
         </div>
       </div>
     );
@@ -707,6 +929,7 @@ export function ModelsPanel({ scope }: { scope: Scope }) {
           badge={<DefaultsOverride defaults={defaults} keys={['mainModel']} />}
         >
           <ModelSelect
+            label="Main model"
             value={defaults.values.mainModel ?? ''}
             disabled={!defaults.available}
             onChange={(id) => void defaults.set('mainModel', id)}
@@ -719,6 +942,7 @@ export function ModelsPanel({ scope }: { scope: Scope }) {
             badge={!host.supported ? <Unsupported /> : undefined}
           >
             <ModelSelect
+              label="Subagent model"
               value={childModelId}
               placeholder="Same as the main model"
               disabled={!host.supported || !host.settings}
@@ -778,60 +1002,73 @@ export function ModelsPanel({ scope }: { scope: Scope }) {
  * and ungrouped ids are read back to the catalogue's providers by prefix.
  */
 function ModelSelect({
+  label,
   value,
   onChange,
   disabled,
   placeholder = 'Connect a provider first',
 }: {
+  label: string;
   value: string;
   onChange: (id: string) => void;
   disabled?: boolean;
   placeholder?: string;
 }) {
+  const { t } = useTranslation();
   const { models } = useDeviceCapabilities();
-  const current = models.find((model) => model.id === value);
-  const groups = modelGroups(models);
-  const currentGroup = current
-    ? groups.find((group) => group.key === modelGroupKey(current))
-    : null;
-  const items = models.map((model) => ({ value: model.id, label: model.name }));
+  const groups = useMemo(
+    () =>
+      modelGroups(models).map((group) => ({
+        key: group.key,
+        label: group.label,
+        options: group.models.map((model) => ({
+          value: model.id,
+          label: model.name,
+          model,
+          group,
+        })),
+      })),
+    [models]
+  );
+  const mark = ({ group }: ModelOption, size: number) =>
+    group.provider ? <ProviderMark provider={group.provider} size={size} /> : null;
+  const meta = ({ model }: ModelOption) =>
+    model.meta ? <span {...stylex.props(ps.modelMeta)}>{model.meta}</span> : undefined;
 
   return (
-    <Select.Root
-      items={items}
-      value={value}
+    <SearchableSelect
+      ariaLabel={label}
+      size="small"
+      align="end"
+      value={value || null}
       disabled={disabled}
-      onValueChange={(next) => onChange(String(next))}
-    >
-      <Select.Trigger size="small">
-        {currentGroup?.provider ? (
-          <ProviderMark provider={currentGroup.provider} size={16} />
-        ) : null}
-        <Select.Value placeholder={placeholder} />
-        {current?.meta ? <span {...stylex.props(ps.modelMeta)}>{current.meta}</span> : null}
-      </Select.Trigger>
-      <Select.Content align="end">
-        {groups.map((group) => (
-          <Select.Group key={group.key}>
-            <Select.GroupLabel>{group.label}</Select.GroupLabel>
-            {group.models.map((model) => (
-              <Select.Item
-                key={model.id}
-                value={model.id}
-                endContent={
-                  model.meta ? <span {...stylex.props(ps.modelMeta)}>{model.meta}</span> : undefined
-                }
-              >
-                {group.provider ? <ProviderMark provider={group.provider} size={14} /> : null}
-                {model.name}
-              </Select.Item>
-            ))}
-          </Select.Group>
-        ))}
-      </Select.Content>
-    </Select.Root>
+      placeholder={placeholder}
+      onChange={onChange}
+      groups={groups}
+      searchText={modelOptionSearchText}
+      searchPlaceholder={t('chat.runConfig.modelSearchPlaceholder', 'Search models')}
+      emptyText={t('chat.runConfig.modelSearchEmpty', 'No models match')}
+      renderValue={(option) => (
+        <span {...stylex.props(ps.modelValue)}>
+          {mark(option, 16)}
+          <span {...stylex.props(ps.modelName)}>{option.label}</span>
+          {meta(option)}
+        </span>
+      )}
+      renderOption={(option) => (
+        <>
+          {mark(option, 14)}
+          {option.label}
+        </>
+      )}
+      optionEndContent={meta}
+    />
   );
 }
+
+type ModelOption = { value: string; label: string; model: HarnessModel; group: ModelGroup };
+
+const modelOptionSearchText = ({ group }: ModelOption) => [group.label];
 
 /**
  * Which catalogue provider a model id belongs to. Sorbet's ids are
@@ -840,11 +1077,8 @@ function ModelSelect({
  * not name the provider, so inventing one would be a guess.
  */
 const modelProvider = (id: string): Provider | undefined => {
-  const owner = id.split('/')[0];
-  return (
-    PROVIDERS.find((provider) => provider.id === owner) ??
-    PROVIDERS.find((provider) => provider.id === MODELS.find((model) => model.id === id)?.provider)
-  );
+  const owner = id.includes('/') ? id.split('/')[0] : undefined;
+  return providerRows(getHarness().authenticationMethods).find((provider) => provider.id === owner);
 };
 
 const modelGroupKey = (model: HarnessModel): string =>
@@ -948,7 +1182,7 @@ export function PluginsPanel() {
                       </span>
                     </b>
                     <span {...stylex.props(ps.plugBody)}>
-                      {server.description || 'No description.'}
+                      {describeMcpServer(server) || 'No description.'}
                     </span>
                   </div>
                   <div {...stylex.props(ps.plugSide)}>

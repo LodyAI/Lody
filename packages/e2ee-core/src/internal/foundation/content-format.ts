@@ -15,7 +15,8 @@ export type ContentPurpose =
   | 'epoch-history'
   | 'presence'
   | 'rpc-request'
-  | 'rpc-response';
+  | 'rpc-response'
+  | 'roost-update';
 
 /** Trusted identity of one document: workspace genesis, epoch, logical resource id and document generation. */
 export interface DocumentScope {
@@ -76,6 +77,7 @@ const PURPOSES: readonly ContentPurpose[] = [
   'presence',
   'rpc-request',
   'rpc-response',
+  'roost-update',
 ];
 const fail = (code: string) => Result.fail(new ContentError({ code }));
 const domain = (name: string) => encoder.encode(`lody-content-${name}/v0\0`);
@@ -133,7 +135,13 @@ export function encodeContentContext(
   );
 }
 export function isDocumentPurpose(purpose: ContentPurpose): boolean {
-  return PURPOSES.indexOf(purpose) >= 0 && PURPOSES.indexOf(purpose) < 4;
+  return (
+    purpose === 'doc-update' ||
+    purpose === 'doc-snapshot' ||
+    purpose === 'flock-update' ||
+    purpose === 'flock-snapshot' ||
+    purpose === 'roost-update'
+  );
 }
 
 export function isSnapshotPurpose(purpose: ContentPurpose): boolean {

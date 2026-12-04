@@ -1,9 +1,12 @@
 import { closeLoginShellApplicationLegacy } from '@/agent/login-shell-env';
 import { SYNC_CONFIRMATION_TIMEOUT_MS } from '@/lib/loro/timeout-utils';
 import {
+  createLoroStreamsWebSocketAuth,
   createServerTimeFetcher,
   getLoroStreamsShardUrls,
   LORO_STREAMS_BUCKET_ID,
+  loroStreamsWebSocketOptions,
+  LocalMachineRpcRequestSchema,
   getServerNow,
   sessionHistoryWriteIntentDigest,
   type SessionHistoryReadResponse,
@@ -23,6 +26,7 @@ import {
   isSessionDocRoomId,
   isTimeSynced,
   syncTime,
+  type LocalMachineRpcRequest,
   type LocalSessionControlRequest,
   type LocalSessionControlResponse,
   type LodyError,
@@ -38,6 +42,7 @@ import {
   makeLocalControlClientAuto,
   makeLocalProbeClientAuto,
   type LocalControlClientAutoOptions,
+  type LocalIpcRequestOptions,
   type LocalProbeClientAutoOptions,
 } from '@lody/shared/node/local-ipc';
 import { AuthClient } from '@/lib/auth';
@@ -47,10 +52,14 @@ import { createRoostRpcSessionServices } from '@/session/roost-rpc-session';
 import {
   callEncryptedReadFeature,
   createLoroStreamsJsonStreamClient,
+  isOwnerScopedEncryptedRpcMethod,
   LORO_STREAMS_RPC_RETENTION_SECONDS,
   LORO_STREAMS_RPC_VERSION,
   LoroStreamsMachineRpcClient,
+  type LoroStreamsJsonStreamClient,
+  type LoroStreamsRpcMethod,
 } from '@lody/loro-streams-rpc';
+import { resolveCliLoroStreamsWebSocketEnabled } from '@/platform/presence';
 import { prepareCliStreamsGatewayBaseUrl } from '@/lib/loro/streams-access';
 import { getCliHttpFetch } from '@/utils/http-transport';
 import { listWorkspacesForToken, type WorkspaceSummary } from '@/lib/workspace';
@@ -179,6 +188,23 @@ export function classifyLocalDaemonIpcError(
     retryable,
     cause: error,
   });
+}
+
+/**
+ * One Machine RPC to this machine's own daemon, returning its unparsed result.
+ * An unreachable or busy daemon throws {@link LocalDaemonAvailabilityError};
+ * a refusal by the method throws its error code as the message.
+ */
+export async function localMachineRpc(
+  request: LocalMachineRpcRequest,
+  options?: LocalIpcRequestOptions
+): Promise<unknown> {
+  const outcome = await Effect.runPromise(
+    Effect.result(makeLocalControlClientAuto().machineRpc(request, options))
+  );
+  if (outcome._tag === 'Failure') throw classifyLocalDaemonIpcError(outcome.failure);
+  if (!outcome.success.ok) throw new Error(outcome.success.error);
+  return outcome.success.result;
 }
 
 type LocalIpcDiscoveryOptions = Pick<
@@ -357,34 +383,145 @@ export async function resolveWorkspaceOrThrow(
   );
 }
 
+const DAEMON_RPC_PROXY_FALLBACK_CODES = new Set([
+  'daemon_identity_mismatch',
+  'workspace_runtime_unavailable',
+  'remote_rpc_unavailable',
+]);
+
+function isDaemonRpcProxyEligibleMethod(method: LoroStreamsRpcMethod): boolean {
+  if (isOwnerScopedEncryptedRpcMethod(method)) return false;
+  if (
+    method === 'session/history-read' ||
+    method === 'session/history-write' ||
+    method === 'session/history-subscribe' ||
+    method === 'session/history-unsubscribe'
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export async function withMachineRpcClient<T>(
-  args: { auth: AuthContext; workspaceId: WorkspaceId; machineId: MachineId },
+  args: {
+    auth: AuthContext;
+    workspaceId: WorkspaceId;
+    machineId: MachineId;
+    localIpcOptions?: LocalIpcDiscoveryOptions;
+  },
   fn: (client: LoroStreamsMachineRpcClient) => Promise<T>
 ): Promise<T> {
   const encrypted = resolveEncryptedMachineRpc(args.workspaceId);
   if (encrypted) return await withEncryptedMachineRpcClient(args, encrypted, fn);
-  if (!LODY_AUTH_URL) throw new Error('Cloud machine RPC requires LODY_AUTH_URL');
   const logger = getLogger('session');
-  const streamsTokenProvider = createCloudStreamsTokenPort({
-    token: args.auth.token,
-    authBaseUrl: LODY_AUTH_URL,
-    authSiteUrl: LODY_AUTH_SITE_URL,
-    logger,
-  }).createTokenProviderLegacy({ workspaceId: args.workspaceId });
-  const baseUrl = await prepareCliStreamsGatewayBaseUrl(streamsTokenProvider);
-  const configuredTimeout = Number.parseInt(process.env.LODY_LORO_RPC_CONNECT_TIMEOUT_MS ?? '', 10);
-  const streamClient = createLoroStreamsJsonStreamClient({
-    bucketId: LORO_STREAMS_BUCKET_ID,
-    getToken: () => streamsTokenProvider.getToken(),
-    getBaseUrl: () => streamsTokenProvider.getGatewayBaseUrl() ?? baseUrl,
-    shardUrls: getLoroStreamsShardUrls(baseUrl, streamsTokenProvider.getShardHostSuffix()),
-    fetchImpl: getCliHttpFetch({ logger }),
-    timeout: { connectTimeoutMs: configuredTimeout > 0 ? configuredTimeout : 30_000 },
-  });
+  const webSocketEnabled = resolveCliLoroStreamsWebSocketEnabled(
+    undefined,
+    process.env.LODY_LORO_STREAMS_WS_ENABLED
+  );
+
+  let directStreamClientPromise: Promise<LoroStreamsJsonStreamClient> | null = null;
+  const getDirectStreamClient = (): Promise<LoroStreamsJsonStreamClient> => {
+    if (!directStreamClientPromise) {
+      directStreamClientPromise = (async () => {
+        if (!LODY_AUTH_URL) throw new Error('Cloud machine RPC requires LODY_AUTH_URL');
+        const streamsTokenProvider = createCloudStreamsTokenPort({
+          token: args.auth.token,
+          authBaseUrl: LODY_AUTH_URL,
+          authSiteUrl: LODY_AUTH_SITE_URL,
+          logger,
+        }).createTokenProviderLegacy({ workspaceId: args.workspaceId });
+        const baseUrl = await prepareCliStreamsGatewayBaseUrl(streamsTokenProvider);
+        const configuredTimeout = Number.parseInt(
+          process.env.LODY_LORO_RPC_CONNECT_TIMEOUT_MS ?? '',
+          10
+        );
+        const authCallback = streamsTokenProvider.createAuthCallback();
+        return createLoroStreamsJsonStreamClient({
+          bucketId: LORO_STREAMS_BUCKET_ID,
+          getToken: () => streamsTokenProvider.getToken(),
+          auth: authCallback,
+          getBaseUrl: () => streamsTokenProvider.getGatewayBaseUrl() ?? baseUrl,
+          ...loroStreamsWebSocketOptions(
+            webSocketEnabled,
+            baseUrl,
+            args.workspaceId,
+            webSocketEnabled ? createLoroStreamsWebSocketAuth(authCallback) : undefined
+          ),
+          shardUrls: getLoroStreamsShardUrls(baseUrl, streamsTokenProvider.getShardHostSuffix()),
+          fetchImpl: getCliHttpFetch({ logger }),
+          timeout: { connectTimeoutMs: configuredTimeout > 0 ? configuredTimeout : 30_000 },
+        });
+      })();
+    }
+    return directStreamClientPromise;
+  };
+
+  const lazyDirectStreamClient: LoroStreamsJsonStreamClient = {
+    webSocketEnabled,
+    ensureJsonStream: async (streamId, retentionSeconds) =>
+      await (await getDirectStreamClient()).ensureJsonStream(streamId, retentionSeconds),
+    appendJson: async (streamId, payload) =>
+      await (await getDirectStreamClient()).appendJson(streamId, payload),
+    readJsonLive: async (streamId, state, onBatch, liveOptions) =>
+      await (await getDirectStreamClient()).readJsonLive(streamId, state, onBatch, liveOptions),
+  };
+
+  let daemonUnavailable = false;
   const client = new LoroStreamsMachineRpcClient({
     workspaceId: args.workspaceId,
     machineId: args.machineId,
-    streamClient,
+    streamClient: lazyDirectStreamClient,
+    proxyCall: async (method, params, timeoutMs) => {
+      if (daemonUnavailable || !isDaemonRpcProxyEligibleMethod(method)) {
+        return 'fallback';
+      }
+      const parsedRequest = LocalMachineRpcRequestSchema.safeParse({
+        machineId: args.machineId,
+        workspaceId: args.workspaceId,
+        method,
+        params,
+        ...(timeoutMs > 0 ? { timeoutMs } : {}),
+      });
+      if (!parsedRequest.success) {
+        return 'fallback';
+      }
+      const deadlineAtMs = timeoutMs > 0 ? Math.round(getServerNow() + timeoutMs) : undefined;
+      const outcome = await Effect.runPromise(
+        Effect.result(
+          makeLocalControlClientAuto(args.localIpcOptions).machineRpcProxy(
+            {
+              requesterUserId: args.auth.userId,
+              requesterMachineId: args.auth.machineId,
+              ...(deadlineAtMs !== undefined ? { deadlineAtMs } : {}),
+              request: parsedRequest.data,
+            },
+            { timeoutMs: Math.max(1, timeoutMs) }
+          )
+        )
+      );
+      if (outcome._tag === 'Failure') {
+        const isSafePreDispatchFallback =
+          (outcome.failure instanceof IpcConnectError && outcome.failure.beforeConnect === true) ||
+          (outcome.failure instanceof IpcProtocolError &&
+            (outcome.failure.status === 404 || outcome.failure.status === 501));
+        if (isSafePreDispatchFallback) {
+          daemonUnavailable = true;
+          return 'fallback';
+        }
+        return null;
+      }
+      const response = outcome.success;
+      if (!response.ok) {
+        if (response.code === 'timeout') {
+          return null;
+        }
+        if (response.code && DAEMON_RPC_PROXY_FALLBACK_CODES.has(response.code)) {
+          daemonUnavailable = true;
+          return 'fallback';
+        }
+      }
+      return response;
+    },
     rpcVersion: LORO_STREAMS_RPC_VERSION,
     retentionSeconds: LORO_STREAMS_RPC_RETENTION_SECONDS,
     now: getServerNow,
@@ -808,10 +945,16 @@ export async function syncWorkspaceMetaForRead(
 export async function syncDocForRead(
   manager: Pick<LoroDocumentManager, 'syncDocOrThrow'>,
   docId: string,
-  reason: string
+  reason: string,
+  options: { retainLoadedDocs?: boolean } = {}
 ): Promise<void> {
   try {
-    await manager.syncDocOrThrow(docId, { reason });
+    await manager.syncDocOrThrow(docId, {
+      reason,
+      ...(options.retainLoadedDocs !== undefined
+        ? { retainLoadedDocs: options.retainLoadedDocs }
+        : {}),
+    });
   } catch (error) {
     throw buildOfflineHint(error);
   }

@@ -289,6 +289,31 @@ Clears take effect at the next boot:
 A spent workspace-list retry burst retries again on `online`, on return to the
 foreground and every 30s while the page is visible. [Decision](../notes/implemented/bug-fix/2026-10-13-workspace-open-recovery.md).
 
+## Published Roost history
+
+A remote plaintext Roost session reads and writes directly through the browser
+`RoostHistoryReplica` (`roost-history-replica.ts`) synced over workspace Loro
+Streams (`{workspaceId}:sh:{sessionId}` in bucket `lody`, using
+`@loro-dev/streams-crdt/effect` `makeDurableStream` in `explicit` mode with
+`tail-join` and `allowMissingStream: true`). Plaintext remote sessions never
+fall back to machine RPC reads, writes, or subscriptions. A Streams access
+refusal (HTTP 401/403/410) latches terminally, purges the local replica stream,
+and ends that read/write route.
+
+Direct browser writes (`acceptUserTurn`, `respondPermission`, and `replaceTurn`
+via sealed `acceptState`) commit into the IndexedDB Roost replica and upload
+through the single Web Locks–elected leader tab, while follower tabs delegate
+older-page fetches, full backfills, and upload-ack waits over `BroadcastChannel`.
+On-demand backward paging and automatic same-turn sequence-gap backfill use
+`readBackwardMessages` without fetching unrelated older prefixes.
+
+Electron desktop composes `createRoostSessionDataFactoryForMachine` to switch
+between local IPC (`local`, backed by `roost-history-cache.ts` and live
+checkpoint subscriptions) and the browser Streams replica (`cloud`) as the
+machine plane changes, expiring cursors across plane switches. Stage 1 encrypted
+workspaces keep `createRemoteRoostSessionDataFactory` over encrypted Machine RPC
+(`protectedContent`) with 5s polling until Stage 2 encrypted Roost sync lands.
+
 ## Locally accepted messages
 
 Child-tab draft promotion uses the same first-message acceptance unit as other
@@ -542,10 +567,27 @@ remain available for earlier commands that explicitly requested cleanup. Behavio
 
 Foreground workspace runtimes default to HTTP. An explicit
 `streamsWebSocketEnabled` overrides `VITE_LORO_STREAMS_WS_ENABLED`; the environment
-opts in only with `true` or `1`. Durable and ephemeral transports then forward
-`webSocket: { enabled: true, url: streamsBaseUrl, authPoolKey: workspaceId }`.
+opts in only with `true` or `1`. Durable, ephemeral, RPC, and shortcut transports
+then forward `webSocket: { enabled: true, url: streamsBaseUrl, authPoolKey }` where
+`authPoolKey` is `${workspaceId}:${accountId}` when authenticated (or `workspaceId`
+otherwise) so different accounts never share a pooled connection.
 Presence retains its sharded HTTP URL for fallback. Disposable eager-sync workers
-receive no WS option. The pinned `loro-repo` 0.26.0, `@loro-dev/streams-crdt` 0.22.1,
-and `@loro-dev/streams-client` 0.14.0 packages implement URL override and Repo
-forwarding while keeping WS default off. Physical connection reuse is not proven by
-HTTP compatibility tests.
+receive no WS option. The pinned `loro-repo` 0.29.2, `@loro-dev/streams-crdt` 0.26.2,
+and `@loro-dev/streams-client` 0.17.1 packages implement URL override, Repo
+forwarding, per-lease WS pool auth failover, startup/outage WS recovery, wake
+liveness probing (`verifyLive`), and ephemeral error self-healing while keeping
+WS default off. Physical connection reuse is not proven by HTTP compatibility
+tests.
+
+## Session metadata bootstrap and bucketed cache
+
+`docMetaSubscriptionAtom` scans composite-key ranges in `lib/doc-meta-batch.ts` (open ends
+preserve non-UUID and non-session room types, and each `m` boundary keeps all rows for a
+document together) with a hybrid `MessageChannel` + periodic timer yielder, shares the
+in-flight scan with `createWorkspaceRuntime` via `waitForDocMetaCache`, and stores all
+active and archived sessions in 128 hash buckets (`atoms/session-meta-cache.ts`, preserving
+insertion order separately) so live patches touch one bucket instead of cloning the full
+session map. `readSessionOperationTargets` resolves session trees from one synchronous
+Flock snapshot instead of `repo.listDoc` N+1 scans. Rationale, rejected client-side
+preview/deferral trade-offs, and 10× measurements:
+[Flock session metadata paging](../notes/implemented/architecture/2026-12-02-flock-session-metadata-paging.md).

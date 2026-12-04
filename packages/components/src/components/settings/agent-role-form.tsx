@@ -31,6 +31,7 @@ import { Input } from '@lody/ui/input';
 import { Menu } from '@lody/ui/menu';
 import { Field as UiField } from '@lody/ui/field';
 import { Select } from '@lody/ui/select';
+import { SearchableSelect } from '@/components/shared/searchable-select';
 import { Switch } from '@lody/ui/switch';
 import { Textarea } from '@lody/ui/textarea';
 import { colors } from '@lody/ui/tokens/colors.stylex';
@@ -240,6 +241,14 @@ export function AgentRoleForm({
 }: AgentRoleFormProps) {
   const { t } = useTranslation();
   const fieldId = useId();
+  const modelSearch = {
+    searchPlaceholder: t('chat.runConfig.modelSearchPlaceholder', 'Search models'),
+    emptyText: t('chat.runConfig.modelSearchEmpty', 'No models match'),
+  };
+  const optionSearch = {
+    searchPlaceholder: t('settings.agent.dialog.optionSearchPlaceholder', 'Search options'),
+    emptyText: t('settings.agent.dialog.optionSearchEmpty', 'No options match'),
+  };
   const update = (patch: Partial<AgentRoleFormValue>) => onChange({ ...value, ...patch });
   const target = getAgentRoleFormTarget(value);
   const updateTarget = (patch: Partial<AgentRoleTargetFormValue>) => {
@@ -363,22 +372,24 @@ export function AgentRoleForm({
             {selectorOptions.modelOptions.length > 0
               ? prop(
                   t('settings.agentRoles.form.model'),
-                  <ValueSelect
-                    label={t('settings.agentRoles.form.model')}
+                  <SearchableSelect
+                    ariaLabel={t('settings.agentRoles.form.model')}
                     value={open.modelId}
                     options={selectorOptions.modelOptions}
                     onChange={(modelId) => updateTarget({ modelId })}
+                    {...modelSearch}
                   />
                 )
               : null}
             {selectorOptions.modeOptions.length > 0
               ? prop(
                   t('settings.agentRoles.form.mode'),
-                  <ValueSelect
-                    label={t('settings.agentRoles.form.mode')}
+                  <SearchableSelect
+                    ariaLabel={t('settings.agentRoles.form.mode')}
                     value={open.modeId}
                     options={selectorOptions.modeOptions}
                     onChange={(modeId) => updateTarget({ modeId })}
+                    {...optionSearch}
                   />
                 )
               : null}
@@ -402,11 +413,12 @@ export function AgentRoleForm({
                         />
                       </div>
                     ) : (
-                      <ValueSelect
-                        label={selector.label}
+                      <SearchableSelect
+                        ariaLabel={selector.label}
                         value={typeof value === 'string' ? value : null}
                         options={selector.options}
                         onChange={onOptionChange}
+                        {...optionSearch}
                       />
                     ),
                     selector.type === 'boolean' ? id : undefined,
@@ -693,39 +705,6 @@ function RunConfigIssueText({ issue }: { issue: AgentRoleRunConfigIssue }) {
  * nothing about what will run, so the form seeds the agent's own default and the
  * control always shows a concrete choice.
  */
-function ValueSelect({
-  label,
-  value,
-  options,
-  onChange,
-}: {
-  label: string;
-  value: string | null;
-  options: readonly { value: string; label: string }[];
-  onChange: (value: string) => void;
-}) {
-  return (
-    <Select.Root
-      items={options}
-      value={value}
-      onValueChange={(next) => {
-        if (next != null) onChange(next);
-      }}
-    >
-      <Select.Trigger aria-label={label}>
-        <Select.Value />
-      </Select.Trigger>
-      <Select.Content>
-        {options.map((option) => (
-          <Select.Item key={option.value} value={option.value}>
-            {option.label}
-          </Select.Item>
-        ))}
-      </Select.Content>
-    </Select.Root>
-  );
-}
-
 /** A machine's online state, the same dot in the list and in the add menu. */
 export function MachineStatusDot({ online }: { online: boolean }) {
   return <span aria-hidden="true" {...stylex.props(styles.dot, online && styles.dotOnline)} />;

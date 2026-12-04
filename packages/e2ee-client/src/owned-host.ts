@@ -196,8 +196,16 @@ export const makeOwnedPersonalDeviceHost = Effect.fnUntraced(function* <E>(
         keyRound: (...args: Parameters<RawSession['keyRound']>) => call(raw.keyRound(...args)),
         setupRecovery: (...args: Parameters<RawSession['setupRecovery']>) =>
           call(raw.setupRecovery(...args)),
+        revokeOtherRecoveryDevices: (
+          ...args: Parameters<RawSession['revokeOtherRecoveryDevices']>
+        ) => call(raw.revokeOtherRecoveryDevices(...args)),
+        abandonRecovery: (...args: Parameters<RawSession['abandonRecovery']>) =>
+          call(raw.abandonRecovery(...args)),
         keyDeliveryEvidence: (...args: Parameters<RawSession['keyDeliveryEvidence']>) =>
           call(raw.keyDeliveryEvidence(...args)),
+        pendingMemberKeyDeliveries: () => call(raw.pendingMemberKeyDeliveries()),
+        memberDeliveryDevice: (...args: Parameters<RawSession['memberDeliveryDevice']>) =>
+          call(raw.memberDeliveryDevice(...args)),
         keyPending: (...args: Parameters<RawSession['keyPending']>) =>
           call(raw.keyPending(...args)),
         status: () => call(raw.status()),

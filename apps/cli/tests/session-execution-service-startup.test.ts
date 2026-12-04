@@ -1809,7 +1809,7 @@ describe('SessionExecutionService', () => {
       expect(text.startsWith('hello')).toBe(true);
       expect(text.includes('Before starting this task, rename the branch')).toBe(rename);
       expect(text.includes('gh pr create')).toBe(kind === 'github');
-      expect(text).toContain('Use the available Lody MCP tools when relevant');
+      expect(text.includes('Use the available Lody MCP tools when relevant')).toBe(!prior);
       expect(branchAtPrompt).toBe(initialBranch);
       if (rename) expect(text).toContain(`git branch -m ${initialBranch} <name>`);
       expect(publishedBranch).toBe('feature/local-finished');

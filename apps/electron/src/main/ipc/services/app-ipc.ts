@@ -1,4 +1,8 @@
-import { writeUsageSharing, desktopUsageChoice } from '@lody/shared/node/usage-sharing'
+import {
+  writeUsageSharing,
+  desktopUsageChoice,
+  isEnvUsageSharingDisabled
+} from '@lody/shared/node/usage-sharing'
 import { ProductWindowIpcService } from '../product-window-ipc-service'
 import { assertProductWindowSender } from '../assert-sender'
 import {
@@ -14,7 +18,6 @@ import { productWindows } from '../../window-state'
 import { parseWindowTarget, openSessionWindow, type WindowTarget } from '../../session-windows'
 import { isValidTodayWorkspace, parseTodayWindowTarget } from '../../today-window-target'
 import {
-  closeTodayWindow,
   isTodayWindow,
   openTodayWindow,
   prepareTodayCompanion,
@@ -250,23 +253,15 @@ export class AppIpc extends ProductWindowIpcService {
     throw new Error('Invalid Today companion action')
   }
 
-  /**
-   * Syncs whether the Today experiment is enabled and the active workspace slug
-   * so the OS-level toggle shortcut only registers while the experiment is on
-   * and knows which workspace to open.
-   */
+  /** Syncs the active workspace slug so the global Today toggle shortcut knows which workspace to open. */
   @IpcMethod()
-  async syncTodayShortcutState(raw: { enabled: boolean; workspace?: string | null }) {
+  async setActiveTodayWorkspace(workspace: string | null) {
     assertProductWindowSender(getIpcContext().event)
-    if (!raw || typeof raw !== 'object' || typeof raw.enabled !== 'boolean') {
-      throw new Error('Invalid Today shortcut state')
-    }
-    const workspace = raw.workspace ?? null
-    if (workspace !== null && !isValidTodayWorkspace(workspace)) {
+    const normalized = workspace ?? null
+    if (normalized !== null && !isValidTodayWorkspace(normalized)) {
       throw new Error('Invalid Today workspace')
     }
-    setActiveTodayWorkspace(workspace)
-    getIpcServiceDeps().globalShortcutsService.setShortcutEnabled('today.toggleWindow', raw.enabled)
+    setActiveTodayWorkspace(normalized)
   }
 
   /** The Today window's pin: keep it above every other window. */
@@ -287,12 +282,6 @@ export class AppIpc extends ProductWindowIpcService {
   @IpcMethod()
   async revealTodayWindow(bindingId: number): Promise<void> {
     revealTodayWindow(todayWindowSender(), bindingId)
-  }
-
-  /** Closes for good, where the window's own close only parks it (experiment turned off). */
-  @IpcMethod()
-  async closeTodayWindow(): Promise<void> {
-    closeTodayWindow(todayWindowSender())
   }
 
   /** A conversation opened from the Today window shows in the primary window. */
@@ -737,12 +726,18 @@ export class AppIpc extends ProductWindowIpcService {
   @IpcMethod()
   async setUsageSharingEnabled(enabled: boolean) {
     if (typeof enabled !== 'boolean') throw new TypeError('Expected a boolean')
+    if (enabled && isEnvUsageSharingDisabled()) return
     writeUsageSharing(enabled)
   }
 
   @IpcMethod()
   async getUsageSharingEnabled() {
     return desktopUsageChoice()
+  }
+
+  @IpcMethod()
+  async isUsageSharingDisabledByEnv() {
+    return isEnvUsageSharingDisabled()
   }
 
   @IpcMethod()

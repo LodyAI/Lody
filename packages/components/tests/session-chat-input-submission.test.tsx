@@ -17,6 +17,7 @@ import {
 } from 'react';
 import { getDefaultStore } from 'jotai';
 import { createSessionSendResources } from '../src/lib/session-send-resources';
+import { readAgentStartDefaults } from '../src/lib/local-storage-cache';
 import { selectedMessageMarkdown } from '../src/components/ai-gui/message-quote-markdown';
 import { authTokenAtom, runtimeAtom } from '../src/atoms/runtime';
 import { localProbeResultAtom } from '../src/atoms/local-probe';
@@ -37,7 +38,8 @@ import type {
   SessionMeta,
   SessionHistory,
   SessionInputBlock,
-  WorkspaceMcpServerMeta} from '@lody/shared';
+  WorkspaceMcpServerMeta,
+} from '@lody/shared';
 
 const scheduleMachine = vi.hoisted(() => ({ value: null as MachineMeta | null }));
 vi.mock('../src/hooks/use-resolved-machine-meta', () => ({
@@ -318,6 +320,7 @@ describe('SessionChatInputArea submission feedback', () => {
     getDefaultStore().set(sessionMetaCacheAtom, {});
     getDefaultStore().set(setWorkspaceContextAtom, { slug: null, workspaceId: null });
     vi.restoreAllMocks();
+    localStorage.removeItem('lody-mobile-keyboard-action');
     Reflect.deleteProperty(window, '__LODY_NATIVE__');
     Reflect.deleteProperty(window.navigator, 'userAgent');
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1024 });
@@ -396,6 +399,96 @@ describe('SessionChatInputArea submission feedback', () => {
     return composerIn(container!);
   }
 
+  it('edits a queued message in the composer and hands the stashed draft back', async () => {
+    const composerRef = createRef<SessionChatInputAreaHandle>();
+    const submitted: SessionInputBlock[][] = [];
+    let cancelled = 0;
+    const queueEdit = { position: 2, keptBlocks: [], onRemoveKeptBlock: () => undefined };
+    const props = (editing: boolean) => ({
+      composerRef,
+      onSendMessage: async (blocks: SessionInputBlock[]) => {
+        submitted.push(blocks);
+        return true;
+      },
+      overrides: {
+        initialInputText: 'My own unsent draft',
+        queueEdit: editing ? queueEdit : null,
+        onQueueEditCancel: () => {
+          cancelled += 1;
+        },
+      },
+    });
+    const sessionId = 'queue-edit-composer';
+    let textarea = await renderComposer({ sessionId, ...props(false) });
+    expect(textarea.value).toBe('My own unsent draft');
+
+    // Start: the draft steps aside, the row's text arrives, Send becomes Save + Cancel.
+    await act(async () => composerRef.current!.beginQueueEdit('Queued text to fix'));
+    textarea = await renderComposer({ sessionId, ...props(true) });
+    expect(textarea.value).toBe('Queued text to fix');
+    expect(container!.querySelector('[data-queue-edit-banner]')?.textContent).toContain(
+      'Editing queued message 2'
+    );
+    expect(container!.querySelector('button[aria-label="Send"]')).toBeNull();
+    expect(container!.querySelector('[data-testid="composer-queue-edit-save"]')).toBeTruthy();
+
+    // Escape cancels without sending and restores the draft.
+    await act(async () => {
+      textarea.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      );
+    });
+    expect(cancelled).toBe(1);
+    expect(submitted).toEqual([]);
+    textarea = await renderComposer({ sessionId, ...props(false) });
+    expect(textarea.value).toBe('My own unsent draft');
+
+    // Save: the edited text goes to the host, then the draft comes back.
+    await act(async () => composerRef.current!.beginQueueEdit('Queued text to fix'));
+    textarea = await renderComposer({ sessionId, ...props(true) });
+    await act(async () => textarea.edit('Queued text, fixed', 'Queued text, fixed'.length));
+    await act(async () => {
+      container!
+        .querySelector<HTMLButtonElement>('[data-testid="composer-queue-edit-save"]')!
+        .click();
+    });
+    expect(submitted).toEqual([
+      [expect.objectContaining({ type: 'text', text: 'Queued text, fixed' })],
+    ]);
+    textarea = await renderComposer({ sessionId, ...props(false) });
+    expect(textarea.value).toBe('My own unsent draft');
+  });
+
+  it('closes an open menu before Escape ends a queued edit', async () => {
+    const composerRef = createRef<SessionChatInputAreaHandle>();
+    let cancelled = 0;
+    const textarea = await renderComposer({
+      composerRef,
+      onSendMessage: async () => true,
+      overrides: {
+        initialInputText: '',
+        queueEdit: { position: 1, keptBlocks: [], onRemoveKeptBlock: () => undefined },
+        onQueueEditCancel: () => {
+          cancelled += 1;
+        },
+      },
+    });
+    const claimed = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
+    });
+    claimed.preventDefault();
+    await act(async () => textarea.dispatchEvent(claimed));
+    expect(cancelled).toBe(0);
+    await act(async () => {
+      textarea.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      );
+    });
+    expect(cancelled).toBe(1);
+  });
+
   it('retires the shown prompt suggestion once a sent message is accepted', async () => {
     const store = getDefaultStore();
     let publish: ((text: string | null) => void) | undefined;
@@ -453,6 +546,57 @@ describe('SessionChatInputArea submission feedback', () => {
     expect(hint()).toBeNull();
     await act(async () => publish?.('Open a PR'));
     expect(hint()?.textContent).toContain('Open a PR');
+  });
+
+  it('makes a permission picked inside a conversation the next new conversation default', async () => {
+    const send = async (sessionId: string, modeId: string) => {
+      const textarea = await renderComposer({
+        sessionId,
+        onSendMessage: async () => true,
+        overrides: {
+          session: {
+            id: sessionId,
+            userId: 'user-1',
+            machineId: 'machine-1',
+            agentConfigId: 'agent-learn',
+            cliType: 'builtin',
+            agentType: 'claude',
+            status: { type: 'idle' },
+            isArchived: false,
+            createdAt: '2026-11-26T00:00:00.000Z',
+          } as SessionMeta,
+          selectedModeId: modeId,
+          modeOptions: [
+            { value: 'default', label: 'Ask' },
+            { value: 'bypassPermissions', label: 'Full access' },
+            { value: 'plan', label: 'Plan' },
+          ],
+        },
+      });
+      await act(async () => {
+        textarea.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+        );
+      });
+    };
+    const startMode = () => readAgentStartDefaults({ id: 'agent-learn' as never })?.modeId;
+
+    await send('learn-full-access', 'bypassPermissions');
+    expect(startMode()).toBe('bypassPermissions');
+
+    // Plan is a one-turn choice and keeps the permission learned before it.
+    await send('learn-plan', 'plan');
+    expect(startMode()).toBe('bypassPermissions');
+
+    // A Role's values belong to the Role, not to the person's own defaults.
+    sessionAgentRoleState.control = {
+      items: [],
+      selectedRoleId: null,
+      onSelect: () => undefined,
+      turnSelection: { agentRoleId: 'role-1' as AgentRoleId, agentRoleRevision: 1 },
+    };
+    await send('learn-role', 'default');
+    expect(startMode()).toBe('bypassPermissions');
   });
 
   it('restores an archived conversation from the composer without losing its draft', async () => {
@@ -1491,7 +1635,8 @@ describe('SessionChatInputArea submission feedback', () => {
   );
 
   for (const mobilePlatform of ['mobile-browser', 'wide-native'] as const) {
-    function setMobilePlatform() {
+    function setMobilePlatform(returnKey: 'send' | 'default' = 'send') {
+      if (returnKey === 'send') localStorage.setItem('lody-mobile-keyboard-action', '"send"');
       let id = 0;
       const frames = new Map<number, FrameRequestCallback>();
       vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => {
@@ -1544,11 +1689,13 @@ describe('SessionChatInputArea submission feedback', () => {
       }
     );
     it(`keeps ${mobilePlatform} open if the user resumes editing before dismissal`, async () => {
-      const paint = setMobilePlatform();
+      const paint = setMobilePlatform('default');
       const acceptance = deferredBoolean();
       const textarea = await renderComposer({ onSendMessage: () => acceptance.promise });
       textarea.focus();
       await submit('keyboard');
+      expect(textarea.value).toContain('\n');
+      await submit('button');
       await act(async () => acceptance.resolve(true));
       textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true }));
       await paint();
@@ -2072,6 +2219,68 @@ describe('SessionChatInputArea submission feedback', () => {
       await act(async () => composerRef.current!.setInputText('set from elsewhere'));
       await act(async () => load.finish());
       expect(composer.value).toBe('set from elsewhere');
+    });
+
+    it('stops message recall at loadedFrom instead of walking unloaded sentinel slots', async () => {
+      const base = historyView();
+      const loadedFrom = 5;
+      const hydrated = new Set<number>([8]);
+      const probed: number[] = [];
+      const acquired: Array<[number, number]> = [];
+      const pagedView: ConversationView = {
+        ...base,
+        get turnCount() {
+          return base.turnCount;
+        },
+        get loadedFrom() {
+          return loadedFrom;
+        },
+        get hasMoreOlder() {
+          return true;
+        },
+        index: (i) => {
+          probed.push(i);
+          if (i < loadedFrom) {
+            return {
+              id: `__unloaded__:${i}`,
+              role: 'user',
+              timestamp: '',
+              itemCount: 0,
+            };
+          }
+          return base.index(i);
+        },
+        isHydrated: (i) => hydrated.has(i),
+        turn: (i) => (hydrated.has(i) ? base.turn(i) : undefined),
+        acquireRange: (from, to) => {
+          acquired.push([from, to]);
+          for (let i = from; i < to; i += 1) hydrated.add(i);
+          return { ready: Promise.resolve(), release: () => undefined };
+        },
+      };
+      const composer = await renderRecall(pagedView);
+      composer.focus();
+
+      expect((await press(composer, 'ArrowUp')).defaultPrevented).toBe(true);
+      expect(composer.value).toBe('latest question');
+      expect(acquired).toEqual([[loadedFrom, 8]]);
+      expect((await press(composer, 'ArrowUp')).defaultPrevented).toBe(true);
+      expect(composer.value).toBe('latest question');
+      expect(probed.every((i) => i >= loadedFrom)).toBe(true);
+      expect(acquired.every(([from]) => from >= loadedFrom)).toBe(true);
+
+      const tailOnlyAssistant: ConversationView = {
+        ...pagedView,
+        get loadedFrom() {
+          return 8;
+        },
+      };
+      probed.length = 0;
+      const emptyComposer = await renderRecall(tailOnlyAssistant);
+      emptyComposer.focus();
+      expect((await press(emptyComposer, 'ArrowUp')).defaultPrevented).toBe(true);
+      expect(emptyComposer.value).toBe('');
+      expect(probed.every((i) => i >= 8)).toBe(true);
     });
   });
 });

@@ -56,9 +56,7 @@ export type SessionSendProgress = {
 };
 
 /** One held message's own status, for surfaces that list messages separately. */
-export function deriveSessionSendProgress(
-  send: PendingSessionSend
-): SessionSendProgress {
+export function deriveSessionSendProgress(send: PendingSessionSend): SessionSendProgress {
   const { totalBytes, sentBytes } = sendBytes(send);
   return {
     state: send.error ? 'failed' : 'sending',
@@ -91,6 +89,17 @@ export function selectPendingQueueSends(
   return sends.filter(
     (send) => send.sessionId === sessionId && isQueueBoundSend(send) && !queuedTurnIds.has(send.id)
   );
+}
+
+/** Held composer edits of existing rows in this conversation, by row `cid`. */
+export function selectPendingQueueEdits(
+  sends: readonly PendingSessionSend[],
+  sessionId: string
+): ReadonlyMap<string, PendingSessionSend> {
+  const edits = new Map<string, PendingSessionSend>();
+  for (const send of sends)
+    if (send.sessionId === sessionId && send.queueReplace) edits.set(send.queueReplace.cid, send);
+  return edits;
 }
 
 export function deriveSessionSendStatuses(

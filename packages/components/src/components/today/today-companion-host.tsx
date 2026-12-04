@@ -1,7 +1,6 @@
 import { useAtomValue, useStore } from 'jotai';
 import { useEffect, useState } from 'react';
 import { createPortal, flushSync } from 'react-dom';
-import { todayFeatureEnabledAtom } from '@/atoms/settings';
 import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
 import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
 import { getIpcServices } from '@/lib/electron-ipc-client';
@@ -29,15 +28,20 @@ export function TodayCompanionHost() {
     const open = (event: Event) => {
       const target = (event as CustomEvent<TodayDesktopTarget>).detail;
       const runtime = store.get(activeWorkspaceRuntimeAtom);
-      if (!target || !store.get(todayFeatureEnabledAtom) || !runtime ||
-          runtime.workspaceSlug !== target.workspace ||
-          runtime.workspaceId !== store.get(currentWorkspaceIdAtom)) return;
+      if (
+        !target ||
+        !runtime ||
+        runtime.workspaceSlug !== target.workspace ||
+        runtime.workspaceId !== store.get(currentWorkspaceIdAtom)
+      )
+        return;
       event.preventDefault();
       if (opening) return;
       opening = true;
       const stillBound = () =>
-        active && runtime === store.get(activeWorkspaceRuntimeAtom) &&
-        runtime.workspaceId === store.get(currentWorkspaceIdAtom) && store.get(todayFeatureEnabledAtom);
+        active &&
+        runtime === store.get(activeWorkspaceRuntimeAtom) &&
+        runtime.workspaceId === store.get(currentWorkspaceIdAtom);
       void (async () => {
         const name = await app.prepareTodayCompanion(target);
         if (!name || !stillBound()) return;
@@ -49,15 +53,24 @@ export function TodayCompanionHost() {
           return;
         }
         ownedWindow = popup;
-        popup.addEventListener('pagehide', () => {
-          if (ownedWindow === popup) ownedWindow = null;
-          if (active) flushSync(() => setCompanion((value) => value?.window === popup ? null : value));
-        }, { once: true });
+        popup.addEventListener(
+          'pagehide',
+          () => {
+            if (ownedWindow === popup) ownedWindow = null;
+            if (active)
+              flushSync(() => setCompanion((value) => (value?.window === popup ? null : value)));
+          },
+          { once: true }
+        );
         setCompanion({ name, window: popup, runtime, target, Surface });
-      })().catch(async (error: unknown) => {
-        console.error(error);
-        if (stillBound()) await app.openTodayWindow(target).catch(console.error);
-      }).finally(() => { opening = false; });
+      })()
+        .catch(async (error: unknown) => {
+          console.error(error);
+          if (stillBound()) await app.openTodayWindow(target).catch(console.error);
+        })
+        .finally(() => {
+          opening = false;
+        });
     };
 
     const unmountBeforeHandoff = () => {
@@ -80,8 +93,7 @@ export function TodayCompanionHost() {
 function BoundTodayCompanion({ companion }: { companion: Companion }) {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
-  const enabled = useAtomValue(todayFeatureEnabledAtom);
-  const valid = enabled && runtime === companion.runtime && workspaceId === runtime.workspaceId;
+  const valid = runtime === companion.runtime && workspaceId === runtime.workspaceId;
 
   useEffect(() => {
     if (!valid) companion.window.close();
@@ -90,7 +102,11 @@ function BoundTodayCompanion({ companion }: { companion: Companion }) {
   if (!valid || companion.window.closed) return null;
   return createPortal(
     <WorkspaceRouteTargetProvider slug={companion.runtime.workspaceSlug}>
-      <companion.Surface name={companion.name} popup={companion.window} initialTarget={companion.target} />
+      <companion.Surface
+        name={companion.name}
+        popup={companion.window}
+        initialTarget={companion.target}
+      />
     </WorkspaceRouteTargetProvider>,
     companion.window.document.body
   );

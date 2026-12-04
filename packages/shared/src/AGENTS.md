@@ -19,11 +19,32 @@ Parent contracts apply. Before changing MCP catalog serialization, also read
   into another user's vault or claiming to erase CRDT history.
 - Keep local authentication DTOs separate from workspace catalog DTOs. Never add a
   workspace/remote RPC fallback for authentication configuration or tokens.
+- Each official MCP template is one self-contained entry (connection, sign-in, every
+  language's description, logo); surfaces derive everything from the list, so adding
+  a service never needs per-surface keys or counts.
+- Official MCP templates (`official-mcp-catalog.ts`) only seed ordinary catalog rows;
+  rows never carry a template id, and surfaces recognise them by endpoint. Machine Flock
+  `mcpReadiness` rows hold the machine owner's latest observation (state, tool count,
+  connection fingerprint, time) and nothing else: no token, header, URL, authorization
+  link or account. The only reader, `getMachineFlockMcpReadiness`, takes the entry and
+  ignores a row whose fingerprint no longer matches its connection.
 
 - MCP settings consumers save definitions before authorization and use only supported
   local-daemon authentication RPC. Private values never enter catalog writes; only an
   explicit authorization action opens the browser. Cancel owned attempts on editor
   disposal, fence late replies, and omit the scope helper line.
+
+## Sorbet store mirror rows
+
+- `machine-flock.ts` `sorbetStore` rows (`credentials`, `providers`, `models`) publish what
+  a machine's daemon read from its own Sorbet store, so a client without Machine RPC can
+  draw its Providers. Descriptors only, never a secret; the rows carry no config id because
+  one store serves every config, and the machine's own doc supplies the machine half of the
+  key. Writers replace a whole family so a deletion converges; a reader treats a missing
+  family as unpublished, never as empty, and keeps each family's `mirroredAt` honest.
+  Sorbet's control facade has no change notification, so the daemon re-reads after every
+  store RPC write, on a five-minute probe, and at start; `mirroredAt` is the honest
+  staleness bound of any row.
 
 ## Encrypted feature RPC
 
@@ -97,6 +118,7 @@ entry carries its signed `e2eeIntent`. Read grants cannot authorize either write
   durable history shapes.
 - ACP extension dictionaries retain declared `_meta`/extension keys; closed
   execution configuration still selects declared fields.
+- `resolveSessionAcpTargetId` never returns `pendingAcpFork` (prevents resume/archive hijacking parent threads); use `resolveForkableAcpOrigin` for native fork and `resolveSessionAcpIdentity` for dispatch mode.
 
 ## ACP history application (acp/history-apply.ts)
 
@@ -114,3 +136,5 @@ entry carries its signed `e2eeIntent`. Read grants cannot authorize either write
 - rawOutput shapes are per-provider payload quirks (Codex aggregated output,
   Claude Code string output for search tools, Pi truncated flag); treat shape
   detection as best-effort and prefer explicit fields over guesses.
+
+See [agent-domain contracts](agent-domain/AGENTS.md) for the protocol-neutral subpath.

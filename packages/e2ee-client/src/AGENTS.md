@@ -22,3 +22,9 @@ history shows lost fails as access loss and is never restored onto.
 Remote CLI pairing requires an active non-guest personal device and the retained
 verified ledger. Persist command and admission originals per installation before
 network dispatch; retries reuse them and terminal retirement archives them.
+
+Shared whole-vault replacement (`vault-replacement.ts`) owns one-step creation,
+crash-resumable continuation (unlocking `state.replacing` only), unlock-free
+abandonment, and persistent `methods-summary` reads across desktop, Web and mobile.
+Any unreadable pin/identity or non-access-loss workspace error fails closed before
+calling `finish`.

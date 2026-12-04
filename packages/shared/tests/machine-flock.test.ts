@@ -9,18 +9,25 @@ import {
   getMachineFlockAgentConfigs,
   getMachineFlockBuiltinAgentOptOuts,
   getMachineFlockLocalProjects,
+  getMachineFlockMcpReadiness,
   getMachineFlockRateLimits,
+  getMachineFlockSorbetStore,
   getSessionLaunchConfigLegacyFields,
   machineFlockKeys,
   readMachineFlockRowsFromFlock,
   serializeMachineFlockKey,
+  SORBET_MIRROR_STAMP_RENEWAL_MS,
   writeAcpModelConfigOptionsToFlock,
   writeAgentConfigToFlock,
   writeMachineFlockRowToFlock,
+  writeMcpReadinessToFlock,
+  writeSorbetStoreMirrorToFlock,
   type AgentConfigMeta,
   type MachineFlockKey,
   type MachineFlockWritableFlock,
+  type SorbetStoreMirror,
 } from '../src/machine-flock';
+import { mcpConnectionFingerprint } from '../src/mcp-readiness';
 import {
   getRateLimitEntryKey,
   parseRateLimitEntryKey,
@@ -28,6 +35,7 @@ import {
   withAgentSessionDefaults,
   type AgentConfigId,
   type LocalProjectId,
+  type McpServerId,
   type MachineId,
   type SessionId,
   type SessionLegacyMetaFields,
@@ -546,6 +554,15 @@ describe('machine Flock helpers', () => {
       env: {},
       sessionDefaults: 'not an object',
     });
+    flock.set(machineFlockKeys.agentConfig('claude' as AgentConfigId), {
+      id: 'claude',
+      machineId: 'machine-1',
+      name: 'Claude',
+      cliType: 'builtin',
+      agentType: 'claude',
+      env: {},
+      sessionDefaults: { modeId: 'bypassPermissions', configOptionValues: {} },
+    });
 
     const configs = getMachineFlockAgentConfigs(
       readMachineFlockRowsFromFlock(flock, { families: ['agentConfig'] })
@@ -574,6 +591,11 @@ describe('machine Flock helpers', () => {
     });
     expect(configs['other' as AgentConfigId]?.name).toBe('Other');
     expect(configs['other' as AgentConfigId]?.sessionDefaults).toBeUndefined();
+    // A mode-based agent's default permission is the only value it stores.
+    expect(configs['claude' as AgentConfigId]?.sessionDefaults).toEqual({
+      modeId: 'bypassPermissions',
+      configOptionValues: {},
+    });
   });
 
   it('round-trips arbitrary ACP provider names through scoped quota rows', () => {
@@ -836,5 +858,201 @@ describe('rate limit entry keys and legacy persistence migrations', () => {
       expect(isLegacyPiProvider(value)).toBe(false);
       expect(migratePiProvider(value)).toBeUndefined();
     }
+  });
+});
+
+describe('Sorbet store mirror rows', () => {
+  const mirror: SorbetStoreMirror = {
+    credentials: [{ providerId: 'anthropic', type: 'oauth' }],
+    providers: [
+      {
+        id: 'gateway',
+        name: 'Acme Gateway',
+        protocol: 'openai-completions',
+        baseUrl: 'https://gateway.example.com/v1',
+        models: [{ id: 'meridian' }],
+      },
+    ],
+    models: [
+      {
+        selector: 'gateway/meridian',
+        providerId: 'gateway',
+        modelId: 'meridian',
+        displayName: 'Meridian',
+      },
+    ],
+  };
+
+  it('writes every family in one commit so a reader never sees half a read', () => {
+    const flock = new FakeMachineFlock();
+
+    expect(writeSorbetStoreMirrorToFlock(flock, mirror, 1_000)).toBe(true);
+
+    expect(flock.commits).toBe(1);
+    const store = getMachineFlockSorbetStore(
+      readMachineFlockRowsFromFlock(flock, { families: ['sorbetStore'] })
+    );
+    expect(store.credentials).toEqual({
+      v: 1,
+      mirroredAt: 1_000,
+      credentials: [{ providerId: 'anthropic', type: 'oauth' }],
+    });
+    expect(store.providers?.providers.map((provider) => provider.id)).toEqual(['gateway']);
+    expect(store.models?.models.map((model) => model.selector)).toEqual(['gateway/meridian']);
+  });
+
+  it('drops a provider the machine no longer has instead of leaving its row behind', () => {
+    const flock = new FakeMachineFlock();
+    writeSorbetStoreMirrorToFlock(flock, mirror, 1_000);
+
+    const withoutGateway: SorbetStoreMirror = {
+      ...mirror,
+      providers: [],
+      models: [],
+    };
+    expect(writeSorbetStoreMirrorToFlock(flock, withoutGateway, 2_000)).toBe(true);
+
+    const store = getMachineFlockSorbetStore(
+      readMachineFlockRowsFromFlock(flock, { families: ['sorbetStore'] })
+    );
+    expect(store.providers?.providers).toEqual([]);
+    expect(store.models?.models).toEqual([]);
+    expect(store.providers?.mirroredAt).toBe(2_000);
+  });
+
+  it('keeps an unchanged read without a write, then renews its stamp once it is old', () => {
+    const flock = new FakeMachineFlock();
+    writeSorbetStoreMirrorToFlock(flock, mirror, 1_000);
+    flock.commits = 0;
+
+    expect(writeSorbetStoreMirrorToFlock(flock, mirror, 2_000)).toBe(false);
+    expect(flock.commits).toBe(0);
+
+    const renewed = 1_000 + SORBET_MIRROR_STAMP_RENEWAL_MS;
+    expect(writeSorbetStoreMirrorToFlock(flock, mirror, renewed)).toBe(true);
+    const store = getMachineFlockSorbetStore(
+      readMachineFlockRowsFromFlock(flock, { families: ['sorbetStore'] })
+    );
+    expect(store.credentials?.mirroredAt).toBe(renewed);
+  });
+
+  it('drops a mirror row it cannot read rather than presenting part of it', () => {
+    const flock = new FakeMachineFlock();
+    flock.set(machineFlockKeys.sorbetStoreProviders(), {
+      v: 1,
+      mirroredAt: 1_000,
+      providers: [{ id: 'gateway', name: 'Acme Gateway', protocol: 'unknown-wire' }],
+    });
+    flock.set(machineFlockKeys.sorbetStoreCredentials(), {
+      v: 1,
+      mirroredAt: 1_000,
+      credentials: [{ providerId: 'anthropic', type: 'oauth' }],
+    });
+
+    const store = getMachineFlockSorbetStore(readMachineFlockRowsFromFlock(flock));
+    expect(store.credentials?.credentials).toEqual([{ providerId: 'anthropic', type: 'oauth' }]);
+    expect(store.providers).toBeUndefined();
+  });
+
+  it('keeps a credential descriptor to the pair the store publishes, never more', () => {
+    const flock = new FakeMachineFlock();
+    flock.set(machineFlockKeys.sorbetStoreCredentials(), {
+      v: 1,
+      mirroredAt: 1_000,
+      credentials: [{ providerId: 'anthropic', type: 'oauth', apiKey: 'synthetic-secret' }],
+    });
+
+    const store = getMachineFlockSorbetStore(readMachineFlockRowsFromFlock(flock));
+    expect(store.credentials?.credentials).toEqual([{ providerId: 'anthropic', type: 'oauth' }]);
+    expect(JSON.stringify(store.credentials)).not.toContain('synthetic-secret');
+  });
+});
+
+describe('MCP readiness rows', () => {
+  const id = 'mcp-1' as McpServerId;
+  const server = {
+    id,
+    connection: { transport: 'http' as const, url: 'https://resource.example/mcp' },
+  };
+  const fingerprint = mcpConnectionFingerprint(server.connection);
+  const readiness = (state: 'ready' | 'authorization_required', observedAt: number) => ({
+    v: 1 as const,
+    fingerprint,
+    state,
+    ...(state === 'ready' ? { toolCount: 3 } : {}),
+    observedAt,
+  });
+
+  it('keeps an unchanged observation and records a changed one', () => {
+    const flock = new FakeMachineFlock();
+    expect(writeMcpReadinessToFlock(flock, id, readiness('ready', 1), 1)).toBe(true);
+    expect(writeMcpReadinessToFlock(flock, id, readiness('ready', 2), 2)).toBe(false);
+    expect(
+      writeMcpReadinessToFlock(flock, id, readiness('ready', 1 + 60 * 60_000), 1 + 60 * 60_000)
+    ).toBe(true);
+    expect(writeMcpReadinessToFlock(flock, id, readiness('authorization_required', 3), 3)).toBe(
+      true
+    );
+    const rows = readMachineFlockRowsFromFlock(flock, { families: ['mcpReadiness'] });
+    expect(getMachineFlockMcpReadiness(rows, server)).toMatchObject({
+      state: 'authorization_required',
+    });
+  });
+
+  it('ignores an observation made with a connection the entry no longer has', () => {
+    const flock = new FakeMachineFlock();
+    writeMcpReadinessToFlock(flock, id, readiness('ready', 1), 1);
+    const rows = readMachineFlockRowsFromFlock(flock);
+    expect(getMachineFlockMcpReadiness(rows, server)?.state).toBe('ready');
+    const edited = {
+      id,
+      connection: { transport: 'http' as const, url: 'https://resource.example/mcp?x=1' },
+    };
+    expect(getMachineFlockMcpReadiness(rows, edited)).toBeUndefined();
+  });
+
+  it('keeps a tool listing when a later status read only finds a sign-in', () => {
+    const flock = new FakeMachineFlock();
+    writeMcpReadinessToFlock(flock, id, readiness('ready', 1), 1);
+    expect(
+      writeMcpReadinessToFlock(
+        flock,
+        id,
+        { v: 1, fingerprint, state: 'authorized', observedAt: 2 },
+        2
+      )
+    ).toBe(false);
+    writeMcpReadinessToFlock(flock, id, readiness('authorization_required', 3), 3);
+    expect(
+      writeMcpReadinessToFlock(
+        flock,
+        id,
+        { v: 1, fingerprint, state: 'authorized', observedAt: 4 },
+        4
+      )
+    ).toBe(true);
+    expect(getMachineFlockMcpReadiness(readMachineFlockRowsFromFlock(flock), server)?.state).toBe(
+      'authorized'
+    );
+  });
+
+  it('drops rows carrying anything beyond the credential-free summary', () => {
+    const flock = new FakeMachineFlock();
+    flock.set(machineFlockKeys.mcpReadiness(id), {
+      ...readiness('ready', 1),
+      authorizationUrl: 'https://issuer.example/authorize',
+    });
+    flock.set(machineFlockKeys.mcpReadiness('mcp-2' as McpServerId), {
+      ...readiness('ready', 1),
+      state: 'signed_in_as_alice',
+    });
+    const rows = readMachineFlockRowsFromFlock(flock);
+    expect(getMachineFlockMcpReadiness(rows, server)).toBeUndefined();
+    expect(
+      getMachineFlockMcpReadiness(rows, { ...server, id: 'mcp-2' as McpServerId })
+    ).toBeUndefined();
+    expect(() =>
+      writeMcpReadinessToFlock(flock, id, { ...readiness('ready', 1), token: 'secret' } as never, 1)
+    ).toThrow();
   });
 });

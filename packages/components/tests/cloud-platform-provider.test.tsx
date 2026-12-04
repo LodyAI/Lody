@@ -125,9 +125,20 @@ import { initI18n } from '@/i18n';
 import { MachineSharingController } from '@/components/settings/e2ee/machine-sharing-settings';
 import { CloudPlatformProvider as CloudProvider } from '@/providers/cloud-platform-provider';
 import { AuthenticatedConvexContext } from '@/hooks/use-authenticated-convex';
-import { createCloudE2eeWorkspaces } from '@/providers/cloud-e2ee-workspaces';
+import {
+  E2EE_WORKSPACE_ACTION_TIMEOUT_MS,
+  E2eeActionTimeoutError,
+  createCloudE2eeWorkspaces,
+} from '@/providers/cloud-e2ee-workspaces';
 import { useE2eeAccountId } from '@/lib/e2ee-account';
-import { readAuthBootstrapSnapshot, writeStoredAuthToken } from '@/lib/auth-bootstrap';
+import {
+  clearAuthBootstrapSnapshot,
+  readAuthBootstrapSnapshot,
+  writeAuthBootstrapSnapshot,
+  writeStoredAuthToken,
+} from '@/lib/auth-bootstrap';
+import { authorizePlaintextAttachmentUpload } from '@/lib/attachment-workspace-access';
+import { retainWorkspaceModeProof } from '@/lib/e2ee-workspace-storage';
 
 function CloudPlatformProvider({
   children,
@@ -222,6 +233,24 @@ describe('CloudPlatformProvider', () => {
     );
     expect(seen.at(-1)!.identity.session.get()).toEqual({ status: 'unauthenticated' });
     expect(seen.at(-1)!.e2eeWorkspaces!.runtime).toBeUndefined();
+  });
+
+  it('tolerates a session payload whose user is null during sign-in without throwing', async () => {
+    fixture.session = {
+      data: { user: null as unknown as { id: string; email: string; name: string; image: null } },
+      isPending: false,
+      isRetrying: false,
+      isOptimistic: false,
+    };
+    await render();
+    expect(seen.at(-1)!.identity.session.get()).toEqual({ status: 'unauthenticated' });
+
+    refetch('A');
+    await render();
+    expect(seen.at(-1)!.identity.session.get()).toMatchObject({
+      status: 'authenticated',
+      user: { id: 'user-a' },
+    });
   });
 
   it('accepts deletion only after the dedicated action confirms the requested workspace', async () => {
@@ -862,6 +891,118 @@ describe('CloudPlatformProvider', () => {
     expect(container.textContent).toBe('unauthenticated:null:null');
     expect(acceptedBearers.length).toBe(beforeLogout);
   });
+
+  it('admits plaintext attachments during optimistic mobile startup from retained proof or session refetch', async () => {
+    const user = { id: 'user-a', email: 'a@example.com', name: 'A', image: null };
+    fixture.organization = {
+      organizations: [{ id: 'workspace-a', name: 'A', slug: 'a' }],
+      activeOrganization: { id: 'workspace-a' },
+      role: 'owner',
+      error: null,
+      activateOrganization: async () => {},
+      refetchActiveOrganization: async () => {},
+      refetchOrganizations: async () => {},
+      updateOrganization: async () => null,
+      createOrganization: async () => null,
+    };
+    fixture.cloudClient.query = async (reference, args) => {
+      if (getFunctionName(reference) === 'e2eeWorkspaces:describe') {
+        const { workspaceId } = args as { workspaceId: string };
+        return { workspaceId, contentMode: 'plaintext', contentModeVersion: 1 };
+      }
+      throw new Error(`unexpected query ${getFunctionName(reference)}`);
+    };
+    const refetchReady = Promise.withResolvers<void>();
+    fixture.session = {
+      data: { user },
+      isPending: false,
+      isRetrying: false,
+      isOptimistic: true,
+      confirmedUnauthenticated: false,
+      refetch: async () => {
+        refetchReady.resolve();
+      },
+    };
+    await act(async () => {
+      root.render(createElement(CloudPlatformProvider, null, createElement(Probe)));
+    });
+    expect(seen.at(-1)!.identity.session.get()).toEqual({ status: 'loading' });
+
+    retainWorkspaceModeProof(localStorage, user.id, 'a', {
+      workspaceId: 'workspace-cached',
+      contentMode: 'plaintext',
+      contentModeVersion: 1,
+    });
+    await expect(
+      authorizePlaintextAttachmentUpload('workspace-cached', undefined, user.id)
+    ).resolves.toBeUndefined();
+
+    const uncached = authorizePlaintextAttachmentUpload('workspace-a', undefined, user.id);
+    await refetchReady.promise;
+    fixture.session = { data: { user }, isPending: false, isRetrying: false, isOptimistic: false };
+    await act(async () => {
+      root.render(createElement(CloudPlatformProvider, null, createElement(Probe)));
+    });
+    await expect(uncached).resolves.toBeUndefined();
+
+    writeAuthBootstrapSnapshot({ id: user.id, email: user.email, name: user.name });
+    try {
+      let uncertainRefetchCalls = 0;
+      const uncachedUncertainRefetch = Promise.withResolvers<void>();
+      fixture.session = {
+        data: null,
+        error: new Error('network offline'),
+        hasLocalToken: true,
+        isPending: false,
+        isRetrying: false,
+        isOptimistic: false,
+        confirmedUnauthenticated: false,
+        refetch: async () => {
+          uncertainRefetchCalls += 1;
+          if (uncertainRefetchCalls >= 2) {
+            uncachedUncertainRefetch.resolve();
+          }
+        },
+      };
+      await act(async () => {
+        root.render(createElement(CloudPlatformProvider, null, createElement(Probe)));
+      });
+      expect(seen.at(-1)!.identity.session.get()).toEqual({
+        status: 'unauthenticated',
+        uncertain: true,
+      });
+
+      await expect(
+        authorizePlaintextAttachmentUpload('workspace-cached', undefined, user.id)
+      ).resolves.toBeUndefined();
+
+      const uncachedUncertain = authorizePlaintextAttachmentUpload(
+        'workspace-uncached',
+        undefined,
+        user.id
+      );
+      await uncachedUncertainRefetch.promise;
+      fixture.cloudClient.query = async () => ({
+        workspaceId: 'workspace-uncached',
+        contentMode: 'plaintext',
+        contentModeVersion: 1,
+      });
+      fixture.session = {
+        data: { user },
+        hasLocalToken: true,
+        isPending: false,
+        isRetrying: false,
+        isOptimistic: false,
+        confirmedUnauthenticated: false,
+      };
+      await act(async () => {
+        root.render(createElement(CloudPlatformProvider, null, createElement(Probe)));
+      });
+      await expect(uncachedUncertain).resolves.toBeUndefined();
+    } finally {
+      clearAuthBootstrapSnapshot();
+    }
+  });
 });
 
 describe('cloud E2EE creation ownership', () => {
@@ -1456,5 +1597,77 @@ describe('cloud authentication request lifecycle', () => {
     reply = 'allowed';
     await expect(action({})).resolves.toBe('allowed');
     expect(recovery).not.toHaveBeenCalled();
+  });
+});
+
+describe('createCloudE2eeWorkspaces bounded action timeout', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('bounds hung create and deleteWorkspace actions and absorbs late rejections', async () => {
+    vi.useFakeTimers();
+    const hungCreate = Promise.withResolvers<never>();
+    const hungDelete = Promise.withResolvers<never>();
+    const hash = 'ab'.repeat(32);
+    const port = createCloudE2eeWorkspaces({
+      session: () => ({
+        status: 'authenticated',
+        user: { id: 'account-a', email: 'a@example.com', name: 'A', image: null },
+      }),
+      prepareCreation: async (input) => ({
+        ...input,
+        genesisRecordHex: 'aa',
+        genesisHashHex: hash,
+        deviceCredentialHash: 'ee',
+      }),
+      remote: {
+        create: () => hungCreate.promise,
+        deleteWorkspace: () => hungDelete.promise,
+        describe: unexpectedE2eeWorkspaceOperation,
+        history: unexpectedE2eeWorkspaceOperation,
+      },
+      refreshWorkspaces: async () => {},
+    });
+
+    const prepared = await port.prepareCreation!({
+      accountId: 'account-a',
+      requestId: 'req-timeout',
+      name: 'Private',
+      slug: 'private',
+    });
+
+    const createAttempt = port.create({
+      accountId: 'account-a',
+      requestId: 'req-timeout',
+      name: 'Private',
+      slug: 'private',
+      genesisRecordHex: prepared.genesisRecordHex,
+      deviceCredentialHash: prepared.deviceCredentialHash,
+      developerMode: true,
+    });
+    const deleteAttempt = port.deleteWorkspace({ workspaceId: 'ws-timeout' });
+    // Attach catch handlers before advancing fake timers to avoid transient unhandled rejections.
+    const createOutcome = createAttempt.then(
+      () => null,
+      (error) => error
+    );
+    const deleteOutcome = deleteAttempt.then(
+      () => null,
+      (error) => error
+    );
+
+    await vi.advanceTimersByTimeAsync(E2EE_WORKSPACE_ACTION_TIMEOUT_MS);
+
+    const [createError, deleteError] = await Promise.all([createOutcome, deleteOutcome]);
+    expect(createError).toBeInstanceOf(E2eeActionTimeoutError);
+    expect((createError as E2eeActionTimeoutError).code).toBe('e2ee_timeout');
+    expect(deleteError).toBeInstanceOf(E2eeActionTimeoutError);
+    expect((deleteError as E2eeActionTimeoutError).code).toBe('e2ee_timeout');
+
+    // Late rejections from the half-open transport must not surface as unhandled rejections.
+    hungCreate.reject(new Error('late socket close'));
+    hungDelete.reject(new Error('late socket close'));
+    await Promise.resolve();
   });
 });

@@ -443,7 +443,7 @@ describe('SessionManager identity preflight', () => {
       const directory = mkdtempSync(path.join(os.tmpdir(), 'lody-identity-preflight-'));
       vi.stubEnv('LODY_DATA_DIR', directory);
       const entered = Promise.withResolvers<void>();
-      const answer = Promise.withResolvers<{ personalEnabled: boolean }>();
+      const answer = Promise.withResolvers<{ id: string; name: string; email: string } | null>();
       const doc = createWorkspaceDocument();
       let persistedId: string | undefined;
       vi.mocked(doc.getOrCreateSessionDoc).mockResolvedValue({
@@ -453,6 +453,13 @@ describe('SessionManager identity preflight', () => {
           persistedId = id;
         },
       } as never);
+      let resolveWorkspaceUserImpl = () => {
+        if (!vi.isFakeTimers())
+          vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+        entered.resolve();
+        return mode === 'rejection' ? Promise.reject(new Error('offline')) : answer.promise;
+      };
+      const baseCloudPort = createTestCloudPort();
       const manager = new SessionManager(
         createSilentLogger(),
         'token',
@@ -460,24 +467,21 @@ describe('SessionManager identity preflight', () => {
         'workspace-1',
         doc,
         {
-          cloudPort: createTestCloudPort(),
+          cloudPort: {
+            ...baseCloudPort,
+            access: {
+              ...baseCloudPort.access,
+              resolveWorkspaceUser: () => resolveWorkspaceUserImpl(),
+            },
+          },
           sessionSandboxFactory: async () => createSandbox(),
         }
       );
-      Object.assign(manager, {
-        githubTokenManager: {
-          getCredentialPolicy: () => {
-            if (!vi.isFakeTimers())
-              vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
-            entered.resolve();
-            return mode === 'rejection' ? Promise.reject(new Error('offline')) : answer.promise;
-          },
-        },
-      });
-      // Keep this fixture on native credentials; it exercises the real manager
-      // startup and identity policy, not the unrelated credential broker.
+      // Keep this fixture on native credentials with a non-owner requester so
+      // startup always exercises the bounded cloud account-profile lookup.
       const config: SessionConfig = {
         ...createConfig('identity-preflight'),
+        requesterUserId: 'user-2',
         assumeDocExisting: true,
         agentCliType: 'custom',
         agentType: 'custom-fixture',
@@ -504,31 +508,30 @@ describe('SessionManager identity preflight', () => {
           else await manager.requestSessionTerminate(config.sessionId!);
           vi.useRealTimers();
           expect(await outcome).toHaveProperty('error');
-          answer.resolve({ personalEnabled: true });
+          answer.resolve({ id: 'user-2', name: 'Late User', email: 'late@example.com' });
           await answer.promise;
           expect(launched).toBe(false);
           expect(persistedId).toBeUndefined();
           expect(manager.getSession(config.sessionId!)).toBeNull();
           expect(manager.getPendingSession(config.sessionId!)).toBeNull();
           // A new attempt for the same Session must have an independent lifetime.
-          Object.assign(manager, {
-            githubTokenManager: { getCredentialPolicy: async () => ({ personalEnabled: false }) },
-          });
+          resolveWorkspaceUserImpl = () =>
+            Promise.resolve({ id: 'user-2', name: 'Teammate', email: 'teammate@example.com' });
           const replacement = await manager.createSession({ ...config });
           expect(manager.getSession(config.sessionId!)).toBe(replacement);
           expect(persistedId).toBe('fixture-acp');
           await replacement.terminate(true);
         } else {
-          await vi.advanceTimersByTimeAsync(6_000);
+          await vi.advanceTimersByTimeAsync(3_000);
           vi.useRealTimers();
           const result = await outcome;
           if (!('session' in result)) throw result.error;
           expect(launched).toBe(true);
           expect(persistedId).toBe('fixture-acp');
-          const identity = result.session.getGitIdentityForUser('user-1');
-          answer.resolve({ personalEnabled: true });
+          const identity = result.session.getGitIdentityForUser('user-2');
+          answer.resolve({ id: 'user-2', name: 'Late User', email: 'late@example.com' });
           await answer.promise;
-          expect(result.session.getGitIdentityForUser('user-1')).toEqual(identity);
+          expect(result.session.getGitIdentityForUser('user-2')).toEqual(identity);
           await result.session.terminate(true);
         }
       } finally {

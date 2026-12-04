@@ -9,6 +9,7 @@ import { createStaticStore, type PlatformProvider } from '@lody/platform';
 import { PlatformContext } from '@lody/platform/react';
 import {
   getSessionRoomId,
+  type RoostHistorySyncState,
   type SessionHistory,
   type SessionId,
   type WorkspaceId,
@@ -23,6 +24,10 @@ import {
   SessionHistoryReader,
   SessionHistoryView,
 } from '../src/components/sessions/session-history-reader';
+import {
+  WINDOW_DRAG_REGION_CLASS,
+  WINDOWS_CAPTION_PAD_CLASS,
+} from '../src/ui/window-drag-region';
 import { initI18n } from '../src/i18n';
 import { TEST_CLOUD_PLATFORM } from './test-platform';
 
@@ -49,6 +54,9 @@ vi.mock('../src/components/ai-gui', () => ({
   default: ({ sessionId }: { sessionId: string }) => <div data-history-stream={sessionId} />,
 }));
 vi.mock('../src/lib/toast', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
+vi.mock('../src/hooks/use-machine-online-status', () => ({
+  useMachineOnlineStatus: () => machineStatus,
+}));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const sessionId = 'owner-history' as SessionId;
@@ -77,6 +85,8 @@ const writes: string[] = [];
 let machineOperations = 0;
 let activeReaders = 0;
 let documentAcquisitions = 0;
+let machineStatus: 'unknown' | 'offline';
+let historySync: RoostHistorySyncState | undefined;
 let syncState: 'syncing' | 'synced' = 'synced';
 const syncListeners = new Set<(state: typeof syncState) => void>();
 const platform: PlatformProvider = {
@@ -92,6 +102,8 @@ beforeEach(async () => {
   machineOperations = 0;
   activeReaders = 0;
   documentAcquisitions = 0;
+  machineStatus = 'unknown';
+  historySync = undefined;
   syncState = 'synced';
   syncListeners.clear();
   view = createConversationViewFromHistory({
@@ -101,12 +113,14 @@ beforeEach(async () => {
   });
   const state = { session: { id: sessionId }, mq: [] };
   const sessionStore = {
+    sessionId,
     doc: {},
     get history() {
       return view;
     },
     getState: () => state,
     getSyncState: () => syncState,
+    getHistorySync: () => historySync,
     subscribe: () => () => {},
     subscribeSyncState: (listener: (next: typeof syncState) => void) => {
       syncListeners.add(listener);
@@ -224,6 +238,32 @@ async function selectCopy() {
       .click()
   );
 }
+
+it('opens published read-only Roost history with an offline owner', async () => {
+  const runtime = store.get(runtimeAtom)!;
+  const admission = store.get(workspaceContentModeAtom)!;
+  store.set(runtimeAtom, { ...runtime, contentMode: 'plaintext', cloudStreamsEnabled: true });
+  store.set(workspaceContentModeAtom, {
+    ...admission,
+    descriptor: { workspaceId, contentMode: 'plaintext', contentModeVersion: 1 },
+  });
+  const metadata = store.get(sessionMetaCacheAtom);
+  const roomId = getSessionRoomId(sessionId);
+  store.set(sessionMetaCacheAtom, {
+    ...metadata,
+    [roomId]: {
+      ...metadata[roomId]!,
+      historyBackend: 'roost',
+    },
+  });
+  machineStatus = 'offline';
+  historySync = { source: 'streams', phase: 'ready', newerVersionPending: true };
+  await render();
+
+  expect(container.querySelector('[data-history-stream]')).toBeTruthy();
+  expect(container.textContent).not.toContain('History from');
+  expect(container.textContent).toContain('Showing the previous version');
+});
 
 it('reads history without a composer or machine operation and requires explicit consent for copying', async () => {
   await render();
@@ -413,3 +453,40 @@ it.each([false, true])(
     expect(toggled).toBe(true);
   }
 );
+
+it('reserves the Windows caption inset on desktop read-only headers but not on native shells', async () => {
+  const prevElectron = window.__LODY_ELECTRON__;
+  const prevPlatform = window.__LODY_PLATFORM__;
+  window.__LODY_ELECTRON__ = true;
+  window.__LODY_PLATFORM__ = { os: 'win32' };
+  try {
+    const renderHeader = async (nativeApp: boolean) => {
+      await act(async () =>
+        root.render(
+          <PlatformContext.Provider value={platform}>
+            <Provider store={store}>
+              <SessionHistoryView
+                sessionId={sessionId}
+                title="Prior conversation"
+                history={view}
+                ready
+                nativeApp={nativeApp}
+              />
+            </Provider>
+          </PlatformContext.Provider>
+        )
+      );
+      return [...container.querySelector('header')!.classList];
+    };
+
+    const desktopClasses = await renderHeader(false);
+    expect(desktopClasses).toContain(WINDOW_DRAG_REGION_CLASS);
+    expect(desktopClasses).toContain(WINDOWS_CAPTION_PAD_CLASS);
+
+    const nativeClasses = await renderHeader(true);
+    expect(nativeClasses).not.toContain(WINDOWS_CAPTION_PAD_CLASS);
+  } finally {
+    window.__LODY_ELECTRON__ = prevElectron;
+    window.__LODY_PLATFORM__ = prevPlatform;
+  }
+});

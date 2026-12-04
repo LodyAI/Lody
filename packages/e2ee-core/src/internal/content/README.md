@@ -1,8 +1,8 @@
 # Ledger-bound signed documents
 
-Document content (exported through `@lody/e2ee-core/protocol`; the Streams binding through `@lody/e2ee-core/adapters/loro-streams`, host admission through `@lody/e2ee-core/host`) implements the settled Loro/Flock update/snapshot workflow.
+Document content (exported through `@lody/e2ee-core/protocol`; the Streams binding through `@lody/e2ee-core/adapters/loro-streams`, host admission through `@lody/e2ee-core/host`) implements the settled Loro/Flock update/snapshot workflow and the update-only Roost session history stream workflow (`roost-update`, purpose code 10).
 It preserves content v0 wire bytes, purpose domains, scoped document HKDF and
-XChaCha20-Poly1305. The four document purposes share a leaf but have distinct
+XChaCha20-Poly1305. The five document purposes (`doc-update`, `doc-snapshot`, `flock-update`, `flock-snapshot`, and `roost-update`) share a document leaf (`lody-document-key/v0\0`) but have distinct
 signature/AAD contexts.
 
 `deriveDocumentKey(scope, epochKey)`, `importDocumentKey(scope, bytes)` and
@@ -77,7 +77,7 @@ sleeps, real keys or physical-device claims are involved.
 · [Source fingerprints](https://github.com/LodyAI/Lody/blob/5f97599e60700d6185834632df85922ea0d73ec6/packages/e2ee-core/src/content/provenance.json).
 
 `makeStreamsUpdateBinding` (and its services-based form `streamsDocumentBinding`) is an Effect-native header3 update
-and header4 snapshot codec, consumed by released streams-crdt at the current catalog version in the Lab. Its initialization Scope closes
+and header4 snapshot codec, consumed by released streams-crdt at the current catalog version in the Lab. For `model: 'roost'`, it binds `roost-update` (purpose code 10) for header3 `update_batch` frames only and fails closed on snapshot contexts and header4 frames. Its initialization Scope closes
 admission, awaits active operations and rejects late output. The independently
 selected Org/resource/model and fixed signer are captured once. A numeric
 `writeEpoch` remains fixed; explicit `writeEpoch: 'current'` selects the genuine
@@ -87,10 +87,10 @@ key read must transfer a fresh owned opaque epoch key; the codec verifies its re
 ledger commitment before deriving a scoped leaf and clears both after use.
 Historical signatures are checked before untrusted frame epochs can request keys.
 Content snapshots also require a current non-Guest personal/machine writer before
-key lookup and after decryption. Snapshot opens reuse their owned authenticated
-frame for AEAD and recheck current permission against a genuine extending ledger;
-they do not repeat signature verification on unchanged bytes. Historical update
-reads retain their previous verification path. The product's native-snapshot MVP
+key lookup and after decryption. Both snapshot and update opens reuse their owned
+authenticated frame for AEAD via `openAuthenticatedDocument` and recheck continuation
+against a genuine extending ledger (`requireLedgerContinuation`); they do not repeat
+signature verification on unchanged bytes. The product's native-snapshot MVP
 and replay/trim recovery policy are recorded in the
 [PR-17 note](../../../../../.agents/notes/implemented/architecture/2026-10-27-e2ee-native-content-snapshots.md).
 It contains no Promise runner, production protector or SDK transport. Lab owns the
@@ -116,12 +116,12 @@ and streams-binding seals require current `mayWriteDocument` and a verified
 published epoch no later than current, before encryption and after asynchronous signing. Revoked,
 removed, Guest or Recovery writers still cannot upload; historical
 `authenticateDocument` remains separate and grants no upload permission.
-`admitStreamsUpdateBatch` checks released streams-crdt at the current catalog version framing and header3,
+`admitStreamsUpdateBatch` checks released streams-crdt at the current catalog version framing and header3 for `loro`, `flock`, and `roost` (`roost-update`, purpose code 10),
 rejecting the entire batch if any frame is invalid before the host forwards
 unchanged original bytes. A batch may contain valid frames from different
 published epochs; retries never reseal an older frame.
 `admitStreamsSnapshot` and its Effect form check the released kind2 envelope,
-fixed provider header4 and position-bound content frame, exact authenticated submitting device and current
+fixed provider header4 and position-bound content frame for `loro` and `flock` only (rejecting `roost`), exact authenticated submitting device and current
 write permission and a verified published epoch no later than the current one.
 Both admission paths recheck after native work at the host.
 They do not decrypt or prove ciphertext usability; readers still verify AEAD.

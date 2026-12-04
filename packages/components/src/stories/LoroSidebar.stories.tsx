@@ -1,10 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
-import {
-  commands,
-  getCommandKeybindings,
-  registerBuiltInCommands,
-  unregisterBuiltInCommands,
-} from '@/lib/commands';
+import { SidebarOwnerFilterBar } from '@/components/sidebar-owner-filter';
+import { registerBuiltInCommands, unregisterBuiltInCommands } from '@/lib/commands';
 import { __resetPlatformCacheForTests } from '@/lib/commands/platform';
 import type { Meta, StoryObj } from '@storybook/react';
 import { TodayColumnSash, TodayPinnedCard } from '@/components/today/today-pinned-column';
@@ -25,12 +21,15 @@ import type {
   LoroSidebarOrganizeMode,
 } from '@/components/loro-sidebar';
 import { LoroSidebar } from '@/components/loro-sidebar';
-import { SidebarFilterPopover } from '@/components/sidebar-filter-popover';
+import { SidebarFilterMenu } from '@/components/sidebar-filter-menu';
 import { WorkspaceCard } from '@/components/workspace-frame';
 import { sidebarLastWidthAtom } from '@/atoms/sidebar-state';
 import { DesktopSessionDetailLayout } from '@/components/sessions/desktop-session-detail-layout';
 import { LocalProjectItem } from '@/components/loro-app-sidebar';
-import { SidebarSectionHeader } from '@/components/sidebar-row-shared';
+import {
+  SIDEBAR_STICKY_SECTION_HEADER_CLASS,
+  SidebarSectionHeader,
+} from '@/components/sidebar-row-shared';
 import { buildSidebarOpenerRowResolver } from '@/components/sessions/session-list-rows';
 import { SessionList } from '@/components/session-list';
 import type { SessionListProps } from '@/components/session-list';
@@ -907,18 +906,8 @@ function WithDesktopCommands(props: { children: ReactNode }) {
     host.__LODY_PLATFORM__ = { os: 'darwin' };
     __resetPlatformCacheForTests();
     registerBuiltInCommands();
-    // As TodayCommandPlaceholder does with the experiment on.
-    const releaseToday = commands.register({
-      id: 'today.open',
-      title: 'Open Today',
-      category: 'Navigation',
-      keybindings: getCommandKeybindings('today.open'),
-      when: () => false,
-      run: () => {},
-    });
     setReady(true);
     return () => {
-      releaseToday();
       unregisterBuiltInCommands();
       host.__LODY_ELECTRON__ = previous.electron;
       host.__LODY_PLATFORM__ = previous.platform;
@@ -1166,6 +1155,31 @@ export const StatusMode: Story = {
   },
 };
 
+const ownerFilterStoryMembers = [
+  { userId: 'u-me', name: 'Sam Lee', isCurrentUser: true },
+  { userId: 'u-alice', name: 'Alice Wang' },
+  { userId: 'u-bob', name: 'Bob Chen' },
+  { userId: 'u-carol', name: 'Carol Liu' },
+];
+
+/** Status view narrowed to two teammates: the applied filter sits above the list. */
+export const StatusModeOwnerFilter: Story = {
+  render: (args) => <StoryLayout {...args} />,
+  args: {
+    ...StatusMode.args!,
+    chatScope: 'team',
+    chatScopeNarrowed: true,
+    desktopFilterBar: (
+      <SidebarOwnerFilterBar
+        members={ownerFilterStoryMembers}
+        selectedMemberIds={['u-alice', 'u-bob']}
+        onToggleMember={() => {}}
+        onClear={() => {}}
+      />
+    ),
+  },
+};
+
 /**
  * Full review surface for Updated mode. It keeps the mixed project list,
  * Pinned section, Chats, local project, repository avatars, active row, and
@@ -1402,7 +1416,6 @@ type MachineProjectSessions = Readonly<Record<string, SessionMeta[]>>;
 
 function ProductionLikeTopContent({
   chatSessions,
-  githubWorktreeCount,
   selectedSessionId,
   onSelectSession,
   onArchiveSession,
@@ -1416,7 +1429,6 @@ function ProductionLikeTopContent({
   expandLocalProjects = false,
 }: {
   chatSessions: SessionListRow[];
-  githubWorktreeCount: number;
   selectedSessionId: string | null;
   onSelectSession: (id: string) => void;
   onArchiveSession: (id: string) => void;
@@ -1462,7 +1474,6 @@ function ProductionLikeTopContent({
       ),
     [expandLocalProjects, projectGroups]
   );
-  const [githubCollapsed, setGithubCollapsed] = useState(false);
   const [collapsedProjects, setCollapsedProjects] =
     useState<Record<string, boolean>>(projectCollapseStates);
   const [collapsedOpenedBySessionIds, setCollapsedOpenedBySessionIds] = useState<
@@ -1504,6 +1515,7 @@ function ProductionLikeTopContent({
                 groupCollapsed && sidebarStory.collapsed
               )}
             >
+              <div className={SIDEBAR_STICKY_SECTION_HEADER_CLASS}>
               <SidebarSectionHeader
                 label={group.label}
                 collapsed={groupCollapsed}
@@ -1535,6 +1547,7 @@ function ProductionLikeTopContent({
                   ) : undefined
                 }
               />
+              </div>
               {groupCollapsed ? null : (
                 <div {...stylex.props(storySpacing.children)}>
                   {group.projects.map((project) => {
@@ -1592,16 +1605,6 @@ function ProductionLikeTopContent({
           );
         })}
       </div>
-
-      {githubWorktreeCount > 0 ? (
-        <SidebarSectionHeader
-          label="GitHub Worktrees"
-          collapsed={githubCollapsed}
-          isMobile={isMobile}
-          toggleLabel="Toggle"
-          onToggleCollapsed={() => setGithubCollapsed((v) => !v)}
-        />
-      ) : null}
     </div>
   );
 }
@@ -1631,6 +1634,7 @@ export function WorkspaceSidebarHarness({
     baseSessionListProps.selectedSessionId ?? null
   );
   const [chatsCollapsed, setChatsCollapsed] = useState(false);
+  const [githubCollapsed, setGithubCollapsed] = useState(false);
   const [sessions, setTasks] = useState<SessionListRow[]>(baseSessionListProps.sessions);
   // A story may drive the list over time (e.g. sessions finishing one by one);
   // take a new list when the args hand one over.
@@ -1689,7 +1693,7 @@ export function WorkspaceSidebarHarness({
   // pinnedItems prop the sidebar sees, not the raw session flags.
   const hasPinnedItems = Boolean(args.pinnedItems?.length);
   const sidebarFilterAction = (
-    <SidebarFilterPopover
+    <SidebarFilterMenu
       organize="workspace"
       scope="my"
       side="right"
@@ -1707,7 +1711,6 @@ export function WorkspaceSidebarHarness({
       topContent={
         <ProductionLikeTopContent
           chatSessions={chatSessions}
-          githubWorktreeCount={repos.length}
           selectedSessionId={selectedSessionId}
           onSelectSession={setSelectedSessionId}
           onArchiveSession={archiveTask}
@@ -1722,8 +1725,19 @@ export function WorkspaceSidebarHarness({
         />
       }
       sessionListProps={{
-        sessions: repoSessions,
-        repos,
+        // Mirrors LoroAppSidebar: the repo list renders its own section header.
+        sectionHeader:
+          repos.length > 0 ? (
+            <SidebarSectionHeader
+              label="GitHub Worktrees"
+              collapsed={githubCollapsed}
+              isMobile={isMobile}
+              toggleLabel="Toggle"
+              onToggleCollapsed={() => setGithubCollapsed((v) => !v)}
+            />
+          ) : undefined,
+        sessions: githubCollapsed ? [] : repoSessions,
+        repos: githubCollapsed ? [] : repos,
         selectedSessionId,
         onSelectSession: setSelectedSessionId,
         onToggleRepoCollapsed: toggleRepoCollapsed,
@@ -1917,89 +1931,69 @@ export const SessionsFinishing: Story = {
   args: { ...Default.args! },
 };
 
-/**
- * Regression fixture for a machine group's scrolling header. Mirrors
- * `LoroAppSidebar`'s local-project section DOM with many collapsed project
- * rows. Scroll the box: the machine label must leave the viewport with its
- * rows, without sticking over a project.
- */
-function MachineGroupScrollFixture() {
-  const isMobile = useIsMobile();
-  const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
-  const projects = useMemo<LocalProjectMeta[]>(
-    () =>
-      Array.from({ length: 24 }, (_, index) => ({
-        id: `scroll-proj-${index + 1}` as LocalProjectId,
-        name: `project-${String(index + 1).padStart(2, '0')}`,
-        rootPath: `C:\\Users\\dev\\Code\\project-${String(index + 1).padStart(2, '0')}`,
-        createdAtMs: NOW - index * 24 * 60 * 60 * 1000,
-      })),
-    []
-  );
-  return (
-    <div {...stylex.props(storyLayout.row4)}>
-      <div data-testid="machine-group-scrollbox" {...stylex.props(storyLayoutStyles.frame)}>
-        {/* Production section wrapper: loro-app-sidebar.tsx localProjectsTopContent. */}
-        <div {...stylex.props(storySpacing.children1)}>
-          <div>
-            <SidebarSectionHeader
-              label="LAPTOP-PP66IJ89"
-              collapsed={false}
-              isMobile={isMobile}
-              toggleLabel="Toggle section"
-              onToggleCollapsed={() => {}}
-            />
-          </div>
-          <div {...stylex.props(storySpacing.children2)}>
-            {projects.map((project, index) => {
-              const key = `${demoMachineId}:${project.id}`;
-              return (
-                <LocalProjectItem
-                  key={project.id}
-                  machineId={demoMachineId}
-                  machineName="LAPTOP-PP66IJ89"
-                  project={project}
-                  canRemoveProject
-                  collapsed={collapsedProjects[key] ?? true}
-                  revealedRows={0}
-                  isSelected={index === 0}
-                  sessionsForProject={[]}
-                  childSessionsByParent={new Map()}
-                  liveSessionStatuses={EMPTY_LIVE_SESSION_STATUSES}
-                  formattedPath={project.rootPath}
-                  defaultSessionTitle="Untitled"
-                  selectedSessionId={null}
-                  removeProjectLabel="Remove folder"
-                  archiveTooltipLabel="Archive"
-                  archiveActionLabel="Archive"
-                  archiveConfirmLabel="Confirm"
-                  isMobile={isMobile}
-                  toggleLabel="Toggle"
-                  onNavigateProject={() => {}}
-                  onNavigateSession={() => {}}
-                  onArchive={() => {}}
-                  collapsedOpenedBySessionIds={{}}
-                  onToggleOpenedBySessions={() => {}}
-                  onToggleCollapsed={() =>
-                    setCollapsedProjects((prev) => ({ ...prev, [key]: !(prev[key] ?? true) }))
-                  }
-                  onShowMore={() => {}}
-                  onShowLess={() => {}}
-                  onRequestRemoval={() => {}}
-                />
-              );
-            })}
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-}
+const STICKY_STORY_MACHINES: ReadonlyArray<{ machineId: MachineId; name: string }> = [
+  { machineId: demoMachineId, name: 'Mac Studio' },
+  { machineId: 'machine-remote' as MachineId, name: 'MacBook Pro' },
+];
 
-export const MachineGroupScrollingHeader: Story = {
-  name: 'Machine group scrolling header',
-  render: () => <MachineGroupScrollFixture />,
-  args: { ...Default.args! },
+const stickyStoryProjectGroups: WorkspaceLocalProjectGroup[] = STICKY_STORY_MACHINES.map(
+  ({ machineId, name }, machineIndex) => ({
+    machineId,
+    machineName: name,
+    label: name,
+    projects: Array.from({ length: 4 }, (_, index) => {
+      const projectName = `project-${machineIndex + 1}${String.fromCharCode(97 + index)}`;
+      return {
+        id: `sticky-${machineIndex}-${index}` as LocalProjectId,
+        name: projectName,
+        rootPath: `/Users/developer/Code/${projectName}`,
+        createdAtMs: NOW - index * 24 * 60 * 60 * 1000,
+      };
+    }),
+  })
+);
+
+const stickyStoryProjectSessions: MachineProjectSessions = Object.fromEntries(
+  stickyStoryProjectGroups.flatMap((group) =>
+    group.projects.map((project) => [
+      `${group.machineId}:${project.id}`,
+      Array.from(
+        { length: 5 },
+        (_, index): SessionMeta => ({
+          id: `${project.id}-session-${index + 1}` as SessionId,
+          machineId: group.machineId,
+          createdAt: new Date(NOW - (index + 1) * 60 * 60 * 1000).toISOString(),
+          userId: 'user-demo',
+          cliType: 'builtin',
+          agentType: 'claude',
+          title: `${project.name}: conversation ${index + 1}`,
+          lastMessageAt: NOW - (index + 1) * 60 * 60 * 1000,
+        })
+      ),
+    ])
+  )
+);
+
+/**
+ * Scroll the sidebar: the header of the section owning the topmost visible row
+ * stays pinned at the top (machines, Chats, GitHub Worktrees) with its current
+ * project folder or repository pinned below it, and the next section's header
+ * pushes it out when that section reaches the top.
+ */
+export const StickySectionHeaders: Story = {
+  name: 'Sticky section headers',
+  render: (args) => (
+    <WorkspaceSidebarHarness
+      {...args}
+      localProjectGroups={stickyStoryProjectGroups}
+      localProjectSessionsByKey={stickyStoryProjectSessions}
+      expandLocalProjects
+    />
+  ),
+  args: {
+    ...Default.args!,
+    sessionListProps: stressTaskListProps,
+  },
 };
 
 const themeStyles = stylex.create({

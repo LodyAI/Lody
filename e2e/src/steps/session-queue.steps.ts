@@ -1,5 +1,6 @@
 import { Given, Then, When } from '@cucumber/cucumber';
 import type { LodyWorld } from '../support/world.js';
+import { freshScenarioFile } from '../support/world-utils.js';
 import { QueueSessionFixture } from '../support/fixtures/session-queue-fixture.js';
 import { QueueSessionPage } from '../support/pages/session-queue-page.js';
 
@@ -22,8 +23,8 @@ Given('已配置消息队列用的确定性 Agent 隔离桌面', async function 
   }
   await this.onboarding.waitForLocalBootstrap();
   const fixture = new QueueSessionFixture(
-    `${this.artifacts.scenarioDir}/queue-scripted-acp.ndjson`,
-    `${this.artifacts.scenarioDir}/release-queue-prompt`
+    freshScenarioFile(this.artifacts, 'queue-scripted-acp.ndjson'),
+    freshScenarioFile(this.artifacts, 'release-queue-prompt')
   );
   const page = new QueueSessionPage(this.harness.page, fixture);
   await this.onboarding.skipConfigurationAndEnterProduct();

@@ -275,7 +275,8 @@ viewers default to inert links. [Decision and limits](../notes/implemented/bug-f
   format's renderer and worker-backed engine. The local resource URL is read
   into at most 25 MiB; remote providers must first pass their own binary limit.
   Hiding the panel aborts the read and discards a late import. XLSX uses a
-  read-only virtual grid, DOCX requires worker parsing, and PPTX virtualizes its
+  read-only virtual grid with a bottom worksheet tab bar and an all-sheets menu
+  for multi-sheet workbooks, DOCX requires worker parsing, and PPTX virtualizes its
   slide list. Parse failures return to the file-action notice. Legacy `.doc`,
   `.xls`, and `.ppt` are not parsed.
 - CSV and TSV keep the existing text `Source` tab. Their default table preview

@@ -7,6 +7,7 @@ import type { AuthorityStamp } from './e2ee/authority-clock';
 import { LoroDocumentManager } from '@/lib/loro/doc';
 import { MachineRuntime } from '@/lib/machine-runtime';
 import { createSorbetCredentialsHandler } from '@/lib/sorbet-credentials';
+import { startSorbetStoreMirrorLoop, type SorbetStoreMirrorLoop } from '@/lib/sorbet-store-mirror';
 import { Logger } from '@/utils/logger';
 import {
   CliType,
@@ -26,6 +27,7 @@ import {
 import { getLoginShellEnvLegacy } from '@/agent/login-shell-env';
 import { SessionManager } from '@/session/session-manager';
 import { installRoostNodeSessionBackend } from '@/session/roost-node-session';
+import { createDaemonRemoteRoostSessionHistoryFactory } from '@/session/roost-remote-session';
 import { routeRemoteOwnedSessionHistory } from '@/session/session-backend';
 import { createCommandSessionHistoryFactory } from '@/lib/command-runtime';
 import pkg from '@/pkg';
@@ -83,6 +85,7 @@ interface LodyOptions {
     upgrade?: ManagedDaemonUpgradeOptions
   ) => Promise<string>;
   closeSessionTerminals?: (sessionId: SessionId) => void;
+  hasSessionTerminals?: (sessionId: SessionId, workdir?: string) => boolean;
   /** See `MessageHandlerConfig.readHostedPresenceStates`. */
   readHostedPresenceStates?: () => LodyPresenceStateMap[];
   cleanupLocalProjectWorktreeSetupIfUnreferenced?: (
@@ -129,6 +132,8 @@ export class Lody {
   private pendingBuiltinAgentConfigRetryCliTypes = new Set<CliType>();
   private builtinAgentConfigRetryAttempt = 0;
   private builtinAgentRegistrationStarted = false;
+  /** Publishes this machine's Sorbet store to its Machine Flock; see `sorbet-store-mirror.ts`. */
+  private readonly sorbetStoreMirror: SorbetStoreMirrorLoop;
 
   static async create(options: LodyOptions): Promise<Lody> {
     const handed = options.encryptedWorkspace;
@@ -308,28 +313,42 @@ export class Lody {
       });
     }
     // Commands the daemon executes may touch Sessions owned by other machines; their
-    // Roost history lives with that owner, never in this machine's database.
-    const ownerHistoryRouter =
+    // Roost history lives with that owner, never in this machine's owned database.
+    // Plaintext daemons read remote-owned Roost sessions via a read-only partial
+    // replica over Loro Streams and keep Stage 1 writes on executing-machine RPC.
+    const commandHistoryFactory =
       options.cloudPort.kind === 'local'
         ? undefined
-        : routeRemoteOwnedSessionHistory(
-            options.machineId,
-            createCommandSessionHistoryFactory(
-              () => {
-                if (!manager) throw new Error('Workspace document manager is unavailable');
-                return manager;
-              },
-              {
-                token: options.token,
-                userId: options.userId,
-                userName: options.userId,
-                userEmail: '',
-                machineId: options.machineId,
-                machineName: options.machineName,
-              },
-              options.workspaceId
-            )
+        : createCommandSessionHistoryFactory(
+            () => {
+              if (!manager) throw new Error('Workspace document manager is unavailable');
+              return manager;
+            },
+            {
+              token: options.token,
+              userId: options.userId,
+              userName: options.userId,
+              userEmail: '',
+              machineId: options.machineId,
+              machineName: options.machineName,
+            },
+            options.workspaceId
           );
+    const ownerHistoryRouter = !commandHistoryFactory
+      ? undefined
+      : routeRemoteOwnedSessionHistory(
+          options.machineId,
+          e2ee
+            ? commandHistoryFactory
+            : createDaemonRemoteRoostSessionHistoryFactory(
+                {
+                  getSync: () => manager?.getRoostRemoteReadSync(),
+                  subscribe: (sessionId, listener) =>
+                    manager?.subscribeRoostRemoteRead(sessionId, listener) ?? (() => {}),
+                },
+                commandHistoryFactory
+              )
+        );
     manager = await traceAsync(
       options.logger,
       'startup.loro_document_manager',
@@ -352,6 +371,9 @@ export class Lody {
       throw error;
     });
     const lody = new Lody(options, manager, encryptedExecution);
+    if (!e2ee && options.cloudPort.streamsTokens) {
+      manager.enableRoostCloudHistory(options.machineId);
+    }
     lody.encryptedWorkspace = e2ee;
     if (e2ee)
       lody.clientLossReceipt = daemonLossObserver.register(
@@ -387,6 +409,11 @@ export class Lody {
     this.machineId = options.machineId;
     this.machineName = options.machineName;
     this.supportRegistryAgentTypes = options.supportRegistryAgentTypes ?? [];
+    this.sorbetStoreMirror = startSorbetStoreMirrorLoop({
+      document: documentManager,
+      machineId: this.machineId,
+      logger: this.logger,
+    });
     this.runtime = new MachineRuntime({
       sessionManagerFactory: () =>
         new SessionManager(
@@ -401,6 +428,7 @@ export class Lody {
       memoryPressure: options.memoryPressure,
       handlerConfig: {
         sorbetCredentials: createSorbetCredentialsHandler(documentManager, this.machineId),
+        refreshSorbetStoreMirror: () => this.sorbetStoreMirror.refresh(),
         token: this.token,
         encryptedWorkspace: options.contentMode === 'e2ee',
         encryptedExecution: options.contentMode === 'e2ee' ? encryptedExecution : undefined,
@@ -418,6 +446,7 @@ export class Lody {
           ? { localWorkspaceCatalog: options.localWorkspaceCatalog }
           : {}),
         closeSessionTerminals: options.closeSessionTerminals,
+        hasSessionTerminals: options.hasSessionTerminals,
         readHostedPresenceStates: options.readHostedPresenceStates,
         cleanupLocalProjectWorktreeSetupIfUnreferenced:
           options.cleanupLocalProjectWorktreeSetupIfUnreferenced,
@@ -461,6 +490,7 @@ export class Lody {
       (sessionId) => this.runtime.resolveSessionExecutionScope(sessionId)
     );
     this.documentManager.ensureMachineFlockDocJoined(this.machineId, { reason: 'lody-start' });
+    this.sorbetStoreMirror.start();
   }
 
   async registerAgent(cliTypes: CliType[]): Promise<void> {
@@ -640,6 +670,7 @@ export class Lody {
 
   cleanup = async () => {
     this.cleanedUp = true;
+    this.sorbetStoreMirror.stop();
     if (this.builtinAgentConfigRetryTimer) {
       clearTimeout(this.builtinAgentConfigRetryTimer);
       this.builtinAgentConfigRetryTimer = undefined;
@@ -667,6 +698,14 @@ export class Lody {
     signal?: AbortSignal
   ): Promise<LocalMachineRpcResponse> {
     return await this.runtime.dispatchLocalMachineRpc(message, signal);
+  }
+
+  async dispatchRemoteMachineRpcProxy(
+    message: LocalMachineRpcRequestValidated,
+    signal?: AbortSignal,
+    deadlineAtMs?: number
+  ): Promise<LocalMachineRpcResponse> {
+    return await this.runtime.dispatchRemoteMachineRpcProxy(message, signal, deadlineAtMs);
   }
 
   isControlPlaneReady(): boolean {

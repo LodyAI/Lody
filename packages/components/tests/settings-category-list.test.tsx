@@ -13,8 +13,6 @@ import {
   experimentalFeaturesEnabledAtom,
   roostHistoryExperimentEnabledAtom,
   roostHistoryFeatureEnabledAtom,
-  todayExperimentEnabledAtom,
-  todayFeatureEnabledAtom,
 } from '../src/atoms/settings';
 
 import { SettingsCategoryList } from '../src/components/settings/settings-category-list';
@@ -207,9 +205,8 @@ describe('SettingsCategoryList', () => {
     expect(container.querySelector('[role="switch"]')).toBeNull();
   });
 
-  it('offers Today under the experimental master switch and keeps the opt-in when it is off', async () => {
+  it('omits Today from Experimental features even when the master switch is on', async () => {
     store?.set(experimentalFeaturesEnabledAtom, true);
-    store?.set(todayExperimentEnabledAtom, false);
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -220,15 +217,11 @@ describe('SettingsCategoryList', () => {
         </Provider>
       );
     });
-    const todaySwitch = () =>
-      container?.querySelector<HTMLElement>('[role="switch"][aria-label="Today"]') ?? null;
-    await act(async () => todaySwitch()?.click());
-    expect(store?.get(todayFeatureEnabledAtom)).toBe(true);
-
-    await act(async () => store?.set(experimentalFeaturesEnabledAtom, false));
-    expect(store?.get(todayFeatureEnabledAtom)).toBe(false);
-    expect(todaySwitch()).toBeNull();
-    expect(store?.get(todayExperimentEnabledAtom)).toBe(true);
+    expect(
+      container.querySelector('[role="switch"][aria-label="Enable experimental features"]')
+    ).not.toBeNull();
+    expect(container.querySelector('[role="switch"][aria-label="Today"]')).toBeNull();
+    expect(container.textContent).not.toContain('Today');
   });
 
   it('keeps Roost in developer features without an experimental master gate', async () => {
@@ -354,6 +347,35 @@ describe('SettingsCategoryList', () => {
       params: { workspaceName: 'acme' },
       search: expect.any(Function),
     });
+  });
+
+  it('groups the mobile list like the desktop nav, without sub-pages', async () => {
+    await renderList();
+
+    const groups = [...container!.querySelectorAll('section')].map((section) => ({
+      heading: section.querySelector('h2')?.textContent ?? null,
+      items: [...section.querySelectorAll<HTMLElement>('[data-settings-tab-id]')].map(
+        (item) => item.dataset.settingsTabId
+      ),
+    }));
+    expect(groups).toEqual([
+      { heading: null, items: ['preferences'] },
+      { heading: 'Workspace', items: ['workspace', 'people', 'machines', 'projects'] },
+      { heading: 'Agent', items: ['agents', 'mcp', 'agent-roles', 'prompt-shortcuts', 'memory'] },
+      { heading: 'Usage & billing', items: ['ai-usage', 'billing'] },
+      { heading: null, items: ['about'] },
+    ]);
+  });
+
+  it('keeps the usage group when the native app hides billing', async () => {
+    Object.defineProperty(window, 'Capacitor', {
+      configurable: true,
+      value: { getPlatform: () => 'ios' },
+    });
+    await renderList();
+
+    const usage = container!.querySelector<HTMLElement>('[data-settings-tab-id="ai-usage"]');
+    expect(usage?.closest('section')?.querySelector('h2')?.textContent).toBe('Usage & billing');
   });
 
   it('lists Machines in a workspace without other members', async () => {

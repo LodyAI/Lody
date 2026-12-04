@@ -2,9 +2,12 @@ import { Cause, Effect } from 'effect';
 import { AsyncEntry } from '@napi-rs/keyring';
 import {
   assertPublicMcpServer,
+  mcpConnectionFingerprint,
   resolveSessionMcpServers,
   type LocalMachineRpcRequestValidated,
   type McpAuthenticationResult,
+  type McpMachineReadiness,
+  type McpServerId,
   type ResolvedMcpServer,
   type WorkspaceMcpServerMeta,
 } from '@lody/shared';
@@ -49,14 +52,26 @@ export class McpAuthenticationLegacy {
   private readonly userId: string;
   private readonly io: McpAuthenticationIO;
   private readonly owner;
+  /** Process-local credential generations; they only decide whether a mounted ACP is stale. */
+  private readonly authRevisions = new Map<string, number>();
+  private readonly onReadiness?: (serverId: McpServerId, readiness: McpMachineReadiness) => void;
+  private readonly now: () => number;
   constructor(options: {
     machineId: string;
     workspaceId: string;
     userId: string;
     store?: McpCredentialStore;
     io?: McpAuthenticationIO;
+    /**
+     * The owner's observation of an entry on this machine, for its Machine Flock.
+     * Best-effort: it never delays or fails the request that produced it.
+     */
+    onReadiness?: (serverId: McpServerId, readiness: McpMachineReadiness) => void;
+    now?: () => number;
   }) {
     this.userId = options.userId;
+    this.onReadiness = options.onReadiness;
+    this.now = options.now ?? Date.now;
     this.io = options.io ?? makeMcpAuthenticationIO();
     this.owner = makeApplicationRuntime(
       mcpAuthenticationLayer({
@@ -64,6 +79,8 @@ export class McpAuthenticationLegacy {
         userId: options.userId,
         store: options.store ?? systemMcpCredentialStore(),
         io: this.io,
+        onCredentialsChanged: (serverId) =>
+          this.authRevisions.set(serverId, this.getAuthRevision(serverId) + 1),
       }),
       { recover: (cause) => Effect.failCause(cause), project: (cause) => Cause.squash(cause) }
     );
@@ -104,27 +121,51 @@ export class McpAuthenticationLegacy {
     assertPublicMcpServer(normalized);
     return normalized;
   }
+  private publish(
+    server: WorkspaceMcpServerMeta,
+    state: McpMachineReadiness['state'] | undefined,
+    toolCount?: number
+  ) {
+    if (!state || !this.onReadiness) return;
+    try {
+      this.onReadiness(server.id, {
+        v: 1,
+        fingerprint: mcpConnectionFingerprint(server.connection),
+        state,
+        ...(toolCount !== undefined ? { toolCount: Math.min(toolCount, 10_000) } : {}),
+        observedAt: this.now(),
+      });
+    } catch {
+      return;
+    }
+  }
+  getAuthRevision(serverId: string): number {
+    return this.authRevisions.get(serverId) ?? 0;
+  }
   status(server: WorkspaceMcpServerMeta) {
     return this.run((service) => service.status(this.connectionTarget(server)));
   }
   async request(
     request: Extract<LocalMachineRpcRequestValidated, { method: 'mcp/authentication' }>
   ): Promise<McpAuthenticationResult> {
-    const { server: authoredServer, action, authentication, attemptId } = request.params;
-    if (request.params.requesterUserId !== this.userId)
+    const params = request.params;
+    const authoredServer = params.server;
+    if (params.requesterUserId !== this.userId)
       throw new Error('MCP authentication account mismatch.');
     const server = this.connectionTarget(authoredServer);
     try {
-      return await this.run((service) => {
-        switch (action) {
+      const value = await this.run((service) => {
+        switch (params.action) {
           case 'configure':
-            if (!authentication || server.connection?.authentication !== 'local')
+            if (!params.authentication || server.connection?.authentication !== 'local')
               return Effect.fail(new McpAuthenticationError({ reason: 'unsupported' }));
-            return service.configure(server, authentication);
+            return service.configure(server, params.authentication);
           case 'authorize':
             return service.authorize(server);
           case 'cancel':
-            return service.cancel(server, attemptId);
+            return service.cancel(server, params.attemptId);
+          case 'complete':
+            return service.complete(server, params.attemptId, params.callbackUrl);
           case 'signout':
             return service.signout(server);
           case 'status':
@@ -132,6 +173,8 @@ export class McpAuthenticationLegacy {
         }
         return Effect.fail(new McpAuthenticationError({ reason: 'unsupported' }));
       });
+      this.publish(authoredServer, readinessOf(value));
+      return value;
     } catch (error) {
       return {
         type: 'mcp/authentication',
@@ -178,8 +221,13 @@ export class McpAuthenticationLegacy {
           );
         return response;
       },
+    }).catch(async (error: unknown) => {
+      const status = await this.run((service) => service.status(server)).catch(() => undefined);
+      this.publish(authoredServer, readinessOf(status) ?? 'unavailable');
+      throw error;
     });
     await this.run((service) => service.connected(server));
+    this.publish(authoredServer, 'ready', tools.tools.length);
     return tools;
   }
   prepare(
@@ -198,4 +246,21 @@ export class McpAuthenticationLegacy {
   close() {
     return this.owner.closeLegacy();
   }
+}
+
+/** Which observation an authentication reply supports; a waiting attempt says nothing yet. */
+function readinessOf(
+  value: McpAuthenticationResult | undefined
+): McpMachineReadiness['state'] | undefined {
+  if (!value) return undefined;
+  if (value.status === 'authorized') return 'authorized';
+  if (value.status === 'required') return 'authorization_required';
+  if (
+    value.status === 'error' &&
+    (value.reason === 'oauth_required' ||
+      value.reason === 'expired' ||
+      value.reason === 'client_required')
+  )
+    return 'authorization_required';
+  return undefined;
 }

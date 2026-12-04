@@ -49,11 +49,42 @@ import {
 const MONO = 'var(--font-mono, ui-monospace, monospace)';
 
 const styles = stylex.create({
-  keyGroupTrigger: { display: 'flex', width: '100%', alignItems: 'center', gap: themeSpace[3], paddingInline: themeSpace[4], paddingBlock: themeSpace[3], textAlign: 'start', fontSize: themeFontSize.sm, lineHeight: themeLineHeight.sm },
-  keyGroupBody: { display: 'flex', flexDirection: 'column', minWidth: 0, flex: '1 1 0%', gap: themeSpace[1] },
-  keyGroupTitle: { display: 'block', fontSize: themeFontSize.sm, fontWeight: themeFontWeight.medium },
-  keyGroupHelp: { display: 'block', fontSize: themeFontSize.xs, color: themeColors.mutedForeground },
-  keyGroupChevron: { width: themeSpace[4], height: themeSpace[4], flexShrink: 0, color: themeColors.mutedForeground, transitionProperty: 'transform', transitionDuration: '150ms' },
+  keyGroupTrigger: {
+    display: 'flex',
+    width: '100%',
+    alignItems: 'center',
+    gap: themeSpace[3],
+    paddingInline: themeSpace[4],
+    paddingBlock: themeSpace[3],
+    textAlign: 'start',
+    fontSize: themeFontSize.sm,
+    lineHeight: themeLineHeight.sm,
+  },
+  keyGroupBody: {
+    display: 'flex',
+    flexDirection: 'column',
+    minWidth: 0,
+    flex: '1 1 0%',
+    gap: themeSpace[1],
+  },
+  keyGroupTitle: {
+    display: 'block',
+    fontSize: themeFontSize.sm,
+    fontWeight: themeFontWeight.medium,
+  },
+  keyGroupHelp: {
+    display: 'block',
+    fontSize: themeFontSize.xs,
+    color: themeColors.mutedForeground,
+  },
+  keyGroupChevron: {
+    width: themeSpace[4],
+    height: themeSpace[4],
+    flexShrink: 0,
+    color: themeColors.mutedForeground,
+    transitionProperty: 'transform',
+    transitionDuration: '150ms',
+  },
   keyGroupExpanded: { transform: 'rotate(180deg)' },
 
   foldColumn: { display: 'flex', height: '100%', minHeight: 0, flexDirection: 'column' },
@@ -330,11 +361,13 @@ const styles = stylex.create({
 import { useMobileSettingsFold } from './mobile-settings-fold-context';
 import { describeCliApiKey, partitionCliApiKeys } from '../settings/cli-api-key-display';
 import { Collapsible } from '@lody/ui/collapsible';
+import { SettingsSubpageRow, useAvailableSettingsSubpages } from '../settings/settings-subpage-row';
 
 const EMPTY_MACHINE_NAMES: ReadonlyMap<string, string> = new Map();
 
 export function MobileAccountSettings({
   surface = 'account',
+  encryptedWorkspace = false,
   currentUser,
   organization,
   role,
@@ -387,6 +420,8 @@ export function MobileAccountSettings({
 }: AccountSettingsPureProps) {
   const { t, i18n } = useTranslation();
   const isWorkspaceSurface = surface === 'workspace';
+  const isMembersSurface = surface === 'members';
+  const workspaceSubpages = useAvailableSettingsSubpages(['shares', 'data']);
   const settingsFold = useMobileSettingsFold();
   const fold = settingsFold;
 
@@ -430,10 +465,7 @@ export function MobileAccountSettings({
     const details = [display.lifetime, display.createdAt, display.lastUsed].filter(Boolean);
 
     return (
-      <div
-        key={apiKey.id}
-        {...stylex.props(styles.listStack, ruled && styles.listRowDivider)}
-      >
+      <div key={apiKey.id} {...stylex.props(styles.listStack, ruled && styles.listRowDivider)}>
         <div {...stylex.props(styles.keyBody)}>
           <div {...stylex.props(styles.keyTitleLine)}>
             <p {...stylex.props(styles.keyNote)}>{display.title}</p>
@@ -444,7 +476,9 @@ export function MobileAccountSettings({
           </div>
           {(apiKey.keyPreview || details.length > 0) && (
             <div {...stylex.props(styles.keyDetails)}>
-              {apiKey.keyPreview && <span {...stylex.props(styles.keyPreview)}>{apiKey.keyPreview}</span>}
+              {apiKey.keyPreview && (
+                <span {...stylex.props(styles.keyPreview)}>{apiKey.keyPreview}</span>
+              )}
               {details.map((detail) => (
                 <span key={detail}>{detail}</span>
               ))}
@@ -460,7 +494,10 @@ export function MobileAccountSettings({
             disabled={revokingCliApiKeyId === apiKey.id}
           >
             {revokingCliApiKeyId === apiKey.id ? (
-              <Spinner diameter="calc(var(--spacing) * 3.5)" className={stylex.props(styles.pendingActionSpacing).className} />
+              <Spinner
+                diameter="calc(var(--spacing) * 3.5)"
+                className={stylex.props(styles.pendingActionSpacing).className}
+              />
             ) : (
               <Trash2 {...stylex.props(styles.buttonIcon)} />
             )}
@@ -853,7 +890,7 @@ export function MobileAccountSettings({
             </>
           ) : null}
 
-          {isWorkspaceSurface ? (
+          {isMembersSurface ? (
             <MobileSettingsSection
               title={t('workspace.members.title')}
               actions={
@@ -947,7 +984,7 @@ export function MobileAccountSettings({
             </MobileSettingsSection>
           ) : null}
 
-          {isWorkspaceSurface && pendingInvitations.length > 0 ? (
+          {isMembersSurface && pendingInvitations.length > 0 ? (
             <MobileSettingsSection title={t('workspace.invitations.title')}>
               {pendingInvitations.map((invitation, index) => (
                 <div
@@ -1031,7 +1068,7 @@ export function MobileAccountSettings({
             </MobileSettingsSection>
           ) : null}
 
-          {isWorkspaceSurface && workspaceJoinRequestsSlot ? (
+          {isMembersSurface && workspaceJoinRequestsSlot ? (
             <MobileSettingsSection noCard>
               <div {...stylex.props(styles.workspaceInset)}>{workspaceJoinRequestsSlot}</div>
             </MobileSettingsSection>
@@ -1092,7 +1129,10 @@ export function MobileAccountSettings({
                         ) : null}
                         <ChevronDown
                           aria-hidden="true"
-                          {...stylex.props(styles.keyGroupChevron, signInCliApiKeysOpen && styles.keyGroupExpanded)}
+                          {...stylex.props(
+                            styles.keyGroupChevron,
+                            signInCliApiKeysOpen && styles.keyGroupExpanded
+                          )}
                         />
                       </Collapsible.Trigger>
                       <Collapsible.Panel>
@@ -1101,8 +1141,17 @@ export function MobileAccountSettings({
                     </Collapsible.Root>
                   ) : null}
                 </>
-
               )}
+            </MobileSettingsSection>
+          ) : null}
+
+          {isWorkspaceSurface && workspaceSubpages.length > 0 ? (
+            <MobileSettingsSection
+              title={t('settings.workspace.sections.sharingExport', 'Sharing & export')}
+            >
+              {workspaceSubpages.map((tabId, index) => (
+                <SettingsSubpageRow key={tabId} tabId={tabId} hasDivider={index > 0} />
+              ))}
             </MobileSettingsSection>
           ) : null}
 
@@ -1112,23 +1161,33 @@ export function MobileAccountSettings({
               {role !== 'owner' && (
                 <MobileSettingsRow
                   label={t('workspace.danger.leaveWorkspace.title')}
-                  helper={t('workspace.danger.leaveWorkspace.description')}
+                  helper={t(
+                    encryptedWorkspace
+                      ? 'workspace.danger.leaveWorkspace.encryptedMemberGuidance'
+                      : 'workspace.danger.leaveWorkspace.description'
+                  )}
                   stack
                 >
-                  <Button
-                    variant="secondary"
-                    size="small"
-                    xstyle={styles.destructiveOutline}
-                    onClick={() => setLeaveDialogOpen(true)}
-                  >
-                    {t('workspace.danger.leaveWorkspace.button')}
-                  </Button>
+                  {encryptedWorkspace ? null : (
+                    <Button
+                      variant="secondary"
+                      size="small"
+                      xstyle={styles.destructiveOutline}
+                      onClick={() => setLeaveDialogOpen(true)}
+                    >
+                      {t('workspace.danger.leaveWorkspace.button')}
+                    </Button>
+                  )}
                 </MobileSettingsRow>
               )}
               {role === 'owner' && (
                 <MobileSettingsRow
                   label={t('workspace.danger.deleteWorkspace.title')}
-                  helper={t('workspace.danger.deleteWorkspace.description')}
+                  helper={t(
+                    encryptedWorkspace
+                      ? 'workspace.danger.deleteWorkspace.encryptedDescription'
+                      : 'workspace.danger.deleteWorkspace.description'
+                  )}
                   stack
                 >
                   <Button

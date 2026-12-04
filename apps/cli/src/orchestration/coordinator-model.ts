@@ -1,64 +1,50 @@
 import type {
   LodyError,
+  LodyOperationOutputPreview,
   MachineId,
   MessageContent,
   SessionHistoryInput,
   SessionMeta,
   StoredLodyOperation,
 } from '@lody/shared';
-import { describeChatFailure, readChatFailureNotice } from '@lody/shared';
+import { describeChatFailure, LODY_MAX_CHAIN_DEPTH, readChatFailureNotice } from '@lody/shared';
 import {
   getOperationProgressTargetKey,
   type OperationProgressStatusByTarget,
 } from '@lody/shared/session-data';
+import type { DepthLimitedIntent } from './inbox/model';
+import { previewOutput, type OutputContinuation } from './output-preview';
 const TARGET_OUTPUT_PREVIEW_MAX_BYTES = 8 * 1024;
-const truncateTargetOutput = (
-  text: string
-): { text: string; truncated?: true; omittedBytes?: number } => {
-  const originalBytes = Buffer.byteLength(text, 'utf8');
-  if (originalBytes <= TARGET_OUTPUT_PREVIEW_MAX_BYTES) return { text };
-  const marker = '\n…\n';
-  const characters = Array.from(text);
-  const render = (keptCharacters: number) => {
-    const headCount = Math.ceil(keptCharacters / 2);
-    const tailCount = keptCharacters - headCount;
-    return `${characters.slice(0, headCount).join('')}${marker}${characters
-      .slice(characters.length - tailCount)
-      .join('')}`;
-  };
-  let low = 0;
-  let high = characters.length;
-  let best = 0;
-  while (low <= high) {
-    const middle = Math.floor((low + high) / 2);
-    if (Buffer.byteLength(render(middle), 'utf8') <= TARGET_OUTPUT_PREVIEW_MAX_BYTES) {
-      best = middle;
-      low = middle + 1;
-    } else {
-      high = middle - 1;
-    }
-  }
-  const headCount = Math.ceil(best / 2);
-  const tailCount = best - headCount;
-  const kept = `${characters.slice(0, headCount).join('')}${characters
-    .slice(characters.length - tailCount)
-    .join('')}`;
-  return {
-    text: render(best),
-    truncated: true,
-    omittedBytes: originalBytes - Buffer.byteLength(kept, 'utf8'),
-  };
-};
 
-export const assistantOutputPreview = (
-  assistant: Pick<SessionHistoryInput, 'items'>
-): ReturnType<typeof truncateTargetOutput> | undefined => {
+/**
+ * The assistant output an Operation previews: every visible text item, joined. A
+ * `lody_session_history` read by turnId pages this same text, so preview offsets apply.
+ */
+export const assistantOutputText = (assistant: {
+  readonly items?: readonly unknown[];
+}): string | undefined => {
   const text = (assistant.items ?? [])
-    .filter((item): item is Extract<MessageContent, { type: 'text' }> => item.type === 'text')
+    .filter(
+      (item): item is Extract<MessageContent, { type: 'text' }> =>
+        typeof item === 'object' &&
+        item !== null &&
+        (item as { type?: unknown }).type === 'text' &&
+        typeof (item as { text?: unknown }).text === 'string'
+    )
     .map((item) => item.text)
     .filter((item) => item.length > 0)
     .join('\n\n');
-  return text.length > 0 ? truncateTargetOutput(text) : undefined;
+  return text.length > 0 ? text : undefined;
+};
+
+export const assistantOutputPreview = (
+  assistant: Pick<SessionHistoryInput, 'items'>,
+  continuation: OutputContinuation
+): LodyOperationOutputPreview | undefined => {
+  const text = assistantOutputText(assistant);
+  return text === undefined
+    ? undefined
+    : previewOutput(text, TARGET_OUTPUT_PREVIEW_MAX_BYTES, continuation);
 };
 
 const failureReferenceMs = (output: readonly SessionHistoryInput[], fallbackMs: number): number => {
@@ -148,7 +134,8 @@ export function progressIsSettled(
     if (
       item.status === 'succeeded' ||
       item.status === 'cancelled' ||
-      (item.status === 'failed' && item.error.code === 'TARGET_FAILED')
+      (item.status === 'failed' &&
+        (item.error.code === 'TARGET_FAILED' || item.error.code === 'STEER_DELIVERY_UNKNOWN'))
     ) {
       if (item.status === 'succeeded' || published.has(key)) expected.set(key, item.status);
     } else if (item.status === 'active' && item.inputDurable) expected.set(key, 'created');
@@ -196,3 +183,33 @@ export function resolveOperationTargetMachineId(args: {
   }
   return args.requesterMeta?.machineId;
 }
+
+export const buildChainDepthNotice = (notice: {
+  id: string;
+  source: 'delegationChainResultsHeld' | 'delegationChainDispatchRejected';
+  message: string;
+  timestamp: string;
+}): SessionHistoryInput => ({
+  id: notice.id,
+  role: 'system',
+  timestamp: notice.timestamp,
+  fileDiff: [],
+  items: [
+    {
+      type: 'system_notice',
+      name: 'agent_warning',
+      meta: { source: notice.source, message: notice.message },
+    },
+  ],
+});
+
+export const buildHeldResultsNotice = (
+  { intentId, pendingResults }: DepthLimitedIntent,
+  timestamp: string
+): SessionHistoryInput =>
+  buildChainDepthNotice({
+    id: `chain-depth-limit:${intentId}`,
+    source: 'delegationChainResultsHeld',
+    timestamp,
+    message: `The delegation chain reached its limit of ${LODY_MAX_CHAIN_DEPTH} hops, so ${pendingResults} delegated ${pendingResults === 1 ? 'result was' : 'results were'} not handed to the agent automatically. ${pendingResults === 1 ? 'It' : 'They'} will be included with your next message.`,
+  });

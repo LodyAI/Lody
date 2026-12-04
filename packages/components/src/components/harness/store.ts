@@ -10,14 +10,7 @@
  */
 import { useSyncExternalStore } from 'react';
 
-import {
-  MODELS,
-  type Autonomy,
-  type Effort,
-  type FsScope,
-  type Network,
-  type AuthMethod,
-} from './catalog';
+import { type Autonomy, type Effort, type FsScope, type Network, type AuthMethod } from './catalog';
 
 export interface HarnessConfig {
   mainModel: string;
@@ -77,6 +70,8 @@ export interface HarnessState {
    * them — pairing surfaces a real machine rather than minting a fake row.
    */
   activeDevice: string | null;
+  authenticationMethods: import('./catalog').AuthenticationMethod[];
+  authenticationStatus: 'loading' | 'ready' | 'error' | 'unsupported';
   credentials: Record<string, Credential>;
   customs: CustomProvider[];
   models: SorbetModel[];
@@ -86,7 +81,27 @@ export interface HarnessState {
    * toggles pretend to have; `null` until the machine answers.
    */
   hostSettings: import('@lody/shared/local-machine-rpc').SorbetHostSettings | null;
-  status: 'loading' | 'ready' | 'error' | 'unsupported' | 'no-agent' | 'no-runtime';
+  /**
+   * `unreachable` is the one that is not about the machine at all: it speaks
+   * the store protocols, but only to a client on that machine, and this
+   * workspace offers no encrypted plane to ask it from. See `storeUnreachable`.
+   *
+   * `mirrored` is the read-only answer to the same situation: the machine's
+   * daemon published what it read from its Sorbet store into its Machine Flock,
+   * which this client can read, but nothing here can be written back. The lists
+   * are the machine's own descriptors and `mirroredAt` says how old that read is.
+   */
+  status:
+    | 'loading'
+    | 'ready'
+    | 'error'
+    | 'unsupported'
+    | 'unreachable'
+    | 'mirrored'
+    | 'no-agent'
+    | 'no-runtime';
+  /** When the machine last read its Sorbet store; null unless `status` is `mirrored`. */
+  mirroredAt: number | null;
   /** Whether the machine spoke `sorbet/host-settings-*` on the last probe. */
   hostSettingsSupported: boolean;
   profile: HarnessConfig;
@@ -120,11 +135,14 @@ const DEFAULT_PROFILE: HarnessConfig = {
 const initial = (): HarnessState => ({
   version: 1,
   activeDevice: null,
+  authenticationMethods: [],
+  authenticationStatus: 'loading',
   credentials: {},
   customs: [],
   models: [],
   hostSettings: null,
   hostSettingsSupported: false,
+  mirroredAt: null,
   status: 'loading',
   profile: DEFAULT_PROFILE,
   overrides: {},
@@ -149,11 +167,14 @@ function hydrate() {
       state = {
         ...initial(),
         ...parsed,
+        authenticationMethods: [],
+        authenticationStatus: 'loading',
         credentials: {},
         customs: [],
         models: [],
         hostSettings: null,
         hostSettingsSupported: false,
+        mirroredAt: null,
         status: 'loading',
       };
   } catch {}
@@ -164,11 +185,14 @@ function commit(next: HarnessState) {
   try {
     // Only what the surface owns is persisted; machine-owned lists are a view.
     const {
+      authenticationMethods: _authenticationMethods,
+      authenticationStatus: _authenticationStatus,
       credentials: _credentials,
       customs: _customs,
       models: _models,
       hostSettings: _hostSettings,
       hostSettingsSupported: _hostSettingsSupported,
+      mirroredAt: _mirroredAt,
       status: _status,
       ...persisted
     } = next;
@@ -194,6 +218,23 @@ export function useHarness(): HarnessState {
 /** Current state, for event handlers. */
 export const getHarness = () => state;
 
+/**
+ * An empty list from a store this client could not reach says nothing about the
+ * machine: no claim of "no connections", and no write.
+ */
+export const storeUnreadable = (s: Pick<HarnessState, 'status'>): boolean =>
+  s.status === 'unsupported' || s.status === 'unreachable';
+
+/** The machine's store read through its own mirror rows: readable, never writable. */
+export const storeMirrored = (s: Pick<HarnessState, 'status'>): boolean => s.status === 'mirrored';
+
+/**
+ * Whether the store's write controls must be drawn disabled. A mirrored view is
+ * the machine's last read, not a channel back to it, so every write — sign-in
+ * included — happens on the machine that owns the store.
+ */
+export const storeLocked = (s: Pick<HarnessState, 'status'>): boolean => s.status !== 'ready';
+
 /* ── derived ───────────────────────────────────────────────────────────── */
 
 export function effectiveConfig(s: HarnessState, device: string | null): HarnessConfig {
@@ -204,12 +245,7 @@ export function overriddenKeys(s: HarnessState, device: string | null): ConfigKe
   return device ? (Object.keys(s.overrides[device] ?? {}) as ConfigKey[]) : [];
 }
 
-/**
- * The static-catalogue model pool — kept for reconciling legacy picks. The
- * Models page itself reads the machine's ACP capability entry instead
- * (`device-capabilities.ts`); an endpoint's models still count here because
- * that entry is exactly what the probe that discovered them writes.
- */
+/** The selected machine's reported model pool; absent models are never invented. */
 export function availableModels(s: HarnessState) {
   if (s.models.length > 0) {
     return s.models.map((model) => ({
@@ -220,7 +256,7 @@ export function availableModels(s: HarnessState) {
       tier: 'balanced' as const,
     }));
   }
-  return MODELS.filter((model) => s.credentials[model.provider]);
+  return [];
 }
 
 /**
@@ -230,22 +266,42 @@ export function availableModels(s: HarnessState) {
  * the list with nothing selected rather than a pick it cannot name.
  */
 function reconcileModels(s: HarnessState): HarnessState {
+  if (s.status !== 'ready' && s.status !== 'mirrored') return s;
   const valid = new Set(availableModels(s).map((model) => model.id));
   const profile = { ...s.profile };
-  if (profile.mainModel && !valid.has(profile.mainModel)) profile.mainModel = '';
-  if (profile.subModel && !valid.has(profile.subModel)) profile.subModel = '';
+  if (!s.profileKeys?.includes('mainModel') && profile.mainModel && !valid.has(profile.mainModel))
+    profile.mainModel = '';
+  if (!s.profileKeys?.includes('subModel') && profile.subModel && !valid.has(profile.subModel))
+    profile.subModel = '';
   return { ...s, profile };
 }
 
 /* ── actions ───────────────────────────────────────────────────────────── */
 
 export const harness = {
+  applyAuthentication(
+    authenticationMethods: HarnessState['authenticationMethods'],
+    authenticationStatus: HarnessState['authenticationStatus']
+  ) {
+    commit({ ...state, authenticationMethods, authenticationStatus });
+  },
   /**
    * The machine's answer to a credentials/providers read. Reconciliation keeps
-   * the model picks pointing at providers that still exist.
+   * the model picks pointing at providers that still exist. Only a `mirrored`
+   * patch keeps a mirror stamp; every other status is a live answer or no answer,
+   * and neither may be aged by an earlier row.
    */
-  applyRemote(patch: Pick<HarnessState, 'credentials' | 'customs' | 'models' | 'status'>) {
-    commit(reconcileModels({ ...state, ...patch }));
+  applyRemote(
+    patch: Pick<HarnessState, 'credentials' | 'customs' | 'models' | 'status'> &
+      Partial<Pick<HarnessState, 'mirroredAt'>>
+  ) {
+    commit(
+      reconcileModels({
+        ...state,
+        mirroredAt: patch.status === 'mirrored' ? (patch.mirroredAt ?? null) : null,
+        ...patch,
+      })
+    );
   },
 
   /**
@@ -257,7 +313,20 @@ export const harness = {
   },
 
   select(device: string) {
-    commit({ ...state, activeDevice: device });
+    if (state.activeDevice === device) return;
+    commit({
+      ...state,
+      activeDevice: device,
+      authenticationMethods: [],
+      authenticationStatus: 'loading',
+      credentials: {},
+      customs: [],
+      models: [],
+      status: 'loading',
+      mirroredAt: null,
+      hostSettings: null,
+      hostSettingsSupported: false,
+    });
   },
 
   /**

@@ -1,4 +1,10 @@
-import type { LodyOperationItemResult, MachineId, SessionId, WorkspaceId } from '@lody/shared';
+import {
+  LODY_MAX_CHAIN_DEPTH,
+  type LodyOperationItemResult,
+  type MachineId,
+  type SessionId,
+  type WorkspaceId,
+} from '@lody/shared';
 import Database from 'better-sqlite3';
 import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, Scheduler } from 'effect';
 import { TestClock } from 'effect/testing';
@@ -10,12 +16,14 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LodyOperationStore } from '../operation-store';
+import { previewOutput } from '../output-preview';
 import { inboxRepositoryLayer } from '../platform/inbox-repository';
 import { OrchestrationStorageFailure } from '../storage-error';
 import { InboxSqlite } from './sqlite';
 import { ExecutionMembers, makeExecutionOwner } from './execution-owner';
 import {
   batchDepth,
+  batchHistoryMembers,
   batchPreview,
   INBOX_PREVIEW_BYTES,
   type InboxInput,
@@ -111,6 +119,40 @@ describe('durable Operation inbox', () => {
     expect(f.sql.begin(human, 'human-execution')).toBe(true);
     f.sql.release({ ...human, executionId: 'human-execution', outcome: 'normal' });
     expect(f.sql.begin(automated, 'event-execution')).toBe(true);
+  });
+  it('stores result continuations without the delegating Automation origin', () => {
+    const f = fixture();
+    f.store.accept({
+      workspaceId: 'workspace' as WorkspaceId,
+      ownerMachineId: 'machine' as MachineId,
+      requesterSessionId: 'A' as SessionId,
+      requesterUserId: 'human',
+      operationId: 'from-automation',
+      kind: 'session_chat',
+      canonicalCommand: { operationId: 'from-automation' },
+      frozenContinuationConfig: {
+        sourceTurnId: 'automation-turn',
+        inputConfig: {
+          prompt: 'ci failed',
+          _lodyAutomation: {
+            invocationId: 'invocation',
+            ruleId: 'rule',
+            ruleRevision: 1,
+            eventRef: 'event',
+            authorizationUserId: 'human',
+          },
+        },
+      },
+      initiatorChainDepth: 0,
+      createdAt: '2026-10-12T00:00:00.000Z',
+      deadlineAt: '2026-10-13T00:00:00.000Z',
+      items: [],
+    });
+    f.store.finish('A' as SessionId, 'from-automation', { type: 'result', value: { items: [] } });
+    const [intent] = f.sql.pending('workspace');
+    expect(intent?.input.kind).toBe('automatic');
+    expect(intent?.input.config).not.toHaveProperty('_lodyAutomation');
+    expect(intent?.input.config).toMatchObject({ prompt: 'ci failed' });
   });
   it('an idle wakeable receipt survives reopen and duplicate release creates no second intent', () => {
     const f = fixture();
@@ -310,6 +352,39 @@ describe('durable Operation inbox', () => {
     expect(b.config.prompt).toBe('current human request');
     expect(f.sql.members(b)[0].chainDepth).toBe(15);
     expect(batchDepth({ ...f.input, kind: 'automatic' }, [15])).toBe(16);
+  });
+  it('delivers results from the last permitted hop to an automatic continuation at the cap', () => {
+    const f = fixture();
+    f.add('final-hop', LODY_MAX_CHAIN_DEPTH - 1);
+    const [intent] = f.sql.pending('workspace');
+    const batch = f.sql.prepare(intent.input, 'owner', intent.intentId)!;
+    expect(batch.chainDepth).toBe(LODY_MAX_CHAIN_DEPTH);
+    expect(f.sql.members(batch).map((m) => m.operationId)).toEqual(['final-hop']);
+    expect(f.sql.depthLimitedIntents('workspace')).toEqual([]);
+  });
+  it('keeps results past the cap for the next human input and reports them once', () => {
+    const f = fixture();
+    const capped = { ...f.input, config: { prompt: 'last hop', chainDepth: LODY_MAX_CHAIN_DEPTH } };
+    expect(f.sql.accept(capped)).toBe(true);
+    expect(f.sql.begin(capped, 'execution-1')).toBe(true);
+    f.add('late', LODY_MAX_CHAIN_DEPTH - 1);
+    f.add('later', LODY_MAX_CHAIN_DEPTH - 1);
+    f.sql.release({ ...capped, executionId: 'execution-1', outcome: 'normal' });
+    const [intent] = f.sql.pending('workspace');
+    expect(f.sql.prepare(intent.input, 'owner', intent.intentId)).toBeUndefined();
+    expect(f.sql.pending('workspace')).toEqual([]);
+    const [limited] = f.sql.depthLimitedIntents('workspace');
+    expect(limited).toEqual({
+      intentId: intent.intentId,
+      sessionId: 'A',
+      pendingResults: 2,
+    });
+    f.sql.acknowledgeDepthLimited(limited.intentId);
+    expect(f.sql.depthLimitedIntents('workspace')).toEqual([]);
+    const human = { ...f.input, inputId: 'user-2' };
+    expect(f.sql.accept(human)).toBe(true);
+    const delivered = f.sql.prepare(human, 'owner')!;
+    expect(f.sql.members(delivered).map((m) => m.operationId)).toEqual(['late', 'later']);
   });
   it('a newer human acceptance invalidates automatic preparation before submission', () => {
     const f = fixture();
@@ -729,6 +804,77 @@ describe('Inbox recovery and retained settlement', () => {
     expect(received).toEqual([['first'], ['second']]);
     expect(f.sql.pending('workspace')).toEqual([]);
   });
+
+  it('backs off relaunching a batch whose launch returned without consuming it', async () => {
+    const f = fixture();
+    f.add('one');
+    const attempts: string[] = [];
+    let refuse = true;
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const consumed = yield* Deferred.make<void>();
+          let inbox: OperationInbox['Service'];
+          const execution = Layer.succeed(InboxExecution, {
+            ready: () => true,
+            admit: () => true,
+            report: () => Effect.void,
+            launch: (batch) =>
+              Effect.gen(function* () {
+                attempts.push(batch.batchId);
+                if (refuse) return;
+                expect(yield* inbox.begin(batch, 'exec')).toBe(true);
+                yield* inbox.submit(batch, batch, 'exec', () => undefined);
+                yield* inbox.settle(batch, 'settled');
+                yield* inbox.release({ ...batch, executionId: 'exec', outcome: 'normal' });
+                yield* Deferred.succeed(consumed, undefined);
+              }),
+          });
+          yield* Effect.gen(function* () {
+            inbox = yield* OperationInbox;
+            yield* TestClock.adjust(0);
+            expect(attempts).toHaveLength(1);
+            for (let i = 0; i < 5; i++) yield* inbox.wake;
+            yield* TestClock.adjust(0);
+            expect(attempts).toHaveLength(1);
+            for (const delay of [1_000, 2_000, 4_000]) {
+              const before = attempts.length;
+              yield* TestClock.adjust(delay - 1);
+              yield* TestClock.adjust(0);
+              expect(attempts).toHaveLength(before);
+              yield* TestClock.adjust(1);
+              yield* TestClock.adjust(0);
+              expect(attempts).toHaveLength(before + 1);
+            }
+            refuse = false;
+            const before = attempts.length;
+            yield* inbox.release({
+              ...f.input,
+              sessionId: 'B',
+              executionId: 'other-session',
+              outcome: 'normal',
+            });
+            yield* TestClock.adjust(0);
+            expect(attempts).toHaveLength(before);
+            yield* inbox.release({ ...f.input, executionId: 'same-session', outcome: 'normal' });
+            yield* TestClock.adjust(0);
+            yield* Deferred.await(consumed);
+            expect(attempts).toHaveLength(before + 1);
+            expect(new Set(attempts).size).toBe(1);
+            expect(f.sql.pending('workspace')).toEqual([]);
+            yield* TestClock.adjust(60_000);
+            expect(attempts).toHaveLength(before + 1);
+          }).pipe(
+            Effect.provide(
+              OperationInbox.layer('workspace', 'owner').pipe(
+                Layer.provide(Layer.merge(inboxRepositoryLayer(f.sql), execution))
+              )
+            )
+          );
+        })
+      ).pipe(Effect.provide(TestClock.layer()))
+    );
+  });
 });
 
 it('reads an oversized member in bounded fragments without dropping any result bytes', async () => {
@@ -1056,6 +1202,7 @@ it('expires consumed copied payloads with Operations, retaining unconsumed resul
   const f = fixture(() => time);
   f.start();
   f.add('consumed');
+  f.store.settleProgress(f.input.sessionId as SessionId, 'consumed');
   const batch = f.sql.prepare(f.input, 'owner')!;
   f.sql.fence(batch, 'execution-1');
   f.sql.settle(batch, 'settled');
@@ -1305,6 +1452,33 @@ it('includes the header and omission footer in the complete 64 KiB preview budge
   expect(Buffer.byteLength(preview, 'utf8')).toBeLessThanOrEqual(INBOX_PREVIEW_BYTES);
   expect(preview).toContain('Shown 0/1.');
   expect(f.sql.members(batch)).toHaveLength(1);
+});
+
+it('gives agents the output continuation but keeps the history copy in the older preview shape', () => {
+  const f = fixture();
+  f.start();
+  const target = { sessionId: 'B' as SessionId, userTurnId: 'b-input' };
+  f.add('long', 0, [
+    {
+      status: 'succeeded',
+      target,
+      assistantTurnId: 'assistant:b-input',
+      output: previewOutput('finding '.repeat(4_000), 8 * 1024, {
+        sessionId: 'B',
+        turnId: 'assistant:b-input',
+      }),
+    },
+  ]);
+  const batch = f.sql.prepare(f.input, 'owner')!;
+  const members = f.sql.members(batch);
+  expect(batchPreview(batch, members)).toContain(
+    '"continue":{"sessionId":"B","turnId":"assistant:b-input"'
+  );
+  const [history] = batchHistoryMembers(batch, members);
+  if (history?.completion.type !== 'result') throw new Error('expected result');
+  const item = history.completion.value.items[0];
+  if (item?.status !== 'succeeded' || !item.output) throw new Error('expected output');
+  expect(Object.keys(item.output)).toEqual(['text', 'truncated']);
 });
 
 describe('manual Stop receipts', () => {

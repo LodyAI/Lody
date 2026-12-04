@@ -23,6 +23,7 @@ import {
 } from '../src/protocol';
 import { RecoveryVaultLocalStore, RecoveryVaultStore } from '../src/services';
 import {
+  createRecoveryVault,
   createRecoveryVaultWithPasskey,
   createRecoveryVaultWithPassword,
   openRecoveryVault,
@@ -473,6 +474,227 @@ describe('recovery vault password & passkey-first workflows', () => {
           });
           expect(opened.vaultId).toBe(vault.vaultId);
         }).pipe(Effect.provide(layer))
+      )
+    );
+  });
+
+  it('verifies remote readback during createWithPassword without a redundant index read on openWithPassword', async () => {
+    const harness = makeStores();
+    let putImmutables = 0;
+    let entryReads = 0;
+    let batchReads = 0;
+    let indexReads = 0;
+    let tamperReadback = false;
+    const countedStore: RecoveryVaultStore['Service'] = {
+      ...harness.store,
+      putImmutable: (vaultId, entry) =>
+        Effect.suspend(() => {
+          putImmutables++;
+          return harness.store.putImmutable(vaultId, entry);
+        }),
+      readEntry: (vaultId, entryId) =>
+        Effect.gen(function* () {
+          entryReads++;
+          const stored = yield* harness.store.readEntry(vaultId, entryId);
+          if (tamperReadback && stored) {
+            const mutated = new Uint8Array(stored.body);
+            mutated[mutated.length - 1] ^= 1;
+            return { ...stored, body: mutated };
+          }
+          return stored;
+        }),
+      readEntries: (vaultId, entryIds) =>
+        Effect.suspend(() => {
+          if (entryIds.length > 8) return Effect.fail({ code: 'invalid-input' });
+          batchReads++;
+          return Effect.forEach(entryIds, (entryId) => harness.store.readEntry(vaultId, entryId));
+        }),
+      readIndex: (vaultId) =>
+        Effect.suspend(() => {
+          indexReads++;
+          return harness.store.readIndex(vaultId);
+        }),
+    };
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          tamperReadback = true;
+          const tampered = yield* Effect.result(
+            createRecoveryVaultWithPassword({
+              locator: 'https://api.lody.test',
+              password: 'readback-check-password',
+              kdf: FAST_KDF,
+              store: countedStore,
+              local: harness.journal,
+            })
+          );
+          expect(Result.isFailure(tampered) ? tampered.failure : null).toMatchObject({
+            code: 'storage',
+          });
+
+          tamperReadback = false;
+          putImmutables = 0;
+          entryReads = 0;
+          batchReads = 0;
+          indexReads = 0;
+          const { vault } = yield* createRecoveryVaultWithPassword({
+            locator: 'https://api.lody.test',
+            password: 'readback-check-password',
+            kdf: FAST_KDF,
+            store: countedStore,
+            local: harness.journal,
+          });
+          expect(putImmutables).toBe(1);
+          expect(entryReads).toBe(2);
+          expect(batchReads).toBe(0);
+          expect(indexReads).toBe(1);
+
+          indexReads = 0;
+          batchReads = 0;
+          const opened = yield* openRecoveryVaultWithPassword({
+            vaultId: vault.vaultId,
+            locator: vault.locator,
+            password: 'readback-check-password',
+            store: countedStore,
+            local: harness.journal,
+          });
+          expect(opened.vaultId).toBe(vault.vaultId);
+          expect(indexReads).toBe(1);
+          expect(batchReads).toBe(1);
+        })
+      )
+    );
+  });
+
+  it('runs beforeUpload after local validation/persistFile and propagates real errors without masking as storage', async () => {
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const harness = makeStores();
+          const events: string[] = [];
+          const trackedStore: RecoveryVaultStore['Service'] = {
+            ...harness.store,
+            putImmutable: (vaultId, entry) =>
+              Effect.suspend(() => {
+                events.push(`put:${vaultId}`);
+                return harness.store.putImmutable(vaultId, entry);
+              }),
+          };
+
+          let capturedFileVaultId = '';
+          let handedPersistCopy: Uint8Array | undefined;
+          const fileFail = yield* Effect.result(
+            createRecoveryVault({
+              locator: 'https://api.lody.test',
+              store: trackedStore,
+              local: harness.journal,
+              persistFile: (copy) =>
+                Effect.sync(() => {
+                  handedPersistCopy = copy;
+                  events.push('persistFile');
+                }),
+              beforeUpload: (vaultId) =>
+                Effect.suspend(() => {
+                  capturedFileVaultId = vaultId;
+                  events.push('beforeUpload:file');
+                  return Effect.fail({ code: 'replacing' });
+                }),
+            })
+          );
+          expect(Result.isFailure(fileFail) ? fileFail.failure : null).toEqual({
+            code: 'replacing',
+          });
+          expect(handedPersistCopy && handedPersistCopy.length > 0).toBe(true);
+          expect(handedPersistCopy?.every((byte) => byte === 0)).toBe(true);
+          expect(capturedFileVaultId).toMatch(/^[0-9a-f]{64}$/);
+          expect(events).toEqual(['persistFile', 'beforeUpload:file']);
+
+          let passwordBeforeCalls = 0;
+          const invalidPw = yield* Effect.result(
+            createRecoveryVaultWithPassword({
+              locator: 'https://api.lody.test',
+              password: 'short',
+              kdf: FAST_KDF,
+              store: trackedStore,
+              local: harness.journal,
+              beforeUpload: () =>
+                Effect.sync(() => {
+                  passwordBeforeCalls++;
+                }),
+            })
+          );
+          expect(Result.isFailure(invalidPw) ? invalidPw.failure : null).toMatchObject({
+            code: 'invalid-input',
+          });
+          expect(passwordBeforeCalls).toBe(0);
+
+          const pwFail = yield* Effect.result(
+            createRecoveryVaultWithPassword({
+              locator: 'https://api.lody.test',
+              password: 'valid-long-password',
+              kdf: FAST_KDF,
+              store: trackedStore,
+              local: harness.journal,
+              beforeUpload: (vaultId) =>
+                Effect.suspend(() => {
+                  events.push(`beforeUpload:pw:${vaultId.length}`);
+                  return Effect.fail({ code: 'conflict' });
+                }),
+            })
+          );
+          expect(Result.isFailure(pwFail) ? pwFail.failure : null).toEqual({ code: 'conflict' });
+          expect(events).toEqual(['persistFile', 'beforeUpload:file', 'beforeUpload:pw:64']);
+
+          const vaultId = yield* generateRecoveryVaultId();
+          const ceremony = yield* syntheticPrf(Buffer.alloc(16, 11).toString('base64url'), 11);
+          let passkeyBeforeCalls = 0;
+          const invalidPasskey = yield* Effect.result(
+            createRecoveryVaultWithPasskey({
+              vaultId,
+              locator: 'https://api.lody.test',
+              registration: ceremony.registration,
+              assertion: ceremony.assertion,
+              label: '',
+              store: trackedStore,
+              local: harness.journal,
+              beforeUpload: () =>
+                Effect.sync(() => {
+                  passkeyBeforeCalls++;
+                }),
+            })
+          );
+          expect(Result.isFailure(invalidPasskey) ? invalidPasskey.failure : null).toMatchObject({
+            code: 'invalid-input',
+          });
+          expect(passkeyBeforeCalls).toBe(0);
+
+          const passkeyFail = yield* Effect.result(
+            createRecoveryVaultWithPasskey({
+              vaultId,
+              locator: 'https://api.lody.test',
+              registration: ceremony.registration,
+              assertion: ceremony.assertion,
+              label: 'Touch ID',
+              store: trackedStore,
+              local: harness.journal,
+              beforeUpload: (id) =>
+                Effect.suspend(() => {
+                  events.push(`beforeUpload:passkey:${id === vaultId}`);
+                  return Effect.fail({ code: 'replacing' });
+                }),
+            })
+          );
+          disposePrf(ceremony.assertion);
+          expect(Result.isFailure(passkeyFail) ? passkeyFail.failure : null).toEqual({
+            code: 'replacing',
+          });
+          expect(events).toEqual([
+            'persistFile',
+            'beforeUpload:file',
+            'beforeUpload:pw:64',
+            'beforeUpload:passkey:true',
+          ]);
+        })
       )
     );
   });

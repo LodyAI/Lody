@@ -1356,6 +1356,7 @@ describe('RuntimeProvider warm workspace preparation', () => {
       try {
         await act(async () => {
           await router.load();
+          vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
           root.render(
             <Provider store={store}>
               <RouterProvider router={router} />
@@ -1367,23 +1368,23 @@ describe('RuntimeProvider warm workspace preparation', () => {
         expect(router.state.location.pathname).toBe('/local/chat');
         expect(store.get(runtimeInitializingAtom)).toBe(true);
         expect(container.textContent).not.toContain('protected history');
-        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
         await act(async () => received.resolve());
         if (!installed) {
           expect(store.get(runtimeInitializingAtom)).toBe(true);
           expect(router.state.location.pathname).toBe('/local/chat');
-          await act(async () => vi.advanceTimersByTimeAsync(15_000));
+          for (const delay of [1_000, 2_000, 4_000, 13_000, 15_000])
+            await act(async () => vi.advanceTimersByTimeAsync(delay));
+          // Dedicated waiting-key view replaces BootShell so the 30s Clear cache / Hard reset prompt never fires.
+          expect(container.querySelector('[data-testid="e2ee-waiting-key-view"]')).not.toBeNull();
+          expect(container.querySelector('[role="status"]')).not.toBeNull();
+          expect(container.textContent).not.toContain('Clear cache');
         }
         vi.useRealTimers();
         expect(store.get(runtimeAtom)).toBe(installed ? prepared : null);
-        expect(store.get(runtimeInitializingAtom)).toBe(false);
+        expect(store.get(runtimeInitializingAtom)).toBe(!installed);
         expect(prepared.disposed).toBe(false);
-        expect(router.state.location.pathname).toBe(
-          installed ? '/local/chat' : '/workspace/e2ee/local%3Aworkspace'
-        );
-        expect(container.textContent).toContain(
-          installed ? 'protected history' : 'workspace control'
-        );
+        expect(router.state.location.pathname).toBe('/local/chat');
+        expect(container.textContent?.includes('protected history')).toBe(installed);
       } finally {
         await act(async () => received.resolve());
       }
@@ -1459,13 +1460,21 @@ describe('RuntimeProvider warm workspace preparation', () => {
     expect(prepared.disposed).toBe(false);
   });
 
-  const lateKeyRuntime = (arrivesOnRefresh: number, fail?: (refresh: number) => Error | null) => {
+  const lateKeyRuntime = (
+    arrivesOnRefresh: number,
+    fail?: (refresh: number) => Error | null | Promise<Error | null>
+  ) => {
     ordinaryCloud();
     listEncrypted();
     let onHead: ((head: unknown) => void) | undefined;
     let headLength = 1;
+    let keyInstalled = false;
     const counter = {
+      fullRefreshes: 0,
       refreshes: 0,
+      installKey: () => {
+        keyInstalled = true;
+      },
       ledgerHint: () =>
         act(async () => {
           onHead?.({
@@ -1482,18 +1491,20 @@ describe('RuntimeProvider warm workspace preparation', () => {
       length: 1,
       headHash: 'bb'.repeat(32),
       epoch: 1,
-      hasCurrentKey: counter.refreshes >= arrivesOnRefresh,
-      writeEpoch: counter.refreshes >= arrivesOnRefresh ? 1 : null,
+      hasCurrentKey: keyInstalled,
+      writeEpoch: keyInstalled ? 1 : null,
       rotationRequired: false,
     });
     environment.e2eeWorkspaces!.describe = async () => encryptedDescriptor('local:workspace');
     environment.e2eeWorkspaces!.runtime = {
       open: async () => status(),
       status: async () => status(),
-      refresh: async () => {
+      refresh: async (_id, options) => {
         counter.refreshes++;
-        const error = fail?.(counter.refreshes);
+        if (options?.keyMode === 'full') counter.fullRefreshes++;
+        const error = await fail?.(counter.refreshes);
         if (error) throw error;
+        if (counter.fullRefreshes >= arrivesOnRefresh) keyInstalled = true;
         return status();
       },
       close: async () => {},
@@ -1502,36 +1513,101 @@ describe('RuntimeProvider warm workspace preparation', () => {
       onHead = next as (head: unknown) => void;
       return () => {};
     };
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
     return counter;
   };
-  const advanceFirstKeyPolls = async () => {
-    for (const delay of [1_000, 2_000, 4_000, 8_000])
-      await act(async () => vi.advanceTimersByTimeAsync(delay));
-  };
+  const advanceFirstKeyPoll = (delay: number) =>
+    act(async () => vi.advanceTimersByTimeAsync(delay));
 
-  it('opens once a late mailbox key arrives on a backoff re-poll', async () => {
-    lateKeyRuntime(3);
+  it('opens when the key arrives on the second backoff recheck and cancels the third', async () => {
+    const counter = lateKeyRuntime(3, (refresh) =>
+      refresh === 2 ? new Error('mailbox temporarily unavailable') : null
+    );
     await render();
     expect(store.get(runtimeAtom)).toBeNull();
     expect(store.get(runtimeInitializingAtom)).toBe(true);
-    await advanceFirstKeyPolls();
+    await advanceFirstKeyPoll(1_000);
+    expect(store.get(runtimeAtom)).toBeNull();
+    await advanceFirstKeyPoll(1_999);
+    expect(counter.fullRefreshes).toBe(2);
+    await advanceFirstKeyPoll(1);
     expect(store.get(runtimeAtom)).toBe(prepared);
+    expect(store.get(runtimeInitializingAtom)).toBe(false);
+    await advanceFirstKeyPoll(60_000);
+    expect(counter.fullRefreshes).toBe(3);
   });
 
-  it('spends the bounded re-polls only on its own timer, never on external refreshes', async () => {
+  it('stops after three automatic rechecks and opens through the manual check', async () => {
     const counter = lateKeyRuntime(Infinity);
     await render();
     for (let i = 0; i < 6; i++) await counter.ledgerHint();
-    expect(counter.refreshes).toBe(7);
-    expect(store.get(runtimeInitializingAtom)).toBe(true);
-    await advanceFirstKeyPolls();
-    expect(counter.refreshes).toBe(11);
+    expect(counter.fullRefreshes).toBe(7);
+    for (const delay of [1_000, 2_000, 4_000, 60_000]) await advanceFirstKeyPoll(delay);
+    expect(counter.fullRefreshes).toBe(10);
     expect(store.get(runtimeAtom)).toBeNull();
-    expect(store.get(runtimeInitializingAtom)).toBe(false);
-    await act(async () => vi.advanceTimersByTimeAsync(60_000));
-    expect(counter.refreshes).toBe(11);
+    expect(container.querySelector('[role="status"]')).not.toBeNull();
+    const checkAgain = container.querySelector<HTMLButtonElement>(
+      '[data-testid="e2ee-waiting-key-check"]'
+    );
+    expect(checkAgain).not.toBeNull();
+    counter.installKey();
+    await act(async () => checkAgain!.click());
+    expect(store.get(runtimeAtom)).toBe(prepared);
+    expect(container.querySelector('[role="status"]')).toBeNull();
+    await advanceFirstKeyPoll(60_000);
+    expect(counter.fullRefreshes).toBe(11);
   });
+
+  it('tracks the real refresh promise on manual key check and surfaces transient failures inline', async () => {
+    const firstManual = Promise.withResolvers<Error>();
+    const counter = lateKeyRuntime(Infinity, (refresh) =>
+      refresh === 5 ? firstManual.promise : null
+    );
+    await render();
+    for (const delay of [1_000, 2_000, 4_000]) await advanceFirstKeyPoll(delay);
+    expect(counter.fullRefreshes).toBe(4);
+    const checkAgain = container.querySelector<HTMLButtonElement>(
+      '[data-testid="e2ee-waiting-key-check"]'
+    )!;
+    expect(checkAgain.disabled).toBe(false);
+    await act(async () => checkAgain.click());
+    // Must stay disabled across the old 600ms mark while the real refresh is still in flight.
+    await advanceFirstKeyPoll(1_000);
+    expect(checkAgain.disabled).toBe(true);
+    expect(container.querySelector('[data-testid="e2ee-waiting-key-error"]')).toBeNull();
+
+    await act(async () => firstManual.resolve(new Error('503 Service Unavailable')));
+    expect(checkAgain.disabled).toBe(false);
+    expect(container.querySelector('[data-testid="e2ee-waiting-key-error"]')?.textContent).toBe(
+      'e2ee.access.waitingKey.checkFailed'
+    );
+
+    counter.installKey();
+    await act(async () => checkAgain.click());
+    expect(store.get(runtimeAtom)).toBe(prepared);
+    expect(container.querySelector('[data-testid="e2ee-waiting-key-error"]')).toBeNull();
+  });
+
+  it.each(['leave workspace', 'unmount', 'switch account', 'sign out'] as const)(
+    'clears a pending first-key recheck on %s',
+    async (action) => {
+      const counter = lateKeyRuntime(Infinity);
+      await render();
+      expect(counter.fullRefreshes).toBe(1);
+      const timerCount = vi.getTimerCount();
+      await act(async () => {
+        if (action === 'leave workspace') store.set(currentWorkspaceSlugAtom, null);
+        else if (action === 'unmount') root.render(null);
+        else if (action === 'switch account')
+          environment.session.set({ status: 'authenticated', user: { id: 'other-user' } });
+        else environment.session.set({ status: 'unauthenticated' });
+      });
+      expect(vi.getTimerCount()).toBeLessThan(timerCount);
+      await advanceFirstKeyPoll(60_000);
+      expect(counter.fullRefreshes).toBe(1);
+      expect(store.get(runtimeAtom)).toBeNull();
+    }
+  );
 
   it('stops re-polling for the first key once the runtime retires', async () => {
     vi.stubGlobal('indexedDB', new IDBFactory());
@@ -1550,6 +1626,42 @@ describe('RuntimeProvider warm workspace preparation', () => {
     expect(vi.getTimerCount()).toBe(0);
     await act(async () => vi.advanceTimersByTimeAsync(60_000));
     expect(counter.refreshes).toBe(2);
+  });
+
+  it('cancels the pending first-key timer as soon as native reports access loss', async () => {
+    vi.stubGlobal('indexedDB', new IDBFactory());
+    vi.stubGlobal('IDBKeyRange', IDBKeyRange);
+    const pushes = new Map<string, (payload: unknown) => void>();
+    vi.stubGlobal('ipc', {
+      on: (channel: string, handler: (payload: unknown) => void) => {
+        pushes.set(channel, handler);
+        return () => pushes.delete(channel);
+      },
+    });
+    const confirmation = Promise.withResolvers<Error>();
+    const counter = lateKeyRuntime(Infinity, (refresh) =>
+      refresh === 2 ? confirmation.promise : null
+    );
+    const revoked = new Error(
+      "Error invoking remote method 'e2ee.refresh': Error: e2ee_device_revoked"
+    );
+    try {
+      await render();
+      const timerCount = vi.getTimerCount();
+      await act(async () => pushes.get('e2ee.accessLost')?.({ workspaceId: 'local:workspace' }));
+      expect(vi.getTimerCount()).toBeLessThan(timerCount);
+      await advanceFirstKeyPoll(7_000);
+      expect(counter.fullRefreshes).toBe(2);
+      expect(store.get(workspaceRuntimeInitFailureAtom)).toBeNull();
+    } finally {
+      await act(async () => confirmation.resolve(revoked));
+    }
+    expect(store.get(workspaceRuntimeInitFailureAtom)).toMatchObject({
+      errorType: 'e2ee_device_revoked',
+    });
+    expect(container.querySelector('[role="status"]')).toBeNull();
+    await advanceFirstKeyPoll(60_000);
+    expect(counter.fullRefreshes).toBe(2);
   });
 
   it('opens with a retained key while current-key reception fails', async () => {
@@ -1703,6 +1815,69 @@ describe('RuntimeProvider warm workspace preparation', () => {
     expect(container.querySelector('p[role="status"]')).toBeNull();
     expect(store.get(runtimeAtom)).toBe(prepared);
     expect(store.get(sessionRunConfigDraftsAtom)).toEqual(before);
+  });
+
+  it('prefetches E2EE contentStreamsToken only after native.open registers a reader with a usable key', async () => {
+    ordinaryCloud();
+    environment.cachedWorkspaceId = 'workspace-e2ee-1';
+    store.set(currentWorkspaceIdAtom, 'workspace-e2ee-1');
+    store.set(authTokenAtom, 'synthetic-token');
+    environment.workspaces.set({
+      status: 'ready',
+      activeWorkspaceId: 'workspace-e2ee-1',
+      workspaces: [
+        {
+          id: 'workspace-e2ee-1',
+          slug: 'local',
+          name: 'Local',
+          role: 'owner',
+          e2ee: true,
+        },
+      ],
+    });
+    const order: string[] = [];
+    let opened = false;
+    const status = {
+      genesisHash: '11'.repeat(32),
+      signingPublicKey: '22'.repeat(32),
+      epoch: 1,
+      writeEpoch: 1,
+      hasCurrentKey: true,
+      rotationRequired: false,
+    };
+    environment.e2eeWorkspaces!.describe = async () => encryptedDescriptor('workspace-e2ee-1');
+    environment.e2eeWorkspaces!.runtime = {
+      open: async () => {
+        order.push('open:start');
+        await Promise.resolve();
+        opened = true;
+        order.push('open:done');
+        return status;
+      },
+      status: async () => status,
+      close: async () => {},
+      refresh: async () => status,
+      contentStreamsToken: async () => {
+        order.push(opened ? 'token:after-open' : 'token:before-open');
+        if (!opened) throw new Error('e2ee_host_operation_failed');
+        return {
+          token: 'prefetched-jwt',
+          bucketId: 'lody-ec',
+          gatewayBaseUrl: 'https://streams.example.test',
+          expiresIn: 480,
+          expiresAt: Date.now() + 480_000,
+        };
+      },
+    } as unknown as E2eeWorkspaceRuntime;
+
+    await render();
+    expect(order).toEqual(['open:start', 'open:done', 'token:after-open']);
+    const passedE2ee = vi.mocked(createWorkspaceRuntime).mock.calls.at(-1)?.[0].e2ee;
+    expect(passedE2ee).toBeDefined();
+    const tokenProvider = passedE2ee!.createTokenProvider(new AbortController().signal);
+    await expect(tokenProvider.getToken()).resolves.toBe('prefetched-jwt');
+    expect(order).toEqual(['open:start', 'open:done', 'token:after-open']);
+    await tokenProvider.close();
   });
 
   it('opens an ordinary workspace before authentication, verifies it in the background and keeps it through auth refresh', async () => {

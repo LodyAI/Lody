@@ -2,6 +2,7 @@ import { Given, Then, When } from '@cucumber/cucumber';
 import { GoalSessionFixture } from '../support/fixtures/session-goal-fixture.js';
 import { GoalSessionPage } from '../support/pages/session-goal-page.js';
 import type { LodyWorld } from '../support/world.js';
+import { freshScenarioFile } from '../support/world-utils.js';
 
 type GoalJourney = {
   fixture: GoalSessionFixture;
@@ -22,7 +23,7 @@ Given('已配置目标控制用的确定性 Agent 隔离桌面', async function 
   }
   await this.onboarding.waitForLocalBootstrap();
   const fixture = new GoalSessionFixture(
-    `${this.artifacts.scenarioDir}/session-goal-scripted-acp.ndjson`
+    freshScenarioFile(this.artifacts, 'session-goal-scripted-acp.ndjson')
   );
   const page = new GoalSessionPage(this.harness.page, fixture);
   await this.onboarding.skipConfigurationAndEnterProduct();

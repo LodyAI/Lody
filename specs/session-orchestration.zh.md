@@ -10,11 +10,22 @@ Agent 通过 Lody 委派异步工作时，每个委派目标都会从发起它�
 Turn 再发起命令时，会在创建 Operation 或目标 Session 之前被拒绝，并返回
 不可重试的 `CHAIN_DEPTH_EXCEEDED` 错误。
 
-这个深度表示因果委派次数，不是通用的 `parentSessionId` 树深度。创建
-Session、向另一个 Session 发送工作、以及投递 Operation 完成通知，都会让
-目标 Turn 增加一层。普通人类 Turn 缺少深度时从零开始。这个上限仍是共享
-协议中的固定值；修改它必须同步更新所有生产者、恢复路径、可执行模型和本
-Spec。
+这个深度统计自上一个人类 Turn 以来的机器成因输入数，既不是通用的
+`parentSessionId` 树深度，也不属于任何一种传输介质。创建 Session、向另一个
+Session 发送工作、投递 Operation 完成通知、以及投递自动化续航输入，都会让
+目标 Turn 增加一层，无论输入由何种机制送达；自动化账本也不例外
+（见[会话自动化事件](session-automation-events.zh.md)）。人类 Turn 将计数
+归零，普通人类 Turn 缺少深度时从零开始。这个上限仍是共享协议中的固定值；
+修改它必须同步更新所有生产者、恢复路径、可执行模型和本 Spec。
+
+上限在到达之前和到达时都可见。从深度 8（软上限）开始，每个被接受的 create
+或 chat 回复都带 `chainBudget`：委派 Turn 所在的跳数、上限和剩余跳数。它只陈述
+事实，供发起派发的 Agent 安排后续工作。命令被拒绝时，调用方 Session 里会留下
+一条提示，让人类知道委派已停止，发送新消息会开始新的链。
+
+Operation 续跑可以在深度 16 运行：它能读取结果并汇报，但不能继续委派。会超过
+16 的续跑（例如结果在已处于上限的 Turn 之后到达）不会提交；这些结果保留到下一条
+人类输入，Session 中显示一条提示，说明有多少结果在等待。
 
 实验性的 Review agent 自动化已移除，不再在 MCP 委派链之外运行。
 参见 [Review agent 移除](review-agent-retirement.zh.md)。
@@ -87,12 +98,14 @@ steer 请求再独立等待五秒响应，与 UI 一致。建连超时回退后�
 - **历史读取。** `lody_session_history` 接受 `direction`（默认 `backward` 从新到旧分页，
   或 `forward` 从最早开始）、`role`、`since` 和 `maxChars`。游标保存绝对位置，后来的
   输入不会让分页错位。超过 `maxChars` 的文本被截断并带上 `truncated` 与原始长度，
-  而不是被丢弃。
+  而不是被丢弃。`turnId` 从字符 `offset` 起读取单条记录，而不是读取一页。被截断的
+  Operation 输出预览会写明省略的范围，以及读回该范围的 `turnId`/`offset` 读取方式，
+  因此结果的任何部分都不会无法读取。
 - **短会话 ID。** 工作区内唯一的会话 ID 前缀解析为该会话。有歧义的前缀以
   `SESSION_ID_AMBIGUOUS` 失败，并列出最多八个带 ID 和标题的候选。
 - **排队输入。** 请求方可以列出、撤回或替换自己尚未开始的排队输入。已开始的输入
   返回 `ALREADY_STARTED`，这条路径从不取消它。
-- **Machine 资源。** `lody_catalog` 的 `machines` 操作报告 agent 额度及恢复时间和磁盘用量。Lody
+- **Machine 资源。** `lody_catalog` 的 `machines` 操作报告 agent 额度及恢复时间和磁盘用量。恢复时间已过的额度窗口不再代表当前用量，因此不列出。Lody
   不管理也不报告 agent 自己持有的锁。
 
 这些新增能力通过设计避免错误，而不是增加关卡。不确定的观测降级为 `unknown` 或提示

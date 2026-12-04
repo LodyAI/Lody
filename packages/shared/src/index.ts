@@ -7,6 +7,8 @@ export * from './history-write-schema';
 export type * from './session-mirror';
 export type * from './session-control-plane';
 export * from './session-cancel-request';
+export * from './roost-cloud-history';
+export * from './roost-stream-format';
 
 export type {
   AbsolutePath,
@@ -131,6 +133,8 @@ export * from './file-download';
 export * from './machine-flock';
 export * from './workspace-mcp';
 export * from './mcp-authentication';
+export * from './mcp-readiness';
+export * from './official-mcp-catalog';
 export * from './agent-role';
 export * from './agent-role-proposal';
 export * from './workspace-flock';
@@ -150,8 +154,9 @@ export * from './terminal-protocol';
 export type { WebSocketMessage } from './message';
 export * from './loro-streams-routing';
 import type { WorkspaceId } from './ids';
+import type { SupportedLanguage } from './language';
 
-export type SupportedLanguage = 'en' | 'zh_CN';
+export * from './language';
 
 export type FileTreeItem = {
   path: string;
@@ -198,6 +203,7 @@ export interface Attachment {
 }
 
 export * from './schedule-control';
+export * from './session-inbox-deliver';
 export * from './workspace-bundle-control';
 export * from './codex-auth-profile';
 export * from './ios-simulator';
@@ -209,6 +215,7 @@ export * from './message-author';
 export * from './magpie-import';
 
 export * from './workspace-project';
+export * from './git-commit-identity';
 
 export * from './project-path';
 

@@ -1,3 +1,4 @@
+import { MotionConfig } from 'framer-motion';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useAtom, useAtomValue, useSetAtom } from 'jotai';
@@ -401,17 +402,19 @@ export function OnboardingOverlay({
   };
 
   return (
-    <OnboardingStepsProvider steps={visibleSteps}>
-      <div {...stylex.props(styles.overlay)}>
-        <WindowDragStrip xstyle={styles.dragStrip} />
-        {phase === 'ceremony' ? (
-          <div {...stylex.props(styles.screen)}>{screens[phase]}</div>
-        ) : (
-          <div {...stylex.props(styles.screen)}>
-            <OnboardingShellHost>{screens[phase]}</OnboardingShellHost>
-          </div>
-        )}
-      </div>
-    </OnboardingStepsProvider>
+    <MotionConfig reducedMotion="user">
+      <OnboardingStepsProvider steps={visibleSteps}>
+        <div {...stylex.props(styles.overlay)}>
+          <WindowDragStrip xstyle={styles.dragStrip} />
+          {phase === 'ceremony' ? (
+            <div {...stylex.props(styles.screen)}>{screens[phase]}</div>
+          ) : (
+            <div {...stylex.props(styles.screen)}>
+              <OnboardingShellHost>{screens[phase]}</OnboardingShellHost>
+            </div>
+          )}
+        </div>
+      </OnboardingStepsProvider>
+    </MotionConfig>
   );
 }

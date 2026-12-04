@@ -9,6 +9,8 @@ import {
 import { Effect } from 'effect';
 import { requestManagedPreparation } from '@/lib/managed-daemon-ipc';
 import {
+  activeMachineTurnCount,
+  drainMachineTurnsForRestart,
   pauseMachineTurnsIfIdle,
   pauseMachineTurnsForUpdate,
   resumeMachineTurns,
@@ -33,7 +35,7 @@ import { checkClaude, checkCodex } from '@/utils';
 import { CliAvailability, resolveCliTypesSelection } from './start-options';
 import { CliRuntimeStateReporter } from '@/lib/cli-runtime-state';
 import { formatErrorMessage } from '@/utils/format-error';
-import { createStartShutdownController } from './start-shutdown';
+import { createStartShutdownController, handleLoroMemoryRestart } from './start-shutdown';
 import { LODY_AUTH_SITE_URL, LODY_AUTH_URL, LODY_SERVER_URL, SITE_URL } from '@/utils/const';
 import { getOrCreateMachineId } from '@/lib/machine-identity';
 import {
@@ -43,11 +45,12 @@ import {
 } from '@/lib/cli-platform';
 import { normalizeCurrentProcessResourceProfile } from '@/utils/process-resource-profile';
 import { startEventLoopLagMonitor } from '@/utils/event-loop-lag-monitor';
+import { installWasmFaultMonitor, startWasmHeapMonitor } from '@/lib/loro/wasm-runtime-health';
 import {
-  installWasmFaultMonitor,
-  resolveLoroWasmMemory,
-  startWasmHeapMonitor,
-} from '@/lib/loro/wasm-runtime-health';
+  loroMemoryRestartDrainMs,
+  loroWasmMemoryRecovery,
+  observeUnhandledLoroMemoryLimits,
+} from '@/lib/loro/wasm-memory-recovery';
 import { startEventLoopStallProfiler } from '@/utils/event-loop-stall-profiler';
 import { registerProcessExitTrace } from '@/utils/process-exit-trace';
 import { LODY_LOG_DIR } from '@/utils/log-retention';
@@ -618,11 +621,12 @@ async function startAgentService(
 
   let cloudPort: CloudPort;
   if (options.pairedWorkspace) {
-    if (!LODY_SERVER_URL) {
-      throw new Error('Cloud platform startup requires LODY_SERVER_URL');
-    }
     const { loadCliE2eeMachineBootstrapLegacy } = await import('@/lib/e2ee/workspace-legacy');
     const paired = await loadCliE2eeMachineBootstrapLegacy(options.pairedWorkspace, machineId);
+    const serverBaseUrl = paired.bootstrap.ingressUrl ?? LODY_SERVER_URL;
+    if (!serverBaseUrl) {
+      throw new Error('Cloud platform startup requires LODY_SERVER_URL');
+    }
     const { createCloudE2eeMachinePort } = await import('@/lib/cloud-cli-port');
     cloudPort = createCloudE2eeMachinePort({
       accountId: userId,
@@ -631,7 +635,7 @@ async function startAgentService(
       machineId,
       credential: paired.credential,
       authBaseUrl: paired.bootstrap.deploymentUrl,
-      serverBaseUrl: LODY_SERVER_URL,
+      serverBaseUrl,
       logger,
     });
   } else if (platformKind === 'local') {
@@ -703,10 +707,10 @@ async function startAgentService(
       }, 60_000).unref()
     : undefined;
   const eventLoopLagMonitor = startEventLoopLagMonitor(logger, { label: 'lody start' });
-  await resolveLoroWasmMemory().catch((error: unknown) => {
-    logger.debug(`[wasm-heap] Loro WebAssembly memory unavailable: ${formatErrorMessage(error)}`);
-  });
-  const wasmHeapMonitor = startWasmHeapMonitor(logger);
+  loroWasmMemoryRecovery.setLogger(logger);
+  const wasmHeapMonitor = startWasmHeapMonitor(logger, undefined, undefined, undefined, (stats) =>
+    loroWasmMemoryRecovery.observe(stats)
+  );
   const closeForegroundHostLease = async () => {
     const lease = foregroundHostLease;
     foregroundHostLease = null;
@@ -783,6 +787,20 @@ async function startAgentService(
       `WebAssembly runtime fault (${fault.source}); shutting down for restart: ${fault.detail}`
     );
     void shutdownController.shutdown({ exitCode: 1, reason: 'WebAssembly runtime fault' });
+  });
+  // Loro memory limits leave documents intact: drain first, and only restart when supervised.
+  const stopObservingLoroMemoryLimits = observeUnhandledLoroMemoryLimits();
+  const uninstallLoroMemoryRestart = loroWasmMemoryRecovery.onRestartRequired((request) => {
+    handleLoroMemoryRestart(request, loroMemoryRestartDrainMs(request.reason), {
+      supervised: supervisorIdentity !== null,
+      logger,
+      runtimeState: runtimeStateReporter,
+      shutdown: (shutdownRequest) => shutdownController.shutdown(shutdownRequest),
+      drainTurns: drainMachineTurnsForRestart,
+      activeTurnCount: activeMachineTurnCount,
+    }).catch((error: unknown) => {
+      logger.error(`Loro memory restart failed: ${formatErrorMessage(error)}`);
+    });
   });
   unregisterSupervisorControl = registerLocalSupervisorControl({
     identity: supervisorIdentity,
@@ -960,6 +978,8 @@ async function startAgentService(
     });
     shutdownController.unregister();
     uninstallWasmFaultMonitor();
+    uninstallLoroMemoryRestart();
+    stopObservingLoroMemoryLimits();
     unregisterProcessCleanup();
     stopActivePing();
     eventLoopLagMonitor.stop();

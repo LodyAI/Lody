@@ -1,5 +1,6 @@
 import { inspect } from 'node:util';
 import { Data } from 'effect';
+import { historyOperationCompletion } from '../output-preview';
 import type {
   SessionTurnInputConfig,
   LodyOperationKind,
@@ -34,6 +35,7 @@ export type InboxMember = {
   chainDepth: number;
   completion: unknown;
 };
+export type DepthLimitedIntent = { intentId: string; sessionId: string; pendingResults: number };
 export type InboxRelease = InboxInput & {
   executionId: string;
   outcome: 'normal' | 'user_stop' | 'failed';
@@ -81,7 +83,9 @@ export const batchHistoryMembers = (
       deliveryId: `operation:${batch.sessionId}:${member.operationId}:completion`,
       operationId: member.operationId,
       operationKind: member.operationKind,
-      completion: member.completion as OperationCompletionContent['completion'],
+      completion: historyOperationCompletion(
+        member.completion as OperationCompletionContent['completion']
+      ),
     };
     const size = Buffer.byteLength(JSON.stringify(item), 'utf8');
     if (bytes + size > INBOX_PREVIEW_BYTES) break;

@@ -5,8 +5,8 @@ Rules bind callers too. [Background](../../../../.agents/docs/components-package
 - Direct ordinary attachment uploads require trusted mode admission for the current account and workspace before sending source bytes; a provisional runtime is not that proof. Protected attachment failures never enable ordinary HTTP or plaintext local fallback.
 - Send/RPC await local commits, never Repo flush. Save `humanInputReceipts` before activation; RPC is redundant.
 - Encrypted sends refuse a host-verified machine withdrawal before any write. [Gate](../../../../.agents/notes/proposed/architecture/2026-10-28-e2ee-machine-sharing.md#sender-withdrawal-gate).
-- Retry immutable Roost input; absent receipts stay unknown. Cache/refresh keeps
-  all input. Resolve owner routing per call.
+- Retry immutable Roost input; absent receipts stay unknown. Direct browser Roost writes follow [conversation-view rules](conversation-view/AGENTS.md).
+- Plaintext remote Roost uses Loro Streams exclusively, never machine RPC fallback. Streams refusal ends that read route.
 
 - Markdown caches hold bounded raw ASTs per grammar; clone per use; skip streams.
 
@@ -93,7 +93,6 @@ shells supply `window.__LODY_CLIPBOARD__` (Android WebView denies the web API).
 - Turn diffs require the CLI-local store. Cross-render permits release
   only on settlement.
 
-
 - Preview and More-menu shell actions share `useSessionFileActions`. Only Electron
   on the session's own machine may invoke them; explicit local absolute artifact
   paths stay absolute, and remote paths never launch on the viewer's machine.
@@ -113,8 +112,8 @@ shells supply `window.__LODY_CLIPBOARD__` (Android WebView denies the web API).
 - Cache resolved opens under BOTH `response.path` (the save identity) and the requested
   path (viewer/change-check identity). After save, refresh EVERY `cacheKeys` alias.
   Preview reads are case-tolerant; `save-text` writes are case-exact.
-- Before reason mapping in `session-file-error-state.tsx`, classify "outside the workspace"
-  as a policy rejection, not filesystem "Access denied"; CLI keeps that exact phrase.
+- Before reason mapping in `session-file-error-state.tsx`, classify restricted or outside-workspace
+  messages as policy rejections, not "Access denied"; CLI keeps "File path is restricted".
   Classify "owner session mismatch" as a startup race and advise "try again".
 - Known gaps and their repair constraints: [path provenance and skipped entries](../../../../.agents/docs/components-file-paths.md#known-gaps).
   When repairing skipped entries, distinguish directory read failures and account for

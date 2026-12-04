@@ -24,10 +24,21 @@ import {
 import {
   assertMachineFlockCacheSufficient,
   getSyncRetryability,
+  SessionRunConfigValidationError,
   validateWithMachineFlockFreshness,
   type MachineFlockFreshness,
 } from './session-catalog-read';
-export { MachineFlockReadUnavailableError } from './session-catalog-read';
+export {
+  MachineFlockReadUnavailableError,
+  SessionRunConfigValidationError,
+} from './session-catalog-read';
+import { sessionInboxCommand } from './session-inbox';
+import {
+  formatDidYouMeanSuffix,
+  resolveMcpAgentConfigSelection,
+  resolveMcpLocalProjectSelection,
+  resolveMcpMachineSelection,
+} from '@/mcp/entity-selector';
 import {
   MachineOfflineError,
   readMachinePresence,
@@ -119,6 +130,7 @@ import {
   type AgentRoleId,
   type LocalProjectGitState,
   type LocalProjectId,
+  type LocalProjectMeta,
   type MachineId,
   type MachineMeta,
   type ProjectRef,
@@ -530,25 +542,23 @@ function selectUniqueAgentConfigByIdOrName(
     throw new Error('Missing agent config selector.');
   }
 
-  const idMatch = configs.find((config) => config.id === normalizedSelector);
-  if (idMatch) {
-    return idMatch;
-  }
-
-  const nameMatches = configs.filter(
-    (config) => normalizeCliValue(config.name) === normalizedSelector
-  );
-  if (nameMatches.length === 1) {
-    return nameMatches[0]!;
-  }
-  if (nameMatches.length > 1) {
+  try {
+    const resolved = resolveMcpAgentConfigSelection(normalizedSelector, configs);
+    if (resolved) {
+      return resolved;
+    }
+  } catch {
     throw new Error(
       `Agent config selector is ambiguous: ${normalizedSelector}. Use an id instead. Candidates: ${formatAgentConfigCandidates(configs)}`
     );
   }
 
+  const hints = formatDidYouMeanSuffix(
+    normalizedSelector,
+    configs.map((config) => ({ id: config.id, name: config.name }))
+  );
   throw new Error(
-    `Agent config not found: ${normalizedSelector}. Candidates: ${formatAgentConfigCandidates(configs)}`
+    `Agent config not found: ${normalizedSelector}. Candidates: ${formatAgentConfigCandidates(configs)}${hints}`
   );
 }
 
@@ -2054,14 +2064,22 @@ export function validateTurnConfigOptionValues(
         `ACP config option is absent from the local replica: ${id}.`,
         { kind: 'ACP option', id }
       );
-      throw new Error(`Unknown ACP config option for the selected agent: ${id}.`);
+      throw new SessionRunConfigValidationError(
+        `Unknown ACP config option for the selected agent: ${id}.`,
+        'agent_config'
+      );
     }
     const error = validateConfigOptionValue(option, value);
     if (error) {
       if (option.type === 'select' && typeof value === 'string') {
         assertMachineFlockCacheSufficient(freshness, error, { kind: 'ACP option', id });
       }
-      throw new Error(error);
+      throw new SessionRunConfigValidationError(
+        error,
+        option.category === 'mode' || option.category === '_permission'
+          ? 'permission'
+          : 'agent_config'
+      );
     }
   }
 }
@@ -2089,7 +2107,10 @@ function validateModelDependentTurnConfigOptionValues(
   for (const [id, value] of Object.entries(values)) {
     if (isTurnEffortEntry(optionsById, id, capability)) {
       if (typeof value !== 'string') {
-        throw new Error(`Config option "${id}" expects a select value.`);
+        throw new SessionRunConfigValidationError(
+          `Config option "${id}" expects a select value.`,
+          'agent_config'
+        );
       }
       if (efforts !== undefined) {
         if (!efforts.includes(value)) {
@@ -2098,10 +2119,11 @@ function validateModelDependentTurnConfigOptionValues(
             `Reasoning effort is absent from the local replica for model ${targetModelId}.`,
             { kind: 'ACP option', id }
           );
-          throw new Error(
+          throw new SessionRunConfigValidationError(
             efforts.length === 0
               ? `Model ${targetModelId} does not offer a reasoning effort option.`
-              : `Invalid reasoning effort for model ${targetModelId}: ${String(value)}. Allowed values: ${efforts.join(', ')}.`
+              : `Invalid reasoning effort for model ${targetModelId}: ${String(value)}. Allowed values: ${efforts.join(', ')}.`,
+            'agent_config'
           );
         }
         validatedIds.add(id);
@@ -2120,10 +2142,11 @@ function validateModelDependentTurnConfigOptionValues(
               `Speed tier ${value} is unavailable in the local replica for model ${targetModelId}.`,
               { kind: 'ACP option', id }
             );
-            throw new Error(
+            throw new SessionRunConfigValidationError(
               declaredSpeedTiers.length === 0
                 ? `Model ${targetModelId} does not offer fast mode.`
-                : `Invalid speed tier for model ${targetModelId}: ${value}. Allowed values: ${[ACP_CONFIG_OPTION_OFF_VALUE, ...declaredSpeedTiers].join(', ')}.`
+                : `Invalid speed tier for model ${targetModelId}: ${value}. Allowed values: ${[ACP_CONFIG_OPTION_OFF_VALUE, ...declaredSpeedTiers].join(', ')}.`,
+              'agent_config'
             );
           }
           validatedIds.add(id);
@@ -2135,11 +2158,17 @@ function validateModelDependentTurnConfigOptionValues(
         }
       }
       if (option?.type === 'boolean' && typeof value !== 'boolean') {
-        throw new Error(`Config option "${id}" expects a boolean value.`);
+        throw new SessionRunConfigValidationError(
+          `Config option "${id}" expects a boolean value.`,
+          'agent_config'
+        );
       }
       if (option?.type === 'select') {
         if (typeof value !== 'string' && typeof value !== 'boolean') {
-          throw new Error(`Config option "${id}" expects a select value.`);
+          throw new SessionRunConfigValidationError(
+            `Config option "${id}" expects a select value.`,
+            'agent_config'
+          );
         }
         if (typeof value === 'boolean') {
           if (declaredFast === false && value === true) {
@@ -2148,7 +2177,10 @@ function validateModelDependentTurnConfigOptionValues(
               `Fast mode is unavailable in the local replica for model ${targetModelId}.`,
               { kind: 'ACP option', id }
             );
-            throw new Error(`Model ${targetModelId} does not offer fast mode.`);
+            throw new SessionRunConfigValidationError(
+              `Model ${targetModelId} does not offer fast mode.`,
+              'agent_config'
+            );
           }
           validatedIds.add(id);
           continue;
@@ -2167,7 +2199,10 @@ function validateModelDependentTurnConfigOptionValues(
         value !== ACP_CONFIG_OPTION_ON_VALUE &&
         !isAcpNormalSpeedAlias(value)
       ) {
-        throw new Error(`Config option "${id}" expects a boolean or on/off value.`);
+        throw new SessionRunConfigValidationError(
+          `Config option "${id}" expects a boolean or on/off value.`,
+          'agent_config'
+        );
       }
       // Off on a model without Fast is already the case; on cannot happen.
       if (declaredFast === false && (value === true || value === ACP_CONFIG_OPTION_ON_VALUE)) {
@@ -2176,7 +2211,10 @@ function validateModelDependentTurnConfigOptionValues(
           `Fast mode is unavailable in the local replica for model ${targetModelId}.`,
           { kind: 'ACP option', id }
         );
-        throw new Error(`Model ${targetModelId} does not offer fast mode.`);
+        throw new SessionRunConfigValidationError(
+          `Model ${targetModelId} does not offer fast mode.`,
+          'agent_config'
+        );
       }
       // The probe's snapshot says nothing about the target model's Fast; a
       // declared Fast, or an unknown one, is left to the agent at dispatch.
@@ -2297,7 +2335,9 @@ export function validateTurnModeAndModel(
       `ACP mode is absent from the local replica: ${config.modeId}.`,
       { kind: 'ACP mode', id: config.modeId }
     );
-    throw new Error(`Unsupported ACP mode for the selected agent: ${config.modeId}.`);
+    const message = `Unsupported ACP mode for the selected agent: ${config.modeId}.`;
+    if (capability) throw new SessionRunConfigValidationError(message, 'permission');
+    throw new Error(message);
   }
   if (config.modelId && !getSupportedTurnSelectorIds(capability, 'model').has(config.modelId)) {
     assertMachineFlockCacheSufficient(
@@ -2305,7 +2345,9 @@ export function validateTurnModeAndModel(
       `ACP model is absent from the local replica: ${config.modelId}.`,
       { kind: 'ACP model', id: config.modelId }
     );
-    throw new Error(`Unsupported ACP model for the selected agent: ${config.modelId}.`);
+    const message = `Unsupported ACP model for the selected agent: ${config.modelId}.`;
+    if (capability) throw new SessionRunConfigValidationError(message, 'agent_config');
+    throw new Error(message);
   }
 }
 
@@ -3087,23 +3129,22 @@ function selectUniqueMachineByIdOrName(machines: MachineMeta[], selector: string
   if (!normalizedSelector) {
     throw new Error('Missing machine selector.');
   }
-  const idMatch = machines.find((machine) => machine.id === normalizedSelector);
-  if (idMatch) {
-    return idMatch;
-  }
-  const nameMatches = machines.filter(
-    (machine) => normalizeCliValue(machine.name) === normalizedSelector
-  );
-  if (nameMatches.length === 1) {
-    return nameMatches[0]!;
-  }
-  if (nameMatches.length > 1) {
+  try {
+    const resolved = resolveMcpMachineSelection(normalizedSelector, machines);
+    if (resolved) {
+      return resolved;
+    }
+  } catch {
     throw new Error(
-      `Machine selector is ambiguous: ${normalizedSelector}. Use a machine id. Candidates: ${formatMachineCandidates(nameMatches)}`
+      `Machine selector is ambiguous: ${normalizedSelector}. Use a machine id. Candidates: ${formatMachineCandidates(machines)}`
     );
   }
+  const hints = formatDidYouMeanSuffix(
+    normalizedSelector,
+    machines.map((machine) => ({ id: machine.id, name: machine.name }))
+  );
   throw new Error(
-    `Machine not found: ${normalizedSelector}. Candidates: ${formatMachineCandidates(machines)}`
+    `Machine not found: ${normalizedSelector}. Candidates: ${formatMachineCandidates(machines)}${hints}`
   );
 }
 
@@ -3242,6 +3283,26 @@ async function resolveTargetMachineForCreate(args: {
   if (machines.length === 0) {
     throw new Error('No machines are registered in this workspace.');
   }
+  const parent = args.parentSessionId
+    ? await resolveSessionMetaOrThrow(args.manager, args.parentSessionId)
+    : undefined;
+  const effectiveSelector =
+    normalizeCliValue(args.machineSelector) ??
+    parent?.machineId ??
+    normalizeCliValue(args.defaultMachineId) ??
+    args.auth.machineId;
+  const exactMachine = machines.find((machine) => machine.id === effectiveSelector);
+  if (exactMachine && (!parent || exactMachine.id === parent.machineId)) {
+    const exactAccess = await readResolvedSessionMachineAccess({
+      auth: args.auth,
+      workspaceId: args.workspaceId,
+      machineId: exactMachine.id,
+      requester: args.requester,
+    });
+    if (exactAccess.allowed) {
+      return exactMachine;
+    }
+  }
   const authorizedMachines = await listAuthorizedMachineMetasForCreate({
     auth: args.auth,
     workspaceId: args.workspaceId,
@@ -3251,9 +3312,6 @@ async function resolveTargetMachineForCreate(args: {
   if (authorizedMachines.length === 0) {
     throw new Error('No authorized machines are available in this workspace.');
   }
-  const parent = args.parentSessionId
-    ? await resolveSessionMetaOrThrow(args.manager, args.parentSessionId)
-    : undefined;
   return selectTargetMachineForCreate({
     authorizedMachines,
     authMachineId: args.auth.machineId,
@@ -3274,7 +3332,9 @@ async function listAgentConfigsForMachine(
     [machineId],
     'session.agent-configs'
   );
-  const configs = await listMergedAgentConfigs(manager.repo, workspaceId, [machineId]);
+  const configs = (await listMergedAgentConfigs(manager.repo, workspaceId, [machineId])).filter(
+    (config) => config.machineId === machineId
+  );
   configs.sort((left, right) => {
     const nameCompare = left.name.localeCompare(right.name);
     if (nameCompare !== 0) {
@@ -3333,11 +3393,14 @@ async function resolveAgentConfigForCreate(args: {
   );
   const selector =
     normalizeCliValue(args.selector) ?? normalizeCliValue(process.env.LODY_AGENT_CONFIG_ID);
-  const isSelectorMissing =
-    Boolean(selector) &&
-    !configs.some(
-      (config) => config.id === selector || normalizeCliValue(config.name) === selector
-    );
+  const matchesConfigSelector = (candidates: readonly AgentConfigMeta[], raw: string): boolean => {
+    try {
+      return resolveMcpAgentConfigSelection(raw, candidates) !== undefined;
+    } catch {
+      return true;
+    }
+  };
+  const isSelectorMissing = Boolean(selector) && !matchesConfigSelector(configs, selector!);
   if (configs.length === 0 || isSelectorMissing) {
     const confirmedMiss = await confirmSameReplicaMachineFlockOnMiss(
       args.manager,
@@ -3349,7 +3412,9 @@ async function resolveAgentConfigForCreate(args: {
     freshness = confirmedMiss.freshness;
     if (confirmedMiss.retried) {
       configs = sortAgentConfigsForCreate(
-        await listMergedAgentConfigs(args.manager.repo, args.workspaceId, [args.machineId])
+        (
+          await listMergedAgentConfigs(args.manager.repo, args.workspaceId, [args.machineId])
+        ).filter((config) => config.machineId === args.machineId)
       );
     }
   }
@@ -3361,11 +3426,7 @@ async function resolveAgentConfigForCreate(args: {
     throw new Error(`No agent config exists on machine ${args.machineId}.`);
   }
   if (selector) {
-    if (
-      !configs.some(
-        (config) => config.id === selector || normalizeCliValue(config.name) === selector
-      )
-    ) {
+    if (!matchesConfigSelector(configs, selector)) {
       assertMachineFlockCacheSufficient(
         freshness,
         `Agent config is absent from the local replica: ${selector}.`,
@@ -3382,9 +3443,89 @@ async function resolveAgentConfigForCreate(args: {
   if (defaultConfig) {
     return defaultConfig;
   }
-  throw new Error(
-    `Multiple agent configs are available on machine ${args.machineId}; pass --agent-config. Candidates: ${formatAgentConfigCandidates(configs)}`
+  throw new AgentConfigAmbiguousError(
+    args.machineId,
+    configs,
+    rankAgentConfigCandidates(
+      configs,
+      args.machineId,
+      await listSessionMetasForWorkspace(args.manager).catch(() => [])
+    )
   );
+}
+
+/** One ambiguous candidate with what tells it apart from same-named configs. */
+export type AgentConfigCandidate = {
+  id: string;
+  name: string;
+  description?: string;
+  brand?: string;
+  model?: string;
+  /** Last message of a Session on this machine where this config produced a reply. */
+  lastRanAt?: string;
+};
+
+const AGENT_CONFIG_DESCRIPTION_CHARS = 80;
+
+/**
+ * Candidates most recently run on the machine first: a Session there whose assistant
+ * replied (`lastModel` set) shows the config was launchable, unlike a configured but
+ * signed-out one. Unused configs follow in name order.
+ */
+export function rankAgentConfigCandidates(
+  configs: readonly AgentConfigMeta[],
+  machineId: MachineId,
+  sessions: readonly SessionMeta[]
+): AgentConfigCandidate[] {
+  const latest = new Map<string, SessionMeta>();
+  for (const session of sessions) {
+    if (session.machineId !== machineId || !session.agentConfigId || !session.lastModel) continue;
+    const known = latest.get(session.agentConfigId);
+    if (!known || (session.lastMessageAt ?? 0) > (known.lastMessageAt ?? 0))
+      latest.set(session.agentConfigId, session);
+  }
+  return configs
+    .map((config) => {
+      const session = latest.get(config.id);
+      const description = config.description?.trim();
+      const model =
+        session?.lastModel?.name ?? session?.lastModel?.modelId ?? config.sessionDefaults?.modelId;
+      return {
+        ranAt: session?.lastMessageAt ?? 0,
+        candidate: {
+          id: config.id,
+          name: config.name,
+          ...(description
+            ? {
+                description: Array.from(description)
+                  .slice(0, AGENT_CONFIG_DESCRIPTION_CHARS)
+                  .join(''),
+              }
+            : {}),
+          ...(config.brandId ? { brand: config.brandId } : {}),
+          ...(model ? { model } : {}),
+          ...(session?.lastMessageAt
+            ? { lastRanAt: new Date(session.lastMessageAt).toISOString() }
+            : {}),
+        },
+      };
+    })
+    .sort((left, right) => right.ranAt - left.ranAt)
+    .map(({ candidate }) => candidate);
+}
+
+/** Several configs fit and none was chosen; never resolved by guessing. */
+export class AgentConfigAmbiguousError extends Error {
+  constructor(
+    readonly machineId: MachineId,
+    configs: AgentConfigMeta[],
+    readonly candidates: readonly AgentConfigCandidate[]
+  ) {
+    super(
+      `Multiple agent configs are available on machine ${machineId}; pass --agent-config. Candidates: ${formatAgentConfigCandidates(configs)}`
+    );
+    this.name = 'AgentConfigAmbiguousError';
+  }
 }
 
 async function assertGitHubRepoAccess(args: {
@@ -3562,10 +3703,17 @@ async function resolveLocalProjectRefOnMachineOrThrow(
   let localProjects = Object.values(
     await readMachineLocalProjects(manager.repo, workspaceId, machineId)
   );
-  if (
-    localProjects.length === 0 ||
-    selectLocalProjectsBySelector(localProjects, normalizedSelector).length === 0
-  ) {
+  const matchesProject = (cands: LocalProjectMeta[], raw: string): boolean => {
+    try {
+      return (
+        resolveMcpLocalProjectSelection(raw, cands, selectLocalProjectsBySelector(cands, raw)) !==
+        undefined
+      );
+    } catch {
+      return true;
+    }
+  };
+  if (!localProjects.length || !matchesProject(localProjects, normalizedSelector)) {
     const confirmedMiss = await confirmSameReplicaMachineFlockOnMiss(
       manager,
       workspaceId,
@@ -3580,7 +3728,7 @@ async function resolveLocalProjectRefOnMachineOrThrow(
       );
     }
   }
-  if (localProjects.length === 0) {
+  if (!localProjects.length) {
     assertMachineFlockCacheSufficient(freshness, 'Local project catalog is unavailable.', {
       kind: 'project',
       id: normalizedSelector,
@@ -3594,30 +3742,35 @@ async function resolveLocalProjectRefOnMachineOrThrow(
     localProjects,
     requester,
   });
-  if (authorizedLocalProjects.length === 0) {
+  if (!authorizedLocalProjects.length)
     throw new Error('No authorized local projects are available on the target machine.');
+  let project: LocalProjectMeta | undefined;
+  try {
+    project = resolveMcpLocalProjectSelection(
+      normalizedSelector,
+      authorizedLocalProjects,
+      selectLocalProjectsBySelector(authorizedLocalProjects, normalizedSelector)
+    );
+  } catch {
+    throw new Error(
+      `Local project selector is ambiguous on ${machineId}: ${normalizedSelector}. Use a project id instead.`
+    );
   }
-  const matches = selectLocalProjectsBySelector(authorizedLocalProjects, normalizedSelector);
-  if (matches.length === 0) {
-    if (selectLocalProjectsBySelector(localProjects, normalizedSelector).length === 0) {
+  if (!project) {
+    if (!matchesProject(localProjects, normalizedSelector))
       assertMachineFlockCacheSufficient(
         freshness,
         `Local project is absent from the local replica: ${normalizedSelector}.`,
         { kind: 'project', id: normalizedSelector }
       );
-    }
+    const hints = formatDidYouMeanSuffix(
+      normalizedSelector,
+      authorizedLocalProjects.map((e) => ({ id: e.id, name: e.name, rootPath: e.rootPath }))
+    );
     throw new Error(
-      `Local project not found on ${machineId}: ${normalizedSelector}. Candidates: ${authorizedLocalProjects
-        .map((project) => `${project.name} (${project.id})`)
-        .join(', ')}`
+      `Local project not found on ${machineId}: ${normalizedSelector}. Candidates: ${authorizedLocalProjects.map((e) => `${e.name} (${e.id})`).join(', ')}${hints}`
     );
   }
-  if (matches.length > 1) {
-    throw new Error(
-      `Local project selector is ambiguous on ${machineId}: ${normalizedSelector}. Use a project id instead.`
-    );
-  }
-  const project = matches[0]!;
   const { branch, githubRepoFullName } = await resolveLocalProjectCreateGitContextOnMachine({
     auth,
     workspaceId,
@@ -3846,6 +3999,11 @@ export async function validateSessionCreateOptions(args: {
    * Operation is accepted, instead of failing after the target ids are fixed.
    */
   dispatchConfig?: ResolvedTurnDispatchConfig;
+  onResolvedTargets?: (targets: {
+    machineId: MachineId;
+    agentConfigId: AgentConfigMeta['id'];
+    localProjectId?: LocalProjectId;
+  }) => void;
 }): Promise<ResolvedTurnDispatchConfig> {
   const requester = resolveSessionRequester(
     args.auth,
@@ -3853,6 +4011,13 @@ export async function validateSessionCreateOptions(args: {
     args.options.delegatedRequester
   );
   const resolved = await resolveCreateContext({ ...args, requester });
+  args.onResolvedTargets?.({
+    machineId: resolved.targetMachine.id,
+    agentConfigId: resolved.agentConfig.id,
+    ...(resolved.project?.kind === 'local'
+      ? { localProjectId: resolved.project.localProjectId }
+      : {}),
+  });
   return await resolveEffectiveSessionCreateDispatchConfig({
     manager: args.manager,
     workspaceId: args.workspace.id as WorkspaceId,
@@ -4668,15 +4833,17 @@ export async function sendSessionChatResult(
     dispatchConfig.mcpServerIds !== undefined
       ? [...dispatchConfig.mcpServerIds]
       : (resolveSessionConversationConfig(historyForDefaults).mcpServerIds ?? []);
+  const hasExplicitRunConfigOverride = Boolean(
+    dispatchConfig.modeId ||
+    dispatchConfig.modelId ||
+    dispatchConfig.configOptionValues ||
+    dispatchConfig.runConfig
+  );
   // An unconfigured follow-up retains the target's selected Role, never the sender's.
   // Explicit execution changes clear it rather than claiming an unchanged preset.
-  const roleSelection =
-    !dispatchConfig.modeId &&
-    !dispatchConfig.modelId &&
-    !dispatchConfig.configOptionValues &&
-    !dispatchConfig.runConfig
-      ? resolveSessionConversationConfig(historyForDefaults)
-      : undefined;
+  const roleSelection = !hasExplicitRunConfigOverride
+    ? resolveSessionConversationConfig(historyForDefaults)
+    : undefined;
   const attachments =
     input?.attachments ??
     (await prepareSessionInputAttachments({
@@ -4767,11 +4934,23 @@ export async function sendSessionChatResult(
     });
     if (!promoted.matched) return result;
   }
+  const steerInputConfig =
+    userTurn.inputConfig && !hasExplicitRunConfigOverride
+      ? (() => {
+          const {
+            modelId: _inheritedModelId,
+            modeId: _inheritedModeId,
+            configOptionValues: _inheritedConfigOptionValues,
+            ...rest
+          } = userTurn.inputConfig;
+          return rest;
+        })()
+      : userTurn.inputConfig;
   if (
     remoteMachine &&
     steerTurnId !== undefined &&
     userTurn.existingStatus === undefined &&
-    userTurn.inputConfig
+    steerInputConfig
   ) {
     if (!delegatedRequester) sessionDoc.recordHumanInputReceipt(userTurnId, requesterUserId);
     await updateSessionActivityTimestampsBestEffort(manager, sessionId);
@@ -4779,7 +4958,7 @@ export async function sendSessionChatResult(
     // five-second response budget. Late setup must never send after fallback.
     let accepting = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const inputConfig = userTurn.inputConfig;
+    const inputConfig = steerInputConfig;
     const setupTimeout = new Promise<null>((resolve) => {
       timer = setTimeout(() => {
         accepting = false;
@@ -4845,7 +5024,7 @@ export async function sendSessionChatResult(
     userTurn.existingStatus === undefined &&
     !remoteMachine &&
     localHost &&
-    userTurn.inputConfig
+    steerInputConfig
   ) {
     if (!delegatedRequester) sessionDoc.recordHumanInputReceipt(userTurnId, requesterUserId);
     await updateSessionActivityTimestampsBestEffort(manager, sessionId);
@@ -4855,7 +5034,7 @@ export async function sendSessionChatResult(
       userTurnId,
       userId: requesterUserId,
       timestamp: userTurn.timestamp,
-      inputConfig: userTurn.inputConfig,
+      inputConfig: steerInputConfig,
     });
     return withDelivery(result, deliveryFromSteerResponse(response));
   }
@@ -6429,6 +6608,7 @@ export const sessionCommand = new Command('session')
   .description('Manage sessions without the web UI')
   .addCommand(sessionCreateCommand)
   .addCommand(sessionChatCommand)
+  .addCommand(sessionInboxCommand)
   .addCommand(sessionCancelCommand)
   .addCommand(sessionListCommand)
   .addCommand(sessionHistoryCommand)

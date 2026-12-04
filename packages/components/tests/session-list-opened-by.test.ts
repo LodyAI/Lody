@@ -98,9 +98,7 @@ describe('session group opened-by tree', () => {
       makeRow({ sessionId: 'opener' }),
       makeRow({ sessionId: 'opened', openedBySessionId: 'opener' }),
     ];
-    const visible = getVisibleSessionGroupRows(buildRepoGroup(rows), 0).map(
-      (row) => row.sessionId
-    );
+    const visible = getVisibleSessionGroupRows(buildRepoGroup(rows), 0).map((row) => row.sessionId);
     expect(visible).toHaveLength(MAX_VISIBLE_SESSIONS);
     expect(visible).not.toContain('opened');
   });
@@ -176,6 +174,25 @@ describe('SessionList opened-by rendering', () => {
     const row = container?.querySelector(`[data-sidebar-session-id="${sessionId}"]`);
     return row?.closest('[data-session-tree-depth]')?.getAttribute('data-session-tree-indent');
   }
+
+  // A pinned section header sticks only within its parent box, so that box must hold the rows.
+  it.each([
+    { state: 'loaded', sessions: [makeRow({ sessionId: 'opener' })], props: {} },
+    // Folded: GitHub Worktrees hands the list no rows or repos.
+    { state: 'folded', sessions: [], props: { repos: [] } },
+    { state: 'loading', sessions: [], props: { repos: [], isLoading: true } },
+  ])('keeps its section header in the list root while $state', ({ sessions, props }) => {
+    renderList(sessions, {}, false, {
+      ...props,
+      sectionHeader: React.createElement('div', { 'data-testid': 'section-header' }),
+    });
+    const listRoot = container?.querySelector('[data-testid="section-header"]')?.parentElement
+      ?.parentElement;
+    expect(listRoot?.parentElement).toBe(container);
+    if (sessions.length > 0) {
+      expect(listRoot?.querySelector('[data-sidebar-session-id="opener"]')).not.toBeNull();
+    }
+  });
 
   it('keeps all descendants at one visual indentation regardless of conversation depth', () => {
     renderList([

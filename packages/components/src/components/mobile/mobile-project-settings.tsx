@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import { ChevronRight, Folder, FolderOpen, FolderPlus, Folders, Github } from 'lucide-react';
 import { Button } from '@lody/ui/button';
@@ -8,6 +9,8 @@ import { Switch } from '@lody/ui/switch';
 import { Tooltip } from '@lody/ui/tooltip';
 import * as stylex from '@stylexjs/stylex';
 
+import { currentWorkspaceIdAtom } from '@/atoms';
+import { useLegacyWorkspaceQueriesEnabled } from '@/hooks/use-workspace-feature';
 import { useOnlineMachineIds } from '@/hooks/use-machine-online-status';
 import { MobileSettingsRow, MobileSettingsSection } from '@/components/mobile/mobile-settings-row';
 import { AgentIcon } from '@/components/icons/agent-icon';
@@ -28,6 +31,7 @@ import {
   WorktreeSetupEditor,
 } from '@/components/settings/project-settings';
 import { mobileSurface } from './surface';
+import { SettingsSubpageRow, useAvailableSettingsSubpages } from '../settings/settings-subpage-row';
 
 /** Tailwind's `transition-colors`: colour properties only, 150ms, standard ease. */
 const TRANSITION_COLORS = {
@@ -350,6 +354,7 @@ export function MobileProjectSettings({
       }))
     : visibleSections;
   const visibleGithubSections = initialMachineId ? [] : githubSections;
+  const githubSubpage = useAvailableSettingsSubpages(['github']);
   const totalProjects = orderedSections.reduce((sum, section) => sum + section.rows.length, 0);
   const totalGithubProjects = visibleGithubSections.reduce(
     (sum, section) => sum + section.rows.length,
@@ -432,18 +437,28 @@ export function MobileProjectSettings({
     );
   }
 
+  const githubConnection =
+    githubSubpage.length > 0 ? (
+      <MobileSettingsSection title={t('chat.contextSwitch.github', 'GitHub')}>
+        <SettingsSubpageRow tabId="github" />
+      </MobileSettingsSection>
+    ) : null;
+
   if (totalProjects + totalGithubProjects === 0 && machineGroups.length === 0) {
     return (
-      <MobileSettingsSection title={fallbackTitle}>
-        <div {...stylex.props(styles.empty)}>
-          <div {...stylex.props(styles.emptyGlyph)}>
-            <FolderOpen {...stylex.props(styles.emptyIcon)} />
+      <>
+        <MobileSettingsSection title={fallbackTitle}>
+          <div {...stylex.props(styles.empty)}>
+            <div {...stylex.props(styles.emptyGlyph)}>
+              <FolderOpen {...stylex.props(styles.emptyIcon)} />
+            </div>
+            <p {...stylex.props(styles.emptyText)}>
+              {t('workspace.projects.empty', 'No projects yet')}
+            </p>
           </div>
-          <p {...stylex.props(styles.emptyText)}>
-            {t('workspace.projects.empty', 'No projects yet')}
-          </p>
-        </div>
-      </MobileSettingsSection>
+        </MobileSettingsSection>
+        {githubConnection}
+      </>
     );
   }
 
@@ -571,6 +586,7 @@ export function MobileProjectSettings({
           ))}
         </MobileSettingsSection>
       ))}
+      {githubConnection}
     </Tooltip.Provider>
   );
 }
@@ -626,7 +642,9 @@ function MobileProjectRow({
     </div>
   );
 
-  const shareControl = (
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const legacyQueriesEnabled = useLegacyWorkspaceQueriesEnabled(workspaceId);
+  const shareControl = legacyQueriesEnabled ? (
     <div {...stylex.props(styles.shareControl)}>
       {row.isUpdating ? (
         <Spinner diameter="calc(var(--spacing) * 3.5)" {...stylex.props(styles.spinnerMuted)} />
@@ -650,7 +668,7 @@ function MobileProjectRow({
         }}
       />
     </div>
-  );
+  ) : null;
 
   return (
     <div {...stylex.props(hasDivider && styles.rowDivider)}>
@@ -689,7 +707,6 @@ function MobileProjectRow({
             />
           </>
         ) : null}
-
       </div>
       {activeHistoryState ? (
         <div {...stylex.props(styles.historyPanel)}>

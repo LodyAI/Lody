@@ -22,6 +22,8 @@ Root/CLI rules apply; `specs/session-orchestration.md` owns behavior.
 - Successful item completion copies only visible assistant text into an 8 KiB
   `output` preview. The store may further head/tail-bound it to keep the whole
   completion at 64 KiB; preserve both per-output and aggregate omission metadata.
+  Previews name the omitted code-point range and the history read that returns it;
+  the Session history copy keeps the older strict preview shape ([previews](README.md#output-previews)).
 - Operation files hold prompts and assistant output; keep them account-private
   (0700/0600 on Unix).
 - Create Operations freeze each target's effective dispatch config at
@@ -59,6 +61,8 @@ Root/CLI rules apply; `specs/session-orchestration.md` owns behavior.
 - Receipts coalesce into one intent when idle, unpaused and released; busy Sessions wait
   for normal release. Claim requires a wakeable result and freezes all available members.
   Later arrivals wait; pause, empty queues and duplicates cannot wake.
+- Automatic batches deeper than `LODY_MAX_CHAIN_DEPTH` keep their results queued and
+  are reported to the human once ([chain cap](README.md#chain-depth-cap)).
 - The Inbox continuation prompt and `batchPreview` header only describe the delegated
   results: what they are, that they are reference data, and where omitted ones are read.
   They must not tell the agent to review, verify or re-dispatch them, nor to skip doing
@@ -69,6 +73,8 @@ Root/CLI rules apply; `specs/session-orchestration.md` owns behavior.
   Retry independent receipts and prepare independent batches even after another fails; retain failed
   receipts and report the combined Cause without making it a prerequisite for workspace scanning.
   Shared SQLite BUSY ends that pass and arms one scope-owned asynchronous retry; it never fences explicit admission.
+  A launch that returns while its intent is still pending arms a scope-owned relaunch backoff
+  (1 s doubling to 30 s); other wakes skip that intent, and a release in the same Session retries it at once.
 - Stop pauses queues; legacy Stop cancels execution. Fresh human/
   Agent-chat clears pause; Host `automation` cannot and yields to humans. Never
   revive canceled execution or discard prepared input. Automation release proof
@@ -82,19 +88,20 @@ Root/CLI rules apply; `specs/session-orchestration.md` owns behavior.
   report it and attempt bounded background cleanup using only the old handles.
   Startup retires interrupted input as unknown without replay and clears legacy blocks.
   Coordinator recovery calls `recoverClose`, not cached failed `close`. Release finishes
-  input; a still-pending turn `withdraw`s before submit/acquisition.
+  input; a still-pending turn `withdraw`s before submit/acquisition. An encrypted continuation
+  may `narrow` its own prepared, unfenced batch; removed results return to the queue unconsumed.
 - Inbox v2 removes Delivery APIs/data, not Operations/retired IDs. Preserve queued
   input/results, pause, unknown evidence and monotonic sequences. Host v3
   rejects old workers before storage; end prior Workers before handoff. Passive
   results are not busy. Never journal process identities or let cleanup state gate admission.
-- Create Operations may also maintain one stable `role: system` `operation_progress`
+- Create and chat Operations may maintain one stable `role: system` `operation_progress`
   Turn in the requester Session, written only by the Host-lease Worker, never by MCP
   replicas. It is durable UI state, never agent input/dispatch. Merge duplicate rows through
   HistoryWriter without raw alias writes. Publish cards only from materialized Session/UserTurn evidence or an existing
   target, and merge status monotonically by exact target.
   Progress failures must not fail acceptance, materialization, cancellation, finalization,
-  result persistence, or target cancellation. Set `progressMessageId` only when the row covers every durable
-  target and successful result; otherwise retain completion fallback cards. Root cancellation,
+  result persistence, or target cancellation. Set `progressMessageId` only on covered create Operations;
+  chat completions keep reply cards and uncovered creates retain fallbacks. Root cancellation,
   errors, and deadlines do not terminate targets. Result consumption does not end reconciliation:
   retain it through target terminal state and local Loro flush, and preserve it through SQLite
   cleanup/restart. Missing evidence or writes retain an owned retry and never wake the agent.

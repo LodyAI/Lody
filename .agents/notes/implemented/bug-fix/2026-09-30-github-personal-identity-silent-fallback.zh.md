@@ -5,6 +5,8 @@ Translation: current
 
 [English](2026-09-30-github-personal-identity-silent-fallback.md)
 
+> **部分已被取代（提交身份）：** Git 提交作者/提交者解析现已与 GitHub「以我身份操作」解耦，改由成员级 WorkspaceFlock 偏好决定，详见 [specs/git-commit-identity.zh.md](../../../../specs/git-commit-identity.zh.md)。GitHub 凭据降级可见性与不信任共享 `bare.git` 仓库配置的决定继续生效。
+
 ## 摘要
 
 启用"以我身份操作"后，在没有本地 GitHub 凭据的机器上，会话仍以工作区 GitHub App

@@ -1,7 +1,9 @@
 import {
   buildAgentMessageAuthor,
+  buildExternalMessageAuthor,
   enrichAgentMessageAuthorModel,
   formatAgentAuthorModelDisplayName,
+  readMessageAuthor,
 } from '../src/message-author';
 import { applyOpenAssistantTurn, createAssistantTurn } from '../src/session-data/planner';
 import { describe, expect, it, vi } from 'vitest';
@@ -735,6 +737,26 @@ describe('single history writer', () => {
       author: { v: 1, kind: 'human', userId: 'editor' },
     }));
     expect(mirror.getState().history[0]?.author).toEqual({ v: 1, kind: 'human', userId: 'editor' });
+    const namedHuman = { v: 1, kind: 'human', userId: 'editor', name: 'Alice Chen' } as const;
+    mirror.historyWriter.updateEntry('turn', (turn) => ({ ...turn, author: namedHuman }));
+    const external = buildExternalMessageAuthor({
+      source: 'ryugi',
+      label: 'Ryugi',
+      artifact: 'document/design',
+      eventType: 'ryugi-comments',
+    });
+    mirror.historyWriter.append({ ...entry('ryugi-turn'), author: external });
+    const reopened = new Loro();
+    reopened.import(doc.export({ mode: 'snapshot' }));
+    const reopenedMirror = open(reopened);
+    try {
+      expect(reopenedMirror.getState().history[0]?.author).toEqual(namedHuman);
+      expect(readMessageAuthor(reopenedMirror.historyWriter.read('ryugi-turn')?.author)).toEqual(
+        external
+      );
+    } finally {
+      reopenedMirror.dispose();
+    }
   });
 
   it('prefers human-readable model names, upgrades configured assistant authors on reopen, and formats legacy/gateway IDs safely', () => {
@@ -803,12 +825,12 @@ describe('single history writer', () => {
       })
     ).toBe('GPT-6.2 Sol');
     expect(formatAgentAuthorModelDisplayName({ id: providerModelId })).toBe('codex/gpt-6.2-sol');
-    expect(
-      formatAgentAuthorModelDisplayName({ id: providerModelId, name: providerModelId })
-    ).toBe('codex/gpt-6.2-sol');
-    expect(
-      formatAgentAuthorModelDisplayName({ id: 'openrouter/anthropic/claude-sonnet-4' })
-    ).toBe('openrouter/anthropic/claude-sonnet-4');
+    expect(formatAgentAuthorModelDisplayName({ id: providerModelId, name: providerModelId })).toBe(
+      'codex/gpt-6.2-sol'
+    );
+    expect(formatAgentAuthorModelDisplayName({ id: 'openrouter/anthropic/claude-sonnet-4' })).toBe(
+      'openrouter/anthropic/claude-sonnet-4'
+    );
     expect(
       formatAgentAuthorModelDisplayName({ id: 'openrouter/anthropic%2Fclaude-sonnet-4' })
     ).toBe('openrouter/anthropic/claude-sonnet-4');

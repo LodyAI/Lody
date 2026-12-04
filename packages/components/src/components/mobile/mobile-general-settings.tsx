@@ -41,12 +41,14 @@ import { isMobileKeyboardAction } from '@/lib/mobile-keyboard-action';
 import { usePostHog } from '@/lib/posthog-context';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
 import { QueuedMessageBehaviorControl } from '@/components/settings/queued-message-behavior-control';
+import { MobileGitCommitIdentitySection } from '@/components/settings/git-commit-identity-setting';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { useElectronAutoLaunch } from '@/hooks/use-electron-auto-launch';
 // The theme tokens are imported by path, not by the `@/` alias: the StyleX
 // compiler links a theme file on its own and does not follow bundler aliases.
 import { themeColors } from '../../style/theme-colors.stylex';
 import { themeFontWeight, themeSpace } from '../../style/theme-scale.stylex';
+import { MobileAppearanceSettings } from './mobile-appearance-settings';
 
 const styles = stylex.create({
   queuedBehavior: { width: '100%' },
@@ -604,6 +606,7 @@ export function MobileGeneralSettings() {
         upper={
           <>
             <MobileInlinePickerCoordinator>
+              <MobileAppearanceSettings part="basic" />
               {/* Notifications surface above the keyboard-action row because
             users come here far more often to fix "I'm not getting
             notifications" than to flip the return-key behavior. */}
@@ -732,6 +735,8 @@ export function MobileGeneralSettings() {
               </MobileSettingsRowGroup>
             </MobileSettingsSection>
 
+            <MobileGitCommitIdentitySection />
+
             {isElectron && (
               <MobileSettingsSection title={t('settings.general.autoLaunch.title', 'Startup')}>
                 <MobileSettingsRowGroup>
@@ -799,6 +804,7 @@ export function MobileGeneralSettings() {
                 </MobileSettingsRowGroup>
               </MobileSettingsSection>
             )}
+            <MobileAppearanceSettings part="display" />
           </>
         }
       />

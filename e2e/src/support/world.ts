@@ -28,7 +28,11 @@ import { AgentRolePage, type AgentRoleResources } from './pages/agent-role-page.
 import { ShortcutPage } from './pages/shortcut-page.js';
 import { SettingsAppearancePage } from './pages/settings-appearance-page.js';
 import { DesktopWindowCachePage } from './pages/desktop-window-cache-page.js';
-import { createScenarioArtifacts, type ScenarioArtifacts } from './world-utils.js';
+import {
+  createScenarioArtifacts,
+  freshScenarioFile,
+  type ScenarioArtifacts,
+} from './world-utils.js';
 
 export class LodyWorld extends World {
   artifacts: ScenarioArtifacts | null = null;
@@ -60,6 +64,7 @@ export class LodyWorld extends World {
   reviewFixture: SyntheticReviewRepository | null = null;
   activeAcpEvent: ScriptedAcpEvent | null = null;
   mcpSessionEvent: McpCatalogAcpEvent | null = null;
+  mcpFollowUpSessionEvent: McpCatalogAcpEvent | null = null;
   workResources: WorkSessionResources | null = null;
   sessionForkResources: SessionForkResources | null = null;
   sessionRelationLifecycleResources: SessionRelationLifecycleResources | null = null;
@@ -87,7 +92,7 @@ export class LodyWorld extends World {
     }
     await this.onboarding.waitForLocalBootstrap();
     this.sessionManagementFixture = new SessionManagementFixture(
-      `${this.artifacts.scenarioDir}/session-management-scripted-acp.ndjson`
+      freshScenarioFile(this.artifacts, 'session-management-scripted-acp.ndjson')
     );
     this.sessionManagementPage = new SessionManagementPage(
       this.harness.page,
@@ -103,7 +108,7 @@ export class LodyWorld extends World {
     }
     await this.onboarding.waitForLocalBootstrap();
     this.sessionReadStateFixture = new SessionReadStateFixture(
-      `${this.artifacts.scenarioDir}/session-read-state-scripted-acp.ndjson`
+      freshScenarioFile(this.artifacts, 'session-read-state-scripted-acp.ndjson')
     );
     this.sessionReadStatePage = new SessionReadStatePage(
       this.harness.page,
@@ -119,7 +124,7 @@ export class LodyWorld extends World {
     }
     await this.onboarding.waitForLocalBootstrap();
     this.workFixture = await WorkSessionFixture.create(
-      `${this.artifacts.scenarioDir}/scripted-acp.ndjson`
+      freshScenarioFile(this.artifacts, 'scripted-acp.ndjson')
     );
     this.sessionPage = new SessionPage(this.harness.page, this.workFixture);
     await this.onboarding.skipConfigurationAndEnterProduct();
@@ -132,8 +137,8 @@ export class LodyWorld extends World {
     }
     await this.onboarding.waitForLocalBootstrap();
     this.mcpFixture = new McpCatalogFixture(
-      `${this.artifacts.scenarioDir}/mcp-scripted-acp.ndjson`,
-      `${this.artifacts.scenarioDir}/synthetic-stdio-mcp.ndjson`
+      freshScenarioFile(this.artifacts, 'mcp-scripted-acp.ndjson'),
+      freshScenarioFile(this.artifacts, 'synthetic-stdio-mcp.ndjson')
     );
     this.mcpPage = new McpCatalogPage(this.harness.page, this.mcpFixture);
     await this.onboarding.skipConfigurationAndEnterProduct();
@@ -159,7 +164,7 @@ export class LodyWorld extends World {
     }
     await this.onboarding.waitForLocalBootstrap();
     this.sessionForkFixture = await SessionForkFixture.create(
-      `${this.artifacts.scenarioDir}/session-fork-scripted-acp.ndjson`
+      freshScenarioFile(this.artifacts, 'session-fork-scripted-acp.ndjson')
     );
     this.sessionForkPage = new SessionForkPage(this.harness.page, this.sessionForkFixture);
     this.sessionRelationLifecyclePage = new SessionRelationLifecyclePage(this.harness.page);
@@ -202,8 +207,8 @@ export class LodyWorld extends World {
     }
     await this.onboarding.waitForLocalBootstrap();
     this.agentRoleFixture = new AgentRoleFixture(
-      `${this.artifacts.scenarioDir}/agent-role-scripted-acp.ndjson`,
-      `${this.artifacts.scenarioDir}/release-agent-role-prompt`
+      freshScenarioFile(this.artifacts, 'agent-role-scripted-acp.ndjson'),
+      freshScenarioFile(this.artifacts, 'release-agent-role-prompt')
     );
     this.agentRolePage = new AgentRolePage(this.harness.page, this.agentRoleFixture);
     await this.onboarding.skipConfigurationAndEnterProduct();

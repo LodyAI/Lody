@@ -1,6 +1,7 @@
 import { colors as uiColors } from '@lody/ui/tokens/colors.stylex';
 import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
+import { expect, userEvent, within } from 'storybook/test';
 import { createStore, Provider } from 'jotai';
 import { developerModeEnabledAtom, e2eeRecoveryVaultEnabledAtom } from '@/atoms/settings';
 import { RecoveryVaultSection } from '@/components/settings/e2ee/recovery-vault-section';
@@ -212,6 +213,209 @@ export const RestoreInProgress: Story = {
   },
 };
 
+export const PasswordDialogOpen: Story = {
+  args: { plan: 'unreadable' },
+  render: () => {
+    const plan: RecoveryPlan = {
+      hasVault: true,
+      replacing: false,
+      methods: { hasFile: true, hasPassword: false, hasPasskey: false },
+      covered: [{ id: 'design', name: 'Design', status: { kind: 'saved' } }],
+      uncovered: [],
+    };
+    const port: RecoveryPort = {
+      ...browserPort(plan as unknown as Plan, true),
+      setPassword: async () => ({ outcome: 'updated' as const }),
+    };
+    const store = createStore();
+    store.set(e2eeRecoveryVaultEnabledAtom, true);
+    return (
+      <Provider store={store}>
+        <E2eeRecoveryHostContext.Provider value={{ port }}>
+          <div {...stylex.props(themeStyles.glyph)}>
+            <RecoveryVaultSection accountId="synthetic-preview" />
+          </div>
+        </E2eeRecoveryHostContext.Provider>
+      </Provider>
+    );
+  },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByTestId('e2ee-recovery-other-methods-trigger'));
+    await userEvent.click(
+      await canvas.findByRole('button', {
+        name: /Set password|设置恢复密码|Set recovery password|^Set$/i,
+      })
+    );
+    const body = within(document.body);
+    await expect(await body.findByTestId('e2ee-recovery-new-password')).toBeVisible();
+  },
+};
+
+export const NoneChooseOne: Story = {
+  args: {
+    plan: {
+      hasVault: false,
+      replaceable: false,
+      replacing: false,
+      covered: [workspace('a', 'Design', { kind: 'notSet' })],
+      uncovered: [],
+    },
+  },
+};
+
+export const ReadySingleFile: Story = {
+  args: {
+    plan: {
+      hasVault: true,
+      replaceable: true,
+      replacing: false,
+      methods: { hasFile: true, hasPassword: false, hasPasskey: false },
+      covered: [
+        workspace('a', 'Design', { kind: 'verified', update: 3 }),
+        workspace('b', 'Platform', { kind: 'verified', update: 5 }),
+      ],
+      uncovered: [],
+    },
+  },
+};
+
+export const ReadySinglePassword: Story = {
+  args: {
+    plan: {
+      hasVault: true,
+      replaceable: true,
+      replacing: false,
+      methods: { hasFile: false, hasPassword: true, hasPasskey: false },
+      covered: [workspace('a', 'Design', { kind: 'verified', update: 3 })],
+      uncovered: [],
+    },
+  },
+};
+
+export const ReadySingleFileExpanded: Story = {
+  args: ReadySingleFile.args,
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByTestId('e2ee-recovery-other-methods-trigger'));
+    await expect(
+      await canvas.findByRole('button', { name: /^Set$|Set password|设置/i })
+    ).toBeVisible();
+  },
+};
+
+export const ReadyMultiMethod: Story = {
+  args: {
+    plan: {
+      hasVault: true,
+      replaceable: true,
+      replacing: false,
+      methods: { hasFile: true, hasPassword: true, hasPasskey: true },
+      covered: [workspace('a', 'Design', { kind: 'verified', update: 4 })],
+      uncovered: [],
+    },
+  },
+};
+
+export const SwitchToPasswordAllCovered: Story = {
+  args: ReadySingleFile.args,
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByTestId('e2ee-recovery-other-methods-trigger'));
+    await userEvent.click(await canvas.findByRole('button', { name: /^Set$|设置/i }));
+    const body = within(document.body);
+    await expect(await body.findByTestId('e2ee-recovery-choice-replace')).toBeVisible();
+  },
+};
+
+export const SwitchToPasswordWithUncovered: Story = {
+  args: {
+    plan: {
+      hasVault: true,
+      replaceable: true,
+      replacing: false,
+      methods: { hasFile: true, hasPassword: false, hasPasskey: false },
+      covered: [workspace('a', 'Design', { kind: 'verified', update: 3 })],
+      uncovered: [workspace('d', 'Archive', { kind: 'notSet' })],
+    },
+  },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByTestId('e2ee-recovery-other-methods-trigger'));
+    await userEvent.click(await canvas.findByRole('button', { name: /^Set$|设置/i }));
+    const body = within(document.body);
+    await expect(await body.findByTestId('e2ee-recovery-replace-uncovered-warning')).toBeVisible();
+  },
+};
+
+export const AddMethodRequiresFileNotice: Story = {
+  args: ReadySingleFile.args,
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByTestId('e2ee-recovery-other-methods-trigger'));
+    await userEvent.click(await canvas.findByRole('button', { name: /^Set$|设置/i }));
+    const body = within(document.body);
+    await userEvent.click(await body.findByTestId('e2ee-recovery-choice-add'));
+    await expect(await body.findByTestId('e2ee-recovery-file-unlock-notice')).toBeVisible();
+  },
+};
+
+export const ReplacingShellVault: Story = {
+  args: {
+    plan: {
+      hasVault: true,
+      replaceable: true,
+      replacing: true,
+      methods: { hasFile: true, hasPassword: false, hasPasskey: false },
+      replacingMethods: { hasFile: false, hasPassword: false, hasPasskey: false },
+      covered: [workspace('a', 'Design', { kind: 'verified', update: 3 })],
+      uncovered: [],
+    },
+  },
+};
+
+export const RestoreError: Story = {
+  args: { plan: 'unreadable' },
+  render: () => {
+    const plan: RecoveryPlan = {
+      hasVault: true,
+      replacing: false,
+      methods: { hasFile: true, hasPassword: false, hasPasskey: false },
+      covered: [],
+      uncovered: [{ id: 'design', name: 'Design' }],
+    };
+    const port: RecoveryPort = {
+      ...browserPort(plan as unknown as Plan, false),
+      restore: async () => {
+        throw new Error('e2ee_recovery_wrong_file');
+      },
+    };
+    const store = createStore();
+    store.set(e2eeRecoveryVaultEnabledAtom, true);
+    return (
+      <Provider store={store}>
+        <E2eeRecoveryHostContext.Provider value={{ port }}>
+          <div {...stylex.props(themeStyles.glyph)}>
+            <RecoveryVaultSection accountId="synthetic-preview" />
+          </div>
+        </E2eeRecoveryHostContext.Provider>
+      </Provider>
+    );
+  },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(
+      await canvas.findByRole('button', { name: /Restore from file|从恢复文件恢复|Restore/i })
+    );
+    await expect(await canvas.findByRole('alert')).toBeVisible();
+  },
+};
+
 const themeStyles = stylex.create({
-  glyph: { width: '100%', maxWidth: '640px', backgroundColor: uiColors.background, padding: 'calc(var(--spacing) * 4)' },
+  glyph: {
+    width: '100%',
+    maxWidth: '640px',
+    backgroundColor: uiColors.background,
+    padding: 'calc(var(--spacing) * 4)',
+  },
 });

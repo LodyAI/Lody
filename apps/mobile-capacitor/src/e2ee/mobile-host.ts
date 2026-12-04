@@ -1,3 +1,4 @@
+import { Capacitor } from '@capacitor/core';
 import { Context, Effect, Layer } from 'effect';
 import {
   personalCloudHostPorts,
@@ -13,6 +14,7 @@ import {
 import { ClientCustodyError, LedgerFeedStore, WorkspaceScope } from '@lody/e2ee-core/services';
 import { indexedDbClientStores } from '@lody/e2ee-core/adapters/indexeddb';
 import { verifyPersonalOffer } from '@lody/e2ee-client';
+import { normalizeHttpsOrigin } from '@lody/shared/e2ee-remote-pairing';
 import type {
   E2eeRuntimeFactory,
   E2eeWorkspacePrepareInput,
@@ -22,6 +24,12 @@ import type {
 import { nativeCustody, type NativeKekBridge } from './native-custody';
 import { nativeKekBridge } from './native-bridge';
 import { nativeIrohPort } from './iroh-bridge';
+
+/** The unverified label an approving device shows for this phone. */
+const mobileDeviceName = () => {
+  const platform = Capacitor.getPlatform();
+  return platform === 'ios' ? 'Lody iOS' : platform === 'android' ? 'Lody Android' : 'Lody mobile';
+};
 
 const fail = (reason: ClientCustodyError['reason']) => new ClientCustodyError({ reason });
 
@@ -70,12 +78,13 @@ export function mobilePersonalHost(
     }
     return creation;
   };
+  const deploymentUrl = normalizeHttpsOrigin(import.meta.env.VITE_CONVEX_DEPLOY_URL);
+  const ingressUrl = normalizeHttpsOrigin(import.meta.env.VITE_SERVER_URL);
+  const remoteMachineEndpoints =
+    deploymentUrl && ingressUrl ? { deploymentUrl, ingressUrl } : undefined;
   const entry = personalEntry({
     run,
-    remoteMachineEndpoints: {
-      deploymentUrl: import.meta.env.VITE_CONVEX_DEPLOY_URL ?? '',
-      ingressUrl: import.meta.env.VITE_SERVER_URL ?? '',
-    },
+    ...(remoteMachineEndpoints ? { remoteMachineEndpoints } : {}),
     ...(iroh ? { iroh: true } : {}),
     pins: personalEntryPins('lody-e2ee:mobile:v1:entry-pins'),
     ports: (input) => {
@@ -111,7 +120,7 @@ export function mobilePersonalHost(
         return store;
       },
       relay: pairingPorts.relay,
-      deviceName: 'Lody mobile',
+      deviceName: mobileDeviceName(),
       appendRecord: pairingPorts.appendRecord,
       historyBatch: pairingPorts.historyBatch,
       appendRecordsBatch: pairingPorts.appendRecordsBatch,

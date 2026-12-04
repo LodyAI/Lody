@@ -10,7 +10,9 @@ import { getImportFence, isMissingHistoryUserTurn } from '@lody/shared';
  * See the class-level doc on `SessionDispatchWatcher` for the full behavioral design.
  */
 import {
+  resolvePendingAcpFork,
   resolveResumableAcpSessionId,
+  resolveSessionAcpIdentity,
   resolveSessionAcpTargetId as resolveDispatchAcpSessionId,
   extractPromptPreviewFromInputBlocks,
   historyItemsToInputBlocks,
@@ -229,7 +231,8 @@ export function resolveSessionDispatchAction(
     return { type: 'no-dispatchable-turn' };
   }
 
-  const mode = hasReusableSession || resolveDispatchAcpSessionId(meta) ? 'continue' : 'create';
+  const mode =
+    hasReusableSession || resolveSessionAcpIdentity(meta).kind !== 'none' ? 'continue' : 'create';
   return { type: 'dispatch', mode, turn };
 }
 
@@ -408,7 +411,7 @@ export function resolveDispatchTurnInput(
   return { inputBlocks, prompt };
 }
 
-export { resolveResumableAcpSessionId, resolveDispatchAcpSessionId };
+export { resolvePendingAcpFork, resolveResumableAcpSessionId, resolveDispatchAcpSessionId };
 
 /** A queued item (or its promotion) that a workspace import fenced off here. */
 export function isImportFencedQueueItem(

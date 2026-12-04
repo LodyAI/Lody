@@ -49,8 +49,8 @@
   Lifecycle writes serialize per Session; revoke cancels acquisition first; only `stopProcess` kills user loopback listeners. One-hour activity deadlines stay in memory. Machine slots
   span workspaces in the singleton Worker, never a PID registry on disk.
 - Ordinary remote create/revoke/status must pass `authorizeRemoteControl` before touching
-  endpoint state. Verified encrypted feature ingress instead uses the existing fresh
-  same-member machine authorization and binds the claimed user to that machine owner. Workspace RPC does not authenticate a claimed user id. Its
+  endpoint state. Encrypted feature ingress uses Session-scoped authorization (owner or
+  shared member on every Session local project) bound to the verified signer. Workspace RPC does not authenticate a claimed user id. Its
   short-lived signed proof binds the exact command and runtime nonce; the authority
   consumes each request id once, including concurrent duplicates. Verify project
   access from CLI-resolved metadata, never a caller-supplied project. Local controls
@@ -101,7 +101,7 @@
   must both work without changing the user's listener configuration.
 - User-triggered remote controls still require fresh target approval. A valid local
   Agent report may start preparation using ONLY the active execution's user identity,
-  which must match the Session initiator; never infer it from session/daemon ownership.
+  which must pass Session access authorization; never infer it from session/daemon ownership.
   Keep this trusted entry separate from remote report payloads. Coalesce same-origin
   preparation and cancel queued work on replacement, revoke and Session cleanup.
   `reportedStarts` owns eager cancellation; `cancelled` is only for manual creation.

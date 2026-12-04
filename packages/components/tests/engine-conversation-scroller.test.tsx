@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, Component, createRef, StrictMode, useState, type ReactElement } from 'react';
 import { createRoot } from 'react-dom/client';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionId } from '@lody/shared';
 import { EngineConversationScroller } from '../src/components/ai-gui/conversation-list/engine-conversation-scroller';
 
@@ -835,6 +835,230 @@ it.each([
     }
   }
 );
+
+describe('iPhone touch gestures (ported from TanStack Virtual virtual-core ios-deferral, ios-gesture)', () => {
+  let restoreScrollEnd: () => void = () => {};
+  const iPhone = (nativeScrollEnd: boolean) => {
+    vi.stubGlobal('navigator', {
+      userAgent: 'Mozilla/5.0 (iPhone) AppleWebKit/605.1.15',
+      platform: 'iPhone',
+      maxTouchPoints: 5,
+      vendor: 'Apple Computer, Inc.',
+    });
+    const descriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'onscrollend');
+    if (nativeScrollEnd) {
+      Object.defineProperty(HTMLElement.prototype, 'onscrollend', {
+        configurable: true,
+        value: null,
+      });
+    } else {
+      delete (HTMLElement.prototype as unknown as Record<string, unknown>).onscrollend;
+    }
+    restoreScrollEnd = () => {
+      if (descriptor) Object.defineProperty(HTMLElement.prototype, 'onscrollend', descriptor);
+      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).onscrollend;
+    };
+  };
+  afterEach(() => {
+    restoreScrollEnd();
+    vi.useRealTimers();
+  });
+  const reading = async (name: string, rowHeights: Map<string, number>) => {
+    const ctx = mount(
+      name as SessionId,
+      Array.from({ length: 80 }, (_, i) => `t${i}`),
+      undefined,
+      { rowHeights }
+    );
+    await ctx.settle();
+    act(() => ctx.handle.current!.scrollRowToTop(40, { smooth: false, offset: 0 }));
+    await ctx.settle();
+    return ctx;
+  };
+  const dragUp = async (ctx: Ctx, target: EventTarget = ctx.viewport()) => {
+    await act(() => target.dispatchEvent(touch('touchstart', [[100, 100]])));
+    await act(() => target.dispatchEvent(touch('touchmove', [[100, 160]])));
+    ctx.harness.nativeScrollTo(ctx.harness.scrollTop - 120);
+    await ctx.settle();
+  };
+  const shrink = async (ctx: Ctx, rowHeights: Map<string, number>) => {
+    rowHeights.set('t35', 40);
+    await ctx.settle();
+  };
+  const origin = (ctx: Ctx) =>
+    (ctx.viewport().firstElementChild as HTMLElement).style.marginTop || '0px';
+
+  it('keeps a fling held when iOS ends the drag with touchcancel', async () => {
+    iPhone(true);
+    const rowHeights = new Map<string, number>();
+    const ctx = await reading('engine-ios-touchcancel', rowHeights);
+    try {
+      await dragUp(ctx);
+      await act(() => ctx.viewport().dispatchEvent(touch('touchcancel', [[100, 160]])));
+      const top = ctx.harness.scrollTop;
+      const writes = ctx.harness.writes.length;
+      await shrink(ctx, rowHeights);
+      expect(ctx.harness.writes.length).toBe(writes);
+      expect(ctx.harness.scrollTop).toBe(top);
+      expect(origin(ctx)).toBe('60px');
+      await act(() => ctx.viewport().dispatchEvent(new Event('scrollend')));
+      await ctx.settle();
+      expect(ctx.harness.scrollTop).toBe(top - 60);
+      expect(origin(ctx)).toBe('0px');
+    } finally {
+      unmount(ctx);
+    }
+  });
+
+  it('sees a drag on a row that stops touch propagation', async () => {
+    iPhone(true);
+    const rowHeights = new Map<string, number>();
+    const ctx = await reading('engine-ios-stopped-touch', rowHeights);
+    try {
+      const row = rowElement(ctx, 't40');
+      for (const type of ['touchstart', 'touchmove', 'touchend'])
+        row.addEventListener(type, (event) => event.stopPropagation());
+      await dragUp(ctx, row);
+      await act(() => row.dispatchEvent(touch('touchend', [[100, 160]])));
+      const top = ctx.harness.scrollTop;
+      await shrink(ctx, rowHeights);
+      expect(ctx.harness.scrollTop).toBe(top);
+      expect(origin(ctx)).toBe('60px');
+    } finally {
+      unmount(ctx);
+    }
+  });
+
+  it('without native scrollend, ends a fling 150ms after it stops moving', async () => {
+    iPhone(false);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const rowHeights = new Map<string, number>();
+    const ctx = await reading('engine-ios-tail', rowHeights);
+    try {
+      await dragUp(ctx);
+      await act(() => ctx.viewport().dispatchEvent(touch('touchend', [[100, 160]])));
+      const top = ctx.harness.scrollTop;
+      await shrink(ctx, rowHeights);
+      expect(ctx.harness.scrollTop).toBe(top);
+      expect(origin(ctx)).toBe('60px');
+      await act(() => vi.advanceTimersByTime(100));
+      ctx.harness.nativeScrollTo(top - 30);
+      await ctx.settle();
+      await act(() => vi.advanceTimersByTime(149));
+      expect(origin(ctx)).toBe('60px');
+      ctx.harness.nativeScrollTo(top - 31);
+      await act(() => vi.advanceTimersByTime(1));
+      expect(origin(ctx)).toBe('60px');
+      await ctx.settle();
+      await act(() => vi.advanceTimersByTime(150));
+      await ctx.settle();
+      expect(origin(ctx)).toBe('0px');
+      expect(ctx.harness.scrollTop).toBe(top - 31 - 60);
+    } finally {
+      unmount(ctx);
+    }
+  });
+
+  it.each([
+    ['reopens the tail for a fling whose first frame comes within 1s', 400, true],
+    ['does not reopen the tail 1s after it closed', 1300, false],
+  ] as const)('without native scrollend, %s', async (_name, delay, held) => {
+    iPhone(false);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const rowHeights = new Map<string, number>();
+    const ctx = await reading(`engine-ios-late-${delay}`, rowHeights);
+    try {
+      await act(() => ctx.viewport().dispatchEvent(touch('touchstart', [[100, 100]])));
+      await act(() => ctx.viewport().dispatchEvent(touch('touchmove', [[100, 160]])));
+      await act(() => ctx.viewport().dispatchEvent(touch('touchend', [[100, 160]])));
+      await act(() => vi.advanceTimersByTime(delay));
+      ctx.harness.nativeScrollTo(ctx.harness.scrollTop - 120);
+      await ctx.settle();
+      const top = ctx.harness.scrollTop;
+      await shrink(ctx, rowHeights);
+      expect(ctx.harness.scrollTop).toBe(held ? top : top - 60);
+      expect(origin(ctx)).toBe(held ? '60px' : '0px');
+    } finally {
+      unmount(ctx);
+    }
+  });
+
+  it('without native scrollend, a tap opens no late fling window', async () => {
+    iPhone(false);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const rowHeights = new Map<string, number>();
+    const ctx = await reading('engine-ios-tap', rowHeights);
+    try {
+      await act(() => ctx.viewport().dispatchEvent(touch('touchstart', [[100, 100]])));
+      await act(() => ctx.viewport().dispatchEvent(touch('touchend', [[100, 100]])));
+      await act(() => vi.advanceTimersByTime(200));
+      ctx.harness.nativeScrollTo(ctx.harness.scrollTop - 120);
+      await ctx.settle();
+      const top = ctx.harness.scrollTop;
+      await shrink(ctx, rowHeights);
+      expect(ctx.harness.scrollTop).toBe(top - 60);
+      expect(origin(ctx)).toBe('0px');
+    } finally {
+      unmount(ctx);
+    }
+  });
+});
+
+it('keeps iPhone touch momentum offsets while hydrated history above shrinks', async () => {
+  vi.stubGlobal('navigator', {
+    userAgent: 'Mozilla/5.0 (iPhone) AppleWebKit/605.1.15',
+    platform: 'iPhone',
+    maxTouchPoints: 5,
+    vendor: 'Apple Computer, Inc.',
+  });
+  const scrollEndDescriptor = Object.getOwnPropertyDescriptor(
+    document.documentElement,
+    'onscrollend'
+  );
+  Object.defineProperty(document.documentElement, 'onscrollend', {
+    configurable: true,
+    value: null,
+  });
+  const rowHeights = new Map<string, number>();
+  const ctx = mount(
+    'engine-ios-shrink' as SessionId,
+    Array.from({ length: 80 }, (_, i) => `t${i}`),
+    undefined,
+    { rowHeights }
+  );
+  try {
+    await ctx.settle();
+    act(() => ctx.handle.current!.scrollRowToTop(40, { smooth: false, offset: 0 }));
+    await ctx.settle();
+    await act(() => ctx.viewport().dispatchEvent(touch('touchstart', [[100, 100]])));
+    ctx.harness.nativeScrollTo(ctx.harness.scrollTop - 120);
+    await ctx.settle();
+    await act(() => ctx.viewport().dispatchEvent(touch('touchend', [[100, 160]])));
+    const top = ctx.harness.scrollTop;
+    const row = () =>
+      ctx.viewport().querySelector<HTMLElement>('[data-row-key="t40"]')!.parentElement!;
+    const line = row().getBoundingClientRect().top;
+    const writes = ctx.harness.writes.length;
+    rowHeights.set('t35', 40);
+    await ctx.settle();
+    expect(ctx.harness.scrollTop).toBe(top);
+    expect(ctx.harness.writes.length).toBe(writes);
+    expect(row().getBoundingClientRect().top).toBe(line);
+    expect((ctx.viewport().firstElementChild as HTMLElement).style.marginTop).toBe('60px');
+    expect(ctx.handle.current!.scrollOffset).toBe(top - 60);
+    expect(ctx.scrolls.at(-1)).toBe(top - 60);
+    await act(() => ctx.viewport().dispatchEvent(new Event('scrollend')));
+    await ctx.settle();
+    expect(ctx.harness.scrollTop).toBe(top - 60);
+    expect(row().getBoundingClientRect().top).toBe(line);
+    expect((ctx.viewport().firstElementChild as HTMLElement).style.marginTop).toBe('0px');
+  } finally {
+    unmount(ctx);
+    if (scrollEndDescriptor)
+      Object.defineProperty(document.documentElement, 'onscrollend', scrollEndDescriptor);
+    else delete (document.documentElement as unknown as Record<string, unknown>).onscrollend;
+  }
+});
 
 it.each([
   [

@@ -25,6 +25,16 @@
   [guidance](../../../../.agents/notes/implemented/simplification/2026-11-21-automation-guidance-scope.md).
 - External JavaScript checks conditions and returns false or a resume result. Keep
   event-to-action mapping internal; registration binds the same Session once.
+- Automations perceive state, not time. A wake is never produced without a
+  successful `ctx` observation in its check; a result from a check that observed
+  nothing fails the wait at once, and Schedules own every time trigger.
+  [Spec](../../../../specs/session-automation-events.md).
+- Registration is slot supersession, not accumulation: the shared default slot or a
+  named key holds one unfinished wait per Session, a new registration atomically
+  supersedes the old one and withdraws its not-yet-started continuation through the
+  owning input owner as `guard:slot_superseded` — a continuation already started is
+  never cancelled for supersession — and an exact-match duplicate in the slot
+  deduplicates.
 - Commit a matched result and its continuation identity together. Never rerun a matched
   program; recheck admission and captured source evidence. Retry interrupted checks,
   reconcile accepted effects, and never use tool side effects as durable steps.
@@ -34,6 +44,20 @@
   auth for observations stay with resource owners.
 - Capture source evidence on the Host, freeze it with the receipt, and recheck at
   admission. Active continuations retain source demand; results cannot forge provenance.
+- A continuation input opens with frozen provenance facts and joins the causal chain:
+  registration freezes the invoking input's machine-caused depth, each continuation
+  costs exactly one hop over it, recovery of unfinished work preserves the original
+  input's depth rather than paying a hop, the cap refuses registration and fails
+  continuation admission durably, and only human-caused work restarts at the root. A receipt
+  settles when its delivered input settles; other Session group work never un-settles
+  it. Terminal waits retire after the retention window, and inspection defaults to
+  live rows.
+- `_lodyAutomation` identifies only the input an Automation queued. Delegated-result
+  continuations of that Turn are ordinary system input, so Inbox storage and launch
+  strip the origin: re-running its admission refuses every relaunch. A refused Automation input
+  in history stays dispatchable under the dispatch watcher's bounded retry owner, at
+  most 30 seconds apart because Automation conditions recover without a Session
+  document change, and is never redispatched on every Session check.
 - Session actions use normal admission/queue/Stop/permission owners. Idle maintenance
   expires on new input. Settled groups include unfinished automation and native work.
   Stop blocks continuation admission, not authorized condition reads; only explicit
@@ -56,14 +80,16 @@
   earliest durable deadline, capped at 15 seconds for staged-outcome reconciliation
   and auto delivery — no polling probe and no work-remaining rescan. A durable
   denial — revoked grant or authorization, superseded or deleted work — cancels the
-  queued input end to end; only transient denials re-verify. Guard predicates share
+  queued input end to end; only transient denials re-verify. An input already promoted
+  to history is cancelled there by the Session execution owner while no runtime has
+  started it; a running Turn follows Stop. Guard predicates share
   one `guard:` reason namespace at engine check and resource admission, so the same
   durable classifier converges both; cancellation preserves that reason. Capacity
   wake scans resolve candidates by the observed binding/model through normalized
   columns and deduplicate on the snapshot's `observedAt`.
   [Decision](../../../../.agents/notes/implemented/architecture/2026-11-21-automation-ledger-query-columns.md).
-- Auto delivery requests only the existing quick-action text and facts the agent
-  cannot discover, admitted under Session group settlement and a current-head guard.
+- Auto delivery sends only quick-action text and undiscoverable facts after the
+  Session and its Tabs settle and the PR head is rechecked.
   The daemon never mutates GitHub. Keep its per-kind repair limit and one merge
   request per head; exhausted limits stop with a reason, never retry. Non-busy
   receipt blocks surface as `stalled` (`request_blocked` + `blockReason`) without

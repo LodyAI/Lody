@@ -1,14 +1,17 @@
 import {
   getProjectMcpKey,
   getWorkspaceFlockDocId,
+  normalizeMemberGitIdentityPreference,
   normalizePinSection,
   normalizeProjectMcpDefault,
   serializeAgentRoleRow,
+  serializeMemberGitIdentityRow,
   assertPublicMcpServer,
   workspaceFlockKeys,
   type AgentRole,
   type AgentRoleId,
   type McpServerId,
+  type MemberGitIdentityPreference,
   type PinSection,
   type ProjectId,
   type ProjectRef,
@@ -136,6 +139,32 @@ export const deleteWorkspacePinSection = (
   deps: WorkspaceCatalogWriteDeps,
   id: string
 ): Promise<void> => deleteRow(deps, workspaceFlockKeys.pinSection(id));
+
+export const writeWorkspaceMemberGitIdentity = (
+  deps: WorkspaceCatalogWriteDeps,
+  userId: string,
+  preference: MemberGitIdentityPreference
+): Promise<void> => {
+  const normalizedUserId = userId.trim();
+  const normalized = normalizeMemberGitIdentityPreference(preference);
+  if (!normalizedUserId || !normalized) {
+    return Promise.reject(new Error('Invalid Git commit identity preference'));
+  }
+  return putRow(
+    deps,
+    workspaceFlockKeys.gitId(normalizedUserId),
+    serializeMemberGitIdentityRow(normalized)
+  );
+};
+
+export const deleteWorkspaceMemberGitIdentity = (
+  deps: WorkspaceCatalogWriteDeps,
+  userId: string
+): Promise<void> => {
+  const normalizedUserId = userId.trim();
+  if (!normalizedUserId) return Promise.resolve();
+  return deleteRow(deps, workspaceFlockKeys.gitId(normalizedUserId));
+};
 
 /**
  * Who may manage a project's defaults, resolved from live state by the caller

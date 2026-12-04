@@ -2,9 +2,47 @@ import { z } from 'zod';
 import { createLocalStorageCache } from '@/lib/local-storage-cache';
 import type { BillingOverviewData } from './billing-setting-pure';
 
+const promoNameSchema = z
+  .union([z.string(), z.record(z.string(), z.string())])
+  .nullable()
+  .optional();
+
+const promoPolicySchema = z.object({
+  campaignId: z.string(),
+  name: promoNameSchema,
+  startsAt: z.number(),
+  endsAt: z.number(),
+  monthly: z.object({ discountPercent: z.number() }).nullable().optional(),
+  yearly: z.object({ discountPercent: z.number() }).nullable().optional(),
+  upgradeToYearly: z.boolean(),
+  seatExpansion: z.boolean(),
+  nextChangeAt: z.number().optional(),
+});
+
+const promoCheckoutOfferSchema = z.object({
+  policy: promoPolicySchema.nullable().optional(),
+  nextChangeAt: z.number().optional(),
+  monthlyDiscountPercent: z.number().optional(),
+  yearlyDiscountPercent: z.number().optional(),
+  upgradeToYearlyDiscountPercent: z.number().optional(),
+  retained: z
+    .object({
+      campaignId: z.string(),
+      name: promoNameSchema,
+      interval: z.enum(['month', 'year']),
+      discountPercent: z.number(),
+      startsAt: z.number(),
+      endsAt: z.number(),
+      expiresAt: z.number(),
+    })
+    .nullable()
+    .optional(),
+});
+
 const billingOverviewSchema: z.ZodType<BillingOverviewData> = z.object({
   billingAccountId: z.string().nullable(),
   giftStackingSupported: z.boolean().catch(false),
+  billingDetailsPortalSupported: z.boolean().catch(false),
   referralRewardsSupported: z.boolean().catch(false),
   effectivePlanTier: z.enum(['free', 'plus', 'enterprise']),
   entitlementSource: z.enum(['free', 'stripe', 'stripe_gift', 'enterprise']),
@@ -31,6 +69,7 @@ const billingOverviewSchema: z.ZodType<BillingOverviewData> = z.object({
     yearlyAmountCents: z.number(),
     monthlyOfferKey: z.string().nullable(),
     yearlyOfferKey: z.string().nullable(),
+    promo: promoCheckoutOfferSchema.nullable().optional(),
   }),
 });
 
@@ -50,6 +89,7 @@ const billingOverviewCache = createLocalStorageCache(
  * values as soon as it resolves.
  */
 export const OPTIMISTIC_BILLING_OVERVIEW: BillingOverviewData = {
+  billingDetailsPortalSupported: false,
   referralRewardsSupported: false,
   billingAccountId: null,
   giftStackingSupported: false,
@@ -112,6 +152,7 @@ export function areBillingOverviewsEqual(
   return (
     left.billingAccountId === right.billingAccountId &&
     left.giftStackingSupported === right.giftStackingSupported &&
+    Boolean(left.billingDetailsPortalSupported) === Boolean(right.billingDetailsPortalSupported) &&
     Boolean(left.referralRewardsSupported) === Boolean(right.referralRewardsSupported) &&
     JSON.stringify(left.seatBilling) === JSON.stringify(right.seatBilling) &&
     left.effectivePlanTier === right.effectivePlanTier &&
@@ -137,7 +178,8 @@ export function areBillingOverviewsEqual(
     left.pricing.monthlyAmountCents === right.pricing.monthlyAmountCents &&
     left.pricing.yearlyAmountCents === right.pricing.yearlyAmountCents &&
     left.pricing.monthlyOfferKey === right.pricing.monthlyOfferKey &&
-    left.pricing.yearlyOfferKey === right.pricing.yearlyOfferKey
+    left.pricing.yearlyOfferKey === right.pricing.yearlyOfferKey &&
+    JSON.stringify(left.pricing.promo ?? null) === JSON.stringify(right.pricing.promo ?? null)
   );
 }
 

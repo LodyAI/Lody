@@ -29,28 +29,27 @@
   an enable `Switch` or Run for a manual task, a ⋯ menu with delete, close),
   then Settings / Run history tabs; a scheduled message and a new schedule have
   no tabs. The form's footer is sticky inside the modal body. Top-of-pane
-  headers join the Electron drag strip (`useWindowDragRegionClass`) with
+  headers join the Electron drag strip (`useWindowDragRegionStyle`) with
   buttons `WINDOW_DRAG_EXEMPT_CLASS`, or the strip swallows their clicks.
   Hidden desktop nav: PanelLeft expand at 96px on macOS Electron.
 - Run history: a new chat per run lists Sessions with `SessionMeta.scheduleId`;
   a schedule that posts into one chat leads with that chat and reads its runs
   from it (`useScheduleChatRuns`: user turns whose `scheduleRun.scheduleId`
   matches, via `readAll` only while the tab is open). Nothing new is stored.
-- The editor reuses the composer's parts: one box holds name, a hairline, the
-  prompt and, along its bottom, the composer's own Agent controls
-  (`ScheduleAgentControls` = `DesktopRunConfigMenu` + `DesktopPermissionModeButton`).
+- The editor reuses composer controls: one box holds name, hairline, prompt,
+  the "+" MCP menu (`AttachmentAddMenu` + `buildScheduleMcpMenu`), and
+  `ScheduleAgentControls` (`DesktopRunConfigMenu` + `DesktopPermissionModeButton`).
   Preserve ACP value types through save; never stringify option values.
-  Under the box are the chat landing's context pills — `DesktopMachineMenu`, the
-  project chip, the worktree checkbox. Destination and trigger share one card;
-  timed/manual is a row (`Tabs`) in it. The name is larger and semibold and
-  autofocuses on a new schedule. Do not fork look-alikes of
-  these controls; pass props to the shared ones.
+  Under the box sit the landing context pills (`DesktopMachineMenu`, project chip,
+  worktree checkbox). Destination and trigger share one card; timed/manual is a
+  `Tabs` row. The name is larger, semibold, and autofocuses on new schedules. Do
+  not fork look-alikes; pass props to shared controls.
 - Machine choices are owned machines with agents. New schedules use
   `pickScheduleAgent` over `readChatLandingDefaults`, then `seedScheduleAgentRunRef`
   to restore the landing's Agent, model, options and advertised permissions from
   `agentDefaultsCache`. Reseed on machine or Agent changes; never carry credentials.
 - `collectScheduleSaveIssues` tags every blocker with the control that fixes it
-  (`form | machine | agent | destination`) and `missing | invalid`. Each is an
+  (`form | machine | agent | destination | mcp`) and `missing | invalid`. Each is an
   exclamation mark (`FieldIssueMark`) next to that control, never a list at the
   bottom; `missing` shows only after a save attempt, `invalid` at once. Only
   `form` reasons sit beside Save and disable it; everything else lets Save
@@ -102,7 +101,7 @@
   (`RotateCcw`, never `Play`) for a timed one, Delete for a finished message;
   it is visible by default and hidden only behind `@media (hover: hover)`.
   "Clear finished" deletes every finished scheduled message after one confirm.
-  Run from the list starts at once with a toast.
+  Run from the list confirms busy or unknown bound chats; otherwise it starts immediately.
 - Chrome: every control is an `@lody/ui` primitive (Button, Input, Select,
   Combobox, Menu, Popover, Switch, Tabs, Tooltip, ContextMenu, Skeleton,
   `@/ui/dialog`); `className` carries

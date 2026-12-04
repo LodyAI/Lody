@@ -89,6 +89,8 @@ export interface ComboboxContentProps extends Omit<
 
 export interface ComboboxItemProps extends Omit<ItemBaseProps, 'className' | 'children'> {
   children?: ReactNode;
+  /** Trailing detail before the tick, outside the label, as on `Select.Item`. */
+  endContent?: ReactNode;
   className?: string;
 }
 
@@ -313,7 +315,7 @@ export const ComboboxClear = forwardRef<HTMLButtonElement, ComboboxClearProps>(
 
 /** A row in the list: its label, and the tick when it holds the value. */
 export const ComboboxItem = forwardRef<HTMLDivElement, ComboboxItemProps>(function ComboboxItem(
-  { className, children, ...rest },
+  { className, children, endContent, ...rest },
   ref
 ) {
   return (
@@ -333,6 +335,7 @@ export const ComboboxItem = forwardRef<HTMLDivElement, ComboboxItemProps>(functi
       }
     >
       <span {...stylex.props(surface.itemText)}>{rowLabel(children)}</span>
+      {endContent}
       <span {...stylex.props(surface.indicator)}>
         <BaseCombobox.ItemIndicator
           className={stylex.props(surface.indicatorGlyph).className}

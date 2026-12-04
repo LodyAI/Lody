@@ -196,6 +196,7 @@ const rowParts = stylex.create({
       default: null,
       [GROUP_HOVER]: { '@media (hover: hover)': 'auto' },
       [GROUP_OPEN]: 'auto',
+      ':focus-visible': 'auto',
     },
   },
   fade: {
@@ -237,14 +238,16 @@ const rowParts = stylex.create({
       default: 0,
       [GROUP_HOVER]: { '@media (hover: hover)': 1 },
       [GROUP_OPEN]: 1,
+      ':focus-visible': 1,
     },
     pointerEvents: {
       default: 'none',
       [GROUP_HOVER]: { '@media (hover: hover)': 'auto' },
       [GROUP_OPEN]: 'auto',
+      ':focus-visible': 'auto',
     },
   },
-  hoverActionFocus: { boxShadow: { default: null, ':focus-visible': 'none' } },
+  hoverActionFocus: { boxShadow: { default: null, ':focus-visible': 'inset 0 0 0 2px hsl(var(--sidebar-ring))' } },
   verdictSuccess: { color: themeColors.statusSuccess },
   verdictFailure: { color: themeColors.destructive },
   verdictWarning: { color: themeColors.statusWarning },
@@ -307,7 +310,7 @@ const rowParts = stylex.create({
   sectionButton: {
     position: 'relative',
     display: 'flex',
-    height: '26px',
+    height: sidebar.sectionHeaderHeight,
     minWidth: 0,
     flexGrow: 1,
     flexShrink: 1,
@@ -403,13 +406,23 @@ const rowParts = stylex.create({
   /** The tree row's own box. */
   treeRow: {
     display: 'flex',
-    height: '26px',
+    height: sidebar.sectionHeaderHeight,
     alignItems: 'center',
     gap: themeSpace[1],
     borderRadius: themeRadius.md,
   },
   /** The tree row's trailing slot. */
   treeAction: { marginRight: themeSpace[2], flexShrink: 0 },
+  loadingStatus: {
+    position: 'absolute',
+    width: 1,
+    height: 1,
+    padding: 0,
+    margin: -1,
+    overflow: 'hidden',
+    clipPath: 'inset(50%)',
+    whiteSpace: 'nowrap',
+  },
   listStack: { display: 'flex', flexDirection: 'column' },
   listSpacing: { marginBottom: { default: themeSpace[2.5], ':last-child': 0 } },
   /** The tree trunk's own pixel: it owns the list's 1px gap. */
@@ -986,7 +999,18 @@ export function SessionRowAuthorAvatar({
  * just be noise — the GitHub row surface (`task-list.tsx`) never renders it, and the
  * mixed Updated list gates it on the local row kind. Renders nothing otherwise.
  */
-export function SessionRowWorktreeIndicator({ isWorktree }: { isWorktree?: boolean }) {
+export function SessionRowWorktreeIndicator({
+  isWorktree,
+  atEnd = false,
+}: {
+  isWorktree?: boolean;
+  /**
+   * The glyph is the cluster's last mark (no PR icon after it). It then takes the
+   * PR icon's centred 20px column, so its centre lines up with the PR icons and
+   * status marks of the rows around it instead of sitting flush right.
+   */
+  atEnd?: boolean;
+}) {
   const { t } = useTranslation();
   if (!isWorktree) return null;
   const label = t('sessions.infoCard.worktree', 'Worktree');
@@ -994,7 +1018,7 @@ export function SessionRowWorktreeIndicator({ isWorktree }: { isWorktree?: boole
     <Tooltip.Root>
       <Tooltip.Trigger
         render={
-          <span {...stylex.props(rowParts.trailingMeta)}>
+          <span {...stylex.props(rowParts.trailingMeta, atEnd && rowParts.prAnchor)}>
             <WorktreeIcon {...stylex.props(rowParts.smallGlyph)} aria-label={label} />
           </span>
         }
@@ -1627,6 +1651,40 @@ export const SIDEBAR_GROUP_LABEL_CLASS = cn(
   SIDEBAR_GROUP_LABEL_COLOR_CLASS
 );
 
+const sidebarStickySection = stylex.create({
+  header: {
+    position: 'sticky',
+    top: 0,
+    // Above row controls (z 20) that scroll beneath it.
+    zIndex: 30,
+    backgroundColor: themeColors.sidebar,
+  },
+  // Below the section header, so a subsection pushed out slides beneath it.
+  subheader: {
+    position: 'sticky',
+    top: sidebar.sectionHeaderHeight,
+    zIndex: 29,
+    backgroundColor: themeColors.sidebar,
+  },
+});
+/**
+ * A top-level section header that sticks to the top of the sidebar viewport
+ * while its rows scroll beneath it. Apply it to the header's element that is a
+ * direct child of the section's own container: sticky positioning is bounded by
+ * that parent, so the next section's header pushes this one out as it arrives.
+ * The pinned box must be exactly the header's height (spacing goes in margins),
+ * because subsection headers pin directly below it.
+ */
+export const SIDEBAR_STICKY_SECTION_HEADER_CLASS =
+  stylex.props(sidebarStickySection.header).className ?? '';
+/**
+ * A second-level header (a machine's project folder, a GitHub repository or
+ * project group) that pins directly below its section's header, under the same
+ * direct-child rule as {@link SIDEBAR_STICKY_SECTION_HEADER_CLASS}.
+ */
+export const SIDEBAR_STICKY_SUBSECTION_HEADER_CLASS =
+  stylex.props(sidebarStickySection.subheader).className ?? '';
+
 /**
  * One branch segment of a row meta line: the GitBranch mark and the
  * truncating branch name. Shared by Workspace rows (`SidebarSessionMetaLine`)
@@ -1850,12 +1908,16 @@ export function SidebarListSkeleton({
   showHeaderIcon?: boolean;
   sectionClassName?: string;
 }) {
+  const { t } = useTranslation();
   return (
     <div
       className={cn(stylex.props(rowParts.listStack, xstyle).className, className)}
       style={stylex.props(rowParts.listStack, xstyle).style}
       data-sidebar-loading-skeleton=""
     >
+      <span role="status" {...stylex.props(rowParts.loadingStatus)}>
+        {t('common.loading', 'Loading…')}
+      </span>
       <div className={cn(stylex.props(rowParts.skeletonSection).className, sectionClassName)}>
         <div className={cn('group', stylex.props(rowParts.skeletonHeaderRow).className)}>
           <div {...stylex.props(rowParts.skeletonHeader)}>

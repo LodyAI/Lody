@@ -381,10 +381,10 @@ export function ConversationOutlineRail({
   const tickCount = entries.length;
   const postHog = usePostHog();
 
+  const untitledRound = t('sessions.outline.untitledRound', 'Untitled turn');
   const jumpLabel = useCallback(
-    (entry: ConversationOutlineEntry) =>
-      entry.title || t('sessions.outline.untitledRound', 'Untitled turn'),
-    [t]
+    (entry: ConversationOutlineEntry) => entry.title || untitledRound,
+    [untitledRound]
   );
 
   useActiveTickSync(listRef, activeIndex, entries);

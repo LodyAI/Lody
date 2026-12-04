@@ -3,21 +3,45 @@ import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
 import { control } from '@lody/ui/tokens/scales.stylex';
 import { styles as taskStyles } from './subagent-task-panel.stylex';
-import { ChevronRight, GitBranchPlus } from 'lucide-react';
+import { ChevronRight, GitBranchPlus, MessageSquare } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { ComponentProps } from 'react';
-import type { SessionHistoryParsed } from '@lody/shared';
+import type { LodyOperationKind, SessionHistoryParsed } from '@lody/shared';
 import { withClassName } from '@/lib/stylex';
 import { CreatedSessionOperationCard } from './created-session-operation-card';
 
-type Card = Omit<ComponentProps<typeof CreatedSessionOperationCard>, 'onNavigateSession'>;
+export type OperationProgressGroupKind = 'create' | 'chat';
 
-/** Only pure creation records may coalesce; notices and failures keep their own rows. */
-export function getCreatedSessionCards(message: SessionHistoryParsed): Card[] | null {
+type Card = Omit<
+  ComponentProps<typeof CreatedSessionOperationCard>,
+  'onNavigateSession' | 'kind'
+>;
+
+export type OperationProgressGroup = {
+  kind: OperationProgressGroupKind;
+  cards: Card[];
+};
+
+export const getOperationProgressGroupKind = (
+  operationKind: LodyOperationKind
+): OperationProgressGroupKind =>
+  operationKind === 'session_chat' || operationKind === 'session_chat_many' ? 'chat' : 'create';
+
+/** Only pure same-kind progress records may coalesce; notices, failures, and chat completions stay separate. */
+export function getOperationProgressGroup(
+  message: SessionHistoryParsed
+): OperationProgressGroup | null {
   if (message.role !== 'system') return null;
+  let groupKind: OperationProgressGroupKind | null = null;
+  const claimKind = (next: OperationProgressGroupKind): boolean => {
+    if (groupKind && groupKind !== next) return false;
+    groupKind = next;
+    return true;
+  };
   const cards: Card[] = [];
   for (const item of message.items) {
     if (item.type === 'operation_progress') {
+      if (!claimKind(getOperationProgressGroupKind(item.operationKind))) return null;
       cards.push(
         ...item.items.map((entry) => ({
           sessionId: entry.target.sessionId,
@@ -32,6 +56,7 @@ export function getCreatedSessionCards(message: SessionHistoryParsed): Card[] | 
       item.completion.type === 'result' &&
       item.completion.value.items.length > 0
     ) {
+      if (!claimKind('create')) return null;
       for (const entry of item.completion.value.items) {
         if (!entry.target || entry.status !== 'succeeded') return null;
         cards.push({
@@ -43,13 +68,13 @@ export function getCreatedSessionCards(message: SessionHistoryParsed): Card[] | 
       }
     } else return null;
   }
-  return cards.length ? cards : null;
+  return groupKind && cards.length ? { kind: groupKind, cards } : null;
 }
 
 const styles = stylex.create({
   header: { display: 'grid', minWidth: 0 },
   headerLabel: { flexGrow: 1, textAlign: 'start' },
-  list: { minWidth: 0, scrollbarGutter: 'stable', overscrollBehaviorY: 'contain' },
+  list: { minWidth: 0, scrollbarGutter: 'stable' },
   bounded: {
     // Five compact control rows, with four separators.
     maxHeight: `calc(5 * ${control.small} + 4px)`,
@@ -58,9 +83,11 @@ const styles = stylex.create({
 
 export function CreatedSessionList({
   cards,
+  kind = 'create',
   onNavigateSession,
 }: {
   cards: readonly Card[];
+  kind?: OperationProgressGroupKind;
   onNavigateSession?: ComponentProps<typeof CreatedSessionOperationCard>['onNavigateSession'];
 }) {
   const { t } = useTranslation();
@@ -68,8 +95,24 @@ export function CreatedSessionList({
   const [expanded, setExpanded] = useState(false);
   const overflowing = cards.length > 5;
   if (cards.length === 0) return null;
+  const HeaderIcon = kind === 'chat' ? MessageSquare : GitBranchPlus;
+  const countLabel =
+    kind === 'chat'
+      ? t('sessions.operationProgress.sentCount', { count: cards.length })
+      : t('sessions.openedBy.childCount', { count: cards.length });
+  const toggleLabel =
+    kind === 'chat'
+      ? expanded
+        ? t('sessions.operationProgress.collapseSent', { count: cards.length })
+        : t('sessions.operationProgress.expandSent', { count: cards.length })
+      : expanded
+        ? t('sessions.openedBy.collapseChildren', { count: cards.length })
+        : t('sessions.openedBy.expandChildren', { count: cards.length });
   return (
-    <div {...stylex.props(taskStyles.panel)} data-created-session-list="">
+    <div
+      {...stylex.props(taskStyles.panel)}
+      {...(kind === 'chat' ? { 'data-sent-message-list': '' } : { 'data-created-session-list': '' })}
+    >
       {overflowing ? (
         <div {...stylex.props(styles.header)}>
           <Button
@@ -84,21 +127,14 @@ export function CreatedSessionList({
                 aria-hidden="true"
                 {...stylex.props(taskStyles.chevron, expanded && taskStyles.chevronOpen)}
               />
-              <span {...stylex.props(styles.headerLabel)}>
-                {t(
-                  expanded
-                    ? 'sessions.openedBy.collapseChildren'
-                    : 'sessions.openedBy.expandChildren',
-                  { count: cards.length }
-                )}
-              </span>
+              <span {...stylex.props(styles.headerLabel)}>{toggleLabel}</span>
             </span>
           </Button>
         </div>
       ) : (
         <div {...stylex.props(taskStyles.header)}>
-          <GitBranchPlus aria-hidden="true" {...stylex.props(taskStyles.glyph)} />
-          <span>{t('sessions.openedBy.childCount', { count: cards.length })}</span>
+          <HeaderIcon aria-hidden="true" {...stylex.props(taskStyles.glyph)} />
+          <span>{countLabel}</span>
         </div>
       )}
       <div
@@ -110,14 +146,18 @@ export function CreatedSessionList({
         data-vaul-no-drag=""
         tabIndex={overflowing ? 0 : undefined}
         role="region"
-        aria-label={t('sessions.openedBy.childCount', { count: cards.length })}
+        aria-label={countLabel}
       >
         {cards.map((card, index) => (
           <div
             key={`${card.sessionId}-${index}`}
             {...stylex.props(index > 0 && taskStyles.rowRuled)}
           >
-            <CreatedSessionOperationCard {...card} onNavigateSession={onNavigateSession} />
+            <CreatedSessionOperationCard
+              {...card}
+              kind={kind}
+              onNavigateSession={onNavigateSession}
+            />
           </div>
         ))}
       </div>

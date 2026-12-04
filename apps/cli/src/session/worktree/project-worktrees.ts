@@ -1,6 +1,10 @@
 import { reconcileProjectMemberLink } from './project-member-access';
 import { existsSync } from 'node:fs';
 import { worktreeGitLegacy } from './git-execution-legacy';
+import {
+  clearWorktreeArtifactsCleaned,
+  hasWorktreeArtifactsCleaned,
+} from './worktree-artifact-cleaner';
 import path from 'node:path';
 import { mkdir, realpath } from 'node:fs/promises';
 import {
@@ -23,6 +27,8 @@ import {
   deriveRepoIdFromLocalProjectPath,
 } from '@lody/shared/node/worktree-paths';
 import { localProjectsLegacy } from '@lody/shared/node/local-project';
+import type { AgentSessionWarning } from '@/agent/agent-client';
+import { describeLocalWorktreeBaseRefresh } from './local-worktree-base-notice';
 import type { Logger } from '@/utils/logger';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import { buildGitHubCloneUrl } from '@/utils/github';
@@ -194,6 +200,7 @@ export async function materializeProjectGroup(
     brokerAuth: (source: WorktreeManagerSource) => Promise<GitCredentialBrokerAuth | undefined>;
     supportsAdditionalDirectories?: boolean;
     onProgress?: (detail: string) => void;
+    onAgentWarning?: (warning: AgentSessionWarning) => void;
     setup: (member: SessionProjectMember, workdir: string) => Promise<void>;
     /** Rejects the snapshot actually read before any member is resolved. */
     authorizeRun?: (run: SessionProjectRun) => Promise<void>;
@@ -327,6 +334,11 @@ export async function materializeProjectGroup(
                       args: ['rev-parse', 'HEAD'],
                     });
             }
+            if (info.localBase) {
+              member.base = info.localBase.baseRef;
+              const notice = describeLocalWorktreeBaseRefresh(info.localBase.refresh, member.path);
+              if (notice) options.onAgentWarning?.(notice);
+            }
             member.branch = info.branch;
           } else {
             const parent = run.members[member.placement.parent]!;
@@ -393,10 +405,15 @@ export async function materializeProjectGroup(
       );
     }
     // Scripts may depend on other members' output; retain the prior serial ordering.
+    const artifactsWereCleaned = hasWorktreeArtifactsCleaned(root);
     for (const member of setupOrder) {
-      if (!newlyCreated.has(member)) continue;
+      if (!newlyCreated.has(member) && !(artifactsWereCleaned && member.access === 'worktree'))
+        continue;
       options.onProgress?.(encodeProjectPreparationProgress({ step: 'setup', path: member.path }));
       await options.setup(member, path.join(root, member.path));
+    }
+    if (artifactsWereCleaned) {
+      await clearWorktreeArtifactsCleaned(root);
     }
     result = { workdir: root, run };
     return run;

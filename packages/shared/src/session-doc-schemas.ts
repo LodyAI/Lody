@@ -187,7 +187,10 @@ const historyMessageItemSchema = schema
             return typeof v.name === 'string' ? true : 'Missing name';
           case 'operation_progress':
             return typeof v.operationId === 'string' &&
-              (v.operationKind === 'session_create' || v.operationKind === 'session_create_many') &&
+              (v.operationKind === 'session_create' ||
+                v.operationKind === 'session_create_many' ||
+                v.operationKind === 'session_chat' ||
+                v.operationKind === 'session_chat_many') &&
               Array.isArray(v.items) &&
               v.items.every(
                 (item) =>
@@ -393,6 +396,8 @@ export const messageQueueItemSchema = schema.LoroMap({
   task: schema.String(),
   project: schema.Any({ required: false }),
   userId: schema.String(),
+  /** The sender's own display name, copied to the promoted turn's author. Display only. */
+  userName: schema.String({ required: false }),
   userTurnId: schema.String({ required: false }),
   /** Stable queue promotion identity; legacy rows derive it from userTurnId/$cid. */
   operationId: schema.String({ required: false }),
@@ -406,6 +411,8 @@ export const messageQueueItemSchema = schema.LoroMap({
   // killed tab). See `popMessageQueue` in `apps/cli/src/lib/loro/doc.ts`.
   editingStartedAt: schema.Number({ required: false }),
   acpSessionConfig: acpSessionConfigSchema,
+  /** Optional origin metadata preserved when the queued item promotes to history. */
+  author: schema.Any({ required: false }),
   /** Encrypted only: the author's signed execution intent; promotion copies it. */
   e2eeIntent: schema.String({ required: false }),
 });
@@ -448,6 +455,8 @@ const sessionAcpRuntimeConfigDocSchema = schema.LoroMap(
       schema.LoroMap({
         name: schema.String(),
         description: schema.String({ required: false }),
+        kind: schema.String<'command' | 'skill'>({ required: false }),
+        inputHint: schema.String({ required: false }),
       }),
       undefined,
       { required: false }

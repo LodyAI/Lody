@@ -37,6 +37,7 @@ export type ScheduleDraft = Pick<
   | 'overlapPolicy'
   | 'agent'
   | 'project'
+  | 'mcpServerIds'
   | 'retryPolicy'
 > & {
   prompt: string;
@@ -175,11 +176,13 @@ export class ScheduleRepository {
       mirror.setState({
         ...document,
         message: { payload: document.message },
-        // Spread `project` explicitly: it is optional on the definition but a
-        // present (possibly undefined) key in the mirrored map.
+        // Spread optional keys explicitly: they are optional on the definition
+        // but present (possibly undefined) keys in the mirrored map so resetting
+        // back to undefined clears the stored LoroMap entry.
         definition: {
           ...document.definition,
           project: document.definition.project,
+          mcpServerIds: document.definition.mcpServerIds,
           messageVersion: document.definition.messageVersion,
         },
         timeline: document.timeline.map((entry) => ({
@@ -236,6 +239,13 @@ export class ScheduleRepository {
       ...args.draft,
       title: args.draft.title.trim(),
       trigger: ScheduleTriggerSchema.parse(args.draft.trigger),
+      ...(args.draft.mcpServerIds !== undefined
+        ? {
+            mcpServerIds: ScheduleDefinitionSchema.shape.mcpServerIds.parse(
+              args.draft.mcpServerIds
+            ),
+          }
+        : {}),
       ...(args.draft.message ? { message: ScheduledMessageSchema.parse(args.draft.message) } : {}),
       destination: args.draft.destination ?? DEFAULT_SCHEDULE_DESTINATION,
     };
@@ -251,6 +261,7 @@ export class ScheduleRepository {
         overlapPolicy,
         agent,
         project,
+        mcpServerIds,
         destination,
         retryPolicy,
       } = previous!.definition;
@@ -262,6 +273,7 @@ export class ScheduleRepository {
         overlapPolicy,
         agent,
         project,
+        mcpServerIds,
         destination,
         retryPolicy,
         prompt: previous!.prompt,

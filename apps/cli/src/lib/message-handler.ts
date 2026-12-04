@@ -3,6 +3,7 @@ import { readManagedOperation } from './managed-daemon-release';
 import type { ManagedDaemonUpgradeOptions } from '@lody/shared';
 import type { SessionDirectoryListRequest } from '@lody/shared';
 import {
+  createLoroStreamsWebSocketAuth,
   sessionHistoryWriteIntentDigest,
   SessionHistoryReadResponseSchema,
   SessionHistoryWriteResponseSchema,
@@ -66,6 +67,7 @@ import {
 import type { SessionActivePresencePhase } from './loro/session-active-presence';
 import { projectTurnAttention, type TerminalOutcome } from '@lody/shared/notifications';
 import { reportIfWasmFault } from './loro/wasm-runtime-health';
+import { reportIfLoroMemoryLimit } from './loro/wasm-memory-recovery';
 import { turnNotificationAudience } from './notifications/turn-notification-audience';
 import { fileLocksLegacy } from '@/utils/file-lock';
 import { Effect } from 'effect';
@@ -86,7 +88,8 @@ import {
   handleMemoryProviderRequest,
   handleRelayedMemoryProviderRequest,
 } from './memory-providers';
-import { formatAgentSenderHeader, readMessageAuthor } from '@lody/shared';
+import { formatAgentSenderHeader, formatHumanSenderHeader, readMessageAuthor } from '@lody/shared';
+import { HumanSpeakerTracker } from '@/session/human-speaker-tracker';
 import { resolveSessionMessageAuthor } from '@/session/message-author';
 import { IosSimulatorService } from '@/ios-simulator/service';
 import { TurnTokenUsageLedger, turnTokenUsageFromUpdate } from './usage/turn-token-usage';
@@ -100,13 +103,18 @@ import { v4 as uuidV4 } from 'uuid';
 import { describeRoostHistoryFailure } from '@/session/roost-history-diagnostics';
 import {
   createLoroStreamsJsonStreamClient,
+  getLoroWorkspaceRpcResponseStreamId,
+  LoroStreamsMachineRpcClient,
   LoroStreamsMachineRpcServer,
   LoroStreamsRpcHandlerError,
+  LoroStreamsRpcResponseDispatcher,
   LORO_STREAMS_RPC_RETENTION_SECONDS,
   LORO_STREAMS_RPC_VERSION,
+  type LoroStreamsJsonStreamClient,
   type LocalProjectGitStateRpcResponse,
   type LocalProjectListBranchesRpcResponse,
 } from '@lody/loro-streams-rpc';
+import { resolveCliLoroStreamsWebSocketEnabled } from '@/platform/presence';
 import {
   HistoryWriteError,
   HistoryEntryWriteSchema,
@@ -188,10 +196,11 @@ import {
   E2EE_SESSION_FORK_PROTOCOL_VERSION,
   SORBET_CREDENTIALS_PROTOCOL_VERSION,
   SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
-  SORBET_HOST_SETTINGS_PROTOCOL_VERSION,
-  SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION,
+  SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
   SORBET_PROVIDERS_PROTOCOL_VERSION,
   SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
+  SORBET_REMOTE_RPC_PROTOCOL_VERSION,
+  MACHINE_PROTOCOL_CAPABILITIES,
   type LocalMachineRpcRequestValidated,
   type LocalMachineRpcResponse,
   type LocalMachineRpcResult,
@@ -199,6 +208,9 @@ import {
   type SessionForkResponse,
   type SessionForkSpec,
   sessionForkFailure,
+  type SessionGenerateTitleResponse,
+  type SessionGenerateTitleSpec,
+  sessionGenerateTitleFailure,
   type SessionEditAndResendResponse,
   sessionEditAndResendFailure,
   type MachineLifecycleCapability,
@@ -244,6 +256,8 @@ import {
   countLiveActivityConversationStatuses,
   buildLodyConversationsLiveActivityId,
   LODY_CONVERSATIONS_LIVE_ACTIVITY_SCHEMA_VERSION,
+  isFreshLodyPresenceState,
+  isSessionActiveWithHeartbeat,
   type LiveActivityConversationItem,
   type LiveActivityStatusCounts,
   getCodeCollabFileIndexFlockDocId,
@@ -267,11 +281,11 @@ import {
   readHistoryEntry,
   type SessionBackend,
 } from '@/session/session-backend';
-import {
-  type ContentBlock,
+import type {
+  ContentBlock,
   RequestPermissionRequest,
   RequestPermissionResponse,
-} from '@agentclientprotocol/sdk';
+} from '@/agent/drivers/protocol-driver';
 import {
   publishCodeCollabFileIndexFlock,
   publishCodeCollabFileIndexSignalFlock,
@@ -340,7 +354,14 @@ import {
 } from '@/lib/acp/history';
 import type { AcpAgentEditEvidence, AcpStandardDiffBlockEvidence } from '@/lib/acp/history';
 import { getAcpRuntimeConfigPatch, mergeAcpRuntimeConfigUpdates } from '@/lib/acp/runtime-config';
-import { generateTitleIsolated, sanitizeTitle } from '@/agent/title-generator';
+import {
+  buildRecentTitleHistoryDigest,
+  generateTitleFromHistoryIsolated,
+  generateTitleIsolated,
+  type IsolatedTitleLaunchOptions,
+  sanitizeTitle,
+  selectRecentTitleHistoryPositions,
+} from '@/agent/title-generator';
 import type { AgentSessionWarning, NativeAgentWork } from '@/agent/agent-client';
 import { SessionActivePresenceControllerLegacy } from './loro/session-active-presence-legacy';
 import {
@@ -356,7 +377,11 @@ import {
 } from 'src/agent/agent-client';
 import type { SessionUsageUpdate } from 'acp-extension-core';
 import { getWorktreeManager, WorktreeManager } from '@/session/worktree/worktree-manager';
-import { WorktreeGarbageCollector, type WorktreeOwnerState } from '@/session/worktree/worktree-gc';
+import {
+  resolveSettledSinceMs,
+  WorktreeGarbageCollector,
+  type WorktreeOwnerState,
+} from '@/session/worktree/worktree-gc';
 import { createWorktreeScriptHistoryRecorder } from '@/session/worktree/worktree-script-history';
 import { runWorktreeCleanup } from '@/session/worktree/worktree-setup-runner';
 import {
@@ -682,6 +707,10 @@ function formatLiveActivityUpdatedAt(value: number, nowMs: number): string {
 
 export interface MessageHandlerConfig {
   sorbetCredentials?: {
+    catalog: (signal?: AbortSignal) => Promise<{
+      credentials: Array<{ providerId: string; type: string }>;
+      authenticationMethods: import('@lody/shared/local-machine-rpc').SorbetAuthenticationMethod[];
+    }>;
     list: (
       configId: AgentConfigId,
       signal?: AbortSignal
@@ -720,12 +749,17 @@ export interface MessageHandlerConfig {
       Array<{ selector: string; providerId: string; modelId: string; displayName: string }>
     >;
     /** Machine-wide Sorbet Host settings; not bound to a config. */
-    getHostSettings: (signal?: AbortSignal) => Promise<SorbetHostSettings>;
+    getHostSettings: (
+      includeHarnessFeedback: boolean,
+      signal?: AbortSignal
+    ) => Promise<SorbetHostSettings>;
     updateHostSettings: (
       patch: SorbetHostSettingsUpdate,
       signal?: AbortSignal
     ) => Promise<SorbetHostSettings>;
   };
+  /** Mirrors the machine's Sorbet store into its Flock; runs after every store write. */
+  refreshSorbetStoreMirror?: () => Promise<unknown>;
   remoteAutomation?: {
     handshake: () => Promise<import('@lody/shared/automations').RemoteAutomationHandshake>;
     control: (input: {
@@ -755,6 +789,7 @@ export interface MessageHandlerConfig {
   ) => Promise<string>;
   supportRegistryAgentTypes?: string[];
   closeSessionTerminals?: (sessionId: SessionId) => void;
+  hasSessionTerminals?: (sessionId: SessionId, workdir?: string) => boolean;
   /**
    * Presence snapshots of every workspace this daemon hosts, so a desktop focused
    * on another hosted workspace also suppresses this workspace's mobile push.
@@ -866,6 +901,7 @@ export class MessageHandler {
   private cliVersion: string;
   private supportRegistryAgentTypes: string[];
   private closeSessionTerminals?: (sessionId: SessionId) => void;
+  private hasSessionTerminals?: (sessionId: SessionId, workdir?: string) => boolean;
   private readHostedPresenceStates?: () => LodyPresenceStateMap[];
   private cleanupLocalProjectWorktreeSetupIfUnreferenced?: (
     localProjectId: LocalProjectId
@@ -912,6 +948,7 @@ export class MessageHandler {
   private readonly worktreeGc: WorktreeGarbageCollector;
   private worktreeGcTimer: NodeJS.Timeout | null = null;
   private detachWorktreeGcSyncListener: (() => void) | null = null;
+  private localProjectWorktreeRemovalInFlight = 0;
   private readonly deleteLocalProjectInFlight = new Set<LocalProjectId>();
   private machineFlockCommandWatcher: MachineFlockCommandWatcher;
   // Desktop local-transport backfill: in-flight task keys (`${sessionId}:${fileId}`)
@@ -974,12 +1011,19 @@ export class MessageHandler {
   /** Encrypted workspaces only: claims, derivation origins and agent-control grants. */
   private readonly encryptedExecution?: EncryptedAgentExecution;
   private readonly sorbetCredentials?: MessageHandlerConfig['sorbetCredentials'];
+  /**
+   * Re-reads this machine's Sorbet store into its Machine Flock after a store
+   * write, so a client that cannot ask the machine sees the result without
+   * waiting for the periodic probe.
+   */
+  private readonly refreshSorbetStoreMirror?: () => Promise<unknown>;
   private providerSetupManager: ProviderSetupManager;
   private previewService: PreviewService;
   private iosSimulatorService: IosSimulatorService;
   private androidEmulatorService: AndroidEmulatorService;
   private sessionDispatchWatcher: SessionDispatchWatcher;
   private sessionUserResolver: SessionUserResolver;
+  private readonly humanSpeakers = new HumanSpeakerTracker();
   private sessionForkService: SessionForkService;
   private sessionEditAndResendService: SessionEditAndResendService;
   private operationCoordinator: LodyOperationCoordinator;
@@ -1002,6 +1046,8 @@ export class MessageHandler {
   };
   private localWorkspaceCatalog: LocalWorkspaceCatalogService;
   private machineRpcServer: LoroStreamsMachineRpcServer | null = null;
+  private machineRpcJsonStreamClient: LoroStreamsJsonStreamClient | null = null;
+  private machineRpcResponseDispatcher: LoroStreamsRpcResponseDispatcher | null = null;
   private encryptedQueryServer: LoroStreamsMachineRpcServer | null = null;
 
   async readEncryptedMachineRequest(
@@ -2758,10 +2804,13 @@ export class MessageHandler {
   }
 
   /**
-   * Provenance header for an agent-authored input. Best effort: any read failure
-   * omits the header and the turn proceeds with its unchanged text.
+   * Sender header for an input. An agent-authored input always names its source
+   * Session. A human input is labelled only when its sender differs from the
+   * previous human sender in this Session, so a single-user Session stays
+   * unchanged. Best effort: any read failure omits the header and the turn
+   * proceeds with its unchanged text.
    */
-  private async readAgentSenderHeader(
+  private async readSenderHeader(
     sessionId: SessionId,
     userTurnId: string | undefined
   ): Promise<string | undefined> {
@@ -2772,12 +2821,20 @@ export class MessageHandler {
       const input = await backend.history.readTurn(userTurnId);
       if (input.state !== 'ready' || input.turn.role !== 'user') return undefined;
       const author = readMessageAuthor(input.turn.author);
-      if (author?.kind !== 'agent') return undefined;
-      const source = await this.workspaceDocument.repo
-        .getDocMeta(getSessionRoomId(author.sessionId as SessionId))
-        .catch(() => undefined);
-      const title = (source?.meta as SessionMeta | undefined)?.title;
-      return formatAgentSenderHeader(author, title);
+      if (author?.kind === 'agent') {
+        const source = await this.workspaceDocument.repo
+          .getDocMeta(getSessionRoomId(author.sessionId as SessionId))
+          .catch(() => undefined);
+        const title = (source?.meta as SessionMeta | undefined)?.title;
+        return formatAgentSenderHeader(author, title);
+      }
+      /** External host inputs carry origin metadata and reach the agent unchanged without a human-speaker prefix. */
+      if (author?.kind === 'system' || author?.kind === 'external') return undefined;
+      const speakerId = (author?.userId ?? input.turn.userId)?.trim();
+      if (!speakerId) return undefined;
+      return this.humanSpeakers.changed(sessionId, userTurnId, speakerId, this.userId)
+        ? formatHumanSenderHeader(author?.name)
+        : undefined;
     } catch (error) {
       this.logger.warn(
         `[${sessionId}] Omitting sender provenance for ${userTurnId}: ${formatErrorMessage(error)}`
@@ -2930,7 +2987,7 @@ export class MessageHandler {
     });
 
     // Build the full text prompt: comment references first, then user text
-    const senderHeader = await this.readAgentSenderHeader(args.sessionId, args.userTurnId);
+    const senderHeader = await this.readSenderHeader(args.sessionId, args.userTurnId);
     const allTextParts = [
       ...(senderHeader ? [senderHeader] : []),
       ...commentRefTexts,
@@ -3388,6 +3445,93 @@ export class MessageHandler {
     return await this.sessionForkService.fork(args);
   }
 
+  private async generateSessionTitleWithAccessCheck(
+    args: SessionGenerateTitleSpec,
+    executionRequesterUserId?: string,
+    options?: { signal?: AbortSignal }
+  ): Promise<SessionGenerateTitleResponse> {
+    const requesterUserId = executionRequesterUserId ?? args.requestedByUserId;
+    const access = await this.verifySessionMachineAccess(args.sessionId, requesterUserId);
+    if (access.outcome !== 'allowed') {
+      return sessionGenerateTitleFailure(
+        args.sessionId,
+        'MACHINE_ACCESS_DENIED',
+        `Title generation access verification ${access.outcome}.`
+      );
+    }
+
+    const roomId = getSessionRoomId(args.sessionId);
+    const metaRecord = await this.workspaceDocument.repo.getDocMeta(roomId);
+    if (!metaRecord || isLoroRepoDocDeleted(metaRecord)) {
+      return sessionGenerateTitleFailure(
+        args.sessionId,
+        'SESSION_NOT_FOUND',
+        'Session was not found.'
+      );
+    }
+    const meta = metaRecord.meta as SessionMeta | undefined;
+    if (!meta) {
+      return sessionGenerateTitleFailure(
+        args.sessionId,
+        'SESSION_NOT_FOUND',
+        'Session metadata is unavailable.'
+      );
+    }
+    if (meta.machineId !== this.machineId) {
+      return sessionGenerateTitleFailure(
+        args.sessionId,
+        'MACHINE_ACCESS_DENIED',
+        'Session belongs to another machine.'
+      );
+    }
+    if (meta.isArchived) {
+      return sessionGenerateTitleFailure(
+        args.sessionId,
+        'SESSION_ARCHIVED',
+        'Archived sessions cannot regenerate titles.'
+      );
+    }
+
+    const resolvedProvider = await this.resolveIsolatedTitleProvider(meta);
+    if (!resolvedProvider.ok) {
+      return sessionGenerateTitleFailure(
+        args.sessionId,
+        'PROVIDER_UNAVAILABLE',
+        resolvedProvider.message
+      );
+    }
+
+    const sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(args.sessionId, {
+      ...(meta.historyBackend ? { historyBackend: meta.historyBackend } : {}),
+    });
+    const backend = await this.getSessionBackend(sessionDoc);
+    const recentEntries = await backend.readHistorySelection(selectRecentTitleHistoryPositions);
+    const historyDigest = buildRecentTitleHistoryDigest(recentEntries);
+    if (!historyDigest) {
+      return sessionGenerateTitleFailure(
+        args.sessionId,
+        'EMPTY_HISTORY',
+        'Not enough conversation history to generate a title.'
+      );
+    }
+
+    const result = await generateTitleFromHistoryIsolated({
+      ...resolvedProvider.launch,
+      historyDigest,
+      logger: this.logger,
+      signal: options?.signal,
+    });
+    if (!result.success) {
+      return sessionGenerateTitleFailure(args.sessionId, result.code, result.message);
+    }
+    return {
+      type: 'session/generate-title_response',
+      sessionId: args.sessionId,
+      success: true,
+      title: result.title,
+    };
+  }
+
   private async editAndResendSessionWithAccessCheck(
     args: SessionEditAndResendInput
   ): Promise<SessionEditAndResendResponse> {
@@ -3486,6 +3630,7 @@ export class MessageHandler {
       };
       if (typeof command.machineId === 'string') options.machine = command.machineId;
       if (typeof command.agentConfigId === 'string') options.agentConfig = command.agentConfigId;
+      if (typeof command.title === 'string') options.title = command.title;
       if (typeof command.agentRoleId === 'string') options.agentRoleId = command.agentRoleId;
       if (typeof command.agentRoleRevision === 'number') {
         options.agentRoleRevision = command.agentRoleRevision;
@@ -3543,6 +3688,7 @@ export class MessageHandler {
   ) {
     this.sessionManager = sessionManager;
     this.sorbetCredentials = config.sorbetCredentials;
+    this.refreshSorbetStoreMirror = config.refreshSorbetStoreMirror;
     this.encryptedAttachments = config.encryptedWorkspace === true;
     // Create a child logger with workspace context for file logging
     this.logger = logger.child({
@@ -3562,6 +3708,7 @@ export class MessageHandler {
     );
     this.supportRegistryAgentTypes = config.supportRegistryAgentTypes ?? [];
     this.closeSessionTerminals = config.closeSessionTerminals;
+    this.hasSessionTerminals = config.hasSessionTerminals;
     this.readHostedPresenceStates = config.readHostedPresenceStates;
     this.cleanupLocalProjectWorktreeSetupIfUnreferenced =
       config.cleanupLocalProjectWorktreeSetupIfUnreferenced;
@@ -3729,7 +3876,6 @@ export class MessageHandler {
         this.activateConversationTurnForACPUpdates(sessionId, turnId),
       clearConversationTurn: (sessionId, turnId) =>
         this.clearConversationTurnIfMatches(sessionId, turnId),
-      getActiveTurnId: (sessionId) => this.store.getActiveTurnId(sessionId),
       clearActiveTurnId: (sessionId, turnId) => this.clearActiveTurnIdIfMatches(sessionId, turnId),
       hasPromptEventsForTurn: (sessionId, turnId) => this.hasPromptEventsForTurn(sessionId, turnId),
       observePromptContentForTurn: (sessionId, turnId) =>
@@ -3907,9 +4053,9 @@ export class MessageHandler {
       hasCompleteMetadata: () =>
         this.cloudPort.kind === 'local' || this.workspaceDocument.hasCompletedInitialMetaSync(),
       readOwnerState: (sessionId) => this.readWorktreeOwnerState(sessionId),
-      isRuntimeActive: (sessionId) =>
-        this.sessionManager.isArchiveInFlight(sessionId) ||
-        this.sessionManager.hasSession(sessionId),
+      isRuntimeActive: (sessionId, worktreePath) =>
+        this.isWorktreeRuntimeActive(sessionId, worktreePath),
+      now: () => getServerNow(),
       runCleanupScript: (input) => this.runArchivedWorktreeCleanupScript(input),
       archiveProjectGroup: (input) =>
         archiveProjectGroup({
@@ -3937,6 +4083,38 @@ export class MessageHandler {
       userId: this.userId,
       runtimeBaseUrl: this.cloudPort.runtimeArtifacts.baseUrl,
       remotePreview: this.cloudPort.remotePreview,
+      verifySessionAccess: async ({ sessionId, requesterUserId, localProjectId }) => {
+        let scope: readonly string[] = [];
+        try {
+          scope = await this.resolveSessionExecutionScope(sessionId);
+        } catch {
+          return {
+            allowed: false,
+            message: 'Unable to verify session access for preview.',
+          };
+        }
+        const targets: readonly (string | undefined)[] =
+          scope.length > 0 || localProjectId
+            ? [...new Set([...scope, ...(localProjectId ? [localProjectId] : [])])]
+            : [undefined];
+        for (const targetProjectId of targets) {
+          const access = await this.verifyMachineAccess({
+            sessionId,
+            requesterUserId,
+            ...(targetProjectId ? { localProjectId: targetProjectId } : {}),
+          });
+          if (access.outcome !== 'allowed') {
+            return {
+              allowed: false,
+              message:
+                access.outcome === 'denied'
+                  ? 'You do not have access to this machine or project preview.'
+                  : 'Unable to verify session access for preview.',
+            };
+          }
+        }
+        return { allowed: true };
+      },
     });
     const devicePreviewOptions = {
       iceServers: this.cloudPort.remotePreview?.simulatorIceServers
@@ -4030,20 +4208,36 @@ export class MessageHandler {
         workspaceId: this.workspaceId,
       });
       this.machineRpcTokenProvider = streamsTokenProvider ?? null;
+      const streamsWebSocketEnabled = resolveCliLoroStreamsWebSocketEnabled(
+        undefined,
+        process.env.LODY_LORO_STREAMS_WS_ENABLED
+      );
+      const authCallback = streamsTokenProvider?.createAuthCallback();
       const jsonStreamClient = streamsTokenProvider
         ? createLoroStreamsJsonStreamClient({
             bucketId: LORO_STREAMS_BUCKET_ID,
             getToken: async () => await streamsTokenProvider.getToken(),
+            ...(authCallback ? { auth: authCallback } : {}),
             getBaseUrl: () =>
               streamsTokenProvider.getGatewayBaseUrl() ??
               this.machineRpcGatewayBaseUrl ??
               undefined,
+            ...(streamsWebSocketEnabled
+              ? {
+                  webSocket: {
+                    enabled: true,
+                    authPoolKey: this.workspaceId,
+                    ...(authCallback ? { auth: createLoroStreamsWebSocketAuth(authCallback) } : {}),
+                  },
+                }
+              : {}),
             fetchImpl: cliHttpFetch,
             timeout: {
               connectTimeoutMs: rpcConnectTimeoutMs,
             },
           })
         : undefined;
+      this.machineRpcJsonStreamClient = jsonStreamClient ?? null;
       const fileReader = this.encryptedFileReader ?? this.filePreviewService;
       const codeReader = this.encryptedCodeCollabReader ?? this.codeCollabV2Service;
       const queryServer = new LoroStreamsMachineRpcServer({
@@ -4074,6 +4268,19 @@ export class MessageHandler {
               )
             ),
         },
+        controlSorbet:
+          this.encryptedAttachments || !this.sorbetCredentials
+            ? undefined
+            : async (operation) => {
+                const response = await this.handleLocalMachineRpc({
+                  ...operation,
+                  machineId: this.machineId,
+                  workspaceId: this.workspaceId,
+                  timeoutMs: 35_000,
+                } as LocalMachineRpcRequestValidated);
+                if (!response.ok) throw new Error('Sorbet remote operation failed.');
+                return response.result;
+              },
         getMachineStatus: async (args) =>
           await this.readMachineStatus({
             type: 'machine/status',
@@ -4256,6 +4463,8 @@ export class MessageHandler {
         controlSessionGoal: async (args) => await this.controlSessionGoalWithAccessCheck(args),
         terminateSession: async ({ sessionId }) => await this.terminateAcpSession(sessionId),
         forkSession: async (args) => await this.forkSessionWithAccessCheck(args),
+        generateSessionTitle: async (args, options) =>
+          await this.generateSessionTitleWithAccessCheck(args, undefined, options),
         editAndResendSession: async (args) => await this.editAndResendSessionWithAccessCheck(args),
         dispatchSessionTurn: async ({
           sessionId,
@@ -4668,14 +4877,18 @@ export class MessageHandler {
             ? {
                 sorbetCredentials: SORBET_CREDENTIALS_PROTOCOL_VERSION,
                 sorbetProviders: SORBET_PROVIDERS_PROTOCOL_VERSION,
-                sorbetHostSettings: SORBET_HOST_SETTINGS_PROTOCOL_VERSION,
+                sorbetHostSettings: SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
                 ...(this.encryptedAttachments
                   ? {
                       sorbetCredentialsRemote: SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
                       sorbetProvidersRemote: SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
-                      sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION,
+                      sorbetHostSettingsRemote:
+                        SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
                     }
-                  : {}),
+                  : {
+                      [MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc]:
+                        SORBET_REMOTE_RPC_PROTOCOL_VERSION,
+                    }),
               }
             : {}),
           ...(this.cloudPort.remoteAutomation ? { remoteAutomationControl: 1 } : {}),
@@ -5112,6 +5325,16 @@ export class MessageHandler {
       });
   }
 
+  private isWorktreeRuntimeActive(sessionId: SessionId, worktreePath?: string): boolean {
+    if (this.localProjectWorktreeRemovalInFlight > 0) {
+      return true;
+    }
+    if (this.sessionManager.isWorktreeSessionBusy(sessionId)) {
+      return true;
+    }
+    return this.hasSessionTerminals?.(sessionId, worktreePath) === true;
+  }
+
   private async readWorktreeOwnerState(sessionId: SessionId): Promise<WorktreeOwnerState> {
     const snapshot = await this.workspaceDocument.repo.getDocMeta(getSessionRoomId(sessionId));
     if (!snapshot) {
@@ -5123,6 +5346,12 @@ export class MessageHandler {
     }
     if (meta?.isArchived === true && !meta.parentSessionId) {
       return { kind: 'archived', meta };
+    }
+    if (meta) {
+      const settledSinceMs = resolveSettledSinceMs(meta, getServerNow());
+      if (settledSinceMs !== null) {
+        return { kind: 'settled', meta, settledSinceMs };
+      }
     }
     return { kind: 'active' };
   }
@@ -5464,6 +5693,19 @@ export class MessageHandler {
     localProjectId: LocalProjectId,
     command: MachineDeleteLocalProjectCommand
   ): Promise<MachineDeleteLocalProjectCommand['cleanupResult'] | undefined> {
+    this.localProjectWorktreeRemovalInFlight += 1;
+    try {
+      await this.worktreeGc.waitForIdle?.();
+      return await this.deleteLocalProjectResourcesInner(localProjectId, command);
+    } finally {
+      this.localProjectWorktreeRemovalInFlight -= 1;
+    }
+  }
+
+  private async deleteLocalProjectResourcesInner(
+    localProjectId: LocalProjectId,
+    command: MachineDeleteLocalProjectCommand
+  ): Promise<MachineDeleteLocalProjectCommand['cleanupResult'] | undefined> {
     const existingProject = await resolveWorkspaceLocalProject(
       this.workspaceDocument.repo,
       this.workspaceId,
@@ -5631,11 +5873,15 @@ export class MessageHandler {
     try {
       const sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
       const history = (await this.getSessionBackend(sessionDoc)).history;
-      const total = await history.count();
       let turnStartedAt: number | undefined;
       let queuedInputs = 0;
       // Shallow rows only: queued inputs follow the running turn, within a bounded tail.
-      const rows = await history.readDirectory(Math.max(0, total - 50), total);
+      const rows = history.readLatestDirectoryPage
+        ? (await history.readLatestDirectoryPage(50)).rows
+        : await (async () => {
+            const total = await history.count();
+            return history.readDirectory(Math.max(0, total - 50), total);
+          })();
       for (let index = rows.length - 1; index >= 0; index -= 1) {
         const row = rows[index]?.scalars;
         if (!row) continue;
@@ -6278,6 +6524,9 @@ export class MessageHandler {
       }
       span.end();
     } catch (error) {
+      // A global-budget rejection is recoverable: unload idle docs now so the
+      // retry below can fit, instead of waiting for the next idle sweep.
+      reportIfLoroMemoryLimit(error);
       // At-least-once: re-queue every update that was not persisted at the head
       // of the buffer (ahead of updates enqueued during this flush), so a later
       // flush — scheduled, forced, or the finalize drain — retries instead of
@@ -7064,11 +7313,17 @@ export class MessageHandler {
       userTurnId,
       hasUserTurn: async (id) => {
         const backend = await this.getSessionBackend(sessionDoc);
-        return (await backend.readHistoryQuery()).some(
-          (row) => row.id === id && row.role === 'user'
-        );
+        const read = await backend.readTurn(id);
+        return read.state === 'ready' && read.turn.role === 'user';
       },
       subscribeHistory: (listener) => subscribeSessionChanges(sessionDoc, listener),
+      ...(sessionDoc.historyBackend === 'roost' && sessionDoc.syncRoostHistory
+        ? {
+            triggerCatchUp: async (signal: AbortSignal) => {
+              await sessionDoc.syncRoostHistory?.({ timeoutMs: 2_000, signal });
+            },
+          }
+        : {}),
       onBeforeOpen: async (_reason, signal) => {
         await this.writeAssistantEntryForTurn(
           sessionId,
@@ -7201,14 +7456,18 @@ export class MessageHandler {
             ? {
                 sorbetCredentials: SORBET_CREDENTIALS_PROTOCOL_VERSION,
                 sorbetProviders: SORBET_PROVIDERS_PROTOCOL_VERSION,
-                sorbetHostSettings: SORBET_HOST_SETTINGS_PROTOCOL_VERSION,
+                sorbetHostSettings: SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
                 ...(this.encryptedAttachments
                   ? {
                       sorbetCredentialsRemote: SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
                       sorbetProvidersRemote: SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
-                      sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION,
+                      sorbetHostSettingsRemote:
+                        SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
                     }
-                  : {}),
+                  : {
+                      [MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc]:
+                        SORBET_REMOTE_RPC_PROTOCOL_VERSION,
+                    }),
               }
             : {}),
           ...(this.cloudPort.remoteAutomation ? { remoteAutomationControl: 1 } : {}),
@@ -8176,6 +8435,17 @@ export class MessageHandler {
     return { ok: true, result };
   }
 
+  /**
+   * Re-reads the store after a write that just succeeded. Fire-and-forget by
+   * design: the write already answered the caller, and a mirror that fails only
+   * means the Flock rows keep the previous read and its older stamp.
+   */
+  private mirrorSorbetStoreAfterWrite(): void {
+    void this.refreshSorbetStoreMirror?.().catch((error: unknown) =>
+      this.logger.warn(`Sorbet store mirror refresh failed: ${String(error)}`)
+    );
+  }
+
   async handleLocalMachineRpc(
     request: LocalMachineRpcRequestValidated,
     signal?: AbortSignal,
@@ -8191,6 +8461,103 @@ export class MessageHandler {
         return { ok: true, result: error.toRpcError() };
       }
       return { ok: false, error: formatErrorMessage(error) };
+    }
+  }
+
+  async handleRemoteMachineRpcProxy(
+    request: LocalMachineRpcRequestValidated,
+    signal?: AbortSignal,
+    deadlineAtMs?: number
+  ): Promise<LocalMachineRpcResponse> {
+    if (
+      this.cleanedUp ||
+      this.hostsEncryptedWorkspace?.() ||
+      !this.machineRpcJsonStreamClient ||
+      !this.machineRpcTokenProvider
+    ) {
+      return {
+        ok: false,
+        code: 'remote_rpc_unavailable',
+        error: 'Remote machine RPC proxy unavailable',
+      };
+    }
+    try {
+      if (!this.machineRpcGatewayBaseUrl) {
+        this.machineRpcGatewayBaseUrl = await prepareCliStreamsGatewayBaseUrl(
+          this.machineRpcTokenProvider
+        );
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'remote_rpc_unavailable',
+        error: formatErrorMessage(error),
+      };
+    }
+    if (this.cleanedUp) {
+      return {
+        ok: false,
+        code: 'remote_rpc_unavailable',
+        error: 'Remote machine RPC proxy unavailable',
+      };
+    }
+    const remainingMs =
+      deadlineAtMs !== undefined
+        ? Math.round(deadlineAtMs - getServerNow())
+        : (request.timeoutMs ?? 30_000);
+    if (deadlineAtMs !== undefined && remainingMs <= 0) {
+      return {
+        ok: false,
+        code: 'timeout',
+        error: `Machine ${request.machineId} did not answer before the RPC deadline.`,
+      };
+    }
+    const streamClient = this.machineRpcJsonStreamClient;
+    if (!this.machineRpcResponseDispatcher) {
+      this.machineRpcResponseDispatcher = new LoroStreamsRpcResponseDispatcher({
+        workspaceId: this.workspaceId,
+        streamClient,
+        responseStreamId: `${getLoroWorkspaceRpcResponseStreamId(this.workspaceId)}:${uuidV4()}`,
+        logger: this.logger,
+        retentionSeconds: LORO_STREAMS_RPC_RETENTION_SECONDS,
+        logLabel: `daemon-proxy:${this.workspaceId}`,
+        precreateResponseStream: true,
+      });
+    }
+    const client = new LoroStreamsMachineRpcClient({
+      workspaceId: this.workspaceId,
+      machineId: request.machineId,
+      streamClient,
+      responseDispatcher: this.machineRpcResponseDispatcher,
+      rpcVersion: LORO_STREAMS_RPC_VERSION,
+      retentionSeconds: LORO_STREAMS_RPC_RETENTION_SECONDS,
+      now: getServerNow,
+      logger: this.logger,
+    });
+    try {
+      const outcome = await client.callRaw({
+        method: request.method as import('@lody/loro-streams-rpc').LoroStreamsRpcMethod,
+        params: request.params,
+        timeoutMs: remainingMs,
+        ...(deadlineAtMs !== undefined ? { expiresAt: deadlineAtMs } : {}),
+        signal,
+      });
+      if (!outcome) {
+        return {
+          ok: false,
+          code: 'timeout',
+          error: `Machine ${request.machineId} did not answer the RPC request.`,
+        };
+      }
+      return outcome as LocalMachineRpcResponse;
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'request_failed',
+        error: formatErrorMessage(error),
+      };
+    } finally {
+      client.stop();
     }
   }
 
@@ -8370,7 +8737,10 @@ export class MessageHandler {
             if (request.method === 'sorbet/host-settings-get') {
               return SorbetHostSettingsResultSchema.parse({
                 type: 'sorbet/host-settings-get',
-                settings: await this.sorbetCredentials.getHostSettings(signal),
+                settings: await this.sorbetCredentials.getHostSettings(
+                  request.params.includeHarnessFeedback === true,
+                  signal
+                ),
               });
             }
             return SorbetHostSettingsResultSchema.parse({
@@ -8382,6 +8752,22 @@ export class MessageHandler {
             });
           } catch {
             throw new Error('Sorbet host settings operation failed');
+          }
+        }
+        if (request.method === 'sorbet/credentials-list') {
+          try {
+            const { SorbetCredentialsResultSchema } =
+              await import('@lody/shared/local-machine-rpc');
+            const credentials = request.params.configId
+              ? await this.sorbetCredentials.list(request.params.configId as AgentConfigId, signal)
+              : [];
+            return SorbetCredentialsResultSchema.parse({
+              type: 'sorbet/credentials-list',
+              ...(await this.sorbetCredentials.catalog(signal)),
+              credentials,
+            });
+          } catch {
+            throw new Error('Sorbet credentials operation failed');
           }
         }
         const configId = request.params.configId as AgentConfigId;
@@ -8397,16 +8783,10 @@ export class MessageHandler {
         )
           throw new Error('Sorbet credentials configuration unavailable');
         try {
-          const { SorbetCredentialsResultSchema, SorbetProvidersResultSchema } =
-            await import('@lody/shared/local-machine-rpc');
-          if (request.method === 'sorbet/credentials-list') {
-            return SorbetCredentialsResultSchema.parse({
-              type: 'sorbet/credentials-list',
-              credentials: await this.sorbetCredentials.list(configId, signal),
-            });
-          }
+          const { SorbetProvidersResultSchema } = await import('@lody/shared/local-machine-rpc');
           if (request.method === 'sorbet/credentials-logout') {
             await this.sorbetCredentials.logout(configId, request.params.providerId, signal);
+            this.mirrorSorbetStoreAfterWrite();
             return { type: 'sorbet/credentials-logout' };
           }
           if (request.method === 'sorbet/providers-list') {
@@ -8416,24 +8796,28 @@ export class MessageHandler {
             });
           }
           if (request.method === 'sorbet/providers-create') {
+            const created = await this.sorbetCredentials.createProvider(
+              configId,
+              request.params.provider,
+              signal
+            );
+            this.mirrorSorbetStoreAfterWrite();
             return SorbetProvidersResultSchema.parse({
               type: 'sorbet/providers-create',
-              provider: await this.sorbetCredentials.createProvider(
-                configId,
-                request.params.provider,
-                signal
-              ),
+              provider: created,
             });
           }
           if (request.method === 'sorbet/providers-update') {
+            const updated = await this.sorbetCredentials.updateProvider(
+              configId,
+              request.params.providerId,
+              request.params.provider,
+              signal
+            );
+            this.mirrorSorbetStoreAfterWrite();
             return SorbetProvidersResultSchema.parse({
               type: 'sorbet/providers-update',
-              provider: await this.sorbetCredentials.updateProvider(
-                configId,
-                request.params.providerId,
-                request.params.provider,
-                signal
-              ),
+              provider: updated,
             });
           }
           if (request.method === 'sorbet/providers-delete') {
@@ -8442,6 +8826,7 @@ export class MessageHandler {
               request.params.providerId,
               signal
             );
+            this.mirrorSorbetStoreAfterWrite();
             return { type: 'sorbet/providers-delete' };
           }
           if (request.method === 'sorbet/providers-refresh') {
@@ -8450,6 +8835,7 @@ export class MessageHandler {
               request.params.providerId,
               signal
             );
+            this.mirrorSorbetStoreAfterWrite();
             return { type: 'sorbet/providers-refresh' };
           }
           return SorbetProvidersResultSchema.parse({
@@ -8735,6 +9121,10 @@ export class MessageHandler {
         throw new Error('e2ee_feature_unavailable');
       case 'session/fork':
         return await this.forkSessionWithAccessCheck(request.params);
+      case 'session/generate-title':
+        return await this.generateSessionTitleWithAccessCheck(request.params, undefined, {
+          signal,
+        });
       case 'session/edit-and-resend': {
         const inputConfig = normalizeSessionTurnInputConfig(request.params.inputConfig);
         if (!inputConfig) {
@@ -9036,6 +9426,8 @@ export class MessageHandler {
           );
         case 'session/goal':
           return await this.controlSessionGoalWithAccessCheck(request.params, as);
+        case 'session/generate-title':
+          return await this.generateSessionTitleWithAccessCheck(request.params, as);
         case 'session/withdraw-input':
           return await this.withdrawSessionInputWithAccessCheck(
             {
@@ -9044,6 +9436,36 @@ export class MessageHandler {
               requesterSessionId: request.params.requesterSessionId as SessionId,
             },
             as
+          );
+        case 'session/preview-create':
+          return await this.previewService.createPreview(
+            {
+              ...request.params,
+              type: request.method,
+              machineId: this.machineId,
+              workspaceId: this.workspaceId,
+            },
+            { accessRequesterUserId: as }
+          );
+        case 'session/preview-revoke':
+          return await this.previewService.revokePreview(
+            {
+              ...request.params,
+              type: request.method,
+              machineId: this.machineId,
+              workspaceId: this.workspaceId,
+            },
+            { accessRequesterUserId: as }
+          );
+        case 'session/preview-status':
+          return await this.previewService.getStatus(
+            {
+              ...request.params,
+              type: request.method,
+              machineId: this.machineId,
+              workspaceId: this.workspaceId,
+            },
+            { accessRequesterUserId: as }
           );
         case 'local-project/list-branches':
           return await this.listLocalProjectBranchesForRpc(
@@ -9224,6 +9646,8 @@ export class MessageHandler {
       if (backend.kind !== 'roost') {
         throw new Error(`Session ${sessionId} does not use Roost history.`);
       }
+      if (query.kind === 'readLatestPage')
+        this.workspaceDocument.prioritizeRoostCloudHistory(sessionId);
       const catchupSignal = signal
         ? AbortSignal.any([signal, this.historyOwnerAbort.signal])
         : this.historyOwnerAbort.signal;
@@ -9233,9 +9657,26 @@ export class MessageHandler {
         await backend.flushLocalWrites();
         const response = await backend.readHistoryCatchup(query, catchupSignal);
         if (!response) throw new Error('History incremental recovery is unavailable');
+        if (
+          query.includeBodies === undefined &&
+          response.result &&
+          typeof response.result === 'object' &&
+          'state' in response.result &&
+          (response.result as { state?: unknown }).state === 'ready'
+        ) {
+          const {
+            structure: _structure,
+            removedIds: _removedIds,
+            ...legacyReady
+          } = response.result as Record<string, unknown>;
+          return { ...response, result: legacyReady };
+        }
         return response;
       }
-      if ((query.kind === 'readRange' || query.kind === 'readTurn') && query.atCheckpoint) {
+      if (
+        (query.kind === 'readRange' || query.kind === 'readTurn' || query.kind === 'readTurns') &&
+        query.atCheckpoint
+      ) {
         const retained = await backend.readHistoryCatchup?.(query, catchupSignal);
         if (retained) return retained;
       }
@@ -9261,6 +9702,92 @@ export class MessageHandler {
         const before = await history.getPublication();
         let result: unknown;
         let pageTurns: SessionHistoryReadResponse['pageTurns'];
+        const readPageTurnsByRowId = async (
+          rows: readonly import('@lody/shared/session-data').SessionDirectoryRow[]
+        ): Promise<SessionHistoryInput[]> => {
+          const ids = rows.map((row) => {
+            if (!row.turnId) throw new Error('History page row is missing turn id');
+            return row.turnId;
+          });
+          const reads = history.readTurns
+            ? await history.readTurns(ids)
+            : await Promise.all(ids.map((id) => history.readTurn(id)));
+          return reads.map((read) => {
+            if (read.state !== 'ready') throw new Error('History page body is unavailable');
+            return read.turn as SessionHistoryInput;
+          });
+        };
+        let legacyHistoryCount: number | undefined;
+        const readLegacyPositionedPage = async (
+          limit: number,
+          cursor?: string
+        ): Promise<import('@lody/shared/session-data').SessionHistoryDirectoryPage> => {
+          let rawPage: import('@lody/shared/session-data').SessionHistoryDirectoryPage | undefined;
+          try {
+            rawPage =
+              cursor === undefined
+                ? await history.readLatestDirectoryPage!(limit)
+                : await history.readOlderDirectoryPage!(cursor, limit);
+          } catch (error) {
+            if (cursor === undefined || !/^\d+$/.test(cursor)) throw error;
+          }
+          if (rawPage && rawPage.startPosition !== undefined && rawPage.totalCount !== undefined) {
+            return rawPage;
+          }
+          const rawCount = await history.count();
+          const allRows = await history.readDirectory(0, rawCount);
+          const totalCount = allRows.length;
+          legacyHistoryCount = totalCount;
+          if (totalCount === 0) {
+            return {
+              ...(rawPage ?? {}),
+              rows: [],
+              startPosition: 0,
+              totalCount: 0,
+              hasMoreOlder: false,
+              cursor: null,
+            };
+          }
+          let end = totalCount;
+          if (cursor !== undefined) {
+            if (/^\d+$/.test(cursor)) {
+              end = Math.max(0, Math.min(Number(cursor), totalCount));
+            } else {
+              let resolvedEnd = -1;
+              if (cursor.startsWith('id:')) {
+                const targetId = cursor.slice(3);
+                resolvedEnd = allRows.findIndex((row) => row.turnId === targetId);
+              } else {
+                resolvedEnd = allRows.findIndex((row) => row.cursor === cursor);
+              }
+              if (resolvedEnd < 0 && rawPage && rawPage.rows.length > 0) {
+                const lastTurnId = rawPage.rows[rawPage.rows.length - 1]?.turnId;
+                const foundLast = lastTurnId
+                  ? allRows.findIndex((row) => row.turnId === lastTurnId)
+                  : -1;
+                if (foundLast >= 0) resolvedEnd = foundLast + 1;
+              }
+              if (resolvedEnd < 0) {
+                throw new Error('History page anchor could not be resolved for positional client');
+              }
+              end = resolvedEnd;
+            }
+          }
+          const startPosition = Math.max(0, end - limit);
+          const rows = allRows.slice(startPosition, end).map((row, index) => ({
+            ...row,
+            position: startPosition + index,
+          }));
+          const hasMoreOlder = startPosition > 0;
+          return {
+            ...(rawPage ?? {}),
+            rows,
+            startPosition,
+            totalCount,
+            hasMoreOlder,
+            cursor: hasMoreOlder ? String(startPosition) : null,
+          };
+        };
         switch (query.kind) {
           case 'count':
             result = query.withCheckpoint
@@ -9272,6 +9799,11 @@ export class MessageHandler {
             break;
           case 'readTurn':
             result = await history.readTurn(query.turnId);
+            break;
+          case 'readTurns':
+            result = history.readTurns
+              ? await history.readTurns(query.turnIds)
+              : await Promise.all(query.turnIds.map((id) => history.readTurn(id)));
             break;
           case 'inputAcceptance':
             if (!backend.inputAcceptance) throw new Error('Input acceptance is unavailable');
@@ -9295,17 +9827,14 @@ export class MessageHandler {
               );
             }
             {
-              const page = await history.readLatestDirectoryPage(query.limit);
+              const page = query.cursorAddressed
+                ? await history.readLatestDirectoryPage(query.limit)
+                : await readLegacyPositionedPage(query.limit);
               result =
                 query.withCheckpoint && history.getCheckpoint
                   ? { ...page, checkpoint: await history.getCheckpoint() }
                   : page;
-              pageTurns = (
-                await history.readRange(page.startPosition, page.startPosition + page.rows.length)
-              ).map((read) => {
-                if (read.state !== 'ready') throw new Error('History page body is unavailable');
-                return read.turn as SessionHistoryInput;
-              });
+              pageTurns = await readPageTurnsByRowId(page.rows);
             }
             break;
           case 'readOlderPage':
@@ -9315,17 +9844,44 @@ export class MessageHandler {
               );
             }
             {
-              const page = await history.readOlderDirectoryPage(query.cursor, query.limit);
+              const page = query.cursorAddressed
+                ? await history.readOlderDirectoryPage(query.cursor, query.limit)
+                : await readLegacyPositionedPage(query.limit, query.cursor);
               result =
                 query.withCheckpoint && history.getCheckpoint
                   ? { ...page, checkpoint: await history.getCheckpoint() }
                   : page;
-              pageTurns = (
-                await history.readRange(page.startPosition, page.startPosition + page.rows.length)
-              ).map((read) => {
-                if (read.state !== 'ready') throw new Error('History page body is unavailable');
-                return read.turn as SessionHistoryInput;
-              });
+              pageTurns = await readPageTurnsByRowId(page.rows);
+            }
+            break;
+          case 'readOldestPage':
+            if (!history.readOldestDirectoryPage) {
+              throw new Error(
+                `Session ${sessionId} history backend does not support forward pages.`
+              );
+            }
+            {
+              const page = await history.readOldestDirectoryPage(query.limit);
+              result =
+                query.withCheckpoint && history.getCheckpoint
+                  ? { ...page, checkpoint: await history.getCheckpoint() }
+                  : page;
+              pageTurns = await readPageTurnsByRowId(page.rows);
+            }
+            break;
+          case 'readNewerPage':
+            if (!history.readNewerDirectoryPage) {
+              throw new Error(
+                `Session ${sessionId} history backend does not support forward pages.`
+              );
+            }
+            {
+              const page = await history.readNewerDirectoryPage(query.cursor, query.limit);
+              result =
+                query.withCheckpoint && history.getCheckpoint
+                  ? { ...page, checkpoint: await history.getCheckpoint() }
+                  : page;
+              pageTurns = await readPageTurnsByRowId(page.rows);
             }
             break;
           case 'readAll':
@@ -9334,6 +9890,10 @@ export class MessageHandler {
           case 'readTurnOutput':
             result = await history.readTurnOutput(query.userTurnId);
             break;
+          default:
+            throw new Error(
+              `Unsupported session history read query: ${String((query as { kind?: unknown }).kind)}`
+            );
         }
         await backend.flushLocalWrites();
         const after = await history.getPublication();
@@ -9343,9 +9903,13 @@ export class MessageHandler {
         )
           continue;
         const protectedRead =
-          ((query.kind === 'readLatestPage' || query.kind === 'readOlderPage') &&
+          ((query.kind === 'readLatestPage' ||
+            query.kind === 'readOlderPage' ||
+            query.kind === 'readOldestPage' ||
+            query.kind === 'readNewerPage') &&
             query.withCheckpoint) ||
           ((query.kind === 'readTurn' ||
+            query.kind === 'readTurns' ||
             query.kind === 'readRange' ||
             query.kind === 'readQuery' ||
             query.kind === 'readDirectory') &&
@@ -9355,6 +9919,7 @@ export class MessageHandler {
           const current = await history.getCheckpoint();
           const expected =
             query.kind === 'readTurn' ||
+            query.kind === 'readTurns' ||
             query.kind === 'readRange' ||
             query.kind === 'readQuery' ||
             query.kind === 'readDirectory'
@@ -9369,7 +9934,11 @@ export class MessageHandler {
           success: true,
           result,
           historyRevision: after.historyRevision,
-          historyCount: after.historyCount,
+          ...(legacyHistoryCount !== undefined
+            ? { historyCount: legacyHistoryCount }
+            : after.historyCount !== undefined
+              ? { historyCount: after.historyCount }
+              : {}),
           historyChange: after.historyChange,
           ...(pageTurns ? { pageTurns } : {}),
         };
@@ -9380,9 +9949,13 @@ export class MessageHandler {
     } catch (error) {
       const protectedRead =
         query.kind === 'readChanges' ||
-        ((query.kind === 'readLatestPage' || query.kind === 'readOlderPage') &&
+        ((query.kind === 'readLatestPage' ||
+          query.kind === 'readOlderPage' ||
+          query.kind === 'readOldestPage' ||
+          query.kind === 'readNewerPage') &&
           query.withCheckpoint) ||
         ((query.kind === 'readTurn' ||
+          query.kind === 'readTurns' ||
           query.kind === 'readRange' ||
           query.kind === 'readQuery' ||
           query.kind === 'readDirectory') &&
@@ -11531,6 +12104,21 @@ export class MessageHandler {
           }
         }
 
+        // Multi-writer Roost: the execution machine writes the adopted outcome
+        // directly onto the assistant turn body (if unsealed) or its state record
+        // (if sealed) so all devices converge even when concurrent responses race.
+        if (backend.kind === 'roost' && backend.adoptPermissionOutcome) {
+          try {
+            await backend.adoptPermissionOutcome(requestId, effectiveOutcome, {
+              ...(permissionTurnId ? { turnId: permissionTurnId } : {}),
+            });
+          } catch (error) {
+            this.logger.debug(
+              `[${sessionId}] Failed to persist adopted Roost permission outcome ${requestId}: ${formatErrorMessage(error)}`
+            );
+          }
+        }
+
         resolved = true;
         resolving = false;
         cleanup();
@@ -11745,25 +12333,70 @@ export class MessageHandler {
     });
   }
 
-  // The session-create trigger (session-execution-service deps) doesn't know about
-  // agent configs, so the per-agent titleGeneration overrides (model/mode config
-  // options) are resolved here from the session meta's agentConfigId.
-  private async resolveTitleConfig(
-    sessionId: SessionId,
-    agentConfigId: AgentConfigId | undefined
-  ): Promise<TitleGenerationConfig | undefined> {
-    if (!agentConfigId) {
-      return undefined;
+  private async resolveIsolatedTitleProvider(
+    meta: Pick<SessionMeta, 'agentConfigId' | 'cliType' | 'agentType'> | null | undefined,
+    overrides?: {
+      cliType?: IsolatedTitleLaunchOptions['cliType'];
+      agentType?: IsolatedTitleLaunchOptions['agentType'];
+      customAcp?: CustomAcpLaunchSpec;
+      runtimeOverrides?: BuiltinRuntimeOverrides;
+      env?: Record<string, string>;
+      titleConfig?: TitleGenerationConfig;
     }
-    try {
-      const agentConfigMeta = await this.workspaceDocument.getAgentConfigById(agentConfigId);
-      return agentConfigMeta?.titleGeneration;
-    } catch (error) {
-      this.logger.debug(
-        `[${sessionId}] Failed to load agent config ${agentConfigId} for title generation: ${formatErrorMessage(error)}`
-      );
-      return undefined;
+  ): Promise<{ ok: true; launch: IsolatedTitleLaunchOptions } | { ok: false; message: string }> {
+    const provider = meta?.agentConfigId
+      ? await this.workspaceDocument.getAgentConfigById(meta.agentConfigId, this.machineId)
+      : null;
+    if (meta?.agentConfigId && !provider) {
+      return {
+        ok: false,
+        message: 'The session provider configuration is unavailable on this machine.',
+      };
     }
+
+    const cliType = overrides?.cliType ?? provider?.cliType ?? meta?.cliType;
+    const agentType = overrides?.agentType ?? provider?.agentType ?? meta?.agentType;
+    if (!cliType || !agentType) {
+      return {
+        ok: false,
+        message: 'The session has no configured agent provider.',
+      };
+    }
+
+    const profileStore = getCodexProfileStore();
+    if (
+      provider &&
+      !provider.codexAuth &&
+      (await profileStore.isAccountBound({
+        workspaceId: this.workspaceId,
+        machineId: this.machineId,
+        configId: provider.id,
+      }))
+    ) {
+      return {
+        ok: false,
+        message: 'Codex account reference is missing for this provider.',
+      };
+    }
+    const codexProfile = provider?.codexAuth
+      ? await profileStore.resolve(this.workspaceId, provider)
+      : undefined;
+
+    return {
+      ok: true,
+      launch: {
+        agentConfigId: provider?.id,
+        magpieGatewayUrl: provider?.magpieGatewayUrl,
+        codexProfile: codexProfile ? { profile: codexProfile } : undefined,
+        cliType,
+        agentType,
+        customAcp: overrides?.customAcp ?? provider?.customAcp,
+        runtimeOverrides: overrides?.runtimeOverrides ?? provider?.runtimeOverrides,
+        env: overrides?.env ?? provider?.env,
+        userExplicitEnv: overrides?.env ?? provider?.env,
+        titleConfig: overrides?.titleConfig ?? provider?.titleGeneration,
+      },
+    };
   }
 
   /**
@@ -11889,42 +12522,24 @@ export class MessageHandler {
       }
 
       this.logger.debug(`[${sessionId}] Generating session title because title is missing`);
-      const resolvedTitleConfig =
-        titleConfig ?? (await this.resolveTitleConfig(sessionId, meta?.agentConfigId));
-      const provider = meta?.agentConfigId
-        ? await this.workspaceDocument.getAgentConfigById(meta.agentConfigId, this.machineId)
-        : null;
-      if (meta?.agentConfigId && !provider) return null;
-      const profileStore = getCodexProfileStore();
-      if (
-        provider &&
-        !provider.codexAuth &&
-        (await profileStore.isAccountBound({
-          workspaceId: this.workspaceId,
-          machineId: this.machineId,
-          configId: provider.id,
-        }))
-      ) {
-        this.logger.debug(
-          `[${sessionId}] Skipping session title generation: Codex account reference is missing`
-        );
-        return null;
-      }
-      const codexProfile = provider?.codexAuth
-        ? await profileStore.resolve(this.workspaceId, provider)
-        : undefined;
-      const title = await generateTitleIsolated({
-        agentConfigId: provider?.id,
-        magpieGatewayUrl: provider?.magpieGatewayUrl,
-        codexProfile: codexProfile ? { profile: codexProfile } : undefined,
+      const resolvedProvider = await this.resolveIsolatedTitleProvider(meta, {
         cliType,
         agentType,
         customAcp,
         runtimeOverrides,
+        env,
+        titleConfig,
+      });
+      if (!resolvedProvider.ok) {
+        this.logger.debug(
+          `[${sessionId}] Skipping session title generation: ${resolvedProvider.message}`
+        );
+        return null;
+      }
+      const title = await generateTitleIsolated({
+        ...resolvedProvider.launch,
         taskPrompt,
         logger: this.logger,
-        env,
-        titleConfig: resolvedTitleConfig,
       });
       if (!title) {
         this.logger.debug(`[${sessionId}] Session title generation returned empty result`);
@@ -12649,6 +13264,8 @@ export class MessageHandler {
     await Promise.allSettled(this.localImageBackfills.values());
     this.cancelPendingPermissionRequests();
     this.machineRpcServer?.stop();
+    this.machineRpcResponseDispatcher?.stop();
+    this.machineRpcResponseDispatcher = null;
     this.encryptedQueryServer?.stop();
     this.sessionDispatchWatcher.stop();
     this.diffBlobReader?.dispose();
@@ -12804,6 +13421,44 @@ export class MessageHandler {
     }
   }
 
+  private resolveLiveActivitySessionStatuses(
+    sessionMetas: readonly SessionMeta[],
+    nowMs: number
+  ): ReadonlyMap<string, SessionStatus> {
+    const freshPresenceBySession = new Map<string, SessionStatus>();
+    try {
+      const states = this.workspaceDocument.getPresenceStates?.() ?? {};
+      for (const state of Object.values(states)) {
+        if (state.kind !== 'session') continue;
+        if (!isFreshLodyPresenceState(state, nowMs)) continue;
+        freshPresenceBySession.set(state.sessionId, state.status);
+      }
+    } catch (error) {
+      reportIfWasmFault(error);
+    }
+
+    const liveStatuses = new Map<string, SessionStatus>();
+    for (const meta of sessionMetas) {
+      if (meta.status?.type === 'idle') continue;
+      if (this.pendingPermissionRequests.has(meta.id)) {
+        liveStatuses.set(meta.id, SessionStatusFactory.requestPermission());
+        continue;
+      }
+      const presenceStatus = freshPresenceBySession.get(meta.id);
+      const hasActivePresence = this.hasSessionActivePresence(meta.id) || presenceStatus != null;
+      const isHeartbeatActive = isSessionActiveWithHeartbeat(meta.status, meta.lastRunningSeen);
+      if (!hasActivePresence && !isHeartbeatActive) continue;
+      if (meta.status?.type === 'requestPermission') {
+        liveStatuses.set(meta.id, SessionStatusFactory.requestPermission());
+      } else if (meta.status != null) {
+        liveStatuses.set(meta.id, meta.status);
+      } else if (presenceStatus != null) {
+        liveStatuses.set(meta.id, presenceStatus);
+      }
+    }
+    return liveStatuses;
+  }
+
   private async buildLiveActivitySummary(userId: string): Promise<LiveActivitySummary> {
     const sessionMetas = (
       await Promise.all(
@@ -12817,6 +13472,7 @@ export class MessageHandler {
       )
     ).filter((meta): meta is SessionMeta => meta !== undefined);
     const nowMs = getServerNow();
+    const liveSessionStatuses = this.resolveLiveActivitySessionStatuses(sessionMetas, nowMs);
     const items = buildLiveActivityConversationItems({
       sessions: sessionMetas,
       currentUserId: userId,
@@ -12828,22 +13484,39 @@ export class MessageHandler {
         unread: 'Completed',
       },
       formatUpdatedAt: (updatedAt) => formatLiveActivityUpdatedAt(updatedAt, nowMs),
+      maxItems: 4,
+      liveSessionStatuses,
     });
+    const statusCounts = countLiveActivityConversationStatuses({
+      sessions: sessionMetas,
+      currentUserId: userId,
+      liveSessionStatuses,
+    });
+    const totalCount = countLiveActivityConversationCandidates({
+      sessions: sessionMetas,
+      currentUserId: userId,
+      liveSessionStatuses,
+    });
+    const maxContentStateBytes = 3200;
+    const boundedItems = [...items];
+    while (
+      boundedItems.length > 0 &&
+      Buffer.byteLength(
+        JSON.stringify({ totalCount, statusCounts, items: boundedItems, updatedAt: nowMs }),
+        'utf8'
+      ) > maxContentStateBytes
+    ) {
+      boundedItems.pop();
+    }
     const summary: LiveActivitySummary = {
       activityId: buildLodyConversationsLiveActivityId({
         workspaceId: this.workspaceId,
         userId,
         schemaVersion: LODY_CONVERSATIONS_LIVE_ACTIVITY_SCHEMA_VERSION,
       }),
-      totalCount: countLiveActivityConversationCandidates({
-        sessions: sessionMetas,
-        currentUserId: userId,
-      }),
-      statusCounts: countLiveActivityConversationStatuses({
-        sessions: sessionMetas,
-        currentUserId: userId,
-      }),
-      items,
+      totalCount,
+      statusCounts,
+      items: boundedItems,
       updatedAt: nowMs,
     };
     return summary;

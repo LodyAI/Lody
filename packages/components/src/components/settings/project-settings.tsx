@@ -1,4 +1,13 @@
-import { control, corner, duration, ease, radius, radius as sharedRadius, space, text as uiText } from '@lody/ui/tokens/scales.stylex';
+import {
+  control,
+  corner,
+  duration,
+  ease,
+  radius,
+  radius as sharedRadius,
+  space,
+  text as uiText,
+} from '@lody/ui/tokens/scales.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -6,8 +15,8 @@ import * as stylex from '@stylexjs/stylex';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import type { TFunction } from 'i18next';
 import { formatDistanceToNow, type Locale } from 'date-fns';
-import { enUS } from 'date-fns/locale/en-US';
-import { zhCN } from 'date-fns/locale/zh-CN';
+import { getDateFnsLocale } from '@/lib/date-fns-locale';
+import { getSiteLocalizedUrl } from '@/lib/lody-urls';
 import {
   AlertCircle,
   BrushCleaning,
@@ -87,6 +96,7 @@ import { withClassName } from '@/lib/stylex';
 import { MobileProjectSettings } from '@/components/mobile/mobile-project-settings';
 import { settingsFlat, settingsMaterial as material } from './material.stylex';
 import { SettingsPageActions, useInSettingsPane } from './settings-page-header';
+import { SettingsSubpageRow, useAvailableSettingsSubpages } from './settings-subpage-row';
 import { SettingsLineTabs } from './settings-line-tabs';
 import { settingsSurface as surface } from './surface';
 import { AgentIcon, getAgentDisplayName } from '@/components/icons/agent-icon';
@@ -104,6 +114,7 @@ import type {
 } from '@/lib/workspace-catalog-write';
 import type { ProjectSkillsSource } from '@/hooks/use-project-skills';
 import { useAppCapability } from '@/lib/app-platform';
+import { useLegacyWorkspaceQueriesEnabled } from '@/hooks/use-workspace-feature';
 import { getVisibleLocalProjectHistoryFailures } from '@/lib/local-project-history-catalog';
 import { settingsType as type } from './type.stylex';
 import { copyTextToClipboard } from '@/lib/clipboard';
@@ -1250,6 +1261,7 @@ function ProjectSettingsDesktop({
   }, [rawEditingProject, sections]);
 
   const inSettingsPane = useInSettingsPane();
+  const githubSubpage = useAvailableSettingsSubpages(['github']);
   const addProjectActions =
     onAddLocalProject || onAddGitHubProject ? (
       <ProjectAddMenu
@@ -1433,7 +1445,7 @@ function ProjectSettingsDesktop({
                       onClick={onOpenGitHubSettings}
                     >
                       <Github {...stylex.props(styles.buttonIcon)} />
-                      {t('workspace.projects.manageInGithubSettings', 'Manage in GitHub settings')}
+                      {t('workspace.projects.manageInGithubSettings', 'Manage GitHub connection')}
                     </Button>
                   ) : null
                 }
@@ -1451,6 +1463,13 @@ function ProjectSettingsDesktop({
             ))}
           </div>
         )}
+        {/* Once GitHub repositories are listed, their section's own button leads
+            to the connection, so the row would only repeat it. */}
+        {githubSubpage.length > 0 && githubSections.length === 0 ? (
+          <CompactSection title={t('chat.contextSwitch.github', 'GitHub')}>
+            <SettingsSubpageRow tabId="github" />
+          </CompactSection>
+        ) : null}
       </div>
       <Dialog.Root
         open={editingProject != null}
@@ -1701,6 +1720,7 @@ function ProjectWindow({
   }) {
   const { t } = useTranslation();
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const legacyQueriesEnabled = useLegacyWorkspaceQueriesEnabled(workspaceId);
   const currentUserId = useAtomValue(userAtom)?.id ?? null;
   const isLocal = selection.kind === 'local';
   const localRow = selection.kind === 'local' ? selection.row : null;
@@ -1922,6 +1942,7 @@ function ProjectWindow({
                   </CompactSection>
                   <ProjectShareControl
                     row={localRow}
+                    ordinarySharing={legacyQueriesEnabled}
                     onSharedWithTeamChange={onSharedWithTeamChange}
                     onOpenMachineSettings={onOpenMachineSettings}
                   />
@@ -1973,10 +1994,7 @@ function ProjectWindow({
                         size="small"
                         onClick={onOpenGitHubSettings}
                       >
-                        {t(
-                          'workspace.projects.manageInGithubSettings',
-                          'Manage in GitHub settings'
-                        )}
+                        {t('workspace.projects.manageInGithubSettings', 'Manage GitHub connection')}
                       </Button>
                     ) : null}
                   </CompactRow>
@@ -2125,7 +2143,7 @@ function ConversationsPage({
   | 'onHistorySelectionChange'
 >) {
   const { t, i18n } = useTranslation();
-  const localeObj: Locale = i18n.language?.startsWith('zh') ? zhCN : enUS;
+  const localeObj: Locale = getDateFnsLocale(i18n.resolvedLanguage ?? i18n.language);
   const intlLocale = toIntlLocale(i18n.resolvedLanguage ?? i18n.language);
   const states = row.historyImports.filter((state) => state.canSync || state.catalog);
   const [providerKey, setProviderKey] = useState<string | null>(states[0]?.providerKey ?? null);
@@ -2697,10 +2715,12 @@ function revealProjectPath(path: string, t: TFunction) {
 
 export function ProjectShareControl({
   row,
+  ordinarySharing = true,
   onSharedWithTeamChange,
   onOpenMachineSettings,
 }: {
   readonly row: ProjectSettingsRow;
+  readonly ordinarySharing?: boolean;
   readonly onSharedWithTeamChange?: (
     row: ProjectSettingsRow,
     sharedWithTeam: boolean
@@ -2709,10 +2729,10 @@ export function ProjectShareControl({
 }) {
   const { t } = useTranslation();
   // Sharing is a cloud team surface; hide the control entirely on the local
-  // (open-source) platform instead of rendering a permanently disabled switch.
+  // (open-source) platform or encrypted workspaces (which use E2EE machine sharing).
   const teamSharingAvailable = useAppCapability('teamSharing');
 
-  if (!teamSharingAvailable) {
+  if (!teamSharingAvailable || !ordinarySharing) {
     return null;
   }
 
@@ -2889,9 +2909,7 @@ function scriptSetsEphemeralEnv(shell: WorktreeSetupShell, script: string): bool
 }
 
 function getWorktreeScriptEnvDocsUrl(language: string | undefined): string {
-  const isChinese = language?.toLowerCase().startsWith('zh') ?? false;
-  const path = isChinese ? '/zh/docs/worktrees' : '/docs/worktrees';
-  return `https://lody.ai${path}#available-environment-variables`;
+  return `${getSiteLocalizedUrl('/docs/worktrees', language, 'https://lody.ai')}#available-environment-variables`;
 }
 
 export function WorktreeSetupEditor({
@@ -3111,7 +3129,7 @@ export function ProjectHistoryImportPanel({
   onHistorySelectionChange,
 }: ProjectHistoryImportPanelProps) {
   const { t, i18n } = useTranslation();
-  const localeObj: Locale = i18n.language?.startsWith('zh') ? zhCN : enUS;
+  const localeObj: Locale = getDateFnsLocale(i18n.resolvedLanguage ?? i18n.language);
   const intlLocale = toIntlLocale(i18n.resolvedLanguage ?? i18n.language);
   const providerLabel = state.providerLabel ?? getHistoryProviderLabel(state.provider);
   const catalogSessions = state.catalog?.sessions ?? [];

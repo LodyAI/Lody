@@ -103,6 +103,7 @@ export function E2eeLostAccess(props: E2eeLostAccessProps) {
             workspaceId={props.workspaceId}
             {...props.recovery}
             onNoBackup={() => setStep('lost')}
+            onBack={props.onBackToWorkspaces}
           />
         ) : null}
       </div>
@@ -143,7 +144,13 @@ export function E2eeLostAccess(props: E2eeLostAccessProps) {
             {t(owner ? 'e2ee.lostAccess.owner.title' : 'e2ee.lostAccess.member.title')}
           </h4>
           <p {...stylex.props(styles.lead)}>
-            {t(owner ? 'e2ee.lostAccess.owner.help' : 'e2ee.lostAccess.member.help')}
+            {t(
+              owner
+                ? 'e2ee.lostAccess.owner.help'
+                : props.removal?.canLeave
+                  ? 'e2ee.lostAccess.member.help'
+                  : 'workspace.danger.leaveWorkspace.encryptedMemberGuidance'
+            )}
           </p>
         </>
       )}
@@ -157,7 +164,7 @@ export function E2eeLostAccess(props: E2eeLostAccessProps) {
           <Button variant="secondary" onClick={props.onBackToWorkspaces}>
             {t('e2ee.lostAccess.back')}
           </Button>
-          {owner !== undefined && props.removal && (
+          {owner !== undefined && props.removal && (owner || props.removal.canLeave) && (
             <Button
               variant="secondary"
               tone="destructive"
@@ -283,7 +290,8 @@ function RemovalConfirm({
       </div>
     );
 
-  const nameMatches = kind === 'leave' || typed === workspaceName;
+  const nameMatches =
+    kind === 'leave' || (workspaceName.trim().length > 0 && typed === workspaceName);
   return (
     <div
       data-testid="e2ee-lost-access-confirm"
@@ -353,17 +361,20 @@ function RemovalConfirm({
         </p>
       )}
       <div {...stylex.props(styles.actions)}>
-        {phase.kind === 'refused' && phase.reason === 'not-owner' && kind === 'delete' && (
-          <Button
-            variant="link"
-            onClick={() => {
-              setPhase({ kind: 'idle' });
-              onLeaveInstead();
-            }}
-          >
-            {t('e2ee.lostAccess.leave')}
-          </Button>
-        )}
+        {phase.kind === 'refused' &&
+          phase.reason === 'not-owner' &&
+          kind === 'delete' &&
+          removal.canLeave && (
+            <Button
+              variant="link"
+              onClick={() => {
+                setPhase({ kind: 'idle' });
+                onLeaveInstead();
+              }}
+            >
+              {t('e2ee.lostAccess.leave')}
+            </Button>
+          )}
         <div {...stylex.props(styles.end)}>
           <Button variant="secondary" disabled={submitting} onClick={onCancel}>
             {t('common.cancel')}
@@ -401,10 +412,14 @@ function RemovalConfirm({
 export function E2eeLostAccessEntry({
   disabled,
   onOpenChange,
+  entryLabel,
+  entryVariant = 'secondary',
   ...props
 }: Omit<E2eeLostAccessProps, 'onBusyChange'> & {
   disabled?: boolean;
   onOpenChange?: (open: boolean) => void;
+  entryLabel?: string;
+  entryVariant?: 'secondary' | 'link' | 'ghost';
 }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
@@ -415,22 +430,20 @@ export function E2eeLostAccessEntry({
     setOpen(next);
     onOpenChange?.(next);
   };
+  const label =
+    entryLabel ?? t(props.recovery ? 'e2ee.lostAccess.entryWithRecovery' : 'e2ee.lostAccess.entry');
   return (
     <>
       <Button
-        variant="secondary"
+        variant={entryVariant}
         data-testid="e2ee-lost-access-entry"
         disabled={disabled}
         onClick={() => change(true)}
       >
-        {t('e2ee.lostAccess.entry')}
+        {label}
       </Button>
       <Dialog.Root open={open} onOpenChange={change}>
-        <Dialog.Content
-          width={520}
-          xstyle={themeStyles.glyph}
-          data-e2ee-pairing-surface=""
-        >
+        <Dialog.Content width={520} xstyle={themeStyles.glyph} data-e2ee-pairing-surface="">
           <Dialog.Title>{t('e2ee.lostAccess.title')}</Dialog.Title>
           <E2eeLostAccess
             {...props}

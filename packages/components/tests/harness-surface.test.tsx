@@ -6,6 +6,8 @@ import { getDefaultStore } from 'jotai';
 import type {
   AcpCapabilityCacheEntry,
   AgentConfigMeta,
+  AgentConfigId,
+  ProviderSetupTask,
   WorkspaceMcpServerMeta,
 } from '@lody/shared';
 
@@ -39,11 +41,8 @@ const machine = vi.hoisted(() => ({
     displayName: string;
   }>,
 }));
-vi.mock('../src/components/harness/sorbet', () => ({
-  useSorbetTarget: () => null,
-  useHarnessMachine: () => ({ machine: { id: 'machine-a' } }),
-  supportsSorbetEndpointEdit: () => machine.supportsEdit,
-  sorbet: {
+vi.mock('../src/components/harness/sorbet', () => {
+  const actions = {
     refresh: async (providerId?: string) => {
       const state = getHarness();
       harness.applyRemote({
@@ -69,14 +68,50 @@ vi.mock('../src/components/harness/sorbet', () => ({
         ),
       });
     },
-  },
-}));
+  };
+  return {
+    useSorbetTarget: () => null,
+    useSorbetManagementTarget: () => null,
+    useHarnessMachine: () => ({ machine: { id: 'machine-a' } }),
+    supportsSorbetEndpointEdit: () => machine.supportsEdit,
+    sorbet: actions,
+    captureSorbetActions: () => actions,
+    isCurrentSorbetActions: (value: unknown) => value === actions,
+  };
+});
 
 vi.mock('../src/atoms/agents', async () => {
   const { atom } = await import('jotai');
   const __agentConfigs = atom<AgentConfigMeta[]>([]);
+  const setups = atom<ProviderSetupTask[]>([]);
   return {
     __agentConfigs,
+    getAllProviderSetupsAtom: setups,
+    cmdCreateProviderSetupAtom: atom(null, (get, set, config: AgentConfigMeta) => {
+      set(setups, [
+        ...get(setups),
+        {
+          v: 1,
+          id: config.id,
+          machineId: config.machineId,
+          config,
+          status: 'queued',
+          attempt: 1,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ]);
+      return Promise.resolve(config.id);
+    }),
+    cmdRetryProviderSetupAtom: atom(null, (get, set, id: AgentConfigId) => {
+      set(
+        setups,
+        get(setups).map((setup) =>
+          setup.id === id ? { ...setup, status: 'queued', attempt: setup.attempt + 1 } : setup
+        )
+      );
+      return Promise.resolve();
+    }),
     getAllAgentConfigAtom: atom((get) => get(__agentConfigs)),
     cmdUpdateAgentConfigAtom: atom(null, (get, set, config: AgentConfigMeta) => {
       set(
@@ -231,6 +266,58 @@ describe('harness models page', () => {
         ?.getAttribute('aria-checked')
     ).toBe('true');
     expect(container.textContent).not.toContain('DeepSeek Reasoner');
+  });
+
+  it('searches a long model catalogue by name or provider, keeping its provider groups', async () => {
+    withCapabilities({
+      status: 'ready',
+      capability: sorbetEntry({}),
+      models: [
+        { id: 'anthropic/claude-fable-5', name: 'Claude Fable 5', group: 'Anthropic' },
+        { id: 'anthropic/claude-sonnet-5', name: 'Claude Sonnet 5', group: 'Anthropic' },
+        { id: 'openai/gpt-5.5', name: 'GPT-5.5', group: 'OpenAI' },
+        { id: 'openai/gpt-5.5-codex', name: 'GPT-5.5 Codex', group: 'OpenAI' },
+        { id: 'gateway/meridian-2', name: 'Meridian 2', group: 'Gateway' },
+        { id: 'gateway/kimi-k2', name: 'Kimi K2', group: 'Gateway' },
+      ],
+      modelOption: {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: 'anthropic/claude-fable-5',
+        options: [],
+      },
+      effortOption: undefined,
+    });
+    await render();
+
+    await act(async () => {
+      (container.querySelector('[aria-label="Main model"]') as HTMLElement).click();
+    });
+    const search = document.querySelector<HTMLInputElement>('input[aria-label="Search models"]');
+    expect(search).not.toBeNull();
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    await act(async () => {
+      setValue?.call(search, 'gateway');
+      search!.dispatchEvent(
+        new InputEvent('input', { bubbles: true, inputType: 'insertText', data: 'gateway' })
+      );
+    });
+    const rows = () =>
+      [...document.querySelectorAll('[role="option"]')].map((el) => el.textContent?.trim());
+    expect(rows()).toEqual(['Meridian 2', 'Kimi K2']);
+    expect(document.body.textContent).toContain('Gateway');
+    expect(document.body.textContent).not.toContain('Anthropic');
+
+    await act(async () => {
+      const option = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((el) =>
+        el.textContent?.includes('Kimi K2')
+      )!;
+      option.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }));
+      option.click();
+    });
+    expect(defaultsOn('machine-a')?.configOptionValues).toEqual({ model: 'gateway/kimi-k2' });
   });
 
   it('makes the picked model and effort what new conversations start with on every device', async () => {

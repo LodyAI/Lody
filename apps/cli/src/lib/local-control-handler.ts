@@ -23,6 +23,10 @@ import {
   ScheduleControlRequestSchema,
   type ScheduleControlRequest,
   type ScheduleControlResponse,
+  LOCAL_SESSION_INBOX_DELIVER_PATH,
+  SessionInboxDeliverRequestSchema,
+  type SessionInboxDeliverRequest,
+  type SessionInboxDeliverResponse,
 } from '@lody/shared';
 import {
   AUTOMATION_CONTROL_PATH,
@@ -32,13 +36,16 @@ import {
 } from '@lody/shared/automations';
 import {
   LOCAL_MACHINE_RPC_PATH,
+  LOCAL_MACHINE_RPC_PROXY_PATH,
   LocalMachineRpcResponseSchema,
   LocalProjectControlRequestSchema,
   LocalProjectControlResponseSchema,
   LocalSessionControlResponseSchema,
+  safeParseLocalMachineRpcProxyRequest,
   safeParseLocalMachineRpcRequest,
   safeParseLocalProjectControlRequest,
   safeParseLocalSessionControlRequest,
+  type LocalMachineRpcProxyRequestValidated,
   type LocalMachineRpcRequestValidated,
   type LocalMachineRpcResponse,
   type LocalProjectControlRequestValidated,
@@ -61,6 +68,9 @@ const PROJECT_CONTROL_TYPES: ReadonlyArray<LocalProjectControlRequestValidated['
 
 export interface LocalSessionControlConfig {
   dispatchAutomation?: (message: AutomationControlRequest) => Promise<AutomationControlResponse>;
+  dispatchSessionInboxDeliver?: (
+    message: SessionInboxDeliverRequest
+  ) => Promise<SessionInboxDeliverResponse>;
   dispatchE2eeReset?: (message: LocalE2eeResetRequest) => Promise<LocalE2eeResetResponse>;
   dispatchE2eePairing?: (
     message: LocalE2eePairingRequest
@@ -80,6 +90,10 @@ export interface LocalSessionControlConfig {
   ) => Promise<LocalProjectControlResponse>;
   dispatchMachineRpc?: (
     message: LocalMachineRpcRequestValidated,
+    signal?: AbortSignal
+  ) => Promise<LocalMachineRpcResponse>;
+  dispatchMachineRpcProxy?: (
+    message: LocalMachineRpcProxyRequestValidated,
     signal?: AbortSignal
   ) => Promise<LocalMachineRpcResponse>;
 }
@@ -322,6 +336,46 @@ async function handleMachineRpcRequest(
   }
 }
 
+async function handleMachineRpcProxyRequest(
+  config: LocalSessionControlConfig,
+  rawBody: string,
+  requestId: number,
+  signal?: AbortSignal
+): Promise<LocalControlHandlerResponse> {
+  const parsed = safeParseLocalMachineRpcProxyRequest(rawBody);
+  if (!parsed.success) {
+    config.logger.debug(`[local-control:${requestId}] machine rpc proxy rejected: invalid_request`);
+    return handlerResponse(400, { ok: false, error: 'invalid_request' });
+  }
+  const message = parsed.data;
+  if (message.requesterMachineId !== config.machineId) {
+    config.logger.debug(
+      `[local-control:${requestId}] machine rpc proxy requester mismatch: expected=${config.machineId} actual=${message.requesterMachineId}`
+    );
+    return handlerResponse(200, {
+      ok: false,
+      code: 'daemon_identity_mismatch',
+      error: 'Daemon identity mismatch',
+    });
+  }
+  if (!config.dispatchMachineRpcProxy) {
+    return handlerResponse(501, { ok: false, error: 'method_unavailable' });
+  }
+  try {
+    const response = await config.dispatchMachineRpcProxy(message, signal);
+    const validated = LocalMachineRpcResponseSchema.safeParse(response).success;
+    if (!validated) {
+      config.logger.error('Local machine RPC proxy produced invalid response payload');
+      return handlerResponse(500, { ok: false, error: 'invalid_response' });
+    }
+    return handlerResponse(200, response as unknown as Record<string, unknown>);
+  } catch (error) {
+    const failureMessage = formatErrorMessage(error);
+    config.logger.debug(`Local machine RPC proxy dispatch failed: ${failureMessage}`);
+    return handlerResponse(500, { ok: false, error: failureMessage });
+  }
+}
+
 /**
  * A control route whose request names this machine: invalid JSON or schema is 400,
  * another machine 403, an absent dispatcher 501 and a thrown dispatcher 500.
@@ -469,6 +523,31 @@ export class LocalControlHandler {
         this.config.dispatchSchedule,
         { unsupported: 'schedules_unsupported', failed: 'schedule_control_failed' }
       );
+    if (request.path === LOCAL_SESSION_INBOX_DELIVER_PATH) {
+      return (async () => {
+        let raw: unknown;
+        try {
+          raw = JSON.parse(request.rawBody);
+        } catch {
+          return handlerResponse(400, { status: 'retry', reason: 'invalid_json' });
+        }
+        const parsed = SessionInboxDeliverRequestSchema.safeParse(raw);
+        if (!parsed.success) {
+          return handlerResponse(400, { status: 'retry', reason: 'invalid_request' });
+        }
+        if (!this.config.dispatchSessionInboxDeliver) {
+          return handlerResponse(501, { status: 'retry', reason: 'session_inbox_unsupported' });
+        }
+        try {
+          return handlerResponse(200, await this.config.dispatchSessionInboxDeliver(parsed.data));
+        } catch (error) {
+          this.config.logger.debug(
+            `Local session inbox deliver failed: ${formatErrorMessage(error)}`
+          );
+          return handlerResponse(500, { status: 'retry', reason: 'session_inbox_deliver_failed' });
+        }
+      })();
+    }
     if (request.path === LOCAL_SESSION_CONTROL_PATH) {
       return handleSessionControlRequest(this.config, request.rawBody, request.requestId, {
         onResponse: request.onSessionResponse,
@@ -476,6 +555,14 @@ export class LocalControlHandler {
     }
     if (request.path === LOCAL_MACHINE_RPC_PATH) {
       return handleMachineRpcRequest(
+        this.config,
+        request.rawBody,
+        request.requestId,
+        request.signal
+      );
+    }
+    if (request.path === LOCAL_MACHINE_RPC_PROXY_PATH) {
+      return handleMachineRpcProxyRequest(
         this.config,
         request.rawBody,
         request.requestId,

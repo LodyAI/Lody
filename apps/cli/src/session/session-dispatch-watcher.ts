@@ -31,6 +31,7 @@ import {
   normalizeMcpServerIdSelection,
   getPendingUserTurnActivationId,
   hasPendingUserTurnActivation,
+  readMessageAuthor,
   resolveSessionHistoryStatus,
 } from '@lody/shared';
 import type { Logger } from '@/utils/logger';
@@ -171,6 +172,7 @@ const sessionDocVersion = (sessionDoc: SessionDocumentHandle): string | undefine
  * (owner decision 2026-11-10). Evidence events are the primary trigger. */
 const EVIDENCE_RETRY_FIRST_MS = 1_000;
 const EVIDENCE_RETRY_MAX_MS = 5 * 60_000;
+const AUTOMATION_ADMISSION_RETRY_MAX_MS = 30_000;
 
 type WatchedSession = {
   unsubscribe: () => void;
@@ -1766,12 +1768,15 @@ export class SessionDispatchWatcher {
             dispatchSource,
             accessPromise: executionAccessPromise,
             requestPromise,
-            onExecutionDeferred: () => {
+            onExecutionDeferred: (wait) => {
               if (isActive())
                 this.forkExecutionEvidenceRetry(
                   sessionId,
                   nextUserTurn.id,
-                  sessionDocVersion(sessionDoc)
+                  sessionDocVersion(sessionDoc),
+                  wait === 'automation-admission'
+                    ? AUTOMATION_ADMISSION_RETRY_MAX_MS
+                    : EVIDENCE_RETRY_MAX_MS
                 );
             },
             onAccessAllowed: async () => {
@@ -1900,7 +1905,12 @@ export class SessionDispatchWatcher {
     });
   }
 
-  private forkExecutionEvidenceRetry(sessionId: SessionId, turnId: string, version?: string): void {
+  private forkExecutionEvidenceRetry(
+    sessionId: SessionId,
+    turnId: string,
+    version?: string,
+    maxDelayMs = EVIDENCE_RETRY_MAX_MS
+  ): void {
     this.interruptAccessRetry(sessionId);
     const previous = this.evidenceRetryAttempts.get(sessionId);
     const attempts = previous?.turnId === turnId ? Math.min(previous.attempts + 1, 16) : 0;
@@ -1909,7 +1919,7 @@ export class SessionDispatchWatcher {
       this.detachExecutionEvidence = this.deps.subscribeExecutionEvidence((roomId) =>
         this.wakeExecutionEvidence(roomId)
       );
-    const delay = Math.min(EVIDENCE_RETRY_FIRST_MS * 2 ** attempts, EVIDENCE_RETRY_MAX_MS);
+    const delay = Math.min(EVIDENCE_RETRY_FIRST_MS * 2 ** attempts, maxDelayMs);
     const program = Effect.sleep(delay).pipe(
       Effect.andThen(
         Effect.sync(() => {
@@ -2402,8 +2412,11 @@ export class SessionDispatchWatcher {
     const automation = normalizeSessionTurnInputConfig(
       queuedItem.acpSessionConfig
     )?._lodyAutomation;
+    /** Preserve queued external author on promotion; automation turns stay system-authored. */
+    const queuedAuthor = readMessageAuthor(queuedItem.author);
     const pendingEntry = buildPendingUserHistoryEntry({
       userId: queuedItem.userId ?? meta.userId,
+      userName: queuedItem.userId ? queuedItem.userName : undefined,
       inputBlocks,
       timestamp,
       inputConfig: { ...inputConfig, ...(automation ? { _lodyAutomation: automation } : {}) },
@@ -2412,7 +2425,11 @@ export class SessionDispatchWatcher {
       ? {
           ...pendingEntry,
           id: queuedTurnId,
-          ...(automation ? { author: { v: 1 as const, kind: 'system' as const } } : {}),
+          ...(automation
+            ? { author: { v: 1 as const, kind: 'system' as const } }
+            : queuedAuthor
+              ? { author: queuedAuthor }
+              : {}),
           ...(this.deps.encryptedWorkspace ? { queuedInput: true as const } : {}),
           // The author's signed intent covers this content without the `resume` added above.
           ...(this.deps.encryptedWorkspace && queuedItem.e2eeIntent
@@ -2928,6 +2945,8 @@ export class SessionDispatchWatcher {
       let unsubscribeLifecycle: (() => void) | undefined;
       let progressTimer: ReturnType<typeof setInterval> | null = null;
       let timer: ReturnType<typeof setTimeout> | null = null;
+      let roostCatchUpTimer: ReturnType<typeof setTimeout> | null = null;
+      const roostCatchUpAbort = new AbortController();
       const waitStartedAt = Date.now();
 
       const finish = (turn: SessionHistoryInput | null) => {
@@ -2935,6 +2954,11 @@ export class SessionDispatchWatcher {
           return;
         }
         settled = true;
+        roostCatchUpAbort.abort();
+        if (roostCatchUpTimer) {
+          clearTimeout(roostCatchUpTimer);
+          roostCatchUpTimer = null;
+        }
         if (timer) {
           clearTimeout(timer);
         }
@@ -3126,6 +3150,37 @@ export class SessionDispatchWatcher {
       // Close the check-to-subscribe race, then let CRDT readiness feed the
       // same coordinator. The recovery timeout covers this entire preflight;
       // neither join retries nor waitUntilSynced extend it.
+      let roostCatchUpAttempt = 0;
+      const scheduleRoostCatchUp = (delayMs: number) => {
+        if (
+          settled ||
+          !isActive() ||
+          roostCatchUpAbort.signal.aborted ||
+          sessionDoc.historyBackend !== 'roost' ||
+          !sessionDoc.syncRoostHistory
+        ) {
+          return;
+        }
+        if (roostCatchUpTimer) clearTimeout(roostCatchUpTimer);
+        roostCatchUpTimer = SessionDispatchWatcher.setUnrefTimeout(() => {
+          roostCatchUpTimer = null;
+          if (settled || !isActive() || roostCatchUpAbort.signal.aborted) return;
+          void sessionDoc
+            .syncRoostHistory?.({ timeoutMs: 2_000, signal: roostCatchUpAbort.signal })
+            .catch(() => false)
+            .finally(() => {
+              if (settled || !isActive() || roostCatchUpAbort.signal.aborted) return;
+              requestTurnCheck();
+              const rawDelay = Math.min(2_000, 100 * 2 ** Math.min(roostCatchUpAttempt, 8));
+              roostCatchUpAttempt += 1;
+              scheduleRoostCatchUp(rawDelay + Math.floor(Math.random() * Math.min(250, rawDelay)));
+            });
+        }, delayMs);
+      };
+      if (sessionDoc.historyBackend === 'roost') {
+        sessionDoc.wakeRoostHistory?.();
+        scheduleRoostCatchUp(0);
+      }
       requestTurnCheck();
       void (async () => {
         try {
@@ -3394,21 +3449,35 @@ export class SessionDispatchWatcher {
           awaitingStart &&
           this.deps.executionService.isInboxInputEnded?.(meta.id, entry.id)
         ) {
-          /** The ended input is never admitted again; settle the turn so a surviving processingUserMsgId cannot keep Path 3 re-selecting it. */
-          await backend.applyHistoryAction({
-            kind: 'user-status',
-            turnId: entry.id,
-            status: 'failed',
-          });
-          entry.status = 'failed';
-          canceledInput = true;
-          if (meta.processingUserMsgId === entry.id) {
-            await this.deps.workspaceDocument.repo.upsertDocMeta?.(getSessionRoomId(meta.id), {
-              lastHandledUserMsgId: entry.id,
-              lastFailedUserMsgId: entry.id,
-              processingUserMsgId: undefined,
+          const continued =
+            (await this.deps.executionService.continueInterruptedTurn?.(
+              meta.id,
+              sessionDoc,
+              entry.id
+            )) ?? false;
+          if (continued) {
+            entry.status = 'canceled';
+            canceledInput = true;
+            if (meta.processingUserMsgId === entry.id) {
+              meta.processingUserMsgId = undefined;
+            }
+          } else {
+            /** The ended input is never admitted again; settle the turn so a surviving processingUserMsgId cannot keep Path 3 re-selecting it. */
+            await backend.applyHistoryAction({
+              kind: 'user-status',
+              turnId: entry.id,
+              status: 'failed',
             });
-            meta.processingUserMsgId = undefined;
+            entry.status = 'failed';
+            canceledInput = true;
+            if (meta.processingUserMsgId === entry.id) {
+              await this.deps.workspaceDocument.repo.upsertDocMeta?.(getSessionRoomId(meta.id), {
+                lastHandledUserMsgId: entry.id,
+                lastFailedUserMsgId: entry.id,
+                processingUserMsgId: undefined,
+              });
+              meta.processingUserMsgId = undefined;
+            }
           }
         }
       }

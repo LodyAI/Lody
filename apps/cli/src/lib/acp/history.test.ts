@@ -16,13 +16,13 @@ import {
   handleACPUpdateMessage,
   upsertThreadGoalInHistory,
 } from './history';
-import { ClaudeAcpAgent } from '../../../../../packages/acp-extension-claude/src/acp-agent.js';
+import { ClaudeAcpAgent } from '../../../../../packages/acp-extension-claude/src/v1/acp-agent.js';
 import {
   mockSessionState,
   successfulResultMessage,
   userEcho,
   wrapQuery,
-} from '../../../../../packages/acp-extension-claude/src/tests/session-doubles.js';
+} from '../../../../../packages/acp-extension-claude/src/tests/v1/session-doubles.js';
 import { Pushable } from '../../../../../packages/acp-extension-claude/src/utils.js';
 
 const sid = (id: string) => id as SessionId;

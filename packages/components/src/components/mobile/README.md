@@ -42,7 +42,8 @@ directory index. Stories: `src/stories/Mobile*.stories.tsx`.
 
 The home list's Status grouping (`specs/sidebar-status-view.md#phones`) and the
 Pinned area of every grouping render the shared `buildStatusViewLayout` from
-`@lody/shared`; nothing here sorts or classifies those rows.
+`@lody/shared`; nothing here sorts or classifies those rows. Later and Settled
+headings show the conversation count. Activity indicators appear on the rows.
 
 - `mobile-status-view.ts` maps list rows onto the shared layout input. A row's
   `readOnly` (the session-management guard's predicate) and a read-only member

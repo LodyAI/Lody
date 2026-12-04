@@ -8,11 +8,13 @@ reader needs to place a change.
 Protocol reference: context/acp-protocol.md. Per-agent edit-payload quirks:
 context/acp-agent-edit-evidence.md. Adapter source repositories and builtin provenance:
 [apps/cli/AGENTS.md](../../AGENTS.md). Where updates go after they arrive:
-context/message-flow.md "Upstream".
+context/message-flow.md "Upstream". V2-native domain core, 1-RTT Detachable Stream Valve negotiation, P1 > P2 > P3 capability routing, and out-of-process `mcp/message` bridging: [ACP v2 dual-driver architecture](../../../../.agents/notes/implemented/architecture/2026-12-01-acp-v2-dual-driver-architecture.md).
 
 | Boundary           | Owner                                                                    | Responsibility                                                                             |
 | ------------------ | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------ |
 | ACP connection     | [AgentClient](agent-client.ts)                                           | Negotiates capabilities, tracks raw requests, and classifies steer evidence.               |
+| Session runtime    | [AgentSessionRuntime](runtime/session-runtime.ts), [Legacy facade](runtime/legacy-facade.ts) | Native Effect v4 L3 state, `SubscriptionRef` activity, `Clock` deadlines/retries, single-active-turn tracking, and atomic unblock-before-join shutdown. |
+| Protocol drivers   | [V2 driver](drivers/v2/v2-driver.ts), [V1 driver](drivers/v1/v1-driver.ts), [Negotiation valve](drivers/negotiate-connection.ts), [Extensions](drivers/extensions/lody-extensions.ts) | Isolates `@agentclientprotocol/sdk` V2/V1 wire connections, detachable stream negotiation with version caching, shared wire codecs, V1 quirks, and `_lody/*` / `ai.lody/*` extensions. |
 | Process startup    | [Runner](acp-runner.ts)                                                  | Spawns agents under the shared startup gate.                                               |
 | Runtime resolution | [Managed runtimes](managed-agent-runtime.ts)                             | Resolves pinned distributions and verifies their artifacts.                                |
 | Codex credentials  | [Profiles](codex-profile-store.ts), [broker](codex-credential-broker.ts) | Host-bound homes and vault generations; redirect-denying user-side API requests.           |
@@ -37,15 +39,15 @@ context/message-flow.md "Upstream".
   `newSession`/`loadSession` share `acp-session-start-gate.ts`.
 - `acp-session-start-gate.ts` — process-wide start semaphore used by
   `Session.createAgent`, `startLocalAcpAgent`, and history-catalog ACP spawn.
-- `setting.ts` — launch resolution for every agent kind, including Sorbet's floating
-  `@sorbetai/acp@alpha` through the isolated npx cache. npm revalidates its tag with
-  a five-second fetch timeout and no fetch retries; network errors can retry a ready
-  tagged install offline. A cold offline install can still fail. The tag is not a
-  capability version: capability refresh probes again because the version is unknown,
-  and the stamped source version reports the installed build when the npx cache can name
-  it, falling back to the tag when it cannot. Its state lives at `<LodyDataDir>/sorbet`:
-  the agent owns that store's format, atomicity and migration, so Lody never parses,
-  rewrites, exports or previews it.
+- `setting.ts` — launch resolution for every agent kind. Sorbet runs the installed
+  `@sorbetai/acp@0.1.0-alpha.34` Node stdio entry with Lody's packaged Node runtime.
+  Missing artifacts fail with reinstall guidance; launch never downloads a substitute.
+  Desktop and SEA staging include its isolated production and peer dependency closure.
+  Desktop packaging stages the target esbuild executable at its declared exact version;
+  this is a build-time operation, never a launch-time download. ACP initialization,
+  not the connector package version, identifies a reused running service; capabilities
+  are always probed. Execution and Control share `<LodyDataDir>/sorbet`; Sorbet owns
+  its format and migration, so Lody never parses or rewrites its stores.
   The `dimcode acp` builtin is user-installed. Users manage Dimcode installation and versions; Lody disables
   upstream auto-update in its child process and never downloads a fallback. Credentials
   remain in Dimcode's own configuration or provider environment. Refresh capabilities
@@ -55,14 +57,16 @@ context/message-flow.md "Upstream".
   contracts ([decision and ablations](../../../../.agents/notes/implemented/feature/2026-09-30-builtin-devin.md)).
   [Sorbet authentication and control](../../../../.agents/notes/implemented/feature/2026-11-02-sorbet-acp-authentication.md)
   sends interactive sign-in, credential metadata, logout, Provider mutations, model refresh,
-  and model catalog reads directly through `@sorbetai/control@alpha` against the same
-  `<LodyDataDir>/sorbet` directory. The existing protected Machine RPC interaction stream carries
-  prompts and progress, but no temporary ACP process or duplicate management abstraction sits
-  between the handler and Sorbet. The daemon still verifies the local Provider identity and
-  ignores stored launch overrides. Account management is also available through signed E2EE
-  owned execution when the target advertises `sorbetCredentialsRemote`; the target verifies the
-  signer belongs to its owner's membership. Metadata lists saved credential types, not account
-  identities, remote validity or environment-provided credentials.
+  and model catalog reads directly through `@sorbetai/control@0.1.0-alpha.34` against the same
+  `<LodyDataDir>/sorbet` directory. Authentication prompts and progress still use the protected
+  Machine RPC interaction stream, but no temporary ACP process or duplicate management abstraction
+  sits between the handler and Sorbet. The daemon verifies the local Provider identity and ignores
+  stored launch overrides. Remote management in encrypted workspaces uses signed E2EE owned
+  execution when the target advertises `sorbetCredentialsRemote`; the target verifies the signer
+  belongs to its owner's membership. In ordinary shared workspaces, any workspace member can use
+  the explicit `machine/sorbet-control` allowlist. Its DTOs are sealed to one-time target keys before
+  entering the shared stream. Metadata lists saved credential types, not account identities,
+  remote validity or environment-provided credentials.
 - `deepseek-harness-runtime.ts` — Provider-scoped Harness homes, atomic host bundles,
   and npx launch wrapper around the `packages/acp-extension-dsh` submodule. DSH uses
   a supported standalone Node from the final launch PATH in the target working directory.
@@ -114,7 +118,7 @@ status must retain the distinction between an absent file and an unreadable one.
 ### Grok permission handling
 
 Grok's TUI combines the runtime YOLO setting with client-side `AllowOnce` responses.
-`lody-acp-extension.ts` owns this compatibility rule for builtin Grok only;
+`drivers/v1/quirks/v1-provider-quirks.ts` owns this V1 compatibility rule for builtin Grok only;
 `agent-client.ts` evaluates it against the accepted session config and exposes config
 subscriptions. `MessageHandler` persists the selected outcome in the existing permission
 history. Enabling Always Approve also drains already waiting requests and clears their UI
@@ -167,6 +171,23 @@ persisted configuration. The same reader continues recovering independently, and
 later load after its baseline uses ordinary reads without the cold warning. Existing
 startup owners retain process and relay cleanup. Other configuration diagnostics
 remain best effort. Empty selections skip the catalog entirely.
+
+Each load also returns an in-memory mount record. Its SHA-256 fingerprint covers, per
+selected ID, the catalog row's name, transport and connection, and the connection after
+`${VAR}` and passthrough resolution under the owner-only environment rule. Beside it, the
+record keeps each server's local credential revision, which `McpAuthenticationLegacy`
+advances on user-initiated configure, completed sign-in, sign-out, and whenever those
+close one of the CLI account's live relays even if the vault write then fails (never on
+token refresh). Only the CLI account's own turns observe revisions, because only they
+mount local credentials.
+`AgentClient` reports the record when a provider session starts, and for edit-and-resend
+only when the prepared candidate is adopted. Before the next prompt or steer, and again
+after a starting session becomes ready, session execution compares revisions first, then
+the fingerprint recomputed from the local catalog replica; a difference retires the ACP
+even when the selected IDs are unchanged. A changed revision retires it even when the
+catalog is unreadable; otherwise an unreadable catalog keeps the mounted servers, and a
+start that read no catalog records an unknown fingerprint, so the next readable catalog
+replaces it. The record hashes resolved secrets and is never persisted, synced or logged.
 
 ### Steer delivery classification
 
@@ -495,6 +516,14 @@ Builtin Codex always uses `title-generator.ts`, including with an old title capa
 cache. Its Provider settings expose title configuration; absent a non-empty override,
 the isolated session selects `gpt-5.6-luna`, low reasoning, and full access. Unsupported
 requested options fail to the existing prompt-derived fallback. The bundled adapter
+
+On-demand title regeneration (`session/generate-title`) reuses the same isolated scratch ACP
+session path for every provider, even when the provider owns built-in first-turn titles. It
+reads recent user/assistant turns via `selectRecentTitleHistoryPositions`, strips thinking and
+internal instructions, redacts token-like values, forwards `userExplicitEnv`, aborts promptly on
+caller cancellation or RPC deadline expiry, returns the candidate title without writing
+`SessionMeta` or touching `SessionManager`, and returns a structured failure rather than falling
+back to raw history text.
 has no automatic generator, so neither the main nor title session starts an extra
 naming turn. Main conversation settings and Provider authentication are preserved.
 After startup, Codex title configuration and prompting have a five-minute deadline;

@@ -10,11 +10,8 @@ import {
   type WorkspaceRecoveryInput
 } from '@lody/e2ee-core'
 import {
-  MAX_VAULT_PASSWORD_GENERATIONS,
   getCommittedEpochStagingKey,
   hashRecordBytes,
-  parseRecoveryFile,
-  passwordWrapEntryId,
   type DeviceSigner
 } from '@lody/e2ee-core/protocol'
 import { E2eePasskeyCancelled, type E2eePasskeyPort } from '@lody/platform/e2ee-passkey'
@@ -33,12 +30,26 @@ import {
   type VaultWorkspaceRestoreResult
 } from '@lody/e2ee-client/recovery-restore'
 import {
-  abandonVaultReplacement,
+  abandonAccountVaultReplacementWorkflow,
+  continueAccountVaultReplacementWorkflow,
+  createVaultWithVerifiedFile,
+  isVaultWorkspaceAccessLoss,
   planVaultReplacement,
+  readVaultMethods,
   recoveryFetchEnvelope,
   recoverySubmitOriginal,
-  replaceAccountVault,
+  replaceAccountVaultOneStep,
+  syncVaultMethodsSummary,
+  type RecoveryVaultReplacement,
+  type VaultReplacementCreate,
+  type VaultReplacementUnlock,
   type VaultReplacementWorkspace
+} from '@lody/e2ee-client/vault-replacement'
+export type {
+  RecoveryVaultMethodsSummary,
+  RecoveryVaultReplacement,
+  VaultReplacementCreate,
+  VaultReplacementUnlock
 } from '@lody/e2ee-client/vault-replacement'
 import {
   removeVaultPasswordGuarded,
@@ -150,135 +161,21 @@ const vaults = (io: RecoveryVaultIo) =>
     )
   )
 
-/** Summary of unlock methods known for the current account vault without holding V. */
-export interface RecoveryVaultMethodsSummary {
-  readonly hasFile: boolean
-  readonly hasPassword: boolean
-  readonly hasPasskey: boolean | null
-}
-
-const methodsSummaryKey = (vaultId: string) => `vault-v1/${vaultId}/methods-summary`
-
-const parseMethodsSummary = (
-  raw: Uint8Array | null
-): {
-  readonly revision: number
-  readonly hasPasskey: boolean
-  readonly hasPassword: boolean
-} | null => {
-  if (!raw) return null
-  try {
-    const value: unknown = JSON.parse(new TextDecoder().decode(raw))
-    if (
-      typeof value !== 'object' ||
-      value === null ||
-      Array.isArray(value) ||
-      !('revision' in value) ||
-      !('hasPasskey' in value) ||
-      !('hasPassword' in value) ||
-      typeof value.revision !== 'number' ||
-      typeof value.hasPasskey !== 'boolean' ||
-      typeof value.hasPassword !== 'boolean'
-    )
-      return null
-    return {
-      revision: value.revision,
-      hasPasskey: value.hasPasskey,
-      hasPassword: value.hasPassword
-    }
-  } catch {
-    return null
-  }
-}
-
-const syncVaultMethodsSummary = (vault: RecoveryVault) =>
-  Effect.gen(function* () {
-    const local = yield* RecoveryVaultLocalStore
-    const current = yield* vault.readIndex()
-    const encoded = new TextEncoder().encode(
-      JSON.stringify({
-        revision: current.header?.revision ?? -1,
-        hasPasskey: (current.value.passkeys?.length ?? 0) > 0,
-        hasPassword: current.value.password !== undefined
-      })
-    )
-    const key = methodsSummaryKey(vault.vaultId)
-    const before = yield* local.read(key)
-    yield* Effect.ignore(local.compareAndSwap(key, before, encoded))
-  })
-
-const readVaultMethods = (input: {
-  readonly vaultId: string
-  readonly store: RecoveryVaultStore['Service']
-  readonly local: RecoveryVaultLocalStore['Service']
-}): Effect.Effect<RecoveryVaultMethodsSummary, unknown> =>
-  Effect.gen(function* () {
-    const hasFile = (yield* input.store.readEntry(input.vaultId, input.vaultId)) !== null
-    const summary = parseMethodsSummary(yield* input.local.read(methodsSummaryKey(input.vaultId)))
-    const remoteIndex =
-      typeof input.store.readIndex === 'function'
-        ? yield* input.store.readIndex(input.vaultId)
-        : null
-    const remoteRevision = remoteIndex?.revision ?? -1
-    if (summary !== null && summary.revision === remoteRevision) {
-      return {
-        hasFile,
-        hasPassword: summary.hasPassword,
-        hasPasskey: summary.hasPasskey
-      }
-    }
-    const slots = yield* Effect.all(
-      Array.from({ length: MAX_VAULT_PASSWORD_GENERATIONS }, (_, generation) =>
-        Effect.gen(function* () {
-          const entryId = passwordWrapEntryId(input.vaultId, generation)
-          const entry = yield* input.store.readEntry(input.vaultId, entryId)
-          return entry ? entryId : null
-        })
-      )
-    )
-    const hasPassword = slots.some((entryId) => entryId !== null)
-    return {
-      hasFile,
-      hasPassword,
-      hasPasskey: summary?.hasPasskey ?? null
-    }
-  })
-
-/** Save a new vault's file, then upload it. `beforeUpload` runs with the saved file. */
 const createVaultWithSavedFile = (
   io: RecoveryVaultIo & {
     readonly locator: string
     readonly persist: (file: Uint8Array) => Effect.Effect<Uint8Array, unknown>
-    readonly beforeUpload?: (file: Uint8Array) => Effect.Effect<void, unknown>
+    readonly beforeUpload?: (vaultId: string) => Effect.Effect<void, unknown>
   }
 ) =>
   Effect.gen(function* () {
-    const service = yield* RecoveryVaults
-    let saved: Uint8Array = new Uint8Array()
-    return yield* Effect.gen(function* () {
-      const created = yield* service.create({
-        locator: io.locator,
-        persistFile: (file) =>
-          io.persist(new Uint8Array(file)).pipe(
-            Effect.flatMap((read) => {
-              saved = read
-              return read.length === file.length && read.every((byte, i) => byte === file[i])
-                ? Effect.void
-                : Effect.fail({ code: 'storage' })
-            }),
-            Effect.flatMap(() => io.beforeUpload?.(saved) ?? Effect.void)
-          )
-      })
-      created.recoveryFile.fill(0)
-      const reopened = yield* service.open({
-        recoveryFile: new Uint8Array(saved),
-        locator: io.locator
-      })
-      if (reopened.vaultId !== created.vault.vaultId)
-        return yield* Effect.fail({ code: 'authentication' })
-      yield* syncVaultMethodsSummary(reopened)
-      return { vaultId: reopened.vaultId }
-    }).pipe(Effect.ensuring(Effect.sync(() => saved.fill(0))))
+    const reopened = yield* createVaultWithVerifiedFile({
+      locator: io.locator,
+      persist: io.persist,
+      ...(io.beforeUpload ? { beforeUpload: io.beforeUpload } : {})
+    })
+    yield* syncVaultMethodsSummary(reopened)
+    return { vaultId: reopened.vaultId }
   })
 
 /**
@@ -332,12 +229,16 @@ export const createAccountRecoveryVaultWithPasskey = (
             label: verifiedLabel
           })
       })
-      yield* syncVaultMethodsSummary(created.vault)
+      yield* syncVaultMethodsSummary(created.vault, {
+        revision: 0,
+        hasPasskey: true,
+        hasPassword: false
+      })
       return { vaultId: created.vault.vaultId }
     }).pipe(Effect.provide(vaults(io)))
   )
 
-/** Create the account vault with an Argon2id password wrap and prove reopening it through the wire. */
+/** Create the account vault with an Argon2id password wrap and prove readback through the wire. */
 export const createAccountRecoveryVaultWithPassword = (
   io: RecoveryVaultIo & {
     readonly locator: string
@@ -355,28 +256,14 @@ export const createAccountRecoveryVaultWithPassword = (
         password: io.password,
         ...(io.kdf ? { kdf: io.kdf } : {})
       })
-      const reopened = yield* service.openWithPassword({
-        vaultId: created.vault.vaultId,
-        locator: io.locator,
-        password: io.password
+      yield* syncVaultMethodsSummary(created.vault, {
+        revision: 0,
+        hasPasskey: false,
+        hasPassword: true
       })
-      if (reopened.vaultId !== created.vault.vaultId)
-        return yield* Effect.fail({ code: 'authentication' })
-      yield* syncVaultMethodsSummary(reopened)
-      return { vaultId: reopened.vaultId }
+      return { vaultId: created.vault.vaultId }
     }).pipe(Effect.provide(vaults(io)))
   )
-
-/** The service's replacement bookkeeping. It never decides trust. */
-export interface RecoveryVaultReplacement {
-  readonly state: () => Effect.Effect<
-    { readonly current: string | null; readonly replacing: string | null },
-    unknown
-  >
-  readonly reserve: (vaultId: string) => Effect.Effect<void, unknown>
-  readonly finish: (oldVaultId: string, newVaultId: string) => Effect.Effect<void, unknown>
-  readonly abandon: (vaultId: string) => Effect.Effect<void, unknown>
-}
 
 /**
  * Start a whole-vault replacement: save a new file, reserve its vault, then upload.
@@ -397,15 +284,7 @@ export const beginAccountVaultReplacement = (
       if (state.replacing) return yield* Effect.fail({ code: 'replacing' })
       return yield* createVaultWithSavedFile({
         ...io,
-        beforeUpload: (file) =>
-          Effect.try({
-            try: () => {
-              const parsed = parseRecoveryFile(file)
-              parsed.unlock.fill(0)
-              return parsed.vaultId
-            },
-            catch: () => ({ code: 'invalid-input' })
-          }).pipe(Effect.flatMap(io.replacement.reserve))
+        beforeUpload: io.replacement.reserve
       })
     }).pipe(Effect.provide(vaults(io)))
   )
@@ -458,6 +337,15 @@ export const recoveryReplacementPlan = (
         state.current !== null && typeof io.store?.readEntry === 'function'
           ? yield* readVaultMethods({ vaultId: state.current, store: io.store, local })
           : undefined
+      const replacingMethods =
+        state.replacing !== null && typeof io.store?.readEntry === 'function'
+          ? yield* readVaultMethods({
+              vaultId: state.replacing,
+              store: io.store,
+              local,
+              isReplacing: true
+            })
+          : undefined
       // One workspace whose identity cannot be read right now (a removal still erasing, a
       // busy lease, a failed close) is shown as unknown and not acted on; it must not take
       // the whole plan, and with it every other workspace's controls, down with it.
@@ -507,6 +395,7 @@ export const recoveryReplacementPlan = (
         replaceable: state.current !== null,
         replacing: state.replacing !== null,
         ...(methods ? { methods } : {}),
+        ...(replacingMethods ? { replacingMethods } : {}),
         ...plan
       }
     }).pipe(Effect.provide(vaults(io)))
@@ -552,53 +441,82 @@ const submitFor = (target: RecoveryWorkspaceTarget) =>
     refresh: target.refresh
   })
 
+const openWorkspaceTargets = <T extends object>(
+  targets: readonly RecoveryWorkspaceTarget[],
+  openTarget: (target: RecoveryWorkspaceTarget) => Effect.Effect<T, unknown, Scope.Scope>
+) =>
+  Effect.gen(function* () {
+    const workspaces: Array<{ readonly name: string } & T> = []
+    for (const target of targets) {
+      const opened = yield* Effect.result(openTarget(target))
+      if (Result.isFailure(opened)) {
+        if (isVaultWorkspaceAccessLoss(opened.failure)) continue
+        return yield* Effect.fail(opened.failure)
+      }
+      workspaces.push({ name: target.name, ...opened.success })
+    }
+    return workspaces
+  })
+
+const openReplacementWorkspaces = (
+  targets: readonly RecoveryWorkspaceTarget[],
+  vault: RecoveryVault,
+  local: RecoveryVaultLocalStore['Service']
+) =>
+  openWorkspaceTargets(targets, (target) =>
+    target.owner({
+      vault,
+      local,
+      submitOriginal: submitFor(target),
+      fetchCurrentEnvelope: recoveryFetchEnvelope(target)
+    })
+  )
+
 /**
- * Finish a replacement from its new file: each workspace passes a real envelope test,
- * then old Rs are revoked, then the new vault becomes current. Rerunning resumes.
+ * One-step whole-vault replacement: reserve and create a password, passkey or file vault,
+ * prove every covered workspace, revoke old Rs and retire the old vault in one scope.
  */
-export const continueAccountVaultReplacement = (
+export const replaceAccountRecoveryVault = (
   io: RecoveryVaultIo & {
-    readonly file: Uint8Array
     readonly locator: string
+    readonly create: VaultReplacementCreate
     readonly compromised: boolean
     readonly replacement: RecoveryVaultReplacement
     readonly workspaces: readonly RecoveryWorkspaceTarget[]
   }
 ) =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const { current, replacing } = yield* io.replacement.state()
-      if (!current || !replacing) return yield* Effect.fail({ code: 'missing' })
-      const vault = yield* (yield* RecoveryVaults).open({
-        recoveryFile: new Uint8Array(io.file),
-        locator: io.locator
-      })
-      if (vault.vaultId !== replacing) return yield* Effect.fail({ code: 'authentication' })
-      const local = yield* RecoveryVaultLocalStore
-      const workspaces: VaultReplacementWorkspace[] = []
-      for (const target of io.workspaces)
-        workspaces.push({
-          name: target.name,
-          ...(yield* target.owner({
-            vault,
-            local,
-            submitOriginal: submitFor(target),
-            fetchCurrentEnvelope: recoveryFetchEnvelope(target)
-          }))
-        })
-      const outcome = yield* replaceAccountVault({
-        workspaces,
-        compromised: io.compromised,
-        finish: () => io.replacement.finish(current, replacing)
-      })
-      yield* syncVaultMethodsSummary(vault)
-      return outcome
-    }).pipe(Effect.provide(vaults(io)))
-  )
+  replaceAccountVaultOneStep({
+    locator: io.locator,
+    create: io.create,
+    compromised: io.compromised,
+    replacement: io.replacement,
+    openWorkspaces: (vault, local) => openReplacementWorkspaces(io.workspaces, vault, local)
+  }).pipe(Effect.provide(vaults(io)))
 
 /**
- * Give up an unfinished replacement. This works without the new file: each workspace's
- * journal names the new R, which is revoked before the vault retires.
+ * Finish a replacement from its new unlock method (file, passkey or password): each
+ * workspace passes a real envelope test, then old Rs are revoked, then the new vault
+ * becomes current. Rerunning resumes.
+ */
+export const continueAccountVaultReplacement = (
+  io: RecoveryVaultIo & {
+    readonly locator: string
+    readonly compromised: boolean
+    readonly replacement: RecoveryVaultReplacement
+    readonly workspaces: readonly RecoveryWorkspaceTarget[]
+  } & ({ readonly unlock: VaultReplacementUnlock } | { readonly file: Uint8Array })
+) =>
+  continueAccountVaultReplacementWorkflow({
+    locator: io.locator,
+    unlock: 'unlock' in io ? io.unlock : { method: 'file', file: io.file },
+    compromised: io.compromised,
+    replacement: io.replacement,
+    openWorkspaces: (vault, local) => openReplacementWorkspaces(io.workspaces, vault, local)
+  }).pipe(Effect.provide(vaults(io)))
+
+/**
+ * Give up an unfinished replacement. This works without the new vault secret: each
+ * workspace's journal names the new R, which is revoked before the vault retires.
  */
 export const abandonAccountVaultReplacement = (
   io: RecoveryVaultIo & {
@@ -606,30 +524,17 @@ export const abandonAccountVaultReplacement = (
     readonly workspaces: readonly RecoveryWorkspaceTarget[]
   }
 ) =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const { replacing } = yield* io.replacement.state()
-      if (!replacing) return { outcome: 'None' as const }
-      const local = yield* RecoveryVaultLocalStore
-      const workspaces: {
-        readonly name: string
-        readonly revokeOwnRecoveryDevice: () => Effect.Effect<{ readonly outcome: string }, unknown>
-      }[] = []
-      for (const target of io.workspaces)
-        workspaces.push({
-          name: target.name,
-          ...(yield* target.abandonOwner({
-            vaultId: replacing,
-            local,
-            submitOriginal: submitFor(target)
-          }))
+  abandonAccountVaultReplacementWorkflow({
+    replacement: io.replacement,
+    openAbandonWorkspaces: (vaultId, local) =>
+      openWorkspaceTargets(io.workspaces, (target) =>
+        target.abandonOwner({
+          vaultId,
+          local,
+          submitOriginal: submitFor(target)
         })
-      return yield* abandonVaultReplacement({
-        workspaces,
-        abandon: () => io.replacement.abandon(replacing)
-      })
-    }).pipe(Effect.provide(vaults(io)))
-  )
+      )
+  }).pipe(Effect.provide(vaults(io)))
 
 /**
  * How a vault opens: the recovery file, a passkey ceremony, or a recovery password.

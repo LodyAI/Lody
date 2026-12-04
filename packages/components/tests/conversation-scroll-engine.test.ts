@@ -142,6 +142,9 @@ describe('native touch layout growth', () => {
       if (action === 'top') {
         sim.nativeScroll(0);
         sim.frame();
+        sim.settle();
+        expect(sim.contentTop).toBe(-176);
+        sim.task(() => sim.controller.onScrollEnd());
       }
       if (action === 'jump') sim.task(() => sim.controller.jumpToIndex(20));
       if (action === 'follow') sim.task(() => sim.controller.scrollToBottom());
@@ -159,23 +162,342 @@ describe('native touch layout growth', () => {
     }
   );
 
-  it('compensates shrinkage immediately with a positive shift already pending', () => {
+  /** A shrink shift leaves empty space above the first row; the reader must never see it. */
+  const gapVisible = (sim: ScrollSim) =>
+    sim.contentTop > 24 && sim.readScrollTop() < sim.contentTop;
+
+  it('keeps native offsets and reading lines when rows above shrink, then absorbs the shift at scrollend', () => {
     const sim = readingFling();
-    sim.render(sim.rows.map((row, i) => (i === 35 ? { ...row, height: 300 } : row)));
-    sim.settle();
     const top = sim.readScrollTop();
     const line = sim.screenTop('t40');
-    sim.render(sim.rows.map((row, i) => (i === 35 ? { ...row, height: 150 } : row)));
+    sim.render(sim.rows.map((row, i) => (i === 35 ? { ...row, height: 40 } : row)));
     sim.settle();
-    expect(sim.readScrollTop()).toBe(top - 150);
+    expect(sim.writes).toEqual([]);
+    expect(sim.readScrollTop()).toBe(top);
     expect(sim.screenTop('t40')).toBe(line);
+    expect(sim.contentTop).toBe(84);
+    expect(gapVisible(sim)).toBe(false);
     expectHealthy(sim);
     sim.task(() => sim.controller.onScrollEnd());
     sim.settle();
     expect(sim.contentTop).toBe(24);
+    expect(sim.readScrollTop()).toBe(top - 60);
     expect(sim.screenTop('t40')).toBe(line);
     expectHealthy(sim);
   });
+
+  it('nets growth and shrinkage during one fling without writing the native offset', () => {
+    const sim = readingFling();
+    const top = sim.readScrollTop();
+    const line = sim.screenTop('t40');
+    sim.render(sim.rows.map((row, i) => (i === 35 ? { ...row, height: 300 } : row)));
+    sim.settle();
+    sim.render(sim.rows.map((row, i) => (i === 35 ? { ...row, height: 150 } : row)));
+    sim.settle();
+    sim.render(sim.rows.map((row, i) => (i === 36 ? { ...row, height: 20 } : row)));
+    sim.settle();
+    expect(sim.writes).toEqual([]);
+    expect(sim.readScrollTop()).toBe(top);
+    expect(sim.screenTop('t40')).toBe(line);
+    expect(sim.contentTop).toBe(54);
+    expectHealthy(sim);
+    sim.task(() => sim.controller.onScrollEnd());
+    sim.settle();
+    expect(sim.contentTop).toBe(24);
+    expect(sim.readScrollTop()).toBe(top - 30);
+    expect(sim.screenTop('t40')).toBe(line);
+    expectHealthy(sim);
+  });
+
+  it('keeps an upward fling through over-estimated history alive until it nears the top', () => {
+    const sim = new ScrollSim(
+      turnRows(
+        80,
+        () => 200,
+        () => 300
+      ),
+      V
+    );
+    sim.setContentShift = (shift: number) => {
+      sim.contentTop = 24 - shift;
+    };
+    sim.render();
+    sim.settle();
+    sim.task(() => sim.controller.jumpToIndex(70));
+    sim.settle();
+    sim.controller.setTouchActive(true);
+    sim.controller.release('touch-up');
+    sim.nativeScroll(sim.top - 120);
+    sim.frame();
+    sim.controller.setTouchActive(false, true);
+    sim.settle();
+    sim.writes = [];
+    let shrunk = false;
+    while (sim.readScrollTop() > 0) {
+      const top = sim.readScrollTop();
+      const key = [...sim.mounted.keys()].find((k) => {
+        const y = sim.screenTop(k)!;
+        return y >= 0 && y < V;
+      })!;
+      const y = sim.screenTop(key)!;
+      sim.nativeScroll(top - 150);
+      sim.settle();
+      expect(gapVisible(sim)).toBe(false);
+      expectHealthy(sim);
+      if (sim.writes.length > 0) {
+        expect(sim.contentTop).toBe(24);
+        expect(sim.readScrollTop()).toBeLessThanOrEqual(800 + 150);
+        break;
+      }
+      if (sim.contentTop > 24) shrunk = true;
+      expect(sim.screenTop(key)).toBe(y + (top - sim.readScrollTop()));
+    }
+    expect(shrunk).toBe(true);
+    expect(sim.writes.length).toBeLessThanOrEqual(1);
+    sim.task(() => sim.controller.onScrollEnd());
+    sim.settle();
+    expect(sim.contentTop).toBe(24);
+    expectHealthy(sim);
+  });
+
+  it('absorbs a shrink shift before its gap can enter the viewport', () => {
+    const sim = readingFling();
+    sim.render(sim.rows.map((row, i) => (i === 35 ? { ...row, height: 40 } : row)));
+    sim.settle();
+    expect(sim.contentTop).toBe(84);
+    sim.nativeScroll(84 + 300);
+    sim.frame();
+    sim.settle();
+    expect(sim.contentTop).toBe(24);
+    expect(sim.readScrollTop()).toBe(84 + 300 - 60);
+    expect(gapVisible(sim)).toBe(false);
+    expectHealthy(sim);
+  });
+
+  it('writes a shrink immediately when its gap would open near the top', () => {
+    const sim = new ScrollSim(
+      turnRows(
+        80,
+        () => 100,
+        () => 100
+      ),
+      V
+    );
+    sim.setContentShift = (shift: number) => {
+      sim.contentTop = 24 - shift;
+    };
+    sim.render();
+    sim.settle();
+    sim.task(() => sim.controller.jumpToIndex(6));
+    sim.settle();
+    sim.controller.setTouchActive(true);
+    sim.controller.release('touch-up');
+    sim.nativeScroll(sim.top - 20);
+    sim.frame();
+    sim.controller.setTouchActive(false, true);
+    sim.writes = [];
+    const top = sim.readScrollTop();
+    const line = sim.screenTop('t6');
+    sim.render(sim.rows.map((row, i) => (i === 2 ? { ...row, height: 40 } : row)));
+    sim.settle();
+    expect(sim.contentTop).toBe(24);
+    expect(sim.readScrollTop()).toBe(top - 60);
+    expect(sim.screenTop('t6')).toBe(line);
+    expect(gapVisible(sim)).toBe(false);
+    expectHealthy(sim);
+  });
+});
+
+describe('iOS touch shifts: scenarios ported from TanStack Virtual (virtual-core ios-deferral, prepend-hold)', () => {
+  const rows = () =>
+    turnRows(
+      80,
+      () => 100,
+      () => 100
+    );
+  const touchSim = (initial: SimRow[], shift = true) => {
+    const sim = new ScrollSim(initial, V);
+    if (shift)
+      sim.setContentShift = (px: number) => {
+        sim.contentTop = 24 - px;
+      };
+    sim.render();
+    sim.settle();
+    return sim;
+  };
+  const drag = (sim: ScrollSim, to: number) => {
+    sim.controller.setTouchActive(true);
+    sim.controller.release('touch-up');
+    sim.nativeScroll(to);
+    sim.frame();
+    sim.settle();
+  };
+  const lift = (sim: ScrollSim) => {
+    sim.controller.setTouchActive(false, true);
+    sim.settle();
+  };
+  const fling = (sim: ScrollSim, to: number) => {
+    sim.nativeScroll(to);
+    sim.frame();
+    sim.settle();
+  };
+  const bounce = (sim: ScrollSim, elastic: number) => {
+    sim.elasticOffset = elastic;
+    sim.task(() => sim.controller.onScrollEvent());
+    sim.settle();
+  };
+  const scrollEnd = (sim: ScrollSim) => {
+    sim.task(() => sim.controller.onScrollEnd());
+    sim.settle();
+  };
+  const resize = (sim: ScrollSim, key: string, height: number) => {
+    sim.render(sim.rows.map((row) => (row.key === key ? { ...row, height } : row)));
+    sim.settle();
+  };
+
+  it('holds a change made while the finger still drags until the gesture ends', () => {
+    const sim = touchSim(rows());
+    sim.task(() => sim.controller.jumpToIndex(40));
+    sim.settle();
+    drag(sim, sim.top - 10);
+    sim.writes = [];
+    const line = sim.screenTop('t40');
+    resize(sim, 't35', 150);
+    expect(sim.writes).toEqual([]);
+    expect(sim.screenTop('t40')).toBe(line);
+    lift(sim);
+    scrollEnd(sim);
+    expect(sim.writes).toEqual([{ kind: 'by', value: 50 }]);
+    expect(sim.contentTop).toBe(24);
+    expect(sim.screenTop('t40')).toBe(line);
+    expectHealthy(sim);
+  });
+
+  it.each([40, 160])(
+    'holds a row resized to %ipx above a reader near the end without moving the end',
+    (height) => {
+      const sim = touchSim(rows());
+      drag(sim, sim.maxTop() - 50);
+      lift(sim);
+      sim.writes = [];
+      const top = sim.readScrollTop();
+      const range = sim.readScrollHeight();
+      const line = sim.screenTop('t79');
+      resize(sim, 't70', height);
+      expect(sim.writes).toEqual([]);
+      expect(sim.readScrollTop()).toBe(top);
+      expect(sim.readScrollHeight()).toBe(range);
+      expect(sim.screenTop('t79')).toBe(line);
+      scrollEnd(sim);
+      expect(sim.writes).toHaveLength(1);
+      expect(sim.readScrollTop()).toBe(top + height - 100);
+      expect(sim.screenTop('t79')).toBe(line);
+      expectHealthy(sim);
+    }
+  );
+
+  it('absorbs where a reverse fling ended and lands where immediate compensation lands', () => {
+    const run = (shift: boolean) => {
+      const sim = touchSim(rows(), shift);
+      sim.task(() => sim.controller.jumpToIndex(40));
+      sim.settle();
+      drag(sim, sim.top - 10);
+      resize(sim, 't35', 150);
+      lift(sim);
+      fling(sim, sim.top - 1010);
+      return sim;
+    };
+    const held = run(true);
+    const written = run(false);
+    const line = held.screenTop('t31');
+    scrollEnd(held);
+    scrollEnd(written);
+    expect(held.screenTop('t31')).toBe(line);
+    expect(held.contentTop).toBe(24);
+    expect(held.readScrollTop()).toBe(written.readScrollTop());
+    expect(held.screenTop('t31')).toBe(written.screenTop('t31'));
+    expectHealthy(held);
+  });
+
+  it.each([1, 2])(
+    'holds %i history prepends during a momentum bounce at the top and writes once in bounds',
+    (prepends) => {
+      const base = rows().map((row) => ({ ...row, turnIndex: row.turnIndex + 24 }));
+      const page = (prefix: string, first: number) =>
+        turnRows(
+          12,
+          () => 100,
+          () => 100,
+          prefix
+        ).map((row) => ({ ...row, turnIndex: row.turnIndex + first }));
+      const held = touchSim(base);
+      const control = touchSim(base);
+      const both = (step: (sim: ScrollSim) => void) => {
+        step(held);
+        step(control);
+        expect(held.screenTop('t0')).toBe(control.screenTop('t0'));
+        expect(held.covered()).toBe(true);
+      };
+      both((sim) => {
+        sim.task(() => sim.controller.jumpToIndex(1));
+        sim.settle();
+      });
+      both((sim) => drag(sim, 60));
+      both(lift);
+      held.writes = [];
+      both((sim) => fling(sim, 10));
+      both((sim) => fling(sim, 0));
+      both((sim) => bounce(sim, -17));
+      both((sim) => bounce(sim, -113));
+      held.render([...page('p', 12), ...held.rows]);
+      held.settle();
+      if (prepends === 2) {
+        both((sim) => bounce(sim, -91));
+        held.render([...page('q', 0), ...held.rows]);
+        held.settle();
+      }
+      expect(held.writes).toEqual([]);
+      expect(held.screenTop('t0')).toBe(control.screenTop('t0'));
+      both((sim) => bounce(sim, -40));
+      both((sim) => bounce(sim, 0));
+      expect(held.writes).toEqual([]);
+      both(scrollEnd);
+      expect(held.writes).toEqual([{ kind: 'by', value: prepends * 1200 }]);
+      expect(held.readScrollTop()).toBe(prepends * 1200);
+      expect(control.readScrollTop()).toBe(0);
+      expectHealthy(held);
+    }
+  );
+
+  it.each(['top', 'bottom'] as const)(
+    'keeps a shift through scrollend while overscrolled at the %s, then absorbs it in bounds',
+    (edge) => {
+      const sim = touchSim(rows());
+      if (edge === 'top') {
+        sim.task(() => sim.controller.jumpToIndex(3));
+        sim.settle();
+        drag(sim, sim.top - 20);
+      } else {
+        drag(sim, sim.maxTop() - 50);
+      }
+      lift(sim);
+      sim.writes = [];
+      resize(sim, edge === 'top' ? 't0' : 't70', 150);
+      const edgeTop = edge === 'top' ? 0 : sim.maxTop();
+      fling(sim, edgeTop);
+      const line = sim.screenTop(edge === 'top' ? 't3' : 't79');
+      bounce(sim, edge === 'top' ? -25 : 25);
+      scrollEnd(sim);
+      expect(sim.writes).toEqual([]);
+      expect(sim.contentTop).toBe(-26);
+      bounce(sim, 0);
+      expect(sim.writes).toHaveLength(1);
+      expect(sim.contentTop).toBe(24);
+      expect(sim.readScrollTop()).toBe(edgeTop + 50);
+      expect(sim.screenTop(edge === 'top' ? 't3' : 't79')).toBe(line);
+      expectHealthy(sim);
+    }
+  );
 });
 
 describe('following', () => {
@@ -354,6 +676,43 @@ describe('manual disclosures', () => {
       sim.settle();
       expect(screenY(sim)).toBe(hidden ? before - 96 : before);
       expect(sim.controller.mode).toBe('read');
+      expectHealthy(sim);
+    }
+  );
+
+  it.each([0, 36])(
+    'anchors an unmounted scrolled-past sticky header at targetScreenY=%s on collapse',
+    (targetScreenY) => {
+      const detailRows = Array.from({ length: 40 }, (_, i) => ({
+        key: `detail-${i}`,
+        turnId: 't-disclose',
+        turnIndex: 20,
+        itemIndex: i + 1,
+        itemIdentity: `detail:${i}`,
+        firstItemIndex: null,
+        placeholder: false,
+        fixed: null,
+        height: 80,
+      }));
+      const expandedRows = [...prefix, header, ...detailRows, ...tail];
+      const collapsedRows = [...prefix, header, ...tail];
+      const sim = new ScrollSim(expandedRows, V);
+      sim.render();
+      sim.settle();
+      // Scroll deep into the expanded body so the header row is far past overscan and unmounted.
+      sim.controller.onReaderInput(true);
+      sim.nativeScroll(sim.contentTop + 2000 + 2200);
+      sim.settle();
+      expect(sim.controller.plan().keys).not.toContain(header.key);
+      expect(screenY(sim)).toBeLessThan(-1000);
+
+      sim.task(() => sim.controller.preserveDisclosure(header.key, 0, undefined, targetScreenY));
+      sim.render(collapsedRows);
+      sim.settle();
+
+      expect(sim.controller.mode).toBe('read');
+      expect(sim.controller.plan().keys).toContain(header.key);
+      expect(screenY(sim)).toBe(targetScreenY);
       expectHealthy(sim);
     }
   );

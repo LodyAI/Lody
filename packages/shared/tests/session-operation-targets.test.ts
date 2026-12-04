@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import type { LoroRepo } from 'loro-repo';
+import { describe, expect, it, vi } from 'vitest';
+import { LoroRepo } from 'loro-repo';
 import type { SessionId } from '../src/ids';
 import type { SessionMeta } from '../src/schema';
 import { collectSessionArchiveTargets } from '../src/session-archive-targets';
@@ -126,5 +126,74 @@ describe('Session operation target ownership', () => {
         (target) => target.id
       )
     ).toEqual([tab.id, nested.id, root.id, opened.id, child.id]);
+  });
+
+  it('reads real LoroRepo targets from Flock without calling N+1 listDoc or hydrating unrelated sessions', async () => {
+    const repo = await LoroRepo.create({});
+    try {
+      const tree = mixedTree();
+      for (const meta of Object.values(tree)) {
+        await repo.upsertDocMeta(`session-${meta.id}`, { ...meta, title: `Title ${meta.id}` });
+      }
+      await repo.upsertDocMeta('session-deleted-tab', {
+        id: 'deleted-tab' as SessionId,
+        parentSessionId: tree.root.id,
+      });
+      await repo.deleteDoc('session-deleted-tab');
+
+      const flock = repo.getMeta();
+      flock.put(['e', 'session-legacy-child'], true);
+      flock.put(['m', 'session-legacy-child'], {
+        title: 'Legacy child',
+        parentSessionId: tree.root.id,
+        removedField: 'stale',
+      });
+      flock.put(['m', 'session-legacy-child', 'removedField'], 'stale');
+      flock.delete(['m', 'session-legacy-child', 'removedField']);
+
+      await repo.upsertDocMeta('session-unrelated-archived', {
+        id: 'unrelated-archived' as SessionId,
+        isArchived: true,
+        steerOperationLedger: { huge: 'payload' } as never,
+      });
+
+      const listDocSpy = vi.spyOn(repo, 'listDoc');
+      const archiveTargets = await readSessionOperationTargets(repo, tree.root.id, 'archive');
+      expect(listDocSpy).not.toHaveBeenCalled();
+      expect(archiveTargets.map((s) => s.id)).toEqual([
+        tree.root.id,
+        'legacy-child',
+        tree.tab.id,
+      ]);
+      const legacyTarget = archiveTargets.find((s) => s.id === 'legacy-child');
+      expect(legacyTarget).toMatchObject({
+        id: 'legacy-child',
+        title: 'Legacy child',
+        parentSessionId: tree.root.id,
+      });
+      expect(legacyTarget).not.toHaveProperty('removedField');
+
+      const collabTargets = await readSessionOperationTargets(
+        repo,
+        tree.fromTabChild.id,
+        'collaboration'
+      );
+      expect(listDocSpy).not.toHaveBeenCalled();
+      const baselineTargets = await readSessionOperationTargets(
+        { listDoc: repo.listDoc.bind(repo) },
+        tree.fromTabChild.id,
+        'collaboration'
+      );
+      expect(collabTargets.map((s) => s.id)).toEqual(baselineTargets.map((s) => s.id));
+      expect(collabTargets.filter((s) => s.id !== 'legacy-child')).toEqual(
+        baselineTargets.filter((s) => s.id !== 'legacy-child')
+      );
+
+      await expect(
+        readSessionOperationTargets(repo, 'deleted-tab' as SessionId, 'restore')
+      ).rejects.toThrow('Session metadata missing for deleted-tab');
+    } finally {
+      await repo.destroy();
+    }
   });
 });

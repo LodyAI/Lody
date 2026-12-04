@@ -11,8 +11,19 @@ import type {
   SorbetCustomProviderInput,
 } from '@lody/shared/local-machine-rpc';
 
-export type { SorbetHostSettings, SorbetHostSettingsUpdate };
 import type { LoroDocumentManager } from '@/lib/loro/doc';
+
+export type { SorbetHostSettings, SorbetHostSettingsUpdate };
+
+// Legacy clients strictly validate settings replies and reject new keys.
+function settingsReply(
+  { harnessFeedback, ...base }: SorbetHostSettings,
+  includeHarnessFeedback: boolean
+) {
+  return includeHarnessFeedback
+    ? { ...base, harnessFeedback: harnessFeedback ?? { enabled: false } }
+    : base;
+}
 
 /** Resolve identity on the local machine; persisted launch fields never reach this operation. */
 export function createSorbetCredentialsHandler(
@@ -35,6 +46,26 @@ export function createSorbetCredentialsHandler(
   const dataDirectory = join(getLodyDataDir(), 'sorbet');
 
   return {
+    async catalog(signal?: AbortSignal) {
+      const control = await openSorbetControl({ dataDirectory, signal });
+      try {
+        const [methods, customs] = await Promise.all([
+          control.authentication.methods({ signal }),
+          control.providers.listCustom({ signal }),
+        ]);
+        const customIds = new Set(customs.map((provider) => provider.id));
+        return {
+          credentials: [],
+          authenticationMethods: methods.map((method) => ({
+            ...method,
+            id: `sorbet:${method.providerId}:${method.type}`,
+            isCustom: customIds.has(method.providerId),
+          })),
+        };
+      } finally {
+        await control.close();
+      }
+    },
     async list(configId: AgentConfigId, signal?: AbortSignal) {
       await validate(configId);
       const control = await openSorbetControl({ dataDirectory, signal });
@@ -132,10 +163,14 @@ export function createSorbetCredentialsHandler(
       await validate(configId);
       const control = await openSorbetControl({ dataDirectory, signal });
       try {
-        await control.providers.refresh({
+        const result = await control.providers.refresh({
           ...(providerId ? { providers: [providerId] } : {}),
           signal,
         });
+        signal?.throwIfAborted();
+        if (providerId && result.errors.has(providerId)) {
+          throw new Error('Custom provider model discovery failed');
+        }
       } finally {
         await control.close();
       }
@@ -153,10 +188,10 @@ export function createSorbetCredentialsHandler(
      * Host settings live in the machine's Sorbet data directory, not on any
      * config, so they read and patch without the per-config credential check.
      */
-    async getHostSettings(signal?: AbortSignal) {
+    async getHostSettings(includeHarnessFeedback: boolean, signal?: AbortSignal) {
       const control = await openSorbetControl({ dataDirectory, signal });
       try {
-        return await control.hostSettings.get({ signal });
+        return settingsReply(await control.hostSettings.get({ signal }), includeHarnessFeedback);
       } finally {
         await control.close();
       }
@@ -164,7 +199,10 @@ export function createSorbetCredentialsHandler(
     async updateHostSettings(patch: SorbetHostSettingsUpdate, signal?: AbortSignal) {
       const control = await openSorbetControl({ dataDirectory, signal });
       try {
-        return await control.hostSettings.update(patch, { signal });
+        return settingsReply(
+          await control.hostSettings.update(patch, { signal }),
+          patch.harnessFeedback !== undefined
+        );
       } finally {
         await control.close();
       }

@@ -481,9 +481,80 @@ describe('SessionExecutionService', () => {
       mcp: ['server-a'],
       reuse: true,
     },
-  ])(
+    {
+      scenario: 'edited MCP configuration under the same ID',
+      live: true,
+      previousMcp: ['server-a'],
+      mcp: ['server-a'],
+      mounted: { fingerprint: 'stdio-config' },
+      current: { fingerprint: 'http-config' },
+    },
+    {
+      scenario: 'unchanged MCP configuration',
+      live: true,
+      previousMcp: ['server-a', 'server-b'],
+      mcp: ['server-b', 'server-a'],
+      mounted: { fingerprint: 'same-config' },
+      current: { fingerprint: 'same-config' },
+      reuse: true,
+    },
+    {
+      scenario: 'an unreadable MCP catalog',
+      live: true,
+      previousMcp: ['server-a'],
+      mcp: ['server-a'],
+      mounted: { fingerprint: 'same-config' },
+      current: { fingerprint: undefined },
+      reuse: true,
+    },
+    {
+      scenario: 'an MCP catalog that was unavailable at startup',
+      live: true,
+      previousMcp: ['server-a'],
+      mcp: ['server-a'],
+      mounted: { fingerprint: undefined },
+      current: { fingerprint: 'readable-config' },
+    },
+    {
+      scenario: 'a local sign-out while the MCP catalog is unreadable',
+      live: true,
+      previousMcp: ['server-a'],
+      mcp: ['server-a'],
+      mounted: { fingerprint: 'same-config', authRevisions: { 'server-a': 1 } },
+      current: { fingerprint: undefined, authRevisions: { 'server-a': 2 } },
+    },
+    {
+      scenario: 'an MCP configuration edited while the ACP was starting',
+      live: true,
+      starting: true,
+      previousMcp: ['server-a'],
+      mcp: ['server-a'],
+      mounted: { fingerprint: 'config-a' },
+      current: { fingerprint: 'config-b' },
+    },
+    {
+      scenario: 'an unchanged MCP configuration while the ACP was starting',
+      live: true,
+      starting: true,
+      previousMcp: ['server-a'],
+      mcp: ['server-a'],
+      mounted: { fingerprint: 'config-a' },
+      current: { fingerprint: 'config-a' },
+      reuse: true,
+    },
+  ] as Array<{
+    scenario: string;
+    live: boolean;
+    starting?: boolean;
+    memory?: { providerId: string; memoryId: string };
+    previousMcp?: string[];
+    mcp?: string[];
+    mounted?: { fingerprint: string | undefined; authRevisions?: Record<string, number> };
+    current?: { fingerprint: string | undefined; authRevisions?: Record<string, number> };
+    reuse?: boolean;
+  }>)(
     'restores ACP with frozen configuration after $scenario',
-    async ({ live, memory, previousMcp, mcp, reuse }) => {
+    async ({ live, starting, memory, previousMcp, mcp, mounted, current, reuse }) => {
       const mcpServerIds = mcp as SessionConfig['mcpServerIds'] | undefined;
       const events: string[] = [];
       const codexAuth = {
@@ -535,13 +606,26 @@ describe('SessionExecutionService', () => {
       };
 
       let retired = !live;
+      let ready = !starting;
       const oldSession = {
         ...restoredSession,
+        get acpSessionId() {
+          return ready ? ('acp-1' as ACPSessionId) : undefined;
+        },
         getMemoryBinding: () =>
           previousMcp ? undefined : { providerId: 'nowledge-mem', memoryId: 'previous' },
         getMcpServerIds: () => previousMcp as SessionConfig['mcpServerIds'],
+        ...(mounted
+          ? {
+              getMcpMount: () => ({
+                fingerprint: mounted.fingerprint,
+                authRevisions: mounted.authRevisions ?? {},
+              }),
+            }
+          : {}),
         agentClient: {
           ...agentClient,
+          isCreated: () => ready,
           prompt: async () => {
             if (!reuse) throw new Error('Old process must not receive the new prompt');
             events.push('prompt');
@@ -556,7 +640,25 @@ describe('SessionExecutionService', () => {
           retired = true;
           events.push('retire');
         },
-        getPendingSession: vi.fn(() => null),
+        getPendingSession: vi.fn(() =>
+          ready
+            ? null
+            : Promise.resolve().then(() => {
+                ready = true;
+                return oldSession;
+              })
+        ),
+        ...(current
+          ? {
+              readMcpConfigurationFingerprint: async (ids: readonly string[], userId: string) => {
+                expect([...ids]).toEqual(mcpServerIds);
+                expect(userId).toBe('user-1');
+                return current.fingerprint;
+              },
+              readMcpAuthRevisions: (ids: readonly string[]) =>
+                current.authRevisions ?? Object.fromEntries(ids.map((id) => [id, 0])),
+            }
+          : {}),
         createSession: vi.fn(async (config, agentStart) => {
           expect(retired).toBe(true);
           events.push('restore');
@@ -1623,6 +1725,118 @@ describe('SessionExecutionService', () => {
     });
   });
 
+  it('abandons an in-flight initial createSession on Stop so an unprompted acpSessionId is not persisted', async () => {
+    const sessionId = 'session-start-stop-abandon' as SessionId;
+    const userTurnId = 'user-1';
+    const turnId = `assistant:${userTurnId}`;
+    let persistedAcpSessionId: ACPSessionId | undefined;
+    const history: Array<Record<string, unknown>> = [
+      {
+        id: userTurnId,
+        role: 'user',
+        items: [{ type: 'text', text: 'first prompt' }],
+        status: 'pending',
+        read: false,
+      },
+    ];
+    const sessionDoc = withHistoryPort({
+      sessionId,
+      roomId: `session-${sessionId}`,
+      getMetaState: vi.fn(async () => ({
+        id: sessionId,
+        machineId: 'machine-1',
+        cliType: 'builtin',
+        agentType: 'codex',
+        acpSessionId: persistedAcpSessionId,
+        status: SessionStatusFactory.initializing(),
+      })),
+      getHistory: vi.fn(() => history),
+      updateHistory: vi.fn(async (updater: (prev: typeof history) => typeof history) => {
+        const next = updater(history);
+        history.splice(0, history.length, ...next);
+      }),
+      setStatus: vi.fn(async () => {}),
+      setProject: vi.fn(async () => {}),
+      setBaseBranch: vi.fn(async () => {}),
+      setACPSessionId: vi.fn(async (id: ACPSessionId) => {
+        persistedAcpSessionId = id;
+      }),
+    });
+
+    const createStarted = Promise.withResolvers<void>();
+    const releaseNewSession = Promise.withResolvers<void>();
+    const pendingCreateAbort = new AbortController();
+    const abandonPendingSessionCreate = vi.fn(() => {
+      pendingCreateAbort.abort(new Error('turn-cancelled'));
+      return true;
+    });
+    const sessionManager = {
+      getSession: vi.fn(() => null),
+      getPendingSession: vi.fn(() => null),
+      abandonPendingSessionCreate,
+      createSession: vi.fn(async () => {
+        createStarted.resolve();
+        await releaseNewSession.promise;
+        // Mirrors SessionManager.createSessionInnerWithAgent: abort before setACPSessionId.
+        pendingCreateAbort.signal.throwIfAborted();
+        await sessionDoc.setACPSessionId('codex-unmaterialized-thread' as ACPSessionId);
+        throw new Error('unexpected completion after abort');
+      }),
+      setSessionError: vi.fn(),
+      terminateSession: vi.fn(),
+      validateSessionCredentials: vi.fn(async () => 'valid'),
+    } as unknown as SessionManager;
+    const deps = createBaseDeps({
+      sessionManager,
+      beginConversationTurn: vi.fn(() => turnId),
+      workspaceDocument: {
+        repo: {
+          upsertDocMeta: vi.fn(async () => {}),
+          getDocMeta: vi.fn(async () => ({ meta: await sessionDoc.getMetaState() })),
+        },
+        getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
+        updateAcpCapabilities: vi.fn(async () => {}),
+      } as unknown as LoroDocumentManager,
+    });
+
+    const service = new SessionExecutionService(deps);
+    const startPromise = service.startSession({
+      type: 'session/create',
+      sessionId,
+      machineId: 'machine-1',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      userTurnId,
+      userId: 'user-1',
+      userName: 'User',
+      userEmail: 'user@example.com',
+      acpSessionConfig: {
+        prompt: 'first prompt',
+        cliType: 'builtin',
+        agentType: 'codex',
+      },
+    } as never);
+
+    await createStarted.promise;
+    await expect(
+      service.cancelSession({
+        type: 'session/cancel',
+        sessionId,
+        machineId: 'machine-1',
+        workspaceId: 'workspace-1' as WorkspaceId,
+        turnId,
+      })
+    ).resolves.toEqual({ success: true });
+    await startPromise;
+
+    expect(abandonPendingSessionCreate).toHaveBeenCalledWith(sessionId, 'turn-cancelled');
+    expect(pendingCreateAbort.signal.aborted).toBe(true);
+
+    releaseNewSession.resolve();
+    await Promise.resolve();
+    expect(persistedAcpSessionId).toBeUndefined();
+    expect(sessionDoc.setACPSessionId).not.toHaveBeenCalled();
+  });
+
   it('creates and starts a new session turn', async () => {
     const sessionDoc = withHistoryPort({
       getMetaState: vi.fn(async () => undefined),
@@ -2048,5 +2262,190 @@ describe('SessionExecutionService', () => {
       'turn_pre_prompt_failed',
       expect.stringContaining('Cannot switch branches with local changes')
     );
+  });
+
+  describe('deferred pendingAcpFork first-turn materialization', () => {
+    const createDeferredForkHarness = (options: {
+      sessionId: SessionId;
+      history: SessionHistoryInput[];
+      createSession: ReturnType<typeof vi.fn>;
+    }) => {
+      let priorHistory = [...options.history];
+      const sessionDoc = withHistoryPort({
+        getMetaState: vi.fn(async () => ({
+          id: options.sessionId,
+          repoFullName: 'owner/repo',
+          isArchived: false,
+          cliType: 'builtin' as const,
+          agentType: 'codex' as const,
+          pendingAcpFork: {
+            sourceAcpSessionId: 'acp-source-thread' as ACPSessionId,
+            forkSessionTurnId: 'provider-turn-42',
+          },
+        })),
+        setStatus: vi.fn(async () => {}),
+        setBaseBranch: vi.fn(async () => {}),
+        getHistory: vi.fn(() => priorHistory),
+        updateHistory: vi.fn(
+          async (updater: (prev: SessionHistoryInput[]) => SessionHistoryInput[]) => {
+            priorHistory = updater(priorHistory);
+          }
+        ),
+      });
+      const agentClient = {
+        isCreated: vi.fn(() => true),
+        cancel: vi.fn(async () => {}),
+        prompt: vi.fn(async () => ({})),
+        currentModel: undefined,
+      };
+      const makeSession = (acpSessionId: string) => ({
+        sessionId: options.sessionId,
+        acpSessionId: acpSessionId as ACPSessionId,
+        agentClient,
+        terminalManager: {} as unknown,
+        getWorkdir: () => '/tmp',
+        getGitHubCredentials: () => nativeSessionCredentials,
+        getHostWorkdir: () => '/tmp',
+        getParentSessionId: () => undefined,
+        exec: vi.fn(async () => ''),
+        terminate: vi.fn(async () => {}),
+        updateGitIdentity: vi.fn(),
+        createAgent: vi.fn(async () => acpSessionId),
+        applyExecutionPlaneLimits: vi.fn(async () => {}),
+      });
+      const buildAcpPromptBlocks = vi.fn(async () => [
+        { type: 'text' as const, text: 'follow up after fork' },
+      ]);
+      const deps = createBaseDeps({
+        sessionManager: {
+          getSession: vi.fn(() => null),
+          getPendingSession: vi.fn(() => null),
+          createSession: options.createSession,
+          setSessionError: vi.fn(),
+          terminateSession: vi.fn(),
+          validateSessionCredentials: vi.fn(async () => {}),
+        } as unknown as SessionManager,
+        workspaceDocument: {
+          repo: {
+            upsertDocMeta: vi.fn(async () => {}),
+            getDocMeta: vi.fn(async () => undefined),
+          },
+          getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
+          updateAcpCapabilities: vi.fn(async () => {}),
+        } as unknown as LoroDocumentManager,
+        buildAcpPromptBlocks,
+      });
+      const service = new SessionExecutionService(deps);
+      const runContinue = () =>
+        service.continueSession({
+          type: 'session/chat',
+          sessionId: options.sessionId,
+          machineId: 'machine-1',
+          workspaceId: 'workspace-1' as WorkspaceId,
+          project: { kind: 'github', repoFullName: 'owner/repo', branch: 'main' },
+          acpSessionConfig: {
+            prompt: 'follow up after fork',
+            cliType: 'builtin',
+            agentType: 'codex',
+          },
+          userTurnId: 'turn-first-after-fork',
+          userId: 'user-1',
+          userName: 'User',
+          userEmail: 'user@example.com',
+        });
+      return { deps, sessionDoc, buildAcpPromptBlocks, makeSession, runContinue };
+    };
+
+    const baseForkHistory: SessionHistoryInput[] = [
+      {
+        id: 'turn-origin-user',
+        role: 'user',
+        timestamp: '2026-09-08T05:30:00.000Z',
+        status: 'handled',
+        fileDiff: [],
+        items: [{ type: 'text', text: 'preserve this fork context' }],
+      },
+      {
+        id: 'turn-origin-assistant',
+        role: 'assistant',
+        timestamp: '2026-09-08T05:30:10.000Z',
+        finished: true,
+        fileDiff: [],
+        items: [{ type: 'text', text: 'context answer' }],
+      },
+      {
+        id: 'turn-first-after-fork',
+        role: 'user',
+        timestamp: '2026-09-08T05:31:00.000Z',
+        status: 'pending',
+        fileDiff: [],
+        items: [{ type: 'text', text: 'follow up after fork' }],
+      },
+    ];
+
+    it('materializes pendingAcpFork on the first continue turn without history replay', async () => {
+      const createSession = vi.fn();
+      const harness = createDeferredForkHarness({
+        sessionId: 'session-lazy-fork' as SessionId,
+        history: baseForkHistory,
+        createSession,
+      });
+      createSession.mockResolvedValueOnce(harness.makeSession('acp-forked-thread'));
+
+      await harness.runContinue();
+
+      expect(createSession).toHaveBeenCalledTimes(1);
+      expect(createSession).toHaveBeenCalledWith(
+        expect.objectContaining({ sessionId: 'session-lazy-fork', resume: true }),
+        expect.objectContaining({
+          forkSessionId: 'acp-source-thread',
+          forkSessionTurnId: 'provider-turn-42',
+        })
+      );
+      expect(harness.buildAcpPromptBlocks).toHaveBeenCalledWith(
+        expect.objectContaining({ replayPromptText: undefined })
+      );
+    });
+
+    it('falls back to history replay when deferred fork materialization fails', async () => {
+      const createSession = vi.fn();
+      const harness = createDeferredForkHarness({
+        sessionId: 'session-lazy-fork-fallback' as SessionId,
+        history: baseForkHistory,
+        createSession,
+      });
+      createSession
+        .mockRejectedValueOnce(new Error('[ACP_FORK_FAILED] source thread missing'))
+        .mockResolvedValueOnce(harness.makeSession('acp-fresh-fallback'));
+
+      await harness.runContinue();
+
+      expect(createSession).toHaveBeenCalledTimes(2);
+      expect(harness.buildAcpPromptBlocks).toHaveBeenCalledWith(
+        expect.objectContaining({
+          replayPromptText: expect.stringContaining('preserve this fork context'),
+        })
+      );
+    });
+
+    it('preserves pendingAcpFork without fallback when authentication is required', async () => {
+      const createSession = vi.fn().mockRejectedValueOnce(
+        new Error('[ACP_FORK_FAILED] Authentication required: please run /login')
+      );
+      const harness = createDeferredForkHarness({
+        sessionId: 'session-lazy-fork-auth' as SessionId,
+        history: baseForkHistory,
+        createSession,
+      });
+
+      await harness.runContinue();
+
+      expect(createSession).toHaveBeenCalledTimes(1);
+      expect(harness.deps.recordChatFailure).toHaveBeenCalledWith(
+        harness.sessionDoc,
+        'acp_auth_required',
+        expect.any(String)
+      );
+    });
   });
 });

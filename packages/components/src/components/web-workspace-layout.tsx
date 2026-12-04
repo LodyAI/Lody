@@ -19,10 +19,12 @@ import { getWebWorkspaceLayoutRootClassName, isSettingsRoute } from './workspace
 import { FocusScope } from '@/ui/focus-scope';
 import { WindowDragStrip } from '@/ui/window-drag-region';
 import { cn } from '@/lib/utils';
-import { getNavigationSidebarMinWidth } from '@/lib/boot-shell-script';
+import {
+  getNavigationSidebarDefaultWidth,
+  getNavigationSidebarMinWidth,
+} from '@/lib/boot-shell-script';
 import { CompactNavigationDialog } from './compact-navigation-dialog';
 import { WorkspaceCard } from './workspace-frame';
-import { todayFeatureEnabledAtom } from '@/atoms/settings';
 import { todayPinnedAtom } from '@/atoms/sidebar-state';
 
 const TodayPinnedColumn = lazy(async () => {
@@ -55,9 +57,8 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
   // whole workspace shell.
   const pathname = useLocation({ select: (l) => l.pathname });
   const compact = useIsCompactDesktop();
-  const todayEnabled = useAtomValue(todayFeatureEnabledAtom);
   const todayPinned = useAtomValue(todayPinnedAtom);
-  const todayColumnShown = !compact && todayEnabled && todayPinned;
+  const todayColumnShown = !compact && todayPinned;
   const division = useVerticalDivision();
   // Effective on-screen visibility: compact may auto-suppress the sidebar even
   // while the persisted preference says open — see atoms/layout-state.ts.
@@ -116,7 +117,9 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
   // that same actual width, or an old out-of-range preference leaves a gap.
   const sidebarSlideWidth = Math.min(
     Math.max(
-      sidebarLastWidth > 0 ? sidebarLastWidth : DEFAULT_DESKTOP_SIDEBAR_WIDTH,
+      sidebarLastWidth > 0
+        ? sidebarLastWidth
+        : getNavigationSidebarDefaultWidth(DEFAULT_DESKTOP_SIDEBAR_WIDTH),
       getNavigationSidebarMinWidth()
     ),
     MAX_DESKTOP_SIDEBAR_WIDTH

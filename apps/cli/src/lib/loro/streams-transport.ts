@@ -11,12 +11,15 @@ import { RepoSyncError, RepoTransportError } from 'loro-repo';
 import { registerLoroSyncErrorFormatter } from '../../utils/format-error';
 import {
   CODE_COLLAB_FILE_INDEX_FLOCK_TTL_MS,
+  createLoroStreamsWebSocketAuth,
   getLoroMetaStreamId,
   getLoroStreamIdForDocId,
   getLoroStreamsShardUrls,
   isCodeCollabFileIndexFlockDocId,
+  loroStreamsWebSocketOptions,
   isCodeCollabFileIndexSignalFlockDocId,
   LORO_STREAMS_BUCKET_ID,
+  type LoroStreamsWebSocketOptions,
   type WorkspaceId,
 } from '@lody/shared';
 import type { LoroRepo } from 'loro-repo';
@@ -72,6 +75,9 @@ export async function createCliStreamsTransport(args: {
   /** Protected content must name its dedicated bucket explicitly. */
   bucketId?: string;
   workspaceId: WorkspaceId;
+  /** Live reads and appends share one gateway WebSocket per workspace; HTTP stays the fallback. */
+  webSocketEnabled: boolean;
+  webSocketAuth?: LoroStreamsWebSocketOptions['auth'];
   tokenProvider: LoroStreamsTokenProviderLegacy;
   repo: LoroRepo;
   /** Owner bound to the manager's replica/account/content lifetime. */
@@ -133,6 +139,12 @@ export async function createCliStreamsTransport(args: {
               content.mode === 'protected'
                 ? (content.snapshotCodec ?? streamsSnapshotCodec)
                 : streamsSnapshotCodec,
+            ...loroStreamsWebSocketOptions(
+              args.webSocketEnabled,
+              gatewayBaseUrl,
+              args.workspaceId,
+              args.webSocketAuth ?? createLoroStreamsWebSocketAuth(auth)
+            ),
             baseUrl: gatewayBaseUrl,
             shardUrls: getLoroStreamsShardUrls(gatewayBaseUrl, tokenProvider.getShardHostSuffix()),
             snapshotUpload:

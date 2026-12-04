@@ -26,6 +26,12 @@ import {
   themeSpace,
 } from '../style/theme-scale.stylex';
 import { usePostHog } from '@/lib/posthog-context';
+import {
+  consumePendingOAuthLastMethod,
+  inferIsNewUser,
+  readAndClearPendingOAuth,
+  writePendingOAuth,
+} from '@/lib/oauth-return-analytics';
 import { useAtomValue, useSetAtom } from 'jotai';
 import isEmail from 'validator/lib/isEmail';
 import {
@@ -51,6 +57,7 @@ import { useKeyboardAwareScrollIntoView } from '@/hooks/use-keyboard-aware-scrol
 import { hasUsableSessionUser } from '@/hooks/stable-session-state';
 import {
   buildElectronRedirectUrl,
+  buildElectronRedirectUrlFromCookie,
   buildElectronWebLoginCallbackUrl,
   clearElectronAuthorizationCode,
   type ElectronOAuthQuery,
@@ -58,6 +65,7 @@ import {
   redirectToElectronDeepLink,
 } from '@/lib/electron-oauth';
 import { signOutWithoutRedirect } from '@/lib/auth';
+import { getSiteLocalizedUrl } from '@/lib/lody-urls';
 import { useAuthClient } from '../providers/convex-provider';
 import {
   getAppCurrentPathWithSearch,
@@ -268,86 +276,6 @@ const VERIFICATION_ERROR_KEYS: Record<string, { key: string; fallback: string }>
     fallback: "This link doesn't match the current user.",
   },
 };
-
-// OAuth is a full-page redirect away from the app, so success cannot be observed
-// inline in handleSocialLogin. We stash a short-lived marker before redirecting
-// and read it back when the provider returns the user to /login with a session.
-// Rejected firing oauth_succeeded purely on `hasRawUser`: that would also fire
-// when an already-signed-in user merely revisits /login (no OAuth round-trip).
-const OAUTH_PENDING_STORAGE_KEY = 'lody.auth.oauth_pending';
-const OAUTH_PENDING_MAX_AGE_MS = 10 * 60 * 1000;
-// Heuristic only — the authoritative is_new_user comes from better-auth on the
-// server (spec §3.5). Treat accounts created within this window as new signups.
-const OAUTH_NEW_USER_WINDOW_MS = 2 * 60 * 1000;
-
-type PendingOAuth = {
-  provider: SocialProvider;
-  login_surface: string;
-  started_at_ms: number;
-};
-
-function writePendingOAuth(marker: PendingOAuth): void {
-  if (typeof window === 'undefined') {
-    return;
-  }
-  try {
-    window.sessionStorage?.setItem(OAUTH_PENDING_STORAGE_KEY, JSON.stringify(marker));
-  } catch {
-    // sessionStorage can be unavailable (private mode / sandboxed iframe); the
-    // marker is best-effort and oauth_succeeded simply degrades to not firing.
-  }
-}
-
-function readAndClearPendingOAuth(): PendingOAuth | null {
-  if (typeof window === 'undefined') {
-    return null;
-  }
-  let raw: string | null = null;
-  try {
-    raw = window.sessionStorage?.getItem(OAUTH_PENDING_STORAGE_KEY) ?? null;
-    window.sessionStorage?.removeItem(OAUTH_PENDING_STORAGE_KEY);
-  } catch {
-    return null;
-  }
-  if (!raw) {
-    return null;
-  }
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (
-      !parsed ||
-      typeof parsed !== 'object' ||
-      typeof (parsed as PendingOAuth).provider !== 'string' ||
-      typeof (parsed as PendingOAuth).started_at_ms !== 'number'
-    ) {
-      return null;
-    }
-    const marker = parsed as PendingOAuth;
-    if (Date.now() - marker.started_at_ms > OAUTH_PENDING_MAX_AGE_MS) {
-      return null;
-    }
-    return marker;
-  } catch {
-    return null;
-  }
-}
-
-type SessionUserWithCreatedAt = { id?: string; createdAt?: string | number | Date };
-
-function inferIsNewUser(sessionUser: unknown): boolean | null {
-  if (!sessionUser || typeof sessionUser !== 'object') {
-    return null;
-  }
-  const createdAt = (sessionUser as SessionUserWithCreatedAt).createdAt;
-  if (createdAt == null) {
-    return null;
-  }
-  const createdAtMs = new Date(createdAt).getTime();
-  if (!Number.isFinite(createdAtMs)) {
-    return null;
-  }
-  return Date.now() - createdAtMs <= OAUTH_NEW_USER_WINDOW_MS;
-}
 
 function logElectronOAuthDebug(message: string, meta?: Record<string, unknown>): void {
   if (meta) {
@@ -646,7 +574,22 @@ export function LoginPage({
   useKeyboardAwareScrollIntoView(panelRef);
   const emailInputRef = useRef<HTMLInputElement | null>(null);
   const focusEmailInput = useCallback(() => {
-    emailInputRef.current?.focus({ preventScroll: true });
+    const input = emailInputRef.current;
+    if (!input) return;
+    // Never steal focus when the user already moved into the email panel during
+    // the 320ms view-slot transition (e.g. focused the password field); doing so
+    // redirects password keystrokes into the email input in plaintext.
+    const activeElement = typeof document === 'undefined' ? null : document.activeElement;
+    if (
+      activeElement &&
+      activeElement !== document.body &&
+      activeElement !== document.documentElement &&
+      (input.form?.contains(activeElement) ||
+        activeElement.closest('[data-login-panel="1"]') !== null)
+    ) {
+      return;
+    }
+    input.focus({ preventScroll: true });
   }, []);
   const loginViewedRef = useRef(false);
   const electronOAuthQuery = getElectronOAuthQuery();
@@ -658,10 +601,10 @@ export function LoginPage({
   });
   const canUseEmailPasswordLogin =
     !isElectronRendererLogin || isDevElectronEmailPasswordLoginEnabled;
-  const isChinese = i18n.resolvedLanguage?.startsWith('zh') ?? false;
+  const currentLanguage = i18n.resolvedLanguage ?? i18n.language;
   const legalLinksOrigin = getLegalLinksOrigin();
-  const termsUrl = new URL(isChinese ? '/zh/terms' : '/terms', legalLinksOrigin).toString();
-  const privacyUrl = new URL(isChinese ? '/zh/privacy' : '/privacy', legalLinksOrigin).toString();
+  const termsUrl = getSiteLocalizedUrl('/terms', currentLanguage, legalLinksOrigin);
+  const privacyUrl = getSiteLocalizedUrl('/privacy', currentLanguage, legalLinksOrigin);
   const emailAuthCallbackURL = getEmailAuthCallbackURL(electronOAuthQuery);
   const isNativeApp = isNativeAppShell();
   const {
@@ -748,7 +691,7 @@ export function LoginPage({
   useEffect(() => scheduleIdleTask(() => void preloadMainLayout().catch(() => {})), []);
 
   useEffect(() => {
-    if (loginViewedRef.current) {
+    if (!postHog || loginViewedRef.current) {
       return;
     }
     loginViewedRef.current = true;
@@ -776,9 +719,19 @@ export function LoginPage({
   // resolve the pending marker into a single oauth_succeeded event and identify
   // the now-authenticated user (spec §4.2/§4.3). is_new_user is a best-effort
   // client signal; the authoritative value comes from better-auth (spec §3.5).
+  useEffect(() => {
+    if (!canRedirectAuthenticatedUser) {
+      return;
+    }
+    const provider = consumePendingOAuthLastMethod();
+    if (provider) {
+      writeLastLoginMethod(provider);
+    }
+  }, [canRedirectAuthenticatedUser]);
+
   const oauthSucceededFiredRef = useRef(false);
   useEffect(() => {
-    if (!canRedirectAuthenticatedUser || oauthSucceededFiredRef.current) {
+    if (!postHog || !canRedirectAuthenticatedUser || oauthSucceededFiredRef.current) {
       return;
     }
     const pending = readAndClearPendingOAuth();
@@ -786,7 +739,9 @@ export function LoginPage({
       return;
     }
     oauthSucceededFiredRef.current = true;
-    writeLastLoginMethod(pending.provider);
+    if (!pending.last_method_recorded) {
+      writeLastLoginMethod(pending.provider);
+    }
     const sessionUser = session?.user;
     identifyPostHogUser(
       postHog,
@@ -935,6 +890,7 @@ export function LoginPage({
             return;
           }
 
+          readAndClearPendingOAuth();
           writeLastLoginMethod('email');
           capturePostHogEvent(postHog, 'auth/email_sign_in_succeeded', {
             login_surface: loginSurface,
@@ -1144,25 +1100,27 @@ export function LoginPage({
             // so fire success here rather than relying on the post-redirect return.
             // The session atom may not be hydrated yet, so identify by the user id
             // resolved from a fresh getSession() rather than the stale React state.
-            readAndClearPendingOAuth();
             writeLastLoginMethod(provider);
-            const refreshedSession = await authClient.getSession().catch(() => null);
-            const nativeUser =
-              refreshedSession && typeof refreshedSession === 'object'
-                ? (refreshedSession as { data?: { user?: unknown } }).data?.user
-                : undefined;
-            const nativeUserId =
-              nativeUser && typeof (nativeUser as { id?: unknown }).id === 'string'
-                ? (nativeUser as { id: string }).id
-                : undefined;
-            identifyPostHogUser(postHog, nativeUserId);
-            capturePostHogOutcome(postHog, 'auth/oauth_returned', 'success', {
-              provider,
-              login_surface: loginSurface,
-              launch_mode: detectAppLaunchMode(isElectronRenderer),
-              device_class: detectAppDeviceClass(),
-              is_new_user: inferIsNewUser(nativeUser),
-            });
+            if (postHog) {
+              readAndClearPendingOAuth();
+              const refreshedSession = await authClient.getSession().catch(() => null);
+              const nativeUser =
+                refreshedSession && typeof refreshedSession === 'object'
+                  ? (refreshedSession as { data?: { user?: unknown } }).data?.user
+                  : undefined;
+              const nativeUserId =
+                nativeUser && typeof (nativeUser as { id?: unknown }).id === 'string'
+                  ? (nativeUser as { id: string }).id
+                  : undefined;
+              identifyPostHogUser(postHog, nativeUserId);
+              capturePostHogOutcome(postHog, 'auth/oauth_returned', 'success', {
+                provider,
+                login_surface: loginSurface,
+                launch_mode: detectAppLaunchMode(isElectronRenderer),
+                device_class: detectAppDeviceClass(),
+                is_new_user: inferIsNewUser(nativeUser),
+              });
+            }
             setLoginHintCookie(true);
             replaceLocation(getRedirectTarget());
             keepNativeSignInFence = true;
@@ -1275,8 +1233,10 @@ export function LoginPage({
           query: electronOAuthQuery,
         },
       });
-      const authorizationCode =
-        result?.data?.electron_authorization_code ?? readElectronAuthorizationCode();
+      const responseAuthorizationCode = result?.data?.electron_authorization_code ?? null;
+      const cookieAuthorizationValue = responseAuthorizationCode
+        ? null
+        : readElectronAuthorizationCode();
       clearElectronAuthorizationCode();
       if (!isCurrentAccount()) {
         logElectronOAuthDebug('login page discarded transferUser result after account switch');
@@ -1287,23 +1247,30 @@ export function LoginPage({
         });
         return;
       }
-      if (!authorizationCode) {
+      const authorizationPayload = responseAuthorizationCode ?? cookieAuthorizationValue;
+      if (!authorizationPayload) {
         throw new Error('Missing Electron authorization code');
       }
 
       logElectronOAuthDebug('login page received electron authorization code from transferUser', {
-        authorizationCodeLength: authorizationCode.length,
+        authorizationCodeLength: authorizationPayload.length,
       });
       capturePostHogEvent(postHog, 'auth/electron_session_transfer_succeeded', {
         login_surface: loginSurface,
         launch_mode: detectAppLaunchMode(isElectronRenderer),
       });
       setElectronHandoffUrl(
-        buildElectronRedirectUrl(
-          authorizationCode,
-          electronOAuthQuery.state,
-          electronOAuthQuery.desktop_channel
-        )
+        responseAuthorizationCode
+          ? buildElectronRedirectUrl(
+              responseAuthorizationCode,
+              electronOAuthQuery.state,
+              electronOAuthQuery.desktop_channel
+            )
+          : buildElectronRedirectUrlFromCookie(
+              cookieAuthorizationValue!,
+              electronOAuthQuery.state,
+              electronOAuthQuery.desktop_channel
+            )
       );
     } catch (err) {
       if (!isCurrentAccount()) {
@@ -1825,6 +1792,7 @@ export function LoginPage({
 
       {electronHandoffUrl ? (
         <Button
+          nativeButton={false}
           render={<a href={electronHandoffUrl} data-electron-handoff-link />}
           height="calc(var(--spacing) * 10)"
           width="100%"

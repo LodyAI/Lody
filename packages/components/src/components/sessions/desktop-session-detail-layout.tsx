@@ -136,6 +136,7 @@ const styles = stylex.create({
     pointerEvents: 'none',
   },
   resizeHandle: {
+    backgroundColor: 'transparent',
     transitionProperty: 'opacity',
     transitionDuration: 'var(--default-transition-duration)',
     transitionTimingFunction: 'var(--default-transition-timing-function)',
@@ -295,13 +296,10 @@ export function DesktopSessionDetailLayout({
           // pointer target, so the block never shifts panel geometry.
           hitAreaMargins={{ coarse: 15, fine: 12 }}
           onDragging={setIsResizing}
-          className={
-            stylex.props(
-              stylex.defaultMarker(),
-              styles.resizeHandle,
-              splitSidebarOpen ? styles.resizeHandleVisible : styles.resizeHandleHidden
-            ).className
-          }
+          xstyle={[
+            styles.resizeHandle,
+            splitSidebarOpen ? styles.resizeHandleVisible : styles.resizeHandleHidden,
+          ]}
           style={{ transitionDuration }}
         >
           <span aria-hidden {...stylex.props(styles.resizeIndicator)} />
@@ -341,6 +339,7 @@ export function DesktopSessionDetailLayout({
               }
               initial={false}
               animate={{ x: splitSidebarOpen ? 0 : '100%' }}
+              inert={!splitSidebarOpen}
               aria-hidden={!splitSidebarOpen}
               transition={{
                 duration: animatesSidebar ? 0.22 : 0,

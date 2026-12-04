@@ -102,15 +102,32 @@ and file responsibilities: [../README.md](../README.md).
 - A fresh local/GitHub worktree always owns a newly allocated branch from its selected base
   ref; suffix collisions instead of attaching to an existing ref. Reattaching an existing
   branch is reserved for an explicit `restoreBranchName` from the same Session.
+- `createWorktree` refreshes a selected local-project base (`refs/heads/*` or
+  `refs/remotes/*`) only when it cuts a fresh worktree; an existing worktree, a restored
+  branch, a fork's exact start point and an unselected `HEAD` base never fetch. The fetch
+  writes only that branch's remote-tracking ref (`--refmap=`, `--`): never move the user's
+  branches or checkout. A local branch yields to its upstream (else the sole same-named
+  remote branch) only when the upstream strictly contains it; a selected remote branch is
+  used as chosen. Typed Git failures keep the selected base so a refresh never fails a
+  start, while defects and interruption propagate. Callers persist a changed base, a
+  retried start keeps the recorded one, and every differing or failed outcome becomes an
+  `onAgentWarning` notice whose source has UI copy
+  ([decision](../../../../../.agents/notes/implemented/bug-fix/2026-12-01-local-worktree-base-fetch.md)).
 - Script history callbacks wait at most 1s and warn on failure; only script execution determines success.
 - Worktree setup scripts are per worktree-directory lifetime: session runtime restore after
-  idle GC must skip setup when the session's worktree directory already exists, but setup still
-  runs when a missing worktree directory is materialized again.
+  idle GC must skip setup when the session's worktree directory already exists unless settled
+  artifact cleanup removed its build/dependency directories (recorded by its local
+  `artifact-cleaned` marker), and setup still runs when a missing worktree directory is
+  materialized again.
 - `worktree-config-resolver.ts` follows the durable launch-config rule in
   [../AGENTS.md](../AGENTS.md): do not write per-session `sessionLaunchConfig`.
 - Worktree archive/delete keeps branches and requires a backup commit. `worktree-gc.ts`
   reconciles Session state (no command/acknowledgement): only archived/deleted root owners
-  after complete metadata; unknown stays intact.
+  remove worktrees after complete metadata; unknown stays intact. Root owners that remain
+  in the Settled tier past the 24h grace period with no active/starting runtime or shared
+  workdir terminals have only their gitignored build-artifact directories
+  (`worktree-artifact-cleaner.ts`, excluding recovery/user-state dirs, nested `.git` repos,
+  and symlinks) removed while keeping the worktree and branch intact.
   Chat workdirs: delete recursively for deleted roots; archive uses empty-only `rmdir`.
   Contract: specs/session-worktree-lifecycle.md.
 

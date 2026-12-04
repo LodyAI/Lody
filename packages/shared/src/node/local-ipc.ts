@@ -24,6 +24,12 @@ import {
   type WorkspaceBundleControlRequest,
   type WorkspaceBundleControlResponse,
 } from '../workspace-bundle-control';
+import {
+  LOCAL_SESSION_INBOX_DELIVER_PATH,
+  SessionInboxDeliverResponseSchema,
+  type SessionInboxDeliverRequest,
+  type SessionInboxDeliverResponse,
+} from '../session-inbox-deliver';
 import crypto from 'node:crypto';
 import {
   AUTOMATION_CONTROL_PATH,
@@ -42,7 +48,9 @@ import type { CliRuntimeState } from '../electron-ipc';
 import { CliRuntimeStateSchema } from '../electron-ipc';
 import {
   LOCAL_MACHINE_RPC_PATH,
+  LOCAL_MACHINE_RPC_PROXY_PATH,
   LocalMachineRpcResponseSchema,
+  type LocalMachineRpcProxyRequest,
   type LocalMachineRpcRequest,
   type LocalMachineRpcResponse,
 } from '../local-machine-rpc';
@@ -211,6 +219,10 @@ export type LocalControlClientService = {
     message: AutomationControlRequest,
     options?: LocalIpcRequestOptions
   ) => Effect.Effect<AutomationControlResponse, IpcError>;
+  sessionInboxDeliver: (
+    message: SessionInboxDeliverRequest,
+    options?: LocalIpcRequestOptions
+  ) => Effect.Effect<SessionInboxDeliverResponse, IpcError>;
   e2eeReset: (
     message: LocalE2eeResetRequest,
     options?: LocalIpcRequestOptions
@@ -241,6 +253,10 @@ export type LocalControlClientService = {
   ) => Effect.Effect<LocalProjectControlResponse, IpcError>;
   machineRpc: (
     message: LocalMachineRpcRequest,
+    options?: LocalIpcRequestOptions
+  ) => Effect.Effect<LocalMachineRpcResponse, IpcError>;
+  machineRpcProxy: (
+    message: LocalMachineRpcProxyRequest,
     options?: LocalIpcRequestOptions
   ) => Effect.Effect<LocalMachineRpcResponse, IpcError>;
 };
@@ -1143,6 +1159,19 @@ function makeControlClient(
             (status) => `Invalid Automation response (HTTP ${status})`
           )(response, payload)
       ),
+    sessionInboxDeliver: (message, requestOptions) =>
+      Effect.flatMap(
+        post(
+          LOCAL_SESSION_INBOX_DELIVER_PATH,
+          message,
+          requestOptions?.timeoutMs ?? DEFAULT_LOCAL_CONTROL_TIMEOUT_MS
+        ),
+        ({ response, payload }) =>
+          parseJsonBody<SessionInboxDeliverResponse>(
+            SessionInboxDeliverResponseSchema,
+            (status) => `Invalid session inbox deliver response (HTTP ${status})`
+          )(response, payload)
+      ),
     projectControl: (message, requestOptions) =>
       Effect.flatMap(
         post(
@@ -1161,6 +1190,26 @@ function makeControlClient(
         ),
         ({ response, payload }) => parseMachineRpcResponse(response, payload)
       ),
+    machineRpcProxy: (message, requestOptions) =>
+      Effect.flatMap(
+        post(
+          LOCAL_MACHINE_RPC_PROXY_PATH,
+          message,
+          requestOptions?.timeoutMs ?? DEFAULT_LOCAL_CONTROL_TIMEOUT_MS
+        ),
+        ({ response, payload }) => {
+          if (response.status === 404 || response.status === 501) {
+            return Effect.fail(
+              new IpcProtocolError({
+                message: `Local daemon machine RPC proxy unavailable (HTTP ${response.status})`,
+                status: response.status,
+                responseBody: payload,
+              })
+            );
+          }
+          return parseMachineRpcResponse(response, payload);
+        }
+      ),
   };
 }
 
@@ -1172,11 +1221,13 @@ function runFileToConnectError(error: unknown): IpcConnectError {
   ) {
     return new IpcConnectError({
       message: `Local daemon run-file unavailable: ${error.path}`,
+      beforeConnect: true,
       cause: error,
     });
   }
   return new IpcConnectError({
     message: formatUnknownError(error),
+    beforeConnect: true,
     cause: error,
   });
 }

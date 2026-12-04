@@ -25,13 +25,17 @@ import {
 } from 'react';
 import { useAtomValue, useStore } from 'jotai';
 import { cn } from '@/lib/utils';
-import { BOOT_SHELL_SIDEBAR_WIDTH, isMobileSidebarDevice } from '@/lib/boot-shell-script';
+import {
+  BOOT_SHELL_SIDEBAR_WIDTH,
+  getNavigationSidebarDefaultWidth,
+  isMobileSidebarDevice,
+} from '@/lib/boot-shell-script';
 import { sidebarScrollTopByWorkspaceAtom } from '@/atoms/sidebar-state';
 import {
   WINDOW_DRAG_EXEMPT_CLASS,
-  WINDOW_DRAG_HEADER_CLASS,
-  useMacTrafficLightRowPadClass,
-  useWindowsCaptionRowPadClass,
+  WINDOW_DRAG_HEADER_STYLE,
+  useMacTrafficLightRowPadStyle,
+  useWindowsCaptionRowPadStyle,
 } from '@/ui/window-drag-region';
 import { useElectronFullscreen } from '@/lib/electron';
 import { Badge } from '@lody/ui/badge';
@@ -93,7 +97,7 @@ import {
   type SidebarPinSectionActions,
   type SidebarPinnedSection,
 } from './sidebar-pinned-sections';
-import { SidebarFilterPopover, type SidebarFilterLabels } from './sidebar-filter-popover';
+import { SidebarFilterMenu, type SidebarFilterLabels } from './sidebar-filter-menu';
 import { WorkspaceAvatar } from './workspace-avatar';
 import { AuthRecoveryEntrySlot } from './auth-recovery-entry';
 import type { SidebarOrganizeMode } from '@/atoms/sidebar-state';
@@ -113,6 +117,9 @@ import {
  */
 const DARK_SCOPE =
   ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))';
+
+/** Keyboard focus scrolls a row clear of the pinned section and subsection headers. */
+const STICKY_SECTION_HEADER_CLEARANCE = '60px';
 
 const shellStyles = stylex.create({
   recovery: {
@@ -212,25 +219,18 @@ const shellStyles = stylex.create({
   trayPadding: { padding: themeSpace[1] },
   trayItem: { marginBottom: { default: themeSpace[1], ':last-child': 0 } },
   chatsPadding: { paddingTop: themeSpace[2] },
-  viewportDesktop: { paddingInline: themeSpace[1.5], paddingBottom: themeSpace[3] },
+  viewportDesktop: {
+    paddingInline: themeSpace[1.5],
+    paddingBottom: themeSpace[3],
+    scrollPaddingTop: STICKY_SECTION_HEADER_CLEARANCE,
+  },
   viewportMobile: {
+    scrollPaddingTop: STICKY_SECTION_HEADER_CLEARANCE,
     paddingLeft: 'calc(12px + env(safe-area-inset-left, 0px))',
     paddingRight: 'calc(12px + env(safe-area-inset-right, 0px))',
   },
-  /**
-   * The focus state these rows had before the migration. The header's icon
-   * button carried `focus-visible:ring-1 focus-visible:ring-sidebar-ring/40`,
-   * the footer's icon button carried
-   * `focus-visible:ring-1 focus-visible:ring-sidebar-ring/40`, the navigation
-   * row carried `focus-visible:ring-1 focus-visible:ring-sidebar-ring/30`, and
-   * the footer's workspace row carried
-   * `focus-visible:ring-1 focus-visible:ring-sidebar-ring/30`. Each of them
-   * declared a full box-shadow in the utilities layer, which erased the app's
-   * global inset focus ring, and the app forces Tailwind's own ring
-   * transparent — so the focused row painted NO focus indicator of its own.
-   * Keep that: no resting shadow, and no focus shadow.
-   */
-  noFocusRing: { boxShadow: { default: null, ':focus-visible': 'none' } },
+
+  focusRing: { boxShadow: { default: null, ':focus-visible': 'inset 0 0 0 2px hsl(var(--sidebar-ring))' } },
   /** A navigation row's own box. */
   navRow: { position: 'relative', display: 'flex', width: '100%', alignItems: 'center' },
   /** The navigation row's icon slot. */
@@ -664,6 +664,13 @@ export interface LoroSidebarProps {
   /** The filter trigger element rendered in-flow on the first visible section
       header. Caller-owned so its open state survives remounting between slots. */
   desktopFilterAction?: ReactNode;
+  /** Desktop only: the applied filter (Owner is …), held above the scrolling list. */
+  desktopFilterBar?: ReactNode;
+  /**
+   * Desktop only: `F` pressed inside the sidebar outside a text field. The
+   * caller opens its people filter, as Linear's filter shortcut does.
+   */
+  onFilterShortcut?: () => void;
   /**
    * In-flow content rendered after {@link sessionListProps} inside the scroll
    * viewport (workspace mode only). LoroAppSidebar uses this to place the Chats
@@ -688,6 +695,8 @@ export interface LoroSidebarProps {
   organizeMode?: LoroSidebarOrganizeMode;
   /** Current chat scope (My Tasks / All Tasks). Surfaced in the footer filter popover. */
   chatScope?: LoroSidebarChatScope;
+  /** All Tasks narrowed to chosen people; the empty state then offers to show every task. */
+  chatScopeNarrowed?: boolean;
   /** Items rendered when {@link organizeMode} is 'updated' or 'status'. */
   updatedItems?: SidebarUpdatedItem[];
   /** Pinned sessions rendered as a dedicated section above every organize mode. */
@@ -787,7 +796,7 @@ export interface LoroSidebarProps {
   onArchiveClicked?: () => void;
   /** Shows the Schedules entry; absent where there is nowhere to go. */
   onSchedulesClicked?: () => void;
-  /** Shows the experimental Today entry (specs/today-outline.md); absent when switched off. */
+  /** Shows the Today entry (specs/today-outline.md). */
   onTodayClicked?: () => void;
   onSettingsClicked?: () => void;
   onSettingsIntent?: () => void;
@@ -927,9 +936,8 @@ const defaultLabels: LoroSidebarLabels = {
   workspaceSyncing: 'Syncing workspace…',
   filter: {
     triggerAriaLabel: 'Filter sidebar',
-    organizeHeading: 'View',
-    showHeading: 'Tasks',
-    detailsHeading: 'Details',
+    groupLabel: 'View',
+    tasksLabel: 'Tasks',
     organizeProject: 'Project',
     organizeUpdated: 'Updated',
     organizeStatus: 'Status',
@@ -938,11 +946,14 @@ const defaultLabels: LoroSidebarLabels = {
     hideEmptyProjects: 'Hide Empty Projects',
     showMyTasks: 'My Tasks',
     showAllTasks: 'All Tasks',
+    memberYou: 'You',
     emptyMyTasks: 'No tasks match this view',
     emptyMyTasksHint: 'Try showing every task in this workspace.',
     emptyAllTasks: 'No tasks yet',
     emptyAllTasksHint: 'Tasks in this workspace will appear here.',
     showAllTasksAction: 'Show all tasks',
+    actionsHeading: 'Actions',
+    markAllRead: 'Mark all as read',
   },
   updated: {
     heading: 'Chats',
@@ -1115,7 +1126,7 @@ const IconButton = forwardRef<HTMLButtonElement, IconButtonProps>(function IconB
             active && sidebarSurface.selected,
             shellStyles.unselectable,
             shellStyles.nativeControl,
-            shellStyles.noFocusRing
+            shellStyles.focusRing
           ).className,
           className
         )}
@@ -1219,7 +1230,7 @@ function NavButton({
             // truncate under it.
             Boolean(action) && sidebarSurface.navAction
           ).className,
-          stylex.props(shellStyles.noFocusRing).className
+          stylex.props(shellStyles.focusRing).className
         )}
       >
         {/* The slot is the 16px icon box itself, not a padded frame. On desktop,
@@ -1287,12 +1298,14 @@ export const LoroSidebar = memo(function LoroSidebar({
   workspaceSyncing = false,
   isElectron = false,
   isElectronMacOS: _isElectronMacOS = false,
-  defaultWidth = DEFAULT_DESKTOP_SIDEBAR_WIDTH,
+  defaultWidth,
   minWidth,
   maxWidth = MAX_DESKTOP_SIDEBAR_WIDTH,
   activeNav = null,
   topContent,
   desktopFilterAction,
+  desktopFilterBar,
+  onFilterShortcut,
   afterSessionListContent,
   bottomFloatingContent,
   repoSections = defaultRepoSections,
@@ -1300,6 +1313,7 @@ export const LoroSidebar = memo(function LoroSidebar({
   sessionListProps,
   organizeMode = 'workspace',
   chatScope = 'my',
+  chatScopeNarrowed = false,
   updatedItems,
   pinnedItems,
   pinnedSectionCollapsed = false,
@@ -1365,8 +1379,8 @@ export const LoroSidebar = memo(function LoroSidebar({
   const schedulesAllowed = useWorkspaceFeature('schedules');
   const isMobile = useIsMobile();
   const isElectronFullscreen = useElectronFullscreen();
-  const macTrafficLightRowPadClass = useMacTrafficLightRowPadClass({ includeDesktopWeb: true });
-  const windowsCaptionRowPadClass = useWindowsCaptionRowPadClass();
+  const macTrafficLightRowPadStyle = useMacTrafficLightRowPadStyle({ includeDesktopWeb: true });
+  const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
   const { t } = useTranslation();
   const store = useStore();
   const scrollViewportRef = useRef<HTMLDivElement>(null);
@@ -1404,8 +1418,10 @@ export const LoroSidebar = memo(function LoroSidebar({
     () => Math.max(resolvedMinWidth + 40, maxWidth),
     [resolvedMinWidth, maxWidth]
   );
+  const resolvedDefaultWidth =
+    defaultWidth ?? getNavigationSidebarDefaultWidth(DEFAULT_DESKTOP_SIDEBAR_WIDTH);
   const [sidebarWidth, setSidebarWidth] = useState(() =>
-    clamp(defaultWidth, resolvedMinWidth, resolvedMaxWidth)
+    clamp(resolvedDefaultWidth, resolvedMinWidth, resolvedMaxWidth)
   );
   const [isResizing, setIsResizing] = useState(false);
   const resizeStateRef = useRef({ pointerId: -1, startX: 0, startWidth: 0 });
@@ -1413,8 +1429,8 @@ export const LoroSidebar = memo(function LoroSidebar({
   const canResize = !isMobile && !overlay;
 
   useEffect(() => {
-    setSidebarWidth(clamp(defaultWidth, resolvedMinWidth, resolvedMaxWidth));
-  }, [defaultWidth, resolvedMinWidth, resolvedMaxWidth]);
+    setSidebarWidth(clamp(resolvedDefaultWidth, resolvedMinWidth, resolvedMaxWidth));
+  }, [resolvedDefaultWidth, resolvedMinWidth, resolvedMaxWidth]);
 
   useEffect(() => {
     if (canResize) return;
@@ -1520,7 +1536,7 @@ export const LoroSidebar = memo(function LoroSidebar({
   // local fallback covers direct uses (e.g. stories) that do not pass one.
   const sectionHeaderFilterAction = !isMobile
     ? (desktopFilterAction ?? (
-        <SidebarFilterPopover
+        <SidebarFilterMenu
           organize={organizeMode}
           scope={chatScope}
           onOrganizeChange={onOrganizeModeChange}
@@ -1585,10 +1601,11 @@ export const LoroSidebar = memo(function LoroSidebar({
     !hasPinnedItems &&
     !afterSessionListContent &&
     !sessionListProps?.isLoading;
+  const chatScopeIsFiltered = chatScope === 'my' || chatScopeNarrowed;
   const workspaceEmptyState = isWorkspaceEmpty ? (
     <div {...stylex.props(shellStyles.emptyState)} data-sidebar-empty-state={chatScope}>
       <div {...stylex.props(shellStyles.emptyMark)}>
-        {chatScope === 'my' ? (
+        {chatScopeIsFiltered ? (
           <ListFilter
             {...stylex.props(shellStyles.emptyMarkGlyph)}
             strokeWidth={1.8}
@@ -1603,7 +1620,7 @@ export const LoroSidebar = memo(function LoroSidebar({
         )}
       </div>
       <p className={cn(SIDEBAR_CONTROL_TEXT_CLASS, stylex.props(shellStyles.emptyTitle).className)}>
-        {chatScope === 'my' ? mergedLabels.filter.emptyMyTasks : mergedLabels.filter.emptyAllTasks}
+        {chatScopeIsFiltered ? mergedLabels.filter.emptyMyTasks : mergedLabels.filter.emptyAllTasks}
       </p>
       <p
         className={cn(
@@ -1611,11 +1628,11 @@ export const LoroSidebar = memo(function LoroSidebar({
           stylex.props(shellStyles.emptyDescription).className
         )}
       >
-        {chatScope === 'my'
+        {chatScopeIsFiltered
           ? mergedLabels.filter.emptyMyTasksHint
           : mergedLabels.filter.emptyAllTasksHint}
       </p>
-      {chatScope === 'my' && onChatScopeChange ? (
+      {chatScopeIsFiltered && onChatScopeChange ? (
         <Button
           type="button"
           variant="secondary"
@@ -1702,7 +1719,7 @@ export const LoroSidebar = memo(function LoroSidebar({
         interactive && sidebarSurface.hover
       ).className,
       stylex.props(shellStyles.desktopIdentity).className,
-      interactive && stylex.props(shellStyles.noFocusRing).className
+      interactive && stylex.props(shellStyles.focusRing).className
     );
   const windowDrag = isElectron && !isElectronFullscreen;
   const mobileWorkspaceIdentityClassName = cn(
@@ -1957,6 +1974,18 @@ export const LoroSidebar = memo(function LoroSidebar({
       // No overflow-hidden here: the resize sash extends past the right border
       // so its hit area straddles the edge; the inner content div clips instead.
       className={cn(shellProps.className, className)}
+      onKeyDown={
+        !isMobile && onFilterShortcut
+          ? (event) => {
+              if (event.key !== 'f' && event.key !== 'F') return;
+              if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+              const target = event.target as HTMLElement;
+              if (target.closest('input, textarea, select, [contenteditable="true"]')) return;
+              event.preventDefault();
+              onFilterShortcut();
+            }
+          : undefined
+      }
       style={
         canResize
           ? {
@@ -2000,13 +2029,12 @@ export const LoroSidebar = memo(function LoroSidebar({
 
       <div id={mobileResize ? sidebarContentId : undefined} {...stylex.props(shellStyles.column)}>
         <div
-          className={cn(
-            stylex.props(
-              shellStyles.header,
-              isMobile ? shellStyles.headerMobile : shellStyles.headerDesktop
-            ).className,
-            cn(macTrafficLightRowPadClass, windowsCaptionRowPadClass),
-            windowDrag && WINDOW_DRAG_HEADER_CLASS
+          {...stylex.props(
+            shellStyles.header,
+            isMobile ? shellStyles.headerMobile : shellStyles.headerDesktop,
+            !isMobile && macTrafficLightRowPadStyle,
+            !isMobile && windowsCaptionRowPadStyle,
+            windowDrag && WINDOW_DRAG_HEADER_STYLE
           )}
         >
           {isMobile ? (
@@ -2083,6 +2111,7 @@ export const LoroSidebar = memo(function LoroSidebar({
           />
         </div>
 
+        {!isMobile ? desktopFilterBar : null}
         <ScrollArea
           viewportRef={scrollViewportRef}
           className={cn(
@@ -2189,9 +2218,8 @@ export const LoroSidebar = memo(function LoroSidebar({
               ) : null
             ) : (
               <>
-                {/* pb-1 (not pb-3): the last topContent item is the GitHub
-                  Worktrees section header, whose repo list renders just below
-                  as the sibling SessionList — the header must hug its content. */}
+                {/* pb-1 (not pb-3): the GitHub Worktrees section, header and
+                  repo list, renders just below as the sibling SessionList. */}
                 {topContent ? (
                   <div
                     className={
@@ -2387,7 +2415,7 @@ export const LoroSidebar = memo(function LoroSidebar({
           </div>
 
           {isMobile ? (
-            <SidebarFilterPopover
+            <SidebarFilterMenu
               organize={organizeMode}
               scope={chatScope}
               onOrganizeChange={onOrganizeModeChange}
