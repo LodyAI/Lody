@@ -1817,7 +1817,9 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
         }) ||
           usesProtocolAuthentication)
       : authRequired &&
-        ((isManagedBuiltin && formData.agentType !== 'pi' && formData.agentType !== 'devin') ||
+        (((isManagedBuiltin || formData.agentType === 'mcode') &&
+          formData.agentType !== 'pi' &&
+          formData.agentType !== 'devin') ||
           usesProtocolAuthentication);
   const builtinRuntimeOverrideKey =
     formData.cliType !== 'builtin'

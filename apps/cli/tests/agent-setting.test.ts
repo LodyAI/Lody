@@ -603,6 +603,26 @@ describe('resolveBuiltinACPSetting', () => {
     ).resolves.toBeNull();
   });
 
+  it('signs in user-installed MiniMax Code with its device-code login command', async () => {
+    await expect(
+      resolveBuiltinAuthenticationProcessLaunch({
+        cliType: 'builtin',
+        agentType: 'mcode',
+        action: 'login',
+      })
+    ).resolves.toEqual({
+      command: 'mcode',
+      args: ['login', '--no-browser'],
+    });
+    await expect(
+      resolveBuiltinAuthenticationProcessLaunch({
+        cliType: 'builtin',
+        agentType: 'mcode',
+        action: 'status',
+      })
+    ).resolves.toBeNull();
+  });
+
   it('launches Devin with the managed runtime and keys capabilities to the actual version', async () => {
     const manager = vi.spyOn(managedRuntime, 'getManagedAgentRuntimeManager').mockReturnValue({
       resolveRuntimeForLaunch: async () => ({
@@ -941,7 +961,7 @@ describe('resolveBuiltinACPSetting', () => {
   });
 
   it('keeps removed registry providers launchable without listing duplicates', () => {
-    for (const id of ['devin', 'dimcode', 'kimi', 'kimi-code']) {
+    for (const id of ['devin', 'dimcode', 'kimi', 'kimi-code', 'minimax-code']) {
       expect(REGISTRY_ACP_AGENTS.some((agent) => agent.id === id)).toBe(false);
     }
     expect(() => resolveACPSetting({ cliType: 'registry', agentType: 'devin' })).toThrow(
@@ -953,6 +973,9 @@ describe('resolveBuiltinACPSetting', () => {
       'dimcode@0.5.12',
       'acp',
     ]);
+    expect(resolveACPSetting({ cliType: 'registry', agentType: 'minimax-code' }).exec.args).toEqual(
+      ['--prefer-offline', '-y', '@minimax-ai/code-acp@0.7.9', 'acp']
+    );
   });
 
   it('uses the hardcoded Interactive Claude registry provider with exact platform npx packages', () => {

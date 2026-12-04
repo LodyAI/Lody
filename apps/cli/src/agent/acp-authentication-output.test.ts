@@ -39,6 +39,26 @@ describe('BuiltinAuthenticationOutputParser', () => {
     });
   });
 
+  it('parses MiniMax Code device authorization on the cn and global account hosts', () => {
+    for (const host of ['account.minimax.cn', 'account.minimax.io']) {
+      const parser = new BuiltinAuthenticationOutputParser('mcode');
+      expect(
+        parser.push(
+          `Open: https://${host}/oauth-authorize?user_code=ZV68-L755&client_surface=tui\n` +
+            'Code: ZV68-L755\nWaiting for authorization…\n'
+        )
+      ).toEqual({
+        authorizationUrl: `https://${host}/oauth-authorize?user_code=ZV68-L755&client_surface=tui`,
+        userCode: 'ZV68-L755',
+      });
+    }
+    expect(
+      new BuiltinAuthenticationOutputParser('mcode').push(
+        'Open: https://example.com/oauth-authorize?user_code=ZV68-L755\n'
+      )
+    ).toBeUndefined();
+  });
+
   it('parses Grok device authorization from the trusted xAI account host', () => {
     const parser = new BuiltinAuthenticationOutputParser('grok');
     const url = 'https://accounts.x.ai/oauth2/device?user_code=ABCD-EFGH';

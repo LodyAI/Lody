@@ -191,6 +191,8 @@ const HOME_SENSITIVE_SUBPATHS: readonly PathSegments[] = [
   ['.kimi', 'config.toml'],
   ['.kimi-code', 'credentials'],
   ['.kimi-code', 'config.toml'],
+  ['.minimax', 'auth'],
+  ['.minimax', 'config.yaml'],
   ['.grok', 'auth.json'],
   ['.grok', 'config.toml'],
   ['.pi', 'agent', 'auth.json'],

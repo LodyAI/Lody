@@ -19,6 +19,7 @@ export const EXCLUDED_REMOTE_REGISTRY_AGENT_IDS = [
   'dimcode',
   'kimi',
   'kimi-code',
+  'minimax-code',
 ] as const;
 
 export const HARDCODED_REGISTRY_ACP_AGENTS: RegistryAcpAgent[] = [
@@ -649,19 +650,6 @@ const REMOTE_REGISTRY_ACP_AGENTS: RegistryAcpAgent[] = [
           cmd: './kirocli/bin/kiro-cli',
           args: ['acp', '--agent-engine=v3'],
         },
-      },
-    },
-  },
-  {
-    id: 'minimax-code',
-    name: 'MiniMax Code',
-    version: '0.7.9',
-    description: 'MiniMax Code is an AI coding agent with Agent Client Protocol support.',
-    icon: 'https://cdn.agentclientprotocol.com/registry/v1/latest/minimax-code.svg',
-    distribution: {
-      npx: {
-        package: '@minimax-ai/code-acp@0.7.9',
-        args: ['acp'],
       },
     },
   },
