@@ -206,11 +206,7 @@ describe('local-project helpers', () => {
   it('reports tracked branch divergence without inventing counts for an untracked branch', async () => {
     tempDir = makeTempDir();
     buildBaseGitProjectTemplate(tempDir);
-    const read = async () => {
-      const state = await localProjectsLegacy.getLocalProjectGitStateAtRootPath(tempDir!);
-      if (!state.git) throw Error('Expected repository');
-      return state.workingTree;
-    };
+    const read = () => localProjectsLegacy.getLocalProjectWorkingTreeAtRootPath(tempDir!);
     expect((await read()).upstream).toBeUndefined();
     runGit(tempDir, ['branch', 'baseline']);
     runGit(tempDir, ['branch', '--set-upstream-to=baseline']);

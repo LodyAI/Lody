@@ -5428,7 +5428,13 @@ export class MessageHandler {
       const current = await this.workspaceDocument.repo.getDocMeta(getSessionRoomId(sessionId));
       if (!current?.meta || isLoroRepoDocDeleted(current)) return;
       if ((current.meta as SessionMeta).isArchived === true) {
-        this.workspaceDocument.releaseArchivedPluginSession(sessionId);
+        try {
+          this.workspaceDocument.releaseArchivedPluginSession(sessionId);
+        } catch (error) {
+          this.logger.warn(
+            `[${sessionId}] Failed to release plugin session receipt: ${formatErrorMessage(error)}`
+          );
+        }
         await this.releaseArchivedSessionRuntime(sessionId);
       } else {
         try {
