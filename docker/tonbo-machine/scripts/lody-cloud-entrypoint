@@ -5,6 +5,7 @@ set +x
 DATA_DIR="${LODY_DATA_DIR:-${HOME}/.lody}"
 HOLD_SOCKET="${LODY_TONBO_HOLD_SOCKET:-/run/tonbo-hold.sock}"
 LIFECYCLE_LOCK_FILE="${DATA_DIR}/cloud-lifecycle.lock"
+LIFECYCLE_LOCK_WAIT_SECONDS="${LODY_LIFECYCLE_LOCK_WAIT_SECONDS:-30}"
 ENSURE_RUNNING_BIN="${LODY_ENSURE_RUNNING_BIN:-/usr/local/bin/lody-cloud-ensure-running}"
 
 mkdir -p "${DATA_DIR}"
@@ -18,10 +19,6 @@ handle_signal() {
   if [ -n "${sleep_pid}" ]; then
     kill "${sleep_pid}" >/dev/null 2>&1 || true
   fi
-  (
-    flock -w 10 9 || true
-    lody daemon stop 9>&- >/dev/null 2>&1 || true
-  ) 9>"${LIFECYCLE_LOCK_FILE}" || true
 }
 
 trap handle_signal TERM INT
@@ -68,7 +65,9 @@ while [ "${stop_requested}" -eq 0 ]; do
 
   probe_rc=0
   (
-    flock -x 9
+    if ! flock -w "${LIFECYCLE_LOCK_WAIT_SECONDS}" 9; then
+      exit 15
+    fi
     if lody daemon status 9>&- >/dev/null 2>&1; then
       exit 10
     fi
@@ -144,6 +143,12 @@ while [ "${stop_requested}" -eq 0 ]; do
       interruptible_sleep "${backoff_seconds}"
       bump_backoff
       ;;
+    15)
+      echo "[lody-cloud-entrypoint] lifecycle lock busy or failed; retrying in ${backoff_seconds}s" >&2
+      interruptible_sleep "${backoff_seconds}"
+      bump_backoff
+      continue
+      ;;
     *)
       last_healthy_since=0
       echo "[lody-cloud-entrypoint] daemon supervision step failed (exit ${probe_rc}); retrying in ${backoff_seconds}s" >&2
@@ -154,7 +159,10 @@ while [ "${stop_requested}" -eq 0 ]; do
 done
 
 (
-  flock -w 10 9 || true
-  lody daemon stop 9>&- >/dev/null 2>&1 || true
+  if flock -w "${LIFECYCLE_LOCK_WAIT_SECONDS}" 9; then
+    lody daemon stop 9>&- >/dev/null 2>&1 || true
+  else
+    echo "[lody-cloud-entrypoint] warning: timed out acquiring lifecycle lock on shutdown; skipping daemon stop" >&2
+  fi
 ) 9>"${LIFECYCLE_LOCK_FILE}" || true
 exit 0

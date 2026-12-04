@@ -18,6 +18,18 @@ read_daemon_phase() {
   printf '%s\n' "${status_output}" | sed -nE 's/^[[:space:]]*Phase:[[:space:]]*([^[:space:]]+).*$/\1/p' | head -n 1
 }
 
+read_daemon_pid() {
+  local status_output pid_val
+  pid_val=""
+  if status_output="$(lody daemon status 9>&- 2>/dev/null)"; then
+    pid_val="$(printf '%s\n' "${status_output}" | sed -nE 's/^[[:space:]]*PID:[[:space:]]*([0-9]+).*$/\1/p' | head -n 1)"
+  fi
+  if [ -z "${pid_val}" ] && [ -f "${LODY_DATA_DIR}/daemon.pid" ]; then
+    pid_val="$(grep -Eo '"pid"[[:space:]]*:[[:space:]]*[0-9]+|^[[:space:]]*[0-9]+[[:space:]]*$' "${LODY_DATA_DIR}/daemon.pid" 2>/dev/null | grep -Eo '[0-9]+' | head -n 1 || true)"
+  fi
+  printf '%s' "${pid_val}"
+}
+
 is_daemon_ready() {
   local phase
   if ! phase="$(read_daemon_phase)"; then
@@ -96,8 +108,12 @@ while [ "$#" -gt 0 ]; do
       ;;
     --target-cli-version)
       if [ "$#" -lt 2 ]; then
-        CLI_VERSION="$(read_installed_cli_version)"
-        emit_summary_json false "unknown" "" "${CLI_VERSION}" false "missing value for --target-cli-version"
+        if [ "${SYNC_ONLY}" -eq 0 ]; then
+          CLI_VERSION="$(read_installed_cli_version)"
+          emit_summary_json false "unknown" "" "${CLI_VERSION}" false "missing value for --target-cli-version"
+        else
+          echo "Missing value for --target-cli-version" >&2
+        fi
         exit 1
       fi
       TARGET_CLI_VERSION="$2"
@@ -110,13 +126,18 @@ while [ "$#" -gt 0 ]; do
       shift
       ;;
     *)
-      echo "Unknown option: $1" >&2
+      if [ "${SYNC_ONLY}" -eq 0 ]; then
+        CLI_VERSION="$(read_installed_cli_version)"
+        emit_summary_json false "unknown" "" "${CLI_VERSION}" false "unknown option: $1"
+      else
+        echo "Unknown option: $1" >&2
+      fi
       exit 1
       ;;
   esac
 done
 
-SEMVER_PATTERN='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
+SEMVER_PATTERN='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
 if [ "${TARGET_CLI_VERSION_SET}" -eq 1 ]; then
   if [[ ! "${TARGET_CLI_VERSION}" =~ $SEMVER_PATTERN ]]; then
     CLI_VERSION="$(read_installed_cli_version)"
@@ -391,14 +412,51 @@ if [ -S "${HOLD_SOCKET}" ]; then
 fi
 
 UPGRADED=false
+OLD_DAEMON_PID=""
 CLI_VERSION="$(read_installed_cli_version)"
 
 if [ "${TARGET_CLI_VERSION_SET}" -eq 1 ] && [ "${CLI_VERSION}" != "${TARGET_CLI_VERSION}" ]; then
-  if lody daemon status 9>&- >/dev/null 2>&1; then
-    lody daemon stop 9>&- >/dev/null 2>&1 || true
+  DAEMON_WAS_RUNNING=0
+  pre_status_out=""
+  pre_status_rc=0
+  pre_status_out="$(lody daemon status 9>&- 2>&1)" || pre_status_rc=$?
+
+  if [ "${pre_status_rc}" -eq 0 ]; then
+    DAEMON_WAS_RUNNING=1
+    OLD_DAEMON_PID="$(printf '%s\n' "${pre_status_out}" | sed -nE 's/^[[:space:]]*PID:[[:space:]]*([0-9]+).*$/\1/p' | head -n 1)"
+    if [ -z "${OLD_DAEMON_PID}" ]; then
+      OLD_DAEMON_PID="$(read_daemon_pid)"
+    fi
+  elif printf '%s' "${pre_status_out}" | grep -Eqi 'not running|not installed'; then
+    DAEMON_WAS_RUNNING=0
+  else
+    OLD_DAEMON_PID="$(read_daemon_pid)"
+    if [ -n "${OLD_DAEMON_PID}" ] && kill -0 "${OLD_DAEMON_PID}" 2>/dev/null; then
+      DAEMON_WAS_RUNNING=1
+    else
+      emit_summary_json false "running" "${MACHINE_ID}" "${CLI_VERSION}" false "failed to confirm existing daemon stopped before upgrade"
+      exit 1
+    fi
+  fi
+
+  if [ "${DAEMON_WAS_RUNNING}" -eq 1 ]; then
+    if ! lody daemon stop 9>&- >&2; then
+      CLI_VERSION="$(read_installed_cli_version)"
+      emit_summary_json false "running" "${MACHINE_ID}" "${CLI_VERSION}" false "failed to confirm existing daemon stopped before upgrade"
+      exit 1
+    fi
+
     stopped=0
     for _ in $(seq 1 20); do
-      if ! lody daemon status 9>&- >/dev/null 2>&1; then
+      pid_alive=0
+      if [ -n "${OLD_DAEMON_PID}" ] && kill -0 "${OLD_DAEMON_PID}" 2>/dev/null; then
+        pid_alive=1
+      fi
+
+      post_status_out=""
+      post_status_rc=0
+      post_status_out="$(lody daemon status 9>&- 2>&1)" || post_status_rc=$?
+      if [ "${pid_alive}" -eq 0 ] && [ "${post_status_rc}" -ne 0 ] && printf '%s' "${post_status_out}" | grep -Eqi 'not running|not installed'; then
         stopped=1
         break
       fi
@@ -406,7 +464,7 @@ if [ "${TARGET_CLI_VERSION_SET}" -eq 1 ] && [ "${CLI_VERSION}" != "${TARGET_CLI_
     done
     if [ "${stopped}" -ne 1 ]; then
       CLI_VERSION="$(read_installed_cli_version)"
-      emit_summary_json false "running" "${MACHINE_ID}" "${CLI_VERSION}" false "failed to stop existing daemon before upgrade"
+      emit_summary_json false "running" "${MACHINE_ID}" "${CLI_VERSION}" false "failed to confirm existing daemon stopped before upgrade"
       exit 1
     fi
   fi
@@ -435,6 +493,20 @@ fi
 if lody daemon status 9>&- >/dev/null 2>&1; then
   for _ in $(seq 1 30); do
     if is_daemon_ready; then
+      CLI_VERSION="$(read_installed_cli_version)"
+      if [ "${UPGRADED}" = "true" ]; then
+        if [ "${CLI_VERSION}" != "${TARGET_CLI_VERSION}" ]; then
+          emit_summary_json false "running" "${MACHINE_ID}" "${CLI_VERSION}" false "upgraded CLI version '${CLI_VERSION}' does not match requested '${TARGET_CLI_VERSION}'"
+          exit 1
+        fi
+        if [ -n "${OLD_DAEMON_PID}" ]; then
+          NEW_DAEMON_PID="$(read_daemon_pid)"
+          if [ -z "${NEW_DAEMON_PID}" ] || [ "${NEW_DAEMON_PID}" = "${OLD_DAEMON_PID}" ]; then
+            emit_summary_json false "running" "${MACHINE_ID}" "${CLI_VERSION}" false "replacement daemon PID (${NEW_DAEMON_PID:-unknown}) did not replace old PID ${OLD_DAEMON_PID}"
+            exit 1
+          fi
+        fi
+      fi
       emit_summary_json true "running" "${MACHINE_ID}" "${CLI_VERSION}" "${UPGRADED}"
       exit 0
     fi
@@ -475,6 +547,20 @@ fi
 
 for _ in $(seq 1 30); do
   if is_daemon_ready; then
+    CLI_VERSION="$(read_installed_cli_version)"
+    if [ "${UPGRADED}" = "true" ]; then
+      if [ "${CLI_VERSION}" != "${TARGET_CLI_VERSION}" ]; then
+        emit_summary_json false "running" "${MACHINE_ID}" "${CLI_VERSION}" false "upgraded CLI version '${CLI_VERSION}' does not match requested '${TARGET_CLI_VERSION}'"
+        exit 1
+      fi
+      if [ -n "${OLD_DAEMON_PID}" ]; then
+        NEW_DAEMON_PID="$(read_daemon_pid)"
+        if [ -z "${NEW_DAEMON_PID}" ] || [ "${NEW_DAEMON_PID}" = "${OLD_DAEMON_PID}" ]; then
+          emit_summary_json false "running" "${MACHINE_ID}" "${CLI_VERSION}" false "replacement daemon PID (${NEW_DAEMON_PID:-unknown}) did not replace old PID ${OLD_DAEMON_PID}"
+          exit 1
+        fi
+      fi
+    fi
     emit_summary_json true "started" "${MACHINE_ID}" "${CLI_VERSION}" "${UPGRADED}"
     exit 0
   fi
