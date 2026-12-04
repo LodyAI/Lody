@@ -45,7 +45,7 @@ Owner Zixuan Chen（zxch3n）批准在生产格式冻结前将 Lody 固定 HPKE 
 - **基于 `@hpke/core` 使用 `@hpke/hybridkem-x-wing`：** 上游仍将 X-Wing 扩展标为实验性，并引入独立 JS 密码依赖树，不如统一到 `@lody/e2ee-core` 已采用的 RustCrypto + `@noble` 技术栈。
 - **仅使用纯 JS `@noble/post-quantum`（不含 WASM）：** 可省去 Rust 构建，但热路径 KEM 停留在 JS 且偏离既有 `wasm/ed25519-strict` 的 Rust→WASM 模式。将 `@noble/post-quantum` 仅保留为无 WASM 时的回退，既兼顾受限 CSP/无 WASM 宿主的可移植性，又让主运行时使用带显式 `zeroize` 的常量时间 Rust 实现。
 - **仅预留算法敏捷字段、暂不切换 X-Wing：** 可降低日后迁移成本，但无法保护早期生产环境已发出的 X25519 代次信封免受“先录后解”威胁。
-- **同步将签名迁移至 ML-DSA：** v1 暂不采纳。量子伪造签名属于实时攻击而非先录后解风险，而 ML-DSA 公钥与签名（各约 2.4–3.3 KB）会显著放大每条账本记录、内容帧和 iroh/RPC 消息。先通过创世 `suiteId = 1` 与 R 的独立 `credentialSecret` 做好铺垫，待生态成熟后再平滑演进。
+- **同步将签名迁移至 ML-DSA：** v1 暂不采纳。量子伪造签名属于实时攻击而非先录后解风险，而 ML-DSA 公钥与签名（各约 2.4–3.3 KB）会显著放大每条账本记录、内容帧和 iroh/RPC 消息。先通过创世 `suiteId = 1` 与 R 的独立 `credentialSecret` 做好铺垫，待生态成熟后再平滑演进。后续[提案](../../proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)只针对控制面记录重新考虑这一点，内容帧仍保持小体积。
 
 ## 验证与剩余限制
 

@@ -16,7 +16,7 @@ executable input now carries one Ed25519 signature over its message ID and a dig
 will run, written beside the content in the same commit. The start verifies that signature and
 the signer's current rights, and never judges by time. Nothing on the execution path needs an
 original frame or `forkAt`, and the signed bytes depend on no Loro structure, so Roost can keep
-the same meaning. The cost is one more signing step before an encrypted send is written.
+the same meaning. The cost is one more signing step before an encrypted send is written. A [2026-12-03 proposal](../../proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md) would move this signature to ECDSA-P384 (record version 2, 130 bytes).
 
 ## Decision
 
