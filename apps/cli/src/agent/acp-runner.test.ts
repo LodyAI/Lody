@@ -1,3 +1,5 @@
+import { createSorbetCredentialsHandler } from '@/lib/sorbet-credentials';
+import type { AgentConfigId, MachineId } from '@lody/shared';
 import { isPidAliveSyncLegacy } from '@lody/shared/node/process';
 import * as acp from '@agentclientprotocol/sdk/unstable';
 import { PROTOCOL_VERSION, type Stream } from '@agentclientprotocol/sdk/unstable';
@@ -60,6 +62,74 @@ function createFakeChildProcess(options?: {
   });
   return child;
 }
+
+describe('Sorbet shared-service endpoint creation', () => {
+  it.each(['saved', 'reply-lost', 'unsupported'] as const)(
+    'handles %s without starting a session or replaying creation',
+    async (scenario) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-sorbet-create-'));
+      const registry = path.join(dir, 'registry.jsonl');
+      const connector = `
+      const fs = require('node:fs');
+      const send = (id,result) => console.log(JSON.stringify({jsonrpc:'2.0',id,result}));
+      require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+        const {id,method,params}=JSON.parse(line);
+        if(method==='initialize') return send(id,{protocolVersion:2,info:{name:'sorbet',version:'test'},capabilities:{_meta:{'sorbet.dev':{customProviders:{version:${scenario === 'unsupported' ? 2 : 1}}}}}});
+        if(method!=='_sorbet/providers/custom/create') process.exit(2);
+        const provider={...params,id:'gateway'};
+        fs.appendFileSync(${JSON.stringify(registry)},JSON.stringify(provider)+'\\n');
+        if(${scenario === 'reply-lost'}) process.exit(1);
+        send(id,{provider:{...provider,catalogRefs:[],models:provider.models.map(m=>({...m,reasoning:true}))}});
+      });`;
+      vi.spyOn(loginShell, 'getLoginShellEnvLegacy').mockResolvedValue({});
+      vi.spyOn(setting, 'resolveACPProcessLaunchAsync').mockResolvedValue({
+        command: process.execPath,
+        args: ['-e', connector],
+      });
+      const provider = {
+        name: 'Office',
+        protocol: 'openai-completions' as const,
+        baseUrl: 'http://localhost/v1',
+        models: [{ id: 'example' }],
+      };
+      vi.stubEnv('LODY_DATA_DIR', dir);
+      try {
+        const machineId = 'machine' as MachineId;
+        const id = 'provider' as AgentConfigId;
+        const handler = createSorbetCredentialsHandler(
+          {
+            getAgentConfigForMachineLaunch: async () => ({
+              id,
+              machineId,
+              name: 'Lody Agent',
+              cliType: 'builtin',
+              agentType: 'sorbet',
+              env: {},
+              description: undefined,
+            }),
+          },
+          machineId
+        );
+        const result = handler.createProvider(id, provider);
+        if (scenario === 'saved')
+          await expect(result).resolves.toEqual({ ...provider, id: 'gateway' });
+        else await expect(result).rejects.toThrow();
+        const records = fs.existsSync(registry)
+          ? fs
+              .readFileSync(registry, 'utf8')
+              .trim()
+              .split('\n')
+              .map((line) => JSON.parse(line))
+          : [];
+        expect(records).toEqual(scenario === 'unsupported' ? [] : [{ ...provider, id: 'gateway' }]);
+      } finally {
+        vi.unstubAllEnvs();
+        vi.restoreAllMocks();
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  );
+});
 
 describe('spawnAcpProcess', () => {
   it('spawns ACP agents in a detached process group on POSIX', () => {

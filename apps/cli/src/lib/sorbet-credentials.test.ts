@@ -9,6 +9,8 @@ import { createSorbetCredentialsHandler } from './sorbet-credentials';
 const openSorbetControl = vi.hoisted(() => vi.fn());
 vi.mock('@sorbetai/control', () => ({ openSorbetControl }));
 
+const updateLocalSorbetProvider = vi.hoisted(() => vi.fn());
+vi.mock('@/agent/sorbet-provider-connection', () => ({ updateLocalSorbetProvider }));
 const id = 'provider' as AgentConfigId;
 const machine = 'machine' as MachineId;
 
@@ -120,7 +122,7 @@ describe('daemon Sorbet credentials', () => {
     expect(second.close).toHaveBeenCalledOnce();
   });
 
-  it('uses Sorbet control for custom Provider operations', async () => {
+  it('lists the persisted custom Providers through Control', async () => {
     const config = { id, machineId: machine, cliType: 'builtin', agentType: 'sorbet' };
     const document = { getAgentConfigForMachineLaunch: async () => config as never };
     const provider = {
@@ -129,7 +131,6 @@ describe('daemon Sorbet credentials', () => {
       baseUrl: 'https://example.com/v1',
       models: [],
     };
-    const create = control();
     const list = control({
       providers: {
         listCustom: vi.fn(async () => [{ ...provider, id: 'custom' }]),
@@ -139,12 +140,10 @@ describe('daemon Sorbet credentials', () => {
         availableModels: vi.fn(),
       },
     });
-    openSorbetControl.mockResolvedValueOnce(create).mockResolvedValueOnce(list);
+    openSorbetControl.mockResolvedValueOnce(list);
     const handler = createSorbetCredentialsHandler(document, machine);
 
-    expect(await handler.createProvider(id, provider)).toEqual({ ...provider, id: 'custom' });
     expect(await handler.listProviders(id)).toEqual([{ ...provider, id: 'custom' }]);
-    expect(create.providers.createCustom).toHaveBeenCalledWith(provider, { signal: undefined });
     expect(list.providers.listCustom).toHaveBeenCalledWith({ signal: undefined });
   });
 
@@ -164,22 +163,31 @@ describe('daemon Sorbet credentials', () => {
     openSorbetControl.mockResolvedValueOnce(instance);
     const handler = createSorbetCredentialsHandler(document, machine);
 
+    updateLocalSorbetProvider.mockImplementation(
+      async ({ providerId, name, protocol, baseUrl, models }) => ({
+        id: providerId,
+        name,
+        protocol,
+        baseUrl,
+        models: models.map(({ id, name }: { id: string; name?: string }) => ({ id, name })),
+      })
+    );
     const updated = await handler.updateProvider(id, 'custom', {
       name: 'Team gateway',
       protocol: 'openai-responses',
       baseUrl: 'https://new.example/v1',
     });
 
-    expect(instance.providers.updateCustom).toHaveBeenCalledWith(
-      'custom',
+    expect(updateLocalSorbetProvider).toHaveBeenCalledWith(
       {
+        providerId: 'custom',
         name: 'Team gateway',
         protocol: 'openai-responses',
         baseUrl: 'https://new.example/v1',
         models: stored.models,
         catalogRefs: ['meridian'],
       },
-      { signal: undefined }
+      undefined
     );
     expect(
       SorbetProvidersResultSchema.parse({ type: 'sorbet/providers-update', provider: updated })
@@ -339,6 +347,14 @@ describe('daemon Sorbet credentials', () => {
     await expect(handler.list(id)).rejects.toThrow('configuration unavailable');
     await expect(handler.logout(id, 'x')).rejects.toThrow('configuration unavailable');
     await expect(handler.listProviders(id)).rejects.toThrow('configuration unavailable');
+    await expect(
+      handler.createProvider(id, {
+        name: 'test',
+        protocol: 'openai-completions',
+        baseUrl: 'http://localhost',
+        models: [],
+      })
+    ).rejects.toThrow('configuration unavailable');
     await expect(handler.deleteProvider(id, 'x')).rejects.toThrow('configuration unavailable');
     await expect(handler.refreshProviders(id)).rejects.toThrow('configuration unavailable');
     await expect(handler.listModels(id)).rejects.toThrow('configuration unavailable');
