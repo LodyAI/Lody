@@ -314,6 +314,13 @@ export interface PreparedNodeE2eeDevice extends DeviceSigner {
   readonly keyBundle: DeviceKeyBundle;
   /** SHA-256 fingerprint of `keyBundle` (formats-v1 §3.2), bound into the local-device AAD. */
   readonly deviceId: Uint8Array;
+  /**
+   * Post-quantum ledger signer over this device's seeds, so a new workspace's genesis
+   * can be signed before the device is retained under it. A preparation's signer is
+   * valid until it is retained (the retained device opens its own), discarded, or the
+   * custody closes.
+   */
+  readonly ledgerSigner: DeviceKeySigner;
 }
 /** Open device signer and nonextractable encryption handles; borrowed from the custody owner. */
 export interface NodeE2eeDevice extends PreparedNodeE2eeDevice {
@@ -353,6 +360,7 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
     signingBytes?: Uint8Array;
     encryptionBytes?: Uint8Array;
     signatureSeed?: Uint8Array;
+    closeLedger?: () => Promise<void>;
     bound?: string;
   };
   const preparedDevices = new Map<PreparedNodeE2eeDevice, Prepared>();
@@ -362,6 +370,12 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
     value.signatureSeed?.fill(0);
     value.signingBytes = value.encryptionBytes = value.signatureSeed = undefined;
     value.signing = undefined;
+    const closeLedger = value.closeLedger;
+    value.closeLedger = undefined;
+    if (closeLedger) {
+      openedEncryptionClosers.delete(closeLedger);
+      void closeLedger();
+    }
   };
   let closed = false;
   let kek: Uint8Array | undefined;
@@ -704,11 +718,27 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
       if (!encryptionPublicKey) throw fail('corrupt');
       const keySet = keySetOf(ed, x, seed);
       if (!equal(keySet.bundle.transportPublicKey, publicKey)) throw fail('corrupt');
+      // The preparation's ledger signer holds its own seed copy until it is retained,
+      // discarded or the custody closes.
+      const ledger = await Effect.runPromise(
+        Effect.result(
+          openDeviceKeySigner({
+            signatureSeed: seed,
+            encryptionPublicKey,
+            transportPublicKey: publicKey,
+          })
+        )
+      );
+      if (Result.isFailure(ledger))
+        throw fail(ledger.failure._tag === 'NativeSignatureError' ? 'unavailable' : 'corrupt');
+      const closeLedger = () => Effect.runPromise(ledger.success.close);
+      openedEncryptionClosers.add(closeLedger);
       const prepared: PreparedNodeE2eeDevice = Object.freeze({
         publicKey: Result.getOrThrow(Bytes.signingPublicKey(publicKey)),
         enc: Result.getOrThrow(Bytes.encryptionPublicKey(encryptionPublicKey)),
         keyBundle: keySet.bundle,
         deviceId: keySet.deviceId,
+        ledgerSigner: ledger.success.signer,
         sign: (message: Uint8Array) =>
           Effect.suspend(() =>
             native(() =>
@@ -736,6 +766,7 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
         signingBytes: ed,
         encryptionBytes: x,
         signatureSeed: seed,
+        closeLedger,
       });
       transferred = true;
       return prepared;

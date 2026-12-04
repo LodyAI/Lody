@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { describe, it, expect } from 'vitest';
 import { Clock, Deferred, Effect, Exit, Fiber, Result, Scope } from 'effect';
 import * as P from '@lody/e2ee-core/protocol';
-import { deriveXWingPublicKey, disposeEpochKey } from '@lody/e2ee-core/internal';
+import { disposeEpochKey } from '@lody/e2ee-core/internal';
 import { envelopeFixture } from '../../e2ee-core/test/keys/fixture';
 import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
 import {
@@ -20,8 +20,6 @@ import type { E2eeMachineSharingVersion, E2eeMachineSharingHeadState } from '@lo
 
 const hex = (v: { toBytes(): Uint8Array }) => Buffer.from(v.toBytes()).toString('hex');
 const ok = Result.getOrThrow;
-const xwingPk = (n: number) =>
-  ok(P.Bytes.encryptionPublicKey(deriveXWingPublicKey(new Uint8Array(32).fill(n))!));
 /** Every case runs once per store: the desktop's SQLite file, then the browser's
  * IndexedDB (fake-indexeddb in Node). Same names reopen the same storage in one case. */
 type Backend = {
@@ -74,23 +72,22 @@ const setup = Effect.fnUntraced(function* (backend: Backend) {
   yield* Effect.addFinalizer(() => Effect.sync(() => disposeEpochKey(f.secret)));
   let view = f.view();
   const bob = f.ed(20);
-  const request = yield* P.prepareJoinRequest({
+  const { request } = yield* P.prepareMemberJoin({
     genesis: view.genesis,
     requestId: ok(P.Bytes.requestId(new Uint8Array(16).fill(20))),
     userId: ok(P.Bytes.userId(new Uint8Array(32).fill(20))),
-    encryptionPublicKey: xwingPk(120),
     expiresAt: null,
-    signer: bob.signer,
+    signer: bob.ledgerSigner,
   });
   const memberRecord = yield* P.signLedgerRecord(
     ok(
-      P.prepareLedgerCommand(view, f.owner.publicKey, {
+      P.prepareLedgerCommand(view, f.owner.deviceId, {
         _tag: 'AdmitMember',
         membershipId: ok(P.Bytes.membershipId(new Uint8Array(16).fill(20))),
         request,
       })
     ),
-    f.owner.signer
+    f.owner.ledgerSigner
   );
   view = ok(
     P.extendLedger(view, [memberRecord], {
@@ -210,8 +207,8 @@ const setup = Effect.fnUntraced(function* (backend: Backend) {
     },
     append: Effect.fnUntraced(function* (command: Parameters<typeof P.prepareLedgerCommand>[2]) {
       const record = yield* P.signLedgerRecord(
-        ok(P.prepareLedgerCommand(view, f.owner.publicKey, command)),
-        f.owner.signer
+        ok(P.prepareLedgerCommand(view, f.owner.deviceId, command)),
+        f.owner.ledgerSigner
       );
       view = ok(
         P.extendLedger(view, [record], { head: P.hashRecordBytes(record), length: view.length + 1 })
@@ -258,7 +255,7 @@ describe('native machine-sharing control and execution', () => {
         Effect.gen(function* () {
           const write = (n: number, update: Parameters<typeof f.owner.write>[3]) =>
             f.run(
-              f.owner.write('fixture-machine', hex(f.f.phone.publicKey), rid(n), update, f.remote)
+              f.owner.write('fixture-machine', hex(f.f.phone.deviceId), rid(n), update, f.remote)
             );
           yield* write(
             1,
@@ -286,7 +283,7 @@ describe('native machine-sharing control and execution', () => {
         yield* f.run(
           f.owner.write(
             'fixture-machine',
-            hex(f.f.phone.publicKey),
+            hex(f.f.phone.deviceId),
             rid(1),
             { kind: 'machine', sharedWithTeam: false },
             f.remote
@@ -322,7 +319,7 @@ describe('native machine-sharing control and execution', () => {
         });
         expect(reads).toBe(1);
         yield* f.run(
-          f.owner.write('fixture-machine', hex(f.f.phone.publicKey), rid(2), change, f.remote)
+          f.owner.write('fixture-machine', hex(f.f.phone.deviceId), rid(2), change, f.remote)
         );
         f.io.wall += 4_999;
         f.io.mono += 4_999;
@@ -338,7 +335,7 @@ describe('native machine-sharing control and execution', () => {
     test((f) =>
       Effect.gen(function* () {
         yield* f.run(
-          f.owner.write('fixture-machine', hex(f.f.phone.publicKey), rid(1), change, f.remote)
+          f.owner.write('fixture-machine', hex(f.f.phone.deviceId), rid(1), change, f.remote)
         );
         // A restarted machine host: no RAM grant, only the persisted pin.
         const cold = yield* f.make('machine', f.f.phone.signer);
@@ -380,12 +377,12 @@ describe('native machine-sharing control and execution', () => {
     test((f) =>
       Effect.gen(function* () {
         yield* f.run(
-          f.owner.write('fixture-machine', hex(f.f.phone.publicKey), rid(1), change, f.remote)
+          f.owner.write('fixture-machine', hex(f.f.phone.deviceId), rid(1), change, f.remote)
         );
         yield* f.run(
           f.owner.write(
             'fixture-machine',
-            hex(f.f.phone.publicKey),
+            hex(f.f.phone.deviceId),
             rid(2),
             { kind: 'project', localProjectId: 'project-b', sharedWithTeam: true },
             f.remote
@@ -446,7 +443,7 @@ describe('native machine-sharing control and execution', () => {
         yield* f.run(
           f.owner.write(
             'fixture-machine',
-            hex(f.f.phone.publicKey),
+            hex(f.f.phone.deviceId),
             rid(1),
             { kind: 'machine', sharedWithTeam: false },
             f.remote
@@ -454,7 +451,7 @@ describe('native machine-sharing control and execution', () => {
         );
         yield* f.run(f.machine.read('fixture-machine', f.remote));
         yield* f.run(
-          f.owner.write('fixture-machine', hex(f.f.phone.publicKey), rid(2), change, f.remote)
+          f.owner.write('fixture-machine', hex(f.f.phone.deviceId), rid(2), change, f.remote)
         );
         let attempts = 0;
         const remote: SharingRemote = {
@@ -492,7 +489,7 @@ describe('native machine-sharing control and execution', () => {
         yield* f.run(
           f.owner.write(
             'fixture-machine',
-            hex(f.f.phone.publicKey),
+            hex(f.f.phone.deviceId),
             rid(1),
             { kind: 'machine', sharedWithTeam: false },
             f.remote
@@ -500,7 +497,7 @@ describe('native machine-sharing control and execution', () => {
         );
         yield* f.run(f.machine.read('fixture-machine', f.remote));
         yield* f.run(
-          f.owner.write('fixture-machine', hex(f.f.phone.publicKey), rid(2), change, f.remote)
+          f.owner.write('fixture-machine', hex(f.f.phone.deviceId), rid(2), change, f.remote)
         );
         const entered = yield* Deferred.make<void>();
         const release = yield* Deferred.make<void>();
@@ -538,7 +535,7 @@ describe('native machine-sharing control and execution', () => {
   it('opens and updates the latest signed policy without fetching missing intermediate revisions', () =>
     test((f) =>
       Effect.gen(function* () {
-        const generation = hex(f.f.phone.publicKey);
+        const generation = hex(f.f.phone.deviceId);
         yield* f.run(f.owner.write('fixture-machine', generation, rid(1), change, f.remote));
         yield* f.run(
           f.owner.write(
@@ -584,7 +581,7 @@ describe('native machine-sharing control and execution', () => {
   it('retains owner-only session grants across restart and revokes without opening execution', () =>
     test((f) =>
       Effect.gen(function* () {
-        const generation = hex(f.f.phone.publicKey);
+        const generation = hex(f.f.phone.deviceId);
         const member = yield* f.make('member-session-reader', f.bob.signer);
         const grant = {
           kind: 'session',
@@ -641,7 +638,7 @@ describe('native machine-sharing control and execution', () => {
         const owner = yield* f.make('writer').pipe(Scope.provide(scope));
         expect(
           yield* f.run(
-            owner.write('fixture-machine', hex(f.f.phone.publicKey), rid(1), change, f.remote)
+            owner.write('fixture-machine', hex(f.f.phone.deviceId), rid(1), change, f.remote)
           )
         ).toEqual({
           status: 'pending',
@@ -658,7 +655,7 @@ describe('native machine-sharing control and execution', () => {
         f.io.offline = false;
         expect(
           yield* f.run(
-            reopened.write('fixture-machine', hex(f.f.phone.publicKey), rid(1), change, f.remote)
+            reopened.write('fixture-machine', hex(f.f.phone.deviceId), rid(1), change, f.remote)
           )
         ).toEqual({
           status: 'saved',
@@ -671,7 +668,7 @@ describe('native machine-sharing control and execution', () => {
             yield* Effect.result(
               reopened.write(
                 'fixture-machine',
-                hex(f.f.phone.publicKey),
+                hex(f.f.phone.deviceId),
                 rid(1),
                 { kind: 'machine', sharedWithTeam: false },
                 f.remote
@@ -689,7 +686,7 @@ describe('native machine-sharing control and execution', () => {
           .make('retained-machine', f.f.phone.signer)
           .pipe(Scope.provide(lifetime));
         yield* f.run(
-          f.owner.write('fixture-machine', hex(f.f.phone.publicKey), rid(1), change, f.remote)
+          f.owner.write('fixture-machine', hex(f.f.phone.deviceId), rid(1), change, f.remote)
         );
         const allow = () =>
           f.run(machine.authorize('fixture-machine', hex(f.bob.publicKey), 'project-a', f.remote));
@@ -703,7 +700,7 @@ describe('native machine-sharing control and execution', () => {
         yield* f.run(
           f.owner.write(
             'fixture-machine',
-            hex(f.f.phone.publicKey),
+            hex(f.f.phone.deviceId),
             rid(2),
             { kind: 'machine', sharedWithTeam: false },
             f.remote
@@ -732,12 +729,12 @@ describe('native machine-sharing control and execution', () => {
         const member = yield* f.make('member', f.bob.signer).pipe(Scope.provide(lifetime));
         const bob = hex(f.bob.publicKey);
         yield* f.run(
-          f.owner.write('fixture-machine', hex(f.f.phone.publicKey), rid(1), change, f.remote)
+          f.owner.write('fixture-machine', hex(f.f.phone.deviceId), rid(1), change, f.remote)
         );
         yield* f.run(
           f.owner.write(
             'fixture-machine',
-            hex(f.f.phone.publicKey),
+            hex(f.f.phone.deviceId),
             rid(2),
             { kind: 'machine', sharedWithTeam: false },
             f.remote
@@ -765,7 +762,7 @@ describe('native machine-sharing control and execution', () => {
         yield* f.run(
           f.owner.write(
             'fixture-machine',
-            hex(f.f.phone.publicKey),
+            hex(f.f.phone.deviceId),
             rid(3),
             { kind: 'machine', sharedWithTeam: true },
             f.remote
@@ -781,7 +778,7 @@ describe('native machine-sharing control and execution', () => {
     test((f) =>
       Effect.gen(function* () {
         yield* f.run(
-          f.owner.write('fixture-machine', hex(f.f.phone.publicKey), rid(1), change, f.remote)
+          f.owner.write('fixture-machine', hex(f.f.phone.deviceId), rid(1), change, f.remote)
         );
         const allow = () =>
           f.run(
@@ -832,7 +829,7 @@ it('retains private defaults for a missing policy and refuses a machine writer',
       expect(
         Result.isFailure(
           yield* Effect.result(
-            f.machine.write('fixture-machine', hex(f.f.phone.publicKey), rid(1), change, f.remote)
+            f.machine.write('fixture-machine', hex(f.f.phone.deviceId), rid(1), change, f.remote)
           )
         )
       ).toBe(true);
@@ -843,7 +840,7 @@ it('retains private defaults for a missing policy and refuses a machine writer',
 it('applies a narrow owner intent to fresh state without overwriting another window project changes', () =>
   test((f) =>
     Effect.gen(function* () {
-      const generation = hex(f.f.phone.publicKey);
+      const generation = hex(f.f.phone.deviceId);
       yield* f.run(f.owner.write('fixture-machine', generation, rid(1), change, f.remote));
       const another = yield* f.make('another-owner-window');
       yield* f.run(
@@ -902,7 +899,7 @@ it('does not rebase a confirmed CAS conflict or replace its original on retry', 
   test((f) =>
     Effect.gen(function* () {
       yield* f.run(
-        f.owner.write('fixture-machine', hex(f.f.phone.publicKey), rid(1), change, f.remote)
+        f.owner.write('fixture-machine', hex(f.f.phone.deviceId), rid(1), change, f.remote)
       );
       const race: SharingRemote = {
         ...f.remote,
@@ -912,7 +909,7 @@ it('does not rebase a confirmed CAS conflict or replace its original on retry', 
         yield* f.run(
           f.owner.write(
             'fixture-machine',
-            hex(f.f.phone.publicKey),
+            hex(f.f.phone.deviceId),
             rid(2),
             { kind: 'machine', sharedWithTeam: false },
             race
@@ -923,7 +920,7 @@ it('does not rebase a confirmed CAS conflict or replace its original on retry', 
         yield* f.run(
           f.owner.write(
             'fixture-machine',
-            hex(f.f.phone.publicKey),
+            hex(f.f.phone.deviceId),
             rid(2),
             { kind: 'machine', sharedWithTeam: false },
             f.remote
@@ -941,12 +938,12 @@ it('keeps the accepted sharing list usable after issuer revocation and re-signs 
   test((f) =>
     Effect.gen(function* () {
       yield* f.run(
-        f.owner.write('fixture-machine', hex(f.f.phone.publicKey), rid(1), change, f.remote)
+        f.owner.write('fixture-machine', hex(f.f.phone.deviceId), rid(1), change, f.remote)
       );
       yield* f.run(
         f.owner.write(
           'fixture-machine',
-          hex(f.f.phone.publicKey),
+          hex(f.f.phone.deviceId),
           rid(98),
           {
             kind: 'session',
@@ -968,25 +965,24 @@ it('keeps the accepted sharing list usable after issuer revocation and re-signs 
       const admission = yield* P.prepareDeviceAdmission({
         genesis: view.genesis,
         membershipId: view.inspectState().owner,
-        encryptionPublicKey: xwingPk(121),
         kind: 'personal',
-        signer: second.signer,
+        signer: second.ledgerSigner,
       });
       const add = yield* P.signLedgerRecord(
-        ok(P.prepareLedgerCommand(view, f.f.owner.publicKey, admission)),
-        f.f.owner.signer
+        ok(P.prepareLedgerCommand(view, f.f.owner.deviceId, admission.command)),
+        f.f.owner.ledgerSigner
       );
       view = ok(
         P.extendLedger(view, [add], { length: view.length + 1, head: P.hashRecordBytes(add) })
       );
       const revoke = yield* P.signLedgerRecord(
         ok(
-          P.prepareLedgerCommand(view, second.publicKey, {
+          P.prepareLedgerCommand(view, second.deviceId, {
             _tag: 'RevokeDevice',
-            target: f.f.owner.publicKey,
+            target: f.f.owner.deviceId,
           })
         ),
-        second.signer
+        second.ledgerSigner
       );
       view = ok(
         P.extendLedger(view, [revoke], { length: view.length + 1, head: P.hashRecordBytes(revoke) })
@@ -1004,7 +1000,7 @@ it('keeps the accepted sharing list usable after issuer revocation and re-signs 
             f.run(
               f.owner.write(
                 'fixture-machine',
-                hex(f.f.phone.publicKey),
+                hex(f.f.phone.deviceId),
                 rid(99),
                 { kind: 'machine', sharedWithTeam: true },
                 f.remote
@@ -1035,7 +1031,7 @@ it('keeps the accepted sharing list usable after issuer revocation and re-signs 
         yield* f.run(
           secondHost.write(
             'fixture-machine',
-            hex(f.f.phone.publicKey),
+            hex(f.f.phone.deviceId),
             rid(2),
             { kind: 'project', localProjectId: 'project-a', sharedWithTeam: true },
             f.remote
@@ -1072,12 +1068,12 @@ it('keeps a withdrawal known after its issuer is revoked, until a newer verified
       const member = yield* f.make('member-after-revoke', f.bob.signer);
       const bob = hex(f.bob.publicKey);
       yield* f.run(
-        f.owner.write('fixture-machine', hex(f.f.phone.publicKey), rid(1), change, f.remote)
+        f.owner.write('fixture-machine', hex(f.f.phone.deviceId), rid(1), change, f.remote)
       );
       yield* f.run(
         f.owner.write(
           'fixture-machine',
-          hex(f.f.phone.publicKey),
+          hex(f.f.phone.deviceId),
           rid(2),
           { kind: 'machine', sharedWithTeam: false },
           f.remote
@@ -1090,25 +1086,24 @@ it('keeps a withdrawal known after its issuer is revoked, until a newer verified
       const admission = yield* P.prepareDeviceAdmission({
         genesis: view.genesis,
         membershipId: view.inspectState().owner,
-        encryptionPublicKey: xwingPk(121),
         kind: 'personal',
-        signer: second.signer,
+        signer: second.ledgerSigner,
       });
       const add = yield* P.signLedgerRecord(
-        ok(P.prepareLedgerCommand(view, f.f.owner.publicKey, admission)),
-        f.f.owner.signer
+        ok(P.prepareLedgerCommand(view, f.f.owner.deviceId, admission.command)),
+        f.f.owner.ledgerSigner
       );
       view = ok(
         P.extendLedger(view, [add], { length: view.length + 1, head: P.hashRecordBytes(add) })
       );
       const revoke = yield* P.signLedgerRecord(
         ok(
-          P.prepareLedgerCommand(view, second.publicKey, {
+          P.prepareLedgerCommand(view, second.deviceId, {
             _tag: 'RevokeDevice',
-            target: f.f.owner.publicKey,
+            target: f.f.owner.deviceId,
           })
         ),
-        second.signer
+        second.ledgerSigner
       );
       view = ok(
         P.extendLedger(view, [revoke], { length: view.length + 1, head: P.hashRecordBytes(revoke) })
@@ -1132,7 +1127,7 @@ it('keeps a withdrawal known after its issuer is revoked, until a newer verified
       yield* f.run(
         secondHost.write(
           'fixture-machine',
-          hex(f.f.phone.publicKey),
+          hex(f.f.phone.deviceId),
           rid(3),
           { kind: 'machine', sharedWithTeam: true },
           f.remote
@@ -1148,7 +1143,7 @@ it('persists removal barriers and cannot revive an older active head', () =>
   test((f) =>
     Effect.gen(function* () {
       yield* f.run(
-        f.owner.write('fixture-machine', hex(f.f.phone.publicKey), rid(1), change, f.remote)
+        f.owner.write('fixture-machine', hex(f.f.phone.deviceId), rid(1), change, f.remote)
       );
       yield* f.run(f.machine.read('fixture-machine', f.remote));
       const old = f.head()!;
@@ -1165,7 +1160,7 @@ it('charges slow I/O to the cache lifetime and a backward clock never renews it'
   test((f) =>
     Effect.gen(function* () {
       yield* f.run(
-        f.owner.write('fixture-machine', hex(f.f.phone.publicKey), rid(1), change, f.remote)
+        f.owner.write('fixture-machine', hex(f.f.phone.deviceId), rid(1), change, f.remote)
       );
       const slow: SharingRemote = {
         ...f.remote,
@@ -1243,7 +1238,7 @@ it('does not publish a delayed old read over a newer verified withdrawal', () =>
   test((f) =>
     Effect.gen(function* () {
       yield* f.run(
-        f.owner.write('fixture-machine', hex(f.f.phone.publicKey), rid(1), change, f.remote)
+        f.owner.write('fixture-machine', hex(f.f.phone.deviceId), rid(1), change, f.remote)
       );
       yield* f.run(f.machine.read('fixture-machine', f.remote));
       const old = f.head();
@@ -1264,7 +1259,7 @@ it('does not publish a delayed old read over a newer verified withdrawal', () =>
       yield* f.run(
         f.owner.write(
           'fixture-machine',
-          hex(f.f.phone.publicKey),
+          hex(f.f.phone.deviceId),
           rid(2),
           { kind: 'machine', sharedWithTeam: false },
           f.remote
@@ -1304,12 +1299,12 @@ it('concurrent retries of one intent adopt one retained original before publicat
       const second = yield* f.make('concurrent-writer', signer);
       const a = yield* Effect.forkChild(
         f
-          .run(first.write('fixture-machine', hex(f.f.phone.publicKey), rid(1), change, f.remote))
+          .run(first.write('fixture-machine', hex(f.f.phone.deviceId), rid(1), change, f.remote))
           .pipe(Effect.result)
       );
       const b = yield* Effect.forkChild(
         f
-          .run(second.write('fixture-machine', hex(f.f.phone.publicKey), rid(1), change, f.remote))
+          .run(second.write('fixture-machine', hex(f.f.phone.deviceId), rid(1), change, f.remote))
           .pipe(Effect.result)
       );
       yield* Deferred.await(ready);
@@ -1326,7 +1321,7 @@ it('concurrent retries of one intent adopt one retained original before publicat
 it('isolates pending originals, high water and live caches on same-member machine readmission', () =>
   test((f) =>
     Effect.gen(function* () {
-      const old = hex(f.f.phone.publicKey);
+      const old = hex(f.f.phone.deviceId);
       yield* f.run(f.owner.write('fixture-machine', old, rid(1), change, f.remote));
       yield* f.run(
         f.owner.write(
@@ -1346,19 +1341,18 @@ it('isolates pending originals, high water and live caches on same-member machin
       );
       expect(permitted.allowed).toBe(true);
       const replacement = f.f.ed(29);
-      yield* f.append({ _tag: 'RevokeDevice', target: f.f.phone.publicKey });
+      yield* f.append({ _tag: 'RevokeDevice', target: f.f.phone.deviceId });
       const admission = yield* P.prepareDeviceAdmission({
         genesis: f.view().genesis,
         membershipId: f.view().inspectState().owner,
-        encryptionPublicKey: xwingPk(29),
         kind: 'machine',
         machineId: 'fixture-machine',
-        signer: replacement.signer,
+        signer: replacement.ledgerSigner,
       });
-      yield* f.append(admission);
+      yield* f.append(admission.command);
       f.newResource();
       f.io.lost = false;
-      const generation = hex(replacement.publicKey);
+      const generation = hex(replacement.deviceId);
       const state = yield* f.run(f.owner.read('fixture-machine', f.remote));
       expect(state).toMatchObject({ generation, head: null, sharedWithTeam: false, projects: [] });
       expect(state.pendingRequest).toBeUndefined();
@@ -1396,7 +1390,7 @@ it('gives a member in one process an exact denial after re-pairing, then the new
     Effect.gen(function* () {
       const member = yield* f.make('member-rejoin', f.bob.signer);
       const bob = hex(f.bob.publicKey);
-      const old = hex(f.f.phone.publicKey);
+      const old = hex(f.f.phone.deviceId);
       const outcome = () =>
         Effect.result(f.run(member.authorize('fixture-machine', bob, undefined, f.remote)));
       yield* f.run(
@@ -1415,19 +1409,18 @@ it('gives a member in one process an exact denial after re-pairing, then the new
         allowed: true,
       });
       const replacement = f.f.ed(29);
-      yield* f.append({ _tag: 'RevokeDevice', target: f.f.phone.publicKey });
+      yield* f.append({ _tag: 'RevokeDevice', target: f.f.phone.deviceId });
       yield* f.append(
-        yield* P.prepareDeviceAdmission({
+        (yield* P.prepareDeviceAdmission({
           genesis: f.view().genesis,
           membershipId: f.view().inspectState().owner,
-          encryptionPublicKey: xwingPk(29),
           kind: 'machine',
           machineId: 'fixture-machine',
-          signer: replacement.signer,
-        })
+          signer: replacement.ledgerSigner,
+        })).command
       );
       f.newResource();
-      const generation = hex(replacement.publicKey);
+      const generation = hex(replacement.deviceId);
       expect(yield* f.run(member.read('fixture-machine', f.remote))).toMatchObject({
         generation,
         head: null,
@@ -1461,7 +1454,7 @@ it('keeps same-member authority when generation proof is unavailable and retries
   test((f) =>
     Effect.gen(function* () {
       yield* f.run(
-        f.owner.write('fixture-machine', hex(f.f.phone.publicKey), rid(1), change, f.remote)
+        f.owner.write('fixture-machine', hex(f.f.phone.deviceId), rid(1), change, f.remote)
       );
       expect(
         (yield* f.run(
@@ -1491,18 +1484,17 @@ it('keeps same-member authority when generation proof is unavailable and retries
 it('qualifies compact ledger checkpoints from originals and preserves the generation across atomic key replacement', () =>
   test((f) =>
     Effect.gen(function* () {
-      const generation = hex(f.f.phone.publicKey);
+      const generation = hex(f.f.phone.deviceId);
       yield* f.run(f.owner.write('fixture-machine', generation, rid(1), change, f.remote));
       const replacement = f.f.ed(30);
       const admission = yield* P.prepareDeviceAdmission({
         genesis: f.view().genesis,
         membershipId: f.view().inspectState().owner,
-        encryptionPublicKey: xwingPk(30),
         kind: 'machine',
         machineId: 'fixture-machine',
-        signer: replacement.signer,
+        signer: replacement.ledgerSigner,
       });
-      yield* f.append({ ...admission, replaces: f.f.phone.publicKey });
+      yield* f.append({ ...admission.command, replaces: f.f.phone.deviceId });
       f.setView(ok(P.restoreVerifiedState(ok(P.exportVerifiedState(f.view())))));
       expect(yield* f.run(f.owner.read('fixture-machine', f.remote))).toMatchObject({
         generation,
@@ -1533,7 +1525,7 @@ it('passive cache evidence counts only the requested machine and never renews a 
       yield* f.run(
         f.owner.write(
           'fixture-machine',
-          hex(f.f.phone.publicKey),
+          hex(f.f.phone.deviceId),
           rid(900),
           { kind: 'machine', sharedWithTeam: true },
           f.remote
@@ -1575,7 +1567,7 @@ it('does not refill a cache from an in-flight read invalidated by a ledger advan
   test((f) =>
     Effect.gen(function* () {
       yield* f.run(
-        f.owner.write('fixture-machine', hex(f.f.phone.publicKey), rid(1), change, f.remote)
+        f.owner.write('fixture-machine', hex(f.f.phone.deviceId), rid(1), change, f.remote)
       );
       const entered = yield* Deferred.make<void>();
       const release = yield* Deferred.make<void>();
@@ -1620,7 +1612,7 @@ for (const revocation of ['member', 'device', 'generation', 'withdrawal'] as con
         yield* f.run(
           f.owner.write(
             'fixture-machine',
-            hex(f.f.phone.publicKey),
+            hex(f.f.phone.deviceId),
             rid(1),
             { kind: 'project', localProjectId: 'project-a', sharedWithTeam: true },
             f.remote
@@ -1637,7 +1629,7 @@ for (const revocation of ['member', 'device', 'generation', 'withdrawal'] as con
           yield* f.run(
             f.owner.write(
               'fixture-machine',
-              hex(f.f.phone.publicKey),
+              hex(f.f.phone.deviceId),
               rid(2),
               { kind: 'machine', sharedWithTeam: false },
               f.remote
@@ -1652,19 +1644,18 @@ for (const revocation of ['member', 'device', 'generation', 'withdrawal'] as con
               membershipId: ok(P.Bytes.membershipId(new Uint8Array(16).fill(20))),
             });
           } else if (revocation === 'device') {
-            yield* f.append({ _tag: 'RevokeDevice', target: f.f.phone.publicKey });
+            yield* f.append({ _tag: 'RevokeDevice', target: f.f.phone.deviceId });
           } else {
-            yield* f.append({ _tag: 'RevokeDevice', target: f.f.phone.publicKey });
+            yield* f.append({ _tag: 'RevokeDevice', target: f.f.phone.deviceId });
             const replacement = f.f.ed(29);
             yield* f.append(
-              yield* P.prepareDeviceAdmission({
+              (yield* P.prepareDeviceAdmission({
                 genesis: f.view().genesis,
                 membershipId: f.view().inspectState().owner,
-                encryptionPublicKey: xwingPk(29),
                 kind: 'machine',
                 machineId: 'fixture-machine',
-                signer: replacement.signer,
-              })
+                signer: replacement.ledgerSigner,
+              })).command
             );
             f.newResource();
           }
@@ -1702,7 +1693,7 @@ it('skips remote.readRequest on fresh writes while reconciling retained pending 
       const fresh = yield* f.run(
         f.owner.write(
           'fixture-machine',
-          hex(f.f.phone.publicKey),
+          hex(f.f.phone.deviceId),
           rid(10),
           { kind: 'project', localProjectId: 'project-a', sharedWithTeam: true },
           countedRemote
@@ -1717,7 +1708,7 @@ it('skips remote.readRequest on fresh writes while reconciling retained pending 
       const pending = yield* f.run(
         f.owner.write(
           'fixture-machine',
-          hex(f.f.phone.publicKey),
+          hex(f.f.phone.deviceId),
           rid(11),
           { kind: 'machine', sharedWithTeam: true },
           countedRemote
@@ -1731,7 +1722,7 @@ it('skips remote.readRequest on fresh writes while reconciling retained pending 
       const reconciled = yield* f.run(
         f.owner.write(
           'fixture-machine',
-          hex(f.f.phone.publicKey),
+          hex(f.f.phone.deviceId),
           rid(11),
           { kind: 'machine', sharedWithTeam: true },
           countedRemote

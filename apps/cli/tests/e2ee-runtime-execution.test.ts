@@ -58,12 +58,14 @@ import {
   Bytes,
   extendLedger,
   hashRecordBytes,
+  signExecutionIntent,
+} from '@lody/e2ee-core/protocol';
+import {
   prepareDeviceAdmission,
   prepareJoinRequest,
   prepareLedgerCommand,
-  signExecutionIntent,
   signLedgerRecord,
-} from '@lody/e2ee-core/protocol';
+} from './e2ee-ledger-v2';
 import { makeNodeE2eeCustody } from '@lody/e2ee-core/adapters/node-custody';
 import { makeCliE2eeCustody } from '../src/lib/e2ee/custody';
 import { makeCliE2eeRuntime } from '../src/lib/e2ee/runtime';

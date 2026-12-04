@@ -7,7 +7,9 @@
   originals use the formats-v1 §10.2 layout: a 112-byte body (transport Ed25519 PKCS#8,
   X-Wing seed, signature seed) under `lody-e2ee/local-device/v2\0` AAD bound to the
   deviceId; opening recomputes that deviceId from the seeds and fails corrupt otherwise.
-  The former 80-byte v1 layout is not read or converted.
+  The former 80-byte v1 layout is not read or converted. A preparation exposes a scoped
+  `ledgerSigner` so a new workspace's genesis can be signed before retention; it closes
+  on retain, discard or custody close, and the retained device opens its own.
   Electron and CLI qualify their own KEK wrappers; generic custody never guesses OS backends.
 - File protection admits machine identities only. Personal devices require OS protection.
   The CLI owns permanent first-creation selection, file permissions and Windows ACL checks.

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { ledgerSignerFor } from './ledger-signer';
 import { Effect, Exit, ManagedRuntime, Result, Scope } from 'effect';
 import { TestClock } from 'effect/testing';
 import { ConvexHttpClient } from 'convex/browser';
@@ -375,19 +376,18 @@ it('signs a real account-pairing admission from the created workspace', async ()
   );
   try {
     const proof = await Effect.runPromise(
-      prepareDeviceAdmission({
-        genesis: Result.getOrThrow(Bytes.genesisHash(raw(prepared.genesisHashHex))),
-        membershipId: Result.getOrThrow(Bytes.membershipId(raw(opened.membershipId!))),
-        encryptionPublicKey: fresh.enc,
-        kind: 'personal',
-        signer: fresh,
-      })
+      Effect.scoped(
+        Effect.flatMap(ledgerSignerFor(fresh), (signer) =>
+          prepareDeviceAdmission({
+            genesis: Result.getOrThrow(Bytes.genesisHash(raw(prepared.genesisHashHex))),
+            membershipId: Result.getOrThrow(Bytes.membershipId(raw(opened.membershipId!))),
+            kind: 'personal',
+            signer,
+          })
+        )
+      )
     );
-    const signed = await approval.sign({
-      signingPublicKey: fresh.publicKey.toBytes(),
-      encryptionPublicKey: fresh.enc.toBytes(),
-      possessionProof: proof.possessionSignature.toBytes(),
-    });
+    const signed = await approval.sign({ possessionEvidence: proof.evidence });
     const record = decodeRecord(signed.record);
     expect(Result.isFailure(record)).toBe(false);
     if (Result.isSuccess(record) && record.success.body.type === 'ordinary')
@@ -618,13 +618,16 @@ it('lets the phone approve a desktop account-pairing request for the workspace i
   );
   const genesis = Result.getOrThrow(Bytes.genesisHash(raw(prepared.genesisHashHex)));
   const proof = await Effect.runPromise(
-    prepareDeviceAdmission({
-      genesis,
-      membershipId: Result.getOrThrow(Bytes.membershipId(raw(opened.membershipId!))),
-      encryptionPublicKey: desktop.enc,
-      kind: 'personal',
-      signer: desktop,
-    })
+    Effect.scoped(
+      Effect.flatMap(ledgerSignerFor(desktop), (signer) =>
+        prepareDeviceAdmission({
+          genesis,
+          membershipId: Result.getOrThrow(Bytes.membershipId(raw(opened.membershipId!))),
+          kind: 'personal',
+          signer,
+        })
+      )
+    )
   );
   const credentialHash = new Uint8Array(32).fill(0x66);
   const binding = await Effect.runPromise(
@@ -654,9 +657,7 @@ it('lets the phone approve a desktop account-pairing request for the workspace i
           genesis: raw(prepared.genesisHashHex),
           identity: () =>
             Effect.succeed({
-              signingPublicKey: desktop.publicKey.toBytes(),
-              encryptionPublicKey: desktop.enc.toBytes(),
-              possessionProof: proof.possessionSignature.toBytes(),
+              possessionEvidence: proof.evidence,
               credentialHash,
             }),
           accept: () => Effect.void,
@@ -685,7 +686,7 @@ it('lets the phone approve a desktop account-pairing request for the workspace i
     if (Result.isSuccess(admission) && admission.success.body.type === 'ordinary') {
       expect(admission.success.body.operation.type).toBe('admitDevice');
       if (admission.success.body.operation.type === 'admitDevice')
-        expect(admission.success.body.operation.signingPublicKey.toBytes()).toEqual(
+        expect(admission.success.body.operation.keyBundle.transportPublicKey).toEqual(
           desktop.publicKey.toBytes()
         );
     }
@@ -764,13 +765,16 @@ async function desktopRequest(
   const requested = await Promise.all(
     workspaces.map(async (workspace) => {
       const proof = await Effect.runPromise(
-        prepareDeviceAdmission({
-          genesis: Result.getOrThrow(Bytes.genesisHash(raw(workspace.genesisHashHex))),
-          membershipId: genesisBody(workspace.genesisRecordHex).membershipId,
-          encryptionPublicKey: desktop.enc,
-          kind: 'personal',
-          signer: desktop,
-        })
+        Effect.scoped(
+          Effect.flatMap(ledgerSignerFor(desktop), (signer) =>
+            prepareDeviceAdmission({
+              genesis: Result.getOrThrow(Bytes.genesisHash(raw(workspace.genesisHashHex))),
+              membershipId: genesisBody(workspace.genesisRecordHex).membershipId,
+              kind: 'personal',
+              signer,
+            })
+          )
+        )
       );
       return {
         workspaceId: workspace.workspaceId,
@@ -778,9 +782,7 @@ async function desktopRequest(
         genesis: raw(workspace.genesisHashHex),
         identity: () =>
           Effect.succeed({
-            signingPublicKey: desktop.publicKey.toBytes(),
-            encryptionPublicKey: desktop.enc.toBytes(),
-            possessionProof: proof.possessionSignature.toBytes(),
+            possessionEvidence: proof.evidence,
             credentialHash,
           }),
         accept: () => Effect.void,

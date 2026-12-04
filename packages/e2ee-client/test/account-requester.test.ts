@@ -2,6 +2,7 @@ import { Deferred, Effect, Exit, Fiber, Result } from 'effect';
 import { describe, expect, it, vi } from 'vitest';
 import { accountUserId, hashRecordBytes } from '@lody/e2ee-core/protocol';
 import { envelopeFixture } from '../../e2ee-core/test/keys/fixture';
+import { pairingEvidence } from './pairing-evidence';
 import {
   makeAccountE2eeRuntime,
   makePortableAccountPairingApprover,
@@ -36,9 +37,7 @@ function fixture() {
       Effect.sync(() => {
         calls.push({ kind: 'prepare', value: pin });
         return {
-          signingPublicKey: new Uint8Array(32).fill(1),
-          encryptionPublicKey: new Uint8Array(1216).fill(2),
-          possessionProof: new Uint8Array(64).fill(3),
+          possessionEvidence: pairingEvidence(1),
           credentialHash: new Uint8Array(32).fill(4),
         };
       }),
@@ -183,9 +182,7 @@ describe('portable account pairing requester', () => {
           genesisHash,
           prepareAccountIdentity: () =>
             Effect.succeed({
-              signingPublicKey: new Uint8Array(32).fill(1),
-              encryptionPublicKey: new Uint8Array(1216).fill(2),
-              possessionProof: new Uint8Array(64).fill(3),
+              possessionEvidence: pairingEvidence(1),
               credentialHash: new Uint8Array(32).fill(4),
             }),
           pendingPersonalJoin: () => Effect.succeed(null),
@@ -242,9 +239,7 @@ describe('portable account pairing requester', () => {
               genesisHash,
               prepareAccountIdentity: () =>
                 Effect.succeed({
-                  signingPublicKey: new Uint8Array(32).fill(1),
-                  encryptionPublicKey: new Uint8Array(1216).fill(2),
-                  possessionProof: new Uint8Array(64).fill(3),
+                  possessionEvidence: pairingEvidence(1),
                   credentialHash: new Uint8Array(32).fill(4),
                 }),
               pendingPersonalJoin: () => Effect.succeed(null),
@@ -333,7 +328,10 @@ describe('portable account pairing approver key delivery', () => {
       Effect.sync(() => {
         rounds.released = (rounds.released ?? 0) + 1;
       }),
-    binding: { device: { toBytes: () => new Uint8Array(32).fill(device) } },
+    binding: {
+      device: { toBytes: () => new Uint8Array(32).fill(device) },
+      deviceId: { toBytes: () => new Uint8Array(32).fill(device + 0x80) },
+    },
     accountApproval: {
       sign: () => Effect.die('unused'),
       settle: () => Effect.succeed('committed' as const),

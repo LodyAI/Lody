@@ -35,17 +35,20 @@ import {
   extendLedger,
   getCommittedEpochStagingKey,
   hashRecordBytes,
-  prepareDeviceAdmission,
   prepareEpochEnvelope,
-  prepareJoinRequest,
-  prepareLedgerCommand,
   prepareLedgerRecord,
   sealHistoryPacket,
   signExecutionIntent,
-  signGenesisRecord,
-  signLedgerRecord,
   verifyLedger,
 } from '@lody/e2ee-core/protocol';
+import {
+  deviceIdIn,
+  prepareDeviceAdmission,
+  prepareJoinRequest,
+  prepareLedgerCommand,
+  signGenesisRecord,
+  signLedgerRecord,
+} from './e2ee-ledger-v2';
 import { makeNodeE2eeCustody, type KekWrapper } from '@lody/e2ee-core/adapters/node-custody';
 import { makeCliE2eeCustody } from '../src/lib/e2ee/custody';
 import { makeCliE2eeRuntime } from '../src/lib/e2ee/runtime';
@@ -290,7 +293,7 @@ const setup = (
               Result.getOrThrow(
                 encodeCbor([
                   rotated.head.toBytes(),
-                  owner.publicKey.toBytes(),
+                  owner.deviceId,
                   [7, 1, commitment.toBytes(), packet],
                 ])
               )
@@ -550,7 +553,7 @@ const queuedInputHarness = Effect.fnUntraced(function* (directory: string, share
     signer: Parameters<typeof signLedgerRecord>[1] = fixture.owner
   ) {
     const record = yield* signLedgerRecord(
-      Result.getOrThrow(prepareLedgerCommand(current, signer.publicKey, command)),
+      Result.getOrThrow(prepareLedgerCommand(current, signer, command)),
       signer
     );
     fixture.records.push(record);

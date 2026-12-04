@@ -23,18 +23,20 @@ import {
   hashRecordBytes,
   machineSharingContentScope,
   machineSharingDigest,
-  prepareDeviceAdmission,
   prepareEpochEnvelope,
-  prepareJoinRequest,
-  prepareLedgerCommand,
   scopedDocumentKey,
   sealMachineSharingPolicy,
   signExecutionIntent,
-  signGenesisRecord,
-  signLedgerRecord,
   verifyLedger,
   verifyMachineSharingGeneration,
 } from '@lody/e2ee-core/protocol';
+import {
+  prepareDeviceAdmission,
+  prepareJoinRequest,
+  prepareLedgerCommand,
+  signGenesisRecord,
+  signLedgerRecord,
+} from './e2ee-ledger-v2';
 import { makeStreamsUpdateBinding } from '@lody/e2ee-core/adapters/loro-streams';
 import { createTestCloudPort } from './test-cloud-port';
 import { lazyExecutionJournal, makeEncryptedAgentExecution } from '../src/lib/e2ee/agent-execution';
@@ -958,7 +960,7 @@ const runProductionSignedTurn = async (
           genesisHash: hex(genesis.genesis.toBytes()),
           machineId: 'machine-1',
           ownerMembershipId: hex(membershipId.toBytes()),
-          generation: hex(machine.publicKey.toBytes()),
+          generation: hex(machine.deviceId),
         };
         const sharingPolicy = {
           ...sharingScope,

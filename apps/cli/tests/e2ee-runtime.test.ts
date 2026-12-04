@@ -58,14 +58,17 @@ import {
   extendLedger,
   hashRecordBytes,
   inspectContentFrame,
-  prepareDeviceAdmission,
   prepareEpochEnvelope,
-  prepareLedgerCommand,
   signExecutionIntent,
-  signGenesisRecord,
-  signLedgerRecord,
   verifyLedger,
 } from '@lody/e2ee-core/protocol';
+import {
+  prepareDeviceAdmission,
+  prepareLedgerCommand,
+  signGenesisRecord,
+  signLedgerRecord,
+  machineAdmissionFromMaterial,
+} from './e2ee-ledger-v2';
 import * as rpcLedgerCatchUp from '../src/lib/e2ee/rpc-ledger-catch-up';
 import { makeNodeE2eeCustody } from '@lody/e2ee-core/adapters/node-custody';
 import { makeCliE2eeCustody } from '../src/lib/e2ee/custody';
@@ -1563,26 +1566,17 @@ describe('machine E2EE local runtime', () => {
               );
               const record = yield* signLedgerRecord(
                 Result.getOrThrow(
-                  prepareLedgerCommand(view, owner.publicKey, {
-                    _tag: 'AdmitDevice',
-                    kind: 'machine',
-                    machineId: 'machine',
-                    replaces: (() => {
-                      const previous = [...view.inspectState().devices].find(
-                        ([, device]) => device.kind === 'machine' && device.machineId === 'machine'
-                      )?.[0];
-                      return previous
-                        ? Result.getOrThrow(Bytes.signingPublicKey(Buffer.from(previous, 'hex')))
-                        : null;
-                    })(),
-                    signingPublicKey: recipient,
-                    encryptionPublicKey: Result.getOrThrow(
-                      Bytes.encryptionPublicKey(Buffer.from(material.encryptionPublicKey, 'hex'))
-                    ),
-                    possessionSignature: Result.getOrThrow(
-                      Bytes.signature(Buffer.from(material.possessionSignature, 'hex'))
-                    ),
-                  })
+                  prepareLedgerCommand(
+                    view,
+                    owner.publicKey,
+                    machineAdmissionFromMaterial(
+                      material,
+                      'machine',
+                      [...view.inspectState().devices.values()].find(
+                        (device) => device.kind === 'machine' && device.machineId === 'machine'
+                      )?.deviceId ?? null
+                    )
+                  )
                 ),
                 owner
               );

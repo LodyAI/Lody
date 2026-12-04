@@ -7,6 +7,8 @@ import {
   hashRecordBytes,
   prepareEpochEnvelope,
   prepareLedgerCommand,
+  evidenceKeyBundle,
+  possessionDigestOf,
   signLedgerRecord,
   signLedgerSnapshot,
   verifyLedger,
@@ -331,21 +333,16 @@ function setupOpenContentHarness(prefix: string, workspaceId: string, pairingSee
                 const decoded = decodePersonalRequest(req.requestHex);
                 recipientDeviceHex = decoded.signingPublicKey;
                 const proposal = Result.getOrThrow(
-                  prepareLedgerCommand(view(), f.owner.publicKey, {
+                  prepareLedgerCommand(view(), f.owner.deviceId, {
                     _tag: 'AdmitDevice',
                     kind: 'personal',
-                    signingPublicKey: Result.getOrThrow(
-                      Bytes.signingPublicKey(unhex(decoded.signingPublicKey))
+                    keyBundle: Result.getOrThrow(
+                      evidenceKeyBundle(unhex(decoded.possessionEvidence))
                     ),
-                    encryptionPublicKey: Result.getOrThrow(
-                      Bytes.encryptionPublicKey(unhex(decoded.encryptionPublicKey))
-                    ),
-                    possessionSignature: Result.getOrThrow(
-                      Bytes.signature(unhex(decoded.possessionSignature))
-                    ),
+                    possessionDigest: possessionDigestOf(unhex(decoded.possessionEvidence)),
                   })
                 );
-                const admitted = yield* signLedgerRecord(proposal, f.owner.signer);
+                const admitted = yield* signLedgerRecord(proposal, f.owner.ledgerSigner);
                 records.push(admitted);
                 const latest = view();
                 const snap = yield* signLedgerSnapshot({
@@ -543,15 +540,13 @@ describe('openContent hot path performance & security invariants', () => {
               ).toEqual(secret);
 
               const revokeProposal = Result.getOrThrow(
-                prepareLedgerCommand(h.view(), h.f.owner.publicKey, {
+                prepareLedgerCommand(h.view(), h.f.owner.deviceId, {
                   _tag: 'RevokeDevice',
-                  target: Result.getOrThrow(
-                    Bytes.signingPublicKey(unhex(h.getRecipientDeviceHex()))
-                  ),
+                  target: h.view().inspectState().devices.get(h.getRecipientDeviceHex())!.deviceId,
                 })
               );
               const revokeRecord = await Effect.runPromise(
-                signLedgerRecord(revokeProposal, h.f.owner.signer)
+                signLedgerRecord(revokeProposal, h.f.owner.ledgerSigner)
               );
               const startIndex = h.records.length;
               h.records.push(revokeRecord);

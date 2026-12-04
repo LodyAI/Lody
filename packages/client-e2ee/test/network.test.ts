@@ -1,4 +1,5 @@
 import { expect, it } from 'vitest';
+import { ledgerSignerFor } from './ledger-signer';
 import { Cause, Effect, Exit, ManagedRuntime, Result } from 'effect';
 import { TestClock } from 'effect/testing';
 import { getFunctionName } from 'convex/server';
@@ -8,8 +9,7 @@ import {
   accountUserId,
   encodeCbor,
   hashRecordBytes,
-  recordSigningBytes,
-  prepareJoinRequest,
+  prepareMemberJoin,
   prepareLedgerCommand,
   signDeviceCredentialBinding,
   signGenesisRecord,
@@ -599,21 +599,21 @@ it('binds an approved member to the credential of the package the session listed
           signingPrivate: new Uint8Array(32).fill(41),
           encryptionPrivate: new Uint8Array(32).fill(42),
         });
+        const ownerLedger = yield* ledgerSignerFor(owner);
         const genesis = yield* signGenesisRecord({
-          signer: owner,
-          encryptionPublicKey: owner.enc,
+          signer: ownerLedger,
           initialKey: Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(7))),
           membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(10))),
           userId: Result.getOrThrow(accountUserId('abc')),
         });
-        const join = yield* prepareJoinRequest({
+        const joined = yield* prepareMemberJoin({
           genesis: genesis.genesis,
           requestId: Result.getOrThrow(Bytes.requestId(new Uint8Array(16).fill(0x51))),
           userId: Result.getOrThrow(accountUserId('teammate')),
-          encryptionPublicKey: applicant.enc,
           expiresAt: Date.now() + 3_600_000,
-          signer: applicant,
+          signer: yield* ledgerSignerFor(applicant),
         });
+        const join = joined.request;
         const credentialHash = '33'.repeat(32);
         const binding = yield* signDeviceCredentialBinding({
           genesis: genesis.genesis,
@@ -630,7 +630,7 @@ it('binds an approved member to the credential of the package the session listed
           })
         );
         const proposal = Result.getOrThrow(
-          prepareLedgerCommand(view, owner.publicKey, {
+          prepareLedgerCommand(view, Result.getOrThrow(Bytes.deviceId(ownerLedger.deviceId)), {
             _tag: 'AdmitMember',
             membershipId: Result.getOrThrow(Bytes.membershipId(join.requestId.toBytes())),
             request: join,
@@ -638,9 +638,9 @@ it('binds an approved member to the credential of the package the session listed
         );
         return {
           genesis,
-          admit: yield* signLedgerRecord(proposal, owner),
+          admit: yield* signLedgerRecord(proposal, ownerLedger),
           keyPackageHex: encodeMemberKeyPackage({
-            request: join,
+            evidence: joined.evidence,
             credentialHash,
             bindingSignature: binding.toBytes(),
           }),
@@ -922,9 +922,9 @@ async function appendOriginal() {
           signingPrivate: new Uint8Array(32).fill(10),
           encryptionPrivate: new Uint8Array(32).fill(9),
         });
+        const ownerLedger = yield* ledgerSignerFor(owner);
         const genesis = yield* signGenesisRecord({
-          signer: owner,
-          encryptionPublicKey: owner.enc,
+          signer: ownerLedger,
           initialKey: Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(7))),
           membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(10))),
           userId: Result.getOrThrow(accountUserId('abc')),
@@ -934,12 +934,12 @@ async function appendOriginal() {
           verifyLedger({ anchor: genesis.genesis, records: [genesis.record], checkpoint: expected })
         );
         const proposal = Result.getOrThrow(
-          prepareLedgerCommand(view, owner.publicKey, {
+          prepareLedgerCommand(view, Result.getOrThrow(Bytes.deviceId(ownerLedger.deviceId)), {
             _tag: 'DeclareCapabilities',
             capabilities: [1],
           })
         );
-        const record = yield* signLedgerRecord(proposal, owner);
+        const record = yield* signLedgerRecord(proposal, ownerLedger);
         const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
         return {
           scope: { ...scope, genesis: genesis.genesis },
@@ -1192,14 +1192,8 @@ function syntheticStagedGroup() {
     signer,
     [7, 1, new Uint8Array(32).fill(0x44), new Uint8Array(72).fill(5)],
   ];
-  const record = Result.getOrThrow(
-    encodeCbor([
-      body,
-      new Uint8Array(
-        sign(null, recordSigningBytes(Result.getOrThrow(encodeCbor(body))), privateKey)
-      ),
-    ])
-  );
+  // A record-shaped v2 original: staging keys bind its body hash, not its signature.
+  const record = Result.getOrThrow(encodeCbor([body, new Uint8Array(3405).fill(3)]));
   const aad = Result.getOrThrow(encodeCbor([new Uint8Array(32).fill(0x11), 1, signer, signer]));
   const envelope = Buffer.concat([aad, Buffer.alloc(1168, 6)]);
   const frame = new Uint8Array(
@@ -1580,7 +1574,10 @@ it.each([undefined, 'zz', 'ordinary', 'wrong-pin'])(
           genesisRecordHex === 'ordinary'
             ? Buffer.from(f.record).toString('hex')
             : genesisRecordHex === 'wrong-pin'
-              ? f.genesisRecordHex.slice(0, -2) + (f.genesisRecordHex.endsWith('00') ? '01' : '00')
+              ? // A body byte: the v2 record hash covers the body, never the signature.
+                f.genesisRecordHex.slice(0, 40) +
+                (f.genesisRecordHex.slice(40, 42) === '00' ? '01' : '00') +
+                f.genesisRecordHex.slice(42)
               : genesisRecordHex,
       }
     );

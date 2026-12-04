@@ -188,6 +188,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
     CandidateProtector.layerFromPromises(options.custody.candidate),
     Layer.succeed(DeviceIdentity, {
       signer: options.device,
+      ledgerSigner: options.device.ledgerSigner,
       encryptionKeyPair: options.device.encryption,
     }),
     Layer.succeed(WorkspaceScope, { genesis })

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { ledgerSignerFor } from './ledger-signer';
 import { Effect, Layer, Result } from 'effect';
 import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
 import { Bytes, signGenesisRecord } from '@lody/e2ee-core/protocol';
@@ -36,8 +37,7 @@ const offerFor = (workspaceId: string, seed: number) =>
           encryptionPrivate: new Uint8Array(32).fill(seed + 1),
         });
         const signed = yield* signGenesisRecord({
-          signer: device,
-          encryptionPublicKey: device.enc,
+          signer: yield* ledgerSignerFor(device),
           initialKey: Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(seed + 2))),
           membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(seed))),
           userId: Result.getOrThrow(Bytes.userId(new Uint8Array(32).fill(8))),

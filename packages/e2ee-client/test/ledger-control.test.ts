@@ -64,7 +64,7 @@ async function setupLedgerControlFixture(workspaceId: string) {
   const nextBody = ok(
     encodeCbor([
       verified.view.head.toBytes(),
-      f.owner.raw,
+      f.owner.deviceId.toBytes(),
       [
         7,
         1,
@@ -81,7 +81,7 @@ async function setupLedgerControlFixture(workspaceId: string) {
     ])
   );
   const nextRecord = await Effect.runPromise(
-    signLedgerRecord(ok(prepareLedgerRecord(verified.view, nextBody)), f.owner.signer)
+    signLedgerRecord(ok(prepareLedgerRecord(verified.view, nextBody)), f.owner.ledgerSigner)
   );
   const ws = Layer.succeed(WorkspaceScope, { genesis: f.context.genesis });
   const stores = (suffix: string) =>

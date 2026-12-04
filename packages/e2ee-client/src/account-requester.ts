@@ -9,7 +9,13 @@ import type {
 } from '@lody/cloud-api';
 import { BackendError, type KeyMailbox } from '@lody/e2ee-core/services';
 import type { E2eeAccountPairingRuntime, E2eeWorkspaceRuntime } from '@lody/platform';
-import { accountUserId, decodeRecord, type LedgerView } from '@lody/e2ee-core/protocol';
+import {
+  accountUserId,
+  decodeRecord,
+  deviceTransportKey,
+  type Bytes,
+  type LedgerView,
+} from '@lody/e2ee-core/protocol';
 import { admissionRecordHash as recordHashOf } from './account-pairing';
 import type {
   AccountPairingApproverFilter,
@@ -173,6 +179,12 @@ export function makeAccountPairingBatch(ports: {
  */
 
 const fail = (code: string) => Object.assign(new Error(`e2ee_${code}`), { code });
+/** The snapshot endorser of an admission: its record signer's Ed25519 transport key, which
+ * endorsements still name until phase 5 retires them. */
+const endorserOf = (view: LedgerView, signer: Bytes.DeviceId): { endorser?: string } => {
+  const key = deviceTransportKey(view, signer);
+  return Result.isSuccess(key) ? { endorser: toHex(key.success.toBytes()) } : {};
+};
 
 /** The account-pairing identity of one workspace on this device. */
 export interface AccountPairingIdentity {
@@ -546,7 +558,7 @@ export function makePortableAccountPairingRequester(input: {
                   pairingSessionId,
                   pages: checked.history,
                   ...(Result.isSuccess(decoded) && decoded.success.body.type === 'ordinary'
-                    ? { endorser: toHex(decoded.success.body.signer.toBytes()) }
+                    ? endorserOf(checked.view, decoded.success.body.signer)
                     : {}),
                 });
                 if (host.activate)
@@ -636,9 +648,11 @@ export function makePortableAccountPairingRequester(input: {
                 ];
               }
             }
+            const endorser = endorserOf(checked.view, decoded.success.body.signer).endorser;
+            if (!endorser) return yield* Effect.fail(fail('missing-binding'));
             yield* host.acceptAccountInvitation({
               invitationHex: toHex(invitation),
-              endorser: toHex(decoded.success.body.signer.toBytes()),
+              endorser,
               genesisRecordHex: checked.genesisRecordHex,
               membershipId: yield* membership(checked.view),
               pairingSessionId,
