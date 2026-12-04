@@ -414,7 +414,11 @@ including edits made while the flag was off: a renderer asks main
 An encrypted workspace switched off runs legacy at once. If its namespace still
 holds rows not yet uploaded (`nativeEncryptedPendingUpload`), or the CLI imported
 its replica (the marker file), the daemon writes the engine's state back into
-its legacy replica: Meta and owned Flocks merge by clock, and a document is
+its legacy replica. The engine counts pending rows per remote, so a namespace
+whose content remote was never configured (a first native start offline) would
+read as empty: the attachment keeps a local row in the never-synced migrations
+room until the first configuration, and while it is there the namespace counts
+as holding unuploaded rows. A missing Meta room is skipped. Meta and owned Flocks merge by clock, and a document is
 written only when the engine holds operations the replica lacks. The legacy
 client then uploads them. The rows also stay in the namespace, so a later start
 repeats the check without growing the replica. The start-up log names the

@@ -10,6 +10,7 @@ import {
 import { encryptedWorkspaceNamespace } from '../workspace-streams-content';
 import { forgetDeclaredDocRooms } from './native-docs';
 import {
+  MIGRATIONS_ROOM,
   nativeRoomEncryption,
   setNativeNamespaceEncryption,
   setNativeNamespaceRemote,
@@ -278,10 +279,26 @@ export async function finishPendingNativeWipes(client: RepoClient, dataDir: stri
 }
 
 /**
+ * Kept in the engine's local migrations room (never synced) from the first
+ * attach until the content remote is configured: until then the engine has no
+ * remote to count this namespace's local writes against.
+ */
+const REMOTE_UNCONFIGURED_KEY = ['remote-unconfigured', NATIVE_CONTENT_REMOTE_ID];
+
+async function contentRemoteStatuses(client: RepoClient, workspaceId: string) {
+  return client
+    .getRemoteStatus(workspaceId, NATIVE_CONTENT_REMOTE_ID)
+    .catch(() => [] as Awaited<ReturnType<RepoClient['getRemoteStatus']>>);
+}
+
+/**
  * Rows of an encrypted workspace this installation's engine has not uploaded yet.
  * While any remain, turning the native switch off does not take effect for that
  * workspace: the legacy path never reads the namespace, so the rows would never
- * upload. Nothing is started when the engine was never used here.
+ * upload. A namespace attached before its content remote was ever configured
+ * (a first native start offline) counts one: its writes cannot be counted yet,
+ * and none of them has been uploaded. Nothing is started when the engine was
+ * never used here.
  */
 export async function nativeEncryptedPendingUpload(
   dataDir: string,
@@ -290,9 +307,14 @@ export async function nativeEncryptedPendingUpload(
 ): Promise<number> {
   if (!existsSync(dataDir)) return 0;
   const { client } = await connect();
-  const statuses = await client
-    .getRemoteStatus(workspaceId, NATIVE_CONTENT_REMOTE_ID)
-    .catch(() => [] as Awaited<ReturnType<RepoClient['getRemoteStatus']>>);
+  const statuses = await contentRemoteStatuses(client, workspaceId);
+  if (statuses.length === 0) {
+    await client.createRoom(workspaceId, MIGRATIONS_ROOM, 'plaintext').catch(() => {});
+    const marker = await client
+      .flockGet(workspaceId, MIGRATIONS_ROOM, REMOTE_UNCONFIGURED_KEY)
+      .catch(() => ({ found: false }));
+    return marker.found ? 1 : 0;
+  }
   return statuses.reduce((total, status) => total + status.pendingOutbox, 0);
 }
 
@@ -440,6 +462,12 @@ export async function attachNativeEncryptedWorkspace(
   setNativeNamespaceWriter(client, workspaceId, options.writer);
   setNativeWriterState(client, workspaceId, 'pending');
   await options.identities.record(options.writer);
+  if ((await contentRemoteStatuses(client, workspaceId)).length === 0) {
+    await client.createRoom(workspaceId, MIGRATIONS_ROOM, 'plaintext');
+    await client.flockBatch(workspaceId, MIGRATIONS_ROOM, [
+      { op: 'put', key: REMOTE_UNCONFIGURED_KEY, value: true },
+    ]);
+  }
 
   let serial: Promise<unknown> = Promise.resolve();
   let closed = false;
@@ -515,6 +543,9 @@ export async function attachNativeEncryptedWorkspace(
       }),
     });
     remoteConfigured = true;
+    await client.flockBatch(workspaceId, MIGRATIONS_ROOM, [
+      { op: 'delete', key: REMOTE_UNCONFIGURED_KEY },
+    ]);
     if (!closed) setNativeNamespaceRemote(client, workspaceId, NATIVE_CONTENT_REMOTE_ID);
   };
   await run(install);

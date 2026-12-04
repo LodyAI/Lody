@@ -372,8 +372,11 @@ export async function writeBackNativeWorkspaceMeta(
       if (error instanceof RepoRpcError && error.code === 'room_not_found') return undefined;
       throw error;
     };
-    legacyRepo.getMeta().importFile((await client.exportFlockRaw(workspaceId, META_ROOM)).bytes);
-    await legacyRepo.persistMetaNow();
+    const meta = await client.exportFlockRaw(workspaceId, META_ROOM).catch(missingRoom);
+    if (meta) {
+      legacyRepo.getMeta().importFile(meta.bytes);
+      await legacyRepo.persistMetaNow();
+    }
     const registered = (await legacyRepo.listFlockDoc()).map((row) => row.flockDocId);
     for (const id of ownedLegacyFlockDocIds(workspaceId, registered)) {
       if (!encrypted) await client.createRoom(workspaceId, flockRoom(id), 'plaintext');
