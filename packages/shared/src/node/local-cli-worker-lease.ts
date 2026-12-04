@@ -137,17 +137,11 @@ async function probeWorkerEndpoint(
         finish('gone');
         return;
       }
-      // Access denial or any non-refusal error on an existing endpoint conservatively
-      // blocks launching a second worker over an unconfirmed process.
       finish('alive');
     });
   });
 }
 
-/**
- * OS-level check for whether a Worker process for this data directory is still
- * alive (including draining after IPC/probe endpoints were closed).
- */
 export async function isLocalCliWorkerAlive(
   options: {
     endpoint?: LocalCliWorkerEndpoint;
@@ -242,9 +236,7 @@ export async function acquireLocalCliWorkerLease(
           if (endpoint.kind === 'unix') {
             try {
               unlinkSocketIfPresent(endpoint.path);
-            } catch {
-              // Best-effort cleanup on shutdown; next acquirer handles ECONNREFUSED.
-            }
+            } catch {}
           }
         },
       },
@@ -253,14 +245,10 @@ export async function acquireLocalCliWorkerLease(
     if (lockFd !== null && lockPath) {
       try {
         fs.closeSync(lockFd);
-      } catch {
-        // Ignore close error.
-      }
+      } catch {}
       try {
         fs.unlinkSync(lockPath);
-      } catch {
-        // Ignore unlink error.
-      }
+      } catch {}
     }
   }
 }

@@ -74,17 +74,11 @@ describe('local CLI worker lease', () => {
       if (first.status !== 'acquired') return;
       leases.push(first.lease);
 
-      // Simulate process crash where socket file stays on disk? Actually close()
-      // unlinks, so simulate crash by listening on a raw server then closing fd
-      // without unlinking.
       await first.lease.close();
       const net = await import('node:net');
       const rawServer = net.createServer();
       await new Promise<void>((resolve) => rawServer.listen(endpoint.path, resolve));
       await new Promise<void>((resolve) => rawServer.close(() => resolve()));
-      // Re-create a stale socket path if close() unlinked it; on macOS/Linux
-      // net.Server.close() unlinks unix sockets, so test via a separate process or
-      // check non-socket refusal below. Here if path exists, it's gone.
       expect(await isLocalCliWorkerAlive({ endpoint })).toBe(false);
     }
   );

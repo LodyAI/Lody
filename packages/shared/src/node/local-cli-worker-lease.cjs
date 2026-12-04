@@ -213,9 +213,7 @@ async function acquireLocalCliWorkerLease(options = {}) {
           if (endpoint.kind === 'unix') {
             try {
               unlinkSocketIfPresent(endpoint.path);
-            } catch {
-              // Best-effort cleanup on shutdown; next acquirer handles ECONNREFUSED.
-            }
+            } catch {}
           }
         },
       },
@@ -224,14 +222,10 @@ async function acquireLocalCliWorkerLease(options = {}) {
     if (lockFd !== null && lockPath) {
       try {
         fs.closeSync(lockFd);
-      } catch {
-        // Ignore close error.
-      }
+      } catch {}
       try {
         fs.unlinkSync(lockPath);
-      } catch {
-        // Ignore unlink error.
-      }
+      } catch {}
     }
   }
 }
