@@ -17,15 +17,34 @@ describe('native engine switch', () => {
   });
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-  it('starts from the stored setting, and an environment variable overrides it', () => {
-    expect(applyNativeEngineSwitch({}, path)).toEqual({
+  it('a setting saved before the toggle was hidden no longer turns the engine on', () => {
+    writeNativeEngineSetting(path, true);
+    const upgraded: NodeJS.ProcessEnv = {};
+    expect(applyNativeEngineSwitch(upgraded, path)).toEqual({
+      workspaceMeta: false,
+      encrypted: false,
+      source: 'default',
+    });
+    expect(upgraded).toMatchObject({ LODY_NATIVE_WORKSPACE_META: '0', LODY_NATIVE_E2EE: '0' });
+    expect(
+      applyNativeEngineSwitch({ LODY_NATIVE_WORKSPACE_META: '1', LODY_NATIVE_E2EE: '1' }, path)
+    ).toEqual({ workspaceMeta: true, encrypted: true, source: 'environment' });
+    writeNativeEngineRemote(path, true);
+    expect(
+      applyNativeEngineSwitch({ LODY_NATIVE_WORKSPACE_META: '1', LODY_NATIVE_E2EE: '1' }, path)
+        .source
+    ).toBe('remote');
+  });
+
+  it('starts from the stored setting where it enables, and an environment variable overrides it', () => {
+    expect(applyNativeEngineSwitch({}, path, true)).toEqual({
       workspaceMeta: false,
       encrypted: false,
       source: 'default',
     });
     writeNativeEngineSetting(path, true);
     const fromSetting: NodeJS.ProcessEnv = {};
-    expect(applyNativeEngineSwitch(fromSetting, path)).toEqual({
+    expect(applyNativeEngineSwitch(fromSetting, path, true)).toEqual({
       workspaceMeta: true,
       encrypted: true,
       source: 'setting',
@@ -33,7 +52,7 @@ describe('native engine switch', () => {
     expect(fromSetting).toMatchObject({ LODY_NATIVE_WORKSPACE_META: '1', LODY_NATIVE_E2EE: '1' });
 
     const developer: NodeJS.ProcessEnv = { LODY_NATIVE_WORKSPACE_META: '0' };
-    expect(applyNativeEngineSwitch(developer, path)).toEqual({
+    expect(applyNativeEngineSwitch(developer, path, true)).toEqual({
       workspaceMeta: false,
       encrypted: false,
       source: 'environment',
@@ -43,16 +62,16 @@ describe('native engine switch', () => {
   it('keeps a launched daemon on the switch main resolved, even after the setting changes', () => {
     writeNativeEngineSetting(path, true);
     const main: NodeJS.ProcessEnv = { HOME: '/home/user' };
-    applyNativeEngineSwitch(main, path);
+    applyNativeEngineSwitch(main, path, true);
     writeNativeEngineSetting(path, false);
     // The daemon inherits main's environment; the new setting waits for the next start.
     const daemon = { ...main };
-    expect(applyNativeEngineSwitch(daemon, path)).toEqual({
+    expect(applyNativeEngineSwitch(daemon, path, true)).toEqual({
       workspaceMeta: true,
       encrypted: true,
       source: 'setting',
     });
-    expect(applyNativeEngineSwitch({}, path).workspaceMeta).toBe(false);
+    expect(applyNativeEngineSwitch({}, path, true).workspaceMeta).toBe(false);
   });
 
   it('turns the engine off when the remote switch says so, over the setting and the environment', () => {
@@ -62,7 +81,7 @@ describe('native engine switch', () => {
     // Each start re-reads the cached value, so an offline start stays off.
     for (const env of [{}, { ...developer }]) {
       const started: NodeJS.ProcessEnv = env;
-      expect(applyNativeEngineSwitch(started, path)).toEqual({
+      expect(applyNativeEngineSwitch(started, path, true)).toEqual({
         workspaceMeta: false,
         encrypted: false,
         source: 'remote',
@@ -71,7 +90,7 @@ describe('native engine switch', () => {
     }
 
     writeNativeEngineRemote(path, false);
-    expect(applyNativeEngineSwitch({}, path)).toMatchObject({
+    expect(applyNativeEngineSwitch({}, path, true)).toMatchObject({
       workspaceMeta: true,
       source: 'setting',
     });
