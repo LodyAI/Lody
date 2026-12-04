@@ -28,7 +28,7 @@ function runtime(
       machineId: 'synthetic-build-server',
       pairingSessionId: session,
       signingPublicKey: '22'.repeat(32),
-      encryptionPublicKey: '33'.repeat(32),
+      encryptionPublicKey: '33'.repeat(1216),
       possessionSignature: '44'.repeat(64),
       credentialHash: '55'.repeat(32),
       bindingSignature: '66'.repeat(64),

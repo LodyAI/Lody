@@ -239,7 +239,7 @@ export function encodePairingRequest(
       (row) =>
         !isBytes(row.genesis, 32) ||
         !isBytes(row.signingPublicKey, 32) ||
-        !isBytes(row.encryptionPublicKey, 32) ||
+        !isBytes(row.encryptionPublicKey, 1216) ||
         !isBytes(row.credentialHash, 32) ||
         !isBytes(row.possessionProof) ||
         row.possessionProof.length === 0 ||
@@ -300,7 +300,7 @@ export function encodePairingApproval(
 }
 
 /** Upper bound checked before any decoding; a full 256-row request stays far below it. */
-const MAX_ENCODED_BYTES = 256 * 1024;
+const MAX_ENCODED_BYTES = 1024 * 1024;
 /** Decode bounded bytes and accept them only if they are exactly the canonical
  * encoding of what they decode to. Anything else fails with `invalid-input`. */
 function decodeCanonical<A>(

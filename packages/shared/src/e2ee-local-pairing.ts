@@ -18,6 +18,7 @@ const machineId = z
 export const LOCAL_E2EE_LEDGER_HANDOFF_MAX_RECORDS = 2048;
 export const LOCAL_E2EE_LEDGER_HANDOFF_MAX_HEX_CHARS = 512 * 1024;
 const hex32 = z.string().regex(/^[0-9a-f]{64}$/);
+const hex1216 = z.string().regex(/^[0-9a-f]{2432}$/);
 const hex16 = z.string().regex(/^[0-9a-f]{32}$/);
 const common = {
   machineId,
@@ -68,7 +69,7 @@ export const LocalE2eePrepareResponseSchema = z
     machineId,
     pairingSessionId: hex16,
     signingPublicKey: hex32,
-    encryptionPublicKey: hex32,
+    encryptionPublicKey: hex1216,
     possessionSignature: z.string().regex(/^[0-9a-f]{128}$/),
     credentialHash: hex32,
     bindingSignature: z.string().regex(/^[0-9a-f]{128}$/),

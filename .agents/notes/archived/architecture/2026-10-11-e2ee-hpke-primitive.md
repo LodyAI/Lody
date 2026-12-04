@@ -2,6 +2,7 @@
 
 Date: 2026-10-11
 Status: implemented
+Archived: 2026-12-03
 Translation: current
 PR: [#1432](https://github.com/LodyAI/Lody/pull/1432)
 
@@ -70,8 +71,8 @@ vector; tests do not depend on Python or the network.
 
 Actual candidate-driver comparison and browser evidence are recorded at PR
 handoff. Candidate's seven core/two Lab historical failures retain the boundaries
-in [P07-a](2026-10-10-e2ee-foundations.md) and
-[P07-b](2026-10-11-e2ee-content-crypto.md); their ledger/recovery/delivery modules
+in [P07-a](../../implemented/architecture/2026-10-10-e2ee-foundations.md) and
+[P07-b](../../implemented/architecture/2026-10-11-e2ee-content-crypto.md); their ledger/recovery/delivery modules
 are excluded, and no historical failure is declared fixed here. Independent
 high-risk review belongs to coordination. Production stores, full envelope workflows,
 platform support matrix and deployed clients remain unverified.

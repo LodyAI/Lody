@@ -2,6 +2,7 @@ import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { Effect, Result } from 'effect';
 import * as Bytes from '../../src/internal/foundation/bytes';
+import { deriveXWingPublicKey } from '../../src/internal/crypto/xwing';
 import { encodeCbor, bytesEqual, type CborValue } from '../../src/internal/foundation/cbor';
 import {
   hashRecordBytes,
@@ -30,7 +31,21 @@ export function signed(body: readonly CborValue[], signer = owner) {
     encodeCbor([body, signer.sign(Buffer.concat([Buffer.from('lody-e2ee/sig/v1\0'), bytes]))])
   );
 }
-export const genesis = signed([1, owner.pk, filled(10), filled(10, 16), filled(101), filled(20)]);
+export const xwingPk = (n: number) => {
+  const seed = filled(n & 0xff);
+  seed[0] = n & 0xff;
+  seed[1] = (n >> 8) & 0xff;
+  return deriveXWingPublicKey(seed)!;
+};
+export const genesis = signed([
+  1,
+  1,
+  owner.pk,
+  filled(10),
+  filled(10, 16),
+  xwingPk(101),
+  filled(20),
+]);
 export const anchor = ok(Bytes.genesisHash(hashRecordBytes(genesis).toBytes()));
 export const rotate = (parent = hashRecordBytes(genesis), n = 21) =>
   signed([parent.toBytes(), owner.pk, [7, 1, filled(n), filled(30, 72)]]);
@@ -94,7 +109,7 @@ export {
 
 export function selfAdmission() {
   const target = keys(2),
-    enc = filled(102);
+    enc = xwingPk(102);
   const proof = ok(
     possessionSigningBytes({
       genesis: anchor,

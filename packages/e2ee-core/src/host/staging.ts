@@ -32,7 +32,7 @@ export const EpochStagedGroupKeyDto = Schema.Struct({
 export type EpochStagedGroupKeyDto = typeof EpochStagedGroupKeyDto.Type;
 
 /** Wire form of one staged envelope. @category Staging wire contract */
-export const EpochStagedEnvelopeDto = Schema.Struct({ recipient: Hash, frameHex: Hex(512) });
+export const EpochStagedEnvelopeDto = Schema.Struct({ recipient: Hash, frameHex: Hex(2048) });
 export type EpochStagedEnvelopeDto = typeof EpochStagedEnvelopeDto.Type;
 
 /**
@@ -181,7 +181,7 @@ export function epochStagingRequestSigningBytes(
     const count = group.envelopes.length;
     for (let index = 0; index < count; index++) {
       const row = group.envelopes[index];
-      if (!row || !hash(row.recipient) || !hex(row.frameHex, 512) || seen.has(row.recipient))
+      if (!row || !hash(row.recipient) || !hex(row.frameHex, 2048) || seen.has(row.recipient))
         return invalid();
       seen.add(row.recipient);
       rows.push([row.recipient, row.frameHex]);

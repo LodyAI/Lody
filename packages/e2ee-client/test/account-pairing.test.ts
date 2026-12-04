@@ -268,7 +268,7 @@ describe('portable account pairing workflow', () => {
               identity: () =>
                 Effect.succeed({
                   signingPublicKey: new Uint8Array(32).fill(0x30),
-                  encryptionPublicKey: new Uint8Array(32).fill(0x40),
+                  encryptionPublicKey: new Uint8Array(1216).fill(0x40),
                   possessionProof: new Uint8Array(64).fill(0x50),
                   credentialHash: new Uint8Array(32).fill(0x60),
                 }),
@@ -599,7 +599,7 @@ describe('portable account pairing workflow', () => {
               identity: () =>
                 Effect.succeed({
                   signingPublicKey: fill(0x30),
-                  encryptionPublicKey: fill(0x40),
+                  encryptionPublicKey: fill(0x40, 1216),
                   possessionProof: fill(0x50, 64),
                   credentialHash: fill(0x60),
                 }),
@@ -1286,7 +1286,7 @@ describe('approval coverage across workspaces', () => {
             identity: () =>
               Effect.succeed({
                 signingPublicKey: fill(0x30 + index),
-                encryptionPublicKey: fill(0x40 + index),
+                encryptionPublicKey: fill(0x40 + index, 1216),
                 possessionProof: fill(0x50 + index, 64),
                 credentialHash: fill(0x60 + index),
               }),

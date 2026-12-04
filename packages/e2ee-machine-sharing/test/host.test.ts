@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { describe, it, expect } from 'vitest';
 import { Clock, Deferred, Effect, Exit, Fiber, Result, Scope } from 'effect';
 import * as P from '@lody/e2ee-core/protocol';
-import { disposeEpochKey } from '@lody/e2ee-core/internal';
+import { deriveXWingPublicKey, disposeEpochKey } from '@lody/e2ee-core/internal';
 import { envelopeFixture } from '../../e2ee-core/test/keys/fixture';
 import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
 import {
@@ -20,6 +20,8 @@ import type { E2eeMachineSharingVersion, E2eeMachineSharingHeadState } from '@lo
 
 const hex = (v: { toBytes(): Uint8Array }) => Buffer.from(v.toBytes()).toString('hex');
 const ok = Result.getOrThrow;
+const xwingPk = (n: number) =>
+  ok(P.Bytes.encryptionPublicKey(deriveXWingPublicKey(new Uint8Array(32).fill(n))!));
 /** Every case runs once per store: the desktop's SQLite file, then the browser's
  * IndexedDB (fake-indexeddb in Node). Same names reopen the same storage in one case. */
 type Backend = {
@@ -76,7 +78,7 @@ const setup = Effect.fnUntraced(function* (backend: Backend) {
     genesis: view.genesis,
     requestId: ok(P.Bytes.requestId(new Uint8Array(16).fill(20))),
     userId: ok(P.Bytes.userId(new Uint8Array(32).fill(20))),
-    encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(new Uint8Array(32).fill(120))),
+    encryptionPublicKey: xwingPk(120),
     expiresAt: null,
     signer: bob.signer,
   });
@@ -966,7 +968,7 @@ it('keeps the accepted sharing list usable after issuer revocation and re-signs 
       const admission = yield* P.prepareDeviceAdmission({
         genesis: view.genesis,
         membershipId: view.inspectState().owner,
-        encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(new Uint8Array(32).fill(121))),
+        encryptionPublicKey: xwingPk(121),
         kind: 'personal',
         signer: second.signer,
       });
@@ -1088,7 +1090,7 @@ it('keeps a withdrawal known after its issuer is revoked, until a newer verified
       const admission = yield* P.prepareDeviceAdmission({
         genesis: view.genesis,
         membershipId: view.inspectState().owner,
-        encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(new Uint8Array(32).fill(121))),
+        encryptionPublicKey: xwingPk(121),
         kind: 'personal',
         signer: second.signer,
       });
@@ -1348,7 +1350,7 @@ it('isolates pending originals, high water and live caches on same-member machin
       const admission = yield* P.prepareDeviceAdmission({
         genesis: f.view().genesis,
         membershipId: f.view().inspectState().owner,
-        encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(new Uint8Array(32).fill(29))),
+        encryptionPublicKey: xwingPk(29),
         kind: 'machine',
         machineId: 'fixture-machine',
         signer: replacement.signer,
@@ -1418,7 +1420,7 @@ it('gives a member in one process an exact denial after re-pairing, then the new
         yield* P.prepareDeviceAdmission({
           genesis: f.view().genesis,
           membershipId: f.view().inspectState().owner,
-          encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(new Uint8Array(32).fill(29))),
+          encryptionPublicKey: xwingPk(29),
           kind: 'machine',
           machineId: 'fixture-machine',
           signer: replacement.signer,
@@ -1495,7 +1497,7 @@ it('qualifies compact ledger checkpoints from originals and preserves the genera
       const admission = yield* P.prepareDeviceAdmission({
         genesis: f.view().genesis,
         membershipId: f.view().inspectState().owner,
-        encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(new Uint8Array(32).fill(30))),
+        encryptionPublicKey: xwingPk(30),
         kind: 'machine',
         machineId: 'fixture-machine',
         signer: replacement.signer,
@@ -1658,7 +1660,7 @@ for (const revocation of ['member', 'device', 'generation', 'withdrawal'] as con
               yield* P.prepareDeviceAdmission({
                 genesis: f.view().genesis,
                 membershipId: f.view().inspectState().owner,
-                encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(new Uint8Array(32).fill(29))),
+                encryptionPublicKey: xwingPk(29),
                 kind: 'machine',
                 machineId: 'fixture-machine',
                 signer: replacement.signer,

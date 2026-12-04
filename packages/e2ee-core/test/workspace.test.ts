@@ -179,7 +179,7 @@ it('refuses a recovery-only successor without changing v1 history rules, then tr
     recovery = f.ed(24),
     personal = f.ed(25);
   const member = ok(Bytes.membershipId(new Uint8Array(16).fill(23)));
-  const encryptionPublicKey = ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(23)));
+  const encryptionPublicKey = ok(Bytes.encryptionPublicKey(new Uint8Array(1216).fill(23)));
   const append = (
     signer: typeof f.owner.signer,
     command: Parameters<typeof prepareLedgerCommand>[2]
@@ -231,7 +231,7 @@ it('refuses a recovery-only successor without changing v1 history rules, then tr
           yield* prepareDeviceAdmission({
             genesis: f.context.genesis,
             membershipId: member,
-            encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(24))),
+            encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(1216).fill(24))),
             kind: 'recovery',
             signer: recovery.signer,
           })
@@ -253,7 +253,7 @@ it('refuses a recovery-only successor without changing v1 history rules, then tr
           yield* prepareDeviceAdmission({
             genesis: f.context.genesis,
             membershipId: member,
-            encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(25))),
+            encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(1216).fill(25))),
             kind: 'personal',
             signer: personal.signer,
           })

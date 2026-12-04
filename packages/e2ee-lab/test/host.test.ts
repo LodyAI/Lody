@@ -11,7 +11,7 @@ import { hashRecordBytes, verifyLedger, recordSigningBytes } from '@lody/e2ee-co
 import { prepareDeviceAdmission, prepareLedgerCommand } from '@lody/e2ee-core/protocol';
 import { signLedgerRecord } from '@lody/e2ee-core/protocol';
 import { frameLedgerRecord } from '@lody/e2ee-core/protocol';
-import { fixture } from './ledger-fixture';
+import { fixture, xwingPk } from './ledger-fixture';
 import { makeLabCredentials, labPossessionMessage } from '../src/platform/credentials';
 import { makeLabControlGateway, LabControlGatewayError } from '../src/platform/control-gateway';
 import { makeLabHttpHost } from '../src/platform/host';
@@ -132,7 +132,7 @@ describe('real loopback Lab credentials and control HTTP composition', () => {
             const command = yield* prepareDeviceAdmission({
               genesis: f.anchor,
               membershipId: f.membership,
-              encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(120))),
+              encryptionPublicKey: xwingPk(120),
               kind: 'personal',
               signer,
             });
@@ -243,7 +243,7 @@ describe('real loopback Lab credentials and control HTTP composition', () => {
               membershipId: f.membership,
               kind: 'recovery',
               signer: recovery,
-              encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(123))),
+              encryptionPublicKey: xwingPk(123),
             });
             const recoveryRecord = yield* signLedgerRecord(
               ok(prepareLedgerCommand(currentView(), f.owner.publicKey, recoveryCommand)),
@@ -258,7 +258,7 @@ describe('real loopback Lab credentials and control HTTP composition', () => {
               membershipId: f.membership,
               kind: 'personal',
               signer: newPersonal,
-              encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(124))),
+              encryptionPublicKey: xwingPk(124),
             });
             const personalRecord = yield* signLedgerRecord(
               ok(prepareLedgerCommand(currentView(), recovery.publicKey, personalCommand)),
@@ -295,7 +295,7 @@ describe('real loopback Lab credentials and control HTTP composition', () => {
               membershipId: otherMembership,
               kind: 'personal',
               signer: newPersonal,
-              encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(124))),
+              encryptionPublicKey: xwingPk(124),
             });
             const foreignOperation = [...operation];
             foreignOperation[4] = foreignProof.possessionSignature.toBytes();
