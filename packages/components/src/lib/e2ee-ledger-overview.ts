@@ -1,4 +1,10 @@
-import { historicalContentIdentity, type DeviceKind, type Role } from '@lody/e2ee-core/protocol';
+import {
+  deviceIdOf,
+  deviceTransportKey,
+  historicalContentIdentity,
+  type DeviceKind,
+  type Role,
+} from '@lody/e2ee-core/protocol';
 import { Result } from 'effect';
 import { bytesToHex, type VerifiedLedgerHistory } from './e2ee-ledger-history';
 
@@ -48,7 +54,8 @@ export interface LedgerOverview {
   events: LedgerEventSummary[];
 }
 
-type ReadableSigner = import('@lody/e2ee-core/protocol').Bytes.SigningPublicKey;
+/** Records name devices by deviceId (formats-v1 §3.2). */
+type ReadableSigner = import('@lody/e2ee-core/protocol').Bytes.DeviceId;
 
 const ROLE_ORDER: Record<Role, number> = { owner: 0, admin: 1, member: 2, guest: 3 };
 
@@ -71,7 +78,9 @@ export function ledgerOverview(history: VerifiedLedgerHistory): LedgerOverview {
   const actorOf = (signer: ReadableSigner) => {
     const membership = deviceMember.get(bytesToHex(signer.toBytes()));
     if (membership !== undefined) return label(membership);
-    const identity = historicalContentIdentity(history.view, signer);
+    const identity = Result.flatMap(deviceTransportKey(history.view, signer), (key) =>
+      historicalContentIdentity(history.view, key)
+    );
     return Result.isFailure(identity)
       ? null
       : label(bytesToHex(identity.success.memberInstance.toBytes()));
@@ -92,7 +101,7 @@ export function ledgerOverview(history: VerifiedLedgerHistory): LedgerOverview {
       case 'admitMember': {
         const membership = bytesToHex(op.membershipId.toBytes());
         admit(membership);
-        deviceMember.set(bytesToHex(op.request.signingPublicKey.toBytes()), membership);
+        deviceMember.set(bytesToHex(deviceIdOf(op.request.keyBundle)), membership);
         return { type: 'admitMember', actor, member: label(membership) };
       }
       case 'setRole':
@@ -103,14 +112,16 @@ export function ledgerOverview(history: VerifiedLedgerHistory): LedgerOverview {
           role: op.role,
         };
       case 'admitDevice': {
-        const device = bytesToHex(op.signingPublicKey.toBytes());
+        const device = bytesToHex(deviceIdOf(op.keyBundle));
         // A device is admitted by a device of its own member.
         if (actor) deviceMember.set(device, actor.membershipId);
         return { type: 'admitDevice', actor, device, kind: op.kind };
       }
       case 'revokeDevice': {
         const device = bytesToHex(op.target.toBytes());
-        const identity = historicalContentIdentity(history.view, op.target);
+        const identity = Result.flatMap(deviceTransportKey(history.view, op.target), (key) =>
+          historicalContentIdentity(history.view, key)
+        );
         const owner =
           deviceMember.get(device) ??
           (Result.isSuccess(identity)
