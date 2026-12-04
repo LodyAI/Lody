@@ -281,11 +281,11 @@ import {
   readHistoryEntry,
   type SessionBackend,
 } from '@/session/session-backend';
-import {
-  type ContentBlock,
+import type {
+  ContentBlock,
   RequestPermissionRequest,
   RequestPermissionResponse,
-} from '@agentclientprotocol/sdk';
+} from '@/agent/drivers/protocol-driver';
 import {
   publishCodeCollabFileIndexFlock,
   publishCodeCollabFileIndexSignalFlock,

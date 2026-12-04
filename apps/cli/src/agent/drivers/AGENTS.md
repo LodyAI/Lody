@@ -2,7 +2,7 @@
 
 `CLAUDE.md` is a symlink to this file. Edit `AGENTS.md` only.
 
-Wire protocol drivers (`v1/`, `v2/`) and shared Lody extension ports (`extensions/`).
+Wire protocol drivers (`v1/`, `v2/`) and shared Lody extension ports (`extensions/`). Design rationale and P1 > P2 > P3 routing boundaries are recorded in [ACP v2 dual-driver architecture](../../../../../.agents/notes/implemented/architecture/2026-12-01-acp-v2-dual-driver-architecture.md).
 
 ## Boundary invariants
 

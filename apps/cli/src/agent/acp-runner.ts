@@ -25,7 +25,7 @@ import {
   type Stream,
   type RequestPermissionRequest,
   type RequestPermissionResponse,
-} from '@agentclientprotocol/sdk/unstable';
+} from './drivers/protocol-driver';
 import { v4 as uuidV4 } from 'uuid';
 
 import type { Logger } from '@/utils/logger';

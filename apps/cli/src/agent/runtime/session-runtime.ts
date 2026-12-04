@@ -26,6 +26,7 @@ import {
   type EntityStoreStep,
   type SessionActivitySnapshot,
   type SessionScope,
+  type SubmissionOutcome,
 } from '@lody/shared/agent-domain';
 import {
   Clock,
@@ -60,6 +61,25 @@ export class AgentRuntimeClosedError extends Data.TaggedError('AgentRuntimeClose
 export class AgentWireOperationError extends Data.TaggedError('AgentWireOperationError')<{
   readonly operationName: string;
   readonly cause: unknown;
+}> {}
+
+/** Tagged error raised when the agent provably rejects a prompt before inserting it into the turn. */
+export class AgentPromptRejectedBeforeInsertError extends Data.TaggedError(
+  'AgentPromptRejectedBeforeInsertError'
+)<{
+  readonly sessionId: string;
+  readonly code: number;
+  readonly reason: string;
+  readonly isAuthRequired: boolean;
+}> {}
+
+/** Tagged error raised when a prompt submission fails with ambiguous transport state. */
+export class AgentPromptTransportAmbiguousError extends Data.TaggedError(
+  'AgentPromptTransportAmbiguousError'
+)<{
+  readonly sessionId: string;
+  readonly message: string;
+  readonly cause?: unknown;
 }> {}
 
 /** Diagnostic sink injected into `AgentSessionRuntime` so workflow tests stay silent or observable. */
@@ -219,6 +239,19 @@ export interface AgentSessionRuntimeApi {
   ingestEvent: (event: AgentDomainEvent) => Effect.Effect<EntityStoreStep>;
   acknowledgePromptEcho: (scope: SessionScope, messageId: string) => Effect.Effect<EntityStoreStep>;
 
+  submitForegroundTurn: (args: {
+    readonly scope: SessionScope;
+    readonly submitEffect: Effect.Effect<SubmissionOutcome, unknown>;
+    readonly onOutcome?: (outcome: SubmissionOutcome) => Effect.Effect<void>;
+  }) => Effect.Effect<
+    SessionActivitySnapshot,
+    | AgentRuntimeClosedError
+    | AgentPromptRejectedBeforeInsertError
+    | AgentPromptTransportAmbiguousError
+    | unknown
+  >;
+  abortActiveTurns: (cause: unknown) => Effect.Effect<void>;
+
   getAvailableCommands: Effect.Effect<readonly DomainAvailableCommand[] | undefined>;
   waitForAvailableCommands: (
     timeoutMs: number
@@ -256,9 +289,22 @@ export class AgentSessionRuntime extends Context.Service<
     const commandWaitersRef = yield* Ref.make<
       ReadonlySet<Deferred.Deferred<readonly DomainAvailableCommand[]>>
     >(new Set());
+    const turnWaitersRef = yield* Ref.make<
+      ReadonlySet<{
+        readonly sessionId: AgentWireSessionId;
+        readonly deferred: Deferred.Deferred<SessionActivitySnapshot, unknown>;
+      }>
+    >(new Set());
     const pendingRawTokensRef = yield* Ref.make<ReadonlySet<Deferred.Deferred<void>>>(new Set());
     const closedRef = yield* Ref.make<boolean>(false);
     const shutdownReceiptRef = yield* Ref.make<Deferred.Deferred<void> | null>(null);
+
+    const abortActiveTurns = Effect.fnUntraced(function* (cause: unknown) {
+      const waiters = yield* Ref.getAndSet(turnWaitersRef, new Set());
+      for (const waiter of waiters) {
+        yield* Deferred.fail(waiter.deferred, cause);
+      }
+    });
 
     const resetActivityIfChanged = Effect.gen(function* () {
       if (!areActivitySnapshotsEqual(activityRef.value, INITIAL_SESSION_ACTIVITY_SNAPSHOT)) {
@@ -267,6 +313,7 @@ export class AgentSessionRuntime extends Context.Service<
     });
 
     const resetSessionStartup = Effect.gen(function* () {
+      yield* abortActiveTurns(new Error('ACP session startup reset'));
       yield* Ref.set(activeWireSessionRef, null);
       yield* Ref.set(commandsObservedRef, undefined);
       yield* resetActivityIfChanged;
@@ -336,6 +383,27 @@ export class AgentSessionRuntime extends Context.Service<
         if (!areActivitySnapshotsEqual(prev, event.snapshot)) {
           yield* SubscriptionRef.set(activityRef, event.snapshot);
         }
+        if (event.snapshot.state === 'idle') {
+          const currentWaiters = yield* Ref.get(turnWaitersRef);
+          const matching: Array<{
+            readonly sessionId: AgentWireSessionId;
+            readonly deferred: Deferred.Deferred<SessionActivitySnapshot, unknown>;
+          }> = [];
+          const remaining = new Set<(typeof matching)[number]>();
+          for (const waiter of currentWaiters) {
+            if (waiter.sessionId === event.scope.sessionId) {
+              matching.push(waiter);
+            } else {
+              remaining.add(waiter);
+            }
+          }
+          if (matching.length > 0) {
+            yield* Ref.set(turnWaitersRef, remaining);
+            for (const waiter of matching) {
+              yield* Deferred.succeed(waiter.deferred, event.snapshot);
+            }
+          }
+        }
       }
 
       if (
@@ -361,6 +429,55 @@ export class AgentSessionRuntime extends Context.Service<
       const step = acknowledgePromptMessageId(currentStore, scope, messageId);
       yield* Ref.set(storeRef, step.store);
       return step;
+    });
+
+    const submitForegroundTurn = Effect.fnUntraced(function* (args: {
+      readonly scope: SessionScope;
+      readonly submitEffect: Effect.Effect<SubmissionOutcome, unknown>;
+      readonly onOutcome?: (outcome: SubmissionOutcome) => Effect.Effect<void>;
+    }) {
+      const deferred = yield* Deferred.make<SessionActivitySnapshot, unknown>();
+      const waiter = { sessionId: args.scope.sessionId, deferred };
+      yield* Ref.update(turnWaitersRef, (set) => {
+        const next = new Set(set);
+        next.add(waiter);
+        return next;
+      });
+
+      return yield* Effect.gen(function* () {
+        const outcome = yield* trackRawExecution(args.submitEffect);
+        if (args.onOutcome) {
+          yield* args.onOutcome(outcome);
+        }
+        if (outcome.status === 'rejected_before_insert') {
+          return yield* new AgentPromptRejectedBeforeInsertError({
+            sessionId: args.scope.sessionId,
+            code: outcome.code,
+            reason: outcome.reason,
+            isAuthRequired: outcome.isAuthRequired ?? false,
+          });
+        }
+        if (outcome.status === 'transport_ambiguous') {
+          return yield* new AgentPromptTransportAmbiguousError({
+            sessionId: args.scope.sessionId,
+            message: outcome.message,
+            cause: outcome.cause,
+          });
+        }
+        if (outcome.messageId) {
+          yield* acknowledgePromptEcho(args.scope, outcome.messageId);
+        }
+        return yield* Deferred.await(deferred);
+      }).pipe(
+        Effect.ensuring(
+          Ref.update(turnWaitersRef, (set) => {
+            if (!set.has(waiter)) return set;
+            const next = new Set(set);
+            next.delete(waiter);
+            return next;
+          })
+        )
+      );
     });
 
     const waitForAvailableCommands = Effect.fnUntraced(function* (timeoutMs: number) {
@@ -487,6 +604,13 @@ export class AgentSessionRuntime extends Context.Service<
             yield* hooks.closeWireTransport().pipe(Effect.ignore);
           }
 
+          yield* abortActiveTurns(
+            new AgentRuntimeClosedError({
+              sessionId: options.lodySessionId,
+              operationName: 'shutdown',
+            })
+          );
+
           const stillPending = (yield* Ref.get(pendingRawTokensRef)).size > 0;
           if (stillPending) {
             yield* Effect.raceFirst(awaitPendingExecutions, Effect.sleep(Duration.millis(1_000)));
@@ -507,6 +631,8 @@ export class AgentSessionRuntime extends Context.Service<
       setActiveWireSession,
       ingestEvent,
       acknowledgePromptEcho,
+      submitForegroundTurn,
+      abortActiveTurns,
       getAvailableCommands: Ref.get(commandsObservedRef),
       waitForAvailableCommands,
       getConfigOptions,

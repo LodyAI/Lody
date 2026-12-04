@@ -40,25 +40,8 @@ const PROVIDER_IDENTITIES = new Set([
 ]);
 
 const LEGACY_SDK_IMPORT_ALLOWLIST = new Set([
-  'apps/cli/src/agent/acknowledged-steer.ts',
   'apps/cli/src/agent/acp-authentication.ts',
-  'apps/cli/src/agent/acp-capabilities.ts',
-  'apps/cli/src/agent/acp-capability-normalization.ts',
-  'apps/cli/src/agent/acp-runner.ts',
-  'apps/cli/src/agent/acp-session-response-summary.ts',
   'apps/cli/src/agent/agent-client.ts',
-  'apps/cli/src/agent/goal-control.ts',
-  'apps/cli/src/agent/lody-acp-extension.ts',
-  'apps/cli/src/agent/title-generator.ts',
-  'apps/cli/src/lib/acp-agent-attachments.ts',
-  'apps/cli/src/lib/acp/history.ts',
-  'apps/cli/src/lib/history-session-catalog-client.ts',
-  'apps/cli/src/lib/local-project-history-sync-service.ts',
-  'apps/cli/src/lib/message-handler.ts',
-  'apps/cli/src/lib/session-image-download.ts',
-  'apps/cli/src/session/session-execution-service.ts',
-  'apps/cli/src/session/session-manager.ts',
-  'apps/cli/src/session/session.ts',
   'apps/cli/src/types/acp-extension-codex.d.ts',
   'packages/shared/src/acp/ask-user-question.ts',
   'packages/shared/src/acp/schema.ts',
@@ -224,6 +207,14 @@ for (const file of await listTrackedSources()) {
           `${file}:${line} V2 driver must only import V2 ACP SDK entrypoints (got '${specifier}')`
         );
       }
+    }
+
+    const isCliSessionOrLib =
+      file.startsWith('apps/cli/src/session/') || file.startsWith('apps/cli/src/lib/');
+    if (isCliSessionOrLib && isAcpSdk) {
+      violations.push(
+        `${file}:${line} CLI session/lib modules must stay wire-SDK-free (forbidden import '${specifier}')`
+      );
     }
 
     if (isAcpSdk && !isDrivers && !LEGACY_SDK_IMPORT_ALLOWLIST.has(file)) {
