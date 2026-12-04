@@ -87,7 +87,6 @@ function derInteger(der: Uint8Array, at: number): readonly [value: bigint, next:
   if (!header) return null;
   const [length, start] = header;
   if (length === 0 || start + length > der.length) return null;
-  // Minimal two's-complement encoding of a positive integer.
   if (der[start]! & 0x80) return null;
   if (length > 1 && der[start] === 0 && !(der[start + 1]! & 0x80)) return null;
   return [readUint(der, start, length), start + length];
