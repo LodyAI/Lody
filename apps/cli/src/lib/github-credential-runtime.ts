@@ -14,6 +14,7 @@ const errorCode = error => {
   const code = [error?.code, error?.cause?.code].find(value => typeof value === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(value));
   return typeof code === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(code) ? code : 'unexpected_error';
 };
+// Shared by gh-shim-script.ts via template interpolation; keep githubDebugEnabled stable.
 const githubDebugEnabled = () => typeof process !== 'undefined' && process.env?.LODY_GITHUB_DEBUG === '1';
 const BENIGN_ACQUIRE_CODES = new Set(['personal_auth_missing', 'credential_missing']);
 const diagnostic = (source, stage, error) => {

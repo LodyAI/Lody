@@ -17,7 +17,6 @@ import {
 } from '../src/message-schemas';
 
 import { ACP_AUTHENTICATION_FORM_MAX_BYTES } from '../src/acp-authentication-limits';
-import { formatAgentSenderHeader } from '../src/message-author';
 import { parseSessionImageThumbnailOptions } from '../src/session-image';
 
 describe('message-schemas machine ACP capabilities refresh', () => {
@@ -836,29 +835,5 @@ describe('operation_progress message schema', () => {
       ],
     });
     expect(parsed.success).toBe(false);
-  });
-});
-
-describe('formatAgentSenderHeader', () => {
-  const author = {
-    v: 1 as const,
-    kind: 'agent' as const,
-    sessionId: 'session-requester',
-    turnId: 'turn-1',
-    agentConfigId: 'agent-1',
-    cliType: 'builtin' as const,
-    agentType: 'claude',
-    name: 'Claude Code',
-  };
-
-  it('omits cross-machine notice for same-machine requests and includes it across machines', () => {
-    const sameMachine = formatAgentSenderHeader(author, 'Coordinator', { crossMachine: false });
-    expect(sameMachine).toContain('Source Session: "Coordinator" (session-requester), Claude Code');
-    expect(sameMachine).not.toContain('Requester Machine');
-
-    const crossMachine = formatAgentSenderHeader(author, 'Coordinator', { crossMachine: true });
-    expect(crossMachine).toContain(
-      'Requester Machine: different machine (local file:// paths on this machine are not reachable by the requester).'
-    );
   });
 });

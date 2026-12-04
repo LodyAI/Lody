@@ -1116,7 +1116,7 @@ export class LoroDocumentManager {
   }
 
   /** Past remote receipt for metadata (`undefined`) or a catalog Flock doc. */
-  hasPersistedCatalogFlock(flockDocId: string | undefined): boolean {
+  hasPersistedCatalogRemoteState(flockDocId: string | undefined): boolean {
     return (
       this.sqliteRepoStore !== null &&
       hasPersistedCatalogRemoteState(this.sqliteRepoStore.dbPath, flockDocId)
@@ -1125,7 +1125,7 @@ export class LoroDocumentManager {
 
   /** Past remote receipt, not current connectivity or a fresh authorization verdict. */
   hasPersistedWorkspaceCatalog(): boolean {
-    return this.hasPersistedCatalogFlock(getWorkspaceFlockDocId(this.workspaceId));
+    return this.hasPersistedCatalogRemoteState(getWorkspaceFlockDocId(this.workspaceId));
   }
 
   static async create(

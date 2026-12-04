@@ -186,35 +186,28 @@ export class ResourceDiscovery {
     throw new Error(`Machine not found or not readable.${hints}`);
   }
 
-  /** Whether a missing lookup by id may still arrive once cold catalogs finish first sync. */
-  private missingLookupSyncing(resource: DiscoveryResource, machineId?: string): boolean {
-    const state = this.source.catalogReadiness?.();
-    if (!state) return false;
-    if (resource === 'mcp') return !state.workspace;
-    if (!state.metadata) return true;
-    if (resource === 'machine') return false;
-    if (resource === 'agent_role' && !state.workspace) return true;
-    if (machineId) return state.machines.get(machineId as MachineId) === false;
-    return [...state.machines.values()].some((ready) => !ready);
-  }
-
   /**
-   * Local-first list readiness: never let one cold remote machine poison an already-populated
-   * Role catalog (per-row `availability` reports individual machine readiness).
+   * Local-first catalog readiness:
+   * - `lookup`: whether a missing id may still arrive once cold catalogs finish first sync.
+   * - `list`: never let one cold remote machine poison an already-populated Role/config list
+   *   (per-row `availability` reports individual machine readiness).
    */
-  private listCatalogSyncing(
+  private isCatalogSyncing(
     resource: DiscoveryResource,
-    itemCount: number,
-    machineId?: string
+    options: { mode: 'lookup' | 'list'; itemCount?: number; machineId?: string }
   ): boolean {
     const state = this.source.catalogReadiness?.();
     if (!state) return false;
     if (resource === 'mcp') return !state.workspace;
     if (!state.metadata) return true;
     if (resource === 'machine') return false;
-    if (resource === 'agent_role') return !state.workspace;
-    if (machineId) return state.machines.get(machineId as MachineId) === false;
-    return itemCount === 0 && [...state.machines.values()].some((ready) => !ready);
+    if (resource === 'agent_role') {
+      if (!state.workspace) return true;
+      if (options.mode === 'list') return false;
+    }
+    if (options.machineId) return state.machines.get(options.machineId as MachineId) === false;
+    const anyMachineCold = [...state.machines.values()].some((ready) => !ready);
+    return options.mode === 'list' ? options.itemCount === 0 && anyMachineCold : anyMachineCold;
   }
 
   private async rows(
@@ -436,8 +429,11 @@ export class ResourceDiscovery {
     return {
       ok: true as const,
       workspaceId: this.source.workspaceId,
-      ...(this.listCatalogSyncing(resource, page.items.length, effectiveQuery.machineId) &&
-      !(resource === 'project' && query.kind === 'github')
+      ...(this.isCatalogSyncing(resource, {
+        mode: 'list',
+        itemCount: page.items.length,
+        machineId: effectiveQuery.machineId,
+      }) && !(resource === 'project' && query.kind === 'github')
         ? { sync: { state: 'syncing' as const, reason: 'catalog_syncing', listComplete: false } }
         : {}),
       ...page,
@@ -490,7 +486,8 @@ export class ResourceDiscovery {
     let resolvedId = id;
     let preferredMachineId: string | undefined;
     const failNotFound = (cands: Array<{ id: string; name: string }>): never => {
-      if (this.missingLookupSyncing(resource, resolvedMachineId)) throw new CatalogSyncingError();
+      if (this.isCatalogSyncing(resource, { mode: 'lookup', machineId: resolvedMachineId }))
+        throw new CatalogSyncingError();
       throw new Error(
         `RESOURCE_NOT_FOUND: resource does not exist or is not readable.${formatDidYouMeanSuffix(id, cands)}`
       );

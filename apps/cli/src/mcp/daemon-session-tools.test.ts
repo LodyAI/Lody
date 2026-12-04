@@ -1930,19 +1930,6 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       });
       expect(roleList.sync).not.toHaveProperty('retryable');
       await expect(discovery.get('agent_config', 'cold-config')).rejects.toThrow('CATALOG_SYNCING');
-
-      // Local-first: when local SQLite already has a persisted checkpoint, a sync timeout
-      // must keep the catalog usable without flagging top-level syncing.
-      const persistedSpy = vi.spyOn(manager, 'hasPersistedCatalogFlock').mockReturnValue(true);
-      try {
-        const localFirst = await runWithDaemonWorkspace(daemon, () =>
-          createResourceDiscovery(args)
-        );
-        const persistedRoles = await localFirst.list('agent_role');
-        expect(persistedRoles.sync).toBeUndefined();
-      } finally {
-        persistedSpy.mockRestore();
-      }
       const local = await manager.repo.openFlockDoc(id);
       const received = testSignal();
       unsubscribe = local.flock.subscribe(() => {

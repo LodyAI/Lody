@@ -58,7 +58,8 @@ Root/CLI rules apply; `specs/session-orchestration.md` owns behavior.
   exploration and concrete traces whenever scheduling semantics change.
 - Receipts coalesce into one intent when idle, unpaused and released; busy Sessions wait
   for normal release. Claim requires a wakeable result and freezes all available members.
-  Later arrivals wait; pause, empty queues and duplicates cannot wake.
+  Later arrivals wait; pause, empty queues and duplicates cannot wake. Read acknowledgement
+  consumes only unclaimed rows (`claim IS NULL`), keeping claimed batches and `operations` intact.
 - Automatic batches deeper than `LODY_MAX_CHAIN_DEPTH` keep their results queued and
   are reported to the human once ([chain cap](README.md#chain-depth-cap)).
 - The Inbox continuation prompt and `batchPreview` header only describe the delegated

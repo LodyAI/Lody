@@ -33,6 +33,7 @@ export {
   SessionRunConfigValidationError,
 } from './session-catalog-read';
 import { sessionInboxCommand } from './session-inbox';
+import { completionItems, summarizeCompletionCounts } from '@/orchestration/inbox/model';
 import {
   formatDidYouMeanSuffix,
   resolveMcpAgentConfigSelection,
@@ -614,29 +615,16 @@ function formatOperationCompletionSummary(
     const msg = completion.error.message.replace(/\s+/g, ' ').trim().slice(0, 200);
     return `[operation_completion ${item.operationId} (${item.operationKind}): error ${completion.error.code}${msg ? ` - ${msg}` : ''}]`;
   }
-  const items =
-    completion.type === 'result' ? completion.value.items : (completion.partial?.items ?? []);
-  let succeeded = 0;
-  let failed = 0;
-  let cancelled = 0;
+  const items = completionItems(completion);
   const targets: string[] = [];
   for (const entry of items) {
-    if (entry.status === 'succeeded') succeeded += 1;
-    else if (entry.status === 'failed') failed += 1;
-    else if (entry.status === 'cancelled') cancelled += 1;
     if (targets.length < 5 && entry.target?.sessionId) {
       targets.push(
         entry.label ? `${entry.label}(${entry.target.sessionId})` : entry.target.sessionId
       );
     }
   }
-  const counts = [
-    succeeded ? `${succeeded} succeeded` : undefined,
-    failed ? `${failed} failed` : undefined,
-    cancelled ? `${cancelled} cancelled` : undefined,
-  ]
-    .filter(Boolean)
-    .join(', ');
+  const counts = summarizeCompletionCounts(items);
   const targetSuffix = targets.length
     ? `; targets: ${targets.join(', ')}${items.length > targets.length ? `, +${items.length - targets.length} more` : ''}`
     : '';
@@ -4801,8 +4789,8 @@ export async function sendSessionChatResult(
     userTurnId: string;
     chainDepth: number;
     bypassSessionQuota?: boolean;
-    /** Agent chat: steer a running turn instead of queueing behind it. */
-    steerActiveTurn?: boolean;
+    /** Agent chat delivery: `queue` queues behind active work, `steer` steers it, omitted on replay. */
+    deliveryMode?: 'queue' | 'steer';
     workspaceMetaPrewriteSatisfied?: boolean;
     prevalidatedTarget?: SessionMeta;
   },
@@ -4938,7 +4926,7 @@ export async function sendSessionChatResult(
       : localHost?.readActiveTurnId(sessionId)
     : undefined;
   // A shared member's derivation never steers another principal's running turn.
-  const steerTurnId = orchestration?.steerActiveTurn ? activeTurnId : undefined;
+  const steerTurnId = orchestration?.deliveryMode === 'steer' ? activeTurnId : undefined;
   const userTurn = await appendUserPromptHistory({
     steer: steerTurnId !== undefined,
     ...(derivedFrom ? { derivedFrom } : {}),
@@ -5097,9 +5085,7 @@ export async function sendSessionChatResult(
   // unconfirmed remote steer) runs this input after the current turn. Retries
   // and daemon replays leave delivery unset.
   const ordinaryDelivery: SessionChatDelivery | undefined =
-    orchestration?.steerActiveTurn === undefined ||
-    !maySteer ||
-    userTurn.existingStatus !== undefined
+    orchestration?.deliveryMode === undefined || !maySteer || userTurn.existingStatus !== undefined
       ? undefined
       : activeTurnId === undefined
         ? 'dispatched'

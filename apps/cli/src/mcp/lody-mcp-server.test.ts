@@ -53,11 +53,7 @@ import {
   validateTurnModeAndModel,
 } from '@/commands/session';
 
-import {
-  LODY_HELP_FIRST_COMMANDS,
-  LODY_HELP_INSTRUCTIONS,
-  registeredCommandSchemas,
-} from './tool-help';
+import { LODY_HELP_FIRST_COMMANDS, registeredCommandSchemas } from './tool-help';
 import { allDescriptions } from './tool-signature';
 import {
   __lodyMcpServerInternals,
@@ -322,33 +318,6 @@ describe('Lody MCP tool catalog', () => {
       });
     } finally {
       await handler.close();
-    }
-  });
-
-  it('publishes concise create/chat help without duplicating SYNC_UNAVAILABLE retry prose', async () => {
-    const server = buildLodyMcpServer();
-    const client = new Client({ name: 'retry-guidance-test-client', version: '1.0.0' });
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
-    try {
-      expect(client.getInstructions()).toMatch(
-        /^Lody tools coordinate work across Lody conversations/
-      );
-      expect(client.getInstructions()).toContain(LODY_HELP_INSTRUCTIONS);
-      expect(client.getInstructions()).toContain('without probing lody_catalog first');
-      for (const name of ['lody_session_create', 'lody_session_chat']) {
-        const help = CallToolResultSchema.parse(
-          await client.callTool({ name: 'lody_help', arguments: { command: name } })
-        );
-        const block = help.content.find((item) => item.type === 'text');
-        if (!block || block.type !== 'text') throw new Error('Missing tool help');
-        const { description } = z.object({ description: z.string() }).parse(JSON.parse(block.text));
-        // Retry guidance is delivered just-in-time inside SYNC_UNAVAILABLE errors.
-        expect(description).not.toContain('wait at least 5 seconds between attempts');
-        expect(description).toContain('operationId');
-      }
-    } finally {
-      await Promise.all([client.close(), server.close()]);
     }
   });
 

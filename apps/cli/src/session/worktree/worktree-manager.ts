@@ -1034,7 +1034,6 @@ export class WorktreeManager {
           `BRANCH_NOT_FOUND: GitHub branch "${preferredBranch}" was not found on origin. Push the branch first, or omit branch to use the repository default branch.`
         );
       }
-      candidates.push(...explicitCandidates);
     } else if (this.repoUrl) {
       const primary = await this.resolvePrimaryRemoteBaseRef(env);
       if (primary) {

@@ -313,7 +313,7 @@ function createFixture(
               userTurnId: turnId,
               chainDepth: 0,
               bypassSessionQuota: true,
-              ...(steerActiveTurn ? { steerActiveTurn } : {}),
+              ...(steerActiveTurn ? { deliveryMode: 'steer' as const } : {}),
             }
           )
     );
@@ -1911,7 +1911,7 @@ describe('agent chat to a busy target', () => {
             {},
             undefined,
             undefined,
-            { userTurnId, chainDepth: 0, bypassSessionQuota: true, steerActiveTurn: true },
+            { userTurnId, chainDepth: 0, bypassSessionQuota: true, deliveryMode: 'steer' },
             {
               userId,
               author: {
@@ -2091,7 +2091,12 @@ describe('agent chat to a remote busy target', () => {
           {},
           undefined,
           undefined,
-          { userTurnId, chainDepth: 0, bypassSessionQuota: true, steerActiveTurn: steer }
+          {
+            userTurnId,
+            chainDepth: 0,
+            bypassSessionQuota: true,
+            ...(steer ? { deliveryMode: 'steer' as const } : {}),
+          }
         ),
     };
   }

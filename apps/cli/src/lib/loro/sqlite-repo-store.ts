@@ -111,10 +111,6 @@ export function hasPersistedCatalogRemoteState(
   }
 }
 
-export function hasPersistedFlockRemoteState(dbPath: string, flockDocId: string): boolean {
-  return hasPersistedCatalogRemoteState(dbPath, flockDocId);
-}
-
 export type CliSqliteRepoStore = {
   workspaceId: WorkspaceId;
   sqliteStore: SqliteRepoStore;

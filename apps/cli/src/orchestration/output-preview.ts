@@ -26,6 +26,52 @@ const withinBudget = (value: string, budget: OutputPreviewBudget): boolean =>
   bytes(value) <= budget.maxBytes &&
   (budget.maxTokens === undefined || estimateTextTokens(value) <= budget.maxTokens);
 
+/** Fit head+tail code points of `chars` into an arbitrary monotonic predicate in one binary search. */
+export function fitHeadTailChars(
+  chars: readonly string[],
+  marker: string,
+  fits: (text: string) => boolean,
+  headRatio = 0.5
+): { head: string; tail: string; text: string } {
+  const render = (kept: number) => {
+    const headCount = Math.ceil(kept * headRatio);
+    const tailCount = kept - headCount;
+    const head = chars.slice(0, headCount).join('');
+    const tail = chars.slice(chars.length - tailCount).join('');
+    return { head, tail, text: `${head}${marker}${tail}` };
+  };
+  let low = 0;
+  let high = chars.length;
+  let best = render(0);
+  while (low <= high) {
+    const middle = Math.floor((low + high) / 2);
+    const candidate = render(middle);
+    if (fits(candidate.text)) {
+      best = candidate;
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+  return best;
+}
+
+/** Truncate UTF-8 text from the middle on Unicode code-point boundaries to fit `maxBytes`. */
+export function truncateUtf8HeadTail(
+  text: string,
+  maxBytes: number
+): { text: string; truncated?: true; omittedBytes?: number } {
+  const originalBytes = bytes(text);
+  if (originalBytes <= maxBytes) return { text };
+  const marker = maxBytes >= 5 ? MARKER : '';
+  const best = fitHeadTailChars(Array.from(text), marker, (value) => bytes(value) <= maxBytes);
+  return {
+    text: best.text,
+    truncated: true as const,
+    omittedBytes: originalBytes - bytes(best.head + best.tail),
+  };
+}
+
 /**
  * `head` is a prefix and `tail` a suffix of an output of `total` characters. The
  * largest preview within `budget` keeps ~45% from the start and ~55% from the end

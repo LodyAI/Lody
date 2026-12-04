@@ -216,9 +216,21 @@ export async function buildSessionHistoryForReader(
 /** Characters one by-turn read returns unless `maxChars` asks for another amount. */
 export const DEFAULT_TURN_READ_CHARS = 8_000;
 
+export type SessionHistoryTurnItem = {
+  id: string;
+  role: string;
+  author?: unknown;
+  timestamp: string;
+  completedAt?: string;
+  totalChars: number;
+  offset: number;
+  nextOffset?: number;
+  text: string;
+};
+
 export type SessionHistoryTurnRead = {
   sessionId: string;
-  item: Record<string, unknown>;
+  item: SessionHistoryTurnItem;
 };
 
 /**
@@ -285,10 +297,7 @@ export async function readSessionHistoryTurn(params: {
   const fits = (reply: SessionHistoryTurnRead): boolean => {
     const serialized = JSON.stringify(reply);
     if (Buffer.byteLength(serialized, 'utf8') > params.maxBytes) return false;
-    if (
-      params.maxTokens !== undefined &&
-      estimateTextTokens(String(reply.item.text ?? '')) > params.maxTokens
-    )
+    if (params.maxTokens !== undefined && estimateTextTokens(reply.item.text) > params.maxTokens)
       return false;
     return true;
   };
@@ -330,38 +339,34 @@ const formatCompactAuthor = (author: unknown): string | undefined => {
   return parts.length ? parts.join(' / ') : undefined;
 };
 
-const formatCompactEntry = (entry: Record<string, unknown>): string => {
-  const id = typeof entry.id === 'string' ? entry.id : '';
-  const role = typeof entry.role === 'string' ? entry.role : '';
+const formatCompactEntry = (entry: SessionHistoryPageEntry | SessionHistoryTurnItem): string => {
   const author = formatCompactAuthor(entry.author);
-  const timestamp = typeof entry.timestamp === 'string' ? entry.timestamp : '';
-  const completedAt = typeof entry.completedAt === 'string' ? entry.completedAt : '';
   const timeRange =
-    completedAt && completedAt !== timestamp ? `${timestamp}..${completedAt}` : timestamp;
+    entry.completedAt && entry.completedAt !== entry.timestamp
+      ? `${entry.timestamp}..${entry.completedAt}`
+      : entry.timestamp;
   const flags: string[] = [];
-  if (entry.isError === true) {
-    flags.push(typeof entry.errorReason === 'string' ? `error:${entry.errorReason}` : 'error');
+  if ('isError' in entry && entry.isError === true) {
+    flags.push(entry.errorReason ? `error:${entry.errorReason}` : 'error');
   }
-  if (entry.truncated === true) {
-    const orig = typeof entry.originalChars === 'number' ? `/${entry.originalChars}` : '';
-    const kept = typeof entry.text === 'string' ? Array.from(entry.text).length : 0;
-    flags.push(`truncated:${kept}${orig} chars`);
+  if ('truncated' in entry && entry.truncated === true) {
+    const orig = entry.originalChars !== undefined ? `/${entry.originalChars}` : '';
+    flags.push(`truncated:${Array.from(entry.text).length}${orig} chars`);
   }
-  if (typeof entry.offset === 'number' && typeof entry.totalChars === 'number') {
-    const next = typeof entry.nextOffset === 'number' ? ` nextOffset=${entry.nextOffset}` : '';
+  if ('offset' in entry) {
+    const next = entry.nextOffset !== undefined ? ` nextOffset=${entry.nextOffset}` : '';
     flags.push(`offset=${entry.offset}/${entry.totalChars}${next}`);
   }
   const header = [
-    `[${id}]`,
-    role,
+    `[${entry.id}]`,
+    entry.role,
     author ? `(${author})` : undefined,
     timeRange,
     flags.length ? `[${flags.join(', ')}]` : undefined,
   ]
     .filter(Boolean)
     .join(' ');
-  const text = typeof entry.text === 'string' ? entry.text : '';
-  return `--- ${header} ---\n${text}`;
+  return `--- ${header} ---\n${entry.text}`;
 };
 
 /** Compact plain-text transcript rendering that avoids JSON string-escaping bloat. */

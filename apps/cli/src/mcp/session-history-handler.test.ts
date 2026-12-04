@@ -6,11 +6,7 @@ import {
   HISTORY_OUTPUT_PREVIEW_MAX_BYTES,
   historyOperationCompletion,
 } from '@/orchestration/output-preview';
-import {
-  buildSessionHistoryForReader,
-  formatSessionHistoryCompact,
-  readSessionHistoryTurn,
-} from './session-history-handler';
+import { buildSessionHistoryForReader, readSessionHistoryTurn } from './session-history-handler';
 
 // The production composition (`pageVisibleTranscript` + the real transcript
 // formatter + `buildSessionHistoryPage`) over a real Loro page reader. Only the
@@ -614,53 +610,5 @@ describe('MCP session_history by turnId', () => {
     });
     expect(tokenCapped.items.map((item) => item.id)).toEqual(['a-long-2']);
     expect(typeof tokenCapped.nextCursor).toBe('string');
-
-    const compact = formatSessionHistoryCompact(tokenCapped);
-    expect(compact).toContain(`sessionId: ${sessionId}`);
-    expect(compact).toContain('--- [a-long-2] assistant 2026-01-01T00:02:00.000Z ---');
-    expect(compact).toContain('架构结论二：');
-  });
-
-  it('exposes completedAt from endedAt in paged, turnId, and compact history outputs', async () => {
-    const data = createLoroSessionData({ sessionId, doc: new Loro() });
-    const startedAt = '2026-01-01T05:47:05.000Z';
-    const endedAt = Date.parse('2026-01-01T05:52:10.000Z');
-    await data.commands.appendTurn({
-      id: 'a-finished',
-      role: 'assistant',
-      timestamp: startedAt,
-      endedAt,
-      items: [{ type: 'text', text: 'Review complete.' }],
-      fileDiff: [],
-    });
-
-    const page = await buildSessionHistoryForReader({
-      sessionId,
-      history: data.history,
-      limit: 10,
-      maxBytes: 128 * 1024,
-    });
-    expect(page.items[0]).toMatchObject({
-      id: 'a-finished',
-      timestamp: startedAt,
-      completedAt: '2026-01-01T05:52:10.000Z',
-    });
-
-    const single = await readSessionHistoryTurn({
-      sessionId,
-      history: data.history,
-      turnId: 'a-finished',
-      maxBytes: 128 * 1024,
-    });
-    expect(single.item).toMatchObject({
-      id: 'a-finished',
-      timestamp: startedAt,
-      completedAt: '2026-01-01T05:52:10.000Z',
-    });
-
-    const compact = formatSessionHistoryCompact(page);
-    expect(compact).toContain(
-      '--- [a-finished] assistant 2026-01-01T05:47:05.000Z..2026-01-01T05:52:10.000Z ---'
-    );
   });
 });

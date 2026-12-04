@@ -2,9 +2,11 @@ import { inspect } from 'node:util';
 import { Data } from 'effect';
 import { historyOperationCompletion } from '../output-preview';
 import type {
-  SessionTurnInputConfig,
+  LodyOperationCompletion,
+  LodyOperationItemResult,
   LodyOperationKind,
   OperationCompletionContent,
+  SessionTurnInputConfig,
 } from '@lody/shared';
 
 export const INBOX_PREVIEW_BYTES = 128 * 1024;
@@ -35,7 +37,17 @@ export type InboxMember = {
   completedAt?: string;
   sourceTurnId?: string;
   chainDepth: number;
-  completion: unknown;
+  completion: LodyOperationCompletion;
+};
+export type UnreadInboxSnapshot = {
+  members: InboxMember[];
+  total: number;
+};
+export type UnreadCompletedOperationSummary = {
+  operationId: string;
+  completedAt?: string;
+  status: LodyOperationItemResult['status'];
+  assistantTurnId?: string;
 };
 export type DepthLimitedIntent = { intentId: string; sessionId: string; pendingResults: number };
 export type InboxRelease = InboxInput & {
@@ -53,39 +65,81 @@ export const batchDepth = (input: InboxInput, depths: readonly number[]): number
     ? Math.max(input.config.chainDepth ?? 0, ...depths) + 1
     : (input.config.chainDepth ?? 0);
 
-type CompletionPreviewItem = {
-  status?: string;
-  label?: string;
-  target?: { sessionId?: string; userTurnId?: string };
-  assistantTurnId?: string;
-  cancellationReason?: string;
-  error?: unknown;
-  output?: {
-    text?: string;
-    truncated?: boolean;
-    totalChars?: number;
-    omitted?: unknown;
-    continue?: unknown;
-  };
+export const completionItems = (
+  completion: LodyOperationCompletion
+): readonly LodyOperationItemResult[] => {
+  switch (completion.type) {
+    case 'result':
+      return completion.value.items;
+    case 'cancelled':
+      return completion.partial?.items ?? [];
+    case 'error':
+      return [];
+  }
 };
 
-type CompletionPreviewShape = {
-  type?: string;
-  error?: unknown;
-  truncation?: unknown;
-  value?: { items?: CompletionPreviewItem[] };
-  partial?: { items?: CompletionPreviewItem[] };
+export const summarizeCompletionCounts = (items: readonly LodyOperationItemResult[]): string => {
+  let succeeded = 0;
+  let failed = 0;
+  let cancelled = 0;
+  for (const item of items) {
+    if (item.status === 'succeeded') succeeded += 1;
+    else if (item.status === 'failed') failed += 1;
+    else if (item.status === 'cancelled') cancelled += 1;
+  }
+  return [
+    succeeded ? `${succeeded} succeeded` : undefined,
+    failed ? `${failed} failed` : undefined,
+    cancelled ? `${cancelled} cancelled` : undefined,
+  ]
+    .filter(Boolean)
+    .join(', ');
+};
+
+export const summarizeCompletionStatus = (completion: LodyOperationCompletion): string => {
+  if (completion.type === 'error') return 'error';
+  const items = completionItems(completion);
+  if (items.length === 0) return completion.type;
+  if (items.length === 1) return items[0]!.status;
+  return summarizeCompletionCounts(items) || completion.type;
+};
+
+export const indexUnreadOperationsByTarget = (
+  members: readonly InboxMember[]
+): Map<string, UnreadCompletedOperationSummary[]> => {
+  const byTarget = new Map<string, UnreadCompletedOperationSummary[]>();
+  for (const member of members) {
+    for (const item of completionItems(member.completion)) {
+      const targetSessionId = item.target?.sessionId;
+      if (!targetSessionId) continue;
+      const list = byTarget.get(targetSessionId) ?? [];
+      list.push({
+        operationId: member.operationId,
+        ...(member.completedAt ? { completedAt: member.completedAt } : {}),
+        status: item.status,
+        ...(item.status === 'succeeded' && item.assistantTurnId
+          ? { assistantTurnId: item.assistantTurnId }
+          : {}),
+      });
+      byTarget.set(targetSessionId, list);
+    }
+  }
+  return byTarget;
+};
+
+export const formatUnreadInboxNotice = (unread: UnreadInboxSnapshot): string => {
+  const listed = unread.members.slice(0, 5).map((member) => {
+    const status = summarizeCompletionStatus(member.completion);
+    const at = member.completedAt ? `, completedAt=${member.completedAt}` : '';
+    return `${member.operationId} (${status}${at})`;
+  });
+  const hidden = Math.max(0, unread.total - listed.length);
+  const more = hidden > 0 ? ` (+${hidden} more)` : '';
+  return `[Lody Inbox] ${unread.total} completed operation${unread.total === 1 ? '' : 's'} unread: ${listed.join('; ')}${more}. Available via lody_operation (action "get").`;
 };
 
 const formatBatchMember = (member: InboxMember): string => {
-  const completion = member.completion as CompletionPreviewShape | null | undefined;
-  if (
-    !completion ||
-    typeof completion !== 'object' ||
-    (completion.type !== 'result' && completion.type !== 'partial' && completion.type !== 'error')
-  ) {
-    return JSON.stringify(member);
-  }
+  const { completion } = member;
   const metaParts = [
     member.operationKind,
     `seq=${member.sequence}`,
@@ -100,30 +154,34 @@ const formatBatchMember = (member: InboxMember): string => {
   if (completion.truncation !== undefined) {
     lines.push(`completionTruncation: ${JSON.stringify(completion.truncation)}`);
   }
-  const items = completion.type === 'result' ? completion.value?.items : completion.partial?.items;
-  if (!Array.isArray(items) || items.length === 0) {
+  const items = completionItems(completion);
+  if (items.length === 0) {
     lines.push(JSON.stringify(completion));
     return lines.join('\n');
   }
   for (const item of items) {
     const itemMeta = [
-      `status=${item.status ?? 'unknown'}`,
+      `status=${item.status}`,
       item.label ? `label=${JSON.stringify(item.label)}` : undefined,
       item.target?.sessionId ? `sessionId=${item.target.sessionId}` : undefined,
       item.target?.userTurnId ? `userTurnId=${item.target.userTurnId}` : undefined,
-      item.assistantTurnId ? `assistantTurnId=${item.assistantTurnId}` : undefined,
-      item.cancellationReason ? `cancellationReason=${item.cancellationReason}` : undefined,
+      item.status === 'succeeded' && item.assistantTurnId
+        ? `assistantTurnId=${item.assistantTurnId}`
+        : undefined,
+      item.status === 'cancelled' && item.cancellationReason
+        ? `cancellationReason=${item.cancellationReason}`
+        : undefined,
     ].filter(Boolean);
     lines.push(`[${itemMeta.join(' ')}]`);
-    if (item.error !== undefined) {
+    if (item.status === 'failed') {
       lines.push(`error: ${JSON.stringify(item.error)}`);
     }
-    if (item.output && typeof item.output === 'object') {
+    if (item.status === 'succeeded' && item.output) {
       if (item.output.truncated === true) {
         const { text: _text, ...outputMeta } = item.output;
         lines.push(`outputMeta: ${JSON.stringify(outputMeta)}`);
       }
-      if (typeof item.output.text === 'string' && item.output.text.length > 0) {
+      if (item.output.text.length > 0) {
         lines.push(item.output.text);
       }
     }
@@ -163,9 +221,7 @@ export const batchHistoryMembers = (
       deliveryId: `operation:${batch.sessionId}:${member.operationId}:completion`,
       operationId: member.operationId,
       operationKind: member.operationKind,
-      completion: historyOperationCompletion(
-        member.completion as OperationCompletionContent['completion']
-      ),
+      completion: historyOperationCompletion(member.completion),
     };
     const size = Buffer.byteLength(JSON.stringify(item), 'utf8');
     if (bytes + size > INBOX_HISTORY_PREVIEW_BYTES) break;

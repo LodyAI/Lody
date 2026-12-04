@@ -1,5 +1,11 @@
-import { existsSync } from 'node:fs';
-import { runCommandTextLegacy } from '@lody/shared/node/process';
+import { probeWorkdirGitStatus } from '@/lib/git/probe-workdir-git';
+import {
+  acknowledgeFinishedOperation,
+  acknowledgeOnHistoryRead,
+  attachUnreadInboxNotice,
+  readUnreadOperationsByTarget,
+  type McpInboxStoreAccess,
+} from './mcp-inbox-surface';
 import { canReadSessionForCliRequester } from '@/lib/cloud-cli-port';
 import { LODY_AUTH_URL } from '@/utils/const';
 import { isContainedSession, type ScheduleCommand } from '@lody/shared';
@@ -20,7 +26,6 @@ import { turnNotificationAudience } from '@/lib/notifications/turn-notification-
 import { registerAgentRoleTools } from './agent-role-tools';
 import { proposeAgentRole } from '@/lib/agent-role-proposal';
 import { batchPage } from '@/orchestration/inbox/batch-page';
-import type { InboxMember } from '@/orchestration/inbox/model';
 import { isSessionCollaborationStopped } from '@lody/shared';
 import {
   assertMachineFlockCacheSufficient,
@@ -1521,200 +1526,12 @@ const getSharedOperationStore = (): LodyOperationStore => {
 const withOperationStore = <T>(fn: (store: LodyOperationStore) => T): Promise<T> =>
   runWithOperationStoreBusyRetry(() => fn(getSharedOperationStore()));
 
-const MAX_TRACKED_READ_REQUESTERS = 128;
-const MAX_TRACKED_READ_TURNS_PER_REQUESTER = 500;
-const readAssistantTurnsByRequester = new Map<string, Map<string, Set<string>>>();
-
-const tryWithExistingOperationStore = async <T>(
-  fn: (store: LodyOperationStore) => T
-): Promise<T | undefined> => {
-  const ctx = mcpSessionContextStorage.getStore();
-  if (!ctx) return undefined;
-  try {
-    ctx.assertOperationInboxAvailable?.();
-    const storePath = getLodyOperationStorePath(ctx.machineId);
-    if (!sharedOperationStores.has(storePath) && !existsSync(storePath)) return undefined;
-    return await runWithOperationStoreBusyRetry(() => fn(getSharedOperationStore()));
-  } catch {
-    return undefined;
-  }
-};
-
-type UnreadCompletedOperationSummary = {
-  operationId: string;
-  completedAt?: string;
-  status: string;
-  assistantTurnId?: string;
-};
-
-type InboxCompletionInspect = {
-  type?: string;
-  value?: {
-    items?: Array<{
-      status?: string;
-      target?: { sessionId?: string };
-      assistantTurnId?: string;
-    }>;
-  };
-  partial?: {
-    items?: Array<{
-      status?: string;
-      target?: { sessionId?: string };
-      assistantTurnId?: string;
-    }>;
-  };
-};
-
-const readUnreadCompletedOperationsByTarget = async (
-  ctx: McpSessionContext,
-  userId: string
-): Promise<Map<string, UnreadCompletedOperationSummary[]>> => {
-  const byTarget = new Map<string, UnreadCompletedOperationSummary[]>();
-  const scope = { workspaceId: getMcpWorkspaceId(ctx), sessionId: ctx.sessionId, userId };
-  const unread = await tryWithExistingOperationStore((store) =>
-    typeof store.inbox?.unreadCompleted === 'function' ? store.inbox.unreadCompleted(scope, 50) : []
-  );
-  if (!unread?.length) return byTarget;
-  for (const member of unread) {
-    const completion = member.completion as InboxCompletionInspect | undefined;
-    const items =
-      completion?.type === 'result'
-        ? completion.value?.items
-        : completion?.type === 'partial'
-          ? completion.partial?.items
-          : undefined;
-    if (!Array.isArray(items)) continue;
-    for (const item of items) {
-      const targetSessionId = item.target?.sessionId;
-      if (!targetSessionId) continue;
-      const list = byTarget.get(targetSessionId) ?? [];
-      list.push({
-        operationId: member.operationId,
-        ...(member.completedAt ? { completedAt: member.completedAt } : {}),
-        status: item.status ?? 'unknown',
-        ...(item.status === 'succeeded' && item.assistantTurnId
-          ? { assistantTurnId: item.assistantTurnId }
-          : {}),
-      });
-      byTarget.set(targetSessionId, list);
-    }
-  }
-  return byTarget;
-};
-
-const extractCompletelyReadAssistantTurnIds = (
-  result: SessionHistoryPageResponse | SessionHistoryTurnRead
-): string[] => {
-  if ('item' in result) {
-    const item = result.item;
-    if (item.role === 'assistant' && typeof item.id === 'string' && item.nextOffset === undefined) {
-      return [item.id];
-    }
-    return [];
-  }
-  const ids: string[] = [];
-  for (const item of result.items) {
-    if (
-      item.role === 'assistant' &&
-      typeof item.id === 'string' &&
-      item.truncated !== true &&
-      item.omittedBytes === undefined
-    ) {
-      ids.push(item.id);
-    }
-  }
-  return ids;
-};
-
-const recordAndAcknowledgeReadAssistantTurns = async (
-  ctx: McpSessionContext,
-  userId: string,
-  targetSessionId: string,
-  result: SessionHistoryPageResponse | SessionHistoryTurnRead
-): Promise<void> => {
-  const turnIds = extractCompletelyReadAssistantTurnIds(result);
-  if (turnIds.length === 0) return;
-  const scope = { workspaceId: getMcpWorkspaceId(ctx), sessionId: ctx.sessionId, userId };
-  const requesterKey = `${scope.workspaceId}:${scope.sessionId}:${scope.userId}`;
-  let byTarget = readAssistantTurnsByRequester.get(requesterKey);
-  if (!byTarget) {
-    if (readAssistantTurnsByRequester.size >= MAX_TRACKED_READ_REQUESTERS) {
-      const oldest = readAssistantTurnsByRequester.keys().next().value;
-      if (oldest !== undefined) readAssistantTurnsByRequester.delete(oldest);
-    }
-    byTarget = new Map();
-    readAssistantTurnsByRequester.set(requesterKey, byTarget);
-  }
-  let targetSet = byTarget.get(targetSessionId);
-  if (!targetSet) {
-    targetSet = new Set();
-    byTarget.set(targetSessionId, targetSet);
-  }
-  for (const turnId of turnIds) targetSet.add(turnId);
-  let totalTurns = 0;
-  for (const set of byTarget.values()) totalTurns += set.size;
-  if (totalTurns > MAX_TRACKED_READ_TURNS_PER_REQUESTER) {
-    byTarget.clear();
-    byTarget.set(targetSessionId, new Set(turnIds));
-  }
-  await tryWithExistingOperationStore((store) =>
-    typeof store.inbox?.acknowledgeReadAssistantTurns === 'function'
-      ? store.inbox.acknowledgeReadAssistantTurns(scope, byTarget)
-      : []
-  );
-};
-
-const summarizeInboxMemberStatus = (member: InboxMember): string => {
-  const completion = member.completion as InboxCompletionInspect | undefined;
-  if (completion?.type === 'error') return 'error';
-  const items =
-    completion?.type === 'result'
-      ? completion.value?.items
-      : completion?.type === 'partial'
-        ? completion.partial?.items
-        : undefined;
-  if (!Array.isArray(items) || items.length === 0) return completion?.type ?? 'finished';
-  if (items.length === 1) return items[0]?.status ?? 'finished';
-  let succeeded = 0;
-  let failed = 0;
-  let cancelled = 0;
-  for (const item of items) {
-    if (item.status === 'succeeded') succeeded += 1;
-    else if (item.status === 'failed') failed += 1;
-    else if (item.status === 'cancelled') cancelled += 1;
-  }
-  const parts: string[] = [];
-  if (succeeded > 0) parts.push(`${succeeded} succeeded`);
-  if (failed > 0) parts.push(`${failed} failed`);
-  if (cancelled > 0) parts.push(`${cancelled} cancelled`);
-  return parts.join(', ') || 'finished';
-};
-
-const formatUnreadInboxNotice = (unread: readonly InboxMember[]): string => {
-  const listed = unread.slice(0, 5).map((member) => {
-    const status = summarizeInboxMemberStatus(member);
-    const at = member.completedAt ? `, completedAt=${member.completedAt}` : '';
-    return `${member.operationId} (${status}${at})`;
-  });
-  const more = unread.length > 5 ? ` (+${unread.length - 5} more)` : '';
-  return `[Lody Inbox] ${unread.length} completed operation${unread.length === 1 ? '' : 's'} unread: ${listed.join('; ')}${more}. Available via lody_operation (action "get").`;
-};
-
-const attachUnreadInboxNotice = async (result: CallToolResult): Promise<CallToolResult> => {
-  if (result.isError) return result;
-  const ctx = mcpSessionContextStorage.getStore();
-  const userId = ctx?.frozenInvocation?.requesterUserId;
-  if (!ctx || !userId) return result;
-  const scope = { workspaceId: getMcpWorkspaceId(ctx), sessionId: ctx.sessionId, userId };
-  const unread = await tryWithExistingOperationStore((store) =>
-    typeof store.inbox?.unreadCompleted === 'function' ? store.inbox.unreadCompleted(scope, 10) : []
-  );
-  if (!unread?.length) return result;
-  return {
-    ...result,
-    content: [...result.content, { type: 'text' as const, text: formatUnreadInboxNotice(unread) }],
-  };
-};
+const inboxStoreAccessFor = (ctx: McpSessionContext): McpInboxStoreAccess => ({
+  machineId: ctx.machineId,
+  assertOperationInboxAvailable: ctx.assertOperationInboxAvailable,
+  getOpenStore: getSharedOperationStore,
+  hasOpenStore: (storePath) => sharedOperationStores.has(storePath),
+});
 
 const assertBatchSize = (length: number, maximum: number): void => {
   if (length < 1 || length > maximum) {
@@ -2850,7 +2667,11 @@ const buildSessionStatusMany = async (input: SessionStatusManyToolInput): Promis
     const presence = manager.getPresenceStates() ?? {};
     const nowMs = getServerNow();
     const viewed = collectViewedSessionIdsFromPresence(presence, nowMs);
-    const unreadByTarget = await readUnreadCompletedOperationsByTarget(ctx, requester.userId);
+    const unreadByTarget = readUnreadOperationsByTarget(inboxStoreAccessFor(ctx), {
+      workspaceId: getMcpWorkspaceId(ctx),
+      sessionId: ctx.sessionId,
+      userId: requester.userId,
+    });
     const items = await Promise.all(
       targets.map(async ({ sessionId, session, error: resolveError }) => {
         if (resolveError !== undefined) {
@@ -3015,9 +2836,7 @@ const buildSessionHistory = async (
               turnId: input.turnId,
               offset: input.offset,
               maxChars: input.maxChars,
-              maxTokens:
-                input.maxTokens ??
-                (input.maxChars === undefined ? DEFAULT_MCP_SESSION_HISTORY_TOKENS : undefined),
+              ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
               maxBytes: MAX_MCP_SESSION_HISTORY_BYTES,
               verbose: input.verbose,
             });
@@ -3039,7 +2858,12 @@ const buildSessionHistory = async (
         },
         REMOTE_SESSION_HISTORY_SYNC_WAIT_MS
       );
-      await recordAndAcknowledgeReadAssistantTurns(ctx, requester.userId, sessionId, result);
+      acknowledgeOnHistoryRead(
+        inboxStoreAccessFor(ctx),
+        { workspaceId: getMcpWorkspaceId(ctx), sessionId: ctx.sessionId, userId: requester.userId },
+        sessionId,
+        result
+      );
       return result;
     })
   );
@@ -3721,78 +3545,6 @@ const buildSessionWorkContext = async (
   return repo ? { kind: 'github', repo } : { kind: 'chat' };
 };
 
-const WORKDIR_GIT_PROBE_TIMEOUT_MS = 1_500;
-
-const runWorkdirGitRaw = async (
-  workdir: string,
-  args: readonly string[],
-  maxBytes = 256 * 1024
-): Promise<string | undefined> => {
-  try {
-    const result = await runCommandTextLegacy({
-      command: 'git',
-      args: [...args],
-      cwd: workdir,
-      timeout: WORKDIR_GIT_PROBE_TIMEOUT_MS,
-      maxOutputBytes: maxBytes,
-      check: 'exit-0',
-    });
-    return result.stdout;
-  } catch {
-    return undefined;
-  }
-};
-
-const runWorkdirGit = async (
-  workdir: string,
-  args: readonly string[]
-): Promise<string | undefined> => {
-  const stdout = await runWorkdirGitRaw(workdir, args);
-  const trimmed = stdout?.trim();
-  return trimmed && trimmed.length > 0 ? trimmed : undefined;
-};
-
-/** Best-effort live git probe for `lody_session_create_options.current.git`; never throws. */
-const probeSessionWorkdirGitInfo = async (
-  workdir: string | undefined
-): Promise<{
-  branchName?: string;
-  headCommit?: string;
-  remoteBranch?: string;
-  aheadCount?: number;
-  dirty?: boolean;
-  dirtyFileCount?: number;
-}> => {
-  if (!workdir) return {};
-  const [branchRaw, headCommit, remoteBranch, statusRaw] = await Promise.all([
-    runWorkdirGit(workdir, ['rev-parse', '--abbrev-ref', 'HEAD']),
-    runWorkdirGit(workdir, ['rev-parse', '--short', 'HEAD']),
-    runWorkdirGit(workdir, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']),
-    runWorkdirGitRaw(workdir, ['status', '--porcelain'], 512 * 1024),
-  ]);
-  if (!branchRaw && !headCommit && statusRaw === undefined) return {};
-  const branchName = branchRaw && branchRaw !== 'HEAD' ? branchRaw : undefined;
-  let aheadCount: number | undefined;
-  if (remoteBranch) {
-    const countRaw = await runWorkdirGit(workdir, ['rev-list', '--count', '@{u}..HEAD']);
-    const parsed = countRaw !== undefined ? Number(countRaw) : Number.NaN;
-    if (Number.isInteger(parsed) && parsed >= 0) aheadCount = parsed;
-  }
-  const dirtyLines =
-    statusRaw !== undefined
-      ? statusRaw.split(/\r?\n/u).filter((line) => line.length > 0)
-      : undefined;
-  return {
-    ...(branchName ? { branchName } : {}),
-    ...(headCommit ? { headCommit } : {}),
-    ...(remoteBranch ? { remoteBranch } : {}),
-    ...(aheadCount !== undefined ? { aheadCount } : {}),
-    ...(dirtyLines !== undefined
-      ? { dirty: dirtyLines.length > 0, dirtyFileCount: dirtyLines.length }
-      : {}),
-  };
-};
-
 const buildSessionCurrentInfo = async (
   manager: LoroDocumentManager,
   workspaceId: WorkspaceId,
@@ -3800,8 +3552,10 @@ const buildSessionCurrentInfo = async (
   knownMachineFreshness?: MachineFlockFreshness,
   workdir?: string
 ): Promise<Record<string, unknown>> => {
-  const liveGit = await probeSessionWorkdirGitInfo(workdir);
-  const branchName = liveGit.branchName ?? session.branchName;
+  const liveGit = await probeWorkdirGitStatus(workdir);
+  // Only fall back to recorded `session.branchName` when live git could not be observed;
+  // a live detached HEAD intentionally omits `branchName` rather than echoing a stale branch.
+  const branchName = liveGit ? liveGit.branchName : session.branchName;
   const openPullRequests = resolveSessionPullRequests(session)
     .filter((pr) => pr.status === 'open' || pr.status === 'draft')
     .map((pr) => ({
@@ -3827,11 +3581,10 @@ const buildSessionCurrentInfo = async (
     git: {
       ...(branchName ? { branchName } : {}),
       ...(session.baseBranch ? { baseBranch: session.baseBranch } : {}),
-      ...(liveGit.headCommit ? { headCommit: liveGit.headCommit } : {}),
-      ...(liveGit.remoteBranch ? { remoteBranch: liveGit.remoteBranch } : {}),
-      ...(liveGit.aheadCount !== undefined ? { aheadCount: liveGit.aheadCount } : {}),
-      ...(liveGit.dirty !== undefined ? { dirty: liveGit.dirty } : {}),
-      ...(liveGit.dirtyFileCount !== undefined ? { dirtyFileCount: liveGit.dirtyFileCount } : {}),
+      ...(liveGit?.headCommit ? { headCommit: liveGit.headCommit } : {}),
+      ...(liveGit?.remoteBranch ? { remoteBranch: liveGit.remoteBranch } : {}),
+      ...(liveGit?.aheadCount !== undefined ? { aheadCount: liveGit.aheadCount } : {}),
+      ...(liveGit ? { dirty: liveGit.dirty, dirtyFileCount: liveGit.dirtyFileCount } : {}),
       ...(openPullRequests.length > 0 ? { pullRequests: openPullRequests } : {}),
     },
     agent: {
@@ -4775,7 +4528,7 @@ const startSessionChatOperation = async (args: SessionChatToolInput): Promise<un
           {
             userTurnId: pendingItem.target.userTurnId,
             chainDepth: invoking.chainDepth + 1,
-            steerActiveTurn: args.deliveryMode === 'steer',
+            deliveryMode: args.deliveryMode ?? 'queue',
             workspaceMetaPrewriteSatisfied: true,
             prevalidatedTarget: validatedTarget ?? targetSession,
           },
@@ -5765,7 +5518,7 @@ const startSessionChatManyOperation = async (args: SessionChatManyToolInput): Pr
               userTurnId: storedItem.target.userTurnId,
               chainDepth: invoking.chainDepth + 1,
               bypassSessionQuota: shouldBypassSessionQuota('session_chat_many'),
-              steerActiveTurn: expandedItem.deliveryMode === 'steer',
+              deliveryMode: expandedItem.deliveryMode ?? 'queue',
               workspaceMetaPrewriteSatisfied: true,
               ...(validatedTargets[index] ? { prevalidatedTarget: validatedTargets[index] } : {}),
             },
@@ -6010,7 +5763,16 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
       }
     },
     handlers,
-    (_name, result) => attachUnreadInboxNotice(result)
+    async (_name, result) => {
+      const ctx = mcpSessionContextStorage.getStore();
+      const userId = ctx?.frozenInvocation?.requesterUserId;
+      if (!ctx || !userId) return result;
+      return attachUnreadInboxNotice(
+        inboxStoreAccessFor(ctx),
+        { workspaceId: getMcpWorkspaceId(ctx), sessionId: ctx.sessionId, userId },
+        result
+      );
+    }
   );
 
   registerAgentRoleTools(
@@ -6669,19 +6431,8 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
           await withOperationStore((store) => {
             const operation = store.get(ctx.sessionId as SessionId, args.operationId);
             const snapshot = store.snapshot(operation);
-            if (
-              snapshot.state === 'finished' &&
-              operation &&
-              typeof store.inbox?.acknowledgeOperation === 'function'
-            ) {
-              store.inbox.acknowledgeOperation(
-                {
-                  workspaceId: operation.workspaceId ?? getMcpWorkspaceId(ctx),
-                  sessionId: operation.requesterSessionId ?? ctx.sessionId,
-                  userId: ctx.frozenInvocation?.requesterUserId ?? operation.requesterUserId,
-                },
-                args.operationId
-              );
+            if (operation) {
+              acknowledgeFinishedOperation(store, operation, ctx.frozenInvocation?.requesterUserId);
             }
             return snapshot;
           })

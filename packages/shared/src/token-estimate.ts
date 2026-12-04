@@ -1,4 +1,4 @@
-/** Conservative single-pass cross-model token estimator for truncation and history budgets. */
+/** Monotonic conservative single-pass token estimator for code-point binary searches and history budgets. */
 export function estimateTextTokens(text: string): number {
   let cjk = 0;
   let asciiAlpha = 0;

@@ -284,13 +284,13 @@ guide through help, with field descriptions on single-create inputs, batch defau
 items. The guide explains target/configuration precedence, omitted-context
 behavior, code bases, file visibility and context transfer before dispatch.
 
-| Selection                                                   | Directory and code effect                                                                                                                                                  |
-| ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `useCurrentSessionAsParent=true`                            | A same-machine Tab shares the current workspace, including its existing worktree and uncommitted files. No `workContext` or nested Tab is allowed.                         |
-| `false`, `workContext.kind=local`, `worktree` omitted/false | Uses the registered project's original directory on the target machine. It does not select a session-owned worktree; an explicit branch can switch the original directory. |
-| `false`, `workContext.kind=local`, `worktree=true`          | Creates a separate worktree from the selected committed base; it does not copy uncommitted files.                                                                          |
-| `false`, `workContext.kind=github`                          | Creates a separate repository worktree on the target machine. Its base defaults to the repo default; an explicit `branch` must exist on `origin` (otherwise `BRANCH_NOT_FOUND`). |
-| `false`, `workContext.kind=chat`                            | Uses a separate chat directory without a project.                                                                                                                          |
+| Selection                                                   | Directory and code effect                                                                                                                                                                            |
+| ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `useCurrentSessionAsParent=true`                            | A same-machine Tab shares the current workspace, including its existing worktree and uncommitted files. No `workContext` or nested Tab is allowed.                                                   |
+| `false`, `workContext.kind=local`, `worktree` omitted/false | Uses the registered project's original directory on the target machine. It does not select a session-owned worktree; an explicit branch can switch the original directory.                           |
+| `false`, `workContext.kind=local`, `worktree=true`          | Creates a separate worktree from the selected committed base; it does not copy uncommitted files.                                                                                                    |
+| `false`, `workContext.kind=github`                          | Creates a separate repository worktree on the target machine. Its base defaults to the repo default; an explicit non-`main`/`master` `branch` must exist on `origin` (otherwise `BRANCH_NOT_FOUND`). |
+| `false`, `workContext.kind=chat`                            | Uses a separate chat directory without a project.                                                                                                                                                    |
 
 Omitting `workContext` starts a plain chat for non-Role independent creation.
 Role creation has project-dependent defaults described by the tools: in particular,
@@ -313,6 +313,23 @@ No creation mode copies the caller's transcript. Agent-origin input identifies
 its source Session, and `lody_session_history` can supply additional authorized
 context. The caller should provide a self-contained task; single-create attachments
 transfer selected files rather than mounting or synchronizing the caller workspace.
+
+## Mid-turn Inbox visibility and read acknowledgement
+
+Session MCP tool execution attaches an `afterExecute` hook in `session-tool-router.ts`
+that runs once on the daemon side after the tool handler finishes (never duplicated across
+stdio-to-daemon IPC). When the calling Session has unclaimed finished Operations in
+`inbox_results`, non-error replies append a second text block (`[Lody Inbox] ...`)
+reporting factual unread counts and IDs without mutating `content[0].text` or adding
+workflow instructions. Advisory reads use a single non-retrying SQLite read and fail open
+on missing store, disabled Inbox, or `SQLITE_BUSY` so daemon tool calls never stall.
+
+Reading a finished Operation via `lody_operation(action: "get")`, or completely reading
+all succeeded assistant turns of an unclaimed Operation via `lody_session_history`
+(`inbox_read_turns` persists multi-target progress in SQLite), marks that unclaimed
+`inbox_results` row consumed before `afterExecute` runs. Read-receipt consumption is the
+sole permitted side effect of those read tools; claimed batches and durable `operations`
+snapshots remain untouched.
 See [session relations](../../../../specs/session-relations.md).
 
 ## Operation acceptance

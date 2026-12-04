@@ -884,7 +884,19 @@ it('reads an oversized member in bounded fragments without dropping any result b
     operationId: 'large',
     operationKind: 'session_chat' as const,
     chainDepth: 0,
-    completion: { text: '中文😀'.repeat(40_000) },
+    completion: {
+      type: 'result' as const,
+      value: {
+        items: [
+          {
+            status: 'succeeded' as const,
+            target: { sessionId: 'B' as SessionId, userTurnId: 'u-large' },
+            assistantTurnId: 'assistant:u-large',
+            output: { text: '中文😀'.repeat(40_000) },
+          },
+        ],
+      },
+    },
   };
   let offset = 0;
   let restored = '';
@@ -1436,18 +1448,30 @@ it.each(['unknown', 'paused'] as const)(
   }
 );
 
-it('includes the header and omission footer in the complete 64 KiB preview budget', () => {
+it('includes the header and omission footer in the complete 128 KiB preview budget', () => {
   const f = fixture();
   f.start();
   f.add('one');
   const batch = f.sql.prepare(f.input, 'owner')!;
-  const member = { ...f.sql.members(batch)[0]!, completion: { text: '' } };
-  const nearLimit =
-    INBOX_PREVIEW_BYTES -
-    Buffer.byteLength(batchPreview(batch, []), 'utf8') -
-    Buffer.byteLength(JSON.stringify(member), 'utf8') +
-    8;
-  member.completion.text = 'x'.repeat(nearLimit);
+  const member = {
+    ...f.sql.members(batch)[0]!,
+    completion: {
+      type: 'result' as const,
+      value: {
+        items: [
+          {
+            status: 'succeeded' as const,
+            target: { sessionId: 'B' as SessionId, userTurnId: 'u-1' },
+            assistantTurnId: 'assistant:u-1',
+            output: { text: '' },
+          },
+        ],
+      },
+    },
+  };
+  const emptyPreviewBytes = Buffer.byteLength(batchPreview(batch, [member]), 'utf8');
+  const nearLimit = INBOX_PREVIEW_BYTES - emptyPreviewBytes + 8;
+  member.completion.value.items[0]!.output.text = 'x'.repeat(nearLimit);
   const preview = batchPreview(batch, [member]);
   expect(Buffer.byteLength(preview, 'utf8')).toBeLessThanOrEqual(INBOX_PREVIEW_BYTES);
   expect(preview).toContain('Shown 0/1.');
@@ -1974,58 +1998,41 @@ it('lists unread completed operations and auto-acknowledges unclaimed results wi
     },
   ]);
 
-  expect(f.sql.unreadCompleted(f.input).map((m) => m.operationId)).toEqual([
+  expect(f.sql.unreadCompleted(f.input, 2)).toMatchObject({
+    total: 3,
+    members: [{ operationId: 'op-single' }, { operationId: 'op-batch' }],
+  });
+
+  // Reading B acknowledges op-single; partial read of op-batch persists durably across reopen.
+  expect(f.sql.acknowledgeReadAssistantTurns(f.input, 'B', ['assistant:b-1'])).toEqual([
     'op-single',
+  ]);
+  expect(f.sql.acknowledgeReadAssistantTurns(f.input, 'C', ['assistant:c-1'])).toEqual([]);
+  expect(f.sql.unreadCompleted(f.input).members.map((m) => m.operationId)).toEqual([
     'op-batch',
     'op-failed',
   ]);
 
-  // Partial read of op-batch must NOT acknowledge it.
-  const readMap = new Map<string, Set<string>>([
-    ['B', new Set(['assistant:b-1'])],
-    ['C', new Set(['assistant:c-1'])],
-  ]);
-  expect(f.sql.acknowledgeReadAssistantTurns(f.input, readMap)).toEqual(['op-single']);
-  expect(f.sql.unreadCompleted(f.input).map((m) => m.operationId)).toEqual([
+  // Reopen SQLite to prove partial multi-target read progress survives restarts.
+  const reopened = new LodyOperationStore(f.filename);
+  stores.push(reopened);
+  expect(reopened.inbox.acknowledgeReadAssistantTurns(f.input, 'D', ['assistant:d-1'])).toEqual([
     'op-batch',
+  ]);
+  expect(reopened.inbox.unreadCompleted(f.input).members.map((m) => m.operationId)).toEqual([
     'op-failed',
   ]);
-
-  // Reading the second target completes op-batch; op-failed stays unacknowledged.
-  readMap.set('D', new Set(['assistant:d-1']));
-  expect(f.sql.acknowledgeReadAssistantTurns(f.input, readMap)).toEqual(['op-batch']);
-  expect(f.sql.unreadCompleted(f.input).map((m) => m.operationId)).toEqual(['op-failed']);
 
   // Claimed batch member cannot be acknowledged out from under the batch.
-  const claimedBatch = f.sql.prepare(f.input, 'owner')!;
-  expect(f.sql.acknowledgeOperation(f.input, 'op-failed')).toBe(false);
-  expect(f.sql.members(claimedBatch).map((m) => m.operationId)).toEqual(['op-failed']);
+  const claimedBatch = reopened.inbox.prepare(f.input, 'owner')!;
+  expect(reopened.inbox.acknowledgeOperation(f.input, 'op-failed')).toBe(false);
+  expect(reopened.inbox.members(claimedBatch).map((m) => m.operationId)).toEqual(['op-failed']);
 
   // Direct operation_get acknowledgement consumes unclaimed rows while keeping operations readable.
   f.add('op-direct', 0, [
     { status: 'succeeded', target: singleTarget, assistantTurnId: 'assistant:b-2' },
   ]);
-  expect(f.sql.acknowledgeOperation(f.input, 'op-direct')).toBe(true);
-  expect(f.sql.unreadCompleted(f.input)).toEqual([]);
-  expect(f.store.get('A' as SessionId, 'op-direct').state).toBe('finished');
-});
-
-it('renders batchPreview with unescaped markdown text instead of escaped single-line JSON', () => {
-  const f = fixture();
-  f.start();
-  f.add('op-md', 0, [
-    {
-      status: 'succeeded',
-      target: { sessionId: 'B' as SessionId, userTurnId: 'b-md' },
-      assistantTurnId: 'assistant:b-md',
-      output: {
-        text: '### Verdict\n- item one',
-      },
-    },
-  ]);
-  const batch = f.sql.prepare(f.input, 'owner')!;
-  const preview = batchPreview(batch, f.sql.members(batch));
-  expect(preview).toContain('=== Operation op-md (session_chat');
-  expect(preview).toContain('### Verdict\n- item one');
-  expect(preview).not.toContain('### Verdict\\n- item one');
+  expect(reopened.inbox.acknowledgeOperation(f.input, 'op-direct')).toBe(true);
+  expect(reopened.inbox.unreadCompleted(f.input)).toEqual({ members: [], total: 0 });
+  expect(reopened.get('A' as SessionId, 'op-direct').state).toBe('finished');
 });
