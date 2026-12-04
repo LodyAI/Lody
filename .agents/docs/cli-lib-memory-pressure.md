@@ -8,6 +8,12 @@ they are deliberately not the same threshold: reclaiming an idle session is invi
 (it is restored on its next turn), while refusing a turn is a user-visible failure.
 Every platform below therefore has a wider reclaim condition than its refuse condition.
 
+One kind of session breaks "invisible": an agent waiting on background tasks (a
+`run_in_background` shell, a Monitor). Evicting it ends the agent that would report the
+tasks' results, and the Turn ends with a `nativeWorkInterrupted` notice. Such
+sessions are therefore reclaimed after every other candidate, and only while `block` holds;
+`evict` alone (macOS WARNING, cgroup low headroom, Windows physical or commit) spares them.
+
 ## macOS
 
 The signal is `kern.memorystatus_vm_pressure_level`, not bytes. WARNING reclaims, only
