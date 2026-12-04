@@ -331,13 +331,22 @@ async function validateIdentity(
     throw new Error('Roost selected history identity is incomplete');
 }
 
+const bytesEqual = (left: Uint8Array, right: Uint8Array): boolean => {
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index++) {
+    if (left[index] !== right[index]) return false;
+  }
+  return true;
+};
+
 /** Project segments in stored order using primary-state precedence.
  * The owner supplies the generation/event observation. */
 export async function readRoostSelectedEntries(
   host: RoostNodeStream,
   history: NodeLodyHistory,
   members: readonly Member[],
-  shape: Shape = roostInspectionShape
+  shape: Shape = roostInspectionShape,
+  options?: { readonly encrypted?: boolean }
 ): Promise<SessionEntry[]> {
   const segments: RoostHistorySegment[] = [];
   const primaries = new Map<string, { member: Member; content: unknown }>();
@@ -359,21 +368,44 @@ export async function readRoostSelectedEntries(
     if (!primary) continue;
     const primaryId = Buffer.from(primary.member.turnId).toString('hex');
     const states = await history.listStateSegments(primary.member.turnId);
-    const state = states.at(-1);
-    if (!state) continue;
-    await validateIdentity(host, state.turnId, entry.id, state.segmentId);
+    if (!states.length) continue;
+    const header = await host.readTurnHeader(primary.member.turnId);
+    if (header.kind !== 'found') throw stale();
+    const requirePrimaryOwner =
+      !header.turn.sealed || (options?.encrypted === true && entry.role === 'assistant');
+    const eligibleStates = requirePrimaryOwner
+      ? states.filter((state) => bytesEqual(state.owner, header.turn.owner))
+      : states;
+    if (!eligibleStates.length) continue;
     const stateShape = shape === roostTranscriptShape ? fullTextShape(shape) : shape;
     const baseline =
       shape === roostTranscriptShape
         ? await selectedValue(host, primary.member.turnId, { path: [key('content')] }, stateShape)
         : primary.content;
-    const projected = textPresenceOnly(
-      await selectedState(host, state.turnId, primaryId, baseline, stateShape),
-      shape
-    );
-    if (!plain(projected) || projected.id !== entry.id)
-      throw new Error('Roost projected state identity mismatch');
-    entries[index] = projected as SessionEntry;
+    for (let stateIndex = eligibleStates.length - 1; stateIndex >= 0; stateIndex--) {
+      const state = eligibleStates[stateIndex]!;
+      try {
+        await validateIdentity(host, state.turnId, entry.id, state.segmentId);
+        const projected = textPresenceOnly(
+          await selectedState(host, state.turnId, primaryId, baseline, stateShape),
+          shape
+        );
+        if (
+          !plain(projected) ||
+          projected.id !== entry.id ||
+          projected.role !== entry.role ||
+          typeof projected.timestamp !== 'string' ||
+          (projected.items !== undefined &&
+            (!Array.isArray(projected.items) || !projected.items.every(plain)))
+        ) {
+          continue;
+        }
+        entries[index] = projected as SessionEntry;
+        break;
+      } catch (error) {
+        if (error instanceof Error && 'code' in error && error.code === 'stale') throw error;
+      }
+    }
   }
   return entries;
 }

@@ -115,9 +115,14 @@ fallback. Owner accepted that boundary on 2026-11-10. Workspace Loro Streams
 (both Loro and Roost history) share this interface-hiding read boundary.
 
 **E2EE privacy is interface hiding, not cryptographic privacy.** Members retain
-workspace content keys and may recover content outside this interface. Stronger
-isolation needs authoritative session-to-machine registration plus server filtering
-by session; per-session keys remain a later phase. Writable sharing and other
+workspace content keys and may recover content outside this interface. Under
+workspace-wide epoch keys, active non-guest members can likewise mutate or
+supersede shared workspace stream history on both Loro and Roost; cryptographic
+isolation against unshared members is enforced on execution authority instead
+(`entry.e2eeIntent` for user turns and `outcome.e2eeIntent` kind `4` bound to the
+rendered permission prompt and outcome). Stronger per-session content isolation
+needs authoritative session-to-machine registration plus server filtering by
+session; per-session keys remain a later phase. Writable sharing and other
 invitation semantics require separate review.
 
 ## Evidence and rollout

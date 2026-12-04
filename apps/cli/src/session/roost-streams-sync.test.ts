@@ -2,9 +2,9 @@ import { createPrivateKey, createPublicKey, sign as cryptoSign } from 'node:cryp
 import { mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { Duration, Effect, Exit, Fiber, Result, Scope } from 'effect';
+import { Cause, Duration, Effect, Exit, Fiber, Result, Scope } from 'effect';
 import { TestClock } from 'effect/testing';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   Bytes,
   commitEpochKey,
@@ -3199,7 +3199,143 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
       expect(reportedC).toEqual([]);
       expect(readdirSync(join(repoDirC, 'roost'))).toEqual([]);
 
+      const closeSpy = vi.spyOn(RoostStreamsSyncLegacy.prototype, 'close');
+      try {
+        const managerClosing = {
+          repo: {
+            getDocMeta: async () => ({
+              meta: { protocolCapabilities: { sessionHistory: 5, e2eeRoostStreams: 1 } },
+            }),
+          },
+          resolveEncryptedRoostDirectWriteConfig: async () => ({
+            workspaceId: wsId,
+            streamsBaseUrl: server.baseUrl,
+            bucketId: 'lody-ec',
+            repositoryDirectory: join(dir, 'direct-closing'),
+            auth: () => Effect.succeed('tok-direct-closing'),
+            payloadProtection: { resolveProvider: () => provider },
+            logger: getDefaultLogger(),
+            fetch: server.fetch,
+            trackSync: () => {
+              throw new Error('Workspace document manager is closing');
+            },
+          }),
+        };
+        const docClosing = {
+          sessionId: sessId,
+          workspaceId: wsId,
+          encryptedRepositoryDirectory: join(dir, 'direct-closing'),
+          getMetaState: async () => ({
+            id: sessId,
+            machineId: 'owner-machine',
+            historyBackend: 'roost' as const,
+          }),
+        } as never;
+        const callsBefore = closeSpy.mock.calls.length;
+        await expect(
+          createEncryptedRoostDirectWriteFactory(() => managerClosing as never)(docClosing)
+        ).rejects.toThrow('Workspace document manager is closing');
+        expect(closeSpy.mock.calls.length).toBeGreaterThan(callsBefore);
+      } finally {
+        closeSpy.mockRestore();
+      }
+
       await Effect.runPromise(Scope.close(scope, Exit.void));
+    });
+  });
+
+  it('does not block manager Scope.close on detached tracked fibers after tracked-fibers timeout and lease release', async () => {
+    await withTempDir(async (dir) => {
+      const server = createFakeStreamServer();
+      const owner = await openNativeOwner(join(dir, 'tracked-fibers-only.sqlite3'), 63);
+      const sess = 'sess-sweep-detach' as SessionId;
+      const localStream = `lody-session:${sess}`;
+      const closeEntered = Promise.withResolvers<void>();
+      const closeDrainGate = Promise.withResolvers<void>();
+      let leaseReleased = 0;
+      const gatedCloseFetch: typeof fetch = async (input, init) => {
+        const url = new URL(
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+        );
+        if (url.searchParams.get('live') === 'long-poll') {
+          return await new Promise<Response>((_, reject) => {
+            const finishAbort = () => {
+              closeEntered.resolve();
+              void closeDrainGate.promise.then(() => {
+                reject(new DOMException('Aborted', 'AbortError'));
+              });
+            };
+            if (init?.signal?.aborted) finishAbort();
+            else init?.signal?.addEventListener('abort', finishAbort, { once: true });
+          });
+        }
+        return server.fetch(input, init);
+      };
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* Effect.promise(() =>
+            owner.client.stream(localStream).create([], JSON.stringify({ sweep: true }))
+          );
+          const managerScope = yield* Scope.make();
+          const sync = yield* makeRoostStreamsSync({
+            workspaceId,
+            streamsBaseUrl: server.baseUrl,
+            webSocketEnabled: false,
+            auth: () => Effect.succeed('tok-tracked-only'),
+            isOwned: async () => true,
+            acquireOwner: async () => ({
+              client: owner.client,
+              owner: owner.owner,
+              release: async () => {
+                leaseReleased += 1;
+              },
+            }),
+            resolveLocalStream: async () => localStream,
+            fetch: gatedCloseFetch,
+            logger: getDefaultLogger(),
+            idleUnsubscribeMs: 1_000,
+            releaseTimeoutMs: 100,
+          }).pipe(Scope.provide(managerScope));
+
+          expect(yield* sync.syncSession(sess)).toBe(true);
+          expect(sync.activeRoomCount()).toBe(1);
+          // Trigger idleSweepFiber at exactly 1000ms so closeRoom starts without overshooting its 100ms close budget.
+          const sweepAdjustFiber = yield* Effect.forkChild(
+            TestClock.adjust(Duration.millis(1_000))
+          );
+          yield* Effect.promise(() => closeEntered.promise);
+          expect(sync.activeRoomCount()).toBe(0);
+
+          const closeFiber = yield* Effect.forkChild(Effect.exit(sync.close));
+          yield* Effect.yieldNow;
+          // Advance past tracked-fibers (40ms) and rooms (60ms) budgets while closeRoom's roomScope cleanup still has 1ms remaining.
+          yield* TestClock.adjust(Duration.millis(40));
+          yield* TestClock.adjust(Duration.millis(60));
+          const closeExit = yield* Fiber.join(closeFiber);
+          expect(Exit.isFailure(closeExit)).toBe(true);
+          const caught = Exit.isFailure(closeExit) ? Cause.squash(closeExit.cause) : undefined;
+          expect(caught).toBeInstanceOf(RoostSyncDrainIncompleteError);
+          const phases = (caught as RoostSyncDrainIncompleteError).phases;
+          expect(phases).toContain('tracked-fibers');
+          expect(phases).not.toContain('scope-close');
+          expect(isRoostHandleReleaseUnconfirmed(caught)).toBe(false);
+          expect(leaseReleased).toBe(1);
+
+          // Detached tracked fibers must not block manager Scope.close (would time out at 0ms if forked in managerScope).
+          const scopeClosed = yield* Scope.close(managerScope, Exit.void).pipe(
+            Effect.as(true),
+            Effect.timeoutOption(Duration.zero)
+          );
+          expect(scopeClosed._tag).toBe('Some');
+
+          closeDrainGate.resolve();
+          yield* TestClock.adjust(Duration.millis(20));
+          yield* Fiber.join(sweepAdjustFiber);
+        }).pipe(Effect.provide(TestClock.layer()))
+      );
+
+      await owner.release();
     });
   });
 });

@@ -286,11 +286,16 @@ bucket `lody`; encrypted workspaces use bucket `lody-ec` protected with `LSCE v2
 (`roost-update`, purpose code `10`, update batches only — never snapshots),
 with independent inner Roost author keys and signed `e2eeIntent` execution
 verification for both user turns (`entry.e2eeIntent`) and tool permission
-responses (`outcome.e2eeIntent`, kind `4`). Encrypted Roost history RPC
-(`session/history-read` and `session/history-write`) is removed. Native Streams rooms carry Meta, catalogs,
-and the Session control document; the engine's own `RoostStream` rooms are not
-used by Lody here (encrypted Roost currently runs through the JS Streams bridge
-and keeps the same wire format for future native adoption).
+responses (`outcome.e2eeIntent`, kind `4`, binding the rendered prompt and
+outcome). Under workspace-wide epoch keys, Roost shares the same accepted
+shared-workspace content boundary as Loro ([session access](session-access.md#accepted-trust-boundary-and-later-phases));
+cryptographic isolation against unshared members is enforced on execution and
+permission verification rather than per-session stream encryption. Encrypted
+Roost history RPC (`session/history-read` and `session/history-write`) is
+removed. Native Streams rooms carry Meta, catalogs, and the Session control
+document; the engine's own `RoostStream` rooms are not used by Lody here
+(encrypted Roost currently runs through the JS Streams bridge and keeps the
+same wire format for future native adoption).
 
 Session read authority is backend independent. Plaintext and encrypted Roost
 both use the same [session read admission](session-access.md). This design adds

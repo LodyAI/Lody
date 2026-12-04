@@ -1028,27 +1028,33 @@ export function createEncryptedRoostDirectWriteFactory(
         ...(config.fetch ? { fetch: config.fetch } : {}),
         logger: config.logger,
       });
-      const detach = config.trackSync(sync, (drainPromise) => {
-        if (activeSync === sync) {
-          activeSync = undefined;
-          untrackSync = undefined;
-        }
-        detachedSyncs.add(sync);
-        if (drainPromise) {
-          detachedDrainPromises.add(drainPromise);
-          void drainPromise.then(
-            () => {
-              detachedDrainPromises.delete(drainPromise);
-              detachedSyncs.delete(sync);
-            },
-            (error) => {
-              detachedDrainPromises.delete(drainPromise);
-              detachedSyncs.delete(sync);
-              recordDetachedFailure(error);
-            }
-          );
-        }
-      });
+      let detach: () => void;
+      try {
+        detach = config.trackSync(sync, (drainPromise) => {
+          if (activeSync === sync) {
+            activeSync = undefined;
+            untrackSync = undefined;
+          }
+          detachedSyncs.add(sync);
+          if (drainPromise) {
+            detachedDrainPromises.add(drainPromise);
+            void drainPromise.then(
+              () => {
+                detachedDrainPromises.delete(drainPromise);
+                detachedSyncs.delete(sync);
+              },
+              (error) => {
+                detachedDrainPromises.delete(drainPromise);
+                detachedSyncs.delete(sync);
+                recordDetachedFailure(error);
+              }
+            );
+          }
+        });
+      } catch (error) {
+        void sync.close().catch(() => {});
+        throw error;
+      }
       activeSync = sync;
       untrackSync = detach;
       return sync;

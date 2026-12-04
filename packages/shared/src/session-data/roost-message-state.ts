@@ -301,6 +301,12 @@ export function projectRoostEntry(
       if (typeof next.timestamp !== 'string') {
         throw new Error('Roost state record has no timestamp');
       }
+      if (
+        next.items !== undefined &&
+        (!Array.isArray(next.items) || !next.items.every(isPlainObject))
+      ) {
+        throw new Error('Roost state record has invalid items');
+      }
       projected = next;
       break;
     } catch (error) {
@@ -323,16 +329,18 @@ export function normalizeRoostSessionEntry(businessId: string, value: unknown): 
   if (typeof value.timestamp !== 'string') {
     throw new Error(`Invalid Roost history projection: ${businessId} has no timestamp`);
   }
-  const items = Array.isArray(value.items) ? [...value.items] : undefined;
+  const items = Array.isArray(value.items) ? value.items.filter(isPlainObject) : undefined;
   const fileDiff = Array.isArray(value.fileDiff) ? [...value.fileDiff] : [];
-  return {
+  const normalized: Record<string, unknown> = {
     ...value,
     id: businessId,
     role: value.role,
     timestamp: value.timestamp,
-    ...(items ? { items } : {}),
     fileDiff,
-  } as SessionEntry;
+  };
+  if (items) normalized.items = items;
+  else delete normalized.items;
+  return normalized as SessionEntry;
 }
 
 export function stripMutableUserTurnFields(value: unknown): unknown {

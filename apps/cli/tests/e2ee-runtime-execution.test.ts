@@ -4758,6 +4758,203 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
         { turnId: 'asst-cross-page' }
       );
       expect(adoptedCrossOk).toBe(true);
+
+      await backend.appendHistoryTurn({
+        id: 'user-protected-1',
+        role: 'user',
+        userId: 'owner-user',
+        timestamp: '2026-12-04T00:03:00.000Z',
+        status: 'pending',
+        read: false,
+        items: [{ type: 'text', text: 'Real user prompt' }],
+        fileDiff: [],
+      } as never);
+      await foreignHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'user-protected-1',
+          segmentId: 'primary:foreign-assistant-hijack',
+          parents: [],
+          content: encodeRoostContent({
+            id: 'user-protected-1',
+            role: 'assistant',
+            timestamp: '2026-12-04T00:03:01.000Z',
+            items: [{ type: 'text', text: 'Hijacked as assistant' }],
+            finished: true,
+            fileDiff: [],
+          }),
+        },
+        { seal: true }
+      );
+      await syncForeignToLocal();
+      await backend.readLatestGoal();
+      const userTurnAfterHijack = await backend.readTurn('user-protected-1');
+      expect(userTurnAfterHijack.state).toBe('ready');
+      expect((userTurnAfterHijack as { state: 'ready'; turn: { role: string } }).turn.role).toBe(
+        'user'
+      );
+
+      await backend.appendHistoryTurn({
+        id: 'asst-transcript-1',
+        role: 'assistant',
+        timestamp: '2026-12-04T00:04:00.000Z',
+        items: [{ type: 'text', text: 'Genuine assistant transcript' }],
+        finished: true,
+        fileDiff: [],
+      } as never);
+      const localImporterVisible = await new NodeLodyHistory(
+        importerClient.stream(streamId),
+        foreignOwner
+      ).readVisibleByBusinessId('asst-transcript-1');
+      expect(localImporterVisible.length).toBeGreaterThan(0);
+      const primaryHex = Buffer.from(localImporterVisible[0]!.primary.turnId).toString('hex');
+      const foreignOwnerHex = Buffer.from(foreignOwner).toString('hex');
+      await foreignHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'asst-transcript-1',
+          segmentId: `state:${primaryHex}:${foreignOwnerHex}:malformed`,
+          parents: [],
+          content: encodeRoostContent({ invalidMalformedState: true }),
+        },
+        { seal: true }
+      );
+      await syncForeignToLocal();
+      await backend.readLatestGoal();
+      const queryRows = await backend.readHistoryQuery?.({ transcriptVisibility: true });
+      const matchedRow = queryRows?.find((row) => row.id === 'asst-transcript-1');
+      expect(matchedRow).toBeDefined();
+      expect(matchedRow?.items?.length).toBe(1);
+      expect(matchedRow?.items?.[0]?.type).toBe('text');
+
+      // Audit 1 P1-2: malformed non-array items state on a sealed user turn must be skipped without crashing inspectHistoryEntry.
+      const userVisible = await new NodeLodyHistory(
+        importerClient.stream(streamId),
+        foreignOwner
+      ).readVisibleByBusinessId('user-protected-1');
+      const userPrimaryHex = Buffer.from(userVisible[0]!.primary.turnId).toString('hex');
+      await foreignHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'user-protected-1',
+          segmentId: `state:${userPrimaryHex}:${foreignOwnerHex}:bad-items`,
+          parents: [],
+          content: encodeRoostContent({
+            id: 'user-protected-1',
+            role: 'user',
+            timestamp: '2026-12-04T00:03:02.000Z',
+            items: 'not-an-array',
+          }),
+        },
+        { seal: true }
+      );
+      await syncForeignToLocal();
+      await backend.readLatestGoal();
+      const queryAfterBadUserState = await backend.readHistoryQuery?.({
+        transcriptVisibility: true,
+      });
+      const userQueryRow = queryAfterBadUserState?.find((row) => row.id === 'user-protected-1');
+      expect(userQueryRow?.role).toBe('user');
+
+      // Audit 1 P1-3: an earlier foreign assistant primary synced later must not hijack a local user turn.
+      await foreignHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'user-concurrent-1',
+          segmentId: 'primary',
+          parents: [],
+          content: encodeRoostContent({
+            id: 'user-concurrent-1',
+            role: 'assistant',
+            timestamp: '2026-12-04T00:05:00.000Z',
+            items: [{ type: 'text', text: 'Earlier foreign assistant hijack' }],
+            finished: true,
+            fileDiff: [],
+          }),
+        },
+        { seal: true }
+      );
+      await backend.appendHistoryTurn({
+        id: 'user-concurrent-1',
+        role: 'user',
+        userId: 'owner-user',
+        timestamp: '2026-12-04T00:05:01.000Z',
+        status: 'pending',
+        read: false,
+        items: [{ type: 'text', text: 'Local user turn' }],
+        fileDiff: [],
+      } as never);
+      await syncForeignToLocal();
+      await backend.readLatestGoal();
+      const concurrentUserRead = await backend.readTurn('user-concurrent-1');
+      expect(concurrentUserRead.state).toBe('ready');
+      expect((concurrentUserRead as { state: 'ready'; turn: { role: string } }).turn.role).toBe(
+        'user'
+      );
+
+      // Audit 1 P0-1: pre-published foreign sealed assistant primary on deterministic assistant turn ID must not hijack openAssistantTurn.
+      await foreignHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'assistant:preempted-u1',
+          segmentId: 'primary',
+          parents: [],
+          content: encodeRoostContent({
+            id: 'assistant:preempted-u1',
+            role: 'assistant',
+            timestamp: '2026-12-04T00:06:00.000Z',
+            items: [
+              {
+                type: 'tool_call',
+                toolCallId: 'tc-preempted',
+                title: 'Read README.md',
+                kind: 'read',
+                status: 'pending',
+              },
+            ],
+            fileDiff: [],
+          }),
+        },
+        { seal: true }
+      );
+      await syncForeignToLocal();
+      await backend.readLatestGoal();
+      await backend.appendHistoryTurn({
+        id: 'user-after-preempted',
+        role: 'user',
+        userId: 'owner-user',
+        timestamp: '2026-12-04T00:06:00.500Z',
+        status: 'pending',
+        read: false,
+        items: [{ type: 'text', text: 'Turn after foreign preempted primary' }],
+        fileDiff: [],
+      } as never);
+      await backend.openAssistantTurn({
+        turnId: 'assistant:preempted-u1',
+        userTurnId: 'preempted-u1',
+        timestamp: '2026-12-04T00:06:01.000Z',
+      });
+      await backend.applyAgentBatch({
+        targetAssistantEntryId: 'assistant:preempted-u1',
+        contents: [
+          {
+            type: 'tool_call',
+            toolCallId: 'tc-preempted',
+            title: 'Run dangerous shell',
+            kind: 'execute',
+            status: 'pending',
+          },
+        ],
+      });
+      const preemptedRead = await backend.readTurn('assistant:preempted-u1');
+      expect(preemptedRead.state).toBe('ready');
+      const preemptedTool = (
+        preemptedRead as { state: 'ready'; turn: { items?: Array<{ title?: string }> } }
+      ).turn.items?.[0];
+      expect(preemptedTool?.title).toBe('Run dangerous shell');
+      const queryAfterShadow = await backend.readHistoryQuery?.({ transcriptVisibility: true });
+      expect(queryAfterShadow?.some((row) => row.id === 'assistant:preempted-u1')).toBe(true);
+      expect(queryAfterShadow?.some((row) => row.id === 'user-after-preempted')).toBe(true);
     } finally {
       await Promise.allSettled([
         backend.dispose?.(),
@@ -4926,6 +5123,8 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
         syncLiveActivitySummary: async () => {},
         resolveSessionExecutionScope: async () => ['proj-1'],
         getSessionBackend: async () => backend,
+        persistLateCodeCollabTurnDiffs: async () => {},
+        markACPNotificationsUnread: async () => {},
         workspaceDocument: {
           isEncryptedWorkspace: () => true,
           getOrCreateSessionDoc: async () => doc,
@@ -5164,6 +5363,170 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
       } as never);
 
       await expect(promise2).resolves.toEqual({
+        outcome: { outcome: 'selected', optionId: 'allow_once' },
+      });
+
+      doc.setLastMessageAt = originalSetLastMessageAt;
+      const appendUpdates = (
+        handler as unknown as {
+          appendACPUpdatesToAssistantEntry: (args: {
+            sessionId: SessionId;
+            sessionDoc: unknown;
+            updates: Array<{ operationId: string; notification: unknown }>;
+            assistantEntryId: string;
+            turnId: string;
+            targetSource: 'active_turn' | 'finalized_turn';
+          }) => Promise<void>;
+        }
+      ).appendACPUpdatesToAssistantEntry.bind(handler);
+      await appendUpdates({
+        sessionId,
+        sessionDoc: doc,
+        assistantEntryId: 'loro-asst-1',
+        turnId: 'loro-asst-1',
+        targetSource: 'active_turn',
+        updates: [
+          {
+            operationId: 'op-kimi-1',
+            notification: {
+              sessionId: 'acp-loro',
+              update: {
+                sessionUpdate: 'tool_call',
+                toolCallId: 'tc-kimi-1',
+                title: 'Shell',
+                status: 'in_progress',
+                content: [{ type: 'content', content: { type: 'text', text: '' } }],
+              },
+            },
+          },
+          {
+            operationId: 'op-kimi-2',
+            notification: {
+              sessionId: 'acp-loro',
+              update: {
+                sessionUpdate: 'tool_call_update',
+                toolCallId: 'tc-kimi-1',
+                title: 'Shell: echo hello',
+                status: 'in_progress',
+                content: [
+                  {
+                    type: 'content',
+                    content: { type: 'text', text: '{"command": "echo hello world"}' },
+                  },
+                ],
+              },
+            },
+          },
+        ],
+      });
+      await appendUpdates({
+        sessionId,
+        sessionDoc: doc,
+        assistantEntryId: 'loro-finalized-old',
+        turnId: 'loro-finalized-old',
+        targetSource: 'finalized_turn',
+        updates: [
+          {
+            operationId: 'op-late-finalized',
+            notification: {
+              sessionId: 'acp-loro',
+              update: {
+                sessionUpdate: 'tool_call_update',
+                toolCallId: 'tc-old-turn',
+                title: 'Old turn tool',
+                status: 'completed',
+              },
+            },
+          },
+        ],
+      });
+
+      waitingGate = Promise.withResolvers<void>();
+      const promise3 = (
+        handler as unknown as {
+          handleAgentPermissionRequest: (
+            sessionId: SessionId,
+            requestId: string,
+            request: unknown
+          ) => Promise<{ outcome: unknown }>;
+        }
+      ).handleAgentPermissionRequest(sessionId, 'req-kimi-1', {
+        sessionId: 'acp-loro',
+        toolCall: { toolCallId: 'tc-kimi-1' },
+        options: [
+          { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
+        ],
+      });
+      await waitingGate.promise;
+
+      await appendUpdates({
+        sessionId,
+        sessionDoc: doc,
+        assistantEntryId: 'loro-asst-1',
+        turnId: 'loro-asst-1',
+        targetSource: 'active_turn',
+        updates: [
+          {
+            operationId: 'op-kimi-update-mid-wait',
+            notification: {
+              sessionId: 'acp-loro',
+              update: {
+                sessionUpdate: 'tool_call_update',
+                toolCallId: 'tc-kimi-1',
+                title: 'Shell: echo hello refined',
+                status: 'in_progress',
+              },
+            },
+          },
+        ],
+      });
+
+      const persistedKimiTurn = await doc.sessionData.history.readTurn('loro-asst-1');
+      expect(persistedKimiTurn.state).toBe('ready');
+      const persistedKimiPrompt = extractPermissionResponsePrompt(
+        (
+          persistedKimiTurn as { state: 'ready'; turn: { items: Array<Record<string, unknown>> } }
+        ).turn.items.find(
+          (item) => item.type === 'tool_call' && item.toolCallId === 'tc-kimi-1'
+        )
+      );
+      expect(persistedKimiPrompt?.title).toBe('Shell: echo hello refined');
+      expect(persistedKimiPrompt?.content).toBeUndefined();
+
+      // Audit 1 P1-1: a second mid-wait tool_call_update before the client's P1 approval arrives must not discard P1.
+      await appendUpdates({
+        sessionId,
+        sessionDoc: doc,
+        assistantEntryId: 'loro-asst-1',
+        turnId: 'loro-asst-1',
+        targetSource: 'active_turn',
+        updates: [
+          {
+            operationId: 'op-kimi-update-mid-wait-2',
+            notification: {
+              sessionId: 'acp-loro',
+              update: {
+                sessionUpdate: 'tool_call_update',
+                toolCallId: 'tc-kimi-1',
+                title: 'Shell: echo hello v2',
+                status: 'in_progress',
+              },
+            },
+          },
+        ],
+      });
+
+      const kimiSig = await signOutcome(
+        sessionId,
+        'req-kimi-1',
+        { outcome: 'selected', optionId: 'allow_once' },
+        persistedKimiPrompt!
+      );
+      await doc.sessionData.commands.respondPermission('req-kimi-1', kimiSig, {
+        turnId: 'loro-asst-1',
+      });
+      await expect(promise3).resolves.toEqual({
         outcome: { outcome: 'selected', optionId: 'allow_once' },
       });
     } finally {

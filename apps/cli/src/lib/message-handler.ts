@@ -120,9 +120,13 @@ import {
   HistoryEntryWriteSchema,
   parseHistoryWrite,
   PermissionOutcomeSchema,
+  applyPermissionRequestToToolCall,
+  extractPermissionResponsePrompt,
   extractPermissionResponsePromptFromRequest,
+  permissionResponsePromptKey,
   planAgentHistoryMutation,
   stripPermissionOutcomeE2eeIntent,
+  type PermissionResponsePromptBinding,
   MachineId,
   WorkspaceId,
   SessionId,
@@ -271,7 +275,6 @@ import {
   type StoredLodyOperation,
   hasPendingUserTurnActivation,
   getDeviceTimeZone,
-  ToolCallContentSchema,
 } from '@lody/shared';
 import { getHostMachineProtocolCapabilities } from '../agent/managed-agent-runtime';
 import { ISession, SessionManager } from '../session/session-manager';
@@ -987,8 +990,12 @@ export class MessageHandler {
   private readonly pendingPermissionRequests = new Map<SessionId, Set<string>>();
   private readonly authenticToolCallsBySession = new Map<
     SessionId,
-    { turnId: string; entries: SessionHistoryInput[]; kindsByToolCallId: Map<string, string> }
+    Map<string, SessionHistoryInput>
   >();
+  private authenticToolCallListenersBySession?: Map<
+    SessionId,
+    Map<string, Set<(toolCall: Extract<MessageContent, { type: 'tool_call' }>) => void>>
+  >;
   private static readonly MACHINE_ACCESS_REGISTRATION_CACHE_TTL_MS = 20 * 60_000;
   private machineAccessRegistrationInFlight: Promise<void> | null = null;
   private machineAccessRegistrationExpiresAtMs = 0;
@@ -6189,91 +6196,168 @@ export class MessageHandler {
   private recordAuthenticEncryptedToolCalls(
     sessionId: SessionId,
     assistantEntryId: string,
-    notifications: readonly AcpSessionNotification[],
+    persistedNotifications: readonly AcpSessionNotification[],
     model?: ModelInfo
   ): void {
     if (!this.workspaceDocument.isEncryptedWorkspace?.()) return;
-    const prefixKinds: ReadonlyArray<readonly [string, string]> = [
-      ['Shell', 'execute'],
-      ['ReadFile', 'read'],
-      ['StrReplaceFile', 'edit'],
-      ['WriteFile', 'write'],
-      ['SearchText', 'search'],
-      ['ListDir', 'search'],
-    ];
-    const current = this.authenticToolCallsBySession?.get(sessionId);
-    const sameTurn = current && current.turnId === assistantEntryId;
-    const kindsByToolCallId = sameTurn ? current.kindsByToolCallId : new Map<string, string>();
-    const toolUpdates: AcpSessionNotification[] = [];
-    for (const notification of notifications) {
+    const toolUpdates = persistedNotifications.filter((notification) => {
       if (
         notification.update.sessionUpdate !== 'tool_call' &&
         notification.update.sessionUpdate !== 'tool_call_update'
       ) {
-        continue;
+        return false;
       }
-      const update = notification.update as {
-        sessionUpdate: 'tool_call' | 'tool_call_update';
-        toolCallId?: unknown;
-        kind?: string;
-        title?: string;
-        status?: string;
-        content?: unknown;
-      };
-      if (typeof update.toolCallId !== 'string' || update.toolCallId.length === 0) continue;
-      if (
-        update.content != null &&
-        !ToolCallContentSchema.array().safeParse(update.content).success
-      ) {
-        continue;
-      }
-      const isTerminal = update.status === 'completed' || update.status === 'failed';
-      if (!isTerminal) {
-        if (typeof update.kind === 'string' && update.kind.length > 0) {
-          kindsByToolCallId.set(update.toolCallId, update.kind);
-        } else if (typeof update.title === 'string') {
-          const matched = prefixKinds.find(
-            ([prefix]) =>
-              update.title === prefix ||
-              update.title!.startsWith(`${prefix}:`) ||
-              update.title!.startsWith(`${prefix} `)
-          );
-          if (matched) kindsByToolCallId.set(update.toolCallId, matched[1]);
-        }
-      }
-      const rememberedKind = !isTerminal ? kindsByToolCallId.get(update.toolCallId) : undefined;
-      toolUpdates.push(
-        rememberedKind && !update.kind
-          ? ({
-              ...notification,
-              update: { ...notification.update, kind: rememberedKind },
-            } as AcpSessionNotification)
-          : notification
-      );
-    }
+      const toolCallId = (notification.update as { toolCallId?: unknown }).toolCallId;
+      return typeof toolCallId === 'string' && toolCallId.length > 0;
+    });
     if (toolUpdates.length === 0) return;
-    const seed: SessionHistoryInput[] = sameTurn
-      ? current.entries
-      : [
-          {
-            id: assistantEntryId,
-            role: 'assistant',
-            timestamp: new Date(getServerNow()).toISOString(),
-            items: [],
-            fileDiff: [],
-          },
-        ];
+    let turns = this.authenticToolCallsBySession?.get(sessionId);
+    if (!turns) {
+      turns = new Map<string, SessionHistoryInput>();
+      this.authenticToolCallsBySession?.set(sessionId, turns);
+    }
+    const seed: SessionHistoryInput[] = [...turns.values()];
+    if (!turns.has(assistantEntryId)) {
+      seed.push({
+        id: assistantEntryId,
+        role: 'assistant',
+        timestamp: new Date(getServerNow()).toISOString(),
+        items: [],
+        fileDiff: [],
+      });
+    }
     const next = planAgentHistoryMutation(
       seed,
       toolUpdates.map((value) => ({ kind: 'notification' as const, value })),
       model,
       { targetAssistantEntryId: assistantEntryId }
     ).history;
-    this.authenticToolCallsBySession?.set(sessionId, {
-      turnId: assistantEntryId,
-      entries: next,
-      kindsByToolCallId,
-    });
+    for (const entry of next) {
+      if (entry.role !== 'assistant' || !entry.id) continue;
+      if (turns.has(entry.id)) turns.delete(entry.id);
+      turns.set(entry.id, entry);
+    }
+    while (turns.size > 16) {
+      const oldestTurnId = turns.keys().next().value;
+      if (oldestTurnId === undefined) break;
+      turns.delete(oldestTurnId);
+    }
+    const sessionListeners = this.authenticToolCallListenersBySession?.get(sessionId);
+    if (sessionListeners && sessionListeners.size > 0) {
+      const touchedIds = new Set<string>();
+      for (const notification of toolUpdates) {
+        const toolCallId = (notification.update as { toolCallId?: unknown }).toolCallId;
+        if (typeof toolCallId === 'string' && sessionListeners.has(toolCallId)) {
+          touchedIds.add(toolCallId);
+        }
+      }
+      for (const toolCallId of touchedIds) {
+        const latest = this.findAuthenticEncryptedToolCall(sessionId, assistantEntryId, toolCallId);
+        if (
+          !latest ||
+          typeof latest !== 'object' ||
+          Array.isArray(latest) ||
+          (latest as { type?: unknown }).type !== 'tool_call'
+        ) {
+          continue;
+        }
+        const listeners = sessionListeners.get(toolCallId);
+        if (!listeners) continue;
+        for (const listener of [...listeners]) {
+          listener(latest as Extract<MessageContent, { type: 'tool_call' }>);
+        }
+      }
+    }
+  }
+
+  private subscribeAuthenticEncryptedToolCall(
+    sessionId: SessionId,
+    toolCallId: string,
+    listener: (toolCall: Extract<MessageContent, { type: 'tool_call' }>) => void
+  ): () => void {
+    this.authenticToolCallListenersBySession ??= new Map();
+    let byTool = this.authenticToolCallListenersBySession.get(sessionId);
+    if (!byTool) {
+      byTool = new Map();
+      this.authenticToolCallListenersBySession.set(sessionId, byTool);
+    }
+    let listeners = byTool.get(toolCallId);
+    if (!listeners) {
+      listeners = new Set();
+      byTool.set(toolCallId, listeners);
+    }
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+      if (listeners.size === 0) byTool.delete(toolCallId);
+      if (byTool.size === 0) this.authenticToolCallListenersBySession?.delete(sessionId);
+    };
+  }
+
+  private recordAuthenticEncryptedPermissionToolCall(
+    sessionId: SessionId,
+    assistantEntryId: string | undefined,
+    requestId: string,
+    request: RequestPermissionRequest
+  ): Extract<MessageContent, { type: 'tool_call' }> {
+    const prior = this.findAuthenticEncryptedToolCall(
+      sessionId,
+      assistantEntryId,
+      request.toolCall.toolCallId
+    );
+    const merged = applyPermissionRequestToToolCall(requestId, request, prior);
+    if (assistantEntryId && this.workspaceDocument.isEncryptedWorkspace?.()) {
+      let turns = this.authenticToolCallsBySession?.get(sessionId);
+      if (!turns) {
+        turns = new Map<string, SessionHistoryInput>();
+        this.authenticToolCallsBySession?.set(sessionId, turns);
+      }
+      let targetTurnId = assistantEntryId;
+      if (
+        !turns
+          .get(targetTurnId)
+          ?.items?.some(
+            (item) => item.type === 'tool_call' && item.toolCallId === merged.toolCallId
+          )
+      ) {
+        for (const [id, entry] of [...turns.entries()].reverse()) {
+          if (
+            entry.role === 'assistant' &&
+            Array.isArray(entry.items) &&
+            entry.items.some(
+              (item) => item.type === 'tool_call' && item.toolCallId === merged.toolCallId
+            )
+          ) {
+            targetTurnId = id;
+            break;
+          }
+        }
+      }
+      const existing = turns.get(targetTurnId);
+      const items = Array.isArray(existing?.items) ? [...existing.items] : [];
+      const existingIdx = items.findIndex(
+        (item) => item.type === 'tool_call' && item.toolCallId === merged.toolCallId
+      );
+      if (existingIdx >= 0) items[existingIdx] = merged;
+      else items.push(merged);
+      const updated: SessionHistoryInput = existing
+        ? { ...existing, items }
+        : {
+            id: targetTurnId,
+            role: 'assistant',
+            timestamp: new Date(getServerNow()).toISOString(),
+            items,
+            fileDiff: [],
+          };
+      turns.delete(targetTurnId);
+      turns.set(targetTurnId, updated);
+      while (turns.size > 16) {
+        const oldestTurnId = turns.keys().next().value;
+        if (oldestTurnId === undefined) break;
+        turns.delete(oldestTurnId);
+      }
+    }
+    return merged;
   }
 
   private findAuthenticEncryptedToolCall(
@@ -6281,13 +6365,23 @@ export class MessageHandler {
     turnId: string | undefined,
     toolCallId: string
   ): unknown {
-    const tracked = this.authenticToolCallsBySession?.get(sessionId);
-    if (!tracked || (turnId && tracked.turnId !== turnId)) return undefined;
-    for (const entry of tracked.entries) {
-      if (entry.role !== 'assistant' || !Array.isArray(entry.items)) continue;
+    const turns = this.authenticToolCallsBySession?.get(sessionId);
+    if (!turns || turns.size === 0) return undefined;
+    const findInEntry = (entry: SessionHistoryInput | undefined) => {
+      if (!entry || entry.role !== 'assistant' || !Array.isArray(entry.items)) return undefined;
       for (const item of entry.items) {
         if (item.type === 'tool_call' && item.toolCallId === toolCallId) return item;
       }
+      return undefined;
+    };
+    if (turnId) {
+      const direct = findInEntry(turns.get(turnId));
+      if (direct) return direct;
+    }
+    for (const entry of [...turns.values()].reverse()) {
+      if (turnId && entry.id === turnId) continue;
+      const found = findInEntry(entry);
+      if (found) return found;
     }
     return undefined;
   }
@@ -6336,6 +6430,14 @@ export class MessageHandler {
               await this.collectCodeCollabStandardDiffs(args.sessionId, ownerTurnId, diffs);
               if (ownerTurnId !== args.turnId) lateEvidenceOwners.add(ownerTurnId);
             },
+            onPersistedBatch: (persistedBatch, targetAssistantEntryId) => {
+              this.recordAuthenticEncryptedToolCalls(
+                args.sessionId,
+                targetAssistantEntryId ?? args.assistantEntryId,
+                persistedBatch,
+                args.modelInfo
+              );
+            },
             backend,
           },
           args.modelInfo
@@ -6357,12 +6459,6 @@ export class MessageHandler {
       if (args.progress) {
         args.progress.persistedNotifications += notifications.length;
       }
-      this.recordAuthenticEncryptedToolCalls(
-        args.sessionId,
-        args.assistantEntryId,
-        notifications,
-        args.modelInfo
-      );
       await this.markACPNotificationsUnread(args.sessionId, args.sessionDoc, notifications);
       if (args.targetSource === 'finalized_turn') {
         await this.persistLateCodeCollabTurnDiffs(args.sessionId, args.turnId);
@@ -11950,40 +12046,53 @@ export class MessageHandler {
       return { outcome: automaticOutcome };
     }
 
-    const expectedPermissionPrompt = this.workspaceDocument.isEncryptedWorkspace?.()
-      ? extractPermissionResponsePromptFromRequest(
-          requestId,
-          request,
-          this.findAuthenticEncryptedToolCall(
-            sessionId,
-            permissionTurnId,
-            request.toolCall.toolCallId
-          ) ??
-            (backend.kind === 'roost' && permissionTurnId
-              ? await (async () => {
-                  try {
-                    const read = await backend.readTurn(permissionTurnId);
-                    if (
-                      read.state !== 'ready' ||
-                      read.turn.role !== 'assistant' ||
-                      !Array.isArray(read.turn.items)
-                    ) {
-                      return undefined;
-                    }
-                    return read.turn.items.find(
-                      (item) =>
-                        item.type === 'tool_call' &&
-                        item.toolCallId === request.toolCall.toolCallId &&
-                        (item.permissionRequest as { requestId?: unknown } | undefined)
-                          ?.requestId === requestId
-                    );
-                  } catch {
-                    return undefined;
-                  }
-                })()
-              : undefined)
-        )
-      : undefined;
+    const authenticPermissionPrompts = new Map<string, PermissionResponsePromptBinding>();
+    const recordAuthenticPermissionPrompt = (
+      prompt: PermissionResponsePromptBinding | undefined
+    ) => {
+      const key = prompt ? permissionResponsePromptKey(prompt) : undefined;
+      if (!prompt || !key) return;
+      if (authenticPermissionPrompts.has(key)) authenticPermissionPrompts.delete(key);
+      authenticPermissionPrompts.set(key, prompt);
+      while (authenticPermissionPrompts.size > 32) {
+        const oldestKey = authenticPermissionPrompts.keys().next().value;
+        if (oldestKey === undefined) break;
+        authenticPermissionPrompts.delete(oldestKey);
+      }
+    };
+    const recordAuthenticToolCallPrompt = (toolCall: unknown) => {
+      if (!toolCall || typeof toolCall !== 'object' || Array.isArray(toolCall)) return;
+      const permissionRequest = (toolCall as { permissionRequest?: unknown }).permissionRequest;
+      if (permissionRequest !== undefined) {
+        const candidateRequestId =
+          typeof permissionRequest === 'object' &&
+          permissionRequest !== null &&
+          !Array.isArray(permissionRequest)
+            ? (permissionRequest as { requestId?: unknown }).requestId
+            : undefined;
+        if (candidateRequestId !== requestId) return;
+        recordAuthenticPermissionPrompt(extractPermissionResponsePrompt(toolCall));
+        return;
+      }
+      recordAuthenticPermissionPrompt(
+        extractPermissionResponsePromptFromRequest(requestId, request, toolCall)
+      );
+    };
+    let unsubscribeAuthenticToolCall: (() => void) | undefined;
+    if (this.workspaceDocument.isEncryptedWorkspace?.()) {
+      unsubscribeAuthenticToolCall = this.subscribeAuthenticEncryptedToolCall(
+        sessionId,
+        request.toolCall.toolCallId,
+        recordAuthenticToolCallPrompt
+      );
+      const initialToolCall = this.recordAuthenticEncryptedPermissionToolCall(
+        sessionId,
+        permissionTurnId,
+        requestId,
+        request
+      );
+      recordAuthenticToolCallPrompt(initialToolCall);
+    }
 
     const pendingRequests = this.pendingPermissionRequests.get(sessionId) ?? new Set<string>();
     pendingRequests.add(requestId);
@@ -12068,6 +12177,8 @@ export class MessageHandler {
       let resolving = false;
 
       const cleanup = () => {
+        unsubscribeAuthenticToolCall?.();
+        unsubscribeAuthenticToolCall = undefined;
         unsubscribeConfig?.();
         unsubscribeConfig = undefined;
         if (unsubscribe) {
@@ -12292,25 +12403,38 @@ export class MessageHandler {
           );
           return undefined;
         }
-        if (!expectedPermissionPrompt) {
+        const latestTrackedToolCall = this.findAuthenticEncryptedToolCall(
+          sessionId,
+          permissionTurnId,
+          request.toolCall.toolCallId
+        );
+        if (latestTrackedToolCall) {
+          recordAuthenticToolCallPrompt(latestTrackedToolCall);
+        }
+        if (authenticPermissionPrompts.size === 0) {
           this.logger.debug(
             `[${sessionId}] Refusing encrypted permission outcome ${requestId}: prompt binding unavailable`
           );
           return undefined;
         }
+        const promptsToCheck = [...authenticPermissionPrompts.values()].reverse();
         for (const candidate of candidates) {
-          const verified = await this.workspaceDocument.verifyEncryptedPermissionResponse({
-            sessionId,
-            requestId,
-            outcome: candidate,
-            prompt: expectedPermissionPrompt,
-            localProjectIds,
-          });
-          if (verified.allowed) {
-            return verified.outcome as RequestPermissionResponse['outcome'];
+          let lastReason: string | undefined;
+          for (const prompt of promptsToCheck) {
+            const verified = await this.workspaceDocument.verifyEncryptedPermissionResponse({
+              sessionId,
+              requestId,
+              outcome: candidate,
+              prompt,
+              localProjectIds,
+            });
+            if (verified.allowed) {
+              return verified.outcome as RequestPermissionResponse['outcome'];
+            }
+            lastReason = verified.reason;
           }
           this.logger.debug(
-            `[${sessionId}] Ignoring unverified encrypted permission outcome ${requestId}: ${verified.reason}`
+            `[${sessionId}] Ignoring unverified encrypted permission outcome ${requestId}: ${lastReason}`
           );
         }
         return undefined;

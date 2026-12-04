@@ -344,29 +344,47 @@ export function extractPermissionResponsePrompt(
   });
 }
 
-export function extractPermissionResponsePromptFromRequest(
+export function applyPermissionRequestToToolCall(
   requestId: string,
   request: RequestPermissionRequest,
   priorToolCall?: unknown
-): PermissionResponsePromptBinding | undefined {
+): Extract<import('./ai').MessageContent, { type: 'tool_call' }> {
   if (
     isPlainRecord(priorToolCall) &&
     (priorToolCall.type === undefined || priorToolCall.type === 'tool_call') &&
     priorToolCall.toolCallId === request.toolCall.toolCallId
   ) {
-    return extractPermissionResponsePrompt(
-      mergeToolCallWithPermission(
-        {
-          ...(priorToolCall as Extract<import('./ai').MessageContent, { type: 'tool_call' }>),
-          type: 'tool_call',
-          toolCallId: request.toolCall.toolCallId,
-        },
-        requestId,
-        request
-      )
+    return mergeToolCallWithPermission(
+      {
+        ...(priorToolCall as Extract<import('./ai').MessageContent, { type: 'tool_call' }>),
+        type: 'tool_call',
+        toolCallId: request.toolCall.toolCallId,
+      },
+      requestId,
+      request
     );
   }
-  return extractPermissionResponsePrompt(buildToolCallFromPermissionRequest(requestId, request));
+  return buildToolCallFromPermissionRequest(requestId, request);
+}
+
+export function extractPermissionResponsePromptFromRequest(
+  requestId: string,
+  request: RequestPermissionRequest,
+  priorToolCall?: unknown
+): PermissionResponsePromptBinding | undefined {
+  return extractPermissionResponsePrompt(
+    applyPermissionRequestToToolCall(requestId, request, priorToolCall)
+  );
+}
+
+export function permissionResponsePromptKey(prompt: unknown): string | undefined {
+  const canonical = canonicalizePermissionResponsePrompt(prompt);
+  if (!canonical) return undefined;
+  try {
+    return canonicalIntentJson(canonical);
+  } catch {
+    return undefined;
+  }
 }
 
 export function findPermissionResponsePromptInEntries(

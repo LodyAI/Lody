@@ -465,13 +465,20 @@ const createNodeServicesForLease = async (
       return candidates.at(-1);
     }
     let latestLocalAssistant: HistoryProjectedMessage | undefined;
-    let earliestAssistant: HistoryProjectedMessage | undefined;
+    let latestLocalNonAssistant: HistoryProjectedMessage | undefined;
+    let latestNonAssistant: HistoryProjectedMessage | undefined;
     for (const candidate of candidates) {
-      if (!isAssistantPrimary(candidate)) continue;
-      earliestAssistant ??= candidate;
-      if (isOwnedByLocal(candidate)) latestLocalAssistant = candidate;
+      if (isAssistantPrimary(candidate)) {
+        if (isOwnedByLocal(candidate)) latestLocalAssistant = candidate;
+      } else {
+        latestNonAssistant = candidate;
+        if (isOwnedByLocal(candidate)) latestLocalNonAssistant = candidate;
+      }
     }
-    return latestLocalAssistant ?? earliestAssistant ?? candidates.at(-1);
+    if (latestLocalAssistant) return latestLocalAssistant;
+    if (latestLocalNonAssistant) return latestLocalNonAssistant;
+    if (isAssistantPrimary(candidates[0]!)) return candidates[0];
+    return latestNonAssistant ?? candidates.at(-1);
   };
 
   const choosePreferredVisibleEntry = (
@@ -2492,7 +2499,8 @@ const createNodeServicesForLease = async (
         historyHost,
         source,
         members,
-        roostTranscriptShape
+        roostTranscriptShape,
+        { encrypted: Boolean(sessionDoc.encryptedRepositoryDirectory) }
       );
       for (const entry of selected)
         refreshed.set(entry.id, inspectHistoryEntry(entry, true).query as HistoryQueryRow);
@@ -3615,14 +3623,17 @@ const createNodeServicesForLease = async (
   const updateTurn = async (
     before: SessionHistoryInput | undefined,
     after: SessionHistoryInput,
-    operationId: string
+    operationId: string,
+    options?: { readonly ignoreForeignDuplicate?: boolean }
   ): Promise<boolean> => {
     const prepared = prepareTurn(before, after);
     if (before) return commitTurnChanges([before], [prepared], operationId);
-    const existing = await readPrivateTurn(prepared.id);
-    if (existing.state === 'ready') {
-      if (equal(existing.turn, prepared)) return false;
-      throw new HistoryWriteError([{ path: ['id'], code: 'duplicate_id' }]);
+    if (!options?.ignoreForeignDuplicate) {
+      const existing = await readPrivateTurn(prepared.id);
+      if (existing.state === 'ready') {
+        if (equal(existing.turn, prepared)) return false;
+        throw new HistoryWriteError([{ path: ['id'], code: 'duplicate_id' }]);
+      }
     }
     const segmentId = await choosePrimarySegmentId(prepared.id, operationId, prepared);
     const parents = await resolveParentsForNewTurn(prepared);
@@ -3638,28 +3649,34 @@ const createNodeServicesForLease = async (
       { seal }
     );
     const priorCount = totalHistoryCount;
-    await reloadBranch({ publish: false, preserveDispatchMembership: true });
+    const shadowedForeign = Boolean(options?.ignoreForeignDuplicate);
+    await reloadBranch({ publish: false, preserveDispatchMembership: !shadowedForeign });
+    const windowPosition = positionById.get(prepared.id);
+    const resolvedPosition =
+      windowPosition === undefined ? totalHistoryCount - 1 : loadedStartPosition + windowPosition;
     if (accepted.created) {
-      rememberDispatch({
-        after: dispatchEntry(prepared),
-        inspection: inspectHistoryEntry(prepared as SessionEntry),
-        position: totalHistoryCount - 1,
-        segments: [
-          {
-            turnId: bytesHex(accepted.turnId),
-            segmentId: 'primary',
-            ...(segmentId !== 'primary' ? { physicalSegmentId: segmentId } : {}),
-          },
-        ],
-      });
+      if (!shadowedForeign) {
+        rememberDispatch({
+          after: dispatchEntry(prepared),
+          inspection: inspectHistoryEntry(prepared as SessionEntry),
+          position: resolvedPosition,
+          segments: [
+            {
+              turnId: bytesHex(accepted.turnId),
+              segmentId: 'primary',
+              ...(segmentId !== 'primary' ? { physicalSegmentId: segmentId } : {}),
+            },
+          ],
+        });
+      }
       recordChange({
         kind: 'structure',
-        from: Math.min(priorCount, totalHistoryCount),
+        from: shadowedForeign ? 0 : Math.min(priorCount, totalHistoryCount),
         to: Math.max(priorCount, totalHistoryCount),
       });
       pendingModelSummary = true;
     }
-    rememberGoal(prepared, totalHistoryCount - 1);
+    rememberGoal(prepared, resolvedPosition);
     return accepted.created;
   };
 
@@ -4222,13 +4239,30 @@ const createNodeServicesForLease = async (
     },
     async openAssistantTurn(input) {
       await withWrites(`open:${input.turnId}`, async () => {
-        const read = await readPrivateTurn(input.turnId);
-        const before = read.state === 'ready' ? (read.turn as SessionHistoryInput) : undefined;
+        const encrypted = Boolean(sessionDoc.encryptedRepositoryDirectory);
+        let before: SessionHistoryInput | undefined;
+        let ignoreForeignDuplicate = false;
+        if (encrypted) {
+          const visible = await lookupAllVisibleEntries(input.turnId);
+          const localAssistant = visible
+            .filter((entry) => isAssistantPrimary(entry.primary) && isOwnedByLocal(entry.primary))
+            .at(-1);
+          if (localAssistant) {
+            const [projected] = await projectVisibleEntries(roostHistory, [localAssistant], false);
+            before = projected as SessionHistoryInput | undefined;
+          } else {
+            ignoreForeignDuplicate = visible.length > 0;
+          }
+        } else {
+          const read = await readPrivateTurn(input.turnId);
+          before = read.state === 'ready' ? (read.turn as SessionHistoryInput) : undefined;
+        }
         if (!before) {
           await updateTurn(
             undefined,
             createAssistantTurn(input) as SessionHistoryInput,
-            `open:${input.turnId}`
+            `open:${input.turnId}`,
+            { ignoreForeignDuplicate }
           );
           return;
         }

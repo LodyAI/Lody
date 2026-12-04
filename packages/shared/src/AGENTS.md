@@ -64,10 +64,10 @@ Parent contracts apply. Before changing MCP catalog serialization, also read
   follow-up. CLI senders of an encrypted workspace use only its signed channel and never
   the plaintext Machine RPC token.
 
-Encrypted Roost history syncs directly over `lody-ec` with `LSCE v2` (`roost-update`,
-update batches only), gated by `e2eeRoostStreams` v1 on encrypted machines; encrypted
-`session/history-read` and `session/history-write` feature RPC methods are removed. User
-entries still carry signed `e2eeIntent` verified at execution.
+Encrypted Roost syncs directly over `lody-ec` (`LSCE v2` `roost-update`, updates only),
+gated by `e2eeRoostStreams` v1; encrypted `session/history-read` and
+`session/history-write` RPCs are removed. User entries (`entry.e2eeIntent`) and
+permission responses (`outcome.e2eeIntent`, kind `4`) verify at execution.
 
 ## Code Collab
 

@@ -2615,21 +2615,65 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
         sessionFailStopRpc += 1;
       },
     });
+    let failBackendDestroy = true;
+    let activeRoostBackend: { kind: 'roost' } | null = { kind: 'roost' };
     (
       sessionFailManager as unknown as {
-        sessions: Map<SessionId, { historyBackend: string; destroy: () => Promise<void> }>;
+        sessions: Map<
+          SessionId,
+          {
+            historyBackend: string;
+            getSessionBackend: () => { kind: 'roost' } | null;
+            destroy: () => Promise<void>;
+          }
+        >;
       }
     ).sessions.set('sess-roost-fail' as SessionId, {
       historyBackend: 'roost',
+      getSessionBackend: () => activeRoostBackend,
       destroy: async () => {
-        throw new Error('roost owner lease failed');
+        if (failBackendDestroy) {
+          throw new Error('roost owner lease failed');
+        }
+        activeRoostBackend = null;
       },
     });
     await expect(sessionFailManager.cleanUp()).rejects.toThrow(/Session sess-roost-fail/);
     expect(sessionFailStopRpc).toBe(1);
     expect(sessionFailClosed).toBe(0);
+    // Unconfirmed Roost backend disposal latches fail-closed across retries so leaseE2eeIdentity is never released early.
+    failBackendDestroy = false;
     await expect(sessionFailManager.cleanUp()).rejects.toThrow(/Roost cloud history drain/);
     expect(sessionFailClosed).toBe(0);
+
+    let postDisposeFailClosed = 0;
+    const postDisposeManager = makeManager({
+      onClose: async () => {
+        postDisposeFailClosed += 1;
+      },
+    });
+    let postDisposeBackend: { kind: 'roost' } | null = { kind: 'roost' };
+    (
+      postDisposeManager as unknown as {
+        sessions: Map<
+          SessionId,
+          {
+            historyBackend: string;
+            getSessionBackend: () => { kind: 'roost' } | null;
+            destroy: () => Promise<void>;
+          }
+        >;
+      }
+    ).sessions.set('sess-roost-unload-busy' as SessionId, {
+      historyBackend: 'roost',
+      getSessionBackend: () => postDisposeBackend,
+      destroy: async () => {
+        postDisposeBackend = null;
+        throw new Error('ResourceBusyError: Loro room still held');
+      },
+    });
+    await expect(postDisposeManager.cleanUp()).rejects.toThrow(/Session sess-roost-unload-busy/);
+    expect(postDisposeFailClosed).toBe(1);
   });
 
   it('wakes encrypted Roost sync and remote-read sync on subscribeEpochReady and unsubscribes on cleanUp', async () => {

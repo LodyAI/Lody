@@ -895,9 +895,9 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
       room.holeRepairFiber = fiber;
     });
 
-  yield* Effect.forever(
+  const holeRepairWorkerFiber = yield* Effect.forever(
     Queue.take(holeRepairQueue).pipe(Effect.flatMap((room) => startHoleRepair(room)))
-  ).pipe(Effect.forkIn(managerScope));
+  ).pipe(Effect.forkDetach);
 
   const hasSyncedAncestor = (
     client: RoostNativeClient,
@@ -1440,23 +1440,35 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
         ),
         Effect.andThen(triggerSession(sessionId, true, undefined, true)),
         Effect.ignore,
-        Effect.forkIn(managerScope)
+        Effect.forkDetach
       );
+      if (closed) {
+        yield* Effect.forkDetach(Fiber.interrupt(fiber));
+        return;
+      }
       retryFibers.set(sessionId, fiber);
     });
 
   const trackBackground = (effect: Effect.Effect<void, never>): Effect.Effect<void> =>
     Effect.gen(function* () {
       if (closed) return;
+      let selfFiber: Fiber.Fiber<void, never> | undefined;
+      let finished = false;
       const fiber = yield* effect.pipe(
         Effect.ensuring(
           Effect.sync(() => {
-            backgroundFibers.delete(fiber);
+            finished = true;
+            if (selfFiber) backgroundFibers.delete(selfFiber);
           })
         ),
-        Effect.forkIn(managerScope)
+        Effect.forkDetach
       );
-      backgroundFibers.add(fiber);
+      selfFiber = fiber;
+      if (closed) {
+        if (!finished) yield* Effect.forkDetach(Fiber.interrupt(fiber));
+        return;
+      }
+      if (!finished) backgroundFibers.add(fiber);
     });
 
   const needsReconnect = (room: SessionRoom): boolean => {
@@ -1602,9 +1614,9 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
         })
       )
     )
-  ).pipe(Effect.forkIn(managerScope));
+  ).pipe(Effect.forkDetach);
 
-  yield* Effect.forever(
+  const retiredGenerationWorkerFiber = yield* Effect.forever(
     Queue.take(retiredGenerationQueue).pipe(
       Effect.flatMap((sessionId) =>
         closed || isRemoving(sessionId)
@@ -1612,7 +1624,7 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
           : triggerSession(sessionId, false, undefined, true)
       )
     )
-  ).pipe(Effect.forkIn(managerScope));
+  ).pipe(Effect.forkDetach);
 
   const cancelRemove = (sessionId: SessionId): Effect.Effect<void> =>
     Effect.sync(() => {
@@ -1840,8 +1852,12 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
           })
         ),
         Effect.ignore,
-        Effect.forkIn(managerScope)
+        Effect.forkDetach
       );
+      if (closed) {
+        yield* Effect.forkDetach(Fiber.interrupt(fiber));
+        return;
+      }
       backlogRetryFiber = fiber;
     });
 
@@ -1973,7 +1989,7 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
   for (let workerIndex = 0; workerIndex < LOCAL_BACKLOG_PROBE_CONCURRENCY; workerIndex += 1) {
     const fiber = yield* Effect.forever(
       Queue.take(localBacklogQueue).pipe(Effect.flatMap((id) => probeOneLocalBacklog(id)))
-    ).pipe(Effect.forkIn(managerScope));
+    ).pipe(Effect.forkDetach);
     backlogProbeFibers.push(fiber);
   }
 
@@ -2053,7 +2069,7 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
           })
         )
       )
-    ).pipe(Effect.forkIn(managerScope));
+    ).pipe(Effect.forkDetach);
   }
 
   const close: Effect.Effect<void, RoostSyncDrainIncompleteError> = Effect.uninterruptible(
@@ -2100,7 +2116,9 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
           ...retries,
           ...backgrounds,
           ...backlogProbes,
+          holeRepairWorkerFiber,
           overflowTrimFiber,
+          retiredGenerationWorkerFiber,
           ...(backlogRetry ? [backlogRetry] : []),
           ...(sweep ? [sweep] : []),
         ];

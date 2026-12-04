@@ -1,9 +1,11 @@
 import type { SignPermissionResponseInput } from '@lody/platform';
 import {
   applyPreviewVisualCommentMutation,
+  canonicalizePermissionResponsePrompt,
   findPermissionResponsePromptInEntries,
   getServerNow,
   getSessionRoomId,
+  permissionResponsePromptKey,
   stripPermissionOutcomeE2eeIntent,
   type MessageQueueItem,
   type PermissionOutcome,
@@ -267,20 +269,35 @@ export function createDirectWorkspaceWriter(deps: DirectWorkspaceWriterDeps): Wo
         targetMachineId = machineId;
       }
       await withSessionStore(sessionId, async (store) => {
-        let respondOptions = options;
+        let respondOptions: { turnId?: string } | undefined =
+          options?.turnId !== undefined ? { turnId: options.turnId } : undefined;
         if (deps.protectedContent) {
+          const hasExplicitPrompt = options !== undefined && 'prompt' in options;
+          const renderedPrompt = hasExplicitPrompt
+            ? canonicalizePermissionResponsePrompt(options.prompt)
+            : undefined;
+          const renderedPromptKey = renderedPrompt
+            ? permissionResponsePromptKey(renderedPrompt)
+            : undefined;
+          if (hasExplicitPrompt && (!renderedPrompt || !renderedPromptKey)) {
+            throw new Error('Permission prompt is invalid');
+          }
           const matched = store.sessionData?.history
             ? await resolvePermissionPrompt(store.sessionData.history, requestId, options?.turnId)
             : undefined;
           if (!matched) {
             throw new Error('Permission request not found');
           }
+          if (renderedPromptKey && permissionResponsePromptKey(matched.prompt) !== renderedPromptKey) {
+            throw new Error('Permission prompt changed before response');
+          }
+          const promptToSign = renderedPrompt ?? matched.prompt;
           const e2eeIntent = await deps.signPermissionResponse!({
             targetMachineId: targetMachineId!,
             sessionId,
             requestId,
             outcome: nextOutcome,
-            prompt: matched.prompt,
+            prompt: promptToSign,
           });
           nextOutcome = Object.assign({}, nextOutcome, { e2eeIntent }) as PermissionOutcome;
           if (!respondOptions?.turnId && matched.turnId) {

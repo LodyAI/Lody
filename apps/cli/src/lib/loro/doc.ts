@@ -625,6 +625,7 @@ export class LoroDocumentManager {
     if (!this.remoteStreamsAttached && this.streamsTokens) {
       await this.attachRemoteStreamsTransport();
     }
+    if (this.cleaningUp) return undefined;
     return this.roostCloudHistory?.remoteReadSync;
   }
 
@@ -667,6 +668,7 @@ export class LoroDocumentManager {
     if (!this.remoteStreamsAttached && this.streamsTokens) {
       await this.attachRemoteStreamsTransport();
     }
+    if (this.cleaningUp) throw new Error('Workspace document manager is closing');
     const activeConfig = this.remoteStreamsConfig;
     const bucketId = activeConfig?.bucketId ?? this.encryptedWorkspace.bucketId();
     const resolveProvider = this.encryptedWorkspace.resolveRoostProvider;
@@ -2881,11 +2883,10 @@ export class LoroDocumentManager {
       try {
         return await (await createSessionBackend(sessionDoc)).readHistory();
       } finally {
-        const isRoostSession = sessionDoc.historyBackend === 'roost';
         try {
           await sessionDoc.destroy({ preserveStatus: true });
         } catch (error) {
-          if (this.encryptedWorkspace && isRoostSession) {
+          if (this.encryptedWorkspace && sessionDoc.getSessionBackend()?.kind === 'roost') {
             this.recordEncryptedRoostHandleError(error);
           }
           throw error;
@@ -2971,9 +2972,8 @@ export class LoroDocumentManager {
       if (room) this.retainTransientDocRoom(sessionId, docId, room);
       // The read already completed; a failed wrapper cleanup only leaves the
       // doc loaded for its next holder and must not replace that result.
-      const isRoostSession = sessionDoc.historyBackend === 'roost';
       await sessionDoc.destroy({ preserveStatus: true }).catch((error: unknown) => {
-        if (this.encryptedWorkspace && isRoostSession) {
+        if (this.encryptedWorkspace && sessionDoc.getSessionBackend()?.kind === 'roost') {
           this.recordEncryptedRoostHandleError(error);
         }
         this.logger.debug(
@@ -3512,13 +3512,17 @@ export class LoroDocumentManager {
     this.localFlockRoomBridges.clear();
 
     let encryptedRoostHandleUnconfirmed = false;
-    for (const sessionId of this.sessions.keys()) {
-      const isRoostSession = this.sessions.get(sessionId)?.historyBackend === 'roost';
+    for (const sessionId of [...this.sessions.keys()]) {
+      const sessionDoc = this.sessions.get(sessionId);
       await attempt(
         `Session ${sessionId}`,
         () => this.cleanSessionDoc(sessionId, { preserveStatus: options.preserveSessionStatus }),
         (cause) => {
-          if (this.encryptedWorkspace && isRoostSession && isRoostHandleReleaseUnconfirmed(cause)) {
+          if (
+            this.encryptedWorkspace &&
+            sessionDoc?.getSessionBackend?.()?.kind === 'roost' &&
+            isRoostHandleReleaseUnconfirmed(cause)
+          ) {
             this.recordEncryptedRoostHandleError(cause);
             encryptedRoostHandleUnconfirmed = true;
           }

@@ -480,4 +480,85 @@ it('signs respondSessionPermission with canonical prompt binding and fails close
       options: { turnId: 'assistant-1' },
     },
   ]);
+
+  signedInputs.length = 0;
+  recorded.length = 0;
+  await expect(
+    makeWriter({
+      machineId: 'machine-a',
+      signPermissionResponse: async (input) => {
+        signedInputs.push(input);
+        return 'should-not-sign';
+      },
+    }).respondSessionPermission(
+      'session-1',
+      'req-1',
+      { outcome: 'selected', optionId: 'allow_once' },
+      {
+        turnId: 'assistant-1',
+        prompt: {
+          ...expectedPrompt,
+          title: 'Read README.md',
+        },
+      }
+    )
+  ).rejects.toThrow('Permission prompt changed before response');
+  expect(signedInputs).toEqual([]);
+  expect(recorded).toEqual([]);
+
+  await expect(
+    makeWriter({
+      machineId: 'machine-a',
+      signPermissionResponse: async (input) => {
+        signedInputs.push(input);
+        return 'should-not-sign';
+      },
+    }).respondSessionPermission(
+      'session-1',
+      'req-1',
+      { outcome: 'selected', optionId: 'allow_once' },
+      {
+        turnId: 'assistant-1',
+        prompt: null,
+      }
+    )
+  ).rejects.toThrow('Permission prompt is invalid');
+  expect(signedInputs).toEqual([]);
+  expect(recorded).toEqual([]);
+
+  await makeWriter({
+    machineId: 'machine-a',
+    signPermissionResponse: async (input) => {
+      signedInputs.push(input);
+      return 'signed-rendered-token';
+    },
+  }).respondSessionPermission(
+    'session-1',
+    'req-1',
+    { outcome: 'selected', optionId: 'allow_once' },
+    {
+      turnId: 'assistant-1',
+      prompt: expectedPrompt,
+    }
+  );
+  expect(signedInputs).toEqual([
+    {
+      targetMachineId: 'machine-a',
+      sessionId: 'session-1',
+      requestId: 'req-1',
+      outcome: { outcome: 'selected', optionId: 'allow_once' },
+      prompt: expectedPrompt,
+    },
+  ]);
+  expect(recorded).toEqual([
+    {
+      requestId: 'req-1',
+      outcome: {
+        outcome: 'selected',
+        optionId: 'allow_once',
+        e2eeIntent: 'signed-rendered-token',
+      },
+      options: { turnId: 'assistant-1' },
+    },
+  ]);
 });

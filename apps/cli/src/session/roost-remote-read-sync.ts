@@ -2395,7 +2395,7 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
           })
         )
       )
-    ).pipe(Effect.forkIn(managerScope));
+    ).pipe(Effect.forkDetach);
   }
 
   const close: Effect.Effect<void, RoostSyncDrainIncompleteError> = Effect.uninterruptible(
