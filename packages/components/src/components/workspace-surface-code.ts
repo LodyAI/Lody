@@ -12,7 +12,8 @@ export function* workspaceSurfaceCode({
   yield () => import('./settings/usage-calendar-visualization');
   yield () => import('./settings/usage-share-image-dialog');
   yield () => import('./ai-gui/markdown-renderer');
-  yield () => import('@lobehub/streamdown');
+  // Narrow to Streamdown so Rollup can tree-shake unused LaTeX helpers containing Safari < 16.4 lookbehind regexes.
+  yield () => import('@lobehub/streamdown').then(({ Streamdown }) => Streamdown);
   yield () => import('./sessions/session-monaco-text-viewer');
   yield () => import('./sessions/session-file-docx-renderer');
   yield () => import('./sessions/session-file-xlsx-renderer');

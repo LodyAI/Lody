@@ -510,4 +510,66 @@ describe('SessionList PR badge', () => {
     expect(row()?.querySelector('[data-session-row-indicator]')).toBeNull();
     vi.useRealTimers();
   });
+
+  it('shows failed-turn indicator only when idle, yielding to working and permission states', () => {
+    vi.useFakeTimers();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const renderWith = (overrides: {
+      isWorking?: boolean;
+      isWaitingPermission?: boolean;
+      hasFailedTurn?: boolean;
+      hasUnreadMessages?: boolean;
+    }) => {
+      flushSync(() => {
+        root?.render(
+          React.createElement(SessionList, {
+            sessions: [
+              {
+                sessionId: 'session-failed',
+                title: 'Failed turn priority',
+                repoFullName: 'loro-dev/lody',
+                branchName: 'main',
+                latestMessageAt: '2026-04-22T00:00:00.000Z',
+                addedLines: 0,
+                deletedLines: 0,
+                isWorking: overrides.isWorking ?? false,
+                hasUnreadMessages: overrides.hasUnreadMessages ?? false,
+                isOffline: false,
+                isWaitingPermission: overrides.isWaitingPermission ?? false,
+                hasFailedTurn: overrides.hasFailedTurn ?? false,
+              },
+            ],
+            repos: [{ repoFullName: 'loro-dev/lody', collapsed: false }],
+          })
+        );
+      });
+    };
+
+    const indicator = () =>
+      container!.querySelector<HTMLElement>(
+        '[data-sidebar-session-id="session-failed"] [data-session-row-indicator]'
+      );
+
+    renderWith({ hasFailedTurn: true, hasUnreadMessages: true });
+    expect(indicator()?.hasAttribute('data-session-failed-turn')).toBe(true);
+    expect(indicator()?.querySelector('.lucide-circle-alert')).not.toBeNull();
+
+    renderWith({ isWorking: true, hasFailedTurn: true });
+    expect(indicator()?.hasAttribute('data-session-failed-turn')).toBe(false);
+    expect(indicator()?.querySelector('.lucide-circle-alert')).toBeNull();
+
+    renderWith({ isWaitingPermission: true, hasFailedTurn: true });
+    expect(indicator()?.querySelector('.lucide-hand')).not.toBeNull();
+    expect(indicator()?.querySelector('.lucide-circle-alert')).toBeNull();
+
+    renderWith({ hasFailedTurn: false, hasUnreadMessages: false });
+    act(() => {
+      vi.advanceTimersByTime(WORKING_HAND_OVER_MS);
+    });
+    expect(indicator()).toBeNull();
+    vi.useRealTimers();
+  });
 });

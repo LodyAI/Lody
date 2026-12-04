@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+set -euo pipefail
+set +x
+
+DATA_DIR="${LODY_DATA_DIR:-${HOME}/.lody}"
+HOLD_SOCKET="${LODY_TONBO_HOLD_SOCKET:-/run/tonbo-hold.sock}"
+LIFECYCLE_LOCK_FILE="${DATA_DIR}/cloud-lifecycle.lock"
+LIFECYCLE_LOCK_WAIT_SECONDS="${LODY_LIFECYCLE_LOCK_WAIT_SECONDS:-30}"
+ENSURE_RUNNING_BIN="${LODY_ENSURE_RUNNING_BIN:-/usr/local/bin/lody-cloud-ensure-running}"
+
+mkdir -p "${DATA_DIR}"
+chmod 0700 "${DATA_DIR}"
+
+stop_requested=0
+sleep_pid=""
+
+handle_signal() {
+  stop_requested=1
+  if [ -n "${sleep_pid}" ]; then
+    kill "${sleep_pid}" >/dev/null 2>&1 || true
+  fi
+}
+
+trap handle_signal TERM INT
+
+interruptible_sleep() {
+  local seconds="$1"
+  if [ "${stop_requested}" -ne 0 ]; then
+    return 0
+  fi
+  sleep "${seconds}" &
+  sleep_pid=$!
+  wait "${sleep_pid}" >/dev/null 2>&1 || true
+  sleep_pid=""
+}
+
+if [ -S "${HOLD_SOCKET}" ]; then
+  curl --unix-socket "${HOLD_SOCKET}" -sf -m 5 -X PUT \
+    -H "Host: tonbo" \
+    -H "Content-Type: application/json" \
+    -d '{"seconds":300}' \
+    "http://tonbo/holds/lody-wake-warmup" >/dev/null 2>&1 || true
+fi
+
+backoff_seconds=2
+max_backoff_seconds=60
+last_healthy_since=0
+missing_creds_logged=0
+
+bump_backoff() {
+  backoff_seconds=$((backoff_seconds * 2))
+  if [ "${backoff_seconds}" -gt "${max_backoff_seconds}" ]; then
+    backoff_seconds="${max_backoff_seconds}"
+  fi
+}
+
+while [ "${stop_requested}" -eq 0 ]; do
+  if ! "${ENSURE_RUNNING_BIN}" --sync-only; then
+    if [ "${stop_requested}" -ne 0 ]; then
+      break
+    fi
+    last_healthy_since=0
+    echo "[lody-cloud-entrypoint] identity/credential sync failed; retrying in ${backoff_seconds}s" >&2
+    interruptible_sleep "${backoff_seconds}"
+    bump_backoff
+    continue
+  fi
+
+  if [ "${stop_requested}" -ne 0 ]; then
+    break
+  fi
+
+  exec 9>"${LIFECYCLE_LOCK_FILE}"
+  lock_acquired=0
+  lock_waited=0
+  while [ "${stop_requested}" -eq 0 ] && [ "${lock_waited}" -lt "${LIFECYCLE_LOCK_WAIT_SECONDS}" ]; do
+    if flock -n 9; then
+      lock_acquired=1
+      break
+    fi
+    interruptible_sleep 1
+    lock_waited=$((lock_waited + 1))
+  done
+
+  if [ "${stop_requested}" -ne 0 ]; then
+    exec 9>&-
+    break
+  fi
+
+  if [ "${lock_acquired}" -ne 1 ]; then
+    exec 9>&-
+    echo "[lody-cloud-entrypoint] lifecycle lock busy or failed; retrying in ${backoff_seconds}s" >&2
+    interruptible_sleep "${backoff_seconds}"
+    bump_backoff
+    continue
+  fi
+
+  probe_rc=0
+  if lody daemon status 9>&- >/dev/null 2>&1; then
+    probe_rc=10
+  elif [ "${last_healthy_since}" -ne 0 ] && [ $(( $(date +%s) - last_healthy_since )) -lt 30 ]; then
+    probe_rc=14
+  elif [ ! -f "${DATA_DIR}/credentials.json" ]; then
+    probe_rc=11
+  elif [ "${stop_requested}" -ne 0 ]; then
+    exec 9>&-
+    break
+  else
+    daemon_args=(daemon start --skip-auth-check)
+    if [ -n "${LODY_MACHINE_NAME:-}" ]; then
+      daemon_args+=(--machine-name "${LODY_MACHINE_NAME}")
+    fi
+    if lody "${daemon_args[@]}" 9>&- >/dev/null 2>&1; then
+      probe_rc=12
+    else
+      probe_rc=13
+    fi
+  fi
+  exec 9>&-
+
+  case "${probe_rc}" in
+    10)
+      missing_creds_logged=0
+      now_epoch="$(date +%s)"
+      if [ "${last_healthy_since}" -eq 0 ]; then
+        last_healthy_since="${now_epoch}"
+      elif [ $((now_epoch - last_healthy_since)) -ge 30 ]; then
+        backoff_seconds=2
+      fi
+      interruptible_sleep 5
+      continue
+      ;;
+    14)
+      now_epoch="$(date +%s)"
+      uptime_seconds=$((now_epoch - last_healthy_since))
+      last_healthy_since=0
+      echo "[lody-cloud-entrypoint] lody daemon exited after ${uptime_seconds}s; restarting in ${backoff_seconds}s" >&2
+      interruptible_sleep "${backoff_seconds}"
+      bump_backoff
+      continue
+      ;;
+    11)
+      if [ "${last_healthy_since}" -ne 0 ]; then
+        last_healthy_since=0
+        backoff_seconds=2
+      fi
+      if [ "${missing_creds_logged}" -eq 0 ]; then
+        echo "[lody-cloud-entrypoint] Waiting for credentials at ${DATA_DIR}/credentials.json" >&2
+        missing_creds_logged=1
+      fi
+      interruptible_sleep "${backoff_seconds}"
+      bump_backoff
+      continue
+      ;;
+    12)
+      if [ "${last_healthy_since}" -ne 0 ]; then
+        backoff_seconds=2
+      fi
+      missing_creds_logged=0
+      last_healthy_since="$(date +%s)"
+      interruptible_sleep 5
+      ;;
+    13)
+      if [ "${last_healthy_since}" -ne 0 ]; then
+        backoff_seconds=2
+      fi
+      last_healthy_since=0
+      missing_creds_logged=0
+      echo "[lody-cloud-entrypoint] lody daemon start failed; retrying in ${backoff_seconds}s" >&2
+      interruptible_sleep "${backoff_seconds}"
+      bump_backoff
+      ;;
+    15)
+      echo "[lody-cloud-entrypoint] lifecycle lock busy or failed; retrying in ${backoff_seconds}s" >&2
+      interruptible_sleep "${backoff_seconds}"
+      bump_backoff
+      continue
+      ;;
+    *)
+      last_healthy_since=0
+      echo "[lody-cloud-entrypoint] daemon supervision step failed (exit ${probe_rc}); retrying in ${backoff_seconds}s" >&2
+      interruptible_sleep "${backoff_seconds}"
+      bump_backoff
+      ;;
+  esac
+done
+
+(
+  if flock -w "${LIFECYCLE_LOCK_WAIT_SECONDS}" 9; then
+    lody daemon stop 9>&- >/dev/null 2>&1 || true
+  else
+    echo "[lody-cloud-entrypoint] warning: timed out acquiring lifecycle lock on shutdown; skipping daemon stop" >&2
+  fi
+) 9>"${LIFECYCLE_LOCK_FILE}" || true
+exit 0

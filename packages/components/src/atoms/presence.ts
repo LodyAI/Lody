@@ -11,6 +11,9 @@ import {
   type SessionId,
 } from '@lody/shared';
 import type { RoomSyncState } from '@/lib/room-sync-state';
+import { alwaysOnlineCloudMachineIdsAtom, rawWakingCloudMachineIdsAtom } from './cloud-machines';
+
+export { alwaysOnlineCloudMachineIdsAtom };
 
 export const lodyPresenceStatesAtom = atom<LodyPresenceStateMap>({});
 export const lodyPresenceNowMsAtom = atom(getServerNow());
@@ -63,12 +66,25 @@ const setsEqual = (a: ReadonlySet<MachineId>, b: ReadonlySet<MachineId>): boolea
 };
 
 /**
- * Machine ids with a fresh ephemeral presence heartbeat. This is the single
- * source of truth for machine online status; durable `MachineMeta.lastSeen`
- * is legacy registration-time data and must not be consulted.
- *
- * Recomputes on every presence snapshot and on the 30s presence-now tick, so
- * consumers do not need their own recheck timers.
+ * Machine ids with a fresh ephemeral Loro presence heartbeat. Used for real daemon
+ * reachability checks (remote Flock syncs, RPC probes, cloud wake triggers).
+ */
+let _prevRealOnlineMachineIds: ReadonlySet<MachineId> = new Set();
+export const realOnlineMachineIdsAtom = atom<ReadonlySet<MachineId>>((get) => {
+  const next = collectOnlineMachineIdsFromPresence(
+    get(lodyPresenceStatesAtom),
+    get(lodyPresenceNowMsAtom)
+  );
+  if (setsEqual(next, _prevRealOnlineMachineIds)) {
+    return _prevRealOnlineMachineIds;
+  }
+  _prevRealOnlineMachineIds = next;
+  return next;
+});
+
+/**
+ * Effective online machine ids for UI display (`realOnlineMachineIds ∪ alwaysOnlineCloudMachineIds`).
+ * Ready cloud machines stay selectable and appear online even while asleep.
  *
  * Membership is evidence of online; absence is not evidence of offline, because
  * an unsynced room has no heartbeats. Anything that concludes "offline" or blocks
@@ -76,14 +92,45 @@ const setsEqual = (a: ReadonlySet<MachineId>, b: ReadonlySet<MachineId>): boolea
  */
 let _prevOnlineMachineIds: ReadonlySet<MachineId> = new Set();
 export const onlineMachineIdsAtom = atom<ReadonlySet<MachineId>>((get) => {
-  const next = collectOnlineMachineIdsFromPresence(
-    get(lodyPresenceStatesAtom),
-    get(lodyPresenceNowMsAtom)
-  );
+  const realOnline = get(realOnlineMachineIdsAtom);
+  const cloudOnline = get(alwaysOnlineCloudMachineIdsAtom);
+  if (cloudOnline.size === 0) {
+    if (setsEqual(realOnline, _prevOnlineMachineIds)) {
+      return _prevOnlineMachineIds;
+    }
+    _prevOnlineMachineIds = realOnline;
+    return realOnline;
+  }
+  const next = new Set(realOnline);
+  for (const id of cloudOnline) {
+    next.add(id);
+  }
   if (setsEqual(next, _prevOnlineMachineIds)) {
     return _prevOnlineMachineIds;
   }
   _prevOnlineMachineIds = next;
+  return next;
+});
+
+let _prevWakingCloudMachineIds: ReadonlySet<MachineId> = new Set();
+export const wakingCloudMachineIdsAtom = atom<ReadonlySet<MachineId>>((get) => {
+  const rawWaking = get(rawWakingCloudMachineIdsAtom);
+  if (rawWaking.size === 0) {
+    if (_prevWakingCloudMachineIds.size === 0) return _prevWakingCloudMachineIds;
+    _prevWakingCloudMachineIds = new Set();
+    return _prevWakingCloudMachineIds;
+  }
+  const realOnline = get(realOnlineMachineIdsAtom);
+  const next = new Set<MachineId>();
+  for (const id of rawWaking) {
+    if (!realOnline.has(id)) {
+      next.add(id);
+    }
+  }
+  if (setsEqual(next, _prevWakingCloudMachineIds)) {
+    return _prevWakingCloudMachineIds;
+  }
+  _prevWakingCloudMachineIds = next;
   return next;
 });
 
@@ -172,7 +219,7 @@ export const machineOnlineStatusAtomFamily = atomFamily((machineId?: MachineId) 
 );
 
 const recordOnlineMachinesAtom = atom(null, (get, set) => {
-  const online = get(onlineMachineIdsAtom);
+  const online = get(realOnlineMachineIdsAtom);
   if (online.size === 0) return;
   const nowMs = get(lodyPresenceNowMsAtom);
   const next = new Map(get(machineLastOnlineMsAtom));

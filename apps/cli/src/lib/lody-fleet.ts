@@ -25,6 +25,7 @@ import { CliRuntimeStateReporter } from '@/lib/cli-runtime-state';
 import { WorkspaceWatchCoordinator } from '@/lib/code-collab/workspace-watch-coordinator';
 import { listAliveSessionMetas } from '@/lib/command-runtime';
 import type { DaemonWorkspaceAccess } from '@/lib/session-command-environment';
+import { TonboHoldManager } from '@/lib/tonbo-hold';
 import type { CliE2eeWorkspaceLegacy } from '@/lib/e2ee/workspace-legacy';
 import {
   startLocalIpcSocketServers,
@@ -225,6 +226,7 @@ export class LodyFleet {
   ) => Promise<string>;
   private readonly prStatusPoller: PrStatusPollerShape;
   private readonly workspaceWatchCoordinator: WorkspaceWatchCoordinator;
+  private readonly tonboHold: TonboHoldManager;
 
   private readonly runtimes = new Map<string, WorkspaceRuntimeState>();
   private readonly startInFlight = new Map<string, Promise<void>>();
@@ -308,6 +310,7 @@ export class LodyFleet {
     ) => Promise<string>;
     onFatalAuthFailure?: (error: Error) => void;
     onProcessLifecycleAction?: (action: MachineProcessLifecycleAction) => void;
+    tonboHold?: TonboHoldManager;
   }) {
     this.resolveStandalonePluginOperation = options.resolveStandalonePluginOperation;
     this.logger = options.logger;
@@ -361,9 +364,11 @@ export class LodyFleet {
       logger: this.logger,
     });
     this.workspaceWatchCoordinator = new WorkspaceWatchCoordinator(this.logger);
+    this.tonboHold = options.tonboHold ?? new TonboHoldManager({ logger: this.logger });
   }
 
   async start(): Promise<void> {
+    this.tonboHold.markActivity('daemon-start');
     if (this.cloudPort.usage) {
       // Start the analytics poster before any events fire (idempotent; no-op
       // without a key). Local platform: telemetry is off by contract (D-O12).
@@ -926,6 +931,7 @@ export class LodyFleet {
     await this.cloudPort.dispose();
 
     this.terminalPtyService.closeAll();
+    await this.tonboHold.stop();
   }
 
   /**
@@ -1378,6 +1384,7 @@ export class LodyFleet {
           genesisHash: workspace.genesisHash,
           workspaceSlug: workspace.slug ?? undefined,
           readWorkspaceAccess: () => this.readWorkspaceAccess(workspace.id),
+          tonboHold: this.tonboHold,
           token: this.cliToken,
           userId: this.userId,
           machineId: this.machineId,

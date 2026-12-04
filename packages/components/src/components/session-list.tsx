@@ -90,6 +90,7 @@ import {
   type OpenedBySessionTreeNode,
 } from '@/lib/session-opened-by-tree';
 import { startSessionMentionDrag } from '@/lib/session-mention-drag';
+import { recordPinnedDragOrigin } from '@/lib/pinned-drop-settle';
 import { SwipeActionRow } from '@/components/shared/swipe-action-row';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { useStableNow } from '@/hooks/use-stable-now';
@@ -141,6 +142,8 @@ export type { PrStatus };
  */
 const GROUP_HOVER = ':is(:where(.group):hover *)';
 const rowStyles = stylex.create({
+  treeGroup: { display: 'flex', minWidth: 0, flexDirection: 'column', gap: '1px' },
+  treeGroupGutter: { position: 'relative', paddingBottom: '1px', marginBottom: '-1px' },
   swipeRoot: { borderRadius: 'var(--radius-md)' },
   swipeContent: { backgroundColor: 'hsl(var(--sidebar) / 1)' },
   projectFolderDesktop: {
@@ -1385,14 +1388,30 @@ const SessionGroupRow = memo(function SessionGroupRow({
       data-sidebar-session-id={session.sessionId}
       // Drag a conversation onto a chat surface to mention it there.
       draggable
-      onDragStart={(event) =>
-        titleSwipeRef.current?.started
-          ? event.preventDefault()
-          : startSessionMentionDrag(event, {
-              sessionId: session.sessionId,
-              title: session.title,
-            })
-      }
+      onDragStart={(event) => {
+        if (titleSwipeRef.current?.started) {
+          event.preventDefault();
+          return;
+        }
+        startSessionMentionDrag(event, {
+          sessionId: session.sessionId,
+          title: session.title,
+        });
+        const groupEl =
+          openedByTreeSlot?.kind !== 'child'
+            ? event.currentTarget.closest<HTMLElement>('[data-session-tree-group]')
+            : null;
+        const previewEl = groupEl ?? event.currentTarget;
+        if (groupEl && event.dataTransfer?.setDragImage) {
+          const rect = groupEl.getBoundingClientRect();
+          event.dataTransfer.setDragImage(
+            groupEl,
+            event.clientX - rect.left,
+            event.clientY - rect.top
+          );
+        }
+        recordPinnedDragOrigin(session.sessionId, previewEl, event);
+      }}
       className={cn(
         'group',
         // A desktop repo row is two lines (title, then branch and time); chats,
@@ -1659,6 +1678,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
             selected={showSelectedState}
             isWaitingPermission={session.isWaitingPermission}
             isWorking={session.isWorking}
+            hasFailedTurn={session.hasFailedTurn}
             hasUnreadMessages={session.hasUnreadMessages}
             restIcon={
               isChatSession ? (
@@ -2289,31 +2309,31 @@ const SessionGroupSection = memo(function SessionGroupSection({
     >
       {isProjectGroup ? (
         <div className={SIDEBAR_STICKY_SUBSECTION_HEADER_CLASS}>
-        <ProjectGroupHeaderRow
-          group={group}
-          selected={showActiveGroupState}
-          isMobile={isMobile}
-          activity={collapsedActivity}
-          dragHandle={dragHandle}
-          onToggle={canToggle ? handleToggleGroup : undefined}
-          onNew={
-            !group.projectGroupRemoved && group.projectId && onNewInProjectGroup
-              ? () => onNewInProjectGroup(group.projectId!)
-              : undefined
-          }
-          onOpenSettings={
-            !group.projectGroupRemoved && group.projectId && onOpenProjectGroupSettings
-              ? () => onOpenProjectGroupSettings(group.projectId!)
-              : undefined
-          }
-          onArchiveChats={onArchiveProjectGroupChats}
-          onDelete={
-            group.projectGroupDeletable && group.projectId && onDeleteProjectGroup
-              ? () => onDeleteProjectGroup(group.projectId!)
-              : undefined
-          }
-          headerAction={headerAction}
-        />
+          <ProjectGroupHeaderRow
+            group={group}
+            selected={showActiveGroupState}
+            isMobile={isMobile}
+            activity={collapsedActivity}
+            dragHandle={dragHandle}
+            onToggle={canToggle ? handleToggleGroup : undefined}
+            onNew={
+              !group.projectGroupRemoved && group.projectId && onNewInProjectGroup
+                ? () => onNewInProjectGroup(group.projectId!)
+                : undefined
+            }
+            onOpenSettings={
+              !group.projectGroupRemoved && group.projectId && onOpenProjectGroupSettings
+                ? () => onOpenProjectGroupSettings(group.projectId!)
+                : undefined
+            }
+            onArchiveChats={onArchiveProjectGroupChats}
+            onDelete={
+              group.projectGroupDeletable && group.projectId && onDeleteProjectGroup
+                ? () => onDeleteProjectGroup(group.projectId!)
+                : undefined
+            }
+            headerAction={headerAction}
+          />
         </div>
       ) : (
         <div
@@ -2511,35 +2531,65 @@ const SessionGroupSection = memo(function SessionGroupSection({
       )}
       {!group.collapsed && (
         <div className={SIDEBAR_ROW_LIST_CLASS}>
-          {visibleNodes.map((node, nodeIndex) => (
-            <SessionGroupRow
-              key={node.item.sessionId}
-              node={node}
-              isSelected={node.item.sessionId === selectedSessionId}
-              groupKind={group.kind}
-              groupRepoFullName={group.repoFullName}
-              showTreeGutter={showTreeGutter}
-              followsOpener={visibleNodes[nodeIndex - 1]?.depth === 0}
-              isMobile={isMobile}
-              moreActionsLabel={moreActionsLabel}
-              beginRename={beginRename}
-              onSelectSession={onSelectSession}
-              onNavigateSessionTab={onNavigateSessionTab}
-              onArchiveSession={onArchiveSession}
-              onMarkSessionUnread={onMarkSessionUnread}
-              onRenameSession={onRenameSession}
-              onTogglePinSession={onTogglePinSession}
-              onCopySessionUrl={onCopySessionUrl}
-              onShareSessionWithTeam={onShareSessionWithTeam}
-              onOpenPullRequest={onOpenPullRequest}
-              onToggleOpenedBySessions={onToggleOpenedBySessions}
-              getSessionHref={getSessionHref}
-              archiveTooltipLabel={archiveTooltipLabel}
-              archiveActionLabel={archiveActionLabel}
-              archiveConfirmLabel={archiveConfirmLabel}
-              contextMenuLabels={contextMenuLabels}
-            />
-          ))}
+          {(() => {
+            const treeGroups: {
+              rootId: string;
+              nodes: [number, (typeof visibleNodes)[number]][];
+            }[] = [];
+            visibleNodes.forEach((node, nodeIndex) => {
+              const last = treeGroups[treeGroups.length - 1];
+              if (node.depth === 0 || !last) {
+                treeGroups.push({ rootId: node.item.sessionId, nodes: [[nodeIndex, node]] });
+              } else {
+                last.nodes.push([nodeIndex, node]);
+              }
+            });
+            const renderRow = (node: (typeof visibleNodes)[number], nodeIndex: number) => (
+              <SessionGroupRow
+                key={node.item.sessionId}
+                node={node}
+                isSelected={node.item.sessionId === selectedSessionId}
+                groupKind={group.kind}
+                groupRepoFullName={group.repoFullName}
+                showTreeGutter={showTreeGutter}
+                followsOpener={visibleNodes[nodeIndex - 1]?.depth === 0}
+                isMobile={isMobile}
+                moreActionsLabel={moreActionsLabel}
+                beginRename={beginRename}
+                onSelectSession={onSelectSession}
+                onNavigateSessionTab={onNavigateSessionTab}
+                onArchiveSession={onArchiveSession}
+                onMarkSessionUnread={onMarkSessionUnread}
+                onRenameSession={onRenameSession}
+                onTogglePinSession={onTogglePinSession}
+                onCopySessionUrl={onCopySessionUrl}
+                onShareSessionWithTeam={onShareSessionWithTeam}
+                onOpenPullRequest={onOpenPullRequest}
+                onToggleOpenedBySessions={onToggleOpenedBySessions}
+                getSessionHref={getSessionHref}
+                archiveTooltipLabel={archiveTooltipLabel}
+                archiveActionLabel={archiveActionLabel}
+                archiveConfirmLabel={archiveConfirmLabel}
+                contextMenuLabels={contextMenuLabels}
+              />
+            );
+            return treeGroups.map((treeGroup) =>
+              treeGroup.nodes.length > 1 ? (
+                <div
+                  key={treeGroup.rootId}
+                  data-session-tree-group={treeGroup.rootId}
+                  {...stylex.props(
+                    rowStyles.treeGroup,
+                    showTreeGutter && rowStyles.treeGroupGutter
+                  )}
+                >
+                  {treeGroup.nodes.map(([nodeIndex, node]) => renderRow(node, nodeIndex))}
+                </div>
+              ) : (
+                renderRow(treeGroup.nodes[0]![1], treeGroup.nodes[0]![0])
+              )
+            );
+          })()}
           {canRevealRows && hasMoreRows && (
             <button
               type="button"

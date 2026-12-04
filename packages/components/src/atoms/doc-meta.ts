@@ -145,6 +145,7 @@ const SESSION_LIST_VISIBLE_KEYS: readonly (keyof SessionMeta)[] = [
   'latestUserMsgId',
   'lastHandledUserMsgId',
   'lastFailedUserMsgId',
+  'lastSeenFailedUserMsgId',
   'awaitingUserSince',
   'lastCanceledTurn',
 ] as const;

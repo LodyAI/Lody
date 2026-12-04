@@ -10,8 +10,8 @@ Read parent rules and linked context.
   Hide IDE/share pills below `SESSION_PAGE_HEADER_PILLS_MIN_WIDTH_PX`; keep them on `⋯`.
 - Conversation and side-panel tabs share `TAB_PILL_*_CLASS`. Never
   `--tab-active`/`--tab-inactive` (both collapse onto `--background` in dark).
-- One leading status slot per tab, `waiting > working > unread > agent icon`;
-  Test `isWaiting` first; use `sessionHasUnreadMessages` to exclude closed/archived output.
+- One leading status slot per tab, `waiting > working > unseen failed > unread > agent icon`;
+  Test `isWaiting` first; use `sessionHasUnreadMessages` and `hasUnseenFailedLatestTurn` to exclude closed/archived output.
 - `?tab` owns selection; never mirror it in state (#193). Confirmed shared closure
   may replace the current choice with a neighbour or local draft. Close writes
   `isTabClosed`, never archive/delete; reopen clears only it, never unarchives.

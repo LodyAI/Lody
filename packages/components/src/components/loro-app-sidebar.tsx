@@ -710,6 +710,7 @@ type LocalProjectSessionItemProps = {
   session: SessionMeta;
   isWorking: boolean;
   isWaitingPermission: boolean;
+  hasFailedTurn?: boolean;
   hasUnreadMessages: boolean;
   /**
    * Effective "last activity" timestamp rolled up across the session and its
@@ -760,6 +761,7 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
   session,
   isWorking,
   isWaitingPermission,
+  hasFailedTurn,
   hasUnreadMessages,
   effectiveLatestMessageAt,
   defaultSessionTitle,
@@ -971,6 +973,7 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
             selected={showSelectedState}
             isWaitingPermission={isWaitingPermission}
             isWorking={isWorking}
+            hasFailedTurn={hasFailedTurn}
             hasUnreadMessages={hasUnreadMessages}
             restIcon={
               showPr || showWorktreeIcon ? (
@@ -1766,6 +1769,7 @@ export const LocalProjectItem = memo(function LocalProjectItem({
                   session={session}
                   isWorking={activity.isWorking}
                   isWaitingPermission={activity.isWaitingPermission}
+                  hasFailedTurn={activity.hasFailedTurn}
                   hasUnreadMessages={activity.hasUnreadMessages}
                   effectiveLatestMessageAt={activity.latestMessageAt}
                   defaultSessionTitle={defaultSessionTitle}

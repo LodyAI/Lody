@@ -2,9 +2,15 @@ import * as stylex from '@stylexjs/stylex';
 import { space } from '@lody/ui/tokens/scales.stylex';
 import { useEffect, useMemo, useState } from 'react';
 import { getServerNow, type MachinePairingStatus } from '@lody/shared';
+import type {
+  CloudMachineShape,
+  CloudMachineSummary,
+  CloudMachineWorkspaceAccess,
+} from '@lody/cloud-api';
 import {
   CheckCircle2,
   Clock,
+  Cloud,
   Copy,
   Download,
   Laptop,
@@ -15,9 +21,15 @@ import { Spinner } from '@lody/ui/spinner';
 import { useTranslation } from 'react-i18next';
 import { toast } from '@/lib/toast';
 import { useConvexErrorMessage } from '@/hooks/use-convex-error-message';
+import {
+  CLOUD_MACHINE_SHAPE_OPTIONS,
+  formatCloudMachineShapeLabel,
+  mapCloudMachineOperationError,
+} from '@/lib/cloud-machines';
 
 import { writeTextToClipboard } from '@/lib/clipboard';
 import { Button } from '@lody/ui/button';
+import { Input } from '@lody/ui/input';
 import { Dialog } from '@/ui/dialog';
 import { Tooltip } from '@lody/ui/tooltip';
 import { themeColors } from '../../style/theme-colors.stylex';
@@ -168,7 +180,36 @@ const styles = stylex.create({
     lineHeight: themeLineHeight.xs,
     color: themeColors.mutedForeground,
   },
+  cloudFields: {
+    marginTop: themeSpace[3],
+    display: 'flex',
+    flexDirection: 'column',
+    gap: themeSpace[2.5],
+  },
+  cloudShapes: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+    gap: themeSpace[1.5],
+  },
+  cloudQuotaRow: {
+    marginTop: themeSpace[3],
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: themeSpace[2],
+    flexWrap: 'wrap',
+  },
 });
+
+export type MachinePairingCloudProvisionConfig = {
+  access: CloudMachineWorkspaceAccess;
+  onProvision: (args: {
+    displayName: string;
+    shape: CloudMachineShape;
+  }) => Promise<CloudMachineSummary>;
+  onOpenMachineSettings: () => void;
+  onConfigureAgents?: (machineId: string) => void;
+};
 
 export type MachinePairingDialogProps = {
   open: boolean;
@@ -185,6 +226,7 @@ export type MachinePairingDialogProps = {
   onRetry: () => void;
   onCancelRequest: () => Promise<void>;
   onConfigureAgents: () => void;
+  cloudMachineProvision?: MachinePairingCloudProvisionConfig | null;
 };
 
 function formatRemainingTime(remainingMs: number): string {
@@ -209,12 +251,30 @@ export function MachinePairingDialog({
   onRetry,
   onCancelRequest,
   onConfigureAgents,
+  cloudMachineProvision = null,
 }: MachinePairingDialogProps) {
   const { t } = useTranslation();
   const getConvexErrorMessage = useConvexErrorMessage();
   const [commandPlatform, setCommandPlatform] = useState<'unix' | 'windows'>('unix');
   const activeCommand = commandPlatform === 'windows' && windowsCommand ? windowsCommand : command;
   const [now, setNow] = useState(() => getServerNow());
+  const defaultCloudShape: CloudMachineShape = cloudMachineProvision?.access.defaultShape ?? 'm-4';
+  const [cloudDisplayName, setCloudDisplayName] = useState('Lody Cloud Machine');
+  const [cloudShape, setCloudShape] = useState<CloudMachineShape>(defaultCloudShape);
+  const [cloudProvisioning, setCloudProvisioning] = useState(false);
+  const [cloudProvisionError, setCloudProvisionError] = useState<string | null>(null);
+  const [provisionedCloudMachine, setProvisionedCloudMachine] =
+    useState<CloudMachineSummary | null>(null);
+
+  useEffect(() => {
+    if (!open) {
+      setProvisionedCloudMachine(null);
+      setCloudProvisionError(null);
+      setCloudProvisioning(false);
+      setCloudDisplayName('Lody Cloud Machine');
+      setCloudShape(defaultCloudShape);
+    }
+  }, [defaultCloudShape, open]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(getServerNow()), 1000);
@@ -255,7 +315,136 @@ export function MachinePairingDialog({
     window.open(LODY_DESKTOP_DOWNLOAD_URL, '_blank', 'noopener,noreferrer');
   };
 
-  const connected = status === 'registered' && machineId;
+  const handleProvisionCloudMachine = async () => {
+    if (!cloudMachineProvision || cloudProvisioning) return;
+    setCloudProvisioning(true);
+    setCloudProvisionError(null);
+    try {
+      const displayName = cloudDisplayName.trim() || 'Lody Cloud Machine';
+      const machine = await cloudMachineProvision.onProvision({
+        displayName,
+        shape: cloudShape,
+      });
+      setProvisionedCloudMachine(machine);
+    } catch (error) {
+      setCloudProvisionError(
+        mapCloudMachineOperationError(
+          error,
+          t(
+            'cloudMachines.pairing.provisionFailed',
+            'Could not add Lody Machine. Please try again.'
+          ),
+          t
+        )
+      );
+    } finally {
+      setCloudProvisioning(false);
+    }
+  };
+
+  const cloudCardActive = Boolean(
+    cloudMachineProvision &&
+    cloudMachineProvision.access.supported &&
+    cloudMachineProvision.access.status === 'active'
+  );
+  const connectedMachineId = provisionedCloudMachine?.lodyMachineId ?? machineId;
+  const connectedMachineName = provisionedCloudMachine?.displayName ?? machineName;
+  const connected = Boolean(provisionedCloudMachine || (status === 'registered' && machineId));
+
+  const cloudMachineCardNode =
+    cloudCardActive && cloudMachineProvision ? (
+      <div {...stylex.props(styles.option)}>
+        <div {...stylex.props(styles.optionRow)}>
+          <div {...stylex.props(styles.optionGlyph)}>
+            <Cloud {...stylex.props(styles.icon16, styles.iconMuted)} aria-hidden="true" />
+          </div>
+          <div {...stylex.props(styles.optionText)}>
+            <p {...stylex.props(styles.title)}>
+              {t('cloudMachines.pairing.cardTitle', 'Lody Machines (Cloud · Beta)')}
+            </p>
+            <p {...stylex.props(styles.caption)}>
+              {t(
+                'cloudMachines.pairing.cardDescription',
+                'Provision an always-available cloud machine that sleeps automatically when idle.'
+              )}
+            </p>
+          </div>
+        </div>
+        {cloudMachineProvision.access.activeMachineCount <
+        cloudMachineProvision.access.maxMachines ? (
+          <div {...stylex.props(styles.cloudFields)}>
+            <Input
+              size="small"
+              value={cloudDisplayName}
+              disabled={cloudProvisioning}
+              placeholder="Lody Cloud Machine"
+              aria-label={t('cloudMachines.pairing.nameLabel', 'Machine name')}
+              onChange={(event) => {
+                setCloudDisplayName(event.target.value);
+                if (cloudProvisionError) setCloudProvisionError(null);
+              }}
+            />
+            <div
+              role="group"
+              aria-label={t('cloudMachines.pairing.shapeLabel', 'Compute size')}
+              {...stylex.props(styles.cloudShapes)}
+            >
+              {CLOUD_MACHINE_SHAPE_OPTIONS.map((option) => {
+                const allowed =
+                  cloudMachineProvision.access.allowedShapes.length === 0 ||
+                  cloudMachineProvision.access.allowedShapes.includes(option.shape);
+                const selected = cloudShape === option.shape;
+                return (
+                  <Button
+                    key={option.shape}
+                    type="button"
+                    size="small"
+                    variant={selected ? 'secondary' : 'ghost'}
+                    aria-pressed={selected}
+                    disabled={cloudProvisioning || !allowed}
+                    onClick={() => setCloudShape(option.shape)}
+                  >
+                    {formatCloudMachineShapeLabel(option.shape, t)}
+                  </Button>
+                );
+              })}
+            </div>
+            {cloudProvisionError ? (
+              <p {...stylex.props(styles.errorText)}>{cloudProvisionError}</p>
+            ) : null}
+            <Button
+              type="button"
+              width="100%"
+              disabled={cloudProvisioning}
+              onClick={() => void handleProvisionCloudMachine()}
+            >
+              {cloudProvisioning ? <Spinner size="small" /> : null}
+              {t('cloudMachines.pairing.addButton', 'Add Lody Machine')}
+            </Button>
+          </div>
+        ) : (
+          <div {...stylex.props(styles.cloudQuotaRow)}>
+            <p {...stylex.props(styles.mutedText)}>
+              {t('cloudMachines.pairing.limitReached', '{{active}}/{{max}} cloud machine added', {
+                active: cloudMachineProvision.access.activeMachineCount,
+                max: cloudMachineProvision.access.maxMachines,
+              })}
+            </p>
+            <Button
+              type="button"
+              variant="secondary"
+              size="small"
+              onClick={() => {
+                onOpenChange(false);
+                cloudMachineProvision.onOpenMachineSettings();
+              }}
+            >
+              {t('cloudMachines.pairing.openMachineSettings', 'Settings → Machines')}
+            </Button>
+          </div>
+        )}
+      </div>
+    ) : null;
 
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
@@ -274,7 +463,7 @@ export function MachinePairingDialog({
                 {t(
                   'machinePairing.configureDescription',
                   'Configure the coding agents available on {{machine}}.',
-                  { machine: machineName ?? machineId }
+                  { machine: connectedMachineName ?? connectedMachineId }
                 )}
               </Dialog.Description>
             </Dialog.Header>
@@ -285,7 +474,11 @@ export function MachinePairingDialog({
               <Button
                 onClick={() => {
                   onOpenChange(false);
-                  onConfigureAgents();
+                  if (provisionedCloudMachine && cloudMachineProvision?.onConfigureAgents) {
+                    cloudMachineProvision.onConfigureAgents(provisionedCloudMachine.lodyMachineId);
+                  } else {
+                    onConfigureAgents();
+                  }
                 }}
               >
                 {t('machinePairing.configureAgents', 'Configure agents')}
@@ -304,164 +497,177 @@ export function MachinePairingDialog({
               </Dialog.Description>
             </Dialog.Header>
 
-            {creating ? (
-              <div {...stylex.props(styles.waiting)}>
-                <Spinner diameter="calc(var(--spacing) * 5)" aria-hidden="true" />
-              </div>
-            ) : createError ? (
-              <div {...stylex.props(styles.centered)}>
-                <p {...stylex.props(styles.errorText)}>
-                  {t('machinePairing.createFailed', 'Could not create a connection request.')}
-                </p>
-                <Button variant="secondary" onClick={onRetry}>
-                  {t('common.retry', 'Retry')}
-                </Button>
-              </div>
-            ) : status === 'pending' ? (
-              <div {...stylex.props(styles.stack)}>
-                <div {...stylex.props(styles.option)}>
-                  <div {...stylex.props(styles.optionRow)}>
-                    <div {...stylex.props(styles.optionGlyph)}>
-                      <Laptop
-                        {...stylex.props(styles.icon16, styles.iconMuted)}
-                        aria-hidden="true"
-                      />
-                    </div>
-                    <div {...stylex.props(styles.optionText)}>
-                      <p {...stylex.props(styles.title)}>
-                        {t('machinePairing.desktopOptionTitle', 'Lody Desktop')}
-                      </p>
-                      <p {...stylex.props(styles.caption)}>
-                        {t(
-                          'machinePairing.desktopOptionDescription',
-                          'Install the desktop app to connect this machine.'
-                        )}
-                      </p>
-                    </div>
-                  </div>
-                  <Button
-                    width="100%"
-                    {...stylex.props(styles.downloadSpacing)}
-                    onClick={downloadDesktop}
-                  >
-                    <Download {...stylex.props(styles.icon16)} aria-hidden="true" />
-                    {t('machinePairing.downloadDesktop', 'Download Lody Desktop')}
-                  </Button>
-                </div>
+            <div {...stylex.props(styles.stack)}>
+              {cloudMachineCardNode}
+              {cloudMachineCardNode && status === 'pending' ? (
                 <div {...stylex.props(styles.divider)}>
                   <div {...stylex.props(styles.dividerRule)} />
                   {t('common.or', 'or')}
                   <div {...stylex.props(styles.dividerRule)} />
                 </div>
-                <div {...stylex.props(styles.option)}>
-                  <div {...stylex.props(styles.optionRow)}>
-                    <div {...stylex.props(styles.optionGlyph)}>
-                      <Terminal
-                        {...stylex.props(styles.icon16, styles.iconMuted)}
-                        aria-hidden="true"
-                      />
+              ) : null}
+              {creating ? (
+                <div {...stylex.props(styles.waiting)}>
+                  <Spinner diameter="calc(var(--spacing) * 5)" aria-hidden="true" />
+                </div>
+              ) : createError ? (
+                <div {...stylex.props(styles.centered)}>
+                  <p {...stylex.props(styles.errorText)}>
+                    {t('machinePairing.createFailed', 'Could not create a connection request.')}
+                  </p>
+                  <Button variant="secondary" onClick={onRetry}>
+                    {t('common.retry', 'Retry')}
+                  </Button>
+                </div>
+              ) : status === 'pending' ? (
+                <>
+                  <div {...stylex.props(styles.option)}>
+                    <div {...stylex.props(styles.optionRow)}>
+                      <div {...stylex.props(styles.optionGlyph)}>
+                        <Laptop
+                          {...stylex.props(styles.icon16, styles.iconMuted)}
+                          aria-hidden="true"
+                        />
+                      </div>
+                      <div {...stylex.props(styles.optionText)}>
+                        <p {...stylex.props(styles.title)}>
+                          {t('machinePairing.desktopOptionTitle', 'Lody Desktop')}
+                        </p>
+                        <p {...stylex.props(styles.caption)}>
+                          {t(
+                            'machinePairing.desktopOptionDescription',
+                            'Install the desktop app to connect this machine.'
+                          )}
+                        </p>
+                      </div>
                     </div>
-                    <div {...stylex.props(styles.optionText)}>
-                      <p {...stylex.props(styles.title)}>
-                        {t('machinePairing.cliOptionTitle', 'Command line')}
-                      </p>
-                      <p {...stylex.props(styles.caption)}>
-                        {t(
-                          'machinePairing.cliOptionDescription',
-                          'Run this command on the machine you want to connect.'
-                        )}
-                      </p>
-                    </div>
+                    <Button
+                      width="100%"
+                      {...stylex.props(styles.downloadSpacing)}
+                      onClick={downloadDesktop}
+                    >
+                      <Download {...stylex.props(styles.icon16)} aria-hidden="true" />
+                      {t('machinePairing.downloadDesktop', 'Download Lody Desktop')}
+                    </Button>
                   </div>
-                  {windowsCommand ? (
-                    <div {...stylex.props(installerStyles.platforms)}>
-                      <Button
-                        type="button"
-                        size="small"
-                        variant={commandPlatform === 'unix' ? 'secondary' : 'ghost'}
-                        aria-pressed={commandPlatform === 'unix'}
-                        onClick={() => setCommandPlatform('unix')}
-                      >
-                        {t('machinePairing.unixShell', 'macOS / Linux')}
-                      </Button>
-                      <Button
-                        type="button"
-                        size="small"
-                        variant={commandPlatform === 'windows' ? 'secondary' : 'ghost'}
-                        aria-pressed={commandPlatform === 'windows'}
-                        onClick={() => setCommandPlatform('windows')}
-                      >
-                        {t('machinePairing.windowsShell', 'Windows (PowerShell)')}
-                      </Button>
+                  <div {...stylex.props(styles.divider)}>
+                    <div {...stylex.props(styles.dividerRule)} />
+                    {t('common.or', 'or')}
+                    <div {...stylex.props(styles.dividerRule)} />
+                  </div>
+                  <div {...stylex.props(styles.option)}>
+                    <div {...stylex.props(styles.optionRow)}>
+                      <div {...stylex.props(styles.optionGlyph)}>
+                        <Terminal
+                          {...stylex.props(styles.icon16, styles.iconMuted)}
+                          aria-hidden="true"
+                        />
+                      </div>
+                      <div {...stylex.props(styles.optionText)}>
+                        <p {...stylex.props(styles.title)}>
+                          {t('machinePairing.cliOptionTitle', 'Command line')}
+                        </p>
+                        <p {...stylex.props(styles.caption)}>
+                          {t(
+                            'machinePairing.cliOptionDescription',
+                            'Run this command on the machine you want to connect.'
+                          )}
+                        </p>
+                      </div>
                     </div>
-                  ) : null}
-                  <div {...stylex.props(styles.command)}>
-                    {/* `font-mono` is the app's own global class, and its rule
+                    {windowsCommand ? (
+                      <div {...stylex.props(installerStyles.platforms)}>
+                        <Button
+                          type="button"
+                          size="small"
+                          variant={commandPlatform === 'unix' ? 'secondary' : 'ghost'}
+                          aria-pressed={commandPlatform === 'unix'}
+                          onClick={() => setCommandPlatform('unix')}
+                        >
+                          {t('machinePairing.unixShell', 'macOS / Linux')}
+                        </Button>
+                        <Button
+                          type="button"
+                          size="small"
+                          variant={commandPlatform === 'windows' ? 'secondary' : 'ghost'}
+                          aria-pressed={commandPlatform === 'windows'}
+                          onClick={() => setCommandPlatform('windows')}
+                        >
+                          {t('machinePairing.windowsShell', 'Windows (PowerShell)')}
+                        </Button>
+                      </div>
+                    ) : null}
+                    <div {...stylex.props(styles.command)}>
+                      {/* `font-mono` is the app's own global class, and its rule
                         already names `code`, so the element keeps the mono face
                         without the class. */}
-                    <code {...stylex.props(styles.commandText)}>{activeCommand}</code>
-                    <Tooltip.Root>
-                      <Tooltip.Trigger
-                        render={
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            icon
-                            xstyle={styles.commandCopyOffset}
-                            onClick={() => void copyCommand()}
-                            aria-label={t('machinePairing.copyCommand', 'Copy command')}
-                          >
-                            <Copy {...stylex.props(styles.icon16)} aria-hidden="true" />
-                          </Button>
-                        }
+                      <code {...stylex.props(styles.commandText)}>{activeCommand}</code>
+                      <Tooltip.Root>
+                        <Tooltip.Trigger
+                          render={
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              icon
+                              xstyle={styles.commandCopyOffset}
+                              onClick={() => void copyCommand()}
+                              aria-label={t('machinePairing.copyCommand', 'Copy command')}
+                            >
+                              <Copy {...stylex.props(styles.icon16)} aria-hidden="true" />
+                            </Button>
+                          }
+                        />
+                        <Tooltip.Content>
+                          {t('machinePairing.copyCommand', 'Copy command')}
+                        </Tooltip.Content>
+                      </Tooltip.Root>
+                    </div>
+                    <p {...stylex.props(styles.expiry)}>
+                      <Clock
+                        {...stylex.props(styles.icon14, styles.iconShrink)}
+                        aria-hidden="true"
                       />
-                      <Tooltip.Content>
-                        {t('machinePairing.copyCommand', 'Copy command')}
-                      </Tooltip.Content>
-                    </Tooltip.Root>
+                      {t(
+                        'machinePairing.expiresIn',
+                        'This command expires in {{time}} and can only be used to connect one machine.',
+                        { time: remainingLabel ?? '30:00' }
+                      )}
+                    </p>
                   </div>
-                  <p {...stylex.props(styles.expiry)}>
-                    <Clock {...stylex.props(styles.icon14, styles.iconShrink)} aria-hidden="true" />
-                    {t(
-                      'machinePairing.expiresIn',
-                      'This command expires in {{time}} and can only be used to connect one machine.',
-                      { time: remainingLabel ?? '30:00' }
-                    )}
-                  </p>
+                </>
+              ) : status === 'claimed' ? (
+                <div {...stylex.props(styles.centeredTall)}>
+                  <TerminalSquare
+                    {...stylex.props(styles.icon32, styles.iconMuted)}
+                    aria-hidden="true"
+                  />
+                  <div>
+                    <p {...stylex.props(styles.title)}>
+                      {t('machinePairing.claimed', 'Machine is signing in')}
+                    </p>
+                    <p {...stylex.props(styles.caption)}>
+                      {t('machinePairing.preparingAgents', 'Preparing agent configuration…')}
+                    </p>
+                  </div>
+                  <Spinner
+                    diameter="calc(var(--spacing) * 4)"
+                    {...stylex.props(styles.spinnerMuted)}
+                    aria-hidden="true"
+                  />
                 </div>
-              </div>
-            ) : status === 'claimed' ? (
-              <div {...stylex.props(styles.centeredTall)}>
-                <TerminalSquare
-                  {...stylex.props(styles.icon32, styles.iconMuted)}
-                  aria-hidden="true"
-                />
-                <div>
-                  <p {...stylex.props(styles.title)}>
-                    {t('machinePairing.claimed', 'Machine is signing in')}
+              ) : (
+                <div {...stylex.props(styles.centered)}>
+                  <p {...stylex.props(styles.mutedText)}>
+                    {status === 'cancelled'
+                      ? t('machinePairing.cancelled', 'This connection request was cancelled.')
+                      : t('machinePairing.expired', 'This connection request has expired.')}
                   </p>
-                  <p {...stylex.props(styles.caption)}>
-                    {t('machinePairing.preparingAgents', 'Preparing agent configuration…')}
-                  </p>
+                  <Button variant="secondary" onClick={onRetry}>
+                    {t('machinePairing.createNew', 'Create a new request')}
+                  </Button>
                 </div>
-                <Spinner
-                  diameter="calc(var(--spacing) * 4)"
-                  {...stylex.props(styles.spinnerMuted)}
-                  aria-hidden="true"
-                />
-              </div>
-            ) : (
-              <div {...stylex.props(styles.centered)}>
-                <p {...stylex.props(styles.mutedText)}>
-                  {status === 'cancelled'
-                    ? t('machinePairing.cancelled', 'This connection request was cancelled.')
-                    : t('machinePairing.expired', 'This connection request has expired.')}
-                </p>
-                <Button variant="secondary" onClick={onRetry}>
-                  {t('machinePairing.createNew', 'Create a new request')}
-                </Button>
-              </div>
-            )}
+              )}
+            </div>
 
             {status === 'pending' || status === 'claimed' ? (
               <Dialog.Footer>

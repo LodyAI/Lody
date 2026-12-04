@@ -9,6 +9,7 @@ import {
   getEffectiveSessionLastMessageAt,
   resolveManualUnreadLatch,
   sessionHasUnreadMessages,
+  shouldAcknowledgeSessionFailure,
   shouldMarkSessionRead,
   type ReadReceiptSnapshot,
 } from '../src/lib/session-read-receipt';
@@ -800,6 +801,96 @@ describe('session-activity', () => {
         parentRoomId,
         expect.anything()
       );
+    });
+
+    it('records lastSeenFailedUserMsgId on the child tab without rolling it up to the parent', async () => {
+      const parentId = 'parent-session' as SessionId;
+      const childId = 'child-session' as SessionId;
+      const parentRoomId = getSessionRoomId(parentId);
+      const childRoomId = getSessionRoomId(childId);
+      const runtime = createRuntime({
+        [parentRoomId]: {
+          id: parentId,
+          machineId: 'machine-1',
+          createdAt: '2026-05-24T00:00:00.000Z',
+          userId: 'user-1',
+          cliType: 'builtin',
+          agentType: 'codex',
+          lastMessageAt: 100,
+          lastReadAt: 90,
+          lastHandledUserMsgId: 'parent-fail',
+          lastFailedUserMsgId: 'parent-fail',
+        } as SessionMeta,
+        [childRoomId]: {
+          id: childId,
+          machineId: 'machine-1',
+          createdAt: '2026-05-24T00:00:00.000Z',
+          userId: 'user-1',
+          cliType: 'builtin',
+          agentType: 'codex',
+          parentSessionId: parentId,
+          lastMessageAt: 120,
+          lastReadAt: 110,
+          lastHandledUserMsgId: 'child-fail',
+          lastFailedUserMsgId: 'child-fail',
+        } as SessionMeta,
+      });
+
+      await touchSessionActivityMeta(runtime as WorkspaceRuntime, childId, {
+        lastReadAt: 200,
+        lastSeenFailedUserMsgId: 'child-fail',
+      });
+
+      expect(runtime.writer.upsertDocMeta).toHaveBeenCalledWith(childRoomId, {
+        lastReadAt: 200,
+        lastSeenFailedUserMsgId: 'child-fail',
+      });
+      expect(runtime.writer.upsertDocMeta).toHaveBeenCalledWith(parentRoomId, {
+        lastReadAt: 200,
+      });
+    });
+  });
+
+  describe('shouldAcknowledgeSessionFailure', () => {
+    const visibleGate = {
+      rendersConversation: true,
+      isVisible: true,
+      isWindowActive: true,
+      hasPageInteraction: true,
+    };
+
+    it('acknowledges an unseen latest failed turn only when visible and engaged', () => {
+      expect(
+        shouldAcknowledgeSessionFailure({
+          ...visibleGate,
+          lastHandledUserMsgId: 'turn-1',
+          lastFailedUserMsgId: 'turn-1',
+        })
+      ).toBe(true);
+      expect(
+        shouldAcknowledgeSessionFailure({
+          ...visibleGate,
+          isVisible: false,
+          lastHandledUserMsgId: 'turn-1',
+          lastFailedUserMsgId: 'turn-1',
+        })
+      ).toBe(false);
+      expect(
+        shouldAcknowledgeSessionFailure({
+          ...visibleGate,
+          lastHandledUserMsgId: 'turn-1',
+          lastFailedUserMsgId: 'turn-1',
+          lastSeenFailedUserMsgId: 'turn-1',
+        })
+      ).toBe(false);
+      expect(
+        shouldAcknowledgeSessionFailure({
+          ...visibleGate,
+          isTabClosed: true,
+          lastHandledUserMsgId: 'turn-1',
+          lastFailedUserMsgId: 'turn-1',
+        })
+      ).toBe(false);
     });
   });
 });
