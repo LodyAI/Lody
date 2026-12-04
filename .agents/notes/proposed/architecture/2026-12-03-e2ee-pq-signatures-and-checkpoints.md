@@ -336,6 +336,7 @@ At about 4.4 KB per record on average, a 128-record hot segment is about 0.56 MB
   - The client X-Wing JavaScript fallback (`xwing-hpke-js.ts`) is removed.
 - **Verification only.** Code that verifies with public data alone may use JavaScript from an established library where WebAssembly is unavailable, for example in hosted backend isolates.
 - **Signature module build.** The ML-DSA-65 and P-384 derivation module compiles from Rust to WebAssembly with a pinned toolchain and a reproducible build, like `wasm/xwing-hpke`.
+- **Libraries.** The module uses RustCrypto [`ml-dsa`](https://crates.io/crates/ml-dsa) and [`p384`](https://crates.io/crates/p384). `ml-dsa` is the most widely adopted pure-Rust ML-DSA crate; it implements final FIPS 204, including key generation from ξ and context strings, and its CI builds for `wasm32-unknown-unknown`. It has never been independently audited, so the external audit covers it. Callers use its context-taking signing and verification functions, because its generic `Signer` interface fixes an empty context. The 56-byte P-384 reduction uses the `crypto-bigint` types that `p384` re-exports.
 - **`ed25519-strict`.** Retire the WebAssembly module from E2EE paths once nothing verifies Ed25519 E2EE signatures; iroh verifies its own handshakes natively.
 
 ### 14. iroh
@@ -444,11 +445,11 @@ flowchart LR
 ### Phase 0: prerequisites
 
 - Merge X-Wing ([LodyAI/Lody#3749](https://github.com/LodyAI/Lody/pull/3749)).
-- Choose the ML-DSA-65 Rust implementation (open question 1) by adoption, FIPS 204 conformance, audits, constant-time behavior and clean `wasm32-unknown-unknown` builds.
+- Measure the RustCrypto `ml-dsa` WebAssembly build: module size, and key generation, signing and verification times on phones and desktops (open question 1).
 - On real devices, confirm WebCrypto P-384 signing and the import of PKCS#8 keys that include the public key: iOS 16.4 WebKit, Safari, Chrome, Firefox, Electron and Node (open question 2).
 - Confirm how the hosted backend verifies ML-DSA: the WebAssembly module or a JavaScript verifier (open question 3).
 
-**Exit:** library chosen; platform support confirmed or each gap recorded with its consequence.
+**Exit:** sizes and timings measured; platform support confirmed or each gap recorded with its consequence.
 
 ### Phase 1: Specs and byte layouts
 
@@ -512,7 +513,7 @@ flowchart LR
 
 ## Open questions
 
-1. **ML-DSA implementation.** RustCrypto `ml-dsa` or `libcrux-ml-dsa`, and which audits each has.
+1. **ML-DSA in WebAssembly.** Module size and timings of the chosen RustCrypto `ml-dsa` build, which no public benchmark reports.
 2. **iOS.** WebCrypto ECDSA-P384 on iOS 16.4 WebKit, including import of the PKCS#8 keys the WebAssembly module emits. WebKit has supported ECDSA since 2017; this still needs testing on a device.
 3. **Hosted backend.** The [WebAssembly Ed25519 note](../../implemented/architecture/2026-10-20-e2ee-wasm-ed25519.md) records the module running in local Convex queries, mutations and actions; the production deployment and the ML-DSA module still need confirming. A JavaScript verification path is acceptable there.
 4. **Quota numbers.** The byte-based self-service quota values.
@@ -568,6 +569,7 @@ The following are partially superseded once this proposal is adopted:
   - `packages/loro-streams-rpc/src/machine-rpc-server.ts`: responses encrypt to the caller's `responseKey`.
   - `packages/iroh-native`: iroh 1.4.1 with `tls-ring`.
 - **iroh.** Identity is Ed25519 in `iroh-base` and `iroh/src/tls/verifier.rs` (v1.4.1, v1.6.0), and in the [FAQ](https://docs.iroh.computer/about/faq).
+- **ML-DSA library survey (crates.io, 2026-12-04).** Downloads, total and last 90 days: `ml-dsa` 7.26 M and 4.88 M, `fips204` 1.76 M and 0.96 M, `libcrux-ml-dsa` 0.45 M and 0.29 M. `aws-lc-rs` does not target `wasm32-unknown-unknown` ([platform support](https://aws.github.io/aws-lc-rs/platform_support.html)), and the `pqcrypto` crates are unmaintained.
 - **Standards and analysis.**
   - [RFC 10073](https://www.rfc-editor.org/rfc/rfc10073.html), [RFC 9980](https://www.rfc-editor.org/info/rfc9980) and [RFC 9162](https://www.rfc-editor.org/rfc/rfc9162.html).
   - [FIPS 204](https://doi.org/10.6028/NIST.FIPS.204).

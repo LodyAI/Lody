@@ -364,6 +364,7 @@ deviceId = SHA-256("lody-e2ee/device-id/v1\0" || controlPublicKey || signingPubl
   - 删除客户端的 X-Wing JavaScript 回退（`xwing-hpke-js.ts`）。
 - **只用公开数据的验签**：在没有 WebAssembly 的地方（例如托管后端的隔离环境），可以用成熟库的 JavaScript 实现。
 - **签名模块构建**：ML-DSA-65 与 P-384 派生模块和 `wasm/xwing-hpke` 一样，从 Rust 编译为 WebAssembly，固定工具链，构建可复现。
+- **所用的库**：模块使用 RustCrypto 的 [`ml-dsa`](https://crates.io/crates/ml-dsa) 和 [`p384`](https://crates.io/crates/p384)。`ml-dsa` 是采用最广的纯 Rust ML-DSA 库；它实现了 FIPS 204 最终版，包括从 ξ 生成密钥和上下文字符串，它的 CI 会编译 `wasm32-unknown-unknown` 目标。它从未经过独立审计，所以由外部审计覆盖。调用方使用它带上下文参数的签名和验签函数，因为它的通用 `Signer` 接口固定使用空上下文。P-384 的 56 字节约减使用 `p384` 重新导出的 `crypto-bigint` 类型。
 - **`ed25519-strict`**：等到不再有任何代码验证 Ed25519 的 E2EE 签名时，把这个 WebAssembly 模块从 E2EE 路径中退役。iroh 用原生代码验证自己的握手，不受影响。
 
 ### 14. iroh
@@ -472,11 +473,11 @@ flowchart LR
 ### 第 0 阶段：前置条件
 
 - 合入 X-Wing（[LodyAI/Lody#3749](https://github.com/LodyAI/Lody/pull/3749)）。
-- 按采用程度、FIPS 204 符合性、审计、常量时间实现和能否干净编译到 `wasm32-unknown-unknown`，选定 ML-DSA-65 的 Rust 实现（待定问题 1）。
+- 实测 RustCrypto `ml-dsa` 的 WebAssembly 构建：模块体积，以及在手机和桌面上生成密钥、签名和验签的耗时（待定问题 1）。
 - 在真机上确认 WebCrypto P-384 签名，以及导入含公钥的 PKCS#8 密钥：iOS 16.4 WebKit、Safari、Chrome、Firefox、Electron 和 Node（待定问题 2）。
 - 确认托管后端如何验 ML-DSA：用 WebAssembly 模块，还是 JavaScript 验签实现（待定问题 3）。
 
-**完成条件**：选定库；平台支持已确认，或每个缺口连同后果记录在案。
+**完成条件**：体积和耗时已实测；平台支持已确认，或每个缺口连同后果记录在案。
 
 ### 第 1 阶段：Spec 与字节布局
 
@@ -540,7 +541,7 @@ flowchart LR
 
 ## 待定问题
 
-1. **ML-DSA 实现**：选 RustCrypto `ml-dsa` 还是 `libcrux-ml-dsa`，以及两者各自的审计情况。
+1. **WebAssembly 里的 ML-DSA**：所选 RustCrypto `ml-dsa` 构建的模块体积和耗时，目前没有公开的基准数据。
 2. **iOS**：iOS 16.4 WebKit 上的 WebCrypto ECDSA-P384，包括导入 WebAssembly 模块输出的 PKCS#8 密钥。WebKit 从 2017 年起支持 ECDSA，但仍需真机测试。
 3. **托管后端**：[WebAssembly Ed25519 记录](../../implemented/architecture/2026-10-20-e2ee-wasm-ed25519.zh.md)显示，该模块能在本地 Convex 的 query、mutation 和 action 中运行；生产部署和 ML-DSA 模块仍需确认。托管后端用 JavaScript 做验签也可以接受。
 4. **配额数值**：按字节计的自助配额具体取多少。
@@ -596,6 +597,7 @@ flowchart LR
   - `packages/loro-streams-rpc/src/machine-rpc-server.ts`：回复用调用方的 `responseKey` 加密；
   - `packages/iroh-native`：iroh 1.4.1，使用 `tls-ring`。
 - **iroh**：身份为 Ed25519，见 `iroh-base` 和 `iroh/src/tls/verifier.rs`（v1.4.1、v1.6.0）以及 [FAQ](https://docs.iroh.computer/about/faq)。
+- **ML-DSA 库调研（crates.io，2026-12-04）**：总下载量与近 90 天下载量：`ml-dsa` 726 万、488 万，`fips204` 176 万、96 万，`libcrux-ml-dsa` 45 万、29 万。`aws-lc-rs` 不支持 `wasm32-unknown-unknown` 目标（[平台支持](https://aws.github.io/aws-lc-rs/platform_support.html)），`pqcrypto` 系列已停止维护。
 - **标准与分析**：
   - [RFC 10073](https://www.rfc-editor.org/rfc/rfc10073.html)、[RFC 9980](https://www.rfc-editor.org/info/rfc9980)、[RFC 9162](https://www.rfc-editor.org/rfc/rfc9162.html)；
   - [FIPS 204](https://doi.org/10.6028/NIST.FIPS.204)；
