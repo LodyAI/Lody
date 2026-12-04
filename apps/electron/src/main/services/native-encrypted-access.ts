@@ -123,6 +123,7 @@ function attach(
       false
     )
   let configureFailures = 0
+  let installFailures = 0
   return attachNativeEncryptedWorkspace({
     client,
     workspaceId,
@@ -148,6 +149,15 @@ function attach(
     pendingWipe: nativePendingWipeMarker(dataDir, workspaceId),
     identities: nativeLocalIdentities(dataDir, workspaceId),
     onOpenPending: () => catchUpNativeWorkspace(workspaceId),
+    onInstallFailure: (error) => {
+      if (installFailures++ % 10 === 0)
+        console.warn('[native-meta] engine keys not installed yet; retrying', {
+          attempts: installFailures,
+          code: String((error as Error | null)?.message ?? error)
+            .replace(/\?[^\s"']*/g, '?…')
+            .slice(0, 120)
+        })
+    },
     onRemoteConfigureFailure: (error) => {
       if (configureFailures++ % 10 === 0)
         console.warn('[native-meta] content remote not configured yet; retrying', {

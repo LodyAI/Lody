@@ -67,6 +67,12 @@ export interface NativeEncryptedWorkspaceOptions {
   /** An attempt to configure the content remote failed; it is retried on the backoff. */
   readonly onRemoteConfigureFailure?: (error: unknown) => void;
   /**
+   * Installing keys failed (the account not open yet, a failed key round). The
+   * attachment stays: the writer waits as after a host restart, and the install
+   * is retried on the same backoff and on every refresh.
+   */
+  readonly onInstallFailure?: (error: unknown) => void;
+  /**
    * `false` makes live rooms read over SSE (`LODY_LORO_STREAMS_WS_ENABLED` off, see
    * `isNativeLoroStreamsWebSocketEnabled`); otherwise the engine keeps its WebSocket default.
    */
@@ -468,7 +474,9 @@ export async function attachNativeEncryptedWorkspace(
     return client.holdRoomInterest(workspaceId, rooms);
   };
   const install = async () => {
+    keyringInstalled = false;
     const { mayWrite } = await options.syncKeyring();
+    keyringInstalled = true;
     if (!closed) setNativeWriterState(client, workspaceId, mayWrite ? 'bound' : 'read-only');
     await client.setSnapshotPolicy(workspaceId, {
       ...NATIVE_ENCRYPTED_SNAPSHOT_POLICY,
@@ -505,16 +513,17 @@ export async function attachNativeEncryptedWorkspace(
   };
 
   let remoteConfigured = false;
+  let keyringInstalled = false;
   let retryDelay = REMOTE_RETRY_FIRST_MS;
   let cancelRetry: (() => void) | undefined;
   const scheduleRetry = options.scheduleRetry ?? timerRetry;
   const armRetry = () => {
-    if (closed || remoteConfigured || cancelRetry) return;
+    if (closed || (remoteConfigured && keyringInstalled) || cancelRetry) return;
     const delay = retryDelay;
     retryDelay = Math.min(retryDelay * 2, REMOTE_RETRY_MAX_MS);
     cancelRetry = scheduleRetry(() => {
       cancelRetry = undefined;
-      void reinstall().catch(() => {});
+      void reinstall().catch((error: unknown) => options.onInstallFailure?.(error));
     }, delay);
   };
   const reinstall = () => run(install).finally(armRetry);
@@ -538,7 +547,7 @@ export async function attachNativeEncryptedWorkspace(
     ]);
     if (!closed) setNativeNamespaceRemote(client, workspaceId, NATIVE_CONTENT_REMOTE_ID);
   };
-  await run(install);
+  await run(install).catch((error: unknown) => options.onInstallFailure?.(error));
   armRetry();
 
   const pendingWatch = options.onOpenPending
@@ -565,7 +574,7 @@ export async function attachNativeEncryptedWorkspace(
       setNativeWriterState(client, workspaceId, 'pending');
       return;
     }
-    void reinstall().catch(() => {});
+    void reinstall().catch((error: unknown) => options.onInstallFailure?.(error));
   });
 
   return {
