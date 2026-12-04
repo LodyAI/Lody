@@ -81,18 +81,25 @@ describe('Today block selection', () => {
 
   it('turns pasted same-workspace conversation links into mentions, bare or Markdown', async () => {
     const { linkifyTodayText } = await import('../src/components/today/editor/block-selection');
-    const { readPastedSessionLink } = await import('../src/lib/session-deep-link');
-    const resolve = (link: string) => readPastedSessionLink(link, 'ws1')?.sessionId ?? null;
+    const { readPastedWorkspaceSessionLink } = await import('../src/lib/session-app-url');
+    const resolve = (link: string) =>
+      readPastedWorkspaceSessionLink(link, {
+        workspaceId: 'ws1',
+        workspaceSlug: 'acme',
+        allowedOrigins: ['https://lody.ai'],
+      })?.sessionId ?? null;
     expect(
       linkifyTodayText(
-        'see [@Fix \\[x\\]](lody://session/s1?workspace=ws1) and lody://session/s2. Not lody://session/s3?workspace=other',
+        'see [@Fix \\[x\\]](lody://session/s1?workspace=ws1), lody://session/s2, https://lody.ai/acme/sessions/s4, and [Child](https://lody.ai/acme/sessions/root?tab=session:s5). Not lody://session/s3?workspace=other or https://lody.ai/other/sessions/s6 or https://example.com/acme/sessions/s7',
         resolve
       )
     ).toEqual({
-      text: `see ${TODAY_MENTION_CHAR} and ${TODAY_MENTION_CHAR}. Not lody://session/s3?workspace=other`,
+      text: `see ${TODAY_MENTION_CHAR}, ${TODAY_MENTION_CHAR}, ${TODAY_MENTION_CHAR}, and ${TODAY_MENTION_CHAR}. Not lody://session/s3?workspace=other or https://lody.ai/other/sessions/s6 or https://example.com/acme/sessions/s7`,
       mentions: [
         { start: 4, kind: 'session', id: 's1' },
-        { start: 10, kind: 'session', id: 's2' },
+        { start: 7, kind: 'session', id: 's2' },
+        { start: 10, kind: 'session', id: 's4' },
+        { start: 17, kind: 'session', id: 's5' },
       ],
     });
   });

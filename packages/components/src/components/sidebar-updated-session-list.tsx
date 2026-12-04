@@ -33,7 +33,12 @@ import {
   subscribeSessionMentionDrag,
 } from '@/lib/session-mention-drag';
 import { useDraggable } from '@dnd-kit/core';
-import { DEFAULT_PIN_SECTION_KEY, FOCUS_SECTION_DND_KEY, pinnedRowDndId } from './pinned-rows-dnd';
+import {
+  DEFAULT_PIN_SECTION_KEY,
+  FOCUS_SECTION_DND_KEY,
+  pinnedChildRowDndId,
+  pinnedRowDndId,
+} from './pinned-rows-dnd';
 import {
   beginPinnedDropSettle,
   flyPinnedDropSettle,
@@ -1036,16 +1041,6 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
                         </SessionOpenedByTreeRow>
                       );
                     };
-                    if (!pinDrag) return visibleNodes.map(renderNode);
-                    if (pinSectionId === FOCUS_SECTION_DND_KEY && visibleNodes.length === 0) {
-                      return (
-                        <div data-status-focus-empty="" {...stylex.props(themeStyles.row2)}>
-                          {t('sidebar.status.focusEmptyDrop', 'Drag a conversation here to focus')}
-                        </div>
-                      );
-                    }
-                    // A pin section moves an opener together with the Sessions it
-                    // opened: each top-level row and its children are one slot.
                     const groups: {
                       rootId: string;
                       nodes: [number, (typeof visibleNodes)[number]][];
@@ -1058,15 +1053,51 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
                         last.nodes.push([nodeIndex, node]);
                       }
                     });
+                    if (!pinDrag) {
+                      return groups.map((group) =>
+                        group.nodes.length > 1 ? (
+                          <div
+                            key={group.rootId}
+                            data-session-tree-group={group.rootId}
+                            className={slotClassName(showTreeGutter)}
+                          >
+                            {group.nodes.map(([nodeIndex, node]) => renderNode(node, nodeIndex))}
+                          </div>
+                        ) : (
+                          renderNode(group.nodes[0]![1], group.nodes[0]![0])
+                        )
+                      );
+                    }
+                    if (pinSectionId === FOCUS_SECTION_DND_KEY && visibleNodes.length === 0) {
+                      return (
+                        <div data-status-focus-empty="" {...stylex.props(themeStyles.row2)}>
+                          {t('sidebar.status.focusEmptyDrop', 'Drag a conversation here to focus')}
+                        </div>
+                      );
+                    }
+                    // A pin section moves an opener together with the Sessions it
+                    // opened when dragging the parent, while dragging a child
+                    // detaches and drags only that child row.
                     return groups.map((group) => {
+                      const [rootEntry, ...childEntries] = group.nodes;
+                      if (!rootEntry) return null;
                       return (
                         <DraggablePinnedRowSlot
                           key={group.rootId}
                           id={group.rootId}
                           drag={pinDrag}
                           gutter={showTreeGutter}
+                          parent={renderNode(rootEntry[1], rootEntry[0])}
                         >
-                          {group.nodes.map(([nodeIndex, node]) => renderNode(node, nodeIndex))}
+                          {childEntries.map(([nodeIndex, node]) => (
+                            <DraggablePinnedChildRow
+                              key={node.item.id}
+                              id={node.item.id}
+                              drag={pinDrag}
+                            >
+                              {renderNode(node, nodeIndex)}
+                            </DraggablePinnedChildRow>
+                          ))}
                         </DraggablePinnedRowSlot>
                       );
                     });
@@ -1403,8 +1434,22 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
         nativeDrag
           ? (event) => {
               startSessionMentionDrag(event, { sessionId: item.id, title: item.title });
+              // Dragging a parent carries its visible children in the preview;
+              // dragging a child separates and previews only that child row.
+              const groupEl = !isNestedChild
+                ? event.currentTarget.closest<HTMLElement>('[data-session-tree-group]')
+                : null;
+              const previewEl = groupEl ?? event.currentTarget;
+              if (groupEl && event.dataTransfer?.setDragImage) {
+                const rect = groupEl.getBoundingClientRect();
+                event.dataTransfer.setDragImage(
+                  groupEl,
+                  event.clientX - rect.left,
+                  event.clientY - rect.top
+                );
+              }
               // A drop into a pin section lands from where this row was released.
-              recordPinnedDragOrigin(item.id, event.currentTarget, event);
+              recordPinnedDragOrigin(item.id, previewEl, event);
             }
           : undefined
       }
@@ -2111,6 +2156,7 @@ type PinnedDropGap = {
   rowsRef: RefObject<HTMLDivElement | null>;
   rowsStyle: CSSProperties | undefined;
   nodeStyle: (id: string) => CSSProperties | undefined;
+  childStyle: (id: string) => CSSProperties | undefined;
   onDragOver: (event: DragEvent<HTMLDivElement>) => void;
   onDragLeave: (event: DragEvent<HTMLDivElement>) => void;
   onDrop: (event: DragEvent<HTMLDivElement>) => void;
@@ -2171,11 +2217,14 @@ function usePinnedDropGap(
       setDropIndex(null);
       return;
     }
-    const row = document.querySelector<HTMLElement>(
-      `[data-sidebar-updated-id="${escapeAttributeValue(dragged)}"]`
-    );
+    const escaped = escapeAttributeValue(dragged);
+    const element =
+      document.querySelector<HTMLElement>(`[data-pin-node="${escaped}"]`) ??
+      document.querySelector<HTMLElement>(`[data-pin-child-node="${escaped}"]`) ??
+      document.querySelector<HTMLElement>(`[data-session-tree-group="${escaped}"]`) ??
+      document.querySelector<HTMLElement>(`[data-sidebar-updated-id="${escaped}"]`);
     // The list's 1px row gap travels with the slot.
-    if (row && row.offsetHeight > 0) setGap(row.offsetHeight + 1);
+    if (element && element.offsetHeight > 0) setGap(element.offsetHeight + 1);
   }, [dragged]);
 
   const layout = useMemo(() => {
@@ -2197,8 +2246,9 @@ function usePinnedDropGap(
         if (item.isPinned) rootIds.push(item.id);
       }
     }
+    const rootSet = new Set(rootIds);
     const rowIndex = new Map(items.map((item, index) => [item.id, index]));
-    return { rootOf, rootIds, rowIndex };
+    return { rootOf, rootIds, rootSet, rowIndex };
   }, [items, sectionId]);
   // Each root's position among the section's rows other than the dragged one.
   const otherIndex = useMemo(
@@ -2213,7 +2263,9 @@ function usePinnedDropGap(
     () => (enabled ? getInFlightSessionMentionDragId() : null),
     [enabled]
   );
-  const sourceHere = Boolean(dragged && layout.rootOf.has(dragged));
+  // Only a top-level root closes its slot when dragged; dragging a child leaves
+  // its parent group in place.
+  const sourceHere = Boolean(dragged && layout.rootSet.has(dragged));
 
   // The write landed: the row now renders in this section at the dropped index.
   // Measure its slot before paint and hand the landing to the flight.
@@ -2224,12 +2276,12 @@ function usePinnedDropGap(
       (child) => child.getAttribute('data-pin-node') === settle.sessionId
     );
     const row = node?.querySelector<HTMLElement>('[data-sidebar-updated-id]');
-    if (!row) return;
-    const rect = row.getBoundingClientRect();
+    if (!(node instanceof HTMLElement) || !row) return;
+    const rect = node.getBoundingClientRect();
     flyPinnedDropSettle(
       { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
       getComputedStyle(row).backgroundColor,
-      row.cloneNode(true) as HTMLElement,
+      node.cloneNode(true) as HTMLElement,
       getComputedStyle(row).borderRadius
     );
   }, [enabled, layout.rootIds, sectionId, settle]);
@@ -2325,6 +2377,17 @@ function usePinnedDropGap(
     [animate, dragged, dropIndex, flyingId, gap, layout, otherIndex, sourceHere]
   );
 
+  const childStyle = useCallback(
+    (id: string): CSSProperties | undefined => {
+      if (flyingId === id) return { opacity: 0 };
+      if (dragged === id) {
+        return { opacity: 0, transition: animate ? PINNED_DROP_TRANSITION : undefined };
+      }
+      return undefined;
+    },
+    [animate, dragged, flyingId]
+  );
+
   if (!enabled) return null;
   return {
     rowsRef,
@@ -2338,6 +2401,7 @@ function usePinnedDropGap(
           ...(dropIndex === null && sourceHere ? { marginBottom: -gap } : {}),
         },
     nodeStyle,
+    childStyle,
     onDragOver,
     onDragLeave,
     onDrop,
@@ -2348,7 +2412,8 @@ type PinnedRowSlotProps = {
   id: string;
   drag: PinnedDropGap;
   gutter: boolean;
-  children: ReactNode;
+  parent: ReactNode;
+  children?: ReactNode;
 };
 
 const slotClassName = (gutter: boolean) =>
@@ -2358,10 +2423,10 @@ const slotClassName = (gutter: boolean) =>
 
 /**
  * One row slot of a pin section (a top-level row and the Sessions it opened).
- * dnd-kit picks it up (pin rows carry no native drag), and it carries the gap
- * layout shared by pointer drags and native drops from other lists.
+ * The parent's pointer listeners stay on the parent row so dragging the parent
+ * moves the whole slot, while each child row drags independently.
  */
-function DraggablePinnedRowSlot({ id, drag, gutter, children }: PinnedRowSlotProps) {
+function DraggablePinnedRowSlot({ id, drag, gutter, parent, children }: PinnedRowSlotProps) {
   const { setNodeRef, listeners } = useDraggable({ id: pinnedRowDndId(id) });
   return (
     <div
@@ -2370,8 +2435,29 @@ function DraggablePinnedRowSlot({ id, drag, gutter, children }: PinnedRowSlotPro
       data-pin-sortable=""
       className={slotClassName(gutter)}
       style={drag.nodeStyle(id)}
-      {...listeners}
     >
+      <div {...listeners}>{parent}</div>
+      {children}
+    </div>
+  );
+}
+
+/**
+ * A nested child row inside a pin/focus slot: dragging it detaches only that
+ * child from its parent group.
+ */
+function DraggablePinnedChildRow({
+  id,
+  drag,
+  children,
+}: {
+  id: string;
+  drag: PinnedDropGap;
+  children: ReactNode;
+}) {
+  const { setNodeRef, listeners } = useDraggable({ id: pinnedChildRowDndId(id) });
+  return (
+    <div ref={setNodeRef} data-pin-child-node={id} style={drag.childStyle(id)} {...listeners}>
       {children}
     </div>
   );
