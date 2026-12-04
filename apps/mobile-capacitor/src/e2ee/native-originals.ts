@@ -1,5 +1,9 @@
 import { Effect, Schema } from 'effect';
-import { CLIENT_KEY_PURPOSES, ClientCustodyError } from '@lody/e2ee-core/services';
+import {
+  CLIENT_IDENTITY_PURPOSES,
+  CLIENT_KEY_PURPOSES,
+  ClientCustodyError,
+} from '@lody/e2ee-core/services';
 const fail = (reason: ClientCustodyError['reason']) => new ClientCustodyError({ reason });
 const Marker = Schema.Struct({
   version: Schema.Literal(1),
@@ -174,9 +178,7 @@ export const nativeOriginals = (databaseName: string, binding: string) =>
         JSON.stringify([
           owner,
           purpose,
-          ['signing-private-key', 'encryption-private-key', 'device-credential'].includes(purpose)
-            ? 'identity'
-            : digest,
+          (CLIENT_IDENTITY_PURPOSES as readonly string[]).includes(purpose) ? 'identity' : digest,
         ]);
       // Validate keys as well as values: a malformed key must not hide a retained
       // original. Valid other installations remain untouched and independent.

@@ -7,7 +7,7 @@ import {
   signDeviceCredentialBinding,
 } from '@lody/e2ee-core/protocol';
 import {
-  CLIENT_KEY_PURPOSES,
+  CLIENT_IDENTITY_PURPOSES,
   ClientKeyCustody,
   ClientIdentityOriginals,
   ClientInstallationStore,
@@ -95,7 +95,7 @@ export const openPreparedIdentity = Effect.fnUntraced(function* (
   );
   const bodies: Uint8Array[] = [];
   {
-    for (const purpose of CLIENT_KEY_PURPOSES.slice(0, 3)) {
+    for (const purpose of CLIENT_IDENTITY_PURPOSES) {
       const rows = prepared.wrapped.filter((row) => row.purpose === purpose);
       if (rows.length !== 1) return yield* fail('identity-lost');
       // Keep native completion and wipe registration in the same cancellation boundary.
@@ -512,7 +512,7 @@ export const preparePersonalIdentityWithOpened = Effect.fnUntraced(function* (
           );
           const wrapped: ClientWrappedKey[] = [];
           for (const [purpose, body] of [
-            ['signing-private-key', signing],
+            ['transport-private-key', signing],
             ['encryption-private-key', encryption],
             ['device-credential', packet],
           ] as const)

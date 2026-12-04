@@ -1074,7 +1074,7 @@ it.each(['chromium', 'webkit'] as const)(
               enabled &&
               !held &&
               aad &&
-              new TextDecoder().decode(aad).includes('signing-private-key')
+              new TextDecoder().decode(aad).includes('transport-private-key')
             ) {
               held = new Uint8Array(result);
               enter();

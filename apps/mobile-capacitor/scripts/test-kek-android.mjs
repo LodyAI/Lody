@@ -47,7 +47,8 @@ try {
   assert.deepEqual(
     shared.vectors.map((vector) => vector.purpose),
     [
-      'signing-private-key',
+      'signature-seed',
+      'transport-private-key',
       'encryption-private-key',
       'device-credential',
       'installed-epoch-key',
