@@ -3,6 +3,7 @@
 - [Security whitepaper](whitepaper.md) · [中文](whitepaper.zh.md): version 0.21, approved on 2026-12-04 ([approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)).
 - [Permission ledger and interactions (Chinese)](permission-ledger.zh.md)
 - [Public foundation contract](../e2ee-foundations.md) · [中文](../e2ee-foundations.zh.md): implemented formats and the approved 0.21 post-quantum revision.
+- [v1 wire and persisted formats (draft)](formats-v1.md) · [中文](formats-v1.zh.md): exact byte layouts, canonical CBOR schemas, domain strings, and validation rules for the 0.21 post-quantum revision.
 - [Web/mobile custody](client-custody.md) · [中文](client-custody.zh.md): platform trust, installation and original-byte ownership; not product activation.
 - [Machine sharing](machine-sharing.md) · [中文](machine-sharing.zh.md): owner-only, per-project sharing of a member's machine (approved 0.21 revision).
 - [Execution freshness during a backend outage](execution-freshness-outage.md) · [中文](execution-freshness-outage.zh.md): longer local windows when the latest ledger read gets no answer (approved, CLI implemented; desktop/mobile UI notice deferred Post-GA).
