@@ -107,7 +107,7 @@ function requesterHosts() {
     identity: () =>
       Effect.succeed({
         signingPublicKey: fill(0x30 + index),
-        encryptionPublicKey: fill(0x40 + index),
+        encryptionPublicKey: fill(0x40 + index, 1216),
         possessionProof: fill(0x50 + index, 64),
         credentialHash: fill(0x60 + index)
       }),

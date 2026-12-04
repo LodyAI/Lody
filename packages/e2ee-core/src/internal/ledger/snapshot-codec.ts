@@ -18,6 +18,7 @@ import { decodeMachineId, encodeMachineId } from './machine-id';
 import { hashRecordBytes, fail, type DeviceKind, type Role } from './records';
 import {
   SUPPORTED_CAPABILITIES,
+  encryptionKeyDigest,
   hashAt,
   stateGet,
   type InternalState,
@@ -32,13 +33,14 @@ const lift = <A>(r: Result.Result<A, { readonly code: LedgerError['code'] }>) =>
   Result.mapError(r, (e) => new LedgerError({ code: e.code }));
 /**
  * Format versions of the compact authorization-state encoding `S`. Current-only:
- * decoders reject every other version as `unknown-version`. Version 5 also preserves declared capabilities; older layouts
- * cannot restore those facts and are rejected without migration.
+ * decoders reject every other version as `unknown-version`. Version 6 stores
+ * 32-byte SHA-256 encryption-key digests in the device history table and full
+ * 1216-byte X-Wing encryption keys only for active devices.
  */
-const SNAPSHOT_BODY_VERSION = 5;
-/** Local-only 9-element retained envelope version; snapshot bodies and digests also use v5. */
-const RETAINED_VERSION = 5;
-const DIGEST_DOMAIN = 'snapshot-digest/v5';
+const SNAPSHOT_BODY_VERSION = 6;
+/** Local-only 9-element retained envelope version; snapshot bodies and digests also use v6. */
+const RETAINED_VERSION = 6;
+const DIGEST_DOMAIN = 'snapshot-digest/v6';
 const digestOfBody = (body: Uint8Array) =>
   lift(Bytes.recordHash(sha256(concat([domain(DIGEST_DOMAIN), body]))));
 const array = (v: CborValue | undefined): Result.Result<readonly CborValue[], LedgerError> =>
@@ -150,20 +152,24 @@ export const headAttestationSigningBytes = (genesis: Bytes.GenesisHash, head: By
  *
  * - memberships, by membership ID: ID (16) | user ID (32) | role (1),
  *   role 0 = removed, 1 owner, 2 admin, 3 member, 4 guest;
- * - devices, by signing key: signing key (32) | encryption key (32) |
+ * - devices, by signing key: signing key (32) | encryption key SHA-256 digest (32) |
  *   membership index (u32 BE) | kind (1: 0 personal, 1 machine, 2 recovery) |
  *   active (1: 0 retired, 1 current);
  * - machine bindings for every historical machine, by device index: device index
  *   (u32 BE) | UTF-8 byte length (u16 BE) | exact UTF-8 (1..256 bytes);
  * - joins, by device index: device index (u32 BE) | request ID (16);
- * - epoch commitments 0..n (32 each) and history packets 1..n (72 each).
+ * - epoch commitments 0..n (32 each) and history packets 1..n (72 each);
+ * - active encryption keys: 1216-byte X-Wing public keys for active devices only,
+ *   in the same signing-key order as the devices table.
  *
  * Each fact is stored once. Used keys, membership IDs, closed joins and
  * commitments are the tables themselves; current members and devices are the
- * rows with a nonzero role or active flag.
+ * rows with a nonzero role or active flag. Retired devices omit raw 1216-byte
+ * encryption keys while retaining their 32-byte digest for replay prevention.
  */
 const MEMBERSHIP_ROW = 49;
 const DEVICE_ROW = 70;
+const ACTIVE_ENC_KEY_ROW = Bytes.ENCRYPTION_PUBLIC_KEY_BYTES;
 const JOIN_ROW = 20;
 const COMMITMENT_ROW = 32;
 const PACKET_ROW = 72;
@@ -185,16 +191,18 @@ function authState(s: InternalState): CborValue {
   const deviceKeys = [...HashMap.keys(s.deviceHistory)].sort(byKey);
   const deviceIndex = new Map(deviceKeys.map((key, index) => [key, index]));
   const devices = new Uint8Array(deviceKeys.length * DEVICE_ROW);
+  const activeEncKeys: Uint8Array[] = [];
   const machineRows: Uint8Array[] = [];
   deviceKeys.forEach((key, index) => {
     const at = index * DEVICE_ROW;
     const record = stateGet(s.deviceHistory, key)!;
     devices.set(raw(key), at);
-    devices.set(record.encryptionPublicKey.toBytes(), at + 32);
+    devices.set(record.encryptionKeyDigest.toBytes(), at + 32);
     writeIndex(devices, at + 64, membershipIndex.get(id(record.membershipId))!);
     const current = stateGet(s.devices, key);
     devices[at + 68] = kinds.indexOf(record.kind);
     devices[at + 69] = current ? 1 : 0;
+    if (current) activeEncKeys.push(current.encryptionPublicKey.toBytes());
     if (record.kind === 'machine') {
       const machineId = Result.getOrThrow(encodeMachineId(record.machineId));
       const binding = new Uint8Array(6 + machineId.length);
@@ -243,6 +251,7 @@ function authState(s: InternalState): CborValue {
           return bytes;
         })
     ),
+    concat(activeEncKeys),
   ];
 }
 function eligible(s: InternalState, signer: Bytes.SigningPublicKey) {
@@ -274,12 +283,14 @@ export function proposalOf(
     };
   });
 }
-/** Digest of protocol, genesis, length, head and actual authorization state; it names no signer. */
+/** Digest of protocol, genesis, length, head and actual authorization state; it names no signer.
+ * Uses the retained-state CBOR budget so active X-Wing key tables larger than the 2 MiB endorsed
+ * snapshot wire limit still produce their exact canonical digest. */
 export function stateDigestOf(s: InternalState): Result.Result<Bytes.RecordHash, LedgerError> {
   return Result.gen(function* () {
     const head = hashAt(s, s.hashes.length - 1)!;
     const body = yield* lift(
-      encodeSnapshotCbor([
+      encodeRetainedCbor([
         SNAPSHOT_BODY_VERSION,
         s.genesis.toBytes(),
         s.hashesOffset + s.hashes.length,
@@ -473,7 +484,7 @@ function decodeAuthState(
     v instanceof Uint8Array && v.length % row === 0 ? Result.succeed(v) : fail('canonical');
   return Result.gen(function* () {
     const fields = yield* array(value);
-    if (fields.length !== 9) return yield* fail('canonical');
+    if (fields.length !== 10) return yield* fail('canonical');
     const capabilities = yield* array(fields[7]);
     if (capabilities.length > 16) return yield* fail('canonical');
     let previousCapability = 0;
@@ -489,7 +500,8 @@ function decodeAuthState(
       deviceBytes = yield* table(fields[1], DEVICE_ROW),
       joinBytes = yield* table(fields[2], JOIN_ROW),
       commitmentBytes = yield* table(fields[3], COMMITMENT_ROW),
-      packetBytes = yield* table(fields[4], PACKET_ROW);
+      packetBytes = yield* table(fields[4], PACKET_ROW),
+      activeEncKeyBytes = yield* table(fields[9], ACTIVE_ENC_KEY_ROW);
     const rotationRequired = fields[5];
     if (typeof rotationRequired !== 'boolean') return yield* fail('canonical');
 
@@ -551,14 +563,16 @@ function decodeAuthState(
     const devices = new Map<string, Device>();
     const encryptionKeys = new Set<string>();
     const founded = new Set<number>();
+    const activeEncKeyCount = activeEncKeyBytes.length / ACTIVE_ENC_KEY_ROW;
+    let activeEncKeyIndex = 0;
     for (let index = 0; index < deviceCount; index++) {
       const row = deviceBytes.subarray(index * DEVICE_ROW, (index + 1) * DEVICE_ROW);
       if (index > 0 && cmp(deviceKeys[index - 1]!.toBytes(), row.subarray(0, 32)) >= 0)
         return yield* fail('canonical');
       const key = yield* signingKey(row.slice(0, 32));
-      const encryptionPublicKey = yield* lift(Bytes.encryptionPublicKey(row.subarray(32, 64)));
-      if (encryptionKeys.has(id(encryptionPublicKey))) return yield* fail('replay');
-      encryptionKeys.add(id(encryptionPublicKey));
+      const encDigest = yield* lift(Bytes.recordHash(row.subarray(32, 64)));
+      if (encryptionKeys.has(id(encDigest))) return yield* fail('replay');
+      encryptionKeys.add(id(encDigest));
       const membership = readIndex(row, 64);
       const kind = kinds[row[68]!];
       const status = row[69]!;
@@ -573,21 +587,31 @@ function decodeAuthState(
         id(key),
         Object.freeze({
           signingPublicKey: key,
-          encryptionPublicKey,
+          encryptionKeyDigest: encDigest,
           membershipId,
           kind,
           ...binding,
         })
       );
       if (status === 0) continue;
-      // A current device belongs to a current member.
+      // A current device belongs to a current member and has its full active X-Wing key.
       if (!members.has(id(membershipId))) return yield* fail('canonical');
+      if (activeEncKeyIndex >= activeEncKeyCount) return yield* fail('canonical');
+      const rawEncKey = activeEncKeyBytes.subarray(
+        activeEncKeyIndex * ACTIVE_ENC_KEY_ROW,
+        (activeEncKeyIndex + 1) * ACTIVE_ENC_KEY_ROW
+      );
+      activeEncKeyIndex++;
+      const encryptionPublicKey = yield* lift(Bytes.encryptionPublicKey(rawEncKey));
+      if (!encryptionKeyDigest(encryptionPublicKey).equals(encDigest))
+        return yield* fail('canonical');
       if (kind === 'machine' && machineId !== undefined) {
         if (machineDevices.has(machineId)) return yield* fail('canonical');
         machineDevices.set(machineId, id(key));
       }
       devices.set(id(key), Object.freeze({ membershipId, kind, encryptionPublicKey, ...binding }));
     }
+    if (activeEncKeyIndex !== activeEncKeyCount) return yield* fail('canonical');
     // Every membership was admitted with a device.
     if (founded.size !== membershipCount) return yield* fail('canonical');
     // A signed endorsement cannot make structurally unreachable Owner custody valid.

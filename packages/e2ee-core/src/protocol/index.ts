@@ -25,6 +25,8 @@ export { decodeCbor, encodeCbor, type CborValue } from '../internal/foundation/c
 export { verifySignature, verifyContentSignature } from '../internal/foundation/signature';
 /** Whether strict Ed25519 verification runs in WebAssembly in this isolate (false: the pure-JS fallback is in use); for host diagnostics. */
 export { ed25519WasmActive } from '../internal/foundation/ed25519-wasm';
+/** Whether fixed X-Wing HPKE runs in WebAssembly in this isolate (false: the pure-JS fallback is in use); for host diagnostics. */
+export { xwingHpkeWasmActive } from '../internal/crypto/xwing-hpke-wasm';
 export {
   signVerified,
   nativeDeviceSigner,

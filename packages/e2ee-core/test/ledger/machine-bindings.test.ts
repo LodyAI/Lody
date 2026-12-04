@@ -12,6 +12,7 @@ import {
 } from '../../src/internal/foundation/cbor';
 import { decodeMachineId, encodeMachineId } from '../../src/internal/ledger/machine-id';
 import * as Bytes from '../../src/internal/foundation/bytes';
+import { deriveXWingPublicKey } from '../../src/internal/crypto/xwing';
 import { keyId } from '../../src/internal/foundation/identifiers';
 import {
   applyOperation,
@@ -41,24 +42,7 @@ function device(n: number) {
         )
       )
     ),
-    encryptionPublicKey: ok(
-      Bytes.encryptionPublicKey(
-        new Uint8Array(
-          createPublicKey(
-            createPrivateKey({
-              key: Buffer.concat([
-                Buffer.from('302e020100300506032b656e04220420', 'hex'),
-                Buffer.alloc(32, n),
-              ]),
-              format: 'der',
-              type: 'pkcs8',
-            })
-          )
-            .export({ format: 'der', type: 'spki' })
-            .subarray(-32)
-        )
-      )
-    ),
+    encryptionPublicKey: ok(Bytes.encryptionPublicKey(deriveXWingPublicKey(bytes(n))!)),
     signBytes: (message: Uint8Array) => new Uint8Array(sign(null, message, secret)),
   };
 }

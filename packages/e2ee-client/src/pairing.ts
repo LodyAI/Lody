@@ -18,6 +18,7 @@ import { toHex, fromHex, base64, unbase64 } from './bytes';
 const hex = toHex;
 const raw = fromHex;
 const hash = z.string().regex(/^[0-9a-f]{64}$/);
+const encryptionKeyHex = z.string().regex(/^[0-9a-f]{2432}$/);
 const session = z.string().regex(/^[0-9a-f]{32}$/);
 const signature = z.string().regex(/^[0-9a-f]{128}$/);
 const workspace = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
@@ -39,7 +40,7 @@ export const PersonalPairingOfferSchema = z
 export type PersonalPairingOffer = z.infer<typeof PersonalPairingOfferSchema>;
 const requestSchema = PersonalPairingOfferSchema.extend({
   signingPublicKey: hash,
-  encryptionPublicKey: hash,
+  encryptionPublicKey: encryptionKeyHex,
   credentialHash: hash,
   possessionSignature: signature,
   bindingSignature: signature,
@@ -49,7 +50,7 @@ export type PersonalPairingRequest = z.infer<typeof requestSchema>;
 const fail = (code: string): Error & { code: string } =>
   Object.assign(new Error(`e2ee_${code}`), { code });
 export function decodePersonalRequest(value: string): PersonalPairingRequest {
-  if (typeof value !== 'string' || value.length > 16384 || !/^(?:[0-9a-f]{2})+$/.test(value))
+  if (typeof value !== 'string' || value.length > 65536 || !/^(?:[0-9a-f]{2})+$/.test(value))
     throw fail('invalid-input');
   const parsed = requestSchema.safeParse(
     JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw(value)))

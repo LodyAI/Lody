@@ -30,6 +30,7 @@ import {
 } from '@lody/e2ee-core/protocol';
 import { hashRecordBytes, recordSigningBytes, verifyLedger } from '@lody/e2ee-core/protocol';
 import { encodeCbor } from '@lody/e2ee-core/protocol';
+import { deriveXWingPublicKey } from '@lody/e2ee-core/internal';
 import { encodeStreamsRoomAdditionalData } from 'loro-repo/transport/streams';
 import {
   DS_WS_SUBPROTOCOL_V1_1,
@@ -1916,10 +1917,11 @@ const syntheticEpochKey = Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fi
 // implemented here and a pinned key alone is never advertised as that check.
 const syntheticGenesisBody = [
   1,
+  1,
   syntheticSignerBytes,
   new Uint8Array(32).fill(1),
   new Uint8Array(16).fill(2),
-  new Uint8Array(32).fill(3),
+  deriveXWingPublicKey(new Uint8Array(32).fill(3))!,
   new Uint8Array(32).fill(4),
 ] as const;
 const syntheticGenesis = Result.getOrThrow(

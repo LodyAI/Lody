@@ -1,13 +1,16 @@
-"""Frozen ledger v1 recovery-device vector: Python hashlib SHA256 and PyNaCl==1.6.2 Ed25519.
+"""Frozen ledger v1 recovery-device vector: Python hashlib SHA256, PyNaCl Ed25519, and X-Wing.
 
-Independent of the production encoder and of generate-ledger-v1-vector.py, whose output
-stays unchanged. It fixes the tag 4 kind=2 record, its possess/v2 proof bytes and the
-replay state, plus records that ledger v1 must reject. The same freeze rule applies: after
-the first production creation (specs/e2ee-foundations.md) never regenerate it.
+Independent of the production encoder and of generate-ledger-v1-vector.py. It fixes
+the tag 4 kind=2 record, its possess/v2 proof bytes and the replay state, plus records
+that ledger v1 must reject. The same freeze rule applies: after the first production
+creation (specs/e2ee-foundations.md) never regenerate it.
+Run: uv run --with cryptography --with kyber-py --with pynacl python test/generate-ledger-recovery-vector.py > test/ledger-recovery-vector.json
 """
 import hashlib
 import json
 
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+from kyber_py.ml_kem import ML_KEM_768
 from nacl.signing import SigningKey
 
 
@@ -47,11 +50,18 @@ def filled(n, size=32):
     return bytes([n]) * size
 
 
+def xwing_pk(seed):
+    expanded = hashlib.shake_256(seed).digest(96)
+    pk_m, _ = ML_KEM_768.key_derive(expanded[:64])
+    pk_x = X25519PrivateKey.from_private_bytes(expanded[64:96]).public_key().public_bytes_raw()
+    return pk_m + pk_x
+
+
 class Device:
     def __init__(self, n):
         self.key = SigningKey(filled(n))
         self.pk = bytes(self.key.verify_key)
-        self.enc = filled(n + 100)
+        self.enc = xwing_pk(filled(n + 100))
 
     def sign(self, message):
         return self.key.sign(message).signature
@@ -69,7 +79,7 @@ owner, machine, recovery, second_recovery, outsider = (
     Device(1), Device(5), Device(6), Device(9), Device(7))
 machine_id = 'machine/é'
 owner_membership = filled(10, 16)
-genesis = signed([1, owner.pk, filled(10), owner_membership, owner.enc, filled(20)], owner)
+genesis = signed([1, 1, owner.pk, filled(10), owner_membership, owner.enc, filled(20)], owner)
 anchor = record_hash(genesis)
 
 
@@ -121,7 +131,7 @@ negatives = [
     negative('record names a personal device', recovery_record(kind=0), 'bad-proof'),
     negative('record names another signing key', recovery_record(signing=outsider.pk),
              'bad-proof'),
-    negative('record names another encryption key', recovery_record(encryption=filled(0x66)),
+    negative('record names another encryption key', recovery_record(encryption=xwing_pk(filled(0x66))),
              'bad-proof'),
     negative('approved by a machine device', recovery_record(signer=machine), 'unauthorized'),
     negative('approved by a device outside the ledger', recovery_record(signer=outsider),
@@ -137,7 +147,7 @@ negatives = [
 ]
 
 print(json.dumps({
-    'source': 'Python hashlib SHA256 and PyNaCl 1.6.2 Ed25519; independent ledger v1 encoding',
+    'source': 'Python hashlib SHA256, PyNaCl Ed25519, kyber-py + cryptography X-Wing; independent ledger v1 (suiteId=1) encoding',
     'anchor': anchor.hex(),
     'records': [{'hex': record.hex(), 'hash': record_hash(record).hex()} for record in records],
     'recovery': {

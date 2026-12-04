@@ -1201,11 +1201,11 @@ function syntheticStagedGroup() {
     ])
   );
   const aad = Result.getOrThrow(encodeCbor([new Uint8Array(32).fill(0x11), 1, signer, signer]));
-  const envelope = Buffer.concat([aad, Buffer.alloc(80, 6)]);
+  const envelope = Buffer.concat([aad, Buffer.alloc(1168, 6)]);
   const frame = new Uint8Array(
     Buffer.concat([
       envelope,
-      sign(null, Buffer.concat([Buffer.from('lody-e2ee/epoch-env/v1\0'), envelope]), privateKey),
+      sign(null, Buffer.concat([Buffer.from('lody-e2ee/epoch-env/v2\0'), envelope]), privateKey),
     ])
   );
   return {

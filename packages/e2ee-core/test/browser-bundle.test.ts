@@ -72,6 +72,7 @@ it.each(['chromium', 'webkit'] as const)(
       );
       expect(result).toEqual({
         wasm: false,
+        xwingWasm: false,
         signatureValid: true,
         original: vector.epoch.pt,
         roundtrip: vector.epoch.pt,

@@ -2,6 +2,7 @@
 
 Date: 2026-10-11
 Status: implemented
+Archived: 2026-12-03
 Translation: current
 PR: [#1432](https://github.com/LodyAI/Lody/pull/1432)
 
@@ -35,7 +36,7 @@ WebCrypto/HPKE 无 AbortSignal 接口，因此仅这一次有限原生操作不�
 
 公开入口包测试与类型检查覆盖 RFC 9180 A.2.1、独立 Python HMAC/X25519/ChaCha20Poly1305 字节、精确 AAD、可信上下文替换、严格长度、低阶 DH 拒绝、旧 info 拒绝、随机失败、不可导出原生私钥及显式信号驱动的 scope 取消。Python 生成器先复现 RFC，再生成 Lody 向量；测试不依赖 Python 或网络。
 
-实际候选驱动对照与浏览器证据在 PR 交接记录。候选 core 七项/Lab 两项历史失败保留 [P07-a](2026-10-10-e2ee-foundations.zh.md) 和 [P07-b](2026-10-11-e2ee-content-crypto.zh.md) 的原边界；对应账本/恢复/投递模块未迁入，不声称修复历史失败。额外独立高风险审查由协调安排。生产存钥、完整信封工作流、全平台矩阵与已部署客户端仍未验证。
+实际候选驱动对照与浏览器证据在 PR 交接记录。候选 core 七项/Lab 两项历史失败保留 [P07-a](../../implemented/architecture/2026-10-10-e2ee-foundations.zh.md) 和 [P07-b](../../implemented/architecture/2026-10-11-e2ee-content-crypto.zh.md) 的原边界；对应账本/恢复/投递模块未迁入，不声称修复历史失败。额外独立高风险审查由协调安排。生产存钥、完整信封工作流、全平台矩阵与已部署客户端仍未验证。
 
 最终基线作者验证：包 **113/113**（HPKE 28、foundation 46、内容 crypto 18、ledger 21）和包类型通过。只读实际候选驱动与独立向量一致、双向互通。公开入口在 Chromium 145.0.7632.6 打包运行，实际安全随机、不可导出原生 X25519 私钥、往返及篡改拒绝通过。冻结安装、root format、docs（零错误、65 条既有提醒、无受保护 topic 改动）、i18n 及公共/平台/进程/import 边界检查通过。
 

@@ -60,7 +60,7 @@ export const makeLabEpochStaging = Effect.fnUntraced(function* (input: {
       connection
         .transaction(() =>
           connection.exec(`CREATE TABLE staged_groups(genesis TEXT NOT NULL,epoch INTEGER NOT NULL,commitment TEXT NOT NULL,record_hash TEXT NOT NULL,record BLOB NOT NULL CHECK(length(record) BETWEEN 1 AND 8192),PRIMARY KEY(genesis,epoch,commitment,record_hash)) STRICT;
-      CREATE TABLE staged_envelopes(genesis TEXT NOT NULL,epoch INTEGER NOT NULL,commitment TEXT NOT NULL,record_hash TEXT NOT NULL,recipient TEXT NOT NULL,frame BLOB NOT NULL CHECK(length(frame) BETWEEN 1 AND 512),PRIMARY KEY(genesis,epoch,commitment,record_hash,recipient),FOREIGN KEY(genesis,epoch,commitment,record_hash) REFERENCES staged_groups ON DELETE CASCADE) STRICT;`)
+      CREATE TABLE staged_envelopes(genesis TEXT NOT NULL,epoch INTEGER NOT NULL,commitment TEXT NOT NULL,record_hash TEXT NOT NULL,recipient TEXT NOT NULL,frame BLOB NOT NULL CHECK(length(frame) BETWEEN 1 AND 2048),PRIMARY KEY(genesis,epoch,commitment,record_hash,recipient),FOREIGN KEY(genesis,epoch,commitment,record_hash) REFERENCES staged_groups ON DELETE CASCADE) STRICT;`)
         )
         .immediate();
     },
@@ -87,7 +87,7 @@ export const makeLabEpochStaging = Effect.fnUntraced(function* (input: {
     const envelopes = Schema.decodeUnknownResult(Schema.Array(Envelope))(
       db
         .prepare(
-          'SELECT recipient,CASE WHEN length(frame)<=512 THEN frame END AS frame FROM staged_envelopes WHERE genesis=? AND epoch=? AND commitment=? AND record_hash=? ORDER BY recipient LIMIT 4097'
+          'SELECT recipient,CASE WHEN length(frame)<=2048 THEN frame END AS frame FROM staged_envelopes WHERE genesis=? AND epoch=? AND commitment=? AND record_hash=? ORDER BY recipient LIMIT 4097'
         )
         .all(...args(key))
     );

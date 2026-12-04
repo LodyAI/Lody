@@ -63,7 +63,7 @@ Behavior: [workflows](../../../docs/workflows.md). Ports: [services](../../../do
   head change, revocation or rollback, and disposes borrowed keys via
   `acquireUseRelease` on any non-success exit.
 
-- Envelopes keep `AAD || enc32 || ct48 || signature64` and `lody-e2ee/epoch-env/v1\0`;
+- Envelopes keep `AAD || enc1120 || ct48 || signature64` (max 2,048 bytes) and `lody-e2ee/epoch-env/v2\0` with X-Wing (`0x647A`) HPKE (`lody-e2ee/hpke-epoch/v2\0`, [decision](../../../../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.md));
   context comes from the caller, never the frame. Check the outer signature before
   decryption and current authority after it. Recovery devices cannot send.
 - Ordinary history packets keep the v1 commitment/AAD domains and epoch-zero exception; tag11 uses a distinct abandonment AAD bound to both epochs. No

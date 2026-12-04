@@ -1,4 +1,6 @@
+import { estimateTextTokens } from '@lody/shared';
 import { LodyOperationStoreError } from '@/orchestration/operation-store';
+import { fitHeadTailChars, truncateUtf8HeadTail } from '@/orchestration/output-preview';
 
 /**
  * Pure response builder for the MCP `session_history` tool.
@@ -24,15 +26,18 @@ export type SessionHistoryPageEntry = {
   index: number;
   id: string;
   role: string;
+  author?: unknown;
   timestamp: string;
+  completedAt?: string;
   text: string;
   /** This entry belongs to a failed turn; cheap programs need not match text. */
   isError?: true;
   /** Normalized cause for a failed turn, when a chat_failed notice recorded one. */
   errorReason?: import('@lody/shared').LodyFailureReason;
-  /** Set when a caller's per-entry `maxChars` cut the text. */
+  /** Set when a caller's per-entry `maxChars` or page budget cut the text. */
   truncated?: true;
   originalChars?: number;
+  omittedBytes?: number;
 };
 
 export type SessionHistoryPageRequest = {
@@ -44,6 +49,8 @@ export type SessionHistoryPageRequest = {
   /** The store still has raw rows older than this page. */
   hasOlder: boolean;
   maxBytes: number;
+  /** Optional total estimated-token cap for the page response. */
+  maxTokens?: number;
   /**
    * Forward pages read oldest-first from a start position or opaque cursor.
    * `nextPosition` / `nextCursor` resumes after this page even at the end.
@@ -53,7 +60,7 @@ export type SessionHistoryPageRequest = {
 
 export type SessionHistoryPageResponse = {
   sessionId: string;
-  items: Array<Record<string, unknown>>;
+  items: SessionHistoryPageEntry[];
   nextCursor?: string;
 };
 
@@ -133,43 +140,13 @@ export const parseSessionHistoryAnyCursor = (
 ): ParsedSessionHistoryCursor | undefined =>
   cursor ? decodeSessionHistoryCursorAny(cursor, sessionId, direction) : undefined;
 
-export const truncateSessionHistoryText = (text: string, maxBytes: number) => {
-  const originalBytes = Buffer.byteLength(text, 'utf8');
-  if (originalBytes <= maxBytes) return { text };
-  const marker = maxBytes >= 5 ? '\n…\n' : '';
-  const characters = Array.from(text);
-  const split = (keptCharacters: number) => {
-    const headCount = Math.ceil(keptCharacters / 2);
-    const tailCount = keptCharacters - headCount;
-    const head = characters.slice(0, headCount).join('');
-    const tail = characters.slice(characters.length - tailCount).join('');
-    return { head, tail, text: `${head}${marker}${tail}` };
-  };
-  let low = 0;
-  let high = characters.length;
-  let best = split(0);
-  while (low <= high) {
-    const middle = Math.floor((low + high) / 2);
-    const candidate = split(middle);
-    if (Buffer.byteLength(candidate.text, 'utf8') <= maxBytes) {
-      best = candidate;
-      low = middle + 1;
-    } else {
-      high = middle - 1;
-    }
-  }
-  return {
-    text: best.text,
-    truncated: true as const,
-    omittedBytes: originalBytes - Buffer.byteLength(best.head + best.tail, 'utf8'),
-  };
-};
+export const truncateSessionHistoryText = truncateUtf8HeadTail;
 
 export function buildSessionHistoryPage(
   request: SessionHistoryPageRequest
 ): SessionHistoryPageResponse {
   let rows = request.entries.map((entry, idx) => ({
-    item: { ...entry } as Record<string, unknown>,
+    item: { ...entry },
     cursor: request.entryCursors?.[idx],
   }));
   let trimmed = false;
@@ -241,7 +218,15 @@ export function buildSessionHistoryPage(
     };
   };
 
-  while (rows.length > 1 && jsonBytes(makeResponse()) > request.maxBytes) {
+  const exceedsBudget = (response: SessionHistoryPageResponse): boolean => {
+    const serialized = JSON.stringify(response);
+    if (Buffer.byteLength(serialized, 'utf8') > request.maxBytes) return true;
+    if (request.maxTokens !== undefined && estimateTextTokens(serialized) > request.maxTokens)
+      return true;
+    return false;
+  };
+
+  while (rows.length > 1 && exceedsBudget(makeResponse())) {
     if (forward) {
       rows.pop();
       trimmed = true;
@@ -250,25 +235,18 @@ export function buildSessionHistoryPage(
     rows.shift();
     trimmed = true;
   }
-  if (rows.length === 1 && jsonBytes(makeResponse()) > request.maxBytes) {
+  if (rows.length === 1 && exceedsBudget(makeResponse())) {
     const first = rows[0]!;
     const entry = first.item;
-    const originalText = typeof entry.text === 'string' ? entry.text : '';
-    let low = 0;
-    let high = Buffer.byteLength(originalText, 'utf8');
-    let best = truncateSessionHistoryText(originalText, 0);
-    while (low <= high) {
-      const middle = Math.floor((low + high) / 2);
-      const candidate = truncateSessionHistoryText(originalText, middle);
-      rows = [{ ...first, item: { ...entry, ...candidate } }];
-      if (jsonBytes(makeResponse()) <= request.maxBytes) {
-        best = candidate;
-        low = middle + 1;
-      } else {
-        high = middle - 1;
-      }
-    }
-    rows = [{ ...first, item: { ...entry, ...best } }];
+    const originalText = entry.text;
+    const originalBytes = Buffer.byteLength(originalText, 'utf8');
+    const chars = Array.from(originalText);
+    const best = fitHeadTailChars(chars, '\n…\n', (text) => {
+      rows = [{ ...first, item: { ...entry, text, truncated: true, omittedBytes: originalBytes } }];
+      return !exceedsBudget(makeResponse());
+    });
+    const omittedBytes = originalBytes - Buffer.byteLength(best.head + best.tail, 'utf8');
+    rows = [{ ...first, item: { ...entry, text: best.text, truncated: true, omittedBytes } }];
   }
   return makeResponse();
 }

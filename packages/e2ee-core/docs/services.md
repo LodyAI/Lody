@@ -138,7 +138,7 @@ before use, so a wrong signer fails instead of producing bad records. Private
 keys stay in your custody. `nativeDeviceSigner(publicKey, cryptoKey)` builds a
 signer from a WebCrypto Ed25519 key. For platforms without native curves,
 `importBrowserDevice` from `@lody/e2ee-core/adapters/browser-crypto` imports
-independent raw 32-byte Ed25519 seed/X25519 secret into a Scope-owned signer,
+independent raw 32-byte Ed25519 and X-Wing seeds into a Scope-owned signer,
 `enc` and opaque `encryption` pair. Provide the returned device as `signer` and
 its `encryption` as `encryptionKeyPair`. Compare its derived public identities
 with the retained, approved binding first. The caller must wipe input buffers.

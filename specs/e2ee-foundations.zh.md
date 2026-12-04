@@ -1,9 +1,10 @@
 # E2EE 基础模块边界
 
-Status: approved
+Status: draft
 Translation: current
 
-Approved revision: [`122dfeaf`](https://github.com/LodyAI/Lody/blob/122dfeaf1e88d7c2bb872d4206213e91e0bb6ae1/specs/e2ee-foundations.zh.md)
+此前批准的修订：[`122dfeaf`](https://github.com/LodyAI/Lody/blob/122dfeaf1e88d7c2bb872d4206213e91e0bb6ae1/specs/e2ee-foundations.zh.md)
+（冻结前 X-Wing HPKE / 创世七元组 / 快照 v6 修订待 Spec 批准，详见[决策记录](../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.zh.md)）
 批准：2026-11-24，owner Zixuan Chen（zxch3n）批准本规范及文中的机器共享、派生工作、
 当前工作区自动配对与扫码即加入增量；[批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#ga-控制面可用性故障窗口与邮件邀请显式审批)。
 批准：2026-11-10，owner 批准移动端种子交接（WebView 中的 portable host 交给一个用途受限的
@@ -37,9 +38,11 @@ u16be 文档代次、32 字节签名公钥、24 字节 nonce、密文及标签�
 每次新加密必须取得 24 字节安全随机 nonce。标签有效本身不证明作者身份或权限。不提供签名、私钥导出、平台存储、传输或生产开关。
 平台存钥和完整内容解密是后续工作。本草案不代表产品或全平台验收。
 
-独立 HPKE 原语保留 Base X25519/HKDF-SHA-256/ChaCha20-Poly1305、
-info `lody-e2ee/hpke-epoch/v1\0` 与账本规范四字段 AAD。只把 32 字节代次钥
-封成 `enc32/ct48`，接收外部持有的设备密钥句柄，不提供投递或安装工作流。
+独立 HPKE 原语使用固定 Base X-Wing（`0x647A`，ML-KEM-768 + X25519）/HKDF-SHA-256/ChaCha20-Poly1305、
+info `lody-e2ee/hpke-epoch/v2\0` 与账本规范四字段 AAD。仅把 32 字节代次钥按 1,216 字节 X-Wing 公钥
+封成 `enc1120/ct48`（外层签名域 `lody-e2ee/epoch-env/v2\0`，信封帧上限 2,048 字节，账本规范 CBOR
+`MAX_BSTR_BYTES = 2048`，创世七元组 `[1, suiteId=1, signer, userId, membershipId,
+encryptionPublicKey(1216B), epochCommitment]`），接收外部持有的不透明设备密钥句柄，不提供投递或安装工作流。
 封装必须取得宿主安全随机数；异步原生操作完成后清理临时副本，取消等待清理。
 外层签名、当前双方资格与代次承诺仍由调用方验证；HPKE 有效不证明发送者身份。
 
@@ -472,7 +475,7 @@ S 从不发给服务端。服务端把请求转发给该用户已批准的个人
 - **统一状态编码。** 保留状态、背书快照和比对摘要共用同一种授权状态编码，因此三种来源（完整重放、合格快照导入、保留状态恢复）在同一位置的状态、摘要和每台设备的作者都一致。保留状态外层只多一项验证来源，往返后保持不变，也绝不升级；恢复点之前的已验证哈希不保留。布局与验收见[紧凑状态记录](../.agents/notes/proposed/architecture/2026-10-20-e2ee-compact-ledger-state.zh.md)。
 - **摘要的用途。** `stateDigest` 用于跨方比对（comparison note）和后台审计。只有调用方提供时，恢复才校验它，代价是一次哈希，不做重新验证。
 - **后台审计（暂缓）。** 从创世全量重放并与保留的摘要比对，可以发现程序错误或存储损坏。它是可选项，不在本次范围内，也可以放在服务端请求运行时之外（例如读取已存账本和保留摘要的独立 worker）。若日后加入，不一致即视为事故，在解决前停止该账本的写入。
-- **格式。** 保留编码只支持当前格式，并带显式版本：保留状态外层版本 5、快照正文版本 5、摘要域 `snapshot-digest/v5`（版本 1 是紧凑布局之前的格式）。其他版本以 `unknown-version` 失败；此时丢弃保留状态，并对 v1 历史做一次全量重放来重建。编码变化时提升这些版本。
+- **格式。** 保留编码只支持当前格式，并带显式版本：保留状态外层版本 6、快照正文版本 6、摘要域 `snapshot-digest/v6`（版本 1 是紧凑布局之前的格式；版本 6 在 70 字节 `DEVICE_ROW` 中对所有历史设备保存加密公钥的 32 字节 SHA-256 摘要以保留 `usedEncKeys` 防重放，仅在 `activeEncryptionKeys` 中为活跃设备保存原始 1,216 字节 X-Wing 公钥）。其他版本以 `unknown-version` 失败；此时丢弃保留状态，并对 v1 历史做一次全量重放来重建。编码变化时提升这些版本。
 - **读取。** 服务端返回历史分页时无需在读路径上验证，客户端会验证收到的内容。服务端的验证属于写入准入。
 - **本地存储。** 若采纳，客户端打开时可以恢复本地保留状态，而不必重新验证全部已存记录，这将取代下文所述的全量重新验证。
 

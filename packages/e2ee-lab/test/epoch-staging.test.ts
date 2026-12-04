@@ -246,7 +246,7 @@ describe('transactional complete epoch staging', () => {
       { ...stage, group: { ...group, recordHex: '00'.repeat(8193) } },
       {
         ...stage,
-        group: { ...group, envelopes: [{ ...group.envelopes[0]!, frameHex: '00'.repeat(513) }] },
+        group: { ...group, envelopes: [{ ...group.envelopes[0]!, frameHex: '00'.repeat(2049) }] },
       },
       { ...stage, workspaceId: '' },
       { ...deletion, occupied: { epoch: group.epoch, commitment: group.commitment } },
