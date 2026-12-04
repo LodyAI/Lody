@@ -5,6 +5,7 @@ import { deriveXWingPublicKey } from '../crypto/xwing';
 import * as Bytes from '../foundation/bytes';
 import { createEncryptionHandle } from '../foundation/encryption-handle';
 import { nativeDeviceSigner, type DeviceSigner } from '../foundation/signing';
+import { ContentError } from '../foundation/errors';
 import { attempt, random, RecoveryVaultError, vaultError } from './crypto';
 import type { RecoveryPrivatePackage } from './vault';
 
@@ -51,7 +52,7 @@ const keySetOf = (
   return set.success;
 };
 
-/** Drain and wipe the temporary X-Wing seed owned by an imported recovery identity. */
+/** Revoke the identity's Ed25519 and ledger signers (later signing fails `closed`), then drain and wipe its temporary X-Wing seed. */
 export function disposeRecoveryIdentity(identity: RecoveryIdentity): Effect.Effect<void> {
   return closers.get(identity) ?? Effect.void;
 }
@@ -157,15 +158,26 @@ export const importRecoveryIdentity = Effect.fnUntraced(function* (value: Recove
           transportPublicKey: value.transportPublic,
         })
       );
+      let transport: DeviceSigner | undefined = signer;
       const identity: RecoveryIdentity = Object.freeze({
-        ...signer,
+        publicKey: signer.publicKey,
+        sign: (message: Uint8Array) =>
+          Effect.suspend(() =>
+            transport ? transport.sign(message) : Effect.fail(new ContentError({ code: 'closed' }))
+          ),
         encryptionPublicKey: managed.success.enc,
         encryption: managed.success.encryption,
         keyBundle: set.bundle,
         deviceId: set.deviceId,
         ledgerSigner: ledger.signer,
       });
-      closers.set(identity, Effect.andThen(ledger.close, managed.success.close));
+      const revoke = Effect.sync(() => {
+        transport = undefined;
+      });
+      closers.set(
+        identity,
+        revoke.pipe(Effect.andThen(ledger.close), Effect.andThen(managed.success.close))
+      );
       return identity;
     } catch (cause) {
       await managed.success.closeAsync();

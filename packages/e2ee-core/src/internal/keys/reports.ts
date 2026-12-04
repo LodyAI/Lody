@@ -163,9 +163,7 @@ export function checkLocalPublication(
     )
       return yield* invalid();
     const decoded = yield* decodeRecord(record);
-    const recipient = Result.getOrUndefined(
-      signingPublicKey(Uint8Array.from(c.recipient.match(/../g) ?? [], (x) => parseInt(x, 16)))
-    );
+    const recipient = Result.getOrUndefined(signingPublicKey(fromHex(c.recipient)));
     if (
       !recipient ||
       !Result.getOrElse(deviceHasTransportKey(view, decoded.body.signer, recipient), () => false)
