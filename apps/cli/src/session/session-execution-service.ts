@@ -8003,7 +8003,7 @@ export class SessionExecutionService {
               };
         const now = getServerNow();
         const systemNotice: SessionHistoryInput = {
-          id: `system-notice-${now}`,
+          id: `system-notice-${randomUUID()}`,
           role: 'system',
           timestamp: new Date(now).toISOString(),
           read: undefined,
