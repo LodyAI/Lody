@@ -771,6 +771,8 @@ describe("a desktop's legacy backlog on the native engine", () => {
       scope?: LegacyBacklogScope;
       loaded?: string[];
       failOnce?: string;
+      /** The content bucket as the window knows it at each round. */
+      bucket?: () => string | undefined;
     } = {}
   ) => {
     const files = new FileSystemStorageAdaptor({ baseDir: replica.dir });
@@ -786,7 +788,7 @@ describe("a desktop's legacy backlog on the native engine", () => {
       storage,
       confirmed: legacyConfirmedVersions({
         workspaceId: ws,
-        bucketId,
+        bucketId: options.bucket ?? (() => bucketId),
         storage,
         docCursors: {
           load: async (url) => {
@@ -848,12 +850,17 @@ describe("a desktop's legacy backlog on the native engine", () => {
   const replayUntilDone = (
     d: Device,
     replica: Awaited<ReturnType<typeof legacyReplica>>,
-    rounds: LegacyBacklogReplay[] = []
+    rounds: LegacyBacklogReplay[] = [],
+    bucket?: () => string | undefined,
+    attempts?: { count: number }
   ) => {
     const controller = new AbortController();
     cleanups.push(async () => controller.abort());
     return replayLegacyBacklogUntilDone({
-      round: (scope) => replay(d, replica, scope ? { scope } : {}),
+      round: (scope) => {
+        if (attempts) attempts.count += 1;
+        return replay(d, replica, { ...(scope ? { scope } : {}), ...(bucket ? { bucket } : {}) });
+      },
       waitForRemote: async (timeoutMs) => {
         const deadline = Date.now() + timeoutMs;
         while (!(await nativeRemoteReady(d.client, ws)) && Date.now() < deadline)
@@ -907,6 +914,38 @@ describe("a desktop's legacy backlog on the native engine", () => {
     },
     90_000
   );
+
+  it('a window that opens before its content bucket is known replays once it is, never as unsynced', async () => {
+    const baseUrl = await streamsServer();
+    const writer = await device('b', baseUrl);
+    const replayer = await device('a', baseUrl);
+    const ww = await writer.attach();
+    cleanups.push(async () => ww.close());
+    const docId = 'session-bucket-later';
+    await serverSession(writer, docId, [turn('t1'), turn('t2')]);
+    const replica = await legacyReplica({ d: writer, docId });
+    await replica.offline(async (repo) => {
+      const { doc } = await repo.openPersistedDoc(docId);
+      createHistoryWriter(doc).append(turn('t3'));
+      await repo.persistDocNow(docId, doc);
+    });
+
+    let known: string | undefined;
+    const wr = await replayer.attach();
+    cleanups.push(async () => wr.close());
+    const rounds: LegacyBacklogReplay[] = [];
+    const attempts = { count: 0 };
+    const done = replayUntilDone(replayer, replica, rounds, () => known, attempts);
+    await vi.waitFor(() => expect(attempts.count).toBeGreaterThanOrEqual(2), { timeout: 10_000 });
+    expect(rounds).toEqual([]);
+    await uploaded(replayer);
+    expect((await historyOn(writer, docId)).map((each) => each.id)).toEqual(['t1', 't2']);
+
+    known = bucketId;
+    expect((await done)?.deferred).toEqual([]);
+    await uploaded(replayer);
+    expect((await historyOn(writer, docId)).map((each) => each.id)).toEqual(['t1', 't2', 't3']);
+  }, 90_000);
 
   it('a Session with history on the remote but no confirmed record in the replica is never replayed twice', async () => {
     const baseUrl = await streamsServer();

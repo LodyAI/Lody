@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { META_ROOM, RepoRpcError, type RepoClient } from '@loro-dev/loro-repo-client';
 import { Flock } from '@loro-dev/flock-wasm';
 import {
+  isLegacyConfirmationUnavailable,
+  LegacyConfirmationUnavailableError,
   unconfirmedDoc,
   unconfirmedFlock,
   type ConfirmedVersion,
@@ -216,7 +218,7 @@ export async function openNativeWorkspaceMeta(
     if (!args[4]) recordNativeNamespace(args[0], 'none');
     return opened;
   } catch (error) {
-    recordNativeEvent('migrationFailure');
+    if (!isLegacyConfirmationUnavailable(error)) recordNativeEvent('migrationFailure');
     throw error;
   }
 }
@@ -243,6 +245,8 @@ async function openNativeWorkspaceMetaOnce(
   flockDocs: ExternalFlockDocsAdapter;
   docs: ExternalDocsAdapter;
 }> {
+  // Before anything attaches: a replica whose confirmations cannot be read yet stays legacy.
+  if (encrypted && !encrypted.confirmed.known()) throw new LegacyConfirmationUnavailableError();
   const { client, dataDir } = await connectCliNativeRepo();
   if (encrypted) await encrypted.attachNativeEngine(client, dataDir);
   const inventory = await legacyStorage.inventory?.();
