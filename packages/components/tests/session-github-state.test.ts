@@ -3,10 +3,6 @@ import { describe, expect, it } from 'vitest';
 import type { SessionMeta, SessionId, SessionPullRequestMeta } from '@lody/shared';
 
 import {
-  getGitHostPresentation,
-  resolveGitHostPresentationFromUrl,
-} from '@/lib/git-host-presentation';
-import {
   getPullRequestNumber,
   getPullRequestRepoFullName,
   getSessionGitHubState,
@@ -116,15 +112,11 @@ describe('getSessionGitHubState', () => {
     expect(getPullRequestNumber(state.latestPr)).toBe(19);
     expect(getPullRequestRepoFullName(state.latestPr)).toBe('org/team/app');
 
-    const githubPres = getGitHostPresentation('github');
-    const gitlabPres = resolveGitHostPresentationFromUrl(mrUrl);
-    expect(gitlabPres.kind).toBe('gitlab');
-    expect(gitlabPres.shortLabel).toBe('MR');
-    expect(gitlabPres.formatNumber(19)).toBe('!19');
-    expect(gitlabPres.BrandIcon).not.toBe(githubPres.BrandIcon);
-    expect(gitlabPres.getStatusVisual('open').icon).not.toBe(
-      githubPres.getStatusVisual('open').icon
-    );
+    // Selecting a member with no remote must not leak the root GitLab provider.
+    const noRemoteState = getSessionGitHubState(session, undefined, null);
+    expect(noRemoteState.provider).toBeNull();
+    expect(noRemoteState.remoteRepo).toBeNull();
+    expect(noRemoteState.hasExistingPr).toBe(false);
   });
 });
 

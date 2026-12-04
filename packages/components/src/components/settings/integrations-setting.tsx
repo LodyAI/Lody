@@ -231,9 +231,6 @@ export function GitHubPersonalIdentitySettingsCard({
 
 type GitIntegrationProviderTab = 'github' | 'gitlab';
 
-/**
- * Git 集成设置组件：统一承载 GitHub 与 GitLab（含自部署自动探测）集成方案。
- */
 export function IntegrationsSettingsComponent() {
   const { t } = useTranslation();
   const inSettingsPane = useInSettingsPane();

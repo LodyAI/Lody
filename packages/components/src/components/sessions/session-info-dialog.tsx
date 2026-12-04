@@ -38,9 +38,9 @@ export type SessionOwnerMenuState = {
 };
 
 export type SessionInfoPullRequest = {
+  url: string;
   number: number | null;
   status: PrStatus;
-  url?: string;
   onOpen: () => void;
 };
 
@@ -155,9 +155,15 @@ export function SessionInfoDialog({
 
   const showBaseBranch = Boolean(baseBranch && baseBranch !== currentBranch);
   const branch = currentBranch || baseBranch || '';
-  const prMeta = pullRequest
-    ? resolveGitHostPresentationFromUrl(pullRequest.url).getStatusVisual(pullRequest.status)
-    : null;
+  const prPresentation = pullRequest ? resolveGitHostPresentationFromUrl(pullRequest.url) : null;
+  const prMeta =
+    pullRequest && prPresentation ? prPresentation.getStatusVisual(pullRequest.status) : null;
+  const prRefLabel =
+    pullRequest && prPresentation
+      ? pullRequest.number != null
+        ? prPresentation.formatNumber(pullRequest.number)
+        : prPresentation.shortLabel
+      : null;
   const ownerMember = owner?.members.find((member) => member.userId === owner.ownerUserId);
 
   return (
@@ -211,7 +217,7 @@ export function SessionInfoDialog({
               </span>
             </InfoRow>
           ) : null}
-          {pullRequest && prMeta ? (
+          {pullRequest && prMeta && prPresentation && prRefLabel ? (
             <InfoRow label={t('sessions.infoCard.pullRequest', 'Pull request')}>
               <Button
                 variant="link"
@@ -219,11 +225,13 @@ export function SessionInfoDialog({
                   onOpenChange(false);
                   pullRequest.onOpen();
                 }}
-                aria-label={`${t('sessions.pr.openTab', 'Open pull request')}${
-                  pullRequest.number != null ? ` #${pullRequest.number}` : ''
-                }`}
+                aria-label={`${
+                  prPresentation.kind === 'gitlab'
+                    ? t('sessions.pr.openMr', 'Open merge request')
+                    : t('sessions.pr.openTab', 'Open pull request')
+                }${pullRequest.number != null ? ` ${prRefLabel}` : ''}`}
               >
-                {pullRequest.number != null ? `#${pullRequest.number}` : 'PR'}
+                {prRefLabel}
               </Button>
               <span {...stylex.props(styles.secondary)}>
                 {t(prMeta.labelKey, prMeta.labelFallback)}

@@ -51,7 +51,7 @@ Lody 為 **gitlab.com** 與 **自部署 GitLab** 提供一等公民等級的依�
 認證方式設為預設 `auto` 時，依序解析：
 
 1. 儲存於 `~/.lody/git-host-credentials.json` 的 Personal Access Token
-2. 自訂環境變數，或標準 `GITLAB_TOKEN` / `GL_TOKEN` / `GITLAB_PRIVATE_TOKEN`
+2. 自訂環境變數，或標準 `GITLAB_TOKEN` / `GL_TOKEN`（當 `GITLAB_HOST` 相符時）
 3. `glab` CLI 中對應主機的既有憑證
 
 ## 透過 CLI 配置

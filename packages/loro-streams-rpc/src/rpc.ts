@@ -526,36 +526,28 @@ export const LoroMachineAcpAuthenticateRpcRequestSchema = BaseRpcRequestSchema.e
   ]),
 }).strict();
 
+const SealedControlRpcParamsSchema = z.discriminatedUnion('action', [
+  z.object({ action: z.literal('prepare'), requestId: z.string().uuid() }).strict(),
+  z
+    .object({
+      action: z.literal('execute'),
+      requestId: z.string().uuid(),
+      runtimeNonce: z.string().uuid(),
+      operationEnvelope: RpcSecretEnvelopeSchema,
+      responseKey: RpcSecretPublicKeySchema,
+    })
+    .strict(),
+]);
+type SealedControlRpcParams = z.infer<typeof SealedControlRpcParamsSchema>;
+
 export const LoroMachineSorbetControlRpcRequestSchema = BaseRpcRequestSchema.extend({
   method: z.literal('machine/sorbet-control'),
-  params: z.discriminatedUnion('action', [
-    z.object({ action: z.literal('prepare'), requestId: z.string().uuid() }).strict(),
-    z
-      .object({
-        action: z.literal('execute'),
-        requestId: z.string().uuid(),
-        runtimeNonce: z.string().uuid(),
-        operationEnvelope: RpcSecretEnvelopeSchema,
-        responseKey: RpcSecretPublicKeySchema,
-      })
-      .strict(),
-  ]),
+  params: SealedControlRpcParamsSchema,
 }).strict();
 
 export const LoroMachineGitHostControlRpcRequestSchema = BaseRpcRequestSchema.extend({
   method: z.literal('machine/git-host-control'),
-  params: z.discriminatedUnion('action', [
-    z.object({ action: z.literal('prepare'), requestId: z.string().uuid() }).strict(),
-    z
-      .object({
-        action: z.literal('execute'),
-        requestId: z.string().uuid(),
-        runtimeNonce: z.string().uuid(),
-        operationEnvelope: RpcSecretEnvelopeSchema,
-        responseKey: RpcSecretPublicKeySchema,
-      })
-      .strict(),
-  ]),
+  params: SealedControlRpcParamsSchema,
 }).strict();
 
 export const LoroMachineAcpBinaryStatusRpcRequestSchema = BaseRpcRequestSchema.extend({
@@ -3537,15 +3529,7 @@ export class LoroStreamsMachineRpcClient {
   }
 
   async requestMachineGitHostControl(
-    params:
-      | { action: 'prepare'; requestId: string }
-      | {
-          action: 'execute';
-          requestId: string;
-          runtimeNonce: string;
-          operationEnvelope: z.infer<typeof RpcSecretEnvelopeSchema>;
-          responseKey: z.infer<typeof RpcSecretPublicKeySchema>;
-        },
+    params: SealedControlRpcParams,
     timeoutMs = 35_000
   ): Promise<MachineGitHostRemoteControlResponse | null> {
     return (await this.sendRequest({
@@ -4571,15 +4555,7 @@ export class LoroStreamsMachineRpcClient {
       | {
           method: 'machine/git-host-control';
           timeoutMs: number;
-          params:
-            | { action: 'prepare'; requestId: string }
-            | {
-                action: 'execute';
-                requestId: string;
-                runtimeNonce: string;
-                operationEnvelope: z.infer<typeof RpcSecretEnvelopeSchema>;
-                responseKey: z.infer<typeof RpcSecretPublicKeySchema>;
-              };
+          params: SealedControlRpcParams;
         }
       | {
           method: 'machine/acp-binary-status';

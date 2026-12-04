@@ -2,8 +2,9 @@
 
 This document explains how Lody models non-cloud Git hosts — starting with `gitlab.com` and
 self-hosted GitLab — across `@lody/shared`, `@lody/loro-streams-rpc`, `apps/cli`, and
-`@lody/components`. Binding PR reconciler invariants stay in
-[pr-poller AGENTS](../../apps/cli/src/lib/pr-poller/AGENTS.md); shared catalog contracts stay in
+`@lody/components`. Binding invariants live in
+[git-hosts AGENTS](../../apps/cli/src/lib/git-hosts/AGENTS.md),
+[pr-poller AGENTS](../../apps/cli/src/lib/pr-poller/AGENTS.md), and
 [shared AGENTS](../../packages/shared/AGENTS.md).
 
 ## Separation from Hosted GitHub App
@@ -58,14 +59,15 @@ flowchart LR
    - `apps/cli/src/commands/git-host.ts` exposes `lody git-host {list,discover,add,test,remove}` with
      `--token-stdin` so secrets never appear on `argv`.
 4. **UI presentation & Settings (`packages/components`)**
-   - `packages/components/src/lib/git-host-presentation.tsx` defines the `GitHostPresentation`
-     interface (`BrandIcon`, `RequestIcon`, `MergedIcon`, `DraftIcon`, `ClosedIcon`, `formatNumber`,
-     `requestNoun`) consumed by session badges, info chips, PR link lists, and sidebar rows.
+   - `packages/components/src/lib/git-host-presentation.tsx` defines the discriminated
+     `GitHostPresentation` contract (`BrandIcon`, `getStatusVisual`, `formatNumber`,
+     `formatShortRef`, `supportsInAppPrTab`) consumed by session badges, info chips, PR link lists,
+     and sidebar rows.
    - `packages/components/src/components/settings/integrations-setting.tsx` presents a unified
      **Git integrations** page (`GitHub` + `GitLab` tabs) available in both cloud and local builds.
    - `packages/components/src/components/settings/machine-git-hosts.tsx` renders the per-machine
      **Detected on this machine** auto-discovery list (with one-click **Add**) alongside configured
-     GitLab hosts.
+     GitLab hosts using generation-fenced machine RPC state.
 
 ## Security & Credential Invariants
 
@@ -74,6 +76,6 @@ flowchart LR
 - Tokens are never written into Loro workspace/flock documents, never logged, and never transmitted
   to product cloud.
 - Credential resolution in `auto` mode checks: stored PAT → configured custom `envVar` or
-  `GITLAB_TOKEN` / `GL_TOKEN` / `GITLAB_PRIVATE_TOKEN` → `glab` CLI config.
+  `GITLAB_TOKEN` / `GL_TOKEN` (when `GITLAB_HOST` matches) → `glab` CLI config.
 - Per-instance TLS overrides (`caFile`, `insecureSkipVerify`) are isolated to that host's undici
   dispatcher and never mutate process-global TLS state.

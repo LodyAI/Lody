@@ -13,10 +13,12 @@ import {
 } from '@lody/shared';
 import { runCommandTextLegacy } from '@lody/shared/node/process';
 import { toShared } from '@/platform/process-options';
-import type { GitLabClient } from './gitlab-client';
-import type { GitLabCredentialResolver } from './gitlab-credential-resolver';
-import type { GlabDiscovery } from './glab-discovery';
-import type { GitHostInstanceStore } from './instance-store';
+import type { GitLabInstanceConfig } from './gitlab-protocol';
+import type { GitLabTransport } from './gitlab-transport';
+import { resolveEnvGitLabToken, type GitHostStore } from './host-store';
+
+const DEFAULT_PROBE_TIMEOUT_MS = 5_000;
+const DEFAULT_DISCOVERY_BUDGET_MS = 15_000;
 
 const SKIPPED_NON_GITLAB_HOSTS = new Set([
   'github.com',
@@ -27,9 +29,6 @@ const SKIPPED_NON_GITLAB_HOSTS = new Set([
   'dev.azure.com',
   'source.developers.google.com',
 ]);
-
-const TLS_ERROR_RE =
-  /(SELF_SIGNED_CERT_IN_CHAIN|DEPTH_ZERO_SELF_SIGNED_CERT|UNABLE_TO_VERIFY_LEAF_SIGNATURE|CERT_HAS_EXPIRED|ERR_TLS_CERT_ALTNAME_INVALID|UNABLE_TO_GET_ISSUER_CERT|certificate|self[- ]signed)/i;
 
 export type LocalProjectDiscoveryHint = {
   name: string;
@@ -45,6 +44,8 @@ export type GitHostDiscoveryDeps = {
   env?: NodeJS.ProcessEnv;
   readSshConfigText?: () => string | null;
   readRemoteUrls?: (rootPath: string) => Promise<string[]>;
+  probeTimeoutMs?: number;
+  totalTimeoutMs?: number;
 };
 
 export function parseSshConfigHosts(content: string): SshConfigHostEntry[] {
@@ -78,9 +79,7 @@ export function parseSshConfigHosts(content: string): SshConfigHostEntry[] {
         .filter((token) => token.length > 0 && !/[*?!]/.test(token));
     } else if (key === 'hostname' && currentAliases.length > 0) {
       const cleaned = value.replace(/^['"]|['"]$/g, '').trim();
-      if (cleaned && !/[*?]/.test(cleaned)) {
-        currentHostName = cleaned;
-      }
+      if (cleaned && !/[*?]/.test(cleaned)) currentHostName = cleaned;
     }
   }
   flush();
@@ -89,8 +88,7 @@ export function parseSshConfigHosts(content: string): SshConfigHostEntry[] {
 
 function defaultReadSshConfigText(): string | null {
   try {
-    const sshConfigPath = path.join(os.homedir(), '.ssh', 'config');
-    return fs.readFileSync(sshConfigPath, 'utf8');
+    return fs.readFileSync(path.join(os.homedir(), '.ssh', 'config'), 'utf8');
   } catch {
     return null;
   }
@@ -165,7 +163,7 @@ function addCandidate(
   map: Map<string, CandidateAccumulator>,
   args: {
     baseUrl: string;
-    source: DiscoveredGitHostSource;
+    sources: readonly DiscoveredGitHostSource[];
     displayName?: string;
     sshHost?: string;
     projectName?: string;
@@ -188,7 +186,7 @@ function addCandidate(
     };
     map.set(id, acc);
   }
-  acc.sources.add(args.source);
+  for (const source of args.sources) acc.sources.add(source);
   if (args.displayName && !acc.displayName) acc.displayName = args.displayName;
   if (args.sshHost) acc.sshHosts.add(args.sshHost);
   if (args.projectName) acc.projectNames.add(args.projectName);
@@ -222,33 +220,31 @@ async function runWithConcurrency<T, R>(
 }
 
 export async function discoverGitLabHostCandidates(args: {
-  store: GitHostInstanceStore;
-  glabDiscovery: GlabDiscovery;
-  client: GitLabClient;
-  credentials: GitLabCredentialResolver;
+  store: GitHostStore;
+  transport: GitLabTransport;
   localProjects?: readonly LocalProjectDiscoveryHint[];
   probe?: boolean;
+  signal?: AbortSignal;
   deps?: GitHostDiscoveryDeps;
 }): Promise<DiscoveredGitHostCandidate[]> {
   const env = args.deps?.env ?? process.env;
   const readSshConfigText = args.deps?.readSshConfigText ?? defaultReadSshConfigText;
   const readRemoteUrls = args.deps?.readRemoteUrls ?? defaultReadRemoteUrls;
+  const probeTimeoutMs = args.deps?.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
+  const totalTimeoutMs = args.deps?.totalTimeoutMs ?? DEFAULT_DISCOVERY_BUDGET_MS;
 
   const sshEntries = parseSshConfigHosts(readSshConfigText() ?? '');
   const sshAliasToHost = new Map<string, string>();
   for (const entry of sshEntries) {
-    if (!sshAliasToHost.has(entry.alias)) {
-      sshAliasToHost.set(entry.alias, entry.hostName);
-    }
+    if (!sshAliasToHost.has(entry.alias)) sshAliasToHost.set(entry.alias, entry.hostName);
   }
 
   const candidates = new Map<string, CandidateAccumulator>();
 
-  // 1. Local glab CLI configuration
-  for (const entry of args.glabDiscovery.listDiscoveredHosts(true)) {
+  for (const entry of args.store.listGlabHosts(true)) {
     addCandidate(candidates, {
       baseUrl: entry.config.baseUrl,
-      source: 'glab',
+      sources: ['glab'],
       displayName:
         entry.config.baseUrl === DEFAULT_GITLAB_BASE_URL
           ? 'GitLab'
@@ -257,40 +253,32 @@ export async function discoverGitLabHostCandidates(args: {
     });
   }
 
-  // 2. GITLAB_HOST environment variable
   const envHost = env.GITLAB_HOST?.trim();
   if (envHost) {
     const normalizedEnvUrl = normalizeUserGitHostUrl(envHost);
     if (normalizedEnvUrl) {
       addCandidate(candidates, {
         baseUrl: normalizedEnvUrl,
-        source: 'env',
-        hasCredential: Boolean(env.GITLAB_TOKEN?.trim() || env.GL_TOKEN?.trim()),
+        sources: ['env'],
+        hasCredential: Boolean(resolveEnvGitLabToken({ baseUrl: normalizedEnvUrl }, env)),
       });
     }
   }
 
-  // 3. Registered local project Git remotes
-  const projects = args.localProjects ?? [];
-  await runWithConcurrency(projects, 6, async (project) => {
+  await runWithConcurrency(args.localProjects ?? [], 6, async (project) => {
     const remotes = await readRemoteUrls(project.rootPath);
     for (const remoteUrl of remotes) {
       const derived = deriveCandidateFromRemoteUrl(remoteUrl, sshAliasToHost);
       if (!derived) continue;
       addCandidate(candidates, {
         baseUrl: derived.baseUrl,
-        source: 'local-project',
+        sources: derived.sshAlias ? ['local-project', 'ssh-config'] : ['local-project'],
         projectName: project.name,
         ...(derived.sshAlias ? { sshHost: derived.sshAlias } : {}),
       });
-      if (derived.sshAlias) {
-        const acc = candidates.get(deriveGitHostInstanceId('gitlab', derived.baseUrl));
-        acc?.sources.add('ssh-config');
-      }
     }
   });
 
-  // 4. SSH config aliases explicitly mentioning gitlab
   for (const entry of sshEntries) {
     if (
       entry.hostName === 'gitlab.com' ||
@@ -302,7 +290,7 @@ export async function discoverGitLabHostCandidates(args: {
     if (entry.alias.includes('gitlab') || entry.hostName.includes('gitlab')) {
       addCandidate(candidates, {
         baseUrl: `https://${entry.hostName}`,
-        source: 'ssh-config',
+        sources: ['ssh-config'],
         ...(entry.alias !== entry.hostName ? { sshHost: entry.alias } : {}),
       });
     }
@@ -314,28 +302,31 @@ export async function discoverGitLabHostCandidates(args: {
   );
   const storedById = new Map(storedEntries.map((entry) => [entry.config.id, entry]));
 
-  const accList = [...candidates.values()].filter((acc) => {
-    // Exclude built-in gitlab.com from self-hosted discovery when it has no local project/glab/env signal
-    if (acc.baseUrl === DEFAULT_GITLAB_BASE_URL && acc.sources.size === 0) return false;
-    return true;
-  });
-
   const shouldProbe = args.probe !== false;
+  const budgetSignal = args.signal
+    ? AbortSignal.any([args.signal, AbortSignal.timeout(totalTimeoutMs)])
+    : AbortSignal.timeout(totalTimeoutMs);
+
   const resolved = await runWithConcurrency(
-    accList,
+    [...candidates.values()],
     4,
     async (acc): Promise<DiscoveredGitHostCandidate> => {
       const alreadyConfigured = manualIds.has(acc.id);
       const existing = storedById.get(acc.id);
-      const instanceConfig = existing?.config ?? {
-        id: acc.id,
-        kind: 'gitlab' as const,
-        baseUrl: acc.baseUrl,
-        ...(acc.sshHosts.size > 0 ? { sshHosts: [...acc.sshHosts] } : {}),
-        authMode: 'auto' as const,
-      };
+      const instanceConfig: GitLabInstanceConfig =
+        existing?.config.kind === 'gitlab'
+          ? (existing.config as GitLabInstanceConfig)
+          : {
+              id: acc.id,
+              kind: 'gitlab',
+              baseUrl: acc.baseUrl,
+              ...(acc.sshHosts.size > 0 ? { sshHosts: [...acc.sshHosts] } : {}),
+              authMode: 'auto',
+            };
 
-      const resolvedCred = await args.credentials.resolve(instanceConfig).catch(() => null);
+      const resolvedCred = await args.store
+        .resolveGitLabCredential(instanceConfig, args.transport, { signal: budgetSignal })
+        .catch(() => null);
       const hasCredential =
         acc.hasCredential || Boolean(existing?.hasToken) || Boolean(resolvedCred);
 
@@ -344,23 +335,22 @@ export async function discoverGitLabHostCandidates(args: {
       let serverVersion: string | undefined;
       let error: string | undefined;
 
-      if (shouldProbe) {
-        const probe = await args.client.testConnection({
+      if (shouldProbe && !budgetSignal.aborted) {
+        const probe = await args.transport.testConnection({
           instance: instanceConfig,
           token: resolvedCred?.token ?? null,
+          timeoutMs: probeTimeoutMs,
+          signal: budgetSignal,
         });
         serverVersion = probe.serverVersion;
-        account = probe.account;
         if (probe.status === 'connected') {
           probeStatus = 'gitlab-ready';
+          account = probe.account;
         } else if (probe.status === 'unauthenticated') {
           probeStatus = 'gitlab-auth-required';
           error = probe.error;
-        } else if (probe.error && TLS_ERROR_RE.test(probe.error)) {
-          probeStatus = 'tls-error';
-          error = probe.error;
         } else {
-          probeStatus = 'unreachable';
+          probeStatus = probe.tlsError ? 'tls-error' : 'unreachable';
           error = probe.error;
         }
       }

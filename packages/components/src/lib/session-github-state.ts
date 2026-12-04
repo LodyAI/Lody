@@ -64,10 +64,6 @@ export const getPullRequestRepoFullName = (
   (pr?.url ? parsePullRequestUrl(pr.url)?.repoFullName : undefined) ??
   (getSessionPullRequestLegacyFields(pr).repository?.trim() || null);
 
-export const getPullRequestProvider = (
-  pr: SessionPullRequestMeta | null | undefined
-): GitHostKind | null => (pr?.url ? (parsePullRequestUrl(pr.url)?.provider ?? null) : null);
-
 export const resolveWorkspaceOwnerSession = (
   session: SessionMeta | null | undefined,
   workspaceSession?: SessionMeta | null
@@ -87,15 +83,22 @@ export const getSessionGitHubState = (
   activeRepository?: string | null
 ): SessionGitHubState => {
   const sourceSession = resolveWorkspaceOwnerSession(session, workspaceSession);
-  const remoteRepo = resolveProjectRemoteRepo(sourceSession?.project) ?? null;
+  const projectRemoteRepo = resolveProjectRemoteRepo(sourceSession?.project) ?? null;
   const legacyRepoFullName =
     (
-      remoteRepo?.repoPath ??
+      projectRemoteRepo?.repoPath ??
       resolveProjectGitHubRepo(sourceSession?.project) ??
       sourceSession?.repoFullName
     )?.trim() ?? '';
   const repoFullName =
     activeRepository === undefined ? legacyRepoFullName : (activeRepository?.trim() ?? '');
+  const remoteRepo =
+    activeRepository === null
+      ? null
+      : activeRepository === undefined ||
+          projectRemoteRepo?.repoPath.toLowerCase() === repoFullName.toLowerCase()
+        ? projectRemoteRepo
+        : null;
   const describedRepository =
     activeRepository === undefined && !sourceSession?.projectRun ? undefined : repoFullName || null;
   const latestPrView = resolveSessionPrimaryPullRequest(sourceSession, describedRepository);
@@ -103,7 +106,9 @@ export const getSessionGitHubState = (
   const latestPr = latestPrView?.pr ?? null;
   const latestPrState = latestPrView?.state ?? null;
   const provider: GitHostKind | null =
-    latestPrView?.provider ?? remoteRepo?.provider ?? (repoFullName ? 'github' : null);
+    activeRepository === null
+      ? null
+      : (latestPrView?.provider ?? remoteRepo?.provider ?? (repoFullName ? 'github' : null));
 
   const workspaceDirty = sourceSession?.workspaceDirty ?? false;
   const workspaceUnpushed = sourceSession?.workspaceUnpushed ?? false;

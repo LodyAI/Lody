@@ -4,6 +4,7 @@ import {
   getMachineFlockLocalProjects,
   getMachineRoomId,
   getServerNow,
+  isDefaultGitHubRemoteRepo,
   machineFlockKeys,
   readMachineFlockRowsFromFlock,
   type LocalProjectGitSummary,
@@ -564,12 +565,17 @@ export function isLocalProjectReferenced(
   projects: readonly WorkspaceProject[],
   sessions: readonly SessionMeta[]
 ): boolean {
+  const projectGitHubRepo =
+    project.githubRepoFullName ??
+    (project.remoteRepo && isDefaultGitHubRemoteRepo(project.remoteRepo)
+      ? project.remoteRepo.repoPath
+      : undefined);
   const matches = (source: WorkspaceProject['members'][number]['source']) =>
     source.kind === 'local'
       ? source.machineId === machineId && source.localProjectId === project.id
       : source.preferLocal === true &&
-        !!project.githubRepoFullName &&
-        source.repoFullName.toLowerCase() === project.githubRepoFullName.toLowerCase();
+        !!projectGitHubRepo &&
+        source.repoFullName.toLowerCase() === projectGitHubRepo.toLowerCase();
   return (
     projects.some((group) => group.members.some((member) => matches(member.source))) ||
     sessions.some(

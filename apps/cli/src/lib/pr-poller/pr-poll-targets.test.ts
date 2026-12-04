@@ -4,6 +4,7 @@ import { LoroRepo } from 'loro-repo';
 import { Flock } from '@loro-dev/flock-wasm';
 import {
   getSessionRoomId,
+  githubRemoteRepoRef,
   planPullRequestLifecycle,
   resolveSessionPullRequests,
   type MachineId,
@@ -239,42 +240,55 @@ describe('selectHighOwners', () => {
 describe('pr-poll-select', () => {
   const T0 = 1_720_000_000_000;
 
-  function target(overrides: Partial<SchedulableTarget> = {}): SchedulableTarget {
+  function discoveryTarget(overrides: {
+    ownerSessionId?: SessionId;
+    repoFullName?: string;
+    branch: string;
+    nativeCredentials?: boolean;
+  }): SchedulableTarget {
     const ownerSessionId = overrides.ownerSessionId ?? sid('s1');
     const repoFullName = overrides.repoFullName ?? 'owner/repo';
-    const kind = overrides.kind ?? 'status';
+    const remoteRepo = githubRemoteRepoRef(repoFullName);
     return {
-      key: prPollTargetKey(overrides.workspaceId ?? 'ws1', ownerSessionId, repoFullName, kind, 'q'),
-      kind,
+      key: prPollTargetKey(
+        'ws1',
+        ownerSessionId,
+        repoFullName,
+        'discovery',
+        overrides.branch,
+        remoteRepo
+      ),
+      kind: 'discovery',
       workspaceId: 'ws1',
       ownerSessionId,
       repoFullName,
+      remoteRepo,
       lane: 'low',
       desiredIntervalMs: 300_000,
       minIntervalMs: 60_000,
       lastSuccessAtMs: null,
       lastAttemptAtMs: null,
-      ...overrides,
+      discovery: {
+        repoFullName,
+        remoteRepo,
+        branch: overrides.branch,
+        ...(overrides.nativeCredentials ? { nativeCredentials: true } : {}),
+      },
     };
   }
 
   it('keeps native and managed queries for the same repository in separate batches', () => {
     const batches = planDueBatches(
       [
-        target({
-          discovery: { repoFullName: 'owner/repo', branch: 'local', nativeCredentials: true },
-        }),
-        target({
-          ownerSessionId: sid('managed'),
-          discovery: { repoFullName: 'owner/repo', branch: 'managed' },
-        }),
+        discoveryTarget({ branch: 'local', nativeCredentials: true }),
+        discoveryTarget({ ownerSessionId: sid('managed'), branch: 'managed' }),
       ],
       T0
     );
     expect(
       batches.map((batch) => [
         batch.nativeCredentials,
-        batch.targets.map((t) => t.discovery?.branch),
+        batch.targets.map((t) => (t.kind === 'discovery' ? t.discovery.branch : null)),
       ])
     ).toEqual([
       [true, ['local']],
@@ -286,6 +300,7 @@ describe('pr-poll-select', () => {
     const high = (repo: string, oldestDueAtMs: number): PrPollBatchPlan => ({
       workspaceId: 'ws1',
       repoFullName: repo,
+      remoteRepo: githubRemoteRepoRef(repo),
       lane: 'high',
       oldestDueAtMs,
       targets: [],
@@ -293,6 +308,7 @@ describe('pr-poll-select', () => {
     const low = (repo: string, oldestDueAtMs: number): PrPollBatchPlan => ({
       workspaceId: 'ws1',
       repoFullName: repo,
+      remoteRepo: githubRemoteRepoRef(repo),
       lane: 'low',
       oldestDueAtMs,
       targets: [],

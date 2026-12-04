@@ -59,7 +59,7 @@ import { Menu } from '@/ui/menu';
 import { GoalActionButton, formatTokensCompact } from './session-goal-banner';
 import { ScheduledTaskList, useResolvedScheduledTasks } from './scheduled-tasks-panel';
 import { SessionPrIcon } from '@/components/sidebar-row-shared';
-import { PR_STATUS_META } from './pull-request-badge';
+import { resolveGitHostPresentationFromUrl } from '@/lib/git-host-presentation';
 import { useSessionStatusPresentation, type SessionStatusStripState } from './session-status-strip';
 import { PrMergeButton, PrMergeMethodLabel } from './pr-merge-button';
 import { themeColors } from '../../style/theme-colors.stylex';
@@ -1080,7 +1080,8 @@ export function ContextChip({
     return null;
 
   const status: PrStatus | null = pr ? (pr.status ?? 'open') : null;
-  const statusMeta = status ? (PR_STATUS_META[status] ?? PR_STATUS_META.open) : null;
+  const prPresentation = pr ? resolveGitHostPresentationFromUrl(pr.url) : null;
+  const statusMeta = status && prPresentation ? prPresentation.getStatusVisual(status) : null;
   // The neutral leading glyph reflects the session's location/identity: the
   // GitHub mark for a GitHub session (always a worktree, so its worktree-ness is
   // noise), a worktree mark for a local worktree, a folder for a local folder,

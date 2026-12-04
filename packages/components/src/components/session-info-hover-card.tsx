@@ -430,9 +430,12 @@ export function SessionInfoCard({
     typeof deletedLines === 'number' &&
     (addedLines !== 0 || deletedLines !== 0);
 
-  const prMeta = prStatus
-    ? resolveGitHostPresentationFromUrl(prUrl).getStatusVisual(prStatus)
-    : null;
+  const prPresentation = prStatus ? resolveGitHostPresentationFromUrl(prUrl) : null;
+  const prMeta = prStatus && prPresentation ? prPresentation.getStatusVisual(prStatus) : null;
+  const prRefLabel =
+    prPresentation && typeof prNumber === 'number'
+      ? prPresentation.formatNumber(prNumber)
+      : (prPresentation?.shortLabel ?? 'PR');
   const PrIcon = prMeta?.icon;
   const canOpenPr = Boolean(onOpenPullRequest || prUrl);
   const openPr = useCallback(() => {
@@ -625,14 +628,14 @@ export function SessionInfoCard({
                   type="button"
                   onClick={canOpenPr ? openPr : undefined}
                   disabled={!canOpenPr}
-                  aria-label={`${t('sessions.pr.openTab', 'Open pull request')}${
-                    typeof prNumber === 'number' ? ` #${prNumber}` : ''
-                  }`}
+                  aria-label={`${
+                    prPresentation?.kind === 'gitlab'
+                      ? t('sessions.pr.openMr', 'Open merge request')
+                      : t('sessions.pr.openTab', 'Open pull request')
+                  }${typeof prNumber === 'number' ? ` ${prRefLabel}` : ''}`}
                   {...stylex.props(styles.action, styles.fixed, !canOpenPr && styles.actionStatic)}
                 >
-                  <span {...stylex.props(styles.prNumber)}>
-                    {typeof prNumber === 'number' ? `#${prNumber}` : 'PR'}
-                  </span>
+                  <span {...stylex.props(styles.prNumber)}>{prRefLabel}</span>
                   <span>{t(prMeta.labelKey, prMeta.labelFallback)}</span>
                 </button>
                 {hasCi ? (

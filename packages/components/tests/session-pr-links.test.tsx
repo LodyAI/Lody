@@ -106,6 +106,28 @@ describe('linked pull requests panel', () => {
     expect(text).toContain('Checking');
     expect(text).toContain('GitHub did not return this pull request');
     expect(text).toContain('This provider is not supported yet.');
+
+    const gitlabTrigger = view.container.querySelector<HTMLButtonElement>(
+      'button[aria-label="More actions: a/b!1"]'
+    )!;
+    await act(async () => {
+      gitlabTrigger.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+      gitlabTrigger.click();
+    });
+    expect(
+      Array.from(document.body.querySelectorAll<HTMLElement>('[role="menuitem"]'))[0]?.textContent
+    ).toBe('Open on GitLab');
+
+    const bitbucketTrigger = view.container.querySelector<HTMLButtonElement>(
+      'button[aria-label="More actions: https://bitbucket.org/a/b/pull-requests/1"]'
+    )!;
+    await act(async () => {
+      bitbucketTrigger.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+      bitbucketTrigger.click();
+    });
+    expect(
+      Array.from(document.body.querySelectorAll<HTMLElement>('[role="menuitem"]'))[0]?.textContent
+    ).toBe('Open in browser');
   });
 
   it('shows linked PRs in the Info Bar even when the session has no GitHub remote or primary PR', async () => {

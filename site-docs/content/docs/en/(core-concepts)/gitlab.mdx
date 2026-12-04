@@ -68,8 +68,7 @@ When **Authentication mode** is set to `auto` (the default), the machine resolve
 following order:
 
 1. Stored Personal Access Token saved for that host in `~/.lody/git-host-credentials.json`
-2. Configured custom environment variable, or standard `GITLAB_TOKEN` / `GL_TOKEN` /
-   `GITLAB_PRIVATE_TOKEN`
+2. Configured custom environment variable, or standard `GITLAB_TOKEN` / `GL_TOKEN` (when `GITLAB_HOST` matches)
 3. Existing credentials from the `glab` CLI configuration for that host
 
 For a Personal Access Token, the `read_api` scope is sufficient for automatic Merge Request

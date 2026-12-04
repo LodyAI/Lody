@@ -53,7 +53,7 @@ Lody 为 **gitlab.com** 与 **自部署 GitLab** 提供一等公民级别的按�
 当认证方式为默认的 `auto` 时，本机按以下优先级解析凭据：
 
 1. 该主机在 `~/.lody/git-host-credentials.json` 中保存的 Personal Access Token
-2. 自定义环境变量，或标准环境变量 `GITLAB_TOKEN` / `GL_TOKEN` / `GITLAB_PRIVATE_TOKEN`
+2. 自定义环境变量，或标准环境变量 `GITLAB_TOKEN` / `GL_TOKEN`（当 `GITLAB_HOST` 匹配时）
 3. `glab` CLI 中对应主机的已有登录凭据
 
 使用 Personal Access Token 时，授予 `read_api` 权限即可满足自动 MR 追踪与流水线状态同步。

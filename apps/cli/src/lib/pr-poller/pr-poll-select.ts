@@ -18,7 +18,7 @@ import type { PrPollDiscoveryTarget, PrPollStatusTarget } from './pr-poll-target
 
 export type PrPollTargetKind = 'status' | 'discovery';
 
-export type SchedulableTarget = {
+type SchedulableTargetBase = {
   /**
    * Stable key for last-success persistence:
    * `ws|owner|repo|status|<prNumber>` or `ws|owner|repo|discovery|<branch>`.
@@ -28,21 +28,21 @@ export type SchedulableTarget = {
    * back (workspace pruning), so a `|` inside a branch name is harmless.
    */
   key: string;
-  kind: PrPollTargetKind;
   workspaceId: string;
   ownerSessionId: SessionId;
   repoFullName: string;
-  remoteRepo?: RemoteRepoRef;
+  remoteRepo: RemoteRepoRef;
   lane: PrPollLane;
   desiredIntervalMs: number;
   /** Hard floor between attempts (spacing for failures). */
   minIntervalMs: number;
   lastSuccessAtMs: number | null;
   lastAttemptAtMs: number | null;
-  /** Payload for batch building. Exactly one is set, matching `kind`. */
-  status?: PrPollStatusTarget;
-  discovery?: PrPollDiscoveryTarget;
 };
+
+export type SchedulableTarget =
+  | (SchedulableTargetBase & { kind: 'status'; status: PrPollStatusTarget })
+  | (SchedulableTargetBase & { kind: 'discovery'; discovery: PrPollDiscoveryTarget });
 
 export function pollRepoIdentity(repoFullName: string, remoteRepo?: RemoteRepoRef): string {
   if (remoteRepo && !isDefaultGitHubRemoteRepo(remoteRepo)) {
@@ -72,14 +72,14 @@ export function computeTargetDueAtMs(target: SchedulableTarget): number {
 }
 
 /**
- * One GitHub call: all due targets of a `(workspace, repository)` pair.
+ * One provider call: all due targets of a `(workspace, repository)` pair.
  * The batch lane is the highest lane among its targets.
  */
 export type PrPollBatchPlan = {
   nativeCredentials?: boolean;
   workspaceId: string;
   repoFullName: string;
-  remoteRepo?: RemoteRepoRef;
+  remoteRepo: RemoteRepoRef;
   lane: PrPollLane;
   oldestDueAtMs: number;
   targets: SchedulableTarget[];
@@ -96,10 +96,10 @@ export function planDueBatches(
       continue;
     }
     const nativeCredentials =
-      target.status?.nativeCredentials ?? target.discovery?.nativeCredentials ?? false;
-    const remoteRepo =
-      target.remoteRepo ?? target.status?.remoteRepo ?? target.discovery?.remoteRepo;
-    const repoId = pollRepoIdentity(target.repoFullName, remoteRepo);
+      target.kind === 'status'
+        ? (target.status.nativeCredentials ?? false)
+        : (target.discovery.nativeCredentials ?? false);
+    const repoId = pollRepoIdentity(target.repoFullName, target.remoteRepo);
     const key = `${target.workspaceId}|${repoId}|${nativeCredentials}`;
     const batch = batches.get(key);
     if (!batch) {
@@ -107,7 +107,7 @@ export function planDueBatches(
         nativeCredentials,
         workspaceId: target.workspaceId,
         repoFullName: target.repoFullName,
-        ...(remoteRepo ? { remoteRepo } : {}),
+        remoteRepo: target.remoteRepo,
         lane: target.lane,
         oldestDueAtMs: dueAtMs,
         targets: [target],

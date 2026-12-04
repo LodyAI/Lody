@@ -4,6 +4,12 @@ import type {
   SessionPullRequestCiState,
   SessionPullRequestMergeState,
 } from '@lody/shared';
+import type { GitHostService } from '@/lib/git-hosts';
+import type { GitHubGraphQlClient } from './github-graphql-client';
+import type { ResolvedGitHubCredential } from './github-credential-resolver';
+import { buildPrPollBatchQuery } from './graphql-batch-builder';
+import type { PrPollBatchPlan } from './pr-poll-select';
+import type { PrPollerWorkspaceHandle } from './pr-poller-workspace';
 import type { WorkflowRunObservation } from './workflow-runs';
 
 /** One PR/MR observation: lifecycle + head CI rollup + mergeability, from one response. */
@@ -63,10 +69,106 @@ export type ResolvedPollCredential = {
   credentialScope: string;
 };
 
-export type PrPollBatchRequest = {
-  repo: RemoteRepoRef;
-  statusNumbers: number[];
-  discoveryBranches: string[];
-  token: string;
-  signal?: AbortSignal;
+export type PreparedPollBatch = {
+  includedPrNumbers: ReadonlySet<number>;
+  includedBranches: ReadonlySet<string>;
+  truncatedCount: number;
+  execute(token: string): Promise<PrPollQueryOutcome>;
 };
+
+export interface PrPollProvider {
+  readonly provider: RemoteRepoRef['provider'];
+  readonly label: string;
+  resolveCredential(
+    batch: PrPollBatchPlan,
+    handle: PrPollerWorkspaceHandle
+  ): Promise<ResolvedPollCredential | null>;
+  invalidateCredential(
+    batch: PrPollBatchPlan,
+    handle: PrPollerWorkspaceHandle,
+    credential: ResolvedPollCredential
+  ): void;
+  prepareBatch(batch: PrPollBatchPlan, maxAliases: number): PreparedPollBatch | null;
+}
+
+export function createGitHubPollProvider(
+  client: Pick<GitHubGraphQlClient, 'executeBatch'>
+): PrPollProvider {
+  return {
+    provider: 'github',
+    label: 'GitHub',
+    async resolveCredential(batch, handle) {
+      return await handle.resolveCredential(batch.repoFullName, batch.nativeCredentials);
+    },
+    invalidateCredential(batch, handle, credential) {
+      handle.invalidateCredential(batch.repoFullName, credential as ResolvedGitHubCredential);
+    },
+    prepareBatch(batch, maxAliases) {
+      const statusTargets = batch.targets.flatMap((t) =>
+        t.kind === 'status' ? [{ prNumber: t.status.prNumber }] : []
+      );
+      const discoveryTargets = batch.targets.flatMap((t) =>
+        t.kind === 'discovery' ? [{ branch: t.discovery.branch }] : []
+      );
+      const query = buildPrPollBatchQuery({
+        repoFullName: batch.repoFullName,
+        statusTargets,
+        discoveryTargets,
+        maxAliases,
+      });
+      if (!query) return null;
+      return {
+        includedPrNumbers: new Set(query.statusAliases.map((a) => a.prNumber)),
+        includedBranches: new Set(query.discoveryAliases.map((a) => a.branch)),
+        truncatedCount: query.truncatedStatusCount + query.truncatedDiscoveryCount,
+        execute: (token) => client.executeBatch(query, token),
+      };
+    },
+  };
+}
+
+export function createGitLabPollProvider(gitHostService: GitHostService): PrPollProvider {
+  return {
+    provider: 'gitlab',
+    label: 'GitLab',
+    async resolveCredential(batch) {
+      const instance = gitHostService.resolveGitLabInstance(batch.remoteRepo.baseUrl);
+      if (!instance) return null;
+      return await gitHostService.resolveGitLabCredential(instance);
+    },
+    invalidateCredential(batch, _handle, credential) {
+      const instance = gitHostService.resolveGitLabInstance(batch.remoteRepo.baseUrl);
+      if (instance) gitHostService.invalidateGitLabCredential(instance.id, credential.token);
+    },
+    prepareBatch(batch, maxAliases) {
+      const instance = gitHostService.resolveGitLabInstance(batch.remoteRepo.baseUrl);
+      if (!instance) return null;
+      const allStatus = [
+        ...new Set(batch.targets.flatMap((t) => (t.kind === 'status' ? [t.status.prNumber] : []))),
+      ];
+      const allBranches = [
+        ...new Set(
+          batch.targets.flatMap((t) => (t.kind === 'discovery' ? [t.discovery.branch] : []))
+        ),
+      ];
+      const maxBranches = Math.max(1, Math.floor(maxAliases / 3));
+      const statusIids = allStatus.slice(0, 100);
+      const discoveryBranches = allBranches.slice(0, maxBranches);
+      if (statusIids.length === 0 && discoveryBranches.length === 0) return null;
+      return {
+        includedPrNumbers: new Set(statusIids),
+        includedBranches: new Set(discoveryBranches),
+        truncatedCount:
+          allStatus.length - statusIids.length + (allBranches.length - discoveryBranches.length),
+        execute: (token) =>
+          gitHostService.executeGitLabBatch({
+            instance,
+            repoPath: batch.remoteRepo.repoPath,
+            token,
+            statusIids,
+            discoveryBranches,
+          }),
+      };
+    },
+  };
+}

@@ -16,7 +16,10 @@ import { toast } from '@/lib/toast';
 import { writeTextToClipboard } from '@/lib/clipboard';
 import { openExternalUrl } from '@/lib/native-browser';
 import { SessionPrIcon } from '@/components/sidebar-row-shared';
-import { getGitHostPresentation } from '@/lib/git-host-presentation';
+import {
+  findGitHostPresentationFromUrl,
+  getGitHostPresentation,
+} from '@/lib/git-host-presentation';
 
 type MetaWrite = (patch: Record<string, unknown>) => Promise<void>;
 
@@ -94,14 +97,16 @@ const styles = stylex.create({
 
 function itemProvider(item: SessionPullRequestLinkListItem) {
   if (item.kind === 'associated' && item.view.provider) return item.view.provider;
-  return parsePullRequestUrl(item.url)?.provider ?? 'github';
+  return parsePullRequestUrl(item.url)?.provider ?? null;
 }
 
 function itemLabel(item: SessionPullRequestLinkListItem): string {
   const repo = item.kind === 'associated' ? item.view.repoFullName : item.repoFullName;
   const number = item.kind === 'associated' ? item.view.number : item.number;
   const provider = itemProvider(item);
-  return repo && number != null ? `${repo}${formatPullRequestNumber(provider, number)}` : item.url;
+  return repo && number != null && provider
+    ? `${repo}${formatPullRequestNumber(provider, number)}`
+    : item.url;
 }
 
 /**
@@ -154,7 +159,9 @@ export function SessionPullRequestLinksPanel({
                 unsupported: reasonText.unsupported,
               }
             : reasonText;
-          const presentation = getGitHostPresentation(provider);
+          const presentation = provider
+            ? getGitHostPresentation(provider)
+            : findGitHostPresentationFromUrl(item.url);
           return (
             <li key={item.url} {...stylex.props(styles.row)}>
               <button
@@ -167,7 +174,7 @@ export function SessionPullRequestLinksPanel({
                   <SessionPrIcon
                     prStatus={item.view.status}
                     prCiState={item.view.ci}
-                    provider={provider}
+                    provider={provider ?? undefined}
                     prUrl={item.url}
                   />
                 ) : item.reason === 'checking' ? (
@@ -208,7 +215,9 @@ export function SessionPullRequestLinksPanel({
                 </Menu.Trigger>
                 <Menu.Content align="end">
                   <Menu.Item icon={ExternalLink} onClick={() => void openExternalUrl(item.url)}>
-                    {t(presentation.openExternalLabelKey, presentation.openExternalLabelFallback)}
+                    {presentation
+                      ? t(presentation.openExternalLabelKey, presentation.openExternalLabelFallback)
+                      : t('sessions.fileActions.openInBrowser', 'Open in browser')}
                   </Menu.Item>
                   <Menu.Item
                     icon={Copy}

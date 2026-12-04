@@ -1,5 +1,5 @@
 import { selectTranscriptHistoryPositions } from '@lody/shared/session-data';
-import type { RemoteRepoRef } from '@lody/shared';
+import { isDefaultGitHubRemoteRepo, type RemoteRepoRef } from '@lody/shared';
 import { getDefaultGitHostService } from '@/lib/git-hosts';
 import type { SessionBackend } from '@/session/session-backend';
 import {
@@ -3792,11 +3792,17 @@ async function resolveLocalProjectRefOnMachineOrThrow(
       useWorktree,
     });
   const effectiveRemoteRepo = remoteRepo ?? project.remoteRepo;
+  const effectiveGitHubRepo =
+    githubRepoFullName ??
+    project.githubRepoFullName ??
+    (effectiveRemoteRepo && isDefaultGitHubRemoteRepo(effectiveRemoteRepo)
+      ? effectiveRemoteRepo.repoPath
+      : undefined);
   return {
     kind: 'local',
     localProjectId: project.id,
     ...(branch ? { branch } : {}),
-    ...(githubRepoFullName ? { githubRepoFullName } : {}),
+    ...(effectiveGitHubRepo ? { githubRepoFullName: effectiveGitHubRepo } : {}),
     ...(effectiveRemoteRepo ? { remoteRepo: effectiveRemoteRepo } : {}),
     ...(useWorktree === true ? { useWorktree: true } : {}),
   };

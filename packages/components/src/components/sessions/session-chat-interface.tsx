@@ -3324,17 +3324,20 @@ export const SessionChatInterface = memo(
       workspaceId ? { workspaceId } : 'skip'
     );
     const linkedRepo = useMemo(
-      () => resolveLinkedWorkspaceGitHubRepo(repoFullName, repositories),
-      [repoFullName, repositories]
+      () => (isGitLabContext ? null : resolveLinkedWorkspaceGitHubRepo(repoFullName, repositories)),
+      [isGitLabContext, repoFullName, repositories]
     );
     const isRepoPublic = linkedRepo?.isPublic;
     const isRepoLinked = useMemo(() => {
-      if (!repoFullName || !hasHostedGitHub || legacyQueryStatus === 'blocked') return false;
+      if (isGitLabContext || !repoFullName || !hasHostedGitHub || legacyQueryStatus === 'blocked') {
+        return false;
+      }
       if (session.project?.kind === 'local') return Boolean(linkedRepo);
       if (repositories !== undefined) return Boolean(linkedRepo);
       return undefined;
     }, [
       hasHostedGitHub,
+      isGitLabContext,
       legacyQueryStatus,
       linkedRepo,
       repoFullName,
@@ -6662,7 +6665,11 @@ export const SessionChatInterface = memo(
       if (sessionProjectRun && selectedProjectMemberRow) {
         const base = sessionWorkspacePath?.replace(/[\\/]+$/, '');
         return {
-          kind: selectedMemberInPlace ? 'folder' : repoFullName ? 'github-worktree' : 'worktree',
+          kind: selectedMemberInPlace
+            ? 'folder'
+            : repoFullName && !isGitLabContext
+              ? 'github-worktree'
+              : 'worktree',
           // A Member used in place lives outside the conversation's main
           // directory; the snapshot does not carry its host path, so do not
           // pretend the mount path is copyable.
@@ -6671,12 +6678,13 @@ export const SessionChatInterface = memo(
       }
       if (session.isWorktree) {
         return {
-          kind: repoFullName ? 'github-worktree' : 'worktree',
+          kind: repoFullName && !isGitLabContext ? 'github-worktree' : 'worktree',
           path: sessionWorkspacePath,
         };
       }
       return resolvedLocalProjectMeta ? { kind: 'folder', path: sessionWorkspacePath } : null;
     }, [
+      isGitLabContext,
       repoFullName,
       resolvedLocalProjectMeta,
       selectedMemberInPlace,
@@ -6692,7 +6700,7 @@ export const SessionChatInterface = memo(
     const infoBarContextActions = useMemo<ContextChipAction[]>(() => {
       return resolveSessionInfoBarGitHubActionIds({
         canShowGitHubActions,
-        canMutatePr: hasHostedGitHub,
+        canMutatePr: hasHostedGitHub && !latestPrIsGitLab && !isGitLabContext,
         hasExistingPr,
         workspaceDirty,
         workspaceUnpushed,
@@ -6795,8 +6803,10 @@ export const SessionChatInterface = memo(
       hasExistingPr,
       effectivePrStatus,
       isAgentBusy,
+      isGitLabContext,
       isPrActionPending,
       isResolvingConflicts,
+      latestPrIsGitLab,
       latestPrState,
       activePrState,
       isReadySettling,
@@ -7898,7 +7908,12 @@ export const SessionChatInterface = memo(
         isLauncherPillVisible={isLauncherPillVisible}
         pullRequest={
           latestPr
-            ? { number: latestPrNumber ?? null, status: latestPr.status, onOpen: openLatestPr }
+            ? {
+                url: latestPr.url,
+                number: latestPrNumber ?? null,
+                status: latestPr.status,
+                onOpen: openLatestPr,
+              }
             : undefined
         }
         openInIde={

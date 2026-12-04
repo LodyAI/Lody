@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
@@ -51,20 +51,8 @@ import { MachinePills, type MachinePillItem } from './machine-pills';
 const MONO = 'var(--font-mono, ui-monospace, monospace)';
 
 const styles = stylex.create({
-  panel: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: space[4],
-    minWidth: 0,
-  },
-  wrapper: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: space[3],
-  },
-  wrapperInset: {
-    paddingInline: space[4],
-  },
+  panel: { display: 'flex', flexDirection: 'column', gap: space[4], minWidth: 0 },
+  stack: { display: 'flex', flexDirection: 'column', gap: space[3] },
   band: {
     display: 'flex',
     alignItems: 'center',
@@ -72,24 +60,9 @@ const styles = stylex.create({
     paddingInline: space[3],
     paddingBlock: space[2],
   },
-  bandIcon: {
-    width: '14px',
-    height: '14px',
-    flexShrink: 0,
-    color: colors.secondaryLabel,
-  },
-  bandTitle: {
-    margin: 0,
-    fontSize: uiText.footnoteSize,
-    fontWeight: 600,
-    color: colors.label,
-  },
-  bandActions: {
-    marginInlineStart: 'auto',
-    display: 'flex',
-    alignItems: 'center',
-    gap: space[1.5],
-  },
+  bandIcon: { width: '14px', height: '14px', flexShrink: 0, color: colors.secondaryLabel },
+  bandTitle: { margin: 0, fontSize: uiText.footnoteSize, fontWeight: 600, color: colors.label },
+  bandActions: { marginInlineStart: 'auto', display: 'flex', alignItems: 'center', gap: space[1.5] },
   bandNote: {
     margin: 0,
     paddingInline: space[3],
@@ -97,10 +70,8 @@ const styles = stylex.create({
     fontSize: uiText.footnoteSize,
     color: colors.secondaryLabel,
   },
-  list: {
-    display: 'flex',
-    flexDirection: 'column',
-  },
+  bandNotePadded: { paddingTop: space[3] },
+  list: { display: 'flex', flexDirection: 'column' },
   row: {
     display: 'flex',
     alignItems: 'flex-start',
@@ -111,20 +82,8 @@ const styles = stylex.create({
     borderTopStyle: 'solid',
     borderTopColor: `color-mix(in oklab, transparent, ${colors.label} 6%)`,
   },
-  rowMain: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: space[1],
-    flex: 1,
-    minWidth: 0,
-  },
-  rowHead: {
-    display: 'flex',
-    alignItems: 'center',
-    flexWrap: 'wrap',
-    gap: space[1.5],
-    minWidth: 0,
-  },
+  rowMain: { display: 'flex', flexDirection: 'column', gap: space[1], flex: 1, minWidth: 0 },
+  rowHead: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: space[1.5], minWidth: 0 },
   rowName: {
     fontSize: '13px',
     fontWeight: 500,
@@ -149,20 +108,11 @@ const styles = stylex.create({
     fontSize: '11px',
     color: colors.secondaryLabel,
   },
-  rowError: {
-    margin: 0,
-    fontSize: '11px',
-    color: colors.destructive,
-    lineHeight: 1.35,
-  },
-  rowActions: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: space[1],
-    flexShrink: 0,
-  },
+  rowError: { margin: 0, fontSize: '11px', color: colors.destructive, lineHeight: 1.35 },
+  rowActions: { display: 'flex', alignItems: 'center', gap: space[1], flexShrink: 0 },
   icon12: { width: '12px', height: '12px', flexShrink: 0 },
   icon14: { width: '14px', height: '14px', flexShrink: 0 },
+  inlineIcon: { display: 'inline', verticalAlign: '-2px', marginInlineEnd: '4px' },
   dialogBody: {
     display: 'flex',
     flexDirection: 'column',
@@ -213,17 +163,12 @@ const styles = stylex.create({
     width: '100%',
     gap: space[2],
   },
-  dialogFooterRight: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: space[2],
-  },
+  dialogFooterRight: { display: 'flex', alignItems: 'center', gap: space[2] },
 });
 
-function statusBadgeLabel(
-  status: MachineGitHostSummary['status'],
-  t: ReturnType<typeof useTranslation>['t']
-): string {
+type Translate = ReturnType<typeof useTranslation>['t'];
+
+function statusBadgeLabel(status: MachineGitHostSummary['status'], t: Translate): string {
   switch (status) {
     case 'connected':
       return t('settings.gitHosts.statusConnected', 'Connected');
@@ -236,10 +181,7 @@ function statusBadgeLabel(
   }
 }
 
-function sourceBadgeLabel(
-  source: MachineGitHostSummary['source'],
-  t: ReturnType<typeof useTranslation>['t']
-): string {
+function sourceBadgeLabel(source: MachineGitHostSummary['source'], t: Translate): string {
   switch (source) {
     case 'manual':
       return t('settings.gitHosts.sourceManual', 'Configured');
@@ -250,10 +192,7 @@ function sourceBadgeLabel(
   }
 }
 
-function discoveredProbeLabel(
-  candidate: DiscoveredGitHostCandidate,
-  t: ReturnType<typeof useTranslation>['t']
-): string {
+function discoveredProbeLabel(candidate: DiscoveredGitHostCandidate, t: Translate): string {
   switch (candidate.probeStatus) {
     case 'gitlab-ready':
       return candidate.serverVersion
@@ -272,14 +211,14 @@ function discoveredProbeLabel(
   }
 }
 
+type TokenAction = { kind: 'keep' } | { kind: 'set'; value: string } | { kind: 'clear' };
+
 type EditorDraft = {
-  editingId?: string;
+  mode: { kind: 'create' } | { kind: 'edit'; instanceId: string; hasExistingToken: boolean };
   baseUrl: string;
   displayName: string;
   authMode: GitHostAuthMode;
-  token: string;
-  clearToken: boolean;
-  hasExistingToken: boolean;
+  tokenAction: TokenAction;
   envVar: string;
   sshHostsRaw: string;
   caFile: string;
@@ -287,14 +226,13 @@ type EditorDraft = {
   calloutHint?: string;
 };
 
-function makeEmptyDraft(initialUrl = ''): EditorDraft {
+function makeEmptyDraft(): EditorDraft {
   return {
-    baseUrl: initialUrl,
+    mode: { kind: 'create' },
+    baseUrl: '',
     displayName: '',
     authMode: 'auto',
-    token: '',
-    clearToken: false,
-    hasExistingToken: false,
+    tokenAction: { kind: 'keep' },
     envVar: '',
     sshHostsRaw: '',
     caFile: '',
@@ -304,13 +242,11 @@ function makeEmptyDraft(initialUrl = ''): EditorDraft {
 
 function makeDraftFromHost(host: MachineGitHostSummary): EditorDraft {
   return {
-    editingId: host.id,
+    mode: { kind: 'edit', instanceId: host.id, hasExistingToken: host.hasToken },
     baseUrl: host.baseUrl,
     displayName: host.displayName ?? '',
     authMode: host.authMode,
-    token: '',
-    clearToken: false,
-    hasExistingToken: host.hasToken,
+    tokenAction: { kind: 'keep' },
     envVar: host.envVar ?? '',
     sshHostsRaw: (host.sshHosts ?? []).join(', '),
     caFile: host.tls?.caFile ?? '',
@@ -318,10 +254,7 @@ function makeDraftFromHost(host: MachineGitHostSummary): EditorDraft {
   };
 }
 
-function makeDraftFromDiscovered(
-  candidate: DiscoveredGitHostCandidate,
-  t: ReturnType<typeof useTranslation>['t']
-): EditorDraft {
+function makeDraftFromDiscovered(candidate: DiscoveredGitHostCandidate, t: Translate): EditorDraft {
   const calloutHint =
     candidate.probeStatus === 'tls-error'
       ? t(
@@ -335,24 +268,22 @@ function makeDraftFromDiscovered(
           )
         : undefined;
   return {
+    ...makeEmptyDraft(),
     baseUrl: candidate.baseUrl,
     displayName: candidate.displayName ?? '',
     authMode: candidate.probeStatus === 'gitlab-auth-required' ? 'pat' : 'auto',
-    token: '',
-    clearToken: false,
-    hasExistingToken: false,
-    envVar: '',
     sshHostsRaw: candidate.sshHosts.join(', '),
-    caFile: '',
-    insecureSkipVerify: false,
     ...(calloutHint ? { calloutHint } : {}),
   };
 }
 
-function draftToInput(draft: EditorDraft): { input?: GitHostUpsertInput; error?: string } {
+function draftToInput(
+  draft: EditorDraft
+): { ok: true; input: GitHostUpsertInput } | { ok: false; error: string } {
   const normalizedUrl = normalizeUserGitHostUrl(draft.baseUrl);
   if (!normalizedUrl) {
     return {
+      ok: false,
       error: 'Enter a valid http:// or https:// GitLab URL (e.g. https://git.corp.internal).',
     };
   }
@@ -368,11 +299,16 @@ function draftToInput(draft: EditorDraft): { input?: GitHostUpsertInput; error?:
           ...(draft.insecureSkipVerify ? { insecureSkipVerify: true } : {}),
         }
       : null;
-  const trimmedToken = draft.token.trim();
-  const token = draft.clearToken ? null : trimmedToken ? trimmedToken : undefined;
+  const token =
+    draft.tokenAction.kind === 'clear'
+      ? null
+      : draft.tokenAction.kind === 'set' && draft.tokenAction.value.trim()
+        ? draft.tokenAction.value.trim()
+        : undefined;
   return {
+    ok: true,
     input: {
-      ...(draft.editingId ? { id: draft.editingId } : {}),
+      ...(draft.mode.kind === 'edit' ? { id: draft.mode.instanceId } : {}),
       kind: 'gitlab',
       baseUrl: normalizedUrl,
       ...(draft.displayName.trim() ? { displayName: draft.displayName.trim() } : {}),
@@ -385,265 +321,616 @@ function draftToInput(draft: EditorDraft): { input?: GitHostUpsertInput; error?:
   };
 }
 
-type MachineGitHostsSectionProps = {
-  machine: MachineViewMeta;
-  readOnly?: boolean;
-  flush?: boolean;
-  initialAddUrl?: string;
-};
-
-export function MachineGitHostsSection({
-  machine,
-  readOnly = false,
-  flush = false,
-  initialAddUrl,
-}: MachineGitHostsSectionProps) {
-  const { t } = useTranslation();
+/**
+ * Generation-fenced state hook for machine-local Git host RPCs.
+ * Prevents stale `discover` / `list` responses from clobbering newer mutations
+ * and suppresses state updates / toasts after unmount or machine switch.
+ */
+function useMachineGitHosts(machineId: MachineId, enabled: boolean, t: Translate) {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
-  const online = useMachineOnlineStatus(machine.id) === 'online';
-  const supported = machineSupportsGitHostControl(machine);
-
   const [hosts, setHosts] = useState<MachineGitHostSummary[]>([]);
   const [discovered, setDiscovered] = useState<DiscoveredGitHostCandidate[]>([]);
   const [loading, setLoading] = useState(false);
   const [discovering, setDiscovering] = useState(false);
-  const [addingCandidateId, setAddingCandidateId] = useState<string | null>(null);
-  const [probingId, setProbingId] = useState<string | null>(null);
-  const [removingId, setRemovingId] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
 
-  const [editorDraft, setEditorDraft] = useState<EditorDraft | null>(() =>
-    initialAddUrl ? makeEmptyDraft(initialAddUrl) : null
-  );
-  const [formError, setFormError] = useState<string | null>(null);
-  const [testingDraft, setTestingDraft] = useState(false);
-  const [savingDraft, setSavingDraft] = useState(false);
-  const [draftTestResult, setDraftTestResult] = useState<GitHostConnectionTestResult | null>(null);
+  const tRef = useRef(t);
+  tRef.current = t;
+  const activeRef = useRef(true);
+  const hostsGenRef = useRef(0);
+  const discoverGenRef = useRef(0);
+
+  useEffect(() => {
+    activeRef.current = true;
+    hostsGenRef.current += 1;
+    discoverGenRef.current += 1;
+    return () => {
+      activeRef.current = false;
+    };
+  }, [machineId]);
+
+  const withBusy = useCallback(async <T,>(id: string, work: () => Promise<T>): Promise<T> => {
+    setBusyIds((prev) => new Set(prev).add(id));
+    try {
+      return await work();
+    } finally {
+      if (activeRef.current) {
+        setBusyIds((prev) => {
+          const next = new Set(prev);
+          next.delete(id);
+          return next;
+        });
+      }
+    }
+  }, []);
 
   const loadHosts = useCallback(
     async (options?: { probe?: boolean; forceRefresh?: boolean }) => {
-      if (!runtime || !supported || !online || readOnly) return;
+      if (!runtime || !enabled) return;
+      const gen = ++hostsGenRef.current;
       setLoading(true);
       setLoadError(null);
       try {
-        const result = await runtime.requestMachineGitHostControl(machine.id, {
+        const result = await runtime.requestMachineGitHostControl(machineId, {
           action: 'list',
           ...(options?.probe ? { probe: true } : {}),
           ...(options?.forceRefresh ? { forceRefresh: true } : {}),
         });
+        if (!activeRef.current || gen !== hostsGenRef.current) return;
         if (!result.ok) {
           setLoadError(
-            result.error ?? t('settings.gitHosts.loadError', 'Failed to load Git hosts.')
+            result.error || tRef.current('settings.gitHosts.loadError', 'Failed to load Git hosts.')
           );
           return;
         }
         setHosts(result.hosts ?? []);
       } finally {
-        setLoading(false);
+        if (activeRef.current && gen === hostsGenRef.current) setLoading(false);
       }
     },
-    [machine.id, online, readOnly, runtime, supported, t]
+    [enabled, machineId, runtime]
   );
 
   const scanDiscovered = useCallback(async () => {
-    if (!runtime || !supported || !online || readOnly) return;
+    if (!runtime || !enabled) return;
+    const discoverGen = ++discoverGenRef.current;
+    const hostsGenAtStart = hostsGenRef.current;
     setDiscovering(true);
     try {
-      const result = await runtime.requestMachineGitHostControl(machine.id, {
+      const result = await runtime.requestMachineGitHostControl(machineId, {
         action: 'discover',
         probe: true,
       });
+      if (!activeRef.current || discoverGen !== discoverGenRef.current) return;
       if (!result.ok) return;
       setDiscovered(result.discovered ?? []);
-      if (result.hosts) setHosts(result.hosts);
+      // Only apply hosts from discover if no newer list/mutation landed meanwhile.
+      if (result.hosts && hostsGenRef.current === hostsGenAtStart) {
+        hostsGenRef.current += 1;
+        setHosts(result.hosts);
+      }
     } finally {
-      setDiscovering(false);
+      if (activeRef.current && discoverGen === discoverGenRef.current) setDiscovering(false);
     }
-  }, [machine.id, online, readOnly, runtime, supported]);
+  }, [enabled, machineId, runtime]);
 
   useEffect(() => {
     void loadHosts();
     void scanDiscovered();
   }, [loadHosts, scanDiscovered]);
 
-  if (readOnly) {
-    return null;
-  }
+  const upsertHost = useCallback(
+    async (input: GitHostUpsertInput) => {
+      if (!runtime) return { ok: false as const, error: 'Runtime unavailable.' };
+      const result = await runtime.requestMachineGitHostControl(machineId, {
+        action: 'upsert',
+        input,
+      });
+      if (!activeRef.current) return { ok: false as const, aborted: true as const };
+      if (!result.ok) return { ok: false as const, error: result.error };
+      if (result.hosts) {
+        hostsGenRef.current += 1;
+        setHosts(result.hosts);
+      }
+      return { ok: true as const };
+    },
+    [machineId, runtime]
+  );
 
-  const unconfiguredCandidates = discovered.filter((item) => !item.alreadyConfigured);
+  const testDraft = useCallback(
+    async (input: GitHostUpsertInput) => {
+      if (!runtime) return { ok: false as const, error: 'Runtime unavailable.' };
+      const result = await runtime.requestMachineGitHostControl(machineId, {
+        action: 'test',
+        input,
+      });
+      if (!activeRef.current) return { ok: false as const, aborted: true as const };
+      if (!result.ok || !result.testResult) {
+        return {
+          ok: false as const,
+          error:
+            (!result.ok && result.error) ||
+            tRef.current('settings.gitHosts.testFailed', 'Connection test failed.'),
+        };
+      }
+      return { ok: true as const, testResult: result.testResult };
+    },
+    [machineId, runtime]
+  );
 
-  const handleQuickAddCandidate = async (candidate: DiscoveredGitHostCandidate) => {
-    if (!runtime) return;
-    if (candidate.probeStatus === 'gitlab-ready' && candidate.hasCredential) {
-      setAddingCandidateId(candidate.id);
-      try {
-        const result = await runtime.requestMachineGitHostControl(machine.id, {
-          action: 'upsert',
-          input: {
-            kind: 'gitlab',
-            baseUrl: candidate.baseUrl,
-            ...(candidate.displayName ? { displayName: candidate.displayName } : {}),
-            ...(candidate.sshHosts.length > 0 ? { sshHosts: candidate.sshHosts } : {}),
-            authMode: 'auto',
-          },
+  const quickAddCandidate = useCallback(
+    async (candidate: DiscoveredGitHostCandidate) => {
+      await withBusy(candidate.id, async () => {
+        const res = await upsertHost({
+          kind: 'gitlab',
+          baseUrl: candidate.baseUrl,
+          ...(candidate.displayName ? { displayName: candidate.displayName } : {}),
+          ...(candidate.sshHosts.length > 0 ? { sshHosts: candidate.sshHosts } : {}),
+          authMode: 'auto',
         });
-        if (!result.ok) {
-          toast.error(result.error ?? t('settings.gitHosts.saveFailed', 'Failed to save Git host.'));
+        if ('aborted' in res && res.aborted) return;
+        if (!res.ok) {
+          toast.error(
+            res.error || tRef.current('settings.gitHosts.saveFailed', 'Failed to save Git host.')
+          );
           return;
         }
-        if (result.hosts) setHosts(result.hosts);
-        setDiscovered((prev) =>
-          prev.map((item) =>
-            item.id === candidate.id ? { ...item, alreadyConfigured: true } : item
-          )
-        );
-        toast.success(t('settings.gitHosts.saved', 'Git host saved on this machine.'));
-      } finally {
-        setAddingCandidateId(null);
-      }
-      return;
-    }
-
-    setFormError(null);
-    setDraftTestResult(null);
-    setEditorDraft(makeDraftFromDiscovered(candidate, t));
-  };
-
-  const handleTestRow = async (host: MachineGitHostSummary) => {
-    if (!runtime) return;
-    setProbingId(host.id);
-    try {
-      const result = await runtime.requestMachineGitHostControl(machine.id, {
-        action: 'test',
-        instanceId: host.id,
+        toast.success(tRef.current('settings.gitHosts.saved', 'Git host saved on this machine.'));
       });
-      if (!result.ok) {
-        toast.error(result.error ?? t('settings.gitHosts.testFailed', 'Connection test failed.'));
-        return;
-      }
-      if (result.hosts) setHosts(result.hosts);
-      if (result.testResult?.ok) {
+    },
+    [upsertHost, withBusy]
+  );
+
+  const testRow = useCallback(
+    async (host: MachineGitHostSummary) => {
+      if (!runtime) return;
+      await withBusy(host.id, async () => {
+        const result = await runtime.requestMachineGitHostControl(machineId, {
+          action: 'test',
+          instanceId: host.id,
+        });
+        if (!activeRef.current) return;
+        if (!result.ok) {
+          toast.error(
+            result.error || tRef.current('settings.gitHosts.testFailed', 'Connection test failed.')
+          );
+          return;
+        }
+        if (result.hosts) {
+          hostsGenRef.current += 1;
+          setHosts(result.hosts);
+        }
+        if (result.testResult?.ok) {
+          toast.success(
+            tRef.current('settings.gitHosts.testSuccess', 'Connected to {{host}}', {
+              host: host.displayName ?? host.baseUrl,
+            })
+          );
+        } else {
+          toast.error(
+            result.testResult?.error ??
+              tRef.current('settings.gitHosts.testFailed', 'Connection test failed.')
+          );
+        }
+      });
+    },
+    [machineId, runtime, withBusy]
+  );
+
+  const removeRow = useCallback(
+    async (host: MachineGitHostSummary) => {
+      if (!runtime) return;
+      await withBusy(host.id, async () => {
+        const result = await runtime.requestMachineGitHostControl(machineId, {
+          action: 'remove',
+          instanceId: host.id,
+        });
+        if (!activeRef.current) return;
+        if (!result.ok) {
+          toast.error(
+            result.error ||
+              tRef.current('settings.gitHosts.removeFailed', 'Failed to remove Git host.')
+          );
+          return;
+        }
+        if (result.hosts) {
+          hostsGenRef.current += 1;
+          setHosts(result.hosts);
+        }
         toast.success(
-          t('settings.gitHosts.testSuccess', 'Connected to {{host}}', {
+          tRef.current('settings.gitHosts.removed', 'Removed {{host}}', {
             host: host.displayName ?? host.baseUrl,
           })
         );
-      } else {
-        toast.error(
-          result.testResult?.error ?? t('settings.gitHosts.testFailed', 'Connection test failed.')
-        );
-      }
-    } finally {
-      setProbingId(null);
-    }
-  };
-
-  const handleRemoveRow = async (host: MachineGitHostSummary) => {
-    if (!runtime) return;
-    setRemovingId(host.id);
-    try {
-      const result = await runtime.requestMachineGitHostControl(machine.id, {
-        action: 'remove',
-        instanceId: host.id,
       });
-      if (!result.ok) {
-        toast.error(
-          result.error ?? t('settings.gitHosts.removeFailed', 'Failed to remove Git host.')
-        );
-        return;
-      }
-      if (result.hosts) setHosts(result.hosts);
-      setDiscovered((prev) =>
-        prev.map((item) => (item.id === host.id ? { ...item, alreadyConfigured: false } : item))
-      );
-      toast.success(
-        t('settings.gitHosts.removed', 'Removed {{host}}', {
-          host: host.displayName ?? host.baseUrl,
-        })
-      );
-    } finally {
-      setRemovingId(null);
-    }
-  };
+    },
+    [machineId, runtime, withBusy]
+  );
 
-  const handleTestDraft = async () => {
-    if (!runtime || !editorDraft) return;
+  const unconfiguredCandidates = useMemo(() => {
+    const manualIds = new Set(hosts.filter((h) => h.source === 'manual').map((h) => h.id));
+    return discovered.filter((item) => !manualIds.has(item.id));
+  }, [discovered, hosts]);
+
+  return {
+    hosts,
+    unconfiguredCandidates,
+    loading,
+    discovering,
+    loadError,
+    busyIds,
+    loadHosts,
+    scanDiscovered,
+    upsertHost,
+    testDraft,
+    quickAddCandidate,
+    testRow,
+    removeRow,
+  };
+}
+
+function GitHostEditorDialog({
+  initialDraft,
+  onClose,
+  onTest,
+  onSave,
+}: {
+  initialDraft: EditorDraft;
+  onClose: () => void;
+  onTest: (
+    input: GitHostUpsertInput
+  ) => Promise<
+    { ok: true; testResult: GitHostConnectionTestResult } | { ok: false; error?: string; aborted?: true }
+  >;
+  onSave: (
+    input: GitHostUpsertInput
+  ) => Promise<{ ok: true } | { ok: false; error?: string; aborted?: true }>;
+}) {
+  const { t } = useTranslation();
+  const [draft, setDraft] = useState<EditorDraft>(initialDraft);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [testResult, setTestResult] = useState<GitHostConnectionTestResult | null>(null);
+  const [testing, setTesting] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  const patchDraft = (patch: Partial<EditorDraft>) => setDraft((prev) => ({ ...prev, ...patch }));
+  const busy = testing || saving;
+  const isEdit = draft.mode.kind === 'edit';
+  const hasExistingToken = draft.mode.kind === 'edit' && draft.mode.hasExistingToken;
+  const advancedCount =
+    (draft.sshHostsRaw.trim() ? 1 : 0) +
+    (draft.caFile.trim() ? 1 : 0) +
+    (draft.insecureSkipVerify ? 1 : 0);
+
+  const handleTest = async () => {
     setFormError(null);
-    setDraftTestResult(null);
-    const built = draftToInput(editorDraft);
-    if (!built.input) {
-      setFormError(built.error ?? 'Invalid configuration.');
+    setTestResult(null);
+    const built = draftToInput(draft);
+    if (!built.ok) {
+      setFormError(built.error);
       return;
     }
-    setTestingDraft(true);
+    setTesting(true);
     try {
-      const result = await runtime.requestMachineGitHostControl(machine.id, {
-        action: 'test',
-        input: built.input,
-      });
-      if (!result.ok || !result.testResult) {
-        setFormError(result.error ?? t('settings.gitHosts.testFailed', 'Connection test failed.'));
+      const res = await onTest(built.input);
+      if ('aborted' in res && res.aborted) return;
+      if (!res.ok) {
+        setFormError(res.error || t('settings.gitHosts.testFailed', 'Connection test failed.'));
         return;
       }
-      setDraftTestResult(result.testResult);
+      setTestResult(res.testResult);
     } finally {
-      setTestingDraft(false);
+      setTesting(false);
     }
   };
 
-  const handleSaveDraft = async () => {
-    if (!runtime || !editorDraft) return;
+  const handleSave = async () => {
     setFormError(null);
-    const built = draftToInput(editorDraft);
-    if (!built.input) {
-      setFormError(built.error ?? 'Invalid configuration.');
+    const built = draftToInput(draft);
+    if (!built.ok) {
+      setFormError(built.error);
       return;
     }
-    setSavingDraft(true);
+    setSaving(true);
     try {
-      const result = await runtime.requestMachineGitHostControl(machine.id, {
-        action: 'upsert',
-        input: built.input,
-      });
-      if (!result.ok) {
-        setFormError(result.error ?? t('settings.gitHosts.saveFailed', 'Failed to save Git host.'));
+      const res = await onSave(built.input);
+      if ('aborted' in res && res.aborted) return;
+      if (!res.ok) {
+        setFormError(res.error || t('settings.gitHosts.saveFailed', 'Failed to save Git host.'));
         return;
       }
-      if (result.hosts) setHosts(result.hosts);
-      if (result.host) {
-        const savedId = result.host.id;
-        setDiscovered((prev) =>
-          prev.map((item) => (item.id === savedId ? { ...item, alreadyConfigured: true } : item))
-        );
-      }
-      setEditorDraft(null);
-      setDraftTestResult(null);
+      onClose();
       toast.success(t('settings.gitHosts.saved', 'Git host saved on this machine.'));
     } finally {
-      setSavingDraft(false);
+      setSaving(false);
     }
   };
 
-  const openNewDialog = () => {
-    setFormError(null);
-    setDraftTestResult(null);
-    setEditorDraft(makeEmptyDraft());
-  };
+  return (
+    <Dialog.Root
+      open
+      onOpenChange={(open) => {
+        if (!open && !busy) onClose();
+      }}
+    >
+      <Dialog.Content style={{ width: 'min(540px, 94dvw)', maxWidth: 'none' }}>
+        <Dialog.Header>
+          <Dialog.Title>
+            {isEdit
+              ? t('settings.gitHosts.editTitle', 'Edit GitLab host')
+              : t('settings.gitHosts.addTitle', 'Add self-hosted GitLab')}
+          </Dialog.Title>
+          <Dialog.Description>
+            {t(
+              'settings.gitHosts.dialogDescription',
+              'Stored locally on this machine. Credentials never sync to the cloud or leave the machine.'
+            )}
+          </Dialog.Description>
+        </Dialog.Header>
 
-  const openEditDialog = (host: MachineGitHostSummary) => {
-    setFormError(null);
-    setDraftTestResult(null);
-    setEditorDraft(makeDraftFromHost(host));
-  };
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            void handleSave();
+          }}
+        >
+          <div {...stylex.props(styles.dialogBody)}>
+            {draft.calloutHint ? <FormMessage tone="warning">{draft.calloutHint}</FormMessage> : null}
+            {formError ? <FormMessage tone="error">{formError}</FormMessage> : null}
 
-  const advancedCount = editorDraft
-    ? (editorDraft.sshHostsRaw.trim() ? 1 : 0) +
-      (editorDraft.caFile.trim() ? 1 : 0) +
-      (editorDraft.insecureSkipVerify ? 1 : 0)
-    : 0;
+            {testResult ? (
+              <div
+                role="status"
+                {...stylex.props(styles.testBanner, testResult.ok ? styles.testOk : styles.testFail)}
+              >
+                {testResult.ok ? (
+                  <CheckCircle2 {...stylex.props(styles.icon14)} />
+                ) : (
+                  <XCircle {...stylex.props(styles.icon14)} />
+                )}
+                <span>
+                  {testResult.ok
+                    ? t('settings.gitHosts.testOkDetail', 'Connected{{account}}{{version}} ({{api}}).', {
+                        account: testResult.account ? ` as @${testResult.account}` : '',
+                        version: testResult.serverVersion ? ` · GitLab ${testResult.serverVersion}` : '',
+                        api: testResult.graphqlSupported === false ? 'REST v4' : 'GraphQL',
+                      })
+                    : (testResult.error ??
+                      t('settings.gitHosts.testFailed', 'Connection test failed.'))}
+                </span>
+              </div>
+            ) : null}
+
+            <Field
+              label={t('settings.gitHosts.urlLabel', 'GitLab URL')}
+              hint={t(
+                'settings.gitHosts.urlHint',
+                'Supports custom ports and relative subpaths, e.g. https://git.corp.internal or https://corp.com/gitlab.'
+              )}
+            >
+              <Input
+                value={draft.baseUrl}
+                disabled={isEdit}
+                placeholder="https://git.corp.internal"
+                onChange={(e) => patchDraft({ baseUrl: e.target.value })}
+              />
+            </Field>
+
+            <Field label={t('settings.gitHosts.nameLabel', 'Display name (optional)')}>
+              <Input
+                value={draft.displayName}
+                placeholder={t('settings.gitHosts.namePlaceholder', 'Company GitLab')}
+                onChange={(e) => patchDraft({ displayName: e.target.value })}
+              />
+            </Field>
+
+            <Field
+              label={t('settings.gitHosts.authModeField', 'Authentication mode')}
+              hint={t(
+                'settings.gitHosts.authModeHint',
+                'Auto checks stored PAT, environment variable, then local glab CLI configuration.'
+              )}
+            >
+              <Select.Root
+                value={draft.authMode}
+                onValueChange={(value) => {
+                  if (value) patchDraft({ authMode: value as GitHostAuthMode });
+                }}
+              >
+                <Select.Trigger>
+                  <Select.Value />
+                </Select.Trigger>
+                <Select.Content>
+                  <Select.Item value="auto">
+                    {t('settings.gitHosts.authAuto', 'Auto (PAT → Env → glab CLI)')}
+                  </Select.Item>
+                  <Select.Item value="pat">
+                    {t('settings.gitHosts.authPat', 'Personal Access Token (PAT)')}
+                  </Select.Item>
+                  <Select.Item value="env">
+                    {t('settings.gitHosts.authEnv', 'Environment Variable')}
+                  </Select.Item>
+                  <Select.Item value="cli">
+                    {t('settings.gitHosts.authCli', 'Local glab CLI')}
+                  </Select.Item>
+                </Select.Content>
+              </Select.Root>
+            </Field>
+
+            {draft.authMode === 'auto' || draft.authMode === 'pat' ? (
+              <Field
+                label={t('settings.gitHosts.tokenLabel', 'Personal Access Token (write-only)')}
+                hint={t(
+                  'settings.gitHosts.tokenHint',
+                  'Needs read_api scope to observe Merge Requests and pipeline status. Saved with 0600 permissions on this machine.'
+                )}
+              >
+                <Input
+                  type="password"
+                  autoComplete="off"
+                  value={draft.tokenAction.kind === 'set' ? draft.tokenAction.value : ''}
+                  placeholder={
+                    hasExistingToken && draft.tokenAction.kind !== 'clear'
+                      ? t(
+                          'settings.gitHosts.tokenKeepPlaceholder',
+                          '•••••••• (leave blank to keep stored token)'
+                        )
+                      : 'glpat-...'
+                  }
+                  onChange={(e) =>
+                    patchDraft({
+                      tokenAction: e.target.value
+                        ? { kind: 'set', value: e.target.value }
+                        : { kind: 'keep' },
+                    })
+                  }
+                />
+                {hasExistingToken ? (
+                  <div {...stylex.props(styles.tokenBar)}>
+                    <span>
+                      {draft.tokenAction.kind === 'clear'
+                        ? t('settings.gitHosts.tokenWillClear', 'Stored token will be cleared on save.')
+                        : t('settings.gitHosts.tokenStored', 'A token is currently stored on this machine.')}
+                    </span>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="mini"
+                      onClick={() =>
+                        patchDraft({
+                          tokenAction:
+                            draft.tokenAction.kind === 'clear' ? { kind: 'keep' } : { kind: 'clear' },
+                        })
+                      }
+                    >
+                      {draft.tokenAction.kind === 'clear'
+                        ? t('settings.gitHosts.undoClearToken', 'Keep token')
+                        : t('settings.gitHosts.clearToken', 'Clear stored token')}
+                    </Button>
+                  </div>
+                ) : null}
+              </Field>
+            ) : null}
+
+            {draft.authMode === 'auto' || draft.authMode === 'env' ? (
+              <Field
+                label={t('settings.gitHosts.envVarLabel', 'Custom env var (optional)')}
+                hint={t(
+                  'settings.gitHosts.envVarHint',
+                  'Defaults to GITLAB_TOKEN / GL_TOKEN when GITLAB_HOST matches.'
+                )}
+              >
+                <Input
+                  value={draft.envVar}
+                  placeholder="CORP_GITLAB_TOKEN"
+                  onChange={(e) => patchDraft({ envVar: e.target.value })}
+                />
+              </Field>
+            ) : null}
+
+            <CollapsibleSection
+              title={t('settings.gitHosts.advancedTitle', 'Advanced (SSH aliases & TLS)')}
+              count={advancedCount}
+              defaultOpen={advancedCount > 0 || Boolean(draft.calloutHint)}
+            >
+              <Field
+                label={t('settings.gitHosts.sshHostsLabel', 'SSH host aliases')}
+                hint={t(
+                  'settings.gitHosts.sshHostsHint',
+                  'Comma-separated SSH hostnames or ~/.ssh/config aliases that map to this instance (e.g. git-ssh.corp.internal, corp-gl).'
+                )}
+              >
+                <Input
+                  value={draft.sshHostsRaw}
+                  placeholder="git-ssh.corp.internal, gitlab-corp"
+                  onChange={(e) => patchDraft({ sshHostsRaw: e.target.value })}
+                />
+              </Field>
+
+              <Field
+                label={t('settings.gitHosts.caFileLabel', 'Custom CA certificate file (PEM)')}
+                hint={t(
+                  'settings.gitHosts.caFileHint',
+                  'Path on this machine to an enterprise root or intermediate CA bundle.'
+                )}
+              >
+                <Input
+                  value={draft.caFile}
+                  placeholder="/etc/ssl/certs/corp-root-ca.pem"
+                  onChange={(e) => patchDraft({ caFile: e.target.value })}
+                />
+              </Field>
+
+              <label {...stylex.props(styles.checkboxRow)}>
+                <Checkbox
+                  checked={draft.insecureSkipVerify}
+                  onCheckedChange={(checked) => patchDraft({ insecureSkipVerify: Boolean(checked) })}
+                />
+                <span>
+                  {t(
+                    'settings.gitHosts.insecureSkipVerifyLabel',
+                    'Skip TLS certificate verification for this instance'
+                  )}
+                </span>
+              </label>
+              {draft.insecureSkipVerify ? (
+                <FormMessage tone="warning">
+                  {t(
+                    'settings.gitHosts.insecureSkipVerifyWarning',
+                    'Disables HTTPS certificate verification for this host only. Prefer configuring a custom CA bundle whenever possible.'
+                  )}
+                </FormMessage>
+              ) : null}
+            </CollapsibleSection>
+          </div>
+
+          <Dialog.Footer>
+            <div {...stylex.props(styles.dialogFooterActions)}>
+              <Button
+                type="button"
+                variant="secondary"
+                size="small"
+                disabled={busy}
+                onClick={() => void handleTest()}
+              >
+                {testing ? <Spinner size="small" /> : <PlugZap {...stylex.props(styles.icon12)} />}
+                {t('settings.gitHosts.test', 'Test connection')}
+              </Button>
+              <div {...stylex.props(styles.dialogFooterRight)}>
+                <Button type="button" variant="ghost" size="small" disabled={busy} onClick={onClose}>
+                  {t('common.cancel', 'Cancel')}
+                </Button>
+                <Button type="submit" variant="primary" size="small" disabled={busy}>
+                  {saving ? <Spinner size="small" /> : null}
+                  {t('common.save', 'Save')}
+                </Button>
+              </div>
+            </div>
+          </Dialog.Footer>
+        </form>
+      </Dialog.Content>
+    </Dialog.Root>
+  );
+}
+
+function MachineGitHostsSection({ machine }: { machine: MachineViewMeta }) {
+  const { t } = useTranslation();
+  const online = useMachineOnlineStatus(machine.id) === 'online';
+  const supported = machineSupportsGitHostControl(machine);
+  const state = useMachineGitHosts(machine.id, supported && online, t);
+  const [editorInitial, setEditorInitial] = useState<EditorDraft | null>(null);
+
+  const handleAddCandidate = (candidate: DiscoveredGitHostCandidate) => {
+    if (candidate.probeStatus === 'gitlab-ready' && candidate.hasCredential) {
+      void state.quickAddCandidate(candidate);
+      return;
+    }
+    setEditorInitial(makeDraftFromDiscovered(candidate, t));
+  };
 
   return (
-    <div {...stylex.props(styles.wrapper, !flush && styles.wrapperInset)}>
+    <div {...stylex.props(styles.stack)}>
       {supported && online ? (
         <section
           aria-label={t('settings.gitHosts.discoveredTitle', 'Detected GitLab hosts')}
@@ -659,10 +946,10 @@ export function MachineGitHostsSection({
                 type="button"
                 variant="ghost"
                 size="mini"
-                disabled={discovering}
-                onClick={() => void scanDiscovered()}
+                disabled={state.discovering}
+                onClick={() => void state.scanDiscovered()}
               >
-                {discovering ? (
+                {state.discovering ? (
                   <Spinner size="small" />
                 ) : (
                   <RefreshCw {...stylex.props(styles.icon12)} />
@@ -672,14 +959,14 @@ export function MachineGitHostsSection({
             </div>
           </div>
 
-          {discovering && unconfiguredCandidates.length === 0 ? (
+          {state.discovering && state.unconfiguredCandidates.length === 0 ? (
             <p {...stylex.props(styles.bandNote)}>
               {t(
                 'settings.gitHosts.scanning',
                 'Scanning local projects, glab CLI, SSH config, and environment…'
               )}
             </p>
-          ) : unconfiguredCandidates.length === 0 ? (
+          ) : state.unconfiguredCandidates.length === 0 ? (
             <p {...stylex.props(styles.bandNote)}>
               {t(
                 'settings.gitHosts.discoveredEmpty',
@@ -688,8 +975,8 @@ export function MachineGitHostsSection({
             </p>
           ) : (
             <div {...stylex.props(styles.list)}>
-              {unconfiguredCandidates.map((candidate) => {
-                const isAdding = addingCandidateId === candidate.id;
+              {state.unconfiguredCandidates.map((candidate) => {
+                const isAdding = state.busyIds.has(candidate.id);
                 return (
                   <div key={candidate.id} {...stylex.props(styles.row)}>
                     <div {...stylex.props(styles.rowMain)}>
@@ -712,11 +999,7 @@ export function MachineGitHostsSection({
                         {candidate.account ? <span>@{candidate.account}</span> : null}
                         {candidate.projectNames.length > 0 ? (
                           <span>
-                            <FolderGit2
-                              aria-hidden
-                              {...stylex.props(styles.icon12)}
-                              style={{ display: 'inline', verticalAlign: '-2px', marginRight: 4 }}
-                            />
+                            <FolderGit2 aria-hidden {...stylex.props(styles.icon12, styles.inlineIcon)} />
                             {t('settings.gitHosts.fromProjects', 'Projects: {{projects}}', {
                               projects: candidate.projectNames.slice(0, 3).join(', '),
                             })}
@@ -733,13 +1016,9 @@ export function MachineGitHostsSection({
                         variant="secondary"
                         size="mini"
                         disabled={isAdding}
-                        onClick={() => void handleQuickAddCandidate(candidate)}
+                        onClick={() => handleAddCandidate(candidate)}
                       >
-                        {isAdding ? (
-                          <Spinner size="small" />
-                        ) : (
-                          <Plus {...stylex.props(styles.icon12)} />
-                        )}
+                        {isAdding ? <Spinner size="small" /> : <Plus {...stylex.props(styles.icon12)} />}
                         {t('settings.gitHosts.addDetected', 'Add')}
                       </Button>
                     </div>
@@ -766,13 +1045,22 @@ export function MachineGitHostsSection({
                 type="button"
                 variant="ghost"
                 size="mini"
-                disabled={loading}
-                onClick={() => void loadHosts({ probe: true, forceRefresh: true })}
+                disabled={state.loading}
+                onClick={() => void state.loadHosts({ probe: true, forceRefresh: true })}
               >
-                {loading ? <Spinner size="small" /> : <RefreshCw {...stylex.props(styles.icon12)} />}
+                {state.loading ? (
+                  <Spinner size="small" />
+                ) : (
+                  <RefreshCw {...stylex.props(styles.icon12)} />
+                )}
                 {t('settings.gitHosts.checkAll', 'Check')}
               </Button>
-              <Button type="button" variant="secondary" size="mini" onClick={openNewDialog}>
+              <Button
+                type="button"
+                variant="secondary"
+                size="mini"
+                onClick={() => setEditorInitial(makeEmptyDraft())}
+              >
                 <Plus {...stylex.props(styles.icon12)} />
                 {t('settings.gitHosts.add', 'Add GitLab host')}
               </Button>
@@ -794,11 +1082,11 @@ export function MachineGitHostsSection({
               'Bring this machine online to inspect or configure its Git host instances.'
             )}
           </p>
-        ) : loadError ? (
-          <p {...stylex.props(styles.bandNote, styles.rowError)}>{loadError}</p>
-        ) : loading && hosts.length === 0 ? (
+        ) : state.loadError ? (
+          <p {...stylex.props(styles.bandNote, styles.rowError)}>{state.loadError}</p>
+        ) : state.loading && state.hosts.length === 0 ? (
           <p {...stylex.props(styles.bandNote)}>{t('common.loading', 'Loading...')}</p>
-        ) : hosts.length === 0 ? (
+        ) : state.hosts.length === 0 ? (
           <p {...stylex.props(styles.bandNote)}>
             {t(
               'settings.gitHosts.empty',
@@ -807,8 +1095,8 @@ export function MachineGitHostsSection({
           </p>
         ) : (
           <div {...stylex.props(styles.list)}>
-            {hosts.map((host) => {
-              const isBusy = probingId === host.id || removingId === host.id;
+            {state.hosts.map((host) => {
+              const isBusy = state.busyIds.has(host.id);
               return (
                 <div key={host.id} {...stylex.props(styles.row)}>
                   <div {...stylex.props(styles.rowMain)}>
@@ -843,9 +1131,7 @@ export function MachineGitHostsSection({
                       </span>
                       {host.account ? <span>@{host.account}</span> : null}
                       {host.serverVersion ? <span>GitLab {host.serverVersion}</span> : null}
-                      {host.sshHosts?.length ? (
-                        <span>SSH: {host.sshHosts.join(', ')}</span>
-                      ) : null}
+                      {host.sshHosts?.length ? <span>SSH: {host.sshHosts.join(', ')}</span> : null}
                     </div>
                     {host.lastError ? (
                       <p {...stylex.props(styles.rowError)}>{host.lastError}</p>
@@ -858,9 +1144,9 @@ export function MachineGitHostsSection({
                       size="mini"
                       disabled={isBusy}
                       aria-label={t('settings.gitHosts.test', 'Test connection')}
-                      onClick={() => void handleTestRow(host)}
+                      onClick={() => void state.testRow(host)}
                     >
-                      {probingId === host.id ? (
+                      {isBusy ? (
                         <Spinner size="small" />
                       ) : (
                         <PlugZap {...stylex.props(styles.icon12)} />
@@ -874,7 +1160,7 @@ export function MachineGitHostsSection({
                       icon
                       disabled={isBusy}
                       aria-label={t('common.edit', 'Edit')}
-                      onClick={() => openEditDialog(host)}
+                      onClick={() => setEditorInitial(makeDraftFromHost(host))}
                     >
                       <Pencil {...stylex.props(styles.icon12)} />
                     </Button>
@@ -886,7 +1172,7 @@ export function MachineGitHostsSection({
                         icon
                         disabled={isBusy}
                         aria-label={t('common.remove', 'Remove')}
-                        onClick={() => void handleRemoveRow(host)}
+                        onClick={() => void state.removeRow(host)}
                       >
                         <Trash2 {...stylex.props(styles.icon12)} />
                       </Button>
@@ -899,337 +1185,13 @@ export function MachineGitHostsSection({
         )}
       </section>
 
-      {editorDraft ? (
-        <Dialog.Root
-          open
-          onOpenChange={(open) => {
-            if (!open && !savingDraft && !testingDraft) {
-              setEditorDraft(null);
-              setDraftTestResult(null);
-              setFormError(null);
-            }
-          }}
-        >
-          <Dialog.Content style={{ width: 'min(540px, 94dvw)', maxWidth: 'none' }}>
-            <Dialog.Header>
-              <Dialog.Title>
-                {editorDraft.editingId
-                  ? t('settings.gitHosts.editTitle', 'Edit GitLab host')
-                  : t('settings.gitHosts.addTitle', 'Add self-hosted GitLab')}
-              </Dialog.Title>
-              <Dialog.Description>
-                {t(
-                  'settings.gitHosts.dialogDescription',
-                  'Stored locally on this machine. Credentials never sync to the cloud or leave the machine.'
-                )}
-              </Dialog.Description>
-            </Dialog.Header>
-
-            <form
-              onSubmit={(event) => {
-                event.preventDefault();
-                void handleSaveDraft();
-              }}
-            >
-              <div {...stylex.props(styles.dialogBody)}>
-                {editorDraft.calloutHint ? (
-                  <FormMessage tone="warning">{editorDraft.calloutHint}</FormMessage>
-                ) : null}
-                {formError ? <FormMessage tone="error">{formError}</FormMessage> : null}
-
-                {draftTestResult ? (
-                  <div
-                    role="status"
-                    {...stylex.props(
-                      styles.testBanner,
-                      draftTestResult.ok ? styles.testOk : styles.testFail
-                    )}
-                  >
-                    {draftTestResult.ok ? (
-                      <CheckCircle2 {...stylex.props(styles.icon14)} />
-                    ) : (
-                      <XCircle {...stylex.props(styles.icon14)} />
-                    )}
-                    <span>
-                      {draftTestResult.ok
-                        ? t(
-                            'settings.gitHosts.testOkDetail',
-                            'Connected{{account}}{{version}} ({{api}}).',
-                            {
-                              account: draftTestResult.account
-                                ? ` as @${draftTestResult.account}`
-                                : '',
-                              version: draftTestResult.serverVersion
-                                ? ` · GitLab ${draftTestResult.serverVersion}`
-                                : '',
-                              api:
-                                draftTestResult.graphqlSupported === false ? 'REST v4' : 'GraphQL',
-                            }
-                          )
-                        : (draftTestResult.error ??
-                          t('settings.gitHosts.testFailed', 'Connection test failed.'))}
-                    </span>
-                  </div>
-                ) : null}
-
-                <Field
-                  label={t('settings.gitHosts.urlLabel', 'GitLab URL')}
-                  hint={t(
-                    'settings.gitHosts.urlHint',
-                    'Supports custom ports and relative subpaths, e.g. https://git.corp.internal or https://corp.com/gitlab.'
-                  )}
-                >
-                  <Input
-                    value={editorDraft.baseUrl}
-                    disabled={Boolean(editorDraft.editingId)}
-                    placeholder="https://git.corp.internal"
-                    onChange={(event) =>
-                      setEditorDraft((prev) =>
-                        prev ? { ...prev, baseUrl: event.target.value } : prev
-                      )
-                    }
-                  />
-                </Field>
-
-                <Field label={t('settings.gitHosts.nameLabel', 'Display name (optional)')}>
-                  <Input
-                    value={editorDraft.displayName}
-                    placeholder={t('settings.gitHosts.namePlaceholder', 'Company GitLab')}
-                    onChange={(event) =>
-                      setEditorDraft((prev) =>
-                        prev ? { ...prev, displayName: event.target.value } : prev
-                      )
-                    }
-                  />
-                </Field>
-
-                <Field
-                  label={t('settings.gitHosts.authModeField', 'Authentication mode')}
-                  hint={t(
-                    'settings.gitHosts.authModeHint',
-                    'Auto checks stored PAT, environment variable, then local glab CLI configuration.'
-                  )}
-                >
-                  <Select.Root
-                    value={editorDraft.authMode}
-                    onValueChange={(value) => {
-                      if (!value) return;
-                      setEditorDraft((prev) =>
-                        prev ? { ...prev, authMode: value as GitHostAuthMode } : prev
-                      );
-                    }}
-                  >
-                    <Select.Trigger>
-                      <Select.Value />
-                    </Select.Trigger>
-                    <Select.Content>
-                      <Select.Item value="auto">
-                        {t('settings.gitHosts.authAuto', 'Auto (PAT → Env → glab CLI)')}
-                      </Select.Item>
-                      <Select.Item value="pat">
-                        {t('settings.gitHosts.authPat', 'Personal Access Token (PAT)')}
-                      </Select.Item>
-                      <Select.Item value="env">
-                        {t('settings.gitHosts.authEnv', 'Environment Variable')}
-                      </Select.Item>
-                      <Select.Item value="cli">
-                        {t('settings.gitHosts.authCli', 'Local glab CLI')}
-                      </Select.Item>
-                    </Select.Content>
-                  </Select.Root>
-                </Field>
-
-                {editorDraft.authMode === 'auto' || editorDraft.authMode === 'pat' ? (
-                  <Field
-                    label={t('settings.gitHosts.tokenLabel', 'Personal Access Token (write-only)')}
-                    hint={t(
-                      'settings.gitHosts.tokenHint',
-                      'Needs read_api scope to observe Merge Requests and pipeline status. Saved with 0600 permissions on this machine.'
-                    )}
-                  >
-                    <Input
-                      type="password"
-                      autoComplete="off"
-                      value={editorDraft.token}
-                      placeholder={
-                        editorDraft.hasExistingToken && !editorDraft.clearToken
-                          ? t(
-                              'settings.gitHosts.tokenKeepPlaceholder',
-                              '•••••••• (leave blank to keep stored token)'
-                            )
-                          : 'glpat-...'
-                      }
-                      onChange={(event) =>
-                        setEditorDraft((prev) =>
-                          prev ? { ...prev, token: event.target.value, clearToken: false } : prev
-                        )
-                      }
-                    />
-                    {editorDraft.hasExistingToken ? (
-                      <div {...stylex.props(styles.tokenBar)}>
-                        <span>
-                          {editorDraft.clearToken
-                            ? t(
-                                'settings.gitHosts.tokenWillClear',
-                                'Stored token will be cleared on save.'
-                              )
-                            : t(
-                                'settings.gitHosts.tokenStored',
-                                'A token is currently stored on this machine.'
-                              )}
-                        </span>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="mini"
-                          onClick={() =>
-                            setEditorDraft((prev) =>
-                              prev ? { ...prev, clearToken: !prev.clearToken, token: '' } : prev
-                            )
-                          }
-                        >
-                          {editorDraft.clearToken
-                            ? t('settings.gitHosts.undoClearToken', 'Keep token')
-                            : t('settings.gitHosts.clearToken', 'Clear stored token')}
-                        </Button>
-                      </div>
-                    ) : null}
-                  </Field>
-                ) : null}
-
-                {editorDraft.authMode === 'auto' || editorDraft.authMode === 'env' ? (
-                  <Field
-                    label={t('settings.gitHosts.envVarLabel', 'Custom env var (optional)')}
-                    hint={t(
-                      'settings.gitHosts.envVarHint',
-                      'Defaults to GITLAB_TOKEN / GL_TOKEN when GITLAB_HOST matches.'
-                    )}
-                  >
-                    <Input
-                      value={editorDraft.envVar}
-                      placeholder="CORP_GITLAB_TOKEN"
-                      onChange={(event) =>
-                        setEditorDraft((prev) =>
-                          prev ? { ...prev, envVar: event.target.value } : prev
-                        )
-                      }
-                    />
-                  </Field>
-                ) : null}
-
-                <CollapsibleSection
-                  title={t('settings.gitHosts.advancedTitle', 'Advanced (SSH aliases & TLS)')}
-                  count={advancedCount}
-                  defaultOpen={advancedCount > 0 || Boolean(editorDraft.calloutHint)}
-                >
-                  <Field
-                    label={t('settings.gitHosts.sshHostsLabel', 'SSH host aliases')}
-                    hint={t(
-                      'settings.gitHosts.sshHostsHint',
-                      'Comma-separated SSH hostnames or ~/.ssh/config aliases that map to this instance (e.g. git-ssh.corp.internal, corp-gl).'
-                    )}
-                  >
-                    <Input
-                      value={editorDraft.sshHostsRaw}
-                      placeholder="git-ssh.corp.internal, gitlab-corp"
-                      onChange={(event) =>
-                        setEditorDraft((prev) =>
-                          prev ? { ...prev, sshHostsRaw: event.target.value } : prev
-                        )
-                      }
-                    />
-                  </Field>
-
-                  <Field
-                    label={t('settings.gitHosts.caFileLabel', 'Custom CA certificate file (PEM)')}
-                    hint={t(
-                      'settings.gitHosts.caFileHint',
-                      'Path on this machine to an enterprise root or intermediate CA bundle.'
-                    )}
-                  >
-                    <Input
-                      value={editorDraft.caFile}
-                      placeholder="/etc/ssl/certs/corp-root-ca.pem"
-                      onChange={(event) =>
-                        setEditorDraft((prev) =>
-                          prev ? { ...prev, caFile: event.target.value } : prev
-                        )
-                      }
-                    />
-                  </Field>
-
-                  <label {...stylex.props(styles.checkboxRow)}>
-                    <Checkbox
-                      checked={editorDraft.insecureSkipVerify}
-                      onCheckedChange={(checked) =>
-                        setEditorDraft((prev) =>
-                          prev ? { ...prev, insecureSkipVerify: Boolean(checked) } : prev
-                        )
-                      }
-                    />
-                    <span>
-                      {t(
-                        'settings.gitHosts.insecureSkipVerifyLabel',
-                        'Skip TLS certificate verification for this instance'
-                      )}
-                    </span>
-                  </label>
-                  {editorDraft.insecureSkipVerify ? (
-                    <FormMessage tone="warning">
-                      {t(
-                        'settings.gitHosts.insecureSkipVerifyWarning',
-                        'Disables HTTPS certificate verification for this host only. Prefer configuring a custom CA bundle whenever possible.'
-                      )}
-                    </FormMessage>
-                  ) : null}
-                </CollapsibleSection>
-              </div>
-
-              <Dialog.Footer>
-                <div {...stylex.props(styles.dialogFooterActions)}>
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="small"
-                    disabled={testingDraft || savingDraft}
-                    onClick={() => void handleTestDraft()}
-                  >
-                    {testingDraft ? (
-                      <Spinner size="small" />
-                    ) : (
-                      <PlugZap {...stylex.props(styles.icon12)} />
-                    )}
-                    {t('settings.gitHosts.test', 'Test connection')}
-                  </Button>
-                  <div {...stylex.props(styles.dialogFooterRight)}>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="small"
-                      disabled={savingDraft || testingDraft}
-                      onClick={() => {
-                        setEditorDraft(null);
-                        setDraftTestResult(null);
-                        setFormError(null);
-                      }}
-                    >
-                      {t('common.cancel', 'Cancel')}
-                    </Button>
-                    <Button
-                      type="submit"
-                      variant="primary"
-                      size="small"
-                      disabled={savingDraft || testingDraft}
-                    >
-                      {savingDraft ? <Spinner size="small" /> : null}
-                      {t('common.save', 'Save')}
-                    </Button>
-                  </div>
-                </div>
-              </Dialog.Footer>
-            </form>
-          </Dialog.Content>
-        </Dialog.Root>
+      {editorInitial ? (
+        <GitHostEditorDialog
+          initialDraft={editorInitial}
+          onClose={() => setEditorInitial(null)}
+          onTest={state.testDraft}
+          onSave={state.upsertHost}
+        />
       ) : null}
     </div>
   );
@@ -1278,7 +1240,7 @@ export function GitLabIntegrationPanel() {
   if (!resolvedMachine) {
     return (
       <section {...stylex.props(settingsRecordsCard)}>
-        <p {...stylex.props(styles.bandNote)} style={{ paddingTop: '12px' }}>
+        <p {...stylex.props(styles.bandNote, styles.bandNotePadded)}>
           {t(
             'settings.gitHosts.noMachines',
             'Connect a machine first to detect and configure GitLab hosts.'
@@ -1297,7 +1259,7 @@ export function GitLabIntegrationPanel() {
           onSelect={(id) => setSelectedMachineId(id as MachineId)}
         />
       ) : null}
-      <MachineGitHostsSection key={resolvedMachine.id} machine={resolvedMachine} flush />
+      <MachineGitHostsSection key={resolvedMachine.id} machine={resolvedMachine} />
     </div>
   );
 }

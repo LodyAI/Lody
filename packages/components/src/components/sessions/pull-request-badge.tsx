@@ -1,9 +1,4 @@
-import {
-  getSessionPullRequestLegacyFields,
-  parsePullRequestUrl,
-  type SessionPullRequestMeta,
-  type PrStatus,
-} from '@lody/shared';
+import type { SessionPullRequestMeta, PrStatus } from '@lody/shared';
 import type React from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { cn } from '@/lib/utils';
@@ -13,6 +8,7 @@ import {
   resolveGitHostPresentationFromUrl,
   type ChangeRequestStatusVisual,
 } from '@/lib/git-host-presentation';
+import { getPullRequestNumber } from '@/lib/session-github-state';
 import {
   themeDuration,
   themeEasing,
@@ -96,12 +92,7 @@ export const PullRequestBadge = ({
   const presentation = resolveGitHostPresentationFromUrl(pr.url);
   const statusMeta = presentation.getStatusVisual(pr.status ?? 'open');
   const Icon = statusMeta.icon;
-  const legacy = getSessionPullRequestLegacyFields(pr);
-  const parsed = parsePullRequestUrl(pr.url);
-  const prNumber =
-    typeof legacy.number === 'number' && Number.isFinite(legacy.number)
-      ? legacy.number
-      : (parsed?.number ?? null);
+  const prNumber = getPullRequestNumber(pr);
   const prLabel = prNumber ? presentation.formatNumber(prNumber) : presentation.shortLabel;
   const statusLabel = t(statusMeta.labelKey, statusMeta.labelFallback);
 

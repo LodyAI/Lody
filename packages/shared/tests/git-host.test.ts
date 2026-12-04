@@ -4,8 +4,8 @@ import {
   DEFAULT_GITLAB_BASE_URL,
   deriveGitHostInstanceId,
   extractUnmatchedRemoteHost,
-  formatPullRequestNumber,
   formatRemoteRepoLabel,
+  MachineGitHostControlOperationSchema,
   normalizeGitHostBaseUrl,
   normalizeRemoteRepoRef,
   normalizeUserGitHostUrl,
@@ -156,8 +156,14 @@ describe('git-host normalization and remote matching', () => {
         repoPath: 'org/sub/repo',
       })
     ).toBe('intra.corp.com/gitlab/org/sub/repo');
-    expect(formatPullRequestNumber('gitlab', 42)).toBe('!42');
-    expect(formatPullRequestNumber('github', 42)).toBe('#42');
+    expect(MachineGitHostControlOperationSchema.safeParse({ action: 'test' }).success).toBe(false);
+    expect(
+      MachineGitHostControlOperationSchema.safeParse({
+        action: 'test',
+        instanceId: 'gitlab.com',
+        input: { baseUrl: 'https://gitlab.com' },
+      }).success
+    ).toBe(false);
   });
 });
 

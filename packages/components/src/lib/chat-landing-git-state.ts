@@ -26,7 +26,6 @@ export type LocalProjectObservedGitState =
       totalCount: number;
       githubRepoFullName?: string | null;
       remoteRepo?: RemoteRepoRef | null;
-      unmatchedRemoteHost?: string | null;
       summaryOnly?: boolean;
     };
 

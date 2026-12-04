@@ -41,11 +41,19 @@ export type MachineGitHostSummary = GitHostInstanceConfig & {
   checkedAtMs?: number;
 };
 
-export type RemoteRepoRef = {
-  provider: GitHostKind;
+export type GitHubRepoRef = {
+  provider: 'github';
   baseUrl: string;
   repoPath: string;
 };
+
+export type GitLabRepoRef = {
+  provider: 'gitlab';
+  baseUrl: string;
+  repoPath: string;
+};
+
+export type RemoteRepoRef = GitHubRepoRef | GitLabRepoRef;
 
 export const DEFAULT_GITHUB_BASE_URL = 'https://github.com';
 export const DEFAULT_GITLAB_BASE_URL = 'https://gitlab.com';
@@ -115,10 +123,6 @@ export function normalizeRepoPathSegments(rawPath: string): string[] | null {
   return segments;
 }
 
-export function isValidRemoteRepoRef(value: unknown): value is RemoteRepoRef {
-  return normalizeRemoteRepoRef(value) !== undefined;
-}
-
 export function normalizeRemoteRepoRef(value: unknown): RemoteRepoRef | undefined {
   if (!value || typeof value !== 'object') return undefined;
   const record = value as Record<string, unknown>;
@@ -137,7 +141,7 @@ export function normalizeRemoteRepoRef(value: unknown): RemoteRepoRef | undefine
   };
 }
 
-export function githubRemoteRepoRef(repoFullName: string): RemoteRepoRef {
+export function githubRemoteRepoRef(repoFullName: string): GitHubRepoRef {
   return {
     provider: 'github',
     baseUrl: DEFAULT_GITHUB_BASE_URL,
@@ -145,7 +149,9 @@ export function githubRemoteRepoRef(repoFullName: string): RemoteRepoRef {
   };
 }
 
-export function isDefaultGitHubRemoteRepo(ref: RemoteRepoRef | null | undefined): boolean {
+export function isDefaultGitHubRemoteRepo(
+  ref: RemoteRepoRef | null | undefined
+): ref is GitHubRepoRef {
   return !!ref && ref.provider === 'github' && ref.baseUrl.toLowerCase() === DEFAULT_GITHUB_BASE_URL;
 }
 
@@ -467,7 +473,7 @@ export const DiscoveredGitHostCandidateSchema = z
   .strict();
 export type DiscoveredGitHostCandidate = z.infer<typeof DiscoveredGitHostCandidateSchema>;
 
-export const MachineGitHostControlOperationSchema = z.discriminatedUnion('action', [
+export const MachineGitHostControlOperationSchema = z.union([
   z
     .object({
       action: z.literal('list'),
@@ -496,23 +502,36 @@ export const MachineGitHostControlOperationSchema = z.discriminatedUnion('action
   z
     .object({
       action: z.literal('test'),
-      instanceId: z.string().trim().min(1).max(256).optional(),
-      input: GitHostUpsertInputSchema.optional(),
+      instanceId: z.string().trim().min(1).max(256),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal('test'),
+      input: GitHostUpsertInputSchema,
     })
     .strict(),
 ]);
 export type MachineGitHostControlOperation = z.infer<typeof MachineGitHostControlOperationSchema>;
 
-export const MachineGitHostControlResultSchema = z
-  .object({
-    type: z.literal('machine/git-host-control'),
-    ok: z.boolean(),
-    hosts: z.array(MachineGitHostSummarySchema).optional(),
-    discovered: z.array(DiscoveredGitHostCandidateSchema).optional(),
-    host: MachineGitHostSummarySchema.optional(),
-    removed: z.boolean().optional(),
-    testResult: GitHostConnectionTestResultSchema.optional(),
-    error: z.string().optional(),
-  })
-  .strict();
+export const MachineGitHostControlResultSchema = z.discriminatedUnion('ok', [
+  z
+    .object({
+      type: z.literal('machine/git-host-control'),
+      ok: z.literal(true),
+      hosts: z.array(MachineGitHostSummarySchema).optional(),
+      discovered: z.array(DiscoveredGitHostCandidateSchema).optional(),
+      host: MachineGitHostSummarySchema.optional(),
+      removed: z.boolean().optional(),
+      testResult: GitHostConnectionTestResultSchema.optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('machine/git-host-control'),
+      ok: z.literal(false),
+      error: z.string().min(1),
+    })
+    .strict(),
+]);
 export type MachineGitHostControlResult = z.infer<typeof MachineGitHostControlResultSchema>;

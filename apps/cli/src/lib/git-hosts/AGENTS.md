@@ -1,0 +1,48 @@
+# Machine-Scoped Git Hosts (`src/lib/git-hosts/`)
+
+`CLAUDE.md` is a symlink to this file. Edit `AGENTS.md` only.
+
+Machine-local persistence, credential resolution, auto-discovery, and TLS-aware
+GitLab API transport for `gitlab.com` and self-hosted GitLab instances.
+Cross-module architecture lives in
+[git-hosts architecture](../../../../../.agents/docs/git-hosts.md).
+
+## Public surface
+
+External callers import only from `index.ts` (`GitHostService`,
+`getDefaultGitHostService`, `disposeDefaultGitHostService`,
+`handleMachineGitHostControl`, and public types). Keep `GitHostStore` and
+`GitLabTransport` private behind `GitHostService`; do not re-export internal
+helpers or create cycles between `service.ts`, `host-store.ts`, `discovery.ts`,
+and `gitlab-transport.ts`.
+
+## Invariants
+
+- **Secrets stay strictly machine-local and write-only.** Persist non-secret host
+  metadata in `~/.lody/git-hosts.json` and personal access tokens separately in
+  `~/.lody/git-host-credentials.json` with `0600` permissions via
+  `writePrivateCredentialFile`. Never write tokens into Loro documents, log
+  output, product-cloud requests, or `machine/git-host-control` responses.
+  `listDescriptors()` must never read `git-host-credentials.json`.
+- **No product-cloud coupling.** GitLab and self-hosted Git hosts execute
+  directly from the machine daemon and never depend on `CloudPort` or hosted
+  GitHub webhook association; local-only and cloud builds behave identically.
+- **Per-instance TLS isolation and disposal.** Isolate custom `caFile` bundles
+  and `insecureSkipVerify` to per-instance undici `Agent` dispatchers cached by
+  `(caFile, mtimeMs, insecureSkipVerify)`; never mutate process-global TLS
+  settings. Clear an instance's cached dispatcher and fallback state on
+  `upsertInstance` and `removeInstance`. Every `GitHostService` owner must call
+  `dispose()` on shutdown (`LodyFleet.finishGlobalShutdownOnce()`, CLI
+  `lody git-host` commands, and tests).
+- **Scoped GraphQL → REST v4 fallback.** Latch REST v4 fallback per instance
+  only on GraphQL schema incompatibility or disabled endpoints (`404`/`405`),
+  never on transient `403`, `429`, or network failures.
+- **Stable non-secret credential scopes.** Derive `credentialScope` from
+  instance identity and `/api/v4/user` numeric ID (`gitlab:<id>:user:<uid>` or
+  `gitlab:<id>:unidentified`) with a single `gitlab:` prefix, never from token
+  bytes; `/api/v4/user` failures must degrade to `:unidentified` rather than
+  treating the token as unusable.
+- **Bounded discovery probes.** Candidate probing must enforce both a per-probe
+  timeout and an overall `AbortSignal` deadline well under the 35 s machine RPC
+  timeout, and classify TLS failures via structured error codes before message
+  heuristics.
