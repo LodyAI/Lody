@@ -73,6 +73,8 @@ export interface NativeEncryptedWorkspaceOptions {
   readonly machineId?: string;
   /** Runs `retry` after `delayMs` and returns its cancellation; a timer by default. */
   readonly scheduleRetry?: (retry: () => void, delayMs: number) => () => void;
+  /** An attempt to configure the content remote failed; it is retried on the backoff. */
+  readonly onRemoteConfigureFailure?: (error: unknown) => void;
   /**
    * `false` makes live rooms read over SSE (`LODY_LORO_STREAMS_WS_ENABLED` off, see
    * `isNativeLoroStreamsWebSocketEnabled`); otherwise the engine keeps its WebSocket default.
@@ -111,10 +113,13 @@ export const NATIVE_ENCRYPTED_SNAPSHOT_POLICY = {
 
 /**
  * An unconfigured remote (no content token yet: offline, or a refused grant) is
- * retried on this backoff while attached, doubling up to five minutes.
+ * retried on this backoff while attached, doubling up to 30 seconds. Nothing
+ * else signals that the network is back, and until the remote is configured
+ * nothing uploads or pulls, so a longer wait would hold every offline write
+ * for minutes after reconnecting. Each attempt is one token request.
  */
 const REMOTE_RETRY_FIRST_MS = 1_000;
-const REMOTE_RETRY_MAX_MS = 5 * 60_000;
+const REMOTE_RETRY_MAX_MS = 30_000;
 const timerRetry = (retry: () => void, delayMs: number) => {
   const timer = setTimeout(retry, delayMs);
   timer.unref?.();
@@ -490,7 +495,10 @@ export async function attachNativeEncryptedWorkspace(
     if (options.webSocket === false) await client.setLiveTransport(workspaceId, { mode: 'sse' });
     recordNativeNamespace(workspaceId, options.webSocket === false ? 'sse' : 'engine-default');
     if (!closed) slot ??= await serveTokens(client, workspaceId, options.contentToken, mayWrite);
-    if (!closed && !remoteConfigured) await configureContentRemote().catch(() => {});
+    if (!closed && !remoteConfigured)
+      await configureContentRemote().catch((error: unknown) =>
+        options.onRemoteConfigureFailure?.(error)
+      );
     if (!closed && remoteConfigured)
       interest ??= holdLiveRooms().catch(() => {
         interest = undefined;
