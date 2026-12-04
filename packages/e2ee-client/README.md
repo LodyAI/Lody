@@ -211,8 +211,10 @@ device entry's `deviceId`).
 Member invitations are already `version: 2` (formats-v1 §18.1): `endorser` is the inviting
 device's deviceId and the composite control signature covers `MemberOfferBodyV2`, including
 the inviter's latest verified checkpoint. `verifyMemberOffer` checks it against the control key
-the verified ledger holds for that deviceId. The genesis record travels beside the signed body,
-checked against `genesisHash`: joining needs it, and relay previews omit it.
+the verified ledger holds for that deviceId. Shared links carry neither the signature nor the
+genesis record; a joining device takes the record from the relay's invitation preview and uses
+it only through `memberOfferWithGenesis`, which requires its record hash to equal the link's
+`genesisHash`. The credential binding and the ledger origin use that checked record.
 
 Every admission carries the joining device's off-ledger evidence (formats-v1 §5) instead
 of an inline proof:

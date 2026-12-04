@@ -38,13 +38,12 @@ export function readMemberOffer(token: string): E2eeMemberOffer | null {
   const value = new URLSearchParams(fragment).get('e2ee');
   return value ? parseMemberOffer(value, token) : null;
 }
-/** Public invitation pins only (formats-v1 §18.1). Endorsements stay on relay requests
- * for approvers. The genesis record rides along when present: joining needs those bytes. */
+/** Public invitation pins only (formats-v1 §18.1): no endorsement and no genesis record,
+ * which a joiner takes from the preview and checks against `genesisHash`. */
 export const publicMemberOffer = (offer: E2eeMemberOffer): Omit<E2eeMemberOffer, 'signature'> => ({
   version: offer.version,
   workspaceId: offer.workspaceId,
   genesisHash: offer.genesisHash,
-  ...(offer.genesisRecordHex === undefined ? {} : { genesisRecordHex: offer.genesisRecordHex }),
   endorser: offer.endorser,
   token: offer.token,
   mode: offer.mode,

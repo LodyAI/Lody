@@ -40,7 +40,6 @@ const offer: E2eeMemberOffer = {
   version: 2,
   workspaceId: 'team',
   genesisHash: '11'.repeat(32),
-  genesisRecordHex: 'abcd',
   endorser: '22'.repeat(32),
   token: '33'.repeat(32),
   mode: 'link',
@@ -285,9 +284,13 @@ describe('encrypted team joining', () => {
   );
   it('shows saved request progress after a lost submit response without another consent request', async () => {
     let saved = false;
+    // The link carries only the genesis hash; the join uses the preview's verified record.
+    const link = { ...offer, genesisHash: ledgerVector.anchor };
+    const joined: unknown[] = [];
     const runtime = {
-      pendingMemberJoin: async () => (saved ? { offer, requestId: 'original' } : null),
-      prepareMemberJoin: async () => {
+      pendingMemberJoin: async () => (saved ? { offer: link, requestId: 'original' } : null),
+      prepareMemberJoin: async (value: unknown) => {
+        joined.push(value);
         saved = true;
         throw new Error('lost acknowledgement');
       },
@@ -295,13 +298,14 @@ describe('encrypted team joining', () => {
     };
     await render(
       <E2eeMemberJoin
-        offer={offer}
+        offer={link}
         runtime={runtime}
         accountId="account"
         emailVerified
         preview={{
           status: 'available',
-          offer,
+          offer: link,
+          genesisRecordHex: ledgerVector.records[0]!.hex,
           workspaceName: 'Team',
           workspaceSlug: 'team',
           recipientEmailMasked: null,
@@ -316,6 +320,7 @@ describe('encrypted team joining', () => {
     await act(async () => button('e2ee.team.submit').click());
     await settle();
     expect(saved).toBe(true);
+    expect(joined).toEqual([{ ...link, genesisRecordHex: ledgerVector.records[0]!.hex }]);
     expect(container.textContent).toContain('e2ee.team.waitingApproval');
     expect(container.querySelector('[aria-current="step"]')?.getAttribute('data-join-step')).toBe(
       'approval'
@@ -881,16 +886,64 @@ describe('encrypted team joining', () => {
     expect(sameMemberOffer(offer, changed)).toBe(false);
     expect(sameMemberOffer(changed, offer)).toBe(false);
   });
-  it.each([2049, 8192])('accepts a %i-byte genesis through link and desktop handoff', (size) => {
+  it('refuses to join with a preview genesis record that does not hash to the link pin', async () => {
+    const link = { ...offer, genesisHash: ledgerVector.anchor };
+    let prepared = false;
+    const runtime = {
+      pendingMemberJoin: async () => null,
+      prepareMemberJoin: async () => {
+        prepared = true;
+        return { requestId: 'request', state: 'pending' as const };
+      },
+      claimMemberJoin: async () => ({ state: 'pending', ready: false }),
+    };
+    const genesis = ledgerVector.records[0]!.hex;
+    for (const tampered of [
+      ledgerVector.records[1]!.hex,
+      genesis.slice(0, 200) + (genesis[200] === '0' ? '1' : '0') + genesis.slice(201),
+      undefined,
+    ]) {
+      await render(
+        <E2eeMemberJoin
+          offer={link}
+          runtime={runtime}
+          accountId="account"
+          emailVerified
+          preview={{
+            status: 'available',
+            offer: link,
+            ...(tampered === undefined ? {} : { genesisRecordHex: tampered }),
+            workspaceName: 'Team',
+            workspaceSlug: 'team',
+            recipientEmailMasked: null,
+            matchesRecipient: null,
+          }}
+          onSignInRequested={() => {}}
+          onEmailVerificationRequested={() => {}}
+          onWorkspaceRequested={() => {}}
+          onHomeRequested={() => {}}
+        />
+      );
+      await act(async () => button('e2ee.team.submit').click());
+      await settle();
+      expect(prepared).toBe(false);
+      expect(container.textContent).toContain('e2ee.team.retryOriginal');
+    }
+  });
+  it('keeps links compact: no genesis record or endorsement even for the largest invitation', () => {
     const large = {
       ...offer,
-      genesisRecordHex: 'ab'.repeat(size),
+      genesisRecordHex: 'ab'.repeat(8192),
+      signature: 'cd'.repeat(3405),
       workspaceId: 'a'.repeat(128),
       expiresAt: Number.MAX_SAFE_INTEGER,
     };
-    expect(parseMemberOffer(JSON.stringify(large))).toEqual(large);
+    const { genesisRecordHex: _record, signature: _signature, ...pins } = large;
+    const path = memberJoinPath(large);
+    expect(path.length).toBeLessThan(1024);
+    expect(parseMemberOffer(decodeURIComponent(path.slice(path.indexOf('=') + 1)))).toEqual(pins);
     expect(resolveDesktopInviteDeepLinkPath(desktopMemberJoinLink(large))).toBe(
-      memberJoinPath(large)
+      memberJoinPath(pins)
     );
   });
   it.each([

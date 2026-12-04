@@ -8,8 +8,8 @@ export type E2eeMemberOffer = {
   version: 2;
   workspaceId: string;
   genesisHash: string;
-  /** Canonical genesis record, checked against `genesisHash`; joining requires it. Relay
-   * previews omit it. */
+  /** Canonical genesis record. Shared links and previews omit it (formats-v1 §18.1); a
+   * joining device takes it from the preview reply and checks it against `genesisHash`. */
   genesisRecordHex?: string;
   endorser: string;
   token: string;
@@ -69,6 +69,9 @@ export type E2eeMemberReplies = {
         workspaceName: string;
         workspaceSlug: string | null;
         offer: E2eeMemberOffer;
+        /** The workspace's canonical genesis record (lowercase hex). Unverified relay data:
+         * a joiner uses it only after its record hash equals the link's `genesisHash`. */
+        genesisRecordHex?: string;
         recipientEmailMasked: string | null;
         matchesRecipient: boolean | null;
       };
