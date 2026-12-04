@@ -37,11 +37,8 @@ and file responsibilities: [../README.md](../README.md).
 - INVARIANT: agent PATH merges keep the session's `gh` shim dir first
   ([note](../../../../../.agents/notes/implemented/bug-fix/2026-09-26-gh-shim-broker-and-path.md)).
 
-- Managed-credential and help `gh` attempts run under redirected XDG directories.
-  They must never execute a version-manager shim there: a mise shim installs into
-  the temporary directory and prunes the user's real shims. The wrapper runs the
-  binary `mise which gh` reports for the user's own environment, and fails the
-  attempt when it cannot resolve one.
+- Isolated `gh` attempts never execute a mise shim; they run the binary mise
+  resolves ([note](../../../../../.agents/notes/implemented/bug-fix/2026-12-04-gh-isolated-mise-shim.md)).
 
 - Local projects/worktrees and locally resolved Members use native Git/GitHub
   auth. Never enroll them on refresh; pin `repositoryCheckout` through archive/restore.
