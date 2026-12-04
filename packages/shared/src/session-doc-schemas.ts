@@ -456,6 +456,8 @@ const sessionAcpRuntimeConfigDocSchema = schema.LoroMap(
       schema.LoroMap({
         name: schema.String(),
         description: schema.String({ required: false }),
+        kind: schema.String<'command' | 'skill'>({ required: false }),
+        inputHint: schema.String({ required: false }),
       }),
       undefined,
       { required: false }

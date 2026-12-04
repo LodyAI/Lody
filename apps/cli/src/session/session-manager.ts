@@ -74,7 +74,10 @@ import {
   type ImageGenerationBeginEvent,
   type ImageGenerationEndEvent,
 } from '@/agent/agent-client';
-import { RequestPermissionRequest, RequestPermissionResponse } from '@agentclientprotocol/sdk';
+import type {
+  RequestPermissionRequest,
+  RequestPermissionResponse,
+} from '@/agent/drivers/protocol-driver';
 import { TerminalManager } from './terminal-manager';
 import { resolveACPProcessLaunchAsync } from '@/agent/setting';
 import {

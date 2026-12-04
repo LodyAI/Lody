@@ -46,6 +46,8 @@ import { MachineDocument, SessionDocument, type LoroDocumentManager } from '../s
 import type { SessionActivePresencePhase } from '../src/lib/loro/session-active-presence';
 import { MessageHandler } from '../src/lib/message-handler';
 import { MessageProcessor } from '../src/lib/message-processor';
+import { asAgentWireSessionId } from '@lody/shared/agent-domain';
+import { AgentPromptRejectedBeforeInsertError } from '../src/agent/runtime/session-runtime';
 import { InboxExecutionRejected } from '../src/orchestration/inbox/admission-failure';
 import { LodyOperationCoordinator } from '../src/orchestration/operation-coordinator';
 import { LodyOperationStore } from '../src/orchestration/operation-store';
@@ -4214,6 +4216,65 @@ describe('Operation Inbox execution boundary', () => {
       await f.service.drainInboxExecutions();
     } finally {
       delivered.resolve();
+      await f.close();
+    }
+  });
+
+  it('projects provably rejected_before_insert V2 prompts as not_submitted and acp_auth_required without marking transport disconnected', async () => {
+    const f = inboxExecutionFixture(async () => ({ stopReason: 'end_turn' }));
+    const outcomes: TurnOutcomeFact[] = [];
+    const batchStatuses: string[] = [];
+    const finalBatchStatusRecorded = createDeferred<void>();
+    const apply = f.doc.sessionData.commands.applyHistoryAction.bind(f.doc.sessionData.commands);
+    vi.spyOn(f.doc.sessionData.commands, 'applyHistoryAction').mockImplementation(
+      async (action) => {
+        if (action.kind === 'operation-batch-status') {
+          batchStatuses.push(action.status);
+          if (action.status !== 'submitted') finalBatchStatusRecorded.resolve();
+        }
+        return await apply(action);
+      }
+    );
+    f.deps.turnFinalization.onTurnOutcome = async (fact) => {
+      outcomes.push(fact);
+    };
+    const authErr = new AgentPromptRejectedBeforeInsertError({
+      sessionId: asAgentWireSessionId('acp-v2-auth'),
+      code: -32000,
+      reason: 'Authentication required',
+      isAuthRequired: true,
+    });
+    Object.assign(f.client, {
+      getProtocolVersion: () => 2,
+      prompt: async (
+        _sessionId: string,
+        _blocks: unknown[],
+        options?: { onSubmissionOutcome?: (outcome: unknown) => void }
+      ) => {
+        options?.onSubmissionOutcome?.({
+          status: 'rejected_before_insert',
+          code: -32000,
+          reason: 'Authentication required',
+          isAuthRequired: true,
+        });
+        throw authErr;
+      },
+    });
+    try {
+      f.add('auth-fail-batch', 0, ['human-input']);
+      await f.accept();
+      await f.service.continueSession(f.message, {
+        notificationAudience: { kind: 'user' },
+      });
+      await finalBatchStatusRecorded.promise;
+
+      expect(batchStatuses).toEqual(['submitted', 'not_submitted']);
+      expect(outcomes).toContainEqual(
+        expect.objectContaining({
+          outcome: { kind: 'failed', code: 'acp_auth_required' },
+        })
+      );
+    } finally {
       await f.close();
     }
   });

@@ -291,10 +291,14 @@ export const SorbetHostSettingsSchema = z
     network: SorbetHostSettingsNetworkSchema.optional(),
     approvalReviewer: SorbetHostSettingsModelRefSchema.optional(),
     defaultChildModel: SorbetHostSettingsModelRefSchema.optional(),
+    harnessFeedback: z.object({ enabled: z.boolean() }).strict().optional(),
   })
   .strict();
 export type SorbetHostSettings = z.infer<typeof SorbetHostSettingsSchema>;
 export type SorbetHostSettingsUpdate = SorbetHostSettings;
+const SorbetHostSettingsGetParamsSchema = z
+  .object({ includeHarnessFeedback: z.literal(true).optional() })
+  .strict();
 
 export const SorbetHostSettingsResultSchema = z.discriminatedUnion('type', [
   z
@@ -379,7 +383,10 @@ export const SorbetRemoteControlOperationSchema = z.discriminatedUnion('method',
     })
     .strict(),
   z
-    .object({ method: z.literal('sorbet/host-settings-get'), params: z.object({}).strict() })
+    .object({
+      method: z.literal('sorbet/host-settings-get'),
+      params: SorbetHostSettingsGetParamsSchema,
+    })
     .strict(),
   z
     .object({
@@ -578,7 +585,7 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('sorbet/host-settings-get'),
-    params: z.object({}).strict(),
+    params: SorbetHostSettingsGetParamsSchema,
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('sorbet/host-settings-update'),

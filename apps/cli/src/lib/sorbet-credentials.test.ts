@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentConfigId, MachineId } from '@lody/shared';
-import { SorbetProvidersResultSchema } from '@lody/shared/local-machine-rpc';
+import {
+  SorbetHostSettingsSchema,
+  SorbetProvidersResultSchema,
+} from '@lody/shared/local-machine-rpc';
 import { createSorbetCredentialsHandler } from './sorbet-credentials';
 
 const openSorbetControl = vi.hoisted(() => vi.fn());
@@ -269,27 +272,41 @@ describe('daemon Sorbet credentials', () => {
     });
   });
 
+  it('reports disabled feedback to opted-in clients on an unconfigured Host', async () => {
+    openSorbetControl.mockResolvedValue(control());
+    const handler = createSorbetCredentialsHandler(
+      { getAgentConfigForMachineLaunch: vi.fn() },
+      machine
+    );
+    expect(await handler.getHostSettings(true)).toEqual({ harnessFeedback: { enabled: false } });
+    expect(await handler.getHostSettings(false)).toEqual({});
+  });
+
   it('reads and patches Host settings through Sorbet control', async () => {
     const document = { getAgentConfigForMachineLaunch: vi.fn(async () => null) };
+    const settings = {
+      sandboxMode: 'workspace-write' as const,
+      harnessFeedback: { enabled: true },
+    };
     const instance = control({
       hostSettings: {
-        get: vi.fn(async () => ({ sandboxMode: 'workspace-write' })),
-        update: vi.fn(async (patch) => ({ sandboxMode: 'workspace-write', ...patch })),
+        get: async () => settings,
+        update: async (patch: Partial<typeof settings>) => ({ ...settings, ...patch }),
       },
     });
     openSorbetControl.mockResolvedValue(instance);
     const handler = createSorbetCredentialsHandler(document, machine);
 
-    expect(await handler.getHostSettings()).toEqual({ sandboxMode: 'workspace-write' });
-    const patch = { permissionModeCeiling: 'auto' as const };
-    expect(await handler.updateHostSettings(patch)).toEqual({
+    expect(await handler.getHostSettings(false)).toEqual({ sandboxMode: 'workspace-write' });
+    expect(await handler.updateHostSettings({})).toEqual({ sandboxMode: 'workspace-write' });
+    expect(SorbetHostSettingsSchema.parse(await handler.getHostSettings(true))).toEqual(settings);
+    const patch = SorbetHostSettingsSchema.parse({ harnessFeedback: { enabled: false } });
+    expect(SorbetHostSettingsSchema.parse(await handler.updateHostSettings(patch))).toEqual({
       sandboxMode: 'workspace-write',
-      permissionModeCeiling: 'auto',
+      harnessFeedback: { enabled: false },
     });
     expect(document.getAgentConfigForMachineLaunch).not.toHaveBeenCalled();
-    expect(instance.hostSettings.get).toHaveBeenCalledWith({ signal: undefined });
-    expect(instance.hostSettings.update).toHaveBeenCalledWith(patch, { signal: undefined });
-    expect(instance.close).toHaveBeenCalledTimes(2);
+    expect(instance.close).toHaveBeenCalledTimes(4);
   });
 
   it('closes control after an operation failure', async () => {
