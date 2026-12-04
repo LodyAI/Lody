@@ -84,6 +84,7 @@ const mounted = vi.hoisted(() => ({
   selected: '',
   create: async (_config: unknown) => {},
   retry: async (_id: string) => {},
+  probe: async () => ({ success: true }),
   authTargets: [] as MachineAcpAuthenticationArgs[],
   /** The rows a machine published into its Machine Flock, keyed by machine id. */
   rowsByMachineId: {} as Record<string, unknown>,
@@ -220,7 +221,7 @@ vi.mock('@/atoms/agents', async () => {
 });
 
 vi.mock('@/hooks/use-refresh-machine-acp-capabilities', () => ({
-  useRefreshMachineAcpCapabilities: () => async () => ({ success: true }),
+  useRefreshMachineAcpCapabilities: () => () => mounted.probe(),
 }));
 
 vi.mock('@/components/harness/device-capabilities', () => ({
@@ -668,6 +669,7 @@ describe('original provider onboarding', () => {
     });
     mounted.configs = [];
     mounted.authTargets = [];
+    mounted.probe = async () => ({ success: true });
     harness.reset();
     harness.select(machineId);
     harness.finish();
@@ -990,5 +992,215 @@ describe('original provider onboarding', () => {
     expect(getHarness().authenticationStatus).toBe('ready');
     expect(getHarness().credentials).toEqual({});
     expect(mounted.configs).toEqual([]);
+  });
+  it.each([false, true])(
+    'creates a custom endpoint on the pending identity without builtin auth (probe failure=%s)',
+    async (probeFails) => {
+      const createdTasks: AgentConfigMeta[] = [];
+      const saved: Array<{ machineId: string; configId: string }> = [];
+      let endpoint:
+        | { id: string; name: string; protocol: string; baseUrl: string; models: [] }
+        | undefined;
+      const method = {
+        id: 'custom-gateway-key',
+        providerId: 'gateway-first-run',
+        providerName: 'First Gateway',
+        type: 'api_key' as const,
+        name: 'Gateway key',
+        isCustom: true,
+      };
+      store.set(activeWorkspaceRuntimeAtom, {
+        ...runtime,
+        requestLocalSorbetCredentials: async () => ({
+          type: 'sorbet/credentials-list',
+          credentials: [],
+          authenticationMethods: endpoint ? [method] : [],
+        }),
+        requestLocalSorbetProviders: async (
+          target: string,
+          request: {
+            method: string;
+            params: {
+              configId: string;
+              provider?: { name: string; protocol: string; baseUrl: string };
+            };
+          }
+        ) => {
+          if (request.method === 'sorbet/providers-create') {
+            saved.push({ machineId: target, configId: request.params.configId });
+            endpoint = { id: method.providerId, ...request.params.provider!, models: [] };
+            return { type: request.method, provider: endpoint };
+          }
+          if (request.method === 'sorbet/providers-list')
+            return { type: request.method, providers: endpoint ? [endpoint] : [] };
+          return { type: 'sorbet/models-list', models: [] };
+        },
+      } as never);
+      mounted.create = async (value) => {
+        const config = value as AgentConfigMeta;
+        createdTasks.push(config);
+        store.set(setupsAtom, [
+          {
+            v: 1,
+            id: config.id,
+            machineId,
+            config,
+            status: 'awaiting-auth',
+            attempt: 1,
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ]);
+      };
+      mounted.probe = async () => {
+        if (probeFails) throw new Error('Synthetic probe unavailable');
+        return { success: true };
+      };
+      harness.rerunSetup();
+      await act(async () =>
+        root.render(
+          <Provider store={store}>
+            <Harness />
+          </Provider>
+        )
+      );
+      const add = Array.from(container.querySelectorAll('button')).find(
+        (button) => button.textContent?.trim() === 'Add endpoint'
+      );
+      expect(add?.disabled).toBe(false);
+      await act(async () => add?.click());
+      expect(createdTasks).toHaveLength(1);
+      const form = container.querySelector('form')!;
+      const inputs = form.querySelectorAll('input:not([type=hidden])');
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+        for (const [input, value] of [
+          [inputs[0], 'First Gateway'],
+          [inputs[inputs.length - 1], 'https://gateway.example.test/v1'],
+        ] as const) {
+          setter.call(input, value);
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+      });
+      await act(async () => form.requestSubmit());
+      expect(saved, container.textContent ?? '').toEqual([
+        { machineId, configId: createdTasks[0]!.id },
+      ]);
+      expect(container.textContent).toContain('First Gateway');
+      expect(mounted.configs).toEqual([]);
+      expect(mounted.authTargets).toEqual([]);
+      if (probeFails) {
+        expect(container.textContent).toContain('Endpoint saved');
+        expect(container.querySelector('form')).toBeNull();
+        const close = Array.from(container.querySelectorAll('button')).find(
+          (button) => button.textContent?.trim() === 'Close'
+        );
+        await act(async () => close?.click());
+        expect(saved).toHaveLength(1);
+      }
+      await act(async () =>
+        store.set(
+          setupsAtom,
+          store.get(setupsAtom).map((setup) => ({ ...setup, status: 'failed' as const }))
+        )
+      );
+      expect(container.textContent).toContain('First Gateway');
+      const edit = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="Edit First Gateway"]'
+      );
+      expect(edit?.disabled).toBe(false);
+      await act(async () => edit?.click());
+      expect(
+        container.querySelector<HTMLInputElement>('input[placeholder="Company gateway"]')?.value
+      ).toBe('First Gateway');
+      await act(async () =>
+        Array.from(container.querySelectorAll('button'))
+          .find((button) => button.textContent?.trim() === 'Cancel')
+          ?.click()
+      );
+      const retries: string[] = [];
+      mounted.retry = async (id) => {
+        retries.push(id);
+        store.set(
+          setupsAtom,
+          store.get(setupsAtom).map((setup) => ({ ...setup, status: 'awaiting-auth' as const }))
+        );
+      };
+      await act(async () =>
+        container
+          .querySelector<HTMLButtonElement>('button[aria-label="Refresh models for First Gateway"]')
+          ?.click()
+      );
+      expect(retries).toEqual([createdTasks[0]!.id]);
+      expect(createdTasks).toHaveLength(1);
+      const key = Array.from(container.querySelectorAll('button')).find(
+        (button) => button.textContent?.trim() === 'Add API key'
+      );
+      expect(key).toBeDefined();
+      await act(async () => key?.click());
+      expect(mounted.authTargets.at(-1)).toMatchObject({
+        machineId,
+        configId: createdTasks[0]!.id,
+        methodId: method.id,
+      });
+      await act(async () => harness.step(4));
+      const finish = Array.from(container.querySelectorAll('button')).find(
+        (button) => button.textContent?.trim() === 'Start building'
+      );
+      expect(finish?.disabled).toBe(true);
+    }
+  );
+  it('does not probe queued/verifying configs and discards an endpoint draft on machine switch', async () => {
+    const reads: string[] = [];
+    const writes: string[] = [];
+    store.set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      requestLocalSorbetProviders: async (target: string, request: { method: string }) => {
+        if (request.method === 'sorbet/providers-create') writes.push(target);
+        else reads.push(request.method);
+        return { type: request.method, providers: [], models: [] };
+      },
+    } as never);
+    const pending: ProviderSetupTask = {
+      v: 1,
+      id: lodyAgent.id,
+      machineId,
+      config: lodyAgent,
+      status: 'queued',
+      attempt: 1,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    store.set(setupsAtom, [pending]);
+    harness.rerunSetup();
+    await act(async () =>
+      root.render(
+        <Provider store={store}>
+          <Harness />
+        </Provider>
+      )
+    );
+    const add = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === 'Add endpoint'
+    );
+    await act(async () => add?.click());
+    expect(container.querySelector('form')).not.toBeNull();
+    await act(async () => store.set(setupsAtom, [{ ...pending, status: 'verifying' }]));
+    expect(reads).toEqual([]);
+    await act(async () => {
+      mounted.selected = otherMachineId;
+      mounted.machine = machine({
+        id: otherMachineId,
+        protocolCapabilities: { ...PLAINTEXT_DAEMON, providerSetup: 1 },
+      });
+      store.set(localMachineIdAtom, otherMachineId);
+      root.render(
+        <Provider store={store}>
+          <Harness />
+        </Provider>
+      );
+    });
+    expect(container.querySelector('form')).toBeNull();
+    expect(writes).toEqual([]);
   });
 });

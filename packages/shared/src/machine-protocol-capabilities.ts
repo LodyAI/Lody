@@ -88,6 +88,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   localProjectFileSearch: 'localProjectFileSearch',
   localProjectSkillsFingerprint: 'localProjectSkillsFingerprint',
   rpcSecretV2: 'rpcSecretV2',
+  sessionTitleRegeneration: 'sessionTitleRegeneration',
 } as const;
 
 export const PROJECT_FOLDER_SELECTION_PROTOCOL_VERSION = 1;
@@ -126,6 +127,7 @@ export const SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION = 3;
 export const SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION = SORBET_PROVIDERS_PROTOCOL_VERSION;
 /** `sorbet/host-settings-get`/`sorbet/host-settings-update` over Local Machine RPC. */
 export const SORBET_HOST_SETTINGS_PROTOCOL_VERSION = 1;
+export const SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION = 2;
 /** The encrypted feature path forwards the same machine-wide host-settings methods. */
 export const SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION = SORBET_HOST_SETTINGS_PROTOCOL_VERSION;
 /** Closed Sorbet management operations over encrypted payloads on ordinary workspace RPC. */
@@ -187,6 +189,8 @@ export const BUG_REPORT_CLIENT_LOG_PROTOCOL_VERSION = 1;
 export const LOCAL_PROJECT_FILE_SEARCH_PROTOCOL_VERSION = 1;
 /** `local-project/list-skills` / `list-global-skills` accept `knownFingerprint`. */
 export const LOCAL_PROJECT_SKILLS_FINGERPRINT_PROTOCOL_VERSION = 1;
+/** Daemon answers `session/generate-title` to draft a title from recent session history. */
+export const SESSION_TITLE_REGENERATION_PROTOCOL_VERSION = 1;
 
 type MachineProtocolCapabilityCarrier = {
   protocolCapabilities?: MachineProtocolCapabilities;
@@ -348,6 +352,8 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
   [MACHINE_PROTOCOL_CAPABILITIES.localProjectSkillsFingerprint]:
     LOCAL_PROJECT_SKILLS_FINGERPRINT_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.rpcSecretV2]: RPC_SECRET_V2_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.sessionTitleRegeneration]:
+    SESSION_TITLE_REGENERATION_PROTOCOL_VERSION,
 };
 
 /**
@@ -874,5 +880,15 @@ export function machineSupportsAndroidEmulatorShutdown(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.androidEmulatorShutdown,
     1
+  );
+}
+
+export function machineSupportsSessionTitleRegeneration(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.sessionTitleRegeneration,
+    SESSION_TITLE_REGENERATION_PROTOCOL_VERSION
   );
 }

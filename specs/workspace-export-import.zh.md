@@ -101,7 +101,7 @@ Flock 原始字节无法部分合并。两者每个 room 前都重新检查角�
 
 - CLI：`lody workspace export --out <file>` 和 `lody workspace import <file> [--dry-run] [--yes]`；
   不带 `--yes` 时先确认预演报告。
-- 桌面：设置 → 数据，仅 owner 和 admin：保存对话框导出；打开对话框选文件，查看预演后合并。
+- 桌面：设置 → 通用 → 导入 / 导出，仅 owner 和 admin：保存对话框导出；打开对话框选文件，查看预演后合并。
 - 实际工作在 Node 侧（一次性 CLI 或本地 daemon）；渲染进程只看到结果，看不到导入文件路径。
 
 ## Native 迁移

@@ -144,6 +144,8 @@ import type {
   SessionEditAndResendSpec,
   SessionForkResponse,
   SessionForkSpec,
+  SessionGenerateTitleResponse,
+  SessionGenerateTitleSpec,
   SessionId,
   SessionHistoryReadQuery,
   SessionSteerResponse,
@@ -200,9 +202,12 @@ import {
   SessionEditAndResendSpecSchema,
   SessionForkResponseSchema,
   SessionForkSpecSchema,
+  SessionGenerateTitleResponseSchema,
+  SessionGenerateTitleSpecSchema,
   SessionIdSchema,
   sessionEditAndResendFailure,
   sessionForkFailure,
+  sessionGenerateTitleFailure,
   SessionSteerResponseSchema,
   SessionGoalResponseSchema,
   SESSION_GOAL_ACTIONS,
@@ -351,6 +356,7 @@ export const LoroStreamsRpcMethodSchema = z.enum([
   'session/goal',
   'session/terminate',
   'session/fork',
+  'session/generate-title',
   'session/edit-and-resend',
   'session/dispatch-turn',
   'session/history-read',
@@ -769,6 +775,11 @@ export const LoroSessionForkRpcRequestSchema = BaseRpcRequestSchema.extend({
   params: SessionForkSpecSchema,
 }).strict();
 
+export const LoroSessionGenerateTitleRpcRequestSchema = BaseRpcRequestSchema.extend({
+  method: z.literal('session/generate-title'),
+  params: SessionGenerateTitleSpecSchema,
+}).strict();
+
 export const LoroSessionEditAndResendRpcRequestSchema = BaseRpcRequestSchema.extend({
   method: z.literal('session/edit-and-resend'),
   params: SessionEditAndResendSpecSchema,
@@ -984,6 +995,7 @@ export const LoroStreamsRpcRequestSchema = z.discriminatedUnion('method', [
   LoroSessionGoalRpcRequestSchema,
   LoroSessionTerminateRpcRequestSchema,
   LoroSessionForkRpcRequestSchema,
+  LoroSessionGenerateTitleRpcRequestSchema,
   LoroSessionEditAndResendRpcRequestSchema,
   LoroSessionDispatchTurnRpcRequestSchema,
   LoroSessionHistoryReadRpcRequestSchema,
@@ -1088,6 +1100,9 @@ export type LoroSessionWithdrawInputRpcRequest = z.infer<
 >;
 export type LoroSessionTerminateRpcRequest = z.infer<typeof LoroSessionTerminateRpcRequestSchema>;
 export type LoroSessionForkRpcRequest = z.infer<typeof LoroSessionForkRpcRequestSchema>;
+export type LoroSessionGenerateTitleRpcRequest = z.infer<
+  typeof LoroSessionGenerateTitleRpcRequestSchema
+>;
 export type LoroSessionEditAndResendRpcRequest = z.infer<
   typeof LoroSessionEditAndResendRpcRequestSchema
 >;
@@ -1883,6 +1898,7 @@ export type LoroMachineRpcResult =
   | SessionGoalResponse
   | SessionTerminateResponse
   | SessionForkResponse
+  | SessionGenerateTitleResponse
   | SessionEditAndResendResponse
   | SessionDispatchTurnResponse
   | SessionHistoryReadResponse
@@ -2113,6 +2129,16 @@ const toLegacyRpcErrorResponse = (
           '') as SessionForkResponse['targetSessionId'],
       },
       'INTERNAL_ERROR',
+      `${error.code}: ${error.message}`
+    );
+  }
+
+  if (method === 'session/generate-title') {
+    return sessionGenerateTitleFailure(
+      (cancelContext?.sessionId ?? '') as SessionGenerateTitleResponse['sessionId'],
+      error.code === LORO_STREAMS_RPC_ERROR_CODES.methodUnavailable
+        ? 'UNSUPPORTED'
+        : 'INTERNAL_ERROR',
       `${error.code}: ${error.message}`
     );
   }
@@ -2391,6 +2417,10 @@ const parseRpcSuccessResult = async (
   if (response.method === 'session/fork') {
     const parsed = SessionForkResponseSchema.safeParse(response.result);
     return parsed.success ? (parsed.data as SessionForkResponse) : null;
+  }
+  if (response.method === 'session/generate-title') {
+    const parsed = SessionGenerateTitleResponseSchema.safeParse(response.result);
+    return parsed.success ? (parsed.data as SessionGenerateTitleResponse) : null;
   }
   if (response.method === 'session/edit-and-resend') {
     const parsed = SessionEditAndResendResponseSchema.safeParse(response.result);
@@ -3873,6 +3903,19 @@ export class LoroStreamsMachineRpcClient {
     })) as SessionForkResponse | null;
   }
 
+  async requestSessionGenerateTitle(
+    options: SessionGenerateTitleSpec & { timeoutMs?: number }
+  ): Promise<SessionGenerateTitleResponse | null> {
+    return (await this.sendRequest({
+      method: 'session/generate-title',
+      timeoutMs: options.timeoutMs ?? 60_000,
+      params: {
+        sessionId: options.sessionId,
+        requestedByUserId: options.requestedByUserId,
+      },
+    })) as SessionGenerateTitleResponse | null;
+  }
+
   async requestSessionEditAndResend(
     options: SessionEditAndResendSpec & { timeoutMs?: number }
   ): Promise<SessionEditAndResendResponse | null> {
@@ -4605,6 +4648,11 @@ export class LoroStreamsMachineRpcClient {
           params: SessionForkSpec;
         }
       | {
+          method: 'session/generate-title';
+          timeoutMs: number;
+          params: SessionGenerateTitleSpec;
+        }
+      | {
           method: 'session/edit-and-resend';
           timeoutMs: number;
           params: SessionEditAndResendSpec;
@@ -4904,7 +4952,8 @@ export class LoroStreamsMachineRpcClient {
         args.method === 'session/cancel' ||
         args.method === 'session/live-status' ||
         args.method === 'session/withdraw-input' ||
-        args.method === 'session/terminate'
+        args.method === 'session/terminate' ||
+        args.method === 'session/generate-title'
           ? { sessionId: args.params.sessionId }
           : undefined,
       forkContext:
@@ -5089,6 +5138,9 @@ export class LoroStreamsMachineRpcClient {
           request = { ...envelope, method: args.method, params: args.params };
           break;
         case 'session/fork':
+          request = { ...envelope, method: args.method, params: args.params };
+          break;
+        case 'session/generate-title':
           request = { ...envelope, method: args.method, params: args.params };
           break;
         case 'session/edit-and-resend':

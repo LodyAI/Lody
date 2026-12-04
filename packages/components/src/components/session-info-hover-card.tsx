@@ -45,7 +45,7 @@ import { getSessionSharingDescription, getSessionSharingLabel } from '@/componen
 /**
  * A richer replacement for the old Tooltip-based session info card. This is a
  * hover card, not a tooltip: it stays open when the cursor moves from the row
- * INTO the card (open/close grace timers), so its contents can be interactive —
+ * INTO the card (PreviewCard’s safe-polygon hover handling), so its contents can be interactive —
  * the branch is copyable and the PR opens on click.
  *
  * `SessionInfoCard` is the standalone presentational surface (rendered directly
@@ -765,17 +765,8 @@ export function SidebarHoverCard({
   // True while this card is one step of a run down the list: it appears and
   // leaves in place instead of fading, so the pointer reads one card moving.
   const [inRun, setInRun] = useState(false);
-  const anchorRef = useRef<HTMLDivElement>(null);
   const openRef = useRef(false);
-  const closeTimer = useRef<number | null>(null);
   const openTimer = useRef<number | null>(null);
-
-  const clearClose = useCallback(() => {
-    if (closeTimer.current) {
-      window.clearTimeout(closeTimer.current);
-      closeTimer.current = null;
-    }
-  }, []);
 
   const clearOpen = useCallback(() => {
     if (openTimer.current) {
@@ -785,7 +776,6 @@ export function SidebarHoverCard({
   }, []);
 
   const closeSelf = useCallback(() => {
-    clearClose();
     clearOpen();
     setInRun(false);
     // Only a card that was actually shown counts as an interaction (keeps the warm
@@ -793,7 +783,7 @@ export function SidebarHoverCard({
     if (openRef.current) lastCardInteractionAt = performance.now();
     openRef.current = false;
     setOpen(false);
-  }, [clearClose, clearOpen]);
+  }, [clearOpen]);
 
   // Another card opening takes over: this one leaves at once, with no fade.
   const handOff = useCallback(() => {
@@ -806,7 +796,6 @@ export function SidebarHoverCard({
   // of a run down the list and appears in place; only the first one fades in.
   const openNow = useCallback(
     (warm: boolean) => {
-      clearClose();
       clearOpen();
       if (activeClose && activeClose !== handOff) activeClose();
       activeClose = handOff;
@@ -815,12 +804,11 @@ export function SidebarHoverCard({
       setInRun(warm);
       setOpen(true);
     },
-    [clearClose, clearOpen, handOff]
+    [clearOpen, handOff]
   );
 
   // Hover intent: instant while warm, otherwise wait out the warmup delay.
   const requestOpen = useCallback(() => {
-    clearClose();
     if (menuOpen || openRef.current || pressSuppression) return;
     const warm = performance.now() - lastCardInteractionAt < WARM_WINDOW_MS;
     if (warm) {
@@ -829,15 +817,7 @@ export function SidebarHoverCard({
     }
     clearOpen();
     openTimer.current = window.setTimeout(() => openNow(false), WARMUP_DELAY_MS);
-  }, [clearClose, clearOpen, menuOpen, openNow]);
-
-  // Leaving cancels a pending warmup (so the card never appears after the cursor
-  // is gone) and schedules the close grace for an already-open card.
-  const scheduleClose = useCallback(() => {
-    clearOpen();
-    clearClose();
-    closeTimer.current = window.setTimeout(closeSelf, CLOSE_DELAY_MS);
-  }, [clearOpen, clearClose, closeSelf]);
+  }, [clearOpen, menuOpen, openNow]);
 
   const handlePointerDown = useCallback(
     (event: ReactPointerEvent) => {
@@ -859,11 +839,10 @@ export function SidebarHoverCard({
 
   useEffect(
     () => () => {
-      clearClose();
       clearOpen();
       if (activeClose === handOff) activeClose = null;
     },
-    [clearClose, clearOpen, handOff]
+    [clearOpen, handOff]
   );
 
   if (disabled) return <>{children}</>;
@@ -873,26 +852,28 @@ export function SidebarHoverCard({
       open={open && !menuOpen}
       onOpenChange={(next) => {
         if (!next) closeSelf();
+        else if (!menuOpen && !pressSuppression) {
+          openNow(performance.now() - lastCardInteractionAt < WARM_WINDOW_MS);
+        }
       }}
     >
-      <div
-        ref={anchorRef}
+      <PreviewCard.Trigger
+        render={<div />}
+        delay={WARMUP_DELAY_MS}
+        closeDelay={CLOSE_DELAY_MS}
         className={triggerClassName}
         onPointerEnter={requestOpen}
-        onPointerLeave={scheduleClose}
+        onPointerLeave={clearOpen}
         onPointerDown={handlePointerDown}
       >
         {children}
-      </div>
+      </PreviewCard.Trigger>
       {!menuOpen && (
         <PreviewCard.Content
-          anchor={anchorRef}
           side="right"
           align="start"
           sideOffset={6}
           collisionPadding={12}
-          onPointerEnter={clearClose}
-          onPointerLeave={scheduleClose}
           noAnimation={inRun}
           className={stylex.props(styles.size).className}
         >

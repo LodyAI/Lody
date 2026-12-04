@@ -4,7 +4,6 @@ import { Provider, createStore } from 'jotai';
 import * as stylex from '@stylexjs/stylex';
 import {
   CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
-  SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION,
   getMachineRoomId,
   serializeMachineFlockKey,
   type MachineId,
@@ -52,7 +51,13 @@ const authenticationMethods = [
 const machineId = 'bootstrap-preview-machine' as MachineId;
 const workspaceId = 'bootstrap-preview-workspace' as WorkspaceId;
 const styles = stylex.create({ frame: { maxWidth: 880, margin: '32px auto', padding: 24 } });
-type Phase = 'no-config' | 'awaiting-auth' | 'preparing-runtime' | 'failed' | 'review';
+type Phase =
+  | 'no-config'
+  | 'awaiting-auth'
+  | 'preparing-runtime'
+  | 'failed'
+  | 'review'
+  | 'custom-endpoint';
 
 function HeaderHarness() {
   const [actions, setActions] = useState<HTMLDivElement | null>(null);
@@ -106,7 +111,7 @@ function Preview({ phase }: { phase: Phase }) {
       protocolCapabilities: {
         ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
         sorbetCredentials: 2,
-        sorbetProviders: SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION,
+        sorbetProviders: 3,
       },
       acpCapabilities: {
         'bootstrap-preview-agent': {
@@ -148,11 +153,31 @@ function Preview({ phase }: { phase: Phase }) {
         agentType: 'sorbet',
         env: {},
       },
-      status: phase === 'no-config' || phase === 'review' ? 'queued' : phase,
+      status:
+        phase === 'custom-endpoint'
+          ? 'awaiting-auth'
+          : phase === 'no-config' || phase === 'review'
+            ? 'queued'
+            : phase,
       attempt: 1,
       createdAt: 1,
       updatedAt: 1,
       ...(phase === 'failed' ? { failureCode: 'verification-failed' as const } : {}),
+    };
+    const custom = {
+      id: 'first-gateway',
+      name: 'First Gateway',
+      protocol: 'openai-completions',
+      baseUrl: 'https://gateway.example.test/v1',
+      models: [],
+    };
+    const customMethod = {
+      id: 'gateway-key-method',
+      providerId: custom.id,
+      providerName: custom.name,
+      type: 'api_key' as const,
+      name: 'Gateway key',
+      isCustom: true,
     };
     // No live transports: persisted synthetic rows drive the real product surface.
     store.set(runtimeAtom, {
@@ -161,8 +186,12 @@ function Preview({ phase }: { phase: Phase }) {
       requestLocalSorbetCredentials: async () => ({
         type: 'sorbet/credentials-list',
         credentials: [],
-        authenticationMethods,
+        authenticationMethods: phase === 'custom-endpoint' ? [customMethod] : authenticationMethods,
       }),
+      requestLocalSorbetProviders: async (_machineId: string, request: { method: string }) =>
+        request.method === 'sorbet/providers-list'
+          ? { type: request.method, providers: phase === 'custom-endpoint' ? [custom] : [] }
+          : { type: 'sorbet/models-list', models: [] },
       getMachineAcpBinaryProgress: () => null,
       subscribeMachineAcpBinaryProgress: () => () => {},
       subscribeMachineAcpAuthenticationProgress: () => () => {},
@@ -213,3 +242,5 @@ export const PreparingRuntime: Story = { args: { phase: 'preparing-runtime' } };
 export const Failed: Story = { args: { phase: 'failed' } };
 
 export const Review: Story = { args: { phase: 'review' } };
+
+export const CustomEndpoint: Story = { args: { phase: 'custom-endpoint' } };

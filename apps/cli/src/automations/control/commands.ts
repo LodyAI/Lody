@@ -252,7 +252,14 @@ export function createAutomationController(deps: AutomationControlDeps) {
             ledger.configureSession(
               () => {
                 if (enablesDelivery) startDeliveryEpoch(ledger, sessionId, lockedNow);
-                configureSessionPolicies(ledger, sessionId, principal, command.settings, lockedNow);
+                configureSessionPolicies(
+                  ledger,
+                  sessionId,
+                  principal,
+                  command.settings,
+                  lockedNow,
+                  meta
+                );
               },
               sessionId,
               !wasRecoveryEnabled ? currentTurn : undefined,

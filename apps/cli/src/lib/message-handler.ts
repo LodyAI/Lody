@@ -196,8 +196,7 @@ import {
   E2EE_SESSION_FORK_PROTOCOL_VERSION,
   SORBET_CREDENTIALS_PROTOCOL_VERSION,
   SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
-  SORBET_HOST_SETTINGS_PROTOCOL_VERSION,
-  SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION,
+  SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
   SORBET_PROVIDERS_PROTOCOL_VERSION,
   SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
   SORBET_REMOTE_RPC_PROTOCOL_VERSION,
@@ -209,6 +208,9 @@ import {
   type SessionForkResponse,
   type SessionForkSpec,
   sessionForkFailure,
+  type SessionGenerateTitleResponse,
+  type SessionGenerateTitleSpec,
+  sessionGenerateTitleFailure,
   type SessionEditAndResendResponse,
   sessionEditAndResendFailure,
   type MachineLifecycleCapability,
@@ -279,11 +281,11 @@ import {
   readHistoryEntry,
   type SessionBackend,
 } from '@/session/session-backend';
-import {
-  type ContentBlock,
+import type {
+  ContentBlock,
   RequestPermissionRequest,
   RequestPermissionResponse,
-} from '@agentclientprotocol/sdk';
+} from '@/agent/drivers/protocol-driver';
 import {
   publishCodeCollabFileIndexFlock,
   publishCodeCollabFileIndexSignalFlock,
@@ -352,7 +354,14 @@ import {
 } from '@/lib/acp/history';
 import type { AcpAgentEditEvidence, AcpStandardDiffBlockEvidence } from '@/lib/acp/history';
 import { getAcpRuntimeConfigPatch, mergeAcpRuntimeConfigUpdates } from '@/lib/acp/runtime-config';
-import { generateTitleIsolated, sanitizeTitle } from '@/agent/title-generator';
+import {
+  buildRecentTitleHistoryDigest,
+  generateTitleFromHistoryIsolated,
+  generateTitleIsolated,
+  type IsolatedTitleLaunchOptions,
+  sanitizeTitle,
+  selectRecentTitleHistoryPositions,
+} from '@/agent/title-generator';
 import type { AgentSessionWarning, NativeAgentWork } from '@/agent/agent-client';
 import { SessionActivePresenceControllerLegacy } from './loro/session-active-presence-legacy';
 import {
@@ -740,7 +749,10 @@ export interface MessageHandlerConfig {
       Array<{ selector: string; providerId: string; modelId: string; displayName: string }>
     >;
     /** Machine-wide Sorbet Host settings; not bound to a config. */
-    getHostSettings: (signal?: AbortSignal) => Promise<SorbetHostSettings>;
+    getHostSettings: (
+      includeHarnessFeedback: boolean,
+      signal?: AbortSignal
+    ) => Promise<SorbetHostSettings>;
     updateHostSettings: (
       patch: SorbetHostSettingsUpdate,
       signal?: AbortSignal
@@ -3433,6 +3445,93 @@ export class MessageHandler {
     return await this.sessionForkService.fork(args);
   }
 
+  private async generateSessionTitleWithAccessCheck(
+    args: SessionGenerateTitleSpec,
+    executionRequesterUserId?: string,
+    options?: { signal?: AbortSignal }
+  ): Promise<SessionGenerateTitleResponse> {
+    const requesterUserId = executionRequesterUserId ?? args.requestedByUserId;
+    const access = await this.verifySessionMachineAccess(args.sessionId, requesterUserId);
+    if (access.outcome !== 'allowed') {
+      return sessionGenerateTitleFailure(
+        args.sessionId,
+        'MACHINE_ACCESS_DENIED',
+        `Title generation access verification ${access.outcome}.`
+      );
+    }
+
+    const roomId = getSessionRoomId(args.sessionId);
+    const metaRecord = await this.workspaceDocument.repo.getDocMeta(roomId);
+    if (!metaRecord || isLoroRepoDocDeleted(metaRecord)) {
+      return sessionGenerateTitleFailure(
+        args.sessionId,
+        'SESSION_NOT_FOUND',
+        'Session was not found.'
+      );
+    }
+    const meta = metaRecord.meta as SessionMeta | undefined;
+    if (!meta) {
+      return sessionGenerateTitleFailure(
+        args.sessionId,
+        'SESSION_NOT_FOUND',
+        'Session metadata is unavailable.'
+      );
+    }
+    if (meta.machineId !== this.machineId) {
+      return sessionGenerateTitleFailure(
+        args.sessionId,
+        'MACHINE_ACCESS_DENIED',
+        'Session belongs to another machine.'
+      );
+    }
+    if (meta.isArchived) {
+      return sessionGenerateTitleFailure(
+        args.sessionId,
+        'SESSION_ARCHIVED',
+        'Archived sessions cannot regenerate titles.'
+      );
+    }
+
+    const resolvedProvider = await this.resolveIsolatedTitleProvider(meta);
+    if (!resolvedProvider.ok) {
+      return sessionGenerateTitleFailure(
+        args.sessionId,
+        'PROVIDER_UNAVAILABLE',
+        resolvedProvider.message
+      );
+    }
+
+    const sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(args.sessionId, {
+      ...(meta.historyBackend ? { historyBackend: meta.historyBackend } : {}),
+    });
+    const backend = await this.getSessionBackend(sessionDoc);
+    const recentEntries = await backend.readHistorySelection(selectRecentTitleHistoryPositions);
+    const historyDigest = buildRecentTitleHistoryDigest(recentEntries);
+    if (!historyDigest) {
+      return sessionGenerateTitleFailure(
+        args.sessionId,
+        'EMPTY_HISTORY',
+        'Not enough conversation history to generate a title.'
+      );
+    }
+
+    const result = await generateTitleFromHistoryIsolated({
+      ...resolvedProvider.launch,
+      historyDigest,
+      logger: this.logger,
+      signal: options?.signal,
+    });
+    if (!result.success) {
+      return sessionGenerateTitleFailure(args.sessionId, result.code, result.message);
+    }
+    return {
+      type: 'session/generate-title_response',
+      sessionId: args.sessionId,
+      success: true,
+      title: result.title,
+    };
+  }
+
   private async editAndResendSessionWithAccessCheck(
     args: SessionEditAndResendInput
   ): Promise<SessionEditAndResendResponse> {
@@ -4364,6 +4463,8 @@ export class MessageHandler {
         controlSessionGoal: async (args) => await this.controlSessionGoalWithAccessCheck(args),
         terminateSession: async ({ sessionId }) => await this.terminateAcpSession(sessionId),
         forkSession: async (args) => await this.forkSessionWithAccessCheck(args),
+        generateSessionTitle: async (args, options) =>
+          await this.generateSessionTitleWithAccessCheck(args, undefined, options),
         editAndResendSession: async (args) => await this.editAndResendSessionWithAccessCheck(args),
         dispatchSessionTurn: async ({
           sessionId,
@@ -4776,12 +4877,13 @@ export class MessageHandler {
             ? {
                 sorbetCredentials: SORBET_CREDENTIALS_PROTOCOL_VERSION,
                 sorbetProviders: SORBET_PROVIDERS_PROTOCOL_VERSION,
-                sorbetHostSettings: SORBET_HOST_SETTINGS_PROTOCOL_VERSION,
+                sorbetHostSettings: SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
                 ...(this.encryptedAttachments
                   ? {
                       sorbetCredentialsRemote: SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
                       sorbetProvidersRemote: SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
-                      sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION,
+                      sorbetHostSettingsRemote:
+                        SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
                     }
                   : {
                       [MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc]:
@@ -7354,12 +7456,13 @@ export class MessageHandler {
             ? {
                 sorbetCredentials: SORBET_CREDENTIALS_PROTOCOL_VERSION,
                 sorbetProviders: SORBET_PROVIDERS_PROTOCOL_VERSION,
-                sorbetHostSettings: SORBET_HOST_SETTINGS_PROTOCOL_VERSION,
+                sorbetHostSettings: SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
                 ...(this.encryptedAttachments
                   ? {
                       sorbetCredentialsRemote: SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
                       sorbetProvidersRemote: SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
-                      sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION,
+                      sorbetHostSettingsRemote:
+                        SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
                     }
                   : {
                       [MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc]:
@@ -8645,7 +8748,10 @@ export class MessageHandler {
             if (request.method === 'sorbet/host-settings-get') {
               return SorbetHostSettingsResultSchema.parse({
                 type: 'sorbet/host-settings-get',
-                settings: await this.sorbetCredentials.getHostSettings(signal),
+                settings: await this.sorbetCredentials.getHostSettings(
+                  request.params.includeHarnessFeedback === true,
+                  signal
+                ),
               });
             }
             return SorbetHostSettingsResultSchema.parse({
@@ -9026,6 +9132,10 @@ export class MessageHandler {
         throw new Error('e2ee_feature_unavailable');
       case 'session/fork':
         return await this.forkSessionWithAccessCheck(request.params);
+      case 'session/generate-title':
+        return await this.generateSessionTitleWithAccessCheck(request.params, undefined, {
+          signal,
+        });
       case 'session/edit-and-resend': {
         const inputConfig = normalizeSessionTurnInputConfig(request.params.inputConfig);
         if (!inputConfig) {
@@ -9327,6 +9437,8 @@ export class MessageHandler {
           );
         case 'session/goal':
           return await this.controlSessionGoalWithAccessCheck(request.params, as);
+        case 'session/generate-title':
+          return await this.generateSessionTitleWithAccessCheck(request.params, as);
         case 'session/withdraw-input':
           return await this.withdrawSessionInputWithAccessCheck(
             {
@@ -12232,25 +12344,70 @@ export class MessageHandler {
     });
   }
 
-  // The session-create trigger (session-execution-service deps) doesn't know about
-  // agent configs, so the per-agent titleGeneration overrides (model/mode config
-  // options) are resolved here from the session meta's agentConfigId.
-  private async resolveTitleConfig(
-    sessionId: SessionId,
-    agentConfigId: AgentConfigId | undefined
-  ): Promise<TitleGenerationConfig | undefined> {
-    if (!agentConfigId) {
-      return undefined;
+  private async resolveIsolatedTitleProvider(
+    meta: Pick<SessionMeta, 'agentConfigId' | 'cliType' | 'agentType'> | null | undefined,
+    overrides?: {
+      cliType?: IsolatedTitleLaunchOptions['cliType'];
+      agentType?: IsolatedTitleLaunchOptions['agentType'];
+      customAcp?: CustomAcpLaunchSpec;
+      runtimeOverrides?: BuiltinRuntimeOverrides;
+      env?: Record<string, string>;
+      titleConfig?: TitleGenerationConfig;
     }
-    try {
-      const agentConfigMeta = await this.workspaceDocument.getAgentConfigById(agentConfigId);
-      return agentConfigMeta?.titleGeneration;
-    } catch (error) {
-      this.logger.debug(
-        `[${sessionId}] Failed to load agent config ${agentConfigId} for title generation: ${formatErrorMessage(error)}`
-      );
-      return undefined;
+  ): Promise<{ ok: true; launch: IsolatedTitleLaunchOptions } | { ok: false; message: string }> {
+    const provider = meta?.agentConfigId
+      ? await this.workspaceDocument.getAgentConfigById(meta.agentConfigId, this.machineId)
+      : null;
+    if (meta?.agentConfigId && !provider) {
+      return {
+        ok: false,
+        message: 'The session provider configuration is unavailable on this machine.',
+      };
     }
+
+    const cliType = overrides?.cliType ?? provider?.cliType ?? meta?.cliType;
+    const agentType = overrides?.agentType ?? provider?.agentType ?? meta?.agentType;
+    if (!cliType || !agentType) {
+      return {
+        ok: false,
+        message: 'The session has no configured agent provider.',
+      };
+    }
+
+    const profileStore = getCodexProfileStore();
+    if (
+      provider &&
+      !provider.codexAuth &&
+      (await profileStore.isAccountBound({
+        workspaceId: this.workspaceId,
+        machineId: this.machineId,
+        configId: provider.id,
+      }))
+    ) {
+      return {
+        ok: false,
+        message: 'Codex account reference is missing for this provider.',
+      };
+    }
+    const codexProfile = provider?.codexAuth
+      ? await profileStore.resolve(this.workspaceId, provider)
+      : undefined;
+
+    return {
+      ok: true,
+      launch: {
+        agentConfigId: provider?.id,
+        magpieGatewayUrl: provider?.magpieGatewayUrl,
+        codexProfile: codexProfile ? { profile: codexProfile } : undefined,
+        cliType,
+        agentType,
+        customAcp: overrides?.customAcp ?? provider?.customAcp,
+        runtimeOverrides: overrides?.runtimeOverrides ?? provider?.runtimeOverrides,
+        env: overrides?.env ?? provider?.env,
+        userExplicitEnv: overrides?.env ?? provider?.env,
+        titleConfig: overrides?.titleConfig ?? provider?.titleGeneration,
+      },
+    };
   }
 
   /**
@@ -12376,42 +12533,24 @@ export class MessageHandler {
       }
 
       this.logger.debug(`[${sessionId}] Generating session title because title is missing`);
-      const resolvedTitleConfig =
-        titleConfig ?? (await this.resolveTitleConfig(sessionId, meta?.agentConfigId));
-      const provider = meta?.agentConfigId
-        ? await this.workspaceDocument.getAgentConfigById(meta.agentConfigId, this.machineId)
-        : null;
-      if (meta?.agentConfigId && !provider) return null;
-      const profileStore = getCodexProfileStore();
-      if (
-        provider &&
-        !provider.codexAuth &&
-        (await profileStore.isAccountBound({
-          workspaceId: this.workspaceId,
-          machineId: this.machineId,
-          configId: provider.id,
-        }))
-      ) {
-        this.logger.debug(
-          `[${sessionId}] Skipping session title generation: Codex account reference is missing`
-        );
-        return null;
-      }
-      const codexProfile = provider?.codexAuth
-        ? await profileStore.resolve(this.workspaceId, provider)
-        : undefined;
-      const title = await generateTitleIsolated({
-        agentConfigId: provider?.id,
-        magpieGatewayUrl: provider?.magpieGatewayUrl,
-        codexProfile: codexProfile ? { profile: codexProfile } : undefined,
+      const resolvedProvider = await this.resolveIsolatedTitleProvider(meta, {
         cliType,
         agentType,
         customAcp,
         runtimeOverrides,
+        env,
+        titleConfig,
+      });
+      if (!resolvedProvider.ok) {
+        this.logger.debug(
+          `[${sessionId}] Skipping session title generation: ${resolvedProvider.message}`
+        );
+        return null;
+      }
+      const title = await generateTitleIsolated({
+        ...resolvedProvider.launch,
         taskPrompt,
         logger: this.logger,
-        env,
-        titleConfig: resolvedTitleConfig,
       });
       if (!title) {
         this.logger.debug(`[${sessionId}] Session title generation returned empty result`);
