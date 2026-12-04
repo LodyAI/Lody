@@ -453,8 +453,10 @@ install (attach, refresh or reconnect) configures it until a content token is
 issued; offline edits stay queued meanwhile. The host connection stays up while
 the network is down, so no reconnect follows the network's return. An
 unconfigured remote is therefore retried on its own backoff from 1 s, doubling to
-five minutes, until it is configured or the attachment closes. A refresh restarts
-the backoff.
+30 seconds, until it is configured or the attachment closes: until then nothing
+uploads or pulls, so a longer cap held offline writes for minutes after the
+network returned. A refresh restarts the backoff. Desktop main logs the first
+failed attempt and every tenth (`content remote not configured yet`).
 
 The engine answers reads from its local copy, so a room only another device wrote
 reads empty until something pulls it. Once the remote is configured, the
