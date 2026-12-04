@@ -1,4 +1,5 @@
 import { createPrivateKey, createPublicKey } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -177,6 +178,33 @@ describe('native Workspace Meta in the CLI daemon', () => {
       source: remoteDisabled ? 'remote' : 'setting',
     });
   };
+
+  it('with the switch at its default, the daemon runs legacy and starts no engine', async () => {
+    for (const name of ['LODY_NATIVE_WORKSPACE_META', 'LODY_NATIVE_E2EE', NATIVE_ENGINE_SOURCE_ENV])
+      delete process.env[name];
+    const identity = await loadOrCreateLocalIdentity(logger());
+    const workspace = await ensureImplicitLocalWorkspace({
+      catalog: makeLocalWorkspaceCatalog({
+        filePath: path.join(tempDir, '.lody-oss', 'workspace-catalog.json'),
+        lockName: `native-meta-${process.pid}`,
+        cacheTtlMs: Number.POSITIVE_INFINITY,
+      }),
+      identity,
+      machineId: 'local-machine',
+      machineName: 'local-host',
+      logger: logger(),
+    });
+    const daemon = await open(workspace, identity.userId);
+    try {
+      expect(daemon.manager.repo.metadataMode).toBe('legacy');
+      const sessionId = await daemon.manager.createSession('local-machine', 'builtin', 'claude');
+      await daemon.manager.repo.upsertDocMeta(getSessionRoomId(sessionId), { title: 'legacy' });
+      expect(await usesNativeWorkspaceMetaFor(workspace.id, false, logger())).toBe(false);
+    } finally {
+      await daemon.close();
+    }
+    expect(existsSync(nativeRepoDataDir())).toBe(false);
+  });
 
   it('migrates legacy Meta, keeps native state across restarts and writes it back when the remote switch turns it off over the setting', async () => {
     const identity = await loadOrCreateLocalIdentity(logger());
