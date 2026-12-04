@@ -8,6 +8,8 @@ import { sha512 } from '@noble/hashes/sha2.js';
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import { Effect, Result } from 'effect';
 import { afterEach, describe, expect, it } from 'vitest';
+import { importRecoveryIdentity } from '../src/internal/recovery/identity';
+import type { RecoveryPrivatePackage } from '../src/internal/recovery/vault';
 import {
   COMPOSITE_LABEL,
   COMPOSITE_SIGNATURE_BYTES,
@@ -130,6 +132,17 @@ describe('signature-key WebAssembly module', () => {
     expect(
       await failureCode(verifyComposite(k.controlPublicKey, LEDGER_CTX, message, signature))
     ).toBe('native-unavailable');
+    const recovery = await Effect.runPromise(
+      Effect.flip(
+        importRecoveryIdentity({
+          signatureSeed: SEED,
+          encryptionPrivate: new Uint8Array(32).fill(4),
+          transportPrivate: new Uint8Array(48).fill(5),
+          credentialSecret: new Uint8Array(32).fill(6),
+        } as RecoveryPrivatePackage)
+      )
+    );
+    expect(recovery).toMatchObject({ code: 'unavailable' });
   });
   it('uses a bundler-compiled module where compiling from bytes is forbidden (workerd)', async () => {
     const compiled = new WebAssembly.Module(readFileSync(packagedWasm));
