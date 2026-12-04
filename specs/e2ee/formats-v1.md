@@ -154,7 +154,13 @@ Total raw key bytes: `2,049 + 97 + 1,216 + 32 = 3,394 B`.
 2. `controlP384PublicKey` (`controlPublicKey[1952..2049]`) and `signingPublicKey` both pass strict P-384 public-key validation (§2.2).
 3. **Key separation**: `controlP384PublicKey != signingPublicKey` (RFC 10073 forbids reusing a composite component key standalone).
 4. `encryptionPublicKey` passes canonical X-Wing validation: all 768 ML-KEM-768 12-bit coefficients in bytes `0..1151` are strictly less than `3329`, and the 32-byte little-endian X25519 coordinate in bytes `1184..1215` is strictly less than $2^{255} - 19$ and not one of the five canonical low-order points (`00..00`, `0100..00`, `e0eb7a7c...800`, `5f9c95bc...157`, `ecff..ff7f`).
-5. `transportPublicKey` is validated for exact 32-byte length only (no Ed25519 curve-point check in ledger verification, so `ed25519-strict` can be retired from E2EE paths).
+5. `transportPublicKey` MUST pass strict Ed25519 public-key validation (`Bytes.signingPublicKey`, matching `LodyAI/Lody#3801`):
+   - exact `32`-byte length;
+   - canonical RFC 8032 encoding: $y < p$ ($p = 2^{255} - 19$) and no non-canonical encoding with $x = 0$ and sign bit `1`;
+   - decompresses to a valid point on the Ed25519 curve;
+   - not a small-order point (the identity point and all 8 torsion points MUST be rejected);
+   - torsion-free (lies in the prime-order subgroup).
+   Admission records, snapshots, and signers MUST all enforce this check and reject invalid keys. Rationale: if admission checked length only, admitting an invalid `transportPublicKey` into the ledger would halt epoch rotation for the entire workspace.
 
 ### 3.2 `deviceId` (`32 B`)
 
@@ -1134,7 +1140,7 @@ JSON objects with unpadded base64url strings (`^[A-Za-z0-9_-]+$`):
 All 14 layout choices below are settled under owner delegation for the v1 pre-freeze format baseline (alongside the three vector clarifications in §2.1, §2.3, and §2.4: 185-byte RFC 5915 P-384 PKCS#8, `len(ctx) <= 255` accepted and `len(ctx) > 255` rejected without truncation, and production hedged/randomized low-S signing vs deterministic test vectors):
 
 1. **Genesis `recordVersion = 2` (§1.3, §4.2)**: `recordVersion = 2` matches Record v2, `sig/v2`, and `rec/v2`, failing old dev records with `unknown-version` rather than `canonical`. The frozen baseline remains named "ledger v1 baseline".
-2. **`transportPublicKey` validation in `KeyBundle` (§3.1)**: Exact 32-byte length check only (no Ed25519 curve decompression in ledger verification), allowing `ed25519-strict` to be retired from E2EE paths.
+2. **`transportPublicKey` validation in `KeyBundle` (§3.1)**: Strict Ed25519 public-key validation (`Bytes.signingPublicKey`: exact 32 B, canonical RFC 8032 encoding, valid curve decompression, non-small-order / rejecting identity and all 8 torsion points, prime-order subgroup / torsion-free), enforced on admission records, snapshots, and signers so an invalid transport key can never enter the ledger and halt workspace epoch rotation.
 3. **Component key digests (§3.3)**: Bare `SHA-256(componentBytes)` for all five component keys (matching existing `encryptionKeyDigest`), with `controlP384` and `signingP384` sharing one P-384 uniqueness set.
 4. **Genesis 6-tuple omitting redundant `deviceId` (§4.2)**: `[2, 1, creatorKeyBundle, userId, membershipId, epochCommitment]`, deriving `deviceId` from `creatorKeyBundle`.
 5. **Possession evidence field order (§5.2, §5.3)**: `join-evidence/v1` = `[genesis, requestId, userId, keyBundle, expiresAt]`; `possess/v3` = `[genesis, targetMembershipId, kind, keyBundle]` (+ `machineId` at index 4 for machines).

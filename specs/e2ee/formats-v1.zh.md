@@ -154,7 +154,13 @@ KeyBundle = [
 2. `controlP384PublicKey`（`controlPublicKey[1952..2049]`）与 `signingPublicKey` 均须通过严格 P-384 公钥校验（§2.2）。
 3. **密钥隔离**：`controlP384PublicKey != signingPublicKey`（RFC 10073 禁止将复合签名分量密钥独立复用）。
 4. `encryptionPublicKey` 须通过规范 X-Wing 校验：字节 `0..1151` 中的全部 768 个 12 位 ML-KEM-768 系数均严格小于 `3329`，且字节 `1184..1215` 的 32 字节小端 X25519 坐标严格小于 $2^{255} - 19$ 且不属于五个规范低阶点（`00..00`、`0100..00`、`e0eb7a7c...800`、`5f9c95bc...157`、`ecff..ff7f`）。
-5. `transportPublicKey` 仅校验长度为 32 字节（账本验证不做 Ed25519 曲线点解压，以便从 E2EE 路径退役 `ed25519-strict`）。
+5. `transportPublicKey` 必须通过严格的 Ed25519 公钥校验（`Bytes.signingPublicKey`，与 `LodyAI/Lody#3801` 一致）：
+   - 恰好 `32` 字节；
+   - 符合 RFC 8032 规范编码：$y < p$（$p = 2^{255} - 19$），且不存在 $x = 0$ 而符号位为 `1` 的非规范编码；
+   - 能解压为 Ed25519 曲线上的有效点；
+   - 不是小阶点（单位元与全部 8 个挠点均必须拒绝）；
+   - 无挠，即位于素数阶子群内。
+   准入记录、快照与签名器均必须执行此项检查，不合法即拒绝准入。理由：若准入时仅检查长度，一个不合法的传输公钥进入账本后，会导致整个工作区的纪元轮换中止。
 
 ### 3.2 `deviceId`（`32 B`）
 
@@ -1133,7 +1139,7 @@ PairingApprovalRowV2 = [
 以下 14 项字节布局细节均已在 owner 授权下定稿（与 §2.1、§2.3、§2.4 中的三项向量澄清一致：185 字节 RFC 5915 P-384 PKCS#8、`len(ctx) <= 255` 接受而 `> 255` 拒绝不截断、生产允许 hedged/随机 low-S 签名而测试向量固定确定性签名）：
 
 1. **创世 `recordVersion = 2`（§1.3、§4.2）**：固定为 `recordVersion = 2`，与记录 v2、`sig/v2`、`rec/v2` 一致，旧开发记录直接报 `unknown-version`；生产冻结基线仍称“账本 v1 基线”。
-2. **`KeyBundle` 中 `transportPublicKey` 校验（§3.1）**：仅校验精确 32 字节长度（不在账本验证中做 Ed25519 曲线点解压），以便从 E2EE 路径退役 `ed25519-strict`。
+2. **`KeyBundle` 中 `transportPublicKey` 校验（§3.1）**：必须通过严格的 Ed25519 公钥校验（`Bytes.signingPublicKey`：恰好 32 字节、RFC 8032 规范编码、有效曲线点解压、非小阶点且拒绝单位元与全部 8 个挠点、位于素数阶子群内无挠），在准入记录、快照与签名器上统一强制检查，避免不合法的传输公钥进入账本导致工作区纪元轮换中止。
 3. **分量公钥摘要（§3.3）**：五个分量均采用裸 `SHA-256(componentBytes)`（与现有 `encryptionKeyDigest` 一致），`controlP384` 与 `signingP384` 共用同一个 P-384 唯一性集合。
 4. **创世 6 元组省略冗余 `deviceId`（§4.2）**：`[2, 1, creatorKeyBundle, userId, membershipId, epochCommitment]`，`deviceId` 由 `creatorKeyBundle` 确定性派生。
 5. **持有证据字段顺序（§5.2、§5.3）**：`join-evidence/v1` 为 `[genesis, requestId, userId, keyBundle, expiresAt]`；`possess/v3` 为 `[genesis, targetMembershipId, kind, keyBundle]`（机器在下标 4 追加 `machineId`）。
