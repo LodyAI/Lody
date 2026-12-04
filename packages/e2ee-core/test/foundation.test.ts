@@ -162,6 +162,11 @@ describe('bounded canonical CBOR', () => {
     expect(Buffer.from(decodedXwing[0]![0]!).equals(xwingEntry[0]!)).toBe(true);
     expect(Buffer.from(decodedXwing[0]![1]!).equals(xwingEntry[1]!)).toBe(true);
     expect(Buffer.from(decodedXwing[4095]![1]!).equals(xwingEntry[1]!)).toBe(true);
+    // Snapshot encoding has no fixed total: only the caller's budget bounds it.
+    const large = [new Uint8Array(MAX_SNAPSHOT_BYTES + 1)];
+    expect(ok(encodeSnapshotCbor(large)).byteLength).toBeGreaterThan(MAX_SNAPSHOT_BYTES);
+    const capped = encodeSnapshotCbor(large, MAX_SNAPSHOT_BYTES);
+    expect(Result.isFailure(capped) && capped.failure.code).toBe('oversize');
     const snapshotAttempt = decodeSnapshotCbor(xwingBytes, MAX_SNAPSHOT_BYTES);
     expect(Result.isFailure(snapshotAttempt) && snapshotAttempt.failure.code).toBe('oversize');
 

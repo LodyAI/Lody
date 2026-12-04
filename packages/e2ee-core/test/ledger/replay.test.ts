@@ -29,6 +29,7 @@ import {
   type TestDevice,
 } from '../ledger-devices';
 import { describe, expect, it } from 'vitest';
+import { verifyWorkspaceInvitationSnapshot } from '@lody/e2ee-core';
 import { Effect, Result, Deferred, Fiber } from 'effect';
 import * as Admission from '@lody/e2ee-core/protocol';
 import * as Commands from '@lody/e2ee-core/protocol';
@@ -2636,6 +2637,21 @@ describe('retained verified state', () => {
     expect(
       code(Snapshots.verifyLedgerSnapshot({ ...data, budget: data.snapshot.byteLength - 1 }))
     ).toBe('oversize');
+    // A new device joins the same large workspace through its invitation snapshot.
+    const pin = { workspaceId: 'large', genesis: restored.genesis, endorser: publicKey(owner) };
+    const receipt = {
+      workspaceId: 'large',
+      snapshot: data.snapshot,
+      head: restored.head,
+      length: restored.length,
+      headSignature: data.trust.headSignature,
+      offset: '0',
+    };
+    const invited = ok(verifyWorkspaceInvitationSnapshot(pin, receipt));
+    expect(invited.view.inspectState().devices.size).toBe(rows.length);
+    expect(
+      code(verifyWorkspaceInvitationSnapshot(pin, receipt, data.snapshot.byteLength - 1))
+    ).not.toBe('accepted');
   });
 
   it('authenticates a staged group from a since-revoked publisher identically before and after restart', () => {
@@ -2670,6 +2686,32 @@ describe('retained verified state', () => {
       const authenticated = ok(EpochKeys.authenticateEpochStagedGroup(view, group(f.phone)));
       expect(keyId(authenticated.sender.toBytes())).toBe(keyId(f.phone.raw));
       expect(code(EpochKeys.authenticateEpochStagedGroup(view, group(f.owner)))).not.toBe(
+        'accepted'
+      );
+    }
+  });
+
+  it('checks a local publication report from a since-revoked publisher identically before and after restart', () => {
+    const f = envelopeFixture(0);
+    f.append([7, 1, filled(61), filled(62, 72)], f.phone);
+    const record = f.records().at(-1)!;
+    f.append([5, f.phone.deviceId.toBytes()]);
+    const live = f.view();
+    const restarted = ok(Ledger.restoreVerifiedState(ok(Ledger.exportVerifiedState(live))));
+    const context = (recipient: TestDevice): EpochKeys.InstallationContext => ({
+      genesis: hex(live.genesis),
+      epoch: 1,
+      recipient: keyId(recipient.raw),
+      commitment: keyId(filled(61)),
+      revision: 0,
+      source: { _tag: 'LocalPublication', recordHash: hex(Ledger.hashRecordBytes(record)) },
+    });
+    for (const view of [live, restarted]) {
+      expect(code(EpochKeys.checkLocalPublication(view, context(f.phone), record))).toBe(
+        'accepted'
+      );
+      // Only the publishing device installs its own publication.
+      expect(code(EpochKeys.checkLocalPublication(view, context(f.owner), record))).not.toBe(
         'accepted'
       );
     }

@@ -389,7 +389,8 @@ function publish(
   });
   return Result.succeed(undefined);
 }
-/** Private accumulator only. Signature checks precede this function; `deviceIdOf` derives admitted ids. */
+/** Private accumulator only. Signature checks precede this function; `deviceIdOf` derives admitted ids.
+ * Any active device of a current member may append the due tag 13 checkpoint: replay already fixed its position and recomputed its `stateDigest`. */
 export function applyOperation(
   s: InternalState,
   body: Ordinary,

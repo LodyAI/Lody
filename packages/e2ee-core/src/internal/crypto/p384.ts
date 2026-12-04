@@ -263,17 +263,18 @@ export function verifyP384Sync(
     return Result.fail(new ValidationError({ code: 'invalid-key' }));
   if (!p384SignatureValid(signature))
     return Result.fail(new ValidationError({ code: 'bad-signature' }));
-  try {
-    if (
+  const nobleAccepts = Result.try({
+    try: () =>
       p384.verify(signature as Uint8Array, message, publicKey as Uint8Array, {
         prehash: true,
         lowS: true,
         format: 'compact',
-      })
-    )
-      return Result.succeed(undefined);
-  } catch {}
-  return Result.fail(new ValidationError({ code: 'bad-signature' }));
+      }),
+    catch: () => new ValidationError({ code: 'bad-signature' }),
+  });
+  return Result.isSuccess(nobleAccepts) && nobleAccepts.success
+    ? Result.succeed(undefined)
+    : Result.fail(new ValidationError({ code: 'bad-signature' }));
 }
 
 /** Synchronous device P-384 verification over `domain || encoding`. */

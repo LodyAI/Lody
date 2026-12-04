@@ -38,10 +38,13 @@ export interface WorkspaceInvitationMailbox {
 const failure = () => new LedgerError({ code: 'unauthorized' });
 /** Explicitly approved invitation trust model: the pinned personal device
  * endorses complete state. Its claimed active Owner/Admin role is structurally
- * checked, but this does not prove remote freshness or an honest endorser. */
+ * checked, but this does not prove remote freshness or an honest endorser.
+ * `budget` is the invitee's download budget in bytes (larger snapshots fail);
+ * there is no fixed total, so large workspaces can still admit new devices. */
 export function verifyWorkspaceInvitationSnapshot(
   pin: WorkspaceInvitation,
-  source: WorkspaceInvitationSnapshot
+  source: WorkspaceInvitationSnapshot,
+  budget?: number
 ) {
   return Result.gen(function* () {
     const workspaceId = pin.workspaceId,
@@ -56,7 +59,11 @@ export function verifyWorkspaceInvitationSnapshot(
     const genesis = yield* Bytes.genesisHash(pin.genesis.toBytes()),
       endorser = yield* Bytes.signingPublicKey(pin.endorser.toBytes());
     const raw = source.snapshot;
-    if (!(raw instanceof Uint8Array) || raw.length < 1 || raw.length > 2 * 1024 * 1024)
+    if (
+      !(raw instanceof Uint8Array) ||
+      raw.length < 1 ||
+      (budget !== undefined && raw.length > budget)
+    )
       return yield* Result.fail(failure());
     const bytes = new Uint8Array(raw);
     const identity = {
@@ -66,9 +73,10 @@ export function verifyWorkspaceInvitationSnapshot(
       length: source.length,
       headSignature: yield* Bytes.signature(source.headSignature.toBytes()),
     };
-    const evidence = yield* authenticateLedgerSnapshotEvidence(bytes, identity);
+    const evidence = yield* authenticateLedgerSnapshotEvidence(bytes, identity, budget);
     const view = yield* verifyLedgerSnapshot({
       snapshot: bytes,
+      budget,
       trust: {
         ...identity,
         source: 'external-confirmation',
