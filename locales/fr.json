@@ -1,4 +1,9 @@
 {
+  "harness.support.tab": "Assistance",
+  "harness.support.feedback": "Signalement de problèmes d’outils",
+  "harness.support.description": "Autorise l’agent à signaler des problèmes avec ses outils via harness_feedback. Les changements ne concernent que les nouvelles sessions sur cet appareil.",
+  "harness.support.unavailable": "Ce réglage est indisponible sur cet appareil.",
+  "harness.support.failed": "Impossible de confirmer le changement. Vérifiez le réglage et réessayez.",
   "harness.bootstrap.failed": "Impossible de terminer cette opération. Réessayez.",
   "lodyAgentConnections.addKey": "Ajouter une clé API",
   "lodyAgentConnections.addProviderKey": "Ajouter une clé API {{provider}}",
