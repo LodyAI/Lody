@@ -624,4 +624,46 @@ impl DataPlaneSyncPort for LoroEngineHub {
             now_ms,
         )
     }
+
+    fn read_session_meta_entry(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> PortResult<Option<lody_ports::LoroMetaSessionInfo>> {
+        crate::session_loro::read_session_meta_entry(self, workspace_id, session_id)
+    }
+
+    fn read_loro_session_history_entries(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> PortResult<Vec<Value>> {
+        crate::session_loro::read_loro_session_history_entries(self, workspace_id, session_id)
+    }
+
+    fn roost_read_raw_entries(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> PortResult<Vec<Value>> {
+        crate::session_loro::roost_read_raw_entries(self, workspace_id, session_id)
+    }
+
+    fn roost_append_raw_entry(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        entry: &Value,
+    ) -> PortResult<()> {
+        crate::session_loro::roost_append_raw_entry(self, workspace_id, session_id, entry)
+    }
+
+    fn roost_replace_raw_entries(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        entries: &[Value],
+    ) -> PortResult<()> {
+        crate::session_loro::roost_replace_raw_entries(self, workspace_id, session_id, entries)
+    }
 }

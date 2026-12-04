@@ -25,7 +25,9 @@ pub use lody_ports::{
     PreviewCandidateRecord, ProfileId, ProjectFileReadResult, ProjectLocalMemberProbe,
     ProjectSkillEntry, ProjectSkillGroupEntry, ProjectSkillsListing, ProjectSubmoduleProbe,
     ScannedFileEntry, ScannedFileIndex,
-    ScheduleEditPatch, ScheduleProposalOutcome, ScheduleRecord, SessionId, SessionMetaSnapshot,
+    ScheduleEditPatch, ScheduleProposalOutcome, ScheduleRecord, SessionHistoryReadResult,
+    SessionHistoryRpcPort, SessionHistorySubscriptionSink, SessionHistoryWriteResult, SessionId,
+    SessionLiveActivity, SessionLiveStatus, SessionMetaSnapshot,
     SteerVerdict, StorageLeaseMode, TERMINAL_MAX_PER_SESSION, TerminalAttachReplay,
     TerminalEventSink, TerminalOpenOutcome, TerminalOutboundEvent, TerminalSnapshot,
     TurnDiffSummary, TurnId, TurnTerminalOutcome, UserId, VerifiedPrincipal, WorkspaceId,
@@ -850,6 +852,23 @@ pub trait ApplicationService: Send + Sync {
     fn set_data_plane_push_sink(&self, _sink: Arc<dyn DataPlanePushSink>) {}
     fn notify_data_plane_room_changed(&self, _workspace_id: &WorkspaceId, _room: &DataPlaneRoom) {}
     fn machine_monitor_sampler(&self) -> Option<Arc<dyn MachineMonitorSampler>> {
+        None
+    }
+    fn session_live_status(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+        _include_activity: bool,
+    ) -> PortResult<SessionLiveStatus> {
+        Ok(SessionLiveStatus {
+            state: "unknown".to_string(),
+            observed_at_ms: 0,
+            reason: None,
+            activity: None,
+        })
+    }
+    fn session_history_rpc(&self) -> Option<Arc<dyn SessionHistoryRpcPort>> {
         None
     }
 }

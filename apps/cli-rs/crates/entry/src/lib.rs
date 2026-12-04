@@ -2,8 +2,10 @@
 
 mod acp_ipc;
 pub mod data_plane;
+mod history_ipc;
 pub mod ipc;
 mod machine_monitor_plane;
+mod machine_rpc_ipc;
 pub mod mcp_http;
 mod project_ipc;
 pub mod runner;

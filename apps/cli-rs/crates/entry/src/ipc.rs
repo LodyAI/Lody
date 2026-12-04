@@ -116,7 +116,7 @@ pub(crate) struct ServerState {
     pub(crate) home_dir: String,
     version: String,
     pub(crate) token: String,
-    shutdown: Arc<Notify>,
+    pub(crate) shutdown: Arc<Notify>,
 }
 
 pub(crate) fn check_token(
@@ -218,7 +218,7 @@ fn parse_custom_acp(cfg: Option<&Value>) -> Option<CustomCommandSpec> {
     Some(CustomCommandSpec { command, args })
 }
 
-fn wants_ndjson(headers: &HeaderMap) -> bool {
+pub(crate) fn wants_ndjson(headers: &HeaderMap) -> bool {
     headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
@@ -226,8 +226,8 @@ fn wants_ndjson(headers: &HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
-struct NdjsonChannelStream {
-    rx: mpsc::UnboundedReceiver<Result<String, io::Error>>,
+pub(crate) struct NdjsonChannelStream {
+    pub(crate) rx: mpsc::UnboundedReceiver<Result<String, io::Error>>,
 }
 
 impl Stream for NdjsonChannelStream {
@@ -238,7 +238,10 @@ impl Stream for NdjsonChannelStream {
     }
 }
 
-fn send_ndjson_response_frame(tx: &mpsc::UnboundedSender<Result<String, io::Error>>, resp: &Value) {
+pub(crate) fn send_ndjson_response_frame(
+    tx: &mpsc::UnboundedSender<Result<String, io::Error>>,
+    resp: &Value,
+) {
     if let Ok(mut line) = serde_json::to_string(&json!({
         "kind": "response",
         "response": resp,
@@ -248,7 +251,7 @@ fn send_ndjson_response_frame(tx: &mpsc::UnboundedSender<Result<String, io::Erro
     }
 }
 
-fn session_control_ok(headers: &HeaderMap, responses: &[Value]) -> axum::response::Response {
+pub(crate) fn session_control_ok(headers: &HeaderMap, responses: &[Value]) -> axum::response::Response {
     if wants_ndjson(headers) {
         ndjson_frames(responses).into_response()
     } else {
@@ -260,7 +263,7 @@ fn session_control_ok(headers: &HeaderMap, responses: &[Value]) -> axum::respons
     }
 }
 
-fn session_control_err(headers: &HeaderMap, msg: &str) -> axum::response::Response {
+pub(crate) fn session_control_err(headers: &HeaderMap, msg: &str) -> axum::response::Response {
     if wants_ndjson(headers) {
         ndjson_error(msg).into_response()
     } else {
@@ -596,123 +599,35 @@ async fn handle_session_control(
             }
         }
         "session/history-read" => {
-            let query_obj = payload.get("query").cloned().unwrap_or_else(|| json!({}));
-            let query_kind = query_obj
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("readAll")
-                .to_string();
-            let q = AppQuery::GetSessionHistory {
+            crate::history_ipc::handle_session_history_read(
+                &st,
+                &headers,
+                &caller,
                 workspace_id,
                 session_id,
-            };
-            let res = tokio::task::spawn_blocking(move || service.query(&caller, q)).await;
-            match res {
-                Ok(Ok(AppResponse::SessionHistory { turns })) => {
-                    let hist = format_history_json(&session_id_str, &turns);
-                    let entries = hist
-                        .get("items")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    let count = entries.len();
-                    let result_val = match query_kind.as_str() {
-                        "count" => {
-                            if query_obj
-                                .get("withCheckpoint")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false)
-                            {
-                                json!({ "count": count, "checkpoint": format!("rev:{count}") })
-                            } else {
-                                json!(count)
-                            }
-                        }
-                        "readAt" => {
-                            let pos = query_obj
-                                .get("position")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0) as usize;
-                            entries.get(pos).cloned().unwrap_or(Value::Null)
-                        }
-                        "readRange" => {
-                            let from =
-                                query_obj.get("from").and_then(Value::as_u64).unwrap_or(0) as usize;
-                            let to = query_obj
-                                .get("to")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(count as u64)
-                                as usize;
-                            let slice: Vec<Value> = entries
-                                .iter()
-                                .skip(from)
-                                .take(to.saturating_sub(from))
-                                .cloned()
-                                .collect();
-                            Value::Array(slice)
-                        }
-                        "readTurn" => {
-                            let target_id = query_obj
-                                .get("turnId")
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            entries
-                                .iter()
-                                .find(|e| e.get("id").and_then(Value::as_str) == Some(target_id))
-                                .cloned()
-                                .unwrap_or(Value::Null)
-                        }
-                        "readTurnOutput" => {
-                            let target_user = query_obj
-                                .get("userTurnId")
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            let target_asst = format!("assistant:{target_user}");
-                            entries
-                                .iter()
-                                .find(|e| {
-                                    e.get("userTurnId").and_then(Value::as_str) == Some(target_user)
-                                        || e.get("id").and_then(Value::as_str)
-                                            == Some(target_asst.as_str())
-                                })
-                                .cloned()
-                                .unwrap_or(Value::Null)
-                        }
-                        _ => Value::Array(entries),
-                    };
-                    session_control_ok(
-                        &headers,
-                        &[json!({
-                            "type": "session/history-read_response",
-                            "sessionId": session_id_str,
-                            "success": true,
-                            "result": result_val,
-                            "historyRevision": count,
-                            "historyCount": count,
-                            "historyChange": Value::Null,
-                        })],
-                    )
-                }
-                Ok(Ok(_)) => session_control_ok(
-                    &headers,
-                    &[json!({
-                        "type": "session/history-read_response",
-                        "sessionId": session_id_str,
-                        "success": false,
-                        "error": "unexpected query response",
-                    })],
-                ),
-                Ok(Err(e)) => session_control_ok(
-                    &headers,
-                    &[json!({
-                        "type": "session/history-read_response",
-                        "sessionId": session_id_str,
-                        "success": false,
-                        "error": e.to_string(),
-                    })],
-                ),
-                Err(e) => session_control_err(&headers, &e.to_string()),
-            }
+                &payload,
+            )
+            .await
+        }
+        "session/history-write" => {
+            crate::history_ipc::handle_session_history_write(
+                &st,
+                &headers,
+                workspace_id,
+                session_id,
+                &payload,
+            )
+            .await
+        }
+        "session/history-subscription" => {
+            crate::history_ipc::handle_session_history_subscription(
+                &st,
+                &headers,
+                workspace_id,
+                session_id,
+                &payload,
+            )
+            .await
         }
         "machine/ping" => {
             let request_id = payload
@@ -1717,6 +1632,10 @@ pub async fn serve_local_daemon_with_data_plane(
         .route(
             "/project-control",
             post(crate::project_ipc::handle_project_control),
+        )
+        .route(
+            "/machine-rpc",
+            post(crate::machine_rpc_ipc::handle_machine_rpc),
         )
         .route("/session-control", post(handle_session_control))
         .route("/mcp-control", post(handle_mcp_control))

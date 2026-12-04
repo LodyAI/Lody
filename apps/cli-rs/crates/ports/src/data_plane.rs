@@ -592,6 +592,10 @@ pub struct LoroMetaSessionInfo {
     pub cli_type: String,
     pub agent_type: String,
     pub local_project_id: Option<String>,
+    pub local_project_path: Option<String>,
+    pub acp_session_id: Option<String>,
+    pub history_backend: Option<String>,
+    pub message_queue_updated_at: Option<u64>,
     pub latest_user_msg_id: Option<String>,
     pub last_handled_user_msg_id: Option<String>,
     pub last_canceled_turn: Option<String>,
@@ -816,5 +820,47 @@ pub trait DataPlaneSyncPort: Send + Sync {
         _now_ms: u64,
     ) -> PortResult<Option<String>> {
         Ok(None)
+    }
+
+    fn read_session_meta_entry(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+    ) -> PortResult<Option<LoroMetaSessionInfo>> {
+        Ok(None)
+    }
+
+    fn read_loro_session_history_entries(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+    ) -> PortResult<Vec<Value>> {
+        Ok(Vec::new())
+    }
+
+    fn roost_read_raw_entries(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+    ) -> PortResult<Vec<Value>> {
+        Ok(Vec::new())
+    }
+
+    fn roost_append_raw_entry(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+        _entry: &Value,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+
+    fn roost_replace_raw_entries(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+        _entries: &[Value],
+    ) -> PortResult<()> {
+        Ok(())
     }
 }

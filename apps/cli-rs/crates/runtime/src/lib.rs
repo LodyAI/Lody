@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::await_holding_lock)]
 
+mod acp_helpers;
 pub mod actor;
 pub mod automation_runner;
 mod loro_session_runner;
@@ -8,8 +9,13 @@ pub mod machine_monitor;
 pub mod pr_poller_runner;
 mod project_ops;
 pub mod remote_sync_runner;
+mod roost_history;
 pub mod schedule_runner;
 pub mod workspace;
+
+use acp_helpers::{
+    build_acp_capability_cache_entry, normalize_auth_methods_json, parse_agent_config_record,
+};
 
 pub use actor::{
     ChildAdmissionGrant, ControlCommand, ParentDelegationTarget, SessionHandle,
@@ -39,7 +45,8 @@ use lody_ports::{
     MachineIdentityPort, MachineMonitorSampler, McpServerMount, PrPollerStorePort,
     PreviewCandidateRecord,
     ProjectStorePort, PtyPort, ScheduleLedgerPort, ScheduleProposalInput, ScheduleRepoPort,
-    SessionRunStatus, StorageLeasePort, TerminalOpenSpec, WorktreePort,
+    SessionHistoryRpcPort, SessionLiveStatus, SessionRunStatus, StorageLeasePort, TerminalOpenSpec,
+    WorktreePort,
     validate_schedule_identifier, validate_schedule_prompt, validate_schedule_rule,
     validate_schedule_title,
 };
@@ -94,6 +101,7 @@ pub struct DaemonDependencies {
 pub struct DaemonRuntime {
     deps: Arc<DaemonDependencies>,
     machine_monitor: Arc<dyn MachineMonitorSampler>,
+    roost_history: Arc<roost_history::RoostHistoryService>,
     data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
     loro_runner: Option<loro_session_runner::LoroSessionRunner>,
     mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
@@ -146,9 +154,11 @@ impl DaemonRuntime {
         let machine_monitor: Arc<dyn MachineMonitorSampler> = Arc::new(
             machine_monitor::HostMachineMonitorSampler::new(deps.machine_id.0.clone()),
         );
+        let roost_history = Arc::new(roost_history::RoostHistoryService::new());
         Self {
             deps: Arc::new(deps),
             machine_monitor,
+            roost_history,
             data_plane: None,
             loro_runner: None,
             mcp_endpoint: Arc::new(RwLock::new(None)),
@@ -162,6 +172,8 @@ impl DaemonRuntime {
     }
 
     pub fn with_data_plane(mut self, data_plane: Arc<dyn DataPlaneSyncPort>) -> Self {
+        self.roost_history
+            .attach_data_plane(Arc::clone(&data_plane));
         let runner = loro_session_runner::LoroSessionRunner::new(
             Arc::clone(&self.deps),
             Arc::clone(&data_plane),
@@ -2493,172 +2505,6 @@ impl DaemonRuntime {
     }
 }
 
-const ACP_CAPABILITY_CACHE_VERSION: u64 = 14;
-
-fn normalize_cli_and_agent_type(
-    raw_cli: Option<&str>,
-    raw_agent: Option<&str>,
-) -> (String, String) {
-    let cli = raw_cli.map(str::trim).unwrap_or("");
-    let agent = raw_agent.map(str::trim).unwrap_or("");
-    if matches!(cli, "builtin" | "registry" | "custom") && !agent.is_empty() {
-        return (cli.to_string(), agent.to_string());
-    }
-    if cli.is_empty() && matches!(agent, "claude" | "codex") {
-        return ("builtin".to_string(), agent.to_string());
-    }
-    if matches!(cli, "claude" | "codex") {
-        let resolved_agent = if agent.is_empty() { cli } else { agent };
-        return ("builtin".to_string(), resolved_agent.to_string());
-    }
-    let resolved_cli = if matches!(cli, "builtin" | "registry" | "custom") {
-        cli.to_string()
-    } else {
-        "builtin".to_string()
-    };
-    let resolved_agent = if !agent.is_empty() {
-        agent.to_string()
-    } else if !cli.is_empty() {
-        cli.to_string()
-    } else {
-        "custom".to_string()
-    };
-    (resolved_cli, resolved_agent)
-}
-
-fn parse_agent_config_record(config_id: &str, raw: &Value) -> AgentConfigRecord {
-    let (cli_type, agent_type) = normalize_cli_and_agent_type(
-        raw.get("cliType").and_then(Value::as_str),
-        raw.get("agentType").and_then(Value::as_str),
-    );
-    let id = raw
-        .get("id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(config_id)
-        .to_string();
-    let name = raw
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(agent_type.as_str())
-        .to_string();
-    let mut env = BTreeMap::new();
-    if let Some(obj) = raw.get("env").and_then(Value::as_object) {
-        for (k, v) in obj {
-            if let Some(s) = v.as_str() {
-                env.insert(k.clone(), s.to_string());
-            }
-        }
-    }
-    let custom_acp = raw.get("customAcp").and_then(|c| {
-        let cmd = c
-            .get("command")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?;
-        let args = c
-            .get("args")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(ToOwned::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        Some(CustomCommandSpec {
-            command: PathBuf::from(cmd),
-            args,
-        })
-    });
-    let runtime_overrides = raw.get("runtimeOverrides").cloned();
-    AgentConfigRecord {
-        id,
-        cli_type,
-        agent_type,
-        name,
-        env,
-        custom_acp,
-        runtime_overrides,
-    }
-}
-
-fn normalize_auth_methods_json(methods: &[lody_ports::AcpAuthMethodSummary]) -> Vec<Value> {
-    methods
-        .iter()
-        .map(|m| {
-            let mut obj = serde_json::Map::new();
-            let method_type = match m.method_type.as_deref() {
-                Some("env_var") => "env_var",
-                Some("terminal") => "terminal",
-                _ => "agent",
-            };
-            obj.insert("type".to_string(), json!(method_type));
-            if !m.id.trim().is_empty() {
-                obj.insert("id".to_string(), json!(m.id));
-            }
-            if !m.name.trim().is_empty() {
-                obj.insert("name".to_string(), json!(m.name));
-            }
-            if let Some(desc) = &m.description
-                && !desc.trim().is_empty()
-            {
-                obj.insert("description".to_string(), json!(desc));
-            }
-            if let Some(args) = &m.args {
-                obj.insert("args".to_string(), json!(args));
-            }
-            Value::Object(obj)
-        })
-        .collect()
-}
-
-fn build_acp_capability_cache_entry(outcome: &AcpCapabilityRefreshOutcome) -> Value {
-    let mut entry = serde_json::Map::new();
-    entry.insert("cliType".to_string(), json!(outcome.cli_type));
-    entry.insert("agentType".to_string(), json!(outcome.agent_type));
-    entry.insert(
-        "cacheVersion".to_string(),
-        json!(ACP_CAPABILITY_CACHE_VERSION),
-    );
-    entry.insert("provenance".to_string(), json!("runtime"));
-    if !outcome.source_version.trim().is_empty() {
-        entry.insert("sourceVersion".to_string(), json!(outcome.source_version));
-    }
-    entry.insert("modes".to_string(), json!(outcome.modes));
-    entry.insert("models".to_string(), json!(outcome.models));
-    if !outcome.config_options.is_empty() {
-        entry.insert("configOptions".to_string(), json!(outcome.config_options));
-    }
-    entry.insert(
-        "availableCommands".to_string(),
-        json!(outcome.available_commands),
-    );
-    if !outcome.auth_methods.is_empty() {
-        entry.insert(
-            "authMethods".to_string(),
-            Value::Array(normalize_auth_methods_json(&outcome.auth_methods)),
-        );
-    }
-    if outcome.session_fork {
-        entry.insert("sessionFork".to_string(), json!(true));
-    }
-    if outcome.session_title {
-        entry.insert("sessionTitle".to_string(), json!(true));
-    }
-    if outcome.acknowledged_steer {
-        entry.insert("acknowledgedSteer".to_string(), json!(true));
-    }
-    if !outcome.goal_actions.is_empty() {
-        entry.insert("goalActions".to_string(), json!(outcome.goal_actions));
-    }
-    entry.insert("fetchedAt".to_string(), json!(current_epoch_ms_u64()));
-    Value::Object(entry)
-}
-
 impl DaemonRuntime {
     fn resolve_agent_config(
         &self,
@@ -2881,5 +2727,31 @@ impl ApplicationService for DaemonRuntime {
 
     fn machine_monitor_sampler(&self) -> Option<Arc<dyn MachineMonitorSampler>> {
         Some(Arc::clone(&self.machine_monitor))
+    }
+
+    fn session_live_status(
+        &self,
+        _caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        include_activity: bool,
+    ) -> PortResult<SessionLiveStatus> {
+        if let Some(runner) = &self.loro_runner {
+            return Ok(runner.live_status(workspace_id, &session_id.0, include_activity));
+        }
+        Ok(SessionLiveStatus {
+            state: "unknown".to_string(),
+            observed_at_ms: current_epoch_ms_u64(),
+            reason: None,
+            activity: None,
+        })
+    }
+
+    fn session_history_rpc(&self) -> Option<Arc<dyn SessionHistoryRpcPort>> {
+        if self.data_plane.is_some() {
+            Some(Arc::clone(&self.roost_history) as Arc<dyn SessionHistoryRpcPort>)
+        } else {
+            None
+        }
     }
 }

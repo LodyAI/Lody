@@ -1,4 +1,4 @@
-use crate::hub::{LoroEngineHub, map_v2_err};
+use crate::hub::{LoroEngineHub, map_v2_err, value_to_wire, wire_to_value};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{
@@ -7,7 +7,7 @@ use lody_ports::{
 };
 use loro::awareness::EphemeralStore;
 use loro::{ExportMode, LoroDoc, LoroList, LoroMap, LoroText, LoroValue, ValueOrContainer};
-use loro_repo_engine::{ClientRequest, RoomKey, RpcResult};
+use loro_repo_engine::{ClientRequest, RoomKey, RoomKind, RpcResult, V2Error};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -213,6 +213,129 @@ fn append_streaming_text_item(entry_map: &LoroMap, item_type: &str, chunk: &str)
     Ok(())
 }
 
+fn parse_meta_session_info(
+    session_id: &str,
+    fields: &serde_json::Map<String, Value>,
+) -> LoroMetaSessionInfo {
+    let owner_mid = fields
+        .get("machineId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let is_archived = fields
+        .get("isArchived")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let latest = fields
+        .get("latestUserMsgId")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let handled = fields
+        .get("lastHandledUserMsgId")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let canceled = fields
+        .get("lastCanceledTurn")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let project_obj = fields.get("project");
+    let is_local_project = project_obj
+        .and_then(|p| p.get("kind").or_else(|| p.get("type")))
+        .and_then(Value::as_str)
+        == Some("local");
+    let local_project_id = if is_local_project {
+        project_obj
+            .and_then(|p| p.get("localProjectId").or_else(|| p.get("id")))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+    } else {
+        None
+    };
+    let local_project_path = if is_local_project {
+        project_obj
+            .and_then(|p| p.get("path").or_else(|| p.get("rootPath")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    } else {
+        None
+    };
+    let acp_session_id = fields
+        .get("acpSessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let history_backend = fields
+        .get("historyBackend")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let message_queue_updated_at = fields
+        .get("messageQueueUpdatedAt")
+        .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)));
+    LoroMetaSessionInfo {
+        session_id: session_id.to_string(),
+        machine_id: owner_mid,
+        agent_config_id: fields
+            .get("agentConfigId")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        cli_type: fields
+            .get("cliType")
+            .and_then(Value::as_str)
+            .unwrap_or("builtin")
+            .to_string(),
+        agent_type: fields
+            .get("agentType")
+            .and_then(Value::as_str)
+            .unwrap_or("codex")
+            .to_string(),
+        local_project_id,
+        local_project_path,
+        acp_session_id,
+        history_backend,
+        message_queue_updated_at,
+        latest_user_msg_id: latest,
+        last_handled_user_msg_id: handled,
+        last_canceled_turn: canceled,
+        is_archived,
+    }
+}
+
+pub(crate) fn read_session_meta_entry(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+) -> PortResult<Option<LoroMetaSessionInfo>> {
+    let meta_room = RoomKey::meta();
+    hub.ensure_room(workspace_id, &meta_room, BTreeMap::new())?;
+    let room_id = format!("session-{session_id}");
+    let exists = hub
+        .flock_get_optional(workspace_id, &meta_room, &["e", &room_id])?
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !exists {
+        return Ok(None);
+    }
+    let rows = hub.flock_scan_prefix(workspace_id, &meta_room, &["m", &room_id])?;
+    let mut fields = serde_json::Map::new();
+    for (key, val) in rows {
+        if key.len() == 2
+            && let Some(obj) = val.as_object()
+        {
+            for (k, v) in obj {
+                fields.insert(k.clone(), v.clone());
+            }
+        } else if key.len() >= 3 {
+            fields.insert(key[2].clone(), val);
+        }
+    }
+    Ok(Some(parse_meta_session_info(session_id, &fields)))
+}
+
 pub(crate) fn list_machine_sessions_needing_dispatch(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
@@ -246,64 +369,11 @@ pub(crate) fn list_machine_sessions_needing_dispatch(
                 fields.insert(key[2].clone(), val);
             }
         }
-        let owner_mid = fields
-            .get("machineId")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if owner_mid != machine_id {
+        let info = parse_meta_session_info(session_id, &fields);
+        if info.machine_id != machine_id {
             continue;
         }
-        let is_archived = fields
-            .get("isArchived")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if is_archived {
-            continue;
-        }
-        let latest = fields
-            .get("latestUserMsgId")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        let handled = fields
-            .get("lastHandledUserMsgId")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        let canceled = fields
-            .get("lastCanceledTurn")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        let local_project_id = fields.get("project").and_then(|p| {
-            if p.get("kind").and_then(Value::as_str) == Some("local") {
-                p.get("localProjectId")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned)
-            } else {
-                None
-            }
-        });
-        out.push(LoroMetaSessionInfo {
-            session_id: session_id.to_string(),
-            machine_id: owner_mid.to_string(),
-            agent_config_id: fields
-                .get("agentConfigId")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            cli_type: fields
-                .get("cliType")
-                .and_then(Value::as_str)
-                .unwrap_or("builtin")
-                .to_string(),
-            agent_type: fields
-                .get("agentType")
-                .and_then(Value::as_str)
-                .unwrap_or("codex")
-                .to_string(),
-            local_project_id,
-            latest_user_msg_id: latest,
-            last_handled_user_msg_id: handled,
-            last_canceled_turn: canceled,
-            is_archived,
-        });
+        out.push(info);
     }
     Ok(out)
 }
@@ -314,24 +384,126 @@ pub(crate) fn read_local_project_root(
     machine_id: &str,
     local_project_id: &str,
 ) -> PortResult<Option<PathBuf>> {
-    let machine_flock_id = format!("{}:mf:{machine_id}", workspace_id.0);
-    let machine_flock = RoomKey::flock(machine_flock_id);
-    if let Some(proj) = hub.flock_get_optional(
-        workspace_id,
-        &machine_flock,
-        &["localProject", local_project_id],
-    )? {
-        let root = proj
-            .get("rootPath")
-            .or_else(|| proj.get("path"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if let Some(p) = root {
-            return Ok(Some(PathBuf::from(p)));
+    let mut candidate_workspaces = vec![workspace_id.clone()];
+    if workspace_id.0 != "local" {
+        candidate_workspaces.push(WorkspaceId("local".to_string()));
+    }
+    for ws in candidate_workspaces {
+        let machine_flock_id = format!("{}:mf:{machine_id}", ws.0);
+        let machine_flock = RoomKey::flock(machine_flock_id);
+        if let Some(proj) =
+            hub.flock_get_optional(&ws, &machine_flock, &["localProject", local_project_id])?
+        {
+            let root = proj
+                .get("rootPath")
+                .or_else(|| proj.get("path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(p) = root {
+                return Ok(Some(PathBuf::from(p)));
+            }
+        }
+        let registry_room = RoomKey::flock("lody-local-projects".to_string());
+        if let Some(proj) =
+            hub.flock_get_optional(&ws, &registry_room, &["project", local_project_id])?
+        {
+            let root = proj
+                .get("rootPath")
+                .or_else(|| proj.get("path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(p) = root {
+                return Ok(Some(PathBuf::from(p)));
+            }
         }
     }
     Ok(None)
+}
+
+pub(crate) fn read_loro_session_history_entries(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+) -> PortResult<Vec<Value>> {
+    let (_, doc) = load_session_doc(hub, workspace_id, session_id)?;
+    let root = loro_to_json(&doc.get_deep_value());
+    Ok(root
+        .get("history")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default())
+}
+
+pub(crate) fn roost_read_raw_entries(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+) -> PortResult<Vec<Value>> {
+    let room = RoomKey::new(RoomKind::RoostStream, format!("session-{session_id}"));
+    let raw = match hub.engine().execute(ClientRequest::RoostReadTurns {
+        namespace: workspace_id.0.clone(),
+        room,
+        limit: 4096,
+    }) {
+        Ok(RpcResult::RoostTurns { turns, .. }) => wire_to_value(&turns)?,
+        Ok(_) => return Ok(Vec::new()),
+        Err(V2Error::RoomNotFound(_)) => return Ok(Vec::new()),
+        Err(err) => return Err(map_v2_err(err)),
+    };
+    let Some(items) = raw.as_array() else {
+        return Ok(Vec::new());
+    };
+    let mut entries = Vec::with_capacity(items.len());
+    for item in items {
+        if let Some(content) = item.get("content") {
+            if let Some(raw_entry) = content.get("rawEntry") {
+                entries.push(raw_entry.clone());
+            } else if content.get("id").is_some() && content.get("role").is_some() {
+                entries.push(content.clone());
+            }
+        }
+    }
+    Ok(entries)
+}
+
+pub(crate) fn roost_append_raw_entry(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    entry: &Value,
+) -> PortResult<()> {
+    let room = RoomKey::new(RoomKind::RoostStream, format!("session-{session_id}"));
+    hub.ensure_room(workspace_id, &room, BTreeMap::new())?;
+    let seed = hub.roost_writer_seed_b64().to_string();
+    let create_key = entry
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| STANDARD.encode(s.as_bytes()));
+    let content = json!({ "rawEntry": entry });
+    let _ = hub.execute(ClientRequest::RoostCreateTurn {
+        namespace: workspace_id.0.clone(),
+        room,
+        writer_seed_b64: seed,
+        create_key_b64: create_key,
+        content: value_to_wire(&content)?,
+    })?;
+    Ok(())
+}
+
+pub(crate) fn roost_replace_raw_entries(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    entries: &[Value],
+) -> PortResult<()> {
+    for entry in entries {
+        roost_append_raw_entry(hub, workspace_id, session_id, entry)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn read_pending_loro_session_turns(

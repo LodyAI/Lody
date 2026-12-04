@@ -1107,6 +1107,7 @@ impl SessionActor {
                     cwd,
                     env,
                     mcp_mounts,
+                    resume_session_id: None,
                 };
                 let spec_for_launch = spec.clone();
                 let active_generation = Arc::new(AtomicU64::new(generation.0));

@@ -6,6 +6,7 @@ pub mod error;
 pub mod execution;
 pub mod identity;
 pub mod machine_monitor;
+pub mod session_history;
 pub mod storage;
 
 pub use backend::{
@@ -66,6 +67,10 @@ pub use machine_monitor::{
     MachineMonitorObserverState, MachineMonitorResourceUsage, MachineMonitorSampler,
     MachineMonitorSnapshot, get_machine_monitor_observer_key, get_machine_monitor_snapshot_key,
     platform_machine_monitor_sample_ms,
+};
+pub use session_history::{
+    SessionHistoryReadResult, SessionHistoryRpcPort, SessionHistorySubscriptionSink,
+    SessionHistoryWriteResult, SessionLiveActivity, SessionLiveStatus,
 };
 pub use storage::{
     AdmissionVerdict, AdmittedTurnInput, AutomationActivityCursor, AutomationActivityPage,

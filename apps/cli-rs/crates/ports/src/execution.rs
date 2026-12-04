@@ -357,6 +357,8 @@ pub struct AcpSpawnSpec {
     pub cwd: PathBuf,
     pub env: BTreeMap<String, String>,
     pub mcp_mounts: Vec<McpServerMount>,
+    #[serde(default)]
+    pub resume_session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

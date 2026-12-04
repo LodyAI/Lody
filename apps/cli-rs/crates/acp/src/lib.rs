@@ -327,6 +327,7 @@ impl ArtifactRegistryPort for ManagedArtifactInstaller {
             cwd: cwd.to_path_buf(),
             env: launch.env,
             mcp_mounts,
+            resume_session_id: None,
         })
     }
 }
@@ -513,6 +514,7 @@ impl AcpLauncherPort for StdioAcpLauncher {
             cwd: temp_dir.path().to_path_buf(),
             env: spec.env.clone(),
             mcp_mounts: Vec::new(),
+            resume_session_id: None,
         };
 
         let shared = spawn_acp_process(&isolated_spec, Arc::new(NoopAcpEventSink))?;
@@ -921,26 +923,62 @@ impl StdioAcpSession {
                 })
                 .collect();
 
-            let new_res = shared.call_blocking_tracked(
-                "session/new",
-                json!({
-                    "cwd": spec.cwd,
-                    "mcpServers": mcp_servers,
-                }),
-                handshake_timeout,
-                Some(&shared.session_new_rpc_id),
-            )?;
+            let resumed_sid = if let Some(existing_sid) = spec
+                .resume_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && negotiated.session_resume
+            {
+                match shared.call_blocking(
+                    "session/resume",
+                    json!({
+                        "sessionId": existing_sid,
+                        "cwd": spec.cwd,
+                        "mcpServers": mcp_servers,
+                    }),
+                    handshake_timeout,
+                ) {
+                    Ok(resume_res) => Some(
+                        resume_res
+                            .get("sessionId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(existing_sid)
+                            .to_string(),
+                    ),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
 
-            let sid = new_res
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    PortError::new(
-                        PortErrorKind::Internal,
-                        format!("missing sessionId in session/new response: {new_res}"),
-                    )
-                })
-                .map(ToOwned::to_owned)?;
+            let sid = match resumed_sid {
+                Some(existing) => existing,
+                None => {
+                    let new_res = shared.call_blocking_tracked(
+                        "session/new",
+                        json!({
+                            "cwd": spec.cwd,
+                            "mcpServers": mcp_servers,
+                        }),
+                        handshake_timeout,
+                        Some(&shared.session_new_rpc_id),
+                    )?;
+
+                    new_res
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            PortError::new(
+                                PortErrorKind::Internal,
+                                format!("missing sessionId in session/new response: {new_res}"),
+                            )
+                        })
+                        .map(ToOwned::to_owned)?
+                }
+            };
             *shared
                 .current_acp_session_id
                 .lock()
@@ -1557,7 +1595,11 @@ fn run_stdout_reader(
                         .as_str()
                         .map(ToOwned::to_owned)
                         .unwrap_or_else(|| raw_id.to_string());
-                    let tool_call = params.get("toolCall").cloned().unwrap_or(Value::Null);
+                    let tool_call = params
+                        .get("toolCall")
+                        .or_else(|| params.pointer("/subject/toolCall"))
+                        .cloned()
+                        .unwrap_or(Value::Null);
                     let tool_call_id = tool_call
                         .get("toolCallId")
                         .and_then(Value::as_str)
@@ -1565,6 +1607,7 @@ fn run_stdout_reader(
                         .to_string();
                     let title = tool_call
                         .get("title")
+                        .or_else(|| params.get("title"))
                         .and_then(Value::as_str)
                         .unwrap_or("Permission request")
                         .to_string();

@@ -60,6 +60,7 @@ fn explicit_termination_suppresses_spurious_crash_while_unexpected_exit_surfaces
         cwd: temp.path().to_path_buf(),
         env: BTreeMap::new(),
         mcp_mounts: Vec::new(),
+        resume_session_id: None,
     };
     let session1 = launcher
         .launch_session(&spec, Arc::new(ChannelSink(tx1)))
@@ -205,6 +206,7 @@ fn acknowledged_steer_enforces_three_state_verdict_boundary() {
         cwd: temp.path().to_path_buf(),
         env: BTreeMap::new(),
         mcp_mounts: Vec::new(),
+        resume_session_id: None,
     };
     let session = launcher
         .launch_session(&spec, Arc::new(ChannelSink(tx)))
@@ -511,6 +513,7 @@ rl.on('line', (line) => {
                         headers: Vec::new(),
                     },
                 }],
+                resume_session_id: None,
             },
             Arc::new(ChannelSink(ev_tx)),
         )
@@ -831,6 +834,7 @@ rl.on('line', (line) => {
                 cwd: temp.path().to_path_buf(),
                 env: BTreeMap::new(),
                 mcp_mounts: Vec::new(),
+                resume_session_id: None,
             },
             Arc::new(ChanSink(tx)),
         )

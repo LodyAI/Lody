@@ -1062,6 +1062,10 @@ async fn handle_client_line(
                 _ => return,
             };
 
+            let sender_have_version = msg
+                .get("haveVersion")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
             let sync_port = Arc::clone(&hub.sync_port);
             let ws_owned = WorkspaceId(workspace_id.to_string());
             let room_owned = room.clone();
@@ -1091,14 +1095,22 @@ async fn handle_client_line(
                 Err(_) => return,
             };
 
-            hub.update_peer_version(conn_id, workspace_id, peer_id, &room, new_version);
+            if matches!(room, DataPlaneRoom::Doc { .. }) {
+                hub.update_peer_version(conn_id, workspace_id, peer_id, &room, sender_have_version);
+            } else {
+                hub.update_peer_version(conn_id, workspace_id, peer_id, &room, new_version);
+            }
             hub.fire_room_changed(workspace_id, &room);
 
             let room_lock = hub.room_push_lock(workspace_id, &room);
             let _push_guard = room_lock.lock().await;
-            let others = hub.other_subscribers(workspace_id, &room, peer_id);
+            let targets = if matches!(room, DataPlaneRoom::Doc { .. }) {
+                hub.all_subscribers(workspace_id, &room)
+            } else {
+                hub.other_subscribers(workspace_id, &room, peer_id)
+            };
             let room_val = serde_json::to_value(&room).unwrap_or(Value::Null);
-            for sub in others {
+            for sub in targets {
                 let sync_port = Arc::clone(&hub.sync_port);
                 let ws_owned = WorkspaceId(workspace_id.to_string());
                 let room_owned = room.clone();
