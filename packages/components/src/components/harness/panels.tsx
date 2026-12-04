@@ -72,6 +72,7 @@ import {
   supportsSorbetEndpointEdit,
   useHarnessMachine,
   useSorbetTarget,
+  useSorbetManagementTarget,
 } from './sorbet';
 import {
   storeLocked,
@@ -162,6 +163,8 @@ function ProvidersContent() {
   const { t } = useTranslation();
   const state = useHarness();
   const [adding, setAdding] = useState(false);
+  const bootstrap = useProviderBootstrap();
+  const managementTarget = useSorbetManagementTarget();
   const unreadable = storeUnreadable(state);
   const mirrored = storeMirrored(state);
   const locked = storeLocked(state);
@@ -218,18 +221,41 @@ function ProvidersContent() {
                   <Button
                     size="sm"
                     variant="ghost"
-                    disabled={locked}
-                    title={locked ? lockedReason(state) : undefined}
-                    onClick={() => setAdding(true)}
+                    disabled={locked && !(state.status === 'no-agent' && bootstrap?.supported)}
+                    title={locked && !bootstrap?.supported ? lockedReason(state) : undefined}
+                    onClick={() => {
+                      setAdding(true);
+                      if (!managementTarget) void bootstrap?.prepare(null, null);
+                    }}
                   >
                     <Plus size={13} /> Add endpoint
                   </Button>
                 </span>
               ) : null}
             </header>
+            {group.kind === 'custom' &&
+            managementTarget &&
+            bootstrap?.setup?.status === 'failed' ? (
+              <p role="alert" {...stylex.props(parts.footnote)}>
+                {t('harness.bootstrap.failed', 'Could not complete setup action. Try again.')}
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={bootstrap.busy}
+                  onClick={() => void bootstrap.prepare(null, null)}
+                >
+                  {t('common.retry', 'Retry')}
+                </Button>
+              </p>
+            ) : null}
             <div {...stylex.props(parts.list)}>
               {providers.map((provider, index) => (
-                <ProviderRow key={provider.id} provider={provider} ruled={index > 0} />
+                <ProviderRow
+                  key={provider.id}
+                  provider={provider}
+                  ruled={index > 0}
+                  showSetupFailure={!adding}
+                />
               ))}
               {customs.map((custom, index) => (
                 <CustomRow
@@ -327,7 +353,15 @@ function SignInAction({
   );
 }
 
-function ProviderRow({ provider, ruled }: { provider: Provider; ruled: boolean }) {
+function ProviderRow({
+  provider,
+  ruled,
+  showSetupFailure,
+}: {
+  provider: Provider;
+  ruled: boolean;
+  showSetupFailure: boolean;
+}) {
   const state = useHarness();
   const { t } = useTranslation();
   const credential = state.credentials[provider.id];
@@ -370,7 +404,8 @@ function ProviderRow({ provider, ruled }: { provider: Provider; ruled: boolean }
                 .join(' · ')
             : provider.methods.map((method) => method.name).join(' · ')}
         </div>
-        {(bootstrap?.selectedProvider ??
+        {showSetupFailure &&
+        (bootstrap?.selectedProvider ??
           providerRows(
             state.authenticationMethods,
             Object.keys(state.credentials),
@@ -431,6 +466,7 @@ const ENDPOINT_MODEL_PREVIEW = 12;
  * daemon that supports it, edits the endpoint in place.
  */
 function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }) {
+  const bootstrap = useProviderBootstrap();
   const state = useHarness();
   const credential = state.credentials[custom.id];
   const { machine } = useHarnessMachine();
@@ -450,11 +486,14 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
   const models = discovered.length ? discovered : custom.models;
   const shown = showAll ? models : models.slice(0, ENDPOINT_MODEL_PREVIEW);
 
-  const refresh = async () => {
+  const refresh = async (actions = captureSorbetActions()) => {
     setRefreshing(true);
     setError('');
     try {
-      await sorbet.refresh(custom.id);
+      await actions.refresh(custom.id);
+      if (bootstrap?.setup?.status === 'failed' && captureSorbetActions() === actions) {
+        await bootstrap.prepare(null, null);
+      }
     } catch {
       setError('Could not refresh models on this machine.');
     } finally {
@@ -472,9 +511,10 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
           hint="Models stay as discovered; refresh after changing the URL or protocol."
           onCancel={() => setEditing(false)}
           onSubmit={async (endpoint) => {
-            await sorbet.updateEndpoint(custom.id, endpoint);
+            const actions = captureSorbetActions();
+            await actions.updateEndpoint(custom.id, endpoint);
             setEditing(false);
-            void refresh();
+            void refresh(actions);
           }}
           failure="Could not save the endpoint on this machine."
         />
@@ -595,6 +635,9 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
  * is discovered once it answers, and edited afterwards on its row.
  */
 function AddEndpointForm({ onDone }: { onDone: () => void }) {
+  const { t } = useTranslation();
+  const bootstrap = useProviderBootstrap();
+  const target = useSorbetManagementTarget();
   const [created, setCreated] = useState(false);
   const [refreshFailed, setRefreshFailed] = useState(false);
   if (created)
@@ -611,6 +654,27 @@ function AddEndpointForm({ onDone }: { onDone: () => void }) {
   return (
     <EndpointForm
       submitLabel="Add endpoint"
+      disabled={!target}
+      preparation={
+        !target ? (
+          <p role="status" {...stylex.props(parts.footnote)}>
+            {bootstrap?.failed || bootstrap?.setup?.status === 'failed' ? (
+              <>
+                {t('harness.bootstrap.failed', 'Could not complete setup action. Try again.')}
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => void bootstrap?.prepare(null, null)}
+                >
+                  {t('common.retry', 'Retry')}
+                </Button>
+              </>
+            ) : (
+              t('settings.agent.setup.verifying', 'Verifying provider…')
+            )}
+          </p>
+        ) : null
+      }
       busyLabel="Adding"
       hint="The endpoint is stored on the agent; its row then takes the key."
       failure="Could not finish adding the endpoint. Check the connection list before trying again."
@@ -641,7 +705,11 @@ function EndpointForm({
   failure,
   onCancel,
   onSubmit,
+  disabled = false,
+  preparation,
 }: {
+  disabled?: boolean;
+  preparation?: ReactNode;
   initial?: { name: string; protocol: EndpointProtocol; baseUrl: string };
   submitLabel: string;
   busyLabel: string;
@@ -665,7 +733,7 @@ function EndpointForm({
   const valid = name.trim() && /^https?:\/\/\S+$/.test(baseUrl.trim());
 
   const submit = async () => {
-    if (!valid || busy) return;
+    if (!valid || busy || disabled) return;
     setBusy(true);
     setError('');
     try {
@@ -685,6 +753,7 @@ function EndpointForm({
         void submit();
       }}
     >
+      {preparation}
       <div {...stylex.props(ps.endpointFields)}>
         <label {...stylex.props(ps.field)}>
           <span {...stylex.props(ps.fieldLabel)}>Name</span>
@@ -732,7 +801,7 @@ function EndpointForm({
           <Button size="sm" variant="ghost" type="button" onClick={onCancel} disabled={busy}>
             Cancel
           </Button>
-          <Button size="sm" variant="primary" type="submit" disabled={!valid || busy}>
+          <Button size="sm" variant="primary" type="submit" disabled={!valid || busy || disabled}>
             {busy ? (
               <>
                 <Spinner size={12} /> {busyLabel}

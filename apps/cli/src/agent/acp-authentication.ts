@@ -725,6 +725,25 @@ export class AcpAuthenticationManager {
         interaction: { signal: running.abortController.signal, prompt, notify },
         signal: running.abortController.signal,
       });
+      // A fresh custom endpoint has no models until discovery completes. ACP's
+      // catalog refresh is background work, so finish this attempt before the
+      // setup manager probes and decides whether to publish the pending config.
+      try {
+        const customs = await control.providers.listCustom({
+          signal: running.abortController.signal,
+        });
+        if (customs.some((provider) => provider.id === selected.providerId)) {
+          await control.providers.refresh({
+            providers: [selected.providerId],
+            signal: running.abortController.signal,
+          });
+        }
+      } catch {
+        running.abortController.signal.throwIfAborted();
+        // Login already committed the credential; readiness verification, not a
+        // second sign-in, reports an unavailable model catalog.
+        this.logger.debug('[sorbet-authentication] Custom model discovery did not complete');
+      }
       options.onProgress?.({ status: 'authenticated' });
       return { success: true, disposition: 'authenticated' };
     } finally {
