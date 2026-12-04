@@ -7,8 +7,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startDevServer } from '@loro-dev/sqlite-riverrun';
-import type { RepoClient } from '@loro-dev/loro-repo-client';
-import { connectEngine } from '@loro-dev/loro-repo-client/node';
+import { META_ROOM, type RepoClient } from '@loro-dev/loro-repo-client';
+import { connectEngine, EngineNotServingError } from '@loro-dev/loro-repo-client/node';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   clearMigrationMarkers,
@@ -40,11 +40,12 @@ import {
 } from '../src/node/native-encrypted-workspace';
 import { createLoroStreamUrl, getLoroStreamIdForDocId, type WorkspaceId } from '../src';
 import { isNativeLoroStreamsWebSocketEnabled } from '../src/loro-streams-websocket';
-import { LoroRepo, type JsonObject } from 'loro-repo';
+import { ExternalMetadataNotCommittedError, LoroRepo, type JsonObject } from 'loro-repo';
 import { FileSystemStorageAdaptor } from 'loro-repo/storage/filesystem';
 import { createHistoryWriter } from '../src/history-writer';
 import {
   deferredScope,
+  isPermanentReplayRefusal,
   legacyConfirmedVersions,
   replayLegacyBacklog,
   replayLegacyBacklogUntilDone,
@@ -1074,6 +1075,19 @@ describe("a desktop's legacy backlog on the native engine", () => {
       outcome: { outcome: 'selected', optionId: 'allow' },
     });
   }, 90_000);
+
+  it('retries an item the host refused while starting or stopping, bare or inside a metadata refusal', () => {
+    for (const code of ['ENGINE_STARTING', 'ENGINE_STOPPING'] as const) {
+      const holder = new EngineNotServingError(code, 4242, 1_200, 30_000, 'open_storage', false);
+      expect(isPermanentReplayRefusal(holder)).toBe(false);
+      expect(isPermanentReplayRefusal(new ExternalMetadataNotCommittedError(String(holder)))).toBe(
+        false
+      );
+    }
+    expect(
+      isPermanentReplayRefusal(new ExternalMetadataNotCommittedError('native_meta_scope_denied'))
+    ).toBe(true);
+  });
 
   it('a refused item stays refused while the rest is replayed, and a second run sends nothing', async () => {
     const baseUrl = await streamsServer();
