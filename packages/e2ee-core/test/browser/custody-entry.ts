@@ -132,7 +132,11 @@ export async function boot(
           )
         ),
         device: device.publicKey,
-        deviceId: Result.getOrThrow(Protocol.Bytes.deviceId(bytes(fixture.binding.deviceHex))),
+        deviceId: Result.getOrThrow(
+          Protocol.Bytes.deviceId(
+            variant === 0 ? bytes(fixture.binding.deviceHex) : bytes('78'.repeat(32))
+          )
+        ),
         installationId: variant === 0 ? fixture.binding.installationId : '77'.repeat(32),
       };
       expectedEnc = hex(device.enc.toBytes());
@@ -278,7 +282,7 @@ export async function invoke(action: string) {
           case 'restoreProtected': {
             const row = yield* store.read(),
               originals = yield* (yield* ClientIdentityOriginals).read();
-            if (!row || originals.length !== 3) throw new Error('incomplete originals');
+            if (!row || originals.length !== 4) throw new Error('incomplete originals');
             return yield* store.compareAndSet(row.revision, {
               ...row,
               revision: row.revision + 1,
@@ -638,9 +642,11 @@ export async function invoke(action: string) {
             try {
               for (const item of row.wrapped)
                 raw.push(yield* custody.unwrap(item.purpose, item.blob));
+              const at = (purpose: string) =>
+                raw[row.wrapped.findIndex((w) => w.purpose === purpose)]!;
               const device = yield* importBrowserDevice({
-                signingPrivate: raw[0],
-                encryptionPrivate: raw[1],
+                signingPrivate: at('transport-private-key'),
+                encryptionPrivate: at('encryption-private-key'),
               });
               if (
                 !device.publicKey.equals(binding.device) ||

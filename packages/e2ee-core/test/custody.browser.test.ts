@@ -259,7 +259,10 @@ it.each(['chromium', 'webkit'] as const)(
             tx.onabort = () => reject(tx.error);
           });
           const old = saved.marker.value.probe as Uint8Array,
-            additionalData = bytes(v.vectors[2].aadHex);
+            additionalData = bytes(
+              v.vectors.find((row: { purpose: string }) => row.purpose === 'device-credential')!
+                .aadHex
+            );
           const plaintext = await crypto.subtle.decrypt(
             { name: 'AES-GCM', iv: old.slice(1, 13), additionalData, tagLength: 128 },
             saved.key.value.key,
