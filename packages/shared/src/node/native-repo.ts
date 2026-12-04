@@ -6,6 +6,7 @@ import {
   engineIsOlder,
   engineSatisfies,
   readEngineEndpoint,
+  type EngineNotServingError,
 } from '@loro-dev/loro-repo-client/node';
 import { RepoRpcError } from '@loro-dev/loro-repo-client';
 import type {
@@ -275,9 +276,12 @@ export interface NativeRepoHostLauncher {
 }
 
 const RECONNECT_MAX_DELAY_MS = 2_000;
+/** How long a host this process launched may take to publish `engine.json`. */
 const START_WAIT_MS = 10_000;
 /** A takeover waits for the older host to drain its requests in flight (up to 10 s). */
 const TAKEOVER_WAIT_MS = 30_000;
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /** The running host serves less than this build's engine: an earlier Lody started it. */
 class OutdatedHostError extends Error {
@@ -324,20 +328,45 @@ async function launchHost(dataDir: string, resolveLauncher: () => NativeRepoHost
   spawn(launcher.command, [...launcher.args, dataDir], env);
 }
 
-async function connectOrLaunch(dataDir: string, launcher: () => NativeRepoHostLauncher) {
-  try {
-    return await openTransport(dataDir);
-  } catch {
-    await launchHost(dataDir, launcher);
-    const deadline = Date.now() + TAKEOVER_WAIT_MS;
-    for (let delay = 25; ; delay = Math.min(delay * 2, 500)) {
-      try {
-        return await openTransport(dataDir);
-      } catch (error) {
-        if (String(error).includes('ENGINE_PROTOCOL_MISMATCH') || Date.now() > deadline)
+/**
+ * `files.lock` is held without `engine.json`: the holder is starting or
+ * stopping. The engine bounds both phases and reports `stalled` past its limit.
+ */
+const notServing = (error: unknown): error is EngineNotServingError =>
+  error instanceof Error &&
+  'code' in error &&
+  (error.code === 'ENGINE_STARTING' || error.code === 'ENGINE_STOPPING');
+
+/**
+ * Connects to the serving host. A holder of `files.lock` that is still starting
+ * or stopping is waited for, never joined by a second launch. One past the
+ * engine's limit is recorded and thrown: a dedicated host exits on a stall and
+ * releases the lock, so the caller's next attempt launches. With no holder (or
+ * only a dead host's `engine.json`) this launches once and waits for that host
+ * to publish; for an earlier build's host, for this build's host to take it over.
+ */
+async function connectOrLaunch(
+  dataDir: string,
+  launcher: () => NativeRepoHostLauncher,
+  wait: (ms: number) => Promise<void>
+) {
+  let deadline: number | undefined;
+  for (let delay = 25; ; delay = Math.min(delay * 2, 500)) {
+    try {
+      return await openTransport(dataDir);
+    } catch (error) {
+      if (String(error).includes('ENGINE_PROTOCOL_MISMATCH')) throw error;
+      if (notServing(error)) {
+        if (error.stalled) {
+          recordNativeEvent('hostStall');
           throw error;
-        await new Promise((resolve) => setTimeout(resolve, delay));
-      }
+        }
+      } else if (deadline === undefined) {
+        const takeover = error instanceof OutdatedHostError;
+        await launchHost(dataDir, launcher);
+        deadline = Date.now() + (takeover ? TAKEOVER_WAIT_MS : START_WAIT_MS);
+      } else if (Date.now() > deadline) throw error;
+      await wait(delay);
     }
   }
 }
@@ -363,7 +392,10 @@ export function connectNativeRepo(options: {
   /** Resolved only when a host must be started. */
   launcher: () => NativeRepoHostLauncher;
   dataDir?: string;
+  /** Pauses between attempts while a host starts; tests pass an explicit signal. */
+  wait?: (ms: number) => Promise<void>;
 }): Promise<NativeRepoConnection> {
+  const wait = options.wait ?? sleep;
   const dataDir = options.dataDir ?? nativeRepoDataDir();
   const existing = connections.get(dataDir);
   if (existing) return existing;
@@ -373,22 +405,22 @@ export function connectNativeRepo(options: {
     const reconnect = async () => {
       for (let delay = 25; ; delay = Math.min(delay * 2, RECONNECT_MAX_DELAY_MS)) {
         try {
-          return await connectOrLaunch(dataDir, options.launcher);
+          return await connectOrLaunch(dataDir, options.launcher, wait);
         } catch (error) {
           if (closed || String(error).includes('ENGINE_PROTOCOL_MISMATCH')) throw error;
-          await new Promise((resolve) => setTimeout(resolve, delay));
+          await sleep(delay);
         }
       }
     };
     const clientOptions = { reconnect, queueWhileReconnecting: false };
-    await connectOrLaunch(dataDir, options.launcher).then((transport) => transport.close());
+    await connectOrLaunch(dataDir, options.launcher, wait).then((transport) => transport.close());
     const running = await readEngineEndpoint(dataDir).catch(() => undefined);
     if (running && engineIsOlder(running)) {
       recordNativeEvent('hostTakeover');
       await launchHost(dataDir, options.launcher);
     }
     const client = await connectEngine(dataDir, clientOptions).catch(async () => {
-      await launchHost(dataDir, options.launcher);
+      await connectOrLaunch(dataDir, options.launcher, wait).then((transport) => transport.close());
       return connectEngine(dataDir, { ...clientOptions, waitForEndpointMs: START_WAIT_MS });
     });
     let lost = false;
