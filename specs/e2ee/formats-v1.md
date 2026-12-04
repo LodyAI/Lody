@@ -1064,7 +1064,7 @@ JSON objects with unpadded base64url strings (`^[A-Za-z0-9_-]+$`):
 
 ### 19.3 Session-Share Delivery v2
 
-- **Public key**: `2,432` lowercase hex chars (`1,216 B` X-Wing public key), carried alongside the RSA-2048 SPKI key during transition. Sending dual-key share requests — as well as v2 `responseKey` on hosted-issued automation and preview requests — starts only once the hosted backend supports v2, gated on the client by `HOSTED_BACKEND_ACCEPTS_RPC_SECRET_V2` (currently `false` by default, in which case share requests send RSA only and hosted-issued automation/preview requests continue using v1 `responseKey`). Encrypted workspaces still accept v2 only.
+- **Public key**: `2,432` lowercase hex chars (`1,216 B` X-Wing public key), carried alongside the RSA-2048 SPKI key during transition. Sending dual-key share requests — as well as v2 `responseKey` on hosted-issued automation and preview requests — starts only once the hosted backend supports v2, gated on the client by `HOSTED_BACKEND_ACCEPTS_RPC_SECRET_V2` (currently `false` by default, in which case share requests send RSA only and hosted-issued automation/preview requests continue using v1 `responseKey`).
 - **Envelope** (JSON):
   ```json
   {
