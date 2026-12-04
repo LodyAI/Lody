@@ -1106,11 +1106,24 @@ function publicE2eeFailure(error: unknown): Error {
         : undefined
     return createE2eeIpcError({ kind: 'self-service-rate-limited', code, retryAt })
   }
-  return new Error(
-    typeof code === 'string' && E2EE_PUBLIC_FAILURE_CODES.has(code as never)
-      ? `e2ee_${code}`
-      : 'e2ee_host_operation_failed'
+  if (typeof code === 'string' && E2EE_PUBLIC_FAILURE_CODES.has(code as never))
+    return new Error(`e2ee_${code}`)
+  console.warn('[E2EE] masked failure', { code: maskedFailureCode(error, code) })
+  return new Error('e2ee_host_operation_failed')
+}
+
+function maskedFailureCode(error: unknown, code: unknown): string {
+  const record = (error && typeof error === 'object' ? error : {}) as {
+    message?: unknown
+    _tag?: unknown
+    name?: unknown
+  }
+  const fromMessage =
+    typeof record.message === 'string' ? /^e2ee_([\w-]+)$/.exec(record.message)?.[1] : undefined
+  const candidate = [code, fromMessage, record._tag, record.name].find(
+    (value): value is string => typeof value === 'string' && /^[\w-]{1,64}$/.test(value)
   )
+  return candidate ?? 'unknown'
 }
 
 /** The workspace host owns native admission/drain. Execute a captured operation
