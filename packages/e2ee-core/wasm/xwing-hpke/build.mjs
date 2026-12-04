@@ -1,6 +1,6 @@
 /**
  * Builds the fixed X-Wing HPKE module to WebAssembly and embeds it in core.
- * Requires rustup (rust-toolchain.toml pins the stable toolchain and wasm32 target).
+ * See `README.md` in this directory for reproducible toolchain and host requirements.
  * Run: `node packages/e2ee-core/wasm/xwing-hpke/build.mjs` (`--check` verifies reproducibility).
  */
 import { execFileSync } from 'node:child_process';
@@ -65,7 +65,9 @@ if (checkOnly) {
     console.error(`${path.relative(process.cwd(), output)} is out of sync with rebuilt wasm`);
     process.exit(1);
   }
-  console.log(`verified ${path.relative(process.cwd(), output)}: ${wasm.length} bytes, sha256 ${sha256}`);
+  console.log(
+    `verified ${path.relative(process.cwd(), output)}: ${wasm.length} bytes, sha256 ${sha256}`
+  );
 } else {
   copyFileSync(built, committedWasm);
   writeFileSync(output, expectedGenerated);
