@@ -51,7 +51,10 @@ it('validates separately bundled attachment handlers and keeps serving after an 
         handlers: expect.arrayContaining([
           expect.objectContaining({
             descriptorId: 'large',
-            tool: { description: 'large', inputSchema: expect.objectContaining({ type: 'number' }) },
+            tool: {
+              description: 'large',
+              inputSchema: expect.objectContaining({ type: 'number' }),
+            },
           }),
         ]),
       });

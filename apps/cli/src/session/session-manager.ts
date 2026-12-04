@@ -471,9 +471,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   private readonly sessionSandboxFactory: SessionSandboxFactory;
   private readonly cloudPort: CloudPort;
   readonly mcpAuthentication: McpAuthenticationLegacy;
-  capturePluginToolTurn?: (
-    id: SessionId
-  ) =>
+  capturePluginToolTurn?: (id: SessionId) =>
     | {
         turnId: string;
         sourceTurnId: string;

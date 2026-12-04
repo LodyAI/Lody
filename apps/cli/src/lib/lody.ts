@@ -685,11 +685,12 @@ export class Lody {
     if (this.encryptedWorkspace && process.env.LODY_PLUGIN_SAFE_MODE !== '1') {
       const identity = this.encryptedWorkspace;
       this.encryptedPlugin ??= (async () => {
-        const [{ makePluginRuntime, Registry }, { identityPluginVault }, { join }] = await Promise.all([
-          import('../plugins/plugin-runtime'),
-          import('../plugins/identity-plugin-vault'),
-          import('node:path'),
-        ]);
+        const [{ makePluginRuntime, Registry }, { identityPluginVault }, { join }] =
+          await Promise.all([
+            import('../plugins/plugin-runtime'),
+            import('../plugins/identity-plugin-vault'),
+            import('node:path'),
+          ]);
         const root = join(identity.repositoryDirectory, 'plugins');
         if (this.cleanedUp || this.encryptedRevocation || identity.pluginAuthoritySignal.aborted)
           throw Error('Plugin identity closed');

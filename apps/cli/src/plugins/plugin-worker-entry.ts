@@ -250,7 +250,14 @@ async function receive(frame: HostToChildFrame) {
           kind,
           descriptorId: d.id,
           scope: d.scope ?? 'session',
-          ...(kind === 'tool' ? {tool: {description: d.description ?? d.id, inputSchema: z.toJSONSchema(d.input!, {io:'input', unrepresentable:'any'})}} : {}),
+          ...(kind === 'tool'
+            ? {
+                tool: {
+                  description: d.description ?? d.id,
+                  inputSchema: z.toJSONSchema(d.input!, { io: 'input', unrepresentable: 'any' }),
+                },
+              }
+            : {}),
         })),
         subscribedEvents: [...events.keys()],
         resumeEvents: [...resumeEvents],
