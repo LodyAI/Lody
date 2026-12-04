@@ -259,7 +259,7 @@ Org 执行权限常规使用最坏 15 分钟撤权上限，由机器从自己经
 
 中英文描述同一设计。权限与交互的确认边界见[权限账本](permission-ledger.zh.md)，其中建议和待确认项不是已批准规则；实际迁移与未定协议见[迁移指南](../../.agents/docs/e2ee-migration.zh.md)（归档记录，不逐项更新状态）；逐项实施清单未公开。
 
-0.21 版是草案修订。同一变更也修订了受影响的配套 Spec：[基础边界](../e2ee-foundations.zh.md)、[检查点加入](snapshot-join.zh.md)、[邀请信任](invitation-trust.zh.md)、[恢复保险库](recovery-vault.zh.md)、[客户端保管](client-custody.zh.md)、[桌面密钥保管](desktop-custody.zh.md)、[机器共享](machine-sharing.zh.md)、[原子移除](atomic-removal.zh.md)、[控制面可用性](control-plane-availability.zh.md)、[权限账本](permission-ledger.zh.md)、[原生引擎](../native-engine-cloud-e2ee.zh.md)、[Roost 流格式](../roost-streams-format.zh.md)和[主机身份密钥](../host-identity-keys.zh.md)。其中原已批准的 Spec 回到草案，等 owner 与本文一起批准。在[实施计划](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#实施计划)各阶段落地之前，实现仍沿用旧格式。
+0.21 版是草案修订。0.21 修订的精确字节布局、规范编码与域字符串定稿于 [v1 线缆与持久化字节格式规范](formats-v1.zh.md)。同一变更也修订了受影响的配套 Spec：[基础边界](../e2ee-foundations.zh.md)、[检查点加入](snapshot-join.zh.md)、[邀请信任](invitation-trust.zh.md)、[恢复保险库](recovery-vault.zh.md)、[客户端保管](client-custody.zh.md)、[桌面密钥保管](desktop-custody.zh.md)、[机器共享](machine-sharing.zh.md)、[原子移除](atomic-removal.zh.md)、[控制面可用性](control-plane-availability.zh.md)、[权限账本](permission-ledger.zh.md)、[原生引擎](../native-engine-cloud-e2ee.zh.md)、[Roost 流格式](../roost-streams-format.zh.md)和[主机身份密钥](../host-identity-keys.zh.md)。其中原已批准的 Spec 回到草案，等 owner 与本文一起批准。在[实施计划](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#实施计划)各阶段落地之前，实现仍沿用旧格式。
 
 本公开 Spec 保留固定来源的设计意图。文中的独立包实现指来源原型，不表示本公共仓已完成。私有设计线的 22 项决策记录未公开，本文已同步其方案方向。[恢复保险库](recovery-vault.zh.md)（2026-10-31 整体批准，2026-11-06 修订）与[桌面密钥保管](desktop-custody.zh.md) Spec 有已批准基线；批准不代表已实现、已部署或真机验收，恢复保险库仍不在 MVP 内。
 

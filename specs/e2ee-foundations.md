@@ -1,6 +1,6 @@
 # E2EE foundation boundary
 
-Status: draft · post-quantum signatures and checkpointed ledger, whitepaper 0.21 ([proposal](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md))
+Status: draft · post-quantum signatures and checkpointed ledger, whitepaper 0.21 ([proposal](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md), [v1 byte layouts](e2ee/formats-v1.md))
 Previously approved revision: [approval](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#ga-control-plane-outage-and-explicit-email-approval)
 Translation: current
 
