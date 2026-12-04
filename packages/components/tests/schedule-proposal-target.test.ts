@@ -505,6 +505,27 @@ describe('schedule-write-sync', () => {
     expect(await pending).toBe('paused');
     await cache.disposeAll();
   });
+  it('waits for hydration before mutating when a stale cached replica exists', async () => {
+    const hydrate = deferred();
+    const stale = { definition: { activationId: 'stale' } };
+    const cache = createManagedStoreCache({
+      releaseDelayMs: 60_000,
+      create: async () => ({
+        dispose() {},
+        getState: () => stale,
+        firstSynced: hydrate.promise,
+        waitUntilSynced: async () => {},
+      }),
+    });
+    const write = vi.fn(() => 'saved');
+    const pending = withScheduleWrite(cache, 'schedule', write);
+    await cache.get('schedule');
+    expect(write).not.toHaveBeenCalled();
+    hydrate.resolve();
+    expect(await pending).toBe('saved');
+    await cache.disposeAll();
+  });
+
   it('creates a new definition offline without waiting for remote hydration', async () => {
     const cache = createManagedStoreCache({
       releaseDelayMs: 60_000,

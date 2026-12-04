@@ -269,7 +269,7 @@ export function useScheduleDocument(id: string | undefined) {
         let synced = false;
         const update = () => {
           const document = store.getState();
-          if (!disposed) setValue({ runtime, id, document, ready: !!document || synced });
+          if (!disposed) setValue({ runtime, id, document, ready: synced });
         };
         const off = store.subscribe(update);
         release = () => {

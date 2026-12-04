@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { WorkspaceRuntime } from '../src/atoms/runtime';
 import { activeWorkspaceRuntimeAtom } from '../src/atoms/runtime';
 import { scheduleRegistryAtom } from '../src/atoms/schedules';
-import { useScheduleRegistrySync, useSchedules } from '../src/hooks/use-schedules';
+import { useScheduleDocument, useScheduleRegistrySync, useSchedules } from '../src/hooks/use-schedules';
 
 const scope = vi.hoisted(() => ({ workspaceId: 'workspace-a', enabled: true }));
 vi.mock('../src/atoms/runtime', async () => {
@@ -388,4 +388,93 @@ describe('Schedule Registry recovery', () => {
       expect(next.rooms.size).toBe(0);
     }
   );
+});
+
+describe('Schedule document detail readiness', () => {
+  let root: Root;
+  let container: HTMLDivElement;
+  let store: ReturnType<typeof createStore>;
+
+  function documentHarness(cached: unknown, firstSynced: Promise<void>) {
+    const listeners = new Set<() => void>();
+    let current = cached;
+    const runtime = {
+      workspaceId: 'workspace-a',
+      acquireScheduleStore: async () => ({
+        roomId: 'schedule-a',
+        firstSynced,
+        getState: () => current,
+        subscribe: (listener: () => void) => {
+          listeners.add(listener);
+          return () => {
+            listeners.delete(listener);
+          };
+        },
+        dispose() {},
+        waitUntilSynced: async () => {},
+      }),
+      releaseScheduleStoreRef: () => {},
+    } as unknown as WorkspaceRuntime;
+    return {
+      runtime,
+      replace: (value: unknown) => {
+        current = value;
+        listeners.forEach((listener) => listener());
+      },
+    };
+  }
+
+  function DocumentHost({ onValue }: { onValue: (value: unknown) => void }) {
+    onValue(useScheduleDocument('schedule-a'));
+    return null;
+  }
+
+  beforeEach(() => {
+    scope.workspaceId = 'workspace-a';
+    store = createStore();
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+  });
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  it('stays not ready on a cached replica until the first sync lands', async () => {
+    const hydrate = deferred();
+    const stale = { definition: { activationId: 'stale' } };
+    const h = documentHarness(stale, hydrate.promise);
+    const seen: Array<{ ready: boolean; document: unknown }> = [];
+    await act(async () => {
+      store.set(activeWorkspaceRuntimeAtom, h.runtime);
+      root.render(
+        <Provider store={store}>
+          <DocumentHost onValue={(value) => seen.push(value as never)} />
+        </Provider>
+      );
+    });
+    expect(seen.at(-1)).toMatchObject({ ready: false, document: stale });
+    const fresh = { definition: { activationId: 'fresh' } };
+    await act(async () => {
+      h.replace(fresh);
+      hydrate.resolve();
+    });
+    expect(seen.at(-1)).toMatchObject({ ready: true, document: fresh });
+  });
+
+  it('marks the detail ready with a missing document after sync finds nothing', async () => {
+    const h = documentHarness(null, Promise.resolve());
+    const seen: Array<{ ready: boolean; document: unknown }> = [];
+    await act(async () => {
+      store.set(activeWorkspaceRuntimeAtom, h.runtime);
+      root.render(
+        <Provider store={store}>
+          <DocumentHost onValue={(value) => seen.push(value as never)} />
+        </Provider>
+      );
+    });
+    await act(async () => {});
+    expect(seen.at(-1)).toMatchObject({ ready: true, document: null });
+  });
 });

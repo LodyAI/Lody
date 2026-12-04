@@ -57,7 +57,7 @@ export async function withScheduleWrite<
 ): Promise<T> {
   const store = await cache.acquire(id);
   try {
-    if (!options?.create && !store.getState()) await store.firstSynced;
+    if (!options?.create) await store.firstSynced;
     return await write(store);
   } finally {
     void store
