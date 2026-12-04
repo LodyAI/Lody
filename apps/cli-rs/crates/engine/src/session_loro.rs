@@ -573,6 +573,19 @@ pub(crate) fn read_pending_loro_session_turns(
                 }
             }
         }
+        let input_blocks = input_cfg
+            .and_then(|c| c.get("inputBlocks"))
+            .and_then(Value::as_array)
+            .filter(|arr| !arr.is_empty())
+            .cloned()
+            .or_else(|| {
+                entry
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .filter(|arr| !arr.is_empty())
+                    .cloned()
+            })
+            .unwrap_or_default();
         out.push(LoroPendingUserTurn {
             turn_id: turn_id.to_string(),
             user_id: entry
@@ -580,6 +593,7 @@ pub(crate) fn read_pending_loro_session_turns(
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
             prompt,
+            input_blocks,
             cli_type: input_cfg
                 .and_then(|c| c.get("cliType"))
                 .and_then(Value::as_str)

@@ -608,6 +608,8 @@ pub struct LoroPendingUserTurn {
     pub turn_id: String,
     pub user_id: Option<String>,
     pub prompt: String,
+    #[serde(default)]
+    pub input_blocks: Vec<Value>,
     pub cli_type: Option<String>,
     pub agent_type: Option<String>,
     pub mode_id: Option<String>,

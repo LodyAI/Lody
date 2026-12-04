@@ -190,6 +190,7 @@ fn compose_runtime(
         worktree: Arc::new(GitWorktreeManager::new(repos_root)),
         backend,
     })
+    .with_data_dir(effective_data_dir.clone())
     .with_data_plane(Arc::clone(&engine_hub) as Arc<dyn DataPlaneSyncPort>);
 
     if let Some(exe) = exe_for_mcp {

@@ -449,6 +449,19 @@ pub enum AcpInboundEvent {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AcpPromptBlock {
+    Text {
+        text: String,
+    },
+    Image {
+        data: String,
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+    },
+}
+
 pub trait AcpEventSink: Send + Sync {
     fn on_acp_event(&self, event: AcpInboundEvent);
 }
@@ -462,6 +475,17 @@ pub trait AcpSessionPort: Send + Sync {
         Ok(())
     }
     fn send_prompt(&self, prompt_text: &str) -> PortResult<()>;
+    fn send_prompt_blocks(&self, blocks: &[AcpPromptBlock]) -> PortResult<()> {
+        let combined = blocks
+            .iter()
+            .filter_map(|b| match b {
+                AcpPromptBlock::Text { text } => Some(text.as_str()),
+                AcpPromptBlock::Image { .. } => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.send_prompt(&combined)
+    }
     fn steer(&self, prompt_text: &str) -> PortResult<SteerVerdict>;
     fn reply_permission(&self, decision: &PermissionDecision) -> PortResult<()>;
     fn cancel_turn(&self) -> PortResult<()>;

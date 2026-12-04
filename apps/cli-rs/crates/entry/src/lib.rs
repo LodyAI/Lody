@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod acp_ipc;
+mod attachments_ipc;
 pub mod data_plane;
 mod history_ipc;
 pub mod ipc;

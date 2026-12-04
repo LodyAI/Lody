@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod attachments;
 pub mod backend;
 pub mod data_plane;
 pub mod error;
@@ -9,6 +10,12 @@ pub mod machine_monitor;
 pub mod session_history;
 pub mod storage;
 
+pub use attachments::{
+    LocalImageSource, PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
+    PreparedSessionImage, ResolveLocalImageRequest, SESSION_FILE_MAX_COUNT,
+    SESSION_FILE_MAX_SIZE_BYTES, SESSION_IMAGE_MAX_SIZE_BYTES, SendLocalFilesRequest,
+    SentLocalFileRecord, SessionAttachmentPort,
+};
 pub use backend::{
     AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, BlobTransferPort,
     BlobUploadRequest, CANONICAL_LODY_CLOUD_ORIGIN, ControlPlanePort, E2eeControlPort,
@@ -36,8 +43,9 @@ pub use execution::{
     AcpAuthenticationProgress, AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus,
     AcpCapabilityRefreshOutcome, AcpCapabilityRefreshRequest, AcpCommandSummary,
     AcpConfigOptionChoice, AcpConfigOptionSummary, AcpEventSink, AcpInboundEvent, AcpLauncherPort,
-    AcpModeSummary, AcpModelSummary, AcpNativeActivity, AcpProtocolVersion, AcpSessionArchiveMode,
-    AcpSessionArchiveOutcome, AcpSessionPort, AcpSpawnSpec, AgentConfigRecord,
+    AcpModeSummary, AcpModelSummary, AcpNativeActivity, AcpPromptBlock, AcpProtocolVersion,
+    AcpSessionArchiveMode, AcpSessionArchiveOutcome, AcpSessionPort, AcpSpawnSpec,
+    AgentConfigRecord,
     ArtifactRegistryPort, AutomationHostOps, AutomationProgramContext, AutomationProgramEvaluation,
     AutomationSandboxPort, BranchListPage, BranchListQuery, BrowseDirectoryEntry,
     BrowseDirectoryPage, BrowseDirectoryQuery, BrowseEntryHints, BrowseRootsInfo,

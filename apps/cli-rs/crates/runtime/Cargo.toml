@@ -13,6 +13,7 @@ lody-app.workspace = true
 lody-kernel.workspace = true
 lody-ports.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

@@ -1,11 +1,14 @@
 use crate::{DaemonDependencies, McpStdioMountBuilder, parse_agent_config_record};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use chrono::SecondsFormat;
 use lody_app::McpHttpEndpointConfig;
 use lody_ports::{
-    AcpEventSink, AcpInboundEvent, AcpSessionPort, AgentConfigRecord, DataPlanePushSink,
-    DataPlaneRoom, DataPlaneSyncPort, LoroMetaSessionInfo, LoroPendingUserTurn,
+    AcpEventSink, AcpInboundEvent, AcpPromptBlock, AcpSessionPort, AgentConfigRecord,
+    DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, LoroMetaSessionInfo, LoroPendingUserTurn,
     LoroSessionDocMutation, MachineFlockSessionCommand, McpServerMount, McpServerTransport,
-    PermissionDecision, SessionId, SessionLiveActivity, SessionLiveStatus, WorkspaceId,
+    PermissionDecision, ResolveLocalImageRequest, SessionAttachmentPort, SessionId,
+    SessionLiveActivity, SessionLiveStatus, WorkspaceId,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -99,6 +102,7 @@ type SessionSlotMap = BTreeMap<(String, String), Arc<Mutex<SessionSlot>>>;
 pub(crate) struct LoroSessionRunner {
     deps: Arc<DaemonDependencies>,
     data_plane: Arc<dyn DataPlaneSyncPort>,
+    attachments: Arc<dyn SessionAttachmentPort>,
     push_sink: Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,
     mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
     mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
@@ -109,12 +113,14 @@ impl LoroSessionRunner {
     pub(crate) fn new(
         deps: Arc<DaemonDependencies>,
         data_plane: Arc<dyn DataPlaneSyncPort>,
+        attachments: Arc<dyn SessionAttachmentPort>,
         mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
         mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
     ) -> Self {
         Self {
             deps,
             data_plane,
+            attachments,
             push_sink: Arc::new(RwLock::new(None)),
             mcp_endpoint,
             mcp_stdio_mount_builder,
@@ -872,17 +878,20 @@ impl LoroSessionRunner {
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AcpInboundEvent>();
         sink_router.set_sender(Some(ev_tx));
 
+        let prompt_blocks = self
+            .build_prompt_blocks(workspace_id, session_id, &turn)
+            .await;
         let port_for_prompt = Arc::clone(&port);
-        let prompt_text = turn.prompt.clone();
-        let send_res =
-            tokio::task::spawn_blocking(move || port_for_prompt.send_prompt(&prompt_text))
-                .await
-                .unwrap_or_else(|e| {
-                    Err(lody_ports::PortError::new(
-                        lody_ports::PortErrorKind::Internal,
-                        e.to_string(),
-                    ))
-                });
+        let send_res = tokio::task::spawn_blocking(move || {
+            port_for_prompt.send_prompt_blocks(&prompt_blocks)
+        })
+        .await
+        .unwrap_or_else(|e| {
+            Err(lody_ports::PortError::new(
+                lody_ports::PortErrorKind::Internal,
+                e.to_string(),
+            ))
+        });
         if let Err(err) = send_res {
             sink_router.set_sender(None);
             self.drop_warm_agent(slot);
@@ -1264,5 +1273,106 @@ impl LoroSessionRunner {
             dp.update_loro_session_meta_fields(&ws, &sid, &fields)
         })
         .await;
+    }
+
+    async fn build_prompt_blocks(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        turn: &LoroPendingUserTurn,
+    ) -> Vec<AcpPromptBlock> {
+        if turn.input_blocks.is_empty() {
+            return vec![AcpPromptBlock::Text {
+                text: turn.prompt.clone(),
+            }];
+        }
+        let attachments = Arc::clone(&self.attachments);
+        let ws = workspace_id.clone();
+        let sid = SessionId(session_id.to_string());
+        let raw_blocks = turn.input_blocks.clone();
+        let fallback_text = turn.prompt.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            for block in raw_blocks {
+                let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
+                match kind {
+                    "text" => {
+                        if let Some(text) = block.get("text").and_then(Value::as_str) {
+                            out.push(AcpPromptBlock::Text {
+                                text: text.to_string(),
+                            });
+                        }
+                    }
+                    "image" => {
+                        let mime_type = block
+                            .get("mimeType")
+                            .and_then(Value::as_str)
+                            .unwrap_or("image/png")
+                            .to_string();
+                        if let Some(inline_data) = block
+                            .get("data")
+                            .or_else(|| block.get("base64"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            out.push(AcpPromptBlock::Image {
+                                data: inline_data.to_string(),
+                                mime_type,
+                            });
+                            continue;
+                        }
+                        let image_id = block
+                            .get("imageId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let local_image_id = block
+                            .get("localImageId")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned);
+                        let storage_session_id = block
+                            .get("storageSessionId")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned);
+                        let machine_id = block
+                            .get("machineId")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned);
+                        if !image_id.is_empty() || local_image_id.is_some() {
+                            let req = ResolveLocalImageRequest {
+                                workspace_id: ws.clone(),
+                                session_id: sid.clone(),
+                                image_id,
+                                local_image_id,
+                                storage_session_id,
+                                machine_id,
+                            };
+                            if let Ok(path) = attachments.resolve_local_image(&req)
+                                && let Ok(bytes) = std::fs::read(&path)
+                                && !bytes.is_empty()
+                            {
+                                out.push(AcpPromptBlock::Image {
+                                    data: STANDARD.encode(&bytes),
+                                    mime_type,
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if out.is_empty() {
+                out.push(AcpPromptBlock::Text {
+                    text: fallback_text,
+                });
+            }
+            out
+        })
+        .await
+        .unwrap_or_else(|_| {
+            vec![AcpPromptBlock::Text {
+                text: turn.prompt.clone(),
+            }]
+        })
     }
 }

@@ -4,7 +4,7 @@ pub use lody_ports::{
     AcpAuthMethodSummary, AcpAuthenticateAction, AcpAuthenticateOutcome, AcpAuthenticateRequest,
     AcpAuthenticationProgress, AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus,
     AcpCapabilityRefreshOutcome, AcpCapabilityRefreshRequest, AcpCommandSummary,
-    AcpConfigOptionChoice, AcpConfigOptionSummary, AcpModeSummary, AcpModelSummary,
+    AcpConfigOptionChoice, AcpConfigOptionSummary, AcpModeSummary, AcpModelSummary, AcpPromptBlock,
     AcpProtocolVersion, AcpSessionMonitorSnapshot, AgentConfigRecord, AnchorSyncStatus,
     AutomationActivityCursor,
     AutomationActivityPage, AutomationRegistrationInput, AutomationRunInput, AutomationWaitRecord,
@@ -13,21 +13,24 @@ pub use lody_ports::{
     CustomCommandSpec, DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
     DataPlaneSyncResult, DelegatedResultRecord, DiffCaptureScope, DiffFileEntry,
     DirectoryChildEntry, DirectoryListPage, EntitlementStatus, FileSearchResult, HistoryBlock,
-    HistoryTurnRecord, InboxCategory, LocalMachineRegistration, LocalProjectGitSummary,
-    LocalProjectId, LocalProjectRecord, LocalProjectRemovalPreflight,
+    HistoryTurnRecord, InboxCategory, LocalImageSource, LocalMachineRegistration,
+    LocalProjectGitSummary, LocalProjectId, LocalProjectRecord, LocalProjectRemovalPreflight,
     LocalProjectWorktreeCleanupItem, LoroMetaSessionInfo, LoroPendingUserTurn,
     LoroSessionControlSnapshot, LoroSessionDocMutation, LODY_MACHINE_MONITOR_STATE_TTL_MS,
     MAX_SCHEDULE_PROMPT_BYTES, MachineFlockSessionCommand, MachineId,
     MachineIdentityRestoreOutcome, MachineMonitorObserverState, MachineMonitorResourceUsage,
     MachineMonitorSampler, MachineMonitorSnapshot, McpEnvVar, McpHttpHeader,
     McpServerMount, McpServerTransport, PendingInboxInputSummary, PermissionDecision,
-    PlatformCapability, PortError, PortErrorKind, PortResult, PreparedProjectAdd,
+    PlatformCapability, PortError, PortErrorKind, PortResult, PrepareAttachmentRequest,
+    PrepareLocalImageRequest, PreparedAttachmentResult, PreparedProjectAdd, PreparedSessionImage,
     PreviewCandidateRecord, ProfileId, ProjectFileReadResult, ProjectLocalMemberProbe,
     ProjectSkillEntry, ProjectSkillGroupEntry, ProjectSkillsListing, ProjectSubmoduleProbe,
-    ScannedFileEntry, ScannedFileIndex,
-    ScheduleEditPatch, ScheduleProposalOutcome, ScheduleRecord, SessionHistoryReadResult,
-    SessionHistoryRpcPort, SessionHistorySubscriptionSink, SessionHistoryWriteResult, SessionId,
-    SessionLiveActivity, SessionLiveStatus, SessionMetaSnapshot,
+    ResolveLocalImageRequest, SESSION_FILE_MAX_COUNT, SESSION_FILE_MAX_SIZE_BYTES,
+    SESSION_IMAGE_MAX_SIZE_BYTES, ScannedFileEntry, ScannedFileIndex, ScheduleEditPatch,
+    ScheduleProposalOutcome, ScheduleRecord, SendLocalFilesRequest, SentLocalFileRecord,
+    SessionAttachmentPort, SessionHistoryReadResult, SessionHistoryRpcPort,
+    SessionHistorySubscriptionSink, SessionHistoryWriteResult, SessionId, SessionLiveActivity,
+    SessionLiveStatus, SessionMetaSnapshot,
     SteerVerdict, StorageLeaseMode, TERMINAL_MAX_PER_SESSION, TerminalAttachReplay,
     TerminalEventSink, TerminalOpenOutcome, TerminalOutboundEvent, TerminalSnapshot,
     TurnDiffSummary, TurnId, TurnTerminalOutcome, UserId, VerifiedPrincipal, WorkspaceId,
@@ -869,6 +872,9 @@ pub trait ApplicationService: Send + Sync {
         })
     }
     fn session_history_rpc(&self) -> Option<Arc<dyn SessionHistoryRpcPort>> {
+        None
+    }
+    fn session_attachments(&self) -> Option<Arc<dyn SessionAttachmentPort>> {
         None
     }
 }

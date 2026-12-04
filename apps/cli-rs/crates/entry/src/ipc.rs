@@ -629,6 +629,46 @@ async fn handle_session_control(
             )
             .await
         }
+        "session/image-prepare-local" => {
+            crate::attachments_ipc::handle_session_image_prepare_local(
+                &st,
+                &headers,
+                workspace_id,
+                session_id,
+                &payload,
+            )
+            .await
+        }
+        "session/image-resolve-local" => {
+            crate::attachments_ipc::handle_session_image_resolve_local(
+                &st,
+                &headers,
+                workspace_id,
+                session_id,
+                &payload,
+            )
+            .await
+        }
+        "session/attachment-prepare" => {
+            crate::attachments_ipc::handle_session_attachment_prepare(
+                &st,
+                &headers,
+                workspace_id,
+                session_id,
+                &payload,
+            )
+            .await
+        }
+        "session/file-send-local" => {
+            crate::attachments_ipc::handle_session_file_send_local(
+                &st,
+                &headers,
+                workspace_id,
+                session_id,
+                &payload,
+            )
+            .await
+        }
         "machine/ping" => {
             let request_id = payload
                 .get("requestId")

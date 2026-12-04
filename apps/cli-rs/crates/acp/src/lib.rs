@@ -14,8 +14,9 @@ pub use protocol::ProtocolVersionCache;
 use lody_ports::{
     AcpAuthenticateOutcome, AcpAuthenticateRequest, AcpAuthenticationProgress,
     AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus, AcpCapabilityRefreshOutcome,
-    AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpNativeActivity, AcpProtocolVersion,
-    AcpSessionArchiveMode, AcpSessionArchiveOutcome, AcpSessionPort, AcpSpawnSpec,
+    AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpNativeActivity, AcpPromptBlock,
+    AcpProtocolVersion, AcpSessionArchiveMode, AcpSessionArchiveOutcome, AcpSessionPort,
+    AcpSpawnSpec,
     AgentConfigRecord, ArtifactRegistryPort, InstalledArtifact, ManagedArtifactSource,
     McpHttpHeader, McpServerMount, McpServerTransport, PermissionDecision, PortError,
     PortErrorKind, PortResult, SteerVerdict,
@@ -1089,19 +1090,43 @@ impl AcpSessionPort for StdioAcpSession {
     }
 
     fn send_prompt(&self, prompt_text: &str) -> PortResult<()> {
+        self.send_prompt_blocks(&[AcpPromptBlock::Text {
+            text: prompt_text.to_string(),
+        }])
+    }
+
+    fn send_prompt_blocks(&self, blocks: &[AcpPromptBlock]) -> PortResult<()> {
         let req_id = self.shared.next_rpc_id.fetch_add(1, Ordering::SeqCst);
         self.shared
             .v2_prompt_accepted
             .store(false, Ordering::SeqCst);
         self.shared.active_prompt_id.store(req_id, Ordering::SeqCst);
         self.shared.prompt_in_flight.store(true, Ordering::SeqCst);
+        let prompt_items: Vec<Value> = if blocks.is_empty() {
+            vec![json!({ "type": "text", "text": "" })]
+        } else {
+            blocks
+                .iter()
+                .map(|block| match block {
+                    AcpPromptBlock::Text { text } => json!({
+                        "type": "text",
+                        "text": text,
+                    }),
+                    AcpPromptBlock::Image { data, mime_type } => json!({
+                        "type": "image",
+                        "data": data,
+                        "mimeType": mime_type,
+                    }),
+                })
+                .collect()
+        };
         let res = self.shared.write_json(&json!({
             "jsonrpc": "2.0",
             "id": req_id,
             "method": "session/prompt",
             "params": {
                 "sessionId": self.acp_session_id,
-                "prompt": [{ "type": "text", "text": prompt_text }]
+                "prompt": prompt_items,
             }
         }));
         if res.is_err() {

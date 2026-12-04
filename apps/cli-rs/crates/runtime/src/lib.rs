@@ -3,6 +3,7 @@
 
 mod acp_helpers;
 pub mod actor;
+mod attachments;
 pub mod automation_runner;
 mod loro_session_runner;
 pub mod machine_monitor;
@@ -45,8 +46,8 @@ use lody_ports::{
     MachineIdentityPort, MachineMonitorSampler, McpServerMount, PrPollerStorePort,
     PreviewCandidateRecord,
     ProjectStorePort, PtyPort, ScheduleLedgerPort, ScheduleProposalInput, ScheduleRepoPort,
-    SessionHistoryRpcPort, SessionLiveStatus, SessionRunStatus, StorageLeasePort, TerminalOpenSpec,
-    WorktreePort,
+    SessionAttachmentPort, SessionHistoryRpcPort, SessionLiveStatus, SessionRunStatus,
+    StorageLeasePort, TerminalOpenSpec, WorktreePort,
     validate_schedule_identifier, validate_schedule_prompt, validate_schedule_rule,
     validate_schedule_title,
 };
@@ -102,6 +103,7 @@ pub struct DaemonRuntime {
     deps: Arc<DaemonDependencies>,
     machine_monitor: Arc<dyn MachineMonitorSampler>,
     roost_history: Arc<roost_history::RoostHistoryService>,
+    attachments: Arc<attachments::LocalSessionAttachmentStore>,
     data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
     loro_runner: Option<loro_session_runner::LoroSessionRunner>,
     mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
@@ -155,10 +157,15 @@ impl DaemonRuntime {
             machine_monitor::HostMachineMonitorSampler::new(deps.machine_id.0.clone()),
         );
         let roost_history = Arc::new(roost_history::RoostHistoryService::new());
+        let attachments = Arc::new(attachments::LocalSessionAttachmentStore::new(
+            deps.machine_id.0.clone(),
+            std::env::temp_dir().join("lody-attachments"),
+        ));
         Self {
             deps: Arc::new(deps),
             machine_monitor,
             roost_history,
+            attachments,
             data_plane: None,
             loro_runner: None,
             mcp_endpoint: Arc::new(RwLock::new(None)),
@@ -171,12 +178,18 @@ impl DaemonRuntime {
         }
     }
 
+    pub fn with_data_dir(self, data_dir: PathBuf) -> Self {
+        self.attachments.set_data_dir(data_dir);
+        self
+    }
+
     pub fn with_data_plane(mut self, data_plane: Arc<dyn DataPlaneSyncPort>) -> Self {
         self.roost_history
             .attach_data_plane(Arc::clone(&data_plane));
         let runner = loro_session_runner::LoroSessionRunner::new(
             Arc::clone(&self.deps),
             Arc::clone(&data_plane),
+            Arc::clone(&self.attachments) as Arc<dyn SessionAttachmentPort>,
             Arc::clone(&self.mcp_endpoint),
             self.mcp_stdio_mount_builder.clone(),
         );
@@ -191,6 +204,7 @@ impl DaemonRuntime {
             self.loro_runner = Some(loro_session_runner::LoroSessionRunner::new(
                 Arc::clone(&self.deps),
                 dp,
+                Arc::clone(&self.attachments) as Arc<dyn SessionAttachmentPort>,
                 Arc::clone(&self.mcp_endpoint),
                 self.mcp_stdio_mount_builder.clone(),
             ));
@@ -2753,5 +2767,9 @@ impl ApplicationService for DaemonRuntime {
         } else {
             None
         }
+    }
+
+    fn session_attachments(&self) -> Option<Arc<dyn SessionAttachmentPort>> {
+        Some(Arc::clone(&self.attachments) as Arc<dyn SessionAttachmentPort>)
     }
 }
