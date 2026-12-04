@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { RepoClient } from '@loro-dev/loro-repo-client';
+import type { NamespaceDiagnostics, RepoClient } from '@loro-dev/loro-repo-client';
 import type { NativeEngineSwitch } from './native-engine-switch';
 
 /**
@@ -91,8 +91,22 @@ export interface NativeEngineDiagnostics {
       blockedSeal: number;
       openFailures: number;
       lastErrorClass?: NativeRemoteErrorClass;
+      /** From the engine's `getDiagnostics`; absent when it lacks the capability. */
+      liveRooms?: { websocket: number; sse: number; longPoll: number };
+      websocketFallbacks?: number;
+      websocketReconnects?: number;
+      lastPullMinutesAgo?: number | null;
+      lastPushMinutesAgo?: number | null;
     }>;
     statusUnavailable?: true;
+    /** Failed opens of pulled encrypted content since the engine started, by reason. */
+    openFailures?: {
+      decryptFailed: number;
+      badSignature: number;
+      unadmittedWriter: number;
+      missingKey: number;
+      noProvider: number;
+    };
   };
   readonly hostLog: Array<{
     minutesAgo: number | null;
@@ -107,6 +121,18 @@ export interface NativeEngineDiagnostics {
     };
   }>;
 }
+
+/** The engine serves `getDiagnostics` (0.2.0-next.2 and later). */
+const DIAGNOSTICS_CAPABILITY = 'diagnostics';
+
+/** Only the five counts; a field the engine adds later stays on the device. */
+const openFailureCounts = (counts: NamespaceDiagnostics['openFailures']) => ({
+  decryptFailed: counts.decryptFailed,
+  badSignature: counts.badSignature,
+  unadmittedWriter: counts.unadmittedWriter,
+  missingKey: counts.missingKey,
+  noProvider: counts.noProvider,
+});
 
 /** The host's start records, reduced to short codes, counts and minutes ago. */
 async function readHostLog(dataDir: string, now: number) {
@@ -180,8 +206,28 @@ export async function collectNativeEngineDiagnostics(input: {
     remotes: [],
   };
   if (opened && client) {
+    const sync = info?.capabilities.includes(DIAGNOSTICS_CAPABILITY)
+      ? await client.getDiagnostics(workspaceId).catch(() => undefined)
+      : undefined;
+    const ago = (at: number | null) => (at === null ? null : minutesAgo(now, at));
     try {
       const statuses = await client.getRemoteStatus(workspaceId);
+      const activity = (remoteId: string) => {
+        const remote = sync?.remotes.find((entry) => entry.remoteId === remoteId);
+        return remote
+          ? {
+              liveRooms: {
+                websocket: remote.liveRooms.websocket,
+                sse: remote.liveRooms.sse,
+                longPoll: remote.liveRooms.longPoll,
+              },
+              websocketFallbacks: remote.websocketFallbacks,
+              websocketReconnects: remote.websocketReconnects,
+              lastPullMinutesAgo: ago(remote.lastPullAtMs),
+              lastPushMinutesAgo: ago(remote.lastPushAtMs),
+            }
+          : {};
+      };
       workspace = {
         ...workspace,
         remotes: statuses.slice(0, 8).map((status) => ({
@@ -194,11 +240,13 @@ export async function collectNativeEngineDiagnostics(input: {
           blockedSeal: status.blockedRooms.filter((room) => room.direction === 'seal').length,
           openFailures: status.blockedRooms.reduce((sum, room) => sum + room.openFailures, 0),
           ...(status.lastError ? { lastErrorClass: classifyRemoteError(status.lastError) } : {}),
+          ...activity(status.remoteId),
         })),
       };
     } catch {
       workspace = { ...workspace, statusUnavailable: true };
     }
+    if (sync) workspace = { ...workspace, openFailures: openFailureCounts(sync.openFailures) };
   }
   return {
     version: 1,

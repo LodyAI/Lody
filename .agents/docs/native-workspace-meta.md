@@ -26,7 +26,13 @@ migration or write-back failures with whole minutes since the latest ones, the
 host's hardening records, and for the reported workspace the live transport
 requested and each remote's outbox counts, blocked rooms, open failures and
 last-error class (`classifyRemoteError`: `tls_untrusted`, `network`, `auth`,
-`server` or `other`, from the engine's text, which stays on the device). It
+`server` or `other`, from the engine's text, which stays on the device). With
+the engine's `diagnostics` capability it adds, from `getDiagnostics` matched to
+each remote by its id (which is not sent), live rooms per transport,
+WebSocket-to-SSE fallbacks and reconnects, whole minutes since the last pull and
+push (null when none since the engine started), and the workspace's open
+failures by reason; without the capability, or if the call fails, those fields
+are left out and the rest of the report is unchanged. It
 holds counts, minutes, states and short codes only; never add IDs, absolute
 times, key material, plaintext, tokens, URLs or the engine's free-text errors.
 An encrypted workspace's desktop report attaches desktop main's copy alone,
