@@ -1126,6 +1126,77 @@ export class InboxSqlite {
       .all(batch.batchId, after, limit)
       .map((row) => this.decodeMember(row));
   }
+  /** Unclaimed, unconsumed completed results waiting in this Session's Inbox. */
+  unreadCompleted(scope: InboxScope, limit = 20): InboxMember[] {
+    return this.db
+      .prepare(
+        'SELECT sequence,operation_id,operation_kind,source_turn_id,created_at,completed_at,chain_depth,completion_json FROM inbox_results WHERE workspace_id=? AND session_id=? AND user_id=? AND consumed=0 AND claim IS NULL ORDER BY sequence LIMIT ?'
+      )
+      .all(scope.workspaceId, scope.sessionId, scope.userId, limit)
+      .map((row) => this.decodeMember(row));
+  }
+  /**
+   * Acknowledge an unclaimed finished Operation after the requester explicitly
+   * read its terminal state, avoiding redundant automatic wake-up batches.
+   * Already-claimed batches are left intact so fencing invariants stay exact.
+   */
+  acknowledgeOperation(scope: InboxScope, operationId: string): boolean {
+    return this.transaction(() => {
+      const changes = this.db
+        .prepare(
+          'UPDATE inbox_results SET consumed=1,consumed_at=COALESCE(consumed_at,?) WHERE workspace_id=? AND session_id=? AND user_id=? AND operation_id=? AND consumed=0 AND claim IS NULL'
+        )
+        .run(this.now(), scope.workspaceId, scope.sessionId, scope.userId, operationId).changes;
+      return changes > 0;
+    });
+  }
+  /**
+   * Acknowledge unclaimed results whose succeeded target assistant turns have
+   * all been read in full by the requester. Operations with errors, failures,
+   * cancellations, or unread sibling items stay unconsumed.
+   */
+  acknowledgeReadAssistantTurns(
+    scope: InboxScope,
+    readTurnsBySession: ReadonlyMap<string, ReadonlySet<string>>
+  ): string[] {
+    if (readTurnsBySession.size === 0) return [];
+    return this.transaction(() => {
+      const unread = this.unreadCompleted(scope, 100);
+      const acknowledged: string[] = [];
+      for (const member of unread) {
+        const completion = member.completion as {
+          type?: string;
+          value?: {
+            items?: Array<{
+              status?: string;
+              target?: { sessionId?: string };
+              assistantTurnId?: string;
+            }>;
+          };
+        };
+        const items =
+          completion?.type === 'result' && Array.isArray(completion.value?.items)
+            ? completion.value.items
+            : undefined;
+        if (!items?.length) continue;
+        const allRead = items.every(
+          (item) =>
+            item.status === 'succeeded' &&
+            typeof item.target?.sessionId === 'string' &&
+            typeof item.assistantTurnId === 'string' &&
+            readTurnsBySession.get(item.target.sessionId)?.has(item.assistantTurnId) === true
+        );
+        if (!allRead) continue;
+        const changes = this.db
+          .prepare(
+            'UPDATE inbox_results SET consumed=1,consumed_at=COALESCE(consumed_at,?) WHERE sequence=? AND consumed=0 AND claim IS NULL'
+          )
+          .run(this.now(), member.sequence).changes;
+        if (changes > 0) acknowledged.push(member.operationId);
+      }
+      return acknowledged;
+    });
+  }
   memberSources(batch: InboxBatch): Array<{ sequence: number; sourceTurnId?: string }> {
     return (
       this.db

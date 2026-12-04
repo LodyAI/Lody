@@ -1471,9 +1471,10 @@ it('gives agents the output continuation but keeps the history copy in the older
   ]);
   const batch = f.sql.prepare(f.input, 'owner')!;
   const members = f.sql.members(batch);
-  expect(batchPreview(batch, members)).toContain(
-    '"continue":{"sessionId":"B","turnId":"assistant:b-input"'
-  );
+  const preview = batchPreview(batch, members);
+  expect(preview).toContain('=== Operation long (session_chat');
+  expect(preview).toContain('"continue":{"sessionId":"B","turnId":"assistant:b-input"');
+  expect(preview).toContain('finding finding');
   const [history] = batchHistoryMembers(batch, members);
   if (history?.completion.type !== 'result') throw new Error('expected result');
   const item = history.completion.value.items[0];
@@ -1945,4 +1946,86 @@ it('retains a failed settlement without blocking a later receipt from being reco
   } finally {
     db.close();
   }
+});
+
+it('lists unread completed operations and auto-acknowledges unclaimed results without touching claimed batches', () => {
+  const f = fixture();
+  f.start();
+  const singleTarget = { sessionId: 'B' as SessionId, userTurnId: 'b-1' };
+  const batchTarget1 = { sessionId: 'C' as SessionId, userTurnId: 'c-1' };
+  const batchTarget2 = { sessionId: 'D' as SessionId, userTurnId: 'd-1' };
+  f.add('op-single', 0, [
+    {
+      status: 'succeeded',
+      target: singleTarget,
+      assistantTurnId: 'assistant:b-1',
+      output: { text: 'Line 1\nLine 2' },
+    },
+  ]);
+  f.add('op-batch', 0, [
+    { status: 'succeeded', target: batchTarget1, assistantTurnId: 'assistant:c-1' },
+    { status: 'succeeded', target: batchTarget2, assistantTurnId: 'assistant:d-1' },
+  ]);
+  f.add('op-failed', 0, [
+    {
+      status: 'failed',
+      target: { sessionId: 'E' as SessionId, userTurnId: 'e-1' },
+      error: { code: 'TARGET_FAILED', message: 'boom', retryable: false },
+    },
+  ]);
+
+  expect(f.sql.unreadCompleted(f.input).map((m) => m.operationId)).toEqual([
+    'op-single',
+    'op-batch',
+    'op-failed',
+  ]);
+
+  // Partial read of op-batch must NOT acknowledge it.
+  const readMap = new Map<string, Set<string>>([
+    ['B', new Set(['assistant:b-1'])],
+    ['C', new Set(['assistant:c-1'])],
+  ]);
+  expect(f.sql.acknowledgeReadAssistantTurns(f.input, readMap)).toEqual(['op-single']);
+  expect(f.sql.unreadCompleted(f.input).map((m) => m.operationId)).toEqual([
+    'op-batch',
+    'op-failed',
+  ]);
+
+  // Reading the second target completes op-batch; op-failed stays unacknowledged.
+  readMap.set('D', new Set(['assistant:d-1']));
+  expect(f.sql.acknowledgeReadAssistantTurns(f.input, readMap)).toEqual(['op-batch']);
+  expect(f.sql.unreadCompleted(f.input).map((m) => m.operationId)).toEqual(['op-failed']);
+
+  // Claimed batch member cannot be acknowledged out from under the batch.
+  const claimedBatch = f.sql.prepare(f.input, 'owner')!;
+  expect(f.sql.acknowledgeOperation(f.input, 'op-failed')).toBe(false);
+  expect(f.sql.members(claimedBatch).map((m) => m.operationId)).toEqual(['op-failed']);
+
+  // Direct operation_get acknowledgement consumes unclaimed rows while keeping operations readable.
+  f.add('op-direct', 0, [
+    { status: 'succeeded', target: singleTarget, assistantTurnId: 'assistant:b-2' },
+  ]);
+  expect(f.sql.acknowledgeOperation(f.input, 'op-direct')).toBe(true);
+  expect(f.sql.unreadCompleted(f.input)).toEqual([]);
+  expect(f.store.get('A' as SessionId, 'op-direct').state).toBe('finished');
+});
+
+it('renders batchPreview with unescaped markdown text instead of escaped single-line JSON', () => {
+  const f = fixture();
+  f.start();
+  f.add('op-md', 0, [
+    {
+      status: 'succeeded',
+      target: { sessionId: 'B' as SessionId, userTurnId: 'b-md' },
+      assistantTurnId: 'assistant:b-md',
+      output: {
+        text: '### Verdict\n- item one',
+      },
+    },
+  ]);
+  const batch = f.sql.prepare(f.input, 'owner')!;
+  const preview = batchPreview(batch, f.sql.members(batch));
+  expect(preview).toContain('=== Operation op-md (session_chat');
+  expect(preview).toContain('### Verdict\n- item one');
+  expect(preview).not.toContain('### Verdict\\n- item one');
 });

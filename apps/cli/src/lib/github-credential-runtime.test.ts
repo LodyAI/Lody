@@ -9,6 +9,7 @@ function harness(
     app?: string;
     owner?: boolean;
     offline?: boolean;
+    debug?: boolean;
   } = {}
 ) {
   const events: string[] = [];
@@ -17,6 +18,7 @@ function harness(
     githubCredentialRuntime +
       '\n({ readCredentialPolicy, selectGitHubCredential, githubCredentials, readCredentialContext })',
     {
+      process: { env: options.debug ? { LODY_GITHUB_DEBUG: '1' } : {} },
       getContext: () => ({
         contextToken: 'fixture',
         allowLocalAuth: options.owner ?? true,
@@ -153,5 +155,26 @@ describe('ordered GitHub credentials', () => {
     expect(() =>
       h.context.readCredentialContext({}, '/broker', { LODY_ALLOW_LOCAL_AUTH: 'true' })
     ).toThrow('context_missing');
+  });
+  it('suppresses benign personal_auth_missing and selected logs unless LODY_GITHUB_DEBUG=1', async () => {
+    const quiet = harness({});
+    const selected = await quiet.context.selectGitHubCredential(
+      'org/repo',
+      quiet.context.readCredentialPolicy(),
+      quiet.local,
+      true
+    );
+    expect(selected.source).toBe('local');
+    expect(quiet.logs).toEqual([]);
+
+    const verbose = harness({ debug: true });
+    await verbose.context.selectGitHubCredential(
+      'org/repo',
+      verbose.context.readCredentialPolicy(),
+      verbose.local,
+      true
+    );
+    expect(verbose.logs.join('\n')).toContain('personal_auth_missing');
+    expect(verbose.logs.join('\n')).toContain('"stage":"selected"');
   });
 });

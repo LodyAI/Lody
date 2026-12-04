@@ -1,11 +1,4 @@
-/**
- * Single-pass cross-model token estimator for output truncation and history budgets.
- *
- * Biases slightly conservative so an 8K budget rarely overflows non-o200k tokenizers
- * (e.g. Claude, cl100k, Gemini), without shipping multi-megabyte BPE vocab tables.
- * Splits ASCII into letters, digits, punctuation, spaces, and newlines, and penalizes
- * long unbroken alphanumeric runs (identifiers, UUIDs, hex, base64).
- */
+/** Conservative single-pass cross-model token estimator for truncation and history budgets. */
 export function estimateTextTokens(text: string): number {
   let cjk = 0;
   let asciiAlpha = 0;
@@ -38,7 +31,6 @@ export function estimateTextTokens(text: string): number {
     }
 
     alnumRun = 0;
-    // Combine valid UTF-16 surrogate pairs so CJK Ext-B and emoji count once.
     let codePoint = c;
     if (c >= 0xd800 && c <= 0xdbff && i + 1 < text.length) {
       const low = text.charCodeAt(i + 1);
@@ -49,12 +41,12 @@ export function estimateTextTokens(text: string): number {
     }
 
     if (
-      (codePoint >= 0x4e00 && codePoint <= 0x9fff) || // CJK Unified
-      (codePoint >= 0x3400 && codePoint <= 0x4dbf) || // CJK Ext-A
-      (codePoint >= 0x3000 && codePoint <= 0x30ff) || // CJK Punct + Kana
-      (codePoint >= 0xff00 && codePoint <= 0xffef) || // Fullwidth
-      (codePoint >= 0xac00 && codePoint <= 0xd7af) || // Hangul
-      (codePoint >= 0x20000 && codePoint <= 0x3ffff) // CJK Ext-B+
+      (codePoint >= 0x4e00 && codePoint <= 0x9fff) ||
+      (codePoint >= 0x3400 && codePoint <= 0x4dbf) ||
+      (codePoint >= 0x3000 && codePoint <= 0x30ff) ||
+      (codePoint >= 0xff00 && codePoint <= 0xffef) ||
+      (codePoint >= 0xac00 && codePoint <= 0xd7af) ||
+      (codePoint >= 0x20000 && codePoint <= 0x3ffff)
     ) {
       cjk += 1;
     } else {

@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { runCommandTextLegacy } from '@lody/shared/node/process';
 import { canReadSessionForCliRequester } from '@/lib/cloud-cli-port';
 import { LODY_AUTH_URL } from '@/utils/const';
@@ -19,6 +20,7 @@ import { turnNotificationAudience } from '@/lib/notifications/turn-notification-
 import { registerAgentRoleTools } from './agent-role-tools';
 import { proposeAgentRole } from '@/lib/agent-role-proposal';
 import { batchPage } from '@/orchestration/inbox/batch-page';
+import type { InboxMember } from '@/orchestration/inbox/model';
 import { isSessionCollaborationStopped } from '@lody/shared';
 import {
   assertMachineFlockCacheSufficient,
@@ -1519,6 +1521,201 @@ const getSharedOperationStore = (): LodyOperationStore => {
 const withOperationStore = <T>(fn: (store: LodyOperationStore) => T): Promise<T> =>
   runWithOperationStoreBusyRetry(() => fn(getSharedOperationStore()));
 
+const MAX_TRACKED_READ_REQUESTERS = 128;
+const MAX_TRACKED_READ_TURNS_PER_REQUESTER = 500;
+const readAssistantTurnsByRequester = new Map<string, Map<string, Set<string>>>();
+
+const tryWithExistingOperationStore = async <T>(
+  fn: (store: LodyOperationStore) => T
+): Promise<T | undefined> => {
+  const ctx = mcpSessionContextStorage.getStore();
+  if (!ctx) return undefined;
+  try {
+    ctx.assertOperationInboxAvailable?.();
+    const storePath = getLodyOperationStorePath(ctx.machineId);
+    if (!sharedOperationStores.has(storePath) && !existsSync(storePath)) return undefined;
+    return await runWithOperationStoreBusyRetry(() => fn(getSharedOperationStore()));
+  } catch {
+    return undefined;
+  }
+};
+
+type UnreadCompletedOperationSummary = {
+  operationId: string;
+  completedAt?: string;
+  status: string;
+  assistantTurnId?: string;
+};
+
+type InboxCompletionInspect = {
+  type?: string;
+  value?: {
+    items?: Array<{
+      status?: string;
+      target?: { sessionId?: string };
+      assistantTurnId?: string;
+    }>;
+  };
+  partial?: {
+    items?: Array<{
+      status?: string;
+      target?: { sessionId?: string };
+      assistantTurnId?: string;
+    }>;
+  };
+};
+
+const readUnreadCompletedOperationsByTarget = async (
+  ctx: McpSessionContext,
+  userId: string
+): Promise<Map<string, UnreadCompletedOperationSummary[]>> => {
+  const byTarget = new Map<string, UnreadCompletedOperationSummary[]>();
+  const scope = { workspaceId: getMcpWorkspaceId(ctx), sessionId: ctx.sessionId, userId };
+  const unread = await tryWithExistingOperationStore((store) =>
+    typeof store.inbox?.unreadCompleted === 'function' ? store.inbox.unreadCompleted(scope, 50) : []
+  );
+  if (!unread?.length) return byTarget;
+  for (const member of unread) {
+    const completion = member.completion as InboxCompletionInspect | undefined;
+    const items =
+      completion?.type === 'result'
+        ? completion.value?.items
+        : completion?.type === 'partial'
+          ? completion.partial?.items
+          : undefined;
+    if (!Array.isArray(items)) continue;
+    for (const item of items) {
+      const targetSessionId = item.target?.sessionId;
+      if (!targetSessionId) continue;
+      const list = byTarget.get(targetSessionId) ?? [];
+      list.push({
+        operationId: member.operationId,
+        ...(member.completedAt ? { completedAt: member.completedAt } : {}),
+        status: item.status ?? 'unknown',
+        ...(item.status === 'succeeded' && item.assistantTurnId
+          ? { assistantTurnId: item.assistantTurnId }
+          : {}),
+      });
+      byTarget.set(targetSessionId, list);
+    }
+  }
+  return byTarget;
+};
+
+const extractCompletelyReadAssistantTurnIds = (
+  result: SessionHistoryPageResponse | SessionHistoryTurnRead
+): string[] => {
+  if ('item' in result) {
+    const item = result.item;
+    if (item.role === 'assistant' && typeof item.id === 'string' && item.nextOffset === undefined) {
+      return [item.id];
+    }
+    return [];
+  }
+  const ids: string[] = [];
+  for (const item of result.items) {
+    if (
+      item.role === 'assistant' &&
+      typeof item.id === 'string' &&
+      item.truncated !== true &&
+      item.omittedBytes === undefined
+    ) {
+      ids.push(item.id);
+    }
+  }
+  return ids;
+};
+
+const recordAndAcknowledgeReadAssistantTurns = async (
+  ctx: McpSessionContext,
+  userId: string,
+  targetSessionId: string,
+  result: SessionHistoryPageResponse | SessionHistoryTurnRead
+): Promise<void> => {
+  const turnIds = extractCompletelyReadAssistantTurnIds(result);
+  if (turnIds.length === 0) return;
+  const scope = { workspaceId: getMcpWorkspaceId(ctx), sessionId: ctx.sessionId, userId };
+  const requesterKey = `${scope.workspaceId}:${scope.sessionId}:${scope.userId}`;
+  let byTarget = readAssistantTurnsByRequester.get(requesterKey);
+  if (!byTarget) {
+    if (readAssistantTurnsByRequester.size >= MAX_TRACKED_READ_REQUESTERS) {
+      const oldest = readAssistantTurnsByRequester.keys().next().value;
+      if (oldest !== undefined) readAssistantTurnsByRequester.delete(oldest);
+    }
+    byTarget = new Map();
+    readAssistantTurnsByRequester.set(requesterKey, byTarget);
+  }
+  let targetSet = byTarget.get(targetSessionId);
+  if (!targetSet) {
+    targetSet = new Set();
+    byTarget.set(targetSessionId, targetSet);
+  }
+  for (const turnId of turnIds) targetSet.add(turnId);
+  let totalTurns = 0;
+  for (const set of byTarget.values()) totalTurns += set.size;
+  if (totalTurns > MAX_TRACKED_READ_TURNS_PER_REQUESTER) {
+    byTarget.clear();
+    byTarget.set(targetSessionId, new Set(turnIds));
+  }
+  await tryWithExistingOperationStore((store) =>
+    typeof store.inbox?.acknowledgeReadAssistantTurns === 'function'
+      ? store.inbox.acknowledgeReadAssistantTurns(scope, byTarget)
+      : []
+  );
+};
+
+const summarizeInboxMemberStatus = (member: InboxMember): string => {
+  const completion = member.completion as InboxCompletionInspect | undefined;
+  if (completion?.type === 'error') return 'error';
+  const items =
+    completion?.type === 'result'
+      ? completion.value?.items
+      : completion?.type === 'partial'
+        ? completion.partial?.items
+        : undefined;
+  if (!Array.isArray(items) || items.length === 0) return completion?.type ?? 'finished';
+  if (items.length === 1) return items[0]?.status ?? 'finished';
+  let succeeded = 0;
+  let failed = 0;
+  let cancelled = 0;
+  for (const item of items) {
+    if (item.status === 'succeeded') succeeded += 1;
+    else if (item.status === 'failed') failed += 1;
+    else if (item.status === 'cancelled') cancelled += 1;
+  }
+  const parts: string[] = [];
+  if (succeeded > 0) parts.push(`${succeeded} succeeded`);
+  if (failed > 0) parts.push(`${failed} failed`);
+  if (cancelled > 0) parts.push(`${cancelled} cancelled`);
+  return parts.join(', ') || 'finished';
+};
+
+const formatUnreadInboxNotice = (unread: readonly InboxMember[]): string => {
+  const listed = unread.slice(0, 5).map((member) => {
+    const status = summarizeInboxMemberStatus(member);
+    const at = member.completedAt ? `, completedAt=${member.completedAt}` : '';
+    return `${member.operationId} (${status}${at})`;
+  });
+  const more = unread.length > 5 ? ` (+${unread.length - 5} more)` : '';
+  return `[Lody Inbox] ${unread.length} completed operation${unread.length === 1 ? '' : 's'} unread: ${listed.join('; ')}${more}. Available via lody_operation (action "get").`;
+};
+
+const attachUnreadInboxNotice = async (result: CallToolResult): Promise<CallToolResult> => {
+  if (result.isError) return result;
+  const ctx = mcpSessionContextStorage.getStore();
+  const userId = ctx?.frozenInvocation?.requesterUserId;
+  if (!ctx || !userId) return result;
+  const scope = { workspaceId: getMcpWorkspaceId(ctx), sessionId: ctx.sessionId, userId };
+  const unread = await tryWithExistingOperationStore((store) =>
+    typeof store.inbox?.unreadCompleted === 'function' ? store.inbox.unreadCompleted(scope, 10) : []
+  );
+  if (!unread?.length) return result;
+  return {
+    ...result,
+    content: [...result.content, { type: 'text' as const, text: formatUnreadInboxNotice(unread) }],
+  };
+};
+
 const assertBatchSize = (length: number, maximum: number): void => {
   if (length < 1 || length > maximum) {
     throw new LodyOperationStoreError(
@@ -2653,6 +2850,7 @@ const buildSessionStatusMany = async (input: SessionStatusManyToolInput): Promis
     const presence = manager.getPresenceStates() ?? {};
     const nowMs = getServerNow();
     const viewed = collectViewedSessionIdsFromPresence(presence, nowMs);
+    const unreadByTarget = await readUnreadCompletedOperationsByTarget(ctx, requester.userId);
     const items = await Promise.all(
       targets.map(async ({ sessionId, session, error: resolveError }) => {
         if (resolveError !== undefined) {
@@ -2690,6 +2888,7 @@ const buildSessionStatusMany = async (input: SessionStatusManyToolInput): Promis
           return { sessionId, ok: false as const, error: normalizeMcpError(error) };
         }
         const { lastTurnFailure, ...executionSnapshot } = execution;
+        const unreadCompletedOperations = unreadByTarget.get(sessionId);
         return {
           sessionId,
           ok: true as const,
@@ -2700,6 +2899,7 @@ const buildSessionStatusMany = async (input: SessionStatusManyToolInput): Promis
               executionState: execution.executionState,
             }),
             ...(lastTurnFailure ? { lastTurnFailure } : {}),
+            ...(unreadCompletedOperations?.length ? { unreadCompletedOperations } : {}),
             execution: {
               ...executionSnapshot,
               ...(liveWorking.status ? { liveStatus: liveWorking.status } : {}),
@@ -2802,7 +3002,7 @@ const buildSessionHistory = async (
           'Session history is not shared with this requester.',
           false
         );
-      return await readSessionDocForMcp(
+      const result = await readSessionDocForMcp(
         manager,
         session,
         auth.machineId,
@@ -2839,6 +3039,8 @@ const buildSessionHistory = async (
         },
         REMOTE_SESSION_HISTORY_SYNC_WAIT_MS
       );
+      await recordAndAcknowledgeReadAssistantTurns(ctx, requester.userId, sessionId, result);
+      return result;
     })
   );
 };
@@ -5807,7 +6009,8 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
         return mcpErrorResult(error);
       }
     },
-    handlers
+    handlers,
+    (_name, result) => attachUnreadInboxNotice(result)
   );
 
   registerAgentRoleTools(
@@ -6463,7 +6666,25 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
       if (input.operationId !== undefined) {
         const args = OperationGetToolInputSchema.parse(input);
         return jsonTextResult(
-          await snapshotOperation(ctx.sessionId as SessionId, args.operationId)
+          await withOperationStore((store) => {
+            const operation = store.get(ctx.sessionId as SessionId, args.operationId);
+            const snapshot = store.snapshot(operation);
+            if (
+              snapshot.state === 'finished' &&
+              operation &&
+              typeof store.inbox?.acknowledgeOperation === 'function'
+            ) {
+              store.inbox.acknowledgeOperation(
+                {
+                  workspaceId: operation.workspaceId ?? getMcpWorkspaceId(ctx),
+                  sessionId: operation.requesterSessionId ?? ctx.sessionId,
+                  userId: ctx.frozenInvocation?.requesterUserId ?? operation.requesterUserId,
+                },
+                args.operationId
+              );
+            }
+            return snapshot;
+          })
         );
       }
       if (input.batchId !== undefined) {
@@ -6528,7 +6749,7 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
     get: defineToolAction({
       summary: 'One asynchronous request snapshot by operationId; a snapshot, not a wait.',
       description:
-        'Read one durable Operation snapshot owned by the current Session. Use the operationId returned by create/chat, including an adopted existing id. This reads state; it does not resume, resend or wait for work. OPERATION_NOT_FOUND requires checking the id and requester Session, not automatically starting duplicate work.\n\n' +
+        'Read one durable Operation snapshot owned by the current Session. Use the operationId returned by create/chat, including an adopted existing id. This reads state; it does not resume, resend or wait for work. Reading a finished Operation acknowledges its unclaimed Inbox notification so it is not re-delivered on turn release; the Operation snapshot stays readable. OPERATION_NOT_FOUND requires checking the id and requester Session, not automatically starting duplicate work.\n\n' +
         OPERATION_SNAPSHOT_GUIDANCE,
       inputSchema: OperationGetToolInputSchema,
       run: (args) => readOperations(args),
@@ -6814,7 +7035,7 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
         'Inspect 1-50 known, unique Session ids. Returns ordered items: {sessionId,ok,value?,error?}. Each item can fail independently; item.ok=true means the snapshot was read, not that the agent task succeeded. Use session_list to discover ids.',
         'value.summary identifies the Session/project/relationships. value.execution carries executionState, phase, activeTurnId when known, queuedTurnCount and live evidence. idle means no observed active/pending work; busy includes queued, initializing, running or waiting for permission. Neither status establishes the requested task outcome. activity can be unknown when busy without a usable daemon activity reply; do not invent progress from it.',
         'value.machine.state is online/offline/unknown. unknown means liveness is unproven, not offline. value.observation supplies quality=fresh/stale/unavailable and observedAt; the timestamp alone does not make an observation fresh. value.actions.chat is a current availability hint (allowed/forbidden/temporarily_blocked), not an authorization grant or delivery guarantee. Archived Sessions forbid chat; definite offline temporarily blocks it; unknown may still be attempted under its own deadline.',
-        'value.lastTurnFailure, when available for the newest failed user turn, includes reason, optional detail/resetAt, at and turn ids. A newer non-failed user turn clears this signal; absence is not proof of success or a complete failure history. Read the relevant target turn with session_history or inspect its Operation completion. After cancellation, an acknowledgement followed by a busy/stale snapshot is not proof the stop failed or succeeded; inspect the actual turn rather than blindly cancelling a newer one.',
+        'value.lastTurnFailure, when available for the newest failed user turn, includes reason, optional detail/resetAt, at and turn ids. A newer non-failed user turn clears this signal; absence is not proof of success or a complete failure history. value.unreadCompletedOperations lists unclaimed finished Operations from the current Session targeting this Session. Read the relevant target turn with session_history or inspect its Operation completion. After cancellation, an acknowledgement followed by a busy/stale snapshot is not proof the stop failed or succeeded; inspect the actual turn rather than blindly cancelling a newer one.',
         'This is a read-only diagnostic snapshot. Invalid, missing or unreadable targets return per-item errors without making successful siblings fail. Do not use repeated status queries as a replacement for automatic delegated-result delivery.',
       ].join('\n\n'),
       inputSchema: SessionStatusManyToolInputSchema,
@@ -6838,7 +7059,7 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
         `Reply: {sessionId,items,nextCursor?} (or plain text with format="compact"). Each page is oldest-to-newest; default limit ${DEFAULT_MCP_SESSION_HISTORY_LIMIT}, maximum ${MAX_MCP_SESSION_HISTORY_LIMIT}, bounded by maxTokens (default ${DEFAULT_MCP_SESSION_HISTORY_TOKENS}, max ${MAX_MCP_SESSION_HISTORY_TOKENS}) and at most 128 KiB. System operation_completion rows are summarized in paged mode; read raw details via lody_operation or turnId. With default backward direction, omitted cursor selects the newest page and nextCursor reads older entries. With direction=forward, omitted cursor starts at the oldest entries. Keep Session, direction and filters consistent when continuing; cursors are opaque and direction/Session-bound.`,
         'Forward reads return a resume cursor even at the current end. Cursor presence alone does not mean another page has entries; avoid polling an empty, non-advancing cursor. Retain it for a later intentional incremental read. role and since filter visible turns; limit counts displayed entries, not every underlying row.',
         'Text limits: maxChars caps each entry, not the whole transcript. truncated/originalChars or omittedBytes indicate missing text; an oversized single entry may still be truncated by the hard byte cap. Paging retrieves omitted entries, not missing text within a truncated entry; read that text with turnId.',
-        'One entry: turnId reads a single entry instead of a page, from offset (default 0) for maxChars characters (default 8000). Reply: {sessionId,item:{id,role,author?,timestamp,totalChars,offset,nextOffset?,text}}; continue with offset=nextOffset until it is absent. An assistant entry reads all of its visible text, the text an Operation output preview was cut from, so output.continue is exactly the read that returns output.omitted. Offsets and maxChars count Unicode code points. TURN_NOT_FOUND means no visible entry has that id in this Session.',
+        'One entry: turnId reads a single entry instead of a page, from offset (default 0) for maxChars characters (default 8000). Reply: {sessionId,item:{id,role,author?,timestamp,completedAt?,totalChars,offset,nextOffset?,text}}; continue with offset=nextOffset until it is absent. An assistant entry reads all of its visible text, the text an Operation output preview was cut from, so output.continue is exactly the read that returns output.omitted. Completely reading all succeeded assistant turns of an unclaimed delegated Operation acknowledges its Inbox notification. Offsets and maxChars count Unicode code points. TURN_NOT_FOUND means no visible entry has that id in this Session.',
         'Authors are compact by default: kind, name, Role, model, and the source Session/Turn of an agent-origin input. verbose=true returns the complete author record.',
         'Failure interpretation: item.isError/errorReason describes a failed target turn, not necessarily a failed history request. A successful read is not evidence the task succeeded. Missing access, unavailable sync or invalid cursors can fail the tool call; an unavailable read is not an empty transcript. Use the documented retry classification instead of searching provider-local databases or widening filesystem permissions to recover conversation context.',
       ].join('\n\n'),

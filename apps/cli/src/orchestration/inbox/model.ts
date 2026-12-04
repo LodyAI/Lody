@@ -53,6 +53,84 @@ export const batchDepth = (input: InboxInput, depths: readonly number[]): number
     ? Math.max(input.config.chainDepth ?? 0, ...depths) + 1
     : (input.config.chainDepth ?? 0);
 
+type CompletionPreviewItem = {
+  status?: string;
+  label?: string;
+  target?: { sessionId?: string; userTurnId?: string };
+  assistantTurnId?: string;
+  cancellationReason?: string;
+  error?: unknown;
+  output?: {
+    text?: string;
+    truncated?: boolean;
+    totalChars?: number;
+    omitted?: unknown;
+    continue?: unknown;
+  };
+};
+
+type CompletionPreviewShape = {
+  type?: string;
+  error?: unknown;
+  truncation?: unknown;
+  value?: { items?: CompletionPreviewItem[] };
+  partial?: { items?: CompletionPreviewItem[] };
+};
+
+const formatBatchMember = (member: InboxMember): string => {
+  const completion = member.completion as CompletionPreviewShape | null | undefined;
+  if (
+    !completion ||
+    typeof completion !== 'object' ||
+    (completion.type !== 'result' && completion.type !== 'partial' && completion.type !== 'error')
+  ) {
+    return JSON.stringify(member);
+  }
+  const metaParts = [
+    member.operationKind,
+    `seq=${member.sequence}`,
+    member.completedAt ? `completedAt=${member.completedAt}` : undefined,
+    member.sourceTurnId ? `sourceTurnId=${member.sourceTurnId}` : undefined,
+  ].filter(Boolean);
+  const lines = [`=== Operation ${member.operationId} (${metaParts.join(', ')}) ===`];
+  if (completion.type === 'error') {
+    lines.push(`error: ${JSON.stringify(completion.error)}`);
+    return lines.join('\n');
+  }
+  if (completion.truncation !== undefined) {
+    lines.push(`completionTruncation: ${JSON.stringify(completion.truncation)}`);
+  }
+  const items = completion.type === 'result' ? completion.value?.items : completion.partial?.items;
+  if (!Array.isArray(items) || items.length === 0) {
+    lines.push(JSON.stringify(completion));
+    return lines.join('\n');
+  }
+  for (const item of items) {
+    const itemMeta = [
+      `status=${item.status ?? 'unknown'}`,
+      item.label ? `label=${JSON.stringify(item.label)}` : undefined,
+      item.target?.sessionId ? `sessionId=${item.target.sessionId}` : undefined,
+      item.target?.userTurnId ? `userTurnId=${item.target.userTurnId}` : undefined,
+      item.assistantTurnId ? `assistantTurnId=${item.assistantTurnId}` : undefined,
+      item.cancellationReason ? `cancellationReason=${item.cancellationReason}` : undefined,
+    ].filter(Boolean);
+    lines.push(`[${itemMeta.join(' ')}]`);
+    if (item.error !== undefined) {
+      lines.push(`error: ${JSON.stringify(item.error)}`);
+    }
+    if (item.output && typeof item.output === 'object') {
+      if (item.output.truncated === true) {
+        const { text: _text, ...outputMeta } = item.output;
+        lines.push(`outputMeta: ${JSON.stringify(outputMeta)}`);
+      }
+      if (typeof item.output.text === 'string' && item.output.text.length > 0) {
+        lines.push(item.output.text);
+      }
+    }
+  }
+  return lines.join('\n');
+};
+
 export const batchPreview = (batch: InboxBatch, members: readonly InboxMember[]): string => {
   const header = [
     `Results returned by delegated work, batch ${batch.batchId}: ${batch.memberCount} results.`,
@@ -64,13 +142,13 @@ export const batchPreview = (batch: InboxBatch, members: readonly InboxMember[])
     Buffer.byteLength(header, 'utf8') +
     Buffer.byteLength(`\n\nShown ${members.length}/${batch.memberCount}.`, 'utf8');
   for (const member of members) {
-    const text = JSON.stringify(member);
-    const next = Buffer.byteLength(text, 'utf8') + 1;
+    const text = formatBatchMember(member);
+    const next = Buffer.byteLength(text, 'utf8') + 2;
     if (bytes + next > INBOX_PREVIEW_BYTES) break;
     entries.push(text);
     bytes += next;
   }
-  return `${header}\n${entries.join('\n')}\nShown ${entries.length}/${batch.memberCount}.`;
+  return `${header}\n${entries.join('\n\n')}\nShown ${entries.length}/${batch.memberCount}.`;
 };
 
 export const batchHistoryMembers = (

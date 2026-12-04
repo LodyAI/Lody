@@ -160,6 +160,15 @@ Session/ACP consumers. It is not an old Delivery scheduler or data compatibility
 `operation_completion` and its stable `deliveryId` remain the batch member's display
 format; old per-member continuation statuses and notices are removed.
 
+Unclaimed `inbox_results` rows are also surfaced mid-turn: `lody_session_status_many`
+attaches `unreadCompletedOperations` per target Session, and non-error Session MCP tool
+replies append a compact `[Lody Inbox]` text block naming unread operations. Reading a
+finished Operation with `lody_operation` (`action: "get"`), or reading all succeeded
+assistant turns of an unclaimed Operation in full via `lody_session_history`, marks that
+unclaimed `inbox_results` row consumed without disturbing already-claimed batches or
+removing the durable `operations` row. `batchPreview` formats standard completions with
+structured operation/item headers and unescaped output text.
+
 ## Output previews
 
 A succeeded item's `output` previews the target's visible assistant text: every text item,

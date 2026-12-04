@@ -440,6 +440,7 @@ export type SessionTranscriptEntry = {
   role: SessionTranscriptRole;
   author?: MessageAuthor;
   timestamp: string;
+  completedAt?: string;
   text: string;
 };
 
@@ -739,12 +740,17 @@ export function toSessionTranscriptEntry(
     options
   );
   if (!text) return undefined;
+  const completedAt =
+    typeof entry.endedAt === 'number' && Number.isFinite(entry.endedAt)
+      ? new Date(entry.endedAt).toISOString()
+      : undefined;
   return {
     index,
     id: entry.id,
     role: entry.role,
     ...(entry.author ? { author: entry.author } : {}),
     timestamp: entry.timestamp,
+    ...(completedAt ? { completedAt } : {}),
     text,
   };
 }

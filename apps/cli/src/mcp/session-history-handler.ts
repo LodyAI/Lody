@@ -273,6 +273,7 @@ export async function readSessionHistoryTurn(params: {
         role: transcript.role,
         ...author,
         timestamp: transcript.timestamp,
+        ...(transcript.completedAt ? { completedAt: transcript.completedAt } : {}),
         totalChars: characters.length,
         offset,
         ...(end < characters.length ? { nextOffset: end } : {}),
@@ -334,6 +335,9 @@ const formatCompactEntry = (entry: Record<string, unknown>): string => {
   const role = typeof entry.role === 'string' ? entry.role : '';
   const author = formatCompactAuthor(entry.author);
   const timestamp = typeof entry.timestamp === 'string' ? entry.timestamp : '';
+  const completedAt = typeof entry.completedAt === 'string' ? entry.completedAt : '';
+  const timeRange =
+    completedAt && completedAt !== timestamp ? `${timestamp}..${completedAt}` : timestamp;
   const flags: string[] = [];
   if (entry.isError === true) {
     flags.push(typeof entry.errorReason === 'string' ? `error:${entry.errorReason}` : 'error');
@@ -351,7 +355,7 @@ const formatCompactEntry = (entry: Record<string, unknown>): string => {
     `[${id}]`,
     role,
     author ? `(${author})` : undefined,
-    timestamp,
+    timeRange,
     flags.length ? `[${flags.join(', ')}]` : undefined,
   ]
     .filter(Boolean)
