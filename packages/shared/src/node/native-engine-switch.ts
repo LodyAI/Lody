@@ -36,6 +36,14 @@ const SOURCES: readonly NativeEngineSwitchSource[] = [
   'default',
 ];
 
+/**
+ * Whether the stored desktop setting turns the engine on. Off by the owner's
+ * decision (2026-12-04): the setting is hidden from everyone, so a value saved
+ * earlier must not keep the engine on where nobody can see it. Only the
+ * environment variables enable it; a remote "disabled" still wins.
+ */
+export const NATIVE_ENGINE_SETTING_ENABLES = false;
+
 export const nativeEngineSwitchPath = (platform: PlatformKind) =>
   join(getLodyDataDir(platform), NATIVE_ENGINE_SWITCH_FILE);
 
@@ -75,12 +83,14 @@ export const writeNativeEngineRemote = (path: string, disabled: boolean, receive
 
 /**
  * Precedence: a remote "disabled" overrides everything; then either environment
- * variable (tests and development); then the setting; otherwise off. A remote
- * value that does not disable leaves the rest unchanged.
+ * variable (tests and development); then the setting, only while
+ * `settingEnables`; otherwise off. A remote value that does not disable leaves
+ * the rest unchanged.
  */
 export function resolveNativeEngineSwitch(
   env: NodeJS.ProcessEnv,
-  state: NativeEngineSwitchState
+  state: NativeEngineSwitchState,
+  settingEnables = NATIVE_ENGINE_SETTING_ENABLES
 ): NativeEngineSwitch {
   if (state.remote?.disabled) return { workspaceMeta: false, encrypted: false, source: 'remote' };
   if (env[META_ENV] !== undefined || env[E2EE_ENV] !== undefined)
@@ -89,7 +99,7 @@ export function resolveNativeEngineSwitch(
       encrypted: env[E2EE_ENV] === '1',
       source: 'environment',
     };
-  if (state.setting !== undefined)
+  if (settingEnables && state.setting !== undefined)
     return { workspaceMeta: state.setting, encrypted: state.setting, source: 'setting' };
   return { workspaceMeta: false, encrypted: false, source: 'default' };
 }
@@ -119,9 +129,17 @@ export const nativeEngineSwitchEnv = (resolved: NativeEngineSwitch): NodeJS.Proc
  * into `env`. Desktop main calls this once before anything reads the flags; an
  * already resolved environment (a daemon main launched) is left unchanged.
  */
-export function applyNativeEngineSwitch(env: NodeJS.ProcessEnv, statePath: string) {
+export function applyNativeEngineSwitch(
+  env: NodeJS.ProcessEnv,
+  statePath: string,
+  settingEnables = NATIVE_ENGINE_SETTING_ENABLES
+) {
   if (env[NATIVE_ENGINE_SOURCE_ENV]) return nativeEngineSwitchFromEnv(env);
-  const resolved = resolveNativeEngineSwitch(env, readNativeEngineSwitchState(statePath));
+  const resolved = resolveNativeEngineSwitch(
+    env,
+    readNativeEngineSwitchState(statePath),
+    settingEnables
+  );
   Object.assign(env, nativeEngineSwitchEnv(resolved));
   return resolved;
 }
