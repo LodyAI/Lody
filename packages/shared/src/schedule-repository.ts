@@ -193,41 +193,23 @@ export class ScheduleRepository {
           : await this.repo.openFlockDoc(getScheduleRegistryFlockDocId(this.workspaceId));
       assertCurrent?.();
       if (expectedActivationId !== undefined) {
-        const readDocument = () =>
-          scheduleDocumentFromMirrorState(mirror.getState(), row.scheduleId);
-        const readRow = () =>
-          guardRegistry?.flock.get(scheduleRegistryKeys.schedule(row.scheduleId)) as
-            | { activationId?: string }
-            | undefined;
-        let current = readDocument();
-        let published = readRow();
+        const current = scheduleDocumentFromMirrorState(mirror.getState(), row.scheduleId);
+        const published = guardRegistry?.flock.get(
+          scheduleRegistryKeys.schedule(row.scheduleId)
+        ) as { activationId?: string } | undefined;
         const documentVersion = current?.definition.activationId;
-        const timeline = current?.timeline ?? [];
-        const interruptedFrom =
-          timeline.length > 1 ? timeline[timeline.length - 2]?.activationId : undefined;
-        if (
-          current &&
-          published &&
-          published.activationId !== documentVersion &&
-          interruptedFrom !== undefined &&
-          published.activationId === interruptedFrom
-        ) {
-          guardRegistry?.flock.set(
-            scheduleRegistryKeys.schedule(row.scheduleId),
-            buildScheduleRegistryRow(current) as never
-          );
-          await this.repo.flush();
-          current = readDocument();
-          published = readRow();
-        }
-        const documentVersionNow = current?.definition.activationId;
-        const publishedVersion = published?.activationId;
+        const publishPending =
+          documentVersion !== undefined &&
+          documentVersion === expectedActivationId &&
+          published?.activationId !== undefined &&
+          published.activationId === current?.timeline.at(-1)?.baseActivationId;
         const documentMoved =
-          documentVersionNow !== expectedActivationId &&
-          !(replayActivationId !== undefined && documentVersionNow === replayActivationId);
+          documentVersion !== expectedActivationId &&
+          !(replayActivationId !== undefined && documentVersion === replayActivationId);
         const rowMoved =
-          publishedVersion !== expectedActivationId &&
-          !(replayActivationId !== undefined && publishedVersion === replayActivationId);
+          published?.activationId !== expectedActivationId &&
+          !(replayActivationId !== undefined && published?.activationId === replayActivationId) &&
+          !publishPending;
         if (documentMoved || rowMoved)
           throw new ScheduleChangedError('Schedule changed since this edit was started');
       }
@@ -388,6 +370,7 @@ export class ScheduleRepository {
       actorId: args.actorId,
       createdAt: args.now,
       activationId: definition.activationId,
+      baseActivationId: previous?.definition.activationId,
     });
     const document = {
       definition,
@@ -431,6 +414,7 @@ export class ScheduleRepository {
       );
       return;
     }
+    const resumeBase = document.definition.activationId;
     document.definition = {
       ...document.definition,
       enabled: args.enabled,
@@ -446,6 +430,7 @@ export class ScheduleRepository {
         actorId: args.actorId,
         createdAt: args.now,
         activationId: args.activationId,
+        baseActivationId: resumeBase,
       })
     );
     await this.write(document, !args.enabled, undefined, args.expectedActivationId);

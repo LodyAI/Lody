@@ -182,6 +182,7 @@ export const ScheduleActivitySchema = z
     actorId: z.string().min(1),
     createdAt: timestamp,
     activationId: identifier.optional(),
+    baseActivationId: identifier.optional(),
   })
   .strict();
 export type ScheduleActivity = z.infer<typeof ScheduleActivitySchema>;

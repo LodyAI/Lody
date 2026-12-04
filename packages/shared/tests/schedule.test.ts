@@ -800,43 +800,88 @@ describe('Chat-mode schedules carry no project', () => {
     });
     expect(published('guarded')?.activationId).toBe('activation-4');
     expect((await repository.read('guarded'))?.definition.title).toBe('Retitled again');
-    interruptPublication = true;
-    await expect(
-      repository.save({
-        ...edit('guarded'),
-        now: 6,
-        activationId: 'activation-5',
-        activityId: 'edit-z',
-        expectedActivationId: 'activation-4',
-      })
-    ).rejects.toThrow('interrupted publication');
-    interruptPublication = false;
-    const flush = port.flush;
-    let mutateOnFlush = false;
-    port.flush = async () => {
-      if (mutateOnFlush) {
-        mutateOnFlush = false;
-        const scheduleDoc = docs.get('schedule-guarded')!;
-        scheduleDoc.getText('prompt').update('Remote body');
-        scheduleDoc.getMap('definition')?.set('activationId', 'activation-D');
-        scheduleDoc.commit();
-      }
-      return flush();
+  });
+
+  it('a rejected stale edit never publishes an interrupted document write', async () => {
+    const docs = new Map<string, LoroDoc>();
+    const rows = new Map<string, unknown>();
+    let failNextFlush = false;
+    const port: ScheduleRepositoryPort = {
+      openPersistedDoc: async (id) => {
+        if (!docs.has(id)) docs.set(id, new LoroDoc());
+        return { doc: docs.get(id)! };
+      },
+      openFlockDoc: async () => ({
+        flock: {
+          scan: () => [...rows].map(([key, value]) => ({ key: JSON.parse(key), value })),
+          get: (key) => rows.get(JSON.stringify(key)),
+          set: (key, value) => rows.set(JSON.stringify(key), value),
+        },
+      }),
+      flush: async () => {
+        if (failNextFlush) {
+          failNextFlush = false;
+          throw new Error('persist failed');
+        }
+      },
     };
-    mutateOnFlush = true;
+    const repository = new ScheduleRepository(port, 'workspace' as never);
+    const scheduleKey = scheduleRegistryKeys.schedule('guarded');
+    const published = () => rows.get(JSON.stringify(scheduleKey)) as { activationId: string };
+    await repository.save({
+      scheduleId: 'guarded',
+      draft: chatDraft(),
+      actorId: 'owner',
+      now: 1,
+      activationId: 'activation-1',
+      activityId: 'created',
+      create: true,
+    });
+    await repository.setEnabled({
+      scheduleId: 'guarded',
+      enabled: false,
+      actorId: 'owner',
+      now: 2,
+      activationId: 'activation-2',
+      requestId: 'pause-1',
+    });
+    failNextFlush = true;
+    await expect(
+      repository.setEnabled({
+        scheduleId: 'guarded',
+        enabled: true,
+        actorId: 'owner',
+        now: 3,
+        activationId: 'activation-3',
+        requestId: 'resume-1',
+      })
+    ).rejects.toThrow('persist failed');
+    expect(published().activationId).toBe('activation-2');
+    expect((await repository.read('guarded'))?.definition.activationId).toBe('activation-3');
     await expect(
       repository.save({
-        ...edit('guarded'),
-        draft: { ...chatDraft(), title: 'Stale title only' },
-        now: 7,
-        activationId: 'activation-6',
-        activityId: 'edit-w',
-        expectedActivationId: 'activation-5',
+        scheduleId: 'guarded',
+        draft: chatDraft(),
+        actorId: 'owner',
+        now: 4,
+        activationId: 'activation-4',
+        activityId: 'edit',
+        expectedActivationId: 'activation-1',
       })
     ).rejects.toThrow('Schedule changed');
-    const drifted = await repository.read('guarded');
-    expect(drifted?.prompt).toBe('Remote body');
-    expect(drifted?.definition.activationId).toBe('activation-D');
+    expect(published().activationId).toBe('activation-2');
+    expect((await repository.read('guarded'))?.definition.enabled).toBe(true);
+    await repository.save({
+      scheduleId: 'guarded',
+      draft: { ...chatDraft(), title: 'Renamed after resume' },
+      actorId: 'owner',
+      now: 5,
+      activationId: 'activation-5',
+      activityId: 'edit-2',
+      expectedActivationId: 'activation-3',
+    });
+    expect(published().activationId).toBe('activation-5');
+    expect((await repository.read('guarded'))?.definition.title).toBe('Renamed after resume');
   });
 
   it('purges terminal one-time messages after retention and retries a busy purge', async () => {
