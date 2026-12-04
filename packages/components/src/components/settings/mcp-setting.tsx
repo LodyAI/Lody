@@ -388,7 +388,7 @@ export function McpSetting() {
       >
         <Dialog.Content
           width={picker ? MCP_ADD_DIALOG_WIDTH : SETTINGS_EDITOR_DIALOG_WIDTH}
-          centerOn={settingsPane}
+          centerOn={picker ? undefined : settingsPane}
           xstyle={settingsEditorDialogStyles.panel}
         >
           <Dialog.Header>
