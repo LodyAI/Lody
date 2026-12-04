@@ -113,7 +113,7 @@ their failures and perform expiry.
 
 - `macos-product-tests.yml` follows the binding [Darwin coverage rules](workflow-security.md#darwin-coverage).
 
-- The advisory `E2EE browser suites` job in `ci.yml` (paths in
+- The advisory `E2EE browser suites` job in `ci.yml` (selection in
   `scripts/plan-e2ee-browser.mjs`) stays outside `Tests` and is not a required
   check until it has been stable on PRs.
 

@@ -6,37 +6,64 @@ import { test } from 'node:test';
 
 import { main, planE2eeBrowser } from './plan-e2ee-browser.mjs';
 
-const affected = (changedFiles) => ({ mode: 'affected', changedFiles });
-
-test('runs for E2EE, client-e2ee, loro-streams-rpc and shared changes only', () => {
-  for (const file of [
-    'packages/e2ee-core/src/index.ts',
-    'packages/e2ee-client/test/runtime.browser.test.ts',
-    'packages/e2ee-lab/src/cli.ts',
-    'packages/client-e2ee/src/recovery.ts',
-    'packages/loro-streams-rpc/src/e2ee-client.ts',
-    'packages/shared/package.json',
-  ])
-    assert.equal(planE2eeBrowser(affected(['docs/x.md', file])), true, file);
-  for (const file of [
-    'packages/components/src/a.tsx',
-    'apps/cli/src/a.ts',
-    'packages/shared-ui/x.ts',
-  ])
-    assert.equal(planE2eeBrowser(affected([file])), false, file);
-  assert.equal(planE2eeBrowser({ mode: 'skip-tests', changedFiles: ['README.md'] }), false);
+const affected = ({ seeds = [], fanout = [], files = [] }) => ({
+  mode: 'affected',
+  seedPackages: seeds,
+  fanoutPackages: fanout,
+  changedFiles: files,
 });
 
-test('full or unreadable scopes fail open', () => {
+test('runs when the seeds or their dependents include an E2EE browser package', () => {
+  assert.equal(planE2eeBrowser(affected({ seeds: ['@lody/e2ee-core'] })), true);
+  assert.equal(planE2eeBrowser(affected({ seeds: ['@lody/e2ee-client'] })), true);
+  // An upstream change (shared, platform, cloud-api, loro-streams-rpc) fans out to e2ee-client.
+  for (const seed of [
+    '@lody/shared',
+    '@lody/platform',
+    '@lody/cloud-api',
+    '@lody/loro-streams-rpc',
+  ])
+    assert.equal(
+      planE2eeBrowser(affected({ seeds: [seed], fanout: ['@lody/e2ee-client', 'lody'] })),
+      true,
+      seed
+    );
+  assert.equal(planE2eeBrowser(affected({ seeds: ['lody'], files: ['apps/cli/src/a.ts'] })), false);
+});
+
+test('runs for the components the e2ee-client browser suite bundles', () => {
+  for (const file of [
+    'packages/components/src/routes/workspace/e2ee/$workspaceId.tsx',
+    'packages/components/src/components/pages/e2ee-workspace-console.tsx',
+    'packages/components/src/lib/e2ee-account.ts',
+    'packages/components/src/providers/workspace-runtime-retirements.ts',
+    'packages/components/tests/browser/e2ee-control-route-fixture.tsx',
+  ])
+    assert.equal(
+      planE2eeBrowser(affected({ seeds: ['@lody/components'], files: [file] })),
+      true,
+      file
+    );
+  assert.equal(
+    planE2eeBrowser(
+      affected({ seeds: ['@lody/components'], files: ['packages/components/src/pages/home.tsx'] })
+    ),
+    false
+  );
+});
+
+test('docs-only scopes skip; full and malformed scopes fail open', () => {
+  assert.equal(
+    planE2eeBrowser({ mode: 'skip-tests', changedFiles: ['packages/e2ee-core/README.md'] }),
+    false
+  );
   assert.equal(planE2eeBrowser({ mode: 'full', changedFiles: [] }), true);
   assert.equal(planE2eeBrowser(null), true);
-  assert.equal(planE2eeBrowser({ mode: 'affected' }), true);
-  const out = [];
-  main(['node', 'plan', '--scope', join(tmpdir(), 'missing-ci-scope.json')], (line) =>
-    out.push(line)
-  );
+  assert.equal(planE2eeBrowser({ mode: 'affected', changedFiles: [] }), true);
   const dir = mkdtempSync(join(tmpdir(), 'e2ee-browser-plan-'));
-  writeFileSync(join(dir, 'scope.json'), JSON.stringify(affected(['apps/cli/x.ts'])));
+  writeFileSync(join(dir, 'scope.json'), JSON.stringify(affected({ seeds: ['lody'] })));
+  const out = [];
+  main(['node', 'plan', '--scope', join(dir, 'missing.json')], (line) => out.push(line));
   main(['node', 'plan', '--scope', join(dir, 'scope.json')], (line) => out.push(line));
   assert.deepEqual(out, ['run=true', 'run=false']);
 });
