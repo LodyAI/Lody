@@ -304,7 +304,6 @@ describe('WebAssembly X-Wing HPKE', () => {
     const info = Buffer.from('lody-e2ee/hpke-epoch/v2\0');
     const aad = Buffer.from('lody-xwing-mem-aad');
 
-    // Derive pk and sealed fixture first using a throwaway instance.
     const setupEx = instantiate();
     run(setupEx, [seed], () => setupEx.xwing_derive_pk!() as number);
     const pk = readOut(setupEx, 1216);
@@ -317,7 +316,6 @@ describe('WebAssembly X-Wing HPKE', () => {
     const enc = sealed.subarray(0, 1120);
     const ct = sealed.subarray(1120);
 
-    // Independently derive every intermediate secret (expanded keys, shared secrets, HPKE key schedule).
     const expanded = shake256(seed, { dkLen: 96 });
     const mlkemD = expanded.slice(0, 32);
     const mlkemZ = expanded.slice(32, 64);
@@ -368,7 +366,6 @@ describe('WebAssembly X-Wing HPKE', () => {
       const ex = instantiate();
       exec(ex);
       const outPtr = ex.xwing_output_ptr!() as number;
-      // Output buffer lives on the heap above the 1 MiB shadow stack.
       expect(outPtr).toBeGreaterThanOrEqual(STACK_LIMIT);
       const stackBefore = Buffer.from(ex.memory.buffer).subarray(0, STACK_LIMIT);
       const foundInStack = presentIn(stackBefore);
@@ -427,7 +424,6 @@ describe('WebAssembly X-Wing HPKE', () => {
   });
 
   it('zeroes linear memory and discards the instance on a WASM trap, then re-instantiates cleanly', () => {
-    // Minimal valid WASM module: (module (func (export "trap") unreachable))
     const unreachableWasm = new Uint8Array([
       0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x03,
       0x02, 0x01, 0x00, 0x07, 0x08, 0x01, 0x04, 0x74, 0x72, 0x61, 0x70, 0x00, 0x00, 0x0a, 0x05,
@@ -450,16 +446,13 @@ describe('WebAssembly X-Wing HPKE', () => {
     const before = inspectXWingHpkeWasmForTests();
     expect(before).not.toBeNull();
     const trappedMemory = before!.memory;
-    // Active instance has non-zero static data in linear memory before trap.
     expect(new Uint8Array(trappedMemory.buffer).some((b) => b !== 0)).toBe(true);
 
     before!.trapNextOpen(triggerWasmTrap);
     expect(() => wasmXWingOpen(sk, enc, info, aad, ct)).toThrow(WebAssembly.RuntimeError);
 
-    // Entire linear memory of the trapped instance must be zeroed.
     expect(new Uint8Array(trappedMemory.buffer).every((b) => b === 0)).toBe(true);
 
-    // Subsequent call re-instantiates a fresh instance and produces the exact plaintext.
     expect(wasmXWingOpen(sk, enc, info, aad, ct)).toEqual(pt);
     const after = inspectXWingHpkeWasmForTests();
     expect(after).not.toBeNull();

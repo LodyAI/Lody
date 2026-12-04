@@ -1,16 +1,6 @@
 /**
  * Builds the fixed X-Wing HPKE module to WebAssembly and embeds it in core.
- *
- * Reproducible build requirements:
- * - `rustup` honoring `rust-toolchain.toml` (stable `1.95.0`, `profile = "minimal"`,
- *   `components = ["rust-src"]`, `targets = ["wasm32-unknown-unknown"]`).
- *   `rust-src` must be installed because `rustc` uses it when remapping sysroot paths;
- *   omitting it changes the emitted binary.
- * - Clean `CARGO_ENCODED_RUSTFLAGS` (no caller-supplied flags that alter codegen) and
- *   `--locked` against `Cargo.lock`.
- * - Verified on macOS (`aarch64-apple-darwin`) and Linux hosts with the pinned
- *   `1.95.0` toolchain + `rust-src` component.
- *
+ * See `README.md` in this directory for reproducible toolchain and host requirements.
  * Run: `node packages/e2ee-core/wasm/xwing-hpke/build.mjs` (`--check` verifies reproducibility).
  */
 import { execFileSync } from 'node:child_process';
