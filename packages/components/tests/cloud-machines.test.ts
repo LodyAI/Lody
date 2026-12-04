@@ -267,7 +267,6 @@ describe('createCloudMachineWakeCoordinator', () => {
     vi.advanceTimersByTime(CLOUD_MACHINE_WAKE_TIMEOUT_MS);
     expect(waking.has(machineId)).toBe(false);
 
-    // 5. Real online skips wake and clears any waking mark immediately.
     waking.add(machineId);
     nowMs += CLOUD_MACHINE_WAKE_COOLDOWN_MS + 1;
     await coordinator.ensureAwake({

@@ -26,7 +26,10 @@ import {
   type WorkspaceRuntimeInitFailure,
 } from '@/atoms/runtime';
 import { WorkspaceModeAdmissionTimeoutError } from '../providers/workspace-mode-admission';
-import { E2eeClientUpgradeRequiredError } from '../providers/cloud-e2ee-workspaces';
+import {
+  E2eeClientUpgradeRequiredError,
+  E2eeWebAssemblyUnavailableError,
+} from '../providers/cloud-e2ee-workspaces';
 import {
   E2eeLocalEvidenceConflictError,
   E2eeLocalEvidenceCorruptError,
@@ -44,6 +47,8 @@ function admissionFailureHelp(errorType: string): string {
       return 'e2ee.mode.localConflictHelp';
     case E2eeClientUpgradeRequiredError.name:
       return 'e2ee.mode.upgradeHelp';
+    case E2eeWebAssemblyUnavailableError.name:
+      return 'e2ee.failure.wasmUnavailable.body';
     default:
       return 'e2ee.mode.failedHelp';
   }
@@ -192,6 +197,20 @@ export function WorkspaceAdmissionGate({
         testId="workspace-access-removed"
         title={t('e2ee.members.removedTitle')}
         description={t('e2ee.members.removed')}
+        actionLabel={t('e2ee.lostAccess.back')}
+        onRetry={backToWorkspaces}
+      />
+    );
+  if (
+    failure?.workspaceSlug === workspaceName &&
+    failure.errorType === E2eeWebAssemblyUnavailableError.name
+  )
+    return (
+      <RouteMessage
+        gate={null}
+        testId="workspace-wasm-unavailable"
+        title={t('e2ee.failure.wasmUnavailable.title')}
+        description={t('e2ee.failure.wasmUnavailable.body')}
         actionLabel={t('e2ee.lostAccess.back')}
         onRetry={backToWorkspaces}
       />

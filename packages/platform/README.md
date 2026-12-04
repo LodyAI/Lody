@@ -108,7 +108,7 @@ pure authorization decision. Every scope includes the ledger-qualified machine b
 closes the old resource; readmission starts at revision one in a new resource,
 while atomic replacement preserves generation. Storage tombstones cannot replace
 verified policy pins.
-See the [pending sharing contract](../../specs/e2ee-foundations.md#machine-sharing-policy-pending-approval-increment).
+See the [sharing contract](../../specs/e2ee-foundations.md#machine-sharing-policy-owner-approved-2026-11-24).
 
 ## Portable personal-device runtime
 

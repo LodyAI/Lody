@@ -239,7 +239,7 @@ describe('recovery vault password & passkey-first workflows', () => {
             local: freshDeviceJournal,
           });
           const fromPassword = yield* viaPassword.readEntry(uploaded);
-          expect(Buffer.from(fromPassword.signingPrivate)).toEqual(Buffer.from(pkg.signingPrivate));
+          expect(Buffer.from(fromPassword.signatureSeed)).toEqual(Buffer.from(pkg.signatureSeed));
           wipeRecoveryPackage(fromPassword);
 
           // Unlock via recovery file
@@ -250,7 +250,7 @@ describe('recovery vault password & passkey-first workflows', () => {
             local: makeStores().journal,
           });
           const fromFile = yield* viaFile.readEntry(uploaded);
-          expect(Buffer.from(fromFile.signingPrivate)).toEqual(Buffer.from(pkg.signingPrivate));
+          expect(Buffer.from(fromFile.signatureSeed)).toEqual(Buffer.from(pkg.signatureSeed));
           wipeRecoveryPackage(fromFile);
 
           // Unlock via passkey
@@ -264,7 +264,7 @@ describe('recovery vault password & passkey-first workflows', () => {
           });
           disposePrf(secondCeremony.assertion);
           const fromPasskey = yield* viaPasskey.readEntry(uploaded);
-          expect(Buffer.from(fromPasskey.signingPrivate)).toEqual(Buffer.from(pkg.signingPrivate));
+          expect(Buffer.from(fromPasskey.signatureSeed)).toEqual(Buffer.from(pkg.signatureSeed));
           wipeRecoveryPackage(fromPasskey);
           wipeRecoveryPackage(pkg);
           recoveryFile.fill(0);

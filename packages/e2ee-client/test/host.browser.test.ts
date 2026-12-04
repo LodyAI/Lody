@@ -480,7 +480,7 @@ it.each(['chromium', 'webkit'] as const)(
           '</script>'
       );
       for (const purpose of [
-        'signing-private-key',
+        'transport-private-key',
         'encryption-private-key',
         'device-credential',
       ]) {
@@ -705,7 +705,8 @@ it.each(['chromium', 'webkit'] as const)(
           });
           SubtleCrypto.prototype.encrypt = async function (algorithm, key, data) {
             const aad = (algorithm as AesGcmParams).additionalData;
-            const purpose = ownerKind === 'session' ? 'installed-epoch-key' : 'signing-private-key';
+            const purpose =
+              ownerKind === 'session' ? 'installed-epoch-key' : 'transport-private-key';
             if (!held && aad && new TextDecoder().decode(aad).includes(purpose)) {
               held =
                 data instanceof ArrayBuffer

@@ -8,6 +8,9 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { field } from '@lody/ui/field/field.tokens.stylex';
 import { SessionLimitNotice } from './session-limit-notice';
 import { capturePaywallShown, capturePaywallUpgradeClicked } from '@/lib/billing-funnel-analytics';
+import { prepareFirstComposerInput } from '../../plugins/composer-before-send';
+import { pluginLandingDraftAtom, pluginAttachmentFile } from '../../plugins/workspace-drafts';
+import { messageSubmitted } from '../../plugins/session-events';
 import { buildDaemonInstallCommands } from '@/lib/daemon-installation';
 import { useMySessionScope } from '@/hooks/use-visible-session-metas';
 import { isSessionInMyScope } from '@/lib/session-visibility';
@@ -138,7 +141,6 @@ import {
   onlineMachineResourcesAtom,
 } from '@/atoms/presence';
 import { formatMachineResourceText } from '@/components/shared/machine-resource-summary';
-import { buildAgentPrompt } from '@/lib';
 import { getAppCurrentPathWithSearch } from '@/lib/app-location';
 import { isImeComposingKeyboardEvent } from '@/lib/ime';
 import { useNavigate } from '@tanstack/react-router';
@@ -1525,6 +1527,8 @@ function WorkspaceChatLanding({
   const projectGroupPinnedMachineIdRef = useRef(projectGroupPinnedMachineId);
   projectGroupPinnedMachineIdRef.current = projectGroupPinnedMachineId;
   const [selectedAgent, setSelectedAgent] = useState<AgentSelection | null>(null);
+  const preparingPrompt = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => preparingPrompt.current?.abort(), [workspaceId]);
   const [submitting, setSubmitting] = useState(false);
   useEffect(() => {
     embeddingRef.current?.onPendingChange?.(submitting);
@@ -3663,7 +3667,7 @@ function WorkspaceChatLanding({
   );
 
   const handleSubmit = async (withoutMcp = false) => {
-    if (submitting) return;
+    if (submitting || preparingPrompt.current) return;
     const submitStartedAtMs = getPerformanceNowMs();
     if (hasBlockingImages || hasBlockingFiles) {
       captureSessionInputBlocked('image_upload_in_progress');
@@ -3679,12 +3683,12 @@ function WorkspaceChatLanding({
       mentions: persistedMentionRanges ?? [],
       pastedTextDrafts,
     });
-    const inputBlocks = normalizeSessionInputBlocks(
+    let inputBlocks = normalizeSessionInputBlocks(
       buildInputBlocks(expandedPrompt.text, buildFileInputBlocks(), expandedPrompt.spans),
       ''
     );
     const attachments = [...imageDraftAttachments, ...fileDraftAttachments];
-    const promptText = extractPromptPreviewFromInputBlocks(inputBlocks);
+    let promptText = extractPromptPreviewFromInputBlocks(inputBlocks);
     if (inputBlocks.length === 0 && attachments.length === 0) {
       captureSessionInputBlocked('empty_input');
       setComposerError(t('chat.validation.missingPrompt'));
@@ -3857,13 +3861,31 @@ function WorkspaceChatLanding({
       }
 
       const draftTitle = deriveDraftSessionTitle(promptText);
-      /* Agent config prompt, then the Role's instruction, then the task — the
-         Role speaks for how this agent is being used, so it sits between the
-         two. A Role only reaches here while it is still what will run. */
-      const promptPayload = buildAgentPrompt(
-        promptText,
-        buildAgentPrompt(activeAgentRole?.promptPrefix ?? '', selectedConfig.prompt ?? '')
-      );
+      const controller = new AbortController();
+      preparingPrompt.current = controller;
+      let promptPayload: string;
+      try {
+        const result = await prepareFirstComposerInput({
+          workspace: workspaceId,
+          inputBlocks,
+          configPrompt: selectedConfig.prompt ?? undefined,
+          rolePrompt: activeAgentRole?.promptPrefix,
+          signal: controller.signal,
+          isCurrent: () =>
+            !promptTextareaRef.current || getComposerText(promptTextareaRef.current) === prompt,
+        });
+        if (!result || controller.signal.aborted) return;
+        promptPayload = result.prompt;
+        inputBlocks = result.inputBlocks;
+        promptText = extractPromptPreviewFromInputBlocks(inputBlocks);
+        if (!inputBlocks.length && !attachments.length) return;
+      } catch (error) {
+        if (!controller.signal.aborted)
+          setComposerError(error instanceof Error ? error.message : 'Plugin action failed');
+        return;
+      } finally {
+        preparingPrompt.current = null;
+      }
       const issuePRMentions = extractIssuePRMentionsFromText(
         promptText,
         knownIssuePrItems,
@@ -3938,6 +3960,7 @@ function WorkspaceChatLanding({
         pendingHistoryEntry,
         attachments
       );
+      messageSubmitted(workspaceId, { id: sessionId, machineId: selectedAgent.machineId, project });
       mcpSelection.acceptSend(sessionId, withoutMcp);
       if (mobileNewChatOpen) {
         setMobileCreatedSessionId(sessionId);
@@ -4549,6 +4572,41 @@ function WorkspaceChatLanding({
   /* Creating a Role from the composer opens on the configuration already in
      front of the user — "save what I am about to run" is the whole reason the
      entry point is here rather than only in Settings. */
+  const [pluginDraft, setPluginDraft] = useAtom(pluginLandingDraftAtom);
+  useEffect(() => {
+    if (embedding || !pluginDraft || pluginDraft.target.workspaceId !== workspaceId) return;
+    const { target, draft } = pluginDraft;
+    setPluginDraft(null);
+    handleDesktopProjectChange(
+      'projectId' in target
+        ? {
+            kind: 'local',
+            machineId: target.machineId as MachineId,
+            localProjectId: target.projectId as LocalProjectId,
+          }
+        : { kind: 'none' }
+    );
+    setSelectedMachineId(target.machineId as MachineId);
+    const provider = executorConfigs.find(
+      (c) => c.machineId === target.machineId && c.id === draft.providerId
+    );
+    if (provider) setSelectedAgent({ agentId: provider.id, machineId: provider.machineId });
+    handleAgentRoleSelect((draft.roleId as AgentRoleId) ?? null);
+    if (draft.attachments?.length) addFileAttachments(draft.attachments.map(pluginAttachmentFile));
+    setPrompt(
+      [draft.prompt, ...(draft.skillIds ?? []).map((id) => `$${id}`)].filter(Boolean).join(' ')
+    );
+  }, [
+    embedding,
+    pluginDraft,
+    addFileAttachments,
+    setPluginDraft,
+    workspaceId,
+    executorConfigs,
+    handleDesktopProjectChange,
+    handleAgentRoleSelect,
+    setPrompt,
+  ]);
   const handleAgentRoleCreate = useCallback(() => {
     setAgentRoleEditor(
       openAgentRoleEditorForCreate(

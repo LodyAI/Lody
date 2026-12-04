@@ -2,17 +2,22 @@
 
 Independent of the production encoder (@ipld/dag-cbor, noble). It fixes the recovery
 file, the file-wrap, prf-wrap, workspace-entry and index ciphertexts, the
-formatVersion 1 package (X-Wing encryption key + independent credentialSecret) and the
+formatVersion 2 package (signature seed, Ed25519 transport key, X-Wing encryption key,
+independent credentialSecret and the deviceId those keys produce) and the
 passkey index, plus inputs vault-v1 must reject. Nonces are fixed here only so the bytes
 are reproducible; production draws fresh random nonces. After the recovery vault ships,
 never regenerate it.
-Run: uv run --with cryptography --with kyber-py --with pynacl python test/generate-recovery-vault-vector.py > test/recovery-vault-vector.json
+Run: uv run --with cryptography --with kyber-py --with dilithium-py --with pynacl python test/generate-recovery-vault-vector.py > test/recovery-vault-vector.json
 """
 import hashlib
 import hmac
 import json
 
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from dilithium_py.ml_dsa import ML_DSA_65
 from kyber_py.ml_kem import ML_KEM_768
 from nacl.bindings import crypto_aead_xchacha20poly1305_ietf_encrypt as xchacha
 from nacl.signing import SigningKey
@@ -87,6 +92,31 @@ def xwing_pk(seed):
     return pk_m + pk_x
 
 
+P384_N = int('ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf'
+             '581a0db248b0a77aecec196accc52973', 16)
+
+
+def hkdf_sha512(seed, info, length):
+    return HKDF(algorithm=hashes.SHA512(), length=length, salt=None, info=info).derive(seed)
+
+
+def p384_public(seed, info):
+    c = int.from_bytes(hkdf_sha512(seed, info, 56), 'big')
+    key = ec.derive_private_key(c % (P384_N - 1) + 1, ec.SECP384R1())
+    return key.public_key().public_bytes(serialization.Encoding.X962,
+                                         serialization.PublicFormat.UncompressedPoint)
+
+
+def device_id(signature_seed, encryption_public, transport_public):
+    """formats-v1 §2.1 and §3.2: SHA-256 over the domain and the raw key bundle."""
+    xi = hkdf_sha512(signature_seed, b'lody-e2ee/key/control-ml-dsa-65/v1\0', 32)
+    mldsa_public, _ = ML_DSA_65.key_derive(xi)
+    control = mldsa_public + p384_public(signature_seed, b'lody-e2ee/key/control-p384/v1\0')
+    signing = p384_public(signature_seed, b'lody-e2ee/key/device-p384/v1\0')
+    return hashlib.sha256(b'lody-e2ee/device-id/v1\0' + control + signing + encryption_public
+                          + transport_public).digest()
+
+
 def derive(secret, vault_id, purpose):
     return hkdf(secret, bytes.fromhex(vault_id), f'lody-e2ee/vault-v1/{purpose}\0'.encode())
 
@@ -124,7 +154,8 @@ vault_id = filled(0xab).hex()
 locator = 'https://vault.example.invalid/v1'
 unlock, master, prf = filled(0x22), filled(0x33), filled(0x44)
 credential_id = 'Y3JlZGVudGlhbC0x'
-signing_seed, encryption_seed, credential_secret = filled(0x55), filled(0x66), filled(0x67)
+transport_seed, encryption_seed, credential_secret = filled(0x55), filled(0x66), filled(0x67)
+signature_seed = filled(0x56)
 genesis, membership = filled(0x77).hex(), filled(0x88, 16).hex()
 
 recovery_file = cbor(['vault-v1', 1, vault_id, locator, unlock])
@@ -132,13 +163,16 @@ file_wrap = seal(unlock, vault_id, vault_id, 0, None, 'file-wrap', master)
 prf_entry_id = sha256_hex(cbor(['vault-v1', vault_id, credential_id]))
 prf_wrap = seal(prf, vault_id, prf_entry_id, 0, None, 'prf-wrap', master)
 
+transport_public = bytes(SigningKey(transport_seed).verify_key)
 package = {
-    'formatVersion': 1,
+    'formatVersion': 2,
     'genesis': genesis,
     'membershipId': membership,
-    'signingPublic': bytes(SigningKey(signing_seed).verify_key),
+    'deviceId': device_id(signature_seed, xwing_pk(encryption_seed), transport_public).hex(),
+    'signatureSeed': signature_seed,
+    'transportPublic': transport_public,
     'encryptionPublic': xwing_pk(encryption_seed),
-    'signingPrivate': pkcs8(0x70, signing_seed),
+    'transportPrivate': pkcs8(0x70, transport_seed),
     'encryptionPrivate': encryption_seed,
     'credentialSecret': credential_secret,
     'generation': 0,
@@ -224,10 +258,15 @@ def changed(**fields):
 packages = [
     {'name': name, 'hex': (value if isinstance(value, bytes) else cbor(value)).hex()}
     for name, value in [
-        ('another format version', changed(formatVersion=2)),
+        ('another format version', changed(formatVersion=1)),
         ('no format version', changed(formatVersion=None)),
-        ('signing key with the X25519 algorithm', changed(
-            signingPrivate=pkcs8(0x6e, signing_seed))),
+        ('transport key with the X25519 algorithm', changed(
+            transportPrivate=pkcs8(0x6e, transport_seed))),
+        ('short signature seed', changed(signatureSeed=signature_seed[:31])),
+        ('missing signature seed', changed(signatureSeed=None)),
+        ('uppercase device id', changed(deviceId=package['deviceId'].upper())),
+        ('short device id', changed(deviceId=package['deviceId'][:62])),
+        ('missing device id', changed(deviceId=None)),
         ('short encryption key', changed(encryptionPrivate=encryption_seed[:31])),
         ('pkcs8 encryption key', changed(encryptionPrivate=pkcs8(0x6e, encryption_seed))),
         ('short encryption public key', changed(encryptionPublic=filled(0x66, 32))),
@@ -261,7 +300,7 @@ indexes = [
 ]
 
 print(json.dumps({
-    'source': 'Python hashlib/hmac SHA256, PyNaCl, kyber-py + cryptography X-Wing; independent vault-v1 encoding',
+    'source': 'Python hashlib/hmac SHA256, PyNaCl, kyber-py + cryptography X-Wing, dilithium-py ML-DSA-65 + cryptography P-384 deviceId; independent vault-v1 encoding',
     'vaultId': vault_id,
     'locator': locator,
     'unlock': unlock.hex(),

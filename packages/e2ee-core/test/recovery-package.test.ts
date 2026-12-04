@@ -89,7 +89,9 @@ const contains = (haystack: Uint8Array, needle: Uint8Array) =>
 const seedOf = (pkcs8: Uint8Array) => pkcs8.slice(16, 48);
 const privateLeaves = (value: unknown): Uint8Array[] =>
   value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? (['signingPrivate', 'encryptionPrivate', 'credentialSecret'] as const).flatMap((field) => {
+    ? (
+        ['signatureSeed', 'transportPrivate', 'encryptionPrivate', 'credentialSecret'] as const
+      ).flatMap((field) => {
         const leaf = (value as Record<string, unknown>)[field];
         return leaf instanceof Uint8Array ? [leaf] : [];
       })
@@ -243,7 +245,8 @@ describe('recovery package plaintext ownership', () => {
             },
           });
           const seeds = [
-            seedOf(bundle.signingPrivate),
+            seedOf(bundle.transportPrivate),
+            bundle.signatureSeed.slice(),
             bundle.encryptionPrivate.slice(),
             bundle.credentialSecret.slice(),
           ];
@@ -253,24 +256,29 @@ describe('recovery package plaintext ownership', () => {
             0x02,
             0x01,
             0x01,
-            ...bundle.signingPrivate.slice(5, 48),
+            ...bundle.transportPrivate.slice(5, 48),
             0x81,
             0x21,
             0x00,
-            ...bundle.signingPublic,
+            ...bundle.transportPublic,
           ]);
-          const wrongOidSigning = new Uint8Array(bundle.signingPrivate);
+          const wrongOidSigning = new Uint8Array(bundle.transportPrivate);
           wrongOidSigning[11] = 0x6e;
           const { formatVersion: _omitted, ...unversioned } = bundle;
           const invalid: Record<string, unknown> = {
             'missing version': unversioned,
-            'other version': { ...bundle, formatVersion: 2 },
-            'v2 with public key': { ...bundle, signingPrivate: withPublic },
-            'wrong OID': { ...bundle, signingPrivate: wrongOidSigning },
-            'short signing encoding': {
+            'other version': { ...bundle, formatVersion: 1 },
+            'v2 with public key': { ...bundle, transportPrivate: withPublic },
+            'wrong OID': { ...bundle, transportPrivate: wrongOidSigning },
+            'short transport encoding': {
               ...bundle,
-              signingPrivate: bundle.signingPrivate.slice(0, 47),
+              transportPrivate: bundle.transportPrivate.slice(0, 47),
             },
+            'short signature seed': {
+              ...bundle,
+              signatureSeed: bundle.signatureSeed.slice(0, 31),
+            },
+            'uppercase device id': { ...bundle, deviceId: bundle.deviceId.toUpperCase() },
             'long encryption encoding': {
               ...bundle,
               encryptionPrivate: new Uint8Array([...bundle.encryptionPrivate, 0]),
@@ -319,14 +327,15 @@ describe('recovery package plaintext ownership', () => {
           const ref = yield* vault.upload(bundle);
           resetProbe();
           const read: RecoveryPrivatePackage = yield* vault.readEntry(ref);
-          expect(read.formatVersion).toBe(1);
-          expect(read.signingPrivate).toEqual(bundle.signingPrivate);
+          expect(read.formatVersion).toBe(2);
+          expect(read.signatureSeed).toEqual(bundle.signatureSeed);
+          expect(read.transportPrivate).toEqual(bundle.transportPrivate);
           expect(read.encryptionPrivate).toEqual(bundle.encryptionPrivate);
           expectWiped(seeds);
           resetProbe();
           const candidate = (yield* vault.readCandidate(ref.entryId))!;
           expect(candidate.reference).toEqual(ref);
-          expect(candidate.value.signingPrivate).toEqual(bundle.signingPrivate);
+          expect(candidate.value.signatureSeed).toEqual(bundle.signatureSeed);
           expectWiped(seeds);
           wipeRecoveryPackage(read);
           wipeRecoveryPackage(candidate.value);
@@ -342,10 +351,11 @@ describe('recovery package plaintext ownership', () => {
 const hexBytes = (value: string) => Uint8Array.from(Buffer.from(value, 'hex'));
 const vectorPackage = (): RecoveryPrivatePackage => ({
   ...vaultVector.package,
-  formatVersion: 1,
-  signingPublic: hexBytes(vaultVector.package.signingPublic),
+  formatVersion: 2,
+  signatureSeed: hexBytes(vaultVector.package.signatureSeed),
+  transportPublic: hexBytes(vaultVector.package.transportPublic),
   encryptionPublic: hexBytes(vaultVector.package.encryptionPublic),
-  signingPrivate: hexBytes(vaultVector.package.signingPrivate),
+  transportPrivate: hexBytes(vaultVector.package.transportPrivate),
   encryptionPrivate: hexBytes(vaultVector.package.encryptionPrivate),
   credentialSecret: hexBytes(vaultVector.package.credentialSecret),
   trust: {
@@ -366,10 +376,11 @@ describe('recovery access credential', () => {
     );
     // The caller's package is borrowed, never wiped or changed.
     expect(input.credentialSecret).toEqual(vectorPackage().credentialSecret);
-    // Decoupled from Ed25519 signing key material so future signature migrations keep credentials stable.
+    // Decoupled from signing key material so signature migrations keep credentials stable.
     const differentSigning = deriveRecoveryAccessCredential({
       ...input,
-      signingPublic: new Uint8Array(32).fill(9),
+      transportPublic: new Uint8Array(32).fill(9),
+      signatureSeed: new Uint8Array(32).fill(9),
     });
     expect(differentSigning.credentialHash).toEqual(derived.credentialHash);
     const otherGenesis = deriveRecoveryAccessCredential({ ...input, genesis: '23'.repeat(32) });
@@ -392,9 +403,16 @@ describe('recovery access credential', () => {
     expect(() =>
       deriveRecoveryAccessCredential({
         ...input,
-        signingPrivate: input.signingPrivate.slice(0, 47),
+        transportPrivate: input.transportPrivate.slice(0, 47),
       })
     ).toThrow(expect.objectContaining({ code: 'invalid-input' }));
+    for (const extended of [
+      { ...input, transportSeed: new Uint8Array(32) },
+      { ...input, trust: { ...input.trust, endpoint: 'https://other.example' } },
+    ])
+      expect(() => ownRecoveryPackage(extended as RecoveryPrivatePackage)).toThrow(
+        expect.objectContaining({ code: 'invalid-input' })
+      );
   });
 });
 
@@ -469,9 +487,10 @@ describe('independently encoded recovery vault', () => {
   const v = vaultVector;
   const expectedPackage = {
     ...v.package,
-    signingPublic: bytes(v.package.signingPublic),
+    signatureSeed: bytes(v.package.signatureSeed),
+    transportPublic: bytes(v.package.transportPublic),
     encryptionPublic: bytes(v.package.encryptionPublic),
-    signingPrivate: bytes(v.package.signingPrivate),
+    transportPrivate: bytes(v.package.transportPrivate),
     encryptionPrivate: bytes(v.package.encryptionPrivate),
     credentialSecret: bytes(v.package.credentialSecret),
     trust: { ...v.package.trust, genesisRecord: bytes(v.package.trust.genesisRecord) },
@@ -489,6 +508,35 @@ describe('independently encoded recovery vault', () => {
       Effect.flip,
       Effect.map((error) => (error as { code?: string }).code)
     );
+
+  it('imports R only when the package seeds reproduce its deviceId and public keys', async () => {
+    const { importRecoveryIdentity, disposeRecoveryIdentity } =
+      await import('../src/internal/recovery/identity');
+    const attempt = (value: RecoveryPrivatePackage) =>
+      Effect.runPromise(
+        Effect.result(
+          Effect.acquireUseRelease(
+            importRecoveryIdentity(value),
+            (identity) => Effect.succeed(hexOf(identity.deviceId)),
+            disposeRecoveryIdentity
+          )
+        )
+      );
+    // The independent generator derived this deviceId with dilithium-py and OpenSSL P-384.
+    expect(await attempt(vectorPackage())).toEqual(Result.succeed(v.package.deviceId));
+    const otherSeed = vectorPackage();
+    otherSeed.signatureSeed.fill(0x57);
+    for (const changed of [
+      { ...vectorPackage(), deviceId: '00'.repeat(32) },
+      otherSeed,
+      { ...vectorPackage(), transportPublic: new Uint8Array(32).fill(9) },
+    ]) {
+      const result = await attempt(changed);
+      expect(Result.isFailure(result)).toBe(true);
+      if (Result.isFailure(result))
+        expect(result.failure).toMatchObject({ code: 'authentication' });
+    }
+  });
 
   it('keeps the recovery file, every wrap and the package bytes', () => {
     // Created outside this codebase; a failure means existing vaults stop opening.

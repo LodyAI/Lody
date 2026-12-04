@@ -566,7 +566,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
               },
             };
             const bundle = yield* generateRecoveryPackage(binding),
-              signing = new Uint8Array(bundle.signingPrivate);
+              signing = new Uint8Array(bundle.signatureSeed);
             const candidate = yield* vault.upload(bundle);
             wipeRecoveryPackage(bundle);
             for (const name of readdirSync(dir))
@@ -600,7 +600,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
               });
             for (const session of [reopened, fromPrf]) {
               const actual = yield* session.readEntry(candidate);
-              expect(actual.signingPrivate).toEqual(signing);
+              expect(actual.signatureSeed).toEqual(signing);
               wipeRecoveryPackage(actual);
             }
             const unsupported = yield* Effect.result(
@@ -754,20 +754,20 @@ describe('encrypted recovery vault and genuine workflow', () => {
                 }
               })();
             try {
-              expect(bundle.formatVersion).toBe(1);
+              expect(bundle.formatVersion).toBe(2);
               const before = entries();
               const swapped = {
                 ...bundle,
-                signingPrivate: bundle.encryptionPrivate,
-                encryptionPrivate: bundle.signingPrivate,
+                transportPrivate: bundle.encryptionPrivate,
+                encryptionPrivate: bundle.transportPrivate,
               };
               const appended = {
                 ...bundle,
-                signingPrivate: new Uint8Array([...bundle.signingPrivate, 0]),
+                transportPrivate: new Uint8Array([...bundle.transportPrivate, 0]),
               };
               const { formatVersion: _omitted, ...unversioned } = bundle;
               for (const invalid of [
-                { ...bundle, formatVersion: 2 },
+                { ...bundle, formatVersion: 1 },
                 unversioned,
                 swapped,
                 appended,
@@ -780,7 +780,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
               expect(entries()).toEqual(before);
               const ref = yield* vault.upload(bundle);
               const read = yield* vault.readEntry(ref);
-              expect(read.formatVersion).toBe(1);
+              expect(read.formatVersion).toBe(2);
               wipeRecoveryPackage(read);
             } finally {
               wipeRecoveryPackage(bundle);
@@ -1095,7 +1095,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
             const index = yield* created.vault.readIndex();
             expect(index.value.entries.filter((ref) => !ref.retired)).toHaveLength(1);
             const original = yield* created.vault.readEntry(index.value.entries[0]!);
-            const rPublic = ok(Bytes.signingPublicKey(original.signingPublic));
+            const rPublic = ok(Bytes.signingPublicKey(original.transportPublic));
             wipeRecoveryPackage(original);
             const result = yield* workflow.restoreFromRecovery({
               personal: { ...f.personal, encryptionPublicKey: f.personal.enc },

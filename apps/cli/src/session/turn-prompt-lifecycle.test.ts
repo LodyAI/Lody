@@ -168,7 +168,7 @@ describe('turn-prompt-lifecycle (L5 Effect v4)', () => {
       turnId: 'turn-2',
       promptPromise: new Promise<void>((resolve) => {
         resolveTurn2 = resolve;
-      }),
+      }).then(() => ({ stopReason: 'max_tokens' })),
     });
 
     const events: string[] = [];
@@ -212,7 +212,7 @@ describe('turn-prompt-lifecycle (L5 Effect v4)', () => {
         yield* Effect.yieldNow;
         handoffPending = false;
         resolveTurn2();
-        yield* Fiber.join(tailFiber);
+        expect(yield* Fiber.join(tailFiber)).toBe('max_tokens');
         return events;
       })
     );

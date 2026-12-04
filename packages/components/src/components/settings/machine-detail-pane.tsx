@@ -1,3 +1,4 @@
+import { MachinePluginSettings } from './plugin-inspector';
 import type { ManagedDaemonUpdateStatus } from '@lody/shared';
 import type { CloudMachineShape, CloudMachineSummary } from '@lody/cloud-api';
 import { CloudMachineComputeSection } from './cloud-machine-compute-section';
@@ -1610,6 +1611,7 @@ function SupportedMachineDetailPane(props: MachineDetailPaneProps) {
           ) : null}
         </>
       )}
+      <MachinePluginSettings machineId={machine.id} />
 
       <AlertDialog.Root open={deleteOpen} onOpenChange={setDeleteOpen}>
         <AlertDialog.Content>

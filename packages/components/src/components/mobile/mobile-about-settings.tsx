@@ -12,6 +12,7 @@ import {
   developerModeEnabledAtom,
   e2eeWorkspaceCreationEnabledAtom,
   inboxBetaEnabledAtom,
+  internalExtensionsBetaEnabledAtom,
 } from '@/atoms/settings';
 import { CloudMachinesBetaPanel } from '@/components/settings/cloud-machines-beta-panel';
 import { useElectronUpdaterState } from '@/hooks/use-electron-updater-state';
@@ -153,6 +154,7 @@ const DEVELOPER_MODE_REVEAL_TAPS = 7;
 export function MobileAboutSettings() {
   const { t, i18n } = useTranslation();
   const [developerModeEnabled, setDeveloperModeEnabled] = useAtom(developerModeEnabledAtom);
+  const [internalExtensions, setInternalExtensions] = useAtom(internalExtensionsBetaEnabledAtom);
   const [inboxBetaEnabled, setInboxBetaEnabled] = useAtom(inboxBetaEnabledAtom);
   const [e2eeCreationEnabled, setE2eeCreationEnabled] = useAtom(e2eeWorkspaceCreationEnabledAtom);
   const [cloudMachinesBetaEnabled, setCloudMachinesBetaEnabled] = useAtom(
@@ -346,6 +348,15 @@ export function MobileAboutSettings() {
           {developerModeEnabled ? (
             <MobileSettingsSection title={t('settings.beta.title', 'Beta features')}>
               <MobileSettingsRowGroup>
+                <MobileSettingsRow
+                  label={t('settings.beta.internalExtensions', 'Internal extensions')}
+                >
+                  <Switch
+                    checked={internalExtensions}
+                    onCheckedChange={setInternalExtensions}
+                    aria-label={t('settings.beta.internalExtensions', 'Internal extensions')}
+                  />
+                </MobileSettingsRow>
                 <MobileSettingsRow
                   label={t('settings.beta.e2eeWorkspace', 'Encrypted workspace creation')}
                   helper={t(

@@ -5,6 +5,7 @@ import { Cause, Deferred, Effect, Exit, Fiber, Layer, Result, Scope } from 'effe
 import { TestClock } from 'effect/testing';
 import { describe, expect, it } from 'vitest';
 import { Bytes } from '@lody/e2ee-core';
+import { setXWingHpkeWasmEnabled } from '@lody/e2ee-core/internal';
 import {
   sqliteLedgerFeedStore,
   sqliteLedgerPinStore,
@@ -21,7 +22,7 @@ import {
   verifyLedger,
 } from '@lody/e2ee-core/protocol';
 import {
-  CLIENT_KEY_PURPOSES,
+  CLIENT_IDENTITY_PURPOSES,
   ClientApprovalEvidenceStore,
   ClientCustodyWriter,
   ClientIdentityOriginals,
@@ -311,7 +312,7 @@ describe('makePersonalWorkspaceRuntime contentStreamsToken', () => {
               blob.set(iv, 1);
               blob.set(ct, 13);
               if (
-                CLIENT_KEY_PURPOSES.slice(0, 3).includes(purpose as ClientWrappedKey['purpose']) &&
+                (CLIENT_IDENTITY_PURPOSES as readonly string[]).includes(purpose) &&
                 !identityOriginals.has(purpose as ClientWrappedKey['purpose'])
               ) {
                 identityOriginals.set(purpose as ClientWrappedKey['purpose'], new Uint8Array(blob));
@@ -600,6 +601,17 @@ describe('makePersonalWorkspaceRuntime contentStreamsToken', () => {
       }
 
       await runtime.close(workspaceId);
+
+      // Without WebAssembly (e.g. iOS Lockdown Mode), opening fails closed immediately.
+      setXWingHpkeWasmEnabled(false);
+      try {
+        await expect(runtime.open(workspaceId)).rejects.toMatchObject({
+          _tag: 'PersonalHostError',
+          code: 'wasm-unavailable',
+        } satisfies Partial<PersonalHostError>);
+      } finally {
+        setXWingHpkeWasmEnabled(true);
+      }
     } finally {
       await Effect.runPromise(Scope.close(scope, Exit.void));
       disposeEpochKey(f.secret);

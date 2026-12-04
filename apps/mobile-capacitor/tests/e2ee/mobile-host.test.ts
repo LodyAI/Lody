@@ -1032,7 +1032,7 @@ it('forgets a fenced reader after incomplete close and can reopen after a later 
       epochEntered.resolve();
       await epochRelease.promise;
     }
-    if (holdSigning && input.purpose === 'signing-private-key') {
+    if (holdSigning && input.purpose === 'transport-private-key') {
       holdSigning = false;
       signingEntered.resolve();
       await signingRelease.promise;
@@ -1194,7 +1194,7 @@ it('reacquires only after confirmed close when a queued reader becomes the next 
     native = f.plugin.unwrap.bind(f.plugin);
   let signing = 0;
   f.plugin.unwrap = async (input) => {
-    if (input.purpose === 'signing-private-key') {
+    if (input.purpose === 'transport-private-key') {
       signing++;
       if (signing === 1) {
         aEntered.resolve();

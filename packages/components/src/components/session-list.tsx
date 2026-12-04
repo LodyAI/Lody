@@ -1,3 +1,4 @@
+import { NativePluginRow } from '../plugins/shell-surfaces';
 import { isElectronRenderer } from '@/lib/electron';
 import { openSessionOnModifiedClick } from '@/lib/desktop-window';
 import { SessionWindowMenuItem } from './session-window-menu-item';
@@ -1648,6 +1649,11 @@ const SessionGroupRow = memo(function SessionGroupRow({
         <div
           className={showMetaLine ? lineBoxClassName : stylex.props(rowStyles.contents).className}
         >
+          <NativePluginRow
+            kind="trailing"
+            sessionId={session.sessionId}
+            active={showSelectedState}
+          />
           <SidebarRowEndSlot
             sessionId={session.sessionId}
             selected={showSelectedState}
@@ -1871,6 +1877,9 @@ const SessionGroupRow = memo(function SessionGroupRow({
   // branch is copyable and the PR opens on click.
   const desktopRow = showInfoCard ? (
     <SessionInfoHoverCard
+      extraContent={
+        <NativePluginRow kind="hover" sessionId={session.sessionId} active={showSelectedState} />
+      }
       key={session.sessionId}
       menuOpen={hasMenuActions && rowMenuOpen}
       kind={isChatSession ? 'chat' : 'github'}

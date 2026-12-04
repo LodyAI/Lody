@@ -132,6 +132,12 @@ ClientKeyCustody 仅提供 status/create/wrap/unwrap/delete。status 不创建�
 保留原责任。本合同不新增密钥导出、文件访问或验签钩子。可选浏览器 crypto/IDB 适配器不启用可移植 host/runtime；
 消费者组合仍需实现及平台验收，既有桌面/CLI API 不变。
 
+封闭用途集共六个：`signature-seed`（后量子签名种子）、`transport-private-key`
+（Ed25519 传输种子，原名 `signing-private-key`）、`encryption-private-key`、
+`device-credential`、`installed-epoch-key` 与 `rotation-candidate`。
+CLIENT_IDENTITY_PURPOSES 列出安装进入 protected 或 ready 前必须持有的三个身份原件；
+账本准入改用后量子密钥组时，`signature-seed` 再加入其中。
+
 共享本地包装 v1 字节及全部 CLIENT_KEY_PURPOSES 由
 [test/client-custody-vector.json](../test/client-custody-vector.json)固定，使用独立 CBOR
 生成器、锁定的 DAG-CBOR 库、WebCrypto 与 noble 核对。它们是合成互通检查，不是原生
@@ -284,7 +290,7 @@ nonce 账本单边缺失均阻塞，不以内存或新身份降级。marker/key 
 可能失败的可写/解密探针先于包装意图，已知加密前故障不留下未知占位。意图提交后，
 持续持有写者和借入缓冲，实际加密/密文保留之间不留可中断空档。加密前持久保留随机 nonce 并递增
 计数，原生加密在 IDB 事务外进行。首次密文获胜；未知意图不重新加密，同次调用保留
-的密文只能重试提交。v1 前缀/AAD 与五种用途遵循既有共享固定向量。
+的密文只能重试提交。v1 前缀/AAD 与六种用途遵循既有共享固定向量。
 `clientKeyProtectors` 分别适配 installed-epoch 与 rotation-candidate 用途。
 Web 信任下发代码使用私钥；logout/关闭/清缓存保留身份，显式作用域删除须避开替换身份并保留证据。
 

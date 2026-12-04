@@ -1,3 +1,4 @@
+import { writeProjectAnnotation } from '../src/commands/project-annotation';
 import { describe, expect, it, vi } from 'vitest';
 import {
   addProjectGroupDirectory,
@@ -227,5 +228,42 @@ describe('local project registration and standalone display', () => {
     });
     expect(picked).toMatchObject({ kind: 'registered', localProjectId: 'project-1' });
     expect(runtime.read()).toMatchObject({ id: 'project-1', standaloneVisible: false });
+  });
+});
+
+describe('internal extension project annotations', () => {
+  it('merges the live project row and refuses writes after authority is revoked', async () => {
+    const runtime = runtimeWithResponse(prepared(), existing);
+    await writeProjectAnnotation(
+      runtime,
+      machineId,
+      existing.id,
+      'one',
+      { value: 'first' },
+      () => {}
+    );
+    await writeProjectAnnotation(
+      runtime,
+      machineId,
+      existing.id,
+      'two',
+      { value: 'second' },
+      () => {}
+    );
+    expect(runtime.read()).toEqual({ ...existing, annotations: { one: 'first', two: 'second' } });
+    await expect(
+      writeProjectAnnotation(runtime, machineId, existing.id, 'one', { value: 'forbidden' }, () => {
+        throw Error('Authority revoked');
+      })
+    ).rejects.toThrow('Authority revoked');
+    expect(runtime.read()?.annotations).toEqual({ one: 'first', two: 'second' });
+  });
+
+  it('does not recreate a deleted project', async () => {
+    const runtime = runtimeWithResponse();
+    await expect(
+      writeProjectAnnotation(runtime, machineId, existing.id, 'one', { value: 'x' }, () => {})
+    ).rejects.toThrow('Project unavailable');
+    expect(runtime.read()).toBeUndefined();
   });
 });

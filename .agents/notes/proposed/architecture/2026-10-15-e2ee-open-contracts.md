@@ -11,7 +11,9 @@ Current public consumers do not complete every whitepaper behavior or establish
 production E2EE. Keep unresolved decisions in their existing draft Specs, without
 repeating proposed fields in per-PR Notes. Missing integration is tracked separately
 from decisions requiring human approval. The [current decision record](../../implemented/architecture/2026-10-15-e2ee-current-decisions.md)
-does not approve any item below.
+does not approve any item below. A [2026-12-03 proposal](2026-12-03-e2ee-pq-signatures-and-checkpoints.md)
+would replace the inviter-pinned snapshot joining of the snapshot and checkpoint trust row
+with ledger checkpoints anchored by each entry path.
 
 ## Decisions requiring review
 

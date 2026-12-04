@@ -6,7 +6,7 @@ Follow the [core rules](../../../AGENTS.md) and the approved
 [client custody Spec](../../../../../specs/e2ee/client-custody.md).
 Implementation and ownership: [services](../../../docs/services.md#browser-custody-and-installation).
 
-- Keep the fixed five-purpose DAG-CBOR AAD and v1 wrapper bytes. Never expose a
+- Keep the fixed six-purpose DAG-CBOR AAD and v1 wrapper bytes. Never expose a
   production KEK import/export, nonce override, alternate verifier or plaintext fallback.
 - Web Locks bind the origin's account/workspace/genesis scope. Enter the writer
   before identity allocation; hold it through actual local/native settlement and

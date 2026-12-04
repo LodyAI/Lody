@@ -209,6 +209,13 @@ file-access or verifier hook. The opt-in browser crypto/IDB adapters do not enab
 consumer composition still requires implementation and platform acceptance. Existing desktop
 and CLI APIs remain unchanged.
 
+The closed set has six purposes: `signature-seed` (the post-quantum signature seed),
+`transport-private-key` (the Ed25519 transport seed, formerly `signing-private-key`),
+`encryption-private-key`, `device-credential`, `installed-epoch-key` and
+`rotation-candidate`. CLIENT_IDENTITY_PURPOSES names the three identity originals an
+installation must hold before it is protected or ready; `signature-seed` joins them
+when ledger admission adopts the post-quantum key set.
+
 Shared local-wrapping v1 bytes and all CLIENT_KEY_PURPOSES are pinned by
 [test/client-custody-vector.json](../test/client-custody-vector.json), checked with
 independent CBOR generation, the pinned DAG-CBOR codec, WebCrypto and noble.
@@ -395,7 +402,7 @@ reserved, actual encryption/ciphertext settlement finishes without an interrupti
 gap while retaining the writer and borrowed buffers. Each nonce is reserved with a monotonic count before native
 encryption outside IDB. First ciphertext wins; an unknown intent never encrypts
 again. A same-operation retained ciphertext may retry only its commit. The v1
-prefix/AAD and all five purposes use the shared fixed vector unchanged.
+prefix/AAD and all six purposes use the shared fixed vector unchanged.
 `clientKeyProtectors` adapts installed-epoch and rotation-candidate purposes.
 Web trusts served code to use private keys. Logout/close/cache cleanup preserve
 identity; explicit scoped deletion spares replacements and retains evidence.

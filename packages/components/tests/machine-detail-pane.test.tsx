@@ -617,7 +617,6 @@ describe('MachineDetailPane Cloud Compute section', () => {
     expect(container.textContent).toContain('Cloud Compute');
     expect(container.textContent).toContain('Sleeping · auto-wakes on use');
     expect(container.textContent).toContain('4 vCPU · 8 GB');
-    // Spec/Sleep/Remove mutation buttons are hidden when developer beta gate is off.
     expect(
       Array.from(container.querySelectorAll('button')).some(
         (btn) => btn.textContent?.trim() === 'Wake'
