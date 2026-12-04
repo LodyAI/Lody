@@ -327,22 +327,45 @@ def main() -> None:
         },
     ]
 
-    # 1. kind = 1 (memberInput): strip `resume` during normalization per §14.1
+    # 1. kind = 1 (memberInput): raw input carries `resume` and unknown `meta` which are stripped
+    #    during SessionHistoryInputConfigSchema normalization, while valid `configOptionValues`
+    #    retains the ECMAScript OrdinaryOwnPropertyKeys boundary keys.
     raw_member_input = {
         "v": 1,
         "input": {
             "prompt": "run tests",
-            "resume": {"sessionId": "ignored-resume-target"},
+            "agentType": "claude",
+            "modelId": "default",
+            "configOptionValues": {
+                "4294967295": "not-array-index",
+                "a": "alpha",
+                "10": "ten",
+                "01": "leading-zero-string",
+                "4294967294": "max-array-index",
+                "2": "two",
+            },
+            "resume": "sess-resume-stripped",
+            "meta": {"strippedBySchema": True},
         },
     }
     norm_member_input = {
         "v": 1,
         "input": {
             "prompt": "run tests",
+            "agentType": "claude",
+            "modelId": "default",
+            "configOptionValues": {
+                "4294967295": "not-array-index",
+                "a": "alpha",
+                "10": "ten",
+                "01": "leading-zero-string",
+                "4294967294": "max-array-index",
+                "2": "two",
+            },
         },
     }
     member_vec = build_intent_vector(
-        name="member-input-kind-1-strips-resume",
+        name="member-input-kind-1-normalized",
         signer=owner,
         kind=1,
         genesis=genesis,
@@ -355,11 +378,17 @@ def main() -> None:
         ledger_position=129,
         ledger_head=head_129,
     )
+    assert (
+        '{"2":"two","10":"ten","4294967294":"max-array-index","01":"leading-zero-string","4294967295":"not-array-index","a":"alpha"}'
+        in member_vec["canonicalJson"]
+    )
+    assert '"meta"' not in member_vec["canonicalJson"]
+    assert '"resume"' not in member_vec["canonicalJson"]
 
     # 2. kind = 2 (machineInput)
     raw_machine_input = {
         "v": 1,
-        "input": {"prompt": "automated follow-up"},
+        "input": {"prompt": "automated follow-up", "agentType": "claude"},
         "derivedFrom": {"sessionId": "sess-01", "messageId": "msg-001"},
     }
     machine_vec = build_intent_vector(
@@ -377,19 +406,43 @@ def main() -> None:
         ledger_head=head_129,
     )
 
-    # 3. kind = 3 (scheduleDeclaration) stripping cosmetic fields title/createdAt/updatedAt/createdBy
+    # 3. kind = 3 (scheduleDeclaration): full ScheduleDefinitionSchema + ScheduledMessageSchema,
+    #    stripping cosmetic fields title/createdAt/updatedAt/createdBy for fingerprint.
     raw_schedule = {
         "definition": {
+            "scheduleId": "sched_01",
             "title": "Nightly check (cosmetic, stripped)",
+            "ownerId": "user_owner",
+            "machineId": target_machine_id,
+            "enabled": True,
+            "activationId": "act_01",
+            "activeFrom": 1700000000000,
+            "trigger": {
+                "kind": "cron",
+                "expression": "0 3 * * *",
+                "timeZone": "UTC",
+            },
+            "misfirePolicy": {"kind": "skip"},
+            "overlapPolicy": "skip",
+            "agent": {
+                "agentConfigId": "agent_01",
+                "modelId": "default",
+            },
+            "destination": {"kind": "new_session"},
+            "retryPolicy": {
+                "dispatchMaxAttempts": 3,
+                "dispatchMaxAgeMs": 3600000,
+            },
             "createdAt": 1700000000000,
             "updatedAt": 1700000001000,
             "createdBy": "user_owner",
-            "cron": "0 3 * * *",
-            "timezone": "UTC",
-            "enabled": True,
         },
         "prompt": "Run nightly health check",
-        "message": "scheduled run",
+        "message": {
+            "inputBlocks": [
+                {"type": "text", "text": "Run nightly health check"},
+            ],
+        },
     }
     stripped_schedule = {
         "definition": {
@@ -405,7 +458,7 @@ def main() -> None:
         genesis=genesis,
         workspace_id=workspace_id,
         target_machine_id=target_machine_id,
-        scope="schedule:sched-01",
+        scope="schedule:sched_01",
         message_id="decl-001",
         raw_content=raw_schedule,
         canonical_payload=stripped_schedule,
@@ -499,6 +552,29 @@ def main() -> None:
             "reason": "Stored record must be exact 170 bytes",
             "recordHex": base_rec[:-1].hex(),
         },
+        {
+            "name": "invalid-member-input-schema",
+            "reason": "input.chainDepth = -1 violates SessionHistoryInputConfigSchema (nonnegative int required)",
+            "kind": 1,
+            "rawContent": {
+                "v": 1,
+                "input": {"prompt": "run tests", "chainDepth": -1},
+            },
+        },
+        {
+            "name": "invalid-schedule-definition-schema",
+            "reason": "definition omits required scheduleId/machineId/trigger and message is a plain string instead of ScheduledMessageSchema",
+            "kind": 3,
+            "rawContent": {
+                "definition": {
+                    "title": "Incomplete schedule",
+                    "cron": "0 3 * * *",
+                    "enabled": True,
+                },
+                "prompt": "Run nightly health check",
+                "message": "scheduled run",
+            },
+        },
     ]
 
     output = {
@@ -506,11 +582,6 @@ def main() -> None:
             "Independent Python reference for specs/e2ee/formats-v1.md §14 "
             "(execution intents v2 & schedule declarations) using "
             "cryptography==51.0.1, dilithium-py==1.5.1, and kyber-py==1.2.0."
-        ),
-        "note": (
-            "canonicalJsonCases pin ECMAScript OrdinaryOwnPropertyKeys and Number::toString rules directly. "
-            "formats-v1.md §14.1 cites SessionHistoryInputConfigSchema and ScheduleDefinition by TS path "
-            "without inlining their field schemas; rawContent objects in validCases await inline Spec schemas."
         ),
         "domain": DOMAIN_EXECUTION_INTENT_V2.decode("ascii"),
         "genesis": genesis.hex(),
