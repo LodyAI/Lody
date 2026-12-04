@@ -282,8 +282,12 @@ describe('machine E2EE local runtime', () => {
             : { command: process.execPath, args: [nativeHostFixture] };
         const connection = await connectNativeRepo({ launcher, dataDir });
         const { client } = connection;
-        /** Returns once the host has exited, so it writes nothing into the removed directory. */
+        /**
+         * Returns once the host has exited, so it writes nothing into the removed
+         * directory; the connection closes first, or its reconnect relaunches it.
+         */
         cleanups.push(async () => {
+          await connection.close().catch(() => {});
           const { pid } = JSON.parse(await readFile(join(dataDir, 'engine.json'), 'utf8'));
           process.kill(pid, 'SIGTERM');
           const alive = () => {
