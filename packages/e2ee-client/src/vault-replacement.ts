@@ -571,15 +571,22 @@ export const recoverySubmitOriginal =
     readonly append: (request: {
       readonly requestId: string;
       readonly recordHex: string;
+      /** The admission's exact possession evidence; absent for other records. */
+      readonly evidenceHex?: string;
       readonly credentialHash?: string;
     }) => Effect.Effect<{ readonly status: 'committed' | 'conflict' }, unknown>;
     readonly refresh: () => Effect.Effect<void, unknown>;
   }) =>
-  (record: Uint8Array, registration: RecoveryCredentialRegistration | null) =>
+  (
+    record: Uint8Array,
+    registration: RecoveryCredentialRegistration | null,
+    evidence: Uint8Array | null
+  ) =>
     Effect.gen(function* () {
       const reply = yield* input.append({
         requestId: toHex(hashRecordBytes(record).toBytes()),
         recordHex: toHex(record),
+        ...(evidence ? { evidenceHex: toHex(evidence) } : {}),
         ...(registration ? { credentialHash: toHex(registration.recoveryCredentialHash) } : {}),
       });
       yield* input.refresh();
