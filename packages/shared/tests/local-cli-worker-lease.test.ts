@@ -85,6 +85,26 @@ describe('local CLI worker lease', () => {
   );
 
   it.runIf(process.platform !== 'win32')(
+    'keeps a successor socket bound during lease close alive',
+    async () => {
+      const net = await import('node:net');
+      const endpoint = createEndpoint();
+      const first = await acquireLocalCliWorkerLease({ endpoint });
+      expect(first.status).toBe('acquired');
+      if (first.status !== 'acquired') return;
+
+      const closing = first.lease.close();
+      const successor = net.createServer((socket) => socket.destroy());
+      successor.listen(endpoint.path);
+      await closing;
+
+      expect(fs.existsSync(endpoint.path)).toBe(true);
+      expect(await isLocalCliWorkerAlive({ endpoint })).toBe(true);
+      await new Promise<void>((resolve) => successor.close(() => resolve()));
+    }
+  );
+
+  it.runIf(process.platform !== 'win32')(
     'refuses a non-socket file planted at the worker socket path',
     async () => {
       const endpoint = createEndpoint();

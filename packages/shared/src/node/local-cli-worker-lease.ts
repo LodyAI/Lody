@@ -415,11 +415,6 @@ export async function acquireLocalCliWorkerLease(
             server.close(() => resolve());
             for (const socket of sockets) socket.destroy();
           });
-          if (endpoint.kind === 'unix') {
-            try {
-              unlinkSocketIfPresent(endpoint.path);
-            } catch {}
-          }
         },
       },
     };
