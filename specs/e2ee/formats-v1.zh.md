@@ -277,7 +277,11 @@ OrdinaryBody = [
 - **组织密钥收件集合**：纪元密钥暂存与补发的收件人为**所有持钥的活跃设备**；在 v1（基础集及能力 `1`、`2`）下，所有已定义设备种类（`0 = personal`、`1 = machine`、`2 = recovery`）均持钥，语义不变。
 - **冻结后扩展与失败即停规则**：
   - **失败即停**：未知的设备 `kind`（`>= 3`）、未知操作 tag 和未知能力码一律立即失败并停止处理。遇到未知能力码必须返回 `upgrade-required`，且在计算声明位置及其后任何位置的派生状态、授权状态摘要或密钥收件集合**之前**即停下。验证器不得跳过未知记录，也不得把未知设备 `kind` 当成任意已知 `kind` 处理。
-  - **`upgrade-required` 后停止授权**：个人设备或机器上的宿主一旦对某个工作区遇到 `upgrade-required`，必须跨重启持久保存这一状态，直到升级后的客户端重新验证账本。处于该状态时，不得授权执行意图或定时任务（§14），不得提供机器 RPC 服务（§12），不得接受新的内容帧（§11），也不得投递任何密钥（含纪元密钥信封，§13）。可以继续展示此前已验证并保存的内容，并应提示用户升级。理由：停在该不支持声明之前的旧视图里，声明之后被撤销的设备仍显示为活跃。
+  - **`upgrade-required` 后停止授权与外发**：个人设备或机器上的宿主一旦对某个工作区遇到 `upgrade-required`，必须跨重启持久保存这一状态，直到升级后的客户端重新验证账本。处于该状态时，宿主必须做到：
+    - 不得授权执行意图或定时任务（§14），不得提供机器 RPC 服务（§12），不得接受新的内容帧（§11），也不得投递任何密钥（含纪元密钥信封，§13）；
+    - 不得加密或发布新的内容帧与快照（§11，草稿只留在本地），不得签发执行意图（§14），不得发送 RPC 请求（§12）、`rpc-secret` 信封（§19.2）与会话分享投递（§19.3）；
+    - 立即停下正在进行的轮次。
+    可以继续展示此前已验证并保存的内容，并应提示用户升级。理由：停在该不支持声明之前的旧视图看不见声明之后的“撤销 + 换代”，继续加密或授权会让已撤销设备读到新内容。
   - **按位置生效的能力扩展面**：后续声明的能力仅对声明记录之后的位置生效，验证器按各位置已生效的能力集合选择规则。后续能力可以新增以下内容：
     - 新的设备 `kind` 及其独立的 Merkle 叶子编码与绑定表项；
     - 新的状态表或新的 `stateDigestVersion`；
@@ -494,7 +498,7 @@ SnapshotV7 = [
 ```
 
 **解码校验规则：**
-1. **能力检查（与全量重放一致）**：校验 `capabilities` 为严格递增非零 `u32`（至多 16 项）；遇到本客户端不支持的任何能力码，必须立即返回 `upgrade-required` 并停止。
+1. **版本与能力检查（与全量重放一致）**：若 `snapshotVersion > 7`，必须立即返回 `upgrade-required`（不得报 `unknown-version`）并进入 §4.5 的停止状态；`snapshotVersion < 7` 仍报 `unknown-version`。对于 `snapshotVersion == 7`，校验 `capabilities` 为严格递增非零 `u32`（至多 16 项）；遇到本客户端不支持的任何能力码，必须立即返回 `upgrade-required` 并进入 §4.5 的停止状态。
 2. **表排序与位置对齐**：
    - 按键排序的表（`[7] membershipsTable` 按 `membershipId`、`[8] devicesTable` 按 `deviceId`、`[9] machineBindingsTable` 按 `deviceIndex`、`[14] closedJoinsTable` 按 `deviceId || requestId`、`[17] abandonmentLinks` 按 `epoch`）必须严格升序且无重复。
    - 按位置对齐的列（`[10]`–`[13]`、`[15]`、`[16]`）**绝不**要求值本身递增，仅核对精确行数（`N_d`、`N_a`、`E + 1`、`E`）、对应关系与下文摘要。*（需包含此类测试向量：两台设备的 `deviceId` 升序，但原始公钥字节降序。）*
@@ -526,7 +530,7 @@ SnapshotV7 = [
   ```
 - **下载预算执行（同时覆盖清单本身与分块）**：
   1. 令 `B` 为客户端本地下载预算（已认证位置 `p` 上限为 `(p + 1) * 4,096 B`；未认证邮件首次使用按本地预算）。由此推出 `maxChunks = ceil(B / 2,097,152)`，在解码前即限制**清单响应本身**不得超过 `64 + maxChunks * 32` 字节。
-  2. 解码清单后，要求 `0 < totalBytes <= B`、`chunkSize == 2,097,152`、`totalChunks = ceil(totalBytes / 2,097,152)`，且 `chunkDigests.length == totalChunks * 32`。
+  2. 解码清单后，若 `snapshotVersion > 7`，必须立即返回 `upgrade-required`（不得报 `unknown-version`）并进入 §4.5 的停止状态（`snapshotVersion < 7` 仍报 `unknown-version`）；否则要求 `0 < totalBytes <= B`、`chunkSize == 2,097,152`、`totalChunks = ceil(totalBytes / 2,097,152)`，且 `chunkDigests.length == totalChunks * 32`。
   3. 每块 `i` 到达时，要求精确长度（`i < totalChunks - 1` 时为 `2,097,152`；末块为 `totalBytes - (totalChunks - 1) * 2,097,152`），校验 `chunkDigest[i]`，并核对累计接收字节数不超过 `totalBytes`。
   4. 收齐全部 `totalChunks` 块（累计接收字节数 `== totalBytes`）后，拼接 `snapshotBytes`、解码 `SnapshotV7`，仅在重算的 `stateDigest` 匹配后原子替换本地快照与锚点。
 
@@ -555,7 +559,7 @@ RetainedStateV7 = [
 
 ### 8.2 完整性校验决定：沿用规范 `stateDigest`
 
-- **决定**：`exportVerifiedState(view)` 返回规范 `stateDigest`（§6）；`restoreVerifiedState({ bytes, genesis, position, head, stateDigest? })` 执行与全量重放相同的能力检查（遇到不支持的能力返回 `upgrade-required` 并停止），并在调用方传入 `stateDigest` 时从解码后的 `snapshotV7` 表重算同一规范 `stateDigest`，不一致则返回 `state-digest-mismatch`。
+- **决定**：`exportVerifiedState(view)` 返回规范 `stateDigest`（§6）；`restoreVerifiedState({ bytes, genesis, position, head, stateDigest? })` 遇到更高的 `retainedVersion > 7` 或内嵌快照 `snapshotVersion > 7` 时必须立即返回 `upgrade-required`（不得报 `unknown-version`）并进入 §4.5 的停止状态，执行与全量重放相同的能力检查（遇到不支持的能力返回 `upgrade-required` 并停止），并在调用方传入 `stateDigest` 时从解码后的 `snapshotV7` 表重算同一规范 `stateDigest`，不一致则返回 `state-digest-mismatch`。
 - **理由与历史 `hashes` 完整性**：检查点、安全码与本地保留状态恢复三处统一使用唯一 `stateDigest` 定义，避免引入第二套摘要约定；即使在 4,096 活跃设备上限处，启动时重算 Merkle 树开销也低于约 2 ms。由于 `stateDigest` 仅覆盖 `position` 处的 `head` 而未覆盖历史位置的 `hashes[i]`（`i < position`），机器在依据恢复状态中的历史 `hashes[i]` 对某条分叉声明触发暂停之前，必须采用以下两种做法之一：（a）在恢复时从固定加入锚点（或创世）与已保存的后续记录重建 `hashes`；或（b）在触发暂停前，先沿已保存记录的 `previousHash` 链从 `head` 反向复核至位置 `i`。本地元信息（`verificationSource`、`joinAnchor`、`hashes`、`epochPublications`）在解码时亦执行结构不变量检查（`hashes.at(-1) == head`、`hashesOffset + K - 1 == position`、`epochPublications` 哈希包含于 `hashes`）。
 
 ---
