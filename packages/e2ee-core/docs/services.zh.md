@@ -52,7 +52,7 @@
 - 可选的 `readFrom(anchor, base)` 只返回已验证视图之后的未可信后缀。提交工作流
   验证后缀与检查点；适配器未实现、父记录不匹配或保留历史不覆盖旧 pin 时，
   使用 `read`。服务端状态不能证明提交成功。
-- `appendCas(anchor, expected, record)` **仅当**日志仍以 `expected` 结尾时才追加，绝不能无条件追加。同样的字节追加两次必须是幂等的或被拒绝。
+- `appendCas(anchor, expected, record, evidence)` **仅当**日志仍以 `expected` 结尾时才追加，绝不能无条件追加。同样的字节追加两次必须是幂等的或被拒绝。`evidence` 是准入记录（tag 1 或 tag 4）的确切持有证据，其它记录一律为 null（`checkAdmissionEvidence`）；`SubmissionJournal` 把它和原件一起保存，每次重试同时重发两者。Streams 适配器用 `frameLedgerAppend` 组帧。
 - 失败为 `LedgerLogError`。库会回读以确认不确定的结果。只有明确证明未发送的首次自助操作限流拒绝可以释放原始记录；响应丢失始终保留原始记录以供重试。
 
 ### LedgerFeedSource

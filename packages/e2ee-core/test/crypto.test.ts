@@ -554,7 +554,6 @@ describe('operation-owned document leaf resources', () => {
 });
 
 describe('ledger-bound signed document workflows', () => {
-  // Ed25519 transport keys sign content; ledger records use each device's post-quantum key set.
   const identity = (seed: number, encryptionSeed: number) => testDevice(seed, { encryptionSeed });
   function ledgerFixture(realCommitment = false) {
     const owner = identity(1, 100),

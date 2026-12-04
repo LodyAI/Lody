@@ -30,7 +30,8 @@
   with a pure-JS `@noble/post-quantum` fallback when WASM is unavailable; both paths
   must match bit-for-bit (`test/xwing-hpke-wasm.test.ts`). Rationale:
   [X-Wing HPKE decision](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.md).
-  Post-quantum signature primitives (not yet wired into any path) derive ML-DSA-65 ξ, both
+  Post-quantum signature primitives (used by custody to derive every device key bundle
+  and deviceId: local-device v2, client custody and recovery package v2) derive ML-DSA-65 ξ, both
   P-384 scalars and the Ed25519 transport key only inside `wasm/pq-signature` (rebuilt only
   by its `build.mjs`); JavaScript never computes on secret scalars and has no private-key
   fallback. P-384 private keys enter WebCrypto as non-extractable PKCS#8 that includes the

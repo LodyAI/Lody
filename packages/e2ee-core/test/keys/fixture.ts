@@ -26,8 +26,6 @@ export function envelopeFixture(
   org = 100,
   ownerUser: Uint8Array = new Uint8Array(32).fill(10)
 ) {
-  // Ed25519 transport keys still sign envelopes; ledger records use the post-quantum key set.
-  // Every device has its own X-Wing key: replay rejects any reused component key.
   const ed = (n: number, encryptionPublicKey?: Uint8Array) =>
     testDevice(n, encryptionPublicKey ? { encryptionPublicKey } : { encryptionSeed: n });
   const owner = testDevice(10, { encryptionSeed: org }),
@@ -62,7 +60,6 @@ export function envelopeFixture(
         )
       )
     );
-  // Incrementally extended view, used only to compute due checkpoint digests.
   let digestView: { view: Ledger.LedgerView; length: number } | undefined;
   const currentDigest = () => {
     const head = Ledger.hashRecordBytes(records[records.length - 1]!);
@@ -77,7 +74,6 @@ export function envelopeFixture(
     digestView = { view: next, length: records.length };
     return ok(Ledger.checkpointDigestOfView(next)).toBytes();
   };
-  // Like every writer, the fixture first appends the checkpoint due at position 129·k.
   const append = (operation: CborValue, signer: TestDevice = owner) => {
     if (Ledger.isCheckpointPosition(records.length))
       signedAppend([13, records.length - 1, currentDigest()], owner);

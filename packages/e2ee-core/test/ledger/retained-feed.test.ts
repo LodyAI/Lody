@@ -75,7 +75,6 @@ describe('retained ledger feed', () => {
       );
     // Lengths, order and inclusion must be checked before accepting a binary table.
     const root = ok(decodeRetainedCbor(saved.bytes)) as CborValue[];
-    // Retained state v7 (formats-v1 §8.1) stores the publication table at index 6.
     const table = root[6] as Uint8Array;
     for (const fault of ['truncated', 'length', 'order', 'hash'] as const) {
       const bad = new Uint8Array(
@@ -245,7 +244,6 @@ describe('retained ledger feed', () => {
     };
     const snapshot = ok(decodeSnapshotCbor(signed.snapshot)) as CborValue[],
       body = snapshot[0] as CborValue[];
-    // Capabilities are index 6 of the snapshot v7 bytes inside the endorsement.
     const inner = ok(decodeRetainedCbor(body[5])) as CborValue[];
     inner[6] = [3];
     body[5] = ok(encodeRetainedCbor(inner));
@@ -370,8 +368,6 @@ describe('retained ledger feed', () => {
                 bootstrap: false,
               });
               const before = yield* store.load(100);
-              // ML-DSA-65 runs only in WebAssembly: a module that fails its known
-              // answers leaves record verification without a verdict.
               const native = failure === 'native-unavailable';
               if (native) {
                 resetPqSignatureWasmForTests();
@@ -477,8 +473,6 @@ describe('retained ledger feed', () => {
       head: hashRecordBytes(f.records().at(-1)!),
       length: f.records().length,
     });
-    // Far longer than maxRecords and across two checkpoint positions: the
-    // record budget counts only the suffix after the verified origin.
     for (let i = 0; i < 300; i++) f.append([9, [1]]);
     const base = f.view(),
       saved = ok(exportVerifiedState(base));

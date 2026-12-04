@@ -94,8 +94,6 @@ describe('independently qualified snapshot origin with durable exact suffix', ()
             : decodeRetainedCbor(saved.bytes)
         ) as CborValue[];
         const body = kind === 'snapshot' ? (root[0] as CborValue[]) : root;
-        // Snapshot v7 (formats-v1 §7.1) keeps capabilities at index 6: inside the
-        // endorsed envelope's snapshot bytes, or the retained state's snapshot array.
         if (kind === 'snapshot') {
           const snapshot = ok(decodeRetainedCbor(body[5])) as CborValue[];
           snapshot[6] = [1, 3];

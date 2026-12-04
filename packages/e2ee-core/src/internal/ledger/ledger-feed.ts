@@ -39,7 +39,6 @@ import {
   type VerifiedViewSnapshotTrust,
 } from './snapshot';
 
-const MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024;
 const fail = (code: LedgerFeedError['code']) => new LedgerFeedError({ code });
 const fromStore = (error: LocalStoreError) =>
   fail(
@@ -147,7 +146,7 @@ const verifyOrigin = (anchor: Bytes.GenesisHash, origin: LedgerFeedOrigin) =>
       if (
         !(source.bytes instanceof Uint8Array) ||
         source.bytes.length < 1 ||
-        source.bytes.length > MAX_SNAPSHOT_BYTES ||
+        source.bytes.length > MAX_RETAINED_STATE_BYTES ||
         !validLedgerOffset(source.offset)
       )
         throw fail('invalid-frame');
@@ -276,7 +275,6 @@ export class LedgerFeed extends Context.Service<
           (Result.isFailure(originResult) ||
             !bytesEqual(contents.origin, originResult.success.bytes))
         ) {
-          // Retained state v7 (formats-v1 §8.1): the head is index 4 of its snapshot array.
           const root = decodeRetainedCbor(contents.origin);
           const snapshot =
             Result.isSuccess(root) && Array.isArray(root.success) ? root.success[1] : undefined;

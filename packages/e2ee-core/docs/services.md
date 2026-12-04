@@ -66,9 +66,12 @@ write the protocol relies on for authority.
   verified view. Submission verifies the suffix and its checkpoint; unsupported adapters,
   older parents and pins before retained history use `read`. Server status never
   establishes commitment.
-- `appendCas(anchor, expected, record)` appends **only if** the log still ends
+- `appendCas(anchor, expected, record, evidence)` appends **only if** the log still ends
   at `expected`. It must never append unconditionally. Appending the same bytes
-  twice must be idempotent or rejected.
+  twice must be idempotent or rejected. `evidence` is the exact possession evidence
+  of an admission (tag 1 or tag 4) and null for every other record
+  (`checkAdmissionEvidence`); `SubmissionJournal` keeps it with the original and
+  every retry resends both. The Streams adapter frames them with `frameLedgerAppend`.
 - Failures are `LedgerLogError`. The library reads back to learn uncertain outcomes.
   Only an explicitly qualified first-attempt self-service quota refusal can release
   its unsent original; a lost response always retains the exact original for retry.

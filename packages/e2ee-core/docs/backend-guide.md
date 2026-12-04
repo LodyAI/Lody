@@ -8,11 +8,11 @@ keys or authority: everything they return is re-verified by clients. The rules
 below exist so a server cannot be used to spam, replay or hide delivery state,
 and so honest servers behave the same.
 
-| Capability | Client port | Needs a ledger view on the server? | Contract helpers |
-| --- | --- | --- | --- |
-| Ledger log | `LedgerLog`, `LedgerFeedSource` | no (content-agnostic) | — |
-| Key mailbox | `KeyMailbox` | **yes**, to check eligibility | `@lody/e2ee-core/host` |
-| Epoch staging | `EpochStagingStore` | no | `@lody/e2ee-core/host` |
+| Capability    | Client port                     | Needs a ledger view on the server? | Contract helpers       |
+| ------------- | ------------------------------- | ---------------------------------- | ---------------------- |
+| Ledger log    | `LedgerLog`, `LedgerFeedSource` | no (content-agnostic)              | —                      |
+| Key mailbox   | `KeyMailbox`                    | **yes**, to check eligibility      | `@lody/e2ee-core/host` |
+| Epoch staging | `EpochStagingStore`             | no                                 | `@lody/e2ee-core/host` |
 
 `@lody/e2ee-core/host` is platform-neutral (no Node APIs) and runs inside a
 backend. A complete runnable reference of the mailbox rules is
@@ -20,7 +20,7 @@ backend. A complete runnable reference of the mailbox rules is
 (`src/adapters/node-sqlite/reference-mailbox-host.ts`).
 
 **Authentication.** Every mailbox and staging request is made by an
-authenticated device. The server derives the *principal* (the device's signing
+authenticated device. The server derives the _principal_ (the device's signing
 key) from the session or from a device access credential bound when the device
 was admitted, never from the request body.
 
@@ -49,7 +49,22 @@ Loro / Durable Streams provides this directly: the adapters in
 `@lody/e2ee-core/adapters/loro-streams` use a control stream with offset CAS
 and u32be-framed records.
 
-An application ledger host validates signature, authority and parent before durably reserving per-membership self-service device quota: 10 in a rolling hour and 30 in 24 hours. Reserve before CAS dispatch, retain unknown outcomes and charge identical originals once. Management operations are exempt. Return `self-service-rate-limited` with absolute millisecond `retryAt`. The public reference is Lab `control-gateway.ts` with SQLite quota storage; private Cloud enforcement/deployment needs separate verification. See [control-plane availability](../../../specs/e2ee/control-plane-availability.md).
+An application ledger host handles one append in this order. (1) Parse the body with
+`parseLedgerAppend`: a `u32be` length and the exact record, then, only for an admission
+(tag 1 or tag 4), a `u32be` length and the exact possession evidence (at most 16 KiB).
+(2) Validate signature, authority and parent against the verified history, and run
+`verifyAppendEvidence`: the evidence digest must equal the record's `possessionDigest`
+and its signatures must verify over the record's fields; any other record carries no
+evidence. (3) Durably store the exact evidence for the workspace's lifetime. (4) Durably
+reserve the self-service byte quota for tags 4, 5 and 12 (`selfServiceChargeBytes`,
+`selfServiceRetryAt`; default 96 KiB per rolling hour and 256 KiB per 24 hours per
+membership). Charging each original once is the host's obligation: deduplicate by the
+exact original bytes, never by record hash, because one body can carry two valid
+signatures. Unknown outcomes keep their reservation; checkpoints and management
+operations are exempt. (5) Attempt the CAS append. A refusal returns
+`self-service-rate-limited` with absolute millisecond `retryAt`. The public reference is
+Lab `control-gateway.ts` with SQLite storage; private Cloud enforcement/deployment needs
+separate verification. See [control-plane availability](../../../specs/e2ee/control-plane-availability.md).
 
 ## 2. Key mailbox
 

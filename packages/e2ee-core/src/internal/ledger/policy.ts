@@ -7,6 +7,7 @@ import { MLDSA65_PUBLIC_KEY_BYTES } from '../crypto/pq-signature-wasm';
 import type { DeviceKeyBundle } from '../crypto/device-keys';
 import { fail, type DeviceKind, type RecordBody, type Role } from './records';
 import type { LedgerError } from './errors';
+import { addAbandonmentLink, epochAbandoned, type AbandonedEpochRanges } from './state-v7';
 
 /** A current member: user id and role. */
 export interface Member {
@@ -155,9 +156,9 @@ const componentKeys = (digests: ComponentKeyDigests) => [
   'transport:' + id(digests.transport),
 ];
 /**
- * Transport key of a bundle as an Ed25519 signing key. KeyBundle validation
- * checks only its length (formats-v1 §3.1), so a key that is not a valid point
- * has no signing identity: such a device cannot sign device objects.
+ * Transport key of a bundle as an Ed25519 signing key. `deviceKeyBundle`
+ * already requires the strict Ed25519 check, so this is defined for every
+ * admitted bundle; the guard only keeps the type honest.
  */
 export const transportKeyOf = (bundle: DeviceKeyBundle): Bytes.SigningPublicKey | undefined =>
   Result.getOrUndefined(Bytes.signingPublicKey(bundle.transportPublicKey));
@@ -291,13 +292,41 @@ export function historicalByTransport(s: InternalState, key: Uint8Array): Device
   const deviceIdHex = stateGet(s.transportIndex, hex(sha256(key)));
   return deviceIdHex === undefined ? undefined : stateGet(s.deviceHistory, deviceIdHex);
 }
+/** An independent copy of a bundle: replay verifies records against the state's own bytes. */
+const detachedBundle = (bundle: DeviceKeyBundle): DeviceKeyBundle =>
+  Object.freeze({
+    controlPublicKey: copyBytes(bundle.controlPublicKey),
+    signingPublicKey: copyBytes(bundle.signingPublicKey),
+    encryptionPublicKey: copyBytes(bundle.encryptionPublicKey),
+    transportPublicKey: copyBytes(bundle.transportPublicKey),
+  }) as DeviceKeyBundle;
+const inspectedDevices = new WeakMap<Device, Device>();
+function inspectedDevice(device: Device): Device {
+  let wrapper = inspectedDevices.get(device);
+  if (!wrapper) {
+    const { keyBundle, ...rest } = device;
+    wrapper = Object.freeze(
+      Object.defineProperty({ ...rest }, 'keyBundle', {
+        enumerable: true,
+        get: () => detachedBundle(keyBundle),
+      }) as Device
+    );
+    inspectedDevices.set(device, wrapper);
+  }
+  return wrapper;
+}
+/**
+ * Detached inspection: every key byte array is a fresh copy (made when read),
+ * so a caller that edits the result cannot change the keys later replay
+ * verifies against. Byte wrappers (`OwnedBytes`) already own private copies.
+ */
 export function inspectState(s: InternalState): LedgerState {
   return Object.freeze({
     genesis: s.genesis,
     owner: s.owner,
     capabilities: Object.freeze([...s.capabilities].sort((a, b) => a - b)),
     members: new Map(s.members),
-    devices: new Map(s.devices),
+    devices: new Map([...s.devices].map(([key, device]) => [key, inspectedDevice(device)])),
     epoch: s.epoch,
   });
 }
@@ -378,7 +407,6 @@ export function applyOperation(
     const op = body.operation;
     switch (op.type) {
       case 'checkpoint':
-        // Any active device may write one; the replay kernel checks position and digest.
         break;
       case 'admitMember': {
         if (!manage) return yield* fail('unauthorized');
@@ -491,7 +519,6 @@ export function applyOperation(
         yield* revoke(s, actor, op.target);
         break;
       case 'revokeDeviceAndPublishEpoch': {
-        // Exactly tag 5 followed by tag 7: both must be valid in that order.
         if (!manage || op.target.equals(body.signer)) return yield* fail('unauthorized');
         yield* revoke(s, actor, op.target);
         yield* publish(s, op);
@@ -549,16 +576,12 @@ export function applyOperation(
         if (!cap2) return yield* fail('invalid-operation');
         if (!owner) return yield* fail('unauthorized');
         if (op.baseEpoch >= s.epoch.number) return yield* fail('invalid-operation');
-        // A recovery link cannot select a key already abandoned by an earlier link.
-        if (
-          [...s.historyPackets].some(
-            ([, row]) =>
-              row.baseEpoch !== undefined &&
-              op.baseEpoch > row.baseEpoch &&
-              op.baseEpoch < row.epoch
-          )
-        )
-          return yield* fail('invalid-operation');
+        const abandoned: AbandonedEpochRanges = [];
+        for (const row of [...HashMap.values(s.historyPackets)]
+          .filter((row) => row.baseEpoch !== undefined)
+          .sort((a, b) => a.epoch - b.epoch))
+          addAbandonmentLink(abandoned, row.baseEpoch!, row.epoch);
+        if (epochAbandoned(abandoned, op.baseEpoch)) return yield* fail('invalid-operation');
         yield* publish(s, op);
         break;
       }

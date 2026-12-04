@@ -29,9 +29,6 @@ import {
 
 export const COMPOSITE_SIGNATURE_BYTES = MLDSA65_SIGNATURE_BYTES + P384_SIGNATURE_BYTES;
 
-// Only the complete asynchronous verification path (WebAssembly ML-DSA plus
-// WebCrypto ECDSA after the strict pre-checks) adds exact successful tuples, so
-// synchronous replay can skip recomputing them. A hit proves mathematics only.
 const VERIFIED_CACHE_LIMIT = 1024;
 const verifiedComposites = new Set<string>();
 const tupleId = (key: Uint8Array, ctx: Uint8Array, message: Uint8Array, signature: Uint8Array) => {
@@ -112,17 +109,31 @@ export function verifyComposite(
   signature: unknown
 ): Effect.Effect<void, ValidationError | NativeSignatureError> {
   return Effect.gen(function* () {
+    const key =
+      controlPublicKey instanceof Uint8Array && controlPublicKey.length === CONTROL_PUBLIC_KEY_BYTES
+        ? new Uint8Array(controlPublicKey)
+        : null;
+    const sig =
+      signature instanceof Uint8Array && signature.length === COMPOSITE_SIGNATURE_BYTES
+        ? new Uint8Array(signature)
+        : null;
+    return yield* verifyOwnedComposite(key, new Uint8Array(ctx), new Uint8Array(message), sig);
+  });
+}
+
+const verifyOwnedComposite = (
+  controlPublicKey: Uint8Array | null,
+  ctx: Uint8Array,
+  message: Uint8Array,
+  signature: Uint8Array | null
+): Effect.Effect<void, ValidationError | NativeSignatureError> =>
+  Effect.gen(function* () {
     if (
-      !(controlPublicKey instanceof Uint8Array) ||
-      controlPublicKey.length !== CONTROL_PUBLIC_KEY_BYTES ||
+      !controlPublicKey ||
       !p384PublicKeyValid(controlPublicKey.subarray(MLDSA65_PUBLIC_KEY_BYTES))
     )
       return yield* Effect.fail(new ValidationError({ code: 'invalid-key' }));
-    if (
-      !(signature instanceof Uint8Array) ||
-      signature.length !== COMPOSITE_SIGNATURE_BYTES ||
-      !p384SignatureValid(signature.subarray(MLDSA65_SIGNATURE_BYTES))
-    )
+    if (!signature || !p384SignatureValid(signature.subarray(MLDSA65_SIGNATURE_BYTES)))
       return yield* Effect.fail(new ValidationError({ code: 'bad-signature' }));
     const representative = compositeMessageRepresentative(ctx, message);
     if (!representative) return yield* Effect.fail(new ValidationError({ code: 'bad-signature' }));
@@ -142,7 +153,6 @@ export function verifyComposite(
     );
     remember(tupleId(controlPublicKey, ctx, message, signature));
   });
-}
 
 /**
  * Synchronous form of {@link verifyComposite} for pure replay: ML-DSA-65 in

@@ -20,6 +20,8 @@ export class RecoveryVaultError extends Data.TaggedError('RecoveryVaultError')<{
     | 'unauthorized'
     | 'pending'
     | 'prf-unavailable'
+    /** The post-quantum signature module this runtime needs is not available; retry on a runtime that ships it. */
+    | 'unavailable'
     /** The recovery file names a different service than the signed-in client's locator. */
     | 'locator-mismatch';
 }> {}

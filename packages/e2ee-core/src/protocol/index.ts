@@ -157,6 +157,8 @@ export {
   LedgerFeedError,
   validLedgerOffset,
   frameLedgerRecord,
+  frameLedgerAppend,
+  parseLedgerAppend,
   prepareLedgerPage,
   prepareLedgerPageEffect,
   type LedgerReadPage,

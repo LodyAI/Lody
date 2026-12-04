@@ -406,6 +406,13 @@ describe('recovery access credential', () => {
         transportPrivate: input.transportPrivate.slice(0, 47),
       })
     ).toThrow(expect.objectContaining({ code: 'invalid-input' }));
+    for (const extended of [
+      { ...input, transportSeed: new Uint8Array(32) },
+      { ...input, trust: { ...input.trust, endpoint: 'https://other.example' } },
+    ])
+      expect(() => ownRecoveryPackage(extended as RecoveryPrivatePackage)).toThrow(
+        expect.objectContaining({ code: 'invalid-input' })
+      );
   });
 });
 
@@ -501,6 +508,23 @@ describe('independently encoded recovery vault', () => {
       Effect.flip,
       Effect.map((error) => (error as { code?: string }).code)
     );
+
+  it('a disposed recovery identity can no longer sign ledger records or device objects through its borrowed signer', async () => {
+    const { importRecoveryIdentity, disposeRecoveryIdentity } =
+      await import('../src/internal/recovery/identity');
+    const identity = await Effect.runPromise(importRecoveryIdentity(vectorPackage()));
+    const borrowed = identity.ledgerSigner;
+    const message = new TextEncoder().encode('after dispose');
+    const domain = new TextEncoder().encode('lody-e2ee/test/v1\0');
+    expect((await Effect.runPromise(borrowed.signDevice(domain, message))).length).toBe(96);
+    await Effect.runPromise(disposeRecoveryIdentity(identity));
+    expect(await Effect.runPromise(failureCode(borrowed.signDevice(domain, message)))).toBe(
+      'closed'
+    );
+    expect(await Effect.runPromise(failureCode(borrowed.signControl(domain, message)))).toBe(
+      'closed'
+    );
+  });
 
   it('imports R only when the package seeds reproduce its deviceId and public keys', async () => {
     const { importRecoveryIdentity, disposeRecoveryIdentity } =
@@ -677,6 +701,7 @@ describe('recovery admission during an undelivered epoch', () => {
     'readback-failure',
     'native-failure',
     'unavailable',
+    'checkpoint',
   ] as const)('restores only authenticated committed keys: %s', async (mode) => {
     const { envelopeFixture } = await import('./keys/fixture');
     const { Bytes, makeWorkspaceRecovery } = await import('@lody/e2ee-core');
@@ -699,6 +724,20 @@ describe('recovery admission during an undelivered epoch', () => {
     const { prepareLedgerRecord: prepareRecord } = await import('@lody/e2ee-core/protocol');
     const ok = Result.getOrThrow;
     const f = envelopeFixture();
+    if (mode === 'checkpoint') {
+      const { testDevice, admitDeviceOperation } = await import('./ledger-devices');
+      for (let n = 110; f.records().length < 127; n++) {
+        const device = testDevice(n);
+        f.append(
+          admitDeviceOperation(device, {
+            genesis: f.context.genesis.toBytes(),
+            membershipId: new Uint8Array(16).fill(10),
+            kind: 'personal',
+          })
+        );
+        if (f.records().length < 127) f.append([5, device.deviceId.toBytes()]);
+      }
+    }
     const records: Uint8Array[] = f.records();
     const view = () =>
       ok(
@@ -923,13 +962,28 @@ describe('recovery admission during an undelivered epoch', () => {
             }
             return;
           }
+          const complete = mode === 'complete' || mode === 'checkpoint';
           expect(restored.outcome).toBe('Committed');
           expect(admitted).toBe(true);
-          expect(restored.partialEpochKey).toBe(mode !== 'complete');
-          expect(restored.epoch).toBe(mode === 'complete' || mode === 'intermediate' ? 1 : 0);
+          expect(restored.partialEpochKey).toBe(!complete);
+          expect(restored.epoch).toBe(complete || mode === 'intermediate' ? 1 : 0);
           expect([...installed.keys()].sort()).toEqual(
-            mode === 'complete' || mode === 'intermediate' ? [0, 1] : [0]
+            complete || mode === 'intermediate' ? [0, 1] : [0]
           );
+          if (mode === 'checkpoint') {
+            const { decodeRecord } = yield* Effect.promise(
+              () => import('@lody/e2ee-core/protocol')
+            );
+            const checkpoint = ok(decodeRecord(records[129]!)).body;
+            expect(checkpoint.type === 'ordinary' && checkpoint.operation.type).toBe('checkpoint');
+            expect(
+              checkpoint.type === 'ordinary' &&
+                Buffer.from(checkpoint.signer.toBytes()).equals(
+                  Buffer.from(identity.ledgerSigner.deviceId)
+                )
+            ).toBe(true);
+            expect(records).toHaveLength(131);
+          }
         })
       )
     );

@@ -119,7 +119,8 @@ describe('workspace governance safeguards', () => {
           }),
           Layer.succeed(LedgerSync, { current: state, refresh: state }),
           Layer.succeed(LedgerSubmission, {
-            pending: () => Effect.succeed({ record: null, outcome: null, checkpoint: null }),
+            pending: () =>
+              Effect.succeed({ record: null, evidence: null, outcome: null, checkpoint: null }),
             resume: () => Effect.succeed(null),
             acknowledge: () => Effect.void,
             submit: (record) =>
@@ -153,6 +154,103 @@ describe('workspace governance safeguards', () => {
       ).pipe(Effect.provide(layer))
     );
   });
+});
+
+describe('checkpoint positions', () => {
+  for (const race of [false, true])
+    it(
+      race
+        ? 'adopts the checkpoint another writer appended at 129 before signing its own record'
+        : 'appends the due checkpoint at 129, acknowledges it, then signs its own record',
+      async () => {
+        const { WorkspaceControl, LedgerSubmission } = await import('@lody/e2ee-core');
+        const { DeviceIdentity, LedgerSync } = await import('@lody/e2ee-core/services');
+        const { Layer } = await import('effect');
+        const P = await import('@lody/e2ee-core/protocol');
+        const f = envelopeFixture(2);
+        for (let epoch = 1; f.records().length < 129; epoch++)
+          f.append([7, epoch, new Uint8Array(32).fill(epoch), new Uint8Array(72).fill(1)]);
+        const records: Uint8Array[] = f.records();
+        const view = () =>
+          ok(
+            P.verifyLedger({
+              anchor: f.context.genesis,
+              records,
+              checkpoint: { head: P.hashRecordBytes(records.at(-1)!), length: records.length },
+            })
+          );
+        const other = await Effect.runPromise(
+          P.signLedgerRecord(
+            ok(P.prepareLedgerCommand(view(), f.phone.deviceId, { _tag: 'Checkpoint' })),
+            f.phone.ledgerSigner
+          )
+        );
+        const state = () =>
+          Effect.sync(() => ({ view: view(), bootstrap: false, offset: String(records.length) }));
+        let entry: {
+          record: Uint8Array | null;
+          outcome: 'Committed' | 'Conflict' | null;
+          checkpoint: { head: Bytes.RecordHash; length: number } | null;
+        } = { record: null, outcome: null, checkpoint: null };
+        const layer = WorkspaceControl.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(DeviceIdentity, {
+                signer: f.owner.signer,
+                ledgerSigner: f.owner.ledgerSigner,
+                encryptionKeyPair: {} as CryptoKeyPair,
+              }),
+              Layer.succeed(LedgerSync, { current: state, refresh: state }),
+              Layer.succeed(LedgerSubmission, {
+                pending: () => Effect.succeed({ ...entry, evidence: null }),
+                resume: () => Effect.succeed(null),
+                acknowledge: () =>
+                  Effect.sync(() => {
+                    entry = { record: null, outcome: null, checkpoint: null };
+                  }),
+                submit: (record) =>
+                  Effect.sync(() => {
+                    const outcome = race && records.length === 129 ? 'Conflict' : 'Committed';
+                    records.push(outcome === 'Conflict' ? other : record);
+                    view();
+                    entry = {
+                      record,
+                      outcome,
+                      checkpoint: {
+                        head: P.hashRecordBytes(records.at(-1)!),
+                        length: records.length,
+                      },
+                    };
+                    return { outcome, record };
+                  }),
+              })
+            )
+          )
+        );
+        await Effect.runPromise(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const control = yield* WorkspaceControl;
+              const result = yield* control.execute({
+                _tag: 'RevokeDevice',
+                target: f.phone.deviceId,
+              });
+              expect(result.outcome).toBe('Committed');
+            })
+          ).pipe(Effect.provide(layer))
+        );
+        expect(records).toHaveLength(131);
+        const checkpoint = ok(P.decodeRecord(records[129]!)).body;
+        expect(checkpoint.type === 'ordinary' && checkpoint.operation.type).toBe('checkpoint');
+        expect(
+          checkpoint.type === 'ordinary' &&
+            checkpoint.signer.equals(race ? f.phone.deviceId : f.owner.deviceId)
+        ).toBe(true);
+        const revoke = ok(P.decodeRecord(records[130]!)).body;
+        expect(revoke.type === 'ordinary' && revoke.operation.type).toBe('revokeDevice');
+        expect(view().inspectState().devices.size).toBe(1);
+      }
+    );
 });
 
 it('refuses a recovery-only successor without changing v1 history rules, then transfers after personal admission', async () => {
@@ -203,7 +301,8 @@ it('refuses a recovery-only successor without changing v1 history rules, then tr
         }),
         Layer.succeed(LedgerSync, { current: state, refresh: state }),
         Layer.succeed(LedgerSubmission, {
-          pending: () => Effect.succeed({ record: null, outcome: null, checkpoint: null }),
+          pending: () =>
+            Effect.succeed({ record: null, evidence: null, outcome: null, checkpoint: null }),
           resume: () => Effect.succeed(null),
           acknowledge: () => Effect.void,
           submit: (record) =>
