@@ -19,7 +19,7 @@ const output = await Effect.runPromise(
         mode: 'open',
         genesis: Result.getOrThrow(Bytes.genesisHash(bytes(input.anchor))),
         genesisRecord: bytes(input.genesis),
-        expected: { head: Result.getOrThrow(Bytes.recordHash(bytes(input.localHead))), length: 2 },
+        expected: { head: Result.getOrThrow(Bytes.recordHash(bytes(input.localHead))), length: 3 },
         budget: { maxRecords: 100, maxBytes: 1024 * 1024 },
         stream: new StreamsClient({ url: input.url, retry: { maxAttempts: 1 } }),
         checkpoint: () => Effect.succeed(endpoint),

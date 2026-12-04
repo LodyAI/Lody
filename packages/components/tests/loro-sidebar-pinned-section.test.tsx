@@ -7,7 +7,7 @@ import {
 } from '../src/plugins/shell-generation';
 import { RoutedSurface } from '../src/plugins/shell-surfaces';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { useState } from 'react';
+import { act, useState } from 'react';
 import { SessionRow, type SessionSummary } from '@lody/plugin-sdk/client';
 import { createProductionSurfaces } from '../src/plugins/surface-factory';
 import { flushSync } from 'react-dom';
@@ -1127,6 +1127,116 @@ describe('LoroSidebar pinned section', () => {
     expect(pinned?.getAttribute('draggable')).toBe('false');
     expect(pinned?.closest('[data-pin-sortable]')).not.toBeNull();
     expect(updated?.getAttribute('draggable')).toBe('true');
+  });
+
+  it('keeps parent+children grouped on parent drag while separating a dragged child', () => {
+    const parentPinned: SidebarUpdatedItem = {
+      ...pinnedItem,
+      id: 'parent-pinned',
+      title: 'Parent pinned',
+      isPinned: true,
+    };
+    const childPinned: SidebarUpdatedItem = {
+      id: 'child-pinned',
+      kind: 'chat',
+      title: 'Child under pinned',
+      sectionLabel: 'Chats',
+      latestMessageAt: new Date('2026-07-14T09:30:00.000Z'),
+      openedBySessionId: 'parent-pinned',
+      openedByRowSessionId: 'parent-pinned',
+    };
+    const parentUpdated: SidebarUpdatedItem = {
+      id: 'parent-updated',
+      kind: 'chat',
+      title: 'Parent updated',
+      sectionLabel: 'Chats',
+      latestMessageAt: new Date('2026-07-14T09:00:00.000Z'),
+    };
+    const childUpdated: SidebarUpdatedItem = {
+      id: 'child-updated',
+      kind: 'chat',
+      title: 'Child updated',
+      sectionLabel: 'Chats',
+      latestMessageAt: new Date('2026-07-14T09:10:00.000Z'),
+      openedBySessionId: 'parent-updated',
+      openedByRowSessionId: 'parent-updated',
+    };
+    renderSidebar({
+      organizeMode: 'updated',
+      pinnedSections: [{ id: null, name: 'Pinned', items: [parentPinned, childPinned] }],
+      updatedItems: [parentUpdated, childUpdated],
+      pinSectionActions: {
+        onDropItem: () => {},
+        onMoveSection: () => {},
+        onCreateSection: () => {},
+        onRenameSection: () => {},
+        onDeleteSection: () => {},
+      },
+    });
+
+    const parentSlot = container?.querySelector<HTMLElement>('[data-pin-node="parent-pinned"]');
+    const childSlot = container?.querySelector<HTMLElement>('[data-pin-child-node="child-pinned"]');
+    expect(parentSlot).not.toBeNull();
+    expect(childSlot).not.toBeNull();
+    expect(parentSlot?.contains(childSlot!)).toBe(true);
+
+    // Dragging the child hides only the child; the parent slot stays visible.
+    act(() => {
+      armSessionMentionDrag('child-pinned');
+    });
+    expect(childSlot?.style.opacity).toBe('0');
+    expect(parentSlot?.style.opacity).toBe('');
+
+    // Dragging the parent hides the whole parent+children slot together.
+    act(() => {
+      armSessionMentionDrag('parent-pinned');
+    });
+    expect(parentSlot?.style.opacity).toBe('0');
+
+    act(() => {
+      clearSessionMentionDrag();
+    });
+
+    // Native drag in unpinned lists: parent drag uses the group preview; child drag uses only the child row.
+    const updatedGroup = container?.querySelector<HTMLElement>(
+      '[data-session-tree-group="parent-updated"]'
+    );
+    const parentRow = container?.querySelector<HTMLElement>(
+      '[data-sidebar-updated-id="parent-updated"]'
+    );
+    const childRow = container?.querySelector<HTMLElement>(
+      '[data-sidebar-updated-id="child-updated"]'
+    );
+    expect(updatedGroup).not.toBeNull();
+
+    const setDragImage = vi.fn();
+    const makeDragStart = () => {
+      const event = new Event('dragstart', { bubbles: true, cancelable: true }) as DragEvent;
+      Object.defineProperty(event, 'dataTransfer', {
+        value: {
+          effectAllowed: '',
+          setData: () => {},
+          setDragImage,
+        },
+      });
+      return event;
+    };
+
+    act(() => {
+      parentRow?.dispatchEvent(makeDragStart());
+    });
+    expect(setDragImage).toHaveBeenCalledTimes(1);
+    expect(setDragImage.mock.calls[0]?.[0]).toBe(updatedGroup);
+
+    setDragImage.mockClear();
+    act(() => {
+      childRow?.dispatchEvent(makeDragStart());
+    });
+    expect(setDragImage).not.toHaveBeenCalled();
+
+    act(() => {
+      clearSessionMentionDrag();
+    });
   });
 
   it('starts a new chat from a user section menu, not from the default one', async () => {

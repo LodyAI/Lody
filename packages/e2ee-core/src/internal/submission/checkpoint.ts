@@ -2,12 +2,9 @@ import { Effect, Result } from 'effect';
 import * as Bytes from '../foundation/bytes';
 import type { DeviceKeySigner } from '../crypto/device-signer';
 import { prepareLedgerCommand } from '../ledger/admission';
-import { decodeRecord, isCheckpointPosition } from '../ledger/records';
+import { decodeRecord, INITIAL_CAPABILITIES, isCheckpointPosition } from '../ledger/records';
 import type { LedgerView } from '../ledger/replay';
 import { signLedgerRecord } from '../ledger/signing';
-
-/** Capabilities every new workspace declares at position 1 (formats-v1 §4.5; permission-ledger §4.5). */
-export const INITIAL_CAPABILITIES: readonly number[] = Object.freeze([1, 2]);
 
 const operationOf = (record: Uint8Array) => {
   const decoded = decodeRecord(record);
@@ -30,23 +27,44 @@ export const isWriterPrefixRecord = (record: Uint8Array) => {
   return operation?.type === 'checkpoint' || operation?.type === 'declareCapabilities';
 };
 
-/** The initial declaration is due when the ledger is only its genesis and declares nothing yet. */
-const declarationDue = (view: LedgerView) =>
-  view.length === 1 && view.inspectState().capabilities.length === 0;
+/** Position 1 of every ledger is the `[9, [1, 2]]` declaration (formats-v1 §4.5). */
+const declarationDue = (view: LedgerView) => view.length === 1;
 
 /** Whether a writer at `view` must first append the initial declaration or a checkpoint. */
 export const isWriterPrefixDue = (view: LedgerView) =>
   declarationDue(view) || isCheckpointPosition(view.length);
 
 /**
- * Every writer's first step. When the next position is 1 and nothing is declared yet,
- * the creator (the only device then) signs `[9, [1, 2]]`, so capability 2 limits apply
- * from the start. When the next position is a checkpoint position (formats-v1 §4.7),
- * it signs that checkpoint. Each record goes to `settle`, which submits, waits for the
- * local feed to contain the outcome and acknowledges it; a `Conflict` there means
- * another writer appended it, which this adopts. Returns a view whose next position
- * needs neither, or fails with `stalled()` when the feed did not advance. Replay does
- * not require the declaration at position 1, and writing it grants no authority.
+ * The record every writer must append before its own at `view`, signed by `signer`:
+ * the `[9, [1, 2]]` declaration when the next position is 1 (only the creator can sign
+ * it then), the tag 13 checkpoint at positions 129·k, or `null` when nothing is due.
+ * Hosts that sign through their own submission path append this first, then re-read
+ * the ledger; it grants no authority.
+ */
+export const signWriterPrefix = Effect.fnUntraced(function* (
+  view: LedgerView,
+  signer: DeviceKeySigner
+) {
+  if (!isWriterPrefixDue(view)) return null;
+  const deviceId = yield* Effect.fromResult(Bytes.deviceId(signer.deviceId));
+  const proposal = yield* Effect.fromResult(
+    prepareLedgerCommand(
+      view,
+      deviceId,
+      declarationDue(view)
+        ? { _tag: 'DeclareCapabilities', capabilities: INITIAL_CAPABILITIES }
+        : { _tag: 'Checkpoint' }
+    )
+  );
+  return yield* signLedgerRecord(proposal, signer);
+});
+
+/**
+ * Every writer's first step: while `signWriterPrefix` has a record due, hand it to
+ * `settle`, which submits, waits for the local feed to contain the outcome and
+ * acknowledges it; a `Conflict` there means another writer appended it, which this
+ * adopts. Returns a view whose next position needs nothing, or fails with `stalled()`
+ * when the feed did not advance.
  */
 export const appendDueCheckpoint = Effect.fnUntraced(function* <E>(
   current: () => Effect.Effect<LedgerView, E>,
@@ -55,25 +73,13 @@ export const appendDueCheckpoint = Effect.fnUntraced(function* <E>(
   stalled: () => E
 ) {
   let view = yield* current();
-  if (!isWriterPrefixDue(view)) return view;
-  const deviceId = yield* Effect.fromResult(Bytes.deviceId(signer.deviceId));
-  if (declarationDue(view)) {
-    const declaration = prepareLedgerCommand(view, deviceId, {
-      _tag: 'DeclareCapabilities',
-      capabilities: INITIAL_CAPABILITIES,
-    });
-    if (Result.isSuccess(declaration)) {
-      yield* settle(yield* signLedgerRecord(declaration.success, signer));
-      view = yield* current();
-      if (declarationDue(view)) return yield* Effect.fail(stalled());
-    }
+  for (let step = 0; step < 2; step++) {
+    const record = yield* signWriterPrefix(view, signer);
+    if (!record) return view;
+    const before = view.length;
+    yield* settle(record);
+    view = yield* current();
+    if (view.length <= before) return yield* Effect.fail(stalled());
   }
-  if (!isCheckpointPosition(view.length)) return view;
-  const proposal = yield* Effect.fromResult(
-    prepareLedgerCommand(view, deviceId, { _tag: 'Checkpoint' })
-  );
-  yield* settle(yield* signLedgerRecord(proposal, signer));
-  const next = yield* current();
-  if (isCheckpointPosition(next.length)) return yield* Effect.fail(stalled());
-  return next;
+  return isWriterPrefixDue(view) ? yield* Effect.fail(stalled()) : view;
 });

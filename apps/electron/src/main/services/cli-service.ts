@@ -39,6 +39,7 @@ import {
   inspectLocalCliHost,
   type LocalCliHostLease
 } from '@lody/shared/node/local-cli-host-lease'
+import { isLocalCliWorkerAlive } from '@lody/shared/node/local-cli-worker-lease'
 import {
   LocalMachineRpcRequestSchema,
   type LocalMachineRpcRequest
@@ -586,6 +587,8 @@ export class CliService {
           return null
         }
       },
+      isWorkerAlive: async ({ timeoutMs }) =>
+        await isLocalCliWorkerAlive({ timeoutMs, platform: mainPlatformKind }),
       decideExit: (result) => traceEmbeddedCliExitDecision(result, decideEmbeddedCliExit(result)),
       processOptions: CLI_PROCESS_OPTIONS,
       existingRuntimePolicy:

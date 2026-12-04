@@ -252,10 +252,11 @@ export function SidebarFocusDndContainer({
     window.addEventListener('pointermove', track, true);
     stopPointerTracking.current = () => window.removeEventListener('pointermove', track, true);
     const target = parsePinnedDndId(active.id);
-    if (target?.kind !== 'row') return;
+    if (target?.kind !== 'row' && target?.kind !== 'child-row') return;
     setActiveRow(target.id);
-    const slot = Array.from(document.querySelectorAll('[data-pin-node]')).find(
-      (node) => node.getAttribute('data-pin-node') === target.id
+    const slotAttr = target.kind === 'child-row' ? 'data-pin-child-node' : 'data-pin-node';
+    const slot = Array.from(document.querySelectorAll(`[${slotAttr}]`)).find(
+      (node) => node.getAttribute(slotAttr) === target.id
     );
     const ghost = slot ? (slot.cloneNode(true) as HTMLElement) : null;
     if (ghost) {
@@ -276,7 +277,7 @@ export function SidebarFocusDndContainer({
   const handleDragMove = useCallback(
     (event: DragMoveEvent) => {
       const dragged = parsePinnedDndId(event.active.id);
-      if (dragged?.kind !== 'row') return;
+      if (dragged?.kind !== 'row' && dragged?.kind !== 'child-row') return;
       const point = pointerOf(event);
       setPinnedPointerTarget(
         point ? focusOrPinPointerTargetAt(point, dragged.id, allowPinTarget) : null
@@ -288,7 +289,7 @@ export function SidebarFocusDndContainer({
   const handleDragEnd = useCallback(
     (event: DragEndEvent) => {
       const dragged = parsePinnedDndId(event.active.id);
-      if (dragged?.kind !== 'row') {
+      if (dragged?.kind !== 'row' && dragged?.kind !== 'child-row') {
         endPointerDrag();
         return;
       }
@@ -341,9 +342,11 @@ export function SidebarFocusDndContainer({
         fromBackground: liftedBackground(),
         fromShadow: FOCUS_ROW_LIFT_SHADOW,
       });
-      setPendingRootIds(nextIds);
+      if (homeIndex >= 0) {
+        setPendingRootIds(nextIds);
+      }
       endPointerDrag();
-      if (!sameIds(nextIds, propsRootIds)) {
+      if (homeIndex < 0 || !sameIds(nextIds, propsRootIds)) {
         onDropFocusSession?.(dragged.id, nextIndex);
       }
     },

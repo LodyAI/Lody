@@ -99,9 +99,12 @@ it never clears pins or workflow journals. Verification provenance is never upgr
   publication slots must hold their own epoch's publication. Snapshots have no fixed
   total size: the caller's budget bounds them (receiver download budget, a feed's
   `budget.maxBytes`, or the held bytes).
-- The first writer at position 1 declares `[9, [1, 2]]` through `appendDueCheckpoint`;
-  replay never requires it. A genuine unsupported declaration sets the durable
-  authorization halt in `LedgerPinStore` (see the [invariant](../../../INVARIANTS.md)).
+- Position 1 of every ledger is `[9, ...]` declaring at least capabilities 1 and 2;
+  replay, snapshot and retained decoding reject anything else (`invalid-operation`).
+  Writers sign it through `signWriterPrefix` (core workflows via `appendDueCheckpoint`,
+  hosts that sign directly via `WorkspaceControl.appendDuePrefix` or their own append).
+  A genuine unsupported declaration sets the durable authorization halt in
+  `LedgerPinStore` (see the [invariant](../../../INVARIANTS.md)).
 - The cooperative async replay only warms the composite cache: it ignores warm-up
   failures, including `native-unavailable`, because the synchronous kernel re-verifies
   every signature and alone decides acceptance and the failure position.

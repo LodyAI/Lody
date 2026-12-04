@@ -671,9 +671,10 @@ export function SessionSendProgressRing({
 /**
  * ③ The 14px status mark, rendered at the row's TRAILING edge inside
  * {@link SidebarRowEndSlot}. Single-mark priority:
- * `sendFailed > waitingPermission > needsAttention > isWorking > sending > hasUnread`. A failed
- * local send outranks everything because nothing else will retry it; an upload
- * in progress yields to the agent's own activity. Returns `null` when the
+ * `sendFailed > waitingPermission > needsAttention > isWorking > sending > hasFailedTurn > hasUnread`. A failed
+ * local send outranks everything because nothing else will retry it; live agent activity
+ * (`waitingPermission`, `isWorking`) outranks an unseen failed turn so active work in another
+ * tab is never masked. Returns `null` when the
  * session is idle and read, which is what lets the end slot fall back to its
  * resting metric cluster (diff / worktree / PR) — a row shows one or the other,
  * never both.
@@ -687,6 +688,7 @@ export function SessionRowStatusIndicator({
   isWaitingPermission,
   needsAttention,
   isWorking,
+  hasFailedTurn,
   hasUnreadMessages,
   sendState,
   sendProgress,
@@ -698,6 +700,8 @@ export function SessionRowStatusIndicator({
   /** Something Lody ran for this session stopped and needs the person (Auto delivery). */
   needsAttention?: boolean;
   isWorking?: boolean;
+  /** Latest finished turn failed and has not been closed or viewed yet. */
+  hasFailedTurn?: boolean;
   hasUnreadMessages?: boolean;
   /** Renderer-local state of this session's held (in-memory) sends. */
   sendState?: SessionSendState | null;
@@ -727,13 +731,23 @@ export function SessionRowStatusIndicator({
   } else if (isWorking !== true && prMergePhase === 'merging') {
     icon = <SessionSendProgressRing xstyle={rowParts.prMerged} />;
     label = prMergeLabel;
-  } else if (isWorking === true || hasUnreadMessages === true) {
+  } else if (isWorking === true) {
     // Working grid, the working → unread "done" transition, and the unread dot
     // are one component so it stays mounted across that change and can see it.
     icon = (
       <WorkingStatusMark
-        working={isWorking === true}
+        working={true}
         unread={hasUnreadMessages === true}
+        {...stylex.props(rowParts.primary)}
+      />
+    );
+  } else if (hasFailedTurn === true) {
+    icon = <CircleAlert {...stylex.props(rowParts.destructiveGlyph)} strokeWidth={2.25} />;
+  } else if (hasUnreadMessages === true) {
+    icon = (
+      <WorkingStatusMark
+        working={false}
+        unread={true}
         {...stylex.props(rowParts.primary)}
       />
     );
@@ -746,6 +760,7 @@ export function SessionRowStatusIndicator({
       data-session-row-indicator=""
       data-session-send-state={sendState ?? undefined}
       data-session-pr-merge-phase={prMergePhase ?? undefined}
+      data-session-failed-turn={hasFailedTurn === true && isWorking !== true ? '' : undefined}
       role={label ? 'img' : undefined}
       aria-label={label}
       title={label}
@@ -761,17 +776,20 @@ function hasSessionRowStatus({
   isWaitingPermission,
   needsAttention,
   isWorking,
+  hasFailedTurn,
   hasUnreadMessages,
   sendState,
   prMergePhase,
 }: SessionRowStatusFlags & {
   needsAttention?: boolean;
+  hasFailedTurn?: boolean;
   prMergePhase?: Exclude<SessionPrMergePhase, 'merged'> | null;
 }): boolean {
   return Boolean(
     isWaitingPermission ||
     needsAttention ||
     isWorking ||
+    hasFailedTurn ||
     hasUnreadMessages ||
     sendState ||
     prMergePhase
@@ -1276,6 +1294,7 @@ export function SidebarRowEndSlot({
   isWaitingPermission,
   needsAttention,
   isWorking,
+  hasFailedTurn,
   hasUnreadMessages,
   restIcon,
   menu,
@@ -1293,6 +1312,7 @@ export function SidebarRowEndSlot({
   isWaitingPermission?: boolean;
   needsAttention?: boolean;
   isWorking?: boolean;
+  hasFailedTurn?: boolean;
   hasUnreadMessages?: boolean;
   restIcon?: ReactNode;
   /** The hover-revealed ⋯ menu (`SessionRowMenuButton`), pinned left of Archive. */
@@ -1301,7 +1321,9 @@ export function SidebarRowEndSlot({
   fadeClassName?: string;
 }) {
   // The end slot outlives the status mark, so the hand-over hold lives here.
-  const drawWorking = useWorkingHandOver(isWorking === true, hasUnreadMessages === true);
+  const drawWorking =
+    useWorkingHandOver(isWorking === true, hasUnreadMessages === true && hasFailedTurn !== true) &&
+    (isWorking === true || hasFailedTurn !== true);
   const sendStatus = useAtomValue(sessionSendStatusAtomFamily(sessionId ?? ''));
   const prMergeStatus = useAtomValue(sessionPrMergeStatusAtomFamily(sessionId ?? ''));
   const shortcut = useSidebarRowShortcut(sessionId);
@@ -1317,6 +1339,7 @@ export function SidebarRowEndSlot({
       isWaitingPermission,
       needsAttention,
       isWorking: drawWorking,
+      hasFailedTurn,
       hasUnreadMessages,
       sendState: sendStatus?.state,
       prMergePhase: activePrMergePhase,
@@ -1328,6 +1351,7 @@ export function SidebarRowEndSlot({
       isWaitingPermission={isWaitingPermission}
       needsAttention={needsAttention}
       isWorking={drawWorking}
+      hasFailedTurn={hasFailedTurn}
       hasUnreadMessages={hasUnreadMessages}
       sendState={sendStatus?.state}
       sendProgress={sendStatus && sendStatus.totalBytes > 0 ? sendStatus.progress : undefined}

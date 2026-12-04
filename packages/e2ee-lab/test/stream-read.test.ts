@@ -115,7 +115,7 @@ describe('actual authenticated finite SDK read routes, not snapshot authority', 
             expect(Result.isFailure(yield* Effect.result(client.read(f.checkpoint)))).toBe(true);
             const retained = yield* client.current();
             expect(retained.offset).toBe(first.offset);
-            expect(retained.view.length).toBe(2);
+            expect(retained.view.length).toBe(3);
             expect(retained.view.head.equals(first.view.head)).toBe(true);
           })
         )
@@ -342,7 +342,7 @@ describe('actual authenticated finite SDK read routes, not snapshot authority', 
               f.owner.ledgerSigner
             );
             let current = ok(
-              extendLedger(f.view, [admission], { head: hashRecordBytes(admission), length: 3 })
+              extendLedger(f.view, [admission], { head: hashRecordBytes(admission), length: 4 })
             );
             expect(
               (yield* Effect.promise(() =>
@@ -398,7 +398,7 @@ describe('actual authenticated finite SDK read routes, not snapshot authority', 
             });
             const before = yield* client.current();
             const worker = yield* Effect.result(
-              client.read({ head: current.head, length: 3 })
+              client.read({ head: current.head, length: 4 })
             ).pipe(Effect.forkChild);
             yield* Effect.addFinalizer(() => Effect.sync(release));
             yield* Deferred.await(entered);
@@ -422,15 +422,15 @@ describe('actual authenticated finite SDK read routes, not snapshot authority', 
               )).ok
             ).toBe(true);
             current = ok(
-              extendLedger(current, [revoked], { head: hashRecordBytes(revoked), length: 4 })
+              extendLedger(current, [revoked], { head: hashRecordBytes(revoked), length: 5 })
             );
             release();
             const prior = yield* Fiber.join(worker);
             expect(Result.isSuccess(prior)).toBe(true);
-            if (Result.isSuccess(prior)) expect(prior.success.view.length).toBe(3);
-            const observed = yield* client.read({ head: current.head, length: 4 });
+            if (Result.isSuccess(prior)) expect(prior.success.view.length).toBe(4);
+            const observed = yield* client.read({ head: current.head, length: 5 });
             expect(observed.view.head.equals(current.head)).toBe(true);
-            expect(observed.view.length).toBe(4);
+            expect(observed.view.length).toBe(5);
             expect(
               observed.view
                 .inspectState()

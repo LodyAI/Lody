@@ -8,7 +8,7 @@ import {
   hasVerifiedCheckpoint,
   historicalDeviceIdentity,
   latestVerifiedCheckpoint,
-  prepareLedgerCommand,
+  checkLedgerCommand,
   verifyDeviceControlSignature,
   type CborValue,
   type DeviceKeySigner,
@@ -246,7 +246,7 @@ export function verifyAutomaticMemberAdmission(input: {
   // One token derives one membership id; the ledger never admits a membership id twice.
   if (state.members.has(requestId)) return Result.fail('invitation-used');
   if (offer.expiresAt <= input.now) return Result.fail('invitation-expired');
-  const prepared = prepareLedgerCommand(input.view, input.approver, {
+  const prepared = checkLedgerCommand(input.view, input.approver, {
     _tag: 'AdmitMember',
     membershipId: ok(Bytes.membershipId(input.request.requestId.toBytes())),
     request: input.request,

@@ -65,7 +65,25 @@ async function fixture() {
   );
   let approver = device,
     approverLedger = deviceLedger;
-  const records: Uint8Array[] = [signed.record];
+  const declaration = await run(
+    signLedgerRecord(
+      Result.getOrThrow(
+        prepareLedgerCommand(
+          Result.getOrThrow(
+            verifyLedger({
+              anchor: signed.genesis,
+              records: [signed.record],
+              checkpoint: { head: hashRecordBytes(signed.record), length: 1 },
+            })
+          ),
+          Result.getOrThrow(Bytes.deviceId(deviceLedger.deviceId)),
+          { _tag: 'DeclareCapabilities', capabilities: [1, 2] }
+        )
+      ),
+      deviceLedger
+    )
+  );
+  const records: Uint8Array[] = [signed.record, declaration];
   const verify = (): LedgerView =>
     Result.getOrThrow(
       verifyLedger({
@@ -160,6 +178,7 @@ async function fixture() {
         unauthorized ? Effect.fail(new Error('e2ee_device_revoked')) : Effect.succeed(view),
       local: (work) => work,
       records: () => Effect.succeed(records),
+      appendDuePrefix: () => Effect.void,
       refresh: () =>
         Effect.sync(() => {
           records.splice(0, records.length, ...backendRecords);
@@ -378,7 +397,7 @@ it('reopens retained command and approval after a committed append loses its ack
     });
     expect(f.sent).toHaveLength(2);
     expect(f.sent[1]).toEqual(f.sent[0]);
-    expect(f.view.length).toBe(2);
+    expect(f.view.length).toBe(3);
   } finally {
     await f.close();
   }
@@ -576,7 +595,7 @@ it('resumes the same admission after its waiting caller is interrupted during di
       ready: true,
     });
     expect(f.sent).toEqual([original, original]);
-    expect(f.view.length).toBe(2);
+    expect(f.view.length).toBe(3);
   } finally {
     await f.close();
   }

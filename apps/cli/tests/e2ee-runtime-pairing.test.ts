@@ -186,7 +186,7 @@ describe('machine E2EE local runtime', () => {
         warnings.push(args);
       });
       try {
-        const fixture = await execute(setup(directory, 71));
+        const fixture = await execute(setup(directory, 70));
         const openRuntime = Effect.gen(function* () {
           const custody = yield* makeCliE2eeCustody({
             directory: join(directory, 'machine'),
@@ -275,7 +275,7 @@ describe('machine E2EE local runtime', () => {
         damaged[8] ^= 1;
         const history = new DatabaseSync(join(directory, 'runtime', 'history.sqlite'));
         if (damage === 'history')
-          history.prepare('UPDATE records SET record=? WHERE position=1').run(damaged);
+          history.prepare('UPDATE records SET record=? WHERE position=2').run(damaged);
         const result = await execute(Effect.result(openRuntime));
         expect(Result.isFailure(result)).toBe(true);
         if (Result.isSuccess(result)) throw new Error('expected local recovery failure');
@@ -288,7 +288,7 @@ describe('machine E2EE local runtime', () => {
           expect(after.prepare('SELECT * FROM ledger_pin').all()).toEqual(trusted);
           expect(
             new Uint8Array(
-              history.prepare('SELECT record FROM records WHERE position=1').get()!
+              history.prepare('SELECT record FROM records WHERE position=2').get()!
                 .record as Uint8Array
             )
           ).toEqual(damaged);
@@ -363,8 +363,8 @@ describe('machine E2EE local runtime', () => {
             device,
             genesisRecord: fixture.genesisRecord,
           });
-          const status = yield* runtime.ingest(page([fixture.genesisRecord, fixture.record]));
-          expect(status.length).toBe(2);
+          const status = yield* runtime.ingest(page(fixture.records));
+          expect(status.length).toBe(3);
           expect(status.hasCurrentKey).toBe(false);
           expect(yield* runtime.credential()).toBe(fixture.credential);
           return status;
@@ -398,7 +398,7 @@ describe('machine E2EE local runtime', () => {
   it('reopens a retained feed after its 64-record threshold and recovers a damaged disposable cache locally', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'cli-e2ee-retained-'));
     try {
-      const fixture = await execute(setup(directory, 67));
+      const fixture = await execute(setup(directory, 66));
       await execute(
         Effect.gen(function* () {
           const custody = yield* makeCliE2eeCustody({
@@ -448,6 +448,70 @@ describe('machine E2EE local runtime', () => {
         cache.close();
       }
       expect(await inspect()).toEqual(before);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('halts instead of rebuilding when the retained origin was written by a newer Lody', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'cli-e2ee-retained-newer-'));
+    try {
+      const fixture = await execute(setup(directory, 66));
+      let halted = 0;
+      const open = (ingest: boolean) =>
+        execute(
+          Effect.gen(function* () {
+            const custody = yield* makeCliE2eeCustody({
+              directory: join(directory, 'machine'),
+              keyring: noKeyring,
+            });
+            const device = yield* custody.openDevice(fixture.genesis);
+            const runtime = yield* Effect.result(
+              makeCliE2eeRuntime({
+                directory: join(directory, 'runtime'),
+                workspaceId: 'workspace',
+                custody,
+                device,
+                genesisRecord: fixture.genesisRecord,
+                onUpgradeRequired: () => {
+                  halted++;
+                },
+              })
+            );
+            if (Result.isFailure(runtime)) return runtime.failure;
+            if (ingest) {
+              yield* runtime.success.ingest(page(fixture.records, 0, 64));
+              yield* runtime.success.ingest(page(fixture.records, 64));
+            }
+            return yield* runtime.success.status();
+          })
+        );
+      await open(true);
+      expect(await open(false)).toMatchObject({ length: 67 });
+      const readOrigin = () => {
+        const cache = new DatabaseSync(join(directory, 'runtime', 'history.sqlite'));
+        try {
+          return String(cache.prepare('SELECT origin FROM cache WHERE id=1').get()?.origin);
+        } finally {
+          cache.close();
+        }
+      };
+      const origin = JSON.parse(readOrigin());
+      const bytes = Buffer.from(origin.bytes, 'hex');
+      const versionAt = bytes[0] === 0x98 ? 2 : 1;
+      expect(bytes[versionAt]).toBe(7);
+      bytes[versionAt] = 8;
+      const newer = JSON.stringify({ ...origin, bytes: bytes.toString('hex') });
+      const cache = new DatabaseSync(join(directory, 'runtime', 'history.sqlite'));
+      try {
+        cache.prepare('UPDATE cache SET origin=? WHERE id=1').run(newer);
+      } finally {
+        cache.close();
+      }
+      for (let attempt = 0; attempt < 2; attempt++)
+        expect(await open(false)).toMatchObject({ code: 'upgrade-required' });
+      expect(halted).toBe(2);
+      expect(readOrigin()).toBe(newer);
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
@@ -562,11 +626,12 @@ describe('machine E2EE local runtime', () => {
             wrapper,
           });
           const owner = yield* custody.openDevice(fixture.genesis);
+          const prefix = fixture.records.slice(0, 2);
           const view = Result.getOrThrow(
             verifyLedger({
               anchor: fixture.genesis,
-              records: [fixture.genesisRecord],
-              checkpoint: { length: 1, head: hashRecordBytes(fixture.genesisRecord) },
+              records: prefix,
+              checkpoint: { length: 2, head: hashRecordBytes(prefix[1]!) },
             })
           );
           return yield* signLedgerRecord(
@@ -603,21 +668,21 @@ describe('machine E2EE local runtime', () => {
       expect((await host.status()).length).toBe(1);
       expect('content' in host).toBe(false);
       await expect(openCliE2eeWorkspaceLegacy(options)).rejects.toThrow('e2ee_pairing_required');
-      const records = [fixture.genesisRecord, admission];
+      const records = [fixture.genesisRecord, fixture.records[1]!, admission];
       history.resolve({
         ...page(records),
         workspaceId: 'workspace',
         genesisHash: options.genesisHash,
       });
       await host.refresh();
-      expect((await host.status()).length).toBe(2);
+      expect((await host.status()).length).toBe(3);
       await host.close();
       history = Promise.withResolvers<E2eeWorkspaceHistoryPage>();
       resolveHistory = history.resolve;
       host = await openCliE2eePairingRuntimeLegacy(options);
-      expect((await host.status()).length).toBe(2);
+      expect((await host.status()).length).toBe(3);
       history.resolve({
-        ...page(records, 2),
+        ...page(records, 3),
         workspaceId: 'workspace',
         genesisHash: options.genesisHash,
       });
@@ -723,6 +788,7 @@ describe('machine E2EE local runtime', () => {
               })
             );
           });
+          yield* append({ _tag: 'DeclareCapabilities', capabilities: [1, 2] });
           yield* append(machineAdmissionFromMaterial(original));
           yield* append(
             yield* prepareDeviceAdmission({
@@ -1395,13 +1461,13 @@ describe('machine E2EE local runtime', () => {
         | undefined;
       try {
         const forged = t.fixture.records.map((record) => new Uint8Array(record));
-        forged[1]![forged[1]!.length - 1]! ^= 1;
+        forged[2]![forged[2]!.length - 1]! ^= 1;
         t.serve(() => page(t.fixture.records));
         promoted = await activateAndPromoteCliE2eeWorkspaceLegacy({
           ...t.options,
           ledgerHandoff: {
             recordsHex: forged.map(hex),
-            position: 'p1:workspace:2:forged-offset:0',
+            position: 'p1:workspace:3:forged-offset:0',
           },
         });
         // The network read starts from genesis: no forged record or position was kept.
@@ -1409,7 +1475,7 @@ describe('machine E2EE local runtime', () => {
           { workspaceId: 'workspace', credential: expect.any(String) },
         ]);
         expect(await promoted.status()).toMatchObject({
-          length: 2,
+          length: 3,
           position: page(t.fixture.records).position,
           hasCurrentKey: true,
         });
@@ -1436,7 +1502,7 @@ describe('machine E2EE local runtime', () => {
           ledgerHandoff: { recordsHex: [hex(t.fixture.genesisRecord)], position: prefix },
         });
         expect(t.historyReads.map((input) => input.after)).toEqual([prefix]);
-        expect(await promoted.status()).toMatchObject({ length: 2, hasCurrentKey: true });
+        expect(await promoted.status()).toMatchObject({ length: 3, hasCurrentKey: true });
       } finally {
         await promoted?.close();
         vi.unstubAllEnvs();
@@ -1999,13 +2065,13 @@ describe('machine E2EE local runtime', () => {
           damaged[damaged.length - 1] ^= 1;
           expect(
             Result.isFailure(
-              yield* Effect.result(runtime.ingest(page([fixture.genesisRecord, damaged])))
+              yield* Effect.result(
+                runtime.ingest(page([fixture.genesisRecord, fixture.records[1]!, damaged]))
+              )
             )
           ).toBe(true);
           expect((yield* runtime.status()).position).toBe(null);
-          expect(
-            (yield* runtime.ingest(page([fixture.genesisRecord, fixture.record]))).length
-          ).toBe(2);
+          expect((yield* runtime.ingest(page(fixture.records))).length).toBe(3);
         })
       );
     } finally {
@@ -3366,6 +3432,19 @@ describe('remote machine command', () => {
           yield* Effect.addFinalizer(() => Effect.sync(() => db.close()));
           db.exec('CREATE TABLE records(position INTEGER PRIMARY KEY, record BLOB)');
           db.prepare('INSERT INTO records VALUES(0,?)').run(signed.record);
+          const declaration = yield* signLedgerRecord(
+            Result.getOrThrow(
+              prepareLedgerCommand(view, signer.publicKey, {
+                _tag: 'DeclareCapabilities',
+                capabilities: [1, 2],
+              })
+            ),
+            signer
+          );
+          view = Result.getOrThrow(
+            extendLedger(view, [declaration], { length: 2, head: hashRecordBytes(declaration) })
+          );
+          db.prepare('INSERT INTO records VALUES(1,?)').run(declaration);
           const append = (record: Uint8Array) => {
             view = Result.getOrThrow(
               extendLedger(view, [record], {
@@ -3525,6 +3604,19 @@ describe('remote machine command', () => {
           yield* Effect.addFinalizer(() => Effect.sync(() => db.close()));
           db.exec('CREATE TABLE records(position INTEGER PRIMARY KEY, record BLOB)');
           db.prepare('INSERT INTO records VALUES(0,?)').run(signed.record);
+          const declaration = yield* signLedgerRecord(
+            Result.getOrThrow(
+              prepareLedgerCommand(view, signer.publicKey, {
+                _tag: 'DeclareCapabilities',
+                capabilities: [1, 2],
+              })
+            ),
+            signer
+          );
+          view = Result.getOrThrow(
+            extendLedger(view, [declaration], { length: 2, head: hashRecordBytes(declaration) })
+          );
+          db.prepare('INSERT INTO records VALUES(1,?)').run(declaration);
           const input = {
             db,
             workspaceId: 'workspace',
@@ -3615,9 +3707,9 @@ describe('remote machine command', () => {
           if (!resumedRequest) throw new Error('expected resumed admission');
           const record = new Uint8Array(Buffer.from(resumedRequest.recordHex, 'hex'));
           view = Result.getOrThrow(
-            extendLedger(view, [record], { length: 2, head: hashRecordBytes(record) })
+            extendLedger(view, [record], { length: 3, head: hashRecordBytes(record) })
           );
-          db.prepare('INSERT INTO records VALUES(1,?)').run(record);
+          db.prepare('INSERT INTO records VALUES(2,?)').run(record);
           expect(yield* remote.confirmed(resumedOffer.pairingSessionId)).toMatchObject({
             signingPublicKey: material.signingPublicKey,
           });

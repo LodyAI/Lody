@@ -32,6 +32,7 @@ import {
   requireLedgerContinuation,
   decodeRecord,
   hashRecordBytes,
+  checkLedgerCommand,
   prepareLedgerCommand,
   signLedgerRecord,
   deviceIdOf,
@@ -59,6 +60,7 @@ import {
   WorkspaceScope,
   LedgerSync,
   LedgerLog,
+  LedgerFeedStore,
   LedgerPinStore,
   LedgerFeedInvalidation,
   SubmissionJournal,
@@ -302,6 +304,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
         LedgerSync,
         LedgerLog,
         LedgerPinStore,
+        LedgerFeedStore,
         SubmissionJournal
       )(rawControl).pipe(
         Context.add(LedgerSync, sync),
@@ -395,7 +398,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
           // formats-v1 §4.5 authorization halt: the product shows "Update Lody".
           Effect.mapError((error) =>
             error instanceof VerifiedLedgerError && error.reason === 'upgrade-required'
-              ? fail('unsupported', error)
+              ? fail('upgrade-required', error)
               : error
           )
         );
@@ -1127,7 +1130,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
             machineId: entry.machineId ?? null,
             self: key === toHex(device.publicKey.toBytes()),
             mayRevoke: Result.isSuccess(
-              prepareLedgerCommand(view, selfDeviceId, {
+              checkLedgerCommand(view, selfDeviceId, {
                 _tag: 'RevokeDevice',
                 target: entry.deviceId,
               })
@@ -1293,6 +1296,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
         run(
           serialRound(
             Effect.gen(function* () {
+              yield* control.appendDuePrefix();
               const view = yield* admitted();
               const own = view.inspectState().devices.get(toHex(device.publicKey.toBytes()));
               if (!own) return yield* fail('unauthorized');
@@ -1495,7 +1499,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
                       .devices.has(toHex(proof.request.keyBundle.transportPublicKey))
                   )
                     yield* Effect.fromResult(
-                      prepareLedgerCommand(view, selfDeviceId, admitMember(proof.request))
+                      checkLedgerCommand(view, selfDeviceId, admitMember(proof.request))
                     );
                   // The listed id must be the signed request's own id: the pin is keyed by
                   // the id an approval names, so no listed entry can stand for another.
@@ -1570,6 +1574,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
           current: admitted,
           local: serialRound,
           refresh: () => serialRound(control.refresh()),
+          appendDuePrefix: () => serialRound(control.appendDuePrefix()),
           keyRound: (recipient) =>
             Effect.gen(function* () {
               const view = yield* admitted();

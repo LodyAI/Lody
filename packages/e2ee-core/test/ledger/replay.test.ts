@@ -22,6 +22,7 @@ import {
   admitMemberOperation,
   deviceEvidence,
   genesisBody,
+  initialDeclaration,
   memberEvidence,
   ordinaryBody,
   signRecord,
@@ -85,7 +86,7 @@ function checkpoint(records: Uint8Array[]): Ledger.LedgerCheckpoint {
 function org() {
   const genesis = signRecord(owner, genesisBody(owner, filled(10), id(10), filled(20)));
   const anchor = ok(Bytes.genesisHash(Ledger.hashRecordBytes(genesis).toBytes()));
-  const records = [genesis];
+  const records = [genesis, initialDeclaration(genesis, owner)];
   const verify = () => Ledger.verifyLedger({ anchor, records, checkpoint: checkpoint(records) });
   const append = (
     signer: Keys,
@@ -138,6 +139,33 @@ function comparable(view: Ledger.LedgerView) {
 }
 
 describe('strict records and caller-pinned chain', () => {
+  it('position 1 holds exactly a [9, ...] declaration of capabilities 1 and 2', () => {
+    const genesis = signRecord(owner, genesisBody(owner, filled(10), id(10), filled(20)));
+    const anchor = ok(Bytes.genesisHash(Ledger.hashRecordBytes(genesis).toBytes()));
+    const parent = Ledger.hashRecordBytes(genesis).toBytes();
+    const second = (op: CborValue) => {
+      const records = [genesis, signed([parent, owner.pk, op], owner)];
+      return code(Ledger.verifyLedger({ anchor, records, checkpoint: checkpoint(records) }));
+    };
+    const join = admitMemberOperation(bob, {
+      genesis: anchor.toBytes(),
+      membershipId: id(2),
+      requestId: id(2),
+      userId: filled(2),
+      expiresAt: null,
+    }) as CborValue;
+    expect(second(join)).toBe('invalid-operation');
+    expect(second([9, [1]])).toBe('invalid-operation');
+    expect(second([9, [2]])).toBe('invalid-operation');
+    expect(second([9, [1, 2]])).toBe('accepted');
+    const genesisOnly = ok(
+      Ledger.verifyLedger({ anchor, records: [genesis], checkpoint: checkpoint([genesis]) })
+    );
+    const command = { _tag: 'RevokeDevice' as const, target: owner.deviceId };
+    expect(code(Commands.prepareLedgerCommand(genesisOnly, owner.deviceId, command))).toBe(
+      'invalid-operation'
+    );
+  });
   it('keeps persistent verified branches and failed authorization independent', () => {
     const o = org();
     o.append(owner, o.join(bob, 11));
@@ -148,10 +176,10 @@ describe('strict records and caller-pinned chain', () => {
     const aBytes = branch(1),
       bBytes = branch(3);
     const a = ok(
-      Ledger.extendLedger(base, [aBytes], { head: Ledger.hashRecordBytes(aBytes), length: 3 })
+      Ledger.extendLedger(base, [aBytes], { head: Ledger.hashRecordBytes(aBytes), length: 4 })
     );
     const b = ok(
-      Ledger.extendLedger(base, [bBytes], { head: Ledger.hashRecordBytes(bBytes), length: 3 })
+      Ledger.extendLedger(base, [bBytes], { head: Ledger.hashRecordBytes(bBytes), length: 4 })
     );
     expect(a.inspectState().members.get(hex(ok(Bytes.membershipId(id(11)))))?.role).toBe('admin');
     expect(b.inspectState().members.get(hex(ok(Bytes.membershipId(id(11)))))?.role).toBe('guest');
@@ -160,7 +188,7 @@ describe('strict records and caller-pinned chain', () => {
       code(
         Ledger.extendLedger(base, [aBytes, wrong], {
           head: Ledger.hashRecordBytes(wrong),
-          length: 4,
+          length: 5,
         })
       )
     ).toBe('wrong-parent');
@@ -234,7 +262,7 @@ describe('strict records and caller-pinned chain', () => {
   it('hashes the body under rec/v2 and accepts the composite signature only under sig/v2', () => {
     const o = org();
     const op = o.join(bob, 11);
-    const body = ordinaryBody(o.anchor.toBytes(), owner, op as CborValue);
+    const body = ordinaryBody(checkpoint(o.records).head.toBytes(), owner, op as CborValue);
     const bodyBytes = ok(encodeCbor(body));
     const record = o.append(owner, op);
     const hash = Ledger.hashRecordBytes(record);
@@ -246,7 +274,7 @@ describe('strict records and caller-pinned chain', () => {
     for (const context of ['sig/v1', 'rec/v2', 'join-evidence/v1', 'possess/v3']) {
       const forged = ok(encodeCbor([body, owner.control(domain(context), bodyBytes)]));
       expect(Ledger.hashRecordBytes(forged).equals(hash)).toBe(true);
-      const records = [o.records[0]!, forged];
+      const records = [o.records[0]!, o.records[1]!, forged];
       const result = Ledger.verifyLedger({
         anchor: o.anchor,
         records,
@@ -254,7 +282,7 @@ describe('strict records and caller-pinned chain', () => {
       });
       expect(Result.isFailure(result) && result.failure).toMatchObject({
         code: 'bad-signature',
-        position: 1,
+        position: 2,
       });
     }
   });
@@ -344,13 +372,16 @@ describe('strict records and caller-pinned chain', () => {
     o.append(owner, [7, 1, filled(21), filled(30, 72)], filled(0, 3405));
     const r = o.verify();
     expect(code(r)).toBe('bad-signature');
-    expect(Result.isFailure(r) && r.failure.position).toBe(1);
+    expect(Result.isFailure(r) && r.failure.position).toBe(2);
     const p = org();
     p.append(owner, [7, 1, filled(21), filled(30, 72)], undefined, filled(90));
     expect(code(p.verify())).toBe('wrong-parent');
     const q = org();
     q.records.push(
-      signed([q.anchor.toBytes(), owner.pk, [7, 1, filled(21), filled(30, 72)]], attacker)
+      signed(
+        [checkpoint(q.records).head.toBytes(), owner.pk, [7, 1, filled(21), filled(30, 72)]],
+        attacker
+      )
     );
     expect(code(q.verify())).toBe('bad-signature');
   });
@@ -845,16 +876,16 @@ describe('verified view is a runtime boundary', () => {
       filled(0, 3405)
     );
     expect(
-      code(Ledger.extendLedger(view, [good, bad], { head: Ledger.hashRecordBytes(bad), length: 3 }))
+      code(Ledger.extendLedger(view, [good, bad], { head: Ledger.hashRecordBytes(bad), length: 4 }))
     ).toBe('bad-signature');
     expect(comparable(view)).toEqual(before);
-    expect(code(Ledger.extendLedger(view, [good], { head: view.head, length: 2 }))).toBe(
+    expect(code(Ledger.extendLedger(view, [good], { head: view.head, length: 3 }))).toBe(
       'checkpoint-mismatch'
     );
     expect(comparable(view)).toEqual(before);
     expect(
       ok(
-        Ledger.extendLedger(view, [good], { head: Ledger.hashRecordBytes(good), length: 2 })
+        Ledger.extendLedger(view, [good], { head: Ledger.hashRecordBytes(good), length: 3 })
       ).inspectState().epoch.number
     ).toBe(1);
   });
@@ -868,12 +899,12 @@ describe('verified view is a runtime boundary', () => {
     const op = [7, 1, filled(21), filled(30, 72)];
     const forged = signed([view.head.toBytes(), owner.pk, op], attacker);
     expect(
-      code(Ledger.extendLedger(view, [forged], { head: Ledger.hashRecordBytes(forged), length: 2 }))
+      code(Ledger.extendLedger(view, [forged], { head: Ledger.hashRecordBytes(forged), length: 3 }))
     ).toBe('bad-signature');
     const genuine = signed([view.head.toBytes(), owner.pk, op], owner);
     expect(
       code(
-        Ledger.extendLedger(view, [genuine], { head: Ledger.hashRecordBytes(genuine), length: 2 })
+        Ledger.extendLedger(view, [genuine], { head: Ledger.hashRecordBytes(genuine), length: 3 })
       )
     ).toBe('accepted');
   });
@@ -1145,7 +1176,7 @@ describe('authorized ordinary record preparation and signing', () => {
     );
     const original = await Effect.runPromise(Commands.signLedgerRecord(proposal, signer(owner)));
     const accepted = ok(
-      Ledger.extendLedger(view, [original], { head: Ledger.hashRecordBytes(original), length: 2 })
+      Ledger.extendLedger(view, [original], { head: Ledger.hashRecordBytes(original), length: 3 })
     );
     expect(accepted.inspectState().devices.has(keyId(phone.raw))).toBe(true);
     o.append(owner, [7, 1, filled(21), filled(30, 72)]);
@@ -1158,8 +1189,8 @@ describe('authorized ordinary record preparation and signing', () => {
         })
       )
     ).toBe('wrong-parent');
-    expect(accepted.length).toBe(2);
-    expect(view.length).toBe(1);
+    expect(accepted.length).toBe(3);
+    expect(view.length).toBe(2);
   });
 });
 
@@ -1209,7 +1240,11 @@ it('submits prepared signed bytes through real SQLite and recovers without a liv
     const committed = await run(submitRecord(SubmissionFixture.anchor, produced), lostResponse);
     expect(committed).toEqual({ outcome: 'Committed', record: produced });
     expect(await run(resumeSubmission(SubmissionFixture.anchor))).toEqual(committed);
-    expect(remote.read()).toEqual([SubmissionFixture.genesis, produced]);
+    expect(remote.read()).toEqual([
+      SubmissionFixture.genesis,
+      SubmissionFixture.declaration,
+      produced,
+    ]);
   } finally {
     remote.db.close();
     rmSync(directory, { recursive: true, force: true });
@@ -1714,23 +1749,30 @@ describe('authenticated snapshot migration reproduction', () => {
         ).toMatchObject({ kind: 'conflict', length: fullView.length });
       }
     };
-    const zero = ok(o.verify());
+    const genesisOnly = o.records.slice(0, 1);
+    const zero = ok(
+      Ledger.verifyLedger({
+        anchor: o.anchor,
+        records: genesisOnly,
+        checkpoint: checkpoint(genesisOnly),
+      })
+    );
     const zeroImported = ok(Snapshots.verifyLedgerSnapshot(endorsed(zero)));
     expect(zeroImported.historyStart).toBe(0);
     compareAtPoint(zero, zeroImported);
     conflictAtPoint(zero);
-    const zeroSuffix = o.append(owner, o.join(bob, 11));
-    const zeroAdvanced = ok(Ledger.extendLedger(zeroImported, [zeroSuffix], checkpoint(o.records)));
+    const zeroSuffix = [o.records[1]!, o.append(owner, o.join(bob, 11))];
+    const zeroAdvanced = ok(Ledger.extendLedger(zeroImported, zeroSuffix, checkpoint(o.records)));
     expect(zeroAdvanced.historyStart).toBe(0);
     compareAtPoint(ok(o.verify()), zeroAdvanced);
     o.append(owner, [3, id(11), 1]);
     const full = ok(o.verify()),
       imported = ok(Snapshots.verifyLedgerSnapshot(endorsed(full)));
-    expect(imported.historyStart).toBe(2);
+    expect(imported.historyStart).toBe(3);
     compareAtPoint(full, imported);
     const local = ok(Snapshots.comparisonNote(imported, owner.publicKey));
     const remote = ok(Snapshots.comparisonNote(full, bob.publicKey));
-    expect(imported.length).toBe(3);
+    expect(imported.length).toBe(4);
     expect(local.length).toBe(imported.length);
     expect(ok(Snapshots.compareNotes(local, remote))).toMatchObject({
       kind: 'agree',
@@ -1772,8 +1814,8 @@ describe('authenticated snapshot migration reproduction', () => {
     }
     const suffix = o.append(owner, [7, 1, filled(21), filled(22, 72)]);
     const extended = ok(Ledger.extendLedger(imported, [suffix], checkpoint(o.records)));
-    expect(ok(Snapshots.comparisonNote(extended, owner.publicKey)).length).toBe(4);
-    expect(extended.historyStart).toBe(2);
+    expect(ok(Snapshots.comparisonNote(extended, owner.publicKey)).length).toBe(5);
+    expect(extended.historyStart).toBe(3);
     compareAtPoint(ok(o.verify()), extended);
     conflictAtPoint(ok(o.verify()));
     expect(
@@ -1788,14 +1830,14 @@ describe('authenticated snapshot migration reproduction', () => {
       data = endorsed(view),
       imported = ok(Snapshots.verifyLedgerSnapshot(data));
     expect(imported.verification).toBe('endorsed-snapshot');
-    expect(imported.historyStart).toBe(1);
-    expect(imported.length).toBe(2);
+    expect(imported.historyStart).toBe(2);
+    expect(imported.length).toBe(3);
     expect(Result.isFailure(Ledger.requireLedgerContinuation(genesis, imported))).toBe(true);
     expect(Result.isSuccess(Ledger.requireLedgerContinuation(view, imported))).toBe(true);
     const suffix = o.append(owner, [7, 1, filled(21), filled(22, 72)]);
     const extended = ok(Ledger.extendLedger(imported, [suffix], checkpoint(o.records)));
-    expect(extended.length).toBe(3);
-    expect(extended.historyStart).toBe(1);
+    expect(extended.length).toBe(4);
+    expect(extended.historyStart).toBe(2);
     expect(Result.isSuccess(Ledger.requireLedgerContinuation(imported, extended))).toBe(true);
     const longer = org();
     longer.append(owner, longer.join(bob, 11));
@@ -2079,7 +2121,7 @@ describe('public admission consent and ordinary intent', () => {
     const record = await run(Commands.signLedgerRecord(prepared, owner.ledgerSigner));
     expect(record).toEqual(signed([view.head.toBytes(), owner.pk, o.join(bob, 11)], owner));
     const next = ok(
-      Ledger.extendLedger(view, [record], { head: Ledger.hashRecordBytes(record), length: 2 })
+      Ledger.extendLedger(view, [record], { head: Ledger.hashRecordBytes(record), length: 3 })
     );
     expect(next.inspectState().members.has(keyId(id(11)))).toBe(true);
     expect(next.inspectState().devices.get(keyId(bob.raw))?.deviceId.equals(bob.deviceId)).toBe(
@@ -2218,7 +2260,7 @@ describe('public admission consent and ordinary intent', () => {
     const next = ok(
       Ledger.extendLedger(view, [signedRole], {
         head: Ledger.hashRecordBytes(signedRole),
-        length: 3,
+        length: 4,
       })
     );
     expect(next.inspectState().members.get(keyId(id(11)))?.role).toBe('guest');
@@ -2236,9 +2278,9 @@ describe('public admission consent and ordinary intent', () => {
         Admission.prepareLedgerCommand(view, ownerId, {
           _tag: 'RemoveMember',
           membershipId: member,
-        } as unknown as Admission.LedgerCommand)
+        })
       )
-    ).toBe('invalid-operation');
+    ).toBe('accepted');
     expect(
       code(
         Admission.prepareLedgerCommand(view, ownerId, {
@@ -2257,7 +2299,7 @@ describe('public admission consent and ordinary intent', () => {
       ok(
         Ledger.extendLedger(view, [transferred], {
           head: Ledger.hashRecordBytes(transferred),
-          length: 3,
+          length: 4,
         })
       )
         .inspectState()
@@ -2267,7 +2309,7 @@ describe('public admission consent and ordinary intent', () => {
       Result.isFailure(
         Ledger.extendLedger(next, [transferred], {
           head: Ledger.hashRecordBytes(transferred),
-          length: 4,
+          length: 5,
         })
       )
     ).toBe(true);
@@ -2302,7 +2344,7 @@ describe('public admission consent and ordinary intent', () => {
         signed([view.head.toBytes(), owner.pk, o.device(target, kindTag(kind))], owner)
       );
       const admitted = ok(
-        Ledger.extendLedger(view, [record], { head: Ledger.hashRecordBytes(record), length: 2 })
+        Ledger.extendLedger(view, [record], { head: Ledger.hashRecordBytes(record), length: 3 })
       );
       expect(admitted.inspectState().devices.get(keyId(target.raw))?.kind).toBe(kind);
       const removal = await run(
@@ -2319,7 +2361,7 @@ describe('public admission consent and ordinary intent', () => {
       const revoked = ok(
         Ledger.extendLedger(admitted, [removal], {
           head: Ledger.hashRecordBytes(removal),
-          length: 3,
+          length: 4,
         })
       );
       expect(revoked.inspectState().devices.has(keyId(target.raw))).toBe(false);
@@ -2362,11 +2404,11 @@ describe('public admission consent and ordinary intent', () => {
   it('writes the checkpoint at position 129 and refuses any other record there', async () => {
     const o = org();
     o.append(owner, o.device(recovery, 2));
-    for (let epoch = 1; epoch <= 127; epoch++)
+    for (let epoch = 1; epoch <= 126; epoch++)
       o.append(owner, [7, epoch, filled(epoch + 100), filled(1, 72)]);
     const view = ok(o.verify());
     expect(view.length).toBe(129);
-    const publish = [7, 128, filled(250), filled(1, 72)];
+    const publish = [7, 127, filled(250), filled(1, 72)];
     const blocked = o.append(owner, publish);
     const refused = o.verify();
     expect(Result.isFailure(refused) && refused.failure).toMatchObject({
@@ -2410,7 +2452,7 @@ describe('public admission consent and ordinary intent', () => {
     expect(next.inspectState()).toEqual(view.inspectState());
     o.records.push(new Uint8Array(checkpointed));
     o.append(owner, publish);
-    expect(ok(o.verify()).inspectState().epoch.number).toBe(128);
+    expect(ok(o.verify()).inspectState().epoch.number).toBe(127);
     const misplaced = await signBody(
       next,
       Admission.prepareLedgerCommand(next, owner.deviceId, { _tag: 'Checkpoint' })
@@ -2515,7 +2557,9 @@ describe('retained verified state', () => {
       const stale = new Uint8Array(saved.bytes);
       expect(stale[1]).toBe(7);
       stale[1] = version;
-      expect(code(Ledger.restoreVerifiedState({ ...saved, bytes: stale }))).toBe('unknown-version');
+      expect(code(Ledger.restoreVerifiedState({ ...saved, bytes: stale }))).toBe(
+        version > 7 ? 'upgrade-required' : 'unknown-version'
+      );
     }
   });
 
@@ -2996,7 +3040,7 @@ describe('independent member removal', () => {
         expect(ok(Ledger.contentPermissions(view, publicKey(key))).mayWriteDocument).toBe(false);
       }
       expect(ok(Ledger.contentPermissions(view, publicKey(owner))).maySealNewContent).toBe(true);
-      expect(view.inspectState().capabilities).toEqual([1]);
+      expect(view.inspectState().capabilities).toEqual([1, 2]);
     }
     expect(comparable(before)).not.toEqual(comparable(removed));
     // Rotation remains a separate management action and clears only the reminder.
@@ -3027,9 +3071,14 @@ describe('independent member removal', () => {
 
   it('requires a prior capability, rejects Owner/missing targets and non-management devices', () => {
     const undeclared = org();
+    undeclared.records.splice(1);
     undeclared.append(owner, undeclared.join(bob, 11));
     undeclared.append(owner, [10, id(11)]);
-    expect(code(undeclared.verify())).toBe('invalid-operation');
+    const refused = undeclared.verify();
+    expect(Result.isFailure(refused) && refused.failure).toMatchObject({
+      code: 'invalid-operation',
+      position: 1,
+    });
     for (const target of [id(10), id(99)]) {
       const o = removable();
       o.append(owner, [10, target]);
@@ -3156,7 +3205,8 @@ describe('capability 2 control-plane recovery', () => {
       'reused',
     ] as const) {
       const o = org();
-      if (scenario !== 'undeclared') o.append(owner, [9, [2]]);
+      if (scenario === 'undeclared') o.records.splice(1);
+      else o.append(owner, [9, [2]]);
       o.append(owner, o.join(bob, 11));
       o.append(owner, [3, id(11), 1]);
       o.append(owner, o.device(machine, 1));
@@ -3314,9 +3364,14 @@ describe('capability 2 control-plane recovery', () => {
     expect(code(apply(o.device(keys(157), 0)))).toBe('device-quota-exceeded');
     expect(code(apply([7, 1, filled(21), filled(22, 72)]))).toBe('accepted');
     const legacy = org();
+    legacy.records.splice(1);
     for (let index = 0; index < 33; index++)
       legacy.append(owner, legacy.device(keys(30 + index), 0));
-    expect(ok(legacy.verify()).inspectState().devices.size).toBe(34);
+    const refused = legacy.verify();
+    expect(Result.isFailure(refused) && refused.failure).toMatchObject({
+      code: 'invalid-operation',
+      position: 1,
+    });
   });
 
   it('keeps more than 32 abandonment links in current-only snapshot and retained byte tables', () => {

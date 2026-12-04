@@ -1346,8 +1346,7 @@ async function renderTodayDay(lines: string) {
     )
   );
   const rows = () => store.getSnapshot().visible.map((node) => [node.text, node.todo]);
-  const row = (index: number) =>
-    surface.querySelectorAll<HTMLElement>('[data-today-node]')[index]!;
+  const row = (index: number) => surface.querySelectorAll<HTMLElement>('[data-today-node]')[index]!;
   const bar = () => surface.querySelector<HTMLElement>('[role="toolbar"]');
   const barButton = (label: string) =>
     [...(bar()?.querySelectorAll('button') ?? [])].find(
@@ -1813,21 +1812,45 @@ describe('Today block selection on the surface', () => {
     }
   });
 
-  it('pasting lines over a block selection turns this workspace’s conversation links into mentions', async () => {
+  it('pasting lines over a block selection turns this workspace’s deep links and conversation URLs into mentions', async () => {
     const ctx = await setup();
     ctx.controller.workspaceId = 'ws1';
+    ctx.controller.workspaceSlug = 'acme';
     ctx.controller.selectBlocks(ctx.store, [ctx.ids[0]!]);
     // jsdom has no DataTransfer: a minimal clipboard with only plain text.
     const items: Record<string, string> = {
-      'text/plain': 'see lody://session/s1?workspace=ws1\nplain',
+      'text/plain':
+        'see lody://session/s1?workspace=ws1 and https://lody.ai/acme/sessions/s2\nother https://lody.ai/foreign/sessions/s3',
     };
     const event = new Event('paste', { cancelable: true }) as ClipboardEvent;
     Object.defineProperty(event, 'clipboardData', {
       value: { getData: (type: string) => items[type] ?? '' },
     });
     expect(ctx.controller.onBlockPaste(event)).toBe(true);
-    const pasted = ctx.store.getSnapshot().visible[1]!;
-    expect(pasted.mentions).toEqual([{ start: 4, kind: 'session', id: 's1' }]);
+    const firstPasted = ctx.store.getSnapshot().visible[1]!;
+    const secondPasted = ctx.store.getSnapshot().visible[2]!;
+    expect(firstPasted.mentions).toEqual([
+      { start: 4, kind: 'session', id: 's1' },
+      { start: 10, kind: 'session', id: 's2' },
+    ]);
+    expect(secondPasted.mentions).toEqual([]);
+    expect(secondPasted.text).toBe('other https://lody.ai/foreign/sessions/s3');
+
+    // Cmd/Ctrl+Shift+V keeps conversation links as plain text.
+    ctx.controller.selectBlocks(ctx.store, [ctx.ids[0]!]);
+    const plainEvent = new Event('paste', { cancelable: true }) as ClipboardEvent;
+    Object.defineProperty(plainEvent, 'shiftKey', { value: true });
+    Object.defineProperty(plainEvent, 'metaKey', { value: true });
+    Object.defineProperty(plainEvent, 'clipboardData', {
+      value: {
+        getData: (type: string) =>
+          type === 'text/plain' ? 'https://lody.ai/acme/sessions/s9' : '',
+      },
+    });
+    expect(ctx.controller.onBlockPaste(plainEvent)).toBe(true);
+    const plainPasted = ctx.store.getSnapshot().visible[1]!;
+    expect(plainPasted.mentions).toEqual([]);
+    expect(plainPasted.text).toBe('https://lody.ai/acme/sessions/s9');
     ctx.controller.dispose();
     ctx.surface.remove();
   });
@@ -2735,9 +2758,7 @@ describe('Today links and embeds', () => {
     await press(ctx.row(0).querySelector('[data-today-link]')!.parentElement!);
     const editor = ctx.row(0).querySelector<HTMLElement>('[contenteditable]')!;
     expect(editor.querySelector('[data-today-mention]')).not.toBeNull();
-    expect(
-      todayLinkRanges(editor).map(({ range, href }) => [range.toString(), href])
-    ).toEqual([
+    expect(todayLinkRanges(editor).map(({ range, href }) => [range.toString(), href])).toEqual([
       ['www.notion.so/page', 'https://www.notion.so/page'],
       ['https://x.com/a/status/1', 'https://x.com/a/status/1'],
     ]);

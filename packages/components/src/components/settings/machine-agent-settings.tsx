@@ -65,8 +65,16 @@ import {
 } from '@/lib/machine-lifecycle-api';
 import { useOrganization } from '@/hooks/useOrganization';
 import { useStableSession } from '@/hooks/useStableSession';
+import { useCloudAction } from '@lody/platform/react';
+import type { CloudMachineShape } from '@lody/cloud-api';
 import { presumedOnlineMachineIdsAtom } from '@/atoms/presence';
-import { useOnlineMachineIds } from '@/hooks/use-machine-online-status';
+import { cloudMachinesDeveloperGateAtom } from '@/atoms/settings';
+import { useOnlineMachineIds, useRealOnlineMachineIds } from '@/hooks/use-machine-online-status';
+import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
+import {
+  useCloudMachineDeveloperAccess,
+  useWorkspaceCloudMachines,
+} from '@/hooks/use-workspace-cloud-machines';
 import { useConvexErrorMessage } from '@/hooks/use-convex-error-message';
 import { formatSessionTabSearch } from '@/lib/session-tab-url';
 import { useMachineMonitor } from '@/hooks/use-machine-monitor';
@@ -504,7 +512,19 @@ export function MachineAgentSettings({
   useMachineFlockAgentConfigsForMachineIds(visibleMachineIdsForAgentConfigs);
   const localMachineId = useAtomValue(localMachineIdAtom);
   const onlineMachineIds = useOnlineMachineIds();
+  const realOnlineMachineIds = useRealOnlineMachineIds();
   const presumedOnlineMachineIds = useAtomValue(presumedOnlineMachineIdsAtom);
+  const { machinesById: cloudMachinesById, wakingMachineIds: wakingCloudMachineIds } =
+    useWorkspaceCloudMachines();
+  const cloudMachinesDeveloperGate = useAtomValue(cloudMachinesDeveloperGateAtom);
+  const { access: cloudMachineWorkspaceAccess } = useCloudMachineDeveloperAccess({
+    enabled: mode === 'machines' && cloudMachinesDeveloperGate,
+    workspaceId,
+  });
+  const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
+  const sleepCloudMachineAction = useCloudAction(cloudOperations.cloudMachines.sleep);
+  const updateCloudMachineSpecAction = useCloudAction(cloudOperations.cloudMachines.updateSpec);
+  const removeCloudMachineAction = useCloudAction(cloudOperations.cloudMachines.remove);
 
   const allConfigs = useAtomValue(getAllAgentConfigAtom);
   const allSetups = useAtomValue(getAllProviderSetupsAtom);
@@ -867,6 +887,45 @@ export function MachineAgentSettings({
       .sort((left, right) => left.createdAt - right.createdAt);
   }, [allSetups, resolvedSelectedMachine]);
 
+  const handleWakeCloudMachine = useCallback(
+    async (lodyMachineId: string) => {
+      await ensureCloudMachineAwake(lodyMachineId, { reason: 'manual', force: true });
+    },
+    [ensureCloudMachineAwake]
+  );
+
+  const handleSleepCloudMachine = useCallback(
+    async (lodyMachineId: string) => {
+      if (!workspaceId) return;
+      await sleepCloudMachineAction({ workspaceId, lodyMachineId });
+    },
+    [sleepCloudMachineAction, workspaceId]
+  );
+
+  const handleUpdateCloudMachineSpec = useCallback(
+    async (lodyMachineId: string, shape: CloudMachineShape) => {
+      if (!workspaceId) return;
+      await updateCloudMachineSpecAction({
+        workspaceId,
+        lodyMachineId,
+        shape,
+        restartNow: true,
+      });
+    },
+    [updateCloudMachineSpecAction, workspaceId]
+  );
+
+  const handleRemoveCloudMachine = useCallback(
+    async (lodyMachineId: string) => {
+      if (!workspaceId) return;
+      await removeCloudMachineAction({ workspaceId, lodyMachineId });
+      if (resolvedSelectedMachine?.id === lodyMachineId) {
+        onSelectedMachineChange(null);
+      }
+    },
+    [onSelectedMachineChange, removeCloudMachineAction, resolvedSelectedMachine?.id, workspaceId]
+  );
+
   const actions = useMachineActions({
     currentUserId,
     localMachineId,
@@ -948,6 +1007,30 @@ export function MachineAgentSettings({
   const isOwn = resolvedSelectedMachine ? isOwnMachine(resolvedSelectedMachine) : false;
   const selectedIsOnline =
     !!resolvedSelectedMachine && presumedOnlineMachineIds.has(resolvedSelectedMachine.id);
+  const selectedRealIsOnline =
+    !!resolvedSelectedMachine && realOnlineMachineIds.has(resolvedSelectedMachine.id);
+  const selectedCloudMachine = resolvedSelectedMachine
+    ? (cloudMachinesById.get(resolvedSelectedMachine.id) ?? null)
+    : null;
+  const selectedIsCloudWaking =
+    !!resolvedSelectedMachine && wakingCloudMachineIds.has(resolvedSelectedMachine.id);
+  const selectedCloudMachineControlsEnabled =
+    cloudMachinesDeveloperGate && (isOwn || canManageOthers);
+  const selectedEffectiveRpcOnline =
+    selectedIsOnline && (!selectedCloudMachine || selectedRealIsOnline);
+  const cloudMachineDetailProps = selectedCloudMachine
+    ? {
+        cloudMachine: selectedCloudMachine,
+        cloudMachineControlsEnabled: selectedCloudMachineControlsEnabled,
+        cloudAllowedShapes: cloudMachineWorkspaceAccess?.allowedShapes,
+        isRealOnline: selectedRealIsOnline,
+        isCloudWaking: selectedIsCloudWaking,
+        onWakeCloudMachine: handleWakeCloudMachine,
+        onSleepCloudMachine: handleSleepCloudMachine,
+        onUpdateCloudMachineSpec: handleUpdateCloudMachineSpec,
+        onRemoveCloudMachine: handleRemoveCloudMachine,
+      }
+    : undefined;
   const ownerName = resolvedSelectedMachine
     ? (machineOwnerMap.get(
         accessByMachineId.get(resolvedSelectedMachine.id)?.ownerUserId ??
@@ -983,18 +1066,18 @@ export function MachineAgentSettings({
   );
   const selectedLifecycleCapability = useMachineLifecycleCapability({
     machineId: resolvedSelectedMachine?.id ?? null,
-    enabled: selectedCanManageLifecycle && selectedIsOnline,
+    enabled: selectedCanManageLifecycle && selectedEffectiveRpcOnline,
     onUpdateStatus: receiveManagedUpdate,
     supportsUpdateStatus: selectedSupportsManagedUpdates,
   });
   const selectedCanRemoteRestart =
     selectedCanManageLifecycle &&
-    selectedIsOnline &&
+    selectedEffectiveRpcOnline &&
     selectedLifecycleCapability?.canRemoteRestart === true;
   const selectedCanRemoteUpgrade =
     selectedSupportsManagedUpdates &&
     selectedCanManageLifecycle &&
-    selectedIsOnline &&
+    selectedEffectiveRpcOnline &&
     selectedLifecycleCapability?.canRemoteUpgrade === true;
   const selectedLatestVersion = newerReleaseForMachine(
     resolvedSelectedMachine?.cliVersion,
@@ -1010,7 +1093,7 @@ export function MachineAgentSettings({
   const machineMonitor = useMachineMonitor({
     machineId: resolvedSelectedMachine?.id ?? null,
     enabled: mode !== 'agents',
-    online: selectedIsOnline,
+    online: selectedEffectiveRpcOnline,
   });
   const monitorSessionMetas = useMemo(() => Object.values(sessionMetaCache), [sessionMetaCache]);
   const openMonitorSession = useCallback(
@@ -1691,6 +1774,7 @@ export function MachineAgentSettings({
           <div {...stylex.props(styles.column, styles.clip)}>
             <MachineDetailPane
               {...restoreIdentityProps}
+              {...cloudMachineDetailProps}
               key={resolvedSelectedMachine.id}
               mode="devices"
               readOnly={!isOwn}
@@ -1914,7 +1998,11 @@ export function MachineAgentSettings({
         pingLatencyMs={pingLatencyByMachineId[item.machine.id] ?? null}
         pinging={pingingMachineIds.has(item.machine.id)}
         onPing={
-          item.isOwn && item.isOnline ? () => void handleInlinePing(item.machine.id) : undefined
+          item.isOwn &&
+          item.isOnline &&
+          (!cloudMachinesById.has(item.machine.id) || realOnlineMachineIds.has(item.machine.id))
+            ? () => void handleInlinePing(item.machine.id)
+            : undefined
         }
         onOpen={() => selectDesktopMachine(item.machine.id)}
       />
@@ -1930,6 +2018,7 @@ export function MachineAgentSettings({
           {resolvedSelectedMachine ? (
             <MachineDetailPane
               {...restoreIdentityProps}
+              {...cloudMachineDetailProps}
               key={resolvedSelectedMachine.id}
               mode="devices"
               machine={resolvedSelectedMachine}
@@ -1990,6 +2079,7 @@ export function MachineAgentSettings({
           {header}
           <MachineDetailPane
             {...restoreIdentityProps}
+            {...cloudMachineDetailProps}
             key={resolvedSelectedMachine.id}
             mode="devices"
             readOnly={!isOwn}

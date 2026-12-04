@@ -32,6 +32,7 @@ import {
   InstalledKeyError,
   LedgerFeed,
   VerifiedLedger,
+  upgradeHaltOf,
   abandonWorkspaceRecovery,
   makeWorkspaceRecovery,
   type WorkspaceRecoveryInput
@@ -46,13 +47,14 @@ import {
   exportVerifiedState,
   hashRecordBytes,
   ledgerStateDigest,
-  prepareLedgerCommand,
+  checkLedgerCommand,
   hasVerifiedCheckpoint,
   restoreVerifiedState,
   getCommittedEpochStagingKey,
   verifyLedgerEffect,
   extendLedgerEffect,
   signExecutionIntent,
+  signWriterPrefix,
   type RetainedLedgerState
 } from '@lody/e2ee-core/protocol'
 import {
@@ -136,6 +138,7 @@ export class DesktopE2eeRuntimeError extends Data.TaggedError('DesktopE2eeRuntim
     | 'device_revoked'
     | 'missing-binding'
     | 'conflict'
+    | 'upgrade-required'
   readonly retryAt?: number
 }> {}
 const fail = (code: DesktopE2eeRuntimeError['code'], retryAt?: number) =>
@@ -285,7 +288,9 @@ function restoreOrigin(value: SavedOrigin) {
     length: value.length,
     stateDigest: Result.getOrThrow(Bytes.recordHash(unhex(value.digest)))
   }
-  if (Result.isFailure(restoreVerifiedState(state))) throw fail('corrupt')
+  const restored = restoreVerifiedState(state)
+  if (Result.isFailure(restored))
+    throw fail(restored.failure.code === 'upgrade-required' ? 'upgrade-required' : 'corrupt')
   return { kind: 'retained' as const, state, offset: value.offset }
 }
 type ObservedCheckpoint = NonNullable<Parameters<E2eeWorkspaceRuntime['open']>[1]>
@@ -355,6 +360,11 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
         memberApprovals: ReturnType<typeof makeDesktopMemberApprovals>
         status: () => Effect.Effect<E2eeRuntimeStatus, unknown>
         ledgerView: () => Effect.Effect<E2eeRuntimeLedgerView, unknown>
+        /** The position-1 declaration or due checkpoint this device must append first, or null. */
+        writerPrefix: () => Effect.Effect<
+          { workspaceId: string; requestId: string; recordHex: string } | null,
+          unknown
+        >
         prepareKeyDelivery: (
           recipient: string,
           mailbox: (signal: AbortSignal) => KeyMailbox['Service']
@@ -796,7 +806,20 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
         )
         let feed: LedgerFeed['Service']
         if (Result.isSuccess(cached)) feed = cached.success
-        else {
+        else if (
+          cached.failure instanceof DesktopE2eeRuntimeError &&
+          cached.failure.code === 'upgrade-required'
+        ) {
+          if (cachedScope) yield* Scope.close(cachedScope, Exit.void)
+          const saved = JSON.parse(String(cache.origin)) as SavedOrigin
+          yield* pins.upgradeRequired
+            .record({
+              position: saved.length - 1,
+              head: Result.getOrThrow(Bytes.recordHash(unhex(saved.head)))
+            })
+            .pipe(Effect.mapError(pinFailure))
+          return yield* cached.failure
+        } else {
           if (cachedScope) yield* Scope.close(cachedScope, Exit.void)
           compactedAt = initialCount
           // Cache is disposable; prove the original history and pin before replacing it.
@@ -1681,14 +1704,10 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             )
           )
           if (Result.isFailure(accepted)) {
-            if (
-              accepted.failure.code === 'upgrade-required' &&
-              accepted.failure.position !== undefined
-            ) {
-              upgradeRequiredAt = accepted.failure.position
-              yield* pins.upgradeRequired
-                .record(Math.max(1, accepted.failure.position))
-                .pipe(Effect.mapError(pinFailure))
+            const halt = upgradeHaltOf(accepted.failure)
+            if (halt) {
+              upgradeRequiredAt = halt.position
+              yield* pins.upgradeRequired.record(halt).pipe(Effect.mapError(pinFailure))
               return yield* status()
             }
             return yield* accepted.failure
@@ -1768,7 +1787,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
               machineId: entry.machineId ?? null,
               self: key === ownKey,
               mayRevoke: Result.isSuccess(
-                prepareLedgerCommand(view, Result.getOrThrow(Bytes.deviceId(device.deviceId)), {
+                checkLedgerCommand(view, Result.getOrThrow(Bytes.deviceId(device.deviceId)), {
                   _tag: 'RevokeDevice',
                   target: entry.deviceId
                 })
@@ -1952,6 +1971,17 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           memberApprovals,
           status,
           ledgerView,
+          writerPrefix: () =>
+            Effect.gen(function* () {
+              const record = yield* signWriterPrefix(yield* verified.current(), device.ledgerSigner)
+              return record
+                ? {
+                    workspaceId,
+                    requestId: `prefix-${randomUUID()}`,
+                    recordHex: hex(record)
+                  }
+                : null
+            }),
           ingest,
           observe,
           seal,
@@ -2266,6 +2296,9 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             entry.personalPairing.preview(requestHex)
           )
         ),
+      /** The record that must precede any directly signed admission (formats-v1 §4.5), or null. */
+      prepareWriterPrefix: (workspaceId: string) =>
+        run(Effect.flatMap(openWorkspace(workspaceId), (entry) => entry.writerPrefix())),
       preparePersonalAdmission: (workspaceId: string, requestHex: string) =>
         run(
           Effect.flatMap(openWorkspace(workspaceId), (entry) =>

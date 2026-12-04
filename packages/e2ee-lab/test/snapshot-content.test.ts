@@ -3,7 +3,7 @@ import Database from 'better-sqlite3';
 import { Deferred, Effect, Exit, Fiber, Result, Scope } from 'effect';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { setEd25519WasmEnabled } from '@lody/e2ee-core/internal';
-import { xwingPk } from './ledger-fixture';
+import { withInitialDeclaration, xwingPk } from './ledger-fixture';
 import { StreamsClient } from '@loro-dev/streams-client';
 import { Bytes } from '@lody/e2ee-core';
 import {
@@ -304,6 +304,7 @@ describe('on the Web Crypto fallback (no WebAssembly verifier)', () => {
                   checkpoint: { head: hashRecordBytes(genesis.record), length: 1 },
                 })
               );
+              view = (yield* withInitialDeclaration(view, owner.deviceId, owner.ledgerSigner)).view;
               const companion = yield* generateDevice();
               const consent = yield* prepareDeviceAdmission({
                 genesis: genesis.genesis,

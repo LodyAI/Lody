@@ -25,9 +25,7 @@ import { eventRefs } from '../../plugins/session-events';
 import { messageSubmitted } from '../../plugins/session-events';
 import { registerPluginDraftComposer } from '../../plugins/workspace-navigation';
 import { SessionMetaIdentityMarker } from './automation/session-meta-identity-marker';
-import {
-  setSessionChatInputTextDraft,
-} from '../../lib/session-text-draft-cache';
+import { setSessionChatInputTextDraft } from '../../lib/session-text-draft-cache';
 export { setSessionChatInputTextDraft };
 
 import { McpDefaultsRecovery } from '../chat/mcp-defaults-recovery';
@@ -152,7 +150,11 @@ import type {
   AcpConfigOptionSelector,
   AcpConfigOptionValue,
 } from '@/components/shared/acp-selector-options';
-import { currentWorkspaceIdAtom, mobileKeyboardActionAtom } from '@/atoms';
+import {
+  currentWorkspaceIdAtom,
+  currentWorkspaceSlugAtom,
+  mobileKeyboardActionAtom,
+} from '@/atoms';
 import { getAllAgentConfigAtom } from '@/atoms';
 import { getDroppedFileLocalPath, toPathMentionInsertion } from '@/lib/dropped-local-path';
 import { isImeComposingKeyboardEvent } from '@/lib/ime';
@@ -184,8 +186,7 @@ import {
   shouldSubmitOnEnterForMobileKeyboardAction,
 } from '@/lib/mobile-keyboard-action';
 import { selectPastedClipboardFiles, splitImageAndFileAttachments } from '@/lib/file-drop';
-import { isPlainLinkPasteShortcut, parseAppSessionUrl } from '@/lib/session-app-url';
-import { readPastedSessionLink } from '@/lib/session-deep-link';
+import { isPlainLinkPasteShortcut, readPastedWorkspaceSessionLink } from '@/lib/session-app-url';
 import { learnAgentStartDefaults } from '@/lib/local-storage-cache';
 import { useAgentPermissionDefault } from '@/hooks/use-agent-permission-default';
 import {
@@ -892,6 +893,7 @@ export const SessionChatInputArea = memo(
     );
     const numberFormatter = useMemo(() => new Intl.NumberFormat(intlLocale), [intlLocale]);
     const workspaceId = useAtomValue(currentWorkspaceIdAtom) as WorkspaceId | null;
+    const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
     useMemo(() => {
       if (workspaceId) hydrateSessionDraft(workspaceId, session.id);
     }, [workspaceId, session.id]);
@@ -1858,7 +1860,7 @@ export const SessionChatInputArea = memo(
 
         // Cmd/Ctrl+Shift+V keeps a conversation URL as a plain link.
         const sessionUrl = text
-          ? (readPastedSessionLink(text, workspaceId) ?? parseAppSessionUrl(text))
+          ? readPastedWorkspaceSessionLink(text, { workspaceId, workspaceSlug })
           : null;
         if (sessionUrl) {
           if (isPlainLinkPasteShortcut(event)) {
@@ -1928,6 +1930,7 @@ export const SessionChatInputArea = memo(
         insertSessionMention,
         isArchived,
         workspaceId,
+        workspaceSlug,
         postHog,
         t,
       ]

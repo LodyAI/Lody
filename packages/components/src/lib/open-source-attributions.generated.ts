@@ -9412,7 +9412,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       homepage: 'https://loro.dev',
       description:
         'Loro CRDTs is a high-performance CRDT framework that makes your app state synchronized, collaborative and maintainable effortlessly.',
-      versions: ['1.19.1'],
+      versions: ['1.20.0'],
     },
     {
       id: 'pkg-loro-mirror-mit',

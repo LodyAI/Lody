@@ -327,12 +327,15 @@ describe('initial capability declaration', () => {
 });
 
 describe('checkpoint positions', () => {
-  for (const race of [false, true])
+  for (const mode of ['execute', 'race', 'direct'] as const)
     it(
-      race
+      mode === 'race'
         ? 'adopts the checkpoint another writer appended at 129 before signing its own record'
-        : 'appends the due checkpoint at 129, acknowledges it, then signs its own record',
+        : mode === 'direct'
+          ? 'a host that signs directly appends the due 129 checkpoint through appendDuePrefix first'
+          : 'appends the due checkpoint at 129, acknowledges it, then signs its own record',
       async () => {
+        const race = mode === 'race';
         const { WorkspaceControl, LedgerSubmission } = await import('@lody/e2ee-core');
         const { DeviceIdentity, LedgerSync } = await import('@lody/e2ee-core/services');
         const { Layer } = await import('effect');
@@ -401,10 +404,24 @@ describe('checkpoint positions', () => {
           Effect.scoped(
             Effect.gen(function* () {
               const control = yield* WorkspaceControl;
-              const result = yield* control.execute({
-                _tag: 'RevokeDevice',
-                target: f.phone.deviceId,
-              });
+              const revoke = { _tag: 'RevokeDevice', target: f.phone.deviceId } as const;
+              if (mode === 'direct') {
+                expect(
+                  Result.isSuccess(P.checkLedgerCommand(view(), f.owner.deviceId, revoke))
+                ).toBe(true);
+                const early = P.prepareLedgerCommand(view(), f.owner.deviceId, revoke);
+                expect(Result.isFailure(early) && early.failure.code).toBe('invalid-operation');
+                const ready = yield* control.appendDuePrefix();
+                expect(ready.length).toBe(130);
+                records.push(
+                  yield* P.signLedgerRecord(
+                    ok(P.prepareLedgerCommand(ready, f.owner.deviceId, revoke)),
+                    f.owner.ledgerSigner
+                  )
+                );
+                return;
+              }
+              const result = yield* control.execute(revoke);
               expect(result.outcome).toBe('Committed');
             })
           ).pipe(Effect.provide(layer))

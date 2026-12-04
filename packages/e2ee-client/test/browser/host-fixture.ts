@@ -502,7 +502,25 @@ export async function boot(
       // published instead of signing the same body again.
       records = localStorage.getItem('remote-records')
         ? JSON.parse(localStorage.getItem('remote-records')!).map(fromHex)
-        : [genesis.record];
+        : [
+            genesis.record,
+            yield* signLedgerRecord(
+              Result.getOrThrow(
+                prepareLedgerCommand(
+                  Result.getOrThrow(
+                    verifyLedger({
+                      anchor: genesis.genesis,
+                      records: [genesis.record],
+                      checkpoint: { head: hashRecordBytes(genesis.record), length: 1 },
+                    })
+                  ),
+                  Result.getOrThrow(Bytes.deviceId(ownerLedger.deviceId)),
+                  { _tag: 'DeclareCapabilities', capabilities: [1, 2] }
+                )
+              ),
+              ownerLedger
+            ),
+          ];
       if (!localStorage.getItem('remote-records')) retain();
       offer = {
         version: 1,
@@ -1679,7 +1697,7 @@ export async function invoke(action: string) {
           case 'forkBeforeApproval':
           case 'addMachine': {
             const machineId = action === 'forkBeforeApproval' ? 'fork-machine' : 'fixture-machine';
-            if (action === 'forkBeforeApproval') records = records.slice(0, 1);
+            if (action === 'forkBeforeApproval') records = records.slice(0, 2);
             const machine = yield* importBrowserDevice({
               signingPrivate: new Uint8Array(32).fill(12),
               encryptionPrivate: new Uint8Array(32).fill(13),

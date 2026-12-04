@@ -38,7 +38,7 @@
   ([continuations](../../../../../.agents/notes/implemented/architecture/2026-10-31-e2ee-shared-member-derivation.md#inbox-result-continuations)).
 - An ingest `upgrade-required` records the durable core halt; the runtime still opens and reports
   it in `status`; execution, RPC, bindings, intent signing and keys refuse (`e2ee_upgrade_required`)
-  and running turns lose `isCurrent()` until an upgraded client verifies past it (formats-v1 §4.5).
+  and running turns are cancelled until an upgraded client verifies the halting record (formats-v1 §4.5).
 - Retain originals before feed/pin. Pin before compaction, attempted every
   64 records; its failures only warn. Retired cache cleanup must fail closed.
 - Iroh and Streams receivers share journal claims and live write completions, registered before

@@ -212,7 +212,7 @@ describe('independently qualified snapshot origin with durable exact suffix', ()
           const feed = yield* makeSqliteSnapshotLedgerFeed(config);
           const before = yield* feed.current();
           expect(before.view.verification).toBe('endorsed-snapshot');
-          expect(before.view.historyStart).toBe(1);
+          expect(before.view.historyStart).toBe(2);
           expect(before.bootstrap).toBe(false);
           const after = yield* feed.accept(f.page(), f.expected);
           expect(after.view.head.equals(f.next.head)).toBe(true);
@@ -259,7 +259,7 @@ describe('independently qualified snapshot origin with durable exact suffix', ()
       expect(report).toEqual({
         pid: expect.any(Number),
         offset: 'opaque/suffix',
-        length: 3,
+        length: 4,
         head: Buffer.from(f.next.head.toBytes()).toString('hex'),
         verification: 'endorsed-snapshot',
       });
@@ -453,7 +453,7 @@ describe('independently qualified snapshot origin with durable exact suffix', ()
               )
             )
           ).toBe(true);
-          expect((yield* feed.current()).view.length).toBe(2);
+          expect((yield* feed.current()).view.length).toBe(3);
         })
       );
     } finally {
@@ -479,7 +479,7 @@ describe('independently qualified snapshot origin with durable exact suffix', ()
           expect(Result.isFailure(yield* Effect.result(feed.accept(shrinking, f.expected)))).toBe(
             true
           );
-          expect((yield* feed.current()).view.length).toBe(2);
+          expect((yield* feed.current()).view.length).toBe(3);
           yield* feed.accept(f.page(), f.expected);
           f.f.append([7, 1, new Uint8Array(32).fill(91), new Uint8Array(72).fill(92)]);
           const next = f.f.view(),

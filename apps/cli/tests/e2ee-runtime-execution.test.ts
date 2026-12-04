@@ -89,6 +89,13 @@ import {
   testMachineInputSigner,
   wrapper,
 } from './e2ee-runtime-helpers';
+import {
+  createDeferred,
+  createSilentLogger,
+  inboxExecutionFixture,
+} from './session-execution-service-helpers';
+import { MachineRuntime } from '../src/lib/machine-runtime';
+import { MessageHandler } from '../src/lib/message-handler';
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
@@ -1449,7 +1456,7 @@ describe('machine execution authorization freshness', () => {
             _tag: 'Denied',
             reason: 'unavailable',
           });
-          expect((yield* runtime.status()).length).toBe(2);
+          expect((yield* runtime.status()).length).toBe(3);
           io.offline = false;
           io.respond = async () => {
             io.wall += 60_000;
@@ -1514,7 +1521,7 @@ describe('machine execution authorization freshness', () => {
               },
             },
           });
-          expect((yield* runtime.status()).length).toBe(2);
+          expect((yield* runtime.status()).length).toBe(3);
           expect(yield* gate.authorizeExecution('workspace', sender)).toMatchObject({
             _tag: 'Denied',
             reason: 'unavailable',
@@ -1553,12 +1560,10 @@ describe('machine execution authorization freshness', () => {
           const declaration = yield* signRaw(fixture.records.at(-1)!, [9, [3]]);
           const revocation = yield* signRaw(declaration, [5, fixture.owner.deviceId]);
           const newer = [...fixture.records, declaration, revocation];
-          // An in-flight turn authorized before the halt.
           const running = yield* gate.authorizeExecution('workspace', sender);
           expect(running._tag === 'Authorized' && running.isCurrent?.()).toBe(true);
           io.respond = async () => page(newer);
           expect(Result.isFailure(yield* Effect.result(gate.refreshLedger))).toBe(true);
-          // The halt stops the running turn and every outbound intent signature.
           expect(running._tag === 'Authorized' && running.isCurrent?.()).toBe(false);
           expect(
             yield* Effect.flip(
@@ -1569,7 +1574,6 @@ describe('machine execution authorization freshness', () => {
             _tag: 'Denied',
             reason: 'e2ee_upgrade_required',
           });
-          // The last verified view still lists the signer as active, yet nothing is authorized.
           const status = yield* runtime.status();
           expect(status.upgradeRequired).toBe(fixture.records.length);
           expect(status.length).toBe(fixture.records.length);
@@ -1612,6 +1616,76 @@ describe('machine execution authorization freshness', () => {
         })
       );
     } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('cancels the running Agent turn when an unsupported capability declaration halts the machine', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'execution-upgrade-cancel-'));
+    const started = createDeferred<void>();
+    const answer = createDeferred<{ stopReason: string }>();
+    const turns = inboxExecutionFixture(async () => {
+      started.resolve();
+      return await answer.promise;
+    });
+    const agentCancels: unknown[] = [];
+    turns.client.cancel = async (acpSessionId?: unknown) => {
+      agentCancels.push(acpSessionId);
+      answer.resolve({ stopReason: 'cancelled' });
+    };
+    const machine = new MachineRuntime({
+      sessionManagerFactory: () => {
+        throw new Error('not used');
+      },
+      workspaceDocument: {} as never,
+      handlerConfig: {} as never,
+      memoryPressure: {} as never,
+      logger: createSilentLogger(),
+    });
+    (machine as unknown as { handler: unknown }).handler = Object.assign(
+      Object.create(MessageHandler.prototype),
+      { executionService: turns.service, machineId: 'machine-1', workspaceId: 'workspace-1' }
+    );
+    const sessionId = turns.message.sessionId;
+    let haltCancel: Promise<void> | undefined;
+    try {
+      await turns.accept();
+      const turn = turns.service.continueSession(turns.message);
+      await started.promise;
+      expect(turns.service.getExecutionSnapshot(sessionId).hasActiveTurn).toBe(true);
+      await execute(
+        Effect.gen(function* () {
+          const { fixture, gate, io } = yield* executionFixture(directory, 2, false, () => {
+            haltCancel = machine.cancelActiveTurns();
+          });
+          const context = new TextEncoder().encode('lody-e2ee/sig/v2\0');
+          const body = [
+            hashRecordBytes(fixture.records.at(-1)!).toBytes(),
+            fixture.owner.deviceId,
+            [9, [3]],
+          ];
+          const signature = yield* fixture.owner.ledgerSigner.signControl(
+            context,
+            Result.getOrThrow(encodeCbor(body))
+          );
+          const declaration = Result.getOrThrow(encodeCbor([body, signature]));
+          io.respond = async () => page([...fixture.records, declaration]);
+          expect(Result.isFailure(yield* Effect.result(gate.refreshLedger))).toBe(true);
+          expect(yield* gate.authorizeExecution('workspace', fixture.sender)).toMatchObject({
+            _tag: 'Denied',
+            reason: 'e2ee_upgrade_required',
+          });
+        })
+      );
+      expect(haltCancel).toBeDefined();
+      await haltCancel;
+      await turn;
+      expect(agentCancels).toEqual(['acp-inbox']);
+      expect(turns.service.getExecutionSnapshot(sessionId).hasActiveTurn).toBe(false);
+      expect(turns.service.getActiveTurnIds()).toEqual([]);
+    } finally {
+      answer.resolve({ stopReason: 'cancelled' });
+      await turns.close();
       await rm(directory, { recursive: true, force: true });
     }
   });
@@ -2762,7 +2836,7 @@ describe('machine execution authorization freshness', () => {
             _tag: 'Authorized',
           });
           // Neither local reads nor a previously created content binding depend on this gate.
-          expect(yield* first.runtime.status()).toMatchObject({ length: 2 });
+          expect(yield* first.runtime.status()).toMatchObject({ length: 3 });
           yield* first.runtime.binding('local-document', 'loro', 0);
           first.io.respond = async () => page(first.fixture.records);
           expect(
@@ -2815,7 +2889,7 @@ describe('machine execution authorization freshness', () => {
           expect(yield* gate.authorizeExecution('workspace', fixture.sender)).toMatchObject({
             _tag: 'Authorized',
           });
-          expect(yield* runtime.status()).toMatchObject({ length: 2 });
+          expect(yield* runtime.status()).toMatchObject({ length: 3 });
         })
       )
   );
@@ -2831,7 +2905,7 @@ describe('machine execution authorization freshness', () => {
             expect(input.checkpoint).toEqual(page(fixture.records).checkpoint);
             return {
               ...page(fixture.records, 64),
-              checkpoint: { length: 67, headHash: '00'.repeat(32) },
+              checkpoint: { length: 68, headHash: '00'.repeat(32) },
             };
           };
           expect(yield* gate.authorizeExecution('workspace', fixture.sender)).toEqual({

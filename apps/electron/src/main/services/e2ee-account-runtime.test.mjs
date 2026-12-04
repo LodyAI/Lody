@@ -218,6 +218,7 @@ void test('uncertain admission preserves append and reconciliation failures, the
         return Effect.succeed(ledger)
       },
       localPairingContext: () => Effect.succeed({ pairingSessionId: '44'.repeat(16) }),
+      prepareWriterPrefix: () => Effect.succeed(null),
       approveLocalPairing: () => Effect.succeed(request),
       confirmLocalPairing: () =>
         committed
@@ -997,12 +998,12 @@ void test('personal join IPC bridges the control-page observation outside the ac
       position: `p1:${f.workspaceId}:${ledger.status.length}:source:0`,
       nextCursor: null
     }))
-  assert.equal((await second.ipc.open(f.workspaceId, observed)).length, 2)
+  assert.equal((await second.ipc.open(f.workspaceId, observed)).length, 3)
   assert.equal(second.readers.get(f.workspaceId).get(23), 1)
   await second.close()
   second = await f.open('second')
   f.client.history = () => Effect.die('offline reopen must use retained proof')
-  assert.equal((await second.ipc.open(f.workspaceId, observed)).length, 2)
+  assert.equal((await second.ipc.open(f.workspaceId, observed)).length, 3)
   await assert.rejects(
     second.ipc.open(f.workspaceId, { ...observed, headHash: '00'.repeat(32) }),
     (error) => error.code === 'local-evidence-conflict'

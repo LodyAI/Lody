@@ -8,7 +8,7 @@ import {
   decodeRetainedState,
   type SnapshotTrust,
 } from './snapshot-codec';
-import { Chunk, Effect, HashMap, Option, Result } from 'effect';
+import { Chunk, Effect, HashMap, HashSet, Option, Result } from 'effect';
 import { sha256 } from '@noble/hashes/sha2.js';
 import {
   genesisHash,
@@ -45,8 +45,9 @@ import {
   decodeRecord,
   fail,
   decodeRecordBody,
+  fixedPositionHolds,
+  INITIAL_CAPABILITIES,
   hashRecordBody,
-  isCheckpointPosition,
   CHECKPOINT_INTERVAL,
 } from './records';
 
@@ -137,8 +138,14 @@ function viewOf(state: InternalState): LedgerView {
   states.set(view, state);
   return view;
 }
-const positioned = (position: number) => (error: LedgerError) =>
-  new LedgerError({ code: error.code, position });
+const positioned = (position: number, bytes: Uint8Array) => (error: LedgerError) => {
+  const body = error.code === 'upgrade-required' ? decodeRecordBody(bytes) : undefined;
+  return new LedgerError({
+    code: error.code,
+    position,
+    ...(body ? { head: hashRecordBody(body).toBytes() } : {}),
+  });
+};
 function replay(
   initial: InternalState | undefined,
   anchor: GenesisHash,
@@ -169,7 +176,7 @@ function replay(
           if (body.type !== 'ordinary') return yield* fail('genesis-mismatch');
           if (!body.previousHash.equals(hashAt(state, state.hashes.length - 1)!))
             return yield* fail('wrong-parent');
-          if (isCheckpointPosition(position) !== (body.operation.type === 'checkpoint'))
+          if (!fixedPositionHolds(position, body.operation))
             return yield* fail('invalid-operation');
           const signer = activeDevice(state, keyId(body.signer.toBytes()));
           if (!signer) return yield* fail('unauthorized');
@@ -211,7 +218,7 @@ function replay(
         state.hashes = Chunk.append(state.hashes, hash);
         return state;
       });
-      state = yield* Result.mapError(step, positioned(position));
+      state = yield* Result.mapError(step, positioned(position, bytes));
     }
     if (!state) return yield* fail('genesis-mismatch');
     if (!hashAt(state, state.hashes.length - 1)!.equals(checkpoint.head))
@@ -486,8 +493,7 @@ export function authorizeUnsignedRecord(
   if (!state) return fail('unauthorized');
   if (!bytesEqual(body.previousHash.toBytes(), view.head.toBytes())) return fail('wrong-parent');
   const position = view.length;
-  if (isCheckpointPosition(position) !== (body.operation.type === 'checkpoint'))
-    return fail('invalid-operation');
+  if (!fixedPositionHolds(position, body.operation)) return fail('invalid-operation');
   if (body.operation.type === 'checkpoint') {
     if (body.operation.parentPosition !== position - 1) return fail('invalid-operation');
     const digest = checkpointStateDigest(state);
@@ -495,6 +501,29 @@ export function authorizeUnsignedRecord(
     if (!digest.success.equals(body.operation.stateDigest)) return fail('state-digest-mismatch');
   }
   return applyAuthorizedOrdinary(cloneState(state), body);
+}
+
+/**
+ * The authority check of `authorizeUnsignedRecord` as if the writer prefix due at this
+ * view (the position-1 `[9, [1, 2]]` or a checkpoint) were already appended: no fixed-position
+ * rule, and position 1 sees capabilities 1 and 2. For read-only eligibility checks
+ * (previews, listings) whose caller appends the prefix before actually signing.
+ */
+export function authorizeAfterDuePrefix(
+  view: LedgerView,
+  body: Extract<import('./records').RecordBody, { type: 'ordinary' }>
+): Result.Result<void, LedgerError> {
+  const state = states.get(view);
+  if (!state) return fail('unauthorized');
+  if (!bytesEqual(body.previousHash.toBytes(), view.head.toBytes())) return fail('wrong-parent');
+  if (body.operation.type === 'checkpoint') return fail('invalid-operation');
+  const next = cloneState(state);
+  if (view.length === 1)
+    next.capabilities = HashSet.union(
+      next.capabilities,
+      HashSet.fromIterable(INITIAL_CAPABILITIES)
+    );
+  return applyAuthorizedOrdinary(next, body);
 }
 
 declare const verifiedTrust: unique symbol;

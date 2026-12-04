@@ -46,11 +46,26 @@ const fixture = async () => {
         initialKey: secret,
         signer: owner.ledgerSigner,
       });
-      const initial = ok(
+      const genesisOnly = ok(
         verifyLedger({
           anchor: genesis.genesis,
           records: [genesis.record],
           checkpoint: { head: hashRecordBytes(genesis.record), length: 1 },
+        })
+      );
+      const declaration = yield* signLedgerRecord(
+        ok(
+          prepareLedgerCommand(genesisOnly, owner.deviceId, {
+            _tag: 'DeclareCapabilities',
+            capabilities: [1, 2],
+          })
+        ),
+        owner.ledgerSigner
+      );
+      const initial = ok(
+        extendLedger(genesisOnly, [declaration], {
+          head: hashRecordBytes(declaration),
+          length: 2,
         })
       );
       const admission = yield* prepareDeviceAdmission({
@@ -64,7 +79,7 @@ const fixture = async () => {
         owner.ledgerSigner
       );
       const before = ok(
-        extendLedger(initial, [record], { head: hashRecordBytes(record), length: 2 })
+        extendLedger(initial, [record], { head: hashRecordBytes(record), length: 3 })
       );
       return {
         context: { genesis: genesis.genesis },

@@ -50,6 +50,13 @@ import type { E2eeAccountPairingRequests, E2eeAccountPairingReplies } from './e2
 import type { E2eeMemberRequests, E2eeMemberReplies } from './e2ee-members';
 import type { E2eeMachineSharingRequests, E2eeMachineSharingReplies } from './e2ee-machine-sharing';
 export type * from './e2ee-machine-sharing';
+export type * from './cloud-machines';
+import type {
+  CloudMachinePowerState,
+  CloudMachineShape,
+  CloudMachineSummary,
+  CloudMachineWorkspaceAccess,
+} from './cloud-machines';
 export type * from './e2ee-members';
 export type * from './e2ee-join';
 export type * from './e2ee-account-pairing';
@@ -1064,6 +1071,37 @@ export type CloudApi = {
       MachinePairingView
     >;
     getRequest: Query<{ requestId: string }, MachinePairingView | null>;
+  };
+  cloudMachines: {
+    getWorkspaceAccess: Query<{ workspaceId: string }, CloudMachineWorkspaceAccess>;
+    listReadyForWorkspace: Query<{ workspaceId: string }, CloudMachineSummary[]>;
+    redeemAccessSignature: Mutation<
+      { workspaceId: string; signature: string },
+      { ok: true; access: CloudMachineWorkspaceAccess }
+    >;
+    provision: Action<
+      { workspaceId: string; displayName?: string; shape?: CloudMachineShape },
+      { machine: CloudMachineSummary }
+    >;
+    ensureAwake: Action<
+      { workspaceId: string; lodyMachineId: string },
+      {
+        status: 'awake' | 'waking';
+        powerState: CloudMachinePowerState;
+        machine: CloudMachineSummary;
+      }
+    >;
+    updateSpec: Action<
+      {
+        workspaceId: string;
+        lodyMachineId: string;
+        shape: CloudMachineShape;
+        restartNow?: boolean;
+      },
+      { machine: CloudMachineSummary }
+    >;
+    sleep: Action<{ workspaceId: string; lodyMachineId: string }, { machine: CloudMachineSummary }>;
+    remove: Action<{ workspaceId: string; lodyMachineId: string }, { removed: true }>;
   };
   machines: {
     /** Account-member directory of grants only; this never grants machine execution. */

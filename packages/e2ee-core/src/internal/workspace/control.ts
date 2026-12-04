@@ -3,9 +3,9 @@ import * as Bytes from '../foundation/bytes';
 import { deviceKeyBundle } from '../crypto/device-keys';
 import { prepareLedgerCommand, type LedgerCommand } from '../ledger/admission';
 import { signLedgerRecord } from '../ledger/signing';
-import { appendDueCheckpoint } from '../submission/checkpoint';
+import { appendDueCheckpoint, isWriterPrefixDue } from '../submission/checkpoint';
 import { verifyOperationEvidence } from '../ledger/approval-evidence';
-import { decodeRecord, hasVerifiedCheckpoint } from '../ledger';
+import { decodeRecord, hasVerifiedCheckpoint, type LedgerView } from '../ledger';
 import { makeCloseGuard, own, ownIdentity } from '../lifecycle';
 import { LedgerSubmission } from '../submission';
 import { LedgerSync, type SubmissionResult } from '../../services/ledger';
@@ -114,8 +114,8 @@ function captureCommand(command: LedgerCommand) {
  *
  * Each command is prepared against a freshly refreshed genuine view and signed
  * once; the original is submitted through {@link LedgerSubmission}. When the
- * next position is a checkpoint position, the checkpoint is appended (or another
- * writer's adopted) and acknowledged first. A pending or
+ * next position is 1 or a checkpoint position, the `[9, [1, 2]]` declaration or the
+ * checkpoint is appended (or another writer's adopted) and acknowledged first. A pending or
  * unacknowledged submission blocks all new signing. Results are acknowledged
  * only after the local feed contains the checkpoint the submission observed.
  * No automatic rebase or re-sign: a conflict needs a fresh user intent.
@@ -140,6 +140,12 @@ export class WorkspaceControl extends Context.Service<
       record: Uint8Array,
       evidence?: Uint8Array | null
     ): Effect.Effect<SubmissionResult, unknown>;
+    /**
+     * Append and acknowledge whatever must precede any new record (the position-1
+     * declaration or a due checkpoint), then return the refreshed view. Hosts that
+     * sign through their own submission path call this before preparing a command.
+     */
+    appendDuePrefix(): Effect.Effect<LedgerView, unknown>;
     /** Resume the journaled original, or return null; never signs a replacement for an uncertain outcome. */
     resume(): Effect.Effect<SubmissionResult | null, unknown>;
     /** Consume only after the local feed durably contains the observed submission checkpoint; otherwise fail feed-not-persisted. */
@@ -201,6 +207,23 @@ export class WorkspaceControl extends Context.Service<
             })
           );
         }),
+        appendDuePrefix: Effect.fn('@lody/e2ee-core/WorkspaceControl.appendDuePrefix')(
+          function* () {
+            return yield* serial.withPermit(
+              Effect.gen(function* () {
+                const current = (yield* refresh()).view;
+                if (!isWriterPrefixDue(current)) return current;
+                yield* noPending();
+                return yield* appendDueCheckpoint(
+                  () => refresh().pipe(Effect.map((current) => current.view)),
+                  ledgerSigner,
+                  settleCheckpoint,
+                  () => fail('feed-not-persisted')
+                );
+              })
+            );
+          }
+        ),
         execute: Effect.fn('@lody/e2ee-core/WorkspaceControl.execute')(function* (
           command,
           evidence = null

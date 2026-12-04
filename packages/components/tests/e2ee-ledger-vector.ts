@@ -89,13 +89,15 @@ export async function appendVectorRecord(
 }
 
 /**
- * A three-record team ledger on the vector genesis: the owner admits a member
- * (membership `0b…`, user `02…`, Bob's vector keys), then promotes it to `role`.
+ * A four-record team ledger on the vector genesis and its position-1 capability
+ * declaration: the owner admits a member (membership `0b…`, user `02…`, Bob's
+ * vector keys), then promotes it to `role`.
  */
 export async function roleChangeRecords(role: 'admin' | 'member' = 'admin') {
   const owner = await vectorSigner('owner');
   const bob = await vectorSigner('bob');
   const genesis = ledgerVector.records[0]!;
+  const declared = ledgerVector.records[1]!;
   const membershipId = Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(0x0b)));
   const joined = await Effect.runPromise(
     prepareMemberJoin({
@@ -106,17 +108,17 @@ export async function roleChangeRecords(role: 'admin' | 'member' = 'admin') {
       signer: bob,
     })
   );
-  const admitted = await appendVectorRecord([genesis], owner, {
+  const admitted = await appendVectorRecord([genesis, declared], owner, {
     _tag: 'AdmitMember',
     membershipId,
     request: joined.request,
   });
-  const promoted = await appendVectorRecord([genesis, admitted], owner, {
+  const promoted = await appendVectorRecord([genesis, declared, admitted], owner, {
     _tag: 'SetRole',
     membershipId,
     role,
   });
-  return [genesis, admitted, promoted] as const;
+  return [genesis, declared, admitted, promoted] as const;
 }
 
 /**

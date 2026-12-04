@@ -8,6 +8,7 @@ import {
   admitDeviceOperation,
   deviceEvidence,
   genesisBody,
+  initialDeclaration,
   signRecord,
   testDevice,
 } from '../ledger-devices';
@@ -42,7 +43,9 @@ export const genesis = signRecord(
   genesisBody(owner, filled(10), filled(10, 16), filled(20))
 );
 export const anchor = ok(Bytes.genesisHash(hashRecordBytes(genesis).toBytes()));
-export const rotate = (parent = hashRecordBytes(genesis), n = 21) =>
+/** The mandatory position-1 `[9, [1, 2]]` every host history starts with. */
+export const declaration = initialDeclaration(genesis, owner);
+export const rotate = (parent = hashRecordBytes(declaration), n = 21) =>
   signed([parent.toBytes(), owner.pk, [7, 1, filled(n), filled(30, 72)]]);
 export const checkpoint = (records: readonly Uint8Array[]): LedgerCheckpoint => ({
   head: hashRecordBytes(records[records.length - 1]!),
@@ -61,7 +64,7 @@ export function host(path: string) {
     db.prepare('SELECT COUNT(*) AS n FROM records').get() &&
     (db.prepare('SELECT COUNT(*) AS n FROM records').get() as { n: number }).n === 0
   )
-    db.prepare('INSERT INTO records VALUES(0, ?)').run(genesis);
+    db.prepare('INSERT INTO records VALUES(0, ?), (1, ?)').run(genesis, declaration);
   const read = () =>
     (
       db.prepare('SELECT record FROM records ORDER BY position').all() as { record: Uint8Array }[]
@@ -113,7 +116,7 @@ export function selfAdmissionEvidence() {
 export function selfAdmission() {
   const target = keys(2);
   return signed([
-    hashRecordBytes(genesis).toBytes(),
+    hashRecordBytes(declaration).toBytes(),
     owner.pk,
     admitDeviceOperation(target, {
       genesis: anchor.toBytes(),

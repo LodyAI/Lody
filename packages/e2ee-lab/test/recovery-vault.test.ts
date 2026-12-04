@@ -85,6 +85,7 @@ import {
   sqliteLedgerFeedStore,
   sqliteLedgerPinStore,
 } from '@lody/e2ee-core/adapters/node-sqlite';
+import { withInitialDeclaration } from './ledger-fixture';
 import { generateDevice } from '../src/platform/device';
 import { labSyntheticProtector } from '../src/platform/synthetic-protection';
 import { makeLabRecoveryVaultStore } from '../src/platform/recovery-vault-sqlite';
@@ -118,6 +119,11 @@ const fixture = Effect.fnUntraced(function* () {
         checkpoint: { head: hashRecordBytes(records.at(-1)!), length: records.length },
       })
     );
+  records.push(
+    new Uint8Array(
+      (yield* withInitialDeclaration(view(), owner.deviceId, owner.ledgerSigner)).record
+    )
+  );
   const remote = LedgerLog.of({
     read: () =>
       Effect.sync(() => ({
@@ -1134,7 +1140,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
               })
             );
             expect(Result.isFailure(refused)).toBe(true);
-            expect(f.records).toHaveLength(7);
+            expect(f.records).toHaveLength(8);
             // No plaintext secret seed or private PKCS8 is in the encrypted cloud store.
             expect(
               readFileSync(join(dir, 'vault.sqlite')).includes(
@@ -1741,7 +1747,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
               )
             );
         }
-        expect(f.records.length).toBe(69);
+        expect(f.records.length).toBe(70);
         const size = 25;
         const fixed = { headHash: hex(f.view().head.toBytes()), length: f.records.length };
         const history = (next?: { readonly cursor: string; readonly checkpoint: typeof fixed }) => {
@@ -1760,7 +1766,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
           genesis: f.initial.genesis,
           pages: () => readRecoveryHistory(history),
         })();
-        expect(view.length).toBe(69);
+        expect(view.length).toBe(70);
       })
     );
   });

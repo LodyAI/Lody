@@ -56,6 +56,9 @@ export function createEncryptedDispatchLegacy(options: {
     frame: string
   ) => Promise<LocalMachineRpcResponse | null>;
   closeClient?: () => Promise<void>;
+  /** Rejects when the host must not send anything now (its `upgrade-required` halt). It runs
+   * before every iroh call and every Streams frame append, retries and later chunks included. */
+  admitSend?: () => Promise<void>;
   client: (signal: AbortSignal) => Promise<LoroStreamsJsonStreamClient>;
   /** Preferred route when the host has one; Streams RPC remains the fallback. */
   iroh?: {
@@ -130,6 +133,7 @@ export function createEncryptedDispatchLegacy(options: {
               },
               traceInput: (call) => (call.kind === 'dispatch' ? call.input.userTurnId : undefined),
               trace: (event) => console.debug('[e2ee-rpc-timing]', event),
+              ...(options.admitSend ? { admit: options.admitSend } : {}),
             }).pipe(Scope.provide(scope));
           }),
           scope
@@ -219,6 +223,7 @@ export function createEncryptedDispatchLegacy(options: {
     // delivery is deduplicated by the receiver.
     let deadline: ReturnType<typeof setTimeout> | undefined;
     const started = performance.now();
+    if (options.admitSend) await options.admitSend();
     const frames = await Promise.race([
       iroh
         .call(
@@ -300,6 +305,8 @@ export function createEncryptedDispatchLegacy(options: {
           const client = yield* channel(original);
           if (closed) return yield* Effect.fail(new Error('e2ee_rpc_closed'));
           if (signal?.aborted) return yield* Effect.fail(new Error('e2ee_rpc_aborted'));
+          if (options.admitSend)
+            yield* Effect.tryPromise({ try: options.admitSend, catch: (cause) => cause });
           attempted = true;
           const reply = yield* client.send(original, call, timeoutMs);
           success = !!reply && (call.kind === 'dispatch' ? 'type' in reply : 'ok' in reply);

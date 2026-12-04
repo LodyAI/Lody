@@ -2,6 +2,7 @@ import { useAtom, useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import { Switch } from '@lody/ui/switch';
 import {
+  cloudMachinesBetaEnabledAtom,
   developerModeEnabledAtom,
   internalExtensionsBetaEnabledAtom,
   e2eeWorkspaceCreationEnabledAtom,
@@ -10,6 +11,7 @@ import {
   roostHistoryExperimentEnabledAtom,
   semanticShortcutsBetaEnabledAtom,
 } from '@/atoms/settings';
+import { CloudMachinesBetaPanel } from './cloud-machines-beta-panel';
 import { CompactRow, CompactSection } from './compact-layout';
 
 /**
@@ -38,6 +40,9 @@ export function BetaFeaturesSection() {
     semanticShortcutsBetaEnabledAtom
   );
   const [roostHistoryEnabled, setRoostHistoryEnabled] = useAtom(roostHistoryExperimentEnabledAtom);
+  const [cloudMachinesBetaEnabled, setCloudMachinesBetaEnabled] = useAtom(
+    cloudMachinesBetaEnabledAtom
+  );
 
   if (!developerModeEnabled) return null;
 
@@ -111,6 +116,23 @@ export function BetaFeaturesSection() {
           aria-label={t('settings.experimental.roostHistory', 'Roost history')}
         />
       </CompactRow>
+
+      <div>
+        <CompactRow
+          label={t('settings.beta.cloudMachines', 'Lody Cloud Machines (Experimental)')}
+          info={t(
+            'settings.beta.cloudMachinesHelper',
+            'Provision and manage cloud sandboxes for this workspace.'
+          )}
+        >
+          <Switch
+            checked={cloudMachinesBetaEnabled}
+            onCheckedChange={setCloudMachinesBetaEnabled}
+            aria-label={t('settings.beta.cloudMachines', 'Lody Cloud Machines (Experimental)')}
+          />
+        </CompactRow>
+        {cloudMachinesBetaEnabled ? <CloudMachinesBetaPanel /> : null}
+      </div>
     </CompactSection>
   );
 }

@@ -203,7 +203,6 @@ describe('e2ee-ledger-verification', () => {
 
   it('displays genuine snapshot state with sparse absolute records without inventing a prefix or losing its safety code', async () => {
     const fixture = envelopeFixture();
-    fixture.append([9, [1]]);
     const origin = fixture.view();
     const signed = await Effect.runPromise(
       signLedgerSnapshot({ signer: fixture.owner.signer, ledger: () => Effect.succeed(origin) })

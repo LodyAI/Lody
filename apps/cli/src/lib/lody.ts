@@ -55,6 +55,7 @@ import type { CloudPort } from '@lody/platform';
 import { assertRetainedE2eeModeAllowsOpen } from '@/lib/e2ee/retained-binding';
 import { encryptedRuntimeCloudPort } from '@/lib/e2ee/runtime-cloud-port';
 import type { DaemonWorkspaceAccess } from '@/lib/session-command-environment';
+import type { TonboHoldHandle } from '@/lib/tonbo-hold';
 
 import { Effect } from 'effect';
 import type { PluginRuntime } from '../plugins/plugin-runtime';
@@ -127,6 +128,7 @@ interface LodyOptions {
   sealMachineIdentityRestore?: () => boolean;
   workspaceWatchCoordinator?: WorkspaceWatchCoordinatorApi;
   readWorkspaceAccess?: () => DaemonWorkspaceAccess;
+  tonboHold?: TonboHoldHandle;
   cloudPort: CloudPort;
   /** A verified encrypted owner promoted in place by local pairing activation. `create`
    * takes ownership: it closes this handle itself if it fails before returning. */
@@ -200,6 +202,11 @@ export class Lody {
       const callbacks = {
         onUnavailable: () => options.logger.debug('e2ee_background_unavailable'),
         onAuthorityConfirmed: options.onEncryptedAuthorityConfirmed,
+        onUpgradeRequired: () => {
+          void removalOwner
+            .then((owner) => owner?.runtime.cancelActiveTurns())
+            .catch((cause) => options.logger.warn('e2ee_upgrade_cancel_failed', { cause }));
+        },
         onRemoved: async (
           reason: 'member-removed' | 'device-revoked',
           recorded: boolean
@@ -550,6 +557,7 @@ export class Lody {
         workspaceWatchCoordinator: options.workspaceWatchCoordinator,
         readWorkspaceAccess: options.readWorkspaceAccess,
         remoteAutomation: options.remoteAutomation,
+        tonboHold: options.tonboHold,
         cloudPort: options.cloudPort,
       },
       logger: this.logger,

@@ -22,6 +22,7 @@ import { prepareLedgerRecord, signLedgerRecord } from '@lody/e2ee-core/protocol'
 import { makeSqliteKeyMailbox } from '@lody/e2ee-core/adapters/node-sqlite';
 import { makeSqliteProtectedEpochKeys } from '@lody/e2ee-core/internal';
 import { makeSqliteKeyDistribution } from '@lody/e2ee-core/internal';
+import { withInitialDeclaration } from './ledger-fixture';
 import { runLabKeyRound, LabKeyRoundError } from '../src/platform/key-round';
 import { makeLabMailboxRemote } from '../src/platform/key-mailbox';
 import { makeLabJoinMailbox, labJoinWire } from '../src/platform/join-mailbox';
@@ -80,6 +81,13 @@ describe('Lab finite key rounds using public HPKE/SQLite/HTTP owners', () => {
         }
         return cachedView;
       };
+      records.push(
+        (
+          await Effect.runPromise(
+            withInitialDeclaration(view(), owner.deviceId, owner.ledgerSigner)
+          )
+        ).record
+      );
       const command = await Effect.runPromise(
         prepareDeviceAdmission({
           genesis: genesis.genesis,

@@ -95,6 +95,8 @@ export interface AccountPairingOwner {
       recipient: string,
       mailbox: KeyRoundServices['mailbox']
     ): Effect.Effect<{ id: string; frameHex: string } | null, unknown>
+    /** The position-1 declaration or due checkpoint to append before a signed admission, or null. */
+    prepareWriterPrefix(workspaceId: string): Effect.Effect<E2eeAppendRecordRequest | null, unknown>
     signAccountAdmission(
       workspaceId: string,
       row: { possessionEvidence: Uint8Array }
@@ -417,7 +419,19 @@ export function makeDesktopAccountPairingWorkspaces(
       // the end of inspection or approval, avoiding repeated SQLite reopen churn.
       refresh: () => refresh(workspaceId),
       sign: (row) =>
-        owner(workspaceId, (current) => current.host.signAccountAdmission(workspaceId, row)),
+        Effect.gen(function* () {
+          for (let step = 0; step < 2; step++) {
+            const prefix = yield* owner(workspaceId, (current) =>
+              current.host.prepareWriterPrefix(workspaceId)
+            )
+            if (!prefix) break
+            yield* Effect.exit(cloud.appendRecord(prefix))
+            yield* refresh(workspaceId)
+          }
+          return yield* owner(workspaceId, (current) =>
+            current.host.signAccountAdmission(workspaceId, row)
+          )
+        }),
       append: (requestId, record, credentialHash, evidence) =>
         Effect.gen(function* () {
           const appended = yield* Effect.result(

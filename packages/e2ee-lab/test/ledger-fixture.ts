@@ -1,16 +1,24 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Result } from 'effect';
+import { Effect, Result } from 'effect';
 import { startDevServer } from '@loro-dev/sqlite-riverrun';
 import { StreamsClient } from '@loro-dev/streams-client';
 import { Bytes } from '@lody/e2ee-core';
 import { deriveXWingPublicKey } from '@lody/e2ee-core/internal';
-import { hashRecordBytes, verifyLedger } from '@lody/e2ee-core/protocol';
+import {
+  extendLedger,
+  hashRecordBytes,
+  prepareLedgerCommand,
+  signLedgerRecord,
+  verifyLedger,
+  type LedgerView,
+} from '@lody/e2ee-core/protocol';
 import { frameLedgerRecord, parseLedgerAppend } from '@lody/e2ee-core/protocol';
 import { expect } from 'vitest';
 import {
   genesisBody,
+  initialDeclaration,
   ordinaryBody,
   signRecord,
   testDevice,
@@ -38,20 +46,22 @@ export function history(syntheticSigningSeed = 51) {
     )
   );
   const anchor = ok(Bytes.genesisHash(hashRecordBytes(genesis).toBytes()));
+  const declaration = initialDeclaration(genesis, device);
   const rotate = signRecord(
     device,
-    ordinaryBody(hashRecordBytes(genesis).toBytes(), device, [
+    ordinaryBody(hashRecordBytes(declaration).toBytes(), device, [
       7,
       1,
       new Uint8Array(32).fill(56),
       new Uint8Array(72).fill(57),
     ])
   );
-  const records = [genesis, rotate];
-  const checkpoint = { head: hashRecordBytes(rotate), length: 2 };
+  const records = [genesis, declaration, rotate];
+  const checkpoint = { head: hashRecordBytes(rotate), length: 3 };
   const view = ok(verifyLedger({ anchor, records, checkpoint }));
   return {
     genesis,
+    declaration,
     anchor,
     rotate,
     records,
@@ -128,3 +138,26 @@ export function recordOnly<T extends { readonly part: { readonly body: Uint8Arra
 /** The record an append request carries. */
 export const appendedRecord = (input: { readonly part: { readonly body: Uint8Array } }) =>
   ok(parseLedgerAppend(input.part.body)).record;
+/** Appends the mandatory position-1 `[9, [1, 2]]` declaration to a genesis-only view. */
+export const withInitialDeclaration = (
+  view: LedgerView,
+  deviceId: Parameters<typeof prepareLedgerCommand>[1],
+  ledgerSigner: Parameters<typeof signLedgerRecord>[1]
+) =>
+  Effect.gen(function* () {
+    const record = yield* signLedgerRecord(
+      ok(
+        prepareLedgerCommand(view, deviceId, {
+          _tag: 'DeclareCapabilities',
+          capabilities: [1, 2],
+        })
+      ),
+      ledgerSigner
+    );
+    return {
+      record,
+      view: ok(
+        extendLedger(view, [record], { head: hashRecordBytes(record), length: view.length + 1 })
+      ),
+    };
+  });

@@ -262,12 +262,28 @@ Genesis and ordinary bodies are unambiguously distinguished by length (`6` vs `3
 
 ### 4.5 Capability Declarations and Device Limits
 
-- **New workspace creation**: immediately after genesis (position `0`), the creator appends `[9, [1, 2]]` at position `1` so capabilities `1` and `2` are active from the start.
+- **Mandatory position-1 capability declaration (v2 ledger verifier rule)**:
+  - Position `1` of any v2 ledger MUST be `tag 9` (`declareCapabilities`) whose declared capability set includes both `1` and `2` (e.g., `[9, [1, 2]]`); any position-`1` record that is not `tag 9` or omits `1` or `2` MUST be rejected with `invalid-operation`.
+  - **Enforced everywhere**: full replay, snapshot and checkpoint join (any snapshot/checkpoint at `position >= 1` MUST include both `1` and `2` in `capabilities`, and any tail starting at `position == 1` MUST satisfy the position-`1` rule; otherwise reject with `invalid-operation`), and the hosted backend MUST all enforce this rule.
+  - **Writer behavior**: any writer appending to a v2 ledger at `position == 1` automatically emits `[9, [1, 2]]` at position `1` first before signing subsequent operations (such as member admission at position `2+`).
 - **Capability 2 rules (amended for 0.21)**:
   - Enables tag 11 (`abandonEpoch`).
   - Per-membership limits: at most **32 active devices** and **128 lifetime device admissions** (including the founding/joining device and all device kinds). An atomic machine replacement (`tag 4`, `kind = 1`, `replaces != null`) consumes 1 lifetime slot and 0 additional active slots. Over-limit admissions fail with `device-quota-exceeded`.
   - **Guest amendment**: under capability 2, a `guest` membership may admit `personal` (`0`) and `recovery` (`2`) devices, NEVER `machine` (`1`) devices.
 - **Workspace-wide active-device cap (v1 base rule)**: after applying any operation, the total number of active devices across the workspace MUST be `<= 4,096`. An atomic machine replacement preserves the active count and therefore succeeds at 4,096; any other admission at 4,096 fails with `device-quota-exceeded`.
+- **Org-key recipient set**: recipients for epoch-key staging and backfill are all **org-key-holding active devices**. Under v1 (base + capabilities `1` and `2`), all defined device kinds (`0 = personal`, `1 = machine`, `2 = recovery`) hold org keys; semantics are unchanged.
+- **Post-freeze extension and fail-closed rules**:
+  - **Fail-closed**: any unknown device `kind` (`>= 3`), unknown operation tag, or unknown capability code MUST fail immediately and stop. An unknown capability MUST return `upgrade-required` and halt **before** computing any derived state, authorization-state digest, or key-recipient set at or after the declaration's position. Verifiers MUST NOT skip unknown records and MUST NOT treat an unknown device `kind` as any known `kind`.
+  - **Authorization halt after `upgrade-required`**: once a personal-device or machine host has seen `upgrade-required` for a workspace, it MUST persist that state across restarts until an upgraded client re-verifies the ledger. While in that state it MUST NOT:
+    - authorize execution intents or schedules (§14), serve machine RPC (§12), accept new content frames (§11), or deliver any key, including epoch-key envelopes (§13);
+    - seal or publish new content frames or snapshots (§11; keep drafts local only), sign or send execution intents (§14), send RPC requests (§12), `rpc-secret` envelopes (§19.2), or session-share deliveries (§19.3);
+    - continue turns already in flight (stop in-flight turns).
+    It MAY keep displaying content it already verified and stored, and SHOULD prompt for an update. Rationale: the stale view stops before the unsupported declaration and cannot see a revocation followed by a rotation after that declaration, so continuing to seal or authorize would expose new content to a revoked device.
+  - **Position-scoped capability extensions**: future declared capabilities take effect only at positions strictly after the declaration record; verifiers select rules according to the capabilities active at each position. A future capability may introduce:
+    - new device `kind`s with their own Merkle leaf encoding and binding-table entries;
+    - new state tables or a new `stateDigestVersion`;
+    - new snapshot versions;
+    - device kinds that do not hold org epoch keys, which are excluded from both epoch-rotation staging recipient sets and epoch-key backfill queues.
 
 ### 4.6 Tag 12 (`revokeDeviceAndPublishEpoch`)
 
@@ -280,7 +296,7 @@ Genesis and ordinary bodies are unambiguously distinguished by length (`6` vs `3
   - `targetDeviceId` MUST be another active device of the signer's own membership (`targetDeviceId != signerDeviceId`).
   - `epoch == currentEpoch + 1` (no `u32` overflow), `commitment` unused, `historyPacket` is exact 72 bytes.
 - State transition: revokes `targetDeviceId` (and removes its active `machineDevices` entry if it was a machine), advances `epoch` to `epoch`, records `(commitment, historyPacket)`, and sets `rotationRequired = false`.
-- Staging recipients for the new epoch are the active devices *after* `targetDeviceId` is revoked.
+- Staging recipients for the new epoch are the org-key-holding active devices *after* `targetDeviceId` is revoked (under v1, all active device kinds hold org keys).
 
 ### 4.7 Tag 13 (`checkpoint`)
 
@@ -480,7 +496,7 @@ SnapshotV7 = [
 ```
 
 **Verification rules on decode:**
-1. **Capabilities check (identical to full replay)**: validate `capabilities` is strictly ascending nonzero `u32` (at most 16); if any declared capability code is unsupported by this client, fail immediately with `upgrade-required` and stop.
+1. **Version and capabilities check (identical to full replay)**: if `snapshotVersion > 7`, fail immediately with `upgrade-required` (NOT `unknown-version`) and enter the §4.5 authorization halt; `snapshotVersion < 7` fails with `unknown-version`. For `snapshotVersion == 7`, validate `capabilities` is strictly ascending nonzero `u32` (at most 16); if any declared capability code is unsupported by this client, fail immediately with `upgrade-required` and enter the §4.5 authorization halt.
 2. **Table ordering and alignment**:
    - Key-sorted tables (`[7] membershipsTable` by `membershipId`, `[8] devicesTable` by `deviceId`, `[9] machineBindingsTable` by `deviceIndex`, `[14] closedJoinsTable` by `deviceId || requestId`, `[17] abandonmentLinks` by `epoch`) MUST be strictly ascending with no duplicates.
    - Positionally aligned columns (`[10]`–`[13]`, `[15]`, `[16]`) are **never** required to have ascending values; verify exact row counts (`N_d`, `N_a`, `E + 1`, `E`), alignment, and digests below. *(Required test vector: two devices whose `deviceId`s are ascending while their raw public key bytes are descending.)*
@@ -512,7 +528,7 @@ SnapshotV7 = [
   ```
 - **Download budget enforcement (covering manifest and chunks)**:
   1. Let `B` be the client's local download budget (at an authenticated position `p`: `(p + 1) * 4,096 B` upper bound, or local budget on unauthenticated email first-use). Derive `maxChunks = ceil(B / 2,097,152)` and cap the **manifest response itself** at `64 + maxChunks * 32` bytes before decoding.
-  2. After decoding the manifest, require `0 < totalBytes <= B`, `chunkSize == 2,097,152`, `totalChunks = ceil(totalBytes / 2,097,152)`, and `chunkDigests.length == totalChunks * 32`.
+  2. After decoding the manifest, if `snapshotVersion > 7`, fail immediately with `upgrade-required` (NOT `unknown-version`) and enter the §4.5 authorization halt (`snapshotVersion < 7` fails with `unknown-version`). Otherwise require `0 < totalBytes <= B`, `chunkSize == 2,097,152`, `totalChunks = ceil(totalBytes / 2,097,152)`, and `chunkDigests.length == totalChunks * 32`.
   3. As each chunk `i` arrives, require exact length (`2,097,152` for `i < totalChunks - 1`; `totalBytes - (totalChunks - 1) * 2,097,152` for `i == totalChunks - 1`), verify `chunkDigest[i]`, and track cumulative received bytes (never exceeding `totalBytes`).
   4. After all `totalChunks` chunks arrive (cumulative bytes `== totalBytes`), reassemble `snapshotBytes`, decode `SnapshotV7`, and atomically replace stored snapshot and anchor only after `stateDigest` matches.
 
@@ -541,7 +557,7 @@ RetainedStateV7 = [
 
 ### 8.2 Integrity Check Decision: Reuse Canonical `stateDigest`
 
-- **Decision**: `exportVerifiedState(view)` returns the canonical `stateDigest` (§6), and `restoreVerifiedState({ bytes, genesis, position, head, stateDigest? })` runs the same capability check as full replay (`upgrade-required` on any unsupported capability) and recomputes that same canonical `stateDigest` from the decoded `snapshotV7` tables when `stateDigest` is supplied, failing with `state-digest-mismatch` on difference.
+- **Decision**: `exportVerifiedState(view)` returns the canonical `stateDigest` (§6), and `restoreVerifiedState({ bytes, genesis, position, head, stateDigest? })` fails immediately with `upgrade-required` (NOT `unknown-version`) and enters the §4.5 authorization halt on any higher `retainedVersion > 7` or embedded `snapshotVersion > 7`, runs the same capability check as full replay (`upgrade-required` on any unsupported capability), and recomputes that same canonical `stateDigest` from the decoded `snapshotV7` tables when `stateDigest` is supplied, failing with `state-digest-mismatch` on difference.
 - **Rationale & historical `hashes` integrity**: Keeps a single `stateDigest` definition across checkpoints, safety codes, and retained-state restore; avoids a parallel hash-over-wrapper convention; and hashing the Merkle leaves at startup costs under ~2 ms even at the 4,096-device cap. Because `stateDigest` covers `head` at `position` but not historical `hashes[i]` (`i < position`), a machine MUST NOT halt on a fork claim against a historical `hashes[i]` from restored state without either (a) reconstructing `hashes` from its pinned join anchor (or genesis) and persisted suffix records, or (b) re-verifying the `previousHash` chain backward from `head` to `i` over persisted records before triggering a halt. Local-only fields (`verificationSource`, `joinAnchor`, `hashes`, `epochPublications`) also remain structurally validated on decode (`hashes.at(-1) == head`, `hashesOffset + K - 1 == position`, `epochPublications` hashes present in `hashes`).
 
 ---

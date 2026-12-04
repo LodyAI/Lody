@@ -120,6 +120,7 @@ function capabilityForOperation(name: string): PlatformCapability {
     return 'githubIntegration';
   if (name.startsWith('activity:')) return 'telemetry';
   if (name.startsWith('deviceAuth:') || name === 'auth:getUserById') return 'cloudAccount';
+  if (name.startsWith('cloudMachines:')) return 'cloudAccount';
   if (name.startsWith('auth:')) return 'multiWorkspace';
   if (name.startsWith('machineCredentials:') || name.startsWith('machinePairing:')) {
     return 'remoteMachines';
@@ -213,6 +214,49 @@ const VisibleMachineSchema = z
     machineId: z.string().min(1),
     ownerUserId: z.string().min(1),
     sharedWithTeam: z.boolean(),
+    updatedAt: z.number(),
+  })
+  .passthrough();
+
+const CloudMachineShapeSchema = z.enum(['m-4', 'm-8', 'b-16']);
+
+const CloudMachineWorkspaceAccessSchema = z
+  .object({
+    workspaceId: z.string(),
+    supported: z.boolean(),
+    unsupportedReason: z.literal('e2ee_workspace').optional(),
+    status: z.enum(['none', 'invited', 'active', 'revoked']),
+    maxMachines: z.number(),
+    activeMachineCount: z.number(),
+    defaultShape: CloudMachineShapeSchema,
+    allowedShapes: z.array(CloudMachineShapeSchema),
+    tonboRegion: z.string(),
+    activatedAt: z.number().nullable(),
+  })
+  .passthrough();
+
+const CloudMachineSummarySchema = z
+  .object({
+    id: z.string().min(1),
+    workspaceId: z.string(),
+    lodyMachineId: z.string().min(1),
+    displayName: z.string(),
+    provider: z.literal('tonbo'),
+    shape: CloudMachineShapeSchema,
+    appliedShape: CloudMachineShapeSchema.nullable(),
+    lifecycleState: z.enum([
+      'provisioning',
+      'ready',
+      'updating_spec',
+      'error',
+      'removing',
+      'removed',
+    ]),
+    powerState: z.enum(['asleep', 'waking', 'awake', 'stopping', 'unknown']),
+    tonboRegion: z.string(),
+    lastWokenAt: z.number().nullable(),
+    lastError: z.string().nullable(),
+    createdAt: z.number(),
     updatedAt: z.number(),
   })
   .passthrough();
@@ -684,6 +728,24 @@ export const cloudOperations = {
     setMachineSharedWithTeam: mutation<ConvexApi['machines']['setMachineSharedWithTeam']>(
       'machines:setMachineSharedWithTeam'
     ),
+  },
+  cloudMachines: {
+    getWorkspaceAccess: query<ConvexApi['cloudMachines']['getWorkspaceAccess']>(
+      'cloudMachines:getWorkspaceAccess',
+      objectDecoder('convex.cloudMachines.getWorkspaceAccess', CloudMachineWorkspaceAccessSchema)
+    ),
+    listReadyForWorkspace: query<ConvexApi['cloudMachines']['listReadyForWorkspace']>(
+      'cloudMachines:listReadyForWorkspace',
+      listDecoder('convex.cloudMachines.listReadyForWorkspace', CloudMachineSummarySchema)
+    ),
+    redeemAccessSignature: mutation<ConvexApi['cloudMachines']['redeemAccessSignature']>(
+      'cloudMachines:redeemAccessSignature'
+    ),
+    provision: action<ConvexApi['cloudMachines']['provision']>('cloudMachines:provision'),
+    ensureAwake: action<ConvexApi['cloudMachines']['ensureAwake']>('cloudMachines:ensureAwake'),
+    updateSpec: action<ConvexApi['cloudMachines']['updateSpec']>('cloudMachines:updateSpec'),
+    sleep: action<ConvexApi['cloudMachines']['sleep']>('cloudMachines:sleep'),
+    remove: action<ConvexApi['cloudMachines']['remove']>('cloudMachines:remove'),
   },
   usage: {
     getWorkspaceUsageCalendar: query<ConvexApi['usage']['getWorkspaceUsageCalendar']>(

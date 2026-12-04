@@ -152,6 +152,9 @@ export function signRecord(signer: TestDevice, body: CborValue): Uint8Array<Arra
   const bodyBytes = ok(encodeCbor(body));
   return ok(encodeCbor([body, signer.control(RECORD_SIGNATURE_CONTEXT, bodyBytes)]));
 }
+/** The mandatory position-1 record `[9, [1, 2]]`, signed by the genesis creator (formats-v1 §4.5). */
+export const initialDeclaration = (genesis: Uint8Array, creator: TestDevice) =>
+  signRecord(creator, ordinaryBody(hashRecordBytes(genesis).toBytes(), creator, [9, [1, 2]]));
 /** Record hash of a record's body (formats-v1 §4.1). */
 export const recordHashOf = (record: Uint8Array): Bytes.RecordHash => hashRecordBytes(record);
 /** The genesis body (formats-v1 §4.2). */

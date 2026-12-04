@@ -22,6 +22,8 @@ type UseChatLandingDefaultsArgs = {
   setContextType: (contextType: 'local' | 'github' | 'chat') => void;
   executorConfigs: AgentConfigMeta[];
   machines: Map<string, MachineViewMeta>;
+  /** Optional map of reachable machines (including cloud machines without agent configs yet). */
+  reachableMachines?: Map<MachineId, MachineViewMeta>;
   /** Pre-filtered map of machines that are reachable AND own at least one agent config. */
   selectableMachines: Map<MachineId, MachineViewMeta>;
   /** Whether absence from `selectableMachines` means a definite offline. */
@@ -72,6 +74,7 @@ export function useChatLandingDefaults({
   setContextType,
   executorConfigs,
   machines,
+  reachableMachines,
   selectableMachines,
   presenceSynced,
   visibleMachinesLoading,
@@ -356,6 +359,16 @@ export function useChatLandingDefaults({
     if (hasExistingAgent && presenceSynced) startupLivenessSettledRef.current = true;
     if (hasSelectableAgent) return;
     if (hasExistingAgent && (livenessUnanswered || livenessAlreadySettled)) return;
+    // Keep an explicitly selected reachable machine (e.g. a newly added Cloud Machine
+    // that has no agent configs yet) instead of snapping back to another machine.
+    if (
+      !selectedAgent &&
+      selectedMachineId &&
+      reachableMachines?.has(selectedMachineId) &&
+      !executorConfigs.some((config) => config.machineId === selectedMachineId)
+    ) {
+      return;
+    }
     if (selectableMachines.size === 0) return;
 
     const stored = readChatLandingDefaults(workspaceId);
@@ -397,6 +410,7 @@ export function useChatLandingDefaults({
     hasExistingAgent,
     hasSelectableAgent,
     presenceSynced,
+    reachableMachines,
     requiredMachineId,
     selectableMachines,
     selectedAgent,

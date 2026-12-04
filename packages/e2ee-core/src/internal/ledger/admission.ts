@@ -8,6 +8,7 @@ import { commitEpochKey } from '../keys/history';
 import {
   RECORD_SIGNATURE_CONTEXT,
   RECORD_VERSION,
+  decodeRecord,
   hashRecordBody,
   keyBundleCbor,
   kindTag,
@@ -19,6 +20,7 @@ import { LedgerError } from './errors';
 import { signDeviceEvidence, signMemberEvidence } from './evidence';
 import { encodeMachineId } from './machine-id';
 import {
+  authorizeAfterDuePrefix,
   checkpointDigestOfView,
   verifyLedger,
   requireLedgerContinuation,
@@ -209,6 +211,29 @@ export function prepareLedgerCommand(
     const deviceId = yield* lift(Bytes.deviceId(signer.toBytes()));
     const body = yield* lift(encodeCbor([view.head.toBytes(), deviceId.toBytes(), op]));
     return yield* prepareLedgerRecord(view, body);
+  });
+}
+/**
+ * Checks, without signing, whether `signer` may issue `command` once the writer prefix
+ * due at `view` is appended. Read-only eligibility only: actual signing goes through
+ * `signWriterPrefix`/`appendDuePrefix` first, then {@link prepareLedgerCommand}.
+ */
+export function checkLedgerCommand(
+  view: LedgerView,
+  signer: Bytes.DeviceId,
+  command: LedgerCommand
+): Result.Result<void, LedgerError> {
+  return Result.gen(function* () {
+    yield* requireLedgerContinuation(view, view);
+    const op = yield* operation(view, command);
+    const deviceId = yield* lift(Bytes.deviceId(signer.toBytes()));
+    const unsigned = yield* lift(
+      encodeCbor([[view.head.toBytes(), deviceId.toBytes(), op], new Uint8Array(3405)])
+    );
+    const decoded = yield* decodeRecord(unsigned);
+    if (decoded.body.type !== 'ordinary')
+      return yield* Result.fail(new LedgerError({ code: 'genesis-mismatch' }));
+    return yield* authorizeAfterDuePrefix(view, decoded.body);
   });
 }
 /**

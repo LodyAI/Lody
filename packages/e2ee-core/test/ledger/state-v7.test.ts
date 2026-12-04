@@ -186,6 +186,8 @@ describe('snapshot v7 (formats-v1 §7.1)', () => {
       'upgrade-required'
     );
     expect(code(decodeRaw((f) => (f[6] = [2, 1])))).toBe('canonical');
+    expect(code(decodeRaw((f) => (f[6] = [1])))).toBe('invalid-operation');
+    expect(code(decodeRaw((f) => (f[6] = [])))).toBe('invalid-operation');
     expect(code(decodeRaw((f) => (f[0] = 6)))).toBe('unknown-version');
   });
 
@@ -293,7 +295,8 @@ describe('snapshot v7 (formats-v1 §7.1)', () => {
         }))
       )
     ).toBe('canonical');
-    expect(code(decodeEdited((t) => ({ ...t, capabilities: [1] })))).toBe('canonical');
+    for (const capabilities of [[1], [2], []])
+      expect(code(decodeEdited((t) => ({ ...t, capabilities })))).toBe('invalid-operation');
     expect(
       code(
         decodeEdited((t) => ({
@@ -694,6 +697,7 @@ describe('retained state v7 (formats-v1 §8)', () => {
       return code(decodeRetainedStateV7(ok(encodeRetainedCbor(copy)), expected));
     };
     expect(altered((f) => (f[0] = 6))).toBe('unknown-version');
+    expect(altered((f) => (f[0] = 8))).toBe('upgrade-required');
     expect(altered((f) => (f[5] = (f[5] as Uint8Array).slice(32)))).toBe('checkpoint-mismatch');
     expect(altered((f) => (f[5] = (f[5] as Uint8Array).slice(0, -32)))).toBe('checkpoint-mismatch');
     expect(altered((f) => (f[2] = 1))).toBe('canonical');

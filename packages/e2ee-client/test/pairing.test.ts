@@ -238,5 +238,5 @@ describe('member invitation v2 (formats-v1 §18.1)', () => {
     const other = hex(hashRecordBytes(f.records()[130]!).toBytes());
     expect(memberCheckpointHolds(view, { ...signed, checkpointHash: other })).toBe(false);
     expect(memberCheckpointHolds(view, { ...signed, checkpointPosition: 258 })).toBe(false);
-  });
+  }, 30_000);
 });

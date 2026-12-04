@@ -293,6 +293,8 @@ export type WorkspaceE2eeTransport = {
     subscribe(listener: () => void): () => void;
   };
   attachmentToken?: () => Promise<string>;
+  /** Rejects while the host is halted after `upgrade-required`; checked at every actual send. */
+  admitSend?: () => Promise<void>;
   createTokenProvider(signal: AbortSignal): ReturnType<typeof createLoroStreamsTokenProviderLegacy>;
   createRpcTokenProvider(
     signal: AbortSignal
@@ -2230,6 +2232,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           accept: native.acceptDispatchResponse,
           prepareFeature: native.prepareFeatureRpc,
           acceptFeature: native.acceptFeatureRpcResponse,
+          ...(native.admitSend ? { admitSend: native.admitSend } : {}),
           ...(native.irohReady && native.irohCall
             ? { iroh: { ready: native.irohReady, call: native.irohCall, path: native.irohPath } }
             : {}),

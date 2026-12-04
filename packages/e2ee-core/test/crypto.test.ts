@@ -2,6 +2,7 @@ import {
   admitDeviceOperation,
   admitMemberOperation,
   genesisBody,
+  initialDeclaration,
   ordinaryBody,
   signRecord,
   testDevice,
@@ -578,6 +579,7 @@ describe('ledger-bound signed document workflows', () => {
         )
       ),
     ];
+    rows.push(initialDeclaration(rows[0]!, owner));
     const anchor = read(Bytes.genesisHash(Ledger.hashRecordBytes(rows[0]!).toBytes()));
     const view = () =>
       read(
@@ -2676,6 +2678,7 @@ describe('ledger-bound signed document workflows', () => {
           )
         ),
       ];
+      records.push(initialDeclaration(records[0]!, owner));
       const genesis = read(Bytes.genesisHash(Ledger.hashRecordBytes(records[0]!).toBytes()));
       const view = () =>
         read(

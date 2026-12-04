@@ -165,9 +165,11 @@ export {
   prepareMemberJoin,
   prepareDeviceAdmission,
   prepareLedgerCommand,
+  checkLedgerCommand,
   signGenesisRecord,
   type LedgerCommand,
 } from '../internal/ledger/admission';
+export { signWriterPrefix, isWriterPrefixDue } from '../internal/submission/checkpoint';
 export {
   LedgerFeedError,
   validLedgerOffset,

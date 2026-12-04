@@ -784,22 +784,7 @@ const runProductionSignedTurn = async (
             checkpoint: { length: 1, head: hashRecordBytes(genesis.record) },
           })
         );
-        const admission = yield* prepareDeviceAdmission({
-          genesis: genesis.genesis,
-          membershipId,
-          signer: machine,
-          encryptionPublicKey: machine.enc,
-          kind: 'machine',
-          machineId: 'machine-1',
-        });
-        const record = yield* signLedgerRecord(
-          Result.getOrThrow(prepareLedgerCommand(view, owner.publicKey, admission)),
-          owner
-        );
-        view = Result.getOrThrow(
-          extendLedger(view, [record], { length: 2, head: hashRecordBytes(record) })
-        );
-        const records = [genesis.record, record];
+        const records: Uint8Array[] = [genesis.record];
         const append = Effect.fnUntraced(function* (
           command: Parameters<typeof prepareLedgerCommand>[2]
         ) {
@@ -812,6 +797,17 @@ const runProductionSignedTurn = async (
             extendLedger(view, [next], { length: records.length, head: hashRecordBytes(next) })
           );
         });
+        yield* append({ _tag: 'DeclareCapabilities', capabilities: [1, 2] });
+        yield* append(
+          yield* prepareDeviceAdmission({
+            genesis: genesis.genesis,
+            membershipId,
+            signer: machine,
+            encryptionPublicKey: machine.enc,
+            kind: 'machine',
+            machineId: 'machine-1',
+          })
+        );
         let originalSigner:
           | typeof owner
           | Effect.Success<ReturnType<typeof ownerCustody.prepareDevice>> = owner;

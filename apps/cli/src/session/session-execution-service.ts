@@ -35,6 +35,7 @@ import {
   type MachineProviderRateLimitsRefreshResponse,
 } from '@lody/shared';
 import { ProviderQuotaRefreshCache } from './provider-quota-refresh-cache';
+import type { TonboHoldHandle } from '@/lib/tonbo-hold';
 import type { TurnOutcome, TurnOutcomeFact, TurnResultAudience } from '@lody/shared/notifications';
 import {
   AcpAuthenticationManager,
@@ -757,6 +758,7 @@ export type SessionExecutionServiceDeps = {
   userId: string;
   workspaceId: WorkspaceId;
   preferredBaseBranch: string;
+  tonboHold?: TonboHoldHandle;
   touchSession: (sessionId: SessionId) => void;
   holdSessionActivePresence: (
     sessionId: SessionId,
@@ -3467,6 +3469,7 @@ export class SessionExecutionService {
       )
     );
     if (!handle) return undefined;
+    this.deps.tonboHold?.beginWork(`turn:${options.sessionId}:${options.turnId}`);
     this.releasedTurnBySession.delete(options.sessionId);
     // A newer Turn owns the Session's completion signals from here on.
     this.withdrawNativeWorkCompletion(options.sessionId);
@@ -3611,6 +3614,7 @@ export class SessionExecutionService {
     const { sessionId, turnId } = runtime;
     const releasedOwner = Effect.runSync(runtime.handle.release());
     if (releasedOwner) {
+      this.deps.tonboHold?.endWork(`turn:${sessionId}:${turnId}`);
       const rawPrompt =
         runtime.session?.agentClient?.pendingPromptCompletion ?? runtime.rawPromptCompletion;
       if (runtime.releaseFailure && rawPrompt) {
@@ -7999,7 +8003,7 @@ export class SessionExecutionService {
               };
         const now = getServerNow();
         const systemNotice: SessionHistoryInput = {
-          id: `system-notice-${now}`,
+          id: `system-notice-${randomUUID()}`,
           role: 'system',
           timestamp: new Date(now).toISOString(),
           read: undefined,

@@ -1531,7 +1531,7 @@ describe('machine E2EE local runtime', () => {
           createHash('sha256').update(accountId).digest('hex'),
           'workspace'
         );
-        let records = [fixture.genesisRecord];
+        let records = fixture.records.slice(0, 2);
         let frame: Uint8Array | undefined;
         let report = false;
         const prepare = (session: string) =>
@@ -2357,7 +2357,7 @@ describe('machine E2EE local runtime', () => {
             verifyLedger({
               anchor: fixture.genesis,
               records: fixture.records,
-              checkpoint: { length: 2, head: hashRecordBytes(fixture.record) },
+              checkpoint: { length: 3, head: hashRecordBytes(fixture.record) },
             })
           );
           const admission = yield* prepareDeviceAdmission({
@@ -2377,7 +2377,7 @@ describe('machine E2EE local runtime', () => {
             owner.ledgerSigner
           );
           view = Result.getOrThrow(
-            extendLedger(view, [admitted], { length: 3, head: hashRecordBytes(admitted) })
+            extendLedger(view, [admitted], { length: 4, head: hashRecordBytes(admitted) })
           );
           const desktop = (name: string, signer: typeof owner) => {
             const db = new DatabaseSync(join(directory, name + '.sqlite'));
