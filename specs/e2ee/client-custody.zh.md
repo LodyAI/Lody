@@ -1,6 +1,6 @@
 # Web 与移动端个人设备保管
 
-Status: draft · 冻结前 X-Wing 保管对齐（[决策记录](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.zh.md)）
+Status: approved · 冻结前 X-Wing 保管对齐（[决策记录](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.zh.md)）及白皮书 0.21 后量子签名修订：`signature-seed` 用途、私钥运算不再有 JavaScript 回退（[提案](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)） · [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)
 Previously approved revision: [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#同源网页恢复) · [更早版本](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#网页自助解锁)
 
 此前批准的基线： [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#client-custody-修订批准)
@@ -9,9 +9,11 @@ Translation: current
 [English](client-custody.md)
 
 既有加密工作区通过现有桌面审批流程接纳浏览器 profile 或手机安装作为个人设备。
-登录不等于设备获准。每个安装持有独立的 Ed25519 签名密钥与 X-Wing（32 字节种子）加密密钥，
-同 profile 的标签与 worker 共用一个受控安装。本 Spec 沿用 core 当前的账本 v1、X-Wing HPKE、
-签名字节和内容格式扩展平台边界，也不启用产品组合。[Owner 批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#client-custody-修订批准)
+登录不等于设备获准。每个安装持有一套独立的设备密钥：32 字节签名种子（控制密钥 ML-DSA-65 加
+ECDSA-P384，以及 ECDSA-P384 设备签名密钥，都从它派生）、X-Wing（32 字节种子）加密密钥和 Ed25519
+传输密钥；deviceId 是这四把公钥的指纹（[提案 §2–§3](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#2-设备密钥)）。
+同 profile 的标签与 worker 共用一个受控安装。本 Spec 沿用 core 的账本、签名、X-Wing HPKE 和内容格式
+扩展平台边界，这些格式按该提案修订，修订尚未实现；本 Spec 也不启用产品组合。[Owner 批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#client-custody-修订批准)
 列明此前获批基线的确切修订及范围。恢复库另行批准，不属于本次工作。
 
 ## 信任与保护
@@ -21,32 +23,40 @@ Web 信任服务端下发的应用代码。界面与文档须说明：同源代�
 XSS、扩展或被攻陷的浏览器，不承诺 profile 复制的硬件防护或 JS 可靠零化。
 CSP、经审依赖与发布权限控制缓解这个已接受的边界。
 
-使用 Ed25519 签名与 X-Wing（`0x647A`）HPKE（WASM 为主路径，无 WASM 时回退纯 JS），
-沿用 core 固定严格验签器、当前 HPKE 参数和安全随机源。
-原生曲线支持是可选优化，仍支持 iOS/iPadOS 16.4。禁止全局替换 WebCrypto 或注入
+使用 core 的 ML-DSA-65 + ECDSA-P384 复合控制签名、ECDSA-P384 设备签名与 X-Wing（`0x647A`）HPKE，
+沿用 core 固定严格验签器、当前 HPKE 参数和安全随机源。涉及私钥的运算没有纯 JavaScript 回退：
+X-Wing、ML-DSA-65、P-384 密钥派生和传输公钥派生只在 core 的 WebAssembly 模块里执行，P-384 签名
+只在 WebCrypto 里执行。WebCrypto 不能直接导入单独的 P-384 标量，所以由 WebAssembly 模块从签名种子
+派生每个 P-384 标量及其公钥点，并输出包含公钥的 PKCS#8；客户端把它导入为不可导出的 WebCrypto 签名
+密钥，然后清零临时缓冲区。这让私钥标量运算不进入 JavaScript，但不能对同源代码隐藏已解包的种子。没有
+WebAssembly 的客户端（例如处于锁定模式的 iOS 设备）直接拒绝并给出指引，不打开加密工作区；同时覆盖
+X-Wing 和签名模块的 iOS 原生模块是计划中的后续项（[提案 §13](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#13-运行时)）。
+只用公开数据的验签，在没有 WebAssembly 的地方可以使用成熟的 JavaScript 库。仍支持 iOS/iPadOS 16.4；
+WebCrypto P-384 签名及导入这类 PKCS#8 密钥在该版本上仍需真机确认。禁止全局替换 WebCrypto 或注入
 可改变信任的验签器。数学验签不授予当前设备权限或执行权；host 仍以真正验证的账本、
 独立钉住的 genesis 和预期设备为依据。
 
 本地保护使用 AES-256-GCM KEK，每次包装使用新的安全 96 位 nonce 和 128 位 tag。
-认证包装版本、账号、工作区、钉住的 genesis、设备签名公钥、安装身份及封闭的密钥
+认证包装版本、账号、工作区、钉住的 genesis、deviceId、安装身份及封闭的密钥
 用途。同一 KEK 的 nonce 在不同写入者或恢复后也不能重复；重试保留包装，不重新包装。
 epoch 与候选载荷保留 core 完整内层绑定。AES-GCM 只用于本地包装。
 本地包装版本 1 的 blob 为 `0x01 || nonce[12] || ciphertext || tag[16]`。
 AAD 为以下数组的规范 DAG-CBOR：
 `["lody-e2ee/client-custody/v1\0", 1, accountId, workspaceId, genesis, device, installationId, purpose]`。
-其中 `\0` 表示一个 NUL，genesis/device 为 32 字节串，installationId 为安全随机
+其中 `\0` 表示一个 NUL，genesis 与 device（即 deviceId）为 32 字节串，installationId 为安全随机
 32 字节的小写 hex。拒绝未知版本或错误长度。这是本地不透明包装，不是账本信封，也不
 授权跨平台迁移身份；账本/内容字节保持不变。原生和浏览器适配器使用同一包装合同，
 不暴露 KEK 字节。
 
 | 平台 | 必需策略 | 拒绝与证据边界 |
 | --- | --- | --- |
-| Web | IndexedDB 持久化不可导出的 AES-GCM CryptoKey 与已包装的曲线私钥、设备凭证、epoch 材料。报告保护可用前，读回实际密钥并解包/验证。 | 不支持、只读、丢失、读回 null 或保留数据损坏均阻塞保护空间打开；仅内存保护不足。 |
+| Web | IndexedDB 持久化不可导出的 AES-GCM CryptoKey 与已包装的密钥种子、设备凭证、epoch 材料。报告保护可用前，读回实际密钥并解包/验证。 | 不支持、只读、丢失、读回 null 或保留数据损坏均阻塞保护空间打开；仅内存保护不足。 |
 | iOS | 设备绑定、不可迁移的 Keychain KEK，使用 `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`，不可同步，不要求每次生物识别。应用存储保留包装和独立安装 marker。 | 首次解锁前返回 locked；Keychain 残留但应用安装不匹配时不得续用旧身份。原生属性和实际重开须单独验收。 |
 | Android | 设备绑定的 Android Keystore AES-GCM 密钥；随机加密、无 padding、不要求每次用户认证。安装数据只存 credential-encrypted 应用存储，使用密钥前检查 `UserManager.isUserUnlocked()`，不要求屏幕一直解锁。 | API/版本探针须证明首次解锁可用、不可导出、nonce 行为及 backup/data-extraction 排除。`setUnlockedDeviceRequired(true)` 在重新锁屏后也限制使用，不能当作首次解锁后可用。目标版本无法满足策略时拒开。 |
 
 原生插件仅提供绑定后的 status/create/wrap/unwrap/delete，不返回 KEK，不提供任意
-文件/Keychain API。受信 JS 可接收解包的曲线/epoch 材料用于现有算法。本端口和未接入
+文件/Keychain API。受信 JS 可接收解包的 epoch 材料用于对称内容加密（这部分不变），也可接收解包的
+密钥种子，但只能把种子交给 core 的 WebAssembly 模块，从不对私钥标量做运算。本端口和未接入
 的实验 host-key API 均不向 IPC 授予任意签名能力。
 
 ## 安装与原件
@@ -61,7 +71,7 @@ store 先捕获该路由范围再读取；保留回执标识要打开保护并�
 | --- | --- |
 | 无回执且无保护状态残留 | 显式启动配对，分配独立密钥，先保存 prepared 回执，再创建保护；单纯缺失不能自动启动。 |
 | prepared | 只核对同一安装的创建，原密钥只包装一次；原生结果未知则保持未决。 |
-| protected | 读回 KEK 与精确包装，解包并验证签名/加密密钥对，再原子标为 ready。 |
+| protected | 读回 KEK 与精确包装，解包并验证这些种子能还原出设备公钥和 deviceId，再原子标为 ready。 |
 | ready | 仅表示本地保管可用；host 仍须分别验证桌面接纳、凭证、当前成员/设备和获准 epoch，才能开放 runtime。 |
 | retired | 拒绝重开该安装。显式桌面重新审批后，replace 在同一位置原子归档精确旧回执并选择受保护的新身份，保留未决原件。 |
 | 任一侧缺失、重装、损坏或状态不明 | 保留原件，仅以完整保留证据核对同一操作；否则要求桌面重新审批，不续用残余钥匙，不生成身份覆盖。 |
@@ -87,7 +97,7 @@ next，phase 为 protected，revision 为 oldRevision+1。拒绝复用任何已�
 | 原件 | 持久化与完成的负责人 |
 | --- | --- |
 | 配对请求、审批/claim 凭证及签名提交 | 个人设备 host 在联网前保留第一份精确请求/CBOR 与稳定 ID，完成沿用既有提交回执/确认规则。 |
-| 已验证账本字节、head/count 和游标 | 既有 feed/pin 端口在推进检查点前持久化；重放验证钉住的连续历史。保存的标签不授予权限。 |
+| 已验证账本字节、head/count 和游标 | 既有 feed/pin 端口在推进钉住的 head/count 前持久化；重放验证钉住的连续历史。保存的标签不授予权限。 |
 | 入站信封、安装报告、distribution/repair/outbox/snapshot 工作 | 既有 core journal 在联网或推进游标前保留原密文、签名及任务状态；结果未知重试相同字节，不重签、不换 parent。 |
 | 包装身份与本地安装回执 | ClientInstallationStore 保留一个当前指针和不可变退休回执。普通 revision/CAS 保留同一安装；批准后的原子 replace 切换身份并保留旧包装/journal。ClientKeyCustody 拥有保护与原生操作生命周期，不决定批准。 |
 
@@ -101,10 +111,10 @@ next，phase 为 protected，revision 为 oldRevision+1。拒绝复用任何已�
 
 | 负责人 | 边界 |
 | --- | --- |
-| Core crypto/signer/HPKE | 现有签名接口与固定验签器；浏览器兼容须保留冻结向量及桌面双向互操作，适配器不选择信任策略。 |
+| Core crypto/signer/HPKE | core 的签名接口、固定验签器和 WebAssembly 模块；浏览器兼容须通过共享的独立测试向量，并与桌面双向互操作，适配器不选择信任策略。 |
 | 存储适配器 | 实现既有账本/提交/密钥端口及仅负责安装的 CAS store；原子持有副本，事务不含网络/crypto。 |
 | Client custody 适配器 | 持久化/探测 KEK，认证完整本地绑定，区分 installed/candidate 能力；无明文/文件回退。 |
-| 可移植个人设备 host | 通过 ports 复用配对、claim、完整账本验证、收钥、管理与限定 RPC 签名；无 Node 依赖，不复制 Electron 服务树。 |
+| 可移植个人设备 host | 通过 ports 复用配对、claim、从加入路径锚点开始的账本验证、收钥、管理与限定 RPC 签名；无 Node 依赖，不复制 Electron 服务树。 |
 | 共享 runtime/platform bridge | 通过现有 E2eeWorkspaceRuntime 合同独占 host 组合与账号/工作区/genesis/设备的生命周期和退役；正文出口、保护通道消费其显式能力。 |
 
 可移植 host 不要求新建工作区或恢复库。保护空间打开需要持久保管、获准设备身份，
@@ -112,9 +122,10 @@ next，phase 为 protected，revision 为 oldRevision+1。拒绝复用任何已�
 密钥不单独构成拒开条件。各操作保留现有权限、epoch/generation 检查。普通本地工作区
 保持行为；不支持的通道不得静默进入明文路径。
 
-[共享固定向量](../../packages/e2ee-core/test/client-custody-vector.json)固定全部五种用途、
+[共享固定向量](../../packages/e2ee-core/test/client-custody-vector.json)固定每一种用途、
 NUL 结尾 domain、规范文本/字节串 AAD 和本地版本 1 包装字节，KEK/nonce/载荷均为公开
-合成输入。独立生成器使用另一份最小 CBOR 编码器与 OpenSSL；测试核对锁定的 DAG-CBOR
+合成输入。封闭的用途集合新增 `signature-seed`，用于包装设备的签名种子；保管里已有的 Ed25519
+种子改作传输密钥。新用途会改变这些向量和原生钥匙串插件；当前文件早于它，只固定五种用途。独立生成器使用另一份最小 CBOR 编码器与 OpenSSL；测试核对锁定的 DAG-CBOR
 库、WebCrypto 和 noble AES-GCM，并拒绝绑定/用途调换。原生适配器使用同一 JSON 字节。
 本地 AAD 不得扩展刻意不含文本的账本受限 CBOR 子集。
 公开合成 KEK 在原生单元测试内部使用；这些向量不授权增加生产 KEK 导入/导出或插件
@@ -122,7 +133,7 @@ NUL 结尾 domain、规范文本/字节串 AAD 和本地版本 1 包装字节，
 
 本次定义端口、纯替换计划器和固定向量检查，不实现持久安装 store。
 浏览器跨进程 KEK 持久化、真实 IDB abort/配额/CAS、
-曲线/HPKE 字节互通、可移植 host/runtime 组合、原生首次解锁/重装及最低 OS 真机验收
+签名/HPKE 字节互通、iOS 16.4 WebKit 上的 WebCrypto P-384 签名与 PKCS#8 导入、可移植 host/runtime 组合、原生首次解锁/重装及最低 OS 真机验收
 均须后续实现证据，不表示已部署。
 
 
@@ -179,8 +190,9 @@ passkey 使用经真实用户验证的 PRF 输出，通过既有 HKDF 域与 vau
 
 ### 在现有设备宿主内恢复
 
-先认证恢复包，再以包内 genesis 验证完整成员历史及检查点，核对当前账号、成员身份、R
-和当前密钥承诺。R 仅按既有恢复协议接纳当前浏览器；已有效接纳但缺钥匙时沿用同一
+先认证恢复包，再从包内 genesis 重放完整成员历史，核对账本链在包内固定的长度处命中包内
+固定的链头，并核对当前账号、成员身份、有效的 R 和当前密钥承诺。R 仅按既有恢复协议接纳当前
+浏览器，并附上当前浏览器的持有证据；已有效接纳但缺钥匙时沿用同一
 设备身份与原 offer，不重复接纳，不恢复已撤销设备。保留原件、pins、保管与安装读回。
 成功接纳不等于已收到钥匙；只有当前浏览器独立验证并安装后才开放内容。
 

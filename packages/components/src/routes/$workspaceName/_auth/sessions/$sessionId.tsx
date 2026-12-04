@@ -9,6 +9,7 @@ import { formatSessionTabSearch } from '@/lib/session-tab-url';
 import { parsePrRepoSearchParam } from '@/components/sessions/pr-tab-target';
 
 export type SessionDetailSearch = {
+  panel?: string;
   tab?: string;
   /** When set, opens the PR sidebar tab (desktop) or full-screen PR view (mobile). */
   pr?: number;
@@ -86,6 +87,8 @@ export const Route = createFileRoute('/$workspaceName/_auth/sessions/$sessionId'
   validateSearch: (search: Record<string, unknown>): SessionDetailSearch => {
     const pr = parsePrNumber(search.pr);
     return {
+      ...search,
+      panel: typeof search.panel === 'string' ? search.panel : undefined,
       tab: typeof search.tab === 'string' ? search.tab : undefined,
       pr,
       prRepo: pr !== undefined ? parsePrRepoSearchParam(search.prRepo) : undefined,

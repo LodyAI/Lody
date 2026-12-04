@@ -13,6 +13,9 @@ pipeline and returns the full bearer URL to the agent. A recipient-encrypted
 mailbox supports approval from another device without putting plaintext credentials
 in the control plane. Each request creates an independent share so it neither
 requires another device's old secret nor changes what existing readers can access.
+A [2026-12-03 proposal](../../proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)
+would add X-Wing HPKE delivery as `version: 2` beside the RSA-OAEP key, with the same
+request and origin binding, and drop RSA once version 1 clients have aged out.
 
 ## Ownership and trade-offs
 

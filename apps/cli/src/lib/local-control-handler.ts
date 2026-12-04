@@ -1,4 +1,8 @@
 import {
+  pluginControlEnvelope,
+  type PluginControlEnvelope,
+} from '../plugins/plugin-control-approval';
+import {
   LOCAL_E2EE_PAIRING_PATH,
   LOCAL_E2EE_RESET_PATH,
   LocalE2eeResetRequestSchema,
@@ -67,6 +71,8 @@ const PROJECT_CONTROL_TYPES: ReadonlyArray<LocalProjectControlRequestValidated['
   LocalProjectControlRequestSchema.options.map((option) => option.shape.type.value);
 
 export interface LocalSessionControlConfig {
+  approvePluginAction?: (request: object, signal?: AbortSignal) => Promise<boolean>;
+  dispatchPlugin?: (message: PluginControlEnvelope) => Promise<Record<string, unknown>>;
   dispatchAutomation?: (message: AutomationControlRequest) => Promise<AutomationControlResponse>;
   dispatchSessionInboxDeliver?: (
     message: SessionInboxDeliverRequest
@@ -322,6 +328,10 @@ async function handleMachineRpcRequest(
   }
 
   try {
+    if (message.method === 'plugin/control' && message.params.action !== 'inspect') {
+      if (!(await config.approvePluginAction?.(message, signal)) || signal?.aborted)
+        return handlerResponse(403, { ok: false, error: 'plugin_approval_required' });
+    }
     const response = await config.dispatchMachineRpc(message, signal);
     const validated = LocalMachineRpcResponseSchema.safeParse(response).success;
     if (!validated) {
@@ -415,6 +425,31 @@ export class LocalControlHandler {
     onSessionResponse?: (response: LocalSessionControlResponse) => void;
     signal?: AbortSignal;
   }): Promise<LocalControlHandlerResponse> {
+    if (request.path === '/plugin/control')
+      return (async () => {
+        if (!this.config.dispatchPlugin)
+          return handlerResponse(503, { ok: false, error: 'plugin_host_unavailable' });
+        try {
+          const parsed = pluginControlEnvelope.safeParse(JSON.parse(request.rawBody));
+          if (!parsed.success) return handlerResponse(400, { ok: false, error: 'invalid_request' });
+          const body = parsed.data;
+          if (
+            body.command.action !== 'logs' &&
+            (!(await this.config.approvePluginAction?.(
+              { machineId: this.config.machineId, ...body },
+              request.signal
+            )) ||
+              request.signal?.aborted)
+          )
+            return handlerResponse(403, { ok: false, error: 'plugin_approval_required' });
+          return handlerResponse(200, {
+            ok: true,
+            ...(await this.config.dispatchPlugin(body)),
+          });
+        } catch {
+          return handlerResponse(400, { ok: false, error: 'plugin_control_failed' });
+        }
+      })();
     if (request.path === AUTOMATION_CONTROL_PATH) {
       return (async () => {
         let raw: unknown;

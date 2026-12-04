@@ -5433,9 +5433,9 @@ describe('rpc-secret v2 across released and updated peers in ordinary workspaces
     disposable.dispose();
     await expect(disposable.decrypt(before, 'context-a')).rejects.toThrow('disposed');
     setXWingHpkeWasmEnabled(false);
-    await expect(createRpcSecretRecipient(2)).rejects.toThrow('unavailable');
+    await expect(createRpcSecretRecipient(2)).rejects.toThrow('e2ee_wasm_unavailable');
     await expect(encryptRpcSecret(v2.publicKey, 'viewer-url', 'context-a')).rejects.toThrow(
-      'unavailable'
+      'e2ee_wasm_unavailable'
     );
     await expect(
       v1.decrypt(await encryptRpcSecret(v1.publicKey, 'viewer-url', 'context-a'), 'context-a')

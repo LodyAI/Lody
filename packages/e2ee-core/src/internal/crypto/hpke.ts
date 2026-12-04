@@ -5,6 +5,7 @@ import { copyEpochKeyBytes } from '../foundation/epoch-key';
 import { ValidationError } from '../foundation/errors';
 import { borrowEncryptionSeed } from '../foundation/encryption-handle';
 import { openXWingHpkeBase, sealXWingHpkeBase } from './xwing';
+import { xwingHpkeWasmActive } from './xwing-hpke-wasm';
 
 /** Size in bytes of an X-Wing HPKE encapsulated key (`enc`). */
 export const HPKE_ENC_BYTES = 1120;
@@ -105,6 +106,7 @@ export function sealEpochKeyHpke(
               } catch {
                 throw error('random-unavailable');
               }
+              if (!xwingHpkeWasmActive()) throw error('native-unavailable');
               const sealed = sealXWingHpkeBase(recipient, ekm, info(), aad, plaintext);
               if (
                 !sealed ||
@@ -171,6 +173,7 @@ export function openEpochKeyHpke(
                 actual.some((byte, i) => byte !== recipient[i])
               )
                 throw error('recipient-mismatch');
+              if (!xwingHpkeWasmActive()) throw error('native-unavailable');
               const opened = openXWingHpkeBase(lease.seed, enc, info(), aad, ct);
               if (!opened || opened.byteLength !== 32) throw error('open-failed');
               plaintext = opened;

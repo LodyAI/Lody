@@ -59,7 +59,7 @@ export const importBrowserDevice = Effect.fnUntraced(function* (input: {
           try {
             const publicKey = Result.getOrThrow(Bytes.signingPublicKey(getPublicKey(signing)));
             encryptionHandle = createEncryptionHandle(input.encryptionPrivate);
-            if (Result.isFailure(encryptionHandle)) throw fail('invalid-private-key');
+            if (Result.isFailure(encryptionHandle)) throw encryptionHandle.failure;
             const managed = encryptionHandle.success;
             const active = new Set<Promise<void>>();
             let closed = false;
@@ -130,7 +130,7 @@ export const importBrowserDevice = Effect.fnUntraced(function* (input: {
             throw cause;
           }
         },
-        catch: () => fail('invalid-private-key'),
+        catch: (cause) => (cause instanceof ContentError ? cause : fail('invalid-private-key')),
       })
     ),
     (device) => device.close

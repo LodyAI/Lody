@@ -1491,6 +1491,7 @@ export type SystemNoticeName =
   | 'task_proposal'
   | 'schedule_proposal'
   | 'schedule_edit_proposal'
+  | 'plugin_proposal'
   | 'agent_role_proposal'
   | 'session_fork_origin';
 
@@ -1698,6 +1699,7 @@ export type SystemNoticeMeta = {
   task_proposal: TaskProposalMeta;
   schedule_proposal: ScheduleProposalMeta;
   schedule_edit_proposal: ScheduleEditProposalMeta;
+  plugin_proposal: import('./plugins/proposal').PluginProposalMeta;
   agent_role_proposal: AgentRoleProposalMeta;
   session_fork_origin: SessionForkOriginMeta;
 };

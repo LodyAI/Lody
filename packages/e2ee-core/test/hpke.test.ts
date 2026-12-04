@@ -74,46 +74,67 @@ describe('fixed Base X-Wing HPKE epoch primitive through the public entry', () =
     ).toMatchObject({ code: 'native-unavailable' });
   });
 
-  it('matches independent Python X-Wing HPKE Base KAT in both WASM and pure-JS backends', () => {
+  it('matches independent Python X-Wing HPKE Base KAT in WASM and fails closed without WASM', () => {
     const k = vector.xwing;
-    for (const wasm of [true, false]) {
-      setXWingHpkeWasmEnabled(wasm);
-      expect(Public.xwingHpkeWasmActive()).toBe(wasm);
-      const sealed = sealXWingHpkeBase(
-        bytes(k.pkR),
-        bytes(k.ikmE),
-        bytes(k.info),
-        bytes(k.aad),
-        bytes(k.pt)
-      );
-      expect(sealed).not.toBeUndefined();
-      expect(hex(sealed!.enc)).toBe(k.enc);
-      expect(hex(sealed!.ct)).toBe(k.ct);
-      const opened = openXWingHpkeBase(
-        bytes(k.skR),
-        sealed!.enc,
-        bytes(k.info),
-        bytes(k.aad),
-        sealed!.ct
-      );
-      expect(opened).not.toBeUndefined();
-      expect(hex(opened!)).toBe(k.pt);
-    }
+    setXWingHpkeWasmEnabled(true);
+    expect(Public.xwingHpkeWasmActive()).toBe(true);
+    const sealed = sealXWingHpkeBase(
+      bytes(k.pkR),
+      bytes(k.ikmE),
+      bytes(k.info),
+      bytes(k.aad),
+      bytes(k.pt)
+    );
+    expect(sealed).not.toBeNull();
+    expect(hex(sealed!.enc)).toBe(k.enc);
+    expect(hex(sealed!.ct)).toBe(k.ct);
+    const opened = openXWingHpkeBase(
+      bytes(k.skR),
+      sealed!.enc,
+      bytes(k.info),
+      bytes(k.aad),
+      sealed!.ct
+    );
+    expect(opened).not.toBeNull();
+    expect(hex(opened!)).toBe(k.pt);
+
+    setXWingHpkeWasmEnabled(false);
+    expect(Public.xwingHpkeWasmActive()).toBe(false);
+    expect(
+      sealXWingHpkeBase(bytes(k.pkR), bytes(k.ikmE), bytes(k.info), bytes(k.aad), bytes(k.pt))
+    ).toBeUndefined();
+    expect(
+      openXWingHpkeBase(bytes(k.skR), sealed!.enc, bytes(k.info), bytes(k.aad), sealed!.ct)
+    ).toBeUndefined();
   });
 
-  it('matches independently encoded epoch AAD and Python X-Wing HPKE bytes in WASM and JS fallback', async () => {
+  it('matches independently encoded epoch AAD and Python X-Wing HPKE bytes in WASM, failing closed without WASM', async () => {
     expect(hex(ok(Public.epochHpkeAad(context)))).toBe(v.aad);
-    for (const wasm of [true, false]) {
-      setXWingHpkeWasmEnabled(wasm);
-      deterministicRandom();
-      const sealed = await Effect.runPromise(Public.sealEpochKeyHpke(recipient, key, context));
-      expect(sealed).toEqual(payload());
-      const opened = await Effect.runPromise(
-        Public.openEpochKeyHpke(await pair(), recipient, context, sealed)
-      );
-      expect(hex(copyEpochKeyBytes(opened))).toBe(v.pt);
-      expect(Object.keys(opened)).toEqual([]);
-      vi.restoreAllMocks();
+    setXWingHpkeWasmEnabled(true);
+    deterministicRandom();
+    const sealed = await Effect.runPromise(Public.sealEpochKeyHpke(recipient, key, context));
+    expect(sealed).toEqual(payload());
+    const keyPair = await pair();
+    const opened = await Effect.runPromise(
+      Public.openEpochKeyHpke(keyPair, recipient, context, sealed)
+    );
+    expect(hex(copyEpochKeyBytes(opened))).toBe(v.pt);
+    expect(Object.keys(opened)).toEqual([]);
+    vi.restoreAllMocks();
+
+    setXWingHpkeWasmEnabled(false);
+    expect(await failure(Public.sealEpochKeyHpke(recipient, key, context))).toMatchObject({
+      code: 'native-unavailable',
+    });
+    expect(
+      await failure(Public.openEpochKeyHpke(keyPair, recipient, context, sealed))
+    ).toMatchObject({
+      code: 'native-unavailable',
+    });
+    const handleWithoutWasm = createEncryptionHandle(bytes(v.skR));
+    expect(Result.isFailure(handleWithoutWasm)).toBe(true);
+    if (Result.isFailure(handleWithoutWasm)) {
+      expect(handleWithoutWasm.failure.code).toBe('wasm-unavailable');
     }
   });
 
@@ -214,17 +235,13 @@ describe('fixed Base X-Wing HPKE epoch primitive through the public entry', () =
         await failure(Public.openEpochKeyHpke(keys, recipient, context, changed))
       ).toMatchObject({ code: 'open-failed' });
     }
-    for (const wasm of [true, false]) {
-      setXWingHpkeWasmEnabled(wasm);
-      const lowEnc = bytes(v.enc);
-      lowEnc.fill(0, 1088, 1120);
-      expect(
-        await failure(
-          Public.openEpochKeyHpke(keys, recipient, context, { ...payload(), enc: lowEnc })
-        )
-      ).toMatchObject({ code: 'open-failed' });
-    }
-    setXWingHpkeWasmEnabled(true);
+    const lowEnc = bytes(v.enc);
+    lowEnc.fill(0, 1088, 1120);
+    expect(
+      await failure(
+        Public.openEpochKeyHpke(keys, recipient, context, { ...payload(), enc: lowEnc })
+      )
+    ).toMatchObject({ code: 'open-failed' });
     const other = ok(createEncryptionHandle(new Uint8Array(32).fill(0x99)));
     expect(
       await failure(Public.openEpochKeyHpke(other.encryption, recipient, context, payload()))

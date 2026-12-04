@@ -138,6 +138,17 @@ const RPC_SECRET_V2_INFO = new TextEncoder().encode('lody-machine-rpc-secret/v2\
 const buildV2AdditionalData = (keyId: string, context: string): Uint8Array =>
   new TextEncoder().encode(`${RPC_SECRET_ENVELOPE_V2_TYPE}\0${keyId}\0${context}`);
 
+/**
+ * Failure text for a sealed-box error. `unavailable` carries the `e2ee_wasm_unavailable`
+ * code that clients already map to the WebAssembly-unavailable guidance.
+ */
+const sealedBoxFailure = (action: string, code: string): Error =>
+  new Error(
+    code === 'unavailable'
+      ? `e2ee_wasm_unavailable: ${action} needs WebAssembly, which is unavailable in this runtime.`
+      : `${action} failed (${code}).`
+  );
+
 type SealedBoxModule = Pick<
   typeof import('@lody/e2ee-core/protocol'),
   | 'generateXWingSealedBoxKey'
@@ -178,17 +189,17 @@ export const xwingSealedBoxPort: XWingSealedBoxPort = {
   async generate() {
     const generated = (await loadSealedBox()).generateXWingSealedBoxKey();
     if (Result.isFailure(generated))
-      throw new Error(`X-Wing unavailable (${generated.failure.code}).`);
+      throw sealedBoxFailure('X-Wing key creation', generated.failure.code);
     return generated.success;
   },
   async seal(publicKey, info, aad, plaintext) {
     const sealed = (await loadSealedBox()).sealXWingSealedBox(publicKey, info, aad, plaintext);
-    if (Result.isFailure(sealed)) throw new Error(`X-Wing seal failed (${sealed.failure.code}).`);
+    if (Result.isFailure(sealed)) throw sealedBoxFailure('X-Wing sealing', sealed.failure.code);
     return sealed.success;
   },
   async open(seed, info, aad, sealed) {
     const opened = (await loadSealedBox()).openXWingSealedBox(seed, info, aad, sealed);
-    if (Result.isFailure(opened)) throw new Error(`X-Wing open failed (${opened.failure.code}).`);
+    if (Result.isFailure(opened)) throw sealedBoxFailure('X-Wing opening', opened.failure.code);
     return opened.success;
   },
 };
@@ -258,7 +269,7 @@ const createRpcSecretRecipientV2 = async (): Promise<RpcSecretRecipient<RpcSecre
   const box = await loadSealedBox();
   const generated = box.generateXWingSealedBoxKey();
   if (Result.isFailure(generated)) {
-    throw new Error(`Machine RPC secret v2 is unavailable (${generated.failure.code}).`);
+    throw sealedBoxFailure('Machine RPC secret v2', generated.failure.code);
   }
   const seed = generated.success.seed;
   let disposed = false;
@@ -286,7 +297,7 @@ const createRpcSecretRecipientV2 = async (): Promise<RpcSecretRecipient<RpcSecre
         base64UrlToBytes(parsed.sealed)
       );
       if (Result.isFailure(opened)) {
-        throw new Error(`Machine RPC secret could not be opened (${opened.failure.code}).`);
+        throw sealedBoxFailure('Opening a machine RPC secret', opened.failure.code);
       }
       try {
         return new TextDecoder('utf-8', { fatal: true }).decode(opened.success);
@@ -341,7 +352,7 @@ export const encryptRpcSecret = async (
     );
     plaintextBytes.fill(0);
     if (Result.isFailure(sealed)) {
-      throw new Error(`Machine RPC secret v2 could not be sealed (${sealed.failure.code}).`);
+      throw sealedBoxFailure('Sealing a machine RPC secret', sealed.failure.code);
     }
     return schema.parse({
       type: RPC_SECRET_ENVELOPE_V2_TYPE,

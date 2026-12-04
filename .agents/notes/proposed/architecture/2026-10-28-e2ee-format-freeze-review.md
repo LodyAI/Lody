@@ -8,7 +8,7 @@ PR: [#2026](https://github.com/LodyAI/Lody/pull/2026)
 
 ## Abstract
 
-Superseded on 2026-11-06 for the trust anchor only: the owner removed independent confirmation, and the genesis inside an authenticated package is now the anchor. See the [recovery vault](../../../../specs/e2ee/recovery-vault.md#trust-anchor).
+Superseded on 2026-11-06 for the trust anchor only: the owner removed independent confirmation, and the genesis inside an authenticated package is now the anchor. See the [recovery vault](../../../../specs/e2ee/recovery-vault.md#trust-anchor). A [2026-12-03 proposal](2026-12-03-e2ee-pq-signatures-and-checkpoints.md) would also replace the record format reviewed here, including `possess/v2` and recovery package `formatVersion: 1`, before the freeze; the rest of this review stays current until that proposal is approved.
 
 Ledger v1's existing record format can be frozen as-is under the owner's 2026-10-28 decisions. Tag 4 recovery and `possess/v2` stay unchanged, the trust anchor is independently confirmed, and generation and ledger material live in an encrypted package with `formatVersion: 1`. Tag 9, capability 1 and tag 10 were also approved. This is a format conclusion, not a production activation. The recovery vault Spec has since been approved; the vault stays outside the MVP.
 

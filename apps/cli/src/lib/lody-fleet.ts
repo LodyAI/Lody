@@ -1,4 +1,10 @@
 import { encryptedGithubTokenPort } from './e2ee/runtime-cloud-port';
+import { projectConfigStore } from '../plugins/project-config-store';
+import { makePluginApproval } from '../plugins/plugin-control-approval';
+import {
+  composeMachineHostDispatch,
+  type ResolveStandalonePluginOperation,
+} from '../plugins/workflow/daemon-command-executor';
 import path from 'node:path';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import type { LodyPresenceStateMap, ManagedDaemonUpgradeOptions } from '@lody/shared';
@@ -116,6 +122,7 @@ import {
   type SessionMeta,
 } from '@lody/shared';
 import type { LocalLoroDataPlaneServerLegacy } from '@lody/shared/local-loro-data-plane-server';
+import type { PluginRuntime } from '../plugins/plugin-runtime';
 import { Effect } from 'effect';
 import { ScheduleConfigurationError } from './schedules/schedule-engine';
 import {
@@ -188,6 +195,9 @@ function keepsEncryptedMode(
 }
 
 export class LodyFleet {
+  private readonly resolveStandalonePluginOperation?: ResolveStandalonePluginOperation;
+  private pluginWorkspaceId?: string;
+  private plugins?: PluginRuntime;
   private readonly logger: Logger;
   private readonly builtinAgentConfigCliTypes: CliType[];
   private readonly supportRegistryAgentTypes: string[];
@@ -277,6 +287,7 @@ export class LodyFleet {
   private reconcileRetryDelayMs = 0;
 
   constructor(options: {
+    resolveStandalonePluginOperation?: ResolveStandalonePluginOperation;
     logger: Logger;
     builtinAgentConfigCliTypes: CliType[];
     supportRegistryAgentTypes?: string[];
@@ -298,6 +309,7 @@ export class LodyFleet {
     onFatalAuthFailure?: (error: Error) => void;
     onProcessLifecycleAction?: (action: MachineProcessLifecycleAction) => void;
   }) {
+    this.resolveStandalonePluginOperation = options.resolveStandalonePluginOperation;
     this.logger = options.logger;
     this.builtinAgentConfigCliTypes = options.builtinAgentConfigCliTypes;
     this.supportRegistryAgentTypes = options.supportRegistryAgentTypes ?? [];
@@ -375,6 +387,18 @@ export class LodyFleet {
 
     this.runtimeStateReporter.setStartupStage('fleet-start');
     const localControlConfig: LocalSessionControlConfig = {
+      approvePluginAction: makePluginApproval(),
+      dispatchPlugin: async ({ command, encryptedWorkspaceId }) => {
+        if (encryptedWorkspaceId !== undefined) {
+          const runtime = this.runtimes.get(encryptedWorkspaceId);
+          if (!runtime) throw Error('Encrypted workspace not running');
+          return runtime.lody.dispatchEncryptedPluginControl(command);
+        }
+        if (!this.plugins) throw new Error('Plugin host unavailable');
+        const { Registry } = await import('../plugins/workflow/plugin-registry');
+        if (!this.plugins || this.stopped) throw new Error('Plugin host unavailable');
+        return this.plugins.runPromise(Effect.flatMap(Registry, (r) => r.dispatch(command)));
+      },
       machineId: this.machineId,
       logger: this.logger,
       dispatchSession: async (message, options) =>
@@ -502,13 +526,43 @@ export class LodyFleet {
       // D-O14: the single implicit workspace is provisioned before bootstrap
       // so a first run and a restart take the same path.
       await traceAsync(this.logger, 'startup.local_workspace_provision', undefined, async () => {
-        await ensureImplicitLocalWorkspace({
+        const workspace = await ensureImplicitLocalWorkspace({
           catalog: this.localWorkspaceCatalog,
           identity: { userId: this.userId, createdAt: new Date(getServerNow()).toISOString() },
           machineId: this.machineId,
           machineName: this.machineName,
           logger: this.logger,
         });
+        if (workspace.role === 'owner' && process.env.LODY_PLUGIN_SAFE_MODE !== '1') {
+          const plugin = await import('../plugins/plugin-runtime').catch(() => {
+            this.logger.warn('Plugin runtime unavailable');
+            return undefined;
+          });
+          if (!plugin || this.stopped) return;
+          const { makePluginRuntime, Registry } = plugin;
+          const daemon = makePluginRuntime(
+            path.join(getLodyDataDir(), 'plugins', encodeURIComponent(workspace.id)),
+            workspace.id,
+            this.machineId,
+            (m) => this.logger.warn(m),
+            undefined,
+            composeMachineHostDispatch(this.resolveStandalonePluginOperation),
+            async (frame) =>
+              (await this.runtimes.get(workspace.id)?.lody.admitPluginEvent(frame)) ?? false,
+            projectConfigStore(
+              () => this.runtimes.get(workspace.id)?.lody.documentManager,
+              workspace.id as WorkspaceId,
+              this.machineId
+            )
+          );
+          this.pluginWorkspaceId = workspace.id;
+          this.plugins = daemon;
+          void daemon.runPromise(Effect.flatMap(Registry, (r) => r.start)).catch(async () => {
+            if (this.plugins === daemon) this.plugins = undefined;
+            this.logger.warn('Plugin catalog unavailable');
+            await daemon.dispose().catch(() => this.logger.warn('Plugin cleanup failed'));
+          });
+        }
       });
     }
 
@@ -799,6 +853,7 @@ export class LodyFleet {
     // Host lease remains held until this shutdown barrier completes.
     const localServicesStopped = Promise.allSettled([
       stopLocalIpcSocketServers(),
+      this.plugins?.dispose(),
       stopLocalTerminalServer(),
       stopLocalLoroDataPlaneServer(),
       stopLodyMcpHttpServer(),
@@ -1227,7 +1282,9 @@ export class LodyFleet {
       const workspaceStartAt = Date.now();
       try {
         lody = await Lody.create({
+          resolveStandalonePluginOperation: this.resolveStandalonePluginOperation,
           logger: workspaceLogger,
+          localPlugin: workspace.id === this.pluginWorkspaceId ? () => this.plugins : undefined,
           onEncryptedAuthorityConfirmed: (startedAt) =>
             this.confirmEncryptedAuthority(workspace.id, startedAt),
           onEncryptedWindowNotice: (active, window) => {

@@ -1,7 +1,10 @@
 import type { LucideIcon } from 'lucide-react';
 import type { PlatformCapability } from '@lody/platform';
 import { useAtomValue } from 'jotai';
-import { lodyAgentFeatureEnabledAtom } from '../../atoms/settings';
+import {
+  lodyAgentFeatureEnabledAtom,
+  internalExtensionsFeatureEnabledAtom,
+} from '../../atoms/settings';
 import { useAppCapabilityCheck } from '../../lib/app-platform';
 import { getIpcServices } from '../../lib/electron-ipc-client';
 import { useWorkspaceFeature } from '../../hooks/use-workspace-feature';
@@ -75,6 +78,7 @@ export type SettingsTabId =
   | 'ai-usage'
   | 'billing'
   | 'data'
+  | 'plugins'
   | 'about';
 
 export type SettingsPath =
@@ -96,6 +100,7 @@ export type SettingsPath =
   | '/$workspaceName/settings/ai-usage'
   | '/$workspaceName/settings/billing'
   | '/$workspaceName/settings/data'
+  | '/$workspaceName/settings/plugins'
   | '/$workspaceName/settings/about';
 
 export type SettingsTabConfig = {
@@ -284,6 +289,14 @@ export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = [
     path: '/$workspaceName/settings/billing',
   },
   {
+    id: 'plugins',
+    section: 'workspace',
+    labelKey: 'settings.tabs.plugins',
+    descriptionKey: 'settings.categories.plugins.description',
+    icon: Plug,
+    path: '/$workspaceName/settings/plugins',
+  },
+  {
     id: 'about',
     section: 'other',
     labelKey: 'settings.tabs.about',
@@ -294,12 +307,14 @@ export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = [
 ];
 
 export function useVisibleSettingsTabs(): SettingsTabConfig[] {
+  const internalExtensions = useAtomValue(internalExtensionsFeatureEnabledAtom);
   const hasCapability = useAppCapabilityCheck();
   const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
   const shortcutsAllowed = useWorkspaceFeature('shortcuts');
   const sharingAllowed = useWorkspaceFeature('sharing');
   return SETTINGS_TAB_CONFIGS.filter(
     (tab) =>
+      (tab.id !== 'plugins' || internalExtensions) &&
       (tab.capability === undefined || hasCapability(tab.capability)) &&
       (!tab.lodyAgent || lodyAgentEnabled) &&
       (!tab.workspaceBundleHost || Boolean(getIpcServices()?.workspaceBundle)) &&
@@ -339,7 +354,9 @@ export function getActiveSettingsTabId(pathname: string): SettingsTabId | null {
     ['/settings/ai-usage', 'ai-usage'],
     ['/settings/stats', 'ai-usage'],
     ['/settings/billing', 'billing'],
+    ['/settings/plugins', 'plugins'],
     ['/settings/about', 'about'],
   ];
+  if (/\/settings\/plugins\/[^/]+\/?$/.test(pathname)) return 'plugins';
   return suffixes.find(([suffix]) => pathname.endsWith(suffix))?.[1] ?? null;
 }

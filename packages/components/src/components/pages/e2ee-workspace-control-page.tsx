@@ -651,6 +651,10 @@ const failureCards: Record<
     body: 'e2ee.control.failure.upgrade',
     action: 'update',
   },
+  'wasm-unavailable': {
+    title: 'e2ee.failure.wasmUnavailable.title',
+    body: 'e2ee.failure.wasmUnavailable.body',
+  },
   'identity-conflict': {
     title: 'e2ee.failure.identityConflict.title',
     body: 'e2ee.control.failure.identityConflict',

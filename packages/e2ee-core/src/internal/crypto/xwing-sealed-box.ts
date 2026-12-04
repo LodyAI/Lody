@@ -5,7 +5,7 @@ import {
   wasmXWingOpen,
   wasmXWingPublicKeyValid,
   wasmXWingSeal,
-  xwingHpkeWasmActive,
+  isWebAssemblyCryptoAvailable,
 } from './xwing-hpke-wasm';
 
 /** Size of an X-Wing sealed-box recipient seed (the only secret a recipient keeps). */
@@ -35,8 +35,10 @@ export class XWingSealedBoxError extends Data.TaggedError('XWingSealedBoxError')
     | 'open-failed';
 }> {}
 
-// Accepts byte arrays from another realm (iframes, test DOMs) the way noble does, then
-// copies them so later checks and the WebAssembly calls see this realm's arrays.
+/**
+ * Accepts byte arrays from another realm (iframes, test DOMs) the way noble does;
+ * `own` then copies them so later checks and the WebAssembly calls see this realm's arrays.
+ */
 const isBytes = (value: unknown): value is Uint8Array =>
   value instanceof Uint8Array ||
   (ArrayBuffer.isView(value) && value.constructor?.name === 'Uint8Array');
@@ -55,12 +57,12 @@ const random = (length: number): Uint8Array | null => {
 };
 
 /**
- * Whether sealed boxes work in this runtime, i.e. the X-Wing HPKE WebAssembly
- * module loaded and passed its known-answer checks. Protocols that negotiate a
- * sealed-box version use this as their "has WebAssembly" signal.
+ * Whether sealed boxes work in this runtime: `isWebAssemblyCryptoAvailable()`, the
+ * shared check that the X-Wing WebAssembly module loaded and passed its known-answer
+ * checks. Protocols that negotiate a sealed-box version use it as their WebAssembly signal.
  */
 export function xwingSealedBoxAvailable(): boolean {
-  return xwingHpkeWasmActive();
+  return isWebAssemblyCryptoAvailable();
 }
 
 /**
