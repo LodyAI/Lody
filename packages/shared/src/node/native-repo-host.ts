@@ -23,7 +23,7 @@ const HOST_LOG = 'host.log';
 const HOST_LOG_MAX_BYTES = 256 * 1024;
 
 /**
- * Records one step: process id and, at start, descriptors closed and hardening.
+ * Records one step: process id and, at start, hardening.
  * The values are booleans, counts and platform names only, never key material or paths.
  */
 async function logHost(dataDir: string, entry: Record<string, unknown>) {
@@ -39,16 +39,16 @@ async function logHost(dataDir: string, entry: Record<string, unknown>) {
 /**
  * The separate host process. `files.lock` makes it unique: a second launch
  * attaches as a client and exits. It keeps no client of its own, so the engine
- * idles out after the last daemon or desktop connection closes.
+ * idles out after the last daemon or desktop connection closes. A start or stop
+ * that passes the engine's limit ends the process (`exitOnStall`), releasing the
+ * lock, so a stuck host never keeps the directory from the next launch.
  */
 export async function runNativeRepoHost(
   dataDir: string,
   addon: Parameters<typeof ensureEngineHost>[0]['addon'] & {
-    readonly closeInheritedDescriptors: () => number;
     readonly hardenHostProcess: () => NativeHostHardening;
   }
 ): Promise<void> {
-  const closedDescriptors = addon.closeInheritedDescriptors();
   /** Before any key reaches this process: no core file, and on Linux no ptrace or memory reads. */
   const hardening = addon.hardenHostProcess();
   await mkdir(dataDir, { recursive: true, mode: 0o700 });
@@ -60,13 +60,13 @@ export async function runNativeRepoHost(
     at: new Date().toISOString(),
     event: 'start',
     pid: process.pid,
-    closedDescriptors,
     hardening,
   }).catch(() => {});
   const host = await ensureEngineHost({
     addon,
     dataDir,
     idleMs: NATIVE_REPO_HOST_IDLE_MS,
+    exitOnStall: true,
     clientOptions: { autoReconnect: false },
   });
   const engine = host.engine;

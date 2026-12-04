@@ -20,6 +20,7 @@ export const NATIVE_ENGINE_EVENT_KINDS = [
   'hostTakeover',
   'hostDisconnect',
   'hostReconnect',
+  'hostStall',
   'migrationFailure',
   'writeBackFailure',
 ] as const;
@@ -78,10 +79,27 @@ export const NativeEngineDiagnosticsSchema = z.strictObject({
           blockedSeal: count,
           openFailures: count,
           lastErrorClass: z.enum(NATIVE_REMOTE_ERROR_CLASSES).optional(),
+          /** Rooms reading this remote live, by the transport each uses. */
+          liveRooms: z.strictObject({ websocket: count, sse: count, longPoll: count }).optional(),
+          websocketFallbacks: count.optional(),
+          websocketReconnects: count.optional(),
+          /** Null when the engine has not pulled from or pushed to the remote since it started. */
+          lastPullMinutesAgo: minutesAgo.nullable().optional(),
+          lastPushMinutesAgo: minutesAgo.nullable().optional(),
         })
       )
       .max(8),
     statusUnavailable: z.literal(true).optional(),
+    /** Failed opens of pulled encrypted content since the engine started, by reason. */
+    openFailures: z
+      .strictObject({
+        decryptFailed: count,
+        badSignature: count,
+        unadmittedWriter: count,
+        missingKey: count,
+        noProvider: count,
+      })
+      .optional(),
   }),
   hostLog: z
     .array(
