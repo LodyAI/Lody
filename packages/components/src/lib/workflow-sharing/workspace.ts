@@ -15,8 +15,6 @@ import {
   normalizeAgentRoleRunConfig,
   type AgentRole,
   type AgentRoleId,
-  type MachineId,
-  type AgentConfigId,
 } from '@lody/shared';
 import {
   ScheduleRepository,
@@ -130,19 +128,6 @@ export class WorkflowSharing {
                 }
               : { ...r.definition.trigger, anchorAt: new Date().toISOString() }
           );
-      for (const r of recipe.resources)
-        if (
-          r.definition.kind === 'prompt' &&
-          this.shortcuts
-            .getSnapshot()
-            .entries.some(
-              (e) => e.slug === (r.definition.kind === 'prompt' ? r.definition.slug : '')
-            )
-        ) {
-          const prior = this.list().find((entry) => entry.fingerprint === recipe.fingerprint);
-          if (!prior?.rows.some((row) => row.path === r.path))
-            throw Error('Prompt slug already exists; existing resources are not overwritten');
-        }
       let receipt = this.list().find(
         (r) =>
           r.fingerprint === recipe.fingerprint &&
@@ -151,6 +136,19 @@ export class WorkflowSharing {
           r.timeZone === binding.timeZone &&
           r.applyRecommendations === Boolean(binding.applyRecommendations)
       );
+      for (const resource of recipe.resources) {
+        const definition = resource.definition;
+        if (definition.kind !== 'prompt') continue;
+        const prior = receipt?.rows.find(
+          (row) => row.path === resource.path && row.state !== 'removed'
+        );
+        if (
+          this.shortcuts
+            .getSnapshot()
+            .entries.some((entry) => entry.slug === definition.slug && entry.id !== prior?.id)
+        )
+          throw Error('Prompt slug already exists; existing resources are not overwritten');
+      }
       if (!receipt) {
         receipt = {
           id: crypto.randomUUID(),
@@ -172,6 +170,12 @@ export class WorkflowSharing {
       for (const row of [...receipt.rows].sort(
         (a, b) => Number(a.kind === 'schedule') - Number(b.kind === 'schedule')
       )) {
+        if (row.state === 'removed') {
+          row.id = crypto.randomUUID();
+          row.state = 'pending';
+          delete row.baseline;
+          this.save(receipt);
+        }
         if (row.state !== 'pending') continue;
         const existing = await this.read(row);
         this.assertCurrent();
@@ -230,15 +234,15 @@ export class WorkflowSharing {
         const now = getServerNow();
         let created: unknown;
         if (resource.definition.kind === 'role') {
-          const role: AgentRole = {
+          const role = normalizeAgentRole({
             v: 1,
-            id: row.id as AgentRoleId,
+            id: row.id,
             ownerUserId: this.userId,
             visibility: 'private',
             name: resource.definition.name,
             description: resource.definition.description,
-            machineId: binding.machineId as MachineId,
-            agentConfigId: binding.agentConfigId as AgentConfigId,
+            machineId: binding.machineId,
+            agentConfigId: binding.agentConfigId,
             runConfig: binding.applyRecommendations
               ? normalizeAgentRoleRunConfig(resource.definition.recommended?.runConfig)
               : {},
@@ -246,7 +250,8 @@ export class WorkflowSharing {
             revision: 1,
             createdAt: now,
             updatedAt: now,
-          };
+          });
+          if (!role) throw Error('Invalid Role');
           row.baseline = await digest(role);
           this.save(receipt);
           this.assertCurrent();
@@ -448,6 +453,10 @@ export class WorkflowSharing {
     this.assertCurrent();
     const receipt = this.list().find((r) => r.id === id);
     if (!receipt) throw Error('Installation not found');
+    const portableRunConfig = (value: unknown) => {
+      const { modelId, modeId, configOptionValues } = normalizeAgentRoleRunConfig(value);
+      return { modelId, modeId, configOptionValues };
+    };
     const resources: Resource[] = [];
     for (const row of receipt.rows) {
       const current = await this.read(row);
@@ -463,7 +472,7 @@ export class WorkflowSharing {
               ? {
                   recommended: {
                     agent: this.agentName(role.agentConfigId) ?? '',
-                    runConfig: normalizeAgentRoleRunConfig(role.runConfig),
+                    runConfig: portableRunConfig(role.runConfig),
                   },
                 }
               : {}),
@@ -506,7 +515,7 @@ export class WorkflowSharing {
               ? {
                   recommended: {
                     agent: this.agentName(value.definition.agent.agentConfigId) ?? '',
-                    runConfig: normalizeAgentRoleRunConfig(value.definition.agent),
+                    runConfig: portableRunConfig(value.definition.agent),
                   },
                 }
               : {}),

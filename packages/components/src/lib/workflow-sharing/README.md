@@ -21,6 +21,7 @@ preserved rather than claimed. These local receipts are not part of awesome-lody
 
 Removal compares current state against the imported baseline and checks ownership.
 Changed resources remain, as do Roles referenced by a preserved imported Schedule.
+Reimporting restores removed resources without reclaiming preserved ones.
 Export reads current resource state into a ZIP containing existing v1 YAML and
 Markdown. It excludes private IDs, credentials and runtime state. Schedule export
 contains its complete current prompt without `roleFile`, preventing repeated Role

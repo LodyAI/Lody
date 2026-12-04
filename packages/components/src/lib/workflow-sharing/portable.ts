@@ -90,6 +90,14 @@ function yaml(source: string): unknown {
   if (doc.errors.length) throw Error('Invalid recipe YAML');
   return doc.toJS({ maxAliasCount: 0 });
 }
+function validatePrompt(
+  prompt: string | undefined,
+  kind: Resource['definition']['kind']
+): asserts prompt is string {
+  if (!prompt?.trim() || /^---\r?\n/.test(prompt)) throw Error('Invalid prompt Markdown');
+  if (strToU8(prompt).length > (kind === 'schedule' ? 32768 : 262144))
+    throw Error('Prompt exceeds format limit');
+}
 export async function parseRecipe(
   files: ReadonlyMap<string, string>,
   source: string
@@ -132,6 +140,7 @@ export async function parseRecipe(
     .parse(yaml(frontmatter[1] ?? ''));
   if (!meta.resources) throw Error('This instructional recipe has no importable resources');
   const resources: Resource[] = [];
+  const promptSlugs = new Set<string>();
   for (const entry of meta.resources) {
     const name = resolve('', entry);
     if (!/\.ya?ml$/.test(name))
@@ -140,10 +149,12 @@ export async function parseRecipe(
     if (!raw) throw Error('Recipe resource is missing');
     if (resources.some((r) => r.path === name)) throw Error('Duplicate recipe resource');
     const definition = resourceSchema.parse(yaml(raw));
+    if (definition.kind === 'prompt') {
+      if (promptSlugs.has(definition.slug)) throw Error('Duplicate recipe prompt slug');
+      promptSlugs.add(definition.slug);
+    }
     const prompt = files.get(resolve(name, definition.promptFile));
-    if (!prompt?.trim() || /^---\r?\n/.test(prompt)) throw Error('Invalid prompt Markdown');
-    if (strToU8(prompt).length > (definition.kind === 'schedule' ? 32768 : 262144))
-      throw Error('Prompt exceeds format limit');
+    validatePrompt(prompt, definition.kind);
     if (definition.kind === 'schedule' && definition.roleFile && definition.recommended)
       throw Error('Schedule cannot combine roleFile and recommended');
     resources.push({
@@ -175,6 +186,8 @@ export function recipeZip(title: string, author: string, resources: Resource[]):
       if (!target) throw Error('Missing exported Role');
       definition.roleFile = `../${target}`;
     }
+    resourceSchema.parse(definition);
+    validatePrompt(resource.prompt, definition.kind);
     files[names.get(resource.path) ?? ''] = strToU8(stringify(definition));
     files[`texts/${i + 1}.md`] = strToU8(resource.prompt);
   }
