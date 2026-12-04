@@ -641,8 +641,7 @@ describe('local E2EE pairing authority', () => {
     const activation = vi
       .spyOn(encryptedWorkspace, 'activateAndPromoteCliE2eeWorkspaceLegacy')
       .mockImplementation(async (options) => {
-        if (options.expectedDeviceId !== request.machineDeviceId)
-          throw new Error('wrong target');
+        if (options.expectedDeviceId !== request.machineDeviceId) throw new Error('wrong target');
         events.push('installed replacement');
         return promotedOwner();
       });
@@ -812,7 +811,6 @@ describe('local E2EE pairing authority', () => {
     try {
       const first = instance.dispatchLocalE2eePairing(request);
       await entered.promise;
-      // An identical retry joins the same flight.
       const duplicate = instance.dispatchLocalE2eePairing({ ...request });
       await expect(
         instance.dispatchLocalE2eePairing({

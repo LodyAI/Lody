@@ -80,7 +80,11 @@ for (const outcome of ['unsigned', 'uncertain', 'committed', 'competing', 'admit
           signer: machine.ledgerSigner
         })
         const signature = yield* signDeviceCredentialBindingV2(
-          { genesis: genesis.toBytes(), pairingSessionId: Buffer.from(context.pairingSessionId, 'hex'), credentialHash },
+          {
+            genesis: genesis.toBytes(),
+            pairingSessionId: Buffer.from(context.pairingSessionId, 'hex'),
+            credentialHash
+          },
           machine.ledgerSigner
         )
         const material = {
@@ -212,9 +216,13 @@ for (const outcome of ['unsigned', 'uncertain', 'committed', 'competing', 'admit
             signer: replacement.ledgerSigner
           })
           const signature = yield* signDeviceCredentialBindingV2(
-          { genesis: genesis.toBytes(), pairingSessionId: Buffer.from(context.pairingSessionId, 'hex'), credentialHash },
-          replacement.ledgerSigner
-        )
+            {
+              genesis: genesis.toBytes(),
+              pairingSessionId: Buffer.from(context.pairingSessionId, 'hex'),
+              credentialHash
+            },
+            replacement.ledgerSigner
+          )
           const staged = yield* owner.host.stageLocalPairing(workspaceId, {
             ...original.material,
             pairingSessionId: context.pairingSessionId,

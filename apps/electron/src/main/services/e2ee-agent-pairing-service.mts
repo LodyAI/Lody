@@ -55,7 +55,9 @@ const publicError = (code: string, diagnostic?: unknown) =>
 /** The machine's Ed25519 transport key, read from the key bundle its evidence names. */
 function machineTransport(material: { possessionEvidenceHex: string } | null | undefined) {
   if (!material) return null
-  const bundle = evidenceKeyBundle(new Uint8Array(Buffer.from(material.possessionEvidenceHex, 'hex')))
+  const bundle = evidenceKeyBundle(
+    new Uint8Array(Buffer.from(material.possessionEvidenceHex, 'hex'))
+  )
   return Result.isSuccess(bundle)
     ? Buffer.from(bundle.success.transportPublicKey).toString('hex')
     : null

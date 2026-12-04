@@ -2709,6 +2709,8 @@ export class LodyFleet {
       pairingSessionId: message.pairingSessionId,
       approverDeviceId: message.approverDeviceId,
       deviceId: message.machineDeviceId,
+      checkpointPosition: message.checkpointPosition,
+      checkpointHash: message.checkpointHash,
     };
     const intent = JSON.stringify(captured);
     let flight = this.e2eeActivationInFlight.get(workspace.id);

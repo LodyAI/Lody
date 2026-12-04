@@ -1722,9 +1722,13 @@ void test('local machine approval retains its exact signed original across resta
         signer: machine.ledgerSigner
       })
       const signature = yield* signDeviceCredentialBindingV2(
-          { genesis: genesis.toBytes(), pairingSessionId: Buffer.from(context.pairingSessionId, 'hex'), credentialHash },
-          machine.ledgerSigner
-        )
+        {
+          genesis: genesis.toBytes(),
+          pairingSessionId: Buffer.from(context.pairingSessionId, 'hex'),
+          credentialHash
+        },
+        machine.ledgerSigner
+      )
       const material = {
         ok: true,
         version: 2,
@@ -1753,9 +1757,13 @@ void test('local machine approval retains its exact signed original across resta
       )
       assert.ok(Result.isFailure(alteredHash))
       const foreignBinding = yield* signDeviceCredentialBindingV2(
-          { genesis: genesis.toBytes(), pairingSessionId: new Uint8Array(16).fill(0xfe), credentialHash },
-          machine.ledgerSigner
-        )
+        {
+          genesis: genesis.toBytes(),
+          pairingSessionId: new Uint8Array(16).fill(0xfe),
+          credentialHash
+        },
+        machine.ledgerSigner
+      )
       const replayedSession = yield* Effect.result(
         owner.host.stageLocalPairing(workspaceId, {
           ...material,

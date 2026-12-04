@@ -77,6 +77,11 @@ export function makeDesktopLocalPairing(input: {
   )
   // Only empty unsigned attempts enter this archive. Machine originals remain in CLI.
   input.db.exec(`CREATE TABLE IF NOT EXISTS ${retiredTable}(session TEXT PRIMARY KEY)`)
+  // The checkpoint each session's handoff pinned; `activate` echoes it (formats-v1 §16.2).
+  const anchorTable = `${pairingTable}_anchors`
+  input.db.exec(
+    `CREATE TABLE IF NOT EXISTS ${anchorTable}(session TEXT PRIMARY KEY, position INTEGER NOT NULL, hash TEXT NOT NULL)`
+  )
   const read = () =>
     input.db.prepare(`SELECT * FROM ${pairingTable} WHERE id=1`).get() as PairingRow | undefined
   const membership = (view: LedgerView) => {
@@ -120,9 +125,7 @@ export function makeDesktopLocalPairing(input: {
     const value = material(row)
     const bundle = evidenceKeyBundle(raw(value.possessionEvidenceHex))
     if (Result.isFailure(bundle)) throw failure('invalid-input')
-    const publicKey = Result.getOrThrow(
-      Bytes.signingPublicKey(bundle.success.transportPublicKey)
-    )
+    const publicKey = Result.getOrThrow(Bytes.signingPublicKey(bundle.success.transportPublicKey))
     const ownMembership = membership(view)
     const possession = verifyDevicePossession({
       genesis: input.genesis,
@@ -184,7 +187,8 @@ export function makeDesktopLocalPairing(input: {
     if (!row.record && !row.request_id) {
       // A real admission settles unsigned staging even if the device was later
       const { value, publicKey, possession } = checkedMaterial(row, view)
-      if (view.inspectState().devices.has(hex(publicKey.toBytes()))) return check(row, view).admitted
+      if (view.inspectState().devices.has(hex(publicKey.toBytes())))
+        return check(row, view).admitted
       return originals.some((item) => {
         const body = Result.getOrThrow(decodeRecord(item.record as Uint8Array)).body
         return (
@@ -230,18 +234,27 @@ export function makeDesktopLocalPairing(input: {
       workspaceId: input.workspaceId,
       genesisHash: hex(input.genesis.toBytes()),
       membershipId,
-      ...approverPins(view),
+      ...(yield* sql(() => approverPins(view, row.session))),
       pairingSessionId: row.session
     }
   })
-  /** The approving device and the latest checkpoint it verified (formats-v1 §16). */
-  const approverPins = (view: LedgerView) => {
+  /** The approving device and the checkpoint this session's handoff pinned: the latest one
+   * this device verified when the session first handed off, retained so `activate` echoes it
+   * even after a later checkpoint lands (formats-v1 §16.2). */
+  const approverPins = (view: LedgerView, session: string) => {
     const checkpoint = Result.getOrThrow(latestVerifiedCheckpoint(view))
+    input.db
+      .prepare(`INSERT OR IGNORE INTO ${anchorTable}(session,position,hash) VALUES(?,?,?)`)
+      .run(session, checkpoint.position, hex(checkpoint.hash.toBytes()))
+    const anchor = input.db
+      .prepare(`SELECT position,hash FROM ${anchorTable} WHERE session=?`)
+      .get(session) as { position: number; hash: string } | undefined
+    if (!anchor) throw failure('corrupt')
     return {
       approverDeviceId: hex(input.ledgerSigner.deviceId),
       approverSigningPublicKey: hex(input.ledgerSigner.keyBundle.signingPublicKey),
-      checkpointPosition: checkpoint.position,
-      checkpointHash: hex(checkpoint.hash.toBytes())
+      checkpointPosition: Number(anchor.position),
+      checkpointHash: anchor.hash
     }
   }
   const retireSuperseded = Effect.fnUntraced(function* (session: string) {
@@ -366,7 +379,7 @@ export function makeDesktopLocalPairing(input: {
         machineId: checked.value.machineId,
         pairingSessionId: row.session,
         genesisHash: hex(input.genesis.toBytes()),
-        ...approverPins(view),
+        ...approverPins(view, row.session),
         machineDeviceId: checked.value.deviceId
       }
     })

@@ -493,9 +493,9 @@ it.each(['admin', 'member'] as const)(
         admitted: true,
         ready: true,
       });
-      expect(
-        f.view.inspectState().devices.get(f.machineKey)?.membershipId.equals(member)
-      ).toBe(true);
+      expect(f.view.inspectState().devices.get(f.machineKey)?.membershipId.equals(member)).toBe(
+        true
+      );
     } finally {
       await f.close();
     }

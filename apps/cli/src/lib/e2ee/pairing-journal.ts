@@ -304,13 +304,7 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
             if (!prior.success) throw failure('corrupt');
             if (
               (
-                [
-                  'accountId',
-                  'workspaceId',
-                  'machineId',
-                  'genesisHash',
-                  'membershipId',
-                ] as const
+                ['accountId', 'workspaceId', 'machineId', 'genesisHash', 'membershipId'] as const
               ).some((key) => prior.data[key] !== expected[key])
             )
               throw failure('conflict');
@@ -556,7 +550,6 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
         records,
         checkpoint: { head: view.head, length: view.length },
       });
-      // Every retained preparation of this machine, verified before the synchronous match.
       const preparations = yield* sql(
         () =>
           db

@@ -2451,9 +2451,7 @@ describe('machine E2EE local runtime', () => {
           const material = yield* call(next);
           if ('superseded' in material) throw new Error('successor was not prepared');
           expect(
-            (yield* Effect.result(
-              call({ ...first, approverDeviceId: '0b'.repeat(32) })
-            ))._tag
+            (yield* Effect.result(call({ ...first, approverDeviceId: '0b'.repeat(32) })))._tag
           ).toBe('Failure');
           const receipt = yield* call(first);
           expect(receipt).toEqual({ superseded: true, pairingSessionId: first.pairingSessionId });

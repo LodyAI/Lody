@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { Effect } from 'effect';
 import {
   machineBootstrapV2Bytes,
@@ -13,6 +14,11 @@ import {
   verifyMachineBootstrapV2,
   verifyRemoteMachineOfferV2,
 } from '../src/e2ee-remote-pairing';
+import {
+  LocalE2eeActivateRequestV2Schema,
+  LocalE2eePrepareRequestV2Schema,
+  LocalE2eePrepareResponseV2Schema,
+} from '../src/e2ee-local-pairing';
 import {
   deviceCredentialBindingV2Bytes,
   fromHex,
@@ -301,5 +307,126 @@ describe('machine summary v2 and bootstrap record v2 (formats-v1 §15–16)', ()
       [record, other.keyBundle.signingPublicKey],
     ] as const)
       expect(await run(verifyMachineBootstrapV2(value, verifier))).toBeNull();
+  });
+});
+
+describe('independent Python vector (formats-v1 §15–16)', () => {
+  const vector = JSON.parse(
+    readFileSync(
+      new URL('../../e2ee-core/test/machine-pairing-v2-vector.json', import.meta.url),
+      'utf8'
+    )
+  );
+  const utf8 = (value: string) => new TextEncoder().encode(value);
+  type Tuple = [string, string, string, string, string, string, string?];
+  const bootstrapRecord = (tuple: Tuple, signature: string) => {
+    const [accountId, workspaceId, genesisHash, deviceId, machineId, deploymentUrl, ingressUrl] =
+      tuple;
+    return {
+      accountId,
+      workspaceId,
+      genesisHash,
+      deviceId,
+      machineId,
+      deploymentUrl,
+      ...(ingressUrl === undefined ? {} : { ingressUrl }),
+      signature,
+    };
+  };
+
+  it('agrees on the device credential binding bytes and signature', async () => {
+    const c = vector.credentialBinding;
+    const domain = utf8('lody-e2ee/device-credential-binding/v2\0');
+    const bytes = deviceCredentialBindingV2Bytes({
+      genesis: fromHex(c.genesis),
+      pairingSessionId: fromHex(c.pairingSessionId),
+      deviceId: fromHex(c.deviceId),
+      credentialHash: fromHex(c.credentialHash),
+    });
+    expect(toHex(bytes)).toBe(c.payloadHex);
+    expect(toHex(domain) + c.payloadHex).toBe(c.signingInputHex);
+    const key = fromHex(c.signerPublicKey);
+    expect(await run(verifyDeviceObject(key, domain, bytes, fromHex(c.signature)))).toBe(true);
+    for (const bad of c.invalidCases)
+      expect(
+        await run(verifyDeviceObject(key, domain, fromHex(bad.payloadHex), fromHex(bad.signature))),
+        bad.name
+      ).toBe(false);
+  });
+
+  it('agrees on the command bytes and accepts exactly its valid commands', async () => {
+    for (const c of vector.machineOffers.validCases) {
+      const { signature: _signature, ...fields } = c.offer;
+      expect(new TextDecoder().decode(remoteMachineOfferV2Bytes(fields))).toBe(
+        c.signingPayloadUtf8
+      );
+      expect(toHex(utf8('lody-e2ee/machine-offer/v2\0')) + toHex(utf8(c.signingPayloadUtf8))).toBe(
+        c.signingInputHex
+      );
+      expect(await run(verifyRemoteMachineOfferV2(c.offer)), c.name).toEqual(c.offer);
+    }
+    for (const c of vector.machineOffers.invalidCases)
+      expect(await run(verifyRemoteMachineOfferV2(c.offer)), c.name).toBeNull();
+  });
+
+  it('computes the same confirmation summary', async () => {
+    const c = vector.machineSummary;
+    const input = JSON.parse(c.inputJsonUtf8) as string[];
+    const summary = await remoteMachineSummaryV2(
+      {
+        accountId: input[1]!,
+        workspaceId: input[2]!,
+        genesisHash: input[3]!,
+        membershipId: input[4]!,
+        approverDeviceId: input[5]!,
+        pairingSessionId: input[6]!,
+      },
+      {
+        ok: true,
+        version: 2,
+        type: 'prepare',
+        machineId: input[7]!,
+        deviceId: input[8]!,
+        pairingSessionId: input[6]!,
+        possessionEvidenceHex: c.possessionEvidenceHex,
+        credentialHash: input[10]!,
+        bindingSignature: input[11]!,
+        protection: input[12] as 'os-keystore' | 'file',
+      }
+    );
+    expect(input[9]).toBe(c.possessionDigest);
+    expect(summary).toBe(c.summaryGroups.join(' '));
+    for (const bad of c.invalidCases) expect(bad.summaryHex).not.toBe(c.summaryHex);
+  });
+
+  it('agrees on the bootstrap record bytes and signature, with and without ingress', async () => {
+    const c = vector.machineBootstrap;
+    const key = fromHex(c.signerPublicKey);
+    for (const valid of c.validCases) {
+      const record = bootstrapRecord(valid.tuple, valid.signature);
+      const { signature: _signature, ...data } = record;
+      expect(new TextDecoder().decode(machineBootstrapV2Bytes(data))).toBe(
+        valid.signingPayloadUtf8
+      );
+      expect(await run(verifyMachineBootstrapV2(record, key)), valid.name).toEqual(record);
+    }
+    for (const bad of c.invalidCases)
+      expect(
+        await run(verifyMachineBootstrapV2(bootstrapRecord(bad.tuple, bad.signature), key)),
+        bad.name
+      ).toBeNull();
+  });
+
+  it('parses the handoff exactly and refuses its invalid cases', () => {
+    const h = vector.sameMachineHandoff;
+    expect(LocalE2eePrepareRequestV2Schema.parse(h.prepareRequest)).toEqual(h.prepareRequest);
+    expect(LocalE2eeActivateRequestV2Schema.parse(h.activateRequest)).toEqual(h.activateRequest);
+    expect(LocalE2eePrepareResponseV2Schema.parse(h.prepareResponse)).toEqual(h.prepareResponse);
+    for (const bad of h.invalidCases) {
+      if (bad.prepareResponse)
+        expect(LocalE2eePrepareResponseV2Schema.safeParse(bad.prepareResponse).success).toBe(false);
+      if (bad.prepareRequest)
+        expect(LocalE2eePrepareRequestV2Schema.safeParse(bad.prepareRequest).success).toBe(false);
+    }
   });
 });

@@ -248,7 +248,8 @@ async function retainBinding(accountId: string, input: z.input<typeof Binding>) 
     if (
       actual.workspaceId !== binding.workspaceId ||
       actual.genesisHash !== binding.genesisHash ||
-      (binding.genesisRecordHex !== undefined && actual.genesisRecordHex !== binding.genesisRecordHex)
+      (binding.genesisRecordHex !== undefined &&
+        actual.genesisRecordHex !== binding.genesisRecordHex)
     )
       throw new Error('e2ee_binding_conflict');
   } finally {
@@ -424,8 +425,6 @@ async function prepareMachine(
     keyring?: MachineKeyring;
   }
 ) {
-  // The v2 handoff pins the genesis hash only; the record is read from that anchor once
-  // this device is admitted (formats-v1 §16.2).
   const binding = Binding.parse({
     workspaceId: options.workspaceId,
     genesisHash: options.genesisHash,
@@ -526,6 +525,9 @@ export async function validateCliE2eePairingIntentLegacy(options: {
   pairingSessionId: string;
   approverDeviceId: string;
   deviceId: string;
+  /** The anchor `prepare` pinned; `activate` must echo it exactly (formats-v1 §16.2). */
+  checkpointPosition?: number;
+  checkpointHash?: string;
 }) {
   await Effect.runPromise(
     Effect.scoped(
@@ -541,7 +543,10 @@ export async function validateCliE2eePairingIntentLegacy(options: {
           retained.expected.workspaceId !== options.workspaceId ||
           retained.expected.genesisHash !== options.genesisHash ||
           retained.expected.approverDeviceId !== options.approverDeviceId ||
-          retained.material.deviceId !== options.deviceId
+          retained.material.deviceId !== options.deviceId ||
+          (options.checkpointPosition !== undefined &&
+            (retained.expected.checkpointPosition !== options.checkpointPosition ||
+              retained.expected.checkpointHash !== options.checkpointHash))
         )
           return yield* Effect.fail(new Error('e2ee_binding_conflict'));
         return undefined;
@@ -685,7 +690,6 @@ export async function activateAndPromoteCliE2eeWorkspaceLegacy(
 ) {
   const pending = await openWorkspace(options, false, pairingIntent(options));
   try {
-    // Join the open's own history read.
     await pending.settleRefresh();
     const first = await pending.status();
     let confirmed = true;

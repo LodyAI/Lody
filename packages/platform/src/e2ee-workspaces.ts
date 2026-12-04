@@ -324,7 +324,9 @@ export interface E2eeWorkspaceRuntime
   }): Promise<{ userId: string; source: 'network' | 'offline' } | null>;
   beginRemoteMachinePairing?(
     workspaceId: string
-  ): Promise<import('@lody/shared/e2ee-remote-pairing').RemoteMachineStatusV2 & { command: string }>;
+  ): Promise<
+    import('@lody/shared/e2ee-remote-pairing').RemoteMachineStatusV2 & { command: string }
+  >;
   inspectRemoteMachinePairing?(
     workspaceId: string,
     pairingSessionId: string

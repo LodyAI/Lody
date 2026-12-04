@@ -652,8 +652,7 @@ describe('machine E2EE local runtime', () => {
         genesisHash: hex(fixture.genesis.toBytes()),
       };
       const cloud = {
-        getHistory: () =>
-          genesisReads++ === 0 ? Promise.resolve(genesisPage) : history.promise,
+        getHistory: () => (genesisReads++ === 0 ? Promise.resolve(genesisPage) : history.promise),
         getContentToken: async () => {
           throw new Error('local open must not request content token');
         },
@@ -1015,6 +1014,18 @@ describe('machine E2EE local runtime', () => {
         ...fixture.context,
         deviceId: fixture.material.deviceId,
       });
+      // `activate` must echo the anchor `prepare` pinned (formats-v1 §16.2).
+      for (const moved of [
+        { checkpointPosition: 129, checkpointHash: fixture.context.checkpointHash },
+        { checkpointPosition: 0, checkpointHash: 'ab'.repeat(32) },
+      ])
+        await expect(
+          validateCliE2eePairingIntentLegacy({
+            ...fixture.context,
+            ...moved,
+            deviceId: fixture.material.deviceId,
+          })
+        ).rejects.toThrow('e2ee_binding_conflict');
       await retainCliE2eeWorkspaceBinding(accountId, {
         workspaceId: 'workspace',
         genesisHash: fixture.context.genesisHash,
@@ -3655,7 +3666,9 @@ describe('remote machine command', () => {
             type: 'prepare' as const,
           };
           const summary = yield* remote.stage(offer.pairingSessionId, material);
-          expect(summary).toBe(yield* Effect.promise(() => remoteMachineSummaryV2(offer, material)));
+          expect(summary).toBe(
+            yield* Effect.promise(() => remoteMachineSummaryV2(offer, material))
+          );
           expect(
             (yield* Effect.result(remote.approve(offer.pairingSessionId, '00'.repeat(32))))._tag
           ).toBe('Failure');

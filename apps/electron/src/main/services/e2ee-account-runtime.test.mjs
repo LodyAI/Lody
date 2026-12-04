@@ -219,9 +219,7 @@ void test('uncertain admission preserves append and reconciliation failures, the
       prepareWriterPrefix: () => Effect.succeed(null),
       approveLocalPairing: () => Effect.succeed(request),
       confirmLocalPairing: () =>
-        committed
-          ? Effect.succeed(confirmed)
-          : Effect.fail(reconciliationFailure)
+        committed ? Effect.succeed(confirmed) : Effect.fail(reconciliationFailure)
     }
   }
   const warnings = []
