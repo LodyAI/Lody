@@ -237,7 +237,6 @@ export function checkEpochStageRequest(input: {
       ),
       () => new EpochStagingError({ code: 'invalid-group' })
     );
-    // Envelope outer signatures still use the Ed25519 transport key (until epoch-env/v3).
     const sender = yield* Bytes.signingPublicKey(input.principal.transportPublicKey);
     const epoch = yield* Bytes.epochNumber(group.epoch);
     for (const row of group.envelopes)

@@ -6,7 +6,6 @@ import type { ValidationErrorCode } from './errors';
 export const MAX_RECORD_BYTES = 8192;
 export const MAX_DEPTH = 8;
 export const MAX_ARRAY_LENGTH = 32;
-export const MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024;
 /** Local candidate envelope list budget (fits 4096 X-Wing envelopes). */
 export const MAX_CANDIDATE_ENVELOPES_BYTES = 8 * 1024 * 1024;
 /** Per byte string in a record (large enough for 1216-byte X-Wing public keys). Snapshot and retained state carry whole fixed-width tables as single byte strings, bounded only by their total budget. */
@@ -336,22 +335,30 @@ export const encodeCandidateEnvelopesCbor = (value: CborValue): Result<Uint8Arra
     return bytes;
   });
 
-/** Separate fixed snapshot budget; ordinary record limits remain unchanged. Its state is a few arrays of byte-string tables. */
-export const decodeSnapshotCbor = (input: unknown): Result<CborValue> =>
-  decodeBounded(input, MAX_SNAPSHOT_BYTES, MAX_ARRAY_LENGTH, MAX_SNAPSHOT_BYTES);
+/**
+ * Snapshot bytes (formats-v1 §7): a few arrays of byte-string tables. There is
+ * no fixed total: the 2 MiB of §7.2 limits each chunk, and the total is bounded
+ * by the receiver's download `budget` (defaulting to the bytes it already holds).
+ * Ordinary record limits remain unchanged.
+ */
+export const decodeSnapshotCbor = (input: unknown, budget?: number): Result<CborValue> => {
+  const limit = budget ?? (input instanceof Uint8Array ? input.byteLength : 0);
+  return decodeBounded(input, limit, MAX_ARRAY_LENGTH, limit);
+};
 /** A party's own retained ledger state (never exchanged): a larger budget than an endorsed snapshot. */
 export const MAX_RETAINED_STATE_BYTES = 64 * 1024 * 1024;
 export const decodeRetainedCbor = (input: unknown): Result<CborValue> =>
   decodeBounded(input, MAX_RETAINED_STATE_BYTES, MAX_ARRAY_LENGTH, MAX_RETAINED_STATE_BYTES);
 export const encodeRetainedCbor = (value: CborValue): Result<Uint8Array<ArrayBuffer>> =>
   encodeBounded(value, MAX_RETAINED_STATE_BYTES, MAX_ARRAY_LENGTH, MAX_RETAINED_STATE_BYTES);
+/** A producer encodes its own state, which never exceeds what it can retain (the retained-state budget). */
 export const encodeSnapshotCbor = (value: CborValue): Result<Uint8Array<ArrayBuffer>> =>
   Result.gen(function* () {
     const bytes = yield* encodeBounded(
       value,
-      MAX_SNAPSHOT_BYTES,
+      MAX_RETAINED_STATE_BYTES,
       MAX_ARRAY_LENGTH,
-      MAX_SNAPSHOT_BYTES
+      MAX_RETAINED_STATE_BYTES
     );
     yield* decodeSnapshotCbor(bytes);
     return bytes;

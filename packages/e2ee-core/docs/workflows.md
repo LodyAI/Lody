@@ -189,7 +189,9 @@ signed record (`publishRemoving`, owner only).
 
 Local candidate envelope lists use their own canonical CBOR budget: at most 4096
 envelopes and 8 MiB encoded bytes. Ledger records and endorsed snapshots keep
-their 32-item array limit.
+their 32-item array limit. An endorsed snapshot has no fixed total size: the
+2 MiB of formats-v1 §7.2 limits each chunk, and `verifyLedgerSnapshot` takes the
+receiver's download `budget` (default: the bytes already held).
 
 `publishAbandoning(baseEpoch)` requires capability 2 and an Owner personal device. It reads the held, non-abandoned base key and signs tag11 through the same candidate/staging flow, skipping abandoned epochs in history recovery. The caller owns explicit confirmation. Every retry retains original bytes. See [control-plane availability](../../../specs/e2ee/control-plane-availability.md).
 

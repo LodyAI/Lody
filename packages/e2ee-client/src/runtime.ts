@@ -592,12 +592,13 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
                 }
                 // Decided against the verified ledger: an applicant the resumed original
                 // admitted needs no second signature.
-                const command = yield* session.members.admission(requestId, mode);
+                const admission = yield* session.members.admission(requestId, mode);
                 let device: string;
-                if (command) {
-                  // The session journals the signed original; a lost reply is settled from
-                  // the verified ledger and never signed again.
-                  const result = yield* session.execute(command);
+                if (admission) {
+                  const { command, evidence } = admission;
+                  // The session journals the signed original with its evidence; a lost
+                  // reply is settled from the verified ledger and never signed again.
+                  const result = yield* session.execute(command, evidence);
                   yield* session.acknowledge(result);
                   if (result.outcome !== 'Committed') return { admitted: false, keyPending: true };
                   device = toHex(command.request.keyBundle.transportPublicKey);

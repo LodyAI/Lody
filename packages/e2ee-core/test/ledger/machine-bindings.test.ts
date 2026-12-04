@@ -56,7 +56,6 @@ const admit = (
   type: 'admitDevice',
   kind: 'machine',
   keyBundle: target.bundle,
-  // This suite exercises the policy boundary; possession evidence stays off-ledger.
   possessionDigest: ok(Bytes.possessionDigest(bytes(0))),
   machineId,
   replaces,
@@ -209,8 +208,6 @@ describe('signed machine bindings and current-only state', () => {
     }
   });
 
-  // Retained state v7 is `[version, snapshot, ...]`; snapshot field 9 holds the machine
-  // bindings `u32 deviceIndex || generationId(32) || u16 length || machineId`.
   const BINDINGS = 9;
   it('rejects corrupted retained machine bindings without changing the earlier verified view', () => {
     const base = initial(),

@@ -6,17 +6,16 @@ import { unexpectedE2eeWorkspaceOperation } from './fixtures/e2ee-workspaces';
 import { act, createElement, Fragment, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { createPrivateKey, createPublicKey, sign as nodeSign } from 'node:crypto';
-import vector from '../../e2ee-core/test/ledger-v1-vector.json';
+import { ledgerVector as vector, roleChangeRecords } from './e2ee-ledger-vector';
 import {
   Bytes,
+  RECORD_SIGNATURE_CONTEXT,
   encodeCbor,
   exportVerifiedState,
   hashRecordBytes,
-  recordSigningBytes,
   verifyLedger,
 } from '@lody/e2ee-core/protocol';
-import { deriveXWingPublicKey } from '@lody/e2ee-core/internal';
+import { testDevice } from '../../e2ee-core/test/ledger-devices';
 import type {
   PlatformE2eeWorkspaces,
   E2eeRuntimeLedgerView,
@@ -160,32 +159,25 @@ import { capturePage } from '../../e2ee-client/src/runtime-input';
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
 const workspaceId = 'workspace-native';
+// A synthetic v2 genesis: the creator's key bundle and composite control signature.
 const bytes = (() => {
   const fill = (size: number, value: number) => new Uint8Array(size).fill(value);
-  const privateKey = createPrivateKey({
-    key: Buffer.concat([
-      Buffer.from('302e020100300506032b657004220420', 'hex'),
-      Buffer.from(fill(32, 1)),
-    ]),
-    format: 'der',
-    type: 'pkcs8',
-  });
-  const publicKey = new Uint8Array(
-    createPublicKey(privateKey).export({ format: 'der', type: 'spki' }).subarray(-32)
-  );
+  const owner = testDevice(1);
   const body = [
+    2,
     1,
-    1,
-    publicKey,
+    [
+      owner.bundle.controlPublicKey,
+      owner.bundle.signingPublicKey,
+      owner.bundle.encryptionPublicKey,
+      owner.bundle.transportPublicKey,
+    ],
     fill(32, 2),
     fill(16, 3),
-    deriveXWingPublicKey(fill(32, 4))!,
     fill(32, 5),
   ];
   const bodyBytes = Result.getOrThrow(encodeCbor(body));
-  return Result.getOrThrow(
-    encodeCbor([body, new Uint8Array(nodeSign(null, recordSigningBytes(bodyBytes), privateKey))])
-  );
+  return Result.getOrThrow(encodeCbor([body, owner.control(RECORD_SIGNATURE_CONTEXT, bodyBytes)]));
 })();
 const raw = Array.from(bytes, (value) => value.toString(16).padStart(2, '0')).join('');
 const hash = hashRecordBytes(bytes);
@@ -1625,9 +1617,10 @@ it.each(['account', 'workspace'] as const)(
   }
 );
 
-// Frozen, independently signed synthetic vector: member admission then Owner promotion.
+// Genuine v2 records on the independent vector's genesis: member admission, then promotion.
+const roleRecords = await roleChangeRecords();
 function roleLedger(length: 1 | 2 | 3): E2eeRuntimeLedgerView {
-  const records = vector.records.slice(0, length);
+  const records = roleRecords.slice(0, length);
   const headHash = records.at(-1)!.hash;
   const view = Result.getOrThrow(
     verifyLedger({

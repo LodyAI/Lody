@@ -62,6 +62,47 @@ export function frameLedgerRecord(record: Uint8Array): Result.Result<Uint8Array,
   frame.set(record, 4);
   return Result.succeed(frame);
 }
+/**
+ * Control-stream append request body: the record frame, followed for an
+ * admission (tag 1/4) by one evidence frame (`u32be length || evidence`, at most
+ * 16 KiB). The writer verifies the evidence against the record, retains its
+ * exact bytes and appends only the record frame to the stream.
+ */
+export function frameLedgerAppend(
+  record: Uint8Array,
+  evidence: Uint8Array | null
+): Result.Result<Uint8Array, LedgerFeedError> {
+  return Result.flatMap(frameLedgerRecord(record), (frame) => {
+    if (evidence === null) return Result.succeed(frame);
+    if (!(evidence instanceof Uint8Array) || evidence.length === 0 || evidence.length > 16384)
+      return Result.fail(new LedgerFeedError({ code: 'invalid-frame' }));
+    const body = new Uint8Array(frame.length + 4 + evidence.length);
+    body.set(frame, 0);
+    new DataView(body.buffer).setUint32(frame.length, evidence.length, false);
+    body.set(evidence, frame.length + 4);
+    return Result.succeed(body);
+  });
+}
+/** Split an append request body into its record and optional evidence; malformed bodies fail. */
+export function parseLedgerAppend(
+  body: Uint8Array
+): Result.Result<
+  { readonly record: Uint8Array; readonly evidence: Uint8Array | null },
+  LedgerFeedError
+> {
+  const invalid = Result.fail(new LedgerFeedError({ code: 'invalid-frame' }));
+  if (!(body instanceof Uint8Array) || body.length < 4) return invalid;
+  const view = new DataView(body.buffer, body.byteOffset, body.byteLength);
+  const size = view.getUint32(0, false);
+  if (size < 1 || size > MAX_RECORD_BYTES || 4 + size > body.length) return invalid;
+  const record = body.slice(4, 4 + size);
+  if (4 + size === body.length) return Result.succeed({ record, evidence: null });
+  if (body.length - 4 - size < 4) return invalid;
+  const evidenceSize = view.getUint32(4 + size, false);
+  if (evidenceSize < 1 || evidenceSize > 16384 || 8 + size + evidenceSize !== body.length)
+    return invalid;
+  return Result.succeed({ record, evidence: body.slice(8 + size) });
+}
 /** Caller persists the resulting verified state AND transport position atomically.
  * No hash-based known-record skipping: an old record at a new position is not an increment.
  * Only the initial exact genesis occurrence can bind a newly created genesis-only feed. */

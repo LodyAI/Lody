@@ -42,11 +42,15 @@ export class NodeE2eeCustodyError extends Data.TaggedError('NodeE2eeCustodyError
     | 'corrupt'
     | 'invalid-input'
     | 'rewrap-failed';
+  /** Set when `unavailable` means this runtime lacks the post-quantum signature module, not that OS protection is locked. */
+  readonly missing?: 'signature-module';
 }> {
   /** Content-free local repair guidance; native causes never leave custody. */
   override get message() {
     if (this.code === 'permissions')
       return 'e2ee_permissions: Restore owner-only directory/file permissions (700/600 on macOS/Linux; owner-only ACL on Windows), then retry.';
+    if (this.code === 'unavailable' && this.missing === 'signature-module')
+      return 'e2ee_unavailable: This runtime cannot load the post-quantum signature module. Install a Lody build that ships it, then retry; local originals are unchanged.';
     if (this.code === 'unavailable' || this.code === 'basic-text')
       return 'e2ee_unavailable: Unlock the OS keychain or Secret Service/KWallet, then retry. OS protection must be available; file protection is not selected on reopen.';
     if (this.code === 'identity-lost' || this.code === 'corrupt')
@@ -560,7 +564,9 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
       transportSeed: transportPkcs8.subarray(16),
     });
     if (Result.isFailure(set))
-      throw set.failure._tag === 'NativeSignatureError' ? fail('unavailable') : fail('corrupt');
+      throw set.failure._tag === 'NativeSignatureError'
+        ? new NodeE2eeCustodyError({ code: 'unavailable', missing: 'signature-module' })
+        : fail('corrupt');
     return set.success;
   };
   /** Authenticated local-device AAD v2 and 112-byte body whose seeds reproduce its deviceId. */
@@ -650,7 +656,6 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
         await managed.success.closeAsync();
         throw cause;
       }
-      // The ledger signer holds its own seed copy until custody closes.
       const ledger = await Effect.runPromise(
         Effect.result(
           openDeviceKeySigner({
@@ -737,7 +742,7 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
         publicKey: Result.getOrThrow(Bytes.signingPublicKey(publicKey)),
         enc: Result.getOrThrow(Bytes.encryptionPublicKey(encryptionPublicKey)),
         keyBundle: keySet.bundle,
-        deviceId: keySet.deviceId,
+        deviceId: new Uint8Array(keySet.deviceId),
         ledgerSigner: ledger.success.signer,
         sign: (message: Uint8Array) =>
           Effect.suspend(() =>

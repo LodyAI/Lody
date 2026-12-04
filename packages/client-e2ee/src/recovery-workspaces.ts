@@ -164,13 +164,15 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
     (workspaceId: string) =>
     (
       record: Uint8Array,
-      registration: import('@lody/e2ee-core').RecoveryCredentialRegistration | null
+      registration: import('@lody/e2ee-core').RecoveryCredentialRegistration | null,
+      evidence: Uint8Array | null
     ) =>
       rpc(() =>
         options.client.action(api.e2eeWorkspaces.appendRecord, {
           workspaceId,
           requestId: hex(hashRecordBytes(record).toBytes()),
           recordHex: hex(record),
+          ...(evidence ? { evidenceHex: hex(evidence) } : {}),
           ...(registration ? { credentialHash: hex(registration.recoveryCredentialHash) } : {}),
         })
       ).pipe(
@@ -250,7 +252,7 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
               offer: retained,
               pages: read,
               fetchCurrentEnvelope,
-              submitOriginalAsRecovery: (record, _identity, credential, credentialHash) =>
+              submitOriginalAsRecovery: (record, _identity, credential, evidence, credentialHash) =>
                 Effect.acquireUseRelease(
                   Effect.succeed(credential),
                   (borrowed) =>
@@ -264,6 +266,7 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
                           workspaceId: workspace.id,
                           requestId: hex(hashRecordBytes(record).toBytes()),
                           recordHex: hex(record),
+                          ...(evidence ? { evidenceHex: hex(evidence) } : {}),
                           credentialHash,
                           signerCredential,
                         })

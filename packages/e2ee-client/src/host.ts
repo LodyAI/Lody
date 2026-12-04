@@ -798,12 +798,13 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
                     ledger: current,
                     fetchCurrentEnvelope: input.fetchCurrentEnvelope,
                     installed: keys,
-                    submitOriginalAsRecovery: (record, recovery, credential) =>
+                    submitOriginalAsRecovery: (record, recovery, credential, evidence) =>
                       input
                         .submitOriginalAsRecovery(
                           record,
                           recovery,
                           credential,
+                          evidence,
                           identity.request.credentialHash
                         )
                         .pipe(

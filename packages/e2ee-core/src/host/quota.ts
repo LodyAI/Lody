@@ -1,5 +1,5 @@
 import { Result } from 'effect';
-import { decodeRecord, LedgerError } from '../internal/ledger';
+import { decodeRecord, isSelfServiceRecord, LedgerError } from '../internal/ledger';
 
 /**
  * Starting values of the byte-based self-service quota per membership
@@ -31,15 +31,9 @@ export interface SelfServiceCharge {
 export function selfServiceChargeBytes(
   record: Uint8Array
 ): Result.Result<number | null, LedgerError> {
-  return Result.map(decodeRecord(record), (decoded) => {
-    if (decoded.body.type !== 'ordinary') return null;
-    const type = decoded.body.operation.type;
-    return type === 'admitDevice' ||
-      type === 'revokeDevice' ||
-      type === 'revokeDeviceAndPublishEpoch'
-      ? decoded.recordBytes.length
-      : null;
-  });
+  return Result.map(decodeRecord(record), (decoded) =>
+    isSelfServiceRecord(decoded) ? decoded.recordBytes.length : null
+  );
 }
 
 /**
@@ -60,7 +54,6 @@ export function selfServiceRetryAt(
     day = 86_400_000;
   if (bytes > limits.hourlyBytes || bytes > limits.dailyBytes) return Infinity;
   const sorted = [...history].sort((a, b) => a.issuedAt - b.issuedAt);
-  // The earliest time at which the charges still inside `window` leave room for `bytes`.
   const readyAt = (window: number, limit: number) => {
     let spent = 0;
     const inside = sorted.filter((row) => row.issuedAt > now - window);

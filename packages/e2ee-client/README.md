@@ -194,6 +194,37 @@ runs afterwards under the existing session, reports failures, and cannot reopen 
 closed reader. Automatic pairing borrows its own temporary reader when activation
 has already closed, then releases only that reader after checking or receiving keys.
 
+## Post-quantum identities and possession evidence
+
+A client identity holds four wrapped originals: the 32-byte signature seed, the Ed25519
+transport seed, the X-Wing seed and the device credential. Creation and pairing draw the
+signature seed and derive the deviceId (formats-v1 §3.2); the custody binding carries
+both the transport key and the deviceId, and wrapping AAD binds the deviceId. Opening an
+identity unwraps the seed into a scoped `ledgerSigner` (`openLedgerSigner`) that signs
+ledger records and possession evidence; it is wiped when the session Scope closes.
+
+Ledger records name devices by deviceId. Until phase 4, content, envelopes, installation
+reports, credential bindings and machine sharing still name the transport key, so hosts
+map between the two only through the verified view (`deviceTransportKey`, or a current
+device entry's `deviceId`).
+
+Every admission carries the joining device's off-ledger evidence (formats-v1 §5) instead
+of an inline proof:
+
+- A personal pairing request and remote machine material carry `deviceId` and the
+  `possess/v3` evidence; `verifyDevicePossession` checks both signatures and that the
+  bundle's deviceId, transport and encryption keys equal the ones named.
+- Account pairing request rows are `[genesis, possessionEvidence, credentialHash]`
+  (formats-v1 §17.1). The approving session verifies each row against its own
+  membership before signing; the approval names `approverDeviceId` and binds each
+  row's v2 admission record hash. Its `invitationDigest` stays until phase 5 retires
+  snapshot invitations.
+- A member key package is `version: 2`, one JSON object without an outer hex layer,
+  carrying `join-evidence/v1` evidence (formats-v1 §18.1).
+
+The admission append receives the row's exact evidence. No submission port carries it
+to the service yet; that contract lands with the ledger v2 submission change.
+
 ## Account-wide pairing workflow
 
 Upgraded hosts use one batch ledger append, one relay publication with locally

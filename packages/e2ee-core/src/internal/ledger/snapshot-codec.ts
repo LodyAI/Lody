@@ -500,7 +500,8 @@ export function decodeRetainedState(
 /** Internal parser only. Authority creation is performed by replay's module-private view factory. */
 function claimedSnapshotState(
   inputBytes: Uint8Array,
-  trust: SnapshotIdentityPin
+  trust: SnapshotIdentityPin,
+  budget?: number
 ): Result.Result<InternalState, LedgerError> {
   return Result.gen(function* () {
     // Snapshot/journal metadata cannot replace this independently supplied anchor/contact/position.
@@ -514,7 +515,7 @@ function claimedSnapshotState(
       trust.length > Number.MAX_SAFE_INTEGER
     )
       return yield* fail('oversize');
-    const root = yield* array(yield* lift(decodeSnapshotCbor(inputBytes)));
+    const root = yield* array(yield* lift(decodeSnapshotCbor(inputBytes, budget)));
     if (root.length !== 2) return yield* fail('canonical');
     const body = yield* array(root[0]);
     if (body.length !== 6) return yield* fail('canonical');
@@ -539,7 +540,7 @@ function claimedSnapshotState(
     );
     yield* lift(verifySignature(signer.toBytes(), snapshotSigningBytes(bodyBytes), sig));
     if (!(body[5] instanceof Uint8Array)) return yield* fail('canonical');
-    const decoded = yield* decodeSnapshotV7(body[5]);
+    const decoded = yield* decodeSnapshotV7(body[5], { budget });
     const tables = decoded.tables;
     if (
       !bytesEqual(tables.genesis, genesis.toBytes()) ||
@@ -562,7 +563,9 @@ function claimedSnapshotState(
 /** External independent role facts are mandatory; no role inference from signed self-claims. */
 export function verifiedSnapshotState(
   bytes: Uint8Array,
-  trust: SnapshotTrust
+  trust: SnapshotTrust,
+  /** Receiver's download budget in bytes; absent, the held bytes bound decoding. */
+  budget?: number
 ): Result.Result<InternalState, LedgerError> {
   return safely(() =>
     Result.gen(function* () {
@@ -580,7 +583,7 @@ export function verifiedSnapshotState(
       const digest = trust.stateDigest
         ? yield* lift(Bytes.recordHash(trust.stateDigest.toBytes()))
         : undefined;
-      const state = yield* claimedSnapshotState(bytes, pin);
+      const state = yield* claimedSnapshotState(bytes, pin, budget);
       const device = stateGet(state.devices, id(pin.endorser))!;
       if (
         !device.membershipId.equals(membership) ||
@@ -610,15 +613,17 @@ export interface SnapshotEvidence {
     readonly kind: 'personal';
   };
 }
-/** Role remains a claim. This result is neither LedgerView nor an authority constructor. */
+/** Role remains a claim. This result is neither LedgerView nor an authority constructor.
+ * `budget` bounds the snapshot bytes as in `verifyLedgerSnapshot`. */
 export function authenticateLedgerSnapshotEvidence(
   bytes: Uint8Array,
-  pin: SnapshotIdentityPin
+  pin: SnapshotIdentityPin,
+  budget?: number
 ): Result.Result<SnapshotEvidence, LedgerError> {
   return safely(() =>
     Result.gen(function* () {
       const owned = yield* ownedPin(pin),
-        state = yield* claimedSnapshotState(bytes, owned),
+        state = yield* claimedSnapshotState(bytes, owned, budget),
         note = yield* noteOf(state, owned.endorser);
       const device = stateGet(state.devices, id(owned.endorser))!,
         member = stateGet(state.members, id(device.membershipId))!;

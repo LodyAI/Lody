@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import React, { act } from 'react';
+import { ledgerVector } from './e2ee-ledger-vector';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Result } from 'effect';
@@ -775,12 +776,7 @@ describe('encrypted team joining', () => {
   ] as const)(
     'uses verified personal management facts without a local agent: %s / %s / credential %s',
     async (deviceKind, memberRole, hasDeviceCredential, allowed) => {
-      const vector = JSON.parse(
-        readFileSync(
-          join(import.meta.dirname, '../../e2ee-core/test/ledger-v1-vector.json'),
-          'utf8'
-        )
-      ) as { anchor: string; records: { hex: string; hash: string }[] };
+      const vector = ledgerVector;
       const history = appendLedgerHistory(
         null,
         {

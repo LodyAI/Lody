@@ -5,6 +5,7 @@ import {
   bytesEqual,
   decodeEvidenceCbor,
   encodeEvidenceCbor,
+  MAX_EVIDENCE_BYTES,
   type CborValue,
 } from '../foundation/cbor';
 import type { ContentError } from '../foundation/errors';
@@ -16,6 +17,7 @@ import { verifyDeviceP384Sync } from '../crypto/p384';
 import { LedgerError } from './errors';
 import { encodeMachineId } from './machine-id';
 import {
+  decodeRecord,
   domain,
   keyBundleCbor,
   kindTag,
@@ -150,7 +152,6 @@ function verify(
     if (!Array.isArray(root) || root.length !== 3) return yield* Result.fail(proofFailure());
     const bodyBytes = yield* Result.mapError(encodeEvidenceCbor(root[0]!), () => proofFailure());
     const expectedBytes = yield* lift(encodeEvidenceCbor(expectedBody));
-    // Field-by-field equality with the admission record, compared as canonical bytes.
     if (!bytesEqual(bodyBytes, expectedBytes)) return yield* Result.fail(proofFailure());
     yield* Result.mapError(
       verifyDeviceP384Sync(keyBundle.signingPublicKey, evidenceDomain, bodyBytes, root[1]),
@@ -232,5 +233,32 @@ export function decodeMemberEvidence(evidence: unknown): Result.Result<
       genesis,
       request: Object.freeze({ requestId, userId, keyBundle, expiresAt, possessionDigest }),
     };
+  });
+}
+
+/**
+ * Whether `evidence` may accompany `record` on an append: an admission (tag 1
+ * or tag 4) requires the exact evidence whose digest is its `possessionDigest`;
+ * every other record carries none. This checks the binding only; the writer
+ * still verifies the evidence signatures and fields.
+ */
+export function checkAdmissionEvidence(
+  record: Uint8Array,
+  evidence: Uint8Array | null
+): Result.Result<void, LedgerError> {
+  return Result.gen(function* () {
+    const decoded = yield* decodeRecord(record);
+    const op = decoded.body.type === 'ordinary' ? decoded.body.operation : undefined;
+    const digest =
+      op?.type === 'admitMember'
+        ? op.request.possessionDigest
+        : op?.type === 'admitDevice'
+          ? op.possessionDigest
+          : undefined;
+    if (!digest) return evidence === null ? undefined : yield* Result.fail(proofFailure());
+    if (!(evidence instanceof Uint8Array) || evidence.length > MAX_EVIDENCE_BYTES)
+      return yield* Result.fail(proofFailure());
+    if (!possessionDigestOf(evidence).equals(digest)) return yield* Result.fail(proofFailure());
+    return undefined;
   });
 }

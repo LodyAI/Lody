@@ -10,7 +10,6 @@ import {
 } from '@lody/e2ee-core/services';
 import * as Bytes from '../../src/internal/foundation/bytes';
 import ledgerV2 from '../ledger-v2-vector.json';
-// Independent ledger v2 records (formats-v1 Part A) with their record hashes.
 const vector = {
   anchor: ledgerV2.genesis.recordHash,
   records: ledgerV2.records.map((hex, index) => ({ hex, hash: ledgerV2.recordHashes[index]! })),
@@ -172,7 +171,7 @@ export async function invoke(action: string, n = 0) {
               : { rejected: true };
           }
           case 'prepare':
-            return yield* submissions.prepare(genesis, record(n || 1));
+            return yield* submissions.prepare(genesis, record(n || 1), null);
           case 'finish':
             return yield* submissions.finish(genesis, record(1), 'Committed', null, checkpoint(1));
           case 'rollbackSubmission':
@@ -242,7 +241,7 @@ export async function invoke(action: string, n = 0) {
           case 'capacity':
             return yield* feed.load(0);
           case 'prepareAndHold': {
-            yield* submissions.prepare(genesis, record(1));
+            yield* submissions.prepare(genesis, record(1), null);
             (globalThis as unknown as { commitReached: boolean }).commitReached = true;
             return yield* Effect.never;
           }

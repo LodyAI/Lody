@@ -645,6 +645,7 @@ it('binds an approved member to the credential of the package the session listed
             bindingSignature: binding.toBytes(),
           }),
           credentialHash,
+          evidence: joined.evidence,
           requestId: hexOf(join.requestId.toBytes()),
           signingPublicKey: hexOf(applicant.publicKey.toBytes()),
         };
@@ -727,7 +728,8 @@ it('binds an approved member to the credential of the package the session listed
         .log.appendCas(
           signed.genesis.genesis,
           { length: 1, head: hashRecordBytes(signed.genesis.record) },
-          signed.admit
+          signed.admit,
+          signed.evidence
         )
     );
   // Never listed by the relay: no credential is known, so nothing is appended unbound.
@@ -741,6 +743,8 @@ it('binds an approved member to the credential of the package the session listed
     expect.objectContaining({
       workspaceId: scope.workspaceId,
       recordHex: hexOf(signed.admit),
+      // The admission travels with its exact possession evidence.
+      evidenceHex: hexOf(signed.evidence),
       credentialHash: signed.credentialHash,
     }),
   ]);
@@ -998,7 +1002,7 @@ it.each([true, false])(
     const base = Result.getOrThrow(
       verifyLedger({ anchor: f.scope.genesis, records: [f.genesisRecord], checkpoint: f.expected })
     );
-    await Effect.runPromise(ledger.log.appendCas(f.scope.genesis, f.expected, f.record));
+    await Effect.runPromise(ledger.log.appendCas(f.scope.genesis, f.expected, f.record, null));
     const suffix = await Effect.runPromise(ledger.log.readFrom!(f.scope.genesis, base));
     const verified = Result.getOrThrow(
       verifyLedger({
@@ -1034,7 +1038,7 @@ it.each([
       });
     }, f.scope);
     const exit = await Effect.runPromiseExit(
-      network.ledger('cc'.repeat(32)).log.appendCas(f.scope.genesis, f.expected, f.record)
+      network.ledger('cc'.repeat(32)).log.appendCas(f.scope.genesis, f.expected, f.record, null)
     );
     const failure = failureOf(exit) as { _tag?: string; reason?: string; retryAt?: number };
     expect(failure._tag).toBe('LedgerLogError');
@@ -1057,7 +1061,7 @@ it.each(['workspace_transfer_active_subscription', 'workspace_transfer_payment_r
       });
     }, f.scope);
     const exit = await Effect.runPromiseExit(
-      network.ledger('cc'.repeat(32)).log.appendCas(f.scope.genesis, f.expected, f.record)
+      network.ledger('cc'.repeat(32)).log.appendCas(f.scope.genesis, f.expected, f.record, null)
     );
     const failure = failureOf(exit) as { cause?: BackendRefusal };
     expect(failure.cause).toBeInstanceOf(BackendRefusal);
@@ -1079,7 +1083,7 @@ it.each(['committed', 'conflict'] as const)(
     }, f.scope);
     const ledger = network.ledger('cc'.repeat(32));
     const appended = await Effect.runPromiseExit(
-      ledger.log.appendCas(f.scope.genesis, f.expected, f.record)
+      ledger.log.appendCas(f.scope.genesis, f.expected, f.record, null)
     );
     expect(Exit.isSuccess(appended)).toBe(status === 'committed');
     if (status === 'conflict')
@@ -1144,7 +1148,7 @@ it.each([
     }, f.scope);
     const ledger = network.ledger('cc'.repeat(32));
     const appended = await Effect.runPromiseExit(
-      ledger.log.appendCas(f.scope.genesis, f.expected, f.record)
+      ledger.log.appendCas(f.scope.genesis, f.expected, f.record, null)
     );
     expect(Exit.isSuccess(appended)).toBe(variant !== 'recordHash');
     const offset = `p1:${scope.workspaceId}:${variant === 'offset' ? 0 : 1}:original-tail:0`;
@@ -1166,7 +1170,7 @@ it('cached inline history still rejects an account switch before any record leav
     f.scope
   );
   const ledger = network.ledger('cc'.repeat(32));
-  await Effect.runPromise(ledger.log.appendCas(f.scope.genesis, f.expected, f.record));
+  await Effect.runPromise(ledger.log.appendCas(f.scope.genesis, f.expected, f.record, null));
   switchAccount('account-B');
   const read = await Effect.runPromiseExit(
     ledger.source.readAfter(`p1:${scope.workspaceId}:1:original-tail:0`)
@@ -1535,7 +1539,7 @@ it('after workspace creation, appendCas then readAfter(-1) consumes inline recor
     { genesisRecordHex: f.genesisRecordHex }
   );
   const ledger = network.ledger('cc'.repeat(32));
-  await Effect.runPromise(ledger.log.appendCas(f.scope.genesis, f.expected, f.record));
+  await Effect.runPromise(ledger.log.appendCas(f.scope.genesis, f.expected, f.record, null));
   const page = await Effect.runPromise(ledger.source.readAfter('-1'));
   expect(page.records).toEqual([f.genesisRecord, f.record]);
   expect(page.requestOffset).toBe('-1');
@@ -1582,7 +1586,7 @@ it.each([undefined, 'zz', 'ordinary', 'wrong-pin'])(
       }
     );
     const ledger = network.ledger('cc'.repeat(32));
-    await Effect.runPromise(ledger.log.appendCas(f.scope.genesis, f.expected, f.record));
+    await Effect.runPromise(ledger.log.appendCas(f.scope.genesis, f.expected, f.record, null));
     expect((await Effect.runPromise(ledger.source.readAfter('-1'))).records).toEqual([
       f.genesisRecord,
       f.record,

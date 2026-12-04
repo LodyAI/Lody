@@ -1,8 +1,8 @@
 import { Effect, Result } from 'effect';
 import { hex as bytesHex } from './hex';
 import {
-  deviceIdOf,
   decodeRecord,
+  deviceIdOf,
   verifyLedgerEffect,
   verifyMachineSharingGeneration,
   type LedgerView,
@@ -18,8 +18,8 @@ export const machineSharingGenerationFromHistory = Effect.fnUntraced(function* (
   device: Bytes.SigningPublicKey;
   originals: readonly MachineSharingAdmission[];
 }) {
-  // Records name machines by deviceId; `device` is the current transport key (phase 4 moves it).
   const admissions = new Map<string, { step: MachineSharingAdmission; replaces: string | null }>();
+  const hex = (key: Bytes.SigningPublicKey | Bytes.DeviceId) => bytesHex(key.toBytes());
   for (const step of input.originals) {
     const decoded = yield* Effect.fromResult(decodeRecord(step.record));
     const body = decoded.body;
@@ -31,13 +31,13 @@ export const machineSharingGenerationFromHistory = Effect.fnUntraced(function* (
     ) {
       admissions.set(bytesHex(deviceIdOf(body.operation.keyBundle)), {
         step,
-        replaces: body.operation.replaces ? bytesHex(body.operation.replaces.toBytes()) : null,
+        replaces: body.operation.replaces ? hex(body.operation.replaces) : null,
       });
     }
   }
   const admissionChain: MachineSharingAdmission[] = [];
-  const current = input.ledger.inspectState().devices.get(bytesHex(input.device.toBytes()));
-  let device: string | null = current ? bytesHex(current.deviceId.toBytes()) : null;
+  const current = input.ledger.inspectState().devices.get(hex(input.device));
+  let device: string | null = current ? hex(current.deviceId) : null;
   while (device !== null && admissionChain.length <= 4096) {
     const admission = admissions.get(device);
     if (!admission) break;

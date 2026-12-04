@@ -1,19 +1,22 @@
 import { createECDH, createHash, createPrivateKey, createPublicKey, verify } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { getPublicKey } from '@noble/ed25519';
+import { getPublicKey, Point as EdPoint } from '@noble/ed25519';
 import { hkdf } from '@noble/hashes/hkdf.js';
 import { hmac } from '@noble/hashes/hmac.js';
 import { shake256 } from '@noble/hashes/sha3.js';
 import { sha512 } from '@noble/hashes/sha2.js';
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import { Effect, Result } from 'effect';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { importRecoveryIdentity } from '../src/internal/recovery/identity';
+import type { RecoveryPrivatePackage } from '../src/internal/recovery/vault';
 import {
   COMPOSITE_LABEL,
   COMPOSITE_SIGNATURE_BYTES,
   compositeMessageRepresentative,
   signComposite,
   verifyComposite,
+  verifyCompositeSync,
 } from '../src/internal/crypto/composite-signature';
 import {
   CONTROL_PUBLIC_KEY_BYTES,
@@ -127,10 +130,20 @@ describe('signature-key WebAssembly module', () => {
         )
       )
     ).toBe('native-unavailable');
-    // No verdict is not a rejection: callers can tell an unavailable verifier from a forgery.
     expect(
       await failureCode(verifyComposite(k.controlPublicKey, LEDGER_CTX, message, signature))
     ).toBe('native-unavailable');
+    const recovery = await Effect.runPromise(
+      Effect.flip(
+        importRecoveryIdentity({
+          signatureSeed: SEED,
+          encryptionPrivate: new Uint8Array(32).fill(4),
+          transportPrivate: new Uint8Array(48).fill(5),
+          credentialSecret: new Uint8Array(32).fill(6),
+        } as RecoveryPrivatePackage)
+      )
+    );
+    expect(recovery).toMatchObject({ code: 'unavailable' });
   });
   it('uses a bundler-compiled module where compiling from bytes is forbidden (workerd)', async () => {
     const compiled = new WebAssembly.Module(readFileSync(packagedWasm));
@@ -197,7 +210,6 @@ describe('signature-key module memory hygiene', () => {
       [SEED, new Uint8Array(32).fill(3), ctx, text('m')],
       () => ex.pqsig_mldsa_sign!(ctx.length) as number
     );
-    // The scan detects secrets in dead frames before the wipe.
     expect(present().length).toBeGreaterThan(0);
     ex.pqsig_wipe!();
     expect(present()).toEqual([]);
@@ -212,7 +224,6 @@ describe('ML-DSA-65 against RFC 10073 and an independent implementation', () => 
     const ctx = fromHex(rfc.ctx);
     expect(wasmMlDsa65Verify(pk, fromHex(v.s), new Uint8Array(), m)).toBe(true);
     expect(wasmMlDsa65Verify(pk, fromHex(v.sWithContext), ctx, m)).toBe(true);
-    // Context is bound: the generic empty-context interface must not verify it.
     expect(wasmMlDsa65Verify(pk, fromHex(v.sWithContext), new Uint8Array(), m)).toBe(false);
     expect(ml_dsa65.keygen(fromHex(v.sk)).publicKey).toEqual(pk);
   });
@@ -251,7 +262,6 @@ describe('P-384 and transport key derivation', () => {
       const reference = referenceP384(SEED, info);
       const key = wasmP384Key(SEED, purpose)!;
       expect(key.publicKey).toEqual(reference.publicKey);
-      // Same bytes Node exports for that key, including the public key WebKit requires.
       const nodePkcs8 = createPrivateKey({
         key: {
           kty: 'EC',
@@ -298,7 +308,6 @@ describe('P-384 and transport key derivation', () => {
     for (const part of all) expected.update(part);
     expect(toHex(deviceIdOf(bundle))).toBe(expected.digest('hex'));
 
-    // Replacing any key yields a different device.
     const otherTransport = Result.getOrThrow(deriveTransportPublicKey(fromHex('a1'.repeat(32))));
     const replaced = Result.getOrThrow(
       deviceKeyBundle({ ...bundle, transportPublicKey: otherTransport })
@@ -312,7 +321,7 @@ describe('P-384 and transport key derivation', () => {
       controlPublicKey: a.controlPublicKey,
       signingPublicKey: a.signingPublicKey,
       encryptionPublicKey: deriveXWingPublicKey(ENCRYPTION_SEED),
-      transportPublicKey: new Uint8Array(32),
+      transportPublicKey: getPublicKey(TRANSPORT_SEED),
     };
     const invalid = (input: Record<string, unknown>) =>
       Result.isFailure(deviceKeyBundle({ ...base, ...input }));
@@ -324,6 +333,32 @@ describe('P-384 and transport key derivation', () => {
     expect(invalid({ controlPublicKey: a.controlPublicKey.subarray(0, 2048) })).toBe(true);
     expect(invalid({ encryptionPublicKey: new Uint8Array(1216).fill(0xff) })).toBe(true);
     expect(invalid({ transportPublicKey: new Uint8Array(31) })).toBe(true);
+  });
+
+  it('admits only transport keys every rotation can address: canonical prime-order Ed25519 points', async () => {
+    const a = await keys();
+    const base = {
+      controlPublicKey: a.controlPublicKey,
+      signingPublicKey: a.signingPublicKey,
+      encryptionPublicKey: deriveXWingPublicKey(ENCRYPTION_SEED),
+    };
+    const admitted = (transportPublicKey: Uint8Array) =>
+      Result.isSuccess(deviceKeyBundle({ ...base, transportPublicKey }));
+    expect(admitted(getPublicKey(TRANSPORT_SEED))).toBe(true);
+    const le = (value: bigint) => fromHex(value.toString(16).padStart(64, '0')).reverse();
+    const p = 2n ** 255n - 19n;
+    expect(admitted(le(1n))).toBe(false);
+    expect(admitted(new Uint8Array(32))).toBe(false);
+    expect(admitted(le(p + 1n))).toBe(false);
+    const negativeZero = le(1n);
+    negativeZero[31]! |= 0x80;
+    expect(admitted(negativeZero)).toBe(false);
+    expect(admitted(le(2n))).toBe(false);
+    const torsion = EdPoint.fromBytes(
+      fromHex('c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a')
+    );
+    const mixed = EdPoint.fromBytes(getPublicKey(TRANSPORT_SEED)).add(torsion);
+    expect(admitted(mixed.toBytes())).toBe(false);
   });
 });
 
@@ -352,13 +387,42 @@ describe('composite control signature (RFC 10073 id-MLDSA65-ECDSA-P384-SHA512)',
       const normalized = converted.slice();
       normalized.set(normalizeP384LowS(ecdsa), MLDSA65_SIGNATURE_BYTES);
       await Effect.runPromise(verifyComposite(pk, ctx, m, normalized));
-      // RFC 10073 does not require low-S; Lody verification rejects the high form.
       if (!p384SignatureValid(ecdsa))
         expect(await failureCode(verifyComposite(pk, ctx, m, converted))).toBe('bad-signature');
       expect(await failureCode(verifyComposite(pk, text('other'), m, normalized))).toBe(
         'bad-signature'
       );
     }
+  });
+
+  it('caches a successful asynchronous verification only for the bytes it verified, even if the caller rewrites them during the WebCrypto wait', async () => {
+    const k = await keys();
+    const original = text('ledger record body: genuine');
+    const forged = text('ledger record body: FORGED!');
+    const signature = await Effect.runPromise(
+      signComposite({ signatureSeed: SEED, controlP384Key: k.controlP384Key }, LEDGER_CTX, original)
+    );
+    const message = original.slice();
+    const subtle = globalThis.crypto.subtle;
+    const importKey = subtle.importKey.bind(subtle);
+    const spy = vi.spyOn(subtle, 'importKey').mockImplementationOnce(((
+      ...args: Parameters<SubtleCrypto['importKey']>
+    ) => {
+      message.set(forged);
+      return importKey(...args);
+    }) as SubtleCrypto['importKey']);
+    try {
+      await Effect.runPromise(verifyComposite(k.controlPublicKey, LEDGER_CTX, message, signature));
+    } finally {
+      spy.mockRestore();
+    }
+    expect(message).toEqual(forged);
+    expect(
+      Result.isFailure(verifyCompositeSync(k.controlPublicKey, LEDGER_CTX, forged, signature))
+    ).toBe(true);
+    expect(
+      Result.isSuccess(verifyCompositeSync(k.controlPublicKey, LEDGER_CTX, original, signature))
+    ).toBe(true);
   });
 
   it('signs over M′ with the label as ML-DSA context and verifies only intact signatures', async () => {
@@ -370,7 +434,6 @@ describe('composite control signature (RFC 10073 id-MLDSA65-ECDSA-P384-SHA512)',
     expect(signature.length).toBe(3405);
     await Effect.runPromise(verifyComposite(k.controlPublicKey, LEDGER_CTX, message, signature));
 
-    // Each component is a standard signature over M′.
     const representative = compositeMessageRepresentative(LEDGER_CTX, message)!;
     expect(toHex(representative.subarray(0, 65))).toBe(
       toHex(text('CompositeAlgorithmSignatures2025COMPSIG-MLDSA65-ECDSA-P384-SHA512'))
@@ -410,7 +473,6 @@ describe('composite control signature (RFC 10073 id-MLDSA65-ECDSA-P384-SHA512)',
         verifyComposite(k.controlPublicKey, text('lody-e2ee/sig/v1\0'), message, signature)
       )
     ).toBe('bad-signature');
-    // A key whose P-384 half is the device key does not verify control signatures.
     const swapped = k.controlPublicKey.slice();
     swapped.set(k.signingPublicKey, 1952);
     expect(await failureCode(verifyComposite(swapped, LEDGER_CTX, message, signature))).toBe(
@@ -503,20 +565,18 @@ describe('device P-384 signatures and strict input checks', () => {
     const der = p384SignatureToDer(raw)!;
     expect(toHex(der)).toBe('3007020200800201' + '01');
     expect(p384SignatureFromDer(der)).toEqual(raw);
-    for (const bad of [
-      '30080203000080020101', // non-minimal leading zero
-      '3006020180020101', // negative r
-      '3006020101020101' + '00', // trailing byte
-      '308106020101020101', // long-form length below 128
-      '3006020100020101', // r = 0
-    ])
+    for (const bad of Object.values({
+      nonMinimalLeadingZero: '30080203000080020101',
+      negativeR: '3006020180020101',
+      trailingByte: '3006020101020101' + '00',
+      longFormLengthBelow128: '308106020101020101',
+      zeroR: '3006020100020101',
+    }))
       expect(p384SignatureFromDer(fromHex(bad))).toBeNull();
     expect(p384SignatureToDer(new Uint8Array(96))).toBeNull();
   });
 });
 
-// Independent Python vectors (cryptography + dilithium-py), generated from the byte layouts
-// without reading this implementation. Values here must never be regenerated from this code.
 describe('independent pq-signature vectors', () => {
   const seeds = new Map(independent.seedDerivations.map((entry) => [entry.name, entry]));
   const seedOf = (name: string) => seeds.get(name)!;
@@ -584,7 +644,6 @@ describe('independent pq-signature vectors', () => {
 
   it('builds the same M′, reproduces the deterministic ML-DSA component and verifies every composite vector', async () => {
     for (const v of independent.compositeSignatures) {
-      // Boundary cases carry their own constructed key instead of a seed.
       const key = v.keyName === undefined ? undefined : seedOf(v.keyName);
       const controlPublicKey = key?.controlPublicKey ?? v.controlPublicKey!;
       const ctx = fromHex(v.ctx);
@@ -663,7 +722,6 @@ describe('independent pq-signature vectors', () => {
     )!;
     const twinSignature = fromHex(twin.signature);
     expect(big(twinSignature.subarray(48))).toBe(HALF_N + 1n);
-    // The twin is mathematically valid ECDSA: OpenSSL accepts it, Lody's low-S rule does not.
     const key = fromHex(twin.publicKey!);
     expect(
       verify(
@@ -719,12 +777,10 @@ describe('independent pq-signature vectors', () => {
       const code = await failureCode(
         verifyComposite(fromHex(pk), fromHex(v.ctx), fromHex(v.message), fromHex(v.signature))
       );
-      // Malformed control keys fail the key check; every other case is a bad signature.
       expect(code, v.name).toBe(
         /control-(p384-)?pk/.test(v.name) ? 'invalid-key' : 'bad-signature'
       );
     }
-    // A context over 255 bytes is refused when signing too, never truncated.
     const k = await keys();
     expect(
       await failureCode(

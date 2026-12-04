@@ -59,6 +59,8 @@ export interface TestDevice {
   /** Device P-384 signature over `domain || encoding`, synchronous. */
   readonly device: (domain: Uint8Array, encoding: Uint8Array) => Uint8Array;
   readonly ledgerSigner: DeviceKeySigner;
+  /** The same keys signing with ML-DSA randomness `rnd`: another valid signature of the same body. */
+  readonly hedgedLedgerSigner: (rnd: Uint8Array<ArrayBuffer>) => DeviceKeySigner;
 }
 
 const devices = new Map<string, TestDevice>();
@@ -88,7 +90,6 @@ export function testDevice(
   const signBytes = (message: Uint8Array) => new Uint8Array(sign(null, message, ed));
   const control = wasmP384Key(seed, 'control')!;
   const deviceKey = wasmP384Key(seed, 'device')!;
-  // RFC 6979 deterministic ECDSA so a re-signed test record has identical bytes.
   const scalar = (pkcs8: Uint8Array) => pkcs8.slice(35, 83);
   const controlKey = scalar(control.pkcs8);
   const deviceP384 = scalar(deviceKey.pkcs8);
@@ -103,13 +104,27 @@ export function testDevice(
   );
   const ecdsa = (key: Uint8Array, message: Uint8Array) =>
     normalizeP384LowS(p384.sign(message, key, { prehash: true, lowS: true, format: 'compact' }));
-  const controlSign = (ctx: Uint8Array, message: Uint8Array) => {
+  const controlSign = (
+    ctx: Uint8Array,
+    message: Uint8Array,
+    rnd: Uint8Array<ArrayBuffer> = new Uint8Array(32)
+  ) => {
     const representative = compositeMessageRepresentative(ctx, message)!;
-    const mldsa = wasmMlDsa65Sign(seed, new Uint8Array(32), COMPOSITE_LABEL, representative)!;
+    const mldsa = wasmMlDsa65Sign(seed, rnd, COMPOSITE_LABEL, representative)!;
     return new Uint8Array([...mldsa, ...ecdsa(controlKey, representative)]);
   };
   const deviceSign = (domain: Uint8Array, encoding: Uint8Array) =>
     ecdsa(deviceP384, deviceSigningInput(domain, encoding));
+  function hedged(rnd: Uint8Array<ArrayBuffer>): DeviceKeySigner {
+    return Object.freeze({
+      deviceId: deviceIdOf(bundle),
+      keyBundle: bundle,
+      signControl: (ctx: Uint8Array, message: Uint8Array) =>
+        Effect.sync(() => controlSign(ctx, message, rnd)),
+      signDevice: (domain: Uint8Array, encoding: Uint8Array) =>
+        Effect.sync(() => deviceSign(domain, encoding)),
+    });
+  }
   const device: TestDevice = Object.freeze({
     seed: n,
     raw,
@@ -123,16 +138,10 @@ export function testDevice(
     encryptionPublicKey: ok(Bytes.encryptionPublicKey(encryption)),
     bundle,
     deviceId: ok(Bytes.deviceId(deviceIdOf(bundle))),
-    control: controlSign,
+    control: (ctx: Uint8Array, message: Uint8Array) => controlSign(ctx, message),
     device: deviceSign,
-    ledgerSigner: Object.freeze({
-      deviceId: deviceIdOf(bundle),
-      keyBundle: bundle,
-      signControl: (ctx: Uint8Array, message: Uint8Array) =>
-        Effect.sync(() => controlSign(ctx, message)),
-      signDevice: (domain: Uint8Array, encoding: Uint8Array) =>
-        Effect.sync(() => deviceSign(domain, encoding)),
-    }),
+    ledgerSigner: hedged(new Uint8Array(32)),
+    hedgedLedgerSigner: hedged,
   });
   devices.set(cacheKey, device);
   return device;

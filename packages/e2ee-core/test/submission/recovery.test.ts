@@ -18,9 +18,14 @@ import {
 import { createRecoveryVault } from '../../src/internal/recovery/vault';
 import { canonical, parseCanonical } from '../../src/internal/recovery/crypto';
 import { prepareDeviceAdmission, prepareLedgerCommand } from '../../src/internal/ledger/admission';
-import { signLedgerRecord } from '../../src/internal/ledger/signing';
+import { prepareLedgerRecord, signLedgerRecord } from '../../src/internal/ledger/signing';
 import { signLedgerSnapshot, type SnapshotTrust } from '@lody/e2ee-core/protocol';
-import { verifyLedger, restoreVerifiedState, type LedgerView } from '../../src/internal/ledger';
+import {
+  decodeRecord,
+  verifyLedger,
+  restoreVerifiedState,
+  type LedgerView,
+} from '../../src/internal/ledger';
 import { WorkspaceScope, LedgerViewSource, LedgerViewSourceError } from '../../src/services';
 import { sqliteLedgerFeedStore, sqliteLedgerPinStore } from '../../src/adapters/node-sqlite';
 import { submissionLayer, submitRecord, resumeSubmission, acknowledgeSubmission } from './fixture';
@@ -37,6 +42,7 @@ import {
   rotate,
   signed,
   selfAdmission,
+  selfAdmissionEvidence,
   xwingPk,
 } from './fixture';
 import { hashRecordBytes } from '../../src/internal/ledger';
@@ -71,16 +77,26 @@ const using = <A, E, R>(
   );
 
 describe('durable submission', () => {
-  it.each([false, true])(
-    'confirms an exact committed original when a ledger subscription advances before the append reply (later record=%s)',
-    async (later) => {
+  it.each(['exact', 'later', 'resigned'] as const)(
+    'decides a subscription-advanced append by its exact bytes: %s',
+    async (mode) => {
       const f = fixture();
       try {
         const original = rotate();
-        let records = [genesis];
+        let records: Uint8Array[] = [genesis];
         let local = Result.getOrThrow(
           verifyLedger({ anchor, records, checkpoint: checkpoint(records) })
         );
+        const resigned = await Effect.runPromise(
+          signLedgerRecord(
+            Result.getOrThrow(
+              prepareLedgerRecord(local, Result.getOrThrow(decodeRecord(original)).bodyBytes)
+            ),
+            owner.hedgedLedgerSigner(new Uint8Array(32).fill(7))
+          )
+        );
+        expect(Buffer.from(resigned).equals(Buffer.from(original))).toBe(false);
+        const later = mode === 'later';
         const remote = LedgerLog.of({
           read: () => Effect.fail(new LedgerLogError({})),
           readFrom: (_anchor, base) =>
@@ -96,7 +112,7 @@ describe('durable submission', () => {
                     original,
                     signed([hashRecordBytes(original).toBytes(), owner.pk, [9, [1]]]),
                   ]
-                : [genesis, original];
+                : [genesis, mode === 'resigned' ? resigned : original];
               local = Result.getOrThrow(
                 verifyLedger({ anchor, records, checkpoint: checkpoint(records) })
               );
@@ -109,7 +125,7 @@ describe('durable submission', () => {
               Effect.gen(function* () {
                 const submission = yield* LedgerSubmission;
                 const result = yield* submission.submit(original);
-                expect(result.outcome).toBe('Committed');
+                expect(result.outcome).toBe(mode === 'resigned' ? 'Conflict' : 'Committed');
                 yield* submission.acknowledge(result);
                 expect((yield* submission.pending()).record).toBeNull();
               }).pipe(Effect.provide(submissionLayer(anchor))),
@@ -128,98 +144,115 @@ describe('durable submission', () => {
     }
   );
 
-  it.each(['committed', 'conflict', 'tampered', 'rollback', 'rate-limited', 'fallback'] as const)(
-    'verifies suffix submission at the owned prefix: %s',
-    async (mode) => {
-      const f = fixture();
-      try {
-        const base = Result.getOrThrow(
-          verifyLedger({ anchor, records: [genesis], checkpoint: checkpoint([genesis]) })
-        );
-        const original = mode === 'rate-limited' ? selfAdmission() : rotate();
-        const competing = rotate(undefined, 22);
-        let records = [genesis];
-        let fullReads = 0,
-          suffixReads = 0;
-        const remote = LedgerLog.of({
-          read: () =>
-            Effect.sync(() => {
-              fullReads++;
-              return { records, checkpoint: checkpoint(records) };
-            }),
-          readFrom: (_anchor, prefix) =>
-            Effect.sync(() => {
-              suffixReads++;
-              expect(prefix.head.equals(base.head)).toBe(true);
-              return { records: records.slice(prefix.length), checkpoint: checkpoint(records) };
-            }),
-          appendCas: () =>
-            Effect.suspend(() => {
-              if (mode === 'rate-limited')
-                return Effect.fail(
-                  new LedgerLogError({ reason: 'self-service-rate-limited', retryAt: 100 })
-                );
-              records = [genesis, mode === 'conflict' ? competing : original];
-              if (mode === 'tampered') {
-                records = records.map((r) => r.slice());
-                records[1]![records[1]!.length - 1] ^= 1;
+  it.each([
+    'committed',
+    'conflict',
+    'tampered',
+    'rollback',
+    'rate-limited',
+    'rate-limited-tag12',
+    'fallback',
+  ] as const)('verifies suffix submission at the owned prefix: %s', async (mode) => {
+    const f = fixture();
+    try {
+      const prefix = mode === 'rate-limited-tag12' ? [genesis, selfAdmission()] : [genesis];
+      const base = Result.getOrThrow(
+        verifyLedger({ anchor, records: prefix, checkpoint: checkpoint(prefix) })
+      );
+      const original =
+        mode === 'rate-limited'
+          ? selfAdmission()
+          : mode === 'rate-limited-tag12'
+            ? signed([
+                base.head.toBytes(),
+                owner.pk,
+                [12, keys(2).pk, 1, filled(21), filled(30, 72)],
+              ])
+            : rotate();
+      const evidence = mode === 'rate-limited' ? selfAdmissionEvidence() : null;
+      const competing = rotate(undefined, 22);
+      let records = prefix;
+      let fullReads = 0,
+        suffixReads = 0;
+      const remote = LedgerLog.of({
+        read: () =>
+          Effect.sync(() => {
+            fullReads++;
+            return { records, checkpoint: checkpoint(records) };
+          }),
+        readFrom: (_anchor, prefix) =>
+          Effect.sync(() => {
+            suffixReads++;
+            expect(prefix.head.equals(base.head)).toBe(true);
+            return { records: records.slice(prefix.length), checkpoint: checkpoint(records) };
+          }),
+        appendCas: () =>
+          Effect.suspend(() => {
+            if (mode === 'rate-limited' || mode === 'rate-limited-tag12')
+              return Effect.fail(
+                new LedgerLogError({ reason: 'self-service-rate-limited', retryAt: 100 })
+              );
+            records = [genesis, mode === 'conflict' ? competing : original];
+            if (mode === 'tampered') {
+              records = records.map((r) => r.slice());
+              records[1]![records[1]!.length - 1] ^= 1;
+            }
+            return Effect.void;
+          }),
+      });
+      const ahead = Result.getOrThrow(
+        verifyLedger({
+          anchor,
+          records: [genesis, competing],
+          checkpoint: checkpoint([genesis, competing]),
+        })
+      );
+      const result = await Effect.runPromise(
+        Effect.scoped(
+          using(
+            f,
+            Effect.gen(function* () {
+              if (mode === 'rollback') {
+                const journal = yield* SubmissionJournal;
+                yield* journal.prepare(anchor, original, evidence);
+                yield* journal.observe(anchor, original, null, checkpoint([genesis, competing]));
               }
-              return Effect.void;
-            }),
-        });
-        const ahead = Result.getOrThrow(
-          verifyLedger({
-            anchor,
-            records: [genesis, competing],
-            checkpoint: checkpoint([genesis, competing]),
-          })
-        );
-        const result = await Effect.runPromise(
-          Effect.scoped(
-            using(
-              f,
-              Effect.gen(function* () {
-                if (mode === 'rollback') {
-                  const journal = yield* SubmissionJournal;
-                  yield* journal.prepare(anchor, original);
-                  yield* journal.observe(anchor, original, null, checkpoint([genesis, competing]));
-                }
-                const submission = yield* LedgerSubmission;
-                const result = yield* Effect.result(submission.submit(original));
-                const pending = yield* submission.pending();
-                if (mode === 'rate-limited') expect(pending.record).toBeNull();
-                else expect(pending.record).toEqual(original);
-                return result;
-              }).pipe(Effect.provide(submissionLayer(anchor))),
-              remote
-            ).pipe(
-              Effect.provideService(VerifiedLedger, {
-                current: () => Effect.succeed(mode === 'fallback' ? ahead : base),
-                ensureCurrent: () => Effect.void,
-              })
-            )
+              const submission = yield* LedgerSubmission;
+              const result = yield* Effect.result(submission.submit(original, evidence));
+              const pending = yield* submission.pending();
+              if (mode.startsWith('rate-limited')) expect(pending.record).toBeNull();
+              else expect(pending.record).toEqual(original);
+              return result;
+            }).pipe(Effect.provide(submissionLayer(anchor))),
+            remote
+          ).pipe(
+            Effect.provideService(VerifiedLedger, {
+              current: () => Effect.succeed(mode === 'fallback' ? ahead : base),
+              ensureCurrent: () => Effect.void,
+            })
           )
-        );
-        if (mode === 'committed' || mode === 'fallback' || mode === 'conflict') {
-          expect(Result.isSuccess(result)).toBe(true);
-          if (Result.isSuccess(result))
-            expect(result.success.outcome).toBe(mode === 'conflict' ? 'Conflict' : 'Committed');
-        } else {
-          expect(Result.isFailure(result)).toBe(true);
-          if (mode === 'rollback') expect(errorCode(result)).toBe('rollback');
-          if (mode === 'tampered') expect(errorCode(result)).toBe('bad-signature');
-          if (mode === 'rate-limited') expect(errorCode(result)).toBe('self-service-rate-limited');
-        }
-        expect(fullReads).toBe(mode === 'fallback' ? 2 : 0);
-        expect(suffixReads).toBe(
-          mode === 'fallback' ? 0 : mode === 'rollback' || mode === 'rate-limited' ? 1 : 2
-        );
-      } finally {
-        f.remote.db.close();
-        rmSync(f.dir, { recursive: true, force: true });
+        )
+      );
+      if (mode === 'committed' || mode === 'fallback' || mode === 'conflict') {
+        expect(Result.isSuccess(result)).toBe(true);
+        if (Result.isSuccess(result))
+          expect(result.success.outcome).toBe(mode === 'conflict' ? 'Conflict' : 'Committed');
+      } else {
+        expect(Result.isFailure(result)).toBe(true);
+        if (mode === 'rollback') expect(errorCode(result)).toBe('rollback');
+        if (mode === 'tampered') expect(errorCode(result)).toBe('bad-signature');
+        if (mode.startsWith('rate-limited'))
+          expect(errorCode(result)).toBe('self-service-rate-limited');
       }
+      expect(fullReads).toBe(mode === 'fallback' ? 2 : 0);
+      expect(suffixReads).toBe(
+        mode === 'fallback' ? 0 : mode === 'rollback' || mode.startsWith('rate-limited') ? 1 : 2
+      );
+    } finally {
+      f.remote.db.close();
+      rmSync(f.dir, { recursive: true, force: true });
     }
-  );
+  });
 
   it.each(['displaced', 'registration', 'recoverable'] as const)(
     'recovers legacy setup at %s after history retention',
@@ -303,13 +336,17 @@ describe('durable submission', () => {
                   length: 1,
                 },
                 fetchCurrentEnvelope: () => Effect.succeed({ pending: true as const }),
-                submitOriginal: (record: Uint8Array) =>
+                submitOriginal: (
+                  record: Uint8Array,
+                  _registration: unknown,
+                  evidence: Uint8Array | null
+                ) =>
                   conflict
                     ? Effect.succeed({ outcome: 'Conflict' as const, record })
                     : using(
                         f,
                         Effect.gen(function* () {
-                          const result = yield* submitRecord(anchor, record);
+                          const result = yield* submitRecord(anchor, record, evidence);
                           yield* acknowledgeSubmission(anchor, result);
                           return result;
                         })
@@ -588,6 +625,77 @@ describe('durable submission', () => {
     }
   );
 
+  it('journals an admission with its exact evidence and resends both; other records carry none', async () => {
+    const f = fixture();
+    const record = selfAdmission(),
+      evidence = selfAdmissionEvidence();
+    try {
+      const refused = async (original: Uint8Array, proof: Uint8Array | null) =>
+        errorCode(
+          await Effect.runPromise(using(f, Effect.result(submitRecord(anchor, original, proof))))
+        );
+      expect(await refused(record, null)).toBe('bad-proof');
+      expect(
+        await refused(
+          record,
+          evidence.map((b, i) => (i === 40 ? b ^ 1 : b))
+        )
+      ).toBe('bad-proof');
+      expect(await refused(rotate(), evidence)).toBe('bad-proof');
+      expect(
+        await Effect.runPromise(
+          using(
+            f,
+            Effect.gen(function* () {
+              return (yield* (yield* SubmissionJournal).load(anchor)).record;
+            })
+          )
+        )
+      ).toBeNull();
+      const sent: (Uint8Array | null)[] = [];
+      let lose = true;
+      const service = {
+        ...f.remote.service,
+        appendCas: (
+          a: typeof anchor,
+          expected: Parameters<typeof f.remote.service.appendCas>[1],
+          raw: Uint8Array,
+          proof: Uint8Array | null
+        ) =>
+          Effect.gen(function* () {
+            sent.push(proof && new Uint8Array(proof));
+            if (lose) {
+              lose = false;
+              return yield* new LedgerLogError();
+            }
+            yield* f.remote.service.appendCas(a, expected, raw, proof);
+          }),
+      };
+      expect(
+        errorCode(
+          await Effect.runPromise(
+            using(f, Effect.result(submitRecord(anchor, record, evidence)), service)
+          )
+        )
+      ).toBe('unconfirmed');
+      const pending = await Effect.runPromise(
+        using(
+          f,
+          Effect.gen(function* () {
+            return yield* (yield* SubmissionJournal).load(anchor);
+          })
+        )
+      );
+      expect(pending.evidence).toEqual(evidence);
+      const resumed = await Effect.runPromise(using(f, resumeSubmission(anchor), service));
+      expect(resumed).toEqual({ outcome: 'Committed', record });
+      expect(sent).toEqual([evidence, evidence]);
+      expect(f.remote.read()).toEqual([genesis, record]);
+    } finally {
+      f.close();
+    }
+  });
+
   it('persists before CAS; lost response reads back the original, result survives close', async () => {
     const f = fixture();
     const record = rotate();
@@ -614,7 +722,7 @@ describe('durable submission', () => {
             } finally {
               disk.close();
             }
-            yield* f.remote.service.appendCas(_anchor, expected, raw);
+            yield* f.remote.service.appendCas(_anchor, expected, raw, null);
             return yield* new LedgerLogError();
           }),
       };
@@ -691,7 +799,7 @@ describe('durable submission', () => {
           f,
           Effect.gen(function* () {
             const j = yield* SubmissionJournal;
-            yield* j.prepare(anchor, record);
+            yield* j.prepare(anchor, record, null);
           })
         )
       );
@@ -736,7 +844,7 @@ describe('durable submission', () => {
           f,
           Effect.gen(function* () {
             const j = yield* SubmissionJournal;
-            yield* j.prepare(anchor, record);
+            yield* j.prepare(anchor, record, null);
           })
         )
       );
@@ -786,7 +894,7 @@ describe('durable submission', () => {
           f,
           Effect.gen(function* () {
             const j = yield* SubmissionJournal;
-            yield* j.prepare(anchor, record);
+            yield* j.prepare(anchor, record, null);
           })
         )
       );
@@ -818,7 +926,7 @@ describe('durable submission', () => {
           f,
           Effect.gen(function* () {
             const j = yield* SubmissionJournal;
-            yield* j.prepare(anchor, record);
+            yield* j.prepare(anchor, record, null);
             yield* j.observe(anchor, record, null, checkpoint([genesis]));
           })
         )
@@ -964,7 +1072,7 @@ describe('durable submission', () => {
         using(
           f,
           Effect.gen(function* () {
-            yield* (yield* SubmissionJournal).prepare(anchor, record);
+            yield* (yield* SubmissionJournal).prepare(anchor, record, null);
           })
         )
       );
@@ -1033,7 +1141,7 @@ describe('durable submission', () => {
         using(
           f,
           Effect.gen(function* () {
-            yield* (yield* SubmissionJournal).prepare(anchor, original);
+            yield* (yield* SubmissionJournal).prepare(anchor, original, null);
           })
         )
       );
@@ -1062,7 +1170,7 @@ describe('durable submission', () => {
           f,
           Effect.gen(function* () {
             captured = yield* SubmissionJournal;
-            yield* captured.prepare(anchor, rotate());
+            yield* captured.prepare(anchor, rotate(), null);
           })
         )
       );
@@ -1090,9 +1198,9 @@ describe('durable submission', () => {
             const proceed = yield* Deferred.make<void>();
             const paused = {
               ...journal,
-              prepare: (a: typeof anchor, r: Uint8Array) =>
+              prepare: (a: typeof anchor, r: Uint8Array, e: Uint8Array | null) =>
                 journal
-                  .prepare(a, r)
+                  .prepare(a, r, e)
                   .pipe(
                     Effect.andThen(Deferred.succeed(prepared, undefined)),
                     Effect.andThen(Deferred.await(proceed))
@@ -1115,7 +1223,7 @@ describe('durable submission', () => {
               owner.pk,
               [7, 2, filled(22), filled(30, 72)],
             ]);
-            yield* journal.prepare(anchor, next);
+            yield* journal.prepare(anchor, next, null);
             yield* Deferred.succeed(proceed, undefined);
             expect(errorCode(yield* Fiber.join(caller))).toBe('busy');
             expect(f.remote.read()).toEqual([genesis, original]);
@@ -1136,7 +1244,7 @@ describe('durable submission', () => {
         using(
           f,
           Effect.gen(function* () {
-            yield* (yield* SubmissionJournal).prepare(anchor, rotate());
+            yield* (yield* SubmissionJournal).prepare(anchor, rotate(), null);
           })
         )
       );
@@ -1147,7 +1255,7 @@ describe('durable submission', () => {
               f,
               Effect.result(
                 Effect.gen(function* () {
-                  yield* (yield* SubmissionJournal).prepare(anchor, rotate(undefined, 22));
+                  yield* (yield* SubmissionJournal).prepare(anchor, rotate(undefined, 22), null);
                 })
               )
             )
@@ -1217,7 +1325,9 @@ it('retains a previously uncertain original even when a later attempt is explici
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
-          expect(errorCode(yield* Effect.result(submitRecord(anchor, record)))).toBe('unconfirmed');
+          expect(
+            errorCode(yield* Effect.result(submitRecord(anchor, record, selfAdmissionEvidence())))
+          ).toBe('unconfirmed');
           limit = true;
           expect(errorCode(yield* Effect.result(resumeSubmission(anchor)))).toBe('unconfirmed');
           const entry = yield* (yield* SubmissionJournal).load(anchor);
@@ -1240,7 +1350,7 @@ it('does not clear a quota-refused slot after another attempt changed its durabl
           const journal = yield* SubmissionJournal,
             record = rotate(),
             point = checkpoint([genesis]);
-          const created = yield* journal.prepare(anchor, record);
+          const created = yield* journal.prepare(anchor, record, null);
           const first = yield* journal.observe(anchor, record, null, point);
           expect(first).toBe(created! + 1);
           yield* journal.observe(anchor, record, point, point);
@@ -1262,7 +1372,7 @@ it('adds attempt revisions without losing an existing SQLite pending original or
       Effect.scoped(
         Effect.gen(function* () {
           const journal = yield* SubmissionJournal;
-          yield* journal.prepare(anchor, record);
+          yield* journal.prepare(anchor, record, selfAdmissionEvidence());
           yield* journal.observe(anchor, record, null, checkpoint([genesis]));
         }).pipe(Effect.provide(sqliteSubmissionJournal({ path: f.journal })))
       )
@@ -1280,7 +1390,7 @@ it('adds attempt revisions without losing an existing SQLite pending original or
           const entry = yield* journal.load(anchor);
           expect(entry.record).toEqual(record);
           expect(entry.checkpoint).toEqual(checkpoint([genesis]));
-          expect(yield* journal.prepare(anchor, record)).toBeNull();
+          expect(yield* journal.prepare(anchor, record, selfAdmissionEvidence())).toBeNull();
         }).pipe(Effect.provide(sqliteSubmissionJournal({ path: f.journal })))
       )
     );
