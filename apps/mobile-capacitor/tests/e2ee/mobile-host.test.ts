@@ -1,4 +1,5 @@
 import type { RemoteMachineOffer } from '@lody/shared/e2ee-remote-pairing';
+import { ledgerSignerFor } from './ledger-signer';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { Effect, Exit, Result, Scope, ManagedRuntime } from 'effect';
 import { TestClock } from 'effect/testing';
@@ -18,6 +19,8 @@ import {
   verifyLedger,
   hashRecordBytes,
   prepareLedgerCommand,
+  evidenceKeyBundle,
+  possessionDigestOf,
   signLedgerRecord,
   signLedgerSnapshot,
   prepareEpochEnvelope,
@@ -151,11 +154,12 @@ async function fixture() {
       encryptionPrivate: new Uint8Array(32).fill(9),
     })
   );
+  const desktopLedger = await run(ledgerSignerFor(desktop));
+  const desktopId = Result.getOrThrow(Bytes.deviceId(desktopLedger.deviceId));
   const epoch = Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(42)));
   const signed = await run(
     signGenesisRecord({
-      signer: desktop,
-      encryptionPublicKey: desktop.enc,
+      signer: desktopLedger,
       initialKey: epoch,
       membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(10))),
       // The ledger user of the account that signs in on a new phone (account pairing).
@@ -206,7 +210,7 @@ async function fixture() {
   const memberAccount = 'a1b2';
   const memberKey = () =>
     submitted
-      ? hex(decodeMemberKeyPackage(submitted).request.signingPublicKey.toBytes())
+      ? hex(decodeMemberKeyPackage(submitted).request.keyBundle.transportPublicKey)
       : undefined;
   const submissions: string[] = [];
   const rejected = new Set<string>();
@@ -214,7 +218,7 @@ async function fixture() {
   /** What the relay records for a package; `committed` follows the ledger. */
   const memberRequest = (keyPackageHex = submitted!): E2eeMemberRequest => {
     const { request: joining } = decodeMemberKeyPackage(keyPackageHex);
-    const signingPublicKey = hex(joining.signingPublicKey.toBytes());
+    const signingPublicKey = hex(joining.keyBundle.transportPublicKey);
     const requestId = hex(joining.requestId.toBytes());
     return {
       id: 'relay-join',
@@ -440,17 +444,14 @@ async function fixture() {
     if (!request) throw new Error('missing request');
     const r = request;
     const proposal = Result.getOrThrow(
-      prepareLedgerCommand(current(), desktop.publicKey, {
+      prepareLedgerCommand(current(), desktopId, {
         _tag: 'AdmitDevice',
         kind: 'personal',
-        signingPublicKey: Result.getOrThrow(Bytes.signingPublicKey(raw(r.signingPublicKey))),
-        encryptionPublicKey: Result.getOrThrow(
-          Bytes.encryptionPublicKey(raw(r.encryptionPublicKey))
-        ),
-        possessionSignature: Result.getOrThrow(Bytes.signature(raw(r.possessionSignature))),
+        keyBundle: Result.getOrThrow(evidenceKeyBundle(raw(r.possessionEvidence))),
+        possessionDigest: possessionDigestOf(raw(r.possessionEvidence)),
       })
     );
-    records.push(await run(signLedgerRecord(proposal, desktop)));
+    records.push(await run(signLedgerRecord(proposal, desktopLedger)));
     const receipt = await run(
       signLedgerSnapshot({ signer: desktop, ledger: () => Effect.succeed(current()) })
     );
@@ -473,17 +474,18 @@ async function fixture() {
     Result.getOrThrow(verifyPairingRequestTag(keys, pairing, raw(submitted.requestTagHex)));
     const row = pairing.rows.find((item) => hex(item.genesis) === offer.genesisHash)!;
     const proposal = Result.getOrThrow(
-      prepareLedgerCommand(current(), desktop.publicKey, {
+      prepareLedgerCommand(current(), desktopId, {
         _tag: 'AdmitDevice',
         kind: 'personal',
-        signingPublicKey: Result.getOrThrow(Bytes.signingPublicKey(row.signingPublicKey)),
-        encryptionPublicKey: Result.getOrThrow(Bytes.encryptionPublicKey(row.encryptionPublicKey)),
-        possessionSignature: Result.getOrThrow(Bytes.signature(row.possessionProof)),
+        keyBundle: Result.getOrThrow(evidenceKeyBundle(row.possessionEvidence)),
+        possessionDigest: possessionDigestOf(row.possessionEvidence),
       })
     );
-    const record = await run(signLedgerRecord(proposal, desktop));
+    const record = await run(signLedgerRecord(proposal, desktopLedger));
     records.push(record);
-    pairedDevice = hex(row.signingPublicKey);
+    pairedDevice = hex(
+      Result.getOrThrow(evidenceKeyBundle(row.possessionEvidence)).transportPublicKey
+    );
     let invitationBytes = Uint8Array.of(0);
     if (delivery === 'snapshot') {
       const receipt = await run(
@@ -495,7 +497,7 @@ async function fixture() {
     }
     const approval = {
       requestDigest: Result.getOrThrow(pairingRequestDigest(pairing)),
-      approverSigningPublicKey: desktop.publicKey.toBytes(),
+      approverDeviceId: desktopLedger.deviceId,
       rows: [
         {
           genesis: row.genesis,
@@ -523,12 +525,12 @@ async function fixture() {
   const revokePhone = async () => {
     if (!request) throw new Error('missing request');
     const proposal = Result.getOrThrow(
-      prepareLedgerCommand(current(), desktop.publicKey, {
+      prepareLedgerCommand(current(), desktopId, {
         _tag: 'RevokeDevice',
-        target: Result.getOrThrow(Bytes.signingPublicKey(raw(request.signingPublicKey))),
+        target: Result.getOrThrow(Bytes.deviceId(raw(request.deviceId))),
       })
     );
-    records.push(await run(signLedgerRecord(proposal, desktop)));
+    records.push(await run(signLedgerRecord(proposal, desktopLedger)));
     credentialRefusal = 'e2ee_device_revoked';
   };
   /** Admits a synthetic machine device; returns its ledger key (the iroh EndpointId). */
@@ -543,24 +545,22 @@ async function fixture() {
       prepareDeviceAdmission({
         genesis: signed.genesis,
         membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(10))),
-        encryptionPublicKey: machine.enc,
         kind: 'machine',
         machineId,
-        signer: machine,
+        signer: await run(ledgerSignerFor(machine)),
       })
     );
     const proposal = Result.getOrThrow(
-      prepareLedgerCommand(current(), desktop.publicKey, {
+      prepareLedgerCommand(current(), desktopId, {
         _tag: 'AdmitDevice',
         kind: 'machine',
         machineId,
         replaces: null,
-        signingPublicKey: machine.publicKey,
-        encryptionPublicKey: machine.enc,
-        possessionSignature: proof.possessionSignature,
+        keyBundle: proof.command.keyBundle,
+        possessionDigest: proof.command.possessionDigest,
       })
     );
-    records.push(await run(signLedgerRecord(proposal, desktop)));
+    records.push(await run(signLedgerRecord(proposal, desktopLedger)));
     return hex(machine.publicKey.toBytes());
   };
   /** A link invitation from the genesis owner for this account to join the team. */
@@ -578,13 +578,13 @@ async function fixture() {
   const admitMember = async () => {
     const { request: joining } = decodeMemberKeyPackage(submitted!);
     const proposal = Result.getOrThrow(
-      prepareLedgerCommand(current(), desktop.publicKey, {
+      prepareLedgerCommand(current(), desktopId, {
         _tag: 'AdmitMember',
         membershipId: Result.getOrThrow(Bytes.membershipId(joining.requestId.toBytes())),
         request: joining,
       })
     );
-    records.push(await run(signLedgerRecord(proposal, desktop)));
+    records.push(await run(signLedgerRecord(proposal, desktopLedger)));
   };
   return {
     client,
