@@ -6,6 +6,7 @@ import { Switch } from '@lody/ui/switch';
 import type { NativeEngineSwitchView } from '@lody/shared/electron-ipc';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { CompactRow } from './compact-layout';
+import { isNativeEngineSettingVisible } from './native-engine-setting-visibility';
 
 /**
  * Desktop only: the experimental native engine. Desktop main reads the stored
@@ -29,7 +30,14 @@ export function NativeEngineSettingRow() {
     };
   }, []);
 
-  if (!view) return null;
+  if (
+    !view ||
+    !isNativeEngineSettingVisible({
+      desktop: true,
+      engaged: view.enabled || view.setting === true,
+    })
+  )
+    return null;
   const remoteOff = view.remoteDisabled === true;
   const locked = remoteOff || view.source === 'environment';
   const checked = remoteOff ? false : locked ? view.enabled : (view.setting ?? false);
