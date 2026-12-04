@@ -28,15 +28,15 @@ const bytes = z.string().regex(/^(?:[0-9a-f]{2})+$/);
 const ok = Result.getOrThrow;
 const fail = (code: string) => Object.assign(new Error(`e2ee_${code}`), { code });
 
-const genesisRecordHex = bytes.max(16384);
+const genesisRecord = bytes.max(16384);
 /** Offer fields (formats-v1 §18.1, `version: 2`). `endorser` is the inviter's deviceId.
- * `genesisRecordHex` travels beside the signed body and is checked against `genesisHash`;
- * relay previews omit it, and joining requires it. */
+ * `genesisRecordHex` is outside the signed body and absent from links: a joiner adds it
+ * through {@link memberOfferWithGenesis}. */
 const offerFields = {
   version: z.literal(2),
   workspaceId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
   genesisHash: hash,
-  genesisRecordHex: genesisRecordHex.optional(),
+  genesisRecordHex: genesisRecord.optional(),
   endorser: hash,
   token: hash,
   mode: z.enum(['email', 'link']),
@@ -64,7 +64,7 @@ export const SignedMemberOfferSchema = z.object({ ...offerFields, signature }).s
 export const MemberOfferPinsSchema = z.object({
   workspaceId: offerFields.workspaceId,
   genesisHash: hash,
-  genesisRecordHex,
+  genesisRecordHex: genesisRecord,
 });
 
 /** Object domain of the offer's composite signature (formats-v1 §18.1). */
@@ -85,6 +85,26 @@ export function memberOfferBody(offer: Omit<E2eeMemberOffer, 'signature'>) {
       fromHex(offer.checkpointHash),
     ] satisfies CborValue[])
   );
+}
+
+/**
+ * The link's offer completed with the genesis record from the relay preview, which a join
+ * needs for its credential binding and ledger origin. The relay is not trusted for it:
+ * the record must be canonical and its record hash must equal the link's `genesisHash`,
+ * otherwise this throws `invalid-input` and nothing is joined.
+ */
+export function memberOfferWithGenesis(
+  offer: E2eeMemberOffer,
+  genesisRecordHex: string | undefined
+): E2eeMemberOffer {
+  if (genesisRecordHex === undefined || !genesisRecord.safeParse(genesisRecordHex).success)
+    throw fail('invalid-input');
+  const recordHash = Result.getOrElse(
+    Result.try(() => toHex(hashRecordBytes(fromHex(genesisRecordHex)).toBytes())),
+    () => null
+  );
+  if (recordHash !== offer.genesisHash) throw fail('invalid-input');
+  return { ...offer, genesisRecordHex };
 }
 
 /**

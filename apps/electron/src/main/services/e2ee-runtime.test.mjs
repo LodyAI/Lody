@@ -44,6 +44,7 @@ import {
   ledgerId,
   prepareMemberJoin
 } from './e2ee-runtime-test-helpers.mjs'
+import { memberOfferWithGenesis } from '@lody/e2ee-client/member'
 
 for (const damage of ['history', 'pin']) {
   void test(`damaged authoritative ${damage} has a distinct recovery code and preserves originals`, async (t) => {
@@ -217,10 +218,21 @@ void test('a different account retains its KeyPackage, joins as Member, exchange
       const owner = yield* ownerWithHost(directory)
       prepared = yield* bind(owner)
       yield* owner.host.open(workspaceId)
-      offer = yield* owner.host.memberOffer(workspaceId, 'email', 9_000_000_000_000)
-      assert.equal(offer.checkpointPosition, 0)
-      assert.equal(offer.checkpointHash, offer.genesisHash)
+      const issued = yield* owner.host.memberOffer(workspaceId, 'email', 9_000_000_000_000)
+      assert.equal(issued.version, 2)
+      assert.equal(issued.checkpointPosition, 0)
+      assert.equal(issued.checkpointHash, issued.genesisHash)
+      // The link carries only the genesis hash; the record comes from the relay preview.
+      const { signature: _signature, genesisRecordHex: previewGenesis, ...link } = issued
+      const tamperedBody =
+        previewGenesis.slice(0, 200) +
+        (previewGenesis[200] === '0' ? '1' : '0') +
+        previewGenesis.slice(201)
+      for (const forged of [tamperedBody, previewGenesis.slice(2), undefined])
+        assert.throws(() => memberOfferWithGenesis(link, forged), /e2ee_invalid-input/)
+      offer = memberOfferWithGenesis(link, previewGenesis)
       const member = yield* openMember()
+      assert.ok(Result.isFailure(yield* Effect.result(member.bootstrap.prepareMemberJoin(link))))
       original = yield* member.bootstrap.prepareMemberJoin(offer)
       assert.deepEqual(yield* member.bootstrap.prepareMemberJoin(offer), original)
       assert.equal(

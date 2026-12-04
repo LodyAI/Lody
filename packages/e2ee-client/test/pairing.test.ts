@@ -22,6 +22,7 @@ import {
 import {
   MemberOfferSchema,
   memberOfferCheckpoint,
+  memberOfferWithGenesis,
   memberPairingOffer,
   signMemberOffer,
   verifyMemberOffer,
@@ -209,8 +210,12 @@ describe('member invitation v2 (formats-v1 §18.1)', () => {
     expect(Result.getOrThrow(verifyMemberOffer(view, 'workspace-A', parsed))).toEqual(signed);
     // A joiner derives its identity offer from the link, which must carry the genesis record.
     expect(memberPairingOffer('account', parsed).genesisRecordHex).toBe(signed.genesisRecordHex);
-    const { genesisRecordHex: _record, ...preview } = parsed;
-    expect(() => memberPairingOffer('account', preview)).toThrow('e2ee_invalid-input');
+    const { genesisRecordHex: record, signature: _signature, ...link } = parsed;
+    expect(() => memberPairingOffer('account', link)).toThrow('e2ee_invalid-input');
+    // The link's genesis hash admits only the relay preview's genuine record.
+    expect(memberOfferWithGenesis(link, record).genesisRecordHex).toBe(record);
+    for (const forged of [hex(f.records()[1]!), record!.slice(0, 200) + 'ff' + record!.slice(202)])
+      expect(() => memberOfferWithGenesis(link, forged)).toThrow('e2ee_invalid-input');
     const flip = (value: string, at: number) =>
       value.slice(0, at) + (value[at] === '0' ? '1' : '0') + value.slice(at + 1);
     for (const tampered of [
