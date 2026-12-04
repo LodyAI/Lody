@@ -1,3 +1,4 @@
+import { writePluginAnnotation } from '@lody/shared/plugins/annotations';
 import {
   deleteMachineFlockRowFromFlock,
   getMachineFlockDocId,
@@ -566,4 +567,34 @@ export function isLocalProjectReferenced(
         )
     )
   );
+}
+
+export async function updateMachineLocalProjectAnnotation(
+  repo: LoroRepo,
+  workspaceId: WorkspaceId,
+  machineId: MachineId,
+  localProjectId: LocalProjectId,
+  pluginId: string,
+  input: Parameters<typeof writePluginAnnotation>[2],
+  check: () => void,
+  sync: MachineFlockSyncScheduler
+): Promise<void> {
+  await withMachineCatalogWriteLock(getMachineRoomId(machineId), async () => {
+    const handle = await repo.openFlockDoc(getMachineFlockDocId(workspaceId, machineId));
+    const current = getMachineFlockLocalProjects(
+      readMachineFlockRowsFromFlock(handle.flock, { families: ['localProject'] })
+    )[localProjectId];
+    if (!current) throw Error('Project unavailable');
+    check();
+    const changed = writeMachineFlockRowToFlock(handle.flock, {
+      key: machineFlockKeys.localProject(localProjectId),
+      value: {
+        ...current,
+        annotations: writePluginAnnotation(current.annotations, pluginId, input),
+      },
+    });
+    if (!changed) return;
+    await repo.flush();
+    sync.markMachineFlockDocDirty(machineId, { reason: 'local-project-annotation' });
+  });
 }

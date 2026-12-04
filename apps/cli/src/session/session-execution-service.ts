@@ -2529,11 +2529,8 @@ export class SessionExecutionService {
     if (!agentClient || !acpSessionId || !steerCapability) {
       return await rejectAndPromote('unsupported');
     }
-    if (
-      this.deps.sessionManager.hasTurnScopedPluginTools?.(runtime.session) ||
-      mcpSelectionChanged(runtime.session, options.inputConfig)
-    ) {
-      return await rejectAndPromote('unsupported', 'MCP selection requires a new turn.');
+    if (this.deps.sessionManager.hasTurnScopedPluginTools?.(runtime.session)) {
+      return await rejectAndPromote('unsupported', 'Turn-scoped plugin tools require a new turn.');
     }
     if (steerCapability.configPolicy === 'active') {
       const mismatch = agentClient.findSteerConfigMismatch(

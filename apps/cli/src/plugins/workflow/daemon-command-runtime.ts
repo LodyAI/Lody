@@ -184,28 +184,17 @@ export function bindDaemonCommands(ctx: {
         });
         return;
       }
-      const sdk = await import('@lody/shared');
-      const { withMachineCatalogWriteLock } = await import('../../lib/local-project-meta');
-      await withMachineCatalogWriteLock(sdk.getMachineRoomId(ctx.machineId), async () => {
-        const handle = await ctx.manager.repo.openFlockDoc(
-          sdk.getMachineFlockDocId(ctx.workspaceId, ctx.machineId)
-        );
-        check();
-        const id = entity.projectId as import('@lody/shared').LocalProjectId;
-        const row = sdk.getMachineFlockLocalProjects(
-          sdk.readMachineFlockRowsFromFlock(handle.flock, { families: ['localProject'] })
-        )[id];
-        if (!row) throw Error('Project unavailable');
-        sdk.writeMachineFlockRowToFlock(handle.flock, {
-          key: sdk.machineFlockKeys.localProject(id),
-          value: {
-            ...row,
-            annotations: writePluginAnnotation(row.annotations, ctx.pluginId, input),
-          },
-        });
-        await ctx.manager.repo.flush();
-        await handle.syncOnce();
-      });
+      const { updateMachineLocalProjectAnnotation } = await import('../../lib/local-project-meta');
+      await updateMachineLocalProjectAnnotation(
+        ctx.manager.repo,
+        ctx.workspaceId,
+        ctx.machineId,
+        entity.projectId as import('@lody/shared').LocalProjectId,
+        ctx.pluginId,
+        input,
+        check,
+        ctx.manager
+      );
     },
     preference: async (id, meta, input, check) => {
       const sdk = await import('@lody/shared');

@@ -41,7 +41,6 @@ export function projectConfigStore(
       flock.set(key, values);
       flock.commit();
       await m.repo.flush();
-      void handle.syncOnce().catch(() => {});
     }
     return values;
   };

@@ -1,12 +1,5 @@
-import { writePluginAnnotation } from '@lody/shared/plugins/annotations';
-import {
-  getMachineFlockDocId,
-  getMachineFlockLocalProjects,
-  readMachineFlockRowsFromFlock,
-  machineFlockKeys,
-  type MachineId,
-  type LocalProjectId,
-} from '@lody/shared';
+import { writeProjectAnnotation } from './project-annotation';
+import { type MachineId, type LocalProjectId } from '@lody/shared';
 import { getMachineMetaMapAtom } from '../atoms/machines';
 import {
   bindClientSessionCreate,
@@ -83,16 +76,14 @@ export function usePluginCommandBindings(
         throw Error('Invalid project target');
       await guard([]);
       check();
-      const doc = getMachineFlockDocId(runtime.workspaceId, machine);
-      const handle = await runtime.repo.openFlockDoc(doc);
-      check();
-      const id = target.projectId as LocalProjectId;
-      const project = getMachineFlockLocalProjects(readMachineFlockRowsFromFlock(handle.flock))[id];
-      if (!project) throw Error('Project unavailable');
-      await runtime.writer.flockRowPut(doc, machineFlockKeys.localProject(id), {
-        ...project,
-        annotations: writePluginAnnotation(project.annotations, pluginId, args[0]),
-      });
+      await writeProjectAnnotation(
+        runtime,
+        machine,
+        target.projectId as LocalProjectId,
+        pluginId,
+        args[0],
+        check
+      );
       return undefined as never;
     }
     if (command.id === 'sessionCreate') {
