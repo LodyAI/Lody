@@ -445,7 +445,7 @@ describe('on the Web Crypto fallback (no WebAssembly verifier)', () => {
                 const body = ok(
                   encodeCbor([
                     view.head.toBytes(),
-                    owner.publicKey.toBytes(),
+                    owner.deviceId.toBytes(),
                     [
                       7,
                       1,

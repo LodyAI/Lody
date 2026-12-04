@@ -296,7 +296,7 @@ it('uploads the original HTTP batch during required rotation and after tag7/tag8
               ok(
                 prepareLedgerRecord(
                   f.view(),
-                  ok(encodeCbor([f.point().head.toBytes(), f.owner.publicKey.toBytes(), operation]))
+                  ok(encodeCbor([f.point().head.toBytes(), f.owner.deviceId.toBytes(), operation]))
                 )
               ),
               f.owner.ledgerSigner

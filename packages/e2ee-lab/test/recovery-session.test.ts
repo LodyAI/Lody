@@ -14,6 +14,7 @@ import {
 import { makeLabScenarioFixture } from '../src/platform/scenario-fixture';
 import { expect, it } from 'vitest';
 
+import { parseLedgerAppend } from '@lody/e2ee-core/protocol';
 const ok = Result.getOrThrow;
 
 it('uses an active Recovery device to durably enroll its own new personal device, resumes lost ACK originals and receives the actual content key', async () => {
@@ -84,7 +85,10 @@ it('uses an active Recovery device to durably enroll its own new personal device
             if (blockReadback && request.method === 'GET' && url.pathname.endsWith('/control'))
               throw new Error('synthetic loss of committed ACK and immediate readback');
             const cas = request.method === 'POST' && url.pathname.endsWith('/control/append-cas');
-            if (cas) captured.push(new Uint8Array(await request.clone().arrayBuffer()).slice(4));
+            if (cas)
+              captured.push(
+                ok(parseLedgerAppend(new Uint8Array(await request.clone().arrayBuffer()))).record
+              );
             const response = await fetch(request);
             if (url.pathname.includes('/control')) statuses.push(response.status);
             if (dropAck && cas && response.ok) {

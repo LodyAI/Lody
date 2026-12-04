@@ -266,11 +266,15 @@ const replacementFixture = Effect.fnUntraced(function* (dir: string) {
   let intercept:
     | ((record: Uint8Array) => Effect.Effect<RecoverySubmitResult | void, unknown>)
     | null = null;
-  const submit = (record: Uint8Array) =>
+  const submit = (
+    record: Uint8Array,
+    _registration: unknown = null,
+    evidence: Uint8Array | null = null
+  ) =>
     Effect.gen(function* () {
       const intercepted = intercept ? yield* intercept(record) : undefined;
       if (intercepted) return intercepted;
-      const result = yield* submitRecord(f.initial.genesis, record).pipe(
+      const result = yield* submitRecord(f.initial.genesis, record, evidence).pipe(
         Effect.provideService(SubmissionJournal, journal),
         Effect.provideService(LedgerLog, f.remote)
       );
@@ -356,10 +360,10 @@ const replacementFixture = Effect.fnUntraced(function* (dir: string) {
       ],
       finish,
     });
-  const submitOnce = (record: Uint8Array) =>
+  const submitOnce = (record: Uint8Array, evidence: Uint8Array | null = null) =>
     f.records.some((row) => hex(row) === hex(record))
       ? Effect.succeed({ outcome: 'Committed' as const, record: new Uint8Array(record) })
-      : submit(record);
+      : submit(record, null, evidence);
   return {
     f,
     compact,
@@ -418,9 +422,9 @@ describe('encrypted recovery vault and genuine workflow', () => {
                   : operation === 'restore'
                     ? workflow.restoreFromRecovery({
                         personal: { ...r.f.personal, encryptionPublicKey: r.f.personal.enc },
-                        submitOriginalAsRecovery: (record, _identity, credential) => {
+                        submitOriginalAsRecovery: (record, _identity, credential, evidence) => {
                           credential.fill(0);
-                          return r.submit(record);
+                          return r.submit(record, null, evidence);
                         },
                       })
                     : workflow.replace({ requestId: 'displaced-revoke', compromised: true });
@@ -499,9 +503,9 @@ describe('encrypted recovery vault and genuine workflow', () => {
                 expect(
                   (yield* reopened.restoreFromRecovery({
                     personal: { ...r.f.personal, encryptionPublicKey: r.f.personal.enc },
-                    submitOriginalAsRecovery: (record, _identity, credential) => {
+                    submitOriginalAsRecovery: (record, _identity, credential, evidence) => {
                       credential.fill(0);
-                      return r.submit(record);
+                      return r.submit(record, null, evidence);
                     },
                   })).outcome
                 ).toBe('Committed');
@@ -897,7 +901,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
                   ok(
                     encodeCbor([
                       f.view().head.toBytes(),
-                      f.owner.publicKey.toBytes(),
+                      f.owner.deviceId.toBytes(),
                       [
                         7,
                         1,
@@ -934,14 +938,15 @@ describe('encrypted recovery vault and genuine workflow', () => {
             const registrations: { record: string; hash: string | null }[] = [];
             const submit = (
               record: Uint8Array,
-              registration: { readonly recoveryCredentialHash: Uint8Array } | null = null
+              registration: { readonly recoveryCredentialHash: Uint8Array } | null = null,
+              evidence: Uint8Array | null = null
             ) =>
               Effect.gen(function* () {
                 registrations.push({
                   record: hex(record),
                   hash: registration ? hex(registration.recoveryCredentialHash) : null,
                 });
-                const result = yield* submitRecord(f.initial.genesis, record).pipe(
+                const result = yield* submitRecord(f.initial.genesis, record, evidence).pipe(
                   Effect.provideService(SubmissionJournal, journal),
                   Effect.provideService(LedgerLog, f.remote)
                 );
@@ -1097,7 +1102,8 @@ describe('encrypted recovery vault and genuine workflow', () => {
             wipeRecoveryPackage(original);
             const result = yield* workflow.restoreFromRecovery({
               personal: { ...f.personal, encryptionPublicKey: f.personal.enc },
-              submitOriginalAsRecovery: (record) => submit(record, null),
+              submitOriginalAsRecovery: (record, _identity, _credential, evidence) =>
+                submit(record, null, evidence),
             });
             expect(result.outcome).toBe('Committed');
             expect(f.view().inspectState().devices.size).toBe(3);
@@ -1123,7 +1129,8 @@ describe('encrypted recovery vault and genuine workflow', () => {
             const refused = yield* Effect.result(
               workflow.restoreFromRecovery({
                 personal: { ...f.personal, encryptionPublicKey: f.personal.enc },
-                submitOriginalAsRecovery: (record) => submit(record, null),
+                submitOriginalAsRecovery: (record, _identity, _credential, evidence) =>
+                  submit(record, null, evidence),
               })
             );
             expect(Result.isFailure(refused)).toBe(true);
@@ -1163,9 +1170,13 @@ describe('encrypted recovery vault and genuine workflow', () => {
                 ledger: () => Effect.sync(f.view),
                 protector: labSyntheticProtector,
               });
-            const submit = (record: Uint8Array) =>
+            const submit = (
+              record: Uint8Array,
+              _registration: unknown = null,
+              evidence: Uint8Array | null = null
+            ) =>
               Effect.gen(function* () {
-                const result = yield* submitRecord(f.initial.genesis, record).pipe(
+                const result = yield* submitRecord(f.initial.genesis, record, evidence).pipe(
                   Effect.provideService(SubmissionJournal, journal),
                   Effect.provideService(LedgerLog, f.remote)
                 );
@@ -1215,7 +1226,8 @@ describe('encrypted recovery vault and genuine workflow', () => {
             const refused = yield* Effect.result(
               workflow.restoreFromRecovery({
                 personal: { ...f.personal, encryptionPublicKey: f.personal.enc },
-                submitOriginalAsRecovery: (record) => submit(record),
+                submitOriginalAsRecovery: (record, _identity, _credential, evidence) =>
+                  submit(record, null, evidence),
               })
             );
             expect(refused).toMatchObject({ _tag: 'Failure', failure: { code: 'authentication' } });
@@ -1253,7 +1265,8 @@ describe('encrypted recovery vault and genuine workflow', () => {
             const refused = yield* Effect.result(
               oldOwner.restoreFromRecovery({
                 personal: { ...f.personal, encryptionPublicKey: f.personal.enc },
-                submitOriginalAsRecovery: (record) => submit(record),
+                submitOriginalAsRecovery: (record, _identity, _credential, evidence) =>
+                  submit(record, null, evidence),
               })
             );
             expect(refused).toMatchObject({ _tag: 'Failure', failure: { code: 'unauthorized' } });
@@ -1263,7 +1276,8 @@ describe('encrypted recovery vault and genuine workflow', () => {
             expect(f.records).toHaveLength(before);
             const restored = yield* newOwner.restoreFromRecovery({
               personal: { ...f.personal, encryptionPublicKey: f.personal.enc },
-              submitOriginalAsRecovery: (record) => submit(record),
+              submitOriginalAsRecovery: (record, _identity, _credential, evidence) =>
+                submit(record, null, evidence),
             });
             expect(restored.outcome).toBe('Committed');
           })
@@ -1297,7 +1311,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
                   r.f.owner.ledgerSigner
                 );
                 r.interceptSubmit(null);
-                yield* r.submit(admission);
+                yield* r.submit(admission, null, command.evidence);
                 r.interceptSubmit((next) =>
                   Effect.sync(() => {
                     revocations.push(hex(next));
@@ -1580,7 +1594,8 @@ describe('encrypted recovery vault and genuine workflow', () => {
             const before = r.f.records.length;
             const result = yield* r.newOwner.restoreFromRecovery({
               personal: { ...r.f.personal, encryptionPublicKey: r.f.personal.enc },
-              submitOriginalAsRecovery: (record) => r.submit(record),
+              submitOriginalAsRecovery: (record, _identity, _credential, evidence) =>
+                r.submit(record, null, evidence),
             });
             expect(result.outcome).toBe('Pending');
             expect(r.f.records).toHaveLength(before);
@@ -1602,9 +1617,9 @@ describe('encrypted recovery vault and genuine workflow', () => {
             const seen: string[] = [];
             const result = yield* r.newOwner.restoreFromRecovery({
               personal: { ...r.f.personal, encryptionPublicKey: r.f.personal.enc },
-              submitOriginalAsRecovery: (record, _identity, credential) => {
+              submitOriginalAsRecovery: (record, _identity, credential, evidence) => {
                 seen.push(hex(credential));
-                return r.submit(record);
+                return r.submit(record, null, evidence);
               },
             });
             expect(result.outcome).toBe('Committed');
@@ -1670,7 +1685,8 @@ describe('encrypted recovery vault and genuine workflow', () => {
             const restorer = yield* r.owner(r.newVault.vault, keys);
             const restored = yield* restorer.restoreFromRecovery({
               personal: { ...r.f.personal, encryptionPublicKey: r.f.personal.enc },
-              submitOriginalAsRecovery: (record) => r.submit(record),
+              submitOriginalAsRecovery: (record, _identity, _credential, evidence) =>
+                r.submit(record, null, evidence),
             });
             expect(restored.outcome).toBe('Committed');
             const installed = yield* makeSqliteProtectedEpochKeys({
@@ -1770,7 +1786,12 @@ describe('encrypted recovery vault and genuine workflow', () => {
                   ledger: () => Effect.sync(r.f.view),
                   installed: keys,
                   fetchCurrentEnvelope: r.fetchEnvelope,
-                  submitOriginalAsRecovery: (record: Uint8Array) => r.submitOnce(record),
+                  submitOriginalAsRecovery: (
+                    record: Uint8Array,
+                    _identity: unknown,
+                    _credential: unknown,
+                    evidence: Uint8Array | null
+                  ) => r.submitOnce(record, evidence),
                   acquirePersonal: () => Effect.fail(new Error('unused')),
                   recovered: keys.entries,
                   adopt: () =>
@@ -1834,7 +1855,12 @@ describe('encrypted recovery vault and genuine workflow', () => {
                     ledger: () => Effect.sync(r.f.view),
                     installed: keys,
                     fetchCurrentEnvelope: r.fetchEnvelope,
-                    submitOriginalAsRecovery: (record: Uint8Array) => r.submitOnce(record),
+                    submitOriginalAsRecovery: (
+                      record: Uint8Array,
+                      _identity: unknown,
+                      _credential: unknown,
+                      evidence: Uint8Array | null
+                    ) => r.submitOnce(record, evidence),
                     acquirePersonal: () => Effect.fail(new Error('unused')),
                     recovered: keys.entries,
                     adopt: () =>
@@ -1957,7 +1983,12 @@ describe('encrypted recovery vault and genuine workflow', () => {
                     ledger: () => Effect.sync(r.f.view),
                     installed: keys,
                     fetchCurrentEnvelope: r.fetchEnvelope,
-                    submitOriginalAsRecovery: (record: Uint8Array) => r.submitOnce(record),
+                    submitOriginalAsRecovery: (
+                      record: Uint8Array,
+                      _identity: unknown,
+                      _credential: unknown,
+                      evidence: Uint8Array | null
+                    ) => r.submitOnce(record, evidence),
                     acquirePersonal: () => Effect.fail(new Error('unused')),
                     recovered: keys.entries,
                     adopt: () =>
@@ -2118,9 +2149,13 @@ describe('encrypted recovery vault and genuine workflow', () => {
             const journal = yield* Layer.build(
               sqliteSubmissionJournal({ path: join(dir, 'p09.sqlite') })
             ).pipe(Effect.map((context) => Context.get(context, SubmissionJournal)));
-            const submit = (record: Uint8Array) =>
+            const submit = (
+              record: Uint8Array,
+              _registration: unknown = null,
+              evidence: Uint8Array | null = null
+            ) =>
               Effect.gen(function* () {
-                const result = yield* submitRecord(f.initial.genesis, record).pipe(
+                const result = yield* submitRecord(f.initial.genesis, record, evidence).pipe(
                   Effect.provideService(SubmissionJournal, journal),
                   Effect.provideService(LedgerLog, f.remote)
                 );

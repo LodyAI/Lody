@@ -639,13 +639,16 @@ export const makeWorkspaceRecovery = Effect.fnUntraced(function* (input: Workspa
                 );
                 if (!bytesEqual(resumed.record, progress.record))
                   return yield* vaultError('authentication');
-                if (resumed.outcome !== 'Committed')
-                  return { outcome: resumed.outcome, status: yield* checkedStatus() };
                 view = yield* current();
+                const adoptedResume = resumed.outcome === 'Conflict' && active(view, identity);
+                if (resumed.outcome !== 'Committed' && !adoptedResume)
+                  return { outcome: resumed.outcome, status: yield* checkedStatus() };
                 if (!active(view, identity)) return yield* vaultError('authentication');
-                if (progress.recordPosition == null) {
+                if (!adoptedResume && progress.recordPosition == null) {
                   if (view.historyStart === 0) return yield* vaultError('authentication');
                 } else if (
+                  !adoptedResume &&
+                  progress.recordPosition != null &&
                   view.historyStart < progress.recordPosition &&
                   !(yield* Effect.fromResult(
                     hasVerifiedCheckpoint(view, {
@@ -692,6 +695,7 @@ export const makeWorkspaceRecovery = Effect.fnUntraced(function* (input: Workspa
                 );
                 if (!bytesEqual(result.record, progress.record!))
                   return yield* vaultError('authentication');
+                let adopted = false;
                 if (result.outcome !== 'Committed') {
                   if (result.outcome === 'Conflict') {
                     const after = yield* current();
@@ -701,6 +705,7 @@ export const makeWorkspaceRecovery = Effect.fnUntraced(function* (input: Workspa
                         length: progress.recordPosition!,
                       })
                     );
+                    adopted = active(after, identity);
                     // Only verified facts make the original impossible. After retention,
                     // complete device history still proves this R was never admitted.
                     if (
@@ -715,17 +720,18 @@ export const makeWorkspaceRecovery = Effect.fnUntraced(function* (input: Workspa
                       yield* signAdmission(after);
                     }
                   }
-                  return { outcome: result.outcome, status: yield* checkedStatus() };
+                  if (!adopted) return { outcome: result.outcome, status: yield* checkedStatus() };
                 }
                 view = yield* current();
                 if (
                   !active(view, identity) ||
-                  !(yield* Effect.fromResult(
-                    hasVerifiedCheckpoint(view, {
-                      head: hashRecordBytes(progress.record!),
-                      length: progress.recordPosition!,
-                    })
-                  ))
+                  (!adopted &&
+                    !(yield* Effect.fromResult(
+                      hasVerifiedCheckpoint(view, {
+                        head: hashRecordBytes(progress.record!),
+                        length: progress.recordPosition!,
+                      })
+                    )))
                 )
                   return yield* vaultError('authentication');
               }

@@ -202,6 +202,7 @@ describe('Lab finite key rounds using public HPKE/SQLite/HTTP owners', () => {
               mode: 'create',
               genesis: genesis.genesis,
               signer: owner,
+              ledgerSigner: owner.ledgerSigner,
               pair: ownerPair,
               ledger,
               remote,
@@ -264,6 +265,7 @@ describe('Lab finite key rounds using public HPKE/SQLite/HTTP owners', () => {
               mode: 'create',
               genesis: genesis.genesis,
               signer: recovery,
+              ledgerSigner: recovery.ledgerSigner,
               pair,
               ledger,
               remote: receiverRemote,
@@ -426,6 +428,7 @@ describe('Lab finite key rounds using public HPKE/SQLite/HTTP owners', () => {
               mode: 'open',
               genesis: genesis.genesis,
               signer: recovery,
+              ledgerSigner: recovery.ledgerSigner,
               pair,
               ledger,
               remote,
@@ -473,7 +476,7 @@ describe('Lab finite key rounds using public HPKE/SQLite/HTTP owners', () => {
               ok(
                 encodeCbor([
                   view().head.toBytes(),
-                  owner.publicKey.toBytes(),
+                  owner.deviceId.toBytes(),
                   [7, 1, commitment1.toBytes(), packet1],
                 ])
               )
@@ -500,7 +503,7 @@ describe('Lab finite key rounds using public HPKE/SQLite/HTTP owners', () => {
           ok(
             encodeCbor([
               view().head.toBytes(),
-              device.publicKey.toBytes(),
+              device.deviceId.toBytes(),
               [7, 2, commitment2.toBytes(), packet2],
             ])
           )
@@ -549,6 +552,7 @@ describe('Lab finite key rounds using public HPKE/SQLite/HTTP owners', () => {
               mode: 'open',
               genesis: genesis.genesis,
               signer: owner,
+              ledgerSigner: owner.ledgerSigner,
               pair: ownerPair,
               ledger,
               remote: senderRemote,
@@ -608,6 +612,7 @@ describe('Lab finite key rounds using public HPKE/SQLite/HTTP owners', () => {
               mode: 'open',
               genesis: genesis.genesis,
               signer: recovery,
+              ledgerSigner: recovery.ledgerSigner,
               pair,
               ledger,
               remote: receiverRemote,

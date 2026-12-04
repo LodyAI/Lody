@@ -92,7 +92,7 @@ it('measures real backend bytes, refused signed control/content and the actual b
           const body = ok(
             encodeCbor([
               f.point().head.toBytes(),
-              f.owner.publicKey.toBytes(),
+              f.owner.deviceId.toBytes(),
               [7, 1, ok(commitEpochKey(f.genesis, 1, key1)).toBytes(), packet],
             ])
           );

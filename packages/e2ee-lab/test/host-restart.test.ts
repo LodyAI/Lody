@@ -1,3 +1,4 @@
+import { parseLedgerAppend } from '@lody/e2ee-core/protocol';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -84,7 +85,9 @@ it('closes and reopens the actual whole host, reconciles committed CAS/Pending s
             const candidate =
               request.method === 'POST' &&
               new URL(request.url).pathname.endsWith('/control/append-cas')
-                ? new Uint8Array(await request.clone().arrayBuffer()).subarray(4)
+                ? Result.getOrThrow(
+                    parseLedgerAppend(new Uint8Array(await request.clone().arrayBuffer()))
+                  ).record
                 : undefined;
             const response = await fetch(request);
             if (candidate) {
