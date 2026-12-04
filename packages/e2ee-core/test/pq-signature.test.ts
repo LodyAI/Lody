@@ -128,6 +128,24 @@ describe('signature-key WebAssembly module', () => {
       await failureCode(verifyComposite(k.controlPublicKey, LEDGER_CTX, message, signature))
     ).toBe('native-unavailable');
   });
+  it('uses a bundler-compiled module where compiling from bytes is forbidden (workerd)', async () => {
+    const compiled = new WebAssembly.Module(readFileSync(packagedWasm));
+    const Original = WebAssembly.Module;
+    resetPqSignatureWasmForTests();
+    (WebAssembly as { Module: unknown }).Module = function () {
+      throw new WebAssembly.CompileError('Wasm code generation disallowed by embedder');
+    };
+    try {
+      expect(pqSignatureWasmActive()).toBe(false);
+      expect(await failureCode(deriveSignatureKeys(SEED))).toBe('native-unavailable');
+      providePqSignatureWasmModule(compiled);
+      expect(pqSignatureWasmActive()).toBe(true);
+      const derivedKeys = await Effect.runPromise(deriveSignatureKeys(SEED));
+      expect(derivedKeys.controlPublicKey).toEqual((await keys()).controlPublicKey);
+    } finally {
+      (WebAssembly as { Module: unknown }).Module = Original;
+    }
+  });
 });
 
 describe('ML-DSA-65 against RFC 10073 and an independent implementation', () => {

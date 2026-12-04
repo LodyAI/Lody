@@ -105,7 +105,7 @@ SDK 的 SDK open 方法 仍只返回明文字节。
 
 ## `@lody/e2ee-core/cloudflare`
 
-`ed25519WasmActive`、`xwingHpkeWasmActive`。在 Cloudflare Worker 中导入一次该入口即可：workerd 禁止在运行时从字节编译 WebAssembly，因此改由打包器编译包内的严格 Ed25519 与 X-Wing HPKE 模块。不导入时，core 仍会用纯 JS 正确执行验签与 X-Wing HPKE，只是更慢。`@lody/e2ee-core/protocol` 也导出相同的 `ed25519WasmActive` 与 `xwingHpkeWasmActive`，供无法打包本入口的宿主（如 Convex）上报当前是否使用 WebAssembly；首次调用时可能会实例化内嵌模块（失败则回退到纯 JS），且不会替换或关闭任何后端。
+`ed25519WasmActive`、`xwingHpkeWasmActive`、`pqSignatureWasmActive`。在 Cloudflare Worker 中导入一次该入口即可：workerd 禁止在运行时从字节编译 WebAssembly，因此改由打包器编译包内的严格 Ed25519、X-Wing HPKE 与后量子签名密钥模块。不导入时，core 仍会用纯 JS 正确执行验签与 X-Wing HPKE，只是更慢；签名密钥模块（ML-DSA-65、P-384 密钥派生）没有 JS 回退，相关操作会明确失败。`@lody/e2ee-core/protocol` 也导出相同的 `ed25519WasmActive` 与 `xwingHpkeWasmActive`，供无法打包本入口的宿主（如 Convex）上报当前是否使用 WebAssembly；首次调用时可能会实例化内嵌模块（失败则回退到纯 JS），且不会替换或关闭任何后端。
 
 ## `@lody/e2ee-core/adapters/node-custody`
 

@@ -113,7 +113,7 @@ The SDK-facing the SDK open method continues to return only plaintext.
 
 ## `@lody/e2ee-core/cloudflare`
 
-`ed25519WasmActive`, `xwingHpkeWasmActive`. Import this entry once in a Cloudflare Worker: workerd forbids compiling WebAssembly from bytes at runtime, so the bundler compiles the packaged strict Ed25519 and X-Wing HPKE modules instead. Without it core still verifies and runs X-Wing HPKE correctly in pure JS, only slower. `@lody/e2ee-core/protocol` exports the same `ed25519WasmActive` and `xwingHpkeWasmActive` so hosts that cannot bundle this entry (such as Convex) can report whether WebAssembly is in use; each may instantiate its embedded module on first use (falling back to pure JS on failure), and never replaces or disables a backend.
+`ed25519WasmActive`, `xwingHpkeWasmActive`, `pqSignatureWasmActive`. Import this entry once in a Cloudflare Worker: workerd forbids compiling WebAssembly from bytes at runtime, so the bundler compiles the packaged strict Ed25519, X-Wing HPKE and post-quantum signature-key modules instead. Without it core still verifies and runs X-Wing HPKE correctly in pure JS, only slower; the signature-key module (ML-DSA-65, P-384 key derivation) has no JS fallback, so those operations fail closed. `@lody/e2ee-core/protocol` exports the same `ed25519WasmActive` and `xwingHpkeWasmActive` so hosts that cannot bundle this entry (such as Convex) can report whether WebAssembly is in use; each may instantiate its embedded module on first use (falling back to pure JS on failure), and never replaces or disables a backend.
 
 ## `@lody/e2ee-core/adapters/node-custody`
 
