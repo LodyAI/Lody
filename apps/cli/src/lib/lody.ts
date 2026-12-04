@@ -996,14 +996,14 @@ export class Lody {
   /** Local pairing completion wakes ledger verification and key installation, never trusts a remote admission hint. */
   async confirmEncryptedWorkspacePairing(intent: {
     pairingSessionId: string;
-    frontendSigningPublicKey: string;
-    signingPublicKey: string;
+    approverDeviceId: string;
+    deviceId: string;
   }): Promise<boolean> {
     if (!this.encryptedWorkspace) throw new Error('e2ee_workspace_unavailable');
-    if ((await this.encryptedWorkspace.status()).devicePublicKey !== intent.signingPublicKey)
-      return false;
+    const status = await this.encryptedWorkspace.status();
+    if (status.deviceId !== intent.deviceId) return false;
     await this.encryptedWorkspace.confirmPairing(intent);
-    await this.refreshEncryptedWorkspace(intent.signingPublicKey);
+    await this.refreshEncryptedWorkspace(status.devicePublicKey);
     return true;
   }
 

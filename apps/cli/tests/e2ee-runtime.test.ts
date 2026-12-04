@@ -94,6 +94,7 @@ import {
   setup,
   soleCredentialFile,
   wrapper,
+  materialTransport,
 } from './e2ee-runtime-helpers';
 
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -1538,10 +1539,9 @@ describe('machine E2EE local runtime', () => {
           prepareCliE2eeMachineLegacy({
             accountId,
             machineId: 'machine',
-            frontendSigningPublicKey: fixture.sender,
+            ...fixture.approverPins,
             workspaceId: 'workspace',
             genesisHash: hex(fixture.genesis.toBytes()),
-            genesisRecordHex: hex(fixture.genesisRecord),
             membershipId: '0a'.repeat(16),
             pairingSessionId: session,
             keyring: noKeyring,
@@ -1562,7 +1562,7 @@ describe('machine E2EE local runtime', () => {
                 })
               );
               const recipient = Result.getOrThrow(
-                Bytes.signingPublicKey(Buffer.from(material.signingPublicKey, 'hex'))
+                Bytes.signingPublicKey(Buffer.from(materialTransport(material), 'hex'))
               );
               const record = yield* signLedgerRecord(
                 Result.getOrThrow(
@@ -1643,8 +1643,8 @@ describe('machine E2EE local runtime', () => {
           await activateCliE2eeWorkspaceLegacy({
             ...options,
             pairingSessionId: original.pairingSessionId,
-            frontendSigningPublicKey: fixture.sender,
-            expectedSigningPublicKey: original.signingPublicKey,
+            approverDeviceId: fixture.approverPins.approverDeviceId,
+            expectedDeviceId: original.deviceId,
           });
           host = await openCliE2eeWorkspaceLegacy(options);
           await host.refresh();
@@ -1678,7 +1678,7 @@ describe('machine E2EE local runtime', () => {
         await expect(openCliE2eeWorkspaceLegacy(options)).rejects.toThrow('e2ee_pairing_required');
         await expect(prepare('01'.repeat(16))).rejects.toThrow();
         const replacement = await prepare('02'.repeat(16));
-        expect(replacement.signingPublicKey).not.toBe(original.signingPublicKey);
+        expect(materialTransport(replacement)).not.toBe(materialTransport(original));
         expect(replacement.credentialHash).not.toBe(original.credentialHash);
         if (loss !== 'custody')
           for (const [name, bytes] of originals)
@@ -1687,19 +1687,19 @@ describe('machine E2EE local runtime', () => {
         await activateCliE2eeWorkspaceLegacy({
           ...options,
           pairingSessionId: replacement.pairingSessionId,
-          frontendSigningPublicKey: fixture.sender,
-          expectedSigningPublicKey: replacement.signingPublicKey,
+          approverDeviceId: fixture.approverPins.approverDeviceId,
+          expectedDeviceId: replacement.deviceId,
         });
         expect(
           JSON.parse(await readFile(join(root, 'activation.json'), 'utf8')).signingPublicKey
-        ).toBe(replacement.signingPublicKey);
+        ).toBe(materialTransport(replacement));
         host = await openCliE2eeWorkspaceLegacy(options);
         await host.refresh();
         expect((await host.status()).hasCurrentKey).toBe(true);
-        expect((await host.status()).devicePublicKey).toBe(replacement.signingPublicKey);
+        expect((await host.status()).devicePublicKey).toBe(materialTransport(replacement));
         expect(await readdir(join(root, 'runtime'))).toEqual(expect.arrayContaining(oldRuntime));
         expect(report).toBe(true);
-        expect(await readdir(join(root, 'runtime'))).toContain(replacement.signingPublicKey);
+        expect(await readdir(join(root, 'runtime'))).toContain(materialTransport(replacement));
         const retainedJournal = new DatabaseSync(join(root, 'pairings.sqlite'));
         expect(
           retainedJournal
@@ -1708,7 +1708,7 @@ describe('machine E2EE local runtime', () => {
         ).toBe(retainedMaterial);
         retainedJournal.close();
         const following = await prepare('03'.repeat(16));
-        expect(following.signingPublicKey).toBe(replacement.signingPublicKey);
+        expect(materialTransport(following)).toBe(materialTransport(replacement));
         expect(following.encryptionPublicKey).toBe(replacement.encryptionPublicKey);
         expect(following.credentialHash).toBe(replacement.credentialHash);
       } finally {
@@ -1737,9 +1737,8 @@ describe('machine E2EE local runtime', () => {
           machineId: 'machine',
           workspaceId: 'workspace',
           genesisHash: hex(fixture.genesis.toBytes()),
-          genesisRecordHex: hex(fixture.genesisRecord),
           membershipId: '0a'.repeat(16),
-          frontendSigningPublicKey: fixture.sender,
+          ...fixture.approverPins,
         };
         const custody = makeCliE2eeCustody({
           directory: join(root, 'custody'),
@@ -1771,7 +1770,7 @@ describe('machine E2EE local runtime', () => {
               );
         await expect(prepare('02', interrupted)).rejects.toThrow('synthetic transient failure');
         const next = await prepare(retry === 'same' ? '02' : '03');
-        expect(next.signingPublicKey).not.toBe(original.signingPublicKey);
+        expect(materialTransport(next)).not.toBe(materialTransport(original));
         expect(next.credentialHash).not.toBe(original.credentialHash);
         expect(await readFile(credentialPath)).toEqual(protectedCredential);
         if (retry === 'successor')
@@ -1795,9 +1794,8 @@ describe('machine E2EE local runtime', () => {
           machineId: 'machine',
           workspaceId: 'workspace',
           genesisHash: hex(fixture.genesis.toBytes()),
-          genesisRecordHex: hex(fixture.genesisRecord),
           membershipId: '0a'.repeat(16),
-          frontendSigningPublicKey: fixture.sender,
+          ...fixture.approverPins,
         };
         let inject = false;
         const injected = new Error(`synthetic ${phase} failure`);
@@ -1824,12 +1822,15 @@ describe('machine E2EE local runtime', () => {
               custody.createDevice(genesis).pipe(
                 Effect.map((device) => ({
                   ...device,
-                  sign: (bytes) => {
-                    if (inject && phase === 'sign') {
-                      inject = false;
-                      return Effect.fail(injected);
-                    }
-                    return device.sign(bytes);
+                  ledgerSigner: {
+                    ...device.ledgerSigner,
+                    signDevice: (domain: Uint8Array, encoding: Uint8Array) => {
+                      if (inject && phase === 'sign') {
+                        inject = false;
+                        return Effect.fail(injected);
+                      }
+                      return device.ledgerSigner.signDevice(domain, encoding);
+                    },
                   },
                 }))
               ),
@@ -1873,11 +1874,11 @@ describe('machine E2EE local runtime', () => {
           if (phase === 'material') db.exec('DROP TRIGGER transient_failure');
           const recovered = await prepare('03'.repeat(16));
           await expect(prepare('02'.repeat(16))).rejects.toThrow();
-          expect(recovered.signingPublicKey).toBe(retainedKey);
-          expect(recovered.signingPublicKey).not.toBe(original.signingPublicKey);
+          expect(materialTransport(recovered)).toBe(retainedKey);
+          expect(materialTransport(recovered)).not.toBe(materialTransport(original));
           expect(await prepare('03'.repeat(16))).toEqual(recovered);
           const following = await prepare('04'.repeat(16));
-          expect(following.signingPublicKey).toBe(recovered.signingPublicKey);
+          expect(materialTransport(following)).toBe(materialTransport(recovered));
           expect(following.credentialHash).toBe(recovered.credentialHash);
           expect(
             db
@@ -1904,9 +1905,8 @@ describe('machine E2EE local runtime', () => {
         machineId: 'machine',
         workspaceId: 'workspace',
         genesisHash: hex(fixture.genesis.toBytes()),
-        genesisRecordHex: hex(fixture.genesisRecord),
         membershipId: '0a'.repeat(16),
-        frontendSigningPublicKey: fixture.sender,
+        ...fixture.approverPins,
       };
       let fail = false;
       let original: { deviceId: string; credentialHash: string } | undefined;
@@ -1963,7 +1963,7 @@ describe('machine E2EE local runtime', () => {
       await fs.rename(devicePath + '.retained', devicePath);
       const recovered = await prepare('03'.repeat(16));
       expect(recovered.credentialHash).toBe(original.credentialHash);
-      expect(recovered.signingPublicKey).not.toBe(previous.signingPublicKey);
+      expect(materialTransport(recovered)).not.toBe(materialTransport(previous));
       await expect(prepare('02'.repeat(16))).rejects.toThrow();
       expect(await prepare('03'.repeat(16))).toEqual(recovered);
       const db = new DatabaseSync(join(root, 'pairings.sqlite'));
@@ -1997,9 +1997,8 @@ describe('machine E2EE local runtime', () => {
         machineId: 'machine',
         workspaceId: 'workspace',
         genesisHash: hex(fixture.genesis.toBytes()),
-        genesisRecordHex: hex(fixture.genesisRecord),
         membershipId: '0a'.repeat(16),
-        frontendSigningPublicKey: fixture.sender,
+        ...fixture.approverPins,
       };
       const rejected = new Error('synthetic custody unavailable');
       const prepare = (session: string, fail = false) =>
@@ -2042,9 +2041,8 @@ describe('machine E2EE local runtime', () => {
         machineId: 'machine',
         workspaceId: 'workspace',
         genesisHash: hex(fixture.genesis.toBytes()),
-        genesisRecordHex: hex(fixture.genesisRecord),
         membershipId: '0a'.repeat(16),
-        frontendSigningPublicKey: fixture.sender,
+        ...fixture.approverPins,
         pairingSessionId: '01'.repeat(16),
       };
       await expect(
@@ -2062,8 +2060,7 @@ describe('machine E2EE local runtime', () => {
         { accountId: 'other-account' },
         { workspaceId: 'other-workspace' },
         { machineId: 'other-machine' },
-        { genesisHash: 'ab'.repeat(32) },
-        { genesisRecordHex: '00' },
+        { genesisHash: 'ab'.repeat(32), checkpointHash: 'ab'.repeat(32) },
         { membershipId: 'ab'.repeat(16) },
       ]) {
         await expect(
@@ -2134,9 +2131,8 @@ describe('machine E2EE local runtime', () => {
         machineId: 'machine',
         workspaceId: 'workspace',
         genesisHash: hex(fixture.genesis.toBytes()),
-        genesisRecordHex: hex(fixture.genesisRecord),
         membershipId: '0a'.repeat(16),
-        frontendSigningPublicKey: fixture.sender,
+        ...fixture.approverPins,
       };
       const entered = Promise.withResolvers<void>(),
         release = Promise.withResolvers<void>();
@@ -2154,13 +2150,16 @@ describe('machine E2EE local runtime', () => {
               custody.createDevice(genesis).pipe(
                 Effect.map((device) => ({
                   ...device,
-                  sign: (bytes: Uint8Array) => {
-                    if (blocked) return device.sign(bytes);
-                    blocked = true;
-                    return Effect.promise(() => {
-                      entered.resolve();
-                      return release.promise;
-                    }).pipe(Effect.andThen(device.sign(bytes)));
+                  ledgerSigner: {
+                    ...device.ledgerSigner,
+                    signDevice: (domain: Uint8Array, encoding: Uint8Array) => {
+                      if (blocked) return device.ledgerSigner.signDevice(domain, encoding);
+                      blocked = true;
+                      return Effect.promise(() => {
+                        entered.resolve();
+                        return release.promise;
+                      }).pipe(Effect.andThen(device.ledgerSigner.signDevice(domain, encoding)));
+                    },
                   },
                 }))
               ),
@@ -2202,9 +2201,8 @@ describe('machine E2EE local runtime', () => {
         machineId: 'machine',
         workspaceId: 'workspace',
         genesisHash: hex(fixture.genesis.toBytes()),
-        genesisRecordHex: hex(fixture.genesisRecord),
         membershipId: '0a'.repeat(16),
-        frontendSigningPublicKey: fixture.sender,
+        ...fixture.approverPins,
         pairingSessionId: '01'.repeat(16),
       };
       const script = `
@@ -2430,7 +2428,10 @@ describe('machine E2EE local runtime', () => {
             Effect.scoped(
               Effect.gen(function* () {
                 const journal = yield* openMachinePairingJournal(root);
-                return yield* journal.prepare({ accountId, machineId: 'machine', ...first }, lost);
+                return yield* journal.prepare(
+                  { version: 2, accountId, machineId: 'machine', ...first },
+                  lost
+                );
               })
             )
           );
@@ -2451,7 +2452,7 @@ describe('machine E2EE local runtime', () => {
           if ('superseded' in material) throw new Error('successor was not prepared');
           expect(
             (yield* Effect.result(
-              call({ ...first, frontendSigningPublicKey: hex(second.publicKey.toBytes()) })
+              call({ ...first, approverDeviceId: '0b'.repeat(32) })
             ))._tag
           ).toBe('Failure');
           const receipt = yield* call(first);
@@ -2473,7 +2474,7 @@ describe('machine E2EE local runtime', () => {
           expect(fresh.pairingSessionId).not.toBe(first.pairingSessionId);
           const recovered = yield* call(fresh);
           expect(recovered).toMatchObject({
-            signingPublicKey: material.signingPublicKey,
+            deviceId: material.deviceId,
             credentialHash: material.credentialHash,
           });
           if ('superseded' in recovered) throw new Error('fresh session was not prepared');
@@ -2510,9 +2511,8 @@ describe('machine E2EE local runtime', () => {
         machineId: 'machine',
         workspaceId: 'workspace',
         genesisHash: hex(fixture.genesis.toBytes()),
-        genesisRecordHex: hex(fixture.genesisRecord),
         membershipId: '0a'.repeat(16),
-        frontendSigningPublicKey: fixture.sender,
+        ...fixture.approverPins,
       };
       const prepare = (session: string) =>
         execute(
@@ -2559,10 +2559,10 @@ describe('machine E2EE local runtime', () => {
         ).toBe(current.pairingSessionId);
         db.exec('DROP TRIGGER failed_pointer_publication');
         const replacement = await prepare(b.pairingSessionId);
-        expect(replacement.signingPublicKey).not.toBe(current.signingPublicKey);
+        expect(materialTransport(replacement)).not.toBe(materialTransport(current));
         expect(await prepare(b.pairingSessionId)).toEqual(replacement);
         const following = await prepare('04'.repeat(16));
-        expect(following.signingPublicKey).toBe(replacement.signingPublicKey);
+        expect(materialTransport(following)).toBe(materialTransport(replacement));
         expect(following.credentialHash).toBe(replacement.credentialHash);
         await expect(prepare('01'.repeat(16))).rejects.toThrow();
         expect(await prepare('04'.repeat(16))).toEqual(following);
@@ -2612,9 +2612,8 @@ describe('machine E2EE local runtime', () => {
           workspaceId,
           machineId: 'machine',
           genesisHash: hex(fixture.genesis.toBytes()),
-          genesisRecordHex: hex(fixture.genesisRecord),
           membershipId: '0a'.repeat(16),
-          frontendSigningPublicKey: fixture.sender,
+          ...fixture.approverPins,
           keyring,
         };
         const first = await prepareCliE2eeMachineLegacy({
@@ -2660,7 +2659,7 @@ describe('machine E2EE local runtime', () => {
           pairingSessionId: '03'.repeat(16),
         });
         if ('superseded' in second) throw new Error('unexpected superseded');
-        expect(second.signingPublicKey).not.toBe(first.signingPublicKey);
+        expect(materialTransport(second)).not.toBe(materialTransport(first));
         expect(second.credentialHash).not.toBe(first.credentialHash);
         expect(await snapshot(archive)).toEqual(old);
         if (old['custody/kek.safe-storage'])

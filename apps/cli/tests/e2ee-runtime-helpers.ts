@@ -32,6 +32,7 @@ import {
   Bytes,
   commitEpochKey,
   encodeCbor,
+  evidenceKeyBundle,
   extendLedger,
   getCommittedEpochStagingKey,
   hashRecordBytes,
@@ -356,9 +357,24 @@ const setup = (
       records,
       frame,
       sender: hex(owner.publicKey.toBytes()),
+      /** The genesis owner as the approving personal device of a v2 handoff (formats-v1 §16.2). */
+      approverPins: {
+        version: 2 as const,
+        approverDeviceId: hex(owner.deviceId),
+        approverSigningPublicKey: hex(owner.ledgerSigner.keyBundle.signingPublicKey),
+        checkpointPosition: 0,
+        checkpointHash: hex(signed.genesis.toBytes()),
+      },
       credential: credential.credential,
     };
   });
+
+/** A machine material's Ed25519 transport key, read from its own possession evidence. */
+const materialTransport = (material: { possessionEvidenceHex: string }) =>
+  hex(
+    Result.getOrThrow(evidenceKeyBundle(Buffer.from(material.possessionEvidenceHex, 'hex')))
+      .transportPublicKey
+  );
 
 const page = (records: Uint8Array[], start = 0, end = records.length) => ({
   startIndex: start,
@@ -1135,6 +1151,7 @@ const run = (
 
 const threeDays = 3 * 24 * 60 * 60_000;
 export {
+  materialTransport,
   admittedBeforeKey,
   automationOrigin,
   execute,

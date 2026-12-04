@@ -2,32 +2,32 @@ import { describe, expect, it } from 'vitest';
 import {
   LocalE2eeActivateRequestV2Schema,
   LocalE2eePairingRequestV2Schema,
-  LocalE2eePrepareRequestSchema,
   LocalE2eePrepareRequestV2Schema,
-  LocalE2eePrepareResponseSchema,
   LocalE2eePrepareResponseV2Schema,
 } from '../src/e2ee-local-pairing';
 
 const request = {
+  version: 2,
   type: 'prepare',
   accountId: 'account',
   workspaceId: 'workspace',
   genesisHash: '11'.repeat(32),
-  genesisRecordHex: '00',
+  approverDeviceId: '33'.repeat(32),
+  approverSigningPublicKey: '04' + '33'.repeat(96),
+  checkpointPosition: 0,
+  checkpointHash: '11'.repeat(32),
   membershipId: '22'.repeat(16),
-  frontendSigningPublicKey: '33'.repeat(32),
   pairingSessionId: '44'.repeat(16),
 };
 const response = {
+  version: 2,
   type: 'prepare',
   ok: true,
   pairingSessionId: request.pairingSessionId,
   deviceId: '44'.repeat(32),
-  signingPublicKey: '55'.repeat(32),
-  encryptionPublicKey: '66'.repeat(1216),
   possessionEvidenceHex: '77'.repeat(7200),
   credentialHash: '88'.repeat(32),
-  bindingSignature: '99'.repeat(64),
+  bindingSignature: '99'.repeat(96),
   protection: 'file',
 };
 
@@ -35,10 +35,10 @@ describe('local machine pairing UTF-8 identity boundary', () => {
   it.each(['a'.repeat(256), 'é'.repeat(128), 'e\u0301', '\ufeffmachine'])(
     'preserves valid bytes without trimming or normalization',
     (machineId) => {
-      expect(LocalE2eePrepareRequestSchema.parse({ ...request, machineId }).machineId).toBe(
+      expect(LocalE2eePrepareRequestV2Schema.parse({ ...request, machineId }).machineId).toBe(
         machineId
       );
-      expect(LocalE2eePrepareResponseSchema.parse({ ...response, machineId }).machineId).toBe(
+      expect(LocalE2eePrepareResponseV2Schema.parse({ ...response, machineId }).machineId).toBe(
         machineId
       );
     }
@@ -46,10 +46,10 @@ describe('local machine pairing UTF-8 identity boundary', () => {
   it.each(['', 'x'.repeat(257), 'é'.repeat(129), '\ud800', '\udfff'])(
     'rejects invalid or oversized identity before local prepare/approval',
     (machineId) => {
-      expect(LocalE2eePrepareRequestSchema.safeParse({ ...request, machineId }).success).toBe(
+      expect(LocalE2eePrepareRequestV2Schema.safeParse({ ...request, machineId }).success).toBe(
         false
       );
-      expect(LocalE2eePrepareResponseSchema.safeParse({ ...response, machineId }).success).toBe(
+      expect(LocalE2eePrepareResponseV2Schema.safeParse({ ...response, machineId }).success).toBe(
         false
       );
     }

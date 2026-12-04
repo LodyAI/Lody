@@ -41,7 +41,8 @@ const endpoint = z
       !url.hash
     );
   });
-/** The command itself is the independent trust input. Never replace its pins from a relay reply. */
+/** @deprecated v1 command; the hosted relay's remaining reader. Clients use
+ * {@link RemoteMachineOfferV2Schema}. */
 export const RemoteMachineOfferSchema = z
   .object({
     version: z.literal(1),
@@ -60,7 +61,7 @@ export const RemoteMachineOfferSchema = z
   })
   .strict();
 export type RemoteMachineOffer = z.infer<typeof RemoteMachineOfferSchema>;
-/** Fixed purpose and ordered fields; independent of JSON object insertion order. */
+/** @deprecated v1 signing bytes, for the hosted relay only. */
 export function remoteMachineOfferBytes(offer: Omit<RemoteMachineOffer, 'signature'>) {
   return new TextEncoder().encode(
     JSON.stringify([
@@ -79,6 +80,8 @@ export function remoteMachineOfferBytes(offer: Omit<RemoteMachineOffer, 'signatu
     ])
   );
 }
+/** @deprecated v1 status; the hosted relay's remaining reader. Clients use
+ * {@link RemoteMachineStatusV2Schema}. */
 export const RemoteMachineStatusSchema = z
   .object({
     pairingSessionId: z.string().regex(/^[0-9a-f]{32}$/),
@@ -106,48 +109,6 @@ export const RemoteMachineStatusSchema = z
 export type RemoteMachineStatus = z.infer<typeof RemoteMachineStatusSchema>;
 /** formats-v1 §5.1: `possessionDigest = SHA-256(domain || evidence)`. */
 const POSSESS_EVIDENCE_DOMAIN = new TextEncoder().encode('lody-e2ee/possess-evidence/v1\0');
-/** Both screens hash all public material, including protection, the possession-evidence
- * digest and the immutable credential binding. */
-export async function remoteMachineSummary(
-  offer: RemoteMachineOffer,
-  material: z.infer<typeof LocalE2eePrepareResponseSchema>
-) {
-  const evidence = Uint8Array.from(material.possessionEvidenceHex.match(/../g) ?? [], (h) =>
-    parseInt(h, 16)
-  );
-  const digestInput = new Uint8Array(POSSESS_EVIDENCE_DOMAIN.length + evidence.length);
-  digestInput.set(POSSESS_EVIDENCE_DOMAIN);
-  digestInput.set(evidence, POSSESS_EVIDENCE_DOMAIN.length);
-  const possessionDigest = Array.from(
-    new Uint8Array(await crypto.subtle.digest('SHA-256', digestInput)),
-    (x) => x.toString(16).padStart(2, '0')
-  ).join('');
-  const bytes = new TextEncoder().encode(
-    JSON.stringify([
-      'lody-e2ee-machine-summary-v2',
-      offer.accountId,
-      offer.workspaceId,
-      offer.genesisHash,
-      offer.membershipId,
-      offer.frontendSigningPublicKey,
-      offer.pairingSessionId,
-      material.machineId,
-      material.deviceId,
-      material.signingPublicKey,
-      material.encryptionPublicKey,
-      possessionDigest,
-      material.credentialHash,
-      material.bindingSignature,
-      material.protection,
-    ])
-  );
-  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
-  return Array.from(digest, (x) => x.toString(16).padStart(2, '0'))
-    .join('')
-    .match(/.{8}/g)!
-    .join(' ');
-}
-
 const hex16 = z.string().regex(/^[0-9a-f]{32}$/);
 const deviceSignature = z.string().regex(/^[0-9a-f]{192}$/);
 const OFFER_V2_DOMAIN = new TextEncoder().encode('lody-e2ee/machine-offer/v2\0');

@@ -15,54 +15,11 @@ export const machineId = z
       new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes) === value
     );
   });
-/** Ledger handoff bounds: past either, the desktop omits the handoff and the CLI reads history. */
-export const LOCAL_E2EE_LEDGER_HANDOFF_MAX_RECORDS = 2048;
-export const LOCAL_E2EE_LEDGER_HANDOFF_MAX_HEX_CHARS = 512 * 1024;
 const hex32 = z.string().regex(/^[0-9a-f]{64}$/);
 const hex1216 = z.string().regex(/^[0-9a-f]{2432}$/);
 const hex16 = z.string().regex(/^[0-9a-f]{32}$/);
-const common = {
-  machineId,
-  accountId: identifier,
-  workspaceId: identifier,
-  genesisHash: hex32,
-  frontendSigningPublicKey: hex32,
-};
-export const LocalE2eePrepareRequestSchema = z
-  .object({
-    ...common,
-    type: z.literal('prepare'),
-    genesisRecordHex: z.string().regex(/^(?:[0-9a-f]{2}){1,8192}$/),
-    membershipId: hex16,
-    pairingSessionId: hex16,
-  })
-  .strict();
-export const LocalE2eeActivateRequestSchema = z
-  .object({
-    ...common,
-    type: z.literal('activate'),
-    pairingSessionId: hex16,
-    signingPublicKey: hex32,
-    /** Optional untrusted transport of the desktop's verified ledger originals from
-     * genesis, with that ledger's own resume position. The CLI verifies them from its
-     * pinned genesis exactly like history pages; they never confirm live authority. */
-    ledgerRecordsHex: z
-      .array(z.string().regex(/^(?:[0-9a-f]{2}){1,8192}$/))
-      .min(1)
-      .max(LOCAL_E2EE_LEDGER_HANDOFF_MAX_RECORDS)
-      .optional(),
-    ledgerPosition: z
-      .string()
-      .min(1)
-      .max(1024)
-      .regex(/^p1:\S+$/)
-      .optional(),
-  })
-  .strict();
-export const LocalE2eePairingRequestSchema = z.discriminatedUnion('type', [
-  LocalE2eePrepareRequestSchema,
-  LocalE2eeActivateRequestSchema,
-]);
+/** @deprecated v1 machine material; the hosted relay's remaining reader. Clients use
+ * {@link LocalE2eePrepareResponseV2Schema}. */
 export const LocalE2eePrepareResponseSchema = z
   .object({
     ok: z.literal(true),
@@ -90,18 +47,9 @@ export const LocalE2eePrepareSupersededResponseSchema = z
     pairingSessionId: hex16,
   })
   .strict();
-export const LocalE2eePrepareReplySchema = z.union([
-  LocalE2eePrepareResponseSchema,
-  LocalE2eePrepareSupersededResponseSchema,
-]);
-export type LocalE2eePrepareReply = z.infer<typeof LocalE2eePrepareReplySchema>;
 export const LocalE2eeActivateResponseSchema = z
   .object({ ok: z.literal(true), type: z.literal('activate') })
   .strict();
-export type LocalE2eePrepareRequest = z.infer<typeof LocalE2eePrepareRequestSchema>;
-export type LocalE2eeActivateRequest = z.infer<typeof LocalE2eeActivateRequestSchema>;
-export type LocalE2eePairingRequest = z.infer<typeof LocalE2eePairingRequestSchema>;
-export type LocalE2eePrepareResponse = z.infer<typeof LocalE2eePrepareResponseSchema>;
 export type LocalE2eeActivateResponse = z.infer<typeof LocalE2eeActivateResponseSchema>;
 
 /** Explicit, same-OS-user recovery. This route grants no ledger authority. */
@@ -169,7 +117,8 @@ export const checkpointPosition = z
   .min(0)
   .max(Number.MAX_SAFE_INTEGER)
   .refine((position) => position % 129 === 0);
-const approverPins = {
+/** The approver pins every v2 handoff carries; no refinements, so callers can extend it. */
+export const localE2eeApproverPinsShape = {
   machineId,
   accountId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
   workspaceId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
@@ -180,7 +129,7 @@ const approverPins = {
   checkpointHash: hex32,
 };
 /** A checkpoint at position `0` is the genesis itself. */
-const genesisCheckpoint = (value: {
+export const genesisCheckpointMatches = (value: {
   genesisHash: string;
   checkpointPosition: number;
   checkpointHash: string;
@@ -189,22 +138,22 @@ export const LocalE2eePrepareRequestV2Schema = z
   .object({
     version: z.literal(2),
     type: z.literal('prepare'),
-    ...approverPins,
+    ...localE2eeApproverPinsShape,
     membershipId: hex16,
     pairingSessionId: hex16,
   })
   .strict()
-  .refine(genesisCheckpoint);
+  .refine(genesisCheckpointMatches);
 export const LocalE2eeActivateRequestV2Schema = z
   .object({
     version: z.literal(2),
     type: z.literal('activate'),
-    ...approverPins,
+    ...localE2eeApproverPinsShape,
     pairingSessionId: hex16,
     machineDeviceId: hex32,
   })
   .strict()
-  .refine(genesisCheckpoint);
+  .refine(genesisCheckpointMatches);
 export const LocalE2eePairingRequestV2Schema = z.union([
   LocalE2eePrepareRequestV2Schema,
   LocalE2eeActivateRequestV2Schema,
@@ -227,6 +176,11 @@ export const LocalE2eePrepareResponseV2Schema = z
     protection: z.enum(['os-keystore', 'file']),
   })
   .strict();
+export const LocalE2eePrepareReplyV2Schema = z.union([
+  LocalE2eePrepareResponseV2Schema,
+  LocalE2eePrepareSupersededResponseSchema,
+]);
+export type LocalE2eePrepareReplyV2 = z.infer<typeof LocalE2eePrepareReplyV2Schema>;
 export type LocalE2eePrepareRequestV2 = z.infer<typeof LocalE2eePrepareRequestV2Schema>;
 export type LocalE2eeActivateRequestV2 = z.infer<typeof LocalE2eeActivateRequestV2Schema>;
 export type LocalE2eePairingRequestV2 = z.infer<typeof LocalE2eePairingRequestV2Schema>;

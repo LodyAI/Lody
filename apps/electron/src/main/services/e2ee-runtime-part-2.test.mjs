@@ -1,3 +1,4 @@
+import { signDeviceCredentialBindingV2 } from '@lody/shared/e2ee-device-signature'
 import {
   Bytes,
   Clock,
@@ -42,7 +43,6 @@ import {
   prepareLedgerRecord,
   referenceKeyMailbox,
   sealHistoryPacket,
-  signDeviceCredentialBinding,
   signLedgerRecord,
   sqliteInstalledKeyStore,
   sqliteLedgerPinStore,
@@ -79,24 +79,20 @@ for (const outcome of ['unsigned', 'uncertain', 'committed', 'competing', 'admit
           machineId: 'synthetic-machine',
           signer: machine.ledgerSigner
         })
-        const signature = yield* signDeviceCredentialBinding({
-          genesis,
-          pairingSessionId: Buffer.from(context.pairingSessionId, 'hex'),
-          signingPublicKey: machine.publicKey,
-          credentialHash,
-          signer: machine
-        })
+        const signature = yield* signDeviceCredentialBindingV2(
+          { genesis: genesis.toBytes(), pairingSessionId: Buffer.from(context.pairingSessionId, 'hex'), credentialHash },
+          machine.ledgerSigner
+        )
         const material = {
           ok: true,
+          version: 2,
           type: 'prepare',
           machineId: 'synthetic-machine',
           pairingSessionId: context.pairingSessionId,
           deviceId: hex(machine.deviceId),
-          signingPublicKey: hex(machine.publicKey.toBytes()),
-          encryptionPublicKey: hex(machine.enc.toBytes()),
           possessionEvidenceHex: hex(possession.evidence),
           credentialHash: hex(credentialHash),
-          bindingSignature: hex(signature.toBytes()),
+          bindingSignature: hex(signature),
           protection: 'file'
         }
         yield* owner.host.stageLocalPairing(workspaceId, material)
@@ -191,7 +187,7 @@ for (const outcome of ['unsigned', 'uncertain', 'committed', 'competing', 'admit
           const conflict = yield* Effect.result(
             owner.host.stageLocalPairing(workspaceId, {
               ...original.material,
-              signingPublicKey: '11'.repeat(32)
+              protection: original.material.protection === 'file' ? 'os-keystore' : 'file'
             })
           )
           assert.equal(conflict.failure.code, 'conflict')
@@ -215,22 +211,17 @@ for (const outcome of ['unsigned', 'uncertain', 'committed', 'competing', 'admit
             machineId: original.material.machineId,
             signer: replacement.ledgerSigner
           })
-          const signature = yield* signDeviceCredentialBinding({
-            genesis,
-            pairingSessionId: Buffer.from(context.pairingSessionId, 'hex'),
-            signingPublicKey: replacement.publicKey,
-            credentialHash,
-            signer: replacement
-          })
+          const signature = yield* signDeviceCredentialBindingV2(
+          { genesis: genesis.toBytes(), pairingSessionId: Buffer.from(context.pairingSessionId, 'hex'), credentialHash },
+          replacement.ledgerSigner
+        )
           const staged = yield* owner.host.stageLocalPairing(workspaceId, {
             ...original.material,
             pairingSessionId: context.pairingSessionId,
             deviceId: hex(replacement.deviceId),
-            signingPublicKey: hex(replacement.publicKey.toBytes()),
-            encryptionPublicKey: hex(replacement.enc.toBytes()),
             possessionEvidenceHex: hex(possession.evidence),
             credentialHash: hex(credentialHash),
-            bindingSignature: hex(signature.toBytes())
+            bindingSignature: hex(signature)
           })
           assert.equal(staged.admitted, false)
           const request = yield* owner.host.approveLocalPairing(
