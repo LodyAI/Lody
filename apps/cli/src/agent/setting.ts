@@ -274,6 +274,13 @@ for (const id of ['kimi', 'kimi-code']) {
     distribution: { local: { command: 'kimi', args: ['acp'], versionArgs: ['-V'] } },
   };
 }
+registryAgentsById['minimax-code'] = {
+  id: 'minimax-code',
+  name: 'MiniMax Code',
+  version: '0.7.9',
+  description: 'MiniMax Code is an AI coding agent with Agent Client Protocol support.',
+  distribution: { npx: { package: '@minimax-ai/code-acp@0.7.9', args: ['acp'] } },
+};
 registryAgentsById.dimcode = {
   id: 'dimcode',
   name: 'DimCode',
@@ -879,6 +886,11 @@ async function resolveBuiltinACPProcessLaunch(
 export async function resolveBuiltinAuthenticationProcessLaunch(
   input: ResolveBuiltinAuthenticationProcessLaunchInput
 ): Promise<ResolvedACPProcessLaunch | null> {
+  if (input.cliType === 'builtin' && input.agentType === 'mcode') {
+    if (input.action === 'status') return null;
+    return { command: 'mcode', args: ['login', '--no-browser'] };
+  }
+
   if (input.cliType !== 'builtin' || !isManagedBuiltinAgentType(input.agentType)) {
     throw new Error(`Unsupported builtin authentication type: ${input.agentType}`);
   }
