@@ -126,6 +126,8 @@ The SDK-facing the SDK open method continues to return only plaintext.
 Node-only custody with an explicit owning Scope. The host qualifies its KEK wrapper;
 file protection admits machine identities only. Personal identities require OS protection.
 
+Each device original holds three seeds in a 112-byte body (transport Ed25519 PKCS#8, X-Wing seed, signature seed) under `lody-e2ee/local-device/v2\0` AAD bound to the deviceId (formats-v1 §10.2). Prepared and opened devices expose `keyBundle` and `deviceId`, recomputed from the seeds on every open; a mismatch is `corrupt`. The ledger still signs with the Ed25519 transport key until it adopts the post-quantum key set. The former 80-byte layout is not read.
+
 `NodeE2eeCustody.prepareDeviceCredential(genesis, signingPublicKey)` publishes an independent 32-byte device access credential once and returns its lowercase hex value plus SHA-256 of the raw bytes. `NodeE2eeCustody.deviceCredential` only reopens it; missing or corrupt originals never regenerate. Credential blobs use a distinct KEK-protected purpose bound to genesis and public key, without changing device or epoch formats. These are access credentials, never content keys.
 
 Credential locations include both genesis and the signing public key. The former
