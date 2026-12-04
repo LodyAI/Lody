@@ -425,22 +425,26 @@ describe('TonboHoldManager (assumes Tonbo suspends idle machines when /holds/lod
     expect(defaultManager.renewIntervalMs).toBe(60_000);
   });
 
-  it('re-acquires the hold immediately when new work begins while an idle DELETE is in flight', async () => {
+  it('re-acquires the hold immediately when new work begins while an idle DELETE is in flight or drops its response', async () => {
     const dir = makeTempDir();
     const socketPath = path.join(dir, 'hold.sock');
-    let releaseDeleteResponse: (() => void) | null = null;
-    let deleteArrived!: () => void;
-    const deleteArrivedPromise = new Promise<void>((resolve) => {
-      deleteArrived = resolve;
+    let deleteCount = 0;
+    let resolveDeleteArrived!: (release: (dropConnection?: boolean) => void) => void;
+    let deleteArrivedPromise = new Promise<(dropConnection?: boolean) => void>((resolve) => {
+      resolveDeleteArrived = resolve;
     });
 
     const server = await startUnixHoldServer(socketPath, (req, res) => {
-      if (req.method === 'DELETE' && !releaseDeleteResponse) {
-        releaseDeleteResponse = () => {
+      if (req.method === 'DELETE' && deleteCount < 2) {
+        deleteCount += 1;
+        resolveDeleteArrived((dropConnection = false) => {
+          if (dropConnection) {
+            res.destroy();
+            return;
+          }
           res.writeHead(200);
           res.end('ok');
-        };
-        deleteArrived();
+        });
         return;
       }
       res.writeHead(200);
@@ -459,16 +463,21 @@ describe('TonboHoldManager (assumes Tonbo suspends idle machines when /holds/lod
     await manager.flush();
     expect(server.requests.map((r) => r.method)).toEqual(['PUT']);
 
-    // Ending turn-a with idleWindowMs=0 starts an immediate DELETE.
     manager.endWork('turn-a');
-    await deleteArrivedPromise;
-
-    // New work arrives while DELETE is still in flight.
+    const releaseFirstDelete = await deleteArrivedPromise;
     manager.beginWork('turn-b');
-    releaseDeleteResponse?.();
+    releaseFirstDelete(false);
     await manager.flush();
-
-    // Once DELETE finishes, TonboHoldManager must immediately re-PUT instead of waiting for renewInterval.
     expect(server.requests.map((r) => r.method)).toEqual(['PUT', 'DELETE', 'PUT']);
+
+    deleteArrivedPromise = new Promise<(dropConnection?: boolean) => void>((resolve) => {
+      resolveDeleteArrived = resolve;
+    });
+    manager.endWork('turn-b');
+    const releaseSecondDelete = await deleteArrivedPromise;
+    manager.beginWork('turn-c');
+    releaseSecondDelete(true);
+    await manager.flush();
+    expect(server.requests.map((r) => r.method)).toEqual(['PUT', 'DELETE', 'PUT', 'DELETE', 'PUT']);
   });
 });

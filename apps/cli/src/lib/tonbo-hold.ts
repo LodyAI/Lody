@@ -393,6 +393,9 @@ export class TonboHoldManager implements TonboHoldHandle {
   }
 
   private async sendDelete(): Promise<void> {
+    if (this.remoteHold === 'present') {
+      this.remoteHold = 'unknown';
+    }
     const ok = await this.requestSocket('DELETE');
     if (ok) {
       this.remoteHold = 'absent';
