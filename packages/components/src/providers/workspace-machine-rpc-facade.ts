@@ -1430,25 +1430,30 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     );
     while (true) {
       const responseRecipient = await createRpcSecretRecipient(secretVersion);
-      const intent = {
-        workspaceId,
-        machineId,
-        sessionId,
-        requesterUserId,
-        operation: current,
-        runtimeNonce: handshake.runtimeNonce,
-        requestId: crypto.randomUUID(),
-        responseKey: responseRecipient.publicKey,
-      };
-      const proof = await mint(intent, token);
-      const response = await client.requestSessionAutomationControl({
-        sessionId,
-        ownerSessionId: sessionId,
-        requesterUserId,
-        operation: current,
-        proof,
-        responseRecipient,
-      });
+      let response: Awaited<ReturnType<typeof client.requestSessionAutomationControl>>;
+      try {
+        const intent = {
+          workspaceId,
+          machineId,
+          sessionId,
+          requesterUserId,
+          operation: current,
+          runtimeNonce: handshake.runtimeNonce,
+          requestId: crypto.randomUUID(),
+          responseKey: responseRecipient.publicKey,
+        };
+        const proof = await mint(intent, token);
+        response = await client.requestSessionAutomationControl({
+          sessionId,
+          ownerSessionId: sessionId,
+          requesterUserId,
+          operation: current,
+          proof,
+          responseRecipient,
+        });
+      } finally {
+        responseRecipient.dispose();
+      }
       if (!response) throw new Error('Remote automation control outcome is unknown.');
       if (!response.success) throw new Error(response.error);
       if (response.sessionId !== sessionId) throw new Error('Remote automation Session mismatch.');
@@ -1762,20 +1767,25 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       const responseRecipient = await createRpcSecretRecipient(
         await selectRpcSecretVersion(await deps.getMachineProtocolCapabilities(machineId))
       );
-      const response = await (
-        await getMachineRpcClient(machineId)
-      ).requestIosSimulatorControl({
-        sessionId,
-        requestedByUserId,
-        command,
-        responseRecipient,
-        proof: await previewProof(machineId, sessionId, requestedByUserId, {
-          action: 'ios-simulator',
+      let response: Awaited<ReturnType<LoroStreamsMachineRpcClient['requestIosSimulatorControl']>>;
+      try {
+        response = await (
+          await getMachineRpcClient(machineId)
+        ).requestIosSimulatorControl({
+          sessionId,
+          requestedByUserId,
           command,
-          responseKey: responseRecipient.publicKey,
-        }),
-        timeoutMs,
-      });
+          responseRecipient,
+          proof: await previewProof(machineId, sessionId, requestedByUserId, {
+            action: 'ios-simulator',
+            command,
+            responseKey: responseRecipient.publicKey,
+          }),
+          timeoutMs,
+        });
+      } finally {
+        responseRecipient.dispose();
+      }
       return response ?? iosSimulatorFailure(sessionId, 'failed', 'The machine did not answer.');
     } catch (error) {
       return iosSimulatorFailure(
@@ -1858,20 +1868,27 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       const responseRecipient = await createRpcSecretRecipient(
         await selectRpcSecretVersion(await deps.getMachineProtocolCapabilities(machineId))
       );
-      const response = await (
-        await getMachineRpcClient(machineId)
-      ).requestAndroidEmulatorControl({
-        sessionId,
-        requestedByUserId,
-        command,
-        responseRecipient,
-        proof: await previewProof(machineId, sessionId, requestedByUserId, {
-          action: 'android-emulator',
+      let response: Awaited<
+        ReturnType<LoroStreamsMachineRpcClient['requestAndroidEmulatorControl']>
+      >;
+      try {
+        response = await (
+          await getMachineRpcClient(machineId)
+        ).requestAndroidEmulatorControl({
+          sessionId,
+          requestedByUserId,
           command,
-          responseKey: responseRecipient.publicKey,
-        }),
-        timeoutMs,
-      });
+          responseRecipient,
+          proof: await previewProof(machineId, sessionId, requestedByUserId, {
+            action: 'android-emulator',
+            command,
+            responseKey: responseRecipient.publicKey,
+          }),
+          timeoutMs,
+        });
+      } finally {
+        responseRecipient.dispose();
+      }
       return response ?? androidEmulatorFailure(sessionId, 'failed', 'The machine did not answer.');
     } catch (error) {
       return androidEmulatorFailure(
@@ -2455,36 +2472,40 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     )
       throw new Error('Sorbet remote request could not be prepared.');
     const responseRecipient = await createRpcSecretRecipient(secretVersion);
-    const context = JSON.stringify([
-      'machine/sorbet-control',
-      workspaceId,
-      machineId,
-      requestId,
-      prepared.runtimeNonce,
-    ]);
-    const operationEnvelope = await encryptRpcSecret(
-      prepared.operationPublicKey,
-      JSON.stringify(parsedOperation),
-      context
-    );
-    const executed = await client.requestMachineSorbetControl({
-      action: 'execute',
-      requestId,
-      runtimeNonce: prepared.runtimeNonce,
-      operationEnvelope,
-      responseKey: responseRecipient.publicKey,
-    });
-    if (
-      !executed ||
-      executed.action !== 'execute' ||
-      executed.machineId !== machineId ||
-      executed.requestId !== requestId
-    )
-      throw new Error('Sorbet remote operation returned an invalid response.');
-    const decoded = JSON.parse(
-      await responseRecipient.decrypt(executed.resultEnvelope, context)
-    ) as { result?: unknown };
-    return SorbetRemoteControlResultSchema.parse(decoded.result);
+    try {
+      const context = JSON.stringify([
+        'machine/sorbet-control',
+        workspaceId,
+        machineId,
+        requestId,
+        prepared.runtimeNonce,
+      ]);
+      const operationEnvelope = await encryptRpcSecret(
+        prepared.operationPublicKey,
+        JSON.stringify(parsedOperation),
+        context
+      );
+      const executed = await client.requestMachineSorbetControl({
+        action: 'execute',
+        requestId,
+        runtimeNonce: prepared.runtimeNonce,
+        operationEnvelope,
+        responseKey: responseRecipient.publicKey,
+      });
+      if (
+        !executed ||
+        executed.action !== 'execute' ||
+        executed.machineId !== machineId ||
+        executed.requestId !== requestId
+      )
+        throw new Error('Sorbet remote operation returned an invalid response.');
+      const decoded = JSON.parse(
+        await responseRecipient.decrypt(executed.resultEnvelope, context)
+      ) as { result?: unknown };
+      return SorbetRemoteControlResultSchema.parse(decoded.result);
+    } finally {
+      responseRecipient.dispose();
+    }
   };
 
   const requestLocalSorbetCredentials = async (

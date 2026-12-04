@@ -2670,7 +2670,10 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     if (!protectedRpcAvailable || disposePromise || args.signal?.aborted)
       throw new Error('e2ee_rpc_unavailable');
     const crypto = await createAcpInteractionCrypto();
-    if (disposePromise || args.signal?.aborted) throw new Error('e2ee_rpc_unavailable');
+    if (disposePromise || args.signal?.aborted) {
+      crypto.dispose();
+      throw new Error('e2ee_rpc_unavailable');
+    }
     let first = true;
     const operation = createAcpInteraction(
       {
@@ -2736,10 +2739,11 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       }
     );
     encryptedAcpActive.add(operation);
-    void operation.result.then(
-      () => encryptedAcpActive.delete(operation),
-      () => encryptedAcpActive.delete(operation)
-    );
+    const settle = () => {
+      encryptedAcpActive.delete(operation);
+      crypto.dispose();
+    };
+    void operation.result.then(settle, settle);
     return operation;
   };
 

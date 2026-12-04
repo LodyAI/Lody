@@ -44,5 +44,7 @@ export async function createAcpInteractionCrypto() {
         e2eeAcpInteractionInputContext(args)
       );
     },
+    /** Zeroes the response key's seed once the interaction has settled. */
+    dispose: () => recipient.dispose(),
   };
 }

@@ -5196,6 +5196,10 @@ describe('rpc-secret v2 across released and updated peers in ordinary workspaces
     await expect(
       v2.decrypt(await encryptRpcSecret(v1.publicKey, 'viewer-url', 'context-a'), 'context-a')
     ).rejects.toThrow('version mismatch');
+    const disposable = await createRpcSecretRecipient(2);
+    const before = await encryptRpcSecret(disposable.publicKey, 'viewer-url', 'context-a');
+    disposable.dispose();
+    await expect(disposable.decrypt(before, 'context-a')).rejects.toThrow('disposed');
     setXWingHpkeWasmEnabled(false);
     await expect(createRpcSecretRecipient(2)).rejects.toThrow('unavailable');
     await expect(encryptRpcSecret(v2.publicKey, 'viewer-url', 'context-a')).rejects.toThrow(

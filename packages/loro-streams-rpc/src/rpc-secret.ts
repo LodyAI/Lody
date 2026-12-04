@@ -126,6 +126,12 @@ export type RpcSecretRecipient<K extends AnyRpcSecretPublicKey = AnyRpcSecretPub
     context: string,
     schema?: z.ZodType<AnyRpcSecretEnvelope>
   ): Promise<string>;
+  /**
+   * Ends the recipient: v2 zeroes its X-Wing seed, v1 drops its non-extractable
+   * private key. Later `decrypt` calls reject. Idempotent; owners call it when the
+   * request that created the key completes, fails or expires.
+   */
+  dispose(): void;
 };
 
 const RPC_SECRET_V2_INFO = new TextEncoder().encode('lody-machine-rpc-secret/v2\0');
@@ -208,7 +214,7 @@ const randomKeyId = (): string => {
 };
 
 const createRpcSecretRecipientV1 = async (): Promise<RpcSecretRecipient<RpcSecretPublicKey>> => {
-  const pair = await createKeyPair();
+  let pair: CryptoKeyPair | undefined = await createKeyPair();
   const publicKey = RpcSecretPublicKeySchema.parse({
     type: 'rpc-secret-public-key-v1',
     algorithm: RPC_SECRET_ALGORITHM,
@@ -219,6 +225,7 @@ const createRpcSecretRecipientV1 = async (): Promise<RpcSecretRecipient<RpcSecre
   return {
     publicKey,
     async decrypt(envelope, context, schema = RpcSecretEnvelopeSchema) {
+      if (!pair) throw new Error('Machine RPC secret recipient was disposed.');
       const parsed = schema.parse(envelope);
       if (parsed.type !== 'rpc-secret-envelope-v1') {
         throw new Error('Machine RPC secret version mismatch.');
@@ -241,6 +248,9 @@ const createRpcSecretRecipientV1 = async (): Promise<RpcSecretRecipient<RpcSecre
       );
       return new TextDecoder().decode(plaintext);
     },
+    dispose() {
+      pair = undefined;
+    },
   };
 };
 
@@ -251,6 +261,7 @@ const createRpcSecretRecipientV2 = async (): Promise<RpcSecretRecipient<RpcSecre
     throw new Error(`Machine RPC secret v2 is unavailable (${generated.failure.code}).`);
   }
   const seed = generated.success.seed;
+  let disposed = false;
   const publicKey = RpcSecretPublicKeyV2Schema.parse({
     type: RPC_SECRET_PUBLIC_KEY_V2_TYPE,
     algorithm: RPC_SECRET_V2_ALGORITHM,
@@ -260,6 +271,7 @@ const createRpcSecretRecipientV2 = async (): Promise<RpcSecretRecipient<RpcSecre
   return {
     publicKey,
     async decrypt(envelope, context, schema = AnyRpcSecretEnvelopeSchema) {
+      if (disposed) throw new Error('Machine RPC secret recipient was disposed.');
       const parsed = schema.parse(envelope);
       if (parsed.type !== RPC_SECRET_ENVELOPE_V2_TYPE) {
         throw new Error('Machine RPC secret version mismatch.');
@@ -281,6 +293,10 @@ const createRpcSecretRecipientV2 = async (): Promise<RpcSecretRecipient<RpcSecre
       } finally {
         opened.success.fill(0);
       }
+    },
+    dispose() {
+      disposed = true;
+      seed.fill(0);
     },
   };
 };

@@ -8314,6 +8314,7 @@ export class MessageHandler {
                 publicKey: shared.RpcSecretPublicKeyV2Schema.parse(recipient.publicKey),
                 decrypt: (envelope, context) =>
                   recipient.decrypt(envelope, context, shared.RpcSecretEnvelopeV2Schema),
+                dispose: () => recipient.dispose(),
               };
             },
             encrypt: async (key, plaintext, context) =>

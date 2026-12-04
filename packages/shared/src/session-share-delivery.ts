@@ -165,14 +165,21 @@ export async function decryptShareDelivery(
   const parsed = ShareDeliveryEnvelopeSchema.parse(envelope);
   if (parsed.version === 2) {
     if (!xwing) throw new Error('Share delivery key does not support version 2');
-    const opened = await xwing.box.open(
-      bytes(xwing.key.xwingSeed),
-      v2Info,
-      v2Aad(requestId, parsed.origin),
-      bytes(parsed.sealed)
-    );
-    const secret = new TextDecoder().decode(opened);
-    opened.fill(0);
+    const seed = bytes(xwing.key.xwingSeed);
+    let opened: Uint8Array | undefined;
+    let secret: string;
+    try {
+      opened = await xwing.box.open(
+        seed,
+        v2Info,
+        v2Aad(requestId, parsed.origin),
+        bytes(parsed.sealed)
+      );
+      secret = new TextDecoder().decode(opened);
+    } finally {
+      seed.fill(0);
+      opened?.fill(0);
+    }
     if (!secretPattern.test(secret)) throw new Error('Invalid share delivery');
     return secret;
   }

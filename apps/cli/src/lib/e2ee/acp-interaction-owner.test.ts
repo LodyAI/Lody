@@ -54,6 +54,7 @@ const createV2Recipient = async () => {
     publicKey: RpcSecretPublicKeyV2Schema.parse(recipient.publicKey),
     decrypt: (envelope: RpcSecretEnvelopeV2, context: string) =>
       recipient.decrypt(envelope, context),
+    dispose: () => recipient.dispose(),
   };
 };
 const encryptV2 = async (key: RpcSecretPublicKeyV2, plaintext: string, context: string) =>
@@ -588,6 +589,7 @@ describe('encrypted ACP interaction owner', () => {
           await gate;
           return target.decrypt(envelope, aad);
         },
+        dispose: () => target.dispose(),
       }),
       start: ({ signal }) => {
         signal.addEventListener('abort', () => {

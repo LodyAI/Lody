@@ -2543,6 +2543,7 @@ describe('machine execution authorization freshness', () => {
               publicKey: RpcSecretPublicKeyV2Schema.parse(created.publicKey),
               decrypt: (envelope: unknown, context: string) =>
                 created.decrypt(RpcSecretEnvelopeV2Schema.parse(envelope), context),
+              dispose: () => created.dispose(),
             };
           };
           const recipient = yield* Effect.promise(createRecipient);
@@ -2994,7 +2995,7 @@ it('revokes a real encrypted ACP owner when the verified runtime ledger changes'
               action: 'start' as const,
               kind: 'authenticate' as const,
               configId: 'config',
-              responseKey: recipient.publicKey,
+              responseKey: recipient.publicKey as import('@lody/shared').RpcSecretPublicKeyV2,
             },
           },
         };
