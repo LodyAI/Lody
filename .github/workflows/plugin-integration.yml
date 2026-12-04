@@ -83,6 +83,20 @@ jobs:
       - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
         with:
           packages: platform-tools emulator platforms;android-36 build-tools;36.0.0 system-images;android-36;google_apis;x86_64
+      - name: Prepare and verify the Android emulator before building the APK
+        run: |
+          sudo apt-get update
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libpulse0
+          timeout 10 "$ANDROID_HOME/emulator/emulator" -version
+          export ANDROID_USER_HOME="$RUNNER_TEMP/plugin-android"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          printf 'ANDROID_USER_HOME=%s\nANDROID_AVD_HOME=%s\n' "$ANDROID_USER_HOME" "$ANDROID_AVD_HOME" >>"$GITHUB_ENV"
+          echo no | avdmanager create avd -n plugin --path "$ANDROID_AVD_HOME/plugin.avd" -k 'system-images;android-36;google_apis;x86_64'
+          test -s "$ANDROID_AVD_HOME/plugin.ini"
+          timeout 10 "$ANDROID_HOME/emulator/emulator" -list-avds >"$RUNNER_TEMP/plugin-avds.txt"
+          cat "$RUNNER_TEMP/plugin-avds.txt"
+          grep -Fx plugin "$RUNNER_TEMP/plugin-avds.txt"
       - run: pnpm install --frozen-lockfile
       - run: pnpm --dir apps/electron build:cli
       - name: Build the Capacitor debug APK with a test-only registry asset directory
@@ -128,7 +142,9 @@ jobs:
           }
           trap cleanup EXIT
           sudo setfacl -m u:"$USER":rw /dev/kvm
-          echo no | avdmanager create avd -n plugin -k 'system-images;android-36;google_apis;x86_64'
+          test -s "$ANDROID_AVD_HOME/plugin.ini"
+          timeout 10 "$ANDROID_HOME/emulator/emulator" -list-avds >"$RUNNER_TEMP/plugin-avds.txt"
+          grep -Fx plugin "$RUNNER_TEMP/plugin-avds.txt"
           "$ANDROID_HOME/emulator/emulator" -avd plugin -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect >"$RUNNER_TEMP/emulator.log" 2>&1 &
           emulator_pid=$!
           # Poll both process liveness and readiness; bound hung adb calls inside the total deadline.
