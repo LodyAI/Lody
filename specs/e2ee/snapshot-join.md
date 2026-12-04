@@ -1,7 +1,7 @@
 # Checkpoint joins (formerly snapshot-first workspace invitations)
 
-Status: approved · checkpoint joins replace endorser-signed snapshots ([proposal](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)) · [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
-Previously approved revision: [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md)
+Status: draft · checkpoint joins replace endorser-signed snapshots ([proposal](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)); this revision adds the `cloud-api` snapshot read interface and authorization rules
+Previously approved revision: [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
 Translation: current
 
 [中文](snapshot-join.zh.md)
@@ -61,7 +61,235 @@ digest, a missing or extra checkpoint, a missing record or a wrong parent fails
 without advancing durable state. A normal join verifies one snapshot and at most
 128 records; an old link or a delayed pickup pages through archived records. The
 client bounds each download before it can verify it: by the authenticated
-position, or by its own download budget on an email invitation's first use.
+position (`(p + 1) * 4,096 B`), or by the fixed local download budget on an email
+invitation's first use (`32 MiB` snapshot + at most `128` suffix records / `8 MiB`;
+see [formats-v1 §7.2](formats-v1.md#72-chunking--2-mib)).
+
+## Snapshot read interface (`cloud-api`)
+
+This section fixes the hosted read interface for checkpoint snapshots and
+position-based ledger paging, aligned with [formats-v1 §7.2](formats-v1.md#72-chunking--2-mib).
+
+### Addressing: by `stateDigest` vs by `checkpointPosition`
+
+- **Alternative A (by `checkpointPosition` only):** Simple key, but couples object
+  lookup to a positional locator rather than the cryptographic digest committed by
+  the `tag 13` checkpoint record and complicates immutable caching.
+- **Alternative B (by `stateDigest` — Recommended):** Clients address both the
+  manifest and its chunks by `(workspaceId, stateDigest)` (`64` lowercase hex chars).
+  *Rationale:* matches the proposal's content-addressed model, uniquely identifies
+  immutable archived snapshots across retries and hot-segment rotation, enables
+  safe object-storage caching, and supports future snapshot transports without
+  changing the lookup key.
+  - **When `p == 0` (genesis anchor):** Position `0` is the genesis record (never
+    a `tag 13` checkpoint and has no `stateDigest`). The joining device fetches
+    index `0` via `history` (`fromIndex = 0`), verifies the genesis record against
+    its pinned `genesisHash`, and replays forward from index `1` — no
+    `snapshotManifest` or `snapshotChunk` fetch is needed.
+  - **When `p > 0` (checkpoint anchor, `p = 129 * k`, `k >= 1`):** For machine
+    pairing and link invitations, the joining device reads index `p` via `history`
+    (`fromIndex = p`), verifies `recordHash == checkpointHash`, and extracts
+    `stateDigest` from the `tag 13` record. For **account pairing**, the approval
+    MAC authenticates `(genesis, admissionRecordHash)` without a checkpoint field:
+    using any server-provided locator hint only as an untrusted index, the client
+    verifies the admission record against `admissionRecordHash`, walks
+    `previousHash` strictly backward to the nearest `tag 13` checkpoint (or
+    genesis at `0`), adopts that record's `stateDigest` (or replays from genesis
+    when `p == 0`), and computes the download budget using the unified position
+    `p = parentPosition + 1 = checkpointPosition` as `B = (p + 1) * 4,096 B`.
+
+### `cloud-api` DTO shapes (`packages/cloud-api`)
+
+1. **Position-based ledger paging (`e2eeWorkspaces.history`):** Extend
+   `E2eeWorkspaceHistoryRequest` with:
+   ```ts
+   fromIndex?: number; // zero-based non-negative safe integer; mutually exclusive with cursor and after
+   limit?: number;     // optional record count cap (1..129), still bounded by the 8 MiB page budget
+   ```
+   - The server returns contiguous raw records starting at `startIndex === fromIndex`,
+     spanning archived cold segments and the hot segment transparently, capped at
+     `<= 8 MiB` (`8,388,608 B`) per page.
+   - **Backward compatibility & rollout order for legacy clients (`#3802`):**
+     Ship the new paged, resumable history readers across mobile, desktop, and
+     recovery **first** (Phase 5 lifting both the 64-record page cap and the
+     16,384 total-length check). While legacy clients remain in use:
+     - **Continuation-page mode preservation:** The opaque `nextCursor` returned
+       from page 1 MUST carry and inherit page 1's paging mode (new vs legacy),
+       so continuation requests sending `cursor` are never misclassified as
+       legacy requests; in addition, new readers MUST send `limit` on **every**
+       continuation page and resume request.
+     - Only requests that neither explicitly opt into new paging (`fromIndex` /
+       `limit`) nor carry a new-mode `cursor` receive legacy 64-record pages.
+     - **Legacy capacity check uses the caller's readable history length** (not
+       the workspace's total length — see unified readable range below): if the
+       caller's readable history for this round exceeds legacy capacity (length
+       `> 16,384` or `> 32 MiB`), the server MUST return an explicit
+       **upgrade-required** error and MUST NEVER return a silently truncated
+       fake ledger head.
+   - `E2eeWorkspaceHistoryPage` is unchanged (`workspaceId`, `genesisHash`,
+     `checkpoint`, `startIndex`, `recordsHex`, `position`, `nextCursor`). Note that
+     the record index is `p = startIndex + i` (whereas the DTO's `position` string
+     is an opaque resume cursor, never a numeric index). Clients still verify
+     `startIndex == expectedNextPosition`, `previousHash == expectedHead`, genesis
+     at `p == 0`, and exact checkpoint cadence **for `p > 0`** (`p % 129 === 0`
+     iff `tag 13`, per [formats-v1 §4.7](formats-v1.md#47-tag-13-checkpoint)).
+
+2. **Snapshot manifest (`e2eeWorkspaces.snapshotManifest`):**
+   ```ts
+   export type E2eeSnapshotManifestRequest = {
+     workspaceId: string;
+     /** 64 lowercase hex chars (32 B stateDigest from the tag 13 checkpoint record). */
+     stateDigest: string;
+     cliToken?: string;
+     credential?: string;
+   };
+
+   export type E2eeSnapshotManifestReply = {
+     workspaceId: string;
+     genesisHash: string;         // 64 lowercase hex chars
+     stateDigest: string;         // 64 lowercase hex chars (untrusted echo; verify against SnapshotManifestV7[1])
+     checkpointPosition: number;  // 129 * k (k >= 1); untrusted locator hint (verify against SnapshotV7[3] + 1)
+     /** Canonical CBOR SnapshotManifestV7 bytes, lowercase hex. */
+     manifestHex: string;
+   } | null;
+   ```
+
+3. **Snapshot chunk (`e2eeWorkspaces.snapshotChunk`):**
+   ```ts
+   export type E2eeSnapshotChunkRequest = {
+     workspaceId: string;
+     /** 64 lowercase hex chars (32 B stateDigest). */
+     stateDigest: string;
+     /** Zero-based chunk index (0 <= chunkIndex < totalChunks). */
+     chunkIndex: number;
+     cliToken?: string;
+     credential?: string;
+   };
+
+   export type E2eeSnapshotChunkReply = {
+     workspaceId: string;
+     stateDigest: string;         // 64 lowercase hex chars
+     chunkIndex: number;
+     totalChunks: number;         // untrusted hint; verify against SnapshotManifestV7
+     /** Standard RFC 4648 base64 of raw chunk bytes (<= 2,097,152 B). */
+     chunkBase64: string;
+   } | null;
+   ```
+   *(Encoding trade-off: `manifestHex` uses lowercase hex consistent with `recordsHex`
+   and `frameHex` because manifests are tiny — `<= 576 B` under the email budget;
+   `chunkBase64` uses standard RFC 4648 base64 instead of hex to cut 2 MiB chunk
+   wire overhead from 4.0 MiB to ~2.80 MiB while staying on the same `cloud-api`
+   RPC transport.)*
+
+4. **Client verification sequence (aligned with `formats-v1` §7.2):**
+   - **Streaming & pre-decode bounds:** Enforce cumulative byte limits **during
+     transport receive, decompression, and JSON/field parsing** (never buffering
+     an unbounded response before checking), and cap encoded field lengths
+     **before** decoding:
+     - `manifestHex`: at most `2 * (64 + ceil(B / 2,097,152) * 32)` hex chars
+       (**`<= 1,152` hex chars** under the `32 MiB` email budget).
+     - `chunkBase64`: at most `4 * ceil(expectedChunkBytes / 3)` base64 chars.
+   - Fetch `snapshotManifest`, enforce the receive/pre-decode limits above, check
+     `snapshotVersion` (`> 7 -> upgrade-required` halt), and require
+     `SnapshotManifestV7[1] == expectedStateDigest` and `0 < totalBytes <= B`.
+   - Fetch `snapshotChunk` for `chunkIndex = 0 .. totalChunks - 1` (resumably),
+     enforcing the receive/pre-decode base64 limit, exact decoded byte length, and
+     `chunkDigest[chunkIndex]` per `formats-v1` §7.2 before retaining each chunk.
+   - Reassemble `snapshotBytes`, decode `SnapshotV7`, verify all §7.1 invariants
+     and recomputed `stateDigest == expectedStateDigest`, and only then atomically
+     persist the snapshot and join anchor.
+
+### Read authorization
+
+| Caller | `history` (`fromIndex`) | `snapshotManifest` / `snapshotChunk` | Rationale |
+| --- | --- | --- | --- |
+| **Active workspace member** (account session) & **active bound device** (`kind = 0` personal, `kind = 1` machine, via `credential` / `cliToken`) | Allowed | Allowed | Standard workspace participants catching up or joining an admitted device. |
+| **Revoked historically bound device** (two-step verified, below) | Allowed **up to & including** its first invalidating record | Allowed **only for checkpoints strictly before** its first invalidating record | Narrow, time-bounded control-plane read so the device can verify its own removal without learning post-revocation members, roles, or `machineId`s. |
+| **Recovery device `R`** (`kind = 2` on verified ledger, `R`-only credential) | Allowed | **Denied** | `R` always replays from genesis via paged `history` (`fromIndex = 0`) and never joins from a checkpoint snapshot; denying snapshot reads enforces least privilege. |
+| **Unjoined invitee** (holding a link or email invite token before `tag 1` commits) | **Denied** | **Denied** | See trade-off below. |
+
+- **Unjoined invitees trade-off & email first-use timeline (no contradiction with the `32 MiB` budget):**
+  - *Alternative (allow `inviteToken` to read the anchor snapshot before `tag 1`):*
+    Would let an invitee inspect the workspace before submitting a join request.
+  - *Decision (Deny — Recommended):* An unjoined invitee only uses
+    `preview({ token })` (to obtain the offer's `genesisHash`, `checkpointPosition`,
+    and `checkpointHash`) and `submit({ token, keyPackageHex })`. `SnapshotV7`
+    contains every member's `userId`, role, and every historical/active `machineId`;
+    exposing it before an Admin commits `tag 1` would leak the full workspace roster
+    to any unapproved party holding a forwarded link, and no protocol step requires
+    the snapshot before `tag 1` commits.
+  - *Email invitation "first use" happens **after** `tag 1` commits:* Once an Admin
+    commits `tag 1`, the invitee is an active workspace member / bound device on
+    the server and authenticates normally to fetch its initial snapshot and suffix.
+    This step is called "unauthenticated first use" in [formats-v1 §7.2](formats-v1.md#72-chunking--2-mib)
+    solely because — unlike a link invitation — an email invitation carries no
+    out-of-band authenticated `(checkpointPosition, checkpointHash)` anchor, so
+    the client cannot derive `B = (p + 1) * 4,096 B` from an authenticated position
+    and therefore enforces the fixed `32 MiB` local budget until safety codes are
+    compared.
+  - *Over-budget recovery path (no duplicate `tag 1`):* If an email invitee hits
+    `snapshot-budget-exceeded`, `tag 1` has already committed — starting a new
+    link invitation would be rejected by the ledger as `replay`. Instead, the
+    client uses an **"attach out-of-band anchor to existing admission"** recovery
+    flow: an Admin supplies an out-of-band checkpoint anchor
+    `(genesisHash, checkpointPosition, checkpointHash)` for the **nearest
+    checkpoint strictly before the original `tag 1` admission** (or genesis `0`
+    if none precedes it). Keeping its existing key material, join request,
+    device, and membership, the client unlocks `B = (p + 1) * 4,096 B` (with
+    `p = checkpointPosition`), replays from that checkpoint to verify its
+    original `tag 1` admission (original request, membership instance, and own
+    device public keys), and then catches up to the current head — `tag 1` is
+    submitted only once.
+- **Two-step verification, post-revocation cutoff, and account-session boundary for "revoked historically bound device":**
+  - *Narrow guarantee scope:* The revocation read cutoff applies specifically to
+    **revoked device credentials** (*"a revoked device credential can read at most
+    up to its invalidating record"*). An active member's **account session**
+    retains its independent read permission (a lingering account session on a
+    stolen device is an account-session revocation concern, outside the E2EE
+    ledger).
+  - *Normative client rule (Phase 5):* Once a client's device credential receives
+    `e2ee_device_revoked`, the client MUST **NOT** fall back to the account
+    session to re-read the ledger (explicitly changing existing `network.ts:526`
+    fallback behavior; implemented in Phase 5).
+  - *Two-step authentication (the ledger does not store `credentialHash`):*
+    1. **Hosted credential binding:** Authenticate the presented credential
+       against the hosted backend's device-credential binding record for
+       `(workspaceId, deviceId)`.
+    2. **Verified ledger identity:** Confirm on the workspace's verified ledger
+       that this `deviceId` exists in `deviceHistory` for the same workspace —
+       covering **genesis-admitted creator devices**, `tag 1` member admissions,
+       `tag 4` device admissions, and **atomic machine replacements** (`tag 4`,
+       `kind = 1`, `replaces != null`) — and read its verified `kind` and
+       invalidation position. (`R` denial on snapshot endpoints is enforced
+       strictly from this verified `kind == 2`.)
+  - *Unified readable range & post-revocation read cutoff (enforced on both new and legacy `history` endpoints, including `cursor`, `after`, `fromIndex`, and batch reads; backend work in Phase 5A):*
+    - **`history` (unified upper bound):** For every request, first compute the
+      caller's **readable upper bound** as the **earlier** of (a) the ledger head
+      pinned for this paging round (`checkpoint`) and (b) the revocation cutoff
+      (up to and including the first ledger record that invalidated the device:
+      its `tag 5`/`tag 12` revocation, `tag 4` atomic replacement, or its
+      membership's `tag 8`/`tag 10` removal). Use this single readable upper
+      bound both to produce the returned `checkpoint` (`headHash`, `length`) and
+      terminal `nextCursor = null`, AND to evaluate legacy client capacity
+      (`> 16,384` records or `> 32 MiB` is checked against the caller's readable
+      history length for this round, never the workspace's total length). If the
+      current round's pinned head is earlier than the revocation record, the
+      readable range advances to the revocation record on the next refresh round.
+      *Example:* a device revoked at position `150` in a workspace with `20,000`
+      total records has readable length `151` (`<= 16,384`), so it MUST be able
+      to read up to its revocation record (`checkpoint = { headHash: recordHash(150), length: 151 }`,
+      `nextCursor = null` once position `150` is returned) and MUST NOT receive
+      an upgrade-required error. `cursor`, `after`, `fromIndex`, and batch reads
+      all enforce this exact boundary.
+    - **`snapshotManifest` / `snapshotChunk`:** Restricted to checkpoints
+      **strictly before** that first invalidating record (`checkpointPosition < invalidationPosition`).
+    - Members, roles, and `machineId`s added after that invalidating record are
+      never readable via the revoked device credential.
+  - *Other strict boundaries:* Grants **zero** access to encrypted content
+    streams, attachments, key-delivery mailboxes, epoch-key envelopes, record
+    appends, or snapshot uploads, and **never** applies to unknown, unbound, or
+    never-admitted devices (such as pending/rejected join requests or unjoined
+    invitees).
 
 ## Durable reopening and revocation
 

@@ -8,7 +8,14 @@ import { fileURLToPath } from 'node:url';
 import { runCommand, spawnIpcChild } from '../src/node/process';
 import { signalChildTreeNowLegacy } from '../src/node/process';
 import { spawnProcess as acquireProcess, type SpawnSpec } from '../src/node/process';
-import { processLayer, isPidAliveSyncLegacy, terminatePidLegacy } from '../src/node/process';
+import {
+  processLayer,
+  isPidAliveSyncLegacy,
+  terminatePidLegacy,
+  parseLinuxProcStatStarttime,
+  readProcessStartIdentity,
+  readProcessStartIdentityLegacy,
+} from '../src/node/process';
 import { terminateTree, windowsTree, type NodeProcessApi } from '../src/node/process';
 import { resolveWindowsCommand } from '../src/node/process';
 import { FakeProcessTable } from '../src/node/process-testing';
@@ -263,4 +270,122 @@ it('retains bounded output and releases the IPC tree when the consumer scope clo
     ).pipe(Effect.provide(processLayer({ nodeProcess: table.api })))
   );
   expect(table.isAlive(pid)).toBe(false);
+});
+
+describe('readProcessStartIdentity', () => {
+  const makeLinuxStat = (pid: number, comm: string, starttime: string) =>
+    `${pid} (${comm}) S 1 ${pid} ${pid} 0 -1 4194304 100 0 0 0 10 5 0 0 20 0 1 0 ${starttime} 12345 42`;
+
+  it('parses /proc/<pid>/stat starttime past the last ) even when comm contains ") ("', () => {
+    expect(parseLinuxProcStatStarttime(makeLinuxStat(42, 'worker ) (main', '987654321'))).toBe(
+      '987654321'
+    );
+    expect(parseLinuxProcStatStarttime('42 (no-rparen')).toBeNull();
+    expect(parseLinuxProcStatStarttime('42 (short) S 1 2')).toBeNull();
+    expect(parseLinuxProcStatStarttime(makeLinuxStat(42, 'bad', 'not-a-number'))).toBeNull();
+  });
+
+  it('returns the same identity across repeated Linux reads and null when /proc entries are missing', async () => {
+    const table = new FakeProcessTable('linux');
+    const files = new Map<string, string>([
+      ['/proc/42/stat', makeLinuxStat(42, 'node ) (worker', '987654321')],
+      ['/proc/sys/kernel/random/boot_id', '11111111-2222-3333-4444-555555555555\n'],
+    ]);
+    const nodeProcess: NodeProcessApi = {
+      ...table.api,
+      readProcFile: (filePath) => files.get(filePath) ?? null,
+    };
+
+    const first = await readProcessStartIdentityLegacy(42, { nodeProcess });
+    const second = await readProcessStartIdentityLegacy(42, { nodeProcess });
+
+    expect(first).toBe('11111111-2222-3333-4444-555555555555:987654321');
+    expect(second).toBe(first);
+    expect(await readProcessStartIdentityLegacy(999_999, { nodeProcess })).toBeNull();
+
+    files.delete('/proc/sys/kernel/random/boot_id');
+    expect(await readProcessStartIdentityLegacy(42, { nodeProcess })).toBeNull();
+  });
+
+  it('reads trimmed ps lstart output on macOS and returns null on non-zero exit', async () => {
+    const table = new FakeProcessTable('darwin');
+    const nodeProcess: NodeProcessApi = {
+      ...table.api,
+      spawn: (command, args, options) => {
+        const child = table.api.spawn(command, args, options);
+        if (command === 'ps' && child.pid !== undefined) {
+          const targetPid = args[args.indexOf('-p') + 1];
+          if (targetPid === '42') {
+            child.stdout?.write('Sat Dec  5 04:58:30 2026    \n');
+            table.exitOnItsOwn(child.pid, 0);
+          } else {
+            table.exitOnItsOwn(child.pid, 1);
+          }
+        }
+        return child;
+      },
+    };
+
+    expect(await readProcessStartIdentityLegacy(42, { nodeProcess })).toBe(
+      'Sat Dec  5 04:58:30 2026'
+    );
+    expect(await readProcessStartIdentityLegacy(999_999, { nodeProcess })).toBeNull();
+    expect(await readProcessStartIdentityLegacy(0, { nodeProcess })).toBeNull();
+    expect(await readProcessStartIdentityLegacy(-1, { nodeProcess })).toBeNull();
+  });
+
+  it.effect('bounds hanging ps probes on macOS with a timeout and cleans up the child', () =>
+    Effect.gen(function* () {
+      const table = new FakeProcessTable('darwin');
+      let psPid = -1;
+      const nodeProcess: NodeProcessApi = {
+        ...table.api,
+        spawn: (command, args, options) => {
+          const child = table.api.spawn(command, args, options);
+          if (command === 'ps' && child.pid !== undefined) {
+            psPid = child.pid;
+          }
+          return child;
+        },
+      };
+
+      const fiber = yield* Effect.forkChild(
+        readProcessStartIdentity(42).pipe(Effect.provide(processLayer({ nodeProcess })))
+      );
+      yield* TestClock.adjust('2 seconds');
+      const identity = yield* Fiber.join(fiber);
+
+      expect(identity).toBeNull();
+      expect(psPid).toBeGreaterThan(0);
+      expect(table.isAlive(psPid)).toBe(false);
+    })
+  );
+
+  it('returns null on unsupported platforms', async () => {
+    const table = new FakeProcessTable('win32');
+    expect(await readProcessStartIdentityLegacy(42, { nodeProcess: table.api })).toBeNull();
+  });
+
+  it.live.skipIf(process.platform === 'win32')(
+    'reads a stable identity for the current OS process and null after a child exits',
+    () =>
+      Effect.gen(function* () {
+        const first = yield* readProcessStartIdentity(process.pid);
+        const second = yield* readProcessStartIdentity(process.pid);
+        expect(typeof first).toBe('string');
+        expect(first!.length).toBeGreaterThan(0);
+        expect(second).toBe(first);
+
+        const managed = yield* spawnProcess({
+          command: process.execPath,
+          args: ['-e', ''],
+          options: { stdio: 'ignore' },
+          processGroup: false,
+        });
+        const exitedPid = yield* managed.started;
+        yield* managed.exited;
+
+        expect(yield* readProcessStartIdentity(exitedPid)).toBeNull();
+      }).pipe(Effect.scoped, Effect.provide(processLayer({})))
+  );
 });

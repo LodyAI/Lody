@@ -525,10 +525,14 @@ SnapshotV7 = [
   ```text
   chunkDigest[i] = SHA-256("lody-e2ee/snapshot-chunk/v1\0" || u32be(i) || chunkBytes[i])
   ```
-- **下载预算执行（同时覆盖清单本身与分块）**：
-  1. 令 `B` 为客户端本地下载预算（已认证位置 `p` 上限为 `(p + 1) * 4,096 B`；未认证邮件首次使用按本地预算）。由此推出 `maxChunks = ceil(B / 2,097,152)`，在解码前即限制**清单响应本身**不得超过 `64 + maxChunks * 32` 字节。
+- **下载预算执行（同时覆盖传输接收、清单本身与分块）**：
+  1. 令 `B` 为客户端本地下载预算：
+     - **已认证检查点位置 `p`** —— 所有入口统一定义为 `p = parentPosition + 1 = checkpointPosition`（机器配对、链接邀请与邮件补锚直接取 `p = checkpointPosition`；账号配对先用批准 MAC 固定的 `admissionRecordHash` 核对准入原件，再沿 `previousHash` 严格回溯到最近的 `tag 13` 检查点或创世记录，取 `p = parentPosition + 1 = checkpointPosition`）：统一按 **`B = (p + 1) * 4,096 B`** 计算。
+     - **未认证邮件邀请首次使用**（发生在 `tag 1` 提交**之后**，仅因缺少带外认证锚点）：`B = EMAIL_FIRST_USE_SNAPSHOT_BUDGET_BYTES = 33,554,432`（**32 MiB**，`maxChunks = 16`，清单字节上限 `64 + 16 * 32 = 576 B`），且最新检查点之后的未认证尾段下载上限为 **`<= 128` 条记录且 `<= 8 MiB`**（一个热段）。若服务端通告的快照超过 `B`，必须以 `snapshot-budget-exceeded` 闭门失败（绝不按服务端响应头抬高 `B`）。因 `tag 1` 已经提交（重新走一份新链接邀请会被账本当作 `replay` 拒绝），恢复路径为**由管理员在带外提供原准入（`tag 1`）之前最近的检查点锚点** `(genesisHash, checkpointPosition, checkpointHash)`（若此前无检查点则为创世 `0`）：客户端保留原有密钥材料、请求、设备与 membership，按 `p = checkpointPosition` 解锁 `B = (p + 1) * 4,096 B`，从该检查点开始重放并核对原请求、成员实例和本设备公钥，再追到当前链头，`tag 1` 只提交一次。
+     - *预算取舍（邮件首次使用）：* **16 MiB**（`8` 块）虽与规划预算一致，但满载 4,096 台活跃设备（约 14 MiB）的工作区在正常轮换约 4 年后即会误拒；**64 MiB**（`32` 块）会使移动端的未认证内存 DoS 风险翻倍（CBOR 解码峰值约为传输体积的 2–3 倍）。**32 MiB（推荐）** 可覆盖满载 4,096 台活跃设备外加 10 年以上的历史设备与纪元增长（约 18 MiB 余量），同时将移动端首次未认证下载控制在安全上限内。
+     - 由此推出 `maxChunks = ceil(B / 2,097,152)`，在接收、解压与解析阶段即按累计字节限制**清单响应本身**不得超过 `64 + maxChunks * 32` 原始字节（编码字段限长 `2 * (64 + maxChunks * 32)` 个 hex 字符；32 MiB 邮件预算下最多 **`1,152` 个 hex 字符**），先限长再解码。`cloud-api` 快照读取 DTO（`fromIndex`、`snapshotManifest`、`snapshotChunk`）见[检查点加入](snapshot-join.zh.md#快照读取接口cloud-api)。
   2. 解码清单后，若 `snapshotVersion > 7`，必须立即返回 `upgrade-required`（不得报 `unknown-version`）并进入 §4.5 的停止状态（`snapshotVersion < 7` 仍报 `unknown-version`）；否则要求 `0 < totalBytes <= B`、`chunkSize == 2,097,152`、`totalChunks = ceil(totalBytes / 2,097,152)`，且 `chunkDigests.length == totalChunks * 32`。
-  3. 每块 `i` 到达时，要求精确长度（`i < totalChunks - 1` 时为 `2,097,152`；末块为 `totalBytes - (totalChunks - 1) * 2,097,152`），校验 `chunkDigest[i]`，并核对累计接收字节数不超过 `totalBytes`。
+  3. 每块 `i` 到达时，在接收、解压、解析阶段即按累计字节与编码长度（最多 `4 * ceil(预期分块字节数 / 3)` 个 base64 字符）先限长再解码，要求精确解码长度（`i < totalChunks - 1` 时为 `2,097,152`；末块为 `totalBytes - (totalChunks - 1) * 2,097,152`），校验 `chunkDigest[i]`，并核对累计接收字节数不超过 `totalBytes`。
   4. 收齐全部 `totalChunks` 块（累计接收字节数 `== totalBytes`）后，拼接 `snapshotBytes`、解码 `SnapshotV7`，仅在重算的 `stateDigest` 匹配后原子替换本地快照与锚点。
 
 ---
@@ -787,30 +791,25 @@ ExecutionIntentV2SigningBytes =
 
 由设备 `signingPublicKey` 签名（ECDSA-P384/SHA-384 low-S，`96 B`，§2.4）。
 
-**按意图类型区分的规范 `contentDigest`（`32 B`）：**
-所有规范 JSON 投影均递归省略 `undefined` 属性，按排序后的条目经 `Object.fromEntries` 重建对象并调用 `JSON.stringify` 序列化为紧凑 UTF-8（无多余空白），再取 `SHA-256`（`packages/shared/src/e2ee-execution-intent.ts` `canonicalIntentJson`）。由于 `Object.fromEntries` + `JSON.stringify` 遵循 ECMAScript 自有属性枚举顺序（`OrdinaryOwnPropertyKeys`），最终输出的键顺序为：
-1. 数组索引键——即 `0` 到 `2^32 - 2`（`"0"` 到 `"4294967294"`，除 `"0"` 外无前导零）的规范十进制字符串——排在前面，按**数值升序**；
-2. 其余所有键按 **UTF-16 码元升序**（`a < b`）。
-- **`kind = 1`（`memberInput`）与 `kind = 2`（`machineInput`）**（`packages/shared/src/e2ee-execution-intent.ts` `turnExecutionContent`）：
-  对 `inputConfig` 执行旧版 ACP 配置规范化与 `SessionHistoryInputConfigSchema` 解析，去掉 `resume`（存在 `queuedInputEvidence` 时解析之），对下述投影求哈希：
-  ```text
-  SHA-256(utf8(canonicalJson({
-    v: 1,
-    input: <不含 resume 的所选输入，或解析后的 queuedInputEvidence>,
-    derivedFrom?: <存在时包含>,
-    scheduleRun?: <存在时包含>,
-  })))
-  ```
-- **`kind = 3`（`scheduleDeclaration`）**（`packages/shared/src/schedule-registry.ts` `scheduleDefinitionFingerprint`）：
-  校验 `definition`、`prompt` 与可选 `message`，从 `definition` 中去掉外观字段（`title`、`createdAt`、`updatedAt`、`createdBy`），对下述投影求哈希：
-  ```text
-  SHA-256(utf8(canonicalJson({
-    definition: <去掉 title/createdAt/updatedAt/createdBy 后的执行定义>,
-    prompt: <字符串>,
-    message?: <存在时包含>,
-  })))
-  ```
-*（测试向量要求：执行意图向量必须从原始输入或定时任务对象出发，按上述规范 JSON 规则计算 `contentDigest`，不得直接给出预计算摘要；且必须覆盖键序边界用例：`"2"` 排在 `"10"` 之前、`"01"`（非数组索引，作为普通字符串排在数组索引之后），以及 `"4294967294"`（`2^32 - 2`，数组索引）与 `"4294967295"`（`2^32 - 1`，非数组索引）。）*
+**范围边界（密码学层 vs 产品层规范化）：**
+本规范仅定义**密码学部分**：如何将**已规范化对象**序列化为规范 JSON、求取 `contentDigest` 摘要，并构造 `ExecutionIntentV2SigningBytes`。规范化本身（输入投影、旧格式转换、签发资格判定与计划任务定义解析校验）属于非密码学的版本化产品逻辑，归 `packages/shared` 中对应函数负责（`packages/shared/src/e2ee-execution-intent.ts` 的 `turnExecutionContent` / `isMemberSignableInput`、`packages/shared/src/session-input.ts` 的 `queuedInputEvidence`，以及 `packages/shared/src/schedule-registry.ts` 的 `scheduleDeclarationSubject` / `scheduleDefinitionFingerprint`），由 TypeScript 单元测试覆盖。
+
+**规范 JSON 与数字序列化：**
+对已规范化的 JSON 对象，规范 JSON（`canonicalIntentJson` / `canonicalScheduleJson`）先做一次 JSON 往返（递归省略 `undefined` 属性，非有限数转为 `null`），按排序键经 `Object.fromEntries` 重建对象并调用紧凑 UTF-8 `JSON.stringify`（无多余空白），再计算 `contentDigest = SHA-256(utf8(canonicalJson(obj)))`：
+1. **键顺序（ECMAScript `OrdinaryOwnPropertyKeys`）：**
+   - 数组索引键——`0` 到 `2^32 - 2`（`"0"` 到 `"4294967294"`，除 `"0"` 外无前导零）的规范十进制字符串——排在前面，按**数值升序**；
+   - 其余所有键按 **UTF-16 码元升序**（`a < b`）。
+2. **数字编码规则（ECMAScript `Number::toString` / IEEE-754 binary64）：** 所有 JSON 数字均按 IEEE-754 双精度浮点数（`Number`）表示，再按 ECMAScript `Number::toString`（RFC 8785 / ES `JSON.stringify`）格式化；特别地，超过 `2^53 - 1` 的整数会先舍入到最近的 binary64 值再输出——例如 `1000000000000000128` 必须输出为 **`1000000000000000100`**——`-0` 输出为 `0`。
+
+**按意图类型区分的签名主体字段与 `contentDigest`（`32 B`）输入形状：**
+- **`kind = 1`（`memberInput`）与 `kind = 2`（`machineInput`）：**
+  - **签名主体字段：** `targetMachineId` = 目标机器 `machineId`（非空）；`scope` = `sessionId`；`messageId` = turn ID。
+  - **`contentDigest`：** `SHA-256(utf8(canonicalJson({ v: 1, input: <已规范化的轮次输入>, derivedFrom?: <非 undefined 时包含>, scheduleRun?: <非 undefined 时包含> })))`。
+- **`kind = 3`（`scheduleDeclaration`）：**
+  - **签名主体字段：** `targetMachineId = definition.machineId`；`scope = definition.scheduleId`；`messageId = manualRunKey ? "manual:" + manualRunKey : "definition"`。
+  - **`contentDigest`：** `SHA-256(utf8(canonicalJson({ definition: <已规范化的执行定义>, prompt: <字符串>, message?: <存在时包含> })))`。
+
+*（测试向量要求：独立跨实现向量从**已规范化**的意图对象出发，验证规范 JSON 序列化、`contentDigest` 与 ECDSA-P384 签名，并覆盖键序边界 `"2"` 在 `"10"` 前、`"01"` 在数组索引后、`"4294967294"` 与 `"4294967295"`，以及 ECMAScript 数字舍入 `1000000000000000128` → `1000000000000000100`。）*
 
 ### 14.2 持久化意图记录（`170 B` / 227 字符 Base64url）
 
@@ -835,12 +834,23 @@ ExecutionIntentRecordV2 (170 B) =
 | 对象 | 域（`ASCII + \0`） | 域之后精确签名编码 | 说明 |
 | --- | --- | --- | --- |
 | **纪元暂存请求** | `lody-e2ee/epoch-staging-request/v2\0` | UTF-8 `JSON.stringify(tuple)`：`["stage", workspaceId, genesisHex, epoch, commitmentHex, recordHashHex, recordHex, [[recipientDeviceIdHex, frameHex], ...]]`（1..4,096 行，按 `recipientDeviceIdHex` 升序；`recordHex` 接受 tag 7、8、11 或 **12**），或 `["delete", workspaceId, genesisHex, epoch, commitmentHex, recordHashHex, occupiedEpoch, occupiedCommitmentHex]` | 替代 `v1` |
-| **安装回执** | `lody-e2ee/key-installed/v2\0` | `bodyBytes = encodeCbor([2, genesis(32), epoch(u32), recipientDeviceId(32), commitment(32), source, revision(uint)])`，其中 `source` 为 `[0, senderDeviceId(32), frameDigest(32)]` 或 `[1, recordHash(32)]`。信封为 `encodeCbor([bodyBytes, deviceSignature(96)])` | 替代 `v1`；正文版本 `1 -> 2` |
-| **设备凭据绑定** | `lody-e2ee/device-credential-binding/v2\0` | `genesis(32) || pairingSessionId(16) || deviceId(32) || credentialHash(32)`（固定 `112 B`） | 替代 `v1` |
-| **机器 offer** | `lody-e2ee/machine-offer/v2\0` | UTF-8 `JSON.stringify([accountId, workspaceId, genesisHash, membershipId, approverDeviceId, approverSigningPublicKey, checkpointPosition, checkpointHash, pairingSessionId, deploymentUrl, ingressUrl, expiresAt, token])` | 见 §16.1 |
-| **机器 bootstrap 记录** | `lody-e2ee/machine-bootstrap/v2\0` | UTF-8 `JSON.stringify([accountId, workspaceId, genesisHash, deviceId, machineId, deploymentUrl, ...(ingressUrl !== undefined ? [ingressUrl] : [])])` | 替代 `lody-e2ee-machine-bootstrap-v1` |
+| **安装回执** | `lody-e2ee/key-installed/v2\0` | `bodyBytes = encodeCbor([2, genesis(32), epoch(u32), recipientDeviceId(32), commitment(32), source, revision(uint)])`，其中 `source` 为 `[0, senderDeviceId(32), frameDigest(32)]` 或 `[1, recordHash(32)]`。信封为 `encodeCbor([bodyBytes, deviceSignature(96)])` | 替代 `v1`；正文版本 `1 -> 2`；外层信封把 `bodyBytes` 作为 CBOR `bstr` 封装（不同于 §4.1 账本记录中内联的 `body` CBOR 数组） |
+| **设备凭据绑定** | `lody-e2ee/device-credential-binding/v2\0` | `genesis(32) || pairingSessionId(16) || deviceId(32) || credentialHash(32)`（固定 `112 B`） | 替代 `v1`；成员加入密钥包（§18.1）中 `pairingSessionId` 取 `join-evidence/v1` 的 `requestId` |
+| **机器 offer** | `lody-e2ee/machine-offer/v2\0` | UTF-8 `JSON.stringify([accountId, workspaceId, genesisHash, membershipId, approverDeviceId, approverSigningPublicKey, checkpointPosition, checkpointHash, pairingSessionId, deploymentUrl, ingressUrl, expiresAt, token])` | 见 §16.1；在 `JSON.stringify(...)` 前拼接以原始 `0x00` 字节结尾的域串 |
+| **机器 bootstrap 记录** | `lody-e2ee/machine-bootstrap/v2\0` | UTF-8 `JSON.stringify([accountId, workspaceId, genesisHash, deviceId, machineId, deploymentUrl, ...(ingressUrl !== undefined ? [ingressUrl] : [])])` | 替代 `lody-e2ee-machine-bootstrap-v1`；由**机器自己的 P-384 设备密钥**（`deviceId`）签名；在 `JSON.stringify(...)` 前拼接以原始 `0x00` 字节结尾的域串 |
+| **分叉声明解决** | `lody-e2ee/fork-resolution/v1\0` | `bodyBytes = encodeCbor([1, workspaceIdUtf8(bstr 1..128), genesis(32), targetMachineDeviceId(32), resolverDeviceId(32), conflictSignerDeviceId(32), conflictPosition(uint), localHead(32), claimedHead(32), requestId(16)])`。信封为 `encodeCbor([bodyBytes, deviceSignature(96)])` | 见 §15.1；由机主成员实例的活跃 `kind = 0` 个人设备签名；外层信封把 `bodyBytes` 作为 CBOR `bstr` 封装 |
 
 *不签名项（不在上表中）*：`browser-custody/writer.ts` 中的 `lody-e2ee/client-writer/v1` 仅为 Web Locks 互斥锁名（不签名），`lody-e2ee/machine-summary/v2\0`（§16.1）仅为双端展示用的 SHA-256 确认指纹（不签名），与提案修订（`1cb0fe609`）一致。
+
+### 15.1 分叉声明的解决
+
+按[提案 §9](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#9-分叉检测)，来自机主自身成员实例设备的冲突账本声明会暂停该机器在该工作区启动新输入，直到机主解决冲突。
+
+- **认证与投递：** 机主确认机器链路无误（例如比对安全码）后，由机主成员实例的一台活跃 `personal`（`kind = 0`）设备使用 **ECDSA-P384 设备签名**（`96 B`，§2.4）签署 `ForkClaimResolutionV1`（`lody-e2ee/fork-resolution/v1\0`，见 §15 表），并通过机器的 RPC / `MachineFlock` 控制通道投递。*理由：* 分叉声明解决属于叶子级运行期设备消息，与“控制面用复合签名、叶子用 P-384”的既定决定一致；解除本机停机是实时动作，不存在先收集、以后再伪造的风险，同时支持远程/无头机器与本机，且托管后端无法伪造。
+- **机器验签、冲突匹配与持久化（防重放）：** 机器在暂停普通输入期间仍允许接收这一类经机主认证的控制消息，校验账本新鲜度、核对 `workspaceId`、`genesis` 与 `targetMachineDeviceId` 匹配本机工作区与设备、对照已验证账本确认 `resolverDeviceId` 为自身 `ownerMembershipId` 的活跃 `kind = 0` 个人设备并验证 ECDSA-P384 签名。机器必须用本机的 `workspaceId`、`genesis` 与完整冲突元组 `(conflictSignerDeviceId, conflictPosition, localHead, claimedHead)` 去匹配**当前待处理**的机主成员冲突，且**只清除精确匹配上的那一条冲突**：
+  - 若该冲突此前已解决，重复投递有效签名时按幂等处理（仅返回原来的结果），绝不得清除其他待处理冲突或恢复执行。
+  - 仅当该工作区**所有待处理的机主成员冲突全部清零**后，机器才恢复普通输入。
+  - 每条已解决冲突按 `(workspaceId, conflictSignerDeviceId, conflictPosition, localHead, claimedHead)` 持久化，使同一冲突永不再触发暂停（即便定时任务下次运行再次核验），而携带该冲突声明的输入仍保持永久拒绝。（若比对安全码发现处于错误分叉上的是*机器本身*，机主应重置/重新配对机器，而非签发解决。）
 
 ---
 
@@ -886,6 +896,7 @@ SHA-256(utf8(JSON.stringify([
   material.protection,
 ])))
 ```
+- **NUL 字节序列化差异：** 因 `"lody-e2ee/machine-summary/v2\0"` 位于 `JSON.stringify([...])` **内部**（第 0 项），`JSON.stringify` 会将 `\0` 序列化为 6 字符 ASCII JSON 转义 `\u0000`（字节 `5c 75 30 30 30 30`），而非原始 `0x00` 字节；相比之下，`machine-offer/v2` 与 `machine-bootstrap/v2`（§15）是在 `utf8(JSON.stringify([...]))` **之前**拼接以原始 `0x00` 字节结尾的域串。两处既有字节布局均为规范行为，必须原样保留。
 
 ### 16.2 同机交接（`/e2ee/pairing` 本地套接字，`version: 2`）
 
@@ -893,6 +904,11 @@ SHA-256(utf8(JSON.stringify([
 - **`prepare` 请求**：`{ version: 2, type: "prepare", machineId, accountId, workspaceId, genesisHash(64 hex), approverDeviceId(64 hex), approverSigningPublicKey(194 hex), checkpointPosition(uint), checkpointHash(64 hex), membershipId(32 hex), pairingSessionId(32 hex) }`。不再携带 `genesisRecordHex`。
 - **`prepare` 响应**（亦作为 `RemoteMachineStatus` 的 `material`）：`{ ok: true, version: 2, type: "prepare", machineId, pairingSessionId(32 hex), deviceId(64 hex), possessionEvidenceHex(<= 32768 hex chars), credentialHash(64 hex), bindingSignature(192 hex), protection: "os-keystore" | "file" }`。批准设备从 `possessionEvidenceHex` 解出 `KeyBundle`，验证双签名与 `deviceId`，并计算 `possessionDigest`。
 - **`activate` 请求**：`{ version: 2, type: "activate", machineId, accountId, workspaceId, genesisHash(64 hex), approverDeviceId(64 hex), approverSigningPublicKey(194 hex), checkpointPosition(uint), checkpointHash(64 hex), pairingSessionId(32 hex), machineDeviceId(64 hex) }`。
+- **`activate` 的检查点字段规则及与远程机器配对（§16.1）的关系：**
+  - *两条独立传输路径：* 同机配对（§16.2）走本地套接字（`prepare` → `activate`）；远程机器配对（§16.1）走粘贴的 `RemoteMachineOffer` 命令，从不发送本地 `activate` 请求。
+  - *`activate` 中 `(checkpointPosition, checkpointHash)` 的取舍：* **（1）原样回显 `prepare` 的锚点并校验相等（推荐）** vs **（2）携带桌面端最新检查点作为参考提示、CLI 予以忽略**。方案（2）容易诱发实现失误：若 `prepare` 与 `activate` 之间恰好产生新检查点，CLI 误跳到新检查点会跳过自身的 `tag 4` 准入记录。
+  - *规范规则：* `prepare` 为该 `pairingSessionId` 固定 CLI 的加入锚点 `(checkpointPosition, checkpointHash)`（必然不晚于 `tag 4` 准入记录）。`activate` 必须原样回显 `prepare` 的 `(checkpointPosition, checkpointHash)`（与其回显 `genesisHash`、`approverDeviceId`、`approverSigningPublicKey`、`pairingSessionId` 一致）。CLI 必须校验 `activate.checkpointPosition == prepared.checkpointPosition` 且 `activate.checkpointHash == prepared.checkpointHash`（不一致即拒绝），并始终从该 `prepare` 锚点重放至自身 `tag 4` 准入记录。
+  - *与 §16.1 的统一不变量：* 无论同机配对（§16.2）还是远程机器配对（§16.1），机器始终保留配对初始步骤的锚点（同机为 `prepare`，远程为第一条 `RemoteMachineOffer` 命令——即便配对中断后由同一成员的另一台个人设备用更新的命令完成），在核验自身 `tag 4` 准入记录前绝不把加入锚点推进到准入之后。
 
 ---
 
@@ -945,6 +961,7 @@ PairingApprovalRowV2 = [
 ```
 
 - **多工作区 `approverDeviceId` 取值规则**：由于批准物理设备在每个工作区各持有一套独立密钥（因而各有一个不同的 `deviceId`），`PairingApprovalV2` 中的 `approverDeviceId` 取按 `genesis(32)` 严格升序排列后的**第一条交付行**对应的批准设备 `deviceId`（沿用现有多工作区配对实现）。每一行各自的批准设备由该行 `admissionRecordHash` 在对应工作区已验证账本中独立绑定。*（需包含此类测试向量：包含两个工作区且两者的 `approverDeviceId` 不同的批准向量。）*
+- **从 `admissionRecordHash` 推导锚点：** 因 `PairingApprovalV2` 仅认证 `(genesis, admissionRecordHash)`、不带检查点字段，加入设备仅把服务端给出的定位提示当作不可信索引，先用 MAC 固定的 `admissionRecordHash` 核对准入原件，再沿 `previousHash` 严格回溯至最近的 `tag 13` 检查点（或位置 `0` 的创世记录），采用该记录的 `stateDigest`（位置 `0` 则从创世重放），并统一按 `p = parentPosition + 1 = checkpointPosition` 以 `B = (p + 1) * 4,096 B` 计算 §7.2 快照下载预算。
 - `approvalTag`（`32 B`）= `HMAC-SHA256(approvalKey, encodeDagCbor(PairingApprovalV2))`。
 
 ---
@@ -977,6 +994,7 @@ PairingApprovalRowV2 = [
     "bindingSignature": "<192 位小写 hex（96 B ECDSA-P384）>"
   }
   ```
+  - **`bindingSignature` 输入：** 使用加入设备的 P-384 设备密钥按 `lody-e2ee/device-credential-binding/v2\0`（§15）计算，其中 `pairingSessionId(16)` 取 `join-evidence/v1`（§5.2）中的 16 字节 `requestId`（即 `genesis(32) || requestId(16) || deviceId(32) || credentialHash(32)`）。
 
 ### 18.2 机器共享策略帧（`v4`）
 
@@ -1015,7 +1033,8 @@ PairingApprovalRowV2 = [
       sessions,           // [14] array(0..4096) of [sessionIdUtf8, audience, 1]
     ]
     ```
-    - **`sessions` 排序与判重规则**（`packages/e2ee-core/src/internal/machine-sharing.ts` `sessionSet`）：每条为 `[sessionIdUtf8(bstr 1..256), audience, 1]`，其中 `audience` 为 `0`（`team`）或 `userIdUtf8`（`bstr 1..256`）。按完整复合 ASCII 排序键 `hex(sessionIdUtf8) + ":" + (audience === 0 ? "0" : "1" + hex(userIdUtf8))` 的 ASCII 码元顺序（`a < b`）严格升序排列，存在重复复合键即拒绝。例如在 `team`（`0`）下，会话 ID `"aa"`（`"6161:0"`）排在 `"a"`（`"61:0"`）**之前**，因为 `'6' (0x36) < ':' (0x3a)`。
+    - **`projects`（`[9]`）排序与判重规则**：每项为 `bstr(1..256)` UTF-8 项目 ID，按**原始无符号字节字典序严格升序**排列，不允许重复。
+    - **`sessions`（`[14]`）排序与判重规则**（`packages/e2ee-core/src/internal/machine-sharing.ts` `sessionSet`）：每条为 `[sessionIdUtf8(bstr 1..256), audience, 1]`，其中 `audience` 为 `0`（`team`）或 `userIdUtf8`（`bstr 1..256`）。按完整复合 ASCII hex 排序键 `hex(sessionIdUtf8) + ":" + (audience === 0 ? "0" : "1" + hex(userIdUtf8))` 的 ASCII 码元顺序（`a < b`）严格升序排列，存在重复复合键即拒绝。例如在 `team`（`0`）下，会话 ID `"aa"`（`"6161:0"`）排在 `"a"`（`"61:0"`）**之前**，因为 `'6' (0x36) < ':' (0x3a)`。*（注意：`projects` 按原始字节序排序，而 `sessions` 按上述复合 ASCII hex 键排序。）*
 - **接收端验证顺序**（所有绑定、内外签名者一致与版本号/摘要检查必须写在复合签名验证**之前**，保留 `readPolicyFrame` / `openMachineSharingPolicy` 的全部不变量，防止旧代次有效授权被用于重新配对后的新代次）：
   1. 对照当前已验证账本核验 `machineGeneration`（`requireMachineSharingGeneration`：活跃机器绑定必须匹配 `binding.machineId`、`binding.ownerMembershipId` 与 `binding.generation`）。
   2. 计算 `digest = SHA-256(frame)`，要求 `digest == expectedHead.digest`。
@@ -1131,6 +1150,7 @@ PairingApprovalRowV2 = [
 | `lody-e2ee/machine-offer/v2\0` | B | 远程机器配对 offer 签名前缀 |
 | `lody-e2ee/machine-summary/v2\0` | B | 机器配对确认摘要 SHA-256 标签 |
 | `lody-e2ee/machine-bootstrap/v2\0` | B | 机器 bootstrap 记录签名前缀 |
+| `lody-e2ee/fork-resolution/v1\0` | B | 分叉声明解决设备签名前缀 |
 | `lody-e2ee/pair-check/v1\0` | B | 配对串校验和 SHA-256 前缀（不变） |
 | `lody-e2ee/pair/v1\0` | B | 账号配对 HKDF-SHA-256 salt（不变） |
 | `lody-e2ee/pair-request/v2` *（CBOR `tstr`，无 NUL）* | B | 账号配对请求 v2 元组标签 |
