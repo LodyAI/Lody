@@ -287,6 +287,8 @@ export function makeDesktopLocalPairing(input: {
         workspaceId: input.workspaceId,
         requestId: row.request_id,
         recordHex: hex(row.record),
+        // The machine's exact possession evidence, retained in the staged material.
+        evidenceHex: checked.value.possessionEvidenceHex,
         credentialHash: checked.value.credentialHash
       } satisfies E2eeAppendRecordRequest
     if (row.record || row.request_id || !checked.proposal)
@@ -304,6 +306,7 @@ export function makeDesktopLocalPairing(input: {
       workspaceId: input.workspaceId,
       requestId,
       recordHex: hex(record),
+      evidenceHex: checked.value.possessionEvidenceHex,
       credentialHash: checked.value.credentialHash
     } satisfies E2eeAppendRecordRequest
   })

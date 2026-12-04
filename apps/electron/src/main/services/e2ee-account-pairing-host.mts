@@ -418,15 +418,15 @@ export function makeDesktopAccountPairingWorkspaces(
       refresh: () => refresh(workspaceId),
       sign: (row) =>
         owner(workspaceId, (current) => current.host.signAccountAdmission(workspaceId, row)),
-      // The row evidence must be submitted with the admission once the append request
-      // carries it (#3801); it is retained with the request original meanwhile.
-      append: (requestId, record, credentialHash) =>
+      // The admission travels with the row's exact possession evidence (formats-v1 §5).
+      append: (requestId, record, credentialHash, evidence) =>
         Effect.gen(function* () {
           const appended = yield* Effect.result(
             cloud.appendRecord({
               workspaceId,
               requestId,
               recordHex: hex(record),
+              evidenceHex: hex(evidence),
               credentialHash: hex(credentialHash)
             })
           )

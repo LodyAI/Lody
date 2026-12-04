@@ -249,10 +249,10 @@ export const makeDesktopE2eeManagement = Effect.fnUntraced(function* (input: {
             )
         }
       : {}),
-    appendCas: (anchor, point, source) =>
+    appendCas: (anchor, point, source, evidence) =>
       Effect.gen(function* () {
         yield* invalidateTurnSync
-        yield* input.ports.log.appendCas(anchor, point, source)
+        yield* input.ports.log.appendCas(anchor, point, source, evidence)
         const local = yield* Effect.result(input.verified.current())
         if (Result.isSuccess(local) && local.success.length > point.length)
           yield* Ref.set(

@@ -133,6 +133,8 @@ interface PersonalPairing {
       pairingSessionId: string
       requestId: string
       recordHex: string
+      /** The request's exact possession evidence, submitted with the admission. */
+      evidenceHex: string
       credentialHash: string
     },
     unknown
@@ -851,6 +853,7 @@ export function makeDesktopPersonalPairing(input: {
       pairingSessionId: request.pairingSessionId,
       requestId: original.request_id,
       recordHex: hex(original.record),
+      evidenceHex: request.possessionEvidence,
       credentialHash: request.credentialHash
     }
   })

@@ -1838,8 +1838,8 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
                               observe: (point) => currentManagementRemote!.log.observe!(point)
                             }
                           : {}),
-                        appendCas: (anchor, point, source) =>
-                          currentManagementRemote!.log.appendCas(anchor, point, source)
+                        appendCas: (anchor, point, source, evidence) =>
+                          currentManagementRemote!.log.appendCas(anchor, point, source, evidence)
                       },
                       staging: (roundId) => ({
                         stageGroup: (group) =>

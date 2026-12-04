@@ -1289,9 +1289,10 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
             ),
             Effect.mapError((cause) => new LedgerLogError({ cause }))
           ),
-        appendCas: (_anchor, point, source) => {
+        appendCas: (_anchor, point, source, evidence) => {
           const expected = { ...point },
-            record = new Uint8Array(source)
+            record = new Uint8Array(source),
+            evidenceHex = evidence ? hex(evidence) : undefined
           return Effect.gen(function* () {
             const parsed = yield* Effect.fromResult(decodeRecord(record))
             if (
@@ -1307,7 +1308,9 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
                 client.action(api.e2eeWorkspaces.appendRecord, {
                   workspaceId,
                   requestId: recordHash,
-                  recordHex: hex(record)
+                  recordHex: hex(record),
+                  // An admission carries its exact possession evidence (formats-v1 §5).
+                  ...(evidenceHex ? { evidenceHex } : {})
                 }),
               appended,
               signal

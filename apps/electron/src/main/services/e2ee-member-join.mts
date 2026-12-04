@@ -381,6 +381,8 @@ export function makeDesktopMemberApprovals(input: {
             workspaceId: input.workspaceId,
             requestId: String(previous.submission_id),
             recordHex: hex(previous.record),
+            // The applicant's exact join evidence, retained in its key package.
+            evidenceHex: hex(proof.evidence),
             credentialHash: proof.credentialHash
           }
         // Only this new approval invocation, after verified competing bytes, may
@@ -406,6 +408,7 @@ export function makeDesktopMemberApprovals(input: {
         workspaceId: input.workspaceId,
         requestId: submissionId,
         recordHex: hex(record),
+        evidenceHex: hex(proof.evidence),
         credentialHash: proof.credentialHash
       }
     })

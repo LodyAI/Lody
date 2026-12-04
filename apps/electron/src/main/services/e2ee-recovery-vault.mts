@@ -410,6 +410,7 @@ export interface RecoveryWorkspaceTarget {
     readonly workspaceId: string
     readonly requestId: string
     readonly recordHex: string
+    readonly evidenceHex?: string
     readonly credentialHash?: string
     readonly signerCredential?: string
   }) => Effect.Effect<{ readonly status: 'committed' | 'conflict' }, unknown>
@@ -922,7 +923,7 @@ export const recoveryRestoreTarget = <P extends RecoveryHistoryPage>(input: {
                   : Effect.succeed(null)
               })
           }),
-          submitOriginalAsRecovery: (record, _identity, credential) =>
+          submitOriginalAsRecovery: (record, _identity, credential, evidence) =>
             Effect.gen(function* () {
               const admission = hexOf(hashRecordBytes(record).toBytes())
               // A retry after a failed install: the admission already landed.
@@ -935,6 +936,9 @@ export const recoveryRestoreTarget = <P extends RecoveryHistoryPage>(input: {
                 workspaceId: input.id,
                 requestId: admission,
                 recordHex: hexOf(record),
+                // R admits the new personal device with its exact possession evidence;
+                // R's own checkpoint carries none.
+                ...(evidence ? { evidenceHex: hexOf(evidence) } : {}),
                 credentialHash,
                 signerCredential: hexOf(credential)
               })
