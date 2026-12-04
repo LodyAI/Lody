@@ -461,9 +461,10 @@ it('denies output while a witnessed revocation checkpoint cannot persist, then p
           );
           if (!declaredAt.ok || declaredAt.result.kind !== 'ok')
             throw new Error('declaration append refused');
+          const afterDeclaration = declaredAt.result.value.nextOffset;
           const inserted = yield* Effect.promise(() =>
             host.creation.stream.appendCas({
-              expectedOffset: declaredAt.result.value.nextOffset,
+              expectedOffset: afterDeclaration,
               part: {
                 contentType: 'application/octet-stream',
                 body: ok(frameLedgerRecord(admitted)),

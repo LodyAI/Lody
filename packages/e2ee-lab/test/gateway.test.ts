@@ -476,7 +476,7 @@ it('persists per-membership byte quotas, exempts management and charges an exact
       })
     );
     expect(appended.ok).toBe(true);
-    records.push(revoke);
+    records.push(new Uint8Array(revoke));
     revocations++;
   });
   const candidate = Effect.fnUntraced(function* () {

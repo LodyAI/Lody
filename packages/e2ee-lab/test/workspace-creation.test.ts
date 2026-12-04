@@ -116,9 +116,10 @@ describe('current signed-genesis workspace publication', () => {
             );
             if (!declared.ok || declared.result.kind !== 'ok')
               throw new Error('declaration append refused');
+            const afterDeclaration = declared.result.value.nextOffset;
             const append = yield* Effect.promise(() =>
               sdk.appendCas({
-                expectedOffset: declared.result.value.nextOffset,
+                expectedOffset: afterDeclaration,
                 part: {
                   contentType: 'application/octet-stream',
                   body: ok(frameLedgerRecord(f.rotate)),
@@ -248,10 +249,11 @@ describe('current signed-genesis workspace publication', () => {
               );
               if (!declared.ok || declared.result.kind !== 'ok')
                 throw new Error('declaration append refused');
+              const afterDeclaration = declared.result.value.nextOffset;
               expect(
                 (yield* Effect.promise(() =>
                   sdk.appendCas({
-                    expectedOffset: declared.result.value.nextOffset,
+                    expectedOffset: afterDeclaration,
                     part: {
                       contentType: 'application/octet-stream',
                       body: ok(frameLedgerRecord(f.rotate)),

@@ -1697,7 +1697,7 @@ export async function invoke(action: string) {
           case 'forkBeforeApproval':
           case 'addMachine': {
             const machineId = action === 'forkBeforeApproval' ? 'fork-machine' : 'fixture-machine';
-            if (action === 'forkBeforeApproval') records = records.slice(0, 1);
+            if (action === 'forkBeforeApproval') records = records.slice(0, 2);
             const machine = yield* importBrowserDevice({
               signingPrivate: new Uint8Array(32).fill(12),
               encryptionPrivate: new Uint8Array(32).fill(13),

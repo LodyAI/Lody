@@ -274,7 +274,7 @@ it.each(['chromium', 'webkit'] as const)(
       expect((await call(page, 'openBody')).value).toEqual([72, 105]);
       expect((await call(page, 'revoke')).ok).toBe(true);
       expect((await call(page, 'refresh')).ok).toBe(true);
-      expect(record(await call(page, 'ledger')).length).toBe(5);
+      expect(record(await call(page, 'ledger')).length).toBe(6);
       expect((await call(page, 'seal')).ok).toBe(false);
       expect((await call(page, 'rpc')).ok).toBe(false);
       const events = (await call(page, 'events')).value;

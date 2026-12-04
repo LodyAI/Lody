@@ -1064,6 +1064,53 @@ void test('binding is immutable, retained reopen asks only for a suffix, and cor
   })
 })
 
+void test('a retained origin from a newer Lody halts as upgrade-required instead of rebuilding the cache', async (t) => {
+  const directory = await fixture(t)
+  let saved
+  let records
+  await execute(
+    Effect.gen(function* () {
+      const owner = yield* ownerWithHost(directory)
+      saved = yield* bind(owner)
+      records = yield* makeRecords(owner.custody, saved, 200)
+      yield* owner.host.open(workspaceId)
+      for (let start = 0; start < records.length; start += 64)
+        yield* owner.host.ingestLedgerRecords(
+          workspaceId,
+          page(records, saved.genesisHashHex, start, Math.min(start + 64, records.length))
+        )
+    })
+  )
+  await execute(
+    Effect.gen(function* () {
+      const { host } = yield* ownerWithHost(directory)
+      assert.equal((yield* host.open(workspaceId)).length, 200)
+    })
+  )
+  const before = historyDb(directory, (db) => db.prepare('SELECT name, origin FROM cache').get())
+  const origin = JSON.parse(before.origin)
+  const bytes = Buffer.from(origin.stateHex, 'hex')
+  const versionAt = bytes[0] === 0x98 ? 2 : 1
+  assert.equal(bytes[versionAt], 7)
+  bytes[versionAt] = 8
+  historyDb(directory, (db) =>
+    db
+      .prepare('UPDATE cache SET origin=?')
+      .run(JSON.stringify({ ...origin, stateHex: bytes.toString('hex') }))
+  )
+  for (let attempt = 0; attempt < 2; attempt++)
+    await execute(
+      Effect.gen(function* () {
+        const { host } = yield* ownerWithHost(directory)
+        const opened = yield* Effect.result(host.open(workspaceId))
+        assert.equal(opened.failure?.code, 'upgrade-required')
+      })
+    )
+  const after = historyDb(directory, (db) => db.prepare('SELECT name, origin FROM cache').get())
+  assert.equal(after.name, before.name)
+  await readFile(join(directory, 'workspaces', workspaceId, before.name))
+})
+
 void test('a remote machine offer reports non-HTTPS endpoints as bad input before signing', async (t) => {
   const directory = await fixture(t)
   await execute(

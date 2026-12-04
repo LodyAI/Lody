@@ -119,7 +119,11 @@ const fixture = Effect.fnUntraced(function* () {
         checkpoint: { head: hashRecordBytes(records.at(-1)!), length: records.length },
       })
     );
-  records.push((yield* withInitialDeclaration(view(), owner.deviceId, owner.ledgerSigner)).record);
+  records.push(
+    new Uint8Array(
+      (yield* withInitialDeclaration(view(), owner.deviceId, owner.ledgerSigner)).record
+    )
+  );
   const remote = LedgerLog.of({
     read: () =>
       Effect.sync(() => ({
