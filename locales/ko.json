@@ -5072,6 +5072,7 @@
   "commands.session.cycleProvider": "ACP 프로바이더 순환 전환",
   "commands.session.cycleModel": "모델 순환 전환",
   "commands.session.cycleThinkEffort": "사고 강도 순환 전환",
+  "commands.session.sendSteer": "보내고 방향 조정",
   "commands.mention.toggleSessionProjectScope": "세션 멘션 프로젝트 범위 전환",
   "commands.nav.back": "뒤로",
   "commands.nav.forward": "앞으로",

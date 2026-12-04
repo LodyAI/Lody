@@ -5072,6 +5072,7 @@
   "commands.session.cycleProvider": "循環切換 ACP Provider",
   "commands.session.cycleModel": "循環切換模型",
   "commands.session.cycleThinkEffort": "循環切換思考深度",
+  "commands.session.sendSteer": "傳送並引導",
   "commands.mention.toggleSessionProjectScope": "切換工作階段提及的專案範圍",
   "commands.nav.back": "返回",
   "commands.nav.forward": "前進",

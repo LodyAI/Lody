@@ -5072,6 +5072,7 @@
   "commands.session.cycleProvider": "ACP プロバイダーを切り替え",
   "commands.session.cycleModel": "モデルを切り替え",
   "commands.session.cycleThinkEffort": "思考レベルを切り替え",
+  "commands.session.sendSteer": "送信して誘導",
   "commands.mention.toggleSessionProjectScope": "セッションメンションのプロジェクト範囲を切り替え",
   "commands.nav.back": "戻る",
   "commands.nav.forward": "進む",
