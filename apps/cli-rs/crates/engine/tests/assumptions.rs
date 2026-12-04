@@ -481,6 +481,98 @@ fn data_plane_sync_port_round_trips_doc_and_flock_deltas_persistently() {
     );
 }
 
+#[test]
+fn data_plane_registers_local_machine_meta_and_presence_snapshot() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use lody_ports::{DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, LocalMachineRegistration};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = WorkspaceId("lw_3651e187a7ca4e9ab31d8aba2a9557be".to_string());
+    let mid = MachineId("8e409839-b456-494e-ab40-7a2bb4030359".to_string());
+    let hub = LoroEngineHub::open_dir(tmp.path(), mid.clone()).unwrap();
+
+    let reg = LocalMachineRegistration {
+        machine_id: mid.0.clone(),
+        machine_name: "Test-Studio.local".to_string(),
+        owner_user_id: "local:7e004c78bb984f7d8a63f42a9abe21fa".to_string(),
+        cli_version: "0.113.1".to_string(),
+        os: "darwin".to_string(),
+    };
+    hub.register_local_machine(&ws, &reg).unwrap();
+
+    let exported = hub
+        .export_room_delta(&ws, &DataPlaneRoom::Meta, None)
+        .unwrap();
+    let Some(DataPlaneDelta::FlockJson { bundle }) = exported.payload else {
+        panic!("expected meta flock bundle after register_local_machine");
+    };
+    let parsed_bundle: flock::ExportBundle = serde_json::from_value(bundle).unwrap();
+    let mut follower = flock::Flock::create_v2_native("renderer-peer").unwrap();
+    follower.import_json(parsed_bundle).unwrap();
+    let room_id = format!("machine-{}", mid.0);
+    assert_eq!(
+        follower.get(vec![serde_json::json!("e"), serde_json::json!(&room_id)]),
+        Some(serde_json::json!(true))
+    );
+    assert_eq!(
+        follower.get(vec![
+            serde_json::json!("m"),
+            serde_json::json!(&room_id),
+            serde_json::json!("name"),
+        ]),
+        Some(serde_json::json!("Test-Studio.local"))
+    );
+    assert_eq!(
+        follower.get(vec![
+            serde_json::json!("m"),
+            serde_json::json!(&room_id),
+            serde_json::json!("ownerUserId"),
+        ]),
+        Some(serde_json::json!("local:7e004c78bb984f7d8a63f42a9abe21fa"))
+    );
+
+    let renamed = LocalMachineRegistration {
+        machine_name: "Should-Not-Overwrite".to_string(),
+        ..reg
+    };
+    hub.register_local_machine(&ws, &renamed).unwrap();
+    let still_name = hub
+        .flock_get_optional(
+            &ws,
+            &loro_repo_engine::RoomKey::meta(),
+            &["m", &room_id, "name"],
+        )
+        .unwrap();
+    assert_eq!(still_name, Some(serde_json::json!("Test-Studio.local")));
+
+    let instance_id = "11111111-2222-4333-8444-555555555555";
+    let presence_b64 = hub
+        .encode_local_machine_presence(&mid.0, instance_id, 1_785_933_073_799)
+        .unwrap()
+        .expect("presence payload");
+    let raw = STANDARD.decode(&presence_b64).unwrap();
+    let receiver = loro::awareness::EphemeralStore::new(90_000);
+    receiver.apply(&raw).unwrap();
+    let key = format!("machine:{}:{instance_id}", mid.0);
+    let state = receiver.get(&key).expect("machine presence entry");
+    let loro::LoroValue::Map(map) = state else {
+        panic!("expected LoroValue::Map for presence state");
+    };
+    assert_eq!(
+        map.get("kind"),
+        Some(&loro::LoroValue::String("machine".into()))
+    );
+    assert_eq!(
+        map.get("machineId"),
+        Some(&loro::LoroValue::String(mid.0.into()))
+    );
+    assert_eq!(
+        map.get("updatedAt"),
+        Some(&loro::LoroValue::I64(1_785_933_073_799))
+    );
+}
+
 fn hex_encode_32(bytes: &[u8; 32]) -> String {
     let mut out = String::with_capacity(64);
     for b in bytes {

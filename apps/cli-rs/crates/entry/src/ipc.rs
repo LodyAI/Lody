@@ -5,9 +5,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService, BranchListQuery, BrowseDirectoryQuery,
-    CustomCommandSpec, HistoryBlock, HistoryTurnRecord, LocalProjectId, PermissionDecision,
-    PortError, PortErrorKind, PortResult, SessionId, TurnId, TurnTerminalOutcome, UserId,
-    VerifiedPrincipal, WorkspaceId,
+    CustomCommandSpec, HistoryBlock, HistoryTurnRecord, LocalMachineRegistration, LocalProjectId,
+    PermissionDecision, PortError, PortErrorKind, PortResult, SessionId, TurnId,
+    TurnTerminalOutcome, UserId, VerifiedPrincipal, WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1748,6 +1748,97 @@ fn derive_local_hex_id(domain: &str, seed: &str) -> String {
 }
 
 #[cfg(unix)]
+fn resolve_host_os_name() -> String {
+    match std::env::consts::OS {
+        "macos" => "darwin".to_string(),
+        "windows" => "win32".to_string(),
+        other => other.to_string(),
+    }
+}
+
+#[cfg(unix)]
+fn resolve_local_machine_name(fallback: &str) -> String {
+    if let Ok(output) = std::process::Command::new("hostname").output()
+        && output.status.success()
+    {
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !text.is_empty() {
+            return text;
+        }
+    }
+    fallback.to_string()
+}
+
+#[cfg(unix)]
+fn read_local_machine_data_plane_config(
+    catalog_path: &Path,
+    machine_id: &str,
+    cli_version: &str,
+    default_user_id: &str,
+    default_machine_name: &str,
+) -> crate::data_plane::LocalMachineDataPlaneConfig {
+    let mut owner_user_id = default_user_id.to_string();
+    let mut machine_name = default_machine_name.to_string();
+    let mut workspace_owners = BTreeMap::new();
+
+    if let Ok(raw) = fs::read_to_string(catalog_path)
+        && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+    {
+        if let Some(uid) = parsed
+            .pointer("/identity/userId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            owner_user_id = uid.to_string();
+        }
+        if let Some(mname) = parsed
+            .pointer("/machine/machineName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            machine_name = mname.to_string();
+        }
+        if let Some(workspaces) = parsed.get("workspaces").and_then(Value::as_array) {
+            for ws in workspaces {
+                let state = ws.get("state").and_then(Value::as_str).unwrap_or("active");
+                if state == "archived" {
+                    continue;
+                }
+                let Some(ws_id) = ws
+                    .get("workspaceId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let ws_owner = ws
+                    .pointer("/accessSnapshot/ownerUserId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&owner_user_id)
+                    .to_string();
+                workspace_owners.insert(ws_id.to_string(), ws_owner);
+            }
+        }
+    }
+
+    crate::data_plane::LocalMachineDataPlaneConfig {
+        registration: LocalMachineRegistration {
+            machine_id: machine_id.to_string(),
+            machine_name,
+            owner_user_id,
+            cli_version: cli_version.to_string(),
+            os: resolve_host_os_name(),
+        },
+        workspace_owners,
+    }
+}
+
+#[cfg(unix)]
 pub async fn serve_local_daemon(
     data_dir: &Path,
     home_dir: &Path,
@@ -1840,27 +1931,14 @@ pub async fn serve_local_daemon_with_data_plane(
     )
     .await?;
 
-    let (dp_path, dp_task) = if let Some(sync_port) = data_plane {
-        let (path, task) = crate::data_plane::start_local_loro_data_plane_server(
-            data_dir,
-            namespace,
-            token.clone(),
-            sync_port,
-            Arc::clone(&shutdown),
-        )
-        .await?;
-        (Some(path), Some(task))
-    } else {
-        (None, None)
-    };
-
+    let default_user_id = format!(
+        "local:{}",
+        derive_local_hex_id("lody/local-user-id/v1", &machine_id)
+    );
+    let default_machine_name = resolve_local_machine_name(&machine_id);
     let catalog_path = data_dir.join("workspace-catalog.json");
     if !catalog_path.exists() {
         let now_ms = current_epoch_ms();
-        let local_user_id = format!(
-            "local:{}",
-            derive_local_hex_id("lody/local-user-id/v1", &machine_id)
-        );
         let local_workspace_id = format!(
             "lw_{}",
             derive_local_hex_id("lody/local-workspace-id/v1", &machine_id)
@@ -1869,10 +1947,11 @@ pub async fn serve_local_daemon_with_data_plane(
         let default_catalog = json!({
             "version": 1,
             "identity": {
-                "userId": local_user_id
+                "userId": default_user_id
             },
             "machine": {
-                "machineId": machine_id
+                "machineId": machine_id,
+                "machineName": default_machine_name
             },
             "workspaces": [
                 {
@@ -1885,7 +1964,12 @@ pub async fn serve_local_daemon_with_data_plane(
                     "cachedAt": now_ms,
                     "machine": {
                         "machineId": machine_id,
+                        "machineName": default_machine_name,
                         "cachedAt": now_ms
+                    },
+                    "accessSnapshot": {
+                        "ownerUserId": default_user_id,
+                        "verifiedAt": "2026-11-22T00:00:00.000Z"
                     }
                 }
             ],
@@ -1898,6 +1982,29 @@ pub async fn serve_local_daemon_with_data_plane(
             let _ = fs::rename(&tmp_catalog, &catalog_path);
         }
     }
+
+    let local_machine_cfg = read_local_machine_data_plane_config(
+        &catalog_path,
+        &machine_id,
+        version,
+        &default_user_id,
+        &default_machine_name,
+    );
+
+    let (dp_path, dp_task) = if let Some(sync_port) = data_plane {
+        let (path, task) = crate::data_plane::start_local_loro_data_plane_server_with_machine(
+            data_dir,
+            namespace,
+            token.clone(),
+            sync_port,
+            Some(local_machine_cfg),
+            Arc::clone(&shutdown),
+        )
+        .await?;
+        (Some(path), Some(task))
+    } else {
+        (None, None)
+    };
 
     let meta = DaemonRunMetadata {
         pid: my_pid,

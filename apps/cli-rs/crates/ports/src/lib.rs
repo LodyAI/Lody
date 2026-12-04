@@ -17,14 +17,14 @@ pub use backend::{
 };
 pub use data_plane::{
     DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult, EnginePort,
-    EpochKeyMaterial, HistoryBlock, HistoryPort, HistoryTurnRecord, MAX_SCHEDULE_PROMPT_BYTES,
-    MachineSignTurnRequest, MachineSignedTurnIntent, QueuedDraftItem, ScheduleDestination,
-    ScheduleEditPatch, ScheduleMisfirePolicy, ScheduleOverlapPolicy, ScheduleProposalInput,
-    ScheduleProposalOutcome, ScheduleRecord, ScheduleRepoPort, ScheduleRetryPolicy,
-    SessionMetaSnapshot, SessionPullRequestLink, SessionRunStatus, TurnTerminalOutcome,
-    UnavailableScheduleRepo, WorkspaceRemoteSyncConfig, WorkspaceRemoteSyncHealth,
-    WorkspaceRemoteSyncOutcome, validate_schedule_identifier, validate_schedule_prompt,
-    validate_schedule_rule, validate_schedule_title,
+    EpochKeyMaterial, HistoryBlock, HistoryPort, HistoryTurnRecord, LocalMachineRegistration,
+    MAX_SCHEDULE_PROMPT_BYTES, MachineSignTurnRequest, MachineSignedTurnIntent, QueuedDraftItem,
+    ScheduleDestination, ScheduleEditPatch, ScheduleMisfirePolicy, ScheduleOverlapPolicy,
+    ScheduleProposalInput, ScheduleProposalOutcome, ScheduleRecord, ScheduleRepoPort,
+    ScheduleRetryPolicy, SessionMetaSnapshot, SessionPullRequestLink, SessionRunStatus,
+    TurnTerminalOutcome, UnavailableScheduleRepo, WorkspaceRemoteSyncConfig,
+    WorkspaceRemoteSyncHealth, WorkspaceRemoteSyncOutcome, validate_schedule_identifier,
+    validate_schedule_prompt, validate_schedule_rule, validate_schedule_title,
 };
 pub use error::{PortError, PortErrorKind, PortResult};
 pub use execution::{

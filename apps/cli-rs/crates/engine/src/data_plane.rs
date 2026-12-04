@@ -1,15 +1,64 @@
-use crate::hub::{LoroEngineHub, map_v2_err};
+use crate::hub::{LoroEngineHub, flock_key, map_v2_err, value_to_wire};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use flock::{ExportBundle, Flock, Hlc, VersionVector as FlockVersionVector};
 use lody_ports::{
-    DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult, PortError,
-    PortErrorKind, PortResult, WorkspaceId,
+    DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
+    LocalMachineRegistration, PortError, PortErrorKind, PortResult, WorkspaceId,
 };
-use loro::{ExportMode, LoroDoc, VersionVector as LoroVersionVector};
+use loro::awareness::EphemeralStore;
+use loro::{ExportMode, LoroDoc, LoroValue, VersionVector as LoroVersionVector};
 use loro_repo_engine::{ClientRequest, RoomKey, RpcResult};
+use loro_repo_types::FlockOp;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
+
+const LODY_PRESENCE_TTL_MS: i64 = 90_000;
+
+fn encode_uri_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        let unreserved = byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+            );
+        if unreserved {
+            out.push(*byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn default_machine_protocol_capabilities() -> Value {
+    json!({
+        "machineIdentityRestore": 1,
+        "codeCollabAllChangesScope": 1,
+        "codeCollabDiffBlobs": 1,
+        "sessionLiveActivity": 1,
+        "machineDiskStatus": 1,
+        "managedDaemonUpdates": 1,
+        "sessionInputWithdraw": 1,
+        "sessionInputAcceptance": 1,
+        "sessionInputDispatch": 1,
+        "sessionHistory": 4,
+        "sessionHistoryIncremental": 1,
+        "projectFolderSelection": 1,
+        "projectFileRoots": 1,
+        "localProjectBranchListing": 1,
+        "localProjectCreateDirectory": 1,
+        "localProjectRemoval": 1,
+        "localFileResources": 1,
+        "sessionDirectoryListing": 1,
+        "schedules": 3,
+        "terminalNotifications": 1,
+        "sessionCollaborationControl": 1,
+    })
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -243,5 +292,105 @@ impl DataPlaneSyncPort for LoroEngineHub {
                 "data-plane payload kind does not match room scope",
             )),
         }
+    }
+
+    fn register_local_machine(
+        &self,
+        workspace_id: &WorkspaceId,
+        registration: &LocalMachineRegistration,
+    ) -> PortResult<()> {
+        let meta_room = RoomKey::meta();
+        self.ensure_room(workspace_id, &meta_room, BTreeMap::new())?;
+
+        let machine_room_id = format!("machine-{}", registration.machine_id);
+        let existing_name = self
+            .flock_get_optional(workspace_id, &meta_room, &["m", &machine_room_id, "name"])?
+            .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty());
+        let registered_name = existing_name.unwrap_or_else(|| registration.machine_name.clone());
+
+        let existing_sessions = self
+            .flock_get_optional(
+                workspace_id,
+                &meta_room,
+                &["m", &machine_room_id, "sessions"],
+            )?
+            .filter(Value::is_array)
+            .unwrap_or_else(|| json!([]));
+
+        let fields: [(&str, Value); 8] = [
+            ("id", json!(registration.machine_id)),
+            ("name", json!(registered_name)),
+            ("ownerUserId", json!(registration.owner_user_id)),
+            ("hostType", json!("user")),
+            ("cliVersion", json!(registration.cli_version)),
+            ("os", json!(registration.os)),
+            ("sessions", existing_sessions),
+            (
+                "protocolCapabilities",
+                default_machine_protocol_capabilities(),
+            ),
+        ];
+
+        let mut ops = Vec::with_capacity(fields.len() + 1);
+        ops.push(FlockOp::Put {
+            key: flock_key(&["e", &machine_room_id]),
+            value: value_to_wire(&json!(true))?,
+        });
+        for (field, val) in fields {
+            ops.push(FlockOp::Put {
+                key: flock_key(&["m", &machine_room_id, field]),
+                value: value_to_wire(&val)?,
+            });
+        }
+
+        let _ = self.execute(ClientRequest::FlockBatch {
+            namespace: workspace_id.0.clone(),
+            room: meta_room,
+            ops,
+            precondition: None,
+            writer: None,
+        })?;
+
+        self.ensure_room(
+            workspace_id,
+            &RoomKey::doc(machine_room_id),
+            BTreeMap::new(),
+        )?;
+        let machine_flock_id = format!("{}:mf:{}", workspace_id.0, registration.machine_id);
+        self.ensure_room(
+            workspace_id,
+            &RoomKey::flock(machine_flock_id),
+            BTreeMap::new(),
+        )?;
+        Ok(())
+    }
+
+    fn encode_local_machine_presence(
+        &self,
+        machine_id: &str,
+        instance_id: &str,
+        now_ms: u64,
+    ) -> PortResult<Option<String>> {
+        let store = EphemeralStore::new(LODY_PRESENCE_TTL_MS);
+        let key = format!(
+            "machine:{}:{}",
+            encode_uri_component(machine_id),
+            encode_uri_component(instance_id)
+        );
+        let mut entry = HashMap::new();
+        entry.insert("kind", LoroValue::String("machine".into()));
+        entry.insert("machineId", LoroValue::String(machine_id.into()));
+        entry.insert("instanceId", LoroValue::String(instance_id.into()));
+        entry.insert(
+            "updatedAt",
+            LoroValue::I64(i64::try_from(now_ms).unwrap_or(i64::MAX)),
+        );
+        store.set(&key, LoroValue::from(entry));
+        let bytes = store.encode_all();
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(STANDARD.encode(bytes)))
     }
 }

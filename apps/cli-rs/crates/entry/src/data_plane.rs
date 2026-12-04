@@ -1,17 +1,18 @@
 use lody_app::{
-    DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, PortError, PortErrorKind, PortResult,
-    WorkspaceId,
+    DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, LocalMachineRegistration, PortError,
+    PortErrorKind, PortResult, WorkspaceId,
 };
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use sha2::{Digest, Sha256};
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Notify, mpsc};
 
@@ -23,6 +24,55 @@ pub const LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE: &str = "payload_too_large";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_MAX_BYTES: usize = 1024;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const PRESENCE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone)]
+pub struct LocalMachineDataPlaneConfig {
+    pub registration: LocalMachineRegistration,
+    pub workspace_owners: BTreeMap<String, String>,
+}
+
+fn current_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn generate_presence_instance_id(machine_id: &str) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seed = format!(
+        "lody-presence-instance:{machine_id}:{}:{nanos}",
+        std::process::id()
+    );
+    let digest = Sha256::digest(seed.as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15],
+    )
+}
 
 fn constant_time_eq(left: &str, right: &str) -> bool {
     let a = left.as_bytes();
@@ -71,19 +121,149 @@ struct ChunkAssembly {
 
 struct DataPlaneHub {
     sync_port: Arc<dyn DataPlaneSyncPort>,
+    local_machine: Option<LocalMachineDataPlaneConfig>,
+    presence_instance_id: Option<String>,
+    registered_workspaces: Mutex<BTreeSet<String>>,
+    presence_receivers: Mutex<BTreeMap<(u64, String), mpsc::UnboundedSender<String>>>,
     rooms: Mutex<BTreeMap<(String, DataPlaneRoom), Vec<PeerSubscription>>>,
     connections: Mutex<BTreeMap<u64, mpsc::UnboundedSender<String>>>,
     transfer_seq: AtomicU64,
 }
 
 impl DataPlaneHub {
-    fn new(sync_port: Arc<dyn DataPlaneSyncPort>) -> Arc<Self> {
+    fn new(
+        sync_port: Arc<dyn DataPlaneSyncPort>,
+        local_machine: Option<LocalMachineDataPlaneConfig>,
+    ) -> Arc<Self> {
+        let presence_instance_id = local_machine
+            .as_ref()
+            .map(|cfg| generate_presence_instance_id(&cfg.registration.machine_id));
         Arc::new(Self {
             sync_port,
+            local_machine,
+            presence_instance_id,
+            registered_workspaces: Mutex::new(BTreeSet::new()),
+            presence_receivers: Mutex::new(BTreeMap::new()),
             rooms: Mutex::new(BTreeMap::new()),
             connections: Mutex::new(BTreeMap::new()),
             transfer_seq: AtomicU64::new(1),
         })
+    }
+
+    fn registration_for_workspace(&self, workspace_id: &str) -> Option<LocalMachineRegistration> {
+        let cfg = self.local_machine.as_ref()?;
+        let mut reg = cfg.registration.clone();
+        if let Some(owner) = cfg.workspace_owners.get(workspace_id) {
+            reg.owner_user_id = owner.clone();
+        }
+        Some(reg)
+    }
+
+    async fn ensure_workspace_registered(&self, workspace_id: &str) {
+        let already = self
+            .registered_workspaces
+            .lock()
+            .expect("dp reg lock")
+            .contains(workspace_id);
+        if already {
+            return;
+        }
+        let Some(reg) = self.registration_for_workspace(workspace_id) else {
+            return;
+        };
+        let sync_port = Arc::clone(&self.sync_port);
+        let ws = WorkspaceId(workspace_id.to_string());
+        let ok = tokio::task::spawn_blocking(move || sync_port.register_local_machine(&ws, &reg))
+            .await
+            .map(|r| r.is_ok())
+            .unwrap_or(false);
+        if ok {
+            self.registered_workspaces
+                .lock()
+                .expect("dp reg lock")
+                .insert(workspace_id.to_string());
+        }
+    }
+
+    fn send_presence_now(&self, workspace_id: &str, tx: &mpsc::UnboundedSender<String>) {
+        let (Some(cfg), Some(instance_id)) = (&self.local_machine, &self.presence_instance_id)
+        else {
+            return;
+        };
+        if let Ok(Some(data_b64)) = self.sync_port.encode_local_machine_presence(
+            &cfg.registration.machine_id,
+            instance_id,
+            current_epoch_ms(),
+        ) {
+            send_json(
+                tx,
+                &json!({
+                    "type": "presence",
+                    "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+                    "workspaceId": workspace_id,
+                    "dataBase64": data_b64,
+                }),
+            );
+        }
+    }
+
+    fn register_presence_receiver(
+        &self,
+        conn_id: u64,
+        workspace_id: &str,
+        tx: &mpsc::UnboundedSender<String>,
+        force_push: bool,
+    ) {
+        if self.local_machine.is_none() || self.presence_instance_id.is_none() {
+            return;
+        }
+        let key = (conn_id, workspace_id.to_string());
+        let is_new = {
+            let mut map = self.presence_receivers.lock().expect("dp presence lock");
+            if let std::collections::btree_map::Entry::Vacant(e) = map.entry(key) {
+                e.insert(tx.clone());
+                true
+            } else {
+                false
+            }
+        };
+        if is_new || force_push {
+            self.send_presence_now(workspace_id, tx);
+        }
+    }
+
+    fn broadcast_presence_heartbeat(&self) {
+        let (Some(cfg), Some(instance_id)) = (&self.local_machine, &self.presence_instance_id)
+        else {
+            return;
+        };
+        let targets: Vec<(String, mpsc::UnboundedSender<String>)> = {
+            let map = self.presence_receivers.lock().expect("dp presence lock");
+            map.iter()
+                .map(|((_, ws), tx)| (ws.clone(), tx.clone()))
+                .collect()
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let Ok(Some(data_b64)) = self.sync_port.encode_local_machine_presence(
+            &cfg.registration.machine_id,
+            instance_id,
+            current_epoch_ms(),
+        ) else {
+            return;
+        };
+        for (workspace_id, tx) in targets {
+            send_json(
+                &tx,
+                &json!({
+                    "type": "presence",
+                    "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+                    "workspaceId": workspace_id,
+                    "dataBase64": data_b64,
+                }),
+            );
+        }
     }
 
     fn next_transfer_id(&self) -> String {
@@ -103,6 +283,10 @@ impl DataPlaneHub {
             .lock()
             .expect("dp conn lock")
             .remove(&conn_id);
+        self.presence_receivers
+            .lock()
+            .expect("dp presence lock")
+            .retain(|(id, _), _| *id != conn_id);
         let mut rooms = self.rooms.lock().expect("dp rooms lock");
         rooms.retain(|_, subs| {
             subs.retain(|s| s.conn_id != conn_id);
@@ -383,6 +567,19 @@ async fn handle_client_line(
         return;
     }
     let msg_type = msg.get("type").and_then(Value::as_str).unwrap_or("");
+    if msg_type != "ping"
+        && let Some(workspace_id) = msg.get("workspaceId").and_then(Value::as_str)
+        && !workspace_id.is_empty()
+    {
+        let force_presence_push = msg_type == "join"
+            && msg
+                .get("room")
+                .and_then(|r| r.get("scope"))
+                .and_then(Value::as_str)
+                == Some("meta");
+        hub.ensure_workspace_registered(workspace_id).await;
+        hub.register_presence_receiver(conn_id, workspace_id, tx, force_presence_push);
+    }
     match msg_type {
         "ping" => {
             send_json(
@@ -764,6 +961,21 @@ pub async fn start_local_loro_data_plane_server(
     sync_port: Arc<dyn DataPlaneSyncPort>,
     shutdown: Arc<Notify>,
 ) -> PortResult<(PathBuf, tokio::task::JoinHandle<()>)> {
+    start_local_loro_data_plane_server_with_machine(
+        data_dir, namespace, token, sync_port, None, shutdown,
+    )
+    .await
+}
+
+#[cfg(unix)]
+pub async fn start_local_loro_data_plane_server_with_machine(
+    data_dir: &Path,
+    namespace: &str,
+    token: String,
+    sync_port: Arc<dyn DataPlaneSyncPort>,
+    local_machine: Option<LocalMachineDataPlaneConfig>,
+    shutdown: Arc<Notify>,
+) -> PortResult<(PathBuf, tokio::task::JoinHandle<()>)> {
     use std::os::unix::fs::PermissionsExt;
     use tokio::net::UnixListener;
 
@@ -774,9 +986,32 @@ pub async fn start_local_loro_data_plane_server(
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
     let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600));
 
-    let hub = DataPlaneHub::new(sync_port);
+    let initial_workspaces: Vec<String> = local_machine
+        .as_ref()
+        .map(|cfg| cfg.workspace_owners.keys().cloned().collect())
+        .unwrap_or_default();
+    let hub = DataPlaneHub::new(sync_port, local_machine);
+    for ws in &initial_workspaces {
+        hub.ensure_workspace_registered(ws).await;
+    }
+
     let conn_seq = Arc::new(AtomicU64::new(1));
     let sock_for_cleanup = socket_path.clone();
+
+    let heartbeat_hub = Arc::clone(&hub);
+    let heartbeat_shutdown = Arc::clone(&shutdown);
+    let heartbeat_task = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(PRESENCE_HEARTBEAT_INTERVAL);
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = heartbeat_shutdown.notified() => break,
+                _ = ticker.tick() => {
+                    heartbeat_hub.broadcast_presence_heartbeat();
+                }
+            }
+        }
+    });
 
     let handle = tokio::spawn(async move {
         loop {
@@ -871,6 +1106,7 @@ pub async fn start_local_loro_data_plane_server(
                 }
             }
         }
+        let _ = heartbeat_task.await;
         let _ = fs::remove_file(&sock_for_cleanup);
     });
 
@@ -883,6 +1119,21 @@ pub async fn start_local_loro_data_plane_server(
     _namespace: &str,
     _token: String,
     _sync_port: Arc<dyn DataPlaneSyncPort>,
+    _shutdown: Arc<Notify>,
+) -> PortResult<(PathBuf, tokio::task::JoinHandle<()>)> {
+    Err(PortError::new(
+        PortErrorKind::Unavailable,
+        "local Loro data-plane server currently requires Unix domain sockets",
+    ))
+}
+
+#[cfg(not(unix))]
+pub async fn start_local_loro_data_plane_server_with_machine(
+    _data_dir: &Path,
+    _namespace: &str,
+    _token: String,
+    _sync_port: Arc<dyn DataPlaneSyncPort>,
+    _local_machine: Option<LocalMachineDataPlaneConfig>,
     _shutdown: Arc<Notify>,
 ) -> PortResult<(PathBuf, tokio::task::JoinHandle<()>)> {
     Err(PortError::new(

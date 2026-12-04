@@ -574,6 +574,15 @@ pub struct DataPlaneSyncResult {
     pub payload: Option<DataPlaneDelta>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalMachineRegistration {
+    pub machine_id: String,
+    pub machine_name: String,
+    pub owner_user_id: String,
+    pub cli_version: String,
+    pub os: String,
+}
+
 pub trait DataPlaneSyncPort: Send + Sync {
     fn export_room_delta(
         &self,
@@ -588,4 +597,21 @@ pub trait DataPlaneSyncPort: Send + Sync {
         room: &DataPlaneRoom,
         payload: DataPlaneDelta,
     ) -> PortResult<Option<String>>;
+
+    fn register_local_machine(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _registration: &LocalMachineRegistration,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+
+    fn encode_local_machine_presence(
+        &self,
+        _machine_id: &str,
+        _instance_id: &str,
+        _now_ms: u64,
+    ) -> PortResult<Option<String>> {
+        Ok(None)
+    }
 }
