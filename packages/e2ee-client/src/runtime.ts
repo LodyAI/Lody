@@ -323,6 +323,9 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
       writeEpoch,
       hasDeviceCredential: true,
       continuityPending: false,
+      ...('upgradeRequired' in current && typeof current.upgradeRequired === 'number'
+        ? { upgradeRequiredAt: current.upgradeRequired }
+        : {}),
     };
   });
   const hasKey = Effect.fnUntraced(function* (session: Session) {

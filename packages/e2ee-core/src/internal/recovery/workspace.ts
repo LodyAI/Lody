@@ -12,8 +12,12 @@ import {
   type LedgerView,
 } from '../ledger';
 import { prepareDeviceAdmission, prepareLedgerCommand } from '../ledger/admission';
-import { decodeRecord, isCheckpointPosition } from '../ledger/records';
-import { appendDueCheckpoint, isCheckpointRecord } from '../submission/checkpoint';
+import { decodeRecord } from '../ledger/records';
+import {
+  appendDueCheckpoint,
+  isWriterPrefixDue,
+  isWriterPrefixRecord,
+} from '../submission/checkpoint';
 import { historicalContentIdentity } from '../ledger/replay';
 import { signLedgerRecord } from '../ledger/signing';
 import type { DeviceSigner } from '../foundation/signing';
@@ -196,7 +200,7 @@ export const makeWorkspaceRecovery = Effect.fnUntraced(function* (input: Workspa
     signer: DeviceKeySigner,
     send: (record: Uint8Array) => Effect.Effect<RecoverySubmitResult, unknown>
   ): Effect.Effect<LedgerView, unknown> =>
-    isCheckpointPosition(seen.length)
+    isWriterPrefixDue(seen)
       ? appendDueCheckpoint(
           current,
           signer,
@@ -204,7 +208,7 @@ export const makeWorkspaceRecovery = Effect.fnUntraced(function* (input: Workspa
             send(record).pipe(
               Effect.flatMap((result) =>
                 result.outcome === 'Pending' ||
-                !(bytesEqual(result.record, record) || isCheckpointRecord(result.record))
+                !(bytesEqual(result.record, record) || isWriterPrefixRecord(result.record))
                   ? Effect.fail(vaultError('pending'))
                   : Effect.void
               )

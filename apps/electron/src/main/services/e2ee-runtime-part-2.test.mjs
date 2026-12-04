@@ -661,7 +661,12 @@ void test('a snapshot-joined desktop installs only the current epoch and derives
             Layer.succeed(LedgerViewSource, { current: () => Effect.succeed(view) }),
             Layer.succeed(LedgerPinStore, {
               read: () => Effect.succeed(null),
-              write: () => Effect.void
+              write: () => Effect.void,
+              upgradeRequired: {
+                read: () => Effect.succeed(null),
+                record: () => Effect.void,
+                clear: () => Effect.void
+              }
             })
           )
         )
@@ -984,7 +989,12 @@ for (const source of ['staging', 'temporary-io'])
           Layer.succeed(LedgerViewSource, { current: () => Effect.succeed(view) }),
           Layer.succeed(LedgerPinStore, {
             read: () => Effect.succeed(null),
-            write: () => Effect.void
+            write: () => Effect.void,
+            upgradeRequired: {
+              read: () => Effect.succeed(null),
+              record: () => Effect.void,
+              clear: () => Effect.void
+            }
           })
         )
         const keys = Context.get(

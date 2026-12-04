@@ -151,6 +151,22 @@ export class LedgerPinStore extends Context.Service<
         next: Uint8Array
       ): Effect.Effect<boolean, LocalStoreError>;
     };
+    /**
+     * Durable `upgrade-required` stop: the position of a genuine capability declaration
+     * this code does not support. While set, `VerifiedLedger.current()` refuses, so no
+     * workflow or host authorizes anything, even from an older verified view (a device
+     * revoked after the declaration still looks active there). It survives restarts and
+     * cache rebuilds and is cleared only once a verified view extends past it (an upgraded
+     * client). Never reset it from remote hints.
+     */
+    readonly upgradeRequired: {
+      /** The recorded position, or `null` when verification never stopped; failure is never absence. */
+      read(): Effect.Effect<number | null, LocalStoreError>;
+      /** Persist the stop; an existing earlier position is kept. Success follows durable readback. */
+      record(position: number): Effect.Effect<void, LocalStoreError>;
+      /** Remove the stop; only after a verified view extends past it. */
+      clear(): Effect.Effect<void, LocalStoreError>;
+    };
   }
 >()('@lody/e2ee-core/LedgerPinStore') {}
 

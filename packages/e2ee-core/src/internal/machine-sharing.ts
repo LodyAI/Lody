@@ -573,6 +573,8 @@ export type MachineExecutionDecision =
         | 'project-not-shared'
         | 'invalid-project';
     };
+/** Device kinds that may request machine execution (allowlist; a target must be a `machine`). */
+const EXECUTION_REQUESTER_KINDS: ReadonlySet<string> = new Set(['personal', 'machine']);
 /** Pure execution gate. All current/future qualified members may use explicitly shared machines/projects.
  * Recovery/Guest never execute; same-owner execution needs no sharing policy. Each later action must call again
  * with the newest verified policy/ledger. Host freshness, actual project resolution and durable-start deduplication remain mandatory. */
@@ -598,6 +600,10 @@ export function authorizeMachineExecution(input: {
   if (!permissions.success.mayWriteDocument) return deny('requester-ineligible');
   const state = input.ledger.inspectState(),
     target = input.target;
+  // Allowlists: only the requester and target kinds this code knows may take part.
+  const requesterKind = state.devices.get(keyId(input.signer.toBytes()))?.kind;
+  if (requesterKind === undefined || !EXECUTION_REQUESTER_KINDS.has(requesterKind))
+    return deny('requester-ineligible');
   const machine = state.devices.get(keyId(target.device.toBytes()));
   const targetPermissions = contentPermissions(input.ledger, target.device);
   if (

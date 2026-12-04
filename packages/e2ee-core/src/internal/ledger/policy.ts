@@ -141,6 +141,11 @@ const id = (value: { toBytes(): Uint8Array }) => keyId(value.toBytes());
 const hex = (bytes: Uint8Array) => keyId(bytes);
 /** Capability codes this verifier implements. Adding one also adds its state and snapshot field. */
 export const SUPPORTED_CAPABILITIES: ReadonlySet<number> = new Set([1, 2]);
+/**
+ * Device kinds that may write documents and seal new content: an allowlist, so a kind a
+ * later capability introduces is refused until this code explicitly supports it.
+ */
+export const CONTENT_WRITER_KINDS: ReadonlySet<string> = new Set(['personal', 'machine']);
 /** Workspace-wide active-device cap after any operation (formats-v1 §4.5). */
 export const MAX_ACTIVE_DEVICES = 4096;
 /** Capability 2 per-membership limits (formats-v1 §4.5). */

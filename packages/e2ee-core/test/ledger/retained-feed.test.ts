@@ -253,6 +253,19 @@ describe('retained ledger feed', () => {
         f.owner.signBytes(snapshotSigningBytes(ok(encodeSnapshotCbor(body)))),
       ])
     );
+    // A future snapshot version (e.g. a SnapshotV8 checkpoint) is a newer client's format.
+    const newerBody = [
+      ...((ok(decodeSnapshotCbor(signed.snapshot)) as CborValue[])[0] as CborValue[]),
+    ];
+    const newerInner = ok(decodeRetainedCbor(newerBody[5])) as CborValue[];
+    newerInner[0] = 8;
+    newerBody[5] = ok(encodeRetainedCbor(newerInner));
+    const newer = ok(
+      encodeSnapshotCbor([
+        newerBody,
+        f.owner.signBytes(snapshotSigningBytes(ok(encodeSnapshotCbor(newerBody)))),
+      ])
+    );
     const badGenesis = new Uint8Array(f.genesisRecord);
     badGenesis[badGenesis.length - 1] ^= 1;
     const saved = ok(exportVerifiedState(f.view())),
@@ -276,6 +289,13 @@ describe('retained ledger feed', () => {
       },
       {
         origin: {
+          kind: 'snapshot' as const,
+          snapshot: { bytes: newer, trust, offset: 'two' },
+        },
+        code: 'upgrade-required',
+      },
+      {
+        origin: {
           kind: 'retained' as const,
           state: { ...saved, bytes: ok(encodeRetainedCbor(root)) },
           offset: 'two',
@@ -285,10 +305,10 @@ describe('retained ledger feed', () => {
     ];
     for (const variant of variants) {
       const directory = mkdtempSync(join(tmpdir(), 'feed-origin-refusal-'));
-      const stores = sqliteLedgerFeedStore({
-        path: join(directory, 'feed.sqlite'),
-        mode: 'create-or-open',
-      }).pipe(Layer.provideMerge(Layer.succeed(WorkspaceScope, { genesis: f.context.genesis })));
+      const stores = Layer.mergeAll(
+        sqliteLedgerFeedStore({ path: join(directory, 'feed.sqlite'), mode: 'create-or-open' }),
+        sqliteLedgerPinStore({ path: join(directory, 'pin.sqlite'), mode: 'create-or-open' })
+      ).pipe(Layer.provideMerge(Layer.succeed(WorkspaceScope, { genesis: f.context.genesis })));
       try {
         await Effect.runPromise(
           Effect.scoped(
@@ -321,6 +341,10 @@ describe('retained ledger feed', () => {
               expect(
                 Result.isFailure(result) && 'code' in result.failure && result.failure.code
               ).toBe(variant.code);
+              // Only `upgrade-required` enters the durable authorization halt (formats-v1 §4.5).
+              expect(
+                (yield* Context.get(ctx, LedgerPinStore).upgradeRequired.read()) !== null
+              ).toBe(variant.code === 'upgrade-required');
               expect((yield* Context.get(ctx, LedgerFeedStore).load(100))?.origin).toEqual(
                 saved.bytes
               );
@@ -1127,6 +1151,11 @@ describe('retained ledger feed', () => {
                     Effect.fail(
                       new LocalStoreError({ store: 'LedgerPinStore', reason: 'storage' })
                     ),
+                  upgradeRequired: {
+                    read: () => Effect.succeed(null),
+                    record: () => Effect.void,
+                    clear: () => Effect.void,
+                  },
                 })
               )
             );

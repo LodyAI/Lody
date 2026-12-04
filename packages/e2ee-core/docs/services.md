@@ -363,6 +363,8 @@ WebKit tests do not replace iOS 16.4 real-device or power-loss acceptance. There
 guarantee against user/browser eviction; loss of persistent identity protection
 must be handled by the host under the approved custody contract.
 
+`LedgerPinStore.upgradeRequired` durably records the position of a genuine capability declaration this code does not support (formats-v1 §4.5 authorization halt). `LedgerFeed.accept` records it, and `VerifiedLedger.current()` then fails `upgrade-required` (even for an older verified view) until an upgraded client verifies a view that extends past it, which clears it. SQLite and IndexedDB keep it beside the bound pin; it is never reset from remote input.
+
 `LedgerPinStore.writeGrace` optionally stores bounded timing-only bytes with atomic compare-and-set and durable readback. SQLite and IndexedDB implement it beside their bound pins; reads return owned copies. Conflicts never mutate the row. Missing/corrupt observations or clock continuity cannot start a new grace on pinned reopen. This journal is neither key material nor ledger/write authority; omission disables retained-key grace.
 
 ## Browser custody and installation

@@ -518,8 +518,11 @@ function claimedSnapshotState(
     const root = yield* array(yield* lift(decodeSnapshotCbor(inputBytes, budget)));
     if (root.length !== 2) return yield* fail('canonical');
     const body = yield* array(root[0]);
+    // A newer envelope version is a newer client's format: halt, never corruption (formats-v1 §4.5).
+    const envelopeVersion = yield* uint(body[0]);
+    if (envelopeVersion > SNAPSHOT_ENVELOPE_VERSION) return yield* fail('upgrade-required');
+    if (envelopeVersion !== SNAPSHOT_ENVELOPE_VERSION) return yield* fail('unknown-version');
     if (body.length !== 6) return yield* fail('canonical');
-    if ((yield* uint(body[0])) !== SNAPSHOT_ENVELOPE_VERSION) return yield* fail('unknown-version');
     if (!bytesEqual(yield* exact(body[1], 32), genesis.toBytes()))
       return yield* fail('wrong-anchor');
     if (

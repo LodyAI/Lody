@@ -622,6 +622,16 @@ interface DecodeValueOptions extends DecodeSnapshotV7Options {
   readonly revalidateKeys: boolean;
 }
 
+/** A higher snapshot or manifest version (e.g. a future SnapshotV8 checkpoint) is a newer
+ * client's format: `upgrade-required`, which halts authorization (formats-v1 §4.5). */
+const snapshotVersion = (v: CborValue | undefined): Res<void> =>
+  Result.flatMap(uintAt(v), (version) =>
+    version > SNAPSHOT_VERSION_V7
+      ? fail('upgrade-required')
+      : version === SNAPSHOT_VERSION_V7
+        ? Result.succeed(undefined)
+        : fail('unknown-version')
+  );
 function decodeSnapshotValue(
   value: CborValue | undefined,
   options: DecodeValueOptions
@@ -629,7 +639,7 @@ function decodeSnapshotValue(
   return Result.gen(function* () {
     if (!Array.isArray(value) || value.length === 0) return yield* fail('canonical');
     const fields: readonly CborValue[] = value;
-    if ((yield* uintAt(fields[0])) !== SNAPSHOT_VERSION_V7) return yield* fail('unknown-version');
+    yield* snapshotVersion(fields[0]);
     if (fields.length !== 18) return yield* fail('canonical');
     const capsValue = fields[6];
     if (!Array.isArray(capsValue)) return yield* fail('canonical');
@@ -873,7 +883,7 @@ function decodeSnapshotValue(
 /**
  * Decode and verify canonical `SnapshotV7` bytes with every §7.1 rule, in order:
  * `upgrade-required` for an unsupported capability (before any table work);
- * `unknown-version` for another snapshot version or suite; `canonical` for
+ * `upgrade-required` for a higher snapshot version, `unknown-version` for a lower one or another suite; `canonical` for
  * ordering, alignment, machine-binding or structural invariant failures;
  * `invalid-key` for a key that fails strict validation or does not match its
  * digests/deviceId; `replay` for a reused component key (§3.3); and
@@ -969,7 +979,7 @@ export function maxSnapshotManifestBytes(budget: number): number {
  * Decode a chunk manifest under a download budget `B` (§7.2 steps 1–2): the
  * response is capped before decoding (`oversize`), then `0 < totalBytes <= B`
  * (`oversize` above the budget), `chunkSize == 2 MiB` and one digest per
- * chunk (`canonical`). Another version is `unknown-version`.
+ * chunk (`canonical`). A higher version is `upgrade-required`, a lower one `unknown-version`.
  */
 export function decodeSnapshotManifestV7(
   bytes: Uint8Array,
@@ -983,7 +993,7 @@ export function decodeSnapshotManifestV7(
       const value = yield* liftCbor(decodeRetainedCbor(bytes));
       if (!Array.isArray(value) || value.length === 0) return yield* fail('canonical');
       const fields: readonly CborValue[] = value;
-      if ((yield* uintAt(fields[0])) !== SNAPSHOT_VERSION_V7) return yield* fail('unknown-version');
+      yield* snapshotVersion(fields[0]);
       if (fields.length !== 5) return yield* fail('canonical');
       const stateDigest = yield* bytesAt(fields[1], 32);
       const totalBytes = yield* uintAt(fields[2]);

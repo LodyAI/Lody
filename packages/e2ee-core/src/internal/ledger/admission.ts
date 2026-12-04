@@ -215,7 +215,8 @@ export function prepareLedgerCommand(
  * Produces a signed genesis record (formats-v1 §4.2). The caller retains the
  * initial key and the signer's seeds durably before publication. No identity
  * generation, backup, publication, endpoint trust or key storage is implied.
- * A new workspace then appends `[9, [1, 2]]` at position 1 (formats-v1 §4.5).
+ * The first writer (the creator, the only device then) appends `[9, [1, 2]]` at
+ * position 1 through `appendDueCheckpoint` (formats-v1 §4.5).
  */
 export const signGenesisRecord = Effect.fnUntraced(function* (input: {
   readonly userId: Bytes.UserId;

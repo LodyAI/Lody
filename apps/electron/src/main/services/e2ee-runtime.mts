@@ -923,7 +923,11 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
         )
         const verifiedContext = yield* Layer.buildWithScope(verifiedLayer, scope)
         const verified = Context.get(verifiedContext, VerifiedLedger)
-        if (!pending((yield* feed.current()).view)) {
+        // A durable upgrade stop still opens the workspace for status and verified reads.
+        if (
+          !pending((yield* feed.current()).view) &&
+          (yield* verified.upgradeRequired()) === null
+        ) {
           const view = yield* verified.current()
           minimumPin = { head: view.head, length: view.length }
         }
@@ -1349,8 +1353,10 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           refreshLedger: () => Effect.void
         })
         sharingOwner = sharing
+        // No outbound intent while halted after `upgrade-required` (formats-v1 §4.5).
         const signIntent = (request: E2eeIntentSigningRequest) =>
-          signExecutionIntent({ ...request, genesis, signer: device }).pipe(
+          verified.current().pipe(
+            Effect.andThen(signExecutionIntent({ ...request, genesis, signer: device })),
             Effect.map((signature) => signature.toBytes())
           )
         const rpc = makeE2eeRpcNative({
@@ -1490,7 +1496,10 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           const saved = yield* Effect.fromResult(exportVerifiedState(state.view))
           const ownDevice = publicState.devices.get(hex(device.publicKey.toBytes()))
           const continuityPending = pending(state.view)
-          if (!continuityPending) yield* verified.current()
+          // A durable upgrade stop survives restarts; nothing is authorized meanwhile, and
+          // status describes the last verified state so the renderer shows "Update Lody".
+          const stopped = (yield* verified.upgradeRequired()) ?? upgradeRequiredAt
+          if (!continuityPending && stopped === undefined) yield* verified.current()
           const checked = continuityPending
             ? Result.fail(new InstalledKeyError({ reason: 'missing-key' }))
             : yield* Effect.result(keys.check(publicState.epoch.number))
@@ -1556,7 +1565,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
               yield* Effect.result(options.bootstrap.deviceCredential(workspaceId))
             ),
             continuityPending,
-            ...(upgradeRequiredAt === undefined ? {} : { upgradeRequiredAt })
+            ...(stopped === undefined ? {} : { upgradeRequiredAt: stopped })
           }
         })
         const ledgerView = Effect.fnUntraced(function* () {
@@ -1682,6 +1691,9 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
               accepted.failure.position !== undefined
             ) {
               upgradeRequiredAt = accepted.failure.position
+              yield* pins.upgradeRequired
+                .record(Math.max(1, accepted.failure.position))
+                .pipe(Effect.mapError(pinFailure))
               return yield* status()
             }
             return yield* accepted.failure

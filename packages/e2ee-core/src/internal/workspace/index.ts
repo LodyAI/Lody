@@ -26,7 +26,7 @@ import { EpochStagingStore } from '../../services/keys';
 import { LedgerViewSourceError } from '../../services/errors';
 import { LedgerSync, LedgerViewSource, type SubmissionResult } from '../../services/ledger';
 import { bytesEqual } from '../foundation/cbor';
-import { isCheckpointRecord } from '../submission/checkpoint';
+import { isWriterPrefixRecord } from '../submission/checkpoint';
 import { DeviceIdentity, WorkspaceScope } from '../../services/workspace';
 export { WorkspaceControl, WorkspaceControlError } from './control';
 export {
@@ -166,9 +166,9 @@ export const recoverySubmitOriginal =
         });
       const resumed = yield* control.resume();
       if (resumed && !bytesEqual(resumed.record, record)) {
-        if (!isCheckpointRecord(resumed.record)) return yield* Effect.fail(mismatch());
+        if (!isWriterPrefixRecord(resumed.record)) return yield* Effect.fail(mismatch());
         yield* control.acknowledge(resumed);
-        if (isCheckpointRecord(record)) return resumed;
+        if (isWriterPrefixRecord(record)) return resumed;
       }
       const result =
         resumed && bytesEqual(resumed.record, record)

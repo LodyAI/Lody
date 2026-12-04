@@ -81,7 +81,62 @@ export const sqliteLedgerPinStore = (options: SqliteFileOptions) =>
           throw fail('corrupt');
         return new Uint8Array(row.blob);
       };
+      const upgradeStop = () => {
+        decode();
+        db.exec(
+          'CREATE TABLE IF NOT EXISTS upgrade_required(id INTEGER PRIMARY KEY CHECK(id=1),position INTEGER NOT NULL)'
+        );
+        const row = db.prepare('SELECT position FROM upgrade_required WHERE id=1').get() as
+          | { position: unknown }
+          | undefined;
+        if (!row) return null;
+        if (
+          typeof row.position !== 'number' ||
+          !Number.isSafeInteger(row.position) ||
+          row.position < 1
+        )
+          throw fail('corrupt');
+        return row.position;
+      };
+      // Every record/clear goes through this instance, so a read once per open suffices.
+      let knownStop: number | null | undefined;
       return LedgerPinStore.of({
+        upgradeRequired: {
+          read: () =>
+            knownStop !== undefined
+              ? Effect.succeed(knownStop)
+              : sql(upgradeStop).pipe(
+                  Effect.tap((stop) =>
+                    Effect.sync(() => {
+                      knownStop = stop;
+                    })
+                  )
+                ),
+          record: (position) =>
+            sql(() =>
+              db
+                .transaction(() => {
+                  if (!Number.isSafeInteger(position) || position < 1) throw fail('corrupt');
+                  const before = upgradeStop();
+                  if (before !== null && before <= position) return;
+                  db.prepare(
+                    'INSERT INTO upgrade_required(id,position) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET position=excluded.position'
+                  ).run(position);
+                  if (upgradeStop() !== position) throw fail('corrupt');
+                })
+                .immediate()
+            ).pipe(Effect.ensuring(Effect.sync(() => (knownStop = undefined)))),
+          clear: () =>
+            sql(() =>
+              db
+                .transaction(() => {
+                  upgradeStop();
+                  db.prepare('DELETE FROM upgrade_required WHERE id=1').run();
+                  if (upgradeStop() !== null) throw fail('corrupt');
+                })
+                .immediate()
+            ).pipe(Effect.ensuring(Effect.sync(() => (knownStop = undefined)))),
+        },
         writeGrace: {
           read: () => sql(observation),
           compareAndSet: (expected, next) =>

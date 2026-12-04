@@ -1307,6 +1307,17 @@ describe('authenticated snapshot migration reproduction', () => {
     expect(comparable(after)).toEqual(comparable(ok(o.verify())));
     expect(comparable(imported)).toEqual(comparable(before));
   });
+  it('reports a newer endorsement envelope or snapshot version as upgrade-required', () => {
+    const o = org(),
+      view = ok(o.verify());
+    for (const edit of [
+      (_snapshot: CborValue[], envelope: CborValue[]) => (envelope[0] = 99),
+      (snapshot: CborValue[]) => (snapshot[0] = 8),
+    ]) {
+      const data = editedSnapshot(view, owner, edit);
+      expect(code(Snapshots.verifyLedgerSnapshot(data))).toBe('upgrade-required');
+    }
+  });
   it('rejects an Admin-signed impossible Owner state', () => {
     const o = org();
     o.append(owner, o.device(phone, 0));
@@ -1433,6 +1444,7 @@ describe('authenticated snapshot migration reproduction', () => {
       code(Snapshots.verifyLedgerSnapshot({ ...data, snapshot: ok(encodeSnapshotCbor(root)) }))
     ).toBe('bad-signature');
     expect((ok(decodeSnapshotCbor(data.proposal.bodyBytes)) as CborValue[])[0]).toBe(7);
+    // Lower versions are unknown; higher ones are a newer client's format (formats-v1 §4.5).
     for (const version of [1, 6, 8])
       expect(
         code(
@@ -1442,7 +1454,7 @@ describe('authenticated snapshot migration reproduction', () => {
             })
           )
         )
-      ).toBe('unknown-version');
+      ).toBe(version > 7 ? 'upgrade-required' : 'unknown-version');
     for (const version of [1, 2, 3, 4, 5, 6, 8])
       expect(
         code(
@@ -1452,7 +1464,7 @@ describe('authenticated snapshot migration reproduction', () => {
             })
           )
         )
-      ).toBe('unknown-version');
+      ).toBe(version > 7 ? 'upgrade-required' : 'unknown-version');
     expect(
       code(
         Snapshots.verifyLedgerSnapshot({

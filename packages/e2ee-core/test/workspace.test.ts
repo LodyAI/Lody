@@ -231,6 +231,103 @@ it('an approver refuses to sign an admission whose evidence matches the digest b
   );
 });
 
+describe('initial capability declaration', () => {
+  it('declares [9, [1, 2]] at position 1 before the first admission, so per-member device limits apply', async () => {
+    const { WorkspaceControl, LedgerSubmission } = await import('@lody/e2ee-core');
+    const { DeviceIdentity, LedgerSync } = await import('@lody/e2ee-core/services');
+    const { Layer } = await import('effect');
+    const P = await import('@lody/e2ee-core/protocol');
+    const f = envelopeFixture();
+    // A freshly created workspace: only its genesis.
+    const records: Uint8Array[] = [f.genesisRecord];
+    const view = () =>
+      ok(
+        P.verifyLedger({
+          anchor: f.context.genesis,
+          records,
+          checkpoint: { head: P.hashRecordBytes(records.at(-1)!), length: records.length },
+        })
+      );
+    const state = () =>
+      Effect.sync(() => ({ view: view(), bootstrap: false, offset: String(records.length) }));
+    let entry: {
+      record: Uint8Array | null;
+      outcome: 'Committed' | null;
+      checkpoint: { head: Bytes.RecordHash; length: number } | null;
+    } = { record: null, outcome: null, checkpoint: null };
+    const layer = WorkspaceControl.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.succeed(DeviceIdentity, {
+            signer: f.owner.signer,
+            ledgerSigner: f.owner.ledgerSigner,
+            encryptionKeyPair: {} as CryptoKeyPair,
+          }),
+          Layer.succeed(LedgerSync, { current: state, refresh: state }),
+          Layer.succeed(LedgerSubmission, {
+            pending: () => Effect.succeed({ ...entry, evidence: null }),
+            resume: () => Effect.succeed(null),
+            acknowledge: () =>
+              Effect.sync(() => {
+                entry = { record: null, outcome: null, checkpoint: null };
+              }),
+            submit: (record) =>
+              Effect.sync(() => {
+                records.push(record);
+                view();
+                entry = {
+                  record,
+                  outcome: 'Committed',
+                  checkpoint: { head: P.hashRecordBytes(record), length: records.length },
+                };
+                return { outcome: 'Committed' as const, record };
+              }),
+          })
+        )
+      )
+    );
+    const admit = (seed: number) =>
+      Effect.gen(function* () {
+        const control = yield* WorkspaceControl;
+        const consent = yield* P.prepareDeviceAdmission({
+          genesis: f.context.genesis,
+          membershipId: view().inspectState().owner,
+          kind: 'personal',
+          signer: f.ed(seed).ledgerSigner,
+        });
+        return yield* Effect.result(
+          control
+            .execute(consent.command, consent.evidence)
+            .pipe(Effect.tap((result) => control.acknowledge(result)))
+        );
+      });
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          expect(Result.isSuccess(yield* admit(140))).toBe(true);
+          const declaration = ok(P.decodeRecord(records[1]!)).body;
+          expect(
+            declaration.type === 'ordinary' &&
+              declaration.operation.type === 'declareCapabilities' &&
+              declaration.signer.equals(f.owner.deviceId) && [...declaration.operation.capabilities]
+          ).toEqual([1, 2]);
+          expect(view().inspectState().capabilities).toEqual([1, 2]);
+          const second = ok(P.decodeRecord(records[2]!)).body;
+          expect(second.type === 'ordinary' && second.operation.type).toBe('admitDevice');
+          // Capability 2: at most 32 active devices per membership (the creator plus 31).
+          for (let seed = 141; seed < 171; seed++)
+            expect(Result.isSuccess(yield* admit(seed))).toBe(true);
+          expect(view().inspectState().devices.size).toBe(32);
+          const over = yield* admit(171);
+          expect(Result.isFailure(over) && over.failure).toMatchObject({
+            code: 'device-quota-exceeded',
+          });
+        })
+      ).pipe(Effect.provide(layer))
+    );
+  }, 60_000);
+});
+
 describe('checkpoint positions', () => {
   for (const race of [false, true])
     it(

@@ -4,6 +4,10 @@ import * as P from '@lody/e2ee-core/protocol';
 import { admitMachineSharingFrame } from '@lody/e2ee-core/host';
 import { envelopeFixture } from './keys/fixture';
 import type { TestDevice } from './ledger-devices';
+import { HashMap } from 'effect';
+import { internalViewState } from '../src/internal/ledger/replay';
+import type { InternalState } from '../src/internal/ledger/policy';
+import type { DeviceKind } from '../src/internal/ledger/records';
 import { deriveXWingPublicKey } from '../src/internal/crypto/xwing';
 import { disposeEpochKey } from '../src/internal/foundation/epoch-key';
 import {
@@ -391,6 +395,42 @@ describe('owner-signed complete machine sharing policies', () => {
       allowed: false,
       reason: 'requester-ineligible',
     });
+  });
+
+  it('allows only known requester and target device kinds, refusing a future kind', async () => {
+    const f = await fixture();
+    const evidence = ok(f.open(await f.seal()));
+    expect(f.authorize(evidence, f.bob.publicKey, 'project-a')).toEqual({
+      allowed: true,
+      reason: 'team',
+    });
+    // Simulate a device kind a later capability introduces, inside a genuine view.
+    const asFutureKind = (device: TestDevice) => {
+      const state = internalViewState(f.current()) as InternalState;
+      const key = hex(device.publicKey);
+      const row = HashMap.get(state.devices, key);
+      if (row._tag !== 'Some') throw new Error('fixture device');
+      state.devices = HashMap.set(state.devices, key, {
+        ...row.value,
+        kind: 'observer' as DeviceKind,
+      });
+      return () => {
+        state.devices = HashMap.set(state.devices, key, row.value);
+      };
+    };
+    let restore = asFutureKind(f.bob);
+    expect(ok(P.contentPermissions(f.current(), f.bob.publicKey)).mayWriteDocument).toBe(false);
+    expect(f.authorize(evidence, f.bob.publicKey, 'project-a')).toEqual({
+      allowed: false,
+      reason: 'requester-ineligible',
+    });
+    restore();
+    restore = asFutureKind(f.phone);
+    expect(f.authorize(evidence, f.bob.publicKey, 'project-a')).toEqual({
+      allowed: false,
+      reason: 'target-ineligible',
+    });
+    restore();
   });
 
   it('rejects workspace, genesis, machine, ownership and signer substitutions', async () => {

@@ -35,7 +35,7 @@ import { prepareLedgerRecord, signLedgerRecord } from '../ledger/signing';
 import { VerifiedLedger, type VerifiedLedgerError } from '../ledger/verified-ledger';
 import { makeAdmissionGate, own, ownIdentity } from '../lifecycle';
 import { LedgerSubmission, SubmissionError, type SubmissionFailure } from '../submission';
-import { appendDueCheckpoint, isCheckpointRecord } from '../submission/checkpoint';
+import { appendDueCheckpoint, isWriterPrefixRecord } from '../submission/checkpoint';
 import type { ContentError, ValidationError } from '../foundation/errors';
 import type { LedgerError } from '../ledger/errors';
 import type { HpkePrimitiveError } from '../crypto/hpke';
@@ -777,7 +777,7 @@ export class EpochPublisher extends Context.Service<
           }
         }
         const pending = yield* submit(submission.pending());
-        if (pending.record && isCheckpointRecord(pending.record))
+        if (pending.record && isWriterPrefixRecord(pending.record))
           yield* settleCheckpoint(submission.resume());
         else if (pending.record) {
           const decoded = yield* Effect.fromResult(decodeRecord(pending.record));

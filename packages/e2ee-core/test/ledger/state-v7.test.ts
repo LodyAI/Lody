@@ -189,6 +189,24 @@ describe('snapshot v7 (formats-v1 §7.1)', () => {
     expect(code(decodeRaw((f) => (f[0] = 6)))).toBe('unknown-version');
   });
 
+  it('reports a newer snapshot or manifest version as upgrade-required, never corruption', () => {
+    // A future SnapshotV8 checkpoint may also change the field count.
+    expect(code(decodeRaw((f) => (f[0] = 8)))).toBe('upgrade-required');
+    expect(code(decodeRaw((f) => ((f[0] = 8), f.push(new Uint8Array(1)))))).toBe(
+      'upgrade-required'
+    );
+    const fields = ok(decodeRetainedCbor(unhex(vector.snapshotV7.manifestHex))) as CborValue[];
+    const manifest = (version: number) =>
+      code(
+        decodeSnapshotManifestV7(
+          ok(encodeRetainedCbor([version, ...fields.slice(1)])),
+          vector.snapshotV7.totalBytes
+        )
+      );
+    expect(manifest(8)).toBe('upgrade-required');
+    expect(manifest(6)).toBe('unknown-version');
+  });
+
   it('rejects broken ordering and alignment', () => {
     expect(code(decodeRaw((f) => (f[8] = swapRows(f[8] as Uint8Array, 210, 0, 1))))).toBe(
       'canonical'

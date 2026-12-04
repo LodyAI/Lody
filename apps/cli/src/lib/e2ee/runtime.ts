@@ -60,7 +60,9 @@ export class CliE2eeRuntimeError extends Data.TaggedError('CliE2eeRuntimeError')
     | 'local-evidence-conflict'
     | 'closed'
     | 'local-history-recovery-required'
-    | 'trusted-pin-unavailable';
+    | 'trusted-pin-unavailable'
+    /** The durable formats-v1 §4.5 authorization halt: update Lody. */
+    | 'upgrade-required';
 }> {}
 const failure = (code: CliE2eeRuntimeError['code']) => new CliE2eeRuntimeError({ code });
 const pinFailure = (error: LocalStoreError) =>
@@ -374,8 +376,12 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
   const verified = Context.get(context, VerifiedLedger);
   const installed = Context.get(context, InstalledEpochKeys);
   const history = Context.get(context, InstalledEpochHistory);
-  const initialVerifiedView = yield* verified.current();
-  options.onVerifiedLedger?.(initialVerifiedView, executionGeneration);
+  // A durably recorded upgrade stop still opens the owner offline: status reports it and
+  // every authority read keeps refusing until an upgraded client verifies past it.
+  if ((yield* verified.upgradeRequired()) === null) {
+    const initialVerifiedView = yield* verified.current();
+    options.onVerifiedLedger?.(initialVerifiedView, executionGeneration);
+  }
   // Key maintenance journals open on first use, in a child scope created here so they
   // still close after the fence below, as when they were built eagerly.
   const mailbox = options.mailbox;
@@ -448,6 +454,28 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
   const status = Effect.fnUntraced(function* () {
     yield* guard();
     const state = yield* feed.current();
+    // After an unsupported capability declaration nothing is authorized; status still
+    // describes the last verified state so the host can show "Update Lody".
+    const upgradeRequired = yield* verified.upgradeRequired();
+    if (upgradeRequired !== null) {
+      const stopped = state.view.inspectState();
+      return {
+        writeEpoch: null,
+        length: state.view.length,
+        headHash: hex(state.view.head.toBytes()),
+        position: state.bootstrap ? null : state.offset,
+        epoch: stopped.epoch.number,
+        rotationRequired: stopped.epoch.rotationRequired,
+        hasCurrentKey: false,
+        devicePublicKey: hex(options.device.publicKey.toBytes()),
+        membershipId: (() => {
+          const device = stopped.devices.get(hex(options.device.publicKey.toBytes()));
+          return device ? hex(device.membershipId.toBytes()) : null;
+        })(),
+        protection: options.custody.protection,
+        upgradeRequired,
+      };
+    }
     const view = yield* verified.current();
     const epoch = view.inspectState().epoch.number;
     const key = yield* Effect.result(installed.check(epoch));
@@ -482,6 +510,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
         return device ? hex(device.membershipId.toBytes()) : null;
       })(),
       protection: options.custody.protection,
+      upgradeRequired: null as number | null,
     };
   });
   // Fence new callers, then drain admitted local writes before SQLite closes.
@@ -493,6 +522,8 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
   );
   return {
     status: () => serial.withPermit(status()),
+    /** The durable `upgrade-required` stop position, or null; while set nothing is authorized. */
+    upgradeRequired: () => verified.upgradeRequired(),
     /** Current verified authority only; execution freshness must come from an authenticated read. */
     executionLedger: () =>
       serial.withPermit(
@@ -596,15 +627,36 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
           }
           // A concurrent refresh may have already accepted exactly these bytes.
           if (!state.bootstrap && length <= start) return yield* status();
-          yield* feed.accept(
-            {
-              requestOffset: state.offset,
-              nextOffset: page.position,
-              records: records.slice(overlap),
-              upToDate: page.nextCursor === null,
-            },
-            { length, head }
-          );
+          yield* feed
+            .accept(
+              {
+                requestOffset: state.offset,
+                nextOffset: page.position,
+                records: records.slice(overlap),
+                upToDate: page.nextCursor === null,
+              },
+              { length, head }
+            )
+            .pipe(
+              // A genuine unsupported capability declaration stops all authorization
+              // durably, including from the last verified view (core LedgerPinStore).
+              Effect.tapError((error) =>
+                error.code === 'upgrade-required'
+                  ? pins.upgradeRequired
+                      .record(Math.max(1, error.position ?? state.view.length))
+                      .pipe(
+                        Effect.mapError(pinFailure),
+                        Effect.andThen(
+                          Effect.sync(() =>
+                            console.warn('[E2EE] Update Lody to keep using this workspace', {
+                              code: 'e2ee_upgrade_required',
+                            })
+                          ).pipe(Effect.ignoreCause)
+                        )
+                      )
+                  : Effect.void
+              )
+            );
           const updatedVerifiedView = yield* verified.current();
           options.onVerifiedLedger?.(updatedVerifiedView, executionGeneration);
           if (length - compactedAt >= 64) {
@@ -702,6 +754,11 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
     /** This device's execution intent signature (owner decision 2026-11-10). */
     signExecutionIntent: (request: E2eeIntentSigningRequest) =>
       guard().pipe(
+        // No outbound intent while halted (formats-v1 §4.5); the signature itself reads no ledger.
+        Effect.andThen(verified.upgradeRequired()),
+        Effect.flatMap((stop) =>
+          stop === null ? Effect.void : Effect.fail(failure('upgrade-required'))
+        ),
         Effect.andThen(signExecutionIntent({ ...request, genesis, signer: options.device })),
         Effect.map((signature) => signature.toBytes())
       ),

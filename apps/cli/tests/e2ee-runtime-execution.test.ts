@@ -56,6 +56,7 @@ import { it as effectIt } from '@effect/vitest';
 import { TestClock } from 'effect/testing';
 import {
   Bytes,
+  encodeCbor,
   extendLedger,
   hashRecordBytes,
   signExecutionIntent,
@@ -1517,6 +1518,96 @@ describe('machine execution authorization freshness', () => {
           expect(yield* gate.authorizeExecution('workspace', sender)).toMatchObject({
             _tag: 'Denied',
             reason: 'unavailable',
+          });
+        })
+      );
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses intents from a device revoked after an unsupported capability declaration, also after restart', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'execution-upgrade-stop-'));
+    let sender = '';
+    let credential = '';
+    let genesisRecord = new Uint8Array();
+    let verifiedRecords: Uint8Array[] = [];
+    try {
+      await execute(
+        Effect.gen(function* () {
+          const { fixture, runtime, gate, io } = yield* executionFixture(directory);
+          sender = fixture.sender;
+          credential = fixture.credential;
+          genesisRecord = fixture.genesisRecord;
+          verifiedRecords = fixture.records;
+          // A newer client's genuine Owner-signed records: declare capability 3, which this
+          // version does not implement, then revoke the intent signer's device.
+          const context = new TextEncoder().encode('lody-e2ee/sig/v2\0');
+          const signRaw = (previous: Uint8Array, operation: unknown[]) =>
+            Effect.gen(function* () {
+              const body = [hashRecordBytes(previous).toBytes(), fixture.owner.deviceId, operation];
+              const bodyBytes = Result.getOrThrow(encodeCbor(body));
+              const signature = yield* fixture.owner.ledgerSigner.signControl(context, bodyBytes);
+              return Result.getOrThrow(encodeCbor([body, signature]));
+            });
+          const declaration = yield* signRaw(fixture.records.at(-1)!, [9, [3]]);
+          const revocation = yield* signRaw(declaration, [5, fixture.owner.deviceId]);
+          const newer = [...fixture.records, declaration, revocation];
+          // An in-flight turn authorized before the halt.
+          const running = yield* gate.authorizeExecution('workspace', sender);
+          expect(running._tag === 'Authorized' && running.isCurrent?.()).toBe(true);
+          io.respond = async () => page(newer);
+          expect(Result.isFailure(yield* Effect.result(gate.refreshLedger))).toBe(true);
+          // The halt stops the running turn and every outbound intent signature.
+          expect(running._tag === 'Authorized' && running.isCurrent?.()).toBe(false);
+          expect(
+            yield* Effect.flip(
+              runtime.signExecutionIntent({} as Parameters<typeof runtime.signExecutionIntent>[0])
+            )
+          ).toMatchObject({ code: 'upgrade-required' });
+          expect(yield* gate.authorizeExecution('workspace', sender)).toMatchObject({
+            _tag: 'Denied',
+            reason: 'e2ee_upgrade_required',
+          });
+          // The last verified view still lists the signer as active, yet nothing is authorized.
+          const status = yield* runtime.status();
+          expect(status.upgradeRequired).toBe(fixture.records.length);
+          expect(status.length).toBe(fixture.records.length);
+          expect(Result.isFailure(yield* Effect.result(runtime.executionLedger()))).toBe(true);
+          // A server that later hides the newer records cannot lift the stop.
+          io.respond = async () => page(fixture.records);
+          expect(yield* gate.authorizeExecution('workspace', sender)).toMatchObject({
+            _tag: 'Denied',
+            reason: 'e2ee_upgrade_required',
+          });
+        })
+      );
+      await execute(
+        Effect.gen(function* () {
+          const custody = yield* makeCliE2eeCustody({
+            directory: join(directory, 'machine'),
+            keyring: noKeyring,
+          });
+          const device = yield* custody.openDevice(
+            Result.getOrThrow(Bytes.genesisHash(hashRecordBytes(genesisRecord).toBytes()))
+          );
+          const runtime = yield* makeCliE2eeRuntime({
+            directory: join(directory, 'runtime'),
+            workspaceId: 'workspace',
+            custody,
+            device,
+            genesisRecord,
+          });
+          const gate = yield* makeCliE2eeExecutionAuthorization({
+            workspaceId: 'workspace',
+            credential,
+            runtime,
+            cloud: { getHistory: async () => page(verifiedRecords) },
+          });
+          expect((yield* runtime.status()).upgradeRequired).toBe(verifiedRecords.length);
+          expect(yield* gate.authorizeExecution('workspace', sender)).toMatchObject({
+            _tag: 'Denied',
+            reason: 'e2ee_upgrade_required',
           });
         })
       );

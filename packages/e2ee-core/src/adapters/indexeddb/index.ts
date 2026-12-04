@@ -358,7 +358,69 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
           throw failure('EpochWriteObservations', 'corrupt');
         return new Uint8Array(value);
       };
+      const upgradeKey = 'upgrade-required';
+      const upgradeStop = (value: unknown): number | null => {
+        if (value === undefined) return null;
+        if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1)
+          throw failure('LedgerPinStore', 'corrupt');
+        return value;
+      };
+      // Every record/clear goes through this instance, so a read once per open suffices.
+      let knownStop: number | null | undefined;
+      const forgetStop = Effect.sync(() => {
+        knownStop = undefined;
+      });
       const pins = LedgerPinStore.of({
+        upgradeRequired: {
+          read: () =>
+            knownStop !== undefined
+              ? Effect.succeed(knownStop)
+              : run<number | null>('LedgerPinStore', ['meta'], 'readonly', (tx, done) =>
+                  tx.request(tx.store('meta').get(upgradeKey), (value) => done(upgradeStop(value)))
+                ).pipe(
+                  Effect.tap((stop) =>
+                    Effect.sync(() => {
+                      knownStop = stop;
+                    })
+                  )
+                ),
+          record: (position) =>
+            Effect.ensuring(
+              attempt('LedgerPinStore', () => {
+                if (!Number.isSafeInteger(position) || position < 1)
+                  return Effect.fail(failure('LedgerPinStore', 'corrupt'));
+                return run<void>('LedgerPinStore', ['meta'], 'readwrite', (tx, done) =>
+                  tx.request(tx.store('meta').get(upgradeKey), (value) => {
+                    const before = upgradeStop(value);
+                    if (before !== null && before <= position) {
+                      done(undefined);
+                      return;
+                    }
+                    tx.request(tx.store('meta').put(position, upgradeKey), () =>
+                      tx.request(tx.store('meta').get(upgradeKey), (saved) => {
+                        if (upgradeStop(saved) !== position)
+                          throw failure('LedgerPinStore', 'corrupt');
+                        done(undefined);
+                      })
+                    );
+                  })
+                );
+              }),
+              forgetStop
+            ),
+          clear: () =>
+            Effect.ensuring(
+              run<void>('LedgerPinStore', ['meta'], 'readwrite', (tx, done) =>
+                tx.request(tx.store('meta').delete(upgradeKey), () =>
+                  tx.request(tx.store('meta').get(upgradeKey), (saved) => {
+                    if (upgradeStop(saved) !== null) throw failure('LedgerPinStore', 'corrupt');
+                    done(undefined);
+                  })
+                )
+              ),
+              forgetStop
+            ),
+        },
         writeGrace: {
           read: () =>
             run<Uint8Array | null>('EpochWriteObservations', ['meta'], 'readonly', (tx, done) =>

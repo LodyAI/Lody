@@ -141,6 +141,7 @@ describe('durable submission', () => {
               Effect.provideService(VerifiedLedger, {
                 current: () => Effect.sync(() => local),
                 ensureCurrent: () => Effect.void,
+                upgradeRequired: () => Effect.succeed(null),
               })
             )
           )
@@ -236,6 +237,7 @@ describe('durable submission', () => {
             Effect.provideService(VerifiedLedger, {
               current: () => Effect.succeed(mode === 'fallback' ? ahead : base),
               ensureCurrent: () => Effect.void,
+              upgradeRequired: () => Effect.succeed(null),
             })
           )
         )
@@ -359,6 +361,19 @@ describe('durable submission', () => {
                         })
                       ),
               };
+              // The workspace already declared its initial capabilities, so setup's own
+              // record is the first one the always-conflicting remote answers.
+              f.remote.append(
+                yield* signLedgerRecord(
+                  ok(
+                    prepareLedgerCommand(yield* input.ledger(), owner.deviceId, {
+                      _tag: 'DeclareCapabilities',
+                      capabilities: [1, 2],
+                    })
+                  ),
+                  owner.ledgerSigner
+                )
+              );
               const workflow = yield* makeWorkspaceRecovery(input);
               expect((yield* workflow.setup()).outcome).toBe('Conflict');
               const [key, raw] = [...rows].find(([key]) => key.includes('/workspace/'))!;
@@ -499,11 +514,12 @@ describe('durable submission', () => {
               const reopened = yield* makeWorkspaceRecovery(input);
               expect((yield* reopened.setup()).outcome).toBe('Conflict');
               const updated = parseCanonical(rows.get(key)!) as Record<string, unknown>;
-              expect(updated.recordPosition).toBe(3);
+              // Genesis, the initial declaration and the peer's displacing admission precede it.
+              expect(updated.recordPosition).toBe(4);
               expect(updated.record).not.toEqual(original);
               conflict = false;
               expect((yield* reopened.setup()).status.paired).toBe(true);
-              expect(f.remote.read()).toHaveLength(3);
+              expect(f.remote.read()).toHaveLength(4);
             })
           )
         );
@@ -575,6 +591,7 @@ describe('durable submission', () => {
                 Effect.provideService(VerifiedLedger, {
                   current: () => Effect.sync(() => local()),
                   ensureCurrent: () => Effect.void,
+                  upgradeRequired: () => Effect.succeed(null),
                 }),
                 Effect.provideService(LedgerFeedStore, feed)
               )

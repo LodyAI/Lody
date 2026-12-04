@@ -28,6 +28,7 @@ import { LedgerError } from './errors';
 import {
   activeDevice,
   applyOperation,
+  CONTENT_WRITER_KINDS,
   cloneState,
   historicalByTransport,
   stateGet,
@@ -414,7 +415,7 @@ export function contentPermissions(
     const member = active && stateGet(state.members, keyId(active.membershipId.toBytes()));
     const mayWriteDocument = !!(
       active &&
-      active.kind !== 'recovery' &&
+      CONTENT_WRITER_KINDS.has(active.kind) &&
       member &&
       member.role !== 'guest'
     );

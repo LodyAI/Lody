@@ -44,7 +44,7 @@ import {
   type LedgerCommand,
   Bytes,
 } from '@lody/e2ee-core/protocol';
-import { verifyWorkspaceInvitationSnapshot } from '@lody/e2ee-core';
+import { VerifiedLedgerError, verifyWorkspaceInvitationSnapshot } from '@lody/e2ee-core';
 import {
   makeStreamsUpdateBinding,
   makeRealtimeContentBinding,
@@ -392,7 +392,14 @@ export const openPersonalSession = Effect.fnUntraced(function* (
       source: () => Effect.Effect<import('@lody/e2ee-core').LedgerView, unknown>
     ) =>
       Effect.gen(function* () {
-        const view = yield* source();
+        const view = yield* source().pipe(
+          // formats-v1 §4.5 authorization halt: the product shows "Update Lody".
+          Effect.mapError((error) =>
+            error instanceof VerifiedLedgerError && error.reason === 'upgrade-required'
+              ? fail('unsupported', error)
+              : error
+          )
+        );
         yield* Effect.fromResult(requireLedgerContinuation(approval.view, view));
         yield* guard;
         return view;
@@ -1010,12 +1017,18 @@ export const openPersonalSession = Effect.fnUntraced(function* (
             requesterDevice: toHex(device.publicKey.toBytes()),
             originals: store,
             ledger: admitted,
+            // Every outbound intent rechecks admission, so a halted ledger signs nothing.
             signIntent: (request) =>
-              signExecutionIntent({
-                ...request,
-                genesis: prepared.binding.genesis,
-                signer: device,
-              }).pipe(Effect.map((signature) => signature.toBytes())),
+              admitted().pipe(
+                Effect.andThen(
+                  signExecutionIntent({
+                    ...request,
+                    genesis: prepared.binding.genesis,
+                    signer: device,
+                  })
+                ),
+                Effect.map((signature) => signature.toBytes())
+              ),
             binding: (resource) =>
               makeRealtimeContentBinding({
                 genesis: prepared.binding.genesis,
@@ -1738,10 +1751,13 @@ export const openPersonalSession = Effect.fnUntraced(function* (
       ledgerState: () =>
         run(
           Effect.gen(function* () {
-            yield* ledger();
+            // While halted after `upgrade-required` (formats-v1 §4.5) only the last verified
+            // state is described, for display; every authority read keeps refusing.
+            const upgradeRequired = yield* rawVerified.upgradeRequired();
+            if (upgradeRequired === null) yield* ledger();
             const current = yield* sync.current();
             yield* Effect.fromResult(requireLedgerContinuation(approval.view, current.view));
-            return current;
+            return upgradeRequired === null ? current : { ...current, upgradeRequired };
           })
         ),
       contentToken: (

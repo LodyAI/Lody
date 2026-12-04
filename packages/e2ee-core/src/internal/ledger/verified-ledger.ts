@@ -14,19 +14,37 @@ import { hasVerifiedCheckpoint, requireLedgerContinuation, type LedgerView } fro
  *   another workspace. Treat as a possible attack; never act on the view.
  * - `source`: the {@link LedgerViewSource} failed to produce a view.
  * - `storage`/`corrupt`: the pin store failed.
+ * - `upgrade-required`: verification durably stopped at a capability this code does
+ *   not support; nothing may be authorized until an upgraded client verifies past it.
  *
  * @category Errors
  */
 export class VerifiedLedgerError extends Schema.TaggedError<VerifiedLedgerError>()(
   'VerifiedLedgerError',
   {
-    reason: Schema.Literals(['rollback', 'source', 'storage', 'corrupt']),
+    reason: Schema.Literals(['rollback', 'source', 'storage', 'corrupt', 'upgrade-required']),
     cause: Schema.optional(Schema.Defect()),
   }
 ) {}
 
 const reject = (reason: VerifiedLedgerError['reason'], cause?: unknown) =>
   new VerifiedLedgerError({ reason, cause });
+
+/**
+ * The position of an `upgrade-required` verdict anywhere in a failure's cause chain
+ * (ledger, feed or source errors carry `code` and optional `position`), or undefined.
+ */
+export function upgradePosition(cause: unknown): number | undefined {
+  for (let depth = 0, at = cause; at && typeof at === 'object' && depth < 8; depth++) {
+    const value = at as { code?: unknown; position?: unknown; cause?: unknown };
+    if (value.code === 'upgrade-required')
+      return typeof value.position === 'number' && Number.isSafeInteger(value.position)
+        ? Math.max(1, value.position)
+        : 1;
+    at = value.cause;
+  }
+  return undefined;
+}
 
 /**
  * The single rollback/fork guard every workflow uses before acting on ledger
@@ -54,6 +72,8 @@ export class VerifiedLedger extends Context.Service<
     /** Local, durable <=15 minute budget after observing a newer published epoch. No source/network read
      * and no write permission; missing storage/clock continuity refuses retained-key writes. */
     readonly canWriteRetainedEpoch?: (epoch: number) => Effect.Effect<boolean>;
+    /** The durable `upgrade-required` stop position, or `null`; no source read. Hosts show "update Lody" while set. */
+    upgradeRequired(): Effect.Effect<number | null, VerifiedLedgerError>;
   }
 >()('@lody/e2ee-core/VerifiedLedger') {
   /** Requires {@link WorkspaceScope}, {@link LedgerViewSource} and {@link LedgerPinStore}. */
@@ -107,7 +127,28 @@ export class VerifiedLedger extends Context.Service<
         return undefined;
       });
 
+      const stopRead = () =>
+        pins.upgradeRequired
+          .read()
+          .pipe(
+            Effect.mapError((error) =>
+              reject(error.reason === 'corrupt' ? 'corrupt' : 'storage', error)
+            )
+          );
+      /** A source failure that is itself an `upgrade-required` verdict records the stop. */
+      const stoppedSource = (cause: unknown) =>
+        Effect.gen(function* () {
+          const position = upgradePosition(cause);
+          if (position === undefined) return reject('source', cause);
+          yield* pins.upgradeRequired
+            .record(position)
+            .pipe(Effect.mapError((error) => reject('storage', error)));
+          return reject('upgrade-required', cause);
+        });
       return VerifiedLedger.of({
+        upgradeRequired: Effect.fn('@lody/e2ee-core/VerifiedLedger.upgradeRequired')(function* () {
+          return yield* stopRead();
+        }),
         canWriteRetainedEpoch: Effect.fn('@lody/e2ee-core/VerifiedLedger.canWriteRetainedEpoch')(
           (epoch: number) =>
             serial.withPermit(
@@ -125,7 +166,19 @@ export class VerifiedLedger extends Context.Service<
         current: Effect.fn('@lody/e2ee-core/VerifiedLedger.current')(function* () {
           const view = yield* source
             .current()
-            .pipe(Effect.mapError((cause) => reject('source', cause)));
+            .pipe(
+              Effect.catch((cause) =>
+                stoppedSource(cause).pipe(Effect.flatMap((error) => Effect.fail(error)))
+              )
+            );
+          const stop = yield* stopRead();
+          if (stop !== null) {
+            // Only an upgraded client verifies the declaration at `stop` and beyond.
+            if (view.length <= stop) return yield* reject('upgrade-required');
+            yield* pins.upgradeRequired
+              .clear()
+              .pipe(Effect.mapError((error) => reject('storage', error)));
+          }
           // Start at genuine observation, before waiting for another local pin operation.
           if (continues(view)) yield* grace.capture(view.inspectState().epoch.number);
           yield* serial.withPermit(accept(view));

@@ -91,6 +91,17 @@
   receives envelopes addressed to R and installs keys on its own host. Never add a
   path that picks recipients from storage, a server list or caller input instead of
   that view (`test/keys/distribution.test.ts`, `test/keys/epoch-rotation.test.ts`).
+- Authorization halt (formats-v1 §4.5): once a host sees `upgrade-required`, the durable
+  `LedgerPinStore.upgradeRequired` stop makes `VerifiedLedger.current()` refuse, even
+  for an older verified view, across restarts, until an upgraded client verifies past
+  the declaration. Hosts then authorize no execution intent or schedule, serve no
+  machine RPC, accept no new content frame and deliver no key. Outbound they seal or
+  publish no content frame or snapshot (drafts stay local), sign no execution intent,
+  send no RPC request, `rpc-secret` envelope or session-share delivery, and stop running
+  turns. They may show content already verified and stored, and prompt for an update.
+  A higher snapshot or manifest version is `upgrade-required` too and enters the halt.
+  Never clear it from remote input. Content writers and machine-execution requesters
+  are allowlisted device kinds; an unknown kind is refused.
 - Key rounds attempt receive and distribution independently; report each outcome
   and retain the failed phase's retry cursor. Unknown senders request ledger refresh.
 - Durable workflows persist exact originals before any network step, retry

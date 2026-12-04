@@ -262,6 +262,17 @@ export class LedgerFeed extends Context.Service<
         }
         let retained = options.origin.kind === 'retained';
         let originResult = verifyOrigin(anchor, options.origin, budget.maxBytes);
+        // A snapshot origin of a newer format (formats-v1 §4.5) halts authorization durably.
+        if (
+          Result.isFailure(originResult) &&
+          originResult.failure.code === 'upgrade-required' &&
+          Option.isSome(pins)
+        )
+          yield* local(
+            pins.value.upgradeRequired.record(
+              Math.max(1, originResult.failure.position ?? expected.length - 1)
+            )
+          );
         if (
           Result.isFailure(originResult) &&
           !(retained && originResult.failure.code === 'retained-cache-invalid')
@@ -646,7 +657,20 @@ export class LedgerFeed extends Context.Service<
             return { ...state };
           }),
           accept: Effect.fn('@lody/e2ee-core/LedgerFeed.accept')(function* (page, checkpoint) {
-            return yield* serial.withPermit(accept(page, checkpoint));
+            return yield* serial.withPermit(
+              accept(page, checkpoint).pipe(
+                // A genuine unsupported declaration stops authorization durably (LedgerPinStore).
+                Effect.tapError((error) =>
+                  error.code === 'upgrade-required' && Option.isSome(pins)
+                    ? local(
+                        pins.value.upgradeRequired.record(
+                          Math.max(1, error.position ?? state.view.length)
+                        )
+                      )
+                    : Effect.void
+                )
+              )
+            );
           }),
         });
       })
