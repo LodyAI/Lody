@@ -169,8 +169,8 @@ const MachinePairingExchangeResponseSchema = z
 
 const SessionUserSchema = z
   .object({
-    id: z.string(),
-    email: z.string(),
+    id: z.string().min(1),
+    email: z.string().nullable().optional(),
     name: z.string().nullable().optional(),
   })
   .passthrough();
@@ -203,7 +203,7 @@ function readSessionUserFromResponse(response: unknown): UserInfo | null {
 
   return {
     id: parsed.data.id,
-    email: parsed.data.email,
+    email: parsed.data.email ?? '',
     name: parsed.data.name,
   };
 }
@@ -764,11 +764,7 @@ export async function saveAuthInfo(
  */
 export function loadAuthInfo(): AuthInfo | null {
   const auth = readCredentialsFile();
-  if (
-    !auth ||
-    typeof auth.user.email !== 'string' ||
-    typeof auth.machine.machineName !== 'string'
-  ) {
+  if (!auth) {
     getLogger('auth').debug('Failed to load valid auth info from disk');
     return null;
   }
@@ -776,11 +772,11 @@ export function loadAuthInfo(): AuthInfo | null {
     token: auth.token,
     user: {
       id: auth.user.id,
-      email: auth.user.email,
+      email: auth.user.email ?? '',
       name: auth.user.name,
     },
     machine: {
-      machineName: auth.machine.machineName,
+      machineName: auth.machine.machineName ?? resolveDefaultMachineName(),
       machineId: auth.machine.machineId,
     },
   };
@@ -854,7 +850,7 @@ export async function validateExistingToken(
       userId,
       user: {
         id: parsed.data.user.id,
-        email: parsed.data.user.email,
+        email: parsed.data.user.email ?? '',
         name: parsed.data.user.name,
       },
     };

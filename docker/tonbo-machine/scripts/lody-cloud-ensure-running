@@ -3,9 +3,95 @@ set -euo pipefail
 set +x
 
 SYNC_ONLY=0
-if [ "${1:-}" = "--sync-only" ]; then
-  SYNC_ONLY=1
+TARGET_CLI_VERSION="${LODY_TARGET_CLI_VERSION:-}"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --sync-only)
+      SYNC_ONLY=1
+      shift
+      ;;
+    --target-cli-version)
+      if [ "$#" -lt 2 ]; then
+        echo "Missing value for --target-cli-version" >&2
+        exit 1
+      fi
+      TARGET_CLI_VERSION="$2"
+      shift 2
+      ;;
+    --target-cli-version=*)
+      TARGET_CLI_VERSION="${1#--target-cli-version=}"
+      shift
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 1
+      ;;
+  esac
+done
+
+TARGET_CLI_VERSION="$(printf '%s' "${TARGET_CLI_VERSION}" | tr -d '[:space:]')"
+if [ -n "${TARGET_CLI_VERSION}" ]; then
+  if ! printf '%s' "${TARGET_CLI_VERSION}" | grep -Eq '^[0-9A-Za-z._+-]+$'; then
+    echo "Invalid target CLI version: ${TARGET_CLI_VERSION}" >&2
+    exit 1
+  fi
 fi
+
+read_installed_cli_version() {
+  local raw
+  if ! raw="$(lody --version 2>/dev/null)"; then
+    return 0
+  fi
+  printf '%s' "${raw}" | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?' | head -n 1 || true
+}
+
+emit_summary_json() {
+  local ok_flag="$1"
+  local daemon_state="$2"
+  local machine_id="$3"
+  local cli_version="$4"
+  local upgraded_flag="$5"
+  local error_msg="${6:-}"
+
+  if [ -n "${cli_version}" ]; then
+    if [ -n "${error_msg}" ]; then
+      jq -cn \
+        --argjson ok "${ok_flag}" \
+        --arg daemon "${daemon_state}" \
+        --arg machineId "${machine_id}" \
+        --arg cliVersion "${cli_version}" \
+        --argjson upgraded "${upgraded_flag}" \
+        --arg error "${error_msg}" \
+        '{ok: $ok, daemon: $daemon, machineId: $machineId, cliVersion: $cliVersion, upgraded: $upgraded, error: $error}'
+    else
+      jq -cn \
+        --argjson ok "${ok_flag}" \
+        --arg daemon "${daemon_state}" \
+        --arg machineId "${machine_id}" \
+        --arg cliVersion "${cli_version}" \
+        --argjson upgraded "${upgraded_flag}" \
+        '{ok: $ok, daemon: $daemon, machineId: $machineId, cliVersion: $cliVersion, upgraded: $upgraded}'
+    fi
+  else
+    if [ -n "${error_msg}" ]; then
+      jq -cn \
+        --argjson ok "${ok_flag}" \
+        --arg daemon "${daemon_state}" \
+        --arg machineId "${machine_id}" \
+        --argjson upgraded "${upgraded_flag}" \
+        --arg error "${error_msg}" \
+        '{ok: $ok, daemon: $daemon, machineId: $machineId, cliVersion: null, upgraded: $upgraded, error: $error}'
+    else
+      jq -cn \
+        --argjson ok "${ok_flag}" \
+        --arg daemon "${daemon_state}" \
+        --arg machineId "${machine_id}" \
+        --argjson upgraded "${upgraded_flag}" \
+        '{ok: $ok, daemon: $daemon, machineId: $machineId, cliVersion: null, upgraded: $upgraded}'
+    fi
+  fi
+}
 
 export LODY_DATA_DIR="${LODY_DATA_DIR:-${HOME}/.lody}"
 SECRETS_DIR="${TONBO_SECRETS_DIR:-/run/tonbo/secrets}"
@@ -224,8 +310,30 @@ if [ -S "${HOLD_SOCKET}" ]; then
     "http://tonbo/holds/lody-wake-warmup" >/dev/null 2>&1 || true
 fi
 
+UPGRADED=false
+CLI_VERSION="$(read_installed_cli_version)"
+
+if [ -n "${TARGET_CLI_VERSION}" ] && [ "${CLI_VERSION}" != "${TARGET_CLI_VERSION}" ]; then
+  lody daemon stop >/dev/null 2>&1 || true
+
+  NPM_PREFIX="$(npm prefix -g 2>/dev/null || true)"
+  INSTALL_CMD=(npm install -g "lody@${TARGET_CLI_VERSION}")
+  if [ "$(id -u)" -ne 0 ] && { [ -z "${NPM_PREFIX}" ] || [ ! -w "${NPM_PREFIX}" ] || { [ -e "${NPM_PREFIX}/lib/node_modules" ] && [ ! -w "${NPM_PREFIX}/lib/node_modules" ]; }; }; then
+    INSTALL_CMD=(sudo -n npm install -g "lody@${TARGET_CLI_VERSION}")
+  fi
+
+  if ! "${INSTALL_CMD[@]}" >&2; then
+    CLI_VERSION="$(read_installed_cli_version)"
+    emit_summary_json false "stopped" "${MACHINE_ID}" "${CLI_VERSION}" false "failed to upgrade lody CLI to ${TARGET_CLI_VERSION}"
+    exit 1
+  fi
+
+  UPGRADED=true
+  CLI_VERSION="$(read_installed_cli_version)"
+fi
+
 if lody daemon status >/dev/null 2>&1; then
-  jq -cn --arg machineId "${MACHINE_ID}" '{ok: true, daemon: "running", machineId: $machineId}'
+  emit_summary_json true "running" "${MACHINE_ID}" "${CLI_VERSION}" "${UPGRADED}"
   exit 0
 fi
 
@@ -238,11 +346,11 @@ lody "${daemon_args[@]}" >&2 || true
 
 for _ in $(seq 1 30); do
   if lody daemon status >/dev/null 2>&1; then
-    jq -cn --arg machineId "${MACHINE_ID}" '{ok: true, daemon: "started", machineId: $machineId}'
+    emit_summary_json true "started" "${MACHINE_ID}" "${CLI_VERSION}" "${UPGRADED}"
     exit 0
   fi
   sleep 0.5
 done
 
-jq -cn --arg machineId "${MACHINE_ID}" '{ok: false, daemon: "stopped", machineId: $machineId, error: "lody daemon failed to become ready"}'
+emit_summary_json false "stopped" "${MACHINE_ID}" "${CLI_VERSION}" "${UPGRADED}" "lody daemon failed to become ready"
 exit 1
