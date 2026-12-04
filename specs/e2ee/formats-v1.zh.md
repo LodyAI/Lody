@@ -533,8 +533,8 @@ SnapshotV7 = [
   ```
 - **下载预算执行（同时覆盖传输接收、清单本身与分块）**：
   1. 令 `B` 为客户端本地下载预算：
-     - **已认证检查点位置 `p`**（机器配对、链接邀请取 `p = checkpointPosition`；账号配对先用批准 MAC 固定的 `admissionRecordHash` 核对准入原件，再沿 `previousHash` 严格回溯到最近的 `tag 13` 检查点或创世记录，按该已认证路径上的 `parentPosition + 1` 计算，即取 `p = parentPosition` 代入 `(p + 1) * 4,096 B`）：`B = (p + 1) * 4,096 B`。
-     - **未认证邮件邀请首次使用**（发生在 `tag 1` 提交**之后**，仅因缺少带外认证锚点）：`B = EMAIL_FIRST_USE_SNAPSHOT_BUDGET_BYTES = 33,554,432`（**32 MiB**，`maxChunks = 16`，清单字节上限 `64 + 16 * 32 = 576 B`），且最新检查点之后的未认证尾段下载上限为 **`<= 128` 条记录且 `<= 8 MiB`**（一个热段）。若服务端通告的快照超过 `B`，必须以 `snapshot-budget-exceeded` 闭门失败（绝不按服务端响应头抬高 `B`）。因 `tag 1` 已经提交（重新走一份新链接邀请会被账本当作 `replay` 拒绝），恢复路径为**为现有准入补一个带外检查点锚点** `(genesisHash, checkpointPosition, checkpointHash)`：保留原有请求、设备与 membership，核验带外锚点以解锁 `B = (p + 1) * 4,096 B` 后继续下载，不再提交新的 `tag 1`。
+     - **已认证检查点位置 `p`** —— 所有入口统一定义为 `p = parentPosition + 1 = checkpointPosition`（机器配对、链接邀请与邮件补锚直接取 `p = checkpointPosition`；账号配对先用批准 MAC 固定的 `admissionRecordHash` 核对准入原件，再沿 `previousHash` 严格回溯到最近的 `tag 13` 检查点或创世记录，取 `p = parentPosition + 1 = checkpointPosition`）：统一按 **`B = (p + 1) * 4,096 B`** 计算。
+     - **未认证邮件邀请首次使用**（发生在 `tag 1` 提交**之后**，仅因缺少带外认证锚点）：`B = EMAIL_FIRST_USE_SNAPSHOT_BUDGET_BYTES = 33,554,432`（**32 MiB**，`maxChunks = 16`，清单字节上限 `64 + 16 * 32 = 576 B`），且最新检查点之后的未认证尾段下载上限为 **`<= 128` 条记录且 `<= 8 MiB`**（一个热段）。若服务端通告的快照超过 `B`，必须以 `snapshot-budget-exceeded` 闭门失败（绝不按服务端响应头抬高 `B`）。因 `tag 1` 已经提交（重新走一份新链接邀请会被账本当作 `replay` 拒绝），恢复路径为**由管理员在带外提供原准入（`tag 1`）之前最近的检查点锚点** `(genesisHash, checkpointPosition, checkpointHash)`（若此前无检查点则为创世 `0`）：客户端保留原有密钥材料、请求、设备与 membership，按 `p = checkpointPosition` 解锁 `B = (p + 1) * 4,096 B`，从该检查点开始重放并核对原请求、成员实例和本设备公钥，再追到当前链头，`tag 1` 只提交一次。
      - *预算取舍（邮件首次使用）：* **16 MiB**（`8` 块）虽与规划预算一致，但满载 4,096 台活跃设备（约 14 MiB）的工作区在正常轮换约 4 年后即会误拒；**64 MiB**（`32` 块）会使移动端的未认证内存 DoS 风险翻倍（CBOR 解码峰值约为传输体积的 2–3 倍）。**32 MiB（推荐）** 可覆盖满载 4,096 台活跃设备外加 10 年以上的历史设备与纪元增长（约 18 MiB 余量），同时将移动端首次未认证下载控制在安全上限内。
      - 由此推出 `maxChunks = ceil(B / 2,097,152)`，在接收、解压与解析阶段即按累计字节限制**清单响应本身**不得超过 `64 + maxChunks * 32` 原始字节（编码字段限长 `2 * (64 + maxChunks * 32)` 个 hex 字符；32 MiB 邮件预算下最多 **`1,152` 个 hex 字符**），先限长再解码。`cloud-api` 快照读取 DTO（`fromIndex`、`snapshotManifest`、`snapshotChunk`）见[检查点加入](snapshot-join.zh.md#快照读取接口cloud-api)。
   2. 解码清单后，若 `snapshotVersion > 7`，必须立即返回 `upgrade-required`（不得报 `unknown-version`）并进入 §4.5 的停止状态（`snapshotVersion < 7` 仍报 `unknown-version`）；否则要求 `0 < totalBytes <= B`、`chunkSize == 2,097,152`、`totalChunks = ceil(totalBytes / 2,097,152)`，且 `chunkDigests.length == totalChunks * 32`。
@@ -972,7 +972,7 @@ PairingApprovalRowV2 = [
 ```
 
 - **多工作区 `approverDeviceId` 取值规则**：由于批准物理设备在每个工作区各持有一套独立密钥（因而各有一个不同的 `deviceId`），`PairingApprovalV2` 中的 `approverDeviceId` 取按 `genesis(32)` 严格升序排列后的**第一条交付行**对应的批准设备 `deviceId`（沿用现有多工作区配对实现）。每一行各自的批准设备由该行 `admissionRecordHash` 在对应工作区已验证账本中独立绑定。*（需包含此类测试向量：包含两个工作区且两者的 `approverDeviceId` 不同的批准向量。）*
-- **从 `admissionRecordHash` 推导锚点：** 因 `PairingApprovalV2` 仅认证 `(genesis, admissionRecordHash)`、不带检查点字段，加入设备仅把服务端给出的定位提示当作不可信索引，先用 MAC 固定的 `admissionRecordHash` 核对准入原件，再沿 `previousHash` 严格回溯至最近的 `tag 13` 检查点（或位置 `0` 的创世记录），采用该记录的 `stateDigest`（位置 `0` 则从创世重放），并按这条已认证路径算出的 `(parentPosition + 1) * 4,096 B` 计算 §7.2 快照下载预算。
+- **从 `admissionRecordHash` 推导锚点：** 因 `PairingApprovalV2` 仅认证 `(genesis, admissionRecordHash)`、不带检查点字段，加入设备仅把服务端给出的定位提示当作不可信索引，先用 MAC 固定的 `admissionRecordHash` 核对准入原件，再沿 `previousHash` 严格回溯至最近的 `tag 13` 检查点（或位置 `0` 的创世记录），采用该记录的 `stateDigest`（位置 `0` 则从创世重放），并统一按 `p = parentPosition + 1 = checkpointPosition` 以 `B = (p + 1) * 4,096 B` 计算 §7.2 快照下载预算。
 - `approvalTag`（`32 B`）= `HMAC-SHA256(approvalKey, encodeDagCbor(PairingApprovalV2))`。
 
 ---

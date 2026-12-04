@@ -95,8 +95,8 @@ position-based ledger paging, aligned with [formats-v1 §7.2](formats-v1.md#72-c
     verifies the admission record against `admissionRecordHash`, walks
     `previousHash` strictly backward to the nearest `tag 13` checkpoint (or
     genesis at `0`), adopts that record's `stateDigest` (or replays from genesis
-    when `p == 0`), and computes the download budget from that authenticated chain
-    as `(parentPosition + 1) * 4,096 B`.
+    when `p == 0`), and computes the download budget using the unified position
+    `p = parentPosition + 1 = checkpointPosition` as `B = (p + 1) * 4,096 B`.
 
 ### `cloud-api` DTO shapes (`packages/cloud-api`)
 
@@ -109,12 +109,15 @@ position-based ledger paging, aligned with [formats-v1 §7.2](formats-v1.md#72-c
    - The server returns contiguous raw records starting at `startIndex === fromIndex`,
      spanning archived cold segments and the hot segment transparently, capped at
      `<= 8 MiB` (`8,388,608 B`) per page.
-   - **Backward compatibility for legacy clients (`#3802`):** When a request does
-     NOT explicitly opt into the new paging (i.e., omits `fromIndex` and `limit`),
-     the server MUST continue returning **at most 64 records per page** so existing
-     clients (which reject pages `> 64` records or total length `> 16,384`) do not
-     break. Phase 5 MUST update mobile, desktop, and recovery history readers in
-     lockstep to lift both the 64-record page limit and the 16,384 total-length check.
+   - **Backward compatibility & rollout order for legacy clients (`#3802`):**
+     Ship the new paged, resumable history readers across mobile, desktop, and
+     recovery **first** (Phase 5 lifting both the 64-record page cap and the
+     16,384 total-length check). While legacy clients remain in use, any request
+     that does NOT explicitly opt into the new paging (i.e., omits `fromIndex`
+     and `limit`) MUST receive **at most 64 records per page**; if a workspace's
+     history exceeds a legacy client's capacity (total length `> 16,384` or
+     `> 32 MiB`), the server MUST return an explicit **upgrade-required** error
+     and MUST NEVER return a silently truncated fake ledger head.
    - `E2eeWorkspaceHistoryPage` is unchanged (`workspaceId`, `genesisHash`,
      `checkpoint`, `startIndex`, `recordsHex`, `position`, `nextCursor`). Note that
      the record index is `p = startIndex + i` (whereas the DTO's `position` string
@@ -220,12 +223,26 @@ position-based ledger paging, aligned with [formats-v1 §7.2](formats-v1.md#72-c
     `snapshot-budget-exceeded`, `tag 1` has already committed — starting a new
     link invitation would be rejected by the ledger as `replay`. Instead, the
     client uses an **"attach out-of-band anchor to existing admission"** recovery
-    flow: keeping its existing key material, join request, device, and membership,
-    the user enters an Admin-provided out-of-band checkpoint anchor
-    `(genesisHash, checkpointPosition, checkpointHash)`, verifies it to unlock
-    `B = (p + 1) * 4,096 B`, and resumes snapshot download without submitting a
-    new `tag 1`.
-- **Two-step verification & post-revocation cutoff for "revoked historically bound device":**
+    flow: an Admin supplies an out-of-band checkpoint anchor
+    `(genesisHash, checkpointPosition, checkpointHash)` for the **nearest
+    checkpoint strictly before the original `tag 1` admission** (or genesis `0`
+    if none precedes it). Keeping its existing key material, join request,
+    device, and membership, the client unlocks `B = (p + 1) * 4,096 B` (with
+    `p = checkpointPosition`), replays from that checkpoint to verify its
+    original `tag 1` admission (original request, membership instance, and own
+    device public keys), and then catches up to the current head — `tag 1` is
+    submitted only once.
+- **Two-step verification, post-revocation cutoff, and account-session boundary for "revoked historically bound device":**
+  - *Narrow guarantee scope:* The revocation read cutoff applies specifically to
+    **revoked device credentials** (*"a revoked device credential can read at most
+    up to its invalidating record"*). An active member's **account session**
+    retains its independent read permission (a lingering account session on a
+    stolen device is an account-session revocation concern, outside the E2EE
+    ledger).
+  - *Normative client rule (Phase 5):* Once a client's device credential receives
+    `e2ee_device_revoked`, the client MUST **NOT** fall back to the account
+    session to re-read the ledger (explicitly changing existing `network.ts:526`
+    fallback behavior; implemented in Phase 5).
   - *Two-step authentication (the ledger does not store `credentialHash`):*
     1. **Hosted credential binding:** Authenticate the presented credential
        against the hosted backend's device-credential binding record for
@@ -237,15 +254,22 @@ position-based ledger paging, aligned with [formats-v1 §7.2](formats-v1.md#72-c
        `kind = 1`, `replaces != null`) — and read its verified `kind` and
        invalidation position. (`R` denial on snapshot endpoints is enforced
        strictly from this verified `kind == 2`.)
-  - *Post-revocation read cutoff (enforced on both new and existing `history` endpoints; backend work in Phase 5A):*
+  - *Post-revocation read cutoff (enforced on both new and legacy `history` endpoints, including `cursor`, `after`, `fromIndex`, and batch reads; backend work in Phase 5A):*
     - **`history`:** Capped at **up to and including** the first ledger record
       that invalidated the device (its `tag 5`/`tag 12` revocation, `tag 4`
       atomic replacement, or its membership's `tag 8`/`tag 10` removal), so the
-      device can cryptographically verify its own invalidation.
+      device can cryptographically verify its own invalidation. Both new and
+      legacy `history` endpoints MUST compute the returned `checkpoint`
+      (`headHash`, `length`) from the **last record visible to that caller** —
+      for example, if the device was invalidated at position `150` while the
+      true ledger length is `201`, `history` returns
+      `checkpoint = { headHash: recordHash(150), length: 151 }` and
+      `nextCursor = null` once position `150` is returned. `cursor`, `after`,
+      `fromIndex`, and batch reads all enforce this exact boundary.
     - **`snapshotManifest` / `snapshotChunk`:** Restricted to checkpoints
       **strictly before** that first invalidating record (`checkpointPosition < invalidationPosition`).
     - Members, roles, and `machineId`s added after that invalidating record are
-      never readable by the revoked device.
+      never readable via the revoked device credential.
   - *Other strict boundaries:* Grants **zero** access to encrypted content
     streams, attachments, key-delivery mailboxes, epoch-key envelopes, record
     appends, or snapshot uploads, and **never** applies to unknown, unbound, or

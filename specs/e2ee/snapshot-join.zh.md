@@ -34,7 +34,7 @@ Translation: current
 - **备选 A（仅按 `checkpointPosition`）：** 查询键简单，但把对象寻址耦合到位置定位信息而非 `tag 13` 检查点记录承诺的密码学摘要，也不利于不可变缓存。
 - **备选 B（按 `stateDigest`——推荐）：** 客户端以 `(workspaceId, stateDigest)`（`64` 位小写 hex）读取 manifest 与各个分块。*理由：* 与提案的内容寻址模型一致，在重试与热段推进期间唯一标识不可变归档快照，便于对象存储安全缓存，且未来切换快照传输格式时无需变更查询键。
   - **`p == 0`（创世锚点）：** 位置 `0` 是创世记录（不是 `tag 13` 检查点，也没有 `stateDigest`）。加入设备经 `history`（`fromIndex = 0`）读取索引 `0`，对照固定 `genesisHash` 核验创世记录，然后从位置 `1` 继续重放，不需要拉取 `snapshotManifest` 或 `snapshotChunk`。
-  - **`p > 0`（检查点锚点，`p = 129 * k`，`k >= 1`）：** 机器配对与链接邀请通过 `history`（`fromIndex = p`）读取 `tag 13` 检查点记录，核验 `recordHash == checkpointHash` 后取出 `stateDigest`。**账号配对**的批准 MAC 只认证 `(genesis, admissionRecordHash)`、不含检查点：客户端把服务端给出的定位提示仅当作不可信索引，先用 MAC 固定的 `admissionRecordHash` 核对准入原件，再沿 `previousHash` 严格回溯至最近的 `tag 13` 检查点（或位置 `0` 创世记录），采用该记录的 `stateDigest`（`p == 0` 则从创世重放），并按这条已认证路径算出的 `(parentPosition + 1) * 4,096 B` 计算下载预算。
+  - **`p > 0`（检查点锚点，`p = 129 * k`，`k >= 1`）：** 机器配对与链接邀请通过 `history`（`fromIndex = p`）读取 `tag 13` 检查点记录，核验 `recordHash == checkpointHash` 后取出 `stateDigest`。**账号配对**的批准 MAC 只认证 `(genesis, admissionRecordHash)`、不含检查点：客户端把服务端给出的定位提示仅当作不可信索引，先用 MAC 固定的 `admissionRecordHash` 核对准入原件，再沿 `previousHash` 严格回溯至最近的 `tag 13` 检查点（或位置 `0` 创世记录），采用该记录的 `stateDigest`（`p == 0` 则从创世重放），并统一按 `p = parentPosition + 1 = checkpointPosition` 以 `B = (p + 1) * 4,096 B` 计算下载预算。
 
 ### `cloud-api` DTO 形状（`packages/cloud-api`）
 
@@ -44,7 +44,7 @@ Translation: current
    limit?: number;     // 可选条数上限（1..129），仍受单页 8 MiB 字节上限约束
    ```
    - 服务端返回从 `startIndex === fromIndex` 开始的连续原始记录，透明跨越冷归档段与热段，单页不超过 `8 MiB`（`8,388,608 B`）。
-   - **旧客户端（`#3802`）分页兼容：** 当请求未显式要求新分页（即省略 `fromIndex` 与 `limit`）时，服务端必须继续每页最多返回 **64 条记录**，以兼容现有客户端（拒收 `> 64` 条或总长度 `> 16,384`）。第 5 阶段必须同步更新移动端、桌面端与恢复路径的页长与总长度校验。
+   - **旧客户端（`#3802`）兼容与上线顺序：** **先发布**支持新分页与续跑的读取器（第 5 阶段同步更新移动端、桌面端与恢复路径的页长与 16,384 总长度校验）。旧客户端共存期间，未显式要求新分页（省略 `fromIndex` 与 `limit`）的请求仍每页最多返回 **64 条记录**；若工作区历史超出旧客户端能力范围（总长度 `> 16,384` 或超过 `32 MiB`），服务端必须明确返回**需要升级**错误，绝不返回截短的假链头。
    - `E2eeWorkspaceHistoryPage` 字段不变（`workspaceId`、`genesisHash`、`checkpoint`、`startIndex`、`recordsHex`、`position`、`nextCursor`）。注意记录索引为 `p = startIndex + i`（分页 DTO 中的 `position` 字段是不透明续跑游标，不是数字索引）。客户端仍须校验 `startIndex == expectedNextPosition`、`previousHash == expectedHead`、位置 `0` 为创世记录，以及仅在 **`p > 0`** 时执行检查点节奏校验（`p % 129 === 0` 当且仅当 `tag 13`，见 [formats-v1 §4.7](formats-v1.zh.md#47-tag-13checkpoint)）。
 
 2. **快照清单（`e2eeWorkspaces.snapshotManifest`）：**
@@ -111,15 +111,17 @@ Translation: current
   - *备选（允许凭 `inviteToken` 在 `tag 1` 提交前读取锚点快照）：* 可让受邀者在提交加入请求前预览工作区状态。
   - *决定（拒绝——推荐）：* 未加入受邀者只需 `preview({ token })` 获取 offer（`genesisHash`、`checkpointPosition`、`checkpointHash`）与 `submit({ token, keyPackageHex })` 提交请求。`SnapshotV7` 包含工作区全部成员的 `userId`、角色及全部历史/活跃 `machineId`，在 Admin 提交 `tag 1` 之前开放读取会把完整成员与机器清单泄露给任何拿到转发链接的未批准人员，且协议在 `tag 1` 提交前并不需要快照。
   - *邮件邀请的“首次使用”发生在 `tag 1` 提交**之后**：* Admin 提交 `tag 1` 后，受邀者已成为服务端的活跃成员/绑定设备，按常规成员或设备身份认证拉取首份快照与后续记录。[formats-v1 §7.2](formats-v1.zh.md#72-分块-2-mib) 称之为“未认证邮件邀请首次使用”，并非指调用方没有工作区成员身份，而是指与链接邀请不同，邮件邀请没有服务端之外认证的 `(checkpointPosition, checkpointHash)` 锚点，客户端无法按已认证位置 `p` 推算 `(p + 1) * 4,096 B`，因此在比对安全码前必须执行固定的 `32 MiB` 本地预算。
-  - *超预算恢复路径（不重复提交 `tag 1`）：* 邮件受邀者遇到 `snapshot-budget-exceeded` 时 `tag 1` 已提交，重新走新链接邀请会被账本当作 `replay` 拒绝。恢复方式为**“为现有准入补一个带外锚点”**：保留原来的密钥材料、请求、设备与 membership，由 Admin 在服务端之外提供检查点锚点 `(genesisHash, checkpointPosition, checkpointHash)`，客户端核验该锚点解锁 `B = (p + 1) * 4,096 B` 后继续下载快照，不再提交新的 `tag 1`。
-- **“已撤销的历史绑定设备”的两步核验与读取截止边界：**
+  - *超预算恢复路径（不重复提交 `tag 1`）：* 邮件受邀者遇到 `snapshot-budget-exceeded` 时 `tag 1` 已提交，重新走新链接邀请会被账本当作 `replay` 拒绝。恢复方式为**“为现有准入补一个带外锚点”**：管理员在服务端之外提供**原准入（`tag 1`）之前最近的检查点锚点** `(genesisHash, checkpointPosition, checkpointHash)`（若此前无检查点则为创世 `0`）；客户端保留原来的密钥材料、请求、设备与 membership，按 `p = checkpointPosition` 解锁 `B = (p + 1) * 4,096 B`，从该检查点开始重放并核对原请求、成员实例和本设备公钥，再追到当前链头——`tag 1` 只提交一次。
+- **“已撤销的历史绑定设备”的两步核验、读取截止边界与账号会话隔离：**
+  - *收窄的保证范围：* 撤销读取截止点专门针对**被撤销的设备凭据**（“被撤销**设备凭据**最多只能读到撤销记录”）。活跃成员的**账号会话**保留独立的读取权限（被盗设备上残留账号会话属于账号会话撤销问题，不归 E2EE 账本管）。
+  - *规范客户端要求（第 5 阶段实现）：* 客户端在设备凭据收到 `e2ee_device_revoked` 后，**禁止**改用账号会话重新读取账本（明确改变现有 `network.ts:526` 的回退行为，由第 5 阶段实现）。
   - *两步核验（账本不存 `credentialHash`）：*
     1. **托管端凭据绑定：** 用托管端维护的设备凭据绑定表，认证出示的凭据对应 `(workspaceId, deviceId)`。
     2. **已验证账本身份：** 在同一工作区的已验证账本中确认该 `deviceId` 存在于 `deviceHistory`——覆盖**创世（genesis）登记的创建设备**、`tag 1` 成员准入、`tag 4` 设备准入以及**机器原地替换**（`tag 4`、`kind = 1`、`replaces != null`）——并读取其已验证的 `kind` 与失效位置。（快照接口拒绝 `R` 严格依据此处已验证的 `kind == 2`。）
-  - *撤销后读取截止点（新旧 `history` 接口均须按此执行，后端实现排在第 5 阶段 5A）：*
-    - **`history`：** 截止到**第一条令该设备失效的账本记录（含该条）**（其 `tag 5`/`tag 12` 撤销、`tag 4` 原子替换或所属成员的 `tag 8`/`tag 10` 移除），以便设备密码学核验自己被移除。
+  - *撤销后读取截止点（新旧 `history` 接口及 `cursor`、`after`、`fromIndex`、批量读取均须按此执行；后端实现排在第 5 阶段 5A）：*
+    - **`history`：** 截止到**第一条令该设备失效的账本记录（含该条）**（其 `tag 5`/`tag 12` 撤销、`tag 4` 原子替换或所属成员的 `tag 8`/`tag 10` 移除），以便设备密码学核验自己被移除。新旧接口返回的 `checkpoint`（`headHash`、`length`）都必须按**调用方能看到的最后一条记录**生成——例如设备在位置 `150` 被撤销而真实链长为 `201` 时，返回 `checkpoint = { headHash: recordHash(150), length: 151 }` 且读到位置 `150` 时 `nextCursor = null`；`cursor`、`after`、`fromIndex` 与批量读取均遵守同一边界。
     - **`snapshotManifest` / `snapshotChunk`：** 仅允许读取**严格早于该失效记录的检查点**（`checkpointPosition < invalidationPosition`）。
-    - 撤销之后新增的成员、角色与 `machineId` 均不得再被该设备读到。
+    - 撤销之后新增的成员、角色与 `machineId` 均不得再通过该被撤销设备凭据读到。
   - *其他严格边界：* **绝不**授予任何加密内容流、附件、密钥投递邮箱、纪元密钥信封、记录追加或快照上传权限，也**绝不**适用于未知、未绑定或从未准入的设备（如待审/被拒加入请求、未加入受邀者）。
 
 ## 持久重开与撤销
