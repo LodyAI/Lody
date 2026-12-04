@@ -42,12 +42,14 @@ const TrustSchema = Schema.Struct({
   length: Schema.Number,
 });
 const PackageSchema = Schema.Struct({
-  formatVersion: Schema.Literal(1),
+  formatVersion: Schema.Literal(2),
   genesis: Schema.String,
   membershipId: Schema.String,
-  signingPublic: Schema.Uint8Array,
+  deviceId: Schema.String,
+  signatureSeed: Schema.Uint8Array,
+  transportPublic: Schema.Uint8Array,
   encryptionPublic: Schema.Uint8Array,
-  signingPrivate: Schema.Uint8Array,
+  transportPrivate: Schema.Uint8Array,
   encryptionPrivate: Schema.Uint8Array,
   credentialSecret: Schema.Uint8Array,
   generation: Schema.Number,
@@ -83,6 +85,7 @@ export function ownRecoveryPackage(input: RecoveryPrivatePackage): RecoveryPriva
   const value = Result.getOrThrow(Schema.decodeUnknownResult(PackageSchema)(input));
   fromHex(value.genesis);
   fromHex(value.membershipId, 16);
+  fromHex(value.deviceId);
   fromHex(value.trust.head);
   if (
     !Number.isSafeInteger(value.generation) ||
@@ -92,18 +95,20 @@ export function ownRecoveryPackage(input: RecoveryPrivatePackage): RecoveryPriva
     !value.trust.source ||
     value.trust.source.length > 2048 ||
     value.trust.genesisRecord.length > 8192 ||
-    value.signingPublic.length !== 32 ||
+    value.signatureSeed.length !== 32 ||
+    value.transportPublic.length !== 32 ||
     value.encryptionPublic.length !== 1216 ||
-    !isRfc8410Pkcs8(value.signingPrivate, 0x70) ||
+    !isRfc8410Pkcs8(value.transportPrivate, 0x70) ||
     value.encryptionPrivate.length !== 32 ||
     value.credentialSecret.length !== 32
   )
     throw vaultError('invalid-input');
   return {
     ...value,
-    signingPublic: new Uint8Array(value.signingPublic),
+    signatureSeed: new Uint8Array(value.signatureSeed),
+    transportPublic: new Uint8Array(value.transportPublic),
     encryptionPublic: new Uint8Array(value.encryptionPublic),
-    signingPrivate: new Uint8Array(value.signingPrivate),
+    transportPrivate: new Uint8Array(value.transportPrivate),
     encryptionPrivate: new Uint8Array(value.encryptionPrivate),
     credentialSecret: new Uint8Array(value.credentialSecret),
     trust: { ...value.trust, genesisRecord: new Uint8Array(value.trust.genesisRecord) },
@@ -111,7 +116,8 @@ export function ownRecoveryPackage(input: RecoveryPrivatePackage): RecoveryPriva
 }
 /** Overwrite a private recovery package's secret bytes. */
 export function wipeRecoveryPackage(value: RecoveryPrivatePackage) {
-  value.signingPrivate.fill(0);
+  value.signatureSeed.fill(0);
+  value.transportPrivate.fill(0);
   value.encryptionPrivate.fill(0);
   value.credentialSecret.fill(0);
 }
@@ -452,7 +458,8 @@ const makeSession = Effect.fnUntraced(function* (input: {
             (decoded) =>
               attempt(() => {
                 if (
-                  !bytesEqual(decoded.signingPrivate, owned.signingPrivate) ||
+                  !bytesEqual(decoded.signatureSeed, owned.signatureSeed) ||
+                  !bytesEqual(decoded.transportPrivate, owned.transportPrivate) ||
                   !bytesEqual(decoded.encryptionPrivate, owned.encryptionPrivate)
                 )
                   throw vaultError('authentication');

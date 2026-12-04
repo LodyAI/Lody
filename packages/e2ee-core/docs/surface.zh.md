@@ -69,7 +69,7 @@ services 入口还导出 `SnapshotPublicationJournal`、`SnapshotPublicationErro
 
 | Machine sharing | `verifyMachineSharingGeneration`, `VerifiedMachineSharingGeneration`, `MachineSharingAdmission`, `updateMachineSharingState`, `encodeMachineSharingPolicy`, `decodeMachineSharingPolicy`, `machineSharingContentScope`, `machineSharingDigest`, `sealMachineSharingPolicy`, `openMachineSharingPolicy`, `authorizeMachineExecution`, `MachineSharingBinding`, `MachineSharingState`, `MachineSharingChange`, `MachineSharingPolicy`, `MachineSharingHead`, `VerifiedMachineSharingPolicy`, `MachineExecutionDecision` |
 
-`deriveDeviceKeySet({ signatureSeed, encryptionSeed, transportSeed })` 返回后量子密钥组（`controlPublicKey` 2,049 B = ML-DSA-65 || 控制 P-384，`signingPublicKey` 97 B 设备 P-384，`encryptionPublicKey` 1,216 B X-Wing，`transportPublicKey` 32 B Ed25519）以及 `deviceId = SHA-256("lody-e2ee/device-id/v1\0" || 密钥组)`（formats-v1 §2.1、§3）。它只在签名密钥 WebAssembly 模块内派生公钥，没有该模块时返回 `native-unavailable`。deviceId 只是指纹，不证明持有私钥，也不证明密钥是新的。账本暂未使用这些密钥。
+`deriveDeviceKeySet` 接收签名、加密与传输三个种子，返回后量子密钥组（controlPublicKey 2,049 B = ML-DSA-65 || 控制 P-384，signingPublicKey 97 B 设备 P-384，encryptionPublicKey 1,216 B X-Wing，transportPublicKey 32 B Ed25519）以及 deviceId = SHA-256("lody-e2ee/device-id/v1\0" || 密钥组)（formats-v1 §2.1、§3）。它只在签名密钥 WebAssembly 模块内派生公钥，没有该模块时返回 native-unavailable。deviceId 只是指纹，不证明持有私钥，也不证明密钥是新的。账本暂未使用这些密钥。
 
 ## `@lody/e2ee-core/host` — 后端合同
 
@@ -118,7 +118,7 @@ SDK 的 SDK open 方法 仍只返回明文字节。
 仅 Node 可用，由显式 Scope 持有。宿主负责核对 KEK 包装器的实际保护能力；
 文件保护只能创建机器身份，个人身份必须使用系统安全存储。
 
-每个设备原件在 112 字节正文中保存三个种子（传输 Ed25519 PKCS#8、X-Wing 种子、签名种子），AAD 为 `lody-e2ee/local-device/v2\0` 并绑定 deviceId（formats-v1 §10.2）。准备好的设备与已打开的设备都提供 `keyBundle` 和 `deviceId`，每次打开都从种子重新计算，不一致即为 `corrupt`。账本采用后量子密钥组之前，仍用 Ed25519 传输密钥签名。旧的 80 字节格式不再读取。
+每个设备原件在 112 字节正文中保存三个种子（传输 Ed25519 PKCS#8、X-Wing 种子、签名种子），AAD 为 `lody-e2ee/local-device/v2\0` 并绑定 deviceId（formats-v1 §10.2）。准备好的设备与已打开的设备都提供密钥组和 deviceId，每次打开都从种子重新计算，不一致即按 corrupt 失败。账本采用后量子密钥组之前，仍用 Ed25519 传输密钥签名。旧的 80 字节格式不再读取。
 
 `NodeE2eeCustody.prepareDeviceCredential(genesis, signingPublicKey)` 一次性持久保存独立的 32 字节设备访问凭证，返回小写 hex 凭证及原字节的 SHA-256。`NodeE2eeCustody.deviceCredential` 只重开已有原件，缺失或损坏时不重新生成。凭证用独立用途域、genesis 与设备公钥绑定后由现有 KEK 保护，不改变设备文件和 epoch 密钥格式。它只用于服务端访问，不是内容密钥。
 
