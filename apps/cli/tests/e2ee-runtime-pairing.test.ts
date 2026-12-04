@@ -40,17 +40,20 @@ import {
   extendLedger,
   hashRecordBytes,
   inspectContentFrame,
-  prepareDeviceAdmission,
   prepareEpochEnvelope,
-  prepareJoinRequest,
-  prepareLedgerCommand,
   prepareLedgerRecord,
   sealHistoryPacket,
-  signGenesisRecord,
-  signLedgerRecord,
   verifyDeviceCredentialBinding,
   verifyLedger,
 } from '@lody/e2ee-core/protocol';
+import {
+  prepareDeviceAdmission,
+  prepareJoinRequest,
+  prepareLedgerCommand,
+  signGenesisRecord,
+  signLedgerRecord,
+  machineAdmissionFromMaterial,
+} from './e2ee-ledger-v2';
 import { makeNodeE2eeCustody } from '@lody/e2ee-core/adapters/node-custody';
 import { makeCliE2eeCustody } from '../src/lib/e2ee/custody';
 import { makeCliE2eeRuntime } from '../src/lib/e2ee/runtime';
@@ -268,7 +271,8 @@ describe('machine E2EE local runtime', () => {
         if (damage === 'pin') pin.exec('UPDATE ledger_pin SET count=0');
         pin.close();
         const damaged = fixture.record.slice();
-        damaged[damaged.length - 1] ^= 1;
+        // Records hash their body only (formats-v1 §4.1): damage a body byte.
+        damaged[8] ^= 1;
         const history = new DatabaseSync(join(directory, 'runtime', 'history.sqlite'));
         if (damage === 'history')
           history.prepare('UPDATE records SET record=? WHERE position=1').run(damaged);
@@ -567,20 +571,7 @@ describe('machine E2EE local runtime', () => {
           );
           return yield* signLedgerRecord(
             Result.getOrThrow(
-              prepareLedgerCommand(view, owner.publicKey, {
-                _tag: 'AdmitDevice',
-                kind: 'machine',
-                machineId: 'machine',
-                signingPublicKey: Result.getOrThrow(
-                  Bytes.signingPublicKey(Buffer.from(material.signingPublicKey, 'hex'))
-                ),
-                encryptionPublicKey: Result.getOrThrow(
-                  Bytes.encryptionPublicKey(Buffer.from(material.encryptionPublicKey, 'hex'))
-                ),
-                possessionSignature: Result.getOrThrow(
-                  Bytes.signature(Buffer.from(material.possessionSignature, 'hex'))
-                ),
-              })
+              prepareLedgerCommand(view, owner.publicKey, machineAdmissionFromMaterial(material))
             ),
             owner
           );
@@ -732,20 +723,7 @@ describe('machine E2EE local runtime', () => {
               })
             );
           });
-          yield* append({
-            _tag: 'AdmitDevice',
-            kind: 'machine',
-            machineId: 'machine',
-            signingPublicKey: Result.getOrThrow(
-              Bytes.signingPublicKey(Buffer.from(original.signingPublicKey, 'hex'))
-            ),
-            encryptionPublicKey: Result.getOrThrow(
-              Bytes.encryptionPublicKey(Buffer.from(original.encryptionPublicKey, 'hex'))
-            ),
-            possessionSignature: Result.getOrThrow(
-              Bytes.signature(Buffer.from(original.possessionSignature, 'hex'))
-            ),
-          });
+          yield* append(machineAdmissionFromMaterial(original));
           yield* append(
             yield* prepareDeviceAdmission({
               genesis: signed.genesis,
@@ -1595,9 +1573,7 @@ describe('machine E2EE local runtime', () => {
                 ),
               ],
             ] as const) {
-              const body = Result.getOrThrow(
-                encodeCbor([view.head.toBytes(), owner.publicKey.toBytes(), op])
-              );
+              const body = Result.getOrThrow(encodeCbor([view.head.toBytes(), owner.deviceId, op]));
               const record = yield* signLedgerRecord(
                 Result.getOrThrow(prepareLedgerRecord(view, body)),
                 owner

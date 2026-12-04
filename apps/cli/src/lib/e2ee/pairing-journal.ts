@@ -12,12 +12,15 @@ import {
 import {
   Bytes,
   decodeRecord,
+  deviceIdOf,
+  deviceTransportKey,
+  evidenceKeyBundle,
   hashRecordBytes,
+  possessionDigestOf,
   prepareDeviceAdmission,
   signDeviceCredentialBinding,
   verifyDeviceCredentialBinding,
-  possessionSigningBytes,
-  verifySignature,
+  verifyDeviceEvidence,
   verifyLedgerEffect,
   type LedgerView,
 } from '@lody/e2ee-core/protocol';
@@ -150,14 +153,14 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
       db.exec('BEGIN IMMEDIATE');
       try {
         db.exec(
-          'CREATE TABLE pairings(session TEXT PRIMARY KEY,context TEXT NOT NULL,material TEXT,device_id TEXT,admission BLOB,creating INTEGER NOT NULL DEFAULT 0,CHECK((material IS NULL)=(device_id IS NULL))); CREATE TABLE current_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1),session TEXT NOT NULL); PRAGMA user_version=4; PRAGMA application_id=1279602762'
+          'CREATE TABLE pairings(session TEXT PRIMARY KEY,context TEXT NOT NULL,material TEXT,admission BLOB,creating INTEGER NOT NULL DEFAULT 0); CREATE TABLE current_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1),session TEXT NOT NULL); PRAGMA user_version=3; PRAGMA application_id=1279602762'
         );
         db.exec('COMMIT');
       } catch (cause) {
         db.exec('ROLLBACK');
         throw cause;
       }
-    } else if (version !== 4 || id !== 1279602762) throw failure('corrupt');
+    } else if (version !== 3 || id !== 1279602762) throw failure('corrupt');
   });
   const read = (session: string) =>
     db
@@ -192,22 +195,25 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
       },
       raw(material.bindingSignature)
     );
-    const possession = Result.getOrThrow(
-      possessionSigningBytes({
-        genesis,
-        targetMembershipId: Result.getOrThrow(Bytes.membershipId(raw(expected.membershipId))),
-        signingPublicKey,
-        encryptionPublicKey: Result.getOrThrow(
-          Bytes.encryptionPublicKey(raw(material.encryptionPublicKey))
-        ),
-        kind: 'machine',
-        machineId: expected.machineId,
-      })
-    );
+    // possess/v3 evidence (formats-v1 §5.3): both signatures over this exact
+    // admission, and a key bundle naming the material's deviceId and keys.
+    const evidence = raw(material.possessionEvidenceHex);
+    const keyBundle = evidenceKeyBundle(evidence);
     if (
       Result.isFailure(bound) ||
+      Result.isFailure(keyBundle) ||
+      hex(deviceIdOf(keyBundle.success)) !== material.deviceId ||
+      hex(keyBundle.success.transportPublicKey) !== material.signingPublicKey ||
+      hex(keyBundle.success.encryptionPublicKey) !== material.encryptionPublicKey ||
       Result.isFailure(
-        verifySignature(signingPublicKey.toBytes(), possession, raw(material.possessionSignature))
+        verifyDeviceEvidence(evidence, {
+          genesis,
+          targetMembershipId: Result.getOrThrow(Bytes.membershipId(raw(expected.membershipId))),
+          kind: 'machine',
+          machineId: expected.machineId,
+          keyBundle: keyBundle.success,
+          possessionDigest: possessionDigestOf(evidence),
+        })
       )
     )
       throw failure('corrupt');
@@ -359,16 +365,12 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
       }
       if (missing && original.creating) {
         // Node custody names each credential by its device's deviceId, which the
-        // published row records beside its material.
+        // published material carries.
         const published = yield* sql(() =>
           db
-            .prepare('SELECT device_id FROM pairings WHERE material IS NOT NULL')
+            .prepare('SELECT material FROM pairings WHERE material IS NOT NULL')
             .all()
-            .map((row) => {
-              const deviceId = String(row.device_id);
-              if (!/^[0-9a-f]{64}$/.test(deviceId)) throw failure('corrupt');
-              return deviceId;
-            })
+            .map((row) => MaterialSchema.parse(JSON.parse(String(row.material))).deviceId)
         );
         const names = yield* io(async () => {
           try {
@@ -429,6 +431,7 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
           MaterialSchema.parse(JSON.parse(String(original.retained?.material)))
         );
         if (
+          prior.deviceId !== hex(device.deviceId) ||
           prior.signingPublicKey !== hex(device.publicKey.toBytes()) ||
           prior.encryptionPublicKey !== hex(device.enc.toBytes()) ||
           prior.credentialHash !== credential.credentialHash
@@ -440,10 +443,9 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
         const admission = yield* prepareDeviceAdmission({
           genesis,
           membershipId: Result.getOrThrow(Bytes.membershipId(raw(expected.membershipId))),
-          encryptionPublicKey: device.enc,
           kind: 'machine',
           machineId: expected.machineId,
-          signer: device,
+          signer: device.ledgerSigner,
         });
         const binding = yield* signDeviceCredentialBinding({
           genesis,
@@ -454,10 +456,11 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
         });
         const material: MachinePairingMaterial = {
           pairingSessionId: expected.pairingSessionId,
+          deviceId: hex(device.deviceId),
           signingPublicKey: hex(device.publicKey.toBytes()),
           encryptionPublicKey: hex(device.enc.toBytes()),
+          possessionEvidenceHex: hex(admission.evidence),
           credentialHash: credential.credentialHash,
-          possessionSignature: hex(admission.possessionSignature.toBytes()),
           bindingSignature: hex(binding.toBytes()),
           protection: custody.protection,
         };
@@ -473,9 +476,10 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
             )
               throw failure('conflict');
             const encoded = JSON.stringify(material);
-            db.prepare(
-              'UPDATE pairings SET material=?,device_id=? WHERE session=? AND material IS NULL'
-            ).run(encoded, hex(device.deviceId), expected.pairingSessionId);
+            db.prepare('UPDATE pairings SET material=? WHERE session=? AND material IS NULL').run(
+              encoded,
+              expected.pairingSessionId
+            );
             db.prepare(
               'INSERT INTO current_identity(singleton,session) VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET session=excluded.session'
             ).run(expected.pairingSessionId);
@@ -505,6 +509,7 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
         const { material } = load(expected);
         verifyMaterial(expected, material);
         if (
+          material.deviceId !== hex(device.deviceId) ||
           material.signingPublicKey !== hex(device.publicKey.toBytes()) ||
           material.encryptionPublicKey !== hex(device.enc.toBytes()) ||
           material.credentialHash !== credential.credentialHash
@@ -555,6 +560,7 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
           !own ||
           own.kind !== 'machine' ||
           own.machineId !== expected.machineId ||
+          hex(own.deviceId.toBytes()) !== material.deviceId ||
           hex(own.membershipId.toBytes()) !== expected.membershipId ||
           hex(own.encryptionPublicKey.toBytes()) !== material.encryptionPublicKey ||
           !state.members.has(expected.membershipId)
@@ -569,6 +575,11 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
             'SELECT context,material,admission,creating FROM pairings WHERE material IS NOT NULL'
           )
           .all() as Row[];
+        // Records name signers by deviceId; the frontend is pinned by its transport key.
+        const signerTransport = (signer: Bytes.DeviceId) => {
+          const key = deviceTransportKey(audited, signer);
+          return Result.isSuccess(key) ? hex(key.success.toBytes()) : null;
+        };
         const found = records.find((record) => {
           const body = Result.getOrThrow(decodeRecord(record)).body;
           return (
@@ -576,9 +587,7 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
             body.operation.type === 'admitDevice' &&
             body.operation.kind === 'machine' &&
             body.operation.machineId === expected.machineId &&
-            hex(body.operation.signingPublicKey.toBytes()) === material.signingPublicKey &&
-            hex(body.operation.encryptionPublicKey.toBytes()) === material.encryptionPublicKey &&
-            hex(body.operation.possessionSignature.toBytes()) === material.possessionSignature &&
+            hex(deviceIdOf(body.operation.keyBundle)) === material.deviceId &&
             preparations.some((original) => {
               const prior = context(ContextSchema.parse(JSON.parse(original.context)));
               if (
@@ -588,7 +597,7 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
                 prior.genesisHash !== expected.genesisHash ||
                 prior.genesisRecordHex !== expected.genesisRecordHex ||
                 prior.membershipId !== expected.membershipId ||
-                prior.frontendSigningPublicKey !== hex(body.signer.toBytes())
+                signerTransport(body.signer) !== prior.frontendSigningPublicKey
               )
                 return false;
               const retained = load(prior);
@@ -597,7 +606,10 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
                 retained.material.signingPublicKey !== material.signingPublicKey ||
                 retained.material.encryptionPublicKey !== material.encryptionPublicKey ||
                 retained.material.credentialHash !== material.credentialHash ||
-                retained.material.possessionSignature !== material.possessionSignature
+                // Evidence signatures are randomized, so two sessions of one device carry
+                // different evidence bytes over the same body; the admitted deviceId,
+                // kind and machineId bind the admission to this identity instead.
+                retained.material.deviceId !== material.deviceId
               )
                 return false;
               if (
