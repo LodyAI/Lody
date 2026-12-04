@@ -8,11 +8,11 @@ keys or authority: everything they return is re-verified by clients. The rules
 below exist so a server cannot be used to spam, replay or hide delivery state,
 and so honest servers behave the same.
 
-| Capability | Client port | Needs a ledger view on the server? | Contract helpers |
-| --- | --- | --- | --- |
-| Ledger log | `LedgerLog`, `LedgerFeedSource` | no (content-agnostic) | — |
-| Key mailbox | `KeyMailbox` | **yes**, to check eligibility | `@lody/e2ee-core/host` |
-| Epoch staging | `EpochStagingStore` | no | `@lody/e2ee-core/host` |
+| Capability    | Client port                     | Needs a ledger view on the server? | Contract helpers       |
+| ------------- | ------------------------------- | ---------------------------------- | ---------------------- |
+| Ledger log    | `LedgerLog`, `LedgerFeedSource` | no (content-agnostic)              | —                      |
+| Key mailbox   | `KeyMailbox`                    | **yes**, to check eligibility      | `@lody/e2ee-core/host` |
+| Epoch staging | `EpochStagingStore`             | no                                 | `@lody/e2ee-core/host` |
 
 `@lody/e2ee-core/host` is platform-neutral (no Node APIs) and runs inside a
 backend. A complete runnable reference of the mailbox rules is
@@ -20,7 +20,7 @@ backend. A complete runnable reference of the mailbox rules is
 (`src/adapters/node-sqlite/reference-mailbox-host.ts`).
 
 **Authentication.** Every mailbox and staging request is made by an
-authenticated device. The server derives the *principal* (the device's signing
+authenticated device. The server derives the _principal_ (the device's signing
 key) from the session or from a device access credential bound when the device
 was admitted, never from the request body.
 
@@ -219,6 +219,6 @@ intersected with ledger/request deadlines. A server withholding newer versions
 can hide unknown withdrawal indefinitely despite those reads. Signatures and
 local chains provide no globally-latest proof; trusting complete latest delivery
 remains pending owner confirmation. No network or execution integration is enabled
-by this contract. See the [pending Spec increment](../../../specs/e2ee-foundations.md#machine-sharing-policy-pending-approval-increment).
+by this contract. See the [Spec increment](../../../specs/e2ee-foundations.md#machine-sharing-policy-owner-approved-2026-11-24).
 
 A host `self-service-rate-limited` response must mean this attempt never entered CAS; never relabel an unknown upstream outcome with it. Clients use this guarantee only for a fresh first attempt; old pending originals still reconcile. The reference host clamps clock rollback to the member’s latest persisted issue time and maps storage/closed/transport failures to 500/503/502.

@@ -23,6 +23,8 @@ import {
 } from '@lody/e2ee-core/protocol';
 import { join } from 'node:path';
 import { E2eeWorkspaceControlPage } from '../src/components/pages/e2ee-workspace-control-page';
+import { E2eeWorkspaceCreationOption } from '../src/components/pages/e2ee-workspace-creation-option';
+import { setXWingHpkeWasmEnabled } from '@lody/e2ee-core/internal';
 import {
   appendLedgerHistory,
   bytesToHex,
@@ -873,6 +875,48 @@ describe('E2eeWorkspaceControlPage mobile drill-down navigation', () => {
         configurable: true,
         value: originalMatchMedia,
       });
+    }
+  });
+
+  it('shows WebAssembly and Lockdown Mode guidance when WebAssembly is unavailable', () => {
+    render({
+      failure: { kind: 'wasm-unavailable', code: 'e2ee_wasm_unavailable' },
+      onCheckForUpdates: vi.fn(),
+    });
+    const alert = container!.querySelector('[data-failure-kind="wasm-unavailable"]');
+    expect(alert).not.toBeNull();
+    expect(alert!.textContent).toContain('e2ee.failure.wasmUnavailable.title');
+    expect(alert!.textContent).toContain('e2ee.failure.wasmUnavailable.body');
+    expect(alert!.querySelector('[data-failure-action="refresh"]')).toBeNull();
+    expect(alert!.querySelector('[data-failure-action="update"]')).toBeNull();
+  });
+
+  it('shows WebAssembly guidance card on encrypted workspace creation when WebAssembly is unavailable', () => {
+    setXWingHpkeWasmEnabled(false);
+    try {
+      container = document.createElement('div');
+      document.body.appendChild(container);
+      root = createRoot(container);
+      act(() =>
+        root!.render(
+          withTestI18n(
+            <E2eeWorkspaceCreationOption
+              selected
+              supported
+              disabled={false}
+              paidRequired={false}
+              onChange={() => {}}
+            />,
+            createTestI18n({ keyLabels: true })
+          )
+        )
+      );
+      const card = container.querySelector('[data-testid="e2ee-wasm-unavailable-card"]');
+      expect(card).not.toBeNull();
+      expect(card!.textContent).toContain('e2ee.failure.wasmUnavailable.title');
+      expect(card!.textContent).toContain('e2ee.failure.wasmUnavailable.body');
+    } finally {
+      setXWingHpkeWasmEnabled(true);
     }
   });
 });

@@ -142,7 +142,7 @@ describe('signature-key WebAssembly module', () => {
         } as RecoveryPrivatePackage)
       )
     );
-    expect(recovery).toMatchObject({ code: 'unavailable' });
+    expect(recovery).toMatchObject({ code: 'wasm-unavailable' });
   });
   it('uses a bundler-compiled module where compiling from bytes is forbidden (workerd)', async () => {
     const compiled = new WebAssembly.Module(readFileSync(packagedWasm));

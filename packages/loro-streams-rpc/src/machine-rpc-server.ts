@@ -52,7 +52,7 @@ import type {
 } from '@lody/shared';
 import {
   IosSimulatorRemoteResponseSchema,
-  type RpcSecretPublicKey,
+  type AnyRpcSecretPublicKey,
   type IosSimulatorRequest,
   type IosSimulatorResponse,
   type PreviewControlProof,
@@ -435,7 +435,7 @@ type RpcServerDeps = {
     requesterUserId: string;
     operation: RemoteAutomationOperation;
     proof: RemoteAutomationProof;
-    responseKey: RpcSecretPublicKey;
+    responseKey: AnyRpcSecretPublicKey;
   }) => Promise<RemoteAutomationRpcResult>;
   pingMachine?: (args: { requestId: string }) => Promise<MachinePingResponse>;
   restartMachine?: (args: {
@@ -641,10 +641,13 @@ type RpcServerDeps = {
     character?: number;
   }) => Promise<CodeCollabV2LspUnsupported>;
   controlIosSimulator?: (
-    args: IosSimulatorRequest & { proof: PreviewControlProof; responseKey: RpcSecretPublicKey }
+    args: IosSimulatorRequest & { proof: PreviewControlProof; responseKey: AnyRpcSecretPublicKey }
   ) => Promise<IosSimulatorResponse>;
   controlAndroidEmulator?: (
-    args: AndroidEmulatorRequest & { proof: PreviewControlProof; responseKey: RpcSecretPublicKey }
+    args: AndroidEmulatorRequest & {
+      proof: PreviewControlProof;
+      responseKey: AnyRpcSecretPublicKey;
+    }
   ) => Promise<AndroidEmulatorResponse>;
   getSessionPreviewStatus?: (args: {
     sessionId: SessionId;
@@ -779,7 +782,9 @@ export class LoroStreamsMachineRpcServer {
       return;
     }
     this.stopped = true;
+    for (const recipient of this.acpAuthorizationCodeRecipients.values()) recipient.dispose();
     this.acpAuthorizationCodeRecipients.clear();
+    for (const entry of this.sorbetRecipients.values()) entry.recipient.dispose();
     this.sorbetRecipients.clear();
     for (const controller of this.acpCapabilitiesRefreshControllers.values()) {
       controller.abort();
@@ -1316,11 +1321,14 @@ export class LoroStreamsMachineRpcServer {
           if (!this.deps.controlSorbet) throw new Error('Sorbet remote control unavailable.');
           if (params.action === 'prepare') {
             for (const [id, entry] of this.sorbetRecipients) {
-              if (entry.expiresAt <= this.now()) this.sorbetRecipients.delete(id);
+              if (entry.expiresAt <= this.now()) {
+                entry.recipient.dispose();
+                this.sorbetRecipients.delete(id);
+              }
             }
             if (this.sorbetRecipients.size >= 128 || this.sorbetRecipients.has(params.requestId))
               throw new Error('Sorbet remote request could not be prepared.');
-            const recipient = await createRpcSecretRecipient();
+            const recipient = await createRpcSecretRecipient(params.rpcSecretVersion ?? 1);
             const runtimeNonce = crypto.randomUUID();
             const expiresAt = this.now() + 60_000;
             this.sorbetRecipients.set(params.requestId, {
@@ -1342,8 +1350,10 @@ export class LoroStreamsMachineRpcServer {
           }
           const pending = this.sorbetRecipients.get(params.requestId);
           this.sorbetRecipients.delete(params.requestId);
-          if (!pending || pending.expiresAt < this.now() || pending.nonce !== params.runtimeNonce)
+          if (!pending || pending.expiresAt < this.now() || pending.nonce !== params.runtimeNonce) {
+            pending?.recipient.dispose();
             throw new Error('Sorbet remote request expired.');
+          }
           const context = JSON.stringify([
             'machine/sorbet-control',
             this.deps.workspaceId,
@@ -1351,7 +1361,12 @@ export class LoroStreamsMachineRpcServer {
             params.requestId,
             params.runtimeNonce,
           ]);
-          const plaintext = await pending.recipient.decrypt(params.operationEnvelope, context);
+          let plaintext: string;
+          try {
+            plaintext = await pending.recipient.decrypt(params.operationEnvelope, context);
+          } finally {
+            pending.recipient.dispose();
+          }
           const operation = SorbetRemoteControlOperationSchema.parse(JSON.parse(plaintext));
           const result = await this.deps.controlSorbet(operation);
           const resultEnvelope = await encryptRpcSecret(
@@ -1535,8 +1550,12 @@ export class LoroStreamsMachineRpcServer {
             return;
           }
           const isStart = request.params.action === 'start';
-          const recipient = isStart ? await createRpcSecretRecipient() : undefined;
+          const recipient =
+            request.params.action === 'start'
+              ? await createRpcSecretRecipient(request.params.rpcSecretVersion ?? 1)
+              : undefined;
           if (recipient) {
+            this.acpAuthorizationCodeRecipients.get(request.params.requestId)?.dispose();
             this.acpAuthorizationCodeRecipients.set(request.params.requestId, recipient);
           }
           let progressWrites: Promise<void> = Promise.resolve();
@@ -1661,10 +1680,14 @@ export class LoroStreamsMachineRpcServer {
             await appendResultResponse(request.replyTo, request.id, request.method, response);
             return;
           } finally {
-            if (isStart) {
-              this.acpAuthorizationCodeRecipients.delete(request.params.requestId);
-            } else if (request.params.action === 'cancel') {
-              this.acpAuthorizationCodeRecipients.delete(request.params.authenticationRequestId);
+            const ended = isStart
+              ? request.params.requestId
+              : request.params.action === 'cancel'
+                ? request.params.authenticationRequestId
+                : undefined;
+            if (ended !== undefined) {
+              this.acpAuthorizationCodeRecipients.get(ended)?.dispose();
+              this.acpAuthorizationCodeRecipients.delete(ended);
             }
           }
         }

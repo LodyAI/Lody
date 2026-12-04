@@ -1890,12 +1890,17 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
 
       let offline = true;
       let maxObservedRooms = 0;
-      const offlineFailedStreams = new Set<string>();
       const onlineUploadedStreams = new Set<string>();
       const allOnlineUploaded = Promise.withResolvers<void>();
-      let offlineFetchSignal = Promise.withResolvers<void>();
-      let offlineClosedCount = 0;
-      const allOfflineClosed = Promise.withResolvers<void>();
+      const unsettledFetched = Promise.withResolvers<void>();
+      const fetched = new Map(offlineIds.map((id) => [id, Promise.withResolvers<void>()]));
+      const offlineRoomClosed = new Map(
+        offlineIds.map((id) => [id, Promise.withResolvers<void>()])
+      );
+      const retirementIds = ['probe-retirement-a', 'probe-retirement-b'] as SessionId[];
+      const retirementEntered = retirementIds.map(() => Promise.withResolvers<void>());
+      const releaseRetirement = Promise.withResolvers<void>();
+      const releaseSecondJoin = Promise.withResolvers<void>();
       let onlineClosedCount = 0;
       const allOnlineClosed = Promise.withResolvers<void>();
       const offlineStreamIds = new Set(offlineIds.map((sid) => `lody-session:${sid}`));
@@ -1913,8 +1918,9 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
                 unsub();
                 if (!offlineStreamIds.has(streamId)) return;
                 if (offline) {
-                  offlineClosedCount += 1;
-                  if (offlineClosedCount >= offlineIds.length) allOfflineClosed.resolve();
+                  offlineRoomClosed
+                    .get(streamId.slice('lody-session:'.length) as SessionId)
+                    ?.resolve();
                 } else {
                   onlineClosedCount += 1;
                   if (onlineClosedCount >= offlineIds.length) allOnlineClosed.resolve();
@@ -1931,8 +1937,18 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
           typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
         );
         if (offline) {
-          offlineFailedStreams.add(url.pathname);
-          offlineFetchSignal.resolve();
+          if (
+            url.pathname ===
+            `/ds/lody/${encodeURIComponent(getLoroSessionHistoryStreamId(workspaceId, unsettledId))}`
+          )
+            unsettledFetched.resolve();
+          for (const sid of offlineIds) {
+            if (
+              url.pathname ===
+              `/ds/lody/${encodeURIComponent(getLoroSessionHistoryStreamId(workspaceId, sid))}`
+            )
+              fetched.get(sid)!.resolve();
+          }
           return new Response('unavailable', { status: 503 });
         }
         const response = await server.fetch(input, init);
@@ -1956,13 +1972,21 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
             streamsBaseUrl: server.baseUrl,
             webSocketEnabled: false,
             auth: () => Effect.succeed('tok-offline-probe'),
-            isOwned: async () => true,
+            isOwned: async (sid) => {
+              const index = retirementIds.indexOf(sid);
+              if (index < 0) return true;
+              retirementEntered[index]!.resolve();
+              await releaseRetirement.promise;
+              return false;
+            },
             acquireOwner: async () => ({
               client: trackedOwnerClient,
               owner: owner.owner,
               release: async () => {},
             }),
             resolveLocalStream: async (_c, _o, sid) => {
+              // Hold one native join behind its sibling's fetch to exercise uneven worker progress.
+              if (sid === offlineIds[1]) await releaseSecondJoin.promise;
               maxObservedRooms = Math.max(maxObservedRooms, sync.activeRoomCount());
               return `lody-session:${sid}`;
             },
@@ -1974,14 +1998,28 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
           }).pipe(Scope.provide(scope));
 
           for (const sid of offlineIds) yield* sync.enqueueIfPendingLocal(sid);
-          while (offlineClosedCount < offlineIds.length) {
-            yield* Effect.promise(() => offlineFetchSignal.promise);
-            offlineFetchSignal = Promise.withResolvers<void>();
+          for (const sid of retirementIds) yield* sync.enqueueIfPendingLocal(sid);
+          // Both native joins must reach transport before either shared-clock deadline advances.
+          for (let start = 0; start < offlineIds.length; start += 2) {
+            const wave = offlineIds.slice(start, start + 2);
+            if (start === 0) {
+              yield* Effect.promise(() => fetched.get(wave[0]!)!.promise);
+              releaseSecondJoin.resolve();
+            }
+            yield* Effect.promise(() => Promise.all(wave.map((sid) => fetched.get(sid)!.promise)));
             maxObservedRooms = Math.max(maxObservedRooms, sync.activeRoomCount());
             yield* TestClock.adjust(Duration.millis(60));
+            yield* Effect.promise(() =>
+              Promise.all(wave.map((sid) => offlineRoomClosed.get(sid)!.promise))
+            );
           }
-          yield* Effect.promise(() => allOfflineClosed.promise);
-          yield* Effect.yieldNow;
+          // Occupying both queue workers proves the preceding probes finished their retry handoff,
+          // unlike room unsubscribe, which occurs before probe retirement.
+          yield* Effect.promise(() => Promise.all(retirementEntered.map((entry) => entry.promise)));
+          releaseRetirement.resolve();
+          while (retirementIds.some((id) => sync.pendingBacklogProbes().has(id))) {
+            yield* Effect.yieldNow;
+          }
           expect(maxObservedRooms).toBeLessThanOrEqual(2);
           expect(sync.activeRoomCount()).toBe(0);
           expect(sync.pendingBacklogProbes().size).toBe(offlineIds.length);
@@ -1993,7 +2031,7 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
           const unsettledFiber = yield* Effect.forkChild(
             sync.syncSession(unsettledId, { timeoutMs: 50 })
           );
-          yield* Effect.promise(() => offlineFetchSignal.promise);
+          yield* Effect.promise(() => unsettledFetched.promise);
           yield* TestClock.adjust(Duration.millis(60));
           expect(yield* Fiber.join(unsettledFiber)).toBe(false);
           expect(sync.activeRoomCount()).toBe(1);

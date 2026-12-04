@@ -40,16 +40,14 @@ export class NodeE2eeCustodyError extends Data.TaggedError('NodeE2eeCustodyError
     | 'storage'
     | 'corrupt'
     | 'invalid-input'
-    | 'rewrap-failed';
-  /** Set when `unavailable` means this runtime lacks the post-quantum signature module, not that OS protection is locked. */
-  readonly missing?: 'signature-module';
+    | 'rewrap-failed'
+    | 'wasm-unavailable';
 }> {
   /** Content-free local repair guidance; native causes never leave custody. */
   override get message() {
+    if (this.code === 'wasm-unavailable') return 'e2ee_wasm_unavailable';
     if (this.code === 'permissions')
       return 'e2ee_permissions: Restore owner-only directory/file permissions (700/600 on macOS/Linux; owner-only ACL on Windows), then retry.';
-    if (this.code === 'unavailable' && this.missing === 'signature-module')
-      return 'e2ee_unavailable: This runtime cannot load the post-quantum signature module. Install a Lody build that ships it, then retry; local originals are unchanged.';
     if (this.code === 'unavailable' || this.code === 'basic-text')
       return 'e2ee_unavailable: Unlock the OS keychain or Secret Service/KWallet, then retry. OS protection must be available; file protection is not selected on reopen.';
     if (this.code === 'identity-lost' || this.code === 'corrupt')
@@ -548,7 +546,7 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
     });
     if (Result.isFailure(set))
       throw set.failure._tag === 'NativeSignatureError'
-        ? new NodeE2eeCustodyError({ code: 'unavailable', missing: 'signature-module' })
+        ? fail('wasm-unavailable')
         : fail('corrupt');
     return set.success;
   };
@@ -599,17 +597,20 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
       try {
         signing = await importKey('pkcs8', ed, 'Ed25519', false, ['sign']);
         managed = createEncryptionHandle(x);
-        if (Result.isFailure(managed) || !equal(managed.success.enc.toBytes(), enc))
-          throw fail('corrupt');
+        if (Result.isFailure(managed))
+          throw fail(managed.failure.code === 'wasm-unavailable' ? 'wasm-unavailable' : 'corrupt');
+        if (!equal(managed.success.enc.toBytes(), enc)) throw fail('corrupt');
         const probeInfo = new Uint8Array([69, 50, 69, 69]);
         const probeAad = new Uint8Array(0);
         const probeEkm = random(new Uint8Array(64));
         const probePt = random(new Uint8Array(32));
-        let roundtrip: Uint8Array | null = null;
+        let roundtrip: Uint8Array | null | undefined = null;
         try {
           const sealed = sealXWingHpkeBase(enc, probeEkm, probeInfo, probeAad, probePt);
+          if (sealed === undefined) throw fail('wasm-unavailable');
           if (!sealed) throw fail('corrupt');
           roundtrip = openXWingHpkeBase(x, sealed.enc, probeInfo, probeAad, sealed.ct);
+          if (roundtrip === undefined) throw fail('wasm-unavailable');
           if (!roundtrip || !equal(roundtrip, probePt)) throw fail('corrupt');
         } finally {
           probeEkm.fill(0);
@@ -686,6 +687,7 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
       if (ed.length !== 48 || x.length !== 32) throw fail('corrupt');
       const publicKey = new Uint8Array(await exportKey('raw', signing.publicKey));
       const encryptionPublicKey = deriveXWingPublicKey(x);
+      if (encryptionPublicKey === undefined) throw fail('wasm-unavailable');
       if (!encryptionPublicKey) throw fail('corrupt');
       const keySet = keySetOf(ed, x, seed);
       if (!equal(keySet.bundle.transportPublicKey, publicKey)) throw fail('corrupt');

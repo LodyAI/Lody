@@ -5,10 +5,10 @@
 The library splits into two kinds of services.
 
 - **Ports** are the `Context.Service` tags in `@lody/e2ee-core/services`.
-  The library *requires* them and *you* provide them, either from your own code
+  The library _requires_ them and _you_ provide them, either from your own code
   or from a ready-made adapter.
 - **Workflows** are the `Context.Service` tags in `@lody/e2ee-core` (for example
-  `KeyReceiver`). The library *implements* them as Layers; you call them. Each is
+  `KeyReceiver`). The library _implements_ them as Layers; you call them. Each is
   replaceable in tests, but you should not reimplement one in production: they
   carry the protocol's security checks.
 
@@ -19,41 +19,41 @@ an older ledger.
 
 ## Port catalogue
 
-| Port | Kind | You provide it by | Used by |
-| --- | --- | --- | --- |
-| [`LedgerLog`](#ledgerlog) | Backend | your ledger server, or `streamsLedgerLog` (Loro Streams) | `LedgerSubmission` |
-| [`LedgerFeedSource`](#ledgerfeedsource) | Backend | your ledger server, or `streamsLedgerFeedSource` | your sync loop → `LedgerFeed.accept` |
-| [`KeyMailbox`](#keymailbox) | Backend | your mailbox server client (HTTP, Convex, …); `referenceKeyMailbox` for tests | `KeyReceiver`, `KeyRepair`, `KeyDistributor` |
-| [`EpochStagingStore`](#epochstagingstore) | Backend | your staging server client | `EpochPublisher` |
-| [`DeviceIdentity`](#deviceidentity) | Platform | your device key custody (`nativeDeviceSigner` helps) | all key workflows |
-| [`KeyProtector`](#keyprotector--candidateprotector) | Platform | OS key protection; `KeyProtector.fromPromises` wraps native calls | `InstalledEpochKeys` |
-| [`CandidateProtector`](#keyprotector--candidateprotector) | Platform | protection for unpublished rotation keys | `EpochPublisher` |
-| [`RecoveryVaultStore`](#recoveryvaultstore) | Backend | your vault storage client | `RecoveryVaults` |
-| [`WorkspaceScope`](#workspacescope) | Application | `Layer.succeed(WorkspaceScope, { genesis })` | everything |
-| [`LedgerViewSource`](#ledgerviewsource) | Application | `LedgerFeed.viewSource`, or your own verified view | `VerifiedLedger` |
-| [`LedgerFeedInvalidation`](#ledgerfeedinvalidation) | Application (optional) | workspace RAM-cache owner | `LedgerFeed` verified publication |
-| [`EpochPublicationSource`](#epochpublicationsource) | Application | lookup of the current epoch's publication record | `KeyDistributor` |
-| [`LedgerSync`](#ledgersync) | Application | your feed sync (`LedgerFeedSource` pages → `LedgerFeed.accept`, checkpoint chosen independently) | `WorkspaceControl`, `E2eeWorkspace` |
-| `RecoveryVaultLocalStore` | Local storage | a local key/value store with compare-and-swap | `RecoveryVaults` |
-| `LedgerPinStore` | Local storage | `sqliteLedgerPinStore` or `indexedDbClientStores` | `VerifiedLedger` |
-| `LedgerFeedStore` | Local storage | `sqliteLedgerFeedStore` or `indexedDbClientStores` | `LedgerFeed` |
-| `InstalledKeyStore` | Local storage | `sqliteInstalledKeyStore` | `InstalledEpochKeys` |
-| `ReceiveJournal` | Local storage | `sqliteReceiveJournal` | `KeyReceiver` |
-| `RepairJournal` | Local storage | `sqliteRepairJournal` | `KeyRepair` |
-| `DistributionJournal` | Local storage | `sqliteDistributionJournal` | `KeyDistributor` |
-| `DeliveryOutbox` | Local storage | `sqliteDeliveryOutbox` | `KeyDistributor` |
-| `EpochCandidateStore` | Local storage | `sqliteEpochCandidateStore` | `EpochPublisher` |
-| `SubmissionJournal` | Local storage | `sqliteSubmissionJournal` or `indexedDbClientStores` | `LedgerSubmission` |
-| `ClientPairingOriginalStore` | Local storage | `indexedDbClientStores` | client host |
+| Port                                                      | Kind                   | You provide it by                                                                                | Used by                                      |
+| --------------------------------------------------------- | ---------------------- | ------------------------------------------------------------------------------------------------ | -------------------------------------------- |
+| [`LedgerLog`](#ledgerlog)                                 | Backend                | your ledger server, or `streamsLedgerLog` (Loro Streams)                                         | `LedgerSubmission`                           |
+| [`LedgerFeedSource`](#ledgerfeedsource)                   | Backend                | your ledger server, or `streamsLedgerFeedSource`                                                 | your sync loop → `LedgerFeed.accept`         |
+| [`KeyMailbox`](#keymailbox)                               | Backend                | your mailbox server client (HTTP, Convex, …); `referenceKeyMailbox` for tests                    | `KeyReceiver`, `KeyRepair`, `KeyDistributor` |
+| [`EpochStagingStore`](#epochstagingstore)                 | Backend                | your staging server client                                                                       | `EpochPublisher`                             |
+| [`DeviceIdentity`](#deviceidentity)                       | Platform               | your device key custody (`nativeDeviceSigner` helps)                                             | all key workflows                            |
+| [`KeyProtector`](#keyprotector--candidateprotector)       | Platform               | OS key protection; `KeyProtector.fromPromises` wraps native calls                                | `InstalledEpochKeys`                         |
+| [`CandidateProtector`](#keyprotector--candidateprotector) | Platform               | protection for unpublished rotation keys                                                         | `EpochPublisher`                             |
+| [`RecoveryVaultStore`](#recoveryvaultstore)               | Backend                | your vault storage client                                                                        | `RecoveryVaults`                             |
+| [`WorkspaceScope`](#workspacescope)                       | Application            | `Layer.succeed(WorkspaceScope, { genesis })`                                                     | everything                                   |
+| [`LedgerViewSource`](#ledgerviewsource)                   | Application            | `LedgerFeed.viewSource`, or your own verified view                                               | `VerifiedLedger`                             |
+| [`LedgerFeedInvalidation`](#ledgerfeedinvalidation)       | Application (optional) | workspace RAM-cache owner                                                                        | `LedgerFeed` verified publication            |
+| [`EpochPublicationSource`](#epochpublicationsource)       | Application            | lookup of the current epoch's publication record                                                 | `KeyDistributor`                             |
+| [`LedgerSync`](#ledgersync)                               | Application            | your feed sync (`LedgerFeedSource` pages → `LedgerFeed.accept`, checkpoint chosen independently) | `WorkspaceControl`, `E2eeWorkspace`          |
+| `RecoveryVaultLocalStore`                                 | Local storage          | a local key/value store with compare-and-swap                                                    | `RecoveryVaults`                             |
+| `LedgerPinStore`                                          | Local storage          | `sqliteLedgerPinStore` or `indexedDbClientStores`                                                | `VerifiedLedger`                             |
+| `LedgerFeedStore`                                         | Local storage          | `sqliteLedgerFeedStore` or `indexedDbClientStores`                                               | `LedgerFeed`                                 |
+| `InstalledKeyStore`                                       | Local storage          | `sqliteInstalledKeyStore`                                                                        | `InstalledEpochKeys`                         |
+| `ReceiveJournal`                                          | Local storage          | `sqliteReceiveJournal`                                                                           | `KeyReceiver`                                |
+| `RepairJournal`                                           | Local storage          | `sqliteRepairJournal`                                                                            | `KeyRepair`                                  |
+| `DistributionJournal`                                     | Local storage          | `sqliteDistributionJournal`                                                                      | `KeyDistributor`                             |
+| `DeliveryOutbox`                                          | Local storage          | `sqliteDeliveryOutbox`                                                                           | `KeyDistributor`                             |
+| `EpochCandidateStore`                                     | Local storage          | `sqliteEpochCandidateStore`                                                                      | `EpochPublisher`                             |
+| `SubmissionJournal`                                       | Local storage          | `sqliteSubmissionJournal` or `indexedDbClientStores`                                             | `LedgerSubmission`                           |
+| `ClientPairingOriginalStore`                              | Local storage          | `indexedDbClientStores`                                                                          | client host                                  |
 
 `sqliteLocalStores({ directory, mode })` provides every local storage port at
 once, one file per store. Use it unless your platform has no Node SQLite.
 
 ## Backend ports
 
-Backend rules (what a *server* must enforce) and wire schemas are in
+Backend rules (what a _server_ must enforce) and wire schemas are in
 [backend-guide.md](backend-guide.md) and `@lody/e2ee-core/host`. This section
-describes the *client* contract.
+describes the _client_ contract.
 
 ### LedgerLog
 
@@ -86,13 +86,13 @@ Relays epoch-key envelopes to devices, plus installation reports and repair
 requests. The adapter **binds every call to the authenticated device**; request
 bodies never choose the sender or recipient.
 
-| Method | Meaning |
-| --- | --- |
-| `status(slot)` | delivery state (`NeedsEnvelope`, `EnvelopeStored`, …) and repair revision of a slot; a scheduling hint |
-| `fetch(epoch, cursor, limit)` | page of envelopes addressed to this device |
-| `put(id, frame)` / `read(id)` | store / read back an envelope this device authored |
-| `report(report, publication?)` | upload a signed installation report |
-| `repair(slot, id, rejected?)` | ask senders for a fresh envelope; optionally reject one frame |
+| Method                         | Meaning                                                                                                |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------ |
+| `status(slot)`                 | delivery state (`NeedsEnvelope`, `EnvelopeStored`, …) and repair revision of a slot; a scheduling hint |
+| `fetch(epoch, cursor, limit)`  | page of envelopes addressed to this device                                                             |
+| `put(id, frame)` / `read(id)`  | store / read back an envelope this device authored                                                     |
+| `report(report, publication?)` | upload a signed installation report                                                                    |
+| `repair(slot, id, rejected?)`  | ask senders for a fresh envelope; optionally reject one frame                                          |
 
 Failures are `BackendError` with `reason` `unavailable` (retry later),
 `unauthorized`, `invalid-response` or `conflict`. Only `unavailable` is treated
@@ -155,7 +155,7 @@ callers acquire its resource with `acquireRelease`. Hosts pass no other consumer
 ### KeyProtector / CandidateProtector
 
 `protect(body)` and `unprotect(blob)` authenticate and encrypt a whole body;
-the library binds purpose, workspace, device, epoch and commitment *inside* the
+the library binds purpose, workspace, device, epoch and commitment _inside_ the
 body, so the protector needs no knowledge of the format.
 
 - Calls must not complete before the native work settles. The library wipes
@@ -239,7 +239,7 @@ hosts without a dependent RAM cache need not provide it.
 
 ### LedgerViewSource
 
-`current()` returns the newest *genuine* ledger view the application holds.
+`current()` returns the newest _genuine_ ledger view the application holds.
 Normally `LedgerFeed.viewSource`. `VerifiedLedger` checks that each view is
 library-verified, belongs to the workspace, extends what this device saw
 before, and contains the durable pin. Expected feed, storage or transport
@@ -291,12 +291,12 @@ For other stores, implement the ports with the same atomicity. The SQLite adapte
 Some building blocks are not ports, but are designed to be replaced in
 specific situations:
 
-| Piece | Swap it when | How |
-| --- | --- | --- |
-| `LedgerFeed` | you already keep a verified ledger | provide your own `LedgerViewSource` instead of `LedgerFeed.viewSource` |
-| `E2eeWorkflows` | you need only some workflows | compose the individual `X.layer`s you need |
-| any workflow | unit-testing a consumer | `Layer.succeed(KeyReceiver, KeyReceiver.of({...}))` |
-| `referenceKeyMailbox` | tests and the Lab | bind a `makeSqliteKeyMailbox` host to a device in-process |
+| Piece                 | Swap it when                       | How                                                                    |
+| --------------------- | ---------------------------------- | ---------------------------------------------------------------------- |
+| `LedgerFeed`          | you already keep a verified ledger | provide your own `LedgerViewSource` instead of `LedgerFeed.viewSource` |
+| `E2eeWorkflows`       | you need only some workflows       | compose the individual `X.layer`s you need                             |
+| any workflow          | unit-testing a consumer            | `Layer.succeed(KeyReceiver, KeyReceiver.of({...}))`                    |
+| `referenceKeyMailbox` | tests and the Lab                  | bind a `makeSqliteKeyMailbox` host to a device in-process              |
 
 Everything under `@lody/e2ee-core/internal` (admission gates, sealers, test
 helpers) is **internal-only**: unstable, for this repository's tests and the

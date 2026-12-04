@@ -5,14 +5,14 @@ The stateful workflows built on it (`InstalledEpochKeys`, `KeyReceiver`,
 `KeyRepair`, `KeyDistributor`, `EpochPublisher`) are described in
 [workflows](../../../docs/workflows.md); their rules are in [AGENTS.md](AGENTS.md).
 
-| File | Contents |
-| --- | --- |
-| `history.ts` | epoch-key commitments, history packets, backward recovery |
-| `envelope.ts` | signed HPKE epoch-key envelopes |
-| `staging.ts` | staged envelope groups of a rotation |
-| `reports.ts` | installation reports, mailbox slots and routing |
-| `delivery.ts` | delivery slot id and one put/read-back round |
-| `installed-keys.ts`, `receiver.ts`, `repair.ts`, `distributor.ts`, `publisher.ts` | the workflows |
+| File                                                                              | Contents                                                  |
+| --------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| `history.ts`                                                                      | epoch-key commitments, history packets, backward recovery |
+| `envelope.ts`                                                                     | signed HPKE epoch-key envelopes                           |
+| `staging.ts`                                                                      | staged envelope groups of a rotation                      |
+| `reports.ts`                                                                      | installation reports, mailbox slots and routing           |
+| `delivery.ts`                                                                     | delivery slot id and one put/read-back round              |
+| `installed-keys.ts`, `receiver.ts`, `repair.ts`, `distributor.ts`, `publisher.ts` | the workflows                                             |
 
 ## Commitments and history packets
 

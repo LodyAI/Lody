@@ -1,3 +1,4 @@
+import { ProjectPluginSettings } from '../../plugins/shell-surfaces';
 import {
   control,
   corner,
@@ -1912,6 +1913,13 @@ function ProjectWindow({
             />
           ) : (
             <div {...withClassName(stylex.props(win.pageBody), SCROLLBAR_CLASS)}>
+              {page === 'general' && workspaceId && localRow && (
+                <ProjectPluginSettings
+                  workspaceId={workspaceId}
+                  machineId={localRow.machineId}
+                  projectId={localRow.project.id}
+                />
+              )}
               {page === 'general' && localRow ? (
                 <>
                   {offlineNote}

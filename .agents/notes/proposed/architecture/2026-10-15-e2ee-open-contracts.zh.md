@@ -7,7 +7,7 @@ Translation: current
 
 ## 摘要
 
-当前公开消费者没有完成白皮书全部行为，也没有建立生产 E2EE。未定决定保留在已有 draft Spec 中，不在每张 PR 的 Note 里重复拟议字段；缺失的接线与需要人类批准的决定分开记录。[当前决策记录](../../implemented/architecture/2026-10-15-e2ee-current-decisions.zh.md) 不批准下面任何选项。
+当前公开消费者没有完成白皮书全部行为，也没有建立生产 E2EE。未定决定保留在已有 draft Spec 中，不在每张 PR 的 Note 里重复拟议字段；缺失的接线与需要人类批准的决定分开记录。[当前决策记录](../../implemented/architecture/2026-10-15-e2ee-current-decisions.zh.md) 不批准下面任何选项。[2026-12-03 提案](2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)拟以各加入路径锚定的账本检查点，取代下表“Snapshot 与 checkpoint 信任”一行中邀请人钉住的快照加入。
 
 ## 需要审议的决定
 

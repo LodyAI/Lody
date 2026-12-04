@@ -844,6 +844,7 @@ it.each([
   // Only a host failure that says so is an availability problem.
   ['network', 'network', undefined],
   ['closed', 'network', undefined],
+  ['wasm-unavailable', 'wasm-unavailable', 'e2ee_wasm_unavailable'],
 ] as const)(
   'shows a portable %s failure as %s, never as offline unless it is',
   (code, kind, shown) => {
@@ -886,4 +887,24 @@ it('round-trips structured E2EE IPC errors and classifies desktop storage/custod
     Promise.reject(new Error(`Error invoking remote: Error: ${mismatch}`))
   ).catch((cause: unknown) => cause);
   expect(err).toMatchObject({ code: 'pairing-code-mismatch', attemptsLeft: 2 });
+  expect(classifyE2eeControlFailure(new Error('e2ee_wasm_unavailable'))).toEqual({
+    kind: 'wasm-unavailable',
+    code: 'e2ee_wasm_unavailable',
+  });
+  expect(classifyE2eeControlFailure({ _tag: 'ContentError', code: 'wasm-unavailable' })).toEqual({
+    kind: 'wasm-unavailable',
+    code: 'e2ee_wasm_unavailable',
+  });
+  expect(
+    classifyE2eeControlFailure({ _tag: 'RecoveryVaultError', code: 'wasm-unavailable' })
+  ).toEqual({
+    kind: 'wasm-unavailable',
+    code: 'e2ee_wasm_unavailable',
+  });
+  expect(
+    classifyE2eeControlFailure({ _tag: 'NodeE2eeCustodyError', code: 'wasm-unavailable' })
+  ).toEqual({
+    kind: 'wasm-unavailable',
+    code: 'e2ee_wasm_unavailable',
+  });
 });

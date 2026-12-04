@@ -12,9 +12,7 @@ const native = <A>(work: () => Promise<A>) =>
     Effect.tryPromise({
       try: work,
       catch: (cause) =>
-        cause instanceof RecoveryVaultError && cause.code === 'unavailable'
-          ? cause
-          : vaultError('authentication'),
+        cause instanceof RecoveryVaultError ? cause : vaultError('authentication'),
     })
   );
 const closers = new WeakMap<RecoveryIdentity, Effect.Effect<void>>();
@@ -45,7 +43,7 @@ const keySetOf = (
   });
   if (Result.isFailure(set))
     throw vaultError(
-      set.failure._tag === 'NativeSignatureError' ? 'unavailable' : 'authentication'
+      set.failure._tag === 'NativeSignatureError' ? 'wasm-unavailable' : 'authentication'
     );
   return set.success;
 };
@@ -83,6 +81,7 @@ export const generateRecoveryPackage = Effect.fnUntraced(function* (
     let returned = false;
     try {
       const encryptionPublic = deriveXWingPublicKey(encryptionPrivate);
+      if (encryptionPublic === undefined) throw vaultError('wasm-unavailable');
       if (!encryptionPublic) throw vaultError('authentication');
       const transportPublic = new Uint8Array(
         await crypto.subtle.exportKey('raw', signing.publicKey)
@@ -130,8 +129,13 @@ export const importRecoveryIdentity = Effect.fnUntraced(function* (value: Recove
     )
       throw vaultError('authentication');
     const managed = createEncryptionHandle(value.encryptionPrivate);
-    if (Result.isFailure(managed) || !same(managed.success.enc.toBytes(), value.encryptionPublic)) {
-      if (Result.isSuccess(managed)) await managed.success.closeAsync();
+    if (Result.isFailure(managed)) {
+      throw vaultError(
+        managed.failure.code === 'wasm-unavailable' ? 'wasm-unavailable' : 'authentication'
+      );
+    }
+    if (!same(managed.success.enc.toBytes(), value.encryptionPublic)) {
+      await managed.success.closeAsync();
       throw vaultError('authentication');
     }
     const pkcs8 = new Uint8Array(value.transportPrivate);
