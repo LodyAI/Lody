@@ -254,6 +254,7 @@ let memberRelay: {
   invitedEmail?: string;
 } = { calls: [], others: [] };
 let loseNextAppendReply = false;
+let failNextAppend = false;
 /** The relay authenticates the admitted device's own credential, as the real one does. */
 function memberRelayAccess(access: { workspaceId: string; credential: string }) {
   const claim = decodePersonalRequest(localStorage.getItem('last-request')!);
@@ -716,6 +717,10 @@ export async function boot(
                       });
                     }
                     if (hang === 'append') return yield* hung<never>();
+                    if (failNextAppend) {
+                      failNextAppend = false;
+                      return yield* new LedgerLogError({});
+                    }
                     if (raceNextAppend) {
                       raceNextAppend = false;
                       records.push(yield* Effect.orDie(remoteRotation()));
@@ -2645,6 +2650,22 @@ export async function runtimeInvoke(action: string) {
         memberRelay.item = await Effect.runPromise(memberApplicant(45, 0x55));
         value = memberRelay.item.requestId;
         break;
+      case 'memberPreviewAdmittedElsewhere': {
+        const admittedElsewhere = await Effect.runPromise(memberApplicant(51, 0x59));
+        const { request } = decodeMemberKeyPackage(admittedElsewhere.keyPackageHex);
+        const proposal = Result.getOrThrow(
+          prepareLedgerCommand(view(), ownerDeviceId(), {
+            _tag: 'AdmitMember',
+            membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(0x5a))),
+            request,
+          })
+        );
+        records.push(await Effect.runPromise(signLedgerRecord(proposal, ownerLedger)));
+        retain();
+        memberRelay.item = admittedElsewhere;
+        value = admittedElsewhere.requestId;
+        break;
+      }
       case 'memberAdmitSameRequestElsewhere': {
         const other = await Effect.runPromise(memberApplicant(47, 0x55));
         const { request } = decodeMemberKeyPackage(other.keyPackageHex);
@@ -2761,6 +2782,10 @@ export async function runtimeInvoke(action: string) {
         break;
       case 'memberSecondAdmitted':
         value = view().inspectState().devices.has(memberRelay.others[0]!.signingPublicKey);
+        break;
+      case 'memberFailNextAppend':
+        failNextAppend = true;
+        value = true;
         break;
       case 'memberLoseReply':
         loseNextAppendReply = true;

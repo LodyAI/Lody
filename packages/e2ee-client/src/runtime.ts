@@ -606,6 +606,11 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
                   if (resumed.outcome !== 'Committed') return { admitted: false, keyPending: true };
                   device = resumedMemberAdmission(resumed.record, requestId);
                 }
+                if (device !== undefined && session.members.previewed(requestId)) {
+                  const verified = yield* session.members.admission(requestId, mode);
+                  if (verified.command || verified.device !== device)
+                    return yield* fail('conflict');
+                }
                 if (device === undefined) {
                   const verified = yield* session.members.admission(requestId, mode);
                   if (verified.command) {

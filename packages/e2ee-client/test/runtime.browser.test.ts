@@ -791,6 +791,45 @@ it('a later key round on the approving device delivers to a member its approval 
   }
 });
 
+it('approval refuses a device admitted by another admission and a journaled original for another device', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'lody-member-preview-'));
+  let context: BrowserContext | undefined;
+  try {
+    const opened = await openedOwnerRuntime(directory);
+    context = opened.context;
+    const page = opened.page;
+    const noDelivery = async (requestId: string) =>
+      expect(
+        ((await good(page, 'memberDeliveries')) as Deliveries).items.some(
+          (item) => item.requestId === requestId
+        )
+      ).toBe(false);
+    // The previewed device is in the ledger, but under another membership than this request.
+    const elsewhere = (await good(page, 'memberPreviewAdmittedElsewhere')) as string;
+    expect(await good(page, 'memberList')).toContain(elsewhere);
+    await good(page, 'refresh');
+    expect((await call(page, 'memberApprove')).reason).toBe('conflict');
+    await noDelivery(elsewhere);
+    // The journal holds device A's original; after a reload this session previews device B.
+    const requestId = (await good(page, 'memberApplicant')) as string;
+    await good(page, 'memberList');
+    await good(page, 'memberFailNextAppend');
+    expect((await call(page, 'memberApprove')).ok).toBe(false);
+    await good(page, 'close');
+    await page.evaluate(async () => {
+      await (globalThis as Surface).HostFixture.bootRuntime();
+    });
+    await good(page, 'open');
+    await good(page, 'memberSwap');
+    expect(await good(page, 'memberList')).toContain(requestId);
+    expect((await call(page, 'memberApprove')).reason).toBe('conflict');
+    await noDelivery(requestId);
+  } finally {
+    await context?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 it('retains undelivered member key delivery status and retry entry across runtime reload', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'lody-member-key-reload-'));
   let context: BrowserContext | undefined;
