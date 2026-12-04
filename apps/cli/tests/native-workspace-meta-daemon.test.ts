@@ -28,6 +28,7 @@ import { LoroRepo, type JsonObject } from 'loro-repo';
 import { LoroDoc } from 'loro-crdt';
 import {
   connectNativeRepo,
+  existingNativeRepoConnection,
   importLegacyRoom,
   isLegacyRoomPublished,
   nativeRepoDataDir,
@@ -121,12 +122,19 @@ describe('native Workspace Meta in the CLI daemon', () => {
   });
   afterEach(async () => {
     await presence.closeLegacy();
-    const engine = path.join(nativeRepoDataDir(), 'engine.json');
-    const pid = await fs
-      .readFile(engine, 'utf8')
-      .then((raw) => (JSON.parse(raw) as { pid: number }).pid)
-      .catch(() => undefined);
-    if (pid) await stopHost(pid);
+    // Encrypted tests run a cloud host beside the local one; both write under tempDir.
+    // This process's connections close first, or their reconnect relaunches a stopped host.
+    for (const platform of ['local', 'cloud'] as const) {
+      const dataDir = nativeRepoDataDir(platform);
+      await existingNativeRepoConnection(dataDir)
+        ?.then((connection) => connection.close())
+        .catch(() => {});
+      const pid = await fs
+        .readFile(path.join(dataDir, 'engine.json'), 'utf8')
+        .then((raw) => (JSON.parse(raw) as { pid: number }).pid)
+        .catch(() => undefined);
+      if (pid) await stopHost(pid);
+    }
     process.env = originalEnv;
     await fs.rm(tempDir, { recursive: true, force: true });
   });
