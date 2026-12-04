@@ -3,6 +3,7 @@ import { Deferred, Effect, Fiber, Result } from 'effect';
 import * as P from '@lody/e2ee-core/protocol';
 import { admitMachineSharingFrame } from '@lody/e2ee-core/host';
 import { envelopeFixture } from './keys/fixture';
+import { deriveXWingPublicKey } from '../src/internal/crypto/xwing';
 import { disposeEpochKey } from '../src/internal/foundation/epoch-key';
 import {
   decodeMachineSharingCbor,
@@ -12,6 +13,7 @@ import {
 const ok = Result.getOrThrow;
 const hex = (value: { toBytes(): Uint8Array }) => Buffer.from(value.toBytes()).toString('hex');
 const filled = (n: number, size = 32) => new Uint8Array(size).fill(n);
+const xwingPk = (n: number) => deriveXWingPublicKey(filled(n))!;
 const failure = (value: Result.Result<unknown, { code: string }>) =>
   Result.isFailure(value) ? value.failure.code : 'accepted';
 const cleanup: (() => void)[] = [];
@@ -50,7 +52,7 @@ async function fixture() {
       genesis: view.genesis,
       requestId: ok(P.Bytes.requestId(filled(20, 16))),
       userId: ok(P.Bytes.userId(filled(20))),
-      encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(filled(120))),
+      encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(xwingPk(120))),
       expiresAt: null,
       signer: bob.signer,
     })
@@ -65,7 +67,7 @@ async function fixture() {
         P.prepareDeviceAdmission({
           genesis: view.genesis,
           membershipId: view.inspectState().owner,
-          encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(filled(n))),
+          encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(xwingPk(n))),
           kind,
           signer: target.signer,
         })
@@ -369,7 +371,7 @@ describe('owner-signed complete machine sharing policies', () => {
         genesis: f.current().genesis,
         requestId: ok(P.Bytes.requestId(filled(23, 16))),
         userId: ok(P.Bytes.userId(filled(23))),
-        encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(filled(123))),
+        encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(xwingPk(123))),
         expiresAt: null,
         signer: future.signer,
       })
@@ -476,7 +478,7 @@ describe('owner-signed complete machine sharing policies', () => {
       P.prepareDeviceAdmission({
         genesis: f.current().genesis,
         membershipId: f.current().inspectState().owner,
-        encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(filled(124))),
+        encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(xwingPk(124))),
         kind: 'machine',
         machineId: f.binding.machineId,
         signer: replacement.signer,
@@ -515,7 +517,7 @@ describe('owner-signed complete machine sharing policies', () => {
           membershipId: f.current().inspectState().owner,
           kind: 'machine',
           machineId: f.binding.machineId,
-          encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(filled(127))),
+          encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(xwingPk(127))),
           signer: machine.signer,
         })
       )
@@ -752,7 +754,7 @@ describe('owner-signed complete machine sharing policies', () => {
         genesis: f.current().genesis,
         requestId: ok(P.Bytes.requestId(filled(25, 16))),
         userId: ok(P.Bytes.userId(filled(10))),
-        encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(filled(125))),
+        encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(xwingPk(125))),
         expiresAt: null,
         signer: rejoined.signer,
       })
@@ -762,7 +764,7 @@ describe('owner-signed complete machine sharing policies', () => {
       P.prepareDeviceAdmission({
         genesis: f.current().genesis,
         membershipId: newMembership,
-        encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(filled(126))),
+        encryptionPublicKey: ok(P.Bytes.encryptionPublicKey(xwingPk(126))),
         kind: 'machine',
         machineId: f.binding.machineId,
         signer: machine.signer,

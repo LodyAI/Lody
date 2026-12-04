@@ -43,6 +43,7 @@ export async function runBrowserCrypto() {
         );
         return {
           wasm: Public.ed25519WasmActive(),
+          xwingWasm: Public.xwingHpkeWasmActive(),
           signatureValid: Result.isSuccess(
             Public.verifySignature(d.publicKey.toBytes(), message, signature.toBytes())
           ),

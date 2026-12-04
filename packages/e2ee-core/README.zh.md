@@ -61,7 +61,7 @@ Web/移动端保管已有 [已批准合同](../../specs/e2ee/client-custody.zh.m
 | `@lody/e2ee-core/adapters/indexeddb` | 绑定账号/工作区/genesis 的账本与原件存储；不负责密钥保管 | 公开 |
 | `@lody/e2ee-core/adapters/node-sqlite` | 每个本地存储的 SQLite 实现、参考邮箱后端 | 公开 |
 | `@lody/e2ee-core/adapters/loro-streams` | 基于 Loro / Durable Streams 控制流的 `LedgerLog` / `LedgerFeedSource` | 公开 |
-| `@lody/e2ee-core/cloudflare` | 在 Cloudflare Worker 中导入一次，使严格 Ed25519 在 WebAssembly 中运行（workerd 禁止运行时编译）；其他运行时无需导入 | 公开 |
+| `@lody/e2ee-core/cloudflare` | 在 Cloudflare Worker 中导入一次，使严格 Ed25519 与 X-Wing HPKE 在 WebAssembly 中运行（workerd 禁止运行时编译）；其他运行时无需导入（[X-Wing 决定](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.zh.md)） | 公开 |
 | `@lody/e2ee-core/internal` | 供本仓库测试和 Lab 使用的内部实现 | **不稳定** |
 
 ## 一屏看懂组合方式
@@ -174,8 +174,8 @@ Streams 适配器与 Lab 使用当前 workspace catalog 版本。Node 宿主可�
 [冻结前格式审查](../../.agents/notes/proposed/architecture/2026-10-28-e2ee-format-freeze-review.zh.md)记录账本格式的未决事项和仅支持当前版本的格式盘点。
 
 浏览器曲线能力由 `@lody/e2ee-core/adapters/browser-crypto` 提供：
-`importBrowserDevice` 导入独立的原始 Ed25519/X25519 私钥，返回由 Scope 持有的
-签名器和不透明 X25519 句柄。它不提供持久保护、设备批准或运行时启用。
+`importBrowserDevice` 导入独立的原始 32 字节 Ed25519 与 X-Wing 种子，返回由 Scope 持有的
+签名器和不透明 X-Wing 句柄。它不提供持久保护、设备批准或运行时启用。
 
 IndexedDB 适配器保存账本起点/后缀、pin、提交结果及配对/审批/claim 原件；
 独立客户端数据库保留安装与密钥/快照 journal，browser-custody 提供不可导出的 AES-GCM 保护。审批验证与网络编排仍归宿主。

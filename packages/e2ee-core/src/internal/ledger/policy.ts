@@ -1,5 +1,6 @@
 import { Chunk, HashMap, HashSet, Option, Result } from 'effect';
-import type * as Bytes from '../foundation/bytes';
+import { sha256 } from '@noble/hashes/sha2.js';
+import * as Bytes from '../foundation/bytes';
 import { keyId } from '../foundation/identifiers';
 import { copyBytes } from '../foundation/cbor';
 import { fail, type DeviceKind, type RecordBody, type Role } from './records';
@@ -38,12 +39,15 @@ export interface HistoricalContentAuthor {
   readonly actor: Bytes.UserId;
   readonly memberInstance: Bytes.MembershipId;
 }
+/** Canonical 32-byte SHA-256 digest of a device's encryption public key, used for replay checks and compact retired history. */
+export const encryptionKeyDigest = (key: Bytes.EncryptionPublicKey): Bytes.RecordHash =>
+  Result.getOrThrow(Bytes.recordHash(sha256(key.toBytes())));
 /** A device ever admitted, kept after revocation or its member's removal. */
 export interface DeviceRecord {
   readonly kind: DeviceKind;
   readonly machineId?: string;
   readonly signingPublicKey: Bytes.SigningPublicKey;
-  readonly encryptionPublicKey: Bytes.EncryptionPublicKey;
+  readonly encryptionKeyDigest: Bytes.RecordHash;
   readonly membershipId: Bytes.MembershipId;
 }
 /** Signed ledger fact; packet validity/preimage is checked by the key workflow. */
@@ -126,12 +130,12 @@ export function genesisState(
         Object.freeze({
           kind: 'personal',
           signingPublicKey: body.signer,
-          encryptionPublicKey: body.encryptionPublicKey,
+          encryptionKeyDigest: encryptionKeyDigest(body.encryptionPublicKey),
           membershipId: body.membershipId,
         }),
       ],
     ]),
-    usedEncKeys: HashSet.fromIterable([id(body.encryptionPublicKey)]),
+    usedEncKeys: HashSet.fromIterable([id(encryptionKeyDigest(body.encryptionPublicKey))]),
     memberUsers: HashSet.fromIterable([id(body.userId)]),
     closedJoins: HashSet.empty(),
     usedCommitments: HashSet.fromIterable([id(body.epochCommitment)]),
@@ -184,7 +188,8 @@ export function applyOperation(
         const membership = id(op.membershipId),
           user = id(op.request.userId);
         const sign = id(op.request.signingPublicKey),
-          enc = id(op.request.encryptionPublicKey);
+          encDigest = encryptionKeyDigest(op.request.encryptionPublicKey),
+          enc = id(encDigest);
         const join = `${sign}:${id(op.request.requestId)}`;
         if (
           HashMap.has(s.membershipUsers, membership) ||
@@ -203,7 +208,7 @@ export function applyOperation(
           Object.freeze({
             kind: 'personal',
             signingPublicKey: op.request.signingPublicKey,
-            encryptionPublicKey: op.request.encryptionPublicKey,
+            encryptionKeyDigest: encDigest,
             membershipId: op.membershipId,
           })
         );
@@ -258,7 +263,8 @@ export function applyOperation(
         )
           return yield* fail('unauthorized');
         const sign = id(op.signingPublicKey),
-          enc = id(op.encryptionPublicKey);
+          encDigest = encryptionKeyDigest(op.encryptionPublicKey),
+          enc = id(encDigest);
         if (HashMap.has(s.deviceHistory, sign) || HashSet.has(s.usedEncKeys, enc))
           return yield* fail('replay');
         // All checks precede either mutation: a replacement is one ledger transition,
@@ -298,7 +304,7 @@ export function applyOperation(
             kind: op.kind,
             ...machineBinding,
             signingPublicKey: op.signingPublicKey,
-            encryptionPublicKey: op.encryptionPublicKey,
+            encryptionKeyDigest: encDigest,
             membershipId: actor.membershipId,
           })
         );

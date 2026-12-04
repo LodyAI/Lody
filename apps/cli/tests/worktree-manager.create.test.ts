@@ -727,6 +727,14 @@ describe('WorktreeManager', () => {
         )
       ).rejects.toThrow('Session restore branch not found: feat/missing-restore');
     });
+
+    it('should fail closed with BRANCH_NOT_FOUND when an explicit remote GitHub base branch is missing', async () => {
+      await manager.ensureRepo();
+
+      await expect(
+        manager.createWorktree('missing-remote-base' as SessionId, 'feat/unpushed-branch')
+      ).rejects.toThrow(/BRANCH_NOT_FOUND: GitHub branch "feat\/unpushed-branch" was not found/);
+    });
   });
 });
 

@@ -35,7 +35,12 @@ import {
   vaultError,
 } from './crypto';
 import { deriveRecoveryAccessCredential } from './credential';
-import { generateRecoveryPackage, importRecoveryIdentity, type RecoveryIdentity } from './identity';
+import {
+  disposeRecoveryIdentity,
+  generateRecoveryPackage,
+  importRecoveryIdentity,
+  type RecoveryIdentity,
+} from './identity';
 import {
   wipeRecoveryPackage,
   type RecoveryEntryReference,
@@ -234,11 +239,23 @@ export const makeWorkspaceRecovery = Effect.fnUntraced(function* (input: Workspa
             !bytesEqual(bundle.trust.genesisRecord, trust.genesisRecord)
           )
             return yield* vaultError('authentication');
-          const identity = yield* importRecoveryIdentity(bundle);
-          const derived = yield* attempt(() => deriveRecoveryAccessCredential(bundle));
-          credentials.set(identity, derived.credential);
-          return yield* work(identity, bundle).pipe(
-            Effect.ensuring(Effect.sync(() => derived.credential.fill(0)))
+          return yield* Effect.acquireUseRelease(
+            importRecoveryIdentity(bundle),
+            (identity) =>
+              Effect.acquireUseRelease(
+                attempt(() => deriveRecoveryAccessCredential(bundle)),
+                (derived) =>
+                  Effect.suspend(() => {
+                    credentials.set(identity, derived.credential);
+                    return work(identity, bundle);
+                  }),
+                (derived) =>
+                  Effect.sync(() => {
+                    credentials.delete(identity);
+                    derived.credential.fill(0);
+                  })
+              ),
+            (identity) => disposeRecoveryIdentity(identity)
           );
         }),
       (bundle) => (preverifiedBundle ? Effect.void : Effect.sync(() => wipeRecoveryPackage(bundle)))

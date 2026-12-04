@@ -19,7 +19,7 @@ const response = {
   ok: true,
   pairingSessionId: request.pairingSessionId,
   signingPublicKey: '55'.repeat(32),
-  encryptionPublicKey: '66'.repeat(32),
+  encryptionPublicKey: '66'.repeat(1216),
   possessionSignature: '77'.repeat(64),
   credentialHash: '88'.repeat(32),
   bindingSignature: '99'.repeat(64),
