@@ -84,7 +84,7 @@ import {
   type E2eeControlFailure,
 } from '@/lib/e2ee-control-failure';
 import { isWebAssemblyCryptoAvailable } from '@lody/e2ee-core/protocol';
-import { E2eeWebAssemblyUnavailableError } from '@/providers/cloud-e2ee-workspaces';
+import { E2eeWebAssemblyUnavailableError } from '../../providers/cloud-e2ee-workspaces';
 
 // Retain actual incomplete reader owners across control-page unmounts.
 const retiredReaders = createWorkspaceRuntimeRetirements();
