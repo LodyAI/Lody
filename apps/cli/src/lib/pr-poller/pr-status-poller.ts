@@ -1,5 +1,6 @@
 import { Context, Effect, Layer } from 'effect';
 import type { Logger } from '@/utils/logger';
+import { getDefaultGitHostService, type GitHostService } from '@/lib/git-hosts';
 import type { PrPollerConfig } from './pr-poller-config';
 import type { PrPollerStateStore } from './pr-poller-state';
 import { GitHubGraphQlClient } from './github-graphql-client';
@@ -44,10 +45,12 @@ export type PrStatusPollerDeps = {
   logger: Logger;
   /** Injectable for tests; defaults to a real client tuned by config. */
   client?: Pick<GitHubGraphQlClient, 'executeBatch'>;
+  gitHostService?: GitHostService;
   nowMs?: () => number;
 };
 
 export const makePrStatusPoller = (deps: PrStatusPollerDeps): PrStatusPollerShape => {
+  const gitHostService = deps.gitHostService ?? getDefaultGitHostService();
   const scheduler = new PrPollScheduler({
     config: deps.config,
     stateStore: deps.stateStore,
@@ -59,11 +62,13 @@ export const makePrStatusPoller = (deps: PrStatusPollerDeps): PrStatusPollerShap
         timeoutMs: deps.config.fetchTimeoutMs,
         concurrency: deps.config.fetchConcurrency,
       }),
+    gitHostService,
     ...(deps.nowMs ? { nowMs: deps.nowMs } : {}),
   });
 
   // Single-fiber lifecycle (fleet start/shutdown) — a plain flag suffices.
   let started = false;
+  let unsubscribeGitHosts: (() => void) | null = null;
 
   const start = Effect.sync(() => {
     if (started) {
@@ -80,6 +85,7 @@ export const makePrStatusPoller = (deps: PrStatusPollerDeps): PrStatusPollerShap
         `bucket=${deps.config.bucketCapacityPoints}pts+${deps.config.bucketRefillPointsPerMinute}/min)`
     );
     scheduler.start();
+    unsubscribeGitHosts = gitHostService.onChange(() => scheduler.wakeNow());
   });
 
   const stop = Effect.sync(() => {
@@ -87,6 +93,8 @@ export const makePrStatusPoller = (deps: PrStatusPollerDeps): PrStatusPollerShap
       return;
     }
     started = false;
+    unsubscribeGitHosts?.();
+    unsubscribeGitHosts = null;
     scheduler.stop();
     deps.logger.debug('[pr-poller] PR status poller stopped');
   });

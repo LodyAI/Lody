@@ -1,5 +1,5 @@
 import { machineTurnInterruptionReason, reserveMachineTurn } from './machine-turn-admission';
-import { isMissingHistoryUserTurn } from '@lody/shared';
+import { isMissingHistoryUserTurn, normalizeRemoteRepoRef } from '@lody/shared';
 import { verifyAutomationWorktreeHeads } from './automation-worktree';
 import { classifyCapacityFailure } from './acp-error-classification';
 import {
@@ -7214,6 +7214,7 @@ export class SessionExecutionService {
               localProjectId?: unknown;
               branch?: unknown;
               githubRepoFullName?: unknown;
+              remoteRepo?: unknown;
               useWorktree?: unknown;
             }
         )
@@ -7247,10 +7248,12 @@ export class SessionExecutionService {
         typeof rawProject.githubRepoFullName === 'string' && rawProject.githubRepoFullName.trim()
           ? rawProject.githubRepoFullName.trim()
           : (meta?.repoFullName?.trim() ?? undefined);
+      const remoteRepo = normalizeRemoteRepoRef(rawProject.remoteRepo);
       return {
         kind: 'local',
         localProjectId: rawProject.localProjectId as LocalProjectId,
         ...(githubRepoFullName ? { githubRepoFullName } : {}),
+        ...(remoteRepo ? { remoteRepo } : {}),
         ...(projectBranch ? { branch: projectBranch } : {}),
         ...(typeof rawProject.useWorktree === 'boolean'
           ? { useWorktree: rawProject.useWorktree }

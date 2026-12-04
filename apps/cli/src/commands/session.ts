@@ -1,4 +1,6 @@
 import { selectTranscriptHistoryPositions } from '@lody/shared/session-data';
+import { isDefaultGitHubRemoteRepo, type RemoteRepoRef } from '@lody/shared';
+import { getDefaultGitHostService } from '@/lib/git-hosts';
 import type { SessionBackend } from '@/session/session-backend';
 import {
   readProjectDefaultMcpIds,
@@ -3609,7 +3611,9 @@ export async function readLocalProjectGitStateOnMachine(args: {
     try {
       return {
         success: true,
-        state: await localProjectsLegacy.getLocalProjectGitStateAtRootPath(args.localRootPath),
+        state: await localProjectsLegacy.getLocalProjectGitStateAtRootPath(args.localRootPath, {
+          gitHostInstances: getDefaultGitHostService().listDescriptors(),
+        }),
       };
     } catch (error) {
       return { success: false, error: formatErrorMessage(error) };
@@ -3641,6 +3645,7 @@ export async function readLocalProjectGitStateOnMachine(args: {
 type LocalProjectCreateGitContext = {
   branch?: string;
   githubRepoFullName?: string;
+  remoteRepo?: RemoteRepoRef;
 };
 
 /**
@@ -3670,7 +3675,11 @@ export function resolveLocalProjectCreateGitContext(args: {
     return {};
   }
   const githubRepoFullName = normalizeCliValue(args.gitState.githubRepoFullName);
-  const identity = githubRepoFullName ? { githubRepoFullName } : {};
+  const remoteRepo = args.gitState.remoteRepo;
+  const identity: Pick<LocalProjectCreateGitContext, 'githubRepoFullName' | 'remoteRepo'> = {
+    ...(githubRepoFullName ? { githubRepoFullName } : {}),
+    ...(remoteRepo ? { remoteRepo } : {}),
+  };
   // Keep direct local sessions branchless. The target daemon must use the
   // directory as it exists at dispatch time rather than switching back to a
   // branch observed by this remote preflight.
@@ -3814,21 +3823,30 @@ async function resolveLocalProjectRefOnMachineOrThrow(
       `Local project not found on ${machineId}: ${normalizedSelector}. Candidates: ${authorizedLocalProjects.map((e) => `${e.name} (${e.id})`).join(', ')}${hints}`
     );
   }
-  const { branch, githubRepoFullName } = await resolveLocalProjectCreateGitContextOnMachine({
-    auth,
-    workspaceId,
-    machineId,
-    localProjectId: project.id,
-    localRootPath: project.rootPath,
-    requesterUserId: requester.userId,
-    requestedBranch,
-    useWorktree,
-  });
+  const { branch, githubRepoFullName, remoteRepo } =
+    await resolveLocalProjectCreateGitContextOnMachine({
+      auth,
+      workspaceId,
+      machineId,
+      localProjectId: project.id,
+      localRootPath: project.rootPath,
+      requesterUserId: requester.userId,
+      requestedBranch,
+      useWorktree,
+    });
+  const effectiveRemoteRepo = remoteRepo ?? project.remoteRepo;
+  const effectiveGitHubRepo =
+    githubRepoFullName ??
+    project.githubRepoFullName ??
+    (effectiveRemoteRepo && isDefaultGitHubRemoteRepo(effectiveRemoteRepo)
+      ? effectiveRemoteRepo.repoPath
+      : undefined);
   return {
     kind: 'local',
     localProjectId: project.id,
     ...(branch ? { branch } : {}),
-    ...(githubRepoFullName ? { githubRepoFullName } : {}),
+    ...(effectiveGitHubRepo ? { githubRepoFullName: effectiveGitHubRepo } : {}),
+    ...(effectiveRemoteRepo ? { remoteRepo: effectiveRemoteRepo } : {}),
     ...(useWorktree === true ? { useWorktree: true } : {}),
   };
 }

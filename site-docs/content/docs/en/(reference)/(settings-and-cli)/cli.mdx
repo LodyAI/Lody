@@ -40,6 +40,7 @@ Use this pattern for any command:
 | `daemon`                              | Start, stop, inspect, and read logs for the background daemon     | `lody daemon --help`       | [Daemon mode](#daemon-mode)                     |
 | `workspace`                           | Discover accessible workspace IDs and slugs                       | `lody workspace --help`    | [Workspace commands](#workspace-commands)       |
 | `github`                              | List GitHub repositories already linked to a workspace            | `lody github --help`       | [GitHub commands](#github-commands)             |
+| `git-host`                            | Discover and manage machine-scoped GitLab & self-hosted Git hosts | `lody git-host --help`     | [Git host commands](#git-host-commands)         |
 | `project`                             | Manage local project registrations                                | `lody project --help`      | [Project commands](#project-commands)           |
 | `app`                                 | Open the desktop app, or reset its local cache when it is stuck   | `lody app --help`          | [Desktop app commands](#desktop-app-commands)   |
 | `session`                             | Create, chat with, inspect, archive, restore, and delete sessions | `lody session --help`      | [Session commands](#session-commands)           |
@@ -185,7 +186,7 @@ lody workspace list --json
 ## GitHub Commands
 
 Use GitHub commands to inspect which repositories have already been linked to a workspace from
-Settings → Projects → GitHub connection.
+Settings → Git integrations → GitHub.
 
 | Command            | What it does                                   | Help command              |
 | ------------------ | ---------------------------------------------- | ------------------------- |
@@ -212,6 +213,46 @@ Exact flags:
 ```bash
 lody github list --help
 ```
+
+## Git Host Commands
+
+Use `git-host` commands to discover and configure machine-scoped GitLab and self-hosted GitLab
+instances (see [GitLab & Self-Hosted Git](/docs/gitlab)). Configuration is stored locally on the
+current machine (`~/.lody/git-hosts.json` and `0600` `~/.lody/git-host-credentials.json`).
+
+| Command                                | What it does                                                           | Help command                   |
+| -------------------------------------- | ---------------------------------------------------------------------- | ------------------------------ |
+| `lody git-host discover`               | Scan local projects, `glab`, `~/.ssh/config`, and `GITLAB_HOST`        | `lody git-host discover --help`|
+| `lody git-host list`                   | List configured and discovered Git host instances on this machine      | `lody git-host list --help`    |
+| `lody git-host add --url <url>`        | Add or update a GitLab host (supports subpath, SSH alias, CA, stdin)   | `lody git-host add --help`     |
+| `lody git-host test <target>`          | Verify connectivity, account identity, GitLab version, and API mode    | `lody git-host test --help`    |
+| `lody git-host remove <instanceId>`    | Remove a manually configured host and its locally stored token         | `lody git-host remove --help`  |
+
+Common examples:
+
+```bash
+lody git-host discover
+lody git-host discover --no-probe --json
+printf '%s' "$MY_GITLAB_TOKEN" | lody git-host add \
+  --url https://git.corp.internal/gitlab \
+  --name "Corp GitLab" \
+  --ssh-host corp-gitlab \
+  --auth-mode auto \
+  --ca-file /etc/ssl/certs/corp-root-ca.pem \
+  --token-stdin
+lody git-host test https://git.corp.internal/gitlab
+lody git-host list --probe
+lody git-host remove gitlab:git.corp.internal/gitlab
+```
+
+Notable flags on `lody git-host add`:
+
+- `--url <url>`: base URL, including optional port or relative subpath (e.g. `https://corp.com/gitlab`)
+- `--ssh-host <host>`: additional SSH hostname or `~/.ssh/config` alias (repeatable)
+- `--auth-mode <auto|pat|env|cli>`: credential resolution strategy (defaults to `auto`)
+- `--env-var <name>`: custom environment variable to check for a token
+- `--ca-file <path>` / `--insecure-skip-verify`: per-instance enterprise CA PEM bundle or TLS bypass
+- `--token-stdin` / `--clear-token`: read a Personal Access Token from stdin (never passed on argv) or delete the stored token
 
 ## Project Commands
 

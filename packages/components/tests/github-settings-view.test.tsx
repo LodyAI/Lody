@@ -284,7 +284,9 @@ describe('GitHubSettingsView', () => {
     expect(authState.openedUrls).toEqual([]);
     authState.available = false;
     await renderSettings();
-    expect(container.textContent).toBe('');
+    expect(authorizeButton()).toBeUndefined();
+    expect(container.textContent).toContain('GitLab');
+    expect(container.textContent).toContain('In local mode');
   });
   it.each([false, true])(
     'requires personal authorization before App installation (mobile: %s)',

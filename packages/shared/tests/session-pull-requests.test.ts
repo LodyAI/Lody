@@ -115,6 +115,8 @@ describe('session PR views', () => {
     expect(views.map(({ pr: _pr, state: _state, ...summary }) => summary)).toEqual([
       {
         url: api,
+        provider: 'github',
+        baseUrl: 'https://github.com',
         repoFullName: 'example/api',
         number: 7,
         status: 'merged',
@@ -125,6 +127,8 @@ describe('session PR views', () => {
       },
       {
         url: web,
+        provider: 'github',
+        baseUrl: 'https://github.com',
         repoFullName: 'example/web',
         number: 9,
         status: 'draft',
@@ -135,6 +139,8 @@ describe('session PR views', () => {
       },
       {
         url: apiLater,
+        provider: 'github',
+        baseUrl: 'https://github.com',
         repoFullName: 'example/api',
         number: 8,
         status: 'open',
@@ -249,12 +255,13 @@ describe('explicit session PR links', () => {
     expect(parsePullRequestUrl('https://github.com/Example/API/pull/3019/files?x=1')).toEqual({
       provider: 'github',
       host: 'github.com',
+      baseUrl: 'https://github.com',
       repoFullName: 'Example/API',
       number: 3019,
       canonicalUrl: 'https://github.com/Example/API/pull/3019',
       key: 'https://github.com/example/api/pull/3019',
     });
-    expect(parsePullRequestUrl('https://gitlab.com/example/api/-/merge_requests/1')).toBeNull();
+    expect(parsePullRequestUrl('https://bitbucket.org/example/api/pull-requests/1')).toBeNull();
     expect(parsePullRequestUrl('not a url')).toBeNull();
   });
 
@@ -283,7 +290,7 @@ describe('explicit session PR links', () => {
 
   it('refuses unsupported URLs and a record beyond the per-Session bound', () => {
     expect(
-      planSessionPullRequestLink({}, 'https://gitlab.com/a/b/-/merge_requests/1', 'user', 1)
+      planSessionPullRequestLink({}, 'https://bitbucket.org/a/b/pull-requests/1', 'user', 1)
     ).toEqual({
       ok: false,
       reason: 'unsupported',
@@ -335,7 +342,7 @@ describe('explicit session PR links', () => {
     meta = {
       ...meta,
       [check.field]: check.value,
-      'prLink:https://gitlab.com/a/b/-/merge_requests/1': { k: 'l', o: 'u', t: 5 },
+      'prLink:https://bitbucket.org/a/b/pull-requests/1': { k: 'l', o: 'u', t: 5 },
     };
     const list = resolveSessionPullRequestLinkList(meta as SessionMeta);
     expect(
@@ -348,7 +355,7 @@ describe('explicit session PR links', () => {
       ['associated', api, true],
       ['associated', web, false],
       ['associated', branchPr, false],
-      ['pending', 'https://gitlab.com/a/b/-/merge_requests/1', 'unsupported'],
+      ['pending', 'https://bitbucket.org/a/b/pull-requests/1', 'unsupported'],
       ['pending', 'https://github.com/example/api/pull/77', 'checking'],
       ['pending', 'https://github.com/example/api/pull/78', 'unreadable'],
     ]);

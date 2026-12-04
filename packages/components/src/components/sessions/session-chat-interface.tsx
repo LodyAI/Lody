@@ -204,6 +204,8 @@ import {
   type SessionPullRequestLinkListItem,
   isHumanOrLegacyMessageAuthor,
   readMessageAuthor,
+  buildCreateDraftPrBasePrompt,
+  buildCreatePrBasePrompt,
   resolveSessionPullRequestLinkList,
 } from '@lody/shared';
 import { encryptedRemoteEditAndResendAvailable } from '../../lib/encrypted-machine-controls';
@@ -3198,6 +3200,8 @@ export const SessionChatInterface = memo(
     const {
       sourceSessionId: prSessionId,
       repoFullName,
+      provider: gitHostProvider,
+      latestPrView,
       latestPr,
       latestPrState,
       pullRequestHistory,
@@ -3213,9 +3217,17 @@ export const SessionChatInterface = memo(
     const hasHostedGitHub = usePlatformCapability('githubIntegration');
     const latestPrNumber = getPullRequestNumber(latestPr);
     const latestPrRepoFullName = getPullRequestRepoFullName(latestPr) ?? repoFullName;
+    const latestPrIsGitLab = latestPrView?.provider === 'gitlab';
+    const isGitLabContext = gitHostProvider === 'gitlab';
     const openLatestPr = useStableCallback(() => {
       if (!latestPr) return;
-      if (hasHostedGitHub && onOpenPrTab && latestPrRepoFullName && latestPrNumber) {
+      if (
+        hasHostedGitHub &&
+        !latestPrIsGitLab &&
+        onOpenPrTab &&
+        latestPrRepoFullName &&
+        latestPrNumber
+      ) {
         onOpenPrTab({
           prNumber: latestPrNumber,
           repoFullName: latestPrRepoFullName,
@@ -3263,7 +3275,13 @@ export const SessionChatInterface = memo(
     // Open any associated PR in the in-app PR tab when hosted GitHub is available;
     // otherwise fall back to opening on GitHub.
     const openHistoryPr = useStableCallback((view: SessionPullRequestView) => {
-      if (hasHostedGitHub && onOpenPrTab && view.repoFullName && view.number != null) {
+      if (
+        hasHostedGitHub &&
+        view.provider !== 'gitlab' &&
+        onOpenPrTab &&
+        view.repoFullName &&
+        view.number != null
+      ) {
         onOpenPrTab({
           prNumber: view.number,
           repoFullName: view.repoFullName,
@@ -3280,7 +3298,8 @@ export const SessionChatInterface = memo(
       repoFullName: latestPrRepoFullName,
       prNumber: latestPrNumber,
       headCommitSha: getSessionPullRequestLegacyFields(latestPr).headCommitSha,
-      enabled: hasHostedGitHub && Boolean(latestPrRepoFullName && latestPrNumber),
+      enabled:
+        hasHostedGitHub && !latestPrIsGitLab && Boolean(latestPrRepoFullName && latestPrNumber),
     });
     const {
       data: activePrData,
@@ -3306,17 +3325,20 @@ export const SessionChatInterface = memo(
       workspaceId ? { workspaceId } : 'skip'
     );
     const linkedRepo = useMemo(
-      () => resolveLinkedWorkspaceGitHubRepo(repoFullName, repositories),
-      [repoFullName, repositories]
+      () => (isGitLabContext ? null : resolveLinkedWorkspaceGitHubRepo(repoFullName, repositories)),
+      [isGitLabContext, repoFullName, repositories]
     );
     const isRepoPublic = linkedRepo?.isPublic;
     const isRepoLinked = useMemo(() => {
-      if (!repoFullName || !hasHostedGitHub || legacyQueryStatus === 'blocked') return false;
+      if (isGitLabContext || !repoFullName || !hasHostedGitHub || legacyQueryStatus === 'blocked') {
+        return false;
+      }
       if (session.project?.kind === 'local') return Boolean(linkedRepo);
       if (repositories !== undefined) return Boolean(linkedRepo);
       return undefined;
     }, [
       hasHostedGitHub,
+      isGitLabContext,
       legacyQueryStatus,
       linkedRepo,
       repoFullName,
@@ -3464,7 +3486,12 @@ export const SessionChatInterface = memo(
     });
     const openLinkedPr = useStableCallback((item: SessionPullRequestLinkListItem) => {
       if (hasHostedGitHub && onOpenPrTab) {
-        if (item.kind === 'associated' && item.view.repoFullName && item.view.number != null) {
+        if (
+          item.kind === 'associated' &&
+          item.view.provider !== 'gitlab' &&
+          item.view.repoFullName &&
+          item.view.number != null
+        ) {
           onOpenPrTab({
             prNumber: item.view.number,
             repoFullName: item.view.repoFullName,
@@ -6105,20 +6132,23 @@ export const SessionChatInterface = memo(
     const scopeToProjectGroup = (prompt: string) =>
       session.projectRun ? withProjectGroupPrScope(prompt) : prompt;
     const prBranchUpkeep = t('sessions.prompts.prBranchUpkeep', PR_BRANCH_UPKEEP_PROMPT);
+    const createPrBasePrompt = isGitLabContext
+      ? t('sessions.prompts.createMr', buildCreatePrBasePrompt('gitlab'))
+      : t('sessions.prompts.createPr', CREATE_PR_BASE_PROMPT);
+    const createDraftPrBasePrompt = isGitLabContext
+      ? t('sessions.prompts.createDraftMr', buildCreateDraftPrBasePrompt('gitlab'))
+      : t('sessions.prompts.createDraftPr', CREATE_DRAFT_PR_BASE_PROMPT);
     const createPrPrompt = withQuickActionOrigin(
-      t('sessions.prompts.createPrOrigin', CREATE_PR_ORIGIN_PROMPT),
-      scopeToProjectGroup(
-        withPrBranchUpkeep(t('sessions.prompts.createPr', CREATE_PR_BASE_PROMPT), prBranchUpkeep)
-      )
+      isGitLabContext
+        ? t('sessions.prompts.createMrOrigin', 'The user clicked "Create MR".')
+        : t('sessions.prompts.createPrOrigin', CREATE_PR_ORIGIN_PROMPT),
+      scopeToProjectGroup(withPrBranchUpkeep(createPrBasePrompt, prBranchUpkeep))
     );
     const createDraftPrPrompt = withQuickActionOrigin(
-      t('sessions.prompts.createDraftPrOrigin', CREATE_DRAFT_PR_ORIGIN_PROMPT),
-      scopeToProjectGroup(
-        withPrBranchUpkeep(
-          t('sessions.prompts.createDraftPr', CREATE_DRAFT_PR_BASE_PROMPT),
-          prBranchUpkeep
-        )
-      )
+      isGitLabContext
+        ? t('sessions.prompts.createDraftMrOrigin', 'The user clicked "Create Draft MR".')
+        : t('sessions.prompts.createDraftPrOrigin', CREATE_DRAFT_PR_ORIGIN_PROMPT),
+      scopeToProjectGroup(withPrBranchUpkeep(createDraftPrBasePrompt, prBranchUpkeep))
     );
     const commitAndPushPrompt = scopeToProjectGroup(
       t('sessions.prompts.commitAndPush', COMMIT_AND_PUSH_PROMPT)
@@ -6636,7 +6666,11 @@ export const SessionChatInterface = memo(
       if (sessionProjectRun && selectedProjectMemberRow) {
         const base = sessionWorkspacePath?.replace(/[\\/]+$/, '');
         return {
-          kind: selectedMemberInPlace ? 'folder' : repoFullName ? 'github-worktree' : 'worktree',
+          kind: selectedMemberInPlace
+            ? 'folder'
+            : repoFullName && !isGitLabContext
+              ? 'github-worktree'
+              : 'worktree',
           // A Member used in place lives outside the conversation's main
           // directory; the snapshot does not carry its host path, so do not
           // pretend the mount path is copyable.
@@ -6645,12 +6679,13 @@ export const SessionChatInterface = memo(
       }
       if (session.isWorktree) {
         return {
-          kind: repoFullName ? 'github-worktree' : 'worktree',
+          kind: repoFullName && !isGitLabContext ? 'github-worktree' : 'worktree',
           path: sessionWorkspacePath,
         };
       }
       return resolvedLocalProjectMeta ? { kind: 'folder', path: sessionWorkspacePath } : null;
     }, [
+      isGitLabContext,
       repoFullName,
       resolvedLocalProjectMeta,
       selectedMemberInPlace,
@@ -6666,7 +6701,7 @@ export const SessionChatInterface = memo(
     const infoBarContextActions = useMemo<ContextChipAction[]>(() => {
       return resolveSessionInfoBarGitHubActionIds({
         canShowGitHubActions,
-        canMutatePr: hasHostedGitHub,
+        canMutatePr: hasHostedGitHub && !latestPrIsGitLab && !isGitLabContext,
         hasExistingPr,
         workspaceDirty,
         workspaceUnpushed,
@@ -6685,14 +6720,18 @@ export const SessionChatInterface = memo(
           case 'create-pr':
             return {
               id: actionId,
-              label: t('sessions.createPr', 'Create PR'),
+              label: isGitLabContext
+                ? t('sessions.createMr', 'Create MR')
+                : t('sessions.createPr', 'Create PR'),
               onClick: handleCreatePr,
               disabled: disabledForHydration,
             };
           case 'create-draft-pr':
             return {
               id: actionId,
-              label: t('sessions.createDraftPr', 'Create Draft PR'),
+              label: isGitLabContext
+                ? t('sessions.createDraftMr', 'Create Draft MR')
+                : t('sessions.createDraftPr', 'Create Draft PR'),
               onClick: handleCreateDraftPr,
               disabled: disabledForHydration,
             };
@@ -6765,8 +6804,10 @@ export const SessionChatInterface = memo(
       hasExistingPr,
       effectivePrStatus,
       isAgentBusy,
+      isGitLabContext,
       isPrActionPending,
       isResolvingConflicts,
+      latestPrIsGitLab,
       latestPrState,
       activePrState,
       isReadySettling,
@@ -7868,7 +7909,12 @@ export const SessionChatInterface = memo(
         isLauncherPillVisible={isLauncherPillVisible}
         pullRequest={
           latestPr
-            ? { number: latestPrNumber ?? null, status: latestPr.status, onOpen: openLatestPr }
+            ? {
+                url: latestPr.url,
+                number: latestPrNumber ?? null,
+                status: latestPr.status,
+                onOpen: openLatestPr,
+              }
             : undefined
         }
         openInIde={

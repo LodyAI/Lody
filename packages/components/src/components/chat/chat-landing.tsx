@@ -1678,6 +1678,8 @@ function WorkspaceChatLanding({
           activeFetchedLocalGitState.githubRepoFullName ??
           selectedLocalProjectMeta?.githubRepoFullName?.trim() ??
           null,
+        remoteRepo:
+          activeFetchedLocalGitState.remoteRepo ?? selectedLocalProjectMeta?.remoteRepo ?? null,
       };
     }
     return syncedLocalGitSummary;
@@ -3800,11 +3802,16 @@ function WorkspaceChatLanding({
 
       if (contextType === 'local' && selectedLocalProject) {
         const githubRepoFullName = resolveSelectedLocalProjectGitHubRepo(activeLocalGitState);
+        const remoteRepo =
+          (activeLocalGitState?.git ? activeLocalGitState.remoteRepo : null) ??
+          selectedLocalProjectMeta?.remoteRepo ??
+          null;
         project = {
           kind: 'local',
           localProjectId: selectedLocalProject.localProjectId,
           ...(localWorktreeBranch ? { branch: localWorktreeBranch } : {}),
           ...(githubRepoFullName ? { githubRepoFullName } : {}),
+          ...(remoteRepo ? { remoteRepo } : {}),
           ...(effectiveWorkdirMode === 'worktree' ? { useWorktree: true } : {}),
         };
         repoFullNameForMentions = githubRepoFullName ?? undefined;

@@ -98,12 +98,36 @@ describe('linked pull requests panel', () => {
       'prLink:https://github.com/o/r/pull/78': { k: 'l', o: 'a', t: 2 },
       'prLinkCheck:https://github.com/o/r/pull/78': { r: 'u', t: 3 },
       'prLink:https://gitlab.com/a/b/-/merge_requests/1': { k: 'l', o: 'a', t: 4 },
+      'prLink:https://bitbucket.org/a/b/pull-requests/1': { k: 'l', o: 'a', t: 5 },
     });
     const text = view.container.textContent ?? '';
     expect(text).toContain('o/r#77');
+    expect(text).toContain('a/b!1');
     expect(text).toContain('Checking');
     expect(text).toContain('GitHub did not return this pull request');
     expect(text).toContain('This provider is not supported yet.');
+
+    const gitlabTrigger = view.container.querySelector<HTMLButtonElement>(
+      'button[aria-label="More actions: a/b!1"]'
+    )!;
+    await act(async () => {
+      gitlabTrigger.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+      gitlabTrigger.click();
+    });
+    expect(
+      Array.from(document.body.querySelectorAll<HTMLElement>('[role="menuitem"]'))[0]?.textContent
+    ).toBe('Open on GitLab');
+
+    const bitbucketTrigger = view.container.querySelector<HTMLButtonElement>(
+      'button[aria-label="More actions: https://bitbucket.org/a/b/pull-requests/1"]'
+    )!;
+    await act(async () => {
+      bitbucketTrigger.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+      bitbucketTrigger.click();
+    });
+    expect(
+      Array.from(document.body.querySelectorAll<HTMLElement>('[role="menuitem"]'))[0]?.textContent
+    ).toBe('Open in browser');
   });
 
   it('shows linked PRs in the Info Bar even when the session has no GitHub remote or primary PR', async () => {

@@ -88,6 +88,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   localProjectFileSearch: 'localProjectFileSearch',
   localProjectSkillsFingerprint: 'localProjectSkillsFingerprint',
   sessionTitleRegeneration: 'sessionTitleRegeneration',
+  gitHostControl: 'gitHostControl',
 } as const;
 
 export const PROJECT_FOLDER_SELECTION_PROTOCOL_VERSION = 1;
@@ -184,6 +185,8 @@ export const LOCAL_PROJECT_FILE_SEARCH_PROTOCOL_VERSION = 1;
 export const LOCAL_PROJECT_SKILLS_FINGERPRINT_PROTOCOL_VERSION = 1;
 /** Daemon answers `session/generate-title` to draft a title from recent session history. */
 export const SESSION_TITLE_REGENERATION_PROTOCOL_VERSION = 1;
+/** Daemon answers `machine/git-host-control` to manage machine-local Git host instances (e.g. self-hosted GitLab). */
+export const GIT_HOST_CONTROL_PROTOCOL_VERSION = 1;
 
 type MachineProtocolCapabilityCarrier = {
   protocolCapabilities?: MachineProtocolCapabilities;
@@ -212,6 +215,16 @@ export function machineSupportsMemoryProviders(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.memoryProviders,
     MEMORY_IDENTITY_PROVIDERS_PROTOCOL_VERSION
+  );
+}
+
+export function machineSupportsGitHostControl(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.gitHostControl,
+    GIT_HOST_CONTROL_PROTOCOL_VERSION
   );
 }
 
@@ -280,6 +293,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
   [MACHINE_PROTOCOL_CAPABILITIES.terminalNotifications]: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.sessionCollaborationControl]: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.memoryProviders]: MEMORY_PROVIDERS_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.gitHostControl]: GIT_HOST_CONTROL_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.mcpToolDiscovery]: MCP_TOOL_DISCOVERY_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.mcpLocalAuthentication]:
     MCP_AUTHENTICATION_CALLBACK_PASTE_PROTOCOL_VERSION,

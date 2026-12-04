@@ -13,7 +13,7 @@ import {
   CreditCard,
   DatabaseBackup,
   FolderOpen,
-  Github,
+  GitBranch,
   Info,
   Keyboard,
   Monitor,
@@ -209,11 +209,9 @@ export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = [
   {
     id: 'github',
     section: 'workspace',
-    labelKey: 'settings.subpages.github',
-    descriptionKey: 'settings.categories.github.description',
-    icon: Github,
-    capability: 'githubIntegration',
-    parent: 'projects',
+    labelKey: 'settings.subpages.gitIntegrations',
+    descriptionKey: 'settings.categories.gitIntegrations.description',
+    icon: GitBranch,
     path: '/$workspaceName/settings/github',
   },
   {

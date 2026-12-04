@@ -764,6 +764,10 @@ export type WorkspaceRuntime = {
     machineId: MachineId,
     request: MemoryProviderRequest
   ) => Promise<MemoryProviderResponse>;
+  requestMachineGitHostControl: (
+    machineId: MachineId,
+    operation: import('@lody/shared').MachineGitHostControlOperation
+  ) => Promise<import('@lody/shared').MachineGitHostControlResult>;
   requestMachinePiExtensions: (
     machineId: MachineId,
     options?: { configId?: AgentConfigId }
