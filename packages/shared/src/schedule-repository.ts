@@ -201,7 +201,6 @@ export class ScheduleRepository {
         )
           throw new ScheduleChangedError('Schedule changed since this edit was started');
       }
-      // Version checks and setState must stay free of awaits between them.
       mirror.setState({
         ...document,
         message: { payload: document.message },
