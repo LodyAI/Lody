@@ -37,7 +37,7 @@ vi.mock('../src/components/settings/invite-member-dialog', async (importOriginal
   ),
 }));
 const offer: E2eeMemberOffer = {
-  version: 1,
+  version: 2,
   workspaceId: 'team',
   genesisHash: '11'.repeat(32),
   genesisRecordHex: 'abcd',
@@ -867,10 +867,9 @@ describe('encrypted team joining', () => {
     expect(sameMemberOffer(signed, { ...offer, signature: 'bb'.repeat(64) })).toBe(true);
   });
   it.each([
-    ['version', 2],
+    ['version', 1],
     ['workspaceId', 'other'],
     ['genesisHash', '99'.repeat(32)],
-    ['genesisRecordHex', 'cdef'],
     ['endorser', '99'.repeat(32)],
     ['token', '99'.repeat(32)],
     ['mode', 'email'],
@@ -899,6 +898,7 @@ describe('encrypted team joining', () => {
     { genesisRecordHex: '' },
     { genesisRecordHex: 'abc' },
     { genesisRecordHex: 'AB' },
+    { version: 1 },
     { workspaceId: '' },
     { workspaceId: 'a'.repeat(129) },
     { workspaceId: 'team/name' },
@@ -914,6 +914,11 @@ describe('encrypted team joining', () => {
     { checkpointHash: undefined },
   ])('rejects invitation pins outside the protocol bounds (case %#)', (invalid) => {
     expect(parseMemberOffer(JSON.stringify({ ...offer, ...invalid }))).toBeNull();
+  });
+  it('accepts a relay preview without the genesis record and matches it to the link offer', () => {
+    const { genesisRecordHex: _record, ...preview } = offer;
+    expect(parseMemberOffer(JSON.stringify(preview))).toEqual(preview);
+    expect(sameMemberOffer(preview, offer)).toBe(true);
   });
   it('accepts the minimum expiry and workspace identifier alphabet, but bounds total input', () => {
     const minimum = { ...offer, workspaceId: 'Team_123-abc', expiresAt: 1 };

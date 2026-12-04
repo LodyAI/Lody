@@ -238,6 +238,21 @@ it('deduplicates history and vault entry reads during single-workspace disaster 
   expect(await f.openStatus('A')).toMatchObject({ hasCurrentKey: true });
 }, 60_000);
 
+it('restores through R alone when its next record is the due checkpoint at position 129', async () => {
+  const f = await load();
+  await f.padLedger('A', 129);
+  const from = f.appendLog().length;
+  const rows = await f.execute()(
+    f.controller().restore({ file: new Uint8Array(f.fileBytes()) }, ['A'])
+  );
+  expect(rows).toEqual([{ workspaceId: 'A', name: 'A', outcome: 'Committed' }]);
+  expect(f.appendLog().slice(from)).toEqual([
+    { position: 129, type: 'checkpoint', credentialHash: false },
+    { position: 130, type: 'admitDevice', credentialHash: true },
+  ]);
+  expect(await f.openStatus('A')).toMatchObject({ hasCurrentKey: true });
+}, 60_000);
+
 it('resumes the original an earlier attempt landed instead of resubmitting a fresh signature', async () => {
   const { Effect, Result } = await import('effect');
   const { importBrowserDevice } = await import('@lody/e2ee-core/adapters/browser-crypto');

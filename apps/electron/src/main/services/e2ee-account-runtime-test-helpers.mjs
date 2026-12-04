@@ -95,8 +95,6 @@ import * as memberJoining from './e2ee-member-join.mts'
 
 import { KEY_DELIVERY_RETRY_DELAYS } from '@lody/e2ee-client/account-requester'
 
-import { memberOfferSigningBytes } from '@lody/e2ee-client/member'
-
 import { PersonalPairingOfferSchema } from './e2ee-personal-pairing.mts'
 
 import { desktopE2eeFailure, rememberDesktopE2eeFailure } from './e2ee-diagnostics.mts'
@@ -1361,7 +1359,7 @@ async function twoDeviceMemberJoin(t, { latency = () => Effect.void } = {}) {
         (...args) =>
           Effect.andThen(
             latency(`mailbox.${name}`, {
-              device: publicKeyHex === offer.endorser ? 'owner' : 'member',
+              device: publicKeyHex === ownerTransport ? 'owner' : 'member',
               self: publicKeyHex,
               recipient: args[0]?.recipient,
               args
@@ -1394,7 +1392,11 @@ async function twoDeviceMemberJoin(t, { latency = () => Effect.void } = {}) {
     return minted
   }
   const offer = await invite()
-  const ownerPort = await port(offer.endorser)
+  const ownerTransport = Buffer.from(
+    Result.getOrThrow(decodeRecord(Buffer.from(offer.genesisRecordHex, 'hex'))).body.keyBundle
+      .transportPublicKey
+  ).toString('hex')
+  const ownerPort = await port(ownerTransport)
   let memberPort
   const relayed = (device, name, value) =>
     Effect.andThen(latency(name, { device }), Effect.sync(value))
@@ -1575,15 +1577,13 @@ const claimCalls = (calls) => {
   return second === -1 ? calls.length : second
 }
 
-/** An invitation the relay signs with a key of its own, as a forging relay would. */
-const relaySignedOffer = (genuine, changes = {}) => {
-  const { publicKey, privateKey } = generateKeyPairSync('ed25519')
-  const endorser = Buffer.from(publicKey.export({ format: 'jwk' }).x, 'base64url').toString('hex')
-  const unsigned = { ...genuine, ...changes, endorser }
-  delete unsigned.signature
-  const signature = sign(null, memberOfferSigningBytes(unsigned), privateKey).toString('hex')
-  return { ...unsigned, signature }
-}
+/** An invitation a forging relay endorses as a device of its own (formats-v1 §18.1 shape). */
+const relaySignedOffer = (genuine, changes = {}) => ({
+  ...genuine,
+  ...changes,
+  endorser: randomBytes(32).toString('hex'),
+  signature: randomBytes(3405).toString('hex')
+})
 
 const e2eeIpcDependencies = (runtime, sender, recordMethod = () => {}) => ({
   '../ipc-service-deps': { getIpcServiceDeps: () => ({ cliService: {} }) },
@@ -1871,7 +1871,6 @@ export {
   isIpcInvokeChannel,
   memberJoining,
   KEY_DELIVERY_RETRY_DELAYS,
-  memberOfferSigningBytes,
   PersonalPairingOfferSchema,
   desktopE2eeFailure,
   rememberDesktopE2eeFailure,

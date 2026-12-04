@@ -170,6 +170,34 @@ it('requires contiguous bounded history with an unchanged endpoint and exact wor
     ).toBe(true);
   }
 });
+it('begins and reads back a v2 pairing request at its schema maximum', async () => {
+  const pairing = {
+    version: 1,
+    workspaceId: scope.workspaceId,
+    genesisHash: hash,
+    genesisRecordHex: 'ab'.repeat(8192),
+    endorser: '22'.repeat(32),
+    membershipId: '33'.repeat(16),
+    pairingSessionId: request.pairingSessionId,
+    deviceId: '44'.repeat(32),
+    signingPublicKey: hash,
+    encryptionPublicKey: '55'.repeat(1216),
+    credentialHash: hash,
+    possessionEvidence: 'cd'.repeat(16384),
+    bindingSignature: '66'.repeat(64),
+    protection: 'web-crypto',
+  };
+  const requestHex = Buffer.from(JSON.stringify(pairing)).toString('hex');
+  expect(requestHex.length).toBeGreaterThan(104_000);
+  expect(requestHex.length).toBeLessThanOrEqual(131_072);
+  const { network } = fixture(async (name, args) => {
+    expect(name).toBe('e2eeJoinMailbox:begin');
+    return { ...(args as object), accountId: scope.accountId, status: 'pending' };
+  });
+  expect(
+    await Effect.runPromise(network.remote.exchange({ ...request, action: 'begin', requestHex }))
+  ).toMatchObject({ status: 'pending', requestHex });
+});
 it('does not interpret an admitted relay projection as desktop approval', async () => {
   const { network } = fixture(async () => ({
     ...request,
@@ -366,7 +394,7 @@ it.each([{ paymentAction: 'unknown' }, { addedSeats: 'one' }, { invoiceAt: 'tomo
 
 it('keeps the member list usable when it holds an unsigned or unreadable invitation', async () => {
   const offer = {
-    version: 1,
+    version: 2,
     workspaceId: scope.workspaceId,
     genesisHash: hash,
     genesisRecordHex: 'abcd',
@@ -438,16 +466,17 @@ it('sends the endorser-signed invitation offer to the relay unchanged and keeps 
         signingPrivate: new Uint8Array(32).fill(61),
         encryptionPrivate: new Uint8Array(32).fill(62),
       }).pipe(
+        Effect.flatMap(ledgerSignerFor),
         Effect.flatMap((device) =>
           signMemberOffer(
             {
-              version: 1,
+              version: 2,
               workspaceId: scope.workspaceId,
               genesisHash: hash,
               genesisRecordHex: 'abcd',
-              endorser: Array.from(device.publicKey.toBytes(), (b) =>
-                b.toString(16).padStart(2, '0')
-              ).join(''),
+              endorser: Array.from(device.deviceId, (b) => b.toString(16).padStart(2, '0')).join(
+                ''
+              ),
               token: '33'.repeat(32),
               mode: 'email',
               expiresAt: 2_000_000_000_000,
@@ -460,7 +489,7 @@ it('sends the endorser-signed invitation offer to the relay unchanged and keeps 
       )
     )
   );
-  expect(endorser.signature).toMatch(/^[0-9a-f]{128}$/);
+  expect(endorser.signature).toMatch(/^[0-9a-f]{6810}$/);
   const sent: unknown[] = [];
   const { network } = fixture(async (name, args) => {
     if (name !== 'e2eeMembers:createInvitation') throw new Error('unexpected ' + name);

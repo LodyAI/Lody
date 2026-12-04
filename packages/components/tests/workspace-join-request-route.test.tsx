@@ -77,7 +77,7 @@ describe('WorkspaceJoinRequestRoute', () => {
     async (first) => {
       await initI18n('en');
       const offer = {
-        version: 1,
+        version: 2,
         workspaceId: 'team-a',
         genesisHash: '11'.repeat(32),
         genesisRecordHex: 'abcd',
@@ -231,7 +231,7 @@ describe('WorkspaceJoinRequestRoute', () => {
   it('does not offer email-verification sign-out for an encrypted invitation while the session is optimistic or retrying', async () => {
     await initI18n('en');
     const offer = {
-      version: 1,
+      version: 2,
       workspaceId: 'team-a',
       genesisHash: '11'.repeat(32),
       genesisRecordHex: 'abcd',

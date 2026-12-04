@@ -288,8 +288,7 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
                           workspaceId: workspace.id,
                           requestId: hex(hashRecordBytes(record).toBytes()),
                           recordHex: hex(record),
-                          ...(evidence ? { evidenceHex: hex(evidence) } : {}),
-                          credentialHash,
+                          ...(evidence ? { evidenceHex: hex(evidence), credentialHash } : {}),
                           signerCredential,
                         })
                       ).pipe(

@@ -56,7 +56,7 @@ function sql<A>(work: () => A): Effect.Effect<A, unknown> {
 
 /** Shared fixed full-history verification, preserving the native host's public error vocabulary. */
 export const verifyMemberHistory = Effect.fnUntraced(function* (
-  offer: Pick<E2eeMemberOffer, 'workspaceId' | 'genesisHash' | 'genesisRecordHex'>,
+  offer: { workspaceId: string; genesisHash: string; genesisRecordHex: string },
   pages: readonly E2eeWorkspaceHistoryPage[]
 ) {
   return yield* verifyPersonalHistory(offer, pages).pipe(
@@ -141,7 +141,10 @@ export function makeDesktopMemberJoins(input: { db: DatabaseSync; custody: Deskt
         return hex(decodeMemberKeyPackage(row.key_package).request.requestId.toBytes())
       }),
     prepare: Effect.fnUntraced(function* (source: E2eeMemberOffer, userId: Bytes.UserId) {
-      const offer = yield* sql(() => MemberOfferSchema.parse(source))
+      const parsed = yield* sql(() => MemberOfferSchema.parse(source))
+      const genesisRecordHex = parsed.genesisRecordHex
+      if (genesisRecordHex === undefined) return yield* Effect.fail(fail('invalid-input'))
+      const offer = { ...parsed, genesisRecordHex }
       const genesis = ok(Bytes.genesisHash(raw(offer.genesisHash)))
       if (
         custody.protection !== 'os-keystore' ||
@@ -238,7 +241,7 @@ export function makeDesktopMemberApprovals(input: {
   workspaceId: string
   genesis: Bytes.GenesisHash
   genesisRecord: Uint8Array
-  /** Ed25519 transport signer: endorses member offers until phase 4. */
+  /** Ed25519 transport key that finds this device in the verified state. */
   signer: DeviceSigner
   /** Post-quantum signer of admission records. */
   ledgerSigner: DeviceKeySigner
@@ -297,17 +300,17 @@ export function makeDesktopMemberApprovals(input: {
         return yield* Effect.fail(fail('unauthorized'))
       return yield* signMemberOffer(
         {
-          version: 1 as const,
+          version: 2 as const,
           workspaceId: input.workspaceId,
           genesisHash: hex(input.genesis.toBytes()),
           genesisRecordHex: hex(input.genesisRecord),
-          endorser: hex(input.signer.publicKey.toBytes()),
+          endorser: hex(input.ledgerSigner.deviceId),
           token: randomBytes(32).toString('hex'),
           mode,
           expiresAt,
           ...memberOfferCheckpoint(view)
         },
-        input.signer
+        input.ledgerSigner
       )
     }),
     /** Unattended automatic admission is disabled; explicit approval only. */

@@ -147,6 +147,11 @@ deviceId，包装 AAD 绑定 deviceId。打开身份时把种子解包成作用�
 仍使用传输公钥，两者只通过已验证视图换算（`deviceTransportKey` 或当前设备条目的
 `deviceId`）。
 
+成员邀请已是 `version: 2`（formats-v1 §18.1）：`endorser` 为邀请设备的 deviceId，复合控制签名
+覆盖 `MemberOfferBodyV2`，其中包含邀请人已验证的最新检查点。`verifyMemberOffer` 用已验证账本
+为该 deviceId 记录的控制公钥验签。genesis 记录放在签名正文之外，并以 `genesisHash` 校验：
+加入时需要它，中继预览不带它。
+
 每次准入都携带新设备的账本外持有证据（formats-v1 §5），不再内嵌证明：
 
 - 个人配对请求和远程机器材料携带 `deviceId` 与 `possess/v3` 证据；

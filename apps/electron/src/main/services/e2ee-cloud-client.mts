@@ -178,6 +178,8 @@ const pairingClaim = z
       .max(8)
   })
   .nullable()
+/** Pairing request bytes the relay accepts: 131,072 hex characters. */
+export const PAIRING_REQUEST_MAX_BYTES = 65_536
 const joinSession = z.object({
   workspaceId: z.string().min(1),
   accountId: z.string().min(1),
@@ -185,14 +187,15 @@ const joinSession = z.object({
   genesisHash: hash,
   signingPublicKey: hash,
   credentialHash: hash,
-  requestHex: bytesHex(8192),
+  requestHex: bytesHex(PAIRING_REQUEST_MAX_BYTES),
   status: z.enum(['pending', 'cancelled', 'admitting', 'admitted', 'conflict', 'published'])
 })
 const memberRequest = z.object({
   id: z.string().min(1),
   workspaceId: z.string().min(1),
   accountId: z.string().min(1),
-  keyPackageHex: bytesHex(4096),
+  /** Member key package v2: one JSON object, at most 40,960 characters (formats-v1 §18.1). */
+  keyPackageHex: z.string().min(1).max(40_960),
   signingPublicKey: hash,
   requestId: z.string().regex(/^[0-9a-f]{32}$/),
   source: z.enum(['email', 'link']),

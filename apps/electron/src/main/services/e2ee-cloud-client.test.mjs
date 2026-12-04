@@ -8,6 +8,7 @@ import { Effect, Fiber, Result, Scope, Exit } from 'effect'
 import { TestClock } from 'effect/testing'
 import { recoveryVaultFailure } from './e2ee-recovery-vault.mts'
 import { makeE2eeCloudClient } from './e2ee-cloud-client.mts'
+import { decodePersonalRequest } from '@lody/e2ee-client'
 
 const access = { workspaceId: 'workspace', credential: 'synthetic-device-credential' }
 const target = { genesis: '11'.repeat(32), epoch: 0, recipient: '22'.repeat(32) }
@@ -625,6 +626,64 @@ void test('personal join keeps exact originals across lost acknowledgements and 
   )
 })
 
+void test('begin, status and the approver read accept a v2 pairing request at its schema maximum', async () => {
+  const request = {
+    version: 1,
+    workspaceId: 'w'.repeat(128),
+    genesisHash: '11'.repeat(32),
+    genesisRecordHex: 'ab'.repeat(8192),
+    endorser: '22'.repeat(32),
+    membershipId: '33'.repeat(16),
+    pairingSessionId: 'aa'.repeat(16),
+    deviceId: '44'.repeat(32),
+    signingPublicKey: sender,
+    encryptionPublicKey: '55'.repeat(1216),
+    credentialHash: 'bb'.repeat(32),
+    possessionEvidence: 'cd'.repeat(16384),
+    bindingSignature: '66'.repeat(64),
+    protection: 'os-keystore'
+  }
+  const requestHex = Buffer.from(JSON.stringify(request)).toString('hex')
+  assert.deepEqual(decodePersonalRequest(requestHex), request)
+  assert.ok(requestHex.length > 104_000 && requestHex.length <= 131_072)
+  const session = {
+    workspaceId: 'workspace',
+    accountId: 'account',
+    pairingSessionId: request.pairingSessionId,
+    genesisHash: target.genesis,
+    signingPublicKey: sender,
+    credentialHash: request.credentialHash,
+    requestHex,
+    status: 'pending'
+  }
+  const fetch = async (_url, init) => {
+    const { path } = JSON.parse(init.body)
+    if (
+      path === 'e2eeJoinMailbox:begin' ||
+      path === 'e2eeJoinMailbox:status' ||
+      path === 'e2eeJoinMailbox:readRequest'
+    )
+      return response(session)
+    throw new Error('unapproved endpoint')
+  }
+  const { requestHex: _, accountId: __, status: ___, ...ids } = session
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const client = yield* build(fetch)
+        assert.equal((yield* client.joinBegin({ ...ids, requestHex })).requestHex, requestHex)
+        const sessionIds = { workspaceId: ids.workspaceId, pairingSessionId: ids.pairingSessionId }
+        assert.equal((yield* client.joinStatus(sessionIds)).requestHex, requestHex)
+        assert.equal(
+          (yield* client.joinReadRequest({ ...access, pairingSessionId: ids.pairingSessionId }))
+            .requestHex,
+          requestHex
+        )
+      })
+    )
+  )
+})
+
 void test('management ledger transport preserves the original record and refuses a mismatched observed CAS checkpoint', async () => {
   const group = stagedGroup(),
     original = Buffer.from(group.record).toString('hex')
@@ -728,7 +787,7 @@ void test('the relay copy of a member invitation reaches the approving host inta
   // Automatic email admission verifies this copy itself; dropping it here would silently
   // turn every genuine email invitation into an explicit approval.
   const offer = {
-    version: 1,
+    version: 2,
     workspaceId: access.workspaceId,
     genesisHash: '11'.repeat(32),
     genesisRecordHex: 'abcd',
@@ -738,7 +797,7 @@ void test('the relay copy of a member invitation reaches the approving host inta
     expiresAt: 9_000_000_000_000,
     checkpointPosition: 0,
     checkpointHash: '11'.repeat(32),
-    signature: '44'.repeat(64)
+    signature: '44'.repeat(3405)
   }
   const reply = {
     id: 'synthetic-request',
@@ -765,7 +824,7 @@ void test('the relay copy of a member invitation reaches the approving host inta
 
 void test('the member list stays usable when it holds an unsigned or unreadable invitation', async () => {
   const offer = {
-    version: 1,
+    version: 2,
     workspaceId: access.workspaceId,
     genesisHash: '11'.repeat(32),
     genesisRecordHex: 'abcd',

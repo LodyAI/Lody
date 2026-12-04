@@ -3,7 +3,7 @@ import { E2eeMemberJoin } from '@/components/pages/e2ee-member-join';
 import { E2eeTeamSettings } from '@/components/settings/e2ee-team-settings';
 import type { E2eeMemberOffer, E2eeMemberReplies } from '@lody/cloud-api';
 const offer: E2eeMemberOffer = {
-  version: 1,
+  version: 2,
   workspaceId: 'synthetic-team',
   genesisHash: '11'.repeat(32),
   genesisRecordHex: 'abcd',

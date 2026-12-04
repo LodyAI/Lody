@@ -936,8 +936,7 @@ export const recoveryRestoreTarget = <P extends RecoveryHistoryPage>(input: {
                 workspaceId: input.id,
                 requestId: admission,
                 recordHex: hexOf(record),
-                ...(evidence ? { evidenceHex: hexOf(evidence) } : {}),
-                credentialHash,
+                ...(evidence ? { evidenceHex: hexOf(evidence), credentialHash } : {}),
                 signerCredential: hexOf(credential)
               })
               credential.fill(0)

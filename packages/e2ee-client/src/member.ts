@@ -4,12 +4,14 @@ import {
   Bytes,
   decodeMemberEvidence,
   encodeCbor,
+  hashRecordBytes,
+  hasVerifiedCheckpoint,
+  historicalDeviceIdentity,
   latestVerifiedCheckpoint,
   prepareLedgerCommand,
-  signVerified,
-  verifySignature,
+  verifyDeviceControlSignature,
   type CborValue,
-  type DeviceSigner,
+  type DeviceKeySigner,
   type LedgerView,
   type MemberAdmission,
 } from '@lody/e2ee-core/protocol';
@@ -26,11 +28,15 @@ const bytes = z.string().regex(/^(?:[0-9a-f]{2})+$/);
 const ok = Result.getOrThrow;
 const fail = (code: string) => Object.assign(new Error(`e2ee_${code}`), { code });
 
+const genesisRecordHex = bytes.max(16384);
+/** Offer fields (formats-v1 §18.1, `version: 2`). `endorser` is the inviter's deviceId.
+ * `genesisRecordHex` travels beside the signed body and is checked against `genesisHash`;
+ * relay previews omit it, and joining requires it. */
 const offerFields = {
-  version: z.literal(1),
+  version: z.literal(2),
   workspaceId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
   genesisHash: hash,
-  genesisRecordHex: bytes.max(16384),
+  genesisRecordHex: genesisRecordHex.optional(),
   endorser: hash,
   token: hash,
   mode: z.enum(['email', 'link']),
@@ -43,7 +49,8 @@ const offerFields = {
     .refine((position) => position % 129 === 0),
   checkpointHash: hash,
 };
-const signature = z.string().regex(/^[0-9a-f]{128}$/);
+/** Composite control signature (formats-v1 §2.3): 3,405 bytes. */
+const signature = z.string().regex(/^[0-9a-f]{6810}$/);
 /** An invitation as transported, joined or retained. The endorsement is optional here:
  * invitations and joins retained before offers were signed stay readable, and joining
  * never relies on it. Only `verifyAutomaticMemberAdmission` requires it. */
@@ -57,15 +64,16 @@ export const SignedMemberOfferSchema = z.object({ ...offerFields, signature }).s
 export const MemberOfferPinsSchema = z.object({
   workspaceId: offerFields.workspaceId,
   genesisHash: hash,
-  genesisRecordHex: offerFields.genesisRecordHex,
+  genesisRecordHex,
 });
 
-const offerDomain = new TextEncoder().encode('lody-e2ee/member-offer/v1\0');
-/** Exact bytes the endorsing device signs for an invitation: every pin an approver relies
- * on (genesis, workspace, endorser, token, mode, expiry) and the inviter's verified
- * checkpoint (formats-v1 §18.1). The genesis record is checked against its hash separately. */
-export function memberOfferSigningBytes(offer: Omit<E2eeMemberOffer, 'signature'>) {
-  const body = ok(
+/** Object domain of the offer's composite signature (formats-v1 §18.1). */
+export const MEMBER_OFFER_CONTEXT = new TextEncoder().encode('lody-e2ee/member-offer/v2\0');
+/** Canonical CBOR `MemberOfferBodyV2` (formats-v1 §18.1): the exact message the endorsing
+ * device signs under {@link MEMBER_OFFER_CONTEXT}. The genesis record is checked against
+ * its hash separately. */
+export function memberOfferBody(offer: Omit<E2eeMemberOffer, 'signature'>) {
+  return ok(
     encodeCbor([
       fromHex(offer.genesisHash),
       new TextEncoder().encode(offer.workspaceId),
@@ -77,10 +85,6 @@ export function memberOfferSigningBytes(offer: Omit<E2eeMemberOffer, 'signature'
       fromHex(offer.checkpointHash),
     ] satisfies CborValue[])
   );
-  const bytes = new Uint8Array(offerDomain.length + body.length);
-  bytes.set(offerDomain);
-  bytes.set(body, offerDomain.length);
-  return bytes;
 }
 
 /**
@@ -95,16 +99,67 @@ export function memberOfferCheckpoint(view: LedgerView) {
   };
 }
 
-/** Endorse a new invitation with this device's own key; only the endorser itself signs. */
+/** Endorse a new invitation with this device's composite control key; only the endorser
+ * itself signs. */
 export const signMemberOffer = Effect.fnUntraced(function* (
   offer: Omit<E2eeMemberOffer, 'signature'>,
-  signer: DeviceSigner
+  signer: DeviceKeySigner
 ) {
-  if (offer.endorser !== toHex(signer.publicKey.toBytes()))
-    return yield* Effect.fail(fail('conflict'));
-  const signature = yield* signVerified(signer, memberOfferSigningBytes(offer));
-  return { ...offer, signature: toHex(signature.toBytes()) } satisfies E2eeMemberOffer;
+  if (offer.endorser !== toHex(signer.deviceId)) return yield* Effect.fail(fail('conflict'));
+  const signature = yield* signer.signControl(MEMBER_OFFER_CONTEXT, memberOfferBody(offer));
+  return { ...offer, signature: toHex(signature) } satisfies E2eeMemberOffer;
 });
+
+/**
+ * Verify an endorsed invitation against a verified ledger (formats-v1 §18.1): it names this
+ * workspace and genesis, its checkpoint is one this view verified (the genesis at `0`), and
+ * its composite signature verifies under the control key the ledger admitted for the
+ * endorser's deviceId, which must still be current. Grants nothing by itself.
+ */
+export function verifyMemberOffer(
+  view: LedgerView,
+  workspaceId: string,
+  input: unknown
+): Result.Result<z.infer<typeof SignedMemberOfferSchema>, 'invitation-invalid'> {
+  const parsed = SignedMemberOfferSchema.safeParse(input);
+  if (!parsed.success) return Result.fail('invitation-invalid');
+  const offer = parsed.data;
+  const genesis = toHex(view.inspectState().genesis.toBytes());
+  const checkpointKnown =
+    offer.checkpointPosition === 0
+      ? offer.checkpointHash === genesis
+      : offer.checkpointPosition < view.length &&
+        Result.getOrElse(
+          hasVerifiedCheckpoint(view, {
+            head: ok(Bytes.recordHash(fromHex(offer.checkpointHash))),
+            length: offer.checkpointPosition + 1,
+          }),
+          () => false
+        );
+  if (
+    offer.workspaceId !== workspaceId ||
+    offer.genesisHash !== genesis ||
+    !checkpointKnown ||
+    (offer.genesisRecordHex !== undefined &&
+      !Result.getOrElse(
+        Result.try(
+          () => toHex(hashRecordBytes(fromHex(offer.genesisRecordHex!)).toBytes()) === genesis
+        ),
+        () => false
+      )) ||
+    Result.isFailure(
+      verifyDeviceControlSignature(
+        view,
+        ok(Bytes.deviceId(fromHex(offer.endorser))),
+        MEMBER_OFFER_CONTEXT,
+        memberOfferBody(offer),
+        fromHex(offer.signature)
+      )
+    )
+  )
+    return Result.fail('invitation-invalid');
+  return Result.succeed(offer);
+}
 
 /** Why an applicant cannot be admitted without an explicit approval. Each is surfaced as
  * its own error code so an administrator can see why a manual approval is needed. */
@@ -137,25 +192,15 @@ export function verifyAutomaticMemberAdmission(input: {
   request: MemberAdmission;
   now: number;
 }): Result.Result<void, AutomaticAdmissionRefusal> {
-  const parsed = SignedMemberOfferSchema.safeParse(input.offer);
-  if (!parsed.success) return Result.fail('invitation-invalid');
-  const offer = parsed.data;
-  const state = input.view.inspectState();
-  if (
-    offer.workspaceId !== input.workspaceId ||
-    offer.genesisHash !== toHex(state.genesis.toBytes()) ||
-    offer.mode !== 'email' ||
-    Result.isFailure(
-      verifySignature(
-        fromHex(offer.endorser),
-        memberOfferSigningBytes(offer),
-        fromHex(offer.signature)
-      )
-    )
-  )
+  const verified = verifyMemberOffer(input.view, input.workspaceId, input.offer);
+  if (Result.isFailure(verified) || verified.success.mode !== 'email')
     return Result.fail('invitation-invalid');
-  const endorser = state.devices.get(offer.endorser);
-  const role = endorser && state.members.get(toHex(endorser.membershipId.toBytes()))?.role;
+  const offer = verified.success;
+  const state = input.view.inspectState();
+  const endorser = Result.getOrUndefined(
+    historicalDeviceIdentity(input.view, ok(Bytes.deviceId(fromHex(offer.endorser))))
+  );
+  const role = endorser && state.members.get(toHex(endorser.memberInstance.toBytes()))?.role;
   if (endorser?.kind !== 'personal' || (role !== 'owner' && role !== 'admin'))
     return Result.fail('invitation-endorser-ineligible');
   const requestId = toHex(input.request.requestId.toBytes());
@@ -276,6 +321,8 @@ export function memberPairingOfferFor(
   requestId: string
 ): PersonalPairingOffer {
   const parsed = offer;
+  // Relay previews omit the genesis record; a join needs the bytes the link carried.
+  if (parsed.genesisRecordHex === undefined) throw fail('invalid-input');
   return {
     version: 1,
     workspaceId: parsed.workspaceId,

@@ -1442,17 +1442,17 @@ export const openPersonalSession = Effect.fnUntraced(function* (
             // invitation; a relay-written label never can.
             const offer = yield* signMemberOffer(
               {
-                version: 1 as const,
+                version: 2 as const,
                 workspaceId: prepared.binding.workspaceId,
                 genesisHash: toHex(prepared.binding.genesis.toBytes()),
                 genesisRecordHex: prepared.offer.genesisRecordHex,
-                endorser: toHex(device.publicKey.toBytes()),
+                endorser: toHex(ledgerSigner.deviceId),
                 token: toHex(token),
                 mode,
                 expiresAt: (yield* Clock.currentTimeMillis) + 48 * 60 * 60 * 1000,
                 ...memberOfferCheckpoint(view),
               },
-              device
+              ledgerSigner
             );
             const result = yield* port.createInvitation(memberAccess(), {
               offer,

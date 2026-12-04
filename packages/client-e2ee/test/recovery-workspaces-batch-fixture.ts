@@ -9,6 +9,8 @@ import {
   accountUserId,
   Bytes,
   signGenesisRecord,
+  decodeRecord,
+  extendLedger,
   hashRecordBytes,
   verifyLedger,
   prepareEpochEnvelope,
@@ -80,6 +82,7 @@ let historyReads = 0;
 let entryReads = 0;
 let stagingReads = 0;
 let inlineAppendHistory: 'none' | 'contiguous' | 'gap' = 'none';
+let appends: Array<{ position: number; type: string; credentialHash: boolean }> = [];
 let mailboxFetches: Array<{ workspaceId: string; recipient: string; kind?: string }> = [];
 let mailboxStatuses: Array<{ workspaceId: string; recipient: string }> = [];
 const stagedGroups = new Map<string, EpochStagedGroup>();
@@ -118,6 +121,11 @@ async function server(path: string, args: Record<string, unknown>) {
     }
   };
   if (path === 'e2eeWorkspaces:appendRecord') {
+    const operation = Result.getOrThrow(decodeRecord(raw(String(args.recordHex)))).body;
+    const type = operation.type === 'ordinary' ? operation.operation.type : 'genesis';
+    appends.push({ position: w!.records.length, type, credentialHash: 'credentialHash' in args });
+    if ('credentialHash' in args && type !== 'admitMember' && type !== 'admitDevice')
+      throw new Error('e2ee_invalid_credential');
     const startIndex = w!.records.length;
     append(w!, raw(String(args.recordHex)), args.credentialHash as string | undefined);
     if (loseAppendReply) {
@@ -174,15 +182,24 @@ async function server(path: string, args: Record<string, unknown>) {
   }
   if (path === 'e2eeWorkspaces:history') {
     historyReads++;
-    const at = args.after ? Number(String(args.after).split(':')[2]) : 0;
+    const at = args.after
+      ? Number(String(args.after).split(':')[2])
+      : args.cursor
+        ? Number(args.cursor)
+        : 0;
+    const end = Math.min(w!.records.length, at + 64);
+    const checkpoint = args.checkpoint ?? {
+      headHash: hex(view(w!).head.toBytes()),
+      length: w!.records.length,
+    };
     return {
       workspaceId: w!.id,
       genesisHash: w!.genesisHash,
-      checkpoint: { headHash: hex(view(w!).head.toBytes()), length: w!.records.length },
+      checkpoint,
       startIndex: at,
-      recordsHex: w!.records.slice(at).map(hex),
-      position: `p1:${w!.id}:${w!.records.length}:opaque:0`,
-      nextCursor: null,
+      recordsHex: w!.records.slice(at, end).map(hex),
+      position: `p1:${w!.id}:${end}:opaque:0`,
+      nextCursor: end < w!.records.length ? String(end) : null,
       ...(historyMetadata
         ? {
             ledgerCapacity: {
@@ -500,6 +517,24 @@ export async function admitted() {
       return bytes.slice();
     })
   );
+}
+/** Every append the relay received, in order. */
+export const appendLog = () => appends;
+/** The owner appends capability declarations until the ledger holds `length` records,
+ * so the next record is due at that position. */
+export async function padLedger(workspaceId: string, length: number) {
+  const w = workspaces.get(workspaceId)!;
+  let current = view(w);
+  while (w.records.length < length) {
+    const proposal = Result.getOrThrow(
+      prepareLedgerCommand(current, ownerId(w), { _tag: 'DeclareCapabilities', capabilities: [1] })
+    );
+    const record = await run(signLedgerRecord(proposal, w.ownerLedger));
+    w.records.push(record);
+    current = Result.getOrThrow(
+      extendLedger(current, [record], { head: hashRecordBytes(record), length: w.records.length })
+    );
+  }
 }
 export function setInlineAppendHistory(mode: 'none' | 'contiguous' | 'gap') {
   inlineAppendHistory = mode;

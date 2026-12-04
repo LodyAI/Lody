@@ -1,14 +1,16 @@
 import type { E2eeDeviceAccess } from './e2ee-device';
 
-/** Public invitation pins transferred with the email/link, independently of the relay.
- * `signature` is the endorser device's Ed25519 signature over the pins
- * (`lody-e2ee/member-offer/v1`); only approving clients verify it, against their own
- * verified ledger, before admitting an email applicant automatically. */
+/** A member invitation (formats-v1 §18.1, `version: 2`), transferred with the email/link
+ * independently of the relay. `endorser` is the inviting device's deviceId and `signature`
+ * its composite control signature (`lody-e2ee/member-offer/v2`, 6,810 hex chars); only
+ * approving clients verify it, against their own verified ledger. */
 export type E2eeMemberOffer = {
-  version: 1;
+  version: 2;
   workspaceId: string;
   genesisHash: string;
-  genesisRecordHex: string;
+  /** Canonical genesis record, checked against `genesisHash`; joining requires it. Relay
+   * previews omit it. */
+  genesisRecordHex?: string;
   endorser: string;
   token: string;
   mode: 'email' | 'link';
@@ -17,8 +19,8 @@ export type E2eeMemberOffer = {
   checkpointPosition: number;
   /** Record hash at `checkpointPosition`, lowercase hex; the genesis hash when it is `0`. */
   checkpointHash: string;
-  /** Absent on invitations created before offers were signed, and stripped from previews,
-   * invitation lists and links: only a request's own `offer` carries it to approvers. */
+  /** Stripped from previews, invitation lists and links: only a request's own `offer`
+   * carries it to approvers. */
   signature?: string;
 };
 

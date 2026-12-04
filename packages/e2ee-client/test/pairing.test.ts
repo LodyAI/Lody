@@ -4,6 +4,7 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import hpke from '../../e2ee-core/test/hpke-vector.json';
 import {
   Bytes,
+  hashRecordBytes,
   signLedgerSnapshot,
   prepareDeviceAdmission,
   signDeviceCredentialBinding,
@@ -18,6 +19,13 @@ import {
   verifyPersonalRequest,
   verifyPersonalApproval,
 } from '../src/pairing';
+import {
+  MemberOfferSchema,
+  memberOfferCheckpoint,
+  memberPairingOffer,
+  signMemberOffer,
+  verifyMemberOffer,
+} from '../src/member';
 
 describe('shared desktop and portable personal pairing proofs', () => {
   it('roundtrips the existing public invitation bytes and rejects a different independently pinned endorser/workspace', async () => {
@@ -169,5 +177,55 @@ describe('shared desktop and portable personal pairing proofs', () => {
     const altered = new Uint8Array(packet);
     altered[altered.length - 1] ^= 1;
     expect(Result.isFailure(openCredentialPacket(binding, offer, altered))).toBe(true);
+  });
+});
+
+describe('member invitation v2 (formats-v1 §18.1)', () => {
+  it('issues, parses and verifies an invitation under the endorser ledger keys, and refuses tampering', async () => {
+    const f = envelopeFixture();
+    for (let i = 0; i < 140; i++) f.append([9, [1]]);
+    const view = f.view();
+    const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
+    const signed = await Effect.runPromise(
+      signMemberOffer(
+        {
+          version: 2,
+          workspaceId: 'workspace-A',
+          genesisHash: hex(f.context.genesis.toBytes()),
+          genesisRecordHex: hex(f.genesisRecord),
+          endorser: hex(f.owner.ledgerSigner.deviceId),
+          token: '77'.repeat(32),
+          mode: 'email',
+          expiresAt: 2_000_000_000_000,
+          ...memberOfferCheckpoint(view),
+        },
+        f.owner.ledgerSigner
+      )
+    );
+    expect(signed.checkpointPosition).toBe(129);
+    expect(signed.checkpointHash).toBe(hex(hashRecordBytes(f.records()[129]!).toBytes()));
+    expect(signed.signature).toMatch(/^[0-9a-f]{6810}$/);
+    const parsed = MemberOfferSchema.parse(JSON.parse(JSON.stringify(signed)));
+    expect(Result.getOrThrow(verifyMemberOffer(view, 'workspace-A', parsed))).toEqual(signed);
+    // A joiner derives its identity offer from the link, which must carry the genesis record.
+    expect(memberPairingOffer('account', parsed).genesisRecordHex).toBe(signed.genesisRecordHex);
+    const { genesisRecordHex: _record, ...preview } = parsed;
+    expect(() => memberPairingOffer('account', preview)).toThrow('e2ee_invalid-input');
+    const flip = (value: string, at: number) =>
+      value.slice(0, at) + (value[at] === '0' ? '1' : '0') + value.slice(at + 1);
+    for (const tampered of [
+      { ...signed, signature: flip(signed.signature, 10) },
+      { ...signed, signature: flip(signed.signature, 6800) },
+      { ...signed, checkpointHash: flip(signed.checkpointHash, 0) },
+      { ...signed, checkpointPosition: 0 },
+      { ...signed, checkpointPosition: 258 },
+      { ...signed, expiresAt: signed.expiresAt + 1 },
+      { ...signed, endorser: hex(f.phone.deviceId.toBytes()) },
+      { ...signed, genesisRecordHex: hex(f.records()[1]!) },
+      { ...signed, version: 1 },
+      { ...signed, signature: signed.signature.slice(0, 128) },
+    ])
+      expect(Result.isFailure(verifyMemberOffer(view, 'workspace-A', tampered))).toBe(true);
+    expect(Result.isFailure(verifyMemberOffer(view, 'workspace-B', signed))).toBe(true);
   });
 });

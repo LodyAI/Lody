@@ -565,7 +565,7 @@ async function fixture() {
   };
   /** A link invitation from the genesis owner for this account to join the team. */
   const memberInvitation: E2eeMemberOffer = {
-    version: 1,
+    version: 2,
     workspaceId: offer.workspaceId,
     genesisHash: offer.genesisHash,
     genesisRecordHex: offer.genesisRecordHex,

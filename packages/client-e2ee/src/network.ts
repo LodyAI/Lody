@@ -74,6 +74,8 @@ export const historyPage = z.object({
   position: z.string().min(1).max(1024),
   nextCursor: z.string().min(1).max(4096).nullable(),
 });
+/** Pairing request bytes the relay accepts: 131,072 hex characters. */
+export const PAIRING_REQUEST_MAX_BYTES = 65536;
 const join = z.object({
   workspaceId: z.string(),
   accountId: z.string(),
@@ -81,7 +83,7 @@ const join = z.object({
   pairingSessionId: z.string().regex(/^[0-9a-f]{32}$/),
   signingPublicKey: hash,
   credentialHash: hash,
-  requestHex: bytes(32768),
+  requestHex: bytes(PAIRING_REQUEST_MAX_BYTES),
   status: z.enum(['pending', 'cancelled', 'admitting', 'admitted', 'conflict', 'published']),
 });
 const grant = z.object({

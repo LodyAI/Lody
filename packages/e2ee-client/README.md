@@ -208,6 +208,12 @@ reports, credential bindings and machine sharing still name the transport key, s
 map between the two only through the verified view (`deviceTransportKey`, or a current
 device entry's `deviceId`).
 
+Member invitations are already `version: 2` (formats-v1 §18.1): `endorser` is the inviting
+device's deviceId and the composite control signature covers `MemberOfferBodyV2`, including
+the inviter's latest verified checkpoint. `verifyMemberOffer` checks it against the control key
+the verified ledger holds for that deviceId. The genesis record travels beside the signed body,
+checked against `genesisHash`: joining needs it, and relay previews omit it.
+
 Every admission carries the joining device's off-ledger evidence (formats-v1 §5) instead
 of an inline proof:
 

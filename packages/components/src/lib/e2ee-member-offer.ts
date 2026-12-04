@@ -5,16 +5,17 @@ export function parseMemberOffer(input: string, token?: string): E2eeMemberOffer
   try {
     const value = JSON.parse(input) as E2eeMemberOffer;
     if (
-      value.version !== 1 ||
+      value.version !== 2 ||
       typeof value.workspaceId !== 'string' ||
       !/^[A-Za-z0-9_-]{1,128}$/.test(value.workspaceId) ||
       !hash.test(value.genesisHash) ||
       !hash.test(value.endorser) ||
       !hash.test(value.token) ||
       (token !== undefined && value.token !== token) ||
-      typeof value.genesisRecordHex !== 'string' ||
-      value.genesisRecordHex.length > 16384 ||
-      !/^(?:[0-9a-f]{2})+$/.test(value.genesisRecordHex) ||
+      (value.genesisRecordHex !== undefined &&
+        (typeof value.genesisRecordHex !== 'string' ||
+          value.genesisRecordHex.length > 16384 ||
+          !/^(?:[0-9a-f]{2})+$/.test(value.genesisRecordHex))) ||
       !['email', 'link'].includes(value.mode) ||
       !Number.isSafeInteger(value.expiresAt) ||
       value.expiresAt <= 0 ||
@@ -37,13 +38,13 @@ export function readMemberOffer(token: string): E2eeMemberOffer | null {
   const value = new URLSearchParams(fragment).get('e2ee');
   return value ? parseMemberOffer(value, token) : null;
 }
-/** Public invitation pins only. Endorsements stay on relay requests for approvers;
- * older desktop builds parse invitation deep links strictly. */
+/** Public invitation pins only (formats-v1 §18.1). Endorsements stay on relay requests
+ * for approvers. The genesis record rides along when present: joining needs those bytes. */
 export const publicMemberOffer = (offer: E2eeMemberOffer): Omit<E2eeMemberOffer, 'signature'> => ({
   version: offer.version,
   workspaceId: offer.workspaceId,
   genesisHash: offer.genesisHash,
-  genesisRecordHex: offer.genesisRecordHex,
+  ...(offer.genesisRecordHex === undefined ? {} : { genesisRecordHex: offer.genesisRecordHex }),
   endorser: offer.endorser,
   token: offer.token,
   mode: offer.mode,
@@ -53,11 +54,11 @@ export const publicMemberOffer = (offer: E2eeMemberOffer): Omit<E2eeMemberOffer,
 });
 export const memberJoinPath = (offer: E2eeMemberOffer) =>
   `/join/${offer.token}#e2ee=${encodeURIComponent(JSON.stringify(publicMemberOffer(offer)))}`;
+/** Same signed pins; relay previews omit the genesis record, which `genesisHash` pins. */
 export const sameMemberOffer = (a: E2eeMemberOffer, b: E2eeMemberOffer) =>
   a.version === b.version &&
   a.workspaceId === b.workspaceId &&
   a.genesisHash === b.genesisHash &&
-  a.genesisRecordHex === b.genesisRecordHex &&
   a.endorser === b.endorser &&
   a.token === b.token &&
   a.mode === b.mode &&

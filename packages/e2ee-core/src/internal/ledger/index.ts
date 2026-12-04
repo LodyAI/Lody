@@ -57,6 +57,7 @@ export {
   deviceTransportKey,
   historicalDeviceIdentity,
   latestVerifiedCheckpoint,
+  verifyDeviceControlSignature,
   verifiedRecordLength,
   checkpointDigestOfView,
 } from './replay';

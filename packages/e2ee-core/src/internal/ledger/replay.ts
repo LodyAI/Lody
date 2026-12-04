@@ -748,6 +748,32 @@ export function historicalDeviceIdentity(
 }
 
 /**
+ * Verify a composite control signature (formats-v1 §2.3) that a current device of this
+ * genuine view made over `message` under the object domain `ctx`, using the control key
+ * the ledger admitted for that deviceId. A retired or unknown device is `unauthorized`;
+ * a wrong signature or key fails with the validation code. Grants nothing by itself.
+ */
+export function verifyDeviceControlSignature(
+  view: LedgerView,
+  deviceId: import('../foundation/bytes').DeviceId,
+  ctx: Uint8Array,
+  message: Uint8Array,
+  signature: Uint8Array
+): Result.Result<void, LedgerError> {
+  const state = states.get(view);
+  if (!state) return fail('unauthorized');
+  const device = activeDevice(state, keyId(deviceId.toBytes()));
+  if (!device) return fail('unauthorized');
+  return Result.mapError(
+    verifyCompositeSync(device.keyBundle.controlPublicKey, ctx, message, signature),
+    (error) =>
+      new LedgerError({
+        code: error._tag === 'NativeSignatureError' ? 'native-unavailable' : error.code,
+      })
+  );
+}
+
+/**
  * The latest checkpoint this view verified and still holds: the highest position `0` or
  * `129·k` below its length whose record hash it retained, with that hash (the genesis
  * hash at position `0`). Member invitations carry it (formats-v1 §18.1); it grants nothing.

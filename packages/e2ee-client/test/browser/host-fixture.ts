@@ -2152,14 +2152,13 @@ let joinInvite: import('@lody/cloud-api').E2eeMemberOffer;
 let retainedJoin: PersonalPairingOffer;
 export async function bootJoiner(accountId: string) {
   memberRelay = { calls: [], others: [] };
-  // Retained without an endorsement, as builds before signed invitations wrote it: joining
-  // never relies on the signature, so such a join stays preparable and claimable.
+  // Retained without an endorsement: joining never relies on the signature.
   joinInvite = {
-    version: 1,
+    version: 2,
     workspaceId: offer.workspaceId,
     genesisHash: offer.genesisHash,
     genesisRecordHex: offer.genesisRecordHex,
-    endorser: toHex(owner.publicKey.toBytes()),
+    endorser: toHex(ownerLedger.deviceId),
     token: 'cd'.repeat(32),
     mode: 'link',
     expiresAt: FIXED_NOW + 3_600_000,
@@ -2693,17 +2692,18 @@ export async function runtimeInvoke(action: string) {
         break;
       case 'memberRelaySignedInvitation': {
         // The relay endorses the same pins with a key of its own.
-        const relayKey = await Effect.runPromise(
+        const relayDevice = await Effect.runPromise(
           importBrowserDevice({
             signingPrivate: new Uint8Array(32).fill(97),
             encryptionPrivate: new Uint8Array(32).fill(98),
           }).pipe(Scope.provide(scope))
         );
+        const relayKey = await Effect.runPromise(ledgerSignerOf(relayDevice, 97));
         const { signature: _genuine, ...pins } = memberRelay.invitation!;
         memberRelay.item = {
           ...memberRelay.item!,
           offer: await Effect.runPromise(
-            signMemberOffer({ ...pins, endorser: toHex(relayKey.publicKey.toBytes()) }, relayKey)
+            signMemberOffer({ ...pins, endorser: toHex(relayKey.deviceId) }, relayKey)
           ),
         };
         value = true;
