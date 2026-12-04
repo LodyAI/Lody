@@ -2,6 +2,7 @@
 
 Status: implemented
 Translation: current
+PR: https://github.com/LodyAI/Lody/pull/3799
 
 [中文](2026-12-04-gh-isolated-mise-shim.zh.md)
 
