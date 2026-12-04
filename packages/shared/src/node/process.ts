@@ -80,6 +80,8 @@ export interface NodeProcessApi {
    * check after a bounded wait, never for a polling loop.
    */
   readonly listProcessGroup?: (pgid: number) => readonly ProcessGroupMember[] | null;
+  /** Optional `/proc` reader override for deterministic Linux process-table tests. */
+  readonly readProcFile?: (filePath: string) => string | null;
 }
 
 export interface ProcessGroupMember {
@@ -1610,6 +1612,64 @@ export const probePid = (pid: number): Effect.Effect<PidState, never, NodeProces
 export const isPidAlive = (pid: number): Effect.Effect<boolean, never, NodeProcess> =>
   Effect.map(probePid(pid), (state) => state !== 'missing');
 
+/** Extract field 22 (`starttime`) from `/proc/<pid>/stat`, parsing past the last `)`. */
+export const parseLinuxProcStatStarttime = (stat: string): string | null => {
+  const rparen = stat.lastIndexOf(')');
+  if (rparen < 0) return null;
+  const rest = stat.slice(rparen + 1).trim();
+  if (!rest) return null;
+  const starttime = rest.split(/\s+/u)[19];
+  return starttime && /^\d+$/u.test(starttime) ? starttime : null;
+};
+
+const formatLinuxProcStartIdentity = (stat: string, bootId: string): string | null => {
+  const starttime = parseLinuxProcStatStarttime(stat);
+  const trimmedBootId = bootId.trim();
+  return starttime && trimmedBootId ? `${trimmedBootId}:${starttime}` : null;
+};
+
+const PROCESS_START_IDENTITY_TIMEOUT = Duration.seconds(2);
+
+/**
+ * Stable per-process start identity for PID-reuse detection, or `null` when
+ * unavailable on the current platform or the process does not exist.
+ */
+export const readProcessStartIdentity = Effect.fnUntraced(function* (
+  pid: number
+): Effect.fn.Return<string | null, never, NodeProcess | ChildProcessSpawner.ChildProcessSpawner> {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  const np = yield* NodeProcess;
+  if (np.platform === 'linux') {
+    const readProc = (filePath: string): string | null => {
+      try {
+        return np.readProcFile ? np.readProcFile(filePath) : readFileSync(filePath, 'utf8');
+      } catch {
+        return null;
+      }
+    };
+    const stat = readProc(`/proc/${pid}/stat`);
+    const bootId = readProc('/proc/sys/kernel/random/boot_id');
+    return stat !== null && bootId !== null ? formatLinuxProcStartIdentity(stat, bootId) : null;
+  }
+  if (np.platform === 'darwin') {
+    const result = yield* Effect.result(
+      runCommand({
+        command: 'ps',
+        args: ['-o', 'lstart=', '-p', String(pid)],
+        timeout: PROCESS_START_IDENTITY_TIMEOUT,
+        maxOutputBytes: 4096,
+        abandonPolicy: READ_ONLY_ABANDON_POLICY,
+      })
+    );
+    if (Result.isFailure(result)) return null;
+    const { code, signal, stdout } = result.success;
+    if (code !== 0 || signal !== null) return null;
+    const lstart = stdout.toString('utf8').trim();
+    return lstart && !lstart.includes('\n') ? lstart : null;
+  }
+  return null;
+});
+
 // ---- promise facades ----------------------------------------------------
 
 /*
@@ -1862,3 +1922,13 @@ export const isPidAliveSyncLegacy = (pid: number, options: ProcessFacadeOptions 
  */
 export const probePidSyncLegacy = (pid: number, options: ProcessFacadeOptions = {}): PidState =>
   runSyncSquashed(Effect.provide(probePid(pid), processLayer(options)));
+
+/**
+ * @deprecated Only for unmigrated Promise callers. Compose
+ * readProcessStartIdentity in new Effect workflows and execute at the owning
+ * application entry point.
+ */
+export const readProcessStartIdentityLegacy = (
+  pid: number,
+  options: ProcessFacadeOptions = {}
+): Promise<string | null> => makeProcessRunnerLegacy(options)(readProcessStartIdentity(pid));
