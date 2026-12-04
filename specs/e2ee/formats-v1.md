@@ -616,7 +616,7 @@ ClientCustodyAad = encodeDagCbor([
     || commitment(32)
     || epochKey(32)
   ```
-  On unwrap, core verifies exact length, purpose prefix, `genesis`, `deviceId`, `epoch`, and `commitment` against the verified ledger before returning `epochKey`.
+  On unwrap, core verifies exact length, purpose prefix, `genesis`, `deviceId`, `epoch`, and `commitment` against the verified ledger, AND recomputes `commitEpochKey(genesis, epoch, epochKey)` (`SHA-256("lody-e2ee/epoch-key/v1\0" || genesis(32) || epoch(u32be) || epochKey(32))`) from the trailing `epochKey` requiring exact equality with `commitment` before returning `epochKey`.
 - **`rotation-candidate` (`271 + len(record)` B, `MAX_BLOB = 24,576`)**:
   ```text
   RotationCandidateBody (271 + len(record) B) =
@@ -633,7 +633,7 @@ ClientCustodyAad = encodeDagCbor([
     || record(recordLen B, tag 7, 8, 11, or 12)
     || epochKey(32)
   ```
-  On unwrap, core verifies exact length and bytewise equality of the entire `239 + recordLen` B header/record prefix against the persisted candidate row before using `epochKey`.
+  where `envelopesCbor` is the canonical CBOR encoding (`packages/e2ee-core/src/internal/keys/publisher.ts` `encodeCandidateEnvelopesCbor`, `MAX_BYTES = 8 MiB`, `MAX_ARRAY_LENGTH = 4,096`) of `[[recipientDeviceId(32), frameBytes], ...]` sorted strictly ascending by raw `recipientDeviceId` (raw 32-byte `bstr` and raw envelope `bstr` — NOT the hex strings of §15 staging requests). On unwrap, core verifies exact length, bytewise equality of the entire `239 + recordLen` B header/record prefix against the persisted candidate row, AND recomputes `commitEpochKey(genesis, epoch, epochKey)` from the trailing `epochKey` requiring exact equality with `commitment` before returning/using `epochKey`.
 
 ### 10.2 Node Custody (Desktop and CLI)
 
@@ -773,7 +773,9 @@ ExecutionIntentV2SigningBytes =
 Signed with the device's `signingPublicKey` (ECDSA-P384/SHA-384 low-S, `96 B`, §2.4).
 
 **Canonical `contentDigest` (`32 B`) by intent kind:**
-All canonical JSON projections recursively sort object keys in lexicographic UTF-16/ASCII code-unit order (`a < b`), omit `undefined` properties, serialize via `JSON.stringify` (compact UTF-8, no extra whitespace), and hash with `SHA-256`:
+All canonical JSON projections recursively omit `undefined` properties, rebuild each object with sorted keys via `Object.fromEntries`, serialize via `JSON.stringify` (compact UTF-8, no extra whitespace), and hash with `SHA-256` (`packages/shared/src/e2ee-execution-intent.ts` `canonicalIntentJson`). Because `Object.fromEntries` + `JSON.stringify` follows ECMAScript own-property enumeration order (`OrdinaryOwnPropertyKeys`), the emitted key order is:
+1. Canonical array-index keys — canonical base-10 integer strings `"0"` through `"4294967294"` (`0` to `2^32 - 2`, no leading zeros except `"0"`) — first, in **numeric ascending** order;
+2. All remaining keys in **UTF-16 code-unit ascending** order (`a < b`).
 - **`kind = 1` (`memberInput`) and `kind = 2` (`machineInput`)** (`packages/shared/src/e2ee-execution-intent.ts` `turnExecutionContent`):
   Normalize `inputConfig` (legacy ACP config normalization + `SessionHistoryInputConfigSchema` parse), strip `resume` (or parse `queuedInputEvidence` when present), and hash:
   ```text
@@ -793,7 +795,7 @@ All canonical JSON projections recursively sort object keys in lexicographic UTF
     message?: <present when set>,
   })))
   ```
-*(Required test vectors: execution-intent vectors MUST start from raw input / schedule objects and derive `contentDigest` through these canonical JSON rules rather than supplying precomputed digests.)*
+*(Required test vectors: execution-intent vectors MUST start from raw input / schedule objects and derive `contentDigest` through these canonical JSON rules rather than supplying precomputed digests, and MUST cover key-order boundary cases: `"2"` before `"10"`, `"01"` (not an array index, sorted after array indices as a string), and `"4294967294"` (`2^32 - 2`, array index) vs `"4294967295"` (`2^32 - 1`, not an array index).)*
 
 ### 14.2 Stored Intent Record (`170 B` / 227 Base64url Chars)
 
@@ -998,7 +1000,7 @@ PairingApprovalRowV2 = [
       sessions,           // [14] array(0..4096) of [sessionIdUtf8, audience, 1]
     ]
     ```
-    - **`sessions` sorting and deduplication** (`packages/e2ee-core/src/internal/machine-sharing.ts` `sessionSet`): each element is `[sessionIdUtf8(bstr 1..256), audience, 1]`, where `audience` is `0` (`team`) or `userIdUtf8` (`bstr 1..256`). Compute each row's composite ASCII sort key `hex(sessionIdUtf8) + ":" + (audience === 0 ? "0" : "1" + hex(userIdUtf8))` (equivalently: `sessionIdUtf8` hex ascending, then `team` (`0`) before any `{ userId }` (`1`), then `userIdUtf8` hex ascending). Rows MUST be strictly ascending under this composite key with no duplicates.
+    - **`sessions` sorting and deduplication** (`packages/e2ee-core/src/internal/machine-sharing.ts` `sessionSet`): each element is `[sessionIdUtf8(bstr 1..256), audience, 1]`, where `audience` is `0` (`team`) or `userIdUtf8` (`bstr 1..256`). Compute each row's full composite ASCII sort key `hex(sessionIdUtf8) + ":" + (audience === 0 ? "0" : "1" + hex(userIdUtf8))` and compare keys by ASCII code-unit order (`a < b`). Rows MUST be strictly ascending under this composite key with no duplicates. For example, under `team` (`0`), session ID `"aa"` (`"6161:0"`) sorts **before** `"a"` (`"61:0"`) because `'6' (0x36) < ':' (0x3a)`.
 - **Receiver verification order** (all binding, signer-equality, and version checks MUST run **before** composite signature verification, preserving `readPolicyFrame` / `openMachineSharingPolicy` invariants so an old generation's policy can never authorize a re-paired generation):
   1. Verify `machineGeneration` against the current verified ledger (`requireMachineSharingGeneration`: active machine binding matches `binding.machineId`, `binding.ownerMembershipId`, and `binding.generation`).
   2. Compute `digest = SHA-256(frame)` and require `digest == expectedHead.digest`.
@@ -1018,7 +1020,7 @@ These formats (implemented in LodyAI/Lody#3795) move `rpc-secret` and session-sh
 
 ### 19.1 X-Wing Sealed Box (`@lody/e2ee-core/protocol`)
 
-Single-shot, anonymous-sender sealed box for arbitrary-length plaintext. WebAssembly-only (no pure-JavaScript fallback).
+Single-shot, anonymous-sender sealed box for arbitrary-length plaintext. X-Wing HPKE wrapping/unwrapping of the one-time 32-byte content key `K` runs in WebAssembly, while the payload ChaCha20-Poly1305 runs in JavaScript (`@noble/ciphers/chacha.js`); when working WebAssembly is unavailable, the entire v2 sealed box fails closed as `unavailable` (no pure-JavaScript fallback for X-Wing).
 - Recipient key: random `32 B` `seed` → `1,216 B` X-Wing `publicKey` (ML-KEM-768 `1,184 B` || X25519 `32 B`).
 - Wire layout (`1,184 B` fixed overhead):
   ```text
@@ -1047,12 +1049,18 @@ JSON objects with unpadded base64url strings (`^[A-Za-z0-9_-]+$`):
     "type": "rpc-secret-envelope-v2",
     "algorithm": "XWING-HPKE-CHACHA20POLY1305",
     "keyId": "<1..128 base64url chars>",
-    "sealed": "<1579..17984 base64url chars (XWingSealedBox over UTF-8 secret)>"
+    "sealed": "<base64url(XWingSealedBox over UTF-8 secret), see limits below>"
   }
   ```
+- **`sealed` length limits** (`LodyAI/Lody#3795` at `818b51849`; v2 `sealed` is NOT constrained by the shared 16,384-char base64url validator):
+  - **Default (`packages/shared/src/rpc-secret.ts`)**: `1,579..17,984` base64url chars (`16,384 + 1,600`).
+  - **Automation encrypted responses (`packages/shared/src/automations/control.ts`)**: dedicated override raising the maximum to `67,136` base64url chars (`65,536 + 1,600`).
 - **HPKE `info`**: `lody-machine-rpc-secret/v2\0` (UTF-8).
 - **AAD** (HPKE and payload AEAD): UTF-8 `rpc-secret-envelope-v2\0<keyId>\0<context>`, binding the version label, `keyId`, and the call site's v1 context string.
-- **Negotiation**: machines advertise `rpcSecretV2: 1`; encrypted workspaces (`machine/acp-interaction`, `e2eeAcpInteraction: 2`) accept v2 only on both sides.
+- **Negotiation and direction rules** (proposal §12):
+  - Machines advertise `rpcSecretV2: 1`; even when advertised, `machine/acp-authenticate/start` and `machine/sorbet-control/prepare` MUST explicitly send `rpcSecretVersion: 2` (if omitted, the machine issues a v1 public key).
+  - Requests encrypt to the machine's issued public key; responses encrypt to the caller's `responseKey`; a business request is never retried under the other version.
+  - Encrypted workspaces (`machine/acp-interaction`, `e2eeAcpInteraction: 2`) accept v2 only on both sides.
 
 ### 19.3 Session-Share Delivery v2
 
@@ -1067,7 +1075,7 @@ JSON objects with unpadded base64url strings (`^[A-Za-z0-9_-]+$`):
   ```
   sealing the 64-character lowercase hex reader secret (`1,184 B` overhead + `64 B` UTF-8 secret = `1,248 B`).
 - **HPKE `info`**: `lody-share-delivery/v2\0` (UTF-8).
-- **AAD** (HPKE and payload AEAD): UTF-8 `JSON.stringify(["lody-share-delivery-v2", requestId, origin])`.
+- **AAD** (HPKE and payload AEAD): UTF-8 `JSON.stringify(["lody-share-delivery-v2", shareRequestId, origin])`, where `shareRequestId` is the server confirmation record ID (named `requestId` on the confirmation UI object; CLI passes `outcome.shareRequestId` on decrypt) — distinct from the caller's retry idempotency key `requestId`. *(Required test vector: use distinct values for `shareRequestId` and the caller retry `requestId`.)*
 
 ---
 

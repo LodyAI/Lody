@@ -615,7 +615,7 @@ ClientCustodyAad = encodeDagCbor([
     || commitment(32)
     || epochKey(32)
   ```
-  解包时，core 核对精确长度、用途前缀、`genesis`、`deviceId`、`epoch` 及已验证账本中的 `commitment`，全部匹配后方返回 `epochKey`。
+  解包时，core 核对精确长度、用途前缀、`genesis`、`deviceId`、`epoch` 与已验证账本中的 `commitment`，并必须用末尾的 `epochKey` 重新计算承诺 `commitEpochKey(genesis, epoch, epochKey)`（`SHA-256("lody-e2ee/epoch-key/v1\0" || genesis(32) || epoch(u32be) || epochKey(32))`），要求与 `commitment` 逐字节相等后方返回 `epochKey`。
 - **`rotation-candidate`（`271 + len(record)` B，`MAX_BLOB = 24,576`）**：
   ```text
   RotationCandidateBody (271 + len(record) B) =
@@ -632,7 +632,7 @@ ClientCustodyAad = encodeDagCbor([
     || record(recordLen B，tag 7、8、11 或 12)
     || epochKey(32)
   ```
-  解包时，core 核对精确长度以及整个 `239 + recordLen` B 头部与记录前缀与持久化候选行逐字节一致后，方可使用 `epochKey`。
+  其中 `envelopesCbor` 是将按原始收件人 `recipientDeviceId` 严格升序排列的 `[[recipientDeviceId(32), frameBytes], ...]` 编成的规范 CBOR（与 `packages/e2ee-core/src/internal/keys/publisher.ts` 的 `encodeCandidateEnvelopesCbor` 一致，`MAX_BYTES = 8 MiB`、`MAX_ARRAY_LENGTH = 4,096`；元素均为原始 32 字节 `bstr` 与原始信封 `bstr`，而非 §15 暂存请求里的十六进制字符串）。解包时，core 核对精确长度以及整个 `239 + recordLen` B 头部与记录前缀与持久化候选行逐字节一致，并必须用末尾的 `epochKey` 重新计算承诺 `commitEpochKey(genesis, epoch, epochKey)`，要求与 `commitment` 逐字节相等后方返回/使用 `epochKey`。
 
 ### 10.2 Node 托管（桌面端与 CLI）
 
@@ -772,7 +772,9 @@ ExecutionIntentV2SigningBytes =
 由设备 `signingPublicKey` 签名（ECDSA-P384/SHA-384 low-S，`96 B`，§2.4）。
 
 **按意图类型区分的规范 `contentDigest`（`32 B`）：**
-所有规范 JSON 投影均递归按 UTF-16/ASCII 码元字典序（`a < b`）对对象键排序、省略 `undefined` 属性，经 `JSON.stringify` 序列化为紧凑 UTF-8（无多余空白）后取 `SHA-256`：
+所有规范 JSON 投影均递归省略 `undefined` 属性，按排序后的条目经 `Object.fromEntries` 重建对象并调用 `JSON.stringify` 序列化为紧凑 UTF-8（无多余空白），再取 `SHA-256`（`packages/shared/src/e2ee-execution-intent.ts` `canonicalIntentJson`）。由于 `Object.fromEntries` + `JSON.stringify` 遵循 ECMAScript 自有属性枚举顺序（`OrdinaryOwnPropertyKeys`），最终输出的键顺序为：
+1. 数组索引键——即 `0` 到 `2^32 - 2`（`"0"` 到 `"4294967294"`，除 `"0"` 外无前导零）的规范十进制字符串——排在前面，按**数值升序**；
+2. 其余所有键按 **UTF-16 码元升序**（`a < b`）。
 - **`kind = 1`（`memberInput`）与 `kind = 2`（`machineInput`）**（`packages/shared/src/e2ee-execution-intent.ts` `turnExecutionContent`）：
   对 `inputConfig` 执行旧版 ACP 配置规范化与 `SessionHistoryInputConfigSchema` 解析，去掉 `resume`（存在 `queuedInputEvidence` 时解析之），对下述投影求哈希：
   ```text
@@ -792,7 +794,7 @@ ExecutionIntentV2SigningBytes =
     message?: <存在时包含>,
   })))
   ```
-*（测试向量要求：执行意图向量必须从原始输入或定时任务对象出发，按上述规范 JSON 规则计算 `contentDigest`，不得直接给出预计算摘要。）*
+*（测试向量要求：执行意图向量必须从原始输入或定时任务对象出发，按上述规范 JSON 规则计算 `contentDigest`，不得直接给出预计算摘要；且必须覆盖键序边界用例：`"2"` 排在 `"10"` 之前、`"01"`（非数组索引，作为普通字符串排在数组索引之后），以及 `"4294967294"`（`2^32 - 2`，数组索引）与 `"4294967295"`（`2^32 - 1`，非数组索引）。）*
 
 ### 14.2 持久化意图记录（`170 B` / 227 字符 Base64url）
 
@@ -997,7 +999,7 @@ PairingApprovalRowV2 = [
       sessions,           // [14] array(0..4096) of [sessionIdUtf8, audience, 1]
     ]
     ```
-    - **`sessions` 排序与判重规则**（`packages/e2ee-core/src/internal/machine-sharing.ts` `sessionSet`）：每条为 `[sessionIdUtf8(bstr 1..256), audience, 1]`，其中 `audience` 为 `0`（`team`）或 `userIdUtf8`（`bstr 1..256`）。按复合 ASCII 排序键 `hex(sessionIdUtf8) + ":" + (audience === 0 ? "0" : "1" + hex(userIdUtf8))`（等价于：先按 `sessionIdUtf8` 小写 hex 升序，再将 `team`（`0`）排在任何 `{ userId }`（`1`）之前，最后按 `userIdUtf8` 小写 hex 升序）严格升序排列，存在重复复合键即拒绝。
+    - **`sessions` 排序与判重规则**（`packages/e2ee-core/src/internal/machine-sharing.ts` `sessionSet`）：每条为 `[sessionIdUtf8(bstr 1..256), audience, 1]`，其中 `audience` 为 `0`（`team`）或 `userIdUtf8`（`bstr 1..256`）。按完整复合 ASCII 排序键 `hex(sessionIdUtf8) + ":" + (audience === 0 ? "0" : "1" + hex(userIdUtf8))` 的 ASCII 码元顺序（`a < b`）严格升序排列，存在重复复合键即拒绝。例如在 `team`（`0`）下，会话 ID `"aa"`（`"6161:0"`）排在 `"a"`（`"61:0"`）**之前**，因为 `'6' (0x36) < ':' (0x3a)`。
 - **接收端验证顺序**（所有绑定、内外签名者一致与版本号/摘要检查必须写在复合签名验证**之前**，保留 `readPolicyFrame` / `openMachineSharingPolicy` 的全部不变量，防止旧代次有效授权被用于重新配对后的新代次）：
   1. 对照当前已验证账本核验 `machineGeneration`（`requireMachineSharingGeneration`：活跃机器绑定必须匹配 `binding.machineId`、`binding.ownerMembershipId` 与 `binding.generation`）。
   2. 计算 `digest = SHA-256(frame)`，要求 `digest == expectedHead.digest`。
@@ -1017,7 +1019,7 @@ PairingApprovalRowV2 = [
 
 ### 19.1 X-Wing Sealed Box（`@lody/e2ee-core/protocol`）
 
-用于任意长度明文的单次匿名发送密封盒，仅在 WebAssembly 中运行（无纯 JavaScript 回退）。
+用于任意长度明文的单次匿名发送密封盒。一次性 32 字节内容密钥 `K` 的 X-Wing HPKE 封装/解封在 WebAssembly 中运行，载荷 ChaCha20-Poly1305 在 JavaScript 中运行（`@noble/ciphers/chacha.js`）；但当可用的 WebAssembly 不可用时，整个 v2 密封盒按 `unavailable` 闭门失败（X-Wing 无纯 JavaScript 回退）。
 - 接收方密钥：随机 `32 B` `seed` → `1,216 B` X-Wing `publicKey`（ML-KEM-768 `1,184 B` || X25519 `32 B`）。
 - 线缆布局（固定开销 `1,184 B`）：
   ```text
@@ -1046,12 +1048,18 @@ PairingApprovalRowV2 = [
     "type": "rpc-secret-envelope-v2",
     "algorithm": "XWING-HPKE-CHACHA20POLY1305",
     "keyId": "<1..128 位 base64url>",
-    "sealed": "<1579..17984 位 base64url（对 UTF-8 秘密的 XWingSealedBox）>"
+    "sealed": "<对 UTF-8 秘密的 XWingSealedBox 之 base64url，上限见下>"
   }
   ```
+- **`sealed` 长度上限**（以 `LodyAI/Lody#3795` 提交 `818b51849` 为准；v2 的 `sealed` 不再受共享 16,384 字符 base64url 校验器上限约束）：
+  - **默认上限（`packages/shared/src/rpc-secret.ts`）**：`1,579..17,984` 字符（`16,384 + 1,600`）。
+  - **自动化加密响应专用上限（`packages/shared/src/automations/control.ts`）**：最高 `67,136` 字符（`65,536 + 1,600`）。
 - **HPKE `info`**：`lody-machine-rpc-secret/v2\0`（UTF-8）。
 - **AAD**（同时用于 HPKE 与载荷 AEAD）：UTF-8 `rpc-secret-envelope-v2\0<keyId>\0<context>`，绑定版本标签、`keyId` 与调用点既有的 v1 上下文字符串。
-- **协商**：机器通过 `rpcSecretV2: 1` 宣告支持；加密工作区（`machine/acp-interaction`，`e2eeAcpInteraction: 2`）双方均只接受 v2。
+- **协商与方向规则**（提案 §12）：
+  - 机器通过 `rpcSecretV2: 1` 宣告支持；即便机器已宣告该能力，`machine/acp-authenticate/start` 与 `machine/sorbet-control/prepare` 仍必须显式发送 `rpcSecretVersion: 2`（省略时机器签发 v1 公钥）。
+  - 请求加密到机器签发的公钥；响应加密到调用方的 `responseKey`；业务请求永不换另一版本重试。
+  - 加密工作区（`machine/acp-interaction`，`e2eeAcpInteraction: 2`）双方均只接受 v2。
 
 ### 19.3 会话分享投递 v2
 
@@ -1066,7 +1074,7 @@ PairingApprovalRowV2 = [
   ```
   密封 64 位小写 hex 读者秘密（`1,184 B` 开销 + `64 B` UTF-8 秘密 = `1,248 B`）。
 - **HPKE `info`**：`lody-share-delivery/v2\0`（UTF-8）。
-- **AAD**（同时用于 HPKE 与载荷 AEAD）：UTF-8 `JSON.stringify(["lody-share-delivery-v2", requestId, origin])`。
+- **AAD**（同时用于 HPKE 与载荷 AEAD）：UTF-8 `JSON.stringify(["lody-share-delivery-v2", shareRequestId, origin])`，其中 `shareRequestId` 是服务端确认记录的 ID（在确认界面对象里名为 `requestId`，CLI 解密时传入 `outcome.shareRequestId`），必须与调用方重试用的幂等键 `requestId` 区分开。*（需包含此类测试向量：`shareRequestId` 与调用方重试 `requestId` 取不同值。）*
 
 ---
 
