@@ -1,4 +1,7 @@
 import { expect, it } from 'vitest';
+import { readPluginCatalog } from '../src/plugins/workspace-catalog';
+import { routedPluginPort } from '../src/plugins/workspace-plugin-registry';
+import { WorkspaceClientPlugins } from '../src/plugins/client-host-provider';
 import { computeClientDigest, packClientBundle } from '@lody/shared/plugins/digest';
 import { pluginManifestSchema } from '@lody/shared/plugins/manifest-schema';
 import { VerifiedBundleCache } from '../src/plugins/bundle-cache';
@@ -185,7 +188,6 @@ it('delivers declared audio and revokes only the disabled installation’s playb
 });
 
 it('binds bundle reads to the catalog machine and withholds controls from non-owners', async () => {
-  const { readPluginCatalog } = await import('../src/plugins/workspace-catalog');
   type Request = import('../src/plugins/workspace-catalog').RequestPlugin;
   const machineId = 'machine-a' as import('@lody/shared').MachineId;
   const content = Uint8Array.of(1, 2, 3),
@@ -233,9 +235,6 @@ it('binds bundle reads to the catalog machine and withholds controls from non-ow
 });
 
 it('calls the target catalog generation rather than the primary machine and fences late replies', async () => {
-  const { readPluginCatalog } = await import('../src/plugins/workspace-catalog');
-  const { routedPluginPort } = await import('../src/plugins/workspace-plugin-registry');
-  const { WorkspaceClientPlugins } = await import('../src/plugins/client-host-provider');
   const owner = new WorkspaceClientPlugins('w', 'routing');
   const a = 'alpha' as import('@lody/shared').MachineId,
     b = 'beta' as typeof a;
@@ -722,7 +721,6 @@ it('serializes competing preference CAS across plugin instances and fences a ret
   await expect(a.delete('key')).rejects.toThrow();
 });
 it('elects one SemVer primary while keeping the other companion registrations alive', async () => {
-  const { WorkspaceClientPlugins } = await import('../src/plugins/client-host-provider');
   const owner = new WorkspaceClientPlugins('w', 'identity');
   const active = new Map<string, boolean>();
   const read = async () => new TextEncoder().encode('body{}');
@@ -781,7 +779,6 @@ it.each(['registry', 'machine'])(
   async (transport) => {
     const { IDBFactory } = await import('fake-indexeddb');
     const { vi } = await import('vitest');
-    const { WorkspaceClientPlugins } = await import('../src/plugins/client-host-provider');
     vi.stubGlobal('indexedDB', new IDBFactory());
     const manifest = pluginManifestSchema.parse({
       id: 'offline',
@@ -982,7 +979,6 @@ it.each(['registry', 'machine'])(
 it('restores offline local-source route hints without restoring execution authority', async () => {
   const { IDBFactory } = await import('fake-indexeddb');
   const { vi } = await import('vitest');
-  const { WorkspaceClientPlugins } = await import('../src/plugins/client-host-provider');
   vi.stubGlobal('indexedDB', new IDBFactory());
   const readers = Array.from(
     { length: 4 },
