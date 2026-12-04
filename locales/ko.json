@@ -6894,6 +6894,8 @@
   "e2ee.failure.auth.title": "다시 로그인하세요",
   "e2ee.failure.server.title": "멤버 기록이 일치하지 않아 일시 중지되었습니다",
   "e2ee.failure.upgrade.title": "최신 변경 사항을 보려면 업데이트하세요",
+  "e2ee.failure.wasmUnavailable.title": "암호화된 워크스페이스에는 WebAssembly가 필요합니다",
+  "e2ee.failure.wasmUnavailable.body": "이 브라우저 또는 WebView에서는 WebAssembly가 비활성화되어 있어 암호화된 워크스페이스를 열 수 없습니다. iOS 차단 모드는 아직 지원되지 않으며, 네이티브 iOS 지원이 추후 계획되어 있습니다.",
   "e2ee.failure.identityConflict.title": "이 기기의 기록이 서버와 일치하지 않습니다",
   "e2ee.failure.progressConflict.title": "서버의 기록이 이전보다 적어 일시 중지되었습니다",
   "e2ee.failure.localCorrupt.title": "일부 캐시를 읽을 수 없습니다",

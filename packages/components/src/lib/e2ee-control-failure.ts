@@ -8,6 +8,7 @@ import { collectClientBuildInfo } from './client-build-info';
 import {
   E2eeAccountUnavailableError,
   E2eeClientUpgradeRequiredError,
+  E2eeWebAssemblyUnavailableError,
 } from '../providers/cloud-e2ee-workspaces';
 
 /** What stopped the encrypted workspace control page, and so which recovery is safe.
@@ -27,6 +28,7 @@ export type E2eeControlFailureKind =
   | 'server'
   | 'mode'
   | 'upgrade'
+  | 'wasm-unavailable'
   | 'identity-conflict'
   | 'progress-conflict'
   | 'local-corrupt';
@@ -89,6 +91,7 @@ const portableKinds: Partial<Record<string, E2eeControlFailureKind>> = {
   'protection-unavailable': 'local-identity',
   'restart-required': 'local-identity',
   unsupported: 'upgrade',
+  'wasm-unavailable': 'wasm-unavailable',
   unauthorized: 'auth',
   'scope-mismatch': 'auth',
   revoked: 'approval-required',
@@ -112,7 +115,20 @@ export function classifyE2eeControlFailure(error: unknown): E2eeControlFailure {
     if (reason === 'locked' || reason === 'indeterminate' || reason === 'unavailable')
       return { kind: `custody-${reason}`, code: reason };
   }
+  if (error instanceof E2eeWebAssemblyUnavailableError)
+    return { kind: 'wasm-unavailable', code: error.code };
+  if (
+    typeof error === 'object' &&
+    error !== null &&
+    '_tag' in error &&
+    error._tag === 'ContentError' &&
+    'code' in error &&
+    error.code === 'wasm-unavailable'
+  )
+    return { kind: 'wasm-unavailable', code: 'e2ee_wasm_unavailable' };
   const portable = personalHostFailureCode(error);
+  if (portable === 'wasm-unavailable')
+    return { kind: 'wasm-unavailable', code: 'e2ee_wasm_unavailable' };
   if (portable === 'history-conflict') return { kind: 'progress-conflict', code: portable };
   if (portable === 'identity-lost' || portable === 'approval-required')
     return { kind: 'approval-required', code: portable };
@@ -123,6 +139,8 @@ export function classifyE2eeControlFailure(error: unknown): E2eeControlFailure {
       code: portableKind === 'local-identity' ? `e2ee_${portable}` : portable!,
     };
   const message = error instanceof Error ? error.message : '';
+  if (/\be2ee_wasm_unavailable\b/.test(message))
+    return { kind: 'wasm-unavailable', code: 'e2ee_wasm_unavailable' };
   // Main erased only this device's identity; the member pairs a new device key.
   if (/\be2ee_device_revoked$/.test(message))
     return { kind: 'approval-required', code: 'device-revoked' };

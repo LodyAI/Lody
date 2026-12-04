@@ -6895,6 +6895,8 @@
   "e2ee.failure.auth.title": "Reconnectez-vous",
   "e2ee.failure.server.title": "Les enregistrements des membres ne correspondent pas ; cette opération est donc en pause",
   "e2ee.failure.upgrade.title": "Mettez à jour pour voir les dernières modifications",
+  "e2ee.failure.wasmUnavailable.title": "WebAssembly est requis pour les espaces de travail chiffrés",
+  "e2ee.failure.wasmUnavailable.body": "WebAssembly est désactivé dans ce navigateur ou cette WebView, ce qui empêche l'ouverture des espaces de travail chiffrés. Le mode Isolement d'iOS n'est pas encore pris en charge ; une prise en charge iOS native est prévue par la suite.",
   "e2ee.failure.identityConflict.title": "Les enregistrements de cet appareil ne correspondent pas au serveur",
   "e2ee.failure.progressConflict.title": "Le serveur contient moins d’enregistrements qu’auparavant ; cette opération est donc en pause",
   "e2ee.failure.localCorrupt.title": "Certains caches sont illisibles",

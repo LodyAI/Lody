@@ -6901,6 +6901,8 @@
   "e2ee.failure.auth.title": "Sign in again",
   "e2ee.failure.server.title": "Member records don't match, so this is paused",
   "e2ee.failure.upgrade.title": "Update to see the latest changes",
+  "e2ee.failure.wasmUnavailable.title": "WebAssembly is required for encrypted workspaces",
+  "e2ee.failure.wasmUnavailable.body": "This browser or WebView has WebAssembly disabled, so encrypted workspaces cannot open here. iOS Lockdown Mode is not yet supported; native iOS support is planned as a follow-up.",
   "e2ee.failure.identityConflict.title": "This device's records don't match the server",
   "e2ee.failure.progressConflict.title": "The server has fewer records than before, so this is paused",
   "e2ee.failure.localCorrupt.title": "Some caches cannot be read",

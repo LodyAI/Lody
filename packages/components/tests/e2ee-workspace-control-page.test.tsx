@@ -875,4 +875,17 @@ describe('E2eeWorkspaceControlPage mobile drill-down navigation', () => {
       });
     }
   });
+
+  it('shows WebAssembly and Lockdown Mode guidance when WebAssembly is unavailable', () => {
+    render({
+      failure: { kind: 'wasm-unavailable', code: 'e2ee_wasm_unavailable' },
+      onCheckForUpdates: vi.fn(),
+    });
+    const alert = container!.querySelector('[data-failure-kind="wasm-unavailable"]');
+    expect(alert).not.toBeNull();
+    expect(alert!.textContent).toContain('e2ee.failure.wasmUnavailable.title');
+    expect(alert!.textContent).toContain('e2ee.failure.wasmUnavailable.body');
+    expect(alert!.querySelector('[data-failure-action="refresh"]')).toBeNull();
+    expect(alert!.querySelector('[data-failure-action="update"]')).toBeNull();
+  });
 });

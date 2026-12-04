@@ -6894,6 +6894,8 @@
   "e2ee.failure.auth.title": "請重新登入",
   "e2ee.failure.server.title": "成員記錄不相符，已暫停操作",
   "e2ee.failure.upgrade.title": "請更新以檢視最新變更",
+  "e2ee.failure.wasmUnavailable.title": "加密工作區需要 WebAssembly",
+  "e2ee.failure.wasmUnavailable.body": "目前瀏覽器或 WebView 未啟用 WebAssembly，因此無法開啟加密工作區。iOS 鎖定模式暫不支援；原生 iOS 版本已在後續計畫中。",
   "e2ee.failure.identityConflict.title": "此裝置的記錄與伺服器不相符",
   "e2ee.failure.progressConflict.title": "伺服器的記錄少於先前版本，已暫停操作",
   "e2ee.failure.localCorrupt.title": "部分快取無法讀取",

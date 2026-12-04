@@ -6894,6 +6894,8 @@
   "e2ee.failure.auth.title": "再度サインインしてください",
   "e2ee.failure.server.title": "メンバー記録が一致しないため、一時停止しています",
   "e2ee.failure.upgrade.title": "最新の変更を表示するにはアップデートしてください",
+  "e2ee.failure.wasmUnavailable.title": "暗号化ワークスペースには WebAssembly が必要です",
+  "e2ee.failure.wasmUnavailable.body": "このブラウザまたは WebView では WebAssembly が無効になっているため、暗号化ワークスペースを開けません。iOS のロックダウンモードは現在サポートされていません。ネイティブ iOS 対応は今後の予定です。",
   "e2ee.failure.identityConflict.title": "このデバイスの記録がサーバーと一致しません",
   "e2ee.failure.progressConflict.title": "サーバーの記録が以前より少ないため、一時停止しています",
   "e2ee.failure.localCorrupt.title": "一部のキャッシュを読み取れません",
