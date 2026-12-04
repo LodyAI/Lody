@@ -1350,7 +1350,7 @@ void test('a pin-only recipient reconciles a foreign published request and accep
   const device = await Effect.runPromise(third.custody.openDevice(genesis))
   const publicKey = Buffer.from(device.publicKey.toBytes()).toString('hex')
   const credential = await Effect.runPromise(
-    third.custody.deviceCredential(genesis, device.publicKey)
+    third.custody.deviceCredential(genesis, device.deviceId)
   )
   f.db(third, 'creations.sqlite', (db) => db.exec('DROP TRIGGER synthetic_request_block'))
   await f.admit(first, second, offer)
@@ -1364,7 +1364,7 @@ void test('a pin-only recipient reconciles a foreign published request and accep
   assert.equal(result.signingPublicKey, publicKey)
   const reopened = await Effect.runPromise(third.custody.openDevice(genesis))
   assert.equal(
-    await Effect.runPromise(third.custody.deviceCredential(genesis, reopened.publicKey)),
+    await Effect.runPromise(third.custody.deviceCredential(genesis, reopened.deviceId)),
     credential
   )
   assert.equal(f.rows.get(offer.pairingSessionId).status, 'published')

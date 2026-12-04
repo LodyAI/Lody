@@ -839,7 +839,7 @@ const runProductionSignedTurn = async (
             yield* append({ _tag: 'AdmitMember', membershipId: senderMemberId, request });
           }
         }
-        yield* custody.prepareDeviceCredential(genesis.genesis, machine.publicKey);
+        yield* custody.prepareDeviceCredential(genesis.genesis, machine.deviceId);
         const frame = yield* prepareEpochEnvelope({
           context: {
             genesis: genesis.genesis,

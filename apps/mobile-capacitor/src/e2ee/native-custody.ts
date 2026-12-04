@@ -41,7 +41,7 @@ const nativeBinding = (b: ClientCustodyBinding): NativeBinding => ({
   accountId: b.accountId,
   workspaceId: b.workspaceId,
   genesisHash: hex(b.genesis.toBytes()),
-  deviceId: hex(b.device.toBytes()),
+  deviceId: hex(b.deviceId.toBytes()),
   installationId: b.installationId,
 });
 const identity = (a: NativeBinding) =>

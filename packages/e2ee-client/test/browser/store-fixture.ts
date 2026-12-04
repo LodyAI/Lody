@@ -31,6 +31,7 @@ export async function boot(mode: 'create-or-open' | 'open-existing' = 'create-or
           workspaceId: 'workspace',
           genesis,
           device: device.publicKey,
+          deviceId: Result.getOrThrow(Bytes.deviceId(new Uint8Array(32).fill(0x1d))),
           installationId: '11'.repeat(32),
         },
       };

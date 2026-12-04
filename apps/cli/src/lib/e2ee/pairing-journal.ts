@@ -150,14 +150,14 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
       db.exec('BEGIN IMMEDIATE');
       try {
         db.exec(
-          'CREATE TABLE pairings(session TEXT PRIMARY KEY,context TEXT NOT NULL,material TEXT,admission BLOB,creating INTEGER NOT NULL DEFAULT 0); CREATE TABLE current_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1),session TEXT NOT NULL); PRAGMA user_version=3; PRAGMA application_id=1279602762'
+          'CREATE TABLE pairings(session TEXT PRIMARY KEY,context TEXT NOT NULL,material TEXT,device_id TEXT,admission BLOB,creating INTEGER NOT NULL DEFAULT 0,CHECK((material IS NULL)=(device_id IS NULL))); CREATE TABLE current_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1),session TEXT NOT NULL); PRAGMA user_version=4; PRAGMA application_id=1279602762'
         );
         db.exec('COMMIT');
       } catch (cause) {
         db.exec('ROLLBACK');
         throw cause;
       }
-    } else if (version !== 3 || id !== 1279602762) throw failure('corrupt');
+    } else if (version !== 4 || id !== 1279602762) throw failure('corrupt');
   });
   const read = (session: string) =>
     db
@@ -358,11 +358,17 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
         }
       }
       if (missing && original.creating) {
+        // Node custody names each credential by its device's deviceId, which the
+        // published row records beside its material.
         const published = yield* sql(() =>
           db
-            .prepare('SELECT material FROM pairings WHERE material IS NOT NULL')
+            .prepare('SELECT device_id FROM pairings WHERE material IS NOT NULL')
             .all()
-            .map((row) => MaterialSchema.parse(JSON.parse(String(row.material))))
+            .map((row) => {
+              const deviceId = String(row.device_id);
+              if (!/^[0-9a-f]{64}$/.test(deviceId)) throw failure('corrupt');
+              return deviceId;
+            })
         );
         const names = yield* io(async () => {
           try {
@@ -374,9 +380,7 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
         });
         const scopedName = (key: string) =>
           `device-credential-${expected.genesisHash}-${key}.sealed`;
-        const publishedNames = new Set(
-          published.map((value) => scopedName(value.signingPublicKey))
-        );
+        const publishedNames = new Set(published.map(scopedName));
         // Old published credentials survive deliberate replacement. Only a
         // credential outside that history belongs to the unfinished generation.
         if (
@@ -414,12 +418,12 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
       const custody = yield* acquireCustody;
       const device = yield* reopen ? custody.openDevice(genesis) : custody.createDevice(genesis);
       const credential = yield* reopen
-        ? custody.deviceCredential(genesis, device.publicKey).pipe(
+        ? custody.deviceCredential(genesis, device.deviceId).pipe(
             Effect.map((value) => ({
               credentialHash: createHash('sha256').update(raw(value)).digest('hex'),
             }))
           )
-        : custody.prepareDeviceCredential(genesis, device.publicKey);
+        : custody.prepareDeviceCredential(genesis, device.deviceId);
       if (reopen) {
         const prior = yield* sql(() =>
           MaterialSchema.parse(JSON.parse(String(original.retained?.material)))
@@ -469,10 +473,9 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
             )
               throw failure('conflict');
             const encoded = JSON.stringify(material);
-            db.prepare('UPDATE pairings SET material=? WHERE session=? AND material IS NULL').run(
-              encoded,
-              expected.pairingSessionId
-            );
+            db.prepare(
+              'UPDATE pairings SET material=?,device_id=? WHERE session=? AND material IS NULL'
+            ).run(encoded, hex(device.deviceId), expected.pairingSessionId);
             db.prepare(
               'INSERT INTO current_identity(singleton,session) VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET session=excluded.session'
             ).run(expected.pairingSessionId);

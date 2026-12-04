@@ -20,13 +20,13 @@
   Missing/corrupt originals are not permission to replace a device or key.
 
 Device access credentials are independent 32-byte random values, protected with the
-existing KEK under `lody-e2ee/local-device-credential/v1\0` plus genesis and device
-public key. `prepareDeviceCredential` publishes once; `deviceCredential` only reopens
+existing KEK under `lody-e2ee/local-device-credential/v1\0` plus genesis and the
+device's 32-byte deviceId. `prepareDeviceCredential` publishes once; `deviceCredential` only reopens
 an existing original. Neither changes device/epoch formats or exports a content key.
 
-Credential files are scoped by genesis and signing public key. The former
-single-genesis location is read-only for the same current v1 blob with exact AAD;
-no conversion, rewrite, deletion or older-format import is permitted. New identities
+Credential files are named `device-credential-<genesis>-<deviceId>.sealed` (lowercase
+hex). Credentials named by the former Ed25519 signing key are not read, converted or
+deleted; encrypted development data is recreated for the post-quantum key set. New identities
 publish separate originals and never reuse another identity's credential.
 
 Missing KEKs with surviving originals return identity-lost; access/mode failures
@@ -35,5 +35,6 @@ whole before opening independent custody; generic custody never replaces origina
 
 Terminal credential-confirmed member removal may call `forgetDevice` only after
 workspace users drain. Compare the exact retained signing key; a later identity
-is spared. Keep shared KEK and other workspaces. This exception never permits
+is spared. The credential goes with the retained device's deviceId; without a
+retained device it cannot be attributed and stays. Keep shared KEK and other workspaces. This exception never permits
 ordinary failure/cache cleanup or unknown outcomes to discard originals.

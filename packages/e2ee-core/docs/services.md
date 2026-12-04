@@ -212,9 +212,13 @@ and CLI APIs remain unchanged.
 The closed set has six purposes: `signature-seed` (the post-quantum signature seed),
 `transport-private-key` (the Ed25519 transport seed, formerly `signing-private-key`),
 `encryption-private-key`, `device-credential`, `installed-epoch-key` and
-`rotation-candidate`. CLIENT_IDENTITY_PURPOSES names the three identity originals an
-installation must hold before it is protected or ready; `signature-seed` joins them
-when ledger admission adopts the post-quantum key set.
+`rotation-candidate`. CLIENT_IDENTITY_PURPOSES names the four identity originals an
+installation must hold before it is protected or ready: `signature-seed`,
+`transport-private-key`, `encryption-private-key` and `device-credential`. A
+`ClientCustodyBinding` carries both the Ed25519 `device` key, which the v1 ledger still
+records, and the `deviceId` derived from the three seeds (formats-v1 §3.2); the
+wrapping AAD binds `deviceId` (formats-v1 §10.1), and reopening recomputes it from
+the unwrapped seeds.
 
 Shared local-wrapping v1 bytes and all CLIENT_KEY_PURPOSES are pinned by
 [test/client-custody-vector.json](../test/client-custody-vector.json), checked with

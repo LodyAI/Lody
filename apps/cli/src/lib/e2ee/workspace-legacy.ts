@@ -161,7 +161,7 @@ async function retireRevokedMachineIdentity(
         const key = hex(current.publicKey.toBytes());
         if (matchingReceipt?.signingPublicKey === key) return key;
         if (!cloud) return undefined;
-        const credential = yield* custody.deviceCredential(genesis, current.publicKey);
+        const credential = yield* custody.deviceCredential(genesis, current.deviceId);
         const exact = yield* Effect.tryPromise({
           try: () => cloud.getContentToken({ workspaceId: options.workspaceId, credential }),
           catch: (cause) => cause,
@@ -775,7 +775,7 @@ async function openWorkspaceOwned(
         revoked.signingPublicKey === hex(device.publicKey.toBytes())
       )
         throw new Error('e2ee_device_revoked');
-      const credential = yield* custody.deviceCredential(genesis, device.publicKey);
+      const credential = yield* custody.deviceCredential(genesis, device.deviceId);
       const readEpochGroup = options.cloud.readEpochGroup?.bind(options.cloud);
       const runtime = yield* makeCliE2eeRuntime({
         directory: join(directory, 'runtime', hex(device.publicKey.toBytes())),
@@ -2356,7 +2356,7 @@ async function loadMachineBootstrap(
           )
         )
           return yield* Effect.fail(new Error('e2ee_binding_conflict'));
-        return yield* custody.deviceCredential(genesis, device.publicKey);
+        return yield* custody.deviceCredential(genesis, device.deviceId);
       })
     )
   );

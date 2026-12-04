@@ -84,6 +84,7 @@ import {
   queuedSessionId,
   run,
   setup,
+  soleCredentialFile,
   threeDays,
   wrapper,
 } from './e2ee-runtime-helpers';
@@ -158,11 +159,7 @@ describe('machine E2EE local runtime', () => {
         ...input,
         pairingSessionId: '01'.repeat(16),
       });
-      const credentialPath = join(
-        root,
-        'custody',
-        `device-credential-${input.genesisHash}-${material.signingPublicKey}.sealed`
-      );
+      const credentialPath = await soleCredentialFile(join(root, 'custody'), input.genesisHash);
       const credential = await readFile(credentialPath);
       const devicePath = join(root, 'custody', `${input.genesisHash}.machine.device`);
       await rm(devicePath);
@@ -471,13 +468,15 @@ describe('machine E2EE local runtime', () => {
         keyring: noKeyring,
       });
       expect(material.protection).toBe('file');
-      const credentialPath = join(
-        getLodyDataDir(),
-        'e2ee',
-        createHash('sha256').update('account').digest('hex'),
-        'workspace',
-        'custody',
-        `device-credential-${hex(fixture.genesis.toBytes())}-${material.signingPublicKey}.sealed`
+      const credentialPath = await soleCredentialFile(
+        join(
+          getLodyDataDir(),
+          'e2ee',
+          createHash('sha256').update('account').digest('hex'),
+          'workspace',
+          'custody'
+        ),
+        hex(fixture.genesis.toBytes())
       );
       const originalCredential = await readFile(credentialPath);
       await fs.unlink(credentialPath);
@@ -888,7 +887,7 @@ describe('machine E2EE local runtime', () => {
               signer: a,
               ledger: () => Effect.succeed(view),
             });
-            const credential = yield* machine.deviceCredential(signed.genesis, device.publicKey);
+            const credential = yield* machine.deviceCredential(signed.genesis, device.deviceId);
             return {
               originalContext: context,
               context: resumedContext,

@@ -337,7 +337,7 @@ void test('device credentials reopen exactly, stay encrypted, and missing origin
   const directory = await fixture(t)
   const prepared = await prepare(directory)
   const genesis = Result.getOrThrow(Bytes.genesisHash(Buffer.from(prepared.genesisHashHex, 'hex')))
-  const credential = await execute(
+  const opened = await execute(
     Effect.gen(function* () {
       const { custody, bootstrap } = yield* openOwner(directory)
       yield* bootstrap.recordCreated({
@@ -347,13 +347,14 @@ void test('device credentials reopen exactly, stay encrypted, and missing origin
       })
       const device = yield* custody.openDevice(genesis)
       const value = yield* bootstrap.deviceCredential('credential-workspace')
-      assert.deepEqual(yield* custody.prepareDeviceCredential(genesis, device.publicKey), {
+      assert.deepEqual(yield* custody.prepareDeviceCredential(genesis, device.deviceId), {
         credential: value,
         credentialHash: prepared.deviceCredentialHash
       })
-      return value
+      return { value, deviceId: Buffer.from(device.deviceId).toString('hex') }
     })
   )
+  const { value: credential, deviceId } = opened
   assert.equal(
     createHash('sha256').update(Buffer.from(credential, 'hex')).digest('hex'),
     prepared.deviceCredentialHash
@@ -373,11 +374,7 @@ void test('device credentials reopen exactly, stay encrypted, and missing origin
     assert.equal(bytes.includes(Buffer.from(credential)), false)
   }
   await unlink(
-    join(
-      directory,
-      'custody',
-      `device-credential-${prepared.genesisHashHex}-${Buffer.from(Result.getOrThrow(decodeRecord(Buffer.from(prepared.genesisRecordHex, 'hex'))).body.signer.toBytes()).toString('hex')}.sealed`
-    )
+    join(directory, 'custody', `device-credential-${prepared.genesisHashHex}-${deviceId}.sealed`)
   )
   await assert.rejects(() =>
     execute(

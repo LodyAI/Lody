@@ -448,7 +448,7 @@ it.each([
     'partial',
     (value: unknown) => {
       const row = value as { phase?: string; wrapped?: unknown[]; epochBlob?: string | null };
-      return row.phase === 'preparing' && row.wrapped?.length === 3 && row.epochBlob === null;
+      return row.phase === 'preparing' && row.wrapped?.length === 4 && row.epochBlob === null;
     },
   ],
   [
@@ -456,7 +456,7 @@ it.each([
     (value: unknown) => {
       const row = value as { phase?: string; wrapped?: unknown[]; epochBlob?: string | null };
       return (
-        row.phase === 'preparing' && row.wrapped?.length === 3 && typeof row.epochBlob === 'string'
+        row.phase === 'preparing' && row.wrapped?.length === 4 && typeof row.epochBlob === 'string'
       );
     },
   ],

@@ -96,7 +96,7 @@ export function makeDesktopMemberJoins(input: { db: DatabaseSync; custody: Deskt
       return yield* Effect.fail(fail('invalid-ledger'))
     const credential = yield* custody.deviceCredential(
       ok(Bytes.genesisHash(raw(offer.genesisHash))),
-      device.publicKey
+      device.deviceId
     )
     if (createHash('sha256').update(raw(credential)).digest('hex') !== proof.credentialHash)
       return yield* Effect.fail(fail('corrupt'))
@@ -155,7 +155,7 @@ export function makeDesktopMemberJoins(input: { db: DatabaseSync; custody: Deskt
       })
       if (row.key_package) return { offer, keyPackageHex: row.key_package }
       const device = yield* custody.createDevice(genesis)
-      const credential = yield* custody.prepareDeviceCredential(genesis, device.publicKey)
+      const credential = yield* custody.prepareDeviceCredential(genesis, device.deviceId)
       const request = yield* prepareJoinRequest({
         genesis,
         // An email invitation admits one membership: its id comes from the token alone.

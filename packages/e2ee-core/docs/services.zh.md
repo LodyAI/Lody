@@ -135,8 +135,11 @@ ClientKeyCustody 仅提供 status/create/wrap/unwrap/delete。status 不创建�
 封闭用途集共六个：`signature-seed`（后量子签名种子）、`transport-private-key`
 （Ed25519 传输种子，原名 `signing-private-key`）、`encryption-private-key`、
 `device-credential`、`installed-epoch-key` 与 `rotation-candidate`。
-CLIENT_IDENTITY_PURPOSES 列出安装进入 protected 或 ready 前必须持有的三个身份原件；
-账本准入改用后量子密钥组时，`signature-seed` 再加入其中。
+CLIENT_IDENTITY_PURPOSES 列出安装进入 protected 或 ready 前必须持有的四个身份原件：
+`signature-seed`、`transport-private-key`、`encryption-private-key` 与 `device-credential`。
+`ClientCustodyBinding` 同时携带 v1 账本仍记录的 Ed25519 `device` 公钥，以及由三个种子
+派生的 `deviceId`（formats-v1 §3.2）；包装 AAD 绑定 `deviceId`（formats-v1 §10.1），
+重新打开时从解包后的种子重算它。
 
 共享本地包装 v1 字节及全部 CLIENT_KEY_PURPOSES 由
 [test/client-custody-vector.json](../test/client-custody-vector.json)固定，使用独立 CBOR

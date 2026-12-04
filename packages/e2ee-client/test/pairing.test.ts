@@ -130,6 +130,7 @@ describe('shared desktop and portable personal pairing proofs', () => {
       workspaceId: 'workspace-A',
       genesis: f.context.genesis,
       device: f.phone.publicKey,
+      deviceId: Result.getOrThrow(Bytes.deviceId(new Uint8Array(32).fill(0x1d))),
       installationId: '44'.repeat(32),
     };
     const offer = PersonalPairingOfferSchema.parse({

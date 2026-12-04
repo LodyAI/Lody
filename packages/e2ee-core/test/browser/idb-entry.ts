@@ -56,6 +56,7 @@ const key = {
       bytes('d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a')
     )
   ),
+  deviceId: ok(Bytes.deviceId(new Uint8Array(32).fill(0x5d))),
   installationId: '11'.repeat(32),
   pairingSessionId: '22'.repeat(16),
   purpose: 'request' as const,

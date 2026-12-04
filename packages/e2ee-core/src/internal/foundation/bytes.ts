@@ -24,6 +24,8 @@ export type MembershipId = OwnedBytes<'MembershipId'>;
 export type RequestId = OwnedBytes<'RequestId'>;
 /** A 16-byte stable envelope delivery identifier, reused for retries of the same original. */
 export type DeliveryId = OwnedBytes<'DeliveryId'>;
+/** A device's 32-byte deviceId (formats-v1 §3.2): a fingerprint of its key bundle, proving neither possession nor freshness. */
+export type DeviceId = OwnedBytes<'DeviceId'>;
 /** A 32-byte user identifier encoding an account ID; it does not by itself prove an account or membership. */
 export type UserId = OwnedBytes<'UserId'>;
 /** An unsigned 32-bit integer epoch number; parse with epochNumber before use. */
@@ -133,6 +135,8 @@ export const membershipId = (input: unknown) => exact('MembershipId', 16, input)
 export const requestId = (input: unknown) => exact('RequestId', 16, input);
 /** Copy exactly 16 bytes as a delivery id; wrong type or length returns canonical, and parsing grants no authority. */
 export const deliveryId = (input: unknown) => exact('DeliveryId', 16, input);
+/** Copy exactly 32 bytes as a deviceId; wrong type or length returns canonical, and parsing grants no authority. */
+export const deviceId = (input: unknown) => exact('DeviceId', 32, input);
 /** Copy exactly 32 bytes as a user id; wrong type or length returns canonical, and parsing grants no authority. */
 export const userId = (input: unknown) => exact('UserId', 32, input);
 

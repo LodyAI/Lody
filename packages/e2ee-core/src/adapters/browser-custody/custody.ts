@@ -81,7 +81,7 @@ const aad = (b: ClientCustodyBinding, purpose: ClientKeyPurpose) =>
       b.accountId,
       b.workspaceId,
       b.genesis.toBytes(),
-      b.device.toBytes(),
+      b.deviceId.toBytes(),
       b.installationId,
       purpose,
     ])
@@ -635,7 +635,7 @@ export const browserClientCustody = (input: BrowserClientCustodyOptions) => {
             db.run('ClientIdentityOriginals', ['data'], 'readonly', (tx, done) => {
               const rows: import('../../services/client-custody').ClientWrappedKey[] = [];
               const readOriginal = (index: number): void => {
-                if (index === 3) {
+                if (index === CLIENT_IDENTITY_PURPOSES.length) {
                   done(rows);
                   return;
                 }

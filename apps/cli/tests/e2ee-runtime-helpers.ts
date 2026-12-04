@@ -20,7 +20,7 @@ import { E2eeRpcOriginals, makeE2eeRpcNative } from '@lody/loro-streams-rpc/e2ee
 import { makeVerifiedExecutionIntent } from '../src/lib/e2ee/execution-intent-verification';
 import { makeEncryptedAgentExecution } from '../src/lib/e2ee/agent-execution';
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { developmentNativePath, loadIrohNative } from '@lody/iroh-native';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
@@ -233,7 +233,7 @@ const setup = (
     });
     const credential = yield* machineCustody.prepareDeviceCredential(
       signed.genesis,
-      machine.publicKey
+      machine.deviceId
     );
     const rotationSuffix: Uint8Array[] = [];
     let stagedGroup: EpochStagedGroup | undefined;
@@ -1139,4 +1139,14 @@ export {
   threeDays,
   wrapper,
   wrappingKey,
+};
+
+/** The single retained device credential of a genesis; node custody names it by deviceId. */
+export const soleCredentialFile = async (directory: string, genesisHash: string) => {
+  const names = (await readdir(directory)).filter(
+    (name) => name.startsWith(`device-credential-${genesisHash}-`) && name.endsWith('.sealed')
+  );
+  expect(names).toHaveLength(1);
+  expect(names[0]).toMatch(/^device-credential-[0-9a-f]{64}-[0-9a-f]{64}\.sealed$/);
+  return join(directory, names[0]!);
 };

@@ -759,18 +759,19 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
       },
     });
   }
-  const credentialContext = (genesis: Bytes.GenesisHash, key: Bytes.SigningPublicKey) =>
-    new Uint8Array(Buffer.concat([credentialPurpose, genesis.toBytes(), key.toBytes()]));
-  const credentialPath = (genesis: Bytes.GenesisHash, key: Bytes.SigningPublicKey) =>
+  /** The credential original is bound to, and named by, the owning device's deviceId (formats-v1 §3.2). */
+  const ownDeviceId = (value: Uint8Array) => {
+    if (!(value instanceof Uint8Array) || value.length !== 32) throw fail('invalid-input');
+    return Uint8Array.from(value);
+  };
+  const credentialContext = (genesis: Bytes.GenesisHash, deviceId: Uint8Array) =>
+    new Uint8Array(Buffer.concat([credentialPurpose, genesis.toBytes(), deviceId]));
+  const credentialPath = (genesis: Bytes.GenesisHash, deviceId: Uint8Array) =>
     join(
       directory,
-      `device-credential-${Buffer.from(genesis.toBytes()).toString('hex')}-${Buffer.from(key.toBytes()).toString('hex')}.sealed`
+      `device-credential-${Buffer.from(genesis.toBytes()).toString('hex')}-${Buffer.from(deviceId).toString('hex')}.sealed`
     );
-  const readCredential = async (
-    genesis: Bytes.GenesisHash,
-    key: Bytes.SigningPublicKey,
-    preparing = false
-  ) => {
+  const readCredential = async (genesis: Bytes.GenesisHash, key: Uint8Array, preparing = false) => {
     let blob: Uint8Array;
     try {
       blob = await readOwned(credentialPath(genesis, key), 1024);
@@ -795,11 +796,13 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
   return Object.freeze({
     protection,
     /** Explicit first preparation only. Publish encrypted original before returning;
-     * exact retries read the winner, never replace a credential or identity. */
-    prepareDeviceCredential: (inputGenesis: Bytes.GenesisHash, key: Bytes.SigningPublicKey) =>
+     * exact retries read the winner, never replace a credential or identity. The
+     * original is named by, and its AAD bound to, the device's 32-byte deviceId. */
+    prepareDeviceCredential: (inputGenesis: Bytes.GenesisHash, deviceId: Uint8Array) =>
       native(() =>
         track(async () => {
-          const genesis = ownGenesis(inputGenesis);
+          const genesis = ownGenesis(inputGenesis),
+            key = ownDeviceId(deviceId);
           const retained = await readCredential(genesis, key, true);
           if (retained !== undefined)
             return {
@@ -821,10 +824,10 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
         })
       ),
     /** Reopen a previously retained access credential. Missing/corrupt data never regenerates it. */
-    deviceCredential: (inputGenesis: Bytes.GenesisHash, key: Bytes.SigningPublicKey) =>
+    deviceCredential: (inputGenesis: Bytes.GenesisHash, deviceId: Uint8Array) =>
       native(() =>
         track(async () => {
-          const credential = await readCredential(ownGenesis(inputGenesis), key);
+          const credential = await readCredential(ownGenesis(inputGenesis), ownDeviceId(deviceId));
           if (credential === undefined) throw fail('corrupt');
           return credential;
         })
@@ -899,7 +902,9 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
       ),
     /** Terminal host-confirmed removal only, after all workspace users drain. Deletes
      * this exact incarnation; a different retained key is a later identity and is spared.
-     * Missing originals make cleanup retryable, never recreate them. Shared KEK remains. */
+     * The credential original is named by the retained device's deviceId, so it is
+     * deleted together with that device; without a retained device it cannot be
+     * attributed and is left in place. Missing originals are never recreated. Shared KEK remains. */
     forgetDevice: (
       inputGenesis: Bytes.GenesisHash,
       key: Bytes.SigningPublicKey,
@@ -910,20 +915,23 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
           if (!validKind(kind)) throw fail('invalid-input');
           const genesis = ownGenesis(inputGenesis);
           const file = pathFor(genesis, kind);
+          let deviceId: Uint8Array | undefined;
           try {
             const retained = await decodeDevice(genesis, kind, await readOwned(file, 32768), {
               retain: false,
             });
             if (!retained.publicKey.equals(key)) return false;
+            deviceId = retained.deviceId;
           } catch (cause) {
             if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') throw cause;
           }
           await unlink(file).catch((cause) => {
             if (cause.code !== 'ENOENT') throw cause;
           });
-          await unlink(credentialPath(genesis, key)).catch((cause) => {
-            if (cause.code !== 'ENOENT') throw cause;
-          });
+          if (deviceId)
+            await unlink(credentialPath(genesis, deviceId)).catch((cause) => {
+              if (cause.code !== 'ENOENT') throw cause;
+            });
           return true;
         })
       ),

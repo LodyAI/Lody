@@ -332,6 +332,7 @@ describe('E2eeWorkflows composition', () => {
           Effect.gen(function* () {
             const custody = yield* makeNodeE2eeCustody({ directory: dir, wrapper });
             const created = yield* custody.createDevice(f.context.genesis, 'personal');
+            yield* custody.prepareDeviceCredential(f.context.genesis, created.deviceId);
             const afterCreate = openEncryptionHandleCountForTests();
             expect(afterCreate).toBe(beforeAll + 1);
 
@@ -353,6 +354,12 @@ describe('E2eeWorkflows composition', () => {
 
             expect(
               yield* custody.forgetDevice(f.context.genesis, created.publicKey, 'personal')
+            ).toBe(true);
+            // The credential, named by the forgotten device's deviceId, goes with it.
+            expect(
+              Result.isFailure(
+                yield* Effect.result(custody.deviceCredential(f.context.genesis, created.deviceId))
+              )
             ).toBe(true);
             expect(openEncryptionHandleCountForTests()).toBe(afterCreate);
           })

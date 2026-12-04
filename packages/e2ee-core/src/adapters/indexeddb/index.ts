@@ -67,6 +67,7 @@ const Binding = Schema.Struct({
   workspaceId: Schema.String,
   genesis: Schema.String,
   device: Schema.String,
+  deviceId: Schema.String,
   installationId: Schema.String,
 });
 const Pairing = Schema.Struct({
@@ -191,6 +192,7 @@ const sameBinding = (a: typeof Binding.Type, b: typeof Binding.Type) =>
   a.workspaceId === b.workspaceId &&
   a.genesis === b.genesis &&
   a.device === b.device &&
+  a.deviceId === b.deviceId &&
   a.installationId === b.installationId;
 const pairingId = (b: typeof Binding.Type, purpose: string, session: string) =>
   JSON.stringify([
@@ -850,7 +852,8 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
       const ownBinding = (binding: ClientCustodyBinding) =>
         parse('ClientPairingOriginalStore', () => {
           const g = Result.getOrThrow(Bytes.genesisHash(binding.genesis.toBytes())),
-            device = Result.getOrThrow(Bytes.signingPublicKey(binding.device.toBytes()));
+            device = Result.getOrThrow(Bytes.signingPublicKey(binding.device.toBytes())),
+            deviceId = Result.getOrThrow(Bytes.deviceId(binding.deviceId.toBytes()));
           if (
             binding.accountId !== bound.accountId ||
             binding.workspaceId !== bound.workspaceId ||
@@ -861,6 +864,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
           const raw = {
             ...bound,
             device: keyId(device.toBytes()),
+            deviceId: keyId(deviceId.toBytes()),
             installationId: binding.installationId,
           };
           return {
@@ -870,6 +874,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
               workspaceId: bound.workspaceId,
               genesis: g,
               device,
+              deviceId,
               installationId: binding.installationId,
             },
           };

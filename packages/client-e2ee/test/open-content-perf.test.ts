@@ -390,7 +390,7 @@ function setupOpenContentHarness(prefix: string, workspaceId: string, pairingSee
 }
 
 describe('openContent hot path performance & security invariants', () => {
-  it('keeps hot openContent at zero IDB opens, zero custody unwraps, bounded IDB txs, and cold reopen at 4 unwraps', async () => {
+  it('keeps hot openContent at zero IDB opens, zero custody unwraps, bounded IDB txs, and cold reopen at 5 unwraps (four identity originals and the current epoch key)', async () => {
     const h = setupOpenContentHarness('bench', 'ws-bench', '11');
     const sessionStore = createStore<PlatformSessionState>({
       status: 'authenticated',
@@ -461,7 +461,7 @@ describe('openContent hot path performance & security invariants', () => {
       expect(hotIdbOpens).toBe(0);
       expect(hotIdbTxs).toBeLessThanOrEqual(N * 6);
       expect(hotUnwraps).toBe(0);
-      expect(coldUnwraps).toBe(4);
+      expect(coldUnwraps).toBe(5);
 
       const pinOpensBefore = h.counters.idbOpens;
       for (let i = 0; i < 4; i++) {

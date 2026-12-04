@@ -24,7 +24,7 @@ import {
   verifyPersonalRequest,
   type PersonalPairingOffer,
 } from './pairing';
-import { credentialPacket, openCredentialPacket } from './identity';
+import { clientDeviceId, credentialPacket, openCredentialPacket } from './identity';
 import { fail } from './errors';
 import { fromHex, toHex } from './bytes';
 
@@ -36,12 +36,14 @@ export const sameBinding = (a: ClientCustodyBinding, b: ClientCustodyBinding) =>
   a.workspaceId === b.workspaceId &&
   a.genesis.equals(b.genesis) &&
   a.device.equals(b.device) &&
+  a.deviceId.equals(b.deviceId) &&
   a.installationId === b.installationId;
 const rawBinding = (b: ClientCustodyBinding) => ({
   accountId: b.accountId,
   workspaceId: b.workspaceId,
   genesis: toHex(b.genesis.toBytes()),
   device: toHex(b.device.toBytes()),
+  deviceId: toHex(b.deviceId.toBytes()),
   installationId: b.installationId,
 });
 export interface PreparedPersonalIdentity {
@@ -105,18 +107,23 @@ export const openPreparedIdentity = Effect.fnUntraced(function* (
         )
       );
     }
+    const [signatureSeed, transportSeed, encryptionSeed, credentialPacketBody] = bodies;
+    const deviceId = yield* Effect.fromResult(
+      clientDeviceId({ signatureSeed, encryptionSeed, transportSeed })
+    );
     const device = yield* importBrowserDevice({
-      signingPrivate: bodies[0],
-      encryptionPrivate: bodies[1],
+      signingPrivate: transportSeed,
+      encryptionPrivate: encryptionSeed,
     });
     const credential = yield* Effect.acquireRelease(
-      Effect.sync(() => openCredentialPacket(prepared.binding, prepared.offer, bodies[2])).pipe(
-        Effect.flatMap(Effect.fromResult)
-      ),
+      Effect.sync(() =>
+        openCredentialPacket(prepared.binding, prepared.offer, credentialPacketBody)
+      ).pipe(Effect.flatMap(Effect.fromResult)),
       (value) => Effect.sync(() => value.fill(0))
     );
     if (
       !device.publicKey.equals(prepared.binding.device) ||
+      !deviceId.equals(prepared.binding.deviceId) ||
       toHex(device.publicKey.toBytes()) !== request.signingPublicKey ||
       toHex(device.enc.toBytes()) !== request.encryptionPublicKey ||
       toHex(sha256(credential)) !== request.credentialHash
@@ -274,6 +281,7 @@ export const preparePersonalIdentityWithOpened = Effect.fnUntraced(function* (
                 ...saved.binding,
                 genesis: Result.getOrThrow(Bytes.genesisHash(fromHex(saved.binding.genesis))),
                 device: Result.getOrThrow(Bytes.signingPublicKey(fromHex(saved.binding.device))),
+                deviceId: Result.getOrThrow(Bytes.deviceId(fromHex(saved.binding.deviceId))),
               }));
               const replacing = sameBinding(binding, current.binding) ? null : current.binding;
               if (
@@ -308,7 +316,8 @@ export const preparePersonalIdentityWithOpened = Effect.fnUntraced(function* (
             const { custody, originals } = yield* acquirePersonalCustody(retained);
             if (retained.wrapped.length === 0) {
               const wrapped = yield* originals.read();
-              if (wrapped.length !== 3) return yield* fail('identity-lost');
+              if (wrapped.length !== CLIENT_IDENTITY_PURPOSES.length)
+                return yield* fail('identity-lost');
               retained = { ...retained, wrapped };
               yield* saveWrappers(pairings, current.binding, retained);
             }
@@ -338,6 +347,7 @@ export const preparePersonalIdentityWithOpened = Effect.fnUntraced(function* (
                 ...saved.binding,
                 genesis: Result.getOrThrow(Bytes.genesisHash(fromHex(saved.binding.genesis))),
                 device: Result.getOrThrow(Bytes.signingPublicKey(fromHex(saved.binding.device))),
+                deviceId: Result.getOrThrow(Bytes.deviceId(fromHex(saved.binding.deviceId))),
               }));
               const claim = yield* pairings.load({
                 ...binding,
@@ -447,6 +457,10 @@ export const preparePersonalIdentityWithOpened = Effect.fnUntraced(function* (
           }
           if (!platform.drainOld) return yield* fail('unsupported');
         } else if (replacement) return yield* fail('conflict');
+        const signatureSeed = yield* Effect.acquireRelease(
+          Effect.sync(() => crypto.getRandomValues(new Uint8Array(32))),
+          (body) => Effect.sync(() => body.fill(0))
+        );
         const signing = yield* Effect.acquireRelease(
           Effect.sync(() => crypto.getRandomValues(new Uint8Array(32))),
           (body) => Effect.sync(() => body.fill(0))
@@ -460,6 +474,9 @@ export const preparePersonalIdentityWithOpened = Effect.fnUntraced(function* (
           (body) => Effect.sync(() => body.fill(0))
         );
         {
+          const deviceId = yield* Effect.fromResult(
+            clientDeviceId({ signatureSeed, encryptionSeed: encryption, transportSeed: signing })
+          );
           const device = yield* importBrowserDevice({
             signingPrivate: signing,
             encryptionPrivate: encryption,
@@ -467,6 +484,7 @@ export const preparePersonalIdentityWithOpened = Effect.fnUntraced(function* (
           const binding: ClientCustodyBinding = {
             ...scope,
             device: device.publicKey,
+            deviceId,
             installationId: toHex(crypto.getRandomValues(new Uint8Array(32))),
           };
           const requestHex = yield* signRequest(offer, device, credential, platform.protection);
@@ -512,6 +530,7 @@ export const preparePersonalIdentityWithOpened = Effect.fnUntraced(function* (
           );
           const wrapped: ClientWrappedKey[] = [];
           for (const [purpose, body] of [
+            ['signature-seed', signatureSeed],
             ['transport-private-key', signing],
             ['encryption-private-key', encryption],
             ['device-credential', packet],
@@ -521,6 +540,7 @@ export const preparePersonalIdentityWithOpened = Effect.fnUntraced(function* (
           yield* saveWrappers(pairings, current?.binding ?? binding, complete);
           const opened = yield* openPreparedIdentity(complete, custody);
           if (!current) yield* advanceReady(store, (yield* store.read())!, complete);
+          signatureSeed.fill(0);
           signing.fill(0);
           encryption.fill(0);
           credential.fill(0);

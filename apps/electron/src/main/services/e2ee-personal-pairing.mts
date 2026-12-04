@@ -256,12 +256,12 @@ export function makeDesktopPersonalJoins(input: {
       : custody.createDevice(genesis)
     const credential =
       row.request_hex || row.retiredRequest
-        ? yield* custody.deviceCredential(genesis, device.publicKey).pipe(
+        ? yield* custody.deviceCredential(genesis, device.deviceId).pipe(
             Effect.map((value) => ({
               credentialHash: createHash('sha256').update(raw(value)).digest('hex')
             }))
           )
-        : yield* custody.prepareDeviceCredential(genesis, device.publicKey)
+        : yield* custody.prepareDeviceCredential(genesis, device.deviceId)
     if (
       row.retiredRequest &&
       (hex(device.publicKey.toBytes()) !== row.retiredRequest.signingPublicKey ||
@@ -343,7 +343,7 @@ export function makeDesktopPersonalJoins(input: {
     if (hex(hashRecordBytes(originalGenesis).toBytes()) !== pin.genesisHash)
       return yield* Effect.fail(fail('invalid-input'))
     const device = yield* custody.createDevice(genesis)
-    const credential = yield* custody.prepareDeviceCredential(genesis, device.publicKey)
+    const credential = yield* custody.prepareDeviceCredential(genesis, device.deviceId)
     const admission = yield* prepareDeviceAdmission({
       genesis,
       membershipId: Result.getOrThrow(Bytes.membershipId(raw(pin.membershipId))),
@@ -369,7 +369,7 @@ export function makeDesktopPersonalJoins(input: {
     // A retry after a pending restore reuses this device: core's journal is bound to it.
     const retained = yield* Effect.result(custody.openDevice(genesis))
     if (Result.isSuccess(retained)) {
-      const credential = yield* custody.deviceCredential(genesis, retained.success.publicKey)
+      const credential = yield* custody.deviceCredential(genesis, retained.success.deviceId)
       return {
         device: retained.success,
         credentialHash: createHash('sha256').update(raw(credential)).digest('hex')
@@ -409,7 +409,7 @@ export function makeDesktopPersonalJoins(input: {
         return yield* Effect.fail(fail('invalid-ledger'))
       const credential = yield* custody.deviceCredential(
         Result.getOrThrow(Bytes.genesisHash(raw(pin.genesisHash))),
-        device.publicKey
+        device.deviceId
       )
       if (createHash('sha256').update(raw(credential)).digest('hex') !== request.credentialHash)
         return yield* Effect.fail(fail('corrupt'))
@@ -443,7 +443,7 @@ export function makeDesktopPersonalJoins(input: {
       hex(device.enc.toBytes()) !== request.encryptionPublicKey
     )
       return yield* Effect.fail(fail('invalid-ledger'))
-    const credential = yield* custody.deviceCredential(checked.pin.genesis, device.publicKey)
+    const credential = yield* custody.deviceCredential(checked.pin.genesis, device.deviceId)
     if (createHash('sha256').update(raw(credential)).digest('hex') !== request.credentialHash)
       return yield* Effect.fail(fail('corrupt'))
     return {

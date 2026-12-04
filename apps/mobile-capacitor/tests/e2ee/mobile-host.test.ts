@@ -666,7 +666,7 @@ it('assembles the real public host with native custody through approval, keys, c
   await expect(first.runtime.preparePersonalJoin!(f.offer)).resolves.toMatchObject({
     status: 'pending',
   });
-  expect(f.plugin.wraps).toBe(3);
+  expect(f.plugin.wraps).toBe(4);
   await expect(first.runtime.open(id)).rejects.toBeDefined();
   await f.approve();
   await expect(
@@ -743,7 +743,7 @@ it('assembles the real public host with native custody through approval, keys, c
   f.offline();
   const reopened = f.boot();
   await expect(reopened.runtime.open(id)).resolves.toMatchObject({ hasCurrentKey: true });
-  expect(f.plugin.wraps).toBe(4);
+  expect(f.plugin.wraps).toBe(5);
   const offlinePlain = await reopened.runtime.openContent(id, {
     room,
     context,
@@ -940,7 +940,7 @@ it('reopens immediately after a pending native reader is confirmed closed withou
   await expect(
     reopened.runtime.open(id, undefined, 'account-A', 'new-reader')
   ).resolves.toMatchObject({ workspaceId: id });
-  expect(f.plugin.wraps).toBe(3);
+  expect(f.plugin.wraps).toBe(4);
 });
 
 it('keeps an incomplete native-close owner until actual drain and then allows the exact scope to reopen', async () => {
@@ -1092,7 +1092,7 @@ it('forgets a fenced reader after incomplete close and can reopen after a later 
     await expect(app.runtime.open(id, undefined, 'account-A', 'reader-D')).resolves.toMatchObject({
       workspaceId: id,
     });
-    expect(f.plugin.wraps).toBe(4);
+    expect(f.plugin.wraps).toBe(5);
   } finally {
     epochRelease.resolve();
     signingRelease.resolve();

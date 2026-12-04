@@ -277,8 +277,8 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
     if (!state) return yield* fail('credential-required')
     const credential =
       state.credential_hash === null
-        ? (yield* custody.prepareDeviceCredential(genesis, device.publicKey)).credential
-        : yield* custody.deviceCredential(genesis, device.publicKey)
+        ? (yield* custody.prepareDeviceCredential(genesis, device.deviceId)).credential
+        : yield* custody.deviceCredential(genesis, device.deviceId)
     const credentialBytes = Buffer.from(credential, 'hex')
     let hash: string
     try {
@@ -612,7 +612,7 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
         const current = yield* custody.openDevice(genesis)
         if (Buffer.from(current.publicKey.toBytes()).toString('hex') !== input.signingPublicKey)
           return false
-        if ((yield* custody.deviceCredential(genesis, current.publicKey)) !== input.credential)
+        if ((yield* custody.deviceCredential(genesis, current.deviceId)) !== input.credential)
           return false
         yield* sql(() => {
           const prior = removedRow(input.workspaceId)
@@ -736,7 +736,7 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
           Bytes.genesisHash(Buffer.from(creation.genesisHash, 'hex'))
         )
         const device = yield* custody.openDevice(genesis)
-        return yield* custody.deviceCredential(genesis, device.publicKey)
+        return yield* custody.deviceCredential(genesis, device.deviceId)
       })
   })
 })

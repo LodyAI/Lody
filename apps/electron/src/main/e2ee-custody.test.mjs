@@ -95,9 +95,9 @@ void test('custody creation and reopen leave no unwiped Buffer copies of KEK or 
         })
         const device =
           attempt === 0 ? yield* owner.createDevice(hash()) : yield* owner.openDevice(hash())
-        const credential = yield* owner.prepareDeviceCredential(hash(), device.publicKey)
+        const credential = yield* owner.prepareDeviceCredential(hash(), device.deviceId)
         secrets.add(credential.credential)
-        assert.equal(yield* owner.deviceCredential(hash(), device.publicKey), credential.credential)
+        assert.equal(yield* owner.deviceCredential(hash(), device.deviceId), credential.credential)
         if (retained) assert.deepEqual(credential, retained)
         retained = credential
       })

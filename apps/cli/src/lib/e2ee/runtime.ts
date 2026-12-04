@@ -769,7 +769,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
             return undefined;
           })
         : Effect.fail(failure('invalid-input')),
-    credential: () => options.custody.deviceCredential(genesis, options.device.publicKey),
+    credential: () => options.custody.deviceCredential(genesis, options.device.deviceId),
   };
 });
 export type CliE2eeRuntime = Effect.Success<ReturnType<typeof makeCliE2eeRuntime>>;

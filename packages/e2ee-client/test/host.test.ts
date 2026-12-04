@@ -5,7 +5,7 @@ import type {
 import { describe, expect, it } from 'vitest';
 import { Deferred, Effect, Exit, Fiber, Result } from 'effect';
 import { TestClock } from 'effect/testing';
-import { signLedgerSnapshot } from '@lody/e2ee-core/protocol';
+import { Bytes, signLedgerSnapshot } from '@lody/e2ee-core/protocol';
 import { envelopeFixture } from '../../e2ee-core/test/keys/fixture';
 import { deriveXWingPublicKey } from '@lody/e2ee-core/internal';
 import { assertPersonalAdmission, verifyPersonalHistory } from '../src/admission';
@@ -41,6 +41,7 @@ describe('portable personal host admission boundary', () => {
       workspaceId: offer.workspaceId,
       genesis: f.context.genesis,
       device: f.phone.publicKey,
+      deviceId: Result.getOrThrow(Bytes.deviceId(new Uint8Array(32).fill(0x1d))),
       installationId: 'aa'.repeat(32),
     };
     const request = {
