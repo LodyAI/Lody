@@ -8,7 +8,7 @@ import {
   NATIVE_REMOTE_ERROR_CLASSES,
   NativeEngineDiagnosticsSchema,
 } from '@lody/cloud-api/native-engine-diagnostics';
-import { classifyRemoteError } from '@lody/shared/node/native-diagnostics';
+import { classifyRemoteError, recordNativeNamespace } from '@lody/shared/node/native-diagnostics';
 import {
   BUG_REPORT_CLIENT_LOG_FILE_NAME,
   collectBugReportLogs,
@@ -181,10 +181,23 @@ describe('submitBugReportFromMachine client log', () => {
     );
   });
 
-  it('adds the native engine section with the switch this process runs with', async () => {
+  it('adds no native engine section for a workspace that does not run on the engine', async () => {
     vi.stubEnv('LODY_NATIVE_WORKSPACE_META', '0');
     vi.stubEnv('LODY_NATIVE_E2EE', '0');
-    vi.stubEnv('LODY_NATIVE_ENGINE_SOURCE', 'remote');
+    try {
+      const body = await submitAndCaptureBody(undefined);
+      expect(body.logFileNames ?? []).not.toContain('native-engine.json');
+      expect(body.logContent ?? '').not.toContain('native-engine.json');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('adds the native engine section, with its switch, for a workspace on the engine', async () => {
+    vi.stubEnv('LODY_NATIVE_WORKSPACE_META', '1');
+    vi.stubEnv('LODY_NATIVE_E2EE', '0');
+    vi.stubEnv('LODY_NATIVE_ENGINE_SOURCE', 'setting');
+    recordNativeNamespace('ws_1', 'none');
     try {
       const body = await submitAndCaptureBody(undefined);
       expect(body.logFileNames).toContain('native-engine.json');
@@ -192,7 +205,8 @@ describe('submitBugReportFromMachine client log', () => {
       const parsed = NativeEngineDiagnosticsSchema.parse(JSON.parse(section.split('\n=====')[0]!));
       expect(parsed).toMatchObject({
         version: 1,
-        switch: { workspaceMeta: false, encrypted: false, source: 'remote' },
+        switch: { workspaceMeta: true, encrypted: false, source: 'setting' },
+        workspace: { attached: true },
       });
     } finally {
       vi.unstubAllEnvs();
