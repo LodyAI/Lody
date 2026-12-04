@@ -474,8 +474,7 @@ export class MachineRuntime {
   ): Promise<LocalMachineRpcResponse> {
     if (
       this.options.handlerConfig.encryptedWorkspace &&
-      (isPluginMachineRequest(message) ||
-        message.method === 'session/dispatch-turn')
+      (isPluginMachineRequest(message) || message.method === 'session/dispatch-turn')
     )
       throw new Error('e2ee_feature_unavailable');
     const handler = this.requireHandler();
