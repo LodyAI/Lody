@@ -476,19 +476,20 @@ flowchart LR
 - Possession evidence: both formats signed by the joining device; every admission append carries its evidence; the hosted backend verifies it, stores it before the compare-and-swap and keeps it for the workspace's life.
 - Account pairing by code only: the approval MAC binds the admission record hash; request rows drop fields the evidence carries; client and hosted limits; unconfirmed membership IDs before admission.
 - Member joins: one hex layer for the key package; links and previews carry the genesis hash and the inviter's checkpoint.
-- Tag 12 end to end: staging and envelope checks accept it, envelopes go to the devices active after the revocation, and remaining devices install the new key.
+- Tag 12 in the ledger: the combined transition, and the recipient set of devices active after the revocation.
 - iroh dialing reads the machine's `transportPublicKey` from its verified ledger entry, because the device-table key becomes the deviceId.
 - The byte-based self-service quota in the reference gateway and the hosted backend: charged by record size, once per exact original, with checkpoints exempt.
 
-**Exit:** ledger vectors pass, including maximum-size admissions and evidence; tag 12 completes a rotation; a machine whose deviceId differs from its EndpointId is dialed successfully; the quota cases pass.
+**Exit:** ledger vectors pass, including maximum-size admissions and evidence; tag 12 vectors pass; a machine whose deviceId differs from its EndpointId is dialed successfully; the quota cases pass.
 
 ### Phase 4: device signatures
 
 - Content frame v1 with every content domain at `/v1`; RPC frames; epoch envelopes (`epoch-env/v3`); execution intents v2 and schedule declarations with ledger claims; installation reports, staging requests, credential bindings, machine offers, summaries and bootstrap records, and client writer records.
 - Machine-sharing policies with the composite signature and signer bundle inside the sealed plaintext, and the larger frame limit; member-invitation offers with composite signatures.
 - Inventory every signing and verification site (57 non-test verification calls today); remove Ed25519 E2EE signature paths and retire `ed25519-strict` from them.
+- Tag 12 end to end, now that envelopes and staging requests use the new signatures: staging and envelope checks accept it, then staging, read-back, commit, and the remaining devices install the new key.
 
-**Exit:** every phase 4 object signs with P-384 or the composite signature; frame, intent and envelope vectors pass.
+**Exit:** every phase 4 object signs with P-384 or the composite signature; frame, intent and envelope vectors pass; tag 12 completes a rotation.
 
 ### Phase 5: checkpoints, joins and fork handling
 
