@@ -121,6 +121,16 @@ export interface SessionBackend {
     outcome: import('@lody/shared').PermissionOutcome,
     options?: { readonly turnId?: string }
   ): Promise<boolean>;
+  /**
+   * Execution-machine authoritative permission persistence (Roost multi-writer):
+   * writes the adopted outcome directly onto the assistant turn body (if
+   * unsealed) or its state record (if sealed) so all replicas converge.
+   */
+  adoptPermissionOutcome?(
+    requestId: string,
+    outcome: import('@lody/shared').PermissionOutcome,
+    options?: { readonly turnId?: string }
+  ): Promise<boolean>;
   applyAgentBatch(input: SessionAgentBatchInput): Promise<void>;
   setPlan(entries: readonly SessionPlanEntry[]): Promise<void>;
   appendHistoryTurn(entry: SessionHistoryInput): Promise<void>;

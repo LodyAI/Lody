@@ -1293,79 +1293,81 @@ describe('Today day section opening', () => {
   });
 });
 
-describe('Today to-dos and the selection bar', () => {
-  async function render(lines: string) {
-    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-    const { TodayEditorController } =
-      await import('../src/components/today/editor/today-editor-controller');
-    const { TodayEditorContext } =
-      await import('../src/components/today/editor/today-editor-context');
-    const { TodaySelectionBar } = await import('../src/components/today/today-selection-bar');
-    const { parseTodayPasteText } = await import('@lody/shared');
-    const store = createTodayPageStore({
-      docId: 'today-u1-2026-11-18',
-      doc: new LoroDoc(),
-      registered: true,
-      join: async () => ({ room: { unsubscribe: () => {} }, synced: Promise.resolve() }),
-      register: async () => {},
-      setTimer: () => () => {},
-      retryDelayMs: () => 1000,
-    });
-    store.outline.paste({ kind: 'page-start' }, parseTodayPasteText(lines));
-    const cache = {
-      peek: () => store,
-      acquire: async () => store,
-      releaseRef: () => {},
-    } as unknown as TodayPageStoreCache;
-    const controller = new TodayEditorController(cache);
-    const surface = document.createElement('div');
-    surface.tabIndex = -1;
-    document.body.append(surface);
-    controller.attachSurface(surface);
-    const converted: string[] = [];
-    const root = createRoot(surface);
-    await act(async () =>
-      root.render(
-        withTestI18n(
-          createElement(
-            TodayEditorContext.Provider,
-            { value: controller },
-            createElement(TodayDaySection, {
-              cache,
-              userId: 'u1',
-              date: '2026-11-18' as never,
-              today: '2026-11-18' as never,
-              isTop: true,
-              onEmptyChange: () => {},
-            }),
-            createElement(TodaySelectionBar, {
-              onConvert: (_store: unknown, nodeId: string) => converted.push(nodeId),
-            })
-          ),
-          createTestI18n()
-        )
+async function renderTodayDay(lines: string) {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const { TodayEditorController } =
+    await import('../src/components/today/editor/today-editor-controller');
+  const { TodayEditorContext } =
+    await import('../src/components/today/editor/today-editor-context');
+  const { TodaySelectionBar } = await import('../src/components/today/today-selection-bar');
+  const { parseTodayPasteText } = await import('@lody/shared');
+  const store = createTodayPageStore({
+    docId: 'today-u1-2026-11-18',
+    doc: new LoroDoc(),
+    registered: true,
+    join: async () => ({ room: { unsubscribe: () => {} }, synced: Promise.resolve() }),
+    register: async () => {},
+    setTimer: () => () => {},
+    retryDelayMs: () => 1000,
+  });
+  store.outline.paste({ kind: 'page-start' }, parseTodayPasteText(lines));
+  const cache = {
+    peek: () => store,
+    acquire: async () => store,
+    releaseRef: () => {},
+  } as unknown as TodayPageStoreCache;
+  const controller = new TodayEditorController(cache);
+  const surface = document.createElement('div');
+  surface.tabIndex = -1;
+  document.body.append(surface);
+  controller.attachSurface(surface);
+  const converted: string[] = [];
+  const root = createRoot(surface);
+  await act(async () =>
+    root.render(
+      withTestI18n(
+        createElement(
+          TodayEditorContext.Provider,
+          { value: controller },
+          createElement(TodayDaySection, {
+            cache,
+            userId: 'u1',
+            date: '2026-11-18' as never,
+            today: '2026-11-18' as never,
+            isTop: true,
+            onEmptyChange: () => {},
+          }),
+          createElement(TodaySelectionBar, {
+            onConvert: (_store: unknown, nodeId: string) => converted.push(nodeId),
+          })
+        ),
+        createTestI18n()
       )
-    );
-    const rows = () => store.getSnapshot().visible.map((node) => [node.text, node.todo]);
-    const row = (index: number) =>
-      surface.querySelectorAll<HTMLElement>('[data-today-node]')[index]!;
-    const bar = () => surface.querySelector<HTMLElement>('[role="toolbar"]');
-    const barButton = (label: string) =>
-      [...(bar()?.querySelectorAll('button') ?? [])].find(
-        (button) => button.getAttribute('aria-label') === label || button.textContent === label
-      )!;
-    const click = (element: Element) =>
-      act(async () => {
-        element.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
-      });
-    const done = () => {
-      act(() => root.unmount());
-      controller.dispose();
-      store.dispose();
-      surface.remove();
-    };
-    return { store, controller, surface, rows, row, bar, barButton, click, converted, done };
-  }
+    )
+  );
+  const rows = () => store.getSnapshot().visible.map((node) => [node.text, node.todo]);
+  const row = (index: number) =>
+    surface.querySelectorAll<HTMLElement>('[data-today-node]')[index]!;
+  const bar = () => surface.querySelector<HTMLElement>('[role="toolbar"]');
+  const barButton = (label: string) =>
+    [...(bar()?.querySelectorAll('button') ?? [])].find(
+      (button) => button.getAttribute('aria-label') === label || button.textContent === label
+    )!;
+  const click = (element: Element) =>
+    act(async () => {
+      element.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    });
+  const done = () => {
+    act(() => root.unmount());
+    controller.dispose();
+    store.dispose();
+    surface.remove();
+  };
+  return { store, controller, surface, rows, row, bar, barButton, click, converted, done };
+}
+
+describe('Today to-dos and the selection bar', () => {
+  const render = renderTodayDay;
 
   const pointer = (type: string, init: MouseEventInit = {}) => {
     const event = new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, ...init });
@@ -2682,5 +2684,78 @@ describe('Today mobile surface', () => {
     expect(nodes).toHaveLength(1);
     expect(nodes[0]?.mentions).toEqual([{ start: 0, kind: 'session', id: 'sess-42' }]);
     store.dispose();
+  });
+});
+
+describe('Today links and embeds', () => {
+  const press = (target: Element, init: MouseEventInit = {}) =>
+    act(async () => {
+      target.dispatchEvent(
+        new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, ...init })
+      );
+      target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...init }));
+    });
+
+  function captureOpened() {
+    const opened: string[] = [];
+    const original = window.open;
+    window.open = ((url?: string | URL) => {
+      opened.push(String(url));
+      return null;
+    }) as typeof window.open;
+    return { opened, restore: () => void (window.open = original) };
+  }
+
+  it('shows an address in a note as a link that opens in the browser without editing the row', async () => {
+    const ctx = await renderTodayDay('read https://lody.ai/docs, then reply');
+    const link = ctx.row(0).querySelector<HTMLAnchorElement>('[data-today-link]')!;
+    expect(link.textContent).toBe('https://lody.ai/docs');
+    expect(ctx.row(0).textContent).toBe('read https://lody.ai/docs, then reply');
+    const browser = captureOpened();
+    try {
+      await press(link);
+      expect(browser.opened).toEqual(['https://lody.ai/docs']);
+      expect(ctx.row(0).querySelector('[contenteditable]')).toBeNull();
+    } finally {
+      browser.restore();
+    }
+    await press(ctx.row(0).querySelector('[data-today-link]')!.parentElement!);
+    expect(ctx.row(0).querySelector('[contenteditable]')).not.toBeNull();
+    ctx.done();
+  });
+
+  it('draws the links of the node being edited over its own text', async () => {
+    const { todayLinkRanges } = await import('../src/components/today/editor/link-highlights');
+    const before = 'see www.notion.so/page and ';
+    const ctx = await renderTodayDay(`${before} https://x.com/a/status/1`);
+    const nodeId = ctx.store.getSnapshot().visible[0]!.id;
+    await act(async () =>
+      ctx.store.outline.insertMention(nodeId, before.length, 0, { kind: 'session', id: 'A' })
+    );
+    await press(ctx.row(0).querySelector('[data-today-link]')!.parentElement!);
+    const editor = ctx.row(0).querySelector<HTMLElement>('[contenteditable]')!;
+    expect(editor.querySelector('[data-today-mention]')).not.toBeNull();
+    expect(
+      todayLinkRanges(editor).map(({ range, href }) => [range.toString(), href])
+    ).toEqual([
+      ['www.notion.so/page', 'https://www.notion.so/page'],
+      ['https://x.com/a/status/1', 'https://x.com/a/status/1'],
+    ]);
+    ctx.done();
+  });
+
+  it('embeds a YouTube video or X post only for a node that is just its address', async () => {
+    const ctx = await renderTodayDay(
+      'https://youtu.be/dQw4w9WgXcQ\nhttps://x.com/jack/status/20\nwatch https://youtu.be/dQw4w9WgXcQ'
+    );
+    const frame = (index: number) =>
+      ctx.row(index).querySelector<HTMLIFrameElement>('[data-today-embed] iframe');
+    expect(new URL(frame(0)!.src).origin).toBe('https://www.youtube-nocookie.com');
+    expect(new URL(frame(1)!.src).origin).toBe('https://platform.twitter.com');
+    expect(ctx.row(2).querySelector('[data-today-embed]')).toBeNull();
+    expect(ctx.row(0).querySelector('[data-today-link]')?.textContent).toBe(
+      'https://youtu.be/dQw4w9WgXcQ'
+    );
+    ctx.done();
   });
 });

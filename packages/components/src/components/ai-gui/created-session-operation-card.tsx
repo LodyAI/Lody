@@ -191,17 +191,19 @@ const styles = stylex.create({
   },
 });
 
-/** A compact task-style row; status stays bound to the creating Operation's Turn. */
+/** A compact task-style row; status stays bound to the originating Operation's Turn. */
 export function CreatedSessionOperationCard({
   sessionId,
   fallbackTitle,
   status,
+  kind = 'create',
   detail,
   onNavigateSession,
 }: {
   sessionId: SessionId;
   fallbackTitle?: string;
   status: CreatedSessionStatus;
+  kind?: 'create' | 'chat';
   detail?: string;
   onNavigateSession?: (target: SessionNavigationTarget) => void;
 }) {
@@ -217,6 +219,12 @@ export function CreatedSessionOperationCard({
         })
       : identity.providerName
     : null;
+  const statusLabel =
+    status === 'created'
+      ? kind === 'chat'
+        ? t('sessions.operationProgress.status.created')
+        : t('sessions.openedBy.status.created')
+      : t(statusLabels[status]);
   const Glyph =
     status === 'succeeded'
       ? Check
@@ -255,7 +263,7 @@ export function CreatedSessionOperationCard({
             ) : (
               <Glyph aria-hidden="true" {...stylex.props(taskStyles.glyph)} />
             )}
-            <span {...stylex.props(styles.srOnly)}>{t(statusLabels[status])}</span>
+            <span {...stylex.props(styles.srOnly)}>{statusLabel}</span>
           </span>
           <span {...stylex.props(styles.title)}>{title}</span>
           {detail ? (

@@ -5,6 +5,7 @@ import {
   type AcpConfigOptionValue,
   type AgentRoleId,
   type MessageQueueItem,
+  type QueuedMessageEditPatch,
   type SessionInputBlock,
 } from '@lody/shared';
 import { queueTask } from './queue-task';
@@ -140,10 +141,7 @@ export type QueuedMessageEditResult =
   | {
       kind: 'replace';
       /** Fields written over the live row in one replacement. */
-      patch: Pick<
-        MessageQueueItem,
-        'task' | 'userId' | 'userName' | 'isEditing' | 'editingStartedAt' | 'acpSessionConfig'
-      >;
+      patch: QueuedMessageEditPatch;
       inputBlocks: SessionInputBlock[];
     };
 
@@ -192,6 +190,8 @@ export function resolveQueuedMessageEdit(save: QueuedMessageEditSave): QueuedMes
       task: queueTask(inputBlocks, save.attachments),
       userId: save.editor.userId,
       userName: save.editor.userName,
+      /** Clear any external author on save so the editor becomes the author; untouched saves cancel. */
+      author: undefined,
       isEditing: false,
       editingStartedAt: undefined,
       acpSessionConfig,

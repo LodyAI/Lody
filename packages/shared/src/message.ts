@@ -402,10 +402,12 @@ export interface MachineAcpCapabilitiesRefreshResponse {
   }>;
   /** Complete persisted entry for immediate renderer convergence after the refresh RPC. */
   capability?: AcpCapabilityCacheEntry;
-  /** Available slash commands advertised by the agent. */
+  /** Available slash commands and agent skills advertised by the agent. */
   availableCommands?: Array<{
     name: string;
     description?: string;
+    kind?: 'command' | 'skill';
+    inputHint?: string;
   }>;
   /** True when initialize succeeded but session creation requires login. */
   authRequired?: boolean;
@@ -820,6 +822,11 @@ export type SessionHistoryReadQuery =
   | { readonly kind: 'readAt'; readonly position: number }
   | { readonly kind: 'readTurn'; readonly turnId: string; readonly atCheckpoint?: string }
   | {
+      readonly kind: 'readTurns';
+      readonly turnIds: readonly string[];
+      readonly atCheckpoint?: string;
+    }
+  | {
       readonly kind: 'readRange';
       readonly from: number;
       readonly to: number;
@@ -838,9 +845,22 @@ export type SessionHistoryReadQuery =
       readonly transcriptVisibility?: boolean;
       readonly atCheckpoint?: string;
     }
-  | { readonly kind: 'readLatestPage'; readonly limit: number; readonly withCheckpoint?: boolean }
+  | {
+      readonly kind: 'readLatestPage';
+      readonly limit: number;
+      readonly withCheckpoint?: boolean;
+      readonly cursorAddressed?: true;
+    }
   | {
       readonly kind: 'readOlderPage';
+      readonly cursor: string;
+      readonly limit: number;
+      readonly withCheckpoint?: boolean;
+      readonly cursorAddressed?: true;
+    }
+  | { readonly kind: 'readOldestPage'; readonly limit: number; readonly withCheckpoint?: boolean }
+  | {
+      readonly kind: 'readNewerPage';
       readonly cursor: string;
       readonly limit: number;
       readonly withCheckpoint?: boolean;
@@ -849,6 +869,8 @@ export type SessionHistoryReadQuery =
       readonly kind: 'readChanges';
       readonly checkpoint: string;
       readonly includeBodiesFrom?: number;
+      readonly includeBodies?: boolean;
+      readonly latestLimit?: number;
       readonly withPatches?: true;
     }
   | { readonly kind: 'readAll' }
@@ -879,7 +901,9 @@ export type SessionHistoryChanges =
       readonly state: 'ready';
       readonly checkpoint: string;
       readonly from?: number;
+      readonly structure?: true;
       readonly ids: readonly string[];
+      readonly removedIds?: readonly string[];
       readonly patches?: {
         readonly baseCheckpoint: string;
         readonly turns: readonly {
@@ -890,7 +914,9 @@ export type SessionHistoryChanges =
       readonly bodies?: {
         readonly changed: readonly SessionHistoryInput[];
         readonly from?: number;
-        readonly suffix: readonly SessionHistoryInput[];
+        readonly suffix?: readonly SessionHistoryInput[];
+        readonly latestPage?: import('./session-data/types').SessionHistoryDirectoryPage;
+        readonly latestTurns?: readonly SessionHistoryInput[];
       };
     }
   | { readonly state: 'reset'; readonly checkpoint: string };
@@ -916,6 +942,8 @@ export type SessionHistorySubscription = {
       readonly action: 'open';
       readonly checkpoint?: string;
       readonly includeBodiesFrom?: number;
+      readonly includeBodies?: boolean;
+      readonly latestLimit?: number;
       readonly withPatches?: true;
     }
   | { readonly action: 'close' }
@@ -926,7 +954,9 @@ export interface SessionHistoryPublication {
   readonly revision: number;
   readonly delta?: {
     readonly baseCheckpoint: string;
-    readonly includeBodiesFrom: number;
+    readonly includeBodiesFrom?: number;
+    readonly includeBodies?: boolean;
+    readonly latestLimit?: number;
     readonly withPatches?: true;
     readonly response: SessionHistoryReadResponse;
   };

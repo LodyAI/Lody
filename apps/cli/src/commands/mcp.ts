@@ -1,11 +1,17 @@
 import { Command } from 'commander';
+import { Effect } from 'effect';
 import { discoveryListCommand } from './discovery';
 import { isDeepStrictEqual } from 'node:util';
 import { v4 as uuidV4 } from 'uuid';
 import {
   ENV_VAR_NAME_PATTERN,
+  OFFICIAL_MCP_TEMPLATES,
+  createMcpServerFromOfficialTemplate,
+  getOfficialMcpTemplate,
+  groupWorkspaceMcpServersByOfficialTemplate,
   getServerNow,
   type McpConnectionSpec,
+  type McpAuthenticationResult,
   type McpHttpConnection,
   type McpServerId,
   type McpStdioConnection,
@@ -32,6 +38,17 @@ import type { LoroDocumentManager } from '@/lib/loro/doc';
 import { parseEnvAssignments } from './agent-config';
 import { formatErrorMessage } from '@/utils/format-error';
 import { captureCli } from '@/lib/analytics/posthog';
+import {
+  daemonMcpAuthentication,
+  describeMcpAuthentication,
+  manualMcpAuthentication,
+  readSecretFromStdin,
+  runMcpSignIn,
+  publicAuthenticationStatus,
+  terminalLineReader,
+  untilInterrupted,
+  type McpAuthenticationPort,
+} from './mcp-auth';
 
 type ConnectionOptions = {
   command?: string;
@@ -48,6 +65,7 @@ type McpAddOptions = McpCommandOptions &
   ConnectionOptions & {
     description?: string;
     default?: boolean;
+    official?: string;
   };
 type McpSetOptions = McpCommandOptions &
   ConnectionOptions & {
@@ -185,6 +203,8 @@ type McpCatalogContext = {
   repo: LoroDocumentManager['repo'];
   workspaceId: WorkspaceId;
   userId: string;
+  /** This machine's daemon, for local sign-in and credential actions. */
+  authentication: () => McpAuthenticationPort;
   /** The catalog as it stood after the pre-read sync. */
   servers: WorkspaceMcpServerMeta[];
   /** Writes inherit the command's `--offline` choice. */
@@ -218,6 +238,7 @@ async function withMcpCatalog(
         repo: manager.repo,
         workspaceId,
         userId: auth.userId,
+        authentication: () => daemonMcpAuthentication(auth, workspaceId),
         servers: await listWorkspaceMcpCatalog(manager.repo, workspaceId),
         writeOptions: { sync: !options.offline },
       });
@@ -272,29 +293,52 @@ const listCommand = discoveryListCommand('mcp');
 const addCommand = addConnectionOptions(
   addCommonOptions(new Command('add').description('Add a workspace MCP server'))
 )
-  .argument('<name>', 'Unique server name')
+  .argument('[name]', 'Unique server name (defaults to the official name with --official)')
   .option('--description <description>', 'Server description')
+  .option('--official <id>', 'Start from an official catalog entry (see `lody mcp catalog`)')
   .option('--default', 'Select this server by default for new sessions')
   .option('--no-default', 'Do not select this server by default for new sessions')
-  .action(async (name: string, options: McpAddOptions) => {
+  .action(async (name: string | undefined, options: McpAddOptions) => {
     await withMcpCatalog(options, async ({ repo, workspaceId, userId, servers, writeOptions }) => {
-      const normalizedName = normalizeName(name);
+      const official = options.official?.trim();
+      const template = official === undefined ? undefined : getOfficialMcpTemplate(official);
+      if (official !== undefined && !template)
+        throw new Error(
+          `Unknown official MCP server: ${official}. Run \`lody mcp catalog\` for the list.`
+        );
+      if (template && (hasStdioOptions(options) || hasHttpOptions(options)))
+        throw new Error(
+          '--official provides the connection; do not combine it with connection options.'
+        );
+      if (!template && name === undefined) throw new Error('A server name is required.');
+      const normalizedName = normalizeName(name ?? template?.name ?? '');
       assertUniqueName(servers, normalizedName);
-      const connection = buildMcpConnectionFromOptions(options);
       const now = getServerNow();
-      const entry: WorkspaceMcpServerMeta = {
-        id: uuidV4() as McpServerId,
-        name: normalizedName,
-        transport: connection?.transport ?? 'stdio',
-        ...(normalizeCliValue(options.description)
-          ? { description: normalizeCliValue(options.description) }
-          : {}),
-        ...(connection ? { connection } : {}),
-        ...(options.default ? { enabledByDefault: true } : {}),
-        createdAt: now,
-        updatedAt: now,
-        createdBy: userId,
-      };
+      const id = uuidV4() as McpServerId;
+      const description = normalizeCliValue(options.description);
+      const connection = template ? undefined : buildMcpConnectionFromOptions(options);
+      const entry: WorkspaceMcpServerMeta = template
+        ? {
+            ...createMcpServerFromOfficialTemplate(template, {
+              id,
+              now,
+              name: normalizedName,
+              enabledByDefault: options.default === true,
+              createdBy: userId,
+            }),
+            ...(description ? { description } : {}),
+          }
+        : {
+            id,
+            name: normalizedName,
+            transport: connection?.transport ?? 'stdio',
+            ...(description ? { description } : {}),
+            ...(connection ? { connection } : {}),
+            ...(options.default ? { enabledByDefault: true } : {}),
+            createdAt: now,
+            updatedAt: now,
+            createdBy: userId,
+          };
       const result = await upsertWorkspaceMcpCatalogEntry(repo, workspaceId, entry, writeOptions);
       captureCli('workspace/mcp_created', {
         workspace_id: workspaceId,
@@ -306,7 +350,7 @@ const addCommand = addConnectionOptions(
       reportWrite(
         options,
         { workspaceId, server: entry },
-        `Added MCP server ${entry.name} (${entry.id}).`,
+        `Added MCP server ${entry.name} (${entry.id}).${nextStep(template?.authentication, entry)}`,
         result
       );
     });
@@ -375,9 +419,230 @@ const removeCommand = addCommonOptions(
     });
   });
 
+function nextStep(
+  authentication: 'none' | 'oauth' | 'token' | undefined,
+  entry: WorkspaceMcpServerMeta
+): string {
+  if (authentication === 'oauth')
+    return `\nSign in on each machine that runs it: lody mcp auth login ${entry.id}`;
+  if (authentication === 'token')
+    return `\nStore a token on each machine that runs it: lody mcp auth token ${entry.id}`;
+  return '';
+}
+
+const catalogCommand = addCommonOptions(
+  new Command('catalog').description('List official MCP servers and whether they are added')
+).action(async (options: McpCommandOptions) => {
+  await withMcpCatalog(options, async ({ workspaceId, servers }) => {
+    const groups = groupWorkspaceMcpServersByOfficialTemplate(servers);
+    const rows = OFFICIAL_MCP_TEMPLATES.map((template) => {
+      const added = groups.get(template.id) ?? [];
+      return {
+        id: template.id,
+        name: template.name,
+        publisher: template.publisher,
+        description: template.description.en,
+        transport: template.connection.transport,
+        authentication: template.authentication,
+        added: added.map((server) => ({
+          id: server.id,
+          name: server.name,
+          enabledByDefault: server.enabledByDefault === true,
+        })),
+      };
+    });
+    if (options.json) {
+      printJson({ ok: true, workspaceId, templates: rows });
+      return;
+    }
+    for (const row of rows) {
+      const added = row.added.length
+        ? `added as ${row.added.map((server) => server.name).join(', ')}`
+        : 'not added';
+      console.log(
+        `${row.id.padEnd(16)} ${row.name.padEnd(16)} ${row.transport.padEnd(5)} ${row.authentication.padEnd(5)} ${added}`
+      );
+    }
+    console.log('\nAdd one with: lody mcp add --official <id> [--default]');
+  });
+});
+
+type McpAuthLoginOptions = McpCommandOptions & { open?: boolean };
+type McpAuthTokenOptions = McpCommandOptions & { header?: string; env?: string };
+
+/** Marks an entry as needing this machine's own credentials, as the Settings editor does. */
+async function requireLocalAuthentication(
+  context: McpCatalogContext,
+  server: WorkspaceMcpServerMeta
+): Promise<WorkspaceMcpServerMeta> {
+  if (!server.connection) throw new Error(`MCP server ${server.name} has no connection yet.`);
+  if (server.connection.authentication === 'local') return server;
+  const next: WorkspaceMcpServerMeta = {
+    ...server,
+    connection: { ...server.connection, authentication: 'local' },
+    updatedAt: getServerNow(),
+  };
+  const result = await upsertWorkspaceMcpCatalogEntry(
+    context.repo,
+    context.workspaceId,
+    next,
+    context.writeOptions
+  );
+  if (result.changed && !result.synced)
+    console.warn(
+      `Warning: the server definition was saved locally but NOT synced yet (${result.syncError ?? 'unknown error'}).`
+    );
+  return next;
+}
+
+function reportAuthentication(
+  options: McpCommandOptions,
+  server: WorkspaceMcpServerMeta,
+  value: McpAuthenticationResult
+): void {
+  if (options.json) {
+    printJson({
+      ok: true,
+      mcpServerId: server.id,
+      name: server.name,
+      authentication: publicAuthenticationStatus(value),
+    });
+    return;
+  }
+  console.log(`${server.name}: ${describeMcpAuthentication(value)}`);
+}
+
+const authStatusCommand = addCommonOptions(
+  new Command('status').description("Show this machine's sign-in state for MCP servers")
+)
+  .argument('[server]', 'Server id or name (default: every server)')
+  .action(async (selector: string | undefined, options: McpCommandOptions) => {
+    await withMcpCatalog(options, async (context) => {
+      const targets = selector
+        ? [findByIdOrName(context.servers, selector)]
+        : context.servers.filter((server) => server.connection);
+      const port = context.authentication();
+      const rows = [];
+      for (const server of targets)
+        rows.push({
+          server,
+          value: await Effect.runPromise(port.request({ action: 'status', server })),
+        });
+      if (options.json) {
+        printJson({
+          ok: true,
+          servers: rows.map(({ server, value }) => ({
+            mcpServerId: server.id,
+            name: server.name,
+            authentication: publicAuthenticationStatus(value),
+          })),
+        });
+        return;
+      }
+      if (rows.length === 0) console.log('No MCP servers with a connection.');
+      for (const { server, value } of rows)
+        console.log(`${server.name.padEnd(24)} ${describeMcpAuthentication(value)}`);
+    });
+  });
+
+const authLoginCommand = addCommonOptions(
+  new Command('login').description(
+    'Sign in to an MCP service on this machine; works over SSH and in containers'
+  )
+)
+  .argument('<server>', 'Server id or name')
+  .option('--open', "Also open the sign-in page in this machine's browser")
+  .action(async (selector: string, options: McpAuthLoginOptions) => {
+    await withMcpCatalog(options, async (context) => {
+      const current = findByIdOrName(context.servers, selector);
+      if (current.connection?.transport !== 'http')
+        throw new Error(
+          `${current.name} is a stdio server; store its credentials with \`lody mcp auth token --env NAME\`.`
+        );
+      const server = await requireLocalAuthentication(context, current);
+      const reader = terminalLineReader();
+      try {
+        const value = await Effect.runPromise(
+          Effect.raceFirst(
+            runMcpSignIn(context.authentication(), server, {
+              print: (line) => console.error(line),
+              readLine: reader.readLine,
+              ...(options.open
+                ? {
+                    open: async (url: string) =>
+                      (await import('@/utils/open-browser')).openBrowser(url),
+                  }
+                : {}),
+            }),
+            untilInterrupted
+          )
+        );
+        reportAuthentication(options, server, value);
+        if (value.status !== 'authorized') process.exitCode = 1;
+      } finally {
+        reader.close();
+      }
+    });
+  });
+
+const authTokenCommand = addCommonOptions(
+  new Command('token').description(
+    "Store a token for an MCP service in this machine's system credential store"
+  )
+)
+  .argument('<server>', 'Server id or name')
+  .option('--header <name>', 'Send the value as this HTTP header instead of a bearer token')
+  .option('--env <NAME>', 'For stdio servers: the environment variable that receives the value')
+  .addHelpText(
+    'after',
+    '\nThe value is read from stdin (hidden when typed), never from an argument. It replaces this machine’s stored credentials for the server and is never synced.'
+  )
+  .action(async (selector: string, options: McpAuthTokenOptions) => {
+    await withMcpCatalog(options, async (context) => {
+      const current = findByIdOrName(context.servers, selector);
+      if (options.env !== undefined && !ENV_VAR_NAME_PATTERN.test(options.env))
+        throw new Error(`Invalid --env name: ${options.env}`);
+      const header = normalizeCliValue(options.header);
+      const secret = await readSecretFromStdin(`Value for ${current.name}: `);
+      const authentication = manualMcpAuthentication(current, secret, {
+        ...(header ? { header } : {}),
+        ...(options.env ? { env: options.env } : {}),
+      });
+      const server = await requireLocalAuthentication(context, current);
+      const value = await Effect.runPromise(
+        context.authentication().request({ action: 'configure', server, authentication })
+      );
+      reportAuthentication(options, server, value);
+      if (value.status === 'error') process.exitCode = 1;
+    });
+  });
+
+const authLogoutCommand = addCommonOptions(
+  new Command('logout').description("Delete this machine's stored credentials for an MCP server")
+)
+  .argument('<server>', 'Server id or name')
+  .action(async (selector: string, options: McpCommandOptions) => {
+    await withMcpCatalog(options, async (context) => {
+      const server = findByIdOrName(context.servers, selector);
+      const value = await Effect.runPromise(
+        context.authentication().request({ action: 'signout', server })
+      );
+      reportAuthentication(options, server, value);
+    });
+  });
+
+const authCommand = new Command('auth')
+  .description("Sign in to MCP services on this machine (credentials stay in this machine's vault)")
+  .addCommand(authStatusCommand)
+  .addCommand(authLoginCommand)
+  .addCommand(authTokenCommand)
+  .addCommand(authLogoutCommand);
+
 export const mcpCommand = new Command('mcp')
   .description('Manage workspace MCP servers')
   .addCommand(listCommand)
+  .addCommand(catalogCommand)
   .addCommand(addCommand)
   .addCommand(setCommand)
-  .addCommand(removeCommand);
+  .addCommand(removeCommand)
+  .addCommand(authCommand);

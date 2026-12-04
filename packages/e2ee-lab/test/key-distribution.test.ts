@@ -8,6 +8,7 @@ import { Effect, Result } from 'effect';
 import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
 import { Bytes } from '@lody/e2ee-core';
+import { createEncryptionHandle } from '@lody/e2ee-core/internal';
 import { encodeCbor } from '@lody/e2ee-core/protocol';
 import { commitEpochKey, sealHistoryPacket } from '@lody/e2ee-core/protocol';
 import { type LedgerView } from '@lody/e2ee-core';
@@ -53,20 +54,16 @@ describe('Lab finite key rounds using public HPKE/SQLite/HTTP owners', () => {
   it('delivers original epoch0/1 envelopes over HTTP, reopens installation/report and restores history from only the latest key; Recovery cannot send', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'lab-key-round-'));
     // Test-only native device creation. No production key store, replay entropy override or real account.
-    const pair = (await crypto.subtle.generateKey('X25519', true, ['deriveBits'])) as CryptoKeyPair;
-    const ownerPair = (await crypto.subtle.generateKey('X25519', true, [
-      'deriveBits',
-    ])) as CryptoKeyPair;
-    const ownerEncryptionPublicKey = ok(
-      Bytes.encryptionPublicKey(
-        new Uint8Array(await crypto.subtle.exportKey('raw', ownerPair.publicKey))
-      )
-    );
-    const encryptionPublicKey = ok(
-      Bytes.encryptionPublicKey(
-        new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey))
-      )
-    );
+    const pairSeed = new Uint8Array(32);
+    crypto.getRandomValues(pairSeed);
+    const ownerSeed = new Uint8Array(32);
+    crypto.getRandomValues(ownerSeed);
+    const managedPair = ok(createEncryptionHandle(pairSeed));
+    const managedOwner = ok(createEncryptionHandle(ownerSeed));
+    const pair = managedPair.encryption;
+    const ownerPair = managedOwner.encryption;
+    const ownerEncryptionPublicKey = managedOwner.enc;
+    const encryptionPublicKey = managedPair.enc;
     const owner = signer(101),
       recovery = signer(102),
       membershipId = ok(Bytes.membershipId(new Uint8Array(16).fill(103)));
@@ -126,9 +123,7 @@ describe('Lab finite key rounds using public HPKE/SQLite/HTTP owners', () => {
             head: Buffer.from(hashRecordBytes(records.at(-1)!).toBytes()).toString('hex'),
             length: records.length,
           },
-          privateKey: Buffer.from(await crypto.subtle.exportKey('pkcs8', pair.privateKey)).toString(
-            'hex'
-          ),
+          privateKey: Buffer.from(pairSeed).toString('hex'),
           publicKey: Buffer.from(encryptionPublicKey.toBytes()).toString('hex'),
         }),
         { mode: 0o600 }

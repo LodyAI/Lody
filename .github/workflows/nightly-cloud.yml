@@ -330,6 +330,10 @@ jobs:
           node-version: 22.23.4
           cache: pnpm
       - name: Install exact composition dependencies
+        env:
+          # Windows hard links can make tsc resolve a package file to its store path,
+          # breaking that file's relative imports; copy packages there instead.
+          npm_config_package_import_method: ${{ runner.os == 'Windows' && 'copy' || 'auto' }}
         run: corepack pnpm install --frozen-lockfile --prefer-offline
       - name: Export frozen identity
         id: identity

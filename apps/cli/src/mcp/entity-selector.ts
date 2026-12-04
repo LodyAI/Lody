@@ -168,15 +168,17 @@ export function createSessionTurnMentionLookup(
       };
       if (drivingTurnId && !drivingTurnId.startsWith('inbox:')) await pushTurn(drivingTurnId);
       try {
-        const total = await history.count();
-        if (total > 0) {
-          const dir = await history.readDirectory(Math.max(0, total - 80), total);
-          const ids = dir
-            .map((d) => d?.scalars)
-            .filter((s): s is NonNullable<typeof s> => s?.role === 'user' && !seen.has(s.id))
-            .slice(-25);
-          for (const s of ids) await pushTurn(s.id);
-        }
+        const dir = history.readLatestDirectoryPage
+          ? (await history.readLatestDirectoryPage(80)).rows
+          : await (async () => {
+              const total = await history.count();
+              return total > 0 ? history.readDirectory(Math.max(0, total - 80), total) : [];
+            })();
+        const ids = dir
+          .map((d) => d?.scalars)
+          .filter((s): s is NonNullable<typeof s> => s?.role === 'user' && !seen.has(s.id))
+          .slice(-25);
+        for (const s of ids) await pushTurn(s.id);
       } catch {}
       const driving: Row[] = [];
       const recent: Row[] = [];
@@ -523,7 +525,7 @@ export async function resolveMcpAgentRoleSelection(args: {
     return fail(
       code,
       code === 'AGENT_ROLE_MACHINE_REQUIRED'
-        ? `Agent Role ${matched!.id} runs on several machines; pass agentRoleMachineId${ids ? ` (one of: ${ids})` : ''}.`
+        ? `Agent Role ${matched!.id} runs on several machines; pass agentRoleMachineId${vis.length ? ` (one of: ${ids}). Candidates: ${JSON.stringify(vis)}` : ''}.`
         : `Agent Role ${matched!.id} does not run on machine ${sel}${ids ? ` (machines: ${ids}). Did you mean: ${JSON.stringify(vis)}` : '.'}`
     );
   };

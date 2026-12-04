@@ -115,6 +115,7 @@ function createFixture(
   let activeTurnId: string | undefined;
   let steerDisposition: SessionSteerResponse['disposition'] = 'applied';
   const steered: Array<{ expectedTurnId: string; userTurnId: string; prompt?: string }> = [];
+  const steeredInputConfigs: SessionTurnInputConfig[] = [];
   const machine: MachineMeta = {
     id: machineId,
     name: 'Synthetic machine',
@@ -225,6 +226,7 @@ function createFixture(
           userTurnId: input.userTurnId,
           prompt: input.inputConfig.prompt,
         });
+        steeredInputConfigs.push(input.inputConfig);
         return {
           type: 'session/steer_response',
           sessionId: input.sessionId,
@@ -311,7 +313,7 @@ function createFixture(
               userTurnId: turnId,
               chainDepth: 0,
               bypassSessionQuota: true,
-              ...(steerActiveTurn ? { steerActiveTurn } : {}),
+              ...(steerActiveTurn ? { deliveryMode: 'steer' as const } : {}),
             }
           )
     );
@@ -332,6 +334,7 @@ function createFixture(
     metadata,
     dispatched,
     steered,
+    steeredInputConfigs,
     setActiveTurn: (turnId: string | undefined) => {
       activeTurnId = turnId;
     },
@@ -1908,7 +1911,7 @@ describe('agent chat to a busy target', () => {
             {},
             undefined,
             undefined,
-            { userTurnId, chainDepth: 0, bypassSessionQuota: true, steerActiveTurn: true },
+            { userTurnId, chainDepth: 0, bypassSessionQuota: true, deliveryMode: 'steer' },
             {
               userId,
               author: {
@@ -2020,6 +2023,43 @@ describe('agent chat to a busy target', () => {
     expect(fixture.steered).toEqual([]);
     expect(fixture.dispatched.map((entry) => entry.id)).toEqual([userTurnId]);
   });
+
+  it('omits inherited run selectors on unconfigured steers while keeping them in persisted history', async () => {
+    const fixture = createFixture('codex');
+    fixture.setCapability(createModelCapability(), true);
+    await fixture.seedChat({
+      ...inputConfig,
+      modelId: 'model-a',
+      modeId: 'agent-auto-review',
+      configOptionValues: { reasoning_effort: 'high' },
+    });
+    fixture.setActiveTurn('assistant:earlier-turn');
+
+    const result = await fixture.run('chat', {}, userTurnId, true);
+
+    expect(result).toHaveProperty('delivery', 'steered');
+    expect(fixture.steeredInputConfigs).toHaveLength(1);
+    expect(fixture.steeredInputConfigs[0]?.modelId).toBeUndefined();
+    expect(fixture.steeredInputConfigs[0]?.modeId).toBeUndefined();
+    expect(fixture.steeredInputConfigs[0]?.configOptionValues).toBeUndefined();
+    const persisted = (await fixture.history()).find((entry) => entry.id === userTurnId);
+    expect(persisted?.inputConfig).toMatchObject({
+      modelId: 'model-a',
+      modeId: 'agent-auto-review',
+      configOptionValues: { reasoning_effort: 'high' },
+    });
+  });
+
+  it('preserves explicit run overrides on the steer offer so active-turn mismatch checks still apply', async () => {
+    const fixture = createFixture('codex');
+    fixture.setCapability(createModelCapability(), true);
+    await fixture.seedChat({ ...inputConfig, modelId: 'model-a', modeId: 'agent-auto-review' });
+    fixture.setActiveTurn('assistant:earlier-turn');
+
+    await fixture.run('chat', { modelId: 'model-b' }, userTurnId, true);
+
+    expect(fixture.steeredInputConfigs[0]?.modelId).toBe('model-b');
+  });
 });
 
 describe('agent chat to a remote busy target', () => {
@@ -2051,7 +2091,12 @@ describe('agent chat to a remote busy target', () => {
           {},
           undefined,
           undefined,
-          { userTurnId, chainDepth: 0, bypassSessionQuota: true, steerActiveTurn: steer }
+          {
+            userTurnId,
+            chainDepth: 0,
+            bypassSessionQuota: true,
+            ...(steer ? { deliveryMode: 'steer' as const } : {}),
+          }
         ),
     };
   }
@@ -2316,11 +2361,23 @@ describe('MCP chat steering', () => {
     );
     fixture.setActiveTurn('assistant:earlier-turn');
 
+    // Default deliveryMode is 'queue': safely queues behind an active turn without steering.
+    const queued = await fixture.runMcp(requesterSessionId, () =>
+      __lodyMcpServerInternals.startSessionChatOperation({
+        operationId: 'chat-receipt-queued-default',
+        sessionId,
+        prompt: 'Follow up after current work',
+      })
+    );
+    expect(queued).toHaveProperty('delivery', 'queued');
+    expect(fixture.steered).toHaveLength(0);
+
     const single = await fixture.runMcp(requesterSessionId, () =>
       __lodyMcpServerInternals.startSessionChatOperation({
         operationId: 'chat-receipt-single',
         sessionId,
         prompt: 'Change direction',
+        deliveryMode: 'steer',
       })
     );
     expect(single).toHaveProperty('delivery', 'steered');
@@ -2420,6 +2477,7 @@ describe('MCP chat steering', () => {
         operationId,
         sessionId,
         prompt: 'Change direction',
+        deliveryMode: 'steer',
       })
     );
     expect(accepted).not.toHaveProperty('delivery');

@@ -19,7 +19,7 @@ Today 是每个成员按天分页的极简大纲笔记。节点可以引用一�
 - 中文界面中功能名为「每日笔记」（对应英文 Today；参照 Obsidian 把短名 “Today” 译作「日记」，避开「今天」作名词的别扭和「日志」的 log 联想），
   当天的日期标题仍是「今天」，返回按钮仍是「回到今天」。
 - 快捷键「打开每日笔记」默认 `⌘⇧D`（Windows/Linux 为 `Ctrl+Shift+D`，D 取 Daily，与 Roam、Tana 的每日页一致），
-  桌面与网页相同，可在设置的键盘快捷键里改绑或解绑；默认出现在快捷键列表与命令面板中，
+  桌面与网页相同，可在设置 → 偏好设置 → 键盘快捷键里改绑或解绑；默认出现在快捷键列表与命令面板中，
   固定时与点击侧栏入口一样只切换 Today 栏。
   悬停侧栏的「新对话」「Today」「搜索」时，行尾浮现各自当前绑定的快捷键胶囊（与按住 ⌘ 显示的 ⌘1–9 同一样式），
   按住修饰键时也一并显示。
@@ -58,7 +58,8 @@ Today 是每个成员按天分页的极简大纲笔记。节点可以引用一�
 
 ### 大纲编辑
 
-- 节点内容是纯文本（v1 不支持粗体、链接等行内格式），可缩进、折叠、排序。Shift+Enter 在节点内换行。
+- 节点内容是纯文本（v1 不支持粗体等行内格式；网址显示为链接，见[链接与嵌入](#链接与嵌入)），可缩进、折叠、排序。
+  Shift+Enter 在节点内换行。
 - 按键（我的判断，均参照 Logseq / BlockSuite 的成熟做法）：
   - Enter 在光标处拆分；空节点在嵌套且无下一个兄弟时提一级，否则新建兄弟。
   - Tab 缩进到前一个兄弟之下（若其折叠则自动展开）；Shift+Tab 直接提级，原来后面的兄弟成为它的子节点（用户决定）。
@@ -84,6 +85,18 @@ Today 是每个成员按天分页的极简大纲笔记。节点可以引用一�
 - 折叠状态存在页面文档里并随页面同步，打开页面时沿用文档里的折叠；但正在浏览该页的人不会实时被别人的折叠/展开改变视图，
   直到自己再折叠或展开这个节点（用户决定）。折叠与展开不进入撤销栈。
 - 中文输入法组字期间，Enter、Tab、Backspace 与 `@` 菜单都不响应。
+
+### 链接与嵌入
+
+用户决定（2026-12-02），参考 Notion。
+
+- 链接在显示时识别，从不存储：节点文字中的 `http://`、`https://` 或 `www.` 网址即为链接，遇到空白、会话引用、换行、
+  中文或全角标点时结束，并去掉句末标点和不成对的右括号。存储的文字以及所有读取它的客户端都不变；给其他文字挂链接不在范围内。
+- 链接不使用强调色：灰色文字加更浅的灰色下划线，静态行与正在编辑的节点一致。单击静态行中的链接会用系统浏览器打开，
+  而不是进入编辑；在正在编辑的节点中，单击放置光标，`Mod`+单击打开链接。
+- 桌面端：节点的全部文字（忽略首尾空格）只是一个 YouTube 视频网址或一个 X/Twitter 帖子网址时，还会在文字下方显示该视频或帖子，
+  网址本身仍作为链接保留在上方。与其他文字同在一个节点的网址只是链接。嵌入在所在行滚动到可视范围附近时才加载，
+  所有工作区相同，分别来自 YouTube 的 no-cookie 播放器与 X 的帖子框架；其中的链接用系统浏览器打开。移动端只显示链接。
 
 ### 聚焦视图
 
@@ -239,7 +252,7 @@ Today 是每个成员按天分页的极简大纲笔记。节点可以引用一�
 
 ## 不在范围内
 
-- 行内格式、图片。隐藏或归档已完成节点；完成父节点不影响其子节点。
+- 行内格式、图片、给网址以外的文字挂链接、YouTube 与 X 以外的嵌入、移动端嵌入。隐藏或归档已完成节点；完成父节点不影响其子节点。
 - 移到明天或指定日期；待办池；未完成内容自动顺延。
 - 他人光标与在场状态、按页面主人限制编辑。
 - Agent 读写 Today；原生 iOS 在加密工作区中的 Today 读写（随原生端 E2EE 一并支持）。
@@ -264,3 +277,7 @@ Today 是每个成员按天分页的极简大纲笔记。节点可以引用一�
 - 跨日期移动与联动撤销：`packages/shared/src/today-outline.ts`（`moveTodayNodesBetweenPages`、`createTodayLinkedHistory`）、
   `packages/components/src/components/today/editor/today-editor-controller.ts`；由 `packages/shared/tests/today-outline.test.ts`
   与 `packages/components/tests/today-editor.test.ts`（"Today move between days"、"Today moves between days"）验证
+- 链接与嵌入：`packages/components/src/components/today/today-links.ts`（识别）、`today-links-view.tsx`、
+  `editor/link-highlights.ts`；Electron 的 frame 策略与 YouTube 来源头：`apps/electron/src/main/embed-frames-core.ts`、
+  `apps/electron/src/renderer/index.html`（`frame-src`）。由 `packages/components/tests/today-links.test.ts`、
+  `packages/components/tests/today-editor.test.ts`（"Today links and embeds"）与 `apps/electron/src/main/embed-frames.test.mjs` 验证。

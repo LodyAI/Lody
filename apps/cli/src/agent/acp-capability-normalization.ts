@@ -7,7 +7,10 @@ import {
   type AcpConfigOptionSummary,
   type SessionGoalAction,
 } from '@lody/shared';
-import type { SessionConfigOption, SessionConfigSelectGroup } from '@agentclientprotocol/sdk';
+import type {
+  SessionConfigOption,
+  SessionConfigSelectGroup,
+} from '@/agent/drivers/protocol-driver';
 import { z } from 'zod';
 import { filterAcpConfigOptions } from '@/agent/acp-config-option-filter';
 import { getAntigravityQuotaCapability } from './antigravity-quota';
@@ -120,6 +123,13 @@ const zSessionAvailableCommands = z.object({
       z.object({
         name: z.string(),
         description: z.string().nullish(),
+        kind: z.enum(['command', 'skill']).nullish(),
+        inputHint: z.string().nullish(),
+        input: z
+          .object({
+            hint: z.string().nullish(),
+          })
+          .nullish(),
       })
     )
     .nullish(),
@@ -151,10 +161,15 @@ export function readSessionAvailableCommands(
   if (!parsed.success || parsed.data.availableCommands == null) {
     return undefined;
   }
-  return parsed.data.availableCommands.map((command) => ({
-    name: command.name,
-    description: command.description ?? undefined,
-  }));
+  return parsed.data.availableCommands.map((command) => {
+    const hint = command.inputHint ?? command.input?.hint ?? undefined;
+    return {
+      name: command.name,
+      ...(command.description != null ? { description: command.description } : {}),
+      ...(command.kind ? { kind: command.kind } : {}),
+      ...(hint ? { inputHint: hint } : {}),
+    };
+  });
 }
 
 type AcpSessionCapabilitiesResponse = {

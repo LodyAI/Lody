@@ -468,6 +468,11 @@ export type WorkspaceRuntime = {
     args: import('@lody/shared').SessionForkSpec,
     options?: { timeoutMs?: number }
   ) => Promise<import('@lody/shared').SessionForkResponse | null>;
+  requestSessionGenerateTitle: (
+    machineId: MachineId,
+    args: import('@lody/shared').SessionGenerateTitleSpec,
+    options?: { timeoutMs?: number }
+  ) => Promise<import('@lody/shared').SessionGenerateTitleResponse | null>;
   requestSessionEditAndResend: (
     machineId: MachineId,
     args: import('@lody/shared').SessionEditAndResendSpec,

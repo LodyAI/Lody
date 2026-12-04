@@ -2145,4 +2145,194 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
       randomSpy.mockRestore();
     }
   });
+
+  it('starts, purges, pauses before token close, resumes, and skips RoostRemoteReadSync on encrypted workspaces', async () => {
+    const workspaceId = 'workspace-roost-remote-lifecycle' as WorkspaceId;
+    const machineId = 'machine-local' as MachineId;
+    const remoteSessionId = 'sess-remote-1' as SessionId;
+    let observerCallback: ((event: Record<string, unknown>) => void) | undefined;
+    const repo = {
+      destroy: vi.fn(async () => {}),
+      addTransport: mocks.repoAddTransport,
+      removeTransport: mocks.repoRemoveTransport,
+      transportRooms: mocks.repoTransportRooms,
+      observeDocs: vi.fn((cb: (event: Record<string, unknown>) => void) => {
+        observerCallback = cb;
+        return { snapshot: [], unsubscribe: vi.fn() };
+      }),
+      listDocSync: vi.fn(() => []),
+      getDocMeta: vi.fn(async () => undefined),
+    } as unknown as LoroDocumentManager['repo'];
+
+    const manager = new LoroDocumentManager({
+      repo,
+      workspaceId,
+      userId: 'user-1',
+      metaSub: null,
+      logger: createSilentLogger(),
+      initialTransportStatus: 'connected',
+      remoteStreamsAttached: true,
+      presenceRuntime: await createCliPresenceRuntimeLegacy(workspaceId),
+      streamsTokens: testStreamsTokens,
+      sqliteRepoStore: await createCliSqliteRepoStore(workspaceId),
+      documentRemoteCursorStore: new InMemoryRemoteCursorStore(),
+    });
+    const events: string[] = [];
+    Object.assign(manager, {
+      remoteStreamsConfig: {
+        streamsBaseUrl: 'https://streams.invalid',
+        shardHostSuffix: undefined,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok-lifecycle'),
+      },
+      remoteStreamsTokens: {
+        legacy: {
+          close: async () => {
+            events.push('tokens-closed');
+          },
+        },
+      },
+    });
+    try {
+      manager.enableRoostCloudHistory(machineId);
+      const remoteSync = manager.getRoostRemoteReadSync();
+      expect(remoteSync).toBeDefined();
+      const purgeSpy = vi.spyOn(remoteSync!, 'purgeSession');
+      const closeSpy = vi.spyOn(remoteSync!, 'close').mockImplementation(async () => {
+        events.push('remote-read-closed');
+      });
+
+      const observedChanges: unknown[] = [];
+      const unsubscribeRemote = manager.subscribeRoostRemoteRead(remoteSessionId, (change) => {
+        observedChanges.push(change);
+      });
+
+      // Local-owned metadata churn and unchanged remote machineId patches must NOT over-trigger purgeSession.
+      observerCallback?.({
+        kind: 'doc-metadata',
+        docId: 'session-sess-local-1',
+        patch: { machineId, historyBackend: 'roost' },
+      });
+      expect(purgeSpy).toHaveBeenCalledTimes(1);
+      observerCallback?.({
+        kind: 'doc-metadata',
+        docId: 'session-sess-local-1',
+        patch: { latestUserMsgId: 'u-1', processingUserMsgId: 'u-1' },
+      });
+      expect(purgeSpy).toHaveBeenCalledTimes(1);
+
+      observerCallback?.({
+        kind: 'doc-metadata',
+        docId: `session-${remoteSessionId}`,
+        patch: { machineId: 'machine-remote-a', historyBackend: 'roost' },
+      });
+      expect(purgeSpy).toHaveBeenCalledTimes(1);
+      observerCallback?.({
+        kind: 'doc-metadata',
+        docId: `session-${remoteSessionId}`,
+        patch: { machineId: 'machine-remote-a', latestUserMsgId: 'u-remote-1' },
+      });
+      expect(purgeSpy).toHaveBeenCalledTimes(1);
+
+      // Actual remote ownership change and deletion trigger purgeSession.
+      observerCallback?.({
+        kind: 'doc-metadata',
+        docId: `session-${remoteSessionId}`,
+        patch: { machineId: 'machine-remote-b' },
+      });
+      expect(purgeSpy).toHaveBeenCalledTimes(2);
+      expect(purgeSpy).toHaveBeenLastCalledWith(remoteSessionId);
+
+      observerCallback?.({
+        kind: 'doc-existence-changed',
+        docId: `session-${remoteSessionId}`,
+        from: 'active',
+        to: 'deleted',
+      });
+      expect(purgeSpy).toHaveBeenCalledTimes(3);
+      expect(purgeSpy).toHaveBeenLastCalledWith(remoteSessionId);
+
+      await manager.detachRemoteStreamsTransport();
+      expect(manager.getRoostRemoteReadSync()).toBeUndefined();
+      expect(events).toEqual(['remote-read-closed', 'tokens-closed']);
+
+      // Deletion arriving while paused is queued and replayed on resume, and active
+      // subscribeRoostRemoteRead listeners automatically re-attach to the new instance.
+      const queuedPurgeSession = 'sess-remote-queued-purge' as SessionId;
+      observerCallback?.({
+        kind: 'doc-existence-changed',
+        docId: `session-${queuedPurgeSession}`,
+        from: 'active',
+        to: 'deleted',
+      });
+
+      const resumedPurged: SessionId[] = [];
+      const resumedSubscribed: SessionId[] = [];
+      const resumedFakeRemoteSync = {
+        purgeSession: (id: SessionId) => {
+          resumedPurged.push(id);
+        },
+        subscribe: (id: SessionId, _listener: unknown) => {
+          resumedSubscribed.push(id);
+          return () => {};
+        },
+        close: async () => {},
+      };
+      const roostState = (
+        manager as unknown as {
+          roostCloudHistory?: { createRemoteReadSync?: () => unknown };
+          remoteStreamsAttached: boolean;
+          startRoostCloudHistory: () => void;
+        }
+      ).roostCloudHistory!;
+      roostState.createRemoteReadSync = () => resumedFakeRemoteSync;
+      Object.assign(manager, {
+        remoteStreamsAttached: true,
+        remoteStreamsConfig: {
+          streamsBaseUrl: 'https://streams.invalid',
+          shardHostSuffix: undefined,
+          webSocketEnabled: false,
+          auth: () => Effect.succeed('tok-lifecycle-resumed'),
+        },
+      });
+      (manager as unknown as { startRoostCloudHistory: () => void }).startRoostCloudHistory();
+
+      expect(manager.getRoostRemoteReadSync()).toBe(resumedFakeRemoteSync);
+      expect(resumedPurged).toEqual([queuedPurgeSession]);
+      expect(resumedSubscribed).toEqual([remoteSessionId]);
+      expect(observedChanges).toEqual([{ kind: 'structure' }]);
+
+      unsubscribeRemote();
+      closeSpy.mockRestore();
+      purgeSpy.mockRestore();
+    } finally {
+      await manager.cleanUp({ fast: true });
+    }
+
+    // Encrypted workspaces never start plaintext RoostRemoteReadSync.
+    const encryptedManager = new LoroDocumentManager({
+      repo,
+      workspaceId: 'workspace-roost-remote-e2ee' as WorkspaceId,
+      userId: 'user-1',
+      metaSub: null,
+      logger: createSilentLogger(),
+      initialTransportStatus: 'connected',
+      remoteStreamsAttached: true,
+      presenceRuntime: await createCliPresenceRuntimeLegacy(
+        'workspace-roost-remote-e2ee' as WorkspaceId
+      ),
+      streamsTokens: testStreamsTokens,
+      encryptedWorkspace: {
+        close: async () => {},
+      } as never,
+      sqliteRepoStore: await createCliSqliteRepoStore('workspace-roost-remote-e2ee' as WorkspaceId),
+      documentRemoteCursorStore: new InMemoryRemoteCursorStore(),
+    });
+    try {
+      encryptedManager.enableRoostCloudHistory(machineId);
+      expect(encryptedManager.getRoostRemoteReadSync()).toBeUndefined();
+    } finally {
+      await encryptedManager.cleanUp({ fast: true });
+    }
+  });
 });

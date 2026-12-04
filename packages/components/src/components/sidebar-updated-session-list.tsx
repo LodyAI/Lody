@@ -95,6 +95,7 @@ import {
   SidebarRowEndSlot,
   SidebarListSkeleton,
   SidebarSectionHeader,
+  SIDEBAR_STICKY_SECTION_HEADER_CLASS,
   summarizeSidebarGroupActivity,
   withSessionSendStates,
   SidebarSessionTitleText,
@@ -146,7 +147,7 @@ import type {
 import type { SessionListPullRequestOpen, SessionListRowOwner } from '@/components/session-list';
 import type { SessionSharingState } from '@/lib/session-sharing';
 import {
-  RenameSessionDialogView,
+  RenameSessionDialog,
   type RenameSessionDialogTarget,
 } from '@/components/sessions/rename-session-dialog';
 import { copyTextToClipboard } from '@/lib/clipboard';
@@ -763,10 +764,12 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
           return {
             overflows: updatedBucketOverflowsPreview(bucket.items),
             nodes: EMPTY_TREE_NODES,
-            // A folded bucket still says whether anything inside needs the user.
-            collapsedActivity: summarizeSidebarGroupActivity(
-              withSessionSendStates(bucket.items, (item) => item.id, sendStates)
-            ),
+            collapsedActivity:
+              bucket.key === 'all' || bucket.key === 'focus'
+                ? summarizeSidebarGroupActivity(
+                    withSessionSendStates(bucket.items, (item) => item.id, sendStates)
+                  )
+                : null,
           };
         }
         return {
@@ -940,18 +943,20 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
             >
               {/* Same shared section header as Workspace mode, so section labels
                   read identically (13px medium) across organize modes. */}
-              {(renderHeader ?? identityHeader)(
-                <SidebarSectionHeader
-                  label={headerLabel}
-                  collapsed={collapsed}
-                  activity={collapsedActivity}
-                  menu={bucketHeaderMenu}
-                  action={bucketHeaderAction}
-                  isMobile={isMobile}
-                  toggleLabel={toggleBucketLabel}
-                  onToggleCollapsed={canToggleBucket ? handleToggle : undefined}
-                />
-              )}
+              <div className={SIDEBAR_STICKY_SECTION_HEADER_CLASS}>
+                {(renderHeader ?? identityHeader)(
+                  <SidebarSectionHeader
+                    label={headerLabel}
+                    collapsed={collapsed}
+                    activity={collapsedActivity}
+                    menu={bucketHeaderMenu}
+                    action={bucketHeaderAction}
+                    isMobile={isMobile}
+                    toggleLabel={toggleBucketLabel}
+                    onToggleCollapsed={canToggleBucket ? handleToggle : undefined}
+                  />
+                )}
+              </div>
               {!collapsed ? (
                 <div
                   ref={pinDrag?.rowsRef}
@@ -1095,7 +1100,7 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
             </div>
           );
         })}
-        <RenameSessionDialogView
+        <RenameSessionDialog
           target={renameTarget}
           onClose={() => setRenameTarget(null)}
           onRename={(sessionId, nextTitle) => onRenameItem?.(sessionId, nextTitle)}
@@ -1548,6 +1553,7 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
                   {showMergeablePill ? <SessionMergeablePill /> : null}
                   <SessionRowWorktreeIndicator
                     isWorktree={item.kind === 'local' && item.isWorktree}
+                    atEnd={!showPr && !snoozeCountdown}
                   />
                   {showPr ? (
                     <SessionPrIcon compact prStatus={prStatus} prCiState={item.prCiState} />

@@ -99,6 +99,7 @@ import {
   Plus,
   Search,
   Share2,
+  SlidersHorizontal,
   SquareArrowOutUpRight,
   Timer,
   Trash2,
@@ -201,6 +202,8 @@ import {
   type WorkspaceId,
   type SessionPullRequestView,
   type SessionPullRequestLinkListItem,
+  isHumanOrLegacyMessageAuthor,
+  readMessageAuthor,
   resolveSessionPullRequestLinkList,
 } from '@lody/shared';
 import { encryptedRemoteEditAndResendAvailable } from '../../lib/encrypted-machine-controls';
@@ -230,10 +233,6 @@ import { useMachineOnlineStatus } from '@/hooks/use-machine-online-status';
 import { useDelayedFlag } from '@/hooks/use-delayed-flag';
 import { resolveSessionStatusStripState } from './session-status-strip';
 import { isSyncingRoomSyncState } from '@/lib/room-sync-state';
-import {
-  resolveSessionConversationPreparationState,
-  type SessionConversationPreparationState,
-} from '@/lib/session-conversation-preparation';
 import { useAtomValue, useSetAtom, useStore } from 'jotai';
 import {
   clearSessionPrMergeStatus,
@@ -480,6 +479,10 @@ import {
   countUserTurns,
   resolveLastAssistantTurnIds,
 } from '@/lib/conversation-view';
+import {
+  useOptimisticForkChatSurface,
+  useOptimisticForkRecord,
+} from '@/hooks/use-optimistic-session-fork';
 import {
   latestGoalFromFacts,
   latestProposedPlanFromFacts,
@@ -840,6 +843,33 @@ const styles = stylex.create({
     fontSize: themeFontSize.xs,
     lineHeight: themeLineHeight.xs,
     color: themeColors.mutedForeground,
+  },
+  optimisticForkErrorBanner: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: themeSpace[2],
+    marginBottom: themeSpace[2],
+    paddingBlock: themeSpace[2],
+    paddingInline: themeSpace[3],
+    borderRadius: sharedRadius.large,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'hsl(var(--destructive) / 0.35)',
+    backgroundColor: 'hsl(var(--destructive) / 0.08)',
+    fontSize: themeFontSize.xs,
+    lineHeight: themeLineHeight.xs,
+    color: 'hsl(var(--destructive))',
+  },
+  optimisticForkErrorText: {
+    minWidth: 0,
+    flex: '1 1 0%',
+  },
+  optimisticForkErrorActions: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: themeSpace[1.5],
+    flexShrink: 0,
   },
   headerPills: {
     display: {
@@ -1898,7 +1928,7 @@ export function SessionHeaderMenu({
 
           {continuationTweaks && (
             <Menu.Submenu>
-              <Menu.SubmenuTrigger>
+              <Menu.SubmenuTrigger icon={SlidersHorizontal}>
                 {t('sessions.continuation.tweaks.title', '自动化设置')}
               </Menu.SubmenuTrigger>
               <Menu.Content xstyle={themeStyles.glyph}>{continuationTweaks}</Menu.Content>
@@ -2509,10 +2539,8 @@ export interface SessionChatInterfaceProps {
   forkingAssistantMessageId?: string | null;
   /** Opens another session from an in-conversation link (e.g. a fork's origin). */
   onNavigateSession?: (target: SessionNavigationTarget) => void;
-  /** Signals when this mounted conversation surface has loaded durable history. */
-  onConversationPrepared?: () => void;
-  /** Signals a terminal failure while preparing this conversation surface. */
-  onConversationPrepareError?: () => void;
+  onRetryOptimisticFork?: (targetSessionId: SessionId) => void;
+  onDismissOptimisticFork?: (targetSessionId: SessionId) => void;
 }
 
 function SpinningLoaderIcon({ className }: { className?: string }) {
@@ -2658,8 +2686,8 @@ export const SessionChatInterface = memo(
       onForkWorktreeMenuOpen,
       forkingAssistantMessageId,
       onNavigateSession,
-      onConversationPrepared,
-      onConversationPrepareError,
+      onRetryOptimisticFork,
+      onDismissOptimisticFork,
     },
     ref
   ) {
@@ -2829,9 +2857,11 @@ export const SessionChatInterface = memo(
       pendingRemoteHtmlFile?.sessionId === session.id ? pendingRemoteHtmlFile.fileName : null;
     // Set by the confirm action so the dialog's close does not also count as a deny.
     const remotePortAllowedRef = useRef(false);
+    const optimisticFork = useOptimisticForkRecord(session.id);
+    const isOptimisticForkRequesting = optimisticFork?.status.kind === 'requesting';
     const {
       doc: sessionDoc,
-      history: conversationView,
+      history: rawConversationView,
       addHistory: addSessionHistory,
       pushMessageQueue,
       saveMessageQueueEdit,
@@ -2845,9 +2875,21 @@ export const SessionChatInterface = memo(
       syncState: sessionDocSyncState,
       historySync,
     } = useSessionDoc(session.id, {
-      enabled: !hideMessageArea,
-      syncEnabled: !hideMessageArea && syncEnabled,
+      enabled: !hideMessageArea && !isOptimisticForkRequesting,
+      syncEnabled: !hideMessageArea && !isOptimisticForkRequesting && syncEnabled,
     });
+    const forkSurface = useOptimisticForkChatSurface({
+      sessionId: session.id,
+      runtime,
+      optimisticFork,
+      rawConversationView,
+      sessionDoc,
+      sessionDocReady,
+      sessionDocSyncState,
+      t,
+    });
+    const conversationView = forkSurface.conversationView;
+    const effectiveDocReady = forkSurface.effectiveDocReady;
     // History is read through the conversation view: the hydrated tail (which
     // always reaches the latest user turn) for every "latest turn" reader, the
     // index for counts and timing, and the per-turn fact table for the few
@@ -2883,7 +2925,7 @@ export const SessionChatInterface = memo(
       history: conversationView,
       config: durableConversationConfig,
       sourceFence: durableConversationSourceFence,
-      documentReady: sessionDocReady,
+      documentReady: effectiveDocReady,
     });
     // Runtime attribution needs turn identity, which the index already has;
     // waiting for bodies would temporarily revive the turn's old Plan request.
@@ -2928,7 +2970,7 @@ export const SessionChatInterface = memo(
       selectConfigOption: handleConfigOptionChange,
       captureForSend: captureRunConfigForSend,
     } = useAcpSessionConfigSelectionState({
-      enabled: !hideMessageArea && (sessionDocReady || hasPendingConfig),
+      enabled: !hideMessageArea && (effectiveDocReady || hasPendingConfig),
       targetKey: sessionRunConfigTargetKey,
       preferenceRevision: sessionConversationConfigRevision,
       preferences: sessionConfigPreferences,
@@ -3538,42 +3580,10 @@ export const SessionChatInterface = memo(
     );
 
     const sessionHistoryLength = conversationView?.turnCount ?? 0;
-    const conversationPreparationSignalRef = useRef<SessionConversationPreparationState | null>(
-      null
-    );
-    useEffect(() => {
-      if (!onConversationPrepared && !onConversationPrepareError) {
-        conversationPreparationSignalRef.current = null;
-        return;
-      }
-      const preparationState = resolveSessionConversationPreparationState({
-        docReady: sessionDocReady,
-        historyLength: sessionHistoryLength,
-        syncState: sessionDocSyncState,
-      });
-      if (
-        preparationState === 'waiting' ||
-        conversationPreparationSignalRef.current === preparationState
-      ) {
-        return;
-      }
-      conversationPreparationSignalRef.current = preparationState;
-      if (preparationState === 'ready') {
-        onConversationPrepared?.();
-        return;
-      }
-      onConversationPrepareError?.();
-    }, [
-      onConversationPrepareError,
-      onConversationPrepared,
-      sessionDocReady,
-      sessionDocSyncState,
-      sessionHistoryLength,
-    ]);
     const isEmptyConversation = useMemo(() => {
-      if (!sessionDocReady) return false;
+      if (!effectiveDocReady) return false;
       return sessionHistoryLength === 0;
-    }, [sessionHistoryLength, sessionDocReady]);
+    }, [effectiveDocReady, sessionHistoryLength]);
 
     const shouldShowTitleLoading = isEmptyConversation && !sessionDocSynced;
     // The header spinner only means "actively catching up". Degraded states
@@ -3596,10 +3606,10 @@ export const SessionChatInterface = memo(
     if (sessionDocSyncState === 'synced') contentCaughtUpRef.current.caughtUp = true;
     const contentSyncState = useDisplayedContentSyncState(
       resolveSessionContentSyncState({
-        docReady: sessionDocReady,
+        docReady: effectiveDocReady,
         historyLength: sessionHistoryLength,
-        syncState: sessionDocSyncState,
-        hasCaughtUp: contentCaughtUpRef.current.caughtUp,
+        syncState: forkSurface.isShowingPreview ? 'synced' : sessionDocSyncState,
+        hasCaughtUp: contentCaughtUpRef.current.caughtUp || forkSurface.isShowingPreview,
         knownToHaveMessages: session.lastMessageAt != null,
       })
     );
@@ -3992,17 +4002,23 @@ export const SessionChatInterface = memo(
     // Faces only when someone else has queued here; one sender needs no column.
     const showQueueSenderAvatars =
       isMultiMember &&
-      messageQueue.some((item) => Boolean(item.userId) && item.userId !== queuedEditorUserId);
+      messageQueue.some(
+        (item) =>
+          Boolean(item.userId) &&
+          item.userId !== queuedEditorUserId &&
+          isHumanOrLegacyMessageAuthor(item.author)
+      );
     const renderQueueSenderAvatar = useMemo(
       () =>
         showQueueSenderAvatars
-          ? (item: MessageQueueItem) => (
-              <QueueSenderAvatar
-                userId={item.userId}
-                userName={item.userName}
-                workspaceId={workspaceId as WorkspaceId | null}
-              />
-            )
+          ? (item: MessageQueueItem) =>
+              isHumanOrLegacyMessageAuthor(item.author) ? (
+                <QueueSenderAvatar
+                  userId={item.userId}
+                  userName={item.userName}
+                  workspaceId={workspaceId as WorkspaceId | null}
+                />
+              ) : null
           : undefined,
       [showQueueSenderAvatars, workspaceId]
     );
@@ -5020,7 +5036,9 @@ export const SessionChatInterface = memo(
       permissionSessionHistory
     );
     const agentActivityLabel =
-      initStatusLabel && !isEmptyConversation
+      forkSurface.isWaitingForSend
+        ? t('sessions.forkFinishing', 'Finishing fork…')
+        : initStatusLabel && !isEmptyConversation
         ? initStatusLabel
         : isSessionActive
           ? isAwaitingQuestion
@@ -5573,7 +5591,7 @@ export const SessionChatInterface = memo(
       ]
     );
 
-    const dispatchInputBlocks = useCallback(
+    const dispatchInputBlocksCore = useCallback(
       async function dispatchWithMcpGuard(
         inputBlocks: SessionInputBlock[],
         options?: DispatchInputBlocksOptions
@@ -5609,6 +5627,23 @@ export const SessionChatInterface = memo(
         session.id,
         t,
       ]
+    );
+    const dispatchInputBlocksCoreRef = useRef(dispatchInputBlocksCore);
+    dispatchInputBlocksCoreRef.current = dispatchInputBlocksCore;
+
+    const dispatchInputBlocks = useCallback(
+      async (
+        inputBlocks: SessionInputBlock[],
+        options?: DispatchInputBlocksOptions
+      ): Promise<boolean> => {
+        if (optimisticFork) {
+          const ready = await forkSurface.gateSend();
+          if (!ready) return false;
+          return await dispatchInputBlocksCoreRef.current(inputBlocks, options);
+        }
+        return await dispatchInputBlocksCore(inputBlocks, options);
+      },
+      [dispatchInputBlocksCore, forkSurface.gateSend, optimisticFork]
     );
 
     useEffect(() => () => toast.dismiss(`mcp-defaults:${session.id}`), [session.id]);
@@ -7128,8 +7163,13 @@ export const SessionChatInterface = memo(
           // Stop's cancellation receipt stays final. An explicit resend owns a
           // distinct, stable id so retries cannot revive or duplicate the old input.
           const userTurnId = item.paused ? `queue-resend:${originalTurnId}` : originalTurnId;
+          const queuedAuthor = !item.paused ? readMessageAuthor(item.author) : undefined;
           const { entry } = await addSessionHistory(
-            { ...pendingHistoryEntry, id: userTurnId },
+            {
+              ...pendingHistoryEntry,
+              id: userTurnId,
+              ...(queuedAuthor ? { author: queuedAuthor } : {}),
+            },
             guide && targetTurnId ? { guideExpectedTurnId: targetTurnId } : { dispatch: true }
           );
           await removeMessageQueueItem(item.$cid);
@@ -8473,6 +8513,34 @@ export const SessionChatInterface = memo(
                         />
                       ) : null}
                       <MessageSelectionToolbar selection={shareSelection} />
+                      {forkSurface.failedErrorMessage !== null ? (
+                        <div role="alert" {...stylex.props(styles.optimisticForkErrorBanner)}>
+                          <span {...stylex.props(styles.optimisticForkErrorText)}>
+                            {forkSurface.failedErrorMessage ||
+                              t('sessions.forkFailed', 'Unable to fork session')}
+                          </span>
+                          <div {...stylex.props(styles.optimisticForkErrorActions)}>
+                            {onRetryOptimisticFork ? (
+                              <Button
+                                variant="secondary"
+                                size="small"
+                                onClick={() => onRetryOptimisticFork(session.id)}
+                              >
+                                {t('common.retry', 'Retry')}
+                              </Button>
+                            ) : null}
+                            {onDismissOptimisticFork ? (
+                              <Button
+                                variant="ghost"
+                                size="small"
+                                onClick={() => onDismissOptimisticFork(session.id)}
+                              >
+                                {t('common.close', 'Close')}
+                              </Button>
+                            ) : null}
+                          </div>
+                        </div>
+                      ) : null}
                       <div
                         {...stylex.props(
                           styles.composerContents,
@@ -8530,7 +8598,7 @@ export const SessionChatInterface = memo(
                                     sessionConversationSourceFence.currentTurnKey,
                                   durableAgentRoleKnownTurnKeys:
                                     sessionConversationSourceFence.knownTurnKeys,
-                                  durableAgentRoleReady: sessionDocReady || hasPendingConfig,
+                                  durableAgentRoleReady: effectiveDocReady || hasPendingConfig,
                                   runConfigHasUserEdits: sessionRunConfigHasUserEdits,
                                   modeOptions,
                                   modelOptions,

@@ -14,4 +14,9 @@ export const sidebar = stylex.defineVars({
   faintText: 'hsl(var(--sidebar-foreground-muted) / 0.7)',
   hoverFill: 'hsl(var(--sidebar-hover))',
   selectedFill: 'hsl(var(--sidebar-selection))',
+  /**
+   * A top-level section header's height. It is also where subsection headers
+   * pin (`SIDEBAR_STICKY_SUBSECTION_HEADER_CLASS`), so the two never drift.
+   */
+  sectionHeaderHeight: '26px',
 });

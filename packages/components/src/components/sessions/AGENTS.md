@@ -50,13 +50,7 @@ Read parent rules and linked context.
   (`fromPageContent`) never opens private LAN; only the address bar may.
 - Preload one bounded frame after live confirmation; require atomic moves, no
   polling, and cleanup safe after Browser takeover.
-- Static HTML requires policy-owned `srcdoc`. Scripts follow
-  `getExecutableHtmlPreviewSupport()` plus `scriptsOptedIn` via
-  `useManagedPreviewFrame` only (see sessions-browser.md); else use
-  navigation-stripped HTML with an empty sandbox.
-  The only other executable frame is the consented desktop direct preview in
-  `local-html-preview.tsx` (same doc).
-  Paged HTML may open from disk after consent. Never render partial text; static frames die with their tab.
+- Static HTML uses policy-owned `srcdoc`; scripts follow `getExecutableHtmlPreviewSupport()` plus `scriptsOptedIn` via `useManagedPreviewFrame`, or consented desktop `local-html-preview.tsx` (see sessions-browser.md). Never render partial text; frames die with their tab.
 - Encrypted remote preview controls require the existing protected feature host
   and verified write role; never fall back to ordinary preview proofs. Explain
   that page bytes pass through the tunnel service as plaintext.
@@ -70,6 +64,7 @@ Read parent rules and linked context.
   with the original error and React component stacks.
 - Read receipts require per-surface `isVisible`, foreground and interaction; not mounting alone.
 - Every user management action uses `useSessionActions`; its shared guard checks current Repo metadata for every affected target before side effects, including contained/opened sessions.
+- `RenameSessionDialog` mounts zero hooks or presence subscriptions when closed (`target == null`), keeps AI title regeneration draft-only until explicit Save, treats unknown presence as non-offline, and fences/cancels in-flight generation on edit, dismiss, or target switch.
 - Read-only sessions require authoritative root grants matching the current Meta machine. Mount only the independent reader, preserving preferences, Markdown and references. Never expose machine controls or management. [Boundary](../../../../../specs/session-access.md).
 - Window-top history headers reuse the shared drag-region helper and exempt interactive controls, so workspace drag strips cannot cover their buttons.
 - Keep question drafts on navigation and IME Enter; show failures.
@@ -80,6 +75,7 @@ Read parent rules and linked context.
   `useSessionAcpSelectorContext()`; never recompute options in the composer.
 - Rendering changes mostly belong in `../ai-gui/view.tsx`; conversation `VList`
   is vertical-only; wide content owns its scroller.
+- Optimistic forks live in `optimisticForkRegistryAtom` (`use-optimistic-session-fork.ts`): wait on both `docReady` and `metaReady`, abort Send Gate on unmount, and mint fresh IDs on worktree-saga retries.
 
 ## [Run config and Agent Roles](../../../../../.agents/docs/sessions-run-config.md)
 

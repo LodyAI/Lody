@@ -9,9 +9,7 @@ import { sessionLiveStatusAtomFamily } from '@/atoms/presence';
 import { useElectronCliDaemon } from '@/hooks/use-electron-cli-daemon';
 import { createElectronTerminalChannel } from './terminal/electron-terminal-channel';
 
-/* Lazy so the xterm/local-terminal graph (~878KB) stays out of the boot chunk:
-   the dock is Electron-only and gated below, so web and mobile never fetch it,
-   and even on Electron it loads only when the host first mounts. */
+/* Keep xterm out of the boot chunk and browser-only workspaces. */
 const TerminalDock = lazy(() =>
   import('./terminal/terminal-dock').then((module) => ({ default: module.TerminalDock }))
 );

@@ -2,6 +2,10 @@ import { describe, expect, it } from 'vitest';
 import { Loro } from 'loro-crdt';
 import { createLoroSessionData, type SessionId, type SessionTurn } from '@lody/shared/session-data';
 import { assistantOutputPreview, assistantOutputText } from '@/orchestration/coordinator-model';
+import {
+  HISTORY_OUTPUT_PREVIEW_MAX_BYTES,
+  historyOperationCompletion,
+} from '@/orchestration/output-preview';
 import { buildSessionHistoryForReader, readSessionHistoryTurn } from './session-history-handler';
 
 // The production composition (`pageVisibleTranscript` + the real transcript
@@ -221,6 +225,136 @@ describe('MCP session_history production composition', () => {
       expect.objectContaining({ text: 'secon', truncated: true, originalChars: 18 }),
     ]);
   });
+
+  it('pages a real Roost backend backward and forward with cursor v2, byte-cap trim, and failure notices', async () => {
+    const [
+      { mkdtemp, rm },
+      { tmpdir },
+      { join },
+      { installRoostNodeSessionBackend },
+      { createSessionBackend },
+      { SessionDocument },
+      { LoroRepo },
+      { getSessionRoomId, SessionStatusFactory },
+    ] = await Promise.all([
+      import('node:fs/promises'),
+      import('node:os'),
+      import('node:path'),
+      import('../session/roost-node-session'),
+      import('../session/session-backend'),
+      import('../lib/loro/doc'),
+      import('loro-repo'),
+      import('@lody/shared'),
+    ]);
+    const directory = await mkdtemp(join(tmpdir(), 'lody-mcp-roost-cursor-v2-'));
+    const roostSessionId = 'synthetic-roost-mcp' as SessionId;
+    installRoostNodeSessionBackend({ dbPath: join(directory, 'history.db') });
+    const repo = await LoroRepo.create({});
+    try {
+      await repo.upsertDocMeta(getSessionRoomId(roostSessionId), {
+        id: roostSessionId,
+        historyBackend: 'roost',
+        userId: 'test-user',
+        machineId: 'test-machine',
+        status: SessionStatusFactory.idle(),
+      });
+      const doc = new SessionDocument(repo, roostSessionId, async () => {});
+      doc.handle = await repo.openPersistedDoc(getSessionRoomId(roostSessionId));
+      doc.composeSessionData(doc.handle.doc, undefined, { historyBackend: 'roost' });
+      const backend = await createSessionBackend(doc, { historyBackend: 'roost' });
+
+      await backend.appendHistoryTurn({
+        id: 'ru-0',
+        role: 'user',
+        status: 'failed',
+        timestamp: '2026-01-01T00:00:00.000Z',
+        items: [{ type: 'text', text: TURN_TEXT }],
+        fileDiff: [],
+      });
+      await backend.appendHistoryTurn({
+        id: 'rn-0',
+        role: 'system',
+        timestamp: '2026-01-01T00:00:01.000Z',
+        items: [
+          {
+            type: 'system_notice',
+            name: 'chat_failed',
+            meta: {
+              reason: 'acp_upstream_api_error',
+              message: "You've hit your 5-hour limit · resets 6am (UTC)",
+            },
+          },
+        ],
+        fileDiff: [],
+      });
+      await backend.appendHistoryTurn({
+        id: 'ra-1',
+        role: 'assistant',
+        timestamp: '2026-01-01T00:00:02.000Z',
+        items: [{ type: 'text', text: TURN_TEXT }],
+        fileDiff: [],
+      });
+      await backend.appendHistoryTurn({
+        id: 'ra-2',
+        role: 'assistant',
+        timestamp: '2026-01-01T00:00:03.000Z',
+        items: [{ type: 'text', text: TURN_TEXT }],
+        fileDiff: [],
+      });
+      await backend.flushLocalWrites();
+
+      const back1 = await buildSessionHistoryForReader({
+        sessionId: roostSessionId,
+        history: backend.history,
+        limit: 10,
+        maxBytes: 128 * 1024,
+      });
+      expect(back1.items.map((item) => item.id)).toEqual(['ra-1', 'ra-2']);
+      expect(typeof back1.nextCursor).toBe('string');
+
+      const back2 = await buildSessionHistoryForReader({
+        sessionId: roostSessionId,
+        history: backend.history,
+        limit: 10,
+        cursor: back1.nextCursor,
+        maxBytes: 128 * 1024,
+      });
+      expect(back2.items).toEqual([
+        expect.objectContaining({
+          id: 'ru-0',
+          isError: true,
+          errorReason: 'usage_limit',
+        }),
+      ]);
+      expect(back2.nextCursor).toBeUndefined();
+
+      const fwd1 = await buildSessionHistoryForReader({
+        sessionId: roostSessionId,
+        history: backend.history,
+        limit: 2,
+        direction: 'forward',
+        maxBytes: 128 * 1024,
+      });
+      expect(fwd1.items.map((item) => item.id)).toEqual(['ru-0', 'ra-1']);
+      expect(fwd1.items[0]).toMatchObject({ isError: true, errorReason: 'usage_limit' });
+      expect(typeof fwd1.nextCursor).toBe('string');
+
+      const fwd2 = await buildSessionHistoryForReader({
+        sessionId: roostSessionId,
+        history: backend.history,
+        limit: 2,
+        direction: 'forward',
+        cursor: fwd1.nextCursor,
+        maxBytes: 128 * 1024,
+      });
+      expect(fwd2.items.map((item) => item.id)).toEqual(['ra-2']);
+
+      await doc.destroy({ preserveStatus: true });
+    } finally {
+      await repo.destroy();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('MCP session_history by turnId', () => {
@@ -259,7 +393,7 @@ describe('MCP session_history by turnId', () => {
 
   it('continues an Operation output preview with exactly the omitted text', async () => {
     const data = createLoroSessionData({ sessionId, doc: new Loro() });
-    const review = Array.from({ length: 400 }, (_, index) => `P${index} finding 🚀 detail.`).join(
+    const review = Array.from({ length: 1_500 }, (_, index) => `P${index} finding 🚀 detail.`).join(
       '\n'
     );
     await data.commands.appendTurn(reviewTurn(review));
@@ -371,5 +505,110 @@ describe('MCP session_history by turnId', () => {
         maxBytes: 128 * 1024,
       })
     ).rejects.toMatchObject({ code: 'TURN_NOT_FOUND', retryable: false });
+  });
+
+  it('keeps an ~11k-char mixed Chinese/code review untruncated in 8K-token preview while bounding its Loro history copy', async () => {
+    const chineseReview = Array.from(
+      { length: 220 },
+      (_, i) => `第${i}条评估：检查 \`deviceId\` 边界与 RCE 隔离策略，保持 local-first 可用性。`
+    ).join('\n');
+    expect(chineseReview.length).toBeGreaterThan(9_000);
+    expect(Buffer.byteLength(chineseReview, 'utf8')).toBeGreaterThan(16 * 1024);
+
+    const preview = assistantOutputPreview(
+      { items: [{ type: 'text', text: chineseReview }] },
+      { sessionId, turnId: 'assistant:cn-review' }
+    );
+    expect(preview).toEqual({ text: chineseReview });
+    expect(preview?.truncated).toBeUndefined();
+
+    const historyCopy = historyOperationCompletion({
+      type: 'result',
+      value: {
+        items: [
+          {
+            status: 'succeeded',
+            target: { sessionId, userTurnId: 'turn-cn' },
+            assistantTurnId: 'assistant:cn-review',
+            output: preview,
+          },
+        ],
+      },
+    });
+    if (historyCopy.type !== 'result') throw new Error('expected result');
+    const item = historyCopy.value.items[0];
+    if (item?.status !== 'succeeded' || !item.output) throw new Error('expected succeeded output');
+    expect(item.output.truncated).toBe(true);
+    expect(Buffer.byteLength(item.output.text, 'utf8')).toBeLessThanOrEqual(
+      HISTORY_OUTPUT_PREVIEW_MAX_BYTES
+    );
+  });
+
+  it('summarizes system operation_completion rows, trims by maxTokens, and formats compact text', async () => {
+    const doc = new Loro();
+    const data = createLoroSessionData({ sessionId, doc });
+    await data.commands.appendTurn({
+      id: 'sys-completion',
+      role: 'system',
+      timestamp: '2026-01-01T00:00:00.000Z',
+      items: [
+        {
+          type: 'operation_completion',
+          deliveryId: 'op:1',
+          operationId: 'op-review-1',
+          operationKind: 'session_create_many',
+          completion: {
+            type: 'result',
+            value: {
+              items: [
+                {
+                  status: 'succeeded',
+                  label: 'opus',
+                  target: { sessionId: 'child-1' as SessionId, userTurnId: 't1' },
+                  assistantTurnId: 'a1',
+                  output: { text: 'huge payload '.repeat(2_000) },
+                },
+              ],
+            },
+          },
+        },
+      ],
+      fileDiff: [],
+    });
+    await data.commands.appendTurn({
+      id: 'a-long-1',
+      role: 'assistant',
+      timestamp: '2026-01-01T00:01:00.000Z',
+      items: [{ type: 'text', text: '架构结论一：'.repeat(300) }],
+      fileDiff: [],
+    });
+    await data.commands.appendTurn({
+      id: 'a-long-2',
+      role: 'assistant',
+      timestamp: '2026-01-01T00:02:00.000Z',
+      items: [{ type: 'text', text: '架构结论二：'.repeat(300) }],
+      fileDiff: [],
+    });
+
+    const fullPage = await buildSessionHistoryForReader({
+      sessionId,
+      history: data.history,
+      limit: 10,
+      maxBytes: 128 * 1024,
+    });
+    const sysEntry = fullPage.items.find((item) => item.id === 'sys-completion');
+    expect(String(sysEntry?.text)).toContain('[operation_completion op-review-1');
+    expect(String(sysEntry?.text)).toContain('1 succeeded');
+    expect(String(sysEntry?.text)).not.toContain('huge payload');
+
+    const tokenCapped = await buildSessionHistoryForReader({
+      sessionId,
+      history: data.history,
+      limit: 10,
+      maxBytes: 128 * 1024,
+      maxTokens: 2_500,
+    });
+    expect(tokenCapped.items.map((item) => item.id)).toEqual(['a-long-2']);
+    expect(typeof tokenCapped.nextCursor).toBe('string');
   });
 });

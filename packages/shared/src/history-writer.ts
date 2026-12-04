@@ -27,6 +27,7 @@ import { applyRespondPermission } from './session-data/planner';
 import { createAgentHistoryWindow, type AgentHistoryTargets } from './history-agent-window';
 import {
   getOperationProgressTurnId,
+  isOperationProgressKind,
   planOperationProgress,
 } from './session-data/operation-progress';
 import type { HistoryAction } from './session-data/history-actions';
@@ -852,8 +853,7 @@ export function createHistoryWriter(doc: LoroDoc, readHistory?: () => readonly S
     },
     updateOperationProgress(action) {
       const { operation } = action;
-      if (operation.kind !== 'session_create' && operation.kind !== 'session_create_many')
-        return false;
+      if (!isOperationProgressKind(operation.kind)) return false;
       const id = getOperationProgressTurnId(operation.requesterSessionId, operation.operationId);
       const positions = progressPositions(id);
       const previous = positions.map((index) => {

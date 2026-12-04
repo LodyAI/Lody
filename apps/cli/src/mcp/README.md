@@ -82,7 +82,7 @@ The same path covers Session/catalog, Schedule, automation, preview and upload
 tools. Skills keep their existing resource-loading path.
 
 The help rule is one owner-approved sentence, `LODY_HELP_INSTRUCTIONS`: read help before
-first using a command in `LODY_HELP_FIRST_COMMANDS` (create, chat, automation) in a
+first using a command in `LODY_HELP_FIRST_COMMANDS` (create, automation) in a
 conversation, and read other commands' help on demand. It appears in the server
 instructions and in the reminder that only the first prompt of an ACP session carries;
 tool descriptions do not repeat it. This is an agent instruction, not a persisted
@@ -157,7 +157,8 @@ annotations. `lody-mcp-server.test.ts` guards the exact published names and the 
 
 The built-in `lody` server publishes the
 [Skills extension](https://skills.extensions.modelcontextprotocol.io/) from
-[one bundled catalog](skills/automations.ts). `skills/list` and `skills/get` return
+[one bundled catalog](skills/server.ts) covering `lody-automations`, `genui`, and `lody`.
+`skills/list` and `skills/get` return
 frontmatter and complete file manifests with SHA-256 digests and UTF-8 byte lengths.
 `resources/read` returns individual files. The App's modern HTTP handler advertises
 the extension through `server/discover`.
@@ -168,6 +169,8 @@ the extension through `server/discover`.
 | Manifest construction          | [Bundle construction](skills/catalog.ts)              | Parses SKILL.md frontmatter and hashes the exact resource bytes                   |
 | Automation workflow            | [Automations skill](skills/lody-automations/SKILL.md) | Routes conditions, settings and inspection to focused references                  |
 | Exact API parameters           | [Automation bundle](skills/automations.ts)            | Generates JSON Schema resources from the executing shared schemas                 |
+| Generative UI                  | [GenUI bundle](skills/genui.ts)                       | Bundles interactive `genui` authoring guide and control references                |
+| Lody user guide                | [Lody bundle](skills/lody.ts)                         | Mirrors `skills/skills/lody/` via `pnpm --filter lody run sync:lody-skill`        |
 
 The MCP host discovers entries through `skills/list`, exposes names and descriptions
 in its native skill catalog, and uses its skill-loading path to verify and activate
@@ -281,13 +284,13 @@ guide through help, with field descriptions on single-create inputs, batch defau
 items. The guide explains target/configuration precedence, omitted-context
 behavior, code bases, file visibility and context transfer before dispatch.
 
-| Selection                                                   | Directory and code effect                                                                                                                                                  |
-| ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `useCurrentSessionAsParent=true`                            | A same-machine Tab shares the current workspace, including its existing worktree and uncommitted files. No `workContext` or nested Tab is allowed.                         |
-| `false`, `workContext.kind=local`, `worktree` omitted/false | Uses the registered project's original directory on the target machine. It does not select a session-owned worktree; an explicit branch can switch the original directory. |
-| `false`, `workContext.kind=local`, `worktree=true`          | Creates a separate worktree from the selected committed base; it does not copy uncommitted files.                                                                          |
-| `false`, `workContext.kind=github`                          | Creates a separate repository worktree on the target machine. Its preferred base is not the caller's current session branch; unavailable GitHub bases can fall back.       |
-| `false`, `workContext.kind=chat`                            | Uses a separate chat directory without a project.                                                                                                                          |
+| Selection                                                   | Directory and code effect                                                                                                                                                                            |
+| ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `useCurrentSessionAsParent=true`                            | A same-machine Tab shares the current workspace, including its existing worktree and uncommitted files. No `workContext` or nested Tab is allowed.                                                   |
+| `false`, `workContext.kind=local`, `worktree` omitted/false | Uses the registered project's original directory on the target machine. It does not select a session-owned worktree; an explicit branch can switch the original directory.                           |
+| `false`, `workContext.kind=local`, `worktree=true`          | Creates a separate worktree from the selected committed base; it does not copy uncommitted files.                                                                                                    |
+| `false`, `workContext.kind=github`                          | Creates a separate repository worktree on the target machine. Its base defaults to the repo default; an explicit non-`main`/`master` `branch` must exist on `origin` (otherwise `BRANCH_NOT_FOUND`). |
+| `false`, `workContext.kind=chat`                            | Uses a separate chat directory without a project.                                                                                                                                                    |
 
 Omitting `workContext` starts a plain chat for non-Role independent creation.
 Role creation has project-dependent defaults described by the tools: in particular,
@@ -310,6 +313,23 @@ No creation mode copies the caller's transcript. Agent-origin input identifies
 its source Session, and `lody_session_history` can supply additional authorized
 context. The caller should provide a self-contained task; single-create attachments
 transfer selected files rather than mounting or synchronizing the caller workspace.
+
+## Mid-turn Inbox visibility and read acknowledgement
+
+Session MCP tool execution attaches an `afterExecute` hook in `session-tool-router.ts`
+that runs once on the daemon side after the tool handler finishes (never duplicated across
+stdio-to-daemon IPC). When the calling Session has unclaimed finished Operations in
+`inbox_results`, non-error replies append a second text block (`[Lody Inbox] ...`)
+reporting factual unread counts and IDs without mutating `content[0].text` or adding
+workflow instructions. Advisory reads use a single non-retrying SQLite read and fail open
+on missing store, disabled Inbox, or `SQLITE_BUSY` so daemon tool calls never stall.
+
+Reading a finished Operation via `lody_operation(action: "get")`, or completely reading
+all succeeded assistant turns of an unclaimed Operation via `lody_session_history`
+(`inbox_read_turns` persists multi-target progress in SQLite), marks that unclaimed
+`inbox_results` row consumed before `afterExecute` runs. Read-receipt consumption is the
+sole permitted side effect of those read tools; claimed batches and durable `operations`
+snapshots remain untouched.
 See [session relations](../../../../specs/session-relations.md).
 
 ## Operation acceptance

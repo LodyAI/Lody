@@ -75,6 +75,7 @@ Cloud auth callbacks reject credential failures; undefined permits anonymous tra
 - Mirror's text-event optimization ships upstream in pinned `loro-mirror`; no local patch
   exists and no storage schema or write validation depends on it.
 - Subagent events must preserve run identity and root ownership.
+- External host inputs carry `kind: "external"` `author` metadata on queue and history rows.
 
 Missing-history acknowledgements are exact-ID receipts; only the serialized host watcher adds them. `isMissingHistoryUserTurn`
 reads the retained map and legacy scalar; new activation must not clear old acknowledgements.
@@ -98,7 +99,9 @@ Stopped queue rows retain paused drafts; explicit resends use new input identiti
   [file-index contracts](src/AGENTS.md#code-collab).
 - Daemon workflows gate on `MachineMeta.protocolCapabilities`, never CLI version.
   Missing means unsupported. Full-message schedules require v3 and `messageVersion: 1`;
-  explicit per-schedule `definition.mcpServerIds` requires v4.
+  explicit per-schedule `definition.mcpServerIds` requires v4; on-demand AI title
+  regeneration (`session/generate-title`) requires `sessionTitleRegeneration >= 1` and
+  uses E2EE policy `{ lane: 'write', scope: 'session' }`.
 - An ACP capability entry may carry the agent's advertised `authMethods`; absence means no probe
   has asked, and an empty list records that the agent advertises none. The same list is returned
   by a capability refresh. `methodId` on an authenticate `start` request is negotiated by

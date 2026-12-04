@@ -67,13 +67,29 @@ export async function createResourceDiscovery(args: {
   const synced = new Set<string>();
   const baselines = new Map<string | undefined, boolean>();
   const machineBaselines = new Map<MachineId, boolean>();
+  const localMachineFlockId = getMachineFlockDocId(workspaceId, auth.machineId);
   const deadline = performance.now() + (args.offline ? 0 : (args.initialCatalogWaitMs ?? 1_000));
+  const hasPersistedCatalog = (id: string | undefined): boolean => {
+    try {
+      return manager.hasPersistedCatalogRemoteState(id);
+    } catch {
+      return false;
+    }
+  };
   async function baseline(id: string | undefined) {
     if (!isDaemon || shouldSync || baselines.has(id)) return;
-    baselines.set(
-      id,
-      await manager.catalogBaselineReady(id, Math.max(0, deadline - performance.now()))
-    );
+    // This daemon is authoritative for its own Machine Flock; never block on cloud catch-up.
+    if (id === localMachineFlockId || (await manager.catalogBaselineReady(id, 0))) {
+      baselines.set(id, true);
+      return;
+    }
+    const persisted = hasPersistedCatalog(id);
+    const remaining = Math.max(0, deadline - performance.now());
+    // Local-first: still wait briefly for fresh remote updates, but cap persisted flocks so one
+    // slow remote room cannot starve cold reads, and fall back to persisted local state as ready.
+    const waitMs = persisted ? Math.min(250, remaining) : remaining;
+    const ready = await manager.catalogBaselineReady(id, waitMs);
+    baselines.set(id, ready || persisted);
   }
   async function sync(id: string) {
     // First-baseline waits share one request budget. Timeout keeps the daemon

@@ -1,6 +1,7 @@
 # native 引擎上的云同步与加密工作区
 
-Status: approved · [批准记录](https://github.com/LodyAI/Lody/pull/2955#issuecomment-7028570219)
+Status: approved · 白皮书 0.21 后量子内容帧与签名密钥修订（[提案](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)） · [批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)
+Previously approved revision: [批准记录](https://github.com/LodyAI/Lody/pull/2955#issuecomment-7028570219)
 Translation: current
 
 [English](native-engine-cloud-e2ee.md)
@@ -21,7 +22,7 @@ Translation: current
 
 owner 于 2026-11-20 给出以下决定，本文不重新讨论：
 
-1. 引擎用 SDK keyring 封装、签名和解封加密内容。core 通过一条专用路径把密钥和设备签名种子安装进去，不提供通用导出。数据进程是受信任进程，多一个持有方可以接受。
+1. 引擎用 SDK keyring 封装、签名和解封加密内容。core 通过一条专用路径把密钥和设备签名种子安装进去，不提供通用导出。数据进程是受信任进程，多一个持有方可以接受。按白皮书 0.21，装进去的签名材料是 core 派生出的设备 P-384 私钥，不再是签名种子（§5）。
 2. 加密工作区先于普通云工作区上线。
 3. 写入者绑定连接（K1）是阶段 1 的前置项；不做对端进程验证。
 4. 设计保持最简：
@@ -37,9 +38,9 @@ native 房间同步到**现有的 Loro Streams stream，使用现有格式**：
 
 - **stream**：同一个 bucket，同样的 `<workspaceId>:meta`、`:s:`、`:schedule:`、`:pc:`、`:wf:`、`:mf:`、`:sr` stream id，即 SDK 里的 Lody 路由表；
 - **格式**：带长度前缀的 update 追加、共享的快照编码，以及 HEAD/bootstrap 追赶；
-- **加密工作区**：LSCE v2（provider header 为 `[3]`/`[4]`）、基于命名空间 `lody-e2ee:<genesis>` 的 loro-repo 房间 AAD 包装，以及 content-v0 帧。
+- **加密工作区**：LSCE v2（provider header 为 `[3]`/`[4]`）、基于命名空间 `lody-e2ee:<genesis>` 的 loro-repo 房间 AAD 包装，以及当前的 E2EE 内容帧。目前是 content-v0；[白皮书 0.21](e2ee/whitepaper.zh.md#42-内容更新) 在格式冻结前把它换成内容帧 v1（签名者为 deviceId，签名为 ECDSA-P384）。
 
-已有的线上格式和持久化格式都不改，本设计也不需要改。格式一致，因此：
+已有的线上格式和持久化格式都不改，本设计也不需要改。后量子修订为所有客户端更换内容帧，并非本设计引起；引擎写出的帧与 JS 客户端相同。格式一致，因此：
 
 - **云上数据不迁移。** 旧客户端和新客户端写同一组 stream，收敛方式仍是现在的 Loro/Flock 合并。
 - **新旧客户端共处同一工作区，不需要新规则。** 包括旧版桌面、Web、手机 webview，以及服务端的几个写入方（会话 bootstrap、提交、PR webhook）。
@@ -111,7 +112,7 @@ daemon 仍然像现在一样，通过它已经在监听的 Meta 和机器房间�
 
 ### 5. 加密工作区：加解密由引擎完成
 
-引擎用 SDK 的 keyring（`LodyKeyringProtector`：LSCE v2、`[3]`/`[4]` header、content-v0）自己完成封装、签名和解封，不再有任何加解密方面的反向 RPC。
+引擎用 SDK 的 keyring（`LodyKeyringProtector`：LSCE v2、`[3]`/`[4]` header 和第 1 节所述的内容帧）自己完成封装、签名和解封，不再有任何加解密方面的反向 RPC。
 
 main 和 daemon 里的 core 保留所有授权决定：账本验证、密钥接收与分发、轮换、恢复、机器共享。它只负责把引擎需要的材料交过去，并在自身状态变化时更新这些材料。
 
@@ -121,7 +122,7 @@ main 和 daemon 里的 core 保留所有授权决定：账本验证、密钥接�
 - 已验证的 epoch 密钥，不含已废弃的 epoch；
 - 封装 epoch；
 - 所有历史上准入过的设备公钥；
-- 设备有写权限时，本进程的写入者签名种子。
+- 设备有写权限时，本进程的设备 P-384 签名私钥。core 从签名种子派生它，从不安装种子本身，所以引擎推不出控制密钥，也产生不了控制签名。
 
 **由谁安装**：Electron main 为个人设备安装，daemon 为机器身份安装。renderer 从不安装任何东西，也拿不到密钥材料。
 
@@ -143,9 +144,9 @@ main 和 daemon 里的 core 保留所有授权决定：账本验证、密钥接�
 - **只写不读**：引擎没有任何返回密钥材料的请求。它只提供内容封装和解封，不提供通用签名接口。
 - **只有本用户能访问**：socket 和 `engine.json` 的权限都是 0600，位于该用户的数据目录里。
 - **只有一条通道**：密钥只从 main 或 daemon 经二进制帧发给引擎，不经过 renderer、磁盘、JSON 或日志。
-- **写入者绑定连接（K1）**：只有安装了某个写入者种子的那条连接，才能以该写入者身份封装内容。其他本机进程手上没有种子可装，也用不了别人装进来的种子。
+- **写入者绑定连接（K1）**：只有安装了某个写入者签名私钥的那条连接，才能以该写入者身份封装内容。其他本机进程手上没有私钥可装，也用不了别人装进来的私钥。
 
-**接受的代价**：宿主成为第三个在内存里持有密钥和设备种子的进程。owner 接受这一点，因为数据进程是 Lody 自己管理的受信任进程。唯一的缓解措施是：宿主进程关闭 core dump，不接入崩溃上报。
+**接受的代价**：宿主成为第三个在内存里持有密钥和设备签名私钥的进程。owner 接受这一点，因为数据进程是 Lody 自己管理的受信任进程。唯一的缓解措施是：宿主进程关闭 core dump，不接入崩溃上报。
 
 **移除与清理**：凭据确认成员被移除或本设备被吊销时，Lody 依次：
 
@@ -171,7 +172,8 @@ main 和 daemon 里的 core 保留所有授权决定：账本验证、密钥接�
 `packages/e2ee-core/INVARIANTS.md`，在 "Epoch keys have no public byte export" 之后加：
 
 > The single exception is `installIntoEngineKeyring`. It copies verified epoch
-> keys, admitted public keys and the caller's own writer seed only into the
+> keys, admitted public keys and the caller's own device signing key (never
+> the signature seed) only into the
 > local native engine connection of the same installation, in binary install
 > frames. It wipes every copy afterwards. The engine exposes content sealing
 > and opening only: it never signs ledger or governance records, never returns
@@ -230,8 +232,8 @@ Roost 与 native 云同步**共存**。本设计里，两者都不迁移进对�
 
 | 编号 | 阻塞 | 原语（草案） |
 | ---- | ---- | ------------ |
-| K0 | E2EE | **宿主内的 keyring**：现在 `ContentKeyring` 跑在 napi 客户端进程里，宿主协议也没有安装请求。需要新增走二进制帧的安装请求：`keyringConfigure(ns, genesis)`、`keyringInstallEpoch`、`keyringSetSigner(ns, writer, seed)`、`keyringAdmit`、`keyringClear`。宿主在清除、删除命名空间、交接和退出时清零；没有任何请求返回密钥材料。 |
-| K1 | E2EE | **写入者绑定连接**：只有安装了写入者 W 种子的那条连接，才能以 W 的身份写入和封装。 |
+| K0 | E2EE | **宿主内的 keyring**：现在 `ContentKeyring` 跑在 napi 客户端进程里，宿主协议也没有安装请求。需要新增走二进制帧的安装请求：`keyringConfigure(ns, genesis)`、`keyringInstallEpoch`、`keyringSetSigner(ns, writer, signingKey)`、`keyringAdmit`、`keyringClear`。宿主在清除、删除命名空间、交接和退出时清零；没有任何请求返回密钥材料。 |
+| K1 | E2EE | **写入者绑定连接**：只有安装了写入者 W 签名私钥的那条连接，才能以 W 的身份写入和封装。 |
 | K2 | E2EE | **封装策略与准入分离**：`keyringSetSealEpoch(ns, epoch)`，以及 `keyringHoldSealing(ns, writer)` / `release`。暂停封装时保留准入和旧 epoch，这一点与 `revokeWriterPubkey` 不同。 |
 | S1 | 云同步 | 按房间的实时订阅与拉取：`setRoomInterest(ns, rooms, {live})`、`syncRooms(ns, rooms)`。同时修正二进制 Loro-update 订阅，使它也计入订阅。 |
 | S2 | 云同步 | token 回复携带 `{token, expiresAt?, baseUrl?, bucket?, shardUrls?}`，并在过期前刷新。加密内容 token 有效期 8 分钟，且自带 bucket。 |
@@ -264,7 +266,7 @@ npm 发布版必须包含发布构建用到的全部原语。0.1.0 早于其中�
 - **意图**：
   - 2026-11-20 转达的 owner 方向：E2EE 优先、Roost 将成默认、权限本地验证、不改格式、可用性优先。
   - owner 于 2026-11-20 在主控会话中给出决定 1–4，记录在 [#2955](https://github.com/LodyAI/Lody/pull/2955)。
-  - owner 于 2026-11-20 批准本修订（`f4bd8d1c0`，[批准记录](https://github.com/LodyAI/Lody/pull/2955#issuecomment-7028570219)）。
+  - owner 于 2026-11-20 批准上一修订（`f4bd8d1c0`，[批准记录](https://github.com/LodyAI/Lody/pull/2955#issuecomment-7028570219)）。
 - **已检查**：
   - native 实现栈：draft PR #2902–#2942（顶层 `native-desktop-acceptance-fixes` @ `840f6d05`），以及设计文档 `.agents/docs/native-workspace-meta.md`。
   - loro-dev/loro-repo `main` @ `ad97aa3`：

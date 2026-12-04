@@ -456,7 +456,10 @@ describe('durable exact-byte epoch delivery', () => {
       const db = new Database(file);
       try {
         db.pragma('ignore_check_constraints=ON');
-        db.prepare('UPDATE epoch_delivery SET frame=? WHERE slot=?').run(new Uint8Array(600), slot);
+        db.prepare('UPDATE epoch_delivery SET frame=? WHERE slot=?').run(
+          new Uint8Array(2100),
+          slot
+        );
       } finally {
         db.close();
       }
@@ -468,7 +471,7 @@ describe('durable exact-byte epoch delivery', () => {
       try {
         expect(
           preserved.prepare('SELECT length(frame) AS n FROM epoch_delivery WHERE slot=?').get(slot)
-        ).toEqual({ n: 600 });
+        ).toEqual({ n: 2100 });
       } finally {
         preserved.close();
       }

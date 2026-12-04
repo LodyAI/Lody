@@ -10,6 +10,7 @@ import {
 } from '../../services/stores';
 import { DeviceIdentity } from '../../services/workspace';
 import type { ClientCustodyBinding } from '../../services/client-custody';
+import { MAX_CANDIDATE_ENVELOPES_BYTES } from '../../internal/foundation/cbor';
 import { MAX_PROTECTED_EPOCH_BYTES } from '../../internal/keys/installed-keys';
 import {
   openClientDatabase,
@@ -98,7 +99,7 @@ const rx = (v: unknown) =>
     if (
       !idOk(r.id) ||
       !boundedBytes(r.body, 256) ||
-      (r.frame !== null && !boundedBytes(r.frame, 512)) ||
+      (r.frame !== null && !boundedBytes(r.frame, 2048)) ||
       (r.publication !== null && !boundedBytes(r.publication, 8192)) ||
       (r.report !== null && !boundedBytes(r.report, 512)) ||
       (r.phase === 'Install' && r.report !== null) ||
@@ -131,7 +132,7 @@ const candidate = (v: unknown) =>
       !epochOk(r.epoch) ||
       r.commitment.length !== 32 ||
       !boundedBytes(r.record, 8192) ||
-      !boundedBytes(r.envelopes, 2 * 1024 * 1024) ||
+      !boundedBytes(r.envelopes, MAX_CANDIDATE_ENVELOPES_BYTES) ||
       !boundedBytes(r.blob, 24576, r.outcome === 'Conflict' ? 0 : 1) ||
       (r.binding !== null && r.outcome !== 'Committed') ||
       (r.consumed && r.outcome === null)
@@ -149,7 +150,7 @@ const installed = (v: unknown) =>
 const outbox = (v: unknown) =>
   decode('DeliveryOutbox', () => {
     const r = S.decodeUnknownSync(Outbox, { onExcessProperty: 'error' })(v);
-    if (!idOk(r.id) || !boundedBytes(r.frame, 512)) throw failure('DeliveryOutbox', 'corrupt');
+    if (!idOk(r.id) || !boundedBytes(r.frame, 2048)) throw failure('DeliveryOutbox', 'corrupt');
     return r;
   });
 function cells<V extends object>(
@@ -602,7 +603,7 @@ export const indexedDbClientKeyStores = (input: IndexedDbClientKeyStoreOptions) 
           ),
         saveOriginal: (id, frame) =>
           attempt('DeliveryOutbox', () => {
-            if (!boundedBytes(frame, 512)) throw failure('DeliveryOutbox', 'corrupt');
+            if (!boundedBytes(frame, 2048)) throw failure('DeliveryOutbox', 'corrupt');
             const n = outbox({ id, frame: new Uint8Array(frame) });
             return run<Uint8Array>('DeliveryOutbox', 'readwrite', (tx, done) =>
               o.get(tx, id, (v) => {

@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentConfigId, MachineId } from '@lody/shared';
-import { SorbetProvidersResultSchema } from '@lody/shared/local-machine-rpc';
+import {
+  SorbetHostSettingsSchema,
+  SorbetProvidersResultSchema,
+} from '@lody/shared/local-machine-rpc';
 import { createSorbetCredentialsHandler } from './sorbet-credentials';
 
 const openSorbetControl = vi.hoisted(() => vi.fn());
@@ -11,6 +14,7 @@ const machine = 'machine' as MachineId;
 
 function control(overrides: Record<string, unknown> = {}) {
   return {
+    authentication: { methods: vi.fn(async () => []) },
     credentials: {
       list: vi.fn(async () => []),
       logout: vi.fn(async () => {}),
@@ -34,6 +38,51 @@ function control(overrides: Record<string, unknown> = {}) {
 
 describe('daemon Sorbet credentials', () => {
   beforeEach(() => openSorbetControl.mockReset());
+
+  it('discovers actual authentication methods before any config or credentials exist', async () => {
+    const document = { getAgentConfigForMachineLaunch: vi.fn(async () => null) };
+    const owner = control({
+      authentication: {
+        methods: async () => [
+          {
+            providerId: 'new-provider',
+            providerName: 'New Provider',
+            type: 'oauth',
+            name: 'Subscription',
+          },
+          {
+            providerId: 'custom-endpoint',
+            providerName: 'Gateway',
+            type: 'api_key',
+            name: 'API key',
+          },
+        ],
+      },
+      providers: { listCustom: async () => [{ id: 'custom-endpoint' }] },
+    });
+    openSorbetControl.mockResolvedValue(owner);
+    const result = await createSorbetCredentialsHandler(document, machine).catalog();
+    expect(result.credentials).toEqual([]);
+    expect(result.authenticationMethods).toEqual([
+      {
+        id: 'sorbet:new-provider:oauth',
+        providerId: 'new-provider',
+        providerName: 'New Provider',
+        type: 'oauth',
+        name: 'Subscription',
+        isCustom: false,
+      },
+      {
+        id: 'sorbet:custom-endpoint:api_key',
+        providerId: 'custom-endpoint',
+        providerName: 'Gateway',
+        type: 'api_key',
+        name: 'API key',
+        isCustom: true,
+      },
+    ]);
+    expect(document.getAgentConfigForMachineLaunch).not.toHaveBeenCalled();
+  });
 
   it('uses only the selected local builtin identity and calls Sorbet control directly', async () => {
     const config = {
@@ -163,6 +212,24 @@ describe('daemon Sorbet credentials', () => {
     expect(instance.close).toHaveBeenCalledOnce();
   });
 
+  it('reports selected endpoint discovery failure instead of allowing readiness retry as success', async () => {
+    const config = { id, machineId: machine, cliType: 'builtin', agentType: 'sorbet' };
+    const document = { getAgentConfigForMachineLaunch: async () => config as never };
+    openSorbetControl.mockResolvedValue(
+      control({
+        providers: {
+          refresh: async () => ({
+            refreshed: [],
+            errors: new Map([['custom-endpoint', new Error('private upstream details')]]),
+          }),
+        },
+      })
+    );
+    await expect(
+      createSorbetCredentialsHandler(document, machine).refreshProviders(id, 'custom-endpoint')
+    ).rejects.toThrow('Custom provider model discovery failed');
+  });
+
   it('refreshes Providers and reads the control model catalog', async () => {
     const config = { id, machineId: machine, cliType: 'builtin', agentType: 'sorbet' };
     const document = { getAgentConfigForMachineLaunch: async () => config as never };
@@ -205,27 +272,41 @@ describe('daemon Sorbet credentials', () => {
     });
   });
 
+  it('reports disabled feedback to opted-in clients on an unconfigured Host', async () => {
+    openSorbetControl.mockResolvedValue(control());
+    const handler = createSorbetCredentialsHandler(
+      { getAgentConfigForMachineLaunch: vi.fn() },
+      machine
+    );
+    expect(await handler.getHostSettings(true)).toEqual({ harnessFeedback: { enabled: false } });
+    expect(await handler.getHostSettings(false)).toEqual({});
+  });
+
   it('reads and patches Host settings through Sorbet control', async () => {
     const document = { getAgentConfigForMachineLaunch: vi.fn(async () => null) };
+    const settings = {
+      sandboxMode: 'workspace-write' as const,
+      harnessFeedback: { enabled: true },
+    };
     const instance = control({
       hostSettings: {
-        get: vi.fn(async () => ({ sandboxMode: 'workspace-write' })),
-        update: vi.fn(async (patch) => ({ sandboxMode: 'workspace-write', ...patch })),
+        get: async () => settings,
+        update: async (patch: Partial<typeof settings>) => ({ ...settings, ...patch }),
       },
     });
     openSorbetControl.mockResolvedValue(instance);
     const handler = createSorbetCredentialsHandler(document, machine);
 
-    expect(await handler.getHostSettings()).toEqual({ sandboxMode: 'workspace-write' });
-    const patch = { permissionModeCeiling: 'auto' as const };
-    expect(await handler.updateHostSettings(patch)).toEqual({
+    expect(await handler.getHostSettings(false)).toEqual({ sandboxMode: 'workspace-write' });
+    expect(await handler.updateHostSettings({})).toEqual({ sandboxMode: 'workspace-write' });
+    expect(SorbetHostSettingsSchema.parse(await handler.getHostSettings(true))).toEqual(settings);
+    const patch = SorbetHostSettingsSchema.parse({ harnessFeedback: { enabled: false } });
+    expect(SorbetHostSettingsSchema.parse(await handler.updateHostSettings(patch))).toEqual({
       sandboxMode: 'workspace-write',
-      permissionModeCeiling: 'auto',
+      harnessFeedback: { enabled: false },
     });
     expect(document.getAgentConfigForMachineLaunch).not.toHaveBeenCalled();
-    expect(instance.hostSettings.get).toHaveBeenCalledWith({ signal: undefined });
-    expect(instance.hostSettings.update).toHaveBeenCalledWith(patch, { signal: undefined });
-    expect(instance.close).toHaveBeenCalledTimes(2);
+    expect(instance.close).toHaveBeenCalledTimes(4);
   });
 
   it('closes control after an operation failure', async () => {

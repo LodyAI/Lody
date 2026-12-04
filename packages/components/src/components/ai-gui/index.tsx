@@ -1,10 +1,11 @@
 import { forwardRef, memo, useCallback, useMemo, useState, type ReactNode } from 'react';
-import type {
-  SessionFilePayload,
-  SessionHistoryParsed,
-  SessionId,
-  SessionInputBlock,
-  WorkspaceId,
+import {
+  isHumanOrLegacyMessageAuthor,
+  type SessionFilePayload,
+  type SessionHistoryParsed,
+  type SessionId,
+  type SessionInputBlock,
+  type WorkspaceId,
 } from '@lody/shared';
 import { DEFAULT_CONVERSATION_FONT_SIZE, type ConversationFontSize } from '@/atoms/settings';
 import { getSavedAnchorTurnId } from '@/lib/conversation-scroll/saved-state';
@@ -145,7 +146,7 @@ const MessageRowConnected = memo(function MessageRowConnected({
   const userInfo = useWorkspaceSenderProfile({
     userId: message.userId,
     workspaceId,
-    enabled: message.role === 'user' && message.author?.kind !== 'agent',
+    enabled: message.role === 'user' && isHumanOrLegacyMessageAuthor(message.author),
   });
 
   return (

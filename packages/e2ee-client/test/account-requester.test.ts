@@ -37,7 +37,7 @@ function fixture() {
         calls.push({ kind: 'prepare', value: pin });
         return {
           signingPublicKey: new Uint8Array(32).fill(1),
-          encryptionPublicKey: new Uint8Array(32).fill(2),
+          encryptionPublicKey: new Uint8Array(1216).fill(2),
           possessionProof: new Uint8Array(64).fill(3),
           credentialHash: new Uint8Array(32).fill(4),
         };
@@ -184,7 +184,7 @@ describe('portable account pairing requester', () => {
           prepareAccountIdentity: () =>
             Effect.succeed({
               signingPublicKey: new Uint8Array(32).fill(1),
-              encryptionPublicKey: new Uint8Array(32).fill(2),
+              encryptionPublicKey: new Uint8Array(1216).fill(2),
               possessionProof: new Uint8Array(64).fill(3),
               credentialHash: new Uint8Array(32).fill(4),
             }),
@@ -243,7 +243,7 @@ describe('portable account pairing requester', () => {
               prepareAccountIdentity: () =>
                 Effect.succeed({
                   signingPublicKey: new Uint8Array(32).fill(1),
-                  encryptionPublicKey: new Uint8Array(32).fill(2),
+                  encryptionPublicKey: new Uint8Array(1216).fill(2),
                   possessionProof: new Uint8Array(64).fill(3),
                   credentialHash: new Uint8Array(32).fill(4),
                 }),

@@ -240,3 +240,4 @@ describe('project placement in the sidebar', () => {
     expect(select(false)).toEqual(sections);
   });
 });
+

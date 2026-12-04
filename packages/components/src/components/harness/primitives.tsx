@@ -10,13 +10,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNo
 import * as stylex from '@stylexjs/stylex';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Check, Copy } from 'lucide-react';
-import { SiXiaomi } from 'react-icons/si';
-
-import { AnthropicIcon } from '@/components/icons/anthropic-icon';
-import { DeepSeekIcon } from '@/components/icons/deepseek-icon';
-import { GlmIcon } from '@/components/icons/glm-icon';
-import { MinimaxIcon } from '@/components/icons/minimax-icon';
-import { OpenAIIcon } from '@/components/icons/openai-icon';
+import { SorbetProviderIcon, sorbetProviderTint } from '../settings/sorbet-provider-icon';
 import {
   Button as AtomButton,
   Kbd as AtomKbd,
@@ -272,17 +266,13 @@ export function DrawnCheck({ size = 14 }: { size?: number }) {
  * picker and every session avatar draw — and the tinted letter for a provider
  * that has none (a custom endpoint, a local runtime).
  */
-const PROVIDER_GLYPHS: Record<string, (props: { className?: string }) => ReactNode> = {
-  deepseek: DeepSeekIcon,
-  mimo: ({ className }) => <SiXiaomi className={className} aria-hidden="true" />,
-  minimax: MinimaxIcon,
-  glm: GlmIcon,
-  anthropic: AnthropicIcon,
-  openai: OpenAIIcon,
-};
-
-export function ProviderMark({ provider, size = 28 }: { provider: Provider; size?: number }) {
-  const Glyph = PROVIDER_GLYPHS[provider.id];
+export function ProviderMark({
+  provider,
+  size = 28,
+}: {
+  provider: Pick<Provider, 'id' | 'name' | 'mark' | 'tint'>;
+  size?: number;
+}) {
   const glyph = stylex.props(parts.markGlyph);
   return (
     <span
@@ -292,10 +282,14 @@ export function ProviderMark({ provider, size = 28 }: { provider: Provider; size
         width: size,
         height: size,
         fontSize: size * 0.44,
-        ['--tint' as string]: provider.tint,
+        ['--tint' as string]: sorbetProviderTint(provider.id) ?? provider.tint,
       }}
     >
-      {Glyph ? <Glyph className={glyph.className} /> : provider.mark}
+      <SorbetProviderIcon
+        providerId={provider.id}
+        className={glyph.className}
+        fallback={provider.mark}
+      />
     </span>
   );
 }

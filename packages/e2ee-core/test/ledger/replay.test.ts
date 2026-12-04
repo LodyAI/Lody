@@ -21,6 +21,7 @@ import * as Admission from '@lody/e2ee-core/protocol';
 import * as Commands from '@lody/e2ee-core/protocol';
 import type { DeviceSigner } from '@lody/e2ee-core/protocol';
 import * as Bytes from '../../src/internal/foundation/bytes';
+import { deriveXWingPublicKey } from '../../src/internal/crypto/xwing';
 import { encodeCbor, type CborValue } from '../../src/internal/foundation/cbor';
 import { keyId } from '../../src/internal/foundation/identifiers';
 import * as Ledger from '@lody/e2ee-core/protocol';
@@ -40,22 +41,12 @@ function keys(n: number) {
   const pk = new Uint8Array(
     createPublicKey(privateKey).export({ format: 'der', type: 'spki' }).subarray(-32)
   );
+  const encSeed = filled(n & 0xff);
+  encSeed[0] = n & 0xff;
+  encSeed[1] = (n >> 8) & 0xff;
   return {
     pk,
-    enc: new Uint8Array(
-      createPublicKey(
-        createPrivateKey({
-          key: Buffer.concat([
-            Buffer.from('302e020100300506032b656e04220420', 'hex'),
-            Buffer.alloc(32, n),
-          ]),
-          format: 'der',
-          type: 'pkcs8',
-        })
-      )
-        .export({ format: 'der', type: 'spki' })
-        .subarray(-32)
-    ),
+    enc: deriveXWingPublicKey(encSeed)!,
     sign: (message: Uint8Array) => new Uint8Array(sign(null, message, privateKey)),
   };
 }
@@ -78,7 +69,7 @@ function checkpoint(records: Uint8Array[]): Ledger.LedgerCheckpoint {
   return { head: Ledger.hashRecordBytes(records[records.length - 1]!), length: records.length };
 }
 function org() {
-  const genesis = signed([1, owner.pk, filled(10), id(10), owner.enc, filled(20)], owner);
+  const genesis = signed([1, 1, owner.pk, filled(10), id(10), owner.enc, filled(20)], owner);
   const anchor = ok(Bytes.genesisHash(Ledger.hashRecordBytes(genesis).toBytes()));
   const records = [genesis];
   const verify = () => Ledger.verifyLedger({ anchor, records, checkpoint: checkpoint(records) });
@@ -254,9 +245,19 @@ describe('strict records and caller-pinned chain', () => {
     ).toBe(true);
     expect(
       code(
-        Ledger.decodeRecord(signed([2, owner.pk, filled(10), id(10), owner.enc, filled(20)], owner))
+        Ledger.decodeRecord(
+          signed([2, 1, owner.pk, filled(10), id(10), owner.enc, filled(20)], owner)
+        )
       )
     ).toBe('unknown-version');
+    for (const badSuite of [0, 2, 99])
+      expect(
+        code(
+          Ledger.decodeRecord(
+            signed([1, badSuite, owner.pk, filled(10), id(10), owner.enc, filled(20)], owner)
+          )
+        )
+      ).toBe('unknown-version');
     for (const op of [[99], [2, id(11)]]) {
       expect(code(Ledger.decodeRecord(signed([o.anchor.toBytes(), owner.pk, op], owner)))).toBe(
         'unknown-operation'
@@ -1177,7 +1178,13 @@ describe('authenticated snapshot migration reproduction', () => {
     const forged = editedSnapshot(view, bob, (body) => {
       const state = body[5] as CborValue[];
       const rows = stateRows(state);
+      const ownerIndex = rows[1]!.findIndex(
+        (row) => keyId(row.subarray(0, 32)) === keyId(owner.pk)
+      );
       deviceRow(rows, owner)[69] = 0; // the Owner's only device, retired
+      const activeKeys = state[9] as Uint8Array;
+      state[9] =
+        ownerIndex === 0 ? activeKeys.slice(1216) : activeKeys.slice(0, activeKeys.length - 1216);
       setStateRows(state, rows);
     });
     expect(code(Snapshots.verifyLedgerSnapshot(forged))).toBe('unauthorized');
@@ -1278,9 +1285,9 @@ describe('authenticated snapshot migration reproduction', () => {
     expect(
       code(Snapshots.verifyLedgerSnapshot({ ...data, snapshot: ok(encodeSnapshotCbor(root)) }))
     ).toBe('bad-signature');
-    // Validly signed bodies of another version (1 was the pre-compact layout) are rejected.
-    expect((ok(decodeSnapshotCbor(data.proposal.bodyBytes)) as CborValue[])[0]).toBe(5);
-    for (const version of [1, 2, 3, 4, 6])
+    // Validly signed bodies of another version (1..5 were pre-X-Wing layouts) are rejected.
+    expect((ok(decodeSnapshotCbor(data.proposal.bodyBytes)) as CborValue[])[0]).toBe(6);
+    for (const version of [1, 2, 3, 4, 5, 7])
       expect(
         code(
           Snapshots.verifyLedgerSnapshot(
@@ -1791,6 +1798,10 @@ describe('authenticated snapshot migration reproduction', () => {
       tables((rows) => void (rows[1]![0]![67] = 1)), // membership index 1 of 1
       // A genesis-length state is the genesis shape.
       (state: CborValue[]) => void (state[5] = true),
+      // Active encryption keys table must match active device count and row digests.
+      (state: CborValue[]) => void (state[9] = new Uint8Array(0)),
+      (state: CborValue[]) => void (state[9] = bob.enc.slice()),
+      (state: CborValue[]) => void (state[9] = new Uint8Array(1216)),
     ]) {
       const data = editedSnapshot(view, owner, (body) => edit(body[5] as CborValue[]));
       // Every edit stays signed by a qualified endorser; only the state is malformed.
@@ -1860,7 +1871,7 @@ describe('public admission consent and ordinary intent', () => {
     const commitment = new Uint8Array(
       Buffer.from('a3aef9534598636f0eae326672b9710bc84d0e3627062491026d681df37e6f14', 'hex')
     );
-    const expected = signed([1, owner.pk, filled(10), id(10), owner.enc, commitment], owner);
+    const expected = signed([1, 1, owner.pk, filled(10), id(10), owner.enc, commitment], owner);
     expect(produced.record).toEqual(expected);
     const view = ok(
       Ledger.verifyLedger({
@@ -2290,10 +2301,10 @@ describe('retained verified state', () => {
     expect(
       code(Ledger.restoreVerifiedState({ ...saved, bytes: saved.bytes.subarray(0, 40) }))
     ).not.toBe('accepted');
-    // Current-only: a row written before version 2 (or by a newer client) is rebuilt by full replay.
-    for (const version of [1, 2, 3, 4, 6]) {
+    // Current-only: a row written before version 6 (or by a newer client) is rebuilt by full replay.
+    for (const version of [1, 2, 3, 4, 5, 7]) {
       const stale = new Uint8Array(saved.bytes);
-      expect(stale[1]).toBe(5);
+      expect(stale[1]).toBe(6);
       stale[1] = version;
       expect(code(Ledger.restoreVerifiedState({ ...saved, bytes: stale }))).toBe('unknown-version');
     }
@@ -2325,6 +2336,82 @@ describe('retained verified state', () => {
     expect(code(Ledger.restoreVerifiedState({ ...earlier, stateDigest: saved.stateDigest }))).toBe(
       'state-digest-mismatch'
     );
+  });
+
+  it('computes stateDigest and exports retained state when active X-Wing keys exceed 2 MiB', () => {
+    const o = org();
+    o.append(owner, o.device(phone, 0));
+    const base = ok(Ledger.exportVerifiedState(ok(o.verify())));
+    const root = ok(decodeRetainedCbor(base.bytes)) as CborValue[];
+    const state = root[4] as CborValue[];
+    const existingDevices = state[1] as Uint8Array;
+    const existingActiveEnc = state[9] as Uint8Array;
+    const existingCount = existingDevices.length / 70;
+
+    const rows: { pk: Uint8Array; row: Uint8Array; enc: Uint8Array }[] = [];
+    for (let i = 0; i < existingCount; i++) {
+      const row = existingDevices.slice(i * 70, (i + 1) * 70);
+      rows.push({
+        pk: row.slice(0, 32),
+        row,
+        enc: existingActiveEnc.slice(i * 1216, (i + 1) * 1216),
+      });
+    }
+    const baseEnc = deriveXWingPublicKey(filled(77))!;
+    for (let i = 0; i < 1650; i++) {
+      const pk = new Uint8Array(32);
+      pk[0] = 0xfe;
+      pk[1] = (i >> 8) & 0xff;
+      pk[2] = i & 0xff;
+      pk[3] = 1;
+      const enc = new Uint8Array(baseEnc);
+      enc[0] = i & 0xff;
+      enc[1] = (i >> 8) & 0x07;
+      enc[2] = 0;
+      const digest = createHash('sha256').update(enc).digest();
+      const row = new Uint8Array(70);
+      row.set(pk, 0);
+      row.set(digest, 32);
+      row[69] = 1;
+      rows.push({ pk, row, enc });
+    }
+    rows.sort((a, b) => Buffer.compare(a.pk, b.pk));
+    const devices = new Uint8Array(rows.length * 70);
+    const activeEnc = new Uint8Array(rows.length * 1216);
+    rows.forEach((item, index) => {
+      devices.set(item.row, index * 70);
+      activeEnc.set(item.enc, index * 1216);
+    });
+    const targetLength = rows.length + 10;
+    const largeState = [...state];
+    largeState[1] = devices;
+    largeState[9] = activeEnc;
+    const largeRoot = [...root];
+    largeRoot[2] = targetLength;
+    largeRoot[4] = largeState;
+    largeRoot[6] = targetLength - 1;
+    largeRoot[7] = base.head.toBytes();
+    largeRoot[8] = new Uint8Array(0);
+    const largeBytes = ok(encodeRetainedCbor(largeRoot));
+    expect(largeBytes.byteLength).toBeGreaterThan(2 * 1024 * 1024);
+
+    const restored = ok(
+      Ledger.restoreVerifiedState({
+        genesis: base.genesis,
+        head: base.head,
+        length: targetLength,
+        bytes: largeBytes,
+      })
+    );
+    const exported = ok(Ledger.exportVerifiedState(restored));
+    expect(exported.bytes.byteLength).toBeGreaterThan(2 * 1024 * 1024);
+    expect(hex(exported.stateDigest)).toBe(hex(ok(Snapshots.ledgerStateDigest(restored))));
+    expect(hex(ok(Snapshots.comparisonNote(restored, publicKey(owner))).stateDigest)).toBe(
+      hex(exported.stateDigest)
+    );
+    const roundtripped = ok(Ledger.restoreVerifiedState(exported));
+    expect(roundtripped.inspectState().devices.size).toBe(rows.length);
+    expect(code(Snapshots.prepareLedgerSnapshot(restored, publicKey(owner)))).toBe('oversize');
   });
 
   it('keeps every author and original epoch publication for pending workflows', () => {
@@ -2540,9 +2627,9 @@ describe('compact authorization state', () => {
     };
   }
 
-  it('stores each fact once in fixed-width tables', () => {
+  it('stores each fact once in fixed-width tables and omits retired X-Wing keys', () => {
     const state = stateOf(ok(lived().verify()));
-    // 4 memberships, 8 devices, 3 joins, epochs 0..4.
+    // 4 memberships, 8 devices (only 3 active carry full 1216-byte X-Wing keys), 3 joins, epochs 0..4.
     expect((state.slice(0, 5) as Uint8Array[]).map((table) => table.length)).toEqual([
       4 * 49,
       8 * 70,
@@ -2550,6 +2637,7 @@ describe('compact authorization state', () => {
       5 * 32,
       4 * 72,
     ]);
+    expect((state[9] as Uint8Array).length).toBe(3 * 1216);
     expect(state[5]).toBe(false);
   });
 
@@ -3060,27 +3148,33 @@ describe('capability 2 control-plane recovery', () => {
     }
   });
 
-  it('rejects low-order keys at genesis, member consent and device admission', () => {
-    const low = new Uint8Array(32);
-    low[0] = 1;
-    const g = signed([1, owner.pk, filled(10), id(10), low, filled(20)], owner);
-    expect(
-      code(
-        Ledger.verifyLedger({
-          anchor: ok(Bytes.genesisHash(Ledger.hashRecordBytes(g).toBytes())),
-          records: [g],
-          checkpoint: checkpoint([g]),
-        })
-      )
-    ).toBe('invalid-key');
-    for (const kind of [0, 1, 2]) {
+  it('rejects low-order and out-of-range X-Wing keys at genesis, member consent and device admission', () => {
+    const low = owner.enc.slice();
+    low.fill(0, 1184, 1216);
+    low[1184] = 1;
+    const badMod = owner.enc.slice();
+    badMod[0] = 0x01;
+    badMod[1] = 0x0d; // 3329 >= q
+    for (const badKey of [low, badMod]) {
+      const g = signed([1, 1, owner.pk, filled(10), id(10), badKey, filled(20)], owner);
+      expect(
+        code(
+          Ledger.verifyLedger({
+            anchor: ok(Bytes.genesisHash(Ledger.hashRecordBytes(g).toBytes())),
+            records: [g],
+            checkpoint: checkpoint([g]),
+          })
+        )
+      ).toBe('invalid-key');
+      for (const kind of [0, 1, 2]) {
+        const o = org();
+        const bad = { ...phone, enc: badKey };
+        o.append(owner, o.device(bad, kind));
+        expect(code(o.verify())).toBe('invalid-key');
+      }
       const o = org();
-      const bad = { ...phone, enc: low };
-      o.append(owner, o.device(bad, kind));
+      o.append(owner, o.join({ ...bob, enc: badKey }, 11));
       expect(code(o.verify())).toBe('invalid-key');
     }
-    const o = org();
-    o.append(owner, o.join({ ...bob, enc: low }, 11));
-    expect(code(o.verify())).toBe('invalid-key');
   });
 });

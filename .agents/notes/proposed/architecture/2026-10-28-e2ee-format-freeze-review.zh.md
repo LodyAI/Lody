@@ -8,7 +8,7 @@ PR: [#2026](https://github.com/LodyAI/Lody/pull/2026)
 
 ## 摘要
 
-2026-11-06 起，仅可信锚一项被取代：owner 去掉了独立确认，通过认证的恢复包里的 genesis 就是锚。见[恢复保险库](../../../../specs/e2ee/recovery-vault.zh.md#可信锚)。
+2026-11-06 起，仅可信锚一项被取代：owner 去掉了独立确认，通过认证的恢复包里的 genesis 就是锚。见[恢复保险库](../../../../specs/e2ee/recovery-vault.zh.md#可信锚)。[2026-12-03 提案](2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)还拟在冻结前替换本文审查的记录格式，包括 `possess/v2` 和恢复包 `formatVersion: 1`；在该提案获批前，本文其余结论仍然有效。
 
 根据 owner 于 2026-10-28 的决定，账本 v1 记录格式可按现状冻结。恢复设备 tag 4 与 `possess/v2` 不变，可信锚独立确认，generation 和账本材料存入 `formatVersion: 1` 的加密恢复包；tag 9、capability 1 和 tag 10 也已批准。这是格式结论，不代表生产开放。恢复保险库 Spec 此后已获批准；保险库不在 MVP 内。
 

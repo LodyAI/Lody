@@ -11,7 +11,7 @@ export const LODY_OPERATION_DEFAULT_DEADLINE_SECONDS = 86_400;
 export const LODY_OPERATION_MIN_DEADLINE_SECONDS = 60;
 export const LODY_OPERATION_MAX_DEADLINE_SECONDS = 604_800;
 export const LODY_OPERATION_COMMAND_MAX_BYTES = 256 * 1024;
-export const LODY_OPERATION_COMPLETION_MAX_BYTES = 64 * 1024;
+export const LODY_OPERATION_COMPLETION_MAX_BYTES = 128 * 1024;
 export const LODY_MAX_CHAIN_DEPTH = 16;
 /** Dispatches from a Turn at or beyond this depth report the remaining chain budget. */
 export const LODY_CHAIN_DEPTH_SOFT_LIMIT = 8;
@@ -153,10 +153,7 @@ export type LodyOperationKind =
   | 'session_chat'
   | 'session_chat_many';
 
-export type OperationProgressKind = Extract<
-  LodyOperationKind,
-  'session_create' | 'session_create_many'
->;
+export type OperationProgressKind = LodyOperationKind;
 
 export type OperationProgressStatus = 'created' | 'running' | 'succeeded' | 'failed' | 'cancelled';
 

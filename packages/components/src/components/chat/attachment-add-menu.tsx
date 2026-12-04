@@ -15,7 +15,12 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
-import { describeMcpConnection, type McpServerId, type WorkspaceMcpServerMeta } from '@lody/shared';
+import {
+  describeMcpConnection,
+  describeMcpServer,
+  type McpServerId,
+  type WorkspaceMcpServerMeta,
+} from '@lody/shared';
 import { Button } from '@lody/ui/button';
 import { button } from '@lody/ui/button/button.tokens.stylex';
 import { Tooltip } from '@lody/ui/tooltip';
@@ -421,7 +426,7 @@ export function AttachmentAddMenu({
 /** The multi-select rows themselves, shared by the desktop submenu and the
  *  mobile pushed panel. Toggling keeps the menu open — that is the feedback. */
 function McpServerItems({ mcp, isMobile }: { mcp: AttachmentAddMenuMcp; isMobile: boolean }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const missingServerIds = mcp.missingServerIds ?? [];
   const hasPresets = Boolean(mcp.followDefault || mcp.disableAll);
   const hasServers = mcp.servers.length > 0 || missingServerIds.length > 0;
@@ -476,9 +481,10 @@ function McpServerItems({ mcp, isMobile }: { mcp: AttachmentAddMenuMcp; isMobile
         <>
           {mcp.servers.map((server) => {
             const missingConnection = !server.connection;
+            const description = describeMcpServer(server, i18n.language);
             const detail = missingConnection
               ? t('schedules.mcp.missingConnection', 'No connection configured')
-              : (server.description ??
+              : (description ??
                 describeMcpConnection(server.connection) ??
                 MCP_TRANSPORT_LABELS[server.transport]);
             return (
@@ -497,7 +503,7 @@ function McpServerItems({ mcp, isMobile }: { mcp: AttachmentAddMenuMcp; isMobile
                   <span
                     {...stylex.props(
                       styles.rowDetail,
-                      !missingConnection && !server.description && styles.rowMono,
+                      !missingConnection && !description && styles.rowMono,
                       missingConnection && styles.rowWarning
                     )}
                   >

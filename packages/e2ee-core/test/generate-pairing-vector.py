@@ -60,8 +60,8 @@ approval_key = hkdf(secret, salt, b"approval-mac", 32)
 
 rows = sorted(
     [
-        [bytes([0x22]) * 32, bytes([0x23]) * 32, bytes([0x24]) * 32, bytes([0x25]) * 64, bytes([0x26]) * 32],
-        [bytes([0x11]) * 32, bytes([0x12]) * 32, bytes([0x13]) * 32, bytes([0x14]) * 64, bytes([0x15]) * 32],
+        [bytes([0x22]) * 32, bytes([0x23]) * 32, bytes([0x24]) * 1216, bytes([0x25]) * 64, bytes([0x26]) * 32],
+        [bytes([0x11]) * 32, bytes([0x12]) * 32, bytes([0x13]) * 1216, bytes([0x14]) * 64, bytes([0x15]) * 32],
     ],
     key=lambda row: row[0],
 )

@@ -737,7 +737,7 @@ export const buildSessionTurnInputConfig = (args: {
   };
 };
 
-const sortedJson = (value: unknown): unknown =>
+export const sortedJson = (value: unknown): unknown =>
   Array.isArray(value)
     ? value.map(sortedJson)
     : value && typeof value === 'object'

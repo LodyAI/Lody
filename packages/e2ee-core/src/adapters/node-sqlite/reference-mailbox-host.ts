@@ -110,7 +110,7 @@ export const makeSqliteKeyMailbox = Effect.fnUntraced(function* (input: {
       connection.exec(`
     CREATE TABLE mailbox_meta (id INTEGER PRIMARY KEY CHECK(id=1), genesis TEXT NOT NULL, head BLOB, count INTEGER);
     CREATE TABLE mailbox_slots(epoch INTEGER NOT NULL,recipient TEXT NOT NULL,revision INTEGER NOT NULL DEFAULT 0,reported_revision INTEGER,PRIMARY KEY(epoch,recipient));
-    CREATE TABLE mailbox_envelopes(epoch INTEGER NOT NULL,recipient TEXT NOT NULL,sender TEXT NOT NULL,id TEXT NOT NULL,digest TEXT NOT NULL,frame BLOB NOT NULL CHECK(length(frame) BETWEEN 1 AND 512),revision INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(epoch,recipient,sender,digest),UNIQUE(epoch,sender,id));
+    CREATE TABLE mailbox_envelopes(epoch INTEGER NOT NULL,recipient TEXT NOT NULL,sender TEXT NOT NULL,id TEXT NOT NULL,digest TEXT NOT NULL,frame BLOB NOT NULL CHECK(length(frame) BETWEEN 1 AND 2048),revision INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(epoch,recipient,sender,digest),UNIQUE(epoch,sender,id));
     CREATE TABLE mailbox_reports(epoch INTEGER NOT NULL,recipient TEXT NOT NULL,digest TEXT NOT NULL,report BLOB NOT NULL CHECK(length(report) BETWEEN 1 AND 512),PRIMARY KEY(epoch,recipient,digest));
     CREATE TABLE mailbox_rejected(epoch INTEGER NOT NULL,recipient TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(epoch,recipient,digest));
     CREATE TABLE mailbox_repairs(epoch INTEGER NOT NULL,recipient TEXT NOT NULL,id TEXT NOT NULL,rejected TEXT,PRIMARY KEY(epoch,recipient,id));
@@ -212,7 +212,7 @@ export const makeSqliteKeyMailbox = Effect.fnUntraced(function* (input: {
                 if (
                   !/^[0-9a-f]{32}$/.test(id) ||
                   !(inputFrame instanceof Uint8Array) ||
-                  inputFrame.length > 512
+                  inputFrame.length > 2048
                 )
                   return yield* new MailboxError({ code: 'unauthorized' });
                 const frame = new Uint8Array(inputFrame),
@@ -288,7 +288,7 @@ export const makeSqliteKeyMailbox = Effect.fnUntraced(function* (input: {
                 guard();
                 const row = db
                   .prepare(
-                    'SELECT CASE WHEN length(frame)<=512 THEN frame ELSE NULL END AS frame FROM mailbox_envelopes WHERE epoch=? AND sender=? AND id=?'
+                    'SELECT CASE WHEN length(frame)<=2048 THEN frame ELSE NULL END AS frame FROM mailbox_envelopes WHERE epoch=? AND sender=? AND id=?'
                   )
                   .get(view.inspectState().epoch.number, self, id) as
                   | { frame: unknown }
@@ -311,7 +311,7 @@ export const makeSqliteKeyMailbox = Effect.fnUntraced(function* (input: {
                     guard();
                     const rows = db
                       .prepare(
-                        'SELECT sender,digest,CASE WHEN length(frame)<=512 THEN frame ELSE NULL END AS frame FROM mailbox_envelopes e WHERE epoch=? AND recipient=? AND NOT EXISTS(SELECT 1 FROM mailbox_rejected r WHERE r.epoch=e.epoch AND r.recipient=e.recipient AND r.digest=e.digest) AND (sender,digest)>(?,?) ORDER BY sender,digest LIMIT ?'
+                        'SELECT sender,digest,CASE WHEN length(frame)<=2048 THEN frame ELSE NULL END AS frame FROM mailbox_envelopes e WHERE epoch=? AND recipient=? AND NOT EXISTS(SELECT 1 FROM mailbox_rejected r WHERE r.epoch=e.epoch AND r.recipient=e.recipient AND r.digest=e.digest) AND (sender,digest)>(?,?) ORDER BY sender,digest LIMIT ?'
                       )
                       .all(epoch, self, start[0], start[1], limit) as {
                       sender: unknown;

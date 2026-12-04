@@ -228,6 +228,7 @@ export const signGenesisRecord = Effect.fnUntraced(function* (input: {
   );
   const body: CborValue = [
     1,
+    1,
     signer.publicKey.toBytes(),
     userId.toBytes(),
     membership.toBytes(),

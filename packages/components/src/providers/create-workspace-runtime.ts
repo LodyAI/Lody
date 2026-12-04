@@ -17,6 +17,7 @@ import {
   machineSupportsSessionHistoryIncremental,
   machineSupportsSessionHistoryInspection,
   machineSupportsSessionHistoryPatches,
+  machineSupportsSessionHistoryProtocol,
   machineSupportsSessionHistorySubscription,
 } from '@lody/shared';
 import type { AgentConfigId, MachineProviderRateLimitsRefreshResponse } from '@lody/shared';
@@ -98,7 +99,6 @@ import {
   getLoroMetaStreamId,
   getLoroStreamIdForDocId,
   getLoroStreamsBaseUrl,
-  roostCloudHistoryBinding,
   type RoostHistorySyncState,
   getLoroStreamsPresenceBaseUrl,
   getLoroStreamsShardUrls,
@@ -225,13 +225,14 @@ import {
 } from '@/hooks/use-machine-flock-rows';
 import { createCodeCollabFileIndexCache } from '@/lib/code-collab-file-index-cache';
 import { getIpcServices, onIpcEvent, sendLocalSessionControl } from '@/lib/electron-ipc-client';
-import { createRoostHistoryReplica } from '@/lib/roost-history-replica';
-import { getRoostCloudHistoryReadGrant } from '@/lib/preview-control-api';
+import {
+  createRoostHistoryReplica,
+  type RoostHistoryReplica,
+} from '@/lib/roost-history-replica';
 import { requireEncryptedRoostOwner } from '../lib/encrypted-roost-history';
 import {
   createRemoteRoostSessionDataFactory,
   createRoostSessionDataFactoryForMachine,
-  type RemoteRoostSessionBridgeOptions,
 } from '@/lib/roost-session-bridge';
 
 declare global {
@@ -738,9 +739,41 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   let localPresenceUnsubscribe: (() => void) | null = null;
   let transportAttached = false;
   let authToken: string | null = null;
+  let authTokenResolved = deps.token === null;
+  const authTokenWaiters = new Set<() => void>();
+  const activeRoostReplicas = new Set<RoostHistoryReplica>();
+  const notifyAuthTokenWaiters = () => {
+    for (const wake of authTokenWaiters) wake();
+    authTokenWaiters.clear();
+  };
+  const waitForInitialAuthToken = (signal?: AbortSignal): Promise<void> => {
+    if (authToken || authTokenResolved || disposePromise) return Promise.resolve();
+    if (signal?.aborted) {
+      return Promise.reject(
+        signal.reason ?? new DOMException('Streams access aborted', 'AbortError')
+      );
+    }
+    return new Promise<void>((resolve, reject) => {
+      const cleanup = () => {
+        authTokenWaiters.delete(onWake);
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const onWake = () => {
+        cleanup();
+        resolve();
+      };
+      const onAbort = () => {
+        cleanup();
+        reject(signal?.reason ?? new DOMException('Streams access aborted', 'AbortError'));
+      };
+      authTokenWaiters.add(onWake);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  };
   let resumePendingInputs: (() => void) | null = null;
   let cloudTransportAttached = false;
   let cloudTransportAttachPromise: Promise<void> | null = null;
+  let cloudTransportDetachPromise: Promise<void> | null = null;
   let metaSub: RepoRoomSubscription | null = null;
   let cloudMetaTracker: RoomSyncTracker | null = null;
   let streamsTokenProvider: LoroStreamsTokenProviderLegacy | null = null;
@@ -1943,7 +1976,15 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
               }),
             onEvent: logTokenProviderEvent,
           });
-      streamsTokenAuthCallback = streamsTokenProvider.createAuthCallback();
+      const createdProvider = streamsTokenProvider;
+      const rawAuthCallback = createdProvider.createAuthCallback();
+      streamsTokenAuthCallback = async (context, signal) => {
+        const token = await rawAuthCallback(context, signal);
+        if (token && createdProvider === streamsTokenProvider) {
+          lastStreamsToken = token;
+        }
+        return token;
+      };
       streamsWebSocketAuth = createLoroStreamsWebSocketAuth(streamsTokenAuthCallback);
     }
     return streamsTokenProvider;
@@ -2035,13 +2076,26 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       };
     }
     requirePlaintextWorkspaceStreamsContent(deps.content);
-    if (electronLocalDataPlane) {
-      await attachCloudPlaneTransport();
+    if (!authToken && !authTokenResolved) {
+      await waitForInitialAuthToken(options?.signal);
     }
-    await transportReady.promise;
+    if (disposePromise) {
+      throw new SupersededAttachError();
+    }
+    if (!authToken) {
+      throw new Error('Streams access not ready: missing auth token');
+    }
     const provider = ensureStreamsTokenProvider();
-    const token = await readGrantToken(provider);
-    if (disposePromise || provider !== streamsTokenProvider) {
+    let token: string;
+    try {
+      token = await readGrantToken(provider);
+    } catch (error) {
+      if (disposePromise || !authToken || provider !== streamsTokenProvider) {
+        throw new SupersededAttachError();
+      }
+      throw error;
+    }
+    if (disposePromise || !authToken || provider !== streamsTokenProvider) {
       throw new SupersededAttachError();
     }
     const gatewayBaseUrl = transportStreamsBaseUrl ?? getStreamsBaseUrlForProvider(provider);
@@ -2062,8 +2116,19 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     if (!protectedContent && !authToken) {
       throw new Error('Streams access not ready: missing auth token');
     }
-    ensureStreamsTokenProvider();
-    return await streamsWebSocketAuth!(context);
+    const provider = ensureStreamsTokenProvider();
+    try {
+      return await streamsWebSocketAuth!(context);
+    } catch (error) {
+      if (
+        disposePromise ||
+        (!protectedContent && !authToken) ||
+        provider !== streamsTokenProvider
+      ) {
+        throw new SupersededAttachError();
+      }
+      throw error;
+    }
   };
 
   const createMachineRpcJsonStreamClient = (
@@ -2292,10 +2357,10 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestSessionGoal,
     requestSessionTerminate,
     requestSessionFork,
+    requestSessionGenerateTitle,
     requestSessionEditAndResend,
     requestSessionDispatchTurn,
     requestSessionHistoryRead,
-    subscribeSessionHistory,
     requestSessionHistoryWrite,
     requestFilePreview,
     requestFileDownloadChunk,
@@ -3626,9 +3691,10 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           listMachineIds: async () => {
             const authorizedMachineIds = deps.getAuthorizedMachineIds?.() ?? null;
             if (!authorizedMachineIds) return [];
-            const { machines } = await readSessionAndMachineMetas(repo, deps.readDocMetaCache);
-            return Object.keys(machines)
-              .map((roomId) => roomId.slice(MACHINE_DOC_PREFIX.length).trim() as MachineId)
+            const machines = await repo.listDoc({ prefix: MACHINE_DOC_PREFIX });
+            return machines
+              .filter((entry) => !isLoroRepoDocDeleted(entry))
+              .map(({ docId }) => docId.slice(MACHINE_DOC_PREFIX.length).trim() as MachineId)
               .filter((machineId) => machineId.length > 0 && authorizedMachineIds.has(machineId));
           },
           isMachineOnline: (machineId) =>
@@ -3855,7 +3921,13 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       if (pendingCloudAttach) {
         await pendingCloudAttach.catch(() => undefined);
       }
+      while (cloudTransportDetachPromise) {
+        await cloudTransportDetachPromise.catch(() => undefined);
+      }
 
+      if (!authToken || disposePromise !== null) {
+        await Promise.allSettled([...activeRoostReplicas].map((replica) => replica.suspendSync()));
+      }
       if (stopPresence) {
         await presenceTransport.stop();
         await Promise.all([machineMonitorTransport.stop(), promptSuggestions.stop()]);
@@ -4304,6 +4376,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     if (!cloudPlaneEnabled) {
       return;
     }
+    while (cloudTransportDetachPromise) {
+      await cloudTransportDetachPromise.catch(() => undefined);
+    }
     if (cloudTransportAttached || !authToken || !isBrowserOnline()) {
       return;
     }
@@ -4373,45 +4448,67 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   };
 
   const detachCloudPlaneTransport = async (): Promise<void> => {
-    streamsTokenAbort?.abort();
-    const pendingAttach = cloudTransportAttachPromise;
-    if (pendingAttach) {
-      await pendingAttach.catch(() => undefined);
-    }
-    cloudReconnectLoop?.stop();
-    cloudMetaTracker?.dispose();
-    cloudMetaTracker = null;
-    cloudAttachDroppedSuspectCheckpoint = false;
-    await Promise.all([
-      presenceTransport.stop(),
-      machineMonitorTransport.stop(),
-      promptSuggestions.stop(),
-    ]);
-    latestCloudPresenceStates = {};
-    publishMergedPresence();
-    if (transportAttached) {
-      await removeCloudTransport();
-    }
-    cloudTransportAttached = false;
-    notifyConnectionStateInputsChanged();
-    for (const client of machineRpcClients.values()) {
-      client.stop();
-    }
-    machineRpcClients.clear();
-    machineRpcResponseDispatcher?.stop();
-    machineRpcResponseDispatcher = null;
-    jsonStreamClient = null;
-    machineRpcStreamsClientReady = null;
-    transportStreamsBaseUrl = null;
-    durableStreamsBaseUrl = null;
-    streamsTokenAbort?.abort();
-    streamsTokenAbort = null;
-    streamsTokenProvider?.invalidate();
-    await streamsTokenProvider?.close();
+    const previousDetach = cloudTransportDetachPromise;
+    const providerToClose = streamsTokenProvider;
+    const providerAbortToClose = streamsTokenAbort;
     streamsTokenProvider = null;
+    streamsTokenAbort = null;
     streamsTokenAuthCallback = null;
     streamsWebSocketAuth = null;
     lastStreamsToken = undefined;
+    providerAbortToClose?.abort();
+    const pendingDetach = (async () => {
+      try {
+        if (previousDetach) {
+          await previousDetach.catch(() => undefined);
+        }
+        const pendingAttach = cloudTransportAttachPromise;
+        if (pendingAttach) {
+          await pendingAttach.catch(() => undefined);
+        }
+        if (!authToken || disposePromise !== null) {
+          await Promise.allSettled([...activeRoostReplicas].map((replica) => replica.suspendSync()));
+        }
+        cloudReconnectLoop?.stop();
+        cloudMetaTracker?.dispose();
+        cloudMetaTracker = null;
+        cloudAttachDroppedSuspectCheckpoint = false;
+        await Promise.all([
+          presenceTransport.stop(),
+          machineMonitorTransport.stop(),
+          promptSuggestions.stop(),
+        ]);
+        latestCloudPresenceStates = {};
+        publishMergedPresence();
+        if (transportAttached) {
+          await removeCloudTransport();
+        }
+        cloudTransportAttached = false;
+        notifyConnectionStateInputsChanged();
+        for (const client of machineRpcClients.values()) {
+          client.stop();
+        }
+        machineRpcClients.clear();
+        machineRpcResponseDispatcher?.stop();
+        machineRpcResponseDispatcher = null;
+        jsonStreamClient = null;
+        machineRpcStreamsClientReady = null;
+        transportStreamsBaseUrl = null;
+        durableStreamsBaseUrl = null;
+      } finally {
+        providerAbortToClose?.abort();
+        providerToClose?.invalidate();
+        await providerToClose?.close();
+      }
+    })();
+    cloudTransportDetachPromise = pendingDetach;
+    try {
+      await pendingDetach;
+    } finally {
+      if (cloudTransportDetachPromise === pendingDetach) {
+        cloudTransportDetachPromise = null;
+      }
+    }
   };
 
   const joinAndWatchMetaRoom = async (syncPhase: 'initial' | 'recovery') => {
@@ -4732,7 +4829,12 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     }
     const nextAuthToken = token && token !== '' ? token : null;
     const previousAuthToken = authToken;
+    authTokenResolved = true;
     if (previousAuthToken === nextAuthToken) {
+      notifyAuthTokenWaiters();
+      if (nextAuthToken === null && activeRoostReplicas.size > 0) {
+        await Promise.allSettled([...activeRoostReplicas].map((replica) => replica.suspendSync()));
+      }
       console.debug('createWorkspaceRuntime: auth token unchanged', {
         workspaceId,
         hasAuthToken: !!nextAuthToken,
@@ -4762,6 +4864,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     emitControlConnectionState();
 
     if (electronLocalDataPlane) {
+      notifyAuthTokenWaiters();
       if (authToken === null) {
         await detachCloudPlaneTransport();
         console.info('createWorkspaceRuntime: auth token cleared; cloud data plane stopped', {
@@ -4769,6 +4872,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         });
         return;
       }
+      for (const replica of activeRoostReplicas) replica.refresh();
       if (previousAuthToken && cloudTransportAttached) {
         cloudReconnectLoop?.trigger('token-refresh');
         return;
@@ -4781,6 +4885,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       return;
     }
     if (previousAuthToken && nextAuthToken && transportAttached) {
+      notifyAuthTokenWaiters();
+      for (const replica of activeRoostReplicas) replica.refresh();
       console.info(
         'createWorkspaceRuntime: auth token refreshed; keeping durable transport attached',
         {
@@ -4799,6 +4905,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       return;
     }
 
+    if (authToken === null) {
+      notifyAuthTokenWaiters();
+    }
     try {
       await teardownTransport();
     } catch (error) {
@@ -4808,6 +4917,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       throw error;
     }
     if (disposePromise) {
+      notifyAuthTokenWaiters();
       return;
     }
 
@@ -4817,6 +4927,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       });
       return;
     }
+
+    notifyAuthTokenWaiters();
+    for (const replica of activeRoostReplicas) replica.refresh();
 
     deps.onControlConnectionStateChange?.('connecting');
     if (!(await attachWebDurableTransportUnlessSuperseded({ startPresence: true }))) {
@@ -5483,6 +5596,18 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
             },
           }
         );
+        const sessionObservation = repo.observeDocs(
+          () => {
+            wakeReader();
+          },
+          {
+            query: { prefix: roomId },
+            filter: {
+              docIds: [roomId],
+              kinds: ['doc-metadata', 'doc-existence-changed'],
+            },
+          }
+        );
         ownerMachineMeta = machineObservation.snapshot.find(
           (entry) => entry.docId === machineRoomId
         )?.meta as MachineMeta | undefined;
@@ -5492,80 +5617,22 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         window.addEventListener('offline', wakeReader);
         disposeReaderObservation = () => {
           machineObservation.unsubscribe();
+          sessionObservation.unsubscribe();
           sessionReaderWakeListeners.delete(wakeReader);
           document.removeEventListener('visibilitychange', wakeReader);
           window.removeEventListener('online', wakeReader);
           window.removeEventListener('offline', wakeReader);
           readerWakes.clear();
         };
-        const bridge: RemoteRoostSessionBridgeOptions = {
-          ...(cloudPlaneEnabled && !protectedContent
-            ? {
-                onHistorySync: (next: RoostHistorySyncState) => {
-                  historySync = next;
-                  for (const listener of historySyncListeners) listener();
-                },
-                cloudHistory: (targetSessionId: SessionId) => {
-                  let meta: Record<string, unknown> | undefined;
-                  return createRoostHistoryReplica({
-                    accountId: deps.accountId,
-                    workspaceId,
-                    machineId,
-                    sessionId: targetSessionId,
-                    replicaNamespace: eagerSyncScope,
-                    getBinding: () => roostCloudHistoryBinding(meta),
-                    observeBinding: (wake) => {
-                      const observation = repo.observeDocs(
-                        (event) => {
-                          if (event.kind === 'doc-metadata') meta = { ...meta, ...event.patch };
-                          if (
-                            event.kind === 'doc-existence-changed' &&
-                            (event.to === 'missing' || event.to === 'deleted')
-                          )
-                            meta = undefined;
-                          wake();
-                        },
-                        {
-                          query: { prefix: roomId },
-                          filter: {
-                            docIds: [roomId],
-                            kinds: ['doc-metadata', 'doc-existence-changed'],
-                            metadataFields: ['roostCloudGeneration', 'roostCloudAuthor'],
-                          },
-                        }
-                      );
-                      meta = observation.snapshot.find(
-                        (row) => row.docId === roomId && !row.deleted
-                      )?.meta;
-                      return observation.unsubscribe;
-                    },
-                    requestGrant: async (signal) => {
-                      await waitForContentAdmission(signal);
-                      return await getRoostCloudHistoryReadGrant(
-                        { workspaceId, machineId, sessionId: targetSessionId },
-                        authToken,
-                        AbortSignal.any([signal, sessionReaderAbort.signal])
-                      );
-                    },
-                  });
-                },
-              }
-            : {}),
+        const sharedBridgeOptions = {
           coherentInspection: () => machineSupportsSessionHistoryInspection(ownerMachineMeta),
+          cursorPaging: () => machineSupportsSessionHistoryProtocol(ownerMachineMeta),
           incremental: () => machineSupportsSessionHistoryIncremental(ownerMachineMeta),
           patches: () => machineSupportsSessionHistoryPatches(ownerMachineMeta),
-          cacheNamespace: protectedContent
-            ? encryptedLocalInstance(deps.e2eeLocalIdentity!)
-            : undefined,
-          live: () =>
-            !protectedContent && machineSupportsSessionHistorySubscription(ownerMachineMeta),
-          ...(protectedContent
-            ? { pollIntervalMs: 5000 }
-            : { subscribeHistory: subscribeSessionHistory }),
           active: () =>
             document.visibilityState !== 'hidden' &&
             (targetRouter.getPlaneForMachine(machineId) === 'local' || isBrowserOnline()),
-          subscribeWake: (wake) => {
+          subscribeWake: (wake: () => void) => {
             readerWakes.add(wake);
             return () => {
               readerWakes.delete(wake);
@@ -5574,24 +5641,71 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           accountId: deps.accountId,
           workspaceId,
           machineId,
-          requestHistoryRead: async (targetMachineId, targetSessionId, query) =>
-            await requestSessionHistoryRead(targetMachineId, targetSessionId, query),
-          requestHistoryWrite: async ({
-            machineId: targetMachineId,
-            sessionId: targetSessionId,
-            operation,
-            payload,
-          }) =>
-            await requestSessionHistoryWrite(targetMachineId, {
-              sessionId: targetSessionId,
-              operation,
-              payload,
-            }),
         };
         rendererSessionDataFactory = protectedContent
-          ? createRemoteRoostSessionDataFactory(bridge)
+          ? createRemoteRoostSessionDataFactory({
+              ...sharedBridgeOptions,
+              cacheNamespace: encryptedLocalInstance(deps.e2eeLocalIdentity!),
+              live: () => false,
+              pollIntervalMs: 5000,
+              requestHistoryRead: async (targetMachineId, targetSessionId, query) =>
+                await requestSessionHistoryRead(targetMachineId, targetSessionId, query),
+              requestHistoryWrite: async ({
+                machineId: targetMachineId,
+                sessionId: targetSessionId,
+                operation,
+                payload,
+              }) =>
+                await requestSessionHistoryWrite(targetMachineId, {
+                  sessionId: targetSessionId,
+                  operation,
+                  payload,
+                }),
+            })
           : createRoostSessionDataFactoryForMachine({
-              ...bridge,
+              ...sharedBridgeOptions,
+              ...(cloudPlaneEnabled && Boolean(deps.accountId?.trim())
+                ? {
+                    onHistorySync: (next: RoostHistorySyncState) => {
+                      historySync = next;
+                      for (const listener of historySyncListeners) listener();
+                    },
+                    cloudHistory: (targetSessionId: SessionId) => {
+                      const replica = createRoostHistoryReplica({
+                        accountId: deps.accountId,
+                        workspaceId,
+                        sessionId: targetSessionId,
+                        webSocketEnabled: streamsWebSocketEnabled,
+                        wsAuthPoolKey,
+                        ...(streamsWebSocketEnabled
+                          ? { webSocketAuth: workspaceStreamsWebSocketAuth }
+                          : {}),
+                        isSyncAllowed: () =>
+                          !disposePromise && (Boolean(authToken) || !authTokenResolved),
+                        resolveStreamsTransport: (accessOptions) =>
+                          getWorkspaceStreamsGrant({
+                            forceRefresh: accessOptions?.forceRefresh,
+                            ...(accessOptions?.previousToken !== undefined
+                              ? { previousToken: accessOptions.previousToken }
+                              : {}),
+                            signal: accessOptions?.signal
+                              ? AbortSignal.any([accessOptions.signal, sessionReaderAbort.signal])
+                              : sessionReaderAbort.signal,
+                          }),
+                      });
+                      activeRoostReplicas.add(replica);
+                      const originalDispose = replica.dispose;
+                      return {
+                        ...replica,
+                        dispose: () => {
+                          activeRoostReplicas.delete(replica);
+                          originalDispose();
+                        },
+                      };
+                    },
+                  }
+                : {}),
+              live: () => machineSupportsSessionHistorySubscription(ownerMachineMeta),
               resolvePlane: async (targetMachineId) => {
                 await waitForContentAdmission();
                 const plane = await targetRouter.resolvePlaneForMachine(targetMachineId, {
@@ -6333,25 +6447,22 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   const isEagerSyncSessionVisible = (sessionId: SessionId): boolean =>
     eagerSyncVisibleSessionIds?.has(sessionId) ?? false;
 
-  const seedBackgroundSyncSnapshots = async (): Promise<void> => {
-    const { sessions } = await readSessionAndMachineMetas(repo, deps.readDocMetaCache);
-    for (const [roomId, meta] of Object.entries(sessions)) {
-      const sessionId = sessionIdFromRoomId(roomId);
-      backgroundSyncSnapshots.set(sessionId, toSessionActivitySnapshot(sessionId, meta));
-    }
-  };
-
   const beginBackgroundSyncCoordinator = () => {
     if (backgroundSyncCoordinator || backgroundSyncCoordinatorStartPromise || disposePromise) {
       return;
     }
 
+    let changedDuringSeed: Set<SessionId> | undefined = new Set();
     const watchHandle = repo.watch(
       (event) => {
-        if (event.kind !== 'doc-metadata' || !isSessionDocRoomId(event.docId)) {
+        if (
+          (event.kind !== 'doc-metadata' && event.kind !== 'doc-existence-changed') ||
+          !isSessionDocRoomId(event.docId)
+        ) {
           return;
         }
         const sessionId = sessionIdFromRoomId(event.docId);
+        changedDuringSeed?.add(sessionId);
         void repo.getDocMeta(event.docId).then((entry) => {
           if (!entry || isLoroRepoDocDeleted(entry)) {
             backgroundSyncSnapshots.delete(sessionId);
@@ -6365,7 +6476,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           backgroundSyncActivityListener?.(snapshot);
         });
       },
-      { kinds: ['doc-metadata'] }
+      { kinds: ['doc-metadata', 'doc-existence-changed'] }
     );
     watchHandles.push(watchHandle);
 
@@ -6435,7 +6546,24 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       });
 
       const coordinator = backgroundSyncCoordinator;
-      await seedBackgroundSyncSnapshots().catch(() => {});
+      try {
+        const { sessions } = await readSessionAndMachineMetas(
+          repo,
+          deps.readDocMetaCache,
+          sessionReaderAbort.signal
+        );
+        if (!disposePromise && backgroundSyncCoordinator === coordinator) {
+          for (const [roomId, meta] of Object.entries(sessions)) {
+            const sessionId = sessionIdFromRoomId(roomId);
+            if (!changedDuringSeed?.has(sessionId)) {
+              backgroundSyncSnapshots.set(sessionId, toSessionActivitySnapshot(sessionId, meta));
+            }
+          }
+        }
+      } catch {
+        void 0;
+      }
+      changedDuringSeed = undefined;
       if (disposePromise || backgroundSyncCoordinator !== coordinator) {
         highWaterStore.close();
         if (backgroundSyncHighWaterStore === highWaterStore) {
@@ -6456,6 +6584,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         backgroundSyncHighWaterStore = null;
       })
       .finally(() => {
+        changedDuringSeed = undefined;
         backgroundSyncCoordinatorStartPromise = null;
       });
   };
@@ -6526,6 +6655,10 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         encryptedDispatch = undefined;
       });
       await closeStep('readers', () => {
+        authTokenResolved = true;
+        notifyAuthTokenWaiters();
+        for (const replica of activeRoostReplicas) replica.dispose();
+        activeRoostReplicas.clear();
         sessionReaderAbort.abort();
         windowBootstrap?.close();
         sharedWindowDocuments.clear();
@@ -6667,6 +6800,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           localTransportAttachPromise,
           localStartupPromise,
           initialTokenAttachPromise,
+          cloudTransportDetachPromise,
         ]);
         await reconnectsClosed;
         // No reconnect sweep can add work after its loop has closed. Timed-out
@@ -7032,6 +7166,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestSessionGoal,
     requestSessionTerminate,
     requestSessionFork,
+    requestSessionGenerateTitle,
     requestSessionEditAndResend,
     requestSessionDispatchTurn,
     requestFilePreview,

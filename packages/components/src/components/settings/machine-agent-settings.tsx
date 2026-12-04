@@ -1782,7 +1782,7 @@ export function MachineAgentSettings({
   const title =
     mode === 'machines'
       ? t('settings.tabs.machines', 'Machines')
-      : t('settings.tabs.agents', 'Agents');
+      : t('settings.tabs.aiProviders', 'AI Providers');
   const subtitle =
     mode === 'machines'
       ? t(

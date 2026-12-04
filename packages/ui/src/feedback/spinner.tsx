@@ -1,7 +1,10 @@
 import * as stylex from '@stylexjs/stylex';
-import { forwardRef, type ComponentProps } from 'react';
+import { createContext, useContext, forwardRef, type ComponentProps } from 'react';
 import { appendClassName } from '../internal/class-name';
 import { feedbackSurface as surface } from './surface';
+
+/** Hosts supply translated default text; explicit labels and null remain authoritative. */
+export const SpinnerLabelContext = createContext('Loading');
 
 export type SpinnerSize = 'small' | 'medium' | 'large';
 
@@ -47,9 +50,11 @@ const dynamic = stylex.create({
  * box asymmetrically and turn the spin into an orbit.
  */
 export const Spinner = forwardRef<SVGSVGElement, SpinnerProps>(function Spinner(
-  { size = 'medium', diameter, label = 'Loading', className, ...rest },
+  { size = 'medium', diameter, label: explicitLabel, className, ...rest },
   ref
 ) {
+  const defaultLabel = useContext(SpinnerLabelContext);
+  const label = explicitLabel === undefined ? defaultLabel : explicitLabel;
   const box = stylex.props(
     surface.spinnerSpin,
     SIZES[size],

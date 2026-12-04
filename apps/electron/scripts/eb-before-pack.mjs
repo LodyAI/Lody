@@ -2,6 +2,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import {
+  installSorbetEsbuildBinary,
   installEmbeddedKeyringBinding,
   installEmbeddedRoostBinding,
   installEmbeddedNodePtyBinding,
@@ -46,6 +47,7 @@ export default async function beforePack(context) {
     }
     console.log(`[icon.icns] validated ${path.basename(icnsPath)}`)
   }
+  installSorbetEsbuildBinary({ platform, arch: archName })
   installEmbeddedSqliteBinding({ platform, arch: archName })
   installEmbeddedNodePtyBinding({ platform, arch: archName })
   installEmbeddedKeyringBinding({ platform, arch: archName })

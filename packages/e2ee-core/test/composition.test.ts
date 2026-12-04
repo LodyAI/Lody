@@ -300,4 +300,65 @@ describe('E2eeWorkflows composition', () => {
       )
     );
   });
+
+  it('node custody closes temporary X-Wing handles on verification failure and forgetDevice', async () => {
+    const { makeNodeE2eeCustody } = await import('@lody/e2ee-core/adapters/node-custody');
+    const { openEncryptionHandleCountForTests } =
+      await import('../src/internal/foundation/encryption-handle');
+    const f = envelopeFixture();
+    const dir = mkdtempSync(path.join(tmpdir(), 'e2ee-node-custody-'));
+    dirs.push(dir);
+    const wrapper = {
+      protection: 'os-keystore' as const,
+      wrap: async (plain: string) => new Uint8Array(Buffer.from(plain, 'utf8')),
+      unwrap: async (blob: Uint8Array) => ({
+        result: Buffer.from(blob).toString('utf8'),
+        shouldReEncrypt: false,
+      }),
+    };
+    const subtle = globalThis.crypto.subtle;
+    const originalVerify = subtle.verify.bind(subtle);
+    let failVerify = false;
+    subtle.verify = (async (...args: Parameters<SubtleCrypto['verify']>) => {
+      if (failVerify) throw new Error('simulated subtle.verify failure');
+      return await originalVerify(...args);
+    }) as SubtleCrypto['verify'];
+    const beforeAll = openEncryptionHandleCountForTests();
+    try {
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const custody = yield* makeNodeE2eeCustody({ directory: dir, wrapper });
+            const created = yield* custody.createDevice(f.context.genesis, 'personal');
+            const afterCreate = openEncryptionHandleCountForTests();
+            expect(afterCreate).toBe(beforeAll + 1);
+
+            expect(
+              yield* custody.forgetDevice(f.context.genesis, f.phone.publicKey, 'personal')
+            ).toBe(false);
+            expect(openEncryptionHandleCountForTests()).toBe(afterCreate);
+
+            failVerify = true;
+            try {
+              const failed = yield* Effect.result(
+                custody.openDevice(f.context.genesis, 'personal')
+              );
+              expect(Result.isFailure(failed)).toBe(true);
+              expect(openEncryptionHandleCountForTests()).toBe(afterCreate);
+            } finally {
+              failVerify = false;
+            }
+
+            expect(
+              yield* custody.forgetDevice(f.context.genesis, created.publicKey, 'personal')
+            ).toBe(true);
+            expect(openEncryptionHandleCountForTests()).toBe(afterCreate);
+          })
+        )
+      );
+    } finally {
+      subtle.verify = originalVerify;
+    }
+    expect(openEncryptionHandleCountForTests()).toBe(beforeAll);
+  });
 });

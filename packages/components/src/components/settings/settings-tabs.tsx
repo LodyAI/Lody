@@ -17,7 +17,6 @@ import {
   Info,
   Keyboard,
   Monitor,
-  Palette,
   Plug,
   FileText,
   SlidersHorizontal,
@@ -25,14 +24,41 @@ import {
   Sparkles,
   UserRound,
   UserRoundCog,
+  Users,
 } from 'lucide-react';
 
-export type SettingsSectionId = 'account' | 'personal' | 'workspace' | 'other';
+export type SettingsSectionId =
+  | 'account'
+  | 'personal'
+  | 'workspace'
+  | 'agent'
+  | 'billing'
+  | 'other';
+
+/**
+ * Nav groups in order. Groups are by purpose and frequency, not by who owns the
+ * setting: the headerless top holds the personal pages, the headerless bottom
+ * holds About. A group with no visible entry is not drawn.
+ */
+export const SETTINGS_NAV_SECTIONS: Array<{
+  id: Exclude<SettingsSectionId, 'account'>;
+  headingKey: string | null;
+  defaultHeading: string | null;
+}> = [
+  { id: 'personal', headingKey: null, defaultHeading: null },
+  { id: 'workspace', headingKey: 'settings.sections.workspace', defaultHeading: 'Workspace' },
+  { id: 'agent', headingKey: 'settings.sections.agent', defaultHeading: 'Agent' },
+  {
+    id: 'billing',
+    headingKey: 'settings.sections.usageBilling',
+    defaultHeading: 'Usage & billing',
+  },
+  { id: 'other', headingKey: null, defaultHeading: null },
+];
 
 export type SettingsTabId =
   | 'account'
   | 'preferences'
-  | 'appearance'
   | 'keyboard-shortcuts'
   | 'workspace'
   | 'shares'
@@ -54,7 +80,6 @@ export type SettingsTabId =
 export type SettingsPath =
   | '/$workspaceName/settings/account'
   | '/$workspaceName/settings/preferences'
-  | '/$workspaceName/settings/appearance'
   | '/$workspaceName/settings/keyboard-shortcuts'
   | '/$workspaceName/settings/workspace'
   | '/$workspaceName/settings/shares'
@@ -87,10 +112,15 @@ export type SettingsTabConfig = {
   lodyAgent?: boolean;
   /** Needs the desktop host's workspace bundle service (file dialogs and the local agent). */
   workspaceBundleHost?: boolean;
+  /**
+   * A sub-page reached from a row on its parent page. It keeps its own route and
+   * tab id, is not a nav entry, and the nav highlights the parent while it is open.
+   */
+  parent?: SettingsTabId;
   path: SettingsPath;
 };
 
-export const SETTINGS_DEFAULT_TAB: SettingsTabId = 'account';
+export const SETTINGS_DEFAULT_TAB: SettingsTabId = 'preferences';
 
 export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = [
   {
@@ -110,21 +140,15 @@ export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = [
     icon: SlidersHorizontal,
     path: '/$workspaceName/settings/preferences',
   },
-  {
-    id: 'appearance',
-    section: 'personal',
-    labelKey: 'settings.tabs.appearance',
-    descriptionKey: 'settings.categories.appearance.description',
-    icon: Palette,
-    path: '/$workspaceName/settings/appearance',
-  },
+
   {
     id: 'keyboard-shortcuts',
     section: 'personal',
-    labelKey: 'settings.tabs.keyboardShortcuts',
+    labelKey: 'settings.subpages.keyboardShortcuts',
     descriptionKey: 'settings.categories.keyboardShortcuts.description',
     icon: Keyboard,
     desktopOnly: true,
+    parent: 'preferences',
     path: '/$workspaceName/settings/keyboard-shortcuts',
   },
   {
@@ -137,63 +161,42 @@ export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = [
     path: '/$workspaceName/settings/workspace',
   },
   {
+    id: 'people',
+    section: 'workspace',
+    labelKey: 'settings.tabs.people',
+    descriptionKey: 'settings.categories.people.description',
+    icon: Users,
+    capability: 'cloudAccount',
+    path: '/$workspaceName/settings/people',
+  },
+  {
+    id: 'shares',
+    section: 'workspace',
+    labelKey: 'settings.subpages.shares',
+    descriptionKey: 'settings.shares.description',
+    icon: Share2,
+    capability: 'teamSharing',
+    parent: 'workspace',
+    path: '/$workspaceName/settings/shares',
+  },
+  {
+    id: 'data',
+    section: 'workspace',
+    labelKey: 'settings.subpages.data',
+    descriptionKey: 'settings.categories.workspaceData.description',
+    icon: DatabaseBackup,
+    desktopOnly: true,
+    workspaceBundleHost: true,
+    parent: 'workspace',
+    path: '/$workspaceName/settings/data',
+  },
+  {
     id: 'machines',
     section: 'workspace',
     labelKey: 'settings.tabs.machines',
     descriptionKey: 'settings.categories.machines.description',
     icon: Monitor,
     path: '/$workspaceName/settings/machines',
-  },
-  {
-    id: 'agents',
-    section: 'workspace',
-    labelKey: 'settings.tabs.agents',
-    descriptionKey: 'settings.categories.agents.description',
-    icon: Bot,
-    path: '/$workspaceName/settings/agents',
-  },
-  {
-    id: 'lody-agent',
-    section: 'workspace',
-    labelKey: 'settings.tabs.lodyAgent',
-    descriptionKey: 'settings.categories.lodyAgent.description',
-    icon: Sparkles,
-    lodyAgent: true,
-    path: '/$workspaceName/settings/lody-agent',
-  },
-  {
-    // Beside Agents on purpose: a provider says how an agent starts, a Role
-    // says how one is used, and the two must not read as one editor.
-    id: 'agent-roles',
-    section: 'workspace',
-    labelKey: 'settings.tabs.agentRoles',
-    descriptionKey: 'settings.categories.agentRoles.description',
-    icon: UserRoundCog,
-    path: '/$workspaceName/settings/agent-roles',
-  },
-  {
-    id: 'memory',
-    section: 'workspace',
-    labelKey: 'settings.tabs.memory',
-    descriptionKey: 'settings.memory.description',
-    icon: Brain,
-    path: '/$workspaceName/settings/memory',
-  },
-  {
-    id: 'mcp',
-    section: 'workspace',
-    labelKey: 'settings.tabs.mcp',
-    descriptionKey: 'settings.categories.mcp.description',
-    icon: Plug,
-    path: '/$workspaceName/settings/mcp',
-  },
-  {
-    id: 'prompt-shortcuts',
-    section: 'workspace',
-    labelKey: 'settings.tabs.promptShortcuts',
-    descriptionKey: 'settings.categories.promptShortcuts.description',
-    icon: FileText,
-    path: '/$workspaceName/settings/prompt-shortcuts',
   },
   {
     id: 'projects',
@@ -206,15 +209,65 @@ export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = [
   {
     id: 'github',
     section: 'workspace',
-    labelKey: 'settings.tabs.github',
+    labelKey: 'settings.subpages.github',
     descriptionKey: 'settings.categories.github.description',
     icon: Github,
     capability: 'githubIntegration',
+    parent: 'projects',
     path: '/$workspaceName/settings/github',
   },
   {
+    id: 'agents',
+    section: 'agent',
+    labelKey: 'settings.tabs.aiProviders',
+    descriptionKey: 'settings.categories.agents.description',
+    icon: Bot,
+    path: '/$workspaceName/settings/agents',
+  },
+  {
+    id: 'lody-agent',
+    section: 'agent',
+    labelKey: 'settings.tabs.lodyAgent',
+    descriptionKey: 'settings.categories.lodyAgent.description',
+    icon: Sparkles,
+    lodyAgent: true,
+    path: '/$workspaceName/settings/lody-agent',
+  },
+  {
+    id: 'mcp',
+    section: 'agent',
+    labelKey: 'settings.tabs.mcp',
+    descriptionKey: 'settings.categories.mcp.description',
+    icon: Plug,
+    path: '/$workspaceName/settings/mcp',
+  },
+  {
+    id: 'agent-roles',
+    section: 'agent',
+    labelKey: 'settings.tabs.roles',
+    descriptionKey: 'settings.categories.agentRoles.description',
+    icon: UserRoundCog,
+    path: '/$workspaceName/settings/agent-roles',
+  },
+  {
+    id: 'prompt-shortcuts',
+    section: 'agent',
+    labelKey: 'settings.tabs.promptShortcuts',
+    descriptionKey: 'settings.categories.promptShortcuts.description',
+    icon: FileText,
+    path: '/$workspaceName/settings/prompt-shortcuts',
+  },
+  {
+    id: 'memory',
+    section: 'agent',
+    labelKey: 'settings.tabs.memory',
+    descriptionKey: 'settings.memory.description',
+    icon: Brain,
+    path: '/$workspaceName/settings/memory',
+  },
+  {
     id: 'ai-usage',
-    section: 'workspace',
+    section: 'billing',
     labelKey: 'settings.tabs.aiUsage',
     descriptionKey: 'settings.categories.aiUsage.description',
     icon: ChartNoAxesCombined,
@@ -222,32 +275,13 @@ export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = [
     path: '/$workspaceName/settings/ai-usage',
   },
   {
-    id: 'shares',
-    section: 'workspace',
-    labelKey: 'settings.tabs.shares',
-    descriptionKey: 'settings.shares.description',
-    icon: Share2,
-    capability: 'teamSharing',
-    path: '/$workspaceName/settings/shares',
-  },
-  {
     id: 'billing',
-    section: 'workspace',
+    section: 'billing',
     labelKey: 'settings.tabs.billing',
     descriptionKey: 'settings.categories.billing.description',
     icon: CreditCard,
     capability: 'billing',
     path: '/$workspaceName/settings/billing',
-  },
-  {
-    id: 'data',
-    section: 'workspace',
-    labelKey: 'settings.tabs.workspaceData',
-    descriptionKey: 'settings.categories.workspaceData.description',
-    icon: DatabaseBackup,
-    desktopOnly: true,
-    workspaceBundleHost: true,
-    path: '/$workspaceName/settings/data',
   },
   {
     id: 'about',
@@ -274,18 +308,23 @@ export function useVisibleSettingsTabs(): SettingsTabConfig[] {
   );
 }
 
+/** The nav entry that stands for a tab: a sub-page's parent, else the tab itself. */
+export function getSettingsNavTabId(tab: SettingsTabConfig): SettingsTabId {
+  return tab.parent ?? tab.id;
+}
+
 export function getActiveSettingsTabId(pathname: string): SettingsTabId | null {
   const suffixes: Array<[string, SettingsTabId]> = [
     ['/settings/account', 'account'],
     ['/settings/data', 'data'],
     ['/settings/preferences', 'preferences'],
     ['/settings/general', 'preferences'],
-    ['/settings/appearance', 'appearance'],
+    ['/settings/appearance', 'preferences'],
     ['/settings/keyboard-shortcuts', 'keyboard-shortcuts'],
     ['/settings/my-machines', 'machines'],
     ['/settings/workspace', 'workspace'],
     ['/settings/shares', 'shares'],
-    ['/settings/people', 'workspace'],
+    ['/settings/people', 'people'],
     ['/settings/machines', 'machines'],
     ['/settings/devices', 'machines'],
     ['/settings/agents', 'agents'],

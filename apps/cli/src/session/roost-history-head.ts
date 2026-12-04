@@ -37,10 +37,15 @@ export function decodeRoostHead(raw: Uint8Array): RoostPublishedHead {
           ? !Array.isArray(value.change.businessIds) ||
             value.change.businessIds.some((id) => typeof id !== 'string')
           : value.change.kind !== 'structure' ||
-            !Number.isSafeInteger(value.change.from) ||
-            value.change.from < 0 ||
-            !Number.isSafeInteger(value.change.to) ||
-            value.change.to < value.change.from)))
+            (value.change.from === undefined) !== (value.change.to === undefined) ||
+            (value.change.from !== undefined &&
+              (!Number.isSafeInteger(value.change.from) ||
+                value.change.from < 0 ||
+                !Number.isSafeInteger(value.change.to) ||
+                value.change.to! < value.change.from)) ||
+            (value.change.ids !== undefined &&
+              (!Array.isArray(value.change.ids) ||
+                value.change.ids.some((id) => typeof id !== 'string'))))))
   )
     throw new Error('Invalid Roost published head');
   return value;
@@ -88,13 +93,30 @@ export class RoostHistoryHead {
   plan(cursor: bigint, count: number, change: RoostHistoryChange | undefined): RoostHeadPlan {
     const host = this.host();
     const previous = this.cached?.host === host ? this.cached : undefined;
+    const sanitizedChange: RoostHistoryChange | null = !change
+      ? null
+      : change.kind === 'changed'
+        ? { kind: 'changed', businessIds: [...change.businessIds] }
+        : {
+            kind: 'structure',
+            ...(change.from !== undefined && change.to !== undefined
+              ? {
+                  from: Math.min(change.from, change.to),
+                  to: Math.max(change.from, change.to),
+                }
+              : {
+                  ...(change.from !== undefined ? { from: change.from } : {}),
+                  ...(change.to !== undefined ? { to: change.to } : {}),
+                }),
+            ...(change.ids !== undefined ? { ids: [...change.ids] } : {}),
+          };
     const head: RoostPublishedHead = {
       version: 1,
       scope: this.scope(),
       cursor: cursor.toString(),
       historyRevision: (previous?.head.historyRevision ?? 0) + 1,
       historyCount: count,
-      change: change ?? null,
+      change: sanitizedChange,
     };
     const raw = encodeRoostHead(head);
     return {
