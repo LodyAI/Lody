@@ -753,16 +753,15 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       docCursors: remoteCursorStore,
       meta: nativeMeta,
       signal: legacyBacklogReplay.signal,
-      onRound: (replay) => {
-        if (replay.refused.length || replay.deferred.length || replay.unrecognized.length)
-          console.warn('[native-meta] legacy backlog replay incomplete', {
-            workspaceId: deps.workspaceId,
-            written: replay.written,
-            refused: replay.refused.length,
-            deferred: replay.deferred.length,
-            unrecognized: replay.unrecognized.length,
-          });
-      },
+      // Warn level so main's log keeps every round: it runs only on the native engine.
+      onRound: (replay) =>
+        console.warn('[native-meta] legacy backlog replay round', {
+          workspaceId: deps.workspaceId,
+          written: replay.written,
+          refused: replay.refused.length,
+          deferred: replay.deferred.length,
+          unrecognized: replay.unrecognized.length,
+        }),
     }).catch((error: unknown) => {
       console.warn('[native-meta] legacy backlog replay failed; retrying on next start', {
         workspaceId: deps.workspaceId,
