@@ -570,6 +570,17 @@ export class ScheduleRepository {
           ? await this.declaration(document)
           : undefined;
       const e2eeIntent = await this.declaration(document, manualRunKey);
+      if (args.expectedActivationId !== undefined) {
+        const currentVersion = await this.read(args.scheduleId);
+        const publishedVersion = registry.flock.get(
+          scheduleRegistryKeys.schedule(args.scheduleId)
+        ) as { activationId?: string } | undefined;
+        if (
+          currentVersion?.definition.activationId !== args.expectedActivationId ||
+          publishedVersion?.activationId !== args.expectedActivationId
+        )
+          throw new ScheduleChangedError('Schedule changed since this run was requested');
+      }
       // Obtain both signatures before appending either declaration.
       if (definitionIntent !== undefined)
         recordScheduleAuthorization(handle.doc as LoroDoc, document, undefined, definitionIntent);

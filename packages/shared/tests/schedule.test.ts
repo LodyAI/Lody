@@ -293,6 +293,9 @@ describe('Schedule persistence contract', () => {
       create: true,
     });
     moveRowDuringSigning = true;
+    const authorizationsAfterSave = (
+      docs.get('schedule-signed')?.toJSON() as { scheduleAuthorizations: unknown }
+    ).scheduleAuthorizations;
     await expect(
       repository.requestRun({
         scheduleId: 'signed',
@@ -303,6 +306,10 @@ describe('Schedule persistence contract', () => {
       })
     ).rejects.toThrow('Schedule changed');
     expect(rows.get(JSON.stringify(scheduleRegistryKeys.manual('signed', 'run-1')))).toBeUndefined();
+    expect(
+      (docs.get('schedule-signed')?.toJSON() as { scheduleAuthorizations: unknown })
+        .scheduleAuthorizations
+    ).toEqual(authorizationsAfterSave);
   });
 
   it('writes the definition durably before enabling its Registry and reads absent docs without seeding', async () => {
