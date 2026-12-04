@@ -21,6 +21,7 @@ import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
 import {
   useAutoWakeCloudMachineOnIntent,
   useEnsureCloudMachineAwake,
+  useFlushPendingCloudMachineSendWakes,
 } from '../src/hooks/use-ensure-cloud-machine-awake';
 import { TEST_CLOUD_PLATFORM } from './test-platform';
 import {
@@ -760,6 +761,11 @@ describe('useAutoWakeCloudMachineOnIntent & useEnsureCloudMachineAwake', () => {
       ) => Promise<void>
     > = [];
 
+    function SyncHost() {
+      useFlushPendingCloudMachineSendWakes();
+      return null;
+    }
+
     function Harness({
       intentKey,
       targetMachineId,
@@ -775,12 +781,19 @@ describe('useAutoWakeCloudMachineOnIntent & useEnsureCloudMachineAwake', () => {
       return null;
     }
 
-    const renderHarness = async (intentKey: string | null, targetMachineId: MachineId | null) => {
+    const renderHarness = async (
+      intentKey: string | null,
+      targetMachineId: MachineId | null,
+      mountChat = true
+    ) => {
       await act(async () => {
         root.render(
           <PlatformContext.Provider value={{ ...TEST_CLOUD_PLATFORM, cloudApi: testCloudApi }}>
             <Provider store={store}>
-              <Harness intentKey={intentKey} targetMachineId={targetMachineId} />
+              <SyncHost />
+              {mountChat ? (
+                <Harness intentKey={intentKey} targetMachineId={targetMachineId} />
+              ) : null}
             </Provider>
           </PlatformContext.Provider>
         );
@@ -887,5 +900,26 @@ describe('useAutoWakeCloudMachineOnIntent & useEnsureCloudMachineAwake', () => {
       });
     });
     expect(actionCalls).toHaveLength(5);
+
+    vi.advanceTimersByTime(10_000);
+    await act(async () => {
+      store.set(setWorkspaceCloudMachinesAtom, {
+        workspaceId: 'ws-intent',
+        machines: [{ ...cloudSummary, lifecycleState: 'updating_spec', powerState: 'asleep' }],
+      });
+    });
+    await act(async () => {
+      await initialEnsureAwake(machineId, { reason: 'send' });
+    });
+    expect(actionCalls).toHaveLength(5);
+
+    await renderHarness(null, null, false);
+    await act(async () => {
+      store.set(setWorkspaceCloudMachinesAtom, {
+        workspaceId: 'ws-intent',
+        machines: [{ ...cloudSummary, lifecycleState: 'ready', powerState: 'asleep' }],
+      });
+    });
+    expect(actionCalls).toHaveLength(6);
   });
 });

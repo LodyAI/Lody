@@ -243,7 +243,7 @@ export function useEnsureCloudMachineAwake() {
   const realOnlineMachineIdsRef = useRef(realOnlineMachineIds);
   realOnlineMachineIdsRef.current = realOnlineMachineIds;
 
-  const ensureAwake = useCallback(
+  return useCallback(
     async (
       machineId: MachineId | string | null | undefined,
       options?: EnsureCloudMachineAwakeOptions
@@ -277,9 +277,16 @@ export function useEnsureCloudMachineAwake() {
     },
     [store]
   );
+}
+
+/** Workspace-level host hook that resets wake cooldowns on sleep transitions and flushes deferred send wakes once ready. */
+export function useFlushPendingCloudMachineSendWakes(): void {
+  const cloudAccountAvailable = usePlatformCapability('cloudAccount');
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const cloudMachinesById = useAtomValue(workspaceCloudMachinesByIdAtom);
+  const ensureAwake = useEnsureCloudMachineAwake();
 
   useEffect(() => {
-    const workspaceId = store.get(currentWorkspaceIdAtom);
     if (!workspaceId) return;
     for (const machine of cloudMachinesById.values()) {
       sharedWakeCoordinator.notePowerState(
@@ -295,9 +302,7 @@ export function useEnsureCloudMachineAwake() {
     )) {
       void ensureAwake(readyMachineId, { reason: 'send' });
     }
-  }, [cloudAccountAvailable, cloudMachinesById, ensureAwake, store]);
-
-  return ensureAwake;
+  }, [cloudAccountAvailable, cloudMachinesById, ensureAwake, workspaceId]);
 }
 
 /** Wakes a cloud machine only on user intent changes or initial catalog load, never on heartbeat expiry. */
