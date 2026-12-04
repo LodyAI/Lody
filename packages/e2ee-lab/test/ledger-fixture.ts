@@ -6,11 +6,14 @@ import { Effect, Result } from 'effect';
 import { startDevServer } from '@loro-dev/sqlite-riverrun';
 import { StreamsClient } from '@loro-dev/streams-client';
 import { Bytes } from '@lody/e2ee-core';
+import { deriveXWingPublicKey } from '@lody/e2ee-core/internal';
 import { encodeCbor, type CborValue } from '@lody/e2ee-core/protocol';
 import { hashRecordBytes, verifyLedger } from '@lody/e2ee-core/protocol';
 import { frameLedgerRecord } from '@lody/e2ee-core/protocol';
 import { expect } from 'vitest';
 const ok = Result.getOrThrow;
+export const xwingPk = (n: number) =>
+  ok(Bytes.encryptionPublicKey(deriveXWingPublicKey(new Uint8Array(32).fill(n))!));
 /** Synthetic account and signing seed, real Ed25519 and public protocol codec. */
 export function history(syntheticSigningSeed = 51) {
   const key = createPrivateKey({
@@ -40,10 +43,11 @@ export function history(syntheticSigningSeed = 51) {
     );
   const genesis = signed([
     1,
+    1,
     publicKey,
     new Uint8Array(32).fill(52),
     new Uint8Array(16).fill(53),
-    new Uint8Array(32).fill(54),
+    xwingPk(54).toBytes(),
     new Uint8Array(32).fill(55),
   ]);
   const anchor = ok(Bytes.genesisHash(hashRecordBytes(genesis).toBytes()));

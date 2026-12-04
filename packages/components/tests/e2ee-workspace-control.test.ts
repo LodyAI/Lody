@@ -10,6 +10,7 @@ import {
   recordSigningBytes,
   type CborValue,
 } from '@lody/e2ee-core/protocol';
+import { deriveXWingPublicKey } from '@lody/e2ee-core/internal';
 import type { E2eeWorkspaceHistoryPage } from '@lody/cloud-api';
 import type { PlatformE2eeWorkspaces } from '@lody/platform';
 import {
@@ -85,7 +86,15 @@ function historyFixture(commitment = 6) {
       encodeCbor([body, new Uint8Array(sign(null, recordSigningBytes(bytes), privateKey))])
     );
   };
-  const genesis = signed([1, publicKey, fill(32, 2), fill(16, 3), fill(32, 4), fill(32, 5)]);
+  const genesis = signed([
+    1,
+    1,
+    publicKey,
+    fill(32, 2),
+    fill(16, 3),
+    deriveXWingPublicKey(fill(32, 4))!,
+    fill(32, 5),
+  ]);
   const genesisHash = bytesToHex(hashRecordBytes(genesis).toBytes());
   const second = signed([
     hashRecordBytes(genesis).toBytes(),

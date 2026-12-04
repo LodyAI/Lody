@@ -17,6 +17,8 @@ import {
 } from '../ledger';
 import { internalViewState } from '../ledger/replay';
 import {
+  HPKE_CT_BYTES,
+  HPKE_ENC_BYTES,
   epochHpkeAad,
   sealEpochKeyHpke,
   openEpochKeyHpke,
@@ -25,8 +27,10 @@ import {
 import { commitEpochKey } from './history';
 
 const fail = (code: string) => Result.fail(new ContentError({ code }));
+const ENVELOPE_OVERHEAD = HPKE_ENC_BYTES + HPKE_CT_BYTES + 64;
+const MAX_ENVELOPE_BYTES = 2048;
 const signingBytes = (bytes: Uint8Array) =>
-  concat([new TextEncoder().encode('lody-e2ee/epoch-env/v1\0'), bytes]);
+  concat([new TextEncoder().encode('lody-e2ee/epoch-env/v2\0'), bytes]);
 /** Independently expected routing, not values decoded from the incoming frame. */
 export type EpochEnvelopeContext = EpochHpkeContext;
 function ownContext(input: EpochEnvelopeContext) {
@@ -99,7 +103,7 @@ export function authenticateEpochEnvelopeSignature(
     const aad = yield* epochHpkeAad(context);
     if (
       !(input instanceof Uint8Array) ||
-      input.byteLength !== aad.length + 144 ||
+      input.byteLength !== aad.length + ENVELOPE_OVERHEAD ||
       !bytesEqual(input.subarray(0, aad.length), aad)
     )
       return yield* fail('invalid-envelope');
@@ -112,7 +116,10 @@ export function authenticateEpochEnvelopeSignature(
       ),
       () => new ContentError({ code: 'bad-signature' })
     );
-    return { enc: bytes.slice(aad.length, aad.length + 32), ct: bytes.slice(aad.length + 32, -64) };
+    return {
+      enc: bytes.slice(aad.length, aad.length + HPKE_ENC_BYTES),
+      ct: bytes.slice(aad.length + HPKE_ENC_BYTES, -64),
+    };
   });
 }
 /** Signature/admission only: a host cannot verify the encrypted key preimage. */
@@ -225,9 +232,9 @@ export const prepareEpochEnvelope = Effect.fnUntraced(function* <E, R>(input: {
   yield* Effect.fromResult(recheck(before, after, context));
   const frame = concat([unsigned, signature.toBytes()]);
   if (
-    sealed.enc.byteLength !== 32 ||
-    sealed.ct.byteLength !== 48 ||
-    frame.byteLength !== bound.aad.length + 144 ||
+    sealed.enc.byteLength !== HPKE_ENC_BYTES ||
+    sealed.ct.byteLength !== HPKE_CT_BYTES ||
+    frame.byteLength !== bound.aad.length + ENVELOPE_OVERHEAD ||
     !bytesEqual(frame.subarray(0, bound.aad.length), bound.aad)
   )
     return yield* Effect.fail(new ContentError({ code: 'invalid-envelope' }));
@@ -241,7 +248,7 @@ export const openEpochEnvelope = Effect.fnUntraced(function* <E, R>(input: {
   readonly ledger: () => Effect.Effect<LedgerView, E, R>;
 }) {
   const context = yield* Effect.fromResult(ownContext(input.context));
-  if (!(input.frame instanceof Uint8Array) || input.frame.length > 512)
+  if (!(input.frame instanceof Uint8Array) || input.frame.length > MAX_ENVELOPE_BYTES)
     return yield* Effect.fail(new ContentError({ code: 'invalid-envelope' }));
   const frame = copyBytes(input.frame);
   const pair = { publicKey: input.pair?.publicKey, privateKey: input.pair?.privateKey };

@@ -21,6 +21,7 @@ const copyRecoveryPackage = (value: RecoveryPrivatePackage): RecoveryPrivatePack
   encryptionPublic: new Uint8Array(value.encryptionPublic),
   signingPrivate: new Uint8Array(value.signingPrivate),
   encryptionPrivate: new Uint8Array(value.encryptionPrivate),
+  credentialSecret: new Uint8Array(value.credentialSecret),
   trust: { ...value.trust, genesisRecord: new Uint8Array(value.trust.genesisRecord) },
 });
 

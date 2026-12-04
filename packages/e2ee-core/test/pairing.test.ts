@@ -46,14 +46,14 @@ const request = (lookupId: Uint8Array): PairingRequest => ({
     {
       genesis: fill(0x11),
       signingPublicKey: fill(0x12),
-      encryptionPublicKey: fill(0x13),
+      encryptionPublicKey: fill(0x13, 1216),
       possessionProof: fill(0x14, 64),
       credentialHash: fill(0x15),
     },
     {
       genesis: fill(0x22),
       signingPublicKey: fill(0x23),
-      encryptionPublicKey: fill(0x24),
+      encryptionPublicKey: fill(0x24, 1216),
       possessionProof: fill(0x25, 64),
       credentialHash: fill(0x26),
     },
@@ -152,7 +152,7 @@ describe('pairing keys and tags', () => {
     const [first, second] = original.rows;
     for (const changed of [
       { ...original, rows: [{ ...first!, signingPublicKey: fill(0x99) }, second!] },
-      { ...original, rows: [first!, { ...second!, encryptionPublicKey: fill(0x99) }] },
+      { ...original, rows: [first!, { ...second!, encryptionPublicKey: fill(0x99, 1216) }] },
       { ...original, rows: [first!] },
       { ...original, deviceName: 'Attacker laptop' },
       { ...original, expiresAt: original.expiresAt + 1 },
@@ -178,7 +178,7 @@ describe('pairing keys and tags', () => {
         .fill(0)
         .map((_, at) => (at === 0 ? index >> 8 : at === 1 ? index & 255 : 7)),
       signingPublicKey: fill(0x12),
-      encryptionPublicKey: fill(0x13),
+      encryptionPublicKey: fill(0x13, 1216),
       possessionProof: fill(0x14, 64),
       credentialHash: fill(0x15),
     });
@@ -311,7 +311,7 @@ describe('pairing decoding', () => {
       encode(['lody-e2ee/pair-approval/v1', ...tuple(asRows).slice(1)]),
       encode(tuple(asRows).slice(0, 6)),
       encode({ request: tuple(asRows) }),
-      new Uint8Array(256 * 1024 + 1),
+      new Uint8Array(1024 * 1024 + 1),
     ])
       expect(failure(decodePairingRequest(malformed))).toMatchObject({ code: 'invalid-input' });
     // An approval is never accepted as a request, nor the reverse.

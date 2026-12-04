@@ -20,6 +20,12 @@
   The WebAssembly verifier (`wasm/ed25519-strict`, rebuilt only by its `build.mjs`)
   is a fixed backend with the pure-JS fallback, never injectable, and must accept
   exactly what the pure-JS path accepts (`test/ed25519-wasm.test.ts`).
+  Epoch HPKE uses fixed Base X-Wing (`0x647A`, ML-KEM-768 + X25519) / HKDF-SHA256 /
+  ChaCha20Poly1305 (`lody-e2ee/hpke-epoch/v2\0`, outer signature `lody-e2ee/epoch-env/v2\0`)
+  via `wasm/xwing-hpke` (rebuilt only by its `build.mjs`, using `XWingRejectNonContrib`)
+  with a pure-JS `@noble/post-quantum` fallback when WASM is unavailable; both paths
+  must match bit-for-bit (`test/xwing-hpke-wasm.test.ts`). Rationale:
+  [X-Wing HPKE decision](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.md).
 - Byte wrappers own copies. Epoch keys have no public byte export; private keys
   stay with the platform. Every key copy and plaintext buffer is disposed with
   `acquireUseRelease`; native calls are uninterruptible.

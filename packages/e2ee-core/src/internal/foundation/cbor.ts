@@ -7,8 +7,10 @@ export const MAX_RECORD_BYTES = 8192;
 export const MAX_DEPTH = 8;
 export const MAX_ARRAY_LENGTH = 32;
 export const MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024;
-/** Per byte string in a record. Snapshot and retained state carry whole fixed-width tables as single byte strings, bounded only by their total budget. */
-export const MAX_BSTR_BYTES = 256;
+/** Local candidate envelope list budget (fits 4096 X-Wing envelopes). */
+export const MAX_CANDIDATE_ENVELOPES_BYTES = 8 * 1024 * 1024;
+/** Per byte string in a record (large enough for 1216-byte X-Wing public keys). Snapshot and retained state carry whole fixed-width tables as single byte strings, bounded only by their total budget. */
+export const MAX_BSTR_BYTES = 2048;
 /** Values accepted by the bounded canonical CBOR codec: integers, byte strings, text, booleans, null and arrays of these. */
 export type CborValue = null | boolean | number | Uint8Array | readonly CborValue[];
 type Result<A> = Result.Result<A, ValidationError>;
@@ -307,11 +309,16 @@ export const encodeMachineSharingCbor = (value: CborValue): Result<Uint8Array<Ar
 
 /** Local candidate envelope lists share staging's 4096-recipient limit, independently of ledger/snapshot arrays. */
 export const decodeCandidateEnvelopesCbor = (input: unknown): Result<CborValue> =>
-  decodeBounded(input, MAX_SNAPSHOT_BYTES, 4096, MAX_SNAPSHOT_BYTES);
+  decodeBounded(input, MAX_CANDIDATE_ENVELOPES_BYTES, 4096, MAX_CANDIDATE_ENVELOPES_BYTES);
 /** Preserve canonical candidate bytes and verify the bounded round trip before persistence. */
 export const encodeCandidateEnvelopesCbor = (value: CborValue): Result<Uint8Array<ArrayBuffer>> =>
   Result.gen(function* () {
-    const bytes = yield* encodeBounded(value, MAX_SNAPSHOT_BYTES, 4096, MAX_SNAPSHOT_BYTES);
+    const bytes = yield* encodeBounded(
+      value,
+      MAX_CANDIDATE_ENVELOPES_BYTES,
+      4096,
+      MAX_CANDIDATE_ENVELOPES_BYTES
+    );
     yield* decodeCandidateEnvelopesCbor(bytes);
     return bytes;
   });

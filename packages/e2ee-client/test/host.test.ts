@@ -7,6 +7,7 @@ import { Deferred, Effect, Exit, Fiber, Result } from 'effect';
 import { TestClock } from 'effect/testing';
 import { signLedgerSnapshot } from '@lody/e2ee-core/protocol';
 import { envelopeFixture } from '../../e2ee-core/test/keys/fixture';
+import { deriveXWingPublicKey } from '@lody/e2ee-core/internal';
 import { assertPersonalAdmission, verifyPersonalHistory } from '../src/admission';
 import {
   encodePersonalInvitation,
@@ -297,7 +298,9 @@ it.each(['partial', 'adopt-failure', 'blocked-peer'] as const)(
             failAdoption = failure === 'adopt-failure';
           const personal = {
             ...f.ed(23).signer,
-            encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(23))),
+            encryptionPublicKey: ok(
+              Bytes.encryptionPublicKey(deriveXWingPublicKey(new Uint8Array(32).fill(23))!)
+            ),
           };
           const target: import('../src/recovery-restore').RecoveryRestoreTarget = {
             id: 'workspace',
