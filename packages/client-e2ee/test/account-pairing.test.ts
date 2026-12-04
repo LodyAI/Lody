@@ -261,9 +261,7 @@ async function historyPairingFixture() {
     () => 'acc1'
   );
   const identity = {
-    signingPublicKey: new Uint8Array(32).fill(1),
-    encryptionPublicKey: new Uint8Array(1216).fill(2),
-    possessionProof: new Uint8Array(64).fill(3),
+    possessionEvidence: new Uint8Array(64).fill(3),
     credentialHash: new Uint8Array(32).fill(4),
   };
   let prepared: unknown;
