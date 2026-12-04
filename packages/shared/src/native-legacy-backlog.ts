@@ -217,13 +217,14 @@ export interface LegacyBacklogReplay {
 /**
  * A refusal no later attempt can change: main's Session or patch rules, an
  * invalid write, a refused metadata command, or a Session deleted meanwhile.
- * Anything else (host handoff, a writer lock, a closed connection, an error
- * never seen before) is retried.
+ * Anything else (host handoff, a host still starting or stopping, a writer
+ * lock, a closed connection, an error never seen before) is retried.
  */
 export const isPermanentReplayRefusal = (error: unknown) => {
   const name = (error as { name?: unknown } | null)?.name;
   if (name === 'HistoryWriteError') return true;
   const message = String((error as { message?: unknown } | null)?.message ?? error);
+  if (/ENGINE_STARTING|ENGINE_STOPPING/.test(message)) return false;
   if (name === 'ExternalMetadataNotCommittedError')
     return !/disconnected|conflict|handoff|busy|timed? ?out/i.test(message);
   return /native_doc_patch_denied|native_doc_write_denied|native_doc_read_denied|native_meta_scope_denied|native_doc_deleted|session_deleted|room_deleted/.test(
