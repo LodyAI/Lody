@@ -544,6 +544,10 @@ flowchart LR
 - 外部审计范围扩展到 ML-DSA 的 WebAssembly 实现、复合签名构造、P-384 密钥派生与处理、持有证据、状态摘要、检查点和归档。
 - 审计完成后开放 E2EE。ReInit 在开放后、正式版之前实现并演练。
 
+### 后续：iOS 上的原生签名模块
+
+等 WebAssembly 这条路做通之后（不阻塞 v1），把同一个 Rust 模块编译成 iOS 原生代码，像现有的 iroh 桥接一样，通过 Capacitor 插件调用。iOS 锁定模式会关闭网页视图里的 WebAssembly，但不限制 App 自己的原生代码，所以开启锁定模式的设备之后也能使用加密工作区，私钥也不再进入网页视图。原生构建和 WebAssembly 构建必须通过同一套测试向量；验签也应改由原生模块完成，因为锁定模式还会关闭 JavaScript 的 JIT。
+
 ## 待定问题
 
 1. **WebAssembly 里的 ML-DSA**：所选 RustCrypto `ml-dsa` 构建的模块体积和耗时，目前没有公开的基准数据。

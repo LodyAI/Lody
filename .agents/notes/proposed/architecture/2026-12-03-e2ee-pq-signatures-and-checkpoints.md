@@ -516,6 +516,10 @@ flowchart LR
 - Extend the external audit to ML-DSA WebAssembly, the composite construction, P-384 key derivation and handling, possession evidence, the state digest, checkpoints and archives.
 - Open E2EE after the audit. ReInit is implemented and rehearsed after opening, before GA.
 
+### Follow-up: native signature module on iOS
+
+After the WebAssembly path works, and not blocking v1, compile the same Rust module natively for iOS and call it through a Capacitor plugin, as the iroh bridge already does. iOS Lockdown Mode disables WebAssembly in web views but does not restrict an app's native code, so devices in Lockdown Mode could then use encrypted workspaces, and secret keys would stay out of the web view. The native and WebAssembly builds must pass the same vectors; verification should move to the native module too, because Lockdown Mode also turns off JavaScript JIT.
+
 ## Open questions
 
 1. **ML-DSA in WebAssembly.** Module size and timings of the chosen RustCrypto `ml-dsa` build, which no public benchmark reports.
