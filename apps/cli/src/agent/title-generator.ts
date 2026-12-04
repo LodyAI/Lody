@@ -8,12 +8,16 @@ import {
   type ACPSessionId,
   type AcpConfigOptionValue,
   DEFAULT_TITLE_GENERATION_PROMPT,
+  RECENT_HISTORY_TITLE_GENERATION_PROMPT,
   type AgentConfigCliType,
   type AgentType,
   type BuiltinRuntimeOverrides,
   type CustomAcpLaunchSpec,
+  type SessionGenerateTitleErrorCode,
+  type SessionHistoryInput,
   type TitleGenerationConfig,
   computeTitleGenerationDefaults,
+  redactSensitiveTokens,
   sanitizeLodyInternalInstructions,
 } from '@lody/shared';
 import type { Logger } from '@/utils/logger';
@@ -25,18 +29,23 @@ import type {
   RequestPermissionResponse,
   SessionConfigOption,
   SessionConfigSelectGroup,
-} from '@agentclientprotocol/sdk';
+} from './drivers/protocol-driver';
 import { extractTextFromAgentResponse } from './response-utils';
 import { formatErrorMessage } from '@/utils/format-error';
 import { runCommandTextLegacy } from '@lody/shared/node/process';
 
 import { normalizeConfigOptions } from './acp-capabilities';
 import { readLegacySessionModelState } from './acp-capability-normalization';
-import { parseLodyMessagePhase } from './lody-acp-extension';
+import { parseLodyMessagePhase } from '@lody/shared';
 
 const TITLE_GIT_TIMEOUT_MS = 5_000;
 const CODEX_TITLE_TIMEOUT_MS = 5 * 60_000;
+const TITLE_REGENERATION_TIMEOUT_MS = 60_000;
 export const TITLE_TASK_PROMPT_MAX_CHARS = 4_000;
+const TITLE_HISTORY_MAX_CHARS = 5_000;
+const TITLE_HISTORY_MAX_TURNS = 30;
+const TITLE_HISTORY_TURN_MAX_CHARS = 1_200;
+const TITLE_HISTORY_LATEST_TURN_MAX_CHARS = 1_800;
 
 const truncateTitleTaskPrompt = (taskPrompt: string): string => {
   if (taskPrompt.length <= TITLE_TASK_PROMPT_MAX_CHARS) {
@@ -48,9 +57,117 @@ const truncateTitleTaskPrompt = (taskPrompt: string): string => {
 };
 
 export const buildTitlePrompt = (taskPrompt: string): ContentBlock[] => {
-  const text = DEFAULT_TITLE_GENERATION_PROMPT.replace(
-    /\$\{prompt\}/g,
-    truncateTitleTaskPrompt(taskPrompt)
+  const truncated = truncateTitleTaskPrompt(taskPrompt);
+  const text = DEFAULT_TITLE_GENERATION_PROMPT.replace(/\$\{prompt\}/g, () => truncated);
+  return [{ type: 'text', text }];
+};
+
+const clampHistoryTurnText = (text: string, maxChars: number): string => {
+  if (text.length <= maxChars) {
+    return text;
+  }
+  const ellipsis = '\n...\n';
+  if (maxChars <= ellipsis.length + 2) {
+    return text.slice(0, maxChars).trim();
+  }
+  const available = maxChars - ellipsis.length;
+  const headChars = Math.floor(available * 0.45);
+  const tailChars = available - headChars;
+  return `${text.slice(0, headChars).trimEnd()}${ellipsis}${text.slice(-tailChars).trimStart()}`;
+};
+
+const stripThinkingBlocks = (text: string): string =>
+  text.replace(/<thinking>[\s\S]*?<\/thinking>/gi, '').trim();
+
+const extractTitleHistoryTurnText = (entry: SessionHistoryInput): string | null => {
+  if (entry.role !== 'user' && entry.role !== 'assistant') {
+    return null;
+  }
+  const parts: string[] = [];
+  for (const item of entry.items ?? []) {
+    if (item.type === 'text' && typeof item.text === 'string' && item.text.trim()) {
+      parts.push(item.text);
+    }
+  }
+  if (parts.length === 0) {
+    return null;
+  }
+  const combined = parts.join('\n').trim();
+  const withoutThinking = entry.role === 'assistant' ? stripThinkingBlocks(combined) : combined;
+  const sanitized = redactSensitiveTokens(sanitizeLodyInternalInstructions(withoutThinking))
+    .replace(/\r\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  return sanitized || null;
+};
+
+/**
+ * Builds a recent-weighted conversation digest for on-demand title regeneration.
+ * Walks from newest to oldest within the character budget so topic shifts favor
+ * the latest turns while preserving chronological order in the returned block.
+ */
+export const buildRecentTitleHistoryDigest = (
+  entries: readonly SessionHistoryInput[],
+  options?: { maxChars?: number }
+): string | null => {
+  const maxChars = Math.max(100, options?.maxChars ?? TITLE_HISTORY_MAX_CHARS);
+  const extracted: Array<{ label: 'User' | 'Assistant'; text: string }> = [];
+  for (const entry of entries) {
+    const text = extractTitleHistoryTurnText(entry);
+    if (!text) continue;
+    extracted.push({
+      label: entry.role === 'user' ? 'User' : 'Assistant',
+      text,
+    });
+  }
+  if (extracted.length === 0) {
+    return null;
+  }
+
+  const selected: string[] = [];
+  let usedChars = 0;
+  for (let i = extracted.length - 1; i >= 0; i--) {
+    const turn = extracted[i]!;
+    const isLatest = i === extracted.length - 1;
+    const perTurnLimit = Math.min(
+      isLatest ? TITLE_HISTORY_LATEST_TURN_MAX_CHARS : TITLE_HISTORY_TURN_MAX_CHARS,
+      maxChars - `[${turn.label}]\n`.length
+    );
+    const body = clampHistoryTurnText(turn.text, Math.max(1, perTurnLimit));
+    const formatted = `[${turn.label}]\n${body}`;
+    const separatorChars = selected.length > 0 ? 2 : 0;
+    if (usedChars + separatorChars + formatted.length > maxChars) {
+      if (selected.length === 0) {
+        const prefix = `[${turn.label}]\n`;
+        const remaining = Math.max(1, maxChars - prefix.length);
+        selected.push(`${prefix}${clampHistoryTurnText(turn.text, remaining)}`);
+      }
+      break;
+    }
+    selected.push(formatted);
+    usedChars += separatorChars + formatted.length;
+  }
+
+  return selected.reverse().join('\n\n');
+};
+
+export const selectRecentTitleHistoryPositions = (
+  rows: readonly { role?: unknown }[]
+): number[] => {
+  const positions: number[] = [];
+  for (let i = rows.length - 1; i >= 0 && positions.length < TITLE_HISTORY_MAX_TURNS; i--) {
+    const role = rows[i]?.role;
+    if (role === 'user' || role === 'assistant') {
+      positions.push(i);
+    }
+  }
+  return positions.reverse();
+};
+
+const buildRecentHistoryTitlePrompt = (historyDigest: string): ContentBlock[] => {
+  const text = RECENT_HISTORY_TITLE_GENERATION_PROMPT.replace(
+    /\$\{history\}/g,
+    () => historyDigest
   );
   return [{ type: 'text', text }];
 };
@@ -234,7 +351,11 @@ export const sanitizeGeneratedTitle = (candidate?: string | null): string | null
   return sanitizeTitle(withoutInternalInstructions);
 };
 
-const ensureWorkdirIsGitRepo = async (workdir: string, logger: Logger): Promise<boolean> => {
+const ensureWorkdirIsGitRepo = async (
+  workdir: string,
+  logger: Logger,
+  signal?: AbortSignal
+): Promise<boolean> => {
   const isGitRepo = async (): Promise<boolean> => {
     try {
       const result = await runCommandTextLegacy(
@@ -245,7 +366,7 @@ const ensureWorkdirIsGitRepo = async (workdir: string, logger: Logger): Promise<
           timeout: TITLE_GIT_TIMEOUT_MS,
           check: 'exit-0',
         },
-        toShared()
+        { ...toShared(), signal }
       );
       return result.stdout.trim() === 'true';
     } catch {
@@ -256,6 +377,7 @@ const ensureWorkdirIsGitRepo = async (workdir: string, logger: Logger): Promise<
   if (await isGitRepo()) {
     return true;
   }
+  signal?.throwIfAborted();
 
   try {
     await runCommandTextLegacy(
@@ -266,9 +388,10 @@ const ensureWorkdirIsGitRepo = async (workdir: string, logger: Logger): Promise<
         timeout: TITLE_GIT_TIMEOUT_MS,
         check: 'exit-0',
       },
-      toShared()
+      { ...toShared(), signal }
     );
   } catch (error) {
+    signal?.throwIfAborted();
     logger.debug(
       `[title-generator] Failed to init git repo in ${workdir}: ${formatErrorMessage(error)}`
     );
@@ -290,29 +413,112 @@ const noopTerminalManager: TerminalManager = {
   killTerminal: async () => {},
 };
 
-export type GenerateTitleOptions = {
+type BaseIsolatedTitleOptions = {
   cliType: AgentConfigCliType;
   agentType: AgentType;
   customAcp?: CustomAcpLaunchSpec;
   runtimeOverrides?: BuiltinRuntimeOverrides;
   agentConfigId?: string;
   magpieGatewayUrl?: string;
-  taskPrompt: string;
   logger: Logger;
   env?: Record<string, string>;
+  userExplicitEnv?: Record<string, string>;
   codexProfile?: import('./codex-profile-runtime').CodexProfileExecution;
   titleConfig?: TitleGenerationConfig;
+  signal?: AbortSignal;
+  timeoutMs?: number;
 };
 
-export const generateTitleIsolated = async (
-  options: GenerateTitleOptions
+export type IsolatedTitleLaunchOptions = Omit<
+  BaseIsolatedTitleOptions,
+  'logger' | 'signal' | 'timeoutMs'
+>;
+
+export type GenerateTitleOptions = BaseIsolatedTitleOptions & {
+  taskPrompt: string;
+};
+
+export type GenerateTitleFromHistoryOptions = BaseIsolatedTitleOptions & {
+  historyDigest: string;
+};
+
+type IsolatedTitleFailureCode = Extract<
+  SessionGenerateTitleErrorCode,
+  'TIMEOUT' | 'CANCELLED' | 'GENERATION_FAILED'
+>;
+
+export type GenerateTitleFromHistoryResult =
+  | { success: true; title: string }
+  | {
+      success: false;
+      code: IsolatedTitleFailureCode;
+      message: string;
+    };
+
+class IsolatedTitleFailure extends Error {
+  constructor(
+    readonly code: IsolatedTitleFailureCode,
+    message: string
+  ) {
+    super(message);
+    this.name = 'IsolatedTitleFailure';
+  }
+}
+
+const waitAbortable = (ms: number, signal: AbortSignal): Promise<void> =>
+  new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+
+const runIsolatedTitlePrompt = async (
+  options: BaseIsolatedTitleOptions & {
+    prompt: ContentBlock[];
+    timeoutMs: number | undefined;
+    timeoutLabel: string;
+  }
 ): Promise<string | null> => {
-  const fallbackTitle = sanitizeGeneratedTitle(options.taskPrompt);
+  if (options.signal?.aborted) {
+    throw new IsolatedTitleFailure('CANCELLED', 'Title generation was cancelled.');
+  }
+
   const workdir = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-title-agent-'));
+  const titleAbort = new AbortController();
+  let timeout: ReturnType<typeof setTimeout> | undefined;
 
-  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const onCallerAbort = () => {
+    titleAbort.abort(new IsolatedTitleFailure('CANCELLED', 'Title generation was cancelled.'));
+  };
+  options.signal?.addEventListener('abort', onCallerAbort, { once: true });
+  if (options.signal?.aborted && !titleAbort.signal.aborted) {
+    onCallerAbort();
+  }
 
-  const tryGenerateWithArgs = async (extraArgs: string[]): Promise<string | null> => {
+  try {
+    titleAbort.signal.throwIfAborted();
+    if (
+      options.agentType === 'codex' &&
+      !(await ensureWorkdirIsGitRepo(workdir, options.logger, titleAbort.signal))
+    ) {
+      throw new IsolatedTitleFailure(
+        'GENERATION_FAILED',
+        'Failed to initialize temporary Git repository for Codex title generation.'
+      );
+    }
+    titleAbort.signal.throwIfAborted();
+
     let collectedText = '';
     let unphasedText = '';
     const startupStartedAt = Date.now();
@@ -329,9 +535,11 @@ export const generateTitleIsolated = async (
       magpieGatewayUrl: options.magpieGatewayUrl,
       workdir,
       env: { ...process.env, ...options.env, LODY_TITLE_AGENT: '1' },
+      ...(options.userExplicitEnv ? { userExplicitEnv: options.userExplicitEnv } : {}),
       logger: options.logger,
       terminalManager: noopTerminalManager,
       terminalEnabled: false,
+      signal: titleAbort.signal,
       onUpdateMessage: (msg) => {
         const text = extractTitleChunkFromNotification(msg);
         if (text) {
@@ -346,7 +554,7 @@ export const generateTitleIsolated = async (
         _requestId: string,
         _request: RequestPermissionRequest
       ): Promise<RequestPermissionResponse> => ({ outcome: { outcome: 'cancelled' } }),
-      extraArgs,
+      extraArgs: [],
     });
     options.logger.debug(
       `[title-generator] Isolated title ACP agent ready (acpSessionId=${acpSessionId} startupDuration=${
@@ -354,16 +562,23 @@ export const generateTitleIsolated = async (
       }ms)`
     );
 
-    const titleAbort = new AbortController();
-    const timeoutMs =
-      options.cliType === 'builtin' && options.agentType === 'codex'
-        ? CODEX_TITLE_TIMEOUT_MS
-        : undefined;
-    let timeout: ReturnType<typeof setTimeout> | undefined;
+    let onGenerateAbort: (() => void) | undefined;
     try {
+      const hasAbortBudget = options.timeoutMs !== undefined || options.signal !== undefined;
+      // Startup keeps its own bounded ACP startup timeouts inside startLocalAcpAgent;
+      // arm the prompt/config deadline after startup completes.
+      if (options.timeoutMs !== undefined) {
+        timeout = setTimeout(() => {
+          titleAbort.abort(
+            new IsolatedTitleFailure(
+              'TIMEOUT',
+              `${options.timeoutLabel} exceeded ${options.timeoutMs}ms`
+            )
+          );
+        }, options.timeoutMs);
+        timeout.unref?.();
+      }
       const generate = async (): Promise<string | null> => {
-        const prompt = buildTitlePrompt(options.taskPrompt);
-
         const configuredValues = options.titleConfig?.configOptionValues;
         const configOptionValues =
           configuredValues && Object.keys(configuredValues).length > 0
@@ -405,8 +620,8 @@ export const generateTitleIsolated = async (
         );
         const response = await client?.prompt(
           acpSessionId,
-          prompt,
-          timeoutMs === undefined ? undefined : { signal: titleAbort.signal }
+          options.prompt,
+          hasAbortBudget ? { signal: titleAbort.signal } : undefined
         );
         titleAbort.signal.throwIfAborted();
         options.logger.debug(
@@ -415,8 +630,7 @@ export const generateTitleIsolated = async (
 
         const deadline = Date.now() + 10000;
         while (Date.now() < deadline && collectedText.trim() === '' && unphasedText.trim() === '') {
-          await sleep(100);
-          titleAbort.signal.throwIfAborted();
+          await waitAbortable(100, titleAbort.signal);
         }
 
         // Explicit final answers take precedence over compatibility text. Never
@@ -433,23 +647,28 @@ export const generateTitleIsolated = async (
         if (sanitized) {
           return sanitized;
         }
-        return fallbackTitle;
+        return null;
       };
 
-      if (timeoutMs === undefined) return await generate();
+      if (!hasAbortBudget) {
+        return await generate();
+      }
 
       // A deadline on the waiter alone would leave the ACP process and its raw
       // request running. Abort the title work, then the finally block ends its tree.
-      const deadline = new Promise<never>((_, reject) => {
-        timeout = setTimeout(() => {
-          const error = new Error(`Codex title generation exceeded ${timeoutMs}ms`);
-          titleAbort.abort(error);
-          reject(error);
-        }, timeoutMs);
-        timeout.unref?.();
+      const abortPromise = new Promise<never>((_, reject) => {
+        if (titleAbort.signal.aborted) {
+          reject(titleAbort.signal.reason);
+          return;
+        }
+        onGenerateAbort = () => reject(titleAbort.signal.reason);
+        titleAbort.signal.addEventListener('abort', onGenerateAbort, { once: true });
       });
-      return await Promise.race([generate(), deadline]);
+      return await Promise.race([generate(), abortPromise]);
     } finally {
+      if (onGenerateAbort) {
+        titleAbort.signal.removeEventListener('abort', onGenerateAbort);
+      }
       clearTimeout(timeout);
       await shutdownLocalAcpAgent({
         agentProcess,
@@ -460,20 +679,17 @@ export const generateTitleIsolated = async (
         sessionLabel: `title-generator:${options.cliType}/${options.agentType}`,
       });
     }
-  };
-
-  try {
-    if (options.agentType === 'codex' && !(await ensureWorkdirIsGitRepo(workdir, options.logger))) {
-      return fallbackTitle;
+  } catch (error) {
+    if (error instanceof IsolatedTitleFailure) {
+      throw error;
     }
-
-    try {
-      return (await tryGenerateWithArgs([])) ?? fallbackTitle;
-    } catch (error) {
-      options.logger.debug('Failed to generate title with args:', error);
-      return fallbackTitle;
+    if (titleAbort.signal.aborted && titleAbort.signal.reason instanceof IsolatedTitleFailure) {
+      throw titleAbort.signal.reason;
     }
+    throw error;
   } finally {
+    clearTimeout(timeout);
+    options.signal?.removeEventListener('abort', onCallerAbort);
     try {
       fs.rmSync(workdir, { recursive: true, force: true });
     } catch (error) {
@@ -481,5 +697,66 @@ export const generateTitleIsolated = async (
         `[title-generator] Failed to remove temporary workdir ${workdir}: ${formatErrorMessage(error)}`
       );
     }
+  }
+};
+
+export const generateTitleIsolated = async (
+  options: GenerateTitleOptions
+): Promise<string | null> => {
+  const fallbackTitle = sanitizeGeneratedTitle(options.taskPrompt);
+  const timeoutMs =
+    options.timeoutMs ??
+    (options.cliType === 'builtin' && options.agentType === 'codex'
+      ? CODEX_TITLE_TIMEOUT_MS
+      : undefined);
+  try {
+    const generated = await runIsolatedTitlePrompt({
+      ...options,
+      prompt: buildTitlePrompt(options.taskPrompt),
+      timeoutMs,
+      timeoutLabel:
+        options.cliType === 'builtin' && options.agentType === 'codex'
+          ? 'Codex title generation'
+          : 'Title generation',
+    });
+    return generated ?? fallbackTitle;
+  } catch (error) {
+    options.logger.debug('Failed to generate title with args:', error);
+    return fallbackTitle;
+  }
+};
+
+export const generateTitleFromHistoryIsolated = async (
+  options: GenerateTitleFromHistoryOptions
+): Promise<GenerateTitleFromHistoryResult> => {
+  const timeoutMs = options.timeoutMs ?? TITLE_REGENERATION_TIMEOUT_MS;
+  try {
+    const generated = await runIsolatedTitlePrompt({
+      ...options,
+      prompt: buildRecentHistoryTitlePrompt(options.historyDigest),
+      timeoutMs,
+      timeoutLabel: 'Session title generation',
+    });
+    if (!generated) {
+      return {
+        success: false,
+        code: 'GENERATION_FAILED',
+        message: 'Agent did not return a valid title.',
+      };
+    }
+    return { success: true, title: generated };
+  } catch (error) {
+    if (error instanceof IsolatedTitleFailure) {
+      return {
+        success: false,
+        code: error.code,
+        message: error.message,
+      };
+    }
+    return {
+      success: false,
+      code: 'GENERATION_FAILED',
+      message: formatErrorMessage(error) || 'Failed to generate session title.',
+    };
   }
 };

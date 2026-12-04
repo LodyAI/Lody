@@ -33,10 +33,7 @@ const styles = stylex.create({
     alignItems: 'center',
     justifyContent: 'center',
     borderRadius: themeRadius.sm,
-    // The button's focus ring was a Tailwind `focus-visible:ring-2`, which
-    // painted nothing and erased the app's global focus ring. It keeps no
-    // focus indicator, exactly as before.
-    boxShadow: { default: null, ':focus-visible': 'none' },
+    boxShadow: { default: null, ':focus-visible': 'inset 0 0 0 2px hsl(var(--sidebar-ring))' },
   },
   /** Armed: the label sits on a destructive pill. */
   confirming: {

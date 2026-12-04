@@ -7,13 +7,13 @@ description: "Capacités exposées par Lody pour Claude Code et Codex, notamment
 
 Lody détecte les capacités du runtime à partir de la configuration d'agent (Agent Config) sélectionnée et expose les fonctionnalités prises en charge de Claude Code et Codex directement dans l'interface de conversation.
 
-Si une capacité manque après avoir modifié la configuration d'un agent, actualisez les capacités de cette configuration d'agent depuis **Settings** -> **Agent Config**, ou exécutez `lody agent-config refresh-capabilities <idOrName>` sur la machine qui héberge la configuration.
+Si une capacité manque après avoir modifié la configuration d'un agent, actualisez les capacités de cette configuration d'agent depuis **Settings** -> **AI Providers**, ou exécutez `lody agent-config refresh-capabilities <idOrName>` sur la machine qui héberge la configuration.
 
 ## Claude Code
 
 ### Orienter une tâche en cours
 
-Pendant que Claude Code travaille, utilisez **Steer** pour changer de direction sans arrêter la tâche en cours ni recommencer depuis le début. Définissez **Settings** -> **General** -> **Queued message behavior** sur **Guide** pour orienter les messages que vous envoyez lorsque l'agent est occupé, ou choisissez **Steer** sur le premier message en file d'attente. Lody maintient le message en attente jusqu'à ce que Claude Code confirme avoir appliqué la nouvelle instruction, puis poursuit la diffusion de la réponse dans le tour ainsi orienté.
+Pendant que Claude Code travaille, utilisez **Steer** pour changer de direction sans arrêter la tâche en cours ni recommencer depuis le début. Définissez **Settings** -> **Preferences** -> **Queued message behavior** sur **Guide** pour orienter les messages que vous envoyez lorsque l'agent est occupé, ou choisissez **Steer** sur le premier message en file d'attente. Lody maintient le message en attente jusqu'à ce que Claude Code confirme avoir appliqué la nouvelle instruction, puis poursuit la diffusion de la réponse dans le tour ainsi orienté.
 
 Le fait d'orienter la tâche principale n'annule pas automatiquement les tâches en arrière-plan de Claude Code. Claude Code détermine si ces tâches restent pertinentes dans la nouvelle direction, ce qui vous permet de réorienter le travail principal sans perdre les avancées parallèles utiles.
 

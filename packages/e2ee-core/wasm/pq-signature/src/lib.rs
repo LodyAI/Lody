@@ -26,7 +26,7 @@ use p384::elliptic_curve::{
 };
 use p384::{ProjectivePoint, Scalar};
 use sha2::Sha512;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const SEED_LEN: usize = 32;
 pub const RND_LEN: usize = 32;
@@ -59,19 +59,19 @@ const P384_N_MINUS_ONE: U384 = U384::from_be_hex(
     "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52972",
 );
 
-fn hkdf_sha512<const N: usize>(seed: &[u8; SEED_LEN], info: &[u8]) -> [u8; N] {
+fn hkdf_sha512<const N: usize>(seed: &[u8; SEED_LEN], info: &[u8]) -> Zeroizing<[u8; N]> {
+    // The HKDF state holds the PRK (seed-equivalent) on the stack; `pqsig_wipe` clears it.
     let hk = Hkdf::<Sha512>::new(None, seed);
-    let mut out = [0u8; N];
-    hk.expand(info, &mut out)
+    let mut out = Zeroizing::new([0u8; N]);
+    hk.expand(info, out.as_mut())
         .expect("HKDF-SHA-512 output length is fixed and valid");
     out
 }
 
 fn mldsa_signing_key(seed: &[u8; SEED_LEN]) -> SigningKey<MlDsa65> {
-    let mut xi_bytes = hkdf_sha512::<SEED_LEN>(seed, INFO_MLDSA);
-    let mut xi = B32::from(xi_bytes);
+    let xi_bytes = hkdf_sha512::<SEED_LEN>(seed, INFO_MLDSA);
+    let mut xi = B32::from(*xi_bytes);
     let key = SigningKey::<MlDsa65>::from_seed(&xi);
-    xi_bytes.zeroize();
     xi.zeroize();
     key
 }
@@ -167,14 +167,18 @@ pub fn mldsa_verify(
 
 /// d = (c mod (n - 1)) + 1 for the 56-byte big-endian c (FIPS 186-5 A.2.1).
 fn reduce_p384_scalar(wide: &[u8; P384_WIDE_LEN]) -> Scalar {
-    let c = U448::from_be_slice(wide);
+    let mut c = U448::from_be_slice(wide);
     let modulus = NonZero::new(P384_N_MINUS_ONE.resize::<{ U448::LIMBS }>())
         .expect("n - 1 is nonzero");
-    let reduced = c.rem(&modulus);
-    let narrow: U384 = reduced.resize::<{ U384::LIMBS }>();
-    let d = narrow.wrapping_add(&U384::ONE);
+    let mut reduced = c.rem(&modulus);
+    let mut narrow: U384 = reduced.resize::<{ U384::LIMBS }>();
+    let mut d = narrow.wrapping_add(&U384::ONE);
     let mut repr = d.to_be_bytes();
     let scalar = Scalar::from_repr(repr.into()).expect("1 <= d < n");
+    c.zeroize();
+    reduced.zeroize();
+    narrow.zeroize();
+    d.zeroize();
     repr.zeroize();
     scalar
 }
@@ -182,9 +186,9 @@ fn reduce_p384_scalar(wide: &[u8; P384_WIDE_LEN]) -> Scalar {
 /// P-384 key for the signature seed under `info`: SEC1 uncompressed public
 /// point (97 bytes) and the PKCS#8 private key that includes it (185 bytes).
 pub fn p384_key(seed: &[u8; SEED_LEN], info: &[u8]) -> ([u8; P384_PK_LEN], [u8; P384_PKCS8_LEN]) {
-    let mut wide = hkdf_sha512::<P384_WIDE_LEN>(seed, info);
+    let wide = hkdf_sha512::<P384_WIDE_LEN>(seed, info);
     let mut scalar = reduce_p384_scalar(&wide);
-    wide.zeroize();
+    drop(wide);
     let point = (ProjectivePoint::GENERATOR * scalar).to_affine();
     let mut public_key = [0u8; P384_PK_LEN];
     public_key[0] = 0x04;
@@ -237,6 +241,21 @@ pub extern "C" fn pqsig_output_ptr() -> *const u8 {
     }
 }
 
+/// Bytes of shadow stack cleared by `pqsig_wipe`. Operations peak near 271 KiB
+/// (ML-DSA-65 signing); the wasm32 stack is 1 MiB.
+const STACK_WIPE_BYTES: usize = 320 * 1024;
+
+/// Overwrites the stack region the operations used: PRKs, scalars, ξ-derived
+/// seeds and by-value returns left in dead frames are not reachable by
+/// `Zeroize` on their owners.
+#[inline(never)]
+fn wipe_stack() {
+    let mut scratch = [0u8; STACK_WIPE_BYTES];
+    core::hint::black_box(&mut scratch);
+    scratch.zeroize();
+    core::hint::black_box(&scratch);
+}
+
 #[no_mangle]
 pub extern "C" fn pqsig_wipe() {
     #[allow(static_mut_refs)]
@@ -246,6 +265,7 @@ pub extern "C" fn pqsig_wipe() {
         OUT_BUF.zeroize();
         OUT_BUF.clear();
     }
+    wipe_stack();
 }
 
 fn clear_in() {

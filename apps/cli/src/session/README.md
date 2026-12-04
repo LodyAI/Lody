@@ -112,8 +112,8 @@ A notification failure cannot replay Agent execution.
   for remote-owned plaintext Roost sessions over `makeDurableStream` (`tail-join`,
   `allowMissingStream: true`, on-demand backward paging, same-turn sequence-gap backfill, LRU
   room cap, idle sweep, terminal 401/403/410 cache purge) in an isolated disposable SQLite cache
-  (`roost-remote-cache.sqlite3`, stream ID `lody-remote-session:{workspaceId}:{sessionId}`) so
-  remote partial cursors never collide with owned full replicas.
+  (`roost-remote-cache.sqlite3`, canonical stream ID `{workspaceId}:sh:{sessionId}`) so
+  remote partial cursors never collide with owned full replicas while matching peer Ed25519 seals.
 - `roost-remote-session.ts` — hybrid Stage 1 daemon backend for remote-owned plaintext Roost
   sessions: routes all reads and live `observe()` through `RoostRemoteReadSync` (working even
   when the executing machine is offline) while lazily delegating writes to owner Machine RPC.

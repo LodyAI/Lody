@@ -1172,7 +1172,7 @@ export function E2eeAutomaticPairingInbox({
                           setCode(
                             event.target.value.normalize('NFKC').replace(/\D/g, '').slice(0, 6)
                           );
-                          if (error?.kind === 'retry') setError(null);
+                          if (error?.kind === 'retry' || error?.kind === 'mismatch') setError(null);
                         }}
                       />
                       {error?.kind === 'mismatch' && (
