@@ -302,6 +302,44 @@ def ecdsa_p384_sign_raw(sk: ec.EllipticCurvePrivateKey, data: bytes) -> tuple[by
     return raw, was_high_s, der
 
 
+def craft_low_s_boundary_ecdsa(
+    signing_input: bytes, k_label: bytes
+) -> tuple[int, bytes, bytes, bytes]:
+    """Construct a P-384 keypair whose ECDSA-SHA384 signature has exact s = (n - 1)/2.
+
+    Given deterministic nonce k and R = k*G with r = R.x mod n, setting
+    d = r^-1 * (((n - 1)/2) * k - e) mod n (where e = SHA-384(signing_input)) yields:
+      - (r, (n - 1)/2): mathematically valid ECDSA at the exact low-S upper bound.
+      - (r, (n + 1)/2): its malleable twin, mathematically valid ECDSA, rejected ONLY by low-S.
+
+    Returns (d, pub_raw_97b, low_s_sig_96b, high_s_sig_96b).
+    """
+    k = (int.from_bytes(hashlib.sha384(k_label).digest(), "big") % (P384_N - 1)) + 1
+    k_pub = ec.derive_private_key(k, ec.SECP384R1()).public_key()
+    r = k_pub.public_numbers().x % P384_N
+    assert 1 <= r < P384_N
+    e = int.from_bytes(hashlib.sha384(signing_input).digest(), "big")
+    d = (pow(r, -1, P384_N) * (P384_HALF_N * k - e)) % P384_N
+    assert 1 <= d < P384_N
+    sk, pub_raw, _ = p384_key_from_scalar(d)
+    low_s = P384_HALF_N
+    high_s = P384_N - low_s
+    assert high_s == P384_HALF_N + 1
+    # Confirm BOTH (r, (n-1)/2) and (r, (n+1)/2) satisfy ECDSA mathematically under OpenSSL
+    sk.public_key().verify(
+        utils.encode_dss_signature(r, low_s), signing_input, ec.ECDSA(hashes.SHA384())
+    )
+    sk.public_key().verify(
+        utils.encode_dss_signature(r, high_s), signing_input, ec.ECDSA(hashes.SHA384())
+    )
+    return (
+        d,
+        pub_raw,
+        r.to_bytes(48, "big") + low_s.to_bytes(48, "big"),
+        r.to_bytes(48, "big") + high_s.to_bytes(48, "big"),
+    )
+
+
 def composite_message_rep(
     ctx: bytes,
     message: bytes,
@@ -427,7 +465,9 @@ def run_library_self_tests() -> dict:
                 "rfcSignatureDer": sig_bytes.hex(),
                 "lodySignatureRaw": raw_orig.hex(),
                 "ecdsaWasHighS": was_high_s,
+                "lodyAcceptsRaw": not was_high_s,
                 "lodySignatureLowS": raw_low_s.hex(),
+                "lodyAcceptsLowS": True,
             }
         )
 
@@ -573,7 +613,7 @@ def build_device_ids(runtimes: dict[str, dict]) -> list[dict]:
     return out
 
 
-def build_composite_signatures(runtimes: dict[str, dict]) -> list[dict]:
+def build_composite_signatures(runtimes: dict[str, dict]) -> tuple[list[dict], dict]:
     """Valid deterministic RFC 10073 composite signature vectors across Lody domains."""
     cases = [
         (
@@ -632,10 +672,48 @@ def build_composite_signatures(runtimes: dict[str, dict]) -> list[dict]:
     # Guarantee both low-S and high-S->low-S normalization paths are exercised
     assert any(c["ecdsaWasHighS"] for c in out), "Expected at least one normalized high-S composite case"
     assert any(not c["ecdsaWasHighS"] for c in out), "Expected at least one naturally low-S composite case"
-    return out
+
+    # Crafted low-S boundary: mathematically valid composite signature with exact s = (n - 1)/2
+    rt_std = runtimes["standard-01"]
+    bound_ctx = b"lody-e2ee/sig/v2\0"
+    bound_msg = b"lody-e2ee composite low-s exact boundary placeholder"
+    bound_m_prime = composite_message_rep(bound_ctx, bound_msg)
+    bound_mldsa_sig = ML_DSA_65.sign(
+        rt_std["mldsa_sk"], bound_m_prime, ctx=COMPOSITE_LABEL, deterministic=True
+    )
+    assert ML_DSA_65.verify(rt_std["mldsa_pk"], bound_m_prime, bound_mldsa_sig, ctx=COMPOSITE_LABEL)
+    mldsa.MLDSA65PublicKey.from_public_bytes(rt_std["mldsa_pk"]).verify(
+        bound_mldsa_sig, bound_m_prime, context=COMPOSITE_LABEL
+    )
+    bound_d, bound_ec_pub, bound_ec_low, bound_ec_high = craft_low_s_boundary_ecdsa(
+        bound_m_prime, b"lody-e2ee/composite-low-s-boundary-k/v1"
+    )
+    bound_ctrl_pk = rt_std["mldsa_pk"] + bound_ec_pub
+    out.append(
+        {
+            "name": "low-s-exact-half-n",
+            "note": "Crafted P-384 key yielding mathematically valid ECDSA with exact s = (n - 1)/2 (low-S upper bound)",
+            "controlPublicKey": bound_ctrl_pk.hex(),
+            "controlP384PrivateScalar": bound_d.to_bytes(48, "big").hex(),
+            "ctx": bound_ctx.hex(),
+            "ctxAscii": bound_ctx.decode("ascii"),
+            "message": bound_msg.hex(),
+            "messageRepresentative": bound_m_prime.hex(),
+            "ecdsaSignature": bound_ec_low.hex(),
+            "ecdsaWasHighS": False,
+            "signature": (bound_mldsa_sig + bound_ec_low).hex(),
+        }
+    )
+    comp_boundary = {
+        "controlPublicKey": bound_ctrl_pk.hex(),
+        "ctx": bound_ctx.hex(),
+        "message": bound_msg.hex(),
+        "highSSignature": (bound_mldsa_sig + bound_ec_high).hex(),
+    }
+    return out, comp_boundary
 
 
-def build_device_signatures(runtimes: dict[str, dict]) -> list[dict]:
+def build_device_signatures(runtimes: dict[str, dict]) -> tuple[list[dict], dict]:
     """Valid deterministic low-S ECDSA-P384-SHA384 device signature vectors (§5)."""
     cases = [
         (
@@ -683,13 +761,43 @@ def build_device_signatures(runtimes: dict[str, dict]) -> list[dict]:
 
     assert any(c["wasHighS"] for c in out), "Expected at least one normalized high-S device case"
     assert any(not c["wasHighS"] for c in out), "Expected at least one naturally low-S device case"
-    return out
+
+    # Crafted low-S boundary: mathematically valid device signature with exact s = (n - 1)/2
+    bound_domain = b"lody-e2ee/execution-intent/v2\0"
+    bound_encoding = b"lody-e2ee device low-s exact boundary placeholder"
+    bound_input = bound_domain + bound_encoding
+    bound_d, bound_pub, bound_low, bound_high = craft_low_s_boundary_ecdsa(
+        bound_input, b"lody-e2ee/device-low-s-boundary-k/v1"
+    )
+    out.append(
+        {
+            "name": "low-s-exact-half-n",
+            "note": "Crafted P-384 key yielding mathematically valid ECDSA with exact s = (n - 1)/2 (low-S upper bound)",
+            "publicKey": bound_pub.hex(),
+            "privateScalar": bound_d.to_bytes(48, "big").hex(),
+            "domain": bound_domain.hex(),
+            "domainAscii": bound_domain.decode("ascii"),
+            "encoding": bound_encoding.hex(),
+            "signingInput": bound_input.hex(),
+            "wasHighS": False,
+            "signature": bound_low.hex(),
+        }
+    )
+    dev_boundary = {
+        "publicKey": bound_pub.hex(),
+        "domain": bound_domain.hex(),
+        "encoding": bound_encoding.hex(),
+        "highSSignature": bound_high.hex(),
+    }
+    return out, dev_boundary
 
 
 def build_invalid_cases(
     runtimes: dict[str, dict],
     composite_vectors: list[dict],
     device_vectors: list[dict],
+    comp_boundary: dict,
+    dev_boundary: dict,
 ) -> dict:
     """Adversarial / malformed inputs that every verifier must reject."""
     rt = runtimes["standard-01"]
@@ -791,11 +899,14 @@ def build_invalid_cases(
             "Mathematically valid ECDSA signature (r, n - s) with s > (n - 1)/2 must be rejected",
             signature=(base_r.to_bytes(48, "big") + high_s.to_bytes(48, "big")).hex(),
         ),
-        dev_bad(
-            "s-just-above-half-n",
-            "Boundary high-S: s = (n - 1)/2 + 1",
-            signature=(base_r.to_bytes(48, "big") + (P384_HALF_N + 1).to_bytes(48, "big")).hex(),
-        ),
+        {
+            "name": "s-just-above-half-n",
+            "reason": "Mathematically valid ECDSA signature with exact s = (n + 1)/2 = (n - 1)/2 + 1; rejected ONLY by the low-S boundary",
+            "publicKey": dev_boundary["publicKey"],
+            "domain": dev_boundary["domain"],
+            "encoding": dev_boundary["encoding"],
+            "signature": dev_boundary["highSSignature"],
+        },
         dev_bad(
             "r-equals-zero",
             "r == 0 is out of valid range [1, n - 1]",
@@ -917,6 +1028,14 @@ def build_invalid_cases(
                 base_mldsa_sig + comp_r.to_bytes(48, "big") + comp_high_s.to_bytes(48, "big")
             ).hex(),
         ),
+        {
+            "name": "s-just-above-half-n",
+            "reason": "Valid ML-DSA-65 component + mathematically valid ECDSA with exact s = (n + 1)/2 = (n - 1)/2 + 1; rejected ONLY by the low-S boundary",
+            "controlPublicKey": comp_boundary["controlPublicKey"],
+            "ctx": comp_boundary["ctx"],
+            "message": comp_boundary["message"],
+            "signature": comp_boundary["highSSignature"],
+        },
         comp_bad(
             "ecdsa-r-equals-zero",
             "Valid ML-DSA-65 component + ECDSA r == 0",
@@ -1072,9 +1191,11 @@ def main() -> None:
 
     scalar_reduction_edge_cases = build_scalar_reduction_edge_cases()
     device_ids = build_device_ids(runtimes)
-    composite_signatures = build_composite_signatures(runtimes)
-    device_signatures = build_device_signatures(runtimes)
-    invalid_cases = build_invalid_cases(runtimes, composite_signatures, device_signatures)
+    composite_signatures, comp_boundary = build_composite_signatures(runtimes)
+    device_signatures, dev_boundary = build_device_signatures(runtimes)
+    invalid_cases = build_invalid_cases(
+        runtimes, composite_signatures, device_signatures, comp_boundary, dev_boundary
+    )
 
     output = {
         "source": (
@@ -1083,6 +1204,12 @@ def main() -> None:
             "and dilithium-py==1.5.1 (FIPS 204 final ML-DSA-65 key_derive + deterministic "
             "context signing). Self-tested against NIST ACVP ML-DSA-keyGen-FIPS204 tcId=26, "
             "RFC 10073 Appendix E id-MLDSA65-ECDSA-P384-SHA512, and RFC 6979 Appendix A.2.6."
+        ),
+        "note": (
+            "Primitive-level vectors only. The CBOR/binary message and encoding payloads in "
+            "compositeSignatures and deviceSignatures (e.g. ledger-record-v2, possess-v3, "
+            "join-evidence-v1, epoch-env-v3, execution-intent-v2) are synthetic placeholders "
+            "and do NOT represent Phase 1 ledger/record wire layouts."
         ),
         "constants": {
             "p384P": f"{P384_P:096x}",
