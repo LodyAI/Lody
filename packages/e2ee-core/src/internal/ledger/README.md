@@ -48,7 +48,7 @@ extends exactly like the exported one; the next record must name its head. It
 keeps every device's historical author but reports original epoch publication
 records as unavailable. Never restore another party's bytes;
 that is what endorsed snapshots are for. Retained bytes are current-format only
-(envelope version 5); any other version fails with `unknown-version`, and the
+(envelope version 6); any other version fails with `unknown-version`, and the
 caller rebuilds them by one full replay.
 
 Preserved candidate v1 arrays/domains: genesis, admit Member, set role, admit own
@@ -60,10 +60,12 @@ a personal/recovery path. Retired signing/encryption keys, member IDs, closed jo
 requests and epoch commitments remain replay facts. Legacy tag 2 removal is rejected:
 independent removal uses capability-gated tag 10, while [P12](../../../README.md) retains the tag8 transition.
 Tag 9 declares capabilities: Owner/Admin personal devices list strictly ascending
-nonzero u32 codes, monotonically. Capability 1 enables tag10 `[10, membershipId]`: Owner may remove any non-Owner; Admin may remove only Member/Guest. Removal drops all current devices, retains retired identities and authors, preserves the epoch and sets advisory rotationRequired. Unknown genuine declarations end verification with `upgrade-required`. Declared capabilities are monotonic and preserved by snapshot/retained state v5. The v1 arrays and domains above become permanent at the
-first production creation; see the
+nonzero u32 codes, monotonically. Capability 1 enables tag10 `[10, membershipId]`: Owner may remove any non-Owner; Admin may remove only Member/Guest. Removal drops all current devices, retains retired identities and authors, preserves the epoch and sets advisory rotationRequired. Unknown genuine declarations end verification with `upgrade-required`. Declared capabilities are monotonic and preserved by snapshot/retained state v5. The v1 arrays and domains current at the
+first production creation become permanent; see the
 [frozen vector](../../../test/ledger-v1-vector.json) and
 [format compatibility](../../../../../specs/e2ee-foundations.md#format-compatibility).
+The [post-quantum signature proposal](../../../../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)
+would change the arrays, domains and signatures above before then.
 
 Join `expiresAt` remains a signed nullable field; pure historical replay does not
 consult a current wall clock. Online request expiry/admission belongs to a future
@@ -116,9 +118,9 @@ and [source/destination fingerprints](https://github.com/LodyAI/Lody/blob/5f9759
 
 ## Authenticated permission snapshots
 
-The snapshot functions use snapshot body version 5
+The snapshot functions use snapshot body version 6
 (the compact state; any other version is `unknown-version`) and the snapshot/v1,
-head-attest/v1 and snapshot-digest/v5 domains. Caller-pinned
+head-attest/v1 and snapshot-digest/v6 domains. Caller-pinned
 external qualification must include genesis, exact head/count, endorser key,
 membership, Owner/Admin role and personal kind. Missing role facts never default
 from signed self-claims or journal data. These are externally confirmed facts; the
@@ -172,7 +174,7 @@ database tampering is outside the whitepaper's threat model. Behavior:
 Current tag8 is `[8, membershipId, nextEpoch, commitment, previousEpochKey]`.
 It removes a non-Owner member and all its current devices while installing the
 next commitment/history packet in one transition. Only the pre-state Owner's
-personal device may sign it. Current snapshot v5 contains the resulting
+personal device may sign it. Current snapshot v6 contains the resulting
 members/devices, epoch, history packets and used identities; the same-point state
 digest is identical after full replay or independently qualified snapshot replay.
 Historical authors are retained when their history is available. No second snapshot

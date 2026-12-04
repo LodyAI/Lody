@@ -234,7 +234,7 @@ processes; the `test/generate-*.py` scripts regenerate vectors (optional).
 Streams adapters and the Lab use the workspace catalog version. Node hosts can share
 [KEK custody](docs/surface.md#lodye2ee-coreadaptersnode-custody) while supplying their own OS wrapper.
 
-The [pre-freeze format review](../../.agents/notes/proposed/architecture/2026-10-28-e2ee-format-freeze-review.md) records unresolved ledger format decisions and the current-only format inventory.
+The [pre-freeze format review](../../.agents/notes/proposed/architecture/2026-10-28-e2ee-format-freeze-review.md) records unresolved ledger format decisions and the current-only format inventory. The [post-quantum signature proposal](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md) would redefine the signature suite and change the ledger, frame, intent, envelope, snapshot, policy, custody and recovery formats before that freeze.
 
 ```sh
 pnpm --filter @lody/e2ee-core test:browser-custody

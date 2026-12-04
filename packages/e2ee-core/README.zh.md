@@ -171,7 +171,7 @@ pnpm --filter @lody/e2ee-core check:docs  # 公开导出、命名空间与 servi
 Streams 适配器与 Lab 使用当前 workspace catalog 版本。Node 宿主可共用
 [node-custody](docs/surface.zh.md) 保管实现，并分别提供经过核对的系统包装器。
 
-[冻结前格式审查](../../.agents/notes/proposed/architecture/2026-10-28-e2ee-format-freeze-review.zh.md)记录账本格式的未决事项和仅支持当前版本的格式盘点。
+[冻结前格式审查](../../.agents/notes/proposed/architecture/2026-10-28-e2ee-format-freeze-review.zh.md)记录账本格式的未决事项和仅支持当前版本的格式盘点。[后量子签名提案](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)拟在冻结前重新定义签名套件，并修改账本、帧、执行意图、信封、快照、策略、保管与恢复格式。
 
 浏览器曲线能力由 `@lody/e2ee-core/adapters/browser-crypto` 提供：
 `importBrowserDevice` 导入独立的原始 32 字节 Ed25519 与 X-Wing 种子，返回由 Scope 持有的
