@@ -49,18 +49,21 @@ describe('AgentClient goal prompt transport', () => {
       const { client } = createTestClient('codex');
       const requests: PromptRequest[] = [];
       Object.assign(client, {
-        lodyExtensionCapabilities: {
-          goal: {
-            version: 1,
-            actions: ['set', 'pause', 'resume', 'clear'],
-            controlActions: ['pause', 'clear'],
-            promptActions: ['set', 'pause', 'resume', 'clear'],
+        transport: {
+          kind: 'v1',
+          lodyCapabilities: {
+            goal: {
+              version: 1,
+              actions: ['set', 'pause', 'resume', 'clear'],
+              controlActions: ['pause', 'clear'],
+              promptActions: ['set', 'pause', 'resume', 'clear'],
+            },
           },
-        },
-        connection: {
-          prompt: async (request: PromptRequest) => {
-            requests.push(request);
-            return { stopReason: 'end_turn' as const };
+          connection: {
+            prompt: async (request: PromptRequest) => {
+              requests.push(request);
+              return { stopReason: 'end_turn' as const };
+            },
           },
         },
       });
@@ -114,7 +117,10 @@ describe('AgentClient session title updates', () => {
       const titles: string[] = [];
       const { client } = createTestClient(provider);
       Object.assign(client, {
-        lodyExtensionCapabilities: advertised ? { sessionTitle: { version: 1 } } : {},
+        transport: {
+          kind: 'v1',
+          lodyCapabilities: advertised ? { sessionTitle: { version: 1 } } : {},
+        },
       });
       // Observe the title consumer's resulting state, not callback counts.
       Object.assign(client, {

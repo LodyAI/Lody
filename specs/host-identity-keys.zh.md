@@ -1,6 +1,6 @@
 # 宿主身份密钥生命周期
 
-Status: draft
+Status: approved · [批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)
 Translation: current
 
 [English](host-identity-keys.md)

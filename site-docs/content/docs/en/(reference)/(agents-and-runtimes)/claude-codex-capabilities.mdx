@@ -9,7 +9,7 @@ Lody detects runtime capabilities from the selected Agent Config and exposes sup
 and Codex features directly in the conversation UI.
 
 If a capability is missing after changing an agent setup, refresh that Agent Config's capabilities
-from **Settings** -> **Agent Config**, or run `lody agent-config refresh-capabilities <idOrName>` on
+from **Settings** -> **AI Providers**, or run `lody agent-config refresh-capabilities <idOrName>` on
 the machine that owns the config.
 
 ## Claude Code
@@ -17,7 +17,7 @@ the machine that owns the config.
 ### Steer a Running Task
 
 While Claude Code is working, use **Steer** to change direction without stopping the active task and
-starting over. Set **Settings** -> **General** -> **Queued message behavior** to **Guide** to steer
+starting over. Set **Settings** -> **Preferences** -> **Queued message behavior** to **Guide** to steer
 messages you send while the agent is busy, or choose **Steer** on the first queued message. Lody keeps
 the message pending until Claude Code confirms that it has applied the new instruction, then continues
 streaming the response into the steered turn.

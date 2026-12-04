@@ -1,6 +1,6 @@
 # 控制面可用性：废弃不可用代次与账本写入配额
 
-Status: draft · 白皮书 0.21 后量子修订：按字节计的自助配额、检查点与在用设备上限（[提案](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)）
+Status: approved · 白皮书 0.21 后量子修订：按字节计的自助配额、检查点与在用设备上限（[提案](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)） · [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)
 Previously approved revision: [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#ga-控制面可用性故障窗口与邮件邀请显式审批)
 Translation: current
 

@@ -719,7 +719,7 @@ const main = async () => {
   if (!ghCommand) throw credentialError('gh_not_found');
   const args = process.argv.slice(2);
   for await (const attempt of ghEnvironments(ghCommand, args)) {
-    console.error('[Lody GitHub] ' + JSON.stringify({ source: attempt.source, stage: 'execute' }));
+    if (githubDebugEnabled()) console.error('[Lody GitHub] ' + JSON.stringify({ source: attempt.source, stage: 'execute' }));
     const normalizedCreateArgs = normalizeRepoArgs(args);
     const parsedCreate = normalizedCreateArgs[0] === 'pr' ? readRepoCommandArgs(normalizedCreateArgs) : null;
     if ((attempt.source === 'personal' || attempt.source === 'app') && parsedCreate?.command === 'create') {

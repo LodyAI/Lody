@@ -72,7 +72,7 @@ available if you prefer to sign in as a separate step.
 
 <Callout title="Using the desktop app purely as a remote control">
 The desktop app starts its bundled local CLI by default so it can run agents on this computer. If
-you only want to control agents on other machines, open **Settings** -> **General** -> **Startup**
+you only want to control agents on other machines, open **Settings** -> **Preferences** -> **This computer**
 and turn off **Run local agent**.
 
 Once it is off, the desktop app stops managing that CLI and keeps it off on the next launch. Agents
@@ -100,8 +100,8 @@ Run `npx lody project add <path>`, where `<path>` is the project root directory.
 
 ### Connect Your GitHub Repository
 
-In the web app, click **Settings** in the bottom-left corner, then **GitHub Integration** ->
-**Manage** to authorize access to your GitHub repositories. Lody redirects you back afterwards so
+In the web app, click **Settings** in the bottom-left corner, then **Projects** ->
+**GitHub connection** -> **Manage** to authorize access to your GitHub repositories. Lody redirects you back afterwards so
 you can pick the repositories to add to your workspace. [Learn more](/docs/github)
 
 ## Configure Agents
@@ -109,7 +109,7 @@ you can pick the repositories to add to your workspace. [Learn more](/docs/githu
 Lody ships built-in ACP providers including Claude Code, Codex, Grok, Kimi Code, Devin, Pi,
 DeepSeek Harness, Bub, and Dimcode. You can also bring custom ACP agents and any CLI listed in the
 [ACP Registry](https://agentclientprotocol.com/get-started/registry). Add and configure them under
-**Settings** -> **Agents** in the desktop or mobile app.
+**Settings** -> **AI Providers** in the desktop or mobile app.
 
 [Claude Code and Codex](/docs/claude-codex-capabilities) are maintained by Lody directly, so they
 support capabilities beyond what the ACP protocol covers.
@@ -120,7 +120,7 @@ For built-in Dimcode, install an ACP-compatible CLI on the target machine first 
 
 <Accordions>
   <Accordion title="The agent I want isn't listed">
-     You can bring your own ACP agent. Go to **Settings** -> **Agents** in the desktop or mobile
+     You can bring your own ACP agent. Go to **Settings** -> **AI Providers** in the desktop or mobile
      app, choose **Custom Agent**, and fill in the launch command and arguments.
   </Accordion>
   <Accordion title="I picked an agent but the newest model is missing">
@@ -140,10 +140,10 @@ For built-in Dimcode, install an ACP-compatible CLI on the target machine first 
 ## Still Failing to Connect? Reset the Local Cache
 
 If the app shows stale data or fails to load after a version update, open **Settings** ->
-**Cache & storage** and use **Clear local cache**. It deletes Lody's local cache for all workspaces
+**Preferences** -> **Advanced** and use **Clear local cache**. It deletes Lody's local cache for all workspaces
 (offline copies, synced-data caches, and image caches) and reloads the app. Your account and synced
 data are safe and re-download automatically, and you stay signed in. On mobile, the same option is
-on the Settings page.
+in **Preferences**.
 
 ## Next Steps
 

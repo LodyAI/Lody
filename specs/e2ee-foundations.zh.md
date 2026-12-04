@@ -1,6 +1,6 @@
 # E2EE 基础模块边界
 
-Status: draft · 后量子签名与带检查点的账本，白皮书 0.21（[提案](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)、[v1 字节格式](e2ee/formats-v1.zh.md)）
+Status: approved · 后量子签名与带检查点的账本，白皮书 0.21（[提案](../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)、[v1 字节格式](e2ee/formats-v1.zh.md)） · [批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)
 Previously approved revision: [批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#ga-控制面可用性故障窗口与邮件邀请显式审批)
 Translation: current
 

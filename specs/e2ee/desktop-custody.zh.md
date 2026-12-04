@@ -1,6 +1,6 @@
 # 桌面 E2EE 密钥保管
 
-Status: draft · 白皮书 0.21 后量子签名修订：保存签名种子与 deviceId 绑定（[提案](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)）
+Status: approved · 白皮书 0.21 后量子签名修订：保存签名种子与 deviceId 绑定（[提案](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)） · [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)
 Previously approved revision: [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md)
 Translation: current
 

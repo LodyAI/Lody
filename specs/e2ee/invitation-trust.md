@@ -1,6 +1,6 @@
 # Where invitation trust comes from: server-delivered versus self-delivered
 
-Status: draft · Deferred Post-GA ([2026-11-24 decision](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#ga-control-plane-outage-and-explicit-email-approval)) · aligned with checkpoint joins and control-signed invitation offers ([proposal](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md))
+Status: approved · Deferred Post-GA ([2026-11-24 decision](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#ga-control-plane-outage-and-explicit-email-approval)) · aligned with checkpoint joins and control-signed invitation offers ([proposal](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)) · [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
 Translation: current
 
 > **GA scope note (2026-11-24):** Unattended automatic email admission is disabled for GA (both email and link invitations enter the pending approval list and require explicit Owner/Admin approval). Persistent "unverified" email badges and 128-bit fragment-secret self-delivered link auto-admission are deferred Post-GA and do not change ledger v1 format.

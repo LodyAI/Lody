@@ -158,7 +158,7 @@ export function defaultRoostRemoteCacheDbPath(): string {
 }
 
 export function roostRemoteLocalStreamId(workspaceId: WorkspaceId, sessionId: SessionId): string {
-  return `lody-remote-session:${workspaceId}:${sessionId}`;
+  return getLoroSessionHistoryStreamId(workspaceId, sessionId);
 }
 
 async function releaseRemoteClient(key: string, entry: RemoteClientPoolEntry): Promise<void> {

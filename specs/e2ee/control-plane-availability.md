@@ -1,6 +1,6 @@
 # Control-plane availability: abandoning unusable epochs and ledger write quotas
 
-Status: draft · whitepaper 0.21 post-quantum revision: byte-based self-service quota, checkpoints and the active-device cap ([proposal](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md))
+Status: approved · whitepaper 0.21 post-quantum revision: byte-based self-service quota, checkpoints and the active-device cap ([proposal](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)) · [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
 Previously approved revision: [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#ga-control-plane-outage-and-explicit-email-approval)
 Translation: current
 

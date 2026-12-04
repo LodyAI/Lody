@@ -137,7 +137,7 @@ deviceId = SHA-256("lody-e2ee/device-id/v1\0" || controlPublicKey || signingPubl
 | Signature | Objects |
 | --- | --- |
 | Composite control signature | Ledger records, including checkpoints; possession evidence (§7); machine-sharing policies; member-invitation offers, which gate automatic admission (deferred until after GA) |
-| Device P-384 signature | Content and RPC frames; execution intents and schedule declarations; epoch-envelope outer signatures; installation reports; staging requests; credential bindings; machine offers, summaries and bootstrap records; client writer records |
+| Device P-384 signature | Content and RPC frames; execution intents and schedule declarations; epoch-envelope outer signatures; installation reports; staging requests; credential bindings; machine offers and bootstrap records |
 | HMAC with the pairing secret, no signature | Account-pairing requests and approvals |
 | Retired | Snapshot endorsements and head attestations (`snapshot/v1`, `head-attest/v1`), replaced by checkpoints (§8); the automatic P-256 pairing exchange (§11) |
 
@@ -465,7 +465,7 @@ flowchart LR
 
 ### Phase 1: Specs and byte layouts
 
-- Whitepaper revision 0.21 and the companion Spec revisions land with this proposal: the foundations Spec, [checkpoint joins](../../../../specs/e2ee/snapshot-join.md) (formerly snapshot-first invitations), [invitation trust](../../../../specs/e2ee/invitation-trust.md), [recovery vault](../../../../specs/e2ee/recovery-vault.md), [client custody](../../../../specs/e2ee/client-custody.md), [desktop custody](../../../../specs/e2ee/desktop-custody.md), [machine sharing](../../../../specs/e2ee/machine-sharing.md), [atomic removal](../../../../specs/e2ee/atomic-removal.md), [control-plane availability](../../../../specs/e2ee/control-plane-availability.md), the [permission ledger](../../../../specs/e2ee/permission-ledger.zh.md), the [native engine](../../../../specs/native-engine-cloud-e2ee.md), the [Roost stream format](../../../../specs/roost-streams-format.md) and [host identity keys](../../../../specs/host-identity-keys.md). Approved Specs among them return to draft until the owner approves this revision.
+- Whitepaper revision 0.21 and the companion Spec revisions land with this proposal: the foundations Spec, [checkpoint joins](../../../../specs/e2ee/snapshot-join.md) (formerly snapshot-first invitations), [invitation trust](../../../../specs/e2ee/invitation-trust.md), [recovery vault](../../../../specs/e2ee/recovery-vault.md), [client custody](../../../../specs/e2ee/client-custody.md), [desktop custody](../../../../specs/e2ee/desktop-custody.md), [machine sharing](../../../../specs/e2ee/machine-sharing.md), [atomic removal](../../../../specs/e2ee/atomic-removal.md), [control-plane availability](../../../../specs/e2ee/control-plane-availability.md), the [permission ledger](../../../../specs/e2ee/permission-ledger.zh.md), the [native engine](../../../../specs/native-engine-cloud-e2ee.md), the [Roost stream format](../../../../specs/roost-streams-format.md) and [host identity keys](../../../../specs/host-identity-keys.md). The owner approved this revision on 2026-12-04 ([approval](../../implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)).
 - Fix the exact byte layouts: genesis, admissions, the key bundle, both evidence formats, tags 12 and 13, the canonical state digest, snapshot v7 chunks, content frame v1, execution intent v2, envelopes, remote pairing commands, account-pairing requests and approvals, recovery package version 2 and the custody purposes. Settle the record version field and the name of the v1 baseline, and whether retained local state reuses the state digest.
 - Write an independent vector generator (Python) from those layouts.
 
@@ -496,7 +496,7 @@ flowchart LR
 
 ### Phase 4: device signatures
 
-- Content frame v1 with every content domain at `/v1`; RPC frames; epoch envelopes (`epoch-env/v3`); execution intents v2 and schedule declarations with ledger claims; installation reports, staging requests, credential bindings, machine offers, summaries and bootstrap records, and client writer records.
+- Content frame v1 with every content domain at `/v1`; RPC frames; epoch envelopes (`epoch-env/v3`); execution intents v2 and schedule declarations with ledger claims; installation reports, staging requests, credential bindings, and machine offers and bootstrap records.
 - Machine-sharing policies with the composite signature and signer bundle inside the sealed plaintext, and the larger frame limit; member-invitation offers with composite signatures.
 - Inventory every signing and verification site (57 non-test verification calls today); remove Ed25519 E2EE signature paths and retire `ed25519-strict` from them.
 - The native engine keyring receives the derived device P-384 key instead of a seed and signs content frame v1 natively.
@@ -536,9 +536,9 @@ After the WebAssembly path works, and not blocking v1, compile the same Rust cod
 
 ## Open questions
 
-1. **ML-DSA in WebAssembly.** Module size and timings of the chosen RustCrypto `ml-dsa` build, which no public benchmark reports.
-2. **iOS.** WebCrypto ECDSA-P384 on iOS 16.4 WebKit, including import of the PKCS#8 keys the WebAssembly module emits. WebKit has supported ECDSA since 2017; this still needs testing on a device.
-3. **Hosted backend.** The [WebAssembly Ed25519 note](../../implemented/architecture/2026-10-20-e2ee-wasm-ed25519.md) records the module running in local Convex queries, mutations and actions; the production deployment and the ML-DSA module still need confirming. A JavaScript verification path is acceptable there.
+1. **ML-DSA in WebAssembly.** Measured on 2026-12-04 on an M-series Mac across Node 26, Chrome, Firefox, Safari, Electron and the iOS simulator: `ml-dsa` 0.1.2 with `p384` 0.14 at `opt-level = "s"` and `wasm-opt -Os` is 80,509 B (32,719 B gzipped), or 127,574 B if merged with the X-Wing module. ML-DSA-65 key generation takes 0.48–0.78 ms, signing 1.60–2.72 ms and verification 0.39–0.53 ms. Phone hardware is still unmeasured.
+2. **iOS.** WebKit bug 233705 is still open. Safari 27.0.1 and the iOS 26.5 simulator import the 185-byte PKCS#8 that includes the public key, then sign and verify; they reject the 80-byte form without it, as expected. iOS 16.4 itself still needs a device, because current Xcode installs no iOS 16.4 simulator.
+3. **Hosted backend.** Convex's default runtime compiles WebAssembly synchronously in queries, mutations and actions and provides `crypto.subtle` ECDSA P-384, per its documentation and runtime source, so the hosted backend can verify with the same module. The 1-second user-code limit and 64 MiB heap bound how much a single transaction replays, not single verifications. A JavaScript ML-DSA verifier remains a fallback. A production deployment check is still pending.
 4. **Quota numbers.** The byte-based self-service quota values.
 5. **Cold archive.** Storage, access control and retention mechanics in the hosted backend.
 

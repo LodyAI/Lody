@@ -21,7 +21,7 @@ type Bootstrap = {
   selectedProvider: string | null;
   selectedMethod: string | null;
   consumeAuthentication: () => void;
-  prepare: (providerId: string, method: string) => Promise<void>;
+  prepare: (providerId: string | null, method: string | null) => Promise<void>;
 };
 const preparations = new WeakMap<object, Map<string, Promise<boolean>>>();
 const BootstrapContext = createContext<Bootstrap | null>(null);
@@ -59,7 +59,7 @@ function ProviderBootstrapTarget({ children }: { children: ReactNode }) {
     : null;
   if (runtime && shared) preparations.set(runtime, shared);
   if (setup && machineId) shared?.delete(machineId);
-  const prepare = async (providerId: string, method: string) => {
+  const prepare = async (providerId: string | null, method: string | null) => {
     if (operation.current) {
       await operation.current;
       return;

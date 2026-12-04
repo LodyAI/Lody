@@ -152,7 +152,7 @@ import type { RateLimit } from 'acp-extension-core';
 import type { RemoteCursorStore } from '@loro-dev/streams-crdt';
 import {
   createCliSqliteRepoStore,
-  hasPersistedFlockRemoteState,
+  hasPersistedCatalogRemoteState,
   createDocumentRemoteCursorStore,
   createCliIncompleteRecoveryStore,
   createSqliteRepoMaintenanceStore,
@@ -1115,15 +1115,17 @@ export class LoroDocumentManager {
     return this.catalogSync !== undefined;
   }
 
-  /** Past remote receipt, not current connectivity or a fresh authorization verdict. */
-  hasPersistedWorkspaceCatalog(): boolean {
+  /** Past remote receipt for metadata (`undefined`) or a catalog Flock doc. */
+  hasPersistedCatalogRemoteState(flockDocId: string | undefined): boolean {
     return (
       this.sqliteRepoStore !== null &&
-      hasPersistedFlockRemoteState(
-        this.sqliteRepoStore.dbPath,
-        getWorkspaceFlockDocId(this.workspaceId)
-      )
+      hasPersistedCatalogRemoteState(this.sqliteRepoStore.dbPath, flockDocId)
     );
+  }
+
+  /** Past remote receipt, not current connectivity or a fresh authorization verdict. */
+  hasPersistedWorkspaceCatalog(): boolean {
+    return this.hasPersistedCatalogRemoteState(getWorkspaceFlockDocId(this.workspaceId));
   }
 
   static async create(
@@ -2429,7 +2431,9 @@ export class LoroDocumentManager {
         this.encryptedWorkspace?.repositoryDirectory,
         (localStreamId) => this.enqueueRoostCloudHistory(sessionId, false, localStreamId),
         (syncOptions) => this.syncRoostCloudHistory(sessionId, syncOptions),
-        () => this.wakeRoostCloudHistory(sessionId)
+        () => this.wakeRoostCloudHistory(sessionId),
+        undefined,
+        this.workspaceId
       );
       const meta = options.historyBackend ? undefined : await this.repo.getDocMeta(docId);
       const historyBackend =
@@ -2495,7 +2499,12 @@ export class LoroDocumentManager {
         (snapshotDocId) => this.unloadDocRoom(snapshotDocId),
         this.logger,
         this.sessionHistoryFactory ?? this.ownerHistoryRouter,
-        this.encryptedWorkspace?.repositoryDirectory
+        this.encryptedWorkspace?.repositoryDirectory,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        this.workspaceId
       );
       const meta = await this.repo.getDocMeta(docId);
       const historyBackend = !isLoroRepoDocDeleted(meta)
@@ -2552,7 +2561,8 @@ export class LoroDocumentManager {
         undefined,
         undefined,
         undefined,
-        options.remoteSyncTimeoutMs
+        options.remoteSyncTimeoutMs,
+        this.workspaceId
       );
       const meta = await this.repo.getDocMeta(docId);
       const historyBackend = !isLoroRepoDocDeleted(meta)
@@ -3353,7 +3363,8 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       readonly signal?: AbortSignal;
     }) => Promise<boolean>,
     readonly wakeRoostHistory?: () => void,
-    readonly transientRemoteSyncTimeoutMs?: number
+    readonly transientRemoteSyncTimeoutMs?: number,
+    readonly workspaceId?: WorkspaceId
   ) {
     this.roomId = getSessionRoomId(this.sessionId);
   }

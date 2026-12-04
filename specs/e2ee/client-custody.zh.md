@@ -1,6 +1,6 @@
 # Web 与移动端个人设备保管
 
-Status: draft · 冻结前 X-Wing 保管对齐（[决策记录](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.zh.md)）及白皮书 0.21 后量子签名修订：`signature-seed` 用途、私钥运算不再有 JavaScript 回退（[提案](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)）
+Status: approved · 冻结前 X-Wing 保管对齐（[决策记录](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.zh.md)）及白皮书 0.21 后量子签名修订：`signature-seed` 用途、私钥运算不再有 JavaScript 回退（[提案](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)） · [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)
 Previously approved revision: [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#同源网页恢复) · [更早版本](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#网页自助解锁)
 
 此前批准的基线： [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#client-custody-修订批准)

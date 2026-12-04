@@ -1,6 +1,6 @@
 # 恢复 vault
 
-Status: draft · 冻结前 X-Wing 与 credentialSecret 修订（[决策记录](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.zh.md)）及白皮书 0.21 后量子签名修订、恢复包格式版本 2（[提案](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)）
+Status: approved · 冻结前 X-Wing 与 credentialSecret 修订（[决策记录](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.zh.md)）及白皮书 0.21 后量子签名修订、恢复包格式版本 2（[提案](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)） · [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)
 Previously approved revision: [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#恢复文件服务定位符) · [更早版本](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#同源网页恢复)
 Translation: current
 
@@ -185,8 +185,8 @@ lody 网页版就和它一致，这样可以吗”“然后就都在网页端里
 
 未来的登录 passkey 必须使用不同 RP ID，并在与该 RP 匹配的 origin 上进行仪式；
 `lody.ai` 下换路径或改凭据名称不构成 RP 隔离。不得把登录断言/PRF 当作恢复授权。
-Mac/iOS 使用 `webcredentials:lody.ai`；官网关联文件只能含 `webcredentials`，不得
-恢复 `applinks`，Android App 链接撤销文件继续为空。
+Mac/iOS 恢复关联仅依赖 `webcredentials:lody.ai`；官网关联文件中发布的移动端
+`applinks` 严格收敛到对话会话 URL，不得拦截 `/recovery` 或普通网页浏览。
 
 按 owner 提供的上线前状态，E2EE 尚未上生产且没有已登记的恢复 passkey。只认最新
 RP/格式，不做迁移、旧 RP 重试或兼容包装；若已有凭据，换 RP 会使它们失效，这不是
