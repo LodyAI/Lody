@@ -26,6 +26,19 @@ export const NATIVE_ENGINE_EVENT_KINDS = [
 
 const event = z.strictObject({ count, minutesAgo: z.array(minutesAgo).max(5) });
 
+/**
+ * The class of a remote's last error, classified on the device from the
+ * engine's text, which is never sent: an untrusted TLS certificate, a network
+ * failure, a refused credential, a server failure, or anything else.
+ */
+export const NATIVE_REMOTE_ERROR_CLASSES = [
+  'tls_untrusted',
+  'network',
+  'auth',
+  'server',
+  'other',
+] as const;
+
 export const NativeEngineDiagnosticsSchema = z.strictObject({
   version: z.literal(1),
   switch: z.strictObject({
@@ -64,6 +77,7 @@ export const NativeEngineDiagnosticsSchema = z.strictObject({
           blockedOpen: count,
           blockedSeal: count,
           openFailures: count,
+          lastErrorClass: z.enum(NATIVE_REMOTE_ERROR_CLASSES).optional(),
         })
       )
       .max(8),

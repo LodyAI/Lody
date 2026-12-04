@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import type { RemoteStatus, RepoClient } from '@loro-dev/loro-repo-client';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  classifyRemoteError,
   collectNativeEngineDiagnostics,
   recordNativeEvent,
   recordNativeNamespace,
@@ -141,10 +142,12 @@ describe('native engine diagnostics', () => {
             blockedOpen: 1,
             blockedSeal: 1,
             openFailures: 3,
+            lastErrorClass: 'auth',
           },
         ],
       },
     });
+    expect(report).not.toContain('Bearer');
     expect(diagnostics.hostLog.at(-1)).toEqual({
       minutesAgo: 30,
       event: 'start',
@@ -155,5 +158,24 @@ describe('native engine diagnostics', () => {
         limitations: ['ptrace_scope_unavailable'],
       },
     });
+  });
+
+  it("names the class of a remote's last error, never its text", () => {
+    const cases: Array<[string, string]> = [
+      [
+        'network error: error sending request for url (https://gw.test/ds/b/s/bootstrap): client error (Connect): invalid peer certificate: UnknownIssuer',
+        'tls_untrusted',
+      ],
+      [
+        'network error: error sending request for url (https://gw.test/ds/b/s/bootstrap)',
+        'network',
+      ],
+      ['timeout (Connect): operation timed out', 'network'],
+      ['protocol error: synthetic_offline', 'network'],
+      ['unauthorized: token expired', 'auth'],
+      ['unknown: HTTP 503 Service Unavailable', 'server'],
+      ['protocol error: unexpected frame', 'other'],
+    ];
+    for (const [text, expected] of cases) expect(classifyRemoteError(text)).toBe(expected);
   });
 });

@@ -24,7 +24,9 @@ native engine asks the user to restart. The machine bug report carries a
 version and connection state, this process's host lifecycle counts and
 migration or write-back failures with whole minutes since the latest ones, the
 host's hardening records, and for the reported workspace the live transport
-requested and each remote's outbox counts, blocked rooms and open failures. It
+requested and each remote's outbox counts, blocked rooms, open failures and
+last-error class (`classifyRemoteError`: `tls_untrusted`, `network`, `auth`,
+`server` or `other`, from the engine's text, which stays on the device). It
 holds counts, minutes, states and short codes only; never add IDs, absolute
 times, key material, plaintext, tokens, URLs or the engine's free-text errors.
 An encrypted workspace's desktop report attaches desktop main's copy alone,
