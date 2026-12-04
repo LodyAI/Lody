@@ -1,3 +1,4 @@
+import { deviceByTransportKey, transportKeyHex } from '@lody/e2ee-core/protocol'
 import {
   makeLazyMachineSharingHost,
   MachineSharingError,
@@ -48,7 +49,7 @@ import {
   hashRecordBytes,
   ledgerStateDigest,
   checkLedgerCommand,
-  hasVerifiedCheckpoint,
+  hasVerifiedTip,
   restoreVerifiedState,
   getCommittedEpochStagingKey,
   verifyLedgerEffect,
@@ -607,7 +608,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
               )
             )
               return yield* fail('local-evidence-conflict')
-            if (!Result.getOrThrow(hasVerifiedCheckpoint(replayed, point)))
+            if (!Result.getOrThrow(hasVerifiedTip(replayed, point)))
               return yield* fail('local-evidence-conflict')
             // Validate the caller's observation as well as the original native pin before
             // committing anything. A newer observation beyond local history remains a
@@ -621,7 +622,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
                       suffix.map((row) => row.record),
                       endpoint
                     )
-              if (!Result.getOrThrow(hasVerifiedCheckpoint(evidence, additionalPoint)))
+              if (!Result.getOrThrow(hasVerifiedTip(evidence, additionalPoint)))
                 return yield* fail('local-evidence-conflict')
             }
             // No proof or conflicting evidence may mutate originals or the durable pin.
@@ -651,7 +652,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             })
             prefixProof = replayed
           }
-          if (!Result.getOrThrow(hasVerifiedCheckpoint(prefixProof, point)))
+          if (!Result.getOrThrow(hasVerifiedTip(prefixProof, point)))
             return yield* fail('local-evidence-conflict')
           return undefined
         })
@@ -825,7 +826,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           // Cache is disposable; prove the original history and pin before replacing it.
           const view = yield* replayOriginals().pipe(Effect.mapError(historyFailure))
           if (pin && view.length >= pin.length) {
-            const contains = yield* Effect.fromResult(hasVerifiedCheckpoint(view, pin))
+            const contains = yield* Effect.fromResult(hasVerifiedTip(view, pin))
             if (!contains) return yield* fail('local-evidence-conflict')
           }
           if (typeof cache.origin === 'string') {
@@ -834,7 +835,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             )
             if (Result.isSuccess(restored)) {
               const containsOrigin = yield* Effect.fromResult(
-                hasVerifiedCheckpoint(view, {
+                hasVerifiedTip(view, {
                   head: restored.success.state.head,
                   length: restored.success.state.length
                 })
@@ -895,7 +896,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             return yield* fail('local-evidence-conflict')
           const current = (yield* feed.current()).view
           if (current.length >= point.length) {
-            let contains = Result.getOrThrow(hasVerifiedCheckpoint(current, point))
+            let contains = Result.getOrThrow(hasVerifiedTip(current, point))
             if (!contains && invitation && point.length < initialCount) {
               yield* proveSnapshotPrefix(point, pages)
               contains = true
@@ -915,7 +916,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
                     records: proofRecords.map((row) => row.record),
                     checkpoint: { head: current.head, length: current.length }
                   })
-              contains = Result.getOrThrow(hasVerifiedCheckpoint(replayed, point))
+              contains = Result.getOrThrow(hasVerifiedTip(replayed, point))
             }
             if (!contains) return yield* fail('local-evidence-conflict')
           }
@@ -1496,7 +1497,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           )
           if (Result.isFailure(metadata)) return yield* original
           const state = (yield* verified.current()).inspectState()
-          const own = state.devices.get(hex(device.publicKey.toBytes()))
+          const own = deviceByTransportKey(state, device.publicKey)
           if (!own || !state.members.has(hex(own.membershipId.toBytes()))) return yield* original
           const epoch = metadata.success.epoch
           if (ledgerLag(original.code, epoch, state.epoch.number)) return yield* fail('key-pending')
@@ -1515,7 +1516,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           const state = yield* feed.current()
           const publicState = state.view.inspectState()
           const saved = yield* Effect.fromResult(exportVerifiedState(state.view))
-          const ownDevice = publicState.devices.get(hex(device.publicKey.toBytes()))
+          const ownDevice = deviceByTransportKey(publicState, device.publicKey)
           const continuityPending = pending(state.view)
           const stopped = (yield* verified.upgradeRequired()) ?? upgradeRequiredAt
           if (!continuityPending && stopped === undefined) yield* verified.current()
@@ -1744,7 +1745,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           const view = yield* verified.current()
           const state = view.inspectState(),
             ownKey = hex(device.publicKey.toBytes())
-          const self = state.devices.get(ownKey),
+          const self = deviceByTransportKey(state, ownKey),
             member = self && state.members.get(hex(self.membershipId.toBytes()))
           const continuation = yield* Effect.result(
             Effect.gen(function* () {
@@ -1774,8 +1775,8 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
               ? { recoveryIssue: 'candidate-unavailable' as const }
               : {}),
             mayRotate,
-            devices: [...state.devices].map(([key, entry]) => ({
-              key,
+            devices: [...state.devices.values()].map((entry) => ({
+              key: transportKeyHex(entry),
               kind: entry.kind,
               cryptoUserId: hex(
                 state.members.get(hex(entry.membershipId.toBytes()))!.userId.toBytes()
@@ -1785,7 +1786,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
                 entry.kind === 'personal' &&
                 personalCounts.get(hex(entry.membershipId.toBytes())) === 1,
               machineId: entry.machineId ?? null,
-              self: key === ownKey,
+              self: transportKeyHex(entry) === ownKey,
               mayRevoke: Result.isSuccess(
                 checkLedgerCommand(view, Result.getOrThrow(Bytes.deviceId(device.deviceId)), {
                   _tag: 'RevokeDevice',
@@ -1919,7 +1920,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
          * The trust checkpoint comes from the ledger this device has verified. */
         const recoveryOwner = Effect.fnUntraced(function* (ports: DesktopWorkspaceRecoveryPorts) {
           const view = (yield* feed.current()).view
-          const self = view.inspectState().devices.get(hex(device.publicKey.toBytes()))
+          const self = deviceByTransportKey(view.inspectState(), device.publicKey)
           if (!self) return yield* fail('device_revoked')
           return yield* makeWorkspaceRecovery({
             ...ports,
@@ -1942,7 +1943,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           }
         ) {
           const view = (yield* feed.current()).view
-          const self = view.inspectState().devices.get(hex(device.publicKey.toBytes()))
+          const self = deviceByTransportKey(view.inspectState(), device.publicKey)
           if (!self) return yield* fail('device_revoked')
           return yield* abandonWorkspaceRecovery({
             ...ports,
@@ -1996,7 +1997,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           sharedMachineTargets: () =>
             Effect.map(verified.current(), (view) => {
               const state = view.inspectState()
-              const own = state.devices.get(hex(device.publicKey.toBytes()))
+              const own = deviceByTransportKey(state, device.publicKey)
               if (!own || !state.members.has(hex(own.membershipId.toBytes()))) return []
               const self = hex(own.membershipId.toBytes())
               return [...state.devices.values()].flatMap((entry) =>
@@ -2012,7 +2013,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           keyDeliveryTarget: (device: string) =>
             Effect.map(verified.current(), (view) => {
               const state = view.inspectState()
-              const admitted = state.devices.get(device)
+              const admitted = deviceByTransportKey(state, device)
               return Boolean(admitted && state.members.has(hex(admitted.membershipId.toBytes())))
             }),
           // Local half of delivery evidence: a code when this device cannot have sent the
@@ -2021,11 +2022,11 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             Effect.gen(function* () {
               const view = yield* verified.current()
               const state = view.inspectState()
-              const admitted = state.devices.get(recipient)
+              const admitted = deviceByTransportKey(state, recipient)
               if (!admitted || !state.members.has(hex(admitted.membershipId.toBytes())))
                 return 'e2ee_admission_not_ingested'
               // KeyDistributor's sender eligibility: a non-recovery device of an active member.
-              const own = state.devices.get(hex(device.publicKey.toBytes()))
+              const own = deviceByTransportKey(state, device.publicKey)
               if (
                 !own ||
                 own.kind === 'recovery' ||

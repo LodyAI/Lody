@@ -10,7 +10,7 @@ import {
 } from '@lody/e2ee-core/adapters/loro-streams';
 import type { DeviceSigner } from '@lody/e2ee-core';
 import type { DeviceKeySigner } from '@lody/e2ee-core/protocol';
-import type { LedgerCheckpoint } from '@lody/e2ee-core';
+import type { LedgerTip } from '@lody/e2ee-core';
 import type { LedgerFeedError } from '@lody/e2ee-core';
 import { makeLabLedgerClient } from './ledger-client';
 export { WorkspaceControlError as LabLedgerActorError } from '@lody/e2ee-core';
@@ -21,7 +21,7 @@ export const makeLabLedgerActor = Effect.fnUntraced(function* (
     readonly stream: LedgerSubmissionStream;
     readonly signer: DeviceSigner;
     readonly ledgerSigner: DeviceKeySigner;
-    readonly checkpoint: () => Effect.Effect<LedgerCheckpoint, LedgerFeedError>;
+    readonly checkpoint: () => Effect.Effect<LedgerTip, LedgerFeedError>;
   }
 ) {
   const client = yield* makeLabLedgerClient(input);

@@ -2,7 +2,12 @@ import { Effect, Result } from 'effect';
 import { z } from 'zod';
 import type { E2eeWorkspaceHistoryPage } from '@lody/cloud-api';
 import type { LedgerView } from '@lody/e2ee-core';
-import { Bytes, verifyLedgerEffect, contentPermissions } from '@lody/e2ee-core/protocol';
+import {
+  Bytes,
+  contentPermissions,
+  deviceIdHex,
+  verifyLedgerEffect,
+} from '@lody/e2ee-core/protocol';
 import type { ClientCustodyBinding } from '@lody/e2ee-core/services';
 import { fromHex, toHex } from './bytes';
 import { fail } from './errors';
@@ -129,12 +134,12 @@ export function assertPersonalAdmission(
       return yield* Result.fail(fail('scope-mismatch'));
     yield* contentPermissions(view, binding.device);
     const state = view.inspectState(),
-      device = state.devices.get(request.signingPublicKey),
+      device = state.devices.get(deviceIdHex(binding.deviceId)),
       member = device && state.members.get(toHex(device.membershipId.toBytes()));
     if (
       device?.kind !== 'personal' ||
       !member ||
-      !device.deviceId.equals(binding.deviceId) ||
+      toHex(device.keyBundle.transportPublicKey) !== toHex(binding.device.toBytes()) ||
       toHex(device.membershipId.toBytes()) !== request.membershipId
     )
       return yield* Result.fail(fail('revoked'));

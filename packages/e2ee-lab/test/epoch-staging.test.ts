@@ -1,3 +1,4 @@
+import { transportKeyHex } from '@lody/e2ee-core/protocol';
 import Database from 'better-sqlite3';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -131,7 +132,7 @@ const fixture = async () => {
         );
         views.push(view);
         const envelopes = [];
-        for (const recipient of view.inspectState().devices.keys())
+        for (const recipient of [...view.inspectState().devices.values()].map(transportKeyHex))
           envelopes.push({
             recipient,
             frame: yield* prepareEpochEnvelope({

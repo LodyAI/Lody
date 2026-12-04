@@ -2,7 +2,12 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { hex, unhex, equalJson } from './e2ee-client-bytes';
 import { Effect, type Scope } from 'effect';
 import { z } from 'zod';
-import type { LedgerView } from '@lody/e2ee-core/protocol';
+import {
+  deviceByTransportKey,
+  deviceIdOfTransportKey,
+  transportKeyHex,
+  type LedgerView,
+} from '@lody/e2ee-core/protocol';
 import type { makeRealtimeContentBinding } from '@lody/e2ee-core/adapters/loro-streams';
 import {
   decodeE2eeRpcRequestBody,
@@ -113,19 +118,19 @@ export function makeE2eeRpcClient(options: {
   const targetSigner = Effect.fnUntraced(function* (machineId: string, sharedDispatch = false) {
     const view = yield* options.ledger();
     const state = view.inspectState();
-    const own = state.devices.get(options.requesterDevice);
-    const candidates = [...state.devices.entries()].filter(
-      ([, device]) => device.kind === 'machine' && device.machineId === machineId
+    const own = deviceByTransportKey(state, options.requesterDevice);
+    const candidates = [...state.devices.values()].filter(
+      (device) => device.kind === 'machine' && device.machineId === machineId
     );
     const candidate = candidates[0];
     if (
       !own ||
       candidates.length !== 1 ||
       !candidate ||
-      (!sharedDispatch && !own.membershipId.equals(candidate[1].membershipId))
+      (!sharedDispatch && !own.membershipId.equals(candidate.membershipId))
     )
       return yield* Effect.fail(new Error('e2ee_machine_not_owned'));
-    return candidate[0];
+    return transportKeyHex(candidate);
   });
   const open = Effect.fnUntraced(function* (targetMachineId: string, frame: Uint8Array) {
     if (frame.length > E2EE_RPC_MAX_FRAME_BYTES)
@@ -175,8 +180,12 @@ export function makeE2eeRpcClient(options: {
       opened.plaintext.fill(0);
     }
   });
+  const requesterKey = /^[0-9a-f]{64}$/.test(options.requesterDevice)
+    ? unhex(options.requesterDevice)
+    : null;
   const requesterLoss = (view: LedgerView) => {
-    const classification = view.classifyDevice?.(options.requesterDevice);
+    const requester = requesterKey && deviceIdOfTransportKey(view, requesterKey);
+    const classification = requester && view.classifyDevice?.(requester);
     return classification === 'revoked'
       ? new Error('e2ee_device_revoked')
       : classification === 'member-removed'
@@ -188,7 +197,7 @@ export function makeE2eeRpcClient(options: {
     const loss = requesterLoss(view);
     if (loss) return yield* Effect.fail(loss);
     const state = view.inspectState();
-    const device = state.devices.get(options.requesterDevice);
+    const device = deviceByTransportKey(state, options.requesterDevice);
     const member = device && state.members.get(hex(device.membershipId.toBytes()));
     if (!device || device.kind === 'recovery' || !member || member.role === 'guest')
       return yield* Effect.fail(new Error('e2ee_rpc_denied'));
@@ -206,7 +215,7 @@ export function makeE2eeRpcClient(options: {
     const loss = requesterLoss(view);
     if (loss) return yield* Effect.fail(loss);
     const state = view.inspectState();
-    const device = state.devices.get(options.requesterDevice);
+    const device = deviceByTransportKey(state, options.requesterDevice);
     if (
       !device ||
       device.kind === 'recovery' ||
@@ -226,9 +235,9 @@ export function makeE2eeRpcClient(options: {
         const args = yield* attempt(() => normalizeInput(input));
         const signer = yield* targetSigner(machineId, true);
         const state = (yield* options.ledger()).inspectState();
-        const sameOwner = state.devices
-          .get(options.requesterDevice)
-          ?.membershipId.equals(state.devices.get(signer)!.membershipId);
+        const sameOwner = deviceByTransportKey(state, options.requesterDevice)?.membershipId.equals(
+          deviceByTransportKey(state, signer)!.membershipId
+        );
         if (
           !sameOwner &&
           !(yield* (authorizeTarget?.(machineId) ?? Effect.succeed(true)).pipe(
@@ -378,7 +387,7 @@ export function makeE2eeRpcClient(options: {
     // withholds the request; an unknown policy signs and the machine decides.
     authorizeSharedExecution: Effect.fnUntraced(function* (machineId: string) {
       const state = (yield* options.ledger()).inspectState();
-      const own = state.devices.get(options.requesterDevice);
+      const own = deviceByTransportKey(state, options.requesterDevice);
       const target = [...state.devices.values()].find(
         (device) => device.kind === 'machine' && device.machineId === machineId
       );

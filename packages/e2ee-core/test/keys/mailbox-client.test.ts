@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -41,7 +42,7 @@ describe('real recipient receive/repair/fetch composition', () => {
         dir = directory(),
         pair = await recipientPair();
       const third = testDevice(12);
-      const membershipId = f.view().inspectState().devices.get(hex(f.owner.raw))!.membershipId;
+      const membershipId = deviceByTransportKey(f.view().inspectState(), f.owner.raw)!.membershipId;
       const admit = () =>
         f.append(
           admitDeviceOperation(third, {

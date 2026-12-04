@@ -1,3 +1,4 @@
+import { deviceByTransportKey, transportKeyHex } from '@lody/e2ee-core/protocol';
 import { decodeE2eeIntentRecord } from '@lody/shared';
 import { verifyExecutionIntent } from '@lody/e2ee-core/protocol';
 import { eraseIdentityPluginCustody } from '../../plugins/identity-plugin-vault';
@@ -845,12 +846,12 @@ async function openWorkspaceOwned(
         sessionSharing: (requester, sessionId, sessionOwnerUserId) =>
           Effect.gen(function* () {
             const state = (yield* runtime.executionLedger()).inspectState();
-            const signer = state.devices.get(requester);
+            const signer = deviceByTransportKey(state, requester);
             const member = signer && state.members.get(hex(signer.membershipId.toBytes()));
             const account = member && accountIdFromUserId(member.userId);
             if (account && Result.isSuccess(account) && account.success === sessionOwnerUserId)
               return { allowed: true, isCurrent: () => true };
-            const machine = state.devices.get(hex(device.publicKey.toBytes()));
+            const machine = deviceByTransportKey(state, device.publicKey);
             if (!sharingRemote || !sharing || machine?.kind !== 'machine' || !machine.machineId)
               return { allowed: false, isCurrent: () => false };
             const { view, isCurrent } = yield* sharing.readSessionAccess(
@@ -878,7 +879,7 @@ async function openWorkspaceOwned(
           ? (requester, localProjectId) =>
               Effect.gen(function* () {
                 const state = (yield* runtime.executionLedger()).inspectState();
-                const machine = state.devices.get(hex(device.publicKey.toBytes()));
+                const machine = deviceByTransportKey(state, device.publicKey);
                 if (!sharing || machine?.kind !== 'machine' || !machine.machineId)
                   return { allowed: false };
                 return yield* sharing.authorize(
@@ -1750,7 +1751,7 @@ async function openWorkspaceOwned(
               )
             );
           const state = (yield* opened.runtime.executionLedger()).inspectState();
-          const device = state.devices.get(opened.signingPublicKey);
+          const device = deviceByTransportKey(state, opened.signingPublicKey);
           const member = device && state.members.get(hex(device.membershipId.toBytes()));
           const account = member && accountIdFromUserId(member.userId);
           if (
@@ -1823,7 +1824,7 @@ async function openWorkspaceOwned(
           const state = (yield* opened.runtime.executionLedger()).inspectState();
           const current =
             auth._tag === 'Authorized' && auth.principal === 'owner' && auth.isCurrent;
-          if (!current || !current() || state.devices.get(signer)?.kind !== 'personal')
+          if (!current || !current() || deviceByTransportKey(state, signer)?.kind !== 'personal')
             throw Error('Workflow approval forbidden');
           return { approval: original.params.grant, isCurrent: () => !closed && current() };
         })
@@ -1843,8 +1844,8 @@ async function openWorkspaceOwned(
         opened.runtime.executionLedger().pipe(
           Effect.map((view) => {
             const state = view.inspectState();
-            const own = state.devices.get(opened.signingPublicKey);
-            const entry = state.devices.get(device);
+            const own = deviceByTransportKey(state, opened.signingPublicKey);
+            const entry = deviceByTransportKey(state, device);
             return !!own && !!entry && own.membershipId.equals(entry.membershipId);
           })
         ),
@@ -1852,14 +1853,14 @@ async function openWorkspaceOwned(
         opened.runtime.executionLedger().pipe(
           Effect.map((view) => {
             const state = view.inspectState();
-            for (const [device, entry] of state.devices) {
+            for (const entry of state.devices.values()) {
               const member = state.members.get(hex(entry.membershipId.toBytes()));
               if (
                 entry.kind === 'personal' &&
                 member &&
                 hex(member.userId.toBytes()) === cryptoUserId
               )
-                return device;
+                return transportKeyHex(entry);
             }
             return undefined;
           })
@@ -1879,7 +1880,7 @@ async function openWorkspaceOwned(
     authorizeMachineTarget: (machineId: string, localProjectId?: string) =>
       Effect.gen(function* () {
         const state = (yield* opened.runtime.executionLedger()).inspectState();
-        const own = state.devices.get(opened.signingPublicKey);
+        const own = deviceByTransportKey(state, opened.signingPublicKey);
         for (const device of state.devices.values())
           if (
             device.kind === 'machine' &&
@@ -1905,7 +1906,7 @@ async function openWorkspaceOwned(
         Effect.gen(function* () {
           if (closed) return yield* Effect.fail(new Error('e2ee_closed'));
           const state = (yield* opened.runtime.executionLedger()).inspectState();
-          const self = state.devices.get(opened.signingPublicKey);
+          const self = deviceByTransportKey(state, opened.signingPublicKey);
           if (
             !options.machineId ||
             self?.kind !== 'machine' ||
@@ -1955,8 +1956,8 @@ async function openWorkspaceOwned(
               opened.runtime.executionLedger().pipe(
                 Effect.map((view) => {
                   const state = view.inspectState();
-                  const own = state.devices.get(opened.signingPublicKey);
-                  const signer = state.devices.get(requesterDevice);
+                  const own = deviceByTransportKey(state, opened.signingPublicKey);
+                  const signer = deviceByTransportKey(state, requesterDevice);
                   if (!own || !signer || signer.kind === 'recovery') return undefined;
                   // This machine's own membership is its owner: the owner's account.
                   if (own.membershipId.equals(signer.membershipId))

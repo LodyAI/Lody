@@ -25,13 +25,13 @@ import {
 import {
   exportVerifiedState,
   restoreVerifiedState,
-  hasVerifiedCheckpoint,
+  hasVerifiedTip,
   type RetainedLedgerState,
   extendLedgerEffect,
   hashRecordBytes,
   verifyLedger,
   verifyLedgerEffect,
-  type LedgerCheckpoint,
+  type LedgerTip,
   type LedgerView,
 } from './index';
 import {
@@ -93,7 +93,7 @@ export interface LedgerFeedOptions {
    * store (for example from {@link LedgerPinStore} or the application's own
    * record). On first use it must equal the origin.
    */
-  readonly expected: LedgerCheckpoint;
+  readonly expected: LedgerTip;
   /** maxRecords bounds appended records after the verified origin; rebase resets that suffix budget. maxBytes includes the origin and retained suffix. */
   readonly budget: { readonly maxRecords: number; readonly maxBytes: number };
 }
@@ -225,7 +225,7 @@ export class LedgerFeed extends Context.Service<
     /** Verify one page against the independently supplied checkpoint, then atomically persist records and position. */
     accept(
       page: LedgerReadPage,
-      checkpoint: LedgerCheckpoint
+      checkpoint: LedgerTip
     ): Effect.Effect<LedgerFeedState, LedgerFeedError>;
   }
 >()('@lody/e2ee-core/LedgerFeed') {
@@ -358,7 +358,7 @@ export class LedgerFeed extends Context.Service<
         const missingPin =
           preverified &&
           preverified.length >= expected.length &&
-          !Result.getOrElse(hasVerifiedCheckpoint(preverified, expected), () => false);
+          !Result.getOrElse(hasVerifiedTip(preverified, expected), () => false);
         const needsRebuild =
           missingPin ||
           invalidSuffix ||
@@ -372,10 +372,7 @@ export class LedgerFeed extends Context.Service<
             !bytesEqual(contents.origin, originResult.success.bytes)) ||
           (Result.isSuccess(originResult) &&
             originResult.success.view.length > expected.length &&
-            !Result.getOrElse(
-              hasVerifiedCheckpoint(originResult.success.view, expected),
-              () => false
-            ));
+            !Result.getOrElse(hasVerifiedTip(originResult.success.view, expected), () => false));
         if (needsRebuild) {
           const source = yield* Effect.serviceOption(LedgerFeedSource);
           const storedTail = yield* local(store.tail());
@@ -435,7 +432,7 @@ export class LedgerFeed extends Context.Service<
               ),
             });
           for (const point of evidence) {
-            const included = hasVerifiedCheckpoint(rebuilt, point);
+            const included = hasVerifiedTip(rebuilt, point);
             if (Result.isFailure(included) || !included.success)
               return yield* fail('local-evidence-conflict');
           }
@@ -548,7 +545,7 @@ export class LedgerFeed extends Context.Service<
             additions.push(...incoming);
             pending = next;
           }
-          const included = hasVerifiedCheckpoint(pending.view, expected);
+          const included = hasVerifiedTip(pending.view, expected);
           if (Result.isFailure(included) || !included.success)
             return yield* fail('local-evidence-conflict');
           const nextTail = tailOf(pending, bytes);
@@ -557,7 +554,7 @@ export class LedgerFeed extends Context.Service<
           view = pending.view;
         }
         if (retained) {
-          const included = hasVerifiedCheckpoint(view, expected);
+          const included = hasVerifiedTip(view, expected);
           if (Result.isFailure(included) || !included.success)
             return yield* fail('local-evidence-conflict');
         }
@@ -602,10 +599,7 @@ export class LedgerFeed extends Context.Service<
           return { kind: 'retained' as const, state: saved, offset: state.offset };
         });
 
-        const accept = Effect.fnUntraced(function* (
-          page: LedgerReadPage,
-          checkpoint: LedgerCheckpoint
-        ) {
+        const accept = Effect.fnUntraced(function* (page: LedgerReadPage, checkpoint: LedgerTip) {
           yield* checkTail();
           const observed = state;
           const incoming = page.records;

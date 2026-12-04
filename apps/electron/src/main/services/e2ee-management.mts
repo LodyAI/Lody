@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol'
 import type { E2eeWorkspaceHistoryPage, E2eeWorkspaceHistoryRequest } from '@lody/cloud-api'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
@@ -366,7 +367,7 @@ export const makeDesktopE2eeManagement = Effect.fnUntraced(function* (input: {
         Bytes.signingPublicKey(new Uint8Array(Buffer.from(command.target, 'hex')))
       )
       const view = yield* input.verified.current()
-      const entry = view.inspectState().devices.get(command.target)
+      const entry = deviceByTransportKey(view.inspectState(), command.target)
       if (!entry) return 'Committed'
       const result = yield* control.execute({
         _tag: 'RevokeDevice',
@@ -380,9 +381,7 @@ export const makeDesktopE2eeManagement = Effect.fnUntraced(function* (input: {
       Bytes.membershipId(new Uint8Array(Buffer.from(command.membershipId, 'hex')))
     )
     const state = (yield* input.verified.current()).inspectState()
-    const actorDevice = state.devices.get(
-      Buffer.from(input.device.publicKey.toBytes()).toString('hex')
-    )
+    const actorDevice = deviceByTransportKey(state, input.device.publicKey)
     const actor =
       actorDevice &&
       state.members.get(Buffer.from(actorDevice.membershipId.toBytes()).toString('hex'))

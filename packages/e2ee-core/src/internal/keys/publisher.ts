@@ -26,7 +26,7 @@ import {
   epochHistoryPacket,
   extendLedger,
   hashRecordBytes,
-  hasVerifiedCheckpoint,
+  hasVerifiedTip,
   hasVerifiedRecordHash,
   type LedgerView,
 } from '../ledger';
@@ -397,13 +397,11 @@ export class EpochPublisher extends Context.Service<
         row: EpochCandidateRow
       ): 'current' | 'historical' | null => {
         const parent = Result.getOrThrow(Bytes.recordHash(row.parent));
-        if (
-          !Result.getOrThrow(hasVerifiedCheckpoint(view, { head: parent, length: row.parentCount }))
-        )
+        if (!Result.getOrThrow(hasVerifiedTip(view, { head: parent, length: row.parentCount })))
           throw fail('context-changed');
         if (
           !Result.getOrThrow(
-            hasVerifiedCheckpoint(view, {
+            hasVerifiedTip(view, {
               head: hashRecordBytes(row.record),
               length: row.parentCount + 1,
             })
@@ -543,7 +541,7 @@ export class EpochPublisher extends Context.Service<
         if (!done) return yield* fail('candidate-missing');
         const after = yield* submit(submission.pending());
         const view = yield* current();
-        if (!after.checkpoint || !Result.getOrThrow(hasVerifiedCheckpoint(view, after.checkpoint)))
+        if (!after.checkpoint || !Result.getOrThrow(hasVerifiedTip(view, after.checkpoint)))
           return yield* fail('context-changed');
         const epoch = parsed.body.operation.epoch;
         if (done.outcome === 'Committed') {
@@ -735,7 +733,7 @@ export class EpochPublisher extends Context.Service<
         if (!done) return yield* fail('context-changed');
         const entry = yield* submit(submission.pending());
         const view = yield* current();
-        if (!entry.checkpoint || !Result.getOrThrow(hasVerifiedCheckpoint(view, entry.checkpoint)))
+        if (!entry.checkpoint || !Result.getOrThrow(hasVerifiedTip(view, entry.checkpoint)))
           return yield* fail('context-changed');
         yield* submit(submission.acknowledge(done));
       });

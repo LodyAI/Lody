@@ -22,6 +22,7 @@ import {
   signLedgerRecord,
   signLedgerSnapshot,
   verifyLedger,
+  deviceIdHex,
 } from '@lody/e2ee-core/protocol';
 import {
   CLIENT_IDENTITY_PURPOSES,
@@ -402,7 +403,7 @@ describe('makePersonalWorkspaceRuntime contentStreamsToken', () => {
                 const current = view();
                 if (
                   epoch !== 0 ||
-                  !current.inspectState().devices.has(hex(binding.device.toBytes()))
+                  !current.inspectState().devices.has(deviceIdHex(binding.deviceId))
                 )
                   return { items: [], next: null };
                 const frame = yield* prepareEpochEnvelope({

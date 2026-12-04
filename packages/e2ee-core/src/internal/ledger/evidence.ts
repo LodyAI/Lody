@@ -13,7 +13,7 @@ import type { NativeSignatureError } from '../foundation/signature';
 import { verifyCompositeSync } from '../crypto/composite-signature';
 import type { DeviceKeyBundle } from '../crypto/device-keys';
 import type { DeviceKeySigner } from '../crypto/device-signer';
-import { verifyDeviceP384Sync } from '../crypto/p384';
+import { verifyDeviceSignature } from '../crypto/p384';
 import { LedgerError } from './errors';
 import { encodeMachineId } from './machine-id';
 import {
@@ -154,7 +154,7 @@ function verify(
     const expectedBytes = yield* lift(encodeEvidenceCbor(expectedBody));
     if (!bytesEqual(bodyBytes, expectedBytes)) return yield* Result.fail(proofFailure());
     yield* Result.mapError(
-      verifyDeviceP384Sync(keyBundle.signingPublicKey, evidenceDomain, bodyBytes, root[1]),
+      verifyDeviceSignature(keyBundle.signingPublicKey, evidenceDomain, bodyBytes, root[1]),
       () => proofFailure()
     );
     yield* Result.mapError(

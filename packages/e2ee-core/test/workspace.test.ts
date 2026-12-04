@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { Effect, Result } from 'effect';
 import { describe, it, expect } from 'vitest';
 import { Bytes } from '@lody/e2ee-core';
@@ -36,9 +37,7 @@ describe('independently imported workspace invitations', () => {
     const extended = ok(
       extendLedger(qualified.view, suffix, { head: after.head, length: after.length })
     );
-    expect(extended.inspectState().devices.has(Buffer.from(f.phone.raw).toString('hex'))).toBe(
-      false
-    );
+    expect(!!deviceByTransportKey(extended.inspectState(), f.phone.raw)).toBe(false);
     const corrupted = new Uint8Array(suffix[0]!);
     corrupted[0] ^= 1;
     expect(

@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol'
 import { LedgerLogError } from '@lody/e2ee-core/services'
 import {
   Bytes,
@@ -365,9 +366,10 @@ void test('unknown mailbox sender requests verified ledger refresh and retries e
       const f = yield* maintenanceFixture(directory)
       const initial = f.view()
       const joining = yield* f.owner.custody.prepareDevice()
-      const membershipId = initial
-        .inspectState()
-        .devices.get(hex(f.device.publicKey.toBytes())).membershipId
+      const membershipId = deviceByTransportKey(
+        initial.inspectState(),
+        f.device.publicKey
+      ).membershipId
       const possession = yield* prepareDeviceAdmission({
         genesis: f.genesis,
         membershipId,
@@ -442,9 +444,10 @@ void test('desktop reconciliation reaches more than one hundred genuine ledger r
       const f = yield* maintenanceFixture(directory)
       let view = f.view()
       const records = [...f.records]
-      const membershipId = view
-        .inspectState()
-        .devices.get(hex(f.device.publicKey.toBytes())).membershipId
+      const membershipId = deviceByTransportKey(
+        view.inspectState(),
+        f.device.publicKey
+      ).membershipId
       for (let index = 0; index < 105; index++) {
         const joining = yield* f.owner.custody.prepareDevice()
         const machineId = `synthetic-recipient-${index}`
@@ -528,10 +531,10 @@ for (const senderHint of ['registered', 'unknown']) {
           const f = yield* maintenanceFixture(directory)
           const joining = yield* f.owner.custody.prepareDevice()
           const unregistered = yield* f.owner.custody.prepareDevice()
-          const membershipId = f
-            .view()
-            .inspectState()
-            .devices.get(hex(f.device.publicKey.toBytes())).membershipId
+          const membershipId = deviceByTransportKey(
+            f.view().inspectState(),
+            f.device.publicKey
+          ).membershipId
           const admission = yield* signLedgerRecord(
             Result.getOrThrow(
               prepareLedgerCommand(

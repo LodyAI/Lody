@@ -2,7 +2,7 @@ import type { DeviceKeySigner } from '@lody/e2ee-core/protocol';
 import { StreamsClient } from '@loro-dev/streams-client';
 import { Effect, Exit, Scope } from 'effect';
 import { Bytes } from '@lody/e2ee-core';
-import { type LedgerCheckpoint } from '@lody/e2ee-core';
+import { type LedgerTip } from '@lody/e2ee-core';
 import { hashRecordBytes } from '@lody/e2ee-core/protocol';
 import { LedgerFeedError } from '@lody/e2ee-core';
 import { validLedgerOffset } from '@lody/e2ee-core/protocol';
@@ -27,8 +27,8 @@ export const openLabExistingWorkspace = Effect.fnUntraced(function* (input: {
   readonly journalPath: string;
   readonly mode: 'create' | 'open';
   /** Separate trusted durable endpoint on reopen; never borrowed database metadata. */
-  readonly expected?: LedgerCheckpoint;
-  readonly checkpoint: () => Effect.Effect<LedgerCheckpoint, LedgerFeedError>;
+  readonly expected?: LedgerTip;
+  readonly checkpoint: () => Effect.Effect<LedgerTip, LedgerFeedError>;
   readonly budget: { readonly maxRecords: number; readonly maxBytes: number };
   /** Independently qualified exact origin; offset is only a transport locator.
    * P09 writes still verify complete history independently. */
@@ -64,7 +64,7 @@ export const openLabExistingWorkspace = Effect.fnUntraced(function* (input: {
   if (mode === 'open' && !expected) return yield* new LedgerFeedError({ code: 'wrong-parent' });
   const snapshotOrigin = input.snapshot;
   let snapshot: SnapshotFeedOrigin | undefined;
-  let snapshotPoint: LedgerCheckpoint | undefined;
+  let snapshotPoint: LedgerTip | undefined;
   if (snapshotOrigin) {
     const candidate = snapshotOrigin.bytes,
       offset = snapshotOrigin.offset,

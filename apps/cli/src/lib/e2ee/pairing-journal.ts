@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open, readdir, rm } from 'node:fs/promises';
@@ -548,8 +549,8 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
         const current = db.prepare('SELECT session FROM current_identity WHERE singleton=1').get();
         if (current?.session !== expected.pairingSessionId) throw failure('conflict');
         const state = audited.inspectState(),
-          own = state.devices.get(material.signingPublicKey),
-          frontend = state.devices.get(expected.frontendSigningPublicKey);
+          own = deviceByTransportKey(state, material.signingPublicKey),
+          frontend = deviceByTransportKey(state, expected.frontendSigningPublicKey);
         if (
           !frontend ||
           frontend.kind !== 'personal' ||

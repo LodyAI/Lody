@@ -16,6 +16,7 @@ import {
   openEpochEnvelope,
   commitEpochKey,
   verifyLedger,
+  deviceByTransportKey,
   type LedgerView,
 } from '@lody/e2ee-core/protocol';
 import { importBrowserDevice } from '@lody/e2ee-core/adapters/browser-crypto';
@@ -188,7 +189,7 @@ async function fixture() {
         distributionFailure
           ? Effect.fail(new Error('mailbox unavailable'))
           : Effect.gen(function* () {
-              expect(view.inspectState().devices.has(recipient)).toBe(true);
+              expect(!!deviceByTransportKey(view.inspectState(), recipient)).toBe(true);
               const context = {
                 genesis: signed.genesis,
                 epoch: Result.getOrThrow(Bytes.epochNumber(0)),
@@ -365,7 +366,9 @@ it('runs the portable command, fingerprint, admission and key delivery lifecycle
       admitted: true,
       ready: true,
     });
-    expect(f.view.inspectState().devices.get(f.material.signingPublicKey)?.kind).toBe('machine');
+    expect(deviceByTransportKey(f.view.inspectState(), f.material.signingPublicKey)?.kind).toBe(
+      'machine'
+    );
     expect(f.mailbox).toEqual([{ recipient: f.material.signingPublicKey, epoch: 0 }]);
     expect((await run(workflow.inspect(begin.pairingSessionId))).status).toBe('ready');
   } finally {
@@ -487,7 +490,10 @@ it.each(['admin', 'member'] as const)(
         ready: true,
       });
       expect(
-        f.view.inspectState().devices.get(f.material.signingPublicKey)?.membershipId.equals(member)
+        deviceByTransportKey(
+          f.view.inspectState(),
+          f.material.signingPublicKey
+        )?.membershipId.equals(member)
       ).toBe(true);
     } finally {
       await f.close();

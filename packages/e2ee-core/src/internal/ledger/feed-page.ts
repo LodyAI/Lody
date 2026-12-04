@@ -7,7 +7,7 @@ import {
   hashRecordBytes,
   requireLedgerContinuation,
   type LedgerView,
-  type LedgerCheckpoint,
+  type LedgerTip,
 } from './index';
 
 /** A ledger feed page, frame or local feed operation failed; `code` names the reason. */
@@ -108,11 +108,7 @@ export function parseLedgerAppend(
 /** Caller persists the resulting verified state AND transport position atomically.
  * No hash-based known-record skipping: an old record at a new position is not an increment.
  * Only the initial exact genesis occurrence can bind a newly created genesis-only feed. */
-function captureLedgerPage(
-  state: LedgerFeedState,
-  page: LedgerReadPage,
-  expected: LedgerCheckpoint
-) {
+function captureLedgerPage(state: LedgerFeedState, page: LedgerReadPage, expected: LedgerTip) {
   return Result.gen(function* () {
     yield* Result.mapError(
       requireLedgerContinuation(state.view, state.view),
@@ -181,7 +177,7 @@ function captureLedgerPage(
 export function prepareLedgerPage(
   state: LedgerFeedState,
   page: LedgerReadPage,
-  expected: LedgerCheckpoint
+  expected: LedgerTip
 ) {
   return Result.gen(function* () {
     const captured = yield* captureLedgerPage(state, page, expected);
@@ -197,7 +193,7 @@ export function prepareLedgerPage(
 export const prepareLedgerPageEffect = Effect.fnUntraced(function* (
   state: LedgerFeedState,
   page: LedgerReadPage,
-  expected: LedgerCheckpoint
+  expected: LedgerTip
 ) {
   const captured = yield* Effect.fromResult(captureLedgerPage(state, page, expected));
   if (captured.retained) return captured.retained;

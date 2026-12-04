@@ -51,11 +51,11 @@ import {
   personalApprovalRequest,
   plain,
   randomUUID,
-  readObservedLedgerCheckpoint,
+  readObservedLedgerTip,
   readdir,
   referenceKeyMailbox,
   relaySignedOffer,
-  retainObservedLedgerCheckpoint,
+  retainObservedLedgerTip,
   rotatedTeam,
   settle,
   slowSignIn,
@@ -962,11 +962,8 @@ void test('account pairing keeps a control-page observation made before approval
     { workspaceId: f.workspaceId, genesisHash, localPin: null }
   )
   assert.equal(observed.view.length, 1)
-  assert.equal(
-    retainObservedLedgerCheckpoint(storage, newDevice.accountId, f.workspaceId, observed),
-    true
-  )
-  assert.equal(readObservedLedgerCheckpoint(storage, newDevice.accountId, f.workspaceId).length, 1)
+  assert.equal(retainObservedLedgerTip(storage, newDevice.accountId, f.workspaceId, observed), true)
+  assert.equal(readObservedLedgerTip(storage, newDevice.accountId, f.workspaceId).length, 1)
 
   // Approval admits the desktop into a later snapshot. The join installs the
   // endorsement and its own genesis original, but not the intervening record.
@@ -991,10 +988,10 @@ void test('account pairing keeps a control-page observation made before approval
   assert.equal(published.view.length, 3)
   assert.ok(published.records.length < published.view.length)
   assert.equal(
-    retainObservedLedgerCheckpoint(storage, newDevice.accountId, f.workspaceId, published),
+    retainObservedLedgerTip(storage, newDevice.accountId, f.workspaceId, published),
     true
   )
-  assert.equal(readObservedLedgerCheckpoint(storage, newDevice.accountId, f.workspaceId).length, 3)
+  assert.equal(readObservedLedgerTip(storage, newDevice.accountId, f.workspaceId).length, 3)
 
   // The approved desktop still receives the current epoch key. A later key
   // round, not the control-page read, installs it.
@@ -1045,8 +1042,7 @@ void test('account pairing keeps a control-page observation made before approval
     JSON.stringify({ genesisHash, headHash: '00'.repeat(32), length: 1 })
   )
   assert.throws(
-    () =>
-      retainObservedLedgerCheckpoint(conflicting, newDevice.accountId, f.workspaceId, published),
+    () => retainObservedLedgerTip(conflicting, newDevice.accountId, f.workspaceId, published),
     /Ledger history changed/
   )
 })
@@ -2154,7 +2150,16 @@ void test('makeDesktopIrohClient.reset closes stale pre-sleep endpoint so next p
   }
   const fakeLedger = {
     inspectState: () => ({
-      devices: new Map([[machineKey, { kind: 'machine', machineId: 'm1' }]])
+      devices: new Map([
+        [
+          'cd'.repeat(32),
+          {
+            kind: 'machine',
+            machineId: 'm1',
+            keyBundle: { transportPublicKey: Buffer.from(machineKey, 'hex') }
+          }
+        ]
+      ])
     })
   }
   await Effect.runPromise(

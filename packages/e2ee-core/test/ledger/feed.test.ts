@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { LedgerFeedInvalidation } from '@lody/e2ee-core/services';
 import { Effect, Result, Fiber, Exit, Scope } from 'effect';
 import { makeLedgerStreamReader } from '@lody/e2ee-core/adapters/loro-streams';
@@ -135,9 +136,7 @@ describe('verified ledger increments without known-record skipping', () => {
         { head: after.head, length: after.length }
       )
     );
-    expect(next.view.inspectState().devices.has(Buffer.from(f.phone.raw).toString('hex'))).toBe(
-      false
-    );
+    expect(!!deviceByTransportKey(next.view.inspectState(), f.phone.raw)).toBe(false);
     expect(
       Result.isFailure(
         prepareLedgerPage(

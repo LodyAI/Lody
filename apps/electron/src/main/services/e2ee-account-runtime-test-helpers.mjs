@@ -107,8 +107,8 @@ import {
 } from '../../../../../packages/components/src/lib/e2ee-ledger-history.ts'
 
 import {
-  readObservedLedgerCheckpoint,
-  retainObservedLedgerCheckpoint
+  readObservedLedgerTip,
+  retainObservedLedgerTip
 } from '../../../../../packages/components/src/lib/e2ee-workspace-storage.ts'
 
 import * as proxyEnv from '../../../../../packages/shared/src/proxy-env.ts'
@@ -1905,8 +1905,8 @@ export {
   drainMainProcessQuitResources,
   appendLedgerHistory,
   hostLedgerHistory,
-  readObservedLedgerCheckpoint,
-  retainObservedLedgerCheckpoint,
+  readObservedLedgerTip,
+  retainObservedLedgerTip,
   proxyEnv,
   require,
   compiledScriptCache,

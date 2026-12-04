@@ -238,16 +238,6 @@ export function signDeviceP384(
   return signP384(key, deviceSigningInput(domain, encoding));
 }
 
-/** Verifies a device P-384 signature over `domain || encoding` with the strict input checks. */
-export function verifyDeviceP384(
-  publicKey: unknown,
-  domain: Uint8Array,
-  encoding: Uint8Array,
-  signature: unknown
-): Effect.Effect<void, ValidationError | NativeSignatureError> {
-  return verifyP384(publicKey, deviceSigningInput(domain, encoding), signature);
-}
-
 /**
  * Synchronous strict verification for replay and hosts without WebCrypto:
  * the same pre-checks as {@link verifyP384}, then `@noble/curves` ECDSA-P384
@@ -277,8 +267,12 @@ export function verifyP384Sync(
     : Result.fail(new ValidationError({ code: 'bad-signature' }));
 }
 
-/** Synchronous device P-384 verification over `domain || encoding`. */
-export function verifyDeviceP384Sync(
+/**
+ * The device signature verifier (proposal §5): strict key and `r`/`s` checks,
+ * then low-S ECDSA-P384/SHA-384 over `domain || encoding`. Every device-signed
+ * object verifies here; devices sign through `DeviceKeySigner.signDevice`.
+ */
+export function verifyDeviceSignature(
   publicKey: unknown,
   domain: Uint8Array,
   encoding: Uint8Array,

@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { Effect, Result } from 'effect';
 import * as Core from '@lody/e2ee-core/protocol';
 import type { DeviceKeySigner, LedgerCommand, LedgerView } from '@lody/e2ee-core/protocol';
@@ -12,7 +13,6 @@ import type { DeviceKeySigner, LedgerCommand, LedgerView } from '@lody/e2ee-core
  */
 type LedgerDevice = { readonly ledgerSigner: DeviceKeySigner };
 type DeviceRef = Core.Bytes.DeviceId | Core.Bytes.SigningPublicKey | LedgerDevice | DeviceKeySigner;
-const hex = (value: Uint8Array) => Buffer.from(value).toString('hex');
 const signerOf = (signer: LedgerDevice | DeviceKeySigner): DeviceKeySigner =>
   'ledgerSigner' in signer ? signer.ledgerSigner : signer;
 
@@ -22,7 +22,7 @@ export const deviceIdIn = (view: LedgerView, ref: DeviceRef): Core.Bytes.DeviceI
     return Result.getOrThrow(Core.Bytes.deviceId(ref.ledgerSigner.deviceId));
   if ('signControl' in ref) return Result.getOrThrow(Core.Bytes.deviceId(ref.deviceId));
   if (ref.kind === 'DeviceId') return ref as Core.Bytes.DeviceId;
-  const device = view.inspectState().devices.get(hex(ref.toBytes()));
+  const device = deviceByTransportKey(view.inspectState(), ref);
   if (!device) throw new Error('fixture device is not current in this view');
   return device.deviceId;
 };

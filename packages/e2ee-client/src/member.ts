@@ -5,7 +5,7 @@ import {
   decodeMemberEvidence,
   encodeCbor,
   hashRecordBytes,
-  hasVerifiedCheckpoint,
+  hasVerifiedTip,
   historicalDeviceIdentity,
   latestVerifiedCheckpoint,
   checkLedgerCommand,
@@ -147,7 +147,7 @@ export function memberCheckpointHolds(
   if (!/^[0-9a-f]{64}$/.test(offer.checkpointHash) || offer.checkpointPosition >= view.length)
     return false;
   return Result.getOrElse(
-    hasVerifiedCheckpoint(view, {
+    hasVerifiedTip(view, {
       head: ok(Bytes.recordHash(fromHex(offer.checkpointHash))),
       length: offer.checkpointPosition + 1,
     }),

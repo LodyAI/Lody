@@ -1,7 +1,7 @@
 import { Cause, Context, Effect, Exit, Layer, Schema, Scope, Semaphore, Result } from 'effect';
 import * as Bytes from '../foundation/bytes';
 import type { DeviceSigner } from '../foundation/signing';
-import { contentPermissions, type LedgerView } from '../ledger';
+import { contentPermissions, deviceByTransportKey, type LedgerView } from '../ledger';
 import { keyId } from '../foundation/identifiers';
 import { comparisonNote } from '../ledger/snapshot';
 import { VerifiedLedger } from '../ledger/verified-ledger';
@@ -317,7 +317,7 @@ export const makeE2eeWorkspace = Effect.fn('E2eeWorkspace.acquire')(function* (
         // Authenticate runtime provenance before inspecting the detached facts.
         yield* Effect.fromResult(contentPermissions(view, signer.publicKey));
         const state = view.inspectState(),
-          device = state.devices.get(keyId(signer.publicKey.toBytes())),
+          device = deviceByTransportKey(state, signer.publicKey.toBytes()),
           member = device && state.members.get(keyId(device.membershipId.toBytes()));
         return Object.freeze({
           rotationRequired: state.epoch.rotationRequired,
@@ -538,9 +538,10 @@ export class E2eeWorkspace {
               )
                 return yield* refuse('configuration');
               const current = yield* Context.get(services, WorkspaceControl).refresh();
-              const device = current.view
-                .inspectState()
-                .devices.get(keyId(input.personal.publicKey.toBytes()));
+              const device = deviceByTransportKey(
+                current.view.inspectState(),
+                input.personal.publicKey.toBytes()
+              );
               if (
                 !device ||
                 device.kind !== 'personal' ||

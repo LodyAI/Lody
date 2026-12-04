@@ -8,7 +8,12 @@ import { bytesEqual, decodeMachineSharingCbor, encodeMachineSharingCbor } from '
 import { encodeContentContext, type ContentScope } from './foundation/content-format';
 import type { DeviceSigner } from './foundation/signing';
 import { decodeMachineId, encodeMachineId } from './ledger/machine-id';
-import { contentPermissions, requireLedgerContinuation, type LedgerView } from './ledger';
+import {
+  contentPermissions,
+  deviceByTransportKey,
+  requireLedgerContinuation,
+  type LedgerView,
+} from './ledger';
 import {
   requireMachineSharingGeneration,
   type VerifiedMachineSharingGeneration,
@@ -362,7 +367,7 @@ function policyAuthority(
     if (keyId(ledger.genesis.toBytes()) !== policy.genesisHash)
       return yield* fail('policy-binding-mismatch');
     const state = ledger.inspectState();
-    const currentSigner = state.devices.get(policy.signer);
+    const currentSigner = deviceByTransportKey(state, policy.signer);
     const key = yield* mapped(Bytes.signingPublicKey(yield* rawHex(policy.signer, 32)));
     const historical = acceptRetiredPersonal ? historicalContentIdentity(ledger, key) : null;
     const historicalKind = acceptRetiredPersonal ? historicalDeviceKind(ledger, key) : null;
@@ -600,10 +605,10 @@ export function authorizeMachineExecution(input: {
   if (!permissions.success.mayWriteDocument) return deny('requester-ineligible');
   const state = input.ledger.inspectState(),
     target = input.target;
-  const requesterKind = state.devices.get(keyId(input.signer.toBytes()))?.kind;
+  const requesterKind = deviceByTransportKey(state, input.signer.toBytes())?.kind;
   if (requesterKind === undefined || !EXECUTION_REQUESTER_KINDS.has(requesterKind))
     return deny('requester-ineligible');
-  const machine = state.devices.get(keyId(target.device.toBytes()));
+  const machine = deviceByTransportKey(state, target.device.toBytes());
   const targetPermissions = contentPermissions(input.ledger, target.device);
   if (
     target.genesisHash !== keyId(input.ledger.genesis.toBytes()) ||
@@ -627,7 +632,7 @@ export function authorizeMachineExecution(input: {
     )
   )
     return deny('target-generation-mismatch');
-  const requester = state.devices.get(keyId(input.signer.toBytes()))!;
+  const requester = deviceByTransportKey(state, input.signer.toBytes())!;
   if (requester.membershipId.equals(machine.membershipId))
     return { allowed: true, reason: 'owner' };
   if (!input.policy) return deny('policy-unavailable');

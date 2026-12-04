@@ -36,7 +36,7 @@ import {
   p384SignatureValid,
   deviceSigningInput,
   signDeviceP384,
-  verifyDeviceP384,
+  verifyDeviceSignature,
 } from '../src/internal/crypto/p384';
 import {
   PQ_SIGNATURE_WASM_BASE64,
@@ -74,6 +74,8 @@ const TRANSPORT_SEED = fromHex('a0'.repeat(32));
 const ENCRYPTION_SEED = fromHex('5e'.repeat(32));
 const LEDGER_CTX = text('lody-e2ee/sig/v2\0');
 
+const verifyDeviceP384 = (...input: Parameters<typeof verifyDeviceSignature>) =>
+  Effect.fromResult(verifyDeviceSignature(...input));
 const failureCode = async <A, E extends { readonly code: string }>(effect: Effect.Effect<A, E>) =>
   (await Effect.runPromise(Effect.flip(effect))).code;
 

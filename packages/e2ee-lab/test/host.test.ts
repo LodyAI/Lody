@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { StreamsClient } from '@loro-dev/streams-client';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
@@ -327,9 +328,10 @@ describe('real loopback Lab credentials and control HTTP composition', () => {
             if (!recovered.ok || recovered.result.kind !== 'ok')
               throw new Error('R admission was refused');
             expect(originals.at(-1)).toEqual(personalRecord);
-            const admitted = currentView()
-              .inspectState()
-              .devices.get(hex(newPersonal.publicKey.toBytes()));
+            const admitted = deviceByTransportKey(
+              currentView().inspectState(),
+              newPersonal.publicKey
+            );
             expect(admitted?.kind).toBe('personal');
             expect(admitted?.membershipId.equals(f.membership)).toBe(true);
             const revoke = yield* signLedgerRecord(

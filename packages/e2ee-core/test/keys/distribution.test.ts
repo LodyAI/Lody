@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -219,7 +220,7 @@ describe('verified targets and durable finite distribution', () => {
 
   it('registered Recovery receives but cannot schedule or send epoch keys', async () => {
     const { f, file, config, protect } = await setup(2);
-    expect(f.view().inspectState().devices.get(hex(f.phone.raw))!.kind).toBe('recovery');
+    expect(deviceByTransportKey(f.view().inspectState(), f.phone.raw)!.kind).toBe('recovery');
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {

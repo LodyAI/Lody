@@ -5,7 +5,7 @@ import { recordHash } from '../foundation/bytes';
 import { epochHistoryPacket } from './replay';
 import { makeEpochWriteGrace } from './epoch-write-grace';
 import { WorkspaceScope } from '../../services/workspace';
-import { hasVerifiedCheckpoint, requireLedgerContinuation, type LedgerView } from './index';
+import { hasVerifiedTip, requireLedgerContinuation, type LedgerView } from './index';
 
 /**
  * The ledger view a workflow may act on was rejected.
@@ -112,7 +112,7 @@ export class VerifiedLedger extends Context.Service<
             )
           );
         if (pin) {
-          const contained = hasVerifiedCheckpoint(view, pin);
+          const contained = hasVerifiedTip(view, pin);
           if (Result.isFailure(contained) || !contained.success) return yield* reject('rollback');
         }
         yield* grace.observe(view.inspectState().epoch.number, firstPinRead && pin !== null);
@@ -141,7 +141,7 @@ export class VerifiedLedger extends Context.Service<
       const admitHalt = Effect.fnUntraced(function* (view: LedgerView, clear: boolean) {
         const halt = yield* haltRead();
         if (halt === null) return undefined;
-        const verifiedPast = hasVerifiedCheckpoint(view, {
+        const verifiedPast = hasVerifiedTip(view, {
           head: halt.head,
           length: halt.position + 1,
         });

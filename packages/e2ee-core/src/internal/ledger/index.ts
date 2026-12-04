@@ -41,20 +41,23 @@ export {
   type RetainedLedgerState,
   type ContentPermissions,
   type LedgerView,
-  type LedgerCheckpoint,
+  type LedgerTip,
 } from './replay';
 export type {
   LedgerState,
   Member,
   Device,
+  DeviceIdHex,
   HistoricalContentAuthor,
   EpochHistoryPacket,
 } from './policy';
+export { deviceByTransportKey, deviceIdHex, transportKeyHex } from './policy';
 export {
   requireLedgerContinuation,
   hasVerifiedRecordHash,
-  hasVerifiedCheckpoint,
+  hasVerifiedTip,
   deviceTransportKey,
+  deviceIdOfTransportKey,
   historicalDeviceIdentity,
   latestVerifiedCheckpoint,
   verifyDeviceControlSignature,

@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import Database from 'better-sqlite3';
 import { makeLabProcessActor } from '../src/platform/process-actor';
 import { exportDevice } from '../src/platform/device';
@@ -239,9 +240,7 @@ it('receives an inviter-pinned snapshot through the join mailbox, reopens its lo
           yield* honest.acknowledge(revoked);
           const observed = yield* reopened.refresh();
           expect(
-            observed.view
-              .inspectState()
-              .devices.has(Buffer.from(f.peer.publicKey.toBytes()).toString('hex'))
+            deviceByTransportKey(observed.view.inspectState(), f.peer.publicKey) !== undefined
           ).toBe(false);
           expect(Result.isFailure(yield* Effect.result(reopened.keyRound()))).toBe(true);
           const disk = new Database(config.path, { readonly: true });
@@ -792,10 +791,7 @@ it('durably retries an unadmitted join original after a lost receipt, then start
             'removeMemberAndPublishEpoch'
           );
           expect(
-            f
-              .view()
-              .inspectState()
-              .devices.has(Buffer.from(device.publicKey.toBytes()).toString('hex'))
+            deviceByTransportKey(f.view().inspectState(), device.publicKey) !== undefined
           ).toBe(false);
           expect(f.view().inspectState().epoch.rotationRequired).toBe(false);
           yield* owner.acknowledgeEpochRotation(removal);
@@ -803,9 +799,7 @@ it('durably retries an unadmitted join original after a lost receipt, then start
           yield* owner.append('loro', ' / after removal');
           const removedView = yield* session.refresh();
           expect(
-            removedView.view
-              .inspectState()
-              .devices.has(Buffer.from(device.publicKey.toBytes()).toString('hex'))
+            deviceByTransportKey(removedView.view.inspectState(), device.publicKey) !== undefined
           ).toBe(false);
           expect(yield* session.text('loro')).toBe('only admitted readers');
           expect(Result.isFailure(yield* Effect.result(session.pull('loro')))).toBe(true);

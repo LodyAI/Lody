@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { parseLedgerAppend } from '@lody/e2ee-core/protocol';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -575,11 +576,9 @@ it('denies output while a witnessed revocation checkpoint cannot persist, then p
               checkpoint: { head: hashRecordBytes(revoked), length: 4 },
             })
           );
-          expect(
-            removed
-              .inspectState()
-              .devices.has(Buffer.from(peer.publicKey.toBytes()).toString('hex'))
-          ).toBe(false);
+          expect(deviceByTransportKey(removed.inspectState(), peer.publicKey) !== undefined).toBe(
+            false
+          );
           const denied = yield* Effect.promise(() =>
             peerAuth.fetch(`${host.baseUrl}/ds/${org}/loro`)
           );

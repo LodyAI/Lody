@@ -1,3 +1,5 @@
+import { transportKeyHex } from '@lody/e2ee-core/protocol';
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import Database from 'better-sqlite3';
 import { KeyDistributor } from '@lody/e2ee-core';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -160,9 +162,9 @@ it('uses the public facade to set up/test a real R via HTTP, then restores into 
             testedEpoch: 0,
           });
           const afterSetup = f.view(),
-            recoveryRows = [...afterSetup.inspectState().devices].filter(
-              ([, device]) => device.kind === 'recovery'
-            );
+            recoveryRows = [...afterSetup.inspectState().devices.values()]
+              .filter((device) => device.kind === 'recovery')
+              .map((device) => [transportKeyHex(device), device] as const);
           expect(recoveryRows).toHaveLength(1);
           const recoveryPublic = ok(
             Bytes.signingPublicKey(new Uint8Array(Buffer.from(recoveryRows[0]![0], 'hex')))
@@ -272,7 +274,7 @@ it('uses the public facade to set up/test a real R via HTTP, then restores into 
           const personal = yield* adapter.adapt(restored.workspace);
           yield* personal.pull('loro');
           expect(yield* personal.text('loro')).toBe('history recovered through R');
-          const actual = f.view().inspectState().devices.get(hex(fresh.publicKey.toBytes()));
+          const actual = deviceByTransportKey(f.view().inspectState(), fresh.publicKey);
           expect(actual?.kind).toBe('personal');
           expect(actual?.membershipId.equals(membershipId)).toBe(true);
           const sql = new Database(cInput.keys.keyStore.path, { readonly: true });

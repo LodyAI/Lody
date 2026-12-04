@@ -15,10 +15,8 @@ export interface Member {
   readonly role: Role;
 }
 /**
- * A current device. Until device-signed objects move to deviceIds, current
- * devices are keyed by their Ed25519 transport key (the key content frames,
- * envelopes and intents still name); `deviceId` and `keyBundle` carry the
- * post-quantum identity that ledger records use.
+ * A current device, identified by `deviceId`. Until phase 4G, content frames,
+ * envelopes and intents still name its Ed25519 transport key from `keyBundle`.
  */
 export interface Device {
   readonly deviceId: Bytes.DeviceId;
@@ -29,6 +27,12 @@ export interface Device {
   /** Present exactly for machine devices, including their historical binding. */
   readonly machineId?: string;
 }
+declare const deviceIdHexBrand: unique symbol;
+/** Lowercase hex of a deviceId: the key of {@link LedgerState.devices} and the argument of `classifyDevice`. */
+export type DeviceIdHex = string & { readonly [deviceIdHexBrand]: true };
+/** The {@link DeviceIdHex} of a deviceId. */
+export const deviceIdHex = (deviceId: Bytes.DeviceId | Uint8Array): DeviceIdHex =>
+  keyId(deviceId instanceof Uint8Array ? deviceId : deviceId.toBytes()) as DeviceIdHex;
 /** Detached snapshot of the state a verified view describes: owner, members, devices and epoch. */
 export interface LedgerState {
   readonly genesis: Bytes.GenesisHash;
@@ -36,14 +40,36 @@ export interface LedgerState {
   /** Monotonic supported protocol extensions declared by prior authorized records. */
   readonly capabilities: readonly number[];
   readonly members: ReadonlyMap<string, Member>;
-  /** Current devices keyed by lowercase hex of their Ed25519 transport key. */
-  readonly devices: ReadonlyMap<string, Device>;
+  /** Current devices keyed by lowercase hex of their deviceId. */
+  readonly devices: ReadonlyMap<DeviceIdHex, Device>;
   readonly epoch: {
     readonly number: number;
     readonly keyCommitment: Bytes.EpochCommitment;
     readonly rotationRequired: boolean;
   };
 }
+/**
+ * The current device whose Ed25519 transport key is `key` (bytes or lowercase
+ * hex), or `undefined`. Device objects still signed with the transport key
+ * resolve their signer here; `devices` itself is keyed by deviceId.
+ */
+export function deviceByTransportKey(
+  state: LedgerState,
+  key: Bytes.SigningPublicKey | Uint8Array | string
+): Device | undefined {
+  let index = transportIndexes.get(state);
+  if (!index) {
+    index = new Map([...state.devices.values()].map((device) => [transportKeyHex(device), device]));
+    transportIndexes.set(state, index);
+  }
+  return index.get(
+    typeof key === 'string' ? key : keyId(key instanceof Uint8Array ? key : key.toBytes())
+  );
+}
+const transportIndexes = new WeakMap<LedgerState, ReadonlyMap<string, Device>>();
+/** Lowercase hex of a device's Ed25519 transport key, the identity device objects still use until phase 4G. */
+export const transportKeyHex = (device: Device): string =>
+  keyId(device.keyBundle.transportPublicKey);
 /** Identity established at admission, retained after revocation/role changes. */
 export interface HistoricalContentAuthor {
   /** Ed25519 transport key that signs device objects until they move to deviceIds. */
@@ -331,7 +357,9 @@ export function inspectState(s: InternalState): LedgerState {
     owner: s.owner,
     capabilities: Object.freeze([...s.capabilities].sort((a, b) => a - b)),
     members: new Map(s.members),
-    devices: new Map([...s.devices].map(([key, device]) => [key, inspectedDevice(device)])),
+    devices: new Map(
+      [...s.devices].map(([, device]) => [deviceIdHex(device.deviceId), inspectedDevice(device)])
+    ),
     epoch: s.epoch,
   });
 }

@@ -11,7 +11,7 @@ import {
   type SubmissionOutcome,
   type SubmissionResult,
 } from '../../services/ledger';
-import type { LedgerCheckpoint } from '../../internal/ledger';
+import type { LedgerTip } from '../../internal/ledger';
 
 const APPLICATION_ID = 0x4c455031;
 const Row = Schema.Struct({
@@ -28,7 +28,7 @@ const fail = (reason: LocalStoreError['reason']) =>
 const corrupt = () => fail('corrupt');
 const busy = () => fail('conflict');
 
-const sameCheckpoint = (a: LedgerCheckpoint | null, b: LedgerCheckpoint | null) =>
+const sameTip = (a: LedgerTip | null, b: LedgerTip | null) =>
   a === null ? b === null : b !== null && a.length === b.length && a.head.equals(b.head);
 
 /**
@@ -139,8 +139,8 @@ export const sqliteSubmissionJournal = (options: { readonly path: string }) =>
       const transition = (
         anchor: GenesisHash,
         record: Uint8Array,
-        before: LedgerCheckpoint | null,
-        after: LedgerCheckpoint,
+        before: LedgerTip | null,
+        after: LedgerTip,
         outcome: SubmissionOutcome | null
       ) =>
         db
@@ -149,7 +149,7 @@ export const sqliteSubmissionJournal = (options: { readonly path: string }) =>
             if (
               !current.record ||
               !bytesEqual(current.record, record) ||
-              !sameCheckpoint(current.checkpoint, before)
+              !sameTip(current.checkpoint, before)
             )
               throw busy();
             if (current.outcome && current.outcome !== outcome) throw busy();
@@ -220,7 +220,7 @@ export const sqliteSubmissionJournal = (options: { readonly path: string }) =>
                   !current.record ||
                   current.outcome ||
                   !bytesEqual(current.record, record) ||
-                  !sameCheckpoint(current.checkpoint, checkpoint) ||
+                  !sameTip(current.checkpoint, checkpoint) ||
                   revision(anchor) !== expectedRevision
                 )
                   return false;
@@ -228,7 +228,7 @@ export const sqliteSubmissionJournal = (options: { readonly path: string }) =>
                   'UPDATE submission_journal SET pending = NULL, evidence = NULL, revision = revision + 1 WHERE anchor = ?'
                 ).run(keyId(anchor.toBytes()));
                 const saved = load(anchor);
-                if (saved.record || saved.outcome || !sameCheckpoint(saved.checkpoint, checkpoint))
+                if (saved.record || saved.outcome || !sameTip(saved.checkpoint, checkpoint))
                   throw corrupt();
                 return true;
               })

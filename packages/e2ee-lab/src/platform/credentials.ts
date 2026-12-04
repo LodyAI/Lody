@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { openSqliteStore } from '@lody/e2ee-core/internal';
 import { randomBytes } from 'node:crypto';
 import { isAbsolute } from 'node:path';
@@ -158,7 +159,7 @@ export function makeLabCredentials(input: {
         // Genuine public query first, never request-supplied structural state.
         yield* Effect.fromResult(contentPermissions(view, device));
         const state = view.inspectState(),
-          active = state.devices.get(hex(device.toBytes()));
+          active = deviceByTransportKey(state, device);
         if (
           !view.genesis.equals(genesis) ||
           !active ||

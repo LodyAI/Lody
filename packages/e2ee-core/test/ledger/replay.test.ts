@@ -1,4 +1,5 @@
 import * as EpochKeys from '@lody/e2ee-core/protocol';
+import { deviceIdHex } from '@lody/e2ee-core/protocol';
 import { envelopeFixture } from '../keys/fixture';
 import * as Snapshots from '@lody/e2ee-core/protocol';
 import {
@@ -80,7 +81,7 @@ function signed(body: readonly CborValue[], signer: Keys, signature?: Uint8Array
     ? ok(encodeCbor([body as CborValue, signature]))
     : signRecord(signer, body as CborValue);
 }
-function checkpoint(records: Uint8Array[]): Ledger.LedgerCheckpoint {
+function checkpoint(records: Uint8Array[]): Ledger.LedgerTip {
   return { head: Ledger.hashRecordBytes(records[records.length - 1]!), length: records.length };
 }
 function org() {
@@ -498,15 +499,15 @@ describe('atomic member removal and epoch publication', () => {
     expect(view.inspectState().members.has(keyId(id(11)))).toBe(false);
     expect(view.inspectState().members.has(keyId(id(12)))).toBe(true);
     for (const device of [bob, phone, machine, recovery]) {
-      expect(view.inspectState().devices.has(keyId(device.raw))).toBe(false);
+      expect(view.inspectState().devices.has(deviceIdHex(device.deviceId))).toBe(false);
       expect(permissions(view, device)).toEqual({
         mayWriteDocument: false,
         maySealNewContent: false,
       });
       expect(hex(fullAuthor(view, publicKey(device)).memberInstance)).toBe(keyId(id(11)));
     }
-    expect(view.inspectState().devices.has(keyId(owner.raw))).toBe(true);
-    expect(view.inspectState().devices.has(keyId(carol.raw))).toBe(true);
+    expect(view.inspectState().devices.has(deviceIdHex(owner.deviceId))).toBe(true);
+    expect(view.inspectState().devices.has(deviceIdHex(carol.deviceId))).toBe(true);
     expect(view.inspectState().epoch).toMatchObject({ number: 1, rotationRequired: false });
     expect(ok(Ledger.epochHistoryPacket(view, 1)).packet).toEqual(filled(30, 72));
     expect(hex(ok(Ledger.epochHistoryPacket(view, 0)).commitment)).toBe(keyId(filled(20)));
@@ -623,8 +624,8 @@ describe('atomic member removal and epoch publication', () => {
       [carol, dave],
     ] as const) {
       const view = ok(extend(signer, tag12(target)));
-      expect(view.inspectState().devices.has(keyId(target.raw))).toBe(false);
-      expect(view.inspectState().devices.has(keyId(signer.raw))).toBe(true);
+      expect(view.inspectState().devices.has(deviceIdHex(target.deviceId))).toBe(false);
+      expect(view.inspectState().devices.has(deviceIdHex(signer.deviceId))).toBe(true);
       expect(view.inspectState().epoch).toMatchObject({ number: 1, rotationRequired: false });
       expect(ok(Ledger.epochHistoryPacket(view, 1)).packet).toEqual(filled(30, 72));
       expect(code(Ledger.epochPublicationRecord(view, 1))).toBe('accepted');
@@ -769,7 +770,7 @@ describe('deterministic permissions from preceding state', () => {
     o.append(recovery, o.device(phone, 0));
     o.append(owner, [5, recovery.pk]);
     const view = ok(o.verify());
-    expect(view.inspectState().devices.has(keyId(phone.raw))).toBe(true);
+    expect(view.inspectState().devices.has(deviceIdHex(phone.deviceId))).toBe(true);
     o.append(phone, [7, 1, filled(21), filled(30, 72)]);
     expect(code(o.verify())).toBe('accepted');
     for (const kind of [1, 2]) {
@@ -865,7 +866,7 @@ describe('verified view is a runtime boundary', () => {
     const view = ok(o.verify()),
       before = comparable(view);
     const inspection = view.inspectState();
-    (inspection.devices as Map<string, unknown>).clear();
+    (inspection.devices as unknown as Map<string, unknown>).clear();
     (inspection.members as Map<string, unknown>).clear();
     inspection.owner.toBytes().fill(99);
     expect(comparable(view)).toEqual(before);
@@ -892,10 +893,12 @@ describe('verified view is a runtime boundary', () => {
   it('inspection returns detached keys: rewriting an inspected control key cannot let another key sign as that device', () => {
     const o = org();
     const view = ok(o.verify());
-    const inspected = view.inspectState().devices.get(keyId(owner.raw))!;
+    const inspected = view.inspectState().devices.get(deviceIdHex(owner.deviceId))!;
     inspected.keyBundle.controlPublicKey.set(attacker.bundle.controlPublicKey);
     inspected.keyBundle.transportPublicKey.fill(0);
-    expect(view.inspectState().devices.get(keyId(owner.raw))!.keyBundle).toEqual(owner.bundle);
+    expect(view.inspectState().devices.get(deviceIdHex(owner.deviceId))!.keyBundle).toEqual(
+      owner.bundle
+    );
     const op = [7, 1, filled(21), filled(30, 72)];
     const forged = signed([view.head.toBytes(), owner.pk, op], attacker);
     expect(
@@ -1178,7 +1181,7 @@ describe('authorized ordinary record preparation and signing', () => {
     const accepted = ok(
       Ledger.extendLedger(view, [original], { head: Ledger.hashRecordBytes(original), length: 3 })
     );
-    expect(accepted.inspectState().devices.has(keyId(phone.raw))).toBe(true);
+    expect(accepted.inspectState().devices.has(deviceIdHex(phone.deviceId))).toBe(true);
     o.append(owner, [7, 1, filled(21), filled(30, 72)]);
     const moved = ok(o.verify());
     expect(
@@ -1219,7 +1222,7 @@ it('submits prepared signed bytes through real SQLite and recovers without a liv
       ...remote.service,
       appendCas: (
         anchor: typeof SubmissionFixture.anchor,
-        expected: Ledger.LedgerCheckpoint,
+        expected: Ledger.LedgerTip,
         record: Uint8Array
       ) =>
         Effect.gen(function* () {
@@ -1252,7 +1255,7 @@ it('submits prepared signed bytes through real SQLite and recovers without a liv
 });
 function endorsed(view: Ledger.LedgerView, signer: TestDevice = owner) {
   const proposal = ok(Snapshots.prepareLedgerSnapshot(view, signer.publicKey));
-  const device = view.inspectState().devices.get(keyId(signer.raw))!;
+  const device = view.inspectState().devices.get(deviceIdHex(signer.deviceId))!;
   const role = view.inspectState().members.get(keyId(device.membershipId.toBytes()))!.role;
   if (role !== 'owner' && role !== 'admin') throw new Error('fixture endorser');
   const trust: Snapshots.SnapshotTrust = {
@@ -1382,8 +1385,8 @@ describe('authenticated snapshot migration reproduction', () => {
         setStateRows(snapshot, rows);
       });
     const governed = ok(Snapshots.verifyLedgerSnapshot(retire([owner])));
-    expect(governed.inspectState().devices.has(keyId(owner.raw))).toBe(false);
-    expect(governed.inspectState().devices.has(keyId(phone.raw))).toBe(true);
+    expect(governed.inspectState().devices.has(deviceIdHex(owner.deviceId))).toBe(false);
+    expect(governed.inspectState().devices.has(deviceIdHex(phone.deviceId))).toBe(true);
     expect(code(Snapshots.verifyLedgerSnapshot(retire([owner, phone])))).toBe('canonical');
     expect(comparable(view)).toEqual(comparable(ok(o.verify())));
   });
@@ -2064,9 +2067,9 @@ describe('public admission consent and ordinary intent', () => {
     );
     expect(view.inspectState().owner.toBytes()).toEqual(id(10));
     expect(view.inspectState().epoch.keyCommitment.toBytes()).toEqual(commitment);
-    expect(view.inspectState().devices.get(keyId(owner.raw))?.deviceId.equals(owner.deviceId)).toBe(
-      true
-    );
+    expect(
+      view.inspectState().devices.get(deviceIdHex(owner.deviceId))?.deviceId.equals(owner.deviceId)
+    ).toBe(true);
     expect(ok(Ledger.contentPermissions(view, owner.publicKey)).maySealNewContent).toBe(true);
     const tampered = new Uint8Array(produced.record);
     tampered[tampered.length - 1] ^= 1;
@@ -2124,9 +2127,9 @@ describe('public admission consent and ordinary intent', () => {
       Ledger.extendLedger(view, [record], { head: Ledger.hashRecordBytes(record), length: 3 })
     );
     expect(next.inspectState().members.has(keyId(id(11)))).toBe(true);
-    expect(next.inspectState().devices.get(keyId(bob.raw))?.deviceId.equals(bob.deviceId)).toBe(
-      true
-    );
+    expect(
+      next.inspectState().devices.get(deviceIdHex(bob.deviceId))?.deviceId.equals(bob.deviceId)
+    ).toBe(true);
     expect(
       Result.isFailure(
         Admission.prepareLedgerCommand(next, owner.deviceId, {
@@ -2346,7 +2349,7 @@ describe('public admission consent and ordinary intent', () => {
       const admitted = ok(
         Ledger.extendLedger(view, [record], { head: Ledger.hashRecordBytes(record), length: 3 })
       );
-      expect(admitted.inspectState().devices.get(keyId(target.raw))?.kind).toBe(kind);
+      expect(admitted.inspectState().devices.get(deviceIdHex(target.deviceId))?.kind).toBe(kind);
       const removal = await run(
         Commands.signLedgerRecord(
           ok(
@@ -2364,7 +2367,7 @@ describe('public admission consent and ordinary intent', () => {
           length: 4,
         })
       );
-      expect(revoked.inspectState().devices.has(keyId(target.raw))).toBe(false);
+      expect(revoked.inspectState().devices.has(deviceIdHex(target.deviceId))).toBe(false);
       expect(
         Result.isFailure(
           Admission.prepareLedgerCommand(revoked, target.deviceId, {
@@ -3031,7 +3034,7 @@ describe('independent member removal', () => {
       rotationRequired: true,
     });
     expect([...removed.inspectState().members.keys()]).toEqual([keyId(id(10))]);
-    expect([...removed.inspectState().devices.keys()]).toEqual([keyId(owner.raw)]);
+    expect([...removed.inspectState().devices.keys()]).toEqual([deviceIdHex(owner.deviceId)]);
     for (const view of [removed, restored(removed)]) {
       for (const key of [bob, phone, machine, recovery]) {
         expect(
@@ -3132,8 +3135,8 @@ describe('independent member removal', () => {
         .members.get(keyId(id(12)))
         ?.userId.toBytes()
     ).toEqual(filled(11));
-    expect(next.inspectState().devices.has(keyId(bob.raw))).toBe(false);
-    expect(next.inspectState().devices.has(keyId(replacement.raw))).toBe(true);
+    expect(next.inspectState().devices.has(deviceIdHex(bob.deviceId))).toBe(false);
+    expect(next.inspectState().devices.has(deviceIdHex(replacement.deviceId))).toBe(true);
   });
 });
 

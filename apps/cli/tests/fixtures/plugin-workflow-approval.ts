@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { Registry } from '../../src/plugins/workflow/plugin-registry';
 import { Effect, Scope, Exit } from 'effect';
 import { encryptedRpcFixture } from '../../../../packages/loro-streams-rpc/tests/fixtures/e2ee-native-fixture';
@@ -33,7 +34,7 @@ export async function ownerApprovalFixture() {
     hasCurrentKey: true,
     devicePublicKey: signingPublicKey,
     membershipId: hex(
-      f.ledger.view().inspectState().devices.get(signingPublicKey)!.membershipId.toBytes()
+      deviceByTransportKey(f.ledger.view().inspectState(), signingPublicKey)!.membershipId.toBytes()
     ),
     protection: 'file' as const,
   };
@@ -77,7 +78,7 @@ export async function ownerApprovalFixture() {
       grant._tag !== 'Authorized' ||
       grant.principal !== 'owner' ||
       !grant.isCurrent?.() ||
-      f.ledger.view().inspectState().devices.get(signer)?.kind !== 'personal'
+      deviceByTransportKey(f.ledger.view().inspectState(), signer)?.kind !== 'personal'
     )
       throw Error('Owner approval denied');
     return { approval: req.params.grant, isCurrent: grant.isCurrent };

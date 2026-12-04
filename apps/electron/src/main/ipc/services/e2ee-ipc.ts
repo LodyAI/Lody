@@ -1945,7 +1945,7 @@ export class E2eeIpc extends ProductWindowIpcService {
     if (cloud.accountId !== access.accountId) throw new Error('e2ee_account_mismatch')
     let after = access.status.position ?? undefined
     let cursor: string | undefined
-    let checkpoint: import('@lody/cloud-api').E2eeLedgerCheckpoint | undefined
+    let checkpoint: import('@lody/cloud-api').E2eeLedgerTip | undefined
     let useInline =
       retainedInline !== undefined &&
       retainedInline.workspaceId === workspaceId &&

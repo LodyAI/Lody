@@ -7,7 +7,7 @@ import {
   signLedgerSnapshot,
   verifyLedgerSnapshot,
   exportVerifiedState,
-  hasVerifiedCheckpoint,
+  hasVerifiedTip,
   Bytes,
   extendLedger,
   hashRecordBytes,
@@ -63,7 +63,7 @@ describe('e2ee-ledger-verification', () => {
     const restored = hostLedgerHistory(received);
     expect(
       Result.getOrThrow(
-        hasVerifiedCheckpoint(restored.view, {
+        hasVerifiedTip(restored.view, {
           length: 6,
           head: Result.getOrThrow(Bytes.recordHash(Buffer.from(sixth, 'hex'))),
         })

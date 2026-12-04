@@ -3,7 +3,7 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import * as Bytes from '../foundation/bytes';
 import { disposeEpochKey } from '../foundation/epoch-key';
 import { keyId } from '../foundation/identifiers';
-import { decodeRecord, type LedgerView } from '../ledger';
+import { decodeRecord, deviceByTransportKey, transportKeyHex, type LedgerView } from '../ledger';
 import { VerifiedLedger, type VerifiedLedgerError } from '../ledger/verified-ledger';
 import { makeCloseGuard, own, ownIdentity } from '../lifecycle';
 import { KeyMailbox } from '../../services/keys';
@@ -91,7 +91,7 @@ const boundedPage = (limit: number, cursor: string | null) =>
   (cursor === null || (typeof cursor === 'string' && /^[0-9a-f]{64}$/.test(cursor)));
 const senderEligible = (view: LedgerView, self: string) => {
   const state = view.inspectState(),
-    device = state.devices.get(self);
+    device = deviceByTransportKey(state, self);
   return (
     !!device &&
     device.kind !== 'recovery' &&
@@ -280,7 +280,8 @@ export class KeyDistributor extends Context.Service<
       const disposition = (view: LedgerView, task: DistributionTaskRow) =>
         view.inspectState().epoch.number !== task.epoch
           ? ('Obsolete' as const)
-          : !senderEligible(view, self) || !view.inspectState().devices.has(task.recipient)
+          : !senderEligible(view, self) ||
+              !deviceByTransportKey(view.inspectState(), task.recipient)
             ? ('Revoked' as const)
             : null;
 
@@ -290,7 +291,7 @@ export class KeyDistributor extends Context.Service<
         if (
           latest.inspectState().epoch.number !== epoch ||
           !senderEligible(latest, self) ||
-          !latest.inspectState().devices.has(target)
+          !deviceByTransportKey(latest.inspectState(), target)
         )
           return yield* fail('context-changed');
         const delivery = yield* Effect.fromResult(
@@ -348,7 +349,8 @@ export class KeyDistributor extends Context.Service<
         }
         const state = view.inspectState(),
           allowed = recipients ? new Set(recipients) : null,
-          targets = [...state.devices.entries()]
+          targets = [...state.devices.values()]
+            .map((device) => [transportKeyHex(device), device] as const)
             .filter(
               ([id, device]) =>
                 id !== self &&

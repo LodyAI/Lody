@@ -1,3 +1,4 @@
+import { deviceByTransportKey, transportKeyHex } from '@lody/e2ee-core/protocol';
 import Database from 'better-sqlite3';
 import { p384 } from '@noble/curves/nist.js';
 import { createHash, createPrivateKey, createPublicKey } from 'node:crypto';
@@ -840,7 +841,7 @@ describe('durable local epoch rotation', () => {
           const key = ok(getCommittedEpochStagingKey(f.view(), 1));
           const stored = yield* f.staging.readGroup(key);
           expect(stored?.envelopes.map((row) => row.recipient).sort()).toEqual(
-            [...f.view().inspectState().devices.keys()].sort()
+            [...f.view().inspectState().devices.values()].map(transportKeyHex).sort()
           );
           expect(stored?.record).toEqual(new Uint8Array(original.record));
         })
@@ -925,9 +926,7 @@ describe('durable local epoch rotation', () => {
                   f.phone.ledgerSigner
                 )
               );
-              expect(
-                f.view().inspectState().devices.has(Buffer.from(f.owner.raw).toString('hex'))
-              ).toBe(false);
+              expect(!!deviceByTransportKey(f.view().inspectState(), f.owner.raw)).toBe(false);
             }
           })
         )
@@ -1235,15 +1234,9 @@ describe('durable local epoch rotation', () => {
       false
     );
     for (const device of devices)
-      expect(
-        view.inspectState().devices.has(Buffer.from(device.publicKey.toBytes()).toString('hex'))
-      ).toBe(false);
-    expect(
-      view.inspectState().devices.has(Buffer.from(f.owner.publicKey.toBytes()).toString('hex'))
-    ).toBe(true);
-    expect(
-      view.inspectState().devices.has(Buffer.from(f.phone.publicKey.toBytes()).toString('hex'))
-    ).toBe(true);
+      expect(!!deviceByTransportKey(view.inspectState(), device.publicKey.toBytes())).toBe(false);
+    expect(!!deviceByTransportKey(view.inspectState(), f.owner.publicKey.toBytes())).toBe(true);
+    expect(!!deviceByTransportKey(view.inspectState(), f.phone.publicKey.toBytes())).toBe(true);
     expect(view.inspectState().epoch).toMatchObject({ number: 1, rotationRequired: false });
     const pair = await recipientPair();
     await Effect.runPromise(
@@ -1375,7 +1368,7 @@ describe('durable local epoch rotation', () => {
           expect(result).toMatchObject({ outcome: 'Committed', epoch: 1, binding: 'current' });
           const group = (yield* f.staging.readGroup(ok(getCommittedEpochStagingKey(f.view(), 1))))!;
           expect(group.envelopes.map((item) => item.recipient).sort()).toEqual(
-            [...f.view().inspectState().devices.keys()].sort()
+            [...f.view().inspectState().devices.values()].map(transportKeyHex).sort()
           );
           const first = f.row()!;
           expect(first.record).toEqual(Buffer.from(result.record));

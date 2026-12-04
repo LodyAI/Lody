@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { Effect, Result } from 'effect';
@@ -196,10 +197,10 @@ describe('genuine ledger Lab gateway policy (HTTP authentication not implemented
             yield* gateway.append(personalRequest);
             const current = yield* actor.refresh();
             expect(
-              current.view
-                .inspectState()
-                .devices.get(Buffer.from(personal.publicKey.toBytes()).toString('hex'))
-                ?.membershipId.equals(f.membership)
+              deviceByTransportKey(
+                current.view.inspectState(),
+                personal.publicKey
+              )?.membershipId.equals(f.membership)
             ).toBe(true);
             const guest = syntheticSigner(92);
             const { request, evidence: joinEvidence } = yield* prepareMemberJoin({
@@ -261,15 +262,10 @@ describe('genuine ledger Lab gateway policy (HTTP authentication not implemented
             yield* actor.acknowledge(replaced);
             const replacementView = (yield* actor.current()).view;
             expect(
-              replacementView
-                .inspectState()
-                .devices.has(Buffer.from(machine.publicKey.toBytes()).toString('hex'))
+              deviceByTransportKey(replacementView.inspectState(), machine.publicKey) !== undefined
             ).toBe(false);
             expect(
-              replacementView
-                .inspectState()
-                .devices.get(Buffer.from(replacement.publicKey.toBytes()).toString('hex'))
-                ?.machineId
+              deviceByTransportKey(replacementView.inspectState(), replacement.publicKey)?.machineId
             ).toBe('synthetic-machine');
             expect(replacementView.inspectState().epoch.rotationRequired).toBe(true);
             const revoked = yield* actor.execute({
@@ -655,11 +651,9 @@ it('lets R alone append the due checkpoint at 129 and then admit its personal de
             recovery.ledgerSigner
           );
           yield* gateway.append(request(admission, consent.evidence));
-          expect(
-            view()
-              .inspectState()
-              .devices.get(Buffer.from(personal.publicKey.toBytes()).toString('hex'))?.kind
-          ).toBe('personal');
+          expect(deviceByTransportKey(view().inspectState(), personal.publicKey)?.kind).toBe(
+            'personal'
+          );
         })
       )
     );

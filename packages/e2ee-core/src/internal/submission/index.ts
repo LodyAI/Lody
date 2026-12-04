@@ -8,11 +8,11 @@ import {
   checkAdmissionEvidence,
   extendLedgerEffect,
   hashRecordBytes,
-  hasVerifiedCheckpoint,
+  hasVerifiedTip,
   isSelfServiceRecord,
   verifyLedgerEffect,
   verifiedRecordLength,
-  type LedgerCheckpoint,
+  type LedgerTip,
   type LedgerError,
   type LedgerView,
 } from '../ledger';
@@ -31,7 +31,7 @@ import { LedgerFeedStore } from '../../services/stores';
 /** Branded proof of a pre-CAS inspection for a specific submission turn. */
 export type PreCasInspection = {
   readonly outcome: SubmissionOutcome | null;
-  readonly checkpoint: LedgerCheckpoint;
+  readonly checkpoint: LedgerTip;
 } & Brand.Brand<'PreCasInspection'>;
 const PreCasInspection = Brand.nominal<PreCasInspection>();
 
@@ -124,10 +124,7 @@ export class LedgerSubmission extends Context.Service<
       const cachedPrefixRef = yield* Ref.make<VerifiedLedgerPrefix | null>(null);
       const parentViewRef = yield* Ref.make<LedgerView | null>(null);
 
-      const inspect = Effect.fnUntraced(function* (
-        record: Uint8Array,
-        pin: LedgerCheckpoint | null
-      ) {
+      const inspect = Effect.fnUntraced(function* (record: Uint8Array, pin: LedgerTip | null) {
         const decoded = yield* Effect.fromResult(decodeRecord(record));
         if (decoded.body.type !== 'ordinary') return yield* fail('ordinary-only');
         const parent = decoded.body.previousHash;
@@ -144,7 +141,7 @@ export class LedgerSubmission extends Context.Service<
               Effect.mapError((cause) => new LedgerLogError({ cause }))
             );
             if (frame) {
-              if (pin && !(yield* Effect.fromResult(hasVerifiedCheckpoint(current, pin))))
+              if (pin && !(yield* Effect.fromResult(hasVerifiedTip(current, pin))))
                 return yield* fail('rollback');
               return PreCasInspection({
                 outcome: bytesEqual(frame, record) ? 'Committed' : 'Conflict',
@@ -166,7 +163,7 @@ export class LedgerSubmission extends Context.Service<
               suffix.push((yield* Effect.fromResult(decodeRecord(bytes))).recordBytes);
             const view = yield* extendLedgerEffect(base, suffix, incoming.checkpoint);
             if (pin) {
-              const included = hasVerifiedCheckpoint(view, pin);
+              const included = hasVerifiedTip(view, pin);
               if (Result.isFailure(included) || !included.success) return yield* fail('rollback');
             }
             yield* Effect.fromResult(

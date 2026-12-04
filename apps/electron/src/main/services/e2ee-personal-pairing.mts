@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol'
 import { rememberDesktopE2eeFailure } from './e2ee-diagnostics.mjs'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
@@ -400,7 +401,7 @@ export function makeDesktopPersonalJoins(input: {
       const device = yield* custody.openDevice(
         Result.getOrThrow(Bytes.genesisHash(raw(pin.genesisHash)))
       )
-      const own = view.inspectState().devices.get(request.signingPublicKey)
+      const own = deviceByTransportKey(view.inspectState(), request.signingPublicKey)
       if (
         !own ||
         own.kind !== 'personal' ||
@@ -437,7 +438,7 @@ export function makeDesktopPersonalJoins(input: {
     )
     const device = yield* custody.openDevice(checked.pin.genesis)
     const state = checked.view.inspectState()
-    const admitted = state.devices.get(hex(device.publicKey.toBytes()))
+    const admitted = deviceByTransportKey(state, device.publicKey)
     if (
       !admitted ||
       admitted.kind !== 'personal' ||
@@ -501,7 +502,7 @@ export function makeDesktopPersonalJoins(input: {
       const device = yield* custody.openDevice(
         Result.getOrThrow(Bytes.genesisHash(raw(pin.genesisHash)))
       )
-      const admitted = view.inspectState().devices.get(hex(device.publicKey.toBytes()))
+      const admitted = deviceByTransportKey(view.inspectState(), device.publicKey)
       if (
         !admitted ||
         admitted.kind !== 'personal' ||
@@ -561,7 +562,7 @@ export function makeDesktopPersonalJoins(input: {
       const pin = yield* sql(() => PersonalPairingOfferSchema.parse(JSON.parse(row.pin)))
       const request = yield* sql(() => decodeRequest(row.request_hex!))
       const view = yield* verifyMemberHistory(pin, pages)
-      const device = view.inspectState().devices.get(request.signingPublicKey)
+      const device = deviceByTransportKey(view.inspectState(), request.signingPublicKey)
       if (
         !device ||
         device.kind !== 'personal' ||
@@ -637,14 +638,14 @@ export function makeDesktopPersonalPairing(input: {
     db.prepare('SELECT * FROM personal_pairing WHERE session=?').get(sessionId) as Row | undefined
   const manager = (view: LedgerView): Bytes.MembershipId => {
     const state = view.inspectState(),
-      own = state.devices.get(hex(input.signer.publicKey.toBytes()))
+      own = deviceByTransportKey(state, input.signer.publicKey)
     const member = own && state.members.get(hex(own.membershipId.toBytes()))
     if (!own || own.kind !== 'personal' || !member) throw fail('invalid-input')
     return own.membershipId
   }
   const canEndorseSnapshot = (view: LedgerView): boolean => {
     const state = view.inspectState()
-    const own = state.devices.get(hex(input.signer.publicKey.toBytes()))
+    const own = deviceByTransportKey(state, input.signer.publicKey)
     const role = own && state.members.get(hex(own.membershipId.toBytes()))?.role
     return role === 'owner' || role === 'admin'
   }
@@ -757,7 +758,7 @@ export function makeDesktopPersonalPairing(input: {
     const possession = yield* Effect.fromResult(
       requestPossession(request, yield* sql(() => manager(view)))
     )
-    const admitted = view.inspectState().devices.get(request.signingPublicKey)
+    const admitted = deviceByTransportKey(view.inspectState(), request.signingPublicKey)
     if (admitted) {
       if (
         admitted.kind !== 'personal' ||
@@ -864,7 +865,7 @@ export function makeDesktopPersonalPairing(input: {
     yield* sql(() => {
       manager(view)
       const request = decodeRequest(row.request_hex!)
-      const admitted = view.inspectState().devices.get(request.signingPublicKey)
+      const admitted = deviceByTransportKey(view.inspectState(), request.signingPublicKey)
       const originals = db.prepare('SELECT record FROM records WHERE position < ?').all(view.length)
       if (
         !admitted ||
@@ -947,7 +948,7 @@ export function makeDesktopPersonalPairing(input: {
     const target = hex(signed.body.operation.keyBundle.transportPublicKey)
     yield* sql(() => {
       const membershipId = manager(view)
-      const admitted = view.inspectState().devices.get(target)
+      const admitted = deviceByTransportKey(view.inspectState(), target)
       const originals = db.prepare('SELECT record FROM records WHERE position < ?').all(view.length)
       if (
         !admitted ||
