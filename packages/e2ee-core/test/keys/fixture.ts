@@ -1,23 +1,20 @@
 import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { Effect, Result } from 'effect';
-import { DhkemX25519HkdfSha256 } from '@hpke/core';
 import * as Public from '../../src/protocol';
 import * as Envelopes from '@lody/e2ee-core/protocol';
 import * as Ledger from '@lody/e2ee-core/protocol';
 import * as EpochKeys from '@lody/e2ee-core/protocol';
+import { deriveXWingPublicKey } from '../../src/internal/crypto/xwing';
 import { encodeCbor, type CborValue } from '../../src/internal/foundation/cbor';
 import { concat } from '../../src/internal/foundation/concat';
+import { createEncryptionHandle } from '../../src/internal/foundation/encryption-handle';
 import type { DeviceSigner } from '@lody/e2ee-core/protocol';
 import vector from '../hpke-vector.json';
 const v = vector.epoch;
 const bytes = (hex: string) => new Uint8Array(Buffer.from(hex, 'hex'));
 const ok = <A, E>(r: Result.Result<A, E>) => Result.getOrThrow(r);
 export async function recipientPair(): Promise<CryptoKeyPair> {
-  const kem = new DhkemX25519HkdfSha256();
-  return {
-    privateKey: await kem.deserializePrivateKey(bytes(v.skR)),
-    publicKey: await kem.deserializePublicKey(bytes(v.pkR)),
-  };
+  return ok(createEncryptionHandle(bytes(v.skR))).encryption;
 }
 export function envelopeFixture(
   kind: 0 | 1 | 2 = 0,
@@ -54,29 +51,9 @@ export function envelopeFixture(
   const signed = (body: CborValue, signer = owner) =>
     ok(encodeCbor([body, signer.signBytes(tag('sig/v1', ok(encodeCbor(body))))]));
   const member = new Uint8Array(16).fill(10);
-  const records = [
-    signed([
-      1,
-      owner.raw,
-      ownerUser,
-      member,
-      new Uint8Array(
-        createPublicKey(
-          createPrivateKey({
-            key: Buffer.concat([
-              Buffer.from('302e020100300506032b656e04220420', 'hex'),
-              Buffer.alloc(32, org),
-            ]),
-            format: 'der',
-            type: 'pkcs8',
-          })
-        )
-          .export({ format: 'der', type: 'spki' })
-          .subarray(-32)
-      ),
-      commitment.toBytes(),
-    ]),
-  ];
+  const ownerEnc = deriveXWingPublicKey(new Uint8Array(32).fill(org));
+  if (!ownerEnc) throw new Error('failed to derive fixture owner X-Wing public key');
+  const records = [signed([1, 1, owner.raw, ownerUser, member, ownerEnc, commitment.toBytes()])];
   const genesis = ok(Public.Bytes.genesisHash(Ledger.hashRecordBytes(records[0]!).toBytes()));
   const view = () =>
     ok(
@@ -129,7 +106,7 @@ export function envelopeFixture(
     });
   const resign = (frame: Uint8Array) => {
     const unsigned = frame.subarray(0, -64);
-    return concat([unsigned, owner.signBytes(tag('epoch-env/v1', unsigned))]);
+    return concat([unsigned, owner.signBytes(tag('epoch-env/v2', unsigned))]);
   };
   return {
     owner,

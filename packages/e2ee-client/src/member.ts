@@ -170,7 +170,7 @@ export function emailMemberRequestId(workspaceId: string, token: string) {
 const packageSchema = z
   .object({
     version: z.literal(1),
-    requestHex: bytes.max(1024),
+    requestHex: bytes.max(8192),
     credentialHash: hash,
     bindingSignature: z.string().regex(/^[0-9a-f]{128}$/),
   })
@@ -178,7 +178,7 @@ const packageSchema = z
 
 /** Decode public proof only. Genuine ledger admission verifies the consent signature. */
 export function decodeMemberKeyPackage(source: string) {
-  if (!bytes.max(8192).safeParse(source).success) throw fail('invalid-input');
+  if (!bytes.max(24576).safeParse(source).success) throw fail('invalid-input');
   const value = packageSchema.parse(JSON.parse(new TextDecoder().decode(fromHex(source))));
   const fields = ok(decodeCbor(fromHex(value.requestHex)));
   if (!Array.isArray(fields) || fields.length !== 6) throw fail('invalid-input');

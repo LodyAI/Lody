@@ -73,7 +73,7 @@ const status = slot.extend({
   ])
 })
 const envelopes = z.object({
-  items: z.array(z.object({ sender: hash, frameHex: bytesHex(512) })).max(100),
+  items: z.array(z.object({ sender: hash, frameHex: bytesHex(2048) })).max(100),
   next: z
     .string()
     .regex(/^[0-9a-f]{64}:[0-9a-f]{64}$/)
@@ -141,7 +141,7 @@ const pairingWorkspaces = z
   .max(PAIRING_MAX_WORKSPACES)
 const pairingRecord = pairingSummary.extend({
   lookupId: z.string().regex(/^[0-9a-f]{32}$/),
-  requestHex: bytesHex(64 * 1024),
+  requestHex: bytesHex(256 * 1024),
   requestTagHex: hash,
   workspaces: pairingWorkspaces
 })
@@ -164,7 +164,7 @@ const pairingClaim = z
                 mailboxPreview: z
                   .object({
                     epoch: nonnegative,
-                    items: z.array(z.object({ sender: hash, frameHex: bytesHex(512) })).max(100),
+                    items: z.array(z.object({ sender: hash, frameHex: bytesHex(2048) })).max(100),
                     next: z.null(),
                     slot: status
                   })
@@ -727,7 +727,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
               inlineMailboxPut({ ...device, id, frameHex }, (args) =>
                 client.mutation(api.e2eeMailbox.put, args)
               ),
-            z.union([z.null(), z.object({ frameHex: bytesHex(512), slot: status })])
+            z.union([z.null(), z.object({ frameHex: bytesHex(2048), slot: status })])
           )
         }).pipe(
           Effect.tap((receipt) =>
@@ -757,7 +757,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
           }
           return boundRequest(
             (client) => client.query(api.e2eeMailbox.read, { ...device, id }),
-            bytesHex(512).nullable()
+            bytesHex(2048).nullable()
           ).pipe(Effect.map((value) => (value === null ? null : raw(value))))
         }),
       fetch: (epoch, cursor, limit) =>

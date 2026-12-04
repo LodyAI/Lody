@@ -393,7 +393,7 @@ export function makeLabHttpHost(input: {
           const owner = staging?.(anchor);
           if (!owner) return yield* reject(404);
           return yield* dispatchLabEpochStaging({
-            value: yield* json(request, 6 * 1024 * 1024),
+            value: yield* json(request, 20 * 1024 * 1024),
             genesis: anchor,
             credential,
             ...owner,

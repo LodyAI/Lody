@@ -1,6 +1,6 @@
 # Lody 安全白皮书
 
-Status: approved · 版本 0.19 · 已批准修订至 2026-11-24 · [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#ga-控制面可用性故障窗口与邮件邀请显式审批) · [修订记录](#修订记录) · [English](whitepaper.md)
+Status: draft · 版本 0.20（冻结前 X-Wing HPKE 修订；此前已批准修订至 2026-11-24：[批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#ga-控制面可用性故障窗口与邮件邀请显式审批)） · [修订记录](#修订记录) · [English](whitepaper.md)
 Translation: current
 
 端到端加密、设备信任与团队协作。本文描述拟采用的安全架构，不是现有产品保证或独立安全审计；批准不代表已实现、已部署或真机验收，生产 E2EE 入口未开放。文档范围见[文末](#参考与文档范围)。
@@ -75,11 +75,11 @@ Beta MUST 同时支持 macOS、Windows、Linux 桌面、Web、手机（iOS、And
 
 每个组织代次（Epoch）独立随机生成 256 位密钥。[HKDF-SHA-256](https://www.rfc-editor.org/rfc/rfc5869) 从组织密钥派生 32B 文档密钥，绑定协议域、组织 genesis、组织代次、稳定文档 ID 与文档代次。同篇文档的 Loro/Flock update 与 snapshot 共用一把文档钥，用途仍参与 AAD 与签名；其他资源用途保持密钥隔离。文档 ID 是公开上下文，仅有 ID 无法算出文档密钥。可只共享单篇文档密钥而不暴露组织钥；这不授予写权，也尚未实现外部协作者身份、ACL 或密钥投递。文档代次当前仅预留为 0，不提供单文档换代或撤权。
 
-拟采用的固定套件为 Ed25519 签名、[HPKE](https://www.rfc-editor.org/rfc/rfc9180) 密钥信封，以及 [XChaCha20-Poly1305](https://doc.libsodium.org/secret-key_cryptography/aead/chacha20-poly1305/xchacha20-poly1305_construction) 内容和备份加密。HPKE 使用 X25519/HKDF-SHA-256/ChaCha20-Poly1305 的 Base 模式，发送者身份由外层签名认证。内容和备份的每次新加密使用安全随机的 24 字节 nonce；随机源不可用时停止加密。版本、编码和用途分离避免把一种上下文中的合法密文当作另一种内容接受。
+拟采用的固定套件为 Ed25519 签名、后量子混合 [HPKE](https://www.rfc-editor.org/rfc/rfc9180) 密钥信封，以及 [XChaCha20-Poly1305](https://doc.libsodium.org/secret-key_cryptography/aead/chacha20-poly1305/xchacha20-poly1305_construction) 内容和备份加密。HPKE 使用 X-Wing（`0x647A`，ML-KEM-768 + X25519）/HKDF-SHA-256/ChaCha20-Poly1305 的 Base 模式（`info = lody-e2ee/hpke-epoch/v2\0`），拒绝非贡献型 X25519 分量与越界 ML-KEM-768 编码；发送者身份由外层 Ed25519 签名认证，创世记录固定写入 `suiteId = 1`。内容和备份的每次新加密使用安全随机的 24 字节 nonce；随机源不可用时停止加密。版本、编码和用途分离避免把一种上下文中的合法密文当作另一种内容接受。
 
 **密钥承诺。** 账本为每一代登记代次钥的承诺。epoch ≥ 1 时为 SHA-256(`lody-e2ee/epoch-key/v1\0` ‖ genesis(32B) ‖ epoch(u32be) ‖ 代次钥)；epoch 0 沿用既有格式，为 SHA-256(`lody-e2ee/epoch-key/v1\0` ‖ 代次钥)，不含 genesis 与代次号。接收端解开信封或历史包后按此核对密钥；签名本身不证明所含密钥正确。
 
-**密钥信封。** 发给一台设备的代次钥信封为 `AAD ‖ enc(32B) ‖ HPKE 密文 ‖ 签名(64B)`。AAD 是规范 CBOR `[genesis, epoch, 发送设备签名公钥, 接收设备签名公钥]`，同时作为 HPKE 的 AAD；HPKE 封装到账本登记的接收设备加密公钥。外层 Ed25519 签名由发送设备对 `lody-e2ee/epoch-env/v1\0 ‖ AAD ‖ enc ‖ HPKE 密文` 签署，覆盖全部 AAD 字段与密文。接收端用独立已知的上下文重建 AAD，验签、解密后核对承诺。
+**密钥信封。** 发给一台设备的代次钥信封为 `AAD ‖ enc(1120B) ‖ HPKE 密文(48B) ‖ 签名(64B)`（线上传输上限 2,048 字节）。AAD 是规范 CBOR `[genesis, epoch, 发送设备签名公钥, 接收设备签名公钥]`，同时作为 HPKE 的 AAD；HPKE 封装到账本登记的接收设备 1,216 字节 X-Wing 加密公钥。外层 Ed25519 签名由发送设备对 `lody-e2ee/epoch-env/v2\0 ‖ AAD ‖ enc ‖ HPKE 密文` 签署，覆盖全部 AAD 字段与密文。接收端用独立已知的上下文重建 AAD，验签、解密后核对承诺。
 
 ## 3. 身份与设备信任
 
@@ -177,7 +177,7 @@ Owner/Admin 仍可主动换代。新成员、新设备、角色调整与 Owner �
 
 ## 6. 备份与恢复
 
-恢复保险库不在 MVP 内。其设计以 2026-10-31 整体批准、2026-11-06 修订的[恢复保险库 Spec](recovery-vault.zh.md)为准：每个账号一个保险库和恢复文件；桌面只能在每次使用都须用户在场时保存 V；R 的服务凭据以 HKDF 派生并随 R 的登记提交；恢复包使用 `formatVersion: 1` 与 48 字节 RFC 8410 PKCS#8 精确编码私钥；passkey PRF 在 macOS 和 iPhone 上使用原生模块；通过认证的恢复包里的 genesis 就是可信锚；恢复后通知该账号。本节与该 Spec 对齐，不代表恢复功能已部署：桌面恢复入口、V 的用户在场保管、原生 PRF 与恢复通知尚未接入产品。
+恢复保险库不在 MVP 内。其设计以 2026-10-31 批准、2026-11-06 及 2026-12-03 修订的[恢复保险库 Spec](recovery-vault.zh.md)为准：每个账号一个保险库和恢复文件；桌面只能在每次使用都须用户在场时保存 V；R 的服务凭据以 HKDF 从独立随机的 32 字节 `credentialSecret` 派生并随 R 的登记提交；恢复包使用 `formatVersion: 1`，含 48 字节 RFC 8410 PKCS#8 Ed25519 私钥、32 字节 X-Wing 种子（`encryptionPrivate`）和 1,216 字节 X-Wing 公钥（`encryptionPublic`）；passkey PRF 在 macOS 和 iPhone 上使用原生模块；通过认证的恢复包里的 genesis 就是可信锚；恢复后通知该账号。本节与该 Spec 对齐，不代表恢复功能已部署：桌面恢复入口、V 的用户在场保管、原生 PRF 与恢复通知尚未接入产品。
 
 **一份恢复文件打开一个云端加密恢复库；每个用户在每个工作区有独立的恢复设备 R。** R 是已登记、平时不运行的设备，有独立签名与加密密钥对，绑定该工作区中的当前成员实例。它接收该工作区各代密钥信封，并能授权本人的新个人设备；不能直接写内容、执行命令、管理工作区或替其他设备发钥。它是设备类型，不是 Guest 角色。
 
@@ -264,6 +264,7 @@ Org 执行权限常规使用最坏 15 分钟撤权上限，由机器从自己经
 
 | 日期       | 修订                                                                                                                                                           | 批准                                                                                                                         |
 | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| 2026-12-03 | 冻结前迁移至后量子混合 X-Wing（`0x647A`）HPKE（`hpke-epoch/v2\0`、`epoch-env/v2\0`、1,216B 公钥 / 1,120B enc / 2,048B 信封上限）、创世七元组（`suiteId = 1`）、快照/保留状态 v6 压缩与恢复设备 R 独立 `credentialSecret`（`recovery-credential/v2\0`） | 草案，待确认精确 Spec 修订（[决策记录](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.zh.md)）        |
 | 2026-11-24 | 邮件邀请统一改为 Owner/Admin 显式手动批准（禁用无人值守自动接纳）；GA 基线与控制面规范批准                                                                      | [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#ga-控制面可用性故障窗口与邮件邀请显式审批) |
 | 2026-11-11 | 结构整理与如实化：头部压缩、新增 §1.1 信任表与 §1.3 元数据、§2 补充承诺与信封定义、§4.2／§7 细节移入基础规范附录、纠正历史包描述，不改变已批准行为             | 待 owner 确认（[PR #2547](https://github.com/LodyAI/Lody/pull/2547)）                                                        |
 | 2026-11-10 | iroh 首选通道                                                                                                                                                  | [批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#iroh-首选通道)                   |

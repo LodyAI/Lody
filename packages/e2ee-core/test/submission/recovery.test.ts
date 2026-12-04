@@ -37,6 +37,7 @@ import {
   rotate,
   signed,
   selfAdmission,
+  xwingPk,
 } from './fixture';
 import { hashRecordBytes } from '../../src/internal/ledger';
 const fixture = () => {
@@ -326,7 +327,7 @@ describe('durable submission', () => {
               const command = yield* prepareDeviceAdmission({
                 genesis: anchor,
                 membershipId: input.membershipId,
-                encryptionPublicKey: ok(Bytes.encryptionPublicKey(filled(102))),
+                encryptionPublicKey: ok(Bytes.encryptionPublicKey(xwingPk(102))),
                 kind: 'personal',
                 signer: {
                   publicKey: ok(Bytes.signingPublicKey(peer.pk)),
@@ -359,7 +360,7 @@ describe('durable submission', () => {
                   const admission = yield* prepareDeviceAdmission({
                     genesis: anchor,
                     membershipId: input.membershipId,
-                    encryptionPublicKey: ok(Bytes.encryptionPublicKey(filled(n + 3))),
+                    encryptionPublicKey: ok(Bytes.encryptionPublicKey(xwingPk(n + 3))),
                     kind: 'personal',
                     signer,
                   });
@@ -976,7 +977,15 @@ describe('durable submission', () => {
           })
         )
       );
-      const foreign = signed([1, owner.pk, filled(11), filled(11, 16), filled(102), filled(22)]);
+      const foreign = signed([
+        1,
+        1,
+        owner.pk,
+        filled(11),
+        filled(11, 16),
+        xwingPk(102),
+        filled(22),
+      ]);
       for (const records of [[foreign], [record]]) {
         const service = {
           ...f.remote.service,
@@ -1015,12 +1024,13 @@ describe('durable submission', () => {
     const f = fixture();
     const phone = keys(2);
     try {
+      const enc = xwingPk(102);
       const proofBody = Result.getOrThrow(
         (await import('../../src/internal/foundation/cbor')).encodeCbor([
           anchor.toBytes(),
           filled(10, 16),
           phone.pk,
-          filled(102),
+          enc,
           0,
         ])
       );
@@ -1028,7 +1038,7 @@ describe('durable submission', () => {
       const admitted = signed([
         hashRecordBytes(genesis).toBytes(),
         owner.pk,
-        [4, 0, phone.pk, filled(102), proof],
+        [4, 0, phone.pk, enc, proof],
       ]);
       f.remote.append(admitted);
       const original = signed(
