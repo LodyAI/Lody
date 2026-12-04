@@ -7151,6 +7151,7 @@
   "sessions.access.opening": "正在打开会话",
   "sessions.access.readFailed": "无法确认此会话是否已向你共享。请检查网络后重试。",
   "sessions.access.readonly": "只读",
+  "sessions.access.readonlyComposer": "该对话是只读的",
   "sessions.access.readonlyMachine": "只读 · 运行在 {{machine}} 上",
   "sessions.access.reference": "在新会话中引用",
   "e2ee.machineSharing.pendingSession": "待确认更改：{{action}} {{name}} 的只读授权",

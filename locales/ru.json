@@ -7017,6 +7017,7 @@
   "sessions.access.opening": "Открытие диалога",
   "sessions.access.readFailed": "Не удалось проверить, открыт ли вам доступ к этому диалогу. Проверьте подключение и повторите попытку.",
   "sessions.access.readonly": "Только чтение",
+  "sessions.access.readonlyComposer": "Этот диалог доступен только для чтения",
   "sessions.access.readonlyMachine": "Только чтение · Запущен на {{machine}}",
   "sessions.access.reference": "Сослаться в новой сессии",
   "e2ee.machineSharing.pendingSession": "Ожидающее изменение: {{action}} доступ на чтение для {{name}}",
