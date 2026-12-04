@@ -200,7 +200,9 @@ export const openLedgerSigner = (
     transportPublicKey: device.publicKey.toBytes(),
   }).pipe(
     Effect.mapError((cause) =>
-      cause._tag === 'NativeSignatureError' ? fail('keys-unavailable', cause) : fail('corrupt', cause)
+      cause._tag === 'NativeSignatureError'
+        ? fail('keys-unavailable', cause)
+        : fail('corrupt', cause)
     )
   );
 const signRequest = Effect.fnUntraced(function* (

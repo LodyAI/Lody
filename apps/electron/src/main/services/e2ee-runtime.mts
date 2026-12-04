@@ -2271,10 +2271,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             entry.personalPairing.invitation(session)
           )
         ),
-      signAccountAdmission: (
-        workspaceId: string,
-        row: { possessionEvidence: Uint8Array }
-      ) =>
+      signAccountAdmission: (workspaceId: string, row: { possessionEvidence: Uint8Array }) =>
         run(
           Effect.flatMap(openWorkspace(workspaceId), (entry) =>
             entry.personalPairing.signAccount(row)

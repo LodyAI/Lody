@@ -493,9 +493,7 @@ export function makeDesktopAccountPairingWorkspaces(
       Effect.map((statuses) =>
         listed.flatMap((hint, index) => {
           const status = statuses[index] ?? null
-          return approves(hint, status)
-            ? [approverWorkspace(hint, status!)]
-            : []
+          return approves(hint, status) ? [approverWorkspace(hint, status!)] : []
         })
       ),
       Effect.onError(() =>

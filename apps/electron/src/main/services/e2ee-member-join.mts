@@ -209,9 +209,7 @@ export function makeDesktopMemberJoins(input: { db: DatabaseSync; custody: Deskt
       const offer = yield* sql(() => MemberOfferPinsSchema.parse(JSON.parse(row.offer)))
       const view = yield* verifyMemberHistory(offer, pages)
       const proof = yield* sql(() => decodeMemberKeyPackage(row.key_package!))
-      const own = view
-        .inspectState()
-        .devices.get(hex(proof.request.keyBundle.transportPublicKey))
+      const own = view.inspectState().devices.get(hex(proof.request.keyBundle.transportPublicKey))
       const member = own && view.inspectState().members.get(hex(own.membershipId.toBytes()))
       if (
         !own ||
