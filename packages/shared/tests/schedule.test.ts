@@ -244,6 +244,67 @@ describe('Schedule persistence contract', () => {
     expect((await unsigned.read('signed'))?.definition.enabled).toBe(false);
   });
 
+  it('fails a manual run when the published row moves while the declaration signs', async () => {
+    const docs = new Map<string, LoroDoc>();
+    const rows = new Map<string, unknown>();
+    const port: ScheduleRepositoryPort = {
+      openPersistedDoc: async (id) => {
+        if (!docs.has(id)) docs.set(id, new LoroDoc());
+        return { doc: docs.get(id)! };
+      },
+      openFlockDoc: async () => ({
+        flock: {
+          scan: () => [...rows].map(([key, value]) => ({ key: JSON.parse(key), value })),
+          get: (key) => rows.get(JSON.stringify(key)),
+          set: (key, value) => rows.set(JSON.stringify(key), value),
+        },
+      }),
+      flush: async () => {},
+    };
+    let moveRowDuringSigning = false;
+    const repository = new ScheduleRepository(port, 'workspace' as never, {
+      protectedContent: true,
+      signDeclaration: async (document, manualRunKey) => {
+        if (moveRowDuringSigning && manualRunKey) {
+          moveRowDuringSigning = false;
+          const key = JSON.stringify(scheduleRegistryKeys.schedule('signed'));
+          const published = rows.get(key) as { activationId: string };
+          rows.set(key, { ...published, activationId: 'activation-B' });
+        }
+        return 'A'.repeat(131);
+      },
+    });
+    await repository.save({
+      scheduleId: 'signed',
+      draft: {
+        title: 'Test',
+        machineId: 'machine',
+        trigger: { kind: 'interval', everyMs: 60_000, anchorAt: '2026-01-01T00:00:00Z' },
+        misfirePolicy: { kind: 'skip' },
+        overlapPolicy: 'queue_one',
+        agent: { agentConfigId: 'agent', modeId: 'safe' },
+        retryPolicy: { dispatchMaxAttempts: 5, dispatchMaxAgeMs: 86_400_000 },
+        prompt: 'hello',
+      },
+      actorId: 'owner',
+      now: 1,
+      activationId: 'activation',
+      activityId: 'created',
+      create: true,
+    });
+    moveRowDuringSigning = true;
+    await expect(
+      repository.requestRun({
+        scheduleId: 'signed',
+        actorId: 'owner',
+        manualRunId: 'run-1',
+        now: 2,
+        expectedActivationId: 'activation',
+      })
+    ).rejects.toThrow('Schedule changed');
+    expect(rows.get(JSON.stringify(scheduleRegistryKeys.manual('signed', 'run-1')))).toBeUndefined();
+  });
+
   it('writes the definition durably before enabling its Registry and reads absent docs without seeding', async () => {
     const docs = new Map<string, LoroDoc>();
     const rows = new Map<string, unknown>();
@@ -582,6 +643,62 @@ describe('Chat-mode schedules carry no project', () => {
       })
     ).rejects.toThrow('Schedule changed');
     expect((await repository.read('guarded'))?.definition.enabled).toBe(false);
+  });
+
+  it('rejects a stale draft when a concurrent edit lands while the guard opens the registry', async () => {
+    const docs = new Map<string, LoroDoc>();
+    const rows = new Map<string, unknown>();
+    const port: ScheduleRepositoryPort = {
+      openPersistedDoc: async (id) => {
+        if (!docs.has(id)) docs.set(id, new LoroDoc());
+        return { doc: docs.get(id)! };
+      },
+      openFlockDoc: async () => ({
+        flock: {
+          scan: () => [...rows].map(([key, value]) => ({ key: JSON.parse(key), value })),
+          get: (key) => rows.get(JSON.stringify(key)),
+          set: (key, value) => rows.set(JSON.stringify(key), value),
+        },
+      }),
+      flush: async () => {},
+    };
+    const repository = new ScheduleRepository(port, 'workspace' as never);
+    await repository.save({
+      scheduleId: 'guarded',
+      draft: chatDraft(),
+      actorId: 'owner',
+      now: 1,
+      activationId: 'activation-1',
+      activityId: 'created',
+      create: true,
+    });
+    let registryOpens = 0;
+    const openFlock = port.openFlockDoc;
+    port.openFlockDoc = async (...args: Parameters<ScheduleRepositoryPort['openFlockDoc']>) => {
+      const registry = await openFlock(...args);
+      registryOpens += 1;
+      if (registryOpens === 2) {
+        const scheduleDoc = docs.values().next().value as LoroDoc;
+        scheduleDoc.getText('prompt').update('Remote prompt');
+        scheduleDoc.getMap('definition')?.set('activationId', 'activation-B');
+        scheduleDoc.commit();
+      }
+      return registry;
+    };
+    await expect(
+      repository.save({
+        scheduleId: 'guarded',
+        draft: { ...chatDraft(), title: 'Only the title changed' },
+        actorId: 'owner',
+        now: 2,
+        activationId: 'activation-2',
+        activityId: 'edit',
+        expectedActivationId: 'activation-1',
+      })
+    ).rejects.toThrow('Schedule changed');
+    const current = await repository.read('guarded');
+    expect(current?.prompt).toBe('Remote prompt');
+    expect(current?.definition.activationId).toBe('activation-B');
   });
 
   it('purges terminal one-time messages after retention and retries a busy purge', async () => {

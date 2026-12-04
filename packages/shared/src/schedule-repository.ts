@@ -185,19 +185,23 @@ export class ScheduleRepository {
     });
     try {
       assertCurrent?.();
+      const guardRegistry =
+        expectedActivationId === undefined
+          ? undefined
+          : await this.repo.openFlockDoc(getScheduleRegistryFlockDocId(this.workspaceId));
+      assertCurrent?.();
       if (expectedActivationId !== undefined) {
         const current = scheduleDocumentFromMirrorState(mirror.getState(), row.scheduleId);
-        if (current?.definition.activationId !== expectedActivationId)
-          throw new ScheduleChangedError('Schedule changed since this edit was started');
-        const publishedRegistry = await this.repo.openFlockDoc(
-          getScheduleRegistryFlockDocId(this.workspaceId)
-        );
-        const published = publishedRegistry.flock.get(
+        const published = guardRegistry?.flock.get(
           scheduleRegistryKeys.schedule(row.scheduleId)
         ) as { activationId?: string } | undefined;
-        if (published?.activationId !== expectedActivationId)
+        if (
+          current?.definition.activationId !== expectedActivationId ||
+          published?.activationId !== expectedActivationId
+        )
           throw new ScheduleChangedError('Schedule changed since this edit was started');
       }
+      // Version checks and setState must stay free of awaits between them.
       mirror.setState({
         ...document,
         message: { payload: document.message },
@@ -572,6 +576,17 @@ export class ScheduleRepository {
         recordScheduleAuthorization(handle.doc as LoroDoc, document, undefined, definitionIntent);
       recordScheduleAuthorization(handle.doc as LoroDoc, document, manualRunKey, e2eeIntent);
       await this.repo.flush();
+    }
+    if (args.expectedActivationId !== undefined) {
+      const latest = await this.read(args.scheduleId);
+      const published = registry.flock.get(
+        scheduleRegistryKeys.schedule(args.scheduleId)
+      ) as { activationId?: string } | undefined;
+      if (
+        latest?.definition.activationId !== args.expectedActivationId ||
+        published?.activationId !== args.expectedActivationId
+      )
+        throw new ScheduleChangedError('Schedule changed since this run was requested');
     }
     registry.flock.set(key, request as never);
     await this.repo.flush();
