@@ -45,6 +45,31 @@ const code = (value: unknown, max: number) =>
   typeof value === 'string' && value.length <= max && CODE.test(value) ? value : undefined;
 
 /** `@lody/cloud-api`'s `NativeEngineDiagnostics` v1, which the server validates strictly. */
+/** `NATIVE_REMOTE_ERROR_CLASSES` in `@lody/cloud-api/native-engine-diagnostics`. */
+export type NativeRemoteErrorClass = 'tls_untrusted' | 'network' | 'auth' | 'server' | 'other';
+
+/**
+ * The class of a remote's last error, from the engine's text. Only the class
+ * leaves the device; the text can carry URLs. A TLS cause is checked first: a
+ * send failure names it after "error sending request".
+ */
+export function classifyRemoteError(lastError: string): NativeRemoteErrorClass {
+  const text = lastError.toLowerCase();
+  if (/certificate|unknownissuer|unknown issuer|self[- ]signed|tls handshake|ssl/.test(text))
+    return 'tls_untrusted';
+  if (/unauthori[sz]ed|forbidden|\b40[13]\b|auth_required|credential|token/.test(text))
+    return 'auth';
+  if (/\b5\d\d\b|server error|insufficient storage|rate limited|\b429\b/.test(text))
+    return 'server';
+  if (
+    /network error|error sending request|connect|timed? ?out|dns|reset|refused|unreachable|broken pipe|offline/.test(
+      text
+    )
+  )
+    return 'network';
+  return 'other';
+}
+
 export interface NativeEngineDiagnostics {
   readonly version: 1;
   readonly switch: NativeEngineSwitch;
@@ -64,6 +89,7 @@ export interface NativeEngineDiagnostics {
       blockedOpen: number;
       blockedSeal: number;
       openFailures: number;
+      lastErrorClass?: NativeRemoteErrorClass;
     }>;
     statusUnavailable?: true;
   };
@@ -165,6 +191,7 @@ export async function collectNativeEngineDiagnostics(input: {
           blockedOpen: status.blockedRooms.filter((room) => room.direction === 'open').length,
           blockedSeal: status.blockedRooms.filter((room) => room.direction === 'seal').length,
           openFailures: status.blockedRooms.reduce((sum, room) => sum + room.openFailures, 0),
+          ...(status.lastError ? { lastErrorClass: classifyRemoteError(status.lastError) } : {}),
         })),
       };
     } catch {
