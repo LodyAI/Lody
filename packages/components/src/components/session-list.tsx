@@ -1397,8 +1397,6 @@ const SessionGroupRow = memo(function SessionGroupRow({
           sessionId: session.sessionId,
           title: session.title,
         });
-        // Dragging a parent carries its visible children in the preview;
-        // dragging a child separates and previews only that child row.
         const groupEl =
           openedByTreeSlot?.kind !== 'child'
             ? event.currentTarget.closest<HTMLElement>('[data-session-tree-group]')

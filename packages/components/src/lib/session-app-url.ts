@@ -4,7 +4,6 @@ import { parseSessionTabSearch } from './session-tab-url';
 
 const DEFAULT_APP_SITE_ORIGIN = 'https://lody.ai';
 
-/** Single Markdown link `[label](url)` wrapping a pasted conversation URL or deep link. */
 const LONE_MARKDOWN_LINK_PATTERN = /^\[(?:[^\]\\\n]|\\.)*\]\(([^)\s]+)\)$/;
 
 /**
@@ -126,11 +125,6 @@ export function parseAppSessionUrl(
   return { url, workspaceSlug, sessionId };
 }
 
-/**
- * Resolve a pasted conversation reference (deep link, app conversation URL, or
- * a lone Markdown link wrapping either) to its session ID, only when it belongs
- * to the current workspace.
- */
 export function readPastedWorkspaceSessionLink(
   raw: string,
   context: {

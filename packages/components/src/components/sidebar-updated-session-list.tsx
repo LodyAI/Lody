@@ -1075,9 +1075,6 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
                         </div>
                       );
                     }
-                    // A pin section moves an opener together with the Sessions it
-                    // opened when dragging the parent, while dragging a child
-                    // detaches and drags only that child row.
                     return groups.map((group) => {
                       const [rootEntry, ...childEntries] = group.nodes;
                       if (!rootEntry) return null;
@@ -1434,8 +1431,6 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
         nativeDrag
           ? (event) => {
               startSessionMentionDrag(event, { sessionId: item.id, title: item.title });
-              // Dragging a parent carries its visible children in the preview;
-              // dragging a child separates and previews only that child row.
               const groupEl = !isNestedChild
                 ? event.currentTarget.closest<HTMLElement>('[data-session-tree-group]')
                 : null;
@@ -2263,8 +2258,6 @@ function usePinnedDropGap(
     () => (enabled ? getInFlightSessionMentionDragId() : null),
     [enabled]
   );
-  // Only a top-level root closes its slot when dragged; dragging a child leaves
-  // its parent group in place.
   const sourceHere = Boolean(dragged && layout.rootSet.has(dragged));
 
   // The write landed: the row now renders in this section at the dropped index.
@@ -2442,10 +2435,6 @@ function DraggablePinnedRowSlot({ id, drag, gutter, parent, children }: PinnedRo
   );
 }
 
-/**
- * A nested child row inside a pin/focus slot: dragging it detaches only that
- * child from its parent group.
- */
 function DraggablePinnedChildRow({
   id,
   drag,
