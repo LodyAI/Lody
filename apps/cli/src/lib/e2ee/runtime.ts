@@ -38,6 +38,7 @@ import {
   LedgerPinStore,
   LocalStoreError,
   WorkspaceScope,
+  type UpgradeHalt,
 } from '@lody/e2ee-core/services';
 import { type NodeE2eeCustody, type NodeE2eeDevice } from '@lody/e2ee-core/adapters/node-custody';
 import {
@@ -127,6 +128,35 @@ const decodeOrigin = (value: string): Extract<FeedOrigin, { kind: 'retained' }> 
   };
   Result.getOrThrow(restoreVerifiedState(state));
   return { kind: 'retained', state, offset: decoded.offset };
+};
+
+/** The halt a retained origin written by a newer Lody raises (formats-v1 §4.5), or null.
+ * Such a cache is never rebuilt from the originals by this version. */
+const newerRetainedOrigin = (value: string): UpgradeHalt | null => {
+  const parsed = SavedOriginSchema.safeParse(
+    (() => {
+      try {
+        return JSON.parse(value);
+      } catch {
+        return null;
+      }
+    })()
+  );
+  if (!parsed.success) return null;
+  const head = Bytes.recordHash(unhex(parsed.data.head));
+  const genesis = Bytes.genesisHash(unhex(parsed.data.genesis));
+  const digest = Bytes.recordHash(unhex(parsed.data.digest));
+  if (Result.isFailure(head) || Result.isFailure(genesis) || Result.isFailure(digest)) return null;
+  const restored = restoreVerifiedState({
+    bytes: unhex(parsed.data.bytes),
+    genesis: genesis.success,
+    head: head.success,
+    length: parsed.data.length,
+    stateDigest: digest.success,
+  });
+  return Result.isFailure(restored) && restored.failure.code === 'upgrade-required'
+    ? { position: parsed.data.length - 1, head: head.success }
+    : null;
 };
 
 /** One machine workspace's offline owner. Opening performs only local I/O. Network
@@ -318,6 +348,12 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
   let feed: LedgerFeed['Service'];
   if (Result.isSuccess(cached)) feed = cached.success;
   else {
+    const newer = typeof cache.origin === 'string' ? newerRetainedOrigin(cache.origin) : null;
+    if (newer) {
+      yield* pins.upgradeRequired.record(newer).pipe(Effect.mapError(pinFailure));
+      yield* Effect.sync(() => options.onUpgradeRequired?.()).pipe(Effect.ignoreCause);
+      return yield* failure('upgrade-required');
+    }
     const view = yield* verifyLedgerEffect({
       anchor: genesis,
       records: originals.map((row) => row.record),

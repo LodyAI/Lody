@@ -453,6 +453,70 @@ describe('machine E2EE local runtime', () => {
     }
   });
 
+  it('halts instead of rebuilding when the retained origin was written by a newer Lody', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'cli-e2ee-retained-newer-'));
+    try {
+      const fixture = await execute(setup(directory, 66));
+      let halted = 0;
+      const open = (ingest: boolean) =>
+        execute(
+          Effect.gen(function* () {
+            const custody = yield* makeCliE2eeCustody({
+              directory: join(directory, 'machine'),
+              keyring: noKeyring,
+            });
+            const device = yield* custody.openDevice(fixture.genesis);
+            const runtime = yield* Effect.result(
+              makeCliE2eeRuntime({
+                directory: join(directory, 'runtime'),
+                workspaceId: 'workspace',
+                custody,
+                device,
+                genesisRecord: fixture.genesisRecord,
+                onUpgradeRequired: () => {
+                  halted++;
+                },
+              })
+            );
+            if (Result.isFailure(runtime)) return runtime.failure;
+            if (ingest) {
+              yield* runtime.success.ingest(page(fixture.records, 0, 64));
+              yield* runtime.success.ingest(page(fixture.records, 64));
+            }
+            return yield* runtime.success.status();
+          })
+        );
+      await open(true);
+      expect(await open(false)).toMatchObject({ length: 67 });
+      const readOrigin = () => {
+        const cache = new DatabaseSync(join(directory, 'runtime', 'history.sqlite'));
+        try {
+          return String(cache.prepare('SELECT origin FROM cache WHERE id=1').get()?.origin);
+        } finally {
+          cache.close();
+        }
+      };
+      const origin = JSON.parse(readOrigin());
+      const bytes = Buffer.from(origin.bytes, 'hex');
+      const versionAt = bytes[0] === 0x98 ? 2 : 1;
+      expect(bytes[versionAt]).toBe(7);
+      bytes[versionAt] = 8;
+      const newer = JSON.stringify({ ...origin, bytes: bytes.toString('hex') });
+      const cache = new DatabaseSync(join(directory, 'runtime', 'history.sqlite'));
+      try {
+        cache.prepare('UPDATE cache SET origin=? WHERE id=1').run(newer);
+      } finally {
+        cache.close();
+      }
+      for (let attempt = 0; attempt < 2; attempt++)
+        expect(await open(false)).toMatchObject({ code: 'upgrade-required' });
+      expect(halted).toBe(2);
+      expect(readOrigin()).toBe(newer);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it('keeps startup and reopen local while a single background history request is pending', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'cli-e2ee-host-'));
     vi.stubEnv('LODY_DATA_DIR', join(directory, 'profile'));
