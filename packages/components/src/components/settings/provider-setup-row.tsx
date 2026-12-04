@@ -1,5 +1,5 @@
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { Trans, useTranslation } from 'react-i18next';
 import { useAtomValue } from 'jotai';
@@ -218,6 +218,16 @@ export function ProviderSetupRow({
       setActionPending(null);
     }
   };
+
+  // Auth stays dormant until the UI resumes it. Opening this row is that
+  // resume, so a login completed outside Lody (terminal or the agent's own
+  // key command) can finish setup without deleting the provider.
+  const recheckedAuthRef = useRef(false);
+  useEffect(() => {
+    if (setup.status !== 'awaiting-auth' || recheckedAuthRef.current) return;
+    recheckedAuthRef.current = true;
+    void runAction('retry', onRetry);
+  }, [onRetry, setup]);
 
   // A setup row sits in the same list as a published AgentConfig row, so it
   // borrows that row's geometry exactly: the same mark, the same two-line text
