@@ -97,6 +97,20 @@ describe('native Workspace Meta in the CLI daemon', () => {
   let tempDir: string;
   let originalEnv: NodeJS.ProcessEnv;
   let presence: ReturnType<typeof bindTestPresenceApplication>;
+  /** Stops a host and returns once its process has exited, so nothing writes into a removed directory. */
+  const stopHost = async (pid: number) => {
+    process.kill(pid, 'SIGTERM');
+    const alive = () => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    while (alive()) await new Promise((resolve) => setImmediate(resolve));
+  };
+
   beforeEach(async () => {
     presence = bindTestPresenceApplication(logger());
     originalEnv = { ...process.env };
@@ -112,20 +126,7 @@ describe('native Workspace Meta in the CLI daemon', () => {
       .readFile(engine, 'utf8')
       .then((raw) => (JSON.parse(raw) as { pid: number }).pid)
       .catch(() => undefined);
-    if (pid) {
-      process.kill(pid, 'SIGTERM');
-      while (
-        (() => {
-          try {
-            process.kill(pid, 0);
-            return true;
-          } catch {
-            return false;
-          }
-        })()
-      )
-        await new Promise((resolve) => setImmediate(resolve));
-    }
+    if (pid) await stopHost(pid);
     process.env = originalEnv;
     await fs.rm(tempDir, { recursive: true, force: true });
   });
@@ -682,7 +683,7 @@ describe('native Workspace Meta in the CLI daemon', () => {
           await other.close();
           const pid = JSON.parse(await fs.readFile(path.join(otherDir, 'engine.json'), 'utf8'))
             .pid as number;
-          process.kill(pid, 'SIGTERM');
+          await stopHost(pid);
         }
       } finally {
         await onNative.destroy();
