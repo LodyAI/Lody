@@ -96,6 +96,7 @@ export interface NativeEngineDiagnostics {
   readonly hostLog: Array<{
     minutesAgo: number | null;
     event: string | null;
+    /** Logged only by hosts that closed inherited descriptors themselves; current ones log none. */
     closedDescriptors: number | null;
     hardening?: {
       coreDumpsDisabled?: boolean;
