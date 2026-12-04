@@ -17,7 +17,11 @@ export function parseMemberOffer(input: string, token?: string): E2eeMemberOffer
       !/^(?:[0-9a-f]{2})+$/.test(value.genesisRecordHex) ||
       !['email', 'link'].includes(value.mode) ||
       !Number.isSafeInteger(value.expiresAt) ||
-      value.expiresAt <= 0
+      value.expiresAt <= 0 ||
+      !Number.isSafeInteger(value.checkpointPosition) ||
+      value.checkpointPosition < 0 ||
+      value.checkpointPosition % 129 !== 0 ||
+      !hash.test(value.checkpointHash)
     )
       return null;
     return publicMemberOffer(value);
@@ -44,6 +48,8 @@ export const publicMemberOffer = (offer: E2eeMemberOffer): Omit<E2eeMemberOffer,
   token: offer.token,
   mode: offer.mode,
   expiresAt: offer.expiresAt,
+  checkpointPosition: offer.checkpointPosition,
+  checkpointHash: offer.checkpointHash,
 });
 export const memberJoinPath = (offer: E2eeMemberOffer) =>
   `/join/${offer.token}#e2ee=${encodeURIComponent(JSON.stringify(publicMemberOffer(offer)))}`;
@@ -55,6 +61,8 @@ export const sameMemberOffer = (a: E2eeMemberOffer, b: E2eeMemberOffer) =>
   a.endorser === b.endorser &&
   a.token === b.token &&
   a.mode === b.mode &&
-  a.expiresAt === b.expiresAt;
+  a.expiresAt === b.expiresAt &&
+  a.checkpointPosition === b.checkpointPosition &&
+  a.checkpointHash === b.checkpointHash;
 export const desktopMemberJoinLink = (offer: E2eeMemberOffer) =>
   `lody://invite/open?${new URLSearchParams({ memberOffer: JSON.stringify(publicMemberOffer(offer)) })}`;

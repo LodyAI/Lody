@@ -736,6 +736,8 @@ void test('the relay copy of a member invitation reaches the approving host inta
     token: '33'.repeat(32),
     mode: 'email',
     expiresAt: 9_000_000_000_000,
+    checkpointPosition: 0,
+    checkpointHash: '11'.repeat(32),
     signature: '44'.repeat(64)
   }
   const reply = {
@@ -770,7 +772,9 @@ void test('the member list stays usable when it holds an unsigned or unreadable 
     endorser: '22'.repeat(32),
     token: '33'.repeat(32),
     mode: 'email',
-    expiresAt: 9_000_000_000_000
+    expiresAt: 9_000_000_000_000,
+    checkpointPosition: 0,
+    checkpointHash: '11'.repeat(32)
   }
   const legacy = { ...offer, token: '34'.repeat(32) }
   const item = {

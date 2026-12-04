@@ -47,6 +47,7 @@ import {
   decodeRecordBody,
   hashRecordBody,
   isCheckpointPosition,
+  CHECKPOINT_INTERVAL,
 } from './records';
 
 /** Independently obtained expected endpoint. Not proof of global freshness. */
@@ -744,6 +745,32 @@ export function historicalDeviceIdentity(
       memberInstance: record.membershipId,
     })
   );
+}
+
+/**
+ * The latest checkpoint this view verified and still holds: the highest position `0` or
+ * `129·k` below its length whose record hash it retained, with that hash (the genesis
+ * hash at position `0`). Member invitations carry it (formats-v1 §18.1); it grants nothing.
+ */
+export function latestVerifiedCheckpoint(
+  view: LedgerView
+): Result.Result<{ readonly position: number; readonly hash: RecordHash }, LedgerError> {
+  const state = states.get(view);
+  if (!state) return fail('unauthorized');
+  for (
+    let position = Math.floor((view.length - 1) / CHECKPOINT_INTERVAL) * CHECKPOINT_INTERVAL;
+    position > 0;
+    position -= CHECKPOINT_INTERVAL
+  ) {
+    const hash =
+      position >= state.hashesOffset ? hashAt(state, position - state.hashesOffset) : undefined;
+    if (hash)
+      return Result.succeed({ position, hash: Result.getOrThrow(recordHash(hash.toBytes())) });
+  }
+  return Result.succeed({
+    position: 0,
+    hash: Result.getOrThrow(recordHash(view.genesis.toBytes())),
+  });
 }
 
 /** The `stateDigest` a checkpoint appended after this view's head must carry (formats-v1 §4.7, §6). */

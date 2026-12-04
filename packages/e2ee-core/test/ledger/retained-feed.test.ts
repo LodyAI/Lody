@@ -21,6 +21,7 @@ import {
   exportVerifiedState,
   restoreVerifiedState,
   hashRecordBytes,
+  latestVerifiedCheckpoint,
   ledgerStateDigest,
   epochPublicationRecord,
   signLedgerSnapshot,
@@ -487,6 +488,19 @@ describe('retained ledger feed', () => {
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
+  });
+
+  it('names the latest verified checkpoint an invitation carries, from replay and retained state', () => {
+    const f = envelopeFixture();
+    const genesis = ok(latestVerifiedCheckpoint(f.view()));
+    expect(genesis.position).toBe(0);
+    expect(genesis.hash.toBytes()).toEqual(f.context.genesis.toBytes());
+    for (let i = 0; i < 300; i++) f.append([9, [1]]);
+    const replayed = ok(latestVerifiedCheckpoint(f.view()));
+    expect(replayed.position).toBe(258);
+    expect(replayed.hash.equals(hashRecordBytes(f.records()[258]!))).toBe(true);
+    const restored = ok(restoreVerifiedState(ok(exportVerifiedState(f.view()))));
+    expect(ok(latestVerifiedCheckpoint(restored))).toEqual(replayed);
   });
 
   it('accepts a bounded suffix after a long independently verified retained origin', async () => {

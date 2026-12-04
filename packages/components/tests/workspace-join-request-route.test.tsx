@@ -85,6 +85,8 @@ describe('WorkspaceJoinRequestRoute', () => {
         token: '33'.repeat(32),
         mode: 'link',
         expiresAt: 9000000000000,
+        checkpointPosition: 0,
+        checkpointHash: '11'.repeat(32),
       };
       const next = { ...offer, workspaceId: 'team-b', token: '44'.repeat(32) };
       const props = (value: typeof offer) => ({
@@ -237,6 +239,8 @@ describe('WorkspaceJoinRequestRoute', () => {
       token: '33'.repeat(32),
       mode: 'email',
       expiresAt: 9_000_000_000_000,
+      checkpointPosition: 0,
+      checkpointHash: '11'.repeat(32),
     };
     mocks.token = offer.token;
     window.location.hash = 'e2ee=' + encodeURIComponent(JSON.stringify(offer));

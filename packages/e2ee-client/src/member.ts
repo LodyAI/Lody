@@ -4,6 +4,7 @@ import {
   Bytes,
   decodeMemberEvidence,
   encodeCbor,
+  latestVerifiedCheckpoint,
   prepareLedgerCommand,
   signVerified,
   verifySignature,
@@ -34,6 +35,13 @@ const offerFields = {
   token: hash,
   mode: z.enum(['email', 'link']),
   expiresAt: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  checkpointPosition: z
+    .number()
+    .int()
+    .min(0)
+    .max(Number.MAX_SAFE_INTEGER)
+    .refine((position) => position % 129 === 0),
+  checkpointHash: hash,
 };
 const signature = z.string().regex(/^[0-9a-f]{128}$/);
 /** An invitation as transported, joined or retained. The endorsement is optional here:
@@ -54,8 +62,8 @@ export const MemberOfferPinsSchema = z.object({
 
 const offerDomain = new TextEncoder().encode('lody-e2ee/member-offer/v1\0');
 /** Exact bytes the endorsing device signs for an invitation: every pin an approver relies
- * on (genesis, workspace, endorser, token, mode, expiry). The genesis record is checked
- * against its hash separately. */
+ * on (genesis, workspace, endorser, token, mode, expiry) and the inviter's verified
+ * checkpoint (formats-v1 §18.1). The genesis record is checked against its hash separately. */
 export function memberOfferSigningBytes(offer: Omit<E2eeMemberOffer, 'signature'>) {
   const body = ok(
     encodeCbor([
@@ -65,12 +73,26 @@ export function memberOfferSigningBytes(offer: Omit<E2eeMemberOffer, 'signature'
       fromHex(offer.token),
       offer.mode === 'email' ? 1 : 2,
       offer.expiresAt,
+      offer.checkpointPosition,
+      fromHex(offer.checkpointHash),
     ] satisfies CborValue[])
   );
   const bytes = new Uint8Array(offerDomain.length + body.length);
   bytes.set(offerDomain);
   bytes.set(body, offerDomain.length);
   return bytes;
+}
+
+/**
+ * The checkpoint fields an invitation carries: the inviter's latest verified checkpoint
+ * (formats-v1 §18.1), so a joining device knows which state the inviter vouched for.
+ */
+export function memberOfferCheckpoint(view: LedgerView) {
+  const checkpoint = ok(latestVerifiedCheckpoint(view));
+  return {
+    checkpointPosition: checkpoint.position,
+    checkpointHash: toHex(checkpoint.hash.toBytes()),
+  };
 }
 
 /** Endorse a new invitation with this device's own key; only the endorser itself signs. */

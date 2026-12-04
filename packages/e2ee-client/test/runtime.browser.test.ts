@@ -427,6 +427,13 @@ it.each(['chromium', 'webkit'] as const)(
       // Unattended email admission is disabled: both forged and genuine signed email
       // invitations refuse 'automatic' mode and wait for explicit administrator approval.
       expect(await good(page, 'memberEmailInvite')).toBe('email');
+      // A ledger shorter than one checkpoint interval vouches for its genesis (formats-v1 §18.1).
+      const pinned = (await good(page, 'memberInvitationCheckpoint')) as Record<string, unknown>;
+      expect(pinned).toEqual({
+        checkpointPosition: 0,
+        checkpointHash: pinned.genesisHash,
+        genesisHash: pinned.genesisHash,
+      });
       // Inviting the same email again re-sends the pending invitation; that is not a conflict.
       expect(await good(page, 'memberEmailReinvite')).toBe(
         await good(page, 'memberInvitationToken')

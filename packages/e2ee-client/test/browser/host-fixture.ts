@@ -2163,6 +2163,8 @@ export async function bootJoiner(accountId: string) {
     token: 'cd'.repeat(32),
     mode: 'link',
     expiresAt: FIXED_NOW + 3_600_000,
+    checkpointPosition: 0,
+    checkpointHash: offer.genesisHash,
   };
   // The application retains the derived identity offer before preparing the join.
   retainedJoin = memberPairingOffer(accountId, joinInvite);
@@ -2680,6 +2682,11 @@ export async function runtimeInvoke(action: string) {
       case 'memberInvitationToken':
         value = memberRelay.invitation!.token;
         break;
+      case 'memberInvitationCheckpoint': {
+        const { checkpointPosition, checkpointHash } = memberRelay.invitation!;
+        value = { checkpointPosition, checkpointHash, genesisHash: offer.genesisHash };
+        break;
+      }
       case 'memberEmailApplicant':
         memberRelay.item = await Effect.runPromise(memberApplicant(91, 0, memberRelay.invitation!));
         value = memberRelay.item.requestId;

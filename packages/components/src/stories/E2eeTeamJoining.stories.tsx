@@ -11,6 +11,8 @@ const offer: E2eeMemberOffer = {
   token: '33'.repeat(32),
   mode: 'email',
   expiresAt: Date.parse('2026-10-30T12:00:00Z'),
+  checkpointPosition: 0,
+  checkpointHash: '11'.repeat(32),
 };
 const request = {
   id: 'synthetic-request',

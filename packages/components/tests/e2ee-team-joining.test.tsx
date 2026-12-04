@@ -45,6 +45,8 @@ const offer: E2eeMemberOffer = {
   token: '33'.repeat(32),
   mode: 'link',
   expiresAt: 2000,
+  checkpointPosition: 258,
+  checkpointHash: '44'.repeat(32),
 };
 const application = (
   id: string,
@@ -873,6 +875,8 @@ describe('encrypted team joining', () => {
     ['token', '99'.repeat(32)],
     ['mode', 'email'],
     ['expiresAt', 3000],
+    ['checkpointPosition', 129],
+    ['checkpointHash', '99'.repeat(32)],
   ])('rejects a different %s when matching invitation pins', (key, value) => {
     const changed = { ...offer, [key]: value } as E2eeMemberOffer;
     expect(sameMemberOffer(offer, changed)).toBe(false);
@@ -903,6 +907,11 @@ describe('encrypted team joining', () => {
     { expiresAt: -1 },
     { expiresAt: 1.5 },
     { expiresAt: Number.MAX_SAFE_INTEGER + 1 },
+    { checkpointPosition: 130 },
+    { checkpointPosition: -129 },
+    { checkpointPosition: undefined },
+    { checkpointHash: 'AB'.repeat(32) },
+    { checkpointHash: undefined },
   ])('rejects invitation pins outside the protocol bounds (case %#)', (invalid) => {
     expect(parseMemberOffer(JSON.stringify({ ...offer, ...invalid }))).toBeNull();
   });

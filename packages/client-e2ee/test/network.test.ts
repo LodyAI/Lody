@@ -374,6 +374,8 @@ it('keeps the member list usable when it holds an unsigned or unreadable invitat
     token: '44'.repeat(32),
     mode: 'email',
     expiresAt: 1,
+    checkpointPosition: 0,
+    checkpointHash: hash,
   };
   const legacy = { ...offer, token: '45'.repeat(32) };
   const item = {
@@ -449,6 +451,8 @@ it('sends the endorser-signed invitation offer to the relay unchanged and keeps 
               token: '33'.repeat(32),
               mode: 'email',
               expiresAt: 2_000_000_000_000,
+              checkpointPosition: 0,
+              checkpointHash: hash,
             },
             device
           )

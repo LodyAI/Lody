@@ -97,7 +97,7 @@ import {
 } from '@lody/shared/e2ee-execution-intent';
 import type { ScheduleDocument } from '@lody/shared';
 import { encodePersonalInvitation } from './pairing';
-import { decodeMemberKeyPackage, signMemberOffer } from './member';
+import { decodeMemberKeyPackage, memberOfferCheckpoint, signMemberOffer } from './member';
 import { irohTargetDevice, makePersonalIrohRoute } from './iroh-route';
 import type { PersonalIrohEndpoint } from './platform';
 
@@ -1450,6 +1450,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
                 token: toHex(token),
                 mode,
                 expiresAt: (yield* Clock.currentTimeMillis) + 48 * 60 * 60 * 1000,
+                ...memberOfferCheckpoint(view),
               },
               device
             );

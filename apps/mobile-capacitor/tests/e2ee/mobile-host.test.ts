@@ -573,6 +573,8 @@ async function fixture() {
     token: 'cd'.repeat(32),
     mode: 'link',
     expiresAt: 9000000000000,
+    checkpointPosition: 0,
+    checkpointHash: offer.genesisHash,
   };
   /** The genesis owner signs the real AdmitMember for exactly the submitted package. */
   const admitMember = async () => {

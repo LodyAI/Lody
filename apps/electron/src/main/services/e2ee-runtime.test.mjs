@@ -218,6 +218,8 @@ void test('a different account retains its KeyPackage, joins as Member, exchange
       prepared = yield* bind(owner)
       yield* owner.host.open(workspaceId)
       offer = yield* owner.host.memberOffer(workspaceId, 'email', 9_000_000_000_000)
+      assert.equal(offer.checkpointPosition, 0)
+      assert.equal(offer.checkpointHash, offer.genesisHash)
       const member = yield* openMember()
       original = yield* member.bootstrap.prepareMemberJoin(offer)
       assert.deepEqual(yield* member.bootstrap.prepareMemberJoin(offer), original)

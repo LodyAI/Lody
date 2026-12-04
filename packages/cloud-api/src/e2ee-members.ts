@@ -13,6 +13,10 @@ export type E2eeMemberOffer = {
   token: string;
   mode: 'email' | 'link';
   expiresAt: number;
+  /** The inviter's latest verified checkpoint position: `0` or `129·k` (formats-v1 §18.1). */
+  checkpointPosition: number;
+  /** Record hash at `checkpointPosition`, lowercase hex; the genesis hash when it is `0`. */
+  checkpointHash: string;
   /** Absent on invitations created before offers were signed, and stripped from previews,
    * invitation lists and links: only a request's own `offer` carries it to approvers. */
   signature?: string;

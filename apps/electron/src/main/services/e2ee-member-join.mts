@@ -5,6 +5,7 @@ import {
   emailMemberRequestId,
   encodeMemberKeyPackage,
   MemberOfferPinsSchema,
+  memberOfferCheckpoint,
   MemberOfferSchema,
   signMemberOffer
 } from '@lody/e2ee-client/member'
@@ -303,7 +304,8 @@ export function makeDesktopMemberApprovals(input: {
           endorser: hex(input.signer.publicKey.toBytes()),
           token: randomBytes(32).toString('hex'),
           mode,
-          expiresAt
+          expiresAt,
+          ...memberOfferCheckpoint(view)
         },
         input.signer
       )
