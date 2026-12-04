@@ -190,7 +190,6 @@ describe('snapshot v7 (formats-v1 §7.1)', () => {
   });
 
   it('reports a newer snapshot or manifest version as upgrade-required, never corruption', () => {
-    // A future SnapshotV8 checkpoint may also change the field count.
     expect(code(decodeRaw((f) => (f[0] = 8)))).toBe('upgrade-required');
     expect(code(decodeRaw((f) => ((f[0] = 8), f.push(new Uint8Array(1)))))).toBe(
       'upgrade-required'

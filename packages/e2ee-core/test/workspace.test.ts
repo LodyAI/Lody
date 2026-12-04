@@ -238,7 +238,6 @@ describe('initial capability declaration', () => {
     const { Layer } = await import('effect');
     const P = await import('@lody/e2ee-core/protocol');
     const f = envelopeFixture();
-    // A freshly created workspace: only its genesis.
     const records: Uint8Array[] = [f.genesisRecord];
     const view = () =>
       ok(
@@ -314,7 +313,6 @@ describe('initial capability declaration', () => {
           expect(view().inspectState().capabilities).toEqual([1, 2]);
           const second = ok(P.decodeRecord(records[2]!)).body;
           expect(second.type === 'ordinary' && second.operation.type).toBe('admitDevice');
-          // Capability 2: at most 32 active devices per membership (the creator plus 31).
           for (let seed = 141; seed < 171; seed++)
             expect(Result.isSuccess(yield* admit(seed))).toBe(true);
           expect(view().inspectState().devices.size).toBe(32);

@@ -173,7 +173,6 @@ export class VerifiedLedger extends Context.Service<
             );
           const stop = yield* stopRead();
           if (stop !== null) {
-            // Only an upgraded client verifies the declaration at `stop` and beyond.
             if (view.length <= stop) return yield* reject('upgrade-required');
             yield* pins.upgradeRequired
               .clear()

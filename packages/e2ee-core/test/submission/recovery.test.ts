@@ -361,8 +361,6 @@ describe('durable submission', () => {
                         })
                       ),
               };
-              // The workspace already declared its initial capabilities, so setup's own
-              // record is the first one the always-conflicting remote answers.
               f.remote.append(
                 yield* signLedgerRecord(
                   ok(
@@ -514,7 +512,6 @@ describe('durable submission', () => {
               const reopened = yield* makeWorkspaceRecovery(input);
               expect((yield* reopened.setup()).outcome).toBe('Conflict');
               const updated = parseCanonical(rows.get(key)!) as Record<string, unknown>;
-              // Genesis, the initial declaration and the peer's displacing admission precede it.
               expect(updated.recordPosition).toBe(4);
               expect(updated.record).not.toEqual(original);
               conflict = false;

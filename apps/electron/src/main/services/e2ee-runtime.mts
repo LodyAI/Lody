@@ -923,7 +923,6 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
         )
         const verifiedContext = yield* Layer.buildWithScope(verifiedLayer, scope)
         const verified = Context.get(verifiedContext, VerifiedLedger)
-        // A durable upgrade stop still opens the workspace for status and verified reads.
         if (
           !pending((yield* feed.current()).view) &&
           (yield* verified.upgradeRequired()) === null
@@ -1353,7 +1352,6 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           refreshLedger: () => Effect.void
         })
         sharingOwner = sharing
-        // No outbound intent while halted after `upgrade-required` (formats-v1 §4.5).
         const signIntent = (request: E2eeIntentSigningRequest) =>
           verified.current().pipe(
             Effect.andThen(signExecutionIntent({ ...request, genesis, signer: device })),
@@ -1496,8 +1494,6 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           const saved = yield* Effect.fromResult(exportVerifiedState(state.view))
           const ownDevice = publicState.devices.get(hex(device.publicKey.toBytes()))
           const continuityPending = pending(state.view)
-          // A durable upgrade stop survives restarts; nothing is authorized meanwhile, and
-          // status describes the last verified state so the renderer shows "Update Lody".
           const stopped = (yield* verified.upgradeRequired()) ?? upgradeRequiredAt
           if (!continuityPending && stopped === undefined) yield* verified.current()
           const checked = continuityPending

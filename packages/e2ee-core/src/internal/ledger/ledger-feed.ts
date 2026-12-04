@@ -262,7 +262,6 @@ export class LedgerFeed extends Context.Service<
         }
         let retained = options.origin.kind === 'retained';
         let originResult = verifyOrigin(anchor, options.origin, budget.maxBytes);
-        // A snapshot origin of a newer format (formats-v1 §4.5) halts authorization durably.
         if (
           Result.isFailure(originResult) &&
           originResult.failure.code === 'upgrade-required' &&
@@ -659,7 +658,6 @@ export class LedgerFeed extends Context.Service<
           accept: Effect.fn('@lody/e2ee-core/LedgerFeed.accept')(function* (page, checkpoint) {
             return yield* serial.withPermit(
               accept(page, checkpoint).pipe(
-                // A genuine unsupported declaration stops authorization durably (LedgerPinStore).
                 Effect.tapError((error) =>
                   error.code === 'upgrade-required' && Option.isSome(pins)
                     ? local(

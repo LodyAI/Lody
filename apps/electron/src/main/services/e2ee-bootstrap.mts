@@ -340,7 +340,6 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
           pin.length === 1 && pin.head.equals(view.head)
             ? Effect.void
             : Effect.fail(new LocalStoreError({ store: 'LedgerPinStore', reason: 'corrupt' })),
-        // A one-record genesis ledger declares nothing this code cannot verify.
         upgradeRequired: {
           read: () => Effect.succeed(null),
           record: () =>

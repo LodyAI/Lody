@@ -253,7 +253,6 @@ describe('retained ledger feed', () => {
         f.owner.signBytes(snapshotSigningBytes(ok(encodeSnapshotCbor(body)))),
       ])
     );
-    // A future snapshot version (e.g. a SnapshotV8 checkpoint) is a newer client's format.
     const newerBody = [
       ...((ok(decodeSnapshotCbor(signed.snapshot)) as CborValue[])[0] as CborValue[]),
     ];
@@ -341,7 +340,6 @@ describe('retained ledger feed', () => {
               expect(
                 Result.isFailure(result) && 'code' in result.failure && result.failure.code
               ).toBe(variant.code);
-              // Only `upgrade-required` enters the durable authorization halt (formats-v1 §4.5).
               expect(
                 (yield* Context.get(ctx, LedgerPinStore).upgradeRequired.read()) !== null
               ).toBe(variant.code === 'upgrade-required');

@@ -98,7 +98,6 @@ export const sqliteLedgerPinStore = (options: SqliteFileOptions) =>
           throw fail('corrupt');
         return row.position;
       };
-      // Every record/clear goes through this instance, so a read once per open suffices.
       let knownStop: number | null | undefined;
       return LedgerPinStore.of({
         upgradeRequired: {

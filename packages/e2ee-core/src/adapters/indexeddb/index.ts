@@ -365,7 +365,6 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
           throw failure('LedgerPinStore', 'corrupt');
         return value;
       };
-      // Every record/clear goes through this instance, so a read once per open suffices.
       let knownStop: number | null | undefined;
       const forgetStop = Effect.sync(() => {
         knownStop = undefined;

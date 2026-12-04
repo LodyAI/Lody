@@ -92,7 +92,6 @@ describe('VerifiedLedger rollback guard over a durable pin', () => {
     const f = envelopeFixture(),
       file = pinFile(),
       before = f.view();
-    // A genuine Owner-signed declaration of capability 3, which this code does not implement.
     f.append([9, [3]]);
     const records = f.records();
     const refreshed = verifyLedger({
@@ -113,7 +112,6 @@ describe('VerifiedLedger rollback guard over a durable pin', () => {
         Effect.gen(function* () {
           const ledger = yield* open(f, file, () => source());
           expect(failure(yield* Effect.exit(ledger.current()))).toBe('upgrade-required');
-          // A host that keeps serving its last verified view is refused too.
           source = () => Effect.succeed(before);
           expect(failure(yield* Effect.exit(ledger.current()))).toBe('upgrade-required');
           expect(yield* ledger.upgradeRequired()).toBe(2);
@@ -129,7 +127,6 @@ describe('VerifiedLedger rollback guard over a durable pin', () => {
         })
       )
     );
-    // Only a view verified past the stop (an upgraded client) clears it.
     const past = envelopeFixture();
     past.append([5, past.phone.deviceId.toBytes()]);
     past.append([7, 1, new Uint8Array(32).fill(61), new Uint8Array(72).fill(62)]);

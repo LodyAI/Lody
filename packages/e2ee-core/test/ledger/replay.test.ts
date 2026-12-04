@@ -1444,7 +1444,6 @@ describe('authenticated snapshot migration reproduction', () => {
       code(Snapshots.verifyLedgerSnapshot({ ...data, snapshot: ok(encodeSnapshotCbor(root)) }))
     ).toBe('bad-signature');
     expect((ok(decodeSnapshotCbor(data.proposal.bodyBytes)) as CborValue[])[0]).toBe(7);
-    // Lower versions are unknown; higher ones are a newer client's format (formats-v1 §4.5).
     for (const version of [1, 6, 8])
       expect(
         code(

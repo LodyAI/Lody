@@ -600,7 +600,6 @@ export function authorizeMachineExecution(input: {
   if (!permissions.success.mayWriteDocument) return deny('requester-ineligible');
   const state = input.ledger.inspectState(),
     target = input.target;
-  // Allowlists: only the requester and target kinds this code knows may take part.
   const requesterKind = state.devices.get(keyId(input.signer.toBytes()))?.kind;
   if (requesterKind === undefined || !EXECUTION_REQUESTER_KINDS.has(requesterKind))
     return deny('requester-ineligible');

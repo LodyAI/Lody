@@ -404,7 +404,6 @@ describe('owner-signed complete machine sharing policies', () => {
       allowed: true,
       reason: 'team',
     });
-    // Simulate a device kind a later capability introduces, inside a genuine view.
     const asFutureKind = (device: TestDevice) => {
       const state = internalViewState(f.current()) as InternalState;
       const key = hex(device.publicKey);

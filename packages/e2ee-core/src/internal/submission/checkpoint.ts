@@ -62,7 +62,6 @@ export const appendDueCheckpoint = Effect.fnUntraced(function* <E>(
       _tag: 'DeclareCapabilities',
       capabilities: INITIAL_CAPABILITIES,
     });
-    // Only the creator can declare here; any other signer cannot write at position 1 either.
     if (Result.isSuccess(declaration)) {
       yield* settle(yield* signLedgerRecord(declaration.success, signer));
       view = yield* current();
