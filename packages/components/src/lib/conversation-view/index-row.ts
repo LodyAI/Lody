@@ -18,16 +18,32 @@ export function pickIndexInputConfig(value: unknown): TurnIndexInputConfig | und
     out.cliType = value.cliType as TurnIndexInputConfig['cliType'];
   }
   if (typeof value.agentType === 'string') out.agentType = value.agentType;
-  return {
-    ...out,
-    ...normalizeSessionTurnInputConfig({
+  let normalized: Record<string, unknown> | undefined;
+  try {
+    normalized = normalizeSessionTurnInputConfig({
       memory: value.memory,
       agentRoleId: value.agentRoleId,
       agentRoleRevision: value.agentRoleRevision,
       agentRoleSnapshot: value.agentRoleSnapshot,
       mcpServerIds: value.mcpServerIds,
       configOptionValues: value.configOptionValues,
-    }),
+    }) as Record<string, unknown> | undefined;
+  } catch {
+    try {
+      normalized = normalizeSessionTurnInputConfig({
+        agentRoleId: value.agentRoleId,
+        agentRoleRevision: value.agentRoleRevision,
+        agentRoleSnapshot: value.agentRoleSnapshot,
+        mcpServerIds: value.mcpServerIds,
+        configOptionValues: value.configOptionValues,
+      }) as Record<string, unknown> | undefined;
+    } catch {
+      normalized = undefined;
+    }
+  }
+  return {
+    ...out,
+    ...normalized,
   };
 }
 

@@ -1,5 +1,8 @@
 import { z } from 'zod';
-import { PermissionOutcomeSchema } from '../message-schemas';
+import { automationOriginSchema } from '../automations/contracts';
+import { MemoryBindingSchema } from '../memory-provider';
+import { normalizeSessionTurnInputConfig, PermissionOutcomeSchema } from '../message-schemas';
+import { decodeE2eeIntentRecord, E2EE_INTENT_KIND } from '../e2ee-execution-intent';
 import type { PermissionOutcome } from '../message';
 import type { SessionEntry } from './domain';
 
@@ -204,7 +207,8 @@ export function collectPendingPermissionRequestIds(entry: unknown): string[] {
  */
 export function applyRoostPermissionResponses<T>(
   entry: T,
-  permissionResponses: readonly RoostPermissionResponseRecord[]
+  permissionResponses: readonly RoostPermissionResponseRecord[],
+  options?: { readonly requireE2eeIntent?: boolean }
 ): T {
   if (
     !permissionResponses.length ||
@@ -222,6 +226,10 @@ export function applyRoostPermissionResponses<T>(
     if (earliestByRequest.has(response.requestId)) continue;
     const parsed = PermissionOutcomeSchema.safeParse(response.outcome);
     if (!parsed.success) continue;
+    if (options?.requireE2eeIntent) {
+      const intent = decodeE2eeIntentRecord((parsed.data as { e2eeIntent?: unknown }).e2eeIntent);
+      if (!intent || intent.kind !== E2EE_INTENT_KIND.permissionResponse) continue;
+    }
     earliestByRequest.set(response.requestId, parsed.data as PermissionOutcome);
   }
   if (!earliestByRequest.size) return entry;
@@ -295,6 +303,15 @@ export function projectRoostEntry(
       if (typeof next.timestamp !== 'string') {
         throw new Error('Roost state record has no timestamp');
       }
+      if (
+        next.items !== undefined &&
+        (!Array.isArray(next.items) || !next.items.every(isPlainObject))
+      ) {
+        throw new Error('Roost state record has invalid items');
+      }
+      if (!isValidRoostDispatchScalars(next)) {
+        throw new Error('Roost state record has invalid scalar fields');
+      }
       projected = next;
       break;
     } catch (error) {
@@ -307,6 +324,82 @@ export function projectRoostEntry(
     : projected;
 }
 
+const VALID_ROOST_TURN_ROLES = new Set(['user', 'assistant', 'system']);
+const VALID_ROOST_TURN_STATUSES = new Set([
+  'prepared',
+  'pending',
+  'pending_apply',
+  'delivery_unknown',
+  'seen',
+  'processing',
+  'handled',
+  'failed',
+  'canceled',
+]);
+
+export function isValidRoostBusinessId(businessId: unknown): businessId is string {
+  return typeof businessId === 'string' && businessId.length > 0 && businessId.trim() === businessId;
+}
+
+export function isValidRoostPrimaryContent(
+  value: unknown,
+  businessId?: unknown
+): value is Record<string, unknown> {
+  if (businessId !== undefined && !isValidRoostBusinessId(businessId)) return false;
+  return (
+    isPlainObject(value) &&
+    typeof value.role === 'string' &&
+    VALID_ROOST_TURN_ROLES.has(value.role) &&
+    typeof value.timestamp === 'string'
+  );
+}
+
+export function jsonStringifyRoostSafe(value: unknown): string {
+  return JSON.stringify(value, (_key, item) =>
+    typeof item === 'bigint' ? { integer: item.toString() } : item
+  );
+}
+
+export function isValidRoostDispatchScalars(value: Record<string, unknown>): boolean {
+  if (
+    value.status !== undefined &&
+    (typeof value.status !== 'string' || !VALID_ROOST_TURN_STATUSES.has(value.status))
+  ) {
+    return false;
+  }
+  if (value.read !== undefined && typeof value.read !== 'boolean') return false;
+  if (value.userTurnId !== undefined && typeof value.userTurnId !== 'string') return false;
+  if (
+    value.endedAt !== undefined &&
+    (typeof value.endedAt !== 'number' || !Number.isFinite(value.endedAt))
+  ) {
+    return false;
+  }
+  if (
+    value.startedAt !== undefined &&
+    (typeof value.startedAt !== 'number' || !Number.isFinite(value.startedAt))
+  ) {
+    return false;
+  }
+  if (
+    value.permissionWaitMs !== undefined &&
+    (typeof value.permissionWaitMs !== 'number' || !Number.isFinite(value.permissionWaitMs))
+  ) {
+    return false;
+  }
+  if (value.finished !== undefined && typeof value.finished !== 'boolean') return false;
+  if (value.acpTurnId !== undefined && typeof value.acpTurnId !== 'string') return false;
+  if (
+    value.cancellationReason !== undefined &&
+    value.cancellationReason !== 'user_stop' &&
+    value.cancellationReason !== 'machine_update'
+  ) {
+    return false;
+  }
+  if (value.sendStatus !== undefined && value.sendStatus !== 'timeout') return false;
+  return true;
+}
+
 export function normalizeRoostSessionEntry(businessId: string, value: unknown): SessionEntry {
   if (!isPlainObject(value)) {
     throw new Error(`Invalid Roost history projection: ${businessId} content must be an object`);
@@ -317,16 +410,54 @@ export function normalizeRoostSessionEntry(businessId: string, value: unknown): 
   if (typeof value.timestamp !== 'string') {
     throw new Error(`Invalid Roost history projection: ${businessId} has no timestamp`);
   }
-  const items = Array.isArray(value.items) ? [...value.items] : undefined;
+  const items = Array.isArray(value.items) ? value.items.filter(isPlainObject) : undefined;
   const fileDiff = Array.isArray(value.fileDiff) ? [...value.fileDiff] : [];
-  return {
+  const normalized: Record<string, unknown> = {
     ...value,
     id: businessId,
     role: value.role,
     timestamp: value.timestamp,
-    ...(items ? { items } : {}),
     fileDiff,
-  } as SessionEntry;
+  };
+  if (items) normalized.items = items;
+  else delete normalized.items;
+  delete normalized.__lody_roost_clear_fields_v1;
+  if (normalized.inputConfig !== undefined) {
+    try {
+      normalizeSessionTurnInputConfig(normalized.inputConfig);
+    } catch {
+      if (isPlainObject(normalized.inputConfig)) {
+        const sanitized: Record<string, unknown> = { ...normalized.inputConfig };
+        if (
+          sanitized.memory !== undefined &&
+          !MemoryBindingSchema.safeParse(sanitized.memory).success
+        ) {
+          delete sanitized.memory;
+        }
+        if (
+          sanitized._lodyAutomation !== undefined &&
+          !automationOriginSchema.safeParse(sanitized._lodyAutomation).success
+        ) {
+          delete sanitized._lodyAutomation;
+        }
+        try {
+          normalizeSessionTurnInputConfig(sanitized);
+          normalized.inputConfig = sanitized;
+        } catch {
+          delete sanitized.inputBlocks;
+          try {
+            normalizeSessionTurnInputConfig(sanitized);
+            normalized.inputConfig = sanitized;
+          } catch {
+            delete normalized.inputConfig;
+          }
+        }
+      } else {
+        delete normalized.inputConfig;
+      }
+    }
+  }
+  return normalized as SessionEntry;
 }
 
 export function stripMutableUserTurnFields(value: unknown): unknown {

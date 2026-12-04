@@ -8,6 +8,7 @@ import { TestClock } from 'effect/testing';
 import { signLedgerSnapshot } from '@lody/e2ee-core/protocol';
 import { envelopeFixture } from '../../e2ee-core/test/keys/fixture';
 import { assertPersonalAdmission, verifyPersonalHistory } from '../src/admission';
+import { captureOpen, captureSeal } from '../src/runtime-input';
 import {
   encodePersonalInvitation,
   verifyPersonalApproval,
@@ -581,5 +582,61 @@ describe('vault replacement resilience under per-workspace access loss', () => {
     );
     expect(Result.isFailure(abandonFailed)).toBe(true);
     expect(abandonCalledOn503).toBe(0);
+  });
+
+  it('admits roost update_batch rooms and rejects roost snapshot contexts in runtime-input', () => {
+    const updateContext = {
+      protocol: 'loro-streams-crdt-payload-protection' as const,
+      version: 2 as const,
+      kind: 'update_batch' as const,
+    };
+    const snapshotContext = {
+      protocol: 'loro-streams-crdt-payload-protection' as const,
+      version: 2 as const,
+      kind: 'snapshot' as const,
+    };
+    const roostRoom = { kind: 'roost' as const, streamId: 'ws-1:sh:sess-1' };
+
+    const validSeal = captureSeal({
+      epoch: 0,
+      room: roostRoom,
+      context: updateContext,
+      plaintext: Uint8Array.of(1, 2, 3),
+      additionalData: Uint8Array.of(4),
+    });
+    expect(Result.isSuccess(validSeal)).toBe(true);
+
+    const validOpen = captureOpen({
+      room: roostRoom,
+      context: updateContext,
+      header: Uint8Array.of(3),
+      sealed: Uint8Array.of(1, 2, 3),
+      additionalData: Uint8Array.of(4),
+    });
+    expect(Result.isSuccess(validOpen)).toBe(true);
+
+    expect(
+      Result.isFailure(
+        captureSeal({
+          epoch: 0,
+          room: roostRoom,
+          context: snapshotContext,
+          plaintext: Uint8Array.of(1, 2, 3),
+          additionalData: Uint8Array.of(4),
+        })
+      )
+    ).toBe(true);
+
+    expect(
+      Result.isFailure(
+        captureOpen({
+          room: roostRoom,
+          context: snapshotContext,
+          header: Uint8Array.of(4),
+          sealed: Uint8Array.of(1, 2, 3),
+          additionalData: Uint8Array.of(4),
+        })
+      )
+    ).toBe(true);
   });
 });

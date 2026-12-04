@@ -953,51 +953,20 @@ describe('Production Roost history semantics', () => {
       await source.close();
     }
   });
-  it('routes encrypted remote owner reads and input acceptance through the feature channel', async () => {
-    const ledger = envelopeFixture(1);
-    const workspaceId = 'test-workspace';
+  it('rejects encrypted Roost history RPC via command history factory fail-closed', async () => {
     const machineId = 'fixture-machine';
-    const requesterDevice = Buffer.from(ledger.owner.raw).toString('hex');
-    const owner = await coldHistoryHandlerFixture(1, {
-      machineId,
-      resolveVerifiedExecutionOriginal: makeVerifiedExecutionIntent({
-        workspaceId,
-        genesis: ledger.context.genesis,
-        selfDevice: Buffer.from(ledger.phone.raw).toString('hex'),
-        ledger: ledger.ledger,
-        refreshLedger: Effect.void,
-        isClosed: () => false,
-        readIncoming: () => Effect.succeed(null),
-        openDispatch: () => Effect.die('unexpected dispatch'),
-      }),
-    });
+    const owner = await coldHistoryHandlerFixture(1, { machineId });
     const doc = [...owner.docs.values()][0]!;
     await owner.ready(doc.sessionId);
     await owner.repo.upsertDocMeta(getMachineRoomId(machineId), {
       id: machineId,
-      protocolCapabilities: { ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES, e2eeRoostHistory: 1 },
+      protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
     });
-    const context = {
-      requestId: 'verified-request',
-      requesterDevice,
-      expiresAt: Number.MAX_SAFE_INTEGER,
-      signal: new AbortController().signal,
-      authority: { signal: new AbortController().signal, isCurrent: () => true },
-      requester: { accountId: 'test-user', executionUserId: 'test-user' },
-    };
     const manager = {
       repo: owner.repo,
       isEncryptedWorkspace: () => true,
-      requestEncryptedFeature: async (
-        request: import('@lody/shared/local-machine-rpc').LocalMachineRpcRequest
-      ) => {
-        if (request.method === 'session/history-write')
-          return owner.handler.handleLocalMachineRpc(request, context.signal, context);
-        if (request.method !== 'session/history-read') throw new Error('unexpected owner request');
-        return {
-          ok: true,
-          result: await owner.rpc.readSessionHistoryForRpc(doc.sessionId, request.params.query),
-        };
+      requestEncryptedFeature: async () => {
+        throw new Error('unexpected encrypted feature RPC');
       },
     };
     const factory = createCommandSessionHistoryFactory(
@@ -1009,53 +978,11 @@ describe('Production Roost history semantics', () => {
       }
     );
     const route = routeRemoteOwnedSessionHistory('remote', factory);
-    const remote = await route(doc, await doc.getMetaState());
     try {
-      const entry = {
-        ...nativeUser('signed-turn'),
-        inputConfig: { prompt: 'signed content', cliType: 'builtin', agentType: 'codex' },
-      };
-      const signature = await Effect.runPromise(
-        signExecutionIntent({
-          kind: E2EE_INTENT_KIND.memberInput,
-          genesis: ledger.context.genesis,
-          workspaceId,
-          targetMachineId: machineId,
-          scope: doc.sessionId,
-          messageId: entry.id,
-          contentDigest: Buffer.from(turnExecutionDigest(entry)!, 'hex'),
-          signer: ledger.owner.signer,
-        })
-      );
-      entry.e2eeIntent = encodeE2eeIntentRecord({
-        kind: E2EE_INTENT_KIND.memberInput,
-        signer: ledger.owner.raw,
-        signature: signature.toBytes(),
-      });
-      await expect(
-        remote.inputAcceptance!.accept({
-          ...entry,
-          inputConfig: { ...entry.inputConfig, prompt: 'altered' },
-        })
-      ).rejects.toThrow();
-      expect(await remote.readTurn(entry.id)).toMatchObject({ state: 'missing' });
-      await expect(remote.inputAcceptance!.accept(entry)).resolves.toMatchObject({
-        status: 'accepted',
-        turnId: entry.id,
-      });
-      await expect(remote.readTurn(entry.id)).resolves.toMatchObject({
-        state: 'ready',
-        turn: { id: entry.id, e2eeIntent: entry.e2eeIntent },
-      });
-      await owner.repo.upsertDocMeta(getMachineRoomId(machineId), {
-        id: machineId,
-        protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
-      });
       await expect(route(doc, await doc.getMetaState())).rejects.toThrow(
-        'Update the owner machine'
+        'Encrypted Roost history RPC is unavailable'
       );
     } finally {
-      await remote.dispose();
       await owner.close();
     }
   });

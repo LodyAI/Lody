@@ -1071,6 +1071,68 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
     }
   });
 
+  it('surfaces fast-settling and previously latched encrypted Roost drain failures from cleanUp', async () => {
+    const makeEncryptedManager = () =>
+      new LoroDocumentManager({
+        repo: { destroy: async () => {} } as unknown as LoroDocumentManager['repo'],
+        workspaceId: 'cleanup-encrypted-roost' as WorkspaceId,
+        userId: 'user-1',
+        metaSub: createMetaSubscription(),
+        logger: createSilentLogger(),
+        initialTransportStatus: 'connected',
+        initialMetaSyncPromise: Promise.resolve(true),
+        initialMetaSyncCompleted: true,
+        encryptedWorkspace: {
+          bucketId: () => 'lody-ec',
+          close: async () => {},
+        } as never,
+      });
+
+    // Path A: sync.close() rejects immediately before catalogSync.close() resolves.
+    const fastFailManager = makeEncryptedManager();
+    const releaseCatalog = Promise.withResolvers<void>();
+    Object.assign(fastFailManager, {
+      catalogSync: {
+        close: async () => {
+          await releaseCatalog.promise;
+        },
+      },
+      roostCloudHistory: {
+        sync: {
+          close: async () => {
+            throw new Error('fast-roost-drain-failure');
+          },
+        },
+        pending: new Map(),
+        unsubscribe: () => {},
+      },
+    });
+    const fastCleanup = fastFailManager.cleanUp();
+    await Promise.resolve();
+    await Promise.resolve();
+    releaseCatalog.resolve();
+    await expect(fastCleanup).rejects.toThrow(/Roost cloud history drain/);
+
+    // Path B: prior pauseRoostCloudHistory() fails drain, then cleanUp() runs later.
+    const priorFailManager = makeEncryptedManager();
+    Object.assign(priorFailManager, {
+      roostCloudHistory: {
+        sync: {
+          pendingWork: () => [],
+          close: async () => {
+            throw new Error('prior-pause-drain-failure');
+          },
+        },
+        pending: new Map(),
+        unsubscribe: () => {},
+      },
+    });
+    await (
+      priorFailManager as unknown as { pauseRoostCloudHistory: () => Promise<void> }
+    ).pauseRoostCloudHistory();
+    await expect(priorFailManager.cleanUp()).rejects.toThrow(/Roost cloud history drain/);
+  });
+
   it('reports the presence release timeout retained inside the Effect cause', async () => {
     const manager = new LoroDocumentManager({
       repo: { destroy: async () => {} } as unknown as LoroDocumentManager['repo'],
@@ -2333,6 +2395,532 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
       expect(encryptedManager.getRoostRemoteReadSync()).toBeUndefined();
     } finally {
       await encryptedManager.cleanUp({ fast: true });
+    }
+  });
+
+  it('resumes encrypted Roost after transient rooms pause errors while keeping unconfirmed handle fences latched across cleanUp retries and deferring encryptedWorkspace.close()', async () => {
+    const { RoostSyncDrainIncompleteError } = await import('../src/session/roost-streams-sync');
+    const makeManager = (overrides?: {
+      onClose?: () => Promise<void>;
+      onStopRpc?: () => Promise<void>;
+      remoteStreamsAttached?: boolean;
+      drainBudgetMs?: number;
+    }) => {
+      const manager = new LoroDocumentManager({
+        repo: { destroy: async () => {} } as unknown as LoroDocumentManager['repo'],
+        workspaceId: 'ws-e2ee-roost-fence' as WorkspaceId,
+        userId: 'user-1',
+        metaSub: createMetaSubscription(),
+        logger: createSilentLogger(),
+        initialTransportStatus: 'connected',
+        initialMetaSyncPromise: Promise.resolve(true),
+        initialMetaSyncCompleted: true,
+        remoteStreamsAttached: overrides?.remoteStreamsAttached ?? true,
+        encryptedWorkspace: {
+          bucketId: () => 'lody-ec',
+          repositoryDirectory: '/tmp/synthetic-e2ee-repo',
+          resolveRoostProvider: () => ({}) as never,
+          close: async () => {
+            await overrides?.onClose?.();
+          },
+          stopRpc: async () => {
+            await overrides?.onStopRpc?.();
+          },
+        } as never,
+      });
+      if (overrides?.drainBudgetMs !== undefined) {
+        Object.assign(manager, { roostCloudHistoryDrainBudgetMs: overrides.drainBudgetMs });
+      }
+      return manager;
+    };
+
+    let transientWorkspaceClosed = 0;
+    let transientResumed = 0;
+    const transientManager = makeManager({
+      onClose: async () => {
+        transientWorkspaceClosed += 1;
+      },
+    });
+    Object.assign(transientManager, {
+      roostCloudHistoryMachineId: 'machine-1',
+      remoteStreamsConfig: {
+        streamsBaseUrl: 'https://streams.invalid',
+        bucketId: 'lody-ec',
+        shardHostSuffix: undefined,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok-1'),
+      },
+      roostCloudHistory: {
+        sync: {
+          pendingWork: () => new Map(),
+          close: async () => {
+            throw new RoostSyncDrainIncompleteError(['rooms']);
+          },
+        },
+        createSync: () => {
+          transientResumed += 1;
+          return {
+            pendingWork: () => new Map(),
+            close: async () => {},
+          };
+        },
+        createRemoteReadSync: () => ({
+          close: async () => {},
+        }),
+        pending: new Map(),
+        unsubscribe: () => {},
+      },
+    });
+    await (
+      transientManager as unknown as { pauseRoostCloudHistory: () => Promise<void> }
+    ).pauseRoostCloudHistory();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(transientResumed).toBe(1);
+    await transientManager.cleanUp();
+    expect(transientWorkspaceClosed).toBe(1);
+
+    let handleFailWorkspaceClosed = 0;
+    let handleFailStopRpc = 0;
+    let handleFailResumed = 0;
+    const handleFailManager = makeManager({
+      onClose: async () => {
+        handleFailWorkspaceClosed += 1;
+      },
+      onStopRpc: async () => {
+        handleFailStopRpc += 1;
+      },
+    });
+    Object.assign(handleFailManager, {
+      roostCloudHistoryMachineId: 'machine-1',
+      remoteStreamsConfig: {
+        streamsBaseUrl: 'https://streams.invalid',
+        bucketId: 'lody-ec',
+        shardHostSuffix: undefined,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok-2'),
+      },
+      roostCloudHistory: {
+        sync: {
+          pendingWork: () => new Map(),
+          close: async () => {
+            throw new RoostSyncDrainIncompleteError(['lease-release']);
+          },
+        },
+        createSync: () => {
+          handleFailResumed += 1;
+          return { close: async () => {} };
+        },
+        pending: new Map(),
+        unsubscribe: () => {},
+      },
+    });
+    await (
+      handleFailManager as unknown as { pauseRoostCloudHistory: () => Promise<void> }
+    ).pauseRoostCloudHistory();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(handleFailResumed).toBe(0);
+    await expect(handleFailManager.cleanUp()).rejects.toThrow(/Roost cloud history drain/);
+    expect(handleFailStopRpc).toBe(1);
+    expect(handleFailWorkspaceClosed).toBe(0);
+    await expect(handleFailManager.cleanUp()).rejects.toThrow(/Roost cloud history drain/);
+    expect(handleFailWorkspaceClosed).toBe(0);
+
+    let auxReportClosed = 0;
+    const auxReportManager = makeManager({
+      onClose: async () => {
+        auxReportClosed += 1;
+      },
+    });
+    Object.assign(auxReportManager, {
+      remoteStreamsConfig: {
+        streamsBaseUrl: 'https://streams.invalid',
+        bucketId: 'lody-ec',
+        shardHostSuffix: undefined,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok-aux'),
+      },
+    });
+    const directConfig = await auxReportManager.resolveEncryptedRoostDirectWriteConfig();
+    directConfig.reportDrainFailure?.(new RoostSyncDrainIncompleteError(['lease-release']));
+    await expect(auxReportManager.cleanUp()).rejects.toThrow(/Roost cloud history drain/);
+    expect(auxReportClosed).toBe(0);
+    await expect(auxReportManager.cleanUp()).rejects.toThrow(/Roost cloud history drain/);
+    expect(auxReportClosed).toBe(0);
+
+    const unsettledGate = Promise.withResolvers<void>();
+    let unsettledClosed = 0;
+    let unsettledStopRpc = 0;
+    const unsettledOkManager = makeManager({
+      drainBudgetMs: 0,
+      onClose: async () => {
+        unsettledClosed += 1;
+      },
+      onStopRpc: async () => {
+        unsettledStopRpc += 1;
+      },
+    });
+    Object.assign(unsettledOkManager, {
+      roostCloudHistory: {
+        sync: { close: () => unsettledGate.promise },
+        pending: new Map(),
+        unsubscribe: () => {},
+      },
+    });
+    await expect(unsettledOkManager.cleanUp()).rejects.toThrow(/Roost cloud history drain/);
+    expect(unsettledStopRpc).toBe(1);
+    expect(unsettledClosed).toBe(0);
+    await expect(unsettledOkManager.cleanUp()).rejects.toThrow(/Roost cloud history drain/);
+    expect(unsettledClosed).toBe(0);
+    unsettledGate.resolve();
+    await vi.waitFor(() => {
+      expect(unsettledClosed).toBe(1);
+    });
+    await unsettledOkManager.cleanUp();
+    expect(unsettledClosed).toBe(2);
+
+    const unsettledFailGate = Promise.withResolvers<void>();
+    let unsettledFailClosed = 0;
+    const unsettledFailManager = makeManager({
+      drainBudgetMs: 0,
+      onClose: async () => {
+        unsettledFailClosed += 1;
+      },
+    });
+    Object.assign(unsettledFailManager, {
+      roostCloudHistory: {
+        sync: { close: () => unsettledFailGate.promise },
+        pending: new Map(),
+        unsubscribe: () => {},
+      },
+    });
+    await expect(unsettledFailManager.cleanUp()).rejects.toThrow(/Roost cloud history drain/);
+    expect(unsettledFailClosed).toBe(0);
+    unsettledFailGate.reject(new RoostSyncDrainIncompleteError(['lease-release']));
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(unsettledFailClosed).toBe(0);
+    await expect(unsettledFailManager.cleanUp()).rejects.toThrow(/Roost cloud history drain/);
+    expect(unsettledFailClosed).toBe(0);
+
+    let sessionFailClosed = 0;
+    let sessionFailStopRpc = 0;
+    const sessionFailManager = makeManager({
+      onClose: async () => {
+        sessionFailClosed += 1;
+      },
+      onStopRpc: async () => {
+        sessionFailStopRpc += 1;
+      },
+    });
+    let failBackendDestroy = true;
+    let activeRoostBackend: { kind: 'roost' } | null = { kind: 'roost' };
+    (
+      sessionFailManager as unknown as {
+        sessions: Map<
+          SessionId,
+          {
+            historyBackend: string;
+            getSessionBackend: () => { kind: 'roost' } | null;
+            destroy: () => Promise<void>;
+          }
+        >;
+      }
+    ).sessions.set('sess-roost-fail' as SessionId, {
+      historyBackend: 'roost',
+      getSessionBackend: () => activeRoostBackend,
+      destroy: async () => {
+        if (failBackendDestroy) {
+          throw new Error('roost owner lease failed');
+        }
+        activeRoostBackend = null;
+      },
+    });
+    await expect(sessionFailManager.cleanUp()).rejects.toThrow(/Session sess-roost-fail/);
+    expect(sessionFailStopRpc).toBe(1);
+    expect(sessionFailClosed).toBe(0);
+    // Unconfirmed Roost backend disposal latches fail-closed across retries so leaseE2eeIdentity is never released early.
+    failBackendDestroy = false;
+    await expect(sessionFailManager.cleanUp()).rejects.toThrow(/Roost cloud history drain/);
+    expect(sessionFailClosed).toBe(0);
+
+    let postDisposeFailClosed = 0;
+    const postDisposeManager = makeManager({
+      onClose: async () => {
+        postDisposeFailClosed += 1;
+      },
+    });
+    let postDisposeBackend: { kind: 'roost' } | null = { kind: 'roost' };
+    (
+      postDisposeManager as unknown as {
+        sessions: Map<
+          SessionId,
+          {
+            historyBackend: string;
+            getSessionBackend: () => { kind: 'roost' } | null;
+            destroy: () => Promise<void>;
+          }
+        >;
+      }
+    ).sessions.set('sess-roost-unload-busy' as SessionId, {
+      historyBackend: 'roost',
+      getSessionBackend: () => postDisposeBackend,
+      destroy: async () => {
+        postDisposeBackend = null;
+        throw new Error('ResourceBusyError: Loro room still held');
+      },
+    });
+    await expect(postDisposeManager.cleanUp()).rejects.toThrow(/Session sess-roost-unload-busy/);
+    expect(postDisposeFailClosed).toBe(1);
+
+    let transientReadClosed = 0;
+    const transientReadGate = Promise.withResolvers<void>();
+    const transientReadManager = makeManager({
+      onClose: async () => {
+        transientReadClosed += 1;
+      },
+    });
+    Object.assign(transientReadManager, { roostCloudHistoryDrainBudgetMs: 15 });
+    const trackedOp = (
+      transientReadManager as unknown as {
+        trackTransientSessionOp: <T>(op: () => Promise<T>) => Promise<T>;
+      }
+    ).trackTransientSessionOp(async () => {
+      await transientReadGate.promise;
+    });
+    await expect(transientReadManager.cleanUp()).rejects.toThrow(/Transient session reads/);
+    expect(transientReadClosed).toBe(0);
+    await expect(
+      transientReadManager.getOrCreateSessionDoc('sess-after-cleanup' as SessionId)
+    ).rejects.toThrow(/closing/i);
+    await expect(
+      transientReadManager.getSessionHistorySnapshot('sess-after-cleanup' as SessionId)
+    ).rejects.toThrow(/closing/i);
+    transientReadGate.resolve();
+    await trackedOp;
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(transientReadClosed).toBe(1);
+
+    // Recoverable slow native lease-release timeout holds encryptedWorkspace until releaseSettled resolves true.
+    let recoverableClosed = 0;
+    const releaseSettledGate = Promise.withResolvers<boolean>();
+    const recoverableManager = makeManager({
+      drainBudgetMs: 100,
+      onClose: async () => {
+        recoverableClosed += 1;
+      },
+    });
+    Object.assign(recoverableManager, {
+      roostCloudHistory: {
+        sync: {
+          close: () =>
+            Promise.reject(
+              new RoostSyncDrainIncompleteError(['lease-release'], undefined, {
+                releaseSettled: releaseSettledGate.promise,
+              })
+            ),
+        },
+        pending: new Map(),
+        unsubscribe: () => {},
+      },
+    });
+    await expect(recoverableManager.cleanUp()).rejects.toThrow(/Roost cloud history drain/);
+    expect(recoverableClosed).toBe(0);
+    releaseSettledGate.resolve(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(recoverableClosed).toBe(1);
+
+    // createSessionBackend refuses destroyed SessionDocuments and deduplicates disposal when destroyed mid-creation.
+    const { createSessionBackend, disposeSessionBackend } =
+      await import('../src/session/session-backend');
+    await expect(
+      createSessionBackend({
+        sessionId: 'sess-destroyed-backend' as SessionId,
+        isDestroyed: true,
+      } as never)
+    ).rejects.toThrow(/destroyed/i);
+
+    let disposeCalls = 0;
+    const factoryGate = Promise.withResolvers<void>();
+    const racingDoc = {
+      sessionId: 'sess-destroy-race' as SessionId,
+      isDestroyed: false,
+      historyBackendFactory: async () => {
+        await factoryGate.promise;
+        return {
+          kind: 'roost' as const,
+          dispose: async () => {
+            disposeCalls += 1;
+          },
+        };
+      },
+    };
+    const createPromise = createSessionBackend(racingDoc as never, { historyBackend: 'roost' });
+    await Promise.resolve();
+    racingDoc.isDestroyed = true;
+    const disposePromise = disposeSessionBackend(racingDoc as never);
+    factoryGate.resolve();
+    await expect(createPromise).rejects.toThrow(/destroyed/i);
+    await disposePromise;
+    expect(disposeCalls).toBe(1);
+
+    // Recoverable releaseSettled that already resolved true before cleanUp finishes still closes encryptedWorkspace.
+    let alreadySettledClosed = 0;
+    const alreadySettledManager = makeManager({
+      drainBudgetMs: 100,
+      onClose: async () => {
+        alreadySettledClosed += 1;
+      },
+    });
+    Object.assign(alreadySettledManager, {
+      roostCloudHistory: {
+        sync: {
+          close: () =>
+            Promise.reject(
+              new RoostSyncDrainIncompleteError(['lease-release'], undefined, {
+                releaseSettled: Promise.resolve(true),
+              })
+            ),
+        },
+        pending: new Map(),
+        unsubscribe: () => {},
+      },
+    });
+    await alreadySettledManager.cleanUp();
+    expect(alreadySettledClosed).toBe(1);
+
+    // Recoverable releaseSettled that resolves true before pauseRoostCloudHistory resumes sync without stranding it.
+    let resumedSyncCount = 0;
+    const pauseRecoveryManager = makeManager({
+      drainBudgetMs: 100,
+      onClose: async () => {},
+    });
+    Object.assign(pauseRecoveryManager, {
+      roostCloudHistoryMachineId: 'machine-pause-recovery',
+      remoteStreamsConfig: {
+        streamsBaseUrl: 'https://streams.invalid',
+        bucketId: 'lody-ec',
+        shardHostSuffix: undefined,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok-pause-recovery'),
+      },
+      roostCloudHistory: {
+        sync: {
+          pendingWork: () => new Map(),
+          close: () =>
+            Promise.reject(
+              new RoostSyncDrainIncompleteError(['lease-release'], undefined, {
+                releaseSettled: Promise.resolve(true),
+              })
+            ),
+        },
+        pending: new Map(),
+        unsubscribe: () => {},
+        createSync: () => {
+          resumedSyncCount += 1;
+          return {
+            enqueue: () => {},
+            remove: () => {},
+            close: async () => {},
+          };
+        },
+      },
+    });
+    try {
+      await (
+        pauseRecoveryManager as unknown as { pauseRoostCloudHistory: () => Promise<void> }
+      ).pauseRoostCloudHistory();
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      expect(resumedSyncCount).toBe(1);
+    } finally {
+      await pauseRecoveryManager.cleanUp({ fast: true });
+    }
+  });
+
+  it('wakes encrypted Roost sync and remote-read sync on subscribeEpochReady and unsubscribes on cleanUp', async () => {
+    const workspaceId = 'ws-e2ee-epoch-wake' as WorkspaceId;
+    const machineId = 'machine-epoch-wake' as MachineId;
+    const epochListeners = new Set<() => void>();
+    let unsubscribed = false;
+
+    const { RoostStreamsSyncLegacy } = await import('../src/session/roost-streams-sync');
+    const { RoostRemoteReadSyncLegacy } = await import('../src/session/roost-remote-read-sync');
+    const syncNudgeSpy = vi
+      .spyOn(RoostStreamsSyncLegacy.prototype, 'nudgeOnline')
+      .mockImplementation(() => {});
+    const remoteNudgeSpy = vi
+      .spyOn(RoostRemoteReadSyncLegacy.prototype, 'nudgeOnline')
+      .mockImplementation(() => {});
+    const syncCloseSpy = vi
+      .spyOn(RoostStreamsSyncLegacy.prototype, 'close')
+      .mockResolvedValue(undefined);
+    const remoteCloseSpy = vi
+      .spyOn(RoostRemoteReadSyncLegacy.prototype, 'close')
+      .mockResolvedValue(undefined);
+
+    const manager = new LoroDocumentManager({
+      repo: {
+        destroy: async () => {},
+        observeDocs: () => ({ snapshot: [], unsubscribe: () => {} }),
+        listDocSync: () => [],
+      } as unknown as LoroDocumentManager['repo'],
+      workspaceId,
+      userId: 'user-1',
+      metaSub: null,
+      logger: createSilentLogger(),
+      initialTransportStatus: 'connected',
+      remoteStreamsAttached: true,
+      streamsTokens: testStreamsTokens,
+      encryptedWorkspace: {
+        bucketId: () => 'lody-ec',
+        repositoryDirectory: '/tmp/synthetic-epoch-wake',
+        resolveRoostProvider: () =>
+          ({
+            maxSealOverheadBytes: 4096,
+            seal: async () => ({ sealed: new Uint8Array(), header: new Uint8Array() }),
+            open: async () => new Uint8Array(),
+          }) as never,
+        subscribeEpochReady: (listener: () => void) => {
+          epochListeners.add(listener);
+          return () => {
+            unsubscribed = true;
+            epochListeners.delete(listener);
+          };
+        },
+        close: async () => {},
+      } as never,
+    });
+    Object.assign(manager, {
+      remoteStreamsConfig: {
+        streamsBaseUrl: 'https://streams.invalid',
+        bucketId: 'lody-ec',
+        shardHostSuffix: undefined,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok-epoch-wake'),
+      },
+    });
+    try {
+      manager.enableRoostCloudHistory(machineId);
+      expect(epochListeners.size).toBe(1);
+      for (const listener of [...epochListeners]) listener();
+      expect(syncNudgeSpy).toHaveBeenCalledTimes(1);
+      expect(remoteNudgeSpy).toHaveBeenCalledTimes(1);
+
+      await manager.cleanUp({ fast: true });
+      expect(unsubscribed).toBe(true);
+      expect(epochListeners.size).toBe(0);
+    } finally {
+      syncNudgeSpy.mockRestore();
+      remoteNudgeSpy.mockRestore();
+      syncCloseSpy.mockRestore();
+      remoteCloseSpy.mockRestore();
     }
   });
 });

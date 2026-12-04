@@ -1135,26 +1135,6 @@ export class LoroStreamsMachineRpcServer {
       !isEncryptedOrdinaryHandlerMethod(input.method, input.params)
     )
       throw new Error('e2ee_query_method');
-    if (input.method === 'session/history-read') {
-      const denied = {
-        ok: false as const,
-        code: 'session_history_read_denied',
-        error: 'Session history read access was refused.',
-      };
-      const authority = context.authority;
-      if (!authority || !this.deps.readSessionHistory) return denied;
-      const signal = AbortSignal.any([context.signal, authority.signal]);
-      const current = () =>
-        !this.stopped && !signal.aborted && context.expiresAt > this.now() && authority.isCurrent();
-      if (!current()) return denied;
-      const owner = await this.deps.resolveSessionHistoryOwnerSessionId?.(input.params.sessionId, {
-        signal,
-      });
-      if (!owner || (input.ownerSessionId && owner !== input.ownerSessionId) || !current())
-        return denied;
-      const result = await this.deps.readSessionHistory({ ...input.params, signal });
-      return current() ? LocalMachineRpcResponseSchema.parse({ ok: true, result }) : denied;
-    }
     let owner: string | undefined;
     let params: unknown = input.params;
     if (isOwnerScopedEncryptedRpcMethod(input.method)) {

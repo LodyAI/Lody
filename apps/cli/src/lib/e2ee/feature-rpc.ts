@@ -148,9 +148,8 @@ export const makeEncryptedFeatureReceiver = Effect.fnUntraced(function* (options
   journal: () => RealtimeJournal;
   authorize: AuthorizeEncryptedExecution;
   authorizeRead: AuthorizeEncryptedExecution;
-  /** Storage-independent exact-session authority for the Roost session/history-read
-   * method, ready for future encrypted Roost support. Backend availability remains
-   * a separate gate; other methods never borrow this revocable authority. */
+  /** Storage-independent exact-session authority for `session-read` feature methods.
+   * Other methods never borrow this revocable authority. */
   authorizeHistoryRead?: (
     workspaceId: string,
     requesterDevice: string,
@@ -315,7 +314,6 @@ export const makeEncryptedFeatureReceiver = Effect.fnUntraced(function* (options
         authority._tag !== 'Authorized' ||
         ((devicePreview ||
           opened.input.request.method === 'machine/acp-interaction' ||
-          opened.input.request.method === 'session/history-write' ||
           target.kind === 'session-read') &&
           (!authority.isCurrent ||
             !authoritySignal ||

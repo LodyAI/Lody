@@ -17,6 +17,7 @@ import { normalizeMcpServerIdSelection, resolveSessionConversationConfig } from 
 import type { SessionLiveActivity } from '@lody/shared/local-machine-rpc';
 import {
   getMachineRoomId,
+  machineSupportsE2eeRoostStreams,
   machineSupportsProtocolCapability,
   MACHINE_PROTOCOL_CAPABILITIES,
   OPERATION_INBOX_PROTOCOL_VERSION,
@@ -1023,9 +1024,10 @@ function getAuthContextOrThrow(): AuthContext {
 async function withWorkspaceManager<T>(
   auth: AuthContext,
   workspace: WorkspaceSummary,
-  fn: (manager: LoroDocumentManager) => Promise<T>
+  fn: (manager: LoroDocumentManager) => Promise<T>,
+  options?: { offline?: boolean }
 ): Promise<T> {
-  return withCommandWorkspaceManager(auth, workspace, 'session', fn);
+  return withCommandWorkspaceManager(auth, workspace, 'session', fn, options);
 }
 
 async function listSessionMetasForWorkspace(manager: LoroDocumentManager): Promise<SessionMeta[]> {
@@ -1516,16 +1518,21 @@ async function resolveWorkspaceForSessionOrThrow(
     selector: effectiveSelector,
   });
   const sessionExistsInWorkspace = async (workspace: WorkspaceSummary): Promise<boolean> =>
-    await withWorkspaceManager(auth, workspace, async (manager) => {
-      if (shouldSync) {
-        await syncWorkspaceMetaForRead(
-          manager,
-          syncReason ?? `session.resolve:${sessionId}:${workspace.id}`
-        );
-      }
-      const raw = await manager.repo.getDocMeta(getSessionRoomId(sessionId));
-      return !!raw?.meta && !isLoroRepoDocDeleted(raw);
-    });
+    await withWorkspaceManager(
+      auth,
+      workspace,
+      async (manager) => {
+        if (shouldSync) {
+          await syncWorkspaceMetaForRead(
+            manager,
+            syncReason ?? `session.resolve:${sessionId}:${workspace.id}`
+          );
+        }
+        const raw = await manager.repo.getDocMeta(getSessionRoomId(sessionId));
+        return !!raw?.meta && !isLoroRepoDocDeleted(raw);
+      },
+      { offline }
+    );
 
   if (effectiveSelector) {
     const workspace = selectWorkspaceSummary(workspaces, effectiveSelector);
@@ -4427,10 +4434,22 @@ export async function prepareSessionInput(
     isArchived: false,
     cliType: agentConfig.cliType,
     agentType: agentConfig.agentType,
-    historyBackend: resolveNewSessionHistoryBackend(targetMachine, {
-      requested: options.historyBackend,
-      preferred: NEW_SESSION_HISTORY_BACKEND,
-    }),
+    historyBackend:
+      (options.historyBackend ?? NEW_SESSION_HISTORY_BACKEND) === 'roost' &&
+      (workspace.contentMode === 'e2ee' || manager.isEncryptedWorkspace()) &&
+      !machineSupportsE2eeRoostStreams(targetMachine)
+        ? (() => {
+            if (options.historyBackend === 'roost') {
+              throw new Error(
+                'Update Lody on the conversation machine to use encrypted Roost history.'
+              );
+            }
+            return 'loro' as const;
+          })()
+        : resolveNewSessionHistoryBackend(targetMachine, {
+            requested: options.historyBackend,
+            preferred: NEW_SESSION_HISTORY_BACKEND,
+          }),
     agentConfigId: agentConfig.id,
     ...(title ? { title, titleSource: 'user' as const } : {}),
     ...(draftTitle ? { title: draftTitle, titleSource: 'draft' as const } : {}),
@@ -6065,37 +6084,42 @@ const sessionListCommand = new Command('list')
         throw new Error('No current session is available for --opened-by-current.');
       }
 
-      await withWorkspaceManager(auth, workspace, async (manager) => {
-        if (options.offline !== true) {
-          await syncWorkspaceMetaForRead(manager, `session.list:${workspace.id}`);
-        }
-        const sessions = sortSessionMetas(
-          filterSessionMetas(await listSessionMetasForWorkspace(manager), {
-            archivedOnly: options.archived,
-            includeAll: options.all,
-            openedBySessionId,
-            ...z.object(SessionDiscoveryFilterShape).parse({
-              query: options.query,
-              machineId: options.machineId,
-              agentConfigId: options.agentConfigId,
-              agentRoleId: options.agentRoleId,
-            }),
-          })
-        );
-        const limited =
-          typeof options.limit === 'number' ? sessions.slice(0, options.limit) : sessions;
+      await withWorkspaceManager(
+        auth,
+        workspace,
+        async (manager) => {
+          if (options.offline !== true) {
+            await syncWorkspaceMetaForRead(manager, `session.list:${workspace.id}`);
+          }
+          const sessions = sortSessionMetas(
+            filterSessionMetas(await listSessionMetasForWorkspace(manager), {
+              archivedOnly: options.archived,
+              includeAll: options.all,
+              openedBySessionId,
+              ...z.object(SessionDiscoveryFilterShape).parse({
+                query: options.query,
+                machineId: options.machineId,
+                agentConfigId: options.agentConfigId,
+                agentRoleId: options.agentRoleId,
+              }),
+            })
+          );
+          const limited =
+            typeof options.limit === 'number' ? sessions.slice(0, options.limit) : sessions;
 
-        if (options.json) {
-          printJson({
-            ok: true,
-            workspaceId: workspace.id,
-            sessions: limited,
-          });
-          return;
-        }
+          if (options.json) {
+            printJson({
+              ok: true,
+              workspaceId: workspace.id,
+              sessions: limited,
+            });
+            return;
+          }
 
-        printHumanSessionList(limited);
-      });
+          printHumanSessionList(limited);
+        },
+        { offline: options.offline }
+      );
     });
   });
 
@@ -6325,47 +6349,52 @@ const sessionHistoryCommand = new Command('history')
         offline: options.offline,
         reason: `session.history.resolve:${sessionId}`,
       });
-      await withWorkspaceManager(auth, workspace, async (manager) => {
-        await syncSessionReadData(
-          manager,
-          sessionId,
-          options.offline,
-          `session.history:${sessionId}`
-        );
-        await resolveSessionMetaOrThrow(manager, sessionId);
-        const sessionDoc = await manager.getOrCreateSessionDoc(sessionId);
-        const backend = await createSessionBackend(sessionDoc, await sessionDoc.getMetaState());
-        const { total, entries } = await readSessionTranscript(backend, {
-          all: options.all,
-          limit: options.limit,
-          reverse: options.reverse,
-        });
-
-        if (outputMode === 'json') {
-          printJson({
-            ok: true,
-            workspaceId: workspace.id,
+      await withWorkspaceManager(
+        auth,
+        workspace,
+        async (manager) => {
+          await syncSessionReadData(
+            manager,
             sessionId,
-            total,
-            returned: entries.length,
-            entries,
+            options.offline,
+            `session.history:${sessionId}`
+          );
+          await resolveSessionMetaOrThrow(manager, sessionId);
+          const sessionDoc = await manager.getOrCreateSessionDoc(sessionId);
+          const backend = await createSessionBackend(sessionDoc, await sessionDoc.getMetaState());
+          const { total, entries } = await readSessionTranscript(backend, {
+            all: options.all,
+            limit: options.limit,
+            reverse: options.reverse,
           });
-          return;
-        }
 
-        if (outputMode === 'jsonl') {
-          for (const entry of entries) {
+          if (outputMode === 'json') {
             printJson({
+              ok: true,
               workspaceId: workspace.id,
               sessionId,
-              ...entry,
+              total,
+              returned: entries.length,
+              entries,
             });
+            return;
           }
-          return;
-        }
 
-        console.log(renderSessionTranscript(entries));
-      });
+          if (outputMode === 'jsonl') {
+            for (const entry of entries) {
+              printJson({
+                workspaceId: workspace.id,
+                sessionId,
+                ...entry,
+              });
+            }
+            return;
+          }
+
+          console.log(renderSessionTranscript(entries));
+        },
+        { offline: options.offline }
+      );
     });
   });
 
@@ -6390,16 +6419,26 @@ const sessionShowCommand = new Command('show')
         offline: options.offline,
         reason: `session.show.resolve:${sessionId}`,
       });
-      await withWorkspaceManager(auth, workspace, async (manager) => {
-        await syncSessionReadData(manager, sessionId, options.offline, `session.show:${sessionId}`);
-        const result = await buildSessionShowResult(workspace, manager, sessionId);
-        if (options.json) {
-          printJson({ ok: true, ...result });
-          return;
-        }
+      await withWorkspaceManager(
+        auth,
+        workspace,
+        async (manager) => {
+          await syncSessionReadData(
+            manager,
+            sessionId,
+            options.offline,
+            `session.show:${sessionId}`
+          );
+          const result = await buildSessionShowResult(workspace, manager, sessionId);
+          if (options.json) {
+            printJson({ ok: true, ...result });
+            return;
+          }
 
-        printHumanSessionShow(result);
-      });
+          printHumanSessionShow(result);
+        },
+        { offline: options.offline }
+      );
     });
   });
 
@@ -6424,21 +6463,26 @@ const sessionStatusCommand = new Command('status')
         offline: options.offline,
         reason: `session.status.resolve:${sessionId}`,
       });
-      await withWorkspaceManager(auth, workspace, async (manager) => {
-        await syncSessionReadData(
-          manager,
-          sessionId,
-          options.offline,
-          `session.status:${sessionId}`
-        );
-        const result = await buildSessionStatusResult(auth, workspace, manager, sessionId);
-        if (options.json) {
-          printJson({ ok: true, ...result });
-          return;
-        }
+      await withWorkspaceManager(
+        auth,
+        workspace,
+        async (manager) => {
+          await syncSessionReadData(
+            manager,
+            sessionId,
+            options.offline,
+            `session.status:${sessionId}`
+          );
+          const result = await buildSessionStatusResult(auth, workspace, manager, sessionId);
+          if (options.json) {
+            printJson({ ok: true, ...result });
+            return;
+          }
 
-        printHumanSessionStatus(result);
-      });
+          printHumanSessionStatus(result);
+        },
+        { offline: options.offline }
+      );
     });
   });
 

@@ -9,10 +9,6 @@ import {
   LocalMachineRpcRequestSchema,
   getServerNow,
   sessionHistoryWriteIntentDigest,
-  type SessionHistoryReadResponse,
-  SessionHistoryReadQuerySchema,
-  SessionHistoryReadResponseSchema,
-  SessionHistoryWriteResponseSchema,
   getMachineRoomId,
   getSessionRoomId,
   isContainedSession,
@@ -48,6 +44,12 @@ import {
 import { AuthClient } from '@/lib/auth';
 import { LoroDocumentManager } from '@/lib/loro/doc';
 import { createRoostSessionBackendFactory } from '@/session/roost-session-backend';
+import type { SessionBackendFactory } from '@/session/session-backend';
+import { createRoostNodeSessionBackendFactory } from '@/session/roost-node-session';
+import {
+  createDaemonRemoteRoostSessionHistoryFactory,
+  createEncryptedRoostDirectWriteFactory,
+} from '@/session/roost-remote-session';
 import { createRoostRpcSessionServices } from '@/session/roost-rpc-session';
 import {
   callEncryptedReadFeature,
@@ -606,63 +608,7 @@ export function createCommandSessionHistoryFactory(
       };
     };
     if (manager.isEncryptedWorkspace()) {
-      if (
-        !machineSupportsProtocolCapability(machine, MACHINE_PROTOCOL_CAPABILITIES.e2eeRoostHistory)
-      )
-        throw new Error('Update the owner machine to access encrypted Roost history.');
-      const send = async (request: Parameters<typeof manager.requestEncryptedFeature>[0]) => {
-        const requester = getSessionHistoryRequester();
-        const checkRequester = async () => {
-          if (!requester || requester.userId === auth.userId) return;
-          if (
-            request.method !== 'session/history-read' ||
-            requester.machineId !== auth.machineId ||
-            !(await manager.authorizeEncryptedSessionRead({
-              ...(await historyTarget()),
-              machineId: meta.machineId,
-              requesterUserId: requester.userId,
-            }))
-          )
-            throw new Error('e2ee_feature_requester');
-        };
-        await checkRequester();
-        const response = await manager.requestEncryptedFeature(request);
-        if (!response?.ok) throw new Error(response?.error ?? 'Encrypted owner history timed out');
-        await checkRequester();
-        return response.result;
-      };
-      const owner = { workspaceId, machineId: meta.machineId };
-      return createRoostRpcSessionServices(doc, {
-        coherentInspection: machineSupportsSessionHistoryInspection(machine),
-        encryptedInputOwner: meta.machineId,
-        read: async (query) => {
-          const response = SessionHistoryReadResponseSchema.parse(
-            await send({
-              ...owner,
-              method: 'session/history-read',
-              params: {
-                sessionId: doc.sessionId,
-                query: SessionHistoryReadQuerySchema.parse(query),
-              },
-            })
-          );
-          return response as SessionHistoryReadResponse;
-        },
-        write: async (operation, payload) => {
-          if (operation !== 'accept_input' && operation !== 'accept_input_and_dispatch')
-            throw new Error('Encrypted owner history operation unavailable');
-          const entry = payload.entry;
-          if (!entry || typeof entry !== 'object' || Array.isArray(entry))
-            throw new Error('Invalid encrypted history input');
-          return SessionHistoryWriteResponseSchema.parse(
-            await send({
-              ...owner,
-              method: 'session/history-write',
-              params: { sessionId: doc.sessionId, operation, payload: { entry: { ...entry } } },
-            })
-          );
-        },
-      });
+      throw new Error('Encrypted Roost history RPC is unavailable; use Loro Streams Roost sync.');
     }
     const mintReadProof = async () => {
       return await mintCliSessionHistoryReadProof({
@@ -745,6 +691,41 @@ export function createCommandSessionHistoryFactory(
   });
 }
 
+function createEncryptedCommandRoostSessionHistoryFactory(
+  getManager: () => LoroDocumentManager,
+  localMachineId: string,
+  offline: boolean
+): SessionBackendFactory {
+  const localFactory = createRoostNodeSessionBackendFactory();
+  const writeFactory = createEncryptedRoostDirectWriteFactory(getManager);
+  const remoteFactory = createDaemonRemoteRoostSessionHistoryFactory(
+    {
+      getSync: () => getManager().getRoostRemoteReadSync(),
+      subscribe: (sessionId, listener) =>
+        getManager().subscribeRoostRemoteRead(sessionId, listener),
+    },
+    writeFactory,
+    { directStreamsWrites: true }
+  );
+  return async (doc, meta) => {
+    const manager = getManager();
+    const sessionMeta = await doc.getMetaState?.();
+    const isLocalOwned = sessionMeta?.machineId === localMachineId;
+    if (offline) {
+      if (isLocalOwned) return await localFactory(doc, meta);
+      throw new Error(
+        'Encrypted remote Roost history requires network access to sync from Loro Streams.'
+      );
+    }
+    const remoteSync = await manager.ensureRoostRemoteReadSync();
+    if (!remoteSync) {
+      if (isLocalOwned) return await localFactory(doc, meta);
+      throw new Error('Encrypted Roost Streams sync is unavailable.');
+    }
+    return await remoteFactory(doc, meta);
+  };
+}
+
 const withCommandManager = makeWorkspaceCommandManagers<LoroDocumentManager>();
 
 /** Command access is local and grants nothing by itself: the machine's start claim decides. */
@@ -775,7 +756,8 @@ export async function withWorkspaceManager<T>(
   auth: AuthContext,
   workspace: WorkspaceSummary,
   loggerName: string,
-  fn: (manager: LoroDocumentManager) => Promise<T>
+  fn: (manager: LoroDocumentManager) => Promise<T>,
+  options?: { offline?: boolean }
 ): Promise<T> {
   if (
     workspace.contentMode !== undefined &&
@@ -861,11 +843,17 @@ export async function withWorkspaceManager<T>(
               logger,
             }),
           cloudBilling: createCloudBillingPort({ token: commandAuth.token }),
-          sessionHistoryFactory: createCommandSessionHistoryFactory(
-            () => manager,
-            commandAuth,
-            workspace.id as WorkspaceId
-          ),
+          sessionHistoryFactory: e2ee
+            ? createEncryptedCommandRoostSessionHistoryFactory(
+                () => manager,
+                commandAuth.machineId,
+                options?.offline === true
+              )
+            : createCommandSessionHistoryFactory(
+                () => manager,
+                commandAuth,
+                workspace.id as WorkspaceId
+              ),
         }
       ).catch(async (error: unknown) => {
         resolveRemovalOwner(null);
@@ -878,10 +866,12 @@ export async function withWorkspaceManager<T>(
       });
       resolveRemovalOwner(manager);
       // E2EE local acceptance never waits for a token or network connection.
-      if (e2ee)
+      if (e2ee && options?.offline !== true) {
+        manager.enableRoostCloudHistory(commandAuth.machineId as MachineId, { remoteOnly: true });
         void manager
           .attachRemoteStreamsTransport()
           .catch(() => logger.debug('e2ee_background_unavailable'));
+      }
       return manager;
     },
     (manager) =>

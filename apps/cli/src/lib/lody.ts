@@ -27,7 +27,10 @@ import {
 import { getLoginShellEnvLegacy } from '@/agent/login-shell-env';
 import { SessionManager } from '@/session/session-manager';
 import { installRoostNodeSessionBackend } from '@/session/roost-node-session';
-import { createDaemonRemoteRoostSessionHistoryFactory } from '@/session/roost-remote-session';
+import {
+  createDaemonRemoteRoostSessionHistoryFactory,
+  createEncryptedRoostDirectWriteFactory,
+} from '@/session/roost-remote-session';
 import { routeRemoteOwnedSessionHistory } from '@/session/session-backend';
 import { createCommandSessionHistoryFactory } from '@/lib/command-runtime';
 import pkg from '@/pkg';
@@ -334,20 +337,25 @@ export class Lody {
             },
             options.workspaceId
           );
-    const ownerHistoryRouter = !commandHistoryFactory
+    const remoteWriteFactory = e2ee
+      ? createEncryptedRoostDirectWriteFactory(() => {
+          if (!manager) throw new Error('Workspace document manager is unavailable');
+          return manager;
+        })
+      : commandHistoryFactory;
+    const ownerHistoryRouter = !remoteWriteFactory
       ? undefined
       : routeRemoteOwnedSessionHistory(
           options.machineId,
-          e2ee
-            ? commandHistoryFactory
-            : createDaemonRemoteRoostSessionHistoryFactory(
-                {
-                  getSync: () => manager?.getRoostRemoteReadSync(),
-                  subscribe: (sessionId, listener) =>
-                    manager?.subscribeRoostRemoteRead(sessionId, listener) ?? (() => {}),
-                },
-                commandHistoryFactory
-              )
+          createDaemonRemoteRoostSessionHistoryFactory(
+            {
+              getSync: () => manager?.getRoostRemoteReadSync(),
+              subscribe: (sessionId, listener) =>
+                manager?.subscribeRoostRemoteRead(sessionId, listener) ?? (() => {}),
+            },
+            remoteWriteFactory,
+            e2ee ? { directStreamsWrites: true } : undefined
+          )
         );
     manager = await traceAsync(
       options.logger,
@@ -371,7 +379,7 @@ export class Lody {
       throw error;
     });
     const lody = new Lody(options, manager, encryptedExecution);
-    if (!e2ee && options.cloudPort.streamsTokens) {
+    if (e2ee?.tokens ?? options.cloudPort.streamsTokens) {
       manager.enableRoostCloudHistory(options.machineId);
     }
     lody.encryptedWorkspace = e2ee;

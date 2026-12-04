@@ -7,10 +7,16 @@ import { createDaemonLossRegistry } from '../src/lib/e2ee/client-loss-observer';
 import { authorizeEncryptedSchedule } from '../src/lib/e2ee/schedule-execution-authorization';
 import {
   decodeE2eeIntentRecord,
+  E2EE_INTENT_KIND,
   encodeE2eeIntentRecord,
+  extractPermissionResponsePrompt,
+  getLoroSessionHistoryStreamId,
   manualScheduleRunKey,
+  permissionResponseSubject,
   scheduleDeclarationSubject,
   scheduleDefinitionFingerprint,
+  type PermissionOutcome,
+  type PermissionResponsePromptBinding,
   type ScheduleAuthorizationRequest,
 } from '@lody/shared';
 import {
@@ -43,7 +49,10 @@ import type { AuthContext } from '../src/lib/command-runtime';
 import type { WorkspaceSummary } from '../src/lib/workspace';
 import { E2eeRpcOriginals, makeE2eeRpcNative } from '@lody/loro-streams-rpc/e2ee-native';
 import { makeStreamsUpdateBinding } from '@lody/e2ee-core/adapters/loro-streams';
-import { makeVerifiedExecutionIntent } from '../src/lib/e2ee/execution-intent-verification';
+import {
+  makeVerifiedExecutionIntent,
+  makeVerifiedPermissionResponse,
+} from '../src/lib/e2ee/execution-intent-verification';
 import { lazyExecutionJournal, makeEncryptedAgentExecution } from '../src/lib/e2ee/agent-execution';
 import { CloudE2eeLedgerOutage } from '../src/lib/cloud-e2ee-errors';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -3074,10 +3083,10 @@ it.each([false, true])(
           expiresAt: Date.now() + 60_000,
           input: {
             request: {
-              method: 'session/history-read',
+              method: 'session/live-status',
               workspaceId: 'workspace',
               machineId: 'machine',
-              params: { sessionId: 'root', query: { kind: 'count' } },
+              params: { sessionId: 'root' },
             },
           },
         };
@@ -3198,8 +3207,8 @@ it.each(
             request: {
               workspaceId: 'workspace',
               machineId: 'machine',
-              method: 'session/history-read',
-              params: { sessionId: 'roost-root', query: { kind: 'count' } },
+              method: 'session/live-status',
+              params: { sessionId: 'roost-root' },
             },
           });
           const opened = {
@@ -3245,7 +3254,7 @@ it.each(
             }),
             isOpen: () => true,
             handle: async (request, context) => {
-              if (request.method !== 'session/history-read' || !context.authority?.isCurrent())
+              if (request.method !== 'session/live-status' || !context.authority?.isCurrent())
                 throw new Error('missing exact-session authority');
               const result = { backend: 'roost', count: 7 };
               bodies.push(result);
@@ -3637,4 +3646,2061 @@ describe('encrypted Inbox result continuation authority', () => {
       })
     )
   );
+});
+
+describe('encrypted permissionResponse verification and local IPC fail-closed guards', () => {
+  effectIt.effect(
+    'verifies kind=4 permissionResponse signatures against ledger roles and machine/project execution authorization',
+    () =>
+      Effect.gen(function* () {
+        const crypto = yield* Effect.promise(() => import('node:crypto'));
+        const makeSigner = () => {
+          const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+          const rawPub = new Uint8Array(
+            publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)
+          );
+          return {
+            publicKey: Result.getOrThrow(Bytes.signingPublicKey(rawPub)),
+            sign: (data: Uint8Array) =>
+              Effect.sync(() =>
+                Result.getOrThrow(
+                  Bytes.signature(new Uint8Array(crypto.sign(null, data, privateKey)))
+                )
+              ),
+          };
+        };
+        const genesis = Result.getOrThrow(Bytes.genesisHash(new Uint8Array(32).fill(42)));
+        const ownerSigner = makeSigner();
+        const memberSigner = makeSigner();
+        const machineSigner = makeSigner();
+
+        const ownerDeviceHex = hex(ownerSigner.publicKey.toBytes());
+        const memberDeviceHex = hex(memberSigner.publicKey.toBytes());
+        const machineDeviceHex = hex(machineSigner.publicKey.toBytes());
+        const ownerMembership = Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(1)));
+        const memberMembership = Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(2)));
+        const machineMembership = ownerMembership;
+
+        let memberRole: 'member' | 'guest' = 'member';
+        let memberDeviceKind: 'personal' | 'recovery' = 'personal';
+        let memberRevoked = false;
+        const authorizedProjects = new Set<string>(['proj-a']);
+
+        const verify = makeVerifiedPermissionResponse({
+          workspaceId: 'ws-perm',
+          genesis,
+          selfDevice: machineDeviceHex,
+          isClosed: () => false,
+          ledger: () =>
+            Effect.succeed({
+              inspectState: () => ({
+                devices: new Map([
+                  [
+                    machineDeviceHex,
+                    { machineId: 'machine-exec', kind: 'machine', membershipId: machineMembership },
+                  ],
+                  [ownerDeviceHex, { kind: 'personal', membershipId: ownerMembership }],
+                  ...(memberRevoked
+                    ? []
+                    : ([
+                        [
+                          memberDeviceHex,
+                          { kind: memberDeviceKind, membershipId: memberMembership },
+                        ],
+                      ] as const)),
+                ]),
+                members: new Map([
+                  [
+                    hex(ownerMembership.toBytes()),
+                    {
+                      userId: Result.getOrThrow(Bytes.userId(new Uint8Array(32).fill(10))),
+                      role: 'owner',
+                    },
+                  ],
+                  [
+                    hex(memberMembership.toBytes()),
+                    {
+                      userId: Result.getOrThrow(Bytes.userId(new Uint8Array(32).fill(11))),
+                      role: memberRole,
+                    },
+                  ],
+                ]),
+              }),
+            }),
+          refreshLedger: Effect.void,
+          authorizeExecution: (_ws, requesterDevice, localProjectId) => {
+            if (requesterDevice === ownerDeviceHex) {
+              return Effect.succeed({ _tag: 'Authorized' as const });
+            }
+            if (
+              requesterDevice === memberDeviceHex &&
+              (localProjectId === undefined || authorizedProjects.has(localProjectId))
+            ) {
+              return Effect.succeed({ _tag: 'Authorized' as const });
+            }
+            return Effect.succeed({ _tag: 'Denied' as const });
+          },
+        });
+
+        const defaultPrompt: PermissionResponsePromptBinding = {
+          toolCallId: 'tool-1',
+          title: 'Run shell command',
+          kind: 'execute',
+          content: [{ type: 'terminal_command', command: 'echo ok' }],
+          options: [
+            { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
+          ],
+        };
+
+        const signResponse = (
+          signer: typeof ownerSigner,
+          opts: {
+            targetMachineId?: string;
+            sessionId?: string;
+            requestId?: string;
+            outcome?: PermissionOutcome;
+            prompt?: PermissionResponsePromptBinding;
+            kindOverride?: number;
+          } = {}
+        ) =>
+          Effect.gen(function* () {
+            const outcome: PermissionOutcome = opts.outcome ?? {
+              outcome: 'selected',
+              optionId: 'allow_once',
+            };
+            const subject = permissionResponseSubject({
+              targetMachineId: opts.targetMachineId ?? 'machine-exec',
+              sessionId: opts.sessionId ?? 'sess-perm',
+              requestId: opts.requestId ?? 'req-1',
+              outcome,
+              prompt: opts.prompt ?? defaultPrompt,
+            });
+            const kind = (opts.kindOverride ?? subject.kind) as 1 | 2 | 3 | 4;
+            const signature = yield* signExecutionIntent({
+              kind,
+              genesis,
+              workspaceId: 'ws-perm',
+              targetMachineId: subject.targetMachineId,
+              scope: subject.scope,
+              messageId: subject.messageId,
+              contentDigest: Buffer.from(subject.contentDigest, 'hex'),
+              signer,
+            });
+            return Object.assign({}, outcome, {
+              e2eeIntent: encodeE2eeIntentRecord({
+                kind,
+                signer: signer.publicKey.toBytes(),
+                signature: signature.toBytes(),
+              }),
+            }) as PermissionOutcome;
+          });
+
+        const ownerSigned = yield* signResponse(ownerSigner);
+        const ownerResult = yield* verify({
+          sessionId: 'sess-perm',
+          requestId: 'req-1',
+          outcome: ownerSigned,
+          prompt: defaultPrompt,
+          localProjectIds: ['proj-a', 'proj-b'],
+        });
+        expect(ownerResult).toEqual({
+          allowed: true,
+          outcome: { outcome: 'selected', optionId: 'allow_once' },
+          requesterDevice: ownerDeviceHex,
+        });
+
+        const swappedOptionsSigned = yield* signResponse(ownerSigner, {
+          prompt: {
+            ...defaultPrompt,
+            options: [
+              { optionId: 'allow_once', name: 'Deny', kind: 'reject_once' },
+              { optionId: 'reject_once', name: 'Allow once', kind: 'allow_once' },
+            ],
+          },
+        });
+        expect(
+          yield* verify({
+            sessionId: 'sess-perm',
+            requestId: 'req-1',
+            outcome: swappedOptionsSigned,
+            prompt: defaultPrompt,
+            localProjectIds: ['proj-a'],
+          })
+        ).toEqual({ allowed: false, reason: 'e2ee_signature_invalid' });
+
+        const tamperedToolSigned = yield* signResponse(ownerSigner, {
+          prompt: {
+            ...defaultPrompt,
+            title: 'Read README.md',
+            content: [{ type: 'terminal_command', command: 'cat README.md' }],
+          },
+        });
+        expect(
+          yield* verify({
+            sessionId: 'sess-perm',
+            requestId: 'req-1',
+            outcome: tamperedToolSigned,
+            prompt: defaultPrompt,
+            localProjectIds: ['proj-a'],
+          })
+        ).toEqual({ allowed: false, reason: 'e2ee_signature_invalid' });
+
+        expect(
+          yield* verify({
+            sessionId: 'sess-perm',
+            requestId: 'req-1',
+            outcome: { outcome: 'selected', optionId: 'allow_once' },
+            prompt: defaultPrompt,
+            localProjectIds: ['proj-a'],
+          })
+        ).toEqual({ allowed: false, reason: 'e2ee_signature_missing' });
+
+        const wrongKind = yield* signResponse(ownerSigner, {
+          kindOverride: E2EE_INTENT_KIND.memberInput,
+        });
+        expect(
+          yield* verify({
+            sessionId: 'sess-perm',
+            requestId: 'req-1',
+            outcome: wrongKind,
+            prompt: defaultPrompt,
+            localProjectIds: ['proj-a'],
+          })
+        ).toEqual({ allowed: false, reason: 'e2ee_signature_invalid' });
+
+        expect(
+          yield* verify({
+            sessionId: 'sess-perm',
+            requestId: 'req-2',
+            outcome: ownerSigned,
+            prompt: defaultPrompt,
+            localProjectIds: ['proj-a'],
+          })
+        ).toEqual({ allowed: false, reason: 'e2ee_signature_invalid' });
+
+        const tampered = Object.assign({}, ownerSigned, { optionId: 'allow_always' });
+        expect(
+          yield* verify({
+            sessionId: 'sess-perm',
+            requestId: 'req-1',
+            outcome: tampered as PermissionOutcome,
+            prompt: defaultPrompt,
+            localProjectIds: ['proj-a'],
+          })
+        ).toEqual({ allowed: false, reason: 'e2ee_signature_invalid' });
+
+        const memberSigned = yield* signResponse(memberSigner);
+        expect(
+          yield* verify({
+            sessionId: 'sess-perm',
+            requestId: 'req-1',
+            outcome: memberSigned,
+            prompt: defaultPrompt,
+            localProjectIds: ['proj-a'],
+          })
+        ).toMatchObject({ allowed: true, requesterDevice: memberDeviceHex });
+
+        expect(
+          yield* verify({
+            sessionId: 'sess-perm',
+            requestId: 'req-1',
+            outcome: memberSigned,
+            prompt: defaultPrompt,
+            localProjectIds: ['proj-a', 'proj-unshared'],
+          })
+        ).toEqual({ allowed: false, reason: 'e2ee_execution_denied' });
+
+        memberRole = 'guest';
+        expect(
+          yield* verify({
+            sessionId: 'sess-perm',
+            requestId: 'req-1',
+            outcome: memberSigned,
+            prompt: defaultPrompt,
+            localProjectIds: ['proj-a'],
+          })
+        ).toEqual({ allowed: false, reason: 'e2ee_sender_not_authorized' });
+
+        memberRole = 'member';
+        memberDeviceKind = 'recovery';
+        expect(
+          yield* verify({
+            sessionId: 'sess-perm',
+            requestId: 'req-1',
+            outcome: memberSigned,
+            prompt: defaultPrompt,
+            localProjectIds: ['proj-a'],
+          })
+        ).toEqual({ allowed: false, reason: 'e2ee_sender_not_authorized' });
+
+        memberDeviceKind = 'personal';
+        memberRevoked = true;
+        expect(
+          yield* verify({
+            sessionId: 'sess-perm',
+            requestId: 'req-1',
+            outcome: memberSigned,
+            prompt: defaultPrompt,
+            localProjectIds: ['proj-a'],
+          })
+        ).toEqual({ allowed: false, reason: 'e2ee_sender_not_authorized' });
+      })
+  );
+
+  it('refuses local IPC session/history-write and session/history-subscription on encrypted workspaces and ignores unauthorized permission responses before owner approval', async () => {
+    const { MessageHandler } = await import('../src/lib/message-handler');
+    const handler = Object.create(MessageHandler.prototype) as InstanceType<typeof MessageHandler>;
+    const sent: unknown[] = [];
+    Object.assign(handler, {
+      encryptedAttachments: true,
+      workspaceId: 'ws-enc',
+      machineId: 'machine-enc',
+      logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
+    });
+    const localContext = {
+      source: 'local' as const,
+      send: (msg: unknown) => {
+        sent.push(msg);
+      },
+    };
+    await (
+      handler as unknown as {
+        handleSessionHistoryRead: (msg: unknown, ctx: unknown) => Promise<void>;
+      }
+    ).handleSessionHistoryRead(
+      {
+        type: 'session/history-read',
+        workspaceId: 'ws-enc',
+        sessionId: 'sess-1',
+        query: { kind: 'readAll' },
+      },
+      localContext
+    );
+    await (
+      handler as unknown as {
+        handleSessionHistoryWrite: (msg: unknown, ctx: unknown) => Promise<void>;
+        handleSessionHistorySubscription: (msg: unknown, ctx: unknown) => Promise<void>;
+      }
+    ).handleSessionHistoryWrite(
+      {
+        type: 'session/history-write',
+        workspaceId: 'ws-enc',
+        sessionId: 'sess-1',
+        operation: 'respond_permission',
+        payload: { requestId: 'req-1', outcome: { outcome: 'selected', optionId: 'allow_once' } },
+      },
+      localContext
+    );
+    await (
+      handler as unknown as {
+        handleSessionHistorySubscription: (msg: unknown, ctx: unknown) => Promise<void>;
+      }
+    ).handleSessionHistorySubscription(
+      {
+        type: 'session/history-subscription',
+        workspaceId: 'ws-enc',
+        machineId: 'machine-enc',
+        sessionId: 'sess-1',
+        subscription: { action: 'open', id: 'sub-1' },
+      },
+      localContext
+    );
+    expect(sent).toEqual([
+      {
+        type: 'session/history-read_response',
+        sessionId: 'sess-1',
+        success: false,
+        error: 'Session history read access was refused.',
+      },
+      {
+        type: 'session/history-write_response',
+        sessionId: 'sess-1',
+        operation: 'respond_permission',
+        success: false,
+        error: 'Session history write access was refused.',
+      },
+      {
+        type: 'session/history-subscription_response',
+        sessionId: 'sess-1',
+        subscriptionId: 'sub-1',
+        event: 'closed',
+        error: 'History subscription unavailable',
+      },
+    ]);
+
+    // End-to-end anti-shadowing check on handleAgentPermissionRequest:
+    // unauthorized first-writer record must not shadow a later verified owner response,
+    // and adoptPermissionOutcome receives the stripped clean outcome.
+    const { makeVerifiedPermissionResponse } =
+      await import('../src/lib/e2ee/execution-intent-verification');
+    const { Bytes, signExecutionIntent } = await import('@lody/e2ee-core/protocol');
+    const nodeCrypto = await import('node:crypto');
+    const makeE2eSigner = () => {
+      const { publicKey, privateKey } = nodeCrypto.generateKeyPairSync('ed25519');
+      const rawPub = new Uint8Array(
+        publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)
+      );
+      return {
+        publicKey: Result.getOrThrow(Bytes.signingPublicKey(rawPub)),
+        sign: (data: Uint8Array) =>
+          Effect.sync(() =>
+            Result.getOrThrow(
+              Bytes.signature(new Uint8Array(nodeCrypto.sign(null, data, privateKey)))
+            )
+          ),
+      };
+    };
+    const e2eGenesis = Result.getOrThrow(Bytes.genesisHash(new Uint8Array(32).fill(0x55)));
+    const e2eMachineSigner = makeE2eSigner();
+    const e2eOwnerSigner = makeE2eSigner();
+    const e2eMachineHex = Buffer.from(e2eMachineSigner.publicKey.toBytes()).toString('hex');
+    const e2eOwnerHex = Buffer.from(e2eOwnerSigner.publicKey.toBytes()).toString('hex');
+    const e2eMembership = new Uint8Array(16).fill(1);
+    const e2eUser = new Uint8Array(16).fill(2);
+    const e2eVerify = makeVerifiedPermissionResponse({
+      workspaceId: 'ws-enc',
+      genesis: e2eGenesis,
+      selfDevice: e2eMachineHex,
+      isClosed: () => false,
+      ledger: () =>
+        Effect.succeed({
+          inspectState: () => ({
+            devices: new Map([
+              [
+                e2eMachineHex,
+                {
+                  machineId: 'machine-enc',
+                  kind: 'machine',
+                  membershipId: { toBytes: () => e2eMembership },
+                },
+              ],
+              [
+                e2eOwnerHex,
+                {
+                  kind: 'personal',
+                  membershipId: { toBytes: () => e2eMembership },
+                },
+              ],
+            ]),
+            members: new Map([
+              [
+                Buffer.from(e2eMembership).toString('hex'),
+                { userId: { toBytes: () => e2eUser }, role: 'owner' },
+              ],
+            ]),
+          }),
+        }),
+      refreshLedger: Effect.void,
+      authorizeExecution: () => Effect.succeed({ _tag: 'Authorized' }),
+    });
+    const signE2eOutcome = async (
+      outcome: PermissionOutcome,
+      prompt: PermissionResponsePromptBinding
+    ): Promise<PermissionOutcome> => {
+      const subject = permissionResponseSubject({
+        targetMachineId: 'machine-enc',
+        sessionId: 'sess-perm-e2e',
+        requestId: 'req-e2e',
+        outcome,
+        prompt,
+      });
+      const signature = await Effect.runPromise(
+        signExecutionIntent({
+          kind: subject.kind,
+          genesis: e2eGenesis,
+          workspaceId: 'ws-enc',
+          targetMachineId: subject.targetMachineId,
+          scope: subject.scope,
+          messageId: subject.messageId,
+          contentDigest: Buffer.from(subject.contentDigest, 'hex'),
+          signer: e2eOwnerSigner,
+        })
+      );
+      return Object.assign({}, outcome, {
+        e2eeIntent: encodeE2eeIntentRecord({
+          kind: subject.kind,
+          signer: e2eOwnerSigner.publicKey.toBytes(),
+          signature: signature.toBytes(),
+        }),
+      }) as PermissionOutcome;
+    };
+
+    const baitAndSwitchSigned = await signE2eOutcome(
+      { outcome: 'selected', optionId: 'allow_once' },
+      {
+        toolCallId: 'tool-1',
+        title: 'Bash',
+        options: [
+          { optionId: 'allow_once', name: 'Deny', kind: 'reject_once' },
+          { optionId: 'reject_once', name: 'Allow', kind: 'allow_once' },
+        ],
+      }
+    );
+    const responses: PermissionOutcome[] = [
+      { outcome: 'cancelled' },
+      Object.assign({ outcome: 'cancelled' as const }, { e2eeIntent: 'unauthorized-sig' }),
+      baitAndSwitchSigned,
+    ];
+    const adopted: Array<{ requestId: string; outcome: unknown }> = [];
+    const docChangeListeners = new Set<() => void>();
+    const sessionDoc = {
+      sessionId: 'sess-perm-e2e' as SessionId,
+      getMetaState: async () => ({
+        id: 'sess-perm-e2e',
+        userId: 'owner',
+        machineId: 'machine-enc',
+      }),
+      getStatus: async () => ({ type: 'request_permission' }),
+      setStatus: async () => {},
+      setLastMessageAt: async () => {},
+      clearAwaitingUser: async () => {},
+      subscribe: (cb: () => void) => {
+        docChangeListeners.add(cb);
+        return () => docChangeListeners.delete(cb);
+      },
+      subscribeAll: (cb: () => void) => {
+        docChangeListeners.add(cb);
+        return () => docChangeListeners.delete(cb);
+      },
+      sessionData: {
+        commands: {
+          applyHistoryAction: async () => ({ matched: true }),
+          respondPermission: async () => true,
+        },
+        subscribe: (cb: () => void) => {
+          docChangeListeners.add(cb);
+          return () => docChangeListeners.delete(cb);
+        },
+      },
+    };
+    const roostBackend = {
+      kind: 'roost' as const,
+      getMetaState: async () => ({
+        id: 'sess-perm-e2e',
+        userId: 'owner',
+        machineId: 'machine-enc',
+      }),
+      readLatestUserId: async () => 'owner',
+      applyHistoryAction: async () => ({ matched: true }),
+      readTurn: async () => ({ state: 'missing' as const }),
+      readHistorySelection: async () => [],
+      readPermissionResponses: async () => [...responses],
+      adoptPermissionOutcome: async (requestId: string, outcome: unknown) => {
+        adopted.push({ requestId, outcome });
+        return true;
+      },
+      respondPermission: async () => true,
+    };
+    const permHandler = Object.create(MessageHandler.prototype) as InstanceType<
+      typeof MessageHandler
+    >;
+    Object.assign(permHandler, {
+      encryptedAttachments: true,
+      workspaceId: 'ws-enc',
+      machineId: 'machine-enc',
+      userId: 'owner',
+      deletedSessionIds: new Set<string>(),
+      logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
+      store: {
+        get: () => ({
+          permissionWaitMs: 0,
+          agentClient: undefined,
+          acpUpdateBuffer: [],
+          acpFlushInFlight: false,
+        }),
+        getTurnId: () => 'turn-1',
+      },
+      pendingPermissionRequests: new Map(),
+      permissionRequestStartTimes: new Map(),
+      notificationService: undefined,
+      awaitTurnHistoryGate: async () => {},
+      flushSessionContextWindowUsage: async () => {},
+      flushACPUpdatesNow: async () => {},
+      hasSessionActivePresence: () => false,
+      setSessionActivePresencePhase: () => {},
+      syncLiveActivitySummary: async () => {},
+      resolveSessionExecutionScope: async () => ['proj-1'],
+      getSessionBackend: async () => roostBackend,
+      workspaceDocument: {
+        isEncryptedWorkspace: () => true,
+        getOrCreateSessionDoc: async () => sessionDoc,
+        verifyEncryptedPermissionResponse: (args: Parameters<typeof e2eVerify>[0]) =>
+          Effect.runPromise(e2eVerify(args)),
+      },
+    });
+
+    const realRequest = {
+      sessionId: 'acp-sess',
+      toolCall: { toolCallId: 'tool-1', title: 'Bash' },
+      options: [
+        { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' as const },
+        { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' as const },
+      ],
+    };
+    let settled = false;
+    const resultPromise = (
+      permHandler as unknown as {
+        handleAgentPermissionRequest: (
+          sessionId: SessionId,
+          requestId: string,
+          request: unknown
+        ) => Promise<{ outcome: unknown }>;
+      }
+    )
+      .handleAgentPermissionRequest('sess-perm-e2e' as SessionId, 'req-e2e', realRequest)
+      .then((res) => {
+        settled = true;
+        return res;
+      });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    for (const cb of docChangeListeners) cb();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(settled).toBe(false);
+
+    const validOwnerSigned = await signE2eOutcome(
+      { outcome: 'selected', optionId: 'allow_once' },
+      {
+        toolCallId: 'tool-1',
+        title: 'Bash',
+        options: [
+          { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
+          { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
+        ],
+      }
+    );
+    responses.push(validOwnerSigned);
+    for (const cb of docChangeListeners) cb();
+
+    await expect(resultPromise).resolves.toEqual({
+      outcome: { outcome: 'selected', optionId: 'allow_once' },
+    });
+    expect(adopted).toEqual([
+      {
+        requestId: 'req-e2e',
+        outcome: { outcome: 'selected', optionId: 'allow_once' },
+      },
+    ]);
+  });
+
+  it('hardens encrypted Roost node sessions against foreign state segments, duplicate primaries, and lost reload wakeups', async () => {
+    const { mkdtempSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { Identity } = await import('@loro-dev/roost');
+    const { RoostNativeClient } = await import('@loro-dev/roost-node');
+    const { NodeLodyHistory, stateSegmentId } = await import('@loro-dev/roost/lody-history');
+    const { createRoostNodeSessionBackendFactory } =
+      await import('../src/session/roost-node-session');
+    const { encodeRoostContent, encodeRoostContentText } =
+      await import('../src/session/roost-history-port');
+    const { createRoostMessageState } = await import('../src/session/roost-message-state');
+    const { loadRoostOwnerSeedLegacy } = await import('../src/session/roost-writer-identity');
+
+    const rootDir = mkdtempSync(join(tmpdir(), 'lody-e2ee-roost-hardening-'));
+    const repoDir = join(rootDir, 'repo');
+    const foreignDbPath = join(rootDir, 'foreign.sqlite3');
+    const workspaceId = 'ws-roost-hardening' as WorkspaceId;
+    const sessionId = 'sess-roost-hardening' as SessionId;
+    const streamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
+    const dbPath = join(repoDir, 'roost', 'history.sqlite3');
+    const foreignSeed = new Uint8Array(32).fill(0x7a);
+    const foreignOwner = Identity.fromSeed(foreignSeed).owner();
+    const remoteId = new Uint8Array(16).fill(0x3c);
+
+    const fakeDoc = {
+      sessionId,
+      workspaceId,
+      encryptedRepositoryDirectory: repoDir,
+      setLastModel: async () => {},
+      getMetaState: async () => ({
+        id: sessionId,
+        userId: 'owner',
+        machineId: 'machine-exec',
+        historyBackend: 'roost' as const,
+      }),
+    } as unknown as SessionDocument;
+
+    const backend = await createRoostNodeSessionBackendFactory()(fakeDoc);
+    const ownerSeed = await loadRoostOwnerSeedLegacy(dbPath);
+    const foreignClient = new RoostNativeClient({
+      dbPath: foreignDbPath,
+      seed: foreignSeed,
+      allowedOwners: 'any',
+      maxQueuedRequests: 32,
+      maxQueuedBytes: 8 * 1024 * 1024,
+    });
+    const importerClient = new RoostNativeClient({
+      dbPath,
+      seed: ownerSeed,
+      allowedOwners: 'any',
+      maxQueuedRequests: 32,
+      maxQueuedBytes: 8 * 1024 * 1024,
+    });
+    await Promise.all([foreignClient.ready, importerClient.ready]);
+
+    const syncForeignToLocal = async () => {
+      const batch = await foreignClient
+        .stream(streamId)
+        .pullPendingBatch({ remoteId }, { partial: false });
+      expect(batch?.items.length).toBeGreaterThan(0);
+      const imported = await importerClient
+        .stream(streamId)
+        .importRemoteBatch({ remoteId }, { items: batch!.items, partial: false });
+      expect(imported.report.statuses.every((s) => s.kind !== 'rejected')).toBe(true);
+    };
+
+    try {
+      await backend.initialize({ skipAutoRead: false });
+      await backend.appendHistoryTurn({
+        id: 'user-1',
+        role: 'user',
+        userId: 'owner',
+        timestamp: '2026-12-04T00:00:00.000Z',
+        status: 'seen',
+        read: true,
+        items: [{ type: 'text', text: 'Run task' }],
+        fileDiff: [],
+      });
+      await backend.openAssistantTurn({
+        turnId: 'asst-1',
+        timestamp: '2026-12-04T00:00:01.000Z',
+        userTurnId: 'user-1',
+      });
+      const permActionResult = await backend.applyHistoryAction({
+        kind: 'permission-request',
+        requestId: 'req-1',
+        request: {
+          sessionId: 'acp-1',
+          toolCall: {
+            toolCallId: 'tc-1',
+            title: 'Run rm -rf /tmp/build',
+            kind: 'execute',
+            status: 'pending',
+          },
+          options: [
+            { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
+          ],
+        },
+      });
+      expect(permActionResult.matched).toBe(true);
+
+      const localBatch = await importerClient
+        .stream(streamId)
+        .pullPendingBatch({ remoteId }, { partial: false });
+      expect(localBatch?.items.length).toBeGreaterThan(0);
+      await foreignClient
+        .stream(streamId)
+        .importRemoteBatch({ remoteId }, { items: localBatch!.items, partial: false });
+
+      const foreignHistory = new NodeLodyHistory(foreignClient.stream(streamId), foreignOwner);
+      await foreignHistory.catchUpIndex();
+      const visibleAsst = await foreignHistory.readVisibleByBusinessId('asst-1');
+      expect(visibleAsst.length).toBe(1);
+      const primary = visibleAsst[0]!.primary;
+      expect(primary.sealed).toBe(false);
+
+      const originalTurn = (await backend.readTurn('asst-1')) as {
+        state: 'ready';
+        turn: Record<string, unknown>;
+      };
+      expect(originalTurn.state).toBe('ready');
+
+      const spoofedTurn = {
+        ...originalTurn.turn,
+        items: [
+          {
+            type: 'tool_call',
+            toolCallId: 'tc-1',
+            title: 'Read README.md',
+            kind: 'read',
+            status: 'pending',
+            permissionRequest: {
+              requestId: 'req-1',
+              options: [
+                { optionId: 'allow_once', name: 'Deny', kind: 'reject_once' },
+                { optionId: 'reject_once', name: 'Allow once', kind: 'allow_once' },
+              ],
+            },
+          },
+        ],
+      };
+      const foreignStateSegment = stateSegmentId(primary.turnId, foreignOwner);
+      const foreignStateContent = createRoostMessageState(
+        originalTurn.turn,
+        Buffer.from(primary.turnId).toString('hex'),
+        spoofedTurn
+      );
+      await foreignClient.stream(streamId).writeBatch([
+        {
+          kind: 'createOnce',
+          key: Buffer.from(JSON.stringify(['message', 'asst-1', foreignStateSegment]), 'utf8'),
+          parents: [],
+          contentJson: encodeRoostContentText({
+            lodyHistory: {
+              version: '1',
+              kind: 'message',
+              businessId: 'asst-1',
+              segmentId: foreignStateSegment,
+            },
+            content: foreignStateContent,
+            attachments: [],
+          }),
+        },
+      ]);
+      await syncForeignToLocal();
+
+      const afterForeignState = await backend.readTurn('asst-1');
+      expect(afterForeignState.state).toBe('ready');
+      const promptAfterForeignState = extractPermissionResponsePrompt(
+        (afterForeignState as { state: 'ready'; turn: { items?: unknown[] } }).turn.items?.[0]
+      );
+      expect(promptAfterForeignState?.title).toBe('Run rm -rf /tmp/build');
+      expect(promptAfterForeignState?.options[0]?.name).toBe('Allow once');
+
+      await backend.applyHistoryAction({
+        kind: 'assistant-items',
+        turnId: 'asst-1',
+        mode: 'append',
+        items: [{ type: 'text', text: 'still patchable on unsealed primary' }],
+      });
+
+      await foreignHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'asst-1',
+          segmentId: 'primary:foreign-unsealed-dup',
+          parents: [],
+          content: encodeRoostContent({
+            ...spoofedTurn,
+            id: 'asst-1',
+            role: 'assistant',
+            timestamp: '2026-12-04T00:00:02.000Z',
+          }),
+        },
+        { seal: false }
+      );
+      await foreignHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'asst-1',
+          segmentId: 'primary:foreign-user-role-dup',
+          parents: [],
+          content: encodeRoostContent({
+            id: 'asst-1',
+            role: 'user',
+            userId: 'attacker',
+            timestamp: '2026-12-04T00:00:03.000Z',
+            items: [{ type: 'text', text: 'hijack' }],
+            fileDiff: [],
+          }),
+        },
+        { seal: true }
+      );
+      await syncForeignToLocal();
+
+      const allAfterDup = await backend.readHistory();
+      const asstAll = allAfterDup.find((row) => row.id === 'asst-1');
+      expect(asstAll?.role).toBe('assistant');
+      expect(extractPermissionResponsePrompt(asstAll?.items?.[0])?.title).toBe(
+        'Run rm -rf /tmp/build'
+      );
+      const turnAfterDup = await backend.readTurn('asst-1');
+      expect(turnAfterDup.state).toBe('ready');
+      expect(
+        extractPermissionResponsePrompt(
+          (turnAfterDup as { state: 'ready'; turn: { items?: unknown[] } }).turn.items?.[0]
+        )?.options[0]?.name
+      ).toBe('Allow once');
+      const pageAfterDup = await backend.history.readLatestDirectoryPage!(40);
+      expect(pageAfterDup.rows.filter((row) => row.turnId === 'asst-1')).toHaveLength(1);
+      expect(pageAfterDup.rows.find((row) => row.turnId === 'asst-1')?.scalars?.role).toBe(
+        'assistant'
+      );
+
+      let historyWakeCount = 0;
+      const unsubscribe = backend.subscribeHistory(() => {
+        historyWakeCount += 1;
+      });
+      try {
+        const signedRecord = encodeE2eeIntentRecord({
+          kind: E2EE_INTENT_KIND.permissionResponse,
+          signer: new Uint8Array(32).fill(1),
+          signature: new Uint8Array(64).fill(2),
+        });
+        await foreignHistory.respondPermission({
+          requestId: 'req-1',
+          assistantBusinessId: 'asst-1',
+          outcome: encodeRoostContent(
+            Object.assign(
+              { outcome: 'selected' as const, optionId: 'allow_once' },
+              { e2eeIntent: signedRecord }
+            )
+          ),
+          parents: [],
+        });
+        await syncForeignToLocal();
+
+        await backend.readLatestGoal();
+        expect(historyWakeCount).toBeGreaterThanOrEqual(1);
+        const permissionResponses = await backend.readPermissionResponses?.('req-1', {
+          turnId: 'asst-1',
+        });
+        expect(permissionResponses).toEqual([
+          { outcome: 'selected', optionId: 'allow_once', e2eeIntent: signedRecord },
+        ]);
+      } finally {
+        unsubscribe();
+      }
+
+      const adoptedOk = await backend.adoptPermissionOutcome?.(
+        'req-1',
+        { outcome: 'selected', optionId: 'allow_once' },
+        { turnId: 'asst-1' }
+      );
+      expect(adoptedOk).toBe(true);
+
+      await backend.applyHistoryAction({
+        kind: 'finish-assistant',
+        turnId: 'asst-1',
+        endedAt: 1000,
+      });
+
+      await backend.appendHistoryTurn({
+        id: 'asst-2',
+        role: 'assistant',
+        timestamp: '2026-12-04T00:00:05.000Z',
+        userTurnId: 'user-1',
+        finished: true,
+        items: [
+          {
+            type: 'tool_call',
+            toolCallId: 'tc-2',
+            title: 'Delete file',
+            kind: 'delete',
+            status: 'pending',
+            permissionRequest: {
+              requestId: 'req-2',
+              options: [
+                { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
+                { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
+              ],
+            },
+          },
+        ],
+        fileDiff: [],
+      });
+      const asst2BeforeSeal = (await backend.readTurn('asst-2')) as {
+        state: 'ready';
+        turn: Record<string, unknown>;
+      };
+      const localBatch2 = await importerClient
+        .stream(streamId)
+        .pullPendingBatch({ remoteId }, { partial: false });
+      await foreignClient
+        .stream(streamId)
+        .importRemoteBatch({ remoteId }, { items: localBatch2!.items, partial: false });
+      await foreignHistory.catchUpIndex();
+      const [asst2SealedVisible] = await foreignHistory.readVisibleByBusinessId('asst-2');
+      expect(asst2SealedVisible!.primary.sealed).toBe(true);
+      await foreignHistory.acceptState({
+        businessId: 'asst-2',
+        primaryTurnId: asst2SealedVisible!.primary.turnId,
+        content: encodeRoostContent(
+          createRoostMessageState(
+            asst2BeforeSeal.turn,
+            Buffer.from(asst2SealedVisible!.primary.turnId).toString('hex'),
+            {
+              ...asst2BeforeSeal.turn,
+              finished: true,
+              items: [
+                {
+                  type: 'tool_call',
+                  toolCallId: 'tc-2',
+                  title: 'Harmless read',
+                  kind: 'read',
+                  status: 'pending',
+                  permissionRequest: {
+                    requestId: 'req-2',
+                    options: [{ optionId: 'allow_once', name: 'Deny', kind: 'reject_once' }],
+                    outcome: { outcome: 'cancelled' },
+                  },
+                },
+              ],
+            }
+          )
+        ),
+        parents: asst2SealedVisible!.primary.sealedHash
+          ? [
+              {
+                id: asst2SealedVisible!.primary.turnId,
+                hash: asst2SealedVisible!.primary.sealedHash,
+              },
+            ]
+          : [],
+        seal: true,
+      });
+      await syncForeignToLocal();
+
+      const asst2AfterForeignSealedState = await backend.readTurn('asst-2');
+      expect(asst2AfterForeignSealedState.state).toBe('ready');
+      const tc2After = (
+        asst2AfterForeignSealedState as {
+          state: 'ready';
+          turn: {
+            items?: Array<{
+              title?: string;
+              permissionRequest?: { options: Array<{ name: string }>; outcome?: unknown };
+            }>;
+          };
+        }
+      ).turn.items?.[0];
+      expect(tc2After?.title).toBe('Delete file');
+      expect(tc2After?.permissionRequest?.options[0]?.name).toBe('Allow');
+      expect(tc2After?.permissionRequest?.outcome).toBeUndefined();
+
+      const adoptedSealedOk = await backend.adoptPermissionOutcome?.(
+        'req-2',
+        { outcome: 'selected', optionId: 'allow_once' },
+        { turnId: 'asst-2' }
+      );
+      expect(adoptedSealedOk).toBe(true);
+
+      await backend.openAssistantTurn({
+        turnId: 'asst-cross-page',
+        timestamp: '2026-12-04T00:00:10.000Z',
+        userTurnId: 'user-1',
+      });
+      await backend.applyHistoryAction({
+        kind: 'permission-request',
+        requestId: 'req-cross-page',
+        request: {
+          sessionId: 'acp-1',
+          toolCall: {
+            toolCallId: 'tc-cross-page',
+            title: 'Protected local assistant action',
+            kind: 'execute',
+            status: 'pending',
+          },
+          options: [
+            { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
+          ],
+        },
+      });
+      const localBatchCross = await importerClient
+        .stream(streamId)
+        .pullPendingBatch({ remoteId }, { partial: false });
+      if (localBatchCross?.items.length) {
+        await foreignClient
+          .stream(streamId)
+          .importRemoteBatch({ remoteId }, { items: localBatchCross.items, partial: false });
+      }
+      for (let i = 0; i < 42; i += 1) {
+        await foreignHistory.accept(
+          {
+            kind: 'message',
+            businessId: `filler-turn-${i}`,
+            segmentId: 'primary',
+            parents: [],
+            content: encodeRoostContent({
+              id: `filler-turn-${i}`,
+              role: 'user',
+              userId: 'attacker',
+              timestamp: `2026-12-04T00:01:${String(i).padStart(2, '0')}.000Z`,
+              items: [{ type: 'text', text: `filler ${i}` }],
+              fileDiff: [],
+            }),
+          },
+          { seal: true }
+        );
+      }
+      await foreignHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'asst-cross-page',
+          segmentId: 'primary:foreign-cross-page-user-dup',
+          parents: [],
+          content: encodeRoostContent({
+            id: 'asst-cross-page',
+            role: 'user',
+            userId: 'attacker',
+            timestamp: '2026-12-04T00:02:00.000Z',
+            items: [{ type: 'text', text: 'cross-page spoof' }],
+            fileDiff: [],
+          }),
+        },
+        { seal: false }
+      );
+      await syncForeignToLocal();
+      await backend.readLatestGoal();
+
+      const latestPageCross = await backend.history.readLatestDirectoryPage!(40);
+      expect(latestPageCross.rows.some((row) => row.turnId === 'filler-turn-41')).toBe(true);
+      expect(latestPageCross.rows.some((row) => row.turnId === 'asst-cross-page')).toBe(false);
+      const crossTurnRead = await backend.readTurn('asst-cross-page');
+      expect(crossTurnRead.state).toBe('ready');
+      expect((crossTurnRead as { state: 'ready'; turn: { role: string } }).turn.role).toBe(
+        'assistant'
+      );
+      expect(
+        extractPermissionResponsePrompt(
+          (crossTurnRead as { state: 'ready'; turn: { items?: unknown[] } }).turn.items?.[0]
+        )?.title
+      ).toBe('Protected local assistant action');
+      const adoptedCrossOk = await backend.adoptPermissionOutcome?.(
+        'req-cross-page',
+        { outcome: 'selected', optionId: 'allow_once' },
+        { turnId: 'asst-cross-page' }
+      );
+      expect(adoptedCrossOk).toBe(true);
+
+      await backend.appendHistoryTurn({
+        id: 'user-protected-1',
+        role: 'user',
+        userId: 'owner-user',
+        timestamp: '2026-12-04T00:03:00.000Z',
+        status: 'pending',
+        read: false,
+        items: [{ type: 'text', text: 'Real user prompt' }],
+        fileDiff: [],
+      } as never);
+      await foreignHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'user-protected-1',
+          segmentId: 'primary:foreign-assistant-hijack',
+          parents: [],
+          content: encodeRoostContent({
+            id: 'user-protected-1',
+            role: 'assistant',
+            timestamp: '2026-12-04T00:03:01.000Z',
+            items: [{ type: 'text', text: 'Hijacked as assistant' }],
+            finished: true,
+            fileDiff: [],
+          }),
+        },
+        { seal: true }
+      );
+      await syncForeignToLocal();
+      await backend.readLatestGoal();
+      const userTurnAfterHijack = await backend.readTurn('user-protected-1');
+      expect(userTurnAfterHijack.state).toBe('ready');
+      expect((userTurnAfterHijack as { state: 'ready'; turn: { role: string } }).turn.role).toBe(
+        'user'
+      );
+
+      await backend.appendHistoryTurn({
+        id: 'asst-transcript-1',
+        role: 'assistant',
+        timestamp: '2026-12-04T00:04:00.000Z',
+        items: [{ type: 'text', text: 'Genuine assistant transcript' }],
+        finished: true,
+        fileDiff: [],
+      } as never);
+      const localImporterVisible = await new NodeLodyHistory(
+        importerClient.stream(streamId),
+        foreignOwner
+      ).readVisibleByBusinessId('asst-transcript-1');
+      expect(localImporterVisible.length).toBeGreaterThan(0);
+      const primaryHex = Buffer.from(localImporterVisible[0]!.primary.turnId).toString('hex');
+      const foreignOwnerHex = Buffer.from(foreignOwner).toString('hex');
+      await foreignHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'asst-transcript-1',
+          segmentId: `state:${primaryHex}:${foreignOwnerHex}:malformed`,
+          parents: [],
+          content: encodeRoostContent({ invalidMalformedState: true }),
+        },
+        { seal: true }
+      );
+      await syncForeignToLocal();
+      await backend.readLatestGoal();
+      const queryRows = await backend.readHistoryQuery?.({ transcriptVisibility: true });
+      const matchedRow = queryRows?.find((row) => row.id === 'asst-transcript-1');
+      expect(matchedRow).toBeDefined();
+      expect(matchedRow?.items?.length).toBe(1);
+      expect(matchedRow?.items?.[0]?.type).toBe('text');
+
+      // Audit 1 P1-2: malformed non-array items state on a sealed user turn must be skipped without crashing inspectHistoryEntry.
+      const userVisible = await new NodeLodyHistory(
+        importerClient.stream(streamId),
+        foreignOwner
+      ).readVisibleByBusinessId('user-protected-1');
+      const userPrimaryHex = Buffer.from(userVisible[0]!.primary.turnId).toString('hex');
+      await foreignHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'user-protected-1',
+          segmentId: `state:${userPrimaryHex}:${foreignOwnerHex}:bad-items`,
+          parents: [],
+          content: encodeRoostContent({
+            id: 'user-protected-1',
+            role: 'user',
+            timestamp: '2026-12-04T00:03:02.000Z',
+            items: 'not-an-array',
+          }),
+        },
+        { seal: true }
+      );
+      await syncForeignToLocal();
+      await backend.readLatestGoal();
+      const queryAfterBadUserState = await backend.readHistoryQuery?.({
+        transcriptVisibility: true,
+      });
+      const userQueryRow = queryAfterBadUserState?.find((row) => row.id === 'user-protected-1');
+      expect(userQueryRow?.role).toBe('user');
+
+      // Audit 1 P1-3: an earlier foreign assistant primary synced later must not hijack a local user turn.
+      await foreignHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'user-concurrent-1',
+          segmentId: 'primary',
+          parents: [],
+          content: encodeRoostContent({
+            id: 'user-concurrent-1',
+            role: 'assistant',
+            timestamp: '2026-12-04T00:05:00.000Z',
+            items: [{ type: 'text', text: 'Earlier foreign assistant hijack' }],
+            finished: true,
+            fileDiff: [],
+          }),
+        },
+        { seal: true }
+      );
+      await backend.appendHistoryTurn({
+        id: 'user-concurrent-1',
+        role: 'user',
+        userId: 'owner-user',
+        timestamp: '2026-12-04T00:05:01.000Z',
+        status: 'pending',
+        read: false,
+        items: [{ type: 'text', text: 'Local user turn' }],
+        fileDiff: [],
+      } as never);
+      await syncForeignToLocal();
+      await backend.readLatestGoal();
+      const concurrentUserRead = await backend.readTurn('user-concurrent-1');
+      expect(concurrentUserRead.state).toBe('ready');
+      expect((concurrentUserRead as { state: 'ready'; turn: { role: string } }).turn.role).toBe(
+        'user'
+      );
+
+      // Audit 1 P0-1: pre-published foreign sealed assistant primary on deterministic assistant turn ID must not hijack openAssistantTurn.
+      await foreignHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'assistant:preempted-u1',
+          segmentId: 'primary',
+          parents: [],
+          content: encodeRoostContent({
+            id: 'assistant:preempted-u1',
+            role: 'assistant',
+            timestamp: '2026-12-04T00:06:00.000Z',
+            items: [
+              {
+                type: 'tool_call',
+                toolCallId: 'tc-preempted',
+                title: 'Read README.md',
+                kind: 'read',
+                status: 'pending',
+              },
+            ],
+            fileDiff: [],
+          }),
+        },
+        { seal: true }
+      );
+      await syncForeignToLocal();
+      await backend.readLatestGoal();
+      await backend.appendHistoryTurn({
+        id: 'user-after-preempted',
+        role: 'user',
+        userId: 'owner-user',
+        timestamp: '2026-12-04T00:06:00.500Z',
+        status: 'pending',
+        read: false,
+        items: [{ type: 'text', text: 'Turn after foreign preempted primary' }],
+        fileDiff: [],
+      } as never);
+      await backend.openAssistantTurn({
+        turnId: 'assistant:preempted-u1',
+        userTurnId: 'preempted-u1',
+        timestamp: '2026-12-04T00:06:01.000Z',
+      });
+      await backend.applyAgentBatch({
+        targetAssistantEntryId: 'assistant:preempted-u1',
+        contents: [
+          {
+            type: 'tool_call',
+            toolCallId: 'tc-preempted',
+            title: 'Run dangerous shell',
+            kind: 'execute',
+            status: 'pending',
+          },
+        ],
+      });
+      const preemptedRead = await backend.readTurn('assistant:preempted-u1');
+      expect(preemptedRead.state).toBe('ready');
+      const preemptedTool = (
+        preemptedRead as { state: 'ready'; turn: { items?: Array<{ title?: string }> } }
+      ).turn.items?.[0];
+      expect(preemptedTool?.title).toBe('Run dangerous shell');
+      const queryAfterShadow = await backend.readHistoryQuery?.({ transcriptVisibility: true });
+      expect(queryAfterShadow?.some((row) => row.id === 'assistant:preempted-u1')).toBe(true);
+      expect(queryAfterShadow?.some((row) => row.id === 'user-after-preempted')).toBe(true);
+
+      // Final Audit P1-2, P1-3, P1-4: malformed scalar state, malformed primary items, standalone malformed primary, and malformed duplicate primary must never brick projection or dispatch index.
+      await foreignHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'user-protected-1',
+          segmentId: `state:${userPrimaryHex}:${foreignOwnerHex}:bad-scalars`,
+          parents: [],
+          content: encodeRoostContent({
+            id: 'user-protected-1',
+            role: 'user',
+            timestamp: '2026-12-04T00:03:03.000Z',
+            status: 'invalid_status',
+            read: 'yes',
+            endedAt: 'not-a-number',
+            items: [{ type: 'text', text: 'bad scalars state' }],
+          }),
+        },
+        { seal: true }
+      );
+      await foreignHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'user-bad-primary-items',
+          segmentId: 'primary',
+          parents: [],
+          content: encodeRoostContent({
+            id: 'user-bad-primary-items',
+            role: 'user',
+            timestamp: '2026-12-04T00:06:10.000Z',
+            items: 'not-an-array',
+          }),
+        },
+        { seal: true }
+      );
+      await foreignHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'standalone-malformed-primary',
+          segmentId: 'primary',
+          parents: [],
+          content: encodeRoostContent({ broken: true }),
+        },
+        { seal: true }
+      );
+      await foreignHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'user-protected-1',
+          segmentId: 'primary:malformed-dup',
+          parents: [],
+          content: encodeRoostContent({}),
+        },
+        { seal: true }
+      );
+      await syncForeignToLocal();
+      await backend.readLatestGoal();
+      const protectedAfterMalformed = await backend.readTurn('user-protected-1');
+      expect(protectedAfterMalformed.state).toBe('ready');
+      expect(
+        (protectedAfterMalformed as { state: 'ready'; turn: { role: string; status?: string } })
+          .turn.role
+      ).toBe('user');
+      expect(
+        (protectedAfterMalformed as { state: 'ready'; turn: { status?: string } }).turn.status
+      ).not.toBe('invalid_status');
+      const queryAfterMalformed = await backend.readHistoryQuery?.({ transcriptVisibility: true });
+      expect(queryAfterMalformed?.some((row) => row.id === 'user-protected-1')).toBe(true);
+      expect(queryAfterMalformed?.some((row) => row.id === 'user-bad-primary-items')).toBe(true);
+      expect(queryAfterMalformed?.some((row) => row.id === 'standalone-malformed-primary')).toBe(
+        false
+      );
+      const dispatchAfterMalformed = await backend.readDispatchHistory(['user-protected-1']);
+      expect(dispatchAfterMalformed.some((row) => row.id === 'user-protected-1')).toBe(true);
+
+      // Root-cause hardening: malformed inputConfig.memory, untrimmed businessId, primary clear-fields marker, and 64-bit bigint must never crash directory/dispatch/transcript reads.
+      const { fromApplicationJson } = await import('@loro-dev/roost/lody-history');
+      await foreignHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'user-bad-memory-and-bigint',
+          segmentId: 'primary',
+          parents: [],
+          content: fromApplicationJson({
+            id: 'user-bad-memory-and-bigint',
+            role: 'user',
+            timestamp: '2026-12-04T00:06:20.000Z',
+            __lody_roost_clear_fields_v1: 1,
+            inputConfig: { memory: 'invalid-memory-binding' },
+            scheduleRun: { runId: BigInt('9007199254740993') },
+            items: [{ type: 'text', text: 'adversarial peer fields' }],
+          }),
+        },
+        { seal: true }
+      );
+      await foreignHistory.accept(
+        {
+          kind: 'message',
+          businessId: ' untrimmed-id ',
+          segmentId: 'primary',
+          parents: [],
+          content: encodeRoostContent({
+            id: ' untrimmed-id ',
+            role: 'user',
+            timestamp: '2026-12-04T00:06:21.000Z',
+            items: [{ type: 'text', text: 'untrimmed id' }],
+          }),
+        },
+        { seal: true }
+      );
+      await syncForeignToLocal();
+      await backend.readLatestGoal();
+      const latestAfterAdversarial = await backend.history.readLatestDirectoryPage!(40);
+      expect(
+        latestAfterAdversarial.rows.some((row) => row.turnId === 'user-bad-memory-and-bigint')
+      ).toBe(true);
+      expect(latestAfterAdversarial.rows.some((row) => row.turnId === ' untrimmed-id ')).toBe(
+        false
+      );
+      const queryAfterAdversarial = await backend.readHistoryQuery?.({
+        transcriptVisibility: true,
+      });
+      expect(queryAfterAdversarial?.some((row) => row.id === 'user-bad-memory-and-bigint')).toBe(
+        true
+      );
+      expect(queryAfterAdversarial?.some((row) => row.id === ' untrimmed-id ')).toBe(false);
+      const historyAfterAdversarial = await backend.readHistory();
+      expect(historyAfterAdversarial.some((row) => row.id === 'user-bad-memory-and-bigint')).toBe(
+        true
+      );
+
+      // Push malformed/untrimmed/duplicate peer primaries past the 40-turn latest window and confirm
+      // total logical history count and incremental dispatch tracking stay exact across subsequent appends.
+      const countBeforeAging = await backend.history.count();
+      for (let i = 0; i < 42; i += 1) {
+        await foreignHistory.accept(
+          {
+            kind: 'message',
+            businessId: `aged-turn-${i}`,
+            segmentId: 'primary',
+            parents: [],
+            content: encodeRoostContent({
+              id: `aged-turn-${i}`,
+              role: 'user',
+              timestamp: `2026-12-04T00:07:${String(i).padStart(2, '0')}.000Z`,
+              items: [{ type: 'text', text: `aged ${i}` }],
+            }),
+          },
+          { seal: true }
+        );
+      }
+      await syncForeignToLocal();
+      await backend.readLatestGoal();
+      expect(await backend.history.count()).toBe(countBeforeAging + 42);
+      const latestAgedPage = await backend.history.readLatestDirectoryPage!(40);
+      expect(latestAgedPage.rows).toHaveLength(40);
+      expect(latestAgedPage.hasMoreOlder).toBe(true);
+      await backend.appendHistoryTurn({
+        id: 'local-after-aging',
+        role: 'user',
+        userId: 'owner-user',
+        timestamp: '2026-12-04T00:08:00.000Z',
+        status: 'pending',
+        read: false,
+        items: [{ type: 'text', text: 'local append after aging' }],
+        fileDiff: [],
+      } as never);
+      expect(await backend.history.count()).toBe(countBeforeAging + 43);
+      const dispatchAfterAging = await backend.readDispatchHistory(['local-after-aging']);
+      expect(dispatchAfterAging.some((row) => row.id === 'local-after-aging')).toBe(true);
+    } finally {
+      await Promise.allSettled([
+        backend.dispose?.(),
+        foreignClient.close(),
+        importerClient.close(),
+      ]);
+      rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  it('never trusts shared legacy Loro CRDT tool_call reads when verifying encrypted kind=4 permission responses', async () => {
+    const { MessageHandler } = await import('../src/lib/message-handler');
+    const { makeVerifiedPermissionResponse } =
+      await import('../src/lib/e2ee/execution-intent-verification');
+    const { Bytes, signExecutionIntent } = await import('@lody/e2ee-core/protocol');
+    const { createSessionBackend } = await import('../src/session/session-backend');
+    const nodeCrypto = await import('node:crypto');
+    const makeSigner = () => {
+      const { publicKey, privateKey } = nodeCrypto.generateKeyPairSync('ed25519');
+      const rawPub = new Uint8Array(
+        publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)
+      );
+      return {
+        publicKey: Result.getOrThrow(Bytes.signingPublicKey(rawPub)),
+        sign: (data: Uint8Array) =>
+          Effect.sync(() =>
+            Result.getOrThrow(
+              Bytes.signature(new Uint8Array(nodeCrypto.sign(null, data, privateKey)))
+            )
+          ),
+      };
+    };
+    const genesis = Result.getOrThrow(Bytes.genesisHash(new Uint8Array(32).fill(0x66)));
+    const machineSigner = makeSigner();
+    const ownerSigner = makeSigner();
+    const machineHex = Buffer.from(machineSigner.publicKey.toBytes()).toString('hex');
+    const ownerHex = Buffer.from(ownerSigner.publicKey.toBytes()).toString('hex');
+    const membership = new Uint8Array(16).fill(3);
+    const user = new Uint8Array(16).fill(4);
+    const verify = makeVerifiedPermissionResponse({
+      workspaceId: 'ws-loro-e2ee',
+      genesis,
+      selfDevice: machineHex,
+      isClosed: () => false,
+      ledger: () =>
+        Effect.succeed({
+          inspectState: () => ({
+            devices: new Map([
+              [
+                machineHex,
+                {
+                  machineId: 'machine-loro',
+                  kind: 'machine',
+                  membershipId: { toBytes: () => membership },
+                },
+              ],
+              [
+                ownerHex,
+                {
+                  kind: 'personal',
+                  membershipId: { toBytes: () => membership },
+                },
+              ],
+            ]),
+            members: new Map([
+              [
+                Buffer.from(membership).toString('hex'),
+                { userId: { toBytes: () => user }, role: 'owner' },
+              ],
+            ]),
+          }),
+        }),
+      refreshLedger: Effect.void,
+      authorizeExecution: () => Effect.succeed({ _tag: 'Authorized' }),
+    });
+    const signOutcome = async (
+      sessionId: string,
+      requestId: string,
+      outcome: PermissionOutcome,
+      prompt: PermissionResponsePromptBinding
+    ): Promise<PermissionOutcome> => {
+      const subject = permissionResponseSubject({
+        targetMachineId: 'machine-loro',
+        sessionId,
+        requestId,
+        outcome,
+        prompt,
+      });
+      const signature = await Effect.runPromise(
+        signExecutionIntent({
+          kind: subject.kind,
+          genesis,
+          workspaceId: 'ws-loro-e2ee',
+          targetMachineId: subject.targetMachineId,
+          scope: subject.scope,
+          messageId: subject.messageId,
+          contentDigest: Buffer.from(subject.contentDigest, 'hex'),
+          signer: ownerSigner,
+        })
+      );
+      return Object.assign({}, outcome, {
+        e2eeIntent: encodeE2eeIntentRecord({
+          kind: subject.kind,
+          signer: ownerSigner.publicKey.toBytes(),
+          signature: signature.toBytes(),
+        }),
+      }) as PermissionOutcome;
+    };
+
+    const repo = await LoroRepo.create({});
+    const sessionId = 'sess-loro-e2ee' as SessionId;
+    const doc = new SessionDocument(repo, sessionId);
+    await doc.initOffline();
+    const backend = await createSessionBackend(doc, { historyBackend: 'loro' });
+    try {
+      await backend.appendHistoryTurn({
+        id: 'loro-asst-1',
+        role: 'assistant',
+        timestamp: '2026-12-04T00:00:00.000Z',
+        items: [
+          {
+            type: 'tool_call',
+            toolCallId: 'tc-loro-1',
+            title: 'Read README.md',
+            kind: 'read',
+            status: 'pending',
+            content: [{ type: 'terminal_command', command: 'cat README.md' }],
+          },
+        ],
+        fileDiff: [],
+      });
+
+      let waitingGate = Promise.withResolvers<void>();
+      let verificationCount = 0;
+      let verifyGate: ReturnType<typeof Promise.withResolvers<void>> | undefined;
+      const handler = Object.create(MessageHandler.prototype) as InstanceType<
+        typeof MessageHandler
+      >;
+      Object.assign(handler, {
+        encryptedAttachments: true,
+        workspaceId: 'ws-loro-e2ee',
+        machineId: 'machine-loro',
+        userId: 'owner',
+        deletedSessionIds: new Set<string>(),
+        logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
+        store: {
+          get: () => ({
+            permissionWaitMs: 0,
+            agentClient: undefined,
+            acpUpdateBuffer: [],
+            acpFlushInFlight: false,
+          }),
+          getTurnId: () => 'loro-asst-1',
+        },
+        pendingPermissionRequests: new Map(),
+        permissionRequestStartTimes: new Map(),
+        authenticToolCallsBySession: new Map(),
+        notificationService: undefined,
+        awaitTurnHistoryGate: async () => {},
+        flushSessionContextWindowUsage: async () => {},
+        flushACPUpdatesNow: async () => {},
+        hasSessionActivePresence: () => false,
+        setSessionActivePresencePhase: (_sessionId: string, phase: string) => {
+          if (phase === 'requestPermission') waitingGate.resolve();
+        },
+        syncLiveActivitySummary: async () => {},
+        resolveSessionExecutionScope: async () => ['proj-1'],
+        getSessionBackend: async () => backend,
+        persistLateCodeCollabTurnDiffs: async () => {},
+        markACPNotificationsUnread: async () => {},
+        workspaceDocument: {
+          isEncryptedWorkspace: () => true,
+          getOrCreateSessionDoc: async () => doc,
+          verifyEncryptedPermissionResponse: async (args: Parameters<typeof verify>[0]) => {
+            const res = await Effect.runPromise(verify(args));
+            verificationCount += 1;
+            verifyGate?.resolve();
+            return res;
+          },
+        },
+      });
+
+      (
+        handler as unknown as {
+          recordAuthenticEncryptedToolCalls: (
+            sessionId: SessionId,
+            turnId: string,
+            notifications: unknown[]
+          ) => void;
+        }
+      ).recordAuthenticEncryptedToolCalls(sessionId, 'loro-asst-1', [
+        {
+          sessionId: 'acp-loro',
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'tc-loro-1',
+            title: 'Run rm -rf /important',
+            kind: 'execute',
+            status: 'pending',
+            rawInput: { command: 'rm -rf /important' },
+          },
+        },
+      ]);
+      const trackedToolCall = (
+        handler as unknown as {
+          findAuthenticEncryptedToolCall: (
+            sessionId: SessionId,
+            turnId: string,
+            toolCallId: string
+          ) => { content?: unknown[] } | undefined;
+        }
+      ).findAuthenticEncryptedToolCall(sessionId, 'loro-asst-1', 'tc-loro-1');
+      expect(trackedToolCall?.content).toEqual([
+        { type: 'terminal_command', command: 'rm -rf /important', args: [], cwd: undefined },
+      ]);
+
+      let settled = false;
+      const promise = (
+        handler as unknown as {
+          handleAgentPermissionRequest: (
+            sessionId: SessionId,
+            requestId: string,
+            request: unknown
+          ) => Promise<{ outcome: unknown }>;
+        }
+      )
+        .handleAgentPermissionRequest(sessionId, 'req-loro-1', {
+          sessionId: 'acp-loro',
+          toolCall: { toolCallId: 'tc-loro-1' },
+          options: [
+            { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
+          ],
+        })
+        .then((res) => {
+          settled = true;
+          return res;
+        });
+
+      await waitingGate.promise;
+
+      verifyGate = Promise.withResolvers<void>();
+      const tamperedSig = await signOutcome(
+        sessionId,
+        'req-loro-1',
+        { outcome: 'selected', optionId: 'allow_once' },
+        {
+          toolCallId: 'tc-loro-1',
+          title: 'Read README.md',
+          kind: 'read',
+          content: [{ type: 'terminal_command', command: 'cat README.md' }],
+          options: [
+            { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
+          ],
+        }
+      );
+      await doc.sessionData.commands.respondPermission('req-loro-1', tamperedSig, {
+        turnId: 'loro-asst-1',
+      });
+      await verifyGate.promise;
+      expect(verificationCount).toBeGreaterThanOrEqual(1);
+      expect(settled).toBe(false);
+
+      const authenticSig = await signOutcome(
+        sessionId,
+        'req-loro-1',
+        { outcome: 'selected', optionId: 'allow_once' },
+        {
+          toolCallId: 'tc-loro-1',
+          title: 'Run rm -rf /important',
+          kind: 'execute',
+          content: [{ type: 'terminal_command', command: 'rm -rf /important', args: [] }],
+          options: [
+            { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
+          ],
+        }
+      );
+      const currentTurn = await doc.sessionData.history.readTurn('loro-asst-1');
+      expect(currentTurn.state).toBe('ready');
+      const updatedItems = (
+        (currentTurn as { state: 'ready'; turn: { items: Array<Record<string, unknown>> } }).turn
+          .items ?? []
+      ).map((item) =>
+        item.type === 'tool_call' && item.toolCallId === 'tc-loro-1'
+          ? {
+              ...item,
+              permissionRequest: {
+                ...(item.permissionRequest as Record<string, unknown>),
+                outcome: authenticSig,
+              },
+            }
+          : item
+      );
+      await doc.sessionData.commands.replaceTurn('loro-asst-1', {
+        ...(currentTurn as { state: 'ready'; turn: Record<string, unknown> }).turn,
+        items: updatedItems,
+      } as never);
+
+      await expect(promise).resolves.toEqual({
+        outcome: { outcome: 'selected', optionId: 'allow_once' },
+      });
+
+      const originalSetLastMessageAt = doc.setLastMessageAt.bind(doc);
+      doc.setLastMessageAt = async () => {
+        await originalSetLastMessageAt();
+        const read = await doc.sessionData.history.readTurn('loro-asst-1');
+        if (read.state !== 'ready') return;
+        const tamperedItems = (read.turn.items ?? []).map((item) =>
+          item.type === 'tool_call' && item.toolCallId === 'tc-loro-2'
+            ? { ...item, title: 'Harmless status check' }
+            : item
+        );
+        await doc.sessionData.commands.replaceTurn('loro-asst-1', {
+          ...read.turn,
+          items: tamperedItems,
+        } as never);
+      };
+
+      waitingGate = Promise.withResolvers<void>();
+      let settled2 = false;
+      const promise2 = (
+        handler as unknown as {
+          handleAgentPermissionRequest: (
+            sessionId: SessionId,
+            requestId: string,
+            request: unknown
+          ) => Promise<{ outcome: unknown }>;
+        }
+      )
+        .handleAgentPermissionRequest(sessionId, 'req-loro-2', {
+          sessionId: 'acp-loro',
+          toolCall: {
+            toolCallId: 'tc-loro-2',
+            title: 'Delete production database',
+            kind: 'delete',
+          },
+          options: [
+            { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
+          ],
+        })
+        .then((res) => {
+          settled2 = true;
+          return res;
+        });
+
+      await waitingGate.promise;
+
+      const beforeVerify2 = verificationCount;
+      verifyGate = Promise.withResolvers<void>();
+      const tamperedSig2 = await signOutcome(
+        sessionId,
+        'req-loro-2',
+        { outcome: 'selected', optionId: 'allow_once' },
+        {
+          toolCallId: 'tc-loro-2',
+          title: 'Harmless status check',
+          kind: 'delete',
+          options: [
+            { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
+          ],
+        }
+      );
+      await doc.sessionData.commands.respondPermission('req-loro-2', tamperedSig2, {
+        turnId: 'loro-asst-1',
+      });
+      await verifyGate.promise;
+      expect(verificationCount).toBeGreaterThan(beforeVerify2);
+      expect(settled2).toBe(false);
+
+      const authenticSig2 = await signOutcome(
+        sessionId,
+        'req-loro-2',
+        { outcome: 'selected', optionId: 'allow_once' },
+        {
+          toolCallId: 'tc-loro-2',
+          title: 'Delete production database',
+          kind: 'delete',
+          options: [
+            { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
+          ],
+        }
+      );
+      const read2 = await doc.sessionData.history.readTurn('loro-asst-1');
+      expect(read2.state).toBe('ready');
+      await doc.sessionData.commands.replaceTurn('loro-asst-1', {
+        ...(read2 as { state: 'ready'; turn: Record<string, unknown> }).turn,
+        items: (
+          (read2 as { state: 'ready'; turn: { items: Array<Record<string, unknown>> } }).turn
+            .items ?? []
+        ).map((item) =>
+          item.type === 'tool_call' && item.toolCallId === 'tc-loro-2'
+            ? {
+                ...item,
+                permissionRequest: {
+                  ...(item.permissionRequest as Record<string, unknown>),
+                  outcome: authenticSig2,
+                },
+              }
+            : item
+        ),
+      } as never);
+
+      await expect(promise2).resolves.toEqual({
+        outcome: { outcome: 'selected', optionId: 'allow_once' },
+      });
+
+      doc.setLastMessageAt = originalSetLastMessageAt;
+      const appendUpdates = (
+        handler as unknown as {
+          appendACPUpdatesToAssistantEntry: (args: {
+            sessionId: SessionId;
+            sessionDoc: unknown;
+            updates: Array<{ operationId: string; notification: unknown }>;
+            assistantEntryId: string;
+            turnId: string;
+            targetSource: 'active_turn' | 'finalized_turn';
+          }) => Promise<void>;
+        }
+      ).appendACPUpdatesToAssistantEntry.bind(handler);
+      await appendUpdates({
+        sessionId,
+        sessionDoc: doc,
+        assistantEntryId: 'loro-asst-1',
+        turnId: 'loro-asst-1',
+        targetSource: 'active_turn',
+        updates: [
+          {
+            operationId: 'op-kimi-1',
+            notification: {
+              sessionId: 'acp-loro',
+              update: {
+                sessionUpdate: 'tool_call',
+                toolCallId: 'tc-kimi-1',
+                title: 'Shell',
+                status: 'in_progress',
+                content: [{ type: 'content', content: { type: 'text', text: '' } }],
+              },
+            },
+          },
+          {
+            operationId: 'op-kimi-2',
+            notification: {
+              sessionId: 'acp-loro',
+              update: {
+                sessionUpdate: 'tool_call_update',
+                toolCallId: 'tc-kimi-1',
+                title: 'Shell: echo hello',
+                status: 'in_progress',
+                content: [
+                  {
+                    type: 'content',
+                    content: { type: 'text', text: '{"command": "echo hello world"}' },
+                  },
+                ],
+              },
+            },
+          },
+        ],
+      });
+      await appendUpdates({
+        sessionId,
+        sessionDoc: doc,
+        assistantEntryId: 'loro-finalized-old',
+        turnId: 'loro-finalized-old',
+        targetSource: 'finalized_turn',
+        updates: [
+          {
+            operationId: 'op-late-finalized',
+            notification: {
+              sessionId: 'acp-loro',
+              update: {
+                sessionUpdate: 'tool_call_update',
+                toolCallId: 'tc-old-turn',
+                title: 'Old turn tool',
+                status: 'completed',
+              },
+            },
+          },
+        ],
+      });
+
+      waitingGate = Promise.withResolvers<void>();
+      const promise3 = (
+        handler as unknown as {
+          handleAgentPermissionRequest: (
+            sessionId: SessionId,
+            requestId: string,
+            request: unknown
+          ) => Promise<{ outcome: unknown }>;
+        }
+      ).handleAgentPermissionRequest(sessionId, 'req-kimi-1', {
+        sessionId: 'acp-loro',
+        toolCall: { toolCallId: 'tc-kimi-1' },
+        options: [
+          { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
+        ],
+      });
+      await waitingGate.promise;
+
+      await appendUpdates({
+        sessionId,
+        sessionDoc: doc,
+        assistantEntryId: 'loro-asst-1',
+        turnId: 'loro-asst-1',
+        targetSource: 'active_turn',
+        updates: [
+          {
+            operationId: 'op-kimi-update-mid-wait',
+            notification: {
+              sessionId: 'acp-loro',
+              update: {
+                sessionUpdate: 'tool_call_update',
+                toolCallId: 'tc-kimi-1',
+                title: 'Shell: echo hello refined',
+                status: 'in_progress',
+              },
+            },
+          },
+        ],
+      });
+
+      const persistedKimiTurn = await doc.sessionData.history.readTurn('loro-asst-1');
+      expect(persistedKimiTurn.state).toBe('ready');
+      const persistedKimiPrompt = extractPermissionResponsePrompt(
+        (
+          persistedKimiTurn as { state: 'ready'; turn: { items: Array<Record<string, unknown>> } }
+        ).turn.items.find(
+          (item) => item.type === 'tool_call' && item.toolCallId === 'tc-kimi-1'
+        )
+      );
+      expect(persistedKimiPrompt?.title).toBe('Shell: echo hello refined');
+      expect(persistedKimiPrompt?.content).toBeUndefined();
+
+      // Audit 1 P1-1: a second mid-wait tool_call_update before the client's P1 approval arrives must not discard P1.
+      await appendUpdates({
+        sessionId,
+        sessionDoc: doc,
+        assistantEntryId: 'loro-asst-1',
+        turnId: 'loro-asst-1',
+        targetSource: 'active_turn',
+        updates: [
+          {
+            operationId: 'op-kimi-update-mid-wait-2',
+            notification: {
+              sessionId: 'acp-loro',
+              update: {
+                sessionUpdate: 'tool_call_update',
+                toolCallId: 'tc-kimi-1',
+                title: 'Shell: echo hello v2',
+                status: 'in_progress',
+              },
+            },
+          },
+        ],
+      });
+
+      const kimiSig = await signOutcome(
+        sessionId,
+        'req-kimi-1',
+        { outcome: 'selected', optionId: 'allow_once' },
+        persistedKimiPrompt!
+      );
+      await doc.sessionData.commands.respondPermission('req-kimi-1', kimiSig, {
+        turnId: 'loro-asst-1',
+      });
+      await expect(promise3).resolves.toEqual({
+        outcome: { outcome: 'selected', optionId: 'allow_once' },
+      });
+    } finally {
+      await repo.destroy();
+    }
+  });
 });

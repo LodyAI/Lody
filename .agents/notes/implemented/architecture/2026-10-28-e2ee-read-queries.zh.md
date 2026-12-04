@@ -15,7 +15,7 @@ Translation: current
 
 基线的 `getMachineRpcClient` 通过统一的 `rpc` 功能门拒绝加密工作区；主机准备能力缺失时也会返回 `e2ee_rpc_unavailable`。生产链为 cloud provider → 推导类型的 IPC 代理 → preload 白名单 → 绑定账户和窗口的主机 → 原生准备和响应验签。两个查询操作及 `rpcOnly` token 选择都通过这条链，签名私钥不会离开主机。
 
-允许的方法及其通道记录在唯一的穷举表 `packages/shared/src/e2ee-rpc.ts` 的 `E2EE_RPC_POLICIES` 中。读取通道允许面向 Guest 的机器读取（机器状态、ping、二进制状态、文件预览、下载和目录列表、文本打开和刷新，以及两个现有 LSP 查询），同时接受当前会话读取授权的 `session-read` 方法（`session/history-read`、会话实时状态以及 Code Collab diff 清单/blob 读取），以及项目读取 `local-project/list-branches`、`local-project/git-state` 与 `project/probe-local-member`。二进制状态只检查缓存元数据，不安装缺失或不兼容的运行时。LSP 继续返回 `lsp_not_wired`，不启动服务。文本读取使用服务的只读模式，禁止 watcher、索引协调和发布。这三个项目读取要求写角色与项目共享授权，并在运行 Git 前用已打开的 Machine Flock 校验规范路径的本地项目 ID 哈希，且不回写摘要，因此 Guest 与被篡改路径均无法调用 Git。
+允许的方法及其通道记录在唯一的穷举表 `packages/shared/src/e2ee-rpc.ts` 的 `E2EE_RPC_POLICIES` 中。读取通道允许面向 Guest 的机器读取（机器状态、ping、二进制状态、文件预览、下载和目录列表、文本打开和刷新，以及两个现有 LSP 查询），同时接受当前会话读取授权的 `session-read` 方法（会话实时状态以及 Code Collab diff 清单/blob 读取；加密 Roost 历史现已改为直接经 `lody-ec` Streams 同步，不再通过 `session/history-read` RPC），以及项目读取 `local-project/list-branches`、`local-project/git-state` 与 `project/probe-local-member`。二进制状态只检查缓存元数据，不安装缺失或不兼容的运行时。LSP 继续返回 `lsp_not_wired`，不启动服务。文本读取使用服务的只读模式，禁止 watcher、索引协调和发布。这三个项目读取要求写角色与项目共享授权，并在运行 Git 前用已打开的 Machine Flock 校验规范路径的本地项目 ID 哈希，且不回写摘要，因此 Guest 与被篡改路径均无法调用 Git。
 
 方法名不能证明只读。Pi 发现会安装并扫描运行时；memory list 运行 Provider 命令；本地项目成员探测与旧版 Git 状态会启动更重的 Git 探测；history watch 会打开后端并刷盘；diff 读取可能启动 Git/worker 或初始化 SQLite。这些方法不向无作用域的 Guest 开放：Pi 与 memory 是仅限 Owner 的写操作，会话读取与项目读取必须经过功能接收器的作用域授权，其余 Code Collab diff 接口继续走需要写权限的功能通道。只有具备无副作用读取器或作用域写权限门控后才能放行。保存、索引发布和预览租约同样要求写权限和执行 claim；安装和认证不在功能 RPC 的允许范围。
 

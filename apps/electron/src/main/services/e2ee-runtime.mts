@@ -89,10 +89,11 @@ import type { IrohNative } from '@lody/iroh-native'
 import type { E2eeDispatchInput } from '@lody/shared/e2ee-rpc'
 import {
   encodeE2eeIntentRecord,
+  permissionResponseSubject,
   scheduleDeclarationSubject
 } from '@lody/shared/e2ee-execution-intent'
 import type { ScheduleDocument } from '@lody/shared'
-import { encryptedWorkspaceRoom } from '@lody/shared/workspace-streams-content'
+import { encryptedContentRoom } from '@lody/shared/workspace-streams-content'
 type E2eeWorkspaceHistoryPage = Parameters<E2eeWorkspaceRuntime['ingestLedgerRecords']>[1]
 import type { E2eeRuntimeLedgerView, E2eeRuntimeStatus } from '@lody/platform'
 import { desktopE2eePorts, type DesktopE2eeCustody } from '../e2ee-custody.mjs'
@@ -1382,7 +1383,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
         >()
         const binding = Effect.fnUntraced(function* (room: E2eeContentSeal['room']) {
           const descriptor = yield* Effect.try({
-            try: () => encryptedWorkspaceRoom(workspaceId, room),
+            try: () => encryptedContentRoom(workspaceId, room),
             catch: () => fail('invalid-input')
           })
           let value = bindings.get(descriptor.resource)
@@ -1409,6 +1410,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             !Number.isSafeInteger(input.epoch) ||
             input.epoch < 0 ||
             !['update_batch', 'snapshot'].includes(input.context?.kind) ||
+            (input.room?.kind === 'roost' && input.context?.kind === 'snapshot') ||
             !checkBytes(input.plaintext, 16 * 1024 * 1024) ||
             !checkBytes(input.additionalData, 65536)
           )
@@ -1422,6 +1424,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
         const openContent = Effect.fnUntraced(function* (input: E2eeContentOpen) {
           if (
             !input ||
+            (input.room?.kind === 'roost' && input.context?.kind === 'snapshot') ||
             !checkBytes(input.sealed, 16 * 1024 * 1024 + 4096) ||
             !checkBytes(input.header, 512) ||
             !checkBytes(input.additionalData, 65536)
@@ -1451,17 +1454,20 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           input: E2eeContentOpen,
           original: ContentError
         ) {
-          const model = encryptedWorkspaceRoom(workspaceId, input.room).model
+          const model = encryptedContentRoom(workspaceId, input.room).model
           const snapshot = input.context?.kind === 'snapshot'
+          if (model === 'roost' && snapshot) return yield* original
           const metadata = inspectContentFrame(
             input.sealed,
             model === 'loro'
               ? snapshot
                 ? 'doc-snapshot'
                 : 'doc-update'
-              : snapshot
-                ? 'flock-snapshot'
-                : 'flock-update'
+              : model === 'roost'
+                ? 'roost-update'
+                : snapshot
+                  ? 'flock-snapshot'
+                  : 'flock-update'
           )
           if (Result.isFailure(metadata)) return yield* original
           const state = (yield* verified.current()).inspectState()
@@ -2436,6 +2442,41 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             return encodeE2eeIntentRecord({
               kind: subject.kind,
               signer: Uint8Array.from(Buffer.from(status.signingPublicKey ?? '', 'hex')),
+              signature
+            })
+          })
+        ).pipe(boundary),
+      /** Sign one permission prompt response. The host computes the canonical prompt+outcome
+       * digest and rejects guest/recovery devices; the renderer never supplies a digest. */
+      signPermissionResponse: (
+        workspaceId: string,
+        input: Parameters<typeof permissionResponseSubject>[0]
+      ) =>
+        Effect.flatMap(run(openWorkspace(workspaceId)), (entry) =>
+          Effect.gen(function* () {
+            const status = yield* entry.status()
+            if (
+              status.continuityPending ||
+              !status.signingPublicKey ||
+              !status.deviceKind ||
+              status.deviceKind === 'recovery' ||
+              !status.memberRole ||
+              status.memberRole === 'guest'
+            ) {
+              return yield* fail('management_unauthorized')
+            }
+            const subject = yield* Effect.try({
+              try: () => permissionResponseSubject(input),
+              catch: () => fail('invalid-input')
+            })
+            const signature = yield* entry.signIntent({
+              ...subject,
+              workspaceId,
+              contentDigest: Uint8Array.from(Buffer.from(subject.contentDigest, 'hex'))
+            })
+            return encodeE2eeIntentRecord({
+              kind: subject.kind,
+              signer: Uint8Array.from(Buffer.from(status.signingPublicKey, 'hex')),
               signature
             })
           })
