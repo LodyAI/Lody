@@ -19,7 +19,7 @@ import { randomUUID } from 'node:crypto'
 import { makeDesktopPersonalPairing } from './e2ee-personal-pairing.mjs'
 import { makeDesktopMemberApprovals, verifyMemberHistory } from './e2ee-member-join.mjs'
 import { makeDesktopLocalPairing } from './e2ee-local-pairing.mjs'
-import type { LocalE2eePrepareResponse } from '@lody/shared/e2ee-local-pairing'
+import type { LocalE2eePrepareResponseV2 as LocalE2eePrepareResponse } from '@lody/shared/e2ee-local-pairing'
 import { mkdir, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -959,7 +959,6 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             db,
             workspaceId,
             genesis,
-            genesisRecord: creation.record,
             signer: device,
             ledgerSigner: device.ledgerSigner,
             current: () => verified.current()
@@ -970,7 +969,6 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             db,
             workspaceId,
             genesis,
-            genesisRecord: creation.record,
             signer: device,
             ledgerSigner: device.ledgerSigner,
             current: () => verified.current()

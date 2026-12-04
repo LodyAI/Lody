@@ -1,4 +1,4 @@
-import { RemoteMachineStatusSchema } from '@lody/shared/e2ee-remote-pairing';
+import { RemoteMachineStatusV2Schema } from '@lody/shared/e2ee-remote-pairing';
 import type { RemoteMachineRelay } from '@lody/e2ee-client/remote-machine';
 import { SeatInvitePreviewSchema } from '@lody/cloud-api/seat-invite-preview';
 import {
@@ -1325,25 +1325,25 @@ export function makePersonalCloudNetwork(
       pairingRequest(
         input,
         (original) => client.mutation(api.e2eeMachinePairing.begin, original),
-        RemoteMachineStatusSchema
+        RemoteMachineStatusV2Schema
       ),
     inspect: (input) =>
       pairingRequest(
         input,
         (original) => client.query(api.e2eeMachinePairing.inspect, original),
-        RemoteMachineStatusSchema
+        RemoteMachineStatusV2Schema
       ),
     authorizeExisting: (input) =>
       pairingRequest(
         input,
         (original) => client.mutation(api.e2eeMachinePairing.authorizeExisting, original),
-        RemoteMachineStatusSchema
+        RemoteMachineStatusV2Schema
       ),
     cancel: (input) =>
       pairingRequest(
         input,
         (original) => client.mutation(api.e2eeMachinePairing.cancel, original),
-        RemoteMachineStatusSchema
+        RemoteMachineStatusV2Schema
       ),
     append: (input) =>
       input.workspaceId === scope.workspaceId

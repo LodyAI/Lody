@@ -6,33 +6,35 @@ import {
   hashRecordBytes,
   hasVerifiedRecordHash,
   checkLedgerCommand,
+  evidenceKeyBundle,
+  latestVerifiedCheckpoint,
   prepareLedgerCommand,
   signLedgerRecord,
-  signVerified,
-  verifySignature,
-  verifyDeviceCredentialBinding,
   type DeviceKeySigner,
   type DeviceSigner,
+  deviceByTransportKey,
   deviceIdHex,
   type LedgerView,
 } from '@lody/e2ee-core/protocol';
 import { verifyDevicePossession } from './pairing';
 import type { E2eeAppendRecordRequest, E2eeMachinePairingRequests } from '@lody/cloud-api';
 import {
-  RemoteMachineOfferSchema,
-  RemoteMachineStatusSchema,
-  remoteMachineOfferBytes,
-  remoteMachineSummary,
-  type RemoteMachineStatus,
+  RemoteMachineOfferV2Schema,
+  RemoteMachineStatusV2Schema,
+  remoteMachineSummaryV2,
+  signRemoteMachineOfferV2,
+  verifyRemoteMachineOfferV2,
+  type RemoteMachineStatusV2 as RemoteMachineStatus,
 } from '@lody/shared/e2ee-remote-pairing';
-import { LocalE2eePrepareResponseSchema } from '@lody/shared/e2ee-local-pairing';
+import { LocalE2eePrepareResponseV2Schema } from '@lody/shared/e2ee-local-pairing';
+import { verifyDeviceCredentialBindingV2 } from '@lody/shared/e2ee-device-signature';
 import { base64, fromHex, toHex } from './bytes';
 
 /** Durable command and admission originals. A terminal receipt archives rather than erases them. */
 export const remoteMachineJournalSchema = z
   .object({
-    offer: RemoteMachineOfferSchema,
-    material: LocalE2eePrepareResponseSchema.nullable(),
+    offer: RemoteMachineOfferV2Schema,
+    material: LocalE2eePrepareResponseV2Schema.nullable(),
     request: z
       .object({
         requestId: z.string().min(1),
@@ -86,9 +88,9 @@ export function makeRemoteMachinePairing(
     workspaceId: string;
     genesisRecordHex: string;
     credential: string;
-    /** Ed25519 transport signer: signs the offer, which still names this key until phase 4. */
+    /** Ed25519 transport key that finds this device in the verified state. */
     signer: DeviceSigner;
-    /** Post-quantum signer of the admission record. */
+    /** Signs the command (P-384 device key) and the admission record (composite). */
     ledgerSigner: DeviceKeySigner;
     current(): Effect.Effect<LedgerView, unknown>;
     refresh(): Effect.Effect<unknown, unknown>;
@@ -113,29 +115,33 @@ export function makeRemoteMachinePairing(
       return yield* Effect.fail(fail());
     return { view, membershipId: toHex(device.membershipId.toBytes()) };
   });
+  /** The stored original; a row written for a v1 command reads as `legacy`, which only a new
+   * command may replace. */
+  const stored = Effect.fnUntraced(function* () {
+    const saved: unknown = yield* input.store.read();
+    if (!saved) return { saved: null, row: null };
+    const parsed = remoteMachineJournalSchema.safeParse(saved);
+    if (parsed.success) return { saved: parsed.data, row: parsed.data };
+    const version = (saved as { offer?: { version?: unknown } }).offer?.version;
+    if (version === 1) return { saved: saved as RemoteMachineJournal, row: null };
+    return yield* Effect.fail(fail());
+  });
   const read = Effect.fnUntraced(function* (session?: string) {
     const { view, membershipId } = yield* access();
-    const saved = yield* input.store.read();
-    if (!saved) return null;
-    const row = yield* attempt(() => remoteMachineJournalSchema.parse(saved));
+    const { row } = yield* stored();
+    if (!row) return null;
     const offer = row.offer;
     if (
       offer.accountId !== input.accountId ||
       offer.workspaceId !== input.workspaceId ||
       offer.genesisHash !== toHex(view.genesis.toBytes()) ||
-      offer.genesisRecordHex !== input.genesisRecordHex ||
-      offer.frontendSigningPublicKey !== toHex(input.signer.publicKey.toBytes()) ||
+      offer.approverDeviceId !== toHex(input.ledgerSigner.deviceId) ||
+      offer.approverSigningPublicKey !== toHex(input.ledgerSigner.keyBundle.signingPublicKey) ||
       offer.membershipId !== membershipId ||
       (session && (session !== offer.pairingSessionId || row.retired))
     )
       return yield* Effect.fail(fail());
-    yield* Effect.fromResult(
-      verifySignature(
-        input.signer.publicKey.toBytes(),
-        remoteMachineOfferBytes(offer),
-        fromHex(offer.signature)
-      )
-    );
+    if (!(yield* verifyRemoteMachineOfferV2(offer))) return yield* Effect.fail(fail());
     return row;
   });
   const required = Effect.fnUntraced(function* (session: string) {
@@ -153,7 +159,7 @@ export function makeRemoteMachinePairing(
   ) {
     const result = yield* work;
     yield* access();
-    const parsed = yield* attempt(() => RemoteMachineStatusSchema.parse(result));
+    const parsed = yield* attempt(() => RemoteMachineStatusV2Schema.parse(result));
     if (parsed.pairingSessionId !== session) return yield* Effect.fail(fail());
     return parsed;
   });
@@ -162,23 +168,21 @@ export function makeRemoteMachinePairing(
     const material = row.material;
     if (!material || material.pairingSessionId !== row.offer.pairingSessionId)
       return yield* Effect.fail(fail());
-    const signingPublicKey = yield* Effect.fromResult(
-      Bytes.signingPublicKey(fromHex(material.signingPublicKey))
+    // The machine's keys come from its own evidence; the deviceId commits to all of them.
+    const bundle = yield* Effect.fromResult(
+      evidenceKeyBundle(fromHex(material.possessionEvidenceHex))
     );
-    const encryptionPublicKey = yield* Effect.fromResult(
-      Bytes.encryptionPublicKey(fromHex(material.encryptionPublicKey))
+    const bound = yield* verifyDeviceCredentialBindingV2(
+      {
+        genesis: view.genesis.toBytes(),
+        pairingSessionId: fromHex(material.pairingSessionId),
+        deviceId: fromHex(material.deviceId),
+        credentialHash: fromHex(material.credentialHash),
+      },
+      bundle.signingPublicKey,
+      fromHex(material.bindingSignature)
     );
-    yield* Effect.fromResult(
-      verifyDeviceCredentialBinding(
-        {
-          genesis: view.genesis,
-          pairingSessionId: fromHex(material.pairingSessionId),
-          signingPublicKey,
-          credentialHash: fromHex(material.credentialHash),
-        },
-        fromHex(material.bindingSignature)
-      )
-    );
+    if (!bound) return yield* Effect.fail(fail());
     const possession = yield* Effect.fromResult(
       verifyDevicePossession({
         genesis: view.genesis,
@@ -187,8 +191,8 @@ export function makeRemoteMachinePairing(
         machineId: material.machineId,
         evidence: fromHex(material.possessionEvidenceHex),
         deviceId: fromHex(material.deviceId),
-        transportPublicKey: signingPublicKey.toBytes(),
-        encryptionPublicKey: encryptionPublicKey.toBytes(),
+        transportPublicKey: bundle.transportPublicKey,
+        encryptionPublicKey: bundle.encryptionPublicKey,
       })
     );
     if (row.request) {
@@ -205,7 +209,7 @@ export function makeRemoteMachinePairing(
       )
         return yield* Effect.fail(fail('local-evidence-conflict'));
     }
-    const admitted = view.inspectState().devices.get(deviceIdHex(fromHex(material.deviceId)));
+    const admitted = deviceByTransportKey(view.inspectState(), bundle.transportPublicKey);
     if (admitted) {
       if (
         admitted.kind !== 'machine' ||
@@ -214,7 +218,13 @@ export function makeRemoteMachinePairing(
         toHex(admitted.deviceId.toBytes()) !== material.deviceId
       )
         return yield* Effect.fail(fail());
-      return { view, admitted: true, proposal: null, evidence: possession.evidence };
+      return {
+        view,
+        admitted: true,
+        proposal: null,
+        evidence: possession.evidence,
+        transport: toHex(bundle.transportPublicKey),
+      };
     }
     const previous = [...view.inspectState().devices.values()].find(
       (d) => d.kind === 'machine' && d.machineId === material.machineId
@@ -239,6 +249,7 @@ export function makeRemoteMachinePairing(
       admitted: false,
       proposal: Result.isSuccess(proposal) ? proposal.success : null,
       evidence: possession.evidence,
+      transport: toHex(bundle.transportPublicKey),
     };
   });
   const inspect = Effect.fnUntraced(function* (session: string) {
@@ -258,7 +269,7 @@ export function makeRemoteMachinePairing(
         })
       );
       summary = yield* Effect.tryPromise({
-        try: () => remoteMachineSummary(row.offer, result.material!),
+        try: () => remoteMachineSummaryV2(row.offer, result.material!),
         catch: () => fail(),
       });
     }
@@ -269,31 +280,28 @@ export function makeRemoteMachinePairing(
       Effect.gen(function* () {
         const old = yield* read();
         if (old && !old.retired) return old;
+        const { saved } = yield* stored();
         const { view, membershipId } = yield* access();
         const now = yield* Clock.currentTimeMillis;
-        const unsigned = yield* attempt(() =>
-          RemoteMachineOfferSchema.omit({ signature: true }).parse({
-            version: 1,
+        const checkpoint = yield* Effect.fromResult(latestVerifiedCheckpoint(view));
+        const offer = yield* signRemoteMachineOfferV2(
+          {
+            version: 2,
             accountId: input.accountId,
             workspaceId: input.workspaceId,
             genesisHash: toHex(view.genesis.toBytes()),
-            genesisRecordHex: input.genesisRecordHex,
             membershipId,
-            frontendSigningPublicKey: toHex(input.signer.publicKey.toBytes()),
+            checkpointPosition: checkpoint.position,
+            checkpointHash: toHex(checkpoint.hash.toBytes()),
             pairingSessionId: toHex(crypto.getRandomValues(new Uint8Array(16))),
             token: toHex(crypto.getRandomValues(new Uint8Array(32))),
             ...input.endpoints,
             expiresAt: now + 10 * 60_000,
-          })
+          },
+          input.ledgerSigner
         );
-        const signature = yield* signVerified(input.signer, remoteMachineOfferBytes(unsigned));
-        const next = {
-          offer: { ...unsigned, signature: toHex(signature.toBytes()) },
-          material: null,
-          request: null,
-          retired: false,
-        };
-        yield* input.store.save(old, next);
+        const next = { offer, material: null, request: null, retired: false };
+        yield* input.store.save(saved, next);
         return next;
       })
     );
@@ -371,7 +379,10 @@ export function makeRemoteMachinePairing(
         }
       })
     );
-    yield* input.keyRound(pending.material!.signingPublicKey);
+    const transport = yield* Effect.fromResult(
+      evidenceKeyBundle(fromHex(pending.material!.possessionEvidenceHex))
+    );
+    yield* input.keyRound(toHex(transport.transportPublicKey));
     const result = yield* inspect(session);
     return {
       admitted: result.status === 'admitted' || result.status === 'ready',

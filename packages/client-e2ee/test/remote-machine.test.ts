@@ -7,7 +7,6 @@ import {
   Bytes,
   hashRecordBytes,
   prepareDeviceAdmission,
-  signDeviceCredentialBinding,
   signGenesisRecord,
   signLedgerRecord,
   prepareLedgerCommand,
@@ -24,8 +23,12 @@ import {
   makeRemoteMachinePairing,
   type RemoteMachineJournal,
 } from '@lody/e2ee-client/remote-machine';
-import type { LocalE2eePrepareResponse } from '@lody/shared/e2ee-local-pairing';
-import type { RemoteMachineStatus, RemoteMachineOffer } from '@lody/shared/e2ee-remote-pairing';
+import type { LocalE2eePrepareResponseV2 as LocalE2eePrepareResponse } from '@lody/shared/e2ee-local-pairing';
+import type {
+  RemoteMachineStatusV2 as RemoteMachineStatus,
+  RemoteMachineOfferV2 as RemoteMachineOffer,
+} from '@lody/shared/e2ee-remote-pairing';
+import { signDeviceCredentialBindingV2 } from '@lody/shared/e2ee-device-signature';
 import { remoteMachineStore } from '../src/remote-machine-store';
 import { makePersonalCloudNetwork, hex, raw, type PersonalCloudConnection } from '../src/network';
 
@@ -227,25 +230,25 @@ async function fixture() {
     );
     const credentialHash = new Uint8Array(32).fill(0x73);
     const bound = await run(
-      signDeviceCredentialBinding({
-        genesis: signed.genesis,
-        pairingSessionId: raw(offer!.pairingSessionId),
-        signingPublicKey: machine.publicKey,
-        credentialHash,
-        signer: machine,
-      })
+      signDeviceCredentialBindingV2(
+        {
+          genesis: signed.genesis.toBytes(),
+          pairingSessionId: raw(offer!.pairingSessionId),
+          credentialHash,
+        },
+        machineLedger
+      )
     );
     material = {
       ok: true,
+      version: 2,
       type: 'prepare',
       machineId: 'machine-A',
       pairingSessionId: offer!.pairingSessionId,
       deviceId: hex(machineLedger.deviceId),
-      signingPublicKey: hex(machine.publicKey.toBytes()),
-      encryptionPublicKey: hex(machine.enc.toBytes()),
       possessionEvidenceHex: hex(proof.evidence),
       credentialHash: hex(credentialHash),
-      bindingSignature: hex(bound.toBytes()),
+      bindingSignature: hex(bound),
       protection: 'file',
     };
     phase = 'claimed';
@@ -342,6 +345,10 @@ async function fixture() {
     get material() {
       return material!;
     },
+    /** The machine's Ed25519 transport key, which names it in the device table. */
+    get machineKey() {
+      return hex(machine.publicKey.toBytes());
+    },
     close: () => run(Scope.close(scope, Exit.void)),
   };
 }
@@ -366,10 +373,8 @@ it('runs the portable command, fingerprint, admission and key delivery lifecycle
       admitted: true,
       ready: true,
     });
-    expect(deviceByTransportKey(f.view.inspectState(), f.material.signingPublicKey)?.kind).toBe(
-      'machine'
-    );
-    expect(f.mailbox).toEqual([{ recipient: f.material.signingPublicKey, epoch: 0 }]);
+    expect(deviceByTransportKey(f.view.inspectState(), f.machineKey)?.kind).toBe('machine');
+    expect(f.mailbox).toEqual([{ recipient: f.machineKey, epoch: 0 }]);
     expect((await run(workflow.inspect(begin.pairingSessionId))).status).toBe('ready');
   } finally {
     await f.close();
@@ -490,10 +495,7 @@ it.each(['admin', 'member'] as const)(
         ready: true,
       });
       expect(
-        deviceByTransportKey(
-          f.view.inspectState(),
-          f.material.signingPublicKey
-        )?.membershipId.equals(member)
+        deviceByTransportKey(f.view.inspectState(), f.machineKey)?.membershipId.equals(member)
       ).toBe(true);
     } finally {
       await f.close();

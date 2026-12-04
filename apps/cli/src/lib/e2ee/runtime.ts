@@ -508,6 +508,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
         rotationRequired: stopped.epoch.rotationRequired,
         hasCurrentKey: false,
         devicePublicKey: hex(options.device.publicKey.toBytes()),
+        deviceId: hex(options.device.deviceId),
         membershipId: (() => {
           const device = deviceByTransportKey(stopped, options.device.publicKey);
           return device ? hex(device.membershipId.toBytes()) : null;
@@ -545,6 +546,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
       rotationRequired: view.inspectState().epoch.rotationRequired,
       hasCurrentKey: Result.isSuccess(key),
       devicePublicKey: hex(options.device.publicKey.toBytes()),
+      deviceId: hex(options.device.deviceId),
       membershipId: (() => {
         const device = deviceByTransportKey(view.inspectState(), options.device.publicKey);
         return device ? hex(device.membershipId.toBytes()) : null;

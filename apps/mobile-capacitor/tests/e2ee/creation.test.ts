@@ -52,7 +52,7 @@ function boot(run: Parameters<typeof mobilePersonalHost>[1] = Effect.runPromise)
     records: string[];
     /** Further created workspaces, each with its own ledger, keyed by workspace ID. */
     workspaces: Map<string, { name: string; genesisHash: string; records: string[] }>;
-    /** Set: the next device admission lands, then its reply never arrives. */
+    /** Set: the next append lands, then its reply never arrives. */
     appendLandsUnanswered?: () => void;
 
     pairing?: Record<string, unknown>;
@@ -131,7 +131,7 @@ function boot(run: Parameters<typeof mobilePersonalHost>[1] = Effect.runPromise)
         state.workspaces
           .get(String(body.args[0]?.workspaceId))!
           .records.push(String(body.args[0]?.recordHex));
-        value = { ok: true };
+        value = { status: 'committed', recordHash: String(body.args[0]?.requestId) };
       } else if (
         body.path === 'e2eeWorkspaces:history' &&
         state.workspaces.has(String(body.args[0]?.workspaceId))
@@ -153,21 +153,22 @@ function boot(run: Parameters<typeof mobilePersonalHost>[1] = Effect.runPromise)
         };
       } else if (body.path === 'e2eeWorkspaces:appendRecord') {
         const recordHex = String(body.args[0]?.recordHex);
+        if (recordHex && !state.records.length && state.genesis)
+          state.records.push(state.genesis.recordHex);
         if (recordHex) state.records.push(recordHex);
-        const appended = recordHex ? decodeRecord(raw(recordHex)) : undefined;
-        const landed =
-          appended &&
-          Result.isSuccess(appended) &&
-          appended.success.body.type === 'ordinary' &&
-          appended.success.body.operation.type === 'admitDevice'
-            ? state.appendLandsUnanswered
-            : undefined;
-        if (landed) {
+        const landed = state.appendLandsUnanswered;
+        const decoded = recordHex ? decodeRecord(raw(recordHex)) : undefined;
+        const admission =
+          decoded !== undefined &&
+          Result.isSuccess(decoded) &&
+          decoded.success.body.type === 'ordinary' &&
+          decoded.success.body.operation.type === 'admitDevice';
+        if (landed && admission) {
           state.appendLandsUnanswered = undefined;
           landed();
           return new Promise<Response>(() => {});
         }
-        value = { ok: true };
+        value = { status: 'committed', recordHash: String(body.args[0]?.requestId) };
       } else if (body.path === 'e2eeWorkspaces:history' && state.genesis) {
         const all = state.records.length ? state.records : [state.genesis.recordHex];
         const start = body.args[0]?.after ? Number(String(body.args[0].after).split(':')[2]) : 0;
@@ -363,7 +364,6 @@ it('signs a real account-pairing admission from the created workspace', async ()
     genesisHash: prepared.genesisHashHex,
     recordHex: prepared.genesisRecordHex,
   };
-  app.state.records = [prepared.genesisRecordHex];
   await app.runtime.recordCreated({
     workspaceId: 'workspace-E',
     genesisHash: prepared.genesisHashHex,

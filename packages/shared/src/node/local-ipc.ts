@@ -5,11 +5,11 @@ import {
   LocalE2eePairingFailureSchema,
   type LocalE2eeResetRequest,
   type LocalE2eeResetResponse,
-  LocalE2eePrepareReplySchema,
+  LocalE2eePrepareReplyV2Schema,
   LocalE2eeActivateResponseSchema,
-  type LocalE2eePrepareRequest,
-  type LocalE2eeActivateRequest,
-  type LocalE2eePrepareReply,
+  type LocalE2eePrepareRequestV2,
+  type LocalE2eeActivateRequestV2,
+  type LocalE2eePrepareReplyV2,
   type LocalE2eeActivateResponse,
 } from '../e2ee-local-pairing';
 import {
@@ -228,11 +228,11 @@ export type LocalControlClientService = {
     options?: LocalIpcRequestOptions
   ) => Effect.Effect<LocalE2eeResetResponse, IpcError>;
   e2eePrepare: (
-    message: LocalE2eePrepareRequest,
+    message: LocalE2eePrepareRequestV2,
     options?: LocalIpcRequestOptions
-  ) => Effect.Effect<LocalE2eePrepareReply, IpcError>;
+  ) => Effect.Effect<LocalE2eePrepareReplyV2, IpcError>;
   e2eeActivate: (
-    message: LocalE2eeActivateRequest,
+    message: LocalE2eeActivateRequestV2,
     options?: LocalIpcRequestOptions
   ) => Effect.Effect<LocalE2eeActivateResponse, IpcError>;
   scheduleControl: (
@@ -1091,7 +1091,7 @@ function makeControlClient(
           options?.timeoutMs ?? DEFAULT_LOCAL_CONTROL_TIMEOUT_MS
         ),
         ({ response, payload }) =>
-          parseJsonBody<LocalE2eePrepareReply>(LocalE2eePrepareReplySchema, () => {
+          parseJsonBody<LocalE2eePrepareReplyV2>(LocalE2eePrepareReplyV2Schema, () => {
             const safe = LocalE2eePairingFailureSchema.safeParse(payload);
             return safe.success ? safe.data.error : 'e2ee_pairing_unavailable';
           })(response, payload)
