@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { shake256 } from '@noble/hashes/sha3.js';
 import { afterEach, describe, expect, it } from 'vitest';
 import { Effect, Result } from 'effect';
 import * as Protocol from '@lody/e2ee-core/protocol';
@@ -210,5 +211,62 @@ describe('WebAssembly X-Wing HPKE', () => {
     } finally {
       Protocol.wipeRecoveryPackage(pkg);
     }
+  });
+
+  it('leaves no seed, expanded key, ekm, or plaintext in module memory after xwing_wipe', () => {
+    const ex = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(packagedWasm)))
+      .exports as Record<string, Function> & { memory: WebAssembly.Memory };
+    const run = (parts: Uint8Array[], op: () => number) => {
+      const total = parts.reduce((sum, part) => sum + part.length, 0);
+      const at = ex.xwing_input!(total) as number;
+      let offset = at;
+      for (const part of parts) {
+        new Uint8Array(ex.memory.buffer).set(part, offset);
+        offset += part.length;
+      }
+      expect(op()).toBe(1);
+    };
+    const readOut = (len: number) => {
+      const ptr = ex.xwing_output_ptr!() as number;
+      return new Uint8Array(ex.memory.buffer, ptr, len).slice();
+    };
+    const seed = new Uint8Array(createHash('sha256').update('lody-xwing-mem-seed').digest());
+    const ekm = new Uint8Array(
+      Buffer.concat([
+        createHash('sha256').update('lody-xwing-mem-ekm-0').digest(),
+        createHash('sha256').update('lody-xwing-mem-ekm-1').digest(),
+      ])
+    );
+    const pt = new Uint8Array(createHash('sha256').update('lody-xwing-mem-pt').digest());
+    const info = new TextEncoder().encode('lody-e2ee/hpke-epoch/v2\0');
+    const aad = new TextEncoder().encode('lody-xwing-mem-aad');
+    const expanded = shake256(seed, { dkLen: 96 });
+    const secrets: Record<string, Uint8Array> = {
+      seed,
+      mlkemD: expanded.slice(0, 32),
+      mlkemZ: expanded.slice(32, 64),
+      x25519Sk: expanded.slice(64, 96),
+      ekmMlkem: ekm.slice(0, 32),
+      ekmX25519: ekm.slice(32, 64),
+      pt,
+    };
+    const present = () => {
+      const memory = Buffer.from(ex.memory.buffer);
+      return Object.keys(secrets).filter((name) => memory.includes(Buffer.from(secrets[name]!)));
+    };
+
+    run([seed], () => ex.xwing_derive_pk!() as number);
+    const pk = readOut(1216);
+    run([pk, ekm, pt, info, aad], () => ex.xwing_seal!(info.length, aad.length) as number);
+    const sealed = readOut(1120 + 48);
+    const enc = sealed.subarray(0, 1120);
+    const ct = sealed.subarray(1120);
+    run([seed, enc, ct, info, aad], () => ex.xwing_open!(info.length, aad.length) as number);
+    expect(readOut(32)).toEqual(pt);
+
+    // Before wipe, secrets remain in dead stack frames / output buffer.
+    expect(present().length).toBeGreaterThan(0);
+    ex.xwing_wipe!();
+    expect(present()).toEqual([]);
   });
 });
