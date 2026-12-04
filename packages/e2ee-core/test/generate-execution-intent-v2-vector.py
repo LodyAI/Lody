@@ -111,17 +111,73 @@ def _ecma_key_sort_key(key: str) -> tuple[int, int | tuple[int, ...]]:
     return (1, _utf16_units(key))
 
 
-def canonicalize_json_value(value):
-    if isinstance(value, list):
-        return [canonicalize_json_value(v) for v in value]
-    if isinstance(value, dict):
-        sorted_keys = sorted(value.keys(), key=_ecma_key_sort_key)
-        return {k: canonicalize_json_value(value[k]) for k in sorted_keys}
-    return value
+def format_ecma_number(val: int | float) -> str:
+    """Format a finite JSON number identically to ECMAScript JSON.stringify / Number::toString."""
+    if isinstance(val, int) and not isinstance(val, bool):
+        return str(val)
+    x = float(val)
+    if x == 0.0:
+        return "0"
+    sign = "-" if x < 0 else ""
+    ax = abs(x)
+    if ax.is_integer() and ax < 1e21:
+        return sign + str(int(ax))
+    s = repr(ax)
+    if "e" in s:
+        mant, exp_str = s.split("e")
+        exp = int(exp_str)
+    else:
+        if "." in s:
+            int_part, frac_part = s.split(".")
+            if int_part == "0":
+                nz = len(frac_part) - len(frac_part.lstrip("0"))
+                digits = frac_part[nz:]
+                exp = -(nz + 1)
+                mant = digits[0] + ("." + digits[1:] if len(digits) > 1 else "")
+            else:
+                exp = len(int_part) - 1
+                digits = (int_part + frac_part).rstrip("0")
+                mant = digits[0] + ("." + digits[1:] if len(digits) > 1 else "")
+        else:
+            exp = len(s) - 1
+            digits = s.rstrip("0")
+            mant = digits[0] + ("." + digits[1:] if len(digits) > 1 else "")
+    if exp < -6 or exp >= 21:
+        exp_sign = "+" if exp >= 0 else "-"
+        return f"{sign}{mant}e{exp_sign}{abs(exp)}"
+    # Fixed decimal representation for -6 <= exp < 21
+    digits = mant.replace(".", "")
+    if exp < 0:
+        return f"{sign}0.{'0' * (-exp - 1)}{digits}"
+    dot_pos = exp + 1
+    if dot_pos >= len(digits):
+        return f"{sign}{digits}{'0' * (dot_pos - len(digits))}"
+    return f"{sign}{digits[:dot_pos]}.{digits[dot_pos:]}"
 
 
 def canonical_json_str(value) -> str:
-    return json.dumps(canonicalize_json_value(value), separators=(",", ":"), ensure_ascii=False)
+    """Serialize value as compact canonical JSON matching ECMAScript Object.fromEntries + JSON.stringify."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return format_ecma_number(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, list):
+        return "[" + ",".join(canonical_json_str(v) for v in value) + "]"
+    if isinstance(value, dict):
+        sorted_keys = sorted(value.keys(), key=_ecma_key_sort_key)
+        return (
+            "{"
+            + ",".join(
+                json.dumps(k, ensure_ascii=False) + ":" + canonical_json_str(value[k])
+                for k in sorted_keys
+            )
+            + "}"
+        )
+    raise TypeError(f"Unsupported JSON value type: {type(value)}")
 
 
 class Device:
@@ -141,7 +197,9 @@ class Device:
         )
         enc_pk = xwing_public_key(enc_seed)
         tr_pk = ed25519.Ed25519PrivateKey.from_private_bytes(tr_seed).public_key().public_bytes_raw()
-        self.device_id = sha256(DOMAIN_DEVICE_ID + mldsa_pk + ctrl_pub + enc_pk + tr_pk)
+        self.device_id = sha256(
+            DOMAIN_DEVICE_ID + mldsa_pk + ctrl_pub + self.signing_pk + enc_pk + tr_pk
+        )
 
     def sign(self, data: bytes) -> bytes:
         return ecdsa_p384_sign_low_s(self.dev_sk, data)
@@ -227,24 +285,64 @@ def main() -> None:
     workspace_id = "ws_01JTEST"
     target_machine_id = "machine/é"
 
-    # 1. kind = 1 (memberInput) with required OrdinaryOwnPropertyKeys boundary keys:
-    #    "2" < "10" < "4294967294" (array indices), then "01" < "4294967295" < "a" (strings).
+    # 0. Dedicated canonicalIntentJson boundary cases (§14.1: key-order & ECMA-262 number formatting)
+    canon_key_order_obj = {
+        "4294967295": "not-array-index",
+        "a": "alpha",
+        "10": "ten",
+        "01": "leading-zero-string",
+        "4294967294": "max-array-index",
+        "2": "two",
+    }
+    canon_key_order_str = canonical_json_str(canon_key_order_obj)
+    assert canon_key_order_str == (
+        '{"2":"two","10":"ten","4294967294":"max-array-index",'
+        '"01":"leading-zero-string","4294967295":"not-array-index","a":"alpha"}'
+    )
+    canon_numbers_obj = {
+        "intFloat": 1.0,
+        "negZero": -0.0,
+        "smallFixed": 1e-6,
+        "smallSci": 1e-7,
+        "largeFixed": 1e20,
+        "largeSci": 1e21,
+    }
+    canon_numbers_str = canonical_json_str(canon_numbers_obj)
+    assert canon_numbers_str == (
+        '{"intFloat":1,"largeFixed":100000000000000000000,"largeSci":1e+21,'
+        '"negZero":0,"smallFixed":0.000001,"smallSci":1e-7}'
+    )
+    canonical_json_cases = [
+        {
+            "name": "ecma-key-order-boundaries",
+            "input": canon_key_order_obj,
+            "canonicalJson": canon_key_order_str,
+            "sha256": sha256(canon_key_order_str.encode("utf-8")).hex(),
+        },
+        {
+            "name": "ecma-number-formatting",
+            "input": canon_numbers_obj,
+            "canonicalJson": canon_numbers_str,
+            "sha256": sha256(canon_numbers_str.encode("utf-8")).hex(),
+        },
+    ]
+
+    # 1. kind = 1 (memberInput): strip `resume` during normalization per §14.1
     raw_member_input = {
         "v": 1,
         "input": {
             "prompt": "run tests",
-            "meta": {
-                "4294967295": "not-array-index",
-                "a": "alpha",
-                "10": "ten",
-                "01": "leading-zero-string",
-                "4294967294": "max-array-index",
-                "2": "two",
-            },
+            "resume": {"sessionId": "ignored-resume-target"},
+        },
+    }
+    norm_member_input = {
+        "v": 1,
+        "input": {
+            "prompt": "run tests",
         },
     }
     member_vec = build_intent_vector(
-        name="member-input-kind-1-key-order-boundaries",
+        name="member-input-kind-1-strips-resume",
         signer=owner,
         kind=1,
         genesis=genesis,
@@ -253,14 +351,9 @@ def main() -> None:
         scope="session:sess-01",
         message_id="msg-001",
         raw_content=raw_member_input,
-        canonical_payload=raw_member_input,
+        canonical_payload=norm_member_input,
         ledger_position=129,
         ledger_head=head_129,
-    )
-    # Self-check exact OrdinaryOwnPropertyKeys ordering in canonicalJson
-    assert (
-        '{"2":"two","10":"ten","4294967294":"max-array-index","01":"leading-zero-string","4294967295":"not-array-index","a":"alpha"}'
-        in member_vec["canonicalJson"]
     )
 
     # 2. kind = 2 (machineInput)
@@ -359,7 +452,7 @@ def main() -> None:
                 scope="session:sess-01",
                 message_id="msg-001",
                 raw_content=raw_member_input,
-                canonical_payload=raw_member_input,
+                canonical_payload=norm_member_input,
                 ledger_position=129,
                 ledger_head=head_129,
                 domain=b"lody-e2ee/execution-intent/v1\0",
@@ -414,8 +507,14 @@ def main() -> None:
             "(execution intents v2 & schedule declarations) using "
             "cryptography==51.0.1, dilithium-py==1.5.1, and kyber-py==1.2.0."
         ),
+        "note": (
+            "canonicalJsonCases pin ECMAScript OrdinaryOwnPropertyKeys and Number::toString rules directly. "
+            "formats-v1.md §14.1 cites SessionHistoryInputConfigSchema and ScheduleDefinition by TS path "
+            "without inlining their field schemas; rawContent objects in validCases await inline Spec schemas."
+        ),
         "domain": DOMAIN_EXECUTION_INTENT_V2.decode("ascii"),
         "genesis": genesis.hex(),
+        "canonicalJsonCases": canonical_json_cases,
         "validCases": [member_vec, machine_vec, schedule_vec],
         "invalidCases": invalid_cases,
     }

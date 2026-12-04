@@ -131,7 +131,9 @@ class Device:
         )
         enc_pk = xwing_public_key(enc_seed)
         tr_pk = ed25519.Ed25519PrivateKey.from_private_bytes(tr_seed).public_key().public_bytes_raw()
-        self.device_id = sha256(DOMAIN_DEVICE_ID + mldsa_pk + ctrl_pub + enc_pk + tr_pk)
+        self.device_id = sha256(
+            DOMAIN_DEVICE_ID + mldsa_pk + ctrl_pub + self.signing_pk + enc_pk + tr_pk
+        )
 
     def sign(self, data: bytes) -> bytes:
         return ecdsa_p384_sign_low_s(self.dev_sk, data)
@@ -351,6 +353,7 @@ def main() -> None:
         additional_data=roost_aad_binding,
     )
     roost_envelope = lsce_prefix + bytes.fromhex(roost_sealed["frame"])
+    roost_framed = encode_items([roost_envelope])
     roost_vectors = {
         "resource": roost_resource,
         "purposeCode": 10,
@@ -359,6 +362,7 @@ def main() -> None:
         "items": [it.hex() for it in roost_items],
         "clearBatch": roost_clear_batch.hex(),
         "lsceEnvelope": roost_envelope.hex(),
+        "lsceFramedMessage": roost_framed.hex(),
         **roost_sealed,
     }
 

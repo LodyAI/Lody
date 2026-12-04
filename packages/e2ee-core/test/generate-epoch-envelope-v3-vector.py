@@ -11,9 +11,10 @@ Pinned dependencies:
   - cryptography==51.0.1
   - dilithium-py==1.5.1
   - kyber-py==1.2.0
+  - pynacl==1.6.2
 
 Run (from packages/e2ee-core/):
-  uv run --with cryptography==51.0.1 --with dilithium-py==1.5.1 --with kyber-py==1.2.0 \\
+  uv run --with cryptography==51.0.1 --with dilithium-py==1.5.1 --with kyber-py==1.2.0 --with pynacl==1.6.2 \\
     python test/generate-epoch-envelope-v3-vector.py > test/epoch-envelope-v3-vector.json
 """
 
@@ -32,11 +33,16 @@ from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from dilithium_py.ml_dsa import ML_DSA_65
 from kyber_py.ml_kem import ML_KEM_768
+from nacl.bindings import (
+    crypto_aead_xchacha20poly1305_ietf_decrypt,
+    crypto_aead_xchacha20poly1305_ietf_encrypt,
+)
 
 EXPECTED_VERSIONS = {
     "cryptography": "51.0.1",
     "dilithium-py": "1.5.1",
     "kyber-py": "1.2.0",
+    "pynacl": "1.6.2",
 }
 
 P384_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFC7634D81F4372DDF581A0DB248B0A77AECEC196ACCC52973
@@ -205,7 +211,9 @@ class Device:
         )
         self.encryption_pk, _, _, _ = xwing_expand(enc_seed)
         tr_pk = ed25519.Ed25519PrivateKey.from_private_bytes(tr_seed).public_key().public_bytes_raw()
-        self.device_id = sha256(DOMAIN_DEVICE_ID + self.mldsa_pk + ctrl_pub + self.encryption_pk + tr_pk)
+        self.device_id = sha256(
+            DOMAIN_DEVICE_ID + self.mldsa_pk + ctrl_pub + self.signing_pk + self.encryption_pk + tr_pk
+        )
 
     def sign_device(self, domain: bytes, payload: bytes) -> bytes:
         return ecdsa_p384_sign_low_s(self.dev_sk, domain + payload)
@@ -224,10 +232,18 @@ def main() -> None:
     workspace_id = "ws_01JTEST"
     genesis = bytes([0x21]) * 32
     epoch = 1
+    previous_epoch_key = bytes([0xE0]) * 32
     epoch_key = bytes([0xE1]) * 32
     # commitEpochKey for epoch > 0 (§10.1): SHA-256("lody-e2ee/epoch-key/v1\0" || genesis || u32be(epoch) || epochKey)
     commitment = sha256(DOMAIN_EPOCH_KEY_V1 + genesis + struct.pack(">I", epoch) + epoch_key)
-    history_packet = hashlib.shake_256(b"lody-e2ee/synthetic-history-packet/1").digest(72)
+    hist_nonce = bytes([0x22]) * 24
+    hist_aad = b"lody-e2ee/epoch-history/v1\0" + genesis + struct.pack(">I", epoch)
+    hist_ct = crypto_aead_xchacha20poly1305_ietf_encrypt(
+        previous_epoch_key, hist_aad, hist_nonce, epoch_key
+    )
+    assert crypto_aead_xchacha20poly1305_ietf_decrypt(hist_ct, hist_aad, hist_nonce, epoch_key) == previous_epoch_key
+    history_packet = hist_nonce + hist_ct
+    assert len(history_packet) == 72
     prev_hash = bytes([0x28]) * 32
     revoked_target = bytes([0x77]) * 32
 
@@ -258,6 +274,7 @@ def main() -> None:
             "frameDigest": sha256(frame).hex(),
         }
 
+    env_sender = make_envelope(sender, bytes([0x23]) * 64)
     env_bob = make_envelope(recipient_bob, bytes([0x24]) * 64)
     env_m1 = make_envelope(recipient_m1, bytes([0x25]) * 64)
 
@@ -270,9 +287,12 @@ def main() -> None:
         "domain": DOMAIN_EPOCH_ENV_V3.decode("ascii"),
         "hpkeInfo": HPKE_INFO_EPOCH_V2.decode("ascii"),
         "epoch": epoch,
+        "previousEpochKey": previous_epoch_key.hex(),
         "epochKey": epoch_key.hex(),
         "commitment": commitment.hex(),
+        "historyPacket": history_packet.hex(),
         "validCases": [
+            {"name": "recipient-sender-self", **env_sender},
             {"name": "recipient-bob", **env_bob},
             {"name": "recipient-machine-1", **env_m1},
         ],
@@ -326,7 +346,9 @@ def main() -> None:
     rep_env = make_install_report(
         recipient_bob, [0, sender.device_id, bytes.fromhex(env_bob["frameDigest"])], 1
     )
-    rep_hist = make_install_report(recipient_m1, [1, tag12_hash], 2)
+    # source = 1: publisher reports installing the epoch key it published itself
+    rep_pub = make_install_report(sender, [1, tag12_hash], 2)
+    rep_non_pub = make_install_report(recipient_m1, [1, tag12_hash], 2)
 
     rep_env_sig = bytes.fromhex(rep_env["signature"])
     rep_r = int.from_bytes(rep_env_sig[:48], "big")
@@ -336,9 +358,14 @@ def main() -> None:
         "domain": DOMAIN_KEY_INSTALLED_V2.decode("ascii"),
         "validCases": [
             {"name": "source-envelope-0", **rep_env},
-            {"name": "source-history-1", **rep_hist},
+            {"name": "source-publisher-1", **rep_pub},
         ],
         "invalidCases": [
+            {
+                "name": "source-1-non-publisher-signer",
+                "reason": "source = 1 (self-published key) must be signed by the epoch publisher, not another device",
+                **rep_non_pub,
+            },
             {
                 "name": "wrong-body-version-1",
                 "reason": "Installation report body version must be 2, not retired 1 (§15)",
@@ -380,8 +407,10 @@ def main() -> None:
     }
 
     # 3. Epoch Staging Requests v2 (§15)
+    # Tag 12 revokes another device of sender's membership, so sender itself remains an active recipient.
     rows = sorted(
         [
+            [env_sender["recipientDeviceId"], env_sender["frame"]],
             [env_bob["recipientDeviceId"], env_bob["frame"]],
             [env_m1["recipientDeviceId"], env_m1["frame"]],
         ],

@@ -309,10 +309,18 @@ def main() -> None:
         },
         "invalidCases": [
             {
-                "name": "tampered-body-byte",
-                "reason": "1-bit flip in MemberOfferBodyV2 invalidates composite signature",
-                "bodyHex": flip_bit(bytes.fromhex(offer_link["bodyHex"]), 0).hex(),
+                "name": "tampered-body-valid-cbor",
+                "reason": "Structurally valid CBOR body with expiresAt + 1 invalidates composite signature",
+                "bodyHex": encode_cbor(
+                    [genesis, workspace_id_utf8, owner.device_id, token_link, 2, expires_at + 1, 129, head_129]
+                ).hex(),
                 "compositeSignature": offer_link["compositeSignature"],
+            },
+            {
+                "name": "tampered-mldsa-only",
+                "reason": "Valid CBOR body and valid P-384 component, but 1-bit flip in ML-DSA-65 signature",
+                "bodyHex": offer_link["bodyHex"],
+                "compositeSignature": (flip_bit(link_sig[:3309], 0) + link_sig[3309:]).hex(),
             },
             {
                 "name": "wrong-domain-ctx-v1",
@@ -439,9 +447,28 @@ def main() -> None:
     )
 
     # Negative policy cases
+    tampered_pol_valid_cbor = encode_cbor(
+        [
+            4,
+            1,
+            workspace_id_utf8,
+            genesis,
+            machine_id_utf8,
+            owner_mem,
+            1,
+            None,
+            True,
+            projects,
+            owner.device_id,
+            1_750_000_000_002,  # issuedAt mutated by +1 while keeping valid CBOR structure
+            bytes([0xD1]) * 16,
+            generation_id,
+            sorted_sessions,
+        ]
+    )
     bad_pol_tampered_inner = encode_cbor(
         [
-            flip_bit(bytes.fromhex(pol_rev1["policyBytesHex"]), 0),
+            tampered_pol_valid_cbor,
             owner.key_bundle,
             bytes.fromhex(pol_rev1["compositeSignature"]),
         ]
@@ -456,11 +483,34 @@ def main() -> None:
         plaintext=bad_pol_tampered_inner,
     )
 
+    rev1_comp_sig = bytes.fromhex(pol_rev1["compositeSignature"])
+    bad_pol_mldsa_only_inner = encode_cbor(
+        [
+            bytes.fromhex(pol_rev1["policyBytesHex"]),
+            owner.key_bundle,
+            flip_bit(rev1_comp_sig[:3309], 0) + rev1_comp_sig[3309:],
+        ]
+    )
+    bad_pol_mldsa_only_sealed = seal_policy_frame_v4(
+        outer_signer=owner,
+        epoch_key=epoch_key,
+        genesis=genesis,
+        org_epoch=org_epoch,
+        resource=policy_resource,
+        nonce=bytes([0x5A]) * 24,
+        plaintext=bad_pol_mldsa_only_inner,
+    )
+
     policy_invalid = [
         {
-            "name": "tampered-inner-policy-bytes",
-            "reason": "Outer Content Frame v1 is valid, but 1-bit flip in policyBytes fails inner composite signature",
+            "name": "tampered-inner-policy-valid-cbor",
+            "reason": "Valid outer frame and structurally valid CBOR policyBytes (issuedAt + 1), fails inner composite signature",
             **bad_pol_tampered_sealed,
+        },
+        {
+            "name": "tampered-mldsa-only",
+            "reason": "Valid outer frame, valid policyBytes, and valid inner P-384 component, but 1-bit flip in inner ML-DSA-65 signature",
+            **bad_pol_mldsa_only_sealed,
         },
         {
             "name": "wrong-composite-ctx-v3",
