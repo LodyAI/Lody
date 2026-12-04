@@ -56,6 +56,9 @@ const hostScript = fileURLToPath(new URL('./fixtures/native-repo-host.mjs', impo
 const earlierHostScript = fileURLToPath(
   new URL('./fixtures/native-repo-host-earlier.mjs', import.meta.url)
 );
+const launcherScript = fileURLToPath(
+  new URL('./fixtures/native-repo-launcher.mjs', import.meta.url)
+);
 const launcher = () => ({ command: process.execPath, args: [hostScript] });
 const ns = 'ws-native-meta';
 
@@ -200,6 +203,31 @@ describe('native Workspace Meta', () => {
       expect(limits).toMatch(/^Max core file size\s+0\s+0\s/m);
     }
   });
+
+  /**
+   * Whatever waits on a pipe to the launcher (Playwright on Electron, a script)
+   * must not wait on the host too. bash duplicates the pipe to descriptor 50,
+   * which Node leaves without close-on-exec, as Electron main leaves the
+   * descriptors it inherited; end-of-file arrives only once no process holds it.
+   */
+  it.skipIf(process.platform === 'win32')(
+    "the host keeps none of its launcher's descriptors",
+    async () => {
+      const dataDir = await mkdtemp(join(tmpdir(), 'lody-native-detached-'));
+      cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+      cleanups.push(() => killHost(dataDir, 'SIGTERM'));
+      const launching = startProcessLegacy({
+        command: 'bash',
+        args: ['-c', 'exec 50>&1; exec "$0" "$1" "$2"', process.execPath, launcherScript, dataDir],
+        options: { stdio: ['ignore', 'pipe', 'ignore'] },
+      });
+      let output = '';
+      for await (const chunk of launching.child.stdout!) output += String(chunk);
+      expect(output.trim()).toBe('connected');
+      expect(alive(await hostPid(dataDir))).toBe(true);
+    },
+    30_000
+  );
 
   it('shares one host between processes; one side closing leaves the other working', async () => {
     const { dataDir, connection } = await setup();
