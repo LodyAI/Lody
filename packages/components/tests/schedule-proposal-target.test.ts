@@ -542,6 +542,27 @@ describe('schedule-write-sync', () => {
     await cache.disposeAll();
   });
 
+  it('fails an update write with a retry prompt when first sync outlives the wait', async () => {
+    vi.useFakeTimers();
+    const cache = createManagedStoreCache({
+      releaseDelayMs: 60_000,
+      create: async () => ({
+        dispose() {},
+        getState: () => null,
+        firstSynced: new Promise<void>(() => {}),
+        waitUntilSynced: async () => {},
+      }),
+    });
+    const write = vi.fn(() => 'saved');
+    const pending = withScheduleWrite(cache, 'schedule', write);
+    await cache.get('schedule');
+    await vi.advanceTimersByTimeAsync(5_000);
+    await expect(pending).rejects.toThrow('Try again');
+    expect(write).not.toHaveBeenCalled();
+    vi.useRealTimers();
+    await cache.disposeAll();
+  });
+
   it('creates a new definition offline without waiting for remote hydration', async () => {
     const cache = createManagedStoreCache({
       releaseDelayMs: 60_000,

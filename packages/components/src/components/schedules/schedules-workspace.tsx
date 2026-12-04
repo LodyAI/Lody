@@ -426,19 +426,20 @@ function SupportedSchedulesWorkspace({
         : t('schedules.destination.untitledChat', 'Untitled chat'))
     );
   };
-  const requestRun = (id: string) => async () => {
+  const requestRun = (row: ScheduleRegistryRow) => async () => {
     const {
       repository: currentRepository,
       user: currentUser,
       runtime: currentRuntime,
     } = latestRunContextRef.current;
     if (!currentRepository || !currentUser || !currentRuntime) return;
-    await currentRuntime.withScheduleStore(id, () =>
+    await currentRuntime.withScheduleStore(row.scheduleId, () =>
       currentRepository.requestRun({
-        scheduleId: id,
+        scheduleId: row.scheduleId,
         actorId: currentUser.id,
         manualRunId: uuid(),
         now: getServerNow(),
+        expectedActivationId: row.activationId,
       })
     );
   };
@@ -448,7 +449,7 @@ function SupportedSchedulesWorkspace({
   ): Promise<void> => {
     const liveRow = currentRunnableRow(item);
     if (!liveRow) return;
-    await requestRun(liveRow.scheduleId)();
+    await requestRun(liveRow)();
     if (options.notify) {
       toast.success(
         t('schedules.runStarted', 'Run requested for “{{title}}”.', {
@@ -862,6 +863,10 @@ function SupportedSchedulesWorkspace({
         <ScheduledMessageEditor
           key={`${runtime?.workspaceId}:${scheduleId}:${detail.document.definition.activationId}`}
           document={detail.document}
+          expectedActivationId={row.activationId}
+          onSaveError={(message) =>
+            setDetailSaveError({ scheduleId: scheduleId as string, message })
+          }
           disabledReason={
             !isOwner
               ? t('schedules.ownerOnly')
@@ -878,6 +883,7 @@ function SupportedSchedulesWorkspace({
         <ScheduleEditor
           key={`${runtime?.workspaceId}:${scheduleId}:${detail.document.definition.activationId}`}
           document={detail.document}
+          expectedActivationId={row.activationId}
           onSaveError={(message) =>
             setDetailSaveError({ scheduleId: scheduleId as string, message })
           }
@@ -994,6 +1000,7 @@ function ScheduleEditor({
   onSaved,
   onCancel,
   onOpenSession,
+  expectedActivationId,
   onSaveError,
 }: {
   document?: ScheduleDocument;
@@ -1001,6 +1008,7 @@ function ScheduleEditor({
   onSaved: (id: string) => void;
   onCancel: () => void;
   onOpenSession: (id: string) => void;
+  expectedActivationId?: string;
   onSaveError?: (message: string) => void;
 }) {
   const { t } = useTranslation();
@@ -1255,7 +1263,7 @@ function ScheduleEditor({
             actorId: user.id,
             now: getServerNow(),
             create: !document,
-            expectedActivationId: document?.definition.activationId,
+            expectedActivationId,
             draft: {
               title: value.title,
               prompt: value.prompt,

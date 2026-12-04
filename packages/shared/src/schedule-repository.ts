@@ -512,9 +512,16 @@ export class ScheduleRepository {
     actorId: string;
     manualRunId: string;
     now: number;
+    /** Version the caller's view was based on; a moved document fails the request. */
+    expectedActivationId?: string;
   }): Promise<void> {
     if (!/^[a-zA-Z0-9_-]{1,50}$/.test(args.manualRunId)) throw new Error('Invalid manual run id');
     const document = await this.owned(args.scheduleId, args.actorId);
+    if (
+      args.expectedActivationId !== undefined &&
+      document.definition.activationId !== args.expectedActivationId
+    )
+      throw new ScheduleChangedError('Schedule changed since this run was requested');
     const registry = await this.repo.openFlockDoc(getScheduleRegistryFlockDocId(this.workspaceId));
     const key = scheduleRegistryKeys.manual(args.scheduleId, args.manualRunId);
     const request = {

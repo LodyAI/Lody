@@ -50,6 +50,8 @@ export function ScheduledMessageEditor({
   state,
   onCancel,
   onSaved,
+  expectedActivationId,
+  onSaveError,
 }: {
   document: ScheduleDocument;
   disabledReason?: string;
@@ -57,6 +59,8 @@ export function ScheduledMessageEditor({
   state?: ScheduleRuntimeRow['messageState'];
   onCancel: () => Promise<void>;
   onSaved: () => void;
+  expectedActivationId?: string;
+  onSaveError?: (message: string) => void;
 }) {
   const { t } = useTranslation();
   const active = useAtomValue(activeWorkspaceRuntimeAtom);
@@ -165,6 +169,7 @@ export function ScheduledMessageEditor({
           scheduleId,
           ...identity,
           create: false,
+          expectedActivationId,
           draft: {
             title,
             machineId,
@@ -181,11 +186,13 @@ export function ScheduledMessageEditor({
       });
       onSaved();
     } catch (cause) {
-      setError(
+      const message =
         cause instanceof Error && cause.message === 'SCHEDULE_TIME_PASSED'
           ? t('scheduledMessage.futureTime')
-          : t('scheduledMessage.saveError')
-      );
+          : t('scheduledMessage.saveError');
+      setError(undefined);
+      if (onSaveError) onSaveError(message);
+      else setError(message);
     } finally {
       setSaving(false);
       setProgress(null);

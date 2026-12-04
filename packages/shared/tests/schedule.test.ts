@@ -550,6 +550,22 @@ describe('Chat-mode schedules carry no project', () => {
       })
     ).rejects.toThrow('Schedule changed');
     expect((await repository.read('guarded'))?.definition.activationId).toBe('activation-2');
+    await expect(
+      repository.requestRun({
+        scheduleId: 'guarded',
+        actorId: 'owner',
+        manualRunId: 'run-stale',
+        now: 4,
+        expectedActivationId: 'activation-1',
+      })
+    ).rejects.toThrow('Schedule changed');
+    await repository.requestRun({
+      scheduleId: 'guarded',
+      actorId: 'owner',
+      manualRunId: 'run-current',
+      now: 4,
+      expectedActivationId: 'activation-2',
+    });
   });
 
   it('purges terminal one-time messages after retention and retries a busy purge', async () => {

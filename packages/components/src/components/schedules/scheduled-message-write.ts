@@ -97,6 +97,7 @@ export async function saveScheduledMessage(args: {
   draft: ScheduleDraft;
   create: boolean;
   now?: number;
+  expectedActivationId?: string;
 }) {
   const now = args.now ?? getServerNow();
   if (args.draft.trigger.kind !== 'once' || Date.parse(args.draft.trigger.at) <= now)
