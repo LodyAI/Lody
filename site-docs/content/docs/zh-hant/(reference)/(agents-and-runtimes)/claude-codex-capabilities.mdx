@@ -7,13 +7,13 @@ description: "Lody 為 Claude Code 與 Codex 提供的能力，包含引導執�
 
 Lody 會根據所選的 Agent Config 偵測執行環境能力，並將 Claude Code 與 Codex 支援的功能直接呈現在對話介面中。
 
-如果在調整 Agent 設定後未看到對應的能力，請前往 **設定** -> **Agent Config** 重新整理該 Agent Config 的能力，或在持有該設定的機器上執行 `lody agent-config refresh-capabilities <idOrName>`。
+如果在調整 Agent 設定後未看到對應的能力，請前往 **設定** -> **AI Providers** 重新整理該 Agent Config 的能力，或在持有該設定的機器上執行 `lody agent-config refresh-capabilities <idOrName>`。
 
 ## Claude Code
 
 ### 引導執行中的任務（Steer）
 
-在 Claude Code 運作期間，你可以使用 **Steer** 調整方向，而不必停止目前的任務重新開始。將 **設定** -> **一般** -> **排隊訊息行為** 設為 **Guide**，即可在 Agent 忙碌時直接以新發送的訊息進行引導；或者在第一則排隊訊息上選擇 **Steer**。Lody 會讓該訊息保持等待狀態，直到 Claude Code 確認已套用新指示，接著再將回覆持續串流寫入引導後的輪次。
+在 Claude Code 運作期間，你可以使用 **Steer** 調整方向，而不必停止目前的任務重新開始。將 **設定** -> **偏好設定** -> **排隊訊息行為** 設為 **Guide**，即可在 Agent 忙碌時直接以新發送的訊息進行引導；或者在第一則排隊訊息上選擇 **Steer**。Lody 會讓該訊息保持等待狀態，直到 Claude Code 確認已套用新指示，接著再將回覆持續串流寫入引導後的輪次。
 
 引導主任務並不會自動取消 Claude Code 的背景任務。Claude Code 會自行判斷這些任務是否仍符合新方向，因此你可以重新導向主要工作，同時保留仍有價值的平行進度。
 

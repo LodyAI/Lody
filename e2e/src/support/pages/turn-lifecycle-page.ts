@@ -22,7 +22,7 @@ export class TurnLifecyclePage {
       has: this.page.getByRole('navigation', { name: /^(Settings|设置)$/u }),
     });
     await expect(settings).toBeVisible();
-    await settings.getByRole('button', { name: /^(Agents|Agent)$/u }).click();
+    await settings.locator('[data-settings-tab-id="agents"]').click();
     const addProvider = settings.getByRole('button', { name: /^(Add provider|添加 Provider)$/u });
     await expect(addProvider.first()).toBeEnabled({ timeout: 60_000 });
     await addProvider.first().click();

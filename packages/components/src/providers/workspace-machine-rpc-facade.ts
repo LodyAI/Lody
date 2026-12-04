@@ -57,6 +57,7 @@ import {
   SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION,
   SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_PROTOCOL_VERSION,
+  SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION,
   SORBET_REMOTE_RPC_PROTOCOL_VERSION,
   MACHINE_PROTOCOL_CAPABILITIES,
   E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION,
@@ -128,6 +129,8 @@ import {
   type SessionTerminateResponse,
   type SessionForkResponse,
   type SessionForkSpec,
+  type SessionGenerateTitleResponse,
+  type SessionGenerateTitleSpec,
   type SessionEditAndResendResponse,
   type SessionEditAndResendSpec,
   type SessionTurnInputConfig,
@@ -136,7 +139,9 @@ import {
   type SessionHistoryWriteOperation,
   type SessionHistoryWriteResponse,
   type WorkspaceId,
+  machineSupportsSessionTitleRegeneration,
   sessionForkFailure,
+  sessionGenerateTitleFailure,
   sessionEditAndResendFailure,
 } from '@lody/shared';
 import { createAsyncConcurrencyGate } from '@/lib/async-concurrency-gate';
@@ -1187,127 +1192,160 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     }
   };
 
-  const requestSessionFork = async (
-    machineId: MachineId,
-    args: SessionForkSpec,
-    options?: { timeoutMs?: number }
-  ): Promise<SessionForkResponse | null> => {
+  const requestSessionControlRpc = async <
+    TMethod extends 'session/fork' | 'session/generate-title' | 'session/edit-and-resend',
+    TParams,
+    TResponse,
+  >(config: {
+    machineId: MachineId;
+    method: TMethod;
+    params: TParams;
+    timeoutMs: number;
+    checkRemoteCapabilities?: (
+      capabilities: Awaited<ReturnType<typeof deps.getMachineProtocolCapabilities>>
+    ) => TResponse | null;
+    checkEncryptedCapabilities?: (
+      capabilities: Awaited<ReturnType<typeof deps.getMachineProtocolCapabilities>>
+    ) => TResponse | null;
+    encryptedErrorToFailure: (response: { code?: string; error: string }) => TResponse;
+    cloudCall: (
+      client: Awaited<ReturnType<typeof getMachineRpcClient>>,
+      timeoutMs: number
+    ) => Promise<TResponse | null>;
+    internalError: (message: string) => TResponse;
+  }): Promise<TResponse | null> => {
+    const { machineId, method, params, timeoutMs } = config;
     try {
       if (await canUseLocalMachineRpc(machineId)) {
         const response = await getLocalMachineRpcSender()?.({
           machineId,
           workspaceId,
-          method: 'session/fork',
-          params: args,
-          timeoutMs:
-            options?.timeoutMs ?? (args.targetContext?.kind === 'new-worktree' ? 15_000 : 120_000),
-        });
-        if (response && !response.ok) {
-          return sessionForkFailure(args, 'INTERNAL_ERROR', response.error);
-        }
-        if (response?.ok) return response.result as SessionForkResponse;
+          method,
+          params,
+          timeoutMs,
+        } as Parameters<NonNullable<ReturnType<typeof getLocalMachineRpcSender>>>[0]);
+        if (response && !response.ok) return config.internalError(response.error);
+        if (response?.ok) return response.result as TResponse;
       }
-      const timeoutMs =
-        options?.timeoutMs ?? (args.targetContext?.kind === 'new-worktree' ? 15_000 : 120_000);
-      // Encrypted content never opens ordinary Machine RPC: the fork is a signed write that
-      // the machine authorizes like a send (owner, or a member it is shared with).
+
+      if (config.checkRemoteCapabilities) {
+        const rejection = config.checkRemoteCapabilities(
+          await deps.getMachineProtocolCapabilities(machineId)
+        );
+        if (rejection) return rejection;
+      }
+
       if (deps.protectedContent) {
         if (!deps.requestEncryptedFeature) throw new Error('e2ee_feature_unavailable');
-        // An older machine drops an unknown method without replying; refuse before signing.
-        if (
-          ((await deps.getMachineProtocolCapabilities(machineId))?.[
-            MACHINE_PROTOCOL_CAPABILITIES.e2eeSessionFork
-          ] ?? 0) < E2EE_SESSION_FORK_PROTOCOL_VERSION
-        )
-          return sessionForkFailure(
-            args,
-            'FORK_UNAVAILABLE',
-            'Update Lody on this machine to fork conversations in an encrypted workspace.'
+        if (config.checkEncryptedCapabilities) {
+          const rejection = config.checkEncryptedCapabilities(
+            await deps.getMachineProtocolCapabilities(machineId)
           );
+          if (rejection) return rejection;
+        }
         const response = await deps.requestEncryptedFeature({
           machineId,
           workspaceId,
-          method: 'session/fork',
-          params: args,
+          method,
+          params,
           timeoutMs,
-        });
-        if (!response.ok)
-          return sessionForkFailure(
-            args,
-            response.code === 'e2ee_machine_not_shared'
-              ? 'MACHINE_ACCESS_DENIED'
-              : 'INTERNAL_ERROR',
-            response.error
-          );
-        return response.result as SessionForkResponse;
+        } as Parameters<NonNullable<typeof deps.requestEncryptedFeature>>[0]);
+        if (!response.ok) return config.encryptedErrorToFailure(response);
+        return response.result as TResponse;
       }
-      return await (
-        await getMachineRpcClient(machineId)
-      ).requestSessionFork({ ...args, timeoutMs });
+
+      return await config.cloudCall(await getMachineRpcClient(machineId), timeoutMs);
     } catch (error) {
-      return sessionForkFailure(
-        args,
-        'INTERNAL_ERROR',
-        error instanceof Error ? error.message : String(error)
-      );
+      return config.internalError(error instanceof Error ? error.message : String(error));
     }
   };
 
-  const requestSessionEditAndResend = async (
+  const requestSessionFork = (
+    machineId: MachineId,
+    args: SessionForkSpec,
+    options?: { timeoutMs?: number }
+  ): Promise<SessionForkResponse | null> =>
+    requestSessionControlRpc({
+      machineId,
+      method: 'session/fork',
+      params: args,
+      timeoutMs:
+        options?.timeoutMs ?? (args.targetContext?.kind === 'new-worktree' ? 15_000 : 120_000),
+      // Encrypted content never opens ordinary Machine RPC: the fork is a signed write that
+      // the machine authorizes like a send (owner, or a member it is shared with).
+      checkEncryptedCapabilities: (capabilities) =>
+        (capabilities?.[MACHINE_PROTOCOL_CAPABILITIES.e2eeSessionFork] ?? 0) <
+        E2EE_SESSION_FORK_PROTOCOL_VERSION
+          ? sessionForkFailure(
+              args,
+              'FORK_UNAVAILABLE',
+              'Update Lody on this machine to fork conversations in an encrypted workspace.'
+            )
+          : null,
+      encryptedErrorToFailure: (response) =>
+        sessionForkFailure(
+          args,
+          response.code === 'e2ee_machine_not_shared' ? 'MACHINE_ACCESS_DENIED' : 'INTERNAL_ERROR',
+          response.error
+        ),
+      cloudCall: (client, timeoutMs) => client.requestSessionFork({ ...args, timeoutMs }),
+      internalError: (message) => sessionForkFailure(args, 'INTERNAL_ERROR', message),
+    });
+
+  const requestSessionGenerateTitle = (
+    machineId: MachineId,
+    args: SessionGenerateTitleSpec,
+    options?: { timeoutMs?: number }
+  ): Promise<SessionGenerateTitleResponse | null> =>
+    requestSessionControlRpc({
+      machineId,
+      method: 'session/generate-title',
+      params: args,
+      timeoutMs: options?.timeoutMs ?? 60_000,
+      checkRemoteCapabilities: (protocolCapabilities) =>
+        !machineSupportsSessionTitleRegeneration({ protocolCapabilities })
+          ? sessionGenerateTitleFailure(
+              args.sessionId,
+              'UNSUPPORTED',
+              'Update Lody on this machine to generate session titles from conversation history.'
+            )
+          : null,
+      encryptedErrorToFailure: (response) =>
+        sessionGenerateTitleFailure(
+          args.sessionId,
+          response.code === 'e2ee_machine_not_shared' ? 'MACHINE_ACCESS_DENIED' : 'INTERNAL_ERROR',
+          response.error
+        ),
+      cloudCall: (client, timeoutMs) => client.requestSessionGenerateTitle({ ...args, timeoutMs }),
+      internalError: (message) =>
+        sessionGenerateTitleFailure(args.sessionId, 'INTERNAL_ERROR', message),
+    });
+
+  const requestSessionEditAndResend = (
     machineId: MachineId,
     args: SessionEditAndResendSpec,
     options?: { timeoutMs?: number }
-  ): Promise<SessionEditAndResendResponse | null> => {
-    try {
-      if (await canUseLocalMachineRpc(machineId)) {
-        const response = await getLocalMachineRpcSender()?.({
-          machineId,
-          workspaceId,
-          method: 'session/edit-and-resend',
-          params: args,
-          timeoutMs: options?.timeoutMs ?? 120_000,
-        });
-        if (response && !response.ok) {
-          return sessionEditAndResendFailure(args, 'INTERNAL_ERROR', response.error);
-        }
-        if (response?.ok) return response.result as SessionEditAndResendResponse;
-      }
-      const timeoutMs = options?.timeoutMs ?? 120_000;
+  ): Promise<SessionEditAndResendResponse | null> =>
+    requestSessionControlRpc({
+      machineId,
+      method: 'session/edit-and-resend',
+      params: args,
+      timeoutMs: options?.timeoutMs ?? 120_000,
       // Encrypted content never opens ordinary Machine RPC: the edit is a signed owned write.
-      if (deps.protectedContent) {
-        if (!deps.requestEncryptedFeature) throw new Error('e2ee_feature_unavailable');
-        if (
-          ((await deps.getMachineProtocolCapabilities(machineId))?.[
-            MACHINE_PROTOCOL_CAPABILITIES.e2eeSessionEditAndResend
-          ] ?? 0) < E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION
-        )
-          return sessionEditAndResendFailure(
-            args,
-            'INTERNAL_ERROR',
-            'Update Lody on this machine to edit and resend in an encrypted workspace.'
-          );
-        const response = await deps.requestEncryptedFeature({
-          machineId,
-          workspaceId,
-          method: 'session/edit-and-resend',
-          params: args,
-          timeoutMs,
-        });
-        if (!response.ok)
-          return sessionEditAndResendFailure(args, 'INTERNAL_ERROR', response.error);
-        return response.result as SessionEditAndResendResponse;
-      }
-      return await (
-        await getMachineRpcClient(machineId)
-      ).requestSessionEditAndResend({ ...args, timeoutMs });
-    } catch (error) {
-      return sessionEditAndResendFailure(
-        args,
-        'INTERNAL_ERROR',
-        error instanceof Error ? error.message : String(error)
-      );
-    }
-  };
+      checkEncryptedCapabilities: (capabilities) =>
+        (capabilities?.[MACHINE_PROTOCOL_CAPABILITIES.e2eeSessionEditAndResend] ?? 0) <
+        E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION
+          ? sessionEditAndResendFailure(
+              args,
+              'INTERNAL_ERROR',
+              'Update Lody on this machine to edit and resend in an encrypted workspace.'
+            )
+          : null,
+      encryptedErrorToFailure: (response) =>
+        sessionEditAndResendFailure(args, 'INTERNAL_ERROR', response.error),
+      cloudCall: (client, timeoutMs) => client.requestSessionEditAndResend({ ...args, timeoutMs }),
+      internalError: (message) => sessionEditAndResendFailure(args, 'INTERNAL_ERROR', message),
+    });
 
   const assertProtectedPreviewControl = () => {
     if (!deps.protectedContent) return;
@@ -2582,28 +2620,39 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
       SORBET_REMOTE_RPC_PROTOCOL_VERSION
     );
-    const capability = local
-      ? MACHINE_PROTOCOL_CAPABILITIES.sorbetHostSettings
-      : supportsSorbetRpc
-        ? MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc
-        : 'sorbetHostSettingsRemote';
-    if (
-      !machineSupportsProtocolCapability(
-        { protocolCapabilities },
-        capability,
-        supportsSorbetRpc && !local
-          ? SORBET_REMOTE_RPC_PROTOCOL_VERSION
-          : SORBET_HOST_SETTINGS_PROTOCOL_VERSION
-      )
-    ) {
+    const ordinaryRemote = !local && supportsSorbetRpc;
+    const capability =
+      local || ordinaryRemote
+        ? MACHINE_PROTOCOL_CAPABILITIES.sorbetHostSettings
+        : MACHINE_PROTOCOL_CAPABILITIES.sorbetHostSettingsRemote;
+    const supportsVersion = (version: number) =>
+      machineSupportsProtocolCapability({ protocolCapabilities }, capability, version);
+    if (!supportsVersion(SORBET_HOST_SETTINGS_PROTOCOL_VERSION)) {
       throw new Error('Sorbet Host settings are unsupported on this machine.');
     }
-    const rpcRequest = { ...request, machineId, workspaceId, timeoutMs: 35_000 };
+    const supportsFeedback = supportsVersion(
+      SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION
+    );
+    if (
+      request.method === 'sorbet/host-settings-update' &&
+      request.params.patch.harnessFeedback &&
+      !supportsFeedback
+    ) {
+      throw new Error('Harness feedback is unsupported on this machine.');
+    }
+    const operation =
+      request.method === 'sorbet/host-settings-get'
+        ? {
+            method: request.method,
+            params: supportsFeedback ? { includeHarnessFeedback: true as const } : {},
+          }
+        : request;
+    const rpcRequest = { ...operation, machineId, workspaceId, timeoutMs: 35_000 };
     let rawResult: unknown;
     if (local) {
       rawResult = await sendLocalMachineRpcRequest(rpcRequest);
-    } else if (capability === MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc) {
-      rawResult = await requestSorbetRemoteRpc(machineId, request);
+    } else if (ordinaryRemote) {
+      rawResult = await requestSorbetRemoteRpc(machineId, operation);
     } else {
       if (!deps.requestEncryptedFeature)
         throw new Error('Protected Sorbet Host settings transport unavailable.');
@@ -2630,6 +2679,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     requestSessionGoal,
     requestSessionTerminate,
     requestSessionFork,
+    requestSessionGenerateTitle,
     requestSessionEditAndResend,
     requestSessionDispatchTurn,
     requestSessionHistoryRead,

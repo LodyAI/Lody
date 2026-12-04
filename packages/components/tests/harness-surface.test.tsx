@@ -41,11 +41,8 @@ const machine = vi.hoisted(() => ({
     displayName: string;
   }>,
 }));
-vi.mock('../src/components/harness/sorbet', () => ({
-  useSorbetTarget: () => null,
-  useHarnessMachine: () => ({ machine: { id: 'machine-a' } }),
-  supportsSorbetEndpointEdit: () => machine.supportsEdit,
-  sorbet: {
+vi.mock('../src/components/harness/sorbet', () => {
+  const actions = {
     refresh: async (providerId?: string) => {
       const state = getHarness();
       harness.applyRemote({
@@ -71,8 +68,17 @@ vi.mock('../src/components/harness/sorbet', () => ({
         ),
       });
     },
-  },
-}));
+  };
+  return {
+    useSorbetTarget: () => null,
+    useSorbetManagementTarget: () => null,
+    useHarnessMachine: () => ({ machine: { id: 'machine-a' } }),
+    supportsSorbetEndpointEdit: () => machine.supportsEdit,
+    sorbet: actions,
+    captureSorbetActions: () => actions,
+    isCurrentSorbetActions: (value: unknown) => value === actions,
+  };
+});
 
 vi.mock('../src/atoms/agents', async () => {
   const { atom } = await import('jotai');

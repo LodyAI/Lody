@@ -40,10 +40,12 @@ describe('SidebarFilterMenu', () => {
     vi.restoreAllMocks();
   });
 
-  // Base UI defers the menu's portal mount to a frame; jsdom's rAF is a real
-  // timer, so give it a beat after opening.
+  // Base UI defers the menu's portal mount to requestAnimationFrame; wait for
+  // two animation frames so opening settles deterministically under load.
   const flushFrame = async () => {
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    await new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+    );
   };
 
   async function renderMenu({

@@ -147,7 +147,7 @@ import type {
 import type { SessionListPullRequestOpen, SessionListRowOwner } from '@/components/session-list';
 import type { SessionSharingState } from '@/lib/session-sharing';
 import {
-  RenameSessionDialogView,
+  RenameSessionDialog,
   type RenameSessionDialogTarget,
 } from '@/components/sessions/rename-session-dialog';
 import { copyTextToClipboard } from '@/lib/clipboard';
@@ -1100,7 +1100,7 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
             </div>
           );
         })}
-        <RenameSessionDialogView
+        <RenameSessionDialog
           target={renameTarget}
           onClose={() => setRenameTarget(null)}
           onRename={(sessionId, nextTitle) => onRenameItem?.(sessionId, nextTitle)}

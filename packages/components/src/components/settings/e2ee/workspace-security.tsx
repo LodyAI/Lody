@@ -168,7 +168,12 @@ function SecuritySettings({
   );
 }
 
-export function WorkspaceSettings() {
+/** Workspace General (`workspace`) or Members (`members`); both keep the encryption console. */
+export function WorkspaceSettings({
+  surface = 'workspace',
+}: {
+  surface?: 'workspace' | 'members';
+}) {
   const scope = useSecurityState();
   const key = `${scope.accountId}:${scope.workspaceId}`;
   // Keyed by account and workspace: an open console never carries over to another one.
@@ -192,7 +197,7 @@ export function WorkspaceSettings() {
     >
       {(panel) => (
         <AccountSettingsComponent
-          surface="workspace"
+          surface={surface}
           encryptedTeamManagement={false}
           onOpenEncryptionConsole={scope.workspaceId ? () => setConsoleTab('members') : undefined}
           workspaceSecuritySlot={panel}
@@ -200,6 +205,6 @@ export function WorkspaceSettings() {
       )}
     </SecuritySettings>
   ) : (
-    <AccountSettingsComponent surface="workspace" />
+    <AccountSettingsComponent surface={surface} />
   );
 }

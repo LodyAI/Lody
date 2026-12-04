@@ -170,7 +170,12 @@ const styles = stylex.create({
   icon: { height: themeSpace[4], width: themeSpace[4] },
 });
 
-export function MobileAppearanceSettings() {
+/**
+ * Mobile appearance. Preferences embeds it in two parts: the everyday choices
+ * (`basic`) at the top, inside its picker coordinator, and the display details
+ * (`display`) at the end. Without `part` it is a whole fold-aware page.
+ */
+export function MobileAppearanceSettings({ part }: { part?: 'basic' | 'display' } = {}) {
   const { t } = useTranslation();
   const { theme, setTheme } = useTheme();
   const [language, setLanguage] = useAtom(languageAtom);
@@ -240,101 +245,103 @@ export function MobileAppearanceSettings() {
     [setLanguage]
   );
 
+  const basic = (
+    <>
+      <MobileSettingsSection>
+        <MobileInlinePickerRowSlot>
+          <MobileSettingsRow label={t('settings.theme.label')}>
+            <ThemeModeMenuTrigger
+              value={theme}
+              onChange={handleThemeChange}
+              selectedLabel={selectedThemeLabel}
+              selectedIcon={themeIconFor(theme)}
+            />
+          </MobileSettingsRow>
+        </MobileInlinePickerRowSlot>
+        <MobileInlinePickerRowSlot>
+          <MobileSettingsRow label={t('settings.language.label')} hasDivider>
+            <MobileSettingsPickerTrigger
+              id="settings-language"
+              ariaLabel={String(t('settings.language.label'))}
+              value={language}
+              options={languageOptions}
+              onChange={handleLanguageChange}
+              triggerLabel={selectedLanguageLabel}
+            />
+          </MobileSettingsRow>
+        </MobileInlinePickerRowSlot>
+        <MobileInlinePickerRowSlot>
+          <MobileSettingsRow
+            label={t('settings.conversationFontSize.label', 'Font size')}
+            hasDivider
+          >
+            <MobileSettingsPickerTrigger
+              id="settings-conversation-font-size"
+              ariaLabel={String(t('settings.conversationFontSize.label', 'Font size'))}
+              value={String(conversationFontSize)}
+              options={fontSizeOptions}
+              onChange={handleFontSizeChange}
+              triggerLabel={selectedFontSizeLabel}
+            />
+          </MobileSettingsRow>
+        </MobileInlinePickerRowSlot>
+      </MobileSettingsSection>
+    </>
+  );
+  const display = (
+    <>
+      <MobileSettingsSection>
+        <MobileSettingsRow
+          label={t('settings.inlineMath.label', 'Render inline math')}
+          helper={t('settings.inlineMath.helper', 'Typeset $...$ and \\(...\\) in Markdown.')}
+        >
+          <Switch
+            checked={inlineMathEnabled}
+            onCheckedChange={setInlineMathEnabled}
+            aria-label={t('settings.inlineMath.label', 'Render inline math')}
+          />
+        </MobileSettingsRow>
+        <MobileSettingsRow
+          label={t('settings.extendedCodeLanguages.label', 'Extended code languages')}
+          helper={t(
+            'settings.extendedCodeLanguages.helper',
+            'Adds more syntax grammars, including Lean and Rocq. Each grammar loads when first used and can slow that render.'
+          )}
+          hasDivider
+        >
+          <Switch
+            checked={extendedCodeLanguagesEnabled}
+            onCheckedChange={setExtendedCodeLanguagesEnabled}
+            aria-label={t('settings.extendedCodeLanguages.label', 'Extended code languages')}
+          />
+        </MobileSettingsRow>
+      </MobileSettingsSection>
+
+      <MobileSettingsSection>
+        <MobileSettingsRow
+          label={t('settings.fontLigatures.label', 'Font ligatures')}
+          helper={t(
+            'settings.fontLigatures.helper',
+            'Applies to conversation, code, and tool output.'
+          )}
+        >
+          <Switch
+            checked={fontLigaturesEnabled}
+            onCheckedChange={setFontLigaturesEnabled}
+            aria-label={t('settings.fontLigatures.label', 'Font ligatures')}
+          />
+        </MobileSettingsRow>
+      </MobileSettingsSection>
+
+      <MobileAppIconSettings />
+    </>
+  );
+  if (part === 'basic') return basic;
+  if (part === 'display') return display;
+
   return (
     <MobileInlinePickerCoordinator>
-      <MobileSettingsFoldPanels
-        upper={
-          <>
-            <MobileSettingsSection>
-              <MobileInlinePickerRowSlot>
-                <MobileSettingsRow label={t('settings.theme.label')}>
-                  <ThemeModeMenuTrigger
-                    value={theme}
-                    onChange={handleThemeChange}
-                    selectedLabel={selectedThemeLabel}
-                    selectedIcon={themeIconFor(theme)}
-                  />
-                </MobileSettingsRow>
-              </MobileInlinePickerRowSlot>
-              <MobileInlinePickerRowSlot>
-                <MobileSettingsRow label={t('settings.language.label')} hasDivider>
-                  <MobileSettingsPickerTrigger
-                    id="settings-language"
-                    ariaLabel={String(t('settings.language.label'))}
-                    value={language}
-                    options={languageOptions}
-                    onChange={handleLanguageChange}
-                    triggerLabel={selectedLanguageLabel}
-                  />
-                </MobileSettingsRow>
-              </MobileInlinePickerRowSlot>
-              <MobileInlinePickerRowSlot>
-                <MobileSettingsRow
-                  label={t('settings.conversationFontSize.label', 'Font size')}
-                  hasDivider
-                >
-                  <MobileSettingsPickerTrigger
-                    id="settings-conversation-font-size"
-                    ariaLabel={String(t('settings.conversationFontSize.label', 'Font size'))}
-                    value={String(conversationFontSize)}
-                    options={fontSizeOptions}
-                    onChange={handleFontSizeChange}
-                    triggerLabel={selectedFontSizeLabel}
-                  />
-                </MobileSettingsRow>
-              </MobileInlinePickerRowSlot>
-            </MobileSettingsSection>
-          </>
-        }
-        lower={
-          <>
-            <MobileSettingsSection>
-              <MobileSettingsRow
-                label={t('settings.inlineMath.label', 'Render inline math')}
-                helper={t('settings.inlineMath.helper', 'Typeset $...$ and \\(...\\) in Markdown.')}
-              >
-                <Switch
-                  checked={inlineMathEnabled}
-                  onCheckedChange={setInlineMathEnabled}
-                  aria-label={t('settings.inlineMath.label', 'Render inline math')}
-                />
-              </MobileSettingsRow>
-              <MobileSettingsRow
-                label={t('settings.extendedCodeLanguages.label', 'Extended code languages')}
-                helper={t(
-                  'settings.extendedCodeLanguages.helper',
-                  'Adds more syntax grammars, including Lean and Rocq. Each grammar loads when first used and can slow that render.'
-                )}
-                hasDivider
-              >
-                <Switch
-                  checked={extendedCodeLanguagesEnabled}
-                  onCheckedChange={setExtendedCodeLanguagesEnabled}
-                  aria-label={t('settings.extendedCodeLanguages.label', 'Extended code languages')}
-                />
-              </MobileSettingsRow>
-            </MobileSettingsSection>
-
-            <MobileSettingsSection>
-              <MobileSettingsRow
-                label={t('settings.fontLigatures.label', 'Font ligatures')}
-                helper={t(
-                  'settings.fontLigatures.helper',
-                  'Applies to conversation, code, and tool output.'
-                )}
-              >
-                <Switch
-                  checked={fontLigaturesEnabled}
-                  onCheckedChange={setFontLigaturesEnabled}
-                  aria-label={t('settings.fontLigatures.label', 'Font ligatures')}
-                />
-              </MobileSettingsRow>
-            </MobileSettingsSection>
-
-            <MobileAppIconSettings />
-          </>
-        }
-      />
+      <MobileSettingsFoldPanels upper={basic} lower={display} />
     </MobileInlinePickerCoordinator>
   );
 }

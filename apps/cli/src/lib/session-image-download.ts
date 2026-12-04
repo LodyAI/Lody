@@ -11,7 +11,7 @@ import {
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
-import type { ContentBlock } from '@agentclientprotocol/sdk';
+import type { ContentBlock } from '@/agent/drivers/protocol-driver';
 
 import { formatErrorMessage } from '@/utils/format-error';
 

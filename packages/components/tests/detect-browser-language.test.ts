@@ -1,6 +1,14 @@
 // @vitest-environment jsdom
+import { createElement, act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { Spinner } from '@lody/ui/spinner';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { detectBrowserLanguage, parseStoredLanguageValue } from '../src/i18n';
+import {
+  detectBrowserLanguage,
+  parseStoredLanguageValue,
+  LanguageProvider,
+  setAppLanguage,
+} from '../src/i18n';
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -165,5 +173,42 @@ describe('i18n synchronous bootstrap', () => {
       });
       container.remove();
     }
+  });
+});
+
+it('updates mounted product spinner announcements when language changes', async () => {
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  try {
+    await act(async () => {
+      await setAppLanguage('en');
+      root.render(createElement(LanguageProvider, { children: createElement(Spinner) }));
+    });
+    expect(container.querySelector('svg')?.getAttribute('aria-label')).toBe('Loading...');
+    await act(async () => {
+      await setAppLanguage('zh_CN');
+    });
+    expect(container.querySelector('svg')?.getAttribute('aria-label')).toBe('加载中...');
+  } finally {
+    await act(async () => {
+      root.unmount();
+      await setAppLanguage('en');
+    });
+    container.remove();
+  }
+});
+
+describe('document language', () => {
+  it('tracks committed product languages and repairs an unchanged language', async () => {
+    await setAppLanguage('zh_CN');
+    expect(document.documentElement.lang).toBe('zh-CN');
+    await setAppLanguage('zh_Hant');
+    expect(document.documentElement.lang).toBe('zh-Hant');
+    document.documentElement.lang = 'en';
+    await setAppLanguage('zh_Hant');
+    expect(document.documentElement.lang).toBe('zh-Hant');
+    await setAppLanguage('unsupported');
+    expect(document.documentElement.lang).toBe('en');
   });
 });

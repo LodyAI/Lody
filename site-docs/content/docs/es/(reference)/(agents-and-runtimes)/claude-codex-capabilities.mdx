@@ -9,7 +9,7 @@ Lody detecta las capacidades del entorno de ejecución a partir de la Configurac
 expone directamente en la interfaz de conversación las funciones compatibles de Claude Code y Codex.
 
 Si falta alguna capacidad después de cambiar la configuración de un agente, actualiza las capacidades
-de esa Configuración de agente desde **Configuración** -> **Configuración de agente**, o ejecuta
+de esa Configuración de agente desde **Configuración** -> **Proveedores de IA**, o ejecuta
 `lody agent-config refresh-capabilities <idOrName>` en la máquina propietaria de la configuración.
 
 ## Claude Code
@@ -17,7 +17,7 @@ de esa Configuración de agente desde **Configuración** -> **Configuración de 
 ### Redirigir una tarea en ejecución
 
 Mientras Claude Code está trabajando, usa **Redirigir** para cambiar el rumbo sin detener la tarea
-activa ni empezar de nuevo. Configura **Configuración** -> **General** -> **Comportamiento de mensajes
+activa ni empezar de nuevo. Configura **Configuración** -> **Preferencias** -> **Comportamiento de mensajes
 en cola** en **Guiar** para redirigir los mensajes que envíes mientras el agente está ocupado, o elige
 **Redirigir** en el primer mensaje en cola. Lody mantiene el mensaje pendiente hasta que Claude Code
 confirma que ha aplicado la nueva instrucción y, a continuación, continúa transmitiendo la respuesta

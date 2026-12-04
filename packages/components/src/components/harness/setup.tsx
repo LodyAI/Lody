@@ -72,10 +72,15 @@ export function Setup({ onSkip }: { onSkip?: () => void } = {}) {
   const [measure, bodyHeight] = useHeight();
   const foot = useFootShape();
 
+  const publishedTarget = useSorbetTarget();
   const connected = Object.keys(state.credentials).length > 0;
   const answered = state.status === 'ready' || storeMirrored(state);
   const canContinue =
-    current.id === 'providers' ? connected && answered : current.id === 'review' ? checked : true;
+    current.id === 'providers'
+      ? !!publishedTarget && connected && answered
+      : current.id === 'review'
+        ? checked
+        : true;
 
   const go = (next: number) => {
     setDir(next > step ? 1 : -1);
