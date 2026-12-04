@@ -7,7 +7,7 @@ Translation: current
 
 本规范将 Lody E2EE v1 冻结前后量子修订用到的全部格式精确到字节级，写明每个字段的类型、长度、顺序、规范编码、域分隔字符串与结构校验规则。后续实现与独立测试向量生成器均以本文为准。本文不改变[白皮书 0.21](whitepaper.zh.md)或[基础边界](../e2ee-foundations.zh.md)的安全属性与威胁模型。
 
-**范围。** A 部分（第 1–10 节）覆盖通用约定、签名与密钥派生、密钥组、账本记录 v2、检查点、规范授权状态摘要、快照 v7、本地保留状态、恢复包 v2 与托管格式。B 部分（第 11–18 节）覆盖内容帧 v1、RPC 帧、纪元信封 v3、执行意图 v2、其他设备签名对象、远程机器配对命令与同机交接、账号配对、成员邀请 offer 与机器共享策略帧。`rpc-secret` v2 与会话分享 v2 另行规范（工作包 S1）。
+**范围。** A 部分（第 1–10 节）覆盖通用约定、签名与密钥派生、密钥组、账本记录 v2、检查点、规范授权状态摘要、快照 v7、本地保留状态、恢复包 v2 与托管格式。B 部分（第 11–19 节）覆盖内容帧 v1、RPC 帧、纪元信封 v3、执行意图 v2、其他设备签名对象、远程机器配对命令与同机交接、账号配对、成员邀请 offer、机器共享策略帧，以及 X-Wing sealed box 格式（`rpc-secret` v2 与会话分享投递 v2）。
 
 ---
 
@@ -15,7 +15,7 @@ Translation: current
 
 ### 1.1 规范 CBOR 子集
 
-所有 CBOR 编码均采用确定性 CBOR（RFC 8949 §4.2 / DAG-CBOR）。解码器必须拒绝非最短整数/长度头、不定长项、尾部多余字节、空输入与不支持的主类型。
+所有 CBOR 编码均采用确定性 CBOR（RFC 8949 §4.2 / DAG-CBOR）。解码器必须拒绝非最短整数/长度头、不定长项、尾部多余字节、空输入与不支持的主类型。在允许 map 的配置文件（DAG-CBOR）中，map 键必须按**编码后的键字节**无符号字典序排列——对于 UTF-8 `tstr` 键，即短键在前、等长键按字节序字典排列（RFC 8949 §4.2.1）；例如 `"a"`（`61 61`）< `"b"`（`61 62`）< `"aa"`（`62 61 61`），`"trust"`（5 B，`65 ...`）排在 `"genesis"`（7 B，`67 ...`）之前。
 
 | 配置文件 | 允许的 CBOR 类型 | `MAX_BYTES` | `MAX_DEPTH` | `MAX_ARRAY_LENGTH` | `MAX_BSTR_BYTES` |
 | --- | --- | --- | --- | --- | --- |
@@ -23,6 +23,8 @@ Translation: current
 | **持有证据** | 同账本记录 | `16,384` | `8` | `32` | `4,096` |
 | **状态摘要输入** | 同账本记录 | `8,192` | `8` | `32` | `4,096` |
 | **快照 v7 / 本地保留状态 v7** | 同账本记录 | 无格式上限（受客户端下载预算约束；分块 ≤ `2,097,152`） | `8` | `32` | 仅受快照/保留状态总预算约束 |
+| **机器共享外层明文（§18.2）** | 同账本记录 | `269,312`（`256 KiB + 7,168 B`） | `8` | `32` | `262,144` |
+| **机器共享内层策略（§18.2）** | 同账本记录 | `262,144`（`256 KiB`） | `8` | `4,096` | `256` |
 | **恢复保险库 / 客户端托管 AAD** | 完整 DAG-CBOR（增加 UTF-8 `tstr` 与按键规范排序的 `map`） | `262,144`（保险库）/ 由 AAD 字段限定（托管） | `8` | — | — |
 
 ### 1.2 域字符串、整数与标识符
@@ -456,26 +458,38 @@ SnapshotV7 = [
   head,                 // [4]  bstr(32): `position` 处的 recordHash
   rotationRequired,     // [5]  bool
   capabilities,         // [6]  严格递增非零 u32 数组
-  membershipsTable,     // [7]  bstr: N_m * 49 B（MembershipLeaf，按 membershipId 升序）
-  devicesTable,         // [8]  bstr: N_d * 210 B（DeviceLeafBase，按 deviceId 升序）
-  machineBindingsTable, // [9]  bstr: 拼接 (u32be deviceIndex || generationId(32) || u16be len || machineId)，按 deviceIndex 升序
-  deviceSigningKeys,    // [10] bstr: N_d * 97 B（全部历史准入设备的 P-384 signingPublicKey，按 devicesTable 顺序）
-  activeControlKeys,    // [11] bstr: N_a * 2049 B（仅活跃设备的 controlPublicKey，按 devicesTable 顺序）
-  activeEncryptionKeys, // [12] bstr: N_a * 1216 B（仅活跃设备的 encryptionPublicKey，按 devicesTable 顺序）
-  activeTransportKeys,  // [13] bstr: N_a * 32 B（仅活跃设备的 transportPublicKey，按 devicesTable 顺序）
-  closedJoinsTable,     // [14] bstr: N_j * 48 B（ClosedJoinLeaf，按 deviceId || requestId 升序）
-  epochCommitments,     // [15] bstr: (E + 1) * 32 B（纪元 0..E 的 commitment）
-  epochHistoryPackets,  // [16] bstr: E * 72 B（纪元 1..E 的历史包）
-  abandonmentLinks,     // [17] bstr: N_ab * 8 B（u32be epoch || u32be baseEpoch，按 epoch 升序）
+  membershipsTable,     // [7]  bstr: N_m * 49 B（MembershipLeaf，按 membershipId 严格升序）
+  devicesTable,         // [8]  bstr: N_d * 210 B（DeviceLeafBase，按 deviceId 严格升序）
+  machineBindingsTable, // [9]  bstr: 拼接 (u32be deviceIndex || generationId(32) || u16be len || machineId)，
+                        //      包含全部历史机器设备（kind == 1，含已撤销/退役），每台恰好一条，非机器设备零条，按 deviceIndex 严格升序
+  deviceSigningKeys,    // [10] bstr: N_d * 97 B（全部历史准入设备的 P-384 signingPublicKey，
+                        //      按 devicesTable 位置对齐；公钥字节值本身不排序）
+  activeControlKeys,    // [11] bstr: N_a * 2049 B（仅活跃设备的 controlPublicKey，
+                        //      按 devicesTable 活跃行位置对齐；公钥字节值本身不排序）
+  activeEncryptionKeys, // [12] bstr: N_a * 1216 B（仅活跃设备的 encryptionPublicKey，
+                        //      按 devicesTable 活跃行位置对齐；公钥字节值本身不排序）
+  activeTransportKeys,  // [13] bstr: N_a * 32 B（仅活跃设备的 transportPublicKey，
+                        //      按 devicesTable 活跃行位置对齐；公钥字节值本身不排序）
+  closedJoinsTable,     // [14] bstr: N_j * 48 B（ClosedJoinLeaf，按 deviceId || requestId 严格升序）
+  epochCommitments,     // [15] bstr: (E + 1) * 32 B（按纪元 0..E 位置索引；承诺值本身不排序）
+  epochHistoryPackets,  // [16] bstr: E * 72 B（按纪元 1..E 占第 e - 1 个槽位；tag 11 的 baseKeyPacket
+                        //      同样占第 e - 1 个槽位，并与 [17] 一起还原 §6.2 的 EpochLeaf）
+  abandonmentLinks,     // [17] bstr: N_ab * 8 B（u32be epoch || u32be baseEpoch，按 epoch 严格升序）
 ]
 ```
 
 **解码校验规则：**
-1. 校验规范 CBOR、精确行宽、各表严格升序、`N_a <= 4,096`、`N_m >= 1`、唯一 `owner` 且至少有一台活跃个人或恢复设备、活跃 `userId` 唯一、活跃 `machineId` 唯一、`epochCommitments` 唯一、`abandonmentLinks` 合法（非空时须已声明能力 2），且 `N_j == N_m - 1`。
-2. 对全部 `N_d` 台设备：按 §2.2 严格校验 `deviceSigningKeys[i]`，并验证 `SHA-256(deviceSigningKeys[i]) == signingP384KeyDigest`。
-3. 对全部 `N_a` 台活跃设备：按 §3.1 校验 `activeControlKeys[a]` 与 `activeEncryptionKeys[a]`（含 `controlP384 != signingP384`），验证其余四个分量摘要匹配 `devicesTable`，并验证按 §3.2 重算的 `deviceId` 匹配 `devicesTable`。
-4. 验证全部 `N_d` 行满足全局分量密钥唯一性（§3.3）。
-5. 从解码后的表重算 `stateDigest`（§6），验证其等于目标检查点的 `stateDigest`。
+1. **能力检查（与全量重放一致）**：校验 `capabilities` 为严格递增非零 `u32`（至多 16 项）；遇到本客户端不支持的任何能力码，必须立即返回 `upgrade-required` 并停止。
+2. **表排序与位置对齐**：
+   - 按键排序的表（`[7] membershipsTable` 按 `membershipId`、`[8] devicesTable` 按 `deviceId`、`[9] machineBindingsTable` 按 `deviceIndex`、`[14] closedJoinsTable` 按 `deviceId || requestId`、`[17] abandonmentLinks` 按 `epoch`）必须严格升序且无重复。
+   - 按位置对齐的列（`[10]`–`[13]`、`[15]`、`[16]`）**绝不**要求值本身递增，仅核对精确行数（`N_d`、`N_a`、`E + 1`、`E`）、对应关系与下文摘要。*（需包含此类测试向量：两台设备的 `deviceId` 升序，但原始公钥字节降序。）*
+   - `[9] machineBindingsTable` 必须对 `devicesTable` 中每一行 `kind == 1` 的设备（含已撤销）恰好有一条记录，对其余设备零条记录。
+   - `[16] epochHistoryPackets` 第 `e - 1` 个槽位存放纪元 `e` 的 72 字节历史包（无论来自 tag 7、8、11 或 12）；当 `[17] abandonmentLinks` 存在 `(e, baseEpoch)` 时，纪元 `e` 的 §6.2 `EpochLeaf` 还原为 112 字节形式 `u32be(e) || commitment || packet || u32be(baseEpoch)`。
+3. **结构不变量**：`N_a <= 4,096`、`N_m >= 1`、唯一 `owner` 且至少有一台活跃个人或恢复设备、活跃 `userId` 唯一、活跃 `machineId` 唯一、`epochCommitments` 唯一、`abandonmentLinks` 合法（非空时须已声明能力 2），且 `N_j == N_m - 1`。*（`N_j == N_m - 1` 的前提：创世记录创建恰好一个无 tag 1 加入记录的成员实例，此后每个新成员实例均由 tag 1 创建并记录恰好一条已关闭加入，且成员实例与已关闭加入记录均永不删除。）*
+4. 对全部 `N_d` 台设备：按 §2.2 严格校验 `deviceSigningKeys[i]`，并验证 `SHA-256(deviceSigningKeys[i]) == signingP384KeyDigest`。
+5. 对全部 `N_a` 台活跃设备：按 §3.1 校验 `activeControlKeys[a]` 与 `activeEncryptionKeys[a]`（含 `controlP384 != signingP384`），验证其余四个分量摘要匹配 `devicesTable`，并验证按 §3.2 重算的 `deviceId` 匹配 `devicesTable`。
+6. 验证全部 `N_d` 行满足全局分量密钥唯一性（§3.3）。
+7. 从解码后的表重算 `stateDigest`（§6），验证其等于目标检查点的 `stateDigest`。
 
 ### 7.2 分块（`<= 2 MiB`）
 
@@ -495,7 +509,11 @@ SnapshotV7 = [
   ```text
   chunkDigest[i] = SHA-256("lody-e2ee/snapshot-chunk/v1\0" || u32be(i) || chunkBytes[i])
   ```
-- 客户端先按下载预算检查 `totalBytes`（已认证位置 `p` 上限为 `(p + 1) * 4,096 B`；未认证邮件首次使用按本地预算），逐块到达时校验 `chunkDigest[i]`，拼接后解码 `SnapshotV7`，仅在重算的 `stateDigest` 匹配后原子替换本地快照与锚点。
+- **下载预算执行（同时覆盖清单本身与分块）**：
+  1. 令 `B` 为客户端本地下载预算（已认证位置 `p` 上限为 `(p + 1) * 4,096 B`；未认证邮件首次使用按本地预算）。由此推出 `maxChunks = ceil(B / 2,097,152)`，在解码前即限制**清单响应本身**不得超过 `64 + maxChunks * 32` 字节。
+  2. 解码清单后，要求 `0 < totalBytes <= B`、`chunkSize == 2,097,152`、`totalChunks = ceil(totalBytes / 2,097,152)`，且 `chunkDigests.length == totalChunks * 32`。
+  3. 每块 `i` 到达时，要求精确长度（`i < totalChunks - 1` 时为 `2,097,152`；末块为 `totalBytes - (totalChunks - 1) * 2,097,152`），校验 `chunkDigest[i]`，并核对累计接收字节数不超过 `totalBytes`。
+  4. 收齐全部 `totalChunks` 块（累计接收字节数 `== totalBytes`）后，拼接 `snapshotBytes`、解码 `SnapshotV7`，仅在重算的 `stateDigest` 匹配后原子替换本地快照与锚点。
 
 ---
 
@@ -522,8 +540,8 @@ RetainedStateV7 = [
 
 ### 8.2 完整性校验决定：沿用规范 `stateDigest`
 
-- **决定**：`exportVerifiedState(view)` 返回规范 `stateDigest`（§6）；当调用方传入 `stateDigest` 时，`restoreVerifiedState({ bytes, genesis, position, head, stateDigest? })` 从解码后的 `snapshotV7` 表重算同一规范 `stateDigest`，不一致则返回 `state-digest-mismatch`。
-- **理由**：检查点、安全码与本地保留状态恢复三处统一使用唯一 `stateDigest` 定义，避免引入第二套摘要约定；即使在 4,096 活跃设备上限处，启动时重算 Merkle 树开销也低于约 2 ms。本地元信息（`verificationSource`、`joinAnchor`、`hashes`、`epochPublications`）仍在解码时执行结构不变量检查（`hashes.at(-1) == head`、`hashesOffset + K - 1 == position`、`epochPublications` 哈希包含于 `hashes`）。
+- **决定**：`exportVerifiedState(view)` 返回规范 `stateDigest`（§6）；`restoreVerifiedState({ bytes, genesis, position, head, stateDigest? })` 执行与全量重放相同的能力检查（遇到不支持的能力返回 `upgrade-required` 并停止），并在调用方传入 `stateDigest` 时从解码后的 `snapshotV7` 表重算同一规范 `stateDigest`，不一致则返回 `state-digest-mismatch`。
+- **理由与历史 `hashes` 完整性**：检查点、安全码与本地保留状态恢复三处统一使用唯一 `stateDigest` 定义，避免引入第二套摘要约定；即使在 4,096 活跃设备上限处，启动时重算 Merkle 树开销也低于约 2 ms。由于 `stateDigest` 仅覆盖 `position` 处的 `head` 而未覆盖历史位置的 `hashes[i]`（`i < position`），机器在依据恢复状态中的历史 `hashes[i]` 对某条分叉声明触发暂停之前，必须采用以下两种做法之一：（a）在恢复时从固定加入锚点（或创世）与已保存的后续记录重建 `hashes`；或（b）在触发暂停前，先沿已保存记录的 `previousHash` 链从 `head` 反向复核至位置 `i`。本地元信息（`verificationSource`、`joinAnchor`、`hashes`、`epochPublications`）在解码时亦执行结构不变量检查（`hashes.at(-1) == head`、`hashesOffset + K - 1 == position`、`epochPublications` 哈希包含于 `hashes`）。
 
 ---
 
@@ -583,8 +601,38 @@ ClientCustodyAad = encodeDagCbor([
 | `transport-private-key` | 身份原件 | `32 B` Ed25519 传输种子（替代原 `signing-private-key`） |
 | `encryption-private-key` | 身份原件 | `32 B` X-Wing 种子 |
 | `device-credential` | 身份原件 | 设备访问凭据字节 |
-| `installed-epoch-key` | 纪元密钥 | `32 B` 纪元密钥 |
-| `rotation-candidate` | 轮换 | 轮换候选材料 |
+| `installed-epoch-key` | 纪元密钥 | `161 B` 绑定载荷（见下） |
+| `rotation-candidate` | 轮换 | `271 + len(record)` B 绑定载荷（见下） |
+
+**纪元类用途的内层绑定明文布局**（客户端托管与 Node 托管共用同一内层布局，`device` 改为 `deviceId(32)`）：
+- **`installed-epoch-key`（固定 `161 B`，`MAX_PROTECTED_EPOCH_BYTES = 8,192`）**：
+  ```text
+  InstalledEpochKeyBody (161 B) =
+    "lody-e2ee/local-epoch-key/v1\0" (29 B)
+    || genesis(32)
+    || deviceId(32)
+    || epoch(u32be)
+    || commitment(32)
+    || epochKey(32)
+  ```
+  解包时，core 核对精确长度、用途前缀、`genesis`、`deviceId`、`epoch` 及已验证账本中的 `commitment`，全部匹配后方返回 `epochKey`。
+- **`rotation-candidate`（`271 + len(record)` B，`MAX_BLOB = 24,576`）**：
+  ```text
+  RotationCandidateBody (271 + len(record) B) =
+    "lody-e2ee/local-epoch-candidate/v1\0" (35 B)
+    || genesis(32)
+    || deviceId(32)
+    || parentHash(32)
+    || commitment(32)
+    || recordHash(32)
+    || SHA-256(envelopesCbor)(32)
+    || parentCount(u32be)
+    || epoch(u32be)
+    || recordLen(u32be)
+    || record(recordLen B，tag 7、8、11 或 12)
+    || epochKey(32)
+  ```
+  解包时，core 核对精确长度以及整个 `239 + recordLen` B 头部与记录前缀与持久化候选行逐字节一致后，方可使用 `epochKey`。
 
 ### 10.2 Node 托管（桌面端与 CLI）
 
@@ -723,6 +771,29 @@ ExecutionIntentV2SigningBytes =
 
 由设备 `signingPublicKey` 签名（ECDSA-P384/SHA-384 low-S，`96 B`，§2.4）。
 
+**按意图类型区分的规范 `contentDigest`（`32 B`）：**
+所有规范 JSON 投影均递归按 UTF-16/ASCII 码元字典序（`a < b`）对对象键排序、省略 `undefined` 属性，经 `JSON.stringify` 序列化为紧凑 UTF-8（无多余空白）后取 `SHA-256`：
+- **`kind = 1`（`memberInput`）与 `kind = 2`（`machineInput`）**（`packages/shared/src/e2ee-execution-intent.ts` `turnExecutionContent`）：
+  对 `inputConfig` 执行旧版 ACP 配置规范化与 `SessionHistoryInputConfigSchema` 解析，去掉 `resume`（存在 `queuedInputEvidence` 时解析之），对下述投影求哈希：
+  ```text
+  SHA-256(utf8(canonicalJson({
+    v: 1,
+    input: <不含 resume 的所选输入，或解析后的 queuedInputEvidence>,
+    derivedFrom?: <存在时包含>,
+    scheduleRun?: <存在时包含>,
+  })))
+  ```
+- **`kind = 3`（`scheduleDeclaration`）**（`packages/shared/src/schedule-registry.ts` `scheduleDefinitionFingerprint`）：
+  校验 `definition`、`prompt` 与可选 `message`，从 `definition` 中去掉外观字段（`title`、`createdAt`、`updatedAt`、`createdBy`），对下述投影求哈希：
+  ```text
+  SHA-256(utf8(canonicalJson({
+    definition: <去掉 title/createdAt/updatedAt/createdBy 后的执行定义>,
+    prompt: <字符串>,
+    message?: <存在时包含>,
+  })))
+  ```
+*（测试向量要求：执行意图向量必须从原始输入或定时任务对象出发，按上述规范 JSON 规则计算 `contentDigest`，不得直接给出预计算摘要。）*
+
 ### 14.2 持久化意图记录（`170 B` / 227 字符 Base64url）
 
 ```text
@@ -779,7 +850,7 @@ ExecutionIntentRecordV2 (170 B) =
 | `token` | 64 位小写 hex（`32 B`） | 一次性配对认证令牌 |
 | `signature` | 192 位小写 hex（`96 B`） | `lody-e2ee/machine-offer/v2\0` 下的 ECDSA-P384 设备签名（§15） |
 
-**机器配对确认摘要（`v2`）**（SHA-256 指纹，显示为 8 组 8 位小写 hex，不签名）：
+**机器配对确认摘要（`v2`）**（SHA-256 指纹，显示为 8 组 8 位小写 hex，不签名；双方各自按 §5.1 从证据原始字节算出 64 位小写 hex 摘要 `hex(SHA-256("lody-e2ee/possess-evidence/v1\0" || fromHex(material.possessionEvidenceHex)))`）：
 ```text
 SHA-256(utf8(JSON.stringify([
   "lody-e2ee/machine-summary/v2\0",
@@ -791,7 +862,7 @@ SHA-256(utf8(JSON.stringify([
   offer.pairingSessionId,
   material.machineId,
   material.deviceId,
-  material.possessionDigest,
+  hex(SHA-256("lody-e2ee/possess-evidence/v1\0" || fromHex(material.possessionEvidenceHex))),
   material.credentialHash,
   material.bindingSignature,
   material.protection,
@@ -855,6 +926,7 @@ PairingApprovalRowV2 = [
 ]
 ```
 
+- **多工作区 `approverDeviceId` 取值规则**：由于批准物理设备在每个工作区各持有一套独立密钥（因而各有一个不同的 `deviceId`），`PairingApprovalV2` 中的 `approverDeviceId` 取按 `genesis(32)` 严格升序排列后的**第一条交付行**对应的批准设备 `deviceId`（沿用现有多工作区配对实现）。每一行各自的批准设备由该行 `admissionRecordHash` 在对应工作区已验证账本中独立绑定。*（需包含此类测试向量：包含两个工作区且两者的 `approverDeviceId` 不同的批准向量。）*
 - `approvalTag`（`32 B`）= `HMAC-SHA256(approvalKey, encodeDagCbor(PairingApprovalV2))`。
 
 ---
@@ -896,7 +968,7 @@ PairingApprovalRowV2 = [
   ```
   - 外层设备签名（`96 B` ECDSA-P384）由托管后端在不解密的情况下验签。
   - 整帧最大长度：`269,487 B`（`256 KiB` 策略 + `7,168 B` 密钥组/签名/CBOR 余量 + `175 B` 内容帧 v1 开销）。
-- **密封明文**（账本 CBOR 子集，3 元素数组）：
+- **密封明文**（独立外层 CBOR 配置文件见 §1.1：`MAX_BYTES = 269,312`、`MAX_DEPTH = 8`、`MAX_ARRAY_LENGTH = 32`、`MAX_BSTR_BYTES = 262,144`——绝不放宽账本 CBOR 限额）：
   ```text
   MachineSharingPlaintextV4 = [
     policyBytes,        // bstr(<= 262,144): 规范 CBOR 编码的 MachineSharingPolicyV4
@@ -905,7 +977,7 @@ PairingApprovalRowV2 = [
   ]
   ```
   - `compositeSignature` 以 `signerKeyBundle[0]` 对 `M = policyBytes` 签名，`ctx = "lody-e2ee/machine-sharing/v4\0"`。
-  - `policyBytes` 沿用 v3 的 15 元素规范 CBOR 元组，将 `policyVersion` 升至 `4`，`signer` 改为 `signerDeviceId(32)`，`generation` 改为 `generationDeviceId(32)`（策略自身 CBOR 上限不变：`MAX_BYTES = 262,144`、`MAX_ARRAY_LENGTH = 4,096`、`MAX_BSTR_BYTES = 256`）：
+  - `policyBytes` 使用独立内层机器共享 CBOR 配置文件（§1.1：`MAX_BYTES = 262,144`、`MAX_DEPTH = 8`、`MAX_ARRAY_LENGTH = 4,096`、`MAX_BSTR_BYTES = 256`），沿用 v3 的 15 元素规范 CBOR 元组，将 `policyVersion` 升至 `4`，`signer` 改为 `signerDeviceId(32)`，`generation` 改为 `generationDeviceId(32)`：
     ```text
     MachineSharingPolicyV4 = [
       4,                  // [0]  policyVersion = 4
@@ -922,14 +994,83 @@ PairingApprovalRowV2 = [
       issuedAt,           // [11] uint（Unix UTC 毫秒，仅描述用）
       requestId,          // [12] bstr(16)
       generationDeviceId, // [13] bstr(32)
-      sessions,           // [14] array(0..4096) of [sessionIdUtf8, 0 | userIdUtf8, 1]，严格排序
+      sessions,           // [14] array(0..4096) of [sessionIdUtf8, audience, 1]
     ]
     ```
-- **验证流程**：解开内容帧 v1 → 解码 `MachineSharingPlaintextV4` → 校验 `signerKeyBundle`（§3.1）→ 重算 `signerDeviceId = deviceId(signerKeyBundle)`（§3.2）→ 检查 `signerDeviceId == policy.signerDeviceId` → 在已验证 `deviceHistory` 中核实 `signerDeviceId` 为 `ownerMembershipId` 历史上准入的 `personal` 设备（撤销后仍有效）→ 用 `ctx = "lody-e2ee/machine-sharing/v4\0"` 对 `policyBytes` 验签 `compositeSignature`。
+    - **`sessions` 排序与判重规则**（`packages/e2ee-core/src/internal/machine-sharing.ts` `sessionSet`）：每条为 `[sessionIdUtf8(bstr 1..256), audience, 1]`，其中 `audience` 为 `0`（`team`）或 `userIdUtf8`（`bstr 1..256`）。按复合 ASCII 排序键 `hex(sessionIdUtf8) + ":" + (audience === 0 ? "0" : "1" + hex(userIdUtf8))`（等价于：先按 `sessionIdUtf8` 小写 hex 升序，再将 `team`（`0`）排在任何 `{ userId }`（`1`）之前，最后按 `userIdUtf8` 小写 hex 升序）严格升序排列，存在重复复合键即拒绝。
+- **接收端验证顺序**（所有绑定、内外签名者一致与版本号/摘要检查必须写在复合签名验证**之前**，保留 `readPolicyFrame` / `openMachineSharingPolicy` 的全部不变量，防止旧代次有效授权被用于重新配对后的新代次）：
+  1. 对照当前已验证账本核验 `machineGeneration`（`requireMachineSharingGeneration`：活跃机器绑定必须匹配 `binding.machineId`、`binding.ownerMembershipId` 与 `binding.generation`）。
+  2. 计算 `digest = SHA-256(frame)`，要求 `digest == expectedHead.digest`。
+  3. 按 `machineSharingContentScope(binding, epoch)` 与 `additionalData = "lody-e2ee/machine-sharing/v4\0"` 解开内容帧 v1（验证外层设备签名与 AEAD 标签）。
+  4. 解码外层 `MachineSharingPlaintextV4` 与内层 `MachineSharingPolicyV4`。
+  5. **绑定、签名者与版本检查**：
+     - `sameBinding(policy, binding)`：策略中的 `workspaceId`、`genesisHash`、`machineId`、`ownerMembershipId`、`generation` 必须全部等于接收端从已验证账本得到的值。
+     - `policy.signerDeviceId == opened.header.device`（内层签名者必须与外层帧签名者为同一台设备），且 `opened.author.memberInstance == policy.ownerMembershipId`。
+     - `policy.revision == expectedHead.revision`；若本地已有高水位 `previous`，要求 `policy.revision >= previous.revision`，且当 `policy.revision == previous.revision` 时 `digest == previous.digest`。
+  6. **复合信任根验证**：校验 `signerKeyBundle`（§3.1）→ 重算 `signerDeviceId = deviceId(signerKeyBundle)`（§3.2）→ 检查 `signerDeviceId == policy.signerDeviceId` → 在已验证 `deviceHistory` 中核实 `signerDeviceId` 为 `ownerMembershipId` 历史上准入的 `personal` 设备（撤销后仍有效）且 `owner` 活跃且非 `guest` → 用 `ctx = "lody-e2ee/machine-sharing/v4\0"` 对 `policyBytes` 验签 `compositeSignature`。
 
 ---
 
-## 19. 完整域字符串注册表（A & B 部分）
+## 19. X-Wing Sealed Box、`rpc-secret` v2 与会话分享投递 v2（S1）
+
+本节格式（实现于 LodyAI/Lody#3795）将 `rpc-secret` 与会话分享投递从 P-256 ECDH / RSA-2048 OAEP 迁至后量子混合 X-Wing HPKE，过渡期内两者的 v1 保持逐字节不变。
+
+### 19.1 X-Wing Sealed Box（`@lody/e2ee-core/protocol`）
+
+用于任意长度明文的单次匿名发送密封盒，仅在 WebAssembly 中运行（无纯 JavaScript 回退）。
+- 接收方密钥：随机 `32 B` `seed` → `1,216 B` X-Wing `publicKey`（ML-KEM-768 `1,184 B` || X25519 `32 B`）。
+- 线缆布局（固定开销 `1,184 B`）：
+  ```text
+  XWingSealedBox =
+    enc(1120)          // RFC 9180 HPKE Base 封装密钥（X-Wing 0x647A）
+    || wrappedKey(48)  // HPKE 密封的一次性随机 32 字节内容密钥 K（32 B + 16 B 标签）
+    || ciphertext      // ChaCha20-Poly1305(K, nonce=0x00*12, aad, plaintext)（len + 16 B 标签）
+  ```
+- HPKE 封装（X-Wing `0x647A` / HKDF-SHA-256 / ChaCha20Poly1305，使用 `info` 与 `aad`）与载荷 AEAD（单次使用的 `K`、12 字节全零 nonce 与同一 `aad`）共同绑定 `aad`。
+
+### 19.2 `rpc-secret` v2
+
+采用无填充 base64url 字符串（`^[A-Za-z0-9_-]+$`）的 JSON 对象：
+- **公钥**：
+  ```json
+  {
+    "type": "rpc-secret-public-key-v2",
+    "algorithm": "XWING-HPKE-CHACHA20POLY1305",
+    "keyId": "<1..128 位 base64url>",
+    "publicKey": "<1622 位 base64url（1216 B X-Wing 公钥）>"
+  }
+  ```
+- **信封**：
+  ```json
+  {
+    "type": "rpc-secret-envelope-v2",
+    "algorithm": "XWING-HPKE-CHACHA20POLY1305",
+    "keyId": "<1..128 位 base64url>",
+    "sealed": "<1579..17984 位 base64url（对 UTF-8 秘密的 XWingSealedBox）>"
+  }
+  ```
+- **HPKE `info`**：`lody-machine-rpc-secret/v2\0`（UTF-8）。
+- **AAD**（同时用于 HPKE 与载荷 AEAD）：UTF-8 `rpc-secret-envelope-v2\0<keyId>\0<context>`，绑定版本标签、`keyId` 与调用点既有的 v1 上下文字符串。
+- **协商**：机器通过 `rpcSecretV2: 1` 宣告支持；加密工作区（`machine/acp-interaction`，`e2eeAcpInteraction: 2`）双方均只接受 v2。
+
+### 19.3 会话分享投递 v2
+
+- **公钥**：`2,432` 位小写 hex（`1,216 B` X-Wing 公钥），过渡期内与 RSA-2048 SPKI 公钥并列发送。
+- **信封**（JSON）：
+  ```json
+  {
+    "version": 2,
+    "origin": "<URL，<= 2048 字符>",
+    "sealed": "<2496 位小写 hex（1248 B XWingSealedBox）>"
+  }
+  ```
+  密封 64 位小写 hex 读者秘密（`1,184 B` 开销 + `64 B` UTF-8 秘密 = `1,248 B`）。
+- **HPKE `info`**：`lody-share-delivery/v2\0`（UTF-8）。
+- **AAD**（同时用于 HPKE 与载荷 AEAD）：UTF-8 `JSON.stringify(["lody-share-delivery-v2", requestId, origin])`。
+
+---
+
+## 20. 完整域字符串注册表（A & B 部分）
 
 | 域字符串（除非注明均含末尾 `\0`） | 部分 | 用途 |
 | --- | --- | --- |
@@ -972,12 +1113,16 @@ PairingApprovalRowV2 = [
 | `lody-e2ee/pair-approval/v2` *（CBOR `tstr`，无 NUL）* | B | 账号配对批准 v2 元组标签 |
 | `lody-e2ee/member-offer/v2\0` | B | 成员邀请 offer 复合签名 `ctx` |
 | `lody-e2ee/machine-sharing/v4\0` | B | 机器共享策略帧 `additionalData` 与复合签名 `ctx` |
+| `lody-e2ee/local-epoch-key/v1\0` | A | `installed-epoch-key` 托管内层绑定明文前缀 |
+| `lody-e2ee/local-epoch-candidate/v1\0` | A | `rotation-candidate` 托管内层绑定明文前缀 |
+| `lody-machine-rpc-secret/v2\0` | B | `rpc-secret` v2 X-Wing sealed box HPKE `info` |
+| `lody-share-delivery/v2\0` | B | 会话分享投递 v2 X-Wing sealed box HPKE `info` |
 
 ---
 
-## 20. 已定格式决策（A & B 部分）
+## 21. 已定格式决策（A & B 部分）
 
-以下 14 项字节布局细节均已在 owner 授权下定稿（与 §2.1、§2.3、§2.4 中的三项向量澄清一致：185 字节 RFC 5915 P-384 PKCS#8、`ctx <= 255` 超长拒绝不截断、生产允许 hedged/随机 low-S 签名而测试向量固定确定性签名）：
+以下 14 项字节布局细节均已在 owner 授权下定稿（与 §2.1、§2.3、§2.4 中的三项向量澄清一致：185 字节 RFC 5915 P-384 PKCS#8、`len(ctx) <= 255` 接受而 `> 255` 拒绝不截断、生产允许 hedged/随机 low-S 签名而测试向量固定确定性签名）：
 
 1. **创世 `recordVersion = 2`（§1.3、§4.2）**：固定为 `recordVersion = 2`，与记录 v2、`sig/v2`、`rec/v2` 一致，旧开发记录直接报 `unknown-version`；生产冻结基线仍称“账本 v1 基线”。
 2. **`KeyBundle` 中 `transportPublicKey` 校验（§3.1）**：仅校验精确 32 字节长度（不在账本验证中做 Ed25519 曲线点解压），以便从 E2EE 路径退役 `ed25519-strict`。
