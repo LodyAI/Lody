@@ -32,6 +32,12 @@ import {
   isLegacyRoomPublished,
   nativeRepoDataDir,
 } from '@lody/shared/node/native-repo';
+import {
+  applyNativeEngineSwitch,
+  NATIVE_ENGINE_SOURCE_ENV,
+  nativeEngineSwitchPath,
+  writeNativeEngineRemote,
+} from '@lody/shared/node/native-engine-switch';
 import { META_ROOM, type RepoClient } from '@loro-dev/loro-repo-client';
 import { startDevServer } from '@loro-dev/sqlite-riverrun';
 import {
@@ -159,6 +165,23 @@ describe('native Workspace Meta in the CLI daemon', () => {
     };
   };
 
+  /**
+   * A fresh start with the environment variables set to `enabled` (the only way
+   * to turn the engine on) and, when given, a cached remote switch: the switch is
+   * resolved exactly as desktop main resolves it at startup.
+   */
+  const startWithSwitch = (enabled: boolean, remoteDisabled?: boolean) => {
+    delete process.env[NATIVE_ENGINE_SOURCE_ENV];
+    for (const name of ['LODY_NATIVE_WORKSPACE_META', 'LODY_NATIVE_E2EE'])
+      process.env[name] = enabled ? '1' : '0';
+    const switchPath = nativeEngineSwitchPath('local');
+    if (remoteDisabled !== undefined) writeNativeEngineRemote(switchPath, remoteDisabled);
+    expect(applyNativeEngineSwitch(process.env, switchPath)).toMatchObject({
+      workspaceMeta: enabled && !remoteDisabled,
+      source: remoteDisabled ? 'remote' : 'environment',
+    });
+  };
+
   const setupWorkspace = async () => {
     const identity = await loadOrCreateLocalIdentity(logger());
     const workspace = await ensureImplicitLocalWorkspace({
@@ -259,7 +282,7 @@ describe('native Workspace Meta in the CLI daemon', () => {
     await legacy.manager.repo.deleteDoc(getSessionRoomId(removed));
     await legacy.close();
 
-    process.env.LODY_NATIVE_WORKSPACE_META = '1';
+    startWithSwitch(true);
     const connection = await connectNativeRepo({
       launcher: () => ({ command: process.execPath, args: [hostScript] }),
     });
@@ -314,7 +337,7 @@ describe('native Workspace Meta in the CLI daemon', () => {
       await restarted.close();
     }
 
-    delete process.env.LODY_NATIVE_WORKSPACE_META;
+    startWithSwitch(true, true);
     const marker = markerPath(workspace.id);
     expect(await fs.readFile(marker, 'utf8')).toBe(workspace.id);
     const legacyAgain = await open(workspace, identity.userId);
@@ -368,7 +391,7 @@ describe('native Workspace Meta in the CLI daemon', () => {
       await nextLegacyStart.close();
     }
 
-    process.env.LODY_NATIVE_WORKSPACE_META = '1';
+    startWithSwitch(true, false);
     const nativeAgain = await open(workspace, identity.userId);
     try {
       expect((await nativeAgain.manager.repo.getDocMeta(getSessionRoomId(kept)))?.meta.title).toBe(
@@ -476,7 +499,7 @@ describe('native Workspace Meta in the CLI daemon', () => {
         .toJSON()
         .map((turn: { id: string }) => turn.id);
 
-    startWithSetting(true);
+    startWithSwitch(true);
     await connectNativeRepo({
       launcher: () => ({ command: process.execPath, args: [hostScript] }),
     });

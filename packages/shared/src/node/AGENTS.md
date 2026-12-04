@@ -148,7 +148,18 @@ Control, probe and Loro data-plane requests require the private daemon token bef
 - Browser code reaches the engine only through the desktop main IPC adapter.
   Keep runtime engine/client and shared Node imports out of browser sources
   (`scripts/check-native-engine-boundary.mjs`).
-- The legacy desktop and daemon path can be removed only in phase 3 of the
+- The switch is resolved once per start, in this order: a remote "disabled",
+  then either environment variable (`LODY_NATIVE_WORKSPACE_META`,
+  `LODY_NATIVE_E2EE`), then off. The stored device setting does not turn the
+  engine on (`NATIVE_ENGINE_SETTING_ENABLES`), and Settings does not show it. The
+  remote switch is one global flag that only cloud builds read; the desktop caches
+  it for offline starts. A remote "disabled" takes the engine out of use on the
+  next start through the same write-back path as any other switch-off, so it is a
+  rollback for every desktop at once. Local builds have no remote switch.
+- Any user-facing way to turn the engine on, including showing the Settings
+  switch again or honoring its stored value, needs the owner's approval before it
+  ships.
+- The legacy desktop and daemon path is removed only in phase 3 of the
   [native engine Spec](../../../../specs/native-engine-cloud-e2ee.md), after the
   default-on soak and full release verification. Web and mobile remain unchanged.
 
