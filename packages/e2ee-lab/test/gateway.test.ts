@@ -16,6 +16,7 @@ import {
 import {
   admitDeviceOperation,
   ordinaryBody,
+  recordHashOf,
   signRecord,
   testDevice,
 } from '../../e2ee-core/test/ledger-devices';
@@ -42,7 +43,7 @@ describe('genuine ledger Lab gateway policy (HTTP authentication not implemented
   it('uses real public admission, SDK CAS and durable feed for current Recovery/machine roles and revocation', async () => {
     const f = await fixture();
     try {
-      const originals = [...f.records];
+      const originals: Uint8Array[] = [...f.records];
       const stream = {
         read: f.sdk.read.bind(f.sdk),
         appendCas: async (input: Parameters<LedgerSubmissionStream['appendCas']>[0]) => {
@@ -486,6 +487,16 @@ it('persists per-membership byte quotas, exempts management and charges an exact
           for (let i = 1; i < hourly; i++) yield* gateway.append(request(yield* candidate()));
           refused = yield* candidate();
           limited(yield* Effect.result(gateway.append(request(refused))), 3601000);
+          const db = new Database(config.quotaPath, { readonly: true });
+          try {
+            const stored = (
+              db.prepare('SELECT evidence FROM admission_evidence').all() as { evidence: Buffer }[]
+            ).map((row) => Buffer.from(row.evidence).toString('hex'));
+            expect(stored).toHaveLength(hourly);
+            expect(stored).not.toContain(Buffer.from(refused.evidence!).toString('hex'));
+          } finally {
+            db.close();
+          }
           const management = yield* signLedgerRecord(
             ok(
               prepareLedgerCommand(view(), f.device.deviceId, {
@@ -516,6 +527,109 @@ it('persists per-membership byte quotas, exempts management and charges an exact
           now = 86401000;
           yield* gateway.append(request(refused));
           expect(records.length).toBe(f.records.length + daily + 2);
+        })
+      )
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+it('lets R alone append the due checkpoint at 129 and then admit its personal device', async () => {
+  const f = await fixture();
+  const records: Uint8Array[] = [...f.records];
+  const recovery = syntheticSigner(88),
+    personal = syntheticSigner(97);
+  const append = async (record: Uint8Array) => {
+    records.push(record);
+    const output = await f.sdk.append({
+      part: { contentType: 'application/octet-stream', body: ok(frameLedgerRecord(record)) },
+    });
+    expect(output.ok).toBe(true);
+  };
+  const byOwner = (operation: Parameters<typeof ordinaryBody>[2]) =>
+    signRecord(
+      f.device,
+      ordinaryBody(recordHashOf(records.at(-1)!).toBytes(), f.device, operation)
+    );
+  try {
+    await append(
+      byOwner(
+        admitDeviceOperation(recovery, {
+          genesis: f.anchor.toBytes(),
+          membershipId: f.membership.toBytes(),
+          kind: 'recovery',
+        })
+      )
+    );
+    for (let epoch = 2; records.length < 128; epoch++) {
+      const commitment = new Uint8Array(32).fill(200);
+      commitment[0] = epoch;
+      await append(byOwner([7, epoch, commitment, new Uint8Array(72).fill(57)]));
+    }
+    await append(byOwner([5, f.device.deviceId.toBytes()]));
+    const view = () =>
+      ok(
+        verifyLedger({
+          anchor: f.anchor,
+          records,
+          checkpoint: { head: hashRecordBytes(records.at(-1)!), length: records.length },
+        })
+      );
+    expect(view().length).toBe(129);
+    expect([...view().inspectState().devices.values()].map((device) => device.kind)).toEqual([
+      'recovery',
+    ]);
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const gateway = yield* makeLabControlGateway({
+            quotaPath: join(f.dir, 'recovery-quota.sqlite'),
+            genesis: f.anchor,
+            stream: {
+              read: f.sdk.read.bind(f.sdk),
+              appendCas: async (input) => {
+                const output = await f.sdk.appendCas(input);
+                if (output.ok && output.result.kind === 'ok')
+                  records.push(ok(parseLedgerAppend(input.part.body)).record);
+                return output;
+              },
+            },
+            checkpoint: () =>
+              Effect.sync(() => ({
+                head: hashRecordBytes(records.at(-1)!),
+                length: records.length,
+              })),
+            now: () => 0,
+            budget: { maxRecords: 200, maxBytes: 4 * 1024 * 1024 },
+          });
+          const request = (record: Uint8Array, evidence: Uint8Array | null) => ({
+            authenticatedCredential: { device: recovery.publicKey, genesis: f.anchor },
+            requestGenesis: f.anchor,
+            body: appendBody(record, evidence),
+          });
+          const checkpoint = yield* signLedgerRecord(
+            ok(prepareLedgerCommand(view(), recovery.deviceId, { _tag: 'Checkpoint' })),
+            recovery.ledgerSigner
+          );
+          yield* gateway.append(request(checkpoint, null));
+          expect(records.length).toBe(130);
+          const consent = yield* prepareDeviceAdmission({
+            genesis: f.anchor,
+            membershipId: f.membership,
+            kind: 'personal',
+            signer: personal.ledgerSigner,
+          });
+          const admission = yield* signLedgerRecord(
+            ok(prepareLedgerCommand(view(), recovery.deviceId, consent.command)),
+            recovery.ledgerSigner
+          );
+          yield* gateway.append(request(admission, consent.evidence));
+          expect(
+            view()
+              .inspectState()
+              .devices.get(Buffer.from(personal.publicKey.toBytes()).toString('hex'))?.kind
+          ).toBe('personal');
         })
       )
     );

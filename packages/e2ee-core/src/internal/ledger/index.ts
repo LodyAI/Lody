@@ -54,5 +54,6 @@ export {
   hasVerifiedRecordHash,
   hasVerifiedCheckpoint,
   deviceTransportKey,
+  verifiedRecordLength,
   checkpointDigestOfView,
 } from './replay';

@@ -11,6 +11,7 @@ import {
   hasVerifiedCheckpoint,
   isSelfServiceRecord,
   verifyLedgerEffect,
+  verifiedRecordLength,
   type LedgerCheckpoint,
   type LedgerError,
   type LedgerView,
@@ -25,6 +26,7 @@ import {
 } from '../../services/ledger';
 import { VerifiedLedger } from '../ledger/verified-ledger';
 import { WorkspaceScope } from '../../services/workspace';
+import { LedgerFeedStore } from '../../services/stores';
 
 /** Branded proof of a pre-CAS inspection for a specific submission turn. */
 export type PreCasInspection = {
@@ -114,6 +116,7 @@ export class LedgerSubmission extends Context.Service<
       const journal = own(yield* SubmissionJournal);
       const log = own(yield* LedgerLog);
       const verifiedOpt = yield* Effect.serviceOption(VerifiedLedger);
+      const feedOpt = Option.map(yield* Effect.serviceOption(LedgerFeedStore), own);
       const store = <A>(effect: Effect.Effect<A, LocalStoreError>) =>
         effect.pipe(Effect.mapError(fromStore));
 
@@ -132,6 +135,23 @@ export class LedgerSubmission extends Context.Service<
           const current = yield* verifiedOpt.value
             .current()
             .pipe(Effect.mapError((cause) => new LedgerLogError({ cause })));
+          const held = yield* Effect.fromResult(
+            verifiedRecordLength(current, hashRecordBytes(record))
+          );
+          const recordAt = Option.isSome(feedOpt) ? feedOpt.value.recordAt : undefined;
+          if (held !== null && recordAt && (!pin || pin.length >= current.historyStart)) {
+            const frame = yield* recordAt(held).pipe(
+              Effect.mapError((cause) => new LedgerLogError({ cause }))
+            );
+            if (frame) {
+              if (pin && !(yield* Effect.fromResult(hasVerifiedCheckpoint(current, pin))))
+                return yield* fail('rollback');
+              return PreCasInspection({
+                outcome: bytesEqual(frame, record) ? 'Committed' : 'Conflict',
+                checkpoint: { head: current.head, length: current.length },
+              });
+            }
+          }
           const known = yield* Ref.get(parentViewRef);
           const base = current.head.equals(parent)
             ? current

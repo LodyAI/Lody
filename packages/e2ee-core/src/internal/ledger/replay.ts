@@ -8,7 +8,7 @@ import {
   decodeRetainedState,
   type SnapshotTrust,
 } from './snapshot-codec';
-import { Chunk, Effect, HashMap, Result } from 'effect';
+import { Chunk, Effect, HashMap, Option, Result } from 'effect';
 import { sha256 } from '@noble/hashes/sha2.js';
 import {
   genesisHash,
@@ -641,6 +641,22 @@ export function hasVerifiedRecordHash(
 }
 function importHash(hash: RecordHash) {
   return recordHash(hash.toBytes());
+}
+
+/** The ledger length ending at the verified record with `hash`, or `null` when the view does not hold it. */
+export function verifiedRecordLength(
+  view: LedgerView,
+  hash: RecordHash
+): Result.Result<number | null, LedgerError> {
+  const state = states.get(view);
+  if (!state) return fail('unauthorized');
+  return Result.map(
+    Result.mapError(importHash(hash), (error) => new LedgerError({ code: error.code })),
+    (owned) => {
+      const index = Chunk.findFirstIndex(state.hashes, (known) => known.equals(owned));
+      return Option.isSome(index) ? state.hashesOffset + index.value + 1 : null;
+    }
+  );
 }
 
 /** Whether a genuine view contains the checkpoint (head at that length) in its verified history. */

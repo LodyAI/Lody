@@ -5,6 +5,7 @@ import { deviceKeyBundle } from '../crypto/device-keys';
 import { prepareLedgerCommand, type LedgerCommand } from '../ledger/admission';
 import { signLedgerRecord } from '../ledger/signing';
 import { appendDueCheckpoint } from '../submission/checkpoint';
+import { verifyOperationEvidence } from '../ledger/approval-evidence';
 import { decodeRecord, hasVerifiedCheckpoint } from '../ledger';
 import { makeCloseGuard, own, ownIdentity } from '../lifecycle';
 import { LedgerSubmission } from '../submission';
@@ -191,7 +192,10 @@ export class WorkspaceControl extends Context.Service<
               yield* noPending();
               if (parsed.body.type !== 'ordinary' || !parsed.body.signer.equals(deviceId))
                 return yield* fail('invalid-command');
-              yield* refresh();
+              const current = yield* refresh();
+              yield* Effect.fromResult(
+                verifyOperationEvidence(current.view, deviceId, parsed.body.operation, evidence)
+              );
               const result = yield* submission.submit(parsed.recordBytes, evidence);
               yield* refresh();
               return result;
@@ -242,6 +246,28 @@ export class WorkspaceControl extends Context.Service<
                 )
                   return yield* fail('recovery-only-confirmation-required');
               }
+              yield* Effect.fromResult(
+                verifyOperationEvidence(
+                  view,
+                  deviceId,
+                  owned._tag === 'AdmitMember'
+                    ? {
+                        type: 'admitMember',
+                        membershipId: owned.membershipId,
+                        request: owned.request,
+                      }
+                    : owned._tag === 'AdmitDevice'
+                      ? {
+                          type: 'admitDevice',
+                          kind: owned.kind,
+                          keyBundle: owned.keyBundle,
+                          possessionDigest: owned.possessionDigest,
+                          ...('machineId' in owned ? { machineId: owned.machineId } : {}),
+                        }
+                      : { type: 'declareCapabilities', capabilities: [] },
+                  evidence
+                )
+              );
               const record = yield* signLedgerRecord(proposal, ledgerSigner);
               yield* gate.guard;
               const result = yield* submission.submit(record, evidence);

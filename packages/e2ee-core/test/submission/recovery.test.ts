@@ -26,7 +26,12 @@ import {
   restoreVerifiedState,
   type LedgerView,
 } from '../../src/internal/ledger';
-import { WorkspaceScope, LedgerViewSource, LedgerViewSourceError } from '../../src/services';
+import {
+  WorkspaceScope,
+  LedgerViewSource,
+  LedgerViewSourceError,
+  LedgerFeedStore,
+} from '../../src/services';
 import { sqliteLedgerFeedStore, sqliteLedgerPinStore } from '../../src/adapters/node-sqlite';
 import { submissionLayer, submitRecord, resumeSubmission, acknowledgeSubmission } from './fixture';
 import { sqliteSubmissionJournal } from '@lody/e2ee-core/adapters/node-sqlite';
@@ -47,6 +52,8 @@ import {
 } from './fixture';
 import { hashRecordBytes } from '../../src/internal/ledger';
 import { admitDeviceOperation } from '../ledger-devices';
+import { recoverySubmitOriginal } from '../../src/internal/workspace/index';
+import { isCheckpointRecord } from '../../src/internal/submission/checkpoint';
 const fixture = () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'p09-'));
   const journal = path.join(dir, 'journal.sqlite');
@@ -505,6 +512,223 @@ describe('durable submission', () => {
       }
     }
   );
+  it.each(['exact', 'resigned'] as const)(
+    'after a restart decides a held append from the local feed frame without re-reading history: %s',
+    async (mode) => {
+      const f = fixture();
+      try {
+        const original = rotate();
+        const resigned = await Effect.runPromise(
+          signLedgerRecord(
+            Result.getOrThrow(
+              prepareLedgerRecord(
+                Result.getOrThrow(
+                  verifyLedger({ anchor, records: [genesis], checkpoint: checkpoint([genesis]) })
+                ),
+                Result.getOrThrow(decodeRecord(original)).bodyBytes
+              )
+            ),
+            owner.hedgedLedgerSigner(new Uint8Array(32).fill(9))
+          )
+        );
+        const committed = mode === 'exact' ? original : resigned;
+        const records: Uint8Array[] = [genesis];
+        let fullReads = 0,
+          suffixReads = 0,
+          restarted = false;
+        const remote = LedgerLog.of({
+          read: () =>
+            Effect.suspend(() => {
+              fullReads++;
+              return Effect.fail(new LedgerLogError({}));
+            }),
+          readFrom: () =>
+            Effect.suspend(() =>
+              suffixReads++ === 0
+                ? Effect.succeed({ records: [], checkpoint: checkpoint([genesis]) })
+                : Effect.fail(new LedgerLogError({}))
+            ),
+          appendCas: () =>
+            Effect.suspend(() => {
+              records.push(committed);
+              return Effect.fail(new LedgerLogError({}));
+            }),
+        });
+        const local = () => {
+          const held = restarted ? records : [genesis];
+          return Result.getOrThrow(
+            verifyLedger({ anchor, records: held, checkpoint: checkpoint(held) })
+          );
+        };
+        const feed = LedgerFeedStore.of({
+          load: () => Effect.die('unused'),
+          tail: () => Effect.die('unused'),
+          initialize: () => Effect.die('unused'),
+          rebase: () => Effect.die('unused'),
+          append: () => Effect.die('unused'),
+          recordAt: (count) => Effect.sync(() => records[count - 1] ?? null),
+        });
+        const attempt = <A, E>(effect: Effect.Effect<A, E, LedgerSubmission>) =>
+          Effect.runPromise(
+            Effect.scoped(
+              using(f, effect.pipe(Effect.provide(submissionLayer(anchor))), remote).pipe(
+                Effect.provideService(VerifiedLedger, {
+                  current: () => Effect.sync(() => local()),
+                  ensureCurrent: () => Effect.void,
+                }),
+                Effect.provideService(LedgerFeedStore, feed)
+              )
+            )
+          );
+        const first = await attempt(
+          Effect.result(Effect.flatMap(LedgerSubmission, (s) => s.submit(original)))
+        );
+        expect(Result.isFailure(first)).toBe(true);
+        restarted = true;
+        const resumed = await attempt(Effect.flatMap(LedgerSubmission, (s) => s.resume()));
+        expect(resumed?.outcome).toBe(mode === 'exact' ? 'Committed' : 'Conflict');
+        expect(fullReads).toBe(0);
+      } finally {
+        f.close();
+      }
+    }
+  );
+
+  it('setup resumes a journaled checkpoint signed in an earlier attempt instead of re-signing', async () => {
+    const f = fixture();
+    try {
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const ok = Result.getOrThrow;
+            for (let epoch = 1; f.remote.read().length < 129; epoch++) {
+              const commitment = filled(200);
+              commitment[0] = epoch;
+              f.remote.append(
+                signed([
+                  checkpoint(f.remote.read()).head.toBytes(),
+                  owner.pk,
+                  [7, epoch, commitment, filled(30, 72)],
+                ])
+              );
+            }
+            const rows = new Map<string, Uint8Array>();
+            const entries = new Map<
+              string,
+              { entryId: string; revision: number; body: Uint8Array }
+            >();
+            let index: { entryId: string; revision: number; body: Uint8Array } | null = null;
+            const local = {
+              read: (key: string) => Effect.sync(() => rows.get(key) ?? null),
+              compareAndSwap: (key: string, _expected: Uint8Array | null, next: Uint8Array) =>
+                Effect.sync(() => {
+                  rows.set(key, next.slice());
+                  return 'Committed' as const;
+                }),
+              list: (prefix: string) =>
+                Effect.sync(() =>
+                  [...rows]
+                    .filter(([key]) => key.startsWith(prefix))
+                    .map(([key, value]) => ({ key, value }))
+                ),
+            };
+            const { vault } = yield* createRecoveryVault({
+              locator: 'synthetic',
+              local,
+              store: {
+                putImmutable: (_id, entry) =>
+                  Effect.sync(() => {
+                    entries.set(entry.entryId, entry);
+                  }),
+                readEntry: (_id, key) => Effect.sync(() => entries.get(key) ?? null),
+                readIndex: () => Effect.sync(() => index),
+                compareAndSwapIndex: (_id, _expected, next) =>
+                  Effect.sync(() => {
+                    index = next;
+                    return 'Committed' as const;
+                  }),
+                deleteUnreferenced: () => Effect.void,
+              },
+            });
+            const installed = memoryRecoveryEpochKeys();
+            yield* Effect.addFinalizer(() => Effect.sync(() => installed.dispose()));
+            let nonce = 0;
+            const hedged = {
+              ...owner.ledgerSigner,
+              signControl: (ctx: Uint8Array, message: Uint8Array) =>
+                owner
+                  .hedgedLedgerSigner(new Uint8Array(32).fill(++nonce))
+                  .signControl(ctx, message),
+            };
+            let lose = true;
+            const remote = LedgerLog.of({
+              ...f.remote.service,
+              appendCas: (anchor, expected, record, evidence) =>
+                lose
+                  ? Effect.sync(() => {
+                      lose = false;
+                    }).pipe(Effect.andThen(Effect.fail(new LedgerLogError())))
+                  : f.remote.service.appendCas(anchor, expected, record, evidence),
+            });
+            const control = {
+              resume: () => using(f, resumeSubmission(anchor), remote),
+              executeOriginal: (record: Uint8Array, evidence: Uint8Array | null) =>
+                using(f, submitRecord(anchor, record, evidence), remote),
+              acknowledge: (result: { outcome: 'Committed' | 'Conflict'; record: Uint8Array }) =>
+                using(f, acknowledgeSubmission(anchor, result), remote),
+            };
+            const workflow = yield* makeWorkspaceRecovery({
+              vault,
+              local,
+              genesis: anchor,
+              membershipId: ok(Bytes.membershipId(filled(10, 16))),
+              personalSigner: hedged,
+              installed,
+              ledger: () =>
+                Effect.sync(() =>
+                  ok(
+                    verifyLedger({
+                      anchor,
+                      records: f.remote.read(),
+                      checkpoint: checkpoint(f.remote.read()),
+                    })
+                  )
+                ),
+              trust: {
+                source: 'synthetic',
+                genesisRecord: genesis,
+                head: Buffer.from(hashRecordBytes(genesis).toBytes()).toString('hex'),
+                length: 1,
+              },
+              fetchCurrentEnvelope: () => Effect.succeed({ pending: true as const }),
+              submitOriginal: recoverySubmitOriginal(
+                control,
+                () => Effect.void,
+                () => new Error('configuration')
+              ),
+            });
+            expect(Result.isFailure(yield* Effect.result(workflow.setup()))).toBe(true);
+            expect(f.remote.read()).toHaveLength(129);
+            const pending = (yield* using(
+              f,
+              Effect.flatMap(SubmissionJournal, (journal) => journal.load(anchor)),
+              remote
+            )).record!;
+            expect(isCheckpointRecord(pending)).toBe(true);
+            expect(yield* workflow.setup()).toMatchObject({ status: { paired: true } });
+            const after = f.remote.read();
+            expect(after[129]).toEqual(pending);
+            const admission = ok(decodeRecord(after[130]!)).body;
+            expect(admission.type === 'ordinary' && admission.operation.type).toBe('admitDevice');
+            expect(nonce).toBeGreaterThan(2);
+          })
+        )
+      );
+    } finally {
+      f.close();
+    }
+  });
+
   it('traces pending and acknowledgement while retaining then consuming the committed original', async () => {
     const f = fixture();
     const spans: Tracer.Span[] = [];

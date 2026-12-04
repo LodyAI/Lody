@@ -72,6 +72,9 @@ write the protocol relies on for authority.
   of an admission (tag 1 or tag 4) and null for every other record
   (`checkAdmissionEvidence`); `SubmissionJournal` keeps it with the original and
   every retry resends both. The Streams adapter frames them with `frameLedgerAppend`.
+  After a restart, when the verified view already holds the original's hash,
+  submission compares it with the local feed's frame at that position
+  (`LedgerFeedStore.recordAt`) instead of re-reading history.
 - Failures are `LedgerLogError`. The library reads back to learn uncertain outcomes.
   Only an explicitly qualified first-attempt self-service quota refusal can release
   its unsent original; a lost response always retains the exact original for retry.
