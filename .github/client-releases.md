@@ -6,9 +6,14 @@ draft until the dependencies below are integrated and the owner completes cutove
 It does not change the local-only default build, private web deployment, or legacy
 cross-repository publishers.
 
-`MOBILE_IOS_RELEASE_ENABLED=true` belongs in Repository Variables: the stable
-iOS job checks it before entering `cloud-production`, so an Environment-only
-value cannot enable that job.
+`MOBILE_IOS_RELEASE_ENABLED=true` and `MOBILE_ANDROID_PLAY_RELEASE_ENABLED=true`
+belong in Repository Variables: the stable iOS and Google Play jobs check them
+before entering `cloud-production`, so an Environment-only value cannot enable
+those jobs. Google Play publishing uses GitHub OIDC Workload Identity Federation
+(`GCP_PLAY_WORKLOAD_IDENTITY_PROVIDER`, `GCP_PLAY_SERVICE_ACCOUNT`, and
+`GOOGLE_PLAY_TRACK` in `cloud-production`) to upload the frozen production AAB
+artifact produced by `build-mobile-android` without long-lived service account
+keys.
 
 ## Entry points and order
 

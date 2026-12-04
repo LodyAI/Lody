@@ -6,11 +6,9 @@ import { todayPinnedAtom, todayPinnedTargetAtom } from '@/atoms/sidebar-state';
 import { todayRouteOutcome, validateTodaySearch } from '@/components/today/today-stream';
 import { useIsCompactDesktop, useIsMobile } from '@/hooks/use-mobile';
 import { RouteSuspense } from '@/components/route-suspense';
+import { loadTodayPage } from '@/lib/workspace-route-code';
 
-const LazyTodayPage = lazy(async () => {
-  const module = await import('@/components/today/today-page');
-  return { default: module.TodayPage };
-});
+const LazyTodayPage = lazy(loadTodayPage);
 
 export const Route = createFileRoute('/$workspaceName/_auth/today')({
   validateSearch: validateTodaySearch,

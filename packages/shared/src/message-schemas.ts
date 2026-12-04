@@ -986,6 +986,67 @@ export function sessionForkFailure(
   };
 }
 
+export const SessionGenerateTitleErrorCodeSchema = z.enum([
+  'SESSION_NOT_FOUND',
+  'SESSION_ARCHIVED',
+  'MACHINE_ACCESS_DENIED',
+  'EMPTY_HISTORY',
+  'PROVIDER_UNAVAILABLE',
+  'GENERATION_FAILED',
+  'TIMEOUT',
+  'CANCELLED',
+  'UNSUPPORTED',
+  'INTERNAL_ERROR',
+]);
+
+export const SessionGenerateTitleSpecSchema = z
+  .object({
+    sessionId: SessionIdSchema,
+    requestedByUserId: SharedTrimmedNonEmptyStringSchema,
+  })
+  .strict();
+
+export const SessionGenerateTitleResponseSchema = z.discriminatedUnion('success', [
+  z
+    .object({
+      type: z.literal('session/generate-title_response'),
+      sessionId: SessionIdSchema,
+      success: z.literal(true),
+      title: SharedTrimmedNonEmptyStringSchema,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('session/generate-title_response'),
+      sessionId: SessionIdSchema,
+      success: z.literal(false),
+      error: z
+        .object({
+          code: SessionGenerateTitleErrorCodeSchema,
+          message: SharedTrimmedNonEmptyStringSchema,
+        })
+        .strict(),
+    })
+    .strict(),
+]);
+
+export type SessionGenerateTitleErrorCode = z.infer<typeof SessionGenerateTitleErrorCodeSchema>;
+export type SessionGenerateTitleSpec = z.infer<typeof SessionGenerateTitleSpecSchema>;
+export type SessionGenerateTitleResponse = z.infer<typeof SessionGenerateTitleResponseSchema>;
+
+export function sessionGenerateTitleFailure(
+  sessionId: SessionGenerateTitleResponse['sessionId'],
+  code: SessionGenerateTitleErrorCode,
+  message: string
+): Extract<SessionGenerateTitleResponse, { success: false }> {
+  return {
+    type: 'session/generate-title_response',
+    sessionId,
+    success: false,
+    error: { code, message },
+  };
+}
+
 /**
  * Machine RPC fast-path dispatch of a user turn (`session/dispatch-turn`).
  * `accepted` means the machine durably holds the turn payload (or already ran
@@ -1265,6 +1326,8 @@ const AcpCapabilityCacheEntrySchema = z.object({
       z.object({
         name: SharedStringSchema,
         description: SharedOptionalStringSchema,
+        kind: z.enum(['command', 'skill']).optional(),
+        inputHint: SharedOptionalStringSchema,
       })
     )
     .optional(),
@@ -1423,6 +1486,8 @@ export const MachineAcpCapabilitiesRefreshResponseSchema = z.object({
       z.object({
         name: SharedStringSchema,
         description: SharedOptionalStringSchema,
+        kind: z.enum(['command', 'skill']).optional(),
+        inputHint: SharedOptionalStringSchema,
       })
     )
     .optional(),

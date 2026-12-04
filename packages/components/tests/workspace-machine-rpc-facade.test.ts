@@ -1305,6 +1305,48 @@ describe('local MCP discovery routing', () => {
       }
     }
   );
+  it('keeps Host settings usable on older machines without offering the feedback switch', async () => {
+    let version = 1;
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getMachineProtocolCapabilities: async () => ({ sorbetHostSettingsRemote: version }),
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () => {
+        throw new Error('Unexpected plaintext RPC');
+      },
+      requestEncryptedFeature: async (request) => {
+        if (request.method !== 'sorbet/host-settings-get') throw new Error('Unexpected write');
+        if (version === 1 && request.params.includeHarnessFeedback)
+          throw new Error('Unknown v1 parameter');
+        return {
+          ok: true,
+          result: {
+            type: request.method,
+            settings: request.params.includeHarnessFeedback
+              ? { harnessFeedback: { enabled: false } }
+              : {},
+          },
+        };
+      },
+    });
+    const read = () =>
+      facade.requestLocalSorbetHostSettings(remoteMachineId, {
+        method: 'sorbet/host-settings-get',
+        params: {},
+      });
+    expect((await read()).settings).toEqual({});
+    await expect(
+      facade.requestLocalSorbetHostSettings(remoteMachineId, {
+        method: 'sorbet/host-settings-update',
+        params: { patch: { harnessFeedback: { enabled: true } } },
+      })
+    ).rejects.toThrow('unsupported');
+    version = 2;
+    expect((await read()).settings.harnessFeedback).toEqual({ enabled: false });
+  });
   it.each(['sorbet/credentials-list', 'sorbet/credentials-logout'] as const)(
     'routes remote %s only through encrypted feature RPC',
     async (method) => {

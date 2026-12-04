@@ -1309,6 +1309,8 @@ describe('automatic pairing product flow', () => {
       expect(codeInput().value).toBe('');
       await type('123 456');
       expect(codeInput().value).toBe('123456');
+      expect(codeInput().getAttribute('aria-invalid')).toBeNull();
+      expect(document.body.textContent).not.toContain('e2ee.auto.codeMismatch');
       await act(async () => authorize().click());
       await tick(2000);
       expect(authorized).toBe(true);

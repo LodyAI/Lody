@@ -236,9 +236,10 @@ Never log or persist those transient secrets or enable telemetry on recovery UI.
 
 A future login passkey must use a different RP ID, with a compatible ceremony
 origin; a different path or credential label on `lody.ai` is not RP isolation.
-Do not reuse a login assertion/PRF as recovery authorization. Native association
-uses `webcredentials:lody.ai`; the site's association document contains only
-`webcredentials`, never `applinks`, and Android link revocations remain empty.
+Do not reuse a login assertion/PRF as recovery authorization. Native recovery
+association uses `webcredentials:lody.ai` alone; any mobile `applinks` published in
+the site's association document stay scoped strictly to conversation session URLs
+and never capture `/recovery` or ordinary browser navigation.
 
 The owner reports E2EE is not in production and no recovery passkeys are enrolled.
 Use only the latest RP/format: no migration, old-RP retry, or compatibility wrapper.

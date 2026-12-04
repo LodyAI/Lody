@@ -41,7 +41,7 @@ import {
 } from '@lody/shared';
 import type { SorbetHostSettingsUpdate } from '@lody/shared/local-machine-rpc';
 
-import { getAgentConfigsByMachineAtomFamily } from '@/atoms/agents';
+import { getAllProviderSetupsAtom, getAgentConfigsByMachineAtomFamily } from '@/atoms/agents';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { useMachineFlockAgentConfigsForMachineIds } from '@/hooks/use-machine-flock-agent-configs';
@@ -59,6 +59,10 @@ export interface SorbetTarget {
 }
 
 const TargetContext = createContext<SorbetTarget | null>(null);
+const ManagementTargetContext = createContext<SorbetTarget | null>(null);
+
+/** Pending configs may manage endpoints while awaiting authentication or repairing failed verification. */
+export const useSorbetManagementTarget = () => useContext(ManagementTargetContext);
 
 /** The resolved machine + Sorbet config this page manages; null when unknown. */
 export const useSorbetTarget = () => useContext(TargetContext);
@@ -319,6 +323,7 @@ export function SorbetBridge({ children }: { children: ReactNode }) {
   const machineIds = useMemo(() => [...machines.keys()], [machines]);
   useMachineFlockAgentConfigsForMachineIds(machineIds);
   const configs = useAtomValue(getAgentConfigsByMachineAtomFamily(machineId ?? undefined));
+  const setups = useAtomValue(getAllProviderSetupsAtom);
   const mirrorRows = useMachineFlockRows(machineId, { families: ['sorbetStore'] });
   const mirror = useMemo(() => getMachineFlockSorbetStore(mirrorRows), [mirrorRows]);
   const refreshCapabilities = useRefreshMachineAcpCapabilities();
@@ -331,8 +336,20 @@ export function SorbetBridge({ children }: { children: ReactNode }) {
     () => configs.filter(isSorbetConfig).sort((a, b) => a.id.localeCompare(b.id))[0],
     [configs]
   );
-  const target: SorbetTarget | null =
+  const publishedTarget: SorbetTarget | null =
     machineId && config ? { machineId, configId: config.id, config } : null;
+  const pendingSetup = setups.find(
+    (setup) => setup.machineId === machineId && isSorbetConfig(setup.config)
+  );
+  const pendingConfig =
+    pendingSetup?.status === 'awaiting-auth' || pendingSetup?.status === 'failed'
+      ? pendingSetup.config
+      : undefined;
+  const target =
+    publishedTarget ??
+    (machineId && pendingConfig
+      ? { machineId, configId: pendingConfig.id, config: pendingConfig }
+      : null);
   const access = machine ? sorbetStoreAccess(machine, localMachineId) : null;
 
   useEffect(() => {
@@ -642,7 +659,11 @@ export function SorbetBridge({ children }: { children: ReactNode }) {
     };
   }, [actions]);
 
-  return <TargetContext.Provider value={target}>{children}</TargetContext.Provider>;
+  return (
+    <TargetContext.Provider value={publishedTarget}>
+      <ManagementTargetContext.Provider value={target}>{children}</ManagementTargetContext.Provider>
+    </TargetContext.Provider>
+  );
 }
 
 const currentActions: { current: SorbetActions } = { current: noopActions };

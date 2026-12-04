@@ -13,7 +13,13 @@ import type {
   IndexPut,
   IndexEntry,
 } from '@loro-dev/roost-node';
-import type { SessionHistoryInput } from '@lody/shared';
+import {
+  getLoroSessionHistoryStreamId,
+  roostHistorySourceId,
+  type SessionHistoryInput,
+  type SessionId,
+  type WorkspaceId,
+} from '@lody/shared';
 import { encodeRoostContent } from './roost-history-port';
 import {
   AGENT_RECEIPTS_TABLE,
@@ -60,9 +66,12 @@ export class RoostHistoryGeneration {
   constructor(
     private readonly client: RoostNativeClient,
     private readonly owner: Uint8Array,
-    viewId: string
+    viewId: string,
+    workspaceId?: WorkspaceId
   ) {
-    this.root = `lody-session:${viewId}`;
+    this.root = workspaceId
+      ? getLoroSessionHistoryStreamId(workspaceId, viewId as SessionId)
+      : roostHistorySourceId(viewId as SessionId, 'root');
     this.streamId = this.root;
     this.chain = [this.root];
     this.raw = client.stream(this.streamId);

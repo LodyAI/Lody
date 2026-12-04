@@ -80,6 +80,7 @@ export const E2EE_RPC_POLICIES = {
   'local-project/git-state': { ...projectRead, remoteControl: true },
   'project/probe-local-member': { ...projectRead, remoteControl: true },
   'session/fork': { lane: 'write', scope: 'session' },
+  'session/generate-title': { lane: 'write', scope: 'session' },
   'session/cancel': sessionControl,
   'session/terminate': sessionControl,
   'session/steer': sessionControl,
