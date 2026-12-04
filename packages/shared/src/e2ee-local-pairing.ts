@@ -68,9 +68,13 @@ export const LocalE2eePrepareResponseSchema = z
     type: z.literal('prepare'),
     machineId,
     pairingSessionId: hex16,
+    /** The machine's deviceId (formats-v1 §3.2); equals the key bundle the evidence names. */
+    deviceId: hex32,
+    /** Ed25519 transport key; content and credential bindings still name it until phase 4. */
     signingPublicKey: hex32,
     encryptionPublicKey: hex1216,
-    possessionSignature: z.string().regex(/^[0-9a-f]{128}$/),
+    /** Canonical CBOR `possess/v3` evidence (formats-v1 §5.3), at most 16 KiB, as hex. */
+    possessionEvidenceHex: z.string().regex(/^(?:[0-9a-f]{2}){1,16384}$/),
     credentialHash: hex32,
     bindingSignature: z.string().regex(/^[0-9a-f]{128}$/),
     protection: z.enum(['os-keystore', 'file']),

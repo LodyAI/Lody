@@ -7,11 +7,15 @@ import {
 } from '@lody/e2ee-core';
 import {
   Bytes,
+  deviceIdOf,
+  evidenceKeyBundle,
   hashRecordBytes,
+  possessionDigestOf,
+  verifyDeviceEvidence,
   verifyLedger,
-  possessionSigningBytes,
-  verifySignature,
   verifyDeviceCredentialBinding,
+  type DeviceKeyBundle,
+  type DeviceKind,
 } from '@lody/e2ee-core/protocol';
 import { toHex, fromHex, base64, unbase64 } from './bytes';
 
@@ -38,11 +42,14 @@ export const PersonalPairingOfferSchema = z
   .strict();
 /** Independently transferred by the approving desktop; mailbox data never chooses these pins. */
 export type PersonalPairingOffer = z.infer<typeof PersonalPairingOfferSchema>;
+/** Canonical CBOR possession evidence (formats-v1 §5), at most 16 KiB, as hex. */
+const evidenceHex = z.string().regex(/^(?:[0-9a-f]{2}){1,16384}$/);
 const requestSchema = PersonalPairingOfferSchema.extend({
+  deviceId: hash,
   signingPublicKey: hash,
   encryptionPublicKey: encryptionKeyHex,
   credentialHash: hash,
-  possessionSignature: signature,
+  possessionEvidence: evidenceHex,
   bindingSignature: signature,
   protection: z.enum(['os-keystore', 'web-crypto']),
 }).strict();
@@ -50,7 +57,7 @@ export type PersonalPairingRequest = z.infer<typeof requestSchema>;
 const fail = (code: string): Error & { code: string } =>
   Object.assign(new Error(`e2ee_${code}`), { code });
 export function decodePersonalRequest(value: string): PersonalPairingRequest {
-  if (typeof value !== 'string' || value.length > 65536 || !/^(?:[0-9a-f]{2})+$/.test(value))
+  if (typeof value !== 'string' || value.length > 131072 || !/^(?:[0-9a-f]{2})+$/.test(value))
     throw fail('invalid-input');
   const parsed = requestSchema.safeParse(
     JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw(value)))
@@ -144,6 +151,56 @@ export function verifyPersonalOffer(source: PersonalPairingOffer) {
     catch: () => fail('invalid-ledger'),
   });
 }
+/** A joining device's admission material once its possession evidence verified. */
+export interface VerifiedDevicePossession {
+  readonly keyBundle: DeviceKeyBundle;
+  readonly possessionDigest: Bytes.PossessionDigest;
+  /** The exact evidence bytes, retained and submitted with the admission. */
+  readonly evidence: Uint8Array;
+}
+/**
+ * Verify `possess/v3` evidence (formats-v1 §5.3) for a tag 4 admission into
+ * `membershipId`: both signatures over the exact body, and a key bundle whose
+ * deviceId, transport key and encryption key equal the ones the request names.
+ * Proves possession of both signing keys and consent to this admission only.
+ */
+export function verifyDevicePossession(input: {
+  readonly genesis: Bytes.GenesisHash;
+  readonly membershipId: Bytes.MembershipId;
+  readonly kind: DeviceKind;
+  readonly machineId?: string;
+  readonly evidence: Uint8Array;
+  readonly deviceId: Uint8Array;
+  readonly transportPublicKey: Uint8Array;
+  readonly encryptionPublicKey: Uint8Array;
+}): Result.Result<VerifiedDevicePossession, Error & { code: string }> {
+  return Result.gen(function* () {
+    const evidence = new Uint8Array(input.evidence);
+    const keyBundle = yield* Result.mapError(evidenceKeyBundle(evidence), () =>
+      fail('invalid-proof')
+    );
+    if (
+      hex(deviceIdOf(keyBundle)) !== hex(input.deviceId) ||
+      hex(keyBundle.transportPublicKey) !== hex(input.transportPublicKey) ||
+      hex(keyBundle.encryptionPublicKey) !== hex(input.encryptionPublicKey)
+    )
+      return yield* Result.fail(fail('invalid-proof'));
+    const possessionDigest = possessionDigestOf(evidence);
+    yield* Result.mapError(
+      verifyDeviceEvidence(evidence, {
+        genesis: input.genesis,
+        targetMembershipId: input.membershipId,
+        kind: input.kind,
+        keyBundle,
+        ...(input.kind === 'machine' ? { machineId: input.machineId } : {}),
+        possessionDigest,
+      }),
+      (error) =>
+        error._tag === 'NativeSignatureError' ? fail('keys-unavailable') : fail('invalid-proof')
+    );
+    return { keyBundle, possessionDigest, evidence };
+  });
+}
 /** Verify exact offer, possession and credential binding. This proves key ownership, not desktop consent or current ledger permission. */
 export function verifyPersonalRequest(offer: PersonalPairingOffer, original: string) {
   return Result.gen(function* () {
@@ -161,15 +218,15 @@ export function verifyPersonalRequest(offer: PersonalPairingOffer, original: str
       return yield* Result.fail(fail('conflict'));
     const genesis = yield* Bytes.genesisHash(raw(offer.genesisHash));
     const signingPublicKey = yield* Bytes.signingPublicKey(raw(request.signingPublicKey));
-    const encryptionPublicKey = yield* Bytes.encryptionPublicKey(raw(request.encryptionPublicKey));
-    const message = yield* possessionSigningBytes({
+    yield* verifyDevicePossession({
       genesis,
-      targetMembershipId: yield* Bytes.membershipId(raw(offer.membershipId)),
-      signingPublicKey,
-      encryptionPublicKey,
+      membershipId: yield* Bytes.membershipId(raw(offer.membershipId)),
       kind: 'personal',
+      evidence: raw(request.possessionEvidence),
+      deviceId: raw(request.deviceId),
+      transportPublicKey: signingPublicKey.toBytes(),
+      encryptionPublicKey: raw(request.encryptionPublicKey),
     });
-    yield* verifySignature(signingPublicKey.toBytes(), message, raw(request.possessionSignature));
     yield* verifyDeviceCredentialBinding(
       {
         genesis,
