@@ -12,6 +12,7 @@ import {
 import {
   getCommittedEpochStagingKey,
   hashRecordBytes,
+  type DeviceKeySigner,
   type DeviceSigner
 } from '@lody/e2ee-core/protocol'
 import { E2eePasskeyCancelled, type E2eePasskeyPort } from '@lody/platform/e2ee-passkey'
@@ -846,7 +847,10 @@ export const recoveryRestoreTarget = <P extends RecoveryHistoryPage>(input: {
     readonly membershipId: string
   }) => Effect.Effect<
     {
-      readonly device: DeviceSigner & { readonly enc: Bytes.EncryptionPublicKey }
+      readonly device: DeviceSigner & {
+        readonly enc: Bytes.EncryptionPublicKey
+        readonly ledgerSigner: DeviceKeySigner
+      }
       readonly credentialHash: string
     },
     unknown
@@ -902,7 +906,7 @@ export const recoveryRestoreTarget = <P extends RecoveryHistoryPage>(input: {
           .digest('hex')
           .slice(0, 32)
         return {
-          personalSigner: device,
+          personalSigner: device.ledgerSigner,
           personal: { ...device, encryptionPublicKey: device.enc },
           ledger,
           installed: keys,

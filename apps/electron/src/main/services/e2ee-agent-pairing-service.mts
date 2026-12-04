@@ -369,7 +369,8 @@ export function makeDesktopAgentPairing(ports: DesktopAgentPairingPorts) {
           decoded.success.body.operation.type === 'admitDevice'
         ) {
           admittedRecipients = [
-            Buffer.from(decoded.success.body.operation.signingPublicKey.toBytes()).toString('hex')
+            // Envelopes still name the transport key until phase 4.
+            Buffer.from(decoded.success.body.operation.keyBundle.transportPublicKey).toString('hex')
           ]
         }
         const cloud = yield* cloudOf(pending.accountId)

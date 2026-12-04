@@ -5,14 +5,15 @@ import {
   Bytes,
   hashRecordBytes,
   decodeRecord,
+  deviceIdOf,
   prepareLedgerCommand,
-  possessionSigningBytes,
-  verifySignature,
   signLedgerRecord,
   verifyDeviceCredentialBinding,
+  type DeviceKeySigner,
   type DeviceSigner,
   type LedgerView
 } from '@lody/e2ee-core/protocol'
+import { verifyDevicePossession } from '@lody/e2ee-client/pairing'
 import {
   LocalE2eePrepareResponseSchema,
   type LocalE2eePrepareResponse
@@ -39,7 +40,10 @@ export function makeDesktopLocalPairing(input: {
   workspaceId: string
   genesis: Bytes.GenesisHash
   genesisRecord: Uint8Array
+  /** Ed25519 transport signer: names this device in the verified device table. */
   signer: DeviceSigner
+  /** Post-quantum signer of the admission record. */
+  ledgerSigner: DeviceKeySigner
   current: () => Effect.Effect<LedgerView, unknown>
 }) {
   const pairingTable = input.journal === 'remote' ? 'remote_local_pairing' : 'local_pairing'
@@ -103,47 +107,60 @@ export function makeDesktopLocalPairing(input: {
       raw(value.bindingSignature)
     )
     if (Result.isFailure(binding)) throw failure('invalid-input')
-    return { value, publicKey, ownMembership: membership(view) }
+    const ownMembership = membership(view)
+    // The machine's possess/v3 evidence names its key bundle for this member's admission.
+    const possession = verifyDevicePossession({
+      genesis: input.genesis,
+      membershipId: ownMembership,
+      kind: 'machine',
+      machineId: value.machineId,
+      evidence: raw(value.possessionEvidenceHex),
+      deviceId: raw(value.deviceId),
+      transportPublicKey: publicKey.toBytes(),
+      encryptionPublicKey: raw(value.encryptionPublicKey)
+    })
+    if (Result.isFailure(possession)) throw failure('invalid-input')
+    return { value, publicKey, ownMembership, possession: possession.success }
   }
   const check = (row: PairingRow, view: LedgerView) => {
-    const { value, publicKey, ownMembership } = checkedMaterial(row, view)
+    const { value, ownMembership, possession } = checkedMaterial(row, view)
     const admitted = view.inspectState().devices.get(value.signingPublicKey)
     if (admitted) {
       if (
         admitted.kind !== 'machine' ||
         admitted.machineId !== value.machineId ||
         !admitted.membershipId.equals(ownMembership) ||
-        hex(admitted.encryptionPublicKey.toBytes()) !== value.encryptionPublicKey
+        hex(admitted.deviceId.toBytes()) !== value.deviceId
       )
         throw failure('conflict')
-      return { value, admitted: true, proposal: null }
+      return { value, admitted: true, proposal: null, evidence: possession.evidence }
     }
     const command = {
       _tag: 'AdmitDevice' as const,
       kind: 'machine' as const,
       machineId: value.machineId,
-      replaces: (() => {
-        const previous = [...view.inspectState().devices].find(
-          ([, device]) => device.kind === 'machine' && device.machineId === value.machineId
-        )?.[0]
-        return previous ? Result.getOrThrow(Bytes.signingPublicKey(raw(previous))) : null
-      })(),
-      signingPublicKey: publicKey,
-      encryptionPublicKey: Result.getOrThrow(
-        Bytes.encryptionPublicKey(raw(value.encryptionPublicKey))
-      ),
-      possessionSignature: Result.getOrThrow(Bytes.signature(raw(value.possessionSignature)))
+      replaces:
+        [...view.inspectState().devices.values()].find(
+          (device) => device.kind === 'machine' && device.machineId === value.machineId
+        )?.deviceId ?? null,
+      keyBundle: possession.keyBundle,
+      possessionDigest: possession.possessionDigest
     }
     // The CLI uses prepareDeviceAdmission; this core gate independently checks
-    // its possession proof, membership and the approver's current authority.
-    const proposal = prepareLedgerCommand(view, input.signer.publicKey, command)
+    // membership and the approver's current authority; the evidence was verified above.
+    const proposal = prepareLedgerCommand(
+      view,
+      Result.getOrThrow(Bytes.deviceId(input.ledgerSigner.deviceId)),
+      command
+    )
     // Core never readmits a key from device history: the machine must create a new identity.
     if (Result.isFailure(proposal))
       throw failure(proposal.failure.code === 'replay' ? 'pairing_key_revoked' : 'invalid-input')
     return {
       value,
       admitted: false,
-      proposal: proposal.success
+      proposal: proposal.success,
+      evidence: possession.evidence
     }
   }
   // Only verified original history can settle a signed journal. A missing
@@ -153,27 +170,10 @@ export function makeDesktopLocalPairing(input: {
       .prepare('SELECT record FROM records WHERE position < ?')
       .all(view.length)
     if (!row.record && !row.request_id) {
-      const { value, publicKey, ownMembership } = checkedMaterial(row, view)
       // A real admission settles unsigned staging even if the device was later
-      // revoked. Bind the retained proof to this member before consulting history;
-      // a used key or another member's admission alone cannot settle this session.
-      const proofInput = {
-        genesis: input.genesis,
-        targetMembershipId: ownMembership,
-        signingPublicKey: publicKey,
-        encryptionPublicKey: Result.getOrThrow(
-          Bytes.encryptionPublicKey(raw(value.encryptionPublicKey))
-        ),
-        kind: 'machine' as const,
-        machineId: value.machineId
-      }
-      const proof = Result.getOrThrow(possessionSigningBytes(proofInput))
-      if (
-        Result.isFailure(
-          verifySignature(publicKey.toBytes(), proof, raw(value.possessionSignature))
-        )
-      )
-        throw failure('invalid-input')
+      // revoked. checkedMaterial binds the retained evidence to this member before
+      // history is consulted; a used key or another member's admission cannot settle it.
+      const { value, possession } = checkedMaterial(row, view)
       if (view.inspectState().devices.has(value.signingPublicKey)) return check(row, view).admitted
       return originals.some((item) => {
         const body = Result.getOrThrow(decodeRecord(item.record as Uint8Array)).body
@@ -181,9 +181,8 @@ export function makeDesktopLocalPairing(input: {
           body.type === 'ordinary' &&
           body.operation.type === 'admitDevice' &&
           body.operation.kind === 'machine' &&
-          hex(body.operation.signingPublicKey.toBytes()) === value.signingPublicKey &&
-          hex(body.operation.encryptionPublicKey.toBytes()) === value.encryptionPublicKey &&
-          hex(body.operation.possessionSignature.toBytes()) === value.possessionSignature
+          hex(deviceIdOf(body.operation.keyBundle)) === value.deviceId &&
+          body.operation.possessionDigest.equals(possession.possessionDigest)
         )
       })
     }
@@ -292,7 +291,7 @@ export function makeDesktopLocalPairing(input: {
       } satisfies E2eeAppendRecordRequest
     if (row.record || row.request_id || !checked.proposal)
       return yield* Effect.fail(failure('corrupt'))
-    const record = yield* signLedgerRecord(checked.proposal, input.signer)
+    const record = yield* signLedgerRecord(checked.proposal, input.ledgerSigner)
     const requestId = `local-device-${randomUUID()}`
     // FULL/WAL durability precedes the first HTTP call. A retry returns these
     // exact bytes, including when the original parent no longer is the tail.

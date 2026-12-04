@@ -317,7 +317,7 @@ const keyDeliveryCode = (cause: unknown) => {
 const keyDeliveryDevice = (keyPackageHex: string) => {
   try {
     return Buffer.from(
-      decodeMemberKeyPackage(keyPackageHex).request.signingPublicKey.toBytes()
+      decodeMemberKeyPackage(keyPackageHex).request.keyBundle.transportPublicKey
     ).toString('hex')
   } catch {
     return ''

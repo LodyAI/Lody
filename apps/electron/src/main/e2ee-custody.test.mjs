@@ -8,7 +8,6 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { Effect, Exit, Fiber, Scope } from 'effect'
 import { Bytes, verifySignature } from '@lody/e2ee-core/protocol'
-import { signGenesisRecord } from '@lody/e2ee-core/protocol'
 import { DesktopSafeStorageLockedError, makeDesktopE2eeCustody } from './e2ee-custody.mts'
 import { classifySafeStorageFailure } from './safe-storage-classification.ts'
 
@@ -753,13 +752,8 @@ void test('another OS process reopens encrypted identity and epoch data without 
         []
       )
       const prepared = yield* owner.prepareDevice()
-      const created = yield* signGenesisRecord({
-        signer: prepared,
-        encryptionPublicKey: prepared.enc,
-        userId: Bytes.userId(new Uint8Array(32).fill(31)).success,
-        membershipId: Bytes.membershipId(new Uint8Array(16).fill(32)).success,
-        initialKey: Bytes.epochKey(new Uint8Array(32).fill(33)).success
-      })
+      // Custody binds originals to a genesis hash; it never reads the record itself.
+      const created = { genesis: Bytes.genesisHash(new Uint8Array(32).fill(34)).success }
       genesisHex = Buffer.from(created.genesis.toBytes()).toString('hex')
       const retained = yield* owner.retainDevice(created.genesis, prepared)
       publicKey = retained.publicKey.toBytes()

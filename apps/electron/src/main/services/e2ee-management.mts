@@ -362,14 +362,16 @@ export const makeDesktopE2eeManagement = Effect.fnUntraced(function* (input: {
     // Only rotate recovers an uncommitted candidate. Every independent command
     // still reconciles a pending CAS above using its exact signed original.
     if (command.type === 'revoke') {
-      const target = yield* Effect.fromResult(
+      yield* Effect.fromResult(
         Bytes.signingPublicKey(new Uint8Array(Buffer.from(command.target, 'hex')))
       )
       const view = yield* input.verified.current()
-      if (!view.inspectState().devices.has(command.target)) return 'Committed'
+      // The management list names devices by transport key; records name them by deviceId.
+      const entry = view.inspectState().devices.get(command.target)
+      if (!entry) return 'Committed'
       const result = yield* control.execute({
         _tag: 'RevokeDevice',
-        target,
+        target: entry.deviceId,
         confirmedRecoveryOnly: command.confirmedRecoveryOnly === true
       })
       yield* control.acknowledge(result)

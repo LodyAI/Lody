@@ -15,15 +15,18 @@ import type { E2eeMemberOffer, E2eeWorkspaceHistoryPage } from '@lody/cloud-api'
 import {
   Bytes,
   decodeRecord,
+  deviceIdOf,
   hashRecordBytes,
-  prepareJoinRequest,
+  prepareMemberJoin,
   prepareLedgerCommand,
   signLedgerRecord,
   signDeviceCredentialBinding,
   verifyDeviceCredentialBinding,
   verifyLedgerEffect,
+  type DeviceKeySigner,
   type DeviceSigner,
-  type LedgerView
+  type LedgerView,
+  type MemberAdmission
 } from '@lody/e2ee-core/protocol'
 import type { DesktopE2eeCustody } from '../e2ee-custody.mjs'
 import { rememberDesktopE2eeFailure } from './e2ee-diagnostics.mjs'
@@ -32,6 +35,12 @@ const hex = (value: Uint8Array) => Buffer.from(value).toString('hex')
 const raw = (value: string) => new Uint8Array(Buffer.from(value, 'hex'))
 const ok = Result.getOrThrow
 const fail = (code: string) => Object.assign(new Error(`e2ee_${code}`), { code })
+/** The joining device's Ed25519 transport key, which the device table and the
+ * credential binding still name until phase 4. */
+const requestTransportKey = (request: MemberAdmission) =>
+  ok(Bytes.signingPublicKey(request.keyBundle.transportPublicKey))
+/** The deviceId a member's join evidence names. */
+const requestDeviceId = (request: MemberAdmission) => hex(deviceIdOf(request.keyBundle))
 // One public format for desktop and the portable runtime.
 export { decodeMemberKeyPackage, MemberOfferSchema }
 function sql<A>(work: () => A): Effect.Effect<A, unknown> {
@@ -89,9 +98,9 @@ export function makeDesktopMemberJoins(input: { db: DatabaseSync; custody: Deskt
       own.kind !== 'personal' ||
       !member ||
       !member.userId.equals(proof.request.userId) ||
-      !device.publicKey.equals(proof.request.signingPublicKey) ||
-      !device.enc.equals(proof.request.encryptionPublicKey) ||
-      !own.encryptionPublicKey.equals(device.enc)
+      !device.publicKey.equals(requestTransportKey(proof.request)) ||
+      hex(device.deviceId) !== requestDeviceId(proof.request) ||
+      hex(own.deviceId.toBytes()) !== hex(device.deviceId)
     )
       return yield* Effect.fail(fail('invalid-ledger'))
     const credential = yield* custody.deviceCredential(
@@ -156,7 +165,7 @@ export function makeDesktopMemberJoins(input: { db: DatabaseSync; custody: Deskt
       if (row.key_package) return { offer, keyPackageHex: row.key_package }
       const device = yield* custody.createDevice(genesis)
       const credential = yield* custody.prepareDeviceCredential(genesis, device.deviceId)
-      const request = yield* prepareJoinRequest({
+      const { request, evidence } = yield* prepareMemberJoin({
         genesis,
         // An email invitation admits one membership: its id comes from the token alone.
         requestId: ok(
@@ -167,9 +176,8 @@ export function makeDesktopMemberJoins(input: { db: DatabaseSync; custody: Deskt
           )
         ),
         userId,
-        encryptionPublicKey: device.enc,
         expiresAt: offer.expiresAt,
-        signer: device
+        signer: device.ledgerSigner
       })
       const binding = yield* signDeviceCredentialBinding({
         genesis,
@@ -179,7 +187,7 @@ export function makeDesktopMemberJoins(input: { db: DatabaseSync; custody: Deskt
         signer: device
       })
       const keyPackageHex = encodeMemberKeyPackage({
-        request,
+        evidence,
         credentialHash: credential.credentialHash,
         bindingSignature: binding.toBytes()
       })
@@ -201,13 +209,15 @@ export function makeDesktopMemberJoins(input: { db: DatabaseSync; custody: Deskt
       const offer = yield* sql(() => MemberOfferPinsSchema.parse(JSON.parse(row.offer)))
       const view = yield* verifyMemberHistory(offer, pages)
       const proof = yield* sql(() => decodeMemberKeyPackage(row.key_package!))
-      const own = view.inspectState().devices.get(hex(proof.request.signingPublicKey.toBytes()))
+      const own = view
+        .inspectState()
+        .devices.get(hex(proof.request.keyBundle.transportPublicKey))
       const member = own && view.inspectState().members.get(hex(own.membershipId.toBytes()))
       if (
         !own ||
         own.kind !== 'personal' ||
         !member?.userId.equals(proof.request.userId) ||
-        !own.encryptionPublicKey.equals(proof.request.encryptionPublicKey)
+        hex(own.deviceId.toBytes()) !== requestDeviceId(proof.request)
       )
         return yield* Effect.fail(fail('invalid-ledger'))
       yield* sql(() => {
@@ -229,10 +239,14 @@ export function makeDesktopMemberApprovals(input: {
   workspaceId: string
   genesis: Bytes.GenesisHash
   genesisRecord: Uint8Array
+  /** Ed25519 transport signer: endorses member offers until phase 4. */
   signer: DeviceSigner
+  /** Post-quantum signer of admission records. */
+  ledgerSigner: DeviceKeySigner
   current: () => Effect.Effect<LedgerView, unknown>
 }) {
   const { db } = input
+  const selfDeviceId = ok(Bytes.deviceId(input.ledgerSigner.deviceId))
   db.exec(
     'CREATE TABLE IF NOT EXISTS member_admissions(submission_id TEXT PRIMARY KEY,request_id TEXT NOT NULL,key_package TEXT NOT NULL,record BLOB NOT NULL); CREATE INDEX IF NOT EXISTS member_admissions_by_request ON member_admissions(request_id)'
   )
@@ -248,15 +262,16 @@ export function makeDesktopMemberApprovals(input: {
           {
             genesis: input.genesis,
             pairingSessionId: proof.request.requestId.toBytes(),
-            signingPublicKey: proof.request.signingPublicKey,
+            signingPublicKey: requestTransportKey(proof.request),
             credentialHash: raw(proof.credentialHash)
           },
           raw(proof.bindingSignature)
         )
       )
-      if (!view.inspectState().devices.has(hex(proof.request.signingPublicKey.toBytes())))
+      if (!proof.genesis.equals(input.genesis)) return yield* Effect.fail(fail('conflict'))
+      if (!view.inspectState().devices.has(hex(proof.request.keyBundle.transportPublicKey)))
         yield* Effect.fromResult(
-          prepareLedgerCommand(view, input.signer.publicKey, {
+          prepareLedgerCommand(view, selfDeviceId, {
             _tag: 'AdmitMember',
             membershipId: ok(Bytes.membershipId(proof.request.requestId.toBytes())),
             request: proof.request
@@ -308,21 +323,22 @@ export function makeDesktopMemberApprovals(input: {
           {
             genesis: input.genesis,
             pairingSessionId: proof.request.requestId.toBytes(),
-            signingPublicKey: proof.request.signingPublicKey,
+            signingPublicKey: requestTransportKey(proof.request),
             credentialHash: raw(proof.credentialHash)
           },
           raw(proof.bindingSignature)
         )
       )
       const view = yield* input.current()
+      if (!proof.genesis.equals(input.genesis)) return yield* Effect.fail(fail('conflict'))
       const admitted = view
         .inspectState()
-        .devices.get(hex(proof.request.signingPublicKey.toBytes()))
+        .devices.get(hex(proof.request.keyBundle.transportPublicKey))
       if (admitted) {
         const member = view.inspectState().members.get(hex(admitted.membershipId.toBytes()))
         if (
           !member?.userId.equals(proof.request.userId) ||
-          !admitted.encryptionPublicKey.equals(proof.request.encryptionPublicKey)
+          hex(admitted.deviceId.toBytes()) !== requestDeviceId(proof.request)
         )
           return yield* Effect.fail(fail('conflict'))
         return null
@@ -371,13 +387,13 @@ export function makeDesktopMemberApprovals(input: {
         // prepare another parent. Every prior submission remains in the journal.
       }
       const proposal = yield* Effect.fromResult(
-        prepareLedgerCommand(view, input.signer.publicKey, {
+        prepareLedgerCommand(view, selfDeviceId, {
           _tag: 'AdmitMember',
           membershipId: ok(Bytes.membershipId(proof.request.requestId.toBytes())),
           request: proof.request
         })
       )
-      const record = yield* signLedgerRecord(proposal, input.signer)
+      const record = yield* signLedgerRecord(proposal, input.ledgerSigner)
       const submissionId = `member-${randomUUID()}`
       yield* sql(() =>
         db

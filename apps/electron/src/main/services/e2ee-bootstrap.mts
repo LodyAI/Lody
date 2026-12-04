@@ -14,6 +14,7 @@ import {
   accountUserId,
   Bytes,
   decodeRecord,
+  deviceIdOf,
   hashRecordBytes,
   signGenesisRecord,
   verifyLedgerEffect
@@ -30,6 +31,10 @@ import {
   type DesktopE2eeCustody,
   type DesktopE2eeDevice
 } from '../e2ee-custody.mjs'
+
+/** The deviceId that ledger records name this device by (formats-v1 §3.2). */
+const ledgerDeviceId = (device: { readonly deviceId: Uint8Array }) =>
+  Result.getOrThrow(Bytes.deviceId(device.deviceId))
 
 /** Immutable public intent. A retry must supply exactly the original values. */
 export interface DesktopE2eeCreationIntent {
@@ -307,8 +312,8 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
     const decoded = yield* Effect.fromResult(decodeRecord(record))
     if (
       decoded.body.type !== 'genesis' ||
-      !decoded.body.signer.equals(device.publicKey) ||
-      !decoded.body.encryptionPublicKey.equals(device.enc)
+      !decoded.body.signer.equals(ledgerDeviceId(device)) ||
+      hex(deviceIdOf(decoded.body.keyBundle)) !== hex(device.deviceId)
     )
       return yield* fail('corrupt')
     const genesis = yield* Effect.fromResult(Bytes.genesisHash(hashRecordBytes(record).toBytes()))
@@ -362,7 +367,7 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
       yield* verifyRetainedWorkspaceGenesis({
         genesis,
         record,
-        signer: device.publicKey,
+        signer: ledgerDeviceId(device),
         installed: keys
       })
     }).pipe(Effect.provide(installed))
@@ -423,9 +428,9 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
             const raw = randomBytes(32)
             const initialKey = Result.getOrThrow(Bytes.epochKey(raw))
             raw.fill(0)
+            // Genesis carries the creator's key bundle and its composite signature (#3801).
             const signed = yield* signGenesisRecord({
-              signer: prepared,
-              encryptionPublicKey: prepared.enc,
+              signer: prepared.ledgerSigner,
               initialKey,
               userId,
               membershipId: Result.getOrThrow(Bytes.membershipId(randomBytes(16)))

@@ -82,6 +82,7 @@ export interface AccountPairingOwner {
         genesisHash?: string | null
         deviceKind?: string | null
         signingPublicKey?: string | null
+        deviceId?: string | null
         position?: string | null
         length?: number
         headHash?: string
@@ -96,12 +97,8 @@ export interface AccountPairingOwner {
     ): Effect.Effect<{ id: string; frameHex: string } | null, unknown>
     signAccountAdmission(
       workspaceId: string,
-      row: {
-        signingPublicKey: Uint8Array
-        encryptionPublicKey: Uint8Array
-        possessionProof: Uint8Array
-      }
-    ): Effect.Effect<{ requestId: string; record: Uint8Array }, unknown>
+      row: { possessionEvidence: Uint8Array }
+    ): Effect.Effect<{ requestId: string; record: Uint8Array; evidence: Uint8Array }, unknown>
     accountInvitation(
       workspaceId: string,
       record: Uint8Array
@@ -128,15 +125,7 @@ export interface AccountPairingOwner {
       genesisHash: string
       genesisRecordHex: string
       membershipId: string
-    }): Effect.Effect<
-      {
-        signingPublicKey: Uint8Array
-        encryptionPublicKey: Uint8Array
-        possessionProof: Uint8Array
-        credentialHash: Uint8Array
-      },
-      unknown
-    >
+    }): Effect.Effect<{ possessionEvidence: Uint8Array; credentialHash: Uint8Array }, unknown>
     preparePersonalJoin(pin: {
       version: 1
       workspaceId: string
@@ -374,10 +363,10 @@ export function makeDesktopAccountPairingWorkspaces(
   const approves = (hint: AccountPairingWorkspaceHint, status: Status | null) =>
     status?.deviceKind === 'personal' &&
     status.genesisHash === hint.genesisHash &&
-    !!status.signingPublicKey
+    !!status.signingPublicKey &&
+    !!status.deviceId
   const approverWorkspace = (
     hint: AccountPairingWorkspaceHint,
-    signingPublicKey: string,
     status: Status
   ): AccountPairingApproverWorkspace => {
     const workspaceId = hint.workspaceId
@@ -386,7 +375,7 @@ export function makeDesktopAccountPairingWorkspaces(
       workspaceId,
       name: hint.name,
       genesis: raw(hint.genesisHash),
-      signingPublicKey: raw(signingPublicKey),
+      deviceId: raw(status.deviceId!),
       ...(status.headHash && status.length !== undefined
         ? {
             checkpoint: {
@@ -429,6 +418,8 @@ export function makeDesktopAccountPairingWorkspaces(
       refresh: () => refresh(workspaceId),
       sign: (row) =>
         owner(workspaceId, (current) => current.host.signAccountAdmission(workspaceId, row)),
+      // The row evidence must be submitted with the admission once the append request
+      // carries it (#3801); it is retained with the request original meanwhile.
       append: (requestId, record, credentialHash) =>
         Effect.gen(function* () {
           const appended = yield* Effect.result(
@@ -503,7 +494,7 @@ export function makeDesktopAccountPairingWorkspaces(
         listed.flatMap((hint, index) => {
           const status = statuses[index] ?? null
           return approves(hint, status)
-            ? [approverWorkspace(hint, status!.signingPublicKey!, status!)]
+            ? [approverWorkspace(hint, status!)]
             : []
         })
       ),

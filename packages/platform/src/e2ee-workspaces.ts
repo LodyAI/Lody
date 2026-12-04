@@ -121,6 +121,8 @@ export interface E2eeRuntimeStatus {
   readonly readerOwner?: string;
   /** Current self membership, derived only from the host's verified ledger. */
   readonly signingPublicKey?: string;
+  /** This device's deviceId (lowercase hex), the signer its ledger records name. */
+  readonly deviceId?: string;
   readonly membershipId?: string | null;
   readonly memberRole?: 'owner' | 'admin' | 'member' | 'guest' | null;
   readonly deviceKind: 'personal' | 'machine' | 'recovery' | null;

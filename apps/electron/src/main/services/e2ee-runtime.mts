@@ -934,6 +934,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             genesis,
             genesisRecord: creation.record,
             signer: device,
+            ledgerSigner: device.ledgerSigner,
             current: () => verified.current()
           })
         )
@@ -944,6 +945,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             genesis,
             genesisRecord: creation.record,
             signer: device,
+            ledgerSigner: device.ledgerSigner,
             current: () => verified.current()
           })
         )
@@ -954,6 +956,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             genesis,
             genesisRecord: creation.record,
             signer: device,
+            ledgerSigner: device.ledgerSigner,
             current: () => verified.current(),
             offset: () => Effect.map(feed.current(), (state) => state.offset)
           })
@@ -965,6 +968,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             genesis,
             genesisRecord: creation.record,
             signer: device,
+            ledgerSigner: device.ledgerSigner,
             current: () => verified.current()
           })
         )
@@ -1540,6 +1544,8 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             epoch: publicState.epoch.number,
             rotationRequired: publicState.epoch.rotationRequired,
             signingPublicKey: hex(device.publicKey.toBytes()),
+            // The signer this device's ledger records name (formats-v1 §3.2).
+            deviceId: hex(device.deviceId),
             membershipId: ownDevice ? hex(ownDevice.membershipId.toBytes()) : null,
             memberRole: ownDevice
               ? (publicState.members.get(hex(ownDevice.membershipId.toBytes()))?.role ?? null)
@@ -1755,9 +1761,9 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
               machineId: entry.machineId ?? null,
               self: key === ownKey,
               mayRevoke: Result.isSuccess(
-                prepareLedgerCommand(view, device.publicKey, {
+                prepareLedgerCommand(view, Result.getOrThrow(Bytes.deviceId(device.deviceId)), {
                   _tag: 'RevokeDevice',
-                  target: Result.getOrThrow(Bytes.signingPublicKey(unhex(key)))
+                  target: entry.deviceId
                 })
               )
             }))
@@ -1893,7 +1899,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             ...ports,
             genesis,
             membershipId: self.membershipId,
-            personalSigner: device,
+            personalSigner: device.ledgerSigner,
             ledger: () => feed.current().pipe(Effect.map((current) => current.view)),
             installed: keys,
             trust: {
@@ -1916,7 +1922,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             ...ports,
             genesis,
             membershipId: self.membershipId,
-            personalSigner: device,
+            personalSigner: device.ledgerSigner,
             ledger: () => feed.current().pipe(Effect.map((current) => current.view)),
             genesisRecord: creation.record
           })
@@ -2267,11 +2273,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
         ),
       signAccountAdmission: (
         workspaceId: string,
-        row: {
-          signingPublicKey: Uint8Array
-          encryptionPublicKey: Uint8Array
-          possessionProof: Uint8Array
-        }
+        row: { possessionEvidence: Uint8Array }
       ) =>
         run(
           Effect.flatMap(openWorkspace(workspaceId), (entry) =>
