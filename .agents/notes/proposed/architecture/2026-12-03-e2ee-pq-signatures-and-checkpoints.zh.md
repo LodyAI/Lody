@@ -165,7 +165,7 @@ deviceId = SHA-256("lody-e2ee/device-id/v1\0" || controlPublicKey || signingPubl
 | 签名方式 | 对象 |
 | --- | --- |
 | 控制面复合签名 | 账本记录（含检查点）；持有证据（见 §7）；机器共享策略；成员邀请 offer（它是自动准入的前提，自动准入推迟到正式版之后） |
-| 设备 P-384 签名 | 内容帧和 RPC 帧；执行意图和定时任务声明；epoch key 信封的外层签名；安装回执；暂存请求；凭据绑定；机器 offer、summary 和 bootstrap 记录；客户端写入记录 |
+| 设备 P-384 签名 | 内容帧和 RPC 帧；执行意图和定时任务声明；epoch key 信封的外层签名；安装回执；暂存请求；凭据绑定；机器 offer 和 bootstrap 记录 |
 | 用配对秘密做 HMAC，不签名 | 账号配对的请求和批准 |
 | 退役 | 快照背书和链头证明（`snapshot/v1`、`head-attest/v1`），由检查点取代（见 §8）；自动配对的 P-256 交换（见 §11） |
 
@@ -524,7 +524,7 @@ flowchart LR
 
 ### 第 4 阶段：设备签名
 
-- 内容帧 v1，所有内容域改为 `/v1`；RPC 帧；epoch 信封（`epoch-env/v3`）；带账本声明的执行意图 v2 和定时任务声明；安装回执、暂存请求、凭据绑定、机器 offer、summary 和 bootstrap 记录，以及客户端写入记录。
+- 内容帧 v1，所有内容域改为 `/v1`；RPC 帧；epoch 信封（`epoch-env/v3`）；带账本声明的执行意图 v2 和定时任务声明；安装回执、暂存请求、凭据绑定，以及机器 offer 和 bootstrap 记录。
 - 机器共享策略：复合签名和签发者密钥组放在密封明文里，帧上限相应放大；成员邀请 offer 使用复合签名。
 - 盘点每个签名点和验签点（现在非测试代码里有 57 处验签调用）；删除 E2EE 的 Ed25519 签名路径，并让 `ed25519-strict` 从这些路径退役。
 - 原生引擎的密钥环改为接收派生出的设备 P-384 私钥而不是种子，并在原生代码里签内容帧 v1。
@@ -564,9 +564,9 @@ flowchart LR
 
 ## 待定问题
 
-1. **WebAssembly 里的 ML-DSA**：所选 RustCrypto `ml-dsa` 构建的模块体积和耗时，目前没有公开的基准数据。
-2. **iOS**：iOS 16.4 WebKit 上的 WebCrypto ECDSA-P384，包括导入 WebAssembly 模块输出的 PKCS#8 密钥。WebKit 从 2017 年起支持 ECDSA，但仍需真机测试。
-3. **托管后端**：[WebAssembly Ed25519 记录](../../implemented/architecture/2026-10-20-e2ee-wasm-ed25519.zh.md)显示，该模块能在本地 Convex 的 query、mutation 和 action 中运行；生产部署和 ML-DSA 模块仍需确认。托管后端用 JavaScript 做验签也可以接受。
+1. **WebAssembly 里的 ML-DSA**：2026-12-04 在 M 系列 Mac 上，于 Node 26、Chrome、Firefox、Safari、Electron 和 iOS 模拟器中实测：`ml-dsa` 0.1.2 加 `p384` 0.14，`opt-level = "s"` 并经 `wasm-opt -Os` 后为 80,509 B（gzip 后 32,719 B）；与 X-Wing 模块合并则为 127,574 B。ML-DSA-65 生成密钥 0.48–0.78 ms，签名 1.60–2.72 ms，验签 0.39–0.53 ms。手机硬件还没测。
+2. **iOS**：WebKit bug 233705 仍未修复。Safari 27.0.1 和 iOS 26.5 模拟器能导入含公钥的 185 字节 PKCS#8 并正常签名、验签，拒绝不含公钥的 80 字节形式，与预期一致。iOS 16.4 本身仍需真机测试，因为当前 Xcode 已装不了 iOS 16.4 模拟器。
+3. **托管后端**：根据 Convex 文档与运行时源码，其默认运行时在 query、mutation 和 action 中都能同步编译 WebAssembly，并提供支持 ECDSA P-384 的 `crypto.subtle`，所以托管后端可以用同一个模块验签。1 秒的用户代码时限和 64 MiB 堆限制的是单个事务能重放多少记录，而不是单次验签。JavaScript 的 ML-DSA 验签器仍可作为后备。生产部署上的确认仍待完成。
 4. **配额数值**：按字节计的自助配额具体取多少。
 5. **冷归档**：托管后端里冷归档的存储、访问控制和保留机制。
 
