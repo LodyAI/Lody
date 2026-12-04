@@ -1,3 +1,4 @@
+import { signDeviceCredentialBindingV2 } from '@lody/shared/e2ee-device-signature'
 import {
   BackendError,
   Bytes,
@@ -35,7 +36,6 @@ import {
   readFile,
   referenceKeyMailbox,
   rm,
-  signDeviceCredentialBinding,
   signLedgerRecord,
   test,
   verifyLedger,
@@ -1756,24 +1756,24 @@ void test('local machine approval retains its exact signed original across resta
         machineId: 'synthetic-local-machine',
         signer: machine.ledgerSigner
       })
-      const signature = yield* signDeviceCredentialBinding({
-        genesis,
-        pairingSessionId: Buffer.from(context.pairingSessionId, 'hex'),
-        signingPublicKey: machine.publicKey,
-        credentialHash,
-        signer: machine
-      })
+      const signature = yield* signDeviceCredentialBindingV2(
+        {
+          genesis: genesis.toBytes(),
+          pairingSessionId: Buffer.from(context.pairingSessionId, 'hex'),
+          credentialHash
+        },
+        machine.ledgerSigner
+      )
       const material = {
         ok: true,
+        version: 2,
         type: 'prepare',
         machineId: 'synthetic-local-machine',
         pairingSessionId: context.pairingSessionId,
         deviceId: hex(machine.deviceId),
-        signingPublicKey: hex(machine.publicKey.toBytes()),
-        encryptionPublicKey: hex(machine.enc.toBytes()),
         possessionEvidenceHex: hex(possession.evidence),
         credentialHash: hex(credentialHash),
-        bindingSignature: hex(signature.toBytes()),
+        bindingSignature: hex(signature),
         protection: 'file'
       }
       const wrongSession = yield* Effect.result(
@@ -1791,17 +1791,18 @@ void test('local machine approval retains its exact signed original across resta
         })
       )
       assert.ok(Result.isFailure(alteredHash))
-      const foreignBinding = yield* signDeviceCredentialBinding({
-        genesis,
-        pairingSessionId: new Uint8Array(16).fill(0xfe),
-        signingPublicKey: machine.publicKey,
-        credentialHash,
-        signer: machine
-      })
+      const foreignBinding = yield* signDeviceCredentialBindingV2(
+        {
+          genesis: genesis.toBytes(),
+          pairingSessionId: new Uint8Array(16).fill(0xfe),
+          credentialHash
+        },
+        machine.ledgerSigner
+      )
       const replayedSession = yield* Effect.result(
         owner.host.stageLocalPairing(workspaceId, {
           ...material,
-          bindingSignature: hex(foreignBinding.toBytes())
+          bindingSignature: hex(foreignBinding)
         })
       )
       assert.ok(Result.isFailure(replayedSession))
@@ -1836,7 +1837,7 @@ void test('local machine approval retains its exact signed original across resta
       return {
         request,
         session: context.pairingSessionId,
-        frontendSigningPublicKey: context.frontendSigningPublicKey,
+        context,
         prepared,
         declared,
         material
@@ -1863,9 +1864,12 @@ void test('local machine approval retains its exact signed original across resta
       assert.deepEqual(yield* owner.host.confirmLocalPairing(workspaceId, original.session), {
         machineId: original.material.machineId,
         pairingSessionId: original.session,
-        frontendSigningPublicKey: original.frontendSigningPublicKey,
         genesisHash: original.prepared.genesisHashHex,
-        signingPublicKey: original.material.signingPublicKey
+        approverDeviceId: original.context.approverDeviceId,
+        approverSigningPublicKey: original.context.approverSigningPublicKey,
+        checkpointPosition: original.context.checkpointPosition,
+        checkpointHash: original.context.checkpointHash,
+        machineDeviceId: original.material.deviceId
       })
       assert.equal(yield* owner.host.approveLocalPairing(workspaceId, original.session), null)
       assert.equal((yield* owner.host.status(workspaceId)).length, 3)

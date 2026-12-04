@@ -18,8 +18,8 @@ import {
   type TerminationPolicy
 } from '@lody/shared/node/process'
 import type {
-  LocalE2eePrepareRequest,
-  LocalE2eeActivateRequest
+  LocalE2eePrepareRequestV2 as LocalE2eePrepareRequest,
+  LocalE2eeActivateRequestV2 as LocalE2eeActivateRequest
 } from '@lody/shared/e2ee-local-pairing'
 import { isLocalSessionControlRequest } from '@lody/shared/node/local-session-control'
 import { isLocalProjectControlRequest } from '@lody/shared/node/local-project-control'

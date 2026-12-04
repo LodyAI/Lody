@@ -6,7 +6,7 @@ import {
   LOCAL_E2EE_PAIRING_PATH,
   LOCAL_E2EE_RESET_PATH,
   type LocalE2eeResetRequest,
-  type LocalE2eePairingRequest,
+  type LocalE2eePairingRequestV2 as LocalE2eePairingRequest,
 } from '@lody/shared/e2ee-local-pairing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs/promises';
@@ -389,14 +389,18 @@ describe.each(['machine RPC', 'local daemon'] as const)(
 
 describe('local E2EE pairing authority', () => {
   const request: LocalE2eePairingRequest = {
+    version: 2,
     type: 'activate',
-    frontendSigningPublicKey: '34'.repeat(32),
+    approverDeviceId: '34'.repeat(32),
+    approverSigningPublicKey: '04' + '34'.repeat(96),
+    checkpointPosition: 0,
+    checkpointHash: '12'.repeat(32),
     pairingSessionId: '78'.repeat(16),
     accountId: 'account',
     machineId: 'machine',
     workspaceId: 'workspace',
     genesisHash: '12'.repeat(32),
-    signingPublicKey: '56'.repeat(32),
+    machineDeviceId: '56'.repeat(32),
   };
   const workspace = { id: 'workspace', contentMode: 'e2ee', genesisHash: request.genesisHash };
   /** The activated owner Fleet hands to its runtime start; only its close is observable here. */
@@ -537,7 +541,7 @@ describe('local E2EE pairing authority', () => {
     expect(accepted).toBe(true);
   });
 
-  it('rejects partial-upgrade activation before dispatch and accepts the complete pinned context with a bounded ledger handoff', async () => {
+  it('rejects partial-upgrade activation before dispatch and accepts only the complete v2 pinned context', async () => {
     let accepted = false;
     const handler = new LocalControlHandler({
       machineId: 'machine',
@@ -549,7 +553,7 @@ describe('local E2EE pairing authority', () => {
         return { ok: true, type: 'activate' };
       },
     });
-    for (const missing of ['frontendSigningPublicKey', 'pairingSessionId']) {
+    for (const missing of ['approverDeviceId', 'checkpointHash', 'pairingSessionId']) {
       const partial = { ...request } as Record<string, unknown>;
       delete partial[missing];
       const result = await handler.handle({
@@ -568,22 +572,22 @@ describe('local E2EE pairing authority', () => {
       })
     ).toEqual({ status: 200, payload: { ok: true, type: 'activate' } });
     expect(accepted).toBe(true);
-    // The desktop's optional ledger handoff is accepted within its bound and refused past it.
-    const handoff = (records: number) =>
-      handler.handle({
-        path: LOCAL_E2EE_PAIRING_PATH,
-        rawBody: JSON.stringify({
-          ...request,
-          ledgerRecordsHex: Array.from({ length: records }, () => 'aa'),
-          ledgerPosition: `p1:workspace:${records}:offset:0`,
-        }),
-        requestId: 3,
-      });
-    expect((await handoff(2048)).status).toBe(200);
-    expect(await handoff(2049)).toEqual({
-      status: 400,
-      payload: { ok: false, error: 'e2ee_invalid_input' },
-    });
+    // v2 carries no ledger handoff (formats-v1 §16.2), nor a v1 handshake.
+    for (const retired of [
+      { ledgerRecordsHex: ['aa'], ledgerPosition: 'p1:workspace:1:offset:0' },
+      { version: 1 },
+      { genesisRecordHex: 'aa' },
+    ]) {
+      accepted = false;
+      expect(
+        await handler.handle({
+          path: LOCAL_E2EE_PAIRING_PATH,
+          rawBody: JSON.stringify({ ...request, ...retired }),
+          requestId: 3,
+        })
+      ).toEqual({ status: 400, payload: { ok: false, error: 'e2ee_invalid_input' } });
+      expect(accepted).toBe(false);
+    }
   });
   // The desktop must learn why pairing was refused; raw causes still never cross IPC.
   it('reports a fixed pairing refusal by its exact code and keeps raw failures generic', async () => {
@@ -637,8 +641,7 @@ describe('local E2EE pairing authority', () => {
     const activation = vi
       .spyOn(encryptedWorkspace, 'activateAndPromoteCliE2eeWorkspaceLegacy')
       .mockImplementation(async (options) => {
-        if (options.expectedSigningPublicKey !== request.signingPublicKey)
-          throw new Error('wrong target');
+        if (options.expectedDeviceId !== request.machineDeviceId) throw new Error('wrong target');
         events.push('installed replacement');
         return promotedOwner();
       });
@@ -808,17 +811,12 @@ describe('local E2EE pairing authority', () => {
     try {
       const first = instance.dispatchLocalE2eePairing(request);
       await entered.promise;
-      // The ledger handoff is a transport hint: a retry carrying it is the same intent.
-      const duplicate = instance.dispatchLocalE2eePairing({
-        ...request,
-        ledgerRecordsHex: ['00'],
-        ledgerPosition: 'p1:workspace:1:offset:0',
-      });
+      const duplicate = instance.dispatchLocalE2eePairing({ ...request });
       await expect(
         instance.dispatchLocalE2eePairing({
           ...request,
           pairingSessionId: '89'.repeat(16),
-          frontendSigningPublicKey: '67'.repeat(32),
+          approverDeviceId: '67'.repeat(32),
         })
       ).rejects.toThrow('e2ee_binding_conflict');
       release.resolve();

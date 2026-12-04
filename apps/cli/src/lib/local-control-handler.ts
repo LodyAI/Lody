@@ -11,11 +11,11 @@ import {
   LocalE2eeRecoveryFailureSchema,
   type LocalE2eeResetRequest,
   type LocalE2eeResetResponse,
-  LocalE2eePairingRequestSchema,
-  LocalE2eePrepareReplySchema,
+  LocalE2eePairingRequestV2Schema,
+  LocalE2eePrepareReplyV2Schema,
   LocalE2eeActivateResponseSchema,
-  type LocalE2eePairingRequest,
-  type LocalE2eePrepareReply,
+  type LocalE2eePairingRequestV2,
+  type LocalE2eePrepareReplyV2,
   type LocalE2eeActivateResponse,
 } from '@lody/shared/e2ee-local-pairing';
 import {
@@ -79,8 +79,8 @@ export interface LocalSessionControlConfig {
   ) => Promise<SessionInboxDeliverResponse>;
   dispatchE2eeReset?: (message: LocalE2eeResetRequest) => Promise<LocalE2eeResetResponse>;
   dispatchE2eePairing?: (
-    message: LocalE2eePairingRequest
-  ) => Promise<LocalE2eePrepareReply | LocalE2eeActivateResponse>;
+    message: LocalE2eePairingRequestV2
+  ) => Promise<LocalE2eePrepareReplyV2 | LocalE2eeActivateResponse>;
   dispatchSchedule?: (message: ScheduleControlRequest) => Promise<ScheduleControlResponse>;
   dispatchWorkspaceBundle?: (
     message: WorkspaceBundleControlRequest
@@ -506,7 +506,7 @@ export class LocalControlHandler {
         } catch {
           return handlerResponse(400, { ok: false, error: 'e2ee_invalid_input' });
         }
-        const parsed = LocalE2eePairingRequestSchema.safeParse(raw);
+        const parsed = LocalE2eePairingRequestV2Schema.safeParse(raw);
         if (!parsed.success)
           return handlerResponse(400, { ok: false, error: 'e2ee_invalid_input' });
         if (parsed.data.machineId !== this.config.machineId)
@@ -517,7 +517,7 @@ export class LocalControlHandler {
           const response = await this.config.dispatchE2eePairing(parsed.data);
           const valid =
             parsed.data.type === 'prepare'
-              ? LocalE2eePrepareReplySchema.safeParse(response)
+              ? LocalE2eePrepareReplyV2Schema.safeParse(response)
               : LocalE2eeActivateResponseSchema.safeParse(response);
           if (!valid.success)
             return handlerResponse(500, { ok: false, error: 'e2ee_invalid_response' });

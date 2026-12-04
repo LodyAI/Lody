@@ -702,7 +702,8 @@ async function createAccountWorkspace(api, workspaceId) {
           directory: owner.directory,
           creation,
           status,
-          signingPublicKey: local.frontendSigningPublicKey
+          signingPublicKey: status.signingPublicKey,
+          deviceId: local.approverDeviceId
         }
       }),
     workspaceId

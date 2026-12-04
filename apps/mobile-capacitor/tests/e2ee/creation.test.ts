@@ -131,7 +131,7 @@ function boot(run: Parameters<typeof mobilePersonalHost>[1] = Effect.runPromise)
         state.workspaces
           .get(String(body.args[0]?.workspaceId))!
           .records.push(String(body.args[0]?.recordHex));
-        value = { ok: true };
+        value = { status: 'committed', recordHash: String(body.args[0]?.requestId) };
       } else if (
         body.path === 'e2eeWorkspaces:history' &&
         state.workspaces.has(String(body.args[0]?.workspaceId))
@@ -156,19 +156,19 @@ function boot(run: Parameters<typeof mobilePersonalHost>[1] = Effect.runPromise)
         if (recordHex && !state.records.length && state.genesis)
           state.records.push(state.genesis.recordHex);
         if (recordHex) state.records.push(recordHex);
+        const landed = state.appendLandsUnanswered;
         const decoded = recordHex ? decodeRecord(raw(recordHex)) : undefined;
-        const declaration =
+        const admission =
           decoded !== undefined &&
           Result.isSuccess(decoded) &&
           decoded.success.body.type === 'ordinary' &&
-          decoded.success.body.operation.type === 'declareCapabilities';
-        const landed = declaration ? undefined : state.appendLandsUnanswered;
-        if (landed) {
+          decoded.success.body.operation.type === 'admitDevice';
+        if (landed && admission) {
           state.appendLandsUnanswered = undefined;
           landed();
           return new Promise<Response>(() => {});
         }
-        value = { ok: true };
+        value = { status: 'committed', recordHash: String(body.args[0]?.requestId) };
       } else if (body.path === 'e2eeWorkspaces:history' && state.genesis) {
         const all = state.records.length ? state.records : [state.genesis.recordHex];
         const start = body.args[0]?.after ? Number(String(body.args[0].after).split(':')[2]) : 0;
