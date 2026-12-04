@@ -172,7 +172,10 @@ import {
   useCloudMachineDeveloperAccess,
   useWorkspaceCloudMachines,
 } from '@/hooks/use-workspace-cloud-machines';
-import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
+import {
+  useAutoWakeCloudMachineOnIntent,
+  useEnsureCloudMachineAwake,
+} from '@/hooks/use-ensure-cloud-machine-awake';
 import { isReadyCloudMachineLifecycle } from '@/lib/cloud-machines';
 import { useResolvedWorkspaceScope } from '@/hooks/use-resolved-workspace-scope';
 import {
@@ -1166,11 +1169,15 @@ function WorkspaceChatLanding({
   const presenceSynced = useAtomValue(lodyPresenceSyncStateAtom) === 'synced';
   const presenceSyncedRef = useRef(presenceSynced);
   presenceSyncedRef.current = presenceSynced;
-  const onlineMachineIdsRef = useRef(onlineMachineIds);
-  onlineMachineIdsRef.current = onlineMachineIds;
+  const realOnlineMachineIdsRef = useRef(realOnlineMachineIds);
+  realOnlineMachineIdsRef.current = realOnlineMachineIds;
   const isPresenceMachineOnline = useCallback(
     (machineId: string) => onlineMachineIds.has(machineId as MachineId),
     [onlineMachineIds]
+  );
+  const isRealPresenceMachineOnline = useCallback(
+    (machineId: string) => realOnlineMachineIds.has(machineId as MachineId),
+    [realOnlineMachineIds]
   );
   const freshRepositories = useGithubWorkspaceQuery(
     cloudOperations.github.getWorkspaceRepositories,
@@ -2730,13 +2737,10 @@ function WorkspaceChatLanding({
     handleMachineChange(pendingId);
   }, [handleMachineChange, machines]);
 
-  useEffect(() => {
-    if (!selectedMachineId) return;
-    const cloudMachine = cloudMachinesById.get(selectedMachineId);
-    if (!cloudMachine || !isReadyCloudMachineLifecycle(cloudMachine.lifecycleState)) return;
-    if (realOnlineMachineIds.has(selectedMachineId)) return;
-    void ensureCloudMachineAwake(selectedMachineId);
-  }, [cloudMachinesById, ensureCloudMachineAwake, realOnlineMachineIds, selectedMachineId]);
+  useAutoWakeCloudMachineOnIntent({
+    intentKey: selectedMachineId,
+    machineId: selectedMachineId,
+  });
 
   const handleMachinePairingOpenChange = useCallback(
     (open: boolean) => {
@@ -3043,7 +3047,7 @@ function WorkspaceChatLanding({
           visibleLocalMachineId,
           targetMachine: machinesRef.current.get(project.machineId),
           presenceSynced: presenceSyncedRef.current,
-          isMachineOnline: (machineId) => onlineMachineIdsRef.current.has(machineId),
+          isMachineOnline: (machineId) => realOnlineMachineIdsRef.current.has(machineId),
         })
       ) {
         throw new Error(
@@ -3127,10 +3131,10 @@ function WorkspaceChatLanding({
       visibleLocalMachineId,
       targetMachine: machines.get(selectedLocalProjectMachineId),
       presenceSynced,
-      isMachineOnline: isPresenceMachineOnline,
+      isMachineOnline: isRealPresenceMachineOnline,
     });
   }, [
-    isPresenceMachineOnline,
+    isRealPresenceMachineOnline,
     machines,
     presenceSynced,
     selectedLocalProjectMachineId,
@@ -3894,14 +3898,7 @@ function WorkspaceChatLanding({
         throw new Error('Initial session history missing effective items');
       }
       startFailureReason = 'session_create_failed';
-      const targetCloudMachine = cloudMachinesById.get(selectedAgent.machineId);
-      if (
-        targetCloudMachine &&
-        isReadyCloudMachineLifecycle(targetCloudMachine.lifecycleState) &&
-        !realOnlineMachineIds.has(selectedAgent.machineId)
-      ) {
-        void ensureCloudMachineAwake(selectedAgent.machineId);
-      }
+      void ensureCloudMachineAwake(selectedAgent.machineId);
       const { sessionId, historyEntry } = await startSession(
         {
           sessionId: sessionIdForStart,

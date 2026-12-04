@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useTranslation } from 'react-i18next';
 import type { CloudMachineShape, CloudMachineSummary } from '@lody/cloud-api';
@@ -50,6 +50,7 @@ const styles = stylex.create({
     minWidth: '10rem',
   },
   errorNote: {
+    display: 'block',
     color: colors.destructive,
   },
 });
@@ -83,14 +84,24 @@ export function CloudMachineComputeSection({
   const [busyAction, setBusyAction] = useState<'wake' | 'sleep' | 'spec' | 'remove' | null>(null);
   const [pendingShape, setPendingShape] = useState<CloudMachineShape | null>(null);
   const [removeConfirmOpen, setRemoveConfirmOpen] = useState(false);
+  const [powerError, setPowerError] = useState<string | null>(null);
 
-  const effectivePowerState = isRealOnline
-    ? 'awake'
-    : isWaking ||
-        cloudMachine.powerState === 'waking' ||
-        cloudMachine.lifecycleState === 'provisioning'
+  const effectivePowerState =
+    isWaking ||
+    cloudMachine.powerState === 'waking' ||
+    cloudMachine.lifecycleState === 'provisioning'
       ? 'waking'
-      : cloudMachine.powerState;
+      : cloudMachine.powerState === 'asleep' || cloudMachine.powerState === 'stopping'
+        ? cloudMachine.powerState
+        : isRealOnline
+          ? 'awake'
+          : cloudMachine.powerState;
+
+  useEffect(() => {
+    if (effectivePowerState === 'awake') {
+      setPowerError(null);
+    }
+  }, [effectivePowerState]);
 
   const powerStateLabel = (() => {
     switch (effectivePowerState) {
@@ -120,16 +131,17 @@ export function CloudMachineComputeSection({
   const handleWake = async () => {
     if (!onWake || busyAction) return;
     setBusyAction('wake');
+    setPowerError(null);
     try {
       await onWake(cloudMachine.lodyMachineId);
     } catch (error) {
-      toast.error(
-        mapCloudMachineOperationError(
-          error,
-          t('cloudMachines.compute.wakeFailed', 'Could not wake cloud machine.'),
-          t
-        )
+      const message = mapCloudMachineOperationError(
+        error,
+        t('cloudMachines.compute.wakeFailed', 'Could not wake cloud machine.'),
+        t
       );
+      setPowerError(message);
+      toast.error(message);
     } finally {
       setBusyAction(null);
     }
@@ -138,16 +150,17 @@ export function CloudMachineComputeSection({
   const handleSleep = async () => {
     if (!onSleep || busyAction) return;
     setBusyAction('sleep');
+    setPowerError(null);
     try {
       await onSleep(cloudMachine.lodyMachineId);
     } catch (error) {
-      toast.error(
-        mapCloudMachineOperationError(
-          error,
-          t('cloudMachines.compute.sleepFailed', 'Could not put cloud machine to sleep.'),
-          t
-        )
+      const message = mapCloudMachineOperationError(
+        error,
+        t('cloudMachines.compute.sleepFailed', 'Could not put cloud machine to sleep.'),
+        t
       );
+      setPowerError(message);
+      toast.error(message);
     } finally {
       setBusyAction(null);
     }
@@ -214,26 +227,32 @@ export function CloudMachineComputeSection({
         <CompactRow
           label={t('cloudMachines.compute.powerStateLabel', 'Power state')}
           helper={
-            <span {...stylex.props(styles.powerStatus)}>
-              {effectivePowerState === 'waking' ? (
-                <Spinner size="small" />
-              ) : (
-                <span
-                  aria-hidden="true"
-                  {...stylex.props(
-                    styles.dot,
-                    effectivePowerState === 'awake' && styles.dotAwake,
-                    effectivePowerState === 'stopping' && styles.dotWaking
-                  )}
-                />
-              )}
-              <span>{powerStateLabel}</span>
-            </span>
+            <>
+              <span {...stylex.props(styles.powerStatus)}>
+                {effectivePowerState === 'waking' ? (
+                  <Spinner size="small" />
+                ) : (
+                  <span
+                    aria-hidden="true"
+                    {...stylex.props(
+                      styles.dot,
+                      effectivePowerState === 'awake' && styles.dotAwake,
+                      effectivePowerState === 'stopping' && styles.dotWaking
+                    )}
+                  />
+                )}
+                <span>{powerStateLabel}</span>
+              </span>
+              {powerError ? <span {...stylex.props(styles.errorNote)}>{powerError}</span> : null}
+            </>
           }
         >
           {controlsEnabled ? (
             <div {...stylex.props(styles.controlsGroup)}>
-              {(effectivePowerState === 'asleep' || effectivePowerState === 'unknown') && onWake ? (
+              {(effectivePowerState === 'asleep' ||
+                effectivePowerState === 'stopping' ||
+                effectivePowerState === 'unknown') &&
+              onWake ? (
                 <Button
                   type="button"
                   variant="secondary"

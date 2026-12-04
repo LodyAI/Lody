@@ -231,7 +231,10 @@ import {
 } from '@/atoms/doc-meta';
 import { useMachineOnlineStatus, useRealOnlineMachineIds } from '@/hooks/use-machine-online-status';
 import { useWorkspaceCloudMachines } from '@/hooks/use-workspace-cloud-machines';
-import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
+import {
+  useAutoWakeCloudMachineOnIntent,
+  useEnsureCloudMachineAwake,
+} from '@/hooks/use-ensure-cloud-machine-awake';
 import { isReadyCloudMachineLifecycle } from '@/lib/cloud-machines';
 import { useDelayedFlag } from '@/hooks/use-delayed-flag';
 import { resolveSessionStatusStripState } from './session-status-strip';
@@ -3107,23 +3110,11 @@ export const SessionChatInterface = memo(
       (wakingCloudMachineIds.has(session.machineId) || sessionCloudMachine.powerState === 'waking')
     );
 
-    useEffect(() => {
-      if (!isVisible) return;
-      if (
-        !sessionCloudMachine ||
-        !isReadyCloudMachineLifecycle(sessionCloudMachine.lifecycleState)
-      ) {
-        return;
-      }
-      if (realOnlineMachineIds.has(session.machineId)) return;
-      void ensureCloudMachineAwake(session.machineId);
-    }, [
-      ensureCloudMachineAwake,
-      isVisible,
-      realOnlineMachineIds,
-      session.machineId,
-      sessionCloudMachine,
-    ]);
+    useAutoWakeCloudMachineOnIntent({
+      intentKey: `${session.id}:${session.machineId}`,
+      machineId: session.machineId,
+      enabled: isVisible,
+    });
     const browserOnline = useAtomValue(browserOnlineAtom);
     const externalHistorySyncLabel = isExternalHistoryRefreshing
       ? t('sessions.externalHistorySyncing', {
@@ -5752,13 +5743,7 @@ export const SessionChatInterface = memo(
             },
           });
         }
-        if (
-          sessionCloudMachine &&
-          isReadyCloudMachineLifecycle(sessionCloudMachine.lifecycleState) &&
-          !realOnlineMachineIds.has(session.machineId)
-        ) {
-          void ensureCloudMachineAwake(session.machineId);
-        }
+        void ensureCloudMachineAwake(session.machineId);
         return await dispatchInputBlocks(inputBlocks, { ...options, agentRole });
       },
       [
@@ -5769,10 +5754,8 @@ export const SessionChatInterface = memo(
         queuedEditResolved.configOptionValues,
         queuedEditResolved.selectedModeId,
         queuedEditResolved.selectedModelId,
-        realOnlineMachineIds,
         saveQueuedMessageEdit,
         session.machineId,
-        sessionCloudMachine,
       ]
     );
 

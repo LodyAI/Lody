@@ -3,13 +3,27 @@ import i18next from 'i18next';
 import type { CloudMachineRedemptionErrorCode, CloudMachineSummary } from '@lody/cloud-api';
 import { api as cloudApi } from '@lody/cloud-api';
 import { getFunctionName } from 'convex/server';
-import type { MachineId, MachineViewMeta } from '@lody/shared';
+import { createStore } from 'jotai';
+import {
+  getLodyMachinePresenceKey,
+  getServerNow,
+  type LodyPresenceInstanceId,
+  type MachineId,
+  type MachineViewMeta,
+} from '@lody/shared';
+import { setWorkspaceCloudMachinesAtom } from '../src/atoms/cloud-machines';
+import {
+  onlineMachineIdsAtom,
+  realOnlineMachineIdsAtom,
+  setLodyPresenceStatesAtom,
+} from '../src/atoms/presence';
 import { cloudOperations } from '../src/lib/cloud-api-operations';
 import {
   formatCloudMachineShapeLabel,
   mapCloudMachineOperationError,
   mapCloudMachineRedemptionError,
 } from '../src/lib/cloud-machines';
+import { isLocalProjectMachineOffline } from '../src/lib/chat-landing-git-state';
 import { buildVisibleMachineIndex } from '../src/lib/visible-machine-index';
 import {
   CLOUD_MACHINE_WAKE_COOLDOWN_MS,
@@ -195,7 +209,6 @@ describe('createCloudMachineWakeCoordinator', () => {
         resolveWake = resolve;
       });
 
-    // 1. Concurrent calls deduplicate into one wake request while in-flight.
     const first = coordinator.ensureAwake({
       workspaceId: 'ws-1',
       machineId,
@@ -220,7 +233,6 @@ describe('createCloudMachineWakeCoordinator', () => {
     resolveWake();
     await Promise.all([first, concurrent]);
 
-    // 2. Subsequent call within cooldown window is skipped.
     nowMs += CLOUD_MACHINE_WAKE_COOLDOWN_MS - 1;
     await coordinator.ensureAwake({
       workspaceId: 'ws-1',
@@ -235,7 +247,6 @@ describe('createCloudMachineWakeCoordinator', () => {
     });
     expect(wakeRequests).toHaveLength(1);
 
-    // 3. Call after cooldown triggers a fresh wake request.
     nowMs += 2;
     await coordinator.ensureAwake({
       workspaceId: 'ws-1',
@@ -251,7 +262,6 @@ describe('createCloudMachineWakeCoordinator', () => {
     expect(wakeRequests).toHaveLength(2);
     expect(waking.has(machineId)).toBe(true);
 
-    // 4. Timeout clears waking indicator if presence never arrived.
     vi.advanceTimersByTime(CLOUD_MACHINE_WAKE_TIMEOUT_MS);
     expect(waking.has(machineId)).toBe(false);
 
@@ -271,6 +281,144 @@ describe('createCloudMachineWakeCoordinator', () => {
     });
     expect(wakeRequests).toHaveLength(2);
     expect(waking.has(machineId)).toBe(false);
+  });
+
+  it('overrides stale realOnline heartbeats when powerState is asleep/stopping or force=true, and propagates manual errors', async () => {
+    let nowMs = 10_000;
+    const coordinator = createCloudMachineWakeCoordinator({ now: () => nowMs });
+    const machineId = 'cloud-stale' as MachineId;
+    const waking = new Set<MachineId>();
+    const wakeRequests: string[] = [];
+
+    await coordinator.ensureAwake({
+      workspaceId: 'ws-1',
+      machineId,
+      isReadyCloudMachine: true,
+      powerState: 'asleep',
+      isRealOnline: true,
+      requestEnsureAwake: async () => {
+        wakeRequests.push('asleep-override');
+      },
+      onMarkWaking: (id) => waking.add(id),
+      onClearWaking: (id) => waking.delete(id),
+    });
+    expect(wakeRequests).toEqual(['asleep-override']);
+
+    nowMs += CLOUD_MACHINE_WAKE_COOLDOWN_MS + 1;
+    await coordinator.ensureAwake({
+      workspaceId: 'ws-1',
+      machineId,
+      isReadyCloudMachine: true,
+      powerState: 'stopping',
+      isRealOnline: true,
+      requestEnsureAwake: async () => {
+        wakeRequests.push('stopping-override');
+      },
+      onMarkWaking: (id) => waking.add(id),
+      onClearWaking: (id) => waking.delete(id),
+    });
+    expect(wakeRequests).toEqual(['asleep-override', 'stopping-override']);
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    nowMs += CLOUD_MACHINE_WAKE_COOLDOWN_MS + 1;
+    await expect(
+      coordinator.ensureAwake({
+        workspaceId: 'ws-1',
+        machineId,
+        isReadyCloudMachine: true,
+        powerState: 'asleep',
+        isRealOnline: false,
+        requestEnsureAwake: async () => {
+          throw new Error('auto wake unavailable');
+        },
+        onMarkWaking: (id) => waking.add(id),
+        onClearWaking: (id) => waking.delete(id),
+      })
+    ).resolves.toBeUndefined();
+    expect(waking.has(machineId)).toBe(false);
+    warnSpy.mockRestore();
+
+    await expect(
+      coordinator.ensureAwake({
+        workspaceId: 'ws-1',
+        machineId,
+        isReadyCloudMachine: true,
+        powerState: 'awake',
+        isRealOnline: true,
+        force: true,
+        requestEnsureAwake: async () => {
+          throw new Error('backend wake failed');
+        },
+        onMarkWaking: (id) => waking.add(id),
+        onClearWaking: (id) => waking.delete(id),
+      })
+    ).rejects.toThrow('backend wake failed');
+    expect(waking.has(machineId)).toBe(false);
+  });
+});
+
+describe('Home branch RPC real heartbeat gating', () => {
+  it('gates isLocalProjectMachineOffline on realOnlineMachineIdsAtom rather than always-online display union', () => {
+    const store = createStore();
+    const now = getServerNow();
+    const cloudId = 'cloud-branch-1' as MachineId;
+    const instanceId = 'inst-branch-1' as LodyPresenceInstanceId;
+    store.set(setWorkspaceCloudMachinesAtom, {
+      workspaceId: 'ws-1',
+      machines: [
+        makeCloudMachine({
+          lodyMachineId: cloudId,
+          lifecycleState: 'ready',
+          powerState: 'asleep',
+        }),
+      ],
+    });
+    store.set(setLodyPresenceStatesAtom, {});
+
+    expect(store.get(onlineMachineIdsAtom).has(cloudId)).toBe(true);
+    expect(
+      isLocalProjectMachineOffline({
+        projectMachineId: cloudId,
+        visibleLocalMachineId: null,
+        targetMachine: {
+          id: cloudId,
+          name: 'Cloud',
+          cliVersion: '0.1.0',
+          os: 'linux',
+          sessions: [],
+          raceLimits: {},
+          hostType: 'cloud',
+        },
+        presenceSynced: true,
+        isMachineOnline: (id) => store.get(realOnlineMachineIdsAtom).has(id),
+      })
+    ).toBe(true);
+
+    store.set(setLodyPresenceStatesAtom, {
+      [getLodyMachinePresenceKey(cloudId, instanceId)]: {
+        kind: 'machine',
+        machineId: cloudId,
+        instanceId,
+        updatedAt: now,
+      },
+    });
+    expect(
+      isLocalProjectMachineOffline({
+        projectMachineId: cloudId,
+        visibleLocalMachineId: null,
+        targetMachine: {
+          id: cloudId,
+          name: 'Cloud',
+          cliVersion: '0.1.0',
+          os: 'linux',
+          sessions: [],
+          raceLimits: {},
+          hostType: 'cloud',
+        },
+        presenceSynced: true,
+        isMachineOnline: (id) => store.get(realOnlineMachineIdsAtom).has(id),
+      })
+    ).toBe(false);
   });
 });
 

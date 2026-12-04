@@ -153,7 +153,6 @@ it('provisions a cloud machine from the Cloud · Beta card and shows 1/1 quota l
   await act(async () => configureButton?.click());
   expect(onConfigureAgents).toHaveBeenCalledWith('cloud-new');
 
-  // Closing and reopening when activeMachineCount reaches maxMachines renders quota reached state.
   await act(async () => root.render(<MachinePairingDialog {...props} open={false} />));
   await act(async () =>
     root.render(

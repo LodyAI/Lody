@@ -113,10 +113,11 @@ import { BaseHeader } from '@/components/page-headers/base-header';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { usePublishSessionViewing } from '@/hooks/use-publish-session-viewing';
 import { useFireOncePerKey } from '@/hooks/use-fire-once';
-import { useMachineOnlineStatus, useRealOnlineMachineIds } from '@/hooks/use-machine-online-status';
-import { useWorkspaceCloudMachines } from '@/hooks/use-workspace-cloud-machines';
-import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
-import { isReadyCloudMachineLifecycle } from '@/lib/cloud-machines';
+import { useMachineOnlineStatus } from '@/hooks/use-machine-online-status';
+import {
+  useAutoWakeCloudMachineOnIntent,
+  useEnsureCloudMachineAwake,
+} from '@/hooks/use-ensure-cloud-machine-awake';
 import { useStableCallback } from '@/hooks/use-stable-callback';
 import { atom, useAtomValue, useSetAtom, useStore } from 'jotai';
 import { dismissOptimisticFork, optimisticForkRegistryAtom } from '@/lib/optimistic-session-fork';
@@ -1765,23 +1766,12 @@ const SessionDetail = ({
     return visibleChildSessions.find((s) => s.id === activeTabSessionId) ?? activeSession;
   }, [activeTabSessionId, sessionId, activeSession, visibleChildSessions]);
   const activeTabSessionMachineOnlineStatus = useMachineOnlineStatus(activeTabSession?.machineId);
-  const realOnlineMachineIds = useRealOnlineMachineIds();
-  const { machinesById: cloudMachinesById } = useWorkspaceCloudMachines();
   const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
 
-  useEffect(() => {
-    const machineId = activeTabSession?.machineId;
-    if (!machineId) return;
-    const cloudMachine = cloudMachinesById.get(machineId);
-    if (!cloudMachine || !isReadyCloudMachineLifecycle(cloudMachine.lifecycleState)) return;
-    if (realOnlineMachineIds.has(machineId)) return;
-    void ensureCloudMachineAwake(machineId);
-  }, [
-    activeTabSession?.machineId,
-    cloudMachinesById,
-    ensureCloudMachineAwake,
-    realOnlineMachineIds,
-  ]);
+  useAutoWakeCloudMachineOnIntent({
+    intentKey: activeTabSession ? `${activeTabSession.id}:${activeTabSession.machineId}` : null,
+    machineId: activeTabSession?.machineId,
+  });
   const activeDraftTab = useMemo(
     () => draftTabs.find((draft) => draft.id === activeTabSessionId) ?? null,
     [activeTabSessionId, draftTabs]
@@ -2772,14 +2762,7 @@ const SessionDetail = ({
         // tab whose message never entered the session doc) cannot exist. The
         // dispatch RPC below only accelerates; the durable pointer written by
         // requestSessionDispatch remains recovery truth.
-        const targetCloudMachine = cloudMachinesById.get(activeSession.machineId);
-        if (
-          targetCloudMachine &&
-          isReadyCloudMachineLifecycle(targetCloudMachine.lifecycleState) &&
-          !realOnlineMachineIds.has(activeSession.machineId)
-        ) {
-          void ensureCloudMachineAwake(activeSession.machineId);
-        }
+        void ensureCloudMachineAwake(activeSession.machineId);
         const { historyEntry } = await startSession(
           {
             sessionId: childSessionId,
@@ -2970,6 +2953,7 @@ const SessionDetail = ({
       runtime?.contentMode,
       activeSession,
       captureSessionDetailEvent,
+      ensureCloudMachineAwake,
       hidesBillingUi,
       isMobile,
       navigateToSessionTab,

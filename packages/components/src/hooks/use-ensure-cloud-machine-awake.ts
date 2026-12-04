@@ -1,6 +1,7 @@
-import { useCallback } from 'react';
-import { useStore } from 'jotai';
+import { useCallback, useEffect, useRef } from 'react';
+import { useAtomValue, useStore } from 'jotai';
 import { useCloudAction, usePlatformCapability } from '@lody/platform/react';
+import type { CloudMachinePowerState } from '@lody/cloud-api';
 import type { MachineId } from '@lody/shared';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import {
@@ -8,7 +9,7 @@ import {
   removeWakingCloudMachineIdAtom,
   workspaceCloudMachinesByIdAtom,
 } from '@/atoms/cloud-machines';
-import { realOnlineMachineIdsAtom } from '@/atoms/presence';
+import { useRealOnlineMachineIds } from '@/hooks/use-machine-online-status';
 import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
 import { isReadyCloudMachineLifecycle } from '@/lib/cloud-machines';
 
@@ -26,7 +27,9 @@ export type CloudMachineWakeCoordinator = {
     workspaceId: string;
     machineId: MachineId;
     isReadyCloudMachine: boolean;
+    powerState?: CloudMachinePowerState;
     isRealOnline: boolean;
+    force?: boolean;
     requestEnsureAwake: () => Promise<unknown>;
     onMarkWaking: (machineId: MachineId) => void;
     onClearWaking: (machineId: MachineId) => void;
@@ -56,15 +59,19 @@ export function createCloudMachineWakeCoordinator(options?: {
       workspaceId,
       machineId,
       isReadyCloudMachine,
+      powerState,
       isRealOnline,
+      force = false,
       requestEnsureAwake,
       onMarkWaking,
       onClearWaking,
     }) => {
       const key = `${workspaceId}:${machineId}`;
       const existing = entries.get(key);
+      const explicitlySleeping = powerState === 'asleep' || powerState === 'stopping';
+      const skipAlreadyOnline = !force && isRealOnline && !explicitlySleeping;
 
-      if (!isReadyCloudMachine || isRealOnline) {
+      if (!isReadyCloudMachine || skipAlreadyOnline) {
         if (existing) {
           clearEntryTimer(existing);
           entries.delete(key);
@@ -74,11 +81,14 @@ export function createCloudMachineWakeCoordinator(options?: {
       }
 
       if (existing?.inFlight) {
-        return existing.inFlight;
+        if (force) {
+          return existing.inFlight;
+        }
+        return existing.inFlight.catch(() => {});
       }
 
       const currentTime = now();
-      if (existing && currentTime - existing.lastRequestedAtMs < cooldownMs) {
+      if (!force && existing && currentTime - existing.lastRequestedAtMs < cooldownMs) {
         return;
       }
 
@@ -97,13 +107,13 @@ export function createCloudMachineWakeCoordinator(options?: {
         onClearWaking(machineId);
       }, timeoutMs);
 
-      const promise = (async () => {
+      const rawPromise = (async () => {
         try {
           await requestEnsureAwake();
         } catch (error) {
           clearEntryTimer(entry);
           onClearWaking(machineId);
-          console.warn('Cloud machine auto-wake failed', { workspaceId, machineId, error });
+          throw error;
         } finally {
           if (entries.get(key) === entry) {
             entry.inFlight = null;
@@ -111,8 +121,13 @@ export function createCloudMachineWakeCoordinator(options?: {
         }
       })();
 
-      entry.inFlight = promise;
-      return promise;
+      entry.inFlight = rawPromise;
+      if (force) {
+        return rawPromise;
+      }
+      return rawPromise.catch((error) => {
+        console.warn('Cloud machine auto-wake failed', { workspaceId, machineId, error });
+      });
     },
     reset: () => {
       for (const entry of entries.values()) {
@@ -125,35 +140,52 @@ export function createCloudMachineWakeCoordinator(options?: {
 
 const sharedWakeCoordinator = createCloudMachineWakeCoordinator();
 
-/**
- * Debounced, non-blocking helper to wake a ready Tonbo cloud machine when a
- * member selects it, opens an existing session on it, or sends a message to it.
- */
+export type EnsureCloudMachineAwakeOptions = {
+  force?: boolean;
+};
+
+/** Debounced, non-blocking wake trigger for ready Tonbo cloud machines. */
 export function useEnsureCloudMachineAwake() {
   const store = useStore();
   const cloudAccountAvailable = usePlatformCapability('cloudAccount');
   const ensureAwakeAction = useCloudAction(cloudOperations.cloudMachines.ensureAwake);
+  const cloudMachinesById = useAtomValue(workspaceCloudMachinesByIdAtom);
+  const realOnlineMachineIds = useRealOnlineMachineIds();
+
+  const cloudAccountAvailableRef = useRef(cloudAccountAvailable);
+  cloudAccountAvailableRef.current = cloudAccountAvailable;
+  const ensureAwakeActionRef = useRef(ensureAwakeAction);
+  ensureAwakeActionRef.current = ensureAwakeAction;
+  const cloudMachinesByIdRef = useRef(cloudMachinesById);
+  cloudMachinesByIdRef.current = cloudMachinesById;
+  const realOnlineMachineIdsRef = useRef(realOnlineMachineIds);
+  realOnlineMachineIdsRef.current = realOnlineMachineIds;
 
   return useCallback(
-    async (machineId: MachineId | string | null | undefined): Promise<void> => {
-      if (!cloudAccountAvailable || !machineId) return;
+    async (
+      machineId: MachineId | string | null | undefined,
+      options?: EnsureCloudMachineAwakeOptions
+    ): Promise<void> => {
+      if (!cloudAccountAvailableRef.current || !machineId) return;
       const workspaceId = store.get(currentWorkspaceIdAtom);
       if (!workspaceId) return;
 
       const typedMachineId = machineId as MachineId;
-      const cloudMachine = store.get(workspaceCloudMachinesByIdAtom).get(typedMachineId);
+      const cloudMachine = cloudMachinesByIdRef.current.get(typedMachineId);
       const isReadyCloudMachine = Boolean(
         cloudMachine && isReadyCloudMachineLifecycle(cloudMachine.lifecycleState)
       );
-      const isRealOnline = store.get(realOnlineMachineIdsAtom).has(typedMachineId);
+      const isRealOnline = realOnlineMachineIdsRef.current.has(typedMachineId);
 
       await sharedWakeCoordinator.ensureAwake({
         workspaceId,
         machineId: typedMachineId,
         isReadyCloudMachine,
+        powerState: cloudMachine?.powerState,
         isRealOnline,
+        force: options?.force,
         requestEnsureAwake: () =>
-          ensureAwakeAction({
+          ensureAwakeActionRef.current({
             workspaceId,
             lodyMachineId: typedMachineId,
           }),
@@ -161,6 +193,43 @@ export function useEnsureCloudMachineAwake() {
         onClearWaking: (id) => store.set(removeWakingCloudMachineIdAtom, id),
       });
     },
-    [cloudAccountAvailable, ensureAwakeAction, store]
+    [store]
   );
+}
+
+/** Wakes a cloud machine only on user intent changes or initial catalog load, never on heartbeat expiry. */
+export function useAutoWakeCloudMachineOnIntent({
+  intentKey,
+  machineId,
+  enabled = true,
+}: {
+  intentKey: string | null | undefined;
+  machineId: MachineId | string | null | undefined;
+  enabled?: boolean;
+}): void {
+  const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
+  const cloudMachinesById = useAtomValue(workspaceCloudMachinesByIdAtom);
+  const typedMachineId = machineId ? (machineId as MachineId) : null;
+  const cloudMachine = typedMachineId ? cloudMachinesById.get(typedMachineId) : undefined;
+  const isReadyCloudMachine = Boolean(
+    cloudMachine && isReadyCloudMachineLifecycle(cloudMachine.lifecycleState)
+  );
+  const lastWokenIntentKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const resolvedKey = enabled && typedMachineId && intentKey ? intentKey : null;
+    if (!resolvedKey) {
+      lastWokenIntentKeyRef.current = null;
+      return;
+    }
+    if (lastWokenIntentKeyRef.current === resolvedKey) {
+      return;
+    }
+    if (!isReadyCloudMachine) {
+      lastWokenIntentKeyRef.current = null;
+      return;
+    }
+    lastWokenIntentKeyRef.current = resolvedKey;
+    void ensureCloudMachineAwake(typedMachineId);
+  }, [enabled, ensureCloudMachineAwake, intentKey, isReadyCloudMachine, typedMachineId]);
 }
