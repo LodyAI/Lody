@@ -260,6 +260,7 @@ export const makeOwnedPersonalDeviceHost = Effect.fnUntraced(function* <E>(
           pending: () => call(raw.members.pending()),
           admission: (...args: Parameters<RawSession['members']['admission']>) =>
             call(raw.members.admission(...args)),
+          previewed: (requestId: string) => raw.members.previewed(requestId),
           read: (...args: Parameters<RawSession['members']['read']>) =>
             call(raw.members.read(...args)),
           reject: (...args: Parameters<RawSession['members']['reject']>) =>

@@ -1504,6 +1504,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
             if (existing) {
               const member = state.members.get(toHex(existing.membershipId.toBytes()));
               if (
+                toHex(existing.membershipId.toBytes()) !== requestId ||
                 !member?.userId.equals(proof.request.userId) ||
                 !existing.encryptionPublicKey.equals(proof.request.encryptionPublicKey)
               )
@@ -1513,6 +1514,8 @@ export const openPersonalSession = Effect.fnUntraced(function* (
             return { device, command: admitMember(proof.request) };
           })
         ),
+      /** Whether this session has previewed a package for the request. */
+      previewed: (requestId: string) => memberPreviews.has(requestId),
       read: (requestId: string) =>
         run(Effect.flatMap(membersPort(), (port) => port.read(memberAccess(), requestId))),
       reject: (requestId: string) =>
