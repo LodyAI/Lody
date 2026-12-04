@@ -213,6 +213,7 @@ export {
   PAIRING_REQUEST_MAX_LIFETIME_MS,
   PAIRING_CLOCK_SKEW_MS,
   PAIRING_MAX_WORKSPACES,
+  PAIRING_MAX_EVIDENCE_BYTES,
   PairingError,
   encodePairingSecret,
   formatPairingString,

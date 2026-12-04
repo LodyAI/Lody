@@ -600,14 +600,13 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
                   const result = yield* session.execute(command);
                   yield* session.acknowledge(result);
                   if (result.outcome !== 'Committed') return { admitted: false, keyPending: true };
-                  device = toHex(command.request.signingPublicKey.toBytes());
+                  device = toHex(command.request.keyBundle.transportPublicKey);
                 } else {
                   const material = yield* session.members.read(requestId);
                   if (material.state !== 'committed') return { admitted: false, keyPending: true };
                   device = toHex(
-                    decodeMemberKeyPackage(
-                      material.keyPackageHex
-                    ).request.signingPublicKey.toBytes()
+                    decodeMemberKeyPackage(material.keyPackageHex).request.keyBundle
+                      .transportPublicKey
                   );
                 }
                 if (!deliveries.has(requestId))
@@ -822,11 +821,7 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
           return {
             release,
             device: toHex(lease.session.binding.device.toBytes()),
-            sign: (row: {
-              signingPublicKey: Uint8Array;
-              encryptionPublicKey: Uint8Array;
-              possessionProof: Uint8Array;
-            }) => run(approval.sign(row)),
+            sign: (row: { possessionEvidence: Uint8Array }) => run(approval.sign(row)),
             settle: (record: Uint8Array, refresh = true) => run(approval.settle(record, refresh)),
             checkpoint: () => run(approval.checkpoint()),
             ingest: (page: Parameters<typeof approval.ingest>[0]) => run(approval.ingest(page)),
@@ -1250,10 +1245,11 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
           (session) =>
             Effect.gen(function* () {
               if (!/^[0-9a-f]{64}$/.test(key)) return yield* fail('invalid-input');
+              // The list names devices by transport key; records name them by deviceId.
               yield* finish(session, {
                 _tag: 'RevokeDevice',
                 confirmedRecoveryOnly: confirmation?.confirmedRecoveryOnly === true,
-                target: Result.getOrThrow(Bytes.signingPublicKey(fromHex(key))),
+                target: yield* session.currentDeviceId(key),
               });
               return undefined;
             }),

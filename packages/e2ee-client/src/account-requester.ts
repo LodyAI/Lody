@@ -176,10 +176,9 @@ const fail = (code: string) => Object.assign(new Error(`e2ee_${code}`), { code }
 
 /** The account-pairing identity of one workspace on this device. */
 export interface AccountPairingIdentity {
-  readonly signingPublicKey: Uint8Array;
-  readonly encryptionPublicKey: Uint8Array;
-  /** Proves possession for `membershipId` (core `prepareDeviceAdmission`). */
-  readonly possessionProof: Uint8Array;
+  /** `possess/v3` evidence for `membershipId` (core `prepareDeviceAdmission`); it names
+   * the device's key bundle, so the request row carries no separate keys. */
+  readonly possessionEvidence: Uint8Array;
   readonly credentialHash: Uint8Array;
 }
 
@@ -248,9 +247,7 @@ export function personalHostAccountPairing(
         (prepared) => {
           const request = decodePersonalRequest(prepared.requestHex);
           return {
-            signingPublicKey: fromHex(request.signingPublicKey),
-            encryptionPublicKey: fromHex(request.encryptionPublicKey),
-            possessionProof: fromHex(request.possessionSignature),
+            possessionEvidence: fromHex(request.possessionEvidence),
             credentialHash: fromHex(request.credentialHash),
           };
         }
@@ -525,9 +522,7 @@ export function makePortableAccountPairingRequester(input: {
               history: checked.history,
             });
             return {
-              signingPublicKey: identity.signingPublicKey,
-              encryptionPublicKey: identity.encryptionPublicKey,
-              possessionProof: identity.possessionProof,
+              possessionEvidence: identity.possessionEvidence,
               credentialHash: identity.credentialHash,
             };
           }),
@@ -679,13 +674,14 @@ const ACCOUNT_METHODS: readonly (keyof AccountPairingMethods)[] = [
 /** One open workspace session of this device, as the account-pairing approver uses
  * it (`accountApproval` of the personal session). */
 export interface AccountPairingApproverSession {
-  readonly binding: { readonly device: { toBytes(): Uint8Array } };
+  readonly binding: {
+    readonly device: { toBytes(): Uint8Array };
+    readonly deviceId: { toBytes(): Uint8Array };
+  };
   readonly accountApproval: {
     sign(row: {
-      signingPublicKey: Uint8Array;
-      encryptionPublicKey: Uint8Array;
-      possessionProof: Uint8Array;
-    }): Effect.Effect<{ requestId: string; record: Uint8Array }, unknown>;
+      possessionEvidence: Uint8Array;
+    }): Effect.Effect<{ requestId: string; record: Uint8Array; evidence: Uint8Array }, unknown>;
     settle(
       record: Uint8Array,
       refresh?: boolean
@@ -854,7 +850,7 @@ export function makePortableAccountPairingApprover(input: {
         workspaceId,
         name: hint.name,
         genesis: fromHex(hint.genesisHash),
-        signingPublicKey: session.binding.device.toBytes(),
+        deviceId: session.binding.deviceId.toBytes(),
         ...(boundary && Result.isSuccess(boundary) ? { checkpoint: boundary.success } : {}),
         ...(batch && approval.ingest ? { batch } : {}),
         ...(approval.ingest

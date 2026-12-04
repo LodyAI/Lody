@@ -2,15 +2,15 @@ import { Effect, Result } from 'effect';
 import { z } from 'zod';
 import {
   Bytes,
-  decodeCbor,
+  decodeMemberEvidence,
   encodeCbor,
   prepareLedgerCommand,
   signVerified,
   verifySignature,
   type CborValue,
   type DeviceSigner,
-  type JoinRequest,
   type LedgerView,
+  type MemberAdmission,
 } from '@lody/e2ee-core/protocol';
 import { sha256 } from '@noble/hashes/sha2.js';
 import type { E2eeMemberOffer } from '@lody/cloud-api';
@@ -109,9 +109,10 @@ export type AutomaticAdmissionRefusal =
 export function verifyAutomaticMemberAdmission(input: {
   view: LedgerView;
   workspaceId: string;
-  approver: Bytes.SigningPublicKey;
+  /** The approving device's deviceId, the signer of the admission record. */
+  approver: Bytes.DeviceId;
   offer: unknown;
-  request: JoinRequest;
+  request: MemberAdmission;
   now: number;
 }): Result.Result<void, AutomaticAdmissionRefusal> {
   const parsed = SignedMemberOfferSchema.safeParse(input.offer);
@@ -167,62 +168,57 @@ export function emailMemberRequestId(workspaceId: string, token: string) {
   ).slice(0, 32);
 }
 
+/** Largest member key package accepted (formats-v1 §18.1). */
+const MAX_KEY_PACKAGE_CHARS = 40960;
 const packageSchema = z
   .object({
-    version: z.literal(1),
-    requestHex: bytes.max(8192),
+    version: z.literal(2),
+    /** Canonical CBOR `join-evidence/v1` evidence (formats-v1 §5.2), at most 16 KiB. */
+    evidenceHex: z.string().regex(/^(?:[0-9a-f]{2}){1,16384}$/),
     credentialHash: hash,
+    /** Ed25519 credential binding under the transport key, until phase 4 moves it to P-384. */
     bindingSignature: z.string().regex(/^[0-9a-f]{128}$/),
   })
   .strict();
 
-/** Decode public proof only. Genuine ledger admission verifies the consent signature. */
+/**
+ * Decode a member key package (formats-v1 §18.1, `version: 2`, one JSON object
+ * without an outer hex layer). The evidence's two signatures are checked against
+ * the bundle it names; the approver still checks genesis, request id and its own
+ * permission, and genuine ledger admission decides.
+ */
 export function decodeMemberKeyPackage(source: string) {
-  if (!bytes.max(24576).safeParse(source).success) throw fail('invalid-input');
-  const value = packageSchema.parse(JSON.parse(new TextDecoder().decode(fromHex(source))));
-  const fields = ok(decodeCbor(fromHex(value.requestHex)));
-  if (!Array.isArray(fields) || fields.length !== 6) throw fail('invalid-input');
-  const request: JoinRequest = {
-    requestId: ok(Bytes.requestId(fields[0])),
-    userId: ok(Bytes.userId(fields[1])),
-    signingPublicKey: ok(Bytes.signingPublicKey(fields[2])),
-    encryptionPublicKey: ok(Bytes.encryptionPublicKey(fields[3])),
-    expiresAt: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).parse(fields[4]),
-    signature: ok(Bytes.signature(fields[5])),
-  };
-  // Canonical bytes only: a re-encoded request must match what was signed and listed.
-  if (toHex(ok(encodeCbor(fields))) !== value.requestHex) throw fail('invalid-input');
-  return { ...value, request };
+  if (typeof source !== 'string' || source.length > MAX_KEY_PACKAGE_CHARS)
+    throw fail('invalid-input');
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(source);
+  } catch {
+    throw fail('invalid-input');
+  }
+  const parsed = packageSchema.safeParse(parsedJson);
+  if (!parsed.success) throw fail('invalid-input');
+  const value = parsed.data;
+  const evidence = fromHex(value.evidenceHex);
+  const decoded = decodeMemberEvidence(evidence);
+  if (Result.isFailure(decoded)) throw fail('invalid-input');
+  const { request, genesis } = decoded.success;
+  if (request.expiresAt === null) throw fail('invalid-input');
+  return { ...value, evidence, genesis, request };
 }
 
-/** The public key package a joining device submits; the inverse of decodeMemberKeyPackage. */
+/** The member key package a joining device submits; the inverse of decodeMemberKeyPackage. */
 export function encodeMemberKeyPackage(input: {
-  request: JoinRequest;
+  evidence: Uint8Array;
   credentialHash: string;
   bindingSignature: Uint8Array;
 }): string {
-  const { request } = input;
-  return toHex(
-    new TextEncoder().encode(
-      JSON.stringify({
-        version: 1,
-        requestHex: toHex(
-          ok(
-            encodeCbor([
-              request.requestId.toBytes(),
-              request.userId.toBytes(),
-              request.signingPublicKey.toBytes(),
-              request.encryptionPublicKey.toBytes(),
-              request.expiresAt,
-              request.signature.toBytes(),
-            ])
-          )
-        ),
-        credentialHash: input.credentialHash,
-        bindingSignature: toHex(input.bindingSignature),
-      })
-    )
-  );
+  return JSON.stringify({
+    version: 2,
+    evidenceHex: toHex(input.evidence),
+    credentialHash: input.credentialHash,
+    bindingSignature: toHex(input.bindingSignature),
+  });
 }
 
 /** The joining device's identity offer for a member invitation on the portable host.

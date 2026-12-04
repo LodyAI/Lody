@@ -15,7 +15,14 @@ import type { DeviceKeySigner } from '../crypto/device-signer';
 import { verifyDeviceP384Sync } from '../crypto/p384';
 import { LedgerError } from './errors';
 import { encodeMachineId } from './machine-id';
-import { domain, keyBundleCbor, kindTag, parseKeyBundle, type DeviceKind } from './records';
+import {
+  domain,
+  keyBundleCbor,
+  kindTag,
+  parseKeyBundle,
+  type DeviceKind,
+  type MemberAdmission,
+} from './records';
 
 /**
  * Off-ledger possession evidence (formats-v1 §5). The joining device signs the
@@ -189,5 +196,41 @@ export function evidenceKeyBundle(evidence: unknown): Result.Result<DeviceKeyBun
       return yield* Result.fail(proofFailure());
     const body = root[0];
     return yield* parseKeyBundle(body[3]!);
+  });
+}
+
+/**
+ * Reads the tag 1 admission fields a member's `join-evidence/v1` names and
+ * checks both of its signatures against that bundle, for a member key package
+ * the approving device received. Self-consistency only: the approver still
+ * checks the genesis, request identity and its own permission before admitting.
+ */
+export function decodeMemberEvidence(evidence: unknown): Result.Result<
+  {
+    readonly genesis: Bytes.GenesisHash;
+    readonly request: MemberAdmission;
+  },
+  LedgerError | NativeSignatureError
+> {
+  return Result.gen(function* () {
+    if (!(evidence instanceof Uint8Array)) return yield* Result.fail(proofFailure());
+    const root = yield* Result.mapError(decodeEvidenceCbor(evidence), () => proofFailure());
+    if (!Array.isArray(root) || root.length !== 3) return yield* Result.fail(proofFailure());
+    const body = root[0];
+    if (!Array.isArray(body) || body.length !== 5) return yield* Result.fail(proofFailure());
+    const expiresAt = body[4];
+    if (expiresAt !== null && (typeof expiresAt !== 'number' || !Number.isSafeInteger(expiresAt)))
+      return yield* Result.fail(proofFailure());
+    const genesis = yield* Result.mapError(Bytes.genesisHash(body[0]), () => proofFailure());
+    const requestId = yield* Result.mapError(Bytes.requestId(body[1]), () => proofFailure());
+    const userId = yield* Result.mapError(Bytes.userId(body[2]), () => proofFailure());
+    const keyBundle = yield* parseKeyBundle(body[3]!);
+    const possessionDigest = possessionDigestOf(evidence);
+    const fields = { genesis, requestId, userId, keyBundle, expiresAt };
+    yield* verifyMemberEvidence(evidence, { ...fields, possessionDigest });
+    return {
+      genesis,
+      request: Object.freeze({ requestId, userId, keyBundle, expiresAt, possessionDigest }),
+    };
   });
 }

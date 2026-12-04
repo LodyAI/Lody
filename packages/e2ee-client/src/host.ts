@@ -11,7 +11,7 @@ import {
   Result,
 } from 'effect';
 import { VerifiedLedger, makeWorkspaceRecovery, memoryRecoveryEpochKeys } from '@lody/e2ee-core';
-import { wipeRecoveryPackage, accountUserId, prepareJoinRequest } from '@lody/e2ee-core/protocol';
+import { wipeRecoveryPackage, accountUserId, prepareMemberJoin } from '@lody/e2ee-core/protocol';
 import type { E2eeMemberOffer } from '@lody/cloud-api';
 import {
   decodeMemberKeyPackage,
@@ -230,6 +230,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
             Layer.succeed(WorkspaceScope, { genesis: p.binding.genesis }),
             Layer.succeed(DeviceIdentity, {
               signer: identity.device,
+              ledgerSigner: identity.ledgerSigner,
               encryptionKeyPair: identity.device.encryption,
             })
           )
@@ -793,7 +794,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
                   )
                     return yield* fail('scope-mismatch');
                   return {
-                    personalSigner: identity.device,
+                    personalSigner: identity.ledgerSigner,
                     ledger: current,
                     fetchCurrentEnvelope: input.fetchCurrentEnvelope,
                     installed: keys,
@@ -818,7 +819,11 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
             });
             const workflow = yield* makeWorkspaceRecovery(plan.workflow);
             return yield* workflow.restoreFromRecovery({
-              personal: { ...identity.device, encryptionPublicKey: identity.device.enc },
+              personal: {
+                ...identity.device,
+                encryptionPublicKey: identity.device.enc,
+                ledgerSigner: identity.ledgerSigner,
+              },
               submitOriginalAsRecovery: plan.submitOriginalAsRecovery,
             });
           })
@@ -961,19 +966,18 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
               identity: Effect.Success<ReturnType<typeof openPreparedIdentity>>
             ) =>
               Effect.gen(function* () {
-                const request = yield* prepareJoinRequest({
+                const joined = yield* prepareMemberJoin({
                   genesis: p.binding.genesis,
                   requestId: Result.getOrThrow(
                     Bytes.requestId(fromHex(pairingOffer.pairingSessionId))
                   ),
                   userId: yield* Effect.fromResult(accountUserId(platform.scope.accountId)),
-                  encryptionPublicKey: identity.device.enc,
                   expiresAt: offer.expiresAt,
-                  signer: identity.device,
+                  signer: identity.ledgerSigner,
                 });
                 // The identity already bound its credential to this request id.
                 return encodeMemberKeyPackage({
-                  request,
+                  evidence: joined.evidence,
                   credentialHash: identity.request.credentialHash,
                   bindingSignature: fromHex(identity.request.bindingSignature),
                 });

@@ -38,8 +38,10 @@ const VERSION = 0;
 const text = new TextEncoder();
 const CHECK_DOMAIN = text.encode('lody-e2ee/pair-check/v1\0');
 const HKDF_SALT = text.encode('lody-e2ee/pair/v1\0');
-const REQUEST_DOMAIN = 'lody-e2ee/pair-request/v1';
-const APPROVAL_DOMAIN = 'lody-e2ee/pair-approval/v1';
+const REQUEST_DOMAIN = 'lody-e2ee/pair-request/v2';
+const APPROVAL_DOMAIN = 'lody-e2ee/pair-approval/v2';
+/** Largest possession evidence one request row carries (formats-v1 §17.1). */
+export const PAIRING_MAX_EVIDENCE_BYTES = 16 * 1024;
 
 const isBytes = (value: unknown, size?: number): value is Uint8Array =>
   value instanceof Uint8Array && (size === undefined || value.length === size);
@@ -165,12 +167,14 @@ export function disposePairingKeys(keys: PairingKeys) {
   keys.approvalKey.fill(0);
 }
 
-/** One workspace in a pairing request: the new device's keys and proofs for that genesis. */
+/**
+ * One workspace in a pairing request (formats-v1 §17.1): the new device's
+ * `possess/v3` evidence, which carries its key bundle and the membership it
+ * names (unconfirmed until admission verifies it), and its credential hash.
+ */
 export interface PairingRequestRow {
   readonly genesis: Uint8Array;
-  readonly signingPublicKey: Uint8Array;
-  readonly encryptionPublicKey: Uint8Array;
-  readonly possessionProof: Uint8Array;
+  readonly possessionEvidence: Uint8Array;
   readonly credentialHash: Uint8Array;
 }
 /** The account-scoped request a new device submits. Every field is covered by its tag. */
@@ -185,16 +189,25 @@ export interface PairingRequest {
   readonly expiresAt: number;
   readonly rows: readonly PairingRequestRow[];
 }
-/** One approved workspace: the admission record and snapshot invitation the approver published. */
+/**
+ * One approved workspace: the v2 record hash of the tag 4 admission the
+ * approver appended, and the digest of the snapshot invitation it published
+ * (a fixed placeholder when the device joins from history). The invitation
+ * digest stays until snapshot invitations are retired in phase 5.
+ */
 export interface PairingApprovalRow {
   readonly genesis: Uint8Array;
   readonly admissionRecordHash: Uint8Array;
   readonly invitationDigest: Uint8Array;
 }
-/** What an approver's tag binds for the new device. */
+/**
+ * What an approver's tag binds for the new device. `approverDeviceId` is the
+ * approving device's deviceId in the first workspace after sorting by genesis;
+ * each row's admission record names its own signer.
+ */
 export interface PairingApproval {
   readonly requestDigest: Uint8Array;
-  readonly approverSigningPublicKey: Uint8Array;
+  readonly approverDeviceId: Uint8Array;
   readonly rows: readonly PairingApprovalRow[];
 }
 
@@ -238,12 +251,10 @@ export function encodePairingRequest(
     rows.some(
       (row) =>
         !isBytes(row.genesis, 32) ||
-        !isBytes(row.signingPublicKey, 32) ||
-        !isBytes(row.encryptionPublicKey, 1216) ||
         !isBytes(row.credentialHash, 32) ||
-        !isBytes(row.possessionProof) ||
-        row.possessionProof.length === 0 ||
-        row.possessionProof.length > 1024
+        !isBytes(row.possessionEvidence) ||
+        row.possessionEvidence.length === 0 ||
+        row.possessionEvidence.length > PAIRING_MAX_EVIDENCE_BYTES
     )
   )
     return fail('invalid-input');
@@ -255,13 +266,7 @@ export function encodePairingRequest(
       request.direction,
       request.deviceName,
       request.expiresAt,
-      rows.map((row) => [
-        row.genesis,
-        row.signingPublicKey,
-        row.encryptionPublicKey,
-        row.possessionProof,
-        row.credentialHash,
-      ]),
+      rows.map((row) => [row.genesis, row.possessionEvidence, row.credentialHash]),
     ])
   );
 }
@@ -280,7 +285,7 @@ export function encodePairingApproval(
     rows.length === 0 ||
     rows.length > MAX_ROWS ||
     !isBytes(approval.requestDigest, 32) ||
-    !isBytes(approval.approverSigningPublicKey, 32) ||
+    !isBytes(approval.approverDeviceId, 32) ||
     rows.some(
       (row) =>
         !isBytes(row.genesis, 32) ||
@@ -293,14 +298,14 @@ export function encodePairingApproval(
     encode([
       APPROVAL_DOMAIN,
       approval.requestDigest,
-      approval.approverSigningPublicKey,
+      approval.approverDeviceId,
       rows.map((row) => [row.genesis, row.admissionRecordHash, row.invitationDigest]),
     ])
   );
 }
 
-/** Upper bound checked before any decoding; a full 256-row request stays far below it. */
-const MAX_ENCODED_BYTES = 1024 * 1024;
+/** Upper bound checked before any decoding: 64 rows of 16 KiB evidence fit (formats-v1 §17.1). */
+const MAX_ENCODED_BYTES = 2 * 1024 * 1024;
 /** Decode bounded bytes and accept them only if they are exactly the canonical
  * encoding of what they decode to. Anything else fails with `invalid-input`. */
 function decodeCanonical<A>(
@@ -342,16 +347,9 @@ export const decodePairingRequest = (bytes: Uint8Array) =>
         deviceName,
         expiresAt,
         rows: (rows as unknown[]).map((row) => {
-          if (!Array.isArray(row) || row.length !== 5) throw new Error('row');
-          const [genesis, signingPublicKey, encryptionPublicKey, possessionProof, credentialHash] =
-            row;
-          return {
-            genesis,
-            signingPublicKey,
-            encryptionPublicKey,
-            possessionProof,
-            credentialHash,
-          };
+          if (!Array.isArray(row) || row.length !== 3) throw new Error('row');
+          const [genesis, possessionEvidence, credentialHash] = row;
+          return { genesis, possessionEvidence, credentialHash };
         }),
       };
     },
@@ -365,10 +363,10 @@ export const decodePairingApproval = (bytes: Uint8Array) =>
     (value) => {
       const fields = tuple(value, APPROVAL_DOMAIN, 4);
       if (!fields || !Array.isArray(fields[3])) return undefined;
-      const [, requestDigest, approverSigningPublicKey, rows] = fields;
+      const [, requestDigest, approverDeviceId, rows] = fields;
       return {
         requestDigest,
-        approverSigningPublicKey,
+        approverDeviceId,
         rows: (rows as unknown[]).map((row) => {
           if (!Array.isArray(row) || row.length !== 3) throw new Error('row');
           const [genesis, admissionRecordHash, invitationDigest] = row;

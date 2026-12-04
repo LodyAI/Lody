@@ -3,8 +3,10 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { importBrowserDevice } from '@lody/e2ee-core/adapters/browser-crypto';
 import {
   Bytes,
+  makeDeviceKeySigner,
   prepareDeviceAdmission,
   signDeviceCredentialBinding,
+  type DeviceKeySigner,
 } from '@lody/e2ee-core/protocol';
 import {
   CLIENT_IDENTITY_PURPOSES,
@@ -24,7 +26,7 @@ import {
   verifyPersonalRequest,
   type PersonalPairingOffer,
 } from './pairing';
-import { clientDeviceId, credentialPacket, openCredentialPacket } from './identity';
+import { credentialPacket, openCredentialPacket } from './identity';
 import { fail } from './errors';
 import { fromHex, toHex } from './bytes';
 
@@ -108,13 +110,12 @@ export const openPreparedIdentity = Effect.fnUntraced(function* (
       );
     }
     const [signatureSeed, transportSeed, encryptionSeed, credentialPacketBody] = bodies;
-    const deviceId = yield* Effect.fromResult(
-      clientDeviceId({ signatureSeed, encryptionSeed, transportSeed })
-    );
     const device = yield* importBrowserDevice({
       signingPrivate: transportSeed,
       encryptionPrivate: encryptionSeed,
     });
+    // Holds its own seed copy until the caller's Scope closes.
+    const ledgerSigner = yield* openLedgerSigner(signatureSeed, device);
     const credential = yield* Effect.acquireRelease(
       Effect.sync(() =>
         openCredentialPacket(prepared.binding, prepared.offer, credentialPacketBody)
@@ -123,14 +124,15 @@ export const openPreparedIdentity = Effect.fnUntraced(function* (
     );
     if (
       !device.publicKey.equals(prepared.binding.device) ||
-      !deviceId.equals(prepared.binding.deviceId) ||
+      toHex(ledgerSigner.deviceId) !== toHex(prepared.binding.deviceId.toBytes()) ||
+      toHex(ledgerSigner.deviceId) !== request.deviceId ||
       toHex(device.publicKey.toBytes()) !== request.signingPublicKey ||
       toHex(device.enc.toBytes()) !== request.encryptionPublicKey ||
       toHex(sha256(credential)) !== request.credentialHash
     )
       return yield* fail('corrupt');
     for (const body of bodies) body.fill(0);
-    return { device, credential, request };
+    return { device, ledgerSigner, credential, request };
   }
 });
 const saveWrappers = Effect.fnUntraced(function* (
@@ -187,9 +189,24 @@ const advanceReady = Effect.fnUntraced(function* (
   return undefined;
 });
 
+/** Opens the scoped post-quantum ledger signer of a client identity from its seed. */
+export const openLedgerSigner = (
+  signatureSeed: Uint8Array,
+  device: import('@lody/e2ee-core/adapters/browser-crypto').BrowserDevice
+) =>
+  makeDeviceKeySigner({
+    signatureSeed,
+    encryptionPublicKey: device.enc.toBytes(),
+    transportPublicKey: device.publicKey.toBytes(),
+  }).pipe(
+    Effect.mapError((cause) =>
+      cause._tag === 'NativeSignatureError' ? fail('keys-unavailable', cause) : fail('corrupt', cause)
+    )
+  );
 const signRequest = Effect.fnUntraced(function* (
   offer: PersonalPairingOffer,
   device: import('@lody/e2ee-core/adapters/browser-crypto').BrowserDevice,
+  ledgerSigner: DeviceKeySigner,
   credential: Uint8Array,
   protection: 'web-crypto' | 'os-keystore'
 ) {
@@ -197,9 +214,8 @@ const signRequest = Effect.fnUntraced(function* (
   const proof = yield* prepareDeviceAdmission({
     genesis,
     membershipId: Result.getOrThrow(Bytes.membershipId(fromHex(offer.membershipId))),
-    encryptionPublicKey: device.enc,
     kind: 'personal',
-    signer: device,
+    signer: ledgerSigner,
   });
   const credentialHash = sha256(credential);
   const bound = yield* signDeviceCredentialBinding({
@@ -212,10 +228,11 @@ const signRequest = Effect.fnUntraced(function* (
   return toHex(
     encode({
       ...offer,
+      deviceId: toHex(ledgerSigner.deviceId),
       signingPublicKey: toHex(device.publicKey.toBytes()),
       encryptionPublicKey: toHex(device.enc.toBytes()),
       credentialHash: toHex(credentialHash),
-      possessionSignature: toHex(proof.possessionSignature.toBytes()),
+      possessionEvidence: toHex(proof.evidence),
       bindingSignature: toHex(bound.toBytes()),
       protection,
     })
@@ -436,6 +453,7 @@ export const preparePersonalIdentityWithOpened = Effect.fnUntraced(function* (
             const requestHex = yield* signRequest(
               offer,
               identity.device,
+              identity.ledgerSigner,
               identity.credential,
               platform.protection
             );
@@ -474,20 +492,24 @@ export const preparePersonalIdentityWithOpened = Effect.fnUntraced(function* (
           (body) => Effect.sync(() => body.fill(0))
         );
         {
-          const deviceId = yield* Effect.fromResult(
-            clientDeviceId({ signatureSeed, encryptionSeed: encryption, transportSeed: signing })
-          );
           const device = yield* importBrowserDevice({
             signingPrivate: signing,
             encryptionPrivate: encryption,
           });
+          const ledgerSigner = yield* openLedgerSigner(signatureSeed, device);
           const binding: ClientCustodyBinding = {
             ...scope,
             device: device.publicKey,
-            deviceId,
+            deviceId: Result.getOrThrow(Bytes.deviceId(ledgerSigner.deviceId)),
             installationId: toHex(crypto.getRandomValues(new Uint8Array(32))),
           };
-          const requestHex = yield* signRequest(offer, device, credential, platform.protection);
+          const requestHex = yield* signRequest(
+            offer,
+            device,
+            ledgerSigner,
+            credential,
+            platform.protection
+          );
           const prepared: PreparedPersonalIdentity = {
             binding,
             offer,

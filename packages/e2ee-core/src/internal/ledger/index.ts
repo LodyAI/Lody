@@ -20,6 +20,7 @@ export {
   verifyMemberEvidence,
   verifyDeviceEvidence,
   evidenceKeyBundle,
+  decodeMemberEvidence,
   JOIN_EVIDENCE_DOMAIN,
   DEVICE_EVIDENCE_DOMAIN,
   type MemberEvidenceFields,

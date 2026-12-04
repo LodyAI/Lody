@@ -3,6 +3,7 @@ import { Result } from 'effect';
 import { describe, expect, it } from 'vitest';
 import vector from './pairing-vector.json';
 import {
+  PAIRING_MAX_EVIDENCE_BYTES,
   PAIRING_MAX_WORKSPACES,
   PAIRING_REQUEST_MAX_LIFETIME_MS,
   checkPairingRequestLifetime,
@@ -45,23 +46,19 @@ const request = (lookupId: Uint8Array): PairingRequest => ({
   rows: [
     {
       genesis: fill(0x11),
-      signingPublicKey: fill(0x12),
-      encryptionPublicKey: fill(0x13, 1216),
-      possessionProof: fill(0x14, 64),
+      possessionEvidence: fill(0x14, 7200),
       credentialHash: fill(0x15),
     },
     {
       genesis: fill(0x22),
-      signingPublicKey: fill(0x23),
-      encryptionPublicKey: fill(0x24, 1216),
-      possessionProof: fill(0x25, 64),
+      possessionEvidence: fill(0x25, 7200),
       credentialHash: fill(0x26),
     },
   ],
 });
 const approval = (requestDigest: Uint8Array): PairingApproval => ({
   requestDigest,
-  approverSigningPublicKey: fill(0x33),
+  approverDeviceId: fill(0x33),
   rows: [
     { genesis: fill(0x22), admissionRecordHash: fill(0x27), invitationDigest: fill(0x28) },
     { genesis: fill(0x11), admissionRecordHash: fill(0x16), invitationDigest: fill(0x17) },
@@ -145,14 +142,15 @@ describe('pairing keys and tags', () => {
     expect(Result.isSuccess(verifyPairingRequestTag(keys, original, tag))).toBe(true);
   });
 
-  it('rejects any change to keys, rows, name, expiry, direction or account as tampering', () => {
+  it('rejects any change to evidence, rows, name, expiry, direction or account as tampering', () => {
     const keys = ok(derivePairingKeys(secret));
     const original = request(keys.lookupId);
     const tag = ok(pairingRequestTag(keys, original));
     const [first, second] = original.rows;
     for (const changed of [
-      { ...original, rows: [{ ...first!, signingPublicKey: fill(0x99) }, second!] },
-      { ...original, rows: [first!, { ...second!, encryptionPublicKey: fill(0x99, 1216) }] },
+      // The evidence carries the device's keys: swapping it substitutes keys.
+      { ...original, rows: [{ ...first!, possessionEvidence: fill(0x99, 7200) }, second!] },
+      { ...original, rows: [first!, { ...second!, credentialHash: fill(0x99) }] },
       { ...original, rows: [first!] },
       { ...original, deviceName: 'Attacker laptop' },
       { ...original, expiresAt: original.expiresAt + 1 },
@@ -177,9 +175,8 @@ describe('pairing keys and tags', () => {
       genesis: new Uint8Array(32)
         .fill(0)
         .map((_, at) => (at === 0 ? index >> 8 : at === 1 ? index & 255 : 7)),
-      signingPublicKey: fill(0x12),
-      encryptionPublicKey: fill(0x13, 1216),
-      possessionProof: fill(0x14, 64),
+      // A maximum-size evidence on every row: 64 rows still fit the 2 MiB bound.
+      possessionEvidence: fill(0x14, PAIRING_MAX_EVIDENCE_BYTES),
       credentialHash: fill(0x15),
     });
     const rows = (count: number) => Array.from({ length: count }, (_, index) => row(index));
@@ -231,7 +228,7 @@ describe('pairing keys and tags', () => {
     expect(hex(tag)).toBe(vector.approvalTag);
     expect(Result.isSuccess(verifyPairingApprovalTag(keys, original, tag))).toBe(true);
     for (const changed of [
-      { ...original, approverSigningPublicKey: fill(0x34) },
+      { ...original, approverDeviceId: fill(0x34) },
       { ...original, requestDigest: fill(0x35) },
       { ...original, rows: original.rows.slice(0, 1) },
     ])
@@ -287,7 +284,7 @@ describe('pairing decoding', () => {
   it('refuses non-canonical, foreign, oversized and malformed bytes', () => {
     const decoded = ok(decodePairingRequest(bytes(vector.requestBytes)));
     const tuple = (rows: unknown[]) => [
-      'lody-e2ee/pair-request/v1',
+      'lody-e2ee/pair-request/v2',
       decoded.account,
       decoded.lookupId,
       decoded.direction,
@@ -297,9 +294,7 @@ describe('pairing decoding', () => {
     ];
     const asRows = decoded.rows.map((row) => [
       row.genesis,
-      row.signingPublicKey,
-      row.encryptionPublicKey,
-      row.possessionProof,
+      row.possessionEvidence,
       row.credentialHash,
     ]);
     for (const malformed of [
@@ -308,10 +303,10 @@ describe('pairing decoding', () => {
       // Rows out of order are not the canonical encoding.
       encode(tuple([...asRows].reverse())),
       encode(tuple([asRows[0], asRows[0]])),
-      encode(['lody-e2ee/pair-approval/v1', ...tuple(asRows).slice(1)]),
+      encode(['lody-e2ee/pair-approval/v2', ...tuple(asRows).slice(1)]),
       encode(tuple(asRows).slice(0, 6)),
       encode({ request: tuple(asRows) }),
-      new Uint8Array(1024 * 1024 + 1),
+      new Uint8Array(2 * 1024 * 1024 + 1),
     ])
       expect(failure(decodePairingRequest(malformed))).toMatchObject({ code: 'invalid-input' });
     // An approval is never accepted as a request, nor the reverse.
