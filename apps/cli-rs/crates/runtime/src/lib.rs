@@ -2489,4 +2489,35 @@ impl ApplicationService for DaemonRuntime {
             rt.block_on(self.shutdown());
         }
     }
+
+    fn acp_binary_status(
+        &self,
+        caller: &VerifiedPrincipal,
+        agent_type: &str,
+    ) -> PortResult<lody_ports::AcpBinaryStatus> {
+        if matches!(caller, VerifiedPrincipal::AgentSession { .. }) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "agent session principal cannot query host ACP binaries",
+            ));
+        }
+        self.deps.artifacts.acp_binary_status(agent_type)
+    }
+
+    fn install_acp_binary(
+        &self,
+        caller: &VerifiedPrincipal,
+        agent_type: &str,
+        on_progress: &(dyn Fn(lody_ports::AcpBinaryProgress) + Send + Sync),
+    ) -> PortResult<lody_ports::AcpBinaryInstallOutcome> {
+        if matches!(caller, VerifiedPrincipal::AgentSession { .. }) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "agent session principal cannot install host ACP binaries",
+            ));
+        }
+        self.deps
+            .artifacts
+            .acp_binary_install(agent_type, on_progress)
+    }
 }

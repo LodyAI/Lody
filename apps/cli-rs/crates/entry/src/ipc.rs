@@ -1,16 +1,19 @@
+use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures_core::Stream;
 use lody_app::{
-    AppCommand, AppQuery, AppResponse, ApplicationService, BranchListQuery, BrowseDirectoryQuery,
-    CustomCommandSpec, HistoryBlock, HistoryTurnRecord, LocalMachineRegistration, LocalProjectId,
-    PermissionDecision, PortError, PortErrorKind, PortResult, SessionId, TurnId,
-    TurnTerminalOutcome, UserId, VerifiedPrincipal, WorkspaceId,
+    AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus, AppCommand, AppQuery, AppResponse,
+    ApplicationService, BranchListQuery, BrowseDirectoryQuery, CustomCommandSpec, HistoryBlock,
+    HistoryTurnRecord, LocalMachineRegistration, LocalProjectId, PermissionDecision, PortError,
+    PortErrorKind, PortResult, SessionId, TurnId, TurnTerminalOutcome, UserId, VerifiedPrincipal,
+    WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
@@ -19,9 +22,11 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 
 pub const IPC_TOKEN_HEADER: &str = "x-lody-local-token";
 pub const LOCAL_CONTROL_HEADER: &str = "x-lody-local-control";
@@ -209,6 +214,122 @@ fn wants_ndjson(headers: &HeaderMap) -> bool {
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_ascii_lowercase().contains("application/x-ndjson"))
         .unwrap_or(false)
+}
+
+struct NdjsonChannelStream {
+    rx: mpsc::UnboundedReceiver<Result<String, io::Error>>,
+}
+
+impl Stream for NdjsonChannelStream {
+    type Item = Result<String, io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+fn format_acp_binary_status_response(machine_id: &str, st: &AcpBinaryStatus) -> Value {
+    let mut obj = Map::new();
+    obj.insert(
+        "type".to_string(),
+        json!("machine/acp-binary-status_response"),
+    );
+    obj.insert("machineId".to_string(), json!(machine_id));
+    obj.insert("agentType".to_string(), json!(st.agent_type));
+    obj.insert("success".to_string(), json!(st.error.is_none()));
+    obj.insert("status".to_string(), json!(st.status));
+    if let Some(v) = &st.command {
+        obj.insert("command".to_string(), json!(v));
+    }
+    if let Some(v) = &st.install_path {
+        obj.insert("installPath".to_string(), json!(v));
+    }
+    if let Some(v) = &st.platform_arch {
+        obj.insert("platformArch".to_string(), json!(v));
+    }
+    if let Some(v) = &st.version {
+        obj.insert("version".to_string(), json!(v));
+    }
+    if let Some(v) = &st.current {
+        obj.insert("current".to_string(), json!(v));
+    }
+    if let Some(v) = &st.required {
+        obj.insert("required".to_string(), json!(v));
+    }
+    if let Some(v) = &st.error {
+        obj.insert("error".to_string(), json!(v));
+    }
+    Value::Object(obj)
+}
+
+fn format_acp_binary_progress_response(machine_id: &str, prog: &AcpBinaryProgress) -> Value {
+    let mut obj = Map::new();
+    obj.insert("type".to_string(), json!("machine/acp-binary-progress"));
+    obj.insert("machineId".to_string(), json!(machine_id));
+    obj.insert("agentType".to_string(), json!(prog.agent_type));
+    obj.insert("status".to_string(), json!(prog.status));
+    if let Some(v) = prog.downloaded_bytes {
+        obj.insert("downloadedBytes".to_string(), json!(v));
+    }
+    if let Some(v) = prog.total_bytes {
+        obj.insert("totalBytes".to_string(), json!(v));
+    }
+    if let Some(v) = prog.percent {
+        obj.insert("percent".to_string(), json!(v));
+    }
+    if let Some(v) = &prog.platform_arch {
+        obj.insert("platformArch".to_string(), json!(v));
+    }
+    if let Some(v) = &prog.version {
+        obj.insert("version".to_string(), json!(v));
+    }
+    if let Some(v) = &prog.current {
+        obj.insert("current".to_string(), json!(v));
+    }
+    if let Some(v) = &prog.required {
+        obj.insert("required".to_string(), json!(v));
+    }
+    if let Some(v) = &prog.command {
+        obj.insert("command".to_string(), json!(v));
+    }
+    if let Some(v) = &prog.error {
+        obj.insert("error".to_string(), json!(v));
+    }
+    Value::Object(obj)
+}
+
+fn format_acp_binary_install_response(machine_id: &str, out: &AcpBinaryInstallOutcome) -> Value {
+    let mut obj = Map::new();
+    obj.insert(
+        "type".to_string(),
+        json!("machine/acp-binary-install_response"),
+    );
+    obj.insert("machineId".to_string(), json!(machine_id));
+    obj.insert("agentType".to_string(), json!(out.agent_type));
+    obj.insert("success".to_string(), json!(out.success));
+    if let Some(v) = &out.command {
+        obj.insert("command".to_string(), json!(v));
+    }
+    if let Some(v) = &out.install_path {
+        obj.insert("installPath".to_string(), json!(v));
+    }
+    if let Some(v) = &out.version {
+        obj.insert("version".to_string(), json!(v));
+    }
+    if let Some(v) = &out.error {
+        obj.insert("error".to_string(), json!(v));
+    }
+    Value::Object(obj)
+}
+
+fn send_ndjson_response_frame(tx: &mpsc::UnboundedSender<Result<String, io::Error>>, resp: &Value) {
+    if let Ok(mut line) = serde_json::to_string(&json!({
+        "kind": "response",
+        "response": resp,
+    })) {
+        line.push('\n');
+        let _ = tx.send(Ok(line));
+    }
 }
 
 fn session_control_ok(headers: &HeaderMap, responses: &[Value]) -> axum::response::Response {
@@ -1565,6 +1686,144 @@ async fn handle_session_control(
                 "success": true,
             })],
         ),
+        "machine/dsh-providers" => session_control_ok(
+            &headers,
+            &[json!({
+                "type": "machine/dsh-providers_response",
+                "providers": [],
+            })],
+        ),
+        "machine/provider-rate-limits-refresh" => {
+            let config_id = payload
+                .get("configId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            session_control_ok(
+                &headers,
+                &[json!({
+                    "type": "machine/provider-rate-limits-refresh_response",
+                    "machineId": st.machine_id,
+                    "configId": config_id,
+                    "success": true,
+                })],
+            )
+        }
+        "machine/acp-binary-status" => {
+            let agent_type = payload
+                .get("agentType")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if agent_type.is_empty() {
+                return session_control_err(&headers, "missing agentType");
+            }
+            let agent_for_task = agent_type.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                service.acp_binary_status(&caller, &agent_for_task)
+            })
+            .await;
+            match res {
+                Ok(Ok(status)) => session_control_ok(
+                    &headers,
+                    &[format_acp_binary_status_response(&st.machine_id, &status)],
+                ),
+                Ok(Err(e)) => session_control_ok(
+                    &headers,
+                    &[json!({
+                        "type": "machine/acp-binary-status_response",
+                        "machineId": st.machine_id,
+                        "agentType": agent_type,
+                        "success": false,
+                        "status": "not-installed",
+                        "error": e.to_string(),
+                    })],
+                ),
+                Err(e) => session_control_err(&headers, &e.to_string()),
+            }
+        }
+        "machine/acp-binary-install" => {
+            let agent_type = payload
+                .get("agentType")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if agent_type.is_empty() {
+                return session_control_err(&headers, "missing agentType");
+            }
+            let machine_id = st.machine_id.clone();
+            if wants_ndjson(&headers) {
+                let (tx, rx) = mpsc::unbounded_channel::<Result<String, io::Error>>();
+                tokio::task::spawn_blocking(move || {
+                    let tx_progress = tx.clone();
+                    let mid_progress = machine_id.clone();
+                    let progress_cb = move |prog: AcpBinaryProgress| {
+                        let val = format_acp_binary_progress_response(&mid_progress, &prog);
+                        send_ndjson_response_frame(&tx_progress, &val);
+                    };
+                    match service.install_acp_binary(&caller, &agent_type, &progress_cb) {
+                        Ok(outcome) => {
+                            let val = format_acp_binary_install_response(&machine_id, &outcome);
+                            send_ndjson_response_frame(&tx, &val);
+                            let _ = tx.send(Ok("{\"kind\":\"complete\"}\n".to_string()));
+                        }
+                        Err(err) => {
+                            let val = json!({
+                                "type": "machine/acp-binary-install_response",
+                                "machineId": machine_id,
+                                "agentType": agent_type,
+                                "success": false,
+                                "error": err.to_string(),
+                            });
+                            send_ndjson_response_frame(&tx, &val);
+                            let _ = tx.send(Ok("{\"kind\":\"complete\"}\n".to_string()));
+                        }
+                    }
+                });
+                (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, "application/x-ndjson"),
+                        (header::CACHE_CONTROL, "no-store"),
+                    ],
+                    Body::from_stream(NdjsonChannelStream { rx }),
+                )
+                    .into_response()
+            } else {
+                let collected = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+                let collected_cb = Arc::clone(&collected);
+                let mid_cb = machine_id.clone();
+                let agent_for_task = agent_type.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    let progress_cb = move |prog: AcpBinaryProgress| {
+                        let val = format_acp_binary_progress_response(&mid_cb, &prog);
+                        collected_cb.lock().expect("progress lock").push(val);
+                    };
+                    service.install_acp_binary(&caller, &agent_for_task, &progress_cb)
+                })
+                .await;
+                let mut responses = std::mem::take(&mut *collected.lock().expect("progress lock"));
+                match res {
+                    Ok(Ok(outcome)) => {
+                        responses.push(format_acp_binary_install_response(&machine_id, &outcome));
+                        session_control_ok(&headers, &responses)
+                    }
+                    Ok(Err(err)) => {
+                        responses.push(json!({
+                            "type": "machine/acp-binary-install_response",
+                            "machineId": machine_id,
+                            "agentType": agent_type,
+                            "success": false,
+                            "error": err.to_string(),
+                        }));
+                        session_control_ok(&headers, &responses)
+                    }
+                    Err(e) => session_control_err(&headers, &e.to_string()),
+                }
+            }
+        }
         "session/turn_diff" => {
             let turn_id = TurnId(
                 payload

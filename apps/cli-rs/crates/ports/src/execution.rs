@@ -28,9 +28,76 @@ pub struct InstalledArtifact {
     pub sha256_hex: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpBinaryStatus {
+    pub agent_type: String,
+    pub status: String,
+    pub command: Option<String>,
+    pub install_path: Option<String>,
+    pub platform_arch: Option<String>,
+    pub version: Option<String>,
+    pub current: Option<String>,
+    pub required: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpBinaryProgress {
+    pub agent_type: String,
+    pub status: String,
+    pub downloaded_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
+    pub percent: Option<u8>,
+    pub platform_arch: Option<String>,
+    pub version: Option<String>,
+    pub current: Option<String>,
+    pub required: Option<String>,
+    pub command: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpBinaryInstallOutcome {
+    pub agent_type: String,
+    pub success: bool,
+    pub command: Option<String>,
+    pub install_path: Option<String>,
+    pub version: Option<String>,
+    pub error: Option<String>,
+}
+
 pub trait ArtifactRegistryPort: Send + Sync {
     fn source(&self) -> &ManagedArtifactSource;
     fn ensure_installed(&self, artifact_id: &str, version: &str) -> PortResult<InstalledArtifact>;
+
+    fn acp_binary_status(&self, agent_type: &str) -> PortResult<AcpBinaryStatus> {
+        Ok(AcpBinaryStatus {
+            agent_type: agent_type.to_string(),
+            status: "not-installed".to_string(),
+            command: None,
+            install_path: None,
+            platform_arch: None,
+            version: None,
+            current: None,
+            required: None,
+            error: Some("managed runtime artifacts unavailable".to_string()),
+        })
+    }
+
+    fn acp_binary_install(
+        &self,
+        agent_type: &str,
+        _on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+    ) -> PortResult<AcpBinaryInstallOutcome> {
+        Ok(AcpBinaryInstallOutcome {
+            agent_type: agent_type.to_string(),
+            success: false,
+            command: None,
+            install_path: None,
+            version: None,
+            error: Some("managed runtime artifacts unavailable".to_string()),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

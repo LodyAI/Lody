@@ -1,24 +1,24 @@
 #![forbid(unsafe_code)]
 
 pub use lody_ports::{
-    AnchorSyncStatus, AutomationActivityCursor, AutomationActivityPage,
-    AutomationRegistrationInput, AutomationRunInput, AutomationWaitRecord, BackendProfile,
-    BranchListPage, BranchListQuery, BrowseDirectoryEntry, BrowseDirectoryPage,
-    BrowseDirectoryQuery, BrowseEntryHints, BrowseRootsInfo, CapabilitySet, CheckoutBranchOutcome,
-    CustomCommandSpec, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
-    DelegatedResultRecord, DiffCaptureScope, DiffFileEntry, DirectoryChildEntry, DirectoryListPage,
-    EntitlementStatus, FileSearchResult, HistoryBlock, HistoryTurnRecord, InboxCategory,
-    LocalMachineRegistration, LocalProjectGitSummary, LocalProjectId, LocalProjectRecord,
-    MAX_SCHEDULE_PROMPT_BYTES, MachineId, MachineIdentityRestoreOutcome, McpEnvVar, McpHttpHeader,
-    McpServerMount, McpServerTransport, PendingInboxInputSummary, PermissionDecision,
-    PlatformCapability, PortError, PortErrorKind, PortResult, PreparedProjectAdd,
-    PreviewCandidateRecord, ProfileId, ProjectFileReadResult, ProjectSkillEntry,
-    ProjectSkillGroupEntry, ProjectSkillsListing, ScannedFileEntry, ScannedFileIndex,
-    ScheduleEditPatch, ScheduleProposalOutcome, ScheduleRecord, SessionId, SessionMetaSnapshot,
-    SteerVerdict, StorageLeaseMode, TERMINAL_MAX_PER_SESSION, TerminalAttachReplay,
-    TerminalEventSink, TerminalOpenOutcome, TerminalOutboundEvent, TerminalSnapshot,
-    TurnDiffSummary, TurnId, TurnTerminalOutcome, UserId, VerifiedPrincipal, WorkspaceId,
-    WorkspaceSecurityMode,
+    AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus, AnchorSyncStatus,
+    AutomationActivityCursor, AutomationActivityPage, AutomationRegistrationInput,
+    AutomationRunInput, AutomationWaitRecord, BackendProfile, BranchListPage, BranchListQuery,
+    BrowseDirectoryEntry, BrowseDirectoryPage, BrowseDirectoryQuery, BrowseEntryHints,
+    BrowseRootsInfo, CapabilitySet, CheckoutBranchOutcome, CustomCommandSpec, DataPlaneDelta,
+    DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult, DelegatedResultRecord, DiffCaptureScope,
+    DiffFileEntry, DirectoryChildEntry, DirectoryListPage, EntitlementStatus, FileSearchResult,
+    HistoryBlock, HistoryTurnRecord, InboxCategory, LocalMachineRegistration,
+    LocalProjectGitSummary, LocalProjectId, LocalProjectRecord, MAX_SCHEDULE_PROMPT_BYTES,
+    MachineId, MachineIdentityRestoreOutcome, McpEnvVar, McpHttpHeader, McpServerMount,
+    McpServerTransport, PendingInboxInputSummary, PermissionDecision, PlatformCapability,
+    PortError, PortErrorKind, PortResult, PreparedProjectAdd, PreviewCandidateRecord, ProfileId,
+    ProjectFileReadResult, ProjectSkillEntry, ProjectSkillGroupEntry, ProjectSkillsListing,
+    ScannedFileEntry, ScannedFileIndex, ScheduleEditPatch, ScheduleProposalOutcome, ScheduleRecord,
+    SessionId, SessionMetaSnapshot, SteerVerdict, StorageLeaseMode, TERMINAL_MAX_PER_SESSION,
+    TerminalAttachReplay, TerminalEventSink, TerminalOpenOutcome, TerminalOutboundEvent,
+    TerminalSnapshot, TurnDiffSummary, TurnId, TurnTerminalOutcome, UserId, VerifiedPrincipal,
+    WorkspaceId, WorkspaceSecurityMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -774,4 +774,36 @@ pub trait ApplicationService: Send + Sync {
     fn register_terminal_sink(&self, _sink_id: u64, _sink: Arc<dyn TerminalEventSink>) {}
     fn unregister_terminal_sink(&self, _sink_id: u64) {}
     fn drain_for_shutdown(&self) {}
+    fn acp_binary_status(
+        &self,
+        _caller: &VerifiedPrincipal,
+        agent_type: &str,
+    ) -> PortResult<AcpBinaryStatus> {
+        Ok(AcpBinaryStatus {
+            agent_type: agent_type.to_string(),
+            status: "not-installed".to_string(),
+            command: None,
+            install_path: None,
+            platform_arch: None,
+            version: None,
+            current: None,
+            required: None,
+            error: Some("managed runtime artifacts unavailable".to_string()),
+        })
+    }
+    fn install_acp_binary(
+        &self,
+        _caller: &VerifiedPrincipal,
+        agent_type: &str,
+        _on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+    ) -> PortResult<AcpBinaryInstallOutcome> {
+        Ok(AcpBinaryInstallOutcome {
+            agent_type: agent_type.to_string(),
+            success: false,
+            command: None,
+            install_path: None,
+            version: None,
+            error: Some("managed runtime artifacts unavailable".to_string()),
+        })
+    }
 }

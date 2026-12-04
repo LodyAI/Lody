@@ -33,7 +33,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-const PUBLIC_RUNTIME_ARTIFACTS_URL: &str = "https://artifacts.lody.ai";
+const PUBLIC_RUNTIME_ARTIFACTS_URL: &str = "https://api.lody.ai";
 
 #[cfg(feature = "connected")]
 fn load_backend_profile(base_data_dir: &std::path::Path) -> Option<Arc<dyn BackendPort>> {
@@ -130,7 +130,7 @@ fn compose_runtime(
 
     let artifact_source = resolve_artifact_source(host_env, backend.as_ref());
     let repos_root = effective_data_dir.join("repos");
-    let runtimes_root = effective_data_dir.join("runtimes");
+    let runtimes_root = effective_data_dir.join("agent-binaries");
     let default_cwd = host_env
         .home_dir
         .clone()

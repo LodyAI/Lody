@@ -1,15 +1,16 @@
 #![forbid(unsafe_code)]
 
 pub mod github_poller;
+mod managed_runtime;
 pub mod pty;
 
 pub use github_poller::HttpGithubPollerClient;
 
 use lody_ports::{
-    AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpNativeActivity, AcpSessionArchiveMode,
-    AcpSessionArchiveOutcome, AcpSessionPort, AcpSpawnSpec, ArtifactRegistryPort,
-    InstalledArtifact, ManagedArtifactSource, McpServerTransport, PermissionDecision, PortError,
-    PortErrorKind, PortResult, SteerVerdict,
+    AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus, AcpEventSink, AcpInboundEvent,
+    AcpLauncherPort, AcpNativeActivity, AcpSessionArchiveMode, AcpSessionArchiveOutcome,
+    AcpSessionPort, AcpSpawnSpec, ArtifactRegistryPort, InstalledArtifact, ManagedArtifactSource,
+    McpServerTransport, PermissionDecision, PortError, PortErrorKind, PortResult, SteerVerdict,
 };
 pub use pty::PortablePtyManager;
 use serde::Deserialize;
@@ -47,11 +48,12 @@ pub struct ManagedArtifactInstaller {
     source: ManagedArtifactSource,
     install_root: PathBuf,
     proxy_url: Option<String>,
+    in_flight: managed_runtime::InFlightRegistry,
 }
 
 impl ManagedArtifactInstaller {
     pub fn new(source: ManagedArtifactSource) -> Self {
-        Self::with_install_root(source, PathBuf::from(".lody-oss/runtimes"))
+        Self::with_install_root(source, PathBuf::from(".lody-oss/agent-binaries"))
     }
 
     pub fn with_install_root(
@@ -62,6 +64,7 @@ impl ManagedArtifactInstaller {
             source,
             install_root: install_root.into(),
             proxy_url: None,
+            in_flight: managed_runtime::InFlightRegistry::default(),
         }
     }
 
@@ -230,6 +233,28 @@ impl ArtifactRegistryPort for ManagedArtifactInstaller {
                 self.fetch_remote_artifact(base_url, artifact_id, version)
             }
         }
+    }
+
+    fn acp_binary_status(&self, agent_type: &str) -> PortResult<AcpBinaryStatus> {
+        Ok(managed_runtime::query_acp_binary_status(
+            &self.install_root,
+            agent_type,
+        ))
+    }
+
+    fn acp_binary_install(
+        &self,
+        agent_type: &str,
+        on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+    ) -> PortResult<AcpBinaryInstallOutcome> {
+        Ok(managed_runtime::install_acp_binary_deduped(
+            &self.in_flight,
+            &self.source,
+            &self.install_root,
+            self.proxy_url.as_deref(),
+            agent_type,
+            on_progress,
+        ))
     }
 }
 

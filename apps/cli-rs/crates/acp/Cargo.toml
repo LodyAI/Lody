@@ -7,6 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+chrono.workspace = true
 lody-ports.workspace = true
 portable-pty.workspace = true
 reqwest.workspace = true
@@ -15,3 +16,4 @@ serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+zstd.workspace = true

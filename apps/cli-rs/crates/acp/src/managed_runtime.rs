@@ -1,0 +1,1295 @@
+use chrono::SecondsFormat;
+use lody_ports::{
+    AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus, ManagedArtifactSource, PortError,
+    PortErrorKind, PortResult,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const COMPLETE_MARKER: &str = ".lody-complete";
+const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(400);
+
+const ANTIGRAVITY_MANIFEST_JSON: &str =
+    include_str!("../../../../cli/src/agent/antigravity-runtime-manifest.json");
+const CODEX_MANIFEST_JSON: &str =
+    include_str!("../../../../cli/src/agent/codex-runtime-manifest.json");
+const CLAUDE_MANIFEST_JSON: &str =
+    include_str!("../../../../cli/src/agent/claude-runtime-manifest.json");
+const KIMI_MANIFEST_JSON: &str =
+    include_str!("../../../../cli/src/agent/kimi-runtime-manifest.json");
+const PI_MANIFEST_JSON: &str = include_str!("../../../../cli/src/agent/pi-runtime-manifest.json");
+const GROK_MANIFEST_JSON: &str =
+    include_str!("../../../../cli/src/agent/grok-runtime-manifest.json");
+const DEVIN_MANIFEST_JSON: &str =
+    include_str!("../../../../cli/src/agent/devin-runtime-manifest.json");
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MultiPlatformManifest {
+    version: String,
+    artifacts: BTreeMap<String, PlatformArtifactEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlatformArtifactEntry {
+    file_name: String,
+    sha256: String,
+    size: u64,
+    #[serde(default)]
+    executable_sha256: Option<String>,
+    #[serde(default)]
+    executable_size: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NodePackageManifest {
+    version: String,
+    #[serde(default)]
+    min_node_version: Option<String>,
+    artifact: NodePackageArtifactEntry,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NodePackageArtifactEntry {
+    file_name: String,
+    sha256: String,
+    size: u64,
+    cmd: String,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedArchive {
+    runtime_name: &'static str,
+    version: String,
+    platform_arch: String,
+    is_node_package: bool,
+    min_node_version: Option<String>,
+    file_name: String,
+    sha256: String,
+    size: u64,
+    cmd: String,
+    strip_components: u32,
+    executable_sha256: Option<String>,
+    executable_size: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InstallMetadataV1 {
+    schema_version: u32,
+    runtime_name: String,
+    runtime_version: String,
+    platform_arch: String,
+    command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_node_version: Option<String>,
+    archive_sha256: String,
+    archive_size: u64,
+    installed_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InstallMetadataLegacy {
+    name: String,
+    version: String,
+    platform: String,
+    archive_sha256: String,
+    archive_size: u64,
+    installed_at: String,
+}
+
+#[derive(Debug, Clone)]
+struct VerifiedInstall {
+    version: String,
+    platform_arch: String,
+    command: PathBuf,
+    archive_sha256: String,
+    archive_size: u64,
+    min_node_version: Option<String>,
+    installed_at: String,
+    cmd_rel: String,
+}
+
+struct InFlightState {
+    done: bool,
+    outcome: Option<AcpBinaryInstallOutcome>,
+    listeners: Vec<Arc<dyn Fn(AcpBinaryProgress) + Send + Sync>>,
+}
+
+type InFlightSlot = Arc<(Mutex<InFlightState>, Condvar)>;
+
+pub(crate) struct InFlightRegistry {
+    entries: Mutex<BTreeMap<String, InFlightSlot>>,
+}
+
+impl Default for InFlightRegistry {
+    fn default() -> Self {
+        Self {
+            entries: Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+fn host_platform_and_arch() -> (&'static str, &'static str) {
+    let platform = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    };
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        other => other,
+    };
+    (platform, arch)
+}
+
+fn sanitize_segment(segment: &str) -> String {
+    segment
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn encode_uri_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        let unreserved = byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+            );
+        if unreserved {
+            out.push(*byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn sha256_file_hex_and_size(path: &Path) -> PortResult<(String, u64)> {
+    let mut file =
+        File::open(path).map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok((hex, total))
+}
+
+fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().trim_start_matches('v');
+    let core = trimmed.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+fn node_version_at_least(current: &str, required: &str) -> bool {
+    match (parse_semver_triple(current), parse_semver_triple(required)) {
+        (Some(c), Some(r)) => c >= r,
+        _ => false,
+    }
+}
+
+fn detect_host_node_version() -> Option<String> {
+    let output = Command::new("node").arg("--version").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let normalized = text.trim_start_matches('v').to_string();
+    if parse_semver_triple(&normalized).is_some() {
+        Some(normalized)
+    } else {
+        None
+    }
+}
+
+fn map_runtime_name(agent_type: &str) -> Option<&'static str> {
+    match agent_type.trim() {
+        "antigravity" => Some("antigravity"),
+        "codex" => Some("codex"),
+        "claude" | "claude-code" => Some("claude-code"),
+        "kimi" | "kimi-code" => Some("kimi-code"),
+        "pi" => Some("pi"),
+        "grok" | "grok-build" => Some("grok-build"),
+        "devin" => Some("devin"),
+        _ => None,
+    }
+}
+
+fn resolve_archive_for_agent(agent_type: &str) -> Result<Result<ResolvedArchive, String>, String> {
+    let Some(runtime_name) = map_runtime_name(agent_type) else {
+        return Err(format!("Unknown managed ACP agent: {agent_type}"));
+    };
+    let (platform, arch) = host_platform_and_arch();
+    let is_windows = platform == "win32";
+    let platform_arch = format!("{platform}-{arch}");
+
+    match runtime_name {
+        "kimi-code" | "pi" => {
+            if runtime_name == "pi"
+                && (!matches!(platform, "darwin" | "linux" | "win32")
+                    || !matches!(arch, "arm64" | "x64"))
+            {
+                return Ok(Err(platform_arch));
+            }
+            let raw = if runtime_name == "kimi-code" {
+                KIMI_MANIFEST_JSON
+            } else {
+                PI_MANIFEST_JSON
+            };
+            let manifest: NodePackageManifest =
+                serde_json::from_str(raw).map_err(|e| format!("invalid manifest: {e}"))?;
+            Ok(Ok(ResolvedArchive {
+                runtime_name,
+                version: manifest.version,
+                platform_arch: "node".to_string(),
+                is_node_package: true,
+                min_node_version: manifest.min_node_version,
+                file_name: manifest.artifact.file_name,
+                sha256: manifest.artifact.sha256,
+                size: manifest.artifact.size,
+                cmd: manifest.artifact.cmd,
+                strip_components: 0,
+                executable_sha256: None,
+                executable_size: None,
+            }))
+        }
+        _ => {
+            if !matches!(platform, "darwin" | "linux" | "win32") || !matches!(arch, "arm64" | "x64")
+            {
+                return Ok(Err(platform_arch));
+            }
+            let (raw, cmd, strip_components) = match runtime_name {
+                "antigravity" => (
+                    ANTIGRAVITY_MANIFEST_JSON,
+                    if is_windows { "agy.exe" } else { "agy" },
+                    0,
+                ),
+                "codex" => (
+                    CODEX_MANIFEST_JSON,
+                    if is_windows {
+                        "bin/codex.exe"
+                    } else {
+                        "bin/codex"
+                    },
+                    0,
+                ),
+                "claude-code" => (
+                    CLAUDE_MANIFEST_JSON,
+                    if is_windows { "claude.exe" } else { "claude" },
+                    1,
+                ),
+                "grok-build" => (
+                    GROK_MANIFEST_JSON,
+                    if is_windows { "grok.exe" } else { "grok" },
+                    0,
+                ),
+                "devin" => (
+                    DEVIN_MANIFEST_JSON,
+                    if is_windows {
+                        "bin/devin.exe"
+                    } else {
+                        "bin/devin"
+                    },
+                    0,
+                ),
+                _ => return Err(format!("Unknown managed ACP agent: {agent_type}")),
+            };
+            let manifest: MultiPlatformManifest =
+                serde_json::from_str(raw).map_err(|e| format!("invalid manifest: {e}"))?;
+            let Some(entry) = manifest.artifacts.get(&platform_arch) else {
+                return Ok(Err(platform_arch));
+            };
+            Ok(Ok(ResolvedArchive {
+                runtime_name,
+                version: manifest.version,
+                platform_arch,
+                is_node_package: false,
+                min_node_version: None,
+                file_name: entry.file_name.clone(),
+                sha256: entry.sha256.clone(),
+                size: entry.size,
+                cmd: cmd.to_string(),
+                strip_components,
+                executable_sha256: entry.executable_sha256.clone(),
+                executable_size: entry.executable_size,
+            }))
+        }
+    }
+}
+
+fn read_install_dir(
+    runtime_name: &str,
+    version: &str,
+    platform_arch: &str,
+    default_cmd: &str,
+    dir: &Path,
+) -> Option<VerifiedInstall> {
+    if !dir.join(COMPLETE_MARKER).exists() {
+        return None;
+    }
+    let meta_raw = fs::read_to_string(dir.join("metadata.json")).ok()?;
+    if let Ok(v1) = serde_json::from_str::<InstallMetadataV1>(&meta_raw)
+        && v1.schema_version == 1
+        && v1.runtime_name == runtime_name
+        && v1.runtime_version == version
+        && v1.platform_arch == platform_arch
+    {
+        let cmd_path = dir.join(&v1.command);
+        if cmd_path.exists() {
+            return Some(VerifiedInstall {
+                version: v1.runtime_version,
+                platform_arch: v1.platform_arch,
+                command: cmd_path,
+                archive_sha256: v1.archive_sha256,
+                archive_size: v1.archive_size,
+                min_node_version: v1.min_node_version,
+                installed_at: v1.installed_at,
+                cmd_rel: v1.command,
+            });
+        }
+    }
+    if let Ok(legacy) = serde_json::from_str::<InstallMetadataLegacy>(&meta_raw)
+        && legacy.name == runtime_name
+        && legacy.version == version
+        && legacy.platform == platform_arch
+    {
+        let cmd_path = dir.join(default_cmd);
+        if cmd_path.exists() {
+            return Some(VerifiedInstall {
+                version: legacy.version,
+                platform_arch: legacy.platform,
+                command: cmd_path,
+                archive_sha256: legacy.archive_sha256,
+                archive_size: legacy.archive_size,
+                min_node_version: None,
+                installed_at: legacy.installed_at,
+                cmd_rel: default_cmd.to_string(),
+            });
+        }
+    }
+    None
+}
+
+fn candidate_platform_dirs(version_dir: &Path, platform_arch: &str) -> Vec<PathBuf> {
+    let seg = sanitize_segment(platform_arch);
+    let mut dirs = vec![version_dir.join(&seg)];
+    let gen_prefix = format!("{seg}.gen-");
+    if let Ok(entries) = fs::read_dir(version_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if let Some(s) = name.to_str()
+                && s.starts_with(&gen_prefix)
+                && entry.path().is_dir()
+            {
+                dirs.push(entry.path());
+            }
+        }
+    }
+    dirs
+}
+
+fn read_current_installation(
+    install_root: &Path,
+    archive: &ResolvedArchive,
+) -> Option<VerifiedInstall> {
+    let version_dir = install_root
+        .join(sanitize_segment(archive.runtime_name))
+        .join(sanitize_segment(&archive.version));
+    let mut matches = Vec::new();
+    for dir in candidate_platform_dirs(&version_dir, &archive.platform_arch) {
+        if let Some(inst) = read_install_dir(
+            archive.runtime_name,
+            &archive.version,
+            &archive.platform_arch,
+            &archive.cmd,
+            &dir,
+        ) && inst.cmd_rel == archive.cmd
+            && inst.archive_sha256.eq_ignore_ascii_case(&archive.sha256)
+            && inst.archive_size == archive.size
+            && inst.min_node_version == archive.min_node_version
+        {
+            matches.push(inst);
+        }
+    }
+    matches.sort_by(|a, b| b.installed_at.cmp(&a.installed_at));
+    matches.into_iter().next()
+}
+
+fn find_reusable_installation(
+    install_root: &Path,
+    archive: &ResolvedArchive,
+) -> Option<VerifiedInstall> {
+    let runtime_root = install_root.join(sanitize_segment(archive.runtime_name));
+    let target_seg = sanitize_segment(&archive.version);
+    let mut matches = Vec::new();
+    let Ok(entries) = fs::read_dir(&runtime_root) else {
+        return None;
+    };
+    for entry in entries.flatten() {
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let Some(ver) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+            continue;
+        };
+        if ver == target_seg {
+            continue;
+        }
+        for dir in candidate_platform_dirs(&entry.path(), &archive.platform_arch) {
+            if let Some(inst) = read_install_dir(
+                archive.runtime_name,
+                &ver,
+                &archive.platform_arch,
+                &archive.cmd,
+                &dir,
+            ) {
+                matches.push(inst);
+            }
+        }
+    }
+    matches.sort_by(|a, b| b.installed_at.cmp(&a.installed_at));
+    matches.into_iter().next()
+}
+
+fn check_host_node_compat(min_node: Option<&str>) -> Option<(String, String)> {
+    let required = min_node?;
+    let current = detect_host_node_version().unwrap_or_else(|| "0.0.0".to_string());
+    if node_version_at_least(&current, required) {
+        None
+    } else {
+        Some((current, required.to_string()))
+    }
+}
+
+pub(crate) fn query_acp_binary_status(install_root: &Path, agent_type: &str) -> AcpBinaryStatus {
+    let archive = match resolve_archive_for_agent(agent_type) {
+        Ok(Ok(a)) => a,
+        Ok(Err(platform_arch)) => {
+            return AcpBinaryStatus {
+                agent_type: agent_type.to_string(),
+                status: "unsupported-platform".to_string(),
+                command: None,
+                install_path: None,
+                platform_arch: Some(platform_arch),
+                version: None,
+                current: None,
+                required: None,
+                error: None,
+            };
+        }
+        Err(err) => {
+            return AcpBinaryStatus {
+                agent_type: agent_type.to_string(),
+                status: "not-installed".to_string(),
+                command: None,
+                install_path: None,
+                platform_arch: None,
+                version: None,
+                current: None,
+                required: None,
+                error: Some(err),
+            };
+        }
+    };
+
+    if let Some(inst) = read_current_installation(install_root, &archive)
+        && check_host_node_compat(inst.min_node_version.as_deref()).is_none()
+    {
+        let cmd_str = inst.command.to_string_lossy().into_owned();
+        return AcpBinaryStatus {
+            agent_type: agent_type.to_string(),
+            status: "installed".to_string(),
+            command: Some(cmd_str.clone()),
+            install_path: Some(cmd_str),
+            platform_arch: Some(inst.platform_arch),
+            version: Some(inst.version),
+            current: None,
+            required: None,
+            error: None,
+        };
+    }
+
+    if let Some(fallback) = find_reusable_installation(install_root, &archive)
+        && check_host_node_compat(fallback.min_node_version.as_deref()).is_none()
+    {
+        let cmd_str = fallback.command.to_string_lossy().into_owned();
+        return AcpBinaryStatus {
+            agent_type: agent_type.to_string(),
+            status: "installed".to_string(),
+            command: Some(cmd_str.clone()),
+            install_path: Some(cmd_str),
+            platform_arch: Some(fallback.platform_arch),
+            version: Some(fallback.version),
+            current: None,
+            required: None,
+            error: None,
+        };
+    }
+
+    if let Some((current, required)) = check_host_node_compat(archive.min_node_version.as_deref()) {
+        return AcpBinaryStatus {
+            agent_type: agent_type.to_string(),
+            status: "incompatible-host".to_string(),
+            command: None,
+            install_path: None,
+            platform_arch: Some(archive.platform_arch),
+            version: Some(archive.version),
+            current: Some(current),
+            required: Some(required),
+            error: None,
+        };
+    }
+
+    AcpBinaryStatus {
+        agent_type: agent_type.to_string(),
+        status: "not-installed".to_string(),
+        command: None,
+        install_path: None,
+        platform_arch: Some(archive.platform_arch),
+        version: Some(archive.version),
+        current: None,
+        required: None,
+        error: None,
+    }
+}
+
+fn make_progress(
+    agent_type: &str,
+    archive: &ResolvedArchive,
+    status: &str,
+    downloaded_bytes: Option<u64>,
+    percent: Option<u8>,
+    command: Option<String>,
+) -> AcpBinaryProgress {
+    AcpBinaryProgress {
+        agent_type: agent_type.to_string(),
+        status: status.to_string(),
+        downloaded_bytes,
+        total_bytes: Some(archive.size),
+        percent,
+        platform_arch: Some(archive.platform_arch.clone()),
+        version: Some(archive.version.clone()),
+        current: None,
+        required: None,
+        command,
+        error: None,
+    }
+}
+
+fn compute_percent(downloaded: u64, total: u64) -> Option<u8> {
+    if total == 0 {
+        return None;
+    }
+    let pct = downloaded.saturating_mul(100) / total;
+    Some(u8::try_from(pct.min(100)).unwrap_or(100))
+}
+
+fn mark_executable(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+fn publish_bin_symlink(install_root: &Path, runtime_name: &str, cmd_path: &Path) {
+    #[cfg(unix)]
+    {
+        let bin_dir = install_root.join("bin");
+        if fs::create_dir_all(&bin_dir).is_err() {
+            return;
+        }
+        let link = bin_dir.join(sanitize_segment(runtime_name));
+        let _ = fs::remove_file(&link);
+        let _ = std::os::unix::fs::symlink(cmd_path, &link);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (install_root, runtime_name, cmd_path);
+    }
+}
+
+fn extract_tar_zst(
+    archive_path: &Path,
+    unpack_dir: &Path,
+    strip_components: u32,
+) -> PortResult<()> {
+    let file = File::open(archive_path)
+        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+    let mut decoder = zstd::stream::read::Decoder::new(file)
+        .map_err(|e| PortError::new(PortErrorKind::Internal, format!("zstd init failed: {e}")))?;
+
+    let mut cmd = Command::new("tar");
+    cmd.arg("-xf").arg("-").arg("-C").arg(unpack_dir);
+    if strip_components > 0 {
+        cmd.arg(format!("--strip-components={strip_components}"));
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            PortError::new(PortErrorKind::Unavailable, format!("tar spawn failed: {e}"))
+        })?;
+
+    let copy_result = {
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| PortError::new(PortErrorKind::Internal, "tar stdin missing"))?;
+        io::copy(&mut decoder, &mut stdin)
+    };
+    let output = child
+        .wait_with_output()
+        .map_err(|e| PortError::new(PortErrorKind::Unavailable, format!("tar wait failed: {e}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(PortError::new(
+            PortErrorKind::Internal,
+            format!("tar extract failed ({}): {stderr}", output.status),
+        ));
+    }
+    copy_result
+        .map_err(|e| PortError::new(PortErrorKind::Internal, format!("zstd decode failed: {e}")))?;
+    Ok(())
+}
+
+fn download_archive(
+    base_url: &str,
+    proxy_url: Option<&str>,
+    agent_type: &str,
+    archive: &ResolvedArchive,
+    part_path: &Path,
+    emit: &dyn Fn(AcpBinaryProgress),
+) -> PortResult<()> {
+    if let Some(parent) = part_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+    }
+
+    let existing_len = fs::metadata(part_path).map(|m| m.len()).unwrap_or(0);
+    if existing_len == archive.size {
+        emit(make_progress(
+            agent_type,
+            archive,
+            "verifying",
+            Some(archive.size),
+            Some(100),
+            None,
+        ));
+        return Ok(());
+    }
+
+    let trimmed = base_url.trim_end_matches('/');
+    let url = format!(
+        "{trimmed}/api/runtimes/{}/{}/{}/{}",
+        encode_uri_component(archive.runtime_name),
+        encode_uri_component(&archive.version),
+        encode_uri_component(&archive.platform_arch),
+        encode_uri_component(&archive.file_name),
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+
+    let proxy_owned = proxy_url.map(ToOwned::to_owned);
+    let resume_from = if existing_len > 0 && existing_len < archive.size {
+        existing_len
+    } else {
+        0
+    };
+
+    rt.block_on(async move {
+        let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(30));
+        if let Some(proxy_raw) = proxy_owned
+            && let Ok(proxy) = reqwest::Proxy::all(&proxy_raw)
+        {
+            builder = builder.proxy(proxy);
+        }
+        let client = builder
+            .build()
+            .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+
+        let mut req = client.get(&url);
+        if resume_from > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={resume_from}-"));
+        }
+        let mut resp = tokio::time::timeout(DOWNLOAD_IDLE_TIMEOUT, req.send())
+            .await
+            .map_err(|_| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    format!("Timed out fetching managed runtime from {url}"),
+                )
+            })?
+            .map_err(|e| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    format!("Failed to fetch managed runtime {url}: {e}"),
+                )
+            })?;
+
+        let status = resp.status();
+        let (mut file, mut downloaded) =
+            if resume_from > 0 && status == reqwest::StatusCode::PARTIAL_CONTENT {
+                let f = OpenOptions::new()
+                    .append(true)
+                    .open(part_path)
+                    .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+                (f, resume_from)
+            } else if status.is_success() {
+                let f = File::create(part_path)
+                    .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+                (f, 0u64)
+            } else {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    format!(
+                        "Failed to fetch managed runtime {} (HTTP {})",
+                        archive.runtime_name,
+                        status.as_u16()
+                    ),
+                ));
+            };
+
+        emit(make_progress(
+            agent_type,
+            archive,
+            "downloading",
+            Some(downloaded),
+            compute_percent(downloaded, archive.size),
+            None,
+        ));
+        let mut last_emit = Instant::now();
+
+        loop {
+            let chunk_res = tokio::time::timeout(DOWNLOAD_IDLE_TIMEOUT, resp.chunk())
+                .await
+                .map_err(|_| {
+                    PortError::new(
+                        PortErrorKind::Unavailable,
+                        format!(
+                            "Timed out streaming managed runtime {}",
+                            archive.runtime_name
+                        ),
+                    )
+                })?
+                .map_err(|e| {
+                    PortError::new(
+                        PortErrorKind::Unavailable,
+                        format!(
+                            "Failed to stream managed runtime {}: {e}",
+                            archive.runtime_name
+                        ),
+                    )
+                })?;
+            let Some(chunk) = chunk_res else {
+                break;
+            };
+            file.write_all(&chunk)
+                .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
+            if last_emit.elapsed() >= PROGRESS_MIN_INTERVAL || downloaded >= archive.size {
+                emit(make_progress(
+                    agent_type,
+                    archive,
+                    "downloading",
+                    Some(downloaded),
+                    compute_percent(downloaded, archive.size),
+                    None,
+                ));
+                last_emit = Instant::now();
+            }
+        }
+        file.flush()
+            .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+        Ok(())
+    })
+}
+
+fn run_install_uncached(
+    source: &ManagedArtifactSource,
+    install_root: &Path,
+    proxy_url: Option<&str>,
+    agent_type: &str,
+    archive: &ResolvedArchive,
+    emit: &dyn Fn(AcpBinaryProgress),
+) -> PortResult<AcpBinaryInstallOutcome> {
+    if let Some(inst) = read_current_installation(install_root, archive)
+        && check_host_node_compat(inst.min_node_version.as_deref()).is_none()
+    {
+        let cmd_str = inst.command.to_string_lossy().into_owned();
+        emit(make_progress(
+            agent_type,
+            archive,
+            "installed",
+            Some(archive.size),
+            Some(100),
+            Some(cmd_str.clone()),
+        ));
+        return Ok(AcpBinaryInstallOutcome {
+            agent_type: agent_type.to_string(),
+            success: true,
+            command: Some(cmd_str.clone()),
+            install_path: Some(cmd_str),
+            version: Some(inst.version),
+            error: None,
+        });
+    }
+
+    let base_url = match source {
+        ManagedArtifactSource::PublicDefault { base_url }
+        | ManagedArtifactSource::Mirror { base_url } => base_url.as_str(),
+        ManagedArtifactSource::Disabled => {
+            return Err(PortError::capability_unavailable("managedRuntimeArtifacts"));
+        }
+        ManagedArtifactSource::OfflineBundle { bundle_dir } => {
+            let offline_file = bundle_dir
+                .join(archive.runtime_name)
+                .join(&archive.version)
+                .join(&archive.platform_arch)
+                .join(&archive.file_name);
+            if !offline_file.exists() {
+                return Err(PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("offline bundle missing {}", offline_file.display()),
+                ));
+            }
+            return finalize_install_from_archive(
+                install_root,
+                agent_type,
+                archive,
+                &offline_file,
+                false,
+                emit,
+            );
+        }
+    };
+
+    let part_key = format!(
+        "{}-{}-{}-{}",
+        sanitize_segment(archive.runtime_name),
+        sanitize_segment(&archive.version),
+        sanitize_segment(&archive.platform_arch),
+        sanitize_segment(&archive.file_name),
+    );
+    let part_path = install_root
+        .join(".downloads")
+        .join(format!("{part_key}.part"));
+
+    download_archive(base_url, proxy_url, agent_type, archive, &part_path, emit)?;
+    finalize_install_from_archive(install_root, agent_type, archive, &part_path, true, emit)
+}
+
+fn finalize_install_from_archive(
+    install_root: &Path,
+    agent_type: &str,
+    archive: &ResolvedArchive,
+    archive_path: &Path,
+    remove_archive_on_success: bool,
+    emit: &dyn Fn(AcpBinaryProgress),
+) -> PortResult<AcpBinaryInstallOutcome> {
+    emit(make_progress(
+        agent_type,
+        archive,
+        "verifying",
+        Some(archive.size),
+        Some(100),
+        None,
+    ));
+    let (actual_sha, actual_size) = sha256_file_hex_and_size(archive_path)?;
+    if actual_size != archive.size {
+        if remove_archive_on_success {
+            let _ = fs::remove_file(archive_path);
+        }
+        return Err(PortError::new(
+            PortErrorKind::Conflict,
+            format!(
+                "Managed runtime {} size mismatch: expected {}, got {actual_size}",
+                archive.runtime_name, archive.size
+            ),
+        ));
+    }
+    if !actual_sha.eq_ignore_ascii_case(&archive.sha256) {
+        if remove_archive_on_success {
+            let _ = fs::remove_file(archive_path);
+        }
+        return Err(PortError::new(
+            PortErrorKind::Conflict,
+            format!(
+                "Managed runtime {} sha256 mismatch: expected {}, got {actual_sha}",
+                archive.runtime_name, archive.sha256
+            ),
+        ));
+    }
+
+    fs::create_dir_all(install_root)
+        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+    let scratch = tempfile::Builder::new()
+        .prefix("tmp-rs-")
+        .tempdir_in(install_root)
+        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+    let unpack_dir = scratch.path().join("unpack");
+    fs::create_dir_all(&unpack_dir)
+        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+
+    emit(make_progress(
+        agent_type,
+        archive,
+        "extracting",
+        Some(archive.size),
+        Some(100),
+        None,
+    ));
+    extract_tar_zst(archive_path, &unpack_dir, archive.strip_components)?;
+
+    let unpacked_cmd = unpack_dir.join(&archive.cmd);
+    if !unpacked_cmd.exists() {
+        return Err(PortError::new(
+            PortErrorKind::Internal,
+            format!(
+                "Runtime executable '{}' was not found after unpacking",
+                archive.cmd
+            ),
+        ));
+    }
+    if archive.executable_sha256.is_some() || archive.executable_size.is_some() {
+        let (exe_sha, exe_size) = sha256_file_hex_and_size(&unpacked_cmd)?;
+        if let Some(expected_sha) = &archive.executable_sha256
+            && !exe_sha.eq_ignore_ascii_case(expected_sha)
+        {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!(
+                    "Runtime executable sha256 mismatch for {}: expected {expected_sha}, got {exe_sha}",
+                    archive.cmd
+                ),
+            ));
+        }
+        if let Some(expected_size) = archive.executable_size
+            && exe_size != expected_size
+        {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!(
+                    "Runtime executable size mismatch for {}: expected {expected_size}, got {exe_size}",
+                    archive.cmd
+                ),
+            ));
+        }
+    }
+    mark_executable(&unpacked_cmd);
+
+    emit(make_progress(
+        agent_type,
+        archive,
+        "publishing",
+        Some(archive.size),
+        Some(100),
+        None,
+    ));
+    let version_dir = install_root
+        .join(sanitize_segment(archive.runtime_name))
+        .join(sanitize_segment(&archive.version));
+    fs::create_dir_all(&version_dir)
+        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+
+    let base_target = version_dir.join(sanitize_segment(&archive.platform_arch));
+    let target_dir = if base_target.exists() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        version_dir.join(format!(
+            "{}.gen-{nanos:x}",
+            sanitize_segment(&archive.platform_arch)
+        ))
+    } else {
+        base_target
+    };
+    fs::rename(&unpack_dir, &target_dir)
+        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+
+    let installed_at = chrono::DateTime::<chrono::Utc>::from(SystemTime::now())
+        .to_rfc3339_opts(SecondsFormat::Millis, true);
+    let metadata = InstallMetadataV1 {
+        schema_version: 1,
+        runtime_name: archive.runtime_name.to_string(),
+        runtime_version: archive.version.clone(),
+        platform_arch: archive.platform_arch.clone(),
+        command: archive.cmd.clone(),
+        min_node_version: archive.min_node_version.clone(),
+        archive_sha256: archive.sha256.clone(),
+        archive_size: archive.size,
+        installed_at,
+    };
+    let meta_bytes = serde_json::to_vec_pretty(&metadata)
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+    fs::write(target_dir.join("metadata.json"), meta_bytes)
+        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+    fs::write(target_dir.join(COMPLETE_MARKER), b"")
+        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+
+    let final_cmd = target_dir.join(&archive.cmd);
+    if !archive.is_node_package {
+        publish_bin_symlink(install_root, archive.runtime_name, &final_cmd);
+    }
+    if remove_archive_on_success {
+        let _ = fs::remove_file(archive_path);
+    }
+
+    let cmd_str = final_cmd.to_string_lossy().into_owned();
+    emit(make_progress(
+        agent_type,
+        archive,
+        "installed",
+        Some(archive.size),
+        Some(100),
+        Some(cmd_str.clone()),
+    ));
+    Ok(AcpBinaryInstallOutcome {
+        agent_type: agent_type.to_string(),
+        success: true,
+        command: Some(cmd_str.clone()),
+        install_path: Some(cmd_str),
+        version: Some(archive.version.clone()),
+        error: None,
+    })
+}
+
+pub(crate) fn install_acp_binary_deduped(
+    registry: &InFlightRegistry,
+    source: &ManagedArtifactSource,
+    install_root: &Path,
+    proxy_url: Option<&str>,
+    agent_type: &str,
+    on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+) -> AcpBinaryInstallOutcome {
+    let archive = match resolve_archive_for_agent(agent_type) {
+        Ok(Ok(a)) => a,
+        Ok(Err(platform_arch)) => {
+            on_progress(AcpBinaryProgress {
+                agent_type: agent_type.to_string(),
+                status: "unsupported-platform".to_string(),
+                downloaded_bytes: None,
+                total_bytes: None,
+                percent: None,
+                platform_arch: Some(platform_arch.clone()),
+                version: None,
+                current: None,
+                required: None,
+                command: None,
+                error: None,
+            });
+            return AcpBinaryInstallOutcome {
+                agent_type: agent_type.to_string(),
+                success: false,
+                command: None,
+                install_path: None,
+                version: None,
+                error: Some(format!(
+                    "Managed runtime '{agent_type}' is not available for this platform ({platform_arch})"
+                )),
+            };
+        }
+        Err(err) => {
+            return AcpBinaryInstallOutcome {
+                agent_type: agent_type.to_string(),
+                success: false,
+                command: None,
+                install_path: None,
+                version: None,
+                error: Some(err),
+            };
+        }
+    };
+
+    if let Some((current, required)) = check_host_node_compat(archive.min_node_version.as_deref()) {
+        on_progress(AcpBinaryProgress {
+            agent_type: agent_type.to_string(),
+            status: "incompatible-host".to_string(),
+            downloaded_bytes: None,
+            total_bytes: None,
+            percent: None,
+            platform_arch: Some(archive.platform_arch.clone()),
+            version: Some(archive.version.clone()),
+            current: Some(current.clone()),
+            required: Some(required.clone()),
+            command: None,
+            error: None,
+        });
+        return AcpBinaryInstallOutcome {
+            agent_type: agent_type.to_string(),
+            success: false,
+            command: None,
+            install_path: None,
+            version: None,
+            error: Some(format!(
+                "{} requires Node >={required}; current Node is {current}",
+                archive.runtime_name
+            )),
+        };
+    }
+
+    let key = format!(
+        "{}:{}:{}",
+        archive.runtime_name, archive.version, archive.platform_arch
+    );
+
+    let (slot, is_owner) = {
+        let mut map = registry.entries.lock().expect("in-flight lock");
+        if let Some(existing) = map.get(&key) {
+            (Arc::clone(existing), false)
+        } else {
+            let created = Arc::new((
+                Mutex::new(InFlightState {
+                    done: false,
+                    outcome: None,
+                    listeners: Vec::new(),
+                }),
+                Condvar::new(),
+            ));
+            map.insert(key.clone(), Arc::clone(&created));
+            (created, true)
+        }
+    };
+
+    if !is_owner {
+        let (tx, rx) = std::sync::mpsc::channel::<AcpBinaryProgress>();
+        let listener: Arc<dyn Fn(AcpBinaryProgress) + Send + Sync> =
+            Arc::new(move |ev: AcpBinaryProgress| {
+                let _ = tx.send(ev);
+            });
+        {
+            let mut st = slot.0.lock().expect("slot lock");
+            if !st.done {
+                st.listeners.push(listener);
+            }
+        }
+        loop {
+            while let Ok(ev) = rx.try_recv() {
+                on_progress(ev);
+            }
+            let st = slot.0.lock().expect("slot lock");
+            if st.done {
+                let outcome = st.outcome.clone().unwrap_or(AcpBinaryInstallOutcome {
+                    agent_type: agent_type.to_string(),
+                    success: false,
+                    command: None,
+                    install_path: None,
+                    version: None,
+                    error: Some("in-flight install completed without outcome".to_string()),
+                });
+                drop(st);
+                while let Ok(ev) = rx.try_recv() {
+                    on_progress(ev);
+                }
+                return outcome;
+            }
+            let _ = slot
+                .1
+                .wait_timeout(st, Duration::from_millis(100))
+                .expect("slot condvar");
+        }
+    }
+
+    let emit = |ev: AcpBinaryProgress| {
+        on_progress(ev.clone());
+        let listeners = {
+            let st = slot.0.lock().expect("slot lock");
+            st.listeners.clone()
+        };
+        for l in listeners {
+            l(ev.clone());
+        }
+    };
+
+    let outcome =
+        match run_install_uncached(source, install_root, proxy_url, agent_type, &archive, &emit) {
+            Ok(ok) => ok,
+            Err(err) => {
+                emit(AcpBinaryProgress {
+                    agent_type: agent_type.to_string(),
+                    status: "error".to_string(),
+                    downloaded_bytes: None,
+                    total_bytes: Some(archive.size),
+                    percent: None,
+                    platform_arch: Some(archive.platform_arch.clone()),
+                    version: Some(archive.version.clone()),
+                    current: None,
+                    required: None,
+                    command: None,
+                    error: Some(err.message.clone()),
+                });
+                AcpBinaryInstallOutcome {
+                    agent_type: agent_type.to_string(),
+                    success: false,
+                    command: None,
+                    install_path: None,
+                    version: None,
+                    error: Some(err.message),
+                }
+            }
+        };
+
+    {
+        let mut st = slot.0.lock().expect("slot lock");
+        st.done = true;
+        st.outcome = Some(outcome.clone());
+        st.listeners.clear();
+        slot.1.notify_all();
+    }
+    registry
+        .entries
+        .lock()
+        .expect("in-flight lock")
+        .remove(&key);
+    outcome
+}

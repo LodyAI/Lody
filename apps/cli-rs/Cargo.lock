@@ -1895,6 +1895,7 @@ dependencies = [
 name = "lody-acp"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "lody-ports",
  "portable-pty",
  "reqwest 0.13.5",
@@ -1903,6 +1904,7 @@ dependencies = [
  "sha2 0.11.1",
  "tempfile",
  "tokio",
+ "zstd 0.14.5",
 ]
 
 [[package]]
@@ -1967,6 +1969,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "clap",
+ "futures-core",
  "lody-app",
  "serde",
  "serde_json",
