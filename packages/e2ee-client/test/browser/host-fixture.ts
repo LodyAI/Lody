@@ -382,7 +382,10 @@ const remoteRotation = () =>
         ],
       ])
     );
-    return yield* signLedgerRecord(Result.getOrThrow(prepareLedgerRecord(view(), body)), ownerLedger);
+    return yield* signLedgerRecord(
+      Result.getOrThrow(prepareLedgerRecord(view(), body)),
+      ownerLedger
+    );
   });
 let raceNextAppend = false;
 const stagingDeletes: { recordHash: string; occupiedEpoch: number }[] = [],
@@ -1222,7 +1225,9 @@ export async function invoke(action: string) {
               prepareLedgerCommand(view(), ownerDeviceId(), {
                 _tag: 'AdmitDevice',
                 kind: 'personal',
-                keyBundle: Result.getOrThrow(evidenceKeyBundle(fromHex(request.possessionEvidence))),
+                keyBundle: Result.getOrThrow(
+                  evidenceKeyBundle(fromHex(request.possessionEvidence))
+                ),
                 possessionDigest: possessionDigestOf(fromHex(request.possessionEvidence)),
               })
             );
@@ -1259,7 +1264,9 @@ export async function invoke(action: string) {
               prepareLedgerCommand(view(), ownerDeviceId(), {
                 _tag: 'AdmitDevice',
                 kind: 'personal',
-                keyBundle: Result.getOrThrow(evidenceKeyBundle(fromHex(request.possessionEvidence))),
+                keyBundle: Result.getOrThrow(
+                  evidenceKeyBundle(fromHex(request.possessionEvidence))
+                ),
                 possessionDigest: possessionDigestOf(fromHex(request.possessionEvidence)),
               })
             );
@@ -1293,7 +1300,9 @@ export async function invoke(action: string) {
               prepareLedgerCommand(view(), ownerDeviceId(), {
                 _tag: 'AdmitDevice',
                 kind: 'personal',
-                keyBundle: Result.getOrThrow(evidenceKeyBundle(fromHex(request.possessionEvidence))),
+                keyBundle: Result.getOrThrow(
+                  evidenceKeyBundle(fromHex(request.possessionEvidence))
+                ),
                 possessionDigest: possessionDigestOf(fromHex(request.possessionEvidence)),
               })
             );
@@ -1548,7 +1557,9 @@ export async function invoke(action: string) {
               prepareLedgerCommand(view(), ownerDeviceId(), {
                 _tag: 'AdmitDevice',
                 kind: 'personal',
-                keyBundle: Result.getOrThrow(evidenceKeyBundle(fromHex(request.possessionEvidence))),
+                keyBundle: Result.getOrThrow(
+                  evidenceKeyBundle(fromHex(request.possessionEvidence))
+                ),
                 possessionDigest: possessionDigestOf(fromHex(request.possessionEvidence)),
               })
             );
@@ -1605,7 +1616,9 @@ export async function invoke(action: string) {
               prepareLedgerCommand(view(), ownerDeviceId(), {
                 _tag: 'AdmitDevice',
                 kind: 'personal',
-                keyBundle: Result.getOrThrow(evidenceKeyBundle(fromHex(request.possessionEvidence))),
+                keyBundle: Result.getOrThrow(
+                  evidenceKeyBundle(fromHex(request.possessionEvidence))
+                ),
                 possessionDigest: possessionDigestOf(fromHex(request.possessionEvidence)),
               })
             );
@@ -1647,7 +1660,7 @@ export async function invoke(action: string) {
                     mode: 'open-existing',
                   }).pipe(Layer.provide(Layer.succeed(WorkspaceScope, { genesis })))
                 );
-                yield* Context.get(context, SubmissionJournal).prepare(genesis, original);
+                yield* Context.get(context, SubmissionJournal).prepare(genesis, original, null);
                 return true;
               })
             );
@@ -1802,7 +1815,10 @@ export async function invoke(action: string) {
                 ])
               );
               records.push(
-                yield* signLedgerRecord(Result.getOrThrow(prepareLedgerRecord(view(), body)), ownerLedger)
+                yield* signLedgerRecord(
+                  Result.getOrThrow(prepareLedgerRecord(view(), body)),
+                  ownerLedger
+                )
               );
             }
             retain();
@@ -2220,7 +2236,8 @@ export async function joinInvoke(action: string, accountId: string) {
         break;
       case 'signingKey':
         value = toHex(
-          decodeMemberKeyPackage(memberRelay.submitted!.at(-1)!).request.keyBundle.transportPublicKey
+          decodeMemberKeyPackage(memberRelay.submitted!.at(-1)!).request.keyBundle
+            .transportPublicKey
         );
         break;
       case 'relayHonest':
@@ -3238,7 +3255,10 @@ export async function recoverBrowser(
             ])
           );
           records.push(
-            yield* signLedgerRecord(Result.getOrThrow(prepareLedgerRecord(view(), body)), ownerLedger)
+            yield* signLedgerRecord(
+              Result.getOrThrow(prepareLedgerRecord(view(), body)),
+              ownerLedger
+            )
           );
           retain();
         }

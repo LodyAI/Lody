@@ -561,6 +561,8 @@ describe('portable account pairing workflow', () => {
           })),
       };
       const installed: string[] = [];
+      // Exact evidence bytes each admission append submits.
+      const appendedEvidence: Uint8Array[] = [];
       const requester = makeAccountPairing({
         store: memoryStore(),
         now,
@@ -599,7 +601,8 @@ describe('portable account pairing workflow', () => {
               genesis: fill(0x11),
               deviceId: fill(0x70),
               sign: () => Effect.succeed({ requestId: 'admit-1', record: syntheticRecord(9) }),
-              append: () => Effect.void,
+              append: (_requestId, _record, _credentialHash, evidence) =>
+                Effect.sync(() => void appendedEvidence.push(evidence)),
               invitation: () => Effect.succeed(invitation),
               access: () => Effect.succeed({ workspaceId: 'w1', credential: '99'.repeat(32) }),
             },
@@ -807,6 +810,8 @@ describe('portable account pairing workflow', () => {
       expect(result.workspaces).toEqual([{ workspaceId: 'w1', outcome: 'admitted' }]);
       expect((await Effect.runPromise(requester.accountPairingRequest()))?.status).toBe('joined');
       expect(installed).toEqual([install]);
+      // The admission is submitted with the request row's own evidence, byte for byte.
+      expect(appendedEvidence).toEqual([pairingEvidence(0x30)]);
     }
   );
 });

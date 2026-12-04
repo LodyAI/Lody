@@ -216,14 +216,18 @@ export function makeRemoteMachinePairing(
     const previous = [...view.inspectState().devices.values()].find(
       (d) => d.kind === 'machine' && d.machineId === material.machineId
     );
-    const proposal = prepareLedgerCommand(view, Result.getOrThrow(Bytes.deviceId(input.ledgerSigner.deviceId)), {
-      _tag: 'AdmitDevice',
-      kind: 'machine',
-      machineId: material.machineId,
-      replaces: previous ? previous.deviceId : null,
-      keyBundle: possession.keyBundle,
-      possessionDigest: possession.possessionDigest,
-    });
+    const proposal = prepareLedgerCommand(
+      view,
+      Result.getOrThrow(Bytes.deviceId(input.ledgerSigner.deviceId)),
+      {
+        _tag: 'AdmitDevice',
+        kind: 'machine',
+        machineId: material.machineId,
+        replaces: previous ? previous.deviceId : null,
+        keyBundle: possession.keyBundle,
+        possessionDigest: possession.possessionDigest,
+      }
+    );
     if (Result.isFailure(proposal))
       return yield* Effect.fail(
         fail(proposal.failure.code === 'replay' ? 'pairing_key_revoked' : 'invalid-input')
@@ -327,6 +331,8 @@ export function makeRemoteMachinePairing(
         input.relay.append({
           workspaceId: input.workspaceId,
           ...pending.request,
+          // The admission's exact evidence, retained in the journal with the material.
+          evidenceHex: pending.material!.possessionEvidenceHex,
           credentialHash: pending.material!.credentialHash,
           machinePairingSessionId: session,
         })

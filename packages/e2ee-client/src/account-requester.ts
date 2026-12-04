@@ -136,10 +136,11 @@ export function makeAccountPairingBatch(ports: {
     }),
     append: Effect.fnUntraced(function* (workspaces) {
       const reply = yield* ports.append(
-        workspaces.map(({ workspace, requestId, record, credentialHash }) => ({
+        workspaces.map(({ workspace, requestId, record, credentialHash, evidence }) => ({
           workspaceId: workspace.workspaceId,
           requestId,
           recordHex: toHex(record),
+          evidenceHex: toHex(evidence),
           credentialHash: toHex(credentialHash),
         }))
       );
@@ -895,13 +896,14 @@ export function makePortableAccountPairingApprover(input: {
           ),
         refresh: () => Effect.asVoid(session.refresh()),
         sign: (row) => approval.sign(row),
-        append: (requestId, record, credentialHash) =>
+        append: (requestId, record, credentialHash, evidence) =>
           Effect.gen(function* () {
             const appended = yield* Effect.result(
               input.appendRecord({
                 workspaceId,
                 requestId,
                 recordHex: toHex(record),
+                evidenceHex: toHex(evidence),
                 credentialHash: toHex(credentialHash),
               })
             );

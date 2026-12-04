@@ -694,7 +694,7 @@ export function makePersonalCloudNetwork(
             Effect.mapError(() => new LedgerLogError({}))
           );
         },
-        appendCas: (anchor, expected, body) => {
+        appendCas: (anchor, expected, body, evidence) => {
           const original = hex(body);
           return Effect.gen(function* () {
             inline = undefined;
@@ -720,6 +720,7 @@ export function makePersonalCloudNetwork(
                   workspaceId: scope.workspaceId,
                   requestId: id,
                   recordHex: original,
+                  ...(evidence ? { evidenceHex: hex(evidence) } : {}),
                   ...(credentialHash ? { credentialHash } : {}),
                 }),
               z.object({

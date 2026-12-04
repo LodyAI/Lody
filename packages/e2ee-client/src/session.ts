@@ -307,11 +307,11 @@ export const openPersonalSession = Effect.fnUntraced(function* (
       )(rawControl).pipe(
         Context.add(LedgerSync, sync),
         Context.add(LedgerLog, {
-          appendCas: (anchor, point, record) =>
+          appendCas: (anchor, point, record, evidence) =>
             Effect.gen(function* () {
               const cell = yield* TurnSyncRef;
               if (cell) cell.current = null;
-              yield* log.appendCas(anchor, point, record);
+              yield* log.appendCas(anchor, point, record, evidence);
               if (cell) {
                 const local = yield* Effect.result(rawSync.current());
                 if (Result.isSuccess(local) && local.success.view.length > point.length)
@@ -1032,12 +1032,12 @@ export const openPersonalSession = Effect.fnUntraced(function* (
           return rpc;
         })
       );
-    const management = (command: LedgerCommand) =>
+    const management = (command: LedgerCommand, evidence: Uint8Array | null = null) =>
       serialRound(
         Effect.gen(function* () {
           yield* admitted();
           // An occupied journal must be explicitly resumed/ACKed, never converted to another user intent.
-          return yield* control.execute(command);
+          return yield* control.execute(command, evidence);
         })
       );
     let sharing: PersonalMachineSharing['Service'] | undefined;
@@ -1499,7 +1499,8 @@ export const openPersonalSession = Effect.fnUntraced(function* (
             return { ...result, items };
           })
         ),
-      /** The ledger command admitting this explicitly approved request, or null when the
+      /** The ledger command admitting this explicitly approved request, with the exact
+       * evidence it must be submitted with, or null when the
        * verified ledger already admits this device. Unattended automatic admission is refused. */
       admission: (requestId: string, mode: 'automatic' | 'explicit') =>
         run(
@@ -1536,7 +1537,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
             }
             // Only the package this session listed and showed for this very request may be signed.
             if (memberPreviews.get(requestId) !== keyPackageHex) return yield* fail('conflict');
-            return admitMember(proof.request);
+            return { command: admitMember(proof.request), evidence: proof.evidence };
           })
         ),
       read: (requestId: string) =>
@@ -1583,8 +1584,8 @@ export const openPersonalSession = Effect.fnUntraced(function* (
       (
         submitOriginal: PersonalRecoverySetupInput['submitOriginal']
       ): Parameters<typeof makeWorkspaceRecovery>[0]['submitOriginal'] =>
-      (record, registration) =>
-        submitOriginal(record, registration).pipe(
+      (record, registration, evidence) =>
+        submitOriginal(record, registration, evidence).pipe(
           Effect.tap((reply) =>
             serialRound(
               Effect.interruptible(
@@ -1825,7 +1826,9 @@ export const openPersonalSession = Effect.fnUntraced(function* (
           const cached = documents.get(JSON.stringify([resource, model, writeEpoch]));
           return cached ? Effect.succeed(cached) : run(document(resource, model, writeEpoch));
         }),
-      execute: (command: LedgerCommand) => run(management(command)),
+      /** `evidence`: the exact possession evidence of an admission command; null otherwise. */
+      execute: (command: LedgerCommand, evidence: Uint8Array | null = null) =>
+        run(management(command, evidence)),
       /** The deviceId ledger records use for a current device named by its transport key. */
       currentDeviceId: (transportKeyHex: string) =>
         run(
