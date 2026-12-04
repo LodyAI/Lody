@@ -299,6 +299,15 @@ pub trait ArtifactRegistryPort: Send + Sync {
     ) -> PortResult<AcpAuthenticateOutcome> {
         Err(PortError::capability_unavailable("acpAuthentication"))
     }
+
+    fn resolve_acp_launch_spec(
+        &self,
+        _config: &AgentConfigRecord,
+        _cwd: &Path,
+        _mcp_mounts: Vec<McpServerMount>,
+    ) -> PortResult<AcpSpawnSpec> {
+        Err(PortError::capability_unavailable("acpLaunchResolver"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -390,9 +399,12 @@ pub struct PermissionDecision {
     pub notes: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AcpInboundEvent {
     MessageChunk {
+        text: String,
+    },
+    ThoughtChunk {
         text: String,
     },
     ToolStatus {
@@ -400,16 +412,34 @@ pub enum AcpInboundEvent {
         title: String,
         status: String,
     },
+    ToolCallDetail {
+        tool_call_id: String,
+        title: Option<String>,
+        status: String,
+        kind: Option<String>,
+        raw_input: Option<Value>,
+        raw_output: Option<Value>,
+        content: Option<Value>,
+    },
     PermissionRequest {
         request_id: String,
         tool_call_id: String,
         title: String,
+    },
+    PermissionOptions {
+        request_id: String,
+        tool_call_id: String,
+        title: String,
+        options: Vec<Value>,
     },
     SessionActivity {
         activity: AcpNativeActivity,
     },
     PromptFinished {
         stop_reason: String,
+    },
+    PromptFailed {
+        message: String,
     },
     ProcessExited {
         exit_code: Option<i32>,
@@ -425,6 +455,9 @@ pub trait AcpSessionPort: Send + Sync {
     fn acp_session_id(&self) -> &str;
     fn advertises_session_activity(&self) -> bool {
         false
+    }
+    fn set_config_option(&self, _config_id: &str, _value: &Value) -> PortResult<()> {
+        Ok(())
     }
     fn send_prompt(&self, prompt_text: &str) -> PortResult<()>;
     fn steer(&self, prompt_text: &str) -> PortResult<SteerVerdict>;

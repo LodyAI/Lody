@@ -9,11 +9,13 @@ pub use lody_ports::{
     AutomationActivityPage, AutomationRegistrationInput, AutomationRunInput, AutomationWaitRecord,
     BackendProfile, BranchListPage, BranchListQuery, BrowseDirectoryEntry, BrowseDirectoryPage,
     BrowseDirectoryQuery, BrowseEntryHints, BrowseRootsInfo, CapabilitySet, CheckoutBranchOutcome,
-    CustomCommandSpec, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
-    DelegatedResultRecord, DiffCaptureScope, DiffFileEntry, DirectoryChildEntry, DirectoryListPage,
-    EntitlementStatus, FileSearchResult, HistoryBlock, HistoryTurnRecord, InboxCategory,
-    LocalMachineRegistration, LocalProjectGitSummary, LocalProjectId, LocalProjectRecord,
-    MAX_SCHEDULE_PROMPT_BYTES, MachineId, MachineIdentityRestoreOutcome, McpEnvVar, McpHttpHeader,
+    CustomCommandSpec, DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
+    DataPlaneSyncResult, DelegatedResultRecord, DiffCaptureScope, DiffFileEntry,
+    DirectoryChildEntry, DirectoryListPage, EntitlementStatus, FileSearchResult, HistoryBlock,
+    HistoryTurnRecord, InboxCategory, LocalMachineRegistration, LocalProjectGitSummary,
+    LocalProjectId, LocalProjectRecord, LoroMetaSessionInfo, LoroPendingUserTurn,
+    LoroSessionControlSnapshot, LoroSessionDocMutation, MAX_SCHEDULE_PROMPT_BYTES,
+    MachineFlockSessionCommand, MachineId, MachineIdentityRestoreOutcome, McpEnvVar, McpHttpHeader,
     McpServerMount, McpServerTransport, PendingInboxInputSummary, PermissionDecision,
     PlatformCapability, PortError, PortErrorKind, PortResult, PreparedProjectAdd,
     PreviewCandidateRecord, ProfileId, ProjectFileReadResult, ProjectSkillEntry,
@@ -826,4 +828,6 @@ pub trait ApplicationService: Send + Sync {
     ) -> PortResult<AcpAuthenticateOutcome> {
         Err(PortError::capability_unavailable("acpAuthentication"))
     }
+    fn set_data_plane_push_sink(&self, _sink: Arc<dyn DataPlanePushSink>) {}
+    fn notify_data_plane_room_changed(&self, _workspace_id: &WorkspaceId, _room: &DataPlaneRoom) {}
 }

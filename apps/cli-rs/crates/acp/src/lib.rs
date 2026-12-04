@@ -17,8 +17,8 @@ use lody_ports::{
     AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpNativeActivity, AcpProtocolVersion,
     AcpSessionArchiveMode, AcpSessionArchiveOutcome, AcpSessionPort, AcpSpawnSpec,
     AgentConfigRecord, ArtifactRegistryPort, InstalledArtifact, ManagedArtifactSource,
-    McpHttpHeader, McpServerTransport, PermissionDecision, PortError, PortErrorKind, PortResult,
-    SteerVerdict,
+    McpHttpHeader, McpServerMount, McpServerTransport, PermissionDecision, PortError,
+    PortErrorKind, PortResult, SteerVerdict,
 };
 pub use pty::PortablePtyManager;
 use serde::Deserialize;
@@ -303,6 +303,31 @@ impl ArtifactRegistryPort for ManagedArtifactInstaller {
             request,
             on_progress,
         )
+    }
+
+    fn resolve_acp_launch_spec(
+        &self,
+        config: &AgentConfigRecord,
+        cwd: &Path,
+        mcp_mounts: Vec<McpServerMount>,
+    ) -> PortResult<AcpSpawnSpec> {
+        let noop = |_p: AcpBinaryProgress| {};
+        let launch = launch_resolver::resolve_acp_launch(
+            &self.in_flight,
+            &self.source,
+            &self.install_root,
+            self.proxy_url.as_deref(),
+            config,
+            &noop,
+        )?;
+        Ok(AcpSpawnSpec {
+            adapter_id: format!("{}:{}", config.cli_type, config.agent_type),
+            command: launch.command,
+            args: launch.args,
+            cwd: cwd.to_path_buf(),
+            env: launch.env,
+            mcp_mounts,
+        })
     }
 }
 
@@ -952,6 +977,72 @@ impl AcpSessionPort for StdioAcpSession {
         self.advertises_session_activity
     }
 
+    fn set_config_option(&self, config_id: &str, value: &Value) -> PortResult<()> {
+        if self.protocol_version == AcpProtocolVersion::V2 {
+            let params = if let Some(b) = value.as_bool() {
+                json!({
+                    "sessionId": self.acp_session_id,
+                    "configId": config_id,
+                    "type": "boolean",
+                    "value": b,
+                })
+            } else {
+                json!({
+                    "sessionId": self.acp_session_id,
+                    "configId": config_id,
+                    "type": "id",
+                    "value": value,
+                })
+            };
+            let _ = self.shared.call_blocking(
+                "session/set_config_option",
+                params,
+                Duration::from_secs(10),
+            )?;
+            return Ok(());
+        }
+
+        let res = self.shared.call_blocking(
+            "session/set_config_option",
+            json!({
+                "sessionId": self.acp_session_id,
+                "configId": config_id,
+                "value": value,
+            }),
+            Duration::from_secs(10),
+        );
+        if res.is_ok() {
+            return Ok(());
+        }
+        if config_id == "mode"
+            && let Some(mode_id) = value.as_str()
+        {
+            let _ = self.shared.call_blocking(
+                "session/set_mode",
+                json!({
+                    "sessionId": self.acp_session_id,
+                    "modeId": mode_id,
+                }),
+                Duration::from_secs(10),
+            )?;
+            return Ok(());
+        }
+        if config_id == "model"
+            && let Some(model_id) = value.as_str()
+        {
+            let _ = self.shared.call_blocking(
+                "session/set_model",
+                json!({
+                    "sessionId": self.acp_session_id,
+                    "modelId": model_id,
+                }),
+                Duration::from_secs(10),
+            )?;
+            return Ok(());
+        }
+        res.map(|_| ())
+    }
+
     fn send_prompt(&self, prompt_text: &str) -> PortResult<()> {
         let req_id = self.shared.next_rpc_id.fetch_add(1, Ordering::SeqCst);
         self.shared.active_prompt_id.store(req_id, Ordering::SeqCst);
@@ -1326,11 +1417,12 @@ fn run_stdout_reader(
                     shared.prompt_in_flight.store(false, Ordering::SeqCst);
                     notify_steer_waiters_on_turn_end(&shared, id_num);
                     if let Some(err) = msg.get("error") {
-                        sink.on_acp_event(AcpInboundEvent::ProcessExited {
-                            exit_code: Some(-1),
-                            prompt_was_in_flight: true,
-                        });
-                        let _ = err;
+                        let message = err
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("ACP prompt failed")
+                            .to_string();
+                        sink.on_acp_event(AcpInboundEvent::PromptFailed { message });
                     } else {
                         let stop_reason = msg
                             .get("result")
@@ -1443,15 +1535,26 @@ fn run_stdout_reader(
                         .and_then(Value::as_str)
                         .unwrap_or("Permission request")
                         .to_string();
+                    let options = params
+                        .get("options")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
                     shared
                         .pending_permissions
                         .lock()
                         .expect("pending_permissions lock")
                         .insert(req_id.clone(), raw_id);
                     sink.on_acp_event(AcpInboundEvent::PermissionRequest {
+                        request_id: req_id.clone(),
+                        tool_call_id: tool_call_id.clone(),
+                        title: title.clone(),
+                    });
+                    sink.on_acp_event(AcpInboundEvent::PermissionOptions {
                         request_id: req_id,
                         tool_call_id,
                         title,
+                        options,
                     });
                 }
             }
@@ -1489,12 +1592,32 @@ fn dispatch_session_update(update: &Value, sink: &dyn AcpEventSink) {
             {
                 return;
             }
+            if let Some(content) = update.get("content")
+                && let Some(text) = content.get("text").and_then(Value::as_str)
+            {
+                let content_type = content
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("text");
+                if matches!(content_type, "thought" | "thinking") {
+                    sink.on_acp_event(AcpInboundEvent::ThoughtChunk {
+                        text: text.to_string(),
+                    });
+                } else {
+                    sink.on_acp_event(AcpInboundEvent::MessageChunk {
+                        text: text.to_string(),
+                    });
+                }
+            }
+        }
+        "agent_thought_chunk" | "session_thought_chunk" | "thought_chunk" => {
             if let Some(text) = update
                 .get("content")
                 .and_then(|c| c.get("text"))
+                .or_else(|| update.get("text"))
                 .and_then(Value::as_str)
             {
-                sink.on_acp_event(AcpInboundEvent::MessageChunk {
+                sink.on_acp_event(AcpInboundEvent::ThoughtChunk {
                     text: text.to_string(),
                 });
             }
@@ -1520,20 +1643,36 @@ fn dispatch_session_update(update: &Value, sink: &dyn AcpEventSink) {
                 .and_then(Value::as_str)
                 .unwrap_or("tool")
                 .to_string();
-            let title = update
+            let title_opt = update
                 .get("title")
                 .and_then(Value::as_str)
-                .unwrap_or("tool")
-                .to_string();
+                .map(ToOwned::to_owned);
+            let title = title_opt.clone().unwrap_or_else(|| "tool".to_string());
             let status = update
                 .get("status")
                 .and_then(Value::as_str)
                 .unwrap_or("pending")
                 .to_string();
+            let tool_kind = update
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let raw_input = update.get("rawInput").cloned();
+            let raw_output = update.get("rawOutput").cloned();
+            let content = update.get("content").cloned();
             sink.on_acp_event(AcpInboundEvent::ToolStatus {
-                tool_call_id,
+                tool_call_id: tool_call_id.clone(),
                 title,
+                status: status.clone(),
+            });
+            sink.on_acp_event(AcpInboundEvent::ToolCallDetail {
+                tool_call_id,
+                title: title_opt,
                 status,
+                kind: tool_kind,
+                raw_input,
+                raw_output,
+                content,
             });
         }
         _ => {}

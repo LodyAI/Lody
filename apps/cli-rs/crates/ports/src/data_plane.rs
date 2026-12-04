@@ -583,6 +583,99 @@ pub struct LocalMachineRegistration {
     pub os: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoroMetaSessionInfo {
+    pub session_id: String,
+    pub machine_id: String,
+    pub agent_config_id: Option<String>,
+    pub cli_type: String,
+    pub agent_type: String,
+    pub local_project_id: Option<String>,
+    pub latest_user_msg_id: Option<String>,
+    pub last_handled_user_msg_id: Option<String>,
+    pub last_canceled_turn: Option<String>,
+    pub is_archived: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoroPendingUserTurn {
+    pub turn_id: String,
+    pub user_id: Option<String>,
+    pub prompt: String,
+    pub cli_type: Option<String>,
+    pub agent_type: Option<String>,
+    pub mode_id: Option<String>,
+    pub model_id: Option<String>,
+    pub config_option_values: std::collections::BTreeMap<String, Value>,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoroSessionControlSnapshot {
+    pub cancel_request_id: Option<String>,
+    pub cancel_turn_id: Option<String>,
+    pub resolved_permissions: std::collections::BTreeMap<String, Value>,
+    pub queued_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum LoroSessionDocMutation {
+    SetUserTurnStatus {
+        turn_id: String,
+        status: String,
+        mark_read: bool,
+    },
+    EnsureAssistantTurn {
+        assistant_id: String,
+        user_turn_id: String,
+        timestamp: String,
+        started_at: u64,
+        model_info: Option<Value>,
+    },
+    AppendAssistantText {
+        assistant_id: String,
+        text: String,
+    },
+    AppendAssistantThought {
+        assistant_id: String,
+        text: String,
+    },
+    UpsertAssistantToolCall {
+        assistant_id: String,
+        tool_call_id: String,
+        title: Option<String>,
+        status: String,
+        kind: Option<String>,
+        raw_input: Option<Value>,
+        raw_output: Option<Value>,
+        content: Option<Value>,
+        permission_request: Option<Value>,
+    },
+    FinishAssistantTurn {
+        assistant_id: String,
+        ended_at: u64,
+        error_text: Option<String>,
+    },
+    PromoteFirstQueuedMessage {
+        new_turn_id: String,
+        timestamp: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MachineFlockSessionCommand {
+    Archive { session_id: String },
+    Delete { session_id: String },
+}
+
+pub trait DataPlanePushSink: Send + Sync {
+    fn notify_room_updated(&self, workspace_id: &str, room: DataPlaneRoom);
+    fn push_session_presence(&self, workspace_id: &str, session_id: &str, status: Option<Value>);
+}
+
 pub trait DataPlaneSyncPort: Send + Sync {
     fn export_room_delta(
         &self,
@@ -653,5 +746,75 @@ pub trait DataPlaneSyncPort: Send + Sync {
         _per_model: &std::collections::BTreeMap<String, Value>,
     ) -> PortResult<()> {
         Ok(())
+    }
+
+    fn list_machine_sessions_needing_dispatch(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+    ) -> PortResult<Vec<LoroMetaSessionInfo>> {
+        Ok(Vec::new())
+    }
+
+    fn read_local_project_root(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+        _local_project_id: &str,
+    ) -> PortResult<Option<std::path::PathBuf>> {
+        Ok(None)
+    }
+
+    fn read_pending_loro_session_turns(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+    ) -> PortResult<Vec<LoroPendingUserTurn>> {
+        Ok(Vec::new())
+    }
+
+    fn read_loro_session_control(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+    ) -> PortResult<LoroSessionControlSnapshot> {
+        Ok(LoroSessionControlSnapshot::default())
+    }
+
+    fn update_loro_session_meta_fields(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+        _fields: &std::collections::BTreeMap<String, Value>,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+
+    fn mutate_loro_session_doc(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+        _mutation: &LoroSessionDocMutation,
+    ) -> PortResult<Option<String>> {
+        Ok(None)
+    }
+
+    fn drain_machine_flock_session_commands(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+    ) -> PortResult<Vec<MachineFlockSessionCommand>> {
+        Ok(Vec::new())
+    }
+
+    fn encode_session_presence(
+        &self,
+        _machine_id: &str,
+        _instance_id: &str,
+        _session_id: &str,
+        _status: Option<&Value>,
+        _now_ms: u64,
+    ) -> PortResult<Option<String>> {
+        Ok(None)
     }
 }

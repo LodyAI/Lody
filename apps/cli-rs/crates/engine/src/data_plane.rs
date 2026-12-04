@@ -543,4 +543,85 @@ impl DataPlaneSyncPort for LoroEngineHub {
         }
         Ok(())
     }
+
+    fn list_machine_sessions_needing_dispatch(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> PortResult<Vec<lody_ports::LoroMetaSessionInfo>> {
+        crate::session_loro::list_machine_sessions_needing_dispatch(self, workspace_id, machine_id)
+    }
+
+    fn read_local_project_root(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+        local_project_id: &str,
+    ) -> PortResult<Option<std::path::PathBuf>> {
+        crate::session_loro::read_local_project_root(
+            self,
+            workspace_id,
+            machine_id,
+            local_project_id,
+        )
+    }
+
+    fn read_pending_loro_session_turns(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> PortResult<Vec<lody_ports::LoroPendingUserTurn>> {
+        crate::session_loro::read_pending_loro_session_turns(self, workspace_id, session_id)
+    }
+
+    fn read_loro_session_control(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> PortResult<lody_ports::LoroSessionControlSnapshot> {
+        crate::session_loro::read_loro_session_control(self, workspace_id, session_id)
+    }
+
+    fn update_loro_session_meta_fields(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        fields: &BTreeMap<String, Value>,
+    ) -> PortResult<()> {
+        crate::session_loro::update_loro_session_meta_fields(self, workspace_id, session_id, fields)
+    }
+
+    fn mutate_loro_session_doc(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        mutation: &lody_ports::LoroSessionDocMutation,
+    ) -> PortResult<Option<String>> {
+        crate::session_loro::mutate_loro_session_doc(self, workspace_id, session_id, mutation)
+    }
+
+    fn drain_machine_flock_session_commands(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> PortResult<Vec<lody_ports::MachineFlockSessionCommand>> {
+        crate::session_loro::drain_machine_flock_session_commands(self, workspace_id, machine_id)
+    }
+
+    fn encode_session_presence(
+        &self,
+        machine_id: &str,
+        instance_id: &str,
+        session_id: &str,
+        status: Option<&Value>,
+        now_ms: u64,
+    ) -> PortResult<Option<String>> {
+        crate::session_loro::encode_session_presence(
+            machine_id,
+            instance_id,
+            session_id,
+            status,
+            now_ms,
+        )
+    }
 }

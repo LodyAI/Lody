@@ -2006,6 +2006,7 @@ name = "lody-runtime"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "chrono",
  "lody-app",
  "lody-kernel",
  "lody-ports",

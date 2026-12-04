@@ -268,6 +268,13 @@ impl AcpEventSink for ActorAcpSink {
                 text,
                 observed_at_ms: current_epoch_ms_u64(),
             }),
+            AcpInboundEvent::ThoughtChunk { .. }
+            | AcpInboundEvent::ToolCallDetail { .. }
+            | AcpInboundEvent::PermissionOptions { .. } => None,
+            AcpInboundEvent::PromptFailed { message } => Some(KernelEvent::AgentCrashed {
+                generation,
+                code: message,
+            }),
             AcpInboundEvent::ToolStatus {
                 tool_call_id,
                 title,

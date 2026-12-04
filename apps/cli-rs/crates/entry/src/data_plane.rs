@@ -1,6 +1,6 @@
 use lody_app::{
-    DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, LocalMachineRegistration, PortError,
-    PortErrorKind, PortResult, WorkspaceId,
+    DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, LocalMachineRegistration,
+    PortError, PortErrorKind, PortResult, WorkspaceId,
 };
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -119,12 +119,16 @@ struct ChunkAssembly {
     parts: BTreeMap<usize, String>,
 }
 
+type RoomChangedCallback = Arc<dyn Fn(&WorkspaceId, &DataPlaneRoom) + Send + Sync>;
+
 struct DataPlaneHub {
     sync_port: Arc<dyn DataPlaneSyncPort>,
     local_machine: Option<LocalMachineDataPlaneConfig>,
     presence_instance_id: Option<String>,
     registered_workspaces: Mutex<BTreeSet<String>>,
     presence_receivers: Mutex<BTreeMap<(u64, String), mpsc::UnboundedSender<String>>>,
+    active_session_presence: Mutex<BTreeMap<(String, String), Value>>,
+    on_room_changed: Mutex<Option<RoomChangedCallback>>,
     rooms: Mutex<BTreeMap<(String, DataPlaneRoom), Vec<PeerSubscription>>>,
     connections: Mutex<BTreeMap<u64, mpsc::UnboundedSender<String>>>,
     transfer_seq: AtomicU64,
@@ -144,10 +148,68 @@ impl DataPlaneHub {
             presence_instance_id,
             registered_workspaces: Mutex::new(BTreeSet::new()),
             presence_receivers: Mutex::new(BTreeMap::new()),
+            active_session_presence: Mutex::new(BTreeMap::new()),
+            on_room_changed: Mutex::new(None),
             rooms: Mutex::new(BTreeMap::new()),
             connections: Mutex::new(BTreeMap::new()),
             transfer_seq: AtomicU64::new(1),
         })
+    }
+
+    fn fire_room_changed(&self, workspace_id: &str, room: &DataPlaneRoom) {
+        let cb = self.on_room_changed.lock().expect("dp cb lock").clone();
+        if let Some(f) = cb {
+            f(&WorkspaceId(workspace_id.to_string()), room);
+        }
+    }
+
+    fn push_session_presence(&self, workspace_id: &str, session_id: &str, status: Option<Value>) {
+        let (Some(cfg), Some(instance_id)) = (&self.local_machine, &self.presence_instance_id)
+        else {
+            return;
+        };
+        {
+            let mut active = self
+                .active_session_presence
+                .lock()
+                .expect("dp session presence lock");
+            let key = (workspace_id.to_string(), session_id.to_string());
+            match &status {
+                Some(s) => {
+                    active.insert(key, s.clone());
+                }
+                None => {
+                    active.remove(&key);
+                }
+            }
+        }
+        let Ok(Some(data_b64)) = self.sync_port.encode_session_presence(
+            &cfg.registration.machine_id,
+            instance_id,
+            session_id,
+            status.as_ref(),
+            current_epoch_ms(),
+        ) else {
+            return;
+        };
+        let targets: Vec<mpsc::UnboundedSender<String>> = {
+            let map = self.presence_receivers.lock().expect("dp presence lock");
+            map.iter()
+                .filter(|((_, ws), _)| ws == workspace_id)
+                .map(|(_, tx)| tx.clone())
+                .collect()
+        };
+        for tx in targets {
+            send_json(
+                &tx,
+                &json!({
+                    "type": "presence",
+                    "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+                    "workspaceId": workspace_id,
+                    "dataBase64": data_b64,
+                }),
+            );
+        }
     }
 
     fn registration_for_workspace(&self, workspace_id: &str) -> Option<LocalMachineRegistration> {
@@ -253,9 +315,9 @@ impl DataPlaneHub {
         ) else {
             return;
         };
-        for (workspace_id, tx) in targets {
+        for (workspace_id, tx) in &targets {
             send_json(
-                &tx,
+                tx,
                 &json!({
                     "type": "presence",
                     "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
@@ -263,6 +325,39 @@ impl DataPlaneHub {
                     "dataBase64": data_b64,
                 }),
             );
+        }
+        let active_sessions: Vec<(String, String, Value)> = {
+            let map = self
+                .active_session_presence
+                .lock()
+                .expect("dp session presence lock");
+            map.iter()
+                .map(|((ws, sid), st)| (ws.clone(), sid.clone(), st.clone()))
+                .collect()
+        };
+        let now_ms = current_epoch_ms();
+        for (ws_id, sid, st) in active_sessions {
+            if let Ok(Some(sess_b64)) = self.sync_port.encode_session_presence(
+                &cfg.registration.machine_id,
+                instance_id,
+                &sid,
+                Some(&st),
+                now_ms,
+            ) {
+                for (target_ws, tx) in &targets {
+                    if target_ws == &ws_id {
+                        send_json(
+                            tx,
+                            &json!({
+                                "type": "presence",
+                                "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+                                "workspaceId": target_ws,
+                                "dataBase64": sess_b64,
+                            }),
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -401,6 +496,10 @@ pub struct DataPlaneBroadcaster {
 }
 
 impl DataPlaneBroadcaster {
+    pub fn set_room_changed_callback(&self, cb: RoomChangedCallback) {
+        *self.hub.on_room_changed.lock().expect("dp cb lock") = Some(cb);
+    }
+
     pub async fn notify_room_updated(&self, workspace_id: &str, room: DataPlaneRoom) {
         let subs = self.hub.all_subscribers(workspace_id, &room);
         if subs.is_empty() {
@@ -446,6 +545,23 @@ impl DataPlaneBroadcaster {
                 }
             }
         }
+    }
+}
+
+impl DataPlanePushSink for DataPlaneBroadcaster {
+    fn notify_room_updated(&self, workspace_id: &str, room: DataPlaneRoom) {
+        let this = self.clone();
+        let ws = workspace_id.to_string();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                this.notify_room_updated(&ws, room).await;
+            });
+        }
+    }
+
+    fn push_session_presence(&self, workspace_id: &str, session_id: &str, status: Option<Value>) {
+        self.hub
+            .push_session_presence(workspace_id, session_id, status);
     }
 }
 
@@ -763,6 +879,9 @@ async fn handle_client_line(
                         upd.insert("payload".to_string(), extra);
                         send_json(tx, &Value::Object(upd));
                     }
+                    if matches!(room, DataPlaneRoom::Meta) {
+                        hub.fire_room_changed(workspace_id, &room);
+                    }
                     send_json(
                         tx,
                         &json!({
@@ -921,6 +1040,7 @@ async fn handle_client_line(
             };
 
             hub.update_peer_version(conn_id, workspace_id, peer_id, &room, new_version);
+            hub.fire_room_changed(workspace_id, &room);
 
             let others = hub.other_subscribers(workspace_id, &room, peer_id);
             let room_val = serde_json::to_value(&room).unwrap_or(Value::Null);

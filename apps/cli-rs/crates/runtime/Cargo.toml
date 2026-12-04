@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 base64.workspace = true
+chrono.workspace = true
 lody-app.workspace = true
 lody-kernel.workspace = true
 lody-ports.workspace = true

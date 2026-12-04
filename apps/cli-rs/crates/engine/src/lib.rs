@@ -7,6 +7,7 @@ pub mod intent;
 pub mod projects;
 pub mod repo_client;
 pub mod schedules;
+mod session_loro;
 
 pub use history::RoostHistoryStore;
 pub use hub::{LoroEngineHub, WorkspaceE2eeState};

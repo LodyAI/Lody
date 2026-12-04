@@ -2505,6 +2505,8 @@ pub async fn serve_local_daemon_with_data_plane(
     );
 
     let (dp_path, dp_broadcaster, dp_task) = if let Some(sync_port) = data_plane {
+        let initial_workspaces: Vec<String> =
+            local_machine_cfg.workspace_owners.keys().cloned().collect();
         let (path, broadcaster, task) =
             crate::data_plane::start_local_loro_data_plane_server_with_broadcaster(
                 data_dir,
@@ -2515,6 +2517,14 @@ pub async fn serve_local_daemon_with_data_plane(
                 Arc::clone(&shutdown),
             )
             .await?;
+        service.set_data_plane_push_sink(Arc::new(broadcaster.clone()));
+        let svc_for_dp = Arc::clone(&service);
+        broadcaster.set_room_changed_callback(Arc::new(move |ws, room| {
+            svc_for_dp.notify_data_plane_room_changed(ws, room);
+        }));
+        for ws in initial_workspaces {
+            service.notify_data_plane_room_changed(&WorkspaceId(ws), &DataPlaneRoom::Meta);
+        }
         (Some(path), Some(broadcaster), Some(task))
     } else {
         (None, None, None)

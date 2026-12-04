@@ -3,6 +3,7 @@
 
 pub mod actor;
 pub mod automation_runner;
+mod loro_session_runner;
 pub mod pr_poller_runner;
 pub mod remote_sync_runner;
 pub mod schedule_runner;
@@ -91,6 +92,7 @@ pub struct DaemonDependencies {
 pub struct DaemonRuntime {
     deps: Arc<DaemonDependencies>,
     data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
+    loro_runner: Option<loro_session_runner::LoroSessionRunner>,
     mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
     mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
     acp_start_semaphore: Arc<Semaphore>,
@@ -141,6 +143,7 @@ impl DaemonRuntime {
         Self {
             deps: Arc::new(deps),
             data_plane: None,
+            loro_runner: None,
             mcp_endpoint: Arc::new(RwLock::new(None)),
             mcp_stdio_mount_builder: None,
             acp_start_semaphore: Arc::new(Semaphore::new(max_starts)),
@@ -152,12 +155,27 @@ impl DaemonRuntime {
     }
 
     pub fn with_data_plane(mut self, data_plane: Arc<dyn DataPlaneSyncPort>) -> Self {
+        let runner = loro_session_runner::LoroSessionRunner::new(
+            Arc::clone(&self.deps),
+            Arc::clone(&data_plane),
+            Arc::clone(&self.mcp_endpoint),
+            self.mcp_stdio_mount_builder.clone(),
+        );
         self.data_plane = Some(data_plane);
+        self.loro_runner = Some(runner);
         self
     }
 
     pub fn with_mcp_stdio_mount_builder(mut self, builder: Arc<McpStdioMountBuilder>) -> Self {
         self.mcp_stdio_mount_builder = Some(builder);
+        if let Some(dp) = self.data_plane.clone() {
+            self.loro_runner = Some(loro_session_runner::LoroSessionRunner::new(
+                Arc::clone(&self.deps),
+                dp,
+                Arc::clone(&self.mcp_endpoint),
+                self.mcp_stdio_mount_builder.clone(),
+            ));
+        }
         self
     }
 
@@ -1247,6 +1265,9 @@ impl DaemonRuntime {
                 pause_inbox,
             } => {
                 let _ = self.resolve_session_dispatch_requester(caller).await?;
+                if let Some(runner) = &self.loro_runner {
+                    let _ = runner.cancel_session(&workspace_id, &session_id.0);
+                }
                 if let Some(handle) = self.session_handle(&workspace_id, &session_id) {
                     handle.cancel(pause_inbox).await?;
                 } else {
@@ -1268,6 +1289,9 @@ impl DaemonRuntime {
                 decision,
             } => {
                 let request_id = decision.request_id.clone();
+                if let Some(runner) = &self.loro_runner {
+                    let _ = runner.reply_permission(&workspace_id, &session_id.0, &decision);
+                }
                 if let Some(handle) = self.session_handle(&workspace_id, &session_id) {
                     handle.reply_permission(decision).await?;
                 }
@@ -2045,6 +2069,9 @@ impl DaemonRuntime {
     }
 
     pub async fn shutdown(&self) {
+        if let Some(runner) = &self.loro_runner {
+            runner.shutdown();
+        }
         self.deps.pty.close_all_terminals();
         let (handles, supervisors) = self
             .workspaces
@@ -2824,5 +2851,21 @@ impl ApplicationService for DaemonRuntime {
             outcome.capabilities_refreshed = Some(refreshed);
         }
         Ok(outcome)
+    }
+
+    fn set_data_plane_push_sink(&self, sink: Arc<dyn lody_ports::DataPlanePushSink>) {
+        if let Some(runner) = &self.loro_runner {
+            runner.set_push_sink(sink);
+        }
+    }
+
+    fn notify_data_plane_room_changed(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &lody_ports::DataPlaneRoom,
+    ) {
+        if let Some(runner) = &self.loro_runner {
+            runner.notify_room_changed(workspace_id, room);
+        }
     }
 }

@@ -1,0 +1,825 @@
+use crate::hub::{LoroEngineHub, map_v2_err};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use lody_ports::{
+    LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionControlSnapshot, LoroSessionDocMutation,
+    MachineFlockSessionCommand, PortError, PortErrorKind, PortResult, WorkspaceId,
+};
+use loro::awareness::EphemeralStore;
+use loro::{ExportMode, LoroDoc, LoroList, LoroMap, LoroText, LoroValue, ValueOrContainer};
+use loro_repo_engine::{ClientRequest, RoomKey, RpcResult};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+const LODY_PRESENCE_TTL_MS: i64 = 90_000;
+
+fn encode_uri_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        let unreserved = byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+            );
+        if unreserved {
+            out.push(*byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+pub(crate) fn json_to_loro_value(val: &Value) -> LoroValue {
+    match val {
+        Value::Null => LoroValue::Null,
+        Value::Bool(b) => LoroValue::Bool(*b),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                LoroValue::I64(i)
+            } else if let Some(u) = n.as_u64() {
+                if let Ok(i) = i64::try_from(u) {
+                    LoroValue::I64(i)
+                } else {
+                    LoroValue::Double(u as f64)
+                }
+            } else {
+                LoroValue::Double(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        Value::String(s) => LoroValue::String(s.clone().into()),
+        Value::Array(arr) => LoroValue::List(arr.iter().map(json_to_loro_value).collect()),
+        Value::Object(obj) => {
+            let mut map = HashMap::with_capacity(obj.len());
+            for (k, v) in obj {
+                map.insert(k.clone(), json_to_loro_value(v));
+            }
+            LoroValue::Map(map.into())
+        }
+    }
+}
+
+fn loro_to_json(val: &LoroValue) -> Value {
+    match val {
+        LoroValue::Null => Value::Null,
+        LoroValue::Bool(b) => Value::Bool(*b),
+        LoroValue::I64(i) => json!(i),
+        LoroValue::Double(f) => json!(f),
+        LoroValue::String(s) => Value::String(s.to_string()),
+        LoroValue::Binary(b) => Value::String(STANDARD.encode(b.as_slice())),
+        LoroValue::List(arr) => Value::Array(arr.iter().map(loro_to_json).collect()),
+        LoroValue::Map(map) => {
+            let mut obj = serde_json::Map::new();
+            for (k, v) in map.iter() {
+                obj.insert(k.clone(), loro_to_json(v));
+            }
+            Value::Object(obj)
+        }
+        LoroValue::Container(_) => Value::Null,
+    }
+}
+
+fn load_session_doc(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+) -> PortResult<(RoomKey, LoroDoc)> {
+    let room = RoomKey::doc(format!("session-{session_id}"));
+    hub.ensure_room(workspace_id, &room, BTreeMap::new())?;
+    let res = hub
+        .engine()
+        .execute(ClientRequest::LoroExportRaw {
+            namespace: workspace_id.0.clone(),
+            room: room.clone(),
+        })
+        .map_err(map_v2_err)?;
+    let RpcResult::RawBytes { bytes_b64, .. } = res else {
+        return Err(PortError::new(
+            PortErrorKind::Internal,
+            "unexpected rpc result for loro_export_raw",
+        ));
+    };
+    let doc = LoroDoc::new();
+    if !bytes_b64.is_empty() {
+        let bytes = STANDARD
+            .decode(&bytes_b64)
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        if !bytes.is_empty() {
+            doc.import(&bytes)
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        }
+    }
+    Ok((room, doc))
+}
+
+fn commit_session_doc_delta(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    doc: &LoroDoc,
+    before_vv: &loro::VersionVector,
+) -> PortResult<()> {
+    doc.commit();
+    let delta = doc
+        .export(ExportMode::updates(before_vv))
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+    if delta.is_empty() {
+        return Ok(());
+    }
+    let _ = hub
+        .engine()
+        .execute(ClientRequest::LoroImportRaw {
+            namespace: workspace_id.0.clone(),
+            room: room.clone(),
+            bytes_b64: STANDARD.encode(delta),
+            writer: None,
+        })
+        .map_err(map_v2_err)?;
+    Ok(())
+}
+
+fn find_history_entry_map(history: &LoroList, target_id: &str) -> Option<LoroMap> {
+    let len = history.len();
+    for idx in (0..len).rev() {
+        if let Some(ValueOrContainer::Container(c)) = history.get(idx)
+            && let Some(map) = c.into_map().ok()
+            && let Some(ValueOrContainer::Value(LoroValue::String(id))) = map.get("id")
+            && id.as_str() == target_id
+        {
+            return Some(map);
+        }
+    }
+    None
+}
+
+fn get_or_create_items_list(entry_map: &LoroMap) -> PortResult<LoroList> {
+    if let Some(ValueOrContainer::Container(c)) = entry_map.get("items")
+        && let Ok(list) = c.into_list()
+    {
+        return Ok(list);
+    }
+    entry_map
+        .insert_container("items", LoroList::new())
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))
+}
+
+fn append_streaming_text_item(entry_map: &LoroMap, item_type: &str, chunk: &str) -> PortResult<()> {
+    if chunk.is_empty() {
+        return Ok(());
+    }
+    let items = get_or_create_items_list(entry_map)?;
+    if !items.is_empty()
+        && let Some(ValueOrContainer::Container(c)) = items.get(items.len() - 1)
+        && let Ok(last_map) = c.into_map()
+        && let Some(ValueOrContainer::Value(LoroValue::String(kind))) = last_map.get("type")
+        && kind.as_str() == item_type
+    {
+        if let Some(ValueOrContainer::Container(tc)) = last_map.get("text")
+            && let Ok(lt) = tc.into_text()
+        {
+            lt.push_str(chunk)
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+            return Ok(());
+        }
+        let existing = match last_map.get("text") {
+            Some(ValueOrContainer::Value(LoroValue::String(s))) => s.to_string(),
+            _ => String::new(),
+        };
+        let lt = last_map
+            .insert_container("text", LoroText::new())
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        if !existing.is_empty() {
+            lt.push_str(&existing)
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        }
+        lt.push_str(chunk)
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        return Ok(());
+    }
+
+    let item_map = items
+        .push_container(LoroMap::new())
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+    item_map
+        .insert("type", item_type)
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+    let lt = item_map
+        .insert_container("text", LoroText::new())
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+    lt.push_str(chunk)
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+    Ok(())
+}
+
+pub(crate) fn list_machine_sessions_needing_dispatch(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    machine_id: &str,
+) -> PortResult<Vec<LoroMetaSessionInfo>> {
+    let meta_room = RoomKey::meta();
+    hub.ensure_room(workspace_id, &meta_room, BTreeMap::new())?;
+    let existence_rows = hub.flock_scan_prefix(workspace_id, &meta_room, &["e"])?;
+    let mut active_session_rooms = Vec::new();
+    for (key, val) in existence_rows {
+        if key.len() == 2 && key[1].starts_with("session-") && val.as_bool() == Some(true) {
+            active_session_rooms.push(key[1].clone());
+        }
+    }
+
+    let mut out = Vec::new();
+    for room_id in active_session_rooms {
+        let Some(session_id) = room_id.strip_prefix("session-") else {
+            continue;
+        };
+        let rows = hub.flock_scan_prefix(workspace_id, &meta_room, &["m", &room_id])?;
+        let mut fields = serde_json::Map::new();
+        for (key, val) in rows {
+            if key.len() == 2
+                && let Some(obj) = val.as_object()
+            {
+                for (k, v) in obj {
+                    fields.insert(k.clone(), v.clone());
+                }
+            } else if key.len() >= 3 {
+                fields.insert(key[2].clone(), val);
+            }
+        }
+        let owner_mid = fields
+            .get("machineId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if owner_mid != machine_id {
+            continue;
+        }
+        let is_archived = fields
+            .get("isArchived")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if is_archived {
+            continue;
+        }
+        let latest = fields
+            .get("latestUserMsgId")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let handled = fields
+            .get("lastHandledUserMsgId")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let canceled = fields
+            .get("lastCanceledTurn")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let local_project_id = fields.get("project").and_then(|p| {
+            if p.get("kind").and_then(Value::as_str) == Some("local") {
+                p.get("localProjectId")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            } else {
+                None
+            }
+        });
+        out.push(LoroMetaSessionInfo {
+            session_id: session_id.to_string(),
+            machine_id: owner_mid.to_string(),
+            agent_config_id: fields
+                .get("agentConfigId")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            cli_type: fields
+                .get("cliType")
+                .and_then(Value::as_str)
+                .unwrap_or("builtin")
+                .to_string(),
+            agent_type: fields
+                .get("agentType")
+                .and_then(Value::as_str)
+                .unwrap_or("codex")
+                .to_string(),
+            local_project_id,
+            latest_user_msg_id: latest,
+            last_handled_user_msg_id: handled,
+            last_canceled_turn: canceled,
+            is_archived,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn read_local_project_root(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    machine_id: &str,
+    local_project_id: &str,
+) -> PortResult<Option<PathBuf>> {
+    let machine_flock_id = format!("{}:mf:{machine_id}", workspace_id.0);
+    let machine_flock = RoomKey::flock(machine_flock_id);
+    if let Some(proj) = hub.flock_get_optional(
+        workspace_id,
+        &machine_flock,
+        &["localProject", local_project_id],
+    )? {
+        let root = proj
+            .get("rootPath")
+            .or_else(|| proj.get("path"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(p) = root {
+            return Ok(Some(PathBuf::from(p)));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn read_pending_loro_session_turns(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+) -> PortResult<Vec<LoroPendingUserTurn>> {
+    let (_, doc) = load_session_doc(hub, workspace_id, session_id)?;
+    let root = loro_to_json(&doc.get_deep_value());
+    let Some(history) = root.get("history").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for entry in history {
+        if entry.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        let Some(turn_id) = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            continue;
+        };
+        let status = entry
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| {
+                if entry.get("read").and_then(Value::as_bool) == Some(true) {
+                    "handled"
+                } else {
+                    "pending"
+                }
+            });
+        if !matches!(status, "pending" | "prepared" | "seen") {
+            continue;
+        }
+        let input_cfg = entry.get("inputConfig");
+        let prompt_from_cfg = input_cfg
+            .and_then(|c| c.get("prompt"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let prompt = if !prompt_from_cfg.is_empty() {
+            prompt_from_cfg
+        } else {
+            entry
+                .get("items")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|i| i.get("type").and_then(Value::as_str) == Some("text"))
+                        .filter_map(|i| i.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default()
+        };
+        let mut config_option_values = BTreeMap::new();
+        if let Some(obj) = input_cfg
+            .and_then(|c| c.get("configOptionValues"))
+            .and_then(Value::as_object)
+        {
+            for (k, v) in obj {
+                if !v.is_null() {
+                    config_option_values.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        out.push(LoroPendingUserTurn {
+            turn_id: turn_id.to_string(),
+            user_id: entry
+                .get("userId")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            prompt,
+            cli_type: input_cfg
+                .and_then(|c| c.get("cliType"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            agent_type: input_cfg
+                .and_then(|c| c.get("agentType"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            mode_id: input_cfg
+                .and_then(|c| c.get("modeId"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            model_id: input_cfg
+                .and_then(|c| c.get("modelId"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            config_option_values,
+            status: status.to_string(),
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn read_loro_session_control(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+) -> PortResult<LoroSessionControlSnapshot> {
+    let (_, doc) = load_session_doc(hub, workspace_id, session_id)?;
+    let root = loro_to_json(&doc.get_deep_value());
+    let cancel_request_id = root
+        .pointer("/cancelRequest/id")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let cancel_turn_id = root
+        .pointer("/cancelRequest/turnId")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let mut resolved_permissions = BTreeMap::new();
+    if let Some(history) = root.get("history").and_then(Value::as_array) {
+        for entry in history {
+            if let Some(items) = entry.get("items").and_then(Value::as_array) {
+                for item in items {
+                    if let Some(pr) = item.get("permissionRequest")
+                        && let Some(req_id) = pr.get("requestId").and_then(Value::as_str)
+                        && let Some(outcome) = pr.get("outcome")
+                        && !outcome.is_null()
+                    {
+                        resolved_permissions.insert(req_id.to_string(), outcome.clone());
+                    }
+                }
+            }
+        }
+    }
+    let queued_count = root
+        .get("mq")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter(|item| {
+                    item.get("isEditing").and_then(Value::as_bool) != Some(true)
+                        && item.get("paused").and_then(Value::as_bool) != Some(true)
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    Ok(LoroSessionControlSnapshot {
+        cancel_request_id,
+        cancel_turn_id,
+        resolved_permissions,
+        queued_count,
+    })
+}
+
+pub(crate) fn update_loro_session_meta_fields(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    fields: &BTreeMap<String, Value>,
+) -> PortResult<()> {
+    if fields.is_empty() {
+        return Ok(());
+    }
+    let meta_room = RoomKey::meta();
+    let room_id = format!("session-{session_id}");
+    for (k, v) in fields {
+        if v.is_null() {
+            let _ = hub.flock_delete(workspace_id, &meta_room, &["m", &room_id, k]);
+        } else {
+            hub.flock_put(workspace_id, &meta_room, &["m", &room_id, k], v)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn mutate_loro_session_doc(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    mutation: &LoroSessionDocMutation,
+) -> PortResult<Option<String>> {
+    let (room, doc) = load_session_doc(hub, workspace_id, session_id)?;
+    let before_vv = doc.oplog_vv();
+    let history = doc.get_list("history");
+    let mut returned_id = None;
+
+    match mutation {
+        LoroSessionDocMutation::SetUserTurnStatus {
+            turn_id,
+            status,
+            mark_read,
+        } => {
+            if let Some(map) = find_history_entry_map(&history, turn_id) {
+                map.insert("status", status.as_str())
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                if *mark_read {
+                    map.insert("read", true)
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                }
+            }
+        }
+        LoroSessionDocMutation::EnsureAssistantTurn {
+            assistant_id,
+            user_turn_id,
+            timestamp,
+            started_at,
+            model_info,
+        } => {
+            if find_history_entry_map(&history, assistant_id).is_none() {
+                let map = history
+                    .push_container(LoroMap::new())
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                map.insert("id", assistant_id.as_str())
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                map.insert("userTurnId", user_turn_id.as_str())
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                map.insert("role", "assistant")
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                map.insert("timestamp", timestamp.as_str())
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                map.insert("startedAt", *started_at as i64)
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                map.insert("finished", false)
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                let _ = map.insert_container("items", LoroList::new());
+                let _ = map.insert_container("fileDiff", LoroList::new());
+                if let Some(mi) = model_info {
+                    map.insert("modelInfo", json_to_loro_value(mi))
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                }
+            }
+        }
+        LoroSessionDocMutation::AppendAssistantText { assistant_id, text } => {
+            if let Some(map) = find_history_entry_map(&history, assistant_id) {
+                append_streaming_text_item(&map, "text", text)?;
+            }
+        }
+        LoroSessionDocMutation::AppendAssistantThought { assistant_id, text } => {
+            if let Some(map) = find_history_entry_map(&history, assistant_id) {
+                append_streaming_text_item(&map, "thought", text)?;
+            }
+        }
+        LoroSessionDocMutation::UpsertAssistantToolCall {
+            assistant_id,
+            tool_call_id,
+            title,
+            status,
+            kind,
+            raw_input,
+            raw_output,
+            content,
+            permission_request,
+        } => {
+            if let Some(map) = find_history_entry_map(&history, assistant_id) {
+                let items = get_or_create_items_list(&map)?;
+                let mut target_map = None;
+                for idx in (0..items.len()).rev() {
+                    if let Some(ValueOrContainer::Container(c)) = items.get(idx)
+                        && let Ok(im) = c.into_map()
+                        && let Some(ValueOrContainer::Value(LoroValue::String(t))) = im.get("type")
+                        && t.as_str() == "tool_call"
+                        && let Some(ValueOrContainer::Value(LoroValue::String(tcid))) =
+                            im.get("toolCallId")
+                        && tcid.as_str() == tool_call_id
+                    {
+                        target_map = Some(im);
+                        break;
+                    }
+                }
+                let item_map = match target_map {
+                    Some(existing) => existing,
+                    None => {
+                        let created = items
+                            .push_container(LoroMap::new())
+                            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                        created
+                            .insert("type", "tool_call")
+                            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                        created
+                            .insert("toolCallId", tool_call_id.as_str())
+                            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                        created
+                    }
+                };
+                item_map
+                    .insert("status", status.as_str())
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                if let Some(t) = title
+                    && !t.is_empty()
+                {
+                    item_map
+                        .insert("title", t.as_str())
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                }
+                if let Some(k) = kind
+                    && !k.is_empty()
+                {
+                    item_map
+                        .insert("kind", k.as_str())
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                }
+                if let Some(ri) = raw_input {
+                    item_map
+                        .insert("rawInput", json_to_loro_value(ri))
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                }
+                if let Some(ro) = raw_output {
+                    item_map
+                        .insert("rawOutput", json_to_loro_value(ro))
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                }
+                if let Some(ct) = content {
+                    item_map
+                        .insert("content", json_to_loro_value(ct))
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                }
+                if let Some(pr) = permission_request {
+                    item_map
+                        .insert("permissionRequest", json_to_loro_value(pr))
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                }
+            }
+        }
+        LoroSessionDocMutation::FinishAssistantTurn {
+            assistant_id,
+            ended_at,
+            error_text,
+        } => {
+            if let Some(map) = find_history_entry_map(&history, assistant_id) {
+                if let Some(err) = error_text
+                    && !err.trim().is_empty()
+                {
+                    append_streaming_text_item(&map, "text", err)?;
+                }
+                map.insert("finished", true)
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                map.insert("endedAt", *ended_at as i64)
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+            }
+        }
+        LoroSessionDocMutation::PromoteFirstQueuedMessage {
+            new_turn_id,
+            timestamp,
+        } => {
+            let mq = doc.get_movable_list("mq");
+            let mq_json = loro_to_json(&mq.get_deep_value());
+            if let Some(arr) = mq_json.as_array()
+                && let Some((idx, item)) = arr.iter().enumerate().find(|(_, it)| {
+                    it.get("isEditing").and_then(Value::as_bool) != Some(true)
+                        && it.get("paused").and_then(Value::as_bool) != Some(true)
+                })
+            {
+                let turn_id = item
+                    .get("userTurnId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(new_turn_id.as_str())
+                    .to_string();
+                let task = item.get("task").and_then(Value::as_str).unwrap_or("");
+                let user_id = item.get("userId").and_then(Value::as_str).unwrap_or("");
+                let map = history
+                    .push_container(LoroMap::new())
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                map.insert("id", turn_id.as_str())
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                map.insert("role", "user")
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                map.insert("status", "pending")
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                map.insert("finished", true)
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                map.insert("read", false)
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                map.insert("timestamp", timestamp.as_str())
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                if !user_id.is_empty() {
+                    map.insert("userId", user_id)
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                }
+                if let Some(cfg) = item.get("acpSessionConfig")
+                    && !cfg.is_null()
+                {
+                    map.insert("inputConfig", json_to_loro_value(cfg))
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                }
+                let _ = map.insert_container("fileDiff", LoroList::new());
+                append_streaming_text_item(&map, "text", task)?;
+                let _ = mq.delete(idx, 1);
+                returned_id = Some(turn_id);
+            }
+        }
+    }
+
+    commit_session_doc_delta(hub, workspace_id, &room, &doc, &before_vv)?;
+    Ok(returned_id)
+}
+
+pub(crate) fn drain_machine_flock_session_commands(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    machine_id: &str,
+) -> PortResult<Vec<MachineFlockSessionCommand>> {
+    let machine_flock_id = format!("{}:mf:{machine_id}", workspace_id.0);
+    let machine_flock = RoomKey::flock(machine_flock_id);
+    let meta_room = RoomKey::meta();
+    let mut commands = Vec::new();
+
+    let archive_rows =
+        hub.flock_scan_prefix(workspace_id, &machine_flock, &["cmd", "archiveSession"])?;
+    for (key, _) in archive_rows {
+        if key.len() == 3 && !key[2].trim().is_empty() {
+            let sid = key[2].clone();
+            let room_id = format!("session-{sid}");
+            let _ = hub.flock_put(
+                workspace_id,
+                &meta_room,
+                &["m", &room_id, "isArchived"],
+                &json!(true),
+            );
+            let _ = hub.flock_put(
+                workspace_id,
+                &meta_room,
+                &["m", &room_id, "status"],
+                &json!({ "type": "idle" }),
+            );
+            let _ = hub.flock_delete(
+                workspace_id,
+                &machine_flock,
+                &["cmd", "archiveSession", &sid],
+            );
+            commands.push(MachineFlockSessionCommand::Archive { session_id: sid });
+        }
+    }
+
+    let delete_rows =
+        hub.flock_scan_prefix(workspace_id, &machine_flock, &["cmd", "deleteSession"])?;
+    for (key, _) in delete_rows {
+        if key.len() == 3 && !key[2].trim().is_empty() {
+            let sid = key[2].clone();
+            let room_id = format!("session-{sid}");
+            let _ = hub.flock_delete(workspace_id, &meta_room, &["e", &room_id]);
+            let _ = hub.flock_delete(
+                workspace_id,
+                &machine_flock,
+                &["cmd", "deleteSession", &sid],
+            );
+            commands.push(MachineFlockSessionCommand::Delete { session_id: sid });
+        }
+    }
+
+    Ok(commands)
+}
+
+pub(crate) fn encode_session_presence(
+    machine_id: &str,
+    instance_id: &str,
+    session_id: &str,
+    status: Option<&Value>,
+    now_ms: u64,
+) -> PortResult<Option<String>> {
+    let store = EphemeralStore::new(LODY_PRESENCE_TTL_MS);
+    let key = format!(
+        "session:{}:{}",
+        encode_uri_component(session_id),
+        encode_uri_component(instance_id),
+    );
+    match status {
+        Some(status_val) => {
+            let mut state = HashMap::new();
+            state.insert("kind".to_string(), LoroValue::String("session".into()));
+            state.insert(
+                "sessionId".to_string(),
+                LoroValue::String(session_id.to_string().into()),
+            );
+            state.insert(
+                "machineId".to_string(),
+                LoroValue::String(machine_id.to_string().into()),
+            );
+            state.insert(
+                "instanceId".to_string(),
+                LoroValue::String(instance_id.to_string().into()),
+            );
+            state.insert("status".to_string(), json_to_loro_value(status_val));
+            state.insert("updatedAt".to_string(), LoroValue::Double(now_ms as f64));
+            store.set(&key, LoroValue::Map(state.into()));
+            let bytes = store.encode(&key);
+            Ok(Some(STANDARD.encode(bytes)))
+        }
+        None => {
+            store.delete(&key);
+            let bytes = store.encode(&key);
+            Ok(Some(STANDARD.encode(bytes)))
+        }
+    }
+}
