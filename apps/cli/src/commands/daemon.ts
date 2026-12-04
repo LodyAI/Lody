@@ -10,6 +10,7 @@ import {
   inspectLocalCliHost,
   type LocalCliHostRecord,
 } from '@lody/shared/node/local-cli-host-lease';
+import { isLocalCliWorkerAlive } from '@lody/shared/node/local-cli-worker-lease';
 import { version } from '@/pkg';
 import {
   LODY_LOG_DIR,
@@ -109,6 +110,148 @@ function daemonAuthFailureHint(
   }
 }
 
+function hasCliFlag(args: readonly string[], flag: string): boolean {
+  return args.some((arg) => arg === flag || arg.startsWith(`${flag}=`));
+}
+
+function readCliFlagValue(args: readonly string[], flag: string): string | undefined {
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === flag) return args[index + 1];
+    if (arg?.startsWith(`${flag}=`)) return arg.slice(flag.length + 1);
+  }
+  return undefined;
+}
+
+async function runDaemonAuthPreflight(input: {
+  options: DaemonStartOptions;
+  pairedWorkspace: boolean;
+  machineName?: string;
+  platformKind: ReturnType<typeof getCliPlatformKind>;
+}): Promise<boolean> {
+  const { options, pairedWorkspace, machineName, platformKind } = input;
+  const trimmedAuth = options.auth?.trim();
+
+  if (pairedWorkspace && (platformKind !== 'cloud' || options.auth !== undefined)) {
+    console.error(
+      'Paired workspace mode requires cloud composition and cannot use account authentication.'
+    );
+    await exitDaemonCommand(1);
+    return false;
+  }
+
+  if (options.auth !== undefined && !trimmedAuth) {
+    console.error('Missing credential for --auth.');
+    await exitDaemonCommand(1);
+    return false;
+  }
+
+  if (platformKind === 'local' && options.auth !== undefined) {
+    console.error('--auth is not available on the local platform.');
+    await exitDaemonCommand(1);
+    return false;
+  }
+
+  // The daemon runner is detached, so a credential problem discovered inside it
+  // is invisible. Resolve authentication in this foreground process first —
+  // including the interactive device-authorization flow.
+  if (platformKind === 'cloud' && !pairedWorkspace && (trimmedAuth || !options.skipAuthCheck)) {
+    createHybridLogger({ level: 'info' });
+    const logger = getLogger('daemon');
+    const authClient = new AuthClient(logger);
+
+    if (trimmedAuth) {
+      const loginResult = await performLoginWithAuthCredential(authClient, logger, {
+        credential: trimmedAuth,
+        machineName,
+      });
+      if (!loginResult.success) {
+        captureDaemonEvent('daemon_start_failed', { reason_code: 'auth_credential' });
+        console.error(loginResult.error);
+        await exitDaemonCommand(1);
+        return false;
+      }
+    } else {
+      const preflight = await ensureDaemonBackendAuth({
+        authClient,
+        logger,
+        machineName,
+      });
+      if (preflight.status === 'failed') {
+        captureDaemonEvent('daemon_start_failed', { reason_code: preflight.reason });
+        console.error(preflight.message);
+        console.error(daemonAuthFailureHint(preflight.reason));
+        await exitDaemonCommand(1);
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+async function reportStartFailure(
+  result: Exclude<StartResult, { status: 'started' }>,
+  via?: 'restart'
+): Promise<void> {
+  const eventExtra = via ? { via } : {};
+  switch (result.status) {
+    case 'missing_child_pid':
+      captureDaemonEvent('daemon_start_failed', {
+        reason_code: 'missing_child_pid',
+        ...eventExtra,
+      });
+      console.error('Failed to start daemon process');
+      break;
+    case 'ownership_conflict':
+      if (!via) {
+        captureDaemonEvent('daemon_start_failed', { reason_code: 'ownership_conflict' });
+      }
+      console.error(
+        `Another local agent Host won the startup race (${result.ownerMode ?? 'unknown'} process ${result.pid}).`
+      );
+      break;
+    case 'startup_error':
+      if (!via) {
+        captureDaemonEvent('daemon_start_failed', { reason_code: 'startup_error' });
+      }
+      console.error(`Daemon startup (runner PID ${result.pid}) failed: ${result.message}`);
+      break;
+    case 'runner_exited':
+      if (!via) {
+        captureDaemonEvent('daemon_start_failed', { reason_code: 'runner_exited' });
+      }
+      console.error(`Daemon runner (PID ${result.pid}) exited before its worker became ready.`);
+      break;
+    case 'startup_timeout':
+      if (!via) {
+        captureDaemonEvent('daemon_start_failed', { reason_code: 'startup_timeout' });
+      }
+      console.error(`Daemon worker (PID ${result.pid}) did not become ready in time.`);
+      break;
+    default: {
+      const unreachable: never = result;
+      return unreachable;
+    }
+  }
+  await exitDaemonCommand(1);
+}
+
+function addDaemonStartOptions(command: Command): Command {
+  return command
+    .option('--auth <credential>', 'Connect with a CLI API key or machine connection token')
+    .option('--machine-name <name>', 'Machine name to register (defaults to hostname)')
+    .option(
+      '--paired-workspace <account/workspace>',
+      'Run only an already paired encrypted workspace, without account login'
+    )
+    .option(
+      '--skip-auth-check',
+      'Skip the backend connectivity and sign-in check before entering daemon mode'
+    )
+    .allowUnknownOption(true);
+}
+
 function printStartTips(): void {
   console.log(`Use ${chalk.yellow('lody daemon status')} to check status`);
   console.log(`Use ${chalk.yellow('lody daemon stop')} to stop`);
@@ -147,124 +290,42 @@ export const daemonCommand = new Command('daemon')
   .addCommand(daemonUpgradeCommand)
   .description('Run lody as a background daemon service')
   .addCommand(
-    new Command('start')
-      .description('Start lody daemon in the background')
-      .option('--auth <credential>', 'Connect with a CLI API key or machine connection token')
-      .option('--machine-name <name>', 'Machine name to register (defaults to hostname)')
-      .option(
-        '--paired-workspace <account/workspace>',
-        'Run only an already paired encrypted workspace, without account login'
-      )
-      .option(
-        '--skip-auth-check',
-        'Skip the backend connectivity and sign-in check before entering daemon mode'
-      )
-      .allowUnknownOption(true)
-      .action(async (options: DaemonStartOptions, cmd: Command) => {
-        const readiness = await checkDaemonStartReadiness();
-        if (await reportDaemonStartBlocked(readiness, { restart: false })) {
-          return;
-        }
-
-        const passthroughArgs = buildDaemonStartPassthroughArgs(options, cmd.args);
-        const platformKind = getCliPlatformKind();
-
-        if (options.pairedWorkspace && (platformKind !== 'cloud' || options.auth !== undefined)) {
-          console.error(
-            'Paired workspace mode requires cloud composition and cannot use account authentication.'
-          );
-          await exitDaemonCommand(1);
-          return;
-        }
-
-        if (platformKind === 'local' && options.auth) {
-          console.error('--auth is not available on the local platform.');
-          await exitDaemonCommand(1);
-          return;
-        }
-
-        // The daemon runner is detached, so a credential problem discovered
-        // inside it is invisible. Resolve authentication in this foreground
-        // process first — including the interactive device-authorization flow.
-        if (
-          platformKind === 'cloud' &&
-          !options.pairedWorkspace &&
-          (options.auth || !options.skipAuthCheck)
-        ) {
-          createHybridLogger({ level: 'info' });
-          const logger = getLogger('daemon');
-          const authClient = new AuthClient(logger);
-          const machineName =
-            options.machineName?.trim() || process.env.LODY_MACHINE_NAME?.trim() || undefined;
-
-          if (options.auth) {
-            const loginResult = await performLoginWithAuthCredential(authClient, logger, {
-              credential: options.auth,
-              machineName,
-            });
-            if (!loginResult.success) {
-              captureDaemonEvent('daemon_start_failed', { reason_code: 'auth_credential' });
-              console.error(loginResult.error);
-              await exitDaemonCommand(1);
-              return;
-            }
-          } else {
-            const preflight = await ensureDaemonBackendAuth({
-              authClient,
-              logger,
-              machineName,
-            });
-            if (preflight.status === 'failed') {
-              captureDaemonEvent('daemon_start_failed', { reason_code: preflight.reason });
-              console.error(preflight.message);
-              console.error(daemonAuthFailureHint(preflight.reason));
-              await exitDaemonCommand(1);
-              return;
-            }
-          }
-        }
-
-        captureDaemonEvent('daemon_start_requested');
-        const result = await startDaemonProcess(passthroughArgs);
-        if (result.status === 'missing_child_pid') {
-          captureDaemonEvent('daemon_start_failed', { reason_code: 'missing_child_pid' });
-          console.error('Failed to start daemon process');
-          await exitDaemonCommand(1);
-          return;
-        }
-        if (result.status === 'ownership_conflict') {
-          captureDaemonEvent('daemon_start_failed', { reason_code: 'ownership_conflict' });
-          console.error(
-            `Another local agent Host won the startup race (${result.ownerMode ?? 'unknown'} process ${result.pid}).`
-          );
-          await exitDaemonCommand(1);
-          return;
-        }
-        if (result.status === 'startup_error') {
-          captureDaemonEvent('daemon_start_failed', { reason_code: 'startup_error' });
-          console.error(`Daemon startup (runner PID ${result.pid}) failed: ${result.message}`);
-          await exitDaemonCommand(1);
-          return;
-        }
-        if (result.status === 'runner_exited') {
-          captureDaemonEvent('daemon_start_failed', { reason_code: 'runner_exited' });
-          console.error(`Daemon runner (PID ${result.pid}) exited before its worker became ready.`);
-          await exitDaemonCommand(1);
-          return;
-        }
-        if (result.status === 'startup_timeout') {
-          captureDaemonEvent('daemon_start_failed', { reason_code: 'startup_timeout' });
-          console.error(`Daemon worker (PID ${result.pid}) did not become ready in time.`);
-          await exitDaemonCommand(1);
-          return;
-        }
-
-        captureDaemonEvent('daemon_start_succeeded');
-        console.log(`Daemon started (PID ${result.pid})`);
-        printStartTips();
-        await exitDaemonCommand(0);
+    addDaemonStartOptions(
+      new Command('start').description('Start lody daemon in the background')
+    ).action(async (options: DaemonStartOptions, cmd: Command) => {
+      const readiness = await checkDaemonStartReadiness();
+      if (await reportDaemonStartBlocked(readiness, { restart: false })) {
         return;
-      })
+      }
+
+      const passthroughArgs = buildDaemonStartPassthroughArgs(options, cmd.args);
+      const platformKind = getCliPlatformKind();
+      const machineName =
+        options.machineName?.trim() || process.env.LODY_MACHINE_NAME?.trim() || undefined;
+      if (
+        !(await runDaemonAuthPreflight({
+          options,
+          pairedWorkspace: Boolean(options.pairedWorkspace),
+          machineName,
+          platformKind,
+        }))
+      ) {
+        return;
+      }
+
+      captureDaemonEvent('daemon_start_requested');
+      const result = await startDaemonProcess(passthroughArgs);
+      if (result.status !== 'started') {
+        await reportStartFailure(result);
+        return;
+      }
+
+      captureDaemonEvent('daemon_start_succeeded');
+      console.log(`Daemon started (PID ${result.pid})`);
+      printStartTips();
+      await exitDaemonCommand(0);
+      return;
+    })
   )
   .addCommand(
     new Command('stop').description('Stop the running lody daemon').action(async () => {
@@ -289,7 +350,7 @@ export const daemonCommand = new Command('daemon')
       }
       if (result.status === 'timeout') {
         console.log(
-          `Daemon (PID ${result.pid}) is still running. You may need to kill it manually: ${chalk.yellow(`kill -9 ${result.pid}`)}`
+          `Daemon (PID ${result.pid}) did not finish stopping in time. Check ${chalk.yellow('lody daemon status')} and ${chalk.yellow('lody daemon logs')} before retrying; avoid killing only the watchdog PID while its worker is draining.`
         );
         await exitDaemonCommand(1);
         return;
@@ -375,6 +436,15 @@ export const daemonCommand = new Command('daemon')
         return;
       }
 
+      if (await isLocalCliWorkerAlive({ platform: getCliPlatformKind() })) {
+        captureDaemonEvent('daemon_status_checked', { daemon_status: 'orphan_runtime' });
+        console.log(
+          chalk.yellow('● Daemon Host is absent, but a worker process is still draining')
+        );
+        await exitDaemonCommand(1);
+        return;
+      }
+
       const pidRecord = readPidFileRecord();
       const pid = pidRecord?.pid ?? null;
       if (pid) {
@@ -417,102 +487,101 @@ export const daemonCommand = new Command('daemon')
       })
   )
   .addCommand(
-    new Command('restart')
-      .description('Restart the lody daemon (stop if running, then start)')
-      .allowUnknownOption(true)
-      .action(async (_options: unknown, cmd: Command) => {
-        const passthroughArgs =
-          cmd.args.length > 0 ? cmd.args : (readPidFileRecord()?.startArgs ?? []);
+    addDaemonStartOptions(
+      new Command('restart').description('Restart the lody daemon (stop if running, then start)')
+    ).action(async (options: DaemonStartOptions, cmd: Command) => {
+      const priorPidRecord = readPidFileRecord();
+      const hasExplicitStartArgs =
+        options.machineName !== undefined ||
+        options.pairedWorkspace !== undefined ||
+        cmd.args.length > 0;
+      const passthroughArgs = hasExplicitStartArgs
+        ? buildDaemonStartPassthroughArgs(options, cmd.args)
+        : buildDaemonStartPassthroughArgs({}, priorPidRecord?.startArgs ?? []);
 
-        captureDaemonEvent('daemon_restart_requested');
-        const runningProbeHealth = await fetchLocalProbeHealth();
-        const versionMismatchHealth =
-          runningProbeHealth && runningProbeHealth.cliVersion !== version
-            ? runningProbeHealth
-            : null;
-        if (versionMismatchHealth) {
-          console.log(
-            `Running daemon uses lody v${versionMismatchHealth.cliVersion}; current CLI is v${version}. Restarting with current CLI.`
-          );
-        }
+      const platformKind = getCliPlatformKind();
+      const effectivePairedWorkspace = Boolean(
+        options.pairedWorkspace || hasCliFlag(passthroughArgs, '--paired-workspace')
+      );
+      const effectiveMachineName =
+        options.machineName?.trim() ||
+        readCliFlagValue(passthroughArgs, '--machine-name')?.trim() ||
+        process.env.LODY_MACHINE_NAME?.trim() ||
+        undefined;
 
-        const stopResult = await stopDaemonProcess();
-        captureDaemonEvent('daemon_stop_result', { result: stopResult.status, via: 'restart' });
-        if (stopResult.status === 'not_running') {
-          console.log('No daemon was running.');
-        } else if (stopResult.status === 'stale_pid_file') {
-          console.log(`Daemon ownership was absent; ignored stale PID record ${stopResult.pid}.`);
-        } else if (stopResult.status === 'stopped') {
-          console.log(
-            `Daemon (PID ${stopResult.pid}) accepted the authenticated shutdown request.`
-          );
-          console.log('Daemon stopped successfully.');
-        } else if (stopResult.status === 'timeout') {
-          console.log(
-            `Daemon (PID ${stopResult.pid}) is still running. You may need to kill it manually: ${chalk.yellow(`kill -9 ${stopResult.pid}`)}`
-          );
-          await exitDaemonCommand(1);
-          return;
-        } else if (stopResult.status === 'host_mismatch') {
-          console.error(
-            `Refusing to stop: the local agent Host is owned by ${stopResult.host.mode} process ${stopResult.host.pid}, not the recorded daemon (PID ${stopResult.pid}).`
-          );
-          await exitDaemonCommand(1);
-          return;
-        } else {
-          console.error(`Failed to stop daemon: ${stopResult.errorMessage}`);
-          await exitDaemonCommand(1);
-          return;
-        }
-
-        console.log('Starting daemon...');
-        const readiness = await checkDaemonStartReadiness();
-        if (await reportDaemonStartBlocked(readiness, { restart: true })) {
-          return;
-        }
-
-        captureDaemonEvent('daemon_start_requested', { via: 'restart' });
-        const startResult = await startDaemonProcess(passthroughArgs);
-        if (startResult.status === 'missing_child_pid') {
-          captureDaemonEvent('daemon_start_failed', {
-            reason_code: 'missing_child_pid',
-            via: 'restart',
-          });
-          console.error('Failed to start daemon process');
-          await exitDaemonCommand(1);
-          return;
-        }
-        if (startResult.status === 'ownership_conflict') {
-          console.error(
-            `Another local agent Host won the startup race (${startResult.ownerMode ?? 'unknown'} process ${startResult.pid}).`
-          );
-          await exitDaemonCommand(1);
-          return;
-        }
-        if (startResult.status === 'startup_error') {
-          console.error(
-            `Daemon startup (runner PID ${startResult.pid}) failed: ${startResult.message}`
-          );
-          await exitDaemonCommand(1);
-          return;
-        }
-        if (startResult.status === 'runner_exited') {
-          console.error(
-            `Daemon runner (PID ${startResult.pid}) exited before its worker became ready.`
-          );
-          await exitDaemonCommand(1);
-          return;
-        }
-        if (startResult.status === 'startup_timeout') {
-          console.error(`Daemon worker (PID ${startResult.pid}) did not become ready in time.`);
-          await exitDaemonCommand(1);
-          return;
-        }
-
-        captureDaemonEvent('daemon_start_succeeded', { via: 'restart' });
-        console.log(`Daemon started (PID ${startResult.pid})`);
-        printStartTips();
-        await exitDaemonCommand(0);
+      const existingHost = await inspectLocalCliHost(undefined, 500);
+      const blockedByForeignHost =
+        existingHost !== null &&
+        (!priorPidRecord ||
+          existingHost.mode !== 'daemon' ||
+          existingHost.pid !== priorPidRecord.pid ||
+          existingHost.instanceId !== priorPidRecord.instanceId);
+      if (
+        !blockedByForeignHost &&
+        !(await runDaemonAuthPreflight({
+          options,
+          pairedWorkspace: effectivePairedWorkspace,
+          machineName: effectiveMachineName,
+          platformKind,
+        }))
+      ) {
         return;
-      })
+      }
+
+      captureDaemonEvent('daemon_restart_requested');
+      const runningProbeHealth = await fetchLocalProbeHealth();
+      const versionMismatchHealth =
+        runningProbeHealth && runningProbeHealth.cliVersion !== version ? runningProbeHealth : null;
+      if (versionMismatchHealth) {
+        console.log(
+          `Running daemon uses lody v${versionMismatchHealth.cliVersion}; current CLI is v${version}. Restarting with current CLI.`
+        );
+      }
+
+      const stopResult = await stopDaemonProcess();
+      captureDaemonEvent('daemon_stop_result', { result: stopResult.status, via: 'restart' });
+      if (stopResult.status === 'not_running') {
+        console.log('No daemon was running.');
+      } else if (stopResult.status === 'stale_pid_file') {
+        console.log(`Daemon ownership was absent; ignored stale PID record ${stopResult.pid}.`);
+      } else if (stopResult.status === 'stopped') {
+        console.log(`Daemon (PID ${stopResult.pid}) accepted the authenticated shutdown request.`);
+        console.log('Daemon stopped successfully.');
+      } else if (stopResult.status === 'timeout') {
+        console.log(
+          `Daemon (PID ${stopResult.pid}) did not finish stopping in time. Check ${chalk.yellow('lody daemon status')} and ${chalk.yellow('lody daemon logs')} before retrying; avoid killing only the watchdog PID while its worker is draining.`
+        );
+        await exitDaemonCommand(1);
+        return;
+      } else if (stopResult.status === 'host_mismatch') {
+        console.error(
+          `Refusing to stop: the local agent Host is owned by ${stopResult.host.mode} process ${stopResult.host.pid}, not the recorded daemon (PID ${stopResult.pid}).`
+        );
+        await exitDaemonCommand(1);
+        return;
+      } else {
+        console.error(`Failed to stop daemon: ${stopResult.errorMessage}`);
+        await exitDaemonCommand(1);
+        return;
+      }
+
+      console.log('Starting daemon...');
+      const readiness = await checkDaemonStartReadiness();
+      if (await reportDaemonStartBlocked(readiness, { restart: true })) {
+        return;
+      }
+
+      captureDaemonEvent('daemon_start_requested', { via: 'restart' });
+      const startResult = await startDaemonProcess(passthroughArgs);
+      if (startResult.status !== 'started') {
+        await reportStartFailure(startResult, 'restart');
+        return;
+      }
+
+      captureDaemonEvent('daemon_start_succeeded', { via: 'restart' });
+      console.log(`Daemon started (PID ${startResult.pid})`);
+      printStartTips();
+      await exitDaemonCommand(0);
+      return;
+    })
   );
