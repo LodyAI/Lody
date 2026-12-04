@@ -156,27 +156,28 @@ Lody 正在引入平台托管的云端机器，运行在平台托管的基础设
     granteeMachineId, // bstr(1..256)，严格 UTF-8
     sessionId,        // tstr：显式绑定的已批准会话 ID
     orgEpoch,         // uint (u32)
-    access,           // uint（1 = read-only，2 = read-write）
+    access,           // uint（0 = summary-only，1 = read-only，2 = read-write）
     expiresAt,        // uint（Unix UTC 毫秒）
     ledgerPosition,   // uint (u64)
     ledgerHead,       // bstr(32)
-    entries,          // array(1..N) of [hkdfResource(tstr), purposeScope(uint), docEpoch(u16), keyCheck(bstr(32))]
-                      // （会话自身资源：doc:session-{s}、roost:{w}:sh:{s}、doc:preview-comment-{s}）
+    entries,          // array(0..N) of [hkdfResource(tstr), purposeScope(uint), docEpoch(u16), keyCheck(bstr(32))]
+                      // （access == 0 时必须为空；access in {1, 2} 时至少 1 条会话自身资源：
+                      //  doc:session-{s}、roost:{w}:sh:{s}、doc:preview-comment-{s}）
     sharedEntries,    // array(0..M) of [hkdfResource(tstr), purposeScope(uint), docEpoch(u16), keyCheck(bstr(32))]
-                      // （单独批准的共享资源，如父级 flock:{w}:fi:{owner} / fis:{owner}）
+                      // （access == 0 时必须为空；单独批准的共享资源，如父级 fi:/fis:）
   ]
   ```
-  其中 `entries` 与 `sharedEntries` 按 `(hkdfResource, purposeScope, docEpoch)` 严格升序，强制上述资源白名单，填入精确 HKDF `resource`（非原始流 ID），并绑定 32 字节校验值 `keyCheck = SHA-256("lody-e2ee/scoped-subkey-check/v1\0" || genesis || hkdfResource || purposeScope || orgEpoch || docEpoch || subkey)`。调用端发送任务前的核验（§2.2）直接从 `ScopedSessionGrantBodyV1` 读取已签名的 `sessionId`。接收方同时按新鲜度与分叉规则核验 `(ledgerPosition, ledgerHead)`。
-- **密封载荷与信封签名：** 使用 `XWingSealedBox`（`formats-v1` §19.1，`info = "lody-e2ee/scoped-key-grant/v1\0"`，`aad = encodeCbor(grantBody)`）密封按 `entries` 继以 `sharedEntries` 顺序拼接的 32 字节子密钥，由 `grantorDeviceId` 以 ECDSA-P384（`96 B`，low-S）对 `"lody-e2ee/scoped-key-grant/v1\0" || encodeCbor(grantBody) || sealedBox` 签名。
-- **首次授予已有会话时的旧历史可见范围（P1-4，待决项 2）：** 授予跨越旧 `orgEpoch`（且 Roost 禁止快照）或在当前 `orgEpoch` 中已有授权前历史的会话时，由 owner 在三种可兑现做法中明确选择：（a）显式选择包含哪些历史 `orgEpoch`（每个所选代次签发一条 `ScopedKeyGrantV1`，并明确授予当前代次也会暴露同代授权前密文）；（b）**摘要模式**（只经机器通道发送交接摘要，不交付原会话的任何 `docKey`）；或（c）**需要连续读写时的独立交接后密钥**（为交接后的内容启用独立密钥边界或新会话流，并明确首份快照包含哪些用户选定历史，使原旧密钥下的交接前密文保持不可读）。
+  其中 `entries` 与 `sharedEntries` 按 `(hkdfResource, purposeScope, docEpoch)` 严格升序，强制上述资源白名单，填入精确 HKDF `resource`（非原始流 ID），并绑定 32 字节校验值 `keyCheck = SHA-256("lody-e2ee/scoped-subkey-check/v1\0" || genesis || hkdfResource || purposeScope || orgEpoch || docEpoch || subkey)`。当 `access == 0`（`summary-only`）时，`entries` 与 `sharedEntries` 均为空、不密封任何子密钥，且该授权**换不到原会话（`s:`、`sh:`、`pc:`、`fi:`、`fis:`）的任何读写 Loro Streams 令牌**——它仅用于满足调用端发送交接摘要前的 `sessionId` 授权核验（§2.2）。接收方同时按新鲜度与分叉规则核验 `(ledgerPosition, ledgerHead)`。
+- **密封载荷与信封签名：** 当 `entries` 或 `sharedEntries` 非空时，使用 `XWingSealedBox`（`formats-v1` §19.1，`info = "lody-e2ee/scoped-key-grant/v1\0"`，`aad = encodeCbor(grantBody)`）密封按 `entries` 继以 `sharedEntries` 顺序拼接的 32 字节子密钥（`access == 0` 时为空字节），由 `grantorDeviceId` 以 ECDSA-P384（`96 B`，low-S）对 `"lody-e2ee/scoped-key-grant/v1\0" || encodeCbor(grantBody) || sealedBox` 签名。
+- **首次授予已有会话时的旧历史可见范围（P1-4，待决项 2）：** 授予跨越旧 `orgEpoch`（且 Roost 禁止快照）或在当前 `orgEpoch` 中已有授权前历史的会话时，由 owner 在三种可兑现做法中明确选择：（a）显式选择包含哪些历史 `orgEpoch`（每个所选代次签发一条 `ScopedKeyGrantV1`，并明确授予当前代次也会暴露同代授权前密文）；（b）**摘要模式**（签发 `access = 0`、不含任何密钥条目且换不到原会话读写令牌的 `ScopedSessionGrantBodyV1`，仅经机器通道发送交接摘要）；或（c）**需要连续读写时的独立交接后密钥**（为交接后的内容启用独立密钥边界或新会话流，并明确首份快照包含哪些用户选定历史，使原旧密钥下的交接前密文保持不可读）。
 - **登记表与信箱的严格先后顺序（P1-3）：**
   - 授权经由不依赖 `K_e` 的后端密封信箱（按 `(genesis, granteeDeviceId)` 索引）投递，彻底消除换代续期死锁；准入与原地换钥时立即投递初始通道授权。
   - **先登记、再允许领取（按 `grantId` 幂等）：** `kind = 0` 授权方必须先在成员可读、云机不可读的授权登记表（如 `WorkspaceFlock`）持久化可核验的授权记录并提交签名公开元数据，信箱之后才允许云机领取密封的 `ScopedKeyGrantV1` 信封；审计记录区分“已授权”与“已领取”。
   - 续期必须重查会话、授权方与接收设备的当前资格。若 owner 决定首版允许 `read-only` 不进登记表，则审计与自动续期承诺同步收窄为仅覆盖 `read-write` 授权。
 
-#### `grantId` 帧绑定、复合写通知与撤机前帧摘要根（P0-2、P0-3）
+#### `grantId` 帧绑定、暂收与持久接受、以及封口根规则（P0-2、P0-3）
 
-- **同时承诺原 SDK 认证数据与 `grantId` 的复合 `additionalData`（保留 Roost 与内层 `ContentFrameV1`）：** `kind = 3` 写入已授权会话的每条内容帧必须向 `ContentFrameV1`（§11.2，内层字节布局不变）传入如下复合 `additionalData`：
+- **同时承诺原 SDK 认证数据与 `grantId` 的复合 `additionalData`（保留 Roost、内层 `ContentFrameV1` 与无钥网关契约）：** `kind = 3` 写入已授权会话的每条内容帧必须向 `ContentFrameV1`（§11.2，内层字节布局不变）传入如下复合 `additionalData`：
   ```text
   ScopedFrameAdditionalData =
     "lody-e2ee/scoped-grant-aad/v1\0" (30 B)
@@ -184,26 +185,38 @@ Lody 正在引入平台托管的云端机器，运行在平台托管的基础设
     || u16be(len(baseAdditionalData))
     || baseAdditionalData
   ```
-  其中 `baseAdditionalData` 为房间既有的 SDK 认证数据（如 Roost 的 51 字节 `lsce::envelope_aad`，无则为空；总长 `48 + len(baseAdditionalData) <= 1,024 B`）。外层流信封在 `ContentFrameV1` 字节旁携带 `scopedGrantId`（`16 B` / 32 位 hex），读端与网关据此重建 `ScopedFrameAdditionalData` 再验证 `ContentFrameV1` 签名与 AEAD 标签（篡改 `scopedGrantId` 会直接验签失败）。这既不覆盖既有 SDK 认证数据，又能防止旧授权期间留下的帧在同代次重新授权后被当成新授权的帧接受。
+  其中 `baseAdditionalData` 为房间既有的 SDK 认证数据（如 Roost 的 51 字节 `lsce::envelope_aad`，无则为空；总长 `48 + len(baseAdditionalData) <= 1,024 B`）。外层流信封在 `ContentFrameV1` 字节旁携带 `scopedGrantId`（`16 B` / 32 位 hex）。**网关与读端分工：**
+  - **无密钥托管网关**（保留[白皮书](../../../../specs/e2ee/whitepaper.zh.md)第 279 行无钥契约，不持有任何内容或会话密钥）：根据 `scopedGrantId` 与 `baseAdditionalData` 重建 `ScopedFrameAdditionalData`，验证 `ContentFrameV1` 的 ECDSA-P384 设备签名，并核对后端可见写授权元数据与资源/用途白名单。
+  - **持有会话子钥的客户端读端**：重建 `ScopedFrameAdditionalData`，验证 `ContentFrameV1` 设备签名与下文授权/封口规则，再使用会话子钥验证 **AEAD 标签**并解密。
+  篡改 `scopedGrantId` 会同时破坏签名与 AEAD 校验，且旧授权期间留下的帧无法在同代次重新授权后被重放。
 - **复合签名读写通知（`ScopedWriteGrantNoticeV1`）：** 签发 `read-write` 会话授权（`access == 2`）时，授权方单独对 `encodeCbor(ScopedSessionGrantBodyV1)`（不含 X-Wing 密文）使用独立域 `"lody-e2ee/scoped-write-notice/v1\0"` 签发**复合控制签名**（`ML-DSA-65 + ECDSA-P384`），追加到只增、验签的集合中（忽略 CRDT 删除）。
-- **如实的写入截止边界（P0-2）：**
-  - **capability 3 首版的强制写截止：** 仅将读端**已核验的账本换代（`K_e -> K_{e+1}`）或 `kind = 3` 撤机/换钥**当作抵御运营方与云机串谋的强制写截止。
-  - **代次内显式关闭的信任边界：** 在云机仍活跃且 `orgEpoch` 未变时显式关闭授权，**依赖托管端完整交付**关闭记录（恶意托管端若隐瞒关闭记录，仅收到原写通知的新读端在下次账本换代或撤机前仍会接受写入）。若未来要求代次内抗串谋关闭，需将关闭状态纳入读端可核验新鲜度与连续性的授权链（推迟至首版之后）。
-- **撤机前帧摘要根与事后批准分离（P0-3）：**
-  - 为证明历史帧在撤机/换代**之前**即已存在（而非撤机后才签却以“延迟交付”混入），由撤机或换代记录本身（capability 3 对 `tag 5 / 7 / 12` 的扩展，或由该账本记录引用的不可变可信承诺）承诺此前全部已接受 `kind = 3` 帧的 RFC 9162 Merkle 摘要根 `closedFramesRoot(32)`，每片叶子绑定 `(genesis, hkdfResource, granteeDeviceId, grantId, orgEpoch, docEpoch, SHA-256(完整帧))`。关闭方 `kind = 0` 个人设备收录帧时必须执行与实时验收完全相同的签名者身份与逐项条目匹配（`frame.signerDeviceId == notice.granteeDeviceId`、匹配 `(hkdfResource, purpose, docEpoch)` 与 `orgEpoch`）。
-  - **撤机前延迟帧 vs 撤机后新批准：**
-    - 撤机/换代之后，延迟到达的历史帧**只能**在附带对应 `closedFramesRoot` 的有效 Merkle 包含证明时作为撤机前历史补交；
-    - 若个人设备事后决定接受不在 `closedFramesRoot` 下的新内容，不得将其伪装成撤机前历史，必须记为一次独立的**事后用户新批准（`ScopedPostHocApprovalV1`）**（由该 `kind = 0` 个人设备对具体帧摘要签发复合签名），令所有读端明确识别这是撤机后的新批准。
-  - *（明确废弃“只签 Loro peer 计数上限”方案：计数上限不绑定具体帧内容，快照不证明单次更新作者，Roost 亦无 Loro peer 计数。）*
-- **读端验收规则（修复 P0-2）：** 读端仅在以下两种情况之一接受 `kind = 3` 会话帧：
-  1. **实时分支：**
-     - 外层 `scopedGrantId` 重建 `ScopedFrameAdditionalData` 且 `ContentFrameV1` 签名与 AEAD 校验通过；
+- **“暂收”与“已接受”的持久凭据及先后顺序（确定的截止帧集合）：**
+  - **暂收（Provisional）：** 实时收到且通过下文实时校验的 `kind = 3` 帧，在进入任何签名承诺之前仅算作**暂收**（不得并入持久会话状态，也不得合入用户签名的快照）。
+  - **持久接受回执（`ScopedAcceptedFramesReceiptV1`）：** `kind = 0` 个人设备定期（例如每轮结束、授权到期前或显式关闭时）以复合控制签名（`"lody-e2ee/scoped-accepted-receipt/v1\0"`）承诺一批确定已核验 `kind = 3` 帧的 RFC 9162 Merkle 摘要根 `acceptedFramesRoot(32)`，每片叶子绑定 `(genesis, hkdfResource, granteeDeviceId, grantId, orgEpoch, docEpoch, SHA-256(完整帧))`，收录时必须执行与实时校验相同的签名者身份、逐项 `(hkdfResource, purpose, docEpoch)`、`orgEpoch` 与 `expiresAt` 检查。客户端**仅当**暂收帧被有效 `ScopedAcceptedFramesReceiptV1`（或账本 `closedFramesRoot`）覆盖后，才将其并入持久会话状态；被账本截止排除的暂收帧一律丢弃（除非事后经 `ScopedPostHocApprovalV1` 显式新批准）。
+- **可验证的显式关闭记录（`ScopedGrantCloseV1`）与自然到期：**
+  - 代次内显式关闭授权时，`kind = 0` 个人设备签发复合签名的 `ScopedGrantCloseV1`（`"lody-e2ee/scoped-grant-close/v1\0"`），绑定 `(genesis, grantId, granteeDeviceId, orgEpoch, ledgerPosition, ledgerHead, closedFramesRoot(32))`，引用截至关闭时的确定已承诺帧集合。
+  - **如实的信任边界：** 仅读端**已核验的账本换代或 `kind = 3` 撤机/换钥**是抵御运营方与云机串谋的强制写截止；代次内显式关闭在下次账本换代/撤机前仍依赖托管端完整交付 `ScopedGrantCloseV1`。
+  - **自然到期或代次内关闭后的普通历史重放：** 到期前或关闭前已接受的帧均已具备 `ScopedAcceptedFramesReceiptV1`（或 `ScopedGrantCloseV1`）持久凭据，新加入读端可直接重放合法历史，无需用户逐帧事后批准。
+- **按状态变化规定的账本封口根（`closedFramesRoot`）：**
+  - 凡是终止某台 `kind = 3` 设备或某个 `orgEpoch` 写权的账本记录，都必须承诺 `closedFramesRoot(32)`（引用截至该位置已提交的确定 `ScopedAcceptedFramesReceiptV1` 集合并集）：
+    - **`tag 4`（`kind = 3`，`replaces != null` 原地换钥）：** 终止被替换 `kind = 3` 设备的写权 → 承诺被替换设备的 `closedFramesRoot`。
+    - **`tag 5`（撤销 `kind = 3`）：** 终止该 `kind = 3` 设备的写权 → 承诺该设备的 `closedFramesRoot`。
+    - **`tag 7`（`publishEpoch`）、`tag 8`（`removeMemberAndPublishEpoch`）、`tag 12`（`revokeDeviceAndPublishEpoch`）：** 推进 `orgEpoch`（终止旧 `orgEpoch` 下全部 `kind = 3` 授权，并在 `tag 12` 中同时终止被撤销设备）→ 承诺旧 `orgEpoch` 下全部活跃 `kind = 3` 授权的 `closedFramesRoot`。
+    - **`tag 11`（`abandonEpoch`）：** 同样推进 `orgEpoch`，但须保留 Owner 缺少当前代密钥时的恢复能力（[控制面可用性](../../../../specs/e2ee/control-plane-availability.zh.md)）：`tag 11` 引用此前最近一次**已验证过的承诺根**（若被放弃代次从未提交过 `kind = 3` 承诺则为空根），绝不要求 Owner 拉取或解密不可用代次的帧。
+  - **读端封口根定位规则：** 验证任意已关闭/历史 `kind = 3` 帧 `(granteeDeviceId, orgEpoch)` 时，读端定位到**首次终止 `granteeDeviceId` 活跃状态（`tag 4` 换钥 / `tag 5` / `tag 12`）或首次终止 `orgEpoch` 活跃状态（`tag 7 / 8 / 11 / 12`）的那条账本记录**，对照其 `closedFramesRoot` 验证 Merkle 包含证明。
+  - **撤机前延迟帧 vs 撤机后新批准：** 撤机/换代后，延迟到达的帧**只能**凭该 `closedFramesRoot` 的有效 Merkle 包含证明作为撤机前历史补交；个人设备事后决定接受不在 `closedFramesRoot` 下的新内容，必须记为独立的复合签名**事后用户新批准（`ScopedPostHocApprovalV1`）**，不得伪装成撤机前历史。*（废弃“只签 Loro peer 计数上限”。）*
+- **读端验收规则（修复 P0-2）：** 读端仅在以下三条分支之一接受 `kind = 3` 会话帧：
+  1. **实时分支（进入承诺前为暂收）：**
+     - 外层 `scopedGrantId` 重建 `ScopedFrameAdditionalData`，`ContentFrameV1` 签名与 AEAD 校验通过；
      - 存在对应 `grantId` 的有效复合签名 `ScopedWriteGrantNoticeV1`（`access == 2`）；
-     - **强制 `frame.signerDeviceId == notice.granteeDeviceId`**（防止仅有读权的云机 A 引用另一台有写权云机 B 的 `grantId`）；
-     - 帧的 `(hkdfResource, purpose, docEpoch)` 逐项匹配 `notice.entries` 或 `notice.sharedEntries` 中的某一条，且 `frame.orgEpoch == notice.orgEpoch`；
-     - `frame.signerDeviceId` 在已验证账本中**当前活跃**、`frame.orgEpoch` 为**当前**已验证代次、`notice.expiresAt` 未过期，且未收到该 `grantId` 的关闭记录。
-  2. **关闭 / 历史分支：**
-     - 该帧精确叶子 `(genesis, hkdfResource, frame.signerDeviceId, grantId, orgEpoch, docEpoch, SHA-256(完整帧))` 通过 Merkle 包含证明命中账本撤机/换代记录承诺的 `closedFramesRoot`（且 `frame.signerDeviceId == notice.granteeDeviceId`）；**或**
+     - **强制 `frame.signerDeviceId == notice.granteeDeviceId`**；
+     - `(hkdfResource, purpose, docEpoch)` 逐项匹配 `notice.entries` 或 `notice.sharedEntries` 中的某一条，且 `frame.orgEpoch == notice.orgEpoch`；
+     - `frame.signerDeviceId` 在已验证账本中**当前活跃**、`frame.orgEpoch` 为**当前**已验证代次、`notice.expiresAt` 未过期，且未收到该 `grantId` 的 `ScopedGrantCloseV1`。
+     - 该帧先记为**暂收**，待被 `ScopedAcceptedFramesReceiptV1` 或账本 `closedFramesRoot` 覆盖后方并入持久会话状态。
+  2. **历史 / 关闭分支（持久重放）：**
+     - 若已有账本记录终止了 `frame.signerDeviceId` 或 `frame.orgEpoch`：精确叶子 `(genesis, hkdfResource, frame.signerDeviceId, grantId, orgEpoch, docEpoch, SHA-256(完整帧))` 通过 Merkle 包含证明命中**首次终止**该设备或该代的账本记录（`tag 4` 换钥 / `5` / `7` / `8` / `11` / `12`）所承诺的 `closedFramesRoot`（且 `frame.signerDeviceId == notice.granteeDeviceId`）。
+     - 否则（授权自然 `expiresAt` 到期，或在账本换代/撤机前经 `ScopedGrantCloseV1` 显式关闭）：精确叶子通过 Merkle 包含证明命中有效复合签名的 `ScopedAcceptedFramesReceiptV1`（早于 `expiresAt`）或 `ScopedGrantCloseV1`（且 `frame.signerDeviceId == notice.granteeDeviceId`）。
+  3. **显式事后用户新批准：**
      - 附带由有权 `kind = 0` 个人设备签发的独立复合签名 `ScopedPostHocApprovalV1`。
 - **按会话的 `docEpoch` 撤权（推迟）：** 推迟至 capability 3 首版之后；首版仅靠账本换代（`tag 12` / `tag 7`）撤销会话授权，靠账本推导的 `channelDocEpoch` 轮换原地换钥通道。
 
@@ -244,7 +257,7 @@ Lody 正在引入平台托管的云端机器，运行在平台托管的基础设
    - *原地换钥会话密钥：* 确认原地换钥仅自动轮换机器通道（`channelDocEpoch`），已交付会话密钥不本地迁移而须重新授钥；怀疑卷泄露时须配合一次 `K_e` 换代。
 2. **首次授予已有会话时的旧历史可见范围（P1-4）：**
    - *选项 A（显式选择历史代次）：* 授钥时由用户勾选要开放的历史 `orgEpoch`（逐代签发授钥，并明确当前代次会包含同代授权前内容）。*取舍：* 无需新密码边界即可在 Roost/Loro 提供完整上下文，但暴露所选代次授权前历史。
-   - *选项 B1（摘要模式）：* 仅经机器通道发送交接摘要，不交付原会话的任何 `docKey`。*取舍：* 零原会话密文暴露，但云机不能直接读写原会话流。
+   - *选项 B1（摘要模式）：* 签发 `access = 0`（`summary-only`，`entries`/`sharedEntries` 为空、零密钥、换不到原会话读写令牌）的 `ScopedSessionGrantBodyV1`，仅经机器通道发送交接摘要。*取舍：* 零原会话密文暴露且满足调用端发任务前的签名核验，但云机不能直接读写原会话流。
    - *选项 B2（连续读写 + 交接后独立密钥）：* 需要连续读写时，为交接后的内容启用独立密钥边界（或新会话流），并明确首份快照仅包含用户选定的交接状态/摘要。*取舍：* 既保持连续读写又不暴露原旧密钥下的历史帧，代价是新增交接密钥边界或流切换机制。
 3. **子会话的父级文件索引（`fi:` / `fis:`）授权（P1-2）：**
    - *选项 A（推荐）：* 批准子会话时默认省略 `fi:`/`fis:`，共享父索引须由用户单独显式批准。*取舍：* 防止子会话连带泄露共享文件树；子会话使用 Code Collab 索引需额外批准或等待子会话独立索引。
@@ -279,7 +292,7 @@ capability 3 排在本轮 0.21 迁移（第 1–7 阶段）之后，不阻塞 v1
 ### 需修订的 Spec 与新增格式
 
 - **需修订的 Spec：** [白皮书](../../../../specs/e2ee/whitepaper.zh.md)（0.22+）、[基础边界](../../../../specs/e2ee-foundations.zh.md)、[机器共享](../../../../specs/e2ee/machine-sharing.zh.md)、[后端故障期间执行新鲜度](../../../../specs/e2ee/execution-freshness-outage.zh.md)、[控制面可用性](../../../../specs/e2ee/control-plane-availability.zh.md)、[权限账本](../../../../specs/e2ee/permission-ledger.zh.md)。
-- **需新增的字节格式规范：** `kind = 3` 准入/原地换钥/撤销（`tag 4 / 5 / 12` 含 `closedFramesRoot`）、`possess-scoped/v1`、`stateDigestVersion = 2`、`SnapshotV8`、`ScopedChannelGrantBodyV1` / `ScopedSessionGrantBodyV1`、`ScopedWriteGrantNoticeV1`、`ScopedPostHocApprovalV1`、复合 `ScopedFrameAdditionalData`（`grantId` + `baseAdditionalData`）与外层 `scopedGrantId`，以及 `OrgMachineSharingPolicyV1`。
+- **需新增的字节格式规范：** `kind = 3` 准入/原地换钥/撤销（`tag 4` 换钥 / `5` / `7` / `8` / `11` / `12` 含 `closedFramesRoot`）、`possess-scoped/v1`、`stateDigestVersion = 2`、`SnapshotV8`、`ScopedChannelGrantBodyV1` / `ScopedSessionGrantBodyV1`（含 `access = 0` 摘要模式）、`ScopedWriteGrantNoticeV1`、`ScopedAcceptedFramesReceiptV1`、`ScopedGrantCloseV1`、`ScopedPostHocApprovalV1`、复合 `ScopedFrameAdditionalData`（`grantId` + `baseAdditionalData`）与外层 `scopedGrantId`，以及 `OrgMachineSharingPolicyV1`。
 
 ### 实施阶段与依赖
 
