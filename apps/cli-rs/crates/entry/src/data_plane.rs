@@ -120,6 +120,7 @@ struct ChunkAssembly {
 }
 
 type RoomChangedCallback = Arc<dyn Fn(&WorkspaceId, &DataPlaneRoom) + Send + Sync>;
+type RoomPushLockMap = BTreeMap<(String, DataPlaneRoom), Arc<tokio::sync::Mutex<()>>>;
 
 struct DataPlaneHub {
     sync_port: Arc<dyn DataPlaneSyncPort>,
@@ -130,6 +131,7 @@ struct DataPlaneHub {
     active_session_presence: Mutex<BTreeMap<(String, String), Value>>,
     on_room_changed: Mutex<Option<RoomChangedCallback>>,
     rooms: Mutex<BTreeMap<(String, DataPlaneRoom), Vec<PeerSubscription>>>,
+    room_push_locks: Mutex<RoomPushLockMap>,
     connections: Mutex<BTreeMap<u64, mpsc::UnboundedSender<String>>>,
     transfer_seq: AtomicU64,
 }
@@ -151,6 +153,7 @@ impl DataPlaneHub {
             active_session_presence: Mutex::new(BTreeMap::new()),
             on_room_changed: Mutex::new(None),
             rooms: Mutex::new(BTreeMap::new()),
+            room_push_locks: Mutex::new(BTreeMap::new()),
             connections: Mutex::new(BTreeMap::new()),
             transfer_seq: AtomicU64::new(1),
         })
@@ -474,6 +477,19 @@ impl DataPlaneHub {
             .unwrap_or_default()
     }
 
+    fn room_push_lock(
+        &self,
+        workspace_id: &str,
+        room: &DataPlaneRoom,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.room_push_locks.lock().expect("dp room push lock");
+        Arc::clone(
+            locks
+                .entry((workspace_id.to_string(), room.clone()))
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
     fn all_subscribers(&self, workspace_id: &str, room: &DataPlaneRoom) -> Vec<PeerSubscription> {
         let rooms = self.rooms.lock().expect("dp rooms lock");
         rooms
@@ -501,6 +517,8 @@ impl DataPlaneBroadcaster {
     }
 
     pub async fn notify_room_updated(&self, workspace_id: &str, room: DataPlaneRoom) {
+        let room_lock = self.hub.room_push_lock(workspace_id, &room);
+        let _guard = room_lock.lock().await;
         let subs = self.hub.all_subscribers(workspace_id, &room);
         if subs.is_empty() {
             return;
@@ -787,6 +805,8 @@ async fn handle_client_line(
                 .get("haveVersion")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
+            let room_lock = hub.room_push_lock(workspace_id, &room);
+            let join_guard = room_lock.lock().await;
             let sync_port = Arc::clone(&hub.sync_port);
             let ws_owned = WorkspaceId(workspace_id.to_string());
             let room_owned = room.clone();
@@ -879,9 +899,6 @@ async fn handle_client_line(
                         upd.insert("payload".to_string(), extra);
                         send_json(tx, &Value::Object(upd));
                     }
-                    if matches!(room, DataPlaneRoom::Meta) {
-                        hub.fire_room_changed(workspace_id, &room);
-                    }
                     send_json(
                         tx,
                         &json!({
@@ -893,6 +910,10 @@ async fn handle_client_line(
                             "status": "joined",
                         }),
                     );
+                    drop(join_guard);
+                    if matches!(room, DataPlaneRoom::Meta) {
+                        hub.fire_room_changed(workspace_id, &room);
+                    }
                 }
                 Ok(Err(err)) => {
                     let room_val = serde_json::to_value(&room).unwrap_or(Value::Null);
@@ -1042,6 +1063,8 @@ async fn handle_client_line(
             hub.update_peer_version(conn_id, workspace_id, peer_id, &room, new_version);
             hub.fire_room_changed(workspace_id, &room);
 
+            let room_lock = hub.room_push_lock(workspace_id, &room);
+            let _push_guard = room_lock.lock().await;
             let others = hub.other_subscribers(workspace_id, &room, peer_id);
             let room_val = serde_json::to_value(&room).unwrap_or(Value::Null);
             for sub in others {

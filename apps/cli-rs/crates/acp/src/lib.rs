@@ -586,6 +586,8 @@ struct SharedProcessState {
     init_rpc_id: AtomicU64,
     session_new_rpc_id: AtomicU64,
     advertises_session_activity: AtomicBool,
+    v2_protocol: AtomicBool,
+    v2_prompt_accepted: AtomicBool,
     current_acp_session_id: Mutex<Option<String>>,
     active_prompt_id: AtomicU64,
     prompt_in_flight: AtomicBool,
@@ -778,6 +780,8 @@ fn spawn_acp_process(
         init_rpc_id: AtomicU64::new(0),
         session_new_rpc_id: AtomicU64::new(0),
         advertises_session_activity: AtomicBool::new(false),
+        v2_protocol: AtomicBool::new(false),
+        v2_prompt_accepted: AtomicBool::new(false),
         current_acp_session_id: Mutex::new(None),
         active_prompt_id: AtomicU64::new(0),
         prompt_in_flight: AtomicBool::new(false),
@@ -859,6 +863,9 @@ impl StdioAcpSession {
             if protocol_version == AcpProtocolVersion::V2 {
                 advertises_activity = true;
             }
+            shared
+                .v2_protocol
+                .store(protocol_version == AcpProtocolVersion::V2, Ordering::SeqCst);
             shared
                 .advertises_session_activity
                 .store(advertises_activity, Ordering::SeqCst);
@@ -1045,6 +1052,9 @@ impl AcpSessionPort for StdioAcpSession {
 
     fn send_prompt(&self, prompt_text: &str) -> PortResult<()> {
         let req_id = self.shared.next_rpc_id.fetch_add(1, Ordering::SeqCst);
+        self.shared
+            .v2_prompt_accepted
+            .store(false, Ordering::SeqCst);
         self.shared.active_prompt_id.store(req_id, Ordering::SeqCst);
         self.shared.prompt_in_flight.store(true, Ordering::SeqCst);
         let res = self.shared.write_json(&json!({
@@ -1197,6 +1207,13 @@ impl AcpSessionPort for StdioAcpSession {
     }
 
     fn cancel_turn(&self) -> PortResult<()> {
+        if self.protocol_version == AcpProtocolVersion::V2 {
+            return self.shared.write_json(&json!({
+                "jsonrpc": "2.0",
+                "method": "session/cancel",
+                "params": { "sessionId": self.acp_session_id }
+            }));
+        }
         let req_id = self.shared.next_rpc_id.fetch_add(1, Ordering::SeqCst);
         self.shared.write_json(&json!({
             "jsonrpc": "2.0",
@@ -1414,9 +1431,10 @@ fn run_stdout_reader(
                 }
 
                 if shared.active_prompt_id.load(Ordering::SeqCst) == id_num {
-                    shared.prompt_in_flight.store(false, Ordering::SeqCst);
-                    notify_steer_waiters_on_turn_end(&shared, id_num);
                     if let Some(err) = msg.get("error") {
+                        shared.prompt_in_flight.store(false, Ordering::SeqCst);
+                        shared.v2_prompt_accepted.store(false, Ordering::SeqCst);
+                        notify_steer_waiters_on_turn_end(&shared, id_num);
                         let message = err
                             .get("message")
                             .and_then(Value::as_str)
@@ -1424,13 +1442,27 @@ fn run_stdout_reader(
                             .to_string();
                         sink.on_acp_event(AcpInboundEvent::PromptFailed { message });
                     } else {
-                        let stop_reason = msg
+                        let explicit_stop_reason = msg
                             .get("result")
                             .and_then(|r| r.get("stopReason"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("end_turn")
-                            .to_string();
-                        sink.on_acp_event(AcpInboundEvent::PromptFinished { stop_reason });
+                            .and_then(Value::as_str);
+                        if let Some(sr) = explicit_stop_reason {
+                            shared.prompt_in_flight.store(false, Ordering::SeqCst);
+                            shared.v2_prompt_accepted.store(false, Ordering::SeqCst);
+                            notify_steer_waiters_on_turn_end(&shared, id_num);
+                            sink.on_acp_event(AcpInboundEvent::PromptFinished {
+                                stop_reason: sr.to_string(),
+                            });
+                        } else if shared.v2_protocol.load(Ordering::SeqCst) {
+                            shared.v2_prompt_accepted.store(true, Ordering::SeqCst);
+                        } else {
+                            shared.prompt_in_flight.store(false, Ordering::SeqCst);
+                            shared.v2_prompt_accepted.store(false, Ordering::SeqCst);
+                            notify_steer_waiters_on_turn_end(&shared, id_num);
+                            sink.on_acp_event(AcpInboundEvent::PromptFinished {
+                                stop_reason: "end_turn".to_string(),
+                            });
+                        }
                     }
                 }
             }
@@ -1446,7 +1478,8 @@ fn run_stdout_reader(
         match normalized_method {
             "session/update" => {
                 if let Some(update) = params.get("update") {
-                    dispatch_session_update(update, sink.as_ref());
+                    let update_sid = params.get("sessionId").and_then(Value::as_str);
+                    dispatch_session_update(update, update_sid, &shared, sink.as_ref());
                 }
             }
             "lody/session/activity_update" => {
@@ -1579,7 +1612,12 @@ fn run_stdout_reader(
     });
 }
 
-fn dispatch_session_update(update: &Value, sink: &dyn AcpEventSink) {
+fn dispatch_session_update(
+    update: &Value,
+    update_session_id: Option<&str>,
+    shared: &SharedProcessState,
+    sink: &dyn AcpEventSink,
+) {
     let kind = update
         .get("sessionUpdate")
         .or_else(|| update.get("type"))
@@ -1625,7 +1663,7 @@ fn dispatch_session_update(update: &Value, sink: &dyn AcpEventSink) {
         "state_update" => {
             if let Some(state) = update.get("state").and_then(Value::as_str) {
                 let activity = match state {
-                    "working" | "running" | "waiting_permission" => {
+                    "working" | "running" | "waiting_permission" | "requires_action" => {
                         Some(AcpNativeActivity::Running)
                     }
                     "background" => Some(AcpNativeActivity::Background),
@@ -1634,6 +1672,45 @@ fn dispatch_session_update(update: &Value, sink: &dyn AcpEventSink) {
                 };
                 if let Some(act) = activity {
                     sink.on_acp_event(AcpInboundEvent::SessionActivity { activity: act });
+                }
+                if state == "idle" && shared.v2_protocol.load(Ordering::SeqCst) {
+                    let matches_root = match (
+                        update_session_id,
+                        shared
+                            .current_acp_session_id
+                            .lock()
+                            .expect("current_acp_session_id lock")
+                            .as_deref(),
+                    ) {
+                        (Some(got), Some(expected)) => got == expected,
+                        _ => true,
+                    };
+                    let ready_to_finish = matches_root
+                        && shared.prompt_in_flight.load(Ordering::SeqCst)
+                        && (shared.v2_prompt_accepted.load(Ordering::SeqCst)
+                            || update.get("stopReason").is_some());
+                    if ready_to_finish && shared.prompt_in_flight.swap(false, Ordering::SeqCst) {
+                        shared.v2_prompt_accepted.store(false, Ordering::SeqCst);
+                        let active_id = shared.active_prompt_id.load(Ordering::SeqCst);
+                        notify_steer_waiters_on_turn_end(shared, active_id);
+                        let stop_reason = update
+                            .get("stopReason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("end_turn");
+                        if stop_reason == "error" {
+                            let message = update
+                                .get("error")
+                                .and_then(|e| e.get("message"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("ACP turn failed")
+                                .to_string();
+                            sink.on_acp_event(AcpInboundEvent::PromptFailed { message });
+                        } else {
+                            sink.on_acp_event(AcpInboundEvent::PromptFinished {
+                                stop_reason: stop_reason.to_string(),
+                            });
+                        }
+                    }
                 }
             }
         }

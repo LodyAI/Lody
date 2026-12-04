@@ -673,3 +673,228 @@ rl.on('line', (line) => {
         .collect();
     assert_eq!(recorded, vec!["2", "1", "1", "1"]);
 }
+
+#[test]
+fn acp_v2_async_prompt_waits_for_root_state_update_idle_and_cancel_is_notification() {
+    let temp = tempfile::tempdir().unwrap();
+    let script_path = temp.path().join("mock-v2-async-prompt.mjs");
+    let script = r#"
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
+let turnCount = 0;
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: 2,
+        info: { name: 'mock-v2-async', version: '2.0.0' },
+        capabilities: { session: {} },
+      },
+    });
+    return;
+  }
+  if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'v2-root-sess' } });
+    return;
+  }
+  if (msg.method === 'session/cancel') {
+    const isNotification = msg.id === undefined;
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'v2-root-sess',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: isNotification ? 'cancel-notif-ok' : 'cancel-had-id' },
+        },
+      },
+    });
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'v2-root-sess',
+        update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'cancelled' },
+      },
+    });
+    return;
+  }
+  if (msg.method === 'session/prompt') {
+    turnCount += 1;
+    const text = msg.params?.prompt?.[0]?.text ?? '';
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'v2-root-sess',
+        update: { sessionUpdate: 'state_update', state: 'running' },
+      },
+    });
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'v2-root-sess',
+        update: {
+          sessionUpdate: 'user_message_chunk',
+          messageId: 'u-' + turnCount,
+          content: { type: 'text', text },
+        },
+      },
+    });
+    send({ jsonrpc: '2.0', id: msg.id, result: { messageId: 'u-' + turnCount } });
+    if (text === 'wait-cancel') {
+      return;
+    }
+    setTimeout(() => {
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'v2-subagent-child',
+          update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+        },
+      });
+      if (text === 'trigger-error') {
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: 'v2-root-sess',
+            update: {
+              sessionUpdate: 'state_update',
+              state: 'idle',
+              stopReason: 'error',
+              error: { code: -32000, message: 'provider rate limit' },
+            },
+          },
+        });
+        return;
+      }
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'v2-root-sess',
+          update: {
+            sessionUpdate: 'agent_thought_chunk',
+            content: { type: 'text', text: 'thinking-after-ack' },
+          },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'v2-root-sess',
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'answer-after-ack' },
+          },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'v2-root-sess',
+          update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+        },
+      });
+    }, 30);
+  }
+});
+"#;
+    fs::write(&script_path, script).unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel::<AcpInboundEvent>();
+    struct ChanSink(std::sync::mpsc::Sender<AcpInboundEvent>);
+    impl AcpEventSink for ChanSink {
+        fn on_acp_event(&self, event: AcpInboundEvent) {
+            let _ = self.0.send(event);
+        }
+    }
+
+    let adapter = StdioAcpLauncher::new(2);
+    let session = adapter
+        .launch_session(
+            &AcpSpawnSpec {
+                adapter_id: "mock-v2-async".to_string(),
+                command: PathBuf::from("node"),
+                args: vec![script_path.to_string_lossy().into_owned()],
+                cwd: temp.path().to_path_buf(),
+                env: BTreeMap::new(),
+                mcp_mounts: Vec::new(),
+            },
+            Arc::new(ChanSink(tx)),
+        )
+        .expect("spawn v2 async session");
+
+    session.send_prompt("hello").expect("send turn 1");
+    let mut thoughts = Vec::new();
+    let mut texts = Vec::new();
+    let mut stop_reason = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
+            match ev {
+                AcpInboundEvent::ThoughtChunk { text } => thoughts.push(text),
+                AcpInboundEvent::MessageChunk { text } => texts.push(text),
+                AcpInboundEvent::PromptFinished { stop_reason: sr } => {
+                    stop_reason = Some(sr);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(thoughts, vec!["thinking-after-ack"]);
+    assert_eq!(texts, vec!["answer-after-ack"]);
+    assert_eq!(stop_reason.as_deref(), Some("end_turn"));
+
+    session
+        .send_prompt("trigger-error")
+        .expect("send error turn");
+    let mut err_msg = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(AcpInboundEvent::PromptFailed { message }) =
+            rx.recv_timeout(Duration::from_millis(200))
+        {
+            err_msg = Some(message);
+            break;
+        }
+    }
+    assert_eq!(err_msg.as_deref(), Some("provider rate limit"));
+
+    session
+        .send_prompt("wait-cancel")
+        .expect("send cancel turn");
+    std::thread::sleep(Duration::from_millis(40));
+    session.cancel_turn().expect("cancel v2 turn");
+    let mut cancel_texts = Vec::new();
+    let mut cancel_sr = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
+            match ev {
+                AcpInboundEvent::MessageChunk { text } => cancel_texts.push(text),
+                AcpInboundEvent::PromptFinished { stop_reason: sr } => {
+                    cancel_sr = Some(sr);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(cancel_texts, vec!["cancel-notif-ok"]);
+    assert_eq!(cancel_sr.as_deref(), Some("cancelled"));
+
+    session.terminate().expect("terminate");
+}
