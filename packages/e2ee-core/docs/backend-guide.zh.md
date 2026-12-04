@@ -4,11 +4,11 @@
 
 你需要三种远端能力，任何技术栈都可以（HTTP、Convex、Durable Objects、Postgres 服务等）。库从不把密钥或权限托付给这些服务器：它们返回的一切都由客户端重新验证。以下规则的作用，是让服务器无法被用于刷量、重放或隐藏投递状态，并让诚实的服务器行为一致。
 
-| 能力     | 客户端端口                      | 服务器需要账本视图吗？ | 合同辅助               |
-| -------- | ------------------------------- | ---------------------- | ---------------------- |
-| 账本日志 | `LedgerLog`、`LedgerFeedSource` | 不需要（与内容无关）   | —                      |
-| 密钥邮箱 | `KeyMailbox`                    | **需要**，用于检查资格 | `@lody/e2ee-core/host` |
-| 纪元暂存 | `EpochStagingStore`             | 不需要                 | `@lody/e2ee-core/host` |
+| 能力 | 客户端端口 | 服务器需要账本视图吗？ | 合同辅助 |
+| --- | --- | --- | --- |
+| 账本日志 | `LedgerLog`、`LedgerFeedSource` | 不需要（与内容无关） | — |
+| 密钥邮箱 | `KeyMailbox` | **需要**，用于检查资格 | `@lody/e2ee-core/host` |
+| 纪元暂存 | `EpochStagingStore` | 不需要 | `@lody/e2ee-core/host` |
 
 `@lody/e2ee-core/host` 与平台无关（不依赖 Node API），可在后端内运行。邮箱规则的完整可运行参考实现是 `@lody/e2ee-core/adapters/node-sqlite` 中的 `makeSqliteKeyMailbox`（`src/adapters/node-sqlite/reference-mailbox-host.ts`）。
 

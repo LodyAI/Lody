@@ -8,11 +8,11 @@ keys or authority: everything they return is re-verified by clients. The rules
 below exist so a server cannot be used to spam, replay or hide delivery state,
 and so honest servers behave the same.
 
-| Capability    | Client port                     | Needs a ledger view on the server? | Contract helpers       |
-| ------------- | ------------------------------- | ---------------------------------- | ---------------------- |
-| Ledger log    | `LedgerLog`, `LedgerFeedSource` | no (content-agnostic)              | —                      |
-| Key mailbox   | `KeyMailbox`                    | **yes**, to check eligibility      | `@lody/e2ee-core/host` |
-| Epoch staging | `EpochStagingStore`             | no                                 | `@lody/e2ee-core/host` |
+| Capability | Client port | Needs a ledger view on the server? | Contract helpers |
+| --- | --- | --- | --- |
+| Ledger log | `LedgerLog`, `LedgerFeedSource` | no (content-agnostic) | — |
+| Key mailbox | `KeyMailbox` | **yes**, to check eligibility | `@lody/e2ee-core/host` |
+| Epoch staging | `EpochStagingStore` | no | `@lody/e2ee-core/host` |
 
 `@lody/e2ee-core/host` is platform-neutral (no Node APIs) and runs inside a
 backend. A complete runnable reference of the mailbox rules is
@@ -20,7 +20,7 @@ backend. A complete runnable reference of the mailbox rules is
 (`src/adapters/node-sqlite/reference-mailbox-host.ts`).
 
 **Authentication.** Every mailbox and staging request is made by an
-authenticated device. The server derives the _principal_ (the device's signing
+authenticated device. The server derives the *principal* (the device's signing
 key) from the session or from a device access credential bound when the device
 was admitted, never from the request body.
 

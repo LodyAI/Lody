@@ -11,32 +11,32 @@
 
 ## 端口一览
 
-| 端口                                                      | 类别         | 如何提供                                                                        | 使用者                                       |
-| --------------------------------------------------------- | ------------ | ------------------------------------------------------------------------------- | -------------------------------------------- |
-| [`LedgerLog`](#ledgerlog)                                 | 后端         | 你的账本服务，或 `streamsLedgerLog`（Loro Streams）                             | `LedgerSubmission`                           |
-| [`LedgerFeedSource`](#ledgerfeedsource)                   | 后端         | 你的账本服务，或 `streamsLedgerFeedSource`                                      | 你的同步循环 → `LedgerFeed.accept`           |
-| [`KeyMailbox`](#keymailbox)                               | 后端         | 你的邮箱客户端（HTTP、Convex 等）；测试用 `referenceKeyMailbox`                 | `KeyReceiver`、`KeyRepair`、`KeyDistributor` |
-| [`EpochStagingStore`](#epochstagingstore)                 | 后端         | 你的暂存服务客户端                                                              | `EpochPublisher`                             |
-| [`DeviceIdentity`](#deviceidentity)                       | 平台         | 你的设备密钥托管（可用 `nativeDeviceSigner`）                                   | 所有密钥流程                                 |
-| [`KeyProtector`](#keyprotector--candidateprotector)       | 平台         | 系统级密钥保护；`KeyProtector.fromPromises` 封装原生调用                        | `InstalledEpochKeys`                         |
-| [`CandidateProtector`](#keyprotector--candidateprotector) | 平台         | 未发布换代密钥的保护                                                            | `EpochPublisher`                             |
-| [`RecoveryVaultStore`](#recoveryvaultstore)               | 后端         | 你的 vault 存储客户端                                                           | `RecoveryVaults`                             |
-| [`WorkspaceScope`](#workspacescope)                       | 应用         | `Layer.succeed(WorkspaceScope, { genesis })`                                    | 全部                                         |
-| [`LedgerViewSource`](#ledgerviewsource)                   | 应用         | `LedgerFeed.viewSource`，或你自己的已验证视图                                   | `VerifiedLedger`                             |
-| [`LedgerFeedInvalidation`](#ledgerfeedinvalidation)       | 应用（可选） | 工作区 RAM 缓存 owner                                                           | `LedgerFeed` 已验证视图发布                  |
-| [`EpochPublicationSource`](#epochpublicationsource)       | 应用         | 查找当前纪元的发布记录                                                          | `KeyDistributor`                             |
-| [`LedgerSync`](#ledgersync)                               | 应用         | 你的 feed 同步（`LedgerFeedSource` 分页 → `LedgerFeed.accept`，检查点独立选择） | `WorkspaceControl`、`E2eeWorkspace`          |
-| `RecoveryVaultLocalStore`                                 | 本地存储     | 支持比较并交换的本地键值存储                                                    | `RecoveryVaults`                             |
-| `LedgerPinStore`                                          | 本地存储     | `sqliteLedgerPinStore` 或 `indexedDbClientStores`                               | `VerifiedLedger`                             |
-| `LedgerFeedStore`                                         | 本地存储     | `sqliteLedgerFeedStore` 或 `indexedDbClientStores`                              | `LedgerFeed`                                 |
-| `InstalledKeyStore`                                       | 本地存储     | `sqliteInstalledKeyStore`                                                       | `InstalledEpochKeys`                         |
-| `ReceiveJournal`                                          | 本地存储     | `sqliteReceiveJournal`                                                          | `KeyReceiver`                                |
-| `RepairJournal`                                           | 本地存储     | `sqliteRepairJournal`                                                           | `KeyRepair`                                  |
-| `DistributionJournal`                                     | 本地存储     | `sqliteDistributionJournal`                                                     | `KeyDistributor`                             |
-| `DeliveryOutbox`                                          | 本地存储     | `sqliteDeliveryOutbox`                                                          | `KeyDistributor`                             |
-| `EpochCandidateStore`                                     | 本地存储     | `sqliteEpochCandidateStore`                                                     | `EpochPublisher`                             |
-| `SubmissionJournal`                                       | 本地存储     | `sqliteSubmissionJournal` 或 `indexedDbClientStores`                            | `LedgerSubmission`                           |
-| `ClientPairingOriginalStore`                              | 本地存储     | `indexedDbClientStores`                                                         | 客户端宿主                                   |
+| 端口 | 类别 | 如何提供 | 使用者 |
+| --- | --- | --- | --- |
+| [`LedgerLog`](#ledgerlog) | 后端 | 你的账本服务，或 `streamsLedgerLog`（Loro Streams） | `LedgerSubmission` |
+| [`LedgerFeedSource`](#ledgerfeedsource) | 后端 | 你的账本服务，或 `streamsLedgerFeedSource` | 你的同步循环 → `LedgerFeed.accept` |
+| [`KeyMailbox`](#keymailbox) | 后端 | 你的邮箱客户端（HTTP、Convex 等）；测试用 `referenceKeyMailbox` | `KeyReceiver`、`KeyRepair`、`KeyDistributor` |
+| [`EpochStagingStore`](#epochstagingstore) | 后端 | 你的暂存服务客户端 | `EpochPublisher` |
+| [`DeviceIdentity`](#deviceidentity) | 平台 | 你的设备密钥托管（可用 `nativeDeviceSigner`） | 所有密钥流程 |
+| [`KeyProtector`](#keyprotector--candidateprotector) | 平台 | 系统级密钥保护；`KeyProtector.fromPromises` 封装原生调用 | `InstalledEpochKeys` |
+| [`CandidateProtector`](#keyprotector--candidateprotector) | 平台 | 未发布换代密钥的保护 | `EpochPublisher` |
+| [`RecoveryVaultStore`](#recoveryvaultstore) | 后端 | 你的 vault 存储客户端 | `RecoveryVaults` |
+| [`WorkspaceScope`](#workspacescope) | 应用 | `Layer.succeed(WorkspaceScope, { genesis })` | 全部 |
+| [`LedgerViewSource`](#ledgerviewsource) | 应用 | `LedgerFeed.viewSource`，或你自己的已验证视图 | `VerifiedLedger` |
+| [`LedgerFeedInvalidation`](#ledgerfeedinvalidation) | 应用（可选） | 工作区 RAM 缓存 owner | `LedgerFeed` 已验证视图发布 |
+| [`EpochPublicationSource`](#epochpublicationsource) | 应用 | 查找当前纪元的发布记录 | `KeyDistributor` |
+| [`LedgerSync`](#ledgersync) | 应用 | 你的 feed 同步（`LedgerFeedSource` 分页 → `LedgerFeed.accept`，检查点独立选择） | `WorkspaceControl`、`E2eeWorkspace` |
+| `RecoveryVaultLocalStore` | 本地存储 | 支持比较并交换的本地键值存储 | `RecoveryVaults` |
+| `LedgerPinStore` | 本地存储 | `sqliteLedgerPinStore` 或 `indexedDbClientStores` | `VerifiedLedger` |
+| `LedgerFeedStore` | 本地存储 | `sqliteLedgerFeedStore` 或 `indexedDbClientStores` | `LedgerFeed` |
+| `InstalledKeyStore` | 本地存储 | `sqliteInstalledKeyStore` | `InstalledEpochKeys` |
+| `ReceiveJournal` | 本地存储 | `sqliteReceiveJournal` | `KeyReceiver` |
+| `RepairJournal` | 本地存储 | `sqliteRepairJournal` | `KeyRepair` |
+| `DistributionJournal` | 本地存储 | `sqliteDistributionJournal` | `KeyDistributor` |
+| `DeliveryOutbox` | 本地存储 | `sqliteDeliveryOutbox` | `KeyDistributor` |
+| `EpochCandidateStore` | 本地存储 | `sqliteEpochCandidateStore` | `EpochPublisher` |
+| `SubmissionJournal` | 本地存储 | `sqliteSubmissionJournal` 或 `indexedDbClientStores` | `LedgerSubmission` |
+| `ClientPairingOriginalStore` | 本地存储 | `indexedDbClientStores` | 客户端宿主 |
 
 `sqliteLocalStores({ directory, mode })` 一次提供全部本地存储端口，每个存储一个文件。除非平台没有 Node SQLite，否则直接用它。
 
@@ -63,13 +63,13 @@
 
 在设备之间转发纪元密钥信封，以及安装报告和修复请求。适配器**把每次调用绑定到已认证的设备**；请求体永远不能选择发送者或接收者。
 
-| 方法                           | 含义                                                                               |
-| ------------------------------ | ---------------------------------------------------------------------------------- |
-| `status(slot)`                 | 某个槽位的投递状态（`NeedsEnvelope`、`EnvelopeStored` 等）和修复版本；仅作调度提示 |
-| `fetch(epoch, cursor, limit)`  | 发往本设备的一页信封                                                               |
-| `put(id, frame)` / `read(id)`  | 存入 / 回读本设备撰写的信封                                                        |
-| `report(report, publication?)` | 上传签名的安装报告                                                                 |
-| `repair(slot, id, rejected?)`  | 请求发送者重新投递；可选地拒绝某个帧                                               |
+| 方法 | 含义 |
+| --- | --- |
+| `status(slot)` | 某个槽位的投递状态（`NeedsEnvelope`、`EnvelopeStored` 等）和修复版本；仅作调度提示 |
+| `fetch(epoch, cursor, limit)` | 发往本设备的一页信封 |
+| `put(id, frame)` / `read(id)` | 存入 / 回读本设备撰写的信封 |
+| `report(report, publication?)` | 上传签名的安装报告 |
+| `repair(slot, id, rejected?)` | 请求发送者重新投递；可选地拒绝某个帧 |
 
 失败为 `BackendError`，`reason` 为 `unavailable`（稍后重试）、`unauthorized`、`invalid-response` 或 `conflict`。投递只把 `unavailable` 视为暂时性故障，其他原因按失败报告。
 
@@ -100,7 +100,7 @@ CAS 保持不变。返回的包仍由调用方持有，使用后必须清理。
 
 ### KeyProtector / CandidateProtector
 
-`protect(body)` 与 `unprotect(blob)` 对整个 body 做认证加密；库把用途、工作区、设备、纪元和承诺都绑定在 body _内部_，保护器无需理解格式。
+`protect(body)` 与 `unprotect(blob)` 对整个 body 做认证加密；库把用途、工作区、设备、纪元和承诺都绑定在 body *内部*，保护器无需理解格式。
 
 - 原生工作结束前调用不能返回：调用返回后库就会擦除缓冲区。`KeyProtector.fromPromises(native)` 会让每个 Promise 调用不可中断。
 - `KeyProtector` 保护**已安装**的密钥（账本已承诺）；`CandidateProtector` 保护**未发布**的换代密钥。二者刻意分开：用什么保护尚未发布的密钥是一项单独的决定。两者可以由同一种原生机制实现，但必须在组合中显式表明。
@@ -191,12 +191,12 @@ CLIENT_IDENTITY_PURPOSES 列出安装进入 protected 或 ready 前必须持有�
 
 有些部件不是端口，但设计上允许在特定场景替换：
 
-| 部件                  | 何时替换                   | 方式                                                       |
-| --------------------- | -------------------------- | ---------------------------------------------------------- |
-| `LedgerFeed`          | 你已维护一份经过验证的账本 | 用你自己的 `LedgerViewSource` 代替 `LedgerFeed.viewSource` |
-| `E2eeWorkflows`       | 只需要部分流程             | 只组合需要的 `X.layer`                                     |
-| 任意流程              | 对其使用方做单元测试       | `Layer.succeed(KeyReceiver, KeyReceiver.of({...}))`        |
-| `referenceKeyMailbox` | 测试与 Lab                 | 在进程内把 `makeSqliteKeyMailbox` 宿主绑定到某个设备       |
+| 部件 | 何时替换 | 方式 |
+| --- | --- | --- |
+| `LedgerFeed` | 你已维护一份经过验证的账本 | 用你自己的 `LedgerViewSource` 代替 `LedgerFeed.viewSource` |
+| `E2eeWorkflows` | 只需要部分流程 | 只组合需要的 `X.layer` |
+| 任意流程 | 对其使用方做单元测试 | `Layer.succeed(KeyReceiver, KeyReceiver.of({...}))` |
+| `referenceKeyMailbox` | 测试与 Lab | 在进程内把 `makeSqliteKeyMailbox` 宿主绑定到某个设备 |
 
 `@lody/e2ee-core/internal` 下的一切（准入门、封装器、测试辅助）都**仅供内部使用**：不稳定，只服务本仓库测试与 Lab。
 
