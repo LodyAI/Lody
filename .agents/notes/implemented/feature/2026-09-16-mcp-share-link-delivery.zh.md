@@ -50,5 +50,9 @@ CLI 在创建密钥前拒绝身份不匹配，绝不替换成机器所有者。�
 回归测试拒绝其他工作区写成员的直接 API 请求，并覆盖旧 pending、confirmed、sealed、published
 请求及其重放路径的拒绝行为。
 
+投递版本 2 用 X-Wing 密封盒取代 RSA-2048 OAEP，仍绑定同样的请求 ID 和 origin（后量子提案，[PR #3782](https://github.com/LodyAI/Lody/pull/3782)）。
+在仍有只支持版本 1 的客户端期间，更新后的 CLI 从创建请求起就同时带两把公钥；客户端只在请求提供 X-Wing
+公钥且自身有 WebAssembly 时加密版本 2。
+
 实现：[PR #762](https://github.com/LodyAI/Lody/pull/762)。
 整合保留虚拟列表外的卡片边界；测试通过显式上传信号验证滚动与确认状态更新不会中断自动发布。

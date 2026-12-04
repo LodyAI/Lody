@@ -48,6 +48,7 @@ import {
 } from '../lib/e2ee-local-data';
 import { navigationSidebarHiddenAtom } from '@/atoms/layout-state';
 import {
+  E2EE_ACP_INTERACTION_PROTOCOL_VERSION,
   getMachineRoomId,
   type MachineMeta,
   type MachineProtocolCapabilities,
@@ -89,6 +90,7 @@ import {
   LoroStreamsMachineRpcClient,
   LoroStreamsRpcResponseDispatcher,
   LORO_STREAMS_RPC_RETENTION_SECONDS,
+  selectRpcSecretVersion,
   type LoroStreamsLiveTransport,
 } from '@lody/loro-streams-rpc';
 import {
@@ -225,10 +227,7 @@ import {
 } from '@/hooks/use-machine-flock-rows';
 import { createCodeCollabFileIndexCache } from '@/lib/code-collab-file-index-cache';
 import { getIpcServices, onIpcEvent, sendLocalSessionControl } from '@/lib/electron-ipc-client';
-import {
-  createRoostHistoryReplica,
-  type RoostHistoryReplica,
-} from '@/lib/roost-history-replica';
+import { createRoostHistoryReplica, type RoostHistoryReplica } from '@/lib/roost-history-replica';
 import { requireEncryptedRoostOwner } from '../lib/encrypted-roost-history';
 import {
   createRemoteRoostSessionDataFactory,
@@ -2664,12 +2663,18 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   }) => {
     await waitForContentAdmission(args.signal);
     const capabilities = await getMachineProtocolCapabilities(args.machineId);
-    if ((capabilities as Record<string, unknown> | undefined)?.e2eeAcpInteraction !== 1)
+    if (
+      ((capabilities as Record<string, unknown> | undefined)?.e2eeAcpInteraction ?? 0) !==
+      E2EE_ACP_INTERACTION_PROTOCOL_VERSION
+    )
       throw new Error('Encrypted ACP interaction is not supported by this machine');
     if (!protectedRpcAvailable || disposePromise || args.signal?.aborted)
       throw new Error('e2ee_rpc_unavailable');
     const crypto = await createAcpInteractionCrypto();
-    if (disposePromise || args.signal?.aborted) throw new Error('e2ee_rpc_unavailable');
+    if (disposePromise || args.signal?.aborted) {
+      crypto.dispose();
+      throw new Error('e2ee_rpc_unavailable');
+    }
     let first = true;
     const operation = createAcpInteraction(
       {
@@ -2735,10 +2740,11 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       }
     );
     encryptedAcpActive.add(operation);
-    void operation.result.then(
-      () => encryptedAcpActive.delete(operation),
-      () => encryptedAcpActive.delete(operation)
-    );
+    const settle = () => {
+      encryptedAcpActive.delete(operation);
+      crypto.dispose();
+    };
+    void operation.result.then(settle, settle);
     return operation;
   };
 
@@ -3149,7 +3155,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         onProgress: handleMachineAcpAuthenticationProgress,
         timeoutMs: 300000,
       };
-      const response = await (() => {
+      const response = await (async () => {
         switch (message.action) {
           case 'start':
             return client.requestMachineAcpAuthenticate({
@@ -3157,6 +3163,10 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
               action: message.action,
               configId: message.configId,
               ...(message.methodId ? { methodId: message.methodId } : {}),
+              // Input keys for this login follow the version the machine accepts.
+              rpcSecretVersion: await selectRpcSecretVersion(
+                await getMachineProtocolCapabilities(message.machineId)
+              ),
             });
           case 'cancel':
             return client.requestMachineAcpAuthenticate({
@@ -4468,7 +4478,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           await pendingAttach.catch(() => undefined);
         }
         if (!authToken || disposePromise !== null) {
-          await Promise.allSettled([...activeRoostReplicas].map((replica) => replica.suspendSync()));
+          await Promise.allSettled(
+            [...activeRoostReplicas].map((replica) => replica.suspendSync())
+          );
         }
         cloudReconnectLoop?.stop();
         cloudMetaTracker?.dispose();

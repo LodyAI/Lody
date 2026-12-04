@@ -97,8 +97,8 @@ Machine RPC contracts: [transport map](../../.agents/docs/rpc-loro-streams-rpc.m
   `machine/acp-authentication-progress` envelopes before its final response. Progress
   output must not resolve or remove the pending authentication request. Browser-returned
   codes, method/form replies, and other authentication input must never appear in retained
-  request JSON: the target server advertises an ephemeral ECDH public key in progress, the
-  client persists only an AES-GCM envelope bound to the authentication request and interaction,
+  request JSON: the target server advertises an ephemeral `rpc-secret` public key in progress, the
+  client persists only an `rpc-secret` envelope bound to the authentication request and interaction,
   and the server decrypts only in target-process memory. Redact plaintext and encrypted input fields
   from invalid-request logging. Generic interaction keys appear only on the versioned method/form/
   URL-consent progress shapes; built-in code submission keeps its old progress shape so strict older

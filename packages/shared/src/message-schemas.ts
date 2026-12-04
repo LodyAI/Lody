@@ -36,7 +36,7 @@ import { SESSION_GOAL_ACTIONS } from './goal';
 import type { AgentRoleId, SessionId } from './ids';
 import type { ProjectRef } from './project';
 import { MAX_MESSAGE_TEXT_SPAN_MARK_LENGTH, MESSAGE_TEXT_SPAN_KINDS } from './message-text-spans';
-import { RpcSecretPublicKeySchema } from './rpc-secret';
+import { AnyRpcSecretPublicKeySchema } from './rpc-secret';
 import { LodyOperationIdSchema, LodyOperationCompletionSchema } from './session-orchestration';
 import { normalizeMcpServerIdSelection } from './workspace-mcp';
 import {
@@ -1582,8 +1582,8 @@ export const MachineAcpAuthenticationProgressMessageSchema = z
       .optional(),
     userCode: z.string().trim().min(1).max(128).optional(),
     acceptsAuthorizationCode: z.boolean().optional(),
-    authorizationCodePublicKey: RpcSecretPublicKeySchema.optional(),
-    authenticationInputPublicKey: RpcSecretPublicKeySchema.optional(),
+    authorizationCodePublicKey: AnyRpcSecretPublicKeySchema.optional(),
+    authenticationInputPublicKey: AnyRpcSecretPublicKeySchema.optional(),
     requiresAuthorizationConsent: z.boolean().optional(),
     expiresInSeconds: z.number().int().positive().optional(),
     stream: z.enum(['stdout', 'stderr']).optional(),
@@ -2459,7 +2459,12 @@ export const SessionHistorySubscriptionResponseSchema = z.discriminatedUnion('ev
               baseCheckpoint: z.string().min(1).max(1024),
               includeBodiesFrom: z.number().int().nonnegative().optional(),
               includeBodies: z.boolean().optional(),
-              latestLimit: z.number().int().positive().max(SESSION_HISTORY_READ_MAX_PAGE).optional(),
+              latestLimit: z
+                .number()
+                .int()
+                .positive()
+                .max(SESSION_HISTORY_READ_MAX_PAGE)
+                .optional(),
               withPatches: z.literal(true).optional(),
               response: SessionHistoryReadResponseSchema,
             })

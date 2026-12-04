@@ -30,6 +30,18 @@ export {
   isWebAssemblyCryptoAvailable,
   xwingHpkeWasmActive,
 } from '../internal/crypto/xwing-hpke-wasm';
+/** Single-shot X-Wing sealed boxes for arbitrary-length plaintext, WebAssembly only
+ * (no JavaScript fallback); used by `rpc-secret` v2 and session-share delivery v2. */
+export {
+  XWING_SEALED_BOX_SEED_BYTES,
+  XWING_SEALED_BOX_PUBLIC_KEY_BYTES,
+  XWING_SEALED_BOX_OVERHEAD_BYTES,
+  XWingSealedBoxError,
+  xwingSealedBoxAvailable,
+  generateXWingSealedBoxKey,
+  sealXWingSealedBox,
+  openXWingSealedBox,
+} from '../internal/crypto/xwing-sealed-box';
 export {
   signVerified,
   nativeDeviceSigner,

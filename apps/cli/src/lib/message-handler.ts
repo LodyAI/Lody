@@ -780,7 +780,7 @@ export interface MessageHandlerConfig {
       requesterUserId: string;
       operation: import('@lody/shared/automations').RemoteAutomationOperation;
       proof: import('@lody/shared/automations').RemoteAutomationProof;
-      responseKey: import('@lody/shared').RpcSecretPublicKey;
+      responseKey: import('@lody/shared').AnyRpcSecretPublicKey;
     }) => Promise<import('@lody/shared/automations').RemoteAutomationRpcResult>;
   };
   encryptedWorkspace?: boolean;
@@ -8447,8 +8447,20 @@ export class MessageHandler {
           createAcpInteractionOwner({
             workspaceId: this.workspaceId,
             machineId: this.machineId,
-            createRecipient: createRpcSecretRecipient,
-            encrypt: encryptRpcSecret,
+            // Encrypted workspaces refuse rpc-secret v1 on both sides.
+            createRecipient: async () => {
+              const recipient = await createRpcSecretRecipient(2);
+              return {
+                publicKey: shared.RpcSecretPublicKeyV2Schema.parse(recipient.publicKey),
+                decrypt: (envelope, context) =>
+                  recipient.decrypt(envelope, context, shared.RpcSecretEnvelopeV2Schema),
+                dispose: () => recipient.dispose(),
+              };
+            },
+            encrypt: async (key, plaintext, context) =>
+              shared.RpcSecretEnvelopeV2Schema.parse(
+                await encryptRpcSecret(key, plaintext, context, shared.RpcSecretEnvelopeV2Schema)
+              ),
             start: ({ requestId, configId, kind, force, methodId, signal, onProgress }) => {
               const common = { machineId: this.machineId, workspaceId: this.workspaceId };
               if (kind === 'probe') {

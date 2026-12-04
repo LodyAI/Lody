@@ -1257,6 +1257,193 @@ describe('createWorkspaceMachineRpcFacade', () => {
   });
 });
 
+describe('rpc-secret version selection in the facade', () => {
+  const nonce = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const keyType = (key: unknown) => (key as { type: string }).type;
+
+  it.each([
+    { caps: { rpcSecretV2: 1 }, hosted: true, expected: 'rpc-secret-public-key-v2' },
+    { caps: { rpcSecretV2: 1 }, hosted: false, expected: 'rpc-secret-public-key-v1' },
+    { caps: {}, hosted: true, expected: 'rpc-secret-public-key-v1' },
+  ])(
+    'signs automation and simulator intents with a $expected response key (machine $caps, hosted $hosted)',
+    async ({ caps, hosted, expected }) => {
+      const intents: unknown[] = [];
+      const sent: Array<{ responseRecipient: { publicKey: unknown } }> = [];
+      const uninstall = installCloudHttpPort({
+        authBaseUrl: 'https://auth.test',
+        serverBaseUrl: null,
+        mintAutomationControlProof: async (intent) => {
+          intents.push(intent);
+          return { runtimeNonce: nonce, requestId: intent.requestId, requestToken: 'proof' };
+        },
+      });
+      vi.mocked(mintPreviewControlProof).mockImplementation(async (intent) => {
+        intents.push(intent);
+        return { runtimeNonce: nonce, requestId: intent.requestId, requestToken: 'proof' };
+      });
+      const facade = createWorkspaceMachineRpcFacade({
+        workspaceId,
+        getSessionToken: () => 'signed-in-user',
+        hostedBackendAcceptsRpcSecretV2: hosted,
+        getMachineProtocolCapabilities: async () => ({
+          ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+          rpcSecretV2: 0,
+          remoteAutomationControl: 1,
+          previewControl: 1,
+          iosSimulator: 1,
+          ...caps,
+        }),
+        targetRouter: {
+          getPlaneForMachine: () => 'cloud',
+          resolvePlaneForMachine: async () => 'cloud',
+        },
+        getMachineRpcClient: async () =>
+          ({
+            requestAutomationControlHandshake: async () => ({ success: true, runtimeNonce: nonce }),
+            requestPreviewControl: async () => ({ success: true, runtimeNonce: nonce }),
+            requestSessionAutomationControl: async (request: (typeof sent)[number]) => {
+              sent.push(request);
+              return {
+                type: 'session/automation-control_response',
+                sessionId,
+                success: true,
+                result: { type: 'settings', settings: { recoverCapacity: true } },
+              };
+            },
+            requestIosSimulatorControl: async (request: (typeof sent)[number]) => {
+              sent.push(request);
+              return { type: 'ios-simulator/control_response', sessionId, success: true };
+            },
+          }) as never,
+      });
+      try {
+        await facade.requestSessionAutomationControl(remoteMachineId, sessionId, 'user', {
+          type: 'settings',
+        });
+        await expect(
+          facade.requestIosSimulatorControl({
+            machineId: remoteMachineId,
+            sessionId,
+            requestedByUserId: 'user',
+            command: { action: 'list' },
+          })
+        ).resolves.toMatchObject({ success: true });
+      } finally {
+        uninstall();
+      }
+      // The key the hosted backend signs is the key the machine encrypts to.
+      expect(
+        intents.map((intent) =>
+          keyType(
+            (intent as { responseKey?: unknown }).responseKey ??
+              (intent as { operation: { responseKey: unknown } }).operation.responseKey
+          )
+        )
+      ).toEqual([expected, expected]);
+      expect(sent.map((request) => keyType(request.responseRecipient.publicKey))).toEqual([
+        expected,
+        expected,
+      ]);
+    }
+  );
+
+  it.each([
+    { caps: { rpcSecretV2: 1 }, machineKey: 2, outcome: 'v2' },
+    { caps: {}, machineKey: 1, outcome: 'v1' },
+    { caps: { rpcSecretV2: 1 }, machineKey: 1, outcome: 'refused' },
+  ] as const)(
+    'negotiates Sorbet control keys (machine $caps returns a v$machineKey key)',
+    async ({ caps, machineKey, outcome }) => {
+      const { createRpcSecretRecipient, encryptRpcSecret } = await import('@lody/loro-streams-rpc');
+      const prepares: unknown[] = [];
+      let executed = false;
+      let machineRecipient: Awaited<ReturnType<typeof createRpcSecretRecipient>> | undefined;
+      const facade = createWorkspaceMachineRpcFacade({
+        workspaceId,
+        getMachineProtocolCapabilities: async () => ({
+          sorbetRemoteRpc: 1,
+          sorbetCredentials: 2,
+          ...caps,
+        }),
+        targetRouter: {
+          getPlaneForMachine: () => 'cloud',
+          resolvePlaneForMachine: async () => 'cloud',
+        },
+        getMachineRpcClient: async () =>
+          ({
+            requestMachineSorbetControl: async (params: {
+              action: string;
+              requestId: string;
+              operationEnvelope?: never;
+              responseKey?: never;
+            }) => {
+              if (params.action === 'prepare') {
+                prepares.push(params);
+                machineRecipient = await createRpcSecretRecipient(machineKey);
+                return {
+                  type: 'machine/sorbet-control_response',
+                  machineId: remoteMachineId,
+                  success: true,
+                  action: 'prepare',
+                  requestId: params.requestId,
+                  runtimeNonce: nonce,
+                  operationPublicKey: machineRecipient.publicKey,
+                  expiresAt: Date.now() + 60_000,
+                };
+              }
+              executed = true;
+              const context = JSON.stringify([
+                'machine/sorbet-control',
+                workspaceId,
+                remoteMachineId,
+                params.requestId,
+                nonce,
+              ]);
+              const operation = JSON.parse(
+                await machineRecipient!.decrypt(params.operationEnvelope!, context)
+              );
+              expect(operation).toEqual({ method: 'sorbet/credentials-list', params: {} });
+              return {
+                type: 'machine/sorbet-control_response',
+                machineId: remoteMachineId,
+                success: true,
+                action: 'execute',
+                requestId: params.requestId,
+                runtimeNonce: nonce,
+                resultEnvelope: await encryptRpcSecret(
+                  params.responseKey!,
+                  JSON.stringify({
+                    result: {
+                      type: 'sorbet/credentials-list',
+                      credentials: [],
+                      authenticationMethods: [],
+                    },
+                  }),
+                  context
+                ),
+              };
+            },
+          }) as never,
+      });
+      const pending = facade.requestLocalSorbetCredentials(remoteMachineId, {
+        method: 'sorbet/credentials-list',
+        params: {},
+      });
+      if (outcome === 'refused') {
+        await expect(pending).rejects.toThrow('could not be prepared');
+        expect(executed).toBe(false);
+      } else {
+        await expect(pending).resolves.toMatchObject({ type: 'sorbet/credentials-list' });
+      }
+      expect(prepares).toEqual([
+        expect.objectContaining(caps.rpcSecretV2 ? { rpcSecretVersion: 2 } : { action: 'prepare' }),
+      ]);
+      if (!caps.rpcSecretV2) expect(prepares[0]).not.toHaveProperty('rpcSecretVersion');
+    }
+  );
+});
+
 describe('machine bug report client log', () => {
   const clientLog = {
     encoding: 'gzip-base64' as const,
