@@ -466,6 +466,19 @@ describe('resolveBuiltinACPSetting', () => {
     expect(() => resolveBuiltinACPSetting('dimcode')).toThrow(/resolveACPProcessLaunchAsync/);
   });
 
+  it('launches the user-installed MiniMax Code as `mcode acp`', async () => {
+    for (const extraArgs of [undefined, ['--verbose']]) {
+      const input = { cliType: 'builtin' as const, agentType: 'mcode', extraArgs };
+      const launch = await resolveACPProcessLaunchAsync(input);
+      expect(launch).toEqual({
+        command: 'mcode',
+        args: ['acp', ...(extraArgs ?? [])],
+        capabilitySourceVersion: getAcpCapabilitySourceVersion(input),
+      });
+      expect(launch.capabilitySourceVersion).toBe('builtin-mcode:local-acp');
+    }
+  });
+
   it('launches Bub through the user-installed `bub acp` command', async () => {
     await expect(
       resolveACPProcessLaunchAsync({

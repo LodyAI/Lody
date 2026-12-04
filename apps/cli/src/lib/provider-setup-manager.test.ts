@@ -255,7 +255,7 @@ describe('ProviderSetupManager', () => {
     }
   });
 
-  it.each(['bub', 'dimcode'])('verifies %s without managed downloads', async (agentType) => {
+  it.each(['bub', 'dimcode', 'mcode'])('verifies %s without managed downloads', async (agentType) => {
     const harness = createHarness({
       getMachineAcpBinaryStatus: async () => {
         throw new Error('Non-managed builtin must not enter managed runtime preparation');
@@ -299,6 +299,13 @@ describe('ProviderSetupManager', () => {
     ],
     ['dimcode', "error: unrecognized subcommand 'acp'", 'runtime-unavailable'],
     ['dimcode', 'ACP handshake timed out', 'verification-failed'],
+    ['mcode', 'spawn mcode ENOENT', 'runtime-unavailable'],
+    [
+      'mcode',
+      "'mcode' is not recognized as an internal or external command",
+      'runtime-unavailable',
+    ],
+    ['mcode', 'ACP handshake timed out', 'verification-failed'],
     [
       'dimcode',
       'Authentication required: Provider credentials are required',

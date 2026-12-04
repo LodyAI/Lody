@@ -133,7 +133,9 @@ export function AgentIcon({
         ? 'antigravity-acp'
         : cliType === 'builtin' && agentType === 'pi'
           ? 'pi-acp'
-          : agentType
+          : cliType === 'builtin' && agentType === 'mcode'
+            ? 'minimax-code'
+            : agentType
     ];
   if (raw) {
     return <InlineSvg fillParent raw={raw} className={inlineGlyphClass} />;
