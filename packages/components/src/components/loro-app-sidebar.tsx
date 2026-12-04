@@ -1823,7 +1823,7 @@ export const LocalProjectItem = memo(function LocalProjectItem({
               data-id={`show-less:${groupKey}`}
               data-scope-item="row"
               data-sidebar-show-less={groupKey}
-              {...stylex.props(appStyles.showMore)}
+              className={cn(SIDEBAR_CAPTION_TEXT_CLASS, stylex.props(appStyles.showMore).className)}
               aria-label={showLessLabel}
               onClick={() => onShowLess(groupKey)}
             >

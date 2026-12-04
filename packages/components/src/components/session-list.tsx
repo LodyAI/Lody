@@ -2555,7 +2555,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
               data-id={`show-less:${group.key}`}
               data-scope-item="row"
               data-sidebar-show-less={group.key}
-              {...stylex.props(rowStyles.showMore)}
+              className={cn(SIDEBAR_CAPTION_TEXT_CLASS, stylex.props(rowStyles.showMore).className)}
               aria-label={showLessLabel}
               onClick={() => onShowLess?.(group.key)}
             >
