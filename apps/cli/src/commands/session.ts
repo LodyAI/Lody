@@ -722,9 +722,10 @@ export function selectSessionTranscriptEntries(
 }
 
 /**
- * The visible transcript. `all` reads every turn and counts them; otherwise only
- * the last `limit` visible turns are read back from the tail, and `hasMore`
- * says whether an earlier one exists.
+ * The visible transcript: the last `limit` visible turns (or all of them), with
+ * `hasMore` and, where the reader counts them, `total`. A local replica selects
+ * over its whole history and always reports `total`; a native engine reader
+ * reads back from the tail only and reports `hasMore` alone.
  */
 export async function readSessionTranscript(
   backend: Pick<SessionBackend, 'readHistory'> & SessionTranscriptSource,
@@ -739,10 +740,12 @@ export async function readSessionTranscript(
     };
   }
   let hasMore = false,
+    total: number | undefined,
     positions: number[] = [];
   let selected: SessionHistoryInput[];
   if (backend.readHistoryTranscript) {
     const result = await backend.readHistoryTranscript(options);
+    total = result.total;
     hasMore = result.hasMore;
     positions = result.positions;
     selected = result.entries;
@@ -750,6 +753,7 @@ export async function readSessionTranscript(
     selected = await backend.readHistorySelection(
       (rows) => {
         const result = selectTranscriptHistoryPositions(rows, options);
+        total = result.total;
         hasMore = result.total > result.positions.length;
         positions = result.positions;
         return positions;
@@ -758,6 +762,7 @@ export async function readSessionTranscript(
     );
   } else throw new Error('session_transcript_unavailable');
   return {
+    ...(total === undefined ? {} : { total }),
     hasMore,
     entries: selected.flatMap((entry, index) => {
       const formatted = toSessionTranscriptEntry(positions[index]!, entry);
@@ -6160,7 +6165,7 @@ const sessionHistoryCommand = new Command('history')
   .option('--workspace <selector>', 'Target workspace id, slug, or name')
   .option(
     '--limit <count>',
-    `Print the latest transcript turns, at most this many (default: ${DEFAULT_SESSION_HISTORY_LIMIT}); JSON reports hasMore`,
+    `Print the latest transcript turns, at most this many (default: ${DEFAULT_SESSION_HISTORY_LIMIT}); JSON reports hasMore, and total for a local Session`,
     parsePositiveIntOption
   )
   .option('--all', 'Include all transcript turns; JSON also reports the total')

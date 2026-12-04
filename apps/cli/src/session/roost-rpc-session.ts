@@ -333,6 +333,7 @@ export function createRoostRpcSessionServices(
               await readResult<unknown>({ kind: 'readTranscript', limit, reverse })
             );
             return {
+              total: value.total,
               hasMore: value.total > value.positions.length,
               positions: value.positions,
               entries: value.entries as SessionHistoryInput[],
