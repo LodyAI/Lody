@@ -191,7 +191,7 @@ it.each(['chromium', 'webkit'] as const)(
       await page.goto(url);
       await boot(page, 'originals', undefined, 'open-existing');
       expect(await api(page, 'snapshot')).toEqual(retained);
-      expect(await api(page, 'prepare')).toEqual({ ok: true, value: undefined });
+      expect(await api(page, 'prepare')).toEqual({ ok: true, value: null });
       expect((await api(page, 'prepare', 2)).reason).toBe('conflict');
       expect((await api(page, 'snapshot')).value.submission.record).toBe(vector.records[1]!.hex);
       expect((await api(page, 'acknowledge')).reason).toBe('conflict');

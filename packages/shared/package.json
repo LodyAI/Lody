@@ -240,6 +240,8 @@
     "./e2ee-pair-link": "./src/e2ee-pair-link.ts",
     "./e2ee-remote-pairing": "./src/e2ee-remote-pairing.ts",
     "./e2ee-rpc": "./src/e2ee-rpc.ts",
+    "./ios-simulator": "./src/ios-simulator.ts",
+    "./android-emulator": "./src/android-emulator.ts",
     "./e2ee-execution-intent": "./src/e2ee-execution-intent.ts",
     "./session-mirror": {
       "types": "./src/session-mirror.ts",
