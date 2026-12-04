@@ -1438,7 +1438,7 @@ for (const damaged of [false, true, 'header'])
       )
   })
 
-void test('manual rotation retains turnSync across inline push-ingested appendCas without redundant post-CAS refresh or readFrom', async (t) => {
+void test('manual rotation retains turnSync across inline push-ingested appendCas with one exact-bytes suffix read and no post-CAS refresh', async (t) => {
   const directory = await fixture(t)
   let prepared, records, view, genesis
   const groups = new Map()
@@ -1569,7 +1569,9 @@ void test('manual rotation retains turnSync across inline push-ingested appendCa
       assert.equal((yield* owner.host.managementState(workspaceId)).updatePending, false)
       assert.equal(historyCalls, 1)
       assert.equal(observeCalls, 1)
-      assert.equal(readFromCalls, 0)
+      // Ledger v2 confirms its own original by exact bytes after the push advance: one
+      // suffix read from the cached parent view, never a full read or history refresh.
+      assert.equal(readFromCalls, 1)
       assert.equal(readCalls, 0)
     })
   )
