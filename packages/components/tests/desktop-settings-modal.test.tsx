@@ -93,7 +93,7 @@ describe('desktop settings navigation', () => {
 
     expect(navGroups()).toEqual([
       { heading: null, items: ['account', 'preferences'] },
-      { heading: 'Workspace', items: ['workspace', 'people', 'machines', 'projects'] },
+      { heading: 'Workspace', items: ['workspace', 'people', 'machines', 'projects', 'plugins'] },
       { heading: 'Agent', items: ['agents', 'mcp', 'agent-roles', 'prompt-shortcuts', 'memory'] },
       { heading: 'Usage & billing', items: ['ai-usage', 'billing'] },
       { heading: null, items: ['about'] },
