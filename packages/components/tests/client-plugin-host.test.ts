@@ -48,6 +48,11 @@ it('revokes a dev lease on escalation and never resurrects it on downgrade or no
   expect(store.allows({ ...entry, manifest: { ...manifest, machine: 'machine.js' } })).toBe(false);
   expect(store.allows(entry)).toBe(false);
   store.grant(entry);
+  expect(
+    store.allows({ ...entry, manifest: { ...manifest, permissions: ['unstable.rawState'] } })
+  ).toBe(false);
+  expect(store.allows(entry)).toBe(false);
+  store.grant(entry);
   expect(store.allows({ ...entry, devSessionNonce: 'b'.repeat(32) })).toBe(false);
   expect(store.allows(entry)).toBe(false);
 });
@@ -444,4 +449,179 @@ it('hands navigation identity to the next admitted registry but fences failed re
   await disabling;
   expect(await replace(4, 'lease B')).not.toBe(recovered);
   await host.reconcile(key, null);
+});
+
+it('resolves a bounded raw Loro transcript from the authorized workspace and releases it', async () => {
+  const { workspaceSnapshotSource } = await import('../src/plugins/workspace-snapshot-source');
+  const { snapshotBindings } = await import('../src/plugins/raw-snapshots');
+  const { createLoroSessionData } = await import('@lody/shared/session-data');
+  const { buildFixtureHistory, buildSessionDoc, FIXTURE_SESSION_ID } =
+    await import('./conversation-view-fixtures');
+  const data = createLoroSessionData({
+    sessionId: FIXTURE_SESSION_ID,
+    doc: buildSessionDoc(buildFixtureHistory(8)),
+  });
+  let leased = 0;
+  const runtime = {
+    workspaceId: 'w',
+    async acquireSessionStore() {
+      leased++;
+      return { sessionData: data, history: { subscribe: () => () => {} } };
+    },
+    releaseSessionStoreRef() {
+      leased--;
+    },
+  };
+  const session = {
+    id: FIXTURE_SESSION_ID,
+    machineId: 'm',
+    createdByPluginId: 'mine',
+    businessKey: 'owned',
+  };
+  const src = workspaceSnapshotSource(
+    runtime as never,
+    'actor',
+    [session as never],
+    [],
+    new Map(),
+    [],
+    []
+  );
+  const port = snapshotBindings(
+    'w',
+    'mine',
+    new AbortController().signal,
+    () => src,
+    () => () => {}
+  );
+  const ref = {
+    workspaceId: 'w',
+    machineId: 'm',
+    sessionId: FIXTURE_SESSION_ID,
+  } as import('@lody/plugin-sdk').SessionRef;
+  try {
+    const snapshot = await port.unstable.readSnapshot({
+      kind: 'session-transcript',
+      session: ref,
+      turnIds: ['a-2'],
+    });
+    expect(snapshot.doc.turns).toMatchObject([{ id: 'a-2', userTurnId: 'u-2' }]);
+    expect(Object.isFrozen(snapshot.doc.turns)).toBe(true);
+    expect(
+      (await port.unstable.readSnapshot({ kind: 'session-meta', session: ref })).doc.businessKey
+    ).toBe('owned');
+    await expect(
+      port.unstable.readSnapshot({
+        kind: 'session-transcript',
+        session: { ...ref, machineId: 'foreign' },
+      })
+    ).rejects.toMatchObject({ code: 'forbidden' });
+    expect(leased).toBe(0);
+  } finally {
+    data.dispose();
+  }
+});
+
+it('keeps the Session reader leased until a plugin subagent lookup finishes', async () => {
+  const { readPluginHistory } = await import('../src/plugins/workspace-history');
+  const started = Promise.withResolvers<void>();
+  const count = Promise.withResolvers<number>();
+  let leased = false;
+  const runtime = {
+    async acquireSessionStore() {
+      leased = true;
+      return {
+        sessionData: {
+          history: {
+            count() {
+              started.resolve();
+              return count.promise;
+            },
+            async readDirectory() {
+              if (!leased) throw Error('Reader closed');
+              return [];
+            },
+          },
+        },
+      };
+    },
+    releaseSessionStoreRef() {
+      leased = false;
+    },
+  };
+  const lookup = readPluginHistory(
+    runtime as never,
+    { session: { sessionId: 'parent' } } as never,
+    'subagentRun',
+    { runId: 'absent' },
+    new AbortController().signal
+  );
+  await started.promise;
+  count.resolve(1);
+  await expect(lookup).resolves.toBeNull();
+  expect(leased).toBe(false);
+});
+it('refreshes cached queries when the machine reports an invalidation without re-evaluating the module', async () => {
+  const { ClientPluginHost } = await import('../src/plugins/client-host');
+  const host = new ClientPluginHost();
+  const key = { workspaceId: 'w', sourceKey: 'local' as const, pluginId: manifest.id };
+  const file = async () => Uint8Array.of(1);
+  const bytes = (await packClientBundle(manifest, file))!;
+  const digest = (await computeClientDigest(manifest, file))!;
+  let mounts = 0,
+    queries!: import('../src/plugins/query-registry').PluginQueryRegistry;
+  const install = (invalidations: number) => ({
+    ...key,
+    digest,
+    invalidations,
+    page: async () => ({ bytes, totalBytes: bytes.length }),
+    registry: (_f: unknown, _s: AbortSignal, q: typeof queries) => {
+      mounts++;
+      queries = q;
+      return {} as never;
+    },
+  });
+  await host.reconcile(key, install(0));
+  const pending: Array<PromiseWithResolvers<number>> = [];
+  const handle = queries.query('status', 'machine', 'm', {}, () => {
+    const d = Promise.withResolvers<number>();
+    pending.push(d);
+    return d.promise;
+  });
+  handle.subscribe(() => {});
+  await Promise.resolve();
+  await Promise.resolve();
+  const first = pending[0];
+  if (!first) throw Error('query did not start');
+  first.resolve(1);
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(handle.getSnapshot()).toMatchObject({ status: 'ready', data: 1 });
+  await host.reconcile(key, install(1));
+  expect(handle.getSnapshot().status).toBe('loading');
+  await Promise.resolve();
+  await Promise.resolve();
+  const second = pending[1];
+  if (!second) throw Error('invalidation did not refetch');
+  second.resolve(2);
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(handle.getSnapshot()).toMatchObject({ status: 'ready', data: 2 });
+  expect(mounts).toBe(1);
+  await host.reconcile(key, null);
+});
+
+it('serializes competing preference CAS across plugin instances and fences a retired installation', async () => {
+  await import('fake-indexeddb/auto');
+  const { clientStorage } = await import('../src/plugins/client-storage');
+  const life = new AbortController();
+  const a = clientStorage('workspace-a', 'plugin', life.signal),
+    b = clientStorage('workspace-a', 'plugin', life.signal);
+  expect(
+    (await Promise.all([a.update('key', undefined, 1), b.update('key', undefined, 2)])).sort()
+  ).toEqual([false, true]);
+  expect(await a.get('key')).toBe(await b.get('key'));
+  expect(await clientStorage('workspace-b', 'plugin', life.signal).get('key')).toBeUndefined();
+  life.abort();
+  await expect(a.delete('key')).rejects.toThrow();
 });

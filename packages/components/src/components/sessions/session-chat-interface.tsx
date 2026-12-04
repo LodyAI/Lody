@@ -6,7 +6,7 @@ import { tooltip, tooltip as searchTooltipTokens } from '@lody/ui/tooltip/toolti
 import { field as searchFieldTokens } from '@lody/ui/field/field.tokens.stylex';
 import { usePluginTurnEvents } from '../../plugins/use-session-events';
 import { clientPluginEvents } from '../../plugins/client-events';
-import { eventRefs } from '../../plugins/session-events';
+import { eventRefs, pluginInteractionOutcome } from '../../plugins/session-events';
 import { useSessionOwnerAccess } from '@/hooks/use-session-owner-access';
 import { useFireOncePerKey } from '@/hooks/use-fire-once';
 import { capturePaywallShown, capturePaywallUpgradeClicked } from '@/lib/billing-funnel-analytics';
@@ -8299,9 +8299,13 @@ export const SessionChatInterface = memo(
 
                       {/* The one place a pending permission request is answered; it stands in for the composer. */}
                       <FloatingPermissionRequest
-                        onResolved={(requestId, kind) => {
+                        onResolved={(requestId, kind,outcome,turnId) => {
                           if (workspaceId) {
                             const { workspace, session: ref } = eventRefs(workspaceId, session);
+                            clientPluginEvents.publish('session.interaction.resolved', {
+                              ...eventRefs(workspaceId, session), requestId, kind,
+                              outcome: pluginInteractionOutcome(outcome), turnId,
+                            });
                             clientPluginEvents.publish('ui.interaction.resolved', {
                               workspace,
                               session: ref,

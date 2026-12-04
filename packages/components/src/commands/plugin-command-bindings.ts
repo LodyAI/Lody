@@ -1,3 +1,6 @@
+import { writeProjectAnnotation } from './project-annotation';
+import { type MachineId, type LocalProjectId } from '@lody/shared';
+import { getMachineMetaMapAtom } from '../atoms/machines';
 import {
   bindClientSessionCreate,
   type ReserveClientSession,
@@ -17,13 +20,72 @@ export function usePluginCommandBindings(
   workspaceId: string,
   machineId: string,
   signal: AbortSignal,
-  reserveSession?: ReserveClientSession
+  permissions: readonly string[],
+  reserveSession?: ReserveClientSession,
+  pluginId?: string
 ): Pick<LodyClient, 'execute'> & Pick<ClientHostBindings, 'useLodyCommand'> {
   const { executePluginSessionCommand } = useSessionActions();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom),
     store = useStore(),
     guard = useSessionManagementGuard(runtime);
   const execute: LodyClient['execute'] = async (target, command, ...args) => {
+    const permission =
+      command.id === 'sessionRespondInteraction'
+        ? 'sessions.approve'
+        : [
+              'sessionCreate',
+              'sessionSend',
+              'sessionStop',
+              'sessionArchive',
+              'sessionRestore',
+              'sessionFork',
+            ].includes(command.id)
+          ? 'sessions.write'
+          : undefined;
+    if (permission && !permissions.includes(permission))
+      throw Object.assign(Error('Undeclared plugin permission'), { code: 'forbidden' });
+    if (command.id === 'projectSetAnnotation') {
+      const machine = machineId as MachineId;
+      const actor = store.get(userAtom)?.id;
+      const check = () => {
+        signal.throwIfAborted();
+        if (
+          !runtime ||
+          !actor ||
+          !pluginId ||
+          command.kind !== 'lody-command' ||
+          command.scope !== 'project' ||
+          target.workspaceId !== workspaceId ||
+          runtime.workspaceId !== workspaceId ||
+          !('machineId' in target) ||
+          target.machineId !== machine ||
+          store.get(activeWorkspaceRuntimeAtom) !== runtime ||
+          store.get(userAtom)?.id !== actor ||
+          store.get(getMachineMetaMapAtom).get(machine)?.ownerUserId !== actor
+        )
+          throw Error('Project annotation forbidden');
+      };
+      check();
+      if (
+        !runtime ||
+        !pluginId ||
+        !('projectId' in target) ||
+        !target.projectId ||
+        'sessionId' in target
+      )
+        throw Error('Invalid project target');
+      await guard([]);
+      check();
+      await writeProjectAnnotation(
+        runtime,
+        machine,
+        target.projectId as LocalProjectId,
+        pluginId,
+        args[0],
+        check
+      );
+      return undefined as never;
+    }
     if (command.id === 'sessionCreate') {
       const userId = store.get(userAtom)?.id;
       const check = () => {
@@ -81,6 +143,10 @@ export function usePluginCommandBindings(
         check
       )) as never;
     }
+    if (command.id.startsWith('pinSection'))
+      throw Object.assign(Error('Workspace pin section commands are unavailable in this host'), {
+        code: 'unsupported',
+      });
     if (
       !('sessionId' in target) ||
       target.workspaceId !== workspaceId ||
@@ -95,7 +161,8 @@ export function usePluginCommandBindings(
       target.sessionId as SessionId,
       command.id,
       args[0],
-      signal
+      signal,
+      pluginId
     );
     return result as never;
   };

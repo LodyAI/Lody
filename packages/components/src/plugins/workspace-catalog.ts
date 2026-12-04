@@ -33,7 +33,14 @@ export async function readPluginCatalog(
           target,
           {
             method,
-            params: { pluginId, descriptorId, scope, target: ref, input: z.json().parse(input) },
+            params: {
+              pluginId,
+              descriptorId,
+              clientDigest: row.clientDigest,
+              scope,
+              target: ref,
+              input: z.json().parse(input),
+            },
           },
           { signal, requireLocal: response.transport === 'local' }
         );
@@ -43,6 +50,70 @@ export async function readPluginCatalog(
       },
     };
     const entry: ClientCatalogInstallation = {
+      ...(row.enabled &&
+      row.manifest.permissions?.includes('workflow.autonomous') &&
+      row.manifest.permissions.some((p) => p === 'sessions.write' || p === 'sessions.approve') &&
+      row.workflowInstallation &&
+      response.transport === 'encrypted' &&
+      machine.owner
+        ? {
+            workflowBinding: JSON.stringify([
+              workspaceId,
+              target,
+              pluginId,
+              row.clientDigest,
+              row.workflowInstallation.installationId,
+              row.workflowInstallation.machineDigest,
+              row.workflowInstallation.targetDevice,
+              row.workflowInstallation.activeGrant?.grant_id,
+            ]),
+            declaredGrant: row.workflowInstallation.activeGrant,
+            workflowApproval: async (
+              projectId: string,
+              action: 'grant' | 'revoke',
+              roleIds: string[] | '*',
+              operations: import('@lody/shared/plugins/machine-rpc').DeclaredWorkflowGrant['allowed_ops']
+            ) => {
+              const { issuer, activeGrant, machineDigest, targetDevice } =
+                row.workflowInstallation!;
+              if (action === 'revoke' && !activeGrant) throw Error('No active grant');
+              const now = Date.now();
+              const result = await request(target, {
+                method: 'plugin/control',
+                params: {
+                  action: 'manage-workflow-grant',
+                  grant: {
+                    machineDigest,
+                    targetDevice,
+                    issued_by_user_id: issuer,
+                    grant_id: action === 'revoke' ? activeGrant!.grant_id : crypto.randomUUID(),
+                    issued_at_ms: now,
+                    workspace_id: workspaceId,
+                    machine_id: target,
+                    plugin_id: pluginId,
+                    allowed_project_ids:
+                      action === 'revoke'
+                        ? activeGrant!.allowed_project_ids
+                        : projectId === '*'
+                          ? '*'
+                          : [projectId],
+                    allowed_role_ids: action === 'revoke' ? activeGrant!.allowed_role_ids : roleIds,
+                    allowed_ops: action === 'revoke' ? activeGrant!.allowed_ops : operations,
+                    action,
+                  },
+                },
+              });
+              if (
+                result.type !== 'plugin/control' ||
+                !('active' in result) ||
+                result.active !== (action === 'grant')
+              )
+                throw Error('Workflow approval not confirmed');
+              return;
+            },
+          }
+        : {}),
+      workflowPrompts: row.workflowPrompts,
       async reserveSession(ref, input, signal) {
         if (!row.clientDigest || ref.workspaceId !== workspaceId || ref.machineId !== target)
           throw Error('Plugin create forbidden');
@@ -68,8 +139,12 @@ export async function readPluginCatalog(
       pluginId,
       machineId: target,
       sourceKey: response.transport === 'local' ? 'local' : `machine:${target}`,
-      configurationKey: JSON.stringify([row.manifest, row.inspection?.preferences]),
+      configurationKey: JSON.stringify([
+        row.manifest,
+        row.inspection?.preferences,
+      ]),
       digest: row.clientDigest ?? '',
+      invalidations: row.invalidations ?? 0,
       client: row.manifest.client,
       enabled: row.enabled,
       dev: {
@@ -109,10 +184,10 @@ export async function readPluginCatalog(
                 },
                 { requireLocal: true }
               );
-              if (result.type !== 'plugin/control') throw Error('Unexpected inspection response');
+              if (result.type !== 'plugin/control' || !('inspection' in result)) throw Error('Unexpected inspection response');
               return result.inspection;
             },
-            control: async (action, changes) => {
+            control: async (action, changes, projectId) => {
               const result = await request(
                 target,
                 {
@@ -122,11 +197,12 @@ export async function readPluginCatalog(
                     clientDigest: row.clientDigest,
                     action: action === 'configure' ? 'configure-many' : action,
                     changes,
+                    projectId,
                   },
                 },
                 { requireLocal: true }
               );
-              if (result.type !== 'plugin/control')
+              if (result.type !== 'plugin/control' || !('inspection' in result))
                 throw Error('Unexpected plugin control response');
               return result.inspection;
             },

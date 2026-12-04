@@ -19,7 +19,7 @@ export type PluginConfigField = {
 } & (
   | {
       readonly type: 'string';
-      readonly scope?: 'client' | 'machine' | 'both';
+      readonly scope?: 'client' | 'machine' | 'project' | 'both';
       readonly default?: string;
       readonly placeholder?: string;
     }
@@ -30,7 +30,7 @@ export type PluginConfigField = {
     }
   | {
       readonly type: 'number';
-      readonly scope?: 'client' | 'machine' | 'both';
+      readonly scope?: 'client' | 'machine' | 'project' | 'both';
       readonly default?: number;
       readonly min?: number;
       readonly max?: number;
@@ -38,12 +38,12 @@ export type PluginConfigField = {
     }
   | {
       readonly type: 'boolean';
-      readonly scope?: 'client' | 'machine' | 'both';
+      readonly scope?: 'client' | 'machine' | 'project' | 'both';
       readonly default?: boolean;
     }
   | {
       readonly type: 'select';
-      readonly scope?: 'client' | 'machine' | 'both';
+      readonly scope?: 'client' | 'machine' | 'project' | 'both';
       readonly options: readonly PluginSelectOption[];
       readonly default?: string;
     }
@@ -89,24 +89,12 @@ export interface PluginMcpServerContribution {
   readonly envKeys?: readonly string[];
 }
 
-/**
- * Bundled ACP Agent Provider runtime (`Workflow Provider Conformance Profile`), allowing full
- * workflow plugins (e.g. Sorbet Super Assistant) to package a custom Agent harness launched via
- * `acp-session-start-gate.ts` as `plugin:<plugin_id>:<provider_id>`.
- */
+/** Names a host-managed adapter. Authentication and capability discovery belong to ACP. */
 export interface PluginAcpProviderContribution {
   readonly id: string;
   readonly title: string;
   readonly description?: string;
-  /** Relative path to the bundled ACP server entrypoint inside the plugin package. */
-  readonly entry: string;
-  /** Declared `config` keys (`string` or `secret`) forwarded as environment variables to this ACP provider subprocess. */
-  readonly envKeys?: readonly string[];
-  readonly capabilities?: {
-    readonly loadSession?: boolean;
-    readonly subagentEvents?: boolean;
-    readonly configOptions?: boolean;
-  };
+  readonly managedAgent: 'pi' | 'kimi' | 'devin' | 'grok' | 'codex' | 'claude' | 'antigravity';
 }
 
 /**
@@ -150,10 +138,17 @@ export type PluginThemeContribution = {
   | { readonly seed: PluginThemeSeedColors; readonly path?: undefined }
 );
 
+export type PluginPermission =
+  | 'sessions.write'
+  | 'sessions.approve'
+  | 'workflow.autonomous'
+  | 'unstable.rawState';
+
 export interface PluginManifest {
   readonly id: string;
   readonly version: string;
-  readonly sdk: '^1.0.0';
+  readonly sdk: string;
+  readonly permissions?: readonly PluginPermission[];
   readonly title: string;
   readonly description?: string;
   readonly client?: string;

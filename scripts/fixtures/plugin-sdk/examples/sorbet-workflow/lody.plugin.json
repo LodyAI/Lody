@@ -32,21 +32,14 @@
       "id": "sorbet-memory",
       "title": "Sorbet Graph Memory",
       "transport": "stdio",
-      "entry": "./dist/sorbet-mcp.js",
-      "envKeys": ["SORBET_API_KEY"]
+      "entry": "./runtime/sorbet-mcp.mjs"
     }
   ],
   "acpProviders": [
     {
       "id": "sorbet-acp",
       "title": "Sorbet Harness",
-      "entry": "./dist/sorbet-acp.js",
-      "envKeys": ["SORBET_API_KEY"],
-      "capabilities": {
-        "loadSession": true,
-        "subagentEvents": true,
-        "configOptions": true
-      }
+      "managedAgent": "pi"
     }
   ],
   "config": {
@@ -55,17 +48,12 @@
       "scope": "both",
       "label": "Auto-spawn verifier after Architect turn",
       "default": true
-    },
-    "SORBET_API_KEY": {
-      "type": "secret",
-      "scope": "machine",
-      "label": "Sorbet API Key",
-      "required": true
     }
   },
   "onboarding": {
     "title": "Connect Sorbet Super Assistant",
-    "summary": "Enter your Sorbet API key to unlock the Sorbet Architect Role and automated verification.",
-    "fields": ["SORBET_API_KEY", "autoVerify"]
-  }
+    "summary": "Choose whether completed Architect turns start a verifier session.",
+    "fields": ["autoVerify"]
+  },
+  "permissions": ["sessions.write", "workflow.autonomous"]
 }

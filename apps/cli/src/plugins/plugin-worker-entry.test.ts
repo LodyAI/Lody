@@ -24,7 +24,7 @@ it('validates separately bundled attachment handlers and keeps serving after an 
         ...options,
         stdin: {
           resolveDir: process.cwd(),
-          contents: `import {z} from 'zod';export default {kind:'machine-plugin',register(m){m.events.on('failure',()=>{throw Error()});m.attachmentSource({id:'files',metadataSchema:z.number()}, {search:(_,q)=>[{id:q,title:q}],resolve:(_,id)=>({title:id,markdown:id,metadata:id})})}}`,
+          contents: `import {z} from 'zod';export default {kind:'machine-plugin',register(m){m.tool({id:'large',input:z.number(),output:z.string()},(_,n)=>'é'.repeat(n));m.events.on('failure',()=>{throw Error()});m.attachmentSource({id:'files',metadataSchema:z.number()}, {search:(_,q)=>[{id:q,title:q}],resolve:(_,id)=>({title:id,markdown:id,metadata:id})})}}`,
         },
         outfile: plugin,
       }),
@@ -44,11 +44,29 @@ it('validates separately bundled attachment handlers and keeps serving after an 
           instanceId: 1,
           dataDir: dir,
           config: {},
+          permissions: [],
         })
-      ).toMatchObject({ type: 'ready' });
-      expect(await exchange({ type: 'start' })).toMatchObject({ ok: true });
+      ).toMatchObject({
+        type: 'ready',
+        handlers: expect.arrayContaining([
+          expect.objectContaining({
+            descriptorId: 'large',
+            tool: {
+              description: 'large',
+              inputSchema: expect.objectContaining({ type: 'number' }),
+            },
+          }),
+        ]),
+      });
+      expect(await exchange({ type: 'start', contextId: 'startup' })).toMatchObject({ ok: true });
       expect(
-        await exchange({ type: 'event', eventType: 'failure', eventId: 'one', payload: null })
+        await exchange({
+          type: 'event',
+          contextId: 'delivery',
+          eventType: 'failure',
+          eventId: 'one',
+          payload: null,
+        })
       ).toMatchObject({ ok: false, error: { code: 'handler_error' } });
       const base = {
         type: 'invoke',
@@ -59,6 +77,12 @@ it('validates separately bundled attachment handlers and keeps serving after an 
         callId: 'call',
         input: 'hello',
       } as const;
+      expect(
+        await exchange({ ...base, kind: 'tool', descriptorId: 'large', input: 1048576 })
+      ).toMatchObject({
+        ok: false,
+        error: { code: 'validation_failed' },
+      });
       for (const frame of [
         { ...base, kind: 'attachment-search', input: 1 },
         { ...base, kind: 'attachment-resolve' },

@@ -7,7 +7,10 @@ import {
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
-import type { LocalMachineRpcRequest } from '@lody/shared/local-machine-rpc';
+import {
+  LocalMachineRpcRequestSchema,
+  type LocalMachineRpcRequest,
+} from '@lody/shared/local-machine-rpc';
 import { isE2eeFeatureMethod } from '@lody/shared/e2ee-rpc';
 import { encryptedRemoteEditAndResendAvailable } from '../src/lib/encrypted-machine-controls';
 import { createWorkspaceMachineRpcFacade } from '../src/providers/workspace-machine-rpc-facade';
@@ -137,7 +140,7 @@ describe('createWorkspaceMachineRpcFacade', () => {
     ).rejects.toThrow('Plaintext remote Roost history RPC is unavailable; use Streams sync.');
   });
 
-  it('never sends local plugin control or oversized UTF-8 invocations through encrypted transport', async () => {
+  it('routes plugin control through encrypted transport and rejects oversized UTF-8 invocations', async () => {
     const facade = createWorkspaceMachineRpcFacade({
       workspaceId,
       protectedContent: true,
@@ -149,6 +152,8 @@ describe('createWorkspaceMachineRpcFacade', () => {
         throw Error('plaintext unavailable');
       },
       requestEncryptedFeature: async (request) => {
+        if (request.method === 'plugin/control')
+          return { ok: false, error: 'owner authorization denied' };
         if (request.method !== 'plugin/catalog') throw Error('Unexpected encrypted request');
         return { ok: true, result: { type: 'plugin/catalog', installations: [] } };
       },
@@ -161,7 +166,7 @@ describe('createWorkspaceMachineRpcFacade', () => {
         method: 'plugin/control',
         params: { pluginId: 'test', action: 'reload' },
       })
-    ).rejects.toThrow(/local/i);
+    ).rejects.toThrow('owner authorization denied');
     await expect(
       facade.requestPlugin(remoteMachineId, {
         method: 'plugin/query',
@@ -174,6 +179,91 @@ describe('createWorkspaceMachineRpcFacade', () => {
         },
       })
     ).rejects.toThrow('256 KiB');
+  });
+  it('exposes project creation approval only on an owner catalog and sends no implicit read permission', async () => {
+    const { readPluginCatalog } = await import('../src/plugins/workspace-catalog');
+    const issued: LocalMachineRpcRequest[] = [];
+    const workflowInstallation = {
+      issuer: 'owner',
+      installationId: '12345678-1234-4123-8123-123456789abc',
+      machineDigest: '1'.repeat(64),
+      targetDevice: '2'.repeat(64),
+    };
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: true,
+      targetRouter: {
+        getPlaneForMachine: () => 'local',
+        resolvePlaneForMachine: async () => 'local',
+      },
+      getMachineRpcClient: async () => {
+        throw Error('No plaintext route');
+      },
+      requestEncryptedFeature: async (request) => {
+        if (request.method === 'plugin/catalog')
+          return {
+            ok: true,
+            result: {
+              type: request.method,
+              installations: [
+                {
+                  manifest: {
+                    id: 'test-workflow',
+                    title: 'Verifier',
+                    permissions: ['workflow.autonomous', 'sessions.write'],
+                    version: '1.0.0',
+                    sdk: '^1.0.0',
+                    machine: 'machine.js',
+                  },
+                  enabled: true,
+                  source: { kind: 'local', origin: 'dir' },
+                  workflowInstallation,
+                },
+              ],
+            },
+          };
+        if (
+          request.method !== 'plugin/control' ||
+          request.params.action !== 'manage-workflow-grant'
+        )
+          throw Error('Unexpected request');
+        issued.push(LocalMachineRpcRequestSchema.parse(request));
+        return {
+          ok: true,
+          result: {
+            type: 'plugin/control',
+            action: 'manage-workflow-grant',
+            active: request.params.grant.action === 'grant',
+          },
+        };
+      },
+    });
+    const catalog = (owner: boolean) =>
+      readPluginCatalog(
+        workspaceId,
+        { machineId: remoteMachineId, owner },
+        facade.requestPlugin,
+        () => () => {
+          throw Error('No plugin execution');
+        }
+      );
+    expect((await catalog(false))[0]?.workflowApproval).toBeUndefined();
+    const approval = (await catalog(true))[0]!.workflowApproval!;
+    expect(issued).toEqual([]);
+    await approval('project-1', 'grant', ['reviewer'], ['sessions.create']);
+    expect(issued[0]?.params).toMatchObject({
+      action: 'manage-workflow-grant',
+      grant: {
+        grant_id: expect.any(String),
+        allowed_ops: ['sessions.create'],
+        allowed_role_ids: ['reviewer'],
+        allowed_project_ids: ['project-1'],
+        issued_by_user_id: 'owner',
+      },
+    });
+    await expect(
+      approval('project-1', 'revoke', ['reviewer'], ['sessions.create'])
+    ).rejects.toThrow('No active grant');
   });
   it('negotiates blob persistence and read-classified encrypted diff calls', async () => {
     for (const [plane, protectedContent, supported, persist] of [

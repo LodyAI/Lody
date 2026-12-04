@@ -1,3 +1,15 @@
+import { getWorkspaceFlockDocId } from '@lody/shared';
+import { watchPluginOwnerDecisions } from '../plugins/owner-pin-reconciler';
+import { projectConfigStore } from '../plugins/project-config-store';
+import {
+  resolveDeclaredWorkflow,
+  bindDeclaredGrantActor,
+} from '../plugins/workflow/declared-workflow';
+import { encryptedPluginDispatch } from '../plugins/machine-host-port';
+import {
+  composeMachineHostDispatch,
+  type ResolveStandalonePluginOperation,
+} from '../plugins/workflow/daemon-command-executor';
 import type { LodyPresenceStateMap, ManagedDaemonUpgradeOptions } from '@lody/shared';
 import { daemonLossObserver } from './e2ee/client-loss-observer';
 import type { AuthorizeEncryptedExecution, EncryptedAgentExecution } from './e2ee/agent-execution';
@@ -10,8 +22,11 @@ import { createSorbetCredentialsHandler } from '@/lib/sorbet-credentials';
 import { startSorbetStoreMirrorLoop, type SorbetStoreMirrorLoop } from '@/lib/sorbet-store-mirror';
 import { Logger } from '@/utils/logger';
 import {
+  getServerNow,
   CliType,
   getScheduleRoomId,
+  getSessionRoomId,
+  type SessionMeta,
   type ScheduleAuthorizationRequest,
   getManagedBuiltinRuntimeByAgentType,
   type LocalProjectId,
@@ -42,12 +57,16 @@ import { assertRetainedE2eeModeAllowsOpen } from '@/lib/e2ee/retained-binding';
 import { encryptedRuntimeCloudPort } from '@/lib/e2ee/runtime-cloud-port';
 import type { DaemonWorkspaceAccess } from '@/lib/session-command-environment';
 
+import { Effect } from 'effect';
+import type { PluginRuntime } from '../plugins/plugin-runtime';
+import type { HostToChildFrame } from '@lody/shared/plugins/ipc-protocol';
+
 const BUILTIN_AGENT_CONFIG_INITIAL_RETRY_DELAY_MS = 10_000;
 const BUILTIN_AGENT_CONFIG_MAX_RETRY_DELAY_MS = 5 * 60_000;
 
-type PluginDaemon = import('../plugins/plugin-host-legacy').PluginDaemon;
 interface LodyOptions {
-  localPlugin?: () => PluginDaemon | undefined;
+  resolveStandalonePluginOperation?: ResolveStandalonePluginOperation;
+  localPlugin?: () => PluginRuntime | undefined;
   /** A successful authenticated ledger read of this encrypted workspace; see Fleet. */
   onEncryptedAuthorityConfirmed?: (startedAt: AuthorityStamp) => void;
   /** True while execution relies on an outage window, with that window's ends. */
@@ -125,7 +144,9 @@ export class Lody {
   private runtime: MachineRuntime;
   private supportRegistryAgentTypes: string[];
   private cleanedUp = false;
-  private encryptedPlugin?: Promise<PluginDaemon>;
+  private startingEncryptedHost?: PluginRuntime;
+  private encryptedPlugin?: Promise<PluginRuntime | undefined>;
+  private stopPluginSync?: () => void;
   private encryptedWorkspace?: CliE2eeWorkspaceLegacy;
   private encryptedRevocation: 'e2ee_member_removed' | 'e2ee_device_revoked' | undefined;
   private startReceipt?: Promise<void>;
@@ -230,7 +251,6 @@ export class Lody {
     if (e2ee) {
       if (!options.genesisHash) throw new Error('e2ee_workspace_unavailable');
       const { join } = await import('node:path');
-      const { Effect } = await import('effect');
       const { makeEncryptedAgentExecution, lazyExecutionJournal } =
         await import('./e2ee/agent-execution');
       encryptedExecution = makeEncryptedAgentExecution({
@@ -417,6 +437,44 @@ export class Lody {
       machineId: this.machineId,
       logger: this.logger,
     });
+    documentManager.workflowSessionAuthority = async (id, installation, project, role) => {
+      const identity = this.encryptedWorkspace,
+        daemon = this.startingEncryptedHost ?? (await this.encryptedPlugin);
+      if (!identity || !daemon) throw Error('Workflow authorization unavailable');
+      const { Registry } = await import('../plugins/workflow/plugin-registry');
+      const lease = await daemon.runPromise(Effect.map(Registry, (r) => r.workflowLease(id)));
+      if (!lease || lease.installationId !== installation)
+        throw Error('Workflow installation changed');
+      const proof = await identity.verifyDeclaredWorkflowGrant(lease.signature, this.machineId);
+      const a = proof.approval;
+      if (
+        a.action !== 'grant' ||
+        !a.allowed_ops.includes('sessions.create') ||
+        a.plugin_id !== id ||
+        a.machineDigest !== lease.machineDigest ||
+        a.targetDevice !== identity.signingPublicKey ||
+        (a.allowed_role_ids !== '*' && !a.allowed_role_ids.includes(role)) ||
+        (a.allowed_project_ids !== '*' && !a.allowed_project_ids.includes(project))
+      )
+        throw Error('Workflow approval mismatch');
+      return () => {
+        identity.pluginAuthoritySignal.throwIfAborted();
+        if (!lease.isCurrent() || !proof.isCurrent()) throw Error('Workflow approval withdrawn');
+      };
+    };
+    documentManager.workflowMachineId = this.machineId;
+    documentManager.pluginRuntime = async () => {
+      if (
+        this.cleanedUp ||
+        this.encryptedRevocation ||
+        this.encryptedWorkspace?.pluginAuthoritySignal.aborted ||
+        process.env.LODY_PLUGIN_SAFE_MODE === '1'
+      )
+        return undefined;
+      return options.contentMode === 'e2ee'
+        ? (this.startingEncryptedHost ?? (await this.encryptedPlugin))
+        : options.localPlugin?.();
+    };
     this.runtime = new MachineRuntime({
       sessionManagerFactory: () =>
         new SessionManager(
@@ -442,8 +500,91 @@ export class Lody {
             this.encryptedWorkspace?.pluginAuthoritySignal.aborted
           )
             throw new Error('Plugin host unavailable');
+          const { Registry } = await import('../plugins/workflow/plugin-registry');
           signal?.throwIfAborted();
-          return daemon.dispatchMachineRpc(request, actor, signal);
+          if (request.method === 'plugin/control' && request.params.action === 'resolve-proposal') {
+            const decision = request.params.decision;
+            if (
+              !actor.machineOwner ||
+              !actor.userId ||
+              request.workspaceId !== this.workspaceId ||
+              request.machineId !== this.machineId
+            )
+              throw Error('Owner required');
+            const { decidePluginProposal, proposalLedgerDir } =
+              await import('./plugin-proposal-decision');
+            const { pluginProposalMetaSchema } = await import('@lody/shared/plugins/proposal');
+            const session = await documentManager.getOrCreateSessionDoc(
+              decision.sessionId as import('@lody/shared').SessionId
+            );
+            const { createSessionBackend } = await import('../session/session-backend');
+            const backend = await createSessionBackend(session);
+            if (backend.kind !== 'loro')
+              throw Error('Proposal decision unavailable for history backend');
+            const turnId = `plugin-proposal-${decision.requestId}`;
+            const read = async () => {
+              const row = await backend.readTurn(turnId);
+              if (
+                row.state !== 'ready' ||
+                row.turn.role !== 'system' ||
+                row.turn.items?.length !== 1
+              )
+                throw Error('Proposal card missing');
+              const item = row.turn.items[0];
+              if (
+                !item ||
+                typeof item !== 'object' ||
+                !('name' in item) ||
+                item.name !== 'plugin_proposal' ||
+                !('type' in item) ||
+                item.type !== 'system_notice' ||
+                !('meta' in item)
+              )
+                throw Error('Invalid proposal card');
+              return { turn: row.turn, meta: pluginProposalMetaSchema.parse(item.meta) };
+            };
+            return decidePluginProposal({
+              root: proposalLedgerDir(),
+              workspaceId: request.workspaceId,
+              machineId: request.machineId,
+              actor,
+              params: decision,
+              signal,
+              now: getServerNow,
+              readCard: async () => (await read()).meta,
+              updateCard: async (meta) => {
+                const { turn } = await read();
+                await session.sessionData.commands.replaceTurn(turnId, {
+                  ...turn,
+                  items: [{ type: 'system_notice', name: 'plugin_proposal', meta }],
+                });
+                await documentManager.repo.flush();
+              },
+              activate: (meta, path) =>
+                daemon.runPromise(
+                  Effect.flatMap(Registry, (r) => r.activateProposal(meta, path)),
+                  { signal }
+                ),
+            });
+          }
+          const identity = this.encryptedWorkspace;
+          if (
+            request.method === 'plugin/control' &&
+            request.params.action === 'manage-workflow-grant'
+          )
+            actor = await bindDeclaredGrantActor({
+              params: request.params.grant,
+              actor,
+              identity,
+              machineId: this.machineId,
+              projectExists: (id) => this.runtime.workflowProjectExists(id),
+            });
+          return daemon.runPromise(
+            Effect.flatMap(Registry, (r) =>
+              r.machineRpc(request, { ...actor, targetDevice: identity?.signingPublicKey })
+            ),
+            { signal }
+          );
         },
         sorbetCredentials: createSorbetCredentialsHandler(documentManager, this.machineId),
         refreshSorbetStoreMirror: () => this.sorbetStoreMirror.refresh(),
@@ -482,16 +623,58 @@ export class Lody {
     });
   }
 
+  async admitPluginEvent(frame: Omit<Extract<HostToChildFrame, { type: 'event' }>, 'contextId'>) {
+    const payload = frame.payload as {
+      session?: {
+        workspaceId?: string;
+        machineId?: string;
+        sessionId?: string;
+        projectId?: string;
+      };
+    };
+    const s = payload?.session;
+    if (
+      !s?.sessionId ||
+      s.workspaceId !== this.workspaceId ||
+      s.machineId !== this.machineId ||
+      this.cleanedUp ||
+      this.encryptedRevocation
+    )
+      return false;
+    const record = await this.documentManager.repo.getDocMeta(
+      getSessionRoomId(s.sessionId as SessionId)
+    );
+    const m = record?.meta as SessionMeta | undefined;
+    if (
+      record?.deleted ||
+      !m ||
+      m.id !== s.sessionId ||
+      m.machineId !== this.machineId ||
+      m.userId !== this.userId ||
+      !!m.isArchived !== (frame.eventType === 'session.archived') ||
+      (m.project?.kind === 'local' ? m.project.localProjectId : undefined) !== s.projectId
+    )
+      return false;
+    return (
+      !this.encryptedWorkspace ||
+      (!this.encryptedWorkspace.pluginAuthoritySignal.aborted &&
+        !m.parentSessionId &&
+        (await this.documentManager.authorizeEncryptedSessionRead({
+          machineId: m.machineId,
+          rootSessionId: m.id,
+          requesterUserId: this.userId,
+          sessionOwnerUserId: m.userId,
+          localProjectId: m.project?.kind === 'local' ? m.project.localProjectId : undefined,
+        })))
+    );
+  }
   async start(): Promise<void> {
     if (this.encryptedRevocation) throw new Error(this.encryptedRevocation);
     return (this.startReceipt = this.startRuntime());
   }
 
   private async startRuntime(): Promise<void> {
-    // Warm the login-shell env probe (~100-300ms) concurrently with startup so
-    // synchronous terminal environment callbacks usually read a populated PATH.
-    // ACP startup awaits the same cached probe before spawning. The Legacy cache
-    // retains and reports failures; launchers receive them on later reads.
+    // Warm PATH for synchronous terminal callbacks; launchers still observe cached probe failures.
     void getLoginShellEnvLegacy().catch(() => undefined);
     await traceAsync(
       this.logger,
@@ -502,34 +685,76 @@ export class Lody {
     if (this.encryptedWorkspace && process.env.LODY_PLUGIN_SAFE_MODE !== '1') {
       const identity = this.encryptedWorkspace;
       this.encryptedPlugin ??= (async () => {
-        const [{ PluginDaemon }, { identityPluginVault }, { join }] = await Promise.all([
-          import('../plugins/plugin-host-legacy'),
-          import('../plugins/identity-plugin-vault'),
-          import('node:path'),
-        ]);
+        const [{ makePluginRuntime, Registry }, { identityPluginVault }, { join }] =
+          await Promise.all([
+            import('../plugins/plugin-runtime'),
+            import('../plugins/identity-plugin-vault'),
+            import('node:path'),
+          ]);
         const root = join(identity.repositoryDirectory, 'plugins');
         if (this.cleanedUp || this.encryptedRevocation || identity.pluginAuthoritySignal.aborted)
           throw Error('Plugin identity closed');
-        const host = new PluginDaemon(
+        const resolve: ResolveStandalonePluginOperation = resolveDeclaredWorkflow({
+          workspaceId: this.workspaceId,
+          machineId: this.machineId,
+          identity,
+          manager: this.documentManager,
+          lease: (id, instance) =>
+            host.runPromise(Effect.map(Registry, (r) => r.workflowLease(id, instance))),
+          projectExists: (id) => this.runtime.workflowProjectExists(id),
+          stopSession: (sid, turn) => {
+            const h = this.runtime.getMessageHandler();
+            if (!h) throw Error('Runtime unavailable');
+            return h.stopDeclaredWorkflowSession(sid, turn);
+          },
+          forkSession: (sid, turn, principal, authorize) => {
+            const h = this.runtime.getMessageHandler();
+            if (!h) throw Error('Runtime unavailable');
+            return h.forkDeclaredWorkflowSession(sid, turn, principal, authorize);
+          },
+          sessionScope: (id) => this.runtime.resolveSessionExecutionScope(id),
+        });
+        const host: PluginRuntime = makePluginRuntime(
           root,
           this.workspaceId,
           this.machineId,
           (m) => this.logger.warn(m),
-          identityPluginVault(root)
+          identityPluginVault(root),
+          encryptedPluginDispatch(composeMachineHostDispatch(resolve)),
+          undefined,
+          (frame) => this.admitPluginEvent(frame),
+          projectConfigStore(() => this.documentManager, this.workspaceId, this.machineId)
         );
+        this.startingEncryptedHost = host;
         const stop = () => {
           void host.dispose().catch(() => this.logger.warn('Plugin shutdown failed'));
         };
         identity.pluginAuthoritySignal.addEventListener('abort', stop, { once: true });
         try {
-          await host.start();
+          await host.runPromise(
+            Effect.flatMap(Registry, (r) => r.start),
+            { signal: identity.pluginAuthoritySignal }
+          );
+          identity.pluginAuthoritySignal.throwIfAborted();
+          if (this.cleanedUp || this.encryptedRevocation) throw Error('Plugin identity closed');
+          void this.watchOwnerPins(host, identity).catch(() =>
+            this.logger.warn('Workspace plugin sync unavailable')
+          );
           return host;
         } catch (error) {
+          identity.pluginAuthoritySignal.removeEventListener('abort', stop);
           await host.dispose();
           throw error;
+        } finally {
+          this.startingEncryptedHost = undefined;
         }
-      })();
-      await this.encryptedPlugin.catch(() => this.logger.warn('Encrypted plugin host unavailable'));
+      })().catch(() => {
+        this.logger.warn('Encrypted plugin host unavailable');
+        return undefined;
+      });
+      await this.encryptedPlugin;
+      identity.pluginAuthoritySignal.throwIfAborted();
+      if (this.encryptedRevocation || this.cleanedUp) throw Error('Plugin identity closed');
     }
     await this.encryptedWorkspace?.startRpc(
       this.machineId,
@@ -541,6 +766,39 @@ export class Lody {
     );
     this.documentManager.ensureMachineFlockDocJoined(this.machineId, { reason: 'lody-start' });
     this.sorbetStoreMirror.start();
+  }
+
+  private async watchOwnerPins(host: PluginRuntime, identity: CliE2eeWorkspaceLegacy) {
+    const { Registry } = await import('../plugins/workflow/plugin-registry');
+    const room = await this.documentManager.repo.openFlockDoc(
+      getWorkspaceFlockDocId(this.workspaceId)
+    );
+    const pins = watchPluginOwnerDecisions({
+      flock: room.flock,
+      owner: this.userId,
+      machine: this.machineId,
+      signal: identity.pluginAuthoritySignal,
+      verify: identity.verifyOwnerPin,
+      installed: async (id) =>
+        (
+          (await host.runPromise(
+            Effect.flatMap(Registry, (r) => r.dispatch({ action: 'list' }))
+          )) as { plugins: { pluginId: string }[] }
+        ).plugins.some((p) => p.pluginId === id),
+      install: (pin, signal, verify) =>
+        host.runPromise(
+          Effect.flatMap(Registry, (r) => r.reconcileOwnerPin(pin, this.userId, signal, verify)),
+          { signal }
+        ),
+      flush: () => this.documentManager.repo.flush(),
+      warn: () => this.logger.warn('Owner plugin sync deferred'),
+    });
+    this.stopPluginSync = pins.stop;
+    if (this.cleanedUp || identity.pluginAuthoritySignal.aborted) this.stopPluginSync();
+    else {
+      identity.pluginAuthoritySignal.addEventListener('abort', this.stopPluginSync, { once: true });
+      void pins.refresh();
+    }
   }
 
   async registerAgent(cliTypes: CliType[]): Promise<void> {
@@ -558,8 +816,7 @@ export class Lody {
         `[agent-config] Initial meta sync is not complete for workspace ${this.workspaceId}; deferring builtin agent registration`
       );
       let detachMetaSyncedListener: (() => void) | null = null;
-      // Both the meta-synced listener and the initial-sync promise below can
-      // fire for the same sync; run the registration exactly once.
+      // The listener and initial-sync promise can signal the same sync.
       let registered = false;
       const registerAfterMetaSync = async () => {
         detachMetaSyncedListener?.();
@@ -719,6 +976,7 @@ export class Lody {
   stopNewIdentityRestoreDispatch = () => this.runtime.stopNewIdentityRestoreDispatch();
 
   cleanup = async () => {
+    this.stopPluginSync?.();
     this.cleanedUp = true;
     this.sorbetStoreMirror.stop();
     if (this.builtinAgentConfigRetryTimer) {
@@ -734,12 +992,14 @@ export class Lody {
       try {
         await this.runtime.cleanup();
       } finally {
-        await (await this.encryptedPlugin?.catch(() => undefined))?.dispose();
+        await (await this.encryptedPlugin)?.dispose();
       }
     }
   };
 
-  async dispatchEncryptedPluginControl(command: unknown) {
+  async dispatchEncryptedPluginControl(
+    command: import('../plugins/plugin-control-approval').PluginControlEnvelope['command']
+  ) {
     const identity = this.encryptedWorkspace;
     const host = await this.encryptedPlugin;
     if (
@@ -750,7 +1010,38 @@ export class Lody {
       identity.pluginAuthoritySignal.aborted
     )
       throw Error('Encrypted plugin owner unavailable');
-    return host.dispatch(command);
+    const { Registry } = await import('../plugins/workflow/plugin-registry');
+    if (command.action === 'install-npm') {
+      const current = await identity.authorizeWorkspacePluginInstall();
+      const { inspectPinnedNpmPackage } = await import('../plugins/plugin-package');
+      const { entry } = await inspectPinnedNpmPackage(command.path, command.source);
+      if (JSON.stringify(entry.permissions) !== JSON.stringify(command.permissions))
+        throw Error('npm permission disclosure changed');
+      const { getWorkspaceFlockDocId, writeWorkspacePluginToFlock } = await import('@lody/shared');
+      const docId = getWorkspaceFlockDocId(this.workspaceId);
+      await this.documentManager.syncFlockDocOrThrow(docId, {
+        timeoutMs: 10_000,
+        reason: 'workspace-npm-install',
+      });
+      const handle = await this.documentManager.repo.openFlockDoc(docId);
+      identity.pluginAuthoritySignal.throwIfAborted();
+      if (!current()) throw Error('Workspace plugin installation forbidden');
+      const result = await host.runPromise(
+        Effect.flatMap(Registry, (r) =>
+          r.installOwnerNpm(entry, identity.pluginAuthoritySignal, () => {
+            if (!current()) throw Error('Workspace plugin installation forbidden');
+          })
+        ),
+        { signal: identity.pluginAuthoritySignal }
+      );
+      identity.pluginAuthoritySignal.throwIfAborted();
+      if (!current() || this.cleanedUp || this.encryptedRevocation)
+        throw Error('Encrypted plugin owner unavailable');
+      writeWorkspacePluginToFlock(handle.flock, entry);
+      await this.documentManager.repo.flush();
+      return result;
+    }
+    return host.runPromise(Effect.flatMap(Registry, (r) => r.dispatch(command)));
   }
   async dispatchLocalControl(
     message: LocalSessionControlRequest,

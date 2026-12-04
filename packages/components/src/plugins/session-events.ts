@@ -1,6 +1,8 @@
+import { z } from 'zod';
+import { toolFact } from '@lody/shared/plugins/history';
+export { toolFact };
 import {
   isAskUserQuestionPermissionMeta,
-  type MessageContent,
   type SessionHistory,
   type SessionMeta,
 } from '@lody/shared';
@@ -13,6 +15,18 @@ import type {
   PendingInteractionSummary,
 } from '@lody/plugin-sdk';
 import { clientPluginEvents } from './client-events';
+const outcomeMetadata = z.record(z.string(), z.json()).nullable().optional();
+export function pluginInteractionOutcome(
+  outcome: import('@lody/shared/message').PermissionOutcome
+): import('@lody/plugin-sdk').InteractionOutcome {
+  const meta = outcomeMetadata.safeParse(outcome._meta);
+  return {
+    ...(outcome.outcome === 'selected'
+      ? { outcome: 'selected' as const, optionId: outcome.optionId }
+      : { outcome: 'cancelled' as const }),
+    ...(meta.success && meta.data !== undefined ? { _meta: meta.data } : {}),
+  };
+}
 export type SessionIdentity = Pick<SessionMeta, 'id' | 'machineId' | 'project'>;
 export function eventRefs(workspaceId: string, s: SessionIdentity) {
   const projectId =
@@ -38,26 +52,6 @@ export function eventRefs(workspaceId: string, s: SessionIdentity) {
 export function messageSubmitted(workspaceId: string, s: SessionIdentity) {
   const { workspace, session, project } = eventRefs(workspaceId, s);
   clientPluginEvents.publish('ui.message.submitted', { workspace, session, project });
-}
-export function toolFact(item: Extract<MessageContent, { type: 'tool_call' }>): ObservedToolCall {
-  const kind = item.kind;
-  return {
-    toolCallId: item.toolCallId,
-    toolName: (item.toolName ?? item.title ?? '').slice(0, 256),
-    title: (item.title ?? '').slice(0, 256),
-    status: item.status === 'completed' || item.status === 'failed' ? item.status : 'running',
-    acpKind:
-      kind === 'bash'
-        ? 'execute'
-        : kind === 'write'
-          ? 'edit'
-          : kind === 'computer' || kind === 'mcp'
-            ? 'other'
-            : (kind ?? 'other'),
-    locations: (item.locations ?? [])
-      .slice(0, 8)
-      .map((l) => ({ path: l.path.slice(0, 512), line: l.line ?? undefined })),
-  };
 }
 interface SeenTurn {
   source: SessionHistory;

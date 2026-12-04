@@ -606,6 +606,27 @@ export function makeE2eeFeatureRpcClient(options: {
     return complete?.outcome ?? null;
   });
   return {
+    openDeclaredWorkflowGrant: (machineId: string, signature: string) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const bytes = yield* attempt(() => {
+            if (!/^(?:[0-9a-f]{2})+$/.test(signature) || signature.length > 524288)
+              throw Error('Invalid signed grant');
+            return unhex(signature);
+          });
+          const verified = yield* openFrames(machineId, unpackFrames(bytes));
+          const control = verified.input.request;
+          if (
+            control.method === 'plugin/control' &&
+            control.params.action === 'manage-workflow-grant'
+          )
+            return {
+              request: { ...control, params: control.params },
+              signer: verified.requesterDevice,
+            };
+          throw Error('Not a declared workflow grant');
+        })
+      ),
     verifyFeatureRequest: (request: Opened) =>
       Effect.scoped(
         openFrames(request.input.request.machineId, unpackFrames(request.frame)).pipe(Effect.asVoid)
