@@ -40,12 +40,12 @@ After the [X-Wing change](../../implemented/architecture/2026-12-03-e2ee-xwing-h
 - Post-quantum signatures on content frames, RPC frames or execution intents. These wait for a compact standardized scheme such as FN-DSA, which can be adopted in place under a post-quantum root.
 - Changing iroh's identity algorithm. iroh fixes EndpointIds to Ed25519 by design ([FAQ](https://docs.iroh.computer/about/faq), [issue #3849](https://github.com/n0-computer/iroh/issues/3849)).
 - Forward secrecy or MLS.
-- Secret-key cryptography in environments without WebAssembly.
+- Private-key cryptography in environments without WebAssembly, in v1. A native iOS build is a planned follow-up (see the implementation plan).
 
 ## Anti-goals
 
 - Per-record algorithm identifiers, runtime negotiation or downgrade paths.
-- Silent fallback to weaker algorithms or to pure-JavaScript secret-key code.
+- Silent fallback to weaker algorithms or to pure-JavaScript private-key code.
 - A new interactive pairing protocol.
 
 ## Proposal
@@ -235,7 +235,7 @@ Keeping evidence in the ledger instead would push admissions over the 8 KiB reco
 
 The approving party's device verified the checkpoint before extending past it, so the out-of-band anchor also vouches for the checkpoint. This keeps the existing rule that snapshot trust is anchored in a party authenticated out of band.
 
-**What this replaces.** Today an endorsing device signs a snapshot and a head attestation for each join: [snapshot-first invitations](../../../../specs/e2ee/snapshot-join.md) deliver them through the join mailbox, and account pairing sends an invitation snapshot through the pairing relay. Checkpoint joins retire both. The joining device fetches the snapshot by digest from hosted storage, so no join message carries up to 16 MiB of state.
+**What this replaces.** Today an endorsing device signs a snapshot and a head attestation for each join: [snapshot-first invitations](../../../../specs/e2ee/snapshot-join.md) deliver them through the join mailbox, and account pairing sends an invitation snapshot through the pairing relay. Checkpoint joins retire both. The joining device fetches the snapshot by digest from hosted storage, so no join message carries the whole authorization state.
 
 **How an existing device catches up.**
 - A device never drops its rollback pin. It replays from its pin, fetching archived records when its pin lies in an archived segment.
@@ -249,7 +249,7 @@ The approving party's device verified the checkpoint before extending past it, s
 - Clients read records by position through one interface that spans archived and hot records, and they check continuity through `previousHash`. Segment boundaries are a storage detail that clients never need.
 - Archived records and snapshots are immutable, readable by the workspace's devices, and deleted only with the workspace.
 
-At about 4.4 KB per record on average, a 128-record hot segment is about 0.56 MB.
+At about 4.4 KB per record on average, a hot segment of one checkpoint and up to 128 records is about 0.57 MB.
 
 ### 9. Fork detection
 
@@ -331,8 +331,8 @@ At about 4.4 KB per record on average, a 128-record hot segment is about 0.56 MB
 
 ### 13. Runtime
 
-- **Secret-key operations.** X-Wing, ML-DSA-65, P-384 key derivation and transport public-key derivation run only in WebAssembly; P-384 signing runs only in WebCrypto. Native iroh derives its own EndpointId from the same transport seed.
-  - Clients have no pure-JavaScript fallback. Without WebAssembly they fail closed with guidance, so iOS Lockdown Mode is unsupported ([WebKit bug 273824](https://bugs.webkit.org/show_bug.cgi?id=273824)).
+- **Private-key operations.** X-Wing, ML-DSA-65, P-384 key derivation and transport public-key derivation run only in WebAssembly; P-384 signing runs only in WebCrypto. Native iroh derives its own EndpointId from the same transport seed.
+  - Clients have no pure-JavaScript fallback. Without WebAssembly they fail closed with guidance, so iOS Lockdown Mode is unsupported in v1 ([WebKit bug 273824](https://bugs.webkit.org/show_bug.cgi?id=273824)) until the planned native iOS follow-up.
   - The client X-Wing JavaScript fallback (`xwing-hpke-js.ts`) is removed.
 - **Verification only.** Code that verifies with public data alone may use JavaScript from an established library where WebAssembly is unavailable, for example in hosted backend isolates.
 - **Signature module build.** The ML-DSA-65 and P-384 derivation module compiles from Rust to WebAssembly with a pinned toolchain and a reproducible build, like `wasm/xwing-hpke`.
@@ -403,7 +403,7 @@ The WebAssembly ML-DSA build is unmeasured.
 | Possession evidence in the ledger | About 35% larger ledger, and admissions over 8 KiB. |
 | 6-digit KEM-SAS pairing | A new protocol, with a comparison of only about 20 bits. |
 | Pure-JavaScript fallback | Doubles the audit surface, and JavaScript cannot guarantee constant-time secret operations. |
-| Merkle device table now | The 4,096 active-device cap fits a 16 MiB snapshot, and the Merkle-structured digest (§10) lets the table arrive later without a new checkpoint format. |
+| Merkle device table now | At the 4,096 active-device cap a full snapshot is about 14 MB plus history, carried in chunks; the Merkle-structured digest (§10) lets a Merkle-table transport arrive later without a new checkpoint format. |
 | Hybrid signatures on some record types only | Almost every record type changes keys or permissions. |
 | Signing only ledger heads, or batching | Each record's authority must come from its actor. Write rates are low. |
 | Trusting the latest checkpoint because its signer is an Owner or Admin in the state it commits to | The checkpoint would vouch for itself: with only a genesis pin, a malicious service could fabricate a state that names its own key as Owner. |
@@ -424,7 +424,7 @@ The WebAssembly ML-DSA build is unmeasured.
   - the iroh rule that EndpointId equals the ledger signing key;
   - the endorser-signed snapshot and head attestation of the approved [snapshot-first invitations](../../../../specs/e2ee/snapshot-join.md) Spec, replaced by checkpoint joins.
 - **Work and audit.** Effort exceeds the X-Wing migration. The external audit must also cover ML-DSA WebAssembly, the composite construction, P-384 key derivation and handling, possession evidence, the state digest, checkpoints and archive handling.
-- **Lockdown Mode.** iOS users in Lockdown Mode cannot use encrypted workspaces, and after the version 1 cutoffs they also lose `rpc-secret` and share-delivery features in ordinary workspaces.
+- **Lockdown Mode.** Until the planned native iOS follow-up, iOS users in Lockdown Mode cannot use encrypted workspaces, and after the version 1 cutoffs they also lose `rpc-secret` and share-delivery features in ordinary workspaces.
 - **Large workspaces.** A workspace holds at most 4,096 active devices. A new device joining one at the cap downloads about 14 MB of snapshot plus history, which grows slowly with every revocation and rotation; a Merkle-table transport is the later fix.
 - **No precedent.** No surveyed deployed product offers a precedent to copy.
 
@@ -518,7 +518,7 @@ flowchart LR
 
 ### Follow-up: native signature module on iOS
 
-After the WebAssembly path works, and not blocking v1, compile the same Rust module natively for iOS and call it through a Capacitor plugin, as the iroh bridge already does. iOS Lockdown Mode disables WebAssembly in web views but does not restrict an app's native code, so devices in Lockdown Mode could then use encrypted workspaces, and secret keys would stay out of the web view. The native and WebAssembly builds must pass the same vectors; verification should move to the native module too, because Lockdown Mode also turns off JavaScript JIT.
+After the WebAssembly path works, and not blocking v1, compile the same Rust code, covering both X-Wing and the signature module, natively for iOS and call it through a Capacitor plugin, as the iroh bridge already does. iOS Lockdown Mode disables WebAssembly in web views but does not restrict an app's native code, so devices in Lockdown Mode could then use encrypted workspaces, and secret keys would stay out of the web view. The native and WebAssembly builds must pass the same vectors; verification should move to the native module too, because Lockdown Mode also turns off JavaScript JIT.
 
 ## Open questions
 
@@ -549,9 +549,11 @@ Planned verification; all of it is unverified while this is a proposal:
   - Rejecting a missing or extra checkpoint, and concurrent writers at a checkpoint position.
   - Delayed pickup.
   - Paged catch-up from an archived pin.
-  - Recovery device R replaying from genesis offline.
-- **Fork handling.** Match, unknown and conflict claims; a losing compare-and-swap candidate never halts anything; only a conflicting claim from the machine owner's own device halts that machine's workspace.
-- **`rpc-secret`.** Old and new clients against old and new machines in ordinary workspaces, and v1 refusal in encrypted workspaces.
+  - Recovery device R replaying from genesis offline, including when only R is online and the next position is a checkpoint position.
+  - Snapshot download budgets, at an authenticated position and on an email invitation's first use.
+- **Fork handling.** Match, unknown and conflict claims; a claim that is unknown at first and conflicts after catch-up; a losing compare-and-swap candidate never halts anything; only a conflicting claim from the machine owner's own device halts that machine's workspace, and a resolved conflict does not halt it again.
+- **Rotation, transport and quota.** Tag 12 completing a rotation through staging, commit and installation; dialing a machine whose deviceId differs from its EndpointId; the byte-based quota charging by size, once per exact original, with checkpoints exempt.
+- **`rpc-secret` and share delivery.** Old and new clients against old and new machines and CLIs in ordinary workspaces, with and without WebAssembly, and v1 refusal in encrypted workspaces.
 
 ## Related notes
 
