@@ -80,6 +80,7 @@ export function isIpcInvokeChannel(channel: string): boolean {
       'open',
       'close',
       'status',
+      'upgradeHalt',
       'readIdentity',
       'resetIdentity',
       'resetLocalAgent',

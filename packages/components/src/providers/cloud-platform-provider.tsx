@@ -373,6 +373,7 @@ export function CloudPlatformProvider({
                 native.close(workspaceId, expectedAccountId, readerOwner),
               readIdentity: (input) => native.readIdentity(input),
               status: (workspaceId) => native.status(workspaceId),
+              upgradeHalt: (workspaceId) => native.upgradeHalt(workspaceId),
               ingestLedgerRecords: (workspaceId, page) =>
                 native.ingestLedgerRecords(workspaceId, page),
               ledgerView: (workspaceId) => native.ledgerView(workspaceId),

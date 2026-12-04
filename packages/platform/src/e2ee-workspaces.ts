@@ -438,6 +438,10 @@ export interface E2eeWorkspaceRuntime
     genesisHash: string;
   }>;
   status(workspaceId: string): Promise<E2eeRuntimeStatus>;
+  /** The durable `upgrade-required` halt position, or null. A single local read for an open
+   * reader, cheap enough for every send attempt, chunk and retry; never a cache. Hosts
+   * without it are checked through `status`. */
+  upgradeHalt?(workspaceId: string): Promise<number | null>;
   ingestLedgerRecords(
     workspaceId: string,
     page: E2eeWorkspaceHistoryPage

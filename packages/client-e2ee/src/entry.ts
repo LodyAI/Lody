@@ -806,6 +806,7 @@ export function personalEntry(options: PersonalEntryOptions) {
           captured.sealed.fill(0);
         }
       },
+      upgradeHalt: (id) => call(id, 'upgradeHalt', [id]),
       ingestLedgerRecords: (id, page) => call(id, 'ingestLedgerRecords', [id, page]),
       ledgerView: (id) => call(id, 'ledgerView', [id]),
       prepareDispatch: (id, ...args) => call(id, 'prepareDispatch', [id, ...args]),

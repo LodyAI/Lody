@@ -170,12 +170,15 @@ export class LedgerPinStore extends Context.Service<
      * record it names (an upgraded client). Never reset it from remote hints.
      */
     readonly upgradeRequired: {
-      /** The persisted halt, or `null` when verification never stopped; failure is never absence. */
+      /** The earliest persisted halt, or `null` when verification never stopped; failure is
+       * never absence. Later halts stay stored behind it. */
       read(): Effect.Effect<UpgradeHalt | null, LocalStoreError>;
-      /** Persist the halt; an existing earlier one is kept. Success follows durable readback. */
+      /** Persist the halt alongside any others, earlier or later; recording the same halt again
+       * is a no-op. Success follows durable readback. */
       record(halt: UpgradeHalt): Effect.Effect<void, LocalStoreError>;
-      /** Remove the halt; only after a verified view contains the record it names. */
-      clear(): Effect.Effect<void, LocalStoreError>;
+      /** Remove exactly this halt (same position and head), only after a verified view contains
+       * the record it names. Other halts, including ones recorded since it was read, remain. */
+      clear(halt: UpgradeHalt): Effect.Effect<void, LocalStoreError>;
     };
   }
 >()('@lody/e2ee-core/LedgerPinStore') {}

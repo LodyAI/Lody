@@ -415,6 +415,24 @@ function mayOpenCold(location: IdentityLocation | undefined) {
 }
 
 /** Entry boundary; account and resources remain locked until the native operation settles. */
+/**
+ * Reads from the signed-in account's already open workspace for `readerId` without taking an
+ * account turn, opening anything or touching custody. For hot-path checks only (the send-time
+ * halt read); anything else uses {@link withDesktopE2eeAccount}. No open reader refuses.
+ */
+export function peekDesktopE2eeReader<A>(
+  workspaceId: string,
+  readerId: number,
+  work: (owner: Account) => Effect.Effect<A, unknown>
+): Promise<A> {
+  const identity = getIpcServiceDeps().authService.getCachedSessionIdentity()
+  const owner = [...owners.values()].find(
+    (candidate) =>
+      candidate.accountId === identity.userId && candidate.readers.get(workspaceId)?.has(readerId)
+  )
+  return owner ? Effect.runPromise(work(owner)) : Promise.reject(new Error('e2ee_not_open'))
+}
+
 export function withDesktopE2eeAccount<A>(
   work: (owner: Account) => Effect.Effect<A, unknown>,
   location?: IdentityLocation,

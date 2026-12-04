@@ -37,6 +37,7 @@ import {
   runDesktopE2eeOperation,
   inspectDesktopE2eeCachedState,
   withDesktopE2eeAccount,
+  peekDesktopE2eeReader,
   cleanupRemovedDesktopWorkspace,
   publicAccessLoss,
   desktopAccountPairingDatabase,
@@ -2982,6 +2983,14 @@ export class E2eeIpc extends ProductWindowIpcService {
       target: signingPublicKey,
       confirmedRecoveryOnly: confirmation?.confirmedRecoveryOnly === true
     })
+  }
+  /** The workspace's durable `upgrade-required` halt position, or null. One local pin read
+   * for this window's open reader: no account turn, host queue, custody or state export. */
+  @IpcMethod()
+  async upgradeHalt(workspaceId: string): Promise<number | null> {
+    return peekDesktopE2eeReader(workspaceId, sender(), (owner) =>
+      owner.host.upgradeHalt(workspaceId)
+    )
   }
   @IpcMethod()
   async status(workspaceId: string) {

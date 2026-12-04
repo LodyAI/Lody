@@ -46,6 +46,7 @@ import {
   declareThroughHost
 } from './e2ee-runtime-test-helpers.mjs'
 import { memberOfferWithGenesis } from '@lody/e2ee-client/member'
+import { decodeCbor, encodeCbor } from '@lody/e2ee-core/protocol'
 
 for (const damage of ['history', 'pin']) {
   void test(`damaged authoritative ${damage} has a distinct recovery code and preserves originals`, async (t) => {
@@ -1062,6 +1063,40 @@ void test('binding is immutable, retained reopen asks only for a suffix, and cor
   await assert.rejects(readFile(join(directory, 'workspaces', workspaceId, oldFeed)), {
     code: 'ENOENT'
   })
+})
+
+void test('the send-time halt read reports an open workspace halt without the full status', async (t) => {
+  const directory = await fixture(t)
+  await execute(
+    Effect.gen(function* () {
+      const owner = yield* ownerWithHost(directory)
+      const saved = yield* bind(owner)
+      const records = yield* makeRecords(owner.custody, saved, 3)
+      yield* owner.host.open(workspaceId)
+      yield* owner.host.ingestLedgerRecords(workspaceId, page(records, saved.genesisHashHex, 0))
+      assert.equal(yield* owner.host.upgradeHalt(workspaceId), null)
+      const genesis = Result.getOrThrow(Bytes.genesisHash(Buffer.from(saved.genesisHashHex, 'hex')))
+      const signer = yield* owner.custody.openDevice(genesis)
+      const body = Result.getOrThrow(
+        encodeCbor([hashRecordBytes(records.at(-1)).toBytes(), signer.deviceId, [9, [3]]])
+      )
+      const signature = yield* signer.ledgerSigner.signControl(
+        new TextEncoder().encode('lody-e2ee/sig/v2\0'),
+        body
+      )
+      const unsupported = Result.getOrThrow(
+        encodeCbor([Result.getOrThrow(decodeCbor(body)), signature])
+      )
+      const halted = [...records, unsupported]
+      yield* Effect.result(
+        owner.host.ingestLedgerRecords(
+          workspaceId,
+          page(halted, saved.genesisHashHex, records.length)
+        )
+      )
+      assert.equal(yield* owner.host.upgradeHalt(workspaceId), records.length)
+    })
+  )
 })
 
 void test('a retained origin from a newer Lody halts as upgrade-required instead of rebuilding the cache', async (t) => {

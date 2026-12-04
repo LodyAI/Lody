@@ -117,6 +117,23 @@ export async function invoke(action: string, n = 0) {
         switch (action) {
           case 'readPin':
             return yield* pins.read();
+          case 'haltPrefetch': {
+            const earlier = { position: 5, head: ok(Bytes.recordHash(new Uint8Array(32).fill(5))) };
+            const later = { position: 9, head: ok(Bytes.recordHash(new Uint8Array(32).fill(9))) };
+            const seen: (number | null)[] = [];
+            const halt = () => Effect.map(pins.upgradeRequired.read(), (h) => h?.position ?? null);
+            yield* pins.read();
+            yield* pins.upgradeRequired.record(earlier);
+            seen.push(yield* halt());
+            yield* pins.upgradeRequired.record(later);
+            yield* pins.read();
+            yield* pins.upgradeRequired.clear(earlier);
+            seen.push(yield* halt());
+            yield* pins.read();
+            yield* pins.upgradeRequired.clear(later);
+            seen.push(yield* halt());
+            return seen;
+          }
           case 'writePin':
             return yield* pins.write(checkpoint(n));
           case 'initialize':

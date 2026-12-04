@@ -70,6 +70,7 @@ import {
   validateCliE2eePairingIntentLegacy,
 } from '../src/lib/e2ee/workspace-legacy';
 import type { CloudE2eePort } from '@lody/platform';
+import { e2eeRpcRequestStream } from '@lody/loro-streams-rpc/e2ee-resource';
 import { KeyMailbox } from '@lody/e2ee-core/services';
 import { makeSqliteKeyMailbox, referenceKeyMailbox } from '@lody/e2ee-core/adapters/node-sqlite';
 import type { E2eeMailboxRequests, E2eeWorkspaceHistoryPage } from '@lody/cloud-api';
@@ -96,6 +97,18 @@ import { createTestCloudPort } from './test-cloud-port';
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   return { ...actual, open: vi.fn(actual.open) };
+});
+const streamsGateway = vi.hoisted(() => ({
+  client: undefined as import('@lody/loro-streams-rpc').LoroStreamsJsonStreamClient | undefined,
+}));
+vi.mock('@lody/loro-streams-rpc', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@lody/loro-streams-rpc')>();
+  return {
+    ...actual,
+    createLoroStreamsJsonStreamClient: (
+      ...args: Parameters<typeof actual.createLoroStreamsJsonStreamClient>
+    ) => streamsGateway.client ?? actual.createLoroStreamsJsonStreamClient(...args),
+  };
 });
 reuseRuntimeKeyPairs();
 
@@ -2321,6 +2334,149 @@ it('discovers device revocation from the bounded authority check without a calle
   } finally {
     await host?.close().catch(() => undefined);
     intervalSpy.mockRestore();
+    vi.unstubAllEnvs();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it('stops appending a feature request once an unsupported capability declaration halts the host', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'cli-e2ee-feature-halt-'));
+  vi.stubEnv('LODY_DATA_DIR', join(directory, 'profile'));
+  vi.stubEnv('LODY_LORO_STREAMS_WS_ENABLED', '0');
+  const accountId = 'feature-halt-account';
+  const root = join(
+    getLodyDataDir(),
+    'e2ee',
+    createHash('sha256').update(accountId).digest('hex'),
+    'workspace'
+  );
+  let host: Awaited<ReturnType<typeof openCliE2eeWorkspaceLegacy>> | undefined;
+  try {
+    const { fixture, declaration } = await execute(
+      Effect.gen(function* () {
+        const fixture = yield* setup(directory, 2, join(root, 'custody'));
+        const body = [
+          hashRecordBytes(fixture.records.at(-1)!).toBytes(),
+          fixture.owner.deviceId,
+          [9, [3]],
+        ];
+        const signature = yield* fixture.owner.ledgerSigner.signControl(
+          new TextEncoder().encode('lody-e2ee/sig/v2\0'),
+          Result.getOrThrow(encodeCbor(body))
+        );
+        return { fixture, declaration: Result.getOrThrow(encodeCbor([body, signature])) };
+      })
+    );
+    const binding = {
+      workspaceId: 'workspace',
+      genesisHash: hex(fixture.genesis.toBytes()),
+      genesisRecordHex: hex(fixture.genesisRecord),
+    };
+    await retainCliE2eeWorkspaceBinding(accountId, binding);
+    const key = await execute(
+      Effect.gen(function* () {
+        const custody = yield* makeCliE2eeCustody({
+          directory: join(root, 'custody'),
+          keyring: noKeyring,
+        });
+        return hex((yield* custody.openDevice(fixture.genesis)).publicKey.toBytes());
+      })
+    );
+    await fs.writeFile(
+      join(root, 'activation.json'),
+      JSON.stringify({ genesisHash: binding.genesisHash, signingPublicKey: key })
+    );
+    let halted = false;
+    let reportHex: string | undefined;
+    const appended: Array<{ stream: string; id: string; frame: string }> = [];
+    streamsGateway.client = {
+      ensureJsonStream: async () => {},
+      appendJson: async (stream, value) => {
+        appended.push({ stream, ...(value as { id: string; frame: string }) });
+        if (appended.length === 1) {
+          halted = true;
+          await host!.refresh().catch(() => undefined);
+        }
+        return String(appended.length);
+      },
+      readJsonLive: (_stream, _state, _onBatch, options) =>
+        new Promise<void>((resolve) => {
+          if (options?.signal?.aborted) resolve();
+          else options?.signal?.addEventListener('abort', () => resolve(), { once: true });
+        }),
+    };
+    host = await openCliE2eeWorkspaceLegacy({
+      accountId,
+      ...binding,
+      keyring: noKeyring,
+      onUnavailable: () => {},
+      cloud: {
+        createContentTokenProvider: () =>
+          Effect.gen(function* () {
+            const ports = makeLoroStreamsTokenWebPorts({
+              credential: Effect.succeed('synthetic-credential'),
+              fetchImpl: async () =>
+                Response.json({
+                  token: 'synthetic-token',
+                  expiresIn: 900,
+                  expiresAt: 1_000_000,
+                  gatewayBaseUrl: 'https://synthetic.invalid',
+                }),
+            });
+            const provider = yield* makeLoroStreamsTokenProvider({
+              endpoint: 'https://synthetic.invalid',
+              workspaceId: 'workspace',
+            }).pipe(
+              Effect.provideService(LoroStreamsTokenPorts, {
+                ...ports,
+                now: Effect.succeed(100_000),
+              })
+            );
+            return { ...provider, getBucketId: () => 'synthetic-bucket' };
+          }),
+        getHistory: async () => page(halted ? [...fixture.records, declaration] : fixture.records),
+        getContentToken: async () => {
+          throw new Error('unavailable');
+        },
+        mailboxCall: async (
+          method: keyof E2eeMailboxRequests,
+          input: E2eeMailboxRequests[keyof E2eeMailboxRequests]
+        ) => {
+          if (method === 'fetch')
+            return {
+              items: [{ sender: fixture.sender, frameHex: hex(fixture.frame) }],
+              next: null,
+            };
+          if (method === 'status')
+            return {
+              ...(input as E2eeMailboxRequests['status']).slot,
+              revision: 0,
+              status: reportHex ? 'InstallationReported' : 'EnvelopeStored',
+            };
+          if (method === 'report') {
+            reportHex = (input as E2eeMailboxRequests['report']).reportHex;
+            return null;
+          }
+          throw new Error('unexpected_mailbox_operation');
+        },
+      } as unknown as CloudE2eePort,
+    });
+    await host.refresh();
+    expect(await host.status()).toMatchObject({ hasCurrentKey: true, upgradeRequired: null });
+    const response = await host.requestFeature({
+      workspaceId: 'workspace',
+      machineId: 'machine',
+      method: 'machine/ping',
+      params: { requestId: 'p'.repeat(300 * 1024) },
+      timeoutMs: 5_000,
+    });
+    expect(response).toBeNull();
+    expect((await host.status()).upgradeRequired).toBe(fixture.records.length);
+    expect(appended).toHaveLength(1);
+    expect(appended[0]!.stream).toBe(e2eeRpcRequestStream('workspace', 'machine'));
+  } finally {
+    streamsGateway.client = undefined;
+    await host?.close().catch(() => undefined);
     vi.unstubAllEnvs();
     await rm(directory, { recursive: true, force: true });
   }
