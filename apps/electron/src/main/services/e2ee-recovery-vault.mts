@@ -936,8 +936,6 @@ export const recoveryRestoreTarget = <P extends RecoveryHistoryPage>(input: {
                 workspaceId: input.id,
                 requestId: admission,
                 recordHex: hexOf(record),
-                // R admits the new personal device with its exact possession evidence;
-                // R's own checkpoint carries none.
                 ...(evidence ? { evidenceHex: hexOf(evidence) } : {}),
                 credentialHash,
                 signerCredential: hexOf(credential)

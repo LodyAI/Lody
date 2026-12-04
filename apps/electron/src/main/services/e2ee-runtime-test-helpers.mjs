@@ -187,8 +187,6 @@ const makeRecords = (custody, prepared, count) =>
     })).request
     let roleChanges = 0
     for (let index = 1; index < count; index++) {
-      // Every writer appends the checkpoint due at position 129·k first; role changes
-      // alternate by their own count so each one actually changes the role.
       const command = isCheckpointPosition(index)
         ? { _tag: 'Checkpoint' }
         : index === 1

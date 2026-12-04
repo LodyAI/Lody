@@ -232,7 +232,6 @@ export const openPersonalSession = Effect.fnUntraced(function* (
     const { device, ledgerSigner, credential, request } = preopened
       ? preopened.identity
       : yield* openPreparedIdentity(prepared, custody);
-    // Ledger records name this device by deviceId; content still names its transport key.
     const selfDeviceId = Result.getOrThrow(Bytes.deviceId(ledgerSigner.deviceId));
     yield* Effect.fromResult(assertPersonalAdmission(prepared.binding, request, approval.view));
     const identity = Layer.merge(

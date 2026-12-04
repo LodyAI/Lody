@@ -304,8 +304,6 @@ describe('portable account pairing workflow', () => {
         cancelAccountPairing: (input?: { expectedLookupId: string }) =>
           Effect.runPromise(native.cancelAccountPairing(input)),
       } as unknown as E2eeWorkspaceRuntime;
-      // The second window read "no request" before the first one submitted, so only the
-      // native owner's own check stands between it and the first window's request.
       let secondReachedHost!: () => void, releaseSecond!: () => void;
       const secondAtHost = new Promise<void>((resolve) => (secondReachedHost = resolve));
       const secondMayContinue = new Promise<void>((resolve) => (releaseSecond = resolve));
@@ -342,7 +340,6 @@ describe('portable account pairing workflow', () => {
         expect(shown.phase).toBe('waiting');
         releaseSecond();
         await expect(secondStart).rejects.toThrow('e2ee_pairing-elsewhere');
-        // A later poll of the refused window reads the first request and is refused too.
         await expect(second.automaticPairingState('w2')).rejects.toThrow('e2ee_pairing-elsewhere');
         expect(submitted.size).toBe(1);
         const original = [...submitted.values()][0]!;
@@ -363,7 +360,6 @@ describe('portable account pairing workflow', () => {
             ],
           },
         });
-        // The code is shown only on this device; the discovery relay never carries it.
         expect(JSON.stringify([...contexts.values()])).not.toContain(shown.pairingString);
         if (
           cleanup === 'renderer-recovery' ||
@@ -435,7 +431,6 @@ describe('portable account pairing workflow', () => {
               const pending = await Effect.runPromise(native.accountPairingRequest());
               expect(pending?.lookupId).not.toBe(original.lookupId);
               expect(pending?.status).toBe('waiting');
-              // Recovery cannot retire a still-valid request submitted by a late poll.
               expect((await reopened.automaticPairingState('w1'))?.phase).toBe('waiting');
             } else if (cleanup === 'old-host') {
               await expect(
@@ -472,8 +467,6 @@ describe('portable account pairing workflow', () => {
         }
         if (cleanup === 'cancel') await second.cancelAutomaticPairing('w2');
         else {
-          // The refused window's own request expires first; starting it again still
-          // leaves the first window's request alone.
           time = 600_001;
           await expect(second.startAutomaticPairing('w2')).rejects.toThrow(
             'e2ee_pairing-elsewhere'
@@ -561,7 +554,6 @@ describe('portable account pairing workflow', () => {
           })),
       };
       const installed: string[] = [];
-      // Exact evidence bytes each admission append submits.
       const appendedEvidence: Uint8Array[] = [];
       const requester = makeAccountPairing({
         store: memoryStore(),
@@ -693,8 +685,6 @@ describe('portable account pairing workflow', () => {
         const phone = makeAutomaticPairingRuntime({ ...common, runtime: requestingRuntime });
         const desktop = makeAutomaticPairingRuntime({ ...common, runtime: approvingRuntime });
         try {
-          // The host journaled the request before its reply was lost; the retry resumes
-          // that same request instead of drawing another code.
           await expect(phone.startAutomaticPairing('w1')).rejects.toThrow(
             'synthetic lost IPC reply'
           );
@@ -705,7 +695,6 @@ describe('portable account pairing workflow', () => {
           const shown = waiting!.pairingString!;
           expect(requests.size).toBe(1);
           expect([...requests.values()][0]!.expiresAt).toBe(600_000);
-          // The announcement is discovery only: the relay never carries the code.
           expect(JSON.stringify([...contexts.values()])).not.toContain(shown);
           if (action === 'background') {
             expect(await desktop.pendingAutomaticPairing()).toEqual([]);
@@ -716,7 +705,6 @@ describe('portable account pairing workflow', () => {
           const reviews = await desktop.pendingAutomaticPairing();
           expect(reviews).toHaveLength(1);
           expect(reviews[0]!.workspaceId).toBe('w1');
-          // Without the new device's code the approver knows no workspaces and signs nothing.
           expect(reviews[0]).not.toHaveProperty('workspaces');
           expect(reviews[0]).not.toHaveProperty('pairingString');
           await expect(desktop.approveAutomaticPairing(reviews[0]!.id)).rejects.toThrow(
@@ -772,8 +760,6 @@ describe('portable account pairing workflow', () => {
             return;
           }
           if (action === 'other-code') {
-            // A well-formed code with no request behind it is refused before anything is
-            // signed. A 128-bit code cannot be guessed, so a wrong entry ends nothing.
             for (let attempt = 0; attempt < 4; attempt++)
               await expect(
                 desktop.verifyAutomaticPairingCode(reviews[0]!.id, unknownPairingCode())
@@ -810,7 +796,6 @@ describe('portable account pairing workflow', () => {
       expect(result.workspaces).toEqual([{ workspaceId: 'w1', outcome: 'admitted' }]);
       expect((await Effect.runPromise(requester.accountPairingRequest()))?.status).toBe('joined');
       expect(installed).toEqual([install]);
-      // The admission is submitted with the request row's own evidence, byte for byte.
       expect(appendedEvidence).toEqual([pairingEvidence(0x30)]);
     }
   );
@@ -1130,7 +1115,6 @@ describe('approval coverage across workspaces', () => {
     };
     const genesis = { w1: fill(0x11), w2: fill(0x12) } as const;
     const failingInstalls = new Map<string, number>();
-    // Each request draws new evidence for the same keys, as a real requester does.
     let identities = 0,
       signs = 0,
       failAppends = options.failAppends ?? 0;
@@ -1254,8 +1238,6 @@ describe('approval coverage across workspaces', () => {
       harness.requester.cancelAccountPairing({ expectedLookupId: first.lookupId! })
     );
     await approve();
-    // Evidence is randomized per request: the second request's evidence never travels
-    // with the first record, whose possessionDigest binds the first evidence.
     expect(harness.signs()).toBe(2);
     expect(harness.appended.map(({ evidence }) => evidence)).toEqual([
       pairingEvidence(0x30, 0),

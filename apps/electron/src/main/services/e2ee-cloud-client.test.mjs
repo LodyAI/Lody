@@ -43,7 +43,6 @@ function stagedGroup() {
     signer,
     [7, 1, new Uint8Array(32).fill(0x44), new Uint8Array(72).fill(5)]
   ]
-  // The client transports the record opaquely: a composite-sized placeholder signature.
   const record = Result.getOrThrow(encodeCbor([body, new Uint8Array(3405).fill(9)]))
   const aad = Result.getOrThrow(encodeCbor([new Uint8Array(32).fill(0x11), 1, signer, signer]))
   const envelope = Buffer.concat([aad, Buffer.alloc(1168, 6)])

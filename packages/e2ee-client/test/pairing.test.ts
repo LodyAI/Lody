@@ -112,7 +112,6 @@ describe('shared desktop and portable personal pairing proofs', () => {
       { signingPublicKey: hex(f.owner.raw) },
       { credentialHash: '55'.repeat(32) },
       { bindingSignature: '00'.repeat(64) },
-      // Evidence names another device's keys, or is not the device's own signature.
       { deviceId: hex(f.owner.deviceId.toBytes()) },
       { possessionEvidence: hex(proof.evidence).slice(0, -2) + '00' },
       { protection: 'file' },

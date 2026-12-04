@@ -1553,7 +1553,6 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             epoch: publicState.epoch.number,
             rotationRequired: publicState.epoch.rotationRequired,
             signingPublicKey: hex(device.publicKey.toBytes()),
-            // The signer this device's ledger records name (formats-v1 §3.2).
             deviceId: hex(device.deviceId),
             membershipId: ownDevice ? hex(ownDevice.membershipId.toBytes()) : null,
             memberRole: ownDevice

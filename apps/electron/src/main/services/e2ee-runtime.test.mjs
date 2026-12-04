@@ -66,7 +66,6 @@ for (const damage of ['history', 'pin']) {
     const trusted = pin.prepare('SELECT * FROM ledger_pin').all()
     if (damage === 'pin') pin.exec('UPDATE ledger_pin SET count=0')
     pin.close()
-    // Flip a byte inside the record body: v2 record hashes cover the body, not the signature.
     const damaged = records[2].slice()
     damaged[8] ^= 1
     if (damage === 'history')
@@ -233,7 +232,6 @@ void test('a different account retains its KeyPackage, joins as Member, exchange
         yield* owner.host.prepareMemberAdmission(workspaceId, original.keyPackageHex),
         admission
       )
-      // A version 2 key package is one JSON object (formats-v1 §18.1).
       const changed = JSON.parse(original.keyPackageHex)
       changed.credentialHash = '00'.repeat(32)
       assert.ok(

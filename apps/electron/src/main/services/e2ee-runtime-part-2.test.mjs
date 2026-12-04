@@ -1579,8 +1579,6 @@ void test('manual rotation retains turnSync across inline push-ingested appendCa
       assert.equal((yield* owner.host.managementState(workspaceId)).updatePending, false)
       assert.equal(historyCalls, 1)
       assert.equal(observeCalls, 1)
-      // Ledger v2 confirms its own original by exact bytes after the push advance: one
-      // suffix read from the cached parent view, never a full read or history refresh.
       assert.equal(readFromCalls, 1)
       assert.equal(readCalls, 0)
     })

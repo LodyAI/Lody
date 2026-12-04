@@ -852,7 +852,6 @@ void test('a restore sends both credentials and names the R as endorser', async 
   }
   const ports = await Effect.runPromise(Effect.scoped(target.connect(anchor)))
   assert.equal(ports.personal.encryptionPublicKey, 'encryption')
-  // A synthetic `[body, signature]` original: v2 record hashes cover the body.
   const record = Result.getOrThrow(encodeCbor([[4], new Uint8Array(64).fill(4)]))
   const credential = new Uint8Array(32).fill(5)
   const result = await Effect.runPromise(

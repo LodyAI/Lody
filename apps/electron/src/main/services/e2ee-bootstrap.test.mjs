@@ -117,7 +117,6 @@ void test('creation retains real native device keys and epoch0 before returning 
     Effect.gen(function* () {
       const { custody } = yield* openOwner(directory)
       const device = yield* custody.openDevice(genesis)
-      // Genesis names the creator by deviceId and carries its full key bundle.
       assert.equal(hex(decoded.body.signer.toBytes()), hex(device.deviceId))
       assert.equal(hex(decoded.body.keyBundle.transportPublicKey), hex(device.publicKey.toBytes()))
       assert.equal(hex(decoded.body.keyBundle.encryptionPublicKey), hex(device.enc.toBytes()))
@@ -579,7 +578,6 @@ void test('recovery adoption reuses its durable personal join after admission an
         genesisRecord: f.genesisRecord
       }
       const first = yield* target.connect(anchor)
-      // A synthetic `[body, signature]` original: the relay is synthetic here.
       yield* first.submitOriginalAsRecovery(
         Result.getOrThrow(encodeCbor([[4], new Uint8Array(64).fill(4)])),
         undefined,
@@ -684,7 +682,6 @@ for (const scenario of ['rotated-recovery', 'unfinished-join']) {
             disposeEpochKey(f.secret)
           })
         )
-        // Records name devices by deviceId and carry composite signatures.
         const append = (device, command) =>
           Effect.gen(function* () {
             records.push(

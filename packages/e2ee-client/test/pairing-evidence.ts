@@ -11,7 +11,6 @@ export const pairingEvidence = (n: number, variant = 0): Uint8Array =>
   Effect.runSync(
     prepareDeviceAdmission({
       genesis: Result.getOrThrow(Bytes.genesisHash(new Uint8Array(32).fill(n))),
-      // A different variant is new evidence for the same keys, as a new request makes.
       membershipId: Result.getOrThrow(
         Bytes.membershipId(new Uint8Array(16).fill((n + variant) & 0xff))
       ),

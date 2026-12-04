@@ -379,7 +379,6 @@ export function makeDesktopMemberApprovals(input: {
             workspaceId: input.workspaceId,
             requestId: String(previous.submission_id),
             recordHex: hex(previous.record),
-            // The applicant's exact join evidence, retained in its key package.
             evidenceHex: hex(proof.evidence),
             credentialHash: proof.credentialHash
           }

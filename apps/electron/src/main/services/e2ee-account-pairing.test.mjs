@@ -428,7 +428,6 @@ void test('a request changed by the relay is refused before anything is signed',
   const { pairingString } = await run(newDevice.pairing.requestAccountPairing({}))
   const a = approverHosts()
   const approver = device({ relay, approver: a, clock, seed: 50 })
-  // Substitute another device's evidence (and so its keys) in the relayed bytes, keeping the tag.
   relay.tamper = (record) => {
     const request = Result.getOrThrow(
       decodePairingRequest(new Uint8Array(Buffer.from(record.requestHex, 'hex')))

@@ -600,8 +600,6 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
                 let device: string;
                 if (admission) {
                   const { command, evidence } = admission;
-                  // The session journals the signed original with its evidence; a lost
-                  // reply is settled from the verified ledger and never signed again.
                   const result = yield* session.execute(command, evidence);
                   yield* session.acknowledge(result);
                   if (result.outcome !== 'Committed') return { admitted: false, keyPending: true };
@@ -1252,7 +1250,6 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
           (session) =>
             Effect.gen(function* () {
               if (!/^[0-9a-f]{64}$/.test(key)) return yield* fail('invalid-input');
-              // The list names devices by transport key; records name them by deviceId.
               yield* finish(session, {
                 _tag: 'RevokeDevice',
                 confirmedRecoveryOnly: confirmation?.confirmedRecoveryOnly === true,

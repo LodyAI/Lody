@@ -418,7 +418,6 @@ export function makeDesktopAccountPairingWorkspaces(
       refresh: () => refresh(workspaceId),
       sign: (row) =>
         owner(workspaceId, (current) => current.host.signAccountAdmission(workspaceId, row)),
-      // The admission travels with the row's exact possession evidence (formats-v1 §5).
       append: (requestId, record, credentialHash, evidence) =>
         Effect.gen(function* () {
           const appended = yield* Effect.result(

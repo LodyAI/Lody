@@ -53,7 +53,6 @@ describe('portable personal host admission boundary', () => {
     for (const wrong of [
       { ...request, membershipId: 'bb'.repeat(16) },
       { ...request, signingPublicKey: hex(f.owner.raw) },
-      // A request for another key set under the same transport key is not this device.
       { ...request, deviceId: hex(f.owner.deviceId.toBytes()) },
     ])
       expect(Result.isFailure(assertPersonalAdmission(binding, wrong, approval.view))).toBe(true);
@@ -62,7 +61,6 @@ describe('portable personal host admission boundary', () => {
         assertPersonalAdmission({ ...binding, workspaceId: 'foreign' }, request, approval.view)
       )
     ).toBe(true);
-    // A binding whose deviceId differs from the admitted device is refused as revoked.
     expect(
       Result.isFailure(
         assertPersonalAdmission(

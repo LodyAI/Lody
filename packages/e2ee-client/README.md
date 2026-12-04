@@ -319,7 +319,9 @@ code: `verifyAutomaticPairingCode(id, code)` has the host fetch and authenticate
 request under that code, and accepts it only if it names the announced workspace with
 the announced deadline (`pairing-code-mismatch` otherwise). The verified review lists the
 approvable workspaces, and `approveAutomaticPairing(id, workspaceIds?)` signs that set
-once through the existing request/approval HMAC workflow. A wrong code ends nothing:
+once through the existing request/approval HMAC workflow. Approval does not inspect the request again:
+the native workflow rechecks its MAC and expiry before signing and answers a retry with
+the exact completion receipt, which a fresh inspection would wrongly refuse. A wrong code ends nothing:
 guessing a 128-bit code is infeasible, so there is no attempt counter.
 
 The application owns this coordinator independently of content readers. Leaving a

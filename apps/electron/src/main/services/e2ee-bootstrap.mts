@@ -435,7 +435,6 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
             const raw = randomBytes(32)
             const initialKey = Result.getOrThrow(Bytes.epochKey(raw))
             raw.fill(0)
-            // Genesis carries the creator's key bundle and its composite signature (#3801).
             const signed = yield* signGenesisRecord({
               signer: prepared.ledgerSigner,
               initialKey,

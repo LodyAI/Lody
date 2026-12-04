@@ -12,7 +12,16 @@ import { makeE2eeRpcNative, E2eeRpcOriginals } from '../../src/e2ee-native';
 /** Fixed synthetic ledger/signers and real host SQLite, never a keychain or network. */
 export function encryptedRpcFixture(options: { guest?: boolean; teammate?: boolean } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'lody-rpc-'));
-  const ledger = envelopeFixture(1);
+  const envelope = envelopeFixture(1);
+  let verified:
+    | { readonly length: number; readonly view: ReturnType<typeof envelope.view> }
+    | undefined;
+  const view = () => {
+    const length = envelope.records().length;
+    if (verified?.length !== length) verified = { length, view: envelope.view() };
+    return verified.view;
+  };
+  const ledger = { ...envelope, view, ledger: () => Effect.sync(view) };
   // Another member's personal device: its dispatch depends on the machine sharing policy.
   const teammate = ledger.ed(13);
   if (options.teammate) {

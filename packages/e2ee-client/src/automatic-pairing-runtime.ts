@@ -677,9 +677,6 @@ export function makeAutomaticPairingRuntime(options: {
         if (retained?.status === 'waiting') return yield* Effect.fail(refuse('pairing-elsewhere'));
         advanceRequester(value, 'Preparing', { _tag: 'Preparing', attempted: true });
       }
-      // The host draws the secret and journals its original before submit. A lost
-      // response retries here: the same deadline identifies the same retained request,
-      // and another window's request, with its own deadline, is refused, never adopted.
       const submitted = yield* promise(() =>
         runtime.requestAccountPairing!({
           expiresAt: value.context.expiresAt,
@@ -746,9 +743,6 @@ export function makeAutomaticPairingRuntime(options: {
       settleApproverTerminal(value, row.state);
       return;
     }
-    // The host verified this exact request under the entered code. The native workflow
-    // rechecks its MAC and expiry before signing, and returns an exact completion
-    // receipt on a retry. Re-inspection would incorrectly reject that completed request.
     const result = yield* promise(() =>
       runtime.approveAccountPairing!({
         pairingString: authState.pairingString,
@@ -947,9 +941,6 @@ export function makeAutomaticPairingRuntime(options: {
         if (yield* expiresApprover(value)) return yield* Effect.fail(refuse('pairing-expired'));
         if (value.state._tag === 'Authorizing') return yield* Effect.fail(refuse('pairing-used'));
         if (value.state._tag === 'Terminal') return yield* Effect.fail(refuse('pairing-tampered'));
-        // The host parses the code, fetches the request under its lookup key and checks the
-        // request MAC and lifetime. Only a request that names the announced workspace with
-        // the announced deadline belongs to this announcement.
         const preview = yield* promise(() => runtime.inspectAccountPairing!(pairingString));
         yield* check();
         if (!preview) return yield* Effect.fail(refuse('pairing-code-mismatch'));
@@ -1119,7 +1110,6 @@ export function makeAutomaticPairingRuntime(options: {
                 return true;
               })
             );
-            // A request never announced has nothing for other devices to drop.
             if (!detached || !announced.delete(value.context.id)) return;
             // Discovery is advisory: an undelivered notice only lets the other device's
             // copy expire on its own.
@@ -1150,7 +1140,6 @@ export function makeAutomaticPairingRuntime(options: {
             Effect.gen(function* () {
               if (yield* expiresApprover(value))
                 return yield* Effect.fail(refuse('pairing-expired'));
-              // A retry after a lost reply resumes the already-chosen approval.
               if (value.state._tag === 'Verified') {
                 const verified = value.state;
                 const chosen = new Set(

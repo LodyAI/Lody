@@ -656,7 +656,6 @@ export function makeDesktopPersonalPairing(input: {
     if (!row.record && !row.request_id) return 'unsigned'
     if (!row.record || !row.request_id) throw fail('corrupt')
     const signed = Result.getOrThrow(decodeRecord(row.record))
-    // Our own retained original; the ledger verifies its composite signature on append.
     if (signed.body.type !== 'ordinary' || !signed.body.signer.equals(selfDeviceId))
       throw fail('corrupt')
     const originalHash = hashRecordBytes(row.record)
@@ -911,7 +910,6 @@ export function makeDesktopPersonalPairing(input: {
   const signAccount = Effect.fnUntraced(function* (row: { possessionEvidence: Uint8Array }) {
     const view = yield* input.current()
     const membershipId = yield* sql(() => manager(view))
-    // The row's possess/v3 evidence must name this device's own membership.
     const evidence = new Uint8Array(row.possessionEvidence)
     const keyBundle = yield* Effect.fromResult(evidenceKeyBundle(evidence))
     const possessionDigest = possessionDigestOf(evidence)
@@ -945,7 +943,6 @@ export function makeDesktopPersonalPairing(input: {
       !signed.body.signer.equals(selfDeviceId)
     )
       return yield* Effect.fail(fail('invalid-input'))
-    // The verified device table is keyed by transport key until phase 4.
     const target = hex(signed.body.operation.keyBundle.transportPublicKey)
     yield* sql(() => {
       const membershipId = manager(view)
