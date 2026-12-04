@@ -532,7 +532,11 @@ SnapshotV7 = [
   chunkDigest[i] = SHA-256("lody-e2ee/snapshot-chunk/v1\0" || u32be(i) || chunkBytes[i])
   ```
 - **下载预算执行（同时覆盖清单本身与分块）**：
-  1. 令 `B` 为客户端本地下载预算（已认证位置 `p` 上限为 `(p + 1) * 4,096 B`；未认证邮件首次使用按本地预算）。由此推出 `maxChunks = ceil(B / 2,097,152)`，在解码前即限制**清单响应本身**不得超过 `64 + maxChunks * 32` 字节。
+  1. 令 `B` 为客户端本地下载预算：
+     - **已认证检查点位置 `p`**（账号配对、机器配对、链接邀请）：`B = (p + 1) * 4,096 B`。
+     - **未认证邮件邀请首次使用**：`B = EMAIL_FIRST_USE_SNAPSHOT_BUDGET_BYTES = 33,554,432`（**32 MiB**，`maxChunks = 16`，清单字节上限 `64 + 16 * 32 = 576 B`），且最新检查点之后的未认证尾段下载上限为 **`<= 128` 条记录且 `<= 8 MiB`**（一个热段）。若服务端通告的快照超过 `B`，必须以 `snapshot-budget-exceeded` 闭门失败（绝不按服务端响应头抬高 `B`），并引导用户改用带外链接邀请（其已认证 `checkpointPosition` 将解锁 `(p + 1) * 4,096 B`）。
+     - *预算取舍（邮件首次使用）：* **16 MiB**（`8` 块）虽与规划预算一致，但满载 4,096 台活跃设备（约 14 MiB）的工作区在正常轮换约 4 年后即会误拒；**64 MiB**（`32` 块）会使移动端的未认证内存 DoS 风险翻倍（CBOR 解码峰值约为传输体积的 2–3 倍）。**32 MiB（推荐）** 可覆盖满载 4,096 台活跃设备外加 10 年以上的历史设备与纪元增长（约 18 MiB 余量），同时将移动端首次未认证下载控制在安全上限内。
+     - 由此推出 `maxChunks = ceil(B / 2,097,152)`，在解码前即限制**清单响应本身**不得超过 `64 + maxChunks * 32` 字节。`cloud-api` 快照读取 DTO（`fromIndex`、`snapshotManifest`、`snapshotChunk`）见[检查点加入](snapshot-join.zh.md#快照读取接口cloud-api)。
   2. 解码清单后，若 `snapshotVersion > 7`，必须立即返回 `upgrade-required`（不得报 `unknown-version`）并进入 §4.5 的停止状态（`snapshotVersion < 7` 仍报 `unknown-version`）；否则要求 `0 < totalBytes <= B`、`chunkSize == 2,097,152`、`totalChunks = ceil(totalBytes / 2,097,152)`，且 `chunkDigests.length == totalChunks * 32`。
   3. 每块 `i` 到达时，要求精确长度（`i < totalChunks - 1` 时为 `2,097,152`；末块为 `totalBytes - (totalChunks - 1) * 2,097,152`），校验 `chunkDigest[i]`，并核对累计接收字节数不超过 `totalBytes`。
   4. 收齐全部 `totalChunks` 块（累计接收字节数 `== totalBytes`）后，拼接 `snapshotBytes`、解码 `SnapshotV7`，仅在重算的 `stateDigest` 匹配后原子替换本地快照与锚点。
@@ -848,6 +852,23 @@ ExecutionIntentRecordV2 (170 B) =
 
 *不签名项（不在上表中）*：`browser-custody/writer.ts` 中的 `lody-e2ee/client-writer/v1` 仅为 Web Locks 互斥锁名（不签名），`lody-e2ee/machine-summary/v2\0`（§16.1）仅为双端展示用的 SHA-256 确认指纹（不签名），与提案修订（`1cb0fe609`）一致。
 
+### 15.1 分叉声明的解决*（待定——待确认后定稿）*
+
+> **状态：待定。** 按[提案 §9](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md#9-分叉检测)，来自机主自身成员实例设备的冲突账本声明会暂停该机器在该工作区启动新输入，直到机主解决冲突。解决记录按 `(workspaceId, conflictSignerDeviceId, conflictPosition, localHead, claimedHead)` 持久化，使同一冲突永不再触发暂停（即便定时任务下次运行再次核验），而携带该冲突声明的输入仍保持永久拒绝。（若比对安全码发现处于错误分叉上的是*机器本身*，机主应重置/重新配对机器，而非签发解决。）
+
+**解决方式与认证备选方案：**
+
+- **备选 A — 经 RPC / `MachineFlock` 发送 ECDSA-P384 设备签名控制对象（推荐）：**
+  - 机主确认机器链路无误（例如比对安全码）后，由机主成员实例的一台活跃 `personal`（`kind = 0`）设备使用 **ECDSA-P384 设备签名**（`96 B`，§2.4）在暂定域 `lody-e2ee/fork-resolution/v1\0` 下签署 `ForkClaimResolutionV1` 元组，绑定 `(workspaceId, genesis, targetMachineDeviceId, resolverDeviceId, conflictSignerDeviceId, conflictPosition, localHead, claimedHead, requestId)`。
+  - 通过机器的 RPC / `MachineFlock` 控制通道投递（处于暂停态的机器仅放行这一类经机主认证的解除控制消息，同时仍校验账本新鲜度并验证 `resolverDeviceId` 为自身 `ownerMembershipId` 的活跃 `kind = 0` 个人设备）。
+  - *理由：* 同时支持远程/无头机器与本机，无需 SSH；与 §15 中其他运行期控制对象完全统一（均为 ECDSA-P384 设备签名）；托管后端无法伪造解除指令。
+- **备选 B — 复合控制签名（`ML-DSA-65 + ECDSA-P384`，§2.3）：**
+  - *取舍：* 解决对象本身具备后量子签名，但对一次不修改账本、不授予新权限且仍永久拒绝冲突输入的本地解除操作而言，增加约 3.4 KB 签名开销与 custody seed 访问并不划算。
+- **备选 C — 仅限本机同用户 OS 套接字命令（无 E2EE 签名、无新域串）：**
+  - *取舍：* 无需新增线格式，但无法用于没有 SSH 的远程/无头机器，也缺乏活跃 `personal` 设备批准恢复的密码学证据。
+
+**暂定注册位置（确认前暂不写入冻结表）：** 若确认采用备选 A，则在上方 **§15** 表新增 **分叉声明解决** 一行，并在 **§20** 的 **B 部分** 中紧跟 `lody-e2ee/machine-bootstrap/v2\0` 之后新增 `lody-e2ee/fork-resolution/v1\0`。
+
 ---
 
 ## 16. 远程机器配对命令与同机交接
@@ -899,6 +920,11 @@ SHA-256(utf8(JSON.stringify([
 - **`prepare` 请求**：`{ version: 2, type: "prepare", machineId, accountId, workspaceId, genesisHash(64 hex), approverDeviceId(64 hex), approverSigningPublicKey(194 hex), checkpointPosition(uint), checkpointHash(64 hex), membershipId(32 hex), pairingSessionId(32 hex) }`。不再携带 `genesisRecordHex`。
 - **`prepare` 响应**（亦作为 `RemoteMachineStatus` 的 `material`）：`{ ok: true, version: 2, type: "prepare", machineId, pairingSessionId(32 hex), deviceId(64 hex), possessionEvidenceHex(<= 32768 hex chars), credentialHash(64 hex), bindingSignature(192 hex), protection: "os-keystore" | "file" }`。批准设备从 `possessionEvidenceHex` 解出 `KeyBundle`，验证双签名与 `deviceId`，并计算 `possessionDigest`。
 - **`activate` 请求**：`{ version: 2, type: "activate", machineId, accountId, workspaceId, genesisHash(64 hex), approverDeviceId(64 hex), approverSigningPublicKey(194 hex), checkpointPosition(uint), checkpointHash(64 hex), pairingSessionId(32 hex), machineDeviceId(64 hex) }`。
+- **`activate` 的检查点字段规则及与远程机器配对（§16.1）的关系：**
+  - *两条独立传输路径：* 同机配对（§16.2）走本地套接字（`prepare` → `activate`）；远程机器配对（§16.1）走粘贴的 `RemoteMachineOffer` 命令，从不发送本地 `activate` 请求。
+  - *`activate` 中 `(checkpointPosition, checkpointHash)` 的取舍：* **（1）原样回显 `prepare` 的锚点并校验相等（推荐）** vs **（2）携带桌面端最新检查点作为参考提示、CLI 予以忽略**。方案（2）容易诱发实现失误：若 `prepare` 与 `activate` 之间恰好产生新检查点，CLI 误跳到新检查点会跳过自身的 `tag 4` 准入记录。
+  - *规范规则：* `prepare` 为该 `pairingSessionId` 固定 CLI 的加入锚点 `(checkpointPosition, checkpointHash)`（必然不晚于 `tag 4` 准入记录）。`activate` 必须原样回显 `prepare` 的 `(checkpointPosition, checkpointHash)`（与其回显 `genesisHash`、`approverDeviceId`、`approverSigningPublicKey`、`pairingSessionId` 一致）。CLI 必须校验 `activate.checkpointPosition == prepared.checkpointPosition` 且 `activate.checkpointHash == prepared.checkpointHash`（不一致即拒绝），并始终从该 `prepare` 锚点重放至自身 `tag 4` 准入记录。
+  - *与 §16.1 的统一不变量：* 无论同机配对（§16.2）还是远程机器配对（§16.1），机器始终保留配对初始步骤的锚点（同机为 `prepare`，远程为第一条 `RemoteMachineOffer` 命令——即便配对中断后由同一成员的另一台个人设备用更新的命令完成），在核验自身 `tag 4` 准入记录前绝不把加入锚点推进到准入之后。
 
 ---
 

@@ -1,7 +1,7 @@
 # Checkpoint joins (formerly snapshot-first workspace invitations)
 
-Status: approved · checkpoint joins replace endorser-signed snapshots ([proposal](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)) · [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
-Previously approved revision: [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md)
+Status: draft · checkpoint joins replace endorser-signed snapshots ([proposal](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)); this revision adds the `cloud-api` snapshot read interface and authorization rules
+Previously approved revision: [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
 Translation: current
 
 [中文](snapshot-join.zh.md)
@@ -61,7 +61,126 @@ digest, a missing or extra checkpoint, a missing record or a wrong parent fails
 without advancing durable state. A normal join verifies one snapshot and at most
 128 records; an old link or a delayed pickup pages through archived records. The
 client bounds each download before it can verify it: by the authenticated
-position, or by its own download budget on an email invitation's first use.
+position (`(p + 1) * 4,096 B`), or by the fixed local download budget on an email
+invitation's first use (`32 MiB` snapshot + at most `128` suffix records / `8 MiB`;
+see [formats-v1 §7.2](formats-v1.md#72-chunking--2-mib)).
+
+## Snapshot read interface (`cloud-api`)
+
+This section fixes the hosted read interface for checkpoint snapshots and
+position-based ledger paging, aligned with [formats-v1 §7.2](formats-v1.md#72-chunking--2-mib).
+
+### Addressing: by `stateDigest` vs by `checkpointPosition`
+
+- **Alternative A (by `checkpointPosition` only):** Simple key, but couples object
+  lookup to a positional locator rather than the cryptographic digest committed by
+  the `tag 13` checkpoint record and complicates immutable caching.
+- **Alternative B (by `stateDigest` — Recommended):** Clients address both the
+  manifest and its chunks by `(workspaceId, stateDigest)` (`64` lowercase hex chars).
+  *Rationale:* matches the proposal's content-addressed model, uniquely identifies
+  immutable archived snapshots across retries and hot-segment rotation, enables
+  safe object-storage caching, and supports future snapshot transports without
+  changing the lookup key. To discover `stateDigest`, a joining device first reads
+  the `tag 13` checkpoint record at `checkpointPosition` via `history` (`fromIndex`),
+  verifies `recordHash == checkpointHash` (when anchored), and extracts `stateDigest`
+  from that record.
+
+### `cloud-api` DTO shapes (`packages/cloud-api`)
+
+1. **Position-based ledger paging (`e2eeWorkspaces.history`):** Extend
+   `E2eeWorkspaceHistoryRequest` with:
+   ```ts
+   fromIndex?: number; // zero-based non-negative safe integer; mutually exclusive with cursor and after
+   limit?: number;     // optional record count cap (1..129), still bounded by the 8 MiB page budget
+   ```
+   - The server returns contiguous raw records starting at `startIndex === fromIndex`,
+     spanning archived cold segments and the hot segment transparently, capped at
+     `<= 8 MiB` (`8,388,608 B`) per page.
+   - `E2eeWorkspaceHistoryPage` is unchanged (`workspaceId`, `genesisHash`,
+     `checkpoint`, `startIndex`, `recordsHex`, `position`, `nextCursor`). Clients
+     still verify `startIndex == expectedNextPosition`, `previousHash == expectedHead`,
+     and exact checkpoint cadence (`position % 129 === 0` iff `tag 13`).
+
+2. **Snapshot manifest (`e2eeWorkspaces.snapshotManifest`):**
+   ```ts
+   export type E2eeSnapshotManifestRequest = {
+     workspaceId: string;
+     /** 64 lowercase hex chars (32 B stateDigest from the tag 13 checkpoint record). */
+     stateDigest: string;
+     cliToken?: string;
+     credential?: string;
+   };
+
+   export type E2eeSnapshotManifestReply = {
+     workspaceId: string;
+     genesisHash: string;         // 64 lowercase hex chars
+     stateDigest: string;         // 64 lowercase hex chars (untrusted echo; verify against SnapshotManifestV7[1])
+     checkpointPosition: number;  // 129 * k (k >= 1); untrusted locator hint (verify against SnapshotV7[3] + 1)
+     /** Canonical CBOR SnapshotManifestV7 bytes, lowercase hex. */
+     manifestHex: string;
+   } | null;
+   ```
+
+3. **Snapshot chunk (`e2eeWorkspaces.snapshotChunk`):**
+   ```ts
+   export type E2eeSnapshotChunkRequest = {
+     workspaceId: string;
+     /** 64 lowercase hex chars (32 B stateDigest). */
+     stateDigest: string;
+     /** Zero-based chunk index (0 <= chunkIndex < totalChunks). */
+     chunkIndex: number;
+     cliToken?: string;
+     credential?: string;
+   };
+
+   export type E2eeSnapshotChunkReply = {
+     workspaceId: string;
+     stateDigest: string;         // 64 lowercase hex chars
+     chunkIndex: number;
+     totalChunks: number;         // untrusted hint; verify against SnapshotManifestV7
+     /** Standard RFC 4648 base64 of raw chunk bytes (<= 2,097,152 B). */
+     chunkBase64: string;
+   } | null;
+   ```
+   *(Encoding trade-off: `manifestHex` uses lowercase hex consistent with `recordsHex`
+   and `frameHex` because manifests are tiny — `<= 576 B` under the email budget;
+   `chunkBase64` uses standard RFC 4648 base64 instead of hex to cut 2 MiB chunk
+   wire overhead from 4.0 MiB to ~2.80 MiB while staying on the same `cloud-api`
+   RPC transport.)*
+
+4. **Client verification sequence (aligned with `formats-v1` §7.2):**
+   - Fetch `snapshotManifest`, enforce the pre-decode manifest byte cap
+     `64 + ceil(B / 2,097,152) * 32` **before** CBOR decoding, check
+     `snapshotVersion` (`> 7 -> upgrade-required` halt), and require
+     `SnapshotManifestV7[1] == expectedStateDigest` and `0 < totalBytes <= B`.
+   - Fetch `snapshotChunk` for `chunkIndex = 0 .. totalChunks - 1` (resumably),
+     verifying exact decoded byte length and `chunkDigest[chunkIndex]` per
+     `formats-v1` §7.2 before retaining each chunk.
+   - Reassemble `snapshotBytes`, decode `SnapshotV7`, verify all §7.1 invariants
+     and recomputed `stateDigest == expectedStateDigest`, and only then atomically
+     persist the snapshot and join anchor.
+
+### Read authorization
+
+| Caller | `history` (`fromIndex`) | `snapshotManifest` / `snapshotChunk` | Rationale |
+| --- | --- | --- | --- |
+| **Active workspace member** (account session) & **active bound device** (`kind = 0` personal, `kind = 1` machine, via `credential` / `cliToken`) | Allowed | Allowed | Standard workspace participants catching up or joining an admitted device. |
+| **Revoked historically bound device** (proven registered by a genuine ledger) | Allowed | Allowed | Narrow control-plane read so the device can observe its removal (no content, mailbox, epoch-key, write, or snapshot-upload access). |
+| **Recovery device `R`** (`kind = 2`, `R`-only credential) | Allowed | **Denied** | `R` always replays from genesis via paged `history` (`fromIndex = 0`) and never joins from a checkpoint snapshot; denying snapshot reads enforces least privilege. |
+| **Unjoined invitee** (holding a link or email invite token before `tag 1` commits) | **Denied** | **Denied** | See trade-off below. |
+
+- **Unjoined invitees trade-off:**
+  - *Alternative (allow `inviteToken` to read the anchor snapshot before `tag 1`):*
+    Would let an invitee inspect the workspace before submitting a join request.
+  - *Decision (Deny — Recommended):* An unjoined invitee only uses
+    `preview({ token })` (to obtain the offer's `genesisHash`, `checkpointPosition`,
+    and `checkpointHash`) and `submit({ token, keyPackageHex })`. `SnapshotV7`
+    contains every member's `userId`, role, and every historical/active `machineId`;
+    exposing it before an Admin commits `tag 1` would leak the full workspace roster
+    to any unapproved party holding a forwarded link, and no protocol step requires
+    the snapshot before `tag 1` commits. Once `tag 1` commits, the invitee is an
+    active workspace member / bound device and reads the anchor snapshot and suffix
+    under standard member/device authentication.
 
 ## Durable reopening and revocation
 

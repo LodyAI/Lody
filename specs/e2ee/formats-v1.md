@@ -533,7 +533,11 @@ SnapshotV7 = [
   chunkDigest[i] = SHA-256("lody-e2ee/snapshot-chunk/v1\0" || u32be(i) || chunkBytes[i])
   ```
 - **Download budget enforcement (covering manifest and chunks)**:
-  1. Let `B` be the client's local download budget (at an authenticated position `p`: `(p + 1) * 4,096 B` upper bound, or local budget on unauthenticated email first-use). Derive `maxChunks = ceil(B / 2,097,152)` and cap the **manifest response itself** at `64 + maxChunks * 32` bytes before decoding.
+  1. Let `B` be the client's local download budget:
+     - At an **authenticated checkpoint position `p`** (account pairing, machine pairing, or link invitation): `B = (p + 1) * 4,096 B`.
+     - On **unauthenticated email-invitation first use**: `B = EMAIL_FIRST_USE_SNAPSHOT_BUDGET_BYTES = 33,554,432` (**32 MiB**, `maxChunks = 16`, manifest cap `64 + 16 * 32 = 576 B`), and the unauthenticated suffix download after the latest checkpoint is capped at **`<= 128` records and `<= 8 MiB`** (one hot segment). If a server-advertised snapshot exceeds `B`, fail closed with `snapshot-budget-exceeded` (never raise `B` from server headers) and direct the user to an out-of-band link invitation whose authenticated `checkpointPosition` unlocks `(p + 1) * 4,096 B`.
+     - *Budget trade-off (email first use):* **16 MiB** (`8` chunks) matches the planning budget but rejects legitimate maximal 4,096-device workspaces (~14 MiB active) after ~4 years of device rotation; **64 MiB** (`32` chunks) doubles unauthenticated mobile DoS memory pressure (~2–3× wire size during CBOR decode). **32 MiB (Recommended)** covers a maximal 4,096-device workspace plus >10 years of retired-device and epoch history (~18 MiB headroom) while keeping unauthenticated first-use downloads bounded on mobile devices.
+     - Derive `maxChunks = ceil(B / 2,097,152)` and cap the **manifest response itself** at `64 + maxChunks * 32` bytes before decoding. See [checkpoint joins](snapshot-join.md#snapshot-read-interface-cloud-api) for the `cloud-api` read DTOs (`fromIndex`, `snapshotManifest`, `snapshotChunk`).
   2. After decoding the manifest, if `snapshotVersion > 7`, fail immediately with `upgrade-required` (NOT `unknown-version`) and enter the §4.5 authorization halt (`snapshotVersion < 7` fails with `unknown-version`). Otherwise require `0 < totalBytes <= B`, `chunkSize == 2,097,152`, `totalChunks = ceil(totalBytes / 2,097,152)`, and `chunkDigests.length == totalChunks * 32`.
   3. As each chunk `i` arrives, require exact length (`2,097,152` for `i < totalChunks - 1`; `totalBytes - (totalChunks - 1) * 2,097,152` for `i == totalChunks - 1`), verify `chunkDigest[i]`, and track cumulative received bytes (never exceeding `totalBytes`).
   4. After all `totalChunks` chunks arrive (cumulative bytes `== totalBytes`), reassemble `snapshotBytes`, decode `SnapshotV7`, and atomically replace stored snapshot and anchor only after `stateDigest` matches.
@@ -849,6 +853,23 @@ All objects below use ECDSA-P384/SHA-384 low-S (`96 B`, `192` lowercase hex char
 
 *Unsigned items (not in the table above)*: `browser-custody/writer.ts`'s `lody-e2ee/client-writer/v1` is a Web Locks lock name only (never signed), and `lody-e2ee/machine-summary/v2\0` (§16.1) is a display-only SHA-256 confirmation fingerprint (never signed), matching the proposal revision (`1cb0fe609`).
 
+### 15.1 Fork-Claim Resolution *(Pending — awaiting owner confirmation)*
+
+> **Status: Pending.** Per [proposal §9](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#9-fork-detection), a conflicting ledger claim from a device of the machine owner's own membership halts the machine for that workspace until the owner resolves the conflict. The resolution records `(workspaceId, conflictSignerDeviceId, conflictPosition, localHead, claimedHead)` so that exact conflict never halts the machine again (even when a schedule re-checks it), while inputs carrying that conflict remain permanently refused. (If safety-code comparison shows the *machine* itself is on the wrong fork, the owner resets/re-pairs the machine instead of resolving.)
+
+**Alternatives for resolution mechanism and authentication:**
+
+- **Option A — ECDSA-P384 device-signed control object over RPC / `MachineFlock` (Recommended):**
+  - After confirming the machine's chain (e.g., via safety codes), an active `personal` (`kind = 0`) device of the machine owner's membership signs a `ForkClaimResolutionV1` tuple binding `(workspaceId, genesis, targetMachineDeviceId, resolverDeviceId, conflictSignerDeviceId, conflictPosition, localHead, claimedHead, requestId)` using its **ECDSA-P384 device signature** (`96 B`, §2.4) under tentative domain `lody-e2ee/fork-resolution/v1\0`.
+  - Delivered over the machine's RPC / `MachineFlock` control channel (the halted machine permits only this owner-authenticated control message to lift the halt, still enforcing ledger freshness and verifying `resolverDeviceId` is an active `kind = 0` personal device of its own `ownerMembershipId`).
+  - *Rationale:* Works for both remote/headless and local machines without SSH; uses the exact same ECDSA-P384 device signature as every other operational control object in §15; cryptographically prevents the hosted backend from forging an un-halt.
+- **Option B — Composite control signature (`ML-DSA-65 + ECDSA-P384`, §2.3):**
+  - *Trade-off:* Post-quantum signature on the resolution object, but adds ~3.4 KB overhead and custody-seed access for a local operational un-halt that grants no ledger authority and keeps conflicting inputs permanently refused.
+- **Option C — Local-only same-user OS socket command (unsigned, no new domain):**
+  - *Trade-off:* Zero new wire format, but fails on remote/headless machines without SSH and provides no cryptographic proof that an active `personal` device of the owner's membership approved resuming the machine.
+
+**Tentative registry placement (not frozen until confirmed):** If Option A is confirmed, add a **Fork-claim resolution** row to the **§15** table above and add `lody-e2ee/fork-resolution/v1\0` to **§20** under **Part B** immediately after `lody-e2ee/machine-bootstrap/v2\0`.
+
 ---
 
 ## 16. Remote Machine Pairing Commands and Same-Machine Handoff
@@ -900,6 +921,11 @@ Carried over the same-user local control socket (never through the server):
 - **`prepare` request**: `{ version: 2, type: "prepare", machineId, accountId, workspaceId, genesisHash(64 hex), approverDeviceId(64 hex), approverSigningPublicKey(194 hex), checkpointPosition(uint), checkpointHash(64 hex), membershipId(32 hex), pairingSessionId(32 hex) }`. Drops `genesisRecordHex`.
 - **`prepare` response** (also used as `material` in `RemoteMachineStatus`): `{ ok: true, version: 2, type: "prepare", machineId, pairingSessionId(32 hex), deviceId(64 hex), possessionEvidenceHex(<= 32768 hex chars), credentialHash(64 hex), bindingSignature(192 hex), protection: "os-keystore" | "file" }`. The approving device extracts `KeyBundle` from `possessionEvidenceHex`, verifies both evidence signatures and `deviceId`, and computes `possessionDigest`.
 - **`activate` request**: `{ version: 2, type: "activate", machineId, accountId, workspaceId, genesisHash(64 hex), approverDeviceId(64 hex), approverSigningPublicKey(194 hex), checkpointPosition(uint), checkpointHash(64 hex), pairingSessionId(32 hex), machineDeviceId(64 hex) }`.
+- **Anchor rule for `activate`'s checkpoint fields and relationship to remote machine pairing (§16.1):**
+  - *Distinct transport paths:* Same-machine pairing (§16.2) uses the local socket (`prepare` → `activate`); remote machine pairing (§16.1) uses pasted `RemoteMachineOffer` commands and never sends a local `activate` request.
+  - *Trade-off for `activate`'s `(checkpointPosition, checkpointHash)`:* **(1) Echo `prepare`'s anchor and verify equality (Recommended)** vs **(2) Carry the desktop's latest checkpoint as an advisory hint that the CLI ignores**. Option (2) invites an implementation bug where a CLI jumps past its own `tag 4` admission record if a checkpoint landed between `prepare` and `activate`.
+  - *Normative rule:* `prepare` pins the CLI's join anchor `(checkpointPosition, checkpointHash)` for `pairingSessionId` (guaranteed at or before `tag 4` admission). `activate` MUST echo that exact `(checkpointPosition, checkpointHash)` (consistent with its other echoed binding fields `genesisHash`, `approverDeviceId`, `approverSigningPublicKey`, and `pairingSessionId`). The CLI MUST verify `activate.checkpointPosition == prepared.checkpointPosition` and `activate.checkpointHash == prepared.checkpointHash` (rejecting mismatches) and replay from that pinned `prepare` anchor to its own `tag 4` admission.
+  - *Unified invariant with §16.1:* Across both same-machine (§16.2) and remote (§16.1) pairing, the machine ALWAYS retains the anchor from the pairing's initial step (`prepare` for same-machine; the first `RemoteMachineOffer` command for remote, even when another personal device of the same member finishes an interrupted pairing with a newer command) and never advances its join anchor past its `tag 4` admission before verifying it.
 
 ---
 
