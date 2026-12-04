@@ -94,7 +94,6 @@ describe('git-host normalization and remote matching', () => {
       repoPath: 'eng/app',
     });
 
-    // Built-in github.com & gitlab.com + gitlab hostname heuristic still work with no instances.
     expect(resolveRemoteRepoFromUrl('git@github.com:LodyAI/lody.git')).toEqual({
       provider: 'github',
       baseUrl: DEFAULT_GITHUB_BASE_URL,
@@ -111,7 +110,6 @@ describe('git-host normalization and remote matching', () => {
       repoPath: 'a/b/c',
     });
 
-    // Unconfigured non-gitlab hostname returns null and surfaces unmatched host hint.
     expect(resolveRemoteRepoFromUrl('git@code.private.local:org/app.git')).toBeNull();
     expect(extractUnmatchedRemoteHost('git@code.private.local:org/app.git')).toBe(
       'code.private.local'
@@ -131,7 +129,6 @@ describe('git-host normalization and remote matching', () => {
       repoPath: 'org/sub/repo',
     });
 
-    // GitHub strictly requires two path segments.
     expect(
       normalizeRemoteRepoRef({
         provider: 'github',

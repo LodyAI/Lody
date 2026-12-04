@@ -1035,7 +1035,12 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
                 {isMobile ? <span>{relativeTime}</span> : null}
                 {showMergeablePill ? <SessionMergeablePill /> : null}
                 {showPr ? (
-                  <SessionPrIcon compact prStatus={prStatus} prCiState={item.prCiState} />
+                  <SessionPrIcon
+                    compact
+                    prStatus={prStatus}
+                    prCiState={item.prCiState}
+                    prUrl={item.prUrl}
+                  />
                 ) : null}
                 {item.sharing ? <SessionSharingIndicator state={item.sharing} /> : null}
               </span>

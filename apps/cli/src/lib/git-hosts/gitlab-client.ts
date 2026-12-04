@@ -477,10 +477,46 @@ export class GitLabClient {
     signal?: AbortSignal;
   }): Promise<GitLabConnectionTestResult> {
     if (!args.token) {
-      return {
-        status: 'unauthenticated',
-        error: 'No GitLab credential available for this instance.',
-      };
+      try {
+        const versionRes = await this.request(
+          args.instance,
+          `${args.instance.baseUrl}/api/v4/version`,
+          {
+            method: 'GET',
+            headers: { Accept: 'application/json' },
+            signal: args.signal,
+          }
+        );
+        if (versionRes.ok) {
+          const versionData = (await versionRes.json().catch(() => null)) as {
+            version?: unknown;
+          } | null;
+          const serverVersion =
+            typeof versionData?.version === 'string' && versionData.version.trim()
+              ? versionData.version.trim()
+              : undefined;
+          return {
+            status: 'unauthenticated',
+            ...(serverVersion ? { serverVersion } : {}),
+            error: 'No GitLab credential available for this instance.',
+          };
+        }
+        if (versionRes.status === 401 || versionRes.status === 403) {
+          return {
+            status: 'unauthenticated',
+            error: 'GitLab requires a personal access token for this instance.',
+          };
+        }
+        return {
+          status: 'unreachable',
+          error: `Endpoint returned HTTP ${versionRes.status}.`,
+        };
+      } catch (error) {
+        return {
+          status: 'unreachable',
+          error: formatErrorMessage(error),
+        };
+      }
     }
 
     const headers = {

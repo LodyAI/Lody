@@ -1134,7 +1134,12 @@ export function ContextChip({
   const fallbackPrMarker = leadLinkItem ? (
     <>
       {leadLinkItem.kind === 'associated' ? (
-        <SessionPrIcon prStatus={leadLinkItem.view.status} prCiState={leadLinkItem.view.ci} />
+        <SessionPrIcon
+          prStatus={leadLinkItem.view.status}
+          prCiState={leadLinkItem.view.ci}
+          provider={leadLinkItem.view.provider}
+          prUrl={leadLinkItem.url}
+        />
       ) : leadLinkItem.reason === 'checking' ? (
         <CircleDashed {...stylex.props(themeStyles.glyph)} aria-hidden="true" />
       ) : (
@@ -1159,7 +1164,12 @@ export function ContextChip({
   ) : null;
   const prMarker = (
     <>
-      <SessionPrIcon prStatus={status ?? 'open'} prCiState={prCiState} />
+      <SessionPrIcon
+        prStatus={status ?? 'open'}
+        prCiState={prCiState}
+        provider={prProvider}
+        prUrl={pr?.url}
+      />
       {value ? <span {...stylex.props(themeStyles.layout)}>{value}</span> : null}
     </>
   );
@@ -1364,7 +1374,12 @@ function PrHistoryControl({
                   : undefined;
               const content = (
                 <>
-                  <SessionPrIcon prStatus={view.status} prCiState={view.ci} />
+                  <SessionPrIcon
+                    prStatus={view.status}
+                    prCiState={view.ci}
+                    provider={view.provider}
+                    prUrl={view.url}
+                  />
                   <span {...stylex.props(prHistoryStyles.number)}>
                     {view.number != null
                       ? formatPullRequestNumber(view.provider ?? 'github', view.number)

@@ -1556,7 +1556,12 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
                     atEnd={!showPr && !snoozeCountdown}
                   />
                   {showPr ? (
-                    <SessionPrIcon compact prStatus={prStatus} prCiState={item.prCiState} />
+                    <SessionPrIcon
+                      compact
+                      prStatus={prStatus}
+                      prCiState={item.prCiState}
+                      prUrl={item.prUrl}
+                    />
                   ) : null}
                   {/* The wake-up countdown sits at the far right in a neutral
                       chip: it is recurring meta, not an alert, so it keeps the

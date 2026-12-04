@@ -1466,7 +1466,7 @@ function ProjectSettingsDesktop({
         {/* Once GitHub repositories are listed, their section's own button leads
             to the connection, so the row would only repeat it. */}
         {githubSubpage.length > 0 && githubSections.length === 0 ? (
-          <CompactSection title={t('chat.contextSwitch.github', 'GitHub')}>
+          <CompactSection title={t('settings.subpages.gitIntegrations', 'Git integrations')}>
             <SettingsSubpageRow tabId="github" />
           </CompactSection>
         ) : null}

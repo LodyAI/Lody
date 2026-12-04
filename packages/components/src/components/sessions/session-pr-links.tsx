@@ -16,6 +16,7 @@ import { toast } from '@/lib/toast';
 import { writeTextToClipboard } from '@/lib/clipboard';
 import { openExternalUrl } from '@/lib/native-browser';
 import { SessionPrIcon } from '@/components/sidebar-row-shared';
+import { getGitHostPresentation } from '@/lib/git-host-presentation';
 
 type MetaWrite = (patch: Record<string, unknown>) => Promise<void>;
 
@@ -153,6 +154,7 @@ export function SessionPullRequestLinksPanel({
                 unsupported: reasonText.unsupported,
               }
             : reasonText;
+          const presentation = getGitHostPresentation(provider);
           return (
             <li key={item.url} {...stylex.props(styles.row)}>
               <button
@@ -162,7 +164,12 @@ export function SessionPullRequestLinksPanel({
                 {...stylex.props(styles.open)}
               >
                 {item.kind === 'associated' ? (
-                  <SessionPrIcon prStatus={item.view.status} prCiState={item.view.ci} />
+                  <SessionPrIcon
+                    prStatus={item.view.status}
+                    prCiState={item.view.ci}
+                    provider={provider}
+                    prUrl={item.url}
+                  />
                 ) : item.reason === 'checking' ? (
                   <CircleDashed {...stylex.props(styles.glyph)} aria-hidden="true" />
                 ) : (
@@ -201,9 +208,7 @@ export function SessionPullRequestLinksPanel({
                 </Menu.Trigger>
                 <Menu.Content align="end">
                   <Menu.Item icon={ExternalLink} onClick={() => void openExternalUrl(item.url)}>
-                    {isGitLab
-                      ? t('sessions.prTab.openOnGitLab', 'Open on GitLab')
-                      : t('sessions.prTab.openOnGitHub', 'Open on GitHub')}
+                    {t(presentation.openExternalLabelKey, presentation.openExternalLabelFallback)}
                   </Menu.Item>
                   <Menu.Item
                     icon={Copy}

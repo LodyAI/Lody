@@ -13,6 +13,7 @@ import {
   mapGitLabMergeState,
   mapGitLabPipelineStatus,
   parseGlabConfigYaml,
+  parseSshConfigHosts,
 } from './index';
 
 const tempDirs: string[] = [];
@@ -544,5 +545,117 @@ hosts:
     expect(removeRes.ok).toBe(true);
     expect(removeRes.removed).toBe(true);
     expect(removeRes.hosts?.map((h) => h.id)).not.toContain('gitlab:git.corp.internal:8443/gitlab');
+  });
+
+  it('auto-discovers self-hosted GitLab hosts from local projects, SSH aliases, glab, and env', async () => {
+    const sshEntries = parseSshConfigHosts(`
+      Host *
+        AddKeysToAgent yes
+      Host corp-gl corp-gitlab
+        HostName git.corp.internal
+        IdentityFile ~/.ssh/id_secret
+      Host gitlab-staging
+        HostName staging.gitlab.internal
+    `);
+    expect(sshEntries).toEqual([
+      { alias: 'corp-gl', hostName: 'git.corp.internal' },
+      { alias: 'corp-gitlab', hostName: 'git.corp.internal' },
+      { alias: 'gitlab-staging', hostName: 'staging.gitlab.internal' },
+    ]);
+
+    const dataDir = createTempDir();
+    const service = new GitHostService({
+      dataDir,
+      env: { GITLAB_HOST: 'https://gl-env.internal', GITLAB_TOKEN: 'glpat-env-secret' },
+      glabDiscovery: {
+        readFileText: () => `
+hosts:
+  code.corp.local/gitlab:
+    api_protocol: https
+    token: glpat-glab-secret
+`,
+      },
+      discovery: {
+        readSshConfigText: () => `
+Host corp-gl
+  HostName git.corp.internal
+`,
+        readRemoteUrls: async (rootPath) => {
+          if (rootPath === '/repos/backend') return ['git@corp-gl:org/backend.git'];
+          if (rootPath === '/repos/web') return ['https://self-signed.internal/team/web.git'];
+          if (rootPath === '/repos/gh') return ['git@github.com:LodyAI/Lody.git'];
+          return [];
+        },
+      },
+      client: {
+        fetchImpl: (async (url: string | URL | Request) => {
+          const href = String(url);
+          if (href.startsWith('https://code.corp.local/gitlab/api/v4/version')) {
+            return new Response(JSON.stringify({ version: '17.9.0-ee' }), { status: 200 });
+          }
+          if (href.startsWith('https://code.corp.local/gitlab/api/v4/user')) {
+            return new Response(JSON.stringify({ id: 3, username: 'ops' }), { status: 200 });
+          }
+          if (href.startsWith('https://code.corp.local/gitlab/api/graphql')) {
+            return new Response(JSON.stringify({ data: { __typename: 'Query' } }), { status: 200 });
+          }
+          if (href.startsWith('https://git.corp.internal/api/v4/version')) {
+            return new Response(JSON.stringify({ message: '401 Unauthorized' }), { status: 401 });
+          }
+          if (href.startsWith('https://self-signed.internal/')) {
+            throw new Error('SELF_SIGNED_CERT_IN_CHAIN');
+          }
+          if (href.startsWith('https://gl-env.internal/api/v4/version')) {
+            return new Response(JSON.stringify({ version: '16.11.2' }), { status: 200 });
+          }
+          if (href.startsWith('https://gl-env.internal/api/v4/user')) {
+            return new Response(JSON.stringify({ id: 5, username: 'ci' }), { status: 200 });
+          }
+          if (href.startsWith('https://gl-env.internal/api/graphql')) {
+            return new Response(JSON.stringify({ data: { __typename: 'Query' } }), { status: 200 });
+          }
+          return new Response('', { status: 404 });
+        }) as typeof fetch,
+      },
+    });
+
+    const result = await handleMachineGitHostControl({ action: 'discover', probe: true }, service, {
+      listLocalProjects: async () => [
+        { name: 'backend', rootPath: '/repos/backend' },
+        { name: 'web', rootPath: '/repos/web' },
+        { name: 'gh', rootPath: '/repos/gh' },
+      ],
+    });
+
+    expect(result.error).toBeUndefined();
+    expect(result.ok).toBe(true);
+    const byUrl = new Map((result.discovered ?? []).map((item) => [item.baseUrl, item]));
+    expect(byUrl.has('https://github.com')).toBe(false);
+    expect(byUrl.get('https://code.corp.local/gitlab')).toMatchObject({
+      probeStatus: 'gitlab-ready',
+      hasCredential: true,
+      account: 'ops',
+      serverVersion: '17.9.0-ee',
+      sources: ['glab'],
+      alreadyConfigured: false,
+    });
+    expect(byUrl.get('https://git.corp.internal')).toMatchObject({
+      probeStatus: 'gitlab-auth-required',
+      sshHosts: ['corp-gl'],
+      projectNames: ['backend'],
+      alreadyConfigured: false,
+    });
+    expect(byUrl.get('https://self-signed.internal')).toMatchObject({
+      probeStatus: 'tls-error',
+      projectNames: ['web'],
+      alreadyConfigured: false,
+    });
+    expect(byUrl.get('https://gl-env.internal')).toMatchObject({
+      probeStatus: 'gitlab-ready',
+      hasCredential: true,
+      sources: ['env'],
+      account: 'ci',
+    });
+    expect(JSON.stringify(result)).not.toContain('glpat-');
   });
 });

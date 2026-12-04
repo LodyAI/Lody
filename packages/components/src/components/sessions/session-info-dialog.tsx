@@ -20,7 +20,7 @@ import {
   getSessionSharingLabel,
   type SessionSharingTranslator,
 } from '@/components/session-sharing';
-import { PR_STATUS_META } from './pull-request-badge';
+import { resolveGitHostPresentationFromUrl } from '@/lib/git-host-presentation';
 
 /**
  * Owner-transfer state for the session info dialog. Only resolved on
@@ -40,6 +40,7 @@ export type SessionOwnerMenuState = {
 export type SessionInfoPullRequest = {
   number: number | null;
   status: PrStatus;
+  url?: string;
   onOpen: () => void;
 };
 
@@ -154,7 +155,9 @@ export function SessionInfoDialog({
 
   const showBaseBranch = Boolean(baseBranch && baseBranch !== currentBranch);
   const branch = currentBranch || baseBranch || '';
-  const prMeta = pullRequest ? (PR_STATUS_META[pullRequest.status] ?? PR_STATUS_META.open) : null;
+  const prMeta = pullRequest
+    ? resolveGitHostPresentationFromUrl(pullRequest.url).getStatusVisual(pullRequest.status)
+    : null;
   const ownerMember = owner?.members.find((member) => member.userId === owner.ownerUserId);
 
   return (

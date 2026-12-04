@@ -280,7 +280,6 @@ function matchRemoteAgainstInstance(
       parsed.hostname === base.hostname ||
       (instance.sshHosts?.some((entry) => matchesSshHostEntry(parsed, entry)) ?? false);
     if (!sshMatch) return null;
-    // Subpath-hosted GitLab SSH remotes usually omit the web subpath, but strip it if present.
     candidatePath =
       base.basePath && parsed.path.toLowerCase().startsWith(`${base.basePath.toLowerCase()}/`)
         ? parsed.path.slice(base.basePath.length + 1)
@@ -307,13 +306,6 @@ function looksLikeGitLabHostname(hostname: string): boolean {
   return hostname.split('.').includes('gitlab');
 }
 
-/**
- * Resolve a Git remote URL into a canonical `RemoteRepoRef`.
- *
- * Explicit `instances` take precedence (ordered longest basePath first so
- * subpath-mounted self-hosted instances beat bare origins), followed by
- * built-in `github.com`, `gitlab.com`, and `*.gitlab.*` heuristics.
- */
 export function resolveRemoteRepoFromUrl(
   remoteUrl: string,
   instances: readonly GitHostInstanceDescriptor[] = []
@@ -357,10 +349,6 @@ export function resolveRemoteRepoFromUrl(
   return null;
 }
 
-/**
- * Extract the host/origin hint of a remote URL that did not match any known
- * Git host instance, so UI can offer one-click self-hosted GitLab setup.
- */
 export function extractUnmatchedRemoteHost(remoteUrl: string): string | null {
   const parsed = parseGitRemoteUrl(remoteUrl);
   if (!parsed) return null;
@@ -438,11 +426,46 @@ export const GitHostUpsertInputSchema = z
     authMode: GitHostAuthModeSchema.optional(),
     envVar: z.string().trim().min(1).max(128).optional(),
     tls: GitHostTlsConfigSchema.nullable().optional(),
-    /** Write-only PAT. Omit to preserve existing token; null clears saved PAT. */
     token: z.string().max(4096).nullable().optional(),
   })
   .strict();
 export type GitHostUpsertInput = z.infer<typeof GitHostUpsertInputSchema>;
+
+export const DiscoveredGitHostSourceSchema = z.enum([
+  'local-project',
+  'glab',
+  'ssh-config',
+  'env',
+]);
+export type DiscoveredGitHostSource = z.infer<typeof DiscoveredGitHostSourceSchema>;
+
+export const DiscoveredGitHostProbeStatusSchema = z.enum([
+  'gitlab-ready',
+  'gitlab-auth-required',
+  'tls-error',
+  'unreachable',
+  'unprobed',
+]);
+export type DiscoveredGitHostProbeStatus = z.infer<typeof DiscoveredGitHostProbeStatusSchema>;
+
+export const DiscoveredGitHostCandidateSchema = z
+  .object({
+    id: z.string().trim().min(1).max(256),
+    kind: ConfigurableGitHostKindSchema,
+    baseUrl: z.string().trim().min(1).max(1024),
+    displayName: z.string().trim().min(1).max(256).optional(),
+    sshHosts: z.array(z.string().trim().min(1).max(256)).max(32),
+    sources: z.array(DiscoveredGitHostSourceSchema).min(1).max(8),
+    projectNames: z.array(z.string().trim().min(1).max(256)).max(32),
+    hasCredential: z.boolean(),
+    probeStatus: DiscoveredGitHostProbeStatusSchema,
+    account: z.string().trim().min(1).max(256).optional(),
+    serverVersion: z.string().trim().min(1).max(128).optional(),
+    error: z.string().trim().min(1).max(1024).optional(),
+    alreadyConfigured: z.boolean(),
+  })
+  .strict();
+export type DiscoveredGitHostCandidate = z.infer<typeof DiscoveredGitHostCandidateSchema>;
 
 export const MachineGitHostControlOperationSchema = z.discriminatedUnion('action', [
   z
@@ -450,6 +473,12 @@ export const MachineGitHostControlOperationSchema = z.discriminatedUnion('action
       action: z.literal('list'),
       probe: z.boolean().optional(),
       forceRefresh: z.boolean().optional(),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal('discover'),
+      probe: z.boolean().optional(),
     })
     .strict(),
   z
@@ -479,6 +508,7 @@ export const MachineGitHostControlResultSchema = z
     type: z.literal('machine/git-host-control'),
     ok: z.boolean(),
     hosts: z.array(MachineGitHostSummarySchema).optional(),
+    discovered: z.array(DiscoveredGitHostCandidateSchema).optional(),
     host: MachineGitHostSummarySchema.optional(),
     removed: z.boolean().optional(),
     testResult: GitHostConnectionTestResultSchema.optional(),

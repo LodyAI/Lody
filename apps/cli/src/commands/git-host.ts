@@ -214,6 +214,43 @@ gitHostCommand
   });
 
 gitHostCommand
+  .command('discover')
+  .description('Discover self-hosted GitLab candidates from glab CLI, SSH config, and environment')
+  .option('--no-probe', 'Skip live connectivity probes')
+  .option('--json', 'Output as JSON')
+  .action(async (options: { probe?: boolean; json?: boolean }) => {
+    const result = await handleMachineGitHostControl({
+      action: 'discover',
+      probe: options.probe !== false,
+    });
+    if (!result.ok) {
+      console.error(result.error ?? 'Failed to discover Git hosts.');
+      process.exitCode = 1;
+      return;
+    }
+    const discovered = result.discovered ?? [];
+    if (options.json) {
+      console.log(JSON.stringify(discovered, null, 2));
+      return;
+    }
+    if (discovered.length === 0) {
+      console.log('No self-hosted GitLab candidates discovered.');
+      return;
+    }
+    for (const item of discovered) {
+      const parts = [
+        item.baseUrl,
+        `probe=${item.probeStatus}`,
+        `sources=${item.sources.join(',')}`,
+        item.sshHosts.length ? `ssh=${item.sshHosts.join(',')}` : null,
+        item.serverVersion ? `version=${item.serverVersion}` : null,
+        item.alreadyConfigured ? '[configured]' : null,
+      ].filter(Boolean);
+      console.log(parts.join('  '));
+    }
+  });
+
+gitHostCommand
   .command('remove <instanceId>')
   .description('Remove a manually configured Git host instance and its stored token')
   .option('--json', 'Output as JSON')

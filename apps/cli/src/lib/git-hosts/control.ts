@@ -5,6 +5,7 @@ import {
   type MachineGitHostControlResult,
 } from '@lody/shared';
 import { formatErrorMessage } from '@/utils/format-error';
+import type { LocalProjectDiscoveryHint } from './discovery';
 import { getDefaultGitHostService, type GitHostService } from './index';
 import type { GitLabConnectionTestResult } from './gitlab-client';
 
@@ -19,13 +20,18 @@ function toRpcTestResult(result: GitLabConnectionTestResult): GitHostConnectionT
   };
 }
 
+export type MachineGitHostControlContext = {
+  listLocalProjects?: () => Promise<LocalProjectDiscoveryHint[]>;
+};
+
 /**
  * Execute a validated `machine/git-host-control` operation against the
  * machine-local `GitHostService`. Tokens are write-only and never echoed.
  */
 export async function handleMachineGitHostControl(
   operation: MachineGitHostControlOperation,
-  service: GitHostService = getDefaultGitHostService()
+  service: GitHostService = getDefaultGitHostService(),
+  context?: MachineGitHostControlContext
 ): Promise<MachineGitHostControlResult> {
   try {
     switch (operation.action) {
@@ -37,6 +43,22 @@ export async function handleMachineGitHostControl(
         return {
           type: 'machine/git-host-control',
           ok: true,
+          hosts,
+        };
+      }
+      case 'discover': {
+        const localProjects = (await context?.listLocalProjects?.().catch(() => [])) ?? [];
+        const [discovered, hosts] = await Promise.all([
+          service.discoverHosts({
+            localProjects,
+            probe: operation.probe,
+          }),
+          service.listSummaries(),
+        ]);
+        return {
+          type: 'machine/git-host-control',
+          ok: true,
+          discovered,
           hosts,
         };
       }

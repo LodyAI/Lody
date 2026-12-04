@@ -2,11 +2,17 @@ import {
   DEFAULT_GITLAB_BASE_URL,
   deriveGitHostInstanceId,
   normalizeGitHostBaseUrl,
+  type DiscoveredGitHostCandidate,
   type GitHostInstanceConfig,
   type GitHostInstanceDescriptor,
   type MachineGitHostSummary,
 } from '@lody/shared';
 import type { Logger } from '@/utils/logger';
+import {
+  discoverGitLabHostCandidates,
+  type GitHostDiscoveryDeps,
+  type LocalProjectDiscoveryHint,
+} from './discovery';
 import { GlabDiscovery, type GlabDiscoveryDeps } from './glab-discovery';
 import {
   GitHostInstanceStore,
@@ -20,6 +26,7 @@ import {
 } from './gitlab-client';
 import { GitLabCredentialResolver } from './gitlab-credential-resolver';
 
+export * from './discovery';
 export * from './glab-discovery';
 export * from './instance-store';
 export * from './gitlab-client';
@@ -34,6 +41,7 @@ export type GitHostServiceDeps = {
   logger?: Logger;
   nowMs?: () => number;
   glabDiscovery?: GlabDiscoveryDeps;
+  discovery?: GitHostDiscoveryDeps;
   client?: GitLabClientDeps;
   store?: GitHostInstanceStoreDeps;
 };
@@ -47,19 +55,24 @@ export class GitHostService {
   readonly store: GitHostInstanceStore;
   readonly client: GitLabClient;
   readonly gitlabCredentials: GitLabCredentialResolver;
+  private readonly glabDiscovery: GlabDiscovery;
+  private readonly discoveryDeps?: GitHostDiscoveryDeps;
+  private readonly env?: NodeJS.ProcessEnv;
   private readonly nowMs: () => number;
   private readonly probes = new Map<string, CachedProbe>();
 
   constructor(deps: GitHostServiceDeps = {}) {
     this.nowMs = deps.nowMs ?? (() => Date.now());
-    const glabDiscovery = new GlabDiscovery({
+    this.env = deps.env;
+    this.discoveryDeps = deps.discovery;
+    this.glabDiscovery = new GlabDiscovery({
       ...(deps.env ? { env: deps.env } : {}),
       ...(deps.nowMs ? { nowMs: deps.nowMs } : {}),
       ...deps.glabDiscovery,
     });
     this.store = new GitHostInstanceStore({
       ...(deps.dataDir ? { dataDir: deps.dataDir } : {}),
-      glabDiscovery,
+      glabDiscovery: this.glabDiscovery,
       ...deps.store,
     });
     this.client = new GitLabClient({
@@ -196,6 +209,24 @@ export class GitHostService {
     this.gitlabCredentials.invalidate(instanceId);
     this.probes.delete(instanceId);
     return removed;
+  }
+
+  async discoverHosts(options?: {
+    localProjects?: readonly LocalProjectDiscoveryHint[];
+    probe?: boolean;
+  }): Promise<DiscoveredGitHostCandidate[]> {
+    return await discoverGitLabHostCandidates({
+      store: this.store,
+      glabDiscovery: this.glabDiscovery,
+      client: this.client,
+      credentials: this.gitlabCredentials,
+      localProjects: options?.localProjects,
+      probe: options?.probe,
+      deps: {
+        ...(this.env ? { env: this.env } : {}),
+        ...this.discoveryDeps,
+      },
+    });
   }
 
   async dispose(): Promise<void> {

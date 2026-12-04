@@ -4289,7 +4289,10 @@ export class MessageHandler {
               },
         controlGitHost: this.encryptedAttachments
           ? undefined
-          : async (operation) => await handleMachineGitHostControl(operation),
+          : async (operation) =>
+              await handleMachineGitHostControl(operation, undefined, {
+                listLocalProjects: () => this.listRegisteredLocalProjectsForGitHostDiscovery(),
+              }),
         getMachineStatus: async (args) =>
           await this.readMachineStatus({
             type: 'machine/status',
@@ -9107,7 +9110,9 @@ export class MessageHandler {
       case 'machine/memory':
         return await handleMemoryProviderRequest(request.params);
       case 'machine/git-host-control':
-        return await handleMachineGitHostControl(request.params);
+        return await handleMachineGitHostControl(request.params, undefined, {
+          listLocalProjects: () => this.listRegisteredLocalProjectsForGitHostDiscovery(),
+        });
       case 'machine/pi-extensions':
         return await this.executionService.listMachinePiExtensions(
           request.params.configId as AgentConfigId | undefined
@@ -12792,6 +12797,25 @@ export class MessageHandler {
         formatErrorMessage(error)
       );
     }
+  }
+
+  private async listRegisteredLocalProjectsForGitHostDiscovery(): Promise<
+    Array<{ name: string; rootPath: string }>
+  > {
+    const projects = await readMachineLocalProjects(
+      this.workspaceDocument.repo,
+      this.workspaceId,
+      this.machineId
+    );
+    const result: Array<{ name: string; rootPath: string }> = [];
+    for (const [localProjectId, project] of Object.entries(projects)) {
+      const rootPath = (project as { rootPath?: unknown } | undefined)?.rootPath;
+      if (typeof rootPath !== 'string' || !rootPath.trim()) continue;
+      const rawName = (project as { name?: unknown } | undefined)?.name;
+      const name = typeof rawName === 'string' && rawName.trim() ? rawName.trim() : localProjectId;
+      result.push({ name, rootPath: rootPath.trim() });
+    }
+    return result;
   }
 
   private async listRegisteredLocalProjectRootPathsForCurrentWorkspace(): Promise<

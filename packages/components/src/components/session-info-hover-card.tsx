@@ -33,7 +33,7 @@ import type { PrStatus, SessionHistoryBackendKind, SessionPullRequestCiState } f
 import { writeTextToClipboard } from '@/lib/clipboard';
 import { CachedAvatarImg } from '@/components/cached-avatar-img';
 
-import { PR_STATUS_META } from '@/components/sessions/pull-request-badge';
+import { resolveGitHostPresentationFromUrl } from '@/lib/git-host-presentation';
 import { summarizePrCiRuns, type PrCiRun } from '@/components/sessions/session-info-chips';
 import { GitHubOwnerIcon, type SidebarRowKind } from '@/components/sidebar-row-shared';
 import { WorktreeIcon } from '@/components/icons/worktree-icon';
@@ -430,7 +430,9 @@ export function SessionInfoCard({
     typeof deletedLines === 'number' &&
     (addedLines !== 0 || deletedLines !== 0);
 
-  const prMeta = prStatus ? (PR_STATUS_META[prStatus] ?? PR_STATUS_META.open) : null;
+  const prMeta = prStatus
+    ? resolveGitHostPresentationFromUrl(prUrl).getStatusVisual(prStatus)
+    : null;
   const PrIcon = prMeta?.icon;
   const canOpenPr = Boolean(onOpenPullRequest || prUrl);
   const openPr = useCallback(() => {

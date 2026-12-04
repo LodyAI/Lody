@@ -6,7 +6,7 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
 import type { SessionProjectMemberRow } from '@/lib/session-project-members';
 import { PopoverActionChip } from './info-chip';
-import { PR_STATUS_META } from './pull-request-badge';
+import { resolveGitHostPresentationFromUrl } from '@/lib/git-host-presentation';
 
 const styles = stylex.create({
   header: {
@@ -226,7 +226,9 @@ function MemberRow({
   const { t } = useTranslation();
   const Glyph = row.isSubmodule ? GitBranch : row.kind === 'github' ? Github : Folder;
   const inPlace = row.access === 'additional' || row.access === 'link';
-  const statusMeta = row.pr ? PR_STATUS_META[row.pr.status] : null;
+  const statusMeta = row.pr
+    ? resolveGitHostPresentationFromUrl(row.pr.url).getStatusVisual(row.pr.status)
+    : null;
   const ciTone = row.pr?.ciState ? CI_ICON_TONE[row.pr.ciState] : undefined;
   const prIconProps = stylex.props(styles.prIcon, ciTone || statusMeta?.iconXstyle);
   const ciLabel = getCiLabel(t, row.pr?.ciState);

@@ -110,7 +110,6 @@ import {
   MachineConnectedResources,
   type MachineConnectedProject,
 } from './my-machine-connected-resources';
-import { MachineGitHostsSection } from './machine-git-hosts';
 import {
   AgentConfigDialog,
   buildCreateFormFromLinkTarget,
@@ -1730,19 +1729,16 @@ export function MachineAgentSettings({
                   : undefined
               }
               footer={
-                <>
-                  <MachineConnectedResources
-                    machineId={resolvedSelectedMachine.id}
-                    configs={configsForMachine}
-                    preloadedProjects={
-                      connectedProjectsByMachineId.get(resolvedSelectedMachine.id) ?? []
-                    }
-                    projectsLoading={visibleLocalProjectsLoading}
-                    readOnly={!isOwn}
-                    onManageAgents={() => openAgentsForMachine(resolvedSelectedMachine.id)}
-                  />
-                  <MachineGitHostsSection machine={resolvedSelectedMachine} readOnly={!isOwn} />
-                </>
+                <MachineConnectedResources
+                  machineId={resolvedSelectedMachine.id}
+                  configs={configsForMachine}
+                  preloadedProjects={
+                    connectedProjectsByMachineId.get(resolvedSelectedMachine.id) ?? []
+                  }
+                  projectsLoading={visibleLocalProjectsLoading}
+                  readOnly={!isOwn}
+                  onManageAgents={() => openAgentsForMachine(resolvedSelectedMachine.id)}
+                />
               }
             />
           </div>
@@ -1970,18 +1966,15 @@ export function MachineAgentSettings({
                 terminateMonitorSession(resolvedSelectedMachine, monitoredSession)
               }
               footer={
-                <>
-                  <MachineConnectedResources
-                    machineId={resolvedSelectedMachine.id}
-                    configs={configsForMachine}
-                    preloadedProjects={
-                      connectedProjectsByMachineId.get(resolvedSelectedMachine.id) ?? []
-                    }
-                    projectsLoading={visibleLocalProjectsLoading}
-                    onManageAgents={() => openAgentsForMachine(resolvedSelectedMachine.id)}
-                  />
-                  <MachineGitHostsSection machine={resolvedSelectedMachine} readOnly={!isOwn} />
-                </>
+                <MachineConnectedResources
+                  machineId={resolvedSelectedMachine.id}
+                  configs={configsForMachine}
+                  preloadedProjects={
+                    connectedProjectsByMachineId.get(resolvedSelectedMachine.id) ?? []
+                  }
+                  projectsLoading={visibleLocalProjectsLoading}
+                  onManageAgents={() => openAgentsForMachine(resolvedSelectedMachine.id)}
+                />
               }
             />
           ) : null}
@@ -2042,24 +2035,17 @@ export function MachineAgentSettings({
             }
             onBack={() => selectDesktopMachine(null)}
             accessContent={
-              <>
-                <MachineConnectedResources
-                  machineId={resolvedSelectedMachine.id}
-                  configs={configsForMachine}
-                  preloadedProjects={
-                    connectedProjectsByMachineId.get(resolvedSelectedMachine.id) ?? []
-                  }
-                  projectsLoading={visibleLocalProjectsLoading}
-                  readOnly={!isOwn}
-                  flush
-                  onManageAgents={() => openAgentsForMachine(resolvedSelectedMachine.id)}
-                />
-                <MachineGitHostsSection
-                  machine={resolvedSelectedMachine}
-                  readOnly={!isOwn}
-                  flush
-                />
-              </>
+              <MachineConnectedResources
+                machineId={resolvedSelectedMachine.id}
+                configs={configsForMachine}
+                preloadedProjects={
+                  connectedProjectsByMachineId.get(resolvedSelectedMachine.id) ?? []
+                }
+                projectsLoading={visibleLocalProjectsLoading}
+                readOnly={!isOwn}
+                flush
+                onManageAgents={() => openAgentsForMachine(resolvedSelectedMachine.id)}
+              />
             }
           />
           {dialog}
