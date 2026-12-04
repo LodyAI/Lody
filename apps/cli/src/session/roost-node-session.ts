@@ -57,6 +57,7 @@ import {
   type SessionTurnRead,
   createRoostDirectoryRow,
   isValidRoostPrimaryContent,
+  jsonStringifyRoostSafe,
   stripMutableUserTurnFields,
   selectTurnOutput,
   selectHistoryActionRows,
@@ -200,17 +201,28 @@ const acquireOwnerUnlocked = async (options: RoostNativeOptions): Promise<OwnerL
   const seed = await loadRoostOwnerSeedLegacy(dbPath, options.seed);
   const owner = Identity.fromSeed(seed).owner();
   const key = dbPath;
+  const makeLease = (
+    client: RoostNativeClient,
+    ownerBytes: Uint8Array,
+    projectionLanes: Semaphore.Semaphore
+  ): OwnerLease => {
+    let releasePromise: Promise<void> | undefined;
+    return {
+      client,
+      owner: ownerBytes.slice(),
+      projectionLanes,
+      release: () => {
+        releasePromise ??= releaseOwner(key);
+        return releasePromise;
+      },
+    };
+  };
   const ownerPool = ownerPools.get(key);
   if (ownerPool) {
     if (bytesHex(ownerPool.owner) !== bytesHex(owner))
       throw new Error('Roost owner identity changed while open');
     ownerPool.refs += 1;
-    return {
-      client: ownerPool.client,
-      owner: ownerPool.owner.slice(),
-      projectionLanes: ownerPool.projectionLanes,
-      release: async () => releaseOwner(key),
-    };
+    return makeLease(ownerPool.client, ownerPool.owner, ownerPool.projectionLanes);
   }
   await mkdir(dirname(dbPath), { recursive: true });
   const client = new RoostNativeClient({
@@ -248,12 +260,7 @@ const acquireOwnerUnlocked = async (options: RoostNativeOptions): Promise<OwnerL
     Semaphore.make(Math.max(1, Math.min(8, Math.floor((options.maxQueuedRequests ?? 32) / 2))))
   );
   ownerPools.set(key, { client, owner, projectionLanes, refs: 1 });
-  return {
-    client,
-    owner: owner.slice(),
-    projectionLanes,
-    release: async () => releaseOwner(key),
-  };
+  return makeLease(client, owner, projectionLanes);
 };
 
 let ownerTransitionSerial: Promise<void> = Promise.resolve();
@@ -382,6 +389,7 @@ const createNodeServicesForLease = async (
   let goalProjection: RoostGoalProjection | undefined;
   let goalCoveredStart = 0;
   let needsRefresh = false;
+  let disposePromise: Promise<void> | undefined;
   const publication = new RoostHistoryHead(
     () => historyHost,
     () => historyScope
@@ -444,7 +452,7 @@ const createNodeServicesForLease = async (
   };
 
   const isValidPrimary = (primary: HistoryProjectedMessage): boolean =>
-    isValidRoostPrimaryContent(decodedContent(primary));
+    isValidRoostPrimaryContent(decodedContent(primary), primary.businessId);
 
   const isAssistantPrimary = (primary: HistoryProjectedMessage): boolean => {
     const content = decodedContent(primary);
@@ -500,30 +508,45 @@ const createNodeServicesForLease = async (
 
   const selectPreferredPrimaryTurnIds = async (
     source: NodeLodyHistory,
-    idsByBusiness: ReadonlyMap<string, readonly Uint8Array[]>
+    idsByBusiness: ReadonlyMap<string, readonly Uint8Array[]>,
+    knownItems?: readonly VisibleMessageEntry[]
   ): Promise<Map<string, Uint8Array>> => {
     const selected = new Map<string, Uint8Array>();
-    const duplicateGroups: Array<{ businessId: string; turnIds: readonly Uint8Array[] }> = [];
-    const duplicateTurnIds: Uint8Array[] = [];
+    const knownByHex = new Map<string, HistoryProjectedMessage>();
+    if (knownItems) {
+      for (const item of knownItems) {
+        knownByHex.set(bytesHex(item.primary.turnId), item.primary);
+      }
+    }
+    const groups: Array<{ businessId: string; turnIds: readonly Uint8Array[] }> = [];
+    const missingTurnIds: Uint8Array[] = [];
+    const missingSeen = new Set<string>();
     for (const [businessId, turnIds] of idsByBusiness) {
       if (turnIds.length === 0) continue;
-      if (turnIds.length === 1) {
-        selected.set(businessId, turnIds[0]!);
-        continue;
+      groups.push({ businessId, turnIds });
+      for (const turnId of turnIds) {
+        const key = bytesHex(turnId);
+        if (!knownByHex.has(key) && !missingSeen.has(key)) {
+          missingSeen.add(key);
+          missingTurnIds.push(turnId);
+        }
       }
-      duplicateGroups.push({ businessId, turnIds });
-      duplicateTurnIds.push(...turnIds);
     }
-    if (duplicateTurnIds.length > 0) {
-      const hydrated = await source.readVisibleMessagesByTurnIds(duplicateTurnIds);
-      const byHex = new Map(hydrated.map((message) => [bytesHex(message.turnId), message]));
-      for (const { businessId, turnIds } of duplicateGroups) {
-        const primaries = turnIds
-          .map((turnId) => byHex.get(bytesHex(turnId)))
-          .filter((message): message is HistoryProjectedMessage => message !== undefined);
-        const winner = choosePreferredPrimaryMessage(primaries);
-        if (winner) selected.set(businessId, winner.turnId);
+    const byHex = new Map(knownByHex);
+    for (let offset = 0; offset < missingTurnIds.length; offset += 256) {
+      const hydrated = await source.readVisibleMessagesByTurnIds(
+        missingTurnIds.slice(offset, offset + 256)
+      );
+      for (const message of hydrated) {
+        byHex.set(bytesHex(message.turnId), message);
       }
+    }
+    for (const { businessId, turnIds } of groups) {
+      const primaries = turnIds
+        .map((turnId) => byHex.get(bytesHex(turnId)))
+        .filter((message): message is HistoryProjectedMessage => message !== undefined);
+      const winner = choosePreferredPrimaryMessage(primaries);
+      if (winner) selected.set(businessId, winner.turnId);
     }
     return selected;
   };
@@ -909,7 +932,8 @@ const createNodeServicesForLease = async (
   };
   const filterLatestVisibleEntries = async (
     source: NodeLodyHistory,
-    items: readonly VisibleMessageEntry[]
+    items: readonly VisibleMessageEntry[],
+    duplicateBusinessIds?: Set<string>
   ): Promise<VisibleMessageEntry[]> => {
     const validItems = items.filter((item) => isValidPrimary(item.primary));
     const businessIds = [...new Set(validItems.map((item) => item.primary.businessId))];
@@ -921,15 +945,55 @@ const createNodeServicesForLease = async (
       );
       for (const [businessId, turnIds] of batch) {
         idsByBusiness.set(businessId, turnIds);
+        if (duplicateBusinessIds && turnIds.length > 1) {
+          duplicateBusinessIds.add(businessId);
+        }
       }
     }
-    const latestByBusinessId = await selectPreferredPrimaryTurnIds(source, idsByBusiness);
+    const latestByBusinessId = await selectPreferredPrimaryTurnIds(
+      source,
+      idsByBusiness,
+      validItems
+    );
     return validItems.filter((item) => {
       const latest = latestByBusinessId.get(item.primary.businessId);
       return latest !== undefined && bytesHex(latest) === bytesHex(item.primary.turnId);
     });
   };
   let dedupedCursorCount: { host: RoostNodeStream; cursor: bigint; count: number } | undefined;
+  let knownExcludedPrimaryCount: { host: RoostNodeStream; excluded: number } | undefined;
+  let previousRawWindowState:
+    | {
+        host: RoostNodeStream;
+        rawCount: number;
+        rawTurnIds: ReadonlySet<string>;
+        excludedTurnIds: ReadonlySet<string>;
+      }
+    | undefined;
+
+  const countLogicalVisiblePrimaries = async (
+    source: NodeLodyHistory
+  ): Promise<{ rawCount: number; logicalCount: number }> => {
+    const rawPagesNewestFirst: VisibleMessageEntry[][] = [];
+    let rawCount = 0;
+    let page = await source.readVisiblePrimaryPage({ latest: true, limit: branchPageSize });
+    for (;;) {
+      if (closing || disposed) throw new Error('Roost session backend is disposed');
+      if (!page.entries.length) break;
+      rawPagesNewestFirst.push([...page.entries]);
+      rawCount += page.entries.length;
+      if (!page.hasMore || !page.oldestTurnId) break;
+      page = await source.readVisiblePrimaryPage({
+        before: page.oldestTurnId,
+        limit: branchPageSize,
+      });
+    }
+    const rawVisible: VisibleMessageEntry[] = [];
+    for (let i = rawPagesNewestFirst.length - 1; i >= 0; i -= 1) {
+      rawVisible.push(...rawPagesNewestFirst[i]!);
+    }
+    return { rawCount, logicalCount: dedupeVisibleEntries(rawVisible).length };
+  };
 
   const installWindow = (
     page: VisiblePrimaryPage,
@@ -982,19 +1046,120 @@ const createNodeServicesForLease = async (
     ]);
     if (disposed) throw new Error('Roost session backend is disposed');
     let dedupedPageEntries = dedupeVisibleEntries(rawNextPage.entries);
+    const checkedExternalDuplicates = new Set<string>();
+    let checkedAllWindowDuplicates = false;
     if (
       sessionDoc.encryptedRepositoryDirectory &&
       dedupedPageEntries.some((item) => !isOwnedByLocal(item.primary))
     ) {
-      dedupedPageEntries = await filterLatestVisibleEntries(roostHistory, dedupedPageEntries);
+      checkedAllWindowDuplicates = true;
+      dedupedPageEntries = await filterLatestVisibleEntries(
+        roostHistory,
+        dedupedPageEntries,
+        checkedExternalDuplicates
+      );
     }
     const windowDupes = rawNextPage.entries.length - dedupedPageEntries.length;
     const nextPage: VisiblePrimaryPage =
       windowDupes > 0 ? { ...rawNextPage, entries: dedupedPageEntries } : rawNextPage;
-    const nextCount =
-      dedupedCursorCount?.host === historyHost && dedupedCursorCount.cursor === cursor
-        ? dedupedCursorCount.count
-        : Math.max(dedupedPageEntries.length, rawNextCount - windowDupes);
+    const rawTurnIds = new Set(rawNextPage.entries.map((item) => bytesHex(item.primary.turnId)));
+    const dedupedTurnIds = new Set(dedupedPageEntries.map((item) => bytesHex(item.primary.turnId)));
+    const excludedTurnIds = new Set<string>();
+    for (const hex of rawTurnIds) {
+      if (!dedupedTurnIds.has(hex)) excludedTurnIds.add(hex);
+    }
+    const prevWindow =
+      previousRawWindowState?.host === historyHost ? previousRawWindowState : undefined;
+    let nextCount: number;
+    if (dedupedCursorCount?.host === historyHost && dedupedCursorCount.cursor === cursor) {
+      nextCount = dedupedCursorCount.count;
+    } else if (!rawNextPage.hasMore) {
+      nextCount = Math.max(dedupedPageEntries.length, rawNextCount - windowDupes);
+      if (rawNextCount === rawNextPage.entries.length) {
+        knownExcludedPrimaryCount = {
+          host: historyHost,
+          excluded: Math.max(0, rawNextCount - nextCount),
+        };
+        dedupedCursorCount = { host: historyHost, cursor, count: nextCount };
+      }
+    } else {
+      const dispatch = dispatchIndex();
+      const currentDispatch = dispatch.current();
+      const dispatchCheckpoint =
+        currentDispatch?.header.cursor === cursor.toString()
+          ? currentDispatch
+          : await dispatch.checkpointAtCursor(cursor).catch(() => undefined);
+      if (
+        dispatchCheckpoint?.header.cursor === cursor.toString() &&
+        dispatchCheckpoint.header.count >= dedupedPageEntries.length &&
+        dispatchCheckpoint.header.count <= rawNextCount
+      ) {
+        nextCount = dispatchCheckpoint.header.count;
+        knownExcludedPrimaryCount = {
+          host: historyHost,
+          excluded: Math.max(0, rawNextCount - nextCount),
+        };
+        dedupedCursorCount = { host: historyHost, cursor, count: nextCount };
+      } else {
+        let incrementalCount: number | undefined;
+        if (knownExcludedPrimaryCount?.host === historyHost && prevWindow) {
+          const delta = rawNextCount - prevWindow.rawCount;
+          if (delta >= 0 && delta <= branchPageSize) {
+            const newRawEntries = rawNextPage.entries.filter(
+              (item) => !prevWindow.rawTurnIds.has(bytesHex(item.primary.turnId))
+            );
+            const existingInclusionUnchanged = rawNextPage.entries.every((item) => {
+              const hex = bytesHex(item.primary.turnId);
+              if (!prevWindow.rawTurnIds.has(hex)) return true;
+              return prevWindow.excludedTurnIds.has(hex) === excludedTurnIds.has(hex);
+            });
+            if (
+              newRawEntries.length === delta &&
+              existingInclusionUnchanged &&
+              newRawEntries.every((item) => dedupedTurnIds.has(bytesHex(item.primary.turnId)))
+            ) {
+              let hasExternalDup = newRawEntries.some((item) =>
+                checkedExternalDuplicates.has(item.primary.businessId)
+              );
+              if (!hasExternalDup && !checkedAllWindowDuplicates && newRawEntries.length > 0) {
+                const newIds = [...new Set(newRawEntries.map((item) => item.primary.businessId))];
+                const batch = await roostHistory.readVisiblePrimaryTurnIdsByBusinessIds(newIds);
+                for (const turnIds of batch.values()) {
+                  if (turnIds.length > 1) {
+                    hasExternalDup = true;
+                    break;
+                  }
+                }
+              }
+              if (!hasExternalDup) {
+                incrementalCount = Math.max(
+                  dedupedPageEntries.length,
+                  rawNextCount - knownExcludedPrimaryCount.excluded
+                );
+              }
+            }
+          }
+        }
+        if (incrementalCount !== undefined) {
+          nextCount = incrementalCount;
+          dedupedCursorCount = { host: historyHost, cursor, count: nextCount };
+        } else {
+          const exact = await countLogicalVisiblePrimaries(roostHistory);
+          nextCount = Math.max(dedupedPageEntries.length, exact.logicalCount);
+          knownExcludedPrimaryCount = {
+            host: historyHost,
+            excluded: Math.max(0, exact.rawCount - nextCount),
+          };
+          dedupedCursorCount = { host: historyHost, cursor, count: nextCount };
+        }
+      }
+    }
+    previousRawWindowState = {
+      host: historyHost,
+      rawCount: rawNextCount,
+      rawTurnIds,
+      excludedTurnIds,
+    };
     const primaries = nextPage.entries.map((item) => item.primary);
     const nextRows = decodeMessages(primaries);
     const projected = await projectVisibleEntries(
@@ -1811,6 +1976,10 @@ const createNodeServicesForLease = async (
       await index.rebuild(cursor, dedupedRows.length, singleStream(), verify);
       totalHistoryCount = dedupedRows.length;
       dedupedCursorCount = { host, cursor, count: dedupedRows.length };
+      knownExcludedPrimaryCount = { host, excluded: Math.max(0, rawCount - dedupedRows.length) };
+      if (previousRawWindowState?.host === host && previousRawWindowState.rawCount !== rawCount) {
+        previousRawWindowState = undefined;
+      }
       loadedStartPosition = Math.max(0, dedupedRows.length - entries.length);
       pageEntries.clear();
       pageIdsByPosition.clear();
@@ -1914,7 +2083,7 @@ const createNodeServicesForLease = async (
     return rows;
   };
   const inspectionToken = (rows: readonly HistoryQueryRow[]) =>
-    createHash('sha256').update(JSON.stringify(rows)).digest('hex');
+    createHash('sha256').update(jsonStringifyRoostSafe(rows)).digest('hex');
   const readGoalDirect = async () => {
     const cursor = await roostHistory.observedEventCursor();
     if (cursor !== knownCursor) {
@@ -4970,20 +5139,23 @@ const createNodeServicesForLease = async (
       await flushHistoryWrites();
       return (await sessionDoc.syncRoostHistory?.(options)) ?? true;
     },
-    dispose: async () => {
-      closing = true;
-      historyCatchup.release(catchupOwner);
-      for (const wake of checkpointObservers) wake();
-      unsubscribeCommits();
-      try {
-        await Promise.allSettled([...pendingSeen.values()]);
-        await writeSerial;
-      } finally {
-        disposed = true;
-        pageEntries.clear();
-        pageIdsByPosition.clear();
-        await lease.release();
-      }
+    dispose: () => {
+      disposePromise ??= (async () => {
+        closing = true;
+        historyCatchup.release(catchupOwner);
+        for (const wake of checkpointObservers) wake();
+        unsubscribeCommits();
+        try {
+          await Promise.allSettled([...pendingSeen.values()]);
+          await writeSerial;
+        } finally {
+          disposed = true;
+          pageEntries.clear();
+          pageIdsByPosition.clear();
+          await lease.release();
+        }
+      })();
+      return disposePromise;
     },
   } satisfies RoostSessionBackendServices;
 };

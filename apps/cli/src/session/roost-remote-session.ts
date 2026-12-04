@@ -77,7 +77,7 @@ function selectValidVisibleEntry(
   encrypted: boolean
 ): VisibleMessageEntry | undefined {
   const valid = entries.filter((item) =>
-    isValidRoostPrimaryContent(toApplicationJson(item.primary.content))
+    isValidRoostPrimaryContent(toApplicationJson(item.primary.content), item.primary.businessId)
   );
   if (valid.length === 0) return undefined;
   if (
@@ -97,20 +97,12 @@ async function selectCanonicalPrimaryTurnIds(
   knownPrimariesByTurnHex?: ReadonlyMap<string, VisibleMessageEntry['primary']>
 ): Promise<Map<string, Uint8Array>> {
   const selected = new Map<string, Uint8Array>();
-  const duplicates: Array<{ businessId: string; turnIds: readonly Uint8Array[] }> = [];
-  for (const [businessId, turnIds] of turnIdsByBusinessId) {
-    if (turnIds.length === 0) continue;
-    if (turnIds.length === 1) {
-      selected.set(businessId, turnIds[0]!);
-      continue;
-    }
-    duplicates.push({ businessId, turnIds });
-  }
-  if (duplicates.length === 0) return selected;
-
+  const groups: Array<{ businessId: string; turnIds: readonly Uint8Array[] }> = [];
   const toFetch: Uint8Array[] = [];
   const fetchedKeys = new Set<string>();
-  for (const { turnIds } of duplicates) {
+  for (const [businessId, turnIds] of turnIdsByBusinessId) {
+    if (turnIds.length === 0) continue;
+    groups.push({ businessId, turnIds });
     for (const turnId of turnIds) {
       const key = hex(turnId);
       if (!knownPrimariesByTurnHex?.has(key) && !fetchedKeys.has(key)) {
@@ -119,6 +111,8 @@ async function selectCanonicalPrimaryTurnIds(
       }
     }
   }
+  if (groups.length === 0) return selected;
+
   const fetchedByHex = new Map<string, VisibleMessageEntry['primary']>();
   for (let offset = 0; offset < toFetch.length; offset += 256) {
     const primaries = await history.readVisibleMessagesByTurnIds(
@@ -128,13 +122,13 @@ async function selectCanonicalPrimaryTurnIds(
       fetchedByHex.set(hex(primary.turnId), primary);
     }
   }
-  for (const { businessId, turnIds } of duplicates) {
+  for (const { businessId, turnIds } of groups) {
     const valid: Array<{ turnId: Uint8Array; content: Record<string, unknown> }> = [];
     for (const turnId of turnIds) {
       const key = hex(turnId);
       const primary = knownPrimariesByTurnHex?.get(key) ?? fetchedByHex.get(key);
       const content = primary ? toApplicationJson(primary.content) : undefined;
-      if (isValidRoostPrimaryContent(content)) {
+      if (isValidRoostPrimaryContent(content, businessId)) {
         valid.push({ turnId, content });
       }
     }
@@ -185,7 +179,10 @@ async function filterLatestVisibleEntries(
     }
   }
   return items.filter((item) => {
-    if (!isValidRoostPrimaryContent(toApplicationJson(item.primary.content))) return false;
+    if (
+      !isValidRoostPrimaryContent(toApplicationJson(item.primary.content), item.primary.businessId)
+    )
+      return false;
     const latest = latestByBusinessId.get(item.primary.businessId);
     return latest !== undefined && hex(latest) === hex(item.primary.turnId);
   });
@@ -220,7 +217,7 @@ async function projectVisibleEntries(
   const entries: SessionEntry[] = [];
   for (const item of visible) {
     const primaryContent = toApplicationJson(item.primary.content);
-    if (!isValidRoostPrimaryContent(primaryContent)) continue;
+    if (!isValidRoostPrimaryContent(primaryContent, item.primary.businessId)) continue;
     const ignoreForeignStates =
       item.primary.sealed === false || (encrypted && isAssistantPrimary(primaryContent));
     const states = ignoreForeignStates
@@ -514,19 +511,25 @@ export function createRoostRemoteReadSessionServices(
     await withRoom(async (handle) => {
       await handle.history.catchUpIndex();
       let visible = await handle.history.readVisibleByBusinessId(turnId);
-      if (visible.length === 0 && handle.ready) {
+      let entry = selectValidVisibleEntry(visible, encrypted);
+      if (!entry && handle.ready) {
         await handle.ensureBackwardSatisfied(
-          async () => (await handle.history.readVisibleByBusinessId(turnId)).length > 0
+          async () =>
+            selectValidVisibleEntry(
+              await handle.history.readVisibleByBusinessId(turnId),
+              encrypted
+            ) !== undefined
         );
         await handle.history.catchUpIndex();
         visible = await handle.history.readVisibleByBusinessId(turnId);
-        if (visible.length === 0 && !(await handle.readBackwardState()).reachedStart) {
+        entry = selectValidVisibleEntry(visible, encrypted);
+        if (!entry && !(await handle.readBackwardState()).reachedStart) {
           await handle.ensureBackfilledToStart();
           await handle.history.catchUpIndex();
           visible = await handle.history.readVisibleByBusinessId(turnId);
+          entry = selectValidVisibleEntry(visible, encrypted);
         }
       }
-      const entry = selectValidVisibleEntry(visible, encrypted);
       if (!entry) return { state: 'missing' as const };
       const [projected] = await projectVisibleEntries(handle.history, [entry], encrypted);
       return projected
@@ -563,26 +566,29 @@ export function createRoostRemoteReadSessionServices(
         return map;
       };
       const idsMap = await loadIdsMap(turnIds);
-      let missingIds = turnIds.filter((id) => !idsMap.get(id)?.length);
+      let canonicalIds = await selectCanonicalPrimaryTurnIds(handle.history, idsMap, encrypted);
+      let missingIds = turnIds.filter((id) => !canonicalIds.has(id));
       if (missingIds.length > 0 && handle.ready) {
         await handle.ensureBackwardSatisfied(async () => {
           const found = await loadIdsMap(missingIds);
-          return missingIds.every((id) => (found.get(id)?.length ?? 0) > 0);
+          const valid = await selectCanonicalPrimaryTurnIds(handle.history, found, encrypted);
+          return missingIds.every((id) => valid.has(id));
         });
         await handle.history.catchUpIndex();
         for (const [businessId, list] of await loadIdsMap(missingIds)) {
           idsMap.set(businessId, list);
         }
-        missingIds = turnIds.filter((id) => !idsMap.get(id)?.length);
+        canonicalIds = await selectCanonicalPrimaryTurnIds(handle.history, idsMap, encrypted);
+        missingIds = turnIds.filter((id) => !canonicalIds.has(id));
         if (missingIds.length > 0 && !(await handle.readBackwardState()).reachedStart) {
           await handle.ensureBackfilledToStart();
           await handle.history.catchUpIndex();
           for (const [businessId, list] of await loadIdsMap(missingIds)) {
             idsMap.set(businessId, list);
           }
+          canonicalIds = await selectCanonicalPrimaryTurnIds(handle.history, idsMap, encrypted);
         }
       }
-      const canonicalIds = await selectCanonicalPrimaryTurnIds(handle.history, idsMap, encrypted);
       const physicalIds = turnIds
         .map((id) => canonicalIds.get(id))
         .filter((id): id is Uint8Array => id !== undefined);
@@ -616,35 +622,28 @@ export function createRoostRemoteReadSessionServices(
   ): Promise<number | null> =>
     await withRoom(async (handle) => {
       await handle.history.catchUpIndex();
-      let found = await handle.history.readVisiblePrimaryTurnIdsByBusinessIds([
-        leftTurnId,
-        rightTurnId,
-      ]);
-      const hasBoth = () =>
-        Boolean(found.get(leftTurnId)?.length && found.get(rightTurnId)?.length);
-      if (!hasBoth() && handle.ready) {
-        await handle.ensureBackwardSatisfied(async () => {
-          found = await handle.history.readVisiblePrimaryTurnIdsByBusinessIds([
-            leftTurnId,
-            rightTurnId,
-          ]);
-          return hasBoth();
-        });
-        await handle.history.catchUpIndex();
-        found = await handle.history.readVisiblePrimaryTurnIdsByBusinessIds([
+      const loadCanonical = async () => {
+        const found = await handle.history.readVisiblePrimaryTurnIdsByBusinessIds([
           leftTurnId,
           rightTurnId,
         ]);
+        return await selectCanonicalPrimaryTurnIds(handle.history, found, encrypted);
+      };
+      let canonical = await loadCanonical();
+      const hasBoth = () => canonical.has(leftTurnId) && canonical.has(rightTurnId);
+      if (!hasBoth() && handle.ready) {
+        await handle.ensureBackwardSatisfied(async () => {
+          canonical = await loadCanonical();
+          return hasBoth();
+        });
+        await handle.history.catchUpIndex();
+        canonical = await loadCanonical();
         if (!hasBoth() && !(await handle.readBackwardState()).reachedStart) {
           await handle.ensureBackfilledToStart();
           await handle.history.catchUpIndex();
-          found = await handle.history.readVisiblePrimaryTurnIdsByBusinessIds([
-            leftTurnId,
-            rightTurnId,
-          ]);
+          canonical = await loadCanonical();
         }
       }
-      const canonical = await selectCanonicalPrimaryTurnIds(handle.history, found, encrypted);
       const left = canonical.get(leftTurnId);
       const right = canonical.get(rightTurnId);
       if (!left || !right) return null;
@@ -658,13 +657,16 @@ export function createRoostRemoteReadSessionServices(
   const readTurnOutputFromStreams = async (userTurnId: string): Promise<SessionEntry[]> =>
     await withRoom(async (handle) => {
       await handle.history.catchUpIndex();
-      let found = (await handle.history.readVisibleByBusinessId(userTurnId)).length > 0;
+      const hasValidUserTurn = async () =>
+        selectValidVisibleEntry(
+          await handle.history.readVisibleByBusinessId(userTurnId),
+          encrypted
+        ) !== undefined;
+      let found = await hasValidUserTurn();
       if (!found && handle.ready) {
-        await handle.ensureBackwardSatisfied(
-          async () => (await handle.history.readVisibleByBusinessId(userTurnId)).length > 0
-        );
+        await handle.ensureBackwardSatisfied(hasValidUserTurn);
         await handle.history.catchUpIndex();
-        found = (await handle.history.readVisibleByBusinessId(userTurnId)).length > 0;
+        found = await hasValidUserTurn();
         if (!found && !(await handle.readBackwardState()).reachedStart) {
           await handle.ensureBackfilledToStart();
           await handle.history.catchUpIndex();

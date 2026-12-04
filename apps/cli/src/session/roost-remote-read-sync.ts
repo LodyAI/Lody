@@ -704,6 +704,7 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
 
   const rooms = new Map<SessionId, RemoteReadRoom>();
   const closingRooms = new Set<RemoteReadRoom>();
+  const joiningAbortControllers = new Set<AbortController>();
   const roomLocks = new Map<SessionId, Semaphore.Semaphore>();
   const sessionListeners = new Map<SessionId, Set<SessionDataChangeListener>>();
   const refusedSessions = new Map<
@@ -1463,6 +1464,7 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
         }
 
         activeJoinCount += 1;
+        let activeJoinAbortController: AbortController | undefined;
         return yield* Effect.gen(function* () {
           yield* restore(evictIfOverCapacity(sessionId));
           const lease = yield* restore(getClient);
@@ -1495,6 +1497,9 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
           const history = NodeLodyHistory.readOnly(localStream);
           const roomScope = Scope.makeUnsafe('parallel');
           const closeAbortController = new AbortController();
+          activeJoinAbortController = closeAbortController;
+          joiningAbortControllers.add(closeAbortController);
+          if (closed) closeAbortController.abort();
           const readyWaiters = new Set<Deferred.Deferred<never, Error>>();
           const backwardFibers = new Set<Fiber.Fiber<void, Error>>();
           const backwardLock = Semaphore.makeUnsafe(1);
@@ -1664,6 +1669,7 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
           ): Effect.Effect<void> =>
             Effect.gen(function* () {
               bootAborted = true;
+              joiningAbortControllers.delete(closeAbortController);
               closeAbortController.abort();
               const streamOk = streamToClose
                 ? yield* awaitBounded(streamToClose.close, releaseTimeoutMs)
@@ -1763,6 +1769,7 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
           };
           roomRef = room;
           rooms.set(sessionId, room);
+          joiningAbortControllers.delete(closeAbortController);
 
           const handleHealth = (health: ExplicitDurableHealth): Error | undefined => {
             if (closed || room.closed) return undefined;
@@ -1843,6 +1850,9 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
         }).pipe(
           Effect.ensuring(
             Effect.sync(() => {
+              if (activeJoinAbortController) {
+                joiningAbortControllers.delete(activeJoinAbortController);
+              }
               activeJoinCount = Math.max(0, activeJoinCount - 1);
               if (activeJoinCount === 0 && activeJoinIdle) {
                 const done = activeJoinIdle;
@@ -2406,6 +2416,10 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
       closed = true;
       let closeExit: Exit.Exit<void, RoostSyncDrainIncompleteError> = Exit.void;
       return Effect.gen(function* () {
+        for (const controller of joiningAbortControllers) {
+          controller.abort();
+        }
+        joiningAbortControllers.clear();
         for (const room of new Set([...rooms.values(), ...closingRooms])) {
           room.closed = true;
           room.closeAbortController.abort();
@@ -2482,26 +2496,44 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
         staleResetInProgress.clear();
         recentRemoteWrites.clear();
 
+        const pendingNativeSettlements: Promise<boolean>[] = [];
         if (clientAcquiring) {
+          const pendingAcquire = clientAcquiring;
           const acquireBudgetMs = yield* remainingPreLeaseMs(acquiringFloorBudgetMs);
           const acquireOk = yield* awaitBounded(
-            Deferred.await(clientAcquiring).pipe(Effect.exit),
+            Deferred.await(pendingAcquire).pipe(Effect.exit),
             acquireBudgetMs
           );
-          if (!acquireOk) incompletePhases.push('client-acquire');
+          if (!acquireOk) {
+            incompletePhases.push('client-acquire');
+            pendingNativeSettlements.push(
+              Effect.runPromise(Deferred.await(pendingAcquire).pipe(Effect.exit)).then(
+                () => !lateLeaseReleaseFailed,
+                () => false
+              )
+            );
+          }
         }
         const lease = clientLease;
         clientLease = undefined;
+        let leaseReleaseRejected = false;
         if (lease) {
+          let releasePromise: Promise<void>;
+          try {
+            releasePromise = Promise.resolve(lease.release());
+          } catch (error) {
+            releasePromise = Promise.reject(error);
+          }
           const releaseOk = yield* awaitBounded(
             Effect.exit(
               Effect.tryPromise({
-                try: () => lease.release(),
+                try: () => releasePromise,
                 catch: (error) => error,
               })
             ).pipe(
               Effect.flatMap((releaseExit) => {
                 if (Exit.isFailure(releaseExit)) {
+                  leaseReleaseRejected = true;
                   options.logger.warn(
                     `[${options.workspaceId}] Roost remote read client release failed: ${formatErrorMessage(Cause.pretty(releaseExit.cause))}`
                   );
@@ -2512,13 +2544,38 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
             ),
             releaseTimeoutMs
           );
-          if (!releaseOk) incompletePhases.push('lease-release');
+          if (!releaseOk) {
+            incompletePhases.push('lease-release');
+            if (!leaseReleaseRejected) {
+              pendingNativeSettlements.push(
+                releasePromise.then(
+                  () => !lateLeaseReleaseFailed,
+                  (error) => {
+                    options.logger.warn(
+                      `[${options.workspaceId}] Late Roost remote read client release failed: ${formatErrorMessage(error)}`
+                    );
+                    return false;
+                  }
+                )
+              );
+            }
+          }
         }
         if (lateLeaseReleaseFailed && !incompletePhases.includes('lease-release')) {
           incompletePhases.push('lease-release');
         }
         if (incompletePhases.length > 0) {
-          const drainError = new RoostSyncDrainIncompleteError(incompletePhases);
+          const releaseSettled =
+            pendingNativeSettlements.length > 0 && !leaseReleaseRejected && !lateLeaseReleaseFailed
+              ? Promise.all(pendingNativeSettlements).then(
+                  (results) => results.every(Boolean) && !lateLeaseReleaseFailed
+                )
+              : undefined;
+          const drainError = new RoostSyncDrainIncompleteError(
+            incompletePhases,
+            undefined,
+            releaseSettled ? { releaseSettled } : undefined
+          );
           closeExit = Exit.fail(drainError);
           return yield* Effect.fail(drainError);
         }
@@ -2616,11 +2673,13 @@ export class RoostRemoteReadSyncLegacy {
     return (this.closing = (async () => {
       const incompletePhases: string[] = [];
       let closeError: unknown;
+      let releaseSettled: Promise<boolean> | undefined;
       try {
         await this.runtime.runPromise(this.service.close);
       } catch (error) {
         if (error instanceof RoostSyncDrainIncompleteError) {
           incompletePhases.push(...error.phases);
+          releaseSettled = error.releaseSettled;
         } else {
           closeError = error;
         }
@@ -2636,7 +2695,16 @@ export class RoostRemoteReadSyncLegacy {
         if (!disposeOk) incompletePhases.push('runtime-dispose');
       }
       if (incompletePhases.length > 0) {
-        throw new RoostSyncDrainIncompleteError(incompletePhases, closeError);
+        const canRecover =
+          closeError === undefined &&
+          !incompletePhases.includes('scope-close') &&
+          !incompletePhases.includes('runtime-dispose') &&
+          releaseSettled !== undefined;
+        throw new RoostSyncDrainIncompleteError(
+          incompletePhases,
+          closeError,
+          canRecover ? { releaseSettled } : undefined
+        );
       }
       if (closeError !== undefined) throw closeError;
     })());

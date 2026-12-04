@@ -1,5 +1,7 @@
 import { z } from 'zod';
-import { PermissionOutcomeSchema } from '../message-schemas';
+import { automationOriginSchema } from '../automations/contracts';
+import { MemoryBindingSchema } from '../memory-provider';
+import { normalizeSessionTurnInputConfig, PermissionOutcomeSchema } from '../message-schemas';
 import { decodeE2eeIntentRecord, E2EE_INTENT_KIND } from '../e2ee-execution-intent';
 import type { PermissionOutcome } from '../message';
 import type { SessionEntry } from './domain';
@@ -335,12 +337,26 @@ const VALID_ROOST_TURN_STATUSES = new Set([
   'canceled',
 ]);
 
-export function isValidRoostPrimaryContent(value: unknown): value is Record<string, unknown> {
+export function isValidRoostBusinessId(businessId: unknown): businessId is string {
+  return typeof businessId === 'string' && businessId.length > 0 && businessId.trim() === businessId;
+}
+
+export function isValidRoostPrimaryContent(
+  value: unknown,
+  businessId?: unknown
+): value is Record<string, unknown> {
+  if (businessId !== undefined && !isValidRoostBusinessId(businessId)) return false;
   return (
     isPlainObject(value) &&
     typeof value.role === 'string' &&
     VALID_ROOST_TURN_ROLES.has(value.role) &&
     typeof value.timestamp === 'string'
+  );
+}
+
+export function jsonStringifyRoostSafe(value: unknown): string {
+  return JSON.stringify(value, (_key, item) =>
+    typeof item === 'bigint' ? { integer: item.toString() } : item
   );
 }
 
@@ -405,6 +421,42 @@ export function normalizeRoostSessionEntry(businessId: string, value: unknown): 
   };
   if (items) normalized.items = items;
   else delete normalized.items;
+  delete normalized.__lody_roost_clear_fields_v1;
+  if (normalized.inputConfig !== undefined) {
+    try {
+      normalizeSessionTurnInputConfig(normalized.inputConfig);
+    } catch {
+      if (isPlainObject(normalized.inputConfig)) {
+        const sanitized: Record<string, unknown> = { ...normalized.inputConfig };
+        if (
+          sanitized.memory !== undefined &&
+          !MemoryBindingSchema.safeParse(sanitized.memory).success
+        ) {
+          delete sanitized.memory;
+        }
+        if (
+          sanitized._lodyAutomation !== undefined &&
+          !automationOriginSchema.safeParse(sanitized._lodyAutomation).success
+        ) {
+          delete sanitized._lodyAutomation;
+        }
+        try {
+          normalizeSessionTurnInputConfig(sanitized);
+          normalized.inputConfig = sanitized;
+        } catch {
+          delete sanitized.inputBlocks;
+          try {
+            normalizeSessionTurnInputConfig(sanitized);
+            normalized.inputConfig = sanitized;
+          } catch {
+            delete normalized.inputConfig;
+          }
+        }
+      } else {
+        delete normalized.inputConfig;
+      }
+    }
+  }
   return normalized as SessionEntry;
 }
 

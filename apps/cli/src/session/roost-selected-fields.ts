@@ -10,6 +10,7 @@ import {
   isValidRoostDispatchScalars,
   isValidRoostPrimaryContent,
   projectRoostSegments,
+  ROOST_CLEAR_FIELDS_KEY,
   type SessionEntry,
   type RoostHistorySegment,
 } from '@lody/shared/session-data';
@@ -361,11 +362,17 @@ export async function readRoostSelectedEntries(
     );
     const content = await selectedValue(host, member.turnId, { path: [key('content')] }, shape);
     if (isPrimarySegmentId(member.segmentId)) {
-      if (!isValidRoostPrimaryContent(content)) continue;
-      primaries.set(member.businessId, { member, content });
-    } else if (!primaries.has(member.businessId)) {
+      if (!isValidRoostPrimaryContent(content, member.businessId)) continue;
+      let cleanPrimary = content;
+      if (ROOST_CLEAR_FIELDS_KEY in content) {
+        cleanPrimary = { ...content };
+        delete cleanPrimary[ROOST_CLEAR_FIELDS_KEY];
+      }
+      primaries.set(member.businessId, { member, content: cleanPrimary });
+      segments.push({ ...member, content: cleanPrimary, sealed: false });
       continue;
     }
+    if (!primaries.has(member.businessId)) continue;
     segments.push({ ...member, content, sealed: false });
   }
   const entries = projectRoostSegments(segments) as SessionEntry[];

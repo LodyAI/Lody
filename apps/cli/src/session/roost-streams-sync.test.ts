@@ -2704,15 +2704,18 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
     );
     expect(
       isRoostHandleReleaseUnconfirmed(
-        new RoostSyncDrainIncompleteError(['rooms', 'tracked-fibers'])
+        new RoostSyncDrainIncompleteError([
+          'rooms',
+          'tracked-fibers',
+          'active-ensure',
+          'active-join',
+        ])
       )
     ).toBe(false);
     for (const phase of [
       'lease-release',
       'owner-acquire',
       'client-acquire',
-      'active-ensure',
-      'active-join',
       'scope-close',
       'runtime-dispose',
     ]) {

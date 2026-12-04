@@ -62,14 +62,20 @@ const DEFAULT_MAX_RESIDENT_ROOMS = 64;
 const LOCAL_BACKLOG_PROBE_CONCURRENCY = 2;
 export class RoostSyncDrainIncompleteError extends Error {
   readonly phases: readonly string[];
+  readonly releaseSettled?: Promise<boolean>;
 
-  constructor(phases: readonly string[], cause?: unknown) {
+  constructor(
+    phases: readonly string[],
+    cause?: unknown,
+    options?: { readonly releaseSettled?: Promise<boolean> }
+  ) {
     super(
       `Roost cloud history sync drain did not finish cleanly (${phases.join(', ')})`,
       cause !== undefined ? { cause } : undefined
     );
     this.name = 'RoostSyncDrainIncompleteError';
     this.phases = [...phases];
+    if (options?.releaseSettled) this.releaseSettled = options.releaseSettled;
   }
 }
 
@@ -77,8 +83,6 @@ const UNCONFIRMED_ROOST_HANDLE_RELEASE_PHASES = new Set<string>([
   'lease-release',
   'owner-acquire',
   'client-acquire',
-  'active-ensure',
-  'active-join',
   'scope-close',
   'runtime-dispose',
 ]);
@@ -2172,27 +2176,45 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
         rooms.clear();
         roomLocks.clear();
 
+        const pendingNativeSettlements: Promise<boolean>[] = [];
         if (ownerAcquiring) {
+          const pendingAcquire = ownerAcquiring;
           const acquireBudgetMs = yield* remainingPreLeaseMs(acquiringFloorBudgetMs);
           const acquireOk = yield* awaitBounded(
-            Deferred.await(ownerAcquiring).pipe(Effect.exit),
+            Deferred.await(pendingAcquire).pipe(Effect.exit),
             acquireBudgetMs
           );
-          if (!acquireOk) incompletePhases.push('owner-acquire');
+          if (!acquireOk) {
+            incompletePhases.push('owner-acquire');
+            pendingNativeSettlements.push(
+              Effect.runPromise(Deferred.await(pendingAcquire).pipe(Effect.exit)).then(
+                () => !lateLeaseReleaseFailed,
+                () => false
+              )
+            );
+          }
         }
 
         const lease = ownerLease;
         ownerLease = undefined;
+        let leaseReleaseRejected = false;
         if (lease) {
+          let releasePromise: Promise<void>;
+          try {
+            releasePromise = Promise.resolve(lease.release());
+          } catch (error) {
+            releasePromise = Promise.reject(error);
+          }
           const releaseOk = yield* awaitBounded(
             Effect.exit(
               Effect.tryPromise({
-                try: () => lease.release(),
+                try: () => releasePromise,
                 catch: (error) => error,
               })
             ).pipe(
               Effect.flatMap((releaseExit) => {
                 if (Exit.isFailure(releaseExit)) {
+                  leaseReleaseRejected = true;
                   options.logger.warn(
                     `[${options.workspaceId}] Roost owner release failed: ${formatErrorMessage(Cause.pretty(releaseExit.cause))}`
                   );
@@ -2203,14 +2225,39 @@ export const makeRoostStreamsSync = Effect.fnUntraced(function* (
             ),
             releaseTimeoutMs
           );
-          if (!releaseOk) incompletePhases.push('lease-release');
+          if (!releaseOk) {
+            incompletePhases.push('lease-release');
+            if (!leaseReleaseRejected) {
+              pendingNativeSettlements.push(
+                releasePromise.then(
+                  () => !lateLeaseReleaseFailed,
+                  (error) => {
+                    options.logger.warn(
+                      `[${options.workspaceId}] Late Roost owner release failed: ${formatErrorMessage(error)}`
+                    );
+                    return false;
+                  }
+                )
+              );
+            }
+          }
         }
         if (lateLeaseReleaseFailed && !incompletePhases.includes('lease-release')) {
           incompletePhases.push('lease-release');
         }
 
         if (incompletePhases.length > 0) {
-          const drainError = new RoostSyncDrainIncompleteError(incompletePhases);
+          const releaseSettled =
+            pendingNativeSettlements.length > 0 && !leaseReleaseRejected && !lateLeaseReleaseFailed
+              ? Promise.all(pendingNativeSettlements).then(
+                  (results) => results.every(Boolean) && !lateLeaseReleaseFailed
+                )
+              : undefined;
+          const drainError = new RoostSyncDrainIncompleteError(
+            incompletePhases,
+            undefined,
+            releaseSettled ? { releaseSettled } : undefined
+          );
           closeExit = Exit.fail(drainError);
           return yield* Effect.fail(drainError);
         }
@@ -2362,11 +2409,13 @@ export class RoostStreamsSyncLegacy {
     return (this.closing = (async () => {
       const incompletePhases: string[] = [];
       let closeError: unknown;
+      let releaseSettled: Promise<boolean> | undefined;
       try {
         await this.runtime.runPromise(this.service.close);
       } catch (error) {
         if (error instanceof RoostSyncDrainIncompleteError) {
           incompletePhases.push(...error.phases);
+          releaseSettled = error.releaseSettled;
         } else {
           closeError = error;
         }
@@ -2382,7 +2431,16 @@ export class RoostStreamsSyncLegacy {
         if (!disposeOk) incompletePhases.push('runtime-dispose');
       }
       if (incompletePhases.length > 0) {
-        throw new RoostSyncDrainIncompleteError(incompletePhases, closeError);
+        const canRecover =
+          closeError === undefined &&
+          !incompletePhases.includes('scope-close') &&
+          !incompletePhases.includes('runtime-dispose') &&
+          releaseSettled !== undefined;
+        throw new RoostSyncDrainIncompleteError(
+          incompletePhases,
+          closeError,
+          canRecover ? { releaseSettled } : undefined
+        );
       }
       if (closeError !== undefined) throw closeError;
     })());

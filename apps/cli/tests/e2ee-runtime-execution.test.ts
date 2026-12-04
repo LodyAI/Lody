@@ -5029,6 +5029,102 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
       );
       const dispatchAfterMalformed = await backend.readDispatchHistory(['user-protected-1']);
       expect(dispatchAfterMalformed.some((row) => row.id === 'user-protected-1')).toBe(true);
+
+      // Root-cause hardening: malformed inputConfig.memory, untrimmed businessId, primary clear-fields marker, and 64-bit bigint must never crash directory/dispatch/transcript reads.
+      const { fromApplicationJson } = await import('@loro-dev/roost/lody-history');
+      await foreignHistory.accept(
+        {
+          kind: 'message',
+          businessId: 'user-bad-memory-and-bigint',
+          segmentId: 'primary',
+          parents: [],
+          content: fromApplicationJson({
+            id: 'user-bad-memory-and-bigint',
+            role: 'user',
+            timestamp: '2026-12-04T00:06:20.000Z',
+            __lody_roost_clear_fields_v1: 1,
+            inputConfig: { memory: 'invalid-memory-binding' },
+            scheduleRun: { runId: BigInt('9007199254740993') },
+            items: [{ type: 'text', text: 'adversarial peer fields' }],
+          }),
+        },
+        { seal: true }
+      );
+      await foreignHistory.accept(
+        {
+          kind: 'message',
+          businessId: ' untrimmed-id ',
+          segmentId: 'primary',
+          parents: [],
+          content: encodeRoostContent({
+            id: ' untrimmed-id ',
+            role: 'user',
+            timestamp: '2026-12-04T00:06:21.000Z',
+            items: [{ type: 'text', text: 'untrimmed id' }],
+          }),
+        },
+        { seal: true }
+      );
+      await syncForeignToLocal();
+      await backend.readLatestGoal();
+      const latestAfterAdversarial = await backend.history.readLatestDirectoryPage!(40);
+      expect(
+        latestAfterAdversarial.rows.some((row) => row.turnId === 'user-bad-memory-and-bigint')
+      ).toBe(true);
+      expect(latestAfterAdversarial.rows.some((row) => row.turnId === ' untrimmed-id ')).toBe(
+        false
+      );
+      const queryAfterAdversarial = await backend.readHistoryQuery?.({
+        transcriptVisibility: true,
+      });
+      expect(queryAfterAdversarial?.some((row) => row.id === 'user-bad-memory-and-bigint')).toBe(
+        true
+      );
+      expect(queryAfterAdversarial?.some((row) => row.id === ' untrimmed-id ')).toBe(false);
+      const historyAfterAdversarial = await backend.readHistory();
+      expect(historyAfterAdversarial.some((row) => row.id === 'user-bad-memory-and-bigint')).toBe(
+        true
+      );
+
+      // Push malformed/untrimmed/duplicate peer primaries past the 40-turn latest window and confirm
+      // total logical history count and incremental dispatch tracking stay exact across subsequent appends.
+      const countBeforeAging = await backend.history.count();
+      for (let i = 0; i < 42; i += 1) {
+        await foreignHistory.accept(
+          {
+            kind: 'message',
+            businessId: `aged-turn-${i}`,
+            segmentId: 'primary',
+            parents: [],
+            content: encodeRoostContent({
+              id: `aged-turn-${i}`,
+              role: 'user',
+              timestamp: `2026-12-04T00:07:${String(i).padStart(2, '0')}.000Z`,
+              items: [{ type: 'text', text: `aged ${i}` }],
+            }),
+          },
+          { seal: true }
+        );
+      }
+      await syncForeignToLocal();
+      await backend.readLatestGoal();
+      expect(await backend.history.count()).toBe(countBeforeAging + 42);
+      const latestAgedPage = await backend.history.readLatestDirectoryPage!(40);
+      expect(latestAgedPage.rows).toHaveLength(40);
+      expect(latestAgedPage.hasMoreOlder).toBe(true);
+      await backend.appendHistoryTurn({
+        id: 'local-after-aging',
+        role: 'user',
+        userId: 'owner-user',
+        timestamp: '2026-12-04T00:08:00.000Z',
+        status: 'pending',
+        read: false,
+        items: [{ type: 'text', text: 'local append after aging' }],
+        fileDiff: [],
+      } as never);
+      expect(await backend.history.count()).toBe(countBeforeAging + 43);
+      const dispatchAfterAging = await backend.readDispatchHistory(['local-after-aging']);
+      expect(dispatchAfterAging.some((row) => row.id === 'local-after-aging')).toBe(true);
     } finally {
       await Promise.allSettled([
         backend.dispose?.(),

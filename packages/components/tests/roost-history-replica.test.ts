@@ -2566,9 +2566,33 @@ describe('createRoostHistoryReplica (M4)', () => {
     try {
       let primary1TurnId!: Uint8Array;
       let primary2TurnId!: Uint8Array;
+      let olderChunkItems: Uint8Array[];
       let machineItems: Uint8Array[];
       let attackerItems: Uint8Array[];
       await machineProducer.runWithIdb(async () => {
+        await machineProducer.history.accept(
+          {
+            kind: 'message',
+            businessId: 'a-guard-older-backfill',
+            segmentId: 'primary',
+            parents: [],
+            content: fromApplicationJson(makeUserTurn('a-guard-older-backfill', 'older-valid', 1)),
+          },
+          { seal: true }
+        );
+        olderChunkItems = await machineProducer.pullChunk();
+        for (let i = 0; i < 40; i += 1) {
+          await machineProducer.history.accept(
+            {
+              kind: 'message',
+              businessId: `a-guard-pad-${i}`,
+              segmentId: 'primary',
+              parents: [],
+              content: fromApplicationJson(makeUserTurn(`a-guard-pad-${i}`, `pad-${i}`, 2 + i)),
+            },
+            { seal: true }
+          );
+        }
         const c1 = await machineProducer.history.accept(
           {
             kind: 'message',
@@ -2673,8 +2697,19 @@ describe('createRoostHistoryReplica (M4)', () => {
           },
           { seal: true }
         );
+        await peerAttacker.history.accept(
+          {
+            kind: 'message',
+            businessId: 'a-guard-older-backfill',
+            segmentId: 'primary',
+            parents: [],
+            content: fromApplicationJson({}),
+          },
+          { seal: true }
+        );
         attackerItems = await peerAttacker.pullChunk();
       });
+      encServer.appendItems([await sealBatch(makeProvider(owner.signer), olderChunkItems!)]);
       encServer.appendItems([await sealBatch(makeProvider(owner.signer), machineItems!)]);
       encServer.appendItems([await sealBatch(makeProvider(peer.signer), attackerItems!)]);
 
@@ -2716,6 +2751,11 @@ describe('createRoostHistoryReplica (M4)', () => {
             },
           ],
         };
+        const olderBackfilled = await ownerReplica.history.readTurn('a-guard-older-backfill');
+        expect(olderBackfilled).toMatchObject({
+          state: 'ready',
+          turn: { id: 'a-guard-older-backfill', role: 'user' },
+        });
         const snap = await ownerReplica.readPublishedSnapshot();
         expect(snap.filter((entry) => entry.id === 'a-guard-1')).toHaveLength(1);
         expect(snap.find((entry) => entry.id === 'a-guard-1')).toMatchObject(expectedGuard1);

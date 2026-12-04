@@ -2704,6 +2704,144 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(transientReadClosed).toBe(1);
+
+    // Recoverable slow native lease-release timeout holds encryptedWorkspace until releaseSettled resolves true.
+    let recoverableClosed = 0;
+    const releaseSettledGate = Promise.withResolvers<boolean>();
+    const recoverableManager = makeManager({
+      drainBudgetMs: 100,
+      onClose: async () => {
+        recoverableClosed += 1;
+      },
+    });
+    Object.assign(recoverableManager, {
+      roostCloudHistory: {
+        sync: {
+          close: () =>
+            Promise.reject(
+              new RoostSyncDrainIncompleteError(['lease-release'], undefined, {
+                releaseSettled: releaseSettledGate.promise,
+              })
+            ),
+        },
+        pending: new Map(),
+        unsubscribe: () => {},
+      },
+    });
+    await expect(recoverableManager.cleanUp()).rejects.toThrow(/Roost cloud history drain/);
+    expect(recoverableClosed).toBe(0);
+    releaseSettledGate.resolve(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(recoverableClosed).toBe(1);
+
+    // createSessionBackend refuses destroyed SessionDocuments and deduplicates disposal when destroyed mid-creation.
+    const { createSessionBackend, disposeSessionBackend } =
+      await import('../src/session/session-backend');
+    await expect(
+      createSessionBackend({
+        sessionId: 'sess-destroyed-backend' as SessionId,
+        isDestroyed: true,
+      } as never)
+    ).rejects.toThrow(/destroyed/i);
+
+    let disposeCalls = 0;
+    const factoryGate = Promise.withResolvers<void>();
+    const racingDoc = {
+      sessionId: 'sess-destroy-race' as SessionId,
+      isDestroyed: false,
+      historyBackendFactory: async () => {
+        await factoryGate.promise;
+        return {
+          kind: 'roost' as const,
+          dispose: async () => {
+            disposeCalls += 1;
+          },
+        };
+      },
+    };
+    const createPromise = createSessionBackend(racingDoc as never, { historyBackend: 'roost' });
+    await Promise.resolve();
+    racingDoc.isDestroyed = true;
+    const disposePromise = disposeSessionBackend(racingDoc as never);
+    factoryGate.resolve();
+    await expect(createPromise).rejects.toThrow(/destroyed/i);
+    await disposePromise;
+    expect(disposeCalls).toBe(1);
+
+    // Recoverable releaseSettled that already resolved true before cleanUp finishes still closes encryptedWorkspace.
+    let alreadySettledClosed = 0;
+    const alreadySettledManager = makeManager({
+      drainBudgetMs: 100,
+      onClose: async () => {
+        alreadySettledClosed += 1;
+      },
+    });
+    Object.assign(alreadySettledManager, {
+      roostCloudHistory: {
+        sync: {
+          close: () =>
+            Promise.reject(
+              new RoostSyncDrainIncompleteError(['lease-release'], undefined, {
+                releaseSettled: Promise.resolve(true),
+              })
+            ),
+        },
+        pending: new Map(),
+        unsubscribe: () => {},
+      },
+    });
+    await alreadySettledManager.cleanUp();
+    expect(alreadySettledClosed).toBe(1);
+
+    // Recoverable releaseSettled that resolves true before pauseRoostCloudHistory resumes sync without stranding it.
+    let resumedSyncCount = 0;
+    const pauseRecoveryManager = makeManager({
+      drainBudgetMs: 100,
+      onClose: async () => {},
+    });
+    Object.assign(pauseRecoveryManager, {
+      roostCloudHistoryMachineId: 'machine-pause-recovery',
+      remoteStreamsConfig: {
+        streamsBaseUrl: 'https://streams.invalid',
+        bucketId: 'lody-ec',
+        shardHostSuffix: undefined,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok-pause-recovery'),
+      },
+      roostCloudHistory: {
+        sync: {
+          pendingWork: () => new Map(),
+          close: () =>
+            Promise.reject(
+              new RoostSyncDrainIncompleteError(['lease-release'], undefined, {
+                releaseSettled: Promise.resolve(true),
+              })
+            ),
+        },
+        pending: new Map(),
+        unsubscribe: () => {},
+        createSync: () => {
+          resumedSyncCount += 1;
+          return {
+            enqueue: () => {},
+            remove: () => {},
+            close: async () => {},
+          };
+        },
+      },
+    });
+    try {
+      await (
+        pauseRecoveryManager as unknown as { pauseRoostCloudHistory: () => Promise<void> }
+      ).pauseRoostCloudHistory();
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      expect(resumedSyncCount).toBe(1);
+    } finally {
+      await pauseRecoveryManager.cleanUp({ fast: true });
+    }
   });
 
   it('wakes encrypted Roost sync and remote-read sync on subscribeEpochReady and unsubscribes on cleanUp', async () => {

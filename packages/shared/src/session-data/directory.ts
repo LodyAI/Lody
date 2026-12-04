@@ -1,3 +1,4 @@
+import { MemoryBindingSchema } from '../memory-provider';
 import { normalizeSessionTurnInputConfig } from '../message-schemas';
 import { SESSION_DIRECTORY_INPUT_CONFIG_KEYS, type SessionDirectoryScalars } from './domain';
 
@@ -80,12 +81,20 @@ export function pickDirectoryInputConfig(source: unknown): unknown {
   for (const key of SESSION_DIRECTORY_INPUT_CONFIG_KEYS) {
     if (source[key] !== undefined) picked[key] = source[key];
   }
-  const normalized = normalizeSessionTurnInputConfig({
-    memory: picked.memory,
-    mcpServerIds: picked.mcpServerIds,
-    configOptionValues: picked.configOptionValues,
-    cliType: picked.cliType,
-    agentType: picked.agentType,
-  });
-  return { ...picked, ...normalized };
+  if (picked.memory !== undefined && !MemoryBindingSchema.safeParse(picked.memory).success) {
+    delete picked.memory;
+  }
+  let normalized: unknown;
+  try {
+    normalized = normalizeSessionTurnInputConfig({
+      memory: picked.memory,
+      mcpServerIds: picked.mcpServerIds,
+      configOptionValues: picked.configOptionValues,
+      cliType: picked.cliType,
+      agentType: picked.agentType,
+    });
+  } catch {
+    normalized = undefined;
+  }
+  return record(normalized) ? { ...picked, ...normalized } : picked;
 }

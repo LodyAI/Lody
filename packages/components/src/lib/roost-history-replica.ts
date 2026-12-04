@@ -1074,12 +1074,12 @@ export function createRoostHistoryReplica(
   };
 
   const readTurnById = async (turnId: string): Promise<SessionTurnRead> => {
-    const { local, value: visible } = await readWithBackwardFill(
+    const { local, value: entry } = await readWithBackwardFill(
       core.localWrittenIds.has(turnId),
-      (opened) => opened.history.readVisibleByBusinessId(turnId),
-      (entries) => entries.length > 0
+      async (opened) =>
+        selectAuthoritativeVisibleEntry(opened, await opened.history.readVisibleByBusinessId(turnId)),
+      (found) => found !== undefined
     );
-    const entry = selectAuthoritativeVisibleEntry(local, visible);
     if (!entry) return { state: 'missing' };
     const [projected] = await projectVisibleEntries(local, [entry]);
     return projected
@@ -1108,20 +1108,22 @@ export function createRoostHistoryReplica(
       return map;
     };
     const idsMap = await loadIdsMap(turnIds);
-    const missingIds = turnIds.filter((id) => !idsMap.get(id)?.length);
+    let selectedIds = await selectAuthoritativePrimaryTurnIds(local, idsMap);
+    const missingIds = turnIds.filter((id) => !selectedIds.has(id));
     if (missingIds.length > 0) {
       await prepareLatestWindow();
       core.assertNotRefused();
       await ensureBackwardSatisfied(local, async () => {
         const found = await loadIdsMap(missingIds);
-        return missingIds.every((id) => (found.get(id)?.length ?? 0) > 0);
+        const valid = await selectAuthoritativePrimaryTurnIds(local, found);
+        return missingIds.every((id) => valid.has(id));
       });
       core.assertNotRefused();
       for (const [businessId, list] of await loadIdsMap(missingIds)) {
         idsMap.set(businessId, list);
       }
+      selectedIds = await selectAuthoritativePrimaryTurnIds(local, idsMap);
     }
-    const selectedIds = await selectAuthoritativePrimaryTurnIds(local, idsMap);
     const physicalIds = turnIds
       .map((id) => selectedIds.get(id))
       .filter((id): id is Uint8Array => id !== undefined);
@@ -1147,12 +1149,15 @@ export function createRoostHistoryReplica(
     leftTurnId: string,
     rightTurnId: string
   ): Promise<number | null> => {
-    const { local, value: found } = await readWithBackwardFill(
+    const { value: selected } = await readWithBackwardFill(
       core.localWrittenIds.has(leftTurnId) && core.localWrittenIds.has(rightTurnId),
-      (opened) => opened.history.readVisiblePrimaryTurnIdsByBusinessIds([leftTurnId, rightTurnId]),
-      (map) => Boolean(map.get(leftTurnId)?.length && map.get(rightTurnId)?.length)
+      async (opened) =>
+        selectAuthoritativePrimaryTurnIds(
+          opened,
+          await opened.history.readVisiblePrimaryTurnIdsByBusinessIds([leftTurnId, rightTurnId])
+        ),
+      (map) => map.has(leftTurnId) && map.has(rightTurnId)
     );
-    const selected = await selectAuthoritativePrimaryTurnIds(local, found);
     const left = selected.get(leftTurnId);
     const right = selected.get(rightTurnId);
     if (!left || !right) return null;
@@ -1203,7 +1208,11 @@ export function createRoostHistoryReplica(
       const local = await prepareLocal();
       await ensureBackwardSatisfied(
         local,
-        async () => (await local.history.readVisibleByBusinessId(userTurnId)).length > 0
+        async () =>
+          selectAuthoritativeVisibleEntry(
+            local,
+            await local.history.readVisibleByBusinessId(userTurnId)
+          ) !== undefined
       );
       core.assertNotRefused();
       await local.history.catchUpIndex();

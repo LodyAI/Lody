@@ -251,7 +251,13 @@ export class RoostSessionBackend implements SessionBackend {
     const entries = await this.history.readAll();
     return entries.map((entry) => ({
       ...entry,
-      inputConfig: normalizeSessionTurnInputConfig(entry.inputConfig),
+      inputConfig: (() => {
+        try {
+          return normalizeSessionTurnInputConfig(entry.inputConfig);
+        } catch {
+          return undefined;
+        }
+      })(),
     })) as SessionHistoryInput[];
   }
 
