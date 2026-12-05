@@ -15,6 +15,7 @@ import {
   signGenesisRecord,
   signLedgerRecord,
   verifyLedger,
+  snapshotDownloadBudget,
 } from '@lody/e2ee-core/protocol';
 import { importBrowserDevice } from '@lody/e2ee-core/adapters/browser-crypto';
 import { encodeEpochStagedGroup } from '@lody/e2ee-core/host';
@@ -25,6 +26,7 @@ import {
   makePersonalCloudNetwork,
   type PersonalCloudConnection,
 } from '../src/network';
+import vector from '../../e2ee-core/test/ledger-v2-vector.json';
 
 const hash = '11'.repeat(32);
 const scope = {
@@ -46,7 +48,7 @@ function fixture(
   networkScope = scope,
   options: Pick<
     Parameters<typeof makePersonalCloudNetwork>[0],
-    'genesisRecordHex' | 'retryBackoffMs' | 'requestTimeoutMs'
+    'genesisRecordHex' | 'retryBackoffMs' | 'requestTimeoutMs' | 'snapshotRoutes'
   > = {}
 ) {
   let account: string | null = scope.accountId;
@@ -243,13 +245,8 @@ it('qualifies an approved snapshot through complete history bound to the borrowe
   const pages = await Effect.runPromise(proof);
   expect(pages.flatMap((page) => page.recordsHex)).toEqual(['aa', 'bb']);
   expect(seen).toEqual([
-    { workspaceId: scope.workspaceId, credential: 'ab'.repeat(32) },
-    {
-      workspaceId: scope.workspaceId,
-      credential: 'ab'.repeat(32),
-      cursor: 'next',
-      checkpoint: { length: 2, headHash: hash },
-    },
+    { workspaceId: scope.workspaceId, credential: 'ab'.repeat(32), fromIndex: 0, limit: 129 },
+    { workspaceId: scope.workspaceId, credential: 'ab'.repeat(32), cursor: 'next', limit: 129 },
   ]);
   switchAccount('account-B');
   expect(Exit.isFailure(await Effect.runPromiseExit(proof))).toBe(true);
@@ -817,7 +814,7 @@ const failureOf = (exit: Exit.Exit<unknown, unknown>) =>
 const causeOf = (exit: Exit.Exit<unknown, unknown>) =>
   (failureOf(exit) as { cause?: unknown } | null)?.cause;
 
-it('a revoked credential still reads the ledger under the account login, so the revocation can be verified', async () => {
+it('a revoked credential fails with its refusal and never re-reads the ledger under the account login', async () => {
   const seen: unknown[] = [];
   const { network } = fixture(async (name, args) => {
     expect(name).toBe('e2eeWorkspaces:history');
@@ -826,19 +823,21 @@ it('a revoked credential still reads the ledger under the account login, so the 
     return page(['aa', 'bb']);
   });
   const ledger = network.ledger('ab'.repeat(32));
-  const read = await Effect.runPromise(ledger.source.readAfter('opaque/0'));
-  expect(read.records.map((record) => Buffer.from(record).toString('hex'))).toEqual(['aa', 'bb']);
-  // The same page request, first with the credential, then under the account login only.
+  const feed = await Effect.runPromiseExit(ledger.source.readAfter('opaque/0'));
+  expect(failureOf(feed)).toMatchObject({ _tag: 'LedgerFeedError' });
+  expect(causeOf(feed)).toBeInstanceOf(E2eeAccessRefusal);
+  expect(causeOf(feed)).toMatchObject({ code: 'e2ee_device_revoked' });
   expect(seen).toEqual([
-    { workspaceId: scope.workspaceId, credential: 'ab'.repeat(32), after: 'opaque/0' },
-    { workspaceId: scope.workspaceId, after: 'opaque/0' },
+    { workspaceId: scope.workspaceId, credential: 'ab'.repeat(32), after: 'opaque/0', limit: 129 },
   ]);
   seen.length = 0;
-  const log = await Effect.runPromise(ledger.log.read(scope.genesis));
-  expect(log.records).toHaveLength(2);
+  expect(Exit.isFailure(await Effect.runPromiseExit(ledger.log.read(scope.genesis)))).toBe(true);
+  const join = await Effect.runPromiseExit(ledger.join.readRecords(0, 129));
+  expect(failureOf(join)).toMatchObject({ _tag: 'LedgerLogError' });
+  expect(causeOf(join)).toBeInstanceOf(E2eeAccessRefusal);
   expect(seen).toEqual([
-    { workspaceId: scope.workspaceId, credential: 'ab'.repeat(32) },
-    { workspaceId: scope.workspaceId },
+    { workspaceId: scope.workspaceId, credential: 'ab'.repeat(32), fromIndex: 0, limit: 129 },
+    { workspaceId: scope.workspaceId, credential: 'ab'.repeat(32), fromIndex: 0, limit: 129 },
   ]);
 });
 
@@ -861,16 +860,6 @@ it.each([
     expect(causeOf(exit) instanceof E2eeAccessRefusal).toBe(access);
   }
 );
-
-it('keeps the credential refusal when the account-login read also fails', async () => {
-  const { network } = fixture(async (_name, args) => {
-    if ((args as { credential?: string }).credential) throw refusal('e2ee_device_revoked');
-    throw new Error('synthetic offline');
-  });
-  const exit = await Effect.runPromiseExit(network.ledger('ab'.repeat(32)).source.readAfter('-1'));
-  expect(causeOf(exit)).toBeInstanceOf(E2eeAccessRefusal);
-  expect(causeOf(exit)).toMatchObject({ code: 'e2ee_device_revoked' });
-});
 
 it('only a credential-bound call types its refusal as access loss, and only for the same account', async () => {
   let fail = refusal('e2ee_device_revoked');
@@ -1153,7 +1142,12 @@ it.each(['committed', 'conflict'] as const)(
     expect(remote.nextOffset).toBe('remote-tail');
     expect(calls[1]).toEqual({
       name: 'e2eeWorkspaces:history',
-      args: { workspaceId: scope.workspaceId, credential: 'cc'.repeat(32), after: offset },
+      args: {
+        workspaceId: scope.workspaceId,
+        credential: 'cc'.repeat(32),
+        after: offset,
+        limit: 129,
+      },
     });
   }
 );
@@ -1665,4 +1659,139 @@ it('populates withinRoundCache when consuming inlineMailboxStatuses after put', 
   expect(first).toEqual({ ...target, revision: 2, status: 'EnvelopeStored' });
   expect(second).toEqual(first);
   expect(calls).toEqual(['e2eeMailbox:put']);
+});
+
+it('pages every feed read in position mode: genesis from index 0, a stored offset by after', async () => {
+  const seen: unknown[] = [];
+  const { network } = fixture(async (_name, args) => {
+    seen.push(args);
+    return page(['aa']);
+  });
+  const ledger = network.ledger('ab'.repeat(32));
+  await Effect.runPromise(ledger.source.readAfter('-1'));
+  await Effect.runPromise(ledger.source.readAfter('opaque/7'));
+  expect(seen).toEqual([
+    { workspaceId: scope.workspaceId, credential: 'ab'.repeat(32), fromIndex: 0, limit: 129 },
+    { workspaceId: scope.workspaceId, credential: 'ab'.repeat(32), after: 'opaque/7', limit: 129 },
+  ]);
+});
+
+it('accepts a full 129-record page of a ledger past 16,384 records and refuses 130', async () => {
+  let records = 129;
+  const seen: unknown[] = [];
+  const { network } = fixture(async (_name, args) => {
+    seen.push(args);
+    return {
+      ...page(Array.from({ length: records }, () => 'aa')),
+      startIndex: 20_000,
+      checkpoint: { length: 40_000, headHash: '22'.repeat(32) },
+      position: 'opaque/20129',
+      nextCursor: 'more',
+    };
+  });
+  const join = network.ledger('ab'.repeat(32)).join;
+  const read = await Effect.runPromise(join.readRecords(20_000, 129));
+  expect(read.records).toHaveLength(129);
+  expect(read.tip.length).toBe(40_000);
+  expect(Buffer.from(read.tip.head.toBytes()).toString('hex')).toBe('22'.repeat(32));
+  expect(read.nextOffset).toBe('opaque/20129');
+  expect(seen).toEqual([
+    { workspaceId: scope.workspaceId, credential: 'ab'.repeat(32), fromIndex: 20_000, limit: 129 },
+  ]);
+  records = 130;
+  expect(failureOf(await Effect.runPromiseExit(join.readRecords(20_000, 129)))).toMatchObject({
+    _tag: 'LedgerLogError',
+  });
+});
+
+it('refuses a join page that does not start at the requested index or names another genesis', async () => {
+  let reply: object = { ...page(['aa']), startIndex: 1 };
+  const { network } = fixture(async () => reply);
+  const join = network.ledger('ab'.repeat(32)).join;
+  expect(Exit.isFailure(await Effect.runPromiseExit(join.readRecords(0, 129)))).toBe(true);
+  reply = { ...page(['aa']), genesisHash: '33'.repeat(32) };
+  expect(Exit.isFailure(await Effect.runPromiseExit(join.readRecords(0, 129)))).toBe(true);
+  reply = page(['aa']);
+  expect((await Effect.runPromise(join.readRecords(0, 129))).records).toHaveLength(1);
+});
+
+const snapshotVector = vector.snapshotV7;
+const snapshotRoutes = (account: () => string | null = () => 'session') => {
+  const seen: { path: string; headers: Headers }[] = [];
+  const fromHex = (value: string) => new Uint8Array(Buffer.from(value, 'hex'));
+  const bodies: Record<string, Uint8Array<ArrayBuffer>> = {
+    [`/e2ee/workspaces/${scope.workspaceId}/snapshots/${snapshotVector.stateDigest}/manifest`]:
+      fromHex(snapshotVector.manifestHex),
+    [`/e2ee/workspaces/${scope.workspaceId}/snapshots/${snapshotVector.stateDigest}/chunks/0`]:
+      fromHex(snapshotVector.snapshotHex),
+  };
+  const fetch = (async (input: URL | RequestInfo, init?: RequestInit) => {
+    const url = new URL(String(input));
+    seen.push({ path: url.pathname, headers: new Headers(init?.headers) });
+    const body = bodies[url.pathname];
+    return body
+      ? new Response(body, { status: 200, headers: { 'content-length': String(body.length) } })
+      : new Response(JSON.stringify({ code: 'e2ee_device_revoked' }), { status: 403 });
+  }) as typeof globalThis.fetch;
+  return {
+    seen,
+    routes: {
+      origin: 'https://deployment.example',
+      sessionToken: () => Effect.succeed(account()),
+      fetch,
+    },
+  };
+};
+const digestOf = (value: string) =>
+  Result.getOrThrow(Bytes.stateDigest(new Uint8Array(Buffer.from(value, 'hex'))));
+const snapshotBudget = Result.getOrThrow(snapshotDownloadBudget(129));
+
+it('reads a checkpoint snapshot over the streamed routes with the session token and device credential', async () => {
+  const { routes, seen } = snapshotRoutes();
+  const { network } = fixture(
+    async () => {
+      throw new Error('no RPC');
+    },
+    scope,
+    { snapshotRoutes: routes }
+  );
+  const bytes = await Effect.runPromise(
+    network
+      .ledger('ab'.repeat(32))
+      .join.readSnapshot(digestOf(snapshotVector.stateDigest), snapshotBudget)
+  );
+  expect(Buffer.from(bytes).toString('hex')).toBe(snapshotVector.snapshotHex);
+  expect(seen.map((row) => row.path.split('/').at(-1))).toEqual(['manifest', '0']);
+  expect(seen[0]!.headers.get('authorization')).toBe('Bearer session');
+  expect(seen[0]!.headers.get('x-lody-e2ee-credential')).toBe('ab'.repeat(32));
+});
+
+it('fails a snapshot read with its refusal, or at all without configured routes', async () => {
+  const { routes } = snapshotRoutes();
+  const { network } = fixture(
+    async () => {
+      throw new Error('no RPC');
+    },
+    scope,
+    { snapshotRoutes: routes }
+  );
+  const refused = await Effect.runPromiseExit(
+    network.ledger('ab'.repeat(32)).join.readSnapshot(digestOf('44'.repeat(32)), snapshotBudget)
+  );
+  expect(failureOf(refused)).toMatchObject({ _tag: 'LedgerLogError' });
+  expect(causeOf(refused)).toMatchObject({
+    _tag: 'SnapshotReadError',
+    code: 'refused',
+    detail: 'e2ee_device_revoked',
+  });
+  const unconfigured = fixture(async () => page(['aa'])).network;
+  expect(
+    failureOf(
+      await Effect.runPromiseExit(
+        unconfigured
+          .ledger('ab'.repeat(32))
+          .join.readSnapshot(digestOf(snapshotVector.stateDigest), snapshotBudget)
+      )
+    )
+  ).toMatchObject({ _tag: 'LedgerLogError' });
 });
