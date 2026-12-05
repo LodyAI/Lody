@@ -1,12 +1,12 @@
 import { Effect, Layer } from 'effect';
-import { bytesEqual, MAX_RETAINED_STATE_BYTES } from '../../internal/foundation/cbor';
+import { bytesEqual, MAX_FEED_ORIGIN_BYTES } from '../../internal/foundation/cbor';
 import { LocalStoreError } from '../../services/errors';
 import { LedgerFeedStore, type LedgerFeedTail } from '../../services/stores';
 import { WorkspaceScope } from '../../services/workspace';
 import { openSqliteStore, type SqliteFileOptions } from './store';
 
 const APPLICATION_ID = 0x4c454633;
-const MAX_ORIGIN_BYTES = MAX_RETAINED_STATE_BYTES;
+const MAX_ORIGIN_BYTES = MAX_FEED_ORIGIN_BYTES;
 const fail = (reason: LocalStoreError['reason']) =>
   new LocalStoreError({ store: 'LedgerFeedStore', reason });
 const metaTable = (name: string) =>
@@ -48,7 +48,10 @@ export const sqliteLedgerFeedStore = (options: SqliteFileOptions) =>
           const schema = connection
             .prepare("SELECT sql FROM sqlite_schema WHERE name='feed_meta' AND type='table'")
             .get() as { sql?: string } | undefined;
-          if (schema?.sql?.includes('BETWEEN 1 AND 16777216'))
+          if (
+            schema?.sql?.includes('BETWEEN 1 AND 16777216') ||
+            schema?.sql?.includes('BETWEEN 1 AND 67108864')
+          )
             connection
               .transaction(() => {
                 connection.exec(`${metaTable('feed_meta_expanded')};
@@ -65,7 +68,39 @@ export const sqliteLedgerFeedStore = (options: SqliteFileOptions) =>
           catch: (error) =>
             error instanceof LocalStoreError ? error : fail(db.open ? 'storage' : 'closed'),
         });
-      const meta = () => {
+      const metaHeader = () => {
+        const row = db
+          .prepare(
+            'SELECT genesis,length(origin) AS origin_len,origin_count,head,count,offset,bootstrap,bytes FROM feed_meta WHERE id=1'
+          )
+          .get() as Record<string, unknown> | undefined;
+        if (!row || !(row.genesis instanceof Uint8Array) || !bytesEqual(row.genesis, genesis))
+          throw fail('corrupt');
+        if (row.origin_len === null) return null;
+        if (
+          typeof row.origin_len !== 'number' ||
+          row.origin_len < 1 ||
+          typeof row.origin_count !== 'number' ||
+          !(row.head instanceof Uint8Array) ||
+          typeof row.count !== 'number' ||
+          typeof row.offset !== 'string' ||
+          (row.bootstrap !== 0 && row.bootstrap !== 1) ||
+          typeof row.bytes !== 'number'
+        )
+          throw fail('corrupt');
+        return {
+          originLength: row.origin_len,
+          originCount: row.origin_count,
+          tail: {
+            head: new Uint8Array(row.head),
+            count: row.count,
+            offset: row.offset,
+            bootstrap: row.bootstrap === 1,
+            bytes: row.bytes,
+          } satisfies LedgerFeedTail,
+        };
+      };
+      const meta = (maxBytes?: number) => {
         const row = db
           .prepare(
             'SELECT genesis,origin,origin_count,head,count,offset,bootstrap,bytes FROM feed_meta WHERE id=1'
@@ -84,6 +119,8 @@ export const sqliteLedgerFeedStore = (options: SqliteFileOptions) =>
           typeof row.bytes !== 'number'
         )
           throw fail('corrupt');
+        if (maxBytes !== undefined && (row.origin.byteLength > maxBytes || row.bytes > maxBytes))
+          throw fail('capacity');
         return {
           origin: new Uint8Array(row.origin),
           originCount: row.origin_count,
@@ -101,34 +138,46 @@ export const sqliteLedgerFeedStore = (options: SqliteFileOptions) =>
           .prepare('UPDATE feed_meta SET head=?,count=?,offset=?,bootstrap=?,bytes=? WHERE id=1')
           .run(tail.head, tail.count, tail.offset, tail.bootstrap ? 1 : 0, tail.bytes);
       return LedgerFeedStore.of({
-        load: (maxRecords) =>
+        load: (maxRecords, maxBytes) =>
           sql(() =>
             db
               .transaction(() => {
-                const stored = meta();
+                if (maxBytes !== undefined && (!Number.isSafeInteger(maxBytes) || maxBytes < 1))
+                  throw fail('capacity');
+                const header = metaHeader();
+                if (!header) return null;
+                if (header.tail.count - header.originCount > maxRecords) throw fail('capacity');
+                if (
+                  maxBytes !== undefined &&
+                  (header.originLength > maxBytes || header.tail.bytes > maxBytes)
+                )
+                  throw fail('capacity');
+                const stored = meta(maxBytes);
                 if (!stored) return null;
-                if (stored.tail.count - stored.originCount > maxRecords) throw fail('capacity');
                 const rows = db
                   .prepare('SELECT position,record FROM feed_records ORDER BY position LIMIT ?')
                   .all(maxRecords + 1) as { position: unknown; record: unknown }[];
+                let totalBytes = stored.origin.byteLength;
                 const records = rows.map((row, index) => {
                   if (
                     row.position !== stored.originCount + index + 1 ||
                     !(row.record instanceof Uint8Array)
                   )
                     throw fail('corrupt');
+                  totalBytes += row.record.byteLength;
+                  if (maxBytes !== undefined && totalBytes > maxBytes) throw fail('capacity');
                   return new Uint8Array(row.record);
                 });
                 return { ...stored, records };
               })
               .deferred()
           ),
-        tail: () => sql(() => meta()?.tail ?? null),
+        tail: () => sql(() => metaHeader()?.tail ?? null),
         recordAt: (count) =>
           sql(() =>
             db
               .transaction(() => {
-                const stored = meta();
+                const stored = metaHeader();
                 if (
                   !stored ||
                   !Number.isSafeInteger(count) ||
@@ -148,7 +197,7 @@ export const sqliteLedgerFeedStore = (options: SqliteFileOptions) =>
           sql(() =>
             db
               .transaction(() => {
-                if (meta()) throw fail('conflict');
+                if (metaHeader()) throw fail('conflict');
                 db.prepare('UPDATE feed_meta SET origin=?,origin_count=? WHERE id=1').run(
                   origin,
                   originCount
@@ -256,7 +305,7 @@ export const sqliteLedgerFeedStore = (options: SqliteFileOptions) =>
           sql(() =>
             db
               .transaction(() => {
-                const stored = meta();
+                const stored = metaHeader();
                 if (!stored || !sameTail(stored.tail, expected)) throw fail('conflict');
                 const insert = db.prepare('INSERT INTO feed_records(position,record) VALUES(?,?)');
                 const first = expected.count + 1;

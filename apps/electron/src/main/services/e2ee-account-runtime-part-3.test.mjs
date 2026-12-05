@@ -28,6 +28,7 @@ import {
   claimCalls,
   createAccountWorkspace,
   criticalPath,
+  decodeRecord,
   deferredMember,
   derivePairingKeys,
   disposePairingKeys,
@@ -50,6 +51,7 @@ import {
   personalApprovalFixture,
   personalApprovalRequest,
   plain,
+  prepareLedgerCommand,
   randomUUID,
   readObservedLedgerTip,
   readdir,
@@ -58,12 +60,14 @@ import {
   retainObservedLedgerTip,
   rotatedTeam,
   settle,
+  signLedgerRecord,
   slowSignIn,
   slowSignInAccount,
   test,
   twoDeviceMemberJoin,
   verifyLedger
 } from './e2ee-account-runtime-test-helpers.mjs'
+import { deviceIdOf } from '@lody/e2ee-core/protocol'
 
 void test('a personal delivery retry cannot cross a same-account logout and login generation', async () => {
   let outage = true
@@ -919,6 +923,163 @@ void test('after a failed first delivery, main retries the account-pairing key o
   )
 })
 
+void test('a newer request for keys already admitted receives the admission still in force', async (t) => {
+  const { f, newDevice, requester, approving, appended } = await accountPairingFixture(t)
+  const approve = async (request) => {
+    const preview = await Effect.runPromise(approving.inspectAccountPairing(request.pairingString))
+    return Effect.runPromise(
+      approving.approveAccountPairing({
+        pairingString: request.pairingString,
+        requestId: preview.requestId,
+        workspaceIds: [f.workspaceId]
+      })
+    )
+  }
+  const earlier = await Effect.runPromise(requester.requestAccountPairing({}))
+  assert.deepEqual((await approve(earlier)).workspaces, [
+    { workspaceId: f.workspaceId, outcome: 'admitted' }
+  ])
+  await Effect.runPromise(requester.cancelAccountPairing())
+  const newer = await Effect.runPromise(requester.requestAccountPairing({}))
+  assert.notEqual(newer.pairingString, earlier.pairingString)
+  assert.deepEqual((await approve(newer)).workspaces, [
+    { workspaceId: f.workspaceId, outcome: 'admitted' }
+  ])
+  assert.equal(appended.length, 1)
+  const joined = await Effect.runPromise(requester.accountPairingRequest())
+  assert.equal(joined.status, 'joined')
+  const opened = await Effect.runPromise(newDevice.host.open(f.workspaceId))
+  assert.equal(opened.deviceKind, 'personal')
+})
+
+void test('another active device of the same member redelivers a still-valid admission after the original approver was revoked', async (t) => {
+  const { f, approver, newDevice, genesisHash, requester, approving, appended, hostFor } =
+    await accountPairingFixture(t)
+  const approveWith = async (host, request) => {
+    const preview = await Effect.runPromise(host.inspectAccountPairing(request.pairingString))
+    return Effect.runPromise(
+      host.approveAccountPairing({
+        pairingString: request.pairingString,
+        requestId: preview.requestId,
+        workspaceIds: [f.workspaceId]
+      })
+    )
+  }
+  const secondApprover = await f.open('apprvr-2')
+  const secondRequester = hostFor(secondApprover, 'account-pairing-req2.sqlite')
+  const pairSecond = await Effect.runPromise(secondRequester.requestAccountPairing({}))
+  assert.deepEqual((await approveWith(approving, pairSecond)).workspaces, [
+    { workspaceId: f.workspaceId, outcome: 'admitted' }
+  ])
+  const secondJoined = await Effect.runPromise(secondRequester.accountPairingRequest())
+  assert.equal(secondJoined.status, 'joined')
+
+  const earlier = await Effect.runPromise(requester.requestAccountPairing({}))
+  assert.deepEqual((await approveWith(approving, earlier)).workspaces, [
+    { workspaceId: f.workspaceId, outcome: 'admitted' }
+  ])
+  const appendsBeforeRevoke = appended.length
+
+  const genesis = Result.getOrThrow(Bytes.genesisHash(Buffer.from(genesisHash, 'hex')))
+  const ledger = await Effect.runPromise(approver.host.ledgerView(f.workspaceId))
+  const records = ledger.recordsHex.map((value) => Buffer.from(value, 'hex'))
+  const view = Result.getOrThrow(
+    verifyLedger({
+      anchor: genesis,
+      records,
+      checkpoint: { head: hashRecordBytes(records.at(-1)), length: records.length }
+    })
+  )
+  const firstSigner = await Effect.runPromise(approver.custody.openDevice(genesis))
+  const secondSigner = await Effect.runPromise(secondApprover.custody.openDevice(genesis))
+  const revoke = await Effect.runPromise(
+    signLedgerRecord(
+      Result.getOrThrow(
+        prepareLedgerCommand(view, Result.getOrThrow(Bytes.deviceId(secondSigner.deviceId)), {
+          _tag: 'RevokeDevice',
+          target: Result.getOrThrow(Bytes.deviceId(firstSigner.deviceId))
+        })
+      ),
+      secondSigner.ledgerSigner
+    )
+  )
+  await f.append(approver, genesisHash, Buffer.from(revoke).toString('hex'))
+
+  await Effect.runPromise(requester.cancelAccountPairing())
+  const newer = await Effect.runPromise(requester.requestAccountPairing({}))
+  assert.notEqual(newer.pairingString, earlier.pairingString)
+  const secondApproving = hostFor(secondApprover, 'account-pairing-appr2.sqlite')
+  assert.deepEqual((await approveWith(secondApproving, newer)).workspaces, [
+    { workspaceId: f.workspaceId, outcome: 'admitted' }
+  ])
+  assert.equal(appended.length, appendsBeforeRevoke)
+  const joined = await Effect.runPromise(requester.accountPairingRequest())
+  assert.equal(joined.status, 'joined')
+  const opened = await Effect.runPromise(newDevice.host.open(f.workspaceId))
+  assert.equal(opened.deviceKind, 'personal')
+})
+
+void test('an approver retrying a lost append reply publishes nothing once the new device was revoked', async (t) => {
+  const { f, approver, genesisHash, cloud, requester, approving } = await accountPairingFixture(t)
+  const genesis = Result.getOrThrow(Bytes.genesisHash(Buffer.from(genesisHash, 'hex')))
+  const append = cloud.appendRecord
+  cloud.appendRecord = (request) =>
+    Effect.flatMap(append(request), () =>
+      Effect.promise(async () => {
+        const ledger = await Effect.runPromise(approver.host.ledgerView(f.workspaceId))
+        const records = ledger.recordsHex.map((value) => Buffer.from(value, 'hex'))
+        const view = Result.getOrThrow(
+          verifyLedger({
+            anchor: genesis,
+            records,
+            checkpoint: { head: hashRecordBytes(records.at(-1)), length: records.length }
+          })
+        )
+        const admitted = Result.getOrThrow(decodeRecord(Buffer.from(request.recordHex, 'hex')))
+        const signer = await Effect.runPromise(approver.custody.openDevice(genesis))
+        const revoke = await Effect.runPromise(
+          signLedgerRecord(
+            Result.getOrThrow(
+              prepareLedgerCommand(view, Result.getOrThrow(Bytes.deviceId(signer.deviceId)), {
+                _tag: 'RevokeDevice',
+                target: Result.getOrThrow(
+                  Bytes.deviceId(deviceIdOf(admitted.body.operation.keyBundle))
+                )
+              })
+            ),
+            signer.ledgerSigner
+          )
+        )
+        await f.append(approver, genesisHash, Buffer.from(revoke).toString('hex'))
+      }).pipe(Effect.andThen(Effect.fail(new Error('synthetic lost append reply'))))
+    )
+  const published = []
+  const publish = cloud.pairingPublish
+  cloud.pairingPublish = (request) => {
+    published.push(request)
+    return publish(request)
+  }
+  const request = await Effect.runPromise(requester.requestAccountPairing({}))
+  const preview = await Effect.runPromise(approving.inspectAccountPairing(request.pairingString))
+  const approve = () =>
+    Effect.runPromiseExit(
+      approving.approveAccountPairing({
+        pairingString: request.pairingString,
+        requestId: preview.requestId,
+        workspaceIds: [f.workspaceId]
+      })
+    )
+  const notAdmitted = [{ workspaceId: f.workspaceId, outcome: 'not-admitted' }]
+  assert.deepEqual((await approve()).value?.workspaces, notAdmitted)
+  cloud.appendRecord = append
+  assert.deepEqual((await approve()).value?.workspaces, notAdmitted)
+  assert.deepEqual(
+    published.flatMap((item) => item.invitations.map((invitation) => invitation.workspaceId)),
+    []
+  )
+  assert.notEqual((await Effect.runPromise(requester.accountPairingRequest())).status, 'joined')
+})
+
 void test('an unrelated unfinished per-workspace pairing blocks only that workspace, with a clear state', async (t) => {
   const { f, approver, newDevice, genesisHash, requester, approving } =
     await accountPairingFixture(t)
@@ -946,7 +1107,7 @@ void test('an unrelated unfinished per-workspace pairing blocks only that worksp
   void genesisHash
 })
 
-void test('account pairing keeps a control-page observation made before approval when the invitation snapshot is newer', async (t) => {
+void test('account pairing keeps a control-page observation made before approval when the joined history is newer', async (t) => {
   const { f, approver, newDevice, genesisHash, requester, approving } =
     await accountPairingFixture(t)
   // The desktop opened the control page before it joined and verified the
@@ -971,8 +1132,8 @@ void test('account pairing keeps a control-page observation made before approval
   assert.equal(retainObservedLedgerTip(storage, newDevice.accountId, f.workspaceId, observed), true)
   assert.equal(readObservedLedgerTip(storage, newDevice.accountId, f.workspaceId).length, 1)
 
-  // Approval admits the desktop into a later snapshot. The join installs the
-  // endorsement and its own genesis original, but not the intervening record.
+  // Approval admits the desktop at a later position; the join installs from the
+  // complete verified history (approval v2, no snapshot invitation).
   const request = await Effect.runPromise(requester.requestAccountPairing({}))
   const preview = await Effect.runPromise(approving.inspectAccountPairing(request.pairingString))
   await Effect.runPromise(
@@ -985,14 +1146,13 @@ void test('account pairing keeps a control-page observation made before approval
   assert.equal((await Effect.runPromise(requester.accountPairingRequest())).status, 'joined')
   assert.equal((await Effect.runPromise(newDevice.host.open(f.workspaceId))).deviceKind, 'personal')
 
-  // The control page publishes that host view. The signed snapshot cannot name
-  // the earlier checkpoint, but the retained genesis original proves it; the
-  // page must not claim a rollback or fork.
+  // The control page publishes that host view; it extends the earlier observation,
+  // so the page must not claim a rollback or fork.
   const published = hostLedgerHistory(
     await Effect.runPromise(newDevice.host.ledgerView(f.workspaceId))
   )
   assert.equal(published.view.length, 3)
-  assert.ok(published.records.length < published.view.length)
+  assert.equal(published.records.length, published.view.length)
   assert.equal(
     retainObservedLedgerTip(storage, newDevice.accountId, f.workspaceId, published),
     true

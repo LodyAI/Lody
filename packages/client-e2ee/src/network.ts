@@ -6,7 +6,7 @@ import {
   TRANSIENT_GATEWAY_RETRY_DELAYS_MS,
   transientGatewayRetryDelayMs,
 } from '@lody/shared/transient-gateway';
-import { Cause, Effect, Exit, Result } from 'effect';
+import { Cause, Deferred, Effect, Exit, Result } from 'effect';
 import { z } from 'zod';
 import { ConvexError } from 'convex/values';
 import type { FunctionArgs, FunctionReference, FunctionReturnType } from 'convex/server';
@@ -17,9 +17,9 @@ import {
   makeInlineMailboxPut,
   makeInlineStageGroup,
   makeMailboxStatusCache,
+  E2EE_HISTORY_MAX_PAGE_RECORDS,
   type E2eeContentTokenRequest,
   type E2eeMemberOffer,
-  type E2eeWorkspaceHistoryRequest,
 } from '@lody/cloud-api';
 import { decodeMemberKeyPackage, MemberOfferSchema } from '@lody/e2ee-client/member';
 import { Bytes, decodeRecord, hashRecordBytes } from '@lody/e2ee-core/protocol';
@@ -31,6 +31,7 @@ import {
   type KeyMailbox,
   type EpochStagingStore,
   type LedgerFeedSource,
+  type LedgerJoinSource,
   type LedgerLog,
 } from '@lody/e2ee-core/services';
 import {
@@ -50,6 +51,11 @@ import {
   type PersonalExchangeResponse,
   type PersonalHostRemote,
 } from '@lody/e2ee-client';
+import {
+  readSnapshotChunk,
+  readSnapshotManifest,
+  type SnapshotRouteAccess,
+} from './snapshot-reader';
 
 export const hex = (bytes: Uint8Array): string =>
   Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
@@ -62,18 +68,20 @@ const bytes = (max: number) =>
     .string()
     .regex(/^(?:[0-9a-f]{2})+$/)
     .max(max * 2);
-const checkpoint = z.object({ headHash: hash, length: integer.max(16384) });
-/** Public signed-history DTO projection. Backend advisory fields (for example
- * ledgerCapacity) stop at this network boundary; core still verifies every record. */
+const checkpoint = z.object({ headHash: hash, length: integer.min(1) });
+/** Public signed-history DTO projection of a position-paged page. Backend advisory fields
+ * (for example ledgerCapacity) stop at this network boundary; core still verifies every record. */
 export const historyPage = z.object({
   workspaceId: z.string(),
   genesisHash: hash,
   checkpoint,
   startIndex: integer,
-  recordsHex: z.array(bytes(16384)).max(64),
+  recordsHex: z.array(bytes(16384)).max(E2EE_HISTORY_MAX_PAGE_RECORDS),
   position: z.string().min(1).max(1024),
   nextCursor: z.string().min(1).max(4096).nullable(),
 });
+/** Bytes of whole history one in-memory replay buffers; resumable paging is LedgerFeed's. */
+const MAX_BUFFERED_HISTORY_BYTES = 32 * 1024 * 1024;
 /** Pairing request bytes the relay accepts: 131,072 hex characters. */
 export const PAIRING_REQUEST_MAX_BYTES = 65536;
 const join = z.object({
@@ -289,6 +297,14 @@ export function makePersonalCloudNetwork(
     readonly requestTimeoutMs?: number;
     readonly retryBackoffMs?: readonly number[];
     readonly genesisRecordHex?: string;
+    /** Checkpoint snapshot HTTP routes for {@link LedgerJoinSource}; without them `readSnapshot` fails. */
+    readonly snapshotRoutes?: {
+      /** The deployment's HTTP origin. */
+      readonly origin: string;
+      /** Current account session token, sent with this device's credential. */
+      readonly sessionToken: () => Effect.Effect<string | null, unknown>;
+      readonly fetch?: typeof fetch;
+    };
   }
 ) {
   const { client, currentAccount } = input;
@@ -368,9 +384,26 @@ export function makePersonalCloudNetwork(
   const boundRequest = <A>(work: () => Promise<unknown>, schema: z.ZodType<A>) =>
     request(work, schema, true);
   const access = (credential: string) => ({ workspaceId: scope.workspaceId, credential });
-  const history = (args: Omit<E2eeWorkspaceHistoryRequest, 'workspaceId' | 'cliToken'> = {}) =>
+  /** One position-paged history page: a first page sends `fromIndex` or `after`, a
+   * continuation only the previous page's `cursor`. */
+  const history = (
+    args: { credential?: string; limit?: number } & (
+      | { fromIndex: number }
+      | { after: string }
+      | { cursor: string }
+    )
+  ) =>
     request(
-      () => client.action(api.e2eeWorkspaces.history, { ...args, workspaceId: scope.workspaceId }),
+      () =>
+        client.action(api.e2eeWorkspaces.history, {
+          ...args,
+          ...('cursor' in args
+            ? args.limit !== undefined
+              ? { limit: args.limit }
+              : {}
+            : { limit: args.limit ?? E2EE_HISTORY_MAX_PAGE_RECORDS }),
+          workspaceId: scope.workspaceId,
+        }),
       historyPage,
       args.credential !== undefined
     ).pipe(
@@ -389,7 +422,7 @@ export function makePersonalCloudNetwork(
     for (let i = 0; i < 256; i++) {
       const page = yield* history({
         ...(credential ? { credential } : {}),
-        ...(cursor ? { cursor, checkpoint: fixed! } : {}),
+        ...(cursor ? { cursor } : { fromIndex: 0 }),
       });
       fixed ??= page.checkpoint;
       if (
@@ -400,7 +433,7 @@ export function makePersonalCloudNetwork(
         return yield* failure();
       count += page.recordsHex.length;
       size += page.recordsHex.reduce((n, r) => n + r.length / 2, 0);
-      if (count > fixed.length || size > 32 * 1024 * 1024) return yield* failure();
+      if (count > fixed.length || size > MAX_BUFFERED_HISTORY_BYTES) return yield* failure();
       pages.push(page);
       if (page.nextCursor === null) {
         if (count !== fixed.length) return yield* failure();
@@ -523,32 +556,41 @@ export function makePersonalCloudNetwork(
       // A malformed package is refused by the session itself; it never gains a hash.
     }
   };
-  /** A revoked device's credential no longer reads history, but the signed record that
-   * revoked it must still reach this device: only after `e2ee_device_revoked` from the
-   * credential-bound read, read the same history under the account session. Every record is
-   * still verified against the pinned genesis by the ledger owner; the relay chooses nothing.
-   * If that read fails too, the credential's refusal remains the failure. */
-  const fallback = <A>(
-    read: (bound: { credential?: string }) => Effect.Effect<A, BackendError>,
-    credential: string
-  ) =>
-    read({ credential }).pipe(
-      Effect.catchIf(
-        (error) => accessRefusal(error)?.code === 'e2ee_device_revoked',
-        (refused) => read({}).pipe(Effect.mapError(() => refused))
-      )
-    );
+  const snapshotRoutes = input.snapshotRoutes && { ...input.snapshotRoutes };
   const ledger = (
     credential: string
-  ): { source: LedgerFeedSource['Service']; log: LedgerLog['Service'] } => {
+  ): {
+    source: LedgerFeedSource['Service'];
+    log: LedgerLog['Service'];
+    join: LedgerJoinSource['Service'];
+  } => {
     let inline: z.infer<typeof historyPage> | undefined;
     let lastRead: z.infer<typeof historyPage> | undefined;
+    let pendingCursor: { position: string; cursor: string } | undefined;
+    type ActiveDownload =
+      | (Effect.Success<ReturnType<typeof readSnapshotManifest>> & {
+          readonly exhausted: false;
+          budget: number;
+        })
+      | { readonly exhausted: true; readonly consumed: number; readonly budget: number };
+    const snapshotDownloads = new Map<string, ActiveDownload>();
+    const snapshotInFlight = new Map<
+      string,
+      {
+        minBudget: number;
+        readonly done: Deferred.Deferred<Uint8Array<ArrayBuffer>, LedgerLogError>;
+      }
+    >();
     return {
       source: {
-        readAfter: (offset) =>
+        readAfter: (offset, options) =>
           Effect.suspend(() => {
+            if (options?.maxRecords !== undefined) {
+              if (!Number.isSafeInteger(options.maxRecords) || options.maxRecords < 1)
+                return Effect.fail(new LedgerFeedError({ code: 'read-too-large' }));
+            }
             // Only the next read may borrow this hint. LedgerFeed still verifies and
-            // persists every original; a miss keeps the ordinary credential fallback.
+            // persists every original; a miss reads under the credential.
             const page = inline;
             inline = undefined;
             const bootstrap =
@@ -559,28 +601,57 @@ export function makePersonalCloudNetwork(
             const matched =
               page &&
               (bootstrap || offset.startsWith(`p1:${scope.workspaceId}:${page.startIndex}:`));
+            const continuation =
+              !matched && pendingCursor && pendingCursor.position === offset
+                ? pendingCursor.cursor
+                : undefined;
+            const requestLimit =
+              options?.maxRecords !== undefined
+                ? Math.min(E2EE_HISTORY_MAX_PAGE_RECORDS, options.maxRecords)
+                : undefined;
             return (
               matched
                 ? guard().pipe(Effect.as(page))
-                : fallback(
-                    (bound) => history({ ...bound, ...(offset === '-1' ? {} : { after: offset }) }),
-                    credential
-                  )
+                : history({
+                    credential,
+                    ...(continuation !== undefined
+                      ? {
+                          cursor: continuation,
+                          ...(requestLimit !== undefined ? { limit: requestLimit } : {}),
+                        }
+                      : offset === '-1'
+                        ? {
+                            fromIndex: 0,
+                            ...(requestLimit !== undefined ? { limit: requestLimit } : {}),
+                          }
+                        : {
+                            after: offset,
+                            ...(requestLimit !== undefined ? { limit: requestLimit } : {}),
+                          }),
+                  })
             ).pipe(
-              Effect.map((value) => {
+              Effect.flatMap((value) => {
+                if (requestLimit !== undefined && value.recordsHex.length > requestLimit) {
+                  return Effect.fail(new LedgerFeedError({ code: 'read-too-large' }));
+                }
                 lastRead = value;
-                return {
+                pendingCursor =
+                  value.nextCursor !== null
+                    ? { position: value.position, cursor: value.nextCursor }
+                    : undefined;
+                return Effect.succeed({
                   requestOffset: offset,
                   nextOffset: value.position,
                   records: bootstrap
                     ? [verifiedGenesisRecord!.slice(), ...value.recordsHex.map(raw)]
                     : value.recordsHex.map(raw),
                   upToDate: value.nextCursor === null,
-                };
+                });
               })
             );
           }).pipe(
             Effect.mapError((error) => {
+              if (error instanceof LedgerFeedError) return error;
               const refused = accessRefusal(error);
               return new LedgerFeedError({
                 code: 'native-unavailable',
@@ -627,7 +698,7 @@ export function makePersonalCloudNetwork(
                   },
                 };
               }
-              const pages = yield* fallback((bound) => allHistory(bound.credential), credential);
+              const pages = yield* allHistory(credential);
               const records = pages.flatMap((page) => page.recordsHex.map(raw));
               if (
                 !records[base.length - 1] ||
@@ -650,20 +721,16 @@ export function makePersonalCloudNetwork(
               const hint = i === 0 && inline?.startIndex === base.length ? inline : undefined;
               const page =
                 hint ??
-                (yield* fallback(
-                  (bound) =>
-                    history({
-                      ...bound,
-                      ...(cursor ? { cursor, checkpoint: fixed! } : { after: previous.position }),
-                    }),
-                  credential
-                ));
+                (yield* history({
+                  credential,
+                  ...(cursor ? { cursor } : { after: previous.position }),
+                }));
               fixed ??= page.checkpoint;
               if (!isMatchingSuffixPage(page, base.length + records.length, fixed))
                 return yield* failure();
               for (const record of page.recordsHex) {
                 size += record.length / 2;
-                if (size > 32 * 1024 * 1024) return yield* failure();
+                if (size > MAX_BUFFERED_HISTORY_BYTES) return yield* failure();
                 records.push(raw(record));
               }
               if (base.length + records.length > fixed.length) return yield* failure();
@@ -684,7 +751,7 @@ export function makePersonalCloudNetwork(
           }).pipe(Effect.mapError(() => new LedgerLogError({}))),
         read: (anchor) => {
           if (!anchor.equals(scope.genesis)) return Effect.fail(new LedgerLogError({}));
-          return fallback((bound) => allHistory(bound.credential), credential).pipe(
+          return allHistory(credential).pipe(
             Effect.map((pages) => ({
               records: pages.flatMap((p) => p.recordsHex.map(raw)),
               checkpoint: {
@@ -760,6 +827,142 @@ export function makePersonalCloudNetwork(
                   : new LedgerLogError({})
             )
           );
+        },
+      },
+      join: {
+        readRecords: (fromIndex, limit) =>
+          history({ credential, fromIndex, limit }).pipe(
+            Effect.flatMap((page) =>
+              page.startIndex === fromIndex &&
+              page.recordsHex.length <= limit &&
+              fromIndex + page.recordsHex.length <= page.checkpoint.length
+                ? Effect.succeed({
+                    records: page.recordsHex.map(raw),
+                    tip: {
+                      length: page.checkpoint.length,
+                      head: Result.getOrThrow(Bytes.recordHash(raw(page.checkpoint.headHash))),
+                    },
+                    nextOffset: page.position,
+                  })
+                : Effect.fail(failure())
+            ),
+            Effect.mapError((error) => {
+              const refused = accessRefusal(error);
+              return new LedgerLogError(refused ? { cause: refused } : {});
+            })
+          ),
+        readSnapshot: (stateDigest, budget) => {
+          const digest = stateDigest.toBytes();
+          return Effect.gen(function* () {
+            if (!snapshotRoutes) return yield* new LedgerLogError({});
+            yield* guard().pipe(Effect.mapError(() => new LedgerLogError({})));
+            const sessionToken = yield* snapshotRoutes
+              .sessionToken()
+              .pipe(Effect.mapError(() => new LedgerLogError({})));
+            const digestHex = hex(digest);
+            const running = snapshotInFlight.get(digestHex);
+            if (running) {
+              running.minBudget = Math.min(running.minBudget, budget);
+              const bytes = yield* Deferred.await(running.done);
+              if (bytes.byteLength > budget) return yield* new LedgerLogError({});
+              return bytes;
+            }
+            const done = Deferred.makeUnsafe<Uint8Array<ArrayBuffer>, LedgerLogError>();
+            const entry = { minBudget: budget, done };
+            snapshotInFlight.set(digestHex, entry);
+            const work = Effect.gen(function* () {
+              const access: SnapshotRouteAccess = {
+                origin: snapshotRoutes.origin,
+                workspaceId: scope.workspaceId,
+                stateDigest: digestHex,
+                credential,
+                ...(sessionToken ? { sessionToken } : {}),
+                ...(snapshotRoutes.fetch ? { fetch: snapshotRoutes.fetch } : {}),
+              };
+              let active = snapshotDownloads.get(digestHex);
+              if (active?.exhausted) {
+                const cap = Math.min(budget, entry.minBudget);
+                if (cap <= active.budget) return yield* new LedgerLogError({});
+                const started = yield* readSnapshotManifest(access, cap, digest).pipe(
+                  Effect.mapError((cause) => new LedgerLogError({ cause }))
+                );
+                if (active.consumed > 0) {
+                  yield* Effect.fromResult(started.download.charge(active.consumed)).pipe(
+                    Effect.mapError((cause) => new LedgerLogError({ cause }))
+                  );
+                }
+                active = { ...started, exhausted: false, budget: cap };
+                snapshotDownloads.set(digestHex, active);
+              } else if (!active) {
+                const cap = Math.min(budget, entry.minBudget);
+                const started = yield* readSnapshotManifest(access, cap, digest).pipe(
+                  Effect.mapError((cause) => new LedgerLogError({ cause }))
+                );
+                active = { ...started, exhausted: false, budget: cap };
+                snapshotDownloads.set(digestHex, active);
+              }
+              const current = active;
+              const { manifest, download } = current;
+              const releaseIfOwnBudgetExhausted = () => {
+                const nextIndex = download.next();
+                if (
+                  nextIndex < manifest.totalChunks &&
+                  download.remaining() < download.chunkLength(nextIndex)
+                ) {
+                  snapshotDownloads.set(digestHex, {
+                    exhausted: true,
+                    consumed: download.consumed(),
+                    budget: current.budget,
+                  });
+                }
+              };
+              while (download.next() < manifest.totalChunks) {
+                const cap = Math.min(budget, entry.minBudget);
+                const nextIndex = download.next();
+                if (
+                  manifest.totalBytes > cap ||
+                  download.consumed() + download.chunkLength(nextIndex) > cap
+                ) {
+                  releaseIfOwnBudgetExhausted();
+                  return yield* new LedgerLogError({});
+                }
+                const chunkExit = yield* Effect.exit(
+                  readSnapshotChunk(access, download).pipe(
+                    Effect.mapError((cause) => new LedgerLogError({ cause }))
+                  )
+                );
+                if (Exit.isFailure(chunkExit)) {
+                  releaseIfOwnBudgetExhausted();
+                  return yield* Effect.failCause(chunkExit.cause);
+                }
+              }
+              const finalCap = Math.min(budget, entry.minBudget);
+              if (manifest.totalBytes > finalCap) return yield* new LedgerLogError({});
+              yield* guard().pipe(Effect.mapError(() => new LedgerLogError({})));
+              const bytes = yield* Effect.fromResult(download.complete()).pipe(
+                Effect.mapError((cause) => new LedgerLogError({ cause }))
+              );
+              snapshotDownloads.delete(digestHex);
+              return bytes;
+            });
+            return yield* work.pipe(
+              Effect.onExit((exit) =>
+                Effect.suspend(() => {
+                  if (snapshotInFlight.get(digestHex) === entry) {
+                    snapshotInFlight.delete(digestHex);
+                  }
+                  if (Exit.isSuccess(exit)) {
+                    return Deferred.succeed(done, exit.value).pipe(Effect.asVoid);
+                  }
+                  const squashed = Cause.squash(exit.cause);
+                  return Deferred.fail(
+                    done,
+                    squashed instanceof LedgerLogError ? squashed : new LedgerLogError({})
+                  ).pipe(Effect.asVoid);
+                })
+              )
+            );
+          });
         },
       },
     };

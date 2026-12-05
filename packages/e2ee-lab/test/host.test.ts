@@ -49,6 +49,7 @@ describe('real loopback Lab credentials and control HTTP composition', () => {
             });
             const gateway = yield* makeLabControlGateway({
               quotaPath: join(f.dir, 'ledger-quota.sqlite'),
+              snapshotPath: join(f.dir, 'checkpoint-snapshots.sqlite'),
               genesis: f.anchor,
               now: () => now,
               checkpoint: () =>
@@ -79,6 +80,7 @@ describe('real loopback Lab credentials and control HTTP composition', () => {
                               new LabControlGatewayError({ code: forced, retryAt: 3600000 })
                             )
                           : gateway.append(request),
+                      readSnapshot: gateway.readSnapshot,
                     }
                   : undefined,
             });

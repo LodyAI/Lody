@@ -1983,6 +1983,9 @@ importers:
 
   packages/e2ee-lab:
     dependencies:
+      '@lody/cloud-api':
+        specifier: workspace:*
+        version: link:../cloud-api
       '@lody/e2ee-core':
         specifier: workspace:*
         version: link:../e2ee-core
@@ -2008,9 +2011,6 @@ importers:
         specifier: 'catalog:'
         version: 1.20.0
     devDependencies:
-      '@lody/cloud-api':
-        specifier: workspace:*
-        version: link:../cloud-api
       '@lody/e2ee-client':
         specifier: workspace:*
         version: link:../e2ee-client

@@ -87,6 +87,7 @@ afterEach(() => presenceApplication.closeLegacy());
 
 import type { Logger } from '../src/utils/logger';
 import * as logging from '../src/utils/logger';
+import { useTestDataDirectory } from './temporary-installation';
 import { CliMachineMonitorRuntime } from '../src/lib/loro/machine-monitor';
 import { CliPromptSuggestions } from '../src/lib/loro/prompt-suggestions';
 
@@ -298,7 +299,7 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
     mocks.transportOptions.length = 0;
     mocks.transportStatus = 'connected';
     tempHomeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-loro-doc-manager-home-'));
-    vi.stubEnv('LODY_DATA_DIR', tempHomeDir);
+    useTestDataDirectory(tempHomeDir);
     vi.stubEnv('LODY_NATIVE_WORKSPACE_META', undefined);
     delete process.env.LODY_LORO_SYNC_META_TIMEOUT_MS;
     delete process.env.LODY_LORO_AUTO_RECONNECT_DELAY_MS;

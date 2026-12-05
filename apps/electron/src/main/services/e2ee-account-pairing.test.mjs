@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { Effect, Exit, Result } from 'effect'
@@ -24,7 +23,6 @@ import { makeDesktopAccountPairing } from './e2ee-account-pairing.mts'
 // per-workspace ledger hosts are synthetic, and they record what they were given.
 const hex = (value) => Buffer.from(value).toString('hex')
 const fill = (byte, size = 32) => new Uint8Array(size).fill(byte)
-const sha = (value) => new Uint8Array(createHash('sha256').update(value).digest())
 /** Real possess/v3 evidence of synthetic identity `index` for a workspace genesis. */
 const evidenceFor = (index, genesis) =>
   Effect.runPromise(
@@ -57,6 +55,8 @@ const syntheticRecord = (key, count) =>
 /** The new device's transport key, which approval keys its journal and deliveries by. */
 const transportOf = (evidence) => Result.getOrThrow(evidenceKeyBundle(evidence)).transportPublicKey
 const run = (effect) => Effect.runPromise(effect)
+/** Which approver device signed each synthetic admission, by record hash. */
+const SIGNED_BY = new Map()
 const refusal = async (effect) => {
   const exit = await Effect.runPromiseExit(effect)
   assert.ok(Exit.isFailure(exit), 'expected a refusal')
@@ -114,10 +114,9 @@ function makeRelay() {
           approvalHex: args.approvalHex,
           approvalTagHex: args.approvalTagHex,
           publishedAt: NOW,
-          invitations: args.invitations.map(({ workspaceId, genesisHash, invitationHex }) => ({
+          invitations: args.invitations.map(({ workspaceId, genesisHash }) => ({
             workspaceId,
-            genesisHash,
-            invitationHex
+            genesisHash
           }))
         })
         relay.approvals.set(args.lookupId, list)
@@ -153,14 +152,17 @@ function requesterHosts() {
         possessionEvidence: EVIDENCE[index],
         credentialHash: fill(0x60 + index)
       }),
-    accept: (invitation, admissionRecordHash) =>
+    acceptHistory: (admissionRecordHash) =>
       Effect.sync(() =>
         installed.push({
           workspaceId: workspace.workspaceId,
-          invitation: hex(invitation),
           admissionRecordHash: hex(admissionRecordHash)
         })
-      )
+      ),
+    admissionSigner: (admissionRecordHash) => {
+      const signer = SIGNED_BY.get(hex(admissionRecordHash))
+      return signer ? Effect.succeed(signer) : Effect.fail(new Error('synthetic missing admission'))
+    }
   }))
   return { hosts, installed }
 }
@@ -176,10 +178,9 @@ function approverHosts(ids = ['w1', 'w2']) {
           const key = transportOf(row.possessionEvidence)
           log.signed.push({ workspaceId: workspace.workspaceId, key: hex(key) })
           // Each signature is unique, so a second one would be visible.
-          return {
-            requestId: `admit-${workspace.workspaceId}-${log.signed.length}`,
-            record: syntheticRecord(key, log.signed.length)
-          }
+          const record = syntheticRecord(key, log.signed.length)
+          SIGNED_BY.set(hex(hashRecordBytes(record).toBytes()), fill(0x70 + index))
+          return { requestId: `admit-${workspace.workspaceId}-${log.signed.length}`, record }
         }),
       append: (requestId, record) =>
         Effect.suspend(() => {
@@ -190,7 +191,6 @@ function approverHosts(ids = ['w1', 'w2']) {
           log.appended.push({ workspaceId: workspace.workspaceId, requestId, record: hex(record) })
           return Effect.void
         }),
-      invitation: (record) => Effect.succeed(new Uint8Array([0xee, ...record])),
       access: () =>
         Effect.succeed({ workspaceId: workspace.workspaceId, credential: hex(fill(0x99)) }),
       deliverKeys: (device, requestId) =>
@@ -556,13 +556,10 @@ void test('the new device ignores forged or foreign approvals and refuses late o
   const newDevice = device({ relay, requester, clock })
   const { pairingString } = await run(newDevice.pairing.requestAccountPairing({}))
   const lookupId = [...relay.requests.keys()][0]
-  const invitation = new Uint8Array([1, 2, 3])
   const approval = {
     requestDigest: fill(0x01),
     approverDeviceId: fill(0x02),
-    rows: [
-      { genesis: fill(0x11), admissionRecordHash: fill(0x03), invitationDigest: sha(invitation) }
-    ]
+    rows: [{ genesis: fill(0x11), admissionRecordHash: fill(0x03) }]
   }
   const secret = Result.getOrThrow(parsePairingString(pairingString))
   const keys = Result.getOrThrow(derivePairingKeys(secret))
@@ -571,9 +568,7 @@ void test('the new device ignores forged or foreign approvals and refuses late o
     approvalHex: hex(Result.getOrThrow(encodePairingApproval(approval))),
     approvalTagHex: hex(Result.getOrThrow(pairingApprovalTag(keys, approval))),
     publishedAt: NOW,
-    invitations: [
-      { workspaceId: 'w1', genesisHash: hex(fill(0x11)), invitationHex: hex(invitation) }
-    ],
+    invitations: [{ workspaceId: 'w1', genesisHash: hex(fill(0x11)) }],
     ...overrides
   })
   // A correct tag over another request's digest, and a wrong tag.
@@ -867,10 +862,10 @@ void test('one workspace that fails to install does not block the others', async
   const clock = { now: NOW }
   const requester = requesterHosts()
   let failing = true
-  const accept = requester.hosts[0].accept
+  const accept = requester.hosts[0].acceptHistory
   requester.hosts[0] = {
     ...requester.hosts[0],
-    accept: (...args) => (failing ? Effect.fail(new Error('conflict')) : accept(...args))
+    acceptHistory: (...args) => (failing ? Effect.fail(new Error('conflict')) : accept(...args))
   }
   const newDevice = device({ relay, requester, clock })
   const { pairingString } = await run(newDevice.pairing.requestAccountPairing({}))

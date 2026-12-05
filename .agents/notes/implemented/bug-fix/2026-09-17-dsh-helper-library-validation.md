@@ -19,7 +19,7 @@ renderer, because electron-builder has no per-helper entitlement granularity.
 
 ## Cause and decision
 
-[Running DSH with Lody's bundled Node](2026-09-16-dsh-bundled-node-runtime.md) made the
+Running DSH with Lody's bundled Node made the
 host launch DSH under `process.execPath`, which in the packaged desktop is Lody Helper.
 That decision fixed a silent exit on user Node installations, but it moved DSH into a
 process signed with the product Team ID and `hardenedRuntime: true`. DSH's local plugins
@@ -85,4 +85,4 @@ have no equivalent library validation and are unaffected.
 ## Integration
 
 - [Lody PR #776](https://github.com/LodyAI/Lody/pull/776)
-- Follows [running DSH with Lody's bundled Node](2026-09-16-dsh-bundled-node-runtime.md)
+- Follows running DSH with Lody's bundled Node

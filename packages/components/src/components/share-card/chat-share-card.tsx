@@ -14,10 +14,22 @@ import {
 } from '../../style/theme-scale.stylex';
 import lodyLogo from '@/assets/lody-icon.png';
 
+export interface ChatShareCardImage {
+  /** Stable identity for the message+image pair. */
+  key: string;
+  /** Data URL; the capture pipeline serializes data URLs, never live refs. */
+  src: string;
+  width?: number;
+  height?: number;
+}
+
 export interface ChatShareCardMessage {
   id: string;
   role: 'user' | 'assistant';
   text: string;
+  /** Already-resolved image data URLs, in message order. Unresolved or
+   * failed references are absent — the card never renders a placeholder. */
+  images?: ChatShareCardImage[];
 }
 
 /**
@@ -105,6 +117,8 @@ export interface ChatShareCardProps {
 interface CardLayout {
   /** Card width in CSS pixels; the mat adds to it on every side. */
   width: number;
+  /** Horizontal inset shared across bands, in CSS pixels. */
+  gutterPx: number;
   radius: stylex.StyleXStyles;
   /**
    * The one horizontal inset every band uses — title, conversation and caption
@@ -173,9 +187,18 @@ const postLayoutStyles = stylex.create({
 });
 
 const LAYOUT: Record<ChatShareCardDestination, CardLayout> = {
-  chat: { ...chatLayoutStyles, width: 360, exchangeGap: 24, replyGap: 12 },
-  post: { ...postLayoutStyles, width: 560, exchangeGap: 28, replyGap: 14 },
+  chat: { ...chatLayoutStyles, width: 360, gutterPx: 20, exchangeGap: 24, replyGap: 12 },
+  post: { ...postLayoutStyles, width: 560, gutterPx: 28, exchangeGap: 28, replyGap: 14 },
 };
+
+/**
+ * The conversation band's content width per destination: the card width less
+ * its shared gutter. Image budget planning measures against this, because the
+ * display height of a screenshot depends on the width the card gives it.
+ */
+export function chatShareCardContentWidth(destination: ChatShareCardDestination): number {
+  return LAYOUT[destination].width - LAYOUT[destination].gutterPx * 2;
+}
 
 /**
  * The canvas the card is printed on. It is part of the exported image, not a
@@ -328,6 +351,9 @@ export function ChatShareCard({
     ).className
   );
   const captionParams = meta?.params?.filter((param) => param.trim().length > 0) ?? [];
+  const visibleMessages = messages.filter(
+    (message) => message.text.trim().length > 0 || (message.images?.length ?? 0) > 0
+  );
 
   const card = (
     <>
@@ -354,8 +380,8 @@ export function ChatShareCard({
               .className
           )}
         >
-          {messages.map((message, index) => {
-            const previous = index === 0 ? undefined : messages[index - 1];
+          {visibleMessages.map((message, index) => {
+            const previous = index === 0 ? undefined : visibleMessages[index - 1];
             // A reply belongs to the prompt above it; anything else opens a new
             // exchange and gets the wider gap.
             const marginTop =
@@ -364,20 +390,50 @@ export function ChatShareCard({
                 : message.role === 'assistant' && previous.role === 'user'
                   ? layout.replyGap
                   : layout.exchangeGap;
+            const hasText = message.text.trim().length > 0;
+            const images = message.images ?? [];
             return (
               <div key={message.id} style={{ marginTop }}>
-                {message.role === 'user' ? (
-                  <div {...stylex.props(styles.prompt, layout.promptRadius, layout.promptPad)}>
-                    <div
-                      className={stylex.props(styles.promptText).className}
-                      style={{ fontSize: BODY_FONT_SIZE }}
-                    >
-                      {message.text}
+                {hasText ? (
+                  message.role === 'user' ? (
+                    <div {...stylex.props(styles.prompt, layout.promptRadius, layout.promptPad)}>
+                      <div
+                        className={stylex.props(styles.promptText).className}
+                        style={{ fontSize: BODY_FONT_SIZE }}
+                      >
+                        {message.text}
+                      </div>
                     </div>
+                  ) : (
+                    <MarkdownRenderer
+                      text={message.text}
+                      size={BODY_FONT_SIZE}
+                      isStreaming={false}
+                    />
+                  )
+                ) : null}
+                {images.length > 0 ? (
+                  <div
+                    {...stylex.props(
+                      styles.messageImages,
+                      hasText && styles.messageImagesAfterText
+                    )}
+                  >
+                    {images.map((image) => (
+                      <img
+                        key={image.key}
+                        src={image.src}
+                        alt=""
+                        {...stylex.props(styles.messageImage)}
+                        style={
+                          image.width && image.height
+                            ? { aspectRatio: `${image.width} / ${image.height}` }
+                            : undefined
+                        }
+                      />
+                    ))}
                   </div>
-                ) : (
-                  <MarkdownRenderer text={message.text} size={BODY_FONT_SIZE} isStreaming={false} />
-                )}
+                ) : null}
               </div>
             );
           })}
@@ -498,6 +554,29 @@ const styles = stylex.create({
     lineHeight: '1.55',
     overflowWrap: 'anywhere',
     color: themeColors.foreground,
+  },
+  /** Screenshots attached to a turn: full content width, natural aspect. */
+  messageImages: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: themeSpace[2],
+  },
+  messageImagesAfterText: {
+    marginTop: themeSpace[2],
+  },
+  messageImage: {
+    boxSizing: 'border-box',
+    display: 'block',
+    width: '100%',
+    height: 'auto',
+    borderRadius: themeRadius.md,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: {
+      default: 'hsl(var(--foreground) / 0.1)',
+      '@supports (color: color-mix(in lab, red, red))':
+        'color-mix(in oklab, hsl(var(--foreground) / 1) 8%, transparent)',
+    },
   },
   /** The caption band, camera-style: the runtime on the left, its parameters
       and the capture date on the right. */

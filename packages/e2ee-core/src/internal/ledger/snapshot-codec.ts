@@ -497,27 +497,49 @@ export function encodeSignedSnapshot(
 }
 /** A party's own retained state bytes (retained state v7) and the canonical state digest. */
 export function encodeRetainedState(
-  s: InternalState
+  s: InternalState,
+  budget?: number
 ): Result.Result<{ bytes: Uint8Array; stateDigest: Bytes.RecordHash }, LedgerError> {
   return Result.gen(function* () {
     const origin = s.verification === 'endorsed-snapshot' ? s.origin : undefined;
     if (s.verification === 'endorsed-snapshot' && !origin) return yield* fail('canonical');
-    const bytes = yield* encodeRetainedStateV7({
-      tables: yield* tablesOf(s),
-      source: origin
-        ? {
-            kind: 'checkpoint-join',
-            anchorPosition: origin.position,
-            anchorHead: origin.head.toBytes(),
-            anchorStateDigest: origin.stateDigest.toBytes(),
-          }
-        : { kind: 'full-history' },
-      hashesOffset: s.hashesOffset,
-      hashes: Array.from(s.hashes, (hash) => hash.toBytes()),
-      epochPublications: Array.from(s.epochPublications ?? HashMap.empty<number, Uint8Array>())
-        .sort(([a], [b]) => a - b)
-        .map(([epoch, record]) => ({ epoch, record })),
-    });
+    if (budget !== undefined) {
+      if (!Number.isSafeInteger(budget) || budget < 0) return yield* fail('oversize');
+      let lowerBound =
+        64 +
+        s.hashes.length * 32 +
+        HashMap.size(s.membershipUsers) * 65 +
+        HashMap.size(s.deviceHistory) * 265 +
+        HashSet.size(s.closedJoins) * 64 +
+        HashMap.size(s.historyPackets) * 32 +
+        HashMap.size(s.cloudMachines) * 193;
+      if (lowerBound > budget) return yield* fail('oversize');
+      if (s.epochPublications) {
+        for (const [, record] of s.epochPublications) {
+          lowerBound += 6 + record.length;
+          if (lowerBound > budget) return yield* fail('oversize');
+        }
+      }
+    }
+    const bytes = yield* encodeRetainedStateV7(
+      {
+        tables: yield* tablesOf(s),
+        source: origin
+          ? {
+              kind: 'checkpoint-join',
+              anchorPosition: origin.position,
+              anchorHead: origin.head.toBytes(),
+              anchorStateDigest: origin.stateDigest.toBytes(),
+            }
+          : { kind: 'full-history' },
+        hashesOffset: s.hashesOffset,
+        hashes: Array.from(s.hashes, (hash) => hash.toBytes()),
+        epochPublications: Array.from(s.epochPublications ?? HashMap.empty<number, Uint8Array>())
+          .sort(([a], [b]) => a - b)
+          .map(([epoch, record]) => ({ epoch, record })),
+      },
+      budget
+    );
     return { bytes, stateDigest: yield* stateDigestOf(s) };
   });
 }
@@ -533,6 +555,7 @@ export function decodeRetainedState(
     readonly head: Bytes.RecordHash;
     readonly length: number;
     readonly stateDigest?: Bytes.RecordHash | undefined;
+    readonly budget?: number | undefined;
   }
 ): Result.Result<InternalState, LedgerError> {
   return safely(() =>
@@ -540,12 +563,16 @@ export function decodeRetainedState(
       const genesis = yield* lift(Bytes.genesisHash(expected.genesis.toBytes()));
       const length = expected.length;
       if (!Number.isSafeInteger(length) || length < 1) return yield* fail('checkpoint-mismatch');
-      const retained = yield* decodeRetainedStateV7(bytes, {
-        genesis: genesis.toBytes(),
-        position: length - 1,
-        head: expected.head.toBytes(),
-        stateDigest: expected.stateDigest?.toBytes(),
-      });
+      const retained = yield* decodeRetainedStateV7(
+        bytes,
+        {
+          genesis: genesis.toBytes(),
+          position: length - 1,
+          head: expected.head.toBytes(),
+          stateDigest: expected.stateDigest?.toBytes(),
+        },
+        expected.budget
+      );
       const source = retained.source;
       const state = yield* stateFromTables(
         retained.tables,

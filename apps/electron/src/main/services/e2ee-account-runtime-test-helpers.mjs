@@ -1230,7 +1230,8 @@ async function accountPairingFixture(t, options = {}) {
     requester,
     approving,
     mailboxRequests,
-    appended
+    appended,
+    hostFor
   }
 }
 

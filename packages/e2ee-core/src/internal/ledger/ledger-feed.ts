@@ -3,7 +3,7 @@ import { VerifiedLedger, upgradeHaltOf } from './verified-ledger';
 import { own } from '../lifecycle';
 import { Context, Effect, Layer, Option, Result, Semaphore } from 'effect';
 import * as Bytes from '../foundation/bytes';
-import { bytesEqual, decodeRetainedCbor, MAX_RETAINED_STATE_BYTES } from '../foundation/cbor';
+import { bytesEqual, decodeRetainedCbor, MAX_FEED_ORIGIN_BYTES } from '../foundation/cbor';
 import {
   LedgerFeedSource,
   LedgerFeedInvalidation,
@@ -11,6 +11,7 @@ import {
   LedgerPinStore,
 } from '../../services/ledger';
 import { claimedRetainedHead } from './state-v7';
+import { verifyCheckpointJoin, type CheckpointJoinInput } from './checkpoint-join';
 import { LedgerViewSourceError } from '../../services/errors';
 import { LedgerFeedStore, type LedgerFeedTail } from '../../services/stores';
 import { WorkspaceScope } from '../../services/workspace';
@@ -27,6 +28,7 @@ import {
   restoreVerifiedState,
   hasVerifiedTip,
   type RetainedLedgerState,
+  extendLedger,
   extendLedgerEffect,
   hashRecordBytes,
   verifyLedger,
@@ -79,9 +81,30 @@ export interface SnapshotFeedOrigin {
   readonly offset: string;
 }
 
-/** Where a {@link LedgerFeed} starts: genesis, an endorsed snapshot, or this caller's retained v5 state and source position. */
+/**
+ * A checkpoint a feed starts from instead of genesis (specs/e2ee/snapshot-join.md): the join
+ * input whose anchor the entry path authenticated, verified again on every open, and the source
+ * offset right after the checkpoint record. Stored bytes and offsets never select the anchor.
+ */
+export interface CheckpointFeedOrigin {
+  readonly join: CheckpointJoinInput;
+  readonly offset: string;
+  /** Optional already-verified suffix immediately following the checkpoint (e.g. account pairing admission). */
+  readonly suffix?: { readonly records: readonly Uint8Array[]; readonly offset: string };
+  /** Optional mandatory suffix limit (e.g. email first-use: 128 records / 8 MiB). */
+  readonly suffixBudget?: { readonly maxRecords: number; readonly maxBytes: number };
+}
+
+/** Where a {@link LedgerFeed} starts: genesis, a checkpoint join, an endorsed snapshot, or this caller's retained state and source position. */
 export type LedgerFeedOrigin =
-  | { readonly kind: 'genesis'; readonly record: Uint8Array }
+  | {
+      readonly kind: 'genesis';
+      readonly record: Uint8Array;
+      /** Optional already-verified suffix immediately following genesis (e.g. account pairing admission). */
+      readonly suffix?: { readonly records: readonly Uint8Array[]; readonly offset: string };
+      readonly suffixBudget?: { readonly maxRecords: number; readonly maxBytes: number };
+    }
+  | { readonly kind: 'checkpoint'; readonly checkpoint: CheckpointFeedOrigin }
   | { readonly kind: 'snapshot'; readonly snapshot: SnapshotFeedOrigin }
   | { readonly kind: 'retained'; readonly state: RetainedLedgerState; readonly offset: string };
 
@@ -112,26 +135,112 @@ const sameTail = (a: LedgerFeedTail, b: LedgerFeedTail) =>
   a.bootstrap === b.bootstrap &&
   a.bytes === b.bytes;
 
-const verifyOrigin = (anchor: Bytes.GenesisHash, origin: LedgerFeedOrigin, maxBytes: number) =>
+const verifyOrigin = (
+  anchor: Bytes.GenesisHash,
+  origin: LedgerFeedOrigin,
+  maxBytes: number,
+  maxRecords: number
+) =>
   Result.try({
     try: () => {
+      const checkSuffixBeforeCopy = (
+        baseBytes: number,
+        suffix: { readonly records: readonly Uint8Array[]; readonly offset: string }
+      ) => {
+        if (!validLedgerOffset(suffix.offset)) throw fail('invalid-frame');
+        if (!Array.isArray(suffix.records) || suffix.records.length > maxRecords)
+          throw fail('read-too-large');
+        let total = baseBytes;
+        for (const record of suffix.records) {
+          if (!(record instanceof Uint8Array) || record.length < 1 || record.length > 8192)
+            throw fail('invalid-frame');
+          total += record.length;
+          if (total > maxBytes) throw fail('read-too-large');
+        }
+        return suffix.records.map((record) => new Uint8Array(record));
+      };
       if (origin.kind === 'genesis') {
         const record = origin.record;
         if (!(record instanceof Uint8Array) || record.length < 1 || record.length > 8192)
           throw fail('invalid-frame');
+        if (record.length > maxBytes) throw fail('read-too-large');
         const bytes = new Uint8Array(record);
-        const view = Result.getOrThrow(
+        const baseView = Result.getOrThrow(
           verifyLedger({
             anchor,
             records: [bytes],
             checkpoint: { head: hashRecordBytes(bytes), length: 1 },
           })
         );
-        return { bytes, view, offset: '-1', bootstrap: true };
+        if (origin.suffix && origin.suffix.records.length > 0) {
+          const copied = checkSuffixBeforeCopy(bytes.length, origin.suffix);
+          const view = Result.getOrThrow(
+            extendLedger(baseView, copied, {
+              head: hashRecordBytes(copied.at(-1)!),
+              length: baseView.length + copied.length,
+            })
+          );
+          const exported = exportVerifiedState(view, maxBytes);
+          if (Result.isFailure(exported)) {
+            throw exported.failure.code === 'oversize' ? fail('read-too-large') : exported.failure;
+          }
+          if (exported.success.bytes.length > maxBytes) throw fail('read-too-large');
+          return {
+            bytes: new Uint8Array(exported.success.bytes),
+            view,
+            offset: origin.suffix.offset,
+            bootstrap: false,
+          };
+        }
+        return { bytes, view: baseView, offset: '-1', bootstrap: true };
+      }
+      if (origin.kind === 'checkpoint') {
+        const source = origin.checkpoint;
+        const join = source.join;
+        if (
+          !(join.snapshot instanceof Uint8Array) ||
+          join.snapshot.length < 1 ||
+          join.snapshot.length > maxBytes ||
+          !validLedgerOffset(source.offset)
+        )
+          throw fail('invalid-frame');
+        if (!anchor.equals(join.genesis)) throw fail('wrong-parent');
+        const baseView = Result.getOrThrow(
+          verifyCheckpointJoin({ ...join, budget: Math.min(join.budget, maxBytes) })
+        );
+        if (source.suffix && source.suffix.records.length > 0) {
+          const copied = checkSuffixBeforeCopy(join.snapshot.length, source.suffix);
+          const view = Result.getOrThrow(
+            extendLedger(baseView, copied, {
+              head: hashRecordBytes(copied.at(-1)!),
+              length: baseView.length + copied.length,
+            })
+          );
+          const exported = exportVerifiedState(view, maxBytes);
+          if (Result.isFailure(exported)) {
+            throw exported.failure.code === 'oversize' ? fail('read-too-large') : exported.failure;
+          }
+          if (exported.success.bytes.length > maxBytes) throw fail('read-too-large');
+          return {
+            bytes: new Uint8Array(exported.success.bytes),
+            view,
+            offset: source.suffix.offset,
+            bootstrap: false,
+          };
+        }
+        return {
+          bytes: new Uint8Array(join.snapshot),
+          view: baseView,
+          offset: source.offset,
+          bootstrap: false,
+        };
       }
       if (origin.kind === 'retained') {
         if (!validLedgerOffset(origin.offset)) throw fail('retained-cache-invalid');
-        const restored = restoreVerifiedState(origin.state);
+        if (!(origin.state.bytes instanceof Uint8Array) || origin.state.bytes.length < 1)
+          throw fail('retained-cache-invalid');
+        if (origin.state.bytes.length > maxBytes) throw fail('read-too-large');
+        const restored = restoreVerifiedState({ ...origin.state, budget: maxBytes });
         if (Result.isFailure(restored)) {
           if (
             restored.failure.code === 'upgrade-required' ||
@@ -244,9 +353,29 @@ export class LedgerFeed extends Context.Service<
           budget.maxRecords > 1_000_000 ||
           !Number.isSafeInteger(budget.maxBytes) ||
           budget.maxBytes < 1 ||
-          budget.maxBytes > MAX_RETAINED_STATE_BYTES
+          budget.maxBytes > MAX_FEED_ORIGIN_BYTES
         )
           return yield* fail('invalid-frame');
+        const originSuffixBudget =
+          options.origin.kind === 'checkpoint'
+            ? options.origin.checkpoint.suffixBudget
+            : options.origin.kind === 'genesis'
+              ? options.origin.suffixBudget
+              : undefined;
+        if (
+          originSuffixBudget !== undefined &&
+          (!Number.isSafeInteger(originSuffixBudget.maxRecords) ||
+            originSuffixBudget.maxRecords < 1 ||
+            !Number.isSafeInteger(originSuffixBudget.maxBytes) ||
+            originSuffixBudget.maxBytes < 1)
+        )
+          return yield* fail('invalid-frame');
+        const effectiveMaxRecords = originSuffixBudget
+          ? Math.min(budget.maxRecords, originSuffixBudget.maxRecords)
+          : budget.maxRecords;
+        const effectiveMaxSuffixBytes = originSuffixBudget
+          ? Math.min(budget.maxBytes, originSuffixBudget.maxBytes)
+          : budget.maxBytes;
         let expected = {
           head: yield* Effect.fromResult(Bytes.recordHash(options.expected.head.toBytes())),
           length: options.expected.length,
@@ -266,7 +395,13 @@ export class LedgerFeed extends Context.Service<
           }
         }
         let retained = options.origin.kind === 'retained';
-        let originResult = verifyOrigin(anchor, options.origin, budget.maxBytes);
+        let originResult = verifyOrigin(
+          anchor,
+          options.origin,
+          budget.maxBytes,
+          effectiveMaxRecords
+        );
+        const callerOriginResult = originResult;
         if (
           Result.isFailure(originResult) &&
           originResult.failure.code === 'upgrade-required' &&
@@ -283,7 +418,7 @@ export class LedgerFeed extends Context.Service<
           !(retained && originResult.failure.code === 'retained-cache-invalid')
         )
           return yield* originResult.failure;
-        const loaded = yield* Effect.result(local(store.load(budget.maxRecords)));
+        const loaded = yield* Effect.result(local(store.load(budget.maxRecords, budget.maxBytes)));
         if (Result.isFailure(loaded) && loaded.failure.code !== 'corrupt')
           return yield* loaded.failure;
         let contents = Result.isSuccess(loaded) ? loaded.success : null;
@@ -291,10 +426,11 @@ export class LedgerFeed extends Context.Service<
         // Recover that origin even if the process died before returning it to its caller.
         if (
           contents &&
+          contents.origin.length <= budget.maxBytes &&
           (Result.isFailure(originResult) ||
             !bytesEqual(contents.origin, originResult.success.bytes))
         ) {
-          const root = decodeRetainedCbor(contents.origin);
+          const root = decodeRetainedCbor(contents.origin, budget.maxBytes);
           const claimedHead = Result.isSuccess(root)
             ? claimedRetainedHead(root.success)
             : undefined;
@@ -306,6 +442,7 @@ export class LedgerFeed extends Context.Service<
                 genesis: anchor,
                 head: head.success,
                 length: contents.originCount,
+                budget: budget.maxBytes,
               });
               if (Result.isSuccess(restored)) {
                 originResult = Result.succeed({
@@ -393,12 +530,21 @@ export class LedgerFeed extends Context.Service<
             !bytesEqual(storedTail.head, expected.head.toBytes())
           )
             return yield* fail('local-evidence-conflict');
-          let offset = '-1';
+          const checkpointBase =
+            options.origin.kind === 'checkpoint' && Result.isSuccess(callerOriginResult)
+              ? callerOriginResult.success
+              : undefined;
+          let offset = checkpointBase ? checkpointBase.offset : '-1';
           const originals: Uint8Array[] = [];
           let bytes = 0;
-          for (let pageIndex = 0; originals.length < target.length; pageIndex++) {
+          const baseLength = checkpointBase ? checkpointBase.view.length : 0;
+          for (let pageIndex = 0; baseLength + originals.length < target.length; pageIndex++) {
             if (pageIndex >= 256) return yield* fail('read-too-large');
-            const page = yield* source.value.readAfter(offset);
+            const remaining = effectiveMaxRecords - originals.length;
+            if (remaining < 1) return yield* fail('read-too-large');
+            const page = yield* source.value.readAfter(offset, {
+              maxRecords: Math.min(129, remaining),
+            });
             if (
               page.requestOffset !== offset ||
               !validLedgerOffset(page.nextOffset) ||
@@ -407,22 +553,31 @@ export class LedgerFeed extends Context.Service<
               page.records.length > 4096
             )
               return yield* fail('invalid-frame');
+            if (originals.length + page.records.length > effectiveMaxRecords)
+              return yield* fail('read-too-large');
             for (const record of page.records) {
               if (!(record instanceof Uint8Array) || record.length < 1 || record.length > 8192)
                 return yield* fail('invalid-frame');
               bytes += record.length;
-              if (bytes > budget.maxBytes || originals.length >= budget.maxRecords)
+              if (bytes > effectiveMaxSuffixBytes || originals.length >= effectiveMaxRecords)
                 return yield* fail('read-too-large');
               originals.push(new Uint8Array(record));
             }
             if (page.nextOffset === offset) return yield* fail('invalid-offset');
             offset = page.nextOffset;
           }
-          const rebuilt = yield* verifyLedgerEffect({
-            anchor,
-            records: originals,
-            checkpoint: { length: originals.length, head: hashRecordBytes(originals.at(-1)!) },
-          }).pipe(Effect.mapError(toLedgerError));
+          const rebuilt = checkpointBase
+            ? originals.length > 0
+              ? yield* extendLedgerEffect(checkpointBase.view, originals, {
+                  length: baseLength + originals.length,
+                  head: hashRecordBytes(originals.at(-1)!),
+                }).pipe(Effect.mapError(toLedgerError))
+              : checkpointBase.view
+            : yield* verifyLedgerEffect({
+                anchor,
+                records: originals,
+                checkpoint: { length: originals.length, head: hashRecordBytes(originals.at(-1)!) },
+              }).pipe(Effect.mapError(toLedgerError));
           const evidence = [expected, target];
           if (storedTail)
             evidence.push({
@@ -436,8 +591,14 @@ export class LedgerFeed extends Context.Service<
             if (Result.isFailure(included) || !included.success)
               return yield* fail('local-evidence-conflict');
           }
-          const saved = yield* Effect.fromResult(exportVerifiedState(rebuilt)).pipe(
-            Effect.mapError(toLedgerError)
+          const saved = yield* Effect.fromResult(
+            exportVerifiedState(rebuilt, budget.maxBytes)
+          ).pipe(
+            Effect.mapError((error) =>
+              error.code === 'oversize'
+                ? new LedgerFeedError({ code: 'read-too-large' })
+                : toLedgerError(error)
+            )
           );
           if (saved.bytes.length > budget.maxBytes) return yield* fail('read-too-large');
           const next = tailOf({ view: rebuilt, offset, bootstrap: false }, saved.bytes.length);
@@ -559,7 +720,8 @@ export class LedgerFeed extends Context.Service<
             return yield* fail('local-evidence-conflict');
         }
         let state: LedgerFeedState = { view, offset: tail.offset, bootstrap: tail.bootstrap },
-          totalBytes = tail.bytes;
+          totalBytes = tail.bytes,
+          suffixBytes = tail.bytes - origin.bytes.length;
         // Verification can yield: reject a concurrent writer at this tail.
         const checkTail = Effect.fnUntraced(function* () {
           const stored = yield* local(store.tail());
@@ -577,8 +739,14 @@ export class LedgerFeed extends Context.Service<
           yield* verified
             .ensureCurrent(state.view)
             .pipe(Effect.mapError(() => fail('local-evidence-conflict')));
-          const saved = yield* Effect.fromResult(exportVerifiedState(state.view)).pipe(
-            Effect.mapError(toLedgerError)
+          const saved = yield* Effect.fromResult(
+            exportVerifiedState(state.view, budget.maxBytes)
+          ).pipe(
+            Effect.mapError((error) =>
+              error.code === 'oversize'
+                ? new LedgerFeedError({ code: 'read-too-large' })
+                : toLedgerError(error)
+            )
           );
           if (saved.bytes.length > budget.maxBytes) return yield* fail('read-too-large');
           // Never let interruption reverse the required durable ordering.
@@ -593,6 +761,7 @@ export class LedgerFeed extends Context.Service<
                 )
               );
               totalBytes = saved.bytes.length;
+              suffixBytes = 0;
               budgetOriginCount = saved.length;
             })
           );
@@ -608,13 +777,23 @@ export class LedgerFeed extends Context.Service<
           // Index once over a captured length: never invoke caller iterators or getters twice.
           const count = incoming.length,
             copied: Uint8Array[] = [];
-          let pageBytes = 0;
+          const addedCount = observed.bootstrap ? Math.max(0, count - 1) : count;
+          if (observed.view.length - budgetOriginCount + addedCount > effectiveMaxRecords)
+            return yield* fail('read-too-large');
+          let pageBytes = 0,
+            addedBytes = 0;
           for (let index = 0; index < count; index++) {
             const record = incoming[index];
             if (!(record instanceof Uint8Array) || record.length < 1 || record.length > 8192)
               return yield* fail('invalid-frame');
             pageBytes += record.length;
-            if (pageBytes > 16 * 1024 * 1024) return yield* fail('read-too-large');
+            if (!observed.bootstrap || index > 0) addedBytes += record.length;
+            if (
+              pageBytes > 16 * 1024 * 1024 ||
+              totalBytes + addedBytes > budget.maxBytes ||
+              suffixBytes + addedBytes > effectiveMaxSuffixBytes
+            )
+              return yield* fail('read-too-large');
             copied.push(new Uint8Array(record));
           }
           if (incoming.length !== count) return yield* fail('invalid-frame');
@@ -631,12 +810,21 @@ export class LedgerFeed extends Context.Service<
           // A bootstrap page repeats the stored genesis record.
           const additions = copied.slice(observed.bootstrap ? 1 : 0);
           const bytes = additions.reduce((size, record) => size + record.length, totalBytes);
-          if (next.view.length - budgetOriginCount > budget.maxRecords || bytes > budget.maxBytes)
+          const nextSuffixBytes = additions.reduce(
+            (size, record) => size + record.length,
+            suffixBytes
+          );
+          if (
+            next.view.length - budgetOriginCount > effectiveMaxRecords ||
+            bytes > budget.maxBytes ||
+            nextSuffixBytes > effectiveMaxSuffixBytes
+          )
             return yield* fail('read-too-large');
           if (state !== observed) return yield* fail('conflict');
           yield* local(store.append(tailOf(observed, totalBytes), additions, tailOf(next, bytes)));
           state = next;
           totalBytes = bytes;
+          suffixBytes = nextSuffixBytes;
           // No yield between publication and retirement of dependent RAM grants.
           if (
             (next.view.length !== observed.view.length ||

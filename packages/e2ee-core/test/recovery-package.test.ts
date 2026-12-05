@@ -510,7 +510,7 @@ describe('independently encoded recovery vault', () => {
       Effect.map((error) => (error as { code?: string }).code)
     );
 
-  it('a disposed recovery identity can no longer sign ledger records, device objects or transport messages, even through effects built before dispose', async () => {
+  it('a disposed recovery identity can no longer sign ledger records or device objects, even through effects built before dispose', async () => {
     const { importRecoveryIdentity, disposeRecoveryIdentity } =
       await import('../src/internal/recovery/identity');
     const identity = await Effect.runPromise(importRecoveryIdentity(vectorPackage()));
@@ -518,19 +518,16 @@ describe('independently encoded recovery vault', () => {
     const message = new TextEncoder().encode('after dispose');
     const domain = new TextEncoder().encode('lody-e2ee/test/v1\0');
     expect((await Effect.runPromise(borrowed.signDevice(domain, message))).length).toBe(96);
-    expect((await Effect.runPromise(identity.sign(message))).toBytes().length).toBe(64);
     // Built while open, run only after dispose (as a retry would).
     const pending = [
       borrowed.signDevice(domain, message),
       borrowed.signControl(domain, message),
-      identity.sign(message),
     ] as const;
     await Effect.runPromise(disposeRecoveryIdentity(identity));
     for (const effect of [
       ...pending,
       borrowed.signDevice(domain, message),
       borrowed.signControl(domain, message),
-      identity.sign(message),
     ])
       expect(await Effect.runPromise(failureCode(effect as Effect.Effect<unknown, unknown>))).toBe(
         'closed'

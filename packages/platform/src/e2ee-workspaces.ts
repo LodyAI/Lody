@@ -184,11 +184,14 @@ export interface E2eeAccountApprovalSession {
     possessionEvidence: Uint8Array;
   }): Promise<{ requestId: string; record: Uint8Array; evidence: Uint8Array }>;
   settle(record: Uint8Array, refresh?: boolean): Promise<'committed' | 'lost' | 'unknown'>;
+  /** The admission still in force for the row's device in the verified ledger, after
+   * verifying the row's evidence, delivered again instead of signing; `null` when the
+   * device is not admitted. */
+  original?(row: { possessionEvidence: Uint8Array }): Promise<Uint8Array | null>;
   /** Optional local transport optimizations; all originals pass the existing verifier. */
   checkpoint?(): Promise<{ headHash: string; length: number; position?: string }>;
   ingest?(page: E2eeWorkspaceHistoryPage): Promise<void>;
   prepareDelivery?(recipient: string): Promise<{ id: string; frameHex: string } | null>;
-  invitation(record: Uint8Array): Promise<Uint8Array | null>;
   access(): Promise<{ workspaceId: string; credential: string }>;
   refresh(): Promise<void>;
   /** Runs this session's existing key round once, so the device it just admitted

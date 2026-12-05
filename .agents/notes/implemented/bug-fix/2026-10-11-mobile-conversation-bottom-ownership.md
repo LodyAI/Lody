@@ -19,7 +19,7 @@ unverified.
 ## Diagnosis and decision
 
 This implements the controller and composer repair from the
-[original analysis](../../proposed/bug-fix/2026-10-11-mobile-conversation-bottom-ownership.md),
+original analysis,
 retaining its native-device acceptance boundary.
 
 This partially replaces the immediate 4px re-arm and input-reset behavior described

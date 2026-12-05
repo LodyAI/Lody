@@ -27,6 +27,6 @@ a second automatic retry. Activities expose recovery status through CLI/MCP; the
 Session note currently displays condition waits rather than native recovery work.
 
 The [automation coordinator](../architecture/2026-10-25-session-automation-coordinator.md)
-owns the durable Session boundary. [Scheduled continuations](../bug-fix/2026-10-27-quota-recovery-legacy-schedule-overlap.md)
+owns the durable Session boundary. [Scheduled continuations](../../implemented/bug-fix/2026-10-30-discard-unassociated-quota-reservations.md)
 retain their Schedule owner. Synthetic tests exercise staged quota and overload observations
 across restart; live provider recovery remains unverified.

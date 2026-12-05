@@ -64,13 +64,19 @@ describe('BuiltinAuthenticationOutputParser', () => {
     });
   });
 
-  it('offers Google sign-in with manual authorization input for Antigravity', () => {
+  it('offers the complete Google sign-in URL once, without a device code, for Antigravity', () => {
     const parser = new BuiltinAuthenticationOutputParser('antigravity');
-    const url = 'https://accounts.google.com/o/oauth2/auth?client_id=test&state=test';
-    expect(parser.push(`Open this link in a browser to log in with Google:\n${url}\n`)).toEqual({
+    const prefix = 'https://accounts.google.com/o/oauth2/auth?client_id=test&code_challenge=ABCD-';
+    const url = `${prefix}EFGH&state=synthetic`;
+    expect(
+      parser.push(`Open this link in a browser to log in with Google:\n\n  ${prefix}EFGH`)
+    ).toBeUndefined();
+    expect(parser.push('&state=synthetic')).toBeUndefined();
+    expect(parser.push('\n')).toEqual({
       authorizationUrl: url,
       acceptsAuthorizationCode: true,
     });
+    expect(parser.push('\nThen paste the authorization code or the full URL:\n')).toBeUndefined();
   });
 
   it.each([

@@ -40,7 +40,7 @@ algorithm. The fallback uses the same slugger and rendered inline text.
 Native browser fragment navigation was insufficient: the host router owns the URL,
 and several mounted documents can contain the same heading. Applying anchor
 behavior globally would also broaden this fix to conversation navigation.
-The [draft contract](../../../../specs/skill-detail-navigation.md) owns the resulting
+The draft contract owns the resulting
 user-visible behavior. No skill catalog, scanning, dispatch, or source edits are
 part of this decision.
 
