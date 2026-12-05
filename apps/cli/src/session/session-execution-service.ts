@@ -227,7 +227,6 @@ import {
   prepareTurnHandover,
   shouldRetireMountedSessionForAgentIdentity,
   withPromptSubmittedHandoverFence,
-  type TurnHandoverCommitPorts,
   type TurnHandoverPlan,
   type TurnHandoverPreparePorts,
 } from './session-agent-switch';
@@ -1527,6 +1526,7 @@ export class SessionExecutionService {
   /** At most one goal action waits per session; a newer action replaces it. */
   private readonly pendingGoalTurnBySession = new Map<SessionId, SessionGoalTurnRequest>();
   private readonly goalTurnWaiterSessions = new Set<SessionId>();
+  private readonly activeHandoverWriteToken = new Map<SessionId, symbol>();
   // Serializes ownership mutations per session so prompt completion and steer
   // application never race the boundary. No global concurrency cap (Infinity):
   // this is pure per-session serialization, matching the old hand-rolled lock.
@@ -3409,33 +3409,73 @@ export class SessionExecutionService {
     };
   }
 
-  private makeHandoverCommitPorts(
+  private withFencedHandoverWrites<A, E, R>(
     sessionId: SessionId,
-    sessionDoc: SessionDocument
-  ): TurnHandoverCommitPorts {
-    return {
-      sessionId,
-      now: getServerNow,
-      writeNotice: async (entry, beforeTurnId) => {
-        const backend = await this.getSessionBackend(sessionDoc, sessionId);
-        await backend.applyHistoryAction({
-          kind: 'upsert-turn',
-          turn: entry,
-          beforeTurnId,
-        });
-      },
-      removeNotice: async (turnId) => {
-        const backend = await this.getSessionBackend(sessionDoc, sessionId);
-        await backend.applyHistoryAction({ kind: 'remove-turn', turnId });
-      },
-      commitSwitchedAgentMeta: (args) => this.commitSwitchedAgentMeta(sessionDoc, sessionId, args),
-      persistPendingChanges: async () => {
-        await this.deps.workspaceDocument.persistPendingChanges?.('agent-switch-handover');
-      },
-      logWarn: (message) => {
-        this.deps.logger.warn(message);
-      },
-    };
+    run: (isCurrentWrite: (signal?: AbortSignal) => boolean) => Effect.Effect<A, E, R>
+  ): Effect.Effect<A, E, R> {
+    return Effect.acquireUseRelease(
+      Effect.sync(() => {
+        const token = Symbol('handover-write');
+        this.activeHandoverWriteToken.set(sessionId, token);
+        return token;
+      }),
+      (token) =>
+        run(
+          (signal?: AbortSignal) =>
+            !signal?.aborted && this.activeHandoverWriteToken.get(sessionId) === token
+        ),
+      (token) =>
+        Effect.sync(() => {
+          if (this.activeHandoverWriteToken.get(sessionId) === token) {
+            this.activeHandoverWriteToken.delete(sessionId);
+          }
+        })
+    );
+  }
+
+  private commitSessionTurnHandover(args: {
+    sessionId: SessionId;
+    sessionDoc: SessionDocument;
+    plan: Extract<TurnHandoverPlan, { readonly kind: 'switch' | 'recover' }>;
+    acpSessionId: ACPSessionId;
+  }): Effect.Effect<SessionPendingAgentSwitchHandover, AgentSwitchCommitError> {
+    return this.withFencedHandoverWrites(args.sessionId, (isCurrentWrite) =>
+      commitTurnHandover({
+        plan: args.plan,
+        acpSessionId: args.acpSessionId,
+        ports: {
+          sessionId: args.sessionId,
+          now: getServerNow,
+          writeNotice: async (entry, beforeTurnId, signal) => {
+            if (!isCurrentWrite(signal)) return;
+            const backend = await this.getSessionBackend(args.sessionDoc, args.sessionId);
+            if (!isCurrentWrite(signal)) return;
+            await backend.applyHistoryAction({
+              kind: 'upsert-turn',
+              turn: entry,
+              beforeTurnId,
+            });
+          },
+          removeNotice: async (turnId, signal) => {
+            if (!isCurrentWrite(signal)) return;
+            const backend = await this.getSessionBackend(args.sessionDoc, args.sessionId);
+            if (!isCurrentWrite(signal)) return;
+            await backend.applyHistoryAction({ kind: 'remove-turn', turnId });
+          },
+          commitSwitchedAgentMeta: (metaArgs, signal) =>
+            this.commitSwitchedAgentMeta(args.sessionDoc, args.sessionId, {
+              ...metaArgs,
+              shouldWrite: () => isCurrentWrite(signal),
+            }),
+          persistPendingChanges: async () => {
+            await this.deps.workspaceDocument.persistPendingChanges?.('agent-switch-handover');
+          },
+          logWarn: (message) => {
+            this.deps.logger.warn(message);
+          },
+        },
+      })
+    );
   }
 
   private executeHandoverFencedPrompt<E, R>(args: {
@@ -3446,22 +3486,51 @@ export class SessionExecutionService {
     hasPriorPromptAttempt?: () => boolean;
     runPrompt: Effect.Effect<void, E, R>;
   }): Effect.Effect<void, E | AgentSwitchCommitError, R> {
-    return withPromptSubmittedHandoverFence({
-      sessionId: args.sessionId,
-      handover: args.handover,
-      hasPromptStarted: args.hasPromptStarted,
-      getSubmissionOutcome: args.getSubmissionOutcome,
-      hasPriorPromptAttempt: args.hasPriorPromptAttempt,
-      updatePendingHandover: (nextHandover) =>
-        this.upsertSessionMeta(args.sessionId, { pendingAgentSwitchHandover: nextHandover }),
-      persistPendingChanges: async () => {
-        await this.deps.workspaceDocument.persistPendingChanges?.('agent-switch-handover');
-      },
-      logWarn: (msg) => {
-        this.deps.logger.warn(msg);
-      },
-      runPrompt: args.runPrompt,
-    });
+    if (!args.handover) {
+      return args.runPrompt;
+    }
+    return this.withFencedHandoverWrites(args.sessionId, (isCurrentWrite) =>
+      withPromptSubmittedHandoverFence({
+        sessionId: args.sessionId,
+        handover: args.handover,
+        hasPromptStarted: args.hasPromptStarted,
+        getSubmissionOutcome: args.getSubmissionOutcome,
+        hasPriorPromptAttempt: args.hasPriorPromptAttempt,
+        updatePendingHandover: async (nextHandover, signal) => {
+          if (!isCurrentWrite(signal)) return;
+          await this.upsertSessionMeta(args.sessionId, {
+            pendingAgentSwitchHandover: nextHandover,
+          });
+        },
+        persistPendingChanges: async () => {
+          await this.deps.workspaceDocument.persistPendingChanges?.('agent-switch-handover');
+        },
+        logWarn: (msg) => {
+          this.deps.logger.warn(msg);
+        },
+        runPrompt: args.runPrompt,
+      })
+    );
+  }
+
+  private completeSessionTurnHandover(args: {
+    sessionId: SessionId;
+    shouldClear: boolean;
+  }): Effect.Effect<void, never> {
+    if (!args.shouldClear) return Effect.void;
+    return this.withFencedHandoverWrites(args.sessionId, (isCurrentWrite) =>
+      completeTurnHandover({
+        sessionId: args.sessionId,
+        shouldClear: args.shouldClear,
+        clearPendingHandover: async (signal) => {
+          if (!isCurrentWrite(signal)) return;
+          await this.upsertSessionMeta(args.sessionId, { pendingAgentSwitchHandover: undefined });
+        },
+        logWarn: (msg) => {
+          this.deps.logger.warn(msg);
+        },
+      })
+    );
   }
 
   private prepareSessionTurnHandover(args: {
@@ -3516,10 +3585,17 @@ export class SessionExecutionService {
       agentType: AgentType;
       acpSessionId: ACPSessionId;
       pendingAgentSwitchHandover?: SessionPendingAgentSwitchHandover;
+      shouldWrite?: () => boolean;
     }
   ): Promise<void> {
+    if (args.shouldWrite?.() === false) {
+      return;
+    }
     if (typeof sessionDoc.commitAgentSwitch === 'function') {
       await sessionDoc.commitAgentSwitch(args);
+      return;
+    }
+    if (args.shouldWrite?.() === false) {
       return;
     }
     await this.upsertSessionMeta(sessionId, {
@@ -3530,6 +3606,9 @@ export class SessionExecutionService {
       pendingAcpFork: undefined,
       pendingAgentSwitchHandover: args.pendingAgentSwitchHandover,
     });
+    if (args.shouldWrite?.() === false) {
+      return;
+    }
     if (typeof sessionDoc.clearAcpRuntimeConfig === 'function') {
       await sessionDoc.clearAcpRuntimeConfig(args.acpSessionId);
     }
@@ -8323,10 +8402,11 @@ export class SessionExecutionService {
           return undefined;
         }
         pendingHandoverCommitPlan = null;
-        committedHandoverRecord = yield* commitTurnHandover({
+        committedHandoverRecord = yield* self.commitSessionTurnHandover({
+          sessionId,
+          sessionDoc,
           plan: commitPlan,
           acpSessionId: nextAcpSessionId,
-          ports: self.makeHandoverCommitPorts(sessionId, sessionDoc),
         });
         return undefined;
       });
@@ -8463,17 +8543,12 @@ export class SessionExecutionService {
           : promptWithStaleACPRecovery(promptBlocks),
       });
 
-      yield* completeTurnHandover({
+      yield* self.completeSessionTurnHandover({
         sessionId,
         shouldClear:
           committedHandoverRecord !== null ||
           handoverPlan.kind === 'recover' ||
           (handoverPlan.kind === 'none' && handoverPlan.clearStaleHandoverMarker === true),
-        clearPendingHandover: () =>
-          self.upsertSessionMeta(sessionId, { pendingAgentSwitchHandover: undefined }),
-        logWarn: (msg) => {
-          self.deps.logger.warn(msg);
-        },
       });
 
       const completedTurnId = runtime.turnId;
@@ -9391,10 +9466,11 @@ export class SessionExecutionService {
           let committedStartHandoverRecord: SessionPendingAgentSwitchHandover | null = null;
           if (handoverPlan.kind !== 'none' && session.acpSessionId) {
             const startAcpSessionId = session.acpSessionId;
-            committedStartHandoverRecord = yield* commitTurnHandover({
+            committedStartHandoverRecord = yield* self.commitSessionTurnHandover({
+              sessionId,
+              sessionDoc,
               plan: handoverPlan,
               acpSessionId: startAcpSessionId,
-              ports: self.makeHandoverCommitPorts(sessionId, sessionDoc),
             });
           }
 
@@ -9406,17 +9482,12 @@ export class SessionExecutionService {
             runPrompt: prompt(promptBlocks),
           });
 
-          yield* completeTurnHandover({
+          yield* self.completeSessionTurnHandover({
             sessionId,
             shouldClear:
               committedStartHandoverRecord !== null ||
               handoverPlan.kind === 'recover' ||
               (handoverPlan.kind === 'none' && handoverPlan.clearStaleHandoverMarker === true),
-            clearPendingHandover: () =>
-              self.upsertSessionMeta(sessionId, { pendingAgentSwitchHandover: undefined }),
-            logWarn: (msg) => {
-              self.deps.logger.warn(msg);
-            },
           });
 
           const completedTurnId = runtime.turnId;

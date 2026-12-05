@@ -4584,9 +4584,13 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     agentType: AgentType;
     acpSessionId: ACPSessionId;
     pendingAgentSwitchHandover?: SessionMeta['pendingAgentSwitchHandover'];
+    shouldWrite?: () => boolean;
   }): Promise<void> {
     if (!this.mirror) {
       throw new Error('SessionDocument not initialized');
+    }
+    if (args.shouldWrite?.() === false) {
+      return;
     }
     const current = await withSlowOperationWarning(
       this.repo.getDocMeta(this.roomId),
@@ -4596,6 +4600,9 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     );
     if (isLoroRepoDocDeleted(current)) {
       this.logger.debug(`[${this.sessionId}] commitAgentSwitch: doc deleted, skipping`);
+      return;
+    }
+    if (args.shouldWrite?.() === false) {
       return;
     }
     await withSlowOperationWarning(
@@ -4611,6 +4618,9 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       'repo.upsertDocMeta(commitAgentSwitch)',
       this.sessionId
     );
+    if (args.shouldWrite?.() === false) {
+      return;
+    }
     try {
       await this.clearAcpRuntimeConfig(args.acpSessionId);
     } catch (error) {

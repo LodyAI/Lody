@@ -1153,4 +1153,221 @@ describe('session-agent-switch', () => {
         expect(warnings[1]).toContain('Timed out clearing pending agent switch handover');
       })
   );
+
+  it.effect(
+    'bounds hung handover persistence, interrupts promptly, and aborts stale in-flight writes',
+    () =>
+      Effect.gen(function* () {
+        const committedHandover = {
+          triggerUserTurnId: 'u-2',
+          acpSessionId: 'acp-claude-1' as ACPSessionId,
+          expectedPriorHistory: true,
+          stage: 'committed' as const,
+        };
+
+        let timeoutStored = committedHandover as SessionMeta['pendingAgentSwitchHandover'];
+        let timeoutRunPromptCalls = 0;
+        let timeoutPersistCalls = 0;
+        let resolvePersistEntered!: () => void;
+        const persistEntered = new Promise<void>((resolve) => {
+          resolvePersistEntered = resolve;
+        });
+        const hungPersistFiber = yield* Effect.forkChild(
+          Effect.exit(
+            withPromptSubmittedHandoverFence({
+              sessionId,
+              handover: committedHandover,
+              hasPromptStarted: () => false,
+              updatePendingHandover: async (next) => {
+                timeoutStored = next;
+              },
+              persistPendingChanges: async () => {
+                timeoutPersistCalls += 1;
+                resolvePersistEntered();
+                return await new Promise<void>(() => {});
+              },
+              logWarn: () => {},
+              runPrompt: Effect.sync(() => {
+                timeoutRunPromptCalls += 1;
+              }),
+            })
+          )
+        );
+        yield* Effect.promise(() => persistEntered);
+        yield* TestClock.adjust('10 seconds');
+        const hungPersistExit = yield* Fiber.join(hungPersistFiber);
+        expect(Exit.isFailure(hungPersistExit)).toBe(true);
+        if (Exit.isFailure(hungPersistExit)) {
+          const failure = Cause.squash(hungPersistExit.cause);
+          expect(failure).toBeInstanceOf(AgentSwitchCommitError);
+          expect((failure as AgentSwitchCommitError).message).toContain(
+            'Timed out persisting prompt_submitted handover stage'
+          );
+        }
+        expect(timeoutRunPromptCalls).toBe(0);
+        expect(timeoutPersistCalls).toBe(1);
+        expect(timeoutStored?.stage).toBe('committed');
+
+        const recoveryAfterTimeout = yield* prepareTurnHandover({
+          meta: {
+            ...baseMeta,
+            agentConfigId: claudeConfigId,
+            cliType: 'builtin',
+            agentType: 'claude',
+            acpSessionId: 'acp-claude-1' as ACPSessionId,
+            pendingAgentSwitchHandover: timeoutStored,
+          },
+          acpSessionConfig: {
+            agentConfigId: claudeConfigId,
+            cliType: 'builtin',
+            agentType: 'claude',
+          },
+          executionUserTurnId: 'u-3',
+          ports: makePreparePorts({
+            history: [
+              { id: 'u-1', role: 'user', status: 'handled', items: [] },
+              { id: 'agent-switched:u-2', role: 'system', items: [] },
+              { id: 'u-2', role: 'user', status: 'failed', items: [] },
+              { id: 'assistant:u-2', role: 'assistant', finished: true, items: [] },
+            ],
+            preBoundaryHistory: [{ id: 'u-1', role: 'user', items: [] }],
+          }),
+        });
+        expect(recoveryAfterTimeout.kind).toBe('recover');
+
+        let interruptStored = committedHandover as SessionMeta['pendingAgentSwitchHandover'];
+        let interruptRunPromptCalls = 0;
+        let interruptPersistCalls = 0;
+        let resolveInterruptPersistEntered!: () => void;
+        const interruptPersistEntered = new Promise<void>((resolve) => {
+          resolveInterruptPersistEntered = resolve;
+        });
+        const interruptedPersistFiber = yield* Effect.forkChild(
+          withPromptSubmittedHandoverFence({
+            sessionId,
+            handover: committedHandover,
+            hasPromptStarted: () => false,
+            updatePendingHandover: async (next) => {
+              interruptStored = next;
+            },
+            persistPendingChanges: async () => {
+              interruptPersistCalls += 1;
+              resolveInterruptPersistEntered();
+              return await new Promise<void>(() => {});
+            },
+            logWarn: () => {},
+            runPrompt: Effect.sync(() => {
+              interruptRunPromptCalls += 1;
+            }),
+          })
+        );
+        yield* Effect.promise(() => interruptPersistEntered);
+        yield* Fiber.interrupt(interruptedPersistFiber);
+        const interruptedPersistExit = yield* Fiber.await(interruptedPersistFiber);
+        expect(Exit.isFailure(interruptedPersistExit)).toBe(true);
+        if (Exit.isFailure(interruptedPersistExit)) {
+          expect(Cause.hasInterruptsOnly(interruptedPersistExit.cause)).toBe(true);
+        }
+        expect(interruptRunPromptCalls).toBe(0);
+        expect(interruptPersistCalls).toBe(1);
+        expect(interruptStored?.stage).toBe('committed');
+
+        let activeHandover: SessionMeta['pendingAgentSwitchHandover'] = committedHandover;
+        let resolveStaleUpdate!: () => void;
+        let notifyStaleEntered!: () => void;
+        const staleEntered = new Promise<void>((resolve) => {
+          notifyStaleEntered = resolve;
+        });
+        let staleAborted = false;
+        let firstCall = true;
+        const hungUpdateFiber = yield* Effect.forkChild(
+          Effect.exit(
+            withPromptSubmittedHandoverFence({
+              sessionId,
+              handover: committedHandover,
+              hasPromptStarted: () => false,
+              updatePendingHandover: async (next, signal) => {
+                if (firstCall) {
+                  firstCall = false;
+                  notifyStaleEntered();
+                  await new Promise<void>((resolve) => {
+                    resolveStaleUpdate = resolve;
+                    signal?.addEventListener('abort', () => {
+                      staleAborted = true;
+                    });
+                  });
+                  if (signal?.aborted) return;
+                }
+                if (signal?.aborted) return;
+                activeHandover = next;
+              },
+              persistPendingChanges: async () => {},
+              logWarn: () => {},
+              runPrompt: Effect.void,
+            })
+          )
+        );
+        yield* Effect.promise(() => staleEntered);
+        yield* TestClock.adjust('10 seconds');
+        const hungUpdateExit = yield* Fiber.join(hungUpdateFiber);
+        expect(Exit.isFailure(hungUpdateExit)).toBe(true);
+        expect(staleAborted).toBe(true);
+
+        const newerHandover = {
+          triggerUserTurnId: 'u-3',
+          acpSessionId: 'acp-claude-2' as ACPSessionId,
+          expectedPriorHistory: true,
+          stage: 'committed' as const,
+        };
+        activeHandover = newerHandover;
+        resolveStaleUpdate();
+        yield* Effect.yieldNow;
+        expect(activeHandover).toEqual(newerHandover);
+
+        const removedNotices: string[] = [];
+        const commitPersistTimeoutFiber = yield* Effect.forkChild(
+          Effect.exit(
+            commitTurnHandover({
+              plan: {
+                kind: 'switch',
+                triggerUserTurnId: 'u-2',
+                targetAgentConfigId: claudeConfigId,
+                cliType: 'builtin',
+                agentType: 'claude',
+                fromMeta: baseMeta,
+                fromAgentName: 'Codex',
+                toAgentName: 'Claude Code',
+                launchOverlay: { agentConfigId: claudeConfigId },
+                replay: sampleReplay,
+                expectedPriorHistory: true,
+              },
+              acpSessionId: 'acp-claude-1' as ACPSessionId,
+              ports: {
+                sessionId,
+                now: () => 4_000,
+                async writeNotice() {},
+                async removeNotice(turnId) {
+                  removedNotices.push(turnId);
+                },
+                async commitSwitchedAgentMeta() {},
+                persistPendingChanges: () => new Promise<void>(() => {}),
+                logWarn: () => {},
+              },
+            })
+          )
+        );
+        yield* Effect.yieldNow;
+        yield* TestClock.adjust('10 seconds');
+        const commitPersistTimeoutExit = yield* Fiber.join(commitPersistTimeoutFiber);
+        expect(Exit.isFailure(commitPersistTimeoutExit)).toBe(true);
+        if (Exit.isFailure(commitPersistTimeoutExit)) {
+          const failure = Cause.squash(commitPersistTimeoutExit.cause);
+          expect(failure).toBeInstanceOf(AgentSwitchCommitError);
+          expect((failure as AgentSwitchCommitError).message).toContain(
+            'Timed out persisting pending agent switch changes'
+          );
+        }
+        expect(removedNotices).toEqual([]);
+      })
+  );
 });

@@ -1818,6 +1818,232 @@ describe('SessionExecutionService', () => {
     );
   });
 
+  it('releases Stop immediately when pre-prompt handover persistence hangs without invoking prompt or corrupting later turns', async () => {
+    const sessionId = 'session-switch-hung-persist' as SessionId;
+    const machineId = 'machine-1' as MachineId;
+    const codexConfigId = 'cfg-codex' as AgentConfigId;
+    const claudeConfigId = 'cfg-claude' as AgentConfigId;
+    const codexAcpId = 'acp-codex-1' as ACPSessionId;
+    const claudeAcpId = 'acp-claude-1' as ACPSessionId;
+    let storedMeta: SessionMeta = {
+      id: sessionId,
+      machineId,
+      userId: 'user-1',
+      createdAt: '2026-10-01T00:00:00Z',
+      isArchived: false,
+      agentConfigId: codexConfigId,
+      cliType: 'builtin',
+      agentType: 'codex',
+      acpSessionId: codexAcpId,
+    };
+    let history: Array<Record<string, unknown>> = [
+      {
+        id: 'u-1',
+        role: 'user',
+        status: 'handled',
+        read: true,
+        timestamp: '2026-10-01T00:00:00Z',
+        fileDiff: [],
+        items: [{ type: 'text', text: 'Prior provider A question' }],
+      },
+      {
+        id: 'assistant:u-1',
+        role: 'assistant',
+        finished: true,
+        timestamp: '2026-10-01T00:00:05Z',
+        fileDiff: [],
+        items: [{ type: 'text', text: 'Prior provider A answer' }],
+      },
+      {
+        id: 'u-2',
+        role: 'user',
+        status: 'pending',
+        read: false,
+        timestamp: '2026-10-01T00:01:00Z',
+        fileDiff: [],
+        items: [{ type: 'text', text: 'Switch to provider B' }],
+      },
+    ];
+    let promptCalls = 0;
+    const claudeClient = {
+      isCreated: vi.fn(() => true),
+      getProtocolVersion: () => 2,
+      cancel: vi.fn(async () => {}),
+      prompt: vi.fn(async () => {
+        promptCalls += 1;
+        return { stopReason: 'end_turn' as const };
+      }),
+      currentModel: undefined,
+    };
+    const claudeSession = {
+      sessionId,
+      acpSessionId: claudeAcpId,
+      agentClient: claudeClient,
+      getAgentIdentity: () => ({
+        agentConfigId: claudeConfigId,
+        cliType: 'builtin',
+        agentType: 'claude',
+      }),
+      terminalManager: {} as unknown,
+      getWorkdir: () => '/tmp',
+      getGitHubCredentials: () => nativeSessionCredentials,
+      getHostWorkdir: () => '/tmp',
+      getParentSessionId: () => undefined,
+      exec: vi.fn(async () => ''),
+      terminate: vi.fn(async () => {}),
+      updateGitIdentity: vi.fn(),
+      createAgent: vi.fn(async () => claudeAcpId),
+      applyExecutionPlaneLimits: vi.fn(async () => {}),
+    };
+    const sessionDoc = withHistoryPort({
+      getMetaState: vi.fn(async () => storedMeta),
+      setStatus: vi.fn(async () => {}),
+      waitUntilSynced: vi.fn(async () => {}),
+      getHistory: vi.fn(() => history),
+      updateHistory: vi.fn(async (updater: (prev: typeof history) => typeof history) => {
+        history = updater(history);
+      }),
+    });
+    const configs: Record<string, AgentConfigLaunchFields> = {
+      [codexConfigId]: {
+        id: codexConfigId,
+        machineId,
+        name: 'Codex',
+        cliType: 'builtin',
+        agentType: 'codex',
+        env: undefined,
+        customAcp: undefined,
+        runtimeOverrides: undefined,
+        magpieGatewayUrl: undefined,
+        codexAuth: undefined,
+      },
+      [claudeConfigId]: {
+        id: claudeConfigId,
+        machineId,
+        name: 'Claude Code',
+        cliType: 'builtin',
+        agentType: 'claude',
+        env: undefined,
+        customAcp: undefined,
+        runtimeOverrides: undefined,
+        magpieGatewayUrl: undefined,
+        codexAuth: undefined,
+      },
+    };
+    let persistCalls = 0;
+    const hungFencePersistEntered = createDeferred<void>();
+    const staleHungFencePersist = createDeferred<void>();
+    const deps = createBaseDeps({
+      machineId,
+      workspaceDocument: {
+        repo: {
+          openFlockDoc: vi.fn(async () => ({ flock: { scan: () => [] } })),
+          getDocMeta: vi.fn(async () => ({ meta: storedMeta })),
+          upsertDocMeta: vi.fn(async (_roomId: string, patch: Partial<SessionMeta>) => {
+            storedMeta = { ...storedMeta, ...patch };
+            if (
+              'pendingAgentSwitchHandover' in patch &&
+              patch.pendingAgentSwitchHandover === undefined
+            ) {
+              delete storedMeta.pendingAgentSwitchHandover;
+            }
+          }),
+        },
+        getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
+        getAgentConfigById: vi.fn(async (id: AgentConfigId) => configs[id] ?? null),
+        getAcpCapabilities: vi.fn(async () => undefined),
+        updateAcpCapabilities: vi.fn(async () => {}),
+        persistPendingChanges: vi.fn(async () => {
+          persistCalls += 1;
+          if (persistCalls === 2) {
+            hungFencePersistEntered.resolve();
+            await staleHungFencePersist.promise;
+          }
+        }),
+      } as unknown as LoroDocumentManager,
+    });
+    const sessionManager = deps.sessionManager as unknown as {
+      createSession: ReturnType<typeof vi.fn>;
+    };
+    sessionManager.createSession.mockResolvedValue(claudeSession);
+
+    const service = new SessionExecutionService(deps);
+    const stoppedRun = service.continueSession({
+      type: 'session/chat',
+      sessionId,
+      machineId,
+      workspaceId: 'workspace-1' as WorkspaceId,
+      project: undefined,
+      acpSessionConfig: {
+        prompt: 'Switch to provider B',
+        agentConfigId: claudeConfigId,
+        cliType: 'builtin',
+        agentType: 'claude',
+      },
+      userTurnId: 'u-2',
+      userId: 'user-1',
+      userName: 'User',
+      userEmail: 'user@example.com',
+    });
+
+    await hungFencePersistEntered.promise;
+    expect(promptCalls).toBe(0);
+    const activeSnapshot = service.getExecutionSnapshot(sessionId);
+    expect(activeSnapshot.hasActiveTurn).toBe(true);
+
+    const cancelResult = await service.cancelSession({
+      type: 'session/cancel',
+      sessionId,
+      machineId,
+      workspaceId: 'workspace-1' as WorkspaceId,
+      turnId: activeSnapshot.activeTurnId,
+    });
+    expect(cancelResult.success).toBe(true);
+    await stoppedRun;
+
+    expect(service.getExecutionSnapshot(sessionId).hasActiveTurn).toBe(false);
+    expect(promptCalls).toBe(0);
+    expect(storedMeta.pendingAgentSwitchHandover?.stage).toBe('committed');
+    expect(history.find((entry) => entry.id === 'u-2')?.status).toBe('canceled');
+
+    history = [
+      ...history,
+      {
+        id: 'u-3',
+        role: 'user',
+        status: 'pending',
+        read: false,
+        timestamp: '2026-10-01T00:02:00Z',
+        fileDiff: [],
+        items: [{ type: 'text', text: 'Retry after stop' }],
+      },
+    ];
+    await service.continueSession({
+      type: 'session/chat',
+      sessionId,
+      machineId,
+      workspaceId: 'workspace-1' as WorkspaceId,
+      project: undefined,
+      acpSessionConfig: {
+        prompt: 'Retry after stop',
+        agentConfigId: claudeConfigId,
+        cliType: 'builtin',
+        agentType: 'claude',
+      },
+      userTurnId: 'u-3',
+      userId: 'user-1',
+      userName: 'User',
+      userEmail: 'user@example.com',
+    });
+
+    expect(promptCalls).toBe(1);
+    expect(storedMeta.pendingAgentSwitchHandover).toBeUndefined();
+    staleHungFencePersist.resolve();
+    await Promise.resolve();
+    expect(storedMeta.pendingAgentSwitchHandover).toBeUndefined();
+    expect(history.find((entry) => entry.id === 'u-3')?.status).toBe('handled');
+  });
+
   it('closes the ACP session gracefully when a turn fails on expired credentials', async () => {
     const sessionId = 'session-auth-expired' as SessionId;
     const acpSessionId = 'acp-auth-expired' as ACPSessionId;

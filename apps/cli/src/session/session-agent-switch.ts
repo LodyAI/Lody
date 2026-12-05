@@ -39,6 +39,7 @@ export const CONTEXT_FREE_RESTORE_MESSAGE =
   'started — retry once the session finishes syncing so the agent keeps its history.';
 
 const HANDOVER_NOTICE_ROLLBACK_TIMEOUT = '5 seconds' as const;
+const HANDOVER_PERSIST_TIMEOUT = '10 seconds' as const;
 
 export class AgentSwitchValidationError extends Data.TaggedError('AgentSwitchValidationError')<{
   readonly sessionId: SessionId;
@@ -126,16 +127,23 @@ export type TurnHandoverPreparePorts = {
 export type TurnHandoverCommitPorts = {
   readonly sessionId: SessionId;
   readonly now: () => number;
-  readonly writeNotice: (entry: SessionHistoryInput, beforeTurnId: string) => Promise<void>;
-  readonly removeNotice: (turnId: string) => Promise<void>;
-  readonly commitSwitchedAgentMeta: (args: {
-    agentConfigId?: AgentConfigId;
-    cliType: AgentConfigCliType;
-    agentType: AgentType;
-    acpSessionId: ACPSessionId;
-    pendingAgentSwitchHandover: SessionPendingAgentSwitchHandover;
-  }) => Promise<void>;
-  readonly persistPendingChanges: () => Promise<void>;
+  readonly writeNotice: (
+    entry: SessionHistoryInput,
+    beforeTurnId: string,
+    signal?: AbortSignal
+  ) => Promise<void>;
+  readonly removeNotice: (turnId: string, signal?: AbortSignal) => Promise<void>;
+  readonly commitSwitchedAgentMeta: (
+    args: {
+      agentConfigId?: AgentConfigId;
+      cliType: AgentConfigCliType;
+      agentType: AgentType;
+      acpSessionId: ACPSessionId;
+      pendingAgentSwitchHandover: SessionPendingAgentSwitchHandover;
+    },
+    signal?: AbortSignal
+  ) => Promise<void>;
+  readonly persistPendingChanges: (signal?: AbortSignal) => Promise<void>;
   readonly logWarn: (message: string) => void;
 };
 
@@ -634,7 +642,7 @@ export const commitTurnHandover = (args: {
         );
         noticeWriteStarted = true;
         yield* Effect.tryPromise({
-          try: () => ports.writeNotice(entry, plan.triggerUserTurnId),
+          try: (signal) => ports.writeNotice(entry, plan.triggerUserTurnId, signal),
           catch: (cause) =>
             new AgentSwitchCommitError({
               sessionId: ports.sessionId,
@@ -647,16 +655,19 @@ export const commitTurnHandover = (args: {
       yield* restore(Effect.void);
 
       yield* Effect.tryPromise({
-        try: () =>
-          ports.commitSwitchedAgentMeta({
-            ...(plan.targetAgentConfigId !== undefined
-              ? { agentConfigId: plan.targetAgentConfigId }
-              : {}),
-            cliType: plan.cliType,
-            agentType: plan.agentType,
-            acpSessionId,
-            pendingAgentSwitchHandover: committedHandover,
-          }),
+        try: (signal) =>
+          ports.commitSwitchedAgentMeta(
+            {
+              ...(plan.targetAgentConfigId !== undefined
+                ? { agentConfigId: plan.targetAgentConfigId }
+                : {}),
+              cliType: plan.cliType,
+              agentType: plan.agentType,
+              acpSessionId,
+              pendingAgentSwitchHandover: committedHandover,
+            },
+            signal
+          ),
         catch: (cause) =>
           new AgentSwitchCommitError({
             sessionId: ports.sessionId,
@@ -668,17 +679,25 @@ export const commitTurnHandover = (args: {
 
       yield* restore(Effect.void);
 
-      yield* restore(
+      const persisted = yield* restore(
         Effect.tryPromise({
-          try: () => ports.persistPendingChanges(),
+          try: (signal) => ports.persistPendingChanges(signal),
           catch: (cause) =>
             new AgentSwitchCommitError({
               sessionId: ports.sessionId,
               message: `Failed to persist pending agent switch changes: ${formatErrorMessage(cause)}`,
               cause,
             }),
-        })
+        }).pipe(Effect.timeoutOption(HANDOVER_PERSIST_TIMEOUT))
       );
+      if (Option.isNone(persisted)) {
+        return yield* Effect.fail(
+          new AgentSwitchCommitError({
+            sessionId: ports.sessionId,
+            message: 'Timed out persisting pending agent switch changes',
+          })
+        );
+      }
 
       return committedHandover;
     }).pipe(
@@ -687,7 +706,7 @@ export const commitTurnHandover = (args: {
           return Effect.void;
         }
         return Effect.tryPromise({
-          try: () => ports.removeNotice(noticeTurnId),
+          try: (signal) => ports.removeNotice(noticeTurnId, signal),
           catch: (error) => error,
         }).pipe(
           Effect.timeoutOption(HANDOVER_NOTICE_ROLLBACK_TIMEOUT),
@@ -721,12 +740,12 @@ export const commitTurnHandover = (args: {
 export const completeTurnHandover = (args: {
   readonly sessionId: SessionId;
   readonly shouldClear: boolean;
-  readonly clearPendingHandover: () => Promise<void>;
+  readonly clearPendingHandover: (signal?: AbortSignal) => Promise<void>;
   readonly logWarn: (message: string) => void;
 }): Effect.Effect<void, never> => {
   if (!args.shouldClear) return Effect.void;
   return Effect.tryPromise({
-    try: () => args.clearPendingHandover(),
+    try: (signal) => args.clearPendingHandover(signal),
     catch: (error) => error,
   }).pipe(
     Effect.timeoutOption(HANDOVER_NOTICE_ROLLBACK_TIMEOUT),
@@ -761,8 +780,11 @@ export const withPromptSubmittedHandoverFence = <A, E, R>(args: {
   readonly hasPromptStarted: () => boolean;
   readonly getSubmissionOutcome?: () => SubmissionOutcome | undefined;
   readonly hasPriorPromptAttempt?: () => boolean;
-  readonly updatePendingHandover: (handover: SessionPendingAgentSwitchHandover) => Promise<void>;
-  readonly persistPendingChanges: () => Promise<void>;
+  readonly updatePendingHandover: (
+    handover: SessionPendingAgentSwitchHandover,
+    signal?: AbortSignal
+  ) => Promise<void>;
+  readonly persistPendingChanges: (signal?: AbortSignal) => Promise<void>;
   readonly logWarn: (message: string) => void;
   readonly runPrompt: Effect.Effect<A, E, R>;
 }): Effect.Effect<A, E | AgentSwitchCommitError, R> => {
@@ -780,36 +802,61 @@ export const withPromptSubmittedHandoverFence = <A, E, R>(args: {
   };
 
   return Effect.uninterruptibleMask((restore) => {
+    let markAttempted = false;
     let markedSubmitted = false;
+    let persistPending = false;
 
     return Effect.gen(function* () {
       yield* restore(Effect.void);
 
-      yield* Effect.tryPromise({
-        try: () => args.updatePendingHandover(submittedHandover),
-        catch: (cause) =>
+      markAttempted = true;
+      const marked = yield* restore(
+        Effect.tryPromise({
+          try: (signal) => args.updatePendingHandover(submittedHandover, signal),
+          catch: (cause) =>
+            new AgentSwitchCommitError({
+              sessionId: args.sessionId,
+              message: `Failed to mark prompt_submitted handover stage: ${formatErrorMessage(cause)}`,
+              cause,
+            }),
+        }).pipe(Effect.timeoutOption(HANDOVER_PERSIST_TIMEOUT))
+      );
+      if (Option.isNone(marked)) {
+        return yield* Effect.fail(
           new AgentSwitchCommitError({
             sessionId: args.sessionId,
-            message: `Failed to mark prompt_submitted handover stage: ${formatErrorMessage(cause)}`,
-            cause,
-          }),
-      });
+            message: 'Timed out marking prompt_submitted handover stage',
+          })
+        );
+      }
       markedSubmitted = true;
 
-      yield* Effect.tryPromise({
-        try: () => args.persistPendingChanges(),
-        catch: (cause) =>
+      persistPending = true;
+      const persisted = yield* restore(
+        Effect.tryPromise({
+          try: (signal) => args.persistPendingChanges(signal),
+          catch: (cause) =>
+            new AgentSwitchCommitError({
+              sessionId: args.sessionId,
+              message: `Failed to persist prompt_submitted handover stage: ${formatErrorMessage(cause)}`,
+              cause,
+            }),
+        }).pipe(Effect.timeoutOption(HANDOVER_PERSIST_TIMEOUT))
+      );
+      if (Option.isNone(persisted)) {
+        return yield* Effect.fail(
           new AgentSwitchCommitError({
             sessionId: args.sessionId,
-            message: `Failed to persist prompt_submitted handover stage: ${formatErrorMessage(cause)}`,
-            cause,
-          }),
-      });
+            message: 'Timed out persisting prompt_submitted handover stage',
+          })
+        );
+      }
+      persistPending = false;
 
       return yield* restore(args.runPrompt);
     }).pipe(
       Effect.onExit((exit) => {
-        if (!Exit.isFailure(exit) || !markedSubmitted) {
+        if (!Exit.isFailure(exit) || !markAttempted) {
           return Effect.void;
         }
         const provablyNotSubmitted =
@@ -820,10 +867,13 @@ export const withPromptSubmittedHandoverFence = <A, E, R>(args: {
         if (!provablyNotSubmitted) {
           return Effect.void;
         }
+        const shouldPersistRevert = markedSubmitted && !persistPending;
         return Effect.tryPromise({
-          try: async () => {
-            await args.updatePendingHandover(committedHandover);
-            await args.persistPendingChanges();
+          try: async (signal) => {
+            await args.updatePendingHandover(committedHandover, signal);
+            if (shouldPersistRevert && !signal.aborted) {
+              await args.persistPendingChanges(signal);
+            }
           },
           catch: (error) => error,
         }).pipe(
