@@ -166,8 +166,9 @@ export function createRemoteLoroHistoryReader(port: RemoteLoroHistoryPort): Sess
       const page = await port.readListFields(at, to, DIRECTORY_FIELDS);
       knownLength = page.len;
       for (const [offset, cells] of page.rows.entries()) {
-        const row = directoryRow(page.start + offset, cells);
-        remember(row.position, row.turnId);
+        const position = page.start + offset;
+        const row = directoryRow(position, cells);
+        remember(position, row.turnId);
         rows.push(row);
       }
       if (page.rows.length === 0) break;
@@ -190,8 +191,9 @@ export function createRemoteLoroHistoryReader(port: RemoteLoroHistoryPort): Sess
     );
     knownLength = page.len;
     const rows = page.rows.map((cells, offset) => {
-      const row = directoryRow(page.start + offset, cells);
-      remember(row.position, row.turnId);
+      const position = page.start + offset;
+      const row = directoryRow(position, cells);
+      remember(position, row.turnId);
       return row;
     });
     return {
@@ -291,6 +293,7 @@ export function createRemoteLoroHistoryReader(port: RemoteLoroHistoryPort): Sess
           const role = row.scalars?.role;
           const assistant = role === 'assistant' && row.scalars?.userTurnId === userTurnId;
           if (assistant || (failed && role === 'system')) {
+            if (row.position === undefined) continue;
             const read = await readAt(row.position);
             if (read.state === 'ready') selected.push(read.turn as SessionEntry);
             if (assistant && !failed) return selected;

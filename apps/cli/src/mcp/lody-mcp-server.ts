@@ -2208,7 +2208,6 @@ const readSessionDocForMcp = async <T>(
 
 const FAILURE_DIRECTORY_SCAN_ROWS = 64;
 /** Status reads this many trailing rows: the failure scan's window plus margin. */
-const STATUS_TAIL_ROWS = 128;
 const FAILURE_NOTICE_SCAN_ROWS = 16;
 
 /**
