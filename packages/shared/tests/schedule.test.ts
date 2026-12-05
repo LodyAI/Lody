@@ -934,6 +934,69 @@ describe('Chat-mode schedules carry no project', () => {
     expect((await repository.read('guarded'))?.definition.title).toBe('Fifth');
   });
 
+  it('fails a definition write when a remote edit lands while the declaration signs', async () => {
+    const docs = new Map<string, LoroDoc>();
+    const rows = new Map<string, unknown>();
+    const port: ScheduleRepositoryPort = {
+      openPersistedDoc: async (id) => {
+        if (!docs.has(id)) docs.set(id, new LoroDoc());
+        return { doc: docs.get(id)! };
+      },
+      openFlockDoc: async () => ({
+        flock: {
+          scan: () => [...rows].map(([key, value]) => ({ key: JSON.parse(key), value })),
+          get: (key) => rows.get(JSON.stringify(key)),
+          set: (key, value) => rows.set(JSON.stringify(key), value),
+        },
+      }),
+      flush: async () => {},
+    };
+    const other = new ScheduleRepository(port, 'workspace' as never);
+    let mutateDuringSigning = false;
+    const repository = new ScheduleRepository(port, 'workspace' as never, {
+      protectedContent: true,
+      signDeclaration: async (document, manualRunKey) => {
+        if (mutateDuringSigning) {
+          mutateDuringSigning = false;
+          await other.save({
+            scheduleId: 'raced',
+            draft: { ...chatDraft(), title: 'Remote edit' },
+            actorId: 'owner',
+            now: 2,
+            activationId: 'activation-remote',
+            activityId: 'edit-remote',
+            expectedActivationId: 'activation-1',
+          });
+        }
+        return 'A'.repeat(131);
+      },
+    });
+    await other.save({
+      scheduleId: 'raced',
+      draft: chatDraft(),
+      actorId: 'owner',
+      now: 1,
+      activationId: 'activation-1',
+      activityId: 'created',
+      create: true,
+    });
+    mutateDuringSigning = true;
+    await expect(
+      repository.save({
+        scheduleId: 'raced',
+        draft: { ...chatDraft(), title: 'Local overwrite' },
+        actorId: 'owner',
+        now: 3,
+        activationId: 'activation-2',
+        activityId: 'edit',
+        expectedActivationId: 'activation-1',
+      })
+    ).rejects.toThrow('Schedule changed while this write was signed');
+    const final = await other.read('raced');
+    expect(final?.definition.title).toBe('Remote edit');
+    expect(final?.definition.activationId).toBe('activation-remote');
+  });
+
   it('signs a completed publish with the enabled state it actually writes', async () => {
     const docs = new Map<string, LoroDoc>();
     const rows = new Map<string, unknown>();

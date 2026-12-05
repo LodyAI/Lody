@@ -441,16 +441,15 @@ function SupportedSchedulesWorkspace({
       runtime: currentRuntime,
     } = latestRunContextRef.current;
     if (!currentRepository || !currentUser || !currentRuntime) return;
-    await currentRuntime.withScheduleStore(row.scheduleId, async () => {
-      const current = await currentRepository.read(row.scheduleId);
-      await currentRepository.requestRun({
+    await currentRuntime.withScheduleStore(row.scheduleId, () =>
+      currentRepository.requestRun({
         scheduleId: row.scheduleId,
         actorId: currentUser.id,
         manualRunId: uuid(),
         now: getServerNow(),
-        expectedActivationId: current?.definition.activationId ?? row.activationId,
-      });
-    });
+        expectedActivationId: row.activationId,
+      })
+    );
   };
   const dispatchManualRun = async (
     item: ScheduleRegistryRow,

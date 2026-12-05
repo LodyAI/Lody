@@ -210,19 +210,21 @@ export class ScheduleRepository {
     if (pause && document.definition.enabled)
       throw new Error('Schedule pause must disable execution');
     let row = buildScheduleRegistryRow(document);
-    // Completion needs the committed view, a row at the entry's base, and
-    // edits over toggles keep the published enabled state.
-    const checkGuard = async (): Promise<string | undefined> => {
-      if (expectedActivationId === undefined) return undefined;
-      assertCurrent?.();
-      const guardRegistry = await this.repo.openFlockDoc(
-        getScheduleRegistryFlockDocId(this.workspaceId)
-      );
-      assertCurrent?.();
-      const current = await this.read(row.scheduleId);
-      const published = guardRegistry.flock.get(
-        scheduleRegistryKeys.schedule(row.scheduleId)
-      ) as { activationId?: string; enabled?: boolean } | undefined;
+    const handle = await this.repo.openPersistedDoc(getScheduleRoomId(row.scheduleId));
+    const guardRegistry =
+      expectedActivationId === undefined
+        ? undefined
+        : await this.repo.openFlockDoc(getScheduleRegistryFlockDocId(this.workspaceId));
+    const publishedRow = (): { activationId?: string; enabled?: boolean } | undefined =>
+      guardRegistry === undefined
+        ? undefined
+        : (guardRegistry.flock.get(scheduleRegistryKeys.schedule(row.scheduleId)) as
+            | { activationId?: string; enabled?: boolean }
+            | undefined);
+    const evaluate = (
+      current: ScheduleDocument | null,
+      published: { activationId?: string } | undefined
+    ) => {
       const documentVersion = current?.definition.activationId;
       const lastEntry = current?.timeline.at(-1);
       const completingInterruptedPublish =
@@ -236,26 +238,32 @@ export class ScheduleRepository {
         published?.activationId !== expectedActivationId &&
         !(replayActivationId !== undefined && published?.activationId === replayActivationId) &&
         !completingInterruptedPublish;
+      return { completingInterruptedPublish, documentMoved, rowMoved, lastEntry };
+    };
+    let publishBaseline: string | undefined;
+    if (expectedActivationId !== undefined && guardRegistry !== undefined) {
+      const published = publishedRow();
+      const { completingInterruptedPublish, documentMoved, rowMoved, lastEntry } = evaluate(
+        await this.read(row.scheduleId),
+        published
+      );
       if (documentMoved || rowMoved)
         throw new ScheduleChangedError('Schedule changed since this edit was started');
-      if (!completingInterruptedPublish || published?.activationId === undefined) return undefined;
-      const entry = document.timeline.at(-1);
-      if (entry !== undefined) entry.baseActivationId = published.activationId;
-      if (
-        activityKind === 'edited' &&
-        (lastEntry?.kind === 'paused' || lastEntry?.kind === 'resumed') &&
-        typeof published.enabled === 'boolean'
-      ) {
-        document.definition.enabled = published.enabled;
-        row = buildScheduleRegistryRow(document);
+      if (completingInterruptedPublish && published?.activationId !== undefined) {
+        publishBaseline = published.activationId;
+        const entry = document.timeline.at(-1);
+        if (entry !== undefined) entry.baseActivationId = publishBaseline;
+        if (
+          activityKind === 'edited' &&
+          (lastEntry?.kind === 'paused' || lastEntry?.kind === 'resumed') &&
+          typeof published.enabled === 'boolean'
+        ) {
+          document.definition.enabled = published.enabled;
+          row = buildScheduleRegistryRow(document);
+        }
       }
-      return published.activationId;
-    };
-    let publishBaseline = await checkGuard();
+    }
     const e2eeIntent = pause ? undefined : await this.declaration(document);
-    if (expectedActivationId !== undefined && (await checkGuard()) !== publishBaseline)
-      throw new ScheduleChangedError('Schedule changed while this write was signed');
-    const handle = await this.repo.openPersistedDoc(getScheduleRoomId(row.scheduleId));
     const mirror = new Mirror({
       doc: handle.doc as LoroDoc,
       schema: scheduleDocSchema,
@@ -263,6 +271,19 @@ export class ScheduleRepository {
     });
     try {
       assertCurrent?.();
+      if (expectedActivationId !== undefined && guardRegistry !== undefined) {
+        const published = publishedRow();
+        const { completingInterruptedPublish, documentMoved, rowMoved } = evaluate(
+          scheduleDocumentFromMirrorState(mirror.getState(), row.scheduleId),
+          published
+        );
+        if (
+          documentMoved ||
+          rowMoved ||
+          (completingInterruptedPublish && published?.activationId !== publishBaseline)
+        )
+          throw new ScheduleChangedError('Schedule changed while this write was signed');
+      }
       mirror.setState({
         ...document,
         message: { payload: document.message },
