@@ -11,16 +11,27 @@ Translation: current
 
 本提案**分为两段，分别定稿**：
 - **第一段：v1 基础格式（状态：已定稿——3R 返工以此为准）：** `tag 14 / 15 / 16`、`cloudMachines` 登记表、配额、`possess-cloud/v1`、状态摘要（`cloudMachinesRoot`）、23 元 `SnapshotV7`、`§15` 纪元暂存（`tag 16`）及切换规则。可直接推进 `3R-1`–`3R-4` 返工与闸门 1（`7C-G1`）外部审计（首次开放 E2EE 的前置条件）。
-- **第二段：运行时授权与 RPC（状态：迭代中——CM-3 / 4C–5C 实现前必须定稿）：** `CloudMachineBootstrapAnchorV1`、委托授权（`ScopedKeyGrantV1` / 回执 / 写通知 / 关闭）、无钥网关、`kind = 5` 意图（`§14.1`）、`OrgMachineSharingPolicyV1` 及多帧云机 RPC。按 owner 2026-12-05 拍板：**云机首版中，私密会话只支持 B1 摘要模式（`access = 0`），直接读写授权（`access in {1, 2}`）只开放给工作区可见的会话**（私密会话的直接授权属后续独立功能，届时再引入访问名单机制，**本次定稿的第一段 v1 基础格式不需要改动**）。独立功能开关并在闸门 2（`7C-G2`）单独审计。
+- **第二段：运行时授权与 RPC（状态：暂停迭代——CM-3 / 4C–5C 实现前继续定稿）：** `CloudMachineBootstrapAnchorV1`、委托授权（`ScopedKeyGrantV1` / 回执 / 写通知 / 关闭）、无钥网关、`kind = 5` 意图（`§14.1`）、`OrgMachineSharingPolicyV1` 及多帧云机 RPC。按 owner 2026-12-05 拍板：**云机首版中，私密会话只支持 B1 摘要模式（`access = 0`），直接读写授权（`access in {1, 2}`）只开放给工作区可见的会话**（私密会话的直接授权属后续独立功能，届时再引入访问名单机制，**本次定稿的第一段 v1 基础格式不需要改动**）。三档权限映射、逐项资源检查与 B1 调用者限制已确认无问题；因不影响 v1 基础格式，第二段**暂停迭代**，剩余 5 项可见性证明开放项待第 5 阶段之后 CM-3 开工前继续定稿。独立功能开关并在闸门 2（`7C-G2`）单独审计。
 
-### 两段切分与第二段核心规则
+### 两段切分与第二段开放项
 
 | 分段 | 范围 | 状态 |
 | --- | --- | --- |
 | **第一段：v1 基础格式** | `tag 14 / 15 / 16`、`cloudMachines` 表、`64/512` 配额、`possess-cloud/v1`、`cloudMachinesRoot`（`stateDigestInput[11]`）、23 元 `SnapshotV7`、`§15` `tag 16` 暂存、切换规则（`3R-1`–`3R-4`、`7C-G1`） | **已定稿***（3R 返工以此为准）* |
-| **第二段：运行时授权与 RPC** | `CloudMachineBootstrapAnchorV1`、委托授钥（工作区可见会话直接授权 + 私密会话 B1 摘要模式）、无钥网关与持久关闭状态、`kind = 5` 意图、`OrgMachineSharingPolicyV1`、多帧云机 RPC（`4C-1`–`5C-2`、`7C-G2`） | **迭代中***（CM-3 实现前必须定稿）* |
+| **第二段：运行时授权与 RPC** | `CloudMachineBootstrapAnchorV1`、委托授钥（工作区可见会话直接授权 + 私密会话 B1 摘要模式）、无钥网关与持久关闭状态、`kind = 5` 意图、`OrgMachineSharingPolicyV1`、多帧云机 RPC（`4C-1`–`5C-2`、`7C-G2`） | **暂停迭代***（CM-3 开工前继续定稿）* |
 
-第二段核心规则（具体线格式细节标为*待定，CM-3 前定稿*，不阻塞第一段）：
+#### 第二段开放项（暂停迭代，CM-3 开工前解决）
+
+三档权限、逐项资源检查与 B1 调用者限制已确认没问题。当前还剩 5 个 P1，全部集中在“可见性证明（`SessionVisibilityAttestationV1`）”这一机制上；因不影响已定稿的第一段 v1 基础格式，第二段暂停迭代，待第 5 阶段之后 CM-3 开工前继续定稿：
+1. **会话归属源机器无法验证：** 会话归属哪台源机器，目前无法验证。
+2. **收紧可见性后旧证明仍可复用：** 收紧可见性后，旧证明仍能用于新授权。
+3. **首次发钥与收紧可见性并发：** 首次发钥和收紧可见性可能并发，结果不确定。
+4. **写通知未绑定证明摘要：** `ScopedWriteGrantNoticeV1` 中没有绑定可见性证明摘要。
+5. **单签而非复合签名：** 源机器所有者只用 P-384 单签，没有用复合签名。
+
+*CM-3 开工时待评估思路：* Astra 指出第 **1、2、5** 项也许可以直接复用**机器共享策略 v4**（`formats-v1` §18.2，复合签名，带 `revision` 和 `generation`），待 CM-3 开工时再评估是否复用。
+
+#### 第二段核心规则（已定方向，CM-3 前定稿）
 1. **可公开验签的可见性证明与三态映射：** 直接授权（`access in {1, 2}`）要求附带可公开验签的 **`SessionVisibilityAttestationV1`**，由**源机器所有者的个人设备（`kind = 0`）**签发（与现有 session-access 共享策略签名者一致），绑定 `(workspaceId, genesis, originMachineId, originGenerationId, sessionIdUtf8, policyRevision, visibilityLevel)`。网关（在交钥、发令牌、收写帧前）与 VM（在激活直接授权前）各自独立验签；证明缺失、无效或冲突时，**仅允许 B1（`access = 0`）**。三态映射：私密/受限 → **仅 B1（`0`）**；团队只读 → 最多 **`access = 1`**；团队可编辑 → 才允许 **`access = 2`**。私密会话的直接授权属未来独立功能，本次定稿的第一段 v1 基础格式不需要改动。
 2. **首版禁用跨会话父资源与可见性收紧：** 首版直接授权**一律不允许带跨会话父资源**（`sharedEntries` 必须为空，不能包含其他会话的 `fi:`/`fis:`）。可见性收紧时，所有关联授权立即关闭；为避免引入推迟的 B2 纪元内换密钥边界机制，**首版不允许收紧当前 `orgEpoch` 内已直接授权（`access in {1, 2}`）给云机的会话**（用户新建/分叉私密会话或换代 `K_e -> K_{e+1}`）。历史回放只接受签发时附带有效 `SessionVisibilityAttestationV1` 且允许 `access = 2` 的帧。
 3. **通道授权与会话授权逐项资源绑定（信箱与 VM 双端执行）：** `grantKind = 1` 的每一项只能是目标云机自己的 `cmf:{d}`/`crpc:{d}`；`grantKind = 2` 的每一项必须匹配已验证的那个会话（且 `sharedEntries` 为空）。信箱放行与 VM 收钥两端均强制执行。
@@ -303,4 +314,4 @@ Lody 正在引入平台托管的云端机器，运行在服务端管理的计算
 - `packages/e2ee-core/src/internal/machine-sharing.ts` 与[机器共享规范](../../../../specs/e2ee/machine-sharing.zh.md)：`authorizeMachineExecution` 与托管端 CAS 新鲜度假设。
 - `loro-crdt@1.19.1`：内存实测验证跳过帧会导致因果依赖的成员编辑停在 `pending`，而成员快照会重新带入被跳过帧的效果。
 - [Roost 流格式](../../../../specs/roost-streams-format.md)、[白皮书 0.21](../../../../specs/e2ee/whitepaper.zh.md)、[formats-v1](../../../../specs/e2ee/formats-v1.zh.md)、[快照加入](../../../../specs/e2ee/snapshot-join.zh.md)与 [0.21 提案](2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)。
-- 验证状态：第一段（v1 基础格式）已定稿并作为 `3R` 返工依据；第二段（运行时授权与 RPC）处于迭代中，须在 CM-3（`4C`/`5C`）实现前定稿。`formats-v1` 修订、第 3 阶段返工、测试向量与第 4x/5x 运行时路径均尚未实现。
+- 验证状态：第一段（v1 基础格式）已定稿并作为 `3R` 返工依据；第二段（运行时授权与 RPC）已暂停迭代，待第 5 阶段之后 CM-3（`4C`/`5C`）开工前解决上述 5 项可见性证明开放项并定稿。`formats-v1` 修订、第 3 阶段返工、测试向量与第 4x/5x 运行时路径均尚未实现。
