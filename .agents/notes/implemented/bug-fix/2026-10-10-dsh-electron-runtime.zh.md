@@ -18,7 +18,7 @@ node-addon-require-builtin 0.1.9 拒绝其 Node/V8 指纹。将 Electron 固定�
 ## 决策与证据
 
 DSH 继续使用宿主的 `process.execPath` 和 `ELECTRON_RUN_AS_NODE=1`，保留
-[内置运行时决策](2026-09-16-dsh-bundled-node-runtime.zh.md)。桌面版本和精确的发布年龄
+内置运行时决策。桌面版本和精确的发布年龄
 豁免均改为 44.7.0，不豁免后续 Electron 版本。现有 electron-vite 6.0.0-beta.5
 目标表已经将 Electron 44 映射到 Node 24.18 和 Chromium 152。
 
@@ -32,7 +32,7 @@ Electron 44 移除了 `clipboard.writeImage`。先解码并验证图片，再编
 写入被拒绝仍通过 IPC 返回可恢复错误。这完成了
 [API 准备决策](2026-09-13-electron-api-preparation.md)中推迟的图片迁移。
 
-此变更替代 [Electron 43 决策](../process/2026-09-30-electron-43-runtime.zh.md)中的运行时
+此变更替代 Electron 43 决策中的运行时
 选择及 macOS 12 支持。[原生交互 Spec](../../../../specs/desktop-native-interactions.zh.md)
 仍为草案。此前 [Harness 升级](../feature/2026-10-09-dsh-harness-upgrade.zh.md)
 尚未验证桌面打包路径。

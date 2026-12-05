@@ -18,7 +18,7 @@ Translation: current
 因此入口先查找五小时窗口，再回退到详情中的第一项。0% 也是有效选择。
 提供商和模型匹配、数据归一化仍由现有辅助函数负责。
 
-[显示 Spec](../../../../specs/session-usage-indicator.zh.md)记录行为意图，
+显示 Spec记录行为意图，
 [会话目录索引](../../../../packages/components/src/components/sessions/README.md)链接到该约定。
 已有 `QuotaOnly` Storybook 场景已提供两个窗口。
 

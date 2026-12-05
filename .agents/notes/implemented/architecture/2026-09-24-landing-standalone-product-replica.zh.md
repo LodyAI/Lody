@@ -86,4 +86,4 @@ composer 的一个 hook 依赖应用的 Convex 认证 provider，导致整个演
 - `scripts/generate-landing-agents.mjs` 在生成时仍读取应用的 agent 图标资源；产物是
   提交在仓库里、归站点所有的文件。
 
-相关：[#937 临时方案](../bug-fix/2026-09-24-landing-app-preview-mention-expansion.zh.md)。
+相关：#937 临时方案。

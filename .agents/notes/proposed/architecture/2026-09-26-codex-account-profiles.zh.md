@@ -53,7 +53,7 @@ Provider，再启动一次新进程；第二次失败即终止。该有界恢复
 adapter 的缓解措施另见
 [acp-extension-codex PR #58](https://github.com/LodyAI/acp-extension-codex/pull/58)。
 已合并 adapter 与匹配 Core 的指针由独立的
-[依赖升级记录](2026-09-27-codex-adapter-core-pins.zh.md)及
+依赖升级记录及
 [Lody #1067](https://github.com/LodyAI/Lody/pull/1067)负责。本宿主改动消费这组版本，
 不负责版本迁移。
 
@@ -75,7 +75,7 @@ adapter 的缓解措施另见
 `27a4c6ad8d63ab0988eb2a6699fb092d999b78845c75edad1eef674064a026de`。
 固定源码按规范化 CODEX_HOME 生成原生密钥库账户键，但刷新锁仅在进程内有效。
 手动植入凭据的刷新实验被跨应用钥匙串 ACL 阻挡，不代表原生刷新成功或失败。
-后续[合成刷新实验](../../../../packages/acp-extension-codex/scripts/probe-refresh-contention.mjs)
+后续合成刷新实验
 让两个固定版本的真实原生 app-server 进程共用隔离的文件凭据目录和带屏障的本地
 刷新端点。两者均提交相同旧 token；一次成功及一次模拟 `refresh_token_reused` 后，
 只有胜者报告可用 token；新启动的第三个进程读到了胜者保存的 token。实验未涉及

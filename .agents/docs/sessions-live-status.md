@@ -29,7 +29,7 @@ this page is the full text of the rules summarised there.
 - Explicit `running + phase: finalizing` presence displays “Finalizing…” /
   “收尾中…” until the execution owner clears presence or starts another phase.
   It still counts as busy for submission routing and Stop; a finished history
-  row alone never selects this label. See [intent](../../specs/session-finalization-status.md).
+  row alone never selects this label. See [finalizing status note](../notes/implemented/bug-fix/2026-10-06-finalizing-status-label.md).
 - Live working/waiting UI (spinners, permission badges, Stop visibility, tab/dock
   status) must use presence (`sessionLiveStatusAtomFamily` or an explicit
   `liveSessionStatuses` map), not `SessionMeta.status` / `lastRunningSeen`.

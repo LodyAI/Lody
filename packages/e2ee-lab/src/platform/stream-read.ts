@@ -262,10 +262,15 @@ export function makeLabStreamReader(input: {
                       let pending: Uint8Array = new Uint8Array(0);
                       let cutoffIndex: number | null = null;
                       let cutoffOffset: number | null = null;
+                      let pageEndOffset: number | null = null;
                       let nextOffset = '-1';
                       const collectBody =
                         captured.method !== 'HEAD' && !(prior && prior.status === 200);
-                      for (let page = 0; page < 4096 && cutoffOffset === null; page++) {
+                      for (
+                        let page = 0;
+                        page < 4096 && cutoffOffset === null && pageEndOffset === null;
+                        page++
+                      ) {
                         const response = await transport(
                           `${source}/ds/${org}/control?offset=${encodeURIComponent(nextOffset)}`,
                           {
@@ -283,7 +288,7 @@ export function makeLabStreamReader(input: {
                         const upToDate = response.headers.get('stream-up-to-date') === 'true';
                         const streamReader = response.body?.getReader();
                         try {
-                          while (streamReader && cutoffOffset === null) {
+                          while (streamReader && cutoffOffset === null && pageEndOffset === null) {
                             const chunk = await streamReader.read();
                             if (chunk.done) break;
                             if (!chunk.value.length) continue;
@@ -309,8 +314,12 @@ export function makeLabStreamReader(input: {
                               const recordStart = absoluteOffset;
                               const recordEnd = absoluteOffset + frame.length;
                               if (collectBody && recordStart >= startByte) {
+                                if (retainedBytes + frame.length > maxBytes) {
+                                  if (retained.length === 0) throw refuse(413);
+                                  pageEndOffset = recordStart;
+                                  break;
+                                }
                                 retainedBytes += frame.length;
-                                if (retainedBytes > maxBytes) throw refuse(413);
                                 retained.push(new Uint8Array(frame));
                               }
                               absoluteOffset = recordEnd;
@@ -327,15 +336,27 @@ export function makeLabStreamReader(input: {
                               pos === pending.length ? new Uint8Array(0) : pending.subarray(pos);
                           }
                         } finally {
-                          if (cutoffOffset !== null) {
+                          if (cutoffOffset !== null || pageEndOffset !== null) {
                             await streamReader?.cancel().catch(() => undefined);
                           }
                           streamReader?.releaseLock();
                         }
-                        if (cutoffOffset !== null) break;
+                        if (cutoffOffset !== null || pageEndOffset !== null) break;
                         if (upToDate) break;
                         if (!headerOffset || headerOffset === nextOffset) throw refuse(502);
                         nextOffset = headerOffset;
+                      }
+                      if (pageEndOffset !== null) {
+                        const pageToken = String(pageEndOffset).padStart(20, '0');
+                        return new LabStreamReply({
+                          status: 200,
+                          headers: [
+                            ['content-type', 'application/octet-stream'],
+                            ['stream-next-offset', pageToken],
+                            ['stream-up-to-date', 'false'],
+                          ],
+                          body: new Uint8Array(Buffer.concat(retained)),
+                        });
                       }
                       if (cutoffIndex === null || cutoffOffset === null) throw refuse(403);
                       const cutoffToken = String(cutoffOffset).padStart(20, '0');

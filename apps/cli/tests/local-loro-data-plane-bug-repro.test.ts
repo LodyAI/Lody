@@ -31,6 +31,7 @@ import {
 } from '@lody/shared/local-loro-data-plane';
 import { LocalLoroDataPlaneServerLegacy } from '@lody/shared/local-loro-data-plane-server';
 import { getLocalLoroDataPlaneSocketPath } from '@lody/shared/node/local-ipc';
+import { useTestDataDirectory } from './temporary-installation';
 import {
   startLocalLoroDataPlaneServer,
   stopLocalLoroDataPlaneServer,
@@ -53,12 +54,8 @@ const logger: Logger = {
 const WORKSPACE_ID = 'ws-f6';
 const TEST_MAX_FRAME_BYTES = 64 * 1024;
 
-// The socket path is derived from os.homedir(); redirect
-// HOME to a temp dir so the test can never collide with a real running daemon.
 let tempHome: string | null = null;
-let originalHome: string | undefined;
-let originalPlatform: string | undefined;
-let originalDataDir: string | undefined;
+let started = false;
 
 class SocketClient {
   readonly messages: LocalLoroDataPlaneServerMessage[] = [];
@@ -166,17 +163,13 @@ describe('local Loro data-plane socket server — F6 regression', () => {
   );
 
   beforeAll(async () => {
-    originalHome = process.env.HOME;
-    originalPlatform = process.env.LODY_PLATFORM;
-    originalDataDir = process.env.LODY_DATA_DIR;
     // macOS exposes os.tmpdir() as a long /var/folders path. Keep the test's
     // Unix socket below sockaddr_un's 104-byte path limit, like the CI runner's
     // /tmp, while retaining the platform temp directory on Windows.
     const tempRoot = process.platform === 'win32' ? os.tmpdir() : '/tmp';
     tempHome = fs.mkdtempSync(path.join(tempRoot, 'lody-dp-f6-'));
-    process.env.HOME = tempHome;
-    process.env.LODY_PLATFORM = 'local';
-    delete process.env.LODY_DATA_DIR;
+    vi.stubEnv('LODY_PLATFORM', 'local');
+    useTestDataDirectory(tempHome);
     fs.mkdirSync(
       path.dirname(
         getLocalLoroDataPlaneSocketPath(undefined, getLocalIpcServerCredentials().pipeSuffix)
@@ -203,17 +196,16 @@ describe('local Loro data-plane socket server — F6 regression', () => {
       getWorkspaceServer: (workspaceId) => (workspaceId === WORKSPACE_ID ? engine : null),
       maxFrameBytes: TEST_MAX_FRAME_BYTES,
     });
+    started = true;
   });
 
   afterAll(async () => {
-    await stopLocalLoroDataPlaneServer();
-    if (originalHome === undefined) delete process.env.HOME;
-    else process.env.HOME = originalHome;
-    if (originalPlatform === undefined) delete process.env.LODY_PLATFORM;
-    else process.env.LODY_PLATFORM = originalPlatform;
-    if (originalDataDir === undefined) delete process.env.LODY_DATA_DIR;
-    else process.env.LODY_DATA_DIR = originalDataDir;
-    if (tempHome) fs.rmSync(tempHome, { recursive: true, force: true });
+    try {
+      if (started) await stopLocalLoroDataPlaneServer();
+    } finally {
+      vi.unstubAllEnvs();
+      if (tempHome) fs.rmSync(tempHome, { recursive: true, force: true });
+    }
   });
 
   it(

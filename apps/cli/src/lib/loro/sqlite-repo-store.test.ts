@@ -1,7 +1,7 @@
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { JsonObject, RemoteCursor } from '@loro-dev/streams-crdt';
 import { Effect } from 'effect';
 import { TestClock } from 'effect/testing';
@@ -30,6 +30,7 @@ import { CliRuntimeStateReporter } from '../cli-runtime-state';
 import { createStorageGuard } from '../../../../electron/src/main/services/storage-guard';
 import { observeCliStorageWriteFailures } from '../../../../electron/src/main/services/storage-guard-cli';
 import { getLogger } from '@/utils/logger';
+import { useTestDataDirectory } from '../../../tests/temporary-installation';
 
 import {
   AliasedRemoteCursorStore,
@@ -40,12 +41,11 @@ import { makeSqliteRepoMaintenance, SqliteRepoMaintenanceLegacy } from './sqlite
 
 const createdPaths = new Set<string>();
 const openStores = new Set<SqliteRepoStore>();
-const originalPlatform = process.env.LODY_PLATFORM;
-const originalDataDir = process.env.LODY_DATA_DIR;
-
-beforeEach(() => {
-  process.env.LODY_PLATFORM = 'local';
-  delete process.env.LODY_DATA_DIR;
+beforeEach(async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-sqlite-installation-'));
+  createdPaths.add(root);
+  vi.stubEnv('LODY_PLATFORM', 'local');
+  useTestDataDirectory(root);
 });
 
 const createCursor = (streamUrl: string): RemoteCursor<JsonObject> => ({
@@ -85,10 +85,7 @@ afterEach(async () => {
     })
   );
   createdPaths.clear();
-  if (originalPlatform === undefined) delete process.env.LODY_PLATFORM;
-  else process.env.LODY_PLATFORM = originalPlatform;
-  if (originalDataDir === undefined) delete process.env.LODY_DATA_DIR;
-  else process.env.LODY_DATA_DIR = originalDataDir;
+  vi.unstubAllEnvs();
 });
 
 describe('SQLite Loro repo store', () => {
@@ -136,9 +133,9 @@ describe('SQLite Loro repo store', () => {
     }
   );
   it('reports a real SQLITE_FULL through runtime state to the desktop guard', async () => {
-    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-storage-full-'));
-    createdPaths.add(dataDir);
-    process.env.LODY_DATA_DIR = dataDir;
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-storage-full-'));
+    createdPaths.add(root);
+    const dataDir = useTestDataDirectory(root);
     const reporter = new CliRuntimeStateReporter({ now: () => 100 });
     const store = await createCliSqliteRepoStore('disk-full' as WorkspaceId, () =>
       reporter.reportStorageWriteFailure()
