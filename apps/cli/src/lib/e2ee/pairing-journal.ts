@@ -560,7 +560,11 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
             break;
           }
         }
-        return { ...loaded, anchor };
+        const admissionHash =
+          loaded.row.admission instanceof Uint8Array
+            ? hex(hashRecordBytes(loaded.row.admission).toBytes())
+            : null;
+        return { ...loaded, anchor, admissionHash };
       }),
     /** Core already authenticated these original records. Success additionally
      * requires a retained original admission, the approving device's current same-member
@@ -569,34 +573,59 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
     confirm: Effect.fnUntraced(function* (
       input: MachinePairingContext,
       view: LedgerView,
-      records: readonly Uint8Array[]
+      recordsOrAdmission:
+        | readonly Uint8Array[]
+        | { readonly admissionRecord: Uint8Array | null; readonly position: number | null }
     ) {
       const { expected, material } = yield* sql(() => load(input));
       const bundle = yield* verifyMaterial(expected, material);
       const viewAnchor = yield* Effect.fromResult(joinAnchorOf(view));
       let audited: LedgerView;
-      if (viewAnchor === null && records.length === view.length) {
-        audited = yield* verifyLedgerEffect({
-          anchor: view.genesis,
-          records,
-          checkpoint: { head: view.head, length: view.length },
-        });
-      } else {
-        if (viewAnchor === null) return yield* failure('conflict');
-        const anchorPosition = viewAnchor.position + 1;
-        if (records.length !== view.length - anchorPosition) return yield* failure('conflict');
-        yield* Effect.fromResult(authenticateBackwardChain(records, view.head));
-        const anchorRecordBody = yield* Effect.fromResult(decodeRecord(records[0]!));
-        if (
-          anchorRecordBody.body.type !== 'ordinary' ||
-          anchorRecordBody.body.operation.type !== 'checkpoint' ||
-          anchorRecordBody.body.operation.parentPosition !== viewAnchor.position ||
-          !anchorRecordBody.body.previousHash.equals(viewAnchor.head) ||
-          !anchorRecordBody.body.operation.stateDigest.equals(viewAnchor.stateDigest)
-        ) {
-          return yield* failure('conflict');
+      let candidateRecords: readonly Uint8Array[];
+      if (Array.isArray(recordsOrAdmission)) {
+        const records = recordsOrAdmission as readonly Uint8Array[];
+        if (viewAnchor === null && records.length === view.length) {
+          audited = yield* verifyLedgerEffect({
+            anchor: view.genesis,
+            records,
+            checkpoint: { head: view.head, length: view.length },
+          });
+        } else {
+          if (viewAnchor === null) return yield* failure('conflict');
+          const anchorPosition = viewAnchor.position + 1;
+          if (records.length !== view.length - anchorPosition) return yield* failure('conflict');
+          yield* Effect.fromResult(authenticateBackwardChain(records, view.head));
+          const anchorRecordBody = yield* Effect.fromResult(decodeRecord(records[0]!));
+          if (
+            anchorRecordBody.body.type !== 'ordinary' ||
+            anchorRecordBody.body.operation.type !== 'checkpoint' ||
+            anchorRecordBody.body.operation.parentPosition !== viewAnchor.position ||
+            !anchorRecordBody.body.previousHash.equals(viewAnchor.head) ||
+            !anchorRecordBody.body.operation.stateDigest.equals(viewAnchor.stateDigest)
+          ) {
+            return yield* failure('conflict');
+          }
+          audited = view;
         }
+        candidateRecords = records;
+      } else {
+        const streamed = recordsOrAdmission as {
+          readonly admissionRecord: Uint8Array | null;
+          readonly position: number | null;
+        };
+        if (!streamed.admissionRecord || streamed.position === null) {
+          return yield* failure('not-admitted');
+        }
+        const admittedOnChain = Result.getOrElse(
+          hasVerifiedTip(view, {
+            head: hashRecordBytes(streamed.admissionRecord),
+            length: streamed.position + 1,
+          }),
+          () => false
+        );
+        if (!admittedOnChain) return yield* failure('conflict');
         audited = view;
+        candidateRecords = [streamed.admissionRecord];
       }
       const preparations = yield* sql(
         () =>
@@ -656,7 +685,7 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
         // An interrupted first activation may be continued by a different active personal
         // device of the same member, but the original admission must still match a retained
         // preparation from its actual signer, including the credential.
-        const found = records.find((record) => {
+        const found = candidateRecords.find((record) => {
           const body = Result.getOrThrow(decodeRecord(record)).body;
           return (
             body.type === 'ordinary' &&

@@ -1,3 +1,6 @@
+import { mkdirSync, unlinkSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { Data, Deferred, Effect, Result } from 'effect';
 import {
   E2EE_SNAPSHOT_CLI_TOKEN_HEADER,
@@ -181,6 +184,7 @@ const readManifest = (access: RouteAccess, budget: number, expectedStateDigest: 
           Result.flatMap(decodeSnapshotManifest(bytes, budget), (manifest: SnapshotManifestV7) =>
             Result.map(makeSnapshotDownload(manifest, expectedStateDigest, budget), (download) => ({
               manifest,
+              manifestBytes: new Uint8Array(bytes),
               download,
             }))
           ),
@@ -193,7 +197,12 @@ const readManifest = (access: RouteAccess, budget: number, expectedStateDigest: 
     )
   );
 
-const readChunk = (access: RouteAccess, download: SnapshotDownload) =>
+const readChunk = (
+  access: RouteAccess,
+  download: SnapshotDownload,
+  onChunkAccepted?: (index: number, chunk: Uint8Array, consumed: number) => void,
+  onConsumed?: (consumed: number) => void
+) =>
   Effect.suspend(() => {
     const index = download.next();
     if (download.remaining() < download.chunkLength(index)) return Effect.fail(failed('oversize'));
@@ -203,17 +212,79 @@ const readChunk = (access: RouteAccess, download: SnapshotDownload) =>
         e2eeSnapshotChunkPath(access.workspaceId, access.stateDigest, index),
         signal
       );
-      return readBounded(response, download.chunkLength(index), signal, (bytes) =>
-        Result.isSuccess(download.charge(bytes))
-      );
+      try {
+        return await readBounded(response, download.chunkLength(index), signal, (bytes) =>
+          Result.isSuccess(download.charge(bytes))
+        );
+      } finally {
+        onConsumed?.(download.consumed());
+      }
     }).pipe(
       Effect.flatMap((chunk) =>
         Effect.fromResult(
           Result.mapError(download.accept(index, chunk), (error) => failed('invalid', error.code))
+        ).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              onChunkAccepted?.(index, chunk, download.consumed());
+            })
+          )
         )
       )
     );
   });
+
+const SNAPSHOT_DOWNLOADS_DB = 'snapshot-downloads.sqlite';
+
+function openSnapshotDownloadsDb(directory: string): DatabaseSync {
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const db = new DatabaseSync(join(directory, SNAPSHOT_DOWNLOADS_DB));
+  db.exec(
+    'PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS downloads(session_id TEXT NOT NULL, state_digest TEXT NOT NULL, budget INTEGER NOT NULL, consumed INTEGER NOT NULL, exhausted INTEGER NOT NULL DEFAULT 0, manifest BLOB, PRIMARY KEY(session_id, state_digest)); CREATE TABLE IF NOT EXISTS chunks(session_id TEXT NOT NULL, state_digest TEXT NOT NULL, chunk_index INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(session_id, state_digest, chunk_index));'
+  );
+  return db;
+}
+
+export function clearPersistedSnapshotDownloads(directory: string, pairingSessionId: string): void {
+  const dbPath = join(directory, SNAPSHOT_DOWNLOADS_DB);
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(dbPath);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.prepare('DELETE FROM chunks WHERE session_id=?').run(pairingSessionId);
+      db.prepare('DELETE FROM downloads WHERE session_id=?').run(pairingSessionId);
+      db.exec('COMMIT');
+    } catch {
+      db.exec('ROLLBACK');
+    }
+    const remaining = db.prepare('SELECT COUNT(*) AS n FROM downloads').get() as
+      | { n?: number }
+      | undefined;
+    db.close();
+    db = undefined;
+    if (remaining?.n === 0) {
+      for (const suffix of ['', '-wal', '-shm']) {
+        try {
+          unlinkSync(dbPath + suffix);
+        } catch {
+          undefined;
+        }
+      }
+    }
+  } catch {
+    try {
+      db?.close();
+    } catch {
+      undefined;
+    }
+  }
+}
+
+type PersistedSnapshotStore = {
+  readonly directory: string;
+  readonly pairingSessionId: string;
+};
 
 type ActiveDownload =
   | {
@@ -235,37 +306,135 @@ type ActiveDownload =
       readonly budget: number;
     };
 
-export type CliSnapshotDownloadCache = Map<string, ActiveDownload>;
-
-const pairingSnapshotCaches = new Map<string, CliSnapshotDownloadCache>();
-const MAX_PAIRING_SNAPSHOT_CACHES = 16;
-
-export function getPairingSnapshotCache(key: string): CliSnapshotDownloadCache {
-  let cache = pairingSnapshotCaches.get(key);
-  if (!cache) {
-    if (pairingSnapshotCaches.size >= MAX_PAIRING_SNAPSHOT_CACHES) {
-      const oldest = pairingSnapshotCaches.keys().next().value;
-      if (oldest !== undefined) pairingSnapshotCaches.delete(oldest);
-    }
-    cache = new Map();
-    pairingSnapshotCaches.set(key, cache);
-  }
-  return cache;
-}
-
-export function clearPairingSnapshotCache(key: string): void {
-  pairingSnapshotCaches.delete(key);
-}
-
 export function makeCliLedgerJoinSource(options: {
   readonly workspaceId: string;
   readonly genesisHex: string;
   readonly credential: string;
   readonly cloud: Pick<CloudE2eePort, 'getHistory' | 'snapshotRoutes'>;
   readonly signal?: AbortSignal;
-  readonly downloads?: CliSnapshotDownloadCache;
+  readonly persistence?: PersistedSnapshotStore;
 }): LedgerJoinSource['Service'] {
-  const downloads = options.downloads ?? new Map<string, ActiveDownload>();
+  const downloads = new Map<string, ActiveDownload>();
+  const persistState = (
+    digestHex: string,
+    state: { budget: number; consumed: number; exhausted: boolean; manifestBytes?: Uint8Array }
+  ) => {
+    if (!options.persistence) return;
+    const db = openSnapshotDownloadsDb(options.persistence.directory);
+    try {
+      db.prepare(
+        'INSERT INTO downloads(session_id,state_digest,budget,consumed,exhausted,manifest) VALUES(?,?,?,?,?,?) ON CONFLICT(session_id,state_digest) DO UPDATE SET budget=excluded.budget, consumed=MAX(downloads.consumed, excluded.consumed), exhausted=excluded.exhausted, manifest=COALESCE(excluded.manifest, downloads.manifest)'
+      ).run(
+        options.persistence.pairingSessionId,
+        digestHex,
+        state.budget,
+        state.consumed,
+        state.exhausted ? 1 : 0,
+        state.manifestBytes ?? null
+      );
+    } finally {
+      db.close();
+    }
+  };
+  const persistChunk = (digestHex: string, index: number, chunk: Uint8Array, consumed: number) => {
+    if (!options.persistence) return;
+    const db = openSnapshotDownloadsDb(options.persistence.directory);
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.prepare(
+          'INSERT OR REPLACE INTO chunks(session_id,state_digest,chunk_index,data) VALUES(?,?,?,?)'
+        ).run(options.persistence.pairingSessionId, digestHex, index, chunk);
+        db.prepare(
+          'UPDATE downloads SET consumed=MAX(consumed, ?) WHERE session_id=? AND state_digest=?'
+        ).run(consumed, options.persistence.pairingSessionId, digestHex);
+        db.exec('COMMIT');
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
+    } finally {
+      db.close();
+    }
+  };
+  const persistConsumed = (digestHex: string, consumed: number) => {
+    if (!options.persistence) return;
+    const db = openSnapshotDownloadsDb(options.persistence.directory);
+    try {
+      db.prepare(
+        'UPDATE downloads SET consumed=MAX(consumed, ?) WHERE session_id=? AND state_digest=?'
+      ).run(consumed, options.persistence.pairingSessionId, digestHex);
+    } finally {
+      db.close();
+    }
+  };
+  const loadPersisted = (
+    digestHex: string,
+    digest: Uint8Array,
+    cap: number
+  ): ActiveDownload | undefined => {
+    if (!options.persistence) return undefined;
+    const db = openSnapshotDownloadsDb(options.persistence.directory);
+    try {
+      const row = db
+        .prepare(
+          'SELECT budget,consumed,exhausted,manifest FROM downloads WHERE session_id=? AND state_digest=?'
+        )
+        .get(options.persistence.pairingSessionId, digestHex) as
+        | {
+            budget: number;
+            consumed: number;
+            exhausted: number;
+            manifest: Uint8Array | null;
+          }
+        | undefined;
+      if (!row) return undefined;
+      if (row.exhausted === 1) {
+        return { exhausted: true, consumed: row.consumed, budget: row.budget };
+      }
+      if (!(row.manifest instanceof Uint8Array)) {
+        return row.consumed > 0
+          ? { exhausted: true, consumed: row.consumed, budget: row.budget }
+          : undefined;
+      }
+      const effectiveBudget = Math.max(row.budget, cap);
+      const manifestRes = decodeSnapshotManifest(row.manifest, effectiveBudget);
+      if (Result.isFailure(manifestRes)) return undefined;
+      const dlRes = makeSnapshotDownload(manifestRes.success, digest, effectiveBudget);
+      if (Result.isFailure(dlRes)) return undefined;
+      const download = dlRes.success;
+      const chunkRows = db
+        .prepare(
+          'SELECT chunk_index,data FROM chunks WHERE session_id=? AND state_digest=? ORDER BY chunk_index ASC'
+        )
+        .all(options.persistence.pairingSessionId, digestHex) as Array<{
+        chunk_index: number;
+        data: Uint8Array;
+      }>;
+      let chunkBytes = 0;
+      for (const chunkRow of chunkRows) {
+        if (chunkRow.chunk_index !== download.next()) break;
+        if (!(chunkRow.data instanceof Uint8Array)) break;
+        if (Result.isFailure(download.charge(chunkRow.data.byteLength))) {
+          return { exhausted: true, consumed: row.consumed, budget: row.budget };
+        }
+        if (Result.isFailure(download.accept(chunkRow.chunk_index, chunkRow.data))) break;
+        chunkBytes += chunkRow.data.byteLength;
+      }
+      const extraConsumed = Math.max(0, row.consumed - chunkBytes);
+      if (extraConsumed > 0 && Result.isFailure(download.charge(extraConsumed))) {
+        return { exhausted: true, consumed: row.consumed, budget: row.budget };
+      }
+      return {
+        manifest: manifestRes.success,
+        download,
+        exhausted: false,
+        budget: effectiveBudget,
+      };
+    } finally {
+      db.close();
+    }
+  };
   const inFlight = new Map<
     string,
     {
@@ -344,13 +513,13 @@ export function makeCliLedgerJoinSource(options: {
           ...(options.signal ? { signal: options.signal } : {}),
         };
         const work = Effect.gen(function* () {
-          let active = downloads.get(digestHex);
+          const cap = Math.min(budget, entry.minBudget);
+          let active = downloads.get(digestHex) ?? loadPersisted(digestHex, digest, cap);
           if (active?.completed) {
             if (active.completed.byteLength > budget) return yield* new LedgerLogError({});
             return new Uint8Array(active.completed);
           }
           if (active?.exhausted) {
-            const cap = Math.min(budget, entry.minBudget);
             if (cap <= active.budget) return yield* new LedgerLogError({});
             const started = yield* readManifest(routeAccess, cap, digest).pipe(
               Effect.mapError((cause) => new LedgerLogError({ cause }))
@@ -360,25 +529,61 @@ export function makeCliLedgerJoinSource(options: {
                 Effect.mapError((cause) => new LedgerLogError({ cause }))
               );
             }
-            active = { ...started, exhausted: false, budget: cap };
+            active = {
+              manifest: started.manifest,
+              download: started.download,
+              exhausted: false,
+              budget: cap,
+            };
             downloads.set(digestHex, active);
+            persistState(digestHex, {
+              budget: cap,
+              consumed: active.download.consumed(),
+              exhausted: false,
+              manifestBytes: started.manifestBytes,
+            });
           } else if (!active) {
-            const cap = Math.min(budget, entry.minBudget);
             const started = yield* readManifest(routeAccess, cap, digest).pipe(
               Effect.mapError((cause) => new LedgerLogError({ cause }))
             );
-            active = { ...started, exhausted: false, budget: cap };
+            active = {
+              manifest: started.manifest,
+              download: started.download,
+              exhausted: false,
+              budget: cap,
+            };
+            downloads.set(digestHex, active);
+            persistState(digestHex, {
+              budget: cap,
+              consumed: 0,
+              exhausted: false,
+              manifestBytes: started.manifestBytes,
+            });
+          } else {
             downloads.set(digestHex, active);
           }
           while (active.download.next() < active.manifest.totalChunks) {
             if (options.signal?.aborted) return yield* new LedgerLogError({});
-            const chunk = yield* Effect.result(readChunk(routeAccess, active.download));
+            const chunk = yield* Effect.result(
+              readChunk(
+                routeAccess,
+                active.download,
+                (index, bytes, consumed) => persistChunk(digestHex, index, bytes, consumed),
+                (consumed) => persistConsumed(digestHex, consumed)
+              )
+            );
             if (Result.isFailure(chunk)) {
               if (chunk.failure.code === 'oversize') {
-                downloads.set(digestHex, {
-                  exhausted: true,
+                const exhaustedState = {
+                  exhausted: true as const,
                   consumed: active.download.consumed(),
                   budget: active.budget,
+                };
+                downloads.set(digestHex, exhaustedState);
+                persistState(digestHex, {
+                  budget: exhaustedState.budget,
+                  consumed: exhaustedState.consumed,
+                  exhausted: true,
                 });
               }
               return yield* new LedgerLogError({ cause: chunk.failure });
@@ -392,7 +597,7 @@ export function makeCliLedgerJoinSource(options: {
             return yield* new LedgerLogError({});
           }
           const owned = new Uint8Array(completed);
-          if (options.downloads) {
+          if (options.persistence) {
             downloads.set(digestHex, {
               exhausted: false,
               completed: owned,

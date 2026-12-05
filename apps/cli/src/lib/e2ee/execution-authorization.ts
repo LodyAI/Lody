@@ -1131,8 +1131,8 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
       /** A reply moved the ledger back. Ordinary grants are unaffected; a later read reopens it. */
       endOutageWindow: endWindow,
       /** A background ledger read counts as a successful read once its callback runs. */
-      beginLatestRead: () => {
-        const started = {
+      beginLatestRead: (startedAt?: { readonly wall: number; readonly monotonic: bigint }) => {
+        const started = startedAt ?? {
           wall: clock.currentTimeMillisUnsafe(),
           monotonic: clock.monotonicTimeNanosUnsafe(),
         };

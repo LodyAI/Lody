@@ -111,16 +111,126 @@ const SavedOriginSchema = z
     offset: z.string().min(1).max(1024),
   })
   .strict();
-type SavedOrigin = z.infer<typeof SavedOriginSchema>;
-const encodeOrigin = (origin: Extract<FeedOrigin, { kind: 'retained' }>) =>
-  JSON.stringify({
-    bytes: hex(origin.state.bytes),
+const SavedOriginMetaSchema = z
+  .object({
+    v: z.literal(2),
+    genesis: z.string().regex(/^[0-9a-f]{64}$/),
+    head: z.string().regex(/^[0-9a-f]{64}$/),
+    length: z.number().int().positive(),
+    digest: z.string().regex(/^[0-9a-f]{64}$/),
+    offset: z.string().min(1).max(1024),
+    byteLength: z.number().int().positive(),
+    chunkCount: z.number().int().positive(),
+  })
+  .strict();
+type SavedOriginMeta = z.infer<typeof SavedOriginMetaSchema>;
+const ORIGIN_CHUNK_BYTES = 16 * 1024 * 1024;
+
+export function saveRetainedOrigin(
+  db: DatabaseSync,
+  origin: Extract<FeedOrigin, { kind: 'retained' }>,
+  chunkSize = ORIGIN_CHUNK_BYTES
+): void {
+  const rawBytes = origin.state.bytes;
+  const chunkCount = Math.max(1, Math.ceil(rawBytes.byteLength / chunkSize));
+  const meta: SavedOriginMeta = {
+    v: 2,
     genesis: hex(origin.state.genesis.toBytes()),
     head: hex(origin.state.head.toBytes()),
     length: origin.state.length,
     digest: hex(origin.state.stateDigest.toBytes()),
     offset: origin.offset,
-  } satisfies SavedOrigin);
+    byteLength: rawBytes.byteLength,
+    chunkCount,
+  };
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare('DELETE FROM origin_chunks').run();
+    const insertChunk = db.prepare('INSERT INTO origin_chunks(chunk_index,data) VALUES(?,?)');
+    for (let index = 0; index < chunkCount; index++) {
+      const start = index * chunkSize;
+      const end = Math.min(rawBytes.byteLength, start + chunkSize);
+      insertChunk.run(index, rawBytes.subarray(start, end));
+    }
+    db.prepare('UPDATE cache SET origin=? WHERE id=1').run(JSON.stringify(meta));
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+function readOriginBytesFromDb(
+  db: DatabaseSync,
+  value: string
+): {
+  readonly rawBytes: Uint8Array;
+  readonly genesis: string;
+  readonly head: string;
+  readonly length: number;
+  readonly digest: string;
+  readonly offset: string;
+} {
+  const parsedJson: unknown = JSON.parse(value);
+  const v2 = SavedOriginMetaSchema.safeParse(parsedJson);
+  if (v2.success) {
+    const rows = db
+      .prepare('SELECT chunk_index,data FROM origin_chunks ORDER BY chunk_index ASC')
+      .all() as Array<{ chunk_index: number; data: Uint8Array }>;
+    if (rows.length !== v2.data.chunkCount) throw failure('storage');
+    const out = new Uint8Array(v2.data.byteLength);
+    let offset = 0;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i]!;
+      if (row.chunk_index !== i || !(row.data instanceof Uint8Array)) throw failure('storage');
+      if (offset + row.data.byteLength > out.byteLength) throw failure('storage');
+      out.set(row.data, offset);
+      offset += row.data.byteLength;
+    }
+    if (offset !== v2.data.byteLength) throw failure('storage');
+    return {
+      rawBytes: out,
+      genesis: v2.data.genesis,
+      head: v2.data.head,
+      length: v2.data.length,
+      digest: v2.data.digest,
+      offset: v2.data.offset,
+    };
+  }
+  const decoded = SavedOriginSchema.parse(parsedJson);
+  return {
+    rawBytes: unhex(decoded.bytes),
+    genesis: decoded.genesis,
+    head: decoded.head,
+    length: decoded.length,
+    digest: decoded.digest,
+    offset: decoded.offset,
+  };
+}
+
+export function loadRetainedOrigin(
+  db: DatabaseSync,
+  value: string
+): Extract<FeedOrigin, { kind: 'retained' }> {
+  const loaded = readOriginBytesFromDb(db, value);
+  const state: RetainedLedgerState = {
+    bytes: loaded.rawBytes,
+    genesis: Result.getOrThrow(Bytes.genesisHash(unhex(loaded.genesis))),
+    head: Result.getOrThrow(Bytes.recordHash(unhex(loaded.head))),
+    length: loaded.length,
+    stateDigest: Result.getOrThrow(Bytes.recordHash(unhex(loaded.digest))),
+  };
+  Result.getOrThrow(
+    restoreVerifiedState({
+      ...state,
+      budget: Math.min(
+        CLI_FEED_ORIGIN_MAX_BYTES,
+        Math.max(CLI_FEED_SUFFIX_MAX_BYTES, loaded.rawBytes.byteLength)
+      ),
+    })
+  );
+  return { kind: 'retained', state, offset: loaded.offset };
+}
 const CLI_FEED_SUFFIX_MAX_BYTES = 64 * 1024 * 1024;
 const CLI_FEED_ORIGIN_MAX_BYTES = 1_000_000_000;
 const CLI_FEED_SUFFIX_BUDGET = {
@@ -165,59 +275,32 @@ export function cliFeedBudget(origin: FeedOrigin): {
   };
 }
 
-const decodeOrigin = (value: string): Extract<FeedOrigin, { kind: 'retained' }> => {
-  const decoded = SavedOriginSchema.parse(JSON.parse(value));
-  const rawBytes = unhex(decoded.bytes);
-  const state: RetainedLedgerState = {
-    bytes: rawBytes,
-    genesis: Result.getOrThrow(Bytes.genesisHash(unhex(decoded.genesis))),
-    head: Result.getOrThrow(Bytes.recordHash(unhex(decoded.head))),
-    length: decoded.length,
-    stateDigest: Result.getOrThrow(Bytes.recordHash(unhex(decoded.digest))),
-  };
-  Result.getOrThrow(
-    restoreVerifiedState({
-      ...state,
-      budget: Math.min(
-        CLI_FEED_ORIGIN_MAX_BYTES,
-        Math.max(CLI_FEED_SUFFIX_MAX_BYTES, rawBytes.byteLength)
-      ),
-    })
-  );
-  return { kind: 'retained', state, offset: decoded.offset };
-};
-
 /** The halt a retained origin written by a newer Lody raises (formats-v1 §4.5), or null.
  * Such a cache is never rebuilt from the originals by this version. */
-const newerRetainedOrigin = (value: string): UpgradeHalt | null => {
-  const parsed = SavedOriginSchema.safeParse(
-    (() => {
-      try {
-        return JSON.parse(value);
-      } catch {
-        return null;
-      }
-    })()
-  );
-  if (!parsed.success) return null;
-  const head = Bytes.recordHash(unhex(parsed.data.head));
-  const genesis = Bytes.genesisHash(unhex(parsed.data.genesis));
-  const digest = Bytes.recordHash(unhex(parsed.data.digest));
+const newerRetainedOrigin = (db: DatabaseSync, value: string): UpgradeHalt | null => {
+  let loaded: ReturnType<typeof readOriginBytesFromDb>;
+  try {
+    loaded = readOriginBytesFromDb(db, value);
+  } catch {
+    return null;
+  }
+  const head = Bytes.recordHash(unhex(loaded.head));
+  const genesis = Bytes.genesisHash(unhex(loaded.genesis));
+  const digest = Bytes.recordHash(unhex(loaded.digest));
   if (Result.isFailure(head) || Result.isFailure(genesis) || Result.isFailure(digest)) return null;
-  const rawBytes = unhex(parsed.data.bytes);
   const restored = restoreVerifiedState({
-    bytes: rawBytes,
+    bytes: loaded.rawBytes,
     genesis: genesis.success,
     head: head.success,
-    length: parsed.data.length,
+    length: loaded.length,
     stateDigest: digest.success,
     budget: Math.min(
       CLI_FEED_ORIGIN_MAX_BYTES,
-      Math.max(CLI_FEED_SUFFIX_MAX_BYTES, rawBytes.byteLength)
+      Math.max(CLI_FEED_SUFFIX_MAX_BYTES, loaded.rawBytes.byteLength)
     ),
   });
   return Result.isFailure(restored) && restored.failure.code === 'upgrade-required'
-    ? { position: parsed.data.length - 1, head: head.success }
+    ? { position: loaded.length - 1, head: head.success }
     : null;
 };
 
@@ -268,7 +351,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
       const connection = new DatabaseSync(join(options.directory, 'history.sqlite'));
       try {
         connection.exec(
-          'PRAGMA synchronous=FULL; PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS records(position INTEGER PRIMARY KEY,record BLOB NOT NULL,locator TEXT); CREATE TABLE IF NOT EXISTS cache(id INTEGER PRIMARY KEY CHECK(id=1),name TEXT NOT NULL,origin TEXT)'
+          'PRAGMA synchronous=FULL; PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS records(position INTEGER PRIMARY KEY,record BLOB NOT NULL,locator TEXT); CREATE TABLE IF NOT EXISTS cache(id INTEGER PRIMARY KEY CHECK(id=1),name TEXT NOT NULL,origin TEXT); CREATE TABLE IF NOT EXISTS origin_chunks(chunk_index INTEGER PRIMARY KEY,data BLOB NOT NULL)'
         );
       } catch (error) {
         connection.close();
@@ -427,7 +510,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
   const cached = yield* Effect.result(
     Effect.gen(function* () {
       const origin = yield* sql(() => {
-        if (typeof cache.origin === 'string') return decodeOrigin(cache.origin);
+        if (typeof cache.origin === 'string') return loadRetainedOrigin(db, cache.origin);
         if (options.checkpointJoin) return options.checkpointJoin.origin;
         if (genesisRecord) return { kind: 'genesis' as const, record: genesisRecord };
         throw failure('storage');
@@ -444,7 +527,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
   let feed: LedgerFeed['Service'];
   if (Result.isSuccess(cached)) feed = cached.success;
   else {
-    const newer = typeof cache.origin === 'string' ? newerRetainedOrigin(cache.origin) : null;
+    const newer = typeof cache.origin === 'string' ? newerRetainedOrigin(db, cache.origin) : null;
     if (newer) {
       yield* pins.upgradeRequired.record(newer).pipe(Effect.mapError(pinFailure));
       yield* Effect.sync(() => options.onUpgradeRequired?.()).pipe(Effect.ignoreCause);
@@ -489,7 +572,10 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
           endpoint
         );
       }
-      yield* sql(() => db.prepare('UPDATE cache SET name=?,origin=NULL WHERE id=1').run(name));
+      yield* sql(() => {
+        db.prepare('DELETE FROM origin_chunks').run();
+        db.prepare('UPDATE cache SET name=?,origin=NULL WHERE id=1').run(name);
+      });
       for (const suffix of /^ledger-feed(?:-[0-9a-f-]{36})?\.sqlite$/.test(String(cache.name))
         ? ['', '-wal', '-shm']
         : [])
@@ -534,7 +620,10 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
           },
           endpoint
         );
-      yield* sql(() => db.prepare('UPDATE cache SET name=?,origin=NULL WHERE id=1').run(name));
+      yield* sql(() => {
+        db.prepare('DELETE FROM origin_chunks').run();
+        db.prepare('UPDATE cache SET name=?,origin=NULL WHERE id=1').run(name);
+      });
       // A retired cache is disposable. Cleanup must never undo a verified rebuild.
       for (const suffix of /^ledger-feed(?:-[0-9a-f-]{36})?\.sqlite$/.test(String(cache.name))
         ? ['', '-wal', '-shm']
@@ -567,9 +656,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
     const initialVerifiedView = yield* verified.current();
     if (typeof cache.origin !== 'string' && options.checkpointJoin) {
       const origin = yield* feed.rebase().pipe(Effect.provideService(VerifiedLedger, verified));
-      yield* sql(() =>
-        db.prepare('UPDATE cache SET origin=? WHERE id=1').run(encodeOrigin(origin))
-      );
+      yield* sql(() => saveRetainedOrigin(db, origin));
       compactedAt = origin.state.length;
     }
     options.onVerifiedLedger?.(initialVerifiedView, executionGeneration);
@@ -865,9 +952,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
                 const origin = yield* feed
                   .rebase()
                   .pipe(Effect.provideService(VerifiedLedger, verified));
-                yield* sql(() =>
-                  db.prepare('UPDATE cache SET origin=? WHERE id=1').run(encodeOrigin(origin))
-                );
+                yield* sql(() => saveRetainedOrigin(db, origin));
               })
             );
             if (Result.isFailure(compacted)) {

@@ -510,22 +510,35 @@ describe('machine E2EE local runtime', () => {
           cache.close();
         }
       };
-      const origin = JSON.parse(readOrigin());
-      const bytes = Buffer.from(origin.bytes, 'hex');
+      const readOriginChunk0 = () => {
+        const cache = new DatabaseSync(join(directory, 'runtime', 'history.sqlite'));
+        try {
+          return new Uint8Array(
+            (
+              cache.prepare('SELECT data FROM origin_chunks WHERE chunk_index=0').get() as {
+                data: Uint8Array;
+              }
+            ).data
+          );
+        } finally {
+          cache.close();
+        }
+      };
+      const bytes = Buffer.from(readOriginChunk0());
       const versionAt = bytes[0] === 0x98 ? 2 : 1;
       expect(bytes[versionAt]).toBe(7);
       bytes[versionAt] = 8;
-      const newer = JSON.stringify({ ...origin, bytes: bytes.toString('hex') });
       const cache = new DatabaseSync(join(directory, 'runtime', 'history.sqlite'));
       try {
-        cache.prepare('UPDATE cache SET origin=? WHERE id=1').run(newer);
+        cache.prepare('UPDATE origin_chunks SET data=? WHERE chunk_index=0').run(bytes);
       } finally {
         cache.close();
       }
+      const beforeOrigin = readOrigin();
       for (let attempt = 0; attempt < 2; attempt++)
         expect(await open(false)).toMatchObject({ code: 'upgrade-required' });
       expect(halted).toBe(2);
-      expect(readOrigin()).toBe(newer);
+      expect(readOrigin()).toBe(beforeOrigin);
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
@@ -5261,6 +5274,371 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
             })
           );
           expect(existsSync(join(identityDir, 'activation.json'))).toBe(true);
+        })
+      );
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(directory, { recursive: true, force: true });
+      await rm(fixtureDir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps multiple upgrade-required stops including newer manifest, checks admission on formal pin, binds pairing confirmation to tip, preserves read-start stamp, persists snapshot budget across restart, and stores retained origin in BLOB chunks', async () => {
+    const fixtureDir = await mkdtemp(join(tmpdir(), 'cli-e2ee-5c3a-r2-fx-'));
+    const directory = await mkdtemp(join(tmpdir(), 'cli-e2ee-5c3a-r2-'));
+    vi.stubEnv('LODY_DATA_DIR', directory);
+    try {
+      const { existsSync, readdirSync } = await import('node:fs');
+      const { exportVerifiedState } = await import('@lody/e2ee-core/protocol');
+      const { loadRetainedOrigin, saveRetainedOrigin } = await import('../src/lib/e2ee/runtime');
+      const { clearPersistedSnapshotDownloads, makeCliLedgerJoinSource } =
+        await import('../src/lib/e2ee/join-source');
+
+      await execute(
+        Effect.gen(function* () {
+          const fx = yield* buildCheckpointFixture(fixtureDir);
+          const { fetchMock } = makeSnapshotFetch(fx.archive);
+
+          const blobDb = new DatabaseSync(join(directory, 'origin-blob-test.sqlite'));
+          try {
+            blobDb.exec(
+              "CREATE TABLE cache(id INTEGER PRIMARY KEY CHECK(id=1),name TEXT NOT NULL,origin TEXT); CREATE TABLE origin_chunks(chunk_index INTEGER PRIMARY KEY,data BLOB NOT NULL); INSERT INTO cache(id,name) VALUES(1,'ledger-feed.sqlite');"
+            );
+            const exported = Result.getOrThrow(exportVerifiedState(fx.view));
+            const retained = {
+              kind: 'retained' as const,
+              state: exported,
+              offset: 'p1:workspace:130:tail:0',
+            };
+            saveRetainedOrigin(blobDb, retained, 256);
+            const cacheRow = blobDb.prepare('SELECT origin FROM cache WHERE id=1').get() as {
+              origin: string;
+            };
+            const meta = JSON.parse(cacheRow.origin) as { v: number; chunkCount: number };
+            expect(meta.v).toBe(2);
+            expect(meta.chunkCount).toBeGreaterThan(1);
+            expect(cacheRow.origin.length).toBeLessThan(512);
+            const reloaded = loadRetainedOrigin(blobDb, cacheRow.origin);
+            expect(hex(reloaded.state.bytes)).toBe(hex(exported.bytes));
+          } finally {
+            blobDb.close();
+          }
+
+          const stateDigest = Result.getOrThrow(Bytes.stateDigest(fx.archive.stateDigest));
+          const restartDir = join(directory, 'restart-budget');
+          let restartChunkCalls = 0;
+          const failFirstChunkFetch: typeof fetch = async (input, init) => {
+            const url =
+              typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+            if (url.includes('/chunks/')) {
+              restartChunkCalls++;
+              return new Response(new Uint8Array(fx.archive.chunks[0]!.byteLength + 1), {
+                status: 200,
+                headers: { 'content-length': String(fx.archive.chunks[0]!.byteLength + 1) },
+              });
+            }
+            return fetchMock(input, init);
+          };
+          const source1 = makeCliLedgerJoinSource({
+            workspaceId: 'workspace',
+            genesisHex: fx.genesisHex,
+            credential: 'cred-1',
+            persistence: { directory: restartDir, pairingSessionId: 'aa'.repeat(16) },
+            cloud: {
+              getHistory: async () => {
+                throw new Error('unused');
+              },
+              snapshotRoutes: {
+                origin: 'https://synthetic.convex.site',
+                fetch: failFirstChunkFetch,
+              },
+            },
+          });
+          const r1 = yield* Effect.result(
+            source1.readSnapshot(stateDigest, fx.archive.snapshotBytes.byteLength)
+          );
+          expect(Result.isFailure(r1)).toBe(true);
+          const callsAfterProcess1 = restartChunkCalls;
+          expect(callsAfterProcess1).toBe(1);
+
+          const source2 = makeCliLedgerJoinSource({
+            workspaceId: 'workspace',
+            genesisHex: fx.genesisHex,
+            credential: 'cred-1',
+            persistence: { directory: restartDir, pairingSessionId: 'aa'.repeat(16) },
+            cloud: {
+              getHistory: async () => {
+                throw new Error('unused');
+              },
+              snapshotRoutes: {
+                origin: 'https://synthetic.convex.site',
+                fetch: failFirstChunkFetch,
+              },
+            },
+          });
+          const r2 = yield* Effect.result(
+            source2.readSnapshot(stateDigest, fx.archive.snapshotBytes.byteLength)
+          );
+          expect(Result.isFailure(r2)).toBe(true);
+          expect(restartChunkCalls).toBe(callsAfterProcess1);
+          clearPersistedSnapshotDownloads(restartDir, 'aa'.repeat(16));
+
+          const session = 'f3'.repeat(16);
+          const prepared = yield* Effect.promise(() =>
+            prepareCliE2eeMachineLegacy({
+              machineId: 'machine-r2',
+              accountId: 'account',
+              workspaceId: 'workspace',
+              genesisHash: fx.genesisHex,
+              approverDeviceId: hex(fx.owner.deviceId),
+              approverSigningPublicKey: fx.fx.approverPins.approverSigningPublicKey,
+              checkpointPosition: fx.checkpointPosition,
+              checkpointHash: fx.checkpointHash,
+              membershipId: hex(fx.membershipId.toBytes()),
+              pairingSessionId: session,
+              keyring: noKeyring,
+            })
+          );
+          if ('superseded' in prepared) throw new Error('unexpected superseded');
+          const admitRecord = yield* signLedgerRecord(
+            Result.getOrThrow(
+              prepareLedgerCommand(
+                fx.view,
+                fx.owner.publicKey,
+                machineAdmissionFromMaterial(prepared, 'machine-r2')
+              )
+            ),
+            fx.owner
+          );
+          const admittedRecords = [...fx.records, admitRecord];
+          const admittedView = Result.getOrThrow(
+            extendLedger(fx.view, [admitRecord], {
+              length: admittedRecords.length,
+              head: hashRecordBytes(admitRecord),
+            })
+          );
+          const capBody = [hashRecordBytes(admitRecord).toBytes(), fx.owner.deviceId, [9, [3]]];
+          const capSig = yield* fx.owner.ledgerSigner.signControl(
+            new TextEncoder().encode('lody-e2ee/sig/v2\0'),
+            Result.getOrThrow(encodeCbor(capBody))
+          );
+          const unsupportedCap = Result.getOrThrow(encodeCbor([capBody, capSig]));
+          const upgradedRecords = [...admittedRecords, unsupportedCap];
+
+          const newerManifestBytes = Result.getOrThrow(
+            encodeCbor([99, fx.archive.stateDigest, 1, 1, []])
+          );
+          const newerManifestFetch: typeof fetch = async (input, init) => {
+            const url =
+              typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+            if (url.endsWith('/manifest')) {
+              return new Response(new Uint8Array(newerManifestBytes), {
+                status: 200,
+                headers: { 'content-length': String(newerManifestBytes.byteLength) },
+              });
+            }
+            return fetchMock(input, init);
+          };
+          const envelope = yield* prepareEpochEnvelope({
+            context: {
+              genesis: fx.genesis,
+              epoch: admittedView.inspectState().epoch.number,
+              sender: Result.getOrThrow(Bytes.deviceId(fx.owner.deviceId)),
+              recipient: Result.getOrThrow(
+                Bytes.deviceId(new Uint8Array(Buffer.from(prepared.deviceId, 'hex')))
+              ),
+            },
+            key: Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(20))),
+            signer: fx.owner.ledgerSigner,
+            ledger: () => Effect.succeed(admittedView),
+          });
+          const makeCloud = (historyFn: CloudE2eePort['getHistory'], fetchImpl: typeof fetch) =>
+            ({
+              getHistory: historyFn,
+              getContentToken: async () => {
+                throw new Error('unused');
+              },
+              mailboxCall: async (
+                method: keyof E2eeMailboxRequests,
+                input: E2eeMailboxRequests[keyof E2eeMailboxRequests]
+              ) => {
+                if (method === 'fetch') {
+                  return {
+                    items: [
+                      { sender: hex(fx.owner.ledgerSigner.deviceId), frameHex: hex(envelope) },
+                    ],
+                    next: null,
+                  };
+                }
+                if (method === 'status') {
+                  return {
+                    ...(input as E2eeMailboxRequests['status']).slot,
+                    revision: 0,
+                    status: 'EnvelopeStored',
+                  };
+                }
+                return null;
+              },
+              completeMachinePairing: async () => undefined,
+              snapshotRoutes: { origin: 'https://synthetic.convex.site', fetch: fetchImpl },
+            }) as CloudE2eePort;
+
+          yield* Effect.promise(() =>
+            expect(
+              activateCliE2eeWorkspaceLegacy({
+                accountId: 'account',
+                workspaceId: 'workspace',
+                genesisHash: fx.genesisHex,
+                pairingSessionId: session,
+                approverDeviceId: hex(fx.owner.deviceId),
+                approverSigningPublicKey: fx.fx.approverPins.approverSigningPublicKey,
+                expectedDeviceId: prepared.deviceId,
+                checkpointPosition: fx.checkpointPosition,
+                checkpointHash: fx.checkpointHash,
+                cloud: makeCloud(async (input) => {
+                  const start = input.fromIndex ?? 0;
+                  const end = Math.min(
+                    admittedRecords.length,
+                    start + (input.limit ?? admittedRecords.length)
+                  );
+                  return {
+                    ...page(admittedRecords, start, end),
+                    workspaceId: 'workspace',
+                    genesisHash: fx.genesisHex,
+                  };
+                }, newerManifestFetch),
+                keyring: noKeyring,
+                onUnavailable: () => undefined,
+              })
+            ).rejects.toThrow('e2ee_upgrade_required')
+          );
+
+          yield* Effect.promise(() =>
+            expect(
+              activateCliE2eeWorkspaceLegacy({
+                accountId: 'account',
+                workspaceId: 'workspace',
+                genesisHash: fx.genesisHex,
+                pairingSessionId: session,
+                approverDeviceId: hex(fx.owner.deviceId),
+                approverSigningPublicKey: fx.fx.approverPins.approverSigningPublicKey,
+                expectedDeviceId: prepared.deviceId,
+                checkpointPosition: fx.checkpointPosition,
+                checkpointHash: fx.checkpointHash,
+                cloud: makeCloud(async (input) => {
+                  const start = input.fromIndex ?? 0;
+                  const end = Math.min(
+                    upgradedRecords.length,
+                    start + (input.limit ?? upgradedRecords.length)
+                  );
+                  return {
+                    ...page(upgradedRecords, start, end),
+                    workspaceId: 'workspace',
+                    genesisHash: fx.genesisHex,
+                  };
+                }, fetchMock),
+                keyring: noKeyring,
+                onUnavailable: () => undefined,
+              })
+            ).rejects.toThrow('e2ee_upgrade_required')
+          );
+
+          const identityDir = join(
+            getLodyDataDir(),
+            'e2ee',
+            createHash('sha256').update('account').digest('hex'),
+            'workspace'
+          );
+          const stopFile = JSON.parse(
+            yield* Effect.promise(() =>
+              readFile(join(identityDir, 'upgrade-required.json'), 'utf8')
+            )
+          ) as { v: number; stops: Array<{ position: number; headHash: string }> };
+          expect(stopFile.v).toBe(2);
+          expect(stopFile.stops).toHaveLength(2);
+          expect(stopFile.stops.map((s) => s.position)).toEqual([129, 131]);
+
+          yield* Effect.promise(() => rm(join(identityDir, 'upgrade-required.json')));
+          let confirmedStamp: { wall: number; monotonic: bigint } | undefined;
+          let historyResolvedMonotonic = 0n;
+          const promoted = yield* Effect.promise(() =>
+            activateAndPromoteCliE2eeWorkspaceLegacy({
+              accountId: 'account',
+              workspaceId: 'workspace',
+              genesisHash: fx.genesisHex,
+              pairingSessionId: session,
+              approverDeviceId: hex(fx.owner.deviceId),
+              approverSigningPublicKey: fx.fx.approverPins.approverSigningPublicKey,
+              expectedDeviceId: prepared.deviceId,
+              checkpointPosition: fx.checkpointPosition,
+              checkpointHash: fx.checkpointHash,
+              cloud: makeCloud(async (input) => {
+                const start = input.fromIndex ?? 0;
+                const end = Math.min(
+                  admittedRecords.length,
+                  start + (input.limit ?? admittedRecords.length)
+                );
+                historyResolvedMonotonic = process.hrtime.bigint();
+                return {
+                  ...page(admittedRecords, start, end),
+                  workspaceId: 'workspace',
+                  genesisHash: fx.genesisHex,
+                };
+              }, fetchMock),
+              keyring: noKeyring,
+              onUnavailable: () => undefined,
+              onAuthorityConfirmed: (stamp) => {
+                confirmedStamp = stamp;
+              },
+            })
+          );
+          try {
+            expect(confirmedStamp).toBeDefined();
+            expect(confirmedStamp!.monotonic <= historyResolvedMonotonic).toBe(true);
+            expect(
+              readdirSync(identityDir).some((name) => name.startsWith('pairing-suffix-'))
+            ).toBe(false);
+          } finally {
+            yield* Effect.promise(() => promoted.close());
+          }
+
+          const runtimeDir = join(identityDir, 'runtime', materialTransport(prepared));
+          const pinDb = new DatabaseSync(join(runtimeDir, 'ledger-pin.sqlite'));
+          pinDb
+            .prepare('UPDATE ledger_pin SET count=?,head=? WHERE id=1')
+            .run(130, hashRecordBytes(fx.records[129]!).toBytes());
+          pinDb.close();
+          yield* Effect.promise(() => rm(join(identityDir, 'activation.json')));
+          yield* Effect.promise(() =>
+            expect(
+              activateCliE2eeWorkspaceLegacy({
+                accountId: 'account',
+                workspaceId: 'workspace',
+                genesisHash: fx.genesisHex,
+                pairingSessionId: session,
+                approverDeviceId: hex(fx.owner.deviceId),
+                approverSigningPublicKey: fx.fx.approverPins.approverSigningPublicKey,
+                expectedDeviceId: prepared.deviceId,
+                checkpointPosition: fx.checkpointPosition,
+                checkpointHash: fx.checkpointHash,
+                cloud: makeCloud(async (input) => {
+                  const start = input.fromIndex ?? 0;
+                  const end = Math.min(
+                    fx.records.length,
+                    start + (input.limit ?? fx.records.length)
+                  );
+                  return {
+                    ...page(fx.records, start, end),
+                    workspaceId: 'workspace',
+                    genesisHash: fx.genesisHex,
+                  };
+                }, fetchMock),
+                keyring: noKeyring,
+                onUnavailable: () => undefined,
+              })
+            ).rejects.toThrow()
+          );
+          expect(existsSync(join(identityDir, 'activation.json'))).toBe(false);
         })
       );
     } finally {
