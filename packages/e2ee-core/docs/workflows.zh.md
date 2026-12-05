@@ -23,7 +23,13 @@ _需要 `WorkspaceScope`、`LedgerViewSource`、`LedgerPinStore`。_
 
 _需要 `WorkspaceScope`、`LedgerFeedStore`。选项：起点、期望检查点、预算。_
 
-本地已验证的账本副本。起点是创世记录，或经过背书的快照（每次打开都要重新提供 `trust`）。打开时重新验证所有已存字节，直到独立提供的 `expected` 检查点。`accept(page, checkpoint)` 验证一页 `LedgerFeedSource` 数据（拒绝重复、过旧或回退的页面）并原子追加；内存中的视图只在写入提交后才改变。预算超限时失败关闭，从不删除已提交历史。`LedgerFeed.viewSource` 把 feed 转为 `LedgerViewSource`。
+本地已验证的账本副本。起点是创世记录、检查点加入（见下文），或经过背书的快照（每次打开都要重新提供 `trust`）。打开时重新验证所有已存字节，直到独立提供的 `expected` 检查点。`accept(page, checkpoint)` 验证一页 `LedgerFeedSource` 数据（拒绝重复、过旧或回退的页面）并原子追加；内存中的视图只在写入提交后才改变。预算超限时失败关闭，从不删除已提交历史。`LedgerFeed.viewSource` 把 feed 转为 `LedgerViewSource`。
+
+## 检查点加入
+
+_`joinFromAnchor` 与 `rejoinFromAnchor` 需要 `LedgerJoinSource`。_
+
+新设备从入口路径在服务器之外认证的锚点加入（[检查点加入](../../../specs/e2ee/snapshot-join.zh.md)）：`genesis`；`checkpoint`（位置 `129·k` 与记录哈希）；账号配对的 `admission` 记录哈希（凭不可信的位置提示定位，用 `resolveAdmissionAnchor` 回溯到最近的检查点）；或邮件邀请的 `first-use`（按 32 MiB 首次使用预算采用服务器给出的最新检查点）。检查点的快照按 `stateDigest` 在 `B = (p + 1) * 4,096 B` 预算内读取，由 `verifyCheckpointJoin` 校验，并在恢复出的状态上验证检查点记录本身；锚点之前的位置只通过 `authenticateBackwardChain` 认证。返回的 `origin` 作为设备 `LedgerFeed` 的起点，之后从其 offset 分页追赶。视图保留加入锚点（`joinAnchorOf`）；本地存储格式变化后，`rejoinFromAnchor` 从该锚点重建，而不是从创世重放。恢复设备 R 仍从创世重放。
 
 ## LedgerSubmission
 
@@ -228,11 +234,13 @@ UTF-8 字段（工作区 ID、目标机器 ID、作用域、消息 ID，各不�
 
 `deviceCredentialBindingBytes`、`signDeviceCredentialBinding` 和
 `verifyDeviceCredentialBinding` 把新设备的访问凭证哈希绑定到审批端正在处理的配对会话。
-签名字节依次为 UTF-8 `lody-e2ee/device-credential-binding/v1`、一个零字节、
-已钉住的 genesis（32 字节）、配对会话 ID（16）、新设备 Ed25519 公钥（32）、
-原始凭证的 SHA-256（32）。调用方必须传入可信的会话和 genesis；签名有效不代表设备已入账，
-也不能代替持钥证明。验证沿用严格 Ed25519 规则。创建者的第一台设备不需要这份证明。
-`test/foundation.test.ts` 保存固定签名向量，并检查所有上下文字段被替换时都拒绝。
+这是 formats-v1 §15 的绑定 v2：新设备用自己的 P-384 设备密钥签名，域为 UTF-8
+`lody-e2ee/device-credential-binding/v2` 加一个零字节，正文 112 字节依次为
+已钉住的 genesis（32 字节）、配对会话 ID（16；成员加入用 `join-evidence` 的 request ID）、
+设备 deviceId（32）、原始凭证的 SHA-256（32），签名为 96 字节 low-S。调用方必须传入可信的
+会话和 genesis，并用该设备已验证持钥证据里的 97 字节设备公钥验签；签名有效不代表设备已入账，
+也不能代替持钥证明。Ed25519 传输密钥不再签绑定，v1 绑定一律拒绝。创建者的第一台设备不需要这份证明。
+`test/foundation.test.ts` 核对字节布局与设备签名，并检查所有上下文字段被替换时都拒绝。
 
 桌面维护的错误分类、独立分页与终态消费见[收发钥可用性](../../../.agents/notes/implemented/bug-fix/2026-10-27-e2ee-key-maintenance-availability.zh.md)。`MailboxInstallError.cryptographicRejection` 仅标记信封验证阶段确定的拒绝；本地写入、报告签名和未知原生错误不能授权拒绝信封。
 

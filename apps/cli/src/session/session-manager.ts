@@ -1142,7 +1142,6 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
                 ? {
                     runtime_version: runtimeDiagnostics.version,
                     platform_arch: runtimeDiagnostics.platformArch,
-                    runtime_base_host: runtimeDiagnostics.runtimeBaseHost,
                     proxy_env_present: runtimeDiagnostics.proxyEnvPresent,
                     proxy_configured_for_runtime_url:
                       runtimeDiagnostics.proxyConfiguredForRuntimeUrl,

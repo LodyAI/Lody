@@ -16,7 +16,7 @@ import {
   type MemberAdmission,
 } from '@lody/e2ee-core/protocol';
 import { sha256 } from '@noble/hashes/sha2.js';
-import type { E2eeMemberOffer } from '@lody/cloud-api';
+import type { E2eeMemberKeyPackage, E2eeMemberOffer } from '@lody/cloud-api';
 import { fromHex, toHex } from './bytes';
 import type { PersonalPairingOffer } from './pairing';
 
@@ -276,8 +276,8 @@ const packageSchema = z
     /** Canonical CBOR `join-evidence/v1` evidence (formats-v1 §5.2), at most 16 KiB. */
     evidenceHex: z.string().regex(/^(?:[0-9a-f]{2}){1,16384}$/),
     credentialHash: hash,
-    /** Ed25519 credential binding under the transport key, until phase 4 moves it to P-384. */
-    bindingSignature: z.string().regex(/^[0-9a-f]{128}$/),
+    /** Device credential binding v2 (formats-v1 §15): 96-byte P-384 signature under the joiner's device key. */
+    bindingSignature: z.string().regex(/^[0-9a-f]{192}$/),
   })
   .strict();
 
@@ -313,12 +313,13 @@ export function encodeMemberKeyPackage(input: {
   credentialHash: string;
   bindingSignature: Uint8Array;
 }): string {
-  return JSON.stringify({
+  const payload: E2eeMemberKeyPackage = {
     version: 2,
     evidenceHex: toHex(input.evidence),
     credentialHash: input.credentialHash,
     bindingSignature: toHex(input.bindingSignature),
-  });
+  };
+  return JSON.stringify(payload);
 }
 
 /** The joining device's identity offer for a member invitation on the portable host.

@@ -209,14 +209,13 @@ export function makeDesktopMemberJoins(input: { db: DatabaseSync; custody: Deskt
       const binding = yield* signDeviceCredentialBinding({
         genesis,
         pairingSessionId: request.requestId.toBytes(),
-        signingPublicKey: device.publicKey,
         credentialHash: raw(credential.credentialHash),
-        signer: device
+        signer: device.ledgerSigner
       })
       const keyPackageHex = encodeMemberKeyPackage({
         evidence,
         credentialHash: credential.credentialHash,
-        bindingSignature: binding.toBytes()
+        bindingSignature: binding
       })
       yield* sql(() => {
         db.prepare(
@@ -294,9 +293,10 @@ export function makeDesktopMemberApprovals(input: {
           {
             genesis: input.genesis,
             pairingSessionId: proof.request.requestId.toBytes(),
-            signingPublicKey: requestTransportKey(proof.request),
+            deviceId: ok(Bytes.deviceId(deviceIdOf(proof.request.keyBundle))),
             credentialHash: raw(proof.credentialHash)
           },
+          proof.request.keyBundle.signingPublicKey,
           raw(proof.bindingSignature)
         )
       )
@@ -356,9 +356,10 @@ export function makeDesktopMemberApprovals(input: {
           {
             genesis: input.genesis,
             pairingSessionId: proof.request.requestId.toBytes(),
-            signingPublicKey: requestTransportKey(proof.request),
+            deviceId: ok(Bytes.deviceId(deviceIdOf(proof.request.keyBundle))),
             credentialHash: raw(proof.credentialHash)
           },
+          proof.request.keyBundle.signingPublicKey,
           raw(proof.bindingSignature)
         )
       )

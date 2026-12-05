@@ -41,6 +41,7 @@ export {
 export {
   EpochPublicationSource,
   LedgerFeedSource,
+  LedgerJoinSource,
   LedgerFeedInvalidation,
   LedgerLog,
   LedgerPinStore,

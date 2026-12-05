@@ -15,7 +15,7 @@ It does not introduce a shared fan-out budget or detect message meaning at runti
 
 ## Decision and evidence
 
-This supersedes the numeric limit in the [earlier chain-depth decision](2026-09-08-raise-async-chain-depth.md).
+This supersedes the numeric limit in the earlier chain-depth decision.
 The [orchestration Spec](../../../../specs/session-orchestration.md) remains draft.
 The shared constant feeds the MCP acceptance guard and executable Operation model;
 create/chat, batch dispatch, recovery and completion continue propagating existing

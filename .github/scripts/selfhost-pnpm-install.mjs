@@ -48,6 +48,10 @@ export function stripSkippedPostinstallPackages(workspaceYaml) {
   };
 }
 
+export function isOutdatedLockfileError(output) {
+  return /\bERR_PNPM_OUTDATED_LOCKFILE\b/u.test(String(output ?? ''));
+}
+
 export function isTransientPnpmInstallError(output) {
   const text = String(output ?? '');
   return (
@@ -118,10 +122,12 @@ export async function installSelfhostWorkspace({
 
   try {
     let attempt = 0;
+    let frozenLockfile = true;
     while (true) {
+      const lockfileFlag = frozenLockfile ? '--frozen-lockfile' : '--no-frozen-lockfile';
       const result = await runCommand(
         'corepack',
-        ['pnpm', ...pnpmPrefixArgs, 'install', '--frozen-lockfile', '--prefer-offline'],
+        ['pnpm', ...pnpmPrefixArgs, 'install', lockfileFlag, '--prefer-offline'],
         { cwd: workspaceDir, env }
       );
       if (!result.error && result.status === 0) {
@@ -129,6 +135,13 @@ export async function installSelfhostWorkspace({
       }
 
       const combinedOutput = [result.output, result.error?.message].filter(Boolean).join('\n');
+      if (frozenLockfile && isOutdatedLockfileError(combinedOutput)) {
+        frozenLockfile = false;
+        console.warn(
+          `${logPrefix} Lockfile mismatch between candidate lody-oss and selfhost harness; retrying with --no-frozen-lockfile...`
+        );
+        continue;
+      }
       if (attempt < maxRetries && isTransientPnpmInstallError(combinedOutput)) {
         attempt += 1;
         const delayMs = baseDelayMs * attempt;

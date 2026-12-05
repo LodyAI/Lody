@@ -385,7 +385,7 @@ describe('resolveBuiltinACPSetting', () => {
           SORBET_OBSERVABILITY_CONFIG: '',
         },
         // The delivered connector remains fixed even with an empty npm cache.
-        capabilitySourceVersion: 'builtin-sorbet:@sorbetai/acp@0.1.0-alpha.34+auth-discovery:1',
+        capabilitySourceVersion: 'builtin-sorbet:@sorbetai/acp@0.1.0-alpha.41+auth-discovery:1',
       });
       expect(
         await resolveExpectedAcpCapabilitySourceVersion({ cliType: 'builtin', agentType: 'sorbet' })
@@ -401,7 +401,7 @@ describe('resolveBuiltinACPSetting', () => {
         agentType: 'sorbet',
       });
       expect(launch.capabilitySourceVersion).toBe(
-        'builtin-sorbet:@sorbetai/acp@0.1.0-alpha.34+auth-discovery:1'
+        'builtin-sorbet:@sorbetai/acp@0.1.0-alpha.41+auth-discovery:1'
       );
       // A compatible running service may differ; always probe its capabilities.
       expect(

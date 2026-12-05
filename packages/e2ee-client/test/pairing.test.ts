@@ -94,9 +94,8 @@ describe('shared desktop and portable personal pairing proofs', () => {
       signDeviceCredentialBinding({
         genesis: f.context.genesis,
         pairingSessionId: new Uint8Array(16).fill(0x11),
-        signingPublicKey: f.phone.publicKey,
         credentialHash,
-        signer: f.phone.signer,
+        signer: f.phone.ledgerSigner,
       })
     );
     const request = {
@@ -106,7 +105,7 @@ describe('shared desktop and portable personal pairing proofs', () => {
       encryptionPublicKey: hpke.epoch.pkR,
       credentialHash: hex(credentialHash),
       possessionEvidence: hex(proof.evidence),
-      bindingSignature: hex(bound.toBytes()),
+      bindingSignature: hex(bound),
       protection: 'os-keystore',
     };
     const encode = (value: unknown) => hex(new TextEncoder().encode(JSON.stringify(value)));
@@ -121,7 +120,7 @@ describe('shared desktop and portable personal pairing proofs', () => {
       { encryptionPublicKey: '44'.repeat(32) },
       { signingPublicKey: hex(f.owner.raw) },
       { credentialHash: '55'.repeat(32) },
-      { bindingSignature: '00'.repeat(64) },
+      { bindingSignature: '00'.repeat(96) },
       { deviceId: hex(f.owner.deviceId.toBytes()) },
       { possessionEvidence: hex(proof.evidence).slice(0, -2) + '00' },
       { protection: 'file' },

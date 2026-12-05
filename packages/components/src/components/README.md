@@ -181,7 +181,7 @@ into the neighbor the planner takes, for the sidebar and the Storybook playgroun
   layout action; the mounted desktop Session publishes its right-panel controls.
 
 - Sidebar Search, immediately below New Chat, opens the shared command palette
-  through `lib/commands/palette-state.ts`; see the [Spec](../../../../specs/sidebar-search.md).
+  through `lib/commands/palette-state.ts`; see the [sidebar search note](../../../../.agents/notes/implemented/feature/2026-09-11-sidebar-search.md).
 - Chat landing: `chat/chat-landing.tsx`.
 - Desktop Settings: [`settings/desktop-settings-modal.tsx`](settings/desktop-settings-modal.tsx)
   collapses its sidebar to an icon rail when the panel is at most 720px wide:

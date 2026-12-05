@@ -299,3 +299,106 @@ export const LongCodeLines: Story = {
     meta: demoMeta,
   },
 };
+
+/**
+ * Synthetic screenshot fixtures — drawn at render time, never real captures.
+ * Each one is a labelled gradient panel at a given aspect so the card's image
+ * layout (full content width, natural aspect, stacked with a small gap) is
+ * reviewable at both card sizes.
+ */
+function fixtureImage(label: string, width: number, height: number, hue: number): string {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="hsl(${hue},70%,88%)"/><stop offset="1" stop-color="hsl(${hue + 40},65%,72%)"/></linearGradient></defs><rect width="${width}" height="${height}" fill="url(#g)"/><rect x="${width * 0.06}" y="${height * 0.08}" width="${width * 0.88}" height="${height * 0.1}" rx="${height * 0.02}" fill="rgba(255,255,255,0.65)"/><rect x="${width * 0.06}" y="${height * 0.24}" width="${width * 0.6}" height="${height * 0.06}" rx="${height * 0.015}" fill="rgba(255,255,255,0.45)"/><text x="${width / 2}" y="${height / 2}" text-anchor="middle" font-family="sans-serif" font-size="${Math.min(width, height) * 0.08}" fill="rgba(20,30,40,0.75)">${label}</text></svg>`;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
+const screenshotMessages: ChatShareCardMessage[] = [
+  {
+    id: 'share-shot-user-1',
+    role: 'user',
+    text: '帮我看下这个报错，截图在这里。',
+    images: [
+      {
+        key: 'share-shot-user-1:0:fixture-a',
+        src: fixtureImage('报错截图', 1280, 720, 200),
+        width: 1280,
+        height: 720,
+      },
+    ],
+  },
+  {
+    id: 'share-shot-assistant-1',
+    role: 'assistant',
+    text: [
+      '这是渲染阶段的状态更新冲突。从你的截图看，`List` 在每次按键时都拿到了新数组引用。',
+      '',
+      '把过滤移进 `useMemo` 即可，改法见下面的对比。',
+    ].join('\n'),
+  },
+  {
+    id: 'share-shot-user-2',
+    role: 'user',
+    text: '改完之后又多了这个警告：',
+    images: [
+      {
+        key: 'share-shot-user-2:0:fixture-b',
+        src: fixtureImage('控制台警告', 900, 1600, 30),
+        width: 900,
+        height: 1600,
+      },
+      {
+        key: 'share-shot-user-2:1:fixture-c',
+        src: fixtureImage('组件树快照', 1440, 900, 150),
+        width: 1440,
+        height: 900,
+      },
+    ],
+  },
+];
+
+/** One screenshot under a prompt, and a tall pair under the next one. */
+export const AttachedScreenshots: Story = {
+  args: {
+    title: '报错排查',
+    messages: screenshotMessages,
+    destination: 'post',
+    mat: 56,
+    theme: 'light',
+    backdrop: 'lody',
+    meta: demoMeta,
+  },
+};
+
+export const AttachedScreenshotsChat: Story = {
+  args: { ...AttachedScreenshots.args, destination: 'chat', mat: 16 },
+};
+
+export const AttachedScreenshotsDark: Story = {
+  args: { ...AttachedScreenshots.args, theme: 'dark' },
+};
+
+/** An image-only turn: the screenshot is the whole message. */
+export const ImageOnlyTurn: Story = {
+  args: {
+    title: '截图',
+    messages: [
+      {
+        id: 'share-shot-only-user',
+        role: 'user',
+        text: '',
+        images: [
+          {
+            key: 'share-shot-only-user:0:fixture-d',
+            src: fixtureImage('纯图片消息', 1200, 800, 260),
+            width: 1200,
+            height: 800,
+          },
+        ],
+      },
+    ],
+    destination: 'chat',
+    mat: 16,
+    theme: 'light',
+    backdrop: 'welcome',
+    meta: demoMeta,
+  },
+};

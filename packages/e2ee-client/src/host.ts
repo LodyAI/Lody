@@ -623,53 +623,6 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
       if (current.phase !== 'ready') return yield* prepare(base);
       return yield* prepare(own ?? base);
     });
-  /** Account pairing: verify an invitation for the given endorser against this
-   * device's prepared identity, and retain it as the approval original. */
-  const acceptAccount = (input: {
-    genesisRecordHex: string;
-    membershipId: string;
-    invitationHex: string;
-    endorser: string;
-    history?: unknown;
-  }) =>
-    Effect.gen(function* () {
-      const p = yield* accountIdentity(input);
-      if (yield* pairings.load(key(p, 'approval'))) return yield* loadApproval(p);
-      const descriptor = {
-        kind: 'snapshot' as const,
-        invitationHex: input.invitationHex,
-        endorser: input.endorser,
-      };
-      const approval = yield* withIdentity(p, (identity) =>
-        Effect.gen(function* () {
-          const approved = yield* verifyApproval(p, descriptor);
-          if (input.history === undefined) return approved;
-          const pages = yield* Effect.fromResult(captureHistoryPages(input.history));
-          const qualified = yield* verifyApproval(
-            p,
-            {
-              kind: 'history',
-              origin: { invitationHex: input.invitationHex, endorser: input.endorser },
-            },
-            pages
-          );
-          const store = yield* evidence(p, identity);
-          yield* store.retain(
-            p.offer.pairingSessionId,
-            pages.map((page) => encode(page))
-          );
-          return qualified;
-        })
-      );
-      yield* pairings.compareAndSet(key(p, 'approval'), null, {
-        revision: 1,
-        original: encode({ version: 1, offer: p.offer, requestHex: p.requestHex, ...descriptor }),
-        receipt: null,
-      });
-      return approval;
-    });
-  /** Account pairing without an invitation (Member approver): verify the complete
-   * signed history and this device's admission, then retain the pages and approval. */
   /** Verify the complete signed history and this identity's admission, then retain
    * the pages and the approval original. */
   const acceptHistoryFor = (
@@ -705,8 +658,8 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
         })
       );
     });
-  /** Account pairing without an invitation (Member approver): verify the complete
-   * signed history and this device's admission, then retain the pages and approval. */
+  /** Account pairing (formats-v1 §17.2): verify the complete signed history and this
+   * device's admission, then retain the pages and approval. */
   const acceptAccountHistory = (input: {
     genesisRecordHex: string;
     membershipId: string;
@@ -1119,8 +1072,6 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
      * and only decides whether a revoked identity gets its replacement. */
     prepareAccount: (pin: { genesisRecordHex: string; membershipId: string; history?: unknown }) =>
       run(accountIdentity(pin, pin.history).pipe(Effect.map(publicPrepared))),
-    acceptAccount: (input: Parameters<typeof acceptAccount>[0]) =>
-      run(Effect.asVoid(acceptAccount(input))),
     acceptAccountHistory: (input: Parameters<typeof acceptAccountHistory>[0]) =>
       run(Effect.asVoid(acceptAccountHistory(input))),
     prepare: (offer: PersonalPairingOffer, replacement = false) =>

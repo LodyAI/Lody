@@ -53,7 +53,6 @@ const record = z.object({
 const invitation = z.object({
   workspaceId: z.string().min(1),
   genesisHash: hash,
-  invitationHex: bytes,
   admissionRecordHex: bytes.max(16384).optional().catch(undefined),
   mailboxPreview: z
     .object({

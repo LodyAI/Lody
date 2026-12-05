@@ -2,7 +2,6 @@
 
 Status: implemented
 Translation: current
-Supersedes: [queued input evidence](../../archived/bug-fix/2026-11-05-e2ee-queued-input-evidence.md)
 
 [中文](2026-11-10-e2ee-signed-execution-intent.zh.md)
 
