@@ -3884,13 +3884,28 @@ export class E2eeIpc extends ProductWindowIpcService {
                       adoptRecoveredWorkspace({
                         workspaceId: row.id,
                         genesisHash: row.genesisHash,
+                        expectedAccountId: accountId,
+                        expectedGeneration: identity.generation,
                         join,
                         withOwner: (use) =>
                           Effect.tryPromise(() =>
-                            withDesktopE2eeAccount(
-                              (owner) => use({ bootstrap: owner.bootstrap, host: owner.host }),
-                              row.id
-                            )
+                            withDesktopE2eeAccount((owner) => {
+                              const latest =
+                                getIpcServiceDeps().authService.getCachedSessionIdentity()
+                              if (
+                                owner.accountId !== accountId ||
+                                latest.userId !== accountId ||
+                                latest.userId !== identity.userId ||
+                                latest.generation !== identity.generation
+                              )
+                                return Effect.fail({ code: 'conflict' })
+                              return use({
+                                accountId: owner.accountId,
+                                generation: latest.generation,
+                                bootstrap: owner.bootstrap,
+                                host: owner.host
+                              })
+                            }, row.id)
                           )
                       })
                   })

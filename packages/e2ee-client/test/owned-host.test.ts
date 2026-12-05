@@ -1166,6 +1166,77 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
       if (Result.isFailure(forkedRetry)) {
         expect((forkedRetry.failure as { code?: string }).code).toBe('conflict');
       }
+
+      for (const [k, entry] of [...pairingOriginals.entries()]) {
+        if (entry.key.purpose === 'approval') pairingOriginals.delete(k);
+      }
+      evidencePages.clear();
+      failApprovalCasOnce = true;
+      const halfHistory = await Effect.runPromise(
+        Effect.result(
+          host.restoreRecovery({
+            vault,
+            local,
+            reference,
+            pages: () =>
+              Effect.sync(() => [
+                {
+                  workspaceId,
+                  genesisHash: hex(f.context.genesis.toBytes()),
+                  startIndex: 0,
+                  recordsHex: records.map(hex),
+                  nextCursor: null,
+                  checkpoint: {
+                    headHash: hex(hashRecordBytes(records.at(-1)!).toBytes()),
+                    length: records.length,
+                  },
+                  position: `p1:${workspaceId}:${records.length}:tail:0`,
+                },
+              ]),
+            fetchCurrentEnvelope: () =>
+              Effect.succeed({ sender: f.owner.deviceId, frame: rEnvelope }),
+            submitOriginalAsRecovery: (record) =>
+              Effect.succeed({ outcome: 'Committed' as const, record: new Uint8Array(record) }),
+          })
+        )
+      );
+      expect(Result.isFailure(halfHistory)).toBe(true);
+      expect(evidencePages.size).toBe(1);
+      expect([...pairingOriginals.values()].some((entry) => entry.key.purpose === 'approval')).toBe(
+        false
+      );
+
+      records.push(
+        await Effect.runPromise(
+          signLedgerRecord(
+            Result.getOrThrow(
+              prepareLedgerCommand(view(), f.owner.deviceId, {
+                _tag: 'DeclareCapabilities',
+                capabilities: [1],
+              })
+            ),
+            f.owner.ledgerSigner
+          )
+        )
+      );
+      const switchedToPaged = await Effect.runPromise(
+        host.restoreRecovery({
+          vault,
+          local,
+          reference,
+          pages: () => Effect.die('unused'),
+          ledger: () =>
+            Effect.sync(() => ({
+              view: view(),
+              offset: `p1:${workspaceId}:${records.length}:tail:0`,
+            })),
+          fetchCurrentEnvelope: () =>
+            Effect.succeed({ sender: f.owner.deviceId, frame: rEnvelope }),
+          submitOriginalAsRecovery: (record) =>
+            Effect.succeed({ outcome: 'Committed' as const, record: new Uint8Array(record) }),
+        })
+      );
+      expect(switchedToPaged.outcome).toBe('Committed');
     } finally {
       await Effect.runPromise(Scope.close(scope, Exit.void));
       disposeEpochKey(f.secret);

@@ -195,17 +195,6 @@ export const readRecoveryHistory = Effect.fnUntraced(function* <P extends Recove
 
 const RecoveryCheckpointSchema = Schema.Struct({ headHash: Schema.String, length: Schema.Number });
 const RECOVERY_LEDGER_CHUNK_BYTES = 200 * 1024;
-const RecoveryLedgerMetaSchema = Schema.Struct({
-  v: Schema.Literal(1),
-  genesis: Schema.String,
-  gen: Schema.Number,
-  length: Schema.Number,
-  head: Schema.String,
-  stateDigest: Schema.optional(Schema.String),
-  chunkCount: Schema.Number,
-  totalBytes: Schema.Number,
-  offset: Schema.optional(Schema.String),
-});
 
 export interface PersistedRecoveryLedgerInput<P extends RecoveryHistoryPage, E> {
   readonly workspaceId: string;
@@ -232,25 +221,36 @@ export const persistedRecoveryLedgerWithOffset =
         a.byteLength === b.byteLength && a.every((byte, idx) => byte === b[idx]);
       const parseMeta = (raw: Uint8Array) => {
         try {
-          const parsed = Result.getOrThrow(
-            Schema.decodeUnknownResult(RecoveryLedgerMetaSchema)(
-              JSON.parse(new TextDecoder().decode(raw))
-            )
-          );
+          const parsed = JSON.parse(new TextDecoder().decode(raw)) as Record<string, unknown>;
           if (
+            !parsed ||
+            typeof parsed !== 'object' ||
+            parsed.v !== 1 ||
             parsed.genesis !== genesisHex ||
-            !Number.isSafeInteger(parsed.gen) ||
-            parsed.gen < 1 ||
+            typeof parsed.length !== 'number' ||
             !Number.isSafeInteger(parsed.length) ||
             parsed.length < 1 ||
-            !Number.isSafeInteger(parsed.chunkCount) ||
-            parsed.chunkCount < 1 ||
-            !Number.isSafeInteger(parsed.totalBytes) ||
-            parsed.totalBytes < 1
+            typeof parsed.head !== 'string'
           )
             return undefined;
           const head = Bytes.recordHash(fromHex(parsed.head));
           if (Result.isFailure(head)) return undefined;
+          const gen =
+            typeof parsed.gen === 'number' && Number.isSafeInteger(parsed.gen) && parsed.gen >= 1
+              ? parsed.gen
+              : 0;
+          const chunkCount =
+            typeof parsed.chunkCount === 'number' &&
+            Number.isSafeInteger(parsed.chunkCount) &&
+            parsed.chunkCount >= 1
+              ? parsed.chunkCount
+              : undefined;
+          const totalBytes =
+            typeof parsed.totalBytes === 'number' &&
+            Number.isSafeInteger(parsed.totalBytes) &&
+            parsed.totalBytes >= 1
+              ? parsed.totalBytes
+              : undefined;
           let stateDigestHash: Bytes.RecordHash | undefined;
           if (typeof parsed.stateDigest === 'string') {
             try {
@@ -260,7 +260,22 @@ export const persistedRecoveryLedgerWithOffset =
               stateDigestHash = undefined;
             }
           }
-          return { ...parsed, headHash: head.success, stateDigestHash };
+          const offset =
+            typeof parsed.offset === 'string' && parsed.offset.length > 0
+              ? parsed.offset
+              : undefined;
+          return {
+            v: 1 as const,
+            genesis: genesisHex,
+            gen,
+            length: parsed.length,
+            head: parsed.head,
+            headHash: head.success,
+            stateDigestHash,
+            chunkCount,
+            totalBytes,
+            offset,
+          };
         } catch {
           return undefined;
         }
@@ -270,7 +285,13 @@ export const persistedRecoveryLedgerWithOffset =
       ): Effect.Effect<LedgerView | undefined> =>
         Effect.result(
           Effect.gen(function* () {
-            if (!parsed.stateDigestHash) return undefined;
+            if (
+              !parsed.stateDigestHash ||
+              parsed.gen < 1 ||
+              parsed.chunkCount === undefined ||
+              parsed.totalBytes === undefined
+            )
+              return undefined;
             const chunks: Uint8Array[] = [];
             let total = 0;
             for (let i = 0; i < parsed.chunkCount; i++) {

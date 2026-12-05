@@ -749,6 +749,36 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
       if (current.phase !== 'ready') return yield* prepare(base);
       return yield* prepare(own ?? base);
     });
+  const recoverPriorApproval = (
+    p: PreparedPersonalIdentity,
+    priorChunks: readonly Uint8Array[],
+    holds?: (view: LedgerView) => boolean
+  ) =>
+    Effect.gen(function* () {
+      const decoded = decodeRetainedChunks(priorChunks);
+      let priorApproval: PersonalApproval;
+      let descriptor: { kind: 'history' } | RetainedDescriptor;
+      if (decoded.header) {
+        descriptor = decoded.header;
+        priorApproval = yield* verifyApproval(p, decoded.header, undefined, decoded.bytes);
+      } else {
+        const priorPages = yield* Effect.forEach(priorChunks, (chunk) => parse(chunk));
+        descriptor = { kind: 'history' as const };
+        priorApproval = yield* verifyApproval(p, descriptor, priorPages);
+      }
+      if (holds && !holds(priorApproval.view)) return yield* fail('conflict');
+      yield* pairings.compareAndSet(key(p, 'approval'), null, {
+        revision: 1,
+        original: encode({
+          version: 1,
+          offer: p.offer,
+          requestHex: p.requestHex,
+          ...descriptor,
+        }),
+        receipt: null,
+      });
+      return priorApproval;
+    });
   /** Verify the complete signed history and this identity's admission, then retain
    * the pages and the approval original. */
   const acceptHistoryFor = (
@@ -769,19 +799,15 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
         Effect.gen(function* () {
           const store = yield* evidence(p, identity);
           const priorChunks = yield* store.load(p.offer.pairingSessionId);
-          let approval: PersonalApproval;
           if (priorChunks && priorChunks.length > 0) {
-            const priorPages = yield* Effect.forEach(priorChunks, (chunk) => parse(chunk));
-            approval = yield* verifyApproval(p, descriptor, priorPages);
-            if (holds && !holds(approval.view)) return yield* fail('conflict');
-          } else {
-            approval = yield* verifyApproval(p, descriptor, pages);
-            if (holds && !holds(approval.view)) return yield* fail('conflict');
-            yield* store.retain(
-              p.offer.pairingSessionId,
-              pages.map((page) => encode(page))
-            );
+            return yield* recoverPriorApproval(p, priorChunks, holds);
           }
+          const approval = yield* verifyApproval(p, descriptor, pages);
+          if (holds && !holds(approval.view)) return yield* fail('conflict');
+          yield* store.retain(
+            p.offer.pairingSessionId,
+            pages.map((page) => encode(page))
+          );
           yield* pairings.compareAndSet(key(p, 'approval'), null, {
             revision: 1,
             original: encode({
@@ -814,26 +840,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           const store = yield* evidence(p, identity);
           const priorChunks = yield* store.load(p.offer.pairingSessionId);
           if (priorChunks && priorChunks.length > 0) {
-            const decoded = decodeRetainedChunks(priorChunks);
-            if (!decoded.header) return yield* fail('conflict');
-            const priorApproval = yield* verifyApproval(
-              p,
-              decoded.header,
-              undefined,
-              decoded.bytes
-            );
-            if (holds && !holds(priorApproval.view)) return yield* fail('conflict');
-            yield* pairings.compareAndSet(key(p, 'approval'), null, {
-              revision: 1,
-              original: encode({
-                version: 1,
-                offer: p.offer,
-                requestHex: p.requestHex,
-                ...decoded.header,
-              }),
-              receipt: null,
-            });
-            return priorApproval;
+            return yield* recoverPriorApproval(p, priorChunks, holds);
           }
           const exported = yield* Effect.fromResult(
             exportVerifiedState(view, RETAINED_STATE_MAX_BYTES)

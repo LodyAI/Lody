@@ -2515,3 +2515,118 @@ void test('5D P1-2: adoptRecoveredWorkspace releases workspace lock during netwo
   assert.ok(fetchCalls >= 1)
   assert.equal(localLength, allRecords.length)
 })
+
+void test('5D P1-1 (round 4): adoptRecoveredWorkspace aborts without writing if account, generation, or deviceId changes on re-lock', async () => {
+  const { adoptRecoveredWorkspace } = await import('./e2ee-recovery-vault.mts')
+  const { envelopeFixture } = await import('../../../../../packages/e2ee-core/test/keys/fixture.ts')
+  const { hashRecordBytes, verifyLedger } = await import('@lody/e2ee-core/protocol')
+  const f = envelopeFixture()
+  const allRecords = f.records()
+  const hex = (b) => Buffer.from(b).toString('hex')
+  const finalView = Result.getOrThrow(
+    verifyLedger({
+      anchor: f.context.genesis,
+      records: allRecords,
+      checkpoint: { head: hashRecordBytes(allRecords.at(-1)), length: allRecords.length }
+    })
+  )
+  const workspaceId = 'desktop-p1-relock-identity'
+  const genesisHash = hex(f.context.genesis.toBytes())
+  const genesisRecordHex = hex(f.genesisRecord)
+  const targetDeviceId = 'aa'.repeat(16)
+
+  for (const drift of ['account', 'generation', 'device']) {
+    let localLength = 1
+    let ingestCalls = 0
+    let installCalls = 0
+    let activeAccount = 'acct-1'
+    let activeGeneration = 7
+    let activeDeviceId = targetDeviceId
+
+    const bootstrap = {
+      creationFor: () => Effect.succeed({ genesisHash, record: f.genesisRecord }),
+      prepareRecoveryPersonalJoin: () => Effect.die('unused'),
+      acceptPersonalHistory: () => Effect.die('unused')
+    }
+    const host = {
+      open: () =>
+        Effect.sync(() => ({
+          genesisHash,
+          length: localLength,
+          headHash: hex(hashRecordBytes(allRecords[localLength - 1]).toBytes()),
+          deviceId: activeDeviceId
+        })),
+      ingestLedgerRecords: (_ws, page) =>
+        Effect.sync(() => {
+          ingestCalls++
+          localLength = page.startIndex + page.recordsHex.length
+          return {
+            genesisHash,
+            length: localLength,
+            headHash: hex(hashRecordBytes(allRecords[localLength - 1]).toBytes()),
+            deviceId: activeDeviceId
+          }
+        }),
+      hasVerifiedTip: () => Effect.succeed(true),
+      installRecoveredKeys: () =>
+        Effect.sync(() => {
+          installCalls++
+        })
+    }
+
+    const failed = await Effect.runPromise(
+      Effect.result(
+        adoptRecoveredWorkspace({
+          workspaceId,
+          genesisHash,
+          expectedAccountId: 'acct-1',
+          expectedGeneration: 7,
+          join: {
+            genesisRecordHex,
+            membershipId: '0a'.repeat(16),
+            endorser: '11'.repeat(32),
+            pairingSessionId: '22'.repeat(16),
+            deviceId: targetDeviceId,
+            pages: [],
+            view: finalView,
+            offset: `p1:${workspaceId}:${allRecords.length}:tail:0`,
+            fetchHistory: (next) =>
+              Effect.sync(() => {
+                if (drift === 'account') activeAccount = 'acct-2'
+                else if (drift === 'generation') activeGeneration = 8
+                else activeDeviceId = 'bb'.repeat(16)
+                const start =
+                  next?.cursor !== undefined ? Number(next.cursor) : (next?.fromIndex ?? 0)
+                const slice = allRecords.slice(start, start + 1)
+                const end = start + slice.length
+                return {
+                  workspaceId,
+                  genesisHash,
+                  startIndex: start,
+                  recordsHex: slice.map(hex),
+                  nextCursor: end < allRecords.length ? String(end) : null,
+                  checkpoint: {
+                    headHash: hex(finalView.head.toBytes()),
+                    length: allRecords.length
+                  },
+                  position: `p1:${workspaceId}:${end}:tail:0`
+                }
+              }),
+            recovered: []
+          },
+          withOwner: (use) =>
+            use({
+              accountId: activeAccount,
+              generation: activeGeneration,
+              bootstrap,
+              host
+            })
+        })
+      )
+    )
+    assert.equal(Result.isFailure(failed), true, `expected ${drift} drift to fail`)
+    assert.equal(ingestCalls, 0, `expected ${drift} drift not to ingest`)
+    assert.equal(installCalls, 0, `expected ${drift} drift not to install keys`)
+    assert.equal(localLength, 1)
+  }
+})

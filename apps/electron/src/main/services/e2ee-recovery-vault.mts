@@ -877,6 +877,7 @@ export const recoveryRestoreTarget = <P extends RecoveryHistoryPage>(input: {
       readonly cursor?: string
       readonly checkpoint?: P['checkpoint']
     }) => Effect.Effect<P, unknown>
+    readonly deviceId?: string
     readonly recovered: readonly (readonly [number, Bytes.EpochKey])[]
   }) => Effect.Effect<void, unknown>
 }): RecoveryRestoreTarget => {
@@ -1036,14 +1037,17 @@ export const recoveryRestoreTarget = <P extends RecoveryHistoryPage>(input: {
             }),
           acquirePersonal: () => Effect.fail({ code: 'invalid-input' }),
           recovered: keys.entries,
-          adopt: (recovered) =>
-            anchor.local
+          adopt: (recovered) => {
+            const targetDeviceId = device.ledgerSigner?.deviceId
+            const deviceIdField = targetDeviceId ? { deviceId: hexOf(targetDeviceId) } : {}
+            return anchor.local
               ? Effect.flatMap(ledgerState(), (finalState) =>
                   input.adopt({
                     genesisRecordHex,
                     membershipId,
                     endorser: hexOf(anchor.recovery.toBytes()),
                     pairingSessionId,
+                    ...deviceIdField,
                     pages: cachedPages,
                     view: finalState.view,
                     offset: finalState.offset,
@@ -1059,10 +1063,12 @@ export const recoveryRestoreTarget = <P extends RecoveryHistoryPage>(input: {
                       membershipId,
                       endorser: hexOf(anchor.recovery.toBytes()),
                       pairingSessionId,
+                      ...deviceIdField,
                       pages,
                       recovered
                     })
                 )
+          }
         }
       })
   }
@@ -1122,6 +1128,8 @@ export const inspectRecoveryFile = (
  * Only missing identity permits preparing a join; corruption and foreign pins propagate.
  * All history is already fetched, so this local owner turn performs no network work. */
 type AdoptedWorkspaceOwner = {
+  readonly accountId?: string
+  readonly generation?: number
   readonly bootstrap: Pick<
     Effect.Success<ReturnType<typeof import('./e2ee-bootstrap.mjs').makeDesktopE2eeBootstrap>>,
     'creationFor' | 'prepareRecoveryPersonalJoin' | 'acceptPersonalHistory'
@@ -1166,11 +1174,14 @@ const verifyPageMatchesView = (
 export const adoptRecoveredWorkspace = Effect.fnUntraced(function* (input: {
   readonly workspaceId: string
   readonly genesisHash: string
+  readonly expectedAccountId?: string
+  readonly expectedGeneration?: number
   readonly join: {
     readonly genesisRecordHex: string
     readonly membershipId: string
     readonly endorser: string
     readonly pairingSessionId: string
+    readonly deviceId?: string
     readonly pages: readonly import('@lody/cloud-api').E2eeWorkspaceHistoryPage[]
     readonly view?: LedgerView
     readonly offset?: string
@@ -1189,6 +1200,30 @@ export const adoptRecoveredWorkspace = Effect.fnUntraced(function* (input: {
   ) => Effect.Effect<A, unknown>
 }) {
   const { workspaceId, genesisHash, join } = input
+  let pinnedAccountId = input.expectedAccountId
+  let pinnedGeneration = input.expectedGeneration
+  let pinnedDeviceId = join.deviceId
+  const verifyOwnerScope = (owner: AdoptedWorkspaceOwner) => {
+    if (pinnedAccountId !== undefined) {
+      if (owner.accountId !== pinnedAccountId) return Effect.fail({ code: 'conflict' })
+    } else if (owner.accountId !== undefined) {
+      pinnedAccountId = owner.accountId
+    }
+    if (pinnedGeneration !== undefined) {
+      if (owner.generation !== pinnedGeneration) return Effect.fail({ code: 'conflict' })
+    } else if (owner.generation !== undefined) {
+      pinnedGeneration = owner.generation
+    }
+    return Effect.void
+  }
+  const verifyOpenedDevice = (opened: { readonly deviceId?: string }) => {
+    if (pinnedDeviceId !== undefined) {
+      if (opened.deviceId !== pinnedDeviceId) return Effect.fail({ code: 'conflict' })
+    } else if (opened.deviceId !== undefined) {
+      pinnedDeviceId = opened.deviceId
+    }
+    return Effect.void
+  }
   const withOwner: <A>(
     use: (owner: AdoptedWorkspaceOwner) => Effect.Effect<A, unknown>
   ) => Effect.Effect<A, unknown> =
@@ -1206,8 +1241,10 @@ export const adoptRecoveredWorkspace = Effect.fnUntraced(function* (input: {
       )
         return yield* Effect.fail({ code: 'conflict' })
     })
-  let current = yield* withOwner(({ bootstrap, host }) =>
+  let current = yield* withOwner((owner) =>
     Effect.gen(function* () {
+      yield* verifyOwnerScope(owner)
+      const { bootstrap, host } = owner
       const existing = yield* Effect.result(bootstrap.creationFor(workspaceId))
       if (Result.isSuccess(existing)) {
         if (
@@ -1250,6 +1287,7 @@ export const adoptRecoveredWorkspace = Effect.fnUntraced(function* (input: {
       }
       let opened = yield* host.open(workspaceId)
       if (opened.genesisHash !== genesisHash) return yield* Effect.fail({ code: 'conflict' })
+      yield* verifyOpenedDevice(opened)
       for (const page of join.pages) {
         const end = page.startIndex + page.recordsHex.length
         if (end <= opened.length) continue
@@ -1288,11 +1326,14 @@ export const adoptRecoveredWorkspace = Effect.fnUntraced(function* (input: {
         if (page.startIndex > current.length) return yield* Effect.fail({ code: 'conflict' })
         if (!verifyPageMatchesView(join.view, page)) return yield* Effect.fail({ code: 'conflict' })
         const previousPin = { length: current.length, headHash: current.headHash }
-        current = yield* withOwner(({ bootstrap, host }) =>
+        current = yield* withOwner((owner) =>
           Effect.gen(function* () {
+            yield* verifyOwnerScope(owner)
+            const { bootstrap, host } = owner
             yield* verifyBinding(bootstrap)
             const latest = yield* host.open(workspaceId)
             if (latest.genesisHash !== genesisHash) return yield* Effect.fail({ code: 'conflict' })
+            yield* verifyOpenedDevice(latest)
             if (latest.length !== previousPin.length || latest.headHash !== previousPin.headHash) {
               if (latest.length >= expectedStart!) return latest
               if (page.startIndex > latest.length) return yield* Effect.fail({ code: 'conflict' })
@@ -1312,11 +1353,14 @@ export const adoptRecoveredWorkspace = Effect.fnUntraced(function* (input: {
       cursor = page.nextCursor
     }
   }
-  yield* withOwner(({ bootstrap, host }) =>
+  yield* withOwner((owner) =>
     Effect.gen(function* () {
+      yield* verifyOwnerScope(owner)
+      const { bootstrap, host } = owner
       yield* verifyBinding(bootstrap)
       const latest = yield* host.open(workspaceId)
       if (latest.genesisHash !== genesisHash) return yield* Effect.fail({ code: 'conflict' })
+      yield* verifyOpenedDevice(latest)
       if (join.view) {
         if (latest.length < join.view.length) return yield* Effect.fail({ code: 'conflict' })
         if (host.hasVerifiedTip) {

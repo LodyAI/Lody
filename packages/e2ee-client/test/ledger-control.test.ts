@@ -1058,9 +1058,26 @@ describe('personalLedgerControl submission recovery', () => {
       expect(seeded.length).toBe(allRecords.length);
 
       const metaKey = 'restore-ledger/workspace-p1-4/meta';
-      for (const badDigest of ['abc', 'zz'.repeat(32)]) {
-        const metaObj = JSON.parse(new TextDecoder().decode(mem.get(metaKey)!));
-        metaObj.stateDigest = badDigest;
+      for (const mutate of [
+        (m: Record<string, unknown>) => {
+          m.stateDigest = 'abc';
+        },
+        (m: Record<string, unknown>) => {
+          m.stateDigest = 'zz'.repeat(32);
+        },
+        (m: Record<string, unknown>) => {
+          m.stateDigest = null;
+        },
+        (m: Record<string, unknown>) => {
+          m.stateDigest = 42;
+          m.chunkCount = null;
+        },
+      ]) {
+        const metaObj = JSON.parse(new TextDecoder().decode(mem.get(metaKey)!)) as Record<
+          string,
+          unknown
+        >;
+        mutate(metaObj);
         mem.set(metaKey, new TextEncoder().encode(JSON.stringify(metaObj)));
 
         const rollback = await Effect.runPromise(
