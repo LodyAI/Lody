@@ -493,6 +493,8 @@ import {
   toPersistedMentionRanges,
 } from '@/components/mentions/mention-persistence';
 import {
+  firstChatIntentAtom,
+  draftAgentChoiceAtomFamily,
   buildChatLandingDraftKey,
   buildChatLandingSurfaceDraftKey,
   type ChatLandingSurface,
@@ -1526,7 +1528,18 @@ function WorkspaceChatLanding({
     projectGroupLaunchTarget?.kind === 'ready' ? projectGroupLaunchTarget.machineId : null;
   const projectGroupPinnedMachineIdRef = useRef(projectGroupPinnedMachineId);
   projectGroupPinnedMachineIdRef.current = projectGroupPinnedMachineId;
-  const [selectedAgent, setSelectedAgent] = useState<AgentSelection | null>(null);
+  // Workspace defaults restore independently of a one-draft target from setup.
+  const [ordinaryAgent, setOrdinaryAgent] = useState<AgentSelection | null>(null);
+  const [draftChoice, setDraftChoice] = useAtom(draftAgentChoiceAtomFamily(chatLandingDraftKey));
+  const draftAgent = draftChoice?.kind === 'setup' ? draftChoice.target : null;
+  const selectedAgent = draftAgent ?? ordinaryAgent;
+  const setSelectedAgent = useCallback(
+    (value: AgentSelection | null) => {
+      setDraftChoice({ kind: 'manual' });
+      setOrdinaryAgent(value);
+    },
+    [setDraftChoice]
+  );
   const preparingPrompt = useRef<AbortController | null>(null);
   useLayoutEffect(() => () => preparingPrompt.current?.abort(), [workspaceId]);
   const [submitting, setSubmitting] = useState(false);
@@ -2823,9 +2836,10 @@ function WorkspaceChatLanding({
     visibleMachinesLoading,
     docMetaCacheReady,
     repositories,
-    selectedAgent,
-    setSelectedAgent,
-    selectedMachineId,
+    suspendPersistence: !!draftAgent,
+    selectedAgent: ordinaryAgent,
+    setSelectedAgent: setOrdinaryAgent,
+    selectedMachineId: draftAgent ? (ordinaryAgent?.machineId ?? null) : selectedMachineId,
     selectedRepo,
     setSelectedRepo,
     selectedBranch,
@@ -2847,6 +2861,8 @@ function WorkspaceChatLanding({
   useEffect(() => {
     if (!defaultsReady) return;
     if (contextType !== 'local' || selectedLocalProject) return;
+    // Setup drafts need a project on their own machine to send; the off-machine fallback would abandon it.
+    if (draftAgent && selectedMachineId !== draftAgent.machineId) return;
     if (selectedMachineId) {
       const machineProject = getFirstVisibleLocalProjectForMachine(selectedMachineId);
       if (machineProject) {
@@ -2875,6 +2891,7 @@ function WorkspaceChatLanding({
     contextType,
     defaultsReady,
     getFirstVisibleLocalProjectForMachine,
+    draftAgent,
     isOwnVisibleMachine,
     selectedMachineId,
     visibleLocalProjectMap,
@@ -2921,9 +2938,18 @@ function WorkspaceChatLanding({
       (nextSelection.agentId !== selectedAgent?.agentId ||
         nextSelection.machineId !== selectedAgent?.machineId)
     ) {
-      setSelectedAgent(nextSelection);
+      setDraftChoice(null);
+      setOrdinaryAgent(nextSelection);
     }
-  }, [contextType, executorConfigs, machines, selectedAgent, selectedLocalProject, workspaceId]);
+  }, [
+    setDraftChoice,
+    contextType,
+    executorConfigs,
+    machines,
+    selectedAgent,
+    selectedLocalProject,
+    workspaceId,
+  ]);
 
   useEffect(() => {
     // The page funnel counts page views; an embedded landing is not one.
@@ -3983,6 +4009,7 @@ function WorkspaceChatLanding({
       clearPendingImages();
       clearPendingFiles();
       resetDraftSessionId();
+      setDraftChoice(null);
       if (embeddingRef.current) {
         // The host's handoff runs once the turn is accepted; its failure is
         // not a start failure, so it must not reach the catch below.
@@ -4580,6 +4607,79 @@ function WorkspaceChatLanding({
     [composerAgentRoleItems]
   );
 
+  const [intent, setIntent] = useAtom(firstChatIntentAtom);
+  useEffect(() => {
+    if (
+      !intent ||
+      embedding ||
+      intent.workspaceId !== workspaceId ||
+      !defaultsReady ||
+      visibleMachinesLoading
+    )
+      return;
+    setIntent(null);
+    if (isMobile) setMobileNewChatOpen(true);
+    const edits = sessionConfigSelection.edits;
+    const preserve =
+      prompt.length ||
+      pastedTextDrafts.length ||
+      fileItems.length ||
+      imageItems.length ||
+      draftChoice ||
+      draftSessionId ||
+      agentRolePreference ||
+      readChatLandingDefaults(workspaceId)?.agentRoleId ||
+      selectedProjectGroupId ||
+      (contextType === 'local' &&
+        selectedLocalProject &&
+        selectedLocalProject.machineId !== intent.machineId) ||
+      edits.model ||
+      edits.mode ||
+      Object.keys(edits.configOptions).length ||
+      Object.keys(edits.modelConfigOptions ?? {}).length;
+    if (
+      preserve ||
+      !machines.has(intent.machineId) ||
+      !executorConfigs.some((c) => c.id === intent.agentId && c.machineId === intent.machineId)
+    ) {
+      setComposerStatus({
+        tone: 'info',
+        message: t(
+          'lodyAgentSetting.keptDraft',
+          'Chat opened with its existing selection. Check the agent before sending.'
+        ),
+      });
+      return;
+    }
+    if (contextType === 'local' && !selectedLocalProject) setSelectedMachineId(intent.machineId);
+    setDraftChoice({
+      kind: 'setup',
+      target: { machineId: intent.machineId, agentId: intent.agentId },
+    });
+  }, [
+    intent,
+    visibleMachinesLoading,
+    embedding,
+    workspaceId,
+    defaultsReady,
+    setIntent,
+    isMobile,
+    sessionConfigSelection.edits,
+    prompt,
+    pastedTextDrafts,
+    fileItems,
+    imageItems,
+    draftChoice,
+    draftSessionId,
+    agentRolePreference,
+    selectedProjectGroupId,
+    contextType,
+    selectedLocalProject,
+    machines,
+    executorConfigs,
+    t,
+    setDraftChoice,
+  ]);
   /* Creating a Role from the composer opens on the configuration already in
      front of the user — "save what I am about to run" is the whole reason the
      entry point is here rather than only in Settings. */
