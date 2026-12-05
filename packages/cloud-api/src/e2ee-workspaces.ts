@@ -113,11 +113,13 @@ export const E2EE_SNAPSHOT_CHUNK_MAX_BYTES = 2_097_152;
  * {@link E2EE_SNAPSHOT_CLI_TOKEN_HEADER} for a CLI token, as the RPC `credential` and `cliToken`
  * fields; the read rules are the Spec's (recovery devices and unjoined invitees are refused).
  * A `200` reply is `Content-Type: application/octet-stream` with an exact `Content-Length` and no
- * `Content-Encoding`; clients refuse a missing or over-budget length before reading the body and
- * abort as soon as received bytes exceed it. `404` means the snapshot is not stored; other
- * refusals return `application/json` `{ "code": string }` (for example `e2ee_device_revoked`).
- * Browsers need CORS that allows these request headers and `GET`. The body is untrusted until it
- * matches the manifest and the checkpoint the client verified.
+ * `Content-Encoding` (or `identity`); clients refuse a missing or over-budget length or any other
+ * encoding before reading the body, and abort as soon as received bytes exceed the length.
+ * `404` means the snapshot is not stored; other refusals return `application/json`
+ * `{ "code": string }` within 1 KiB, `code` matching `[a-z0-9_-]{1,64}` (for example
+ * `e2ee_device_revoked`). Browsers need CORS that allows `GET` and these request headers and
+ * exposes `Content-Encoding`. The body is untrusted until it matches the manifest and the
+ * checkpoint the client verified.
  */
 export const e2eeSnapshotManifestPath = (workspaceId: string, stateDigest: string) =>
   `/e2ee/workspaces/${encodeURIComponent(workspaceId)}/snapshots/${encodeURIComponent(stateDigest)}/manifest`;

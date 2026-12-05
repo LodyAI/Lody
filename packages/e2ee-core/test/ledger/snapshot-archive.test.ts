@@ -82,31 +82,46 @@ describe('checkpoint snapshot archive (formats-v1 §7.2)', () => {
     ).toBe('oversize');
   });
 
-  it('keeps order, verifies each chunk digest and charges rejected chunks against the budget', () => {
+  it('keeps order and verifies each chunk digest', () => {
     const bytes = Uint8Array.from({ length: 5 * 1024 * 1024 + 17 }, (_, i) => (i * 31) & 0xff);
     const digest = new Uint8Array(32).fill(9);
     const built = Result.getOrThrow(snapshotManifestV7(bytes, digest));
-    const budget = 2 * bytes.length;
-    const download = Result.getOrThrow(makeSnapshotDownload(built.manifest, digest, budget));
+    const download = Result.getOrThrow(
+      makeSnapshotDownload(built.manifest, digest, 2 * bytes.length)
+    );
     const [first, second, last] = built.chunks;
     expect(code(download.accept(1, second!))).toBe('canonical');
     expect(code(download.accept(0, last!))).toBe('canonical');
     const tampered = new Uint8Array(first!);
     tampered[7]! ^= 1;
-    Result.getOrThrow(download.charge(tampered.length));
     expect(code(download.accept(0, tampered))).toBe('checkpoint-mismatch');
     expect(download.next()).toBe(0);
-    expect(download.retained()).toBe(0);
-    expect(download.consumed()).toBe(tampered.length);
     expect(code(download.complete())).toBe('canonical');
     for (const [index, chunk] of [first!, second!, last!].entries()) {
       Result.getOrThrow(download.charge(chunk.length));
       Result.getOrThrow(download.accept(index, chunk));
     }
     expect(download.retained()).toBe(bytes.length);
-    expect(download.consumed()).toBe(bytes.length + first!.length);
+    expect(download.consumed()).toBe(bytes.length);
     expect(Result.getOrThrow(download.complete())).toEqual(bytes);
     expect(code(download.accept(3, last!))).toBe('canonical');
+  });
+
+  it('caps charged bytes at the manifest total even under a larger budget, so a rejected chunk spends them', () => {
+    const bytes = Uint8Array.from({ length: 5 * 1024 * 1024 + 17 }, (_, i) => (i * 7) & 0xff);
+    const digest = new Uint8Array(32).fill(4);
+    const built = Result.getOrThrow(snapshotManifestV7(bytes, digest));
+    const download = Result.getOrThrow(
+      makeSnapshotDownload(built.manifest, digest, 2 * bytes.length)
+    );
+    const tampered = new Uint8Array(built.chunks[0]!);
+    tampered[1]! ^= 1;
+    Result.getOrThrow(download.charge(tampered.length));
+    expect(code(download.accept(0, tampered))).toBe('checkpoint-mismatch');
+    expect(download.consumed()).toBe(tampered.length);
+    const results = built.chunks.map((chunk) => code(download.charge(chunk.length)));
+    expect(results).toContain('oversize');
+    expect(download.consumed()).toBe(bytes.length + 1);
   });
 
   it('refuses further bytes once rejected retries exhaust the budget', () => {

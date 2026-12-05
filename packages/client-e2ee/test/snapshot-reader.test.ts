@@ -1,6 +1,7 @@
-import { Effect, Result } from 'effect';
+import { Effect, Fiber, Result } from 'effect';
 import { describe, expect, it } from 'vitest';
 import { snapshotDownloadBudget } from '@lody/e2ee-core/protocol';
+import { upgradeHaltOf } from '@lody/e2ee-core';
 import {
   readSnapshotChunk,
   readSnapshotManifest,
@@ -127,12 +128,89 @@ describe('checkpoint snapshot HTTP reader', () => {
     expect(download.consumed()).toBe(snapshot.totalBytes);
     expect(code(await run(readSnapshotChunk(access, download)))).toBe('oversize');
     expect(second.state.pulled).toBeLessThan(16);
-    expect(download.consumed()).toBeGreaterThan(tight);
+    expect(download.consumed()).toBe(snapshot.totalBytes + 1);
     expect(download.retained()).toBe(0);
   });
 
   it('reports a missing snapshot as not-found', async () => {
     const { access } = route({});
     expect(code(await run(readSnapshotManifest(access, budget, digest)))).toBe('not-found');
+  });
+
+  it('charges bytes that run past the Content-Length before refusing them', async () => {
+    const { access } = route({
+      [manifestPath]: () => reply([manifestBytes], length(manifestBytes)).response,
+      [chunkPath]: () =>
+        reply([snapshotBytes, new Uint8Array(1000)], length(snapshotBytes)).response,
+    });
+    const { download } = Result.getOrThrow(await run(readSnapshotManifest(access, budget, digest)));
+    expect(code(await run(readSnapshotChunk(access, download)))).toBe('oversize');
+    expect(download.consumed()).toBeGreaterThan(snapshot.totalBytes);
+  });
+
+  it('refuses a compressed response before reading it', async () => {
+    const served = reply([manifestBytes], { ...length(manifestBytes), 'content-encoding': 'gzip' });
+    const { access } = route({ [manifestPath]: () => served.response });
+    expect(code(await run(readSnapshotManifest(access, budget, digest)))).toBe('encoded');
+    expect(served.state.pulled).toBeLessThanOrEqual(1);
+  });
+
+  it('keeps the upgrade halt of a newer manifest version', async () => {
+    const newer = new Uint8Array(manifestBytes);
+    newer[1] = 8;
+    const { access } = route({ [manifestPath]: () => reply([newer], length(newer)).response });
+    const result = await run(readSnapshotManifest(access, budget, digest));
+    expect(code(result)).toBe('upgrade-required');
+    expect(Result.isFailure(result) && upgradeHaltOf(result.failure)).not.toBe(undefined);
+  });
+
+  it('passes the server refusal code through, reading at most a small refusal body', async () => {
+    const revoked = new TextEncoder().encode(JSON.stringify({ code: 'e2ee_device_revoked' }));
+    const huge = new TextEncoder().encode(
+      JSON.stringify({ code: 'e2ee_device_revoked', pad: 'x'.repeat(4096) })
+    );
+    for (const [body, detail] of [
+      [revoked, 'e2ee_device_revoked'],
+      [huge, '403'],
+    ] as const) {
+      const { access } = route({
+        [manifestPath]: () => reply([body], { 'content-type': 'application/json' }, 403).response,
+      });
+      const result = await run(readSnapshotManifest(access, budget, digest));
+      expect(Result.isFailure(result) && result.failure.code).toBe('refused');
+      expect(Result.isFailure(result) && result.failure.detail).toBe(detail);
+    }
+  });
+
+  it('aborts the request and charges nothing more once the read is interrupted', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let requestSignal: AbortSignal | undefined;
+    let pulls = 0;
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        pulls++;
+        if (pulls > 1) await gate;
+        controller.enqueue(snapshotBytes.subarray(0, 1000));
+      },
+    });
+    const { access } = route({
+      [manifestPath]: () => reply([manifestBytes], length(manifestBytes)).response,
+    });
+    const { download } = Result.getOrThrow(await run(readSnapshotManifest(access, budget, digest)));
+    const chunked: SnapshotRouteAccess = {
+      ...access,
+      fetch: (async (_input: URL | RequestInfo, init?: RequestInit) => {
+        requestSignal = init?.signal ?? undefined;
+        return new Response(body, { headers: length(snapshotBytes) });
+      }) as typeof globalThis.fetch,
+    };
+    const fiber = Effect.runFork(readSnapshotChunk(chunked, download));
+    while (download.consumed() < 1000) await Promise.resolve();
+    await Effect.runPromise(Fiber.interrupt(fiber));
+    expect(requestSignal?.aborted).toBe(true);
+    release();
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    expect(download.consumed()).toBe(1000);
   });
 });

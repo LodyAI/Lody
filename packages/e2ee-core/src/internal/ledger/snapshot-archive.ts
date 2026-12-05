@@ -88,15 +88,15 @@ export interface SnapshotDownload {
   /** Bytes of accepted chunks, never above the manifest's `totalBytes`. */
   readonly retained: () => number;
   /**
-   * Charges `bytes` received from the network against the download budget as they arrive;
-   * `oversize` once the total would exceed it, after which the reader must abort. Charges
-   * are never refunded, so rejected and retried chunks keep counting.
+   * Charges `bytes` received from the network as they arrive; `oversize` once the total would
+   * exceed `min(B, totalBytes)`, after which the reader must abort. Charges are never refunded,
+   * so a rejected chunk spends its bytes and the download cannot complete afterwards.
    */
   readonly charge: (bytes: number) => Res<void>;
   /**
    * Accepts the raw body of chunk `index` (formats-v1 §7.2 step 3): only `next()`, its exact
    * length and its manifest digest (`checkpoint-mismatch`). A rejected chunk leaves the
-   * retained chunks unchanged so it can be fetched again, within the remaining budget.
+   * retained chunks unchanged.
    */
   readonly accept: (index: number, chunk: Uint8Array) => Res<void>;
   /** The reassembled snapshot bytes once every chunk is accepted; decode and digest-check them before storing. */
@@ -106,7 +106,7 @@ export interface SnapshotDownload {
 /**
  * Starts a bounded snapshot download for a manifest decoded under budget `B`, after requiring
  * its `stateDigest` to be the one the verified checkpoint carries. Every network byte of every
- * chunk attempt is charged against `B`, independently of what is retained.
+ * chunk attempt is charged against `min(B, totalBytes)`, independently of what is retained.
  */
 export function makeSnapshotDownload(
   manifest: SnapshotManifestV7,
@@ -115,6 +115,7 @@ export function makeSnapshotDownload(
 ): Res<SnapshotDownload> {
   if (!Number.isSafeInteger(budget) || budget < manifest.totalBytes) return fail('oversize');
   if (!bytesEqual(manifest.stateDigest, expectedStateDigest)) return fail('checkpoint-mismatch');
+  const limit = Math.min(budget, manifest.totalBytes);
   const chunks: Uint8Array<ArrayBuffer>[] = [];
   let consumed = 0,
     retained = 0;
@@ -126,8 +127,8 @@ export function makeSnapshotDownload(
       retained: () => retained,
       charge: (bytes: number) => {
         if (!Number.isSafeInteger(bytes) || bytes < 0) return fail('canonical');
-        consumed = Math.min(consumed + bytes, budget + 1);
-        return consumed > budget ? fail('oversize') : Result.void;
+        consumed = Math.min(consumed + bytes, limit + 1);
+        return consumed > limit ? fail('oversize') : Result.void;
       },
       accept: (index: number, chunk: Uint8Array) =>
         Result.gen(function* () {

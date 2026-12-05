@@ -14,21 +14,26 @@ import {
 } from '@lody/e2ee-core/protocol';
 
 /**
- * A snapshot route read failed. `missing-length` and `oversize` are refused before or while
- * receiving the body; `truncated` is a body shorter than its `Content-Length`; `not-found` is a
- * `404`; `refused` carries the server's JSON `code` or HTTP status; `invalid` is a body that
- * fails its manifest or digest; `unavailable` is a transport failure.
+ * A snapshot route read failed. `missing-length`, `encoded` and `oversize` are refused before or
+ * while receiving the body; `truncated` is a body shorter than its `Content-Length`; `not-found`
+ * is a `404`; `refused` carries the server's JSON `code` (or the HTTP status) in `detail`;
+ * `upgrade-required` is a manifest newer than this client, with the core verdict in `cause` for
+ * `upgradeHaltOf`; `invalid` is a body that fails its manifest or digest; `unavailable` is a
+ * transport failure or an interrupted read.
  */
 export class SnapshotReadError extends Data.TaggedError('SnapshotReadError')<{
   readonly code:
     | 'missing-length'
+    | 'encoded'
     | 'oversize'
     | 'truncated'
     | 'not-found'
     | 'refused'
+    | 'upgrade-required'
     | 'invalid'
     | 'unavailable';
   readonly detail?: string;
+  readonly cause?: unknown;
 }> {}
 
 /** Where and as whom to read one workspace's checkpoint snapshots. */
@@ -45,26 +50,86 @@ export interface SnapshotRouteAccess {
   readonly signal?: AbortSignal;
 }
 
-const failed = (code: SnapshotReadError['code'], detail?: string) =>
-  new SnapshotReadError({ code, ...(detail === undefined ? {} : { detail }) });
+/** Largest refusal body read for its JSON `code`. */
+const MAX_REFUSAL_BYTES = 1024;
 
-async function refusal(response: Response): Promise<SnapshotReadError> {
-  if (response.status === 404) return failed('not-found');
-  await response.body?.cancel().catch(() => undefined);
-  return failed('refused', String(response.status));
+const failed = (code: SnapshotReadError['code'], detail?: string, cause?: unknown) =>
+  new SnapshotReadError({
+    code,
+    ...(detail === undefined ? {} : { detail }),
+    ...(cause === undefined ? {} : { cause }),
+  });
+
+/** Reads at most `limit` bytes of `body`, cancelling it once the limit is passed or `signal` aborts. */
+async function readCapped(
+  body: ReadableStream<Uint8Array>,
+  limit: number,
+  signal: AbortSignal,
+  onBytes: (bytes: number) => boolean = () => true
+): Promise<{ readonly bytes: Uint8Array<ArrayBuffer>; readonly overrun: boolean }> {
+  const reader = body.getReader();
+  const out = new Uint8Array(limit);
+  let at = 0;
+  const stop = () => void reader.cancel().catch(() => undefined);
+  signal.addEventListener('abort', stop, { once: true });
+  try {
+    for (;;) {
+      if (signal.aborted) throw failed('unavailable', 'aborted');
+      const { done, value } = await reader.read();
+      if (done) return { bytes: out.subarray(0, at), overrun: false };
+      if (signal.aborted) throw failed('unavailable', 'aborted');
+      const accepted = onBytes(value.length);
+      if (!accepted || at + value.length > limit) {
+        stop();
+        return { bytes: out.subarray(0, at), overrun: true };
+      }
+      out.set(value, at);
+      at += value.length;
+    }
+  } finally {
+    signal.removeEventListener('abort', stop);
+    reader.releaseLock();
+  }
+}
+
+async function refusal(response: Response, signal: AbortSignal): Promise<SnapshotReadError> {
+  if (response.status === 404) {
+    await response.body?.cancel().catch(() => undefined);
+    return failed('not-found');
+  }
+  let code: string | undefined;
+  if (response.body) {
+    const { bytes, overrun } = await readCapped(response.body, MAX_REFUSAL_BYTES, signal);
+    if (!overrun)
+      try {
+        const value: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+        const candidate = (value as { code?: unknown } | null)?.code;
+        if (typeof candidate === 'string' && /^[a-z0-9_-]{1,64}$/.test(candidate)) code = candidate;
+      } catch {
+        code = undefined;
+      }
+  }
+  return failed('refused', code ?? String(response.status));
 }
 
 /**
- * Reads a `200` body of at most `maxBytes`: a missing, malformed or larger `Content-Length` is
- * refused before reading; every received piece is passed to `onBytes` (which may refuse) and the
- * read is cancelled as soon as the total exceeds the declared length or `onBytes` refuses.
+ * Reads a `200` body of at most `maxBytes`. A missing or malformed `Content-Length`, one above
+ * `maxBytes`, or a `Content-Encoding` other than `identity` is refused before reading. Every
+ * received piece is charged through `onBytes` first (which may refuse); the read is cancelled as
+ * soon as it is refused or the total passes the declared length, and a short body is refused.
  */
 async function readBounded(
   response: Response,
   maxBytes: number,
+  signal: AbortSignal,
   onBytes: (bytes: number) => boolean
 ): Promise<Uint8Array<ArrayBuffer>> {
-  if (response.status !== 200) throw await refusal(response);
+  if (response.status !== 200) throw await refusal(response, signal);
+  const encoding = response.headers.get('content-encoding');
+  if (encoding !== null && encoding.trim().toLowerCase() !== 'identity') {
+    await response.body?.cancel().catch(() => undefined);
+    throw failed('encoded', encoding);
+  }
   const header = response.headers.get('content-length');
   if (header === null || !/^(0|[1-9][0-9]{0,15})$/.test(header)) {
     await response.body?.cancel().catch(() => undefined);
@@ -75,32 +140,17 @@ async function readBounded(
     await response.body?.cancel().catch(() => undefined);
     throw failed('oversize');
   }
-  const out = new Uint8Array(declared);
   if (!response.body) {
     if (declared !== 0) throw failed('truncated');
-    return out;
+    return new Uint8Array(0);
   }
-  const reader = response.body.getReader();
-  let at = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (at + value.length > declared || !onBytes(value.length)) {
-        await reader.cancel().catch(() => undefined);
-        throw failed('oversize');
-      }
-      out.set(value, at);
-      at += value.length;
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  if (at !== declared) throw failed('truncated');
-  return out;
+  const { bytes, overrun } = await readCapped(response.body, declared, signal, onBytes);
+  if (overrun) throw failed('oversize');
+  if (bytes.length !== declared) throw failed('truncated');
+  return new Uint8Array(bytes);
 }
 
-const request = (access: SnapshotRouteAccess, path: string) =>
+const request = (access: SnapshotRouteAccess, path: string, signal: AbortSignal) =>
   (access.fetch ?? fetch)(new URL(path, access.origin), {
     method: 'GET',
     redirect: 'error',
@@ -109,12 +159,24 @@ const request = (access: SnapshotRouteAccess, path: string) =>
       ...(access.credential ? { [E2EE_SNAPSHOT_CREDENTIAL_HEADER]: access.credential } : {}),
       ...(access.cliToken ? { [E2EE_SNAPSHOT_CLI_TOKEN_HEADER]: access.cliToken } : {}),
     },
-    ...(access.signal ? { signal: access.signal } : {}),
+    signal,
   });
 
-const attempt = <A>(work: () => Promise<A>) =>
+/** Runs `work` with one signal that aborts on Effect interruption or the caller's `access.signal`. */
+const attempt = <A>(access: SnapshotRouteAccess, work: (signal: AbortSignal) => Promise<A>) =>
   Effect.tryPromise({
-    try: work,
+    try: (interrupted) => {
+      const controller = new AbortController();
+      const abort = () => controller.abort();
+      for (const source of [interrupted, access.signal])
+        if (source)
+          if (source.aborted) abort();
+          else source.addEventListener('abort', abort, { once: true });
+      return work(controller.signal).finally(() => {
+        interrupted.removeEventListener('abort', abort);
+        access.signal?.removeEventListener('abort', abort);
+      });
+    },
     catch: (error) => (error instanceof SnapshotReadError ? error : failed('unavailable')),
   });
 
@@ -127,12 +189,13 @@ export const readSnapshotManifest = (
   budget: number,
   expectedStateDigest: Uint8Array
 ) =>
-  attempt(async () => {
+  attempt(access, async (signal) => {
     const response = await request(
       access,
-      e2eeSnapshotManifestPath(access.workspaceId, access.stateDigest)
+      e2eeSnapshotManifestPath(access.workspaceId, access.stateDigest),
+      signal
     );
-    return readBounded(response, maxSnapshotManifestBytes(budget), () => true);
+    return readBounded(response, maxSnapshotManifestBytes(budget), signal, () => true);
   }).pipe(
     Effect.flatMap((bytes) =>
       Effect.fromResult(
@@ -143,7 +206,10 @@ export const readSnapshotManifest = (
               download,
             }))
           ),
-          (error) => failed(error.code === 'oversize' ? 'oversize' : 'invalid', error.code)
+          (error) =>
+            error.code === 'upgrade-required'
+              ? failed('upgrade-required', error.code, error)
+              : failed(error.code === 'oversize' ? 'oversize' : 'invalid', error.code)
         )
       )
     )
@@ -151,18 +217,20 @@ export const readSnapshotManifest = (
 
 /**
  * Streams chunk `download.next()` and accepts it: the body may not exceed that chunk's exact
- * length, and every received byte is charged to the download budget, so a rejected or aborted
- * chunk still counts and the read stops once the budget is spent.
+ * length, and every received byte is charged to the download first, so a rejected or aborted
+ * chunk still counts and the read stops once the download's limit is spent. Interruption aborts
+ * the request and charges nothing further.
  */
 export const readSnapshotChunk = (access: SnapshotRouteAccess, download: SnapshotDownload) =>
   Effect.suspend(() => {
     const index = download.next();
-    return attempt(async () => {
+    return attempt(access, async (signal) => {
       const response = await request(
         access,
-        e2eeSnapshotChunkPath(access.workspaceId, access.stateDigest, index)
+        e2eeSnapshotChunkPath(access.workspaceId, access.stateDigest, index),
+        signal
       );
-      return readBounded(response, download.chunkLength(index), (bytes) =>
+      return readBounded(response, download.chunkLength(index), signal, (bytes) =>
         Result.isSuccess(download.charge(bytes))
       );
     }).pipe(
