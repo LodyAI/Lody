@@ -10,7 +10,16 @@ import {
   useTheme,
 } from '../src/theme-provider';
 
-import { activatePluginTheme, createPluginAppearance } from '../src/plugins/appearance';
+import {
+  activatePluginTheme,
+  createPluginAppearance,
+  deactivatePluginTheme,
+  isPluginThemeActive,
+} from '../src/plugins/appearance';
+import { builtinClientCatalog } from '../src/plugins/builtins/catalog';
+import { WorkspaceClientPlugins } from '../src/plugins/client-host-provider';
+import { WorkspacePluginReads } from '../src/plugins/workspace-client';
+import { createWorkspacePluginRegistry } from '../src/plugins/workspace-plugin-registry';
 const FIXED_LIGHT_THEME_ID = 'lody-light';
 const FIXED_DARK_THEME_ID = 'vesper';
 
@@ -153,6 +162,7 @@ describe('ThemeProvider', () => {
     const key = { workspaceId: 'w', sourceKey: 'machine:m', pluginId: 'example' };
     const spec = {
       id: 'saffron',
+      styles: ['saffron.css'],
       label: 'Saffron',
       appearance: 'dark' as const,
       seed: { bg: '#102030', fg: '#eeddaa', accent: '#fff' },
@@ -178,12 +188,22 @@ describe('ThemeProvider', () => {
           owner.signal
         );
         appearance.styles.add({ id: 'extra', css: '.extra {}' });
+        expect(document.querySelectorAll('style[data-lody-plugin="example"]')).toHaveLength(2);
         flushSync(() => activatePluginTheme(key, 'saffron'));
         expect(rootStyle.getPropertyValue('--vscode-editor-background').toLowerCase()).toBe(
           '#102030'
         );
         expect(rootStyle.getPropertyValue('--radius')).toBe('12px');
+        expect(document.querySelectorAll('style[data-lody-plugin="example"]')).toHaveLength(3);
+        expect(isPluginThemeActive(key, 'saffron')).toBe(true);
+        expect(isPluginThemeActive({ ...key, sourceKey: 'workspace' }, 'saffron')).toBe(false);
+        flushSync(() => deactivatePluginTheme({ ...key, pluginId: 'other' }, 'saffron'));
+        expect(rootStyle.getPropertyValue('--radius')).toBe('12px');
+        flushSync(() => deactivatePluginTheme(key, 'saffron'));
+        expect(isPluginThemeActive(key, 'saffron')).toBe(false);
+        expect(rootStyle.getPropertyValue('--vscode-editor-background')).toBe(previousColor);
         expect(document.querySelectorAll('style[data-lody-plugin="example"]')).toHaveLength(2);
+        flushSync(() => activatePluginTheme(key, 'saffron'));
       } finally {
         flushSync(() => owner.abort());
       }
@@ -191,6 +211,39 @@ describe('ThemeProvider', () => {
       expect(rootStyle.getPropertyValue('--vscode-editor-background')).toBe(previousColor);
       expect(rootStyle.getPropertyValue('--radius')).not.toBe('12px');
     }
+  });
+
+  it('offers bundled Aqua without a machine and releases its material on workspace close', async () => {
+    installMatchMediaMock(true);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    flushSync(() =>
+      root?.render(
+        React.createElement(ThemeProvider, {
+          defaultTheme: 'system',
+          children: React.createElement(ThemeProbe),
+        })
+      )
+    );
+    const workspace = new WorkspaceClientPlugins('w', 'local');
+    const reads = new WorkspacePluginReads('w');
+    const catalog = builtinClientCatalog('w', 'workspace', (entry) =>
+      createWorkspacePluginRegistry(entry, reads, workspace)
+    );
+    const aquaStyle = () =>
+      document.head.querySelector<HTMLStyleElement>('style[data-lody-plugin="aqua"]');
+    try {
+      await workspace.update(catalog);
+      const entry = workspace.installations().find((e) => e.pluginId === 'aqua')!;
+      expect(aquaStyle()).toBeNull();
+      flushSync(() => activatePluginTheme(entry, entry.dev.manifest.themes![0]!.id));
+      expect(document.documentElement.style.colorScheme).toBe('light');
+      expect(aquaStyle()?.sheet?.cssRules.length).toBeGreaterThan(0);
+    } finally {
+      await workspace.close();
+    }
+    expect(aquaStyle()).toBeNull();
   });
 
   it('pins the fixed VS Code theme per mode and persists the explicit mode', () => {
