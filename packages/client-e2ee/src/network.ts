@@ -397,7 +397,11 @@ export function makePersonalCloudNetwork(
       () =>
         client.action(api.e2eeWorkspaces.history, {
           ...args,
-          limit: args.limit ?? E2EE_HISTORY_MAX_PAGE_RECORDS,
+          ...('cursor' in args
+            ? args.limit !== undefined
+              ? { limit: args.limit }
+              : {}
+            : { limit: args.limit ?? E2EE_HISTORY_MAX_PAGE_RECORDS }),
           workspaceId: scope.workspaceId,
         }),
       historyPage,
@@ -562,6 +566,11 @@ export function makePersonalCloudNetwork(
   } => {
     let inline: z.infer<typeof historyPage> | undefined;
     let lastRead: z.infer<typeof historyPage> | undefined;
+    let pendingCursor: { position: string; cursor: string } | undefined;
+    const snapshotDownloads = new Map<
+      string,
+      Effect.Success<ReturnType<typeof readSnapshotManifest>> & { readonly budget: number }
+    >();
     return {
       source: {
         readAfter: (offset) =>
@@ -578,16 +587,29 @@ export function makePersonalCloudNetwork(
             const matched =
               page &&
               (bootstrap || offset.startsWith(`p1:${scope.workspaceId}:${page.startIndex}:`));
+            const continuation =
+              !matched && pendingCursor && pendingCursor.position === offset
+                ? pendingCursor.cursor
+                : undefined;
+            pendingCursor = undefined;
             return (
               matched
                 ? guard().pipe(Effect.as(page))
                 : history({
                     credential,
-                    ...(offset === '-1' ? { fromIndex: 0 } : { after: offset }),
+                    ...(continuation !== undefined
+                      ? { cursor: continuation }
+                      : offset === '-1'
+                        ? { fromIndex: 0 }
+                        : { after: offset }),
                   })
             ).pipe(
               Effect.map((value) => {
                 lastRead = value;
+                pendingCursor =
+                  value.nextCursor !== null
+                    ? { position: value.position, cursor: value.nextCursor }
+                    : undefined;
                 return {
                   requestOffset: offset,
                   nextOffset: value.position,
@@ -807,25 +829,46 @@ export function makePersonalCloudNetwork(
             const sessionToken = yield* snapshotRoutes
               .sessionToken()
               .pipe(Effect.mapError(() => new LedgerLogError({})));
+            const digestHex = hex(digest);
             const access: SnapshotRouteAccess = {
               origin: snapshotRoutes.origin,
               workspaceId: scope.workspaceId,
-              stateDigest: hex(digest),
+              stateDigest: digestHex,
               credential,
               ...(sessionToken ? { sessionToken } : {}),
               ...(snapshotRoutes.fetch ? { fetch: snapshotRoutes.fetch } : {}),
             };
-            const { manifest, download } = yield* readSnapshotManifest(access, budget, digest).pipe(
-              Effect.mapError((cause) => new LedgerLogError({ cause }))
-            );
+            let active = snapshotDownloads.get(digestHex);
+            if (!active) {
+              const started = yield* readSnapshotManifest(access, budget, digest).pipe(
+                Effect.mapError((cause) => new LedgerLogError({ cause }))
+              );
+              active = { ...started, budget };
+              snapshotDownloads.set(digestHex, active);
+            } else if (budget < active.budget) {
+              const started = yield* readSnapshotManifest(access, budget, digest).pipe(
+                Effect.mapError((cause) => new LedgerLogError({ cause }))
+              );
+              const priorConsumed = active.download.consumed();
+              if (priorConsumed > 0) {
+                yield* Effect.fromResult(started.download.charge(priorConsumed)).pipe(
+                  Effect.mapError((cause) => new LedgerLogError({ cause }))
+                );
+              }
+              active = { ...started, budget };
+              snapshotDownloads.set(digestHex, active);
+            }
+            const { manifest, download } = active;
             while (download.next() < manifest.totalChunks)
               yield* readSnapshotChunk(access, download).pipe(
                 Effect.mapError((cause) => new LedgerLogError({ cause }))
               );
             yield* guard().pipe(Effect.mapError(() => new LedgerLogError({})));
-            return yield* Effect.fromResult(download.complete()).pipe(
+            const bytes = yield* Effect.fromResult(download.complete()).pipe(
               Effect.mapError((cause) => new LedgerLogError({ cause }))
             );
+            snapshotDownloads.delete(digestHex);
+            return bytes;
           });
         },
       },

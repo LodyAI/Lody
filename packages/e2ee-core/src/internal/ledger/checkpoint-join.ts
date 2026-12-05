@@ -1,6 +1,6 @@
 import { Result } from 'effect';
 import * as Bytes from '../foundation/bytes';
-import { bytesEqual, decodeRetainedCbor } from '../foundation/cbor';
+import { bytesEqual, decodeRetainedCbor, MAX_RETAINED_STATE_BYTES } from '../foundation/cbor';
 import { LedgerError, type LedgerErrorCode } from './errors';
 import { decodeRecord, hashRecordBytes, isCheckpointPosition, isEpochPublication } from './records';
 import { exportVerifiedState, extendLedger, restoreVerifiedState, type LedgerView } from './replay';
@@ -129,7 +129,10 @@ export interface JoinAnchorState {
 export function joinAnchorOf(view: LedgerView): Res<JoinAnchorState | null> {
   return Result.gen(function* () {
     const exported = yield* exportVerifiedState(view);
-    const root = decodeRetainedCbor(exported.bytes);
+    const root = decodeRetainedCbor(
+      exported.bytes,
+      Math.max(MAX_RETAINED_STATE_BYTES, exported.bytes.byteLength)
+    );
     if (Result.isFailure(root) || !Array.isArray(root.success)) return yield* fail('canonical');
     const fields = root.success as readonly unknown[];
     if (fields[2] === 0) return null;

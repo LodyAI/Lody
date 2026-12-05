@@ -8,6 +8,7 @@ import {
   encodeCbor,
   encodeSnapshotCbor,
   encodeRetainedCbor,
+  MAX_RETAINED_STATE_BYTES,
   type CborValue,
 } from '../foundation/cbor';
 import { keyId } from '../foundation/identifiers';
@@ -1196,7 +1197,11 @@ export function decodeSnapshotManifestV7(
       if (!isPosition(budget) || budget < 1) return yield* fail('canonical');
       if (!(bytes instanceof Uint8Array)) return yield* fail('canonical');
       if (bytes.length > maxSnapshotManifestBytes(budget)) return yield* fail('oversize');
-      const value = yield* liftCbor(decodeRetainedCbor(bytes));
+      const retainedLimit =
+        bytes instanceof Uint8Array
+          ? Math.max(MAX_RETAINED_STATE_BYTES, bytes.byteLength)
+          : MAX_RETAINED_STATE_BYTES;
+      const value = yield* liftCbor(decodeRetainedCbor(bytes, retainedLimit));
       if (!Array.isArray(value) || value.length === 0) return yield* fail('canonical');
       const fields: readonly CborValue[] = value;
       yield* snapshotVersion(fields[0]);
@@ -1410,15 +1415,18 @@ export function encodeRetainedStateV7(state: RetainedStateV7): Res<Uint8Array<Ar
       for (const p of state.epochPublications)
         publications.push(u32be(p.epoch), u16be(p.record.length), p.record);
       return yield* liftCbor(
-        encodeRetainedCbor([
-          RETAINED_VERSION_V7,
-          snapshot,
-          source[0]!,
-          anchor,
-          state.hashesOffset,
-          concatBytes(state.hashes),
-          concatBytes(publications),
-        ])
+        encodeRetainedCbor(
+          [
+            RETAINED_VERSION_V7,
+            snapshot,
+            source[0]!,
+            anchor,
+            state.hashesOffset,
+            concatBytes(state.hashes),
+            concatBytes(publications),
+          ],
+          Number.MAX_SAFE_INTEGER
+        )
       );
     })
   );
@@ -1440,7 +1448,11 @@ export function decodeRetainedStateV7(
 ): Res<RetainedStateV7> {
   return guarded(() =>
     Result.gen(function* () {
-      const value = yield* liftCbor(decodeRetainedCbor(bytes));
+      const retainedLimit =
+        bytes instanceof Uint8Array
+          ? Math.max(MAX_RETAINED_STATE_BYTES, bytes.byteLength)
+          : MAX_RETAINED_STATE_BYTES;
+      const value = yield* liftCbor(decodeRetainedCbor(bytes, retainedLimit));
       if (!Array.isArray(value) || value.length === 0) return yield* fail('canonical');
       const fields: readonly CborValue[] = value;
       const retainedVersion = yield* uintAt(fields[0]);

@@ -140,11 +140,9 @@ export function authorizeLabCheckpointSnapshot(input: {
       );
       Result.getOrThrow(contentPermissions(view, device));
       const request = Result.getOrThrow(Bytes.genesisHash(requestGenesis.toBytes()));
-      const bound =
-        authenticatedCredential.genesis === null
-          ? null
-          : Result.getOrThrow(Bytes.genesisHash(authenticatedCredential.genesis.toBytes()));
-      if (!view.genesis.equals(request) || (bound !== null && !bound.equals(request)))
+      if (authenticatedCredential.genesis === null) throw refuse('e2ee_unauthorized');
+      const bound = Result.getOrThrow(Bytes.genesisHash(authenticatedCredential.genesis.toBytes()));
+      if (!view.genesis.equals(request) || !bound.equals(request))
         throw refuse('e2ee_unauthorized');
       const state = view.inspectState();
       const active = deviceByTransportKey(state, device);
@@ -152,7 +150,6 @@ export function authorizeLabCheckpointSnapshot(input: {
         if (active.kind === 'recovery') throw refuse('e2ee_recovery_device');
         return { historical: null };
       }
-      if (bound === null) throw refuse('e2ee_unauthorized');
       const identity = Result.getOrThrow(historicalContentIdentity(view, device));
       if (Result.getOrThrow(historicalDeviceIdentity(view, identity.deviceId)).kind === 'recovery')
         throw refuse('e2ee_recovery_device');

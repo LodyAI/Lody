@@ -34,6 +34,7 @@ import { encodeCbor } from '../../e2ee-core/src/internal/foundation/cbor';
 import { disposeEpochKey } from '../../e2ee-core/src/internal/foundation/epoch-key';
 import { envelopeFixture } from '../../e2ee-core/test/keys/fixture';
 import { personalLedgerControl } from '../src/ledger';
+import { captureHistoryPages } from '../src/admission';
 import { verifyPersonalApproval, type PersonalPairingOffer } from '../src/pairing';
 
 const hex = (a: Uint8Array) => Buffer.from(a).toString('hex');
@@ -300,6 +301,58 @@ describe('personalLedgerControl submission recovery', () => {
       const settled = await attempt((submission) => submission.resume());
       expect(settled?.outcome).toBe('Committed');
       expect(fullReads).toBe(0);
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  it('accepts 129-record pages in captureHistoryPages and personalLedgerControl refresh', async () => {
+    const pageOf = (count: number) => [
+      {
+        workspaceId: 'ws-1',
+        genesisHash: '11'.repeat(32),
+        checkpoint: { length: count, headHash: '22'.repeat(32) },
+        startIndex: 0,
+        recordsHex: Array.from({ length: count }, () => 'aa'),
+        position: `pos/${count}`,
+        nextCursor: null,
+      },
+    ];
+    expect(Result.isSuccess(captureHistoryPages(pageOf(129)))).toBe(true);
+    expect(Result.isFailure(captureHistoryPages(pageOf(130)))).toBe(true);
+
+    const fx = await setupLedgerControlFixture('workspace-129');
+    try {
+      const feedSource = Layer.succeed(LedgerFeedSource, {
+        readAfter: (offset) =>
+          Effect.succeed({
+            requestOffset: offset,
+            nextOffset: 'opaque/129',
+            records: Array.from({ length: 129 }, () => fx.nextRecord),
+            upToDate: true,
+          }),
+      });
+      const log = Layer.succeed(LedgerLog, {
+        read: () => Effect.fail(new LedgerLogError({})),
+        appendCas: () => Effect.fail(new LedgerLogError({})),
+      });
+      const result = await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const ctx = yield* Layer.build(
+              personalLedgerControl({ approval: fx.approval }).pipe(
+                Layer.provide(Layer.mergeAll(fx.stores('129'), feedSource, log))
+              )
+            );
+            return yield* Effect.result(Context.get(ctx, LedgerSync).refresh());
+          })
+        )
+      );
+      // 129 records must pass the page-count check (failing only on ledger chain verification, not read-too-large).
+      expect(Result.isFailure(result)).toBe(true);
+      if (Result.isFailure(result)) {
+        expect((result.failure as { code?: string })?.code).not.toBe('read-too-large');
+      }
     } finally {
       await fx.cleanup();
     }

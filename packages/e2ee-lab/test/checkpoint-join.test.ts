@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { StreamsClient } from '@loro-dev/streams-client';
 import { e2eeSnapshotChunkPath, e2eeSnapshotManifestPath } from '@lody/cloud-api';
 import { Bytes, joinFromAnchor, type LedgerView } from '@lody/e2ee-core';
+import { LedgerJoinSource } from '@lody/e2ee-core/services';
 import { buildSnapshotArchive } from '@lody/e2ee-core/host';
 import {
   decodeRecord,
@@ -22,7 +23,8 @@ import {
 import { testDevice } from '../../e2ee-core/test/ledger-devices';
 import { makeLabCredentials } from '../src/platform/credentials';
 import { makeLabWorkspaceRegistry } from '../src/platform/workspace-registry';
-import { LabControlGatewayError, makeLabControlGateway } from '../src/platform/control-gateway';
+import { makeLabControlGateway, LabControlGatewayError } from '../src/platform/control-gateway';
+import { authorizeLabCheckpointSnapshot } from '../src/platform/gateway';
 import { makeLabStreamReader } from '../src/platform/stream-read';
 import { makeLabHttpHost } from '../src/platform/host';
 import { makeLabHttpIdentity } from '../src/platform/http-identity';
@@ -202,6 +204,7 @@ describe('checkpoint join through the Lab host (specs/e2ee/snapshot-join.md)', (
             const lateAuth = yield* identity.authenticate(late);
 
             yield* seed({ _tag: 'RevokeDevice', target: early.deviceId });
+            const earlyRevocationLength = view.length;
             while (view.length < 129) yield* seed(flipRole());
 
             const genuine = ok(buildSnapshotArchive(view));
@@ -334,6 +337,28 @@ describe('checkpoint join through the Lab host (specs/e2ee/snapshot-join.md)', (
             expect(JSON.parse(new TextDecoder().decode(revokedBefore.body))).toEqual({
               code: 'e2ee_device_revoked',
             });
+            const earlyPage = yield* Effect.gen(function* () {
+              const source = yield* LedgerJoinSource;
+              return yield* source.readRecords(0, 129);
+            }).pipe(
+              Effect.provide(
+                labJoinSource({ baseUrl: host.baseUrl, genesis: f.anchor, fetch: earlyAuth.fetch })
+              )
+            );
+            expect(earlyPage.records.length).toBe(earlyRevocationLength);
+            expect(earlyPage.tip.length).toBe(earlyRevocationLength);
+            const unboundSnapshotAuth = authorizeLabCheckpointSnapshot({
+              view,
+              authenticatedCredential: { device: f.owner.publicKey, genesis: null },
+              requestGenesis: f.anchor,
+            });
+            expect(Result.isFailure(unboundSnapshotAuth)).toBe(true);
+            if (Result.isFailure(unboundSnapshotAuth)) {
+              expect(unboundSnapshotAuth.failure).toMatchObject({
+                status: 403,
+                code: 'e2ee_unauthorized',
+              });
+            }
             const revokedAfter = yield* get(
               lateAuth.fetch,
               e2eeSnapshotManifestPath(workspace, stateDigest)

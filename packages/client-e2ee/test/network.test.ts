@@ -246,7 +246,7 @@ it('qualifies an approved snapshot through complete history bound to the borrowe
   expect(pages.flatMap((page) => page.recordsHex)).toEqual(['aa', 'bb']);
   expect(seen).toEqual([
     { workspaceId: scope.workspaceId, credential: 'ab'.repeat(32), fromIndex: 0, limit: 129 },
-    { workspaceId: scope.workspaceId, credential: 'ab'.repeat(32), cursor: 'next', limit: 129 },
+    { workspaceId: scope.workspaceId, credential: 'ab'.repeat(32), cursor: 'next' },
   ]);
   switchAccount('account-B');
   expect(Exit.isFailure(await Effect.runPromiseExit(proof))).toBe(true);
@@ -1794,4 +1794,88 @@ it('fails a snapshot read with its refusal, or at all without configured routes'
       )
     )
   ).toMatchObject({ _tag: 'LedgerLogError' });
+});
+
+it('uses the retained nextCursor alone on feed continuation pages and starts fresh after upToDate', async () => {
+  const calls: unknown[] = [];
+  const cp = { length: 2, headHash: '22'.repeat(32) };
+  const { network } = fixture(async (_name, args) => {
+    calls.push(args);
+    if (calls.length === 1)
+      return {
+        ...page(['aa']),
+        checkpoint: cp,
+        startIndex: 0,
+        position: 'pos-1',
+        nextCursor: 'cur-1',
+      };
+    if (calls.length === 2)
+      return {
+        ...page(['bb']),
+        checkpoint: cp,
+        startIndex: 1,
+        position: 'pos-2',
+        nextCursor: null,
+      };
+    return { ...page([]), checkpoint: cp, startIndex: 2, position: 'pos-2', nextCursor: null };
+  });
+  const source = network.ledger('ab'.repeat(32)).source;
+  const first = await Effect.runPromise(source.readAfter('-1'));
+  expect(first.upToDate).toBe(false);
+  expect(first.nextOffset).toBe('pos-1');
+  const second = await Effect.runPromise(source.readAfter(first.nextOffset));
+  expect(second.upToDate).toBe(true);
+  expect(second.nextOffset).toBe('pos-2');
+  await Effect.runPromise(source.readAfter(second.nextOffset));
+  expect(calls).toEqual([
+    { workspaceId: scope.workspaceId, credential: 'ab'.repeat(32), fromIndex: 0, limit: 129 },
+    { workspaceId: scope.workspaceId, credential: 'ab'.repeat(32), cursor: 'cur-1' },
+    { workspaceId: scope.workspaceId, credential: 'ab'.repeat(32), after: 'pos-2', limit: 129 },
+  ]);
+});
+
+it('retains snapshot download budget across retries so failed chunk bytes are never refunded', async () => {
+  const fromHex = (value: string) => new Uint8Array(Buffer.from(value, 'hex'));
+  const manifestBytes = fromHex(snapshotVector.manifestHex);
+  const badChunk = fromHex(snapshotVector.snapshotHex);
+  badChunk[badChunk.length - 1]! ^= 1;
+  const goodChunk = fromHex(snapshotVector.snapshotHex);
+  let chunkCalls = 0;
+  const routes = {
+    origin: 'https://deployment.example',
+    sessionToken: () => Effect.succeed('session'),
+    fetch: (async (input: URL | RequestInfo) => {
+      const path = new URL(String(input)).pathname;
+      if (path.endsWith('/manifest')) {
+        return new Response(manifestBytes, {
+          status: 200,
+          headers: { 'content-length': String(manifestBytes.length) },
+        });
+      }
+      chunkCalls++;
+      const body = chunkCalls === 1 ? badChunk : goodChunk;
+      return new Response(body, {
+        status: 200,
+        headers: { 'content-length': String(body.length) },
+      });
+    }) as typeof globalThis.fetch,
+  };
+  const { network } = fixture(
+    async () => {
+      throw new Error('no RPC');
+    },
+    scope,
+    { snapshotRoutes: routes }
+  );
+  const join = network.ledger('ab'.repeat(32)).join;
+  const first = await Effect.runPromiseExit(
+    join.readSnapshot(digestOf(snapshotVector.stateDigest), snapshotBudget)
+  );
+  expect(Exit.isFailure(first)).toBe(true);
+  expect(chunkCalls).toBe(1);
+  const retry = await Effect.runPromiseExit(
+    join.readSnapshot(digestOf(snapshotVector.stateDigest), snapshotBudget)
+  );
+  expect(Exit.isFailure(retry)).toBe(true);
+  expect(chunkCalls).toBe(1);
 });

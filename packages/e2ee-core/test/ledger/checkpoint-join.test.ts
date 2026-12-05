@@ -14,6 +14,11 @@ import { sqliteLedgerFeedStore, sqliteLedgerPinStore } from '../../src/adapters/
 import { describe, expect, it } from 'vitest';
 import * as Bytes from '../../src/internal/foundation/bytes';
 import {
+  decodeRetainedCbor,
+  encodeRetainedCbor,
+  MAX_RETAINED_STATE_BYTES,
+} from '../../src/internal/foundation/cbor';
+import {
   authenticateBackwardChain,
   joinAnchorOf,
   resolveAdmissionAnchor,
@@ -280,6 +285,143 @@ describe('checkpoint join (formats-v1 §4.7, §7–§8)', () => {
       );
       expect(code(result)).toBe('checkpoint-mismatch');
       expect(budgets).toEqual([]);
+    });
+
+    it('rejoinFromAnchor verifies anchorState head and stateDigest before fetching the snapshot', async () => {
+      const atCheckpoint = Result.getOrThrow(
+        await run(
+          joinFromAnchor({
+            kind: 'checkpoint',
+            genesis,
+            position: 129,
+            checkpointHash: hashOf(129),
+          })
+        )
+      );
+      const anchor = Result.getOrThrow(joinAnchorOf(atCheckpoint.view))!;
+      budgets.length = 0;
+      const wrongHead = await run(rejoinFromAnchor(genesis, { ...anchor, head: hashOf(1) }));
+      expect(code(wrongHead)).toBe('checkpoint-mismatch');
+      expect(budgets).toEqual([]);
+      const wrongDigest = await run(
+        rejoinFromAnchor(genesis, {
+          ...anchor,
+          stateDigest: Result.getOrThrow(Bytes.stateDigest(new Uint8Array(32).fill(0xaa))),
+        })
+      );
+      expect(code(wrongDigest)).toBe('checkpoint-mismatch');
+      expect(budgets).toEqual([]);
+    });
+
+    it('rebuilds from the checkpoint anchor offset instead of genesis (-1) when expected head is newer', async () => {
+      const rejoined = Result.getOrThrow(
+        await run(
+          joinFromAnchor({
+            kind: 'checkpoint',
+            genesis,
+            position: 129,
+            checkpointHash: hashOf(129),
+          })
+        )
+      );
+      const directory = mkdtempSync(joinPath(tmpdir(), 'lody-checkpoint-rebuild-'));
+      const requestedOffsets: string[] = [];
+      try {
+        const scopeLayer = Layer.succeed(WorkspaceScope, { genesis });
+        const stores = Layer.mergeAll(
+          scopeLayer,
+          sqliteLedgerFeedStore({ path: joinPath(directory, 'feed.sqlite'), mode: 'create' }).pipe(
+            Layer.provide(scopeLayer)
+          ),
+          sqliteLedgerPinStore({ path: joinPath(directory, 'pin.sqlite'), mode: 'create' }).pipe(
+            Layer.provide(scopeLayer)
+          )
+        );
+        const feedSource = Layer.succeed(LedgerFeedSource, {
+          readAfter: (offset) => {
+            requestedOffsets.push(offset);
+            return Effect.fail({ _tag: 'LedgerFeedError', code: 'native-unavailable' } as never);
+          },
+        });
+        const outcome = await Effect.runPromise(
+          Effect.result(
+            Effect.scoped(
+              Layer.build(
+                LedgerFeed.layer({
+                  origin: rejoined.origin,
+                  expected: { head: hashOf(129), length: 132 },
+                  budget: { maxRecords: 1000, maxBytes: 8_000_000 },
+                }).pipe(Layer.provide(stores), Layer.provide(feedSource))
+              )
+            )
+          )
+        );
+        expect(Result.isFailure(outcome)).toBe(true);
+        expect(requestedOffsets).toEqual(['at-130']);
+      } finally {
+        rmSync(directory, { recursive: true, force: true });
+      }
+    });
+
+    it('carries the 128-record / 8 MiB first-use suffix budget into LedgerFeed and rejects oversize suffixes before verifying', async () => {
+      const firstUse = Result.getOrThrow(await run(joinFromAnchor({ kind: 'first-use', genesis })));
+      expect(firstUse.suffixBudget).toEqual({ maxRecords: 128, maxBytes: 8 * 1024 * 1024 });
+      const directory = mkdtempSync(joinPath(tmpdir(), 'lody-first-use-suffix-'));
+      try {
+        const scopeLayer = Layer.succeed(WorkspaceScope, { genesis });
+        const stores = Layer.mergeAll(
+          scopeLayer,
+          sqliteLedgerFeedStore({ path: joinPath(directory, 'feed.sqlite'), mode: 'create' }).pipe(
+            Layer.provide(scopeLayer)
+          ),
+          sqliteLedgerPinStore({ path: joinPath(directory, 'pin.sqlite'), mode: 'create' }).pipe(
+            Layer.provide(scopeLayer)
+          )
+        );
+        const feedSource = Layer.succeed(LedgerFeedSource, {
+          readAfter: () => Effect.die('unexpected read'),
+        });
+        const accepted = await Effect.runPromise(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const ctx = yield* Layer.build(
+                LedgerFeed.layer({
+                  origin: firstUse.origin,
+                  expected: { head: firstUse.view.head, length: firstUse.view.length },
+                  budget: { maxRecords: 16384, maxBytes: 32 * 1024 * 1024 },
+                }).pipe(Layer.provide(stores), Layer.provide(feedSource))
+              );
+              const feed = Context.get(ctx, LedgerFeed);
+              return yield* Effect.result(
+                feed.accept(
+                  {
+                    requestOffset: 'at-130',
+                    nextOffset: 'at-259',
+                    records: Array.from({ length: 129 }, () => new Uint8Array([1, 2, 3])),
+                    upToDate: true,
+                  },
+                  { head: hashOf(129), length: 259 }
+                )
+              );
+            })
+          )
+        );
+        expect(code(accepted)).toBe('read-too-large');
+      } finally {
+        rmSync(directory, { recursive: true, force: true });
+      }
+    });
+
+    it('allows retained-state CBOR encoding and decoding above 64 MiB under an explicit budget', () => {
+      const over64MiB = new Uint8Array(MAX_RETAINED_STATE_BYTES + 1);
+      expect(Result.isFailure(encodeRetainedCbor([over64MiB]))).toBe(true);
+      const largeBudget = MAX_RETAINED_STATE_BYTES + 1024;
+      const encoded = Result.getOrThrow(encodeRetainedCbor([over64MiB], largeBudget));
+      expect(Result.isFailure(decodeRetainedCbor(encoded))).toBe(true);
+      const decoded = Result.getOrThrow(decodeRetainedCbor(encoded, encoded.byteLength));
+      expect(Array.isArray(decoded) && (decoded[0] as Uint8Array).byteLength).toBe(
+        MAX_RETAINED_STATE_BYTES + 1
+      );
     });
   });
 });

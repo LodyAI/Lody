@@ -26,7 +26,7 @@ export function captureHistoryPages(source: unknown) {
           value === null ||
           !('recordsHex' in value) ||
           !Array.isArray(value.recordsHex) ||
-          value.recordsHex.length > 64
+          value.recordsHex.length > 129
         )
           throw fail('invalid-input');
         for (const record of value.recordsHex) {
@@ -55,7 +55,7 @@ export function captureHistoryPages(source: unknown) {
                     .regex(/^(?:[0-9a-f]{2})+$/)
                     .max(32768)
                 )
-                .max(64),
+                .max(129),
               position: z.string().min(1).max(1024),
               nextCursor: z.string().min(1).max(4096).nullable(),
             })

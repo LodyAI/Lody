@@ -1,6 +1,11 @@
 import { Data, Effect, Result } from 'effect';
 import { Bytes } from '@lody/e2ee-core';
 import type { LedgerView } from '@lody/e2ee-core';
+import {
+  decodeRecord,
+  deviceByTransportKey,
+  historicalContentIdentity,
+} from '@lody/e2ee-core/protocol';
 import type { LabCredential } from './credentials';
 import { authorizeLabStream } from './gateway';
 import { makeLabOperations } from './operation-scope';
@@ -150,8 +155,113 @@ export function makeLabStreamReader(input: {
                   })
                 );
                 yield* Effect.try({ try: guard, catch: () => refuse(503) });
+                return view;
               });
-            yield* authorize();
+            const authorizedView = yield* authorize();
+            const isHistoricalControlRead = (() => {
+              if (captured.stream !== 'control' || captured.sub !== undefined) return null;
+              const state = authorizedView.inspectState();
+              const active = deviceByTransportKey(state, captured.device);
+              if (
+                active &&
+                state.members.has(Buffer.from(active.membershipId.toBytes()).toString('hex'))
+              )
+                return null;
+              const identity = historicalContentIdentity(authorizedView, captured.device);
+              return Result.isSuccess(identity) ? identity.success : null;
+            })();
+            if (isHistoricalControlRead !== null) {
+              const offsetParam = new URLSearchParams(captured.query).get('offset');
+              let startByte = 0;
+              if (offsetParam !== null && offsetParam !== '-1') {
+                if (!/^[0-9]{20}$/.test(offsetParam)) return yield* refuse(400);
+                startByte = Number(offsetParam);
+              }
+              const truncated = yield* Effect.uninterruptible(
+                Effect.tryPromise({
+                  try: async () => {
+                    guard();
+                    const chunks: Uint8Array[] = [];
+                    let totalBytes = 0;
+                    let nextOffset = '-1';
+                    for (let page = 0; page < 4096; page++) {
+                      const response = await transport(
+                        `${source}/ds/${org}/control?offset=${encodeURIComponent(nextOffset)}`,
+                        {
+                          method: 'GET',
+                          redirect: 'manual',
+                          signal: operations.signal,
+                          headers: { accept: '*/*' },
+                        }
+                      );
+                      if (response.status !== 200) {
+                        await response.body?.cancel();
+                        throw refuse(502);
+                      }
+                      const body = response.body
+                        ? await readBoundedBody(response.body, maxBytes - totalBytes)
+                        : new Uint8Array();
+                      if (body === undefined) throw refuse(413);
+                      totalBytes += body.length;
+                      if (body.length > 0) chunks.push(body);
+                      const headerOffset = response.headers.get('stream-next-offset');
+                      if (response.headers.get('stream-up-to-date') === 'true') break;
+                      if (!headerOffset || headerOffset === nextOffset) throw refuse(502);
+                      nextOffset = headerOffset;
+                    }
+                    const full = Buffer.concat(chunks);
+                    const boundaries = new Set<number>([0]);
+                    let cursor = 0;
+                    let cutoffOffset: number | null = null;
+                    while (cursor + 4 <= full.length) {
+                      const len = full.readUInt32BE(cursor);
+                      const end = cursor + 4 + len;
+                      if (end > full.length) throw refuse(502);
+                      const decoded = decodeRecord(full.subarray(cursor + 4, end));
+                      if (Result.isFailure(decoded)) throw refuse(502);
+                      cursor = end;
+                      boundaries.add(cursor);
+                      const body = decoded.success.body;
+                      if (body.type === 'ordinary') {
+                        const op = body.operation;
+                        const invalidated =
+                          ((op.type === 'revokeDevice' ||
+                            op.type === 'revokeDeviceAndPublishEpoch') &&
+                            op.target.equals(isHistoricalControlRead.deviceId)) ||
+                          (op.type === 'admitDevice' &&
+                            op.replaces?.equals(isHistoricalControlRead.deviceId) === true) ||
+                          ((op.type === 'removeMember' ||
+                            op.type === 'removeMemberAndPublishEpoch') &&
+                            op.membershipId.equals(isHistoricalControlRead.memberInstance));
+                        if (invalidated) {
+                          cutoffOffset = cursor;
+                          break;
+                        }
+                      }
+                    }
+                    if (cutoffOffset === null) throw refuse(403);
+                    const cutoffToken = String(cutoffOffset).padStart(20, '0');
+                    const headers: Array<readonly [string, string]> = [
+                      ['content-type', 'application/octet-stream'],
+                      ['stream-next-offset', cutoffToken],
+                      ['stream-up-to-date', 'true'],
+                    ];
+                    if (captured.method === 'HEAD' || startByte >= cutoffOffset) {
+                      return new LabStreamReply({ status: 200, headers, body: new Uint8Array() });
+                    }
+                    if (!boundaries.has(startByte)) throw refuse(400);
+                    return new LabStreamReply({
+                      status: 200,
+                      headers,
+                      body: new Uint8Array(full.subarray(startByte, cutoffOffset)),
+                    });
+                  },
+                  catch: (error) => (error instanceof LabStreamReadError ? error : refuse(502)),
+                })
+              );
+              yield* authorize();
+              return truncated;
+            }
             const url = `${source}/ds/${org}/${captured.stream}${captured.sub ? '/' + captured.sub : ''}${captured.snapshotOffset !== undefined ? '/' + encodeURIComponent(captured.snapshotOffset) : ''}${captured.query ? '?' + captured.query : ''}`;
             const result = yield* Effect.uninterruptible(
               Effect.tryPromise({
@@ -232,7 +342,18 @@ export function makeLabStreamReader(input: {
             );
             // A role/kind change while transport settles cannot deliver a late authorized
             // payload. These checks do not turn remote headers into a trusted endpoint.
-            yield* authorize();
+            const afterView = yield* authorize();
+            if (captured.stream === 'control' && captured.sub === undefined) {
+              const afterState = afterView.inspectState();
+              const afterActive = deviceByTransportKey(afterState, captured.device);
+              if (
+                !afterActive ||
+                !afterState.members.has(
+                  Buffer.from(afterActive.membershipId.toBytes()).toString('hex')
+                )
+              )
+                return yield* refuse(403);
+            }
             return result;
           })
         ),

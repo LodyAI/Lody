@@ -1,6 +1,7 @@
 import { Effect, Result } from 'effect';
 import * as Bytes from '../foundation/bytes';
 import { LedgerJoinSource } from '../../services/ledger';
+import type { LedgerLogError } from '../../services/errors';
 import { LedgerError } from './errors';
 import { decodeRecord, hashRecordBytes } from './records';
 import { extendLedger, verifyLedger, type LedgerView } from './replay';
@@ -19,8 +20,14 @@ export interface LedgerJoin {
   readonly origin: Extract<LedgerFeedOrigin, { kind: 'genesis' | 'checkpoint' }>;
   /** The verified view: at the anchor, or at the admission record for an `admission` anchor. */
   readonly view: LedgerView;
+  /** Mandatory suffix limit for unauthenticated first-use joins (128 records / 8 MiB). */
+  readonly suffixBudget?: { readonly maxRecords: number; readonly maxBytes: number };
 }
 
+const FIRST_USE_SUFFIX_BUDGET = Object.freeze({
+  maxRecords: 128,
+  maxBytes: 8 * 1024 * 1024,
+});
 const fail = (code: LedgerError['code']) => Effect.fail(new LedgerError({ code }));
 const latestCheckpoint = (length: number) => Math.floor((length - 1) / 129) * 129;
 
@@ -41,7 +48,10 @@ const readExact = Effect.fnUntraced(function* (fromIndex: number, count: number)
   return { records, nextOffset };
 });
 
-const genesisJoin = Effect.fnUntraced(function* (genesis: Bytes.GenesisHash) {
+const genesisJoin = Effect.fnUntraced(function* (
+  genesis: Bytes.GenesisHash,
+  suffixBudget?: { readonly maxRecords: number; readonly maxBytes: number }
+) {
   const { records, nextOffset } = yield* readExact(0, 1);
   const record = records[0]!;
   const view = yield* Effect.fromResult(
@@ -52,7 +62,15 @@ const genesisJoin = Effect.fnUntraced(function* (genesis: Bytes.GenesisHash) {
     })
   );
   void nextOffset;
-  return { origin: { kind: 'genesis' as const, record }, view };
+  return {
+    origin: {
+      kind: 'genesis' as const,
+      record,
+      ...(suffixBudget ? { suffixBudget } : {}),
+    },
+    view,
+    ...(suffixBudget ? { suffixBudget } : {}),
+  };
 });
 
 const checkpointJoin = Effect.fnUntraced(function* (input: {
@@ -61,13 +79,25 @@ const checkpointJoin = Effect.fnUntraced(function* (input: {
   readonly checkpointHash?: Bytes.RecordHash | undefined;
   readonly anchorState?: JoinAnchorState | undefined;
   readonly budget: number;
+  readonly suffixBudget?: { readonly maxRecords: number; readonly maxBytes: number };
 }) {
   const { records, nextOffset } = yield* readExact(input.position, 1);
   const checkpointRecord = records[0]!;
   const body = (yield* Effect.fromResult(decodeRecord(checkpointRecord))).body;
-  if (body.type !== 'ordinary' || body.operation.type !== 'checkpoint')
+  if (
+    body.type !== 'ordinary' ||
+    body.operation.type !== 'checkpoint' ||
+    body.operation.parentPosition !== input.position - 1
+  )
     return yield* fail('checkpoint-mismatch');
   if (input.checkpointHash && !hashRecordBytes(checkpointRecord).equals(input.checkpointHash))
+    return yield* fail('checkpoint-mismatch');
+  if (
+    input.anchorState &&
+    (input.anchorState.position !== input.position - 1 ||
+      !input.anchorState.head.equals(body.previousHash) ||
+      !input.anchorState.stateDigest.equals(body.operation.stateDigest))
+  )
     return yield* fail('checkpoint-mismatch');
   const snapshot = yield* (yield* LedgerJoinSource).readSnapshot(
     body.operation.stateDigest,
@@ -84,8 +114,16 @@ const checkpointJoin = Effect.fnUntraced(function* (input: {
   };
   const view = yield* Effect.fromResult(verifyCheckpointJoin(join));
   return {
-    origin: { kind: 'checkpoint' as const, checkpoint: { join, offset: nextOffset } },
+    origin: {
+      kind: 'checkpoint' as const,
+      checkpoint: {
+        join,
+        offset: nextOffset,
+        ...(input.suffixBudget ? { suffixBudget: input.suffixBudget } : {}),
+      },
+    },
     view,
+    ...(input.suffixBudget ? { suffixBudget: input.suffixBudget } : {}),
   };
 });
 
@@ -106,7 +144,7 @@ const checkpointJoin = Effect.fnUntraced(function* (input: {
 export const joinFromAnchor = Effect.fn('@lody/e2ee-core/LedgerJoin.joinFromAnchor')(function* (
   anchor: JoinAnchor,
   options: { readonly admissionPositionHint?: number } = {}
-) {
+): Effect.fn.Return<LedgerJoin, LedgerError | LedgerLogError, LedgerJoinSource> {
   const genesis = yield* Effect.fromResult(
     Result.mapError(
       Bytes.genesisHash(anchor.genesis.toBytes()),
@@ -131,11 +169,13 @@ export const joinFromAnchor = Effect.fn('@lody/e2ee-core/LedgerJoin.joinFromAnch
       const { tip } = yield* source.readRecords(0, 1);
       if (!Number.isSafeInteger(tip.length) || tip.length < 1) return yield* fail('wrong-parent');
       const position = latestCheckpoint(tip.length);
-      if (position === 0) return (yield* genesisJoin(genesis)) satisfies LedgerJoin;
+      if (position === 0)
+        return (yield* genesisJoin(genesis, FIRST_USE_SUFFIX_BUDGET)) satisfies LedgerJoin;
       return (yield* checkpointJoin({
         genesis,
         position,
         budget: EMAIL_FIRST_USE_SNAPSHOT_BUDGET_BYTES,
+        suffixBudget: FIRST_USE_SUFFIX_BUDGET,
       })) satisfies LedgerJoin;
     }
     case 'admission': {
@@ -143,7 +183,7 @@ export const joinFromAnchor = Effect.fn('@lody/e2ee-core/LedgerJoin.joinFromAnch
       if (hint === undefined || !Number.isSafeInteger(hint) || hint < 1)
         return yield* fail('canonical');
       const start = latestCheckpoint(hint);
-      const { records } = yield* readExact(start, hint - start + 1);
+      const { records, nextOffset } = yield* readExact(start, hint - start + 1);
       const resolved = yield* Effect.fromResult(
         resolveAdmissionAnchor({ admissionRecordHash: anchor.admissionRecordHash, start, records })
       );
@@ -162,7 +202,17 @@ export const joinFromAnchor = Effect.fn('@lody/e2ee-core/LedgerJoin.joinFromAnch
           length: hint + 1,
         })
       );
-      return { origin: joined.origin, view } satisfies LedgerJoin;
+      const origin: LedgerJoin['origin'] =
+        joined.origin.kind === 'checkpoint' && resolved.suffix.length > 0
+          ? {
+              kind: 'checkpoint',
+              checkpoint: {
+                ...joined.origin.checkpoint,
+                suffix: { records: resolved.suffix, offset: nextOffset },
+              },
+            }
+          : joined.origin;
+      return { origin, view } satisfies LedgerJoin;
     }
   }
 });
