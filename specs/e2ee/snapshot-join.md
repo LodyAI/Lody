@@ -84,8 +84,8 @@ position-based ledger paging, aligned with [formats-v1 §7.2](formats-v1.md#72-c
   - **When `p == 0` (genesis anchor):** Position `0` is the genesis record (never
     a `tag 13` checkpoint and has no `stateDigest`). The joining device fetches
     index `0` via `history` (`fromIndex = 0`), verifies the genesis record against
-    its pinned `genesisHash`, and replays forward from index `1` — no
-    `snapshotManifest` or `snapshotChunk` fetch is needed.
+    its pinned `genesisHash`, and replays forward from index `1` — no snapshot
+    manifest or chunk fetch is needed.
   - **When `p > 0` (checkpoint anchor, `p = 129 * k`, `k >= 1`):** For machine
     pairing and link invitations, the joining device reads index `p` via `history`
     (`fromIndex = p`), verifies `recordHash == checkpointHash`, and extracts
@@ -98,9 +98,9 @@ position-based ledger paging, aligned with [formats-v1 §7.2](formats-v1.md#72-c
     when `p == 0`), and computes the download budget using the unified position
     `p = parentPosition + 1 = checkpointPosition` as `B = (p + 1) * 4,096 B`.
 
-### `cloud-api` DTO shapes (`packages/cloud-api`)
+### `cloud-api` contract (`packages/cloud-api`)
 
-1. **Position-based ledger paging (`e2eeWorkspaces.history`):** Extend
+1. **Position-based ledger paging (`e2eeWorkspaces.history`, unchanged RPC):** Extend
    `E2eeWorkspaceHistoryRequest` with:
    ```ts
    fromIndex?: number; // zero-based non-negative safe integer; mutually exclusive with cursor and after
@@ -109,6 +109,10 @@ position-based ledger paging, aligned with [formats-v1 §7.2](formats-v1.md#72-c
    - The server returns contiguous raw records starting at `startIndex === fromIndex`,
      spanning archived cold segments and the hot segment transparently, capped at
      `<= 8 MiB` (`8,388,608 B`) per page.
+   - **Default revocation cutoff in new paging mode:** A new-mode request from a
+     revoked device credential is cut off at the device's first invalidating
+     record **by default**, ending paging with a terminal `nextCursor = null`.
+     There is **no** extra opt-in field in the contract (no `allowTruncated`).
    - **Backward compatibility & rollout order for legacy clients (`#3802`):**
      Ship the new paged, resumable history readers across mobile, desktop, and
      recovery **first** (Phase 5 lifting both the 64-record page cap and the
@@ -134,66 +138,52 @@ position-based ledger paging, aligned with [formats-v1 §7.2](formats-v1.md#72-c
      at `p == 0`, and exact checkpoint cadence **for `p > 0`** (`p % 129 === 0`
      iff `tag 13`, per [formats-v1 §4.7](formats-v1.md#47-tag-13-checkpoint)).
 
-2. **Snapshot manifest (`e2eeWorkspaces.snapshotManifest`):**
-   ```ts
-   export type E2eeSnapshotManifestRequest = {
-     workspaceId: string;
-     /** 64 lowercase hex chars (32 B stateDigest from the tag 13 checkpoint record). */
-     stateDigest: string;
-     cliToken?: string;
-     credential?: string;
-   };
+2. **Snapshot routes (streamed HTTP, not RPC actions):**
+   Snapshot manifests and chunks are served over streamed HTTP `GET` routes
+   rather than Convex RPC actions, because Convex buffers, decompresses, and
+   parses an entire action response before handing it to the client, preventing
+   the client from enforcing its download budget while reading.
+   - **Manifest route:**
+     `GET {httpOrigin}/e2ee/workspaces/{workspaceId}/snapshots/{stateDigest}/manifest`
+     → raw canonical CBOR `SnapshotManifestV7` bytes.
+   - **Chunk route:**
+     `GET {httpOrigin}/e2ee/workspaces/{workspaceId}/snapshots/{stateDigest}/chunks/{chunkIndex}`
+     → raw chunk bytes, at most `2,097,152 B` (`E2EE_SNAPSHOT_CHUNK_MAX_BYTES`).
+   - **Path encoding & immutability:** Path segments are URI-encoded;
+     `stateDigest` is `64` lowercase hex characters from the `tag 13` checkpoint
+     record; `chunkIndex` is a zero-based non-negative integer
+     (`0 <= chunkIndex < totalChunks`). Both resources are content-addressed and
+     immutable.
+   - **Authentication headers:**
+     - `Authorization: Bearer <account session token>` (active member account session);
+     - `x-lody-e2ee-credential` (bound device credential, same semantics as RPC `credential`);
+     - `x-lody-cli-token` (CLI token, same semantics as RPC `cliToken`).
+     *(Browser clients require CORS allowance for `GET` and these auth headers.)*
+   - **Responses:**
+     - `200`: `Content-Type: application/octet-stream`, raw uncompressed bytes
+       with an exact `Content-Length` header and **no** `Content-Encoding`
+       (compression is forbidden so wire bytes match the client's byte budget).
+     - `404`: snapshot manifest or chunk is not stored.
+     - Other refusals (e.g. `401`, `403`): `Content-Type: application/json` body
+       `{ "code": string }` (for example, `{ "code": "e2ee_device_revoked" }`).
 
-   export type E2eeSnapshotManifestReply = {
-     workspaceId: string;
-     genesisHash: string;         // 64 lowercase hex chars
-     stateDigest: string;         // 64 lowercase hex chars (untrusted echo; verify against SnapshotManifestV7[1])
-     checkpointPosition: number;  // 129 * k (k >= 1); untrusted locator hint (verify against SnapshotV7[3] + 1)
-     /** Canonical CBOR SnapshotManifestV7 bytes, lowercase hex. */
-     manifestHex: string;
-   } | null;
-   ```
-
-3. **Snapshot chunk (`e2eeWorkspaces.snapshotChunk`):**
-   ```ts
-   export type E2eeSnapshotChunkRequest = {
-     workspaceId: string;
-     /** 64 lowercase hex chars (32 B stateDigest). */
-     stateDigest: string;
-     /** Zero-based chunk index (0 <= chunkIndex < totalChunks). */
-     chunkIndex: number;
-     cliToken?: string;
-     credential?: string;
-   };
-
-   export type E2eeSnapshotChunkReply = {
-     workspaceId: string;
-     stateDigest: string;         // 64 lowercase hex chars
-     chunkIndex: number;
-     totalChunks: number;         // untrusted hint; verify against SnapshotManifestV7
-     /** Standard RFC 4648 base64 of raw chunk bytes (<= 2,097,152 B). */
-     chunkBase64: string;
-   } | null;
-   ```
-   *(Encoding trade-off: `manifestHex` uses lowercase hex consistent with `recordsHex`
-   and `frameHex` because manifests are tiny — `<= 576 B` under the email budget;
-   `chunkBase64` uses standard RFC 4648 base64 instead of hex to cut 2 MiB chunk
-   wire overhead from 4.0 MiB to ~2.80 MiB while staying on the same `cloud-api`
-   RPC transport.)*
-
-4. **Client verification sequence (aligned with `formats-v1` §7.2):**
-   - **Streaming & pre-decode bounds:** Enforce cumulative byte limits **during
-     transport receive, decompression, and JSON/field parsing** (never buffering
-     an unbounded response before checking), and cap encoded field lengths
-     **before** decoding:
-     - `manifestHex`: at most `2 * (64 + ceil(B / 2,097,152) * 32)` hex chars
-       (**`<= 1,152` hex chars** under the `32 MiB` email budget).
-     - `chunkBase64`: at most `4 * ceil(expectedChunkBytes / 3)` base64 chars.
-   - Fetch `snapshotManifest`, enforce the receive/pre-decode limits above, check
-     `snapshotVersion` (`> 7 -> upgrade-required` halt), and require
+3. **Client streaming read and verification sequence (aligned with `formats-v1` §7.2):**
+   - **Pre-body and streaming bounds:** Before reading the response body, the
+     client MUST refuse a missing, malformed, or over-budget `Content-Length`
+     (including a manifest `Content-Length` exceeding
+     `64 + ceil(B / 2,097,152) * 32` raw bytes — **`<= 576 B`** under the
+     `32 MiB` email budget — or a chunk `Content-Length` exceeding
+     `2,097,152 B` / expected chunk size). While streaming the body, the client
+     charges every received byte against the cumulative download budget (never
+     refunded on rejection or retry), **aborts immediately** as soon as received
+     bytes exceed either the declared `Content-Length` or the remaining download
+     budget, and refuses any truncated/short body whose final length is less than
+     `Content-Length`.
+   - Fetch the manifest route, enforce the pre-body and streaming bounds above,
+     check `snapshotVersion` (`> 7 -> upgrade-required` halt), and require
      `SnapshotManifestV7[1] == expectedStateDigest` and `0 < totalBytes <= B`.
-   - Fetch `snapshotChunk` for `chunkIndex = 0 .. totalChunks - 1` (resumably),
-     enforcing the receive/pre-decode base64 limit, exact decoded byte length, and
+   - Fetch the chunk route for `chunkIndex = 0 .. totalChunks - 1` (resumably),
+     enforcing the pre-body and streaming bounds, exact byte length, and
      `chunkDigest[chunkIndex]` per `formats-v1` §7.2 before retaining each chunk.
    - Reassemble `snapshotBytes`, decode `SnapshotV7`, verify all §7.1 invariants
      and recomputed `stateDigest == expectedStateDigest`, and only then atomically
@@ -201,7 +191,7 @@ position-based ledger paging, aligned with [formats-v1 §7.2](formats-v1.md#72-c
 
 ### Read authorization
 
-| Caller | `history` (`fromIndex`) | `snapshotManifest` / `snapshotChunk` | Rationale |
+| Caller | `history` (`fromIndex`) | Snapshot HTTP routes (`manifest` / `chunks`) | Rationale |
 | --- | --- | --- | --- |
 | **Active workspace member** (account session) & **active bound device** (`kind = 0` personal, `kind = 1` machine, via `credential` / `cliToken`) | Allowed | Allowed | Standard workspace participants catching up or joining an admitted device. |
 | **Revoked historically bound device** (two-step verified, below) | Allowed **up to & including** its first invalidating record | Allowed **only for checkpoints strictly before** its first invalidating record | Narrow, time-bounded control-plane read so the device can verify its own removal without learning post-revocation members, roles, or `machineId`s. |
@@ -281,7 +271,7 @@ position-based ledger paging, aligned with [formats-v1 §7.2](formats-v1.md#72-c
       `nextCursor = null` once position `150` is returned) and MUST NOT receive
       an upgrade-required error. `cursor`, `after`, `fromIndex`, and batch reads
       all enforce this exact boundary.
-    - **`snapshotManifest` / `snapshotChunk`:** Restricted to checkpoints
+    - **Snapshot HTTP routes (`manifest` / `chunks`):** Restricted to checkpoints
       **strictly before** that first invalidating record (`checkpointPosition < invalidationPosition`).
     - Members, roles, and `machineId`s added after that invalidating record are
       never readable via the revoked device credential.

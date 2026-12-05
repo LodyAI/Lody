@@ -33,77 +33,48 @@ Translation: current
 
 - **备选 A（仅按 `checkpointPosition`）：** 查询键简单，但把对象寻址耦合到位置定位信息而非 `tag 13` 检查点记录承诺的密码学摘要，也不利于不可变缓存。
 - **备选 B（按 `stateDigest`——推荐）：** 客户端以 `(workspaceId, stateDigest)`（`64` 位小写 hex）读取 manifest 与各个分块。*理由：* 与提案的内容寻址模型一致，在重试与热段推进期间唯一标识不可变归档快照，便于对象存储安全缓存，且未来切换快照传输格式时无需变更查询键。
-  - **`p == 0`（创世锚点）：** 位置 `0` 是创世记录（不是 `tag 13` 检查点，也没有 `stateDigest`）。加入设备经 `history`（`fromIndex = 0`）读取索引 `0`，对照固定 `genesisHash` 核验创世记录，然后从位置 `1` 继续重放，不需要拉取 `snapshotManifest` 或 `snapshotChunk`。
+  - **`p == 0`（创世锚点）：** 位置 `0` 是创世记录（不是 `tag 13` 检查点，也没有 `stateDigest`）。加入设备经 `history`（`fromIndex = 0`）读取索引 `0`，对照固定 `genesisHash` 核验创世记录，然后从位置 `1` 继续重放，不需要拉取快照清单或分块。
   - **`p > 0`（检查点锚点，`p = 129 * k`，`k >= 1`）：** 机器配对与链接邀请通过 `history`（`fromIndex = p`）读取 `tag 13` 检查点记录，核验 `recordHash == checkpointHash` 后取出 `stateDigest`。**账号配对**的批准 MAC 只认证 `(genesis, admissionRecordHash)`、不含检查点：客户端把服务端给出的定位提示仅当作不可信索引，先用 MAC 固定的 `admissionRecordHash` 核对准入原件，再沿 `previousHash` 严格回溯至最近的 `tag 13` 检查点（或位置 `0` 创世记录），采用该记录的 `stateDigest`（`p == 0` 则从创世重放），并统一按 `p = parentPosition + 1 = checkpointPosition` 以 `B = (p + 1) * 4,096 B` 计算下载预算。
 
-### `cloud-api` DTO 形状（`packages/cloud-api`）
+### `cloud-api` 契约（`packages/cloud-api`）
 
-1. **按位置分页读取账本（`e2eeWorkspaces.history`）：** 在 `E2eeWorkspaceHistoryRequest` 中新增：
+1. **按位置分页读取账本（`e2eeWorkspaces.history`，RPC 不变）：** 在 `E2eeWorkspaceHistoryRequest` 中新增：
    ```ts
    fromIndex?: number; // 从 0 开始的非负安全整数；与 cursor、after 互斥
    limit?: number;     // 可选条数上限（1..129），仍受单页 8 MiB 字节上限约束
    ```
    - 服务端返回从 `startIndex === fromIndex` 开始的连续原始记录，透明跨越冷归档段与热段，单页不超过 `8 MiB`（`8,388,608 B`）。
+   - **新分页模式下已撤销设备的默认截止：** 在新分页模式下，已撤销设备凭据默认按其首条失效记录截止，并以终态 `nextCursor = null` 结束分页；契约中**没有**额外开关字段（无 `allowTruncated`）。
    - **旧客户端（`#3802`）兼容与上线顺序：** **先发布**支持新分页与续跑的读取器（第 5 阶段同步更新移动端、桌面端与恢复路径的页长与 16,384 总长度校验）。旧客户端共存期间：
      - **续页分页模式继承：** 第一页返回的 `nextCursor` 必须自带并继承第一页的分页模式（新版 vs 旧版），使仅携带 `cursor` 的续页请求不会被误判成旧版请求；同时要求新版读取器在**每次续页与续跑请求**中都显式发送 `limit`。
      - 仅当请求既未显式传 `fromIndex`/`limit`、也未携带新版模式 `cursor` 时，才按旧版每页最多返回 **64 条记录**。
      - **旧版容量按本轮可读历史长度判断**（而非工作区总长度，见下方统一可读范围）：若调用方本轮可读的历史长度超出旧客户端能力范围（`> 16,384` 条或超过 `32 MiB`），服务端必须明确返回**需要升级**错误，绝不返回截短的假链头。
    - `E2eeWorkspaceHistoryPage` 字段不变（`workspaceId`、`genesisHash`、`checkpoint`、`startIndex`、`recordsHex`、`position`、`nextCursor`）。注意记录索引为 `p = startIndex + i`（分页 DTO 中的 `position` 字段是不透明续跑游标，不是数字索引）。客户端仍须校验 `startIndex == expectedNextPosition`、`previousHash == expectedHead`、位置 `0` 为创世记录，以及仅在 **`p > 0`** 时执行检查点节奏校验（`p % 129 === 0` 当且仅当 `tag 13`，见 [formats-v1 §4.7](formats-v1.zh.md#47-tag-13checkpoint)）。
 
-2. **快照清单（`e2eeWorkspaces.snapshotManifest`）：**
-   ```ts
-   export type E2eeSnapshotManifestRequest = {
-     workspaceId: string;
-     /** 64 位小写 hex（来自 tag 13 检查点记录的 32 B stateDigest）。 */
-     stateDigest: string;
-     cliToken?: string;
-     credential?: string;
-   };
+2. **快照读取路由（流式 HTTP，不走 Convex action RPC）：**
+   快照清单与分块改由流式 HTTP `GET` 路由提供，而不使用 Convex action：因为 Convex 会把整个响应收完、解压并解析之后才交给客户端，导致下载预算无法在读取过程中实时生效。
+   - **清单路径：** `GET {httpOrigin}/e2ee/workspaces/{workspaceId}/snapshots/{stateDigest}/manifest` → 原始规范 CBOR `SnapshotManifestV7` 字节。
+   - **分块路径：** `GET {httpOrigin}/e2ee/workspaces/{workspaceId}/snapshots/{stateDigest}/chunks/{chunkIndex}` → 原始分块字节，单块不超过 `2,097,152 B`（`E2EE_SNAPSHOT_CHUNK_MAX_BYTES`）。
+   - **路径编码与不可变性：** 路径分段经 URI 编码；`stateDigest` 为 `tag 13` 检查点记录中的 `64` 位小写 hex；`chunkIndex` 为从 `0` 开始的非负整数（`0 <= chunkIndex < totalChunks`）。两类资源均按内容寻址且不可变。
+   - **认证头：**
+     - `Authorization: Bearer <account session token>`（活跃成员账号会话）；
+     - `x-lody-e2ee-credential`（已绑定设备凭据，语义同 RPC 的 `credential`）；
+     - `x-lody-cli-token`（CLI 令牌，语义同 RPC 的 `cliToken`）。
+     *（浏览器端需对 `GET` 与上述认证头配置 CORS。）*
+   - **响应格式：**
+     - `200`：`Content-Type: application/octet-stream`，返回未压缩的原始字节，必须带准确的 `Content-Length`，且**不得压缩**（无 `Content-Encoding`，确保传输字节与客户端预算一致）。
+     - `404`：对应快照清单或分块未存储。
+     - 其他拒绝（如 `401`、`403`）：`Content-Type: application/json`，返回 `{ "code": string }`（例如 `{ "code": "e2ee_device_revoked" }`）。
 
-   export type E2eeSnapshotManifestReply = {
-     workspaceId: string;
-     genesisHash: string;         // 64 位小写 hex
-     stateDigest: string;         // 64 位小写 hex（非信任回显；须对照 SnapshotManifestV7[1] 核验）
-     checkpointPosition: number;  // 129 * k（k >= 1）；非信任定位提示（须对照 SnapshotV7[3] + 1 核验）
-     /** 规范 CBOR SnapshotManifestV7 字节，小写 hex。 */
-     manifestHex: string;
-   } | null;
-   ```
-
-3. **快照分块（`e2eeWorkspaces.snapshotChunk`）：**
-   ```ts
-   export type E2eeSnapshotChunkRequest = {
-     workspaceId: string;
-     /** 64 位小写 hex（32 B stateDigest）。 */
-     stateDigest: string;
-     /** 从 0 开始的分块索引（0 <= chunkIndex < totalChunks）。 */
-     chunkIndex: number;
-     cliToken?: string;
-     credential?: string;
-   };
-
-   export type E2eeSnapshotChunkReply = {
-     workspaceId: string;
-     stateDigest: string;         // 64 位小写 hex
-     chunkIndex: number;
-     totalChunks: number;         // 非信任提示；须对照 SnapshotManifestV7 核验
-     /** 原始分块字节（<= 2,097,152 B）的标准 RFC 4648 base64。 */
-     chunkBase64: string;
-   } | null;
-   ```
-   *（编码取舍：`manifestHex` 沿用小写 hex 与 `recordsHex`/`frameHex` 一致，因清单体积很小——邮件预算下 `<= 576 B`；`chunkBase64` 采用标准 RFC 4648 base64 而非 hex，可将 2 MiB 分块的传输开销从 4.0 MiB 降至约 2.80 MiB，同时继续复用同一套 `cloud-api` RPC 通道。）*
-
-4. **客户端核验流程（与 `formats-v1` §7.2 一致）：**
-   - **流式接收与解码前限长：** 在接收、解压与 JSON/字段解析过程中按累计字节实时设上限（绝不等无界响应全部收完才拒绝），并在解码**之前**先限制编码字段长度：
-     - `manifestHex`：最多 `2 * (64 + ceil(B / 2,097,152) * 32)` 个 hex 字符（`32 MiB` 邮件预算下最多 **`1,152` 个 hex 字符**）。
-     - `chunkBase64`：最多 `4 * ceil(预期分块字节数 / 3)` 个 base64 字符。
-   - 先拉取 `snapshotManifest`，执行上述接收与解码前限长，检查 `snapshotVersion`（`> 7` 立即 `upgrade-required` 停机），并要求 `SnapshotManifestV7[1] == expectedStateDigest` 且 `0 < totalBytes <= B`。
-   - 按 `chunkIndex = 0 .. totalChunks - 1` 分块拉取 `snapshotChunk`（可续跑），执行上述接收与 base64 解码前限长，按 `formats-v1` §7.2 核验每块的精确解码字节长度与 `chunkDigest[chunkIndex]` 后再保留。
+3. **客户端流式读取与核验流程（与 `formats-v1` §7.2 一致）：**
+   - **读取前与流式限长：** 读取响应体之前，客户端若发现 `Content-Length` 缺失、格式非法或超出预算（清单不得超过 `64 + ceil(B / 2,097,152) * 32` 原始字节——`32 MiB` 邮件预算下 **`<= 576 B`**；分块不得超过 `2,097,152 B` 及预期分块大小），必须立即拒绝。流式读取响应体时，每收到字节即计入累计下载预算（被拒或重试不退还），一旦已收字节**超出剩余下载预算或超出声明的 `Content-Length`**，立即中止读取；最终收到的字节少于 `Content-Length` 时同样拒绝。
+   - 先请求清单路径，执行上述读取前与流式限长，检查 `snapshotVersion`（`> 7` 立即 `upgrade-required` 停机），并要求 `SnapshotManifestV7[1] == expectedStateDigest` 且 `0 < totalBytes <= B`。
+   - 按 `chunkIndex = 0 .. totalChunks - 1` 请求分块路径（可续跑），执行上述读取前与流式限长，按 `formats-v1` §7.2 核验每块的精确字节长度与 `chunkDigest[chunkIndex]` 后再保留。
    - 拼接 `snapshotBytes`、解码 `SnapshotV7`、验证 §7.1 全部不变量并确认重算的 `stateDigest == expectedStateDigest`，之后才原子替换本地快照与加入锚点。
 
 ### 读权限
 
-| 调用方 | `history`（`fromIndex`） | `snapshotManifest` / `snapshotChunk` | 理由 |
+| 调用方 | `history`（`fromIndex`） | 快照 HTTP 路由（`manifest` / `chunks`） | 理由 |
 | --- | --- | --- | --- |
 | **活跃工作区成员**（账号会话）与**活跃已绑定设备**（`kind = 0` 个人、`kind = 1` 机器，凭 `credential` / `cliToken`） | 允许 | 允许 | 正常参与方追赶或新准入设备完成加入。 |
 | **已撤销的历史绑定设备**（下方两步核验） | 允许，**截止到首条令其失效的记录（含该条）** | 允许，**仅限该失效记录之前的检查点** | 有截止边界的窄范围控制面只读，让设备能核验自己被移除，但绝不读取撤销后新增的成员、角色与 `machineId`。 |
@@ -123,7 +94,7 @@ Translation: current
     2. **已验证账本身份：** 在同一工作区的已验证账本中确认该 `deviceId` 存在于 `deviceHistory`——覆盖**创世（genesis）登记的创建设备**、`tag 1` 成员准入、`tag 4` 设备准入以及**机器原地替换**（`tag 4`、`kind = 1`、`replaces != null`）——并读取其已验证的 `kind` 与失效位置。（快照接口拒绝 `R` 严格依据此处已验证的 `kind == 2`。）
   - *统一可读范围与撤销后读取截止点（新旧 `history` 接口及 `cursor`、`after`、`fromIndex`、批量读取均须按此执行；后端实现排在第 5 阶段 5A）：*
     - **`history`（统一上界计算）：** 每次请求先取**“本轮固定的链头（`checkpoint`）”与“撤销截止点（首条令该设备失效的记录，含该条：`tag 5`/`tag 12` 撤销、`tag 4` 原子替换或所属成员 `tag 8`/`tag 10` 移除）”中较早的一个**作为本轮可读上界，再统一用这个上界生成返回的 `checkpoint`（`headHash`、`length`）与结束游标 `nextCursor = null`，并按**本轮可读的历史长度**（而非工作区总长度）判断旧客户端容量（`> 16,384` 条或 `> 32 MiB`）。若本轮固定链头早于撤销记录，需等到下一轮刷新时可读范围才推进到撤销记录。*示例：* 在位置 `150` 被撤销、工作区已有 `20,000` 条记录的设备，本轮可读长度为 `151`（`<= 16,384`），应当能读到位置 `150` 的撤销记录（返回 `checkpoint = { headHash: recordHash(150), length: 151 }` 且读完位置 `150` 时 `nextCursor = null`），绝不应收到升级错误。`cursor`、`after`、`fromIndex` 与批量读取均遵守同一边界。
-    - **`snapshotManifest` / `snapshotChunk`：** 仅允许读取**严格早于该失效记录的检查点**（`checkpointPosition < invalidationPosition`）。
+    - **快照 HTTP 路由（`manifest` / `chunks`）：** 仅允许读取**严格早于该失效记录的检查点**（`checkpointPosition < invalidationPosition`）。
     - 撤销之后新增的成员、角色与 `machineId` 均不得再通过该被撤销设备凭据读到。
   - *其他严格边界：* **绝不**授予任何加密内容流、附件、密钥投递邮箱、纪元密钥信封、记录追加或快照上传权限，也**绝不**适用于未知、未绑定或从未准入的设备（如待审/被拒加入请求、未加入受邀者）。
 
