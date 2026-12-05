@@ -422,6 +422,73 @@ describe('durable Operation inbox', () => {
     const delivered = f.sql.prepare(human, 'owner')!;
     expect(f.sql.members(delivered).map((m) => m.operationId)).toEqual(['late', 'later']);
   });
+  it('prevents an older idle receipt from regressing a session below its intervening agent turn depth', () => {
+    const f = fixture();
+    const deepTask = {
+      ...f.input,
+      inputId: 'from-agent-c',
+      kind: 'task' as const,
+      config: { prompt: 'from C', chainDepth: LODY_MAX_CHAIN_DEPTH },
+    };
+    expect(f.sql.accept(deepTask)).toBe(true);
+    expect(f.sql.begin(deepTask, 'exec-deep')).toBe(true);
+    f.sql.release({ ...deepTask, executionId: 'exec-deep', outcome: 'normal' });
+    f.add('earlier-depth-0', 0);
+    const [intent] = f.sql.pending('workspace');
+    const batch = f.sql.prepare(intent.input, 'owner', intent.intentId)!;
+    expect(batch.chainDepth).toBe(LODY_MAX_CHAIN_DEPTH);
+    const human = { ...f.input, inputId: 'fresh-human', kind: 'human' as const };
+    expect(f.sql.accept(human)).toBe(true);
+    expect(f.sql.begin(human, 'exec-human')).toBe(true);
+    f.sql.release({ ...human, executionId: 'exec-human', outcome: 'normal' });
+    f.add('after-human', 0);
+    const [freshIntent] = f.sql.pending('workspace');
+    const freshBatch = f.sql.prepare(freshIntent.input, 'owner', freshIntent.intentId)!;
+    expect(freshBatch.chainDepth).toBe(0);
+  });
+  it('scopes depthLimitedIntents to the intent user and supersedes them on fresh input acceptance', () => {
+    const f = fixture();
+    const overCap = {
+      ...f.input,
+      config: { prompt: 'over cap', chainDepth: LODY_MAX_CHAIN_DEPTH + 1 },
+    };
+    expect(f.sql.accept(overCap)).toBe(true);
+    expect(f.sql.begin(overCap, 'execution-1')).toBe(true);
+    f.add('u1-result', LODY_MAX_CHAIN_DEPTH - 1);
+    f.sql.indexCompletion({
+      workspaceId: 'workspace',
+      ownerMachineId: 'machine-1' as never,
+      requesterSessionId: 'A' as never,
+      requesterUserId: 'other-user',
+      operationId: 'u2-result',
+      kind: 'session_chat',
+      fingerprint: 'fp-u2',
+      canonicalCommand: {},
+      frozenContinuationConfig: { inputConfig: { prompt: 'u2', chainDepth: 0 } },
+      initiatorChainDepth: 0,
+      createdAt: '2026-10-12T00:00:00.000Z',
+      deadlineAt: '2026-10-12T01:00:00.000Z',
+      state: 'finished',
+      items: [],
+      completion: { type: 'result', value: { items: [] } },
+      finishedAt: '2026-10-12T00:00:01.000Z',
+    });
+    f.sql.release({ ...overCap, executionId: 'execution-1', outcome: 'normal' });
+    const [intent] = f.sql.pending('workspace');
+    let notified = 0;
+    expect(
+      f.sql.prepare(intent.input, 'owner', intent.intentId, () => {
+        notified += 1;
+      })
+    ).toBeUndefined();
+    expect(notified).toBe(1);
+    expect(f.sql.depthLimitedIntents('workspace')).toEqual([
+      { intentId: intent.intentId, sessionId: 'A', pendingResults: 1 },
+    ]);
+    const human = { ...f.input, inputId: 'user-2' };
+    expect(f.sql.accept(human)).toBe(true);
+    expect(f.sql.depthLimitedIntents('workspace')).toEqual([]);
+  });
   it('a newer human acceptance invalidates automatic preparation before submission', () => {
     const f = fixture();
     f.start();
