@@ -92,6 +92,10 @@ const writerEntry = (client: RepoClient, namespace: string) => {
   }
   return entry;
 };
+/** This process's writer state for `namespace` on `client` (`pending` until its keys install). */
+export const nativeWriterState = (client: RepoClient, namespace: string): WriterState =>
+  writerEntry(client, namespace).state;
+
 export function setNativeWriterState(client: RepoClient, namespace: string, state: WriterState) {
   const entry = writerEntry(client, namespace);
   if (entry.state === state) return;

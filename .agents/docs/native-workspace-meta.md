@@ -468,8 +468,9 @@ writer is not bound on this connection, so a write past that wait fails visibly,
 as an encrypted send does while the account cannot sign. Main logs the first
 failed install and every tenth (`engine keys not installed yet`). A daemon start
 that still has to import its replica writes under that writer too, so with the
-keys unavailable that first import waits and fails; a migrated workspace opens
-without writing.
+keys not installed it defers instead (`NativeMigrationDeferredError`): that start
+stays on the legacy path and a later one migrates, as when the content bucket is
+not known yet. A migrated workspace opens without writing.
 
 The engine answers reads from its local copy, so a room only another device wrote
 reads empty until something pulls it. Once the remote is configured, the
