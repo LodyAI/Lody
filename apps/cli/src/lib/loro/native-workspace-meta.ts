@@ -370,6 +370,101 @@ function nativeAdapters(
  * when the engine holds operations the replica lacks, so a backlog that stays in
  * the namespace costs reads, not replica growth, on later starts.
  */
+async function mergeNativeRoomsIntoLegacyRepo(
+  client: RepoClient,
+  workspaceId: string,
+  legacyRepo: LoroRepo,
+  legacyStorage: StorageAdapter,
+  options: { createMissingFlockRooms: boolean; onlyBehind: boolean }
+): Promise<number> {
+  const missingRoom = (error: unknown) => {
+    if (error instanceof RepoRpcError && error.code === 'room_not_found') return undefined;
+    throw error;
+  };
+  const meta = await client.exportFlockRaw(workspaceId, META_ROOM).catch(missingRoom);
+  if (meta) {
+    legacyRepo.getMeta().importFile(meta.bytes);
+    await legacyRepo.persistMetaNow();
+  }
+  const registered = (await legacyRepo.listFlockDoc()).map((row) => row.flockDocId);
+  for (const id of ownedLegacyFlockDocIds(workspaceId, registered)) {
+    if (options.createMissingFlockRooms)
+      await client.createRoom(workspaceId, flockRoom(id), 'plaintext');
+    const exported = await client.exportFlockRaw(workspaceId, flockRoom(id)).catch(missingRoom);
+    if (!exported) continue;
+    const handle = await legacyRepo.openFlockDoc(id);
+    handle.flock.importFile(exported.bytes);
+    await legacyRepo.persistFlockDocNow(id, handle.flock);
+  }
+  const docIds = new Set(await listNativeDocIds(client, workspaceId));
+  for (const row of await legacyRepo.listDoc()) docIds.add(row.docId);
+  let written = 0;
+  for (const docId of docIds) {
+    if (!isNativeDocId(docId) || isNativeShortcutDocId(docId)) continue;
+    const room = { kind: 'loro_doc' as const, id: docId };
+    if (options.onlyBehind) {
+      const causal = await client.inspectDocCausal(workspaceId, room).catch(missingRoom);
+      if (!causal) continue;
+      const legacy = new Map<string, number>(
+        (await legacyStorage.loadDoc(docId))?.oplogVersion().toJSON()
+      );
+      const behind = Object.entries(causal.version).some(
+        ([peer, counter]) => (legacy.get(peer) ?? 0) < counter
+      );
+      if (!behind) continue;
+    }
+    const exported = await client.exportLoroRaw(workspaceId, room).catch(missingRoom);
+    if (!exported) continue;
+    await legacyStorage.save({ type: 'doc-update', docId, update: exported.bytes });
+    written += 1;
+  }
+  return written;
+}
+
+/**
+ * Read-only merge of an OSS source installation's native engine rooms into a
+ * temporary legacy replica copy (used by `lody migrate --from-oss`). Never
+ * creates rooms, clears migration markers, or deletes `native-meta-published`
+ * in the source installation. Fails closed if `native-meta-published` exists
+ * without the source's `native-repo/v1` directory.
+ */
+export async function mergeNativeSourceIntoLegacyRepo(
+  sourcePath: string,
+  workspaceId: string,
+  legacyRepo: LoroRepo,
+  legacyStorage: StorageAdapter
+): Promise<boolean> {
+  const repoDir = path.join(sourcePath, 'loro-repo', workspaceId);
+  const owner = await readNativeMetaWriteBackMarker(repoDir);
+  if (owner === null) return false;
+  if (owner !== workspaceId) throw new Error('native_meta_write_back_marker_mismatch');
+  const nativeDir = path.join(sourcePath, 'native-repo', 'v1');
+  if (!existsSync(nativeDir)) {
+    throw new Error(
+      `Missing native engine data directory (${nativeDir}) for workspace ${workspaceId} with native-meta-published.`
+    );
+  }
+  const existing = existingNativeRepoConnection(nativeDir);
+  const connection = existing
+    ? await existing
+    : await connectNativeRepo({ dataDir: nativeDir, launcher: cliNativeRepoHostLauncher });
+  try {
+    await mergeNativeRoomsIntoLegacyRepo(
+      connection.client,
+      workspaceId,
+      legacyRepo,
+      legacyStorage,
+      {
+        createMissingFlockRooms: false,
+        onlyBehind: false,
+      }
+    );
+    return true;
+  } finally {
+    if (!existing) await connection.close();
+  }
+}
+
 export async function writeBackNativeWorkspaceMeta(
   workspaceId: string,
   legacyRepo: LoroRepo,
@@ -404,46 +499,13 @@ export async function writeBackNativeWorkspaceMeta(
   const connection = await connectCliNativeRepo();
   try {
     const { client } = connection;
-    const missingRoom = (error: unknown) => {
-      if (error instanceof RepoRpcError && error.code === 'room_not_found') return undefined;
-      throw error;
-    };
-    const meta = await client.exportFlockRaw(workspaceId, META_ROOM).catch(missingRoom);
-    if (meta) {
-      legacyRepo.getMeta().importFile(meta.bytes);
-      await legacyRepo.persistMetaNow();
-    }
-    const registered = (await legacyRepo.listFlockDoc()).map((row) => row.flockDocId);
-    for (const id of ownedLegacyFlockDocIds(workspaceId, registered)) {
-      if (!encrypted) await client.createRoom(workspaceId, flockRoom(id), 'plaintext');
-      const exported = await client.exportFlockRaw(workspaceId, flockRoom(id)).catch(missingRoom);
-      if (!exported) continue;
-      const handle = await legacyRepo.openFlockDoc(id);
-      handle.flock.importFile(exported.bytes);
-      await legacyRepo.persistFlockDocNow(id, handle.flock);
-    }
-    const docIds = new Set(await listNativeDocIds(client, workspaceId));
-    for (const row of await legacyRepo.listDoc()) docIds.add(row.docId);
-    let written = 0;
-    for (const docId of docIds) {
-      if (!isNativeDocId(docId) || isNativeShortcutDocId(docId)) continue;
-      const room = { kind: 'loro_doc' as const, id: docId };
-      if (encrypted) {
-        const causal = await client.inspectDocCausal(workspaceId, room).catch(missingRoom);
-        if (!causal) continue;
-        const legacy = new Map<string, number>(
-          (await legacyStorage.loadDoc(docId))?.oplogVersion().toJSON()
-        );
-        const behind = Object.entries(causal.version).some(
-          ([peer, counter]) => (legacy.get(peer) ?? 0) < counter
-        );
-        if (!behind) continue;
-      }
-      const exported = await client.exportLoroRaw(workspaceId, room).catch(missingRoom);
-      if (!exported) continue;
-      await legacyStorage.save({ type: 'doc-update', docId, update: exported.bytes });
-      written += 1;
-    }
+    const written = await mergeNativeRoomsIntoLegacyRepo(
+      client,
+      workspaceId,
+      legacyRepo,
+      legacyStorage,
+      { createMissingFlockRooms: !encrypted, onlyBehind: encrypted }
+    );
     const handoffs = await writeNativeShortcutHandoffs(
       client,
       workspaceId,
