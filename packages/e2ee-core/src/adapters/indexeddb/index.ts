@@ -1,4 +1,4 @@
-import { MAX_RETAINED_STATE_BYTES } from '../../internal/foundation/cbor';
+import { MAX_FEED_ORIGIN_BYTES } from '../../internal/foundation/cbor';
 /** Browser persistence only. Stored bytes and receipts never establish approval or ledger authority. @module */
 import { Context, Effect, Layer, Result, Schema } from 'effect';
 import * as Bytes from '../../internal/foundation/bytes';
@@ -169,7 +169,7 @@ const feedRow = (value: unknown) =>
       if (r.originCount !== 0) throw failure('LedgerFeedStore', 'corrupt');
     } else {
       if (
-        !blob(r.origin, MAX_RETAINED_STATE_BYTES) ||
+        !blob(r.origin, MAX_FEED_ORIGIN_BYTES) ||
         !integer(r.originCount, 1) ||
         !r.tail ||
         r.tail.count < r.originCount ||
@@ -647,7 +647,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
           attempt('LedgerFeedStore', () => {
             if (
               !(input instanceof Uint8Array) ||
-              !blob(input, MAX_RETAINED_STATE_BYTES) ||
+              !blob(input, MAX_FEED_ORIGIN_BYTES) ||
               !integer(originCount, 1)
             )
               throw failure('LedgerFeedStore', 'corrupt');
@@ -742,7 +742,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
               tail = copyTail('LedgerFeedStore', tailInput),
               origin = new Uint8Array(input);
             if (
-              !blob(origin, MAX_RETAINED_STATE_BYTES) ||
+              !blob(origin, MAX_FEED_ORIGIN_BYTES) ||
               originCount !== tail.count ||
               tail.count < expected.count ||
               tail.bootstrap ||
@@ -787,7 +787,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
               tail = copyTail('LedgerFeedStore', tailInput);
             if (
               !(input instanceof Uint8Array) ||
-              !blob(input, MAX_RETAINED_STATE_BYTES) ||
+              !blob(input, MAX_FEED_ORIGIN_BYTES) ||
               originCount !== expected.count ||
               tail.count !== originCount ||
               tail.bootstrap ||

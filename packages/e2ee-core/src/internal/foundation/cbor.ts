@@ -182,7 +182,8 @@ function decodeBounded(
   return Result.gen(function* () {
     if (!(input instanceof Uint8Array)) return yield* invalid('canonical');
     if (input.byteLength === 0) return yield* invalid('truncated');
-    if (input.byteLength > maxBytes) return yield* invalid('oversize');
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 0 || input.byteLength > maxBytes)
+      return yield* invalid('oversize');
     const stable = copyBytes(input);
     const plain = fast ? decodePlain(stable, maxArray, maxBstr) : undefined;
     if (plain !== undefined) return plain;
@@ -352,8 +353,10 @@ export const decodeSnapshotCbor = (input: unknown, budget?: number): Result<Cbor
   const limit = budget ?? (input instanceof Uint8Array ? input.byteLength : 0);
   return decodeBounded(input, limit, MAX_ARRAY_LENGTH, limit);
 };
-/** A party's own retained ledger state (never exchanged): a larger budget than an endorsed snapshot. */
+/** A party's own retained ledger state (never exchanged): default budget when no authenticated checkpoint budget applies. */
 export const MAX_RETAINED_STATE_BYTES = 64 * 1024 * 1024;
+/** Maximum authenticated feed origin blob persisted in SQLite/IndexedDB (1 GiB SQLite BLOB ceiling). */
+export const MAX_FEED_ORIGIN_BYTES = 1_000_000_000;
 export const decodeRetainedCbor = (
   input: unknown,
   budget = MAX_RETAINED_STATE_BYTES

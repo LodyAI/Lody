@@ -35,6 +35,7 @@ import { disposeEpochKey } from '../../e2ee-core/src/internal/foundation/epoch-k
 import { envelopeFixture } from '../../e2ee-core/test/keys/fixture';
 import { personalLedgerControl } from '../src/ledger';
 import { captureHistoryPages } from '../src/admission';
+import { capturePage } from '../src/runtime-input';
 import { verifyPersonalApproval, type PersonalPairingOffer } from '../src/pairing';
 
 const hex = (a: Uint8Array) => Buffer.from(a).toString('hex');
@@ -320,6 +321,8 @@ describe('personalLedgerControl submission recovery', () => {
     ];
     expect(Result.isSuccess(captureHistoryPages(pageOf(129)))).toBe(true);
     expect(Result.isFailure(captureHistoryPages(pageOf(130)))).toBe(true);
+    expect(Result.isSuccess(capturePage(pageOf(129)[0]))).toBe(true);
+    expect(Result.isFailure(capturePage(pageOf(130)[0]))).toBe(true);
 
     const fx = await setupLedgerControlFixture('workspace-129');
     try {

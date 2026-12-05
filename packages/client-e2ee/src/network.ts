@@ -6,7 +6,7 @@ import {
   TRANSIENT_GATEWAY_RETRY_DELAYS_MS,
   transientGatewayRetryDelayMs,
 } from '@lody/shared/transient-gateway';
-import { Cause, Effect, Exit, Result } from 'effect';
+import { Cause, Deferred, Effect, Exit, Result } from 'effect';
 import { z } from 'zod';
 import { ConvexError } from 'convex/values';
 import type { FunctionArgs, FunctionReference, FunctionReturnType } from 'convex/server';
@@ -567,14 +567,28 @@ export function makePersonalCloudNetwork(
     let inline: z.infer<typeof historyPage> | undefined;
     let lastRead: z.infer<typeof historyPage> | undefined;
     let pendingCursor: { position: string; cursor: string } | undefined;
-    const snapshotDownloads = new Map<
+    type ActiveDownload =
+      | (Effect.Success<ReturnType<typeof readSnapshotManifest>> & {
+          readonly exhausted: false;
+          readonly budget: number;
+        })
+      | { readonly exhausted: true; readonly consumed: number; readonly budget: number };
+    const snapshotDownloads = new Map<string, ActiveDownload>();
+    const snapshotInFlight = new Map<
       string,
-      Effect.Success<ReturnType<typeof readSnapshotManifest>> & { readonly budget: number }
+      {
+        readonly budget: number;
+        readonly done: Deferred.Deferred<Uint8Array<ArrayBuffer>, LedgerLogError>;
+      }
     >();
     return {
       source: {
-        readAfter: (offset) =>
+        readAfter: (offset, options) =>
           Effect.suspend(() => {
+            if (options?.maxRecords !== undefined) {
+              if (!Number.isSafeInteger(options.maxRecords) || options.maxRecords < 1)
+                return Effect.fail(new LedgerFeedError({ code: 'read-too-large' }));
+            }
             // Only the next read may borrow this hint. LedgerFeed still verifies and
             // persists every original; a miss reads under the credential.
             const page = inline;
@@ -591,7 +605,10 @@ export function makePersonalCloudNetwork(
               !matched && pendingCursor && pendingCursor.position === offset
                 ? pendingCursor.cursor
                 : undefined;
-            pendingCursor = undefined;
+            const requestLimit =
+              options?.maxRecords !== undefined
+                ? Math.min(E2EE_HISTORY_MAX_PAGE_RECORDS, options.maxRecords)
+                : undefined;
             return (
               matched
                 ? guard().pipe(Effect.as(page))
@@ -600,8 +617,14 @@ export function makePersonalCloudNetwork(
                     ...(continuation !== undefined
                       ? { cursor: continuation }
                       : offset === '-1'
-                        ? { fromIndex: 0 }
-                        : { after: offset }),
+                        ? {
+                            fromIndex: 0,
+                            ...(requestLimit !== undefined ? { limit: requestLimit } : {}),
+                          }
+                        : {
+                            after: offset,
+                            ...(requestLimit !== undefined ? { limit: requestLimit } : {}),
+                          }),
                   })
             ).pipe(
               Effect.map((value) => {
@@ -622,6 +645,7 @@ export function makePersonalCloudNetwork(
             );
           }).pipe(
             Effect.mapError((error) => {
+              if (error instanceof LedgerFeedError) return error;
               const refused = accessRefusal(error);
               return new LedgerFeedError({
                 code: 'native-unavailable',
@@ -830,45 +854,94 @@ export function makePersonalCloudNetwork(
               .sessionToken()
               .pipe(Effect.mapError(() => new LedgerLogError({})));
             const digestHex = hex(digest);
-            const access: SnapshotRouteAccess = {
-              origin: snapshotRoutes.origin,
-              workspaceId: scope.workspaceId,
-              stateDigest: digestHex,
-              credential,
-              ...(sessionToken ? { sessionToken } : {}),
-              ...(snapshotRoutes.fetch ? { fetch: snapshotRoutes.fetch } : {}),
-            };
-            let active = snapshotDownloads.get(digestHex);
-            if (!active) {
-              const started = yield* readSnapshotManifest(access, budget, digest).pipe(
-                Effect.mapError((cause) => new LedgerLogError({ cause }))
-              );
-              active = { ...started, budget };
-              snapshotDownloads.set(digestHex, active);
-            } else if (budget < active.budget) {
-              const started = yield* readSnapshotManifest(access, budget, digest).pipe(
-                Effect.mapError((cause) => new LedgerLogError({ cause }))
-              );
-              const priorConsumed = active.download.consumed();
-              if (priorConsumed > 0) {
-                yield* Effect.fromResult(started.download.charge(priorConsumed)).pipe(
+            const running = snapshotInFlight.get(digestHex);
+            if (running && running.budget <= budget) {
+              return yield* Deferred.await(running.done);
+            }
+            const done = Deferred.makeUnsafe<Uint8Array<ArrayBuffer>, LedgerLogError>();
+            snapshotInFlight.set(digestHex, { budget, done });
+            const work = Effect.gen(function* () {
+              const access: SnapshotRouteAccess = {
+                origin: snapshotRoutes.origin,
+                workspaceId: scope.workspaceId,
+                stateDigest: digestHex,
+                credential,
+                ...(sessionToken ? { sessionToken } : {}),
+                ...(snapshotRoutes.fetch ? { fetch: snapshotRoutes.fetch } : {}),
+              };
+              let active = snapshotDownloads.get(digestHex);
+              if (active?.exhausted) {
+                if (budget <= active.budget) return yield* new LedgerLogError({});
+                const started = yield* readSnapshotManifest(access, budget, digest).pipe(
                   Effect.mapError((cause) => new LedgerLogError({ cause }))
                 );
+                if (active.consumed > 0) {
+                  yield* Effect.fromResult(started.download.charge(active.consumed)).pipe(
+                    Effect.mapError((cause) => new LedgerLogError({ cause }))
+                  );
+                }
+                active = { ...started, exhausted: false, budget };
+                snapshotDownloads.set(digestHex, active);
+              } else if (!active) {
+                const started = yield* readSnapshotManifest(access, budget, digest).pipe(
+                  Effect.mapError((cause) => new LedgerLogError({ cause }))
+                );
+                active = { ...started, exhausted: false, budget };
+                snapshotDownloads.set(digestHex, active);
+              } else if (budget < active.budget) {
+                const started = yield* readSnapshotManifest(access, budget, digest).pipe(
+                  Effect.mapError((cause) => new LedgerLogError({ cause }))
+                );
+                const priorConsumed = active.download.consumed();
+                if (priorConsumed > 0) {
+                  yield* Effect.fromResult(started.download.charge(priorConsumed)).pipe(
+                    Effect.mapError((cause) => new LedgerLogError({ cause }))
+                  );
+                }
+                active = { ...started, exhausted: false, budget };
+                snapshotDownloads.set(digestHex, active);
               }
-              active = { ...started, budget };
-              snapshotDownloads.set(digestHex, active);
-            }
-            const { manifest, download } = active;
-            while (download.next() < manifest.totalChunks)
-              yield* readSnapshotChunk(access, download).pipe(
+              const current = active;
+              const { manifest, download } = current;
+              const releaseIfExhausted = () => {
+                const nextIndex = download.next();
+                if (
+                  nextIndex < manifest.totalChunks &&
+                  download.remaining() < download.chunkLength(nextIndex)
+                ) {
+                  snapshotDownloads.set(digestHex, {
+                    exhausted: true,
+                    consumed: download.consumed(),
+                    budget: current.budget,
+                  });
+                }
+              };
+              while (download.next() < manifest.totalChunks) {
+                const chunkExit = yield* Effect.exit(
+                  readSnapshotChunk(access, download).pipe(
+                    Effect.mapError((cause) => new LedgerLogError({ cause }))
+                  )
+                );
+                if (Exit.isFailure(chunkExit)) {
+                  releaseIfExhausted();
+                  return yield* Effect.failCause(chunkExit.cause);
+                }
+              }
+              yield* guard().pipe(Effect.mapError(() => new LedgerLogError({})));
+              const bytes = yield* Effect.fromResult(download.complete()).pipe(
                 Effect.mapError((cause) => new LedgerLogError({ cause }))
               );
-            yield* guard().pipe(Effect.mapError(() => new LedgerLogError({})));
-            const bytes = yield* Effect.fromResult(download.complete()).pipe(
-              Effect.mapError((cause) => new LedgerLogError({ cause }))
-            );
-            snapshotDownloads.delete(digestHex);
-            return bytes;
+              snapshotDownloads.delete(digestHex);
+              return bytes;
+            });
+            const exit = yield* Effect.exit(work);
+            snapshotInFlight.delete(digestHex);
+            if (Exit.isSuccess(exit)) {
+              yield* Deferred.succeed(done, exit.value);
+              return exit.value;
+            }
+            yield* Deferred.failCause(done, exit.cause);
+            return yield* Effect.failCause(exit.cause);
           });
         },
       },

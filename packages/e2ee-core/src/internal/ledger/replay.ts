@@ -391,6 +391,7 @@ export function restoreVerifiedState(input: {
   readonly head: RecordHash;
   readonly length: number;
   readonly stateDigest?: RecordHash | undefined;
+  readonly budget?: number | undefined;
 }): Result.Result<LedgerView, LedgerError> {
   return Result.map(decodeRetainedState(input.bytes, input), viewOf);
 }

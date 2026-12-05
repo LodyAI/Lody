@@ -19,6 +19,14 @@ import {
   MAX_RETAINED_STATE_BYTES,
 } from '../../src/internal/foundation/cbor';
 import {
+  decodeSnapshotV7,
+  encodeRetainedStateV7,
+  encodeSnapshotV7,
+  type RetainedStateV7,
+} from '../../src/internal/ledger/state-v7';
+import { exportVerifiedState } from '../../src/internal/ledger/replay';
+import Database from 'better-sqlite3';
+import {
   authenticateBackwardChain,
   joinAnchorOf,
   resolveAdmissionAnchor,
@@ -269,6 +277,47 @@ describe('checkpoint join (formats-v1 §4.7, §7–§8)', () => {
       );
       expect(joined.view.length).toBe(admitBob + 1);
       expect(joined.view.head.equals(hashOf(admitBob))).toBe(true);
+      expect(joined.origin.kind === 'genesis' && joined.origin.suffix?.records.length).toBe(
+        admitBob
+      );
+      expect(joined.origin.kind === 'genesis' && joined.origin.suffix?.offset).toBe(
+        `at-${admitBob + 1}`
+      );
+      // Opening LedgerFeed with the returned admission origin uses its verified suffix with zero reads.
+      const dir = mkdtempSync(joinPath(tmpdir(), 'lody-admission-origin-'));
+      try {
+        const scopeLayer = Layer.succeed(WorkspaceScope, { genesis });
+        const stores = Layer.mergeAll(
+          scopeLayer,
+          sqliteLedgerFeedStore({ path: joinPath(dir, 'feed.sqlite'), mode: 'create' }).pipe(
+            Layer.provide(scopeLayer)
+          ),
+          sqliteLedgerPinStore({ path: joinPath(dir, 'pin.sqlite'), mode: 'create' }).pipe(
+            Layer.provide(scopeLayer)
+          )
+        );
+        const feedSource = Layer.succeed(LedgerFeedSource, {
+          readAfter: () => Effect.die('unexpected read'),
+        });
+        const state = await Effect.runPromise(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const ctx = yield* Layer.build(
+                LedgerFeed.layer({
+                  origin: joined.origin,
+                  expected: { head: joined.view.head, length: joined.view.length },
+                  budget: { maxRecords: 1000, maxBytes: 8_000_000 },
+                }).pipe(Layer.provide(stores), Layer.provide(feedSource))
+              );
+              return yield* Context.get(ctx, LedgerFeed).current();
+            })
+          )
+        );
+        expect(state.view.length).toBe(admitBob + 1);
+        expect(state.offset).toBe(`at-${admitBob + 1}`);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
       const wrongHint = await run(
         joinFromAnchor(
           { kind: 'admission', genesis, admissionRecordHash: hashOf(admitBob) },
@@ -423,5 +472,197 @@ describe('checkpoint join (formats-v1 §4.7, §7–§8)', () => {
         MAX_RETAINED_STATE_BYTES + 1
       );
     });
+
+    it('rejects an over-budget retained origin before restoring and rebuilds a corrupted checkpoint suffix from the checkpoint anchor', async () => {
+      const atCheckpoint = Result.getOrThrow(
+        await run(
+          joinFromAnchor({
+            kind: 'checkpoint',
+            genesis,
+            position: 129,
+            checkpointHash: hashOf(129),
+          })
+        )
+      );
+      const exported = Result.getOrThrow(exportVerifiedState(atCheckpoint.view));
+      const dir = mkdtempSync(joinPath(tmpdir(), 'lody-corrupt-suffix-'));
+      try {
+        const scopeLayer = Layer.succeed(WorkspaceScope, { genesis });
+        const feedPath = joinPath(dir, 'feed.sqlite');
+        const pinPath = joinPath(dir, 'pin.sqlite');
+        const stores = (mode: 'create' | 'open') =>
+          Layer.mergeAll(
+            scopeLayer,
+            sqliteLedgerFeedStore({ path: feedPath, mode }).pipe(Layer.provide(scopeLayer)),
+            sqliteLedgerPinStore({ path: pinPath, mode }).pipe(Layer.provide(scopeLayer))
+          );
+        const tooBig = await Effect.runPromise(
+          Effect.result(
+            Effect.scoped(
+              Layer.build(
+                LedgerFeed.layer({
+                  origin: { kind: 'retained', state: exported, offset: 'at-130' },
+                  expected: { head: atCheckpoint.view.head, length: atCheckpoint.view.length },
+                  budget: { maxRecords: 1000, maxBytes: 100 },
+                }).pipe(
+                  Layer.provide(stores('create')),
+                  Layer.provide(
+                    Layer.succeed(LedgerFeedSource, {
+                      readAfter: () => Effect.die('unexpected read'),
+                    })
+                  )
+                )
+              )
+            )
+          )
+        );
+        expect(code(tooBig)).toBe('read-too-large');
+
+        await Effect.runPromise(
+          Effect.scoped(
+            Layer.build(
+              LedgerFeed.layer({
+                origin: atCheckpoint.origin,
+                expected: { head: atCheckpoint.view.head, length: atCheckpoint.view.length },
+                budget: { maxRecords: 1000, maxBytes: 8_000_000 },
+              }).pipe(
+                Layer.provide(stores('open')),
+                Layer.provide(
+                  Layer.succeed(LedgerFeedSource, {
+                    readAfter: () => Effect.die('unexpected read'),
+                  })
+                )
+              )
+            )
+          )
+        );
+        const db = new Database(feedPath);
+        db.prepare('UPDATE feed_meta SET origin=?, count=131, bytes=? WHERE id=1').run(
+          exported.bytes,
+          exported.bytes.length + 3
+        );
+        db.prepare('INSERT INTO feed_records(position, record) VALUES(131, ?)').run(
+          new Uint8Array([1, 2, 3])
+        );
+        db.close();
+
+        const requestedOffsets: string[] = [];
+        const rebuildOutcome = await Effect.runPromise(
+          Effect.result(
+            Effect.scoped(
+              Layer.build(
+                LedgerFeed.layer({
+                  origin: atCheckpoint.origin,
+                  expected: { head: atCheckpoint.view.head, length: 131 },
+                  budget: { maxRecords: 1000, maxBytes: 8_000_000 },
+                }).pipe(
+                  Layer.provide(stores('open')),
+                  Layer.provide(
+                    Layer.succeed(LedgerFeedSource, {
+                      readAfter: (offset) => {
+                        requestedOffsets.push(offset);
+                        return Effect.fail({
+                          _tag: 'LedgerFeedError',
+                          code: 'native-unavailable',
+                        } as never);
+                      },
+                    })
+                  )
+                )
+              )
+            )
+          )
+        );
+        expect(Result.isFailure(rebuildOutcome)).toBe(true);
+        expect(requestedOffsets).toEqual(['at-130']);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('persists and reopens a > 64 MiB snapshot origin across restart in SQLite', async () => {
+      const decoded = Result.getOrThrow(decodeSnapshotV7(snapshot, { budget }));
+      const largePosition = 2_100_000;
+      const filler = new Uint8Array(32).fill(7);
+      const hashes: Uint8Array[] = new Array(largePosition + 1);
+      hashes[0] = genesis.toBytes();
+      for (let i = 1; i < largePosition; i++) hashes[i] = filler;
+      hashes[largePosition] = decoded.tables.head;
+      const retained: RetainedStateV7 = {
+        tables: { ...decoded.tables, position: largePosition },
+        source: { kind: 'full-history' },
+        hashesOffset: 0,
+        hashes,
+        epochPublications: [],
+      };
+      const largeBytes = Result.getOrThrow(encodeRetainedStateV7(retained));
+      expect(largeBytes.byteLength).toBeGreaterThan(MAX_RETAINED_STATE_BYTES);
+      const largeHead = Result.getOrThrow(Bytes.recordHash(decoded.tables.head));
+      const largeLength = largePosition + 1;
+      const largeBudget = largeBytes.byteLength + 1024 * 1024;
+      const largeStateDigest = Result.getOrThrow(
+        Bytes.recordHash(
+          Result.getOrThrow(decodeSnapshotV7(Result.getOrThrow(encodeSnapshotV7(retained.tables))))
+            .stateDigest
+        )
+      );
+      const dir = mkdtempSync(joinPath(tmpdir(), 'lody-large-snapshot-'));
+      try {
+        const scopeLayer = Layer.succeed(WorkspaceScope, { genesis });
+        const feedPath = joinPath(dir, 'feed.sqlite');
+        const pinPath = joinPath(dir, 'pin.sqlite');
+        const openFeed = (mode: 'create' | 'open') =>
+          Effect.runPromise(
+            Effect.scoped(
+              Effect.gen(function* () {
+                const stores = Layer.mergeAll(
+                  scopeLayer,
+                  sqliteLedgerFeedStore({ path: feedPath, mode }).pipe(Layer.provide(scopeLayer)),
+                  sqliteLedgerPinStore({ path: pinPath, mode }).pipe(Layer.provide(scopeLayer))
+                );
+                const ctx = yield* Layer.build(
+                  LedgerFeed.layer({
+                    origin: {
+                      kind: 'retained',
+                      state: {
+                        bytes: largeBytes,
+                        genesis,
+                        head: largeHead,
+                        length: largeLength,
+                        stateDigest: largeStateDigest,
+                      },
+                      offset: 'after-large',
+                    },
+                    expected: { head: largeHead, length: largeLength },
+                    budget: { maxRecords: 1000, maxBytes: largeBudget },
+                  }).pipe(
+                    Layer.provide(stores),
+                    Layer.provide(
+                      Layer.succeed(LedgerFeedSource, {
+                        readAfter: () => Effect.die('unexpected read'),
+                      })
+                    )
+                  )
+                );
+                const current = yield* Context.get(ctx, LedgerFeed).current();
+                return {
+                  length: current.view.length,
+                  head: current.view.head,
+                  offset: current.offset,
+                };
+              })
+            )
+          );
+        const first = await openFeed('create');
+        expect(first.length).toBe(largeLength);
+        expect(first.head.equals(largeHead)).toBe(true);
+        const reopened = await openFeed('open');
+        expect(reopened.length).toBe(largeLength);
+        expect(reopened.head.equals(largeHead)).toBe(true);
+        expect(reopened.offset).toBe('after-large');
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }, 30_000);
   });
 });

@@ -48,21 +48,44 @@ export const labJoinSource = (input: {
         retry: { maxAttempts: 1 },
       });
       const reader = yield* makeLedgerStreamReader({ read: sdk.read.bind(sdk) });
-      const readAll = Effect.gen(function* () {
-        const records: Uint8Array[] = [];
-        let offset = '-1';
-        for (let pages = 0; pages < 4096; pages++) {
-          const page = yield* reader.readAfter(offset);
-          records.push(...page.records);
-          offset = page.nextOffset;
-          if (page.upToDate) return { records, tail: offset };
-        }
-        return yield* refused(null, 'read-too-large');
-      }).pipe(
-        Effect.mapError((error) =>
-          error instanceof LedgerLogError ? error : refused(null, error.code)
-        )
-      );
+      const readWindow = (fromIndex: number, limit: number) =>
+        Effect.gen(function* () {
+          const slice: Uint8Array[] = [];
+          let index = 0;
+          let byteOffset = 0;
+          let sliceEndByte: number | null = null;
+          let lastHash: Bytes.RecordHash | null = null;
+          let offset = '-1';
+          const wantEnd = fromIndex + limit;
+          for (let pages = 0; pages < 4096; pages++) {
+            const page = yield* reader.readAfter(offset);
+            for (const record of page.records) {
+              byteOffset += 4 + record.length;
+              if (index >= fromIndex && index < wantEnd) {
+                slice.push(record);
+                sliceEndByte = byteOffset;
+              }
+              lastHash = hashRecordBytes(record);
+              index++;
+            }
+            offset = page.nextOffset;
+            if (page.upToDate) {
+              if (index === 0 || !lastHash || !offsetToken.test(offset))
+                return yield* refused(null, 'invalid-offset');
+              const after = sliceEndByte ?? byteOffset;
+              return {
+                records: slice,
+                tip: { head: lastHash, length: index },
+                nextOffset: String(after).padStart(20, '0'),
+              };
+            }
+          }
+          return yield* refused(null, 'read-too-large');
+        }).pipe(
+          Effect.mapError((error) =>
+            error instanceof LedgerLogError ? error : refused(null, error.code)
+          )
+        );
       const fetchBody = (path: string, maxBytes: number) =>
         Effect.tryPromise({
           try: async (signal) => {
@@ -117,21 +140,7 @@ export const labJoinSource = (input: {
               limit > 129
             )
               return yield* refused(null, 'invalid-request');
-            const { records, tail } = yield* readAll;
-            if (!records.length || !offsetToken.test(tail))
-              return yield* refused(null, 'invalid-offset');
-            const end = Math.min(records.length, fromIndex + limit);
-            const page = records.slice(fromIndex, end);
-            let after = Number(tail);
-            for (const record of records.slice(Math.max(end, fromIndex)))
-              after -= 4 + record.length;
-            if (!Number.isSafeInteger(after) || after < 0)
-              return yield* refused(null, 'invalid-offset');
-            return {
-              records: page,
-              tip: { head: hashRecordBytes(records.at(-1)!), length: records.length },
-              nextOffset: String(after).padStart(20, '0'),
-            };
+            return yield* readWindow(fromIndex, limit);
           }),
         readSnapshot: (stateDigest, budget) =>
           Effect.gen(function* () {

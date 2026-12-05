@@ -203,14 +203,21 @@ export const joinFromAnchor = Effect.fn('@lody/e2ee-core/LedgerJoin.joinFromAnch
         })
       );
       const origin: LedgerJoin['origin'] =
-        joined.origin.kind === 'checkpoint' && resolved.suffix.length > 0
-          ? {
-              kind: 'checkpoint',
-              checkpoint: {
-                ...joined.origin.checkpoint,
+        resolved.suffix.length > 0
+          ? joined.origin.kind === 'checkpoint'
+            ? {
+                kind: 'checkpoint',
+                checkpoint: {
+                  ...joined.origin.checkpoint,
+                  suffix: { records: resolved.suffix, offset: nextOffset },
+                },
+              }
+            : {
+                kind: 'genesis',
+                record: joined.origin.record,
                 suffix: { records: resolved.suffix, offset: nextOffset },
-              },
-            }
+                ...(joined.origin.suffixBudget ? { suffixBudget: joined.origin.suffixBudget } : {}),
+              }
           : joined.origin;
       return { origin, view } satisfies LedgerJoin;
     }

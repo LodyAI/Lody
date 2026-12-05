@@ -1412,8 +1412,15 @@ export function encodeRetainedStateV7(state: RetainedStateV7): Res<Uint8Array<Ar
         anchor = [anchorPosition, anchorHead, anchorStateDigest];
       }
       const publications: Uint8Array[] = [];
-      for (const p of state.epochPublications)
+      let pubBytes = 0;
+      for (const p of state.epochPublications) {
         publications.push(u32be(p.epoch), u16be(p.record.length), p.record);
+        pubBytes += 6 + p.record.length;
+      }
+      const retainedLimit = Math.max(
+        MAX_RETAINED_STATE_BYTES,
+        (state.tables.position + 2) * 4096 + state.hashes.length * 32 + pubBytes + 4096
+      );
       return yield* liftCbor(
         encodeRetainedCbor(
           [
@@ -1425,7 +1432,7 @@ export function encodeRetainedStateV7(state: RetainedStateV7): Res<Uint8Array<Ar
             concatBytes(state.hashes),
             concatBytes(publications),
           ],
-          Number.MAX_SAFE_INTEGER
+          retainedLimit
         )
       );
     })
@@ -1444,14 +1451,24 @@ export function encodeRetainedStateV7(state: RetainedStateV7): Res<Uint8Array<Ar
  */
 export function decodeRetainedStateV7(
   bytes: Uint8Array,
-  expected: RetainedStateExpectation
+  expected: RetainedStateExpectation,
+  budget?: number
 ): Res<RetainedStateV7> {
   return guarded(() =>
     Result.gen(function* () {
       const retainedLimit =
-        bytes instanceof Uint8Array
-          ? Math.max(MAX_RETAINED_STATE_BYTES, bytes.byteLength)
-          : MAX_RETAINED_STATE_BYTES;
+        budget ??
+        Math.max(
+          MAX_RETAINED_STATE_BYTES,
+          (Math.max(0, expected.position) + 2) * 4096 + 16 * 1024 * 1024
+        );
+      if (
+        !(bytes instanceof Uint8Array) ||
+        !Number.isSafeInteger(retainedLimit) ||
+        retainedLimit < 0 ||
+        bytes.byteLength > retainedLimit
+      )
+        return yield* fail('canonical');
       const value = yield* liftCbor(decodeRetainedCbor(bytes, retainedLimit));
       if (!Array.isArray(value) || value.length === 0) return yield* fail('canonical');
       const fields: readonly CborValue[] = value;

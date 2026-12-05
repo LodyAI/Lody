@@ -43,7 +43,7 @@ export function captureHistoryPages(source: unknown) {
               genesisHash: z.string().regex(/^[0-9a-f]{64}$/),
               checkpoint: z
                 .object({
-                  length: z.number().int().positive().max(16384),
+                  length: z.number().int().positive(),
                   headHash: z.string().regex(/^[0-9a-f]{64}$/),
                 })
                 .strict(),

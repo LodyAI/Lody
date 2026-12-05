@@ -1,12 +1,12 @@
 import { Effect, Layer } from 'effect';
-import { bytesEqual, MAX_RETAINED_STATE_BYTES } from '../../internal/foundation/cbor';
+import { bytesEqual, MAX_FEED_ORIGIN_BYTES } from '../../internal/foundation/cbor';
 import { LocalStoreError } from '../../services/errors';
 import { LedgerFeedStore, type LedgerFeedTail } from '../../services/stores';
 import { WorkspaceScope } from '../../services/workspace';
 import { openSqliteStore, type SqliteFileOptions } from './store';
 
 const APPLICATION_ID = 0x4c454633;
-const MAX_ORIGIN_BYTES = MAX_RETAINED_STATE_BYTES;
+const MAX_ORIGIN_BYTES = MAX_FEED_ORIGIN_BYTES;
 const fail = (reason: LocalStoreError['reason']) =>
   new LocalStoreError({ store: 'LedgerFeedStore', reason });
 const metaTable = (name: string) =>
@@ -48,7 +48,10 @@ export const sqliteLedgerFeedStore = (options: SqliteFileOptions) =>
           const schema = connection
             .prepare("SELECT sql FROM sqlite_schema WHERE name='feed_meta' AND type='table'")
             .get() as { sql?: string } | undefined;
-          if (schema?.sql?.includes('BETWEEN 1 AND 16777216'))
+          if (
+            schema?.sql?.includes('BETWEEN 1 AND 16777216') ||
+            schema?.sql?.includes('BETWEEN 1 AND 67108864')
+          )
             connection
               .transaction(() => {
                 connection.exec(`${metaTable('feed_meta_expanded')};

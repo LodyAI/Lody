@@ -533,6 +533,7 @@ export function decodeRetainedState(
     readonly head: Bytes.RecordHash;
     readonly length: number;
     readonly stateDigest?: Bytes.RecordHash | undefined;
+    readonly budget?: number | undefined;
   }
 ): Result.Result<InternalState, LedgerError> {
   return safely(() =>
@@ -540,12 +541,16 @@ export function decodeRetainedState(
       const genesis = yield* lift(Bytes.genesisHash(expected.genesis.toBytes()));
       const length = expected.length;
       if (!Number.isSafeInteger(length) || length < 1) return yield* fail('checkpoint-mismatch');
-      const retained = yield* decodeRetainedStateV7(bytes, {
-        genesis: genesis.toBytes(),
-        position: length - 1,
-        head: expected.head.toBytes(),
-        stateDigest: expected.stateDigest?.toBytes(),
-      });
+      const retained = yield* decodeRetainedStateV7(
+        bytes,
+        {
+          genesis: genesis.toBytes(),
+          position: length - 1,
+          head: expected.head.toBytes(),
+          stateDigest: expected.stateDigest?.toBytes(),
+        },
+        expected.budget
+      );
       const source = retained.source;
       const state = yield* stateFromTables(
         retained.tables,

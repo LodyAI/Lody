@@ -184,10 +184,14 @@ export function makeLabStreamReader(input: {
                   Effect.tryPromise({
                     try: async () => {
                       guard();
-                      const chunks: Uint8Array[] = [];
-                      let totalBytes = 0;
+                      const boundaries = new Set<number>([0]);
+                      const retained: Uint8Array[] = [];
+                      let retainedBytes = 0;
+                      let absoluteOffset = 0;
+                      let pending: Uint8Array = new Uint8Array(0);
+                      let cutoffOffset: number | null = null;
                       let nextOffset = '-1';
-                      for (let page = 0; page < 4096; page++) {
+                      for (let page = 0; page < 4096 && cutoffOffset === null; page++) {
                         const response = await transport(
                           `${source}/ds/${org}/control?offset=${encodeURIComponent(nextOffset)}`,
                           {
@@ -201,59 +205,76 @@ export function makeLabStreamReader(input: {
                           await response.body?.cancel();
                           throw refuse(502);
                         }
-                        const body = response.body
-                          ? await readBoundedBody(response.body, maxBytes - totalBytes)
-                          : new Uint8Array();
-                        if (body === undefined) throw refuse(413);
-                        totalBytes += body.length;
-                        if (body.length > 0) chunks.push(body);
                         const headerOffset = response.headers.get('stream-next-offset');
-                        if (response.headers.get('stream-up-to-date') === 'true') break;
+                        const upToDate = response.headers.get('stream-up-to-date') === 'true';
+                        const streamReader = response.body?.getReader();
+                        try {
+                          while (streamReader && cutoffOffset === null) {
+                            const chunk = await streamReader.read();
+                            if (chunk.done) break;
+                            if (!chunk.value.length) continue;
+                            pending =
+                              pending.length === 0
+                                ? chunk.value
+                                : Buffer.concat([pending, chunk.value]);
+                            let pos = 0;
+                            while (pos + 4 <= pending.length) {
+                              const len =
+                                ((pending[pos]! << 24) |
+                                  (pending[pos + 1]! << 16) |
+                                  (pending[pos + 2]! << 8) |
+                                  pending[pos + 3]!) >>>
+                                0;
+                              if (len < 1 || len > 8192) throw refuse(502);
+                              const end = pos + 4 + len;
+                              if (end > pending.length) break;
+                              const frame = pending.subarray(pos, end);
+                              const decoded = decodeRecord(frame.subarray(4));
+                              if (Result.isFailure(decoded)) throw refuse(502);
+                              const recordStart = absoluteOffset;
+                              const recordEnd = absoluteOffset + frame.length;
+                              if (recordStart >= startByte) {
+                                retainedBytes += frame.length;
+                                if (retainedBytes > maxBytes) throw refuse(413);
+                                retained.push(new Uint8Array(frame));
+                              }
+                              absoluteOffset = recordEnd;
+                              boundaries.add(absoluteOffset);
+                              pos = end;
+                              const body = decoded.success.body;
+                              if (body.type === 'ordinary') {
+                                const op = body.operation;
+                                const invalidated =
+                                  ((op.type === 'revokeDevice' ||
+                                    op.type === 'revokeDeviceAndPublishEpoch') &&
+                                    op.target.equals(identity.deviceId)) ||
+                                  (op.type === 'admitDevice' &&
+                                    op.replaces?.equals(identity.deviceId) === true) ||
+                                  ((op.type === 'removeMember' ||
+                                    op.type === 'removeMemberAndPublishEpoch') &&
+                                    op.membershipId.equals(identity.memberInstance));
+                                if (invalidated) {
+                                  cutoffOffset = absoluteOffset;
+                                  break;
+                                }
+                              }
+                            }
+                            pending =
+                              pos === pending.length ? new Uint8Array(0) : pending.subarray(pos);
+                          }
+                        } finally {
+                          if (cutoffOffset !== null) {
+                            await streamReader?.cancel().catch(() => undefined);
+                          }
+                          streamReader?.releaseLock();
+                        }
+                        if (cutoffOffset !== null) break;
+                        if (upToDate) break;
                         if (!headerOffset || headerOffset === nextOffset) throw refuse(502);
                         nextOffset = headerOffset;
                       }
-                      const full = Buffer.concat(chunks);
-                      const boundaries = new Set<number>([0]);
-                      let cursor = 0;
-                      let cutoffOffset: number | null = null;
-                      while (cursor + 4 <= full.length) {
-                        const len = full.readUInt32BE(cursor);
-                        const end = cursor + 4 + len;
-                        if (end > full.length) throw refuse(502);
-                        const decoded = decodeRecord(full.subarray(cursor + 4, end));
-                        if (Result.isFailure(decoded)) throw refuse(502);
-                        cursor = end;
-                        boundaries.add(cursor);
-                        const body = decoded.success.body;
-                        if (body.type === 'ordinary') {
-                          const op = body.operation;
-                          const invalidated =
-                            ((op.type === 'revokeDevice' ||
-                              op.type === 'revokeDeviceAndPublishEpoch') &&
-                              op.target.equals(identity.deviceId)) ||
-                            (op.type === 'admitDevice' &&
-                              op.replaces?.equals(identity.deviceId) === true) ||
-                            ((op.type === 'removeMember' ||
-                              op.type === 'removeMemberAndPublishEpoch') &&
-                              op.membershipId.equals(identity.memberInstance));
-                          if (invalidated) {
-                            cutoffOffset = cursor;
-                            break;
-                          }
-                        }
-                      }
-                      if (cutoffOffset === null) throw refuse(403);
-                      if (prior) {
-                        const priorOffset = prior.headers.find(
-                          ([name]) => name === 'stream-next-offset'
-                        )?.[1];
-                        if (
-                          priorOffset !== undefined &&
-                          /^[0-9]{20}$/.test(priorOffset) &&
-                          Number(priorOffset) <= cutoffOffset
-                        )
-                          return prior;
-                      }
+                      if (cutoffOffset === null || (pending.length > 0 && cutoffOffset === null))
+                        throw refuse(403);
                       const cutoffToken = String(cutoffOffset).padStart(20, '0');
                       const headers: Array<readonly [string, string]> = [
                         ['content-type', 'application/octet-stream'],
@@ -264,10 +285,32 @@ export function makeLabStreamReader(input: {
                         return new LabStreamReply({ status: 200, headers, body: new Uint8Array() });
                       }
                       if (!boundaries.has(startByte)) throw refuse(400);
+                      const readable = Buffer.concat(retained);
+                      if (prior) {
+                        const priorEnd = startByte + prior.body.length;
+                        if (
+                          prior.body.length <= readable.length &&
+                          boundaries.has(priorEnd) &&
+                          Buffer.from(prior.body).equals(readable.subarray(0, prior.body.length))
+                        ) {
+                          const priorUpToDate =
+                            prior.headers.find(([name]) => name === 'stream-up-to-date')?.[1] ??
+                            (priorEnd === cutoffOffset ? 'true' : 'false');
+                          return new LabStreamReply({
+                            status: 200,
+                            headers: [
+                              ['content-type', 'application/octet-stream'],
+                              ['stream-next-offset', String(priorEnd).padStart(20, '0')],
+                              ['stream-up-to-date', priorUpToDate],
+                            ],
+                            body: new Uint8Array(prior.body),
+                          });
+                        }
+                      }
                       return new LabStreamReply({
                         status: 200,
                         headers,
-                        body: new Uint8Array(full.subarray(startByte, cutoffOffset)),
+                        body: new Uint8Array(readable),
                       });
                     },
                     catch: (error) => (error instanceof LabStreamReadError ? error : refuse(502)),

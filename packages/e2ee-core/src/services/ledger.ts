@@ -119,7 +119,10 @@ export class LedgerFeedSource extends Context.Service<
   LedgerFeedSource,
   {
     /** Read after the opaque offset (`'-1'` starts at genesis); return an untrusted page or LedgerFeedError. */
-    readAfter(offset: string): Effect.Effect<LedgerReadPage, LedgerFeedError>;
+    readAfter(
+      offset: string,
+      options?: { readonly maxRecords?: number }
+    ): Effect.Effect<LedgerReadPage, LedgerFeedError>;
   }
 >()('@lody/e2ee-core/LedgerFeedSource') {}
 
