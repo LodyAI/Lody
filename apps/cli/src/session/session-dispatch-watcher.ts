@@ -1465,6 +1465,13 @@ export class SessionDispatchWatcher {
             if (released) void this.enqueueSessionCheck(sessionId);
           });
         }
+        if (guardAction.reason === 'active-session') {
+          // Re-project a refused steer's pending status when its guide entry syncs mid-turn (#2763).
+          if (Object.values(meta.steerTurnStatuses ?? {}).includes('pending')) {
+            await this.deps.executionService.reconcileSteerHistory(sessionId, sessionDoc);
+            ensureActive();
+          }
+        }
         return;
       }
 

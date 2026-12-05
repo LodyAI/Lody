@@ -7,6 +7,7 @@ import { SessionDispatchWatcher } from '../src/session/session-dispatch-watcher'
 import { SessionExecutionService } from '../src/session/session-execution-service';
 import { SessionDocument, type LoroDocumentManager } from '../src/lib/loro/doc';
 import { composeTestSessionDoc } from './session-doc-fixture';
+import { createBaseDeps } from './session-execution-service-helpers';
 import { LoroDoc } from 'loro-crdt';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -1252,6 +1253,62 @@ describe('SessionDispatchWatcher', () => {
       }
     }
   );
+
+  it('re-projects a refused steer onto a guide entry that synced mid-turn', async () => {
+    const sessionId = 'steer-late-entry' as SessionId;
+    let meta: SessionMeta = {
+      id: sessionId,
+      machineId: 'machine-1',
+      userId: 'user-1',
+      createdAt: '2026-12-05T00:00:00Z',
+      cliType: 'builtin',
+      agentType: 'codex',
+      status: { type: 'running' },
+      steerTurnStatuses: { 'guide-user': 'pending' },
+    };
+    const repo = {
+      getDocMeta: async () => ({ meta }),
+      upsertDocMeta: async (_room: string, patch: Partial<SessionMeta>) => {
+        meta = { ...meta, ...patch };
+      },
+    };
+    const loro = new LoroDoc();
+    loro.setPeerId('1');
+    const doc = new SessionDocument(repo as never, sessionId, async () => {}, createSilentLogger());
+    composeTestSessionDoc(doc, {
+      doc: loro,
+      history: [
+        { ...createPendingUserTurn('guide-user', 'synthetic guide'), status: 'pending_apply' },
+      ],
+    });
+    const service = new SessionExecutionService(
+      createBaseDeps({
+        workspaceDocument: {
+          repo,
+          getOrCreateSessionDoc: vi.fn(async () => doc),
+        } as unknown as LoroDocumentManager,
+      })
+    );
+    const executionService = Object.assign(Object.create(service), {
+      getExecutionSnapshot: () => ({ hasActiveTurn: true }),
+    }) as SessionExecutionService;
+    const watcher = createWatcher({
+      logger: createSilentLogger(),
+      machineId: 'machine-1',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      workspaceDocument: { repo, getOrCreateSessionDoc: vi.fn(async () => doc) } as never,
+      executionService,
+      canUseMachine: createAllowMachineAccess(),
+    });
+
+    await runMaybeHandleSession(watcher, sessionId);
+
+    const guide = (loro.getList('history').toJSON() as SessionHistoryInput[]).find(
+      (entry) => entry.id === 'guide-user'
+    );
+    expect(['pending', 'seen']).toContain(guide?.status);
+    doc.mirror.dispose();
+  });
 
   it.each([
     'claimed',
