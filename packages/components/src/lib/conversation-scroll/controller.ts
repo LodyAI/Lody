@@ -17,6 +17,7 @@ import {
   FIXED_ROW_KINDS,
   type CycleDiagnostic,
   type EngineRow,
+  type EntryAnchorRequest,
   type Intent,
   type MovementClass,
   type ReadingAnchor,
@@ -76,6 +77,7 @@ const easeOutCubic = (t: number): number => 1 - (1 - t) ** 3;
 const NAVIGATION_REASONS = new Set([
   'scroll-to-bottom',
   'jump',
+  'entry-anchor',
   'send',
   'glide-start',
   'glide',
@@ -173,6 +175,7 @@ export interface ControllerOptions {
   host: ScrollHost;
   callbacks?: ControllerCallbacks;
   savedState?: SavedScrollState | null;
+  entryAnchor?: EntryAnchorRequest | null;
   layoutVersion?: string;
   /** Viewport height to plan the very first render with, before the viewport is mounted. */
   initialViewportHeight?: number;
@@ -218,6 +221,10 @@ export class ScrollController {
   private lastReportedScroll: number | null = null;
   private synchronousCommits = 0;
   private updateLoopError: ConversationScrollUpdateLoopError | null = null;
+  private entryAnchorToken = 0;
+  private completedEntryToken = 0;
+  private pendingEntryAnchor: EntryAnchorRequest | null = null;
+  private appliedEntryAnchor: { token: number; rowKey: string } | null = null;
 
   constructor(options: ControllerOptions) {
     this.host = options.host;
@@ -229,7 +236,13 @@ export class ScrollController {
       options.layoutVersion ?? saved?.sizes?.layoutVersion ?? '',
       saved?.sizes ?? null
     );
-    if (saved?.intent.kind === 'read') {
+    const initialEntry = options.entryAnchor ?? null;
+    const hasEntryAnchor = Boolean(initialEntry && initialEntry.token > 0);
+    if (hasEntryAnchor && initialEntry) {
+      this.entryAnchorToken = initialEntry.token;
+      this.pendingEntryAnchor = initialEntry;
+    }
+    if (!hasEntryAnchor && saved?.intent.kind === 'read') {
       const { anchor, screenY, replyRoom, disclosureSpace } = saved.intent;
       this.intent = { kind: 'read', anchor, screenY };
       this.replyRoom =
@@ -268,6 +281,49 @@ export class ScrollController {
     if (this.geometry.setRows(rows) && this.tx) {
       this.tx = null;
     }
+  }
+
+  syncEntryAnchor(request: EntryAnchorRequest | null): void {
+    if (!request || request.token <= 0) {
+      this.pendingEntryAnchor = null;
+      return;
+    }
+    if (request.token > this.entryAnchorToken) {
+      this.entryAnchorToken = request.token;
+      this.appliedEntryAnchor = null;
+    }
+    if (request.token <= this.completedEntryToken) {
+      this.pendingEntryAnchor = null;
+      return;
+    }
+    if (request.rowKey === null) {
+      if (request.synced && this.rows.length > 0) {
+        this.completedEntryToken = request.token;
+        this.pendingEntryAnchor = null;
+        this.appliedEntryAnchor = null;
+      } else {
+        this.pendingEntryAnchor = request;
+      }
+      return;
+    }
+    if (
+      this.appliedEntryAnchor?.token === request.token &&
+      this.appliedEntryAnchor.rowKey === request.rowKey
+    ) {
+      if (request.synced) {
+        this.completedEntryToken = request.token;
+        this.appliedEntryAnchor = null;
+      }
+      this.pendingEntryAnchor = null;
+      return;
+    }
+    if (
+      this.pendingEntryAnchor?.token !== request.token ||
+      this.pendingEntryAnchor.rowKey !== request.rowKey
+    ) {
+      this.tx = null;
+    }
+    this.pendingEntryAnchor = request;
   }
 
   /** Rows native selection needs mounted (Virtua indexes: the list's own indexes). */
@@ -352,7 +408,7 @@ export class ScrollController {
     // the list with the same layout. Starting a fresh cycle every time, then
     // reporting the offset again, is the React #185 nested-update loop.
     if (!this.tx) {
-      if (this.isSettled()) return true;
+      if (!this.hasApplicablePendingEntryAnchor() && this.isSettled()) return true;
     }
     this.checkSynchronousCommitBudget();
     if (!this.tx) {
@@ -469,6 +525,7 @@ export class ScrollController {
   /** Reader input that releases follow (upward wheel, upward keys, drag up). */
   release(_reason: string): void {
     if (this.disposed) return;
+    this.cancelEntryAnchor();
     const interruptedGlide = this.glide !== null;
     this.cancelGlide();
     // A reader already reading keeps their anchor, unless they interrupted a
@@ -481,6 +538,7 @@ export class ScrollController {
 
   setPointerHeld(held: boolean): void {
     if (held) {
+      this.cancelEntryAnchor();
       this.cancelDiscreteFrame();
       this.input = {
         kind: 'pointer',
@@ -497,6 +555,7 @@ export class ScrollController {
 
   /** A wheel or navigation key routed to this conversation, before scrolling. */
   onReaderInput(upward: boolean, { confirmOnly = false }: { confirmOnly?: boolean } = {}): void {
+    this.cancelEntryAnchor();
     const previousGesture = this.input.kind === 'discrete' ? this.input.gesture : null;
     this.cancelDiscreteFrame();
     let startedAt: number | null = null;
@@ -533,6 +592,7 @@ export class ScrollController {
   setTouchActive(active: boolean, continuesAfterRelease = true): void {
     if (this.disposed) return;
     if (active) {
+      this.cancelEntryAnchor();
       this.cancelDiscreteFrame();
       this.input = { kind: 'touch-dragging', gesture: null };
       if (!this.hidden && this.contentShift !== 0 && this.rows.length > 0) {
@@ -618,6 +678,7 @@ export class ScrollController {
       screenY -=
         rowY + revealOffsetPx - this.viewportHeight + Math.min(96, this.viewportHeight / 4);
     }
+    this.cancelEntryAnchor();
     this.resetReaderInput();
     this.cancelGlide();
     this.setIntent({ kind: 'read', anchor: anchorOfRow(row, offsetPx), screenY });
@@ -628,6 +689,7 @@ export class ScrollController {
 
   scrollToBottom(): void {
     if (this.disposed) return;
+    this.cancelEntryAnchor();
     this.resetReaderInput();
     this.cancelGlide();
     this.setIntent({ kind: 'follow' });
@@ -639,6 +701,7 @@ export class ScrollController {
     if (this.disposed) return;
     const row = this.rows[index];
     if (!row) return;
+    this.cancelEntryAnchor();
     this.resetReaderInput();
     this.cancelGlide();
     const anchor = this.anchorForRow(index);
@@ -657,6 +720,7 @@ export class ScrollController {
     if (this.disposed) return;
     const row = this.rows[index];
     if (!row) return;
+    this.cancelEntryAnchor();
     this.resetReaderInput();
     this.cancelGlide();
     const settle: Intent = { kind: 'sent', rowKey: row.key };
@@ -852,15 +916,21 @@ export class ScrollController {
     const reshown = this.reshown;
     this.reshown = false;
     this.refreshViewport(reshown || !this.viewportKnown);
+    const appliedEntry = this.applyPendingEntryAnchor();
     if (this.host.isSuppressed() && this.intent.kind === 'follow') this.release('suppressed');
     const sampled = this.readScrollTop();
     let movement: MovementClass = 'none';
-    if (!reshown && this.lastObserved && Math.abs(sampled - this.lastObserved.scrollTop) >= 0.5) {
+    if (
+      !reshown &&
+      !appliedEntry &&
+      this.lastObserved &&
+      Math.abs(sampled - this.lastObserved.scrollTop) >= 0.5
+    ) {
       movement = this.classify(sampled);
       this.applyMovement(movement, sampled, previousPlan);
     }
     this.tx = {
-      reason,
+      reason: appliedEntry ? 'entry-anchor' : reason,
       pass: 1,
       supplementary: 0,
       worstCase: false,
@@ -871,11 +941,58 @@ export class ScrollController {
       movement,
       relative:
         !reshown &&
+        !appliedEntry &&
         this.intent.kind === 'read' &&
         this.lastObserved !== null &&
         !this.glide &&
         !NAVIGATION_REASONS.has(reason),
     };
+  }
+
+  private hasApplicablePendingEntryAnchor(): boolean {
+    const pending = this.pendingEntryAnchor;
+    if (!pending || pending.token <= this.completedEntryToken) return false;
+    if (pending.rowKey === null) return pending.synced && this.rows.length > 0;
+    return this.geometry.indexOfKey(pending.rowKey) >= 0;
+  }
+
+  private applyPendingEntryAnchor(): boolean {
+    const pending = this.pendingEntryAnchor;
+    if (!pending || pending.token <= this.completedEntryToken) {
+      this.pendingEntryAnchor = null;
+      return false;
+    }
+    if (pending.rowKey === null) {
+      if (pending.synced && this.rows.length > 0) {
+        this.completedEntryToken = pending.token;
+        this.pendingEntryAnchor = null;
+        this.appliedEntryAnchor = null;
+      }
+      return false;
+    }
+    const index = this.geometry.indexOfKey(pending.rowKey);
+    if (index < 0) return false;
+    const anchor = this.anchorForRow(index);
+    if (!anchor) return false;
+    this.pendingEntryAnchor = null;
+    this.appliedEntryAnchor = { token: pending.token, rowKey: pending.rowKey };
+    if (pending.synced) {
+      this.completedEntryToken = pending.token;
+      this.appliedEntryAnchor = null;
+    }
+    this.cancelGlide();
+    this.resetReaderInput();
+    this.replyRoom = 0;
+    this.setIntent({ kind: 'read', anchor, screenY: 0, align: 'content-top' });
+    return true;
+  }
+
+  private cancelEntryAnchor(): void {
+    if (this.entryAnchorToken > this.completedEntryToken) {
+      this.completedEntryToken = this.entryAnchorToken;
+    }
+    this.pendingEntryAnchor = null;
+    this.appliedEntryAnchor = null;
   }
 
   private continueTransaction(): void {
@@ -1058,6 +1175,25 @@ export class ScrollController {
       if (this.requestCoverageCommit(tx)) return;
     }
     if (covered) {
+      if (
+        this.viewportKnown &&
+        this.intent.kind === 'read' &&
+        this.intent.align === 'content-top'
+      ) {
+        const resolved = resolveAnchor(this.rows, this.intent.anchor, this.geometry);
+        if (resolved) {
+          const settledScreenY =
+            this.contentTop +
+            this.geometry.offset(resolved.index) +
+            resolved.offsetPx -
+            actual;
+          this.intent = {
+            kind: 'read',
+            anchor: this.intent.anchor,
+            screenY: settledScreenY,
+          };
+        }
+      }
       this.lastObserved = {
         scrollTop: actual,
         maxScrollTop: maxNow,
@@ -1226,6 +1362,9 @@ export class ScrollController {
   private readTargetScrollTop(intent: Extract<Intent, { kind: 'read' }>): number | null {
     const resolved = resolveAnchor(this.rows, intent.anchor, this.geometry);
     if (!resolved) return null;
+    if (intent.align === 'content-top') {
+      return this.geometry.offset(resolved.index) + resolved.offsetPx;
+    }
     const screenY = resolved.fellBack ? 0 : intent.screenY;
     return this.contentTop + this.geometry.offset(resolved.index) + resolved.offsetPx - screenY;
   }
@@ -1234,6 +1373,12 @@ export class ScrollController {
   private targetScrollTop(): number {
     const max = this.maxScrollTop();
     const clamp = (value: number) => Math.min(Math.max(0, value), max);
+    if (this.pendingEntryAnchor?.rowKey) {
+      const pendingIndex = this.geometry.indexOfKey(this.pendingEntryAnchor.rowKey);
+      if (pendingIndex >= 0) {
+        return clamp(this.geometry.offset(pendingIndex));
+      }
+    }
     if (this.glide) {
       const index = this.geometry.indexOfKey(this.glide.rowKey);
       if (index >= 0) {
@@ -1291,6 +1436,10 @@ export class ScrollController {
 
   private anchorIndex(): number {
     const length = this.rows.length;
+    if (this.pendingEntryAnchor?.rowKey) {
+      const pendingIndex = this.geometry.indexOfKey(this.pendingEntryAnchor.rowKey);
+      if (pendingIndex >= 0) return pendingIndex;
+    }
     if (this.glide) {
       const index = this.geometry.indexOfKey(this.glide.rowKey);
       if (index >= 0) return index;
@@ -1355,6 +1504,7 @@ export class ScrollController {
     if (movement === 'none' || movement === 'own-write') return;
     const last = this.lastObserved;
     if (movement === 'reader') {
+      this.cancelEntryAnchor();
       this.disclosureSpace = false;
       // Scroll steps precede animation callbacks. Actual movement confirms the
       // input for this sequence; a no-op input expires without needing scrollend.
