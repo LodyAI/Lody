@@ -217,8 +217,9 @@ export function createRemoteLoroHistoryReader(port: RemoteLoroHistoryPort): Sess
       if (next.len !== page.len || next.start !== at || next.rows.length === 0)
         throw new Error('remote_history_changed_during_read');
       for (const [offset, cells] of next.rows.entries()) {
-        const row = directoryRow(next.start + offset, cells);
-        remember(row.position, row.turnId);
+        const position = next.start + offset;
+        const row = directoryRow(position, cells);
+        remember(position, row.turnId);
         rows.push(row);
       }
       at = next.start + next.rows.length;
