@@ -17,3 +17,6 @@ sha2.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 zstd.workspace = true
+
+[lints]
+workspace = true

@@ -29,3 +29,6 @@ lody-sqlite.workspace = true
 lody-worktree.workspace = true
 serde_json = { workspace = true, optional = true }
 tokio.workspace = true
+
+[lints]
+workspace = true
