@@ -21,6 +21,7 @@ import {
 } from './schedule-command-client';
 import { executeScheduleCommand, type ScheduleCommandContext } from './schedule-command-service';
 import { publishScheduleEditProposal } from './schedule-proposal';
+import * as workspaceClient from '../workspace';
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -1033,5 +1034,102 @@ describe('proposing a change to an existing schedule', () => {
         requestId: 'resume-private-mismatch',
       })
     ).rejects.toThrow('machine owned by the creator');
+  });
+
+  it('uses canRequestMachineForCliToken for direct human CLI access to managed cloud machines while using canUseMachineForCliToken on the cloud daemon', async () => {
+    const h = await fixture();
+    h.context.localOnly = false;
+    h.notificationSync.mockResolvedValue(true);
+
+    let machineOwnerUserId = 'svc_ws_workspace';
+    const originalGetDocMeta = h.context.manager.repo.getDocMeta.bind(h.context.manager.repo);
+    h.context.manager.repo.getDocMeta = async (id: string) => {
+      if (id === 'machine-machine') {
+        return {
+          meta: {
+            id: 'machine',
+            ownerUserId: machineOwnerUserId,
+            protocolCapabilities: { schedules: 4, managedCloudSchedules: 1 },
+          },
+        } as never;
+      }
+      return originalGetDocMeta(id);
+    };
+
+    const canRequestSpy = vi
+      .spyOn(workspaceClient, 'canRequestMachineForCliToken')
+      .mockResolvedValue({ allowed: true });
+    const canUseSpy = vi
+      .spyOn(workspaceClient, 'canUseMachineForCliToken')
+      .mockResolvedValue({ allowed: true });
+
+    await h.repository.save({
+      scheduleId: 'alice-direct',
+      draft: h.draft,
+      actorId: 'member-alice',
+      now: 1,
+      activationId: 'alice-direct-init',
+      activityId: 'create-alice-direct',
+      create: true,
+    });
+
+    h.context.auth = {
+      ...h.context.auth,
+      userId: 'member-alice',
+      token: 'human-cli-token',
+      machineId: 'laptop-1',
+    };
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'resume',
+        scheduleId: 'alice-direct',
+        requestId: 'resume-direct',
+      })
+    ).resolves.toEqual({ ok: true, scheduleId: 'alice-direct' });
+    expect(canRequestSpy).toHaveBeenCalledTimes(1);
+    expect(canRequestSpy).toHaveBeenCalledWith({
+      token: 'human-cli-token',
+      workspaceId: 'workspace',
+      machineId: 'machine',
+      requesterUserId: 'member-alice',
+    });
+    expect(canUseSpy).not.toHaveBeenCalled();
+
+    machineOwnerUserId = 'owner';
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'resume',
+        scheduleId: 'alice-direct',
+        requestId: 'resume-private-other',
+      })
+    ).rejects.toThrow('machine owned by the creator');
+
+    canRequestSpy.mockClear();
+    machineOwnerUserId = 'svc_ws_workspace';
+    h.owner('member-alice');
+    h.context.auth = {
+      ...h.context.auth,
+      userId: 'svc_ws_workspace',
+      token: 'daemon-svc-token',
+      machineId: 'machine',
+    };
+    h.context.requesterSessionId = 'session' as never;
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'propose',
+        requestId: 'daemon-propose-default',
+        title: 'Cloud cron',
+        prompt: 'Check health.',
+        rule: { kind: 'daily', hour: 9, minute: 0 },
+      })
+    ).resolves.toMatchObject({ ok: true, pending: true });
+    expect(canUseSpy).toHaveBeenCalledTimes(1);
+    expect(canUseSpy).toHaveBeenCalledWith({
+      token: 'daemon-svc-token',
+      workspaceId: 'workspace',
+      machineId: 'machine',
+      requesterUserId: 'member-alice',
+    });
+    expect(canRequestSpy).not.toHaveBeenCalled();
   });
 });

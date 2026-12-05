@@ -523,31 +523,17 @@ export async function createScheduleWorkspace(args: {
     startedAt: number,
     controller: AbortController
   ): Promise<void> => {
-    if (alarms.length <= MAX_CLOUD_MACHINE_ALARMS_PER_BATCH) {
-      await callReconcileMutationWithTimeout(
-        {
-          cliToken: auth.token,
-          workspaceId,
-          lodyMachineId: auth.machineId,
-          alarms: [...alarms],
-        },
-        controller
-      );
-      return;
-    }
     const generation = randomUUID();
-    const totalChunks = Math.ceil(alarms.length / MAX_CLOUD_MACHINE_ALARMS_PER_BATCH);
-    let dispatchedChunk = false;
+    const totalChunks = Math.max(1, Math.ceil(alarms.length / MAX_CLOUD_MACHINE_ALARMS_PER_BATCH));
     for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
       if (disposed || controller.signal.aborted) {
-        if (dispatchedChunk) {
+        if (chunkIndex > 0) {
           lastReconciledAlarmHash = undefined;
         }
         throw new Error('Alarm reconcile aborted');
       }
       const start = chunkIndex * MAX_CLOUD_MACHINE_ALARMS_PER_BATCH;
       const chunk = alarms.slice(start, start + MAX_CLOUD_MACHINE_ALARMS_PER_BATCH);
-      dispatchedChunk = true;
       try {
         await callReconcileMutationWithTimeout(
           {
@@ -565,9 +551,7 @@ export async function createScheduleWorkspace(args: {
           controller
         );
       } catch (error) {
-        if (chunkIndex > 0 || dispatchedChunk) {
-          lastReconciledAlarmHash = undefined;
-        }
+        lastReconciledAlarmHash = undefined;
         throw error;
       }
     }

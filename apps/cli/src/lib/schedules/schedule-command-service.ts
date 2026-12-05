@@ -34,7 +34,11 @@ import {
 import { SYNC_CONFIRMATION_TIMEOUT_MS } from '@/lib/loro/timeout-utils';
 import { ensureWorkspaceMetaSynced, type AuthContext } from '../command-runtime';
 import type { LoroDocumentManager } from '../loro/doc';
-import { canUseMachineForCliToken, type WorkspaceSummary } from '../workspace';
+import {
+  canRequestMachineForCliToken,
+  canUseMachineForCliToken,
+  type WorkspaceSummary,
+} from '../workspace';
 import { createSessionBackend } from '@/session/session-backend';
 import { readMergedAgentConfigById } from '../agent-config-machine-flock';
 import { publishScheduleEditProposal, publishScheduleProposal } from './schedule-proposal';
@@ -98,6 +102,7 @@ export async function executeScheduleCommand(
   const verifyCloudMachineMember = async (
     targetMachineId: string,
     ownerId: string,
+    mode: 'daemon_for_requester' | 'requester_token',
     localProjectId?: string
   ): Promise<boolean> => {
     if (context.authorizeMember) {
@@ -107,13 +112,22 @@ export async function executeScheduleCommand(
         ...(localProjectId !== undefined ? { localProjectId } : {}),
       });
     }
-    const verdict = await canUseMachineForCliToken({
-      token: auth.token,
-      workspaceId,
-      machineId: targetMachineId,
-      requesterUserId: ownerId,
-      ...(localProjectId !== undefined ? { localProjectId } : {}),
-    });
+    const verdict =
+      mode === 'daemon_for_requester'
+        ? await canUseMachineForCliToken({
+            token: auth.token,
+            workspaceId,
+            machineId: targetMachineId,
+            requesterUserId: ownerId,
+            ...(localProjectId !== undefined ? { localProjectId } : {}),
+          })
+        : await canRequestMachineForCliToken({
+            token: auth.token,
+            workspaceId,
+            machineId: targetMachineId,
+            requesterUserId: ownerId,
+            ...(localProjectId !== undefined ? { localProjectId } : {}),
+          });
     return verdict.allowed;
   };
   if (requesterSessionId) {
@@ -125,7 +139,7 @@ export async function executeScheduleCommand(
     if (isManagedCloudDaemon) {
       if (!meta.userId || isWorkspaceServicePrincipalForWorkspace(meta.userId, workspaceId))
         throw new Error('Schedule tools require the invoking Session owner');
-      if (!(await verifyCloudMachineMember(auth.machineId, meta.userId)))
+      if (!(await verifyCloudMachineMember(auth.machineId, meta.userId, 'daemon_for_requester')))
         throw new Error('Schedule tools require a current workspace member');
       effectiveUserId = meta.userId;
     } else if (meta.userId !== auth.userId) {
@@ -308,7 +322,14 @@ export async function executeScheduleCommand(
           : existingDocument?.definition.project?.kind === 'local'
             ? existingDocument.definition.project.localProjectId
             : undefined;
-      if (!(await verifyCloudMachineMember(machine.id, effectiveUserId, localProjectId)))
+      if (
+        !(await verifyCloudMachineMember(
+          machine.id,
+          effectiveUserId,
+          isManagedCloudDaemon ? 'daemon_for_requester' : 'requester_token',
+          localProjectId
+        ))
+      )
         throw new Error('Schedules can run only for an authorized workspace member');
     } else if (machine.ownerUserId !== effectiveUserId) {
       throw new Error('Schedules can run only on a machine owned by the creator');

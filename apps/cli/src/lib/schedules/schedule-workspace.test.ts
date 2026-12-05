@@ -144,6 +144,7 @@ function createWorkspaceHarness(options: {
   ) => Promise<void>;
   reconcileRetryCooldownMs?: number;
   reconcileMissingFunctionCooldownMs?: number;
+  reconcileTimeoutMs?: number;
 }) {
   let now = options.initialNow;
   const workspaceId = 'ws-1' as WorkspaceId;
@@ -265,6 +266,7 @@ function createWorkspaceHarness(options: {
         reconcileCloudAlarms: options.reconcileCloudAlarms,
         reconcileRetryCooldownMs: options.reconcileRetryCooldownMs,
         reconcileMissingFunctionCooldownMs: options.reconcileMissingFunctionCooldownMs,
+        reconcileTimeoutMs: options.reconcileTimeoutMs,
         storeFilename: ':memory:',
         logger: silentLogger,
         hasSessionWork: () => false,
@@ -367,6 +369,12 @@ describe('schedule-workspace cloud machine pre-warm and alarm reconciliation', (
           activeFrom: 0,
         },
       ],
+      batch: {
+        generation: expect.any(String),
+        chunkIndex: 0,
+        totalChunks: 1,
+        startedAt: 300_000,
+      },
     });
 
     memberAllowed = false;
@@ -641,6 +649,76 @@ describe('schedule-workspace cloud machine pre-warm and alarm reconciliation', (
     expect(reconcileCloudAlarms).toHaveBeenCalledTimes(4);
     expect(reconcileCloudAlarms.mock.calls[3]?.[0].alarms).toHaveLength(1);
     expect(reconcileCloudAlarms.mock.calls[3]?.[0].alarms[0]?.scheduleId).toBe('sched-000');
+  });
+
+  it('includes batch.startedAt on single-batch reconciles and invalidates lastReconciledAlarmHash when a single-batch request times out before reverting to A', async () => {
+    let callIndex = 0;
+    const reconcileCloudAlarms = vi.fn(
+      async (_input: ReconcileMachineScheduleAlarmsInput, opts?: { signal?: AbortSignal }) => {
+        callIndex += 1;
+        if (callIndex === 2) {
+          return await new Promise<void>((_resolve, reject) => {
+            opts?.signal?.addEventListener('abort', () => reject(new Error('timeout abort')), {
+              once: true,
+            });
+          });
+        }
+      }
+    );
+    const h = createWorkspaceHarness({
+      initialNow: 100_000,
+      userId: 'svc_ws_ws-1',
+      reconcileCloudAlarms,
+      reconcileTimeoutMs: 25,
+    });
+    await seedSchedule(
+      h.repo,
+      h.workspaceId,
+      makeDocument({ scheduleId: 'sched-a', ownerId: 'user-alice', activeFrom: 200_000 })
+    );
+
+    const ws = await h.start();
+    await ws.evaluate();
+    await ws.flushReconcile?.();
+    expect(reconcileCloudAlarms).toHaveBeenCalledTimes(1);
+    expect(reconcileCloudAlarms.mock.calls[0]?.[0].batch).toEqual({
+      generation: expect.any(String),
+      chunkIndex: 0,
+      totalChunks: 1,
+      startedAt: 100_000,
+    });
+
+    h.registryFlock.set(
+      scheduleRegistryKeys.schedule('sched-b'),
+      buildScheduleRegistryRow(
+        makeDocument({ scheduleId: 'sched-b', ownerId: 'user-alice', activeFrom: 200_000 })
+      )
+    );
+    h.setNow(105_000);
+    await ws.evaluate();
+    await ws.flushReconcile?.();
+    expect(reconcileCloudAlarms).toHaveBeenCalledTimes(2);
+    expect(reconcileCloudAlarms.mock.calls[1]?.[0].batch).toEqual({
+      generation: expect.any(String),
+      chunkIndex: 0,
+      totalChunks: 1,
+      startedAt: 105_000,
+    });
+
+    h.registryFlock.delete(scheduleRegistryKeys.schedule('sched-b'));
+    h.setNow(170_000);
+    await ws.evaluate();
+    await ws.flushReconcile?.();
+    expect(reconcileCloudAlarms).toHaveBeenCalledTimes(3);
+    expect(reconcileCloudAlarms.mock.calls[2]?.[0].alarms.map((a) => a.scheduleId)).toEqual([
+      'sched-a',
+    ]);
+    expect(reconcileCloudAlarms.mock.calls[2]?.[0].batch).toEqual({
+      generation: expect.any(String),
+      chunkIndex: 0,
+      totalChunks: 1,
+      startedAt: 170_000,
+    });
   });
 
   it('uses a long cooldown instead of permanently disabling on missing backend mutation and recovers after cooldown', async () => {
