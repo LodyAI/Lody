@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, unlink } from 'node:fs/promises';
@@ -12,6 +13,7 @@ import {
   KeyRepair,
   LedgerFeed,
   VerifiedLedger,
+  upgradeHaltOf,
 } from '@lody/e2ee-core';
 import {
   epochHistoryPacket,
@@ -19,7 +21,7 @@ import {
   LedgerError,
   hashRecordBytes,
   getCommittedEpochStagingKey,
-  hasVerifiedCheckpoint,
+  hasVerifiedTip,
   restoreVerifiedState,
   verifyLedgerEffect,
   signExecutionIntent,
@@ -37,6 +39,7 @@ import {
   LedgerPinStore,
   LocalStoreError,
   WorkspaceScope,
+  type UpgradeHalt,
 } from '@lody/e2ee-core/services';
 import { type NodeE2eeCustody, type NodeE2eeDevice } from '@lody/e2ee-core/adapters/node-custody';
 import {
@@ -60,7 +63,9 @@ export class CliE2eeRuntimeError extends Data.TaggedError('CliE2eeRuntimeError')
     | 'local-evidence-conflict'
     | 'closed'
     | 'local-history-recovery-required'
-    | 'trusted-pin-unavailable';
+    | 'trusted-pin-unavailable'
+    /** The durable formats-v1 §4.5 authorization halt: update Lody. */
+    | 'upgrade-required';
 }> {}
 const failure = (code: CliE2eeRuntimeError['code']) => new CliE2eeRuntimeError({ code });
 const pinFailure = (error: LocalStoreError) =>
@@ -126,6 +131,35 @@ const decodeOrigin = (value: string): Extract<FeedOrigin, { kind: 'retained' }> 
   return { kind: 'retained', state, offset: decoded.offset };
 };
 
+/** The halt a retained origin written by a newer Lody raises (formats-v1 §4.5), or null.
+ * Such a cache is never rebuilt from the originals by this version. */
+const newerRetainedOrigin = (value: string): UpgradeHalt | null => {
+  const parsed = SavedOriginSchema.safeParse(
+    (() => {
+      try {
+        return JSON.parse(value);
+      } catch {
+        return null;
+      }
+    })()
+  );
+  if (!parsed.success) return null;
+  const head = Bytes.recordHash(unhex(parsed.data.head));
+  const genesis = Bytes.genesisHash(unhex(parsed.data.genesis));
+  const digest = Bytes.recordHash(unhex(parsed.data.digest));
+  if (Result.isFailure(head) || Result.isFailure(genesis) || Result.isFailure(digest)) return null;
+  const restored = restoreVerifiedState({
+    bytes: unhex(parsed.data.bytes),
+    genesis: genesis.success,
+    head: head.success,
+    length: parsed.data.length,
+    stateDigest: digest.success,
+  });
+  return Result.isFailure(restored) && restored.failure.code === 'upgrade-required'
+    ? { position: parsed.data.length - 1, head: head.success }
+    : null;
+};
+
 /** One machine workspace's offline owner. Opening performs only local I/O. Network
  * refresh and key receipt are explicit callers, never prerequisites for local use.
  * The containing Scope must outlive every binding borrowed by a Streams room.
@@ -141,6 +175,8 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
     view: import('@lody/e2ee-core/protocol').LedgerView,
     generation: number
   ) => void;
+  /** The formats-v1 §4.5 halt was recorded: running turns must stop. */
+  onUpgradeRequired?: () => void;
   staging?: Pick<EpochStagingStore['Service'], 'readGroup'>;
 }) {
   const genesisRecord = new Uint8Array(options.genesisRecord);
@@ -188,6 +224,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
     CandidateProtector.layerFromPromises(options.custody.candidate),
     Layer.succeed(DeviceIdentity, {
       signer: options.device,
+      ledgerSigner: options.device.ledgerSigner,
       encryptionKeyPair: options.device.encryption,
     }),
     Layer.succeed(WorkspaceScope, { genesis })
@@ -312,6 +349,12 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
   let feed: LedgerFeed['Service'];
   if (Result.isSuccess(cached)) feed = cached.success;
   else {
+    const newer = typeof cache.origin === 'string' ? newerRetainedOrigin(cache.origin) : null;
+    if (newer) {
+      yield* pins.upgradeRequired.record(newer).pipe(Effect.mapError(pinFailure));
+      yield* Effect.sync(() => options.onUpgradeRequired?.()).pipe(Effect.ignoreCause);
+      return yield* failure('upgrade-required');
+    }
     const view = yield* verifyLedgerEffect({
       anchor: genesis,
       records: originals.map((row) => row.record),
@@ -329,7 +372,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
           : error
       )
     );
-    if (pin && !Result.getOrThrow(hasVerifiedCheckpoint(view, pin)))
+    if (pin && !Result.getOrThrow(hasVerifiedTip(view, pin)))
       return yield* failure('local-evidence-conflict');
     const name = `ledger-feed-${randomUUID()}.sqlite`;
     feed = yield* openFeed(
@@ -373,8 +416,12 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
   const verified = Context.get(context, VerifiedLedger);
   const installed = Context.get(context, InstalledEpochKeys);
   const history = Context.get(context, InstalledEpochHistory);
-  const initialVerifiedView = yield* verified.current();
-  options.onVerifiedLedger?.(initialVerifiedView, executionGeneration);
+  // A durably recorded upgrade stop still opens the owner offline: status reports it and
+  // every authority read keeps refusing until an upgraded client verifies past it.
+  if ((yield* verified.upgradeRequired()) === null) {
+    const initialVerifiedView = yield* verified.current();
+    options.onVerifiedLedger?.(initialVerifiedView, executionGeneration);
+  }
   // Key maintenance journals open on first use, in a child scope created here so they
   // still close after the fence below, as when they were built eagerly.
   const mailbox = options.mailbox;
@@ -447,6 +494,29 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
   const status = Effect.fnUntraced(function* () {
     yield* guard();
     const state = yield* feed.current();
+    // After an unsupported capability declaration nothing is authorized; status still
+    // describes the last verified state so the host can show "Update Lody".
+    const upgradeRequired = yield* verified.upgradeRequired();
+    if (upgradeRequired !== null) {
+      const stopped = state.view.inspectState();
+      return {
+        writeEpoch: null,
+        length: state.view.length,
+        headHash: hex(state.view.head.toBytes()),
+        position: state.bootstrap ? null : state.offset,
+        epoch: stopped.epoch.number,
+        rotationRequired: stopped.epoch.rotationRequired,
+        hasCurrentKey: false,
+        devicePublicKey: hex(options.device.publicKey.toBytes()),
+        deviceId: hex(options.device.deviceId),
+        membershipId: (() => {
+          const device = deviceByTransportKey(stopped, options.device.publicKey);
+          return device ? hex(device.membershipId.toBytes()) : null;
+        })(),
+        protection: options.custody.protection,
+        upgradeRequired,
+      };
+    }
     const view = yield* verified.current();
     const epoch = view.inspectState().epoch.number;
     const key = yield* Effect.result(installed.check(epoch));
@@ -476,11 +546,13 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
       rotationRequired: view.inspectState().epoch.rotationRequired,
       hasCurrentKey: Result.isSuccess(key),
       devicePublicKey: hex(options.device.publicKey.toBytes()),
+      deviceId: hex(options.device.deviceId),
       membershipId: (() => {
-        const device = view.inspectState().devices.get(hex(options.device.publicKey.toBytes()));
+        const device = deviceByTransportKey(view.inspectState(), options.device.publicKey);
         return device ? hex(device.membershipId.toBytes()) : null;
       })(),
       protection: options.custody.protection,
+      upgradeRequired: null as number | null,
     };
   });
   // Fence new callers, then drain admitted local writes before SQLite closes.
@@ -492,6 +564,8 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
   );
   return {
     status: () => serial.withPermit(status()),
+    /** The durable `upgrade-required` stop position, or null; while set nothing is authorized. */
+    upgradeRequired: () => verified.upgradeRequired(),
     /** Current verified authority only; execution freshness must come from an authenticated read. */
     executionLedger: () =>
       serial.withPermit(
@@ -595,15 +669,36 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
           }
           // A concurrent refresh may have already accepted exactly these bytes.
           if (!state.bootstrap && length <= start) return yield* status();
-          yield* feed.accept(
-            {
-              requestOffset: state.offset,
-              nextOffset: page.position,
-              records: records.slice(overlap),
-              upToDate: page.nextCursor === null,
-            },
-            { length, head }
-          );
+          yield* feed
+            .accept(
+              {
+                requestOffset: state.offset,
+                nextOffset: page.position,
+                records: records.slice(overlap),
+                upToDate: page.nextCursor === null,
+              },
+              { length, head }
+            )
+            .pipe(
+              // A genuine unsupported capability declaration stops all authorization
+              // durably, including from the last verified view (core LedgerPinStore).
+              Effect.tapError((error) => {
+                const halt = upgradeHaltOf(error);
+                return halt
+                  ? pins.upgradeRequired.record(halt).pipe(
+                      Effect.mapError(pinFailure),
+                      Effect.andThen(
+                        Effect.sync(() => {
+                          console.warn('[E2EE] Update Lody to keep using this workspace', {
+                            code: 'e2ee_upgrade_required',
+                          });
+                          options.onUpgradeRequired?.();
+                        }).pipe(Effect.ignoreCause)
+                      )
+                    )
+                  : Effect.void;
+              })
+            );
           const updatedVerifiedView = yield* verified.current();
           options.onVerifiedLedger?.(updatedVerifiedView, executionGeneration);
           if (length - compactedAt >= 64) {
@@ -658,7 +753,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
         Effect.gen(function* () {
           yield* guard();
           const state = (yield* verified.current()).inspectState();
-          const own = state.devices.get(hex(options.device.publicKey.toBytes()));
+          const own = deviceByTransportKey(state, options.device.publicKey);
           if (
             !Number.isSafeInteger(epoch) ||
             epoch < 0 ||
@@ -701,6 +796,11 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
     /** This device's execution intent signature (owner decision 2026-11-10). */
     signExecutionIntent: (request: E2eeIntentSigningRequest) =>
       guard().pipe(
+        // No outbound intent while halted (formats-v1 §4.5); the signature itself reads no ledger.
+        Effect.andThen(verified.upgradeRequired()),
+        Effect.flatMap((stop) =>
+          stop === null ? Effect.void : Effect.fail(failure('upgrade-required'))
+        ),
         Effect.andThen(signExecutionIntent({ ...request, genesis, signer: options.device })),
         Effect.map((signature) => signature.toBytes())
       ),
@@ -769,7 +869,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
             return undefined;
           })
         : Effect.fail(failure('invalid-input')),
-    credential: () => options.custody.deviceCredential(genesis, options.device.publicKey),
+    credential: () => options.custody.deviceCredential(genesis, options.device.deviceId),
   };
 });
 export type CliE2eeRuntime = Effect.Success<ReturnType<typeof makeCliE2eeRuntime>>;

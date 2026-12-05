@@ -1,4 +1,10 @@
 import { encryptedGithubTokenPort } from './e2ee/runtime-cloud-port';
+import { projectConfigStore } from '../plugins/project-config-store';
+import { makePluginApproval } from '../plugins/plugin-control-approval';
+import {
+  composeMachineHostDispatch,
+  type ResolveStandalonePluginOperation,
+} from '../plugins/workflow/daemon-command-executor';
 import path from 'node:path';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import type { LodyPresenceStateMap, ManagedDaemonUpgradeOptions } from '@lody/shared';
@@ -8,8 +14,8 @@ import { worktreeGitLegacy } from '@/session/worktree/git-execution-legacy';
 import type {
   LocalE2eeResetRequest,
   LocalE2eeResetResponse,
-  LocalE2eePairingRequest,
-  LocalE2eePrepareReply,
+  LocalE2eePairingRequestV2,
+  LocalE2eePrepareReplyV2,
   LocalE2eeActivateResponse,
 } from '@lody/shared/e2ee-local-pairing';
 import { workspaceSupports } from '@lody/shared/workspace-streams-content';
@@ -19,6 +25,7 @@ import { CliRuntimeStateReporter } from '@/lib/cli-runtime-state';
 import { WorkspaceWatchCoordinator } from '@/lib/code-collab/workspace-watch-coordinator';
 import { listAliveSessionMetas } from '@/lib/command-runtime';
 import type { DaemonWorkspaceAccess } from '@/lib/session-command-environment';
+import { TonboHoldManager } from '@/lib/tonbo-hold';
 import type { CliE2eeWorkspaceLegacy } from '@/lib/e2ee/workspace-legacy';
 import {
   startLocalIpcSocketServers,
@@ -116,6 +123,7 @@ import {
   type SessionMeta,
 } from '@lody/shared';
 import type { LocalLoroDataPlaneServerLegacy } from '@lody/shared/local-loro-data-plane-server';
+import type { PluginRuntime } from '../plugins/plugin-runtime';
 import { Effect } from 'effect';
 import { ScheduleConfigurationError } from './schedules/schedule-engine';
 import {
@@ -188,6 +196,9 @@ function keepsEncryptedMode(
 }
 
 export class LodyFleet {
+  private readonly resolveStandalonePluginOperation?: ResolveStandalonePluginOperation;
+  private pluginWorkspaceId?: string;
+  private plugins?: PluginRuntime;
   private readonly logger: Logger;
   private readonly builtinAgentConfigCliTypes: CliType[];
   private readonly supportRegistryAgentTypes: string[];
@@ -215,6 +226,7 @@ export class LodyFleet {
   ) => Promise<string>;
   private readonly prStatusPoller: PrStatusPollerShape;
   private readonly workspaceWatchCoordinator: WorkspaceWatchCoordinator;
+  private readonly tonboHold: TonboHoldManager;
 
   private readonly runtimes = new Map<string, WorkspaceRuntimeState>();
   private readonly startInFlight = new Map<string, Promise<void>>();
@@ -277,6 +289,7 @@ export class LodyFleet {
   private reconcileRetryDelayMs = 0;
 
   constructor(options: {
+    resolveStandalonePluginOperation?: ResolveStandalonePluginOperation;
     logger: Logger;
     builtinAgentConfigCliTypes: CliType[];
     supportRegistryAgentTypes?: string[];
@@ -297,7 +310,9 @@ export class LodyFleet {
     ) => Promise<string>;
     onFatalAuthFailure?: (error: Error) => void;
     onProcessLifecycleAction?: (action: MachineProcessLifecycleAction) => void;
+    tonboHold?: TonboHoldManager;
   }) {
+    this.resolveStandalonePluginOperation = options.resolveStandalonePluginOperation;
     this.logger = options.logger;
     this.builtinAgentConfigCliTypes = options.builtinAgentConfigCliTypes;
     this.supportRegistryAgentTypes = options.supportRegistryAgentTypes ?? [];
@@ -349,9 +364,11 @@ export class LodyFleet {
       logger: this.logger,
     });
     this.workspaceWatchCoordinator = new WorkspaceWatchCoordinator(this.logger);
+    this.tonboHold = options.tonboHold ?? new TonboHoldManager({ logger: this.logger });
   }
 
   async start(): Promise<void> {
+    this.tonboHold.markActivity('daemon-start');
     if (this.cloudPort.usage) {
       // Start the analytics poster before any events fire (idempotent; no-op
       // without a key). Local platform: telemetry is off by contract (D-O12).
@@ -375,6 +392,18 @@ export class LodyFleet {
 
     this.runtimeStateReporter.setStartupStage('fleet-start');
     const localControlConfig: LocalSessionControlConfig = {
+      approvePluginAction: makePluginApproval(),
+      dispatchPlugin: async ({ command, encryptedWorkspaceId }) => {
+        if (encryptedWorkspaceId !== undefined) {
+          const runtime = this.runtimes.get(encryptedWorkspaceId);
+          if (!runtime) throw Error('Encrypted workspace not running');
+          return runtime.lody.dispatchEncryptedPluginControl(command);
+        }
+        if (!this.plugins) throw new Error('Plugin host unavailable');
+        const { Registry } = await import('../plugins/workflow/plugin-registry');
+        if (!this.plugins || this.stopped) throw new Error('Plugin host unavailable');
+        return this.plugins.runPromise(Effect.flatMap(Registry, (r) => r.dispatch(command)));
+      },
       machineId: this.machineId,
       logger: this.logger,
       dispatchSession: async (message, options) =>
@@ -502,13 +531,43 @@ export class LodyFleet {
       // D-O14: the single implicit workspace is provisioned before bootstrap
       // so a first run and a restart take the same path.
       await traceAsync(this.logger, 'startup.local_workspace_provision', undefined, async () => {
-        await ensureImplicitLocalWorkspace({
+        const workspace = await ensureImplicitLocalWorkspace({
           catalog: this.localWorkspaceCatalog,
           identity: { userId: this.userId, createdAt: new Date(getServerNow()).toISOString() },
           machineId: this.machineId,
           machineName: this.machineName,
           logger: this.logger,
         });
+        if (workspace.role === 'owner' && process.env.LODY_PLUGIN_SAFE_MODE !== '1') {
+          const plugin = await import('../plugins/plugin-runtime').catch(() => {
+            this.logger.warn('Plugin runtime unavailable');
+            return undefined;
+          });
+          if (!plugin || this.stopped) return;
+          const { makePluginRuntime, Registry } = plugin;
+          const daemon = makePluginRuntime(
+            path.join(getLodyDataDir(), 'plugins', encodeURIComponent(workspace.id)),
+            workspace.id,
+            this.machineId,
+            (m) => this.logger.warn(m),
+            undefined,
+            composeMachineHostDispatch(this.resolveStandalonePluginOperation),
+            async (frame) =>
+              (await this.runtimes.get(workspace.id)?.lody.admitPluginEvent(frame)) ?? false,
+            projectConfigStore(
+              () => this.runtimes.get(workspace.id)?.lody.documentManager,
+              workspace.id as WorkspaceId,
+              this.machineId
+            )
+          );
+          this.pluginWorkspaceId = workspace.id;
+          this.plugins = daemon;
+          void daemon.runPromise(Effect.flatMap(Registry, (r) => r.start)).catch(async () => {
+            if (this.plugins === daemon) this.plugins = undefined;
+            this.logger.warn('Plugin catalog unavailable');
+            await daemon.dispose().catch(() => this.logger.warn('Plugin cleanup failed'));
+          });
+        }
       });
     }
 
@@ -799,6 +858,7 @@ export class LodyFleet {
     // Host lease remains held until this shutdown barrier completes.
     const localServicesStopped = Promise.allSettled([
       stopLocalIpcSocketServers(),
+      this.plugins?.dispose(),
       stopLocalTerminalServer(),
       stopLocalLoroDataPlaneServer(),
       stopLodyMcpHttpServer(),
@@ -871,6 +931,7 @@ export class LodyFleet {
     await this.cloudPort.dispose();
 
     this.terminalPtyService.closeAll();
+    await this.tonboHold.stop();
   }
 
   /**
@@ -1227,7 +1288,9 @@ export class LodyFleet {
       const workspaceStartAt = Date.now();
       try {
         lody = await Lody.create({
+          resolveStandalonePluginOperation: this.resolveStandalonePluginOperation,
           logger: workspaceLogger,
+          localPlugin: workspace.id === this.pluginWorkspaceId ? () => this.plugins : undefined,
           onEncryptedAuthorityConfirmed: (startedAt) =>
             this.confirmEncryptedAuthority(workspace.id, startedAt),
           onEncryptedWindowNotice: (active, window) => {
@@ -1321,6 +1384,7 @@ export class LodyFleet {
           genesisHash: workspace.genesisHash,
           workspaceSlug: workspace.slug ?? undefined,
           readWorkspaceAccess: () => this.readWorkspaceAccess(workspace.id),
+          tonboHold: this.tonboHold,
           token: this.cliToken,
           userId: this.userId,
           machineId: this.machineId,
@@ -2591,8 +2655,8 @@ export class LodyFleet {
   }
 
   private async dispatchLocalE2eePairing(
-    message: LocalE2eePairingRequest
-  ): Promise<LocalE2eePrepareReply | LocalE2eeActivateResponse> {
+    message: LocalE2eePairingRequestV2
+  ): Promise<LocalE2eePrepareReplyV2 | LocalE2eeActivateResponse> {
     if (
       this.stopped ||
       this.localPlatform ||
@@ -2643,16 +2707,12 @@ export class LodyFleet {
       workspaceId: workspace.id,
       genesisHash: message.genesisHash,
       pairingSessionId: message.pairingSessionId,
-      frontendSigningPublicKey: message.frontendSigningPublicKey,
-      signingPublicKey: message.signingPublicKey,
+      approverDeviceId: message.approverDeviceId,
+      deviceId: message.machineDeviceId,
+      checkpointPosition: message.checkpointPosition,
+      checkpointHash: message.checkpointHash,
     };
-    // The ledger handoff is a transport hint, not intent: retries with or without it
-    // join the same flight.
     const intent = JSON.stringify(captured);
-    const ledgerHandoff =
-      message.ledgerRecordsHex && message.ledgerPosition
-        ? { recordsHex: message.ledgerRecordsHex, position: message.ledgerPosition }
-        : undefined;
     let flight = this.e2eeActivationInFlight.get(workspace.id);
     if (flight && flight.intent !== intent) throw new Error('e2ee_binding_conflict');
     if (!flight) {
@@ -2669,12 +2729,11 @@ export class LodyFleet {
           accountId: captured.accountId,
           workspaceId: captured.workspaceId,
           genesisHash: captured.genesisHash,
-          expectedSigningPublicKey: captured.signingPublicKey,
+          expectedDeviceId: captured.deviceId,
           pairingSessionId: captured.pairingSessionId,
-          frontendSigningPublicKey: captured.frontendSigningPublicKey,
+          approverDeviceId: captured.approverDeviceId,
           cloud: e2eeCloud,
           onUnavailable: () => this.logger.debug('e2ee_background_unavailable'),
-          ledgerHandoff,
         });
         this.waitingForPairing.delete(workspace.id);
         // Activation verified admission and installed the current key; the runtime start

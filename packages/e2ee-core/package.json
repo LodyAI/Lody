@@ -28,13 +28,12 @@
     "test:browser-custody": "vitest run --config vitest.custody.config.ts"
   },
   "dependencies": {
-    "@hpke/chacha20poly1305": "1.8.0",
-    "@hpke/core": "1.9.0",
-    "@hpke/dhkem-x25519": "1.7.0",
     "@ipld/dag-cbor": "10.0.2",
     "@noble/ciphers": "2.1.1",
+    "@noble/curves": "2.4.0",
     "@noble/ed25519": "3.2.0",
     "@noble/hashes": "2.2.0",
+    "@noble/post-quantum": "0.7.1",
     "better-sqlite3": "catalog:",
     "effect": "catalog:"
   },

@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { Deferred, Effect, Result } from 'effect';
 import { InstalledKeyError } from '@lody/e2ee-core';
 import {
@@ -62,7 +63,7 @@ export function makeLedgerCatchUp(options: LedgerCatchUpOptions) {
     const metadata = inspectContentFrame(frame, 'rpc-request');
     if (Result.isFailure(metadata)) return false;
     const state = view.inspectState();
-    const device = state.devices.get(metadata.success.device);
+    const device = deviceByTransportKey(state, metadata.success.device);
     if (
       !device ||
       device.kind === 'recovery' ||

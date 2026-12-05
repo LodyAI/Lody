@@ -51,9 +51,10 @@ void describe('scripted ACP fixture', () => {
       );
 
     const initialized = await client.agent.request(acp.methods.agent.initialize, {
-      protocolVersion: acp.PROTOCOL_VERSION,
+      protocolVersion: 2,
       clientCapabilities: {},
     });
+    assert.equal(initialized.protocolVersion, acp.PROTOCOL_VERSION);
     assert.equal(initialized.agentInfo?.name, 'Lody Scripted E2E Agent');
     const session = await client.agent.request(acp.methods.agent.session.new, {
       cwd: root,

@@ -35,7 +35,8 @@ export function refStateFromOrg(org: string, state: LedgerState): RefState {
   const owner = state.members.get(toHex(state.owner));
   if (!owner || owner.role !== 'owner') throw new Error('reference-missing-owner');
   const ownerUser = toHex(owner.userId);
-  for (const [id, device] of state.devices) {
+  for (const device of state.devices.values()) {
+    const id = Buffer.from(device.keyBundle.transportPublicKey).toString('hex');
     const member = state.members.get(toHex(device.membershipId));
     if (!member) throw new Error('reference-missing-member');
     const role = member.role;

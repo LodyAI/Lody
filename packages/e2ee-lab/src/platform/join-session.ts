@@ -2,10 +2,14 @@ import { openSqliteStore } from '@lody/e2ee-core/internal';
 import { isAbsolute } from 'node:path';
 import { Data, Effect, Result } from 'effect';
 import { Bytes } from '@lody/e2ee-core';
-import { verifySignature } from '@lody/e2ee-core/protocol';
-import { prepareJoinRequest } from '@lody/e2ee-core/protocol';
-import { joinRequestSigningBytes } from '@lody/e2ee-core/protocol';
-import { labJoinWire, parseLabJoin } from './join-mailbox';
+import type { DeviceSigner } from '@lody/e2ee-core';
+import {
+  deviceIdOf,
+  prepareMemberJoin,
+  verifyMemberEvidence,
+  type DeviceKeySigner,
+} from '@lody/e2ee-core/protocol';
+import { labJoinSigner, labJoinWire, parseLabJoin } from './join-mailbox';
 import { makeLabHttpIdentity } from './http-identity';
 import { makeLabOperations } from './operation-scope';
 export class LabJoinSessionError extends Data.TaggedError('LabJoinSessionError')<{
@@ -15,7 +19,9 @@ export class LabJoinSessionError extends Data.TaggedError('LabJoinSessionError')
  * POST; reopen verifies exact caller Org/device/user/request/enc/expiry context and
  * fixed signature. Receipt is delivery only. No new identity/vault/control layout. */
 export const openLabJoinSession = Effect.fn('Lab.openJoinSession')(function* (
-  input: Parameters<typeof prepareJoinRequest>[0] & {
+  input: Omit<Parameters<typeof prepareMemberJoin>[0], 'signer'> & {
+    /** The joining device: its transport key authenticates, its ledger signer consents. */
+    readonly signer: DeviceSigner & { readonly ledgerSigner: DeviceKeySigner };
     readonly path: string;
     readonly mode: 'create' | 'open';
     readonly baseUrl: string;
@@ -28,6 +34,7 @@ export const openLabJoinSession = Effect.fn('Lab.openJoinSession')(function* (
       publicKey: Result.getOrThrow(Bytes.signingPublicKey(input.signer.publicKey.toBytes())),
       sign: input.signer.sign.bind(input.signer),
     },
+    ledgerSigner: input.signer.ledgerSigner,
   };
   const org = Buffer.from(config.genesis.toBytes()).toString('hex'),
     device = Buffer.from(config.signer.publicKey.toBytes()).toString('hex');
@@ -43,12 +50,22 @@ export const openLabJoinSession = Effect.fn('Lab.openJoinSession')(function* (
     error: () => new LabJoinSessionError({ code: 'storage' }),
     initialize: (connection) =>
       connection.exec(
-        'CREATE TABLE pending_join(id INTEGER PRIMARY KEY CHECK(id=1),org TEXT NOT NULL,device TEXT NOT NULL,original TEXT NOT NULL CHECK(length(original)<=8192));'
+        'CREATE TABLE pending_join(id INTEGER PRIMARY KEY CHECK(id=1),org TEXT NOT NULL,device TEXT NOT NULL,original TEXT NOT NULL CHECK(length(original)<=40000));'
       ),
   });
   const original =
     config.mode === 'create'
-      ? JSON.stringify(labJoinWire(yield* prepareJoinRequest(config)))
+      ? JSON.stringify(
+          labJoinWire(
+            yield* prepareMemberJoin({
+              genesis: config.genesis,
+              requestId: config.requestId,
+              userId: config.userId,
+              expiresAt: config.expiresAt,
+              signer: config.ledgerSigner,
+            })
+          )
+        )
       : yield* sql(() => {
           const row = db
             .prepare('SELECT org,device,original FROM pending_join WHERE id=1')
@@ -58,7 +75,7 @@ export const openLabJoinSession = Effect.fn('Lab.openJoinSession')(function* (
             row.org !== org ||
             row.device !== device ||
             typeof row.original !== 'string' ||
-            row.original.length > 8192
+            row.original.length > 40000
           )
             throw new Error('context');
           return row.original;
@@ -67,19 +84,17 @@ export const openLabJoinSession = Effect.fn('Lab.openJoinSession')(function* (
     parseLabJoin(yield* sql(() => JSON.parse(original) as unknown))
   );
   if (
-    !request.signingPublicKey.equals(config.signer.publicKey) ||
-    !request.requestId.equals(config.requestId) ||
-    !request.userId.equals(config.userId) ||
-    !request.encryptionPublicKey.equals(config.encryptionPublicKey) ||
-    request.expiresAt !== config.expiresAt
+    labJoinSigner(request) !== device ||
+    !Buffer.from(deviceIdOf(request.request.keyBundle)).equals(
+      Buffer.from(config.ledgerSigner.deviceId)
+    ) ||
+    !request.request.requestId.equals(config.requestId) ||
+    !request.request.userId.equals(config.userId) ||
+    request.request.expiresAt !== config.expiresAt
   )
     return yield* new LabJoinSessionError({ code: 'context' });
   yield* Effect.fromResult(
-    verifySignature(
-      request.signingPublicKey.toBytes(),
-      yield* Effect.fromResult(joinRequestSigningBytes(config.genesis, request)),
-      request.signature.toBytes()
-    )
+    verifyMemberEvidence(request.evidence, { genesis: config.genesis, ...request.request })
   );
   if (config.mode === 'create')
     yield* sql(() =>

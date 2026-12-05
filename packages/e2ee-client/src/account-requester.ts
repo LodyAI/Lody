@@ -12,9 +12,11 @@ import type { E2eeAccountPairingRuntime, E2eeWorkspaceRuntime } from '@lody/plat
 import {
   accountUserId,
   decodeRecord,
-  hashRecordBytes,
+  deviceTransportKey,
+  type Bytes,
   type LedgerView,
 } from '@lody/e2ee-core/protocol';
+import { admissionRecordHash as recordHashOf } from './account-pairing';
 import type {
   AccountPairingApproverFilter,
   AccountPairingApproverBatch,
@@ -134,10 +136,11 @@ export function makeAccountPairingBatch(ports: {
     }),
     append: Effect.fnUntraced(function* (workspaces) {
       const reply = yield* ports.append(
-        workspaces.map(({ workspace, requestId, record, credentialHash }) => ({
+        workspaces.map(({ workspace, requestId, record, credentialHash, evidence }) => ({
           workspaceId: workspace.workspaceId,
           requestId,
           recordHex: toHex(record),
+          evidenceHex: toHex(evidence),
           credentialHash: toHex(credentialHash),
         }))
       );
@@ -177,13 +180,18 @@ export function makeAccountPairingBatch(ports: {
  */
 
 const fail = (code: string) => Object.assign(new Error(`e2ee_${code}`), { code });
+/** The snapshot endorser of an admission: its record signer's Ed25519 transport key, which
+ * endorsements still name until phase 5 retires them. */
+const endorserOf = (view: LedgerView, signer: Bytes.DeviceId): { endorser?: string } => {
+  const key = deviceTransportKey(view, signer);
+  return Result.isSuccess(key) ? { endorser: toHex(key.success.toBytes()) } : {};
+};
 
 /** The account-pairing identity of one workspace on this device. */
 export interface AccountPairingIdentity {
-  readonly signingPublicKey: Uint8Array;
-  readonly encryptionPublicKey: Uint8Array;
-  /** Proves possession for `membershipId` (core `prepareDeviceAdmission`). */
-  readonly possessionProof: Uint8Array;
+  /** `possess/v3` evidence for `membershipId` (core `prepareDeviceAdmission`); it names
+   * the device's key bundle, so the request row carries no separate keys. */
+  readonly possessionEvidence: Uint8Array;
   readonly credentialHash: Uint8Array;
 }
 
@@ -252,9 +260,7 @@ export function personalHostAccountPairing(
         (prepared) => {
           const request = decodePersonalRequest(prepared.requestHex);
           return {
-            signingPublicKey: fromHex(request.signingPublicKey),
-            encryptionPublicKey: fromHex(request.encryptionPublicKey),
-            possessionProof: fromHex(request.possessionSignature),
+            possessionEvidence: fromHex(request.possessionEvidence),
             credentialHash: fromHex(request.credentialHash),
           };
         }
@@ -529,9 +535,7 @@ export function makePortableAccountPairingRequester(input: {
               history: checked.history,
             });
             return {
-              signingPublicKey: identity.signingPublicKey,
-              encryptionPublicKey: identity.encryptionPublicKey,
-              possessionProof: identity.possessionProof,
+              possessionEvidence: identity.possessionEvidence,
               credentialHash: identity.credentialHash,
             };
           }),
@@ -542,10 +546,7 @@ export function makePortableAccountPairingRequester(input: {
                 const record = checked.history
                   .flatMap((page) => page.recordsHex)
                   .map(fromHex)
-                  .find(
-                    (bytes) =>
-                      toHex(hashRecordBytes(bytes).toBytes()) === toHex(admissionRecordHash)
-                  );
+                  .find((bytes) => toHex(recordHashOf(bytes)) === toHex(admissionRecordHash));
                 if (!record) return yield* Effect.fail(fail('missing-binding'));
                 const decoded = decodeRecord(record);
                 const pairingSessionId = toHex(admissionRecordHash).slice(0, 32);
@@ -558,7 +559,7 @@ export function makePortableAccountPairingRequester(input: {
                   pairingSessionId,
                   pages: checked.history,
                   ...(Result.isSuccess(decoded) && decoded.success.body.type === 'ordinary'
-                    ? { endorser: toHex(decoded.success.body.signer.toBytes()) }
+                    ? endorserOf(checked.view, decoded.success.body.signer)
                     : {}),
                 });
                 if (host.activate)
@@ -583,8 +584,7 @@ export function makePortableAccountPairingRequester(input: {
               /^(?:[0-9a-f]{2})+$/.test(hints.admissionRecordHex)
             ) {
               const bytes = fromHex(hints.admissionRecordHex);
-              if (toHex(hashRecordBytes(bytes).toBytes()) === toHex(admissionRecordHash))
-                inline = bytes;
+              if (toHex(recordHashOf(bytes)) === toHex(admissionRecordHash)) inline = bytes;
             }
             const checked =
               inline && cached
@@ -599,9 +599,7 @@ export function makePortableAccountPairingRequester(input: {
               checked.history
                 .flatMap((page) => page.recordsHex)
                 .map(fromHex)
-                .find(
-                  (bytes) => toHex(hashRecordBytes(bytes).toBytes()) === toHex(admissionRecordHash)
-                );
+                .find((bytes) => toHex(recordHashOf(bytes)) === toHex(admissionRecordHash));
             if (!record) return yield* Effect.fail(fail('missing-binding'));
             const decoded = decodeRecord(record);
             if (
@@ -651,9 +649,11 @@ export function makePortableAccountPairingRequester(input: {
                 ];
               }
             }
+            const endorser = endorserOf(checked.view, decoded.success.body.signer).endorser;
+            if (!endorser) return yield* Effect.fail(fail('missing-binding'));
             yield* host.acceptAccountInvitation({
               invitationHex: toHex(invitation),
-              endorser: toHex(decoded.success.body.signer.toBytes()),
+              endorser,
               genesisRecordHex: checked.genesisRecordHex,
               membershipId: yield* membership(checked.view),
               pairingSessionId,
@@ -689,13 +689,14 @@ const ACCOUNT_METHODS: readonly (keyof AccountPairingMethods)[] = [
 /** One open workspace session of this device, as the account-pairing approver uses
  * it (`accountApproval` of the personal session). */
 export interface AccountPairingApproverSession {
-  readonly binding: { readonly device: { toBytes(): Uint8Array } };
+  readonly binding: {
+    readonly device: { toBytes(): Uint8Array };
+    readonly deviceId: { toBytes(): Uint8Array };
+  };
   readonly accountApproval: {
     sign(row: {
-      signingPublicKey: Uint8Array;
-      encryptionPublicKey: Uint8Array;
-      possessionProof: Uint8Array;
-    }): Effect.Effect<{ requestId: string; record: Uint8Array }, unknown>;
+      possessionEvidence: Uint8Array;
+    }): Effect.Effect<{ requestId: string; record: Uint8Array; evidence: Uint8Array }, unknown>;
     settle(
       record: Uint8Array,
       refresh?: boolean
@@ -864,7 +865,7 @@ export function makePortableAccountPairingApprover(input: {
         workspaceId,
         name: hint.name,
         genesis: fromHex(hint.genesisHash),
-        signingPublicKey: session.binding.device.toBytes(),
+        deviceId: session.binding.deviceId.toBytes(),
         ...(boundary && Result.isSuccess(boundary) ? { checkpoint: boundary.success } : {}),
         ...(batch && approval.ingest ? { batch } : {}),
         ...(approval.ingest
@@ -895,13 +896,14 @@ export function makePortableAccountPairingApprover(input: {
           ),
         refresh: () => Effect.asVoid(session.refresh()),
         sign: (row) => approval.sign(row),
-        append: (requestId, record, credentialHash) =>
+        append: (requestId, record, credentialHash, evidence) =>
           Effect.gen(function* () {
             const appended = yield* Effect.result(
               input.appendRecord({
                 workspaceId,
                 requestId,
                 recordHex: toHex(record),
+                evidenceHex: toHex(evidence),
                 credentialHash: toHex(credentialHash),
               })
             );

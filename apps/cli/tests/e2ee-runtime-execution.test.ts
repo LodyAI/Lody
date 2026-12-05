@@ -1,3 +1,4 @@
+import { transportKeyHex } from '@lody/e2ee-core/protocol';
 import { recordScheduleAuthorization } from '@lody/shared/schedule-authorization';
 import { readScheduleAuthorization } from '@lody/shared/schedule-authorization';
 import { ScheduleRepository } from '@lody/shared/schedule-repository';
@@ -56,14 +57,17 @@ import { it as effectIt } from '@effect/vitest';
 import { TestClock } from 'effect/testing';
 import {
   Bytes,
+  encodeCbor,
   extendLedger,
   hashRecordBytes,
+  signExecutionIntent,
+} from '@lody/e2ee-core/protocol';
+import {
   prepareDeviceAdmission,
   prepareJoinRequest,
   prepareLedgerCommand,
-  signExecutionIntent,
   signLedgerRecord,
-} from '@lody/e2ee-core/protocol';
+} from './e2ee-ledger-v2';
 import { makeNodeE2eeCustody } from '@lody/e2ee-core/adapters/node-custody';
 import { makeCliE2eeCustody } from '../src/lib/e2ee/custody';
 import { makeCliE2eeRuntime } from '../src/lib/e2ee/runtime';
@@ -86,6 +90,13 @@ import {
   testMachineInputSigner,
   wrapper,
 } from './e2ee-runtime-helpers';
+import {
+  createDeferred,
+  createSilentLogger,
+  inboxExecutionFixture,
+} from './session-execution-service-helpers';
+import { MachineRuntime } from '../src/lib/machine-runtime';
+import { MessageHandler } from '../src/lib/message-handler';
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
@@ -1446,7 +1457,7 @@ describe('machine execution authorization freshness', () => {
             _tag: 'Denied',
             reason: 'unavailable',
           });
-          expect((yield* runtime.status()).length).toBe(2);
+          expect((yield* runtime.status()).length).toBe(3);
           io.offline = false;
           io.respond = async () => {
             io.wall += 60_000;
@@ -1511,7 +1522,7 @@ describe('machine execution authorization freshness', () => {
               },
             },
           });
-          expect((yield* runtime.status()).length).toBe(2);
+          expect((yield* runtime.status()).length).toBe(3);
           expect(yield* gate.authorizeExecution('workspace', sender)).toMatchObject({
             _tag: 'Denied',
             reason: 'unavailable',
@@ -1519,6 +1530,163 @@ describe('machine execution authorization freshness', () => {
         })
       );
     } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses intents from a device revoked after an unsupported capability declaration, also after restart', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'execution-upgrade-stop-'));
+    let sender = '';
+    let credential = '';
+    let genesisRecord = new Uint8Array();
+    let verifiedRecords: Uint8Array[] = [];
+    try {
+      await execute(
+        Effect.gen(function* () {
+          const { fixture, runtime, gate, io } = yield* executionFixture(directory);
+          sender = fixture.sender;
+          credential = fixture.credential;
+          genesisRecord = fixture.genesisRecord;
+          verifiedRecords = fixture.records;
+          // A newer client's genuine Owner-signed records: declare capability 3, which this
+          // version does not implement, then revoke the intent signer's device.
+          const context = new TextEncoder().encode('lody-e2ee/sig/v2\0');
+          const signRaw = (previous: Uint8Array, operation: unknown[]) =>
+            Effect.gen(function* () {
+              const body = [hashRecordBytes(previous).toBytes(), fixture.owner.deviceId, operation];
+              const bodyBytes = Result.getOrThrow(encodeCbor(body));
+              const signature = yield* fixture.owner.ledgerSigner.signControl(context, bodyBytes);
+              return Result.getOrThrow(encodeCbor([body, signature]));
+            });
+          const declaration = yield* signRaw(fixture.records.at(-1)!, [9, [3]]);
+          const revocation = yield* signRaw(declaration, [5, fixture.owner.deviceId]);
+          const newer = [...fixture.records, declaration, revocation];
+          const running = yield* gate.authorizeExecution('workspace', sender);
+          expect(running._tag === 'Authorized' && running.isCurrent?.()).toBe(true);
+          io.respond = async () => page(newer);
+          expect(Result.isFailure(yield* Effect.result(gate.refreshLedger))).toBe(true);
+          expect(running._tag === 'Authorized' && running.isCurrent?.()).toBe(false);
+          expect(
+            yield* Effect.flip(
+              runtime.signExecutionIntent({} as Parameters<typeof runtime.signExecutionIntent>[0])
+            )
+          ).toMatchObject({ code: 'upgrade-required' });
+          expect(yield* gate.authorizeExecution('workspace', sender)).toMatchObject({
+            _tag: 'Denied',
+            reason: 'e2ee_upgrade_required',
+          });
+          const status = yield* runtime.status();
+          expect(status.upgradeRequired).toBe(fixture.records.length);
+          expect(status.length).toBe(fixture.records.length);
+          expect(Result.isFailure(yield* Effect.result(runtime.executionLedger()))).toBe(true);
+          // A server that later hides the newer records cannot lift the stop.
+          io.respond = async () => page(fixture.records);
+          expect(yield* gate.authorizeExecution('workspace', sender)).toMatchObject({
+            _tag: 'Denied',
+            reason: 'e2ee_upgrade_required',
+          });
+        })
+      );
+      await execute(
+        Effect.gen(function* () {
+          const custody = yield* makeCliE2eeCustody({
+            directory: join(directory, 'machine'),
+            keyring: noKeyring,
+          });
+          const device = yield* custody.openDevice(
+            Result.getOrThrow(Bytes.genesisHash(hashRecordBytes(genesisRecord).toBytes()))
+          );
+          const runtime = yield* makeCliE2eeRuntime({
+            directory: join(directory, 'runtime'),
+            workspaceId: 'workspace',
+            custody,
+            device,
+            genesisRecord,
+          });
+          const gate = yield* makeCliE2eeExecutionAuthorization({
+            workspaceId: 'workspace',
+            credential,
+            runtime,
+            cloud: { getHistory: async () => page(verifiedRecords) },
+          });
+          expect((yield* runtime.status()).upgradeRequired).toBe(verifiedRecords.length);
+          expect(yield* gate.authorizeExecution('workspace', sender)).toMatchObject({
+            _tag: 'Denied',
+            reason: 'e2ee_upgrade_required',
+          });
+        })
+      );
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('cancels the running Agent turn when an unsupported capability declaration halts the machine', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'execution-upgrade-cancel-'));
+    const started = createDeferred<void>();
+    const answer = createDeferred<{ stopReason: string }>();
+    const turns = inboxExecutionFixture(async () => {
+      started.resolve();
+      return await answer.promise;
+    });
+    const agentCancels: unknown[] = [];
+    turns.client.cancel = async (acpSessionId?: unknown) => {
+      agentCancels.push(acpSessionId);
+      answer.resolve({ stopReason: 'cancelled' });
+    };
+    const machine = new MachineRuntime({
+      sessionManagerFactory: () => {
+        throw new Error('not used');
+      },
+      workspaceDocument: {} as never,
+      handlerConfig: {} as never,
+      memoryPressure: {} as never,
+      logger: createSilentLogger(),
+    });
+    (machine as unknown as { handler: unknown }).handler = Object.assign(
+      Object.create(MessageHandler.prototype),
+      { executionService: turns.service, machineId: 'machine-1', workspaceId: 'workspace-1' }
+    );
+    const sessionId = turns.message.sessionId;
+    let haltCancel: Promise<void> | undefined;
+    try {
+      await turns.accept();
+      const turn = turns.service.continueSession(turns.message);
+      await started.promise;
+      expect(turns.service.getExecutionSnapshot(sessionId).hasActiveTurn).toBe(true);
+      await execute(
+        Effect.gen(function* () {
+          const { fixture, gate, io } = yield* executionFixture(directory, 2, false, () => {
+            haltCancel = machine.cancelActiveTurns();
+          });
+          const context = new TextEncoder().encode('lody-e2ee/sig/v2\0');
+          const body = [
+            hashRecordBytes(fixture.records.at(-1)!).toBytes(),
+            fixture.owner.deviceId,
+            [9, [3]],
+          ];
+          const signature = yield* fixture.owner.ledgerSigner.signControl(
+            context,
+            Result.getOrThrow(encodeCbor(body))
+          );
+          const declaration = Result.getOrThrow(encodeCbor([body, signature]));
+          io.respond = async () => page([...fixture.records, declaration]);
+          expect(Result.isFailure(yield* Effect.result(gate.refreshLedger))).toBe(true);
+          expect(yield* gate.authorizeExecution('workspace', fixture.sender)).toMatchObject({
+            _tag: 'Denied',
+            reason: 'e2ee_upgrade_required',
+          });
+        })
+      );
+      expect(haltCancel).toBeDefined();
+      await haltCancel;
+      await turn;
+      expect(agentCancels).toEqual(['acp-inbox']);
+      expect(turns.service.getExecutionSnapshot(sessionId).hasActiveTurn).toBe(false);
+      expect(turns.service.getActiveTurnIds()).toEqual([]);
+    } finally {
+      answer.resolve({ stopReason: 'cancelled' });
+      await turns.close();
       await rm(directory, { recursive: true, force: true });
     }
   });
@@ -1571,6 +1739,23 @@ describe('machine execution authorization freshness', () => {
           expect(yield* gate.authorizeExecution('workspace', fixture.sender)).toEqual({
             _tag: 'Denied',
             reason: 'unavailable',
+          });
+        })
+      ));
+
+    it('expires plugin execution at fifteen minutes even while the owner can use the outage window', () =>
+      withOutage(({ fixture, gate, io }) =>
+        Effect.gen(function* () {
+          at(io, FIFTEEN_MINUTES - 1);
+          const grant = yield* gate.authorizeOwnedExecution('workspace', fixture.sender, true);
+          if (grant._tag !== 'Authorized') throw Error('Expected fresh execution authorization');
+          at(io, FIFTEEN_MINUTES);
+          expect(grant.isCurrent?.()).toBe(false);
+          expect(
+            yield* gate.authorizeOwnedExecution('workspace', fixture.sender, true)
+          ).toMatchObject({ _tag: 'Denied' });
+          expect(yield* gate.authorizeOwnedExecution('workspace', fixture.sender)).toMatchObject({
+            _tag: 'Authorized',
           });
         })
       ));
@@ -1840,10 +2025,12 @@ describe('machine execution authorization freshness', () => {
           Effect.gen(function* () {
             const { fixture, makeGate, io } = yield* executionFixture(directory, 3);
             const state = fixture.current.inspectState();
-            const member = [...state.devices].find(
-              ([, device]) =>
-                state.members.get(hex(device.membershipId.toBytes()))?.role === 'member'
-            );
+            const member = [...state.devices.values()]
+              .map((device) => [transportKeyHex(device), device] as const)
+              .find(
+                ([, device]) =>
+                  state.members.get(hex(device.membershipId.toBytes()))?.role === 'member'
+              );
             if (!member) throw new Error('missing member device');
             const [requester] = member;
             let shared = true;
@@ -2132,9 +2319,9 @@ describe('machine execution authorization freshness', () => {
           );
           if (!memberEntry) throw new Error('missing synthetic member');
           const [memberId] = memberEntry;
-          const requester = [...current.inspectState().devices].find(
-            ([, device]) => hex(device.membershipId.toBytes()) === memberId
-          );
+          const requester = [...current.inspectState().devices.values()]
+            .map((device) => [transportKeyHex(device), device] as const)
+            .find(([, device]) => hex(device.membershipId.toBytes()) === memberId);
           if (!requester) throw new Error('missing synthetic requester');
           const [key, device] = requester;
           const removedMemberBaseline = observed.inspect('workspace', key)!;
@@ -2402,9 +2589,9 @@ describe('machine execution authorization freshness', () => {
             ([, entry]) => entry.role === 'member'
           );
           if (!member) throw new Error('missing member');
-          const requester = [...fixture.current.inspectState().devices].find(
-            ([, device]) => hex(device.membershipId.toBytes()) === member[0]
-          );
+          const requester = [...fixture.current.inspectState().devices.values()]
+            .map((device) => [transportKeyHex(device), device] as const)
+            .find(([, device]) => hex(device.membershipId.toBytes()) === member[0]);
           if (!requester) throw new Error('missing device');
           const [device] = requester;
           let shared = true;
@@ -2481,9 +2668,9 @@ describe('machine execution authorization freshness', () => {
           );
           if (!memberEntry) throw new Error('missing synthetic member');
           const [memberId] = memberEntry;
-          const requester = [...current.inspectState().devices].find(
-            ([, device]) => hex(device.membershipId.toBytes()) === memberId
-          );
+          const requester = [...current.inspectState().devices.values()]
+            .map((device) => [transportKeyHex(device), device] as const)
+            .find(([, device]) => hex(device.membershipId.toBytes()) === memberId);
           if (!requester) throw new Error('missing synthetic requester');
           const [key, device] = requester;
           const append = Effect.fnUntraced(function* (
@@ -2533,13 +2720,27 @@ describe('machine execution authorization freshness', () => {
           const { createRpcSecretRecipient, encryptRpcSecret } = yield* Effect.promise(
             () => import('@lody/loro-streams-rpc')
           );
-          const recipient = yield* Effect.promise(createRpcSecretRecipient);
+          const { RpcSecretEnvelopeV2Schema, RpcSecretPublicKeyV2Schema } = yield* Effect.promise(
+            () => import('@lody/shared')
+          );
+          // Encrypted workspaces use rpc-secret v2 only.
+          const createRecipient = async () => {
+            const created = await createRpcSecretRecipient(2);
+            return {
+              publicKey: RpcSecretPublicKeyV2Schema.parse(created.publicKey),
+              decrypt: (envelope: unknown, context: string) =>
+                created.decrypt(RpcSecretEnvelopeV2Schema.parse(envelope), context),
+              dispose: () => created.dispose(),
+            };
+          };
+          const recipient = yield* Effect.promise(createRecipient);
           let taskAborted = false;
           const owner = createAcpInteractionOwner({
             workspaceId: 'workspace',
             machineId: 'machine',
-            createRecipient: createRpcSecretRecipient,
-            encrypt: encryptRpcSecret,
+            createRecipient,
+            encrypt: async (key, plaintext, context) =>
+              RpcSecretEnvelopeV2Schema.parse(await encryptRpcSecret(key, plaintext, context)),
             submit: async () => {},
             start: ({ signal }) => ({
               result: new Promise((resolve) => {
@@ -2638,7 +2839,7 @@ describe('machine execution authorization freshness', () => {
             _tag: 'Authorized',
           });
           // Neither local reads nor a previously created content binding depend on this gate.
-          expect(yield* first.runtime.status()).toMatchObject({ length: 2 });
+          expect(yield* first.runtime.status()).toMatchObject({ length: 3 });
           yield* first.runtime.binding('local-document', 'loro', 0);
           first.io.respond = async () => page(first.fixture.records);
           expect(
@@ -2691,7 +2892,7 @@ describe('machine execution authorization freshness', () => {
           expect(yield* gate.authorizeExecution('workspace', fixture.sender)).toMatchObject({
             _tag: 'Authorized',
           });
-          expect(yield* runtime.status()).toMatchObject({ length: 2 });
+          expect(yield* runtime.status()).toMatchObject({ length: 3 });
         })
       )
   );
@@ -2707,7 +2908,7 @@ describe('machine execution authorization freshness', () => {
             expect(input.checkpoint).toEqual(page(fixture.records).checkpoint);
             return {
               ...page(fixture.records, 64),
-              checkpoint: { length: 67, headHash: '00'.repeat(32) },
+              checkpoint: { length: 68, headHash: '00'.repeat(32) },
             };
           };
           expect(yield* gate.authorizeExecution('workspace', fixture.sender)).toEqual({
@@ -2738,9 +2939,9 @@ describe('machine execution authorization freshness', () => {
           );
           if (!memberEntry) throw new Error('missing synthetic member');
           const [memberId] = memberEntry;
-          const requester = [...current.inspectState().devices].find(
-            ([, device]) => hex(device.membershipId.toBytes()) === memberId
-          );
+          const requester = [...current.inspectState().devices.values()]
+            .map((device) => [transportKeyHex(device), device] as const)
+            .find(([, device]) => hex(device.membershipId.toBytes()) === memberId);
           if (!requester) throw new Error('missing synthetic requester');
           const [requesterKey] = requester;
           const capRecord = yield* signLedgerRecord(
@@ -2811,9 +3012,9 @@ it('revokes a real encrypted ACP owner when the verified runtime ledger changes'
           ([, value]) => value.role === 'member'
         );
         if (!member) throw new Error('missing shared member');
-        const sharedDevice = [...fixture.current.inspectState().devices].find(
-          ([, value]) => hex(value.membershipId.toBytes()) === member[0]
-        );
+        const sharedDevice = [...fixture.current.inspectState().devices.values()]
+          .map((device) => [transportKeyHex(device), device] as const)
+          .find(([, value]) => hex(value.membershipId.toBytes()) === member[0]);
         if (!sharedDevice) throw new Error('missing shared member device');
         const sharedGate = yield* makeGate(() =>
           Effect.succeed({ allowed: true, isCurrent: () => true })
@@ -2862,7 +3063,7 @@ it('revokes a real encrypted ACP owner when the verified runtime ledger changes'
         const { createRpcSecretRecipient } = yield* Effect.promise(
           () => import('@lody/loro-streams-rpc')
         );
-        const recipient = yield* Effect.promise(() => createRpcSecretRecipient());
+        const recipient = yield* Effect.promise(() => createRpcSecretRecipient(2));
         const started = deferred<void>();
         const stopped = deferred<void>();
         let cancelled = false;
@@ -2981,7 +3182,7 @@ it('revokes a real encrypted ACP owner when the verified runtime ledger changes'
               action: 'start' as const,
               kind: 'authenticate' as const,
               configId: 'config',
-              responseKey: recipient.publicKey,
+              responseKey: recipient.publicKey as import('@lody/shared').RpcSecretPublicKeyV2,
             },
           },
         };
@@ -3157,9 +3358,9 @@ it.each(
             ([, entry]) => entry.role === 'member'
           );
           if (!member) throw new Error('missing member');
-          const requester = [...fixture.current.inspectState().devices].find(
-            ([, device]) => hex(device.membershipId.toBytes()) === member[0]
-          );
+          const requester = [...fixture.current.inspectState().devices.values()]
+            .map((device) => [transportKeyHex(device), device] as const)
+            .find(([, device]) => hex(device.membershipId.toBytes()) === member[0]);
           if (!requester) throw new Error('missing requester');
           const sessions = [
             {

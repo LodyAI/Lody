@@ -2,7 +2,7 @@ import { useCallback, useEffect } from 'react';
 import { useAtomValue } from 'jotai';
 import type { AgentConfigId, MachineId } from '@lody/shared';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
-import { onlineMachineIdsAtom } from '@/atoms/presence';
+import { realOnlineMachineIdsAtom } from '@/atoms/presence';
 
 /** Visible consumers share the workspace transport and daemon's Provider request owner. */
 export function useProviderQuotaRefresh(
@@ -11,7 +11,7 @@ export function useProviderQuotaRefresh(
   enabled: boolean
 ) {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
-  const online = useAtomValue(onlineMachineIdsAtom);
+  const online = useAtomValue(realOnlineMachineIdsAtom);
   const isOnline = !!machineId && online.has(machineId);
   const refresh = useCallback(() => {
     if (!enabled || !isOnline || !machineId || !configId || !runtime) return;

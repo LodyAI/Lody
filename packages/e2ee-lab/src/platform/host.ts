@@ -1,6 +1,7 @@
 import { LabContentGatewayError, type makeLabContentGateway } from './content-gateway';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { Data, Effect, Result, Schema, Semaphore } from 'effect';
+import { parseLedgerAppend } from '@lody/e2ee-core/protocol';
 import { Bytes } from '@lody/e2ee-core';
 import type { makeLabCredentials } from './credentials';
 import { LabControlGatewayError, type makeLabControlGateway } from './control-gateway';
@@ -258,7 +259,7 @@ export function makeLabHttpHost(input: {
           const owner = joins?.(anchor);
           if (!owner) return yield* reject(404);
           if (request.method === 'GET') return { requests: yield* owner.list(credential) };
-          const candidate = yield* Effect.fromResult(parseLabJoin(yield* json(request)));
+          const candidate = yield* Effect.fromResult(parseLabJoin(yield* json(request, 64 * 1024)));
           yield* owner.put(credential, candidate);
           return { ok: true };
         }
@@ -393,7 +394,7 @@ export function makeLabHttpHost(input: {
           const owner = staging?.(anchor);
           if (!owner) return yield* reject(404);
           return yield* dispatchLabEpochStaging({
-            value: yield* json(request, 6 * 1024 * 1024),
+            value: yield* json(request, 20 * 1024 * 1024),
             genesis: anchor,
             credential,
             ...owner,
@@ -421,20 +422,14 @@ export function makeLabHttpHost(input: {
         const genesis = yield* Effect.fromResult(Bytes.genesisHash(hex(match[1], 32)));
         const gateway = control(genesis);
         if (!gateway) return yield* reject(404);
-        const framed = yield* body(request, 8196);
-        if (
-          framed.length < 5 ||
-          new DataView(framed.buffer, framed.byteOffset, 4).getUint32(0) !== framed.length - 4
-        )
-          return yield* reject(400);
-        // No caller headers enter the public SDK CAS capability. Exactly one original
-        // record; candidate validation and trusted tail pinning belong to public core.
+        const appended = yield* body(request, 8 + 8192 + 16384);
+        if (Result.isFailure(parseLedgerAppend(appended))) return yield* reject(400);
         return yield* write(
           genesis,
           gateway.append({
             authenticatedCredential: credential,
             requestGenesis: genesis,
-            record: framed.subarray(4),
+            body: appended,
           })
         );
       });

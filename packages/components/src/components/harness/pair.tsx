@@ -20,7 +20,7 @@ import { useAtomValue } from 'jotai';
 import type { E2eeWorkspaceRuntime } from '@lody/platform';
 import { usePlatform } from '@lody/platform/react';
 import type { MachineId, MachineViewMeta } from '@lody/shared';
-import type { RemoteMachineStatus } from '@lody/shared/e2ee-remote-pairing';
+import type { RemoteMachineStatusV2 as RemoteMachineStatus } from '@lody/shared/e2ee-remote-pairing';
 
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { getMachineMetaMapAtom } from '@/atoms/machines';

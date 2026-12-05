@@ -6,12 +6,15 @@ import { ContentError, ValidationError } from '../foundation/errors';
 import { keyId } from '../foundation/identifiers';
 import { concat } from '../foundation/concat';
 import {
+  isEpochPublication,
   hashRecordBytes,
   decodeRecord,
   hasVerifiedRecordHash,
   epochHistoryPacket,
+  deviceByTransportKey,
   type LedgerView,
 } from '../ledger';
+import { deviceHasTransportKey } from '../ledger/replay';
 import { verifySignature } from '../foundation/signature';
 
 /** SHA-256 hex digest used to name envelope frames and reports. */
@@ -126,10 +129,10 @@ export function decodeInstallationReport(bytes: Uint8Array) {
     };
   });
 }
-/** Routing metadata only, never signature/authorization evidence. Wire remains unchanged. */
+/** Routing metadata only, never signature/authorization evidence. */
 export function envelopeRouting(frame: Uint8Array) {
   return Result.gen(function* () {
-    const a = yield* decodeCbor(frame.subarray(0, -144));
+    const a = yield* decodeCbor(frame.subarray(0, -1232));
     if (!Array.isArray(a) || a.length !== 4) return yield* invalid();
     const genesis = yield* genesisHash(a[0]);
     const epoch = yield* epochNumber(a[1]);
@@ -161,15 +164,17 @@ export function checkLocalPublication(
     )
       return yield* invalid();
     const decoded = yield* decodeRecord(record);
-    if (keyId(decoded.body.signer.toBytes()) !== c.recipient) return yield* invalid();
+    const recipient = Result.getOrUndefined(signingPublicKey(fromHex(c.recipient)));
+    if (
+      !recipient ||
+      !Result.getOrElse(deviceHasTransportKey(view, decoded.body.signer, recipient), () => false)
+    )
+      return yield* invalid();
     const b = decoded.body;
     const commitment =
       b.type === 'genesis'
         ? b.epochCommitment.toBytes()
-        : (b.operation.type === 'abandonEpoch' ||
-              b.operation.type === 'publishEpoch' ||
-              b.operation.type === 'removeMemberAndPublishEpoch') &&
-            b.operation.epoch === c.epoch
+        : isEpochPublication(b.operation) && b.operation.epoch === c.epoch
           ? b.operation.commitment.toBytes()
           : null;
     if (
@@ -195,7 +200,7 @@ export function checkInstallationContext(view: LedgerView, c: InstallationContex
       keyId(view.genesis.toBytes()) !== c.genesis ||
       state.epoch.number !== c.epoch ||
       keyId(state.epoch.keyCommitment.toBytes()) !== c.commitment ||
-      !state.devices.has(c.recipient)
+      !deviceByTransportKey(state, c.recipient)
     )
       return yield* Result.fail(new ContentError({ code: 'unauthorized' }));
     return undefined;

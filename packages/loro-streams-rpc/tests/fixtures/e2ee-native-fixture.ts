@@ -6,43 +6,50 @@ import { Bytes, signExecutionIntent } from '@lody/e2ee-core/protocol';
 import { makeRealtimeContentBinding } from '@lody/e2ee-core/adapters/loro-streams';
 import { copyEpochKeyBytes } from '../../../e2ee-core/src/internal/foundation/epoch-key';
 import { envelopeFixture } from '../../../e2ee-core/test/keys/fixture';
-import { encodeCbor } from '../../../e2ee-core/src/internal/foundation/cbor';
+import { admitMemberOperation } from '../../../e2ee-core/test/ledger-devices';
 import { makeE2eeRpcNative, E2eeRpcOriginals } from '../../src/e2ee-native';
 
 /** Fixed synthetic ledger/signers and real host SQLite, never a keychain or network. */
 export function encryptedRpcFixture(options: { guest?: boolean; teammate?: boolean } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'lody-rpc-'));
-  const ledger = envelopeFixture(1);
+  const envelope = envelopeFixture(1);
+  let verified:
+    | { readonly length: number; readonly view: ReturnType<typeof envelope.view> }
+    | undefined;
+  const view = () => {
+    const length = envelope.records().length;
+    if (verified?.length !== length) verified = { length, view: envelope.view() };
+    return verified.view;
+  };
+  const ledger = { ...envelope, view, ledger: () => Effect.sync(view) };
   // Another member's personal device: its dispatch depends on the machine sharing policy.
   const teammate = ledger.ed(13);
   if (options.teammate) {
     const membership = new Uint8Array(16).fill(13);
-    const request = [
-      membership,
-      new Uint8Array(32).fill(13),
-      teammate.raw,
-      new Uint8Array(32).fill(13),
-      null,
-    ] as const;
-    const body = Result.getOrThrow(encodeCbor([ledger.context.genesis.toBytes(), ...request]));
-    const proof = teammate.signBytes(Buffer.concat([Buffer.from('lody-e2ee/join/v1\0'), body]));
-    ledger.append([1, membership, [...request, proof]]);
+    ledger.append(
+      admitMemberOperation(teammate, {
+        genesis: ledger.context.genesis.toBytes(),
+        membershipId: membership,
+        requestId: membership,
+        userId: new Uint8Array(32).fill(13),
+        expiresAt: null,
+      })
+    );
   }
   if (options.guest) {
     // Retain an independent admin before demoting the original member and its
     // already-admitted machine. These are real signed and verified ledger rows.
     const admin = ledger.ed(12);
     const membership = new Uint8Array(16).fill(12);
-    const request = [
-      membership,
-      new Uint8Array(32).fill(12),
-      admin.raw,
-      new Uint8Array(32).fill(12),
-      null,
-    ] as const;
-    const body = Result.getOrThrow(encodeCbor([ledger.context.genesis.toBytes(), ...request]));
-    const proof = admin.signBytes(Buffer.concat([Buffer.from('lody-e2ee/join/v1\0'), body]));
-    ledger.append([1, membership, [...request, proof]]);
+    ledger.append(
+      admitMemberOperation(admin, {
+        genesis: ledger.context.genesis.toBytes(),
+        membershipId: membership,
+        requestId: membership,
+        userId: new Uint8Array(32).fill(12),
+        expiresAt: null,
+      })
+    );
     ledger.append([3, membership, 1]);
     ledger.append([6, membership]);
     ledger.append([3, new Uint8Array(16).fill(10), 3], admin);

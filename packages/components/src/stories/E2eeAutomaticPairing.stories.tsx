@@ -13,7 +13,7 @@ import {
 import { E2eeAddDeviceCard } from '@/components/pages/e2ee-instant-qr';
 import { ForceDesktopLayoutProvider, ForceMobileLayoutProvider } from '@/hooks/use-mobile';
 
-/** Synthetic one-time code; this preview never verifies or signs a request under it. */
+/** Synthetic one-time code; this preview never signs a request under it. */
 const SYNTHETIC_PAIRING = '50M6-HA79-55MT-KTHA-DANE-PAVB-NF38';
 
 function Layout({ form, children }: { form: 'phone' | 'desktop'; children: ReactNode }) {
@@ -32,7 +32,6 @@ function Preview({
   removal = 'removed',
   form = 'phone',
   browser = false,
-  link,
   severalWorkspaces = false,
 }: {
   mode:
@@ -55,22 +54,17 @@ function Preview({
   form?: 'phone' | 'desktop';
   /** A browser host: the person confirms this is their own device before anything starts. */
   browser?: boolean;
-  /** A synthetic pairing link as the system camera hands it over. */
-  link?: string;
   /** The request names several workspaces this device can approve. */
   severalWorkspaces?: boolean;
 }) {
   const runtime = useMemo(() => {
-    // The OS parks a link before the page mounts; the page claims it on mount.
-    if (link)
-      (window as { __LODY_PENDING_E2EE_PAIR_URL__?: string }).__LODY_PENDING_E2EE_PAIR_URL__ = link;
     const state: E2eeAutomaticPairingState & { requestId: string } = {
       id: 'synthetic-only',
       workspaceId: 'preview',
       workspaceName: 'Lody Design',
       deviceName: 'Zixuan 的 iPhone',
       requestId: 'synthetic-request',
-      comparisonCode: mode === 'awaiting' ? null : '528193',
+      pairingString: mode === 'awaiting' ? null : SYNTHETIC_PAIRING,
       phase:
         mode === 'approval' || mode === 'previous' || mode === 'addDevice'
           ? 'waiting'
@@ -80,7 +74,7 @@ function Preview({
       expiresAt: Date.now() + 600_000,
     };
     let terminal = false;
-    let wrongCodes = 0;
+    let verified = false;
     let previous = mode === 'previous';
     return {
       automaticPairingState: async () => {
@@ -110,38 +104,19 @@ function Preview({
       },
       pendingAutomaticPairing: async () => {
         if (terminal) return [];
-        const { comparisonCode: _approverNeverShowsIt, ...review } = state;
-        return [
-          {
-            ...review,
-            ...(severalWorkspaces
-              ? {
-                  workspaces: [
-                    { workspaceId: 'preview', name: 'Lody Design' },
-                    { workspaceId: 'platform', name: 'Platform' },
-                    { workspaceId: 'archive', name: 'Archive' },
-                  ],
-                }
-              : {}),
-          },
-        ];
+        return [review()];
       },
-      // Type 528193 (the code the new device shows) to authorize; the third wrong code
-      // ends the request, as the real host does.
-      approveAutomaticPairing: async (_id: string, code: string) => {
-        if (code !== state.comparisonCode) {
-          wrongCodes += 1;
-          if (wrongCodes >= 3) {
-            terminal = true;
-            throw Object.assign(new Error('e2ee_pairing-code-locked'), {
-              code: 'pairing-code-locked',
-            });
-          }
+      // Enter SYNTHETIC_PAIRING (the code the new device shows) to see the workspaces;
+      // any other well-formed code belongs to no request.
+      verifyAutomaticPairingCode: async (_id: string, code: string) => {
+        if (code.replace(/[\s-]/g, '') !== SYNTHETIC_PAIRING.replace(/-/g, ''))
           throw Object.assign(new Error('e2ee_pairing-code-mismatch'), {
             code: 'pairing-code-mismatch',
-            attemptsLeft: 3 - wrongCodes,
           });
-        }
+        verified = true;
+        return review();
+      },
+      approveAutomaticPairing: async () => {
         terminal = true;
       },
       declineAutomaticPairing: async () => {
@@ -163,7 +138,24 @@ function Preview({
       approveAccountPairing: async () => ({ workspaces: [] }),
       ...(browser ? { requirePersonalComputer: true } : {}),
     } as unknown as E2eeWorkspaceRuntime;
-  }, [mode, browser, link, severalWorkspaces]);
+    function review() {
+      const { pairingString: _approverNeverSeesIt, ...announced } = state;
+      return {
+        ...announced,
+        ...(verified
+          ? {
+              workspaces: severalWorkspaces
+                ? [
+                    { workspaceId: 'preview', name: 'Lody Design' },
+                    { workspaceId: 'platform', name: 'Platform' },
+                    { workspaceId: 'archive', name: 'Archive' },
+                  ]
+                : [{ workspaceId: 'preview', name: 'Lody Design' }],
+            }
+          : {}),
+      };
+    }
+  }, [mode, browser, severalWorkspaces]);
   if (mode === 'addDevice')
     return (
       <Layout form={form}>
@@ -253,10 +245,10 @@ const meta = {
 } satisfies Meta<typeof Preview>;
 export default meta;
 type Story = StoryObj<typeof meta>;
-/** No signed-in device has answered yet: the page says where to go. */
+/** The request is being prepared; its pairing code appears in a moment. */
 export const PhoneAwaitingDevice: Story = { args: { mode: 'awaiting' } };
 export const PhoneWaiting: Story = { args: { mode: 'waiting' } };
-/** A new computer shows its six-digit code, and the same code as a QR a phone can scan. */
+/** A new computer shows its pairing code, and the same code as a QR a phone can scan. */
 export const DesktopNewDevice: Story = { args: { mode: 'waiting', form: 'desktop' } };
 /** Open "无法在其他设备上批准？": restore first, then "我没有设置过备份" → owner deletion. */
 export const PhoneWaitingWithBackup: Story = {
@@ -297,21 +289,18 @@ export const PhoneRevoked: Story = { args: { mode: 'revoked' } };
 export const PhoneRemoved: Story = { args: { mode: 'removed' } };
 /** Open “Restart this device’s previous pairing” to inspect its confirmation. */
 export const PhonePreviousRequest: Story = { args: { mode: 'previous' } };
-/** A computer approving: type the new device's six-digit code. */
+/** A computer approving: type or paste the new device's pairing code. */
 export const DeviceApproval: Story = { args: { mode: 'approval', form: 'desktop' } };
 /** A phone approving: type the code, or scan the new screen instead of typing. */
 export const DeviceApprovalOnPhone: Story = { args: { mode: 'approval' } };
-/** The request names three workspaces: all are ticked, and the requested one stays ticked. */
+/** Once the code is checked, the request names three workspaces: all are ticked, and the
+ * requested one stays ticked. Enter the synthetic code to see them. */
 export const DeviceApprovalSeveralWorkspaces: Story = {
   args: { mode: 'approval', form: 'desktop', severalWorkspaces: true },
 };
 /** The same choice on a phone. */
 export const DeviceApprovalSeveralWorkspacesOnPhone: Story = {
   args: { mode: 'approval', severalWorkspaces: true },
-};
-/** The system camera opened an approval link: the window shows the carried code to compare. */
-export const DeviceApprovalFromSystemCamera: Story = {
-  args: { mode: 'approval', link: 'lody://auto-pair?id=synthetic-only&code=528193' },
 };
 /** A phone browser: confirm this is your own device, then request access. */
 export const PhoneBrowserConsent: Story = { args: { mode: 'awaiting', browser: true } };

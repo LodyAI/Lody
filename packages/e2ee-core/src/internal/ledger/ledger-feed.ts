@@ -1,5 +1,5 @@
 import { LedgerError } from './errors';
-import { VerifiedLedger } from './verified-ledger';
+import { VerifiedLedger, upgradeHaltOf } from './verified-ledger';
 import { own } from '../lifecycle';
 import { Context, Effect, Layer, Option, Result, Semaphore } from 'effect';
 import * as Bytes from '../foundation/bytes';
@@ -10,6 +10,7 @@ import {
   LedgerViewSource,
   LedgerPinStore,
 } from '../../services/ledger';
+import { claimedRetainedHead } from './state-v7';
 import { LedgerViewSourceError } from '../../services/errors';
 import { LedgerFeedStore, type LedgerFeedTail } from '../../services/stores';
 import { WorkspaceScope } from '../../services/workspace';
@@ -24,13 +25,13 @@ import {
 import {
   exportVerifiedState,
   restoreVerifiedState,
-  hasVerifiedCheckpoint,
+  hasVerifiedTip,
   type RetainedLedgerState,
   extendLedgerEffect,
   hashRecordBytes,
   verifyLedger,
   verifyLedgerEffect,
-  type LedgerCheckpoint,
+  type LedgerTip,
   type LedgerView,
 } from './index';
 import {
@@ -39,7 +40,6 @@ import {
   type VerifiedViewSnapshotTrust,
 } from './snapshot';
 
-const MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024;
 const fail = (code: LedgerFeedError['code']) => new LedgerFeedError({ code });
 const fromStore = (error: LocalStoreError) =>
   fail(
@@ -53,13 +53,18 @@ const fromStore = (error: LocalStoreError) =>
             ? 'read-too-large'
             : 'corrupt'
   );
-const toLedgerError = (error: { readonly code: string; readonly position?: number }) =>
+const toLedgerError = (error: {
+  readonly code: string;
+  readonly position?: number;
+  readonly head?: Uint8Array;
+}) =>
   new LedgerFeedError({
     code:
       error.code === 'native-unavailable' || error.code === 'upgrade-required'
         ? error.code
         : 'wrong-parent',
     ...(error.position === undefined ? {} : { position: error.position }),
+    ...(error.head === undefined ? {} : { head: error.head }),
   });
 
 /**
@@ -88,7 +93,7 @@ export interface LedgerFeedOptions {
    * store (for example from {@link LedgerPinStore} or the application's own
    * record). On first use it must equal the origin.
    */
-  readonly expected: LedgerCheckpoint;
+  readonly expected: LedgerTip;
   /** maxRecords bounds appended records after the verified origin; rebase resets that suffix budget. maxBytes includes the origin and retained suffix. */
   readonly budget: { readonly maxRecords: number; readonly maxBytes: number };
 }
@@ -107,7 +112,7 @@ const sameTail = (a: LedgerFeedTail, b: LedgerFeedTail) =>
   a.bootstrap === b.bootstrap &&
   a.bytes === b.bytes;
 
-const verifyOrigin = (anchor: Bytes.GenesisHash, origin: LedgerFeedOrigin) =>
+const verifyOrigin = (anchor: Bytes.GenesisHash, origin: LedgerFeedOrigin, maxBytes: number) =>
   Result.try({
     try: () => {
       if (origin.kind === 'genesis') {
@@ -147,7 +152,7 @@ const verifyOrigin = (anchor: Bytes.GenesisHash, origin: LedgerFeedOrigin) =>
       if (
         !(source.bytes instanceof Uint8Array) ||
         source.bytes.length < 1 ||
-        source.bytes.length > MAX_SNAPSHOT_BYTES ||
+        source.bytes.length > maxBytes ||
         !validLedgerOffset(source.offset)
       )
         throw fail('invalid-frame');
@@ -180,7 +185,9 @@ const verifyOrigin = (anchor: Bytes.GenesisHash, origin: LedgerFeedOrigin) =>
                   }
                 : {}),
             });
-      const view = Result.getOrThrow(verifyLedgerSnapshot({ snapshot: bytes, trust }));
+      const view = Result.getOrThrow(
+        verifyLedgerSnapshot({ snapshot: bytes, trust, budget: maxBytes })
+      );
       if (!anchor.equals(view.genesis)) throw fail('wrong-parent');
       return { bytes, view, offset: source.offset, bootstrap: false };
     },
@@ -218,7 +225,7 @@ export class LedgerFeed extends Context.Service<
     /** Verify one page against the independently supplied checkpoint, then atomically persist records and position. */
     accept(
       page: LedgerReadPage,
-      checkpoint: LedgerCheckpoint
+      checkpoint: LedgerTip
     ): Effect.Effect<LedgerFeedState, LedgerFeedError>;
   }
 >()('@lody/e2ee-core/LedgerFeed') {
@@ -259,7 +266,18 @@ export class LedgerFeed extends Context.Service<
           }
         }
         let retained = options.origin.kind === 'retained';
-        let originResult = verifyOrigin(anchor, options.origin);
+        let originResult = verifyOrigin(anchor, options.origin, budget.maxBytes);
+        if (
+          Result.isFailure(originResult) &&
+          originResult.failure.code === 'upgrade-required' &&
+          Option.isSome(pins)
+        )
+          yield* local(
+            pins.value.upgradeRequired.record({
+              position: expected.length - 1,
+              head: expected.head,
+            })
+          );
         if (
           Result.isFailure(originResult) &&
           !(retained && originResult.failure.code === 'retained-cache-invalid')
@@ -277,12 +295,11 @@ export class LedgerFeed extends Context.Service<
             !bytesEqual(contents.origin, originResult.success.bytes))
         ) {
           const root = decodeRetainedCbor(contents.origin);
-          if (
-            Result.isSuccess(root) &&
-            Array.isArray(root.success) &&
-            root.success[3] instanceof Uint8Array
-          ) {
-            const head = Bytes.recordHash(root.success[3]);
+          const claimedHead = Result.isSuccess(root)
+            ? claimedRetainedHead(root.success)
+            : undefined;
+          if (claimedHead) {
+            const head = Bytes.recordHash(claimedHead);
             if (Result.isSuccess(head)) {
               const restored = restoreVerifiedState({
                 bytes: contents.origin,
@@ -341,7 +358,7 @@ export class LedgerFeed extends Context.Service<
         const missingPin =
           preverified &&
           preverified.length >= expected.length &&
-          !Result.getOrElse(hasVerifiedCheckpoint(preverified, expected), () => false);
+          !Result.getOrElse(hasVerifiedTip(preverified, expected), () => false);
         const needsRebuild =
           missingPin ||
           invalidSuffix ||
@@ -355,10 +372,7 @@ export class LedgerFeed extends Context.Service<
             !bytesEqual(contents.origin, originResult.success.bytes)) ||
           (Result.isSuccess(originResult) &&
             originResult.success.view.length > expected.length &&
-            !Result.getOrElse(
-              hasVerifiedCheckpoint(originResult.success.view, expected),
-              () => false
-            ));
+            !Result.getOrElse(hasVerifiedTip(originResult.success.view, expected), () => false));
         if (needsRebuild) {
           const source = yield* Effect.serviceOption(LedgerFeedSource);
           const storedTail = yield* local(store.tail());
@@ -418,7 +432,7 @@ export class LedgerFeed extends Context.Service<
               ),
             });
           for (const point of evidence) {
-            const included = hasVerifiedCheckpoint(rebuilt, point);
+            const included = hasVerifiedTip(rebuilt, point);
             if (Result.isFailure(included) || !included.success)
               return yield* fail('local-evidence-conflict');
           }
@@ -531,7 +545,7 @@ export class LedgerFeed extends Context.Service<
             additions.push(...incoming);
             pending = next;
           }
-          const included = hasVerifiedCheckpoint(pending.view, expected);
+          const included = hasVerifiedTip(pending.view, expected);
           if (Result.isFailure(included) || !included.success)
             return yield* fail('local-evidence-conflict');
           const nextTail = tailOf(pending, bytes);
@@ -540,7 +554,7 @@ export class LedgerFeed extends Context.Service<
           view = pending.view;
         }
         if (retained) {
-          const included = hasVerifiedCheckpoint(view, expected);
+          const included = hasVerifiedTip(view, expected);
           if (Result.isFailure(included) || !included.success)
             return yield* fail('local-evidence-conflict');
         }
@@ -585,10 +599,7 @@ export class LedgerFeed extends Context.Service<
           return { kind: 'retained' as const, state: saved, offset: state.offset };
         });
 
-        const accept = Effect.fnUntraced(function* (
-          page: LedgerReadPage,
-          checkpoint: LedgerCheckpoint
-        ) {
+        const accept = Effect.fnUntraced(function* (page: LedgerReadPage, checkpoint: LedgerTip) {
           yield* checkTail();
           const observed = state;
           const incoming = page.records;
@@ -645,7 +656,16 @@ export class LedgerFeed extends Context.Service<
             return { ...state };
           }),
           accept: Effect.fn('@lody/e2ee-core/LedgerFeed.accept')(function* (page, checkpoint) {
-            return yield* serial.withPermit(accept(page, checkpoint));
+            return yield* serial.withPermit(
+              accept(page, checkpoint).pipe(
+                Effect.tapError((error) => {
+                  const halt = upgradeHaltOf(error);
+                  return halt && Option.isSome(pins)
+                    ? local(pins.value.upgradeRequired.record(halt))
+                    : Effect.void;
+                })
+              )
+            );
           }),
         });
       })

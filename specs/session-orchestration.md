@@ -52,12 +52,14 @@ note tools or change result delivery timing.
 
 ## Agent chat to a busy Session
 
-An orchestrating Agent sends corrections or new information to a Session that is
-still working. `lody_session_chat`, in single or batch mode, steers that input
-into the running turn on either Machine when its agent accepts steering, regardless
-of the human's queue or guide preference and of who started the running turn. A
-target whose agent cannot acknowledge a steer queues the input as its next ordinary
-turn. The steered input gets its own reply, which becomes its Operation result.
+An orchestrating Agent sends follow-up work or corrections to a Session that is
+still working. `lody_session_chat`, in single or batch mode, defaults to
+`deliveryMode: "queue"`, safely queueing the input behind any active turn without
+interrupting it. Passing `deliveryMode: "steer"` steers that input into the
+running turn on either Machine when its agent accepts steering, regardless of the
+human's queue or guide preference and of who started the running turn. A target
+whose agent cannot acknowledge a steer queues the input as its next ordinary turn.
+The steered input gets its own reply, which becomes its Operation result.
 
 Steering hands off the running work; it does not fail it. A delegated input whose
 running turn is handed off to a steered input continues through that successor.
@@ -107,11 +109,15 @@ lock tasks or reject sends as duplicates.
   Session for turn start, last output time, the current action and queued inputs
   at query time. The data is not published on presence channels. When the Machine
   cannot answer, status keeps the existing `idle`/`busy` value with activity
-  `unknown`.
+  `unknown`. When the calling Session has unclaimed finished Operations targeting
+  a queried Session, `unreadCompletedOperations` lists their ids, completion times,
+  statuses, and assistant turn ids.
 - **Sender provenance.** An Agent-authored input reaches the target agent with
   a Lody header naming the source Session and stating it is not human input.
-  Human inputs are unchanged. The header is derived from the recorded author at
-  execution time and is not written to history.
+  When the requester runs on a different Machine than the target Session, the
+  header states that local `file://` paths on the target Machine are not reachable
+  by the requester. Human inputs are unchanged. The header is derived from the
+  recorded author at execution time and is not written to history.
 - **Quoted authority.** An Agent relaying a human instruction may cite the
   original message. Lody appends the original text with its recorded author,
   checked against history. An unresolvable citation is delivered marked as an
@@ -129,12 +135,25 @@ lock tasks or reject sends as duplicates.
   many later inputs the target received meanwhile. Lody does not mark results
   as superseded; the coordinating Agent judges staleness.
 - **History reads.** `lody_session_history` accepts `direction` (`backward`, the
-  default newest-first paging, or `forward` from the oldest), `role`, `since` and
-  `maxChars`. Cursors keep absolute positions, so later inputs never shift a page.
-  Text over `maxChars` is truncated with `truncated` and the original length,
-  never dropped. `turnId` reads one entry from a character `offset` instead of a
-  page. A truncated Operation output preview names the omitted range and the
-  `turnId`/`offset` read that returns it, so no part of a result is unreachable.
+  default newest-first paging, or `forward` from the oldest), `role`, `since`,
+  `maxChars`, `maxTokens` (default 8,000, maximum 32,000), and `format` (`json` or
+  `compact`). Entries expose `completedAt` alongside `timestamp` when the turn's
+  completion time is recorded. Paged reads summarize `system` `operation_completion`
+  rows instead of inlining raw JSON payloads. Cursors keep absolute positions, so
+  later inputs never shift a page. Text over `maxChars` is truncated with `truncated`
+  and the original length, never dropped. `turnId` reads one entry from a character
+  `offset` instead of a page. A truncated Operation output preview names the omitted
+  range and the `turnId`/`offset` read that returns it, so no part of a result is
+  unreachable.
+- **Mid-turn visibility and read deduplication.** While a requester Turn is active,
+  non-error Session MCP tool replies append a compact `[Lody Inbox]` text block
+  naming any unclaimed finished Operations waiting in its Inbox. Explicitly reading
+  a finished Operation via `lody_operation` (`action: "get"`), or reading all
+  succeeded assistant turns of an unclaimed Operation in full via
+  `lody_session_history`, marks that unclaimed Inbox row consumed so turn release
+  does not trigger a redundant wake-up batch; the durable Operation snapshot remains
+  readable. Automatic completion batches format member previews as structured headers
+  followed by unescaped output text rather than escaped single-line JSON.
 - **Short Session ids.** A unique prefix of a Session id in the workspace
   resolves to that Session. An ambiguous prefix fails with
   `SESSION_ID_AMBIGUOUS` listing at most eight candidates with id and title.
@@ -329,7 +348,8 @@ and queued input identities remain distinct.
 
 Members and batchId are fixed. Preserve human text, attachments, config and causal
 depth; results are reference data. Automatic depth advances the maximum current/member
-depth by one. Never submit an empty automatic batch. Preview is bounded to 64 KiB;
+depth by one. Never submit an empty automatic batch. Preview is bounded to 128 KiB
+(64 KiB for the synced history copy);
 read complete contents through Session/user-bound pages of at most 128 KiB. Large
 individual members use ordered JSON fragments, not additional model turns.
 

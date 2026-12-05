@@ -7,9 +7,13 @@ import {
   hashRecordBytes,
   prepareEpochEnvelope,
   prepareLedgerCommand,
+  evidenceKeyBundle,
+  possessionDigestOf,
   signLedgerRecord,
   signLedgerSnapshot,
   verifyLedger,
+  deviceByTransportKey,
+  deviceIdHex,
 } from '@lody/e2ee-core/protocol';
 import {
   indexedDbClientStores,
@@ -18,7 +22,7 @@ import {
   indexedDbClientApprovalEvidence,
 } from '@lody/e2ee-core/adapters/indexeddb';
 import {
-  CLIENT_KEY_PURPOSES,
+  CLIENT_IDENTITY_PURPOSES,
   ClientCustodyWriter,
   ClientIdentityOriginals,
   ClientKeyCustody,
@@ -152,7 +156,7 @@ function setupOpenContentHarness(prefix: string, workspaceId: string, pairingSee
           blob.set(iv, 1);
           blob.set(ct, 13);
           if (
-            CLIENT_KEY_PURPOSES.slice(0, 3).includes(purpose as ClientWrappedKey['purpose']) &&
+            (CLIENT_IDENTITY_PURPOSES as readonly string[]).includes(purpose) &&
             !originalsMap.has(purpose as ClientWrappedKey['purpose'])
           ) {
             originalsMap.set(purpose as ClientWrappedKey['purpose'], new Uint8Array(blob));
@@ -280,7 +284,7 @@ function setupOpenContentHarness(prefix: string, workspaceId: string, pairingSee
                     const current = view();
                     if (
                       epoch !== 0 ||
-                      !current.inspectState().devices.has(hex(binding.device.toBytes()))
+                      !current.inspectState().devices.has(deviceIdHex(binding.deviceId))
                     )
                       return { items: [], next: null };
                     const frame = yield* prepareEpochEnvelope({
@@ -331,21 +335,16 @@ function setupOpenContentHarness(prefix: string, workspaceId: string, pairingSee
                 const decoded = decodePersonalRequest(req.requestHex);
                 recipientDeviceHex = decoded.signingPublicKey;
                 const proposal = Result.getOrThrow(
-                  prepareLedgerCommand(view(), f.owner.publicKey, {
+                  prepareLedgerCommand(view(), f.owner.deviceId, {
                     _tag: 'AdmitDevice',
                     kind: 'personal',
-                    signingPublicKey: Result.getOrThrow(
-                      Bytes.signingPublicKey(unhex(decoded.signingPublicKey))
+                    keyBundle: Result.getOrThrow(
+                      evidenceKeyBundle(unhex(decoded.possessionEvidence))
                     ),
-                    encryptionPublicKey: Result.getOrThrow(
-                      Bytes.encryptionPublicKey(unhex(decoded.encryptionPublicKey))
-                    ),
-                    possessionSignature: Result.getOrThrow(
-                      Bytes.signature(unhex(decoded.possessionSignature))
-                    ),
+                    possessionDigest: possessionDigestOf(unhex(decoded.possessionEvidence)),
                   })
                 );
-                const admitted = yield* signLedgerRecord(proposal, f.owner.signer);
+                const admitted = yield* signLedgerRecord(proposal, f.owner.ledgerSigner);
                 records.push(admitted);
                 const latest = view();
                 const snap = yield* signLedgerSnapshot({
@@ -390,7 +389,7 @@ function setupOpenContentHarness(prefix: string, workspaceId: string, pairingSee
 }
 
 describe('openContent hot path performance & security invariants', () => {
-  it('keeps hot openContent at zero IDB opens, zero custody unwraps, bounded IDB txs, and cold reopen at 4 unwraps', async () => {
+  it('keeps hot openContent at zero IDB opens, zero custody unwraps, bounded IDB txs, and cold reopen at 5 unwraps (four identity originals and the current epoch key)', async () => {
     const h = setupOpenContentHarness('bench', 'ws-bench', '11');
     const sessionStore = createStore<PlatformSessionState>({
       status: 'authenticated',
@@ -459,9 +458,9 @@ describe('openContent hot path performance & security invariants', () => {
       await rt.close(h.offer.workspaceId, 'account-A', reopened.readerOwner);
 
       expect(hotIdbOpens).toBe(0);
-      expect(hotIdbTxs).toBeLessThanOrEqual(N * 6);
+      expect(hotIdbTxs).toBeLessThanOrEqual(N * 8);
       expect(hotUnwraps).toBe(0);
-      expect(coldUnwraps).toBe(4);
+      expect(coldUnwraps).toBe(5);
 
       const pinOpensBefore = h.counters.idbOpens;
       for (let i = 0; i < 4; i++) {
@@ -543,15 +542,14 @@ describe('openContent hot path performance & security invariants', () => {
               ).toEqual(secret);
 
               const revokeProposal = Result.getOrThrow(
-                prepareLedgerCommand(h.view(), h.f.owner.publicKey, {
+                prepareLedgerCommand(h.view(), h.f.owner.deviceId, {
                   _tag: 'RevokeDevice',
-                  target: Result.getOrThrow(
-                    Bytes.signingPublicKey(unhex(h.getRecipientDeviceHex()))
-                  ),
+                  target: deviceByTransportKey(h.view().inspectState(), h.getRecipientDeviceHex())!
+                    .deviceId,
                 })
               );
               const revokeRecord = await Effect.runPromise(
-                signLedgerRecord(revokeProposal, h.f.owner.signer)
+                signLedgerRecord(revokeProposal, h.f.owner.ledgerSigner)
               );
               const startIndex = h.records.length;
               h.records.push(revokeRecord);

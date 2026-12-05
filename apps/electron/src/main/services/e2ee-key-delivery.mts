@@ -668,7 +668,7 @@ export function makeDesktopKeyDelivery(ports: DesktopKeyDeliveryPorts) {
       const status = yield* promised(() => scope((owner) => owner.host.status(workspaceId)))
       const after = status.position ?? undefined
       let cursor: string | undefined
-      let checkpoint: import('@lody/cloud-api').E2eeLedgerCheckpoint | undefined
+      let checkpoint: import('@lody/cloud-api').E2eeLedgerTip | undefined
       for (let index = 0; index < 256; index++) {
         const page = yield* cloud.client.history(
           {

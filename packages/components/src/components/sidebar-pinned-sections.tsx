@@ -289,12 +289,17 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
   const rowOrder = pendingOrder ?? propsOrder;
   const itemsBySection = useMemo(() => {
     const bySection = new Map<string, SidebarUpdatedItem[]>();
+    const pinnedIds = new Set(Object.values(rowOrder).flat());
     for (const [key, ids] of Object.entries(rowOrder)) {
       bySection.set(
         key,
         ids.flatMap((id) => {
           const item = rowsById.items.get(id);
-          return item ? [item, ...(rowsById.carried.get(id) ?? [])] : [];
+          if (!item) return [];
+          const carried = (rowsById.carried.get(id) ?? []).filter(
+            (child) => !pinnedIds.has(child.id)
+          );
+          return [item, ...carried];
         })
       );
     }
@@ -343,11 +348,13 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
     window.addEventListener('pointermove', track, true);
     stopPointerTracking.current = () => window.removeEventListener('pointermove', track, true);
     const target = parsePinnedDndId(active.id);
-    if (target?.kind !== 'row') return;
+    if (target?.kind !== 'row' && target?.kind !== 'child-row') return;
     setActiveRow(target.id);
-    // The overlay is a copy of the slot as it looked when it was picked up.
-    const slot = Array.from(document.querySelectorAll('[data-pin-node]')).find(
-      (node) => node.getAttribute('data-pin-node') === target.id
+    // Parent drags clone the whole slot (parent + children); child drags clone
+    // only that child row so it separates from its parent.
+    const slotAttr = target.kind === 'child-row' ? 'data-pin-child-node' : 'data-pin-node';
+    const slot = Array.from(document.querySelectorAll(`[${slotAttr}]`)).find(
+      (node) => node.getAttribute(slotAttr) === target.id
     );
     const ghost = slot ? (slot.cloneNode(true) as HTMLElement) : null;
     if (ghost) {
@@ -371,7 +378,7 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
   const handleDragMove = useCallback(
     (event: DragMoveEvent) => {
       const dragged = parsePinnedDndId(event.active.id);
-      if (dragged?.kind !== 'row') return;
+      if (dragged?.kind !== 'row' && dragged?.kind !== 'child-row') return;
       const point = pointerOf(event);
       setPinnedPointerTarget(
         point ? pinnedPointerTargetAt(point, dragged.id, allowFocusTarget) : null
@@ -394,7 +401,7 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
         onMoveSection(dragged.id, to);
         return;
       }
-      if (dragged?.kind !== 'row') {
+      if (dragged?.kind !== 'row' && dragged?.kind !== 'child-row') {
         endPointerDrag();
         return;
       }

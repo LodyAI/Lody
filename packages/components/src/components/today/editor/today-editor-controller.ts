@@ -59,7 +59,7 @@ import {
 } from './block-selection';
 import { MENTION_KEYS, resolveMentionKey } from './mention-keys';
 import { writeTextToClipboard } from '@/lib/clipboard';
-import { readPastedSessionLink } from '@/lib/session-deep-link';
+import { isPlainLinkPasteShortcut, readPastedWorkspaceSessionLink } from '@/lib/session-app-url';
 import { getInFlightSessionMentionPreviewOffsetX } from '@/lib/session-mention-drag';
 import { projectTodayDrop, type TodayDropRow, type TodayDropTarget } from '../today-dnd';
 import { $readTodayEditorRich, bindLoroText } from './loro-lexical-binding';
@@ -203,6 +203,8 @@ export class TodayEditorController {
   private pointerSelecting = false;
   /** Workspace whose session links may be pasted into a node. */
   workspaceId: string | null = null;
+  /** Workspace slug whose HTTP(S) conversation URLs may be pasted into a node. */
+  workspaceSlug: string | null = null;
   /** The viewer's local date (set by the host): where "Move to today" goes. */
   today: TodayDate | null = null;
   /** The last move between two days: one undo or redo steps both pages. */
@@ -1410,7 +1412,9 @@ export class TodayEditorController {
   /** Paste after the selected blocks. */
   onBlockPaste(event: ClipboardEvent): boolean {
     const selection = this.selection;
-    const fragments = event.clipboardData && this.readPastedFragments(event.clipboardData);
+    const plainLinkPaste = isPlainLinkPasteShortcut(event);
+    const fragments =
+      event.clipboardData && this.readPastedFragments(event.clipboardData, plainLinkPaste);
     if (!selection || !fragments) return false;
     event.preventDefault();
     const { store } = selection;
@@ -1424,17 +1428,23 @@ export class TodayEditorController {
     return true;
   }
 
+  private resolvePastedSessionId(link: string): string | null {
+    return (
+      readPastedWorkspaceSessionLink(link, {
+        workspaceId: this.workspaceId,
+        workspaceSlug: this.workspaceSlug,
+      })?.sessionId ?? null
+    );
+  }
+
   /**
    * Clipboard blocks: our structured payload as is, or outline-parsed text
    * with this workspace's conversation links turned into mentions.
    */
-  private readPastedFragments(data: DataTransfer): TodayFragment[] | null {
+  private readPastedFragments(data: DataTransfer, plainLinkPaste = false): TodayFragment[] | null {
     const fragments = readClipboard(data);
-    if (!fragments || data.getData(TODAY_CLIPBOARD_MIME)) return fragments;
-    return linkifyTodayFragments(
-      fragments,
-      (link) => readPastedSessionLink(link, this.workspaceId)?.sessionId ?? null
-    );
+    if (!fragments || data.getData(TODAY_CLIPBOARD_MIME) || plainLinkPaste) return fragments;
+    return linkifyTodayFragments(fragments, (link) => this.resolvePastedSessionId(link));
   }
 
   private onEditorPaste(event: ClipboardEvent | InputEvent | KeyboardEvent | null): boolean {
@@ -1443,14 +1453,14 @@ export class TodayEditorController {
     const data = event.clipboardData;
     const structured = data.getData(TODAY_CLIPBOARD_MIME);
     const text = data.getData('text/plain');
-    const resolve = (link: string) =>
-      readPastedSessionLink(link, this.workspaceId)?.sessionId ?? null;
+    const plainLinkPaste = isPlainLinkPasteShortcut(event);
     let fragments: TodayFragment[] | null;
     if (structured || text.includes('\n')) {
-      fragments = this.readPastedFragments(data);
+      fragments = this.readPastedFragments(data, plainLinkPaste);
     } else {
+      if (plainLinkPaste) return false;
       // One line: keep it verbatim, only turning conversation links into mentions.
-      const rich = linkifyTodayText(text, resolve);
+      const rich = linkifyTodayText(text, (link) => this.resolvePastedSessionId(link));
       if (rich.mentions.length === 0 && rich.text === text) return false;
       fragments = [{ ...rich, children: [] }];
     }

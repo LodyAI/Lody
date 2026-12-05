@@ -109,9 +109,9 @@ and [platform rules](../platform/AGENTS.md) before changing these boundaries.
   only `cancelled` writes the terminal receipt that settles it. The old credential is
   pinned to that membership, so the new one gets a replacement identity, activated only
   after its own verified admission. An admitted or still-live join keeps refusing.
-- Automatic pairing approval signs only after the typed or scanned code matches
-  this device's derived code. Reviews never expose that code, and the third wrong
-  entry ends the request before signing. An approver-shown QR signs every listed
+- Automatic pairing approval signs only the ticked workspaces of a request the host
+  verified under the entered 128-bit code; the relay never carries that code, and a
+  wrong code ends nothing. An approver-shown QR signs every listed
   workspace without another confirmation; showing it as a request arrives is an
   owner decision. Approvers publish only once every admitted workspace has its
   invitation, so `omitted` coverage is exact. Offline account pairing stays

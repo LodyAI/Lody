@@ -239,7 +239,7 @@ describe('durable finite epoch receive and original-report queue', () => {
           copyFileSync(journal, oldJournal);
           const old = new Database(oldJournal);
           old.exec(`ALTER TABLE receive_tasks RENAME TO receive_current;
-            CREATE TABLE receive_tasks(id TEXT PRIMARY KEY,body BLOB NOT NULL CHECK(length(body) BETWEEN 1 AND 256),frame BLOB CHECK(length(frame) BETWEEN 1 AND 512),publication BLOB CHECK(length(publication) BETWEEN 1 AND 8192),report BLOB CHECK(length(report) BETWEEN 1 AND 512),phase TEXT NOT NULL CHECK(phase IN ('Verify','Install','Report','Reported','Obsolete','Revoked')),consumed INTEGER NOT NULL DEFAULT 0 CHECK(consumed IN (0,1)));
+            CREATE TABLE receive_tasks(id TEXT PRIMARY KEY,body BLOB NOT NULL CHECK(length(body) BETWEEN 1 AND 256),frame BLOB CHECK(length(frame) BETWEEN 1 AND 2048),publication BLOB CHECK(length(publication) BETWEEN 1 AND 8192),report BLOB CHECK(length(report) BETWEEN 1 AND 512),phase TEXT NOT NULL CHECK(phase IN ('Verify','Install','Report','Reported','Obsolete','Revoked')),consumed INTEGER NOT NULL DEFAULT 0 CHECK(consumed IN (0,1)));
             INSERT INTO receive_tasks SELECT id,body,frame,publication,report,'Verify',consumed FROM receive_current;
             DROP TABLE receive_current;
             CREATE INDEX receive_pending ON receive_tasks(phase,id);
@@ -657,7 +657,7 @@ describe('durable finite epoch receive and original-report queue', () => {
             },
           });
           const installed = yield* receiver.receive(f.owner.publicKey, frame);
-          f.append([5, f.owner.raw]);
+          f.append([5, f.owner.deviceId.toBytes()]);
           expect(
             Result.isFailure(yield* Effect.result(receiver.receive(f.owner.publicKey, frame)))
           ).toBe(true);
@@ -703,7 +703,7 @@ describe('durable finite epoch receive and original-report queue', () => {
           });
           const installed = yield* receiver.receive(f.owner.publicKey, frame),
             original = new Uint8Array(rows(journal)[0]!.report!);
-          f.append([5, f.phone.raw]);
+          f.append([5, f.phone.deviceId.toBytes()]);
           expect(yield* receiver.flushReports()).toEqual({ processed: 1, blocked: [], next: null });
           expect(yield* receiver.results()).toEqual([{ id: installed.id, outcome: 'Revoked' }]);
           expect(new Uint8Array(rows(journal)[0]!.report!)).toEqual(original);

@@ -30,7 +30,7 @@ const STEPS = [
     id: 'providers',
     nav: 'Sign in to a provider',
     title: 'Connect a model provider',
-    lede: 'Sign in with a subscription or paste an API key. Add more than one to unlock fallback.',
+    lede: 'Sign in with a subscription or paste an API key.',
   },
   {
     id: 'models',

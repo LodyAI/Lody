@@ -3,10 +3,15 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { space, radius } from '@lody/ui/tokens/scales.stylex';
 import { tabPillStyles } from '../shared/tab-pill-strip';
-import { Plus, X, History, Undo2, FileDiff, Hand, ArchiveRestore } from 'lucide-react';
+import { Plus, X, History, Undo2, FileDiff, Hand, ArchiveRestore, CircleAlert } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import { WINDOW_DRAG_EXEMPT_CLASS, useWindowDragRegionStyle } from '@/ui/window-drag-region';
-import { getSessionLaunchConfigLegacyFields, type SessionId, type SessionMeta } from '@lody/shared';
+import {
+  getSessionLaunchConfigLegacyFields,
+  hasUnseenFailedLatestTurn,
+  type SessionId,
+  type SessionMeta,
+} from '@lody/shared';
 import { useTranslation } from 'react-i18next';
 import { useAtomValue } from 'jotai';
 import { getAgentMetaByIdAtomFamily } from '@/atoms/agents';
@@ -66,14 +71,16 @@ type SessionTabBarVariant = 'mixed' | 'session' | 'viewer';
 type MaybePromiseVoid = void | Promise<void>;
 
 interface SessionTabBarProps {
+  as?: 'div' | 'header';
   variant?: SessionTabBarVariant;
+  readOnly?: boolean;
   parentSession: SessionMeta;
   childSessions: SessionMeta[];
   draftTabs: DraftSessionTab[];
   archivedChildSessions: SessionMeta[];
   activeTabSessionId: string;
   onTabSelect: (tabId: string) => MaybePromiseVoid;
-  onNewTab: () => MaybePromiseVoid;
+  onNewTab?: () => MaybePromiseVoid;
   onTabRename?: (sessionId: SessionId, title: string) => MaybePromiseVoid;
   onTabClose?: (tabId: string) => MaybePromiseVoid;
   onTabRestore?: (sessionId: SessionId) => MaybePromiseVoid;
@@ -143,6 +150,11 @@ const styles = stylex.create({
     width: '12px',
     height: '12px',
     color: 'hsl(var(--status-warning))',
+  },
+  failedIcon: {
+    width: '12px',
+    height: '12px',
+    color: 'hsl(var(--destructive))',
   },
   closedUnreadMark: {
     display: 'block',
@@ -453,6 +465,7 @@ function TabContent({
      answer stays invisible until the user happens to click the tab. Suppressed
      on the ACTIVE tab because that surface is the one clearing unread — the dot
      would be a flash between the click and the read receipt landing. */
+  const isFailed = !isActive && hasUnseenFailedLatestTurn(session);
   const isUnread = !isActive && sessionHasUnreadMessages(session);
   const label = getTabLabel(session, isParent, defaultTitle, t);
   // A lone tab has no close button: there is nothing to switch to, and closing
@@ -505,7 +518,7 @@ function TabContent({
         }
       }}
     >
-      {/* ONE status slot, priority-ordered `waiting > working > unread > agent`,
+      {/* ONE status slot, priority-ordered `waiting > working > failed > unread > agent`,
           matching the sidebar row and the mobile tab sheet. `isWaiting` must be
           tested BEFORE `isWorking`: a permission request is also live presence,
           so the busy spinner would otherwise swallow the one state that needs
@@ -520,6 +533,12 @@ function TabContent({
           <Spinner
             diameter="calc(var(--spacing) * 3)"
             className={stylex.props(styles.workingSpinner).className}
+          />
+        ) : isFailed ? (
+          <CircleAlert
+            data-session-tab-failed=""
+            strokeWidth={2.25}
+            {...stylex.props(styles.failedIcon)}
           />
         ) : isUnread ? (
           <span
@@ -789,7 +808,9 @@ type SortableItemData =
   | { kind: 'viewer'; tab: ViewerTabItem };
 
 export const SessionTabBar = memo(function SessionTabBar({
+  as = 'div',
   variant = 'mixed',
+  readOnly = false,
   parentSession,
   childSessions,
   draftTabs,
@@ -821,7 +842,7 @@ export const SessionTabBar = memo(function SessionTabBar({
   const showParentTab = showSessionTabs && !isSessionTabClosed(parentSession, workspaceArchived);
   const showViewerTabs = variant !== 'session';
   // An archived workspace is review-only: no new conversation until Restore.
-  const showNewTabButton = variant !== 'viewer' && !workspaceArchived;
+  const showNewTabButton = variant !== 'viewer' && !workspaceArchived && !readOnly && !!onNewTab;
   const showArchivedTabs = variant !== 'viewer';
   const [editingTabId, setEditingTabId] = useState<SessionId | null>(null);
   const [editDraft, setEditDraft] = useState('');
@@ -1000,23 +1021,25 @@ export const SessionTabBar = memo(function SessionTabBar({
         ? activeTabSessionId
         : null;
 
-  const newTabButton = showNewTabButton ? (
-    <button
-      type="button"
-      className={cn(stylex.props(styles.barAction).className, WINDOW_DRAG_EXEMPT_CLASS)}
-      onClick={() => {
-        void onNewTab();
-      }}
-      aria-label={t('sessions.tabs.newTab', 'New tab')}
-    >
-      <Plus {...stylex.props(styles.actionGlyph)} />
-    </button>
-  ) : null;
+  const newTabButton =
+    showNewTabButton && onNewTab ? (
+      <button
+        type="button"
+        className={cn(stylex.props(styles.barAction).className, WINDOW_DRAG_EXEMPT_CLASS)}
+        onClick={() => {
+          void onNewTab();
+        }}
+        aria-label={t('sessions.tabs.newTab', 'New tab')}
+      >
+        <Plus {...stylex.props(styles.actionGlyph)} />
+      </button>
+    ) : null;
 
   const barStyleProps = stylex.props(styles.bar, windowDragStyle, xstyle);
+  const Container = as;
 
   return (
-    <div
+    <Container
       className={cn(SESSION_PAGE_CONTAINER_CLASS, barStyleProps.className, className)}
       style={barStyleProps.style}
     >
@@ -1051,7 +1074,7 @@ export const SessionTabBar = memo(function SessionTabBar({
               isActive={!hasActiveViewerTab && parentSession.id === activeTabSessionId}
               isEditing={editingTabId === parentSession.id}
               isParent={true}
-              html5MentionDrag={!soloTab}
+              html5MentionDrag={!soloTab && !readOnly}
               {...sharedTabProps}
             />
           </AdaptiveTabStripItem>
@@ -1111,23 +1134,26 @@ export const SessionTabBar = memo(function SessionTabBar({
           <ClosedTabsPopover
             archivedSessions={archivedChildSessions}
             workspaceArchived={workspaceArchived}
+            readOnly={readOnly}
             onRestore={onTabRestore}
           />
         )}
         {rightSlot}
       </div>
-    </div>
+    </Container>
   );
 });
 
 export function ClosedTabsPopover({
   archivedSessions,
   workspaceArchived,
+  readOnly = false,
   onRestore,
 }: {
   archivedSessions: SessionMeta[];
   /** Reopening a tab never unarchives; only archived children of a live workspace restore. */
   workspaceArchived: boolean;
+  readOnly?: boolean;
   onRestore: (sessionId: SessionId) => MaybePromiseVoid;
 }) {
   const { t } = useTranslation();
@@ -1187,9 +1213,11 @@ export function ClosedTabsPopover({
               const time = formatRelativeTime(session.lastMessageAt ?? session.createdAt, t);
               const restoresArchive = isArchivedOutsideWorkspace(session, workspaceArchived);
               const ActionIcon = restoresArchive ? ArchiveRestore : Undo2;
-              const actionLabel = restoresArchive
-                ? t('archive.restore', 'Restore session')
-                : t('sessions.tabs.reopenTab', 'Reopen conversation');
+              const actionLabel = readOnly
+                ? label
+                : restoresArchive
+                  ? t('archive.restore', 'Restore session')
+                  : t('sessions.tabs.reopenTab', 'Reopen conversation');
               return (
                 <button
                   key={session.id}
@@ -1198,14 +1226,14 @@ export function ClosedTabsPopover({
                   onClick={() => {
                     void onRestore(session.id);
                   }}
-                  aria-label={`${actionLabel}: ${label}`}
+                  aria-label={readOnly ? label : `${actionLabel}: ${label}`}
                 >
                   <span {...stylex.props(styles.closedStatus)}>
                     <ClosedConversationStatus session={session} />
                   </span>
                   <span {...stylex.props(styles.closedLabel)}>{label}</span>
                   <span {...stylex.props(styles.closedTime)}>{time}</span>
-                  <ActionIcon {...stylex.props(styles.closedActionIcon)} />
+                  {readOnly ? null : <ActionIcon {...stylex.props(styles.closedActionIcon)} />}
                 </button>
               );
             })}

@@ -6,7 +6,7 @@ import { keyId } from '../foundation/identifiers';
 import { signVerified } from '../foundation/signing';
 import { verifySignature } from '../foundation/signature';
 import { openEpochKeyHpke } from '../crypto/hpke';
-import { hashRecordBytes } from '../ledger';
+import { deviceByTransportKey, hashRecordBytes } from '../ledger';
 import { historicalContentIdentity } from '../ledger/replay';
 import { VerifiedLedger, type VerifiedLedgerError } from '../ledger/verified-ledger';
 import { makeCloseGuard, own, ownIdentity } from '../lifecycle';
@@ -259,7 +259,7 @@ export class KeyReceiver extends Context.Service<
           Reports.mailboxDigest(body) !== row.id
         )
           throw fail('corrupt');
-        const frame = bounded(row.frame, 512) ? new Uint8Array(row.frame) : null;
+        const frame = bounded(row.frame, 2048) ? new Uint8Array(row.frame) : null;
         const publication = bounded(row.publication, 8192) ? new Uint8Array(row.publication) : null;
         const signed = bounded(row.report, 512) ? new Uint8Array(row.report) : null;
         if (
@@ -472,7 +472,7 @@ export class KeyReceiver extends Context.Service<
         const phase =
           state.epoch.number !== task.context.epoch
             ? 'Obsolete'
-            : !state.devices.has(self)
+            : !deviceByTransportKey(state, self)
               ? 'Revoked'
               : null;
         if (phase) {
@@ -520,7 +520,7 @@ export class KeyReceiver extends Context.Service<
           sender,
           recipient: signer.publicKey,
         };
-        const recipient = view.inspectState().devices.get(self);
+        const recipient = deviceByTransportKey(view.inspectState(), self);
         if (!recipient || !view.inspectState().members.has(keyId(recipient.membershipId.toBytes())))
           return yield* fail('context-changed');
         const sealed = yield* Effect.fromResult(
@@ -537,7 +537,7 @@ export class KeyReceiver extends Context.Service<
                 return yield* fail('corrupt');
               const after = yield* current();
               yield* Effect.fromResult(authenticateEpochStagedGroup(after, original));
-              const active = after.inspectState().devices.get(self);
+              const active = deviceByTransportKey(after.inspectState(), self);
               if (
                 !active ||
                 !after.inspectState().members.has(keyId(active.membershipId.toBytes())) ||
@@ -560,7 +560,7 @@ export class KeyReceiver extends Context.Service<
         inputFrame: Uint8Array,
         rejected?: () => void
       ) {
-        if (!bounded(inputFrame, 512)) return yield* fail('invalid-input');
+        if (!bounded(inputFrame, 2048)) return yield* fail('invalid-input');
         const frame = new Uint8Array(inputFrame);
         const sender = yield* Effect.fromResult(Bytes.signingPublicKey(senderInput.toBytes()));
         const view = yield* current(),
@@ -660,7 +660,7 @@ export class KeyReceiver extends Context.Service<
         const eligible = Effect.fnUntraced(function* () {
           const view = yield* current(),
             state = view.inspectState(),
-            device = state.devices.get(self);
+            device = deviceByTransportKey(state, self);
           if (!device || !state.members.has(keyId(device.membershipId.toBytes())))
             return yield* fail('unauthorized');
           return state.epoch.number;
@@ -687,7 +687,7 @@ export class KeyReceiver extends Context.Service<
           if (!row) return yield* fail('invalid-page');
           const sender = row.sender,
             frame = row.frame;
-          if (!Reports.isHash(sender) || !bounded(frame, 512)) return yield* fail('invalid-page');
+          if (!Reports.isHash(sender) || !bounded(frame, 2048)) return yield* fail('invalid-page');
           const key = Bytes.signingPublicKey(Reports.fromHex(sender));
           if (Result.isFailure(key)) return yield* fail('invalid-page');
           items.push({ sender: key.success, frame: new Uint8Array(frame) });
@@ -720,7 +720,7 @@ export class KeyReceiver extends Context.Service<
             const view = yield* current();
             const state = view.inspectState();
             if (state.epoch.number !== epoch) return yield* fail('context-changed');
-            const sender = state.devices.get(keyId(row.sender.toBytes()));
+            const sender = deviceByTransportKey(state, row.sender.toBytes());
             if (!sender || !state.members.has(keyId(sender.membershipId.toBytes()))) {
               if (Result.isSuccess(historicalContentIdentity(view, row.sender))) {
                 // Only genuine retired identity plus exact signed routing diagnoses this digest.

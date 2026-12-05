@@ -160,21 +160,31 @@ Session/ACP consumers. It is not an old Delivery scheduler or data compatibility
 `operation_completion` and its stable `deliveryId` remain the batch member's display
 format; old per-member continuation statuses and notices are removed.
 
+Unclaimed `inbox_results` rows are also surfaced mid-turn: `lody_session_status_many`
+attaches `unreadCompletedOperations` per target Session, and non-error Session MCP tool
+replies append a compact `[Lody Inbox]` text block naming unread operations. Reading a
+finished Operation with `lody_operation` (`action: "get"`), or reading all succeeded
+assistant turns of an unclaimed Operation in full via `lody_session_history`, marks that
+unclaimed `inbox_results` row consumed without disturbing already-claimed batches or
+removing the durable `operations` row. `batchPreview` formats standard completions with
+structured operation/item headers and unescaped output text.
+
 ## Output previews
 
 A succeeded item's `output` previews the target's visible assistant text: every text item,
-joined by blank lines. Up to 8 KiB it is the whole text; beyond that `output-preview.ts`
-keeps about half its characters from each end and records `totalChars`, the omitted
-`[from, to)` range and `continue {sessionId, turnId, offset}`, written before `text` so a
-reader that keeps only the start of the JSON still has them. Offsets count Unicode code
-points, like `lody_session_history` `maxChars`, and a history read by `turnId` pages the
-same joined text, so `continue` with `maxChars = to - from` (at most 100,000 per read,
-then `nextOffset`) returns exactly the omitted
-range. When the store bounds a whole completion to 64 KiB it re-cuts each preview from its
-own head and tail, keeping the range exact; previews stored before ranges keep their
-byte-only `omittedBytes` treatment. The copy written into Session history
-(`operation_completion`) keeps only `text`/`truncated`/`omittedBytes`, because older
-desktop and mobile readers parse that shape strictly
+joined by blank lines. Up to 8,000 estimated tokens (`estimateTextTokens`, capped at 48 KiB
+UTF-8) it is the whole text; beyond that `output-preview.ts` keeps ~45% from the start and
+~55% from the end and records `totalChars`, the omitted `[from, to)` range and
+`continue {sessionId, turnId, offset}`, written before `text` so a reader that keeps only
+the start of the JSON still has them. Offsets count Unicode code points, like
+`lody_session_history` `maxChars`, and a history read by `turnId` pages the same joined text,
+so `continue` with `maxChars = to - from` (at most 100,000 per read, then `nextOffset`)
+returns exactly the omitted range. When the store bounds a whole completion to 128 KiB it
+re-cuts each preview from its own head and tail, keeping the range exact; previews stored
+before ranges keep their byte-only `omittedBytes` treatment. The copy written into Session
+history (`operation_completion`) stays bounded to 8 KiB per item (64 KiB total) and keeps
+only `text`/`truncated`/`omittedBytes`, because older desktop and mobile readers parse that
+shape strictly
 ([decision](../../../../.agents/notes/implemented/feature/2026-12-01-operation-output-continuation.md)).
 
 ## Chain depth cap

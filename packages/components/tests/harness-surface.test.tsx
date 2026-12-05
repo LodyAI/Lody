@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { initI18n } from '../src/i18n';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -385,7 +386,7 @@ describe('harness models page', () => {
     expect(new Set(reprobed)).toEqual(new Set(['machine-a', 'machine-b']));
   });
 
-  it('keeps Lody Agent settings it cannot apply visible but disabled', async () => {
+  it('disables the subagent model picker on machines without host settings', async () => {
     withCapabilities({
       status: 'ready',
       capability: sorbetEntry({}),
@@ -394,14 +395,9 @@ describe('harness models page', () => {
       effortOption: undefined,
     });
     await render();
-    expect(container.textContent).toContain('Subagent model');
-    expect(container.textContent).toContain('Fallback');
+    const picker = container.querySelector<HTMLButtonElement>('[aria-label="Subagent model"]');
+    expect(picker?.disabled).toBe(true);
     expect(container.textContent).toContain('Not supported by Lody Agent yet');
-    await act(async () => {
-      (container.querySelector('[aria-label="Fallback"]') as HTMLElement).click();
-    });
-    expect(defaultsOn('machine-a')).toBeUndefined();
-    expect(defaultsOn('machine-b')).toBeUndefined();
   });
 
   it('disables the effort ladder when the agent advertises none', async () => {
@@ -448,7 +444,8 @@ describe('harness providers page: custom endpoints', () => {
     models: [],
   };
 
-  beforeEach(() => {
+  beforeEach(async () => {
+    await initI18n('en');
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     window.localStorage.clear();
     harness.reset();
@@ -494,14 +491,13 @@ describe('harness providers page: custom endpoints', () => {
     expect(container.textContent).not.toContain('Other X');
   });
 
-  it('edits the endpoint in place', async () => {
+  it('edits the endpoint in place in Chinese', async () => {
+    await initI18n('zh_CN');
     await render();
     await act(async () => {
-      button('Edit Magpie Gateway')!.click();
+      button('编辑Magpie Gateway')!.click();
     });
-    const name = container.querySelector(
-      'input[placeholder="Company gateway"]'
-    ) as HTMLInputElement;
+    const name = container.querySelector('input[placeholder="公司网关"]') as HTMLInputElement;
     expect(name.value).toBe('Magpie Gateway');
     await act(async () => {
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;

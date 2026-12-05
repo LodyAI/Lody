@@ -1,0 +1,45 @@
+# 内部客户端扩展
+
+[English](README.md)
+
+扩展由产品维护并静态编译。`builtins/catalog.ts` 直接导入客户端定义；manifest 和机器 catalog 不构成代码加载授权。不提供第三方包安装、npm 分发、机器包同步、动态模块执行或公共 SDK 兼容承诺。
+
+工作区宿主合并两类来源：编译进产品的客户端定义（Worktrees 和 Aqua），以及经授权 RPC 读取的机器内部工作流 catalog（例如 Sorbet）。纯机器条目即使禁用也保留在设置中，但不执行客户端 registry。设置保留启用、禁用、配置、密钥及显式工作流授权。已启用且机主可见的条目向现有 Role 和 workflow catalog 提供提示词、provider 和 MCP 元数据。授权仍经所属机器的业务 RPC；声明本身不授予权限。
+
+打开开发者模式及 **Beta → 内部扩展** 后，在 **设置 → 插件 → Aqua** 点选 **Aqua Classic**。这是当前窗口的浅色预览，不会覆盖已保存的外观；再次点选、切回内置外观或关闭工作区都会还原。`themes[].styles` 声明仅在选中该主题时加载的静态 CSS 资源；顶层 `styles` 的生命周期则与扩展注册一致。[Aqua 材质](builtins/aqua/aqua.css) 移植自 [Igor Duca 的 Aqua registry](https://github.com/igorfelipeduca/aqua/tree/d72926188b9b7259bd513f1502ba8c75e60a09df)，保留其 [MIT 许可证](builtins/aqua/LICENSE)；选择为何只留在当前窗口，见[主题样式决定](../../../../.agents/notes/implemented/feature/2026-12-25-extension-theme-styles.zh.md)。
+
+## 模块地图
+
+| 模块 | 职责 |
+| --- | --- |
+| `builtins/` | 编译进产品的客户端定义 |
+| `catalog-subscriber.tsx` | 工作区读取、机器 catalog 轮询与 workflow catalog 发布 |
+| `workspace-catalog.ts` | 授权机器元数据及控制、查询接口，不传输可执行代码 |
+| `client-host-provider.tsx` | 工作区准入、catalog 协调与独立清理 |
+| `client-host.ts` | 静态注册、查询失效、中止与可重试清理 |
+| `workspace-plugin-registry.ts` / `surface-factory.tsx` | 查询、命令、配置与界面扩展绑定 |
+| `workspace-client.ts` / `workspace-resources.ts` | 可见工作区投影与授权资源读取 |
+| `shell-surfaces.tsx` / `plugin-route.tsx` | 侧栏、screen、项目页、设置和 Session 面板 |
+| `../components/settings/plugin-inspector.tsx` | 内部扩展控制与工作流分享入口 |
+
+## 生命周期与调用
+
+注册绑定当前工作区准入。禁用、身份替换和关闭会中止注册。失败的清理继续由宿主持有以便重试；其他扩展独立清理，最终汇总错误。客户端资源来自编译输入，不下载 bundle。
+
+机器查询和修改选择目标机器已启用条目的 catalog generation 和传输方式。离线返回 `machine_offline`，条目不可用或禁用返回 `not_found`，不会改发到其他机器。Worktrees 页面读取可见 Session 工作树，并调用现有授权项目 Git-state 接口，不要求 daemon 安装扩展。
+
+Screen 使用 `/$workspaceName/p/$pluginId/$screenId`；`nav: "sidebar"` 同时提供侧栏和命令面板入口。项目页使用独立地址和切换器。Session 面板用 `?panel=<pluginId>:<panelId>` 打开，宽屏与会话并列，窄屏使用抽屉。`lody.screens.setParams` 更新当前 screen 查询参数。
+
+离线界面优先使用 `lodyQueries`。`sessionSetAnnotation` 和 `projectSetAnnotation` 接受 `{ value }`，限制为 4 KiB UTF-8 JSON。宿主选择扩展命名空间；摘要通过 `annotations[pluginId]` 暴露值。
+
+规范化的 workspace 读取由 [`workspace-client.ts`](workspace-client.ts) 接收工作区存储推送的每次变化，因此其 `refresh` 回调无需执行操作。
+
+项目配置按机器、扩展和项目存入工作区 Flock，机器离线时仍可读缓存。加密写入要求当前工作区写权限，以及已验证的机主或项目共享授权。完整配置限制为 16 KiB UTF-8 JSON；拒绝写入保留旧值。机器失效修订号刷新已保留查询缓存，不重新注册静态代码。
+
+显式声明 `unstable.rawState` 后，可通过 `lody.unstable.readSnapshot` 或 `useUnstableLodySnapshot` 读取白名单投影。结果是脱离原文档的深冻结 JSON，包括外壳在内最多 512 KiB；字段不受 SemVer 稳定性保证。未订阅时不会打开数据源，最后一个订阅者离开时释放它。[`raw-snapshots.ts`](raw-snapshots.ts) 在订阅时而非渲染时取得共享租约，因为多个消费者可能在任一挂载前完成渲染。数据源提交只将切片标记为待更新；读取外部存储时才开始生成快照。
+
+- `workspace-state`：用 `path: [collection, key, ...fields]` 选取一个可见实体。集合包括 `sessions`、`projects`、`machines`、`roles`、`schedules` 和 `rateLimits`。本地项目和额度键分别是 `machineId:localProjectId` 和 `machineId:rateLimitEntryKey`。
+- `project-state`：指定可见项目和非空字段路径。`session-meta` 选取单个可见 Session；只有创建它的插件能读到 `businessKey`。
+- `session-transcript`：指定 1–100 个 `turnIds`，或用 1–100 的 `limit` 读取最近窗口，不能同时指定。宿主只读取对应历史记录。
+
+`composer.beforeSend` 接收个人设备上已展开的执行文本，包括适用的首轮 Agent Config、Role 与 skill 指令。用户确认最终替换文本；Escape、拒绝、超时或扩展卸载会停止发送。定时消息签署 schedule declaration，而非提交成员输入。

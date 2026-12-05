@@ -72,3 +72,108 @@ it('copies the explicitly selected target-shell command and removes both credent
   expect(document.body.textContent).not.toContain('unix-secret');
   expect(document.body.textContent).not.toContain('windows-secret');
 });
+
+it('provisions a cloud machine from the Cloud · Beta card and shows 1/1 quota limit when full', async () => {
+  const onProvision = vi.fn(
+    async ({ displayName, shape }: { displayName: string; shape: 'm-4' | 'm-8' | 'b-16' }) => ({
+      id: 'cm-new',
+      workspaceId: 'ws-1',
+      lodyMachineId: 'cloud-new',
+      displayName,
+      provider: 'tonbo' as const,
+      shape,
+      appliedShape: shape,
+      lifecycleState: 'ready' as const,
+      powerState: 'waking' as const,
+      tonboRegion: 'iad',
+      lastWokenAt: null,
+      lastError: null,
+      createdAt: 1,
+      updatedAt: 1,
+    })
+  );
+  const onConfigureAgents = vi.fn();
+  const onOpenMachineSettings = vi.fn();
+
+  const props: MachinePairingDialogProps = {
+    open: true,
+    onOpenChange: () => {},
+    requestId: 'synthetic',
+    status: 'pending',
+    command: 'curl synthetic-shell --auth unix-secret',
+    windowsCommand: null,
+    expiresAt: 60000,
+    creating: false,
+    createError: null,
+    onRetry: () => {},
+    onCancelRequest: async () => {},
+    onConfigureAgents: () => {},
+    cloudMachineProvision: {
+      access: {
+        workspaceId: 'ws-1',
+        supported: true,
+        status: 'active',
+        maxMachines: 1,
+        activeMachineCount: 0,
+        defaultShape: 'm-4',
+        allowedShapes: ['m-4', 'm-8', 'b-16'],
+        tonboRegion: 'iad',
+        activatedAt: 1,
+      },
+      onProvision,
+      onOpenMachineSettings,
+      onConfigureAgents,
+    },
+  };
+
+  await act(async () => root.render(<MachinePairingDialog {...props} />));
+  expect(document.body.textContent).toContain('Lody Machines (Cloud · Beta)');
+
+  const shape8Btn = [...document.querySelectorAll('button')].find((button) =>
+    button.textContent?.includes('8 vCPU · 16 GB')
+  );
+  expect(shape8Btn).toBeDefined();
+  await act(async () => shape8Btn?.click());
+
+  const addButton = [...document.querySelectorAll('button')].find(
+    (button) => button.textContent?.trim() === 'Add Lody Machine'
+  );
+  expect(addButton).toBeDefined();
+  await act(async () => addButton?.click());
+
+  expect(onProvision).toHaveBeenCalledWith({
+    displayName: 'Lody Cloud Machine',
+    shape: 'm-8',
+  });
+  expect(document.body.textContent).toContain('Lody Cloud Machine');
+  const configureButton = [...document.querySelectorAll('button')].find(
+    (button) => button.textContent?.trim() === 'Configure agents'
+  );
+  expect(configureButton).toBeDefined();
+  await act(async () => configureButton?.click());
+  expect(onConfigureAgents).toHaveBeenCalledWith('cloud-new');
+
+  await act(async () => root.render(<MachinePairingDialog {...props} open={false} />));
+  await act(async () =>
+    root.render(
+      <MachinePairingDialog
+        {...props}
+        open
+        cloudMachineProvision={{
+          ...props.cloudMachineProvision!,
+          access: {
+            ...props.cloudMachineProvision!.access,
+            activeMachineCount: 1,
+          },
+        }}
+      />
+    )
+  );
+  expect(document.body.textContent).toContain('1/1 cloud machine added');
+  const settingsBtn = [...document.querySelectorAll('button')].find((button) =>
+    button.textContent?.includes('Settings → Machines')
+  );
+  expect(settingsBtn).toBeDefined();
+  await act(async () => settingsBtn?.click());
+  expect(onOpenMachineSettings).toHaveBeenCalledTimes(1);
+});

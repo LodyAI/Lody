@@ -1,4 +1,5 @@
 import { tooltip } from '@lody/ui/tooltip/tooltip.tokens.stylex';
+import { PluginProjectMenu, NativePluginRow } from '../plugins/shell-surfaces';
 import { isSidebarBucketCollapsed } from '@/lib/sidebar-status-group';
 import { isListedEncryptedWorkspace } from '@/components/e2ee/encrypted-workspace-mark';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
@@ -709,6 +710,7 @@ type LocalProjectSessionItemProps = {
   session: SessionMeta;
   isWorking: boolean;
   isWaitingPermission: boolean;
+  hasFailedTurn?: boolean;
   hasUnreadMessages: boolean;
   /**
    * Effective "last activity" timestamp rolled up across the session and its
@@ -759,6 +761,7 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
   session,
   isWorking,
   isWaitingPermission,
+  hasFailedTurn,
   hasUnreadMessages,
   effectiveLatestMessageAt,
   defaultSessionTitle,
@@ -964,11 +967,13 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
             has one, with a faint worktree glyph just to its left; the ⋯ menu and
             Archive buttons replace it on desktop hover. */}
         <div className={lineBoxClassName}>
+          <NativePluginRow kind="trailing" sessionId={session.id} active={showSelectedState} />
           <SidebarRowEndSlot
             sessionId={session.id}
             selected={showSelectedState}
             isWaitingPermission={isWaitingPermission}
             isWorking={isWorking}
+            hasFailedTurn={hasFailedTurn}
             hasUnreadMessages={hasUnreadMessages}
             restIcon={
               showPr || showWorktreeIcon ? (
@@ -1132,6 +1137,9 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
       <>
         <SessionInfoHoverCard
           menuOpen={rowMenuOpen}
+          extraContent={
+            <NativePluginRow kind="hover" sessionId={session.id} active={showSelectedState} />
+          }
           kind="local"
           author={author ?? undefined}
           title={title}
@@ -1668,6 +1676,7 @@ export const LocalProjectItem = memo(function LocalProjectItem({
           </Tooltip.Root>
           {showProjectMenu ? (
             <ContextMenu.Content minWidth={180}>
+              <PluginProjectMenu machineId={machineId} projectId={project.id} />
               {onEditProject && projectCanNavigate ? (
                 <ContextMenu.Item
                   icon={Folders}
@@ -1760,6 +1769,7 @@ export const LocalProjectItem = memo(function LocalProjectItem({
                   session={session}
                   isWorking={activity.isWorking}
                   isWaitingPermission={activity.isWaitingPermission}
+                  hasFailedTurn={activity.hasFailedTurn}
                   hasUnreadMessages={activity.hasUnreadMessages}
                   effectiveLatestMessageAt={activity.latestMessageAt}
                   defaultSessionTitle={defaultSessionTitle}

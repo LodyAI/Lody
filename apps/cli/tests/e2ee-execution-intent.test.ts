@@ -74,10 +74,20 @@ const verifier = (options: { members?: boolean; refresh?: 'ok' | 'down' } = {}) 
   let refreshed = 0;
   const devices = new Map([
     [
-      hex(machine.publicKey.toBytes()),
-      { machineId: 'machine', membershipId: { toBytes: () => Uint8Array.of(1) } },
+      'aa'.repeat(32),
+      {
+        machineId: 'machine',
+        keyBundle: { transportPublicKey: machine.publicKey.toBytes() },
+        membershipId: { toBytes: () => Uint8Array.of(1) },
+      },
     ],
-    [hex(member.publicKey.toBytes()), { membershipId: { toBytes: () => Uint8Array.of(2) } }],
+    [
+      'bb'.repeat(32),
+      {
+        keyBundle: { transportPublicKey: member.publicKey.toBytes() },
+        membershipId: { toBytes: () => Uint8Array.of(2) },
+      },
+    ],
   ]);
   const members = new Map([
     ...[['01', { userId: { toBytes: () => new Uint8Array(32).fill(0xaa) } }] as const],

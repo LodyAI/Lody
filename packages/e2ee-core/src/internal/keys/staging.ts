@@ -2,6 +2,7 @@ import { Data, HashMap, Result, Schema } from 'effect';
 import { bytesEqual } from '../foundation/cbor';
 import { keyId } from '../foundation/identifiers';
 import {
+  isEpochPublication,
   decodeRecord,
   epochHistoryPacket,
   epochPublicationRecord,
@@ -9,8 +10,12 @@ import {
   hashRecordBytes,
   type LedgerView,
 } from '../ledger';
-import { internalViewState } from '../ledger/replay';
-import { authenticateEpochEnvelope, authenticateEpochEnvelopeSignature } from './envelope';
+import { deviceHasTransportKey, deviceTransportKey, internalViewState } from '../ledger/replay';
+import {
+  authenticateEpochEnvelope,
+  authenticateEpochEnvelopeSignature,
+  claimedEnvelopeSender,
+} from './envelope';
 import * as Bytes from '../foundation/bytes';
 
 /** Untrusted storage locator. A matching row is never publication authority. */
@@ -71,9 +76,7 @@ export function ownEpochStagedGroup(input: EpochStagedGroup) {
     if (
       keyId(hashRecordBytes(record).toBytes()) !== key.recordHash ||
       parsed.body.type !== 'ordinary' ||
-      (parsed.body.operation.type !== 'abandonEpoch' &&
-        parsed.body.operation.type !== 'publishEpoch' &&
-        parsed.body.operation.type !== 'removeMemberAndPublishEpoch') ||
+      !isEpochPublication(parsed.body.operation) ||
       parsed.body.operation.epoch !== key.epoch ||
       keyId(parsed.body.operation.commitment.toBytes()) !== key.commitment
     )
@@ -83,7 +86,7 @@ export function ownEpochStagedGroup(input: EpochStagedGroup) {
     const count = decoded.envelopes.length;
     for (let index = 0; index < count; index++) {
       const row = decoded.envelopes[index]!;
-      if (recipients.has(row.recipient) || row.frame.length < 1 || row.frame.length > 512)
+      if (recipients.has(row.recipient) || row.frame.length < 1 || row.frame.length > 2048)
         return yield* Result.fail(fail('invalid-group'));
       recipients.add(row.recipient);
       envelopes.push(Object.freeze({ recipient: row.recipient, frame: new Uint8Array(row.frame) }));
@@ -125,7 +128,14 @@ export function authenticateEpochStagedGroup(
       record.body.type !== 'ordinary'
     )
       return yield* Result.fail(fail('uncommitted'));
-    const sender = record.body.signer;
+    const signer = record.body.signer;
+    let sender = Result.getOrUndefined(deviceTransportKey(view, signer));
+    if (!sender) {
+      const claimed = claimedEnvelopeSender(group.envelopes[0]!.frame);
+      if (!claimed || !Result.getOrElse(deviceHasTransportKey(view, signer, claimed), () => false))
+        return yield* Result.fail(fail('invalid-group'));
+      sender = claimed;
+    }
     for (const row of group.envelopes) {
       const context = {
         genesis: view.genesis,

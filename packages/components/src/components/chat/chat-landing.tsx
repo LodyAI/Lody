@@ -8,6 +8,9 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { field } from '@lody/ui/field/field.tokens.stylex';
 import { SessionLimitNotice } from './session-limit-notice';
 import { capturePaywallShown, capturePaywallUpgradeClicked } from '@/lib/billing-funnel-analytics';
+import { prepareFirstComposerInput } from '../../plugins/composer-before-send';
+import { pluginLandingDraftAtom, pluginAttachmentFile } from '../../plugins/workspace-drafts';
+import { messageSubmitted } from '../../plugins/session-events';
 import { buildDaemonInstallCommands } from '@/lib/daemon-installation';
 import { useMySessionScope } from '@/hooks/use-visible-session-metas';
 import { isSessionInMyScope } from '@/lib/session-visibility';
@@ -78,7 +81,7 @@ import {
   type WorkspaceId,
   deriveDraftSessionTitle,
 } from '@lody/shared';
-import { useCloudMutation, useCloudQuery, usePlatform } from '@lody/platform/react';
+import { useCloudAction, useCloudMutation, useCloudQuery, usePlatform } from '@lody/platform/react';
 import { usePostHog } from '@/lib/posthog-context';
 import {
   ArrowUp,
@@ -116,7 +119,9 @@ import {
   runtimeInitializingAtom,
   setMobileDrawerOpenAtom,
   mainPageAtWindowEdgeAtom,
+  settingsSelectedMachineIdAtom,
   showNavigationSidebarAtom,
+  cloudMachinesDeveloperGateAtom,
   userAtom,
   workspaceReposCacheAtomFamily,
 } from '@/atoms';
@@ -136,7 +141,6 @@ import {
   onlineMachineResourcesAtom,
 } from '@/atoms/presence';
 import { formatMachineResourceText } from '@/components/shared/machine-resource-summary';
-import { buildAgentPrompt } from '@/lib';
 import { getAppCurrentPathWithSearch } from '@/lib/app-location';
 import { isImeComposingKeyboardEvent } from '@/lib/ime';
 import { useNavigate } from '@tanstack/react-router';
@@ -161,7 +165,20 @@ import {
   useAcpSessionConfigSelectionState,
   useResolvedAcpSessionConfigSelection,
 } from '@/hooks/use-acp-session-config-selection';
-import { useMachineOnlineStatus, useOnlineMachineIds } from '@/hooks/use-machine-online-status';
+import {
+  useMachineOnlineStatus,
+  useOnlineMachineIds,
+  useRealOnlineMachineIds,
+} from '@/hooks/use-machine-online-status';
+import {
+  useCloudMachineDeveloperAccess,
+  useWorkspaceCloudMachines,
+} from '@/hooks/use-workspace-cloud-machines';
+import {
+  useAutoWakeCloudMachineOnIntent,
+  useEnsureCloudMachineAwake,
+} from '@/hooks/use-ensure-cloud-machine-awake';
+import { isReadyCloudMachineLifecycle } from '@/lib/cloud-machines';
 import { useResolvedWorkspaceScope } from '@/hooks/use-resolved-workspace-scope';
 import {
   getChatLandingAgentSelectionsForMachine,
@@ -981,6 +998,14 @@ function WorkspaceChatLanding({
   } | null>(null);
   const machinePairingSuccessNotifiedRef = useRef<string | null>(null);
   const machinePairingSelectedRef = useRef<string | null>(null);
+  const pendingCloudMachineSelectRef = useRef<MachineId | null>(null);
+  const setSettingsSelectedMachineId = useSetAtom(settingsSelectedMachineIdAtom);
+  const cloudMachinesDeveloperGate = useAtomValue(cloudMachinesDeveloperGateAtom);
+  const { machinesById: cloudMachinesById, wakingMachineIds: wakingCloudMachineIds } =
+    useWorkspaceCloudMachines();
+  const realOnlineMachineIds = useRealOnlineMachineIds();
+  const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
+  const provisionCloudMachine = useCloudAction(cloudOperations.cloudMachines.provision);
   const observedMachinePairing = useCloudQuery(
     cloudOperations.machinePairing.getRequest,
     !isE2eeWorkspace && machinePairing ? { requestId: machinePairing.requestId } : 'skip'
@@ -1006,6 +1031,10 @@ function WorkspaceChatLanding({
     controlConnectionState === 'syncing';
   const executorConfigs = useAtomValue(getAllAgentConfigAtom);
   const { workspaceId } = useResolvedWorkspaceScope();
+  const { access: cloudMachineWorkspaceAccess } = useCloudMachineDeveloperAccess({
+    enabled: cloudMachinesDeveloperGate && machinePairingDialogOpen && !isE2eeWorkspace,
+    workspaceId,
+  });
   const e2eeRemoteMachinePairingRuntime =
     isE2eeWorkspace && workspaceId && hasE2eeRemoteMachinePairing(nativeE2ee) ? nativeE2ee : null;
   const legacyQueryStatus = useLegacyWorkspaceQueryStatus(workspaceId);
@@ -1142,11 +1171,15 @@ function WorkspaceChatLanding({
   const presenceSynced = useAtomValue(lodyPresenceSyncStateAtom) === 'synced';
   const presenceSyncedRef = useRef(presenceSynced);
   presenceSyncedRef.current = presenceSynced;
-  const onlineMachineIdsRef = useRef(onlineMachineIds);
-  onlineMachineIdsRef.current = onlineMachineIds;
+  const realOnlineMachineIdsRef = useRef(realOnlineMachineIds);
+  realOnlineMachineIdsRef.current = realOnlineMachineIds;
   const isPresenceMachineOnline = useCallback(
     (machineId: string) => onlineMachineIds.has(machineId as MachineId),
     [onlineMachineIds]
+  );
+  const isRealPresenceMachineOnline = useCallback(
+    (machineId: string) => realOnlineMachineIds.has(machineId as MachineId),
+    [realOnlineMachineIds]
   );
   const freshRepositories = useGithubWorkspaceQuery(
     cloudOperations.github.getWorkspaceRepositories,
@@ -1494,6 +1527,8 @@ function WorkspaceChatLanding({
   const projectGroupPinnedMachineIdRef = useRef(projectGroupPinnedMachineId);
   projectGroupPinnedMachineIdRef.current = projectGroupPinnedMachineId;
   const [selectedAgent, setSelectedAgent] = useState<AgentSelection | null>(null);
+  const preparingPrompt = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => preparingPrompt.current?.abort(), [workspaceId]);
   const [submitting, setSubmitting] = useState(false);
   useEffect(() => {
     embeddingRef.current?.onPendingChange?.(submitting);
@@ -2699,6 +2734,18 @@ function WorkspaceChatLanding({
     handleMachineChange(pairedMachineId);
   }, [handleMachineChange, machinePairing, machinePairingStatus, machines, pairedMachineId]);
 
+  useEffect(() => {
+    const pendingId = pendingCloudMachineSelectRef.current;
+    if (!pendingId || !machines.has(pendingId)) return;
+    pendingCloudMachineSelectRef.current = null;
+    handleMachineChange(pendingId);
+  }, [handleMachineChange, machines]);
+
+  useAutoWakeCloudMachineOnIntent({
+    intentKey: selectedMachineId,
+    machineId: selectedMachineId,
+  });
+
   const handleMachinePairingOpenChange = useCallback(
     (open: boolean) => {
       setMachinePairingDialogOpen(open);
@@ -2715,17 +2762,11 @@ function WorkspaceChatLanding({
     [machinePairing, machinePairingStatus]
   );
 
-  // The hook uses this to ensure the current selection still resolves; falling
-  // back to a valid default when machines stream in late (e.g. relogin) or go
-  // offline.
-  const selectableMachines = useMemo(() => {
-    const machineIdsWithConfigs = new Set<MachineId>();
-    for (const config of executorConfigs) {
-      machineIdsWithConfigs.add(config.machineId);
-    }
+  // Reachable machines (online machines and ready cloud machines) always appear
+  // in the machine selector even before any agent configs are registered on them.
+  const reachableMachines = useMemo(() => {
     const next = new Map<MachineId, MachineViewMeta>();
     for (const [machineId, machine] of machines) {
-      if (!machineIdsWithConfigs.has(machineId)) continue;
       if (
         !isChatLandingMachineReachable({
           machineId,
@@ -2739,7 +2780,23 @@ function WorkspaceChatLanding({
       next.set(machineId, machine);
     }
     return next;
-  }, [executorConfigs, isPresenceMachineOnline, machines, visibleLocalMachineId]);
+  }, [isPresenceMachineOnline, machines, visibleLocalMachineId]);
+
+  // The hook uses this to ensure the current selection still resolves; falling
+  // back to a valid default when machines stream in late (e.g. relogin) or go
+  // offline.
+  const selectableMachines = useMemo(() => {
+    const machineIdsWithConfigs = new Set<MachineId>();
+    for (const config of executorConfigs) {
+      machineIdsWithConfigs.add(config.machineId);
+    }
+    const next = new Map<MachineId, MachineViewMeta>();
+    for (const [machineId, machine] of reachableMachines) {
+      if (!machineIdsWithConfigs.has(machineId)) continue;
+      next.set(machineId, machine);
+    }
+    return next;
+  }, [executorConfigs, reachableMachines]);
 
   // Suppress empty-state flashes during cold start, but do not let a stalled
   // Convex visibility query mask machine/agent data already available from the
@@ -2750,7 +2807,7 @@ function WorkspaceChatLanding({
     isVisibleMachinesLoading: visibleMachinesLoading,
     isDocMetaCacheReady: docMetaCacheReady,
     localMachineStateAttempted: localProbeAttempted,
-    hasSelectableMachine: selectableMachines.size > 0,
+    hasSelectableMachine: reachableMachines.size > 0,
   });
 
   const { defaultsReady, repoDefaultsReady } = useChatLandingDefaults({
@@ -2760,6 +2817,7 @@ function WorkspaceChatLanding({
     setContextType,
     executorConfigs,
     machines,
+    reachableMachines,
     selectableMachines,
     presenceSynced,
     visibleMachinesLoading,
@@ -3004,7 +3062,7 @@ function WorkspaceChatLanding({
           visibleLocalMachineId,
           targetMachine: machinesRef.current.get(project.machineId),
           presenceSynced: presenceSyncedRef.current,
-          isMachineOnline: (machineId) => onlineMachineIdsRef.current.has(machineId),
+          isMachineOnline: (machineId) => realOnlineMachineIdsRef.current.has(machineId),
         })
       ) {
         throw new Error(
@@ -3088,10 +3146,10 @@ function WorkspaceChatLanding({
       visibleLocalMachineId,
       targetMachine: machines.get(selectedLocalProjectMachineId),
       presenceSynced,
-      isMachineOnline: isPresenceMachineOnline,
+      isMachineOnline: isRealPresenceMachineOnline,
     });
   }, [
-    isPresenceMachineOnline,
+    isRealPresenceMachineOnline,
     machines,
     presenceSynced,
     selectedLocalProjectMachineId,
@@ -3620,7 +3678,7 @@ function WorkspaceChatLanding({
   );
 
   const handleSubmit = async (withoutMcp = false) => {
-    if (submitting) return;
+    if (submitting || preparingPrompt.current) return;
     const submitStartedAtMs = getPerformanceNowMs();
     if (hasBlockingImages || hasBlockingFiles) {
       captureSessionInputBlocked('image_upload_in_progress');
@@ -3636,12 +3694,12 @@ function WorkspaceChatLanding({
       mentions: persistedMentionRanges ?? [],
       pastedTextDrafts,
     });
-    const inputBlocks = normalizeSessionInputBlocks(
+    let inputBlocks = normalizeSessionInputBlocks(
       buildInputBlocks(expandedPrompt.text, buildFileInputBlocks(), expandedPrompt.spans),
       ''
     );
     const attachments = [...imageDraftAttachments, ...fileDraftAttachments];
-    const promptText = extractPromptPreviewFromInputBlocks(inputBlocks);
+    let promptText = extractPromptPreviewFromInputBlocks(inputBlocks);
     if (inputBlocks.length === 0 && attachments.length === 0) {
       captureSessionInputBlocked('empty_input');
       setComposerError(t('chat.validation.missingPrompt'));
@@ -3814,13 +3872,31 @@ function WorkspaceChatLanding({
       }
 
       const draftTitle = deriveDraftSessionTitle(promptText);
-      /* Agent config prompt, then the Role's instruction, then the task — the
-         Role speaks for how this agent is being used, so it sits between the
-         two. A Role only reaches here while it is still what will run. */
-      const promptPayload = buildAgentPrompt(
-        promptText,
-        buildAgentPrompt(activeAgentRole?.promptPrefix ?? '', selectedConfig.prompt ?? '')
-      );
+      const controller = new AbortController();
+      preparingPrompt.current = controller;
+      let promptPayload: string;
+      try {
+        const result = await prepareFirstComposerInput({
+          workspace: workspaceId,
+          inputBlocks,
+          configPrompt: selectedConfig.prompt ?? undefined,
+          rolePrompt: activeAgentRole?.promptPrefix,
+          signal: controller.signal,
+          isCurrent: () =>
+            !promptTextareaRef.current || getComposerText(promptTextareaRef.current) === prompt,
+        });
+        if (!result || controller.signal.aborted) return;
+        promptPayload = result.prompt;
+        inputBlocks = result.inputBlocks;
+        promptText = extractPromptPreviewFromInputBlocks(inputBlocks);
+        if (!inputBlocks.length && !attachments.length) return;
+      } catch (error) {
+        if (!controller.signal.aborted)
+          setComposerError(error instanceof Error ? error.message : 'Plugin action failed');
+        return;
+      } finally {
+        preparingPrompt.current = null;
+      }
       const issuePRMentions = extractIssuePRMentionsFromText(
         promptText,
         knownIssuePrItems,
@@ -3855,6 +3931,7 @@ function WorkspaceChatLanding({
         throw new Error('Initial session history missing effective items');
       }
       startFailureReason = 'session_create_failed';
+      void ensureCloudMachineAwake(selectedAgent.machineId, { reason: 'send' });
       const { sessionId, historyEntry } = await startSession(
         {
           sessionId: sessionIdForStart,
@@ -3894,6 +3971,7 @@ function WorkspaceChatLanding({
         pendingHistoryEntry,
         attachments
       );
+      messageSubmitted(workspaceId, { id: sessionId, machineId: selectedAgent.machineId, project });
       mcpSelection.acceptSend(sessionId, withoutMcp);
       if (mobileNewChatOpen) {
         setMobileCreatedSessionId(sessionId);
@@ -4505,6 +4583,41 @@ function WorkspaceChatLanding({
   /* Creating a Role from the composer opens on the configuration already in
      front of the user — "save what I am about to run" is the whole reason the
      entry point is here rather than only in Settings. */
+  const [pluginDraft, setPluginDraft] = useAtom(pluginLandingDraftAtom);
+  useEffect(() => {
+    if (embedding || !pluginDraft || pluginDraft.target.workspaceId !== workspaceId) return;
+    const { target, draft } = pluginDraft;
+    setPluginDraft(null);
+    handleDesktopProjectChange(
+      'projectId' in target
+        ? {
+            kind: 'local',
+            machineId: target.machineId as MachineId,
+            localProjectId: target.projectId as LocalProjectId,
+          }
+        : { kind: 'none' }
+    );
+    setSelectedMachineId(target.machineId as MachineId);
+    const provider = executorConfigs.find(
+      (c) => c.machineId === target.machineId && c.id === draft.providerId
+    );
+    if (provider) setSelectedAgent({ agentId: provider.id, machineId: provider.machineId });
+    handleAgentRoleSelect((draft.roleId as AgentRoleId) ?? null);
+    if (draft.attachments?.length) addFileAttachments(draft.attachments.map(pluginAttachmentFile));
+    setPrompt(
+      [draft.prompt, ...(draft.skillIds ?? []).map((id) => `$${id}`)].filter(Boolean).join(' ')
+    );
+  }, [
+    embedding,
+    pluginDraft,
+    addFileAttachments,
+    setPluginDraft,
+    workspaceId,
+    executorConfigs,
+    handleDesktopProjectChange,
+    handleAgentRoleSelect,
+    setPrompt,
+  ]);
   const handleAgentRoleCreate = useCallback(() => {
     setAgentRoleEditor(
       openAgentRoleEditorForCreate(
@@ -4656,14 +4769,14 @@ function WorkspaceChatLanding({
   const onlineMachineResources = useAtomValue(onlineMachineResourcesAtom);
   const desktopMachineOptions = useMemo(
     () =>
-      Array.from(selectableMachines.values()).map((machine) => ({
+      Array.from(reachableMachines.values()).map((machine) => ({
         value: machine.id,
         label: machine.name,
         isPrivate:
           showProjectSharing && accessByMachineId.get(machine.id)?.sharedWithTeam === false,
         resources: onlineMachineResources.get(machine.id),
       })),
-    [accessByMachineId, onlineMachineResources, selectableMachines, showProjectSharing]
+    [accessByMachineId, onlineMachineResources, reachableMachines, showProjectSharing]
   );
   // An offline selection stays visible and marked rather than reading as unset.
   const desktopSelectedMachineId =
@@ -5231,16 +5344,32 @@ function WorkspaceChatLanding({
                   'Update Lody on this machine to use its copies of these repositories.'
                 )
               : null;
+  const selectedCloudMachine = selectedMachineId
+    ? cloudMachinesById.get(selectedMachineId)
+    : undefined;
+  const isSelectedCloudMachineWaking = Boolean(
+    selectedMachineId &&
+    selectedCloudMachine &&
+    isReadyCloudMachineLifecycle(selectedCloudMachine.lifecycleState) &&
+    !realOnlineMachineIds.has(selectedMachineId) &&
+    (wakingCloudMachineIds.has(selectedMachineId) || selectedCloudMachine.powerState === 'waking')
+  );
   const visibleComposerStatus = projectGroupStatusMessage
     ? { message: projectGroupStatusMessage, tone: 'warning' as const }
-    : getChatLandingVisibleComposerStatus({
+    : (getChatLandingVisibleComposerStatus({
         contextType,
         composerStatus,
         localGitStateError,
         selectedMachineProjectStatus: selectedMachineProjectStatusMessage
           ? { message: selectedMachineProjectStatusMessage, tone: 'warning' }
           : null,
-      });
+      }) ??
+      (isSelectedCloudMachineWaking
+        ? {
+            message: t('cloudMachines.wakingIndicator', 'Waking cloud machine…'),
+            tone: 'info' as const,
+          }
+        : null));
 
   // Rotate the landing heading once per (UTC) day: stable within a day, no
   // flicker across re-renders, no Math.random().
@@ -8046,6 +8175,40 @@ function WorkspaceChatLanding({
             await cancelMachinePairingRequest({ requestId: machinePairing.requestId });
           }}
           onConfigureAgents={() => openSettings('agents')}
+          cloudMachineProvision={
+            cloudMachinesDeveloperGate &&
+            workspaceId &&
+            cloudMachineWorkspaceAccess?.supported &&
+            cloudMachineWorkspaceAccess.status === 'active'
+              ? {
+                  access: cloudMachineWorkspaceAccess,
+                  onProvision: async ({ displayName, shape }) => {
+                    const result = await provisionCloudMachine({
+                      workspaceId,
+                      displayName,
+                      shape,
+                    });
+                    const newMachineId = result.machine.lodyMachineId as MachineId;
+                    if (machines.has(newMachineId)) {
+                      handleMachineChange(newMachineId);
+                    } else {
+                      pendingCloudMachineSelectRef.current = newMachineId;
+                    }
+                    if (machinePairing) {
+                      void cancelMachinePairingRequest({
+                        requestId: machinePairing.requestId,
+                      }).catch(() => {});
+                    }
+                    return result.machine;
+                  },
+                  onOpenMachineSettings: () => openSettings('machines'),
+                  onConfigureAgents: (newMachineId) => {
+                    setSettingsSelectedMachineId(newMachineId as MachineId);
+                    openSettings('agents');
+                  },
+                }
+              : null
+          }
         />
       )}
       <AgentRoleEditorDialog

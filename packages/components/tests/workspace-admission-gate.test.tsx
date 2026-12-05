@@ -357,4 +357,18 @@ describe('WorkspaceAdmissionGate', () => {
     expect(storage.getItem(pin)).toBe('broken pin');
     dom.window.close();
   });
+
+  it('fails closed with WebAssembly and Lockdown Mode guidance when WebAssembly is unavailable', async () => {
+    fail({
+      errorType: 'E2eeWebAssemblyUnavailableError',
+      workspaceId: 'encrypted',
+      modeAdmission: { knownEncrypted: true, workspaceId: 'encrypted' },
+    });
+    await render();
+    const gate = container.querySelector('[data-testid="workspace-wasm-unavailable"]');
+    expect(gate).not.toBeNull();
+    expect(gate!.textContent).toContain('WebAssembly is required for encrypted workspaces');
+    expect(gate!.textContent).toContain('Lockdown Mode');
+    expect(gate!.textContent).toContain('native iOS');
+  });
 });

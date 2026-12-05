@@ -1,6 +1,6 @@
 import { workspaceFeatureUnavailableMessage } from '@/lib/workspace-feature';
 import type { ComponentType, SVGProps } from 'react';
-import { Trash2, WifiOff, Info } from 'lucide-react';
+import { Cloud, Info, Trash2, WifiOff } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { useTranslation } from 'react-i18next';
 import { cn } from '@/lib/utils';
@@ -72,6 +72,7 @@ export type SessionStatusStripState =
   | { kind: 'presence-unavailable' }
   | { kind: 'browser-offline' }
   | { kind: 'machine-removed' }
+  | { kind: 'cloud-machine-waking'; machineName: string | null }
   | { kind: 'machine-offline'; machineName: string | null };
 
 export function resolveSessionStatusStripState(args: {
@@ -79,11 +80,15 @@ export function resolveSessionStatusStripState(args: {
   presenceAvailable?: boolean;
   machineRemoved: boolean;
   machineOnlineStatus: MachineOnlineStatus;
+  cloudMachineWaking?: boolean;
   machineName?: string | null;
 }): SessionStatusStripState | null {
   if (!args.browserOnline) return { kind: 'browser-offline' };
   if (args.machineRemoved) return { kind: 'machine-removed' };
   if (args.presenceAvailable === false) return { kind: 'presence-unavailable' };
+  if (args.cloudMachineWaking) {
+    return { kind: 'cloud-machine-waking', machineName: args.machineName ?? null };
+  }
   if (args.machineOnlineStatus === 'offline') {
     return { kind: 'machine-offline', machineName: args.machineName ?? null };
   }
@@ -128,6 +133,12 @@ export function useSessionStatusPresentation(
         warning: true,
       };
     }
+    case 'cloud-machine-waking':
+      return {
+        Icon: Cloud,
+        text: t('cloudMachines.wakingIndicator', 'Waking cloud machine…'),
+        warning: false,
+      };
     case 'machine-offline':
       // Deliberately NOT warning-toned: an offline machine is a normal state
       // (sends still work, deferred), so it reads as info, not alarm.

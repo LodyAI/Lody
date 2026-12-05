@@ -493,7 +493,7 @@ describe('purpose-specific opaque realtime content', () => {
             )
           ).toBe('epoch-mismatch');
 
-          f.append([5, f.phone.raw]);
+          f.append([5, f.phone.deviceId.toBytes()]);
           expect(
             failureCode(yield* Effect.result(phoneBinding.sealRequest(new Uint8Array([8]))))
           ).toBe('unauthorized');

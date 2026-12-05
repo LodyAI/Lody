@@ -102,13 +102,8 @@ export function createSorbetCredentialsHandler(
       signal?: AbortSignal
     ) {
       await validate(configId);
-      const control = await openSorbetControl({ dataDirectory, signal });
-      try {
-        const created = await control.providers.createCustom(provider, { signal });
-        return { ...created, models: created.models.map((model) => ({ ...model })) };
-      } finally {
-        await control.close();
-      }
+      const { createLocalSorbetProvider } = await import('@/agent/sorbet-provider-connection');
+      return createLocalSorbetProvider(provider, signal);
     },
     /**
      * Sorbet's update replaces the whole definition, so the edit is applied over
@@ -127,37 +122,24 @@ export function createSorbetCredentialsHandler(
           (provider) => provider.id === providerId
         );
         if (!stored) throw new Error('Custom provider not found');
-        const updated = await control.providers.updateCustom(
-          providerId,
+        const { updateLocalSorbetProvider } = await import('@/agent/sorbet-provider-connection');
+        return await updateLocalSorbetProvider(
           {
+            providerId,
             ...edit,
             models: stored.models,
             ...(stored.catalogRefs ? { catalogRefs: stored.catalogRefs } : {}),
           },
-          { signal }
+          signal
         );
-        return {
-          id: updated.id,
-          name: updated.name,
-          protocol: updated.protocol,
-          baseUrl: updated.baseUrl,
-          models: updated.models.map((model) => ({
-            id: model.id,
-            ...(model.name ? { name: model.name } : {}),
-          })),
-        };
       } finally {
         await control.close();
       }
     },
     async deleteProvider(configId: AgentConfigId, providerId: string, signal?: AbortSignal) {
       await validate(configId);
-      const control = await openSorbetControl({ dataDirectory, signal });
-      try {
-        await control.providers.deleteCustom(providerId, { signal });
-      } finally {
-        await control.close();
-      }
+      const { deleteLocalSorbetProvider } = await import('@/agent/sorbet-provider-connection');
+      await deleteLocalSorbetProvider(providerId, signal);
     },
     async refreshProviders(configId: AgentConfigId, providerId?: string, signal?: AbortSignal) {
       await validate(configId);

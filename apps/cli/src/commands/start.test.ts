@@ -254,6 +254,50 @@ describe('start shutdown controller', () => {
 
     expect(exits).toEqual([130]);
   });
+
+  it('exits with the signal code rather than 0 on graceful signal shutdown', async () => {
+    const exits: number[] = [];
+    const controller = createStartShutdownController({
+      signals: ['SIGTERM', 'SIGINT'],
+      logger: createTestLogger(),
+      shutdown: async () => {},
+      flushTelemetry: async () => {},
+      exit: (code) => {
+        exits.push(code);
+      },
+    });
+
+    await controller.shutdown('SIGTERM');
+    expect(exits).toEqual([143]);
+
+    const sigintExits: number[] = [];
+    const sigintController = createStartShutdownController({
+      signals: ['SIGINT'],
+      logger: createTestLogger(),
+      shutdown: async () => {},
+      flushTelemetry: async () => {},
+      exit: (code) => {
+        sigintExits.push(code);
+      },
+    });
+
+    await sigintController.shutdown({ signal: 'SIGINT' });
+    expect(sigintExits).toEqual([130]);
+
+    const ipcExits: number[] = [];
+    const ipcController = createStartShutdownController({
+      signals: ['SIGTERM'],
+      logger: createTestLogger(),
+      shutdown: async () => {},
+      flushTelemetry: async () => {},
+      exit: (code) => {
+        ipcExits.push(code);
+      },
+    });
+
+    await ipcController.shutdown({ reason: 'supervisor shutdown' });
+    expect(ipcExits).toEqual([0]);
+  });
 });
 
 describe('Loro memory restart at the process boundary', () => {

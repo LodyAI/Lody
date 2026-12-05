@@ -194,6 +194,45 @@ runs afterwards under the existing session, reports failures, and cannot reopen 
 closed reader. Automatic pairing borrows its own temporary reader when activation
 has already closed, then releases only that reader after checking or receiving keys.
 
+## Post-quantum identities and possession evidence
+
+A client identity holds four wrapped originals: the 32-byte signature seed, the Ed25519
+transport seed, the X-Wing seed and the device credential. Creation and pairing draw the
+signature seed and derive the deviceId (formats-v1 §3.2); the custody binding carries
+both the transport key and the deviceId, and wrapping AAD binds the deviceId. Opening an
+identity unwraps the seed into a scoped `ledgerSigner` (`openLedgerSigner`) that signs
+ledger records and possession evidence; it is wiped when the session Scope closes.
+
+Ledger records name devices by deviceId. Until phase 4, content, envelopes, installation
+reports, credential bindings and machine sharing still name the transport key, so hosts
+map between the two only through the verified view (`deviceTransportKey`, or a current
+device entry's `deviceId`).
+
+Member invitations are already `version: 2` (formats-v1 §18.1): `endorser` is the inviting
+device's deviceId and the composite control signature covers `MemberOfferBodyV2`, including
+the inviter's latest verified checkpoint. `verifyMemberOffer` checks it against the control key
+the verified ledger holds for that deviceId. Shared links carry neither the signature nor the
+genesis record; a joining device takes the record from the relay's invitation preview and uses
+it only through `memberOfferWithGenesis`, which requires its record hash to equal the link's
+`genesisHash`. The credential binding and the ledger origin use that checked record.
+
+Every admission carries the joining device's off-ledger evidence (formats-v1 §5) instead
+of an inline proof:
+
+- A personal pairing request and remote machine material carry `deviceId` and the
+  `possess/v3` evidence; `verifyDevicePossession` checks both signatures and that the
+  bundle's deviceId, transport and encryption keys equal the ones named.
+- Account pairing request rows are `[genesis, possessionEvidence, credentialHash]`
+  (formats-v1 §17.1). The approving session verifies each row against its own
+  membership before signing; the approval names `approverDeviceId` and binds each
+  row's v2 admission record hash. Its `invitationDigest` stays until phase 5 retires
+  snapshot invitations.
+- A member key package is `version: 2`, one JSON object without an outer hex layer,
+  carrying `join-evidence/v1` evidence (formats-v1 §18.1).
+
+The admission append receives the row's exact evidence. No submission port carries it
+to the service yet; that contract lands with the ledger v2 submission change.
+
 ## Account-wide pairing workflow
 
 Upgraded hosts use one batch ledger append, one relay publication with locally
@@ -272,30 +311,33 @@ workflow's.
 
 Identity protection comes from each host's platform (`PersonalHostPlatform.protection`).
 
-## Automatic device verification
+## Automatic pairing by code
 
-`./automatic-pairing` owns a ten-minute, current-workspace verification attempt.
-A personal device first verifies its retained local identity, then commits its
-P-256 ephemeral key and nonce before the new device reveals its own key. Both
-devices derive the same six-digit SAS: the new device shows it, and the approver
-signs only after the person types a matching code (`approveAutomaticPairing(id,
-code)`; the review DTO omits it). The third wrong entry declines the request on
-that approver. Lockout never waits for the relay (the hosted client queues mutations
-while offline): the native decline is bounded to five seconds, one `declined` write is
-kept outstanding, and a failed one is resent on later discovery rounds until delivered
-or expired. A restarted approver cannot regain attempts: its new
-commitment differs from the relay's frozen first responder, so the request is no
-longer approvable anywhere. Separate HKDF labels derive the
-128-bit secret used by the existing account request/approval HMAC workflow;
-neither private ephemeral keys nor the secret reach the relay. The short code is
-for comparison, never a login token or a truncated pairing secret.
+`./automatic-pairing` owns a ten-minute, current-workspace request. The new device asks
+its host for a `requester-shows` account pairing request with that deadline and no
+pairing string, so the host draws the 128-bit secret and journals the request before
+any network step; the page shows the resulting code, and a computer also shows it as the
+ordinary `lody://pair/…` QR code. It then announces the request (account, workspace,
+genesis, device name, deadline) to the account's other devices. The announcement is
+discovery only and never carries the code.
+
+An approving device first verifies its retained local identity before presenting an
+announcement. Nothing is signed until the person types, pastes or scans the new device's
+code: `verifyAutomaticPairingCode(id, code)` has the host fetch and authenticate the
+request under that code, and accepts it only if it names the announced workspace with
+the announced deadline (`pairing-code-mismatch` otherwise). The verified review lists the
+approvable workspaces, and `approveAutomaticPairing(id, workspaceIds?)` signs that set
+once through the existing request/approval HMAC workflow. Approval does not inspect the request again:
+the native workflow rechecks its MAC and expiry before signing and answers a retry with
+the exact completion receipt, which a fresh inspection would wrongly refuse. A wrong code ends nothing:
+guessing a 128-bit code is infeasible, so there is no attempt counter.
 
 The application owns this coordinator independently of content readers. Leaving a
-page or choosing Later retains the attempt in that owner; account replacement or
-shutdown disposes it. Restart loses the ephemeral secret and requires a new attempt,
-while retaining the device identity. The first responding foreground device is
-frozen for the attempt; use the help action to cancel and start again with another
-device if that responder quits. Transient errors retry exact originals. Approval
+page or choosing Later retains the request in that owner; account replacement or
+shutdown disposes it. A host restart loses the memory-only secret and requires a new
+request, while retaining the device identity. A retry after a lost reply finds the same
+retained request by its deadline; another window's open request is refused as
+`pairing-elsewhere`, never adopted or replaced. Transient errors retry exact originals. Approval
 means verified admission; the content route still opens its reader and installs the
 current key before use. Public relay terminal state cannot grant access.
 
@@ -314,7 +356,7 @@ and other workspaces are unaffected. Only an explicit new start pairs a revoked
 device again, as a fresh request without the retained-credential shortcut; a
 removed member needs a new invitation, and a new start only re-verifies.
 
-A renderer reload can lose its automatic exchange while the native account owner
+A renderer reload can lose its automatic request while the native account owner
 still holds the previous request. Recovery shows that request's workspace names
 and expiry, then requires a separate confirmation to end it. Hosts expose the
 public `lookupId` only with exact-ID cancellation support. Recovery cancels only
@@ -325,7 +367,7 @@ never calls unscoped cancellation. Retired advisory discovery rows expire natura
 the server's indexed cleanup owns erasure, so an unavailable cleanup write cannot
 undo native cancellation or prevent a fresh safe request.
 
-See the [pairing decision and protocol review limit](../../.agents/notes/proposed/architecture/2026-11-01-e2ee-account-personal-pairing.md#automatic-current-workspace-verification-2026-11-10).
+See the [code-only pairing decision](../../.agents/notes/proposed/architecture/2026-11-01-e2ee-account-personal-pairing.md#code-only-approval-2026-12-04).
 
 ## Restore from a vault
 

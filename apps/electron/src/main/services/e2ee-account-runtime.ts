@@ -414,6 +414,24 @@ function mayOpenCold(location: IdentityLocation | undefined) {
   }
 }
 
+/**
+ * Reads from the signed-in account's already open workspace for `readerId` without taking an
+ * account turn, opening anything or touching custody. For hot-path checks only (the send-time
+ * halt read); anything else uses {@link withDesktopE2eeAccount}. No open reader refuses.
+ */
+export function peekDesktopE2eeReader<A>(
+  workspaceId: string,
+  readerId: number,
+  work: (owner: Account) => Effect.Effect<A, unknown>
+): Promise<A> {
+  const identity = getIpcServiceDeps().authService.getCachedSessionIdentity()
+  const owner = [...owners.values()].find(
+    (candidate) =>
+      candidate.accountId === identity.userId && candidate.readers.get(workspaceId)?.has(readerId)
+  )
+  return owner ? Effect.runPromise(work(owner)) : Promise.reject(new Error('e2ee_not_open'))
+}
+
 /** Entry boundary; account and resources remain locked until the native operation settles. */
 export function withDesktopE2eeAccount<A>(
   work: (owner: Account) => Effect.Effect<A, unknown>,
@@ -1087,13 +1105,6 @@ function publicE2eeFailure(error: unknown): Error {
     return projected
   }
   if (code === 'restart-required') return accountFailure(code)
-  if (code === 'pairing-code-mismatch') {
-    const attemptsLeft =
-      error && typeof error === 'object' && 'attemptsLeft' in error
-        ? (error.attemptsLeft as number | undefined)
-        : undefined
-    return createE2eeIpcError({ kind: 'pairing-code-mismatch', code, attemptsLeft })
-  }
   if (code === 'self_service_rate_limited') {
     const retryAt =
       error && typeof error === 'object' && 'retryAt' in error
