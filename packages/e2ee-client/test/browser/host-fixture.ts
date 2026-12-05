@@ -2576,7 +2576,7 @@ export async function runtimeInvoke(action: string) {
               resource: descriptor.resource,
               model: descriptor.model,
               writeEpoch: 1,
-              signer: owner,
+              signer: ownerLedger,
               ledger: () => Effect.succeed(view()),
               readEpochKey: (epoch) =>
                 epoch === 1
@@ -3643,4 +3643,15 @@ export async function reopenRecoveredBrowser() {
   offer = JSON.parse(localStorage.getItem('recovery-offer')!);
   session = await Effect.runPromise(host.open(offer, false, true));
   return Effect.runPromise(session.status());
+}
+
+export function deviceSigningKeyP384(transportKeyHex: string): {
+  deviceId: string;
+  signingPublicKey: string;
+} {
+  const entry = deviceByTransportKey(view().inspectState(), transportKeyHex)!;
+  return {
+    deviceId: toHex(entry.deviceId.toBytes()),
+    signingPublicKey: toHex(entry.keyBundle.signingPublicKey),
+  };
 }

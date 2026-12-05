@@ -303,9 +303,9 @@ function createHarness(
   });
 }
 
-/** A well-formed 131-character record standing in for a signature over `digest`. */
+/** A well-formed 227-character v2 record standing in for a signature over `digest`. */
 const fakeIntentRecord = (digest: string | undefined) =>
-  digest ? digest.repeat(3).slice(0, 131) : undefined;
+  digest ? digest.repeat(4).slice(0, 227) : undefined;
 
 const spec = {
   sessionId,

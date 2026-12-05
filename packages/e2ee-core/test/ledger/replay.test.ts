@@ -3282,7 +3282,7 @@ describe('capability 2 control-plane recovery', () => {
           EpochKeys.sealDocument({
             scope,
             documentKey,
-            signer: f.owner.signer,
+            signer: f.owner.ledgerSigner,
             ledger: () => Effect.succeed(view),
             plaintext: filled(1, 1),
           })

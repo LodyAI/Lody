@@ -6,6 +6,7 @@ import {
   deviceByTransportKey,
   deviceIdOfTransportKey,
   transportKeyHex,
+  type DeviceIdHex,
   type LedgerView,
 } from '@lody/e2ee-core/protocol';
 import type { makeRealtimeContentBinding } from '@lody/e2ee-core/adapters/loro-streams';
@@ -51,7 +52,7 @@ const normalizeInput = (input: unknown) =>
 const paramsSchema = inputSchema.extend({
   e2eeIntent: z.string().regex(E2EE_INTENT_RECORD_PATTERN),
 });
-/** What a host signs for one input; the host adds its pinned genesis and device. */
+/** What a host signs for one input; the host adds its pinned genesis, verified ledger claim and device. */
 export type E2eeIntentSigningRequest = {
   kind: number;
   workspaceId: string;
@@ -59,6 +60,13 @@ export type E2eeIntentSigningRequest = {
   scope: string;
   messageId: string;
   contentDigest: Uint8Array;
+};
+/** Signed v2 execution intent payload bound to the signer's verified ledger claim. */
+export type E2eeSignedIntent = {
+  readonly signerDeviceId: Uint8Array;
+  readonly ledgerPosition: number;
+  readonly ledgerHead: Uint8Array;
+  readonly signature: Uint8Array;
 };
 const ackSchema = z.object({
   type: z.literal('session/dispatch-turn_response'),
@@ -86,6 +94,34 @@ const key = (args: Pick<E2eeDispatchInput, 'sessionId' | 'userTurnId' | 'inputCo
 export const E2EE_DISPATCH_NO_DEADLINE = 0;
 export const e2eeRpcDigest = (frame: Uint8Array) => sha256(frame);
 type Binding = Effect.Success<ReturnType<typeof makeRealtimeContentBinding>>;
+/** The core binding names frame signers by deviceId; RPC originals and intents still name the
+ * Ed25519 transport key, so this adapter maps between them at the current ledger. */
+function transportSignerBinding(
+  binding: Binding,
+  ledger: () => Effect.Effect<LedgerView, unknown>
+): Binding {
+  return {
+    ...binding,
+    openRequest: (frame) =>
+      Effect.flatMap(binding.openRequest(frame), (opened) =>
+        Effect.flatMap(ledger(), (view) => {
+          const device = view.inspectState().devices.get(opened.signer as DeviceIdHex);
+          return device
+            ? Effect.succeed({ ...opened, signer: transportKeyHex(device) })
+            : Effect.fail(new Error('e2ee_rpc_denied'));
+        }).pipe(Effect.onError(() => Effect.sync(() => opened.plaintext.fill(0))))
+      ),
+    openResponse: (frame, signer, epoch) =>
+      Effect.flatMap(ledger(), (view) => {
+        const deviceId = /^[0-9a-f]{64}$/.test(signer)
+          ? deviceIdOfTransportKey(view, unhex(signer))
+          : undefined;
+        return deviceId
+          ? binding.openResponse(frame, deviceId, epoch)
+          : Effect.fail(new Error('e2ee_rpc_denied'));
+      }),
+  } as Binding;
+}
 
 /** Native workspace adapter. Purpose-bound preparation persists one original before
  * the caller may transmit it. Reopen/retry verifies and reuses those bytes. No
@@ -100,11 +136,15 @@ export function makeE2eeRpcClient(options: {
   authorizeTarget?: (machineId: string) => Effect.Effect<boolean, unknown>;
   ledger: () => Effect.Effect<LedgerView, unknown>;
   binding: (resource: string) => Effect.Effect<Binding, unknown, Scope.Scope>;
-  /** This device's execution intent signature (64 bytes) over one input. */
-  signIntent: (request: E2eeIntentSigningRequest) => Effect.Effect<Uint8Array, unknown>;
+  /** This device's execution intent v2 signature and verified ledger claim over one input. */
+  signIntent: (request: E2eeIntentSigningRequest) => Effect.Effect<E2eeSignedIntent, unknown>;
 }) {
+  const bindingOf = options.binding;
+  const ledgerOf = options.ledger;
   options = Object.freeze({
     ...options,
+    binding: (resource: string) =>
+      Effect.map(bindingOf(resource), (binding) => transportSignerBinding(binding, ledgerOf)),
     originals: Object.freeze({
       read: options.originals.read.bind(options.originals),
       retain: options.originals.retain.bind(options.originals),
@@ -154,7 +194,16 @@ export function makeE2eeRpcClient(options: {
         );
         // The transport signer must be the intent's signer; the machine verifies the
         // intent itself against the content it runs.
-        if (hex(decodeE2eeIntentRecord(e2eeIntent)?.signer ?? new Uint8Array()) !== opened.signer)
+        const decodedIntent = decodeE2eeIntentRecord(e2eeIntent);
+        const transportDeviceId = deviceIdOfTransportKey(
+          yield* options.ledger(),
+          unhex(opened.signer)
+        );
+        if (
+          !decodedIntent ||
+          !transportDeviceId ||
+          hex(decodedIntent.signerDeviceId) !== transportDeviceId
+        )
           return yield* Effect.fail(new Error('e2ee_rpc_invalid'));
         const timestamp = Date.parse(args.timestamp);
         // A dispatch original has no deadline (owner decision 2026-11-10): a machine
@@ -255,7 +304,7 @@ export function makeE2eeRpcClient(options: {
                 ? turnExecutionDigest({ inputConfig: args.inputConfig })
                 : undefined;
               if (!digest) return yield* Effect.fail(new Error('e2ee_rpc_invalid'));
-              const signature = yield* options.signIntent({
+              const signed = yield* options.signIntent({
                 kind: E2EE_INTENT_KIND.memberInput,
                 workspaceId: options.workspaceId,
                 targetMachineId: machineId,
@@ -266,8 +315,7 @@ export function makeE2eeRpcClient(options: {
               const e2eeIntent = yield* attempt(() =>
                 encodeE2eeIntentRecord({
                   kind: E2EE_INTENT_KIND.memberInput,
-                  signer: unhex(options.requesterDevice),
-                  signature,
+                  ...signed,
                 })
               );
               const body = yield* attempt(() =>

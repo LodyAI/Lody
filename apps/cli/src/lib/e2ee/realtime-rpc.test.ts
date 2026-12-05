@@ -385,11 +385,32 @@ effectIt.effect.each([
         },
       };
       const original = yield* f.sender.prepareDispatch(f.machineId, f.input);
+      const inFlight = { count: 0 };
+      const settled = Effect.promise(async () => {
+        do await new Promise((resolve) => setImmediate(resolve));
+        while (inFlight.count > 0);
+      });
+      const native = new Proxy(f.nativeReceiver, {
+        get(target, property, receiver) {
+          const value = Reflect.get(target, property, receiver);
+          return typeof value !== 'function'
+            ? value
+            : (...args: unknown[]) => {
+                const out = value.apply(target, args);
+                return Effect.isEffect(out)
+                  ? Effect.suspend(() => {
+                      inFlight.count++;
+                      return out.pipe(Effect.ensuring(Effect.sync(() => inFlight.count--)));
+                    })
+                  : out;
+              };
+        },
+      });
       const receive = makeEncryptedRpcReceiver({
         workspaceId: f.workspaceId,
         genesis: Buffer.from(f.ledger.context.genesis.toBytes()).toString('hex'),
         machineId: f.machineId,
-        native: f.nativeReceiver,
+        native,
         journal: () => f.receipts,
         authorize: () => Effect.succeed({ _tag: 'Authorized' }),
         isOpen: () => true,
@@ -408,11 +429,22 @@ effectIt.effect.each([
             workspaceId: f.workspaceId,
             requesterDevice: original.requesterDevice,
             client,
-            acceptResponse: (prepared, input, frame) =>
-              Effect.runPromise(f.sender.acceptResponse(prepared.targetMachineId, input, frame)),
+            acceptResponse: async (prepared, input, frame) => {
+              inFlight.count++;
+              try {
+                return await Effect.runPromise(
+                  f.sender.acceptResponse(prepared.targetMachineId, input, frame)
+                );
+              } finally {
+                inFlight.count--;
+              }
+            },
           });
           const pending = yield* Effect.forkChild(sender.send(original, f.input, 5_000));
-          for (let elapsed = 0; elapsed < 5_000; elapsed += 30) yield* TestClock.adjust(30);
+          for (let elapsed = 0; elapsed < 5_000; elapsed += 30) {
+            yield* settled;
+            yield* TestClock.adjust(30);
+          }
           expect(yield* Fiber.join(pending)).toEqual(acked ? f.ack : null);
         })
       );

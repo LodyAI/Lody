@@ -14,6 +14,8 @@ export function collectSitePathSources(packageRoot: string): Map<string, string[
 
 export function collectSitePaths(packageRoot: string): string[];
 
+export function isChangelogDetailPath(sitePath: string): boolean;
+
 export function isSitemapPath(sitePath: string): boolean;
 
 export function absoluteSiteUrl(sitePath: string): string;

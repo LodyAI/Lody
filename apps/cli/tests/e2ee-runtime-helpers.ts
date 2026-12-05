@@ -477,38 +477,77 @@ const executionFixture = Effect.fnUntraced(function* (
   };
 });
 
+type TestIntentSigner =
+  | Parameters<typeof signExecutionIntent>[0]['signer']
+  | { readonly ledgerSigner: Parameters<typeof signExecutionIntent>[0]['signer'] };
+
+const unwrapLedgerSigner = (signer: TestIntentSigner) =>
+  'ledgerSigner' in signer ? signer.ledgerSigner : signer;
+
+const defaultClaim = (genesis: Parameters<typeof signExecutionIntent>[0]['genesis']) => ({
+  ledgerPosition: 0,
+  ledgerHead: Result.getOrThrow(Bytes.recordHash(genesis.toBytes())),
+});
+
 const testIntentSigner =
   (
     genesis: Parameters<typeof signExecutionIntent>[0]['genesis'],
-    signer: Parameters<typeof signExecutionIntent>[0]['signer']
+    signer: TestIntentSigner,
+    claim = () => defaultClaim(genesis)
   ) =>
-  (request: Omit<Parameters<typeof signExecutionIntent>[0], 'genesis' | 'signer'>) =>
-    signExecutionIntent({ ...request, genesis, signer }).pipe(
-      Effect.map((signature) => signature.toBytes())
+  (
+    request: Omit<
+      Parameters<typeof signExecutionIntent>[0],
+      'genesis' | 'signer' | 'ledgerPosition' | 'ledgerHead'
+    >
+  ) => {
+    const ledgerSigner = unwrapLedgerSigner(signer);
+    const { ledgerPosition, ledgerHead } = claim();
+    return signExecutionIntent({
+      ...request,
+      genesis,
+      ledgerPosition,
+      ledgerHead,
+      signer: ledgerSigner,
+    }).pipe(
+      Effect.map((signature) => ({
+        signerDeviceId: ledgerSigner.deviceId,
+        ledgerPosition,
+        ledgerHead: ledgerHead.toBytes(),
+        signature,
+      }))
     );
+  };
 
 /** A setter's device signs a schedule declaration over the fingerprint it computes. */
 const testDeclarationSigner =
   (
     genesis: Parameters<typeof signExecutionIntent>[0]['genesis'],
     workspaceId: string,
-    signer: Parameters<typeof signExecutionIntent>[0]['signer']
+    signer: TestIntentSigner,
+    claim = () => defaultClaim(genesis)
   ) =>
   async (declared: Parameters<typeof scheduleDeclarationSubject>[0], manualRunKey?: string) => {
+    const ledgerSigner = unwrapLedgerSigner(signer);
     const subject = scheduleDeclarationSubject(declared, manualRunKey);
+    const { ledgerPosition, ledgerHead } = claim();
     const signature = await Effect.runPromise(
       signExecutionIntent({
         ...subject,
         genesis,
         workspaceId,
         contentDigest: Buffer.from(subject.contentDigest, 'hex'),
-        signer,
+        ledgerPosition,
+        ledgerHead,
+        signer: ledgerSigner,
       })
     );
     return encodeE2eeIntentRecord({
       kind: subject.kind,
-      signer: signer.publicKey.toBytes(),
-      signature: signature.toBytes(),
+      signerDeviceId: ledgerSigner.deviceId,
+      ledgerPosition,
+      ledgerHead: ledgerHead.toBytes(),
+      signature,
     });
   };
 
@@ -517,7 +556,8 @@ const testMachineInputSigner =
   (
     genesis: Parameters<typeof signExecutionIntent>[0]['genesis'],
     workspaceId: string,
-    signer: Parameters<typeof signExecutionIntent>[0]['signer']
+    signer: TestIntentSigner,
+    claim = () => defaultClaim(genesis)
   ) =>
   async (input: {
     sessionId: string;
@@ -527,6 +567,8 @@ const testMachineInputSigner =
     derivedFrom?: unknown;
     scheduleRun?: unknown;
   }) => {
+    const ledgerSigner = unwrapLedgerSigner(signer);
+    const { ledgerPosition, ledgerHead } = claim();
     const signature = await Effect.runPromise(
       signExecutionIntent({
         kind: E2EE_INTENT_KIND.machineInput,
@@ -536,13 +578,17 @@ const testMachineInputSigner =
         scope: input.sessionId,
         messageId: input.userTurnId,
         contentDigest: Buffer.from(turnExecutionDigest(input)!, 'hex'),
-        signer,
+        ledgerPosition,
+        ledgerHead,
+        signer: ledgerSigner,
       })
     );
     return encodeE2eeIntentRecord({
       kind: E2EE_INTENT_KIND.machineInput,
-      signer: signer.publicKey.toBytes(),
-      signature: signature.toBytes(),
+      signerDeviceId: ledgerSigner.deviceId,
+      ledgerPosition,
+      ledgerHead: ledgerHead.toBytes(),
+      signature,
     });
   };
 
@@ -624,15 +670,14 @@ const queuedInputHarness = Effect.fnUntraced(function* (directory: string, share
   );
   const { composeTestSessionDoc } = yield* Effect.promise(() => import('./session-doc-fixture'));
   const readEpochKey = () => Effect.fromResult(Bytes.epochKey(new Uint8Array(32).fill(20)));
-  const rpcBinding =
-    (signer: Parameters<typeof makeRealtimeContentBinding>[0]['signer']) => (resource: string) =>
-      makeRealtimeContentBinding({
-        genesis: fixture.genesis,
-        resource,
-        signer,
-        ledger: runtime.executionLedger,
-        readEpochKey,
-      });
+  const rpcBinding = (signer: typeof device) => (resource: string) =>
+    makeRealtimeContentBinding({
+      genesis: fixture.genesis,
+      resource,
+      signer: signer.ledgerSigner,
+      ledger: runtime.executionLedger,
+      readEpochKey,
+    });
   const machineKey = hex(device.publicKey.toBytes());
   const receiver = makeE2eeRpcNative({
     workspaceId: 'workspace',
@@ -642,10 +687,7 @@ const queuedInputHarness = Effect.fnUntraced(function* (directory: string, share
     signIntent: testIntentSigner(fixture.genesis, device),
     binding: rpcBinding(device),
   });
-  const sender = (
-    name: string,
-    signer: Parameters<typeof makeRealtimeContentBinding>[0]['signer']
-  ) =>
+  const sender = (name: string, signer: typeof device) =>
     makeE2eeRpcNative({
       workspaceId: 'workspace',
       requesterDevice: hex(signer.publicKey.toBytes()),
@@ -735,6 +777,7 @@ const queuedInputHarness = Effect.fnUntraced(function* (directory: string, share
     targetMachineId = 'machine'
   ) {
     const kind = signer === device ? E2EE_INTENT_KIND.machineInput : E2EE_INTENT_KIND.memberInput;
+    const ledgerPosition = current.length - 1;
     const signature = yield* signExecutionIntent({
       kind,
       genesis: fixture.genesis,
@@ -743,12 +786,16 @@ const queuedInputHarness = Effect.fnUntraced(function* (directory: string, share
       scope: queuedSessionId,
       messageId: turnId,
       contentDigest: Buffer.from(turnExecutionDigest({ inputConfig, ...extra })!, 'hex'),
-      signer,
+      ledgerPosition,
+      ledgerHead: current.head,
+      signer: signer.ledgerSigner,
     });
     return encodeE2eeIntentRecord({
       kind,
-      signer: signer.publicKey.toBytes(),
-      signature: signature.toBytes(),
+      signerDeviceId: signer.deviceId,
+      ledgerPosition,
+      ledgerHead: current.head.toBytes(),
+      signature,
     });
   });
   // The machine's own clock: tests move it to model a machine that was offline.

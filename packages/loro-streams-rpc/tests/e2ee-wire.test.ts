@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { Effect, ManagedRuntime, Scope } from 'effect';
+import { Effect, ManagedRuntime, Result, Scope } from 'effect';
 import { TestClock } from 'effect/testing';
 import {
   decodeE2eePresenceBody,
@@ -17,6 +17,17 @@ import {
 import { makeEncryptedRpcListener, makeEncryptedStreamsChannel } from '../src/e2ee-streams';
 import type { LoroStreamsJsonStreamClient } from '../src/rpc';
 import vector from './fixtures/e2ee-wire-v0.json';
+import contentV1 from '../../e2ee-core/test/content-v1-vector.json';
+import { Bytes } from '@lody/e2ee-core/protocol';
+import { parseContentFrame } from '../../e2ee-core/src/internal/foundation/content-format';
+import { verifyContentSignature } from '../../e2ee-core/src/internal/foundation/signature';
+import {
+  deriveContentKey,
+  disposeContentKey,
+  openContentAead,
+} from '../../e2ee-core/src/internal/crypto/content';
+import { e2eeRpcDigest } from '../src/e2ee-client';
+import { e2eeRpcResource } from '../src/e2ee-resource';
 import {
   E2EE_FEATURE_CHUNK_BYTES,
   encodeFeatureResponsePage,
@@ -133,7 +144,7 @@ describe('candidate E2EE realtime body profile', () => {
   });
 
   it('bounds the complete RPC frame before copying or expanding advertised lengths', () => {
-    const overhead = 143;
+    const overhead = 175;
     expect(E2EE_RPC_MAX_FRAME_BYTES).toBe(1024 * 1024);
     const bodyLimit = 1024 * 1024 - overhead;
     const params = new Uint8Array(bodyLimit - 31 - 1);
@@ -283,7 +294,7 @@ describe('common encrypted machine response pages', () => {
         payload: encodeFeatureResponsePage(result, sequence),
       };
       const wire = encodeE2eeRpcResponseBody(body);
-      expect(wire.length + 143).toBeLessThanOrEqual(E2EE_RPC_MAX_FRAME_BYTES);
+      expect(wire.length + 175).toBeLessThanOrEqual(E2EE_RPC_MAX_FRAME_BYTES);
       const decoded = decodeFeatureResponsePage(decodeE2eeRpcResponseBody(wire));
       expect(decoded.totalPages).toBe(count);
       expect(decoded.totalBytes).toBe(result.length);
@@ -467,6 +478,74 @@ describe('encrypted streams 503 backoff and WAN timeout', () => {
       }
     } finally {
       await runtime.dispose();
+    }
+  });
+});
+
+describe('content frame v1 RPC vector (formats-v1 §12)', () => {
+  const fromHex = (value: string) =>
+    Uint8Array.from(value.match(/../g) ?? [], (byte) => Number.parseInt(byte, 16));
+  const toHex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
+  const rpc = contentV1.rpc;
+  const requestFrame = fromHex(rpc.request.frame);
+  const scope = (purpose: 'rpc-request' | 'rpc-response') => ({
+    genesis: contentV1.params.genesis,
+    epoch: contentV1.params.orgEpoch,
+    docEpoch: 0,
+    resource: rpc.resource,
+    purpose,
+  });
+
+  it('decodes the independent request and every response kind bound to the request digest', () => {
+    expect(e2eeRpcResource(rpc.machineIdUtf8)).toBe(rpc.resource);
+    const request = decodeE2eeRpcRequestBody(fromHex(rpc.request.plaintext));
+    expect(toHex(request.requestId)).toBe(rpc.request.requestId);
+    expect(request.expiresAt).toBe(rpc.request.expiresAt);
+    expect(request.method).toBe(rpc.request.method);
+    expect(new TextDecoder().decode(request.params)).toBe(rpc.request.paramsUtf8);
+    expect(toHex(e2eeRpcDigest(requestFrame))).toBe(rpc.request.requestDigest);
+    for (const row of Object.values(rpc.responses)) {
+      const response = decodeE2eeRpcResponseBody(fromHex(row.plaintext));
+      expect(toHex(response.requestId)).toBe(rpc.request.requestId);
+      expect(toHex(response.requestDigest)).toBe(rpc.request.requestDigest);
+      expect(['progress', 'success', 'error'].indexOf(response.kind)).toBe(row.kind);
+      expect(response.sequence).toBe(row.sequence);
+      if (response.kind !== 'error') expect(toHex(response.payload)).toBe(row.payloadHex);
+    }
+  });
+
+  it('opens the signed digest-mismatch response but never binds it to the request', async () => {
+    const row = contentV1.invalidCases.find(
+      (item) => item.name === 'rpc-response-request-digest-mismatch'
+    )!;
+    const frame = fromHex(row.frame!);
+    const responseScope = scope('rpc-response');
+    const machine = {
+      deviceId: contentV1.params.machineDeviceId,
+      signingPublicKey: fromHex(contentV1.params.machineSigningPublicKey),
+    };
+    const metadata = await Effect.runPromise(verifyContentSignature(frame, responseScope, machine));
+    const key = Result.getOrThrow(
+      deriveContentKey(
+        Result.getOrThrow(Bytes.epochKey(fromHex(contentV1.params.epochKey))),
+        responseScope
+      )
+    );
+    try {
+      const parsed = Result.getOrThrow(parseContentFrame(frame, 'rpc-response'));
+      const plaintext = Result.getOrThrow(
+        openContentAead(
+          key,
+          { ...responseScope, docEpoch: 0, signerDeviceId: metadata.signerDeviceId },
+          parsed.nonce,
+          parsed.ciphertext
+        )
+      );
+      const response = decodeE2eeRpcResponseBody(plaintext);
+      expect(toHex(response.requestId)).toBe(rpc.request.requestId);
+      expect(toHex(response.requestDigest)).not.toBe(toHex(e2eeRpcDigest(requestFrame)));
+    } finally {
+      disposeContentKey(key);
     }
   });
 });

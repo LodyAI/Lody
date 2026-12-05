@@ -152,11 +152,11 @@ writer sealed. It does not decrypt them; readers still verify the AEAD.
   current write permission, and the frame's epoch is published and not later
   than the current one. Earlier frames of an active writer stay valid after a
   rotation.
-- `admitStreamsUpdateBatch` for a `@loro-dev/streams-crdt` update batch (`loro`,
+- `admitStreamsUpdateBatchEffect` for a `@loro-dev/streams-crdt` update batch (`loro`,
   `flock`, or `roost` / `roost-update` purpose 10): framing, header 3 and every
   frame's signature and permission. The batch is accepted or rejected as a whole,
   and the unchanged original bytes are forwarded.
-- `admitStreamsSnapshot` for a `loro` or `flock` snapshot (header 4; `roost` is
+- `admitStreamsSnapshotEffect` for a `loro` or `flock` snapshot (header 4; `roost` is
   rejected): additionally, a `StreamsRecordBoundaryPort` must prove the signed
   continuation offset is a record boundary no later than the head. String
   ordering is not proof.
@@ -212,7 +212,7 @@ same internal mutation as full scope/status/revision/digest CAS, request-intent
 deduplication and original/head insertion. Action-level verification alone cannot
 fence a removal between verification and commit. Every new generation starts at
 revision 1/null parent. Within it, increment by one and reference the complete
-original ciphertext's SHA-256 digest; the frame limit remains 262287 bytes.
+original ciphertext's SHA-256 digest; the frame limit is 262319 bytes.
 
 Removal permanently closes the old generation and captures its cleanup cutoff.
 Readmission, even for the same member and machineId, has a new initial key and

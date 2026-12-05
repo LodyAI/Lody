@@ -90,7 +90,6 @@ export function ChangelogIndexRoutePage({
 
 export function changelogPostHead(locale: ChangelogLocale, data: ChangelogPostRouteData): SiteHead {
   const { entry } = data;
-  const enPath = `/changelog/${entry.slug}`;
 
   return pageHead({
     title: brandTitle(entry.title),
@@ -99,7 +98,8 @@ export function changelogPostHead(locale: ChangelogLocale, data: ChangelogPostRo
     locale: localeCode(locale),
     type: 'article',
     publishedTime: entry.date,
-    alternates: buildLocaleAlternates(enPath),
+    canonical: false,
+    robots: { index: false, follow: true },
   });
 }
 

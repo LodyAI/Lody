@@ -45,6 +45,19 @@ const copyBundle = (bundle: DeviceKeyBundle): DeviceKeyBundle =>
   }) as DeviceKeyBundle;
 
 /**
+ * A frozen capture of a borrowed signer: `deviceId` and `keyBundle` copied once, signing
+ * methods bound. Workflows that read the signer's identity across awaits capture it first.
+ */
+export function captureDeviceKeySigner(signer: DeviceKeySigner): DeviceKeySigner {
+  return Object.freeze({
+    deviceId: new Uint8Array(signer.deviceId),
+    keyBundle: copyBundle(signer.keyBundle),
+    signControl: signer.signControl.bind(signer),
+    signDevice: signer.signDevice.bind(signer),
+  });
+}
+
+/**
  * Builds a signer from a device's signature seed and the public halves of its
  * other keys, holding its own seed copy until `close` wipes it. The caller
  * keeps ownership of its buffer and must run `close` exactly when the device's
