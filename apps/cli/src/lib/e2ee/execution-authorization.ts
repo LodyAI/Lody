@@ -778,7 +778,9 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
       if (!refreshed) {
         if (classified.status === 'conflict') {
           let verifiedLocalHeadHex: string | undefined;
-          if (
+          if (preRefreshVerifiedLocalHead) {
+            verifiedLocalHeadHex = hex(preRefreshVerifiedLocalHead.toBytes());
+          } else if (
             input.ledgerPosition > 0 &&
             input.ledgerPosition < view.length - 1 &&
             options.runtime.resolveVerifiedHistoricalHash

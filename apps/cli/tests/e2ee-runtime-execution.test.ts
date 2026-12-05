@@ -5471,6 +5471,53 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
               evidence: Uint8Array.of(13, 1),
             })
           ).toEqual({ status: 'conflict', ownerMembership: true, halted: true });
+
+          const offlineRetryJournal = lazyExecutionJournal(
+            join(directory, 'pre-refresh-offline-conflict.sqlite'),
+            () => io.wall
+          );
+          const corruptedAtOne = Result.getOrThrow(Bytes.recordHash(new Uint8Array(32).fill(0x2a)));
+          let historicalReadCount = 0;
+          const offlineReuseAuth = yield* makeCliE2eeExecutionAuthorization({
+            workspaceId: 'workspace',
+            credential: fixture.credential,
+            runtime: {
+              ...trackedRuntime,
+              resolveVerifiedHistoricalHash: () => {
+                historicalReadCount += 1;
+                return Effect.succeed(
+                  historicalReadCount === 1
+                    ? ({ status: 'verified', hash: corruptedAtOne } as const)
+                    : ({ status: 'unavailable' } as const)
+                );
+              },
+            },
+            forkJournal: offlineRetryJournal,
+            cloud: {
+              getHistory: async () => {
+                throw new Error('offline-after-historical-verify');
+              },
+            },
+          }).pipe(Effect.provideService(Clock.Clock, clock));
+          expect(
+            yield* offlineReuseAuth.checkLedgerClaim({
+              signerDeviceId: Result.getOrThrow(Bytes.deviceId(fixture.owner.deviceId)),
+              ledgerPosition: 1,
+              ledgerHead: realOneHash,
+              evidence: Uint8Array.of(14, 1),
+            })
+          ).toEqual({ status: 'conflict', ownerMembership: false, halted: false });
+          expect(
+            offlineRetryJournal().findPendingLedgerClaim({
+              workspaceId: 'workspace',
+              genesis: genesisHex,
+              signerDeviceId: hex(
+                Result.getOrThrow(Bytes.deviceId(fixture.owner.deviceId)).toBytes()
+              ),
+              ledgerPosition: 1,
+              claimedHead: hex(realOneHash.toBytes()),
+            })?.verifiedLocalHead
+          ).toBe(hex(corruptedAtOne.toBytes()));
         })
       )
   );
