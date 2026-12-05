@@ -10,17 +10,20 @@ import { keyId } from '../foundation/identifiers';
 import { InstalledKeyError } from '../keys/installed-keys';
 import { VerifiedLedger } from '../ledger/verified-ledger';
 import { ContentError } from '../foundation/errors';
-import { epochHistoryPacket, requireLedgerContinuation, type LedgerView } from '../ledger';
+import {
+  deviceIdOfTransportKey,
+  epochHistoryPacket,
+  requireLedgerContinuation,
+  type LedgerView,
+} from '../ledger';
 import { commitEpochKey } from '../keys/history';
-import type { DeviceSigner } from '../foundation/signing';
+import type { DeviceKeySigner } from '../crypto/device-signer';
 import {
   CONTENT_OVERHEAD_BYTES,
   encodeSnapshotContinuationOffset,
   MAX_CONTENT_BYTES,
   copyContentAdditionalData,
   inspectContentFrame,
-  parseContentFrame,
-  contentSigningBytes,
   type ContentPurpose,
   type ContentScope,
 } from '../foundation/content-format';
@@ -31,7 +34,6 @@ import {
   openAuthenticatedDocument,
   sealDocument,
 } from './index';
-import { verifySignatureEffect, NativeSignatureError } from '../foundation/signature';
 import { bytesEqual } from '../foundation/cbor';
 
 const error = (code: string) => new ContentError({ code });
@@ -49,7 +51,8 @@ export function makeStreamsUpdateBinding(input: {
   /** A number pins writes to that epoch; current prefers each genuine ledger’s current key.
    * Only genuinely missing keys may use the optional VerifiedLedger retained-key grace. */
   readonly writeEpoch: number | 'current';
-  readonly signer: DeviceSigner;
+  /** The device's post-quantum signer; frames carry its deviceId and P-384 signature. */
+  readonly signer: DeviceKeySigner;
   readonly ledger: () => Effect.Effect<LedgerView, unknown>;
   /** Each successful read transfers a fresh owned opaque epoch key; never return a store's borrowed key. */
   readonly readEpochKey: (epoch: number) => Effect.Effect<Bytes.EpochKey, unknown>;
@@ -64,10 +67,7 @@ export function makeStreamsUpdateBinding(input: {
     const model = input.model;
     if (model !== 'loro' && model !== 'flock' && model !== 'roost')
       return yield* error('invalid-streams-model');
-    const signer: DeviceSigner = Object.freeze({
-      publicKey: yield* Effect.fromResult(Bytes.signingPublicKey(input.signer.publicKey.toBytes())),
-      sign: input.signer.sign.bind(input.signer),
-    });
+    const signer = input.signer;
     const verified = yield* Effect.serviceOption(VerifiedLedger);
     const allowRetained = (epoch: number) =>
       Option.isSome(verified) && verified.value.canWriteRetainedEpoch
@@ -264,9 +264,7 @@ export function makeStreamsUpdateBinding(input: {
           const view = yield* ledger();
           const frameScope = scope(metadata.epoch, selected.kind);
           // Untrusted epoch metadata cannot trigger key lookup until fixed historical authentication succeeds.
-          const authenticated = yield* Effect.fromResult(
-            authenticateDocument(view, frameScope, frame, binding)
-          );
+          const authenticated = yield* authenticateDocument(view, frameScope, frame, binding);
           return yield* withKey(view, metadata.epoch, selected.kind, (key) =>
             Effect.gen(function* () {
               const opened = yield* Effect.fromResult(
@@ -426,15 +424,6 @@ function captureStreamsUpdateBatch(input: {
   });
 }
 type StreamsAdmission = Parameters<typeof captureStreamsUpdateBatch>[0];
-/** Host check of a released catalog streams-crdt update batch: framing, header 3, signatures and current write permission of every frame, all or nothing, before the host forwards the unchanged bytes. */
-export function admitStreamsUpdateBatch(input: StreamsAdmission) {
-  return Result.gen(function* () {
-    const captured = yield* captureStreamsUpdateBatch(input);
-    for (const row of captured.admissions)
-      yield* admitDocument(captured.view, row.scope, row.frame, captured.device, row.aad);
-    return captured.body;
-  });
-}
 type SnapshotAdmission = Omit<StreamsAdmission, 'body' | 'model'> & {
   readonly model: 'loro' | 'flock';
   readonly body: Uint8Array;
@@ -495,21 +484,12 @@ function captureStreamsSnapshot(input: SnapshotAdmission) {
     };
   });
 }
-/** Current host writer admission, not decryption or authority derived from snapshot metadata. */
-export function admitStreamsSnapshot(input: SnapshotAdmission) {
-  return Result.gen(function* () {
-    const captured = yield* captureStreamsSnapshot(input);
-    for (const row of captured.admissions)
-      yield* admitDocument(captured.view, row.scope, row.frame, captured.device, row.aad);
-    return captured.body;
-  });
-}
-/** Fixed native signature work; current view selection remains the caller's responsibility. */
+/** Host check of a released catalog streams-crdt update batch: framing, header 3, signatures and current write permission of every frame, all or nothing, before the host forwards the unchanged bytes. Current view selection remains the caller's responsibility. */
 export const admitStreamsUpdateBatchEffect = Effect.fnUntraced(function* (input: StreamsAdmission) {
   const captured = yield* Effect.fromResult(captureStreamsUpdateBatch(input));
   return yield* admitCapturedEffect(captured);
 });
-/** Effect form of `admitStreamsSnapshot` that verifies signatures cooperatively. */
+/** Current host writer admission of a snapshot, not decryption or authority derived from snapshot metadata. */
 export const admitStreamsSnapshotEffect = Effect.fnUntraced(function* (input: SnapshotAdmission) {
   const captured = yield* Effect.fromResult(captureStreamsSnapshot(input));
   return yield* admitCapturedEffect(captured);
@@ -532,28 +512,11 @@ const admitCapturedEffect = Effect.fnUntraced(function* (
     )
   );
   for (const row of captured.admissions) {
-    const parsed = yield* Effect.fromResult(parseContentFrame(row.frame, row.scope.purpose));
-    const message = yield* Effect.fromResult(
-      contentSigningBytes(row.scope, parsed.unsigned, row.aad)
-    );
-    const sig = Uint8Array.from(parsed.signatureHex.match(/../g)!, (byte) => parseInt(byte, 16));
-    yield* verifySignatureEffect(captured.device.toBytes(), message, sig).pipe(
-      Effect.catch((cause) =>
-        cause instanceof NativeSignatureError
-          ? Effect.fail(error('native-unavailable'))
-          : Effect.void
-      )
-    );
-    // Keep the same authority/context/error kernel after mathematical verification.
     if (writing)
-      yield* Effect.fromResult(
-        admitDocument(captured.view, row.scope, row.frame, captured.device, row.aad)
-      );
+      yield* admitDocument(captured.view, row.scope, row.frame, captured.device, row.aad);
     else {
-      const author = yield* Effect.fromResult(
-        authenticateDocument(captured.view, row.scope, row.frame, row.aad)
-      );
-      if (author.header.device !== keyId(captured.device.toBytes()))
+      const author = yield* authenticateDocument(captured.view, row.scope, row.frame, row.aad);
+      if (author.header.signerDeviceId !== deviceIdOfTransportKey(captured.view, captured.device))
         return yield* error('unauthorized');
     }
   }

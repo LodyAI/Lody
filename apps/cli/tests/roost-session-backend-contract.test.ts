@@ -829,7 +829,7 @@ describe('Production Roost history semantics', () => {
         return target;
       },
       getAgentConfigById: async () => ({}),
-      signMachineInput: async () => 'B'.repeat(131),
+      signMachineInput: async () => 'B'.repeat(227),
       persistPendingChanges: async () => {},
     };
     const agentClient = {
@@ -884,7 +884,7 @@ describe('Production Roost history semantics', () => {
       };
       const signed = {
         ...nativeUser('input'),
-        e2eeIntent: 'A'.repeat(131),
+        e2eeIntent: 'A'.repeat(227),
         inputConfig: { inputBlocks: [file] },
         items: [file],
       };
@@ -935,7 +935,7 @@ describe('Production Roost history semantics', () => {
       });
       expect(edited, JSON.stringify(edited)).toMatchObject({ success: true });
       expect(await backend.readTurn('edited')).toMatchObject({
-        turn: { e2eeIntent: 'B'.repeat(131), inputConfig: { inputBlocks: [block] } },
+        turn: { e2eeIntent: 'B'.repeat(227), inputConfig: { inputBlocks: [block] } },
       });
       const decoded = [];
       for await (const bytes of readEncryptedAttachment({

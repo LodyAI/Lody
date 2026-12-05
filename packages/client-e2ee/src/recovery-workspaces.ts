@@ -21,6 +21,7 @@ import {
 import {
   Bytes,
   getCommittedEpochStagingKey,
+  decodeRecord,
   hashRecordBytes,
   wipeRecoveryPackage,
 } from '@lody/e2ee-core/protocol';
@@ -82,6 +83,27 @@ export type RecoveryWorkspacesOptions = ClientRecoveryOptions & {
   readonly commands: PersonalEntryRecovery;
 };
 /** One vault unlock for the selected workspaces. The caller fixes platform and passkey; pins use that platform's constant namespace. */
+/**
+ * The original already in verified history at the position `record` would take, matched
+ * by record hash. The hash covers the body only and signatures are randomized, so an
+ * earlier attempt's checkpoint has other bytes: the landed original is resumed and
+ * reported, never resubmitted under a fresh signature.
+ */
+export function landedOriginal(
+  pages: readonly { readonly recordsHex: readonly string[] }[],
+  record: Uint8Array
+): Uint8Array | undefined {
+  const target = hex(hashRecordBytes(record).toBytes());
+  for (const page of pages)
+    for (const original of page.recordsHex) {
+      const bytes = raw(original);
+      const decoded = decodeRecord(bytes);
+      if (Result.isSuccess(decoded) && hex(hashRecordBytes(bytes).toBytes()) === target)
+        return bytes;
+    }
+  return undefined;
+}
+
 export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
   const recovery = makeClientRecovery(options);
   const pins = personalEntryPins(`lody-e2ee:${options.platform}:v1:entry-pins`);
@@ -164,13 +186,15 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
     (workspaceId: string) =>
     (
       record: Uint8Array,
-      registration: import('@lody/e2ee-core').RecoveryCredentialRegistration | null
+      registration: import('@lody/e2ee-core').RecoveryCredentialRegistration | null,
+      evidence: Uint8Array | null
     ) =>
       rpc(() =>
         options.client.action(api.e2eeWorkspaces.appendRecord, {
           workspaceId,
           requestId: hex(hashRecordBytes(record).toBytes()),
           recordHex: hex(record),
+          ...(evidence ? { evidenceHex: hex(evidence) } : {}),
           ...(registration ? { credentialHash: hex(registration.recoveryCredentialHash) } : {}),
         })
       ).pipe(
@@ -250,21 +274,21 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
               offer: retained,
               pages: read,
               fetchCurrentEnvelope,
-              submitOriginalAsRecovery: (record, _identity, credential, credentialHash) =>
+              submitOriginalAsRecovery: (record, _identity, credential, evidence, credentialHash) =>
                 Effect.acquireUseRelease(
                   Effect.succeed(credential),
                   (borrowed) =>
                     Effect.gen(function* () {
                       const existing = yield* read();
-                      if (existing.some((page) => page.recordsHex.includes(hex(record))))
-                        return { outcome: 'Committed' as const, record: record.slice() };
+                      const landed = landedOriginal(existing, record);
+                      if (landed) return { outcome: 'Committed' as const, record: landed };
                       const signerCredential = hex(borrowed);
                       const reply = yield* rpc(() =>
                         options.client.action(api.e2eeWorkspaces.appendRecord, {
                           workspaceId: workspace.id,
                           requestId: hex(hashRecordBytes(record).toBytes()),
                           recordHex: hex(record),
-                          credentialHash,
+                          ...(evidence ? { evidenceHex: hex(evidence), credentialHash } : {}),
                           signerCredential,
                         })
                       ).pipe(

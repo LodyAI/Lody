@@ -8,7 +8,7 @@ Date: 2026-10-27
 
 ## Abstract
 
-A remote machine needs explicit desktop approval without receiving an account API key. This candidate adds a signed expiring command, public-material comparison, a cancellation fence shared with ledger submission, and activation of an independently scoped machine credential. It reuses retained machine proofs and verifies the approving frontend against the original command before installing a current key. A dedicated startup mode connects only that encrypted workspace. This is a product-flow candidate; installed-platform and deployed-service acceptance remain separate.
+A remote machine needs explicit desktop approval without receiving an account API key. This candidate adds a signed expiring command, public-material comparison, a cancellation fence shared with ledger submission, and activation of an independently scoped machine credential. It reuses retained machine proofs and verifies the approving frontend against the original command before installing a current key. A dedicated startup mode connects only that encrypted workspace. This is a product-flow candidate; installed-platform and deployed-service acceptance remain separate. A [2026-12-03 proposal](../architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md) would have the command also pin the approving device's deviceId and the latest checkpoint it verified and carry that device's P-384 key; the machine replays from that checkpoint to its own admission.
 
 ## Trust and ownership
 

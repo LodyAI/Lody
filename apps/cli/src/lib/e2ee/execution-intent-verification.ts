@@ -11,7 +11,7 @@ import {
 import { Effect, Result } from 'effect';
 import { isContainer, type LoroDoc, type LoroMap } from 'loro-crdt';
 import { z } from 'zod';
-import { verifyExecutionIntent, type Bytes } from '@lody/e2ee-core/protocol';
+import { Bytes, verifyExecutionIntent } from '@lody/e2ee-core/protocol';
 import type {
   EncryptedExecutionIntent,
   PendingExecutionOriginal,
@@ -19,15 +19,17 @@ import type {
   VerifiedExecutionOriginal,
 } from './agent-execution';
 
+type LedgerDevice = {
+  readonly machineId?: string;
+  readonly kind?: string;
+  readonly keyBundle: {
+    readonly signingPublicKey: Uint8Array;
+    readonly transportPublicKey: Uint8Array;
+  };
+  readonly membershipId: { toBytes(): Uint8Array };
+};
 type LedgerState = {
-  readonly devices: ReadonlyMap<
-    string,
-    {
-      readonly machineId?: string;
-      readonly kind?: string;
-      readonly membershipId: { toBytes(): Uint8Array };
-    }
-  >;
+  readonly devices: ReadonlyMap<string, LedgerDevice>;
   readonly members: ReadonlyMap<
     string,
     { readonly userId: { toBytes(): Uint8Array }; readonly role?: string }
@@ -39,6 +41,8 @@ type OpenedDispatch = {
 };
 
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
+const deviceByTransportKey = (state: LedgerState, key: string) =>
+  [...state.devices.values()].find((device) => hex(device.keyBundle.transportPublicKey) === key);
 const refused = (reason: RefusedExecutionOriginal['reason']): RefusedExecutionOriginal => ({
   state: 'refused',
   reason,
@@ -51,7 +55,7 @@ const derivedFromSchema = z
   .strict();
 
 /** The newest user row with this ID, as plain JSON; never another role's row. */
-function findUserTurn(doc: LoroDoc, userTurnId: string) {
+export function findUserTurn(doc: LoroDoc, userTurnId: string) {
   const list = doc.getList('history');
   for (let index = list.length - 1; index >= 0; index -= 1) {
     const value: unknown = list.get(index);
@@ -91,7 +95,7 @@ export function makeVerifiedExecutionIntent(options: {
     source?:
       | LoroDoc
       | { readUserTurn: (id: string) => Promise<Record<string, unknown> | undefined> },
-    lookup: { readonly origin?: boolean } = {}
+    lookup: { readonly origin?: boolean; readonly pluginTool?: boolean } = {}
   ): Effect.Effect<
     VerifiedExecutionOriginal | PendingExecutionOriginal | RefusedExecutionOriginal | undefined,
     unknown
@@ -99,7 +103,7 @@ export function makeVerifiedExecutionIntent(options: {
     Effect.gen(function* () {
       if (options.isClosed() || intent.workspaceId !== options.workspaceId) return undefined;
       let state = (yield* options.ledger()).inspectState();
-      const machineId = state.devices.get(options.selfDevice)?.machineId;
+      const machineId = deviceByTransportKey(state, options.selfDevice)?.machineId;
       if (!machineId) return refused('e2ee_machine_not_member');
       const row =
         source && 'readUserTurn' in source
@@ -143,6 +147,23 @@ export function makeVerifiedExecutionIntent(options: {
         return refused('e2ee_signature_invalid');
       const digest = turnExecutionDigest(content);
       if (!digest) return refused('e2ee_signature_invalid');
+      const ledgerHead = Bytes.recordHash(decoded.ledgerHead);
+      if (Result.isFailure(ledgerHead)) return refused('e2ee_signature_invalid');
+      const signerDeviceId = hex(decoded.signerDeviceId);
+      const resolveDevice = (current: LedgerState) => {
+        const device = current.devices.get(signerDeviceId);
+        if (!device || device.kind === 'recovery') return undefined;
+        const member = current.members.get(hex(device.membershipId.toBytes()));
+        return member ? { device, member } : undefined;
+      };
+      let resolved = resolveDevice(state);
+      if (!resolved) {
+        if (Result.isFailure(yield* Effect.result(options.refreshLedger)))
+          return { state: 'pending-evidence' };
+        state = (yield* options.ledger()).inspectState();
+        resolved = resolveDevice(state);
+        if (!resolved) return refused('e2ee_sender_not_authorized');
+      }
       if (
         Result.isFailure(
           verifyExecutionIntent(
@@ -154,29 +175,16 @@ export function makeVerifiedExecutionIntent(options: {
               scope: intent.sessionId,
               messageId: intent.userTurnId,
               contentDigest: Buffer.from(digest, 'hex'),
+              ledgerPosition: decoded.ledgerPosition,
+              ledgerHead: ledgerHead.success,
             },
-            decoded.signer,
+            resolved.device.keyBundle.signingPublicKey,
             decoded.signature
           )
         )
       )
         return refused('e2ee_signature_invalid');
-      const signer = hex(decoded.signer);
-      const member = (current: LedgerState) => {
-        const device = current.devices.get(signer);
-        if (!device || device.kind === 'recovery') return undefined;
-        return current.members.get(hex(device.membershipId.toBytes()));
-      };
-      let found = member(state);
-      if (!found) {
-        // A new device may postdate this machine's last read. Decide only after an
-        // authenticated latest read; without one the input keeps waiting.
-        if (Result.isFailure(yield* Effect.result(options.refreshLedger)))
-          return { state: 'pending-evidence' };
-        state = (yield* options.ledger()).inspectState();
-        found = member(state);
-        if (!found) return refused('e2ee_sender_not_authorized');
-      }
+      const signer = hex(resolved.device.keyBundle.transportPublicKey);
       const derivedFrom =
         row?.derivedFrom === undefined ? undefined : derivedFromSchema.safeParse(row.derivedFrom);
       if (derivedFrom && (!derivedFrom.success || signer !== options.selfDevice))
@@ -189,11 +197,16 @@ export function makeVerifiedExecutionIntent(options: {
             }).safeParse(row.scheduleRun);
       if (schedule && !schedule.success) return refused('e2ee_signature_invalid');
       return {
-        requesterDevice: signer,
-        requesterCryptoUserId: hex(found.userId.toBytes()),
-        ...(state.devices.get(signer)?.kind === 'machine'
-          ? { machineAuthored: true as const }
+        ...(lookup.pluginTool
+          ? {
+              humanMemberInput:
+                decoded.kind === E2EE_INTENT_KIND.memberInput &&
+                resolved.device.kind === 'personal',
+            }
           : {}),
+        requesterDevice: signer,
+        requesterCryptoUserId: hex(resolved.member.userId.toBytes()),
+        ...(resolved.device.kind === 'machine' ? { machineAuthored: true as const } : {}),
         ...(schedule?.success ? { schedule: schedule.data } : {}),
         ...(derivedFrom?.success ? { derivedFrom: derivedFrom.data } : {}),
       };
@@ -220,7 +233,7 @@ export type VerifiedPermissionResponseResult =
 /**
  * Verifies one `permissionResponse` (`E2EE_INTENT_KIND.permissionResponse`) stored beside a
  * pending tool permission outcome. Requires:
- * 1. Valid Ed25519 signature bound to `(genesis, workspaceId, thisMachineId, sessionId, requestId, canonicalPromptAndOutcome)`.
+ * 1. Valid v2 P-384 intent over the session, prompt, outcome and the signer's ledger claim.
  * 2. Active non-recovery, non-guest member device in the verified ledger (refreshing once on unknown signer).
  * 3. Execution authorization on this machine and every local project the session reaches (machine owner or
  *    current sharing grant).
@@ -248,7 +261,7 @@ export function makeVerifiedPermissionResponse(options: {
     Effect.gen(function* () {
       if (options.isClosed()) return { allowed: false, reason: 'e2ee_closed' } as const;
       let state = (yield* options.ledger()).inspectState();
-      const machineId = state.devices.get(options.selfDevice)?.machineId;
+      const machineId = deviceByTransportKey(state, options.selfDevice)?.machineId;
       if (!machineId) return { allowed: false, reason: 'e2ee_machine_not_member' } as const;
       const rawIntent =
         input.outcome && typeof input.outcome === 'object' && 'e2eeIntent' in input.outcome
@@ -273,57 +286,65 @@ export function makeVerifiedPermissionResponse(options: {
       } catch {
         return { allowed: false, reason: 'e2ee_signature_invalid' } as const;
       }
+      const ledgerHead = Bytes.recordHash(decoded.ledgerHead);
+      if (Result.isFailure(ledgerHead)) {
+        return { allowed: false, reason: 'e2ee_signature_invalid' } as const;
+      }
+      const signerDeviceId = hex(decoded.signerDeviceId);
+      const activeDevice = (current: LedgerState) => {
+        const device = current.devices.get(signerDeviceId);
+        if (device?.kind !== 'personal' && device?.kind !== 'machine') return undefined;
+        const role = current.members.get(hex(device.membershipId.toBytes()))?.role;
+        return role === 'owner' || role === 'admin' || role === 'member' ? device : undefined;
+      };
+      let signer = activeDevice(state);
+      if (!signer) {
+        if (Result.isFailure(yield* Effect.result(options.refreshLedger))) {
+          return { allowed: false, reason: 'e2ee_sender_not_authorized' } as const;
+        }
+        state = (yield* options.ledger()).inspectState();
+        if (options.isClosed()) return { allowed: false, reason: 'e2ee_closed' } as const;
+        if (deviceByTransportKey(state, options.selfDevice)?.machineId !== machineId) {
+          return { allowed: false, reason: 'e2ee_machine_not_member' } as const;
+        }
+        signer = activeDevice(state);
+        if (!signer) return { allowed: false, reason: 'e2ee_sender_not_authorized' } as const;
+      }
       if (
         Result.isFailure(
           verifyExecutionIntent(
             {
-              kind: subject.kind,
+              ...subject,
               genesis: options.genesis,
               workspaceId: options.workspaceId,
-              targetMachineId: subject.targetMachineId,
-              scope: subject.scope,
-              messageId: subject.messageId,
               contentDigest: Buffer.from(subject.contentDigest, 'hex'),
+              ledgerPosition: decoded.ledgerPosition,
+              ledgerHead: ledgerHead.success,
             },
-            decoded.signer,
+            signer.keyBundle.signingPublicKey,
             decoded.signature
           )
         )
       ) {
         return { allowed: false, reason: 'e2ee_signature_invalid' } as const;
       }
-      const signer = hex(decoded.signer);
-      const activeMember = (current: LedgerState) => {
-        const device = current.devices.get(signer);
-        if (!device || device.kind === 'recovery') return undefined;
-        const member = current.members.get(hex(device.membershipId.toBytes()));
-        if (!member || member.role === 'guest') return undefined;
-        return member;
-      };
-      let found = activeMember(state);
-      if (!found) {
-        if (Result.isFailure(yield* Effect.result(options.refreshLedger))) {
-          return { allowed: false, reason: 'e2ee_sender_not_authorized' } as const;
-        }
-        state = (yield* options.ledger()).inspectState();
-        found = activeMember(state);
-        if (!found) return { allowed: false, reason: 'e2ee_sender_not_authorized' } as const;
-      }
+      const requesterDevice = hex(signer.keyBundle.transportPublicKey);
       const targets: readonly (string | undefined)[] = input.localProjectIds.length
         ? [...new Set(input.localProjectIds)]
         : [undefined];
       for (const target of targets) {
         const authResult = yield* Effect.result(
-          options.authorizeExecution(options.workspaceId, signer, target)
+          options.authorizeExecution(options.workspaceId, requesterDevice, target)
         );
         if (Result.isFailure(authResult) || authResult.success._tag !== 'Authorized') {
           return { allowed: false, reason: 'e2ee_execution_denied' } as const;
         }
       }
+      if (options.isClosed()) return { allowed: false, reason: 'e2ee_closed' } as const;
       return {
         allowed: true,
         outcome: stripPermissionOutcomeE2eeIntent(input.outcome),
-        requesterDevice: signer,
+        requesterDevice,
       } as const;
     });
 }

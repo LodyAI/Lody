@@ -93,7 +93,7 @@ const styles = stylex.create({
   menuIcon: { height: themeSpace[5], width: themeSpace[5] },
   menuButtonSpacing: {
     marginRight: 'calc(var(--spacing) * 2)',
-    display: { default: 'inline-flex', '@media (min-width: 768px)': 'none' },
+    display: 'inline-flex',
   },
 });
 

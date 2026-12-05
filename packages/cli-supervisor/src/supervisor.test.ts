@@ -920,4 +920,112 @@ describe('CliSupervisor lifecycle actor', () => {
     expect(spawn).toHaveBeenCalledOnce();
     expect(supervisor.getActiveChild()).toBe(replacement.child);
   });
+
+  it('defers launch while isWorkerAlive reports a draining worker even after probe closes', async () => {
+    const replacement = createRun(850);
+    const isWorkerAlive = vi.fn().mockResolvedValueOnce(true).mockResolvedValue(false);
+    const spawn = vi.fn(() => replacement.handle);
+    const supervisor = createSupervisor(async () => ({ spawn }), {
+      ownership: {
+        acquire: async () => ({ status: 'acquired' }),
+        release: vi.fn(),
+      },
+      fetchRuntimeState: vi.fn(async () => null),
+      isWorkerAlive,
+    });
+
+    await supervisor.start();
+    expect(spawn).not.toHaveBeenCalled();
+    expect(supervisor.getState().phase).toBe('reconnecting');
+    expect(supervisor.getState().message).toContain('Waiting for existing CLI worker');
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    await flushMicrotasks();
+
+    expect(spawn).toHaveBeenCalledOnce();
+    expect(supervisor.getActiveChild()).toBe(replacement.child);
+  });
+
+  it('retries unreleased process tree on start() instead of spawning over survivors', async () => {
+    const table = new FakeProcessTable();
+    const first = spawnTableRun(table, { ignores: ['SIGTERM'], processGroup: true });
+    const descendant = table.addDescendant(first.pid, { ignores: ['SIGTERM', 'SIGKILL'] });
+    const replacement = spawnTableRun(table);
+    const release = vi.fn();
+    const spawn = vi
+      .fn<() => LaunchHandle>()
+      .mockReturnValueOnce(first.handle)
+      .mockReturnValueOnce(replacement.handle);
+    const supervisor = createSupervisor(async () => ({ spawn }), {
+      terminationGraceMs: 1_000,
+      forceKillWaitMs: 500,
+      processOptions: { nodeProcess: table.api },
+      ownership: {
+        acquire: async () => ({ status: 'acquired' }),
+        release,
+      },
+    });
+
+    await supervisor.start();
+    const stopPromise = supervisor.stop();
+    const stopFailure = expect(stopPromise).rejects.toThrow('did not exit after SIGKILL');
+    await vi.advanceTimersByTimeAsync(1_600);
+    await stopFailure;
+    expect(table.isAlive(first.pid)).toBe(false);
+    expect(table.isAlive(descendant)).toBe(true);
+    expect(release).not.toHaveBeenCalled();
+
+    const blockedStart = supervisor.start();
+    await vi.advanceTimersByTimeAsync(600);
+    await blockedStart;
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(supervisor.getState().phase).toBe('fatal');
+    expect(supervisor.getState().message).toContain('did not exit after SIGKILL');
+    expect(release).not.toHaveBeenCalled();
+
+    table.exitOnItsOwn(descendant);
+    const recoveredStart = supervisor.start();
+    await vi.advanceTimersByTimeAsync(600);
+    await recoveredStart;
+    expect(spawn).toHaveBeenCalledTimes(2);
+    expect(supervisor.getActiveChild()).toBe(replacement.child);
+  });
+
+  it('routes exit code 1 with unrelated "already running" stderr through decideExit and failure threshold', async () => {
+    const runs = [createRun(870), createRun(871)];
+    let index = 0;
+    const decideExit = vi.fn(() => ({
+      action: 'retry' as const,
+      countFailure: true,
+      message: 'auth lock conflict',
+    }));
+    const supervisor = createSupervisor(async () => ({ spawn: () => runs[index++]!.handle }), {
+      decideExit,
+      fatalFailureThreshold: 2,
+      fatalFailureWindowMs: 60_000,
+    });
+
+    await supervisor.start();
+    runs[0]!.exit({
+      code: 1,
+      stdout: '',
+      stderr: 'Codex authentication is already running',
+    });
+    await flushMicrotasks();
+
+    expect(decideExit).toHaveBeenCalledTimes(1);
+    expect(supervisor.getState().phase).toBe('reconnecting');
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    await flushMicrotasks();
+    runs[1]!.exit({
+      code: 1,
+      stdout: '',
+      stderr: 'Codex authentication is already running',
+    });
+    await flushMicrotasks();
+
+    expect(decideExit).toHaveBeenCalledTimes(2);
+    expect(supervisor.getState().phase).toBe('fatal');
+  });
 });

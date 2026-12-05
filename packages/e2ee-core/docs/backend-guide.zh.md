@@ -4,11 +4,11 @@
 
 你需要三种远端能力，任何技术栈都可以（HTTP、Convex、Durable Objects、Postgres 服务等）。库从不把密钥或权限托付给这些服务器：它们返回的一切都由客户端重新验证。以下规则的作用，是让服务器无法被用于刷量、重放或隐藏投递状态，并让诚实的服务器行为一致。
 
-| 能力 | 客户端端口 | 服务器需要账本视图吗？ | 合同辅助 |
-| --- | --- | --- | --- |
-| 账本日志 | `LedgerLog`、`LedgerFeedSource` | 不需要（与内容无关） | — |
-| 密钥邮箱 | `KeyMailbox` | **需要**，用于检查资格 | `@lody/e2ee-core/host` |
-| 纪元暂存 | `EpochStagingStore` | 不需要 | `@lody/e2ee-core/host` |
+| 能力     | 客户端端口                      | 服务器需要账本视图吗？ | 合同辅助               |
+| -------- | ------------------------------- | ---------------------- | ---------------------- |
+| 账本日志 | `LedgerLog`、`LedgerFeedSource` | 不需要（与内容无关）   | —                      |
+| 密钥邮箱 | `KeyMailbox`                    | **需要**，用于检查资格 | `@lody/e2ee-core/host` |
+| 纪元暂存 | `EpochStagingStore`             | 不需要                 | `@lody/e2ee-core/host` |
 
 `@lody/e2ee-core/host` 与平台无关（不依赖 Node API），可在后端内运行。邮箱规则的完整可运行参考实现是 `@lody/e2ee-core/adapters/node-sqlite` 中的 `makeSqliteKeyMailbox`（`src/adapters/node-sqlite/reference-mailbox-host.ts`）。
 
@@ -26,7 +26,7 @@
 
 Loro / Durable Streams 直接提供这些能力：`@lody/e2ee-core/adapters/loro-streams` 中的适配器使用带 offset CAS 的控制流和 u32be 分帧记录。
 
-应用层账本宿主必须先验证签名、权限与父节点，并按成员实例持久限制自助设备操作（每滚动小时 10 条、每 24 小时 30 条）。首次 CAS 派发前预留，未知结果保留预留，相同原始记录不重复扣额；管理操作不计入。返回 `self-service-rate-limited` 与绝对毫秒时间 `retryAt`。公开参考实现是 Lab `control-gateway.ts` 的 SQLite 配额；私有 Cloud 的实现与部署须独立验证。见[控制面可用性](../../../specs/e2ee/control-plane-availability.zh.md)。
+应用层账本宿主按以下顺序处理一次追加。(1) 用 `parseLedgerAppend` 解析请求体：`u32be` 长度加确切记录；仅准入记录（tag 1 或 tag 4）随后再带 `u32be` 长度加确切持有证据（不超过 16 KiB）。(2) 按已验证历史验证签名、权限与父节点，并运行 `verifyAppendEvidence`：证据摘要必须等于记录的 `possessionDigest`，其签名必须覆盖记录自身的字段；其它记录不得携带证据。(3) 在同一个事务里持久保存确切证据（保留到工作区生命周期结束），并为 tag 4、5、12 预留自助字节配额（`selfServiceChargeBytes`、`selfServiceRetryAt`；默认每个成员身份每滚动小时 96 KiB、每 24 小时 256 KiB）；预留被拒时不保存证据。同一份原件只计一次是宿主的义务：按原件的确切字节去重，不能按记录哈希，因为同一正文可以有两份合法签名。结果未知时保留预留；检查点和管理操作不计入。(4) 尝试 CAS 追加。拒绝时返回 `self-service-rate-limited` 与绝对毫秒时间 `retryAt`。公开参考实现是 Lab `control-gateway.ts` 的 SQLite 存储；私有 Cloud 的实现与部署须独立验证。见[控制面可用性](../../../specs/e2ee/control-plane-availability.zh.md)。
 
 ## 2. 密钥邮箱
 
@@ -55,7 +55,7 @@ Loro / Durable Streams 直接提供这些能力：`@lody/e2ee-core/adapters/loro
 
 一次换代完整信封组的不可变存储，键为 `(genesis, epoch, commitment, recordHash)`。使用 DTO `EpochStagedGroupDto` / `EpochStagedGroupKeyDto` 及其 `decode…`/`encode…` 辅助函数。
 
-- **暂存**：主体必须是该组声明的记录签名设备。可选层：验证主体对 `epochStagingRequestSigningBytes({ operation: 'stage', workspaceId, group })` 的签名（`workspaceId` 为你自己的工作区标识），并执行 `checkEpochStageRequest({ genesis, principal, group })`。组不存在时保存；重试必须每个字节一致，否则拒绝。客户端使用暂存组之前，用 `authenticateEpochStagedGroup` 验证。
+- **暂存**：主体必须是该组声明的记录签名设备。可选层：用 `verifyEpochStagingRequest({ principal, request: { operation: 'stage', workspaceId, group }, proof })` 检查主体的 v2 设备签名（对 `epochStagingRequestSigningBytes` 的 P-384 签名，签名者以 deviceId 指代；`workspaceId` 为你自己的工作区标识），并执行 `checkEpochStageRequest({ genesis, principal, group })`。组不存在时保存；重试必须每个字节一致，否则拒绝。客户端使用暂存组之前，用 `authenticateEpochStagedGroup` 验证。
 - **读取**：返回已存组或空。工作区内任何人都可以读取（组是密文）。
 - **删除**：只能由记录的签名设备（即主体）发起，请求需注明一个与该组承诺不同的 `occupied` 纪元与承诺。可选层：同时要求请求签名。所有权检查与删除必须原子完成；客户端已验证占用的承诺是真实的。
 
@@ -66,8 +66,8 @@ Loro / Durable Streams 直接提供这些能力：`@lody/e2ee-core/adapters/loro
 存储文档帧的同步服务器应只接纳当前写入者封装的帧。它不解密这些帧（读取方仍会校验 AEAD）。
 
 - 存储已封装帧之前执行 `admitDocument`：已认证的设备具有当前写权限，且帧的纪元已发布、不晚于当前纪元（活跃写入者在换代前封装的帧仍然有效）。
-- `@loro-dev/streams-crdt` 更新批次（`loro`、`flock` 或 `roost` / `roost-update` 用途码 10）使用 `admitStreamsUpdateBatch`：检查分帧、头部 3 以及每一帧的签名与权限。整批接受或整批拒绝，并原样转发原始字节。
-- `loro` / `flock` 快照（头部 4，拒绝 `roost`）使用 `admitStreamsSnapshot`：此外还需由 `StreamsRecordBoundaryPort` 证明签名中的续读 offset 是不晚于 head 的记录边界（字符串顺序不能作为证明）。
+- `@loro-dev/streams-crdt` 更新批次（`loro`、`flock` 或 `roost` / `roost-update` 用途码 10）使用 `admitStreamsUpdateBatchEffect`：检查分帧、头部 3 以及每一帧的签名与权限。整批接受或整批拒绝，并原样转发原始字节。
+- `loro` / `flock` 快照（头部 4，拒绝 `roost`）使用 `admitStreamsSnapshotEffect`：此外还需由 `StreamsRecordBoundaryPort` 证明签名中的续读 offset 是不晚于 head 的记录边界（字符串顺序不能作为证明）。
 
 “恰好一次”快照发布日志的单主机参考实现是 `@lody/e2ee-core/adapters/node-sqlite` 中的 `makeSqliteSnapshotPublication`。
 
@@ -102,7 +102,7 @@ Loro / Durable Streams 直接提供这些能力：`@lody/e2ee-core/adapters/loro
 `admitMachineSharingFrame`。在同一个 internal mutation 中复查当前代次／资格，
 比较完整 scope／status／版本／摘要，去重意图并插入原文／head；仅 Action 验证无法
 阻止验签到提交之间发生移除。每个新代次从 1/null 父项开始，同代后续加一并引用完整
-原始密文帧的 SHA-256 摘要，帧上限仍为 262287 字节。
+原始密文帧的 SHA-256 摘要，帧上限为 262319 字节。
 
 移除永久关闭旧代次并保存清理 cutoff；即使成员／machineId 相同，重新准入也有新初始
 公钥和资源，需要新所有者意图、私有默认值及新的首版链，不读取旧策略正文或 pin。旧
@@ -117,6 +117,6 @@ pending 请求必须因当前账本代次不符而冲突，不能重新激活旧
 本地缓存年龄严格小于 15 分钟，从最新读取的网络请求前计时，与账本／请求期限取交集。
 服务端持续隐瞒新版本仍可无限隐藏未知撤回；签名和本地链没有全局最新证明，是否信任
 完整最新投递仍待 owner 确认。这里不启用网络或执行接入，见
-[待批准 Spec 增量](../../../specs/e2ee-foundations.zh.md#机器共享策略待批准增量)。
+[Spec 增量](../../../specs/e2ee-foundations.zh.md#机器共享策略owner-于-2026-11-24-批准)。
 
 限流宿主的 `self-service-rate-limited` 必须表示该尝试尚未进入 CAS，不能把上游结果未知的错误转为此码。客户端只在新建日志槽的首次尝试上使用此承诺释放槽位，旧 pending 仍按原件核实。参考宿主对时钟回拨以该成员最新持久时间夹紧；存储、关闭与传输失败分别返回 500、503、502。

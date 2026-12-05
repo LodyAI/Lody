@@ -19,11 +19,9 @@ Root/CLI rules apply; `specs/session-orchestration.md` owns behavior.
   `FiberMap` fibers with Effect Clock timeout and bounded concurrency so slow
   syncs never block unrelated reconciliation; retries arm bounded backoff and
   recheck the fixed user Turn id first.
-- Successful item completion copies only visible assistant text into an 8 KiB
-  `output` preview. The store may further head/tail-bound it to keep the whole
-  completion at 64 KiB; preserve both per-output and aggregate omission metadata.
-  Previews name the omitted code-point range and the history read that returns it;
-  the Session history copy keeps the older strict preview shape ([previews](README.md#output-previews)).
+- Successful item completion copies visible assistant text into an 8,000-token (48 KiB cap)
+  `output` preview; the store bounds completions to 128 KiB and keeps the synced history copy
+  at 8 KiB per item in the legacy strict shape ([previews](README.md#output-previews)).
 - Operation files hold prompts and assistant output; keep them account-private
   (0700/0600 on Unix).
 - Create Operations freeze each target's effective dispatch config at
@@ -60,7 +58,8 @@ Root/CLI rules apply; `specs/session-orchestration.md` owns behavior.
   exploration and concrete traces whenever scheduling semantics change.
 - Receipts coalesce into one intent when idle, unpaused and released; busy Sessions wait
   for normal release. Claim requires a wakeable result and freezes all available members.
-  Later arrivals wait; pause, empty queues and duplicates cannot wake.
+  Later arrivals wait; pause, empty queues and duplicates cannot wake. Read acknowledgement
+  consumes only unclaimed rows (`claim IS NULL`), keeping claimed batches and `operations` intact.
 - Automatic batches deeper than `LODY_MAX_CHAIN_DEPTH` keep their results queued and
   are reported to the human once ([chain cap](README.md#chain-depth-cap)).
 - The Inbox continuation prompt and `batchPreview` header only describe the delegated

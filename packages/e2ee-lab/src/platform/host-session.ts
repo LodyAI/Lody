@@ -3,7 +3,7 @@ import { isAbsolute, join } from 'node:path';
 import { startDevServer } from '@loro-dev/sqlite-riverrun';
 import { Context, Data, Effect, Exit, Scope } from 'effect';
 import { Bytes } from '@lody/e2ee-core';
-import type { LedgerCheckpoint } from '@lody/e2ee-core';
+import type { LedgerTip } from '@lody/e2ee-core';
 import { makeSqliteKeyMailbox, MailboxError } from '@lody/e2ee-core/adapters/node-sqlite';
 import { makeSqliteSnapshotPublication } from '@lody/e2ee-core/adapters/node-sqlite';
 import { makeLabWorkspaceRegistry } from './workspace-registry';
@@ -37,7 +37,7 @@ export const makeLabHostSession = Effect.fn('Lab.makeHostSession')(function* (in
   readonly directory: string;
   readonly mode: 'create' | 'open';
   readonly genesisRecord: Uint8Array;
-  readonly minimum?: LedgerCheckpoint;
+  readonly minimum?: LedgerTip;
   readonly now: () => number;
   readonly resources: { readonly loro: string; readonly flock: string };
   /** Reuse the previous public loopback port when client files retain stream URLs. */

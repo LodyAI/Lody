@@ -1,5 +1,7 @@
 import { useGithubWorkspaceQuery, useGithubWorkspaceStatus } from '@/hooks/use-github-workspace';
 import { cn } from '@/lib/utils';
+import { useWorkspaceClientPlugins } from '../../plugins/client-host-provider';
+import { usePluginSessionSwitch } from '../../plugins/use-session-events';
 import { useMySessionScope } from '@/hooks/use-visible-session-metas';
 import { useSessionOwnerAccess } from '@/hooks/use-session-owner-access';
 import { useIosSimulatorPreviewRequest } from './ios-simulator/use-ios-simulator-preview-request';
@@ -56,7 +58,9 @@ import { SidebarHistoryControls } from '../sidebar-history-controls';
 import { Spinner } from '@lody/ui/spinner';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@lody/ui/button';
-import { useRouter } from '@tanstack/react-router';
+import { PluginRoute } from '../../plugins/plugin-route';
+import { MobilePluginContainer } from '../../plugins/mobile-container';
+import { useRouter, useRouterState } from '@tanstack/react-router';
 import { useComposerNavigationFocus } from '../chat/submission/use-composer-navigation-focus';
 import { usePostHog } from '@/lib/posthog-context';
 import {
@@ -109,17 +113,20 @@ import {
   type DraftSessionSendPayload,
 } from '@/components/sessions/draft-session-chat-interface';
 import { SessionMentionDropLayer } from '@/components/sessions/session-mention-drop-layer';
+import { PluginSessionActions } from '../../plugins/shell-surfaces';
+import { eventRefs } from '../../plugins/session-events';
 import { BaseHeader } from '@/components/page-headers/base-header';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { usePublishSessionViewing } from '@/hooks/use-publish-session-viewing';
 import { useFireOncePerKey } from '@/hooks/use-fire-once';
 import { useMachineOnlineStatus } from '@/hooks/use-machine-online-status';
+import {
+  useAutoWakeCloudMachineOnIntent,
+  useEnsureCloudMachineAwake,
+} from '@/hooks/use-ensure-cloud-machine-awake';
 import { useStableCallback } from '@/hooks/use-stable-callback';
 import { atom, useAtomValue, useSetAtom, useStore } from 'jotai';
-import {
-  dismissOptimisticFork,
-  optimisticForkRegistryAtom,
-} from '@/lib/optimistic-session-fork';
+import { dismissOptimisticFork, optimisticForkRegistryAtom } from '@/lib/optimistic-session-fork';
 import {
   useOptimisticForkRecord,
   useOptimisticRootForkSessions,
@@ -970,6 +977,7 @@ const MobileProjectInfo = memo(function MobileProjectInfo({
 });
 
 function AdaptiveMobileSessionHeader({
+  pluginActions,
   inset,
   title,
   hasUnread,
@@ -977,6 +985,7 @@ function AdaptiveMobileSessionHeader({
   onTabs,
   onMore,
 }: {
+  pluginActions: ReactNode;
   inset: string;
   title: ReactNode;
   hasUnread: boolean;
@@ -1007,6 +1016,7 @@ function AdaptiveMobileSessionHeader({
       title={title}
       actions={
         <div {...stylex.props(detailStyles.mobileHeaderRight)}>
+          {pluginActions}
           <MobileSessionTabButton hasUnread={hasUnread} onOpen={onTabs} />
           {!sideRailVisible && (
             <GlassIconButton label={t('sessions.moreActions', 'More actions')} onClick={onMore}>
@@ -1145,6 +1155,7 @@ const SessionDetail = ({
 }) => {
   const { t } = useTranslation();
   const router = useRouter();
+  const panelSearch = useRouterState({ select: (s) => s.location.searchStr });
   const preparingWindow = useAtomValue(windowPreparationAtom);
   const claimNavigationFocus = useComposerNavigationFocus(sessionId);
   const postHog = usePostHog();
@@ -1765,12 +1776,24 @@ const SessionDetail = ({
     return visibleChildSessions.find((s) => s.id === activeTabSessionId) ?? activeSession;
   }, [activeTabSessionId, sessionId, activeSession, visibleChildSessions]);
   const activeTabSessionMachineOnlineStatus = useMachineOnlineStatus(activeTabSession?.machineId);
+  const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
+
+  useAutoWakeCloudMachineOnIntent({
+    intentKey: activeTabSession ? `${activeTabSession.id}:${activeTabSession.machineId}` : null,
+    machineId: activeTabSession?.machineId,
+  });
   const activeDraftTab = useMemo(
     () => draftTabs.find((draft) => draft.id === activeTabSessionId) ?? null,
     [activeTabSessionId, draftTabs]
   );
   // A draft tab is not a session: mentioning the parent there is valid. Do not
   // fall back to `activeTabSession.id` — that resolves drafts to the parent.
+  const pluginWorkspace = useWorkspaceClientPlugins();
+  usePluginSessionSwitch(
+    pluginWorkspace,
+    currentWorkspaceId,
+    !activeDraftTab && activeTabSession?.id === activeTabSessionId ? activeTabSession : null
+  );
   const sessionMentionExcludeId = activeDraftTab ? null : activeTabSessionId;
   const activeCommentReferenceKeys =
     commentReferenceKeysBySession[activeTabSessionId] ?? EMPTY_COMMENT_REFERENCE_KEYS;
@@ -2755,6 +2778,7 @@ const SessionDetail = ({
         // tab whose message never entered the session doc) cannot exist. The
         // dispatch RPC below only accelerates; the durable pointer written by
         // requestSessionDispatch remains recovery truth.
+        void ensureCloudMachineAwake(activeSession.machineId, { reason: 'send' });
         const { historyEntry } = await startSession(
           {
             sessionId: childSessionId,
@@ -2945,6 +2969,7 @@ const SessionDetail = ({
       runtime?.contentMode,
       activeSession,
       captureSessionDetailEvent,
+      ensureCloudMachineAwake,
       hidesBillingUi,
       isMobile,
       navigateToSessionTab,
@@ -5374,7 +5399,12 @@ const SessionDetail = ({
       return;
     }
     setActiveSideSessionId(null);
-  }, [activeSideSessionId, docMetaCacheReady, effectiveActiveSideSessionId, forkController.isOptimisticFork]);
+  }, [
+    activeSideSessionId,
+    docMetaCacheReady,
+    effectiveActiveSideSessionId,
+    forkController.isOptimisticFork,
+  ]);
   const handleCloseSideSession = useCallback(
     async (sideSessionId: SessionId) => {
       if (forkController.isOptimisticFork(sideSessionId)) {
@@ -6267,6 +6297,24 @@ const SessionDetail = ({
     );
 
   // Mobile layout
+  const panelParams = new URLSearchParams(panelSearch);
+  const panelKey = panelParams.get('panel');
+  const [pluginId, panelId] = panelKey?.split(':') ?? [];
+  panelParams.delete('panel');
+  const closePanel = () =>
+    void router.navigate({ href: router.state.location.pathname + '?' + panelParams });
+  const pluginPanel =
+    workspaceSlug && currentWorkspaceId && pluginId && panelId ? (
+      <PluginRoute
+        workspaceName={workspaceSlug}
+        pluginId={pluginId}
+        id={panelId}
+        kind="panel"
+        machineId={activeSession.machineId}
+        params={Object.fromEntries(panelParams)}
+        target={{ session: eventRefs(currentWorkspaceId, activeSession).session }}
+      />
+    ) : null;
   if (isMobile) {
     const handleMobileSessionBack = () => {
       if (onMobileBack) {
@@ -6565,6 +6613,7 @@ const SessionDetail = ({
           )}
         >
           <AdaptiveMobileSessionHeader
+            pluginActions={<>{currentWorkspaceId && <PluginSessionActions session={eventRefs(currentWorkspaceId,activeSession).session} />}{pluginPanel && <MobilePluginContainer close={closePanel} title={panelId}>{pluginPanel}</MobilePluginContainer>}</>}
             inset={mobileHeaderInset}
             onBack={handleMobileSessionBack}
             onTabs={() => setMobileTabSheetOpen(true)}
@@ -7327,7 +7376,14 @@ const SessionDetail = ({
     <SidebarHistoryControls onToggleSidebar={() => showNavigationSidebar()} />
   ) : null;
 
-  const desktopHeaderToolbar = <div ref={setDesktopToolbarContainer} />;
+  const desktopHeaderToolbar = (
+    <>
+      <div ref={setDesktopToolbarContainer} />
+      {currentWorkspaceId && (
+        <PluginSessionActions session={eventRefs(currentWorkspaceId, activeSession).session} />
+      )}
+    </>
+  );
 
   /* Single-row desktop top bar: [sidebar expand] [session tabs …] [toolbar].
      Replaces the old two-row header (repo title row + tab bar) — repo identity
@@ -7529,8 +7585,7 @@ const SessionDetail = ({
   const desktopSideSessionSurfaces = visibleSideSessions
     .filter(
       (sideSession) =>
-        mountedSideSessionIds.has(sideSession.id) ||
-        forkController.isOptimisticFork(sideSession.id)
+        mountedSideSessionIds.has(sideSession.id) || forkController.isOptimisticFork(sideSession.id)
     )
     .map((sideSession) => {
       const isActive = sideSession.id === effectiveActiveSideSessionId;
@@ -7700,8 +7755,8 @@ const SessionDetail = ({
           topBar={tabBar}
           chatSurfaces={desktopChatSurfaces}
           terminalDock={<TerminalDockHost />}
-          secondaryPanel={desktopSecondaryPanel}
-          sidebarOpen={isSidebarVisible}
+          secondaryPanel={pluginPanel ? <><button onClick={closePanel}>{t('common.close')}</button>{pluginPanel}</> : desktopSecondaryPanel}
+          sidebarOpen={!!pluginPanel || isSidebarVisible}
           onSidebarCollapse={handleToggleSidebar}
           deleteConfirmDialog={deleteConfirmDialog}
           sidebarMinWidthRequest={sidebarWidthRequest}

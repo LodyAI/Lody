@@ -3,7 +3,11 @@ import { InboxRepository } from '../inbox/service';
 import type { InboxSqlite } from '../inbox/sqlite';
 import { OrchestrationStorageFailure } from '../storage-error';
 type Repository = InboxRepository['Service'];
-export const inboxRepositoryLayer = (sql: InboxSqlite, ownedConnection = false) => {
+export const inboxRepositoryLayer = (
+  sql: InboxSqlite,
+  ownedConnection = false,
+  onDepthLimited?: () => void
+) => {
   const io = <A>(f: () => A) =>
     Effect.try({ try: f, catch: (cause) => new OrchestrationStorageFailure(cause) });
   const repository: Repository = {
@@ -17,7 +21,7 @@ export const inboxRepositoryLayer = (sql: InboxSqlite, ownedConnection = false) 
     withdraw: (i, id) => io(() => sql.withdraw(i, id)),
     pause: (s, id, ids, cancelId) => io(() => sql.pause(s, id, ids, cancelId)),
     release: (e) => io(() => sql.release(e)),
-    prepare: (i, o, id) => io(() => sql.prepare(i, o, id)),
+    prepare: (i, o, id) => io(() => sql.prepare(i, o, id, onDepthLimited)),
     fence: (b, id) => io(() => sql.fence(b, id)),
     pending: (w) => io(() => sql.pending(w)),
     settle: (b, o, c) => io(() => sql.settle(b, o, c)),

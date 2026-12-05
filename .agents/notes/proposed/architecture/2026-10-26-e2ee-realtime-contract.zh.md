@@ -14,7 +14,8 @@ Translation: current
 [PR #1894 批准记录](https://github.com/LodyAI/Lody/pull/1894)；RPC 完整帧上限与机器资源规范编码已于 2026-10-28 获 owner
 批准。MVP 采用加密 Streams RPC 加持久回退，iroh 延后为加速层；产品执行和延迟
 验收仍未证实。Owner 还选择现有 90 秒通道的最小明文 presence，发布前白名单过滤
-仍待接线。
+仍待接线。[2026-12-03 提案](2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)拟把 RPC
+帧改为开销 175 字节的内容帧 v1，并让 iroh 使用登记在账本中的传输密钥，不再使用设备签名公钥。
 
 ## 决定与替代方案
 

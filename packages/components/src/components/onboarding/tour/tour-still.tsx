@@ -1,3 +1,4 @@
+import { useReducedMotion } from 'framer-motion';
 import {
   memo,
   useCallback,
@@ -110,8 +111,9 @@ export const TourStill = memo(function TourStill({
   const cameraRef = useRef(createCameraMotion());
   const rafRef = useRef<number | null>(null);
   const lastFrameRef = useRef<number | null>(null);
-  const inputsRef = useRef({ shot, tilt });
-  inputsRef.current = { shot, tilt };
+  const reducedMotion = useReducedMotion();
+  const inputsRef = useRef({ shot, tilt, reducedMotion });
+  inputsRef.current = { shot, tilt, reducedMotion };
   const resolvedTracks = useMemo(() => ({ ...STILL_TRACKS, ...tracks }), [tracks]);
 
   const startCamera = useCallback((): void => {
@@ -176,7 +178,12 @@ export const TourStill = memo(function TourStill({
       const dt =
         lastFrameRef.current === null ? 0 : Math.min(0.05, (now - lastFrameRef.current) / 1000);
       lastFrameRef.current = now;
-      cameraRef.current = stepCamera(cameraRef.current, target, dt);
+      cameraRef.current = stepCamera(
+        cameraRef.current,
+        target,
+        dt,
+        Boolean(inputsRef.current.reducedMotion)
+      );
 
       if (cameraAtRest(cameraRef.current, target)) {
         cameraRef.current = {
@@ -187,7 +194,7 @@ export const TourStill = memo(function TourStill({
       const pose = poseFromMotion(cameraRef.current, size);
       content.style.transform = `translate3d(${pose.x.toFixed(2)}px, ${pose.y.toFixed(2)}px, 0) scale(${pose.scale.toFixed(4)})`;
       content.style.visibility = 'visible';
-      if (inputsRef.current.tilt) {
+      if (inputsRef.current.tilt && !inputsRef.current.reducedMotion) {
         // Screen-space velocity, in px/s. A few degrees at the fastest pan:
         // felt as weight, not seen as a trick.
         const vx = cameraRef.current.velocity.centreX * pose.scale;
@@ -220,6 +227,7 @@ export const TourStill = memo(function TourStill({
     configurationState,
     identity,
     resolvedTracks,
+    reducedMotion,
     shot.anchor,
     shot.maxScale,
     shot.minScale,

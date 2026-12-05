@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { openSqliteStore } from '@lody/e2ee-core/internal';
 import { randomBytes } from 'node:crypto';
 import { isAbsolute } from 'node:path';
@@ -158,7 +159,7 @@ export function makeLabCredentials(input: {
         // Genuine public query first, never request-supplied structural state.
         yield* Effect.fromResult(contentPermissions(view, device));
         const state = view.inspectState(),
-          active = state.devices.get(hex(device.toBytes()));
+          active = deviceByTransportKey(state, device);
         if (
           !view.genesis.equals(genesis) ||
           !active ||
@@ -288,6 +289,17 @@ export function makeLabCredentials(input: {
           })
         ),
       authenticate: (token: string) => sql(() => lookup(token)),
+      /** The deviceId the genuine current ledger admitted for a credential's transport key;
+       * key-mailbox routes name devices by deviceId (formats-v1 §13). Grants nothing. */
+      deviceIdOf: (device: Bytes.SigningPublicKey, genesis: Bytes.GenesisHash) =>
+        operations.run(
+          Effect.gen(function* () {
+            const view = yield* Effect.uninterruptible(ledger(genesis, operations.signal));
+            const active = deviceByTransportKey(view.inspectState(), device);
+            if (!view.genesis.equals(genesis) || !active) return yield* fail('unauthorized');
+            return active.deviceId;
+          })
+        ),
       /** Original bind-once synthetic token behavior. Revalidates stored identity,
        * invalidation and unchanged TTL after borrowed current-ledger lookup.
        * Binding never grants membership; each actual route still authorizes current state. */

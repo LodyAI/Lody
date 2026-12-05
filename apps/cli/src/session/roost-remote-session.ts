@@ -45,7 +45,11 @@ import {
 } from '@loro-dev/roost/lody-history';
 import type { LoroDocumentManager, SessionDocument } from '@/lib/loro/doc';
 import { acquireRoostStreamsSyncOwner, createRoostNodeSessionServices } from './roost-node-session';
-import { RoostStreamsSyncLegacy, isRoostHandleReleaseUnconfirmed } from './roost-streams-sync';
+import {
+  RoostStreamsSyncLegacy,
+  isRoostHandleReleaseUnconfirmed,
+  pendingRoostHandleRelease,
+} from './roost-streams-sync';
 import {
   createRoostSessionBackendFactory,
   type RoostSessionBackendServices,
@@ -992,47 +996,46 @@ export function createEncryptedRoostDirectWriteFactory(
     let untrackSync: (() => void) | undefined;
     const detachedSyncs = new Set<RoostStreamsSyncLegacy>();
     const detachedDrainPromises = new Set<Promise<void>>();
-    let detachedSyncFailed = false;
-    let detachedSyncFailure: unknown;
+    const pendingReleases = new Map<Promise<boolean>, unknown>();
+    const observedReleases = new WeakSet<Promise<boolean>>();
+    let releaseFailure: unknown;
     let reportDrainFailure: ((error: unknown) => void) | undefined =
       initialConfig.reportDrainFailure;
 
-    const recordDetachedFailure = (error: unknown): void => {
+    const recordReleaseFailure = (error: unknown): void => {
       if (!isRoostHandleReleaseUnconfirmed(error)) return;
-      detachedSyncFailed = true;
-      detachedSyncFailure ??= error;
+      const failure = error ?? new Error('Encrypted Roost write handles did not release');
+      const settled = pendingRoostHandleRelease(error);
+      if (settled) {
+        if (observedReleases.has(settled)) return;
+        observedReleases.add(settled);
+        pendingReleases.set(settled, failure);
+        const finish = (released: boolean) => {
+          pendingReleases.delete(settled);
+          if (!released) releaseFailure ??= failure;
+        };
+        void settled.then(finish, () => finish(false));
+      } else {
+        releaseFailure ??= failure;
+      }
       reportDrainFailure?.(error);
     };
 
-    const drainDetachedSyncs = async (): Promise<{
-      readonly clean: boolean;
-      readonly firstError: unknown;
-    }> => {
-      for (;;) {
-        const pendingSyncs = [...detachedSyncs];
-        const pendingPromises = [...detachedDrainPromises];
-        if (pendingSyncs.length === 0 && pendingPromises.length === 0) break;
-        for (const sync of pendingSyncs) {
-          try {
-            await sync.close();
-          } catch (error) {
-            recordDetachedFailure(error);
-          } finally {
-            detachedSyncs.delete(sync);
-          }
-        }
-        for (const drainPromise of pendingPromises) {
-          try {
-            await drainPromise;
-          } catch (error) {
-            recordDetachedFailure(error);
-          } finally {
-            detachedDrainPromises.delete(drainPromise);
-          }
-        }
-      }
-      return { clean: !detachedSyncFailed, firstError: detachedSyncFailure };
+    const observeDrain = (close: Promise<void>): void => {
+      const observed = close.catch(recordReleaseFailure).finally(() => {
+        detachedDrainPromises.delete(observed);
+      });
+      detachedDrainPromises.add(observed);
     };
+
+    const drainDetachedSyncs = async (): Promise<void> => {
+      while (detachedSyncs.size > 0 || detachedDrainPromises.size > 0) {
+        for (const sync of detachedSyncs) observeDrain(sync.close());
+        detachedSyncs.clear();
+        await Promise.all(detachedDrainPromises);
+      }
+    };
+    const currentReleaseFailure = () => releaseFailure ?? pendingReleases.values().next().value;
 
     const createTrackedSync = (
       config: Awaited<ReturnType<typeof manager.resolveEncryptedRoostDirectWriteConfig>>
@@ -1061,24 +1064,12 @@ export function createEncryptedRoostDirectWriteFactory(
             activeSync = undefined;
             untrackSync = undefined;
           }
-          detachedSyncs.add(sync);
           if (drainPromise) {
-            detachedDrainPromises.add(drainPromise);
-            void drainPromise.then(
-              () => {
-                detachedDrainPromises.delete(drainPromise);
-                detachedSyncs.delete(sync);
-              },
-              (error) => {
-                detachedDrainPromises.delete(drainPromise);
-                detachedSyncs.delete(sync);
-                recordDetachedFailure(error);
-              }
-            );
-          }
+            observeDrain(drainPromise);
+          } else detachedSyncs.add(sync);
         });
       } catch (error) {
-        void sync.close().catch(() => {});
+        observeDrain(sync.close());
         throw error;
       }
       activeSync = sync;
@@ -1089,24 +1080,48 @@ export function createEncryptedRoostDirectWriteFactory(
       for (;;) {
         if (disposed) throw new Error('Encrypted Roost write backend is disposed');
         if (activeSync) return activeSync;
-        const drained = await drainDetachedSyncs();
-        if (!drained.clean) {
-          throw (
-            drained.firstError ??
-            new Error('Prior encrypted Roost write sync failed to drain cleanly')
-          );
-        }
+        await drainDetachedSyncs();
+        const drainFailure = currentReleaseFailure();
+        if (drainFailure !== undefined) throw drainFailure;
         if (disposed) throw new Error('Encrypted Roost write backend is disposed');
         if (activeSync) return activeSync;
         const freshConfig = await manager.resolveEncryptedRoostDirectWriteConfig();
         if (disposed) throw new Error('Encrypted Roost write backend is disposed');
         if (activeSync) return activeSync;
         if (detachedSyncs.size > 0 || detachedDrainPromises.size > 0) continue;
+        const lateFailure = currentReleaseFailure();
+        if (lateFailure !== undefined) throw lateFailure;
         return createTrackedSync(freshConfig);
       }
     };
     let disposed = false;
     let disposePromise: Promise<void> | undefined;
+    const releaseResources = async (): Promise<void> => {
+      const pendingSync = activeSync;
+      activeSync = undefined;
+      const releaseTrack = untrackSync;
+      untrackSync = undefined;
+      let serviceFailure: unknown;
+      try {
+        await baseServices?.dispose?.();
+      } catch (error) {
+        serviceFailure = error ?? new Error('Encrypted Roost write store did not close');
+        reportDrainFailure?.(serviceFailure);
+      }
+      if (pendingSync) await pendingSync.close().catch(recordReleaseFailure);
+      await drainDetachedSyncs();
+      releaseTrack?.();
+      const failure = serviceFailure ?? currentReleaseFailure();
+      if (failure === undefined) await cleanupDbFiles();
+      else {
+        if (serviceFailure === undefined && releaseFailure === undefined && pendingReleases.size) {
+          void Promise.allSettled(pendingReleases.keys()).then(async () => {
+            if (currentReleaseFailure() === undefined) await cleanupDbFiles();
+          });
+        }
+        throw failure;
+      }
+    };
     try {
       createTrackedSync(initialConfig);
       baseServices = await createRoostNodeSessionServices(doc, {
@@ -1115,27 +1130,7 @@ export function createEncryptedRoostDirectWriteFactory(
       });
     } catch (error) {
       disposed = true;
-      let cleanRelease = !detachedSyncFailed;
-      await Promise.resolve(baseServices?.dispose?.()).catch((disposeError) => {
-        cleanRelease = false;
-        reportDrainFailure?.(disposeError);
-      });
-      const pendingSync = activeSync;
-      activeSync = undefined;
-      const releaseTrack = untrackSync;
-      untrackSync = undefined;
-      if (pendingSync) {
-        await pendingSync.close().catch((closeError) => {
-          if (isRoostHandleReleaseUnconfirmed(closeError)) {
-            cleanRelease = false;
-            reportDrainFailure?.(closeError);
-          }
-        });
-      }
-      const detachedResult = await drainDetachedSyncs();
-      if (!detachedResult.clean) cleanRelease = false;
-      releaseTrack?.();
-      if (cleanRelease) await cleanupDbFiles();
+      await releaseResources().catch(() => {});
       throw error;
     }
 
@@ -1188,44 +1183,7 @@ export function createEncryptedRoostDirectWriteFactory(
       dispose: () => {
         if (disposePromise) return disposePromise;
         disposed = true;
-        disposePromise = (async () => {
-          let cleanRelease = !detachedSyncFailed;
-          let firstError: unknown = detachedSyncFailure;
-          try {
-            await writeSerial;
-          } finally {
-            const pendingSync = activeSync;
-            activeSync = undefined;
-            const releaseTrack = untrackSync;
-            untrackSync = undefined;
-            try {
-              await activeServices.dispose?.();
-            } catch (error) {
-              cleanRelease = false;
-              firstError ??= error;
-              reportDrainFailure?.(error);
-            }
-            if (pendingSync) {
-              try {
-                await pendingSync.close();
-              } catch (error) {
-                if (isRoostHandleReleaseUnconfirmed(error)) {
-                  cleanRelease = false;
-                  firstError ??= error;
-                  reportDrainFailure?.(error);
-                }
-              }
-            }
-            const detachedResult = await drainDetachedSyncs();
-            if (!detachedResult.clean) {
-              cleanRelease = false;
-              firstError ??= detachedResult.firstError;
-            }
-            releaseTrack?.();
-            if (cleanRelease) await cleanupDbFiles();
-          }
-          if (firstError !== undefined) throw firstError;
-        })();
+        disposePromise = writeSerial.then(releaseResources);
         return disposePromise;
       },
     };

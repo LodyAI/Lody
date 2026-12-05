@@ -42,7 +42,7 @@ function machine(
   );
   const seal = (
     epoch: number,
-    signer = f.ledger.owner.signer,
+    signer = f.ledger.owner.ledgerSigner,
     scope: { genesis?: string; resource?: string } = {}
   ) =>
     Effect.runPromise(
@@ -71,7 +71,7 @@ describe('dispatch open after an epoch rotation', () => {
     const m = machine({ error: new InstalledKeyError({ reason: 'missing-key' }) });
     const valid = Buffer.from(await m.seal(0), 'hex');
     const zero = hex(Buffer.concat([valid.subarray(0, -64), Buffer.alloc(64)]));
-    const outsider = await m.seal(0, m.f.ledger.ed(50).signer);
+    const outsider = await m.seal(0, m.f.ledger.ed(50).ledgerSigner);
     const wrongGenesis = await m.seal(0, undefined, { genesis: 'ff'.repeat(32) });
     const wrongResource = await m.seal(0, undefined, {
       resource: e2eeRpcResource('other-machine'),
@@ -93,7 +93,7 @@ describe('dispatch open after an epoch rotation', () => {
     const m = machine();
     const valid = Buffer.from(await m.seal(0xffffffff), 'hex');
     const zeroSignature = hex(Buffer.concat([valid.subarray(0, -64), Buffer.alloc(64)]));
-    const outsider = await m.seal(0xffffffff, m.f.ledger.ed(50).signer);
+    const outsider = await m.seal(0xffffffff, m.f.ledger.ed(50).ledgerSigner);
     for (let replay = 0; replay < 16; replay++) {
       expect(Exit.isFailure(await m.open(zeroSignature))).toBe(true);
       expect(Exit.isFailure(await m.open(outsider))).toBe(true);
@@ -131,7 +131,7 @@ describe('dispatch open after an epoch rotation', () => {
             epoch,
           },
           epochKey: Result.getOrThrow(Bytes.epochKey(copyEpochKeyBytes(f.ledger.secret))),
-          signer: f.ledger.owner.signer,
+          signer: f.ledger.owner.ledgerSigner,
           plaintext: new Uint8Array([1, 2, 3]),
         })
       ).then(hex);

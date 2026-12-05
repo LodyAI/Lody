@@ -568,6 +568,17 @@ async function withEncryptedMachineRpcClient<T>(
   }
 }
 
+export function assertStandaloneEncryptedRoostOwner(
+  ownerMachineId: MachineId,
+  localMachineId: MachineId
+): void {
+  if (ownerMachineId !== localMachineId) {
+    throw new Error(
+      'Standalone CLI history access for encrypted Roost requires a session owned by this machine.'
+    );
+  }
+}
+
 export function createCommandSessionHistoryFactory(
   getManager: () => LoroDocumentManager,
   auth: AuthContext,
@@ -580,11 +591,7 @@ export function createCommandSessionHistoryFactory(
     if (!meta?.machineId || meta.id !== doc.sessionId)
       throw new Error('Session history owner is unavailable');
     if (manager.isEncryptedWorkspace()) {
-      if (meta.machineId !== auth.machineId) {
-        throw new Error(
-          'Standalone CLI history access for encrypted Roost requires a session owned by this machine.'
-        );
-      }
+      assertStandaloneEncryptedRoostOwner(meta.machineId, auth.machineId);
       if (!doc.encryptedRepositoryDirectory) {
         throw new Error('The local encrypted Roost store is unavailable.');
       }
@@ -786,8 +793,11 @@ export async function withWorkspaceManager<T>(
                 genesisHash: workspace.genesisHash ?? '',
                 cloud: createCloudE2eePort({ token: commandAuth.token, authBaseUrl, logger }),
                 onUnavailable: () => logger.debug('e2ee_background_unavailable'),
-                onRemoved: async () => {
-                  await (await removalOwner)?.cleanUp();
+                onRemoved: async (_reason, recorded) => {
+                  const owner = await removalOwner;
+                  if (!owner) return;
+                  if (recorded) await owner.drainForEncryptedRemoval(() => owner.cleanUp());
+                  else await owner.cleanUp();
                 },
               })
               .catch((error: unknown) => {

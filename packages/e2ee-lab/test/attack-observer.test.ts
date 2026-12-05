@@ -51,7 +51,7 @@ it('measures real backend bytes, refused signed control/content and the actual b
               return yield* sealDocument({
                 scope: scope(epoch),
                 documentKey: key,
-                signer,
+                signer: signer.ledgerSigner,
                 ledger: f.ledger,
                 plaintext,
               });
@@ -78,12 +78,12 @@ it('measures real backend bytes, refused signed control/content and the actual b
             });
           const revoked = yield* signLedgerRecord(
             ok(
-              prepareLedgerCommand(f.view(), f.owner.publicKey, {
+              prepareLedgerCommand(f.view(), f.owner.deviceId, {
                 _tag: 'RevokeDevice',
-                target: f.peer.publicKey,
+                target: f.peer.deviceId,
               })
             ),
-            f.owner
+            f.owner.ledgerSigner
           );
           yield* publish(revoked);
           const packet = ok(
@@ -92,11 +92,13 @@ it('measures real backend bytes, refused signed control/content and the actual b
           const body = ok(
             encodeCbor([
               f.point().head.toBytes(),
-              f.owner.publicKey.toBytes(),
+              f.owner.deviceId.toBytes(),
               [7, 1, ok(commitEpochKey(f.genesis, 1, key1)).toBytes(), packet],
             ])
           );
-          yield* publish(yield* signLedgerRecord(ok(prepareLedgerRecord(f.view(), body)), f.owner));
+          yield* publish(
+            yield* signLedgerRecord(ok(prepareLedgerRecord(f.view(), body)), f.owner.ledgerSigner)
+          );
           const fresh = yield* seal(f.owner, 1, newText);
           const client = yield* openLabExistingWorkspace(f.input('owner', 'create'));
           const contentSdk = new StreamsClient({
@@ -201,7 +203,7 @@ it('measures real backend bytes, refused signed control/content and the actual b
             laterSamples: 1,
             laterOpened: 0,
           });
-          expect(measured.fingerprint.related.ledgerRecords).toBe(4);
+          expect(measured.fingerprint.related.ledgerRecords).toBe(5);
           expect((yield* client.control.current()).view.head.equals(f.point().head)).toBe(true);
           const wrongReasonProbes = [
             // The claimed original was already unauthorized: this does not

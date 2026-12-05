@@ -9,6 +9,7 @@ import {
   getSessionRoomId,
   isLoroRepoDocDeleted,
   isScheduleImportFenced,
+  isWorkspaceServicePrincipalForWorkspace,
   ScheduledMessageSchema,
   scheduleDefinitionFingerprint,
   scheduleRegistryKeys,
@@ -26,7 +27,8 @@ import {
   hasPendingUserTurnActivation,
 } from '@lody/shared';
 import type { AuthContext } from '../command-runtime';
-import type { WorkspaceSummary } from '../workspace';
+import { canUseMachineForCliToken, type WorkspaceSummary } from '../workspace';
+import type { TonboHoldHandle } from '../tonbo-hold';
 import type { LoroDocumentManager } from '../loro/doc';
 import type { Logger } from '@/utils/logger';
 import { createSessionBackend } from '@/session/session-backend';
@@ -57,6 +59,7 @@ import { isQuotaReservationCandidate } from './quota-reservation';
 // Ticks plan Schedules serially, so this wait delays every other Schedule. A
 // timeout blocks only this definition until the next tick retries it.
 const DEFINITION_SYNC_TIMEOUT_MS = 8_000;
+export const SCHEDULE_DUE_SOON_WINDOW_MS = 90_000;
 
 export type ScheduleWorkspaceHandle = {
   evaluate: () => Promise<void>;
@@ -68,7 +71,12 @@ export async function createScheduleWorkspace(args: {
   workspace: WorkspaceSummary;
   auth: AuthContext;
   localOnly: boolean;
+  isEncryptedWorkspace?: boolean;
+  tonboHold?: TonboHoldHandle;
+  now?: () => number;
+  storeFilename?: string;
   authorize?: (request: ScheduleAuthorizationRequest) => Promise<boolean>;
+  authorizeMember?: (request: { ownerId: string; localProjectId?: string }) => Promise<boolean>;
   logger: Logger;
   /** Run completion: the chat's own Turns plus delegated Operations it still awaits. */
   hasSessionWork: (sessionId: SessionId) => boolean;
@@ -86,11 +94,22 @@ export async function createScheduleWorkspace(args: {
   const { manager, workspace, auth } = args;
   const workspaceId = workspace.id as WorkspaceId;
   const repository = new ScheduleRepository(manager.repo, workspaceId);
-  const store = new ScheduleStore<PreparedSessionInput>();
+  const store = new ScheduleStore<PreparedSessionInput>(args.storeFilename);
   const registry = await manager.repo.openFlockDoc(getScheduleRegistryFlockDocId(workspaceId));
   const subscriptions: RepoRoomSubscription[] = [];
   const cleanups: (() => void)[] = [];
+  const isPlaintextWorkspace =
+    (workspace.contentMode === undefined || workspace.contentMode === 'plaintext') &&
+    workspace.genesisHash === undefined &&
+    args.isEncryptedWorkspace !== true;
+  const isManagedCloudMachine =
+    !args.localOnly &&
+    isPlaintextWorkspace &&
+    isWorkspaceServicePrincipalForWorkspace(auth.userId, workspaceId);
+
   let disposed = false;
+  let dueSoonInPass = false;
+  const clock = args.now ?? getServerNow;
   let cloudGate: ReturnType<typeof createScheduleSyncGate> | undefined;
   const isReady = () => args.localOnly || cloudGate?.isReady() === true;
   const disabled = process.env.LODY_SCHEDULES_DISABLED === '1';
@@ -141,7 +160,7 @@ export async function createScheduleWorkspace(args: {
           : isLoroRepoDocDeleted(sessionRecord)
             ? { kind: 'deleted' }
             : { kind: 'present', meta: sessionRecord.meta as SessionMeta },
-        userId: auth.userId,
+        userId: isManagedCloudMachine ? run.definition.ownerId : auth.userId,
         machineId: auth.machineId,
         agentConfigId: agent.agentConfigId,
       });
@@ -164,11 +183,25 @@ export async function createScheduleWorkspace(args: {
     machineId: auth.machineId,
     userId: auth.userId,
     store,
-    now: getServerNow,
+    now: clock,
     disabled: () => disabled || disposed,
     ready: isReady,
-    encrypted: workspace.contentMode === 'e2ee',
+    encrypted: !isPlaintextWorkspace,
+    managedCloudMachine: isManagedCloudMachine,
     authorize: args.authorize,
+    authorizeMember: isManagedCloudMachine
+      ? (args.authorizeMember ??
+        (async ({ ownerId, localProjectId }) => {
+          const verdict = await canUseMachineForCliToken({
+            token: auth.token,
+            workspaceId,
+            machineId: auth.machineId,
+            requesterUserId: ownerId,
+            ...(localProjectId ? { localProjectId } : {}),
+          });
+          return verdict.allowed;
+        }))
+      : undefined,
     list: () => repository.list(),
     importFenced: async (row) =>
       isScheduleImportFenced(
@@ -204,6 +237,7 @@ export async function createScheduleWorkspace(args: {
         message: run.message,
         localOnly: args.localOnly,
       });
+      const expectedSessionOwnerId = isManagedCloudMachine ? run.definition.ownerId : auth.userId;
       let prepared: PreparedSessionInput;
       try {
         prepared = await prepareSessionInput(
@@ -219,6 +253,7 @@ export async function createScheduleWorkspace(args: {
               title: run.definition.title,
               project: run.definition.project,
             }),
+            sessionOwnerUserId: expectedSessionOwnerId,
             ...(run.message
               ? {
                   agentRoleId: run.message.agentRoleId ?? undefined,
@@ -239,6 +274,13 @@ export async function createScheduleWorkspace(args: {
       } catch (error) {
         throw mapSchedulePrepareError(error);
       }
+      if (isManagedCloudMachine && expectedSessionOwnerId !== auth.userId) {
+        prepared.userTurn = {
+          ...prepared.userTurn,
+          userId: expectedSessionOwnerId,
+          author: { v: 1, kind: 'human', userId: expectedSessionOwnerId },
+        };
+      }
       if (run.message) {
         const inputBlocks = run.message.inputBlocks;
         if (
@@ -254,7 +296,10 @@ export async function createScheduleWorkspace(args: {
           ScheduledMessageSchema.parse({ ...run.message, inputBlocks })
         );
       }
-      if (prepared.meta.machineId !== run.machineId || prepared.meta.userId !== auth.userId)
+      if (
+        prepared.meta.machineId !== run.machineId ||
+        prepared.meta.userId !== expectedSessionOwnerId
+      )
         throw new Error('Schedule target ownership changed');
       prepared.meta.scheduleId = run.scheduleId;
       prepared.userTurn.scheduleRun = {
@@ -335,6 +380,12 @@ export async function createScheduleWorkspace(args: {
             : undefined),
       };
       if (
+        next.nextScheduledAt !== undefined &&
+        next.nextScheduledAt <= clock() + SCHEDULE_DUE_SOON_WINDOW_MS
+      ) {
+        dueSoonInPass = true;
+      }
+      if (
         prior.success &&
         canonicalScheduleJson({ ...prior.data, updatedAt: 0 }) ===
           canonicalScheduleJson({ ...next, updatedAt: 0 })
@@ -354,7 +405,7 @@ export async function createScheduleWorkspace(args: {
           activationId: run?.activationId,
           attempt: run?.attempts,
           scheduledFor: run?.scheduledFor ?? event.scheduledFor,
-          latencyMs: run ? Math.max(0, getServerNow() - run.scheduledFor) : undefined,
+          latencyMs: run ? Math.max(0, clock() - run.scheduledFor) : undefined,
         })}`
       );
     },
@@ -366,12 +417,15 @@ export async function createScheduleWorkspace(args: {
 
   const pass = async (): Promise<void> => {
     if (disposed) return;
+    dueSoonInPass = false;
     if (isReady() && !disabled) {
+      const currentNow = clock();
       try {
         await repository.pruneExpiredMessages({
-          now: getServerNow(),
+          now: currentNow,
           ownerId: auth.userId,
           machineId: auth.machineId,
+          includeAllMachineOwners: isManagedCloudMachine,
         });
       } catch {
         args.logger.warn('[schedules] retention sweep failed; will retry');
@@ -390,20 +444,21 @@ export async function createScheduleWorkspace(args: {
           entry.key.length !== 3 ||
           entry.key[1] !== request.scheduleId ||
           entry.key[2] !== request.manualRunId ||
-          request.actorId !== auth.userId ||
           !/^[a-zA-Z0-9_-]{1,50}$/.test(request.manualRunId) ||
           !Number.isFinite(request.requestedAt) ||
-          request.requestedAt > getServerNow()
+          request.requestedAt > currentNow
         )
           continue;
         const row = rows.find(
           (r) =>
             r.scheduleId === request.scheduleId &&
-            r.ownerId === auth.userId &&
             r.machineId === auth.machineId &&
-            r.activationId === request.activationId
+            r.activationId === request.activationId &&
+            (isManagedCloudMachine
+              ? r.ownerId.length > 0 && request.actorId === r.ownerId
+              : r.ownerId === auth.userId && request.actorId === auth.userId)
         );
-        if (!row || getServerNow() - request.requestedAt > 24 * 60 * 60 * 1000) continue;
+        if (!row || currentNow - request.requestedAt > 24 * 60 * 60 * 1000) continue;
         const document = await repository.read(request.scheduleId);
         if (document && scheduleDefinitionFingerprint(document) === row.definitionFingerprint)
           store.planManual(
@@ -416,6 +471,9 @@ export async function createScheduleWorkspace(args: {
       }
     }
     await engine.evaluate();
+    if (dueSoonInPass && !disposed) {
+      args.tonboHold?.markActivity('schedule-due-soon');
+    }
   };
   let evaluating: Promise<void> | undefined;
   let dirty = false;

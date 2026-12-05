@@ -1,16 +1,23 @@
-import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Cause, Deferred, Effect, Exit, Fiber, Result } from 'effect';
 import * as P from '@lody/e2ee-core/protocol';
 import { makeRealtimeContentBinding } from '@lody/e2ee-core/adapters/loro-streams';
 import * as Crypto from '../src/internal/crypto/content';
+import { contentSignatureInput } from '../src/internal/foundation/content-format';
 import { copyEpochKeyBytes, disposeEpochKey } from '../src/internal/foundation/epoch-key';
 import { envelopeFixture } from './keys/fixture';
-import vector from './realtime-content-vector.json';
+import { testDevice, type TestDevice } from './ledger-devices';
 
 const read = <A, E>(value: Result.Result<A, E>): A => Result.getOrThrow(value);
 const bytes = (value: string) => new Uint8Array(Buffer.from(value, 'hex'));
 const hex = (value: Uint8Array) => Buffer.from(value).toString('hex');
+const vector = {
+  genesis: '11'.repeat(32),
+  epoch: 16909060,
+  resource: 'realtime-target-a',
+  epochKey: '07'.repeat(32),
+  plaintext: hex(new TextEncoder().encode('synthetic realtime content v1')),
+};
 const scope: P.DocumentScope = {
   genesis: vector.genesis,
   epoch: vector.epoch,
@@ -21,29 +28,18 @@ const pairs = [
   ['rpc-request', P.sealRpcRequestContent, P.openRpcRequestContent],
   ['rpc-response', P.sealRpcResponseContent, P.openRpcResponseContent],
 ] as const;
-function identity(seed = vector.seed) {
-  const privateKey = createPrivateKey({
-    key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), bytes(seed)]),
-    format: 'der',
-    type: 'pkcs8',
-  });
-  const publicKey = read(
-    P.Bytes.signingPublicKey(
-      createPublicKey(privateKey).export({ format: 'der', type: 'spki' }).subarray(-32)
-    )
-  );
-  const signBytes = (message: Uint8Array) => new Uint8Array(sign(null, message, privateKey));
-  const signer: P.DeviceSigner = {
-    publicKey,
-    sign: (message) => Effect.sync(() => read(P.Bytes.signature(signBytes(message)))),
-  };
-  return { privateKey, publicKey, signBytes, signer };
-}
+const owner = testDevice(31),
+  attacker = testDevice(42);
+const ownerId = hex(owner.deviceId.toBytes());
+const expectedOf = (device: TestDevice) => ({
+  deviceId: hex(device.deviceId.toBytes()),
+  signingPublicKey: device.bundle.signingPublicKey,
+});
 function fixture() {
   return {
     scope: { ...scope },
     epochKey: read(P.Bytes.epochKey(bytes(vector.epochKey))),
-    signer: identity().signer,
+    signer: owner.ledgerSigner,
     plaintext: bytes(vector.plaintext),
     additionalData: new Uint8Array([1, 2, 3]),
   };
@@ -51,10 +47,22 @@ function fixture() {
 const openInput = (input: ReturnType<typeof fixture>, frame: Uint8Array) => ({
   scope: input.scope,
   epochKey: input.epochKey,
-  expectedSigner: input.signer.publicKey,
+  expectedSigner: expectedOf(owner),
   frame,
   additionalData: input.additionalData,
 });
+const run = <A, E>(effect: Effect.Effect<A, E>) => Effect.runPromise(Effect.result(effect));
+/** Re-sign `unsigned` with the owner's real device key for another context. */
+function resign(
+  context: P.DocumentScope,
+  purpose: P.ContentPurpose,
+  frame: Uint8Array,
+  additionalData: Uint8Array
+) {
+  const unsigned = frame.subarray(0, -96);
+  const input = read(contentSignatureInput({ ...context, purpose }, unsigned, additionalData));
+  return new Uint8Array([...unsigned, ...owner.device(input.domain, input.encoding)]);
+}
 function code(value: Result.Result<unknown, { readonly code: string }>) {
   expect(Result.isFailure(value)).toBe(true);
   return Result.isFailure(value) ? value.failure.code : undefined;
@@ -65,25 +73,6 @@ afterEach(() => {
 });
 
 describe('purpose-specific opaque realtime content', () => {
-  it.each(vector.cases)(
-    'matches independent Python HMAC + libsodium full-frame vector: $purpose / $binding',
-    async (test) => {
-      const pair = pairs.find(([purpose]) => purpose === test.purpose)!;
-      const input = { ...fixture(), additionalData: bytes(test.binding) };
-      vi.spyOn(globalThis.crypto, 'getRandomValues').mockImplementation((out) => {
-        (out as Uint8Array).set(bytes(vector.nonce));
-        return out;
-      });
-      const frame = await Effect.runPromise(pair[1](input));
-      expect(hex(frame)).toBe(test.frame);
-      const plaintext = read(pair[2](openInput(input, bytes(test.frame))));
-      expect(hex(plaintext)).toBe(vector.plaintext);
-      plaintext.fill(0);
-      expect(hex(input.plaintext)).toBe(vector.plaintext);
-      expect(hex(copyEpochKeyBytes(input.epochKey))).toBe(vector.epochKey);
-    }
-  );
-
   it.each(pairs)(
     'isolates %s from purpose, genesis, epoch, resource, binding and other valid signers',
     async (_, seal, open) => {
@@ -91,53 +80,60 @@ describe('purpose-specific opaque realtime content', () => {
       const frame = await Effect.runPromise(seal(input));
       const original = openInput(input, frame);
       for (const [, , otherOpen] of pairs) {
-        if (otherOpen !== open) expect(Result.isFailure(otherOpen(original))).toBe(true);
+        if (otherOpen !== open) expect(Result.isFailure(await run(otherOpen(original)))).toBe(true);
       }
       for (const replacement of [
         { genesis: '22'.repeat(32) },
         { epoch: scope.epoch + 1 },
         { resource: 'realtime-target-b' },
       ]) {
-        expect(Result.isFailure(open({ ...original, scope: { ...scope, ...replacement } }))).toBe(
-          true
-        );
+        expect(
+          Result.isFailure(await run(open({ ...original, scope: { ...scope, ...replacement } })))
+        ).toBe(true);
       }
       expect(
-        Result.isFailure(open({ ...original, additionalData: new Uint8Array([1, 2, 4]) }))
+        Result.isFailure(
+          await run(open({ ...original, additionalData: new Uint8Array([1, 2, 4]) }))
+        )
       ).toBe(true);
-      const attacker = identity('42'.repeat(32));
-      const attackerFrame = await Effect.runPromise(seal({ ...input, signer: attacker.signer }));
-      expect(code(open({ ...original, frame: attackerFrame }))).toBe('content-signer-mismatch');
-      expect(code(open({ ...original, expectedSigner: attacker.publicKey }))).toBe(
+      const attackerFrame = await Effect.runPromise(
+        seal({ ...input, signer: attacker.ledgerSigner })
+      );
+      expect(code(await run(open({ ...original, frame: attackerFrame })))).toBe(
         'content-signer-mismatch'
       );
+      expect(code(await run(open({ ...original, expectedSigner: expectedOf(attacker) })))).toBe(
+        'content-signer-mismatch'
+      );
+      expect(
+        code(
+          await run(
+            open({
+              ...original,
+              expectedSigner: {
+                deviceId: ownerId,
+                signingPublicKey: attacker.bundle.signingPublicKey,
+              },
+            })
+          )
+        )
+      ).toBe('bad-content-signature');
       const damaged = frame.slice();
       damaged[damaged.length - 1]! ^= 1;
       // Signature validation precedes even trying the invalid epoch-key capability.
       disposeEpochKey(input.epochKey);
-      expect(code(open({ ...original, frame: damaged }))).toBe('bad-content-signature');
+      expect(code(await run(open({ ...original, frame: damaged })))).toBe('bad-content-signature');
     }
   );
 
   it.each(pairs)(
     'rejects valid re-signing of %s ciphertext under another context at AEAD',
     async (purpose, seal, open) => {
-      const input = fixture(),
-        id = identity();
+      const input = fixture();
       const frame = await Effect.runPromise(seal(input));
       const changedScope = { ...scope, resource: 'realtime-target-b' };
-      const unsigned = frame.subarray(0, -64);
-      const rebound = new Uint8Array(
-        Buffer.concat([
-          unsigned,
-          id.signBytes(
-            read(
-              P.contentSigningBytes({ ...changedScope, purpose }, unsigned, input.additionalData)
-            )
-          ),
-        ])
-      );
-      expect(code(open({ ...openInput(input, rebound), scope: changedScope }))).toBe(
+      const rebound = resign(changedScope, purpose, frame, input.additionalData);
+      expect(code(await run(open({ ...openInput(input, rebound), scope: changedScope })))).toBe(
         'content-authentication-failed'
       );
     }
@@ -158,7 +154,7 @@ describe('purpose-specific opaque realtime content', () => {
           P.sealDocument({
             scope: wrongScope,
             documentKey: invalidKey,
-            signer: f.owner.signer,
+            signer: f.owner.ledgerSigner,
             plaintext: new Uint8Array([1]),
             ledger: () => Effect.succeed(f.view()),
           })
@@ -168,7 +164,7 @@ describe('purpose-specific opaque realtime content', () => {
       // Authenticate with a genuine ledger; the wrong purpose is rejected before AEAD.
       const input = { ...fixture(), scope: wrongScope };
       const frame = await Effect.runPromise(pairs.find(([p]) => p === purpose)![1](input));
-      expect(code(P.authenticateDocument(f.view(), wrongScope, frame))).toBe(
+      expect(code(await run(P.authenticateDocument(f.view(), wrongScope, frame)))).toBe(
         'invalid-document-purpose'
       );
     }
@@ -182,23 +178,19 @@ describe('purpose-specific opaque realtime content', () => {
       additionalData: input.additionalData.slice(),
     };
     const epochKey = input.epochKey;
-    const id = identity();
     await Effect.runPromise(
       Effect.gen(function* () {
         const entered = yield* Deferred.make<void>(),
           release = yield* Deferred.make<void>();
         let called = false;
-        const signer: {
-          publicKey: P.Bytes.SigningPublicKey;
-          sign: (message: Uint8Array) => Effect.Effect<P.Bytes.Signature, P.ContentError>;
-        } = {
-          publicKey: id.publicKey,
-          sign: (message: Uint8Array) =>
+        const signer: { -readonly [K in keyof P.DeviceKeySigner]: P.DeviceKeySigner[K] } = {
+          ...owner.ledgerSigner,
+          signDevice: (domain: Uint8Array, encoding: Uint8Array) =>
             Effect.gen(function* () {
               called = true;
               yield* Deferred.succeed(entered, undefined);
               yield* Deferred.await(release);
-              return read(P.Bytes.signature(id.signBytes(message)));
+              return new Uint8Array(owner.device(domain, encoding));
             }),
         };
         input.signer = signer;
@@ -209,12 +201,12 @@ describe('purpose-specific opaque realtime content', () => {
         input.scope.resource = 'changed';
         input.plaintext.fill(99);
         input.additionalData.fill(99);
-        signer.publicKey = identity('42'.repeat(32)).publicKey;
-        signer.sign = () => Effect.fail(new P.ContentError({ code: 'replacement' }));
+        signer.deviceId = attacker.ledgerSigner.deviceId;
+        signer.signDevice = () => Effect.fail(new P.ContentError({ code: 'replacement' }));
         input.epochKey = {} as P.Bytes.EpochKey;
         yield* Deferred.succeed(release, undefined);
         const frame = yield* Fiber.join(fiber);
-        expect(hex(read(P.openRpcRequestContent({ ...original, epochKey, frame })))).toBe(
+        expect(hex(yield* P.openRpcRequestContent({ ...original, epochKey, frame }))).toBe(
           vector.plaintext
         );
       })
@@ -278,7 +270,7 @@ describe('purpose-specific opaque realtime content', () => {
       if (shouldFail)
         input.signer = {
           ...input.signer,
-          sign: () => Effect.fail(new P.ContentError({ code: 'synthetic-sign-failure' })),
+          signDevice: () => Effect.fail(new P.ContentError({ code: 'synthetic-sign-failure' })),
         };
       const result = await Effect.runPromise(Effect.result(P.sealRpcRequestContent(input)));
       expect(Result.isFailure(result)).toBe(shouldFail);
@@ -290,7 +282,7 @@ describe('purpose-specific opaque realtime content', () => {
           code(
             Crypto.sealContentAead(
               key,
-              { ...scope, purpose: 'rpc-request', docEpoch: 0, device: vector.publicKey },
+              { ...scope, purpose: 'rpc-request', docEpoch: 0, signerDeviceId: ownerId },
               new NativeBytes()
             )
           )
@@ -305,7 +297,6 @@ describe('purpose-specific opaque realtime content', () => {
   it('releases open leaves after success and AEAD failure, and does not derive before signature verification', async () => {
     const input = fixture();
     const frame = await Effect.runPromise(P.sealRpcResponseContent(input));
-    const id = identity();
     const derived: Crypto.ContentKey[] = [];
     const realDerive = Crypto.deriveContentKey;
     vi.spyOn(Crypto, 'deriveContentKey').mockImplementation((...args) => {
@@ -313,36 +304,28 @@ describe('purpose-specific opaque realtime content', () => {
       if (Result.isSuccess(result)) derived.push(result.success);
       return result;
     });
-    expect(hex(read(P.openRpcResponseContent(openInput(input, frame))))).toBe(vector.plaintext);
-    const changedScope = { ...scope, resource: 'realtime-target-b' };
-    const unsigned = frame.subarray(0, -64);
-    const rebound = new Uint8Array(
-      Buffer.concat([
-        unsigned,
-        id.signBytes(
-          read(
-            P.contentSigningBytes(
-              { ...changedScope, purpose: 'rpc-response' },
-              unsigned,
-              input.additionalData
-            )
-          )
-        ),
-      ])
+    expect(hex(read(await run(P.openRpcResponseContent(openInput(input, frame)))))).toBe(
+      vector.plaintext
     );
+    const changedScope = { ...scope, resource: 'realtime-target-b' };
+    const rebound = resign(changedScope, 'rpc-response', frame, input.additionalData);
     expect(
-      code(P.openRpcResponseContent({ ...openInput(input, rebound), scope: changedScope }))
+      code(
+        await run(P.openRpcResponseContent({ ...openInput(input, rebound), scope: changedScope }))
+      )
     ).toBe('content-authentication-failed');
     const damaged = frame.slice();
     damaged[damaged.length - 1]! ^= 1;
-    expect(code(P.openRpcResponseContent(openInput(input, damaged)))).toBe('bad-content-signature');
+    expect(code(await run(P.openRpcResponseContent(openInput(input, damaged))))).toBe(
+      'bad-content-signature'
+    );
     expect(derived.length).toBe(2);
     for (const key of derived)
       expect(
         code(
           Crypto.sealContentAead(
             key,
-            { ...scope, purpose: 'rpc-response', docEpoch: 0, device: vector.publicKey },
+            { ...scope, purpose: 'rpc-response', docEpoch: 0, signerDeviceId: ownerId },
             new Uint8Array()
           )
         )
@@ -383,28 +366,21 @@ describe('purpose-specific opaque realtime content', () => {
       code(
         Crypto.sealContentAead(
           derived[0]!,
-          { ...scope, purpose: 'presence', docEpoch: 0, device: vector.publicKey },
+          { ...scope, purpose: 'presence', docEpoch: 0, signerDeviceId: ownerId },
           new NativeBytes()
         )
       )
     ).toBe('invalid-content-key');
     random.mockRestore();
     const frame = await Effect.runPromise(P.sealPresenceContent(input));
-    expect(hex(read(P.openPresenceContent(openInput(input, frame))))).toBe(vector.plaintext);
+    expect(hex(read(await run(P.openPresenceContent(openInput(input, frame)))))).toBe(
+      vector.plaintext
+    );
     expect(hex(input.plaintext)).toBe(vector.plaintext);
   });
 
   it('awaits non-cancellable native signing completion on interruption and then releases its derived leaf', async () => {
-    const input = fixture(),
-      id = identity();
-    const nativePrivateKey = await globalThis.crypto.subtle.importKey(
-      'pkcs8',
-      new Uint8Array(id.privateKey.export({ format: 'der', type: 'pkcs8' })),
-      'Ed25519',
-      false,
-      ['sign']
-    );
-    input.signer = read(P.nativeDeviceSigner(id.publicKey, nativePrivateKey));
+    const input = fixture();
     const derived: Crypto.ContentKey[] = [];
     const realDerive = Crypto.deriveContentKey;
     vi.spyOn(Crypto, 'deriveContentKey').mockImplementation((...args) => {
@@ -412,34 +388,36 @@ describe('purpose-specific opaque realtime content', () => {
       if (Result.isSuccess(result)) derived.push(result.success);
       return result;
     });
-    let scratch: Uint8Array | undefined;
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
+          input.signer = yield* P.makeDeviceKeySigner({
+            signatureSeed: new Uint8Array(32).fill(owner.seed),
+            encryptionPublicKey: owner.encryptionPublicKey.toBytes(),
+            transportPublicKey: owner.raw,
+          });
+          const nativeSign = globalThis.crypto.subtle.sign.bind(globalThis.crypto.subtle);
           const entered = yield* Deferred.make<void>(),
             release = yield* Deferred.make<void>();
           vi.spyOn(globalThis.crypto.subtle, 'sign').mockImplementation(
-            async (_algorithm, _key, message) => {
-              scratch = message as Uint8Array;
+            async (algorithm, key, message) => {
               Deferred.doneUnsafe(entered, Effect.void);
               await Effect.runPromise(Deferred.await(release));
-              return id.signBytes(scratch).buffer as ArrayBuffer;
+              return nativeSign(algorithm, key, message);
             }
           );
           const fiber = yield* Effect.forkChild(P.sealRpcResponseContent(input));
           yield* Deferred.await(entered);
           fiber.interruptUnsafe();
           expect(fiber.pollUnsafe()).toBeUndefined();
-          expect(scratch!.some((n) => n !== 0)).toBe(true);
           yield* Deferred.succeed(release, undefined);
           const exit = yield* Fiber.await(fiber);
           expect(Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)).toBe(true);
-          expect(scratch!.every((n) => n === 0)).toBe(true);
           expect(
             code(
               Crypto.sealContentAead(
                 derived[0]!,
-                { ...scope, purpose: 'rpc-response', docEpoch: 0, device: vector.publicKey },
+                { ...scope, purpose: 'rpc-response', docEpoch: 0, signerDeviceId: ownerId },
                 new Uint8Array()
               )
             )
@@ -450,13 +428,73 @@ describe('purpose-specific opaque realtime content', () => {
     );
   });
 
+  it('refuses to seal RPC frames with a signer whose key is not the one the ledger registered for its deviceId', async () => {
+    const f = envelopeFixture(1);
+    const impostor = f.phone.ledgerSigner;
+    const forged: P.DeviceKeySigner = Object.freeze({
+      ...impostor,
+      deviceId: f.owner.ledgerSigner.deviceId,
+      signDevice: impostor.signDevice.bind(impostor),
+      signControl: impostor.signControl.bind(impostor),
+    });
+    const sealed = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const binding = yield* makeRealtimeContentBinding({
+            genesis: f.context.genesis,
+            resource: 'rpc:target',
+            signer: forged,
+            ledger: f.ledger,
+            readEpochKey: () =>
+              Effect.sync(() => read(P.Bytes.epochKey(copyEpochKeyBytes(f.secret)))),
+          });
+          return yield* Effect.result(binding.sealRequest(new Uint8Array([1, 2, 3])));
+        })
+      )
+    );
+    expect(Result.isFailure(sealed)).toBe(true);
+  });
+
+  it('seals RPC frames under the signer deviceId captured at binding creation, not re-read across awaits', async () => {
+    const f = envelopeFixture(1);
+    const owner = f.owner.ledgerSigner;
+    const deviceId = new Uint8Array(owner.deviceId);
+    const borrowed: P.DeviceKeySigner = Object.freeze({
+      ...owner,
+      deviceId,
+      signDevice: owner.signDevice.bind(owner),
+      signControl: owner.signControl.bind(owner),
+    });
+    const frame = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const binding = yield* makeRealtimeContentBinding({
+            genesis: f.context.genesis,
+            resource: 'rpc:target',
+            signer: borrowed,
+            ledger: f.ledger,
+            readEpochKey: () =>
+              Effect.sync(() => {
+                deviceId.set(f.phone.deviceId.toBytes());
+                return read(P.Bytes.epochKey(copyEpochKeyBytes(f.secret)));
+              }),
+          });
+          return yield* binding.sealRequest(new Uint8Array([1, 2, 3]));
+        })
+      )
+    );
+    expect(read(P.inspectContentFrame(frame, 'rpc-request')).signerDeviceId).toBe(
+      hex(f.owner.deviceId.toBytes())
+    );
+  });
+
   it('distinguishes active-device epoch-mismatch from revoked-device unauthorized in realtime binding', async () => {
     const f = envelopeFixture(1);
     const epochKeys = new Map<number, Uint8Array>([
       [0, copyEpochKeyBytes(f.secret)],
       [1, new Uint8Array(32).fill(0x77)],
     ]);
-    const makeBinding = (signer: P.DeviceSigner) =>
+    const makeBinding = (signer: P.DeviceKeySigner) =>
       makeRealtimeContentBinding({
         genesis: f.context.genesis,
         resource: 'rpc:target',
@@ -474,8 +512,8 @@ describe('purpose-specific opaque realtime content', () => {
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
-          const ownerBinding = yield* makeBinding(f.owner.signer);
-          const phoneBinding = yield* makeBinding(f.phone.signer);
+          const ownerBinding = yield* makeBinding(f.owner.ledgerSigner);
+          const phoneBinding = yield* makeBinding(f.phone.ledgerSigner);
           const epoch0Req = yield* ownerBinding.sealRequest(new Uint8Array([1, 2, 3]));
           const epoch0Res = yield* phoneBinding.sealResponse(new Uint8Array([4, 5, 6]), 0);
 
@@ -489,11 +527,13 @@ describe('purpose-specific opaque realtime content', () => {
           ).toBe('epoch-mismatch');
           expect(
             failureCode(
-              yield* Effect.result(ownerBinding.openResponse(epoch0Res, hex(f.phone.raw), 1))
+              yield* Effect.result(
+                ownerBinding.openResponse(epoch0Res, hex(f.phone.deviceId.toBytes()), 1)
+              )
             )
           ).toBe('epoch-mismatch');
 
-          f.append([5, f.phone.raw]);
+          f.append([5, f.phone.deviceId.toBytes()]);
           expect(
             failureCode(yield* Effect.result(phoneBinding.sealRequest(new Uint8Array([8]))))
           ).toBe('unauthorized');
@@ -502,7 +542,9 @@ describe('purpose-specific opaque realtime content', () => {
           ).toBe('unauthorized');
           expect(
             failureCode(
-              yield* Effect.result(ownerBinding.openResponse(epoch0Res, hex(f.phone.raw), 1))
+              yield* Effect.result(
+                ownerBinding.openResponse(epoch0Res, hex(f.phone.deviceId.toBytes()), 1)
+              )
             )
           ).toBe('unauthorized');
         })

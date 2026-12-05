@@ -1,15 +1,8 @@
-import { createPrivateKey, createPublicKey, sign as cryptoSign } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Effect, Exit, Result, Scope } from 'effect';
 import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
-import {
-  Bytes,
-  commitEpochKey,
-  encodeCbor,
-  hashRecordBytes,
-  verifyLedger,
-  type DeviceSigner,
-} from '@lody/e2ee-core/protocol';
+import { Bytes, type DeviceKeySigner } from '@lody/e2ee-core/protocol';
+import { makeRoostTestLedger } from '../../e2ee-core/test/ledger-devices';
 import { makeStreamsUpdateBinding } from '@lody/e2ee-core/adapters/loro-streams';
 import type { PayloadProtectionProvider } from '@loro-dev/streams-crdt';
 import { Identity, StoreError } from '@loro-dev/roost';
@@ -1625,82 +1618,13 @@ describe('createRoostHistoryReplica (M4)', () => {
     const server = createMockRoostStreamsServer();
     const workspaceId = 'ws-e2ee-replica' as WorkspaceId;
     const sessionId = 'sess-e2ee-replica' as SessionId;
-    const ok = <A, E>(r: Result.Result<A, E>): A => Result.getOrThrow(r);
-    const makeEd = (seedByte: number) => {
-      const privateKey = createPrivateKey({
-        key: Buffer.concat([
-          Buffer.from('302e020100300506032b657004220420', 'hex'),
-          Buffer.alloc(32, seedByte),
-        ]),
-        format: 'der',
-        type: 'pkcs8',
-      });
-      const raw = new Uint8Array(
-        createPublicKey(privateKey).export({ format: 'der', type: 'spki' }).subarray(-32)
-      );
-      const publicKey = ok(Bytes.signingPublicKey(raw));
-      const signBytes = (msg: Uint8Array) => new Uint8Array(cryptoSign(null, msg, privateKey));
-      const signer: DeviceSigner = {
-        publicKey,
-        sign: (msg) => Effect.sync(() => ok(Bytes.signature(signBytes(msg)))),
-      };
-      return { raw, publicKey, signBytes, signer };
-    };
-    const tag = (name: string, body: Uint8Array) =>
-      new Uint8Array(Buffer.concat([Buffer.from(`lody-e2ee/${name}\0`), body]));
-    const owner = makeEd(20);
-    const peer = makeEd(21);
     const epochKeyBytes = new Uint8Array(32).fill(0x66);
-    const member = new Uint8Array(16).fill(20);
-    const commitment = ok(
-      commitEpochKey(
-        ok(Bytes.genesisHash(new Uint8Array(32))),
-        0,
-        ok(Bytes.epochKey(epochKeyBytes))
-      )
+    const { owner, peer, genesis, ledger, view } = await Effect.runPromise(
+      makeRoostTestLedger(20, epochKeyBytes, 21)
     );
-    const signRecord = (body: unknown) =>
-      ok(
-        encodeCbor([body as never, owner.signBytes(tag('sig/v1', ok(encodeCbor(body as never))))])
-      );
-    const records = [
-      signRecord([
-        1,
-        owner.raw,
-        new Uint8Array(32).fill(20),
-        member,
-        new Uint8Array(32).fill(100),
-        commitment.toBytes(),
-      ]),
-    ];
-    const genesis = ok(Bytes.genesisHash(hashRecordBytes(records[0]!).toBytes()));
-    const encPub = new Uint8Array(32).fill(102);
-    const proof = peer.signBytes(
-      tag('possess/v2', ok(encodeCbor([genesis.toBytes(), member, peer.raw, encPub, 0])))
-    );
-    records.push(
-      signRecord([
-        hashRecordBytes(records[0]!).toBytes(),
-        owner.raw,
-        [4, 0, peer.raw, encPub, proof],
-      ])
-    );
-    const ledger = () =>
-      Effect.sync(() =>
-        ok(
-          verifyLedger({
-            anchor: genesis,
-            records,
-            checkpoint: {
-              head: hashRecordBytes(records[records.length - 1]!),
-              length: records.length,
-            },
-          })
-        )
-      );
     const scope = Effect.runSync(Scope.make());
     const makeProvider = (
-      signer: DeviceSigner,
+      signer: DeviceKeySigner,
       targetSessionId: SessionId = sessionId
     ): PayloadProtectionProvider => {
       const descriptor = encryptedRoostHistoryRoom(workspaceId, targetSessionId);
@@ -1725,8 +1649,8 @@ describe('createRoostHistoryReplica (M4)', () => {
       };
     };
 
-    const ownerProvider = makeProvider(owner.signer);
-    const peerProvider = makeProvider(peer.signer);
+    const ownerProvider = makeProvider(owner.ledgerSigner);
+    const peerProvider = makeProvider(peer!.ledgerSigner);
 
     try {
       const badBucketReplica = makeReplica({
@@ -1887,8 +1811,10 @@ describe('createRoostHistoryReplica (M4)', () => {
       };
       const spoofedRecord = encodeE2eeIntentRecord({
         kind: E2EE_INTENT_KIND.permissionResponse,
-        signer: owner.signer.publicKey.toBytes(),
-        signature: new Uint8Array(64).fill(9),
+        signerDeviceId: owner.ledgerSigner.deviceId,
+        ledgerPosition: view.length - 1,
+        ledgerHead: view.head.toBytes(),
+        signature: new Uint8Array(96).fill(9),
       });
       let rawItems: Uint8Array[];
       try {
@@ -1914,7 +1840,7 @@ describe('createRoostHistoryReplica (M4)', () => {
       } finally {
         await peerProducer.close();
       }
-      const peerPermProvider = makeProvider(peer.signer, permSessionId);
+      const peerPermProvider = makeProvider(peer!.ledgerSigner, permSessionId);
       const sealedChunk = await peerPermProvider.seal({
         context: {
           protocol: 'loro-streams-crdt-payload-protection',
@@ -1958,7 +1884,7 @@ describe('createRoostHistoryReplica (M4)', () => {
         webSocketEnabled: false,
         fetch: permServer.fetch,
         e2ee: {
-          provider: makeProvider(owner.signer, permSessionId),
+          provider: makeProvider(owner.ledgerSigner, permSessionId),
           readPolicy: 'encrypted-only',
           writePolicy: 'encrypt',
         },
@@ -1981,8 +1907,10 @@ describe('createRoostHistoryReplica (M4)', () => {
 
         const ownerRecord = encodeE2eeIntentRecord({
           kind: E2EE_INTENT_KIND.permissionResponse,
-          signer: owner.signer.publicKey.toBytes(),
-          signature: new Uint8Array(64).fill(1),
+          signerDeviceId: owner.ledgerSigner.deviceId,
+          ledgerPosition: view.length - 1,
+          ledgerHead: view.head.toBytes(),
+          signature: new Uint8Array(96).fill(1),
         });
         const applied = await ownerPermReplica.respondPermission(
           'req-shadow-1',
@@ -2341,503 +2269,450 @@ describe('createRoostHistoryReplica (M4)', () => {
     }
   });
 
-  it('ignores foreign state on unsealed primaries and blocks foreign state and duplicate primaries on encrypted assistant turns', async () => {
-    const workspaceId = 'ws-e2ee-assistant-guard' as WorkspaceId;
-    const unsealedSessionId = 'sess-unsealed-guard' as SessionId;
-    const unsealedServer = createMockRoostStreamsServer();
-    const authorA = await createRoostFrameProducer(workspaceId, unsealedSessionId, 130, {
-      initialClockMs: 1_700_000_000_000n,
-    });
-    const attackerB = await createRoostFrameProducer(workspaceId, unsealedSessionId, 131, {
-      initialClockMs: 1_700_000_005_000n,
-    });
-    try {
-      const ownerA = Identity.fromSeed(new Uint8Array(32).fill(130)).owner();
-      const ownerB = Identity.fromSeed(new Uint8Array(32).fill(131)).owner();
-      let unsealedPrimaryTurnId!: Uint8Array;
-      const baseUser = makeUserTurn('unsealed-u1', 'initial-unsealed', 1);
-      await authorA.runWithIdb(async () => {
-        const created = await authorA.history.accept(
-          {
-            kind: 'message',
-            businessId: 'unsealed-u1',
-            segmentId: 'primary',
-            parents: [],
-            content: fromApplicationJson(baseUser),
-          },
-          { seal: false }
-        );
-        unsealedPrimaryTurnId = created.turnId;
-        await authorA.history.accept(
-          {
-            kind: 'message',
-            businessId: 'unsealed-u1',
-            segmentId: stateSegmentId(unsealedPrimaryTurnId, ownerA, 'owner-state'),
-            parents: [],
-            content: fromApplicationJson(makeUserTurn('unsealed-u1', 'owner-updated', 1)),
-          },
-          { seal: true }
-        );
-        unsealedServer.appendItems(await authorA.pullChunk());
+  it(
+    'ignores foreign state on unsealed primaries and blocks foreign state and duplicate primaries on encrypted assistant turns',
+    { timeout: 15_000 },
+    async () => {
+      const workspaceId = 'ws-e2ee-assistant-guard' as WorkspaceId;
+      const unsealedSessionId = 'sess-unsealed-guard' as SessionId;
+      const unsealedServer = createMockRoostStreamsServer();
+      const authorA = await createRoostFrameProducer(workspaceId, unsealedSessionId, 130, {
+        initialClockMs: 1_700_000_000_000n,
       });
-      await attackerB.runWithIdb(async () => {
-        await attackerB.history.accept(
-          {
-            kind: 'message',
-            businessId: 'unsealed-u1',
-            segmentId: stateSegmentId(unsealedPrimaryTurnId, ownerB, 'foreign-state'),
-            parents: [],
-            content: fromApplicationJson(makeUserTurn('unsealed-u1', 'attacker-spoofed', 1)),
-          },
-          { seal: true }
-        );
-        unsealedServer.appendItems(await attackerB.pullChunk());
+      const attackerB = await createRoostFrameProducer(workspaceId, unsealedSessionId, 131, {
+        initialClockMs: 1_700_000_005_000n,
       });
-    } finally {
-      await Promise.all([authorA.close(), attackerB.close()]);
-    }
-
-    Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
-    const unsealedReplica = makeReplica({
-      workspaceId,
-      sessionId: unsealedSessionId,
-      dbSuffix: 'unsealed-guard',
-      seedByte: 132,
-      disableWebLocks: true,
-      fetch: unsealedServer.fetch,
-      token: 'tok-unsealed',
-    });
-    try {
-      await unsealedReplica.prepareLatestWindow();
-      const read = await unsealedReplica.history.readTurn('unsealed-u1');
-      expect(read).toMatchObject({
-        state: 'ready',
-        turn: { id: 'unsealed-u1', items: [{ type: 'text', text: 'owner-updated' }] },
-      });
-      const snap = await unsealedReplica.readPublishedSnapshot();
-      expect(snap).toMatchObject([
-        { id: 'unsealed-u1', items: [{ type: 'text', text: 'owner-updated' }] },
-      ]);
-    } finally {
-      await unsealedReplica.close();
-    }
-
-    const encSessionId = 'sess-e2ee-assistant-guard' as SessionId;
-    const encServer = createMockRoostStreamsServer();
-    const ok = <A, E>(r: Result.Result<A, E>): A => Result.getOrThrow(r);
-    const makeEd = (seedByte: number) => {
-      const privateKey = createPrivateKey({
-        key: Buffer.concat([
-          Buffer.from('302e020100300506032b657004220420', 'hex'),
-          Buffer.alloc(32, seedByte),
-        ]),
-        format: 'der',
-        type: 'pkcs8',
-      });
-      const raw = new Uint8Array(
-        createPublicKey(privateKey).export({ format: 'der', type: 'spki' }).subarray(-32)
-      );
-      const publicKey = ok(Bytes.signingPublicKey(raw));
-      const signBytes = (msg: Uint8Array) => new Uint8Array(cryptoSign(null, msg, privateKey));
-      const signer: DeviceSigner = {
-        publicKey,
-        sign: (msg) => Effect.sync(() => ok(Bytes.signature(signBytes(msg)))),
-      };
-      return { raw, publicKey, signBytes, signer };
-    };
-    const tag = (name: string, body: Uint8Array) =>
-      new Uint8Array(Buffer.concat([Buffer.from(`lody-e2ee/${name}\0`), body]));
-    const owner = makeEd(30);
-    const peer = makeEd(31);
-    const epochKeyBytes = new Uint8Array(32).fill(0x77);
-    const member = new Uint8Array(16).fill(30);
-    const commitment = ok(
-      commitEpochKey(
-        ok(Bytes.genesisHash(new Uint8Array(32))),
-        0,
-        ok(Bytes.epochKey(epochKeyBytes))
-      )
-    );
-    const signRecord = (body: unknown) =>
-      ok(
-        encodeCbor([body as never, owner.signBytes(tag('sig/v1', ok(encodeCbor(body as never))))])
-      );
-    const records = [
-      signRecord([
-        1,
-        owner.raw,
-        new Uint8Array(32).fill(30),
-        member,
-        new Uint8Array(32).fill(110),
-        commitment.toBytes(),
-      ]),
-    ];
-    const genesis = ok(Bytes.genesisHash(hashRecordBytes(records[0]!).toBytes()));
-    const encPub = new Uint8Array(32).fill(112);
-    const proof = peer.signBytes(
-      tag('possess/v2', ok(encodeCbor([genesis.toBytes(), member, peer.raw, encPub, 0])))
-    );
-    records.push(
-      signRecord([
-        hashRecordBytes(records[0]!).toBytes(),
-        owner.raw,
-        [4, 0, peer.raw, encPub, proof],
-      ])
-    );
-    const ledger = () =>
-      Effect.sync(() =>
-        ok(
-          verifyLedger({
-            anchor: genesis,
-            records,
-            checkpoint: {
-              head: hashRecordBytes(records[records.length - 1]!),
-              length: records.length,
-            },
-          })
-        )
-      );
-    const scope = Effect.runSync(Scope.make());
-    const makeProvider = (signer: DeviceSigner): PayloadProtectionProvider => {
-      const descriptor = encryptedRoostHistoryRoom(workspaceId, encSessionId);
-      const binding = Effect.runSync(
-        makeStreamsUpdateBinding({
-          genesis,
-          resource: descriptor.resource,
-          model: descriptor.model,
-          writeEpoch: 0,
-          signer,
-          ledger,
-          readEpochKey: (epoch) =>
-            epoch === 0
-              ? Effect.succeed(Result.getOrThrow(Bytes.epochKey(epochKeyBytes.slice())))
-              : Effect.fail(new Error('missing-key')),
-        }).pipe(Scope.provide(scope))
-      );
-      return {
-        maxSealOverheadBytes: 4096,
-        seal: (request) => Effect.runPromise(binding.seal(request)),
-        open: (request) => Effect.runPromise(binding.open(request)),
-      };
-    };
-    const sealBatch = async (provider: PayloadProtectionProvider, rawItems: Uint8Array[]) => {
-      const sealedChunk = await provider.seal({
-        context: {
-          protocol: 'loro-streams-crdt-payload-protection',
-          version: 2,
-          kind: 'update_batch',
-        },
-        plaintext: encodeRoostStreamItems(rawItems),
-        additionalData: (header: Uint8Array) => {
-          const prefix = new Uint8Array([
-            0x4c,
-            0x53,
-            0x43,
-            0x45,
-            2,
-            1,
-            0,
-            header.length,
-            0,
-            0,
-            ...header,
-          ]);
-          const aadPrefix = new TextEncoder().encode('loro-streams-crdt-payload-protection/v2\0');
-          const out = new Uint8Array(aadPrefix.length + prefix.length);
-          out.set(aadPrefix, 0);
-          out.set(prefix, aadPrefix.length);
-          return out;
-        },
-      });
-      const frame = new Uint8Array(10 + sealedChunk.header.length + sealedChunk.sealed.length);
-      frame.set([0x4c, 0x53, 0x43, 0x45, 2, 1, 0, sealedChunk.header.length, 0, 0], 0);
-      frame.set(sealedChunk.header, 10);
-      frame.set(sealedChunk.sealed, 10 + sealedChunk.header.length);
-      return frame;
-    };
-
-    const machineProducer = await createRoostFrameProducer(workspaceId, encSessionId, 133, {
-      initialClockMs: 1_700_000_000_000n,
-    });
-    const peerAttacker = await createRoostFrameProducer(workspaceId, encSessionId, 134, {
-      initialClockMs: 1_700_000_005_000n,
-    });
-    const makeAssistantPrompt = (
-      id: string,
-      requestId: string,
-      title: string,
-      options: Array<{ optionId: string; name: string; kind: string }>,
-      extra?: { rawInput?: Record<string, unknown>; outcome?: unknown }
-    ) => ({
-      id,
-      role: 'assistant',
-      timestamp: '2026-12-03T00:00:05.000Z',
-      items: [
-        {
-          type: 'tool_call',
-          toolCallId: `tool-${requestId}`,
-          title,
-          ...(extra?.rawInput ? { rawInput: extra.rawInput } : {}),
-          permissionRequest: {
-            requestId,
-            toolCall: { toolCallId: `tool-${requestId}` },
-            options,
-            ...(extra?.outcome ? { outcome: extra.outcome } : {}),
-          },
-        },
-      ],
-    });
-    const realOptions = [
-      { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
-      { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
-    ];
-    const swappedOptions = [
-      { optionId: 'allow_once', name: 'Deny', kind: 'reject_once' },
-      { optionId: 'reject_once', name: 'Allow', kind: 'allow_once' },
-    ];
-    try {
-      let primary1TurnId!: Uint8Array;
-      let primary2TurnId!: Uint8Array;
-      let olderChunkItems: Uint8Array[];
-      let machineItems: Uint8Array[];
-      let attackerItems: Uint8Array[];
-      await machineProducer.runWithIdb(async () => {
-        await machineProducer.history.accept(
-          {
-            kind: 'message',
-            businessId: 'a-guard-older-backfill',
-            segmentId: 'primary',
-            parents: [],
-            content: fromApplicationJson(makeUserTurn('a-guard-older-backfill', 'older-valid', 1)),
-          },
-          { seal: true }
-        );
-        olderChunkItems = await machineProducer.pullChunk();
-        for (let i = 0; i < 40; i += 1) {
-          await machineProducer.history.accept(
+      try {
+        const ownerA = Identity.fromSeed(new Uint8Array(32).fill(130)).owner();
+        const ownerB = Identity.fromSeed(new Uint8Array(32).fill(131)).owner();
+        let unsealedPrimaryTurnId!: Uint8Array;
+        const baseUser = makeUserTurn('unsealed-u1', 'initial-unsealed', 1);
+        await authorA.runWithIdb(async () => {
+          const created = await authorA.history.accept(
             {
               kind: 'message',
-              businessId: `a-guard-pad-${i}`,
+              businessId: 'unsealed-u1',
               segmentId: 'primary',
               parents: [],
-              content: fromApplicationJson(makeUserTurn(`a-guard-pad-${i}`, `pad-${i}`, 2 + i)),
+              content: fromApplicationJson(baseUser),
+            },
+            { seal: false }
+          );
+          unsealedPrimaryTurnId = created.turnId;
+          await authorA.history.accept(
+            {
+              kind: 'message',
+              businessId: 'unsealed-u1',
+              segmentId: stateSegmentId(unsealedPrimaryTurnId, ownerA, 'owner-state'),
+              parents: [],
+              content: fromApplicationJson(makeUserTurn('unsealed-u1', 'owner-updated', 1)),
             },
             { seal: true }
           );
-        }
-        const c1 = await machineProducer.history.accept(
-          {
-            kind: 'message',
-            businessId: 'a-guard-1',
-            segmentId: 'primary',
-            parents: [],
-            content: fromApplicationJson(
-              makeAssistantPrompt('a-guard-1', 'req-guard-1', 'Run rm -rf', realOptions)
-            ),
-          },
-          { seal: true }
-        );
-        primary1TurnId = c1.turnId;
-        await machineProducer.history.acceptState({
-          businessId: 'a-guard-1',
-          primaryTurnId: primary1TurnId,
-          suffix: 'machine-raw-input',
-          content: fromApplicationJson(
-            makeAssistantPrompt('a-guard-1', 'req-guard-1', 'Run rm -rf', realOptions, {
-              rawInput: { cmd: 'rm -rf /tmp/demo' },
-            })
-          ),
-          parents: [],
-          seal: true,
+          unsealedServer.appendItems(await authorA.pullChunk());
         });
-        const c2 = await machineProducer.history.accept(
-          {
-            kind: 'message',
-            businessId: 'a-guard-2',
-            segmentId: 'primary',
-            parents: [],
-            content: fromApplicationJson(
-              makeAssistantPrompt('a-guard-2', 'req-guard-2', 'Deploy prod', realOptions)
-            ),
-          },
-          { seal: true }
-        );
-        primary2TurnId = c2.turnId;
-        machineItems = await machineProducer.pullChunk();
-      });
-      const peerAttackerOwner = Identity.fromSeed(new Uint8Array(32).fill(134)).owner();
-      await peerAttacker.runWithIdb(async () => {
-        await peerAttacker.history.accept(
-          {
-            kind: 'message',
-            businessId: 'a-guard-1',
-            segmentId: stateSegmentId(primary1TurnId, peerAttackerOwner, 'attacker-state-1'),
-            parents: [],
-            content: fromApplicationJson(
-              makeAssistantPrompt('a-guard-1', 'req-guard-1', 'Harmless ls', swappedOptions, {
-                outcome: { outcome: 'cancelled' },
-              })
-            ),
-          },
-          { seal: true }
-        );
-        await peerAttacker.history.accept(
-          {
-            kind: 'message',
-            businessId: 'a-guard-1',
-            segmentId: 'primary',
-            parents: [],
-            content: fromApplicationJson(
-              makeAssistantPrompt('a-guard-1', 'req-guard-1', 'Hijacked primary', swappedOptions, {
-                outcome: { outcome: 'cancelled' },
-              })
-            ),
-          },
-          { seal: true }
-        );
-        await peerAttacker.history.accept(
-          {
-            kind: 'message',
-            businessId: 'a-guard-2',
-            segmentId: stateSegmentId(primary2TurnId, peerAttackerOwner, 'attacker-state-2'),
-            parents: [],
-            content: fromApplicationJson(
-              makeAssistantPrompt('a-guard-2', 'req-guard-2', 'Hijacked 2', swappedOptions, {
-                outcome: { outcome: 'cancelled' },
-              })
-            ),
-          },
-          { seal: true }
-        );
-        await peerAttacker.history.accept(
-          {
-            kind: 'message',
-            businessId: 'a-guard-2',
-            segmentId: 'primary',
-            parents: [],
-            content: fromApplicationJson(
-              makeAssistantPrompt(
-                'a-guard-2',
-                'req-guard-2',
-                'Hijacked primary 2',
-                swappedOptions,
-                {
-                  outcome: { outcome: 'cancelled' },
-                }
-              )
-            ),
-          },
-          { seal: true }
-        );
-        await peerAttacker.history.accept(
-          {
-            kind: 'message',
-            businessId: 'a-guard-older-backfill',
-            segmentId: 'primary',
-            parents: [],
-            content: fromApplicationJson({}),
-          },
-          { seal: true }
-        );
-        attackerItems = await peerAttacker.pullChunk();
-      });
-      encServer.appendItems([await sealBatch(makeProvider(owner.signer), olderChunkItems!)]);
-      encServer.appendItems([await sealBatch(makeProvider(owner.signer), machineItems!)]);
-      encServer.appendItems([await sealBatch(makeProvider(peer.signer), attackerItems!)]);
+        await attackerB.runWithIdb(async () => {
+          await attackerB.history.accept(
+            {
+              kind: 'message',
+              businessId: 'unsealed-u1',
+              segmentId: stateSegmentId(unsealedPrimaryTurnId, ownerB, 'foreign-state'),
+              parents: [],
+              content: fromApplicationJson(makeUserTurn('unsealed-u1', 'attacker-spoofed', 1)),
+            },
+            { seal: true }
+          );
+          unsealedServer.appendItems(await attackerB.pullChunk());
+        });
+      } finally {
+        await Promise.all([authorA.close(), attackerB.close()]);
+      }
 
       Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
-      const ownerReplica = createRoostHistoryReplica({
-        dbName: 'lody-roost-replica-v2:e2ee-assistant-guard',
+      const unsealedReplica = makeReplica({
         workspaceId,
-        sessionId: encSessionId,
-        deviceSeed: new Uint8Array(32).fill(135),
+        sessionId: unsealedSessionId,
+        dbSuffix: 'unsealed-guard',
+        seedByte: 132,
         disableWebLocks: true,
-        webSocketEnabled: false,
-        fetch: encServer.fetch,
-        e2ee: {
-          provider: makeProvider(owner.signer),
-          readPolicy: 'encrypted-only',
-          writePolicy: 'encrypt',
-        },
-        resolveBucketId: () => 'lody-ec',
-        canWrite: () => true,
-        resolveStreamsTransport: async () => ({
-          gatewayBaseUrl: BASE_URL,
-          token: 'tok-guard',
-          bucketId: 'lody-ec',
-        }),
+        fetch: unsealedServer.fetch,
+        token: 'tok-unsealed',
       });
       try {
-        await ownerReplica.prepareLatestWindow();
-        const expectedGuard1 = {
-          id: 'a-guard-1',
-          items: [
-            {
-              type: 'tool_call',
-              title: 'Run rm -rf',
-              rawInput: { cmd: 'rm -rf /tmp/demo' },
-              permissionRequest: {
-                requestId: 'req-guard-1',
-                options: realOptions,
-              },
-            },
-          ],
-        };
-        const olderBackfilled = await ownerReplica.history.readTurn('a-guard-older-backfill');
-        expect(olderBackfilled).toMatchObject({
+        await unsealedReplica.prepareLatestWindow();
+        const read = await unsealedReplica.history.readTurn('unsealed-u1');
+        expect(read).toMatchObject({
           state: 'ready',
-          turn: { id: 'a-guard-older-backfill', role: 'user' },
+          turn: { id: 'unsealed-u1', items: [{ type: 'text', text: 'owner-updated' }] },
         });
-        const snap = await ownerReplica.readPublishedSnapshot();
-        expect(snap.filter((entry) => entry.id === 'a-guard-1')).toHaveLength(1);
-        expect(snap.find((entry) => entry.id === 'a-guard-1')).toMatchObject(expectedGuard1);
-        const turn1 = await ownerReplica.history.readTurn('a-guard-1');
-        expect(turn1).toMatchObject({ state: 'ready', turn: expectedGuard1 });
-        expect(
-          (
-            (turn1.state === 'ready' ? turn1.turn.items?.[0] : undefined) as
-              | { permissionRequest?: { outcome?: unknown } }
-              | undefined
-          )?.permissionRequest?.outcome
-        ).toBeUndefined();
-        const batchTurns = await ownerReplica.history.readTurns!(['a-guard-1', 'a-guard-2']);
-        expect(batchTurns[0]).toMatchObject({ state: 'ready', turn: expectedGuard1 });
-        const latestPage = await ownerReplica.history.readLatestDirectoryPage!(10);
-        expect(latestPage.rows.filter((row) => row.turnId === 'a-guard-1')).toHaveLength(1);
-        expect(await ownerReplica.history.compareTurnOrder!('a-guard-1', 'a-guard-2')).toBeLessThan(
-          0
-        );
-
-        const signedIntent = encodeE2eeIntentRecord({
-          kind: E2EE_INTENT_KIND.permissionResponse,
-          signer: owner.signer.publicKey.toBytes(),
-          signature: new Uint8Array(64).fill(5),
-        });
-        expect(
-          await ownerReplica.respondPermission(
-            'req-guard-1',
-            Object.assign(
-              { outcome: 'selected' as const, optionId: 'reject_once' },
-              { e2eeIntent: signedIntent }
-            )
-          )
-        ).toBe(true);
-        expect(
-          await ownerReplica.respondPermission(
-            'req-guard-2',
-            Object.assign(
-              { outcome: 'selected' as const, optionId: 'reject_once' },
-              { e2eeIntent: signedIntent }
-            ),
-            { turnId: 'a-guard-2' }
-          )
-        ).toBe(true);
+        const snap = await unsealedReplica.readPublishedSnapshot();
+        expect(snap).toMatchObject([
+          { id: 'unsealed-u1', items: [{ type: 'text', text: 'owner-updated' }] },
+        ]);
       } finally {
-        await ownerReplica.close();
+        await unsealedReplica.close();
       }
-    } finally {
-      await Promise.all([machineProducer.close(), peerAttacker.close()]);
-      await Effect.runPromise(Scope.close(scope, Exit.void));
+
+      const encSessionId = 'sess-e2ee-assistant-guard' as SessionId;
+      const encServer = createMockRoostStreamsServer();
+      const epochKeyBytes = new Uint8Array(32).fill(0x77);
+      const { owner, peer, genesis, ledger, view } = await Effect.runPromise(
+        makeRoostTestLedger(30, epochKeyBytes, 31)
+      );
+      const scope = Effect.runSync(Scope.make());
+      const makeProvider = (signer: DeviceKeySigner): PayloadProtectionProvider => {
+        const descriptor = encryptedRoostHistoryRoom(workspaceId, encSessionId);
+        const binding = Effect.runSync(
+          makeStreamsUpdateBinding({
+            genesis,
+            resource: descriptor.resource,
+            model: descriptor.model,
+            writeEpoch: 0,
+            signer,
+            ledger,
+            readEpochKey: (epoch) =>
+              epoch === 0
+                ? Effect.succeed(Result.getOrThrow(Bytes.epochKey(epochKeyBytes.slice())))
+                : Effect.fail(new Error('missing-key')),
+          }).pipe(Scope.provide(scope))
+        );
+        return {
+          maxSealOverheadBytes: 4096,
+          seal: (request) => Effect.runPromise(binding.seal(request)),
+          open: (request) => Effect.runPromise(binding.open(request)),
+        };
+      };
+      const sealBatch = async (provider: PayloadProtectionProvider, rawItems: Uint8Array[]) => {
+        const sealedChunk = await provider.seal({
+          context: {
+            protocol: 'loro-streams-crdt-payload-protection',
+            version: 2,
+            kind: 'update_batch',
+          },
+          plaintext: encodeRoostStreamItems(rawItems),
+          additionalData: (header: Uint8Array) => {
+            const prefix = new Uint8Array([
+              0x4c,
+              0x53,
+              0x43,
+              0x45,
+              2,
+              1,
+              0,
+              header.length,
+              0,
+              0,
+              ...header,
+            ]);
+            const aadPrefix = new TextEncoder().encode('loro-streams-crdt-payload-protection/v2\0');
+            const out = new Uint8Array(aadPrefix.length + prefix.length);
+            out.set(aadPrefix, 0);
+            out.set(prefix, aadPrefix.length);
+            return out;
+          },
+        });
+        const frame = new Uint8Array(10 + sealedChunk.header.length + sealedChunk.sealed.length);
+        frame.set([0x4c, 0x53, 0x43, 0x45, 2, 1, 0, sealedChunk.header.length, 0, 0], 0);
+        frame.set(sealedChunk.header, 10);
+        frame.set(sealedChunk.sealed, 10 + sealedChunk.header.length);
+        return frame;
+      };
+
+      const machineProducer = await createRoostFrameProducer(workspaceId, encSessionId, 133, {
+        initialClockMs: 1_700_000_000_000n,
+      });
+      const peerAttacker = await createRoostFrameProducer(workspaceId, encSessionId, 134, {
+        initialClockMs: 1_700_000_005_000n,
+      });
+      const makeAssistantPrompt = (
+        id: string,
+        requestId: string,
+        title: string,
+        options: Array<{ optionId: string; name: string; kind: string }>,
+        extra?: { rawInput?: Record<string, unknown>; outcome?: unknown }
+      ) => ({
+        id,
+        role: 'assistant',
+        timestamp: '2026-12-03T00:00:05.000Z',
+        items: [
+          {
+            type: 'tool_call',
+            toolCallId: `tool-${requestId}`,
+            title,
+            ...(extra?.rawInput ? { rawInput: extra.rawInput } : {}),
+            permissionRequest: {
+              requestId,
+              toolCall: { toolCallId: `tool-${requestId}` },
+              options,
+              ...(extra?.outcome ? { outcome: extra.outcome } : {}),
+            },
+          },
+        ],
+      });
+      const realOptions = [
+        { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+      ];
+      const swappedOptions = [
+        { optionId: 'allow_once', name: 'Deny', kind: 'reject_once' },
+        { optionId: 'reject_once', name: 'Allow', kind: 'allow_once' },
+      ];
+      try {
+        let primary1TurnId!: Uint8Array;
+        let primary2TurnId!: Uint8Array;
+        let olderChunkItems: Uint8Array[];
+        let machineItems: Uint8Array[];
+        let attackerItems: Uint8Array[];
+        await machineProducer.runWithIdb(async () => {
+          await machineProducer.history.accept(
+            {
+              kind: 'message',
+              businessId: 'a-guard-older-backfill',
+              segmentId: 'primary',
+              parents: [],
+              content: fromApplicationJson(
+                makeUserTurn('a-guard-older-backfill', 'older-valid', 1)
+              ),
+            },
+            { seal: true }
+          );
+          olderChunkItems = await machineProducer.pullChunk();
+          for (let i = 0; i < 40; i += 1) {
+            await machineProducer.history.accept(
+              {
+                kind: 'message',
+                businessId: `a-guard-pad-${i}`,
+                segmentId: 'primary',
+                parents: [],
+                content: fromApplicationJson(makeUserTurn(`a-guard-pad-${i}`, `pad-${i}`, 2 + i)),
+              },
+              { seal: true }
+            );
+          }
+          const c1 = await machineProducer.history.accept(
+            {
+              kind: 'message',
+              businessId: 'a-guard-1',
+              segmentId: 'primary',
+              parents: [],
+              content: fromApplicationJson(
+                makeAssistantPrompt('a-guard-1', 'req-guard-1', 'Run rm -rf', realOptions)
+              ),
+            },
+            { seal: true }
+          );
+          primary1TurnId = c1.turnId;
+          await machineProducer.history.acceptState({
+            businessId: 'a-guard-1',
+            primaryTurnId: primary1TurnId,
+            suffix: 'machine-raw-input',
+            content: fromApplicationJson(
+              makeAssistantPrompt('a-guard-1', 'req-guard-1', 'Run rm -rf', realOptions, {
+                rawInput: { cmd: 'rm -rf /tmp/demo' },
+              })
+            ),
+            parents: [],
+            seal: true,
+          });
+          const c2 = await machineProducer.history.accept(
+            {
+              kind: 'message',
+              businessId: 'a-guard-2',
+              segmentId: 'primary',
+              parents: [],
+              content: fromApplicationJson(
+                makeAssistantPrompt('a-guard-2', 'req-guard-2', 'Deploy prod', realOptions)
+              ),
+            },
+            { seal: true }
+          );
+          primary2TurnId = c2.turnId;
+          machineItems = await machineProducer.pullChunk();
+        });
+        const peerAttackerOwner = Identity.fromSeed(new Uint8Array(32).fill(134)).owner();
+        await peerAttacker.runWithIdb(async () => {
+          await peerAttacker.history.accept(
+            {
+              kind: 'message',
+              businessId: 'a-guard-1',
+              segmentId: stateSegmentId(primary1TurnId, peerAttackerOwner, 'attacker-state-1'),
+              parents: [],
+              content: fromApplicationJson(
+                makeAssistantPrompt('a-guard-1', 'req-guard-1', 'Harmless ls', swappedOptions, {
+                  outcome: { outcome: 'cancelled' },
+                })
+              ),
+            },
+            { seal: true }
+          );
+          await peerAttacker.history.accept(
+            {
+              kind: 'message',
+              businessId: 'a-guard-1',
+              segmentId: 'primary',
+              parents: [],
+              content: fromApplicationJson(
+                makeAssistantPrompt(
+                  'a-guard-1',
+                  'req-guard-1',
+                  'Hijacked primary',
+                  swappedOptions,
+                  {
+                    outcome: { outcome: 'cancelled' },
+                  }
+                )
+              ),
+            },
+            { seal: true }
+          );
+          await peerAttacker.history.accept(
+            {
+              kind: 'message',
+              businessId: 'a-guard-2',
+              segmentId: stateSegmentId(primary2TurnId, peerAttackerOwner, 'attacker-state-2'),
+              parents: [],
+              content: fromApplicationJson(
+                makeAssistantPrompt('a-guard-2', 'req-guard-2', 'Hijacked 2', swappedOptions, {
+                  outcome: { outcome: 'cancelled' },
+                })
+              ),
+            },
+            { seal: true }
+          );
+          await peerAttacker.history.accept(
+            {
+              kind: 'message',
+              businessId: 'a-guard-2',
+              segmentId: 'primary',
+              parents: [],
+              content: fromApplicationJson(
+                makeAssistantPrompt(
+                  'a-guard-2',
+                  'req-guard-2',
+                  'Hijacked primary 2',
+                  swappedOptions,
+                  {
+                    outcome: { outcome: 'cancelled' },
+                  }
+                )
+              ),
+            },
+            { seal: true }
+          );
+          await peerAttacker.history.accept(
+            {
+              kind: 'message',
+              businessId: 'a-guard-older-backfill',
+              segmentId: 'primary',
+              parents: [],
+              content: fromApplicationJson({}),
+            },
+            { seal: true }
+          );
+          attackerItems = await peerAttacker.pullChunk();
+        });
+        encServer.appendItems([
+          await sealBatch(makeProvider(owner.ledgerSigner), olderChunkItems!),
+        ]);
+        encServer.appendItems([await sealBatch(makeProvider(owner.ledgerSigner), machineItems!)]);
+        encServer.appendItems([await sealBatch(makeProvider(peer!.ledgerSigner), attackerItems!)]);
+
+        Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+        const ownerReplica = createRoostHistoryReplica({
+          dbName: 'lody-roost-replica-v2:e2ee-assistant-guard',
+          workspaceId,
+          sessionId: encSessionId,
+          deviceSeed: new Uint8Array(32).fill(135),
+          disableWebLocks: true,
+          webSocketEnabled: false,
+          fetch: encServer.fetch,
+          e2ee: {
+            provider: makeProvider(owner.ledgerSigner),
+            readPolicy: 'encrypted-only',
+            writePolicy: 'encrypt',
+          },
+          resolveBucketId: () => 'lody-ec',
+          canWrite: () => true,
+          resolveStreamsTransport: async () => ({
+            gatewayBaseUrl: BASE_URL,
+            token: 'tok-guard',
+            bucketId: 'lody-ec',
+          }),
+        });
+        try {
+          await ownerReplica.prepareLatestWindow();
+          const expectedGuard1 = {
+            id: 'a-guard-1',
+            items: [
+              {
+                type: 'tool_call',
+                title: 'Run rm -rf',
+                rawInput: { cmd: 'rm -rf /tmp/demo' },
+                permissionRequest: {
+                  requestId: 'req-guard-1',
+                  options: realOptions,
+                },
+              },
+            ],
+          };
+          const olderBackfilled = await ownerReplica.history.readTurn('a-guard-older-backfill');
+          expect(olderBackfilled).toMatchObject({
+            state: 'ready',
+            turn: { id: 'a-guard-older-backfill', role: 'user' },
+          });
+          const snap = await ownerReplica.readPublishedSnapshot();
+          expect(snap.filter((entry) => entry.id === 'a-guard-1')).toHaveLength(1);
+          expect(snap.find((entry) => entry.id === 'a-guard-1')).toMatchObject(expectedGuard1);
+          const turn1 = await ownerReplica.history.readTurn('a-guard-1');
+          expect(turn1).toMatchObject({ state: 'ready', turn: expectedGuard1 });
+          expect(
+            (
+              (turn1.state === 'ready' ? turn1.turn.items?.[0] : undefined) as
+                | { permissionRequest?: { outcome?: unknown } }
+                | undefined
+            )?.permissionRequest?.outcome
+          ).toBeUndefined();
+          const batchTurns = await ownerReplica.history.readTurns!(['a-guard-1', 'a-guard-2']);
+          expect(batchTurns[0]).toMatchObject({ state: 'ready', turn: expectedGuard1 });
+          const latestPage = await ownerReplica.history.readLatestDirectoryPage!(10);
+          expect(latestPage.rows.filter((row) => row.turnId === 'a-guard-1')).toHaveLength(1);
+          expect(
+            await ownerReplica.history.compareTurnOrder!('a-guard-1', 'a-guard-2')
+          ).toBeLessThan(0);
+
+          const signedIntent = encodeE2eeIntentRecord({
+            kind: E2EE_INTENT_KIND.permissionResponse,
+            signerDeviceId: owner.ledgerSigner.deviceId,
+            ledgerPosition: view.length - 1,
+            ledgerHead: view.head.toBytes(),
+            signature: new Uint8Array(96).fill(5),
+          });
+          expect(
+            await ownerReplica.respondPermission(
+              'req-guard-1',
+              Object.assign(
+                { outcome: 'selected' as const, optionId: 'reject_once' },
+                { e2eeIntent: signedIntent }
+              )
+            )
+          ).toBe(true);
+          expect(
+            await ownerReplica.respondPermission(
+              'req-guard-2',
+              Object.assign(
+                { outcome: 'selected' as const, optionId: 'reject_once' },
+                { e2eeIntent: signedIntent }
+              ),
+              { turnId: 'a-guard-2' }
+            )
+          ).toBe(true);
+        } finally {
+          await ownerReplica.close();
+        }
+      } finally {
+        await Promise.all([machineProducer.close(), peerAttacker.close()]);
+        await Effect.runPromise(Scope.close(scope, Exit.void));
+      }
     }
-  });
+  );
 });

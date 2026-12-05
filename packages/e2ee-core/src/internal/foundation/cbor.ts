@@ -6,9 +6,10 @@ import type { ValidationErrorCode } from './errors';
 export const MAX_RECORD_BYTES = 8192;
 export const MAX_DEPTH = 8;
 export const MAX_ARRAY_LENGTH = 32;
-export const MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024;
-/** Per byte string in a record. Snapshot and retained state carry whole fixed-width tables as single byte strings, bounded only by their total budget. */
-export const MAX_BSTR_BYTES = 256;
+/** Local candidate envelope list budget (fits 4096 X-Wing envelopes). */
+export const MAX_CANDIDATE_ENVELOPES_BYTES = 8 * 1024 * 1024;
+/** Per byte string in a record (large enough for 1216-byte X-Wing public keys). Snapshot and retained state carry whole fixed-width tables as single byte strings, bounded only by their total budget. */
+export const MAX_BSTR_BYTES = 4096;
 /** Values accepted by the bounded canonical CBOR codec: integers, byte strings, text, booleans, null and arrays of these. */
 export type CborValue = null | boolean | number | Uint8Array | readonly CborValue[];
 type Result<A> = Result.Result<A, ValidationError>;
@@ -299,6 +300,19 @@ export const encodeCbor = (value: CborValue): Result<Uint8Array<ArrayBuffer>> =>
     return bytes;
   });
 
+/** Possession evidence profile (formats-v1 §1.1): the ledger subset with a 16 KiB total budget. */
+export const MAX_EVIDENCE_BYTES = 16 * 1024;
+/** Decode canonical possession evidence under its own budget; record limits are unchanged. */
+export const decodeEvidenceCbor = (input: unknown): Result<CborValue> =>
+  decodeBounded(input, MAX_EVIDENCE_BYTES, MAX_ARRAY_LENGTH);
+/** Encode canonical possession evidence under its own budget and verify the round trip. */
+export const encodeEvidenceCbor = (value: CborValue): Result<Uint8Array<ArrayBuffer>> =>
+  Result.gen(function* () {
+    const bytes = yield* encodeBounded(value, MAX_EVIDENCE_BYTES);
+    yield* decodeEvidenceCbor(bytes);
+    return bytes;
+  });
+
 /** Independent business-policy budget; it never widens ledger record limits. */
 export const decodeMachineSharingCbor = (input: unknown): Result<CborValue> =>
   decodeBounded(input, 256 * 1024, 4096, 256);
@@ -307,33 +321,45 @@ export const encodeMachineSharingCbor = (value: CborValue): Result<Uint8Array<Ar
 
 /** Local candidate envelope lists share staging's 4096-recipient limit, independently of ledger/snapshot arrays. */
 export const decodeCandidateEnvelopesCbor = (input: unknown): Result<CborValue> =>
-  decodeBounded(input, MAX_SNAPSHOT_BYTES, 4096, MAX_SNAPSHOT_BYTES);
+  decodeBounded(input, MAX_CANDIDATE_ENVELOPES_BYTES, 4096, MAX_CANDIDATE_ENVELOPES_BYTES);
 /** Preserve canonical candidate bytes and verify the bounded round trip before persistence. */
 export const encodeCandidateEnvelopesCbor = (value: CborValue): Result<Uint8Array<ArrayBuffer>> =>
   Result.gen(function* () {
-    const bytes = yield* encodeBounded(value, MAX_SNAPSHOT_BYTES, 4096, MAX_SNAPSHOT_BYTES);
+    const bytes = yield* encodeBounded(
+      value,
+      MAX_CANDIDATE_ENVELOPES_BYTES,
+      4096,
+      MAX_CANDIDATE_ENVELOPES_BYTES
+    );
     yield* decodeCandidateEnvelopesCbor(bytes);
     return bytes;
   });
 
-/** Separate fixed snapshot budget; ordinary record limits remain unchanged. Its state is a few arrays of byte-string tables. */
-export const decodeSnapshotCbor = (input: unknown): Result<CborValue> =>
-  decodeBounded(input, MAX_SNAPSHOT_BYTES, MAX_ARRAY_LENGTH, MAX_SNAPSHOT_BYTES);
+/**
+ * Snapshot bytes (formats-v1 §7): a few arrays of byte-string tables. There is
+ * no fixed total: the 2 MiB of §7.2 limits each chunk, and the total is bounded
+ * by the caller's `budget` (a receiver's download budget; a decoder without one
+ * is bounded by the bytes it already holds, an encoder by the state it encodes).
+ * Ordinary record limits remain unchanged.
+ */
+export const decodeSnapshotCbor = (input: unknown, budget?: number): Result<CborValue> => {
+  const limit = budget ?? (input instanceof Uint8Array ? input.byteLength : 0);
+  return decodeBounded(input, limit, MAX_ARRAY_LENGTH, limit);
+};
 /** A party's own retained ledger state (never exchanged): a larger budget than an endorsed snapshot. */
 export const MAX_RETAINED_STATE_BYTES = 64 * 1024 * 1024;
 export const decodeRetainedCbor = (input: unknown): Result<CborValue> =>
   decodeBounded(input, MAX_RETAINED_STATE_BYTES, MAX_ARRAY_LENGTH, MAX_RETAINED_STATE_BYTES);
 export const encodeRetainedCbor = (value: CborValue): Result<Uint8Array<ArrayBuffer>> =>
   encodeBounded(value, MAX_RETAINED_STATE_BYTES, MAX_ARRAY_LENGTH, MAX_RETAINED_STATE_BYTES);
-export const encodeSnapshotCbor = (value: CborValue): Result<Uint8Array<ArrayBuffer>> =>
+/** Canonical snapshot bytes under the caller's optional `budget` (see {@link decodeSnapshotCbor}). */
+export const encodeSnapshotCbor = (
+  value: CborValue,
+  budget = Number.MAX_SAFE_INTEGER
+): Result<Uint8Array<ArrayBuffer>> =>
   Result.gen(function* () {
-    const bytes = yield* encodeBounded(
-      value,
-      MAX_SNAPSHOT_BYTES,
-      MAX_ARRAY_LENGTH,
-      MAX_SNAPSHOT_BYTES
-    );
-    yield* decodeSnapshotCbor(bytes);
+    const bytes = yield* encodeBounded(value, budget, MAX_ARRAY_LENGTH, budget);
+    yield* decodeSnapshotCbor(bytes, budget);
     return bytes;
   });
 

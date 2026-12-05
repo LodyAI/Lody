@@ -164,7 +164,7 @@ lody workspace list --json
 
 ## GitHub 命令
 
-GitHub 命令用于查看某个 workspace 当前已经从设置页 GitHub 集成中链接进来的仓库。
+GitHub 命令用于查看某个 workspace 当前已经从 设置 → 项目 → GitHub 连接 中链接进来的仓库。
 
 | 命令               | 作用                                | 帮助命令                  |
 | ------------------ | ----------------------------------- | ------------------------- |
@@ -271,7 +271,7 @@ Agent 可通过 `lody_catalog` 的 `mcp_servers` 动作并传入 `source: "offic
 
 ## 配置 Git 提交身份
 
-工作区内的每位成员都可以单独配置自己在该工作区会话中使用的 Git 提交身份（也可在 **设置 → 偏好设置 → Git 提交身份** 中配置）：
+工作区内的每位成员都可以单独配置自己在该工作区会话中使用的 Git 提交身份（也可在 **设置 → 偏好设置 → 高级 → Git 提交身份** 中配置）：
 
 ```bash
 # 查看当前工作区的个人配置，以及当前目录下实际生效的提交身份与命中来源
@@ -376,7 +376,7 @@ MCP 的 `lody_agent_role` 操作 `create` 和 `update` 使用同一确认流程�
 ### 桌面端窗口卡死后的恢复方式
 
 如果桌面端窗口失去响应，或者重启后仍然回到同一个异常状态，原因可能在本地缓存，而此时你也无法点到
-**设置 → 清空缓存** 去修复它。改为在终端里预约同一个修复动作：
+**设置 → 偏好设置 → 高级 → 清空本地缓存** 去修复它。改为在终端里预约同一个修复动作：
 
 ```bash
 lody app reset-cache          # 只清理可恢复的缓存，保持登录状态
@@ -852,3 +852,11 @@ lody session history <sessionId> --limit 20
 lody machine list --workspace my-team --online-only
 lody agent-config refresh-capabilities codex --workspace my-team
 ```
+
+## 内部扩展
+
+扩展随 Lody 发布；CLI 不安装或编译第三方扩展代码。扩展界面需要同时开启 Developer mode 和 Internal extensions Beta 开关。当前没有内置机器扩展；`lody plugin` 的诊断与生命周期命令仅适用于已注册的机器扩展定义。
+
+操作运行中的加密工作区时，传入 `--encrypted-workspace <id>` 选择对应身份。加密工作区不可用时会报错，不会回退到普通本机工作区。内置 workflow 仍需业务授权；重新加载不签发 workflow 授权。
+
+Workflow 资源通过 awesome-lody recipe 分享，不使用可执行插件包。

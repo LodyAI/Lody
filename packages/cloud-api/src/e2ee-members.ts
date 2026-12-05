@@ -1,20 +1,26 @@
 import type { E2eeDeviceAccess } from './e2ee-device';
 
-/** Public invitation pins transferred with the email/link, independently of the relay.
- * `signature` is the endorser device's Ed25519 signature over the pins
- * (`lody-e2ee/member-offer/v1`); only approving clients verify it, against their own
- * verified ledger, before admitting an email applicant automatically. */
+/** A member invitation (formats-v1 §18.1, `version: 2`), transferred with the email/link
+ * independently of the relay. `endorser` is the inviting device's deviceId and `signature`
+ * its composite control signature (`lody-e2ee/member-offer/v2`, 6,810 hex chars); only
+ * approving clients verify it, against their own verified ledger. */
 export type E2eeMemberOffer = {
-  version: 1;
+  version: 2;
   workspaceId: string;
   genesisHash: string;
-  genesisRecordHex: string;
+  /** Canonical genesis record. Shared links and previews omit it (formats-v1 §18.1); a
+   * joining device takes it from the preview reply and checks it against `genesisHash`. */
+  genesisRecordHex?: string;
   endorser: string;
   token: string;
   mode: 'email' | 'link';
   expiresAt: number;
-  /** Absent on invitations created before offers were signed, and stripped from previews,
-   * invitation lists and links: only a request's own `offer` carries it to approvers. */
+  /** The inviter's latest verified checkpoint position: `0` or `129·k` (formats-v1 §18.1). */
+  checkpointPosition: number;
+  /** Record hash at `checkpointPosition`, lowercase hex; the genesis hash when it is `0`. */
+  checkpointHash: string;
+  /** Stripped from previews, invitation lists and links: only a request's own `offer`
+   * carries it to approvers. */
   signature?: string;
 };
 
@@ -63,6 +69,9 @@ export type E2eeMemberReplies = {
         workspaceName: string;
         workspaceSlug: string | null;
         offer: E2eeMemberOffer;
+        /** The workspace's canonical genesis record (lowercase hex). Unverified relay data:
+         * a joiner uses it only after its record hash equals the link's `genesisHash`. */
+        genesisRecordHex?: string;
         recipientEmailMasked: string | null;
         matchesRecipient: boolean | null;
       };

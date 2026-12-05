@@ -28,6 +28,8 @@ import { FlockSyncTimeoutError } from '@/lib/loro/timeout-utils';
 import { applyAgentRoleCreateTarget, resolveAgentRoleCreate } from '@/lib/agent-role-create';
 import {
   createLocalSessionCommandEnvironment,
+  runWithEncryptedCommandAccess,
+  runWithEncryptedCommandManager,
   runWithSessionCommandEnvironment,
 } from '@/lib/session-command-environment';
 import { createSessionBackend } from '@/session/session-backend';
@@ -313,7 +315,7 @@ function createFixture(
               userTurnId: turnId,
               chainDepth: 0,
               bypassSessionQuota: true,
-              ...(steerActiveTurn ? { steerActiveTurn } : {}),
+              ...(steerActiveTurn ? { deliveryMode: 'steer' as const } : {}),
             }
           )
     );
@@ -726,6 +728,37 @@ describe.each(['create', 'chat'] as const)('%s inherited catalog fallback', (com
       });
     }
   );
+});
+
+it('refuses to materialize an encrypted Session on a foreign machine from a one-shot command', async () => {
+  const fixture = createFixture('codex');
+  fixture.manager.isEncryptedWorkspace = () => true;
+  const auth = {
+    ...fixture.environment.auth,
+    machineId: 'standalone-machine' as MachineId,
+  };
+  await expect(
+    runWithEncryptedCommandAccess(
+      async () => ({ allowed: true }),
+      () =>
+        runWithEncryptedCommandManager({ workspaceId, manager: fixture.manager }, () =>
+          createSessionResult(
+            auth,
+            { ...fixture.environment.workspace, contentMode: 'e2ee' },
+            fixture.manager,
+            'Start on the conversation machine',
+            {
+              machine: machineId,
+              agentConfig: fixture.agentConfig.id,
+              sessionId,
+              bypassSessionQuota: true,
+            },
+            {}
+          )
+        )
+    )
+  ).rejects.toThrow('Standalone CLI history access for encrypted Roost');
+  expect(fixture.metadata.has(getSessionRoomId(sessionId))).toBe(false);
 });
 
 describe('create inherited configuration replay', () => {
@@ -1885,8 +1918,10 @@ describe('agent chat to a busy target', () => {
       vi.spyOn(fixture.manager, 'isEncryptedWorkspace').mockReturnValue(true);
       const e2eeIntent = encodeE2eeIntentRecord({
         kind: E2EE_INTENT_KIND.machineInput,
-        signer: new Uint8Array(32).fill(2),
-        signature: new Uint8Array(64).fill(3),
+        signerDeviceId: new Uint8Array(32).fill(2),
+        ledgerPosition: 0,
+        ledgerHead: new Uint8Array(32).fill(1),
+        signature: new Uint8Array(96).fill(3),
       });
       Object.assign(fixture.manager, { signMachineInput: async () => e2eeIntent });
       vi.spyOn(commandEnvironment, 'getDaemonWorkspace').mockReturnValue({
@@ -1911,7 +1946,7 @@ describe('agent chat to a busy target', () => {
             {},
             undefined,
             undefined,
-            { userTurnId, chainDepth: 0, bypassSessionQuota: true, steerActiveTurn: true },
+            { userTurnId, chainDepth: 0, bypassSessionQuota: true, deliveryMode: 'steer' },
             {
               userId,
               author: {
@@ -2091,7 +2126,12 @@ describe('agent chat to a remote busy target', () => {
           {},
           undefined,
           undefined,
-          { userTurnId, chainDepth: 0, bypassSessionQuota: true, steerActiveTurn: steer }
+          {
+            userTurnId,
+            chainDepth: 0,
+            bypassSessionQuota: true,
+            ...(steer ? { deliveryMode: 'steer' as const } : {}),
+          }
         ),
     };
   }
@@ -2356,11 +2396,23 @@ describe('MCP chat steering', () => {
     );
     fixture.setActiveTurn('assistant:earlier-turn');
 
+    // Default deliveryMode is 'queue': safely queues behind an active turn without steering.
+    const queued = await fixture.runMcp(requesterSessionId, () =>
+      __lodyMcpServerInternals.startSessionChatOperation({
+        operationId: 'chat-receipt-queued-default',
+        sessionId,
+        prompt: 'Follow up after current work',
+      })
+    );
+    expect(queued).toHaveProperty('delivery', 'queued');
+    expect(fixture.steered).toHaveLength(0);
+
     const single = await fixture.runMcp(requesterSessionId, () =>
       __lodyMcpServerInternals.startSessionChatOperation({
         operationId: 'chat-receipt-single',
         sessionId,
         prompt: 'Change direction',
+        deliveryMode: 'steer',
       })
     );
     expect(single).toHaveProperty('delivery', 'steered');
@@ -2460,6 +2512,7 @@ describe('MCP chat steering', () => {
         operationId,
         sessionId,
         prompt: 'Change direction',
+        deliveryMode: 'steer',
       })
     );
     expect(accepted).not.toHaveProperty('delivery');

@@ -155,6 +155,9 @@ export const makeEncryptedStreamsChannel = Effect.fnUntraced(function* <Input, O
   ) => Promise<Output | undefined>;
   trace?: (event: E2eeRpcTiming) => void;
   traceInput?: (input: Input) => string | undefined;
+  /** Runs right before every frame append, including later chunks and transient retries; a
+   * rejection stops the send (for example after the host's `upgrade-required` halt). */
+  admit?: () => Promise<void>;
 }) {
   const scope = yield* Effect.scope;
   const responseStream = e2eeRpcResponseStream(options.workspaceId, options.requesterDevice);
@@ -286,11 +289,13 @@ export const makeEncryptedStreamsChannel = Effect.fnUntraced(function* <Input, O
               for (const frame of prepared.frames ?? [prepared.frameHex])
                 yield* retryTransientGateway(
                   Effect.tryPromise({
-                    try: () =>
-                      options.client.appendJson(
+                    try: async () => {
+                      await options.admit?.();
+                      return options.client.appendJson(
                         stream,
                         e2eeRpcEnvelope({ id: prepared.requestId, frame })
-                      ),
+                      );
+                    },
                     catch: (cause) => cause,
                   })
                 );

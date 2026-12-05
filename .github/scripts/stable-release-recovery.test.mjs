@@ -35,6 +35,7 @@ function fixture(component = 'cli') {
       'build-electron': 'skipped',
       'upload-electron-to-r2': 'skipped',
       'build-mobile-android': 'skipped',
+      'publish-mobile-android-google-play': 'skipped',
       'upload-mobile-ios-to-app-store-connect': 'skipped',
     }).map(([name, conclusion]) => ({ name, conclusion, status: 'completed' })),
     refs: ['lody-cli', 'lody-electron', 'lody-mobile'].map((prefix) => ({

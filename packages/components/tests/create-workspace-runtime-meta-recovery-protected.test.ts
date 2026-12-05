@@ -1295,12 +1295,12 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
     const repo = await RealRepo.create({});
     mocks.repoOverride = repo;
     await repo.upsertDocMeta('machine-remote-machine', {
-      protocolCapabilities: { e2eeAcpInteraction: 1 },
+      protocolCapabilities: { e2eeAcpInteraction: 2 },
     });
     const { createRpcSecretRecipient, encryptRpcSecret } = await import('@lody/loro-streams-rpc');
     const { e2eeAcpInteractionResponseContext, e2eeAcpInteractionInputContext } =
       await import('@lody/shared/e2ee-rpc');
-    const inputRecipient = await createRpcSecretRecipient();
+    const inputRecipient = await createRpcSecretRecipient(2);
     const device = '22'.repeat(32);
     const calls: any[] = [];
     const inputs: unknown[] = [];
@@ -1503,7 +1503,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
       const repo = await RealRepo.create({});
       mocks.repoOverride = repo;
       await repo.upsertDocMeta('machine-remote-machine', {
-        protocolCapabilities: { e2eeAcpInteraction: 1 },
+        protocolCapabilities: { e2eeAcpInteraction: 2 },
       });
       const device = '22'.repeat(32);
       const activated = Promise.withResolvers<void>();

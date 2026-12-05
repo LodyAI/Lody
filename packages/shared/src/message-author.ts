@@ -278,7 +278,11 @@ export function readMessageAuthor(value: unknown): MessageAuthor | undefined {
  * the recorded author at execution time, never stored, so relayed text cannot
  * claim human authority. Human and system inputs get no header.
  */
-export function formatAgentSenderHeader(author: AgentMessageAuthor, sourceTitle?: string): string {
+export function formatAgentSenderHeader(
+  author: AgentMessageAuthor,
+  sourceTitle?: string,
+  options?: { crossMachine?: boolean }
+): string {
   const source = sourceTitle ? `"${sourceTitle}" (${author.sessionId})` : author.sessionId;
   const agent = [author.name, author.role ? `Agent Role "${author.role.name}"` : undefined]
     .filter(Boolean)
@@ -286,6 +290,11 @@ export function formatAgentSenderHeader(author: AgentMessageAuthor, sourceTitle?
   return [
     '[Lody] This message was sent by another agent, not by a human.',
     `Source Session: ${source}${agent ? `, ${agent}` : ''}`,
+    ...(options?.crossMachine
+      ? [
+          'Requester Machine: different machine (local file:// paths on this machine are not reachable by the requester).',
+        ]
+      : []),
   ].join('\n');
 }
 

@@ -22,7 +22,11 @@
 export { E2eeWorkflows } from './workflows';
 
 // Ledger
-export { VerifiedLedger, VerifiedLedgerError } from './internal/ledger/verified-ledger';
+export {
+  VerifiedLedger,
+  VerifiedLedgerError,
+  upgradeHaltOf,
+} from './internal/ledger/verified-ledger';
 export {
   LedgerFeed,
   type LedgerFeedOptions,
@@ -72,7 +76,7 @@ export {
   type LedgerFeedState,
   type LedgerReadPage,
 } from './internal/ledger/feed-page';
-export type { LedgerView, LedgerCheckpoint, LedgerState } from './internal/ledger';
+export type { LedgerView, LedgerTip, LedgerState } from './internal/ledger';
 export type { DeviceSigner } from './internal/foundation/signing';
 export type { EpochStagedGroup } from './internal/keys/staging';
 

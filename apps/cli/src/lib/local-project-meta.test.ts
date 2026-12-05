@@ -18,6 +18,7 @@ import { deriveRepoIdFromLocalProjectPath } from '@lody/shared/node/worktree-pat
 import { localProjectsLegacy } from '@lody/shared/node/local-project';
 
 import {
+  updateMachineLocalProjectAnnotation,
   readMachineLocalProjects,
   reconcileMachineLocalProjectRootPaths,
   reconcileMissingLocalProjectGitSummaries,
@@ -456,5 +457,70 @@ describe('resolveWorkspaceLocalProjectRootPathWithRetry', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('plugin project annotations', () => {
+  it('preserves project fields and other annotations and refuses withdrawn authority', async () => {
+    const flock = new FakeMachineFlock();
+    seedLocalProject(flock);
+    const { repo } = createRepo(flock);
+    const publications: LocalProjectMeta[] = [];
+    const sync = {
+      markMachineFlockDocDirty() {
+        publications.push(
+          flock.rows.get(JSON.stringify(machineFlockKeys.localProject(localProjectId)))!
+            .value as LocalProjectMeta
+        );
+      },
+    };
+    await updateMachineLocalProjectAnnotation(
+      repo,
+      workspaceId,
+      machineId,
+      localProjectId,
+      'first',
+      { value: { label: 'reviewed' } },
+      () => {},
+      sync
+    );
+    await updateMachineLocalProjectAnnotation(
+      repo,
+      workspaceId,
+      machineId,
+      localProjectId,
+      'second',
+      { value: 'ready' },
+      () => {},
+      sync
+    );
+    const read = async () =>
+      (await readMachineLocalProjects(repo, workspaceId, machineId))[localProjectId];
+    expect(await read()).toMatchObject({
+      ...projectMeta,
+      annotations: {
+        first: { label: 'reviewed' },
+        second: 'ready',
+      },
+    });
+    const before = await read();
+    await expect(
+      updateMachineLocalProjectAnnotation(
+        repo,
+        workspaceId,
+        machineId,
+        localProjectId,
+        'first',
+        { value: 'forbidden' },
+        () => {
+          throw Error('withdrawn');
+        },
+        sync
+      )
+    ).rejects.toThrow('withdrawn');
+    expect(await read()).toEqual(before);
+    expect(publications.at(-1)).toMatchObject({
+      annotations: { first: { label: 'reviewed' }, second: 'ready' },
+    });
   });
 });

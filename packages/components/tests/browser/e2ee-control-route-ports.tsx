@@ -64,7 +64,7 @@ export const isNavigableWorkspaceSlug = () => false;
 export const useTranslation = () => ({ t: (key: string) => key });
 export const readWorkspaceModeEvidence = () => ({});
 export const readE2eeGenesisPin = () => fixture.genesisHash;
-export const readObservedLedgerCheckpoint = () => undefined;
+export const readObservedLedgerTip = () => undefined;
 export const recoverE2eeWorkspaceIdentity = async () => {};
 export const repairUnreadableE2eeCaches = noop;
 export const resetObservedLedgerProgress = noop;
@@ -75,7 +75,7 @@ export const retainEncryptedWorkspaceMode = (
 ) => {
   fixture.modes.push(mode.genesisHash);
 };
-export const retainObservedLedgerCheckpoint = (
+export const retainObservedLedgerTip = (
   _storage: unknown,
   _account: string,
   _workspace: string,

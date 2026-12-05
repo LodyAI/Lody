@@ -340,6 +340,8 @@ export function CloudPlatformProvider({
               updateKeys: (workspaceId) => native.updateKeys(workspaceId),
               revokeDevice: (workspaceId, signingPublicKey, confirmation) =>
                 native.revokeDevice(workspaceId, signingPublicKey, confirmation),
+              revokeDeviceAndRotate: (workspaceId, signingPublicKey) =>
+                native.revokeDeviceAndRotate(workspaceId, signingPublicKey),
               refresh: (workspaceId, options) => native.refresh(workspaceId, options),
               contentStreamsToken: (workspaceId, rejectedToken, rpcOnly) =>
                 native.contentStreamsToken(workspaceId, rejectedToken, rpcOnly),
@@ -375,6 +377,7 @@ export function CloudPlatformProvider({
                 native.close(workspaceId, expectedAccountId, readerOwner),
               readIdentity: (input) => native.readIdentity(input),
               status: (workspaceId) => native.status(workspaceId),
+              upgradeHalt: (workspaceId) => native.upgradeHalt(workspaceId),
               ingestLedgerRecords: (workspaceId, page) =>
                 native.ingestLedgerRecords(workspaceId, page),
               ledgerView: (workspaceId) => native.ledgerView(workspaceId),

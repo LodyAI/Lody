@@ -5,7 +5,10 @@ The native app injects `mobilePersonalHost` into the shared router's
 `personalEntry` owner, supplies the fixed mobile database namespace and adapts the
 existing `LodyKek` plugin. Browser previews do not activate this native factory.
 A missing/old/locked plugin reports its explicit protection state; it cannot fall
-back to browser custody or ordinary workspace transports.
+back to browser custody or ordinary workspace transports. Private-key X-Wing HPKE
+requires WebAssembly with no JavaScript fallback: environments where WebAssembly
+is disabled (such as iOS Lockdown Mode WebViews) fail closed with guidance rather
+than opening an encrypted workspace, until the planned native iOS follow-up.
 
 The phone can now create an encrypted workspace itself. Creation signs the genesis
 with this device, keeps the initial epoch key and identity in native custody, binds

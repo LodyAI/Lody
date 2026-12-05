@@ -40,6 +40,7 @@ const isolatedFiles = new Set([
   'tests/session-side-panel-tab-bar.test.tsx',
   'tests/session-tab-bar.test.tsx',
   'tests/dropdown-menu.test.tsx',
+  'tests/sidebar-filter-menu.test.tsx',
   'tests/prompt-shortcut-form.test.tsx',
   'tests/session-access-control.test.tsx',
   'tests/session-file-binary-preview.test.tsx',
@@ -73,6 +74,11 @@ export default defineConfig({
   ],
   resolve: {
     alias: [
+      // Repository dogfood plugins import the public SDK outside this package's pnpm scope.
+      {
+        find: '@lody/plugin-sdk/client',
+        replacement: fileURLToPath(new URL('../plugin-sdk/dist/client.js', import.meta.url)),
+      },
       // Must precede the general `@/` rule: Vite matches aliases in order
       // against the raw specifier. 324 icon SVGs no test asserts on; see the
       // stub's own comment for why they are worth aliasing away.

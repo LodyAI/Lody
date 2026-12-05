@@ -18,8 +18,8 @@ import {
   type TerminationPolicy
 } from '@lody/shared/node/process'
 import type {
-  LocalE2eePrepareRequest,
-  LocalE2eeActivateRequest
+  LocalE2eePrepareRequestV2 as LocalE2eePrepareRequest,
+  LocalE2eeActivateRequestV2 as LocalE2eeActivateRequest
 } from '@lody/shared/e2ee-local-pairing'
 import { isLocalSessionControlRequest } from '@lody/shared/node/local-session-control'
 import { isLocalProjectControlRequest } from '@lody/shared/node/local-project-control'
@@ -39,6 +39,7 @@ import {
   inspectLocalCliHost,
   type LocalCliHostLease
 } from '@lody/shared/node/local-cli-host-lease'
+import { isLocalCliWorkerAlive } from '@lody/shared/node/local-cli-worker-lease'
 import {
   LocalMachineRpcRequestSchema,
   type LocalMachineRpcRequest
@@ -405,7 +406,8 @@ function buildCliRuntimeEnvOverrides(): NodeJS.ProcessEnv {
     // The public source is shared by local and cloud composition roots. Make
     // the selected platform explicit because the standalone source defaults
     // to local when no selector is present.
-    LODY_PLATFORM: mainPlatformKind
+    LODY_PLATFORM: mainPlatformKind,
+    ...(process.argv.includes('--safe-mode') ? { LODY_PLUGIN_SAFE_MODE: '1' } : {})
   }
 
   if (isLocalPlatform()) {
@@ -417,6 +419,8 @@ function buildCliRuntimeEnvOverrides(): NodeJS.ProcessEnv {
   assignEnvIfPresent(env, 'LODY_AUTH_SITE_URL', import.meta.env.VITE_CONVEX_SITE_URL)
   assignEnvIfPresent(env, 'LODY_SERVER_URL', import.meta.env.VITE_SERVER_URL)
   assignEnvIfPresent(env, 'SITE_URL', import.meta.env.VITE_SITE_URL)
+  assignEnvIfPresent(env, 'LODY_POSTHOG_KEY', import.meta.env.VITE_PUBLIC_POSTHOG_KEY)
+  assignEnvIfPresent(env, 'POSTHOG_HOST', import.meta.env.VITE_PUBLIC_POSTHOG_HOST)
   env.LODY_LORO_STREAMS_WS_ENABLED = import.meta.env.VITE_LORO_STREAMS_WS_ENABLED ?? '0'
   // The embedded CLI serves encrypted RPC over iroh only with the same relays and
   // a native module that exists on this host; otherwise it keeps Streams RPC.
@@ -585,6 +589,8 @@ export class CliService {
           return null
         }
       },
+      isWorkerAlive: async ({ timeoutMs }) =>
+        await isLocalCliWorkerAlive({ timeoutMs, platform: mainPlatformKind }),
       decideExit: (result) => traceEmbeddedCliExitDecision(result, decideEmbeddedCliExit(result)),
       processOptions: CLI_PROCESS_OPTIONS,
       existingRuntimePolicy:

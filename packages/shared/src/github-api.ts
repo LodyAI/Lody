@@ -2423,11 +2423,9 @@ const GithubMergeResponseSchema = z
   .object({ sha: z.string(), merged: z.boolean().optional(), message: z.string().optional() })
   .passthrough();
 
-export interface GitHubMergeResult {
-  sha: string;
-  merged: boolean;
-  message: string;
-}
+export type GitHubMergeResult =
+  | { sha: string; merged: boolean; queued?: false; message: string }
+  | { merged: false; queued: true; message: string };
 
 export class GitHubMergeError extends Error {
   readonly status: number;
@@ -2550,6 +2548,93 @@ export async function githubMarkPullRequestReadyForReview(
   }
 }
 
+const GitHubAsyncMergeResponseSchema = z.object({
+  status: z.enum(['pending', 'merged', 'enqueued', 'failed']),
+  details: z.object({
+    message: z.string(),
+    uuid: z.string().optional(),
+    sha: z.string().optional(),
+    merge_action: z.string().optional(),
+    expected_head_sha: z.string().optional(),
+  }),
+});
+
+function githubMergeError(status: number, text: string): GitHubMergeError {
+  if (status === 401) throw new GitHubAuthError();
+  let message = `GitHub merge failed: ${status}`;
+  try {
+    const body = JSON.parse(text) as { message?: string };
+    if (body.message) message = body.message;
+  } catch {
+    if (text.trim()) message = text;
+  }
+  return new GitHubMergeError({ status, message });
+}
+
+function readGitHubAsyncMergeError(text: string): unknown {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+async function githubEnqueuePullRequest(
+  token: string,
+  mergeUrl: string,
+  sha: string | undefined
+): Promise<GitHubMergeResult> {
+  const endpoint = `${mergeUrl}-async`;
+  const signal = AbortSignal.timeout(15_000);
+  const headers = { ...authHeaders(token), 'X-GitHub-Api-Version': '2026-03-10' };
+  let response = await fetch(endpoint, {
+    method: 'PUT',
+    headers: { ...headers, 'content-type': 'application/json' },
+    body: JSON.stringify({ merge_action: 'merge_queue', sha }),
+    signal,
+  });
+  let statusUrl: string | undefined;
+  for (let attempt = 0; attempt < 13; attempt += 1) {
+    const text = await response.text();
+    const httpError =
+      !response.ok && response.status !== 409 ? githubMergeError(response.status, text) : undefined;
+    const parsed = GitHubAsyncMergeResponseSchema.safeParse(
+      httpError ? readGitHubAsyncMergeError(text) : (JSON.parse(text) as unknown)
+    );
+    if (!parsed.success) throw httpError ?? parsed.error;
+    const { status, details } = parsed.data;
+    if (httpError) {
+      if (status === 'failed')
+        throw new GitHubMergeError({ status: response.status, message: details.message });
+      throw httpError;
+    }
+    if (
+      response.status === 409 &&
+      (status !== 'pending' ||
+        details.merge_action !== 'merge_queue' ||
+        (sha !== undefined && details.expected_head_sha !== sha))
+    ) {
+      throw new GitHubMergeError({ status: 409, message: details.message });
+    }
+    if (status === 'enqueued') return { merged: false, queued: true, message: details.message };
+    if (status === 'merged' && details.sha) {
+      return { sha: details.sha, merged: true, message: details.message };
+    }
+    if (status !== 'pending') {
+      throw new GitHubMergeError({ status: response.status, message: details.message });
+    }
+    if (!statusUrl && details.uuid) statusUrl = `${endpoint}/${encodeURIComponent(details.uuid)}`;
+    if (!statusUrl || attempt === 12 || signal.aborted) break;
+    if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 750));
+    response = await fetch(statusUrl, { headers, signal, cache: 'no-store' });
+  }
+  throw new GitHubMergeError({
+    status: 504,
+    message:
+      'GitHub accepted the merge request but has not confirmed the result yet. Check the pull request on GitHub.',
+  });
+}
+
 /**
  * Merge a pull request with the requested method. Throws `GitHubMergeError`
  * with the GitHub-provided message on 4xx responses so the UI can surface the
@@ -2571,22 +2656,22 @@ export async function githubMergePullRequest(
   if (input.commitMessage) payload.commit_message = input.commitMessage;
   if (input.sha) payload.sha = input.sha;
 
-  const res = await fetch(`https://api.github.com/repos/${repoFullName}/pulls/${prNumber}/merge`, {
+  const mergeUrl = `https://api.github.com/repos/${repoFullName}/pulls/${prNumber}/merge`;
+  const res = await fetch(mergeUrl, {
     method: 'PUT',
     headers: { ...authHeaders(token), 'content-type': 'application/json' },
     body: JSON.stringify(payload),
   });
   const text = await res.text();
   if (!res.ok) {
-    if (res.status === 401) throw new GitHubAuthError();
-    let message = `GitHub merge failed: ${res.status}`;
-    try {
-      const body = JSON.parse(text) as { message?: string };
-      if (body.message) message = body.message;
-    } catch {
-      if (text.trim()) message = text;
+    const error = githubMergeError(res.status, text);
+    if (
+      res.status === 405 &&
+      /^changes must be made through the merge queue\.?$/iu.test(error.message.trim())
+    ) {
+      return githubEnqueuePullRequest(token, mergeUrl, input.sha);
     }
-    throw new GitHubMergeError({ status: res.status, message });
+    throw error;
   }
   const parsed = GithubMergeResponseSchema.parse(JSON.parse(text) as unknown);
   return {

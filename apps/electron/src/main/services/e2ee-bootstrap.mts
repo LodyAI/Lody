@@ -14,6 +14,7 @@ import {
   accountUserId,
   Bytes,
   decodeRecord,
+  deviceIdOf,
   hashRecordBytes,
   signGenesisRecord,
   verifyLedgerEffect
@@ -30,6 +31,10 @@ import {
   type DesktopE2eeCustody,
   type DesktopE2eeDevice
 } from '../e2ee-custody.mjs'
+
+/** The deviceId that ledger records name this device by (formats-v1 §3.2). */
+const ledgerDeviceId = (device: { readonly deviceId: Uint8Array }) =>
+  Result.getOrThrow(Bytes.deviceId(device.deviceId))
 
 /** Immutable public intent. A retry must supply exactly the original values. */
 export interface DesktopE2eeCreationIntent {
@@ -277,8 +282,8 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
     if (!state) return yield* fail('credential-required')
     const credential =
       state.credential_hash === null
-        ? (yield* custody.prepareDeviceCredential(genesis, device.publicKey)).credential
-        : yield* custody.deviceCredential(genesis, device.publicKey)
+        ? (yield* custody.prepareDeviceCredential(genesis, device.deviceId)).credential
+        : yield* custody.deviceCredential(genesis, device.deviceId)
     const credentialBytes = Buffer.from(credential, 'hex')
     let hash: string
     try {
@@ -307,8 +312,8 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
     const decoded = yield* Effect.fromResult(decodeRecord(record))
     if (
       decoded.body.type !== 'genesis' ||
-      !decoded.body.signer.equals(device.publicKey) ||
-      !decoded.body.encryptionPublicKey.equals(device.enc)
+      !decoded.body.signer.equals(ledgerDeviceId(device)) ||
+      hex(deviceIdOf(decoded.body.keyBundle)) !== hex(device.deviceId)
     )
       return yield* fail('corrupt')
     const genesis = yield* Effect.fromResult(Bytes.genesisHash(hashRecordBytes(record).toBytes()))
@@ -334,7 +339,13 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
         write: (pin) =>
           pin.length === 1 && pin.head.equals(view.head)
             ? Effect.void
-            : Effect.fail(new LocalStoreError({ store: 'LedgerPinStore', reason: 'corrupt' }))
+            : Effect.fail(new LocalStoreError({ store: 'LedgerPinStore', reason: 'corrupt' })),
+        upgradeRequired: {
+          read: () => Effect.succeed(null),
+          record: () =>
+            Effect.fail(new LocalStoreError({ store: 'LedgerPinStore', reason: 'corrupt' })),
+          clear: () => Effect.void
+        }
       }),
       Layer.succeed(InstalledKeyStore, {
         load: (epoch) =>
@@ -362,7 +373,7 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
       yield* verifyRetainedWorkspaceGenesis({
         genesis,
         record,
-        signer: device.publicKey,
+        signer: ledgerDeviceId(device),
         installed: keys
       })
     }).pipe(Effect.provide(installed))
@@ -424,8 +435,7 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
             const initialKey = Result.getOrThrow(Bytes.epochKey(raw))
             raw.fill(0)
             const signed = yield* signGenesisRecord({
-              signer: prepared,
-              encryptionPublicKey: prepared.enc,
+              signer: prepared.ledgerSigner,
               initialKey,
               userId,
               membershipId: Result.getOrThrow(Bytes.membershipId(randomBytes(16)))
@@ -612,7 +622,7 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
         const current = yield* custody.openDevice(genesis)
         if (Buffer.from(current.publicKey.toBytes()).toString('hex') !== input.signingPublicKey)
           return false
-        if ((yield* custody.deviceCredential(genesis, current.publicKey)) !== input.credential)
+        if ((yield* custody.deviceCredential(genesis, current.deviceId)) !== input.credential)
           return false
         yield* sql(() => {
           const prior = removedRow(input.workspaceId)
@@ -736,7 +746,7 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
           Bytes.genesisHash(Buffer.from(creation.genesisHash, 'hex'))
         )
         const device = yield* custody.openDevice(genesis)
-        return yield* custody.deviceCredential(genesis, device.publicKey)
+        return yield* custody.deviceCredential(genesis, device.deviceId)
       })
   })
 })
