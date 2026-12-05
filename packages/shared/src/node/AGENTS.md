@@ -141,6 +141,34 @@ Application-owned process observers inventory acquired trees without granting si
 
 Control, probe and Loro data-plane requests require the private daemon token before dispatch. Publish credentials and random Windows endpoints atomically in the `0600` run file; never log or expose secrets to renderers. See [compatibility and filesystem limits](../../../../.agents/notes/implemented/bug-fix/2026-11-12-local-ipc-and-native-preview-security.md).
 
+## Native engine switch and the legacy path
+
+- Workspace Meta, Session document reads and writes, Loro sync, and import or
+  export each have two working paths: the legacy LoroRepo path and the native
+  engine. Both paths must stay usable until the legacy path is removed, so a
+  change to one path is either made in the other as well or confined to its path
+  by the switch.
+- A change on these paths is tested with the switch off, which is the default,
+  and with it on. With the switch off, no host process is launched, no engine data
+  directory is created, desktop main refuses every engine call over IPC, the
+  renderer stays on the legacy path, and no browser bundle imports engine code
+  (`scripts/check-native-engine-boundary.mjs`).
+- The switch is resolved once per start, in this order: a remote "disabled",
+  then either environment variable (`LODY_NATIVE_WORKSPACE_META`,
+  `LODY_NATIVE_E2EE`), then off. The stored device setting does not turn the
+  engine on (`NATIVE_ENGINE_SETTING_ENABLES`), and Settings does not show it. The
+  remote switch is one global flag that only cloud builds read; the desktop caches
+  it for offline starts. A remote "disabled" takes the engine out of use on the
+  next start through the same write-back path as any other switch-off, so it is a
+  rollback for every desktop at once. Local builds have no remote switch.
+- Any user-facing way to turn the engine on, including showing the Settings
+  switch again or honoring its stored value, needs the owner's approval before it
+  ships.
+- The legacy desktop and daemon path is removed only in phase 3 of the
+  [native engine Spec](../../../../specs/native-engine-cloud-e2ee.md), after the
+  engine has been on by default through a soak and full `verify:release` passes.
+  Web and mobile are unchanged by that removal.
+
 ## Native Repo (`native-repo*.ts`, `native-workspace-meta.ts`)
 
 - The engine runs only in the separate host process. Daemon and desktop main each
