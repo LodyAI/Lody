@@ -225,6 +225,7 @@ import {
   hasPriorReplayableEntryBefore,
   prepareTurnHandover,
   shouldRetireMountedSessionForAgentIdentity,
+  withPromptSubmittedHandoverFence,
   type TurnHandoverCommitPorts,
   type TurnHandoverPlan,
   type TurnHandoverPreparePorts,
@@ -3434,6 +3435,28 @@ export class SessionExecutionService {
         this.deps.logger.warn(message);
       },
     };
+  }
+
+  private executeHandoverFencedPrompt<E, R>(args: {
+    sessionId: SessionId;
+    handover: SessionPendingAgentSwitchHandover | null;
+    hasPromptStarted: () => boolean;
+    runPrompt: Effect.Effect<void, E, R>;
+  }): Effect.Effect<void, E, R> {
+    return withPromptSubmittedHandoverFence({
+      sessionId: args.sessionId,
+      handover: args.handover,
+      hasPromptStarted: args.hasPromptStarted,
+      updatePendingHandover: (nextHandover) =>
+        this.upsertSessionMeta(args.sessionId, { pendingAgentSwitchHandover: nextHandover }),
+      persistPendingChanges: async () => {
+        await this.deps.workspaceDocument.persistPendingChanges?.('agent-switch-handover');
+      },
+      logWarn: (msg) => {
+        this.deps.logger.warn(msg);
+      },
+      runPrompt: args.runPrompt,
+    });
   }
 
   private prepareSessionTurnHandover(args: {
@@ -7648,7 +7671,7 @@ export class SessionExecutionService {
     let usedHistoryReplay = false;
     let handoverPlan: TurnHandoverPlan = { kind: 'none' };
     let pendingHandoverCommitPlan: TurnHandoverPlan | null = null;
-    let committedHandover = false;
+    let committedHandoverRecord: SessionPendingAgentSwitchHandover | null = null;
     const self = this;
     const turnErrorContext: VisibleSessionTurnUnhandledErrorContext = {
       code: 'session_chat_failed',
@@ -8295,12 +8318,11 @@ export class SessionExecutionService {
           return undefined;
         }
         pendingHandoverCommitPlan = null;
-        yield* commitTurnHandover({
+        committedHandoverRecord = yield* commitTurnHandover({
           plan: commitPlan,
           acpSessionId: nextAcpSessionId,
           ports: self.makeHandoverCommitPorts(sessionId, sessionDoc),
         });
-        committedHandover = true;
         return undefined;
       });
 
@@ -8422,11 +8444,16 @@ export class SessionExecutionService {
 
       // The owner handoff permits one submission. A disconnect after that handoff
       // cannot establish that the replacement did not consume the prompt.
-      yield* ownerChanged ? prompt(promptBlocks) : promptWithStaleACPRecovery(promptBlocks);
+      yield* self.executeHandoverFencedPrompt({
+        sessionId,
+        handover: committedHandoverRecord,
+        hasPromptStarted: () => runtime.promptStarted === true,
+        runPrompt: ownerChanged ? prompt(promptBlocks) : promptWithStaleACPRecovery(promptBlocks),
+      });
 
       yield* completeTurnHandover({
         shouldClear:
-          committedHandover ||
+          committedHandoverRecord !== null ||
           handoverPlan.kind === 'recover' ||
           (handoverPlan.kind === 'none' && handoverPlan.clearStaleHandoverMarker === true),
         clearPendingHandover: () =>
@@ -9345,22 +9372,26 @@ export class SessionExecutionService {
           }
           yield* abortIfCancelled();
 
-          let committedStartSwitchHandover = false;
+          let committedStartHandoverRecord: SessionPendingAgentSwitchHandover | null = null;
           if (handoverPlan.kind !== 'none' && session.acpSessionId) {
             const startAcpSessionId = session.acpSessionId;
-            yield* commitTurnHandover({
+            committedStartHandoverRecord = yield* commitTurnHandover({
               plan: handoverPlan,
               acpSessionId: startAcpSessionId,
               ports: self.makeHandoverCommitPorts(sessionId, sessionDoc),
             });
-            committedStartSwitchHandover = true;
           }
 
-          yield* prompt(promptBlocks);
+          yield* self.executeHandoverFencedPrompt({
+            sessionId,
+            handover: committedStartHandoverRecord,
+            hasPromptStarted: () => runtime.promptStarted === true,
+            runPrompt: prompt(promptBlocks),
+          });
 
           yield* completeTurnHandover({
             shouldClear:
-              committedStartSwitchHandover ||
+              committedStartHandoverRecord !== null ||
               handoverPlan.kind === 'recover' ||
               (handoverPlan.kind === 'none' && handoverPlan.clearStaleHandoverMarker === true),
             clearPendingHandover: () =>

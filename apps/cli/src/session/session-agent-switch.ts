@@ -324,6 +324,9 @@ export function classifyPendingHandoverRecovery(args: {
       readonly needsNotice: boolean;
       readonly expectedPriorHistory: boolean;
     } {
+  if (args.pendingHandover.stage === 'prompt_submitted') {
+    return { status: 'consumed_or_unknown' };
+  }
   const handoverTurnId = args.pendingHandover.triggerUserTurnId;
   const userRow = args.history.find(
     (entry) => entry.id === handoverTurnId && entry.role === 'user'
@@ -331,11 +334,14 @@ export function classifyPendingHandoverRecovery(args: {
   const assistantRow = args.history.find(
     (entry) => entry.id === `assistant:${handoverTurnId}` && entry.role === 'assistant'
   );
-  const consumedOrUnknown =
+  const positiveDeliveryEvidence =
     userRow?.status === 'delivery_unknown' ||
     userRow?.status === 'handled' ||
-    assistantRow?.finished === true ||
     (assistantRow?.items.length ?? 0) > 0;
+  const consumedOrUnknown =
+    args.pendingHandover.stage === 'committed'
+      ? positiveDeliveryEvidence
+      : positiveDeliveryEvidence || assistantRow?.finished === true;
   if (consumedOrUnknown) {
     return { status: 'consumed_or_unknown' };
   }
@@ -591,10 +597,16 @@ export const commitTurnHandover = (args: {
   plan: Extract<TurnHandoverPlan, { readonly kind: 'switch' | 'recover' }>;
   acpSessionId: ACPSessionId;
   ports: TurnHandoverCommitPorts;
-}): Effect.Effect<void, AgentSwitchCommitError> => {
+}): Effect.Effect<SessionPendingAgentSwitchHandover, AgentSwitchCommitError> => {
   const { plan, acpSessionId, ports } = args;
   const shouldWriteNotice = plan.kind === 'switch' || plan.needsNotice;
   const noticeTurnId = formatAgentSwitchedTurnId(plan.triggerUserTurnId);
+  const committedHandover: SessionPendingAgentSwitchHandover = {
+    triggerUserTurnId: plan.triggerUserTurnId,
+    acpSessionId,
+    ...(plan.expectedPriorHistory ? { expectedPriorHistory: true } : {}),
+    stage: 'committed',
+  };
 
   return Effect.uninterruptibleMask((restore) => {
     let noticeWriteStarted = false;
@@ -641,11 +653,7 @@ export const commitTurnHandover = (args: {
             cliType: plan.cliType,
             agentType: plan.agentType,
             acpSessionId,
-            pendingAgentSwitchHandover: {
-              triggerUserTurnId: plan.triggerUserTurnId,
-              acpSessionId,
-              ...(plan.expectedPriorHistory ? { expectedPriorHistory: true } : {}),
-            },
+            pendingAgentSwitchHandover: committedHandover,
           }),
         catch: (cause) =>
           new AgentSwitchCommitError({
@@ -669,6 +677,8 @@ export const commitTurnHandover = (args: {
             }),
         })
       );
+
+      return committedHandover;
     }).pipe(
       Effect.onExit((exit) => {
         if (!Exit.isFailure(exit) || !noticeWriteStarted || metaCommitted) {
@@ -709,5 +719,93 @@ export const completeTurnHandover = (args: {
   return Effect.tryPromise({
     try: () => args.clearPendingHandover(),
     catch: (error) => error,
+  });
+};
+
+/**
+ * Mark `pendingAgentSwitchHandover.stage = 'prompt_submitted'` right before a
+ * switched prompt executes, reverting to `'committed'` only if prompt execution
+ * fails before `agentClient.prompt` ever starts.
+ */
+export const withPromptSubmittedHandoverFence = <A, E, R>(args: {
+  readonly sessionId: SessionId;
+  readonly handover: SessionPendingAgentSwitchHandover | null;
+  readonly hasPromptStarted: () => boolean;
+  readonly updatePendingHandover: (handover: SessionPendingAgentSwitchHandover) => Promise<void>;
+  readonly persistPendingChanges: () => Promise<void>;
+  readonly logWarn: (message: string) => void;
+  readonly runPrompt: Effect.Effect<A, E, R>;
+}): Effect.Effect<A, E, R> => {
+  const { handover } = args;
+  if (!handover) {
+    return args.runPrompt;
+  }
+  const submittedHandover: SessionPendingAgentSwitchHandover = {
+    ...handover,
+    stage: 'prompt_submitted',
+  };
+  const committedHandover: SessionPendingAgentSwitchHandover = {
+    ...handover,
+    stage: 'committed',
+  };
+
+  return Effect.uninterruptibleMask((restore) => {
+    let markedSubmitted = false;
+
+    return Effect.gen(function* () {
+      yield* restore(Effect.void);
+
+      yield* Effect.tryPromise({
+        try: () => args.updatePendingHandover(submittedHandover),
+        catch: (error) => error as E,
+      });
+      markedSubmitted = true;
+
+      yield* Effect.tryPromise({
+        try: () => args.persistPendingChanges(),
+        catch: (error) => error,
+      }).pipe(
+        Effect.catch((error) =>
+          Effect.sync(() => {
+            args.logWarn(
+              `[${args.sessionId}] Failed to persist prompt_submitted handover stage: ${formatErrorMessage(error)}`
+            );
+          })
+        )
+      );
+
+      return yield* restore(args.runPrompt);
+    }).pipe(
+      Effect.onExit((exit) => {
+        if (!Exit.isFailure(exit) || !markedSubmitted || args.hasPromptStarted()) {
+          return Effect.void;
+        }
+        return Effect.tryPromise({
+          try: async () => {
+            await args.updatePendingHandover(committedHandover);
+            await args.persistPendingChanges();
+          },
+          catch: (error) => error,
+        }).pipe(
+          Effect.timeoutOption(HANDOVER_NOTICE_ROLLBACK_TIMEOUT),
+          Effect.flatMap((result) =>
+            Option.isNone(result)
+              ? Effect.sync(() => {
+                  args.logWarn(
+                    `[${args.sessionId}] Timed out reverting prompt_submitted handover stage`
+                  );
+                })
+              : Effect.void
+          ),
+          Effect.catch((error) =>
+            Effect.sync(() => {
+              args.logWarn(
+                `[${args.sessionId}] Failed to revert prompt_submitted handover stage: ${formatErrorMessage(error)}`
+              );
+            })
+          )
+        );
+      })
+    );
   });
 };

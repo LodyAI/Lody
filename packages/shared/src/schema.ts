@@ -662,6 +662,8 @@ export type SessionPendingAgentSwitchHandover = {
   readonly acpSessionId: ACPSessionId;
   /** Whether prior replayable history existed when the handover notice was written. */
   readonly expectedPriorHistory?: boolean;
+  /** Lifecycle stage differentiating committed metadata from an attempted prompt submission. */
+  readonly stage?: 'committed' | 'prompt_submitted';
 };
 
 export type SessionMeta = SessionPullRequestRecordFields & {

@@ -135,11 +135,16 @@ export function resolvePendingAgentSwitchHandover(
     typeof pending.triggerUserTurnId === 'string' ? pending.triggerUserTurnId.trim() : '';
   const acpSessionId = typeof pending.acpSessionId === 'string' ? pending.acpSessionId.trim() : '';
   if (!triggerUserTurnId || !acpSessionId) return undefined;
+  const stage =
+    pending.stage === 'committed' || pending.stage === 'prompt_submitted'
+      ? pending.stage
+      : undefined;
   return {
     triggerUserTurnId,
     acpSessionId: acpSessionId as ACPSessionId,
     ...(typeof pending.expectedPriorHistory === 'boolean'
       ? { expectedPriorHistory: pending.expectedPriorHistory }
       : {}),
+    ...(stage !== undefined ? { stage } : {}),
   };
 }

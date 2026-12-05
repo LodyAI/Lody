@@ -453,6 +453,7 @@ describe('session-agent-switch frontend logic', () => {
       modelIdOverride: 'model-b-1',
       configOptionValuesOverride: {},
       agentRole: null,
+      mcpServerIds: [],
     });
   });
 });

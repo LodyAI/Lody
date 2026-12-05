@@ -94,7 +94,70 @@ type SanitizedCrossProviderText = string & { readonly __sanitizedCrossProvider: 
 
 type RawTextSlot =
   | { readonly kind: 'full'; readonly text: string }
-  | { readonly kind: 'split'; readonly head: string; readonly tail: string };
+  | {
+      readonly kind: 'split';
+      readonly head: string;
+      readonly tail: string;
+      readonly startsInsideOpenPem: boolean;
+    };
+
+/**
+ * Trim only trailing unmatched `)`, `]`, and `}` delimiters from a matched URL
+ * or query value so internal pairs like `file(1).pdf` stay covered while outer
+ * Markdown `[label](url)` or prose wrappers keep their closing punctuation.
+ */
+function trimTrailingUnmatchedDelimiters(raw: string): { value: string; suffix: string } {
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    switch (raw.charCodeAt(i)) {
+      case 0x28:
+        paren += 1;
+        break;
+      case 0x29:
+        paren -= 1;
+        break;
+      case 0x5b:
+        bracket += 1;
+        break;
+      case 0x5d:
+        bracket -= 1;
+        break;
+      case 0x7b:
+        brace += 1;
+        break;
+      case 0x7d:
+        brace -= 1;
+        break;
+      default:
+        break;
+    }
+  }
+  let end = raw.length;
+  while (end > 0) {
+    const code = raw.charCodeAt(end - 1);
+    if (code === 0x29 && paren < 0) {
+      paren += 1;
+      end -= 1;
+    } else if (code === 0x5d && bracket < 0) {
+      bracket += 1;
+      end -= 1;
+    } else if (code === 0x7d && brace < 0) {
+      brace += 1;
+      end -= 1;
+    } else {
+      break;
+    }
+  }
+  return end === raw.length
+    ? { value: raw, suffix: '' }
+    : { value: raw.slice(0, end), suffix: raw.slice(end) };
+}
+
+function isWhitespaceChar(ch: string | undefined): boolean {
+  return ch !== undefined && /\s/.test(ch);
+}
 
 /**
  * Apply best-effort pattern redaction for common credential formats in free text.
@@ -119,8 +182,11 @@ export function redactSensitiveTokens(text: string): string {
   );
   output = output.replace(/\b([a-z][a-z0-9+.-]{0,23}:\/\/)[^/\s'"`<>]+@/gi, '$1***@');
   output = output.replace(
-    /([?&](?:x-amz-(?:signature|credential|security-token)|x-goog-(?:signature|credential)|sig|signature|token|access_token|id_token|refresh_token|api_key|apikey|key|auth|auth_key|secret|password|passwd|pwd|jwt|session|sas|ossaccesskeyid|q-signature)=)[^?&#\s'"`<>()[\]{}]+/gi,
-    '$1***'
+    /([?&](?:x-amz-(?:signature|credential|security-token)|x-goog-(?:signature|credential)|sig|signature|token|access_token|id_token|refresh_token|api_key|apikey|key|auth|auth_key|secret|password|passwd|pwd|jwt|session|sas|ossaccesskeyid|q-signature)=)([^?&#\s'"`<>]+)/gi,
+    (_match, prefix: string, value: string) => {
+      const { suffix } = trimTrailingUnmatchedDelimiters(value);
+      return `${prefix}***${suffix}`;
+    }
   );
 
   return output;
@@ -132,12 +198,13 @@ export function redactSensitiveTokens(text: string): string {
  * parameter naming.
  */
 function stripUrlQueriesAndFragments(text: string): string {
-  return text.replace(/\b[a-z][a-z0-9+.-]{0,23}:\/\/[^\s'"`<>()[\]{}]+/gi, (url) => {
+  return text.replace(/\b[a-z][a-z0-9+.-]{0,23}:\/\/[^\s'"`<>]+/gi, (rawUrl) => {
+    const { value: url, suffix } = trimTrailingUnmatchedDelimiters(rawUrl);
     const queryIndex = url.indexOf('?');
     const hashIndex = url.indexOf('#');
     const cutIndex =
       queryIndex < 0 ? hashIndex : hashIndex < 0 ? queryIndex : Math.min(queryIndex, hashIndex);
-    return cutIndex < 0 ? url : `${url.slice(0, cutIndex)}${url[cutIndex]}***`;
+    return cutIndex < 0 ? rawUrl : `${url.slice(0, cutIndex)}${url[cutIndex]}***${suffix}`;
   });
 }
 
@@ -197,12 +264,71 @@ function captureRawForCap(rawText: string, cap: number): RawTextSlot {
   if (rawText.length <= cap + RAW_SANITIZE_MARGIN * 2) {
     return { kind: 'full', text: rawText };
   }
-  const headBudget = Math.max(1, Math.ceil(cap * 0.45)) + RAW_SANITIZE_MARGIN;
-  const tailBudget = Math.max(1, Math.floor(cap * 0.55)) + RAW_SANITIZE_MARGIN;
+  let headEnd = Math.min(
+    rawText.length,
+    Math.max(1, Math.ceil(cap * 0.45)) + RAW_SANITIZE_MARGIN
+  );
+  if (headEnd < rawText.length && !isWhitespaceChar(rawText[headEnd])) {
+    while (headEnd > 0 && !isWhitespaceChar(rawText[headEnd - 1])) {
+      headEnd -= 1;
+    }
+  }
+
+  let tailStart = Math.max(
+    0,
+    rawText.length - (Math.max(1, Math.floor(cap * 0.55)) + RAW_SANITIZE_MARGIN)
+  );
+  if (tailStart > 0 && !isWhitespaceChar(rawText[tailStart - 1])) {
+    while (tailStart < rawText.length && !isWhitespaceChar(rawText[tailStart])) {
+      tailStart += 1;
+    }
+  }
+  if (tailStart > 0 && tailStart < rawText.length) {
+    let wsStart = tailStart;
+    while (wsStart > 0 && isWhitespaceChar(rawText[wsStart - 1])) {
+      wsStart -= 1;
+    }
+    let wordStart = wsStart;
+    while (wordStart > 0 && !isWhitespaceChar(rawText[wordStart - 1])) {
+      wordStart -= 1;
+    }
+    const prevWord = rawText.slice(wordStart, wsStart).toLowerCase();
+    if (prevWord === 'bearer' || prevWord === 'basic') {
+      while (tailStart < rawText.length && isWhitespaceChar(rawText[tailStart])) {
+        tailStart += 1;
+      }
+      while (tailStart < rawText.length && !isWhitespaceChar(rawText[tailStart])) {
+        tailStart += 1;
+      }
+    }
+  }
+
+  const lastBegin = rawText.lastIndexOf('-----BEGIN ', tailStart);
+  let startsInsideOpenPem = false;
+  if (lastBegin >= 0) {
+    let searchFrom = lastBegin;
+    let pemClosedBeforeTail = false;
+    while (searchFrom < tailStart) {
+      const endTag = rawText.indexOf('-----END ', searchFrom);
+      if (endTag < 0 || endTag >= tailStart) break;
+      const closeIdx = rawText.indexOf('PRIVATE KEY-----', endTag + 9);
+      if (closeIdx >= 0 && closeIdx - endTag <= 64) {
+        const markerEnd = closeIdx + 'PRIVATE KEY-----'.length;
+        if (markerEnd <= tailStart) {
+          pemClosedBeforeTail = true;
+          break;
+        }
+      }
+      searchFrom = endTag + 9;
+    }
+    startsInsideOpenPem = !pemClosedBeforeTail;
+  }
+
   return {
     kind: 'split',
-    head: rawText.slice(0, headBudget),
-    tail: rawText.slice(-tailBudget),
+    head: rawText.slice(0, headEnd),
+    tail: tailStart < rawText.length ? rawText.slice(tailStart) : '',
+    startsInsideOpenPem,
   };
 }
 
@@ -221,22 +347,68 @@ function sanitizeBoundedCrossProviderBody(
       wasMiddleTruncated: truncated.length < sanitized.length,
     };
   }
-  const headBudget = Math.max(1, Math.ceil(maxChars * 0.45)) + RAW_SANITIZE_MARGIN;
-  const tailBudget = Math.max(1, Math.floor(maxChars * 0.55)) + RAW_SANITIZE_MARGIN;
-  const rawHead = slot.kind === 'split' ? slot.head : slot.text.slice(0, headBudget);
-  const rawTail = slot.kind === 'split' ? slot.tail : slot.text.slice(-tailBudget);
+  const resolved = slot.kind === 'split' ? slot : captureRawForCap(slot.text, maxChars);
+  const rawHead = resolved.kind === 'split' ? resolved.head : resolved.text;
+  const rawTail = resolved.kind === 'split' ? resolved.tail : '';
+  const startsInsideOpenPem = resolved.kind === 'split' ? resolved.startsInsideOpenPem : false;
 
-  let sanitizedHead = redactSensitiveTokens(rawHead).replace(
-    /-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----[\s\S]*/,
-    '[REDACTED PRIVATE KEY]'
-  );
-  sanitizedHead = escapeLeadingSlashCommands(stripUrlQueriesAndFragments(sanitizedHead));
+  let sanitizedHead = '';
+  if (rawHead) {
+    sanitizedHead = redactSensitiveTokens(rawHead).replace(
+      /-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----[\s\S]*/,
+      '[REDACTED PRIVATE KEY]'
+    );
+    sanitizedHead = escapeLeadingSlashCommands(stripUrlQueriesAndFragments(sanitizedHead));
+  }
 
-  let sanitizedTail = redactSensitiveTokens(rawTail).replace(
-    /^[\s\S]*?-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----/,
-    '[REDACTED PRIVATE KEY]'
-  );
-  sanitizedTail = escapeLeadingSlashCommands(stripUrlQueriesAndFragments(sanitizedTail));
+  let sanitizedTail = '';
+  if (rawTail) {
+    sanitizedTail = redactSensitiveTokens(rawTail);
+    const endPemMatch = /^[\s\S]*?-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----/;
+    if (endPemMatch.test(sanitizedTail)) {
+      sanitizedTail = sanitizedTail.replace(endPemMatch, '[REDACTED PRIVATE KEY]');
+    } else if (startsInsideOpenPem) {
+      sanitizedTail = '';
+    }
+    if (sanitizedTail) {
+      sanitizedTail = escapeLeadingSlashCommands(stripUrlQueriesAndFragments(sanitizedTail));
+    }
+  }
+
+  if (!sanitizedHead && !sanitizedTail) {
+    return {
+      text: MIDDLE_OMITTED_MARKER.trim().slice(0, maxChars) as SanitizedCrossProviderText,
+      wasMiddleTruncated: true,
+    };
+  }
+  if (!sanitizedTail) {
+    const trailer = MIDDLE_OMITTED_MARKER.trimEnd();
+    if (maxChars <= trailer.length + 1) {
+      return {
+        text: sanitizedHead.slice(0, maxChars) as SanitizedCrossProviderText,
+        wasMiddleTruncated: true,
+      };
+    }
+    const headOutCap = Math.max(0, maxChars - trailer.length);
+    return {
+      text: `${sanitizedHead.slice(0, headOutCap)}${trailer}` as SanitizedCrossProviderText,
+      wasMiddleTruncated: true,
+    };
+  }
+  if (!sanitizedHead) {
+    const leader = MIDDLE_OMITTED_MARKER.trimStart();
+    if (maxChars <= leader.length + 1) {
+      return {
+        text: sanitizedTail.slice(-maxChars) as SanitizedCrossProviderText,
+        wasMiddleTruncated: true,
+      };
+    }
+    const tailOutCap = Math.max(0, maxChars - leader.length);
+    return {
+      text: `${leader}${tailOutCap > 0 ? sanitizedTail.slice(-tailOutCap) : ''}` as SanitizedCrossProviderText,
+      wasMiddleTruncated: true,
+    };
+  }
 
   if (maxChars <= MIDDLE_OMITTED_MARKER.length + 16) {
     return {

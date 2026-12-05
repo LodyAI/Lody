@@ -192,7 +192,7 @@ export function resolveCapacityRetryRunConfig(args: {
   modelIdOverride: string | null;
   configOptionValuesOverride: Record<string, AcpConfigOptionValue>;
   agentRole: SessionTurnAgentRoleSelection;
-  mcpServerIds?: readonly McpServerId[];
+  mcpServerIds: readonly McpServerId[];
 } {
   const { session, history } = args;
   const noticeIndex = findLatestCapacityFailureIndex(history);
@@ -233,6 +233,6 @@ export function resolveCapacityRetryRunConfig(args: {
     modelIdOverride: frozen.modelId ?? null,
     configOptionValuesOverride: frozen.configOptionValues ? { ...frozen.configOptionValues } : {},
     agentRole,
-    ...(frozen.mcpServerIds !== undefined ? { mcpServerIds: [...frozen.mcpServerIds] } : {}),
+    mcpServerIds: frozen.mcpServerIds !== undefined ? [...frozen.mcpServerIds] : [],
   };
 }

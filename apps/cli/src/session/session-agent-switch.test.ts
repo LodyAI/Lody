@@ -22,6 +22,7 @@ import {
   commitTurnHandover,
   prepareTurnHandover,
   shouldRetireMountedSessionForAgentIdentity,
+  withPromptSubmittedHandoverFence,
   type TurnHandoverCommitPorts,
   type TurnHandoverPlan,
   type TurnHandoverPreparePorts,
@@ -426,6 +427,7 @@ describe('session-agent-switch', () => {
           triggerUserTurnId: 'u-2',
           acpSessionId: 'acp-claude-2',
           expectedPriorHistory: true,
+          stage: 'committed',
         });
         expect(postCommitRolledBack).toEqual([]);
 
@@ -506,4 +508,228 @@ describe('session-agent-switch', () => {
       magpieGatewayUrl: undefined,
     });
   });
+
+  it('recovers replay when persistPendingChanges fails at committed stage and finalization stamps empty finished assistant', async () => {
+    const switchPlan: Extract<TurnHandoverPlan, { readonly kind: 'switch' }> = {
+      kind: 'switch',
+      triggerUserTurnId: 'u-2',
+      targetAgentConfigId: claudeConfigId,
+      cliType: 'builtin',
+      agentType: 'claude',
+      fromMeta: baseMeta,
+      toAgentName: 'Claude Code',
+      launchOverlay: { agentConfigId: claudeConfigId },
+      replay: sampleReplay,
+      expectedPriorHistory: true,
+    };
+    let committedMetaPayload:
+      | Parameters<TurnHandoverCommitPorts['commitSwitchedAgentMeta']>[0]
+      | undefined;
+
+    const commitExit = await Effect.runPromiseExit(
+      commitTurnHandover({
+        plan: switchPlan,
+        acpSessionId: 'acp-claude-committed' as ACPSessionId,
+        ports: {
+          sessionId,
+          now: () => 5_000,
+          async writeNotice() {},
+          async removeNotice() {},
+          async commitSwitchedAgentMeta(args) {
+            committedMetaPayload = args;
+          },
+          async persistPendingChanges() {
+            throw new Error('local persist failed before prompt');
+          },
+          logWarn: () => {},
+        },
+      })
+    );
+    expect(Exit.isFailure(commitExit)).toBe(true);
+    expect(committedMetaPayload?.pendingAgentSwitchHandover.stage).toBe('committed');
+
+    const pendingMeta: SessionMeta = {
+      ...baseMeta,
+      agentConfigId: claudeConfigId,
+      cliType: 'builtin',
+      agentType: 'claude',
+      acpSessionId: 'acp-claude-committed' as ACPSessionId,
+      pendingAgentSwitchHandover: committedMetaPayload!.pendingAgentSwitchHandover,
+    };
+
+    const recoveryPlan = await Effect.runPromise(
+      prepareTurnHandover({
+        meta: pendingMeta,
+        acpSessionConfig: {
+          agentConfigId: claudeConfigId,
+          cliType: 'builtin',
+          agentType: 'claude',
+        },
+        executionUserTurnId: 'u-3',
+        ports: makePreparePorts({
+          history: [
+            { id: 'u-1', role: 'user', status: 'handled', items: [] },
+            { id: 'agent-switched:u-2', role: 'system', items: [] },
+            { id: 'u-2', role: 'user', status: 'failed', items: [] },
+            { id: 'assistant:u-2', role: 'assistant', finished: true, items: [] },
+          ],
+          preBoundaryHistory: [{ id: 'u-1', role: 'user', items: [] }],
+        }),
+      })
+    );
+
+    expect(recoveryPlan).toMatchObject({
+      kind: 'recover',
+      triggerUserTurnId: 'u-2',
+      targetAgentConfigId: claudeConfigId,
+      needsNotice: false,
+      expectedPriorHistory: true,
+      replay: sampleReplay,
+    });
+  });
+
+  it.effect(
+    'withPromptSubmittedHandoverFence reverts stage on pre-start failure/interrupt and preserves prompt_submitted after prompt starts',
+    () =>
+      Effect.gen(function* () {
+        const committedHandover = {
+          triggerUserTurnId: 'u-2',
+          acpSessionId: 'acp-claude-1' as ACPSessionId,
+          expectedPriorHistory: true,
+          stage: 'committed' as const,
+        };
+        let storedHandover = committedHandover as SessionMeta['pendingAgentSwitchHandover'];
+        const recordedStages: Array<string | undefined> = [];
+        let persistCount = 0;
+
+        let startedBeforeAbort = false;
+        const preStartExit = yield* Effect.exit(
+          withPromptSubmittedHandoverFence({
+            sessionId,
+            handover: committedHandover,
+            hasPromptStarted: () => startedBeforeAbort,
+            updatePendingHandover: async (next) => {
+              storedHandover = next;
+              recordedStages.push(next.stage);
+            },
+            persistPendingChanges: async () => {
+              persistCount += 1;
+            },
+            logWarn: () => {},
+            runPrompt: Effect.fail(new Error('pre-prompt failure')),
+          })
+        );
+        expect(Exit.isFailure(preStartExit)).toBe(true);
+        expect(recordedStages).toEqual(['prompt_submitted', 'committed']);
+        expect(storedHandover?.stage).toBe('committed');
+        expect(persistCount).toBe(2);
+
+        const preStartRecovery = yield* prepareTurnHandover({
+          meta: {
+            ...baseMeta,
+            agentConfigId: claudeConfigId,
+            cliType: 'builtin',
+            agentType: 'claude',
+            acpSessionId: 'acp-claude-1' as ACPSessionId,
+            pendingAgentSwitchHandover: storedHandover,
+          },
+          acpSessionConfig: {
+            agentConfigId: claudeConfigId,
+            cliType: 'builtin',
+            agentType: 'claude',
+          },
+          executionUserTurnId: 'u-3',
+          ports: makePreparePorts({
+            history: [
+              { id: 'u-1', role: 'user', status: 'handled', items: [] },
+              { id: 'agent-switched:u-2', role: 'system', items: [] },
+              { id: 'u-2', role: 'user', status: 'failed', items: [] },
+              { id: 'assistant:u-2', role: 'assistant', finished: true, items: [] },
+            ],
+            preBoundaryHistory: [{ id: 'u-1', role: 'user', items: [] }],
+          }),
+        });
+        expect(preStartRecovery.kind).toBe('recover');
+
+        let resolvePromptEntered!: () => void;
+        const promptEntered = new Promise<void>((resolve) => {
+          resolvePromptEntered = resolve;
+        });
+        const interruptStages: Array<string | undefined> = [];
+        const interruptedFenceFiber = yield* Effect.forkChild(
+          withPromptSubmittedHandoverFence({
+            sessionId,
+            handover: committedHandover,
+            hasPromptStarted: () => false,
+            updatePendingHandover: async (next) => {
+              storedHandover = next;
+              interruptStages.push(next.stage);
+            },
+            persistPendingChanges: async () => {},
+            logWarn: () => {},
+            runPrompt: Effect.sync(() => {
+              resolvePromptEntered();
+            }).pipe(Effect.andThen(Effect.never)),
+          })
+        );
+        yield* Effect.promise(() => promptEntered);
+        yield* Fiber.interrupt(interruptedFenceFiber);
+        const interruptedFenceExit = yield* Fiber.await(interruptedFenceFiber);
+        expect(Exit.isFailure(interruptedFenceExit)).toBe(true);
+        if (Exit.isFailure(interruptedFenceExit)) {
+          expect(Cause.hasInterruptsOnly(interruptedFenceExit.cause)).toBe(true);
+        }
+        expect(interruptStages).toEqual(['prompt_submitted', 'committed']);
+        expect(storedHandover?.stage).toBe('committed');
+
+        let startedAfterPrompt = false;
+        const postStartExit = yield* Effect.exit(
+          withPromptSubmittedHandoverFence({
+            sessionId,
+            handover: committedHandover,
+            hasPromptStarted: () => startedAfterPrompt,
+            updatePendingHandover: async (next) => {
+              storedHandover = next;
+            },
+            persistPendingChanges: async () => {},
+            logWarn: () => {},
+            runPrompt: Effect.sync(() => {
+              startedAfterPrompt = true;
+            }).pipe(Effect.andThen(Effect.fail(new Error('transport disconnected after start')))),
+          })
+        );
+        expect(Exit.isFailure(postStartExit)).toBe(true);
+        expect(storedHandover?.stage).toBe('prompt_submitted');
+
+        const postStartRecovery = yield* prepareTurnHandover({
+          meta: {
+            ...baseMeta,
+            agentConfigId: claudeConfigId,
+            cliType: 'builtin',
+            agentType: 'claude',
+            acpSessionId: 'acp-claude-1' as ACPSessionId,
+            pendingAgentSwitchHandover: storedHandover,
+          },
+          acpSessionConfig: {
+            agentConfigId: claudeConfigId,
+            cliType: 'builtin',
+            agentType: 'claude',
+          },
+          executionUserTurnId: 'u-3',
+          ports: makePreparePorts({
+            history: [
+              { id: 'u-1', role: 'user', status: 'handled', items: [] },
+              { id: 'agent-switched:u-2', role: 'system', items: [] },
+              { id: 'u-2', role: 'user', status: 'failed', items: [] },
+              { id: 'assistant:u-2', role: 'assistant', finished: false, items: [] },
+            ],
+            preBoundaryHistory: [{ id: 'u-1', role: 'user', items: [] }],
+          }),
+        });
+        expect(postStartRecovery).toEqual({
+          kind: 'none',
+          clearStaleHandoverMarker: true,
+        });
+      })
+  );
 });

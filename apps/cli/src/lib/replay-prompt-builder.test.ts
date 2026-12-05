@@ -961,5 +961,107 @@ describe('buildReplayPromptFromHistory', () => {
       expect(pemResult.promptText).toContain('TAIL_MARKER');
       expect(pemResult.stats.truncated).toBe(true);
     });
+
+    it('strips URLs with parentheses/brackets and redacts huge unbroken credential or unclosed PEM tails on both replay paths', () => {
+      const parenHistory: SessionHistoryInput[] = [
+        {
+          id: 'u-1',
+          role: 'user',
+          timestamp: '2026-10-01T00:00:00Z',
+          fileDiff: [],
+          items: [
+            {
+              type: 'text',
+              text: [
+                'File: https://example.invalid/files/report(1).pdf?X-Amz-Signature=PAREN_AMZ_SECRET',
+                'Query: https://example.invalid/obj?a=f(1)&custom_sig=PAREN_CUSTOM_SECRET#frag=PAREN_FRAG_SECRET',
+                'Markdown: [dl](https://example.invalid/a(1)?sig=PAREN_MD_SECRET)',
+                'Safe: https://example.invalid/files/report[2](clean).pdf',
+              ].join('\n'),
+            },
+          ],
+        },
+        {
+          id: 'agent-switched:u-2',
+          role: 'system',
+          timestamp: '2026-10-01T00:01:00Z',
+          fileDiff: [],
+          items: [{ type: 'system_notice', name: 'agent_switched' }],
+        },
+        {
+          id: 'u-2',
+          role: 'user',
+          timestamp: '2026-10-01T00:01:01Z',
+          fileDiff: [],
+          items: [{ type: 'text', text: 'Continue' }],
+        },
+      ];
+
+      for (const res of [
+        buildReplayPromptFromHistory({
+          mode: 'agent_switch',
+          excludeTurnId: 'u-2',
+          history: parenHistory,
+        }),
+        buildReplayPromptFromHistory({ excludeTurnId: 'u-2', history: parenHistory }),
+      ]) {
+        expect(res.promptText).not.toContain('PAREN_AMZ_SECRET');
+        expect(res.promptText).not.toContain('PAREN_CUSTOM_SECRET');
+        expect(res.promptText).not.toContain('PAREN_FRAG_SECRET');
+        expect(res.promptText).not.toContain('PAREN_MD_SECRET');
+        expect(res.promptText).toContain('https://example.invalid/files/report(1).pdf?***');
+        expect(res.promptText).toContain('https://example.invalid/obj?***');
+        expect(res.promptText).toContain('[dl](https://example.invalid/a(1)?***)');
+        expect(res.promptText).toContain('https://example.invalid/files/report[2](clean).pdf');
+      }
+
+      const hugeInputs = [
+        `HEAD_TAG https://example.invalid/?custom_token=${'x'.repeat(80_000)}TAIL_SECRET`,
+        `HEAD_TAG\nBearer ${'x'.repeat(80_000)}TAIL_SECRET`,
+        `HEAD_TAG\nBearer${' '.repeat(60_000)}TAIL_SECRET`,
+        `HEAD_TAG\n-----BEGIN PRIVATE KEY-----\n${'PEM_SECRET_CHUNK_'.repeat(7_000)}`,
+      ];
+
+      for (const hugeText of hugeInputs) {
+        const hugeHistory: SessionHistoryInput[] = [
+          {
+            id: 'u-huge-1',
+            role: 'user',
+            timestamp: '2026-10-01T00:00:00Z',
+            fileDiff: [],
+            items: [{ type: 'text', text: hugeText }],
+          },
+          {
+            id: 'agent-switched:u-huge-2',
+            role: 'system',
+            timestamp: '2026-10-01T00:01:00Z',
+            fileDiff: [],
+            items: [{ type: 'system_notice', name: 'agent_switched' }],
+          },
+          {
+            id: 'u-huge-2',
+            role: 'user',
+            timestamp: '2026-10-01T00:01:01Z',
+            fileDiff: [],
+            items: [{ type: 'text', text: 'Next' }],
+          },
+        ];
+
+        for (const res of [
+          buildReplayPromptFromHistory({
+            mode: 'agent_switch',
+            excludeTurnId: 'u-huge-2',
+            history: hugeHistory,
+          }),
+          buildReplayPromptFromHistory({ excludeTurnId: 'u-huge-2', history: hugeHistory }),
+        ]) {
+          expect(res.promptText).not.toContain('TAIL_SECRET');
+          expect(res.promptText).not.toContain('PEM_SECRET_CHUNK_');
+          expect(res.promptText).not.toContain('BEGIN PRIVATE KEY');
+          expect(res.promptText).toContain('HEAD_TAG');
+          expect(res.stats.truncated).toBe(true);
+        }
+      }
+    });
   });
 });
