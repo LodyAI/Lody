@@ -98,6 +98,7 @@ type RawTextSlot =
       readonly kind: 'split';
       readonly head: string;
       readonly tail: string;
+      readonly tailContext: string;
       readonly startsInsideOpenPem: boolean;
     };
 
@@ -283,24 +284,18 @@ function captureRawForCap(rawText: string, cap: number): RawTextSlot {
       tailStart += 1;
     }
   }
+  let tailContext = '';
   if (tailStart > 0 && tailStart < rawText.length) {
     let wsStart = tailStart;
     while (wsStart > 0 && isWhitespaceChar(rawText[wsStart - 1])) {
       wsStart -= 1;
     }
-    let wordStart = wsStart;
-    while (wordStart > 0 && !isWhitespaceChar(rawText[wordStart - 1])) {
-      wordStart -= 1;
+    let tailBodyStart = tailStart;
+    while (tailBodyStart < rawText.length && isWhitespaceChar(rawText[tailBodyStart])) {
+      tailBodyStart += 1;
     }
-    const prevWord = rawText.slice(wordStart, wsStart).toLowerCase();
-    if (prevWord === 'bearer' || prevWord === 'basic') {
-      while (tailStart < rawText.length && isWhitespaceChar(rawText[tailStart])) {
-        tailStart += 1;
-      }
-      while (tailStart < rawText.length && !isWhitespaceChar(rawText[tailStart])) {
-        tailStart += 1;
-      }
-    }
+    tailContext = rawText.slice(Math.max(0, wsStart - 64), wsStart);
+    tailStart = tailBodyStart;
   }
 
   const lastBegin = rawText.lastIndexOf('-----BEGIN ', tailStart);
@@ -328,6 +323,7 @@ function captureRawForCap(rawText: string, cap: number): RawTextSlot {
     kind: 'split',
     head: rawText.slice(0, headEnd),
     tail: tailStart < rawText.length ? rawText.slice(tailStart) : '',
+    tailContext,
     startsInsideOpenPem,
   };
 }
@@ -349,8 +345,26 @@ function sanitizeBoundedCrossProviderBody(
   }
   const resolved = slot.kind === 'split' ? slot : captureRawForCap(slot.text, maxChars);
   const rawHead = resolved.kind === 'split' ? resolved.head : resolved.text;
-  const rawTail = resolved.kind === 'split' ? resolved.tail : '';
+  let rawTail = resolved.kind === 'split' ? resolved.tail : '';
+  const tailContext = resolved.kind === 'split' ? resolved.tailContext : '';
   const startsInsideOpenPem = resolved.kind === 'split' ? resolved.startsInsideOpenPem : false;
+
+  if (rawTail && tailContext) {
+    let firstWs = 0;
+    while (firstWs < rawTail.length && !isWhitespaceChar(rawTail[firstWs])) {
+      firstWs += 1;
+    }
+    const firstToken = rawTail.slice(0, firstWs);
+    if (firstToken) {
+      const contextTriggersRedaction =
+        /\b(?:bearer|basic)$/i.test(tailContext) ||
+        redactSensitiveTokens(`${tailContext} ${firstToken}`) !==
+          `${redactSensitiveTokens(tailContext)} ${redactSensitiveTokens(firstToken)}`;
+      if (contextTriggersRedaction) {
+        rawTail = firstWs < rawTail.length ? rawTail.slice(firstWs) : '';
+      }
+    }
+  }
 
   let sanitizedHead = '';
   if (rawHead) {

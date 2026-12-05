@@ -1019,6 +1019,9 @@ describe('buildReplayPromptFromHistory', () => {
         `HEAD_TAG https://example.invalid/?custom_token=${'x'.repeat(80_000)}TAIL_SECRET`,
         `HEAD_TAG\nBearer ${'x'.repeat(80_000)}TAIL_SECRET`,
         `HEAD_TAG\nBearer${' '.repeat(60_000)}TAIL_SECRET`,
+        `HEAD_TAG\nAuthorization:Bearer${' '.repeat(60_000)}TAIL_SECRET_TOKEN_0123456789ABCDEF`,
+        `HEAD_TAG\n"Basic${' '.repeat(60_000)}dXNlcjpzZWNyZXRwYXNzd29yZA==`,
+        `HEAD_TAG\nheader=Bearer${' '.repeat(60_000)}TAIL_SECRET_0123456789ABCDEF\nSafe follow-up line`,
         `HEAD_TAG\n-----BEGIN PRIVATE KEY-----\n${'PEM_SECRET_CHUNK_'.repeat(7_000)}`,
       ];
 
@@ -1056,9 +1059,13 @@ describe('buildReplayPromptFromHistory', () => {
           buildReplayPromptFromHistory({ excludeTurnId: 'u-huge-2', history: hugeHistory }),
         ]) {
           expect(res.promptText).not.toContain('TAIL_SECRET');
+          expect(res.promptText).not.toContain('dXNlcjpzZWNyZXRwYXNzd29yZA==');
           expect(res.promptText).not.toContain('PEM_SECRET_CHUNK_');
           expect(res.promptText).not.toContain('BEGIN PRIVATE KEY');
           expect(res.promptText).toContain('HEAD_TAG');
+          if (hugeText.includes('Safe follow-up line')) {
+            expect(res.promptText).toContain('Safe follow-up line');
+          }
           expect(res.stats.truncated).toBe(true);
         }
       }

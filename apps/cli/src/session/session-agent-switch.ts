@@ -735,7 +735,7 @@ export const withPromptSubmittedHandoverFence = <A, E, R>(args: {
   readonly persistPendingChanges: () => Promise<void>;
   readonly logWarn: (message: string) => void;
   readonly runPrompt: Effect.Effect<A, E, R>;
-}): Effect.Effect<A, E, R> => {
+}): Effect.Effect<A, E | AgentSwitchCommitError, R> => {
   const { handover } = args;
   if (!handover) {
     return args.runPrompt;
@@ -757,22 +757,24 @@ export const withPromptSubmittedHandoverFence = <A, E, R>(args: {
 
       yield* Effect.tryPromise({
         try: () => args.updatePendingHandover(submittedHandover),
-        catch: (error) => error as E,
+        catch: (cause) =>
+          new AgentSwitchCommitError({
+            sessionId: args.sessionId,
+            message: `Failed to mark prompt_submitted handover stage: ${formatErrorMessage(cause)}`,
+            cause,
+          }),
       });
       markedSubmitted = true;
 
       yield* Effect.tryPromise({
         try: () => args.persistPendingChanges(),
-        catch: (error) => error,
-      }).pipe(
-        Effect.catch((error) =>
-          Effect.sync(() => {
-            args.logWarn(
-              `[${args.sessionId}] Failed to persist prompt_submitted handover stage: ${formatErrorMessage(error)}`
-            );
-          })
-        )
-      );
+        catch: (cause) =>
+          new AgentSwitchCommitError({
+            sessionId: args.sessionId,
+            message: `Failed to persist prompt_submitted handover stage: ${formatErrorMessage(cause)}`,
+            cause,
+          }),
+      });
 
       return yield* restore(args.runPrompt);
     }).pipe(

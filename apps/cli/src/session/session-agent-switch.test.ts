@@ -730,6 +730,68 @@ describe('session-agent-switch', () => {
           kind: 'none',
           clearStaleHandoverMarker: true,
         });
+
+        let persistFailureStored = committedHandover as SessionMeta['pendingAgentSwitchHandover'];
+        const persistFailureStages: Array<string | undefined> = [];
+        let runPromptCalls = 0;
+        const persistFailureExit = yield* Effect.exit(
+          withPromptSubmittedHandoverFence({
+            sessionId,
+            handover: committedHandover,
+            hasPromptStarted: () => false,
+            updatePendingHandover: async (next) => {
+              persistFailureStored = next;
+              persistFailureStages.push(next.stage);
+            },
+            persistPendingChanges: async () => {
+              throw new Error('local persist failed before prompt');
+            },
+            logWarn: () => {},
+            runPrompt: Effect.sync(() => {
+              runPromptCalls += 1;
+            }),
+          })
+        );
+        expect(runPromptCalls).toBe(0);
+        expect(Exit.isFailure(persistFailureExit)).toBe(true);
+        if (Exit.isFailure(persistFailureExit)) {
+          expect(Cause.squash(persistFailureExit.cause)).toBeInstanceOf(AgentSwitchCommitError);
+        }
+        expect(persistFailureStages).toEqual(['prompt_submitted', 'committed']);
+        expect(persistFailureStored?.stage).toBe('committed');
+
+        const afterPersistFailureRecovery = yield* prepareTurnHandover({
+          meta: {
+            ...baseMeta,
+            agentConfigId: claudeConfigId,
+            cliType: 'builtin',
+            agentType: 'claude',
+            acpSessionId: 'acp-claude-1' as ACPSessionId,
+            pendingAgentSwitchHandover: persistFailureStored,
+          },
+          acpSessionConfig: {
+            agentConfigId: claudeConfigId,
+            cliType: 'builtin',
+            agentType: 'claude',
+          },
+          executionUserTurnId: 'u-3',
+          ports: makePreparePorts({
+            history: [
+              { id: 'u-1', role: 'user', status: 'handled', items: [] },
+              { id: 'agent-switched:u-2', role: 'system', items: [] },
+              { id: 'u-2', role: 'user', status: 'failed', items: [] },
+              { id: 'assistant:u-2', role: 'assistant', finished: true, items: [] },
+            ],
+            preBoundaryHistory: [{ id: 'u-1', role: 'user', items: [] }],
+          }),
+        });
+        expect(afterPersistFailureRecovery).toMatchObject({
+          kind: 'recover',
+          triggerUserTurnId: 'u-2',
+          targetAgentConfigId: claudeConfigId,
+          expectedPriorHistory: true,
+          replay: sampleReplay,
+        });
       })
   );
 });

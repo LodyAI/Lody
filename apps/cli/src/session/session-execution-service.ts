@@ -216,6 +216,7 @@ import {
 } from './session-dispatch-logic';
 import { buildPrompt } from './session-execution-helpers';
 import {
+  AgentSwitchCommitError,
   AgentSwitchHistorySyncError,
   AgentSwitchValidationError,
   applySwitchLaunchOverlay,
@@ -3442,7 +3443,7 @@ export class SessionExecutionService {
     handover: SessionPendingAgentSwitchHandover | null;
     hasPromptStarted: () => boolean;
     runPrompt: Effect.Effect<void, E, R>;
-  }): Effect.Effect<void, E, R> {
+  }): Effect.Effect<void, E | AgentSwitchCommitError, R> {
     return withPromptSubmittedHandoverFence({
       sessionId: args.sessionId,
       handover: args.handover,
