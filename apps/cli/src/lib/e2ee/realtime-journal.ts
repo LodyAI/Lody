@@ -1301,6 +1301,16 @@ export class RealtimeJournal {
           const retained = this.response(db, owned.request, index);
           if (retained === null || !sameBytes(retained, frame))
             throw new Error('Realtime response was not retained');
+          const hasPending = db
+            .prepare(
+              "SELECT 1 FROM sqlite_master WHERE type='table' AND name='realtime_pending_acks'"
+            )
+            .get();
+          if (hasPending && index === 0) {
+            db.prepare(`DELETE FROM realtime_pending_acks WHERE ${whereKey}`).run(
+              ...keyValues(owned.request)
+            );
+          }
           return retained;
         })
         .immediate()
@@ -1314,6 +1324,88 @@ export class RealtimeJournal {
     const owned = this.permits.get(permit);
     if (!owned?.pendingResponse) throw new RealtimeJournalError('permit');
     return this.retainResponse(permit, owned.pendingResponse);
+  }
+
+  retainPendingAck(permit: RealtimeStartPermit, ackJson: string): void {
+    const owned = this.permits.get(permit);
+    if (!owned) throw new RealtimeJournalError('permit');
+    this.withDatabase((db) =>
+      db
+        .transaction(() => {
+          const request = this.matching(db, owned.request);
+          if (request.claim !== owned.claim || request.state === 'received')
+            throw new RealtimeJournalError('permit');
+          db.exec(
+            'CREATE TABLE IF NOT EXISTS realtime_pending_acks (genesis TEXT NOT NULL, workspace_id TEXT NOT NULL, target_machine_id TEXT NOT NULL, request_id TEXT NOT NULL, ack_json TEXT NOT NULL, PRIMARY KEY (genesis, workspace_id, target_machine_id, request_id)) WITHOUT ROWID'
+          );
+          db.prepare(
+            `INSERT OR REPLACE INTO realtime_pending_acks (genesis, workspace_id, target_machine_id, request_id, ack_json) VALUES (?, ?, ?, ?, ?)`
+          ).run(...keyValues(owned.request), ackJson);
+        })
+        .immediate()
+    );
+  }
+
+  readPendingAck(input: RealtimeJournalRequest): string | null {
+    const request = copyRequest(input);
+    return this.withDatabase((db) => {
+      this.matching(db, request);
+      const hasTable = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='realtime_pending_acks'")
+        .get();
+      if (!hasTable) return null;
+      const row = db
+        .prepare(`SELECT ack_json FROM realtime_pending_acks WHERE ${whereKey}`)
+        .get(...keyValues(request)) as { ack_json?: unknown } | undefined;
+      return typeof row?.ack_json === 'string' ? row.ack_json : null;
+    });
+  }
+
+  retainResponseForPendingAck(input: RealtimeJournalRequest, frameBytes: Uint8Array): Uint8Array {
+    const request = copyRequest(input);
+    const frame = Uint8Array.from(z.instanceof(Uint8Array).parse(frameBytes));
+    return this.withDatabase((db) =>
+      db
+        .transaction(() => {
+          const row = this.matching(db, request);
+          if (row.state === 'received') throw new RealtimeJournalError('permit');
+          const existing = this.response(db, request, 0);
+          if (existing) {
+            if (!sameBytes(existing, frame)) throw new RealtimeJournalError('response_conflict');
+            db.prepare(`DELETE FROM realtime_pending_acks WHERE ${whereKey}`).run(
+              ...keyValues(request)
+            );
+            return existing;
+          }
+          const hasTable = db
+            .prepare(
+              "SELECT 1 FROM sqlite_master WHERE type='table' AND name='realtime_pending_acks'"
+            )
+            .get();
+          const pending = hasTable
+            ? db
+                .prepare(`SELECT ack_json FROM realtime_pending_acks WHERE ${whereKey}`)
+                .get(...keyValues(request))
+            : undefined;
+          if (!pending) throw new RealtimeJournalError('permit');
+          db.prepare(`INSERT INTO realtime_responses
+          (genesis, workspace_id, target_machine_id, request_id, position, frame, digest)
+          VALUES (?, ?, ?, ?, ?, ?, ?)`).run(
+            ...keyValues(request),
+            0,
+            Buffer.from(frame),
+            digest(frame)
+          );
+          db.prepare(`DELETE FROM realtime_pending_acks WHERE ${whereKey}`).run(
+            ...keyValues(request)
+          );
+          const retained = this.response(db, request, 0);
+          if (retained === null || !sameBytes(retained, frame))
+            throw new Error('Realtime response was not retained');
+          return retained;
+        })
+        .immediate()
+    );
   }
 
   /** Match the full original request before reading an owned response copy.

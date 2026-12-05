@@ -467,24 +467,29 @@ export async function attachNativeEncryptedWorkspace(
   let serial: Promise<unknown> = Promise.resolve();
   let closed = false;
   let halted = false;
+  let everInstalled = false;
   let syncEpoch = 0;
   let slot: { source?: TokenSource } | undefined;
   let interest: Promise<{ release(): Promise<void> } | undefined> | undefined;
-  const pauseRemoteAndSealing = async () => {
+  const pauseRemoteAndSealing = async (preservePending: boolean) => {
     cancelRetry?.();
     cancelRetry = undefined;
     if (slot?.source === options.contentToken) slot.source = undefined;
     setNativeNamespaceRemote(client, workspaceId, undefined);
     remoteConfigured = false;
     keyringInstalled = false;
-    void interest?.then((held) => held?.release()).catch(() => {});
+    const heldInterest = interest;
     interest = undefined;
-    setNativeWriterState(client, workspaceId, 'read-only');
+    await heldInterest?.then((held) => held?.release()).catch(() => {});
+    if (!preservePending) {
+      setNativeWriterState(client, workspaceId, 'read-only');
+    }
     await client.keyringHoldSealing(workspaceId, options.writer);
     await client.setSnapshotPolicy(workspaceId, {
       ...NATIVE_ENCRYPTED_SNAPSHOT_POLICY,
       enabled: false,
     });
+    await client.removeRemote(workspaceId, NATIVE_CONTENT_REMOTE_ID).catch(() => {});
   };
   const holdLiveRooms = async () => {
     const rooms = nativeLiveRooms(workspaceId, options.machineId);
@@ -500,13 +505,14 @@ export async function attachNativeEncryptedWorkspace(
     try {
       ({ mayWrite } = await options.syncKeyring());
     } catch (error) {
-      await pauseRemoteAndSealing().catch(() => {});
+      await pauseRemoteAndSealing(!halted && !everInstalled).catch(() => {});
       throw error;
     }
     if (closed || halted || myEpoch !== syncEpoch) {
-      await pauseRemoteAndSealing().catch(() => {});
+      await pauseRemoteAndSealing(false).catch(() => {});
       return;
     }
+    everInstalled = true;
     keyringInstalled = true;
     setNativeWriterState(client, workspaceId, mayWrite ? 'bound' : 'read-only');
     await client.setSnapshotPolicy(workspaceId, {
@@ -516,12 +522,16 @@ export async function attachNativeEncryptedWorkspace(
     if (options.webSocket === false) await client.setLiveTransport(workspaceId, { mode: 'sse' });
     recordNativeNamespace(workspaceId, options.webSocket === false ? 'sse' : 'engine-default');
     if (!closed && !halted && myEpoch === syncEpoch)
-      slot ??= await serveTokens(client, workspaceId, options.contentToken, mayWrite);
+      slot = await serveTokens(client, workspaceId, options.contentToken, mayWrite);
     if (!closed && !halted && myEpoch === syncEpoch && !remoteConfigured)
       await configureContentRemote().catch((error: unknown) =>
         options.onRemoteConfigureFailure?.(error)
       );
-    if (!closed && !halted && myEpoch === syncEpoch && remoteConfigured)
+    if (closed || halted || myEpoch !== syncEpoch) {
+      await pauseRemoteAndSealing(false).catch(() => {});
+      return;
+    }
+    if (remoteConfigured)
       interest ??= holdLiveRooms().catch(() => {
         interest = undefined;
         return undefined;
@@ -619,12 +629,13 @@ export async function attachNativeEncryptedWorkspace(
       retryDelay = REMOTE_RETRY_FIRST_MS;
       return reinstall();
     },
-    haltSealing: () => {
+    haltSealing: async () => {
       halted = true;
       syncEpoch += 1;
-      return run(async () => {
-        await pauseRemoteAndSealing();
-      });
+      await pauseRemoteAndSealing(false);
+      void run(async () => {
+        if (halted) await pauseRemoteAndSealing(false);
+      }).catch(() => {});
     },
     wipe: () =>
       run(async () => {

@@ -904,31 +904,6 @@ function recordUpgradeRequiredStop(
   }
 }
 
-function clearUpgradeRequiredStop(directory: string, stop: UpgradeRequiredStopEntry): void {
-  const db = openUpgradeHaltsDb(directory, false);
-  if (!db) return;
-  try {
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      db.prepare(
-        'DELETE FROM upgrade_halts WHERE genesis_hash=? AND position=? AND head_hash=? AND required_version=? AND required_capabilities=?'
-      ).run(
-        stop.genesisHash,
-        stop.position,
-        stop.headHash,
-        stop.requiredVersion,
-        encodeCapabilities(stop.requiredCapabilities)
-      );
-      db.exec('COMMIT');
-    } catch (error) {
-      db.exec('ROLLBACK');
-      throw error;
-    }
-  } finally {
-    db.close();
-  }
-}
-
 function isStopSupportedByClient(stop: UpgradeRequiredStopEntry): boolean {
   if (stop.requiredVersion > SUPPORTED_SNAPSHOT_VERSION) return false;
   return stop.requiredCapabilities.every((code) => SUPPORTED_STATE_CAPABILITIES.has(code));
@@ -1927,7 +1902,7 @@ async function openWorkspaceOwned(
               formalView = candidateView;
             }
             const verifyStopsAgainstView = (
-              wsStops: readonly PersistedUpgradeStop[],
+              wsStops: readonly UpgradeRequiredStopEntry[],
               pStops: readonly { readonly position: number; readonly headHex: string }[],
               view: import('@lody/e2ee-core/protocol').LedgerView
             ) =>
@@ -1952,8 +1927,65 @@ async function openWorkspaceOwned(
                 }
               });
             yield* verifyStopsAgainstView(stopsAfterCommit, pinStopsAfterCommit, formalView);
+            const commitLockDb = yield* Effect.acquireRelease(
+              Effect.try({
+                try: () => {
+                  const conn = openUpgradeHaltsDb(directory, true)!;
+                  conn.exec('BEGIN IMMEDIATE');
+                  return conn;
+                },
+                catch: () => new Error('e2ee_upgrade_required'),
+              }),
+              (conn) =>
+                Effect.sync(() => {
+                  try {
+                    conn.exec('ROLLBACK');
+                  } catch {
+                    undefined;
+                  }
+                  try {
+                    conn.close();
+                  } catch {
+                    undefined;
+                  }
+                })
+            );
             const preCommitWorkspaceStops = yield* Effect.try({
-              try: () => readUpgradeRequiredStops(directory, binding.genesisHash),
+              try: () => {
+                const rows = commitLockDb
+                  .prepare(
+                    'SELECT genesis_hash, position, head_hash, required_version, required_capabilities FROM upgrade_halts WHERE genesis_hash=? ORDER BY position ASC, required_version ASC'
+                  )
+                  .all(binding.genesisHash) as Array<{
+                  genesis_hash?: unknown;
+                  position?: unknown;
+                  head_hash?: unknown;
+                  required_version?: unknown;
+                  required_capabilities?: unknown;
+                }>;
+                return rows.map((row): UpgradeRequiredStopEntry => {
+                  if (
+                    typeof row.genesis_hash !== 'string' ||
+                    typeof row.position !== 'number' ||
+                    !Number.isSafeInteger(row.position) ||
+                    row.position < 0 ||
+                    typeof row.head_hash !== 'string' ||
+                    !/^[0-9a-f]{64}$/.test(row.head_hash) ||
+                    typeof row.required_version !== 'number' ||
+                    !Number.isSafeInteger(row.required_version) ||
+                    row.required_version < 0
+                  ) {
+                    throw new Error('e2ee_upgrade_required');
+                  }
+                  return {
+                    genesisHash: row.genesis_hash,
+                    position: row.position,
+                    headHash: row.head_hash,
+                    requiredVersion: row.required_version,
+                    requiredCapabilities: decodeCapabilities(row.required_capabilities ?? ''),
+                  };
+                });
+              },
               catch: () => new Error('e2ee_upgrade_required'),
             });
             const preCommitPinStops = yield* runtime
@@ -1976,12 +2008,24 @@ async function openWorkspaceOwned(
                 .reconcilePinUpgradeStops()
                 .pipe(Effect.mapError(() => new Error('e2ee_upgrade_required')));
             }
-            for (const stop of preCommitWorkspaceStops) {
-              yield* Effect.try({
-                try: () => clearUpgradeRequiredStop(directory, stop),
-                catch: () => new Error('e2ee_upgrade_required'),
-              });
-            }
+            yield* Effect.try({
+              try: () => {
+                const del = commitLockDb.prepare(
+                  'DELETE FROM upgrade_halts WHERE genesis_hash=? AND position=? AND head_hash=? AND required_version=? AND required_capabilities=?'
+                );
+                for (const stop of preCommitWorkspaceStops) {
+                  del.run(
+                    stop.genesisHash,
+                    stop.position,
+                    stop.headHash,
+                    stop.requiredVersion,
+                    encodeCapabilities(stop.requiredCapabilities)
+                  );
+                }
+                commitLockDb.exec('COMMIT');
+              },
+              catch: () => new Error('e2ee_upgrade_required'),
+            });
           })
         );
         const recheckedStops = yield* Effect.try({

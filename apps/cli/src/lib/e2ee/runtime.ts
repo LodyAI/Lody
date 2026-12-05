@@ -604,6 +604,62 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
           try: () => unlink(join(options.directory, String(cache.name) + suffix)),
           catch: () => failure('storage'),
         }).pipe(Effect.catch(() => Effect.void));
+    } else if (!genesisRecord && typeof cache.origin === 'string') {
+      const retainedOrigin = yield* sql(() => loadRetainedOrigin(db, cache.origin as string));
+      if (!pin || pin.length < retainedOrigin.state.length)
+        return yield* failure('local-history-recovery-required');
+      const restoredOriginView = yield* Effect.fromResult(
+        restoreVerifiedState(retainedOrigin.state)
+      ).pipe(Effect.mapError(() => failure('local-history-recovery-required')));
+      if (!restoredOriginView.genesis.equals(genesis))
+        return yield* failure('local-evidence-conflict');
+      const suffixRows = yield* loadOriginalsPaged(retainedOrigin.state.length - 1);
+      const suffixOriginals = suffixRows.map((row) => row.record);
+      const rebuiltView =
+        suffixOriginals.length > 0
+          ? yield* extendLedgerEffect(restoredOriginView, suffixOriginals, endpoint).pipe(
+              Effect.mapError((error) =>
+                error instanceof LedgerError &&
+                ![
+                  'native-unavailable',
+                  'upgrade-required',
+                  'unknown-version',
+                  'unknown-operation',
+                ].includes(error.code)
+                  ? failure('local-history-recovery-required')
+                  : error
+              )
+            )
+          : restoredOriginView;
+      if (!Result.getOrThrow(hasVerifiedTip(rebuiltView, pin)))
+        return yield* failure('local-evidence-conflict');
+      const name = `ledger-feed-${randomUUID()}.sqlite`;
+      feed = yield* openFeed(name, retainedOrigin, {
+        length: retainedOrigin.state.length,
+        head: restoredOriginView.head,
+      });
+      if (suffixOriginals.length > 0 && lastOriginal.locator) {
+        yield* feed.accept(
+          {
+            requestOffset: retainedOrigin.offset,
+            nextOffset: lastOriginal.locator,
+            records: suffixOriginals,
+            upToDate: true,
+          },
+          endpoint
+        );
+      }
+      compactedAt = retainedOrigin.state.length;
+      yield* sql(() => {
+        db.prepare('UPDATE cache SET name=? WHERE id=1').run(name);
+      });
+      for (const suffix of /^ledger-feed(?:-[0-9a-f-]{36})?\.sqlite$/.test(String(cache.name))
+        ? ['', '-wal', '-shm']
+        : [])
+        yield* Effect.tryPromise({
+          try: () => unlink(join(options.directory, String(cache.name) + suffix)),
+          catch: () => failure('storage'),
+        }).pipe(Effect.catch(() => Effect.void));
     } else {
       if (!genesisRecord) return yield* failure('local-history-recovery-required');
       const allOriginals = yield* loadOriginalsPaged(-1);
@@ -1154,7 +1210,9 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
                 const origin = yield* feed
                   .rebase()
                   .pipe(Effect.provideService(VerifiedLedger, rebaseVerified?.service ?? verified));
-                yield* sql(() => saveRetainedOrigin(db, origin));
+                if (!ingestOptions?.deferVerifiedCheck) {
+                  yield* sql(() => saveRetainedOrigin(db, origin));
+                }
               })
             );
             if (Result.isFailure(compacted)) {
@@ -1166,6 +1224,16 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
               ).pipe(Effect.ignoreCause);
             }
             compactedAt = length;
+          } else if (!ingestOptions?.deferVerifiedCheck && length > compactedAt) {
+            const originAfterDeferred = yield* Effect.result(
+              Effect.gen(function* () {
+                const origin = yield* feed
+                  .rebase()
+                  .pipe(Effect.provideService(VerifiedLedger, verified));
+                yield* sql(() => saveRetainedOrigin(db, origin));
+              })
+            );
+            if (Result.isSuccess(originAfterDeferred)) compactedAt = length;
           }
           return yield* status();
         })

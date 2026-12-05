@@ -80,6 +80,19 @@ export function makeEncryptedRpcReceiver(options: {
       }
     }
     if (!response) {
+      const pendingAckJson = yield* attempt(() => journal.readPendingAck?.(request) ?? null);
+      if (pendingAckJson !== null) {
+        if (!options.isOpen() || authorization.isCurrent?.() === false) return;
+        const ack = JSON.parse(pendingAckJson) as E2eeDispatchAck;
+        const sealed = yield* Effect.result(options.native.sealAck(options.machineId, opened, ack));
+        if (Result.isFailure(sealed)) return;
+        response = yield* attempt(() =>
+          journal.retainResponseForPendingAck(request, sealed.success)
+        );
+        pendingAcks.delete(opened.requestId);
+      }
+    }
+    if (!response) {
       const pendingAck = pendingAcks.get(opened.requestId);
       if (pendingAck) {
         if (!options.isOpen() || authorization.isCurrent?.() === false) return;
@@ -107,6 +120,7 @@ export function makeEncryptedRpcReceiver(options: {
         try: () => options.offer(opened.args),
         catch: (cause) => cause,
       });
+      yield* attempt(() => journal.retainPendingAck?.(claim.permit, JSON.stringify(ack)));
       pendingAcks.set(opened.requestId, { permit: claim.permit, ack });
       const sealed = yield* Effect.result(options.native.sealAck(options.machineId, opened, ack));
       if (Result.isFailure(sealed)) return;

@@ -5936,8 +5936,14 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
             () => import('@lody/shared/node/native-encrypted-workspace')
           );
           let holdSealingCalls = 0;
+          let removeRemoteCalls = 0;
           let lastSnapshotEnabled: boolean | undefined;
           let configureRemoteCalls = 0;
+          let registeredGetToken:
+            | ((args: {
+                rejectedToken?: string;
+              }) => Promise<{ token: string; expiresInMs: number }>)
+            | undefined;
           const inFlightSync = Promise.withResolvers<{ mayWrite: boolean }>();
           let syncAttempt = 0;
           const fakeNativeClient = {
@@ -5948,6 +5954,9 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
             configureRemote: async () => {
               configureRemoteCalls++;
             },
+            removeRemote: async () => {
+              removeRemoteCalls++;
+            },
             createRoom: async () => undefined,
             holdRoomInterest: async () => ({ release: async () => undefined }),
             subscribeRemoteStatus: async () => ({ unsubscribe: async () => undefined }),
@@ -5956,7 +5965,13 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
               holdSealingCalls++;
             },
             setAuthToken: async () => undefined,
-            registerAuthProvider: async () => undefined,
+            registerAuthProvider: async (config: {
+              getToken: (args: {
+                rejectedToken?: string;
+              }) => Promise<{ token: string; expiresInMs: number }>;
+            }) => {
+              registeredGetToken = config.getToken;
+            },
             getRemoteStatus: async () => [],
             flockBatch: async () => undefined,
             subscribeAuthErrors: async () => ({ unsubscribe: async () => undefined }),
@@ -5975,9 +5990,9 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
               }),
               syncKeyring: () => {
                 syncAttempt++;
-                return syncAttempt === 1
-                  ? Promise.resolve({ mayWrite: true })
-                  : inFlightSync.promise;
+                return syncAttempt === 2
+                  ? inFlightSync.promise
+                  : Promise.resolve({ mayWrite: true });
               },
               pendingWipe: {
                 read: async () => false,
@@ -5995,12 +6010,102 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
           expect(lastSnapshotEnabled).toBe(true);
           expect(configureRemoteCalls).toBe(1);
           const refreshFlight = attachedNative.refresh();
-          const haltFlight = attachedNative.haltSealing();
-          inFlightSync.resolve({ mayWrite: true });
-          yield* Effect.promise(() => Promise.all([refreshFlight, haltFlight]));
+          yield* Effect.promise(() => attachedNative.haltSealing());
           expect(holdSealingCalls).toBeGreaterThanOrEqual(1);
+          expect(removeRemoteCalls).toBeGreaterThanOrEqual(1);
           expect(lastSnapshotEnabled).toBe(false);
+          yield* Effect.promise(() =>
+            expect(registeredGetToken!({})).rejects.toThrow('native_content_token_unavailable')
+          );
+          inFlightSync.resolve({ mayWrite: true });
+          yield* Effect.promise(() => refreshFlight);
+          expect(lastSnapshotEnabled).toBe(false);
+          yield* Effect.promise(() => attachedNative.refresh());
+          expect(lastSnapshotEnabled).toBe(true);
+          const recoveredToken = yield* Effect.promise(() => registeredGetToken!({}));
+          expect(recoveredToken.token).toBe('tok-1');
           attachedNative.close();
+
+          let crossConnOffers = 0;
+          let crossConnDelivered = 0;
+          let crossConnSealOk = false;
+          let crossConnPendingAck: string | null = null;
+          let crossConnSavedResponse: Uint8Array | null = null;
+          let crossConnClaimed = false;
+          const sharedCrossConnJournal = {
+            receive: () => undefined,
+            readResponse: () => crossConnSavedResponse,
+            claim: () => {
+              if (crossConnClaimed) return { state: 'existing' };
+              crossConnClaimed = true;
+              return { state: 'claimed', permit: {} };
+            },
+            retainPendingAck: (_permit: unknown, ackJson: string) => {
+              crossConnPendingAck = ackJson;
+            },
+            readPendingAck: () => crossConnPendingAck,
+            retainResponseForPendingAck: (_req: unknown, frame: Uint8Array) => {
+              crossConnSavedResponse = frame;
+              crossConnPendingAck = null;
+              return frame;
+            },
+            retainResponse: (_permit: unknown, entry: { frame: Uint8Array }) => {
+              crossConnSavedResponse = entry.frame;
+              crossConnPendingAck = null;
+              return entry.frame;
+            },
+          };
+          const makeCrossConnReceiver = () =>
+            makeEncryptedRpcReceiver({
+              workspaceId: 'workspace',
+              genesis: fx.genesisHex,
+              machineId: prepared.deviceId,
+              native: {
+                openDispatch: () =>
+                  Effect.succeed({
+                    requestId: 'req-cross-conn',
+                    requesterDevice: hex(fx.owner.publicKey.toBytes()),
+                    expiresAt: Date.now() + 60_000,
+                    frame: new Uint8Array([1]),
+                    args: { userTurnId: 'turn-cross' },
+                  }),
+                retainIncoming: () => Effect.void,
+                sealAck: () =>
+                  crossConnSealOk
+                    ? Effect.succeed(new Uint8Array([9]))
+                    : Effect.fail(new Error('e2ee_upgrade_required')),
+                responseStream: () => 'resp',
+              } as never,
+              journal: () => sharedCrossConnJournal as never,
+              authorize: () =>
+                Effect.succeed({ _tag: 'Authorized' as const, isCurrent: () => true }),
+              isOpen: () => true,
+              offer: async () => {
+                crossConnOffers++;
+                return { accepted: true } as never;
+              },
+            });
+          yield* makeCrossConnReceiver()(
+            { id: 'req-cross-conn', frame: '01' },
+            {
+              deliver: async () => {
+                crossConnDelivered++;
+              },
+            }
+          );
+          expect(crossConnOffers).toBe(1);
+          expect(crossConnDelivered).toBe(0);
+          crossConnSealOk = true;
+          yield* makeCrossConnReceiver()(
+            { id: 'req-cross-conn', frame: '01' },
+            {
+              deliver: async () => {
+                crossConnDelivered++;
+              },
+            }
+          );
+          expect(crossConnOffers).toBe(1);
+          expect(crossConnDelivered).toBe(1);
 
           const extraValidRecord = yield* signLedgerRecord(
             Result.getOrThrow(
