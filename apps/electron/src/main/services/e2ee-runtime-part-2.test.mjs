@@ -52,7 +52,8 @@ import {
   workspaceId,
   ledgerId,
   declareThroughHost,
-  declaredRecords
+  declaredRecords,
+  decodeRecord
 } from './e2ee-runtime-test-helpers.mjs'
 
 for (const outcome of ['unsigned', 'uncertain', 'committed', 'competing', 'admitted', 'revoked']) {
@@ -1436,6 +1437,141 @@ for (const damaged of [false, true, 'header'])
         })
       )
   })
+
+void test('a tag 16 whose reply was lost installs its new key after a restart, even when another command runs first', async (t) => {
+  const directory = await fixture(t)
+  let prepared, records, view, genesis, cloudTarget
+  const groups = new Map()
+  let loseReply = true,
+    landed
+  await execute(
+    Effect.gen(function* () {
+      const owner = yield* ownerWithHost(directory)
+      prepared = yield* bind(owner)
+      records = (yield* declaredRecords(owner.custody, prepared)).records
+      genesis = Result.getOrThrow(Bytes.genesisHash(Buffer.from(prepared.genesisHashHex, 'hex')))
+      view = Result.getOrThrow(
+        verifyLedger({
+          anchor: genesis,
+          records,
+          checkpoint: { head: hashRecordBytes(records.at(-1)), length: records.length }
+        })
+      )
+      const signer = yield* owner.custody.openDevice(genesis)
+      const cloud = yield* owner.custody.prepareDevice()
+      const record = yield* signLedgerRecord(
+        Result.getOrThrow(
+          prepareLedgerCommand(view, ledgerId(signer), {
+            _tag: 'AdmitCloudMachine',
+            keyBundle: cloud.keyBundle,
+            possessionDigest: Result.getOrThrow(Bytes.possessionDigest(new Uint8Array(32).fill(5))),
+            machineId: 'cloud-runner',
+            replaces: null
+          })
+        ),
+        signer.ledgerSigner
+      )
+      records.push(record)
+      view = Result.getOrThrow(
+        extendLedger(view, [record], { head: hashRecordBytes(record), length: records.length })
+      )
+      cloudTarget = hex(ledgerId(cloud).toBytes())
+      yield* owner.custody.discardDevice(cloud)
+      yield* owner.host.open(workspaceId)
+      yield* owner.host.ingestLedgerRecords(workspaceId, page(records, prepared.genesisHashHex, 0))
+    })
+  )
+  const portsFor = (owner) =>
+    Effect.gen(function* () {
+      const signer = yield* owner.custody.openDevice(genesis)
+      const mailboxHost = yield* makeSqliteKeyMailbox({
+        path: join(directory, 'cloud-mailbox.sqlite'),
+        mode: existsSync(join(directory, 'cloud-mailbox.sqlite')) ? 'open' : 'create',
+        genesis,
+        ledger: () => Effect.succeed(view)
+      })
+      const mailbox = Context.get(
+        yield* Layer.build(referenceKeyMailbox(mailboxHost, signer.publicKey)),
+        KeyMailbox
+      )
+      return () => ({
+        history: () => Effect.succeed(page(records, prepared.genesisHashHex, 0)),
+        mailbox: () => mailbox,
+        log: {
+          read: () =>
+            Effect.succeed({ records, checkpoint: { head: view.head, length: view.length } }),
+          appendCas: (_anchor, expected, record) =>
+            Effect.suspend(() => {
+              assert.equal(view.head.equals(expected.head), true)
+              // The append lands, but this process never sees its reply or a read of it.
+              if (loseReply) {
+                landed = record
+                return Effect.fail(new Error('reply-lost'))
+              }
+              view = Result.getOrThrow(
+                extendLedger(view, [record], {
+                  head: hashRecordBytes(record),
+                  length: view.length + 1
+                })
+              )
+              records = [...records, record]
+              return Effect.void
+            })
+        },
+        staging: () => ({
+          stageGroup: (group) => Effect.sync(() => groups.set(group.recordHash, group)),
+          readGroup: (key) => Effect.succeed(groups.get(key.recordHash) ?? null),
+          deleteGroup: () => Effect.void
+        })
+      })
+    })
+  await execute(
+    Effect.gen(function* () {
+      const owner = yield* ownerWithHost(directory)
+      yield* owner.host.open(workspaceId)
+      const ports = yield* portsFor(owner)
+      const lost = yield* Effect.result(
+        owner.host.manage(workspaceId, { type: 'revokeCloudMachine', target: cloudTarget }, ports)
+      )
+      assert.equal(lost._tag, 'Failure')
+      assert.equal(
+        Result.getOrThrow(decodeRecord(landed)).body.operation.type,
+        'revokeCloudMachineAndPublishEpoch'
+      )
+      assert.equal(view.inspectState().epoch.number, 0)
+    })
+  )
+  loseReply = false
+  records = [...records, landed]
+  view = Result.getOrThrow(
+    extendLedger(view, [landed], { head: hashRecordBytes(landed), length: view.length + 1 })
+  )
+  assert.equal(view.inspectState().cloudMachines.size, 0)
+  await execute(
+    Effect.gen(function* () {
+      const owner = yield* ownerWithHost(directory)
+      yield* owner.host.open(workspaceId)
+      const ports = yield* portsFor(owner)
+      // An unrelated command runs first; the pending tag 16 still settles through the
+      // publisher, which checks the commitment and installs the new epoch key.
+      const stranger = yield* owner.custody.prepareDevice()
+      const unknownDevice = hex(stranger.publicKey.toBytes())
+      yield* owner.custody.discardDevice(stranger)
+      assert.equal(
+        yield* owner.host.manage(workspaceId, { type: 'revoke', target: unknownDevice }, ports),
+        'Committed'
+      )
+      const status = yield* owner.host.status(workspaceId)
+      assert.equal(status.epoch, 1)
+      assert.equal(status.hasCurrentKey, true)
+      assert.equal((yield* owner.host.managementState(workspaceId)).updatePending, false)
+      assert.equal(
+        [...groups.values()][0].envelopes.every((entry) => entry.recipient !== cloudTarget),
+        true
+      )
+    })
+  )
+})
 
 void test('manual rotation retains turnSync across inline push-ingested appendCas with one exact-bytes suffix read and no post-CAS refresh', async (t) => {
   const directory = await fixture(t)

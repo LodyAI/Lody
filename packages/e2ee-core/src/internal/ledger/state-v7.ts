@@ -774,10 +774,12 @@ function decodeSnapshotValue(
     const deviceTable = yield* rowsOf(fields[8], DEVICE_ROW);
     type Row = { -readonly [K in keyof DeviceEntry]: DeviceEntry[K] };
     const devices: Row[] = [];
+    let activeDeviceRows = 0;
     for (let at = 0; at < deviceTable.length; at += DEVICE_ROW) {
       const kind = AUTHORIZATION_DEVICE_KINDS[deviceTable[at + 48]!];
       const activeByte = deviceTable[at + 49]!;
-      if (!kind || activeByte > 1) return yield* fail('canonical');
+      if (!kind || activeByte > 1 || (activeByte === 1 && ++activeDeviceRows > MAX_ACTIVE_DEVICES))
+        return yield* fail('canonical');
       const deviceId = slice(deviceTable, at, 32);
       const previous = devices.at(-1);
       if (previous && compareBytes(previous.deviceId, deviceId) >= 0)
@@ -881,7 +883,12 @@ function decodeSnapshotValue(
       });
 
     const cloudTable = fields[18];
-    if (!(cloudTable instanceof Uint8Array)) return yield* fail('canonical');
+    if (
+      !(cloudTable instanceof Uint8Array) ||
+      cloudTable.length > MAX_LIFETIME_CLOUD_MACHINES * (CLOUD_MACHINE_ROW + 256)
+    )
+      return yield* fail('canonical');
+    let activeCloudRows = 0;
     const cloudView = view(cloudTable);
     type CloudRow = { -readonly [K in keyof CloudMachineEntry]: CloudMachineEntry[K] };
     const cloudMachines: CloudRow[] = [];
@@ -889,7 +896,12 @@ function decodeSnapshotValue(
       if (cloudTable.length - at < CLOUD_MACHINE_ROW) return yield* fail('canonical');
       const activeByte = cloudTable[at + 32]!;
       const length = cloudView.getUint16(at + 65);
-      if (activeByte > 1 || cloudTable.length - at < CLOUD_MACHINE_ROW + length)
+      if (
+        activeByte > 1 ||
+        cloudTable.length - at < CLOUD_MACHINE_ROW + length ||
+        cloudMachines.length >= MAX_LIFETIME_CLOUD_MACHINES ||
+        (activeByte === 1 && ++activeCloudRows > MAX_ACTIVE_CLOUD_MACHINES)
+      )
         return yield* fail('canonical');
       const cloudDeviceId = slice(cloudTable, at, 32);
       const previous = cloudMachines.at(-1);

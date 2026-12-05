@@ -56,6 +56,7 @@ import {
   extendLedgerEffect,
   signExecutionIntent,
   signWriterPrefix,
+  isEpochPublication,
   type RetainedLedgerState
 } from '@lody/e2ee-core/protocol'
 import {
@@ -1094,8 +1095,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
                 const parsed = Result.getOrThrow(decodeRecord(row.record)).body
                 if (
                   parsed.type === 'ordinary' &&
-                  (parsed.operation.type === 'publishEpoch' ||
-                    parsed.operation.type === 'removeMemberAndPublishEpoch') &&
+                  isEpochPublication(parsed.operation) &&
                   parsed.operation.epoch === epoch
                 )
                   return row.record
