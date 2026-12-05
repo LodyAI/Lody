@@ -8,8 +8,10 @@ import { ForceMobileLayoutProvider } from '@/hooks/use-mobile';
 import { PlaintextCopyConfirmationView } from '@/hooks/use-plaintext-copy';
 import type { ShareCardImageRequest } from '@/lib/share-card-images';
 
-// `usePlaintextCopy` inside the dialog reads the platform; stories render
-// outside the app's AppInitializer, so provide the settled local platform.
+/**
+ * `usePlaintextCopy` inside the dialog reads the platform; stories render
+ * outside the app's AppInitializer, so provide the settled local platform.
+ */
 const storyPlatform = createLocalPlatformProvider({
   session: createStaticStore({ status: 'unauthenticated' }),
   workspaces: createStaticStore({ status: 'ready', workspaces: [], activeWorkspaceId: null }),

@@ -2,24 +2,21 @@
  * Image resolution for the chat share card.
  *
  * `collectConversationMessages` carries image *references* (payload metadata,
- * never bytes); this module turns them into data URLs the fixed card template
- * can render and the PNG capture can serialize. Three guards keep a selection
- * full of screenshots from exhausting memory:
+ * never bytes); this module resolves them as thumbnails, decodes them without
+ * `fetch('data:...')` (which Electron's `connect-src` CSP rejects), downscales
+ * oversized sources in a single decode pass, and enforces display-height,
+ * decoded-pixel, and encoded-byte ceilings before any `<img>` enters the DOM.
  *
- * - A total display-height budget (in CSS pixels at the card's content width)
- *   decided BEFORE fetching, so images that cannot fit are never loaded.
- * - A decoded-pixel and encoded-byte ceiling applied AFTER loading; anything
- *   over the per-image ceiling is downscaled through a canvas, and anything
- *   that pushes the card's totals over the ceiling is dropped.
- * - A concurrency gate over the fetches themselves.
- *
- * Every failure mode — unavailable reference, load error, budget overflow —
- * hides that image and keeps the rest of the card. A share image is a reading
- * material; one missing screenshot must not fail the export.
+ * Every failure mode — unavailable reference, undecodable bytes, or budget
+ * overflow — hides that image and keeps the rest of the card.
  */
-import type { SessionImagePayload, SessionId, WorkspaceId } from '@lody/shared';
-import { getSessionImageDataUrl } from './session-image-cache';
-import { createAsyncConcurrencyGate } from './async-concurrency-gate';
+import {
+  assertEncryptedAttachmentReference,
+  type SessionId,
+  type SessionImagePayload,
+  type WorkspaceId,
+} from '@lody/shared';
+import { getSessionImageBlob } from './session-image-cache';
 
 /** Total image display height the card accepts, in CSS pixels. */
 export const SHARE_CARD_IMAGE_HEIGHT_BUDGET_PX = 6000;
@@ -31,7 +28,7 @@ const SHARE_CARD_IMAGE_MAX_DECODED_PIXELS = 8_000_000;
 const SHARE_CARD_IMAGE_MAX_TOTAL_DECODED_PIXELS = 16_000_000;
 /** Total encoded data-URL bytes one card may hold. */
 const SHARE_CARD_IMAGE_MAX_TOTAL_ENCODED_BYTES = 12 * 1024 * 1024;
-/** Fetches in flight at once. */
+/** Batch size for concurrent fetches, bounding in-flight blob memory. */
 const SHARE_CARD_IMAGE_LOAD_CONCURRENCY = 4;
 /** Height/width assumed for budget planning when the payload lacks dimensions. */
 const SHARE_CARD_IMAGE_FALLBACK_ASPECT = 0.75;
@@ -48,28 +45,39 @@ export interface ResolvedShareCardImage {
   messageId: string;
   /** Data URL, safe for SVG serialization during PNG capture. */
   src: string;
-  width?: number;
-  height?: number;
+  width: number;
+  height: number;
 }
 
-/** Resolves one reference to a data URL, or `null` to hide it. */
+/** Resolves one reference to a Blob or data URL, or `null` to hide it. */
 export type ShareCardImageResolver = (
   request: ShareCardImageRequest,
   options: { thumbnailWidthPx: number }
-) => Promise<string | null>;
+) => Promise<Blob | string | null>;
 
 interface BudgetPlan {
-  /** Keys that fit the height budget, in request order. */
+  /** Strict prefix of requests that fit the height budget, in request order. */
   included: string[];
-  /** Hidden keys, in request order. */
+  /** Overflowing request and every subsequent request, in request order. */
   excluded: string[];
 }
 
+interface DecodedImageSource {
+  width: number;
+  height: number;
+  draw: (context: CanvasRenderingContext2D, width: number, height: number) => void;
+  close: () => void;
+}
+
+type ConstrainOutcome =
+  | { status: 'admitted'; image: { src: string; width: number; height: number } }
+  | { status: 'invalid' }
+  | { status: 'overflow' };
+
 /**
- * Decide which images fit the display-height budget before fetching anything.
- * Estimation uses the payload's recorded dimensions, or a conservative default
- * aspect when they are absent; the actual measured dimensions are applied to
- * the byte/pixel ceilings during resolution.
+ * Decide which leading images fit the display-height budget before fetching.
+ * Stops at the first overflow so the card keeps a chronological prefix with no
+ * silent gaps in the middle; actual decoded dimensions are rechecked after load.
  */
 export function planShareCardImageHeights(
   requests: readonly ShareCardImageRequest[],
@@ -79,7 +87,12 @@ export function planShareCardImageHeights(
   const included: string[] = [];
   const excluded: string[] = [];
   let used = 0;
+  let overflowed = false;
   for (const request of requests) {
+    if (overflowed) {
+      excluded.push(request.key);
+      continue;
+    }
     const { width, height } = request.image;
     const aspect =
       width && height && width > 0 && height > 0
@@ -90,29 +103,198 @@ export function planShareCardImageHeights(
       used += displayHeight;
       included.push(request.key);
     } else {
+      overflowed = true;
       excluded.push(request.key);
     }
   }
   return { included, excluded };
 }
 
-async function fetchShareCardImageDataUrl(
+function dataUrlToBlob(src: string): Blob | null {
+  if (!src.startsWith('data:image/')) return null;
+  const comma = src.indexOf(',');
+  if (comma < 0) return null;
+  const header = src.slice(5, comma);
+  const body = src.slice(comma + 1);
+  const parts = header.split(';');
+  const mimeType = parts[0]?.trim().toLowerCase();
+  if (!mimeType || !mimeType.startsWith('image/')) return null;
+  const isBase64 = parts.slice(1).some((part) => part.trim().toLowerCase() === 'base64');
+  try {
+    if (isBase64) {
+      const binary = atob(body);
+      const bytes = new Uint8Array(binary.length);
+      for (let index = 0; index < binary.length; index += 1) {
+        bytes[index] = binary.charCodeAt(index);
+      }
+      return new Blob([bytes], { type: mimeType });
+    }
+    return new Blob([decodeURIComponent(body)], { type: mimeType });
+  } catch {
+    return null;
+  }
+}
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        resolve(reader.result);
+        return;
+      }
+      reject(new Error('Failed to encode image'));
+    };
+    reader.onerror = () => reject(reader.error ?? new Error('Failed to encode image'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function decodeImageElement(url: string): Promise<DecodedImageSource> {
+  const img = new Image();
+  img.decoding = 'async';
+  if (typeof img.decode === 'function') {
+    img.src = url;
+    await img.decode();
+  } else {
+    await new Promise<void>((resolve, reject) => {
+      img.onload = () => resolve();
+      img.onerror = () => reject(new Error('Image decode failed'));
+      img.src = url;
+    });
+  }
+  if (img.naturalWidth <= 0 || img.naturalHeight <= 0) {
+    throw new Error('Invalid image dimensions');
+  }
+  return {
+    width: img.naturalWidth,
+    height: img.naturalHeight,
+    draw: (context, width, height) => {
+      context.drawImage(img, 0, 0, width, height);
+    },
+    close: () => {},
+  };
+}
+
+async function decodeSource(source: Blob | string): Promise<{
+  decoded: DecodedImageSource;
+  mimeType: string;
+  blob?: Blob;
+  dataUrl?: string;
+}> {
+  if (typeof source !== 'string') {
+    if (source.size <= 0) throw new Error('Empty image blob');
+    if (typeof createImageBitmap === 'function' && source.type !== 'image/svg+xml') {
+      const bitmap = await createImageBitmap(source);
+      if (bitmap.width <= 0 || bitmap.height <= 0) {
+        bitmap.close();
+        throw new Error('Invalid image dimensions');
+      }
+      return {
+        decoded: {
+          width: bitmap.width,
+          height: bitmap.height,
+          draw: (context, width, height) => {
+            context.drawImage(bitmap, 0, 0, width, height);
+          },
+          close: () => bitmap.close(),
+        },
+        mimeType: source.type,
+        blob: source,
+      };
+    }
+    const objectUrl = URL.createObjectURL(source);
+    try {
+      const decoded = await decodeImageElement(objectUrl);
+      return {
+        decoded: {
+          ...decoded,
+          close: () => {
+            decoded.close();
+            URL.revokeObjectURL(objectUrl);
+          },
+        },
+        mimeType: source.type,
+        blob: source,
+      };
+    } catch (error) {
+      URL.revokeObjectURL(objectUrl);
+      throw error;
+    }
+  }
+
+  if (!source.startsWith('data:image/')) {
+    throw new Error('Share card requires data:image URLs');
+  }
+  const match = /^data:(image\/[^;,]+)/i.exec(source);
+  const mimeType = match?.[1]?.toLowerCase() ?? '';
+  if (!mimeType) throw new Error('Invalid image data URL');
+
+  if (mimeType !== 'image/svg+xml' && typeof createImageBitmap === 'function') {
+    const blob = dataUrlToBlob(source);
+    if (!blob) throw new Error('Invalid image data URL');
+    const bitmap = await createImageBitmap(blob);
+    if (bitmap.width <= 0 || bitmap.height <= 0) {
+      bitmap.close();
+      throw new Error('Invalid image dimensions');
+    }
+    return {
+      decoded: {
+        width: bitmap.width,
+        height: bitmap.height,
+        draw: (context, width, height) => {
+          context.drawImage(bitmap, 0, 0, width, height);
+        },
+        close: () => bitmap.close(),
+      },
+      mimeType,
+      dataUrl: source,
+    };
+  }
+
+  const decoded = await decodeImageElement(source);
+  return { decoded, mimeType, dataUrl: source };
+}
+
+async function fetchShareCardImageBlob(
   request: ShareCardImageRequest,
   context: {
     workspaceId: WorkspaceId;
     sessionId: SessionId;
-    token: string;
+    contentMode?: 'plaintext' | 'e2ee';
+    getToken?: () => string | null;
     attachmentToken?: () => Promise<string>;
   },
   thumbnailWidthPx: number
-): Promise<string> {
+): Promise<Blob> {
   const { image } = request;
-  return getSessionImageDataUrl({
+  const targetSessionId = image.storageSessionId ?? context.sessionId;
+  if (context.contentMode === 'e2ee') {
+    const encryption = assertEncryptedAttachmentReference('image', image.imageId, image.encryption);
+    return getSessionImageBlob({
+      imageId: image.imageId,
+      mimeType: image.mimeType,
+      sizeBytes: image.sizeBytes,
+      width: image.width,
+      height: image.height,
+      fileName: image.fileName,
+      storageSessionId: image.storageSessionId,
+      encryption,
+      workspaceId: context.workspaceId,
+      sessionId: targetSessionId,
+      token: '',
+      ...(context.attachmentToken ? { attachmentToken: context.attachmentToken } : {}),
+      variant: 'thumbnail',
+      thumbnailWidth: thumbnailWidthPx,
+      thumbnailFit: 'scale-down',
+      thumbnailQuality: 85,
+    });
+  }
+  return getSessionImageBlob({
     ...image,
     workspaceId: context.workspaceId,
-    // Forked payloads keep the session namespace that owns the blob.
-    sessionId: image.storageSessionId ?? context.sessionId,
-    token: context.token,
+    sessionId: targetSessionId,
+    token: context.getToken?.() ?? '',
     ...(context.attachmentToken ? { attachmentToken: context.attachmentToken } : {}),
     variant: 'thumbnail',
     thumbnailWidth: thumbnailWidthPx,
@@ -121,96 +303,95 @@ async function fetchShareCardImageDataUrl(
   });
 }
 
-/**
- * Enforce the per-image decoded-pixel ceiling and the card-wide byte/pixel
- * totals, sequentially in request order so the running totals are
- * deterministic. The thumbnail route already bounds cloud images, but the
- * encrypted and local-transport paths hand back original bytes (a 5MP phone
- * screenshot decodes to ~20MB of RGBA), so an oversized source is downscaled
- * through a canvas before it ever reaches the DOM. An image that would push
- * the card totals over their ceilings is dropped rather than shrinking
- * everybody else.
- */
-async function constrainResolvedImage(
-  src: string,
+async function constrainImageSource(
+  source: Blob | string,
   image: SessionImagePayload,
-  totals: { decodedPixels: number; encodedBytes: number },
+  contentWidthPx: number,
+  totals: { displayHeightPx: number; decodedPixels: number; encodedBytes: number },
   ceilings: {
+    heightBudgetPx: number;
     maxDecodedPixels: number;
     maxTotalDecodedPixels: number;
     maxTotalEncodedBytes: number;
   }
-): Promise<{ src: string; width?: number; height?: number } | null> {
-  let constrained = src;
-  let width = image.width;
-  let height = image.height;
+): Promise<ConstrainOutcome> {
+  let loaded: Awaited<ReturnType<typeof decodeSource>>;
+  try {
+    loaded = await decodeSource(source);
+  } catch {
+    return { status: 'invalid' };
+  }
 
-  const measured = await measureDataUrl(src);
-  if (measured) {
-    width = measured.width;
-    height = measured.height;
-    if (measured.pixels > ceilings.maxDecodedPixels) {
-      const scaled = await downscaleDataUrl(src, image.mimeType, ceilings.maxDecodedPixels);
-      if (scaled) {
-        constrained = scaled.src;
-        width = scaled.width;
-        height = scaled.height;
+  try {
+    const { decoded, mimeType, blob, dataUrl } = loaded;
+    const actualDisplayHeight = contentWidthPx * (decoded.height / decoded.width);
+    if (totals.displayHeightPx + actualDisplayHeight > ceilings.heightBudgetPx) {
+      return { status: 'overflow' };
+    }
+
+    const widthScale =
+      decoded.width > SHARE_CARD_IMAGE_THUMBNAIL_WIDTH_PX
+        ? SHARE_CARD_IMAGE_THUMBNAIL_WIDTH_PX / decoded.width
+        : 1;
+    const pixelScale =
+      decoded.width * decoded.height > ceilings.maxDecodedPixels
+        ? Math.sqrt(ceilings.maxDecodedPixels / (decoded.width * decoded.height))
+        : 1;
+    const scale = Math.min(widthScale, pixelScale);
+    const width = scale < 1 ? Math.max(1, Math.round(decoded.width * scale)) : decoded.width;
+    const height = scale < 1 ? Math.max(1, Math.round(decoded.height * scale)) : decoded.height;
+    const finalPixels = width * height;
+
+    if (finalPixels > ceilings.maxTotalDecodedPixels - totals.decodedPixels) {
+      return { status: 'overflow' };
+    }
+
+    let src: string;
+    if (scale < 1) {
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const context = canvas.getContext('2d');
+      if (!context) return { status: 'invalid' };
+      try {
+        decoded.draw(context, width, height);
+        const outputMime =
+          (mimeType || image.mimeType) === 'image/jpeg' ? 'image/jpeg' : 'image/webp';
+        src = canvas.toDataURL(outputMime, 0.85);
+      } catch {
+        return { status: 'invalid' };
+      } finally {
+        canvas.width = 0;
+        canvas.height = 0;
       }
+      if (!src.startsWith('data:image/')) {
+        return { status: 'invalid' };
+      }
+    } else if (dataUrl !== undefined) {
+      src = dataUrl;
+    } else if (blob) {
+      if (Math.ceil((blob.size * 4) / 3) > ceilings.maxTotalEncodedBytes - totals.encodedBytes) {
+        return { status: 'overflow' };
+      }
+      try {
+        src = await blobToDataUrl(blob);
+      } catch {
+        return { status: 'invalid' };
+      }
+    } else {
+      return { status: 'invalid' };
     }
-  }
 
-  const finalPixels = (width ?? 0) * (height ?? 0);
-  if (
-    constrained.length > ceilings.maxTotalEncodedBytes - totals.encodedBytes ||
-    (finalPixels > 0 && finalPixels > ceilings.maxTotalDecodedPixels - totals.decodedPixels)
-  ) {
-    return null;
-  }
-  totals.encodedBytes += constrained.length;
-  totals.decodedPixels += finalPixels;
-  return { src: constrained, width, height };
-}
-
-async function measureDataUrl(
-  src: string
-): Promise<{ width: number; height: number; pixels: number } | null> {
-  try {
-    const bitmap = await createImageBitmap(await (await fetch(src)).blob());
-    const measured = { width: bitmap.width, height: bitmap.height };
-    bitmap.close();
-    return { ...measured, pixels: measured.width * measured.height };
-  } catch {
-    return null;
-  }
-}
-
-async function downscaleDataUrl(
-  src: string,
-  mimeType: string,
-  maxDecodedPixels: number
-): Promise<{ src: string; width: number; height: number } | null> {
-  try {
-    const bitmap = await createImageBitmap(await (await fetch(src)).blob());
-    const scale = Math.sqrt(maxDecodedPixels / (bitmap.width * bitmap.height));
-    const width = Math.max(1, Math.round(bitmap.width * scale));
-    const height = Math.max(1, Math.round(bitmap.height * scale));
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const context = canvas.getContext('2d');
-    if (!context) {
-      bitmap.close();
-      return null;
+    if (src.length > ceilings.maxTotalEncodedBytes - totals.encodedBytes) {
+      return { status: 'overflow' };
     }
-    context.drawImage(bitmap, 0, 0, width, height);
-    bitmap.close();
-    const downscaled = canvas.toDataURL(
-      mimeType === 'image/png' ? 'image/png' : 'image/jpeg',
-      0.92
-    );
-    return { src: downscaled, width, height };
-  } catch {
-    return null;
+
+    totals.displayHeightPx += actualDisplayHeight;
+    totals.decodedPixels += finalPixels;
+    totals.encodedBytes += src.length;
+    return { status: 'admitted', image: { src, width, height } };
+  } finally {
+    loaded.decoded.close();
   }
 }
 
@@ -219,7 +400,9 @@ export interface ResolveShareCardImagesOptions {
   contentWidthPx: number;
   workspaceId?: WorkspaceId | null;
   sessionId?: SessionId | null;
+  contentMode?: 'plaintext' | 'e2ee';
   token?: string | null;
+  getToken?: () => string | null;
   attachmentToken?: () => Promise<string>;
   /** Injection seam for stories and tests; defaults to the session image cache. */
   resolver?: ShareCardImageResolver;
@@ -227,11 +410,9 @@ export interface ResolveShareCardImagesOptions {
 }
 
 /**
- * Resolve image references to card-ready data URLs. Returns resolved images
- * keyed by request key; references that fail, exceed the budget, or exhaust
- * the memory ceilings are simply absent. Resolution never rejects for an
- * individual image — only for a missing workspace/session context, which
- * hides everything.
+ * Resolve image references to card-ready data URLs in bounded batches.
+ * References that fail, cannot decode, exceed the height budget, or exhaust
+ * the memory ceilings are hidden silently; overflow stops subsequent batches.
  */
 export async function resolveShareCardImages(
   requests: readonly ShareCardImageRequest[],
@@ -239,29 +420,30 @@ export async function resolveShareCardImages(
 ): Promise<Map<string, ResolvedShareCardImage>> {
   const resolved = new Map<string, ResolvedShareCardImage>();
   if (requests.length === 0) return resolved;
-  // The workspace/session context only gates the default cache-backed
-  // resolver; an injected resolver (stories, tests) supplies its own access.
   if (!options.resolver && (!options.workspaceId || !options.sessionId)) return resolved;
 
   const plan = planShareCardImageHeights(requests, options.contentWidthPx);
-  const admitted = requests.filter((request) => plan.included.includes(request.key));
+  const includedSet = new Set(plan.included);
+  const admitted = requests.filter((request) => includedSet.has(request.key));
   if (admitted.length === 0) return resolved;
 
-  const gate = createAsyncConcurrencyGate(SHARE_CARD_IMAGE_LOAD_CONCURRENCY);
-  const totals = { decodedPixels: 0, encodedBytes: 0 };
+  const totals = { displayHeightPx: 0, decodedPixels: 0, encodedBytes: 0 };
   const ceilings = {
+    heightBudgetPx: SHARE_CARD_IMAGE_HEIGHT_BUDGET_PX,
     maxDecodedPixels: SHARE_CARD_IMAGE_MAX_DECODED_PIXELS,
     maxTotalDecodedPixels: SHARE_CARD_IMAGE_MAX_TOTAL_DECODED_PIXELS,
     maxTotalEncodedBytes: SHARE_CARD_IMAGE_MAX_TOTAL_ENCODED_BYTES,
   };
+  const getToken = options.getToken ?? (() => options.token ?? null);
   const defaultResolver: ShareCardImageResolver = (request, resolverOptions) => {
     if (!options.workspaceId || !options.sessionId) return Promise.resolve(null);
-    return fetchShareCardImageDataUrl(
+    return fetchShareCardImageBlob(
       request,
       {
         workspaceId: options.workspaceId,
         sessionId: options.sessionId,
-        token: options.token ?? '',
+        contentMode: options.contentMode,
+        getToken,
         ...(options.attachmentToken ? { attachmentToken: options.attachmentToken } : {}),
       },
       resolverOptions.thumbnailWidthPx
@@ -269,36 +451,45 @@ export async function resolveShareCardImages(
   };
   const resolver = options.resolver ?? defaultResolver;
 
-  // Fetch concurrently (gated), then apply the ceilings sequentially in
-  // request order so the running totals are deterministic: an image that would
-  // overflow them is dropped, and earlier images keep their share.
-  const sources = await Promise.all(
-    admitted.map(async (request) => {
-      if (options.signal?.aborted) return null;
-      try {
-        return await gate(() =>
-          resolver(request, { thumbnailWidthPx: SHARE_CARD_IMAGE_THUMBNAIL_WIDTH_PX })
-        );
-      } catch {
-        return null;
+  for (let offset = 0; offset < admitted.length; offset += SHARE_CARD_IMAGE_LOAD_CONCURRENCY) {
+    if (options.signal?.aborted) break;
+    const batch = admitted.slice(offset, offset + SHARE_CARD_IMAGE_LOAD_CONCURRENCY);
+    const batchSources = await Promise.all(
+      batch.map(async (request) => {
+        if (options.signal?.aborted) return null;
+        try {
+          return await resolver(request, { thumbnailWidthPx: SHARE_CARD_IMAGE_THUMBNAIL_WIDTH_PX });
+        } catch {
+          return null;
+        }
+      })
+    );
+    let exhausted = false;
+    for (const [index, request] of batch.entries()) {
+      const source = batchSources[index];
+      batchSources[index] = null;
+      if (!source || options.signal?.aborted) continue;
+      const outcome = await constrainImageSource(
+        source,
+        request.image,
+        options.contentWidthPx,
+        totals,
+        ceilings
+      );
+      if (outcome.status === 'admitted') {
+        resolved.set(request.key, {
+          ...outcome.image,
+          key: request.key,
+          messageId: request.messageId,
+        });
+      } else if (outcome.status === 'overflow') {
+        exhausted = true;
+        break;
       }
-    })
-  );
-  for (const [index, request] of admitted.entries()) {
-    const src = sources[index];
-    if (!src || options.signal?.aborted) continue;
-    try {
-      const constrained = await constrainResolvedImage(src, request.image, totals, ceilings);
-      if (!constrained) continue;
-      resolved.set(request.key, {
-        ...constrained,
-        key: request.key,
-        messageId: request.messageId,
-      });
-    } catch {
-      // Hidden: the card keeps the prose and drops this image.
     }
+    if (exhausted) break;
   }
+
   return resolved;
 }
 

@@ -798,11 +798,9 @@ export function ChatShareImageDialog({
   const hasMessages = messages.length > 0;
   const dialogTitle = t('sessions.shareImage.dialogTitle', 'Share as image');
 
-  // Screenshots ride along as references; the hook resolves them into data
-  // URLs under the height budget and the memory ceilings. Failed references
-  // are simply absent, so the card keeps its prose.
   const shareCardImages = useShareCardImages(messages, {
     enabled: open && hasMessages,
+    sourceRuntime,
     sessionId: session?.id,
     contentWidthPx: chatShareCardContentWidth(destination),
     ...(imageResolver ? { resolver: imageResolver } : {}),
@@ -830,26 +828,38 @@ export function ChatShareImageDialog({
       }),
     [messages, shareCardImages.images]
   );
-
-  const preview = hasMessages ? (
-    <FitPreview>
-      <div ref={exportRef} {...stylex.props(styles.exportFrame)}>
-        <ChatShareCard
-          messages={cardMessages}
-          title={session?.title?.trim() || undefined}
-          destination={destination}
-          mat={mat}
-          theme={theme}
-          backdrop={backdrop}
-          meta={meta}
-        />
-      </div>
-    </FitPreview>
-  ) : (
-    <div {...stylex.props(styles.empty)}>
-      {t('sessions.shareImage.empty', 'No conversation to share')}
-    </div>
+  const hasRenderableContent = useMemo(
+    () =>
+      cardMessages.some(
+        (message) => message.text.trim().length > 0 || (message.images?.length ?? 0) > 0
+      ),
+    [cardMessages]
   );
+
+  const preview =
+    !hasMessages || (!shareCardImages.pending && !hasRenderableContent) ? (
+      <div {...stylex.props(styles.empty)}>
+        {t('sessions.shareImage.empty', 'No conversation to share')}
+      </div>
+    ) : shareCardImages.pending && !hasRenderableContent ? (
+      <div {...stylex.props(styles.empty)}>
+        <Spinner size="small" />
+      </div>
+    ) : (
+      <FitPreview>
+        <div ref={exportRef} {...stylex.props(styles.exportFrame)}>
+          <ChatShareCard
+            messages={cardMessages}
+            title={session?.title?.trim() || undefined}
+            destination={destination}
+            mat={mat}
+            theme={theme}
+            backdrop={backdrop}
+            meta={meta}
+          />
+        </div>
+      </FitPreview>
+    );
 
   const status = exportError ? (
     <p role="alert" {...stylex.props(styles.status, styles.statusError)}>
@@ -874,7 +884,7 @@ export function ChatShareImageDialog({
       variant="secondary"
       size={actionSize}
       onClick={() => void handleCopy()}
-      disabled={exporting || shareCardImages.pending || !hasMessages}
+      disabled={exporting || shareCardImages.pending || !hasRenderableContent}
     >
       {operation === 'copy' ? (
         <Spinner size="small" label={null} />
@@ -894,7 +904,7 @@ export function ChatShareImageDialog({
       variant="primary"
       size={actionSize}
       onClick={() => void handleExport()}
-      disabled={exporting || shareCardImages.pending || !hasMessages}
+      disabled={exporting || shareCardImages.pending || !hasRenderableContent}
     >
       {operation === 'export' ? (
         <Spinner size="small" label={null} />

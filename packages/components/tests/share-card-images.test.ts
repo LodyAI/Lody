@@ -1,4 +1,7 @@
-import { describe, expect, it, vi } from 'vitest';
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { SessionId, SessionImagePayload, WorkspaceId } from '@lody/shared';
+import * as sessionImageCache from '../src/lib/session-image-cache';
 import {
   collectShareCardImageRequests,
   planShareCardImageHeights,
@@ -6,7 +9,6 @@ import {
   SHARE_CARD_IMAGE_HEIGHT_BUDGET_PX,
   type ShareCardImageRequest,
 } from '../src/lib/share-card-images';
-import type { SessionImagePayload } from '@lody/shared';
 
 function image(imageId: string, width?: number, height?: number): SessionImagePayload {
   return {
@@ -26,34 +28,66 @@ function request(
   return { key: `${messageId}:${index}:${payload.imageId}`, messageId, image: payload };
 }
 
+function makeRasterBlob(width: number, height: number, mimeType = 'image/png'): Blob {
+  return new Blob([`img:${width}x${height}`], { type: mimeType });
+}
+
+function makeSizedRasterBlob(
+  width: number,
+  height: number,
+  byteLength: number,
+  mimeType = 'image/png'
+): Blob {
+  const bytes = new Uint8Array(byteLength);
+  bytes.set(new TextEncoder().encode(`img:${width}x${height};`));
+  return new Blob([bytes], { type: mimeType });
+}
+
+function makeRasterDataUrl(width: number, height: number, mimeType = 'image/png'): string {
+  return `data:${mimeType};base64,${btoa(`img:${width}x${height}`)}`;
+}
+
+async function readBlobHeader(blob: Blob): Promise<string> {
+  const slice = blob.slice(0, 64);
+  if (typeof slice.arrayBuffer === 'function') {
+    return new TextDecoder().decode(await slice.arrayBuffer());
+  }
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+    reader.onerror = () => reject(reader.error ?? new Error('Read failed'));
+    reader.readAsText(slice);
+  });
+}
+
 describe('planShareCardImageHeights', () => {
-  it('fits images in order and hides whatever exceeds the display-height budget', () => {
-    // 320px content width; each 800x2400 screenshot estimates to 960px, so
-    // six fit inside the 6000px budget and the rest are hidden before fetch.
-    const requests = Array.from({ length: 9 }, (_, index) =>
-      request('m1', index, image(`img-${index}`, 800, 2400))
-    );
+  it('keeps a strict chronological prefix and excludes everything from the first overflow onward', () => {
+    const requests = [
+      request('m1', 0, image('first', 320, 1000)),
+      request('m1', 1, image('tall-overflow', 320, 5500)),
+      request('m1', 2, image('small-after-overflow', 320, 100)),
+    ];
     const plan = planShareCardImageHeights(requests, 320);
-    expect(plan.included).toHaveLength(6);
-    expect(plan.excluded).toHaveLength(3);
-    expect(plan.included[0]).toBe('m1:0:img-0');
-    expect(plan.excluded).toContain('m1:8:img-8');
+    expect(plan.included).toEqual(['m1:0:first']);
+    expect(plan.excluded).toEqual(['m1:1:tall-overflow', 'm1:2:small-after-overflow']);
   });
 
   it('estimates with a conservative aspect when dimensions are unknown', () => {
     const requests = Array.from({ length: 20 }, (_, index) =>
       request('m1', index, image(`img-${index}`))
     );
-    // Fallback aspect 0.75 at 504px content width => 378px each; ~15 fit.
     const plan = planShareCardImageHeights(requests, 504);
     expect(plan.included.length).toBeLessThan(requests.length);
     expect(plan.included.length).toBeGreaterThan(10);
   });
 
-  it('hides everything once a single image already exceeds the budget', () => {
-    const plan = planShareCardImageHeights([request('m1', 0, image('giant', 100, 10_000))], 320);
-    expect(plan.included).toHaveLength(0);
-    expect(plan.excluded).toEqual(['m1:0:giant']);
+  it('hides everything once the first image already exceeds the budget', () => {
+    const plan = planShareCardImageHeights(
+      [request('m1', 0, image('giant', 100, 10_000)), request('m1', 1, image('tiny', 100, 100))],
+      320
+    );
+    expect(plan.included).toEqual([]);
+    expect(plan.excluded).toEqual(['m1:0:giant', 'm1:1:tiny']);
   });
 });
 
@@ -70,50 +104,189 @@ describe('collectShareCardImageRequests', () => {
 });
 
 describe('resolveShareCardImages', () => {
-  it('resolves admitted references and hides failures without rejecting', async () => {
-    const resolve = vi.fn(async (entry: ShareCardImageRequest) =>
-      entry.image.imageId === 'bad' ? null : `data:image/png;base64,${entry.image.imageId}`
+  let closedCount: number;
+  let canvasExports: Array<{ mimeType: string; width: number; height: number }>;
+
+  beforeEach(() => {
+    closedCount = 0;
+    canvasExports = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new TypeError('CSP blocked connect-src');
+      })
     );
+    vi.stubGlobal(
+      'createImageBitmap',
+      vi.fn(async (blob: Blob) => {
+        const header = await readBlobHeader(blob);
+        if (header.startsWith('corrupt')) {
+          throw new Error('Corrupt image bytes');
+        }
+        const match = /^img:(\d+)x(\d+)/.exec(header);
+        const width = match ? Number(match[1]) : 100;
+        const height = match ? Number(match[2]) : 100;
+        return {
+          width,
+          height,
+          close: () => {
+            closedCount += 1;
+          },
+        };
+      })
+    );
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(
+      () =>
+        ({
+          drawImage: vi.fn(),
+        }) as unknown as CanvasRenderingContext2D
+    );
+    vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL').mockImplementation(function (
+      this: HTMLCanvasElement,
+      mimeType?: string
+    ) {
+      const resolvedMime = mimeType || 'image/png';
+      canvasExports.push({ mimeType: resolvedMime, width: this.width, height: this.height });
+      return makeRasterDataUrl(this.width, this.height, resolvedMime);
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('downscales oversized blobs without calling fetch, preserves alpha as webp, and closes bitmaps', async () => {
+    const resolved = await resolveShareCardImages(
+      [
+        request('m1', 0, image('wide-png', 4000, 3000)),
+        request('m1', 1, { ...image('wide-jpg', 2048, 1024), mimeType: 'image/jpeg' }),
+      ],
+      {
+        contentWidthPx: 504,
+        resolver: async (entry) =>
+          entry.image.imageId === 'wide-png'
+            ? makeRasterBlob(4000, 3000, 'image/png')
+            : makeRasterBlob(2048, 1024, 'image/jpeg'),
+      }
+    );
+
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+    expect(closedCount).toBe(2);
+    expect(canvasExports).toEqual([
+      { mimeType: 'image/webp', width: 1024, height: 768 },
+      { mimeType: 'image/jpeg', width: 1024, height: 512 },
+    ]);
+    expect(resolved.get('m1:0:wide-png')).toMatchObject({
+      width: 1024,
+      height: 768,
+    });
+    expect(resolved.get('m1:0:wide-png')?.src.startsWith('data:image/webp;base64,')).toBe(true);
+    expect(resolved.get('m1:1:wide-jpg')?.src.startsWith('data:image/jpeg;base64,')).toBe(true);
+  });
+
+  it('enforces the post-load display-height budget when dimensions are omitted and stops before the next batch', async () => {
+    const resolve = vi.fn(async () => makeRasterBlob(900, 2700));
+    const requests = Array.from({ length: 8 }, (_, index) =>
+      request('m1', index, image(`e2ee-tall-${index}`))
+    );
+
+    const resolved = await resolveShareCardImages(requests, {
+      contentWidthPx: 504,
+      resolver: resolve,
+    });
+
+    expect(resolve).toHaveBeenCalledTimes(4);
+    expect([...resolved.keys()]).toEqual([
+      'm1:0:e2ee-tall-0',
+      'm1:1:e2ee-tall-1',
+      'm1:2:e2ee-tall-2',
+    ]);
+  });
+
+  it('enforces the card-wide 16MP decoded-pixel ceiling and stops remaining batches', async () => {
+    const resolve = vi.fn(async () => makeRasterBlob(1024, 2048));
+    const requests = Array.from({ length: 9 }, (_, index) =>
+      request('m1', index, image(`pixel-cap-${index}`, 1024, 2048))
+    );
+
+    const resolved = await resolveShareCardImages(requests, {
+      contentWidthPx: 320,
+      resolver: resolve,
+    });
+
+    expect(resolve).toHaveBeenCalledTimes(8);
+    expect(resolved.size).toBe(7);
+  });
+
+  it('drops images that would overflow the encoded-byte ceiling and skips later batches', async () => {
+    const resolve = vi.fn(async () => makeSizedRasterBlob(100, 100, 2_621_440));
+    const requests = Array.from({ length: 6 }, (_, index) =>
+      request('m1', index, image(`heavy-${index}`, 100, 100))
+    );
+
+    const resolved = await resolveShareCardImages(requests, {
+      contentWidthPx: 320,
+      resolver: resolve,
+    });
+
+    expect(resolve).toHaveBeenCalledTimes(4);
+    expect([...resolved.keys()]).toEqual(['m1:0:heavy-0', 'm1:1:heavy-1', 'm1:2:heavy-2']);
+  });
+
+  it('hides corrupted, unresolvable, or non-data URLs while keeping valid siblings', async () => {
     const resolved = await resolveShareCardImages(
       [
         request('m1', 0, image('good')),
-        request('m1', 1, image('bad')),
+        request('m1', 1, image('corrupt')),
+        request('m1', 2, image('bad-url')),
+        request('m1', 3, image('null-ref')),
         request('m2', 0, image('throw')),
       ],
       {
         contentWidthPx: 320,
         resolver: async (entry) => {
-          if (entry.image.imageId === 'throw') throw new Error('machine offline');
-          return resolve(entry);
+          switch (entry.image.imageId) {
+            case 'good':
+              return makeRasterDataUrl(400, 300);
+            case 'corrupt':
+              return new Blob(['corrupt-bytes'], { type: 'image/png' });
+            case 'bad-url':
+              return 'https://evil.example/leak.png';
+            case 'null-ref':
+              return null;
+            case 'throw':
+              throw new Error('machine offline');
+            default:
+              return null;
+          }
         },
       }
     );
+
     expect([...resolved.keys()]).toEqual(['m1:0:good']);
-    expect(resolved.get('m1:0:good')?.src).toBe('data:image/png;base64,good');
-  });
-
-  it('never fetches references the height budget excluded', async () => {
-    const resolve = vi.fn(async () => 'data:image/png;base64,AA');
-    const requests = Array.from({ length: 9 }, (_, index) =>
-      request('m1', index, image(`img-${index}`, 800, 2400))
-    );
-    const resolved = await resolveShareCardImages(requests, {
-      contentWidthPx: 320,
-      resolver: resolve,
+    expect(resolved.get('m1:0:good')).toMatchObject({
+      src: makeRasterDataUrl(400, 300),
+      width: 400,
+      height: 300,
     });
-    expect(resolve).toHaveBeenCalledTimes(6);
-    expect(resolved.size).toBe(6);
   });
 
-  it('drops images that would overflow the encoded-byte ceiling', async () => {
-    // Each data URL is ~11MB of "encoded bytes"; the 12MB card total admits
-    // one and drops the second.
-    const huge = `data:image/png;base64,${'A'.repeat(11 * 1024 * 1024)}`;
-    const resolved = await resolveShareCardImages(
-      [request('m1', 0, image('one')), request('m1', 1, image('two'))],
-      { contentWidthPx: 320, resolver: async () => huge }
-    );
-    expect([...resolved.keys()]).toEqual(['m1:0:one']);
+  it('fails closed in e2ee mode when an image lacks an encryption manifest', async () => {
+    const getBlobSpy = vi
+      .spyOn(sessionImageCache, 'getSessionImageBlob')
+      .mockResolvedValue(makeRasterBlob(100, 100));
+
+    const resolved = await resolveShareCardImages([request('m1', 0, image('unencrypted'))], {
+      contentWidthPx: 320,
+      workspaceId: 'ws-1' as WorkspaceId,
+      sessionId: 'sess-1' as SessionId,
+      contentMode: 'e2ee',
+      token: 'should-not-be-used',
+    });
+
+    expect(getBlobSpy).not.toHaveBeenCalled();
+    expect(resolved.size).toBe(0);
   });
 
   it('returns empty without workspace context for the cache-backed resolver', async () => {

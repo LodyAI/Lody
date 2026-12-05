@@ -117,6 +117,8 @@ export interface ChatShareCardProps {
 interface CardLayout {
   /** Card width in CSS pixels; the mat adds to it on every side. */
   width: number;
+  /** Horizontal inset shared across bands, in CSS pixels. */
+  gutterPx: number;
   radius: stylex.StyleXStyles;
   /**
    * The one horizontal inset every band uses — title, conversation and caption
@@ -185,8 +187,8 @@ const postLayoutStyles = stylex.create({
 });
 
 const LAYOUT: Record<ChatShareCardDestination, CardLayout> = {
-  chat: { ...chatLayoutStyles, width: 360, exchangeGap: 24, replyGap: 12 },
-  post: { ...postLayoutStyles, width: 560, exchangeGap: 28, replyGap: 14 },
+  chat: { ...chatLayoutStyles, width: 360, gutterPx: 20, exchangeGap: 24, replyGap: 12 },
+  post: { ...postLayoutStyles, width: 560, gutterPx: 28, exchangeGap: 28, replyGap: 14 },
 };
 
 /**
@@ -195,10 +197,7 @@ const LAYOUT: Record<ChatShareCardDestination, CardLayout> = {
  * display height of a screenshot depends on the width the card gives it.
  */
 export function chatShareCardContentWidth(destination: ChatShareCardDestination): number {
-  // Gutters are `calc(var(--spacing) * n)` with --spacing = 4px: 5 => 20px,
-  // 7 => 28px, on both sides.
-  const gutter = destination === 'chat' ? 20 : 28;
-  return LAYOUT[destination].width - gutter * 2;
+  return LAYOUT[destination].width - LAYOUT[destination].gutterPx * 2;
 }
 
 /**
@@ -352,6 +351,9 @@ export function ChatShareCard({
     ).className
   );
   const captionParams = meta?.params?.filter((param) => param.trim().length > 0) ?? [];
+  const visibleMessages = messages.filter(
+    (message) => message.text.trim().length > 0 || (message.images?.length ?? 0) > 0
+  );
 
   const card = (
     <>
@@ -378,8 +380,8 @@ export function ChatShareCard({
               .className
           )}
         >
-          {messages.map((message, index) => {
-            const previous = index === 0 ? undefined : messages[index - 1];
+          {visibleMessages.map((message, index) => {
+            const previous = index === 0 ? undefined : visibleMessages[index - 1];
             // A reply belongs to the prompt above it; anything else opens a new
             // exchange and gets the wider gap.
             const marginTop =
@@ -412,8 +414,10 @@ export function ChatShareCard({
                 ) : null}
                 {images.length > 0 ? (
                   <div
-                    {...stylex.props(styles.messageImages)}
-                    style={hasText ? { marginTop: layout.replyGap } : undefined}
+                    {...stylex.props(
+                      styles.messageImages,
+                      hasText && styles.messageImagesAfterText
+                    )}
                   >
                     {images.map((image) => (
                       <img
@@ -557,11 +561,22 @@ const styles = stylex.create({
     flexDirection: 'column',
     gap: themeSpace[2],
   },
+  messageImagesAfterText: {
+    marginTop: themeSpace[2],
+  },
   messageImage: {
+    boxSizing: 'border-box',
     display: 'block',
     width: '100%',
     height: 'auto',
     borderRadius: themeRadius.md,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: {
+      default: 'hsl(var(--foreground) / 0.1)',
+      '@supports (color: color-mix(in lab, red, red))':
+        'color-mix(in oklab, hsl(var(--foreground) / 1) 8%, transparent)',
+    },
   },
   /** The caption band, camera-style: the runtime on the left, its parameters
       and the capture date on the right. */

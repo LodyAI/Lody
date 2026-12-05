@@ -8716,6 +8716,7 @@ export const WorkspaceUserImageBlock = ({
 }) => {
   const { t } = useTranslation();
   const sessionImagePreview = useContext(SessionImagePreviewContext);
+  const inMessageSelection = useContext(MessageSelectionContext) !== null;
   const previewPortalAnchorRef = useRef<HTMLDivElement>(null);
   const workspaceId = useAtomValue(currentWorkspaceIdAtom) as WorkspaceId | null;
   const authToken = useAtomValue(authTokenAtom);
@@ -8894,11 +8895,13 @@ export const WorkspaceUserImageBlock = ({
           <>
             <button
               type="button"
+              data-message-selection-pass={inMessageSelection ? '' : undefined}
               {...stylex.props(
                 isThumbnail ? viewStyles.imageButtonThumbnail : viewStyles.imageButtonFull,
                 isThumbnail && thumbnailFrameStyle
               )}
               onClick={() => {
+                if (inMessageSelection) return;
                 if (onPreviewRequest) {
                   onPreviewRequest(entry.key);
                   return;

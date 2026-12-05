@@ -36,16 +36,20 @@ not the current composer. Multiple-model aggregation is outside this scope.
 Custom runtimes use the current session configuration's display name. The date
 remains the session creation date; elapsed runtime is not displayed.
 
-Attached screenshots render at the card's content width in message order, at
-their natural aspect. They resolve as thumbnails before the card is drawn, under
-two budgets that keep a selection full of screenshots from exhausting memory: a
-total display-height budget decided before fetching, so images that cannot fit
-are never loaded, and per-image and card-wide decoded-pixel and encoded-byte
-ceilings applied after loading, with oversized sources downscaled and overflow
-dropped. Every failure mode — unavailable reference, load error, budget
-overflow — hides that image and keeps the rest of the card: a share image is
-reading material, and one missing screenshot must not fail the export. Nothing
-marks a hidden image; the card simply reads as if it were never there.
+Attached `image` and `image_group` screenshots render at the card's content
+width in message order, at their natural aspect, on the desktop and Web share
+card (native iOS and Android share cards render independently and remain prose
+until tracked separately). They resolve as thumbnails in bounded batches under
+both a pre-fetch display-height budget (stopping at the first overflow so the
+card keeps a chronological prefix) and single-pass decode/downscaling to card
+export resolution, followed by post-load measured height and per-image and
+card-wide decoded-pixel and encoded-byte ceilings. Every failure mode —
+unavailable reference, undecodable bytes, load error, or budget overflow —
+hides that image and keeps the rest of the card: a share image is reading
+material, and one missing screenshot must not fail the export. Nothing marks a
+hidden image; the card simply reads as if it were never there, and if an
+image-only selection loses every image, the preview reports nothing to share
+rather than exporting a blank card.
 
 The card is a fixed template. Its bands, their order, their gutters and their
 type scale are the same on every card, and the preview offers four choices, none
@@ -125,9 +129,10 @@ cannot see; and nothing in a picture can be pressed, so an affordance drawn into
 one only invites a click that never lands. Both follow from the medium rather
 than from a preference.
 
-The card has no height limit and never elides a selected message — a long
-selection simply makes a long image — because publishing a whole conversation
-for reading is what a share link is for.
+The card has no prose height limit and never elides a selected text turn — a
+long selection simply makes a long image — because publishing a whole
+conversation for reading is what a share link is for (while attached
+screenshots stay bounded by the display-height and memory budgets above).
 
 PNG export captures the card and its ground, independent of preview scrolling
 or scaling. It waits for fonts and images, disables duplicate export or copy
