@@ -1,4 +1,15 @@
 import { describe, expect, it } from 'vitest';
+import {
+  decideOriginShift,
+  IDLE_INPUT,
+  IDLE_TOUCH_ADAPTER,
+  isShrinkGapNear,
+  shouldAbsorbPendingShift,
+  stepTouchAdapter,
+  type InputState,
+  type TouchAdapterEvent,
+  type TouchAdapterState,
+} from '../src/lib/conversation-scroll/input-state';
 import { UNCACHED } from '../src/lib/conversation-scroll/keyed-layout/cache';
 import { ScrollSim, turnRows, type SimRow } from './support/scroll-engine-sim';
 
@@ -1576,5 +1587,756 @@ describe('session switch & restore', () => {
 
     sameWidth.controller.setLayoutVersion('1000|md');
     expect(sameWidth.controller.savedState().sizes?.sizes[0]).toBe(UNCACHED);
+  });
+});
+
+describe('unread entry anchor', () => {
+  it('aligns the target user row to contentTop on initial open and stays stationary while the reply streams below', () => {
+    const rows = turnRows(
+      30,
+      (i) => (i === 29 ? 1200 : 100),
+      () => 80
+    );
+    const sim = new ScrollSim(rows, V, {
+      entryAnchor: { token: 1, rowKey: 't28', synced: true },
+    });
+    sim.contentTop = 80;
+    sim.render();
+    sim.settle();
+
+    expect(sim.controller.mode).toBe('read');
+    expect(sim.controller.isSticky).toBe(false);
+    expect(sim.screenTop('t28')).toBe(80);
+    expectHealthy(sim);
+
+    sim.render(rows.map((row) => (row.key === 't29' ? { ...row, height: 1800 } : row)));
+    sim.settle();
+    expect(sim.controller.mode).toBe('read');
+    expect(sim.screenTop('t28')).toBe(80);
+    expectHealthy(sim);
+  });
+
+  it('clamps a short unread reply naturally without blank room and keeps the user row stationary as streaming grows', () => {
+    const rows = turnRows(
+      20,
+      (i) => (i === 19 ? 150 : 100),
+      () => 100
+    );
+    const sim = new ScrollSim(rows, V, {
+      entryAnchor: { token: 1, rowKey: 't18', synced: true },
+    });
+    sim.contentTop = 24;
+    sim.render();
+    sim.settle();
+
+    expect(sim.controller.mode).toBe('read');
+    expect(sim.replyRoom).toBe(0);
+    expect(sim.readScrollTop()).toBe(sim.maxTop());
+    const settledUserTop = sim.screenTop('t18');
+    expect(settledUserTop).toBeGreaterThan(24);
+    expectHealthy(sim);
+
+    sim.render(rows.map((row) => (row.key === 't19' ? { ...row, height: 900 } : row)));
+    sim.settle();
+    expect(sim.screenTop('t18')).toBe(settledUserTop);
+    expectHealthy(sim);
+  });
+
+  it('re-targets once when live sync delivers a newer user turn, unless the reader interacted first', () => {
+    const cached = turnRows(
+      20,
+      (i) => (i === 19 ? 900 : 100),
+      () => 100
+    );
+    const sim = new ScrollSim(cached, V, {
+      entryAnchor: { token: 1, rowKey: 't18', synced: false },
+    });
+    sim.render();
+    sim.settle();
+    expect(sim.screenTop('t18')).toBe(sim.contentTop);
+
+    const live: SimRow[] = [
+      ...cached,
+      { key: 't20', turnId: 't20', turnIndex: 20, height: 100, estimate: 100 },
+      { key: 't21', turnId: 't21', turnIndex: 21, height: 1100, estimate: 100 },
+    ];
+    sim.entryAnchor = { token: 1, rowKey: 't20', synced: true };
+    sim.render(live);
+    sim.settle();
+    expect(sim.screenTop('t20')).toBe(sim.contentTop);
+    expectHealthy(sim);
+
+    const simInteracted = new ScrollSim(cached, V, {
+      entryAnchor: { token: 1, rowKey: 't18', synced: false },
+    });
+    simInteracted.render();
+    simInteracted.settle();
+    simInteracted.controller.onReaderInput(true);
+    simInteracted.nativeScroll(simInteracted.top - 300);
+    simInteracted.frame();
+    const readerOffset = simInteracted.readScrollTop();
+
+    simInteracted.entryAnchor = { token: 1, rowKey: 't20', synced: true };
+    simInteracted.render(live);
+    simInteracted.settle();
+    expect(simInteracted.readScrollTop()).toBe(readerOffset);
+    expectHealthy(simInteracted);
+  });
+
+  it('overrides stale savedState intent on unread entry while keeping cached sizes, and anchors hidden tabs on reshow', () => {
+    const rows = turnRows(
+      30,
+      (i) => (i === 29 ? 1000 : 100),
+      () => 60
+    );
+    const first = new ScrollSim(rows, V);
+    first.render();
+    first.settle();
+    first.task(() => first.controller.jumpToIndex(5, false));
+    first.settle();
+    const saved = first.controller.savedState();
+
+    const reopened = new ScrollSim(rows, V, {
+      savedState: saved,
+      entryAnchor: { token: 1, rowKey: 't28', synced: true },
+    });
+    reopened.render();
+    reopened.settle();
+    expect(reopened.screenTop('t28')).toBe(reopened.contentTop);
+    expectHealthy(reopened);
+
+    reopened.setHidden(true);
+    const grown: SimRow[] = [
+      ...rows,
+      { key: 't30', turnId: 't30', turnIndex: 30, height: 100, estimate: 100 },
+      { key: 't31', turnId: 't31', turnIndex: 31, height: 1000, estimate: 100 },
+    ];
+    reopened.rows = grown;
+    reopened.entryAnchor = { token: 2, rowKey: 't30', synced: true };
+    reopened.setHidden(false);
+    reopened.settle();
+    expect(reopened.screenTop('t30')).toBe(reopened.contentTop);
+    expectHealthy(reopened);
+  });
+
+  it('falls back to bottom follow when an unread conversation has no user row', () => {
+    const rows = turnRows(
+      15,
+      () => 120,
+      () => 100
+    );
+    const sim = new ScrollSim(rows, V, {
+      entryAnchor: { token: 1, rowKey: null, synced: true },
+    });
+    sim.render();
+    sim.settle();
+    expect(sim.controller.mode).toBe('follow');
+    expect(sim.controller.isSticky).toBe(true);
+    expectHealthy(sim);
+  });
+});
+
+describe('mobile upward-scroll stall prevention & formal state-machine verification', () => {
+  const touchSim = (initial: SimRow[]) => {
+    const sim = new ScrollSim(initial, V);
+    sim.setContentShift = (px: number) => {
+      sim.contentTop = 24 - px;
+    };
+    sim.render();
+    sim.settle();
+    return sim;
+  };
+
+  it('absorbs a positive shift immediately when a new touch starts at physical zero in bounds', () => {
+    const sim = touchSim(
+      turnRows(
+        80,
+        () => 100,
+        () => 100
+      )
+    );
+    sim.task(() => sim.controller.jumpToIndex(15));
+    sim.settle();
+    sim.controller.setTouchActive(true);
+    sim.controller.release('touch-up');
+    sim.nativeScroll(sim.top - 100);
+    sim.frame();
+    sim.controller.setTouchActive(false, true);
+    sim.render(sim.rows.map((row, i) => (i >= 7 && i < 12 ? { ...row, height: 400 } : row)));
+    sim.settle();
+    expect(sim.contentTop).toBe(24 - 1500);
+    sim.nativeScroll(0);
+    sim.frame();
+    sim.settle();
+    expect(sim.readScrollTop()).toBe(0);
+    expect(sim.contentTop).toBe(24 - 1500);
+    const lineBefore = sim.screenTop('t15');
+    sim.task(() => sim.controller.setTouchActive(true));
+    sim.settle();
+    expect(sim.contentTop).toBe(24);
+    expect(sim.readScrollTop()).toBe(1500);
+    expect(sim.screenTop('t15')).toBe(lineBefore);
+    sim.nativeScroll(sim.readScrollTop() - 300);
+    sim.settle();
+    expect(sim.readScrollTop()).toBe(1200);
+    expectHealthy(sim);
+  });
+
+  it('absorbs a positive shift when continuous touch-dragging reaches physical zero in bounds', () => {
+    const sim = touchSim(
+      turnRows(
+        80,
+        () => 100,
+        () => 100
+      )
+    );
+    sim.task(() => sim.controller.jumpToIndex(10));
+    sim.settle();
+    sim.controller.setTouchActive(true);
+    sim.controller.release('touch-up');
+    sim.nativeScroll(sim.top - 100);
+    sim.frame();
+    sim.render(sim.rows.map((row, i) => (i < 4 ? { ...row, height: 300 } : row)));
+    sim.settle();
+    expect(sim.contentTop).toBe(24 - 800);
+    sim.nativeScroll(0);
+    sim.frame();
+    sim.settle();
+    expect(sim.contentTop).toBe(24);
+    expect(sim.readScrollTop()).toBe(800);
+    expectHealthy(sim);
+  });
+
+  it('does not treat an unabsorbed shift in idle in-bounds state as settled on commit', () => {
+    const sim = touchSim(
+      turnRows(
+        80,
+        () => 100,
+        () => 100
+      )
+    );
+    sim.task(() => sim.controller.jumpToIndex(3));
+    sim.settle();
+    sim.controller.setTouchActive(true);
+    sim.controller.release('touch-up');
+    sim.nativeScroll(sim.top - 20);
+    sim.frame();
+    sim.controller.setTouchActive(false, true);
+    sim.render(sim.rows.map((row, i) => (i === 0 ? { ...row, height: 300 } : row)));
+    sim.settle();
+    sim.nativeScroll(0);
+    sim.frame();
+    sim.settle();
+    sim.elasticOffset = -20;
+    sim.task(() => sim.controller.onScrollEnd());
+    sim.settle();
+    expect(sim.contentTop).toBe(24 - 200);
+    sim.elasticOffset = 0;
+    sim.render();
+    sim.settle();
+    expect(sim.contentTop).toBe(24);
+    expect(sim.readScrollTop()).toBe(200);
+    expectHealthy(sim);
+  });
+
+  it('never double-applies relative scrollBy when writePhase requests a coverage commit', () => {
+    const rows = turnRows(
+      80,
+      () => 100,
+      () => 100
+    );
+    const sim = new ScrollSim(rows, V);
+    sim.render();
+    sim.settle();
+    sim.task(() => sim.controller.jumpToIndex(50));
+    sim.settle();
+    const targetRowTop = sim.screenTop('t50');
+    const expanded = rows.map((row, i) => (i < 25 ? { ...row, height: 220 } : row));
+    sim.render(expanded);
+    sim.settle();
+    expect(sim.screenTop('t50')).toBe(targetRowTop);
+    expectHealthy(sim);
+  });
+
+  it('exhaustively model-checks safety, liveness without scrollend, and unconditional upward progress', () => {
+    const STEP = 400;
+    const BASE_TOP = 0;
+    const OVERSCAN = 800;
+    const TOTAL = 3200;
+    const VIEWPORT = 400;
+    const MAX_UNSHIFTED = TOTAL - VIEWPORT;
+    const SHIFT_BOUND = 800;
+
+    type Elastic = 'none' | 'top' | 'bottom';
+    interface ModelState {
+      readonly touch: TouchAdapterState;
+      readonly input: InputState;
+      readonly logicalPos: number;
+      readonly shift: number;
+      readonly elastic: Elastic;
+      readonly intent: 'read' | 'follow';
+      readonly pendingOwnScroll: boolean;
+      readonly nativeScrollEnd: boolean;
+    }
+
+    const maxPhys = (shift: number) => Math.max(0, MAX_UNSHIFTED - shift);
+    const physOf = (s: ModelState) =>
+      Math.min(maxPhys(s.shift), Math.max(0, s.logicalPos - s.shift));
+    const rawOf = (s: ModelState) => {
+      const p = physOf(s);
+      if (s.elastic === 'top') return p - 20;
+      if (s.elastic === 'bottom') return p + 20;
+      return p;
+    };
+
+    const serialize = (s: ModelState): string => {
+      const touchKey =
+        s.touch.kind === 'idle'
+          ? 'I'
+          : s.touch.kind === 'dragging'
+            ? `D:${s.touch.scrolled ? 1 : 0}`
+            : s.touch.kind === 'momentum-tail'
+              ? `M:${s.touch.awaitingFirstScroll ? 1 : 0}:${s.touch.sampledTop}`
+              : 'L';
+      const inputKey =
+        s.input.kind === 'idle'
+          ? 'I'
+          : s.input.kind === 'touch-dragging'
+            ? `D:${s.input.gesture ? 1 : 0}`
+            : s.input.kind === 'touch-momentum'
+              ? `M:${s.input.gesture ? 1 : 0}`
+              : s.input.kind;
+      return [
+        touchKey,
+        inputKey,
+        s.logicalPos,
+        s.shift,
+        s.elastic,
+        s.intent,
+        s.pendingOwnScroll ? 1 : 0,
+        s.nativeScrollEnd ? 1 : 0,
+      ].join('|');
+    };
+
+    const applyWritePhase = (
+      state: ModelState,
+      reason: 'commit' | 'origin-settle' | 'origin-boundary' | 'scroll-to-bottom',
+      deltaAbove: number
+    ): { next: ModelState; wrote: boolean } => {
+      const p = physOf(state);
+      const raw = rawOf(state);
+      const isNav = reason === 'scroll-to-bottom';
+      const isRelative = state.intent === 'read' && !isNav;
+      const targetBefore = isNav
+        ? maxPhys(state.shift)
+        : Math.min(maxPhys(state.shift), Math.max(0, p + deltaAbove));
+      const action = decideOriginShift({
+        supportsShift: true,
+        currentShift: state.shift,
+        baseContentTop: BASE_TOP,
+        overscan: OVERSCAN,
+        input: state.input,
+        intentKind: state.intent,
+        isGliding: false,
+        isNavigationReason: isNav,
+        isRelativeTx: isRelative,
+        rawSampled: raw,
+        logicalSampled: p,
+        target: targetBefore,
+      });
+
+      if (state.elastic !== 'none' && isRelative && action.kind === 'absorb') {
+        throw new Error(`Safety P3 violated: absorbed shift during elastic=${state.elastic}`);
+      }
+
+      if (action.kind === 'absorb') {
+        const absorbedLogical = Math.min(MAX_UNSHIFTED, Math.max(0, p + state.shift + deltaAbove));
+        return {
+          next: {
+            ...state,
+            shift: 0,
+            logicalPos: isNav ? MAX_UNSHIFTED : absorbedLogical,
+            elastic: 'none',
+            pendingOwnScroll: true,
+          },
+          wrote: true,
+        };
+      }
+      if (action.kind === 'shift') {
+        const nextShift = Math.max(-SHIFT_BOUND, Math.min(SHIFT_BOUND, state.shift + action.delta));
+        const clampedLogical = Math.min(MAX_UNSHIFTED, Math.max(0, p + nextShift));
+        return {
+          next: {
+            ...state,
+            shift: nextShift,
+            logicalPos: clampedLogical,
+          },
+          wrote: false,
+        };
+      }
+      const wrote = Math.abs(targetBefore - p) >= 0.5;
+      const nextLogical = isNav
+        ? MAX_UNSHIFTED
+        : Math.min(MAX_UNSHIFTED, Math.max(0, targetBefore + state.shift));
+      return {
+        next: {
+          ...state,
+          logicalPos: nextLogical,
+          elastic: wrote ? 'none' : state.elastic,
+          pendingOwnScroll: state.pendingOwnScroll || wrote,
+        },
+        wrote,
+      };
+    };
+
+    const runTouchEvent = (state: ModelState, event: TouchAdapterEvent): ModelState => {
+      const { state: nextTouch, effects } = stepTouchAdapter(state.touch, event, () => 1);
+      let cur: ModelState = { ...state, touch: nextTouch };
+      for (const eff of effects) {
+        switch (eff.type) {
+          case 'controller-touch-start': {
+            cur = { ...cur, input: { kind: 'touch-dragging', gesture: null } };
+            const p = physOf(cur);
+            const abs = shouldAbsorbPendingShift(
+              p,
+              cur.elastic === 'none',
+              cur.shift,
+              BASE_TOP,
+              OVERSCAN,
+              cur.input
+            );
+            if (abs !== 'none') cur = applyWritePhase(cur, abs, 0).next;
+            break;
+          }
+          case 'controller-release-up':
+            cur = { ...cur, intent: 'read' };
+            break;
+          case 'controller-touch-release': {
+            if (eff.continuesAfterRelease) {
+              const gesture = cur.input.kind === 'touch-dragging' ? cur.input.gesture : null;
+              cur = {
+                ...cur,
+                input: {
+                  kind: 'touch-momentum',
+                  gesture,
+                  stats: { compensations: 0, interruptions: 0 },
+                  compensation: 'none',
+                },
+              };
+            } else {
+              cur = { ...cur, input: IDLE_INPUT };
+              if (cur.shift !== 0) cur = applyWritePhase(cur, 'origin-settle', 0).next;
+            }
+            break;
+          }
+          case 'controller-scroll-end': {
+            if (cur.input.kind !== 'touch-dragging') {
+              cur = { ...cur, input: IDLE_INPUT };
+              if (cur.shift !== 0) cur = applyWritePhase(cur, 'origin-settle', 0).next;
+            }
+            break;
+          }
+          case 'arm-timer':
+          case 'cancel-timer':
+            break;
+        }
+      }
+      return cur;
+    };
+
+    const applyNativeScroll = (
+      state: ModelState,
+      nextPhys: number,
+      nextElastic: Elastic
+    ): ModelState => {
+      const clampedPhys = Math.min(maxPhys(state.shift), Math.max(0, nextPhys));
+      const raw =
+        nextElastic === 'top'
+          ? clampedPhys - 20
+          : nextElastic === 'bottom'
+            ? clampedPhys + 20
+            : clampedPhys;
+      const moved = clampedPhys !== physOf(state) || nextElastic !== state.elastic;
+      let cur = runTouchEvent(state, {
+        type: 'scroll',
+        scrollTop: raw,
+        isOwnWrite: false,
+        nowMs: 100,
+        nativeScrollEnd: state.nativeScrollEnd,
+      });
+      if (!moved) {
+        const abs = shouldAbsorbPendingShift(
+          clampedPhys,
+          nextElastic === 'none',
+          cur.shift,
+          BASE_TOP,
+          OVERSCAN,
+          cur.input
+        );
+        if (abs !== 'none') cur = applyWritePhase({ ...cur, elastic: nextElastic }, abs, 0).next;
+        return cur;
+      }
+      const prevPhys = physOf(cur);
+      const isReader = cur.input.kind === 'touch-dragging' || cur.input.kind === 'touch-momentum';
+      const nextGesture = isReader
+        ? { bottoms: [maxPhys(cur.shift)], down: clampedPhys > prevPhys }
+        : null;
+      const nextInput: InputState =
+        cur.input.kind === 'touch-dragging'
+          ? { kind: 'touch-dragging', gesture: nextGesture }
+          : cur.input.kind === 'touch-momentum'
+            ? { ...cur.input, gesture: nextGesture }
+            : cur.input;
+      let nextIntent = cur.intent;
+      if (isReader && clampedPhys < prevPhys && nextIntent !== 'read') nextIntent = 'read';
+      if (
+        isReader &&
+        clampedPhys > prevPhys &&
+        nextIntent === 'read' &&
+        maxPhys(cur.shift) - clampedPhys < 0.5
+      ) {
+        nextIntent = 'follow';
+      }
+      cur = {
+        ...cur,
+        input: nextInput,
+        intent: nextIntent,
+        logicalPos: Math.min(MAX_UNSHIFTED, Math.max(0, clampedPhys + cur.shift)),
+        elastic: nextElastic,
+        pendingOwnScroll: false,
+      };
+      const abs = shouldAbsorbPendingShift(
+        clampedPhys,
+        nextElastic === 'none',
+        cur.shift,
+        BASE_TOP,
+        OVERSCAN,
+        cur.input
+      );
+      if (abs !== 'none') cur = applyWritePhase(cur, abs, 0).next;
+      else if (cur.intent === 'follow' && Math.abs(maxPhys(cur.shift) - clampedPhys) > 1) {
+        cur = applyWritePhase(cur, 'scroll-to-bottom', 0).next;
+      }
+      return cur;
+    };
+
+    const assertSafety = (s: ModelState) => {
+      if (s.input.kind === 'touch-momentum') {
+        expect(s.touch.kind).toBe('momentum-tail');
+      }
+      if (s.touch.kind === 'dragging') {
+        expect(s.input.kind).toBe('touch-dragging');
+      }
+      if (s.touch.kind === 'late-fling-window') {
+        expect(s.nativeScrollEnd).toBe(false);
+        expect(s.input.kind).toBe('idle');
+      }
+      if (s.elastic === 'none' && s.shift < 0) {
+        expect(isShrinkGapNear(physOf(s), s.shift, BASE_TOP, OVERSCAN)).toBe(false);
+      }
+      const p = physOf(s);
+      expect(p).toBeGreaterThanOrEqual(0);
+      expect(p).toBeLessThanOrEqual(maxPhys(s.shift));
+    };
+
+    for (const nativeScrollEnd of [true, false]) {
+      const start: ModelState = {
+        touch: IDLE_TOUCH_ADAPTER,
+        input: IDLE_INPUT,
+        logicalPos: MAX_UNSHIFTED,
+        shift: 0,
+        elastic: 'none',
+        intent: 'follow',
+        pendingOwnScroll: false,
+        nativeScrollEnd,
+      };
+
+      const visited = new Map<string, ModelState>();
+      const queue: ModelState[] = [start];
+      visited.set(serialize(start), start);
+
+      const enqueue = (next: ModelState) => {
+        assertSafety(next);
+        const key = serialize(next);
+        if (!visited.has(key)) {
+          visited.set(key, next);
+          queue.push(next);
+        }
+      };
+
+      while (queue.length > 0) {
+        const s = queue.shift()!;
+        const p = physOf(s);
+        const m = maxPhys(s.shift);
+
+        if (s.touch.kind !== 'dragging') {
+          enqueue(runTouchEvent(s, { type: 'touch-start', touch: { id: 1, x: 100, y: 200 } }));
+        }
+        enqueue(runTouchEvent(s, { type: 'touch-start', touch: null }));
+
+        if (s.touch.kind === 'dragging') {
+          enqueue(
+            runTouchEvent(s, {
+              type: 'touch-move',
+              touch: { id: 1, x: 100, y: 260 },
+              scrollable: true,
+              nestedScrollsUp: false,
+              nestedScrollsDown: false,
+            })
+          );
+          enqueue(
+            runTouchEvent(s, {
+              type: 'touch-move',
+              touch: { id: 1, x: 100, y: 140 },
+              scrollable: true,
+              nestedScrollsUp: false,
+              nestedScrollsDown: false,
+            })
+          );
+          enqueue(
+            runTouchEvent(s, {
+              type: 'touch-end',
+              touch: { id: 1, x: 100, y: s.touch.scrolled ? 260 : 200 },
+              scrollable: true,
+              nestedScrollsUp: false,
+              nestedScrollsDown: false,
+              controllerSawScroll: s.input.kind === 'touch-dragging' && s.input.gesture !== null,
+              scrollTop: rawOf(s),
+              nativeScrollEnd,
+            })
+          );
+          enqueue(
+            runTouchEvent(s, {
+              type: 'touch-cancel',
+              controllerSawScroll: s.input.kind === 'touch-dragging' && s.input.gesture !== null,
+              scrollTop: rawOf(s),
+              nativeScrollEnd,
+            })
+          );
+        }
+
+        if (s.elastic === 'none') {
+          if (p >= STEP) enqueue(applyNativeScroll(s, p - STEP, 'none'));
+          if (p > 0) enqueue(applyNativeScroll(s, 0, 'none'));
+          if (p + STEP <= m) enqueue(applyNativeScroll(s, p + STEP, 'none'));
+          if (p === 0) enqueue(applyNativeScroll(s, 0, 'top'));
+          if (p === m) enqueue(applyNativeScroll(s, m, 'bottom'));
+        } else {
+          enqueue(applyNativeScroll(s, p, 'none'));
+        }
+
+        if (s.pendingOwnScroll) {
+          const afterEcho = runTouchEvent(
+            { ...s, pendingOwnScroll: false },
+            {
+              type: 'scroll',
+              scrollTop: rawOf(s),
+              isOwnWrite: true,
+              nowMs: 100,
+              nativeScrollEnd,
+            }
+          );
+          if (s.input.kind === 'idle') {
+            expect(afterEcho.input.kind).toBe('idle');
+          }
+          enqueue(afterEcho);
+        }
+
+        enqueue(runTouchEvent(s, { type: 'scroll-end' }));
+
+        if (s.touch.kind === 'momentum-tail') {
+          enqueue(
+            runTouchEvent(s, {
+              type: 'tail-timeout',
+              token: s.touch.token,
+              scrollTop: rawOf(s),
+              nowMs: 250,
+              hasPendingShift: s.shift !== 0,
+            })
+          );
+        }
+
+        if (s.shift + STEP <= SHIFT_BOUND) {
+          enqueue(applyWritePhase(s, 'commit', STEP).next);
+        }
+        if (s.shift - STEP >= -SHIFT_BOUND) {
+          enqueue(applyWritePhase(s, 'commit', -STEP).next);
+        }
+
+        enqueue(runTouchEvent(s, { type: 'cancel-all', notifyControllerCancel: true }));
+      }
+
+      expect(visited.size).toBeGreaterThan(200);
+
+      for (const s of visited.values()) {
+        if (s.touch.kind === 'dragging') continue;
+        let cur = s;
+        let settled = false;
+        for (let step = 0; step < 8; step++) {
+          if (cur.input.kind === 'idle' && cur.shift === 0 && cur.elastic === 'none') {
+            settled = true;
+            break;
+          }
+          if (cur.elastic !== 'none') {
+            cur = applyNativeScroll(cur, physOf(cur), 'none');
+            continue;
+          }
+          if (cur.pendingOwnScroll) {
+            cur = runTouchEvent(
+              { ...cur, pendingOwnScroll: false },
+              {
+                type: 'scroll',
+                scrollTop: rawOf(cur),
+                isOwnWrite: true,
+                nowMs: 100,
+                nativeScrollEnd,
+              }
+            );
+            continue;
+          }
+          if (cur.touch.kind === 'momentum-tail') {
+            cur = runTouchEvent(cur, {
+              type: 'tail-timeout',
+              token: cur.touch.token,
+              scrollTop: rawOf(cur),
+              nowMs: 300,
+              hasPendingShift: cur.shift !== 0,
+            });
+            continue;
+          }
+          if (cur.shift !== 0 && cur.input.kind === 'idle') {
+            cur = applyWritePhase(cur, 'origin-settle', 0).next;
+            continue;
+          }
+          break;
+        }
+        expect(settled, `Liveness P6 failed from ${serialize(s)}`).toBe(true);
+      }
+
+      for (const s of visited.values()) {
+        if (s.elastic !== 'none' || s.logicalPos < STEP) continue;
+        let cur = runTouchEvent(s, { type: 'touch-start', touch: { id: 9, x: 100, y: 200 } });
+        cur = runTouchEvent(cur, {
+          type: 'touch-move',
+          touch: { id: 9, x: 100, y: 260 },
+          scrollable: true,
+          nestedScrollsUp: false,
+          nestedScrollsDown: false,
+        });
+        expect(cur.intent, `Progress P7 failed to release follow from ${serialize(s)}`).toBe(
+          'read'
+        );
+        const runway = physOf(cur);
+        expect(
+          runway,
+          `Progress P7 stuck at physical 0 from ${serialize(s)}`
+        ).toBeGreaterThanOrEqual(STEP);
+        const afterStep = applyNativeScroll(cur, runway - STEP, 'none');
+        expect(
+          afterStep.logicalPos,
+          `Progress P7 failed to decrease logicalPos from ${serialize(s)}`
+        ).toBeLessThan(s.logicalPos);
+      }
+    }
   });
 });

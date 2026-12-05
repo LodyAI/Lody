@@ -263,6 +263,7 @@ import SessionChatStream, {
   type GoalCommand,
   type MessageFileDiffEntriesByTurn,
   type SessionChatStreamHandle,
+  type UnreadEntryAnchor,
   type UserMessageEditMentionContext,
   type UserMessageEditSubmission,
 } from '../ai-gui';
@@ -463,6 +464,7 @@ import {
 import {
   getEffectiveSessionLastMessageAt,
   resolveManualUnreadLatch,
+  sessionHasUnreadMessages,
   shouldAcknowledgeSessionFailure,
   shouldMarkSessionRead,
   type ReadReceiptSnapshot,
@@ -5189,6 +5191,47 @@ export const SessionChatInterface = memo(
     const historyLive = useHistoryLiveWindow(
       resolveHistoryLiveSync(sessionDocSyncState, browserOnline)
     );
+    const streamSurfaceVisible = isVisible && !preparingWindow && !hideMessageArea;
+    const [unreadEntryState, setUnreadEntryState] = useState<{
+      sessionId: SessionId;
+      wasVisible: boolean;
+      token: number;
+      active: boolean;
+    }>(() => ({
+      sessionId: session.id,
+      wasVisible: streamSurfaceVisible,
+      token: streamSurfaceVisible ? 1 : 0,
+      active: streamSurfaceVisible && sessionHasUnreadMessages(session),
+    }));
+    if (
+      unreadEntryState.sessionId !== session.id ||
+      unreadEntryState.wasVisible !== streamSurfaceVisible
+    ) {
+      const becameVisible =
+        streamSurfaceVisible &&
+        (unreadEntryState.sessionId !== session.id || !unreadEntryState.wasVisible);
+      setUnreadEntryState({
+        sessionId: session.id,
+        wasVisible: streamSurfaceVisible,
+        token: becameVisible ? unreadEntryState.token + 1 : unreadEntryState.token,
+        active: becameVisible
+          ? sessionHasUnreadMessages(session)
+          : unreadEntryState.sessionId === session.id
+            ? unreadEntryState.active
+            : false,
+      });
+    }
+    const unreadEntry = useMemo<UnreadEntryAnchor | null>(
+      () =>
+        unreadEntryState.active && unreadEntryState.token > 0
+          ? {
+              token: unreadEntryState.token,
+              active: true,
+              synced: historyLive.sync === 'live',
+            }
+          : null,
+      [historyLive.sync, unreadEntryState.active, unreadEntryState.token]
+    );
 
     /**
      * A direct send holds its message at the top of the viewport while the
@@ -8242,6 +8285,7 @@ export const SessionChatInterface = memo(
                                   showSenderIdentity={isMultiMember}
                                   view={conversationView}
                                   isVisible={isVisible}
+                                  unreadEntry={unreadEntry}
                                   sessionCreatedAt={session?.createdAt}
                                   dividerLabel={sessionDividerLabel}
                                   {...stylex.props(styles.stream)}
