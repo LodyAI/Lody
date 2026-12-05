@@ -93,11 +93,13 @@ export function makeEncryptedRpcReceiver(options: {
       }
     }
     if (!response) {
-      const reserved =
+      const reservationToken =
         journal.reservePendingSlot !== undefined
           ? journal.reservePendingSlot(request)
-          : journal.hasPendingAckCapacity?.() !== false;
-      if (!reserved) return;
+          : journal.hasPendingAckCapacity?.() !== false
+            ? Symbol('legacy-slot')
+            : null;
+      if (reservationToken === null) return;
       response = yield* Effect.gen(function* () {
         yield* options.native.retainIncoming(options.machineId, opened);
         if (!options.isOpen() || authorization.isCurrent?.() === false) return null;
@@ -121,7 +123,9 @@ export function makeEncryptedRpcReceiver(options: {
         journal.deletePendingResponse?.(request);
         // ACK remains progress. Never finish the distinct agent-start execution claim here.
         return originalResponse;
-      }).pipe(Effect.ensuring(Effect.sync(() => journal.releasePendingSlot?.(request))));
+      }).pipe(
+        Effect.ensuring(Effect.sync(() => journal.releasePendingSlot?.(request, reservationToken)))
+      );
       if (!response) return;
     }
     if (!options.isOpen() || authorization.isCurrent?.() === false) return;

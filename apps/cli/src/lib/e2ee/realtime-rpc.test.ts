@@ -292,7 +292,7 @@ describe('encrypted dispatch receiver and the shared actual-start journal', () =
       frame: new Uint8Array([1]),
     });
     for (let i = 0; i < 31; i++) {
-      expect(journal.reservePendingSlot(dummyReq(`slot-${i}`))).toBe(true);
+      expect(journal.reservePendingSlot(dummyReq(`slot-${i}`))).not.toBeNull();
     }
     const req32 = await Effect.runPromise(
       f.sender.prepareDispatch(f.machineId, { ...f.input, userTurnId: 'turn-32' })
@@ -324,6 +324,7 @@ describe('encrypted dispatch receiver and the shared actual-start journal', () =
     const sink = { deliver: async () => undefined };
     const p32 = Effect.runPromise(rA({ id: req32.requestId, frame: req32.frameHex }, sink));
     await firstEntered.promise;
+    await Effect.runPromise(rB({ id: req32.requestId, frame: req32.frameHex }, sink));
     await Effect.runPromise(rB({ id: req33.requestId, frame: req33.frameHex }, sink));
     gate.resolve();
     await p32;

@@ -357,7 +357,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
       const connection = new DatabaseSync(join(options.directory, 'history.sqlite'));
       try {
         connection.exec(
-          'PRAGMA synchronous=FULL; PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS records(position INTEGER PRIMARY KEY,record BLOB NOT NULL,locator TEXT); CREATE TABLE IF NOT EXISTS cache(id INTEGER PRIMARY KEY CHECK(id=1),name TEXT NOT NULL,origin TEXT); CREATE TABLE IF NOT EXISTS origin_chunks(chunk_index INTEGER PRIMARY KEY,data BLOB NOT NULL); CREATE TABLE IF NOT EXISTS pending_recovery(position INTEGER PRIMARY KEY,record BLOB NOT NULL,locator TEXT); CREATE TABLE IF NOT EXISTS pending_recovery_meta(id INTEGER PRIMARY KEY CHECK(id=1),cache_name TEXT NOT NULL,target_length INTEGER NOT NULL,target_head BLOB NOT NULL CHECK(length(target_head)=32))'
+          "PRAGMA synchronous=FULL; PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS records(position INTEGER PRIMARY KEY,record BLOB NOT NULL,locator TEXT); CREATE TABLE IF NOT EXISTS cache(id INTEGER PRIMARY KEY CHECK(id=1),name TEXT NOT NULL,origin TEXT); CREATE TABLE IF NOT EXISTS origin_chunks(chunk_index INTEGER PRIMARY KEY,data BLOB NOT NULL); CREATE TABLE IF NOT EXISTS pending_recovery(position INTEGER PRIMARY KEY,record BLOB NOT NULL,locator TEXT); CREATE TABLE IF NOT EXISTS pending_recovery_meta(id INTEGER PRIMARY KEY CHECK(id=1),batch_id TEXT NOT NULL DEFAULT '',cache_name TEXT NOT NULL,start_position INTEGER NOT NULL DEFAULT 0,record_count INTEGER NOT NULL DEFAULT 0,target_length INTEGER NOT NULL,target_head BLOB NOT NULL CHECK(length(target_head)=32))"
         );
       } catch (error) {
         connection.close();
@@ -420,6 +420,79 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
     })
   ).pipe(Layer.provideMerge(base));
   const local = yield* Layer.buildWithScope(stores, scope).pipe(Effect.mapError(pinFailure));
+  const promoteStagedRecovery = (expectedBatchId?: string) => {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const meta = db
+        .prepare(
+          'SELECT batch_id,cache_name,start_position,record_count,target_length,target_head FROM pending_recovery_meta WHERE id=1'
+        )
+        .get() as
+        | {
+            batch_id: string;
+            cache_name: string;
+            start_position: number;
+            record_count: number;
+            target_length: number;
+            target_head: Uint8Array;
+          }
+        | undefined;
+      if (!meta) throw failure('local-evidence-conflict');
+      if (expectedBatchId !== undefined && meta.batch_id !== expectedBatchId) {
+        throw failure('local-evidence-conflict');
+      }
+      const startPosition = Number(meta.start_position);
+      const expectedCount = Number(meta.record_count);
+      const targetLength = Number(meta.target_length);
+      const targetHeadHex = hex(new Uint8Array(meta.target_head));
+      let count = 0;
+      let lastRecord: Uint8Array | undefined;
+      const iter = db
+        .prepare('SELECT position,record,locator FROM pending_recovery ORDER BY position ASC')
+        .iterate() as IterableIterator<HistoryRow>;
+      for (const row of iter) {
+        if (row.position !== startPosition + count || !(row.record instanceof Uint8Array)) {
+          throw failure('local-evidence-conflict');
+        }
+        const prior = db.prepare('SELECT record FROM records WHERE position=?').get(row.position);
+        if (
+          prior &&
+          (!(prior.record instanceof Uint8Array) || hex(prior.record) !== hex(row.record))
+        ) {
+          throw failure('local-evidence-conflict');
+        }
+        db.prepare('INSERT OR IGNORE INTO records(position,record,locator) VALUES(?,?,?)').run(
+          row.position,
+          row.record,
+          row.locator
+        );
+        if (row.locator !== null) {
+          db.prepare('UPDATE records SET locator=? WHERE position=?').run(
+            row.locator,
+            row.position
+          );
+        }
+        lastRecord = row.record;
+        count++;
+      }
+      if (count !== expectedCount || startPosition + count !== targetLength) {
+        throw failure('local-evidence-conflict');
+      }
+      if (
+        count > 0 &&
+        (!lastRecord || hex(hashRecordBytes(lastRecord).toBytes()) !== targetHeadHex)
+      ) {
+        throw failure('local-evidence-conflict');
+      }
+      db.prepare('UPDATE cache SET name=? WHERE id=1').run(meta.cache_name);
+      db.prepare('DELETE FROM pending_recovery').run();
+      db.prepare('DELETE FROM pending_recovery_meta').run();
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  };
   const pins = Context.get(local, LedgerPinStore);
   const pin = yield* pins.read().pipe(Effect.mapError(pinFailure));
   const pendingMeta = yield* sql(
@@ -436,44 +509,8 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
       pin.length === Number(pendingMeta.target_length) &&
       hex(pin.head.toBytes()) === hex(new Uint8Array(pendingMeta.target_head))
     ) {
-      yield* sql(() => {
-        db.exec('BEGIN IMMEDIATE');
-        try {
-          const rows = db
-            .prepare('SELECT position,record,locator FROM pending_recovery ORDER BY position ASC')
-            .all() as unknown as HistoryRow[];
-          for (const row of rows) {
-            const prior = db
-              .prepare('SELECT record FROM records WHERE position=?')
-              .get(row.position);
-            if (
-              prior &&
-              (!(prior.record instanceof Uint8Array) || hex(prior.record) !== hex(row.record))
-            ) {
-              throw failure('local-evidence-conflict');
-            }
-            db.prepare('INSERT OR IGNORE INTO records(position,record,locator) VALUES(?,?,?)').run(
-              row.position,
-              row.record,
-              row.locator
-            );
-            if (row.locator !== null) {
-              db.prepare('UPDATE records SET locator=? WHERE position=?').run(
-                row.locator,
-                row.position
-              );
-            }
-          }
-          db.prepare('UPDATE cache SET name=? WHERE id=1').run(pendingMeta.cache_name);
-          db.prepare('DELETE FROM pending_recovery').run();
-          db.prepare('DELETE FROM pending_recovery_meta').run();
-          db.exec('COMMIT');
-        } catch (error) {
-          db.exec('ROLLBACK');
-          throw error;
-        }
-      });
-    } else {
+      yield* sql(() => promoteStagedRecovery());
+    } else if (pin && pin.length >= Number(pendingMeta.target_length)) {
       yield* sql(() => {
         db.exec('BEGIN IMMEDIATE');
         try {
@@ -1219,6 +1256,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
               ensureCurrent: () => Effect.void,
             })
           );
+          const batchId = randomUUID();
           const tempName = `ledger-feed-${randomUUID()}.sqlite`;
           const tempScope = yield* Scope.make();
           let committed = false;
@@ -1228,8 +1266,13 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
               yield* sql(() => {
                 db.exec('BEGIN IMMEDIATE');
                 try {
-                  db.prepare('DELETE FROM pending_recovery').run();
-                  db.prepare('DELETE FROM pending_recovery_meta').run();
+                  const meta = db
+                    .prepare('SELECT batch_id FROM pending_recovery_meta WHERE id=1')
+                    .get() as { batch_id?: string } | undefined;
+                  if (meta?.batch_id === batchId) {
+                    db.prepare('DELETE FROM pending_recovery').run();
+                    db.prepare('DELETE FROM pending_recovery_meta').run();
+                  }
                   db.exec('COMMIT');
                 } catch (error) {
                   db.exec('ROLLBACK');
@@ -1321,6 +1364,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
                 db.prepare('DELETE FROM pending_recovery').run();
                 db.prepare('DELETE FROM pending_recovery_meta').run();
                 let expectedPos = startState.view.length;
+                let stagedCount = 0;
                 for (const page of readPages()) {
                   const records = page.recordsHex.map(unhex);
                   const overlap = Math.max(
@@ -1342,6 +1386,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
                     db.prepare(
                       'INSERT OR REPLACE INTO pending_recovery(position,record,locator) VALUES(?,?,?)'
                     ).run(pos, records[i]!, null);
+                    stagedCount++;
                   }
                   const endPos = page.startIndex + records.length;
                   if (endPos > expectedPos) {
@@ -1353,9 +1398,12 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
                   }
                 }
                 db.prepare(
-                  'INSERT OR REPLACE INTO pending_recovery_meta(id,cache_name,target_length,target_head) VALUES(1,?,?,?)'
+                  'INSERT OR REPLACE INTO pending_recovery_meta(id,batch_id,cache_name,start_position,record_count,target_length,target_head) VALUES(1,?,?,?,?,?,?)'
                 ).run(
+                  batchId,
                   tempName,
+                  startState.view.length,
+                  stagedCount,
                   candidateFinalState.view.length,
                   candidateFinalState.view.head.toBytes()
                 );
@@ -1370,43 +1418,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
             const oldCacheRow = yield* sql(() =>
               db.prepare('SELECT name FROM cache WHERE id=1').get()
             );
-            yield* sql(() => {
-              db.exec('BEGIN IMMEDIATE');
-              try {
-                const stagedRows = db
-                  .prepare(
-                    'SELECT position,record,locator FROM pending_recovery ORDER BY position ASC'
-                  )
-                  .all() as unknown as HistoryRow[];
-                for (const row of stagedRows) {
-                  const prior = db
-                    .prepare('SELECT record FROM records WHERE position=?')
-                    .get(row.position);
-                  if (
-                    prior &&
-                    (!(prior.record instanceof Uint8Array) || hex(prior.record) !== hex(row.record))
-                  ) {
-                    throw failure('local-evidence-conflict');
-                  }
-                  db.prepare(
-                    'INSERT OR IGNORE INTO records(position,record,locator) VALUES(?,?,?)'
-                  ).run(row.position, row.record, row.locator);
-                  if (row.locator !== null) {
-                    db.prepare('UPDATE records SET locator=? WHERE position=?').run(
-                      row.locator,
-                      row.position
-                    );
-                  }
-                }
-                db.prepare('UPDATE cache SET name=? WHERE id=1').run(tempName);
-                db.prepare('DELETE FROM pending_recovery').run();
-                db.prepare('DELETE FROM pending_recovery_meta').run();
-                db.exec('COMMIT');
-              } catch (error) {
-                db.exec('ROLLBACK');
-                throw error;
-              }
-            });
+            yield* sql(() => promoteStagedRecovery(batchId));
             yield* sql(() => saveRetainedOrigin(db, finalOrigin));
             const promotedFeed = yield* openFeed(
               tempName,

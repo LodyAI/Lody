@@ -480,13 +480,6 @@ export async function attachNativeEncryptedWorkspace(
   }) => {
     cancelRetry?.();
     cancelRetry = undefined;
-    const sealPromise = client.keyringHoldSealing(workspaceId, options.writer);
-    const receivePromise = pauseOptions.haltReceive
-      ? setNativeNamespaceReceiveHalted(client, workspaceId, true)
-      : Promise.resolve();
-    const [receiveRes, sealRes] = await Promise.allSettled([receivePromise, sealPromise]);
-    if (sealRes.status === 'rejected') throw sealRes.reason;
-    if (receiveRes.status === 'rejected') throw receiveRes.reason;
     if (slot?.source === options.contentToken) slot.source = undefined;
     setNativeNamespaceRemote(client, workspaceId, undefined);
     remoteConfigured = false;
@@ -494,9 +487,16 @@ export async function attachNativeEncryptedWorkspace(
     if (!pauseOptions.preservePending) {
       setNativeWriterState(client, workspaceId, 'read-only');
     }
+    const sealPromise = client.keyringHoldSealing(workspaceId, options.writer);
+    const receivePromise = pauseOptions.haltReceive
+      ? setNativeNamespaceReceiveHalted(client, workspaceId, true)
+      : Promise.resolve();
+    const [receiveRes, sealRes] = await Promise.allSettled([receivePromise, sealPromise]);
     const heldInterest = interest;
     interest = undefined;
     await heldInterest?.then((held) => held?.release()).catch(() => {});
+    if (sealRes.status === 'rejected') throw sealRes.reason;
+    if (receiveRes.status === 'rejected') throw receiveRes.reason;
   };
   const holdLiveRooms = async () => {
     const rooms = nativeLiveRooms(workspaceId, options.machineId);

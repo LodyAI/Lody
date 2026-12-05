@@ -272,6 +272,7 @@ export async function syncNativeColdRooms(
   rooms: readonly RoomKey[],
   options: { once?: boolean; timeoutMs?: number } = {}
 ): Promise<void> {
+  if (isNativeNamespaceReceiveHalted(client, namespace)) return;
   const remoteId = namespaceRemote.get(client)?.get(namespace);
   if (!remoteId) return;
   let synced = coldSynced.get(client);
@@ -289,7 +290,11 @@ export async function syncNativeColdRooms(
       timer = setTimeout(() => resolve(false), options.timeoutMs ?? NATIVE_COLD_SYNC_MS);
     }),
   ]).finally(() => clearTimeout(timer));
-  if (pulled && namespaceRemote.get(client)?.get(namespace) === remoteId)
+  if (
+    pulled &&
+    !isNativeNamespaceReceiveHalted(client, namespace) &&
+    namespaceRemote.get(client)?.get(namespace) === remoteId
+  )
     for (const room of pending) synced.add(key(room));
 }
 
@@ -304,10 +309,11 @@ export async function pullNativeRooms(
   rooms: readonly RoomKey[],
   timeoutMs = NATIVE_COLD_SYNC_MS
 ): Promise<boolean> {
+  if (isNativeNamespaceReceiveHalted(client, namespace)) return false;
   const remoteId = namespaceRemote.get(client)?.get(namespace);
   if (!remoteId) return false;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  return Promise.race([
+  const ok = await Promise.race([
     client.syncRooms(namespace, rooms, remoteId).then(
       (report) => report.blockedRooms === 0,
       () => false
@@ -316,6 +322,7 @@ export async function pullNativeRooms(
       timer = setTimeout(() => resolve(false), timeoutMs);
     }),
   ]).finally(() => clearTimeout(timer));
+  return ok && !isNativeNamespaceReceiveHalted(client, namespace);
 }
 
 /** Whether the namespace's remote is configured and replicating (not paused or refused). */
@@ -612,16 +619,34 @@ function observe<U extends Update>(
       if (current === opening) rejectReady(error);
     });
   };
+  const pendingReleases = new Set<Opening>();
+  const drainPendingReleases = async () => {
+    let firstError: unknown;
+    for (const opening of [...pendingReleases]) {
+      try {
+        const result = await opening.handle.release();
+        if (result.status !== 'acknowledged' && client.connectionState === 'connected')
+          throw new Error('native_repo_release_unconfirmed');
+        pendingReleases.delete(opening);
+      } catch (error) {
+        if (client.connectionState !== 'connected') {
+          pendingReleases.delete(opening);
+        } else if (firstError === undefined) {
+          firstError = error;
+        }
+      }
+    }
+    if (firstError !== undefined) throw firstError;
+  };
   const stopHalt = onNativeNamespaceReceiveHalt(client, namespace, async (halted) => {
     if (!active) return;
     if (halted) {
       loading = undefined;
-      const opening = current;
-      current = undefined;
-      if (!opening) return;
-      const result = await opening.handle.release();
-      if (result.status !== 'acknowledged' && client.connectionState === 'connected')
-        throw new Error('native_repo_release_unconfirmed');
+      if (current) {
+        pendingReleases.add(current);
+        current = undefined;
+      }
+      await drainPendingReleases();
     } else if (!current) {
       begin();
     }
@@ -638,12 +663,11 @@ function observe<U extends Update>(
       active = false;
       stopState();
       stopHalt();
-      const opening = current;
-      if (!opening) return;
-      const result = await opening.handle.release();
-      if (result.status !== 'acknowledged' && client.connectionState === 'connected')
-        throw new Error('native_repo_release_unconfirmed');
-      current = undefined;
+      if (current) {
+        pendingReleases.add(current);
+        current = undefined;
+      }
+      await drainPendingReleases();
     },
   };
 }

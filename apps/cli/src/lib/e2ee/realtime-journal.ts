@@ -214,7 +214,7 @@ export class RealtimeJournal {
     string,
     { permit: RealtimeStartPermit; frame: Uint8Array }
   >();
-  private readonly reservedPendingSlots = new Set<string>();
+  private readonly reservedPendingSlots = new Map<string, symbol>();
 
   private journalId?: string;
 
@@ -1342,7 +1342,7 @@ export class RealtimeJournal {
   }
 
   private occupiedPendingSlotCount(): number {
-    const keys = new Set<string>(this.reservedPendingSlots);
+    const keys = new Set<string>(this.reservedPendingSlots.keys());
     for (const key of this.memoryPendingAcks.keys()) keys.add(key);
     for (const key of this.memoryPendingResponses.keys()) keys.add(key);
     return keys.size;
@@ -1352,23 +1352,26 @@ export class RealtimeJournal {
     return this.occupiedPendingSlotCount() < 32;
   }
 
-  reservePendingSlot(input: RealtimeJournalRequest): boolean {
+  reservePendingSlot(input: RealtimeJournalRequest): symbol | null {
     const memKey = JSON.stringify(keyValues(copyRequest(input)));
+    if (this.reservedPendingSlots.has(memKey)) return null;
     if (
-      this.reservedPendingSlots.has(memKey) ||
-      this.memoryPendingAcks.has(memKey) ||
-      this.memoryPendingResponses.has(memKey)
+      !this.memoryPendingAcks.has(memKey) &&
+      !this.memoryPendingResponses.has(memKey) &&
+      this.occupiedPendingSlotCount() >= 32
     ) {
-      return true;
+      return null;
     }
-    if (this.occupiedPendingSlotCount() >= 32) return false;
-    this.reservedPendingSlots.add(memKey);
-    return true;
+    const token = Symbol(memKey);
+    this.reservedPendingSlots.set(memKey, token);
+    return token;
   }
 
-  releasePendingSlot(input: RealtimeJournalRequest): void {
+  releasePendingSlot(input: RealtimeJournalRequest, token?: symbol): void {
     const memKey = JSON.stringify(keyValues(copyRequest(input)));
-    this.reservedPendingSlots.delete(memKey);
+    if (token === undefined || this.reservedPendingSlots.get(memKey) === token) {
+      this.reservedPendingSlots.delete(memKey);
+    }
   }
 
   retainMemoryPendingResponse(permit: RealtimeStartPermit, frame: Uint8Array): void {

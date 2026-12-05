@@ -6048,10 +6048,15 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
             observeFlockRegisters,
             observeLoroDoc,
             observeLoroPaths,
+            pullNativeRooms,
             setNativeNamespaceReceiveHalted,
+            setNativeNamespaceRemote,
+            syncNativeColdRooms,
           } = yield* Effect.promise(() => import('@lody/shared/node/native-repo'));
           let obsSubscribes = 0;
           let obsReleases = 0;
+          let obsSyncRoomsCalls = 0;
+          let failFirstObsRelease = true;
           const docCallbacks: Array<(u: unknown) => void> = [];
           const flockCallbacks: Array<(u: unknown) => void> = [];
           const pathCallbacks: Array<(u: unknown) => void> = [];
@@ -6059,6 +6064,10 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
             connectionState: 'connected',
             whenConnected: async () => undefined,
             onConnectionStateChange: () => () => undefined,
+            syncRooms: async () => {
+              obsSyncRoomsCalls++;
+              return { blockedRooms: 0 };
+            },
             beginLoroUpdatesSubscription: (
               _ns: string,
               _r: unknown,
@@ -6072,6 +6081,10 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
                 handle: {
                   release: async () => {
                     obsReleases++;
+                    if (failFirstObsRelease) {
+                      failFirstObsRelease = false;
+                      throw new Error('release_busy');
+                    }
                     return { status: 'acknowledged' };
                   },
                   whenVisible: async () => undefined,
@@ -6164,10 +6177,25 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
           expect(docEvents).toEqual(['snapshot']);
           expect(flockEvents).toEqual(['snapshot']);
           expect(pathEvents).toEqual(['reset']);
+          setNativeNamespaceRemote(obsClient as never, 'workspace', 'r1');
+          yield* Effect.promise(() =>
+            expect(
+              setNativeNamespaceReceiveHalted(obsClient as never, 'workspace', true)
+            ).rejects.toThrow('release_busy')
+          );
+          yield* Effect.promise(() =>
+            syncNativeColdRooms(obsClient as never, 'workspace', [{ kind: 'loro_doc', id: 'd1' }])
+          );
+          const pullWhileHalted = yield* Effect.promise(() =>
+            pullNativeRooms(obsClient as never, 'workspace', [{ kind: 'loro_doc', id: 'd1' }])
+          );
+          expect(pullWhileHalted).toBe(false);
+          expect(obsSyncRoomsCalls).toBe(0);
           yield* Effect.promise(() =>
             setNativeNamespaceReceiveHalted(obsClient as never, 'workspace', true)
           );
-          expect(obsReleases).toBe(3);
+          expect(obsReleases).toBe(4);
+          setNativeNamespaceRemote(obsClient as never, 'workspace', undefined);
           docCallbacks[0]!({ kind: 'changes', updates: [new Uint8Array([9])], txId: 99 });
           flockCallbacks[0]!({ kind: 'changes', registers: [{ key: ['a'] }], txId: 99 });
           pathCallbacks[0]!({ kind: 'changes', changes: [{ path: ['a'] }], txId: 99 });
@@ -6861,9 +6889,16 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
             }
             crashHistoryDb
               .prepare(
-                'INSERT OR REPLACE INTO pending_recovery_meta(id,cache_name,target_length,target_head) VALUES(1,?,?,?)'
+                'INSERT OR REPLACE INTO pending_recovery_meta(id,batch_id,cache_name,start_position,record_count,target_length,target_head) VALUES(1,?,?,?,?,?,?)'
               )
-              .run(crashedCache.name, 133, extraHash2.toBytes());
+              .run(
+                'crash-batch-1',
+                crashedCache.name,
+                131,
+                crashedRows.length,
+                133,
+                extraHash2.toBytes()
+              );
             crashHistoryDb.exec('COMMIT');
             crashHistoryDb.close();
             const recoveredWs = yield* Effect.promise(() =>
@@ -6916,7 +6951,7 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
               flockBatch: async () => undefined,
               subscribeAuthErrors: async () => ({ unsubscribe: async () => undefined }),
             };
-            vi.useFakeTimers();
+            vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
             try {
               const attachDuringHalt = recoveredWs.attachNativeEngine(
                 retryNativeClient as never,
@@ -6937,6 +6972,92 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
               failFirstHoldOnCloseTest = false;
               yield* Effect.promise(() => vi.advanceTimersByTimeAsync(1_100));
               expect(closeRetryHoldCalls).toBeGreaterThan(callsBeforeClose);
+
+              const cleanLateStopForCancel = new DatabaseSync(
+                join(identityDir, 'upgrade-halts.sqlite')
+              );
+              cleanLateStopForCancel
+                .prepare('DELETE FROM upgrade_halts WHERE genesis_hash=? AND position=200')
+                .run(fx.genesisHex);
+              cleanLateStopForCancel.close();
+              const overlapWs = yield* Effect.promise(() =>
+                openCliE2eeWorkspaceLegacy({
+                  accountId: 'account',
+                  workspaceId: 'workspace',
+                  genesisHash: fx.genesisHex,
+                  cloud: makeCloud(
+                    async () => ({
+                      ...page(
+                        recordsWithTwoExtra,
+                        recordsWithTwoExtra.length,
+                        recordsWithTwoExtra.length
+                      ),
+                      workspaceId: 'workspace',
+                      genesisHash: fx.genesisHex,
+                    }),
+                    fetchMock
+                  ),
+                  keyring: noKeyring,
+                  onUnavailable: () => undefined,
+                })
+              );
+              failFirstHoldOnCloseTest = true;
+              const overlapSubGate = Promise.withResolvers<void>();
+              const overlapClient = {
+                ...retryNativeClient,
+                subscribeRemoteStatus: async () => {
+                  await overlapSubGate.promise;
+                  return { unsubscribe: async () => undefined };
+                },
+              };
+              const overlapAttach = overlapWs.attachNativeEngine(overlapClient as never, directory);
+              const overlapStopDb = new DatabaseSync(join(identityDir, 'upgrade-halts.sqlite'));
+              overlapStopDb
+                .prepare(
+                  'INSERT OR IGNORE INTO upgrade_halts(genesis_hash, position, head_hash, required_version, required_capabilities) VALUES(?,?,?,?,?)'
+                )
+                .run(fx.genesisHex, 200, 'dd'.repeat(32), 0, '');
+              overlapStopDb.close();
+              const overlapClose = overlapWs.close();
+              overlapSubGate.resolve();
+              yield* Effect.promise(() => expect(overlapAttach).rejects.toThrow('e2ee_closed'));
+              yield* Effect.promise(() => overlapClose);
+              const callsAfterOverlapClose = closeRetryHoldCalls;
+              const cleanOverlapStop = new DatabaseSync(join(identityDir, 'upgrade-halts.sqlite'));
+              cleanOverlapStop
+                .prepare('DELETE FROM upgrade_halts WHERE genesis_hash=? AND position=200')
+                .run(fx.genesisHex);
+              cleanOverlapStop.close();
+              failFirstHoldOnCloseTest = false;
+              const recoveredWs2 = yield* Effect.promise(() =>
+                openCliE2eeWorkspaceLegacy({
+                  accountId: 'account',
+                  workspaceId: 'workspace',
+                  genesisHash: fx.genesisHex,
+                  cloud: makeCloud(
+                    async () => ({
+                      ...page(
+                        recordsWithTwoExtra,
+                        recordsWithTwoExtra.length,
+                        recordsWithTwoExtra.length
+                      ),
+                      workspaceId: 'workspace',
+                      genesisHash: fx.genesisHex,
+                    }),
+                    fetchMock
+                  ),
+                  keyring: noKeyring,
+                  onUnavailable: () => undefined,
+                })
+              );
+              yield* Effect.promise(() =>
+                recoveredWs2.attachNativeEngine(overlapClient as never, directory)
+              );
+              const callsAfterReattach = closeRetryHoldCalls;
+              yield* Effect.promise(() => vi.advanceTimersByTimeAsync(1_100));
+              expect(closeRetryHoldCalls).toBe(callsAfterReattach);
+              expect(callsAfterOverlapClose).toBeGreaterThan(callsBeforeClose);
+              yield* Effect.promise(() => recoveredWs2.close());
             } finally {
               vi.useRealTimers();
               const cleanLateStopDb = new DatabaseSync(join(identityDir, 'upgrade-halts.sqlite'));

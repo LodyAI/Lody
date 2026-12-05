@@ -94,17 +94,30 @@ import {
 import type { RepoClient } from '@loro-dev/loro-repo-client';
 import { finishPendingNativeWipe } from '../loro/native-workspace-meta';
 
-const processPendingHaltHandles = new Set<NativeEncryptedWorkspace>();
+type ProcessPendingHaltEntry = {
+  readonly client: RepoClient;
+  readonly workspaceId: string;
+  readonly writer: string;
+  readonly handle: NativeEncryptedWorkspace;
+};
+const processPendingHaltEntries = new Set<ProcessPendingHaltEntry>();
 let processNativeHaltRetryTimer: ReturnType<typeof setTimeout> | undefined;
+const clearProcessNativeHaltTimerIfEmpty = () => {
+  if (processPendingHaltEntries.size === 0 && processNativeHaltRetryTimer !== undefined) {
+    clearTimeout(processNativeHaltRetryTimer);
+    processNativeHaltRetryTimer = undefined;
+  }
+};
 const scheduleProcessNativeHaltRetry = () => {
-  if (processNativeHaltRetryTimer !== undefined || processPendingHaltHandles.size === 0) return;
+  if (processNativeHaltRetryTimer !== undefined || processPendingHaltEntries.size === 0) return;
   processNativeHaltRetryTimer = setTimeout(() => {
     processNativeHaltRetryTimer = undefined;
-    for (const handle of [...processPendingHaltHandles]) {
-      void handle.haltSealing().then(
+    for (const entry of [...processPendingHaltEntries]) {
+      void entry.handle.haltSealing().then(
         () => {
-          if (processPendingHaltHandles.delete(handle)) {
-            handle.close();
+          if (processPendingHaltEntries.delete(entry)) {
+            entry.handle.close();
+            clearProcessNativeHaltTimerIfEmpty();
           }
         },
         (cause) => {
@@ -116,9 +129,29 @@ const scheduleProcessNativeHaltRetry = () => {
   }, 1_000);
   processNativeHaltRetryTimer.unref?.();
 };
-const handOffPendingHaltHandle = (handle: NativeEncryptedWorkspace) => {
-  processPendingHaltHandles.add(handle);
+const handOffPendingHaltHandle = (
+  client: RepoClient,
+  workspaceId: string,
+  writer: string,
+  handle: NativeEncryptedWorkspace
+) => {
+  for (const existing of processPendingHaltEntries) {
+    if (existing.handle === handle) {
+      scheduleProcessNativeHaltRetry();
+      return;
+    }
+  }
+  processPendingHaltEntries.add({ client, workspaceId, writer, handle });
   scheduleProcessNativeHaltRetry();
+};
+const cancelPendingHaltForIdentity = (client: RepoClient, workspaceId: string, writer: string) => {
+  for (const entry of [...processPendingHaltEntries]) {
+    if (entry.client === client && entry.workspaceId === workspaceId && entry.writer === writer) {
+      processPendingHaltEntries.delete(entry);
+      entry.handle.close();
+    }
+  }
+  clearProcessNativeHaltTimerIfEmpty();
 };
 import {
   attachNativeEncryptedWorkspace,
@@ -2499,7 +2532,15 @@ async function openWorkspaceOwned(
   };
   /** This machine's writer in the native engine keyring (K1: bound to this connection). */
   const nativeWriter = `machine:${opened.signingPublicKey}`;
-  let nativeEngine: { handle: NativeEncryptedWorkspace; dataDir: string } | undefined;
+  let nativeEngine:
+    | {
+        handle: NativeEncryptedWorkspace;
+        dataDir: string;
+        client: RepoClient;
+        workspaceId: string;
+        writer: string;
+      }
+    | undefined;
   let nativeEngineHaltPending = false;
   let nativeHaltRetryTimer: ReturnType<typeof setTimeout> | undefined;
   const clearNativeHaltRetry = () => {
@@ -2521,8 +2562,9 @@ async function openWorkspaceOwned(
   const enforceNativeHalt = () => {
     clearNativeHaltRetry();
     if (closed) return;
-    const handle = nativeEngine?.handle;
-    if (!handle) return;
+    const currentEngine = nativeEngine;
+    if (!currentEngine) return;
+    const handle = currentEngine.handle;
     nativeEngineHaltPending = true;
     void handle.haltSealing().then(
       () => {
@@ -2531,7 +2573,12 @@ async function openWorkspaceOwned(
       (cause) => {
         getLogger('e2ee').warn('[e2ee] native engine haltSealing failed; retrying', { cause });
         if (closed) {
-          handOffPendingHaltHandle(handle);
+          handOffPendingHaltHandle(
+            currentEngine.client,
+            currentEngine.workspaceId,
+            currentEngine.writer,
+            handle
+          );
         } else {
           scheduleNativeHaltRetry();
         }
@@ -2597,7 +2644,13 @@ async function openWorkspaceOwned(
           throw cause;
         }
       },
-      syncKeyring: () => run(opened.runtime.syncEngineKeyring(sink)),
+      syncKeyring: async () => {
+        const result = await run(opened.runtime.syncEngineKeyring(sink));
+        if (!closed && !opened.runtime.hasExternalUpgradeHalt()) {
+          cancelPendingHaltForIdentity(client, ws, nativeWriter);
+        }
+        return result;
+      },
       pendingWipe: nativePendingWipeMarker(dataDir, ws),
       identities: nativeLocalIdentities(dataDir, ws),
       onOpenPending: () => contentCatchUp.pending(),
@@ -2606,7 +2659,19 @@ async function openWorkspaceOwned(
       isHalted: () => opened.runtime.hasExternalUpgradeHalt(),
     });
     if (closed) {
-      attached.close();
+      if (opened.runtime.hasExternalUpgradeHalt()) {
+        try {
+          await attached.haltSealing();
+          attached.close();
+        } catch (cause) {
+          getLogger('e2ee').warn('[e2ee] native engine haltSealing failed during close; retrying', {
+            cause,
+          });
+          handOffPendingHaltHandle(client, ws, nativeWriter, attached);
+        }
+      } else {
+        attached.close();
+      }
       throw new Error('e2ee_closed');
     }
     if (opened.runtime.hasExternalUpgradeHalt()) {
@@ -2617,11 +2682,12 @@ async function openWorkspaceOwned(
         getLogger('e2ee').warn('[e2ee] native engine haltSealing failed during attach; retrying', {
           cause,
         });
-        handOffPendingHaltHandle(attached);
+        handOffPendingHaltHandle(client, ws, nativeWriter, attached);
       }
       throw new Error('e2ee_upgrade_required');
     }
-    nativeEngine = { handle: attached, dataDir };
+    cancelPendingHaltForIdentity(client, ws, nativeWriter);
+    nativeEngine = { handle: attached, dataDir, client, workspaceId: ws, writer: nativeWriter };
   };
   let memberRemoved = false;
   let deviceRevoked = false;
@@ -3100,7 +3166,12 @@ async function openWorkspaceOwned(
     contentCatchUp.close();
     if (nativeEngine?.handle) {
       if (nativeEngineHaltPending || opened.runtime.hasExternalUpgradeHalt()) {
-        handOffPendingHaltHandle(nativeEngine.handle);
+        handOffPendingHaltHandle(
+          nativeEngine.client,
+          nativeEngine.workspaceId,
+          nativeEngine.writer,
+          nativeEngine.handle
+        );
       } else {
         nativeEngine.handle.close();
       }
