@@ -88,8 +88,8 @@ jobs:
         if: matrix.shard == 1
         run: corepack pnpm --filter @lody/e2e check
 
-      - name: Build OSS desktop and bundled CLI
-        run: corepack pnpm --dir apps/electron build
+      - name: Build OSS desktop and bundled CLI for E2E
+        run: corepack pnpm --dir apps/electron build:e2e
 
       - name: Run sharded OSS desktop E2E under Xvfb
         shell: bash
@@ -99,22 +99,10 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p e2e/artifacts
-          mapfile -t ALL_FEATURES < <(find e2e/src/features -maxdepth 1 -name '*.feature' | LC_ALL=C sort)
-          SHARD_FEATURES=()
-          for i in "${!ALL_FEATURES[@]}"; do
-            if (( (i % SHARD_TOTAL) + 1 == SHARD_INDEX )); then
-              SHARD_FEATURES+=("${ALL_FEATURES[$i]#e2e/}")
-            fi
-          done
-          if (( ${#SHARD_FEATURES[@]} == 0 )); then
-            echo "No feature files assigned to shard ${SHARD_INDEX}/${SHARD_TOTAL}"
-            exit 1
-          fi
-          printf 'Shard %s/%s running %s features:\n' "${SHARD_INDEX}" "${SHARD_TOTAL}" "${#SHARD_FEATURES[@]}"
-          printf '  - %s\n' "${SHARD_FEATURES[@]}"
           LODY_E2E_RETRY='1' \
-          LODY_E2E_PATHS="$(IFS=,; echo "${SHARD_FEATURES[*]}")" \
-            xvfb-run -a corepack pnpm --filter @lody/e2e full 2>&1 | tee e2e/artifacts/cucumber-output.log
+            xvfb-run -a corepack pnpm --filter @lody/e2e exec playwright test \
+              --grep "@P0|@P1" --shard="${SHARD_INDEX}/${SHARD_TOTAL}" \
+              2>&1 | tee e2e/artifacts/playwright-output.log
 
   cloud-smoke:
     name: Cloud Electron startup smoke

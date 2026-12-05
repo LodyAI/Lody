@@ -1,4 +1,5 @@
 import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
+import { E2EE_HISTORY_MAX_PAGE_RECORDS } from '@lody/cloud-api';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, unlink } from 'node:fs/promises';
@@ -19,6 +20,7 @@ import {
   epochHistoryPacket,
   Bytes,
   LedgerError,
+  decodeRecord,
   hashRecordBytes,
   getCommittedEpochStagingKey,
   hasVerifiedTip,
@@ -610,7 +612,8 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
             !Number.isSafeInteger(page.startIndex) ||
             page.startIndex < 0 ||
             page.startIndex > start ||
-            page.recordsHex.length > (source === 'local-handoff' ? 2048 : 64) ||
+            page.recordsHex.length >
+              (source === 'local-handoff' ? 2048 : E2EE_HISTORY_MAX_PAGE_RECORDS) ||
             !page.position.startsWith(
               `p1:${options.workspaceId}:${page.startIndex + page.recordsHex.length}:`
             )
@@ -668,7 +671,12 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
               return yield* failure('local-evidence-conflict');
           }
           // A concurrent refresh may have already accepted exactly these bytes.
-          if (!state.bootstrap && length <= start) return yield* status();
+          if (!state.bootstrap && length <= start) {
+            if (page.nextCursor === null) {
+              options.onVerifiedLedger?.(yield* verified.current(), executionGeneration);
+            }
+            return yield* status();
+          }
           yield* feed
             .accept(
               {
@@ -743,6 +751,47 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
       ),
     executionGeneration: () => executionGeneration,
     executionAuthoritySignal: () => executionAuthority.signal,
+    resolveVerifiedHistoricalHash: (
+      position: number
+    ): Effect.Effect<
+      | { readonly status: 'verified'; readonly hash: Bytes.RecordHash }
+      | { readonly status: 'missing' }
+      | { readonly status: 'unavailable' },
+      never
+    > =>
+      serial.withPermit(
+        Effect.gen(function* () {
+          yield* guard();
+          const view = yield* verified.current();
+          if (!Number.isSafeInteger(position) || position < 0 || position >= view.length)
+            return { status: 'missing' as const };
+          if (position === view.length - 1) return { status: 'verified' as const, hash: view.head };
+          const rows = yield* sql(
+            () =>
+              db
+                .prepare(
+                  'SELECT position, record FROM records WHERE position >= ? AND position < ? ORDER BY position DESC'
+                )
+                .all(position, view.length) as Array<{ position: number; record: unknown }>
+          );
+          if (rows.length !== view.length - position) return { status: 'missing' as const };
+          let cursorHash = view.head;
+          for (let index = 0; index < rows.length; index++) {
+            const expectedPos = view.length - 1 - index;
+            const row = rows[index];
+            if (!row || Number(row.position) !== expectedPos || !(row.record instanceof Uint8Array))
+              return { status: 'missing' as const };
+            const actualHash = hashRecordBytes(row.record);
+            if (!actualHash.equals(cursorHash)) return { status: 'missing' as const };
+            if (expectedPos === position) return { status: 'verified' as const, hash: actualHash };
+            const decoded = decodeRecord(row.record);
+            if (Result.isFailure(decoded) || decoded.success.body.type !== 'ordinary')
+              return { status: 'missing' as const };
+            cursorHash = decoded.success.body.previousHash;
+          }
+          return { status: 'missing' as const };
+        }).pipe(Effect.catch(() => Effect.succeed({ status: 'unavailable' as const })))
+      ),
     readSharingEpochKey: (epoch: number) => history.read(epoch),
     /** Pending-key / bounded ledger-lag verdict for a failed content open, matching desktop/portable. */
     keyPending: (

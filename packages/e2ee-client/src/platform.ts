@@ -5,6 +5,7 @@ import type {
   LedgerView,
   WorkspaceInvitationSnapshot,
 } from '@lody/e2ee-core';
+import type { RetainedLedgerState } from '@lody/e2ee-core/protocol';
 import {
   ClientKeyCustody,
   ClientIdentityOriginals,
@@ -51,6 +52,7 @@ export type PersonalApproval = {
   | { readonly kind: 'snapshot'; readonly invitation: WorkspaceInvitationSnapshot }
   | { readonly kind: 'history'; readonly pages: PersonalHistoryPages }
   | { readonly kind: 'checkpoint'; readonly origin: LedgerJoin['origin'] }
+  | { readonly kind: 'retained'; readonly state: RetainedLedgerState; readonly offset: string }
 );
 /** Ledger owners remain independent of key I/O. Preserve the existing origin, exact suffix and rollback pin across incarnations. */
 export type PersonalControlPorts = LedgerSync | LedgerLog | LedgerPinStore | SubmissionJournal;

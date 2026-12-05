@@ -770,7 +770,22 @@ for (const scenario of ['rotated-recovery', 'unfinished-join']) {
           genesisHash,
           hasIdentity: () => completed,
           identity: (pin) => bootstrap.recoveryIdentity(pin),
-          history: () => Effect.sync(page),
+          history: (query) =>
+            Effect.sync(() => {
+              const full = page()
+              const start =
+                query?.cursor !== undefined ? Number(query.cursor) : (query?.fromIndex ?? 0)
+              const limit = query?.limit ?? 129
+              const slice = full.recordsHex.slice(start, start + limit)
+              const end = start + slice.length
+              return {
+                ...full,
+                startIndex: start,
+                recordsHex: slice,
+                nextCursor: end < full.recordsHex.length ? String(end) : null,
+                position: `p1:${workspaceId}:${end}:source:0`
+              }
+            }),
           stagedGroup: () => Effect.succeed(null),
           mailbox: () => ({
             fetch: (epoch) =>

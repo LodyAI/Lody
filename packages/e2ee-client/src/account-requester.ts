@@ -289,6 +289,7 @@ export interface AccountPairingIdentityHost {
     readonly membershipId: string;
     readonly pairingSessionId: string;
     readonly pages: readonly E2eeWorkspaceHistoryPage[];
+    readonly admissionRecordHash?: Uint8Array;
     readonly endorser?: string;
   }): Effect.Effect<void, unknown>;
   /** Installs from a checkpoint-joined admission origin (specs/e2ee/snapshot-join.md). */
@@ -338,6 +339,7 @@ export function personalHostAccountPairing(
         genesisRecordHex: input.genesisRecordHex,
         membershipId: input.membershipId,
         pages: input.pages,
+        ...(input.admissionRecordHash ? { admissionRecordHash: input.admissionRecordHash } : {}),
       }),
     acceptAccountCheckpoint: (input) =>
       host.acceptAccountCheckpoint({
@@ -834,6 +836,7 @@ export function makePortableAccountPairingRequester(input: {
               membershipId,
               pairingSessionId,
               pages: checked.history,
+              admissionRecordHash,
               ...endorserOf(checked.view, decoded.success.body.signer),
             });
             if (host.activate)

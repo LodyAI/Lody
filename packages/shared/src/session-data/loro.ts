@@ -926,6 +926,7 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
     unsubscribeIdentity();
     unsubscribeDirectoryRows();
     clearDisplayCache();
+    unsubscribeDirectoryRows();
     positions.clear();
     identityDirty = true;
   };

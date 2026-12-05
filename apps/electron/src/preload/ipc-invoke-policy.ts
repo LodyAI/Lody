@@ -62,6 +62,8 @@ export function isIpcInvokeChannel(channel: string): boolean {
       'openContent',
       'prepareFeatureRpc',
       'acceptFeatureRpcResponse',
+      'signForkClaimResolution',
+      'prepareForkClaimResolutionRpc',
       'prepareDispatch',
       'signScheduleDeclaration',
       'irohReady',

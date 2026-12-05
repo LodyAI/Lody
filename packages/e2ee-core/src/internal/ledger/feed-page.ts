@@ -48,6 +48,10 @@ export interface LedgerReadPage {
   readonly nextOffset: string;
   readonly records: readonly Uint8Array[];
   readonly upToDate: boolean;
+  /** Optional starting record index of `records` on the authoritative ledger. */
+  readonly startIndex?: number;
+  /** Optional round checkpoint pinned by the server for this paged catch-up round. */
+  readonly checkpoint?: LedgerTip;
 }
 /** A verified feed position: the view, the source offset to read after, and whether the genesis bootstrap page is still expected. */
 export interface LedgerFeedState {

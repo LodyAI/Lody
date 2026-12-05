@@ -35,9 +35,12 @@ import {
   signDeviceCredentialBinding,
   verifyDeviceCredentialBinding,
   verifyLedgerEffect,
+  restoreVerifiedState,
+  ledgerStateDigest,
   type DeviceKeySigner,
   type DeviceSigner,
-  type LedgerView
+  type LedgerView,
+  type RetainedLedgerState
 } from '@lody/e2ee-core/protocol'
 import type { DesktopE2eeCustody } from '../e2ee-custody.mjs'
 import type { E2eeWorkspaceHistoryPage } from '@lody/cloud-api'
@@ -77,6 +80,11 @@ interface PersonalJoinOrigin {
   invitationHex?: string
   historyPages?: E2eeWorkspaceHistoryPage[]
   checkpointOrigin?: LedgerJoin
+  retainedOrigin?: {
+    readonly state: RetainedLedgerState
+    readonly view: LedgerView
+    readonly offset: string
+  }
 }
 /** One workspace's account-pairing identity: `possess/v3` evidence naming its key bundle. */
 export interface AccountIdentity {
@@ -113,7 +121,7 @@ interface PersonalJoins {
   prepare(offer: PersonalPairingOffer): Effect.Effect<PersonalJoinPrepared, unknown>
   prepareRecovery(
     offer: PersonalPairingOffer,
-    pages: readonly E2eeWorkspaceHistoryPage[]
+    pagesOrView: readonly E2eeWorkspaceHistoryPage[] | LedgerView
   ): Effect.Effect<PersonalJoinPrepared, unknown>
   retire(workspaceId: string, pairingSessionId: string): Effect.Effect<void, unknown>
   accept(workspaceId: string, invitationHex: string): Effect.Effect<void, unknown>
@@ -122,6 +130,11 @@ interface PersonalJoins {
     pages: readonly E2eeWorkspaceHistoryPage[]
   ): Effect.Effect<void, unknown>
   acceptCheckpoint(workspaceId: string, joined: LedgerJoin): Effect.Effect<void, unknown>
+  acceptRetained(
+    workspaceId: string,
+    state: RetainedLedgerState,
+    offset: string
+  ): Effect.Effect<void, unknown>
   origin(workspaceId: string, supplied?: string): Effect.Effect<PersonalJoinOrigin, unknown>
 }
 interface PersonalPairing {
@@ -414,6 +427,7 @@ export function makeDesktopPersonalJoins(input: {
       let view: LedgerView
       let historyPages: E2eeWorkspaceHistoryPage[] | undefined
       let checkpointOrigin: LedgerJoin | undefined
+      let retainedOrigin: PersonalJoinOrigin['retainedOrigin']
       if (retainedCheckpoint) {
         checkpointOrigin = yield* decodeCheckpointOriginBlob(
           genesis,
@@ -421,10 +435,44 @@ export function makeDesktopPersonalJoins(input: {
         ).pipe(Effect.mapError(() => fail('corrupt')))
         view = checkpointOrigin.view
       } else {
-        historyPages = yield* sql(
-          () => JSON.parse(String(retainedHistory!.history)) as E2eeWorkspaceHistoryPage[]
-        )
-        view = yield* verifyMemberHistory(pin, historyPages)
+        const parsed = yield* sql(() => JSON.parse(String(retainedHistory!.history)) as unknown)
+        const isRetained =
+          typeof parsed === 'object' &&
+          parsed !== null &&
+          !Array.isArray(parsed) &&
+          (parsed as { kind?: unknown }).kind === 'retained'
+        if (isRetained) {
+          const stored = parsed as {
+            bytesHex: string
+            headHex: string
+            length: number
+            stateDigestHex?: string
+            offset: string
+          }
+          const head = Result.getOrThrow(Bytes.recordHash(raw(stored.headHex)))
+          const expectedDigest = stored.stateDigestHex
+            ? Result.getOrThrow(Bytes.recordHash(raw(stored.stateDigestHex)))
+            : undefined
+          const bytes = raw(stored.bytesHex)
+          view = yield* Effect.fromResult(
+            restoreVerifiedState({
+              bytes,
+              genesis,
+              head,
+              length: stored.length,
+              ...(expectedDigest ? { stateDigest: expectedDigest } : {})
+            })
+          )
+          const stateDigest = expectedDigest ?? Result.getOrThrow(ledgerStateDigest(view))
+          retainedOrigin = {
+            state: { bytes, genesis, head: view.head, length: view.length, stateDigest },
+            view,
+            offset: stored.offset
+          }
+        } else {
+          historyPages = parsed as E2eeWorkspaceHistoryPage[]
+          view = yield* verifyMemberHistory(pin, historyPages)
+        }
       }
       const device = yield* custody.openDevice(genesis)
       const own = deviceByTransportKey(view.inspectState(), request.signingPublicKey)
@@ -447,7 +495,8 @@ export function makeDesktopPersonalJoins(input: {
         epochBlob: null,
         invitation: undefined,
         ...(historyPages ? { historyPages } : {}),
-        ...(checkpointOrigin ? { checkpointOrigin } : {})
+        ...(checkpointOrigin ? { checkpointOrigin } : {}),
+        ...(retainedOrigin ? { retainedOrigin } : {})
       }
     }
     if (!row || !row.request_hex || (!row.invitation_hex && supplied === undefined))
@@ -525,9 +574,13 @@ export function makeDesktopPersonalJoins(input: {
         }
       }),
     prepare: (offer) => prepare(offer),
-    prepareRecovery: Effect.fnUntraced(function* (source, pages) {
+    prepareRecovery: Effect.fnUntraced(function* (source, pagesOrView) {
       const pin = yield* sql(() => PersonalPairingOfferSchema.parse(source))
-      const view = yield* verifyMemberHistory(pin, pages)
+      const view = Array.isArray(pagesOrView)
+        ? yield* verifyMemberHistory(pin, pagesOrView)
+        : (pagesOrView as LedgerView)
+      if (hex(view.genesis.toBytes()) !== pin.genesisHash)
+        return yield* Effect.fail(fail('invalid-ledger'))
       const device = yield* custody.openDevice(
         Result.getOrThrow(Bytes.genesisHash(raw(pin.genesisHash)))
       )
@@ -633,6 +686,46 @@ export function makeDesktopPersonalJoins(input: {
             'INSERT OR IGNORE INTO personal_join_checkpoints(workspace_id,origin) VALUES(?,?)'
           )
           .run(workspaceId, blob)
+      )
+      yield* origin(workspaceId)
+      return undefined
+    }),
+    acceptRetained: Effect.fnUntraced(function* (
+      workspaceId: string,
+      state: RetainedLedgerState,
+      offset: string
+    ) {
+      const row = yield* sql(() => rowFor(workspaceId))
+      if (!row?.request_hex) return yield* Effect.fail(fail('missing-binding'))
+      const pin = yield* sql(() => PersonalPairingOfferSchema.parse(JSON.parse(row.pin)))
+      const request = yield* sql(() => decodeRequest(row.request_hex!))
+      if (hex(state.genesis.toBytes()) !== pin.genesisHash)
+        return yield* Effect.fail(fail('invalid-ledger'))
+      const view = yield* Effect.fromResult(restoreVerifiedState(state))
+      const device = deviceByTransportKey(view.inspectState(), request.signingPublicKey)
+      if (
+        !device ||
+        device.kind !== 'personal' ||
+        hex(device.membershipId.toBytes()) !== pin.membershipId ||
+        hex(device.encryptionPublicKey.toBytes()) !== request.encryptionPublicKey
+      )
+        return yield* Effect.fail(fail('invalid-ledger'))
+      yield* sql(() =>
+        db
+          .prepare(
+            'INSERT OR IGNORE INTO personal_join_histories(workspace_id,history) VALUES(?,?)'
+          )
+          .run(
+            workspaceId,
+            JSON.stringify({
+              kind: 'retained',
+              bytesHex: hex(state.bytes),
+              headHex: hex(state.head.toBytes()),
+              length: state.length,
+              stateDigestHex: hex(state.stateDigest.toBytes()),
+              offset
+            })
+          )
       )
       yield* origin(workspaceId)
       return undefined
