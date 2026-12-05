@@ -276,8 +276,8 @@ const packageSchema = z
     /** Canonical CBOR `join-evidence/v1` evidence (formats-v1 §5.2), at most 16 KiB. */
     evidenceHex: z.string().regex(/^(?:[0-9a-f]{2}){1,16384}$/),
     credentialHash: hash,
-    /** Ed25519 credential binding under the transport key, until phase 4 moves it to P-384. */
-    bindingSignature: z.string().regex(/^[0-9a-f]{128}$/),
+    /** Device credential binding v2 (formats-v1 §15): 96-byte P-384 signature under the joiner's device key. */
+    bindingSignature: z.string().regex(/^[0-9a-f]{192}$/),
   })
   .strict();
 

@@ -228,11 +228,13 @@ UTF-8 字段（工作区 ID、目标机器 ID、作用域、消息 ID，各不�
 
 `deviceCredentialBindingBytes`、`signDeviceCredentialBinding` 和
 `verifyDeviceCredentialBinding` 把新设备的访问凭证哈希绑定到审批端正在处理的配对会话。
-签名字节依次为 UTF-8 `lody-e2ee/device-credential-binding/v1`、一个零字节、
-已钉住的 genesis（32 字节）、配对会话 ID（16）、新设备 Ed25519 公钥（32）、
-原始凭证的 SHA-256（32）。调用方必须传入可信的会话和 genesis；签名有效不代表设备已入账，
-也不能代替持钥证明。验证沿用严格 Ed25519 规则。创建者的第一台设备不需要这份证明。
-`test/foundation.test.ts` 保存固定签名向量，并检查所有上下文字段被替换时都拒绝。
+这是 formats-v1 §15 的绑定 v2：新设备用自己的 P-384 设备密钥签名，域为 UTF-8
+`lody-e2ee/device-credential-binding/v2` 加一个零字节，正文 112 字节依次为
+已钉住的 genesis（32 字节）、配对会话 ID（16；成员加入用 `join-evidence` 的 request ID）、
+设备 deviceId（32）、原始凭证的 SHA-256（32），签名为 96 字节 low-S。调用方必须传入可信的
+会话和 genesis，并用该设备已验证持钥证据里的 97 字节设备公钥验签；签名有效不代表设备已入账，
+也不能代替持钥证明。Ed25519 传输密钥不再签绑定，v1 绑定一律拒绝。创建者的第一台设备不需要这份证明。
+`test/foundation.test.ts` 核对字节布局与设备签名，并检查所有上下文字段被替换时都拒绝。
 
 桌面维护的错误分类、独立分页与终态消费见[收发钥可用性](../../../.agents/notes/implemented/bug-fix/2026-10-27-e2ee-key-maintenance-availability.zh.md)。`MailboxInstallError.cryptographicRejection` 仅标记信封验证阶段确定的拒绝；本地写入、报告签名和未知原生错误不能授权拒绝信封。
 

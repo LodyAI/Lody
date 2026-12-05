@@ -324,14 +324,13 @@ const memberApplicant = (seed: number, requestByte: number, email?: E2eeMemberOf
     const binding = yield* signDeviceCredentialBinding({
       genesis,
       pairingSessionId: request.requestId.toBytes(),
-      signingPublicKey: applicant.publicKey,
       credentialHash: fromHex(credentialHash),
-      signer: applicant,
+      signer: applicantLedger,
     });
     const keyPackageHex = encodeMemberKeyPackage({
       evidence: joined.evidence,
       credentialHash,
-      bindingSignature: binding.toBytes(),
+      bindingSignature: binding,
     });
     return {
       id: 'relay-' + requestByte,
