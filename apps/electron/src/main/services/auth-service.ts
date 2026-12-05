@@ -898,6 +898,7 @@ export class AuthService {
       return response
     }
 
+    signal?.throwIfAborted()
     const fallbackAnswerRevision = this.sessionAnswerRevision
     try {
       const fallbackResponse = await withSessionNetworkTimeout(
@@ -905,10 +906,12 @@ export class AuthService {
           fetchOptions: {
             headers: {
               Authorization: `Bearer ${cookieToken}`
-            }
+            },
+            ...(signal ? { signal } : {})
           }
         }),
-        (late) => this.commitLateSession(generation, fallbackAnswerRevision, late, cookieToken)
+        (late) => this.commitLateSession(generation, fallbackAnswerRevision, late, cookieToken),
+        signal
       )
       if (hasResolvedSession(fallbackResponse)) {
         if (generation !== this.authGeneration) {
@@ -932,6 +935,7 @@ export class AuthService {
       }
       return unresolvedResponse
     } catch (error) {
+      if (signal?.aborted) throw error
       console.warn('[Auth] Failed to resolve session through cookie bearer fallback', error)
       const cached = this.lastResolvedSessionResponse
       if (generation === this.authGeneration && cached !== null) {

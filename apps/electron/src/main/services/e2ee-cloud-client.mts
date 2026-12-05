@@ -1551,7 +1551,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
             const work = Effect.gen(function* () {
               if (isClosedOrSwitched()) return yield* new LedgerLogError({})
               const sessionToken = yield* Effect.tryPromise({
-                try: () => snapshotRoutes.sessionToken(combinedSignal()),
+                try: (effectSignal) => snapshotRoutes.sessionToken(combinedSignal(effectSignal)),
                 catch: () => new LedgerLogError({})
               })
               if (isClosedOrSwitched()) return yield* new LedgerLogError({})

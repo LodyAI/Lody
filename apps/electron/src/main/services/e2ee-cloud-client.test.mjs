@@ -2153,4 +2153,39 @@ void test('joinSource reads positional history and streams checkpoint snapshots 
     )
   )
   assert.equal(tokenSignalAborted, true)
+
+  let fiberSignalAborted = false
+  let fiberTokenEntered
+  const fiberTokenWait = new Promise((resolve) => {
+    fiberTokenEntered = resolve
+  })
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const tokenCloud = yield* build(async () => new Response('', { status: 500 }), {
+          snapshotRoutes: {
+            origin: 'https://synthetic.convex.site',
+            sessionToken: async (sig) => {
+              fiberTokenEntered()
+              return await new Promise((_resolve, reject) => {
+                sig?.addEventListener(
+                  'abort',
+                  () => {
+                    fiberSignalAborted = true
+                    reject(new DOMException('Aborted', 'AbortError'))
+                  },
+                  { once: true }
+                )
+              })
+            }
+          }
+        })
+        const tokenJoin = tokenCloud.joinSource('workspace', genesis)
+        const fiber = yield* Effect.forkChild(tokenJoin.readSnapshot(stateDigest, 4096))
+        yield* Effect.promise(() => fiberTokenWait)
+        yield* Fiber.interrupt(fiber)
+      })
+    )
+  )
+  assert.equal(fiberSignalAborted, true)
 })
