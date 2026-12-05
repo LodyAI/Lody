@@ -254,9 +254,10 @@ export function E2eeMemberJoinSurface(
   const session = useStableSession();
   const sessionLoading = session.isPending || session.isRetrying || session.isOptimistic;
   const accountId = session.data?.user?.id ?? null;
-  const [haltState, setHaltState] = useState<'checking' | 'clear' | 'halted'>(
+  const [haltState, setHaltState] = useState<'checking' | 'clear' | 'halted' | 'failed'>(
     runtime?.pendingMemberJoin ? 'checking' : 'clear'
   );
+  const [haltError, setHaltError] = useState<unknown>(null);
   useEffect(() => {
     let disposed = false;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -273,6 +274,7 @@ export function E2eeMemberJoinSurface(
       return undefined;
     }
     setHaltState('checking');
+    setHaltError(null);
     const checkHalt = () => {
       void runtime.pendingMemberJoin!(props.offer.workspaceId)
         .then((pending) => {
@@ -285,17 +287,22 @@ export function E2eeMemberJoinSurface(
             return;
           }
           const code = requestFailureCode(cause);
-          const accountUnavailable =
+          const transientIdentity =
             code === 'account_unavailable' ||
             code === 'e2ee_account_unavailable' ||
-            (cause instanceof Error && cause.message.includes('account_unavailable'));
-          if (accountUnavailable) {
+            code === 'account_mismatch' ||
+            code === 'e2ee_account_mismatch' ||
+            (cause instanceof Error &&
+              (cause.message.includes('account_unavailable') ||
+                cause.message.includes('account_mismatch')));
+          if (transientIdentity) {
             retryTimer = setTimeout(() => {
               if (!disposed) checkHalt();
             }, 300);
             return;
           }
-          setHaltState('clear');
+          setHaltError(cause);
+          setHaltState('failed');
         });
     };
     checkHalt();
@@ -325,7 +332,7 @@ export function E2eeMemberJoinSurface(
         watchClaim={false}
         initialUpgradeRequired={haltState === 'halted'}
         preview={undefined}
-        previewError={null}
+        previewError={haltState === 'failed' ? haltError : null}
       />
     );
   }

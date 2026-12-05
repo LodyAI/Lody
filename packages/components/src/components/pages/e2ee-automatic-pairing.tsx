@@ -210,7 +210,9 @@ export function E2eeAutomaticPairingPage({
       if (!alive || !next || next.workspaceId !== workspaceId) return;
       setState(next);
       setError(null);
-      if (next.phase === 'joined') {
+      if (next.phase === 'upgrade-required') {
+        completed.current = true;
+      } else if (next.phase === 'joined') {
         if (!completed.current) {
           completed.current = true;
           admitted.current = true;
@@ -417,7 +419,9 @@ export function E2eeAutomaticPairingPage({
   const terminal =
     !receiving &&
     state &&
-    ['declined', 'expired', 'cancelled', 'revoked', 'removed'].includes(state.phase);
+    ['declined', 'expired', 'cancelled', 'revoked', 'removed', 'upgrade-required'].includes(
+      state.phase
+    );
   return (
     <PairingPage>
       <Button variant="ghost" onClick={onBack}>
@@ -432,18 +436,26 @@ export function E2eeAutomaticPairingPage({
         )}
         <h1 {...stylex.props(themeStyles.copy)}>
           {t(
-            terminal
-              ? `e2ee.auto.${state.phase}.title`
-              : receiving
-                ? 'e2ee.auto.syncing.title'
-                : 'e2ee.auto.waiting.title'
+            state?.phase === 'upgrade-required'
+              ? 'e2ee.team.updateClient'
+              : terminal
+                ? `e2ee.auto.${state.phase}.title`
+                : receiving
+                  ? 'e2ee.auto.syncing.title'
+                  : 'e2ee.auto.waiting.title'
           )}
         </h1>
         {terminal ? (
           <>
-            <p {...stylex.props(themeStyles.hint3)}>{t(`e2ee.auto.${state.phase}.help`)}</p>
+            <p {...stylex.props(themeStyles.hint3)}>
+              {t(
+                state.phase === 'upgrade-required'
+                  ? 'e2ee.team.joinUpgrade'
+                  : `e2ee.auto.${state.phase}.help`
+              )}
+            </p>
             {/* A removed member needs a new invitation; this device cannot ask for one. */}
-            {state.phase !== 'removed' && (
+            {state.phase !== 'removed' && state.phase !== 'upgrade-required' && (
               <Button
                 xstyle={themeStyles.spaced}
                 disabled={busy}

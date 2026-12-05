@@ -617,6 +617,7 @@ export function makeDesktopAccountPairingWorkspaces(
     }
   }
 
+  let activeFilter: AccountPairingRequesterFilter | undefined
   const portableRequester = makePortableAccountPairingRequester({
     accountId: input.accountId,
     workspaces: input.workspaces,
@@ -633,12 +634,22 @@ export function makeDesktopAccountPairingWorkspaces(
     // pairing. Each status read opens its store, so it is released right after.
     host: (workspaceId, hint) =>
       Effect.map(statusOf(workspaceId), (status) =>
-        status?.deviceKind === 'personal' && status.hasCurrentKey ? null : identityHost(hint)
+        !activeFilter?.geneses && status?.deviceKind === 'personal' && status.hasCurrentKey
+          ? null
+          : identityHost(hint)
       )
   })
   /** Routing hints come only from this account's workspace list, never from the caller. */
-  const requesterWorkspaces = (_hints?: unknown, filter?: AccountPairingRequesterFilter) =>
-    portableRequester(undefined, filter)
+  const requesterWorkspaces = (_hints?: unknown, filter?: AccountPairingRequesterFilter) => {
+    activeFilter = filter
+    return portableRequester(undefined, filter).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          activeFilter = undefined
+        })
+      )
+    )
+  }
 
   return { approverWorkspaces, requesterWorkspaces }
 }

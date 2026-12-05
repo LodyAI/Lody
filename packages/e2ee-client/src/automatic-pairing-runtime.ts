@@ -110,7 +110,14 @@ type RequesterState =
   | {
       readonly _tag: 'Terminal';
       /** `revoked` / `removed`: this device's exact access loss for this workspace. */
-      readonly outcome: 'joined' | 'declined' | 'cancelled' | 'expired' | 'revoked' | 'removed';
+      readonly outcome:
+        | 'joined'
+        | 'declined'
+        | 'cancelled'
+        | 'expired'
+        | 'revoked'
+        | 'removed'
+        | 'upgrade-required';
       readonly lookupId?: string;
       readonly attempted: boolean;
     };
@@ -491,7 +498,14 @@ export function makeAutomaticPairingRuntime(options: {
 
   const settleRequesterTerminal = (
     value: RequesterEntry,
-    outcome: 'joined' | 'declined' | 'cancelled' | 'expired' | 'revoked' | 'removed'
+    outcome:
+      | 'joined'
+      | 'declined'
+      | 'cancelled'
+      | 'expired'
+      | 'revoked'
+      | 'removed'
+      | 'upgrade-required'
   ) => {
     const prev = value.state;
     const lookupId = requesterLookupIdOf(prev);
@@ -674,6 +688,10 @@ export function makeAutomaticPairingRuntime(options: {
         const retained = yield* promise(
           () => runtime.accountPairingRequest?.() ?? Promise.resolve(null)
         );
+        if (retained?.status === 'upgrade-required') {
+          settleRequesterTerminal(value, 'upgrade-required');
+          return snapshotRequester(value);
+        }
         if (retained?.status === 'waiting') return yield* Effect.fail(refuse('pairing-elsewhere'));
         advanceRequester(value, 'Preparing', { _tag: 'Preparing', attempted: true });
       }
@@ -684,6 +702,10 @@ export function makeAutomaticPairingRuntime(options: {
         })
       );
       yield* check();
+      if (submitted.status === 'upgrade-required') {
+        settleRequesterTerminal(value, 'upgrade-required');
+        return snapshotRequester(value);
+      }
       if (
         submitted.expiresAt !== value.context.expiresAt ||
         submitted.direction !== 'requester-shows' ||
@@ -711,7 +733,11 @@ export function makeAutomaticPairingRuntime(options: {
     if (yield* expiresRequester(value)) return snapshotRequester(value);
     const state = yield* promise(() => runtime.accountPairingRequest!());
     yield* check();
-    if (state?.status === 'declined' || state?.status === 'expired') {
+    if (
+      state?.status === 'declined' ||
+      state?.status === 'expired' ||
+      state?.status === 'upgrade-required'
+    ) {
       settleRequesterTerminal(value, state.status);
       return snapshotRequester(value);
     }

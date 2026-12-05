@@ -154,7 +154,8 @@ export type E2eeAutomaticPairingState = {
     | 'expired'
     | 'cancelled'
     | 'revoked'
-    | 'removed';
+    | 'removed'
+    | 'upgrade-required';
 };
 /** An announced request as an approving device sees it. It carries no code: the person
  * types or scans the code the new device shows. `deviceName` is the requester's own,

@@ -1228,6 +1228,51 @@ describe('checkpoint joins for member invitations and account pairing', () => {
     const offlineState = await Effect.runPromise(reopenedOffline.accountPairingRequest());
     expect(offlineState?.status).toBe('upgrade-required');
     expect(offlineListingCalls).toBe(0);
+
+    await Effect.runPromise(pairing.cancelAccountPairing());
+    const otherGenesis = new Uint8Array(32).fill(0x33);
+    const pairingOther = makeAccountPairing({
+      account: 'acct1111',
+      store: store as never,
+      relay: {
+        submit: (req: { lookupId: string; requestHex: string; requestTagHex: string }) =>
+          Effect.sync(() => {
+            submitCalls++;
+            submitted = {
+              lookupId: req.lookupId,
+              requestHex: req.requestHex,
+              requestTagHex: req.requestTagHex,
+            };
+          }),
+        claim: () => Effect.succeed({ status: 'pending' as const, approvals: [] }),
+        lookup: () => Effect.succeed(null),
+        approve: () => Effect.void,
+        decline: () => Effect.void,
+      } as never,
+      deviceName: 'Test Device',
+      approverWorkspaces: () => Effect.succeed([]),
+      requesterWorkspaces: () =>
+        Effect.succeed([
+          {
+            workspaceId: 'ws-other',
+            name: 'Other Team',
+            genesis: otherGenesis,
+            identity: () =>
+              Effect.succeed({
+                possessionEvidence: f.newDeviceAdmission.evidence,
+                credentialHash: new Uint8Array(32).fill(3),
+              }),
+            admissionSigner: () => Effect.succeed(new Uint8Array(32).fill(7)),
+            acceptHistory: () => Effect.void,
+          },
+        ]),
+    });
+    const newReq = await Effect.runPromise(
+      pairingOther.requestAccountPairing({ workspaceId: 'ws-other' })
+    );
+    expect(newReq.status).toBe('waiting');
+    expect(newReq.lookupId).not.toBe(started.lookupId);
+    expect(submitCalls).toBe(2);
   });
 
   it('persists joined workspaces from the same batch before recording an upgrade-required halt', async () => {
@@ -1362,6 +1407,77 @@ describe('checkpoint joins for member invitations and account pairing', () => {
     expect(polled?.status).toBe('upgrade-required');
     expect(joinedByLookup.get(started.lookupId)?.has('ws-ok')).toBe(true);
     expect(polled?.workspaces.find((w) => w.workspaceId === 'ws-ok')?.state).toBe('joined');
+
+    const reopenedAfterBatch = makeAccountPairing({
+      account: 'acct1111',
+      store: store as never,
+      relay: {
+        submit: () => Effect.fail(new Error('offline')),
+        claim: () => Effect.fail(new Error('offline')),
+        lookup: () => Effect.succeed(null),
+        approve: () => Effect.void,
+        decline: () => Effect.void,
+      } as never,
+      deviceName: 'Test Device',
+      approverWorkspaces: () => Effect.succeed([]),
+      requesterWorkspaces: () => Effect.fail(new Error('offline')),
+    });
+    const reopenedBatchState = await Effect.runPromise(reopenedAfterBatch.accountPairingRequest());
+    expect(reopenedBatchState?.status).toBe('upgrade-required');
+    expect(reopenedBatchState?.workspaces.find((w) => w.workspaceId === 'ws-ok')?.state).toBe(
+      'joined'
+    );
+  });
+
+  it('automatic pairing runtime settles to upgrade-required without re-exchanging on relay', async () => {
+    const { makeAutomaticPairingRuntime } = await import('../src/automatic-pairing-runtime');
+    let exchangeCalls = 0;
+    const genesisHash = '44'.repeat(32);
+    const auto = makeAutomaticPairingRuntime({
+      account: () => 'acct1111',
+      workspaces: () => [{ workspaceId: 'ws-auto', name: 'Auto', genesisHash }],
+      deviceName: 'Test Device',
+      canPresent: () => true,
+      accessLoss: () => null,
+      crypto: globalThis.crypto,
+      run: Effect.runPromise,
+      runtime: {
+        accountPairingRequest: async () => ({
+          lookupId: 'aa'.repeat(16),
+          direction: 'requester-shows',
+          pairingString: null,
+          expiresAt: Date.now() + 60_000,
+          status: 'upgrade-required',
+          workspaces: [
+            { workspaceId: 'ws-auto', name: 'Auto', state: 'pending', approval: 'waiting' },
+          ],
+        }),
+        requestAccountPairing: async () => ({
+          lookupId: 'aa'.repeat(16),
+          direction: 'requester-shows',
+          pairingString: null,
+          expiresAt: Date.now() + 60_000,
+          status: 'upgrade-required',
+          workspaces: [
+            { workspaceId: 'ws-auto', name: 'Auto', state: 'pending', approval: 'waiting' },
+          ],
+        }),
+      } as never,
+      relay: {
+        exchange: () =>
+          Effect.sync(() => {
+            exchangeCalls++;
+            return { id: 'ex-1', state: 'pending' as const };
+          }),
+        read: () => Effect.succeed(null),
+        pending: () => Effect.succeed([]),
+      } as never,
+    });
+    const first = await auto.startAutomaticPairing('ws-auto');
+    expect(first.phase).toBe('upgrade-required');
+    const second = await auto.automaticPairingState('ws-auto');
+    expect(second?.phase).toBe('upgrade-required');
+    expect(exchangeCalls).toBe(0);
   });
 
   it('personalLedgerControl aligns LedgerFeed suffix budget above 16384 records for checkpoint joins', async () => {
