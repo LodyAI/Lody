@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches:
       - main
@@ -13,7 +14,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event_name == 'merge_group' && github.run_id || github.event.pull_request.number || github.ref }}
+  # A later main push must not replace a pending run that owns a different iroh diff.
+  group: ci-${{ github.workflow }}-${{ (github.event_name == 'merge_group' || github.event_name == 'push') && github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -23,6 +25,7 @@ env:
 jobs:
   static:
     name: Static checks
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -122,7 +125,7 @@ jobs:
 
   plan:
     name: Plan tests
-    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    if: github.event_name == 'push' || (github.event_name == 'pull_request' && !github.event.pull_request.draft)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -208,7 +211,10 @@ jobs:
   test-groups:
     name: Tests (${{ matrix.group }})
     needs: plan
-    if: ${{ !cancelled() && !(needs.plan.result == 'success' && needs.plan.outputs.scope != '' && needs.plan.outputs.groups == '[]') }}
+    if: >-
+      ${{ !cancelled() && github.event_name != 'push' &&
+          !(github.event_name == 'pull_request' && github.event.pull_request.draft) &&
+          !(needs.plan.result == 'success' && needs.plan.outputs.scope != '' && needs.plan.outputs.groups == '[]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -334,22 +340,24 @@ jobs:
           pnpm --filter @lody/iroh-native test
           pnpm --dir apps/cli exec vitest run src/lib/e2ee/realtime-rpc.test.ts tests/e2ee-runtime.test.ts tests/e2ee-runtime-pairing.test.ts tests/e2ee-runtime-execution.test.ts
 
-  # Stable required check: success for executed groups or a valid empty plan.
-  # Skip only a cancelled workflow. A cancelled group fails this check.
+  # Stable required check: success for executed groups, a valid empty plan, or a draft.
+  # Skip a cancelled workflow. A cancelled group fails this check.
   tests:
     name: Tests
     needs: [plan, test-groups]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && github.event_name != 'push' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require every test group
         env:
           RESULT: ${{ needs.test-groups.result }}
-          EMPTY_PLAN: ${{ needs.plan.result == 'success' && needs.plan.outputs.scope != '' && needs.plan.outputs.groups == '[]' }}
+          EXPECTED_SKIP: >-
+            ${{ (github.event_name == 'pull_request' && github.event.pull_request.draft) ||
+                (needs.plan.result == 'success' && needs.plan.outputs.scope != '' && needs.plan.outputs.groups == '[]') }}
         run: |
-          echo "Test groups: $RESULT (empty plan: $EMPTY_PLAN)"
-          [[ "$RESULT" == success || ( "$RESULT" == skipped && "$EMPTY_PLAN" == true ) ]]
+          echo "Test groups: $RESULT (expected skip: $EXPECTED_SKIP)"
+          [[ "$RESULT" == success || ( "$RESULT" == skipped && "$EXPECTED_SKIP" == true ) ]]
 
   # Advisory, not a required check and not part of `Tests`: E2EE browser suites
   # (Playwright Chromium and WebKit) for every full scope and for PRs whose changes

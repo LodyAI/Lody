@@ -10,8 +10,9 @@ English | [中文](2026-12-05-merge-queue-ci.zh.md)
 Pull-request checks can pass on a narrower test scope or an older base while
 main still breaks after merge. CI validates GitHub's queued combination with
 full required checks, and allocates only the affected test runners on ordinary
-PRs. The queue still has to be enabled separately. Main's advisory native and
-browser suites do not gate the queue.
+ready PRs. Drafts keep static checks and do not allocate test runners. The
+active queue replaces full required checks on main pushes, while main keeps
+native and browser coverage outside the queue.
 
 ## Evidence and decision
 
@@ -24,8 +25,10 @@ browser suites do not gate the queue.
 - Since November 21, 69 of 488 completed main CI runs failed (14%). Seven sampled
   failures had green required PR-head checks. The sample does not distinguish base
   drift from affected or related-test misses. Full checks on the queued combination
-  address both mechanisms before merge. This does not justify relaxing the PR-head
-  checks or treating unrelated post-merge jobs as queue checks.
+  address both mechanisms before merge. Once the queue is enforced, repeating those
+  same required checks on main adds work but no new integration coverage. Ready
+  PRs still run affected checks. Drafts defer tests until `ready_for_review`; the
+  required `Tests` name still reports a conclusion and the queue always runs full.
 - Plan once and fail open to all seven groups. Static checks start independently.
   The [test-group and pnpm cache decision](2026-09-26-ci-test-groups-and-pnpm-store-cache.md)
   still explains why combining the CPU-bound shards on one runner is slower.
