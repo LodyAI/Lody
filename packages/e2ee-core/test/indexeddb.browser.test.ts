@@ -530,10 +530,12 @@ it.each(['chromium', 'webkit'] as const)(
           return tx;
         };
       });
+      const raceTab = await context.newPage();
+      await raceTab.goto(url);
       const raceBoot1 = boot(page, 'legacy-race', undefined, 'open-existing');
       await page.evaluate(() => (globalThis as any).tab1Paused);
-      await boot(other, 'legacy-race', undefined, 'open-existing');
-      expect((await api(other, 'initialize')).ok).toBe(true);
+      await boot(raceTab, 'legacy-race', undefined, 'open-existing');
+      expect((await api(raceTab, 'initialize')).ok).toBe(true);
       await page.evaluate(() => {
         const w = globalThis as any;
         w.restoreTx();
@@ -542,7 +544,8 @@ it.each(['chromium', 'webkit'] as const)(
       await raceBoot1;
       expect((await api(page, 'snapshot')).value.feed.tail.count).toBe(1);
       await stop(page);
-      await stop(other);
+      await stop(raceTab);
+      await raceTab.close();
 
       // Hold a genuine native transaction using test-only requests, then close its owner.
       await boot(page, 'closing');
