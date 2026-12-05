@@ -1271,7 +1271,20 @@ export function makeAccountPairing(input: {
           }
           if (haltedWorkspaces.length > 0) {
             for (const workspace of haltedWorkspaces) {
-              yield* recordWorkspaceHalt(row.lookup_id, workspace);
+              yield* sql(
+                store.addJoined(
+                  WORKSPACE_HALT_SCOPE,
+                  `halt:${hex(workspace.genesis)}:${workspace.workspaceId}`
+                )
+              );
+            }
+            for (const workspace of haltedWorkspaces) {
+              yield* sql(
+                store.addJoined(
+                  row.lookup_id,
+                  `halt:${hex(workspace.genesis)}:${workspace.workspaceId}`
+                )
+              );
             }
             yield* recordHalt(row.lookup_id);
           }

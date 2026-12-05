@@ -210,6 +210,9 @@ export function makeDesktopAccountPairing(input: {
     hints?: unknown,
     filter?: AccountPairingRequesterFilter
   ) => Effect.Effect<readonly AccountPairingRequesterWorkspace[], unknown>
+  locallyJoinedWorkspaces?: (
+    geneses: ReadonlySet<string>
+  ) => Effect.Effect<readonly { workspaceId: string; genesisHex: string }[], unknown>
   now?: () => number
   random?: (size: number) => Uint8Array
 }) {

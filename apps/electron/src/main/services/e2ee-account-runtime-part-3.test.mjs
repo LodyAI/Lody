@@ -2465,3 +2465,54 @@ void test('account pairing finishes to joined even when normal key sync delivers
   const secondPoll = await Effect.runPromise(requester.accountPairingRequest())
   assert.equal(secondPoll.status, 'joined')
 })
+
+void test('desktop account pairing host recovers locally activated sibling on cold restart via locallyJoinedWorkspaces', async (t) => {
+  const { f, newDevice, genesisHash, cloud, requester, approving } = await accountPairingFixture(t)
+  const request = await Effect.runPromise(requester.requestAccountPairing({}))
+  const preview = await Effect.runPromise(approving.inspectAccountPairing(request.pairingString))
+  await Effect.runPromise(
+    approving.approveAccountPairing({
+      pairingString: request.pairingString,
+      requestId: preview.requestId,
+      workspaceIds: [f.workspaceId]
+    })
+  )
+  const joined = await Effect.runPromise(requester.accountPairingRequest())
+  assert.equal(joined.status, 'joined')
+
+  const origStatus = newDevice.host.status.bind(newDevice.host)
+  newDevice.host.status = (workspaceId) =>
+    Effect.map(origStatus(workspaceId), (s) => ({
+      ...s,
+      deviceKind: 'personal',
+      hasCurrentKey: true
+    }))
+
+  const { makeDesktopAccountPairingWorkspaces } = await import('./e2ee-account-pairing-host.mts')
+  const genesisHex = genesisHash.toLowerCase()
+  const otherGenesis = 'aa'.repeat(32)
+  const workspaces = makeDesktopAccountPairingWorkspaces({
+    db: newDevice.db,
+    accountId: newDevice.accountId,
+    deviceName: 'New Device',
+    workspaces: () => [
+      { workspaceId: f.workspaceId, name: 'Team', genesisHash: genesisHex },
+      { workspaceId: 'ws-halted', name: 'Halted', genesisHash: otherGenesis }
+    ],
+    cloud,
+    withOwner: (_workspaceId, work) =>
+      Effect.runPromise(
+        work({
+          accountId: newDevice.accountId,
+          host: newDevice.host,
+          bootstrap: newDevice.bootstrap,
+          readers: new Map()
+        })
+      ),
+    run: (effect) => Effect.runPromise(effect)
+  })
+  const locallyJoined = await Effect.runPromise(
+    workspaces.locallyJoinedWorkspaces(new Set([genesisHex, otherGenesis]))
+  )
+  assert.deepEqual(locallyJoined, [{ workspaceId: f.workspaceId, genesisHex }])
+})

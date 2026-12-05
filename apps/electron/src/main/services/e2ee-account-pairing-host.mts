@@ -651,7 +651,30 @@ export function makeDesktopAccountPairingWorkspaces(
     )
   }
 
-  return { approverWorkspaces, requesterWorkspaces }
+  const locallyJoinedWorkspaces = (geneses: ReadonlySet<string>) =>
+    Effect.gen(function* () {
+      const matched = input
+        .workspaces()
+        .filter((hint) => geneses.has(hint.genesisHash.toLowerCase()))
+      const results = yield* Effect.forEach(
+        matched,
+        (hint) =>
+          statusOf(hint.workspaceId).pipe(
+            Effect.map((status) =>
+              status?.deviceKind === 'personal' && status.hasCurrentKey
+                ? { workspaceId: hint.workspaceId, genesisHex: hint.genesisHash.toLowerCase() }
+                : null
+            ),
+            Effect.catch(() => Effect.succeed(null))
+          ),
+        { concurrency: 4 }
+      )
+      return results.filter(
+        (item): item is { workspaceId: string; genesisHex: string } => item !== null
+      )
+    })
+
+  return { approverWorkspaces, requesterWorkspaces, locallyJoinedWorkspaces }
 }
 
 export function makeDesktopAccountPairingHost(input: DesktopAccountPairingHostInput) {
