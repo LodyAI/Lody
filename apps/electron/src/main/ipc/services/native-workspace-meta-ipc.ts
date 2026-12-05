@@ -66,10 +66,13 @@ import { isLocalPlatform, readLocalPlatformSnapshot } from '../../platform'
 import { bundledNativeRepoHostLauncher } from '../../services/cli-service'
 import {
   admitNativeEncryptedReader,
-  removeNativeEncryptedWorkspace,
-  type NativeEncryptedAccess
+  removeNativeEncryptedWorkspace
 } from '../../services/native-encrypted-access'
-import { authorizeNativeSessionAccess } from '../../services/native-session-read'
+import { admitNativeCloudReader } from '../../services/native-cloud-access'
+import {
+  authorizeNativeSessionAccess,
+  type NativeSessionAccess
+} from '../../services/native-session-read'
 import { createNativeViews } from '../../services/native-views'
 import { onNativeAccessLost } from '../../services/native-encrypted-workspaces'
 
@@ -77,8 +80,8 @@ class NotCommitted extends Error {}
 
 /**
  * Host-controlled; renderer input cannot enable it or choose another workspace.
- * Cloud builds serve encrypted workspaces only (specs/native-engine-cloud-e2ee.md,
- * phase 1), behind their own switch.
+ * Cloud builds serve plaintext cloud workspaces behind `LODY_NATIVE_WORKSPACE_META=1`
+ * (phase 2) and encrypted workspaces behind `LODY_NATIVE_E2EE=1` (phase 1).
  */
 /** Encrypted workspaces kept native with the switch off until their rows upload. */
 const uploading = new Set<string>()
@@ -86,29 +89,40 @@ const encryptedMode = (workspaceId?: string) =>
   !isLocalPlatform() &&
   (isNativeEncryptedWorkspaceEnabled() || (!!workspaceId && uploading.has(workspaceId)))
 const enabled = (workspaceId?: string) =>
-  (isNativeWorkspaceMetaEnabled() && (isLocalPlatform() || isNativeEncryptedWorkspaceEnabled())) ||
+  isNativeWorkspaceMetaEnabled() ||
   (!isLocalPlatform() && !!workspaceId && uploading.has(workspaceId))
 
 /**
- * Local: the single local workspace. Cloud: this window's E2EE reader lease for the
- * signed-in account (the first admitted request attaches the namespace). Returns
- * the encrypted access for the per-request session read check.
+ * Local: the single local workspace. Cloud: encrypted workspaces require this
+ * window's E2EE reader lease (phase 1); plaintext cloud workspaces require
+ * authenticated server classification and membership (phase 2). Returns the
+ * access object for per-request session read/write checks.
  */
 async function admit(
   workspaceId: string,
   flockDocId?: string
-): Promise<NativeEncryptedAccess | undefined> {
+): Promise<NativeSessionAccess | undefined> {
   if (!enabled(workspaceId)) throw new Error('native_meta_disabled')
   if (flockDocId !== undefined && !isNativeFlockDocId(workspaceId, flockDocId))
     throw new Error('native_meta_scope_denied')
-  if (encryptedMode(workspaceId))
-    return admitNativeEncryptedReader(getIpcContext().event.sender.id, workspaceId, await connect())
+  if (!isLocalPlatform()) {
+    const senderId = getIpcContext().event.sender.id
+    if (encryptedMode(workspaceId)) {
+      try {
+        return await admitNativeEncryptedReader(senderId, workspaceId, await connect())
+      } catch (error) {
+        if (!isNativeWorkspaceMetaEnabled()) throw error
+      }
+    }
+    if (!isNativeWorkspaceMetaEnabled()) throw new Error('native_meta_disabled')
+    return admitNativeCloudReader(workspaceId, await connect())
+  }
   const snapshot = await readLocalPlatformSnapshot()
   if (snapshot?.workspace.workspaceId !== workspaceId) throw new Error('native_meta_scope_denied')
   return undefined
 }
 
-/** Admission plus, in an encrypted workspace, the session read or edit rules for `docId`. */
+/** Admission plus, in a cloud workspace, the session read or edit rules for `docId`. */
 async function admitDoc(workspaceId: string, docId: string, mode: 'read' | 'write' = 'read') {
   const access = await admit(workspaceId)
   if (access)
@@ -122,9 +136,9 @@ async function admitDoc(workspaceId: string, docId: string, mode: 'read' | 'writ
   return access
 }
 
-/** A renderer's replica is never imported into an encrypted namespace (the daemon imports its own). */
-function refuseEncryptedImport(workspaceId: string) {
-  if (encryptedMode(workspaceId)) throw new Error('native_meta_scope_denied')
+/** A renderer's replica is never raw-imported into a cloud namespace (backlog replays through main). */
+function refuseCloudImport() {
+  if (!isLocalPlatform()) throw new Error('native_meta_scope_denied')
 }
 
 let swept: Promise<unknown> | undefined
@@ -241,11 +255,11 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
       }
     }
     if (!enabled(workspaceId)) return false
-    if (encryptedMode(workspaceId))
+    if (!isLocalPlatform())
       return admit(workspaceId).then(
         () => true,
         (error: unknown) => {
-          console.warn('[native-meta] encrypted workspace stays on the legacy path', {
+          console.warn('[native-meta] cloud workspace stays on the legacy path', {
             code: (error as Error | null)?.message?.slice(0, 64)
           })
           return false
@@ -314,7 +328,7 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
   async importLegacy(input: unknown) {
     const { workspaceId, flockDocId, source, bundle } = NativeMetaImportSchema.parse(input)
     await admit(workspaceId, flockDocId)
-    refuseEncryptedImport(workspaceId)
+    refuseCloudImport()
     const { client } = await connect()
     const room =
       flockDocId === undefined
@@ -436,7 +450,7 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
   async importLegacyDoc(input: unknown) {
     const { workspaceId, docId, source, snapshot, version } = NativeDocLegacySchema.parse(input)
     await admit(workspaceId)
-    refuseEncryptedImport(workspaceId)
+    refuseCloudImport()
     const { client } = await connect()
     return importLegacyDoc(client, workspaceId, docId, source, async () => ({
       snapshot,

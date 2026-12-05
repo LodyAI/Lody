@@ -197,6 +197,7 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     '@lody/shared/node/native-encrypted-workspace':
       await import('@lody/shared/node/native-encrypted-workspace'),
     '../../services/native-encrypted-access': {},
+    '../../services/native-cloud-access': {},
     '../../services/native-session-read': {},
     '../../services/native-views': await import('../services/native-views.ts'),
     '../../services/native-encrypted-workspaces': { onNativeAccessLost: () => () => {} }
