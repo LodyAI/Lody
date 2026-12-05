@@ -334,12 +334,12 @@ jobs:
           pnpm --filter @lody/iroh-native test
           pnpm --dir apps/cli exec vitest run src/lib/e2ee/realtime-rpc.test.ts tests/e2ee-runtime.test.ts tests/e2ee-runtime-pairing.test.ts tests/e2ee-runtime-execution.test.ts
 
-  # Stable required check: green only when every group succeeded.
-  # Cancellation supersedes this run; do not turn cancelled groups into a failure.
+  # Stable required check: success for executed groups or a valid empty plan.
+  # Skip only a cancelled workflow. A cancelled group fails this check.
   tests:
     name: Tests
     needs: [plan, test-groups]
-    if: ${{ !cancelled() && needs.test-groups.result != 'cancelled' }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
