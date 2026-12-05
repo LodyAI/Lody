@@ -43,8 +43,8 @@ const versionSchema = scopeSchema.extend({
   requestId,
   frameHex: z
     .string()
-    .min(286)
-    .max(524574)
+    .min(350)
+    .max(538974)
     .regex(/^(?:[0-9a-f]{2})+$/),
 });
 export const sharingReplySchemas: {
