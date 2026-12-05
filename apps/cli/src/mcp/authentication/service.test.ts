@@ -34,7 +34,9 @@ const challenge = () =>
     },
   });
 
-function fixture() {
+function fixture(options?: {
+  respond?: (url: URL, init: RequestInit | undefined) => Response | undefined;
+}) {
   const records = new Map<string, string>();
   const saved = Promise.withResolvers<void>();
   const callback = Promise.withResolvers<McpCallback>();
@@ -94,6 +96,8 @@ function fixture() {
       });
     }
     remoteHeaders.push(new Headers(init?.headers));
+    const custom = options?.respond?.(url, init);
+    if (custom) return custom;
     return Response.json({ tools: ['synthetic_tool'] });
   };
   const store: McpCredentialStore = {
@@ -587,6 +591,107 @@ describe('local MCP authentication', () => {
       expect((await forward(f))?.get('x-api-key')).toBe('key-2');
       await f.run((service) => service.release('session-instance'));
       expect(f.closedRelays()).toBe(2);
+    } finally {
+      await f.runtime.dispose();
+    }
+  });
+
+  it('relays a non-401 upstream failure status with MCP headers and a relay-generated body', async () => {
+    const f = fixture({
+      respond: (url, init) => {
+        if (url.pathname !== '/mcp') return undefined;
+        const body = init?.body;
+        const text =
+          typeof body === 'string'
+            ? body
+            : body
+              ? new TextDecoder().decode(body as ArrayBuffer)
+              : '';
+        if (!text.includes('server/discover')) return undefined;
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              new TextEncoder().encode(
+                JSON.stringify({
+                  detail: [{ input: { 'x-api-key': 'credential-echo-secret' } }],
+                })
+              )
+            );
+          },
+          cancel() {
+            return Promise.reject(new Error('upstream reset during cancel'));
+          },
+        });
+        return new Response(stream, {
+          status: 422,
+          headers: {
+            'content-type': 'application/json',
+            'mcp-session-id': 'session-1',
+            'mcp-protocol-version': '2025-06-18',
+            'set-cookie': 'upstream=secret',
+          },
+        });
+      },
+    });
+    const remote = {
+      ...entry,
+      connection: { transport: 'http' as const, url: entry.connection!.url! },
+    };
+    const resolved = {
+      type: 'http' as const,
+      name: 'Synthetic',
+      url: 'https://resource.example/mcp',
+      headers: [] as { name: string; value: string }[],
+    };
+    const post = async (payload: unknown) => {
+      const chunks: Buffer[] = [];
+      const finished = Promise.withResolvers<void>();
+      const request = Object.assign(Readable.from([JSON.stringify(payload)]), {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer session-capability',
+          'content-type': 'application/json',
+        },
+      }) as unknown as IncomingMessage;
+      let status = 0;
+      let headers: Record<string, unknown> = {};
+      const response = Object.assign(new PassThrough(), {
+        headersSent: false,
+        writeHead: (code: number, outgoing?: Record<string, unknown>) => {
+          status = code;
+          headers = outgoing ?? {};
+          response.headersSent = true;
+          return response;
+        },
+      }) as unknown as ServerResponse;
+      response.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+      response.once('finish', () => finished.resolve());
+      expect(f.offer({ request, response })).toBe(true);
+      await finished.promise;
+      return { status, headers, body: Buffer.concat(chunks).toString() };
+    };
+    try {
+      expect(
+        await f.run((service) => service.prepare(remote, resolved, 'session-instance', 'owner'))
+      ).toMatchObject({ name: 'Synthetic' });
+      const probe = await post({ jsonrpc: '2.0', id: 1, method: 'server/discover' });
+      expect(probe.status).toBe(422);
+      expect(probe.headers).toEqual({
+        'cache-control': 'no-store',
+        'content-type': 'text/plain',
+        'mcp-protocol-version': '2025-06-18',
+        'mcp-session-id': 'session-1',
+      });
+      expect(probe.body).toBe('MCP upstream responded with HTTP 422.');
+      expect(probe.body).not.toContain('credential-echo-secret');
+      const initialize = await post({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'initialize',
+        params: { protocolVersion: '2025-06-18' },
+      });
+      expect(initialize.status).toBe(200);
+      expect(initialize.body).toContain('synthetic_tool');
     } finally {
       await f.runtime.dispose();
     }
