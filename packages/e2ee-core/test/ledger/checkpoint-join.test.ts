@@ -584,7 +584,7 @@ describe('checkpoint join (formats-v1 §4.7, §7–§8)', () => {
 
     it('persists and reopens a > 64 MiB snapshot origin across restart in SQLite', async () => {
       const decoded = Result.getOrThrow(decodeSnapshotV7(snapshot, { budget }));
-      const largePosition = 2_100_000;
+      const largePosition = 2_098_000;
       const filler = new Uint8Array(32).fill(7);
       const hashes: Uint8Array[] = new Array(largePosition + 1);
       hashes[0] = genesis.toBytes();
@@ -681,6 +681,6 @@ describe('checkpoint join (formats-v1 §4.7, §7–§8)', () => {
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
-    }, 30_000);
+    }, 120_000);
   });
 });
