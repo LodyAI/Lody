@@ -1,6 +1,7 @@
 import {
   getCurrentPullRequestsByRepository,
   resolveSessionPullRequests,
+  type SessionId,
   type SessionMeta,
 } from '@lody/shared';
 import {
@@ -173,6 +174,17 @@ const policies = {
     action: 'agent.invoke',
   },
 } as const;
+
+/** PR linkage lives on the owner meta; the scope stays the configuring Session. */
+export function sessionPullRequestOwnerMeta(meta: SessionMeta, owner?: SessionMeta): SessionMeta {
+  if (!meta.parentSessionId || resolveSessionPullRequests(meta).length > 0) return meta;
+  if (!owner || owner.id !== meta.parentSessionId) return meta;
+  return {
+    ...meta,
+    pullRequests: owner.pullRequests,
+    pullRequestState: owner.pullRequestState,
+  };
+}
 
 export function configureSessionPolicies(
   ledger: AutomationLedger,

@@ -742,6 +742,25 @@ export class DeliveryCoordinator {
     );
   }
 
+  /** Owner linkage and workspace publication for a child Tab; writes stay Session-scoped. */
+  private async deliveryMeta(
+    manager: LoroDocumentManager,
+    meta: SessionMeta
+  ): Promise<SessionMeta> {
+    if (!meta.parentSessionId) return meta;
+    if (resolveSessionPullRequests(meta).length > 0) return meta;
+    const ownerRecord = await manager.repo.getDocMeta(getSessionRoomId(meta.parentSessionId));
+    const owner = ownerRecord?.meta as SessionMeta | undefined;
+    if (!ownerRecord || !owner || isLoroRepoDocDeleted(ownerRecord)) return meta;
+    return {
+      ...meta,
+      pullRequests: owner.pullRequests,
+      pullRequestState: owner.pullRequestState,
+      workspaceDirty: owner.workspaceDirty,
+      workspaceUnpushed: owner.workspaceUnpushed,
+    };
+  }
+
   /** Advance all enabled Auto delivery rules on this machine and sync status transitions. */
   advanceAll(): Effect.Effect<void, unknown> {
     return this.withStatusLock(async (now) => {
@@ -754,7 +773,12 @@ export class DeliveryCoordinator {
           const record = await manager.repo.getDocMeta(roomId);
           const meta = record?.meta as SessionMeta | undefined;
           if (!record || !meta || isLoroRepoDocDeleted(record) || meta.isArchived) continue;
-          const decision = advanceDelivery({ ledger, meta, options, now });
+          const decision = advanceDelivery({
+            ledger,
+            meta: await this.deliveryMeta(manager, meta),
+            options,
+            now,
+          });
           if (decision.finished) {
             configureSessionPolicies(
               ledger,
