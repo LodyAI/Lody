@@ -70,6 +70,10 @@ export function makeEncryptedRpcReceiver(options: {
     yield* attempt(() => journal.receive(request));
     const prior = yield* attempt(() => journal.readResponse(request, 0));
     let response = prior;
+    if (response) {
+      pendingResponses.delete(opened.requestId);
+      pendingAcks.delete(opened.requestId);
+    }
     if (!response) {
       const pending = pendingResponses.get(opened.requestId);
       if (pending) {
@@ -96,7 +100,19 @@ export function makeEncryptedRpcReceiver(options: {
       const pendingAck = pendingAcks.get(opened.requestId);
       if (pendingAck) {
         if (!options.isOpen() || authorization.isCurrent?.() === false) return;
-        response = yield* options.native.sealAck(options.machineId, opened, pendingAck.ack);
+        const retriedPersist = yield* Effect.result(
+          attempt(() =>
+            journal.retainPendingAck?.(pendingAck.permit, JSON.stringify(pendingAck.ack))
+          )
+        );
+        if (Result.isSuccess(retriedPersist)) {
+          pendingAcks.delete(opened.requestId);
+        }
+        const sealed = yield* Effect.result(
+          options.native.sealAck(options.machineId, opened, pendingAck.ack)
+        );
+        if (Result.isFailure(sealed)) return;
+        response = sealed.success;
         const originalResponse = response;
         pendingResponses.set(opened.requestId, {
           permit: pendingAck.permit,
@@ -120,8 +136,13 @@ export function makeEncryptedRpcReceiver(options: {
         try: () => options.offer(opened.args),
         catch: (cause) => cause,
       });
-      yield* attempt(() => journal.retainPendingAck?.(claim.permit, JSON.stringify(ack)));
       pendingAcks.set(opened.requestId, { permit: claim.permit, ack });
+      const persistedAck = yield* Effect.result(
+        attempt(() => journal.retainPendingAck?.(claim.permit, JSON.stringify(ack)))
+      );
+      if (Result.isSuccess(persistedAck)) {
+        pendingAcks.delete(opened.requestId);
+      }
       const sealed = yield* Effect.result(options.native.sealAck(options.machineId, opened, ack));
       if (Result.isFailure(sealed)) return;
       response = sealed.success;

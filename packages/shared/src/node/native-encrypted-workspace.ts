@@ -351,6 +351,21 @@ type TokenSource = NativeEncryptedWorkspaceOptions['contentToken'];
  * tokens. A closed attachment (account switch, wipe) serves none.
  */
 const tokenSlots = new WeakMap<RepoClient, Map<string, { source?: TokenSource }>>();
+const activeRemoteAttachments = new WeakMap<RepoClient, Map<string, Set<symbol>>>();
+function trackRemoteAttachment(
+  client: RepoClient,
+  workspaceId: string,
+  id: symbol,
+  active: boolean
+): number {
+  let byWorkspace = activeRemoteAttachments.get(client);
+  if (!byWorkspace) activeRemoteAttachments.set(client, (byWorkspace = new Map()));
+  let set = byWorkspace.get(workspaceId);
+  if (!set) byWorkspace.set(workspaceId, (set = new Set()));
+  if (active) set.add(id);
+  else set.delete(id);
+  return set.size;
+}
 async function serveTokens(
   client: RepoClient,
   workspaceId: string,
@@ -469,27 +484,36 @@ export async function attachNativeEncryptedWorkspace(
   let halted = false;
   let everInstalled = false;
   let syncEpoch = 0;
+  const attachmentId = Symbol(workspaceId);
   let slot: { source?: TokenSource } | undefined;
   let interest: Promise<{ release(): Promise<void> } | undefined> | undefined;
-  const pauseRemoteAndSealing = async (preservePending: boolean) => {
+  const pauseRemoteAndSealing = async (pauseOptions: {
+    preservePending: boolean;
+    removeRemote: boolean;
+  }) => {
     cancelRetry?.();
     cancelRetry = undefined;
+    await client.keyringHoldSealing(workspaceId, options.writer);
     if (slot?.source === options.contentToken) slot.source = undefined;
-    setNativeNamespaceRemote(client, workspaceId, undefined);
+    const remainingAttachments = trackRemoteAttachment(client, workspaceId, attachmentId, false);
+    if (remainingAttachments === 0) {
+      setNativeNamespaceRemote(client, workspaceId, undefined);
+    }
     remoteConfigured = false;
     keyringInstalled = false;
-    const heldInterest = interest;
-    interest = undefined;
-    await heldInterest?.then((held) => held?.release()).catch(() => {});
-    if (!preservePending) {
+    if (!pauseOptions.preservePending) {
       setNativeWriterState(client, workspaceId, 'read-only');
     }
-    await client.keyringHoldSealing(workspaceId, options.writer);
     await client.setSnapshotPolicy(workspaceId, {
       ...NATIVE_ENCRYPTED_SNAPSHOT_POLICY,
       enabled: false,
     });
-    await client.removeRemote(workspaceId, NATIVE_CONTENT_REMOTE_ID).catch(() => {});
+    const heldInterest = interest;
+    interest = undefined;
+    await heldInterest?.then((held) => held?.release()).catch(() => {});
+    if (pauseOptions.removeRemote && remainingAttachments === 0) {
+      await client.removeRemote(workspaceId, NATIVE_CONTENT_REMOTE_ID);
+    }
   };
   const holdLiveRooms = async () => {
     const rooms = nativeLiveRooms(workspaceId, options.machineId);
@@ -505,11 +529,14 @@ export async function attachNativeEncryptedWorkspace(
     try {
       ({ mayWrite } = await options.syncKeyring());
     } catch (error) {
-      await pauseRemoteAndSealing(!halted && !everInstalled).catch(() => {});
+      await pauseRemoteAndSealing({
+        preservePending: !halted && !everInstalled,
+        removeRemote: false,
+      }).catch(() => {});
       throw error;
     }
     if (closed || halted || myEpoch !== syncEpoch) {
-      await pauseRemoteAndSealing(false).catch(() => {});
+      await pauseRemoteAndSealing({ preservePending: false, removeRemote: halted }).catch(() => {});
       return;
     }
     everInstalled = true;
@@ -521,14 +548,17 @@ export async function attachNativeEncryptedWorkspace(
     });
     if (options.webSocket === false) await client.setLiveTransport(workspaceId, { mode: 'sse' });
     recordNativeNamespace(workspaceId, options.webSocket === false ? 'sse' : 'engine-default');
-    if (!closed && !halted && myEpoch === syncEpoch)
-      slot = await serveTokens(client, workspaceId, options.contentToken, mayWrite);
+    if (closed || halted || myEpoch !== syncEpoch) {
+      await pauseRemoteAndSealing({ preservePending: false, removeRemote: halted }).catch(() => {});
+      return;
+    }
+    slot = await serveTokens(client, workspaceId, options.contentToken, mayWrite);
     if (!closed && !halted && myEpoch === syncEpoch && !remoteConfigured)
-      await configureContentRemote().catch((error: unknown) =>
+      await configureContentRemote(myEpoch).catch((error: unknown) =>
         options.onRemoteConfigureFailure?.(error)
       );
     if (closed || halted || myEpoch !== syncEpoch) {
-      await pauseRemoteAndSealing(false).catch(() => {});
+      await pauseRemoteAndSealing({ preservePending: false, removeRemote: halted }).catch(() => {});
       return;
     }
     if (remoteConfigured)
@@ -539,12 +569,15 @@ export async function attachNativeEncryptedWorkspace(
   };
   const stopServing = () => {
     closed = true;
+    syncEpoch += 1;
     cancelRetry?.();
     cancelRetry = undefined;
     offState();
     void pendingWatch?.unsubscribe().catch(() => {});
     if (slot?.source === options.contentToken) slot.source = undefined;
-    setNativeNamespaceRemote(client, workspaceId, undefined);
+    if (trackRemoteAttachment(client, workspaceId, attachmentId, false) === 0) {
+      setNativeNamespaceRemote(client, workspaceId, undefined);
+    }
     void interest?.then((held) => held?.release()).catch(() => {});
     interest = undefined;
   };
@@ -569,8 +602,9 @@ export async function attachNativeEncryptedWorkspace(
     }, delay);
   };
   const reinstall = () => run(install).finally(armRetry);
-  const configureContentRemote = async () => {
+  const configureContentRemote = async (myEpoch: number) => {
     const grant = await options.contentToken();
+    if (closed || halted || myEpoch !== syncEpoch) return;
     await client.configureRemote(workspaceId, {
       remote_id: NATIVE_CONTENT_REMOTE_ID,
       base_url: grant.gatewayBaseUrl,
@@ -583,11 +617,19 @@ export async function attachNativeEncryptedWorkspace(
         excludeFlockPrefixes: ['lody-migrations'],
       }),
     });
+    if (closed || halted || myEpoch !== syncEpoch) {
+      if (trackRemoteAttachment(client, workspaceId, attachmentId, false) === 0) {
+        await client.removeRemote(workspaceId, NATIVE_CONTENT_REMOTE_ID).catch(() => {});
+      }
+      return;
+    }
     remoteConfigured = true;
+    trackRemoteAttachment(client, workspaceId, attachmentId, true);
     await client.flockBatch(workspaceId, MIGRATIONS_ROOM, [
       { op: 'delete', key: REMOTE_UNCONFIGURED_KEY },
     ]);
-    if (!closed) setNativeNamespaceRemote(client, workspaceId, NATIVE_CONTENT_REMOTE_ID);
+    if (!closed && !halted && myEpoch === syncEpoch)
+      setNativeNamespaceRemote(client, workspaceId, NATIVE_CONTENT_REMOTE_ID);
   };
   await run(install).catch((error: unknown) => options.onInstallFailure?.(error));
   armRetry();
@@ -632,9 +674,9 @@ export async function attachNativeEncryptedWorkspace(
     haltSealing: async () => {
       halted = true;
       syncEpoch += 1;
-      await pauseRemoteAndSealing(false);
+      await pauseRemoteAndSealing({ preservePending: false, removeRemote: true });
       void run(async () => {
-        if (halted) await pauseRemoteAndSealing(false);
+        if (halted) await pauseRemoteAndSealing({ preservePending: false, removeRemote: true });
       }).catch(() => {});
     },
     wipe: () =>

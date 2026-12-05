@@ -2000,7 +2000,10 @@ async function openWorkspaceOwned(
                 committed += 1;
                 const page = JSON.parse(row.page_json) as E2eeWorkspaceHistoryPage;
                 yield* runtime
-                  .ingest(page, 'cloud', { deferVerifiedCheck: committed < catchupPageCount })
+                  .ingest(page, 'cloud', {
+                    deferVerifiedCheck: committed < catchupPageCount,
+                    atomicPinHaltCheck: committed === catchupPageCount,
+                  })
                   .pipe(Effect.mapError(() => new Error('e2ee_upgrade_required')));
               }
             } else if (preCommitPinStops.length > 0) {
@@ -2473,7 +2476,9 @@ async function openWorkspaceOwned(
   /** This machine's writer in the native engine keyring (K1: bound to this connection). */
   const nativeWriter = `machine:${opened.signingPublicKey}`;
   let nativeEngine: { handle: NativeEncryptedWorkspace; dataDir: string } | undefined;
+  let nativeAttachHalted = false;
   onNativeUpgradeHalt = () => {
+    nativeAttachHalted = true;
     void nativeEngine?.handle.haltSealing().catch(() => undefined);
   };
   /**
@@ -2483,6 +2488,7 @@ async function openWorkspaceOwned(
    */
   const attachNativeEngine = async (client: RepoClient, dataDir: string) => {
     if (closed) throw new Error('e2ee_closed');
+    nativeAttachHalted = false;
     if (opened.runtime.hasExternalUpgradeHalt()) throw new Error('e2ee_upgrade_required');
     if (nativeEngine) throw new Error('e2ee_native_engine_attached');
     const { Bytes } = await import('@lody/e2ee-core/protocol');
@@ -2544,6 +2550,11 @@ async function openWorkspaceOwned(
     if (closed) {
       attached.close();
       throw new Error('e2ee_closed');
+    }
+    if (nativeAttachHalted || opened.runtime.hasExternalUpgradeHalt()) {
+      await attached.haltSealing();
+      attached.close();
+      throw new Error('e2ee_upgrade_required');
     }
     nativeEngine = { handle: attached, dataDir };
   };

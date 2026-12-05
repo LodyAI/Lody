@@ -638,18 +638,52 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
         length: retainedOrigin.state.length,
         head: restoredOriginView.head,
       });
-      if (suffixOriginals.length > 0 && lastOriginal.locator) {
-        yield* feed.accept(
-          {
-            requestOffset: retainedOrigin.offset,
-            nextOffset: lastOriginal.locator,
-            records: suffixOriginals,
-            upToDate: true,
-          },
-          endpoint
-        );
+      let rebuildCompactedAt = retainedOrigin.state.length;
+      if (suffixRows.length > 0 && lastOriginal.locator) {
+        let currentOffset = retainedOrigin.offset;
+        let idx = 0;
+        while (idx < suffixRows.length) {
+          const chunkRows: HistoryRow[] = [];
+          let chunkBytes = 0;
+          while (idx < suffixRows.length && chunkRows.length < 1000) {
+            const row = suffixRows[idx]!;
+            if (chunkRows.length > 0 && chunkBytes + row.record.byteLength > 8 * 1024 * 1024) break;
+            chunkRows.push(row);
+            chunkBytes += row.record.byteLength;
+            idx++;
+          }
+          const chunkRecords = chunkRows.map((row) => row.record);
+          const lastChunkRow = chunkRows.at(-1)!;
+          const chunkNextOffset = lastChunkRow.locator ?? lastOriginal.locator;
+          const chunkLength = lastChunkRow.position + 1;
+          yield* feed.accept(
+            {
+              requestOffset: currentOffset,
+              nextOffset: chunkNextOffset,
+              records: chunkRecords,
+              upToDate: idx === suffixRows.length,
+            },
+            { length: chunkLength, head: hashRecordBytes(lastChunkRow.record) }
+          );
+          currentOffset = chunkNextOffset;
+          if (idx < suffixRows.length && chunkLength - rebuildCompactedAt >= 64) {
+            const acceptedView = (yield* feed.current()).view;
+            yield* feed
+              .rebase()
+              .pipe(
+                Effect.provideService(VerifiedLedger, {
+                  current: () => Effect.succeed(acceptedView),
+                  ensureCurrent: () => Effect.void,
+                  upgradeRequired: () => Effect.succeed(null),
+                  canWriteRetainedEpoch: () => Effect.succeed(false),
+                })
+              )
+              .pipe(Effect.ignoreCause);
+            rebuildCompactedAt = chunkLength;
+          }
+        }
       }
-      compactedAt = retainedOrigin.state.length;
+      compactedAt = rebuildCompactedAt;
       yield* sql(() => {
         db.prepare('UPDATE cache SET name=? WHERE id=1').run(name);
       });
@@ -808,7 +842,59 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
     );
   const guard = () => (closed ? Effect.fail(failure('closed')) : Effect.void);
   let retainedWriteEpoch: number | undefined;
+  let pendingDeferredCompaction = false;
   const pinDbPath = join(options.directory, 'ledger-pin.sqlite');
+  const atomicVerifyAndAdvancePin = (view: import('@lody/e2ee-core/protocol').LedgerView) =>
+    sql(() => {
+      if (!existsSync(pinDbPath)) return;
+      const pinDb = new DatabaseSync(pinDbPath);
+      try {
+        pinDb.exec('BEGIN IMMEDIATE');
+        try {
+          const hasTable = pinDb
+            .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='upgrade_halts'")
+            .get();
+          if (hasTable) {
+            const rows = pinDb
+              .prepare('SELECT position, head FROM upgrade_halts ORDER BY position ASC')
+              .all() as Array<{ position: number; head: Uint8Array }>;
+            for (const row of rows) {
+              const headHash = Bytes.recordHash(new Uint8Array(row.head));
+              if (Result.isFailure(headHash)) throw failure('upgrade-required');
+              const verifiedPast = hasVerifiedTip(view, {
+                head: headHash.success,
+                length: Number(row.position) + 1,
+              });
+              if (Result.isFailure(verifiedPast) || !verifiedPast.success) {
+                throw failure('upgrade-required');
+              }
+            }
+            const del = pinDb.prepare('DELETE FROM upgrade_halts WHERE position=? AND head=?');
+            for (const row of rows) {
+              del.run(row.position, row.head);
+            }
+          }
+          const currentPin = pinDb.prepare('SELECT count FROM ledger_pin WHERE id=1').get() as
+            | { count?: number }
+            | undefined;
+          if (
+            currentPin &&
+            typeof currentPin.count === 'number' &&
+            view.length > currentPin.count
+          ) {
+            pinDb
+              .prepare('UPDATE ledger_pin SET count=?, head=? WHERE id=1')
+              .run(view.length, view.head.toBytes());
+          }
+          pinDb.exec('COMMIT');
+        } catch (error) {
+          pinDb.exec('ROLLBACK');
+          throw error;
+        }
+      } finally {
+        pinDb.close();
+      }
+    });
   const readPinUpgradeHaltSync = (): number | null => {
     if (!existsSync(pinDbPath)) return null;
     try {
@@ -1056,6 +1142,8 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
       serial.withPermit(
         Effect.gen(function* () {
           yield* guard();
+          const currentView = (yield* feed.current()).view;
+          yield* atomicVerifyAndAdvancePin(currentView);
           const updatedVerifiedView = yield* verified.current();
           options.onVerifiedLedger?.(updatedVerifiedView, executionGeneration);
         })
@@ -1072,7 +1160,10 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
         checkpoint: { length: number; headHash: string };
       },
       source: 'cloud' | 'local-handoff' = 'cloud',
-      ingestOptions?: { readonly deferVerifiedCheck?: boolean }
+      ingestOptions?: {
+        readonly deferVerifiedCheck?: boolean;
+        readonly atomicPinHaltCheck?: boolean;
+      }
     ) =>
       serial.withPermit(
         Effect.gen(function* () {
@@ -1179,6 +1270,10 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
               })
             );
           if (!ingestOptions?.deferVerifiedCheck) {
+            if (ingestOptions?.atomicPinHaltCheck) {
+              const candidateFinalView = (yield* feed.current()).view;
+              yield* atomicVerifyAndAdvancePin(candidateFinalView);
+            }
             const updatedVerifiedView = yield* verified.current();
             options.onVerifiedLedger?.(updatedVerifiedView, executionGeneration);
           }
@@ -1212,6 +1307,9 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
                   .pipe(Effect.provideService(VerifiedLedger, rebaseVerified?.service ?? verified));
                 if (!ingestOptions?.deferVerifiedCheck) {
                   yield* sql(() => saveRetainedOrigin(db, origin));
+                  pendingDeferredCompaction = false;
+                } else {
+                  pendingDeferredCompaction = true;
                 }
               })
             );
@@ -1224,7 +1322,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
               ).pipe(Effect.ignoreCause);
             }
             compactedAt = length;
-          } else if (!ingestOptions?.deferVerifiedCheck && length > compactedAt) {
+          } else if (!ingestOptions?.deferVerifiedCheck && pendingDeferredCompaction) {
             const originAfterDeferred = yield* Effect.result(
               Effect.gen(function* () {
                 const origin = yield* feed
@@ -1233,7 +1331,10 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
                 yield* sql(() => saveRetainedOrigin(db, origin));
               })
             );
-            if (Result.isSuccess(originAfterDeferred)) compactedAt = length;
+            if (Result.isSuccess(originAfterDeferred)) {
+              pendingDeferredCompaction = false;
+              compactedAt = length;
+            }
           }
           return yield* status();
         })

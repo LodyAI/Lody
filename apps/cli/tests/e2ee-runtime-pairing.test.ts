@@ -6026,6 +6026,94 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
           expect(recoveredToken.token).toBe('tok-1');
           attachedNative.close();
 
+          let tokenGate: ReturnType<
+            typeof Promise.withResolvers<{
+              token: string;
+              bucketId: string;
+              gatewayBaseUrl: string;
+              expiresIn: number;
+            }>
+          > | null = null;
+          const haltOrder: string[] = [];
+          let staleConfigureRemoteCalls = 0;
+          let failNextRemoveRemote = false;
+          const raceClient = {
+            setSnapshotPolicy: async () => undefined,
+            setLiveTransport: async () => undefined,
+            configureRemote: async () => {
+              staleConfigureRemoteCalls++;
+            },
+            removeRemote: async () => {
+              if (failNextRemoveRemote) {
+                failNextRemoveRemote = false;
+                throw new Error('remove_remote_failed');
+              }
+            },
+            createRoom: async () => undefined,
+            holdRoomInterest: async () => ({
+              release: async () => {
+                haltOrder.push('releaseInterest');
+              },
+            }),
+            subscribeRemoteStatus: async () => ({ unsubscribe: async () => undefined }),
+            onConnectionStateChange: () => () => undefined,
+            keyringHoldSealing: async () => {
+              haltOrder.push('holdSealing');
+            },
+            setAuthToken: async () => undefined,
+            registerAuthProvider: async () => undefined,
+            getRemoteStatus: async () => [],
+            flockBatch: async () => undefined,
+            subscribeAuthErrors: async () => ({ unsubscribe: async () => undefined }),
+          };
+          const raceNative = yield* Effect.promise(() =>
+            attachNativeEncryptedWorkspace({
+              client: raceClient as never,
+              workspaceId: 'workspace-race',
+              genesisHash: fx.genesisHex,
+              writer: 'writer-race',
+              contentToken: () => {
+                if (tokenGate) return tokenGate.promise;
+                return Promise.resolve({
+                  token: 'tok-race',
+                  bucketId: 'bucket-race',
+                  gatewayBaseUrl: 'https://synthetic.convex.site',
+                  expiresIn: 600,
+                });
+              },
+              syncKeyring: async () => ({ mayWrite: true }),
+              pendingWipe: {
+                read: async () => false,
+                write: async () => undefined,
+                clear: async () => undefined,
+              },
+              identities: {
+                record: async () => undefined,
+                list: async () => ['writer-race'],
+                decideRevocation: async () => false,
+                clear: async () => undefined,
+              },
+            })
+          );
+          expect(staleConfigureRemoteCalls).toBe(1);
+          failNextRemoveRemote = true;
+          yield* Effect.promise(() =>
+            expect(raceNative.haltSealing()).rejects.toThrow('remove_remote_failed')
+          );
+          expect(haltOrder[0]).toBe('holdSealing');
+          tokenGate = Promise.withResolvers();
+          const tokenRefreshFlight = raceNative.refresh();
+          yield* Effect.promise(() => raceNative.haltSealing());
+          tokenGate.resolve({
+            token: 'tok-late',
+            bucketId: 'bucket-race',
+            gatewayBaseUrl: 'https://synthetic.convex.site',
+            expiresIn: 600,
+          });
+          yield* Effect.promise(() => tokenRefreshFlight);
+          expect(staleConfigureRemoteCalls).toBe(1);
+          raceNative.close();
+
           let crossConnOffers = 0;
           let crossConnDelivered = 0;
           let crossConnSealOk = false;
@@ -6106,6 +6194,82 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
           );
           expect(crossConnOffers).toBe(1);
           expect(crossConnDelivered).toBe(1);
+
+          let transientPersistFailures = 1;
+          let transientSealOk = false;
+          let transientOffers = 0;
+          let transientDelivered = 0;
+          let transientSaved: Uint8Array | null = null;
+          let transientClaimed = false;
+          const transientRpcReceiver = makeEncryptedRpcReceiver({
+            workspaceId: 'workspace',
+            genesis: fx.genesisHex,
+            machineId: prepared.deviceId,
+            native: {
+              openDispatch: () =>
+                Effect.succeed({
+                  requestId: 'req-transient-persist',
+                  requesterDevice: hex(fx.owner.publicKey.toBytes()),
+                  expiresAt: Date.now() + 60_000,
+                  frame: new Uint8Array([1]),
+                  args: { userTurnId: 'turn-transient' },
+                }),
+              retainIncoming: () => Effect.void,
+              sealAck: () =>
+                transientSealOk
+                  ? Effect.succeed(new Uint8Array([7]))
+                  : Effect.fail(new Error('e2ee_upgrade_required')),
+              responseStream: () => 'resp',
+            } as never,
+            journal: () =>
+              ({
+                receive: () => undefined,
+                readResponse: () => transientSaved,
+                readPendingAck: () => null,
+                claim: () => {
+                  if (transientClaimed) return { state: 'existing' };
+                  transientClaimed = true;
+                  return { state: 'claimed', permit: {} };
+                },
+                retainPendingAck: () => {
+                  if (transientPersistFailures > 0) {
+                    transientPersistFailures--;
+                    throw new Error('sqlite_busy');
+                  }
+                },
+                retainResponse: (_permit: unknown, entry: { frame: Uint8Array }) => {
+                  transientSaved = entry.frame;
+                  return entry.frame;
+                },
+              }) as never,
+            authorize: () => Effect.succeed({ _tag: 'Authorized' as const, isCurrent: () => true }),
+            isOpen: () => true,
+            offer: async () => {
+              transientOffers++;
+              return { accepted: true } as never;
+            },
+          });
+          yield* transientRpcReceiver(
+            { id: 'req-transient-persist', frame: '01' },
+            {
+              deliver: async () => {
+                transientDelivered++;
+              },
+            }
+          );
+          expect(transientOffers).toBe(1);
+          expect(transientDelivered).toBe(0);
+          transientSealOk = true;
+          yield* transientRpcReceiver(
+            { id: 'req-transient-persist', frame: '01' },
+            {
+              deliver: async () => {
+                transientDelivered++;
+              },
+            }
+          );
+          expect(transientOffers).toBe(1);
+          expect(transientDelivered).toBe(1);
 
           const extraValidRecord = yield* signLedgerRecord(
             Result.getOrThrow(
