@@ -786,7 +786,17 @@ export type WorkspaceRuntime = {
   }) => Promise<import('@lody/shared/local-machine-rpc').LocalMachineRpcResponse>;
   resolveMachinePendingForkConflicts?: (
     targetMachineId: string,
-    options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }
+    options?: {
+      readonly targetMachineDeviceIdHex?: string;
+      readonly conflicts?: ReadonlyArray<{
+        readonly conflictSignerDeviceId: string;
+        readonly conflictPosition: number;
+        readonly localHead: string;
+        readonly claimedHead: string;
+      }>;
+      readonly timeoutMs?: number;
+      readonly signal?: AbortSignal;
+    }
   ) => Promise<{
     readonly resolved: number;
     readonly pendingOwnerConflicts: number;

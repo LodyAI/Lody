@@ -506,28 +506,44 @@ export function createMachineForkClaimRpc(options: {
   };
   const resolveMachinePendingForkConflicts = async (
     targetMachineId: string,
-    callOptions?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }
+    callOptions?: {
+      readonly targetMachineDeviceIdHex?: string;
+      readonly conflicts?: ReadonlyArray<{
+        readonly conflictSignerDeviceId: string;
+        readonly conflictPosition: number;
+        readonly localHead: string;
+        readonly claimedHead: string;
+      }>;
+      readonly timeoutMs?: number;
+      readonly signal?: AbortSignal;
+    }
   ): Promise<{
     readonly resolved: number;
     readonly pendingOwnerConflicts: number;
     readonly resumed: boolean;
   }> => {
-    const listResponse = await requestMachineListForkConflicts(targetMachineId, callOptions);
-    if (
-      !listResponse.ok ||
-      !('type' in listResponse.result) ||
-      listResponse.result.type !== 'machine/list-fork-conflicts' ||
-      !listResponse.result.targetMachineDeviceId
-    ) {
-      throw new Error('e2ee_fork_conflicts_unavailable');
+    let targetMachineDeviceIdHex = callOptions?.targetMachineDeviceIdHex;
+    let conflicts = callOptions?.conflicts;
+    if (!targetMachineDeviceIdHex || !conflicts) {
+      const listResponse = await requestMachineListForkConflicts(targetMachineId, callOptions);
+      if (
+        !listResponse.ok ||
+        !('type' in listResponse.result) ||
+        listResponse.result.type !== 'machine/list-fork-conflicts' ||
+        !listResponse.result.targetMachineDeviceId
+      ) {
+        throw new Error('e2ee_fork_conflicts_unavailable');
+      }
+      targetMachineDeviceIdHex = listResponse.result.targetMachineDeviceId;
+      conflicts = listResponse.result.conflicts;
     }
     let resolved = 0;
-    let pendingOwnerConflicts = listResponse.result.conflicts.length;
+    let pendingOwnerConflicts = conflicts.length;
     let resumed = false;
-    for (const conflict of listResponse.result.conflicts) {
+    for (const conflict of conflicts) {
       const res = await requestMachineResolveForkClaim({
         targetMachineId,
-        targetMachineDeviceIdHex: listResponse.result.targetMachineDeviceId,
+        targetMachineDeviceIdHex,
         conflictSignerDeviceIdHex: conflict.conflictSignerDeviceId,
         conflictPosition: conflict.conflictPosition,
         localHeadHex: conflict.localHead,

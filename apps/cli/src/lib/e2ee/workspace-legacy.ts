@@ -779,11 +779,11 @@ export function makeSegmentedBeforeAnchorBackfill(options: {
             ),
           catch: () => null,
         });
-        if (
-          !historyPage ||
-          historyPage.recordsHex.length === 0 ||
-          historyPage.startIndex !== nextIndex
-        ) {
+        if (!historyPage || historyPage.recordsHex.length === 0) {
+          return null;
+        }
+        if (historyPage.startIndex !== nextIndex) {
+          options.forkJournal().clearBackfillProgress(progressScope);
           return null;
         }
         for (let idx = 0; idx < historyPage.recordsHex.length; idx++) {
@@ -800,6 +800,7 @@ export function makeSegmentedBeforeAnchorBackfill(options: {
               !priorHash ||
               hex(decoded.success.body.previousHash.toBytes()) !== priorHash
             ) {
+              options.forkJournal().clearBackfillProgress(progressScope);
               return null;
             }
           }
@@ -1657,9 +1658,10 @@ async function openWorkspaceOwned(
                   credential: opened.credential,
                   ...(cursor
                     ? { cursor, checkpoint }
-                    : status.position
-                      ? { after: status.position }
-                      : {}),
+                    : {
+                        fromIndex: status.position ? status.length : 0,
+                        limit: E2EE_HISTORY_MAX_PAGE_RECORDS,
+                      }),
                 },
                 options.signal
               )

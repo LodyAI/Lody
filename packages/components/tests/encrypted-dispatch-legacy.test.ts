@@ -608,4 +608,63 @@ it('lists pending fork conflicts and resolves each through requestMachineResolve
       requestIdHex: expect.any(String),
     },
   ]);
+
+  const conflictA = {
+    conflictSignerDeviceId: '33'.repeat(32),
+    conflictPosition: 4,
+    localHead: '44'.repeat(32),
+    claimedHead: '55'.repeat(32),
+    recordedAt: 1000,
+  };
+  const conflictB = {
+    conflictSignerDeviceId: '33'.repeat(32),
+    conflictPosition: 5,
+    localHead: '66'.repeat(32),
+    claimedHead: '77'.repeat(32),
+    recordedAt: 2000,
+  };
+  let listCalls = 0;
+  const remaining = [conflictA, conflictB];
+  const confirmedSigned: number[] = [];
+  const confirmedRpc = createMachineForkClaimRpc({
+    workspaceId: 'ws-fork',
+    ensureEncryptedRpc: async () => ({
+      requestFeature: async (request) => {
+        if (request.method === 'machine/list-fork-conflicts') {
+          listCalls += 1;
+          return {
+            ok: true,
+            result: {
+              type: 'machine/list-fork-conflicts',
+              workspaceId: 'ws-fork',
+              genesis: '11'.repeat(32),
+              targetMachineDeviceId: '22'.repeat(32),
+              conflicts: [...remaining],
+            },
+          };
+        }
+        remaining.shift();
+        return {
+          ok: true,
+          result: {
+            type: 'machine/resolve-fork-claim',
+            outcome: 'resolved',
+            pendingOwnerConflicts: remaining.length,
+            resumed: remaining.length === 0,
+          },
+        };
+      },
+    }),
+    signForkClaimResolution: async (input) => {
+      confirmedSigned.push(input.conflictPosition);
+      return { envelopeHex: 'bb'.repeat(64) };
+    },
+  });
+  const partialOutcome = await confirmedRpc.resolveMachinePendingForkConflicts('machine-halted', {
+    targetMachineDeviceIdHex: '22'.repeat(32),
+    conflicts: [conflictA],
+  });
+  expect(listCalls).toBe(0);
+  expect(confirmedSigned).toEqual([4]);
+  expect(partialOutcome).toEqual({ resolved: 1, pendingOwnerConflicts: 1, resumed: false });
 });

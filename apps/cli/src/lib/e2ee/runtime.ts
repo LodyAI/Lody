@@ -1,4 +1,5 @@
 import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
+import { E2EE_HISTORY_MAX_PAGE_RECORDS } from '@lody/cloud-api';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, unlink } from 'node:fs/promises';
@@ -611,7 +612,8 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
             !Number.isSafeInteger(page.startIndex) ||
             page.startIndex < 0 ||
             page.startIndex > start ||
-            page.recordsHex.length > (source === 'local-handoff' ? 2048 : 64) ||
+            page.recordsHex.length >
+              (source === 'local-handoff' ? 2048 : E2EE_HISTORY_MAX_PAGE_RECORDS) ||
             !page.position.startsWith(
               `p1:${options.workspaceId}:${page.startIndex + page.recordsHex.length}:`
             )

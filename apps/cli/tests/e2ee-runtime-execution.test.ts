@@ -4729,7 +4729,32 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
 
           const auth1 = yield* makeAuth();
           io.offline = true;
+          const realOneHash = hashRecordBytes(fixture.records[1]!);
+          historicalOverride = { status: 'verified', hash: realOneHash };
+          expect(
+            yield* auth1.checkLedgerClaim({
+              signerDeviceId: ownerDeviceId,
+              ledgerPosition: 1,
+              ledgerHead: fakeHead,
+              evidence: Uint8Array.of(8, 9),
+            })
+          ).toEqual({ status: 'conflict', ownerMembership: false, halted: false });
           historicalOverride = { status: 'unavailable' };
+          expect(
+            yield* auth1.checkLedgerClaim({
+              signerDeviceId: ownerDeviceId,
+              ledgerPosition: 1,
+              ledgerHead: fakeHead,
+              evidence: Uint8Array.of(8, 9),
+            })
+          ).toEqual({ status: 'conflict', ownerMembership: false, halted: false });
+          forkJournal().deletePendingLedgerClaim({
+            workspaceId: 'workspace',
+            genesis: genesisHex,
+            signerDeviceId: hex(ownerDeviceId.toBytes()),
+            ledgerPosition: 1,
+            claimedHead: hex(fakeHead.toBytes()),
+          });
           expect(
             yield* auth1.checkLedgerClaim({
               signerDeviceId: ownerDeviceId,
@@ -5049,6 +5074,118 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
           ).toBeNull();
           serveCorruptTip = false;
           expect(yield* tipMismatchBackfill(0)).toEqual(hashRecordBytes(fixture.records[0]!));
+
+          journal().saveBackfillProgress({
+            workspaceId: 'workspace',
+            genesis: genesisHex,
+            targetPosition: 0,
+            nextIndex: 1,
+            cursor: 'broken-link-page-2',
+            verifiedHashes: { '0': 'ff'.repeat(32) },
+          });
+          const brokenLinkRequests: Array<{ fromIndex?: number; cursor?: string }> = [];
+          const brokenLinkBackfill = makeSegmentedBeforeAnchorBackfill({
+            workspaceId: 'workspace',
+            genesisHex,
+            credential: fixture.credential,
+            ledger: () => trackedRuntime.executionLedger(),
+            forkJournal: journal,
+            getHistory: async (input) => {
+              brokenLinkRequests.push({
+                ...(input.fromIndex !== undefined ? { fromIndex: input.fromIndex } : {}),
+                ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+              });
+              if (input.cursor === 'broken-link-page-2') {
+                return {
+                  workspaceId: 'workspace',
+                  genesisHash: genesisHex,
+                  checkpoint: {
+                    headHash: hex(fixture.current.head.toBytes()),
+                    length: fixture.records.length,
+                  },
+                  recordsHex: fixture.records.slice(1).map((r) => hex(r)),
+                  startIndex: 1,
+                  position: String(fixture.records.length),
+                  nextCursor: null,
+                };
+              }
+              return {
+                workspaceId: 'workspace',
+                genesisHash: genesisHex,
+                checkpoint: {
+                  headHash: hex(fixture.current.head.toBytes()),
+                  length: fixture.records.length,
+                },
+                recordsHex: fixture.records.map((r) => hex(r)),
+                startIndex: 0,
+                position: String(fixture.records.length),
+                nextCursor: null,
+              };
+            },
+          });
+          expect(yield* brokenLinkBackfill(0)).toBeNull();
+          expect(
+            journal().readBackfillProgress({
+              workspaceId: 'workspace',
+              genesis: genesisHex,
+              targetPosition: 0,
+            })
+          ).toBeNull();
+          expect(yield* brokenLinkBackfill(0)).toEqual(hashRecordBytes(fixture.records[0]!));
+          expect(brokenLinkRequests).toEqual([{ cursor: 'broken-link-page-2' }, { fromIndex: 0 }]);
+
+          const freshCustody = yield* makeNodeE2eeCustody({
+            directory: join(directory, 'bootstrap-from-zero-custody'),
+            wrapper,
+          });
+          const freshRuntime = yield* makeCliE2eeRuntime({
+            directory: join(directory, 'bootstrap-from-zero-runtime'),
+            workspaceId: 'workspace',
+            custody: freshCustody,
+            device,
+            genesisRecord: fixture.records[0]!,
+            mailbox: {
+              read: () => Effect.succeed([]),
+              ack: () => Effect.void,
+            },
+          });
+          const bootstrapRequests: Array<{ fromIndex?: number; limit?: number }> = [];
+          const freshAuth = yield* makeCliE2eeExecutionAuthorization({
+            workspaceId: 'workspace',
+            credential: fixture.credential,
+            runtime: freshRuntime,
+            cloud: {
+              getHistory: async (input) => {
+                bootstrapRequests.push({
+                  ...(input.fromIndex !== undefined ? { fromIndex: input.fromIndex } : {}),
+                  ...(input.limit !== undefined ? { limit: input.limit } : {}),
+                });
+                return page(fixture.records, input.fromIndex ?? 0);
+              },
+            },
+          });
+          expect(
+            (yield* freshAuth.authorizeExecution(
+              'workspace',
+              hex(fixture.owner.publicKey.toBytes())
+            ))._tag
+          ).toBe('Authorized');
+          expect(bootstrapRequests[0]).toEqual({
+            fromIndex: 0,
+            limit: E2EE_HISTORY_MAX_PAGE_RECORDS,
+          });
+
+          const bigDir = join(directory, 'big-70-page');
+          yield* Effect.promise(() =>
+            import('node:fs/promises').then((fs) => fs.mkdir(bigDir, { recursive: true }))
+          );
+          const big = yield* executionFixture(bigDir, 66);
+          expect(big.fixture.records.length).toBeGreaterThan(64);
+          expect(big.fixture.records.length).toBeLessThanOrEqual(E2EE_HISTORY_MAX_PAGE_RECORDS);
+          big.io.respond = async () => page(big.fixture.records, 0, big.fixture.records.length);
+          expect((yield* big.gate.authorizeExecution('workspace', big.fixture.sender))._tag).toBe(
+            'Authorized'
+          );
 
           const memberCustody = yield* makeNodeE2eeCustody({
             directory: join(directory, 'non-owner-sharing'),

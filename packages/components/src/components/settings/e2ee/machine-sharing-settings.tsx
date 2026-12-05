@@ -247,6 +247,7 @@ export function MachineForkConflictBanner({
     'requestMachineListForkConflicts' | 'resolveMachinePendingForkConflicts'
   > | null;
 }) {
+  const [targetMachineDeviceId, setTargetMachineDeviceId] = useState<string>('');
   const [conflicts, setConflicts] = useState<readonly ForkConflictItem[]>([]);
   const [resolving, setResolving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -259,6 +260,7 @@ export function MachineForkConflictBanner({
         'type' in response.result &&
         response.result.type === 'machine/list-fork-conflicts'
       ) {
+        setTargetMachineDeviceId(response.result.targetMachineDeviceId);
         setConflicts(response.result.conflicts);
         setError(null);
       }
@@ -274,11 +276,21 @@ export function MachineForkConflictBanner({
   if (conflicts.length === 0) return null;
 
   const handleResolve = async () => {
-    if (!workspaceRuntime?.resolveMachinePendingForkConflicts || resolving) return;
+    if (
+      !workspaceRuntime?.resolveMachinePendingForkConflicts ||
+      !targetMachineDeviceId ||
+      resolving
+    )
+      return;
     setResolving(true);
     setError(null);
+    const confirmedConflicts = [...conflicts];
+    const confirmedTargetDeviceId = targetMachineDeviceId;
     try {
-      const outcome = await workspaceRuntime.resolveMachinePendingForkConflicts(machineId);
+      const outcome = await workspaceRuntime.resolveMachinePendingForkConflicts(machineId, {
+        targetMachineDeviceIdHex: confirmedTargetDeviceId,
+        conflicts: confirmedConflicts,
+      });
       if (outcome.resumed || outcome.pendingOwnerConflicts === 0) {
         setConflicts([]);
       } else {
