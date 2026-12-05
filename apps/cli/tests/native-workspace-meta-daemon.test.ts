@@ -8,6 +8,7 @@ import { createLocalCloudPort } from '@lody/platform';
 import {
   createLoroStreamUrl,
   type SessionHistory,
+  getCodeCollabFileIndexFlockDocId,
   getMachineFlockDocId,
   getScheduleRegistryFlockDocId,
   getSessionRoomId,
@@ -17,6 +18,7 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import { createHistoryWriter } from '@lody/shared/history-writer';
+import { getTodayDocId, openTodayOutline, type TodayDate } from '@lody/shared';
 import {
   attachNativeEncryptedWorkspace,
   NATIVE_CONTENT_REMOTE_ID,
@@ -47,6 +49,13 @@ import {
 } from '@lody/shared/node/native-docs';
 import { createRemoteHistoryCommands } from '@lody/shared/session-data';
 import { connectEngine } from '@loro-dev/loro-repo-client/node';
+import { Flock } from '@loro-dev/flock-wasm';
+import { commitFlockPayloads } from '@lody/shared/node/native-flock-docs';
+import {
+  nativeShortcutHandoffDir,
+  readNativeShortcutHandoff,
+  recordNativeShortcutRoom,
+} from '@lody/shared/node/native-shortcut-handoff';
 import { bindTestPresenceApplication } from './presence-application-fixture';
 import {
   applyLocalPlatformEnv,
@@ -246,6 +255,7 @@ describe('native Workspace Meta in the CLI daemon', () => {
       getWorkspaceFlockDocId(wsId),
       getMachineFlockDocId(wsId, 'local-machine' as MachineId),
       getScheduleRegistryFlockDocId(wsId),
+      getCodeCollabFileIndexFlockDocId(wsId, 'collab-session' as SessionId),
     ];
     const rows = async (manager: LoroDocumentManager, key: string[]) =>
       Promise.all(ownedIds.map(async (id) => (await manager.repo.openFlockDoc(id)).flock.get(key)));
@@ -277,6 +287,24 @@ describe('native Workspace Meta in the CLI daemon', () => {
       await manager.repo.persistDocNow(sessionDoc, doc);
     };
     await appendTurn(legacy.manager, 'legacy-turn');
+    const todayPage = getTodayDocId(identity.userId, '2026-12-05' as TodayDate);
+    const todayLines = async (manager: LoroDocumentManager) =>
+      openTodayOutline((await manager.repo.openPersistedDoc(todayPage)).doc)
+        .getAllNodes()
+        .map((node) => node.text);
+    const addTodayLine = async (manager: LoroDocumentManager, line: string) => {
+      const { doc } = await manager.repo.openPersistedDoc(todayPage);
+      const outline = openTodayOutline(doc);
+      const last = outline.getAllNodes().at(-1);
+      if (!last) outline.insertFirst(line);
+      else {
+        outline.split(last.id, last.text.length);
+        outline.getText(outline.getAllNodes().at(-1)!.id)!.insert(0, line);
+        doc.commit();
+      }
+      await manager.repo.persistDocNow(todayPage, doc);
+    };
+    await addTodayLine(legacy.manager, 'legacy-line');
     await legacy.manager.repo.deleteDoc(getSessionRoomId(removed));
     await legacy.close();
 
@@ -303,12 +331,25 @@ describe('native Workspace Meta in the CLI daemon', () => {
       await putRow(daemon.manager, ['mcpServer', 'native'], { name: 'native' });
       expect(await turns(daemon.manager)).toEqual(['legacy-turn']);
       await appendTurn(daemon.manager, 'native-turn');
+      expect(await todayLines(daemon.manager)).toEqual(['legacy-line']);
+      await addTodayLine(daemon.manager, 'native-line');
+      const fileIndexId = ownedIds.at(-1)!;
+      expect(await daemon.manager.repo.getDocMeta(fileIndexId)).toBeUndefined();
+      const registered = (await daemon.manager.repo.listFlockDoc()).find(
+        (row) => row.flockDocId === fileIndexId
+      );
+      expect(registered?.expiresAtMs).toBeGreaterThan(Date.now());
       const created = (await daemon.manager.repo.openFlockDoc(newMachineId)).flock;
       created.put(['machine'], 'new');
       await daemon.manager.repo.persistFlockDocNow(newMachineId, created);
     } finally {
       await daemon.close();
     }
+    const shortcutLedger = {
+      kind: 'flock' as const,
+      id: `shortcut-local:${encodeURIComponent(wsId)}:${encodeURIComponent(identity.userId)}`,
+    };
+    const shortcutBody = { kind: 'loro_doc' as const, id: `${wsId}:shortcut:sc-1` };
     const restarted = await open(workspace, identity.userId);
     const patchedDoc = getSessionRoomId('patched-only' as SessionId);
     let nativeOnly: string;
@@ -331,6 +372,21 @@ describe('native Workspace Meta in the CLI daemon', () => {
         version: 0,
         entries: {},
       }));
+      const ledgerRows = new Flock('desktop');
+      ledgerRows.put(['shortcut', 'sc-1'], 'unpublished');
+      await connection.client.createRoom(wsId, shortcutLedger, 'plaintext');
+      await commitFlockPayloads(connection.client, wsId, shortcutLedger.id, [
+        new TextEncoder().encode(JSON.stringify(ledgerRows.exportJson())),
+      ]);
+      const body = new LoroDoc();
+      body.getMap('revisions').set('rev-1', { parents: [] });
+      body.commit();
+      await createDocRoom(connection.client, wsId, shortcutBody.id);
+      await commitDocUpdates(connection.client, wsId, shortcutBody.id, [
+        body.export({ mode: 'update' }),
+      ]);
+      for (const room of [shortcutLedger, shortcutBody])
+        await recordNativeShortcutRoom(connection.client, wsId, room);
     } finally {
       await restarted.close();
     }
@@ -357,6 +413,7 @@ describe('native Workspace Meta in the CLI daemon', () => {
       await legacyAgain.manager.repo.upsertDocMeta(getSessionRoomId(kept), { title: 'offline' });
       await putRow(legacyAgain.manager, ['mcpServer', 'offline'], { name: 'offline' });
       expect(await turns(legacyAgain.manager)).toEqual(['legacy-turn', 'native-turn']);
+      expect(await todayLines(legacyAgain.manager)).toEqual(['legacy-line', 'native-line']);
       expect(
         (await legacyAgain.manager.repo.openPersistedDoc(patchedDoc)).doc
           .getList('history')
@@ -374,6 +431,17 @@ describe('native Workspace Meta in the CLI daemon', () => {
         await checked.close();
       }
       await appendTurn(legacyAgain.manager, 'offline-turn');
+      const handoff = await readNativeShortcutHandoff(
+        nativeShortcutHandoffDir('local'),
+        wsId,
+        identity.userId
+      );
+      const ledgerFile = handoff?.flocks.find((room) => room.id === shortcutLedger.id)?.file;
+      expect(ledgerFile && Flock.fromFile(ledgerFile).get(['shortcut', 'sc-1'])).toBe(
+        'unpublished'
+      );
+      expect(handoff?.docs.map((doc) => doc.id)).toEqual([shortcutBody.id]);
+      expect(await legacyAgain.manager.repo.getDocMeta(shortcutBody.id)).toBeUndefined();
     } finally {
       await legacyAgain.close();
     }

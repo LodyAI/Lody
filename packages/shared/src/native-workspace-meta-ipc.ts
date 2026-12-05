@@ -9,6 +9,12 @@ import type { WorkspaceId } from './ids';
 import { getWorkspaceFlockDocId } from './workspace-flock';
 import { getScheduleRegistryFlockDocId } from './schedule-registry';
 import { MACHINE_FLOCK_DOC_STREAM_SEGMENT } from './machine-flock';
+import { parseCodeCollabFileIndexFlockDocId } from './loro-streams-routing';
+import { parseTodayDocId } from './today-types';
+import {
+  LOCAL_SHORTCUT_LEDGER_PREFIX,
+  LOCAL_SHORTCUT_WORKING_DOC_PREFIX,
+} from './prompt-shortcuts/access';
 
 /** Fixed named Flock documents the native mode owns in a workspace. */
 export const nativeFlockDocIds = (workspaceId: string): string[] => [
@@ -16,17 +22,63 @@ export const nativeFlockDocIds = (workspaceId: string): string[] => [
   getScheduleRegistryFlockDocId(workspaceId as WorkspaceId),
 ];
 
-/** Every owned named Flock document: the fixed ones plus each machine's Flock. */
+const hasPrefix = (docId: string, prefix: string) =>
+  docId.startsWith(prefix) && docId.length > prefix.length;
+
+/**
+ * Prompt Shortcut Flock rooms of a workspace: the shared index and each member's
+ * device-local outbox ledger (specs/native-engine-cloud-e2ee.md, section 9).
+ */
+export const isNativeShortcutFlockDocId = (workspaceId: string, flockDocId: string): boolean =>
+  flockDocId === `${encodeURIComponent(workspaceId)}:shortcut-index` ||
+  hasPrefix(flockDocId, shortcutLedgerPrefix(workspaceId));
+const shortcutLedgerPrefix = (workspaceId: string) =>
+  `${LOCAL_SHORTCUT_LEDGER_PREFIX}${encodeURIComponent(workspaceId)}:`;
+/** The member a Shortcut ledger belongs to; undefined for any other room. */
+export const shortcutLedgerUserId = (workspaceId: string, flockDocId: string) => {
+  if (!hasPrefix(flockDocId, shortcutLedgerPrefix(workspaceId))) return undefined;
+  try {
+    return decodeURIComponent(flockDocId.slice(shortcutLedgerPrefix(workspaceId).length));
+  } catch {
+    return undefined;
+  }
+};
+const SHORTCUT_BODY_DOC_ID = /^[^:]+:shortcut:[^:]+$/;
+/** Prompt Shortcut documents: shared bodies and device-local working copies. */
+export const isNativeShortcutDocId = (docId: string): boolean =>
+  SHORTCUT_BODY_DOC_ID.test(docId) || hasPrefix(docId, LOCAL_SHORTCUT_WORKING_DOC_PREFIX);
+/** Rooms that never reach a remote (the SDK route table skips them). */
+export const NATIVE_LOCAL_ONLY_DOC_PREFIXES = [LOCAL_SHORTCUT_WORKING_DOC_PREFIX] as const;
+export const NATIVE_LOCAL_ONLY_FLOCK_PREFIXES = [LOCAL_SHORTCUT_LEDGER_PREFIX] as const;
+/** Shared Shortcut rooms: a write needs the workspace write role. */
+export const isNativeSharedShortcutRoom = (room: { kind: string; id: string }) =>
+  room.kind === 'flock'
+    ? room.id.endsWith(':shortcut-index')
+    : room.kind === 'loro_doc' && SHORTCUT_BODY_DOC_ID.test(room.id);
+
+/**
+ * A Session's Code Collab file index or its signal (`<ws>:fi:<session>`,
+ * `<ws>:fis:<session>`): written by the daemon, read by renderers through main
+ * without a replica (specs/native-engine-cloud-e2ee.md, section 9).
+ */
+export const isNativeFileIndexFlockDocId = (workspaceId: string, flockDocId: string): boolean =>
+  parseCodeCollabFileIndexFlockDocId(flockDocId)?.workspaceId === workspaceId;
+/** The Session document whose read rules govern a file index room, or undefined. */
+export const fileIndexSessionDocId = (workspaceId: string, flockDocId: string) => {
+  const index = parseCodeCollabFileIndexFlockDocId(flockDocId);
+  return index?.workspaceId === workspaceId ? `session-${index.sessionId}` : undefined;
+};
+
+/** Every owned named Flock document: the fixed ones, machine Flocks, Shortcut and file index rooms. */
 export const isNativeFlockDocId = (workspaceId: string, flockDocId: string): boolean => {
   const machinePrefix = `${workspaceId}:${MACHINE_FLOCK_DOC_STREAM_SEGMENT}:`;
   return (
     nativeFlockDocIds(workspaceId).includes(flockDocId) ||
-    (flockDocId.startsWith(machinePrefix) && flockDocId.length > machinePrefix.length)
+    (flockDocId.startsWith(machinePrefix) && flockDocId.length > machinePrefix.length) ||
+    isNativeShortcutFlockDocId(workspaceId, flockDocId) ||
+    isNativeFileIndexFlockDocId(workspaceId, flockDocId)
   );
 };
-
-const hasPrefix = (docId: string, prefix: string) =>
-  docId.startsWith(prefix) && docId.length > prefix.length;
 /**
  * Session documents (`session-*`): read and patched remotely, never held by a
  * renderer. Legacy `session-comment-*` documents are not Sessions and stay legacy.
@@ -38,15 +90,28 @@ export const isNativeScheduleDocId = (docId: string): boolean => hasPrefix(docId
 /** Preview comment documents (`preview-comment-*`): renderer-only, small, kept as replicas. */
 export const isNativePreviewCommentDocId = (docId: string): boolean =>
   hasPrefix(docId, 'preview-comment-');
+/**
+ * Today pages (`today-<user>-<date>`): renderer replicas, so the editor keeps its
+ * Loro document, cursor and undo. An encrypted workspace hands them to the
+ * engine only while it can route them to `<ws>:td:<user>:<date>` (`route_tail`).
+ */
+export const isNativeTodayDocId = (docId: string): boolean => parseTodayDocId(docId) !== null;
 /** Loro documents the native mode owns. */
 export const isNativeDocId = (docId: string): boolean =>
-  isNativeSessionDocId(docId) || isNativeScheduleDocId(docId) || isNativePreviewCommentDocId(docId);
+  isNativeSessionDocId(docId) ||
+  isNativeScheduleDocId(docId) ||
+  isNativePreviewCommentDocId(docId) ||
+  isNativeShortcutDocId(docId) ||
+  isNativeTodayDocId(docId);
 /**
  * Owned documents a renderer may hold as a replica and commit raw Loro updates to.
  * Sessions are never among them: their only renderer write is a checked patch.
  */
 export const isNativeReplicaDocId = (docId: string): boolean =>
-  isNativeScheduleDocId(docId) || isNativePreviewCommentDocId(docId);
+  isNativeScheduleDocId(docId) ||
+  isNativePreviewCommentDocId(docId) ||
+  isNativeShortcutDocId(docId) ||
+  isNativeTodayDocId(docId);
 
 /** Owned ids among a legacy replica's documents, plus the fixed ones. */
 export const ownedLegacyFlockDocIds = (workspaceId: string, stored: readonly string[]) => [
@@ -158,6 +223,32 @@ export const NativeMetaImportSchema = Workspace.extend({
       entries: z.record(z.string(), z.object({ c: z.string(), d: z.unknown().optional() })),
     })
     .passthrough(),
+}).strict();
+
+/** A window's key-state view of one Code Collab file index room. No replica. */
+export const NativeFileIndexObserveSchema = Workspace.extend({
+  flockDocId: Id,
+  observationId: Observation,
+}).strict();
+export type NativeFileIndexEvent = {
+  observationId: string;
+  event:
+    | { kind: 'snapshot' | 'changes'; entries: { key: unknown[]; value?: unknown; deleted: boolean }[] }
+    | { kind: 'invalidated' };
+};
+export const NATIVE_FILE_INDEX_CHANNEL = 'nativeWorkspaceMeta.fileIndex' as const;
+
+/** A bounded pull of one Prompt Shortcut room from the workspace's remote. */
+export const NativeShortcutSyncSchema = Workspace.extend({
+  room: z.discriminatedUnion('kind', [
+    z.object({ kind: z.literal('flock'), id: Id }).strict(),
+    z.object({ kind: z.literal('loro_doc'), id: Id.refine(isNativeShortcutDocId) }).strict(),
+  ]),
+}).strict();
+/** This window's member's write-back handoff file, read or acknowledged after its merge. */
+export const NativeShortcutHandoffReadSchema = Workspace.strict();
+export const NativeShortcutHandoffAckSchema = Workspace.extend({
+  digest: z.string().regex(/^[0-9a-f]{64}$/),
 }).strict();
 
 export type NativeMetaCommand = ExternalMetadataCommand<JsonObject>;

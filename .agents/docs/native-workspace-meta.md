@@ -159,7 +159,8 @@ merges idempotently.
 
 The workspace catalog (`<ws>:wf:workspace`), every machine Flock
 (`<ws>:mf:<machine>`) and the schedule registry (`<ws>:sr`) are owned natively by
-the same switch (`isNativeFlockDocId`). Its consumers keep using `repo.openFlockDoc` and the in-memory wasm
+the same switch (`isNativeFlockDocId`), which also covers the
+[Prompt Shortcut](#prompt-shortcuts) and [Code Collab file index](#code-collab-file-index) rooms. Its consumers keep using `repo.openFlockDoc` and the in-memory wasm
 Flock: the repo is given loro-repo's external Flock owner
 ([`native-flock-docs.ts`](../../packages/shared/src/node/native-flock-docs.ts)), so the
 replica is loaded from the native room's raw export, receives changes with clocks,
@@ -372,6 +373,126 @@ native Workspace Meta already holds, and current agent configurations live in th
 natively owned Machine Flock. Nothing opens their bodies, so they need no document
 owner. Legacy `session-comment-*` documents are not Sessions and stay on the
 legacy store.
+
+## Prompt Shortcuts
+
+The owner moved Prompt Shortcuts to the engine on 2026-12-05
+([Spec section 9](../../specs/native-engine-cloud-e2ee.md)). Their rooms keep
+their legacy ids and streams:
+
+| Room | Kind | Remote |
+| --- | --- | --- |
+| `<ws>:shortcut-index` | Flock | its stream, encrypted in an encrypted workspace |
+| `<ws>:shortcut:<body>` | Loro document | its stream |
+| `shortcut-local:<ws>:<user>` (outbox ledger) | Flock | never: a skip route |
+| `shortcut-working:<id>` (working copy) | Loro document | never: a skip route |
+
+`isNativeShortcutFlockDocId` and `isNativeShortcutDocId` add them to the owned
+ids. With the switch on, `PromptShortcutProvider` runs the same
+`LocalShortcutStore` and `PromptShortcutRuntime` over a repo whose every room is
+an engine replica through main (`lib/prompt-shortcut-native.ts`); it opens no
+IndexedDB and no Streams connection. The runtime's remote is the engine: an open
+room is live, `sync` is a bounded pull (`syncShortcutRoom`) so a save builds on
+the revisions the remote holds, and a save counts as published once the engine
+has committed it, because the engine owns the upload. Local workspaces keep no
+remote, as before.
+
+Main checks every request (`authorizeNativeShortcutRoom`): a ledger is only its
+own member's, and in an encrypted workspace the index and bodies are written
+only with the write role, so a Guest's commit is refused even if the renderer
+allowed it. Every room a window opens or writes is recorded in the migrations
+room, because the engine has no room listing and write-back needs the list.
+
+**Migration.** The member's legacy IndexedDB store, when it exists, is replayed
+through main as ordinary writes (`replayLegacyShortcutStore`, the
+`native-legacy-backlog` replay with Shortcut ports). The store keeps no
+confirmed version the engine could trust, so everything is replayed; an
+operation the engine already holds merges as a no-op. Progress is the engine's
+and a write-back resets it, and a window on the legacy path marks the store
+used, so edits made while the switch was off are replayed again. An encrypted
+workspace's unpublished edits arrive this way too: they are in the replayed
+ledger, and the runtime publishes them from the engine.
+
+**Write-back.** The legacy store is a renderer's, so the daemon cannot write it.
+On write-back the daemon writes one handoff per member that has a ledger,
+`<data dir>/native-repo/shortcut-handoff/<sha256(workspace \0 user)[0..40]>.json`:
+
+```json
+{ "v": 1, "workspaceId": "…", "userId": "…",
+  "flocks": [{ "id": "…", "file": "<base64 Flock file>" }],
+  "docs": [{ "id": "…", "snapshot": "<base64 Loro snapshot>" }] }
+```
+
+It holds the shared index and bodies, every working copy and that member's
+ledger. Only the daemon writes it, atomically (temporary file and rename) with
+owner-only permissions. With the switch off, `PromptShortcutProvider` asks main
+for its member's file (`readShortcutHandoff`, a file read that starts no
+engine), merges it into the store before the ledger opens, then asks main to
+remove it (`ackShortcutHandoff`), which happens only if the file's SHA-256 still
+matches what was read. Flock and Loro imports are idempotent, so a crash before
+the removal merges the same file again and creates no Shortcut twice. An
+encrypted workspace writes back when Shortcut rooms are recorded even with
+nothing pending upload, because the ledger never uploads.
+
+## Code Collab file index
+
+A Session's file index `<ws>:fi:<session>` and its signal `<ws>:fis:<session>`
+are owned by the same switch (`isNativeFileIndexFlockDocId`), as the owner decided
+on 2026-12-05 ([Spec section 9](../../specs/native-engine-cloud-e2ee.md)).
+
+- **Daemon writes.** The daemon publishes through `repo.openFlockDoc` as before.
+  Its replica (at most the file index budget) commits to the engine room through
+  the external Flock owner.
+- **Renderer reads without a replica.** A renderer never opens or commits these
+  rooms as Flock replicas; main refuses both. It reads through
+  `observeFileIndex`: main pulls the room once, bounded, and sends its rows and
+  then changed rows (`observeNativeFlockRows`). The renderer keeps only the
+  projection (`lib/code-collab-file-index-native.ts`) and builds it with the
+  same functions as the legacy reader.
+- **Encrypted workspaces.** The room follows its Session's read rules.
+- **Catalogues.** The rooms never enter the document catalogue (`e`/`m`). The
+  repo still registers them in the Flock registry with `expiresAt`, as the legacy
+  path and Web do, because the daemon passes the same `flockDocRetentionMs`.
+- **Retention.** The streams keep their 180-day `Stream-TTL` from the route
+  table. Locally, the engine's room expiry (`setRoomExpiry`, capability
+  `room_expiry`) is set once per room per process on the daemon's first commit,
+  with the same TTL:
+  - the room expires 180 days after its last change;
+  - a room with rows still to upload never expires;
+  - an engine without the capability keeps the room, as before.
+- **Migration and write-back** are those of every owned named Flock: the CLI
+  imports each one in its legacy inventory, and write-back merges each one the
+  Flock registry lists.
+
+## Today pages
+
+Today pages (`today-<user>-<date>`, stream `<ws>:td:<user>:<date>`) are engine
+replicas in the renderer, as the owner decided on 2026-12-05
+([Spec section 9](../../specs/native-engine-cloud-e2ee.md)).
+
+- **Editing stays in the renderer.** Lexical, the LoroText binding, the cursor
+  and the `UndoManager` keep working on the page's Loro document. The engine
+  delivers remote changes as imports, so undo and redo cover only this device's
+  edits, as before. Local commits reach the engine on loro-repo's persistence
+  path.
+- **Opening a page.** A page's room is created locally when a page is opened, but
+  nothing uploads until there is content. Joining is immediate, because the
+  engine already pulled the room when it was opened.
+- **Routing.** The room keeps its document id, so the encrypted AAD is
+  unchanged. Its stream needs the SDK route rule with a fixed-length tail
+  (`route_tail`), because `{rest}` cannot turn the dash between user and date
+  into `:`. An encrypted workspace's engine owns Today pages only while it
+  advertises `route_tail` (`ownsTodayPages`). Until then they stay on the legacy
+  path everywhere: in the renderer's owner, its backlog replay, main's admission
+  and the CLI's import. So an engine never uploads a page to a wrong stream.
+  Local workspaces have no remote and always use the engine.
+- **Access.** In an encrypted workspace a write needs the write role. Every
+  member reads every member's page, as on the legacy path.
+- **Migration.** The CLI imports every Today page in its legacy store when native
+  mode starts, as for Preview comments. A renderer imports its own replica of a
+  page on first open. Encrypted unconfirmed edits are replayed through main.
+  Write-back is that of every owned document. Web and mobile keep the legacy path
+  and read the same bytes.
 
 ## Workspace Meta
 
@@ -708,6 +829,12 @@ enforces submitter = signer.
 | —        | Cloud replication of native rooms (needs remote Meta design)                                          | separate proposal     |
 
 ## Performance
+
+**Today page open** (300 lines, `LODY_NATIVE_META_BENCH=1`, Linux x64, 200
+samples): engine replica p50 7.1 ms, p95 21.5 ms; legacy store p50 8.1 ms,
+p95 36.6 ms. The legacy side is loro-repo's filesystem storage, not IndexedDB.
+The engine side opens over a second connection without Electron main's IPC hop,
+which adds one structured clone of the page's bytes.
 
 Linux x64, Node 26.13.1, release engine from loro-repo `0fa4fb92` (identical
 to the build measured before #306/#307 merged). One host process; the daemon-side repo and a second

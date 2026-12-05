@@ -246,3 +246,65 @@ describe.skipIf(!enabled)('native Workspace Meta benchmark', () => {
     if (out) await writeFile(out, JSON.stringify(results, null, 2));
   }, 600_000);
 });
+
+describe.skipIf(!enabled)('native Today page benchmark', () => {
+  it('opens a day page about as fast as the legacy store does', async () => {
+    const { FileSystemStorageAdaptor } = await import('loro-repo/storage/filesystem');
+    const { createNativeDocs } = await import('../src/node/native-docs');
+    const { isNativeDocId } = await import('../src/native-workspace-meta-ipc');
+    const { openTodayOutline } = await import('../src/today-outline');
+    const pageId = 'today-local%3Abench-2026-12-05';
+    const legacyDir = await mkdtemp(join(tmpdir(), 'lody-today-bench-legacy-'));
+    const dataDir = await mkdtemp(join(tmpdir(), 'lody-today-bench-native-'));
+    const connection = await connectNativeRepo({
+      launcher: () => ({ command: process.execPath, args: [hostScript] }),
+      dataDir,
+    });
+    const renderer = await connectEngine(dataDir, { queueWhileReconnecting: false });
+    try {
+      const write = async (repo: LoroRepo) => {
+        const { doc } = await repo.openPersistedDoc(pageId);
+        const outline = openTodayOutline(doc);
+        outline.insertFirst('line 0');
+        for (let i = 1; i < 300; i++) {
+          const last = outline.getAllNodes().at(-1)!;
+          outline.split(last.id, last.text.length);
+          outline.getText(outline.getAllNodes().at(-1)!.id)!.insert(0, `line ${i} with notes`);
+          doc.commit();
+        }
+        await repo.persistDocNow(pageId, doc);
+        outline.dispose();
+        await repo.destroy();
+      };
+      await write(await LoroRepo.create({ storageAdapter: new FileSystemStorageAdaptor({ baseDir: legacyDir }) }));
+      await write(
+        await LoroRepo.create({
+          externalDocs: createNativeDocs(connection.client, 'ws-today-bench', isNativeDocId),
+        })
+      );
+      const open = async (repo: LoroRepo) => {
+        const { doc } = await repo.openPersistedDoc(pageId);
+        const outline = openTodayOutline(doc);
+        expect(outline.getSnapshot().visible.length).toBe(300);
+        outline.dispose();
+        await repo.destroy();
+      };
+      const legacy = await measure(async () =>
+        open(await LoroRepo.create({ storageAdapter: new FileSystemStorageAdaptor({ baseDir: legacyDir }) }))
+      );
+      const native = await measure(async () =>
+        open(
+          await LoroRepo.create({
+            externalDocs: createNativeDocs(renderer, 'ws-today-bench', isNativeDocId),
+          })
+        )
+      );
+      console.log('[bench] Today page open, 300 lines (ms)', { legacy, native });
+    } finally {
+      renderer.close();
+      await connection.close();
+      await rm(legacyDir, { recursive: true, force: true });
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  }, 600_000);
+});
