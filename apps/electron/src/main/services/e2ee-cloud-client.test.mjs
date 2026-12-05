@@ -2049,4 +2049,108 @@ void test('joinSource reads positional history and streams checkpoint snapshots 
   )
   assert.equal(switchedTokenCalls, 0)
   assert.equal(switchedFetchCalls, 0)
+
+  let cachedHistoryFetches = 0
+  let cachedAccountActive = true
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const cachedCloud = yield* build(
+          async () => {
+            cachedHistoryFetches++
+            return response({
+              workspaceId: 'workspace',
+              genesisHash: genesisHex,
+              checkpoint: { length: 130, headHash: '22'.repeat(32) },
+              startIndex: 129,
+              recordsHex: ['aabb'],
+              position: 'p1:workspace:130:next',
+              nextCursor: null
+            })
+          },
+          {
+            now: () => 1_000_000,
+            convexToken: async () => ({ data: { token: jwtExpiringAt(1_000 + 600, 1) } }),
+            accountActive: () => cachedAccountActive
+          }
+        )
+        const cachedJoin = cachedCloud.joinSource('workspace', genesis, {
+          credential: 'old-account-device-credential'
+        })
+        const firstPage = yield* cachedJoin.readRecords(129, 1)
+        assert.equal(firstPage.records.length, 1)
+        cachedAccountActive = false
+        const afterSwitch = yield* Effect.result(cachedJoin.readRecords(129, 1))
+        assert.equal(Result.isFailure(afterSwitch), true)
+      })
+    )
+  )
+  assert.equal(cachedHistoryFetches, 1)
+
+  let retryHistoryFetches = 0
+  let retryAccountActive = true
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const retryCloud = yield* build(
+          async () => {
+            retryHistoryFetches++
+            return new Response('gateway blip', { status: 503 })
+          },
+          {
+            now: () => 1_000_000,
+            convexToken: async () => ({ data: { token: jwtExpiringAt(1_000 + 600, 1) } }),
+            accountActive: () => retryAccountActive,
+            retryDelay: async () => {
+              retryAccountActive = false
+            }
+          }
+        )
+        const retryJoin = retryCloud.joinSource('workspace', genesis, {
+          credential: 'old-account-device-credential'
+        })
+        const retryOutcome = yield* Effect.result(retryJoin.readRecords(129, 1))
+        assert.equal(Result.isFailure(retryOutcome), true)
+      })
+    )
+  )
+  assert.equal(retryHistoryFetches, 1)
+
+  let tokenSignalAborted = false
+  let tokenEntered
+  const tokenWait = new Promise((resolve) => {
+    tokenEntered = resolve
+  })
+  const tokenAbort = new AbortController()
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const tokenCloud = yield* build(async () => new Response('', { status: 500 }), {
+          snapshotRoutes: {
+            origin: 'https://synthetic.convex.site',
+            sessionToken: async (sig) => {
+              tokenEntered()
+              return await new Promise((_resolve, reject) => {
+                sig?.addEventListener(
+                  'abort',
+                  () => {
+                    tokenSignalAborted = true
+                    reject(new DOMException('Aborted', 'AbortError'))
+                  },
+                  { once: true }
+                )
+              })
+            }
+          }
+        })
+        const tokenJoin = tokenCloud.joinSource('workspace', genesis, undefined, tokenAbort.signal)
+        const pending = Effect.runPromise(Effect.result(tokenJoin.readSnapshot(stateDigest, 4096)))
+        yield* Effect.promise(() => tokenWait)
+        tokenAbort.abort()
+        const outcome = yield* Effect.promise(() => pending)
+        assert.equal(Result.isFailure(outcome), true)
+      })
+    )
+  )
+  assert.equal(tokenSignalAborted, true)
 })

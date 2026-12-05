@@ -893,6 +893,63 @@ void test('offline identity survives CLI cookie bootstrap and matches the signed
   assert.equal(restarted.getCachedSessionIdentity().userId, 'acc1')
 })
 
+void test('getSessionToken forwards AbortSignal to authClient.getSession and aborts without falling back', async () => {
+  const storage = new Map()
+  const offlineAuthIdentity = makeOfflineAuthIdentityCache({
+    get: (key) => storage.get(key),
+    set: (key, value) => storage.set(key, value),
+    delete: (key) => storage.delete(key)
+  })
+  let authRequestAborted = false
+  let sessionEntered
+  const entered = new Promise((resolve) => {
+    sessionEntered = resolve
+  })
+  const { AuthService } = await load(
+    './auth-service.ts',
+    {
+      electron: { app: {}, safeStorage: {}, shell: {} },
+      '../auth': {
+        offlineAuthIdentity,
+        authClient: {
+          getCookie: () => 'better-auth.session_token=fallback-cookie-token',
+          getSession: async (options) => {
+            sessionEntered()
+            const sig = options?.fetchOptions?.signal
+            return await new Promise((_resolve, reject) => {
+              sig?.addEventListener(
+                'abort',
+                () => {
+                  authRequestAborted = true
+                  reject(new DOMException('Aborted', 'AbortError'))
+                },
+                { once: true }
+              )
+            })
+          },
+          signOut: async () => {}
+        }
+      },
+      '../posthog-error-reporting': {},
+      './desktop-login': {
+        DesktopLogin: class {
+          cancel() {}
+        }
+      },
+      '../platform': { desktopInstallationProfile: { releaseChannel: 'stable' } },
+      '@lody/shared/electron-ipc': {}
+    },
+    { warn: () => {} }
+  )
+  const service = new AuthService()
+  const controller = new AbortController()
+  const pending = service.getSessionToken(undefined, controller.signal)
+  await entered
+  controller.abort()
+  await assert.rejects(pending)
+  assert.equal(authRequestAborted, true)
+})
+
 void test('a masked host failure logs only its short code', async () => {
   const { api, warnings } = await account()
   await assert.rejects(
