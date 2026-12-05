@@ -24,4 +24,38 @@ describe('isAlreadyRunningOutcome', () => {
   it('returns false for exit code 1 without matching message', () => {
     expect(isAlreadyRunningOutcome({ code: 1, stdout: 'some error', stderr: '' })).toBe(false);
   });
+
+  it('does not misclassify ordinary crashes whose logs mention unrelated "already running" text', () => {
+    expect(
+      isAlreadyRunningOutcome({
+        code: 1,
+        stdout: '',
+        stderr: 'Error: Codex authentication is already running',
+      })
+    ).toBe(false);
+    expect(
+      isAlreadyRunningOutcome({
+        code: 1,
+        stdout: 'claude history sync is already running for this local project',
+        stderr: '',
+      })
+    ).toBe(false);
+  });
+
+  it('returns true for local IPC lock or socket conflicts with exit code 1', () => {
+    expect(
+      isAlreadyRunningOutcome({
+        code: 1,
+        stdout: '',
+        stderr: 'Error: local_ipc_lock_in_use:/tmp/lody/run/daemon.lock',
+      })
+    ).toBe(true);
+    expect(
+      isAlreadyRunningOutcome({
+        code: 1,
+        stdout: '',
+        stderr: 'Error: local_ipc_socket_in_use:/tmp/lody/run/lody-probe.sock',
+      })
+    ).toBe(true);
+  });
 });

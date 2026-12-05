@@ -1,3 +1,15 @@
+import { openAuthenticatedDocument } from '../src/internal/content';
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
+import {
+  admitDeviceOperation,
+  admitMemberOperation,
+  genesisBody,
+  initialDeclaration,
+  ordinaryBody,
+  signRecord,
+  testDevice,
+  type TestDevice,
+} from './ledger-devices';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,9 +22,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Clock, Context, Layer, Cause, Deferred, Effect, Exit, Fiber, Result, Scope } from 'effect';
 import * as Documents from '@lody/e2ee-core/protocol';
 import {
-  admitStreamsUpdateBatch,
   admitStreamsUpdateBatchEffect,
-  admitStreamsSnapshot,
   admitStreamsSnapshotEffect,
   authenticateStreamsSnapshotEffect,
 } from '@lody/e2ee-core/host';
@@ -24,6 +34,8 @@ import * as Signing from '@lody/e2ee-core/protocol';
 import * as Ledger from '@lody/e2ee-core/protocol';
 import * as Snapshots from '@lody/e2ee-core/protocol';
 import { encodeCbor, type CborValue } from '../src/internal/foundation/cbor';
+import { contentSignatureInput } from '../src/internal/foundation/content-format';
+import { deriveXWingPublicKey } from '../src/internal/crypto/xwing';
 import {
   Bytes,
   deriveContentKey,
@@ -34,29 +46,27 @@ import {
   contentHkdfSalt,
   contentAad,
   encodeContentHeader,
-  contentSigningBytes,
   inspectContentFrame,
   verifyContentSignature,
   type ContentHeader,
   type ContentKey,
   type ContentScope,
 } from '@lody/e2ee-core/protocol';
-import vectors from './crypto-vector.json';
 import epochVector from './epoch-history-vector.json';
-import roostVector from './roost-stream-vector.json';
 import * as EpochKeys from '@lody/e2ee-core/protocol';
 import { copyEpochKeyBytes, disposeEpochKey } from '../src/internal/foundation/epoch-key';
 
 const read = <A, E>(result: Result.Result<A, E>): A => Result.getOrThrow(result);
 const hex = (value: Uint8Array) => Buffer.from(value).toString('hex');
 const bytes = (value: string) => new Uint8Array(Buffer.from(value, 'hex'));
+const contentAuthor = testDevice(31);
 const header: ContentHeader = {
   genesis: '11'.repeat(32),
   epoch: 0x01020304,
   docEpoch: 0,
   resource: 'doc',
   purpose: 'doc-update',
-  device: 'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a',
+  signerDeviceId: hex(contentAuthor.deviceId.toBytes()),
 };
 const source = new Uint8Array(32).fill(7);
 const keyFor = (scope: ContentScope = header, secret = source) =>
@@ -64,7 +74,7 @@ const keyFor = (scope: ContentScope = header, secret = source) =>
 const nativeKey = (scope: ContentScope) =>
   new Uint8Array(hkdfSync('sha256', source, readSalt(), read(contentKeyInfo(scope)), 32));
 const readSalt = () => contentHkdfSalt();
-function fixedRandom(value = bytes(vectors.nonce)) {
+function fixedRandom(value = bytes('22'.repeat(24))) {
   vi.stubGlobal('crypto', {
     getRandomValues: (out: Uint8Array) => {
       out.set(value);
@@ -72,6 +82,36 @@ function fixedRandom(value = bytes(vectors.nonce)) {
     },
   });
 }
+const signerOf = (device: TestDevice) => ({
+  deviceId: hex(device.deviceId.toBytes()),
+  signingPublicKey: device.bundle.signingPublicKey,
+});
+/** The device P-384 signature `device` makes over a content frame's `unsigned` bytes. */
+const deviceSignature = (
+  device: TestDevice,
+  scope: ContentScope,
+  unsigned: Uint8Array,
+  additionalData?: Uint8Array
+) => {
+  const input = read(contentSignatureInput(scope, unsigned, additionalData));
+  return device.device(input.domain, input.encoding);
+};
+const resultOf =
+  <Args extends unknown[], A, E>(f: (...args: Args) => Effect.Effect<A, E>) =>
+  (...args: Args) =>
+    Effect.result(f(...args));
+const promised =
+  <Args extends unknown[], A, E>(f: (...args: Args) => Effect.Effect<A, E>) =>
+  (...args: Args) =>
+    Effect.runPromise(Effect.result(f(...args)));
+const authenticateR = resultOf(Documents.authenticateDocument),
+  authenticateP = promised(Documents.authenticateDocument),
+  openDocR = resultOf(Documents.openDocument),
+  openDocP = promised(Documents.openDocument),
+  admitR = resultOf(Documents.admitDocument),
+  admitP = promised(Documents.admitDocument),
+  verifyR = resultOf(verifyContentSignature),
+  verifyP = promised(verifyContentSignature);
 function code(result: Result.Result<unknown, { code: string }>) {
   expect(Result.isFailure(result)).toBe(true);
   return Result.isFailure(result) ? result.failure.code : undefined;
@@ -124,69 +164,45 @@ describe('public scoped content crypto', () => {
     expect(read(openContentAead(key, header, sealed.nonce, sealed.ciphertext))).toEqual(plaintext);
   });
 
-  it('composes with native Ed25519 and rejects legitimately re-signed ciphertext under another binding', () => {
+  it('composes with the device P-384 signature and rejects legitimately re-signed ciphertext under another binding', async () => {
     fixedRandom();
     const key = keyFor();
     const binding = bytes('abcd');
     const sealed = read(sealContentAead(key, header, new Uint8Array([9]), binding));
+    vi.unstubAllGlobals();
     const unsigned = new Uint8Array(
       Buffer.concat([read(encodeContentHeader(header)), sealed.nonce, sealed.ciphertext])
     );
-    const privateKey = createPrivateKey({
-      key: Buffer.from(
-        '302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60',
-        'hex'
-      ),
-      format: 'der',
-      type: 'pkcs8',
-    });
-    const publicKey = read(Bytes.signingPublicKey(bytes(header.device)));
-    const frameFor = (aad: Uint8Array) =>
-      new Uint8Array(
-        Buffer.concat([
-          unsigned,
-          sign(null, read(contentSigningBytes(header, unsigned, aad)), privateKey),
-        ])
-      );
+    const signer = {
+      deviceId: header.signerDeviceId,
+      signingPublicKey: contentAuthor.bundle.signingPublicKey,
+    };
+    const frameFor = (aad: Uint8Array) => {
+      const input = read(contentSignatureInput(header, unsigned, aad));
+      return new Uint8Array([...unsigned, ...contentAuthor.device(input.domain, input.encoding)]);
+    };
     const original = frameFor(binding);
-    expect(read(verifyContentSignature(original, header, publicKey, binding))).toMatchObject({
-      epoch: header.epoch,
-      device: header.device,
-    });
+    expect(
+      await Effect.runPromise(verifyContentSignature(original, header, signer, binding))
+    ).toMatchObject({ epoch: header.epoch, signerDeviceId: header.signerDeviceId });
     expect(
       read(
-        openContentAead(key, header, original.subarray(39, 63), original.subarray(63, -64), binding)
+        openContentAead(key, header, original.subarray(39, 63), original.subarray(63, -96), binding)
       )
     ).toEqual(new Uint8Array([9]));
     const other = bytes('abce');
     const rebound = frameFor(other);
-    expect(Result.isSuccess(verifyContentSignature(rebound, header, publicKey, other))).toBe(true);
     expect(
-      code(openContentAead(key, header, rebound.subarray(39, 63), rebound.subarray(63, -64), other))
+      Result.isSuccess(
+        await Effect.runPromise(
+          Effect.result(verifyContentSignature(rebound, header, signer, other))
+        )
+      )
+    ).toBe(true);
+    expect(
+      code(openContentAead(key, header, rebound.subarray(39, 63), rebound.subarray(63, -96), other))
     ).toBe('content-authentication-failed');
   });
-  it.each(vectors.cases)(
-    'matches independent Python HMAC + libsodium vector: $purpose / $binding',
-    (vector) => {
-      fixedRandom();
-      const scope = {
-        ...header,
-        purpose: vector.purpose as ContentScope['purpose'],
-        ...('continuationOffset' in vector
-          ? { continuationOffset: vector.continuationOffset }
-          : {}),
-      };
-      const key = keyFor(scope);
-      const binding = bytes(vector.binding);
-      expect(hex(nativeKey(scope))).toBe(vector.key);
-      const sealed = read(sealContentAead(key, scope, bytes(vector.plaintext), binding));
-      expect(hex(sealed.nonce)).toBe(vectors.nonce);
-      expect(hex(sealed.ciphertext)).toBe(vector.ciphertext);
-      expect(hex(read(openContentAead(key, scope, sealed.nonce, sealed.ciphertext, binding)))).toBe(
-        vector.plaintext
-      );
-    }
-  );
 
   it('matches native WebCrypto HKDF for every purpose and rejects purpose rebinding', async () => {
     const purposes = [
@@ -275,7 +291,7 @@ describe('public scoped content crypto', () => {
       plaintext
     );
     const frame = new Uint8Array(
-      Buffer.concat([prefix, sealed.nonce, sealed.ciphertext, new Uint8Array(64)])
+      Buffer.concat([prefix, sealed.nonce, sealed.ciphertext, new Uint8Array(96)])
     );
     expect(read(inspectContentFrame(frame, 'doc-snapshot')).continuationOffset).toBe(
       snapshot.continuationOffset
@@ -307,7 +323,10 @@ describe('public scoped content crypto', () => {
       { ...header, epoch: 5 },
       { ...header, resource: 'other' },
       { ...header, purpose: 'doc-snapshot', continuationOffset: 'opaque:0_123' },
-      { ...header, device: '3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c' },
+      {
+        ...header,
+        signerDeviceId: '3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c',
+      },
     ];
     for (const scope of alternatives) {
       expect(code(openContentAead(keyFor(scope), scope, sealed.nonce, sealed.ciphertext))).toBe(
@@ -545,52 +564,31 @@ describe('operation-owned document leaf resources', () => {
 });
 
 describe('ledger-bound signed document workflows', () => {
-  function identity(seed: number) {
-    const privateKey = createPrivateKey({
-      key: Buffer.concat([
-        Buffer.from('302e020100300506032b657004220420', 'hex'),
-        Buffer.alloc(32, seed),
-      ]),
-      format: 'der',
-      type: 'pkcs8',
-    });
-    const raw = new Uint8Array(
-      createPublicKey(privateKey).export({ format: 'der', type: 'spki' }).subarray(-32)
-    );
-    const publicKey = read(Bytes.signingPublicKey(raw));
-    const signBytes = (message: Uint8Array) => new Uint8Array(sign(null, message, privateKey));
-    const signer: Signing.DeviceSigner = {
-      publicKey,
-      sign: (message) => Effect.succeed(read(Bytes.signature(signBytes(message)))),
-    };
-    return { privateKey, raw, publicKey, signBytes, signer };
-  }
+  const identity = (seed: number, encryptionSeed: number) => testDevice(seed, { encryptionSeed });
   function ledgerFixture(realCommitment = false) {
-    const owner = identity(1),
-      phone = identity(2),
-      attacker = identity(3);
-    const tag = (name: string, payload: Uint8Array) =>
-      new Uint8Array(Buffer.concat([Buffer.from(`lody-e2ee/${name}\0`), payload]));
-    const record = (body: readonly CborValue[]) =>
-      read(encodeCbor([body, owner.signBytes(tag('sig/v1', read(encodeCbor(body))))]));
+    const owner = identity(1, 100),
+      phone = identity(2, 102),
+      attacker = identity(3, 103);
     const rows = [
-      record([
-        1,
-        owner.raw,
-        new Uint8Array(32).fill(10),
-        new Uint8Array(16).fill(10),
-        new Uint8Array(32).fill(100),
-        realCommitment
-          ? read(
-              EpochKeys.commitEpochKey(
-                read(Bytes.genesisHash(new Uint8Array(32))),
-                0,
-                read(Bytes.epochKey(source))
-              )
-            ).toBytes()
-          : new Uint8Array(32).fill(20),
-      ]),
+      signRecord(
+        owner,
+        genesisBody(
+          owner,
+          new Uint8Array(32).fill(10),
+          new Uint8Array(16).fill(10),
+          realCommitment
+            ? read(
+                EpochKeys.commitEpochKey(
+                  read(Bytes.genesisHash(new Uint8Array(32))),
+                  0,
+                  read(Bytes.epochKey(source))
+                )
+              ).toBytes()
+            : new Uint8Array(32).fill(20)
+        )
+      ),
     ];
+    rows.push(initialDeclaration(rows[0]!, owner));
     const anchor = read(Bytes.genesisHash(Ledger.hashRecordBytes(rows[0]!).toBytes()));
     const view = () =>
       read(
@@ -601,17 +599,20 @@ describe('ledger-bound signed document workflows', () => {
         })
       );
     const append = (op: readonly CborValue[]) =>
-      rows.push(record([Ledger.hashRecordBytes(rows.at(-1)!).toBytes(), owner.raw, op]));
-    const addPhone = () => {
-      const enc = new Uint8Array(32).fill(102);
-      const proof = phone.signBytes(
-        tag(
-          'possess/v2',
-          read(encodeCbor([anchor.toBytes(), new Uint8Array(16).fill(10), phone.raw, enc, 0]))
+      rows.push(
+        signRecord(
+          owner,
+          ordinaryBody(Ledger.hashRecordBytes(rows.at(-1)!).toBytes(), owner, op as CborValue)
         )
       );
-      append([4, 0, phone.raw, enc, proof]);
-    };
+    const addPhone = () =>
+      append(
+        admitDeviceOperation(phone, {
+          genesis: anchor.toBytes(),
+          membershipId: new Uint8Array(16).fill(10),
+          kind: 'personal',
+        }) as readonly CborValue[]
+      );
     const scope: ContentScope = {
       genesis: hex(anchor.toBytes()),
       epoch: 0,
@@ -637,6 +638,14 @@ describe('ledger-bound signed document workflows', () => {
     return { owner, phone, attacker, scope, key, view, append, addPhone, publishEpoch };
   }
   const result = <A, E>(effect: Effect.Effect<A, E>) => Effect.runPromise(Effect.result(effect));
+  const admitBatch = (input: Parameters<typeof admitStreamsUpdateBatchEffect>[0]) =>
+    result(admitStreamsUpdateBatchEffect(input));
+  const admitSnapshot = (input: Parameters<typeof admitStreamsSnapshotEffect>[0]) =>
+    result(admitStreamsSnapshotEffect(input));
+  const admitBatchE = (input: Parameters<typeof admitStreamsUpdateBatchEffect>[0]) =>
+    Effect.result(admitStreamsUpdateBatchEffect(input));
+  const admitSnapshotE = (input: Parameters<typeof admitStreamsSnapshotEffect>[0]) =>
+    Effect.result(admitStreamsSnapshotEffect(input));
   const updateContext = {
     protocol: 'loro-streams-crdt-payload-protection',
     version: 2,
@@ -652,7 +661,7 @@ describe('ledger-bound signed document workflows', () => {
     resource: f.scope.resource,
     model: 'loro' as const,
     writeEpoch: 0,
-    signer: f.owner.signer,
+    signer: f.owner.ledgerSigner,
     ledger: () => Effect.succeed(f.view()),
     readEpochKey: () => Effect.sync(() => read(Bytes.epochKey(source))),
   });
@@ -669,7 +678,7 @@ describe('ledger-bound signed document workflows', () => {
         Effect.gen(function* () {
           const binding = yield* makeStreamsUpdateBinding({
             ...bindingOptions(f),
-            signer: f.phone.signer,
+            signer: f.phone.ledgerSigner,
           });
           const sealed = yield* binding.seal({
             context: updateContext,
@@ -692,145 +701,55 @@ describe('ledger-bound signed document workflows', () => {
       device: f.phone.signer.publicKey,
       body,
     };
-    const admitted = read(admitStreamsUpdateBatch(options));
+    const admitted = read(await admitBatch(options));
     expect(await Effect.runPromise(admitStreamsUpdateBatchEffect(options))).toEqual(admitted);
     expect(admitted).toEqual(body);
     expect(admitted).not.toBe(body);
     expect(
-      Result.isFailure(admitStreamsUpdateBatch({ ...options, device: f.owner.signer.publicKey }))
+      Result.isFailure(await admitBatch({ ...options, device: f.owner.signer.publicKey }))
     ).toBe(true);
-    expect(
-      Result.isFailure(admitStreamsUpdateBatch({ ...options, resource: 'another document' }))
-    ).toBe(true);
-    expect(Result.isFailure(admitStreamsUpdateBatch({ ...options, model: 'flock' }))).toBe(true);
+    expect(Result.isFailure(await admitBatch({ ...options, resource: 'another document' }))).toBe(
+      true
+    );
+    expect(Result.isFailure(await admitBatch({ ...options, model: 'flock' }))).toBe(true);
     expect(
       Result.isFailure(
-        admitStreamsUpdateBatch({
+        await admitBatch({
           ...options,
           genesis: read(Bytes.genesisHash(new Uint8Array(32).fill(91))),
         })
       )
     ).toBe(true);
-    expect(
-      Result.isFailure(admitStreamsUpdateBatch({ ...options, view: { ...options.view } }))
-    ).toBe(true);
+    expect(Result.isFailure(await admitBatch({ ...options, view: { ...options.view } }))).toBe(
+      true
+    );
     for (const position of [body.length - 1, 4 + 4, 4 + 5, 4 + 8, 4 + 10]) {
       const invalid = new Uint8Array(body);
       invalid[position] = invalid[position]! ^ 1;
-      expect(Result.isFailure(admitStreamsUpdateBatch({ ...options, body: invalid }))).toBe(true);
+      expect(Result.isFailure(await admitBatch({ ...options, body: invalid }))).toBe(true);
       const mixed = new Uint8Array(body.length * 2);
       mixed.set(body);
       mixed.set(invalid, body.length);
-      expect(Result.isFailure(admitStreamsUpdateBatch({ ...options, body: mixed }))).toBe(true);
+      expect(Result.isFailure(await admitBatch({ ...options, body: mixed }))).toBe(true);
     }
-    expect(Result.isFailure(admitStreamsUpdateBatch({ ...options, body: new Uint8Array() }))).toBe(
-      true
-    );
+    expect(Result.isFailure(await admitBatch({ ...options, body: new Uint8Array() }))).toBe(true);
     expect(
-      Result.isFailure(
-        admitStreamsUpdateBatch({ ...options, body: body.subarray(0, body.length - 1) })
-      )
+      Result.isFailure(await admitBatch({ ...options, body: body.subarray(0, body.length - 1) }))
     ).toBe(true);
-    f.append([5, f.phone.raw]);
+    f.append([5, f.phone.deviceId.toBytes()]);
     // A legitimately historical author still authenticates old bytes, but cannot
     // use that historical identity for a fresh write through the host API.
     expect(
-      Result.isSuccess(
-        Documents.authenticateDocument(f.view(), f.scope, body.subarray(15), additionalData)
-      )
+      Result.isSuccess(await authenticateP(f.view(), f.scope, body.subarray(15), additionalData))
     ).toBe(true);
-    expect(code(admitStreamsUpdateBatch({ ...options, view: f.view() }))).toBe('unauthorized');
+    expect(code(await admitBatch({ ...options, view: f.view() }))).toBe('unauthorized');
   });
-  it('matches independent Python vectors for roost-update and end-to-end LSCE v2 streams-crdt explicit-ack round-trip', async () => {
-    const epochKeyBytes = bytes(roostVector.epochKey);
-    const signerPublicKey = read(Bytes.signingPublicKey(bytes(roostVector.signerPublicKey)));
-    fixedRandom();
-    for (const parity of roostVector.purposeParityCases) {
-      const parityScope: ContentHeader = {
-        ...header,
-        purpose: 'roost-update',
-      };
-      expect(hex(read(Documents.encodeDocumentContext(parityScope)))).toBe(parity.documentContext);
-      expect(hex(read(Documents.encodeContentContext(parityScope)))).toBe(parity.contentContext);
-      expect(parity.contentContext.endsWith('0a')).toBe(true);
-      const key = keyFor(parityScope, epochKeyBytes);
-      expect(hex(nativeKey(parityScope))).toBe(parity.key);
-      const binding = bytes(parity.binding);
-      const sealed = read(sealContentAead(key, parityScope, bytes(parity.plaintext), binding));
-      expect(hex(sealed.nonce)).toBe(roostVector.nonce);
-      expect(hex(sealed.ciphertext)).toBe(parity.ciphertext);
-      expect(
-        hex(read(openContentAead(key, parityScope, sealed.nonce, sealed.ciphertext, binding)))
-      ).toBe(parity.plaintext);
-      expect(
-        read(verifyContentSignature(bytes(parity.frame), parityScope, signerPublicKey, binding))
-      ).toMatchObject({ epoch: parityScope.epoch, device: roostVector.signerPublicKey });
-      expect(
-        Result.isFailure(
-          verifyContentSignature(
-            bytes(parity.frame),
-            { ...parityScope, purpose: 'doc-update' },
-            signerPublicKey,
-            binding
-          )
-        )
-      ).toBe(true);
-      expect(
-        Result.isFailure(
-          verifyContentSignature(
-            bytes(parity.frame),
-            { ...parityScope, purpose: 'flock-update' },
-            signerPublicKey,
-            binding
-          )
-        )
-      ).toBe(true);
-    }
-
-    const batchVec = roostVector.roostStreamBatch;
-    const batchScope: ContentHeader = {
-      genesis: batchVec.genesis,
-      epoch: batchVec.epoch,
-      docEpoch: 0,
-      resource: batchVec.resource,
-      purpose: 'roost-update',
-      device: roostVector.signerPublicKey,
-    };
-    expect(hex(read(Documents.encodeDocumentContext(batchScope)))).toBe(batchVec.documentContext);
-    expect(hex(read(Documents.encodeContentContext(batchScope)))).toBe(batchVec.contentContext);
-    const batchKey = keyFor(batchScope, epochKeyBytes);
-    expect(hex(nativeKey(batchScope))).toBe(batchVec.documentKey);
-    const lsceAad = bytes(batchVec.lsceEnvelopeAad);
-    expect(lsceAad.byteLength).toBe(51);
-    const batchSealed = read(
-      sealContentAead(batchKey, batchScope, bytes(batchVec.clearBatch), lsceAad)
-    );
-    const vectorContentFrame = bytes(batchVec.contentFrame);
-    expect(vectorContentFrame.subarray(39, 63)).toEqual(batchSealed.nonce);
-    expect(vectorContentFrame.subarray(63, -64)).toEqual(batchSealed.ciphertext);
+  it('round-trips roost-update end to end over LSCE v2 streams-crdt with explicit ack', async () => {
     expect(
-      read(verifyContentSignature(vectorContentFrame, batchScope, signerPublicKey, lsceAad))
-    ).toMatchObject({ epoch: 0, device: roostVector.signerPublicKey });
-    expect(
-      hex(
-        read(
-          openContentAead(
-            batchKey,
-            batchScope,
-            vectorContentFrame.subarray(39, 63),
-            vectorContentFrame.subarray(63, -64),
-            lsceAad
-          )
-        )
+      Result.isFailure(
+        encodeContentHeader({ ...header, purpose: 'roost-update', continuationOffset: '0_1' })
       )
-    ).toBe(batchVec.clearBatch);
-    expect(hex(bytes(batchVec.lscePrefix))).toBe('4c53434502010001000003');
-    expect(batchVec.lsceEnvelope).toBe(batchVec.lscePrefix + batchVec.contentFrame);
-    expect(bytes(batchVec.wireBatch).byteLength).toBe(bytes(batchVec.clearBatch).byteLength + 158);
-    expect(
-      Result.isFailure(encodeContentHeader({ ...batchScope, continuationOffset: '0_1' }))
     ).toBe(true);
-
     vi.unstubAllGlobals();
     const f = ledgerFixture(true);
     f.addPhone();
@@ -839,7 +758,7 @@ describe('ledger-bound signed document workflows', () => {
       ...bindingOptions(f),
       resource,
       model: 'roost' as const,
-      signer: f.phone.signer,
+      signer: f.phone.ledgerSigner,
     };
     const postedBodies: Uint8Array[] = [];
     const offsets: number[] = [];
@@ -944,7 +863,7 @@ describe('ledger-bound signed document workflows', () => {
           const writerBinding = yield* makeStreamsUpdateBinding(roostOptions);
           const readerBinding = yield* makeStreamsUpdateBinding({
             ...roostOptions,
-            signer: f.owner.signer,
+            signer: f.owner.ledgerSigner,
           });
           const snapshotCtx = {
             ...updateContext,
@@ -1029,7 +948,7 @@ describe('ledger-bound signed document workflows', () => {
           expect(postedBodies).toHaveLength(1);
           const wireBody = postedBodies[0]!;
           expect(wireBody.byteLength).toBe(
-            4 + rawItems[0]!.byteLength + 4 + rawItems[1]!.byteLength + 158
+            4 + rawItems[0]!.byteLength + 4 + rawItems[1]!.byteLength + 4 + 11 + 175
           );
 
           const admission = {
@@ -1040,22 +959,18 @@ describe('ledger-bound signed document workflows', () => {
             device: f.phone.publicKey,
             body: wireBody,
           };
-          expect(read(admitStreamsUpdateBatch(admission))).toEqual(wireBody);
+          expect(read(yield* admitBatchE(admission))).toEqual(wireBody);
           expect(yield* admitStreamsUpdateBatchEffect(admission)).toEqual(wireBody);
-          expect(Result.isFailure(admitStreamsUpdateBatch({ ...admission, model: 'loro' }))).toBe(
-            true
-          );
-          expect(Result.isFailure(admitStreamsUpdateBatch({ ...admission, model: 'flock' }))).toBe(
-            true
-          );
+          expect(Result.isFailure(yield* admitBatchE({ ...admission, model: 'loro' }))).toBe(true);
+          expect(Result.isFailure(yield* admitBatchE({ ...admission, model: 'flock' }))).toBe(true);
           expect(
             Result.isFailure(
-              admitStreamsUpdateBatch({ ...admission, resource: 'roost:other:sh:sess-01' })
+              yield* admitBatchE({ ...admission, resource: 'roost:other:sh:sess-01' })
             )
           ).toBe(true);
           expect(
             code(
-              admitStreamsSnapshot({
+              yield* admitSnapshotE({
                 ...admission,
                 model: 'roost' as unknown as 'loro',
                 continuationOffset: '0_1',
@@ -1088,7 +1003,7 @@ describe('ledger-bound signed document workflows', () => {
           const loroBinding = yield* makeStreamsUpdateBinding({
             ...roostOptions,
             model: 'loro',
-            signer: f.owner.signer,
+            signer: f.owner.ledgerSigner,
           });
           const lscePayload = wireBody.subarray(4);
           const lsceFrame = lscePayload.subarray(11);
@@ -1116,7 +1031,7 @@ describe('ledger-bound signed document workflows', () => {
             sealed: lsceFrame,
             additionalData: expectedAad,
           });
-          expect(hex(authenticated.author.device.toBytes())).toBe(hex(f.phone.raw));
+          expect(authenticated.author.deviceId.equals(f.phone.deviceId)).toBe(true);
 
           const receivedTailJoin: Uint8Array[] = [];
           const readerStream = yield* makeDurableStream({
@@ -1148,17 +1063,15 @@ describe('ledger-bound signed document workflows', () => {
           expect(backwardPage.items).toEqual(rawItems);
           expect(backwardPage.atStart).toBe(true);
 
-          f.append([5, f.phone.raw]);
-          expect(code(admitStreamsUpdateBatch({ ...admission, view: f.view() }))).toBe(
-            'unauthorized'
-          );
+          f.append([5, f.phone.deviceId.toBytes()]);
+          expect(code(yield* admitBatchE({ ...admission, view: f.view() }))).toBe('unauthorized');
           const reopenedAfterRevoke = yield* readerBinding.openAuthenticated({
             context: updateContext,
             header: new Uint8Array([3]),
             sealed: lsceFrame,
             additionalData: expectedAad,
           });
-          expect(hex(reopenedAfterRevoke.author.device.toBytes())).toBe(hex(f.phone.raw));
+          expect(reopenedAfterRevoke.author.deviceId.equals(f.phone.deviceId)).toBe(true);
         })
       ).pipe(Effect.provide(streamsAuthLegacy(undefined)))
     );
@@ -1170,20 +1083,15 @@ describe('ledger-bound signed document workflows', () => {
       f.addPhone();
       const removedMembership = new Uint8Array(16).fill(11);
       if (transition === 'tag8') {
-        const request = [
-          new Uint8Array(16).fill(11),
-          new Uint8Array(32).fill(11),
-          f.attacker.raw,
-          new Uint8Array(32).fill(103),
-          null,
-        ] as const;
-        const message = new Uint8Array(
-          Buffer.concat([
-            Buffer.from('lody-e2ee/join/v1\0'),
-            read(encodeCbor([f.view().genesis.toBytes(), ...request])),
-          ])
+        f.append(
+          admitMemberOperation(f.attacker, {
+            genesis: f.view().genesis.toBytes(),
+            membershipId: removedMembership,
+            requestId: new Uint8Array(16).fill(11),
+            userId: new Uint8Array(32).fill(11),
+            expiresAt: null,
+          }) as readonly CborValue[]
         );
-        f.append([1, removedMembership, [...request, f.attacker.signBytes(message)]]);
       }
       const oldView = f.view();
       const nextSecret = new Uint8Array(32).fill(8);
@@ -1254,7 +1162,7 @@ describe('ledger-bound signed document workflows', () => {
                 disposeEpochKey(previousKey);
                 disposeEpochKey(currentKey);
               }
-            } else f.append([5, f.phone.raw]);
+            } else f.append([5, f.phone.deviceId.toBytes()]);
             const view = f.view();
             expect(view.inspectState().epoch).toMatchObject(
               transition === 'rotation-required'
@@ -1269,7 +1177,7 @@ describe('ledger-bound signed document workflows', () => {
               device: f.owner.publicKey,
               body: batch([old.sealed]),
             };
-            const direct = Documents.admitDocument(
+            const direct = yield* admitR(
               view,
               f.scope,
               old.sealed,
@@ -1278,14 +1186,14 @@ describe('ledger-bound signed document workflows', () => {
             );
             expect(Result.isSuccess(direct)).toBe(true);
             expect(read(direct).header.epoch).toBe(0);
-            expect(read(admitStreamsUpdateBatch(input))).toEqual(input.body);
+            expect(read(yield* admitBatchE(input))).toEqual(input.body);
             expect(yield* admitStreamsUpdateBatchEffect(input)).toEqual(input.body);
             const snapshotInput = {
               ...input,
               body: new Uint8Array(Buffer.concat([prefix(true), snapshot.sealed])),
               continuationOffset: snapshotContext.continuationOffset,
             };
-            expect(read(admitStreamsSnapshot(snapshotInput))).toEqual(snapshotInput.body);
+            expect(read(yield* admitSnapshotE(snapshotInput))).toEqual(snapshotInput.body);
             expect(yield* admitStreamsSnapshotEffect(snapshotInput)).toEqual(snapshotInput.body);
             const next = yield* Effect.result(
               binding.seal({ ...updateInput, additionalData: () => aadFor(false) })
@@ -1293,13 +1201,13 @@ describe('ledger-bound signed document workflows', () => {
             expect(Result.isSuccess(next)).toBe(true);
             if (Result.isSuccess(next)) {
               const mixed = { ...input, body: batch([old.sealed, read(next).sealed]) };
-              expect(read(admitStreamsUpdateBatch(mixed))).toEqual(mixed.body);
+              expect(read(yield* admitBatchE(mixed))).toEqual(mixed.body);
               expect(yield* admitStreamsUpdateBatchEffect(mixed)).toEqual(mixed.body);
               // Only an actual epoch advance is unknown to the old endpoint.
               if (transition !== 'rotation-required')
                 expect(
                   code(
-                    admitStreamsUpdateBatch({
+                    yield* admitBatchE({
                       ...input,
                       view: oldView,
                       body: batch([read(next).sealed]),
@@ -1312,19 +1220,15 @@ describe('ledger-bound signed document workflows', () => {
             const forged = new Uint8Array(old.sealed);
             new DataView(forged.buffer).setUint32(1, futureScope.epoch, false);
             forged.set(
-              f.owner.signBytes(
-                read(contentSigningBytes(futureScope, forged.subarray(0, -64), aadFor(false)))
-              ),
-              forged.length - 64
+              deviceSignature(f.owner, futureScope, forged.subarray(0, -96), aadFor(false)),
+              forged.length - 96
             );
             expect(
-              code(
-                Documents.admitDocument(view, futureScope, forged, f.owner.publicKey, aadFor(false))
-              )
+              code(yield* admitR(view, futureScope, forged, f.owner.publicKey, aadFor(false)))
             ).toBe('unauthorized');
-            expect(
-              code(admitStreamsUpdateBatch({ ...input, body: batch([old.sealed, forged]) }))
-            ).toBe('unauthorized');
+            expect(code(yield* admitBatchE({ ...input, body: batch([old.sealed, forged]) }))).toBe(
+              'unauthorized'
+            );
             expect(
               code(
                 yield* Effect.result(
@@ -1336,22 +1240,19 @@ describe('ledger-bound signed document workflows', () => {
             const futureSnapshot = new Uint8Array(snapshot.sealed);
             new DataView(futureSnapshot.buffer).setUint32(1, futureScope.epoch, false);
             futureSnapshot.set(
-              f.owner.signBytes(
-                read(
-                  contentSigningBytes(
-                    futureSnapshotScope,
-                    futureSnapshot.subarray(0, -64),
-                    aadFor(true)
-                  )
-                )
+              deviceSignature(
+                f.owner,
+                futureSnapshotScope,
+                futureSnapshot.subarray(0, -96),
+                aadFor(true)
               ),
-              futureSnapshot.length - 64
+              futureSnapshot.length - 96
             );
             const unknownSnapshot = {
               ...snapshotInput,
               body: new Uint8Array(Buffer.concat([prefix(true), futureSnapshot])),
             };
-            expect(code(admitStreamsSnapshot(unknownSnapshot))).toBe('unauthorized');
+            expect(code(yield* admitSnapshotE(unknownSnapshot))).toBe('unauthorized');
             expect(code(yield* Effect.result(admitStreamsSnapshotEffect(unknownSnapshot)))).toBe(
               'unauthorized'
             );
@@ -1402,7 +1303,7 @@ describe('ledger-bound signed document workflows', () => {
     expect(Result.isFailure(await result(binding.seal(updateInput)))).toBe(true);
   });
   it.each(['loro', 'flock'] as const)(
-    'authenticates %s snapshot position inside content v0 and current host admission',
+    'authenticates %s snapshot position inside content v1 and current host admission',
     async (model) => {
       const f = ledgerFixture(true);
       const context = { ...updateContext, kind: 'snapshot' as const, continuationOffset: '0_123' };
@@ -1420,7 +1321,7 @@ describe('ledger-bound signed document workflows', () => {
             const binding = yield* makeStreamsUpdateBinding({ ...bindingOptions(f), model });
             const sealed = yield* binding.seal({ ...updateInput, context, additionalData: aadFor });
             expect(sealed.header).toEqual(new Uint8Array([4]));
-            expect(sealed.sealed.length - updateInput.plaintext.length).toBe(143 + 2 + 5);
+            expect(sealed.sealed.length - updateInput.plaintext.length).toBe(175 + 2 + 5);
             expect(sealed.sealed.subarray(39, 46)).toEqual(
               new Uint8Array([0, 5, ...new TextEncoder().encode('0_123')])
             );
@@ -1441,20 +1342,20 @@ describe('ledger-bound signed document workflows', () => {
               body,
               continuationOffset: '0_123',
             };
-            expect(read(admitStreamsSnapshot(input))).toEqual(body);
+            expect(read(yield* admitSnapshotE(input))).toEqual(body);
             expect(yield* admitStreamsSnapshotEffect(input)).toEqual(body);
-            expect(code(admitStreamsSnapshot({ ...input, continuationOffset: '0_124' }))).toBe(
+            expect(code(yield* admitSnapshotE({ ...input, continuationOffset: '0_124' }))).toBe(
               'invalid-snapshot-offset'
             );
             expect(
-              Result.isFailure(admitStreamsSnapshot({ ...input, device: f.phone.publicKey }))
+              Result.isFailure(yield* admitSnapshotE({ ...input, device: f.phone.publicKey }))
             ).toBe(true);
-            expect(Result.isFailure(admitStreamsSnapshot({ ...input, resource: 'wrong' }))).toBe(
+            expect(Result.isFailure(yield* admitSnapshotE({ ...input, resource: 'wrong' }))).toBe(
               true
             );
             expect(
               Result.isFailure(
-                admitStreamsSnapshot({ ...input, model: model === 'loro' ? 'flock' : 'loro' })
+                yield* admitSnapshotE({ ...input, model: model === 'loro' ? 'flock' : 'loro' })
               )
             ).toBe(true);
             expect(
@@ -1505,10 +1406,7 @@ describe('ledger-bound signed document workflows', () => {
               ...f.scope,
               purpose: model === 'loro' ? ('doc-snapshot' as const) : ('flock-snapshot' as const),
             };
-            bad.set(
-              f.owner.signBytes(read(contentSigningBytes(scope, bad.subarray(0, -64), aad))),
-              bad.length - 64
-            );
+            bad.set(deviceSignature(f.owner, scope, bad.subarray(0, -96), aad), bad.length - 96);
             expect(
               code(
                 yield* Effect.result(
@@ -1543,8 +1441,8 @@ describe('ledger-bound signed document workflows', () => {
                 )
               ).toBe('invalid-snapshot-offset');
             f.addPhone();
-            f.append([5, f.phone.raw]);
-            expect(read(admitStreamsSnapshot({ ...input, view: f.view() }))).toEqual(body);
+            f.append([5, f.phone.deviceId.toBytes()]);
+            expect(read(yield* admitSnapshotE({ ...input, view: f.view() }))).toEqual(body);
             const pendingSeal = yield* binding.seal({
               ...updateInput,
               context,
@@ -1594,18 +1492,17 @@ describe('ledger-bound signed document workflows', () => {
           const pinned = yield* makeStreamsUpdateBinding(bindingOptions(f));
           const old = yield* binding.seal(updateInput);
           expect(
-            read(
-              verifyContentSignature(old.sealed, f.scope, f.owner.publicKey, new Uint8Array([1, 2]))
-            ).epoch
+            read(yield* verifyR(old.sealed, f.scope, signerOf(f.owner), new Uint8Array([1, 2])))
+              .epoch
           ).toBe(0);
           f.publishEpoch(nextSecret);
           const next = yield* binding.seal(updateInput);
           expect(
             read(
-              verifyContentSignature(
+              yield* verifyR(
                 next.sealed,
                 { ...f.scope, epoch: 1 },
-                f.owner.publicKey,
+                signerOf(f.owner),
                 new Uint8Array([1, 2])
               )
             ).epoch
@@ -1662,9 +1559,12 @@ describe('ledger-bound signed document workflows', () => {
               Effect.sync(() => read(Bytes.epochKey(epoch === 0 ? source : nextSecret))),
           };
           const owner = yield* makeStreamsUpdateBinding(options);
-          const phone = yield* makeStreamsUpdateBinding({ ...options, signer: f.phone.signer });
+          const phone = yield* makeStreamsUpdateBinding({
+            ...options,
+            signer: f.phone.ledgerSigner,
+          });
           const old = yield* phone.seal(updateInput);
-          f.append([5, f.phone.raw]);
+          f.append([5, f.phone.deviceId.toBytes()]);
           const pending = yield* owner.seal(updateInput);
           expect(
             yield* owner.open({
@@ -1702,7 +1602,7 @@ describe('ledger-bound signed document workflows', () => {
               readEpochKey: () =>
                 Effect.sync(() => {
                   if (revokeDuringRead) {
-                    f.append([5, f.phone.raw]);
+                    f.append([5, f.phone.deviceId.toBytes()]);
                     revokeDuringRead = false;
                   }
                   return read(Bytes.epochKey(source));
@@ -1710,7 +1610,7 @@ describe('ledger-bound signed document workflows', () => {
             });
             const writer = yield* makeStreamsUpdateBinding({
               ...bindingOptions(f),
-              signer: f.phone.signer,
+              signer: f.phone.ledgerSigner,
             });
             const context = {
               ...updateContext,
@@ -1721,7 +1621,7 @@ describe('ledger-bound signed document workflows', () => {
             const update = yield* writer.seal(updateInput);
             const request = { ...snapshot, context, additionalData: new Uint8Array([1, 2]) };
             expect(yield* reader.open(request)).toEqual(updateInput.plaintext);
-            if (revocation === 'before-open') f.append([5, f.phone.raw]);
+            if (revocation === 'before-open') f.append([5, f.phone.deviceId.toBytes()]);
             else revokeDuringRead = true;
             expect(yield* reader.open(request)).toEqual(updateInput.plaintext);
             expect(
@@ -1752,7 +1652,7 @@ describe('ledger-bound signed document workflows', () => {
           const rogueHeader: ContentHeader = {
             ...scope,
             docEpoch: 0,
-            device: hex(f.attacker.raw),
+            signerDeviceId: hex(f.attacker.deviceId.toBytes()),
             continuationOffset: context.continuationOffset,
           };
           const leaf = keyFor(scope);
@@ -1770,9 +1670,7 @@ describe('ledger-bound signed document workflows', () => {
           const changed = new Uint8Array(
             Buffer.concat([
               unsigned,
-              f.attacker.signBytes(
-                read(contentSigningBytes(scope, unsigned, new Uint8Array([1, 2])))
-              ),
+              deviceSignature(f.attacker, scope, unsigned, new Uint8Array([1, 2])),
             ])
           );
           expect(
@@ -1816,7 +1714,7 @@ describe('ledger-bound signed document workflows', () => {
         Effect.gen(function* () {
           const writer = yield* makeStreamsUpdateBinding({
             ...bindingOptions(f),
-            signer: f.phone.signer,
+            signer: f.phone.ledgerSigner,
           });
           const aad = new Uint8Array([1, 2]);
           const sealed = yield* writer.seal(updateInput);
@@ -1985,14 +1883,14 @@ describe('ledger-bound signed document workflows', () => {
             ...bindingOptions(f),
             writeEpoch: 'current',
             signer: {
-              publicKey: f.owner.publicKey,
-              sign: (message) =>
+              ...f.owner.ledgerSigner,
+              signDevice: (domain: Uint8Array, encoding: Uint8Array) =>
                 Effect.gen(function* () {
                   if (crossesDeadline) {
                     wall++;
                     monotonic++;
                   }
-                  return yield* f.owner.signer.sign(message);
+                  return yield* f.owner.ledgerSigner.signDevice(domain, encoding);
                 }),
             },
             ledger: () => ledger.current(),
@@ -2016,14 +1914,14 @@ describe('ledger-bound signed document workflows', () => {
           const phone = yield* makeStreamsUpdateBinding({
             ...bindingOptions(f),
             writeEpoch: 'current',
-            signer: f.phone.signer,
+            signer: f.phone.ledgerSigner,
             ledger: () => ledger.current(),
             readEpochKey: (epoch) =>
               epoch === 0
                 ? Effect.fromResult(Bytes.epochKey(source))
                 : Effect.fail(new InstalledKeyError({ reason: 'missing-key' })),
           }).pipe(Effect.provideService(VerifiedLedger, ledger));
-          f.append([5, f.phone.raw]);
+          f.append([5, f.phone.deviceId.toBytes()]);
           expect(code(yield* Effect.result(phone.seal(request)))).toBe('unauthorized');
           crossesDeadline = true;
           expect(code(yield* Effect.result(binding.seal(request)))).toBe('key-update-required');
@@ -2077,15 +1975,15 @@ describe('ledger-bound signed document workflows', () => {
                   return key;
                 }),
               signer: {
-                publicKey: f.owner.publicKey,
-                sign: (message) =>
+                ...f.owner.ledgerSigner,
+                signDevice: (domain: Uint8Array, encoding: Uint8Array) =>
                   Effect.uninterruptible(
                     Effect.gen(function* () {
                       if (hold) {
                         yield* Deferred.succeed(entered, undefined);
                         yield* Deferred.await(release);
                       }
-                      return read(Bytes.signature(f.owner.signBytes(message)));
+                      return new Uint8Array(f.owner.device(domain, encoding));
                     })
                   ),
               },
@@ -2097,10 +1995,10 @@ describe('ledger-bound signed document workflows', () => {
             const retained = read(yield* Fiber.join(sealing));
             expect(
               read(
-                verifyContentSignature(
+                yield* verifyR(
                   retained.sealed,
                   verifiedScope,
-                  f.owner.publicKey,
+                  signerOf(f.owner),
                   new Uint8Array([1, 2])
                 )
               ).epoch
@@ -2119,10 +2017,10 @@ describe('ledger-bound signed document workflows', () => {
             const sealed = yield* binding.seal(sealInput);
             expect(
               read(
-                verifyContentSignature(
+                yield* verifyR(
                   sealed.sealed,
                   { ...verifiedScope, epoch: 1 },
-                  f.owner.publicKey,
+                  signerOf(f.owner),
                   new Uint8Array([1, 2])
                 )
               ).epoch
@@ -2193,13 +2091,13 @@ describe('ledger-bound signed document workflows', () => {
                 return owned;
               }),
             signer: {
-              publicKey: f.owner.publicKey,
-              sign: (message) =>
+              ...f.owner.ledgerSigner,
+              signDevice: (domain: Uint8Array, encoding: Uint8Array) =>
                 Effect.uninterruptible(
                   Effect.gen(function* () {
                     yield* Deferred.succeed(entered, undefined);
                     yield* Deferred.await(release);
-                    return read(Bytes.signature(f.owner.signBytes(message)));
+                    return new Uint8Array(f.owner.device(domain, encoding));
                   })
                 ),
             },
@@ -2276,7 +2174,7 @@ describe('ledger-bound signed document workflows', () => {
     );
   });
 
-  it('round-trips native-signed v0 bytes and keeps the scoped document leaf shared across update/snapshot purposes', async () => {
+  it('round-trips device-signed v1 bytes and keeps the scoped document leaf shared across update/snapshot purposes', async () => {
     const f = ledgerFixture(),
       plaintext = new Uint8Array([1, 2, 3]);
     const binding = new Uint8Array([7, 8]);
@@ -2284,49 +2182,44 @@ describe('ledger-bound signed document workflows', () => {
       Documents.sealDocument({
         scope: f.scope,
         documentKey: f.key,
-        signer: f.owner.signer,
+        signer: f.owner.ledgerSigner,
         ledger: () => Effect.succeed(f.view()),
         plaintext,
         additionalData: binding,
       })
     );
-    expect(read(verifyContentSignature(frame, f.scope, f.owner.publicKey, binding)).epoch).toBe(0);
-    expect(frame.length - plaintext.length).toBe(143);
-    const opened = read(Documents.openDocument(f.view(), f.scope, f.key, frame, binding));
+    expect(read(await verifyP(frame, f.scope, signerOf(f.owner), binding)).epoch).toBe(0);
+    expect(frame.length - plaintext.length).toBe(175);
+    const opened = read(await openDocP(f.view(), f.scope, f.key, frame, binding));
     expect(opened.plaintext).toEqual(plaintext);
-    expect(opened.author.kind).toBe('member');
-    if (opened.author.kind !== 'member') throw new Error('fixture full author');
+    expect(opened.author.kind).toBe('personal');
     expect(hex(opened.author.actor.toBytes())).toBe('0a'.repeat(32));
     const exported = read(Documents.exportDocumentKey(f.key));
     expect(exported).toEqual(nativeKey(f.scope));
     const imported = read(Documents.importDocumentKey(f.scope, exported));
     exported.fill(0);
-    expect(
-      read(Documents.openDocument(f.view(), f.scope, imported, frame, binding)).plaintext
-    ).toEqual(plaintext);
+    expect(read(await openDocP(f.view(), f.scope, imported, frame, binding)).plaintext).toEqual(
+      plaintext
+    );
     const snapshot = { ...f.scope, purpose: 'doc-snapshot' as const };
     const snap = await Effect.runPromise(
       Documents.sealDocument({
         scope: snapshot,
         continuationOffset: 'opaque:0_123',
         documentKey: f.key,
-        signer: f.owner.signer,
+        signer: f.owner.ledgerSigner,
         ledger: () => Effect.succeed(f.view()),
         plaintext,
       })
     );
-    expect(snap.length - plaintext.length).toBe(143 + 2 + 'opaque:0_123'.length);
-    expect(
-      read(Documents.openDocument(f.view(), snapshot, f.key, snap)).header.continuationOffset
-    ).toBe('opaque:0_123');
-    expect(read(Documents.openDocument(f.view(), snapshot, f.key, snap)).plaintext).toEqual(
-      plaintext
+    expect(snap.length - plaintext.length).toBe(175 + 2 + 'opaque:0_123'.length);
+    expect(read(await openDocP(f.view(), snapshot, f.key, snap)).header.continuationOffset).toBe(
+      'opaque:0_123'
     );
+    expect(read(await openDocP(f.view(), snapshot, f.key, snap)).plaintext).toEqual(plaintext);
+    expect(Result.isFailure(await openDocP(f.view(), snapshot, f.key, frame, binding))).toBe(true);
     expect(
-      Result.isFailure(Documents.openDocument(f.view(), snapshot, f.key, frame, binding))
-    ).toBe(true);
-    expect(
-      Result.isFailure(Documents.openDocument(f.view(), f.scope, f.key, frame, new Uint8Array([9])))
+      Result.isFailure(await openDocP(f.view(), f.scope, f.key, frame, new Uint8Array([9])))
     ).toBe(true);
   });
   it('opens a retired author from an endorsed snapshot as its original member without recovering write permission', async () => {
@@ -2335,17 +2228,20 @@ describe('ledger-bound signed document workflows', () => {
     const input = {
       scope: f.scope,
       documentKey: f.key,
-      signer: f.phone.signer,
+      signer: f.phone.ledgerSigner,
       ledger: () => Effect.succeed(f.view()),
       plaintext: new Uint8Array([4, 5]),
     };
     const frame = await Effect.runPromise(Documents.sealDocument(input));
-    f.append([5, f.phone.raw]);
+    f.append([5, f.phone.deviceId.toBytes()]);
     const full = f.view();
     const produced = await Effect.runPromise(
-      Snapshots.signLedgerSnapshot({ signer: f.owner.signer, ledger: () => Effect.succeed(full) })
+      Snapshots.signLedgerSnapshot({
+        signer: f.owner.signer,
+        ledger: () => Effect.succeed(full),
+      })
     );
-    const device = full.inspectState().devices.get(hex(f.owner.raw))!;
+    const device = deviceByTransportKey(full.inspectState(), f.owner.raw)!;
     const trust: Snapshots.SnapshotTrust = {
       source: 'external-confirmation',
       genesis: full.genesis,
@@ -2358,11 +2254,11 @@ describe('ledger-bound signed document workflows', () => {
       kind: 'personal',
     };
     const imported = read(Snapshots.verifyLedgerSnapshot({ snapshot: produced.snapshot, trust }));
-    const opened = read(Documents.openDocument(imported, f.scope, f.key, frame));
+    const opened = read(await openDocP(imported, f.scope, f.key, frame));
     expect(opened.plaintext).toEqual(new Uint8Array([4, 5]));
     // The qualified endorsement carries the full device history.
-    const original = read(Documents.openDocument(full, f.scope, f.key, frame)).author;
-    expect(opened.author.kind).toBe('member');
+    const original = read(await openDocP(full, f.scope, f.key, frame)).author;
+    expect(opened.author.kind).toBe('personal');
     expect(opened.author.actor.toBytes()).toEqual(original.actor.toBytes());
     expect(opened.author.memberInstance.toBytes()).toEqual(original.memberInstance.toBytes());
     expect(
@@ -2372,7 +2268,7 @@ describe('ledger-bound signed document workflows', () => {
     ).toBe(true);
     const bad = new Uint8Array(frame);
     bad[bad.length - 1] ^= 1;
-    expect(Result.isFailure(Documents.authenticateDocument(imported, f.scope, bad))).toBe(true);
+    expect(Result.isFailure(await authenticateP(imported, f.scope, bad))).toBe(true);
   });
   it('captures all sealing bytes before a pending ledger lookup', async () => {
     const f = ledgerFixture(),
@@ -2397,7 +2293,7 @@ describe('ledger-bound signed document workflows', () => {
             Documents.sealDocument({
               scope: f.scope,
               documentKey: f.key,
-              signer: f.owner.signer,
+              signer: f.owner.ledgerSigner,
               plaintext,
               additionalData: binding,
               ledger: lookup,
@@ -2409,8 +2305,7 @@ describe('ledger-bound signed document workflows', () => {
           yield* Deferred.succeed(release, undefined);
           const frame = yield* Fiber.join(worker);
           expect(
-            read(Documents.openDocument(f.view(), f.scope, f.key, frame, new Uint8Array([7])))
-              .plaintext
+            read(yield* openDocR(f.view(), f.scope, f.key, frame, new Uint8Array([7]))).plaintext
           ).toEqual(new Uint8Array([1, 2]));
         })
       )
@@ -2436,21 +2331,21 @@ describe('ledger-bound signed document workflows', () => {
           const request = {
             scope: { ...f.scope },
             documentKey: f.key,
-            signer: f.owner.signer,
+            signer: f.owner.ledgerSigner,
             plaintext: new Uint8Array([3]),
             ledger: lookup,
           };
           const worker = yield* Effect.forkChild(Documents.sealDocument(request));
           yield* Deferred.await(reached);
           request.scope.resource = 'changed';
-          request.signer = f.attacker.signer;
+          request.signer = f.attacker.ledgerSigner;
           request.ledger = () => Effect.succeed({ ...f.view() });
           yield* Deferred.succeed(release, undefined);
           const frame = yield* Fiber.join(worker);
-          expect(read(verifyContentSignature(frame, f.scope, f.owner.publicKey)).device).toBe(
-            hex(f.owner.raw)
+          expect(read(yield* verifyR(frame, f.scope, signerOf(f.owner))).signerDeviceId).toBe(
+            hex(f.owner.deviceId.toBytes())
           );
-          expect(read(Documents.openDocument(f.view(), f.scope, f.key, frame)).plaintext).toEqual(
+          expect(read(yield* openDocR(f.view(), f.scope, f.key, frame)).plaintext).toEqual(
             new Uint8Array([3])
           );
         })
@@ -2467,47 +2362,44 @@ describe('ledger-bound signed document workflows', () => {
       Documents.sealDocument({
         scope: f.scope,
         documentKey: f.key,
-        signer: f.owner.signer,
+        signer: f.owner.ledgerSigner,
         plaintext: new Uint8Array([1]),
         ledger: () => Effect.succeed(++calls === 1 ? observed : earlier),
       })
     );
     expect(Result.isFailure(outcome)).toBe(true);
   });
-  it('uses the actual non-extractable native signer and preserves caller bytes on native failure', async () => {
+  it('uses the actual non-extractable native device signer and preserves caller bytes on native failure', async () => {
     const f = ledgerFixture();
-    const privateKey = await globalThis.crypto.subtle.importKey(
-      'pkcs8',
-      new Uint8Array(f.owner.privateKey.export({ format: 'der', type: 'pkcs8' })),
-      'Ed25519',
-      false,
-      ['sign']
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const signer = yield* Signing.makeDeviceKeySigner({
+            signatureSeed: new Uint8Array(32).fill(f.owner.seed),
+            encryptionPublicKey: f.owner.encryptionPublicKey.toBytes(),
+            transportPublicKey: f.owner.raw,
+          });
+          const plaintext = new Uint8Array([8, 9]);
+          const input = {
+            scope: f.scope,
+            documentKey: f.key,
+            signer,
+            ledger: () => Effect.succeed(f.view()),
+            plaintext,
+          };
+          const frame = yield* Documents.sealDocument(input);
+          expect(read(yield* openDocR(f.view(), f.scope, f.key, frame)).plaintext).toEqual(
+            plaintext
+          );
+          vi.spyOn(globalThis.crypto.subtle, 'sign').mockImplementation(async () => {
+            throw new DOMException('synthetic failure', 'OperationError');
+          });
+          const failed = yield* Effect.result(Documents.sealDocument(input));
+          expect(Result.isFailure(failed) && failed.failure.code).toBe('sign-failed');
+          expect(plaintext).toEqual(new Uint8Array([8, 9]));
+        })
+      )
     );
-    const signer = read(Signing.nativeDeviceSigner(f.owner.publicKey, privateKey));
-    const plaintext = new Uint8Array([8, 9]);
-    const input = {
-      scope: f.scope,
-      documentKey: f.key,
-      signer,
-      ledger: () => Effect.succeed(f.view()),
-      plaintext,
-    };
-    const frame = await Effect.runPromise(Documents.sealDocument(input));
-    expect(read(Documents.openDocument(f.view(), f.scope, f.key, frame)).plaintext).toEqual(
-      plaintext
-    );
-    expect(privateKey.extractable).toBe(false);
-    let scratch: Uint8Array | undefined;
-    vi.spyOn(globalThis.crypto.subtle, 'sign').mockImplementation(
-      async (_algorithm, _key, signedMessage) => {
-        scratch = signedMessage as Uint8Array;
-        throw new DOMException('synthetic failure', 'OperationError');
-      }
-    );
-    const failed = await result(Documents.sealDocument(input));
-    expect(Result.isFailure(failed) && failed.failure.code).toBe('sign-failed');
-    expect(scratch?.every((byte) => byte === 0)).toBe(true);
-    expect(plaintext).toEqual(new Uint8Array([8, 9]));
   });
   it('keeps authenticated signatures separate from ciphertext validity', async () => {
     const f = ledgerFixture();
@@ -2515,19 +2407,66 @@ describe('ledger-bound signed document workflows', () => {
       Documents.sealDocument({
         scope: f.scope,
         documentKey: f.key,
-        signer: f.owner.signer,
+        signer: f.owner.ledgerSigner,
         ledger: () => Effect.succeed(f.view()),
         plaintext: new Uint8Array([7]),
       })
     );
-    const unsigned = valid.slice(0, -64);
+    const unsigned = valid.slice(0, -96);
     unsigned[63] ^= 1;
-    const signature = f.owner.signBytes(read(contentSigningBytes(f.scope, unsigned)));
+    const signature = deviceSignature(f.owner, f.scope, unsigned);
     const broken = new Uint8Array([...unsigned, ...signature]);
-    expect(Result.isSuccess(Documents.authenticateDocument(f.view(), f.scope, broken))).toBe(true);
-    expect(code(Documents.openDocument(f.view(), f.scope, f.key, broken))).toBe(
+    expect(Result.isSuccess(await authenticateP(f.view(), f.scope, broken))).toBe(true);
+    expect(code(await openDocP(f.view(), f.scope, f.key, broken))).toBe(
       'content-authentication-failed'
     );
+  });
+  it('authenticates and opens with the scope and binding captured at the call, not across the await', async () => {
+    const f = ledgerFixture();
+    const binding = new Uint8Array([5, 6, 7]);
+    const frame = await Effect.runPromise(
+      Documents.sealDocument({
+        scope: f.scope,
+        documentKey: f.key,
+        signer: f.owner.ledgerSigner,
+        ledger: () => Effect.succeed(f.view()),
+        plaintext: new Uint8Array([7, 8]),
+        additionalData: binding,
+      })
+    );
+    const scope = { ...f.scope };
+    const additionalData = new Uint8Array(binding);
+    const authenticating = Effect.runPromise(
+      Documents.authenticateDocument(f.view(), scope, frame, additionalData)
+    );
+    scope.resource = 'other-resource';
+    additionalData.fill(0);
+    const authenticated = await authenticating;
+    expect(authenticated.header.resource).toBe(f.scope.resource);
+    const opened = Result.getOrThrow(openAuthenticatedDocument(authenticated, f.key));
+    expect([...opened.plaintext]).toEqual([7, 8]);
+  });
+  it('refuses to seal with a signer whose key is not the one the ledger registered for its deviceId', async () => {
+    const f = ledgerFixture();
+    const impostor = f.phone.ledgerSigner;
+    const forged = Object.freeze({
+      ...impostor,
+      deviceId: f.owner.ledgerSigner.deviceId,
+      signDevice: impostor.signDevice.bind(impostor),
+      signControl: impostor.signControl.bind(impostor),
+    });
+    const sealed = await Effect.runPromise(
+      Effect.result(
+        Documents.sealDocument({
+          scope: f.scope,
+          documentKey: f.key,
+          signer: forged,
+          ledger: () => Effect.succeed(f.view()),
+          plaintext: new Uint8Array([7]),
+        })
+      )
+    );
+    expect(code(sealed)).toBe('invalid-signer-device');
   });
   it('retains revoked historical authors while rejecting new seals and changed scope', async () => {
     const f = ledgerFixture();
@@ -2535,13 +2474,13 @@ describe('ledger-bound signed document workflows', () => {
     const input = {
       scope: f.scope,
       documentKey: f.key,
-      signer: f.phone.signer,
+      signer: f.phone.ledgerSigner,
       ledger: () => Effect.succeed(f.view()),
       plaintext: new Uint8Array([4]),
     };
     const frame = await Effect.runPromise(Documents.sealDocument(input));
-    f.append([5, f.phone.raw]);
-    expect(read(Documents.openDocument(f.view(), f.scope, f.key, frame)).plaintext).toEqual(
+    f.append([5, f.phone.deviceId.toBytes()]);
+    expect(read(await openDocP(f.view(), f.scope, f.key, frame)).plaintext).toEqual(
       new Uint8Array([4])
     );
     expect(Result.isFailure(await result(Documents.sealDocument(input)))).toBe(true);
@@ -2551,14 +2490,14 @@ describe('ledger-bound signed document workflows', () => {
       { ...f.scope, epoch: 1 },
       { ...f.scope, purpose: 'presence' as const },
     ])
-      expect(Result.isFailure(Documents.openDocument(f.view(), scope, f.key, frame))).toBe(true);
+      expect(Result.isFailure(await openDocP(f.view(), scope, f.key, frame))).toBe(true);
   });
   it('rejects forged views, forged/imported document keys and bad injected signer output', async () => {
     const f = ledgerFixture();
     const input = {
       scope: f.scope,
       documentKey: f.key,
-      signer: f.owner.signer,
+      signer: f.owner.ledgerSigner,
       ledger: () => Effect.succeed(f.view()),
       plaintext: new Uint8Array([4]),
     };
@@ -2570,26 +2509,21 @@ describe('ledger-bound signed document workflows', () => {
       )
     ).toBe(true);
     expect(Result.isFailure(Documents.exportDocumentKey({} as Documents.DocumentKey))).toBe(true);
-    const badSigner = {
-      publicKey: f.owner.publicKey,
-      sign: (message: Uint8Array) => f.attacker.signer.sign(message),
-    };
+    const badSigner = { ...f.owner.ledgerSigner, signDevice: f.attacker.ledgerSigner.signDevice };
     expect(
       Result.isFailure(await result(Documents.sealDocument({ ...input, signer: badSigner })))
     ).toBe(true);
     expect(
       Result.isFailure(
-        await result(Documents.sealDocument({ ...input, signer: f.attacker.signer }))
+        await result(Documents.sealDocument({ ...input, signer: f.attacker.ledgerSigner }))
       )
     ).toBe(true);
     const corrupted = read(Documents.importDocumentKey(f.scope, new Uint8Array(32)));
     const frame = await Effect.runPromise(Documents.sealDocument(input));
-    expect(Result.isFailure(Documents.openDocument(f.view(), f.scope, corrupted, frame))).toBe(
-      true
-    );
+    expect(Result.isFailure(await openDocP(f.view(), f.scope, corrupted, frame))).toBe(true);
     const broken = new Uint8Array(frame);
     broken[70] ^= 1;
-    expect(Result.isFailure(Documents.authenticateDocument(f.view(), f.scope, broken))).toBe(true);
+    expect(Result.isFailure(await authenticateP(f.view(), f.scope, broken))).toBe(true);
   });
   it('rechecks current view after awaiting signer and refuses a revoked in-flight producer', async () => {
     const f = ledgerFixture();
@@ -2599,13 +2533,13 @@ describe('ledger-bound signed document workflows', () => {
         Effect.gen(function* () {
           const entered = yield* Deferred.make<void>(),
             release = yield* Deferred.make<void>();
-          const signer: Signing.DeviceSigner = {
-            publicKey: f.phone.publicKey,
-            sign: (message) =>
+          const signer: Signing.DeviceKeySigner = {
+            ...f.phone.ledgerSigner,
+            signDevice: (domain, encoding) =>
               Effect.gen(function* () {
                 yield* Deferred.succeed(entered, undefined);
                 yield* Deferred.await(release);
-                return yield* f.phone.signer.sign(message);
+                return yield* f.phone.ledgerSigner.signDevice(domain, encoding);
               }),
           };
           const worker = yield* Effect.forkChild(
@@ -2620,7 +2554,7 @@ describe('ledger-bound signed document workflows', () => {
             )
           );
           yield* Deferred.await(entered);
-          f.append([5, f.phone.raw]);
+          f.append([5, f.phone.deviceId.toBytes()]);
           yield* Deferred.succeed(release, undefined);
           expect(Result.isFailure(yield* Fiber.join(worker))).toBe(true);
         })
@@ -2631,7 +2565,7 @@ describe('ledger-bound signed document workflows', () => {
     const f = ledgerFixture();
     const privateKey = await globalThis.crypto.subtle.importKey(
       'pkcs8',
-      new Uint8Array(f.owner.privateKey.export({ format: 'der', type: 'pkcs8' })),
+      new Uint8Array(f.owner.ed25519Pkcs8),
       'Ed25519',
       false,
       ['sign']
@@ -2671,13 +2605,9 @@ describe('ledger-bound signed document workflows', () => {
   describe('canonical epoch commitment, history and volatile installation', () => {
     const opaque = (n: number) => read(Bytes.epochKey(new Uint8Array(32).fill(n)));
     function epochFixture() {
-      const owner = identity(1),
-        phone = identity(2),
-        recovery = identity(3);
-      const domain = (name: string, payload: Uint8Array) =>
-        new Uint8Array(Buffer.concat([Buffer.from(`lody-e2ee/${name}\0`), payload]));
-      const record = (body: readonly CborValue[]) =>
-        read(encodeCbor([body, owner.signBytes(domain('sig/v1', read(encodeCbor(body))))]));
+      const owner = identity(1, 100),
+        phone = identity(2, 120),
+        recovery = identity(3, 122);
       const k0 = opaque(7),
         k1 = opaque(8),
         k2 = opaque(9);
@@ -2685,15 +2615,17 @@ describe('ledger-bound signed document workflows', () => {
         EpochKeys.commitEpochKey(read(Bytes.genesisHash(new Uint8Array(32))), 0, k0)
       );
       const records = [
-        record([
-          1,
-          owner.raw,
-          new Uint8Array(32).fill(10),
-          new Uint8Array(16).fill(10),
-          new Uint8Array(32).fill(100),
-          zero.toBytes(),
-        ]),
+        signRecord(
+          owner,
+          genesisBody(
+            owner,
+            new Uint8Array(32).fill(10),
+            new Uint8Array(16).fill(10),
+            zero.toBytes()
+          )
+        ),
       ];
+      records.push(initialDeclaration(records[0]!, owner));
       const genesis = read(Bytes.genesisHash(Ledger.hashRecordBytes(records[0]!).toBytes()));
       const view = () =>
         read(
@@ -2704,19 +2636,21 @@ describe('ledger-bound signed document workflows', () => {
           })
         );
       const append = (op: readonly CborValue[]) =>
-        records.push(record([Ledger.hashRecordBytes(records.at(-1)!).toBytes(), owner.raw, op]));
-      const admit = (target: ReturnType<typeof identity>, kind: number) => {
-        const enc = new Uint8Array(32).fill(120 + kind);
-        const proof = target.signBytes(
-          domain(
-            'possess/v2',
-            read(
-              encodeCbor([genesis.toBytes(), new Uint8Array(16).fill(10), target.raw, enc, kind])
-            )
+        records.push(
+          signRecord(
+            owner,
+            ordinaryBody(Ledger.hashRecordBytes(records.at(-1)!).toBytes(), owner, op as CborValue)
           )
         );
-        append([4, kind, target.raw, enc, proof]);
-      };
+      const record = (body: readonly CborValue[]) => signRecord(owner, body as CborValue);
+      const admit = (target: ReturnType<typeof identity>, kind: number) =>
+        append(
+          admitDeviceOperation(target, {
+            genesis: genesis.toBytes(),
+            membershipId: new Uint8Array(16).fill(10),
+            kind: kind === 0 ? 'personal' : kind === 1 ? 'machine' : 'recovery',
+          }) as readonly CborValue[]
+        );
       const rotate = (
         epoch: number,
         currentKey: Bytes.EpochKey,

@@ -23,8 +23,11 @@ import {
 import {
   deriveLocationsFromRawInput,
   deriveLocationsFromToolCallContent,
+  mergeTerminalOutputSnapshot as mergeBoundedTerminalOutputSnapshot,
   stripToolCallContentForHistory,
   truncateToolTextForHistory,
+  truncateUtf8Tail,
+  utf8Head,
 } from './tool-call-history';
 import {
   parseLodyTaskMeta,
@@ -188,7 +191,6 @@ const getToolCallActivityKind = (
  * separate (and larger) limit.
  */
 export const MAX_STORED_TERMINAL_OUTPUT_BYTES = 1024;
-const utf8Encoder = new TextEncoder();
 
 const defaultCreateId = (): string => {
   const maybeCrypto = (globalThis as unknown as { crypto?: { randomUUID?: () => string } }).crypto;
@@ -205,40 +207,13 @@ const canAppendAssistantDeltas = (
 
 /**
  * Keep a valid UTF-8 tail without splitting a Unicode code point.
- *
- * `TextEncoder` is used rather than `String#length`: Loro stores strings as
- * UTF-8 and emoji/CJK text otherwise makes the apparent 1 KiB bound false.
+ * Loro stores strings as UTF-8, so emoji/CJK text is bounded in UTF-8 bytes.
  */
 export const truncateTerminalOutputForHistory = (
   output: string
 ): { output: string; didTruncate: boolean } => {
-  if (
-    output.length <= MAX_STORED_TERMINAL_OUTPUT_BYTES &&
-    utf8Encoder.encode(output).byteLength <= MAX_STORED_TERMINAL_OUTPUT_BYTES
-  ) {
-    return { output, didTruncate: false };
-  }
-
-  let start = output.length;
-  let bytes = 0;
-  while (start > 0) {
-    const previous = output.charCodeAt(start - 1);
-    const beforePrevious = start >= 2 ? output.charCodeAt(start - 2) : 0;
-    const codePointStart =
-      previous >= 0xdc00 &&
-      previous <= 0xdfff &&
-      beforePrevious >= 0xd800 &&
-      beforePrevious <= 0xdbff
-        ? start - 2
-        : start - 1;
-    const codePoint = output.slice(codePointStart, start);
-    const codePointBytes = utf8Encoder.encode(codePoint).byteLength;
-    if (bytes + codePointBytes > MAX_STORED_TERMINAL_OUTPUT_BYTES) break;
-    bytes += codePointBytes;
-    start = codePointStart;
-  }
-
-  return { output: output.slice(start), didTruncate: true };
+  const result = truncateUtf8Tail(output, MAX_STORED_TERMINAL_OUTPUT_BYTES);
+  return { output: result.text, didTruncate: result.truncated };
 };
 
 /** Normalize all streams of one tool call into one shared combined 1 KiB tail. */
@@ -295,28 +270,6 @@ const normalizeTerminalOutputsForHistory = (
 export const MAX_STORED_TERMINAL_COMMAND_BYTES = 1024;
 const TERMINAL_COMMAND_TRUNCATION_MARKER = '…';
 const TERMINAL_COMMAND_TRUNCATION_MARKER_BYTES = 3;
-
-/**
- * The longest head of `value` within `maxBytes` UTF-8 bytes that does not split
- * a code point. Counts in place so a multi-megabyte string is never encoded.
- */
-const utf8Head = (value: string, maxBytes: number): { end: number; bytes: number } => {
-  let end = 0;
-  let bytes = 0;
-  while (end < value.length) {
-    const unit = value.charCodeAt(end);
-    const isPair =
-      unit >= 0xd800 &&
-      unit <= 0xdbff &&
-      end + 1 < value.length &&
-      (value.charCodeAt(end + 1) & 0xfc00) === 0xdc00;
-    const width = unit < 0x80 ? 1 : unit < 0x800 ? 2 : isPair ? 4 : 3;
-    if (bytes + width > maxBytes) break;
-    bytes += width;
-    end += isPair ? 2 : 1;
-  }
-  return { end, bytes };
-};
 
 /** Keep the head of a command and its args within one shared 1 KiB budget. */
 export const truncateTerminalCommandForHistory = <
@@ -805,33 +758,12 @@ const compactAdjacentTextAndThought = (items: MessageContent[]): MessageContent[
   return compacted;
 };
 
-function mergeTerminalOutputSnapshot(current: string, incoming: string): string {
-  if (!incoming) return current;
-  if (!current) return incoming;
-
-  if (incoming.startsWith(current)) {
-    return current + incoming.slice(current.length);
-  }
-
-  if (incoming === current) {
-    return current;
-  }
-
-  if (shouldDedupeChunk(incoming) && current.endsWith(incoming)) {
-    return current;
-  }
-
-  const maxWindow = 4096;
-  const minOverlap = 24;
-  const maxOverlap = Math.min(current.length, incoming.length, maxWindow);
-  for (let overlap = maxOverlap; overlap >= minOverlap; overlap--) {
-    if (current.slice(-overlap) === incoming.slice(0, overlap)) {
-      return current + incoming.slice(overlap);
-    }
-  }
-
-  return incoming;
-}
+const mergeTerminalOutputSnapshot = (current: string, incoming: string): string =>
+  mergeBoundedTerminalOutputSnapshot(current, incoming, {
+    maxWindow: 4096,
+    minOverlap: 24,
+    shouldDedupeSuffix: shouldDedupeChunk,
+  });
 
 export type AgentHistoryTextAppend = {
   turnId: string;
@@ -1404,7 +1336,7 @@ export const buildMessageContentFromNotification = (
               isLatest: true,
             },
           ];
-        case 'file':
+        default:
           return [];
       }
     case 'plan_removed':

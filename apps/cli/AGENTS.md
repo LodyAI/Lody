@@ -69,15 +69,14 @@ Root `AGENTS.md` applies; this file adds CLI context. Build, PR-poller, and adap
 - Prefer Effect v4 for new/refactored CLI code; follow the [Effect guide](../../.agents/docs/cli-effect-ts.md).
 - Processes use `@lody/shared/node/process` (wiring: `src/platform/process-options`);
   [rules](../../packages/shared/src/node/AGENTS.md), enforced by `check:cli-process-boundary`.
-- Strict tsconfig, no `any` or non-null assertions, Zod at every foreign boundary:
-  context/cli-type-safety.md.
+- Strict tsconfig, no `any` or non-null assertions, Zod at every foreign boundary.
 - Shared start/probe/load promises share only in-flight attempts or successes; a failure must not be
   cached until restart. An unprovable local fact degrades its own action instead of blocking unrelated
   work, and every user-path wait is bounded ([rules](../../.agents/docs/failure-containment.md#rules)).
 - After a remote prompt arrives, only correctness-critical setup may block before ACP
-  `agent.prompt`; never await notifications, analytics, or UI summaries
-  (context/cli-prompt-hot-path.md).
-- Startup order/timing traces: context/cli-startup.md.
+  `agent.prompt`; never await notifications, analytics, or UI summaries.
+- Startup order and timing traces live under `startup.*` spans in `src/commands/start.ts` and
+  `src/lib/lody-fleet.ts`.
 - The daemon file log always keeps `debug`, so a per-token or per-tick `logger.debug` evicts the 20 MB
   rotation window. Move it to `logger.trace` (`LODY_LOG_TRACE=1`) only if its subsystem's failures
   stay diagnosable without it; keep failing/slow branches at `debug`
@@ -85,11 +84,13 @@ Root `AGENTS.md` applies; this file adds CLI context. Build, PR-poller, and adap
 - File logs use `createFileTransport`; a raw `DailyRotateFile` makes a full disk crash the daemon.
 - A sync confirmation that fails on timeout waits ≥ `SYNC_CONFIRMATION_TIMEOUT_MS` (30s); waits
   that continue on timeout may be shorter.
-- Read context/local-agent-ownership.md before changing local ports/sockets, daemon PID state,
-  Electron/daemon startup, Supervisor retries, or Worker shutdown; health probes are observation
-  only and never authorize PID killing.
-- Read context/terminal-output-lifecycle.md before changing ACP terminal notification handling or
-  history compaction.
+- Read [commands lifecycle](src/commands/AGENTS.md#process-and-daemon-lifecycle) and
+  [failure containment](../../.agents/docs/failure-containment.md) before changing local
+  ports/sockets, daemon PID state, Electron/daemon startup, Supervisor retries, or Worker shutdown;
+  health probes are observation only and never authorize PID killing.
+- Read [ACP rules](src/lib/acp/AGENTS.md) and
+  [session-data rules](../../packages/shared/src/session-data/AGENTS.md) before changing ACP
+  terminal notification handling or history compaction.
 
 ## Cross-entry agent contracts
 

@@ -10,8 +10,21 @@ import {
   ScheduleDefinitionSchema,
   type ScheduleAuthorizationRequest,
 } from '@lody/shared';
-import { verifyExecutionIntent, type Bytes } from '@lody/e2ee-core/protocol';
+import { Bytes, verifyExecutionIntent } from '@lody/e2ee-core/protocol';
 import type { AuthorizeEncryptedExecution, ExecutionAuthorization } from './agent-execution';
+
+type ScheduleLedgerState = {
+  readonly devices: ReadonlyMap<
+    string,
+    {
+      readonly kind?: string;
+      readonly keyBundle: {
+        readonly signingPublicKey: Uint8Array;
+        readonly transportPublicKey: Uint8Array;
+      };
+    }
+  >;
+};
 
 /** The schedule document as it is now; the fingerprint is always recomputed from it. */
 function currentDocument(doc: LoroDoc, scheduleId: string) {
@@ -37,6 +50,8 @@ export const authorizeEncryptedSchedule = Effect.fnUntraced(function* (options: 
   genesis: Bytes.GenesisHash;
   request: ScheduleAuthorizationRequest;
   doc: LoroDoc;
+  ledger: () => Effect.Effect<{ inspectState(): ScheduleLedgerState }, unknown>;
+  refreshLedger?: Effect.Effect<void, unknown>;
   authorizeExecution: AuthorizeEncryptedExecution;
   /** Actual resolved Session target at start; omitted at handoff, which uses the signed definition. */
   executionTarget?: { localProjectId?: string };
@@ -54,6 +69,7 @@ export const authorizeEncryptedSchedule = Effect.fnUntraced(function* (options: 
   }).pipe(Effect.catch(() => Effect.succeed(undefined)));
   if (!document || (!document.definition.enabled && !request.manualRunKey))
     return denied('e2ee_schedule_not_authorized');
+  let state = (yield* options.ledger()).inspectState();
   const signers: string[] = [];
   for (const manualRunKey of request.manualRunKey
     ? [undefined, request.manualRunKey]
@@ -76,9 +92,19 @@ export const authorizeEncryptedSchedule = Effect.fnUntraced(function* (options: 
       return denied('e2ee_schedule_not_authorized');
     if (selected.e2eeIntent === undefined) return denied('e2ee_signature_missing');
     const record = decodeE2eeIntentRecord(selected.e2eeIntent);
+    if (!record || record.kind !== E2EE_INTENT_KIND.scheduleDeclaration)
+      return denied('e2ee_signature_invalid');
+    const ledgerHead = Bytes.recordHash(record.ledgerHead);
+    if (Result.isFailure(ledgerHead)) return denied('e2ee_signature_invalid');
+    const signerDeviceId = Buffer.from(record.signerDeviceId).toString('hex');
+    let device = state.devices.get(signerDeviceId);
+    if (!device && options.refreshLedger) {
+      yield* Effect.result(options.refreshLedger);
+      state = (yield* options.ledger()).inspectState();
+      device = state.devices.get(signerDeviceId);
+    }
+    if (!device || device.kind === 'recovery') return denied('e2ee_schedule_not_authorized');
     if (
-      !record ||
-      record.kind !== E2EE_INTENT_KIND.scheduleDeclaration ||
       Result.isFailure(
         verifyExecutionIntent(
           {
@@ -86,14 +112,16 @@ export const authorizeEncryptedSchedule = Effect.fnUntraced(function* (options: 
             genesis: options.genesis,
             workspaceId: options.workspaceId,
             contentDigest: Buffer.from(subject.contentDigest, 'hex'),
+            ledgerPosition: record.ledgerPosition,
+            ledgerHead: ledgerHead.success,
           },
-          record.signer,
+          device.keyBundle.signingPublicKey,
           record.signature
         )
       )
     )
       return denied('e2ee_signature_invalid');
-    signers.push(Buffer.from(record.signer).toString('hex'));
+    signers.push(Buffer.from(device.keyBundle.transportPublicKey).toString('hex'));
   }
   let localProjectId = options.executionTarget?.localProjectId;
   if (!options.executionTarget) {

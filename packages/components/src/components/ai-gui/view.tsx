@@ -135,7 +135,7 @@ import { scrollDebug } from '@/hooks/scroll-debug-log';
 import { readSessionTurnTokenUsage, type SessionTurnTokenUsage } from '@lody/shared/session-data';
 import { formatCompactNumber, formatUsdAmount } from '@/lib/format-compact-number';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
-import type { EngineRow } from '@/lib/conversation-scroll/types';
+import type { EngineRow, EntryAnchorRequest } from '@/lib/conversation-scroll/types';
 import { EngineConversationScroller } from './conversation-list/engine-conversation-scroller';
 import type {
   ConversationListHandle,
@@ -380,6 +380,75 @@ import {
   getThoughtSearchBlockId,
 } from '@/lib/session-chat-search';
 
+import { PluginSessionActions } from '../../plugins/shell-surfaces';
+import { fences, TranscriptMarkdown, TranscriptTool } from '../../plugins/transcript-surfaces';
+import { eventRefs, toolFact } from '../../plugins/session-events';
+import type { ObservedToolCall } from '@lody/plugin-sdk';
+function useTranscriptTarget(sessionId: SessionId) {
+  const workspaceId = useSessionCopyWorkspaceId();
+  const meta = useAtomValue(sessionMetaAtomFamily(getSessionRoomId(sessionId)));
+  return workspaceId && meta ? eventRefs(workspaceId, meta) : undefined;
+}
+function PluginTurnActions({ sessionId, turnId }: { sessionId: SessionId; turnId: string }) {
+  const target = useTranscriptTarget(sessionId);
+  return target ? <PluginSessionActions session={target.session} turnId={turnId} /> : null;
+}
+function PluginMarkdown({
+  sessionId,
+  turnId,
+  ordinal,
+  ...props
+}: React.ComponentProps<typeof MarkdownBlock> & {
+  sessionId: SessionId;
+  turnId: string;
+  ordinal: number;
+}) {
+  const target = useTranscriptTarget(sessionId);
+  return (
+    <TranscriptMarkdown
+      target={target}
+      turnId={turnId}
+      ordinal={ordinal}
+      streaming={!!props.isStreaming}
+      text={props.text}
+      render={(text, prose) => (
+        <MarkdownBlock
+          {...props}
+          text={text}
+          searchBlockId={prose ? props.searchBlockId : undefined}
+        />
+      )}
+    />
+  );
+}
+function PluginTool({
+  sessionId,
+  tool,
+  children,
+}: {
+  sessionId: SessionId;
+  tool: ToolCallMessage;
+  children: ReactNode;
+}) {
+  const target = useTranscriptTarget(sessionId);
+  const fact = toolFact(tool);
+  const name = fact.toolName.split('__');
+  return (
+    <TranscriptTool
+      target={target}
+      call={{
+        ...fact,
+        mcpServer: name[0] === 'mcp' ? name[1] : undefined,
+        rawInput: tool.rawInput as ObservedToolCall['rawInput'],
+        rawOutput: tool.rawOutput as ObservedToolCall['rawOutput'],
+        command: typeof tool.rawInput?.command === 'string' ? tool.rawInput.command : undefined,
+        outputText:
+          typeof tool.rawOutput === 'string' ? tool.rawOutput : JSON.stringify(tool.rawOutput),
+      }}
+      raw={children}
+    />
+  );
+}
 const EMPTY_GALLERY_ENTRIES: readonly SessionImageGalleryEntry[] = [];
 
 /**
@@ -1833,6 +1902,12 @@ function ConversationVirtualRow({ index, ...props }: ConversationRowComponentPro
   );
 }
 
+export interface UnreadEntryAnchor {
+  token: number;
+  active: boolean;
+  synced: boolean;
+}
+
 export interface SessionChatStreamViewProps {
   /** Optional for static readers; the connected stream supplies its windowed history. */
   conversationView?: ConversationView | null;
@@ -1842,6 +1917,7 @@ export interface SessionChatStreamViewProps {
    * `display: none` passes false: its scroll engine pauses until shown.
    */
   isVisible?: boolean;
+  unreadEntry?: UnreadEntryAnchor | null;
   items: ChatStreamItem[];
   sessionId: SessionId;
   /**
@@ -3017,6 +3093,7 @@ export const SessionChatStreamView = forwardRef<
       conversationView,
       initialWindowReady = true,
       isVisible = true,
+      unreadEntry = null,
       className,
       xstyle,
       leadingContent,
@@ -3222,6 +3299,36 @@ export const SessionChatStreamView = forwardRef<
           : EMPTY_STRING_SET,
       [queuedBehindActiveTurnKey]
     );
+    const entryAnchor = useMemo<EntryAnchorRequest | null>(() => {
+      if (!unreadEntry?.active || unreadEntry.token <= 0) return null;
+      let rowKey: string | null = null;
+      for (let i = virtualRows.length - 1; i >= 0; i -= 1) {
+        const row = virtualRows[i]!;
+        if (
+          row.type === 'standard' &&
+          row.item.type === 'message' &&
+          row.item.message.role === 'user'
+        ) {
+          if (queuedBehindActiveTurnIds.has(row.item.message.id)) {
+            continue;
+          }
+          rowKey = row.key;
+          break;
+        }
+        if (row.type === 'placeholder' && row.item.row.role === 'user') {
+          if (queuedBehindActiveTurnIds.has(row.item.row.id)) {
+            continue;
+          }
+          rowKey = row.key;
+          break;
+        }
+      }
+      return {
+        token: unreadEntry.token,
+        rowKey,
+        synced: unreadEntry.synced,
+      };
+    }, [queuedBehindActiveTurnIds, unreadEntry, virtualRows]);
     const lastLiveAnchorRowIndex = useMemo(() => {
       let index = virtualRows.length - 1;
       while (index >= 0 && isTrailingAwaitingUserRow(virtualRows[index])) {
@@ -4128,6 +4235,7 @@ export const SessionChatStreamView = forwardRef<
                     keepMounted={nativeTextSelection.keepMounted}
                     initialWindowReady={initialWindowReady}
                     hidden={!isVisible}
+                    entryAnchor={entryAnchor}
                     suppressAutoScrollRef={autoScrollSuppressedRef}
                     onAtBottomChange={onAtBottomChange}
                     onScroll={handleStreamScroll}
@@ -7863,6 +7971,9 @@ const AssistantChatItem = memo(function AssistantChatItem({
         const { entry } = content.block;
         return renderAssistantContent(entry.content, row.item.sessionId, {
           messageId: message.id,
+          ordinal: (message.items ?? [])
+            .slice(0, entry.itemIndex)
+            .reduce((n, i) => n + (i.type === 'text' ? fences(i.text).length : 0), 0),
           itemIndex: entry.itemIndex,
           isStreaming: message.finished !== true,
           onFilePathClick,
@@ -7890,12 +8001,14 @@ const AssistantChatItem = memo(function AssistantChatItem({
            rail. The disclosure chevron and the group header carry the
            hierarchy — see `cardSiblingGap` above and `ai-gui/AGENTS.md`. */
         return isAssistantToolCallActivityEntry(entry) ? (
-          <AssistantToolCallVirtualRow
-            messageId={message.id}
-            entry={entry}
-            onFilePathClick={onFilePathClick}
-            fontSize={conversationFontSize}
-          />
+          <PluginTool tool={entry.content} sessionId={row.item.sessionId}>
+            <AssistantToolCallVirtualRow
+              messageId={message.id}
+              entry={entry}
+              onFilePathClick={onFilePathClick}
+              fontSize={conversationFontSize}
+            />
+          </PluginTool>
         ) : (
           <AssistantThoughtVirtualRow
             messageId={message.id}
@@ -7944,6 +8057,7 @@ const AssistantChatItem = memo(function AssistantChatItem({
                 <AgentActivityStatus {...liveStatus} message={message} />
               </div>
             ) : null}
+            <PluginTurnActions sessionId={row.item.sessionId} turnId={message.id} />
             <AssistantTurnFooter
               message={message}
               sessionId={row.item.sessionId}
@@ -8248,6 +8362,7 @@ const renderAssistantContent = (
   options?: {
     messageId: string;
     itemIndex: number;
+    ordinal?: number;
     isStreaming?: boolean;
     onFilePathClick?: (filePath: string) => void;
     conversationFontSize?: ConversationFontSize;
@@ -8264,7 +8379,10 @@ const renderAssistantContent = (
   switch (content.type) {
     case 'text':
       return (
-        <MarkdownBlock
+        <PluginMarkdown
+          turnId={messageId}
+          sessionId={sessionId}
+          ordinal={options?.ordinal ?? 0}
           text={content.text}
           size={conversationFontSize}
           isStreaming={options?.isStreaming}
@@ -8343,11 +8461,13 @@ const renderAssistantContent = (
           planRenderedSeparately={options?.planRenderedSeparately}
         />
       ) : (
-        <ToolCallCard
-          toolCall={content}
-          onFilePathClick={options?.onFilePathClick}
-          fontSize={conversationFontSize}
-        />
+        <PluginTool sessionId={sessionId} tool={content}>
+          <ToolCallCard
+            toolCall={content}
+            onFilePathClick={options?.onFilePathClick}
+            fontSize={conversationFontSize}
+          />
+        </PluginTool>
       );
     case 'available_commands':
       return null;

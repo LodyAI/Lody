@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import Database from 'better-sqlite3';
 import { makeLabProcessActor } from '../src/platform/process-actor';
 import { exportDevice } from '../src/platform/device';
@@ -12,7 +13,7 @@ import { generateDevice } from '../src/platform/device';
 import { makeSqliteProtectedEpochKeys } from '@lody/e2ee-core/internal';
 import { signGenesisRecord } from '@lody/e2ee-core/protocol';
 import { hashRecordBytes, verifyLedger } from '@lody/e2ee-core/protocol';
-import { prepareJoinRequest } from '@lody/e2ee-core/protocol';
+import { prepareMemberJoin } from '@lody/e2ee-core/protocol';
 import { makeLabHttpIdentity } from '../src/platform/http-identity';
 import { decodeRecord } from '@lody/e2ee-core/protocol';
 import {
@@ -38,8 +39,7 @@ it('creates through the public facade only after protected initial-key readback,
           const device = yield* generateDevice(),
             key = Result.getOrThrow(Bytes.epochKey(crypto.getRandomValues(new Uint8Array(32))));
           const generated = yield* signGenesisRecord({
-            signer: device,
-            encryptionPublicKey: device.enc,
+            signer: device.ledgerSigner,
             initialKey: key,
             membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(215))),
             userId: Result.getOrThrow(Bytes.userId(new Uint8Array(32).fill(216))),
@@ -166,10 +166,9 @@ it('receives an inviter-pinned snapshot through the join mailbox, reopens its lo
             genesis: f.genesis,
           });
           const peer = yield* peerIdentity.authenticate(f.peer, 'unbound');
-          const request = yield* prepareJoinRequest({
+          const request = yield* prepareMemberJoin({
             genesis: f.genesis,
-            signer: f.peer,
-            encryptionPublicKey: f.peer.enc,
+            signer: f.peer.ledgerSigner,
             userId: Result.getOrThrow(Bytes.userId(new Uint8Array(32).fill(211))),
             requestId: Result.getOrThrow(Bytes.requestId(new Uint8Array(16).fill(212))),
             expiresAt: null,
@@ -189,7 +188,7 @@ it('receives an inviter-pinned snapshot through the join mailbox, reopens its lo
             signer: f.owner,
             ledger: f.ledger,
             offset: () => Effect.succeed(offset),
-            requestId: request.requestId,
+            requestId: request.request.requestId,
             mailbox: owner.invitationMailbox,
           });
           const reads: string[] = [];
@@ -208,7 +207,7 @@ it('receives an inviter-pinned snapshot through the join mailbox, reopens its lo
             documents: [],
             invitation: {
               pin: issued.pin,
-              requestId: request.requestId,
+              requestId: request.request.requestId,
               path: join(root, 'invitation.sqlite'),
               mode: 'create' as const,
             },
@@ -236,14 +235,12 @@ it('receives an inviter-pinned snapshot through the join mailbox, reopens its lo
             ...f.input('owner', 'create'),
             documents: [],
           });
-          const revoked = yield* honest.submit({ _tag: 'RevokeDevice', target: f.peer.publicKey });
+          const revoked = yield* honest.submit({ _tag: 'RevokeDevice', target: f.peer.deviceId });
           if (revoked.outcome !== 'Committed') throw new Error('revocation');
           yield* honest.acknowledge(revoked);
           const observed = yield* reopened.refresh();
           expect(
-            observed.view
-              .inspectState()
-              .devices.has(Buffer.from(f.peer.publicKey.toBytes()).toString('hex'))
+            deviceByTransportKey(observed.view.inspectState(), f.peer.publicKey) !== undefined
           ).toBe(false);
           expect(Result.isFailure(yield* Effect.result(reopened.keyRound()))).toBe(true);
           const disk = new Database(config.path, { readonly: true });
@@ -370,7 +367,7 @@ it('exposes verified rotation state and drives a permitted required rotation thr
           expect(yield* owner.rotateIfRequired()).toBeNull();
           const revoked = yield* owner.submit({
             _tag: 'RevokeDevice',
-            target: f.devices.get('retired')!.publicKey,
+            target: f.devices.get('retired')!.deviceId,
           });
           yield* owner.acknowledge(revoked);
           expect(yield* owner.rotationStatus()).toEqual({
@@ -446,7 +443,7 @@ it('publishes and installs real new epochs, distributes them, resumes current-ep
 
           const unused = yield* owner.submit({
             _tag: 'RevokeDevice',
-            target: f.devices.get('retired')!.publicKey,
+            target: f.devices.get('retired')!.deviceId,
           });
           yield* owner.acknowledge(unused);
           const first = yield* owner.rotateEpoch();
@@ -467,7 +464,7 @@ it('publishes and installs real new epochs, distributes them, resumes current-ep
 
           // A real device revocation requires a further publication before new
           // writes. The publisher clears that state through the existing E7.
-          const revoked = yield* owner.submit({ _tag: 'RevokeDevice', target: f.peer.publicKey });
+          const revoked = yield* owner.submit({ _tag: 'RevokeDevice', target: f.peer.deviceId });
           yield* owner.acknowledge(revoked);
           expect((yield* owner.current()).view.inspectState().epoch.rotationRequired).toBe(true);
           const second = yield* owner.rotateEpoch();
@@ -751,7 +748,7 @@ it('durably retries an unadmitted join original after a lost receipt, then start
           });
           const requests = yield* owner.listJoins();
           expect(requests).toHaveLength(1);
-          expect(requests[0]!.requestId.equals(submitted.requestId)).toBe(true);
+          expect(requests[0]!.request.requestId.equals(submitted.request.requestId)).toBe(true);
           const result = yield* owner.approveJoin(
             submitted,
             Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(125)))
@@ -794,10 +791,7 @@ it('durably retries an unadmitted join original after a lost receipt, then start
             'removeMemberAndPublishEpoch'
           );
           expect(
-            f
-              .view()
-              .inspectState()
-              .devices.has(Buffer.from(device.publicKey.toBytes()).toString('hex'))
+            deviceByTransportKey(f.view().inspectState(), device.publicKey) !== undefined
           ).toBe(false);
           expect(f.view().inspectState().epoch.rotationRequired).toBe(false);
           yield* owner.acknowledgeEpochRotation(removal);
@@ -805,9 +799,7 @@ it('durably retries an unadmitted join original after a lost receipt, then start
           yield* owner.append('loro', ' / after removal');
           const removedView = yield* session.refresh();
           expect(
-            removedView.view
-              .inspectState()
-              .devices.has(Buffer.from(device.publicKey.toBytes()).toString('hex'))
+            deviceByTransportKey(removedView.view.inspectState(), device.publicKey) !== undefined
           ).toBe(false);
           expect(yield* session.text('loro')).toBe('only admitted readers');
           expect(Result.isFailure(yield* Effect.result(session.pull('loro')))).toBe(true);
@@ -909,7 +901,7 @@ it('continues blocked repair pages, retries a lost HTTP ACK after reopen and exp
           const blocked = yield* owner.keyRound(1);
           expect(blocked.reconciliation.scheduled).toBe(0);
           expect(blocked.reconciliation.blocked).toEqual([
-            Buffer.from(f.peer.publicKey.toBytes()).toString('hex'),
+            Buffer.from(f.peer.deviceId.toBytes()).toString('hex'),
           ]);
           expect((yield* owner.deliveryResults()).items).toEqual([firstDelivery]);
           yield* owner.acknowledgeDelivery(firstDelivery.id);

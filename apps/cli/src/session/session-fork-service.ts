@@ -59,7 +59,10 @@ type ForkRuntimeConfig = Omit<SessionAcpRuntimeConfigSnapshot, 'acpSessionId' | 
  * (the machine owner's account or `e2ee-member:`), which every execution, credential
  * and access decision uses instead.
  */
-export type SessionForkInput = SessionForkSpec & { executionRequesterUserId?: string };
+export type SessionForkInput = SessionForkSpec & {
+  executionRequesterUserId?: string;
+  authorizeWorkflow?: () => Promise<void>;
+};
 const executionRequester = (spec: SessionForkInput) =>
   spec.executionRequesterUserId ?? spec.requestedByUserId;
 
@@ -785,6 +788,7 @@ export class SessionForkService {
       sourceSnapshot: SessionBackendForkSnapshot;
       history: SessionHistoryInput[];
     };
+    authorizeWorkflow?: () => Promise<void>;
     clearForkOperation?: boolean;
     metaOverrides?: Partial<SessionMeta>;
   }): Promise<void> {
@@ -792,6 +796,7 @@ export class SessionForkService {
     const targetBackend = await createSessionBackend(input.targetDoc, input.targetMeta);
     // Ordering contract: history BEFORE clearing forkOperation, meta LAST so a
     // durable `acpSessionId` or `pendingAcpFork` implies doc writes landed too.
+    if (input.authorizeWorkflow) await input.authorizeWorkflow();
     if (input.historyImport) {
       await targetBackend.importForkHistory(
         input.historyImport.sourceSnapshot,
@@ -811,10 +816,12 @@ export class SessionForkService {
     if (input.clearForkOperation) {
       input.targetDoc.setForkOperation(undefined);
     }
+    if (input.authorizeWorkflow) await input.authorizeWorkflow();
     await this.deps.workspaceDocument.repo.upsertDocMeta(
       targetRoomId,
       finalizeForkTargetMeta(input.targetMeta, input.outcome, input.metaOverrides)
     );
+    if (input.authorizeWorkflow) await input.authorizeWorkflow();
     await this.deps.workspaceDocument.persistPendingChanges('session-fork-commit');
   }
 
@@ -1071,9 +1078,13 @@ export class SessionForkService {
       branchName: source.branchName,
       isWorktree: source.isWorktree,
       parentSessionId,
+      ...(spec.authorizeWorkflow
+        ? { agentRoleId: source.agentRoleId, agentRoleRevision: source.agentRoleRevision }
+        : {}),
       ...(spec.targetPlacement ? { childSessionPlacement: spec.targetPlacement } : {}),
     };
 
+    if (spec.authorizeWorkflow) await spec.authorizeWorkflow();
     let targetPrepared = false;
     try {
       if (acpStrategy.kind === 'deferred') {
@@ -1081,6 +1092,7 @@ export class SessionForkService {
           historyBackend: targetMeta.historyBackend,
         });
         await this.commitForkTargetDoc({
+          authorizeWorkflow: spec.authorizeWorkflow,
           targetSessionId,
           targetDoc,
           targetMeta,
@@ -1106,6 +1118,7 @@ export class SessionForkService {
       await this.deps.workspaceDocument.persistPendingChanges('session-fork-prepare');
       targetPrepared = true;
 
+      if (spec.authorizeWorkflow) await spec.authorizeWorkflow();
       const targetBackend = await createSessionBackend(targetDoc, targetMeta);
       // Shared eager forks run no worktree setup scripts, so history import can
       // overlap with ACP process startup + `unstable_forkSession`. Cancel the
@@ -1171,7 +1184,9 @@ export class SessionForkService {
         );
       }
       try {
+        if (spec.authorizeWorkflow) await spec.authorizeWorkflow();
         await this.commitForkTargetDoc({
+          authorizeWorkflow: spec.authorizeWorkflow,
           targetSessionId,
           targetDoc,
           targetMeta,
@@ -1359,6 +1374,7 @@ export class SessionForkService {
           updatedAt: new Date(getServerNow()).toISOString(),
         });
         await this.commitForkTargetDoc({
+          authorizeWorkflow: spec.authorizeWorkflow,
           targetSessionId,
           targetDoc,
           targetMeta,

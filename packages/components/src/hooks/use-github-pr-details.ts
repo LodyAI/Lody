@@ -92,7 +92,7 @@ export interface UseGitHubPrDetailsResult {
   postComment: (body: string) => Promise<void>;
   isPostingComment: boolean;
   /** Resolves true only when GitHub merged the PR. */
-  mergePullRequest: (method: GitHubMergeMethod) => Promise<boolean>;
+  mergePullRequest: (method: GitHubMergeMethod) => Promise<boolean | 'enqueued'>;
   isMerging: boolean;
   setPullRequestState: (state: 'open' | 'closed') => Promise<void>;
   isUpdatingState: boolean;
@@ -1049,7 +1049,7 @@ export function useGitHubPrDetails({
         const stillViewingSamePr = mountedRef.current && cacheKeyRef.current === targetCacheKey;
         if (!result.merged) {
           if (targetSessionId) clearSessionPrMergeStatus(store, targetSessionId, 'merging');
-          return false;
+          return stillViewingSamePr && result.queued ? ('enqueued' as const) : false;
         }
         if (targetSessionId) {
           setSessionPrMergedOptimistic(store, targetSessionId, {

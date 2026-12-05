@@ -29,6 +29,7 @@ native.installSorbetEsbuildBinary(target);
 native.installEmbeddedSqliteBinding(target);
 native.installEmbeddedRoostBinding(target);
 native.installEmbeddedKeyringBinding(target);
+native.installEmbeddedEsbuildBinary(target);
 native.installEmbeddedNodePtyBinding(target);
 // Runtime JS dependencies in addition to the embedded desktop's native closure.
 const { createRequire } = await import('node:module');

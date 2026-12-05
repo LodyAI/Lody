@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { appendFileSync } from 'node:fs';
 import { openSqliteConnection } from '@lody/e2ee-core/internal';
 import { createHash } from 'node:crypto';
@@ -493,15 +494,19 @@ const program = Effect.scoped(
               }
             : null;
         }
-        case 'revoke':
-          lastResult = yield* session.submit({
-            _tag: 'RevokeDevice',
-            target: ok(Bytes.signingPublicKey(hash(targets[String(command.target)]!.signingKey))),
-          });
+        case 'revoke': {
+          const target = deviceByTransportKey(
+            (yield* session.refresh()).view.inspectState(),
+            hash(targets[String(command.target)]!.signingKey)
+          );
+          if (!target)
+            return yield* Effect.fail({ _tag: 'LabAttackError', code: 'unknown-target' });
+          lastResult = yield* session.submit({ _tag: 'RevokeDevice', target: target.deviceId });
           return {
             outcome: lastResult.outcome,
             recordHex: Buffer.from(lastResult.record).toString('hex'),
           };
+        }
         case 'publish-without-stage': {
           const current = yield* session.refresh(),
             view = current.view,
@@ -530,11 +535,14 @@ const program = Effect.scoped(
           const body = ok(
             encodeCbor([
               view.head.toBytes(),
-              device.publicKey.toBytes(),
+              device.deviceId.toBytes(),
               [7, 1, commitment.toBytes(), packet],
             ])
           );
-          const record = yield* signLedgerRecord(ok(prepareLedgerRecord(view, body)), device);
+          const record = yield* signLedgerRecord(
+            ok(prepareLedgerRecord(view, body)),
+            device.ledgerSigner
+          );
           const identity = yield* makeLabHttpIdentity({
               baseUrl: configuration!.baseUrl,
               genesis: view.genesis,

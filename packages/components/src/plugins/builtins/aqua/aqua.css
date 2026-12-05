@@ -1,0 +1,179 @@
+/*! Adapted from Aqua, https://github.com/igorfelipeduca/aqua
+MIT License
+
+Copyright (c) 2026 Igor Duca
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+/* Appearance mounts this sheet inside lody-plugin. Only the paint that must
+   replace unlayered StyleX declarations is important; geometry stays native. */
+@media (forced-colors: none) {
+  @scope (:root:not(.dark, [data-theme='dark'])) to (.dark, [data-theme='dark']) {
+    :scope {
+      --aqua-accent: hsl(var(--primary, 213 74% 53%));
+      --aqua-gel-hi: color-mix(in oklab, var(--aqua-accent) 38%, white);
+      --aqua-gel-light: color-mix(in oklab, var(--aqua-accent) 62%, white);
+      --aqua-gel-mid: color-mix(in oklab, var(--aqua-accent) 90%, white);
+      --aqua-gel-deep: color-mix(in oklab, var(--aqua-accent) 85%, black);
+      --aqua-edge: color-mix(in oklab, var(--aqua-accent) 72%, black);
+      --aqua-ring: color-mix(in oklab, var(--aqua-accent) 55%, white);
+      --aqua-selection: linear-gradient(
+        var(--aqua-gel-hi),
+        var(--aqua-gel-mid) 50%,
+        var(--aqua-gel-deep) 51%,
+        var(--aqua-gel-light)
+      );
+    }
+
+    button[data-size]:is(
+        [data-variant='primary'],
+        [data-variant='solid'],
+        [data-variant='secondary'],
+        [data-variant='destructive']
+      ) {
+      --gel: linear-gradient(
+        var(--aqua-gel-hi),
+        var(--aqua-gel-light) 42%,
+        var(--aqua-accent) 50%,
+        var(--aqua-gel-light) 78%,
+        var(--aqua-gel-hi)
+      );
+      --edge: var(--aqua-edge);
+      --ink: #102946;
+      background-image:
+        radial-gradient(ellipse at 50% 0%, #ffffffe8, #ffffff18 70%, transparent 72%), var(--gel) !important;
+      background-size:
+        94% 50%,
+        100% 100%;
+      background-repeat: no-repeat;
+      background-position:
+        center 1px,
+        center;
+      color: var(--ink) !important;
+    }
+
+    button[data-size][data-variant='secondary'] {
+      --gel: linear-gradient(#fdfdfe, #e4e7ec 48%, #d3d7de 52%, #eceef2);
+      --edge: #989ea8;
+      --ink: #30353d;
+    }
+
+    button[data-size][data-variant='destructive'] {
+      --gel: linear-gradient(#ffc4c4, #f7826c 42%, #e03a2f 50%, #f2604d 78%, #ffb09f);
+      --edge: #a81f1f;
+      --ink: #300909;
+    }
+
+    button[data-size]:is(
+        [data-variant='primary'],
+        [data-variant='solid'],
+        [data-variant='secondary'],
+        [data-variant='destructive']
+      ) {
+      &:not([data-ui-button-group-item]) {
+        border-radius: 999px !important;
+      }
+      &:not(:focus-visible) {
+        box-shadow:
+          inset 0 0 0 1px var(--edge),
+          inset 0 -3px 7px #ffffff99,
+          0 1px 3px #143c823d !important;
+      }
+      &:enabled:hover {
+        filter: brightness(1.04);
+      }
+      &:enabled:active {
+        filter: brightness(0.92);
+      }
+    }
+
+    [data-slot='sidebar-inner'] {
+      background-image:
+        repeating-linear-gradient(#fbfdff70 0 1px, transparent 1px 4px),
+        linear-gradient(#eef2f8, #d9e1ec) !important;
+    }
+
+    [data-sidebar-session-row][aria-current='page'] {
+      background-image: linear-gradient(#ddedff, #a2c9f5) !important;
+      color: #163452 !important;
+    }
+
+    [data-lody-composer-box],
+    [data-slot='input-shell'],
+    input[data-size]:not([type='checkbox'], [type='radio']) {
+      background-image: linear-gradient(
+        to bottom,
+        #18273c21,
+        #18273c05 3px,
+        transparent 6px
+      ) !important;
+    }
+
+    :is([role='menu'], [role='listbox'], [role='dialog'][data-text-selectable]) {
+      background-image: linear-gradient(to bottom, #edf3fa, #fbfcfe 36px, #fff) !important;
+    }
+
+    button[role='switch'] {
+      background-image: linear-gradient(#c9ccd1, #dfe2e6 60%, #eceef2) !important;
+      &[aria-checked='true'] {
+        background-image: linear-gradient(
+          var(--aqua-gel-deep),
+          var(--aqua-gel-mid) 55%,
+          var(--aqua-gel-hi)
+        ) !important;
+      }
+      > span:only-of-type {
+        background-image: radial-gradient(
+          circle at 50% 30%,
+          white,
+          #d5d9df 70%,
+          #c3c8cf
+        ) !important;
+        box-shadow:
+          inset 0 0 0 1px #8b909a,
+          inset 0 2px white,
+          0 1px 3px #141e3259 !important;
+      }
+    }
+    [data-slot='sidebar-header'] {
+      background-image:
+        repeating-linear-gradient(#ffffff10 0 1px, #00000008 1px 2px),
+        linear-gradient(#d9dbde, #c3c6ca) !important;
+    }
+    :is([role='menu'], [role='listbox']) {
+      outline: 1px solid #9599a1;
+    }
+    :is(
+        [role='menuitem'],
+        [role='menuitemradio'],
+        [role='menuitemcheckbox'],
+        [role='option']
+      )[data-highlighted]:not([data-disabled]) {
+      background-image: var(--aqua-selection) !important;
+      color: #101827 !important;
+      &[data-tone='destructive'] {
+        background-image: linear-gradient(#f0a19a, #dd4f42 50%, #c22d20 51%, #e5766a) !important;
+      }
+    }
+    input[data-size]:focus-visible:not([aria-invalid='true'], [data-invalid]),
+    [data-slot='input-shell']:has(input:focus-visible:not([aria-invalid='true'], [data-invalid])) {
+      outline: 3px solid color-mix(in srgb, var(--aqua-ring) 70%, transparent) !important;
+    }
+  }
+}

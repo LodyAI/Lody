@@ -1,7 +1,8 @@
-import { Data, HashMap, Result, Schema } from 'effect';
+import { Data, Effect, HashMap, Result, Schema } from 'effect';
 import { bytesEqual } from '../foundation/cbor';
 import { keyId } from '../foundation/identifiers';
 import {
+  isEpochPublication,
   decodeRecord,
   epochHistoryPacket,
   epochPublicationRecord,
@@ -10,7 +11,13 @@ import {
   type LedgerView,
 } from '../ledger';
 import { internalViewState } from '../ledger/replay';
-import { authenticateEpochEnvelope, authenticateEpochEnvelopeSignature } from './envelope';
+import {
+  checkEligibleEpochEnvelope,
+  checkEpochEnvelope,
+  envelopeSenderSigningKey,
+  verifyDeferredEnvelopeSignatures,
+  type DeferredEnvelopeSignature,
+} from './envelope';
 import * as Bytes from '../foundation/bytes';
 
 /** Untrusted storage locator. A matching row is never publication authority. */
@@ -20,7 +27,7 @@ export interface EpochStagedGroupKey {
   readonly commitment: string;
   readonly recordHash: string;
 }
-/** One rotation's staged envelope group: its key plus the signed record and one envelope frame per recipient. */
+/** One rotation's staged envelope group: its key plus the signed record (tag 7, 8, 11 or 12) and one envelope frame per recipient deviceId. */
 export interface EpochStagedGroup extends EpochStagedGroupKey {
   readonly record: Uint8Array;
   readonly envelopes: readonly { readonly recipient: string; readonly frame: Uint8Array }[];
@@ -71,9 +78,7 @@ export function ownEpochStagedGroup(input: EpochStagedGroup) {
     if (
       keyId(hashRecordBytes(record).toBytes()) !== key.recordHash ||
       parsed.body.type !== 'ordinary' ||
-      (parsed.body.operation.type !== 'abandonEpoch' &&
-        parsed.body.operation.type !== 'publishEpoch' &&
-        parsed.body.operation.type !== 'removeMemberAndPublishEpoch') ||
+      !isEpochPublication(parsed.body.operation) ||
       parsed.body.operation.epoch !== key.epoch ||
       keyId(parsed.body.operation.commitment.toBytes()) !== key.commitment
     )
@@ -83,7 +88,7 @@ export function ownEpochStagedGroup(input: EpochStagedGroup) {
     const count = decoded.envelopes.length;
     for (let index = 0; index < count; index++) {
       const row = decoded.envelopes[index]!;
-      if (recipients.has(row.recipient) || row.frame.length < 1 || row.frame.length > 512)
+      if (recipients.has(row.recipient) || row.frame.length < 1 || row.frame.length > 2048)
         return yield* Result.fail(fail('invalid-group'));
       recipients.add(row.recipient);
       envelopes.push(Object.freeze({ recipient: row.recipient, frame: new Uint8Array(row.frame) }));
@@ -110,6 +115,14 @@ export function authenticateEpochStagedGroup(
   input: EpochStagedGroup,
   complete = false
 ) {
+  return checkEpochStagedGroup(view, input, complete, undefined);
+}
+function checkEpochStagedGroup(
+  view: LedgerView,
+  input: EpochStagedGroup,
+  complete: boolean,
+  deferred: DeferredEnvelopeSignature[] | undefined
+) {
   return Result.gen(function* () {
     const group = yield* ownEpochStagedGroup(input);
     const record = yield* Result.mapError(decodeRecord(group.record), () => fail('invalid-group'));
@@ -126,23 +139,25 @@ export function authenticateEpochStagedGroup(
     )
       return yield* Result.fail(fail('uncommitted'));
     const sender = record.body.signer;
+    const senderKey = envelopeSenderSigningKey(view, sender);
+    if (!senderKey) return yield* Result.fail(fail('invalid-group'));
     for (const row of group.envelopes) {
       const context = {
         genesis: view.genesis,
         epoch: yield* Bytes.epochNumber(group.epoch),
         sender,
-        recipient: yield* Bytes.signingPublicKey(fromHex(row.recipient)),
+        recipient: yield* Bytes.deviceId(fromHex(row.recipient)),
       };
       // Later revocation of an unrelated recipient cannot block an eligible
       // receiver's recovery. Its own current eligibility is checked before open.
       yield* complete
-        ? authenticateEpochEnvelope(view, context, row.frame)
-        : authenticateEpochEnvelopeSignature(context, row.frame);
+        ? checkEligibleEpochEnvelope(view, context, row.frame, deferred)
+        : checkEpochEnvelope(context, senderKey, row.frame, deferred);
     }
     if (complete) {
       const state = internalViewState(view);
       if (!state) return yield* Result.fail(fail('incomplete'));
-      const targets = [...HashMap.keys(state.devices)].sort();
+      const targets = [...HashMap.keys(state.activeDeviceIds)].sort();
       if (
         targets.length !== group.envelopes.length ||
         targets.some((key, i) => key !== group.envelopes[i]!.recipient)
@@ -152,6 +167,22 @@ export function authenticateEpochStagedGroup(
     return { group, sender };
   });
 }
+/**
+ * {@link authenticateEpochStagedGroup} with the device signatures checked through
+ * WebCrypto, each sender key imported once, and originals already verified in this
+ * process not checked again. The same rules: nothing is accepted on a failed check.
+ */
+export const authenticateEpochStagedGroupEffect = (
+  view: LedgerView,
+  input: EpochStagedGroup,
+  complete = false
+) =>
+  Effect.gen(function* () {
+    const deferred: DeferredEnvelopeSignature[] = [];
+    const result = yield* Effect.fromResult(checkEpochStagedGroup(view, input, complete, deferred));
+    yield* verifyDeferredEnvelopeSignatures(deferred);
+    return result;
+  });
 /** Deletion is permitted only after this exact epoch slot has another commitment. */
 export function obsoleteEpochStagedGroup(view: LedgerView, input: EpochStagedGroupKey) {
   return Result.gen(function* () {

@@ -29,8 +29,10 @@ export function encryptedDispatchSigner() {
         expiresAt: 0,
         e2eeIntent: encodeE2eeIntentRecord({
           kind: 1,
-          signer: new Uint8Array(32).fill(3),
-          signature: new Uint8Array(64).fill(3),
+          signerDeviceId: new Uint8Array(32).fill(3),
+          ledgerPosition: 0,
+          ledgerHead: new Uint8Array(32).fill(3),
+          signature: new Uint8Array(96).fill(3),
         }),
       },
       send: async () => null,
@@ -48,8 +50,10 @@ export function scheduleDeclarationSigner() {
     signed.push(document);
     return encodeE2eeIntentRecord({
       kind: E2EE_INTENT_KIND.scheduleDeclaration,
-      signer: new Uint8Array(32).fill(4),
-      signature: new Uint8Array(64).fill(4),
+      signerDeviceId: new Uint8Array(32).fill(4),
+      ledgerPosition: 0,
+      ledgerHead: new Uint8Array(32).fill(4),
+      signature: new Uint8Array(96).fill(4),
     });
   };
   return { signScheduleDeclaration, signed };

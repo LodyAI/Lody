@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { ledgerSignerFor } from './ledger-signer';
 import { Cause, Effect, Exit, Layer, ManagedRuntime, Result } from 'effect';
 import { TestClock } from 'effect/testing';
 import { ConvexHttpClient } from 'convex/browser';
@@ -664,8 +665,7 @@ async function seedReadyPin(accountId: string, workspaceId: string) {
           encryptionPrivate: new Uint8Array(32).fill(8),
         });
         const signed = yield* signGenesisRecord({
-          signer: device,
-          encryptionPublicKey: device.enc,
+          signer: yield* ledgerSignerFor(device),
           initialKey: Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(9))),
           membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(7))),
           userId: Result.getOrThrow(Bytes.userId(new Uint8Array(32).fill(8))),

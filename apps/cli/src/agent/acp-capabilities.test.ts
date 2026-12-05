@@ -496,7 +496,7 @@ describe('fetchAcpCapabilities', () => {
         onUpdateMessage: () => {},
         onRequestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
       });
-      Object.assign(client, { connection: {} });
+      Object.assign(client, { transport: { kind: 'v1', lodyCapabilities: {} } });
       client.adoptPreparedSession({
         sessionId: 'acp-session-1',
         ...response,

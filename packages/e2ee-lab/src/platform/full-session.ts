@@ -1,3 +1,4 @@
+import type { LabJoin } from './join-mailbox';
 import {
   epochStagingStoreFromPort,
   keyMailboxFromRemote,
@@ -29,7 +30,7 @@ import {
 import { Bytes } from '@lody/e2ee-core';
 import { Data, Effect, Exit, Layer } from 'effect';
 import { E2eeWorkspace, WorkspacePlatform, type WorkspaceResources } from '@lody/e2ee-core';
-import type { LedgerCheckpoint } from '@lody/e2ee-core';
+import type { LedgerTip } from '@lody/e2ee-core';
 import { makeSqliteKeyDistribution } from '@lody/e2ee-core/internal';
 import { openLabExistingWorkspace } from './workspace-session';
 import { makeLabMailboxRemote } from './key-mailbox';
@@ -48,7 +49,7 @@ export class LabWorkspaceSessionError extends Data.TaggedError('LabWorkspaceSess
 type ControlInput = Parameters<typeof openLabExistingWorkspace>[0];
 type KeyInput = Omit<
   Parameters<typeof makeSqliteKeyDistribution>[0],
-  'genesis' | 'signer' | 'ledger' | 'remote'
+  'genesis' | 'signer' | 'ledgerSigner' | 'ledger' | 'remote'
 >;
 export interface LabWorkspaceSessionInput extends ControlInput {
   readonly creation?: {
@@ -134,10 +135,13 @@ export const makeLabWorkspacePlatform = Effect.fn('Lab.makeWorkspacePlatform')(f
     );
   }
   const genesis = yield* Effect.fromResult(Bytes.genesisHash(input.genesis.toBytes()));
+  const ledgerSigner = input.signer.ledgerSigner;
   const signer = Object.freeze({
     publicKey: yield* Effect.fromResult(Bytes.signingPublicKey(input.signer.publicKey.toBytes())),
     sign: input.signer.sign.bind(input.signer),
+    ledgerSigner,
   });
+  const deviceId = yield* Effect.fromResult(Bytes.deviceId(ledgerSigner.deviceId));
   const controlInput = {
     ...input,
     genesis,
@@ -197,7 +201,7 @@ export const makeLabWorkspacePlatform = Effect.fn('Lab.makeWorkspacePlatform')(f
         Effect.gen(function* () {
           const original = new Uint8Array(input.creation!.genesisRecord),
             parsed = yield* Effect.fromResult(decodeRecord(original));
-          if (parsed.body.type !== 'genesis' || !parsed.body.signer.equals(signer.publicKey))
+          if (parsed.body.type !== 'genesis' || !parsed.body.signer.equals(deviceId))
             return yield* new LabWorkspaceSessionError({ code: 'configuration' });
           const view = yield* Effect.fromResult(
             verifyLedger({
@@ -216,7 +220,7 @@ export const makeLabWorkspacePlatform = Effect.fn('Lab.makeWorkspacePlatform')(f
           yield* verifyRetainedWorkspaceGenesis({
             genesis,
             record: original,
-            signer: signer.publicKey,
+            signer: deviceId,
             installed,
           });
           const identity = yield* makeLabHttpIdentity({
@@ -299,7 +303,7 @@ export const makeLabWorkspacePlatform = Effect.fn('Lab.makeWorkspacePlatform')(f
       Layer.provideMerge(
         Layer.mergeAll(
           Layer.succeed(WorkspaceScope, { genesis }),
-          Layer.succeed(DeviceIdentity, { signer, encryptionKeyPair: keys.pair })
+          Layer.succeed(DeviceIdentity, { signer, ledgerSigner, encryptionKeyPair: keys.pair })
         )
       )
     );
@@ -328,7 +332,7 @@ export const makeLabWorkspacePlatform = Effect.fn('Lab.makeWorkspacePlatform')(f
           const config = {
             ...doc,
             genesis,
-            signer,
+            signer: ledgerSigner,
             binding,
             writeEpoch: 'current' as const,
             ledger: () => verified.current(),
@@ -373,10 +377,11 @@ export const makeLabWorkspacePlatform = Effect.fn('Lab.makeWorkspacePlatform')(f
         ...workspace,
         current: workspace.current,
         refresh: workspace.refresh,
-        approveJoin: (
-          request: import('@lody/e2ee-core/protocol').JoinRequest,
-          membershipId: Bytes.MembershipId
-        ) => workspace.execute({ _tag: 'AdmitMember', request, membershipId }),
+        approveJoin: (join: LabJoin, membershipId: Bytes.MembershipId) =>
+          workspace.execute(
+            { _tag: 'AdmitMember', request: join.request, membershipId },
+            join.evidence
+          ),
         submit: workspace.execute,
         submitOriginal: workspace.executeOriginal,
         epochStaging: workspace.staging,
@@ -422,7 +427,7 @@ export const reauthenticateLabWorkspaceSession = Effect.fn('Lab.reauthenticateWo
   function* (
     previous: Effect.Success<ReturnType<typeof openLabWorkspaceSession>>,
     input: LabWorkspaceSessionInput,
-    expected: LedgerCheckpoint
+    expected: LedgerTip
   ) {
     const ownedExpected = { head: expected.head, length: expected.length };
     yield* previous.close();

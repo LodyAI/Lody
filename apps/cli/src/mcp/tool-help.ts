@@ -21,11 +21,7 @@ import {
 } from './tool-signature';
 
 /** Commands whose rules an agent reads before first use; other commands read help on demand. */
-export const LODY_HELP_FIRST_COMMANDS = [
-  'lody_session_create',
-  'lody_session_chat',
-  'lody_automation',
-] as const;
+export const LODY_HELP_FIRST_COMMANDS = ['lody_session_create', 'lody_automation'] as const;
 
 const commandList = (names: readonly string[]): string =>
   names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} or ${names.at(-1)}`;

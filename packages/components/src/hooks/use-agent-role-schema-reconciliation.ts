@@ -10,7 +10,7 @@ import {
 } from '@lody/shared';
 import { userAtom } from '@/atoms';
 import { getAllAgentConfigAtom } from '@/atoms/agents';
-import { onlineMachineIdsAtom } from '@/atoms/presence';
+import { realOnlineMachineIdsAtom } from '@/atoms/presence';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { persistReconciledAgentRole } from '@/lib/agent-role-schema-reconciliation';
 import { useWorkspaceAgentRoles } from './use-workspace-agent-roles';
@@ -39,7 +39,7 @@ export function useAgentRoleSchemaReconciliation(): void {
   const machineIds = useMemo(() => owned.map((role) => role.machineId), [owned]);
   useMachineFlockAgentConfigsForMachineIds(machineIds);
   const configs = useAtomValue(getAllAgentConfigAtom);
-  const online = useAtomValue(onlineMachineIdsAtom);
+  const online = useAtomValue(realOnlineMachineIdsAtom);
   const { machines } = useVisibleMachineMetas();
   // One serialized probe per exact target/source per startup. Failed probes remain
   // pending work, retried on reconnect or the next launch, never a completed migration flag.

@@ -5,7 +5,9 @@ import path from 'path';
 import {
   AuthClient,
   isRetryableTokenValidationFailure,
+  loadAuthInfo,
   performLoginWithAuthCredential,
+  resolveDefaultMachineName,
   saveAuthInfo,
   validateExistingToken,
 } from './auth';
@@ -446,5 +448,73 @@ describe('validateExistingToken', () => {
       retryable: false,
       reason: 'invalid_response',
     });
+  });
+});
+
+describe('resolveDefaultMachineName', () => {
+  it('prefers explicit override, then LODY_MACHINE_NAME, then os.hostname()', () => {
+    vi.stubEnv('LODY_MACHINE_NAME', '  tonbo-cloud-box  ');
+    expect(resolveDefaultMachineName('  cli-flag-name  ')).toBe('cli-flag-name');
+    expect(resolveDefaultMachineName(undefined)).toBe('tonbo-cloud-box');
+    expect(resolveDefaultMachineName('   ')).toBe('tonbo-cloud-box');
+
+    vi.stubEnv('LODY_MACHINE_NAME', '   ');
+    expect(resolveDefaultMachineName(undefined)).toBe(os.hostname());
+  });
+});
+
+describe('workspace service token (lody_svc_*) support', () => {
+  it('loads credentials.json with lody_svc_* token and svc_ws_* user when email is omitted or empty', async () => {
+    const root = path.join(tempHome as string, 'svc-creds');
+    fs.mkdirSync(root, { recursive: true });
+    process.env.LODY_DATA_DIR = root;
+
+    fs.writeFileSync(
+      getConfigPath(),
+      JSON.stringify({
+        version: 3,
+        token: 'lody_svc_workspace_secret',
+        user: { id: 'svc_ws_ws123', name: 'Workspace Service' },
+        machine: { machineId: 'tonbo-ws123', machineName: 'tonbo-cloud' },
+      })
+    );
+
+    expect(loadAuthInfo()).toEqual({
+      token: 'lody_svc_workspace_secret',
+      user: { id: 'svc_ws_ws123', email: '', name: 'Workspace Service' },
+      machine: { machineId: 'tonbo-ws123', machineName: 'tonbo-cloud' },
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({
+          valid: true,
+          userId: 'svc_ws_ws123',
+          user: { id: 'svc_ws_ws123', name: 'Workspace Service' },
+        })
+      )
+    );
+
+    const validation = await validateExistingToken(
+      'lody_svc_workspace_secret',
+      'https://auth.example.com'
+    );
+    expect(validation).toEqual({
+      valid: true,
+      userId: 'svc_ws_ws123',
+      user: { id: 'svc_ws_ws123', email: '', name: 'Workspace Service' },
+    });
+
+    const login = await performLoginWithAuthCredential(
+      new AuthClient(createTestLogger()),
+      createTestLogger(),
+      { credential: 'lody_svc_workspace_secret', machineName: 'tonbo-cloud' }
+    );
+    expect(login.success).toBe(true);
+    if (login.success) {
+      expect(login.token).toBe('lody_svc_workspace_secret');
+      expect(login.user).toEqual({ id: 'svc_ws_ws123', email: '', name: 'Workspace Service' });
+    }
   });
 });

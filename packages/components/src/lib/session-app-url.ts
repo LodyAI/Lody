@@ -1,5 +1,10 @@
 import { getAppOriginForUrlParsing, getAppShareOrigin, getAppShareUrl } from '@/lib/app-location';
+import { readPastedSessionLink } from '@/lib/session-deep-link';
 import { parseSessionTabSearch } from './session-tab-url';
+
+const DEFAULT_APP_SITE_ORIGIN = 'https://lody.ai';
+
+const LONE_MARKDOWN_LINK_PATTERN = /^\[(?:[^\]\\\n]|\\.)*\]\(([^)\s]+)\)$/;
 
 /**
  * Session page path: `/{workspaceSlug}/sessions/{sessionId}` plus optional
@@ -25,7 +30,7 @@ export function getAppSessionUrlOrigins(
   const pageOrigin = now.pageOrigin ?? getAppOriginForUrlParsing();
   const shareOrigin = now.shareOrigin ?? getAppShareOrigin();
   const origins = new Set<string>();
-  for (const origin of [pageOrigin, shareOrigin]) {
+  for (const origin of [pageOrigin, shareOrigin, DEFAULT_APP_SITE_ORIGIN]) {
     const trimmed = origin.trim();
     if (trimmed) origins.add(trimmed.replace(/\/$/, ''));
   }
@@ -103,15 +108,46 @@ export function parseAppSessionUrl(
   const match = SESSION_PATH_PATTERN.exec(parsed.pathname);
   if (!match) return null;
 
-  const workspaceSlug = match[1] ?? '';
+  const rawWorkspaceSlug = match[1] ?? '';
   const routeSessionId = match[2] ?? '';
-  if (!workspaceSlug || !routeSessionId) return null;
+  if (!rawWorkspaceSlug || !routeSessionId) return null;
+  let workspaceSlug = rawWorkspaceSlug;
+  try {
+    workspaceSlug = decodeURIComponent(rawWorkspaceSlug);
+  } catch {
+    workspaceSlug = rawWorkspaceSlug;
+  }
 
   const tab = parseSessionTabSearch(parsed.searchParams.get('tab') ?? undefined);
   const sessionId = tab.kind === 'session' ? tab.sessionId : routeSessionId;
-  const path = `/${workspaceSlug}/sessions/${routeSessionId}`;
+  const path = `/${rawWorkspaceSlug}/sessions/${routeSessionId}`;
   const url = `${parsed.origin}${path}${parsed.search}${parsed.hash}`;
   return { url, workspaceSlug, sessionId };
+}
+
+export function readPastedWorkspaceSessionLink(
+  raw: string,
+  context: {
+    workspaceId: string | null;
+    workspaceSlug?: string | null;
+    allowedOrigins?: readonly string[];
+  }
+): { sessionId: string } | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const markdownMatch = LONE_MARKDOWN_LINK_PATTERN.exec(trimmed);
+  const href = markdownMatch?.[1] ?? trimmed;
+
+  const deepLink = readPastedSessionLink(href, context.workspaceId);
+  if (deepLink) return { sessionId: deepLink.sessionId };
+
+  const currentSlug = context.workspaceSlug?.trim();
+  if (!currentSlug) return null;
+
+  const appUrl = parseAppSessionUrl(href, { allowedOrigins: context.allowedOrigins });
+  if (!appUrl) return null;
+  if (appUrl.workspaceSlug.toLowerCase() !== currentSlug.toLowerCase()) return null;
+  return { sessionId: appUrl.sessionId };
 }
 
 /** Canonical share URL for a session in the given workspace. */

@@ -3,6 +3,7 @@ name: E2EE acceptance
 # Run explicitly for E2EE changes or runtime/browser compatibility verification.
 # Ordinary package tests remain in CI; these additional acceptance jobs do not
 # run on PRs or main pushes and are not dependencies of the required Tests check.
+# The browser suites also run in ci.yml's advisory `e2ee-browser` job.
 on:
   workflow_dispatch:
 

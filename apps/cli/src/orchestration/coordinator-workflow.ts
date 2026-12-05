@@ -193,6 +193,10 @@ export class CoordinatorWorkflow {
       this: CoordinatorWorkflow,
       limited: DepthLimitedIntent
     ): Effect.fn.Return<void, unknown> {
+      if (limited.pendingResults <= 0) {
+        yield* this.ports.acknowledgeDepthLimited(limited.intentId);
+        return;
+      }
       const sessionId = limited.sessionId as SessionId;
       if (!(yield* this.ports.metadata(sessionId))?.meta) return;
       const backend = yield* this.ports.session(sessionId);

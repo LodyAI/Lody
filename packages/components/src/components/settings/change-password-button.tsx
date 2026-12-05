@@ -148,11 +148,7 @@ export function ChangePasswordButton({
       // Success: the account is signing out; just close the dialog.
       setOpen(false);
     } catch {
-      // The new password passed client validation, so the most likely failure is
-      // an incorrect current password. Slide back to step 1 and surface it there.
-      setError(t('settings.profile.password.currentIncorrect'));
-      setDirection(-1);
-      setStep(0);
+      setError(t('common.error') + ' ' + t('common.tryAgain'));
     } finally {
       setIsSubmitting(false);
     }
@@ -198,7 +194,10 @@ export function ChangePasswordButton({
                         id="current-password"
                         autoComplete="current-password"
                         value={currentPassword}
-                        onChange={(event) => setCurrentPassword(event.target.value)}
+                        onChange={(event) => {
+                          setCurrentPassword(event.target.value);
+                          setError(null);
+                        }}
                         onKeyDown={(event) => {
                           if (event.key === 'Enter') {
                             event.preventDefault();
@@ -232,7 +231,10 @@ export function ChangePasswordButton({
                           id="new-password"
                           autoComplete="new-password"
                           value={newPassword}
-                          onChange={(event) => setNewPassword(event.target.value)}
+                          onChange={(event) => {
+                            setNewPassword(event.target.value);
+                            setError(null);
+                          }}
                           autoFocus
                         />
                       </div>
@@ -244,7 +246,10 @@ export function ChangePasswordButton({
                           id="confirm-password"
                           autoComplete="new-password"
                           value={confirmPassword}
-                          onChange={(event) => setConfirmPassword(event.target.value)}
+                          onChange={(event) => {
+                            setConfirmPassword(event.target.value);
+                            setError(null);
+                          }}
                           onKeyDown={(event) => {
                             if (event.key === 'Enter') {
                               event.preventDefault();

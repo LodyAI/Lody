@@ -1,3 +1,4 @@
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open, readdir, rm } from 'node:fs/promises';
@@ -6,18 +7,24 @@ import { DatabaseSync } from 'node:sqlite';
 import { Data, Effect, Result, type Scope } from 'effect';
 import { z } from 'zod';
 import {
-  LocalE2eePrepareRequestSchema,
-  LocalE2eePrepareResponseSchema,
+  genesisCheckpointMatches,
+  localE2eeApproverPinsShape,
+  LocalE2eePrepareResponseV2Schema,
 } from '@lody/shared/e2ee-local-pairing';
+import {
+  signDeviceCredentialBindingV2,
+  verifyDeviceCredentialBindingV2,
+} from '@lody/shared/e2ee-device-signature';
 import {
   Bytes,
   decodeRecord,
+  deviceIdOf,
+  evidenceKeyBundle,
   hashRecordBytes,
+  hasVerifiedTip,
+  possessionDigestOf,
   prepareDeviceAdmission,
-  signDeviceCredentialBinding,
-  verifyDeviceCredentialBinding,
-  possessionSigningBytes,
-  verifySignature,
+  verifyDeviceEvidence,
   verifyLedgerEffect,
   type LedgerView,
 } from '@lody/e2ee-core/protocol';
@@ -42,9 +49,18 @@ const hex = (value: Uint8Array) => Buffer.from(value).toString('hex');
 const raw = (value: string) => new Uint8Array(Buffer.from(value, 'hex'));
 // Existing INTEGER state; no schema/version migration or original-byte mutation.
 const SUPERSEDED_GENERATION = -1;
-const ContextSchema = LocalE2eePrepareRequestSchema.omit({ type: true });
+/** The v2 handoff (formats-v1 §16.2) without its `type`: approver pins, checkpoint and session. */
+const ContextSchema = z
+  .object({
+    version: z.literal(2),
+    ...localE2eeApproverPinsShape,
+    membershipId: z.string().regex(/^[0-9a-f]{32}$/),
+    pairingSessionId: z.string().regex(/^[0-9a-f]{32}$/),
+  })
+  .strict()
+  .refine(genesisCheckpointMatches);
 export type MachinePairingContext = z.infer<typeof ContextSchema>;
-const MaterialSchema = LocalE2eePrepareResponseSchema.omit({
+const MaterialSchema = LocalE2eePrepareResponseV2Schema.omit({
   ok: true,
   type: true,
   machineId: true,
@@ -178,39 +194,48 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
       throw failure('corrupt');
     return { expected, row, material: parsed.data };
   };
-  const verifyMaterial = (expected: MachinePairingContext, material: MachinePairingMaterial) => {
+  /** The material's key bundle, once its possess/v3 evidence (formats-v1 §5.3) and its P-384
+   * credential binding v2 (§15) both verify for this exact context. */
+  const verifyMaterial = Effect.fnUntraced(function* (
+    expected: MachinePairingContext,
+    material: MachinePairingMaterial
+  ) {
     const genesis = Result.getOrThrow(Bytes.genesisHash(raw(expected.genesisHash)));
-    const signingPublicKey = Result.getOrThrow(
-      Bytes.signingPublicKey(raw(material.signingPublicKey))
-    );
-    const bound = verifyDeviceCredentialBinding(
-      {
-        genesis,
-        pairingSessionId: raw(expected.pairingSessionId),
-        signingPublicKey,
-        credentialHash: raw(material.credentialHash),
-      },
-      raw(material.bindingSignature)
-    );
-    const possession = Result.getOrThrow(
-      possessionSigningBytes({
-        genesis,
-        targetMembershipId: Result.getOrThrow(Bytes.membershipId(raw(expected.membershipId))),
-        signingPublicKey,
-        encryptionPublicKey: Result.getOrThrow(
-          Bytes.encryptionPublicKey(raw(material.encryptionPublicKey))
-        ),
-        kind: 'machine',
-        machineId: expected.machineId,
-      })
-    );
+    const evidence = raw(material.possessionEvidenceHex);
+    const keyBundle = evidenceKeyBundle(evidence);
     if (
-      Result.isFailure(bound) ||
+      material.pairingSessionId !== expected.pairingSessionId ||
+      Result.isFailure(keyBundle) ||
+      hex(deviceIdOf(keyBundle.success)) !== material.deviceId ||
       Result.isFailure(
-        verifySignature(signingPublicKey.toBytes(), possession, raw(material.possessionSignature))
+        verifyDeviceEvidence(evidence, {
+          genesis,
+          targetMembershipId: Result.getOrThrow(Bytes.membershipId(raw(expected.membershipId))),
+          kind: 'machine',
+          machineId: expected.machineId,
+          keyBundle: keyBundle.success,
+          possessionDigest: possessionDigestOf(evidence),
+        })
       )
     )
-      throw failure('corrupt');
+      return yield* failure('corrupt');
+    const bound = yield* verifyDeviceCredentialBindingV2(
+      {
+        genesis: genesis.toBytes(),
+        pairingSessionId: raw(expected.pairingSessionId),
+        deviceId: raw(material.deviceId),
+        credentialHash: raw(material.credentialHash),
+      },
+      keyBundle.success.signingPublicKey,
+      raw(material.bindingSignature)
+    ).pipe(Effect.mapError((cause) => failure('storage', cause)));
+    if (!bound) return yield* failure('corrupt');
+    return keyBundle.success;
+  });
+  /** Transport key of a retained material's device, read from its own evidence. */
+  const materialTransport = (material: MachinePairingMaterial) => {
+    const bundle = evidenceKeyBundle(raw(material.possessionEvidenceHex));
+    return Result.isSuccess(bundle) ? hex(bundle.success.transportPublicKey) : null;
   };
   return {
     /** Look up the retained membershipId for a published machine identity. */
@@ -225,7 +250,7 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
             ctx.success &&
             mat.success &&
             ctx.data.genesisHash === genesisHash &&
-            mat.data.signingPublicKey === signingPublicKey
+            materialTransport(mat.data) === signingPublicKey
           )
             return ctx.data.membershipId;
           return null;
@@ -280,14 +305,7 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
             if (!prior.success) throw failure('corrupt');
             if (
               (
-                [
-                  'accountId',
-                  'workspaceId',
-                  'machineId',
-                  'genesisHash',
-                  'genesisRecordHex',
-                  'membershipId',
-                ] as const
+                ['accountId', 'workspaceId', 'machineId', 'genesisHash', 'membershipId'] as const
               ).some((key) => prior.data[key] !== expected[key])
             )
               throw failure('conflict');
@@ -358,11 +376,13 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
         }
       }
       if (missing && original.creating) {
+        // Node custody names each credential by its device's deviceId, which the
+        // published material carries.
         const published = yield* sql(() =>
           db
             .prepare('SELECT material FROM pairings WHERE material IS NOT NULL')
             .all()
-            .map((row) => MaterialSchema.parse(JSON.parse(String(row.material))))
+            .map((row) => MaterialSchema.parse(JSON.parse(String(row.material))).deviceId)
         );
         const names = yield* io(async () => {
           try {
@@ -374,9 +394,7 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
         });
         const scopedName = (key: string) =>
           `device-credential-${expected.genesisHash}-${key}.sealed`;
-        const publishedNames = new Set(
-          published.map((value) => scopedName(value.signingPublicKey))
-        );
+        const publishedNames = new Set(published.map(scopedName));
         // Old published credentials survive deliberate replacement. Only a
         // credential outside that history belongs to the unfinished generation.
         if (
@@ -414,19 +432,18 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
       const custody = yield* acquireCustody;
       const device = yield* reopen ? custody.openDevice(genesis) : custody.createDevice(genesis);
       const credential = yield* reopen
-        ? custody.deviceCredential(genesis, device.publicKey).pipe(
+        ? custody.deviceCredential(genesis, device.deviceId).pipe(
             Effect.map((value) => ({
               credentialHash: createHash('sha256').update(raw(value)).digest('hex'),
             }))
           )
-        : custody.prepareDeviceCredential(genesis, device.publicKey);
+        : custody.prepareDeviceCredential(genesis, device.deviceId);
       if (reopen) {
         const prior = yield* sql(() =>
           MaterialSchema.parse(JSON.parse(String(original.retained?.material)))
         );
         if (
-          prior.signingPublicKey !== hex(device.publicKey.toBytes()) ||
-          prior.encryptionPublicKey !== hex(device.enc.toBytes()) ||
+          prior.deviceId !== hex(device.deviceId) ||
           prior.credentialHash !== credential.credentialHash
         )
           return yield* failure('corrupt');
@@ -436,25 +453,25 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
         const admission = yield* prepareDeviceAdmission({
           genesis,
           membershipId: Result.getOrThrow(Bytes.membershipId(raw(expected.membershipId))),
-          encryptionPublicKey: device.enc,
           kind: 'machine',
           machineId: expected.machineId,
-          signer: device,
+          signer: device.ledgerSigner,
         });
-        const binding = yield* signDeviceCredentialBinding({
-          genesis,
-          pairingSessionId: raw(expected.pairingSessionId),
-          signingPublicKey: device.publicKey,
-          credentialHash: raw(credential.credentialHash),
-          signer: device,
-        });
+        const binding = yield* signDeviceCredentialBindingV2(
+          {
+            genesis: genesis.toBytes(),
+            pairingSessionId: raw(expected.pairingSessionId),
+            credentialHash: raw(credential.credentialHash),
+          },
+          device.ledgerSigner
+        ).pipe(Effect.mapError((cause) => failure('storage', cause)));
         const material: MachinePairingMaterial = {
+          version: 2,
           pairingSessionId: expected.pairingSessionId,
-          signingPublicKey: hex(device.publicKey.toBytes()),
-          encryptionPublicKey: hex(device.enc.toBytes()),
+          deviceId: hex(device.deviceId),
+          possessionEvidenceHex: hex(admission.evidence),
           credentialHash: credential.credentialHash,
-          possessionSignature: hex(admission.possessionSignature.toBytes()),
-          bindingSignature: hex(binding.toBytes()),
+          bindingSignature: hex(binding),
           protection: custody.protection,
         };
         yield* sql(() => {
@@ -498,17 +515,16 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
           }
         });
       }
-      return yield* sql(() => {
-        const { material } = load(expected);
-        verifyMaterial(expected, material);
-        if (
-          material.signingPublicKey !== hex(device.publicKey.toBytes()) ||
-          material.encryptionPublicKey !== hex(device.enc.toBytes()) ||
-          material.credentialHash !== credential.credentialHash
-        )
-          throw failure('corrupt');
-        return material;
-      });
+      const { material } = yield* sql(() => load(expected));
+      const bundle = yield* verifyMaterial(expected, material);
+      if (
+        material.deviceId !== hex(device.deviceId) ||
+        hex(bundle.transportPublicKey) !== hex(device.publicKey.toBytes()) ||
+        hex(bundle.encryptionPublicKey) !== hex(device.enc.toBytes()) ||
+        material.credentialHash !== credential.credentialHash
+      )
+        return yield* failure('corrupt');
+      return material;
     }),
     /** Read the current published context pinned by the OS-user socket before
      * any Fleet ownership change. Historical originals remain internal evidence. */
@@ -520,52 +536,79 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
         return load(context(ContextSchema.parse(JSON.parse(row.context))));
       }),
     /** Core already authenticated these original records. Success additionally
-     * requires a retained original admission and the current personal frontend's
-     * same-member authority. A later local frontend never replaces the original signer. */
+     * requires a retained original admission, the approving device's current same-member
+     * personal authority with the P-384 key the handoff pinned, and the pinned checkpoint
+     * in this history. A later local approver never replaces the original signer. */
     confirm: Effect.fnUntraced(function* (
       input: MachinePairingContext,
       view: LedgerView,
       records: readonly Uint8Array[]
     ) {
-      yield* sql(() => load(input));
+      const { expected, material } = yield* sql(() => load(input));
+      const bundle = yield* verifyMaterial(expected, material);
       const audited = yield* verifyLedgerEffect({
         anchor: view.genesis,
         records,
         checkpoint: { head: view.head, length: view.length },
       });
+      const preparations = yield* sql(
+        () =>
+          db
+            .prepare('SELECT context,material,admission FROM pairings WHERE material IS NOT NULL')
+            .all() as Array<{ context: string; material: string; admission: Uint8Array | null }>
+      );
+      const verified: Array<{
+        prior: MachinePairingContext;
+        material: MachinePairingMaterial;
+        admission: Uint8Array | null;
+      }> = [];
+      for (const original of preparations) {
+        const prior = yield* sql(() => context(ContextSchema.parse(JSON.parse(original.context))));
+        const retained = yield* sql(() => MaterialSchema.parse(JSON.parse(original.material)));
+        yield* verifyMaterial(prior, retained);
+        verified.push({ prior, material: retained, admission: original.admission });
+      }
       yield* sql(() => {
-        const { expected, row, material } = load(input);
-        verifyMaterial(expected, material);
+        const { row } = load(input);
         if (hex(view.genesis.toBytes()) !== expected.genesisHash) throw failure('conflict');
         const current = db.prepare('SELECT session FROM current_identity WHERE singleton=1').get();
         if (current?.session !== expected.pairingSessionId) throw failure('conflict');
         const state = audited.inspectState(),
-          own = state.devices.get(material.signingPublicKey),
-          frontend = state.devices.get(expected.frontendSigningPublicKey);
+          own = deviceByTransportKey(state, bundle.transportPublicKey),
+          approver = [...state.devices.values()].find(
+            (device) => hex(device.deviceId.toBytes()) === expected.approverDeviceId
+          );
         if (
-          !frontend ||
-          frontend.kind !== 'personal' ||
-          hex(frontend.membershipId.toBytes()) !== expected.membershipId
+          !approver ||
+          approver.kind !== 'personal' ||
+          hex(approver.membershipId.toBytes()) !== expected.membershipId ||
+          hex(approver.keyBundle.signingPublicKey) !== expected.approverSigningPublicKey
         )
           throw failure('not-admitted');
+        const checkpointHeld =
+          expected.checkpointPosition === 0
+            ? expected.checkpointHash === expected.genesisHash
+            : expected.checkpointPosition < audited.length &&
+              Result.getOrElse(
+                hasVerifiedTip(audited, {
+                  head: Result.getOrThrow(Bytes.recordHash(raw(expected.checkpointHash))),
+                  length: expected.checkpointPosition + 1,
+                }),
+                () => false
+              );
+        if (!checkpointHeld) throw failure('conflict');
         if (
           !own ||
           own.kind !== 'machine' ||
           own.machineId !== expected.machineId ||
+          hex(own.deviceId.toBytes()) !== material.deviceId ||
           hex(own.membershipId.toBytes()) !== expected.membershipId ||
-          hex(own.encryptionPublicKey.toBytes()) !== material.encryptionPublicKey ||
           !state.members.has(expected.membershipId)
         )
           throw failure('not-admitted');
-        // The same-user socket pins the CURRENT frontend/session. An interrupted
-        // first activation may be continued by a different active personal device
-        // of the same member, but the original admission must still match a
-        // retained preparation from its actual signer, including the credential.
-        const preparations = db
-          .prepare(
-            'SELECT context,material,admission,creating FROM pairings WHERE material IS NOT NULL'
-          )
-          .all() as Row[];
+        // An interrupted first activation may be continued by a different active personal
+        // device of the same member, but the original admission must still match a retained
+        // preparation from its actual signer, including the credential.
         const found = records.find((record) => {
           const body = Result.getOrThrow(decodeRecord(record)).body;
           return (
@@ -573,34 +616,22 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
             body.operation.type === 'admitDevice' &&
             body.operation.kind === 'machine' &&
             body.operation.machineId === expected.machineId &&
-            hex(body.operation.signingPublicKey.toBytes()) === material.signingPublicKey &&
-            hex(body.operation.encryptionPublicKey.toBytes()) === material.encryptionPublicKey &&
-            hex(body.operation.possessionSignature.toBytes()) === material.possessionSignature &&
-            preparations.some((original) => {
-              const prior = context(ContextSchema.parse(JSON.parse(original.context)));
+            hex(deviceIdOf(body.operation.keyBundle)) === material.deviceId &&
+            verified.some(({ prior, material: retained, admission }) => {
               if (
                 prior.machineId !== expected.machineId ||
                 prior.accountId !== expected.accountId ||
                 prior.workspaceId !== expected.workspaceId ||
                 prior.genesisHash !== expected.genesisHash ||
-                prior.genesisRecordHex !== expected.genesisRecordHex ||
                 prior.membershipId !== expected.membershipId ||
-                prior.frontendSigningPublicKey !== hex(body.signer.toBytes())
+                hex(body.signer.toBytes()) !== prior.approverDeviceId ||
+                // Evidence signatures are randomized, so two sessions of one device carry
+                // different evidence bytes; the deviceId commits to every key instead.
+                retained.deviceId !== material.deviceId ||
+                retained.credentialHash !== material.credentialHash
               )
                 return false;
-              const retained = load(prior);
-              verifyMaterial(prior, retained.material);
-              if (
-                retained.material.signingPublicKey !== material.signingPublicKey ||
-                retained.material.encryptionPublicKey !== material.encryptionPublicKey ||
-                retained.material.credentialHash !== material.credentialHash ||
-                retained.material.possessionSignature !== material.possessionSignature
-              )
-                return false;
-              if (
-                retained.row.admission &&
-                !hashRecordBytes(retained.row.admission).equals(hashRecordBytes(record))
-              )
+              if (admission && !hashRecordBytes(admission).equals(hashRecordBytes(record)))
                 throw failure('conflict');
               return true;
             })
