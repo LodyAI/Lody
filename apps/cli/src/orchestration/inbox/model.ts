@@ -60,10 +60,14 @@ export type InboxRelease = InboxInput & {
 export const inboxScopeKey = (scope: InboxScope): string =>
   JSON.stringify([scope.workspaceId, scope.sessionId]);
 
-export const batchDepth = (input: InboxInput, depths: readonly number[]): number =>
+export const batchDepth = (
+  input: InboxInput,
+  depths: readonly number[],
+  sessionChainDepth = 0
+): number =>
   input.kind === 'automatic'
-    ? Math.max(input.config.chainDepth ?? 0, ...depths) + 1
-    : (input.config.chainDepth ?? 0);
+    ? Math.max(input.config?.chainDepth ?? 0, sessionChainDepth, ...depths)
+    : (input.config?.chainDepth ?? 0);
 
 export const completionItems = (
   completion: LodyOperationCompletion
