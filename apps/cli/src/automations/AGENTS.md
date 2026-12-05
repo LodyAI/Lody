@@ -90,11 +90,10 @@
   [Decision](../../../../.agents/notes/implemented/architecture/2026-11-21-automation-ledger-query-columns.md).
 - Session policies bind exactly one Session, including a child Tab: rules and
   grants never expand to ancestors or siblings. Pull-request facts belong to the
-  group's shared checkout, so the poller publishes one checkpoint/event per member
-  Session of the owner and delivery/archive readers resolve linkage through the
-  owner meta. Archive and settlement for automation actions cover containment
-  only — the target Session and its own Tabs; Sessions merely opened by the tree
-  and the parent chain neither gate nor join them.
+  group's shared checkout, so the poller publishes them per member Session and
+  readers resolve linkage through the owner meta. Automation archive and settlement
+  cover containment only; the parent chain and Sessions merely opened by the tree
+  neither gate nor join them.
   [Decision](../../../../.agents/notes/implemented/bug-fix/2026-12-05-automation-policies-per-tab-scope.md).
 - Auto delivery sends only quick-action text and undiscoverable facts after the
   Session and its Tabs settle and the PR head is rechecked.
