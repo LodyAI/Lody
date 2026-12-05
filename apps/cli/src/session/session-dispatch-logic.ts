@@ -109,7 +109,7 @@ export type CancelAction =
         | 'already-seen'
         | 'awaiting-cancel-request';
     }
-  | { type: 'cancel'; turnId: string; cancelId?: string };
+  | { type: 'cancel'; turnId: string; cancelId?: string; pauseInbox?: boolean };
 
 export type DispatchTurnInput = {
   inputBlocks: SessionInputBlock[];
@@ -247,7 +247,7 @@ export function resolveSessionCancelAction(
   meta: SessionMeta | undefined,
   lastSeenCancelTurn: string | undefined,
   machineId: MachineId,
-  cancelRequest?: { id: string; turnId: string }
+  cancelRequest?: { id: string; turnId: string; pauseInbox?: boolean }
 ): CancelAction {
   if (!meta || meta.machineId !== machineId) {
     return { type: 'noop', reason: 'not-owned' };
@@ -274,7 +274,12 @@ export function resolveSessionCancelAction(
     ) {
       return { type: 'noop', reason: 'awaiting-cancel-request' };
     }
-    return { type: 'cancel', turnId: cancelRequest.turnId, cancelId: cancelRequest.id };
+    return {
+      type: 'cancel',
+      turnId: cancelRequest.turnId,
+      cancelId: cancelRequest.id,
+      ...(cancelRequest.pauseInbox === undefined ? {} : { pauseInbox: cancelRequest.pauseInbox }),
+    };
   }
   return { type: 'cancel', turnId: lastCanceledTurn };
 }

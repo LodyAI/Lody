@@ -1,11 +1,16 @@
 import { requestFailureCode } from './e2ee-actionable-failure';
 import {
+  getMachineRoomId,
+  getSessionCancelRequestMarker,
   RoostCloudHistoryRequestError,
   getSessionRoomId,
   isLoroRepoDocDeleted,
   isSessionHistoryStatusAwaitingStart,
   isSessionHistoryPendingForDispatch,
+  MACHINE_PROTOCOL_CAPABILITIES,
+  machineSupportsProtocolCapability,
   normalizeSessionTurnInputConfig,
+  OPERATION_INBOX_PROTOCOL_VERSION,
   queuedInputEvidence,
   type MachineId,
   type MessageQueueItem,
@@ -36,8 +41,8 @@ const log = debug('lody:session-send');
 export type SessionSendDelivery =
   | { kind: 'history' }
   | { kind: 'queue' }
-  | { kind: 'dispatch' }
-  | { kind: 'guide'; expectedTurnId: string };
+  | { kind: 'dispatch'; interruptTurnId?: string }
+  | { kind: 'guide'; expectedTurnId: string; forceInterruptOnUnsupported?: boolean };
 
 export type UserTurnSend = {
   sessionId: SessionId;
@@ -59,13 +64,15 @@ export type SessionSendRuntime = Pick<
   WorkspaceRuntime,
   'writer' | 'sendResources' | 'requestSessionDispatchTurn' | 'requestSessionSteer'
 > & {
-  // Streams hosts await writes directly. A buffered Repo supplies its flush.
-  repo: Pick<WorkspaceRuntime['repo'], 'getDocMeta'> &
-    Partial<Pick<WorkspaceRuntime['repo'], 'flush'>>;
+  repo: Pick<WorkspaceRuntime['repo'], 'getDocMeta'>;
 } & Partial<
     Pick<
       WorkspaceRuntime,
-      'isMachineRpcUnreachable' | 'contentMode' | 'prepareEncryptedDispatch' | 'attachmentToken'
+      | 'isMachineRpcUnreachable'
+      | 'contentMode'
+      | 'prepareEncryptedDispatch'
+      | 'attachmentToken'
+      | 'requestSessionCancel'
     >
   >;
 
@@ -628,7 +635,6 @@ async function promoteGuideToFollowUp(
   // A started, terminal or removed turn is not repairable.
   if (!promoted) return;
   await dispatchUserTurn(runtime, sessionId, userTurnId, options);
-  await runtime.repo.flush?.();
 }
 
 /**
@@ -645,6 +651,7 @@ export async function steerUserTurn(
   options?: {
     machineId?: MachineId | null;
     onApplied?: () => void;
+    onUnsupported?: () => void;
     entry?: SessionHistory;
     waitForUploadAck?: (timeoutMs?: number, signal?: AbortSignal) => Promise<boolean>;
     signal?: AbortSignal;
@@ -721,6 +728,9 @@ export async function steerUserTurn(
       return true;
     }
     if (isRoost) {
+      if (response?.disposition === 'unsupported') {
+        options?.onUnsupported?.();
+      }
       await throwSettledFatalUploadError();
       return false;
     }
@@ -732,7 +742,13 @@ export async function steerUserTurn(
     ) {
       await promoteGuideToFollowUp(runtime, sessionId, userTurnId, { inputConfig, machineId });
       log('steer became an ordinary follow-up for %s/%s', sessionId, userTurnId);
+      if (response?.disposition === 'unsupported') {
+        options?.onUnsupported?.();
+      }
       return false;
+    }
+    if (response?.disposition === 'unsupported') {
+      options?.onUnsupported?.();
     }
     // `recoveryOwned`: the daemon requeues or settles the turn itself. Anything
     // else (delivery-unknown, timeout, transport error) is uncertain: leave the
@@ -747,6 +763,63 @@ export async function steerUserTurn(
   } finally {
     ackAbort.abort();
     options?.signal?.removeEventListener('abort', onParentAbort);
+  }
+}
+
+/**
+ * Cancel an active assistant turn with `{ interrupt: true }` semantics (no Stop
+ * identity, no Inbox pause) so a freshly written follow-up runs next.
+ */
+export async function interruptActiveTurnForFollowUp(
+  runtime: SessionSendRuntime,
+  sessionId: SessionId,
+  turnId: string,
+  machineId?: MachineId | null
+): Promise<void> {
+  const roomId = getSessionRoomId(sessionId);
+  const existing = await runtime.repo.getDocMeta(roomId);
+  if (isLoroRepoDocDeleted(existing)) return;
+  const meta = existing?.meta as SessionMeta | undefined;
+  const resolvedMachineId = machineId ?? (meta?.machineId as MachineId | undefined);
+  const machine = resolvedMachineId
+    ? await runtime.repo.getDocMeta(getMachineRoomId(resolvedMachineId))
+    : undefined;
+  const supportsInbox = machineSupportsProtocolCapability(
+    machine?.meta,
+    MACHINE_PROTOCOL_CAPABILITIES.operationInbox,
+    OPERATION_INBOX_PROTOCOL_VERSION
+  );
+  const supportsCancelPolicy = machineSupportsProtocolCapability(
+    machine?.meta,
+    MACHINE_PROTOCOL_CAPABILITIES.sessionCancelPolicy
+  );
+  const cancelId = supportsInbox ? crypto.randomUUID() : undefined;
+  const persistCancelRequest = Boolean(cancelId && supportsCancelPolicy);
+  if (resolvedMachineId && runtime.requestSessionCancel) {
+    void runtime
+      .requestSessionCancel(resolvedMachineId, sessionId, turnId, {
+        timeoutMs: 2_000,
+        ...(cancelId ? { cancelId } : {}),
+        ...(supportsInbox ? { pauseInbox: false } : {}),
+      })
+      .then((response) => {
+        if (response && !response.success) {
+          log('session interrupt rpc failed for %s/%s: %s', sessionId, turnId, response.error);
+        }
+      })
+      .catch((error) => {
+        log('session interrupt rpc threw for %s/%s: %o', sessionId, turnId, error);
+      });
+  }
+  if (persistCancelRequest && cancelId) {
+    await runtime.sendResources.withSessionStore(sessionId, (sessionStore) => {
+      sessionStore.setState((draft: SessionDocDraft) => {
+        draft.cancelRequest = { id: cancelId, turnId, pauseInbox: false };
+      });
+    });
+    await runtime.writer.upsertDocMeta(roomId, {
+      lastCanceledTurn: getSessionCancelRequestMarker(cancelId),
+    } as Partial<SessionMeta>);
   }
 }
 
@@ -766,6 +839,14 @@ export async function deliverUserTurn(
   }
 ): Promise<void> {
   if (send.delivery.kind === 'dispatch') {
+    if (send.delivery.interruptTurnId) {
+      await interruptActiveTurnForFollowUp(
+        runtime,
+        send.sessionId,
+        send.delivery.interruptTurnId,
+        send.targetMachineId ?? null
+      );
+    }
     await dispatchUserTurn(runtime, send.sessionId, send.entry.id, {
       entry: send.entry,
       machineId: send.targetMachineId ?? null,
@@ -775,16 +856,30 @@ export async function deliverUserTurn(
       ...(deliveryOptions?.signal ? { signal: deliveryOptions.signal } : {}),
     });
   } else if (send.delivery.kind === 'guide') {
-    const { expectedTurnId } = send.delivery;
+    const { expectedTurnId, forceInterruptOnUnsupported } = send.delivery;
     onGuideOutcome?.(send.sessionId, send.entry.id, expectedTurnId, undefined);
+    let unsupportedTriggered = false;
     const applied = await steerUserTurn(runtime, send.sessionId, expectedTurnId, send.entry.id, {
       machineId: send.targetMachineId ?? null,
+      onUnsupported: forceInterruptOnUnsupported
+        ? () => {
+            unsupportedTriggered = true;
+          }
+        : undefined,
       entry: send.entry,
       ...(deliveryOptions?.waitForUploadAck
         ? { waitForUploadAck: deliveryOptions.waitForUploadAck }
         : {}),
       ...(deliveryOptions?.signal ? { signal: deliveryOptions.signal } : {}),
     });
+    if (!applied && unsupportedTriggered) {
+      await interruptActiveTurnForFollowUp(
+        runtime,
+        send.sessionId,
+        expectedTurnId,
+        send.targetMachineId ?? null
+      );
+    }
     onGuideOutcome?.(send.sessionId, send.entry.id, expectedTurnId, applied);
   }
 }

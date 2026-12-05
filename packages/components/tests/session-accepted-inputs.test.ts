@@ -577,8 +577,14 @@ describe('locally accepted Roost input', () => {
         return fixture.owner.history.readTurn(id);
       };
       const { runtime, pending } = fixture.makeRuntime();
+      const cancelOptions: unknown[] = [];
+      runtime.requestSessionCancel = async (_machine, _session, _turn, options) => {
+        cancelOptions.push(options);
+        return { success: true };
+      };
       await acceptSessionUserTurn(runtime, fixture.sessionId, fixture.input.entry, {
         kind: 'dispatch',
+        interruptTurnId: 'assistant-active',
       });
       await when(pending, () => pending.getSnapshot()[0]?.inputState === 'unknown');
       expect(await fixture.owner.history.count()).toBe(1);
@@ -610,6 +616,11 @@ describe('locally accepted Roost input', () => {
       ).toBe(outcome === 'activate' ? fixture.input.id : undefined);
       expect(pending.getSnapshot()).toEqual([]);
       expect(fixture.delivered).toEqual(outcome === 'activate' ? [fixture.input.id] : []);
+      expect(cancelOptions).toEqual(
+        outcome === 'activate'
+          ? [{ timeoutMs: 2_000, cancelId: expect.any(String), pauseInbox: false }]
+          : []
+      );
       releaseRead.resolve();
     }
   );
@@ -940,6 +951,35 @@ describe('locally accepted Roost input', () => {
     expect((await storage.get(input.id))?.send.entry.items).toEqual([
       { type: 'text', text: input.id },
     ]);
+    await storage.close();
+  });
+
+  it('persists force-interrupt delivery policy fields for recovered Roost inputs', async () => {
+    const storage = createSessionInputStorage('input-account', 'input-workspace', new IDBFactory());
+    await storage.save(
+      send('interrupt', {
+        delivery: { kind: 'dispatch', interruptTurnId: 'assistant-interrupt' },
+      })
+    );
+    await storage.save(
+      send('guide-force', {
+        delivery: {
+          kind: 'guide',
+          expectedTurnId: 'assistant-guide',
+          forceInterruptOnUnsupported: true,
+        },
+      })
+    );
+
+    expect((await storage.get('interrupt'))?.send.delivery).toEqual({
+      kind: 'dispatch',
+      interruptTurnId: 'assistant-interrupt',
+    });
+    expect((await storage.get('guide-force'))?.send.delivery).toEqual({
+      kind: 'guide',
+      expectedTurnId: 'assistant-guide',
+      forceInterruptOnUnsupported: true,
+    });
     await storage.close();
   });
 

@@ -262,7 +262,9 @@ export type SessionActions = {
     history: Omit<SessionHistoryInput, 'id'>,
     options?: {
       dispatch?: boolean;
+      interruptTurnId?: string;
       guideExpectedTurnId?: string;
+      forceInterruptOnUnsupported?: boolean;
       attachments?: SessionAttachmentDraft[];
       onAccepted?: () => void;
     }
@@ -286,7 +288,7 @@ export type SessionActions = {
     sessionId: SessionId,
     expectedTurnId: string,
     userTurnId: string,
-    options?: { machineId?: MachineId | null }
+    options?: { machineId?: MachineId | null; onUnsupported?: () => void }
   ) => Promise<boolean>;
   /**
    * Run a goal action through the agent's control extension.
@@ -672,7 +674,13 @@ export function useSessionActions(): SessionActions {
         MACHINE_PROTOCOL_CAPABILITIES.operationInbox,
         OPERATION_INBOX_PROTOCOL_VERSION
       );
-      const cancelId = supportsInbox && !interrupt ? crypto.randomUUID() : undefined;
+      const supportsCancelPolicy = machineSupportsProtocolCapability(
+        machine?.meta,
+        MACHINE_PROTOCOL_CAPABILITIES.sessionCancelPolicy
+      );
+      const cancelId = supportsInbox ? crypto.randomUUID() : undefined;
+      // A durable interrupt needs explicit policy; older daemons get only the immediate RPC.
+      const persistCancelRequest = Boolean(cancelId && (!interrupt || supportsCancelPolicy));
       if (machineId) {
         // RPC and the durable control request share an identity, even if either arrives late.
         void runtime
@@ -690,22 +698,29 @@ export function useSessionActions(): SessionActions {
             log('session cancel rpc threw for %s/%s: %o', sessionId, turnId, error);
           });
       }
-      if (!interrupt) {
-        // Keep the observed drafts paused before publishing the durable Stop
-        // marker. The immediate RPC above must not wait for a store read.
+      if (!interrupt || persistCancelRequest) {
+        // Stop pauses drafts; interrupt writes only its policy payload and leaves queued input eligible.
         await runtime.sendResources.withSessionStore(sessionId, (sessionStore) => {
           sessionStore.setState((draft: SessionDocDraft) => {
-            for (const item of draft.mq ?? []) item.paused = true;
-            if (cancelId) draft.cancelRequest = { id: cancelId, turnId };
+            if (!interrupt) for (const item of draft.mq ?? []) item.paused = true;
+            if (persistCancelRequest && cancelId) {
+              draft.cancelRequest = {
+                id: cancelId,
+                turnId,
+                // Mirror keeps optional keys present as undefined, which diffed data treats as absent.
+                pauseInbox: interrupt ? false : undefined,
+              };
+            }
           });
         });
       }
-      if (cancelId) {
-        await runtime.repo.flush();
+      if (!interrupt || persistCancelRequest) {
+        const cancelMarker =
+          persistCancelRequest && cancelId ? getSessionCancelRequestMarker(cancelId) : turnId;
+        await updateSessionMetadata(sessionId, {
+          lastCanceledTurn: cancelMarker,
+        } as Partial<SessionMeta>);
       }
-      await updateSessionMetadata(sessionId, {
-        lastCanceledTurn: cancelId ? getSessionCancelRequestMarker(cancelId) : turnId,
-      } as Partial<SessionMeta>);
     },
     [runtime, updateSessionMetadata, assertCanManageSessions]
   );

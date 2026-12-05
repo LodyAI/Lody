@@ -1045,12 +1045,17 @@ describe('useSessionActions', () => {
       runtime.requestSessionDispatchTurn =
         requestSessionDispatchTurn as WorkspaceRuntime['requestSessionDispatchTurn'];
       const actions = await renderActions(runtime);
+      const onUnsupported = vi.fn();
 
       // Uncertain and daemon-owned outcomes resolve without a send failure;
       // only an applied guide reports true.
       await expect(
-        actions.requestSessionSteer(sessionId, 'assistant:user-1', userTurnId, { machineId })
+        actions.requestSessionSteer(sessionId, 'assistant:user-1', userTurnId, {
+          machineId,
+          onUnsupported,
+        })
       ).resolves.toBe(disposition === 'applied');
+      expect(onUnsupported).toHaveBeenCalledTimes(disposition === 'unsupported' ? 1 : 0);
 
       if (!repair) {
         // An applied guide still awaiting its verdict is recorded as running.

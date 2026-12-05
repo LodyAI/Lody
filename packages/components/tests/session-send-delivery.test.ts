@@ -1,14 +1,19 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import i18next from 'i18next';
 import {
-  RoostCloudHistoryRequestError,
+  getMachineRoomId,
+  getSessionCancelRequestMarker,
   getSessionRoomId,
+  MACHINE_PROTOCOL_CAPABILITIES,
+  OPERATION_INBOX_PROTOCOL_VERSION,
+  RoostCloudHistoryRequestError,
   type MachineId,
   type SessionHistory,
   type SessionId,
 } from '@lody/shared';
 import {
   activateUserTurn,
+  deliverUserTurn,
   dispatchUserTurn,
   prepareSignedIntent,
   steerUserTurn,
@@ -87,6 +92,161 @@ describe('prepareSignedIntent error classification', () => {
       })
     ).rejects.toEqual(new SessionInputNotSentError('sessions.sendError.e2eeRevoked'));
   });
+});
+
+describe('deliverUserTurn force-interrupt delivery', () => {
+  const sessionId = 'sess-1' as SessionId;
+  const machineId = 'machine-1' as MachineId;
+  const activeTurnId = 'assistant:turn-1';
+  const machineMeta = {
+    id: machineId,
+    protocolCapabilities: {
+      [MACHINE_PROTOCOL_CAPABILITIES.operationInbox]: OPERATION_INBOX_PROTOCOL_VERSION,
+      [MACHINE_PROTOCOL_CAPABILITIES.sessionCancelPolicy]: 1,
+    },
+  };
+  const makeEntry = (id: string, status: 'pending' | 'pending_apply'): SessionHistory =>
+    ({
+      id,
+      role: 'user',
+      userId: 'user-1',
+      timestamp: '2026-11-28T00:00:00.000Z',
+      status,
+      items: [{ type: 'text', text: 'follow up' }],
+      inputConfig: {
+        cliType: 'builtin',
+        agentType: 'claude',
+        inputBlocks: [{ type: 'text', text: 'follow up' }],
+      },
+    }) as unknown as SessionHistory;
+
+  function makeDeliveryRuntime(entry: SessionHistory) {
+    const events: string[] = [];
+    const controlState: { cancelRequest?: { id: string; turnId: string; pauseInbox?: boolean } } =
+      {};
+    const upsertDocMeta = vi.fn(async () => {});
+    const requestSessionCancel = vi.fn(async () => {
+      events.push('cancel');
+      return { success: true };
+    });
+    const requestSessionDispatchTurn = vi.fn(async () => {
+      events.push('dispatch');
+      return { accepted: true };
+    });
+    const requestSessionSteer = vi.fn(async () => {
+      events.push('steer');
+      return { applied: false, recoveryOwned: true, disposition: 'unsupported' as const };
+    });
+    const store = {
+      getState: () => ({ humanInputReceipts: {} }),
+      setState: (update: (draft: typeof controlState) => void) => update(controlState),
+      sessionData: {
+        history: { readTurn: async () => ({ state: 'ready' as const, turn: entry }) },
+      },
+    };
+    const runtime = {
+      repo: {
+        getDocMeta: vi.fn(async (roomId: string) => {
+          if (roomId === getSessionRoomId(sessionId)) {
+            return { meta: { id: sessionId, machineId, historyBackend: 'roost' } };
+          }
+          if (roomId === getMachineRoomId(machineId)) return { meta: machineMeta };
+          return undefined;
+        }),
+      },
+      writer: { upsertDocMeta },
+      sendResources: {
+        withSessionStore: vi.fn(async (_id: SessionId, fn: (store: unknown) => unknown) =>
+          fn(store)
+        ),
+      },
+      requestSessionCancel,
+      requestSessionDispatchTurn,
+      requestSessionSteer,
+    } as unknown as SessionSendRuntime;
+    return {
+      controlState,
+      events,
+      runtime,
+      upsertDocMeta,
+      requestSessionCancel,
+      requestSessionDispatchTurn,
+      requestSessionSteer,
+    };
+  }
+
+  const expectInterruptCancellation = (harness: ReturnType<typeof makeDeliveryRuntime>) => {
+    expect(harness.controlState.cancelRequest).toMatchObject({
+      turnId: activeTurnId,
+      pauseInbox: false,
+    });
+    const cancelId = harness.controlState.cancelRequest!.id;
+    expect(harness.requestSessionCancel).toHaveBeenCalledWith(machineId, sessionId, activeTurnId, {
+      timeoutMs: 2_000,
+      cancelId,
+      pauseInbox: false,
+    });
+    expect(harness.upsertDocMeta).toHaveBeenCalledWith(getSessionRoomId(sessionId), {
+      lastCanceledTurn: getSessionCancelRequestMarker(cancelId),
+    });
+  };
+
+  it('interrupts after write before dispatching a deferred interrupt-and-send turn', async () => {
+    const entry = makeEntry('user-turn-2', 'pending');
+    const harness = makeDeliveryRuntime(entry);
+    const flush = vi.fn(async () => {
+      throw new Error('indexeddb quota exceeded');
+    });
+    Object.assign(harness.runtime.repo, { flush });
+
+    await deliverUserTurn(harness.runtime, {
+      sessionId,
+      entry,
+      targetMachineId: machineId,
+      delivery: { kind: 'dispatch', interruptTurnId: activeTurnId },
+    });
+
+    expectInterruptCancellation(harness);
+    expect(harness.requestSessionDispatchTurn).toHaveBeenCalledOnce();
+    expect(harness.events.indexOf('cancel')).toBeLessThan(harness.events.indexOf('dispatch'));
+    expect(flush).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { force: true, interrupts: true },
+    { force: false, interrupts: false },
+  ])(
+    'uses forceInterruptOnUnsupported=%s to decide whether unsupported guide interrupts',
+    async ({ force, interrupts }) => {
+      const entry = makeEntry('user-guide', 'pending_apply');
+      const harness = makeDeliveryRuntime(entry);
+      const onGuideOutcome = vi.fn();
+
+      await deliverUserTurn(
+        harness.runtime,
+        {
+          sessionId,
+          entry,
+          targetMachineId: machineId,
+          delivery: {
+            kind: 'guide',
+            expectedTurnId: activeTurnId,
+            ...(force ? { forceInterruptOnUnsupported: true } : {}),
+          },
+        },
+        onGuideOutcome
+      );
+
+      expect(harness.requestSessionSteer).toHaveBeenCalledOnce();
+      if (!interrupts) {
+        expect(harness.requestSessionCancel).not.toHaveBeenCalled();
+        expect(harness.upsertDocMeta).not.toHaveBeenCalled();
+        return;
+      }
+      expectInterruptCancellation(harness);
+      expect(onGuideOutcome).toHaveBeenLastCalledWith(sessionId, 'user-guide', activeTurnId, false);
+    }
+  );
 });
 
 describe('a host halted after upgrade-required asks to update Lody instead of a generic send error', () => {
