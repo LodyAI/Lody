@@ -1,9 +1,11 @@
 // Runs only against a staged release, with an isolated data directory.
+import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { Worker } from 'node:worker_threads';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 const require = createRequire(import.meta.url);
 const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-native-probe-'));
 try {
@@ -25,6 +27,24 @@ try {
   const doc = new LoroDoc();
   doc.getText('probe').insert(0, 'ok');
   if (doc.getText('probe').toString() !== 'ok') throw new Error('Loro WASM probe failed');
+  const sorbetIndexUrl = import.meta.resolve('@sorbetai/acp');
+  const sorbetStdioEntry = fileURLToPath(new URL('./stdio-cli.js', sorbetIndexUrl));
+  const sorbetManifestPath = path.resolve(
+    path.dirname(fileURLToPath(sorbetIndexUrl)),
+    '..',
+    'package.json'
+  );
+  const sorbetManifest = JSON.parse(await fs.readFile(sorbetManifestPath, 'utf8'));
+  const nodeExecutable = globalThis[Symbol.for('lody.sea.context')]?.nodePath ?? process.execPath;
+  const sorbetVersion = execFileSync(nodeExecutable, [sorbetStdioEntry, '--version'], {
+    encoding: 'utf8',
+    timeout: 20000,
+  }).trim();
+  if (sorbetVersion !== sorbetManifest.version) {
+    throw new Error(
+      `Sorbet probe version mismatch: expected ${sorbetManifest.version}, got ${sorbetVersion}`
+    );
+  }
   const worker = new Worker(new URL('./__managed-probe-worker.mjs', import.meta.url), {
     workerData: { directory },
   });
