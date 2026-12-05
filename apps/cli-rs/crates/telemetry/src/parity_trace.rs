@@ -74,6 +74,148 @@ pub fn emit_parity_event(event: &ParityTraceEvent) {
     if let Ok(encoded) = serde_json::to_string(event) {
         tracing::info!(target: PARITY_TRACE_TARGET, parity_json = %encoded);
     }
+    match event {
+        ParityTraceEvent::DaemonStarted {
+            machine_id,
+            version,
+            pid,
+        } => {
+            tracing::info!(
+                target: "lody_daemon::lifecycle",
+                machine_id = %machine_id,
+                version = %version,
+                pid = pid,
+                "daemon started"
+            );
+        }
+        ParityTraceEvent::DaemonStopped { machine_id, pid } => {
+            tracing::info!(
+                target: "lody_daemon::lifecycle",
+                machine_id = %machine_id,
+                pid = pid,
+                "daemon stopped"
+            );
+        }
+        ParityTraceEvent::MachineRegistered {
+            workspace_id,
+            machine_id,
+            machine_name,
+        } => {
+            tracing::info!(
+                target: "lody_daemon::machine",
+                workspace_id = %workspace_id,
+                machine_id = %machine_id,
+                machine_name = %machine_name,
+                "machine registered"
+            );
+        }
+        ParityTraceEvent::PresencePublished {
+            workspace_id,
+            machine_id,
+            online,
+        } => {
+            tracing::trace!(
+                target: "lody_daemon::presence",
+                workspace_id = %workspace_id,
+                machine_id = %machine_id,
+                online = online,
+                "presence published"
+            );
+        }
+        ParityTraceEvent::MonitorSnapshotPublished {
+            workspace_id,
+            machine_id,
+            source,
+        } => {
+            tracing::trace!(
+                target: "lody_daemon::monitor",
+                workspace_id = %workspace_id,
+                machine_id = %machine_id,
+                source = %source,
+                "monitor snapshot published"
+            );
+        }
+        ParityTraceEvent::TurnAdmitted {
+            workspace_id,
+            session_id,
+            turn_id,
+        } => {
+            tracing::debug!(
+                target: "lody_daemon::turn",
+                workspace_id = %workspace_id,
+                session_id = %session_id,
+                turn_id = %turn_id,
+                "turn admitted"
+            );
+        }
+        ParityTraceEvent::TurnFinished {
+            workspace_id,
+            session_id,
+            turn_id,
+            outcome,
+        } => {
+            tracing::debug!(
+                target: "lody_daemon::turn",
+                workspace_id = %workspace_id,
+                session_id = %session_id,
+                turn_id = %turn_id,
+                outcome = %outcome,
+                "turn finished"
+            );
+        }
+        ParityTraceEvent::PermissionRequested {
+            workspace_id,
+            session_id,
+            request_id,
+        } => {
+            tracing::debug!(
+                target: "lody_daemon::permission",
+                workspace_id = %workspace_id,
+                session_id = %session_id,
+                request_id = %request_id,
+                "permission requested"
+            );
+        }
+        ParityTraceEvent::PermissionResolved {
+            workspace_id,
+            session_id,
+            request_id,
+            option_id,
+        } => {
+            tracing::debug!(
+                target: "lody_daemon::permission",
+                workspace_id = %workspace_id,
+                session_id = %session_id,
+                request_id = %request_id,
+                option_id = %option_id,
+                "permission resolved"
+            );
+        }
+        ParityTraceEvent::CloudStreamBootstrapped {
+            machine_id,
+            workspace_count,
+        } => {
+            tracing::info!(
+                target: "lody_daemon::cloud",
+                machine_id = %machine_id,
+                workspace_count = workspace_count,
+                "cloud stream bootstrapped"
+            );
+        }
+        ParityTraceEvent::CloudStreamError {
+            machine_id,
+            op,
+            message,
+        } => {
+            tracing::warn!(
+                target: "lody_daemon::cloud",
+                machine_id = %machine_id,
+                op = %op,
+                error = %message,
+                "cloud stream error"
+            );
+        }
+    }
 }
 
 #[derive(Clone)]

@@ -292,6 +292,9 @@ fn main() -> ExitCode {
         plan,
         DispatchPlan::RunDaemonForeground | DispatchPlan::RunDaemonRunner
     );
+    let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
+    let ids: Arc<dyn IdGeneratorPort> = Arc::new(SystemIdGenerator::new());
+    let telemetry_clock = Arc::clone(&clock);
     let _telemetry_guard = lody_telemetry::init_telemetry(lody_telemetry::TelemetryConfig {
         level: host_env.log_level.clone(),
         trace_enabled: host_env.log_trace,
@@ -299,9 +302,9 @@ fn main() -> ExitCode {
         stderr_enabled: is_foreground_daemon
             && (host_env.log_level.is_some() || host_env.log_trace),
         trace_events_path: host_env.trace_events_path.clone(),
+        now_epoch_ms: Some(Arc::new(move || telemetry_clock.now_epoch_ms().as_i64())),
+        ..lody_telemetry::TelemetryConfig::default()
     });
-    let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
-    let ids: Arc<dyn IdGeneratorPort> = Arc::new(SystemIdGenerator::new());
 
     match plan {
         DispatchPlan::PrintVersion => ExitCode::SUCCESS,

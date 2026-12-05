@@ -76,6 +76,13 @@ const {
   waitUntil,
 } = await import(pathToFileURL(path.join(__dirname, "harness.mts")).href);
 
+const { formatLocalLogDate, pickDailyLogAppendName } = await import(
+  pathToFileURL(path.join(REPO_ROOT, "packages/shared/src/node/daily-log-file.ts")).href,
+);
+const { listDailyLogFiles, readLatestLogTail } = await import(
+  pathToFileURL(path.join(REPO_ROOT, "apps/cli/src/utils/log-files.ts")).href,
+);
+
 type ParityTarget = "node" | "rust";
 
 interface StepResult {
@@ -84,10 +91,19 @@ interface StepResult {
   snapshot: unknown;
 }
 
+interface DailyLogAudit {
+  expectedFileName: string;
+  entries: string[];
+  parsedFileNames: string[];
+  electronAppendTarget: string;
+  tailText: string;
+}
+
 interface TargetRunResult {
   target: ParityTarget;
   steps: StepResult[];
   traceEvents: Array<Record<string, unknown>>;
+  dailyLog: DailyLogAudit;
 }
 
 interface NormalizationContext {
@@ -780,9 +796,23 @@ async function runScenarioForTarget(
       traceEvents.push(JSON.parse(line) as Record<string, unknown>);
     }
   }
+  const logDir = path.join(dataDir, "logs");
+  const today = formatLocalLogDate(new Date());
+  const expectedFileName = `${today}.log`;
+  const entries = fs.existsSync(logDir) ? fs.readdirSync(logDir).sort() : [];
+  const parsedFileNames = listDailyLogFiles(logDir).map((f: { name: string }) => f.name);
+  const electronAppendTarget = pickDailyLogAppendName(entries, today);
+  const tail = await readLatestLogTail(logDir, 200);
+  const dailyLog: DailyLogAudit = {
+    expectedFileName,
+    entries,
+    parsedFileNames,
+    electronAppendTarget,
+    tailText: tail?.text ?? "",
+  };
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 
-  return { target, steps, traceEvents };
+  return { target, steps, traceEvents, dailyLog };
 }
 
 const totalStart = performance.now();
@@ -848,7 +878,53 @@ if (rustRun.traceEvents.length === 0 || missingTraceEvents.length > 0) {
   process.exit(1);
 }
 
+const rustLog = rustRun.dailyLog;
+const rustLogLines = rustLog.tailText
+  .split("\n")
+  .map((l) => l.trim())
+  .filter(Boolean);
+const UNIFIED_LINE_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z \[(ERROR|WARN|INFO|DEBUG|TRACE)\] /;
+const badLogLines = rustLogLines.filter((l) => !UNIFIED_LINE_RE.test(l));
+const logErrors: string[] = [];
+if (!rustLog.entries.includes(rustLog.expectedFileName)) {
+  logErrors.push(`missing unified daily log file ${rustLog.expectedFileName} (found: ${JSON.stringify(rustLog.entries)})`);
+}
+if (rustLog.entries.some((n) => n.startsWith("lodyd.jsonl"))) {
+  logErrors.push(`unexpected legacy lodyd.jsonl file in ${JSON.stringify(rustLog.entries)}`);
+}
+if (!rustLog.parsedFileNames.includes(rustLog.expectedFileName)) {
+  logErrors.push(`Node listDailyLogFiles did not parse ${rustLog.expectedFileName}`);
+}
+if (rustLog.electronAppendTarget !== rustLog.expectedFileName) {
+  logErrors.push(`Electron pickDailyLogAppendName returned ${rustLog.electronAppendTarget} != ${rustLog.expectedFileName}`);
+}
+if (badLogLines.length > 0) {
+  logErrors.push(`non-conforming log lines: ${JSON.stringify(badLogLines.slice(0, 3))}`);
+}
+for (const expectedSnippet of ["daemon started", "machine registered", "turn admitted", "turn finished"]) {
+  if (!rustLog.tailText.includes(expectedSnippet)) {
+    logErrors.push(`unified daily log missing '${expectedSnippet}'`);
+  }
+}
+for (const noisySnippet of ["presence published", "monitor snapshot published", "parity_json"]) {
+  if (rustLog.tailText.includes(noisySnippet)) {
+    logErrors.push(`unified daily log leaked high-frequency/internal line '${noisySnippet}'`);
+  }
+}
+if (logErrors.length > 0) {
+  console.error("\n[diff-replay] FAIL: Unified daily log parity check failed:");
+  for (const err of logErrors) {
+    console.error(`  - ${err}`);
+  }
+  process.exit(1);
+}
+
+console.log(
+  `[diff-replay] Rust unified daily log: file=${rustLog.expectedFileName}, lines=${rustLogLines.length}, Node/Electron reader=MATCH, high-freq noise=0`,
+);
+
 const totalMs = Math.round(performance.now() - totalStart);
 console.log(
-  `[diff-replay] PASS: 7/7 steps matched Node <-> Rust with zero diff + ${rustRun.traceEvents.length} structured trace events verified (${totalMs}ms)`,
+  `[diff-replay] PASS: 7/7 steps matched Node <-> Rust with zero diff + ${rustRun.traceEvents.length} structured trace events + unified daily log verified (${totalMs}ms)`,
 );
