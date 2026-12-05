@@ -23,7 +23,13 @@ _需要 `WorkspaceScope`、`LedgerViewSource`、`LedgerPinStore`。_
 
 _需要 `WorkspaceScope`、`LedgerFeedStore`。选项：起点、期望检查点、预算。_
 
-本地已验证的账本副本。起点是创世记录，或经过背书的快照（每次打开都要重新提供 `trust`）。打开时重新验证所有已存字节，直到独立提供的 `expected` 检查点。`accept(page, checkpoint)` 验证一页 `LedgerFeedSource` 数据（拒绝重复、过旧或回退的页面）并原子追加；内存中的视图只在写入提交后才改变。预算超限时失败关闭，从不删除已提交历史。`LedgerFeed.viewSource` 把 feed 转为 `LedgerViewSource`。
+本地已验证的账本副本。起点是创世记录、检查点加入（见下文），或经过背书的快照（每次打开都要重新提供 `trust`）。打开时重新验证所有已存字节，直到独立提供的 `expected` 检查点。`accept(page, checkpoint)` 验证一页 `LedgerFeedSource` 数据（拒绝重复、过旧或回退的页面）并原子追加；内存中的视图只在写入提交后才改变。预算超限时失败关闭，从不删除已提交历史。`LedgerFeed.viewSource` 把 feed 转为 `LedgerViewSource`。
+
+## 检查点加入
+
+_`joinFromAnchor` 与 `rejoinFromAnchor` 需要 `LedgerJoinSource`。_
+
+新设备从入口路径在服务器之外认证的锚点加入（[检查点加入](../../../specs/e2ee/snapshot-join.zh.md)）：`genesis`；`checkpoint`（位置 `129·k` 与记录哈希）；账号配对的 `admission` 记录哈希（凭不可信的位置提示定位，用 `resolveAdmissionAnchor` 回溯到最近的检查点）；或邮件邀请的 `first-use`（按 32 MiB 首次使用预算采用服务器给出的最新检查点）。检查点的快照按 `stateDigest` 在 `B = (p + 1) * 4,096 B` 预算内读取，由 `verifyCheckpointJoin` 校验，并在恢复出的状态上验证检查点记录本身；锚点之前的位置只通过 `authenticateBackwardChain` 认证。返回的 `origin` 作为设备 `LedgerFeed` 的起点，之后从其 offset 分页追赶。视图保留加入锚点（`joinAnchorOf`）；本地存储格式变化后，`rejoinFromAnchor` 从该锚点重建，而不是从创世重放。恢复设备 R 仍从创世重放。
 
 ## LedgerSubmission
 

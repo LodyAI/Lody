@@ -168,6 +168,15 @@ P09 日志及接收器唯一 installed 存储；文档每次从真实账本选�
 metadata 不能选择权限。重开仍需相同显式起点和独立预期终点。读取启动无需重放旧前缀；
 P09 写入仍独立验证全历史。生产资格取得和 snapshot-only P09 写入尚未完成。
 
+## 检查点快照与加入
+
+control gateway 在每个 tag 13 检查点 CAS 之前用 `buildSnapshotArchive(view)` 构建快照，
+把 manifest 和分块按 `(genesis, stateDigest)` 存进自己的 `snapshotPath` SQLite；构建或存储失败即拒绝追加。
+宿主按 cloud-api 快照路由提供读取，使用 Lab bearer 凭据（Lab 没有单独的账户会话），`workspaceId` 为 genesis hex。
+只有已提交检查点携带该摘要时才提供对应行；恢复设备一律拒绝，已撤销的绑定设备只能读取其失效记录之前的检查点。
+Lab 没有按位置分页的 `history`；`labJoinSource` 把 Durable Streams control 读取和快照路由适配为 `LedgerJoinSource`，
+`nextOffset` 由 Riverrun 字节偏移推算，再由 feed 验证。`makeLabLedgerClient({ join })` 从 `joinFromAnchor` 检查点起点打开 `LedgerFeed`。
+
 ## 当前快照与原子移除消费者
 
 文档配置显式 `snapshotUpload: true` 才开放 `uploadSnapshot(id)`。Lab 调用已发布

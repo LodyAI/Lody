@@ -45,7 +45,8 @@
   `revoked`, exact plain `Error(code)`, or a status missing this device. Confirmed
   under a definite same-account session and matching ready/cancelled pin, it cancels
   that pin (keeping offer/genesis) and retires the entry. A credential
-  `e2ee_device_revoked` history read retries once under account login. Cloud calls
+  `e2ee_device_revoked` history or snapshot read fails with that refusal and is never
+  re-read under the account login (specs/e2ee/snapshot-join.md). Cloud calls
   time out at 30 s as retryable `unavailable` (never access loss), retrying only
   gateway 502/503/504 thrice with Effect sleep and account guards.
 - Content calls snapshot the complete caller DTO before lazy account/pin I/O.

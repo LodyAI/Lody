@@ -133,7 +133,7 @@ export const personalLedgerControl = (input: {
         for (let pageIndex = 0; pageIndex < 256; pageIndex++) {
           const state = yield* feed.current(),
             page = yield* readAfter(state.offset);
-          if (!Array.isArray(page.records) || page.records.length > 64)
+          if (!Array.isArray(page.records) || page.records.length > 129)
             return yield* new LedgerFeedError({ code: 'read-too-large' });
           for (const record of page.records) {
             if (!(record instanceof Uint8Array))

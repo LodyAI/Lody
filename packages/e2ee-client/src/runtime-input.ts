@@ -46,10 +46,10 @@ const page = z
       .array(
         z
           .string()
-          .max(16384)
+          .max(32768)
           .regex(/^(?:[0-9a-f]{2})+$/)
       )
-      .max(64),
+      .max(129),
     position: z.string().max(4096),
     nextCursor: z.string().max(4096).nullable(),
   })
