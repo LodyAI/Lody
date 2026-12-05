@@ -1199,3 +1199,68 @@ desktop hosts that do not shift the origin. The model cases are in
 `tests/engine-conversation-scroller.test.tsx`.
 
 PR: [#3630](https://github.com/LodyAI/Lody/pull/3630).
+
+## Explicit touch and shift state machines (2026-12-05)
+
+**Failure.** On mobile Safari/WKWebView, scrolling upward through a growing
+conversation could stall at a mid-conversation position and refuse every further
+upward swipe. Growth above the reader accumulated a positive origin shift
+(`contentShift > 0`, `marginTop = -contentShift`), making logical offsets
+`[0, contentShift)` physically unreachable below `scrollTop = 0`. When a drag or
+fling reached `scrollTop = 0` on a host advertising `onscrollend`, lifting the
+finger with `touchScrolled = true` entered `momentum = true` without arming a
+watchdog. Because no scroll occurs at `scrollTop = 0` (or below touch slop, or on a
+zero-velocity lift), the browser never emits `scrollend`; every subsequent upward
+swipe re-entered `touchActive → momentum` at `scrollTop = 0`, permanently trapping
+the positive shift. Rapid upward swipes (< 150ms) also cancelled the non-`scrollend`
+tail before absorption.
+
+Four related defects lived in the same implicit state machine:
+
+- `isSettled()` checked `targetScrollTop()` in shifted coordinates without checking
+  whether a pending shift required absorption.
+- `writePhase` returned into `requestCoverageCommit(tx)` without refreshing
+  `tx.sampled` and `tx.logicalSampled`, allowing a supplementary commit to
+  double-apply a relative `scrollBy`.
+- On non-`scrollend` hosts, `lateFlingUntil` opened before `origin-settle` wrote,
+  allowing the engine's own absorption scroll event to re-arm `momentum = true`;
+  outside input and commands did not cancel the tail or late-fling window.
+- `decideOriginShift` checked shrink-gap proximity only against `logicalSampled`, not
+  `min(logicalSampled, target)`, allowing a `follow`-mode shrink write to enter the
+  leading gap while holding a negative shift.
+
+**Decision.** Replace the 13 loose input/tail fields across `controller.ts` and
+`engine-conversation-scroller.tsx` with explicit discriminated unions and pure
+transition functions in `packages/components/src/lib/conversation-scroll/input-state.ts`:
+
+- `InputState` (`idle | pointer | settling | discrete | touch-dragging | touch-momentum`)
+  replaces `pointerHeld`, `touchActive`, `momentum`, `readerInput`,
+  `readerInputFrame`, `gesture`, `momentumStats`, `compensationPendingCheck`, and
+  `scrolledSinceCompensation`.
+- `TouchAdapterState` (`idle | dragging | momentum-tail | late-fling-window`) and
+  total `stepTouchAdapter` replace `touchOrigin`, `touchScrolled`, `tail`, and
+  `lateFlingUntil`. The bounded watchdog runs on **all** hosts (150ms while awaiting
+  the first post-lift scroll or without native `scrollend`; 300ms safety net after
+  native scroll events on `scrollend` hosts), ignores own-write scroll echoes
+  (`controller.isExpectedScrollEvent()`), never opens `late-fling-window` when a
+  pending shift is about to be absorbed, and is cancelled by outside input, wheel,
+  key, pointer and handle commands.
+- `decideOriginShift` and `shouldAbsorbPendingShift` centralize shift absorption and
+  deferral: positive shifts are absorbed immediately when a new touch starts or an
+  active `touch-dragging` reaches physical zero in bounds (preserving momentum-bounce
+  `prepend-hold` zero-write semantics), shrink-gap checks guard `min(logicalSampled, target)`,
+  and `isSettled()` returns `false` whenever absorption is pending.
+
+**Verification.** An exhaustive explicit-state model checker in
+`tests/conversation-scroll-engine.test.ts` explores the coupled product automaton
+over the real production `stepTouchAdapter`, `decideOriginShift`, and
+`shouldAbsorbPendingShift` for both `nativeScrollEnd = true` and `false`. Across
+every reachable state it proves: (P1) adapter/controller coupling invariants;
+(P2) no visible leading gap in bounds (which caught the `follow`-mode shrink-gap
+bug during development); (P3) zero programmatic writes while overscrolled on keepable
+relative updates; (P4) bounded physical coordinates; (P5) own-write echoes never
+re-arm momentum; (P6) bounded-step quiescent liveness to `(idle, shift = 0)` even
+when `scrollend` is never delivered; and (P7) unconditional upward scroll progress
+from every reachable in-bounds state with `logicalPos > 0`, including rapid-fire
+swipes at physical zero. Model and React adapter regressions additionally pin each
+concrete failure mode. Physical-device iOS acceptance remains outside automated tests.
