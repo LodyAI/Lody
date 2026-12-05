@@ -2753,6 +2753,8 @@ export class LodyFleet {
           expectedDeviceId: captured.deviceId,
           pairingSessionId: captured.pairingSessionId,
           approverDeviceId: captured.approverDeviceId,
+          checkpointPosition: captured.checkpointPosition,
+          checkpointHash: captured.checkpointHash,
           cloud: e2eeCloud,
           onUnavailable: () => this.logger.debug('e2ee_background_unavailable'),
         });

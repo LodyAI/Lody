@@ -321,7 +321,7 @@ const consumeInlineMachineBootstrap = (key: string): E2eeMachineBootstrapReply |
 };
 
 export function createCloudE2eePort(
-  options: Pick<CloudCliPortOptions, 'authBaseUrl' | 'logger'> & { token?: string }
+  options: Pick<CloudCliPortOptions, 'authBaseUrl' | 'authSiteUrl' | 'logger'> & { token?: string }
 ): CloudE2eePort {
   const displayReports = new Map<string, string>();
   const reportDisplay = (input: { workspaceId: string; credential: string }) => {
@@ -352,6 +352,9 @@ export function createCloudE2eePort(
     return signal ? AbortSignal.any([signal, timeout]) : timeout;
   };
   const authBaseUrl = normalizeBaseUrl(options.authBaseUrl);
+  const authSiteUrl = normalizeBaseUrl(
+    options.authSiteUrl?.trim() || deriveConvexSiteUrl(authBaseUrl)
+  );
   const fetchImpl = getCliHttpFetch({ logger: options.logger });
   const transientGatewayStatuses = new Set([502, 503, 504]);
   const transientRetryDelaysMs = [60, 150] as const;
@@ -832,6 +835,11 @@ export function createCloudE2eePort(
         }).pipe(Effect.provideService(LoroStreamsTokenPorts, ports));
         return { ...provider, getBucketId: () => bucketId };
       }),
+    snapshotRoutes: {
+      origin: authSiteUrl,
+      ...(options.token !== undefined ? { cliToken: options.token } : {}),
+      fetch: fetchImpl,
+    },
   };
 }
 

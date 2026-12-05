@@ -259,6 +259,8 @@ export async function pairRemoteMachineLegacy(options: {
                     pairingSessionId: offer.pairingSessionId,
                     approverDeviceId: offer.approverDeviceId,
                     expectedDeviceId: material.deviceId,
+                    checkpointPosition: offer.checkpointPosition,
+                    checkpointHash: offer.checkpointHash,
                     cloud: options.cloud,
                     onUnavailable: () => undefined,
                     keyring: options.keyring,

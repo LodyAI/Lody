@@ -623,6 +623,8 @@ type ActivationOptions = CliE2eeWorkspaceOptions & {
   approverDeviceId: string;
   /** This machine's deviceId from its own retained material. */
   expectedDeviceId: string;
+  checkpointPosition?: number;
+  checkpointHash?: string;
   /** `false` for same-machine desktop pairing, which has no relay machine-pairing session
    * to complete. Defaults to `true`. */
   remotePairing?: boolean;
@@ -634,6 +636,10 @@ const pairingIntent = (options: ActivationOptions): PairingIntent => ({
   pairingSessionId: options.pairingSessionId,
   approverDeviceId: options.approverDeviceId,
   deviceId: options.expectedDeviceId,
+  ...(options.checkpointPosition !== undefined
+    ? { checkpointPosition: options.checkpointPosition }
+    : {}),
+  ...(options.checkpointHash !== undefined ? { checkpointHash: options.checkpointHash } : {}),
 });
 type PairingOwner = Awaited<ReturnType<typeof openWorkspace>>;
 
@@ -714,6 +720,8 @@ type PairingIntent = {
   pairingSessionId: string;
   approverDeviceId: string;
   deviceId: string;
+  checkpointPosition?: number;
+  checkpointHash?: string;
 };
 
 async function openWorkspace(
@@ -985,25 +993,169 @@ async function openWorkspaceOwned(
       )
         throw new Error('e2ee_device_revoked');
       const credential = yield* custody.deviceCredential(genesis, device.deviceId);
-      const genesisRecord = yield* Effect.tryPromise({
-        try: () =>
-          genesisRecordFor(directory, binding, () =>
-            options.cloud.getHistory(
-              { workspaceId: options.workspaceId, credential, fromIndex: 0, limit: 1 },
-              options.signal
-            )
-          ),
-        catch: (error) => (options.signal?.aborted ? options.signal.reason : error),
-      });
-      if (hex(hashRecordBytes(genesisRecord).toBytes()) !== binding.genesisHash)
-        throw new Error('e2ee_binding_conflict');
+      const runtimeDirectory = join(directory, 'runtime', hex(device.publicKey.toBytes()));
+      const hasExistingHistory = existsSync(join(runtimeDirectory, 'history.sqlite'));
+      let genesisRecord: Uint8Array | undefined;
+      let checkpointJoin:
+        | {
+            readonly genesis: import('@lody/e2ee-core/protocol').Bytes.GenesisHash;
+            readonly origin: Extract<
+              Parameters<typeof makeCliE2eeRuntime>[0]['checkpointJoin'],
+              object
+            >['origin'];
+            readonly view: import('@lody/e2ee-core/protocol').LedgerView;
+          }
+        | undefined;
+      let preVerifiedSuffixPages: Array<Awaited<ReturnType<CloudE2eePort['getHistory']>>> = [];
+
+      if (pairing) {
+        const activePairing = pairing;
+        const pairingAnchor = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const journal = yield* openMachinePairingJournal(directory);
+            const retained = yield* journal
+              .retained(activePairing.pairingSessionId)
+              .pipe(Effect.mapError(() => new Error('e2ee_binding_conflict')));
+            if (
+              retained.expected.accountId !== options.accountId ||
+              retained.expected.workspaceId !== options.workspaceId ||
+              retained.expected.genesisHash !== binding.genesisHash ||
+              retained.expected.approverDeviceId !== activePairing.approverDeviceId ||
+              retained.material.deviceId !== activePairing.deviceId
+            ) {
+              return yield* Effect.fail(new Error('e2ee_binding_conflict'));
+            }
+            if (
+              (activePairing.checkpointPosition !== undefined &&
+                activePairing.checkpointPosition !== retained.expected.checkpointPosition) ||
+              (activePairing.checkpointHash !== undefined &&
+                activePairing.checkpointHash !== retained.expected.checkpointHash)
+            ) {
+              return yield* Effect.fail(new Error('e2ee_binding_conflict'));
+            }
+            return retained;
+          })
+        );
+        if (pairingAnchor.anchor.checkpointPosition > 0 && !hasExistingHistory) {
+          const { extendLedger } = yield* Effect.promise(() => import('@lody/e2ee-core/protocol'));
+          const { joinFromAnchor } = yield* Effect.promise(() => import('@lody/e2ee-core'));
+          const { LedgerJoinSource } = yield* Effect.promise(
+            () => import('@lody/e2ee-core/services')
+          );
+          const { makeCliLedgerJoinSource } = yield* Effect.promise(() => import('./join-source'));
+          const joinSource = makeCliLedgerJoinSource({
+            workspaceId: options.workspaceId,
+            genesisHex: binding.genesisHash,
+            credential,
+            cloud: options.cloud,
+            ...(options.signal ? { signal: options.signal } : {}),
+          });
+          const checkpointHash = yield* Effect.fromResult(
+            Bytes.recordHash(bytes(pairingAnchor.anchor.checkpointHash))
+          );
+          const joined = yield* joinFromAnchor({
+            kind: 'checkpoint',
+            genesis,
+            position: pairingAnchor.anchor.checkpointPosition,
+            checkpointHash,
+          }).pipe(Effect.provideService(LedgerJoinSource, joinSource));
+          if (joined.origin.kind !== 'checkpoint') {
+            return yield* Effect.fail(new Error('e2ee_binding_conflict'));
+          }
+          let candidateView = joined.view;
+          const candidateRecords: Uint8Array[] = [
+            new Uint8Array(joined.origin.checkpoint.join.checkpointRecord),
+          ];
+          const suffixPages: Array<Awaited<ReturnType<CloudE2eePort['getHistory']>>> = [];
+          let suffixCursor: string | undefined;
+          let suffixCheckpoint: Parameters<CloudE2eePort['getHistory']>[0]['checkpoint'];
+          do {
+            const suffixPage = yield* Effect.tryPromise({
+              try: () =>
+                options.cloud.getHistory(
+                  {
+                    workspaceId: options.workspaceId,
+                    credential,
+                    ...(suffixCursor
+                      ? { cursor: suffixCursor, checkpoint: suffixCheckpoint }
+                      : {
+                          fromIndex: candidateView.length,
+                          limit: E2EE_HISTORY_MAX_PAGE_RECORDS,
+                        }),
+                  },
+                  options.signal
+                ),
+              catch: (error) => (options.signal?.aborted ? options.signal.reason : error),
+            });
+            suffixCheckpoint ??= { ...suffixPage.checkpoint };
+            if (
+              suffixPage.workspaceId !== options.workspaceId ||
+              suffixPage.genesisHash !== binding.genesisHash ||
+              suffixPage.checkpoint.length !== suffixCheckpoint.length ||
+              suffixPage.checkpoint.headHash !== suffixCheckpoint.headHash ||
+              suffixPage.startIndex !== candidateView.length ||
+              suffixPage.recordsHex.length > E2EE_HISTORY_MAX_PAGE_RECORDS
+            ) {
+              return yield* Effect.fail(new Error('e2ee_binding_conflict'));
+            }
+            if (suffixPage.recordsHex.length > 0) {
+              const rawRecords = suffixPage.recordsHex.map(bytes);
+              const tipHash = hashRecordBytes(rawRecords.at(-1)!);
+              candidateView = yield* Effect.fromResult(
+                extendLedger(candidateView, rawRecords, {
+                  length: candidateView.length + rawRecords.length,
+                  head: tipHash,
+                })
+              );
+              candidateRecords.push(...rawRecords);
+              suffixPages.push(suffixPage);
+            }
+            suffixCursor = suffixPage.nextCursor ?? undefined;
+          } while (suffixCursor);
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const journal = yield* openMachinePairingJournal(directory);
+              yield* journal.confirm(pairingAnchor.expected, candidateView, candidateRecords);
+            })
+          );
+          checkpointJoin = {
+            genesis,
+            origin: joined.origin,
+            view: joined.view,
+          };
+          preVerifiedSuffixPages = suffixPages;
+        }
+      }
+
+      const hasRetainedGenesisFile = existsSync(
+        join(directory, `genesis-${binding.genesisHash}.record`)
+      );
+      if (
+        !checkpointJoin &&
+        (!hasExistingHistory || binding.genesisRecordHex || hasRetainedGenesisFile)
+      ) {
+        genesisRecord = yield* Effect.tryPromise({
+          try: () =>
+            genesisRecordFor(directory, binding, () =>
+              options.cloud.getHistory(
+                { workspaceId: options.workspaceId, credential, fromIndex: 0, limit: 1 },
+                options.signal
+              )
+            ),
+          catch: (error) => (options.signal?.aborted ? options.signal.reason : error),
+        });
+        if (hex(hashRecordBytes(genesisRecord).toBytes()) !== binding.genesisHash)
+          throw new Error('e2ee_binding_conflict');
+      }
       const readEpochGroup = options.cloud.readEpochGroup?.bind(options.cloud);
       const runtime = yield* makeCliE2eeRuntime({
-        directory: join(directory, 'runtime', hex(device.publicKey.toBytes())),
+        directory: runtimeDirectory,
         workspaceId: options.workspaceId,
         custody,
         device,
-        genesisRecord,
+        ...(genesisRecord ? { genesisRecord } : {}),
+        ...(checkpointJoin ? { checkpointJoin } : {}),
+        ...(!genesisRecord && !checkpointJoin ? { genesisHash: genesis } : {}),
         onUpgradeRequired: () => hooks.onUpgradeRequired?.(),
         onVerifiedLedger: (
           view: import('@lody/e2ee-core/protocol').LedgerView,
@@ -1045,6 +1197,9 @@ async function openWorkspaceOwned(
             }
           : undefined,
       });
+      for (const suffixPage of preVerifiedSuffixPages) {
+        yield* runtime.ingest(suffixPage);
+      }
       let sharing: Effect.Success<ReturnType<typeof makeLazyMachineSharingHost>> | undefined;
       const sharingRemote = options.cloud.machineSharing
         ? sharingRemoteFromTransport(options.cloud.machineSharing)

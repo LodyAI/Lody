@@ -171,7 +171,13 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
   workspaceId: string;
   custody: Pick<NodeE2eeCustody, 'protection' | 'installed' | 'candidate' | 'deviceCredential'>;
   device: NodeE2eeDevice;
-  genesisRecord: Uint8Array;
+  genesisRecord?: Uint8Array;
+  genesisHash?: Bytes.GenesisHash;
+  checkpointJoin?: {
+    readonly genesis: Bytes.GenesisHash;
+    readonly origin: Extract<FeedOrigin, { kind: 'checkpoint' }>;
+    readonly view: import('@lody/e2ee-core/protocol').LedgerView;
+  };
   mailbox?: KeyMailbox['Service'];
   onVerifiedLedger?: (
     view: import('@lody/e2ee-core/protocol').LedgerView,
@@ -181,10 +187,13 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
   onUpgradeRequired?: () => void;
   staging?: Pick<EpochStagingStore['Service'], 'readGroup'>;
 }) {
-  const genesisRecord = new Uint8Array(options.genesisRecord);
-  const genesis = yield* Effect.fromResult(
-    Bytes.genesisHash(hashRecordBytes(genesisRecord).toBytes())
-  );
+  const genesisRecord = options.genesisRecord ? new Uint8Array(options.genesisRecord) : undefined;
+  const genesis = genesisRecord
+    ? yield* Effect.fromResult(Bytes.genesisHash(hashRecordBytes(genesisRecord).toBytes()))
+    : options.checkpointJoin
+      ? options.checkpointJoin.genesis
+      : options.genesisHash;
+  if (!genesis) return yield* failure('invalid-input');
   yield* Effect.tryPromise({
     try: () => mkdir(options.directory, { recursive: true, mode: 0o700 }),
     catch: () => failure('storage'),
@@ -206,16 +215,37 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
         connection.close();
         throw error;
       }
-      connection
-        .prepare('INSERT OR IGNORE INTO records(position,record) VALUES(0,?)')
-        .run(genesisRecord);
+      if (genesisRecord) {
+        connection
+          .prepare('INSERT OR IGNORE INTO records(position,record) VALUES(0,?)')
+          .run(genesisRecord);
+      } else if (options.checkpointJoin) {
+        const cp = options.checkpointJoin.origin.checkpoint;
+        connection
+          .prepare('INSERT OR IGNORE INTO records(position,record,locator) VALUES(?,?,?)')
+          .run(cp.join.position, cp.join.checkpointRecord, cp.offset);
+      }
       connection
         .prepare('INSERT OR IGNORE INTO cache(id,name) VALUES(1,?)')
         .run('ledger-feed.sqlite');
-      const first = connection.prepare('SELECT record FROM records WHERE position=0').get();
-      if (!(first?.record instanceof Uint8Array) || hex(first.record) !== hex(genesisRecord)) {
-        connection.close();
-        throw failure('local-evidence-conflict');
+      if (genesisRecord) {
+        const first = connection.prepare('SELECT record FROM records WHERE position=0').get();
+        if (!(first?.record instanceof Uint8Array) || hex(first.record) !== hex(genesisRecord)) {
+          connection.close();
+          throw failure('local-evidence-conflict');
+        }
+      } else if (options.checkpointJoin) {
+        const cp = options.checkpointJoin.origin.checkpoint;
+        const anchorRow = connection
+          .prepare('SELECT record FROM records WHERE position=?')
+          .get(cp.join.position);
+        if (
+          !(anchorRow?.record instanceof Uint8Array) ||
+          hex(anchorRow.record) !== hex(cp.join.checkpointRecord)
+        ) {
+          connection.close();
+          throw failure('local-evidence-conflict');
+        }
       }
       return connection;
     }),
@@ -255,7 +285,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
   if (!lastOriginal) return yield* failure('storage');
   const endpoint = {
     head: hashRecordBytes(lastOriginal.record),
-    length: originals.length,
+    length: lastOriginal.position + 1,
   };
   const cache = yield* sql(() => db.prepare('SELECT name,origin FROM cache WHERE id=1').get());
   if (!cache) return yield* failure('storage');
@@ -336,14 +366,17 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
   let compactedAt = 1;
   const cached = yield* Effect.result(
     Effect.gen(function* () {
-      const origin = yield* sql(() =>
-        typeof cache.origin === 'string'
-          ? decodeOrigin(cache.origin)
-          : { kind: 'genesis' as const, record: genesisRecord }
-      );
+      const origin = yield* sql(() => {
+        if (typeof cache.origin === 'string') return decodeOrigin(cache.origin);
+        if (options.checkpointJoin) return options.checkpointJoin.origin;
+        if (genesisRecord) return { kind: 'genesis' as const, record: genesisRecord };
+        throw failure('storage');
+      });
       if (origin.kind === 'retained') {
         if (!pin || pin.length < origin.state.length) return yield* failure('storage');
         compactedAt = origin.state.length;
+      } else if (origin.kind === 'checkpoint') {
+        compactedAt = origin.checkpoint.join.position + 1;
       }
       return yield* openFeed(String(cache.name), origin);
     })
@@ -357,6 +390,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
       yield* Effect.sync(() => options.onUpgradeRequired?.()).pipe(Effect.ignoreCause);
       return yield* failure('upgrade-required');
     }
+    if (!genesisRecord) return yield* failure('local-history-recovery-required');
     const view = yield* verifyLedgerEffect({
       anchor: genesis,
       records: originals.map((row) => row.record),
@@ -422,6 +456,13 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
   // every authority read keeps refusing until an upgraded client verifies past it.
   if ((yield* verified.upgradeRequired()) === null) {
     const initialVerifiedView = yield* verified.current();
+    if (typeof cache.origin !== 'string' && options.checkpointJoin) {
+      const origin = yield* feed.rebase().pipe(Effect.provideService(VerifiedLedger, verified));
+      yield* sql(() =>
+        db.prepare('UPDATE cache SET origin=? WHERE id=1').run(encodeOrigin(origin))
+      );
+      compactedAt = origin.state.length;
+    }
     options.onVerifiedLedger?.(initialVerifiedView, executionGeneration);
   }
   // Key maintenance journals open on first use, in a child scope created here so they

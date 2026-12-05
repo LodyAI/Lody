@@ -16,12 +16,14 @@ import {
   verifyDeviceCredentialBindingV2,
 } from '@lody/shared/e2ee-device-signature';
 import {
+  authenticateBackwardChain,
   Bytes,
   decodeRecord,
   deviceIdOf,
   evidenceKeyBundle,
   hashRecordBytes,
   hasVerifiedTip,
+  joinAnchorOf,
   possessionDigestOf,
   prepareDeviceAdmission,
   verifyDeviceEvidence,
@@ -533,7 +535,32 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
         const row = read(sessionId);
         const current = db.prepare('SELECT session FROM current_identity WHERE singleton=1').get();
         if (!row || current?.session !== sessionId) throw failure('conflict');
-        return load(context(ContextSchema.parse(JSON.parse(row.context))));
+        const loaded = load(context(ContextSchema.parse(JSON.parse(row.context))));
+        const sameDeviceRows = db
+          .prepare(
+            'SELECT context,material FROM pairings WHERE material IS NOT NULL ORDER BY rowid ASC'
+          )
+          .all() as Array<{ context: string; material: string }>;
+        let anchor = {
+          checkpointPosition: loaded.expected.checkpointPosition,
+          checkpointHash: loaded.expected.checkpointHash,
+        };
+        for (const priorRow of sameDeviceRows) {
+          const priorMaterial = MaterialSchema.parse(JSON.parse(priorRow.material));
+          if (priorMaterial.deviceId !== loaded.material.deviceId) continue;
+          const priorContext = context(ContextSchema.parse(JSON.parse(priorRow.context)));
+          if (
+            priorContext.genesisHash === loaded.expected.genesisHash &&
+            priorContext.workspaceId === loaded.expected.workspaceId
+          ) {
+            anchor = {
+              checkpointPosition: priorContext.checkpointPosition,
+              checkpointHash: priorContext.checkpointHash,
+            };
+            break;
+          }
+        }
+        return { ...loaded, anchor };
       }),
     /** Core already authenticated these original records. Success additionally
      * requires a retained original admission, the approving device's current same-member
@@ -546,11 +573,31 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
     ) {
       const { expected, material } = yield* sql(() => load(input));
       const bundle = yield* verifyMaterial(expected, material);
-      const audited = yield* verifyLedgerEffect({
-        anchor: view.genesis,
-        records,
-        checkpoint: { head: view.head, length: view.length },
-      });
+      const viewAnchor = yield* Effect.fromResult(joinAnchorOf(view));
+      let audited: LedgerView;
+      if (viewAnchor === null && records.length === view.length) {
+        audited = yield* verifyLedgerEffect({
+          anchor: view.genesis,
+          records,
+          checkpoint: { head: view.head, length: view.length },
+        });
+      } else {
+        if (viewAnchor === null) return yield* failure('conflict');
+        const anchorPosition = viewAnchor.position + 1;
+        if (records.length !== view.length - anchorPosition) return yield* failure('conflict');
+        yield* Effect.fromResult(authenticateBackwardChain(records, view.head));
+        const anchorRecordBody = yield* Effect.fromResult(decodeRecord(records[0]!));
+        if (
+          anchorRecordBody.body.type !== 'ordinary' ||
+          anchorRecordBody.body.operation.type !== 'checkpoint' ||
+          anchorRecordBody.body.operation.parentPosition !== viewAnchor.position ||
+          !anchorRecordBody.body.previousHash.equals(viewAnchor.head) ||
+          !anchorRecordBody.body.operation.stateDigest.equals(viewAnchor.stateDigest)
+        ) {
+          return yield* failure('conflict');
+        }
+        audited = view;
+      }
       const preparations = yield* sql(
         () =>
           db
