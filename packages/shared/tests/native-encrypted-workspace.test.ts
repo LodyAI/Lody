@@ -1336,4 +1336,37 @@ describe("a desktop's legacy backlog on the native engine", () => {
     expect(result.deferred).toEqual([]);
     expect((await replay(desktop, replica)).refused).toEqual([]);
   }, 90_000);
+
+  it('routes encrypted Today pages via route_tail onto <ws>:td:<user>:<date> and syncs across devices', async () => {
+    const baseUrl = await streamsServer();
+    const writer = await device('a', baseUrl);
+    const reader = await device('b', baseUrl);
+    const ww = await writer.attach();
+    const wr = await reader.attach();
+    cleanups.push(
+      async () => ww.close(),
+      async () => wr.close()
+    );
+    const todayDocId = 'today-user_1-2026-12-05';
+    const doc = new LoroDoc();
+    doc.getMap('meta').set('title', 'encrypted-today');
+    doc.commit();
+    await commitDocUpdates(writer.client, ws, todayDocId, [doc.export({ mode: 'snapshot' })]);
+    await uploaded(writer);
+    const expectedStream = createLoroStreamUrl({
+      bucketId,
+      streamId: getLoroStreamIdForDocId(ws as WorkspaceId, todayDocId),
+      baseUrl,
+    });
+    expect(expectedStream).toContain(encodeURIComponent(`${ws}:td:user_1:2026-12-05`));
+    expect((await fetch(expectedStream, { method: 'HEAD' })).ok).toBe(true);
+    let loaded: Uint8Array | undefined;
+    const obs = await observeNativeDoc(reader.client, ws, todayDocId, (event) => {
+      if (event.kind === 'snapshot') loaded = event.file;
+    });
+    cleanups.push(() => obs.release());
+    await obs.ready;
+    expect(loaded?.byteLength).toBeGreaterThan(0);
+    expect(LoroDoc.fromSnapshot(loaded!).getMap('meta').get('title')).toBe('encrypted-today');
+  }, 90_000);
 });
