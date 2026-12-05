@@ -862,6 +862,19 @@ function eventSentence(t: TFunction, name: ResolveMember, event: LedgerEventSumm
       return t('e2ee.summary.publishEpoch', { actor, epoch: event.epoch });
     case 'removeMember':
       return t('e2ee.summary.removeMember', { actor, member: name(event.member) });
+    case 'admitCloudMachine':
+      return t(event.rekey ? 'e2ee.summary.rekeyCloudMachine' : 'e2ee.summary.admitCloudMachine', {
+        actor,
+        machine: event.machineId,
+        device: shortId(event.machine),
+      });
+    case 'revokeCloudMachine':
+      return t('e2ee.summary.revokeCloudMachine', { actor, device: shortId(event.machine) });
+    case 'revokeCloudMachineAndPublishEpoch':
+      return t('e2ee.summary.revokeCloudMachineAndPublishEpoch', {
+        actor,
+        device: shortId(event.machine),
+      });
     case 'removeMemberAndPublishEpoch':
       return t('e2ee.summary.removeMemberAndPublishEpoch', {
         actor,

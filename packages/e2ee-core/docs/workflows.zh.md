@@ -119,7 +119,7 @@ results() / acknowledge()   已完成任务保留到确认为止
 
 _需要 `WorkspaceScope`、`DeviceIdentity`、`VerifiedLedger`、`InstalledEpochKeys`、`CandidateProtector`、`EpochStagingStore`、`LedgerSubmission`、`EpochCandidateStore`。_
 
-换代纪元密钥（`publish`），或在一条签名记录中移除成员并换代（`publishRemoving`，仅 owner）。`publishRevokingDevice(deviceId)` 在一条 tag 12 记录中撤销签名者自己成员身份下的另一台设备并换代（owner 或 admin 的个人设备）；信封发给撤销后剩下的设备，包括发布者本身。
+换代纪元密钥（`publish`），或在一条签名记录中移除成员并换代（`publishRemoving`，仅 owner）。`publishRevokingDevice(deviceId)` 在一条 tag 12 记录中撤销签名者自己成员身份下的另一台设备并换代（owner 或 admin 的个人设备）；信封发给撤销后剩下的设备，包括发布者本身。`publishRevokingCloudMachine(cloudDeviceId)` 在一条 tag 16 记录中撤销一台在用的云机器并换代（owner 或 admin），使被撤销的机器拿不到新代钥。所有方式共用同一套持久候选、暂存回读、精确 CAS 重试和 `resume` 流程。
 
 本地候选信封列表使用独立的规范 CBOR 限制：最多 4096 个信封，编码后不超过 8 MiB。
 账本记录和背书快照仍保留数组最多 32 项的限制。背书快照没有固定的总大小上限：formats-v1 §7.2

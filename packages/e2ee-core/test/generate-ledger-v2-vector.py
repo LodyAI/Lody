@@ -404,6 +404,8 @@ class LedgerState:
         sorted_epochs = sorted(self.epochs, key=lambda e: e.epoch)
         e_leaves = [e.merkle_leaf for e in sorted_epochs]
         e_root = mth(e_leaves)
+        # cloudMachinesRoot (formats-v1 §6.2 item 5): this ledger admits no cloud machine.
+        c_root = mth([])
 
         digest_input = encode_cbor(
             [
@@ -418,6 +420,7 @@ class LedgerState:
                 d_root,
                 j_root,
                 e_root,
+                c_root,
             ]
         )
         digest = sha256(DOMAIN_STATE_DIGEST_V1 + digest_input)
@@ -434,6 +437,7 @@ class LedgerState:
             "closedJoinsRoot": j_root.hex(),
             "epochsCount": len(e_leaves),
             "epochsRoot": e_root.hex(),
+            "cloudMachinesRoot": c_root.hex(),
             "stateDigestInputHex": digest_input.hex(),
             "stateDigest": digest.hex(),
         }
@@ -499,6 +503,11 @@ class LedgerState:
             epoch_commitments,
             epoch_history_packets,
             abandonment_links,
+            b"",  # [18] cloudMachinesTable
+            b"",  # [19] cloudMachineSigningKeys
+            b"",  # [20] activeCloudControlKeys
+            b"",  # [21] activeCloudEncryptionKeys
+            b"",  # [22] activeCloudTransportKeys
         ]
         snapshot_bytes = encode_cbor(snapshot_tuple)
         state_digest_bytes = bytes.fromhex(

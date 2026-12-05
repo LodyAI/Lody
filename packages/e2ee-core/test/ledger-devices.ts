@@ -40,7 +40,13 @@ import {
  * Seeds are fixed fill bytes; never use these outside tests.
  */
 const ok = <A, E>(result: Result.Result<A, E>) => Result.getOrThrow(result);
-const fill = (n: number) => new Uint8Array(32).fill(n);
+/** A 32-byte seed: `n` repeated for one-byte `n`, otherwise `n` big-endian before a fixed fill,
+ * so tests can create more than 256 distinct devices. */
+const fill = (n: number) => {
+  const out = new Uint8Array(32).fill(n > 255 ? 0xa5 : n);
+  if (n > 255) new DataView(out.buffer).setUint32(0, n);
+  return out;
+};
 
 export interface TestDevice {
   readonly seed: number;

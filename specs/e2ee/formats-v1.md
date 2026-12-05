@@ -7,7 +7,7 @@ Translation: current
 
 This specification fixes the exact byte layouts, canonical encodings, domain-separation strings, and structural validation rules for the Lody E2EE v1 pre-freeze post-quantum revision. Implementation and independent test-vector generators follow this document. It does not change the security properties or threat model of [whitepaper 0.21](whitepaper.md) or [foundations](../e2ee-foundations.md).
 
-**Scope.** Part A (sections 1–10) covers primitives, key bundles, ledger records, checkpoints, the canonical authorization-state digest, snapshot v7, retained local state, recovery package v2, and custody formats. Part B (sections 11–19) covers content frames v1, RPC frames, epoch envelopes v3, execution intents v2, other device-signed objects, remote machine pairing commands and same-machine handoff, account pairing, member-invitation offers, machine-sharing policy frames, and the X-Wing sealed-box formats (`rpc-secret` v2 and session-share delivery v2).
+**Scope.** Part A (sections 1–10) covers primitives, key bundles, ledger records (including the cloud-machine registry), checkpoints, the canonical authorization-state digest, snapshot v7, retained local state, recovery package v2, and custody formats. Part B (sections 11–19) covers content frames v1, RPC frames, epoch envelopes v3, execution intents v2, other device-signed objects, remote machine pairing commands and same-machine handoff, account pairing, member-invitation offers, machine-sharing policy frames, and the X-Wing sealed-box formats (`rpc-secret` v2 and session-share delivery v2).
 
 ---
 
@@ -32,7 +32,7 @@ All CBOR encodings use deterministic CBOR (RFC 8949 §4.2 / DAG-CBOR). Decoders 
 - **Domain strings** are ASCII byte sequences terminated by a single NUL byte (`0x00`): `lody-e2ee/<name>/v<n>\0`. Content-layer domains use `lody-content-<name>/v1\0` and `lody-document-key/v1\0` (see Part B).
 - **Fixed-width integers** outside CBOR are unsigned big-endian: `u8` (1 B), `u16be` (2 B), `u32be` (4 B), `u64be` (8 B, restricted to `0..2^53-1`).
 - **Standard byte-string identifiers**:
-  - `genesis`, `recordHash`, `stateDigest`, `possessionDigest`, `epochCommitment`, `userId`, `deviceId`: `bstr(32)`.
+  - `genesis`, `recordHash`, `stateDigest`, `possessionDigest`, `epochCommitment`, `userId`, `deviceId`, `cloudDeviceId`: `bstr(32)`.
   - `membershipId`, `requestId`, `deliveryId`: `bstr(16)`.
   - `epoch`: `uint` in `0..0xffff_ffff` (`u32`).
   - `machineId`: `bstr(1..256)` containing strict UTF-8 bytes with no normalization, preserving a leading BOM and rejecting malformed UTF-8 or lone UTF-16 surrogates.
@@ -172,7 +172,7 @@ Inputs are raw byte concatenations without CBOR framing.
 
 ### 3.3 Component Key Digests and Uniqueness
 
-For every admitted device, compute five 32-byte component digests using bare SHA-256 (matching existing `encryptionKeyDigest`):
+For every admitted device and every admitted cloud machine (§4.8), compute five 32-byte component digests using bare SHA-256 (matching existing `encryptionKeyDigest`):
 
 | Component | Digest formula |
 | --- | --- |
@@ -182,11 +182,14 @@ For every admitted device, compute five 32-byte component digests using bare SHA
 | X-Wing encryption | `encryptionKeyDigest = SHA-256(encryptionPublicKey)` |
 | Ed25519 transport | `transportKeyDigest = SHA-256(transportPublicKey)` |
 
-**Uniqueness rules at admission (genesis, tag 1, tag 4):**
-- `deviceId` MUST NOT already exist in `deviceHistory`.
-- Each of the five component digests MUST NOT match any previously admitted device's digest for that component.
-- Furthermore, `controlP384KeyDigest` and `signingP384KeyDigest` MUST be distinct from each other and from every P-384 key (control or device) of every previously admitted device.
-- Among active devices, each `transportKeyDigest` belongs to at most one device (implied by historical uniqueness).
+A cloud machine generates a standard `KeyBundle` (§3.1) and its `cloudDeviceId` is derived from that bundle exactly as `deviceId` (§3.2). Uniqueness below spans **`devices ∪ cloudMachines`**, active or retired, as one identity and key space.
+
+**Uniqueness rules at admission (genesis, tag 1, tag 4, tag 14):**
+- The new `deviceId` or `cloudDeviceId` MUST NOT already exist in `deviceHistory` or in `cloudMachines` (active or retired).
+- Each of the five component digests MUST NOT match any previously admitted device's or cloud machine's digest for that component.
+- Furthermore, `controlP384KeyDigest` and `signingP384KeyDigest` MUST be distinct from each other and from every P-384 key (control or device) of every previously admitted device or cloud machine.
+- Among active devices and cloud machines, each `transportKeyDigest` belongs to at most one of them (implied by historical uniqueness).
+- A violation fails with `replay`.
 
 ---
 
@@ -241,6 +244,8 @@ OrdinaryBody = [
 
 Genesis and ordinary bodies are unambiguously distinguished by length (`6` vs `3`) and element 0 type (`uint` vs `bstr(32)`).
 
+`signerDeviceId` is resolved only among active `devices`. Cloud machines (§4.8) are not devices and can never sign any ledger record, including tag 13; a record whose `signerDeviceId` is not an active device fails with `unauthorized`.
+
 ### 4.4 Operation Table (v1 Base Set and Capability-Gated Tags)
 
 | Tag | Name | Exact CBOR array layout | Gate |
@@ -259,6 +264,11 @@ Genesis and ordinary bodies are unambiguously distinguished by length (`6` vs `3
 | `11` | `abandonEpoch` | `[11, nextEpoch(u32 >= 1), commitment(32), baseEpoch(u32 < currentEpoch), baseKeyPacket(72)]` | Cap 2 |
 | `12` | `revokeDeviceAndPublishEpoch` | `[12, targetDeviceId(32), epoch(u32 >= 1), commitment(32), historyPacket(72)]` | Base |
 | `13` | `checkpoint` | `[13, parentPosition(uint), stateDigest(32)]` | Base |
+| `14` | `admitCloudMachine` | `[14, keyBundle, possessionDigest(32), machineId(bstr 1..256), replaces(cloudDeviceId(32) \| null)]` | Base |
+| `15` | `revokeCloudMachine` | `[15, targetCloudDeviceId(32)]` | Base |
+| `16` | `revokeCloudMachineAndPublishEpoch` | `[16, targetCloudDeviceId(32), epoch(u32 >= 1), commitment(32), historyPacket(72)]` | Base |
+
+Tag 14's `machineId` uses the same strict UTF-8 `bstr(1..256)` rules as tag 4 (§1.2). Tags 14–16 are specified in §4.8. Tag 4 with `kind = 1` and `replaces == null` additionally fails with `invalid-operation` when `machineId` is currently active in `cloudMachines`, so an active `machineId` is unique across active `kind = 1` devices and active cloud machines in both directions.
 
 ### 4.5 Capability Declarations and Device Limits
 
@@ -271,7 +281,9 @@ Genesis and ordinary bodies are unambiguously distinguished by length (`6` vs `3
   - Per-membership limits: at most **32 active devices** and **128 lifetime device admissions** (including the founding/joining device and all device kinds). An atomic machine replacement (`tag 4`, `kind = 1`, `replaces != null`) consumes 1 lifetime slot and 0 additional active slots. Over-limit admissions fail with `device-quota-exceeded`.
   - **Guest amendment**: under capability 2, a `guest` membership may admit `personal` (`0`) and `recovery` (`2`) devices, NEVER `machine` (`1`) devices.
 - **Workspace-wide active-device cap (v1 base rule)**: after applying any operation, the total number of active devices across the workspace MUST be `<= 4,096`. An atomic machine replacement preserves the active count and therefore succeeds at 4,096; any other admission at 4,096 fails with `device-quota-exceeded`.
-- **Org-key recipient set**: recipients for epoch-key staging and backfill are all **org-key-holding active devices**. Under v1 (base + capabilities `1` and `2`), all defined device kinds (`0 = personal`, `1 = machine`, `2 = recovery`) hold org keys; semantics are unchanged.
+- **Workspace-wide cloud-machine caps (v1 base rule)**: after applying any operation, `cloudMachines` MUST hold `<= 64` active rows and `<= 512` rows in total (active or retired, i.e. lifetime admissions). An in-place rekey (tag 14, `replaces != null`) consumes `0` active slots and `1` lifetime slot, so it succeeds at 64 active. Over-limit tag 14 admissions fail with `device-quota-exceeded`. These caps are independent of the 4,096 active-device cap and of the capability-2 per-membership `32` / `128` caps: cloud machines belong to no membership and count toward none of those.
+- **Org-key recipient set**: recipients for epoch-key staging and backfill are all **org-key-holding active devices**. Under v1 (base + capabilities `1` and `2`), all defined device kinds (`0 = personal`, `1 = machine`, `2 = recovery`) hold org keys; semantics are unchanged. Cloud machines are not devices: they never receive the org key `K_e` or any `historyPacket`, and are excluded from every staging recipient set (§15) and backfill queue.
+- **Pre-GA cutover for the cloud-machine registry**: tags 14–16, `cloudMachines`, `cloudMachinesRoot` (§6.3), and the 23-element `SnapshotV7` (§7.1) enter the v1 base with unchanged version numbers (`recordVersion = 2`, `stateDigestVersion = 1`, `snapshotVersion = 7`, no new capability). Pre-cutover builds (shipped v5 builds including `v0.119.0` and `nightly.3`, and dev builds with the 18-element `SnapshotV7` up to `8fe41cf1a`) compute different digests and snapshots under the same numbers, and cutover does not rely on them persisting a local halt. Instead, (1) every pre-cutover E2EE workspace is recreated with a new `genesis`, so old clients hold cached state only for retired workspaces that never advance, and (2) the hosted backend enforces a minimum client version that rejects every online request from pre-cutover builds.
 - **Post-freeze extension and fail-closed rules**:
   - **Fail-closed**: any unknown device `kind` (`>= 3`), unknown operation tag, or unknown capability code MUST fail immediately and stop. An unknown capability MUST return `upgrade-required` and halt **before** computing any derived state, authorization-state digest, or key-recipient set at or after the declaration's position. Verifiers MUST NOT skip unknown records and MUST NOT treat an unknown device `kind` as any known `kind`.
   - **Authorization halt after `upgrade-required`**: once a personal-device or machine host has seen `upgrade-required` for a workspace, it MUST persist that state across restarts until an upgraded client re-verifies the ledger. While in that state it MUST NOT:
@@ -307,18 +319,31 @@ Genesis and ordinary bodies are unambiguously distinguished by length (`6` vs `3
 - **Fixed positions**: valid ONLY at zero-based positions `pos = 129 * k` for integer `k >= 1` (`129, 258, 387, ...`). Every verifier MUST reject tag 13 at any other position and reject any other tag at `129 * k` (`k >= 1`) with `invalid-operation`.
 - `parentPosition` MUST equal `pos - 1`.
 - `stateDigest` MUST equal the canonical authorization-state digest (§6) computed over the authorization state immediately after the record at `parentPosition`.
-- **Authority**: any currently active device (any role including `guest`, any kind including `machine` and `recovery`) may sign tag 13.
+- **Authority**: any currently active device (any role including `guest`, any kind including `machine` and `recovery`) may sign tag 13. Cloud machines are not devices and never sign tag 13 (§4.3).
 - **State transition**: leaves all authorization state unchanged and appends the checkpoint's `recordHash` to the hash chain.
+
+### 4.8 Tags 14–16 (Cloud-Machine Registry)
+
+Platform-hosted cloud machines are recorded in a dedicated `cloudMachines` table, separate from `devices`. Each row ever admitted keeps `cloudDeviceId`, `active`, `generationId`, `machineId`, and the machine's `KeyBundle` (§6.2 `CloudMachineLeaf`, §7.1 `[18..22]`); rows are never deleted. Cloud machines hold no role and belong to no membership; they never sign ledger records (§4.3), never receive `K_e` (§4.5), and are not counted against device caps.
+
+- **Authority (tags 14, 15, 16)**: the signer MUST be an active `personal` (`kind = 0`) device of an `owner` or `admin` membership; otherwise the record fails with `unauthorized`.
+- **Tag 14 (`admitCloudMachine`)** `[14, keyBundle, possessionDigest(32), machineId(bstr 1..256), replaces(cloudDeviceId(32) | null)]`:
+  - `keyBundle` is validated as in §3.1 and `cloudDeviceId` is derived from it per §3.2. Identity and key uniqueness follow §3.3 across `devices ∪ cloudMachines` (`replay` on reuse). `possessionDigest` binds the §5.4 evidence.
+  - **Initial admission (`replaces == null`)**: `machineId` MUST NOT be active among `kind = 1` devices nor among active cloud machines (`invalid-operation`); the admission MUST satisfy `activeCloudMachines + 1 <= 64` and `lifetimeCloudMachines + 1 <= 512` (`device-quota-exceeded`). It inserts an active row with `generationId = cloudDeviceId`.
+  - **In-place rekey (`replaces == oldCloudDeviceId`)**: `oldCloudDeviceId` MUST be an existing, active row of `cloudMachines` whose `machineId` equals the record's `machineId` (`invalid-operation` otherwise), and `lifetimeCloudMachines + 1 <= 512` MUST hold (`device-quota-exceeded`). The record atomically marks `oldCloudDeviceId` inactive and inserts `cloudDeviceId` as active with `generationId = old.generationId`; it consumes `0` active slots and `1` lifetime slot. Tag 14 leaves `epoch` and `rotationRequired` unchanged.
+  - `lifetimeCloudMachines` is the number of rows in `cloudMachines` (active or retired); `activeCloudMachines` is the number of active rows.
+- **Tag 15 (`revokeCloudMachine`)** `[15, targetCloudDeviceId(32)]`: `targetCloudDeviceId` MUST be an existing, active row of `cloudMachines`; a nonexistent or already-inactive target fails with `invalid-operation`. The record marks the row inactive and sets `rotationRequired = true` (mirroring tag 5).
+- **Tag 16 (`revokeCloudMachineAndPublishEpoch`)** `[16, targetCloudDeviceId(32), epoch(u32 >= 1), commitment(32), historyPacket(72)]`: valid if and only if tag 15 (`[15, targetCloudDeviceId]`) followed by tag 7 (`[7, epoch, commitment, historyPacket]`) would both be valid in that order at this position. It therefore fails with `invalid-operation` for a nonexistent or already-inactive target, and otherwise as tag 7 would (`epoch == currentEpoch + 1` without `u32` overflow, `commitment` unused, exact 72-byte `historyPacket`). State transition: atomically marks `targetCloudDeviceId` inactive, advances `epoch` to `epoch`, records `(commitment, historyPacket)`, and sets `rotationRequired = false`. Staging recipients for the new epoch are the active org-key-holding devices; cloud machines are never recipients.
 
 ---
 
 ## 5. Off-Ledger Possession Evidence
 
-Admission records (tag 1 and tag 4) carry only `possessionDigest(32)`. The approving device and the hosted backend verify the full possession evidence bytes before admission, and the backend retains the exact bytes immutably for the workspace's lifetime.
+Admission records (tag 1, tag 4, and tag 14) carry only `possessionDigest(32)`. The approving device and the hosted backend verify the full possession evidence bytes before admission, and the backend retains the exact bytes immutably for the workspace's lifetime.
 
 ### 5.1 Evidence Envelope and Digest
 
-Both evidence types use the same 3-element canonical CBOR envelope (≤ `16,384 B`, ledger CBOR subset):
+All three evidence types use the same 3-element canonical CBOR envelope (≤ `16,384 B`, ledger CBOR subset):
 
 ```text
 Evidence = [evidenceBody, deviceSignature(96), controlSignature(3405)]
@@ -327,7 +352,7 @@ Evidence = [evidenceBody, deviceSignature(96), controlSignature(3405)]
 Let `bodyBytes = encodeCbor(evidenceBody)` and `domain` be the evidence type's domain string:
 - `deviceSignature` (`bstr(96)`): ECDSA-P384 device signature (§2.4) over `domain || bodyBytes`, verified against `keyBundle[1]` (`signingPublicKey`).
 - `controlSignature` (`bstr(3405)`): composite control signature (§2.3) with `ctx = domain` and `M = bodyBytes`, verified against `keyBundle[0]` (`controlPublicKey`).
-- **Evidence digest (`32 B`)** stored in tag 1 and tag 4:
+- **Evidence digest (`32 B`)** stored in tag 1, tag 4, and tag 14:
   ```text
   possessionDigest = SHA-256("lody-e2ee/possess-evidence/v1\0" || encodeCbor(Evidence))
   ```
@@ -371,6 +396,20 @@ Let `bodyBytes = encodeCbor(evidenceBody)` and `domain` be the evidence type's d
     ]
     ```
 - Verifier checks exact field-by-field equality with the tag 4 record (`genesis`, signer's `membershipId == targetMembershipId`, `kind`, `keyBundle`, `machineId` when `kind == 1`) and `possessionDigest`.
+
+### 5.4 Cloud-Machine Admission Evidence (for Tag 14)
+
+- Domain: `lody-e2ee/possess-cloud/v1\0`
+- `evidenceBody` (3 elements):
+  ```text
+  [
+    genesis,    // bstr(32)
+    keyBundle,  // KeyBundle (§3.1) of the cloud machine
+    machineId,  // bstr(1..256), strict UTF-8
+  ]
+  ```
+- The cloud machine produces both signatures of the §5.1 envelope with its own keys (`deviceSignature` verified against `keyBundle[1]`, `controlSignature` against `keyBundle[0]`), and `possessionDigest` is computed as in §5.1.
+- Both the approving `owner` / `admin` `personal` device and the hosted backend verify both signatures and byte-for-byte equality of `genesis` with the workspace genesis, of `keyBundle` and `machineId` with the tag 14 record, and of the computed `possessionDigest` with tag 14's `possessionDigest`. The hosted backend retains the exact evidence bytes immutably for the workspace's lifetime.
 
 ---
 
@@ -432,8 +471,25 @@ Every leaf entry is self-contained (no positional cross-table indices), enabling
 
 4. **`epochsRoot`** — one leaf per epoch `0..currentEpoch`, sorted by `epoch` ascending (`0, 1, ..., currentEpoch`):
    - Epoch `0` (`36 B`): `u32be(0) || commitment(32)`
-   - Ordinary epoch `e >= 1` from tag 7, 8, or 12 (`108 B`): `u32be(e) || commitment(32) || historyPacket(72)`
+   - Ordinary epoch `e >= 1` from tag 7, 8, 12, or 16 (`108 B`): `u32be(e) || commitment(32) || historyPacket(72)`
    - Abandonment epoch `e >= 1` from tag 11 (`112 B`): `u32be(e) || commitment(32) || baseKeyPacket(72) || u32be(baseEpoch)`
+
+5. **`cloudMachinesRoot`** — one leaf per cloud machine ever admitted (tag 14, active or retired), sorted strictly ascending by `cloudDeviceId` (`32 B`, unsigned lexicographic):
+   ```text
+   CloudMachineLeaf (227 + len B) =
+     cloudDeviceId(32)
+     || active(1)                  // 0 = retired/revoked, 1 = active
+     || generationId(32)           // initial admission's cloudDeviceId for this in-place rekey chain
+     || u16be(len(machineId))      // 1..256
+     || machineId(1..256)          // exact UTF-8 bytes
+     || mlDsaKeyDigest(32)
+     || controlP384KeyDigest(32)
+     || signingP384KeyDigest(32)
+     || encryptionKeyDigest(32)
+     || transportKeyDigest(32)
+   ```
+   - `generationId` rule: on initial admission (`replaces == null`), `generationId = cloudDeviceId`; on in-place rekey (`replaces == oldCloudDeviceId`), `generationId = old.generationId`. Revocation followed by readmission (`replaces == null`) starts a new `generationId`.
+   - An empty table yields `MTH = SHA-256("")` (§6.1).
 
 ### 6.3 Top-Level Digest
 
@@ -450,10 +506,13 @@ stateDigestInput = encodeCbor([
   devicesRoot,       // bstr(32): MTH over DeviceLeaf
   closedJoinsRoot,   // bstr(32): MTH over ClosedJoinLeaf
   epochsRoot,        // bstr(32): MTH over EpochLeaf
+  cloudMachinesRoot, // bstr(32): MTH over CloudMachineLeaf
 ])
 
 stateDigest = SHA-256("lody-e2ee/state-digest/v1\0" || stateDigestInput)
 ```
+
+`stateDigestInput` is a 12-element array; `cloudMachinesRoot` is element `[11]`, and `stateDigestVersion` stays `1` (§4.5 pre-GA cutover).
 
 ---
 
@@ -463,7 +522,7 @@ Snapshot format v7 is the first transport encoding for checkpoint snapshots. It 
 
 ### 7.1 Logical Snapshot Encoding (`SnapshotV7`)
 
-18-element canonical CBOR array (ledger CBOR subset, table byte strings bounded only by total snapshot / download budget):
+23-element canonical CBOR array (ledger CBOR subset, table byte strings bounded only by total snapshot / download budget):
 
 ```text
 SnapshotV7 = [
@@ -492,21 +551,33 @@ SnapshotV7 = [
   epochHistoryPackets,  // [16] bstr: E * 72 B (positionally indexed by epoch 1..E at slot e - 1; includes tag 11
                         //      baseKeyPacket at slot e - 1, combined with [17] to reconstruct §6.2 EpochLeaf)
   abandonmentLinks,     // [17] bstr: N_ab * 8 B (u32be epoch || u32be baseEpoch, sorted strictly ascending by epoch)
+  cloudMachinesTable,   // [18] bstr: concatenated CloudMachineLeaf rows (§6.2, 227 + len B each) for EVERY cloud machine
+                        //      ever admitted (active or retired), sorted strictly ascending by cloudDeviceId
+  cloudMachineSigningKeys,   // [19] bstr: N_c * 97 B (P-384 signingPublicKey for EVERY row of [18],
+                             //      positionally aligned with cloudMachinesTable)
+  activeCloudControlKeys,    // [20] bstr: N_ca * 2049 B (controlPublicKey for ACTIVE cloud machines only,
+                             //      positionally aligned with active rows of cloudMachinesTable)
+  activeCloudEncryptionKeys, // [21] bstr: N_ca * 1216 B (encryptionPublicKey for ACTIVE cloud machines only,
+                             //      positionally aligned with active rows of cloudMachinesTable)
+  activeCloudTransportKeys,  // [22] bstr: N_ca * 32 B (transportPublicKey for ACTIVE cloud machines only,
+                             //      positionally aligned with active rows of cloudMachinesTable)
 ]
 ```
 
 **Verification rules on decode:**
 1. **Version and capabilities check (identical to full replay)**: if `snapshotVersion > 7`, fail immediately with `upgrade-required` (NOT `unknown-version`) and enter the §4.5 authorization halt; `snapshotVersion < 7` fails with `unknown-version`. For `snapshotVersion == 7`, validate `capabilities` is strictly ascending nonzero `u32` (at most 16); if any declared capability code is unsupported by this client, fail immediately with `upgrade-required` and enter the §4.5 authorization halt.
 2. **Table ordering and alignment**:
-   - Key-sorted tables (`[7] membershipsTable` by `membershipId`, `[8] devicesTable` by `deviceId`, `[9] machineBindingsTable` by `deviceIndex`, `[14] closedJoinsTable` by `deviceId || requestId`, `[17] abandonmentLinks` by `epoch`) MUST be strictly ascending with no duplicates.
-   - Positionally aligned columns (`[10]`–`[13]`, `[15]`, `[16]`) are **never** required to have ascending values; verify exact row counts (`N_d`, `N_a`, `E + 1`, `E`), alignment, and digests below. *(Required test vector: two devices whose `deviceId`s are ascending while their raw public key bytes are descending.)*
+   - Key-sorted tables (`[7] membershipsTable` by `membershipId`, `[8] devicesTable` by `deviceId`, `[9] machineBindingsTable` by `deviceIndex`, `[14] closedJoinsTable` by `deviceId || requestId`, `[17] abandonmentLinks` by `epoch`, `[18] cloudMachinesTable` by `cloudDeviceId`) MUST be strictly ascending with no duplicates.
+   - Positionally aligned columns (`[10]`–`[13]`, `[15]`, `[16]`, `[19]`–`[22]`) are **never** required to have ascending values; verify exact row counts (`N_d`, `N_a`, `E + 1`, `E`, `N_c`, `N_ca`, where `N_c` is the number of rows of `[18]` and `N_ca` the number of its active rows), alignment, and digests below. When `N_c == 0`, `[18]`–`[22]` are all empty `bstr`. *(Required test vector: two devices whose `deviceId`s are ascending while their raw public key bytes are descending.)*
    - `[9] machineBindingsTable` MUST have an entry for every row in `devicesTable` with `kind == 1` (active or retired) and no entry for `kind != 1`.
-   - `[16] epochHistoryPackets` slot `e - 1` holds the 72-byte packet for epoch `e` (whether from tag 7, 8, 11, or 12); when `[17] abandonmentLinks` has an entry `(e, baseEpoch)`, the §6.2 `EpochLeaf` for epoch `e` is the 112-byte form `u32be(e) || commitment || packet || u32be(baseEpoch)`.
-3. **Structural invariants**: `N_a <= 4,096`, `N_m >= 1`, unique `owner` with ≥ 1 active personal/recovery device, unique active `userId`s, unique active `machineId`s, unique `epochCommitments`, valid `abandonmentLinks` (requiring capability 2 when non-empty), and `N_j == N_m - 1`. *(Invariant basis for `N_j == N_m - 1`: genesis creates exactly one membership without a tag 1 join, every subsequent membership is created by tag 1 recording one closed join, and neither memberships nor closed joins are ever deleted.)*
-4. For every device `i` (`0 <= i < N_d`): validate `deviceSigningKeys[i]` with strict P-384 preflight (§2.2) and verify `SHA-256(deviceSigningKeys[i]) == signingP384KeyDigest`.
-5. For every active device `a` (`0 <= a < N_a`): validate `activeControlKeys[a]` and `activeEncryptionKeys[a]` as in §3.1 (including `controlP384 != signingP384`), verify all four remaining component digests match `devicesTable`, and verify `deviceId` (§3.2) matches `devicesTable`.
-6. Verify global component-key uniqueness (§3.3) across all `N_d` rows in `devicesTable`.
-7. Recompute `stateDigest` (§6) from the decoded tables and verify it equals the expected checkpoint `stateDigest`.
+   - `[16] epochHistoryPackets` slot `e - 1` holds the 72-byte packet for epoch `e` (whether from tag 7, 8, 11, 12, or 16); when `[17] abandonmentLinks` has an entry `(e, baseEpoch)`, the §6.2 `EpochLeaf` for epoch `e` is the 112-byte form `u32be(e) || commitment || packet || u32be(baseEpoch)`.
+3. **Structural invariants**: `N_a <= 4,096`, `N_ca <= 64`, `N_c <= 512`, `N_m >= 1`, unique `owner` with ≥ 1 active personal/recovery device, unique active `userId`s, unique active `machineId`s across active `kind = 1` devices and active rows of `[18]` together, unique `epochCommitments`, valid `abandonmentLinks` (requiring capability 2 when non-empty), and `N_j == N_m - 1`. *(Invariant basis for `N_j == N_m - 1`: genesis creates exactly one membership without a tag 1 join, every subsequent membership is created by tag 1 recording one closed join, and neither memberships nor closed joins are ever deleted.)*
+4. For every device `i` (`0 <= i < N_d`): validate `deviceSigningKeys[i]` with strict P-384 preflight (§2.2) and verify `SHA-256(deviceSigningKeys[i]) == signingP384KeyDigest`. Likewise for every cloud machine `i` (`0 <= i < N_c`): validate `cloudMachineSigningKeys[i]` with strict P-384 preflight and verify `SHA-256(cloudMachineSigningKeys[i]) == signingP384KeyDigest` of row `i` of `[18]`.
+5. For every active device `a` (`0 <= a < N_a`): validate `activeControlKeys[a]` and `activeEncryptionKeys[a]` as in §3.1 (including `controlP384 != signingP384`), verify all four remaining component digests match `devicesTable`, and verify `deviceId` (§3.2) matches `devicesTable`. Likewise for every active cloud machine `a` (`0 <= a < N_ca`): validate the full `KeyBundle` from `[19]`–`[22]` as in §3.1, verify the four remaining component digests match its `[18]` row, and verify the recomputed `cloudDeviceId` (§3.2) matches that row.
+6. Verify global identity and component-key uniqueness (§3.3) across all `N_d` rows of `devicesTable` and all `N_c` rows of `cloudMachinesTable` together.
+7. Recompute `stateDigest` (§6, including `cloudMachinesRoot`) from the decoded tables and verify it equals the expected checkpoint `stateDigest`.
+
+Failure codes: rules 2–3 fail with `canonical`, rules 4–5 with `invalid-key`, rule 6 with `replay`, and rule 7 with `state-digest-mismatch`. `SnapshotManifestV7` (§7.2) and `RetainedStateV7` (§8.1, which embeds the 23-element `SnapshotV7`) keep their schemas.
 
 ### 7.2 Chunking (`<= 2 MiB`)
 
@@ -650,7 +721,7 @@ ClientCustodyAad = encodeDagCbor([
     || parentCount(u32be)
     || epoch(u32be)
     || recordLen(u32be)
-    || record(recordLen B, tag 7, 8, 11, or 12)
+    || record(recordLen B, tag 7, 8, 11, 12, or 16)
     || epochKey(32)
   ```
   where `envelopesCbor` is the canonical CBOR encoding (`packages/e2ee-core/src/internal/keys/publisher.ts` `encodeCandidateEnvelopesCbor`, `MAX_BYTES = 8 MiB`, `MAX_ARRAY_LENGTH = 4,096`) of `[[recipientDeviceId(32), frameBytes], ...]` sorted strictly ascending by raw `recipientDeviceId` (raw 32-byte `bstr` and raw envelope `bstr` — NOT the hex strings of §15 staging requests). On unwrap, core verifies exact length, bytewise equality of the entire `239 + recordLen` B header/record prefix against the persisted candidate row, AND recomputes `commitEpochKey(genesis, epoch, epochKey)` from the trailing `epochKey` requiring exact equality with `commitment` before returning/using `epochKey`.
@@ -834,7 +905,7 @@ All objects below use ECDSA-P384/SHA-384 low-S (`96 B`, `192` lowercase hex char
 
 | Object | Domain (`ASCII + \0`) | Exact signed encoding after domain | Notes |
 | --- | --- | --- | --- |
-| **Epoch staging request** | `lody-e2ee/epoch-staging-request/v2\0` | UTF-8 `JSON.stringify(tuple)` where `tuple` is `["stage", workspaceId, genesisHex, epoch, commitmentHex, recordHashHex, recordHex, [[recipientDeviceIdHex, frameHex], ...]]` (1..4,096 rows sorted ascending by `recipientDeviceIdHex`; `recordHex` accepts tags 7, 8, 11, or **12**) or `["delete", workspaceId, genesisHex, epoch, commitmentHex, recordHashHex, occupiedEpoch, occupiedCommitmentHex]` | Replaces `v1` |
+| **Epoch staging request** | `lody-e2ee/epoch-staging-request/v2\0` | UTF-8 `JSON.stringify(tuple)` where `tuple` is `["stage", workspaceId, genesisHex, epoch, commitmentHex, recordHashHex, recordHex, [[recipientDeviceIdHex, frameHex], ...]]` (1..4,096 rows sorted ascending by `recipientDeviceIdHex`; `recordHex` accepts tags 7, 8, 11, 12, or **16**; recipient rows are active `devices` only, never cloud machines) or `["delete", workspaceId, genesisHex, epoch, commitmentHex, recordHashHex, occupiedEpoch, occupiedCommitmentHex]` | Replaces `v1` |
 | **Installation report** | `lody-e2ee/key-installed/v2\0` | `bodyBytes = encodeCbor([2, genesis(32), epoch(u32), recipientDeviceId(32), commitment(32), source, revision(uint)])`, where `source` is `[0, senderDeviceId(32), frameDigest(32)]` or `[1, recordHash(32)]`. Envelope is `encodeCbor([bodyBytes, deviceSignature(96)])` | Replaces `v1`; body version `1 -> 2`; outer envelope wraps `bodyBytes` as a CBOR `bstr` (unlike ledger records in §4.1 where `body` is an inline CBOR `array`) |
 | **Device credential binding** | `lody-e2ee/device-credential-binding/v2\0` | `genesis(32) || pairingSessionId(16) || deviceId(32) || credentialHash(32)` (`112 B` fixed) | Replaces `v1`; for member-join key packages (§18.1), `pairingSessionId` is `join-evidence/v1`'s `requestId` |
 | **Machine offer** | `lody-e2ee/machine-offer/v2\0` | UTF-8 `JSON.stringify([accountId, workspaceId, genesisHash, membershipId, approverDeviceId, approverSigningPublicKey, checkpointPosition, checkpointHash, pairingSessionId, deploymentUrl, ingressUrl, expiresAt, token])` | See §16.1; prepends raw domain bytes ending in literal `0x00` before `JSON.stringify(...)` |
@@ -1126,6 +1197,7 @@ JSON objects with unpadded base64url strings (`^[A-Za-z0-9_-]+$`):
 | `lody-e2ee/rec/v2\0` | A | SHA-256 prefix for ledger record hash (body only) |
 | `lody-e2ee/join-evidence/v1\0` | A | Dual-signature domain for tag 1 member admission evidence |
 | `lody-e2ee/possess/v3\0` | A | Dual-signature domain for tag 4 device admission evidence |
+| `lody-e2ee/possess-cloud/v1\0` | A | Dual-signature domain for tag 14 cloud-machine admission evidence |
 | `lody-e2ee/possess-evidence/v1\0` | A | SHA-256 prefix for `possessionDigest` |
 | `lody-e2ee/state-digest/v1\0` | A | SHA-256 prefix for canonical authorization-state digest |
 | `lody-e2ee/snapshot-chunk/v1\0` | A | SHA-256 prefix for snapshot v7 chunk digest |
@@ -1173,7 +1245,7 @@ All 14 layout choices below are settled under owner delegation for the v1 pre-fr
 2. **`transportPublicKey` validation in `KeyBundle` (§3.1)**: Strict Ed25519 validation (exact 32 bytes, canonical decodable point, not small order, torsion-free), the same check envelopes and iroh apply, so an admitted transport key is never unusable on those paths.
 3. **Component key digests (§3.3)**: Bare `SHA-256(componentBytes)` for all five component keys (matching existing `encryptionKeyDigest`), with `controlP384` and `signingP384` sharing one P-384 uniqueness set.
 4. **Genesis 6-tuple omitting redundant `deviceId` (§4.2)**: `[2, 1, creatorKeyBundle, userId, membershipId, epochCommitment]`, deriving `deviceId` from `creatorKeyBundle`.
-5. **Possession evidence field order (§5.2, §5.3)**: `join-evidence/v1` = `[genesis, requestId, userId, keyBundle, expiresAt]`; `possess/v3` = `[genesis, targetMembershipId, kind, keyBundle]` (+ `machineId` at index 4 for machines).
+5. **Possession evidence field order (§5.2, §5.3, §5.4)**: `join-evidence/v1` = `[genesis, requestId, userId, keyBundle, expiresAt]`; `possess/v3` = `[genesis, targetMembershipId, kind, keyBundle]` (+ `machineId` at index 4 for machines); `possess-cloud/v1` = `[genesis, keyBundle, machineId]`.
 6. **Snapshot v7 chunk manifest (§7.2)**: `SnapshotManifestV7` with per-chunk digests under `lody-e2ee/snapshot-chunk/v1\0`.
 7. **Retained local state v7 integrity check (§8.2)**: Reuses canonical `stateDigest` (§6) for restore integrity checking.
 8. **Recovery package `formatVersion: 2` field names (§9)**: Renamed `signingPublic` / `signingPrivate` to `transportPublic` (32 B) / `transportPrivate` (48 B RFC 8410 PKCS#8) for consistency with `transport-private-key`, alongside `signatureSeed` (32 B) and `deviceId` (64 hex chars) cross-checked on import.
@@ -1189,6 +1261,7 @@ All 14 layout choices below are settled under owner delegation for the v1 pre-fr
 ## Evidence
 
 - Proposal: [post-quantum signatures and checkpointed ledger](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)
+- Cloud-machine registry (§4.8, Track 1 of the scoped cloud-machines proposal in PR #3807): `.agents/notes/proposed/architecture/2026-12-04-e2ee-scoped-cloud-machines.md`
 - Whitepaper and companion Specs: [whitepaper 0.21](whitepaper.md), [foundations](../e2ee-foundations.md), [control-plane availability](control-plane-availability.md), [recovery vault](recovery-vault.md), [client custody](client-custody.md), [checkpoint joins](snapshot-join.md), [machine sharing](machine-sharing.md), [Roost stream format](../roost-streams-format.md)
 - Inspected v0/pre-0.21 implementation: `packages/e2ee-core/src/internal/foundation/{cbor,bytes,content-format,execution-intent,device-credential-binding}.ts`, `packages/e2ee-core/src/internal/ledger/{records,policy,replay,snapshot-codec,machine-id}.ts`, `packages/e2ee-core/src/internal/keys/{envelope,staging,reports}.ts`, `packages/e2ee-core/src/internal/crypto/hpke.ts`, `packages/e2ee-core/src/internal/pairing/index.ts`, `packages/e2ee-core/src/internal/machine-sharing.ts`, `packages/e2ee-core/src/internal/recovery/{identity,vault,crypto}.ts`, `packages/e2ee-core/src/host/staging.ts`, `packages/e2ee-core/src/services/client-custody.ts`, `packages/e2ee-core/src/adapters/node-custody/index.ts`, `packages/e2ee-client/src/member.ts`, `packages/loro-streams-rpc/src/e2ee-wire.ts`, `packages/shared/src/{e2ee-execution-intent,e2ee-remote-pairing,e2ee-local-pairing}.ts`, `apps/cli/src/lib/e2ee/workspace-legacy.ts`
 - Validation status: draft specification only; not yet implemented or checked against independent vectors.

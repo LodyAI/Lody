@@ -33,6 +33,17 @@ export type DeviceIdHex = string & { readonly [deviceIdHexBrand]: true };
 /** The {@link DeviceIdHex} of a deviceId. */
 export const deviceIdHex = (deviceId: Bytes.DeviceId | Uint8Array): DeviceIdHex =>
   keyId(deviceId instanceof Uint8Array ? deviceId : deviceId.toBytes()) as DeviceIdHex;
+/**
+ * An active cloud machine (tags 14–16): a platform-hosted runtime outside `devices`. It never
+ * receives epoch keys, signs no record and belongs to no membership.
+ */
+export interface CloudMachine {
+  readonly cloudDeviceId: Bytes.DeviceId;
+  readonly machineId: string;
+  /** The initial admission's cloudDeviceId of this in-place rekey chain. */
+  readonly generationId: Bytes.DeviceId;
+  readonly keyBundle: DeviceKeyBundle;
+}
 /** Detached snapshot of the state a verified view describes: owner, members, devices and epoch. */
 export interface LedgerState {
   readonly genesis: Bytes.GenesisHash;
@@ -42,6 +53,8 @@ export interface LedgerState {
   readonly members: ReadonlyMap<string, Member>;
   /** Current devices keyed by lowercase hex of their deviceId. */
   readonly devices: ReadonlyMap<DeviceIdHex, Device>;
+  /** Active cloud machines keyed by lowercase hex of their cloudDeviceId; never key recipients. */
+  readonly cloudMachines: ReadonlyMap<DeviceIdHex, CloudMachine>;
   readonly epoch: {
     readonly number: number;
     readonly keyCommitment: Bytes.EpochCommitment;
@@ -115,6 +128,18 @@ export interface DeviceRecord {
   /** Full Ed25519 transport key when this state learned it from a record or an active row. */
   readonly transportPublicKey?: Bytes.SigningPublicKey;
 }
+/** A cloud machine ever admitted (tag 14), kept after revocation or rekey. */
+export interface CloudMachineRecord {
+  readonly cloudDeviceId: Bytes.DeviceId;
+  readonly active: boolean;
+  readonly generationId: Bytes.DeviceId;
+  readonly machineId: string;
+  readonly digests: ComponentKeyDigests;
+  /** Device P-384 key, kept for attribution after revocation. */
+  readonly signingPublicKey: Uint8Array;
+  /** The full bundle, present exactly while active. */
+  readonly keyBundle?: DeviceKeyBundle;
+}
 /** Signed ledger fact; packet validity/preimage is checked by the key workflow. */
 export interface EpochHistoryPacket {
   readonly epoch: number;
@@ -145,6 +170,10 @@ export interface InternalState {
   membershipUsers: HashMap.HashMap<string, Bytes.UserId>;
   /** Every device ever admitted, by deviceId hex, kept after revocation. */
   deviceHistory: HashMap.HashMap<string, DeviceRecord>;
+  /** Every cloud machine ever admitted, by cloudDeviceId hex; `active` marks the current ones. */
+  cloudMachines: HashMap.HashMap<string, CloudMachineRecord>;
+  /** Derived index of active cloud machines: machineId to cloudDeviceId hex; never encoded. */
+  cloudMachineIds: HashMap.HashMap<string, string>;
   /** Derived index: transport key digest hex to deviceId hex, over all history; never encoded. */
   transportIndex: HashMap.HashMap<string, string>;
   /** Derived per-component uniqueness sets (formats-v1 §3.3); never encoded. */
@@ -180,6 +209,10 @@ export const MAX_ACTIVE_DEVICES = 4096;
 /** Capability 2 per-membership limits (formats-v1 §4.5). */
 export const MAX_MEMBER_ACTIVE_DEVICES = 32;
 export const MAX_MEMBER_LIFETIME_DEVICES = 128;
+/** Workspace-wide active cloud-machine cap (formats-v1 §4.5), independent of every device cap. */
+export const MAX_ACTIVE_CLOUD_MACHINES = 64;
+/** Workspace-wide lifetime cloud-machine admissions, rekeys included (formats-v1 §4.5). */
+export const MAX_LIFETIME_CLOUD_MACHINES = 512;
 
 /** The uniqueness-set keys of one bundle; control and device P-384 share one set. */
 const componentKeys = (digests: ComponentKeyDigests) => [
@@ -256,9 +289,11 @@ function retire(s: InternalState, deviceIdHex: string) {
   if (device?.kind === 'machine' && device.machineId !== undefined)
     s.machineDevices = HashMap.remove(s.machineDevices, device.machineId);
 }
-/** Every component key of the bundle is new across all history, and its deviceId is unused. */
+/** Every component key of the bundle is new across all device and cloud-machine history, and
+ * its deviceId is unused in either table. */
 function freshKeys(s: InternalState, bundle: DeviceKeyBundle, deviceId: Bytes.DeviceId): boolean {
-  if (HashMap.has(s.deviceHistory, id(deviceId))) return false;
+  if (HashMap.has(s.deviceHistory, id(deviceId)) || HashMap.has(s.cloudMachines, id(deviceId)))
+    return false;
   const keys = componentKeys(componentKeyDigests(bundle));
   return (
     new Set(keys).size === keys.length &&
@@ -295,6 +330,8 @@ export function genesisState(
     }),
     membershipUsers: HashMap.fromIterable([[id(body.membershipId), body.userId]]),
     deviceHistory: HashMap.empty(),
+    cloudMachines: HashMap.empty(),
+    cloudMachineIds: HashMap.empty(),
     transportIndex: HashMap.empty(),
     usedComponentKeys: HashSet.empty(),
     memberUsers: HashSet.fromIterable([id(body.userId)]),
@@ -363,12 +400,26 @@ export function inspectState(s: InternalState): LedgerState {
     const inspected = inspectedDevice(device);
     devices.set(deviceIdHexes.get(inspected)!, inspected);
   }
+  const cloudMachines = new Map<DeviceIdHex, CloudMachine>();
+  for (const [, cloudHex] of s.cloudMachineIds) {
+    const row = stateGet(s.cloudMachines, cloudHex)!;
+    cloudMachines.set(
+      cloudHex as DeviceIdHex,
+      Object.freeze({
+        cloudDeviceId: row.cloudDeviceId,
+        machineId: row.machineId,
+        generationId: row.generationId,
+        keyBundle: detachedBundle(row.keyBundle!),
+      })
+    );
+  }
   const state: LedgerState = Object.freeze({
     genesis: s.genesis,
     owner: s.owner,
     capabilities: Object.freeze([...s.capabilities].sort((a, b) => a - b)),
     members: new Map(s.members),
     devices,
+    cloudMachines,
     epoch: s.epoch,
   });
   transportIndexes.set(state, s.devices);
@@ -524,7 +575,8 @@ export function applyOperation(
             return yield* fail('invalid-operation');
           const current = stateGet(s.machineDevices, op.machineId);
           if (op.replaces == null) {
-            if (current !== undefined) return yield* fail('invalid-operation');
+            if (current !== undefined || HashMap.has(s.cloudMachineIds, op.machineId))
+              return yield* fail('invalid-operation');
           } else {
             replaced = id(op.replaces);
             const previous = activeDevice(s, replaced);
@@ -634,11 +686,90 @@ export function applyOperation(
         if (!manage) return yield* fail('unauthorized');
         yield* publish(s, op);
         break;
+      case 'admitCloudMachine': {
+        if (!manage) return yield* fail('unauthorized');
+        const cloudDeviceId = deviceIdOfBundle(op.keyBundle, deviceIdOf);
+        if (!freshKeys(s, op.keyBundle, cloudDeviceId)) return yield* fail('replay');
+        let generationId = cloudDeviceId;
+        if (op.replaces === null) {
+          if (
+            HashMap.has(s.machineDevices, op.machineId) ||
+            HashMap.has(s.cloudMachineIds, op.machineId)
+          )
+            return yield* fail('invalid-operation');
+          if (HashMap.size(s.cloudMachineIds) + 1 > MAX_ACTIVE_CLOUD_MACHINES)
+            return yield* fail('device-quota-exceeded');
+        } else {
+          const previous = stateGet(s.cloudMachines, id(op.replaces));
+          if (!previous?.active || previous.machineId !== op.machineId)
+            return yield* fail('invalid-operation');
+          generationId = previous.generationId;
+        }
+        if (HashMap.size(s.cloudMachines) + 1 > MAX_LIFETIME_CLOUD_MACHINES)
+          return yield* fail('device-quota-exceeded');
+        if (op.replaces !== null) retireCloudMachine(s, id(op.replaces));
+        admitCloudMachine(s, op.keyBundle, cloudDeviceId, op.machineId, generationId);
+        break;
+      }
+      case 'revokeCloudMachine':
+        if (!manage) return yield* fail('unauthorized');
+        if (!stateGet(s.cloudMachines, id(op.target))?.active)
+          return yield* fail('invalid-operation');
+        retireCloudMachine(s, id(op.target));
+        s.epoch = Object.freeze({ ...s.epoch, rotationRequired: true });
+        break;
+      case 'revokeCloudMachineAndPublishEpoch':
+        if (!manage) return yield* fail('unauthorized');
+        if (!stateGet(s.cloudMachines, id(op.target))?.active)
+          return yield* fail('invalid-operation');
+        retireCloudMachine(s, id(op.target));
+        yield* publish(s, op);
+        break;
     }
     return undefined;
   });
 }
 
+/** Admits one cloud machine into its own table; it shares only the key-uniqueness set with devices. */
+function admitCloudMachine(
+  s: InternalState,
+  bundle: DeviceKeyBundle,
+  cloudDeviceId: Bytes.DeviceId,
+  machineId: string,
+  generationId: Bytes.DeviceId
+) {
+  const digests = Object.freeze(componentKeyDigests(bundle));
+  s.cloudMachines = HashMap.set(
+    s.cloudMachines,
+    id(cloudDeviceId),
+    Object.freeze({
+      cloudDeviceId,
+      active: true,
+      generationId,
+      machineId,
+      digests,
+      signingPublicKey: copyBytes(bundle.signingPublicKey),
+      keyBundle: detachedBundle(bundle),
+    })
+  );
+  s.cloudMachineIds = HashMap.set(s.cloudMachineIds, machineId, id(cloudDeviceId));
+  s.usedComponentKeys = HashSet.union(
+    s.usedComponentKeys,
+    HashSet.fromIterable(componentKeys(digests))
+  );
+}
+/** Retires one active cloud machine; its row, digests and signing key remain. */
+function retireCloudMachine(s: InternalState, cloudHex: string) {
+  const row = stateGet(s.cloudMachines, cloudHex);
+  if (!row?.active) return;
+  const { keyBundle: _retired, ...retained } = row;
+  s.cloudMachines = HashMap.set(
+    s.cloudMachines,
+    cloudHex,
+    Object.freeze({ ...retained, active: false })
+  );
+  s.cloudMachineIds = HashMap.remove(s.cloudMachineIds, row.machineId);
+}
 /** Drop current access only; history and retired identities remain replay facts. */
 function removeMembership(s: InternalState, membershipId: Bytes.MembershipId) {
   const removed = stateGet(s.members, id(membershipId))!;
