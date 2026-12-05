@@ -347,17 +347,18 @@ function SupportedSchedulesWorkspace({
       await withPendingScheduleWrite(
         `${runtime!.workspaceId}:${row.scheduleId}:toggle`,
         () =>
-          runtime!.withScheduleStore(row.scheduleId, () =>
-            repository.setEnabled({
+          runtime!.withScheduleStore(row.scheduleId, async () => {
+            const current = await repository.read(row.scheduleId);
+            await repository.setEnabled({
               scheduleId: row.scheduleId,
               enabled: !row.enabled,
               actorId: user.id,
               now: getServerNow(),
               activationId,
               requestId,
-              expectedActivationId: row.activationId,
-            })
-          )
+              expectedActivationId: current?.definition.activationId ?? row.activationId,
+            });
+          })
       );
     };
     // Resuming does not re-ask about the permission mode. The mode is chosen and
@@ -440,15 +441,16 @@ function SupportedSchedulesWorkspace({
       runtime: currentRuntime,
     } = latestRunContextRef.current;
     if (!currentRepository || !currentUser || !currentRuntime) return;
-    await currentRuntime.withScheduleStore(row.scheduleId, () =>
-      currentRepository.requestRun({
+    await currentRuntime.withScheduleStore(row.scheduleId, async () => {
+      const current = await currentRepository.read(row.scheduleId);
+      await currentRepository.requestRun({
         scheduleId: row.scheduleId,
         actorId: currentUser.id,
         manualRunId: uuid(),
         now: getServerNow(),
-        expectedActivationId: row.activationId,
-      })
-    );
+        expectedActivationId: current?.definition.activationId ?? row.activationId,
+      });
+    });
   };
   const dispatchManualRun = async (
     item: ScheduleRegistryRow,
@@ -612,17 +614,18 @@ function SupportedSchedulesWorkspace({
     await withPendingScheduleWrite(
       `${runtime!.workspaceId}:${row.scheduleId}:cancel`,
       () =>
-        runtime!.withScheduleStore(row.scheduleId, () =>
-          repository.setEnabled({
+        runtime!.withScheduleStore(row.scheduleId, async () => {
+          const current = await repository.read(row.scheduleId);
+          await repository.setEnabled({
             scheduleId: row.scheduleId,
             actorId: user.id,
             enabled: false,
             now: getServerNow(),
             activationId,
             requestId,
-            expectedActivationId: row.activationId,
-          })
-        )
+            expectedActivationId: current?.definition.activationId ?? row.activationId,
+          });
+        })
     );
   };
   // From the list, idle or new-chat schedules start at once with a toast;

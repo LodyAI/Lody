@@ -934,6 +934,78 @@ describe('Chat-mode schedules carry no project', () => {
     expect((await repository.read('guarded'))?.definition.title).toBe('Fifth');
   });
 
+  it('signs a completed publish with the enabled state it actually writes', async () => {
+    const docs = new Map<string, LoroDoc>();
+    const rows = new Map<string, unknown>();
+    let interruptPublication = false;
+    const port: ScheduleRepositoryPort = {
+      openPersistedDoc: async (id) => {
+        if (!docs.has(id)) docs.set(id, new LoroDoc());
+        return { doc: docs.get(id)! };
+      },
+      openFlockDoc: async () => ({
+        flock: {
+          scan: () => [...rows].map(([key, value]) => ({ key: JSON.parse(key), value })),
+          get: (key) => rows.get(JSON.stringify(key)),
+          set: (key, value) => {
+            if (interruptPublication) throw new Error('interrupted publication');
+            return rows.set(JSON.stringify(key), value);
+          },
+        },
+      }),
+      flush: async () => {},
+    };
+    const signed: string[] = [];
+    const repository = new ScheduleRepository(port, 'workspace' as never, {
+      protectedContent: true,
+      signDeclaration: async (document, manualRunKey) => {
+        signed.push(scheduleDeclarationSubject(document, manualRunKey).contentDigest);
+        return 'A'.repeat(131);
+      },
+    });
+    await repository.save({
+      scheduleId: 'signed',
+      draft: chatDraft(),
+      actorId: 'owner',
+      now: 1,
+      activationId: 'activation-1',
+      activityId: 'created',
+      create: true,
+    });
+    interruptPublication = true;
+    await expect(
+      repository.setEnabled({
+        scheduleId: 'signed',
+        enabled: false,
+        actorId: 'owner',
+        now: 2,
+        activationId: 'activation-2',
+        requestId: 'pause-1',
+        expectedActivationId: 'activation-1',
+      })
+    ).rejects.toThrow('interrupted publication');
+    interruptPublication = false;
+    await repository.save({
+      scheduleId: 'signed',
+      draft: { ...chatDraft(), title: 'Retitled' },
+      actorId: 'owner',
+      now: 3,
+      activationId: 'activation-3',
+      activityId: 'edit',
+      expectedActivationId: 'activation-2',
+    });
+    const final = await repository.read('signed');
+    if (!final) throw new Error('missing signed Schedule');
+    expect(final.definition.enabled).toBe(true);
+    expect(signed.at(-1)).toBe(scheduleDefinitionFingerprint(final));
+    const signedDoc = docs.get('schedule-signed');
+    if (!signedDoc) throw new Error('missing signed Schedule');
+    expect(readScheduleAuthorization(signedDoc)?.value).toMatchObject({
+      kind: 'definition',
+      definitionFingerprint: signed.at(-1),
+    });
+  });
+
   it('a guarded write never overwrites a row published during its durability wait', async () => {
     const docs = new Map<string, LoroDoc>();
     const rows = new Map<string, unknown>();
