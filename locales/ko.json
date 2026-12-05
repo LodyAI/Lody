@@ -3206,6 +3206,7 @@
   "sessions.prTab.mergeCheckingNotice": "이 브랜치를 병합할 수 있는지 확인하는 중…",
   "sessions.prTab.mergeConflictBody": "이 브랜치에 충돌이 있습니다. 병합하기 전에 GitHub 또는 로컬 저장소에서 충돌을 해결해야 합니다.",
   "sessions.prTab.mergeConflictNotice": "이 브랜치가 대상 브랜치와 충돌합니다 — 병합하려면 먼저 충돌을 해결하세요.",
+  "sessions.prTab.mergeEnqueued": "병합 대기열에 추가됨",
   "sessions.prTab.mergeError": "병합하지 못했습니다",
   "sessions.prTab.mergeMerge": "병합 커밋 생성",
   "sessions.prTab.mergeMergeDesc": "이 브랜치의 모든 커밋이 대상 브랜치에 추가됩니다.",

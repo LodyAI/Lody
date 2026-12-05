@@ -293,6 +293,7 @@ export function decideDelivery(input: {
   if (pr.status === 'merged') return { ...emit(activeUrl, { state: 'merged' }), finished: true };
   if (pr.status === 'closed') return stalled('pr_closed');
   if (pr.status === 'draft') return stalled('pr_draft');
+  if (pr.mergeability === 'queued') return emit(activeUrl, { state: 'merge' });
   const lastStepForActive = !last?.prUrl || last.prUrl === activeUrl;
   if (!pr.headSha || (lastStepForActive && settledAt !== undefined && pr.observedAt <= settledAt))
     return emit(activeUrl, { state: 'ci' });
@@ -388,6 +389,7 @@ const isMergeability = (value: unknown): value is PullRequestMergeability =>
   value === 'conflicts' ||
   value === 'behind' ||
   value === 'blocked' ||
+  value === 'queued' ||
   value === 'unknown';
 
 const isProvider = (value: unknown): value is PrPromptProvider =>
@@ -616,7 +618,11 @@ export function deliveryStepCurrent(
   if (step.step === 'create_pr' || !step.prUrl) return { value: 'yes', reason: 'delivery_current' };
   const pr = readPullRequestSnapshot(ledger, sessionId, step.prUrl);
   if (!pr) return { value: 'unknown', reason: 'delivery_pr_unobserved' };
-  if (pr.status !== 'open' || pr.headSha !== step.headSha)
+  if (
+    pr.status !== 'open' ||
+    pr.headSha !== step.headSha ||
+    (step.step === 'merge' && pr.mergeability === 'queued')
+  )
     return { value: 'no', reason: 'delivery_pr_changed' };
   return { value: 'yes', reason: 'delivery_current' };
 }

@@ -3271,6 +3271,7 @@
   "sessions.prTab.mergeCheckingNotice": "Checking whether this branch can be merged…",
   "sessions.prTab.mergeConflictBody": "This branch has conflicts that must be resolved on GitHub or your local repo before merging.",
   "sessions.prTab.mergeConflictNotice": "This branch has conflicts with the base branch — resolve them before it can be merged.",
+  "sessions.prTab.mergeEnqueued": "Added to the merge queue",
   "sessions.prTab.mergeError": "Failed to merge",
   "sessions.prTab.mergeMerge": "Create a merge commit",
   "sessions.prTab.mergeMergeDesc": "All commits from this branch will be added to the base branch.",

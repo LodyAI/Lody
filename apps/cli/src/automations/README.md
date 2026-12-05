@@ -261,6 +261,8 @@ to `false` to prevent new submissions. Use `cancel` for an already accepted inpu
   so a crash repeats nothing. The policy turns the event into the existing Create PR,
   Fix CI, Resolve Conflicts or a merge request. Admission checks that the target
   Session and its contained Tabs are idle and that the PR head still matches.
+  A GitHub merge queue entry keeps delivery waiting without requesting another
+  merge. Only a provider-reported merge completes delivery.
   Opened Sessions have independent lifecycles. Progress is written to
   `SessionMeta.autoDelivery` at transitions only, under a `Semaphore` that `configure`
   also holds, so a pass never republishes a status the user cleared. Only an open or
