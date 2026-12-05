@@ -125,6 +125,7 @@ const missing = () =>
 const identity = (input: {
   readonly genesis: GenesisHash;
   readonly signer: DeviceSigner;
+  /** Names the device and signs envelopes and reports; key stores alone may omit it. */
   readonly ledgerSigner?: DeviceKeySigner;
   readonly pair?: CryptoKeyPair;
   readonly ledger: Ledger;
@@ -271,8 +272,8 @@ interface ReceiverInput {
   readonly mode: Mode;
   readonly genesis: GenesisHash;
   readonly signer: DeviceSigner;
-  /** Ledger signer of the same device; harness identities that never sign records may omit it. */
-  readonly ledgerSigner?: DeviceKeySigner;
+  /** Ledger signer of the same device: it names the device and signs envelopes and reports. */
+  readonly ledgerSigner: DeviceKeySigner;
   readonly pair: CryptoKeyPair;
   readonly keyStore: {
     readonly path: string;
@@ -315,6 +316,8 @@ export const makeSqliteMailboxRepair = (input: {
   readonly mode: Mode;
   readonly genesis: GenesisHash;
   readonly recipient: SigningPublicKey;
+  /** Names the recipient device by deviceId. */
+  readonly ledgerSigner: DeviceKeySigner;
   readonly ledger: Ledger;
   readonly remote: { readonly repair: RecipientMailboxRemote['repair'] };
 }) =>
@@ -445,8 +448,8 @@ export const makeSqliteEpochRotation = (input: {
   readonly mode: Mode;
   readonly genesis: GenesisHash;
   readonly signer: DeviceSigner;
-  /** Ledger signer of the same device; harness identities that never sign records may omit it. */
-  readonly ledgerSigner?: DeviceKeySigner;
+  /** Ledger signer of the same device: it names the device and signs envelopes and reports. */
+  readonly ledgerSigner: DeviceKeySigner;
   readonly ledger: Ledger;
   readonly installed: InstalledEpochKeys['Service'];
   readonly protector: NativeEpochProtector;

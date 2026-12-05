@@ -53,7 +53,24 @@ export type LedgerEventSummary =
       epoch: number;
     }
   /** Tag 13: a checkpoint of the authorization state after `parentPosition`. */
-  | { type: 'checkpoint'; actor: LedgerMemberLabel | null; parentPosition: number };
+  | { type: 'checkpoint'; actor: LedgerMemberLabel | null; parentPosition: number }
+  /** Tag 14: a cloud machine admitted, or rekeyed in place when `rekey`. */
+  | {
+      type: 'admitCloudMachine';
+      actor: LedgerMemberLabel | null;
+      machine: string;
+      machineId: string;
+      rekey: boolean;
+    }
+  /** Tag 15: a cloud machine revoked. */
+  | { type: 'revokeCloudMachine'; actor: LedgerMemberLabel | null; machine: string }
+  /** Tag 16: a cloud machine revoked and the next epoch in one record. */
+  | {
+      type: 'revokeCloudMachineAndPublishEpoch';
+      actor: LedgerMemberLabel | null;
+      machine: string;
+      epoch: number;
+    };
 
 export interface LedgerOverview {
   members: LedgerMemberOverview[];
@@ -172,6 +189,23 @@ export function ledgerOverview(history: VerifiedLedgerHistory): LedgerOverview {
         };
       case 'declareCapabilities':
         return { type: 'declareCapabilities', actor, capabilities: op.capabilities.join(', ') };
+      case 'admitCloudMachine':
+        return {
+          type: 'admitCloudMachine',
+          actor,
+          machine: bytesToHex(deviceIdOf(op.keyBundle)),
+          machineId: op.machineId,
+          rekey: op.replaces !== null,
+        };
+      case 'revokeCloudMachine':
+        return { type: 'revokeCloudMachine', actor, machine: bytesToHex(op.target.toBytes()) };
+      case 'revokeCloudMachineAndPublishEpoch':
+        return {
+          type: 'revokeCloudMachineAndPublishEpoch',
+          actor,
+          machine: bytesToHex(op.target.toBytes()),
+          epoch: op.epoch,
+        };
     }
     throw new Error('Unsupported ledger operation');
   });

@@ -5,6 +5,7 @@ import { bindClientSessionCreate } from '../plugins/client-session-create';
 import type { CreateSessionRequest } from '@lody/plugin-sdk';
 import { useAtomValue, useStore } from 'jotai';
 import { userAtom } from '../atoms';
+import { workspaceCloudMachinesByIdAtom } from '../atoms/cloud-machines';
 import { activeWorkspaceRuntimeAtom } from '../atoms/runtime';
 import { useSessionManagementGuard } from '../hooks/use-session-management-guard';
 import { executeScheduleCommand } from './schedule-commands';
@@ -12,6 +13,8 @@ import { useState } from 'react';
 import type { ClientHostBindings, LodyClient } from '@lody/plugin-sdk/client';
 import type { SessionId } from '@lody/shared';
 import { useSessionActions } from '../hooks/use-session-actions';
+import { useEnsureCloudMachineAwake } from '../hooks/use-ensure-cloud-machine-awake';
+import { useCloudMachineScheduleAlarms } from '../hooks/use-cloud-machine-schedule-alarms';
 
 export function usePluginCommandBindings(
   workspaceId: string,
@@ -24,6 +27,8 @@ export function usePluginCommandBindings(
   pluginId?: string
 ): Pick<LodyClient, 'execute'> & Pick<ClientHostBindings, 'useLodyCommand'> {
   const { executePluginSessionCommand } = useSessionActions();
+  const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
+  const { syncUpsertScheduleAlarm } = useCloudMachineScheduleAlarms();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom),
     store = useStore(),
     guard = useSessionManagementGuard(runtime);
@@ -146,6 +151,9 @@ export function usePluginCommandBindings(
       check();
       await guard([]);
       check();
+      const savedWorkspaceId = runtime!.workspaceId;
+      const isEncrypted = runtime!.contentMode === 'e2ee';
+      const isCloudMachine = store.get(workspaceCloudMachinesByIdAtom).has(machineId as MachineId);
       return (await executeScheduleCommand(
         runtime!,
         command.id,
@@ -153,7 +161,29 @@ export function usePluginCommandBindings(
         machineId,
         'projectId' in target ? target.projectId : undefined,
         actor!,
-        check
+        check,
+        {
+          isCloudMachine,
+          beforeEnabledChanged: async (info) => {
+            if (isEncrypted) return false;
+            return await syncUpsertScheduleAlarm({
+              workspaceId: savedWorkspaceId,
+              isEncryptedWorkspace: false,
+              ...info,
+            });
+          },
+          rollbackEnabledChanged: async (info) => {
+            if (isEncrypted) return false;
+            return await syncUpsertScheduleAlarm({
+              workspaceId: savedWorkspaceId,
+              isEncryptedWorkspace: false,
+              ...info,
+            });
+          },
+          onRunNow: (targetMachineId) => {
+            void ensureCloudMachineAwake(targetMachineId, { reason: 'send' });
+          },
+        }
       )) as never;
     }
     if (command.id.startsWith('pinSection'))

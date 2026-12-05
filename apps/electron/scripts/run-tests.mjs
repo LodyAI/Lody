@@ -22,6 +22,7 @@ export const ELECTRON_TEST_GROUPS = [
     ],
     files: [
       'src/devbar.test.mjs',
+      'src/main/auth-fetch.test.mjs',
       'src/main/auth-storage.test.mjs',
       'src/main/renderer-process-gone.test.mjs',
       'src/main/desktop-log-core.test.mjs',

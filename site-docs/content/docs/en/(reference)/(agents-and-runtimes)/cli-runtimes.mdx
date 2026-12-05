@@ -26,13 +26,20 @@ finishing setup; optional MCP servers and plugins are not required.
 
 Your first connection can also be a custom gateway: choose **Add endpoint**, enter
 its name, protocol and base URL, then add its API key on the saved row. You do not
-need to sign in to a built-in provider first. If discovery fails, the endpoint stays
-editable so you can correct it and retry setup.
+need to sign in to a built-in provider first. If Lody cannot confirm the save,
+choose **Check connection list** before adding it again. If it was saved but the API
+key action is missing, choose **Reload sign-in methods**. If model discovery fails,
+the saved endpoint stays editable.
 
 Provider sign-in and model discovery are separate results. If sign-in succeeds but
 model discovery fails, the credential remains saved and the page reports the refresh
 error. Retry the failed step rather than repeating a successful sign-in. Skipping or
 closing setup does not mark the agent ready.
+
+At the end of setup, choose **Open chat**. An empty composer opens with the configured
+machine and Agent selected for this draft. If you already have a draft with content,
+a Role, or a conflicting target, Lody keeps it instead. Nothing is sent, and your
+usual Agent selection does not change.
 
 In **Settings → Lody Agent → Support**, you can let the agent report problems with its tools through `harness_feedback`. The switch is off by default and applies only to the selected machine. Open a new session after changing it; existing sessions keep their tool lists.
 

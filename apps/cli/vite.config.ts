@@ -63,12 +63,20 @@ const inlineEnv = {
   ),
   __LODY_DESKTOP_BUILD_JSON__: JSON.stringify(desktopBuildJson),
   ...(cloud && process.env.LODY_CLI_INLINE_DEPLOY_ENV !== '0'
-    ? Object.fromEntries(
-        ['LODY_AUTH_URL', 'LODY_AUTH_SITE_URL', 'LODY_SERVER_URL', 'SITE_URL'].map((key) => [
-          `process.env.${key}`,
-          JSON.stringify(process.env[key] ?? ''),
-        ])
-      )
+    ? {
+        ...Object.fromEntries(
+          ['LODY_AUTH_URL', 'LODY_AUTH_SITE_URL', 'LODY_SERVER_URL', 'SITE_URL'].map((key) => [
+            `process.env.${key}`,
+            JSON.stringify(process.env[key] ?? ''),
+          ])
+        ),
+        'process.env.LODY_POSTHOG_KEY': JSON.stringify(
+          process.env.LODY_POSTHOG_KEY ?? process.env.VITE_PUBLIC_POSTHOG_KEY ?? ''
+        ),
+        'process.env.POSTHOG_HOST': JSON.stringify(
+          process.env.POSTHOG_HOST ?? process.env.VITE_PUBLIC_POSTHOG_HOST ?? ''
+        ),
+      }
     : {}),
   'process.env.WS_NO_BUFFER_UTIL': JSON.stringify('true'),
   'process.env.WS_NO_UTF_8_VALIDATE': JSON.stringify('true'),

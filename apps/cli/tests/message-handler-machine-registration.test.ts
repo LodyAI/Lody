@@ -282,6 +282,7 @@ describe('MessageHandler machine registration', () => {
         subagentCancellation: 1,
         subagentEvents: 1,
         schedules: 4,
+        managedCloudSchedules: 1,
         sessionAutomations: 1,
         preparedSessionInput: 1,
         messageQuotes: 1,

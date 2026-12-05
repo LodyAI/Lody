@@ -150,7 +150,7 @@ describe('durable exact-byte epoch delivery', () => {
         deliverEpochEnvelope({
           context: f.context,
           ledger: f.ledger,
-          prepare: { key: f.secret, signer: f.owner.signer },
+          prepare: { key: f.secret, signer: f.owner.ledgerSigner },
         }),
         file,
         'create',
@@ -232,7 +232,7 @@ describe('durable exact-byte epoch delivery', () => {
         deliverEpochEnvelope({
           context: f.context,
           ledger: f.ledger,
-          prepare: { key: f.secret, signer: f.owner.signer },
+          prepare: { key: f.secret, signer: f.owner.ledgerSigner },
         }),
         file,
         'open',
@@ -263,7 +263,7 @@ describe('durable exact-byte epoch delivery', () => {
         deliverEpochEnvelope({
           context: f.context,
           ledger: f.ledger,
-          prepare: { key: f.secret, signer: f.owner.signer },
+          prepare: { key: f.secret, signer: f.owner.ledgerSigner },
         }),
         file,
         'create',
@@ -381,7 +381,7 @@ describe('durable exact-byte epoch delivery', () => {
             deliverEpochEnvelope({
               context: f.context,
               ledger: f.ledger,
-              prepare: { key: f.secret, signer: f.owner.signer },
+              prepare: { key: f.secret, signer: f.owner.ledgerSigner },
             }).pipe(
               Effect.provideService(KeyMailbox, deliveryMailbox(remote)),
               Effect.provide(sqliteDeliveryOutbox({ path: file, mode: 'create' }))

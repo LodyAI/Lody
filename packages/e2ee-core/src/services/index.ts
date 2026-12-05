@@ -33,6 +33,7 @@ export {
 export {
   CandidateProtector,
   EpochStagingStore,
+  LocalCryptoWork,
   KeyMailbox,
   KeyProtector,
   type KeyMailboxStatus,

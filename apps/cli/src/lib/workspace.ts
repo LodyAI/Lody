@@ -1,8 +1,9 @@
 import { ConvexHttpClient } from 'convex/browser';
+import { makeFunctionReference } from 'convex/server';
 import { CloudE2eeDeviceRevoked } from './cloud-e2ee-errors';
 import { z } from 'zod';
 import { api } from '@lody/cloud-api';
-import { BILLING_PLAN_TIERS } from '@lody/shared';
+import { BILLING_PLAN_TIERS, type ScheduleTrigger } from '@lody/shared';
 import { LODY_AUTH_URL } from '@/utils/const';
 
 export const WorkspaceSummarySchema = z.object({
@@ -263,6 +264,67 @@ export async function canUseMachineForCliToken(input: {
 // Convex's reply when a deploy predates a public function, so a newer CLI can
 // keep its older conservative check until the backend rolls out.
 const MISSING_PUBLIC_FUNCTION_ERROR = /Could not find (public )?function/;
+
+export type UpsertScheduleAlarmForCliInput = {
+  cliToken: string;
+  workspaceId: string;
+  lodyMachineId: string;
+  scheduleId: string;
+  enabled: boolean;
+  trigger: ScheduleTrigger;
+  activeFrom: number;
+};
+
+export type DeleteScheduleAlarmForCliInput = {
+  cliToken: string;
+  workspaceId: string;
+  lodyMachineId: string;
+  scheduleId: string;
+};
+
+const UpsertScheduleAlarmResultSchema = z
+  .object({
+    synced: z.boolean(),
+    reason: z.string().optional(),
+  })
+  .passthrough();
+
+const DeleteScheduleAlarmResultSchema = z
+  .object({
+    deleted: z.boolean(),
+  })
+  .passthrough();
+
+export type UpsertScheduleAlarmForCliResult = z.infer<typeof UpsertScheduleAlarmResultSchema>;
+export type DeleteScheduleAlarmForCliResult = z.infer<typeof DeleteScheduleAlarmResultSchema>;
+
+const upsertScheduleAlarmForCliMutation = makeFunctionReference<
+  'mutation',
+  UpsertScheduleAlarmForCliInput,
+  unknown
+>('cloudMachines:upsertScheduleAlarmForCli');
+
+const deleteScheduleAlarmForCliMutation = makeFunctionReference<
+  'mutation',
+  DeleteScheduleAlarmForCliInput,
+  unknown
+>('cloudMachines:deleteScheduleAlarmForCli');
+
+export async function upsertScheduleAlarmForCliToken(
+  input: UpsertScheduleAlarmForCliInput
+): Promise<UpsertScheduleAlarmForCliResult> {
+  const client = createAuthConvexClient();
+  const raw = await client.mutation(upsertScheduleAlarmForCliMutation, input);
+  return UpsertScheduleAlarmResultSchema.parse(raw);
+}
+
+export async function deleteScheduleAlarmForCliToken(
+  input: DeleteScheduleAlarmForCliInput
+): Promise<DeleteScheduleAlarmForCliResult> {
+  const client = createAuthConvexClient();
+  const raw = await client.mutation(deleteScheduleAlarmForCliMutation, input);
+  return DeleteScheduleAlarmResultSchema.parse(raw);
+}
 
 /**
  * Delegated access: the token user (the executing machine's owner) and the

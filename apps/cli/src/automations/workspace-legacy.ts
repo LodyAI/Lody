@@ -450,9 +450,9 @@ export async function createAutomationWorkspaceLegacy(options: {
           await invalidateCoordinatorWorkItemWatches(meta.id, meta, observedAt);
           await runtime.runPromise(service.wake);
         })) satisfies NonNullable<PrPollerWorkspaceHandle['recordWorkflowObservations']>,
-      recordObservations: ((meta, repoFullName, observations, observedAt) =>
+      recordObservations: ((meta, repoFullName, observations, observedAt, members) =>
         guardedCall(undefined, async () => {
-          observePullRequests(ledger, meta, repoFullName, observations, observedAt);
+          observePullRequests(ledger, meta, repoFullName, observations, observedAt, members);
           await invalidateCoordinatorWorkItemWatches(meta.id, meta, observedAt);
           await runtime.runPromise(service.wake);
         })) satisfies NonNullable<PrPollerWorkspaceHandle['recordObservations']>,

@@ -3,16 +3,19 @@ import * as stylex from '@stylexjs/stylex';
 import { useTranslation } from 'react-i18next';
 import type { CloudMachineShape, CloudMachineSummary } from '@lody/cloud-api';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { corner, radius, space, text as uiText } from '@lody/ui/tokens/scales.stylex';
+import { radius, space, text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
-import { Select } from '@lody/ui/select';
 import { Spinner } from '@lody/ui/spinner';
 import { AlertDialog } from '@/ui/dialog';
+import { CloudMachineStatusIndicator } from '@/components/shared/cloud-machine-status';
 import {
   CLOUD_MACHINE_SHAPE_OPTIONS,
+  formatCloudMachineDisplayStateLabel,
+  formatCloudMachineLastError,
   formatCloudMachineShapeLabel,
   mapCloudMachineOperationError,
+  resolveCloudMachineDisplayState,
 } from '@/lib/cloud-machines';
 import { toast } from '@/lib/toast';
 import { CompactRow, CompactSection } from './compact-layout';
@@ -26,28 +29,47 @@ const styles = stylex.create({
     fontSize: uiText.footnoteSize,
     color: colors.secondaryLabel,
   },
-  dot: {
-    width: '8px',
-    height: '8px',
-    borderRadius: radius.full,
-    cornerShape: corner.round,
-    backgroundColor: colors.tertiaryLabel,
-    flexShrink: 0,
-  },
-  dotAwake: {
-    backgroundColor: colors.success,
-  },
-  dotWaking: {
-    backgroundColor: colors.warning,
-  },
   controlsGroup: {
     display: 'flex',
     alignItems: 'center',
     gap: space[2],
     flexWrap: 'wrap',
   },
-  selectTrigger: {
-    minWidth: '10rem',
+  segmentedTray: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: space[1],
+    padding: '3px',
+    borderRadius: radius.medium,
+    backgroundColor: colors.trayBackground,
+  },
+  autoSleepNote: {
+    margin: 0,
+    paddingInline: space[4],
+    paddingBlock: space[2],
+    fontSize: uiText.footnoteSize,
+    lineHeight: 1.45,
+    color: colors.secondaryLabel,
+  },
+  confirmDetails: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[2],
+  },
+  confirmList: {
+    margin: 0,
+    paddingInlineStart: space[4],
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[1],
+    fontSize: uiText.footnoteSize,
+    color: colors.secondaryLabel,
+  },
+  activeWarning: {
+    margin: 0,
+    fontSize: uiText.footnoteSize,
+    color: colors.warning,
   },
   errorNote: {
     display: 'block',
@@ -61,6 +83,7 @@ export type CloudMachineComputeSectionProps = {
   allowedShapes?: readonly CloudMachineShape[];
   isRealOnline: boolean;
   isWaking: boolean;
+  activeSessionCount?: number;
   flush?: boolean;
   onWake?: (lodyMachineId: string) => Promise<void>;
   onSleep?: (lodyMachineId: string) => Promise<void>;
@@ -74,6 +97,7 @@ export function CloudMachineComputeSection({
   allowedShapes,
   isRealOnline,
   isWaking,
+  activeSessionCount = 0,
   flush = false,
   onWake,
   onSleep,
@@ -86,37 +110,19 @@ export function CloudMachineComputeSection({
   const [removeConfirmOpen, setRemoveConfirmOpen] = useState(false);
   const [powerError, setPowerError] = useState<string | null>(null);
 
-  const effectivePowerState =
-    isWaking ||
-    cloudMachine.powerState === 'waking' ||
-    cloudMachine.lifecycleState === 'provisioning'
-      ? 'waking'
-      : cloudMachine.powerState === 'asleep' || cloudMachine.powerState === 'stopping'
-        ? cloudMachine.powerState
-        : isRealOnline
-          ? 'awake'
-          : cloudMachine.powerState;
+  const displayState = resolveCloudMachineDisplayState({
+    cloudMachine,
+    isRealOnline,
+    isWaking,
+  });
 
   useEffect(() => {
-    if (effectivePowerState === 'awake') {
+    if (displayState === 'awake') {
       setPowerError(null);
     }
-  }, [effectivePowerState]);
+  }, [displayState]);
 
-  const powerStateLabel = (() => {
-    switch (effectivePowerState) {
-      case 'awake':
-        return t('cloudMachines.powerState.awake', 'Awake');
-      case 'waking':
-        return t('cloudMachines.powerState.waking', 'Waking…');
-      case 'stopping':
-        return t('cloudMachines.powerState.stopping', 'Stopping…');
-      case 'asleep':
-        return t('cloudMachines.powerState.asleep', 'Sleeping · auto-wakes on use');
-      default:
-        return t('cloudMachines.powerState.unknown', 'Unknown');
-    }
-  })();
+  const powerStateLabel = formatCloudMachineDisplayStateLabel(displayState, t);
 
   const shapeItems = useMemo(() => {
     const allowedSet = allowedShapes && allowedShapes.length > 0 ? new Set(allowedShapes) : null;
@@ -210,16 +216,19 @@ export function CloudMachineComputeSection({
     }
   };
 
+  const safeLastError = formatCloudMachineLastError(cloudMachine.lastError, t);
   const specHelper =
-    cloudMachine.lifecycleState === 'error' && cloudMachine.lastError ? (
-      <span {...stylex.props(styles.errorNote)}>{cloudMachine.lastError}</span>
+    cloudMachine.lifecycleState === 'error' && safeLastError ? (
+      <span {...stylex.props(styles.errorNote)}>{safeLastError}</span>
     ) : cloudMachine.lifecycleState === 'updating_spec' ? (
       t('cloudMachines.compute.updatingSpec', 'Updating compute size to {{shape}}…', {
         shape: formatCloudMachineShapeLabel(cloudMachine.shape, t),
       })
     ) : (
-      cloudMachine.tonboRegion || undefined
+      cloudMachine.region || undefined
     );
+
+  const isUpdatingSpec = cloudMachine.lifecycleState === 'updating_spec';
 
   const content = (
     <>
@@ -229,18 +238,7 @@ export function CloudMachineComputeSection({
           helper={
             <>
               <span {...stylex.props(styles.powerStatus)}>
-                {effectivePowerState === 'waking' ? (
-                  <Spinner size="small" />
-                ) : (
-                  <span
-                    aria-hidden="true"
-                    {...stylex.props(
-                      styles.dot,
-                      effectivePowerState === 'awake' && styles.dotAwake,
-                      effectivePowerState === 'stopping' && styles.dotWaking
-                    )}
-                  />
-                )}
+                <CloudMachineStatusIndicator displayState={displayState} size="sm" />
                 <span>{powerStateLabel}</span>
               </span>
               {powerError ? <span {...stylex.props(styles.errorNote)}>{powerError}</span> : null}
@@ -249,27 +247,27 @@ export function CloudMachineComputeSection({
         >
           {controlsEnabled ? (
             <div {...stylex.props(styles.controlsGroup)}>
-              {(effectivePowerState === 'asleep' ||
-                effectivePowerState === 'stopping' ||
-                effectivePowerState === 'unknown') &&
+              {(displayState === 'asleep' ||
+                displayState === 'stopping' ||
+                displayState === 'error') &&
               onWake ? (
                 <Button
                   type="button"
                   variant="secondary"
                   size="small"
-                  disabled={busyAction !== null}
+                  disabled={busyAction !== null || isUpdatingSpec}
                   onClick={() => void handleWake()}
                 >
                   {busyAction === 'wake' ? <Spinner size="small" /> : null}
                   {t('cloudMachines.compute.wakeAction', 'Wake')}
                 </Button>
               ) : null}
-              {(effectivePowerState === 'awake' || effectivePowerState === 'waking') && onSleep ? (
+              {(displayState === 'awake' || displayState === 'waking') && onSleep ? (
                 <Button
                   type="button"
                   variant="secondary"
                   size="small"
-                  disabled={busyAction !== null}
+                  disabled={busyAction !== null || isUpdatingSpec}
                   onClick={() => void handleSleep()}
                 >
                   {busyAction === 'sleep' ? <Spinner size="small" /> : null}
@@ -285,33 +283,43 @@ export function CloudMachineComputeSection({
           helper={specHelper}
         >
           {controlsEnabled && onUpdateSpec ? (
-            <Select.Root
-              items={shapeItems}
-              value={cloudMachine.shape}
-              disabled={busyAction !== null || cloudMachine.lifecycleState === 'updating_spec'}
-              onValueChange={(value) => {
-                if (!value || value === cloudMachine.shape) return;
-                setPendingShape(value as CloudMachineShape);
-              }}
+            <div
+              role="group"
+              aria-label={t('cloudMachines.compute.specLabel', 'Compute size')}
+              {...stylex.props(styles.segmentedTray)}
             >
-              <Select.Trigger
-                aria-label={t('cloudMachines.compute.specLabel', 'Compute size')}
-                xstyle={styles.selectTrigger}
-              >
-                <Select.Value />
-              </Select.Trigger>
-              <Select.Content>
-                {shapeItems.map((item) => (
-                  <Select.Item key={item.value} value={item.value}>
+              {shapeItems.map((item) => {
+                const selected = item.value === cloudMachine.shape;
+                return (
+                  <Button
+                    key={item.value}
+                    type="button"
+                    size="small"
+                    variant={selected ? 'secondary' : 'ghost'}
+                    aria-pressed={selected}
+                    disabled={busyAction !== null || isUpdatingSpec}
+                    onClick={() => {
+                      if (!selected) {
+                        setPendingShape(item.value);
+                      }
+                    }}
+                  >
                     {item.label}
-                  </Select.Item>
-                ))}
-              </Select.Content>
-            </Select.Root>
+                  </Button>
+                );
+              })}
+            </div>
           ) : (
             <Badge>{formatCloudMachineShapeLabel(cloudMachine.shape, t)}</Badge>
           )}
         </CompactRow>
+
+        <p {...stylex.props(styles.autoSleepNote)}>
+          {t(
+            'cloudMachines.compute.autoSleepNote',
+            'Stays awake while an agent is running. Automatically sleeps after 5 minutes when idle or waiting for approval — files are preserved, background processes pause, and it wakes automatically when you send a message or approve.'
+          )}
+        </p>
 
         {controlsEnabled && onRemove ? (
           <CompactRow
@@ -352,7 +360,7 @@ export function CloudMachineComputeSection({
               {pendingShape
                 ? t(
                     'cloudMachines.compute.confirmSpecDescription',
-                    'Changing compute size from {{current}} to {{next}} will restart this cloud machine. Workspace files on disk are preserved, but running tasks will stop.',
+                    'Changing compute size from {{current}} to {{next}} will restart this cloud machine (about 10–20 seconds).',
                     {
                       current: formatCloudMachineShapeLabel(cloudMachine.shape, t),
                       next: formatCloudMachineShapeLabel(pendingShape, t),
@@ -360,6 +368,33 @@ export function CloudMachineComputeSection({
                   )
                 : null}
             </AlertDialog.Description>
+            {pendingShape ? (
+              <div {...stylex.props(styles.confirmDetails)}>
+                <ul {...stylex.props(styles.confirmList)}>
+                  <li>
+                    {t(
+                      'cloudMachines.compute.confirmSpecFilesPreserved',
+                      'Workspace files stored on disk are preserved.'
+                    )}
+                  </li>
+                  <li>
+                    {t(
+                      'cloudMachines.compute.confirmSpecProcessesStopped',
+                      'Running agent tasks and background processes will stop during the 10–20 second restart.'
+                    )}
+                  </li>
+                </ul>
+                {activeSessionCount > 0 ? (
+                  <p {...stylex.props(styles.activeWarning)}>
+                    {t(
+                      'cloudMachines.compute.confirmSpecActiveSessionsWarning',
+                      '{{count}} active session(s) on this cloud machine will be interrupted by the restart.',
+                      { count: activeSessionCount }
+                    )}
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
           </AlertDialog.Header>
           <AlertDialog.Footer>
             <AlertDialog.Cancel disabled={busyAction === 'spec'}>

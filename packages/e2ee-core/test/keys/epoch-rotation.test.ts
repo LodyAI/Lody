@@ -1,4 +1,4 @@
-import { deviceByTransportKey, transportKeyHex } from '@lody/e2ee-core/protocol';
+import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import Database from 'better-sqlite3';
 import { p384 } from '@noble/curves/nist.js';
 import { createHash, createPrivateKey, createPublicKey } from 'node:crypto';
@@ -34,7 +34,10 @@ import {
   WorkspaceScope,
   LedgerViewSource,
   LedgerViewSourceError,
+  LocalCryptoWork,
 } from '../../src/services';
+import { TestClock } from 'effect/testing';
+import { CANDIDATE_PROTECTION_WAIT_MS } from '../../src/internal/keys/publisher';
 import { signLedgerSnapshot, verifyLedgerSnapshot } from '../../src/protocol';
 import { LedgerFeed, VerifiedLedger } from '../../src/index';
 import { sqliteLedgerFeedStore, sqliteLedgerPinStore } from '../../src/adapters/node-sqlite';
@@ -51,7 +54,10 @@ import {
   recoverLedgerHistory,
   sealHistoryPacket,
 } from '../../src/internal/keys/history';
-import { prepareEpochEnvelope } from '../../src/internal/keys/envelope';
+import {
+  forgetVerifiedEnvelopeSignatures,
+  prepareEpochEnvelope,
+} from '../../src/internal/keys/envelope';
 import { makeSqliteEpochReceiver, makeInstalledEpochHistory } from './harness';
 import { makeSqliteProtectedEpochKeys } from './harness';
 import { makeSqliteKeyDistribution } from './harness';
@@ -358,7 +364,7 @@ describe('durable local epoch rotation', () => {
       const recipients = [...f.groups.values()].flatMap((group) =>
         group.envelopes.map((row) => row.recipient)
       );
-      expect(recipients).not.toContain(Buffer.from(late.raw).toString('hex'));
+      expect(recipients).not.toContain(Buffer.from(late.deviceId.toBytes()).toString('hex'));
       if (lookupMode === 'upgrade-required') {
         expect(f.groups.size).toBe(0);
         expect(f.row()).toBeUndefined();
@@ -445,6 +451,7 @@ describe('durable local epoch rotation', () => {
             mode: 'create',
             genesis: f.context.genesis,
             signer: f.phone.signer,
+            ledgerSigner: f.phone.ledgerSigner,
             pair,
             ledger: lookup,
             keyStore: {
@@ -468,9 +475,10 @@ describe('durable local epoch rotation', () => {
             Result.isFailure(
               yield* Effect.result(
                 receiver.receive(
-                  f.owner.publicKey,
+                  f.owner.deviceId,
                   group.envelopes.find(
-                    (row) => row.recipient === Buffer.from(f.phone.raw).toString('hex')
+                    (row) =>
+                      row.recipient === Buffer.from(f.phone.deviceId.toBytes()).toString('hex')
                   )!.frame
                 )
               )
@@ -526,7 +534,7 @@ describe('durable local epoch rotation', () => {
           });
           expect(again.snapshot).toEqual(signed.snapshot);
           expect(again.headSignature.toBytes()).toEqual(signed.headSignature.toBytes());
-          const phone = Buffer.from(f.phone.raw).toString('hex');
+          const phone = Buffer.from(f.phone.deviceId.toBytes()).toString('hex');
           const currentGroup = () =>
             [...f.groups.values()].find(
               (group) => group.epoch === view.inspectState().epoch.number
@@ -537,6 +545,7 @@ describe('durable local epoch rotation', () => {
             mode: 'create',
             genesis: f.context.genesis,
             signer: f.phone.signer,
+            ledgerSigner: f.phone.ledgerSigner,
             pair,
             ledger: () => Effect.succeed(view),
             keyStore: {
@@ -554,7 +563,7 @@ describe('durable local epoch rotation', () => {
                 Effect.succeed({
                   items: [
                     {
-                      sender: Buffer.from(f.owner.raw).toString('hex'),
+                      sender: Buffer.from(f.owner.deviceId.toBytes()).toString('hex'),
                       frame: currentGroup().envelopes.find((row) => row.recipient === phone)!.frame,
                     },
                   ],
@@ -841,7 +850,7 @@ describe('durable local epoch rotation', () => {
           const key = ok(getCommittedEpochStagingKey(f.view(), 1));
           const stored = yield* f.staging.readGroup(key);
           expect(stored?.envelopes.map((row) => row.recipient).sort()).toEqual(
-            [...f.view().inspectState().devices.values()].map(transportKeyHex).sort()
+            [...f.view().inspectState().devices.keys()].sort()
           );
           expect(stored?.record).toEqual(new Uint8Array(original.record));
         })
@@ -865,6 +874,7 @@ describe('durable local epoch rotation', () => {
               mode: 'create',
               genesis: f.context.genesis,
               signer: f.phone.signer,
+              ledgerSigner: f.phone.ledgerSigner,
               pair,
               keyStore: {
                 path: path.join(path.dirname(f.files.keys), 'recipient.sqlite'),
@@ -887,17 +897,17 @@ describe('durable local epoch rotation', () => {
                 context: {
                   ...f.context,
                   epoch: ok(Bytes.epochNumber(1)),
-                  sender: f.phone.publicKey,
+                  sender: f.phone.deviceId,
                 },
                 key,
-                signer: f.phone.signer,
+                signer: f.phone.ledgerSigner,
                 ledger: f.lookup,
               });
               disposeEpochKey(key);
               const substituted = {
                 ...group,
                 envelopes: group.envelopes.map((row) =>
-                  row.recipient === Buffer.from(f.phone.raw).toString('hex')
+                  row.recipient === Buffer.from(f.phone.deviceId.toBytes()).toString('hex')
                     ? { ...row, frame }
                     : row
                 ),
@@ -941,6 +951,7 @@ describe('durable local epoch rotation', () => {
               mode: 'open',
               genesis: f.context.genesis,
               signer: f.phone.signer,
+              ledgerSigner: f.phone.ledgerSigner,
               pair,
               keyStore: {
                 path: path.join(path.dirname(f.files.keys), 'recipient.sqlite'),
@@ -1012,7 +1023,7 @@ describe('durable local epoch rotation', () => {
           expect(result.outcome).toBe('Committed');
           const group = yield* f.staging.readGroup(ok(getCommittedEpochStagingKey(f.view(), 1)));
           expect(group!.envelopes.map((row) => row.recipient)).toContain(
-            Buffer.from(guest.publicKey.toBytes()).toString('hex')
+            Buffer.from(guest.deviceId.toBytes()).toString('hex')
           );
           expect(group!.envelopes).toHaveLength(3);
           const receiver = yield* makeSqliteEpochReceiver({
@@ -1020,6 +1031,7 @@ describe('durable local epoch rotation', () => {
             mode: 'create',
             genesis: f.context.genesis,
             signer: guest.signer,
+            ledgerSigner: guest.ledgerSigner,
             pair,
             keyStore: {
               path: path.join(path.dirname(f.files.keys), 'guest-keys.sqlite'),
@@ -1251,8 +1263,8 @@ describe('durable local epoch rotation', () => {
               genesis: f.context.genesis,
               ledger,
             }),
-            ownerRemote = ok(host.bind(f.owner.publicKey)),
-            phoneRemote = ok(host.bind(f.phone.publicKey));
+            ownerRemote = ok(host.bind(f.owner.deviceId)),
+            phoneRemote = ok(host.bind(f.phone.deviceId));
           const distributor = yield* makeSqliteKeyDistribution({
             path: file('publisher-receive'),
             mode: 'create',
@@ -1282,7 +1294,7 @@ describe('durable local epoch rotation', () => {
             (yield* ownerRemote.status({
               genesis: hex(f.context.genesis.toBytes()),
               epoch: 1,
-              recipient: hex(f.owner.publicKey.toBytes()),
+              recipient: hex(f.owner.deviceId.toBytes()),
             })).status
           ).toBe('InstallationReported');
           const receiver = yield* makeSqliteRecipientMailbox({
@@ -1290,6 +1302,7 @@ describe('durable local epoch rotation', () => {
             mode: 'create',
             genesis: f.context.genesis,
             signer: f.phone.signer,
+            ledgerSigner: f.phone.ledgerSigner,
             pair,
             ledger,
             remote: phoneRemote,
@@ -1302,7 +1315,7 @@ describe('durable local epoch rotation', () => {
             (yield* phoneRemote.status({
               genesis: hex(f.context.genesis.toBytes()),
               epoch: 1,
-              recipient: hex(f.phone.publicKey.toBytes()),
+              recipient: hex(f.phone.deviceId.toBytes()),
             })).status
           ).toBe('InstallationReported');
           const key = yield* receiver.installedEpochKeys.read(1);
@@ -1325,13 +1338,104 @@ describe('durable local epoch rotation', () => {
           try {
             expect(
               db.prepare('SELECT DISTINCT recipient FROM mailbox_envelopes WHERE epoch=1').all()
-            ).toEqual([{ recipient: hex(f.phone.publicKey.toBytes()) }]);
+            ).toEqual([{ recipient: hex(f.phone.deviceId.toBytes()) }]);
           } finally {
             db.close();
           }
         })
       )
     );
+  });
+  it('revokes a cloud machine and publishes the next epoch in one tag 16 record that a reopened process commits', async () => {
+    const f = fixture(),
+      cloud = memberDevice(61);
+    const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
+    let initial: string[] = [];
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          f.append(
+            yield* signLedgerRecord(
+              ok(
+                prepareLedgerCommand(f.view(), f.owner.deviceId, {
+                  _tag: 'AdmitCloudMachine',
+                  keyBundle: cloud.bundle,
+                  possessionDigest: ok(Bytes.possessionDigest(new Uint8Array(32).fill(61))),
+                  machineId: 'cloud-runner-1',
+                  replaces: null,
+                })
+              ),
+              f.owner.ledgerSigner
+            )
+          );
+          expect(f.view().inspectState().cloudMachines.size).toBe(1);
+          let independentlyObserved: LedgerView | undefined;
+          const { rotation } = yield* f.open('create', {
+            lookup: () => Effect.succeed(independentlyObserved ?? f.view()),
+          });
+          failureCode(
+            yield* Effect.exit(rotation.publishRevokingCloudMachine(f.phone.deviceId)),
+            'unauthorized'
+          );
+          expect(f.signed()).toBe(0);
+          f.mode('unavailable');
+          failureCode(
+            yield* Effect.exit(rotation.publishRevokingCloudMachine(cloud.deviceId)),
+            'unconfirmed'
+          );
+          const original = f.row()!,
+            parsed = ok(decodeRecord(original.record));
+          expect(parsed.body.type === 'ordinary' && parsed.body.operation).toMatchObject({
+            type: 'revokeCloudMachineAndPublishEpoch',
+            epoch: 1,
+          });
+          expect(f.view().inspectState().devices.size).toBe(2);
+          expect(f.signed()).toBe(1);
+          failureCode(yield* Effect.exit(rotation.publish()), 'busy');
+          initial = f.records().map(hex);
+          independentlyObserved = f.view();
+          f.mode('lost-readback');
+          failureCode(
+            yield* Effect.exit(rotation.publishRevokingCloudMachine(cloud.deviceId)),
+            'LedgerLogError'
+          );
+          expect(f.row()!.record).toEqual(original.record);
+          expect(f.row()!.outcome).toBeNull();
+          expect(f.view().inspectState().cloudMachines.size).toBe(0);
+          expect(f.signed()).toBe(1);
+        })
+      )
+    );
+    const original = f.row()!,
+      config = path.join(path.dirname(f.files.candidate), 'cloud-child.json');
+    writeFileSync(
+      config,
+      JSON.stringify({
+        genesis: hex(f.context.genesis.toBytes()),
+        publisher: hex(f.owner.publicKey.toBytes()),
+        publisherSeed: f.owner.seed,
+        publisherEncryptionSeed: 100,
+        files: f.files,
+        initial,
+        candidate: original.record.toString('hex'),
+      }),
+      { mode: 0o600 }
+    );
+    const child = await runNativeChild(
+      process.execPath,
+      ['--import', 'tsx', fileURLToPath(new URL('./rotation-reopen.mts', import.meta.url)), config],
+      { cwd: fileURLToPath(new URL('../..', import.meta.url)) }
+    );
+    expect(child.status, child.stderr).toBe(0);
+    expect(JSON.parse(child.stdout.trim())).toMatchObject({
+      outcome: 'Committed',
+      epoch: 1,
+      signed: 0,
+      consumed: 1,
+      revokedCloudDeviceId: hex(cloud.deviceId.toBytes()),
+    });
+    expect(f.row()!.record).toEqual(original.record);
+    expect(f.row()!.consumed).toBe(1);
   });
   it('appends and acknowledges the due checkpoint at 129 before signing the publication', async () => {
     const f = fixture();
@@ -1356,6 +1460,183 @@ describe('durable local epoch rotation', () => {
       )
     );
   });
+  it('revokes another own device and rotates in one tag 12 record, keeping the publisher a recipient', async () => {
+    const f = fixture(0, 3);
+    const hexOf = (device: { deviceId: Bytes.DeviceId }) =>
+      Buffer.from(device.deviceId.toBytes()).toString('hex');
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { rotation, installed } = yield* f.open();
+          failureCode(
+            yield* Effect.exit(rotation.publishRevokingDevice(f.owner.deviceId)),
+            'unauthorized'
+          );
+          failureCode(
+            yield* Effect.exit(
+              rotation.publishRevokingDevice(ok(Bytes.deviceId(new Uint8Array(32).fill(7))))
+            ),
+            'unauthorized'
+          );
+          const before = [...f.view().inspectState().devices.keys()];
+          expect(before).toContain(hexOf(f.phone));
+          const result = yield* rotation.publishRevokingDevice(f.phone.deviceId);
+          expect(result).toMatchObject({ outcome: 'Committed', epoch: 1, binding: 'current' });
+          const body = ok(decodeRecord(result.record)).body;
+          expect(body.type === 'ordinary' && body.operation.type).toBe(
+            'revokeDeviceAndPublishEpoch'
+          );
+          const state = f.view().inspectState();
+          expect(state.epoch.number).toBe(1);
+          expect(state.devices.has(hexOf(f.phone) as never)).toBe(false);
+          const group = (yield* f.staging.readGroup(ok(getCommittedEpochStagingKey(f.view(), 1))))!;
+          const recipients = group.envelopes.map((row) => row.recipient);
+          expect(recipients).toEqual([...state.devices.keys()].sort());
+          expect(recipients).toContain(hexOf(f.owner));
+          expect(recipients).not.toContain(hexOf(f.phone));
+          expect(recipients).toHaveLength(before.length - 1);
+          yield* installed.check(1);
+          yield* rotation.acknowledge(result);
+        })
+      )
+    );
+  });
+  it('pauses a remote deadline only while sealing and checking the group, never for candidate custody', async () => {
+    const f = fixture();
+    let paused = 0,
+      runs = 0;
+    const custodyWhilePaused: boolean[] = [];
+    const port = LocalCryptoWork.of({
+      run: (work) =>
+        Effect.acquireUseRelease(
+          Effect.sync(() => {
+            paused++;
+            runs++;
+          }),
+          () => work,
+          () => Effect.sync(() => void paused--)
+        ),
+    });
+    const native = {
+      ...f.native.protector,
+      protect: async (body: Uint8Array) => {
+        custodyWhilePaused.push(paused > 0);
+        return f.native.protector.protect(body);
+      },
+    };
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { rotation } = yield* f.open('create', { native });
+          const result = yield* rotation
+            .publish()
+            .pipe(Effect.provideService(LocalCryptoWork, port));
+          expect(result.outcome).toBe('Committed');
+        })
+      )
+    );
+    expect(runs).toBeGreaterThan(0);
+    expect(custodyWhilePaused.length).toBeGreaterThan(0);
+    expect(custodyWhilePaused).not.toContain(true);
+  });
+  it('ends a candidate custody wait at its own bound and keeps the plaintext for the native call', async () => {
+    const f = fixture();
+    let enter: (body: Uint8Array) => void = () => {},
+      releaseNative: () => void = () => {};
+    const entered = new Promise<Uint8Array>((resolve) => (enter = resolve));
+    const released = new Promise<void>((resolve) => (releaseNative = resolve));
+    const native = {
+      ...f.native.protector,
+      protect: async (body: Uint8Array) => {
+        enter(body);
+        await released;
+        return f.native.protector.protect(body);
+      },
+    };
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { rotation } = yield* f.open('create', { native });
+          const publishing = yield* Effect.forkChild(Effect.exit(rotation.publish()));
+          const body = yield* Effect.promise(() => entered);
+          yield* TestClock.adjust(CANDIDATE_PROTECTION_WAIT_MS);
+          const exit = yield* Fiber.join(publishing);
+          expect(Exit.isFailure(exit) && JSON.stringify(exit.cause)).toContain('native-failed');
+          expect(body.some((byte) => byte !== 0)).toBe(true);
+          releaseNative();
+        })
+      ).pipe(Effect.provide(TestClock.layer()))
+    );
+  });
+  const blockedCustody = (f: ReturnType<typeof fixture>) => {
+    let enter: (body: Uint8Array) => void = () => {},
+      releaseNative: () => void = () => {};
+    const entered = new Promise<Uint8Array>((resolve) => (enter = resolve));
+    const released = new Promise<void>((resolve) => (releaseNative = resolve));
+    const native = {
+      ...f.native.protector,
+      protect: async (body: Uint8Array) => {
+        enter(body);
+        await released;
+        return f.native.protector.protect(body);
+      },
+    };
+    return { native, entered, release: () => releaseNative() };
+  };
+  const within = <A, E>(work: Effect.Effect<A, E>, ms: number) =>
+    Effect.gen(function* () {
+      const raced = yield* Effect.forkChild(
+        Effect.raceFirst(
+          Effect.map(work, () => 'settled' as const),
+          Effect.as(Effect.sleep(ms), 'still waiting' as const)
+        )
+      );
+      yield* TestClock.adjust(ms);
+      return yield* Fiber.join(raced);
+    });
+  it('releases the rotation round at a caller deadline while candidate custody is still pending', async () => {
+    const f = fixture();
+    const custody = blockedCustody(f);
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { rotation } = yield* f.open('create', { native: custody.native });
+          const round = yield* Effect.forkChild(Effect.timeoutOption(rotation.publish(), 10_000));
+          yield* Effect.promise(() => custody.entered);
+          yield* TestClock.adjust(10_000);
+          expect(yield* within(Fiber.join(round), 1_000)).toBe('settled');
+          expect(yield* within(rotation.result(), 1_000)).toBe('settled');
+          custody.release();
+        })
+      ).pipe(Effect.provide(TestClock.layer()))
+    );
+  });
+  it('closing the publisher waits for a timed-out custody call to settle and wipe its plaintext', async () => {
+    const f = fixture();
+    const custody = blockedCustody(f);
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const child = yield* Scope.make();
+          yield* Effect.addFinalizer(() => Effect.sync(custody.release));
+          const { rotation } = yield* f
+            .open('create', { native: custody.native })
+            .pipe(Effect.provideService(Scope.Scope, child));
+          const round = yield* Effect.forkChild(Effect.exit(rotation.publish()));
+          const body = yield* Effect.promise(() => custody.entered);
+          yield* TestClock.adjust(CANDIDATE_PROTECTION_WAIT_MS);
+          const exit = yield* Fiber.join(round);
+          expect(Exit.isFailure(exit) && JSON.stringify(exit.cause)).toContain('native-failed');
+          const closing = yield* Effect.forkChild(Scope.close(child, Exit.void));
+          expect(yield* within(Fiber.await(closing), 1_000)).toBe('still waiting');
+          expect(body.some((byte) => byte !== 0)).toBe(true);
+          custody.release();
+          yield* Fiber.await(closing);
+          expect(body.every((byte) => byte === 0)).toBe(true);
+        })
+      ).pipe(Effect.provide(TestClock.layer()))
+    );
+  });
   it.each([2, 35])('publishes and ACKs for %i devices', async (activeDevices) => {
     const f = fixture(0, activeDevices);
     expect(f.view().inspectState().devices.size).toBe(activeDevices);
@@ -1368,7 +1649,7 @@ describe('durable local epoch rotation', () => {
           expect(result).toMatchObject({ outcome: 'Committed', epoch: 1, binding: 'current' });
           const group = (yield* f.staging.readGroup(ok(getCommittedEpochStagingKey(f.view(), 1))))!;
           expect(group.envelopes.map((item) => item.recipient).sort()).toEqual(
-            [...f.view().inspectState().devices.values()].map(transportKeyHex).sort()
+            [...f.view().inspectState().devices.keys()].sort()
           );
           const first = f.row()!;
           expect(first.record).toEqual(Buffer.from(result.record));
@@ -1935,6 +2216,7 @@ describe('durable local epoch rotation', () => {
               mode: 'create',
               genesis: f.context.genesis,
               signer: f.phone.signer,
+              ledgerSigner: f.phone.ledgerSigner,
               ledger: f.lookup,
               installed,
               protector: f.native.protector,
@@ -2130,11 +2412,11 @@ describe('durable local epoch rotation', () => {
                 context: {
                   genesis: f.context.genesis,
                   epoch: nextEpoch,
-                  sender: f.owner.publicKey,
-                  recipient: f.phone.publicKey,
+                  sender: f.owner.deviceId,
+                  recipient: f.phone.deviceId,
                 },
                 key: nextKey,
-                signer: f.owner.signer,
+                signer: f.owner.ledgerSigner,
                 ledger: () => Effect.succeed(restored),
                 candidate: { before: restored, record: forged },
               })
@@ -2254,7 +2536,14 @@ describe('durable local epoch rotation', () => {
     );
   });
 
-  it('persists, reopens, and resumes an X-Wing rotation candidate above the old 2 MiB limit', async () => {
+  const rotationAboveLimit = async (
+    extraDevices: number,
+    received?: (input: {
+      readonly f: ReturnType<typeof fixture>;
+      readonly group: EpochStagedGroup;
+      readonly view: () => LedgerView;
+    }) => Promise<void>
+  ) => {
     const f = fixture(0, 1);
     const saved = ok(exportVerifiedState(f.view()));
     const retained = ok(
@@ -2272,7 +2561,6 @@ describe('durable local epoch rotation', () => {
       return bytes;
     };
     const baseEnc = deriveXWingPublicKey(new Uint8Array(32).fill(91))!;
-    const extraDevices = 1600;
     const extra: DeviceEntry[] = [];
     for (let i = 0; i < extraDevices; i++) {
       const transport = new Uint8Array(
@@ -2292,7 +2580,7 @@ describe('durable local epoch rotation', () => {
       const encryption = new Uint8Array(baseEnc);
       encryption[0] = i & 0xff;
       encryption[1] = (i >> 8) & 0x07;
-      encryption[2] = 0;
+      encryption[2] = (i >> 11) & 0xff;
       const control = new Uint8Array([
         ...tagged(1952, 0xa1, i),
         ...p384.getPublicKey(tagged(48, 0x12, i), false),
@@ -2343,7 +2631,7 @@ describe('durable local epoch rotation', () => {
       })
     );
     const expectedRecipients = currentView.inspectState().devices.size;
-    expect(expectedRecipients).toBeGreaterThan(1600);
+    expect(expectedRecipients).toBeGreaterThan(extraDevices);
 
     const staged: EpochStagedGroup[] = [];
     let failStage = true;
@@ -2385,6 +2673,7 @@ describe('durable local epoch rotation', () => {
         }),
     });
 
+    const started = performance.now();
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
@@ -2400,8 +2689,10 @@ describe('durable local epoch rotation', () => {
 
     const persisted = f.row();
     expect(persisted).not.toBeNull();
-    expect(persisted!.envelopes.byteLength).toBeGreaterThan(2 * 1024 * 1024);
+    if (extraDevices >= 1600)
+      expect(persisted!.envelopes.byteLength).toBeGreaterThan(2 * 1024 * 1024);
 
+    const prepared = performance.now();
     failStage = false;
     await Effect.runPromise(
       Effect.scoped(
@@ -2420,5 +2711,75 @@ describe('durable local epoch rotation', () => {
         })
       )
     );
+    if (received) await received({ f, group: staged[0]!, view: () => currentView });
+    return {
+      recipients: expectedRecipients,
+      prepareMs: prepared - started,
+      resumeMs: performance.now() - prepared,
+    };
+  };
+  it('persists, reopens, and resumes an X-Wing rotation candidate above the old 2 MiB limit', async () => {
+    await rotationAboveLimit(1600);
   }, 30_000);
+  it('verifies a large staged group off the event loop when a device receives it', async () => {
+    await rotationAboveLimit(800, async ({ f, group, view }) => {
+      forgetVerifiedEnvelopeSignatures();
+      const pair = await recipientPair();
+      let longest = 0,
+        last = performance.now(),
+        watching = true;
+      const watch = () => {
+        const now = performance.now();
+        longest = Math.max(longest, now - last);
+        last = now;
+        if (watching) setImmediate(watch);
+      };
+      setImmediate(watch);
+      try {
+        await Effect.runPromise(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const receiver = yield* makeSqliteEpochReceiver({
+                path: path.join(path.dirname(f.files.keys), 'large-receive.sqlite'),
+                mode: 'create',
+                genesis: f.context.genesis,
+                signer: f.phone.signer,
+                ledgerSigner: f.phone.ledgerSigner,
+                pair,
+                ledger: () => Effect.sync(view),
+                keyStore: {
+                  path: path.join(path.dirname(f.files.keys), 'large-recipient.sqlite'),
+                  mode: 'create',
+                  protector: f.native.protector,
+                },
+                remote: {
+                  status: (slot) =>
+                    Effect.succeed({ ...slot, revision: 0, status: 'EnvelopeStored' as const }),
+                  report: () => Effect.void,
+                },
+              });
+              expect(yield* receiver.receiveStagedGroup(group)).toMatchObject({
+                outcome: 'Installed',
+                epoch: 1,
+              });
+            })
+          )
+        );
+      } finally {
+        watching = false;
+      }
+      longest = Math.max(longest, performance.now() - last);
+      expect(longest).toBeLessThan(1_000);
+    });
+  }, 30_000);
+  it.runIf(process.env.LODY_E2EE_ROTATION_PERF === '1')(
+    'benchmark (LODY_E2EE_ROTATION_PERF=1): a 4,096-recipient rotation stays within one 30 s round',
+    async () => {
+      const result = await rotationAboveLimit(4094);
+      console.info('[rotation-perf]', result);
+      expect(result.recipients).toBe(4096);
+      expect(result.prepareMs + result.resumeMs).toBeLessThan(30_000);
+    },
+    120_000
+  );
 });

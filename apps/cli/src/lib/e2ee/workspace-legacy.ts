@@ -957,7 +957,7 @@ async function openWorkspaceOwned(
         ),
         workspaceId: options.workspaceId,
         genesisHash: binding.genesisHash,
-        signer: device,
+        signer: device.ledgerSigner,
         ledger: () => runtime.executionLedger(),
         admissionHistory: runtime.sharingAdmissionHistory,
         readEpochKey: runtime.readSharingEpochKey,
@@ -1715,6 +1715,8 @@ async function openWorkspaceOwned(
       request,
       doc,
       executionTarget,
+      ledger: () => opened.runtime.executionLedger(),
+      refreshLedger: opened.executionAuthorization.refreshLedger,
       authorizeExecution: opened.executionAuthorization.authorizeExecution,
       isExecutionOpen: () => !closed,
     });
@@ -1743,7 +1745,7 @@ async function openWorkspaceOwned(
         if (closed) return yield* Effect.fail(new Error('e2ee_closed'));
         const digest = turnExecutionDigest(input);
         if (!digest) return yield* Effect.fail(new Error('e2ee_signature_invalid'));
-        const signature = yield* opened.runtime.signExecutionIntent({
+        const signed = yield* opened.runtime.signExecutionIntent({
           kind: E2EE_INTENT_KIND.machineInput,
           workspaceId: options.workspaceId,
           targetMachineId: input.targetMachineId,
@@ -1753,8 +1755,7 @@ async function openWorkspaceOwned(
         });
         return encodeE2eeIntentRecord({
           kind: E2EE_INTENT_KIND.machineInput,
-          signer: bytes(opened.signingPublicKey),
-          signature,
+          ...signed,
         });
       })
     );
@@ -1941,15 +1942,14 @@ async function openWorkspaceOwned(
           const subject = yield* Effect.try(() =>
             scheduleDeclarationSubject(document, manualRunKey)
           );
-          const signature = yield* opened.runtime.signExecutionIntent({
+          const signed = yield* opened.runtime.signExecutionIntent({
             ...subject,
             workspaceId: options.workspaceId,
             contentDigest: bytes(subject.contentDigest),
           });
           return encodeE2eeIntentRecord({
             kind: E2EE_INTENT_KIND.scheduleDeclaration,
-            signer: bytes(opened.signingPublicKey),
-            signature,
+            ...signed,
           });
         })
       ),

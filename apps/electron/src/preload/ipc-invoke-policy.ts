@@ -89,6 +89,7 @@ export function isIpcInvokeChannel(channel: string): boolean {
       'managementState',
       'updateKeys',
       'revokeDevice',
+      'revokeDeviceAndRotate',
       'createRecoveryVault',
       'saveRecoveryVaultFile',
       'setRecoveryPassword',

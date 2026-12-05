@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { Cause, Effect, Exit, Queue, Result, Schema } from 'effect';
 import { join, isAbsolute } from 'node:path';
 import type { SubmissionResult } from '@lody/e2ee-core/services';
-import { decodeRecord } from '@lody/e2ee-core/protocol';
+import { decodeRecord, isEpochPublication } from '@lody/e2ee-core/protocol';
 import { StreamsClient } from '@loro-dev/streams-client';
 import { commitEpochKey, sealHistoryPacket } from '@lody/e2ee-core/protocol';
 import { prepareLedgerRecord, signLedgerRecord } from '@lody/e2ee-core/protocol';
@@ -369,10 +369,7 @@ const program = Effect.scoped(
                   if (
                     (epoch === 0 && decoded.body.type === 'genesis') ||
                     (decoded.body.type === 'ordinary' &&
-                      ['publishEpoch', 'removeMemberAndPublishEpoch'].includes(
-                        decoded.body.operation.type
-                      ) &&
-                      'epoch' in decoded.body.operation &&
+                      isEpochPublication(decoded.body.operation) &&
                       decoded.body.operation.epoch === epoch)
                   )
                     return bytes;

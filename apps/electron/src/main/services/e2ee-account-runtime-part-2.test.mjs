@@ -477,6 +477,59 @@ void test('a live reader is cut at prepareDispatch after server-side access loss
 })
 
 // All timing is driven by TestClock; native custody and the account boundary are real.
+void test('a reader dropped by an identity gap is hinted once the account returns, and reopening restores status', async (t) => {
+  const { api, identity, publishIdentity } = await nativeAccountFixture(t)
+  await createAccountWorkspace(api, 'workspace')
+  const pushes = []
+  const sender = Object.assign(new EventEmitter(), {
+    id: 43,
+    isDestroyed: () => false,
+    send: (channel, payload) => pushes.push({ channel, payload: { ...payload } })
+  })
+  const identityListeners = new Set()
+  const { E2eeIpc } = await load('../ipc/services/e2ee-ipc.ts', {
+    '../product-window-ipc-service': { ProductWindowIpcService: class {} },
+    'electron-ipc-decorator': {
+      IpcMethod: () => (_target, _name, descriptor) => descriptor,
+      getIpcContext: () => ({ event: { sender } })
+    },
+    '../../platform': { isLocalPlatform: () => false },
+    '../../services/e2ee-bootstrap.mjs': {},
+    '../assert-sender': { assertProductWindowSender: () => {} },
+    '../ipc-service-deps': {
+      getIpcServiceDeps: () => ({
+        authService: {
+          getCachedSessionIdentity: () => ({ ...identity }),
+          subscribeCachedSessionIdentity: (listener) => {
+            identityListeners.add(listener)
+            return () => identityListeners.delete(listener)
+          }
+        }
+      })
+    },
+    '../../services/e2ee-account-runtime': api
+  })
+  const publish = (userId) => {
+    publishIdentity(userId)
+    for (const listener of identityListeners) listener()
+  }
+  const ipc = new E2eeIpc()
+  const opened = await ipc.open('workspace')
+  publish(null)
+  await assert.rejects(ipc.status('workspace'), /^Error: e2ee_account_unavailable$/)
+  assert.deepEqual(pushes, [])
+  publish('acc1')
+  assert.deepEqual(pushes, [
+    { channel: 'e2ee.accessLost', payload: { workspaceId: 'workspace', reason: 'reader-dropped' } }
+  ])
+  await assert.rejects(ipc.status('workspace'), /^Error: e2ee_host_operation_failed$/)
+  await ipc.open('workspace')
+  assert.equal((await ipc.status('workspace')).signingPublicKey, opened.signingPublicKey)
+  publish('acc1')
+  assert.equal(pushes.length, 1)
+  await ipc.close('workspace')
+})
+
 void test('dispatch confirmation fences its reader and bounds only the waiter', async (t) => {
   for (const scenario of [
     'closed-reader',

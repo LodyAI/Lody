@@ -26,9 +26,13 @@ import { historicalContentIdentity } from '../ledger/replay';
 import { signLedgerRecord } from '../ledger/signing';
 import type { DeviceSigner } from '../foundation/signing';
 import type { DeviceKeySigner } from '../crypto/device-signer';
-import { openEpochEnvelope, authenticateEpochEnvelopeSignature } from '../keys/envelope';
 import {
-  authenticateEpochStagedGroup,
+  openEpochEnvelope,
+  authenticateEpochEnvelopeSignature,
+  envelopeSenderSigningKey,
+} from '../keys/envelope';
+import {
+  authenticateEpochStagedGroupEffect,
   EpochStagingError,
   type EpochStagedGroup,
 } from '../keys/staging';
@@ -68,7 +72,7 @@ export type RecoverySubmitResult = {
 export type RecoveryCredentialRegistration = { readonly recoveryCredentialHash: Uint8Array };
 /** A requested committed epoch-key envelope addressed to a recovery device. */
 export type RecoveryEnvelope =
-  | { readonly sender: Bytes.SigningPublicKey; readonly frame: Uint8Array }
+  | { readonly sender: Bytes.DeviceId; readonly frame: Uint8Array }
   | { readonly staged: EpochStagedGroup }
   /** Not delivered yet. Setup retries; restore may try an older committed epoch. */
   | { readonly pending: true };
@@ -91,7 +95,8 @@ export interface WorkspaceRecoveryInput {
     evidence: Uint8Array | null
   ) => Effect.Effect<RecoverySubmitResult, unknown>;
   readonly fetchCurrentEnvelope: (
-    recipient: Bytes.SigningPublicKey,
+    /** R's deviceId. */
+    recipient: Bytes.DeviceId,
     epoch: number,
     identity: RecoveryIdentity,
     /** R's derived service credential, for the mailbox read. Owned by the callee. */
@@ -309,8 +314,9 @@ export const makeWorkspaceRecovery = Effect.fnUntraced(function* (input: Workspa
     if (!active(before, identity)) return yield* vaultError('unauthorized');
     const epoch = requestedEpoch ?? before.inspectState().epoch.number;
     const keyValue = yield* Effect.gen(function* () {
+      const self = yield* Effect.fromResult(Bytes.deviceId(identity.deviceId));
       const remote = yield* fetch(
-        identity.publicKey,
+        self,
         epoch,
         identity,
         new Uint8Array(credentials.get(identity)!)
@@ -318,22 +324,22 @@ export const makeWorkspaceRecovery = Effect.fnUntraced(function* (input: Workspa
       if ('pending' in remote) return yield* vaultError('pending');
       let keyValue: Bytes.EpochKey;
       if ('staged' in remote) {
-        const qualified = yield* Effect.fromResult(
-          authenticateEpochStagedGroup(before, remote.staged)
-        );
+        const qualified = yield* authenticateEpochStagedGroupEffect(before, remote.staged);
         if (qualified.group.epoch !== epoch) return yield* vaultError('authentication');
         const row = qualified.group.envelopes.find(
-          (item) => item.recipient === hex(identity.publicKey.toBytes())
+          (item) => item.recipient === hex(self.toBytes())
         );
         if (!row) return yield* vaultError('missing');
         const context = {
           genesis,
           epoch: yield* Effect.fromResult(Bytes.epochNumber(epoch)),
           sender: qualified.sender,
-          recipient: identity.publicKey,
+          recipient: self,
         };
+        const senderKey = envelopeSenderSigningKey(before, qualified.sender);
+        if (!senderKey) return yield* vaultError('authentication');
         const payload = yield* Effect.fromResult(
-          authenticateEpochEnvelopeSignature(context, row.frame)
+          authenticateEpochEnvelopeSignature(context, senderKey, row.frame)
         );
         keyValue = yield* openEpochKeyHpke(
           identity.encryption,
@@ -348,10 +354,12 @@ export const makeWorkspaceRecovery = Effect.fnUntraced(function* (input: Workspa
           genesis,
           epoch: yield* Effect.fromResult(Bytes.epochNumber(epoch)),
           sender: remote.sender,
-          recipient: identity.publicKey,
+          recipient: self,
         };
+        const senderKey = envelopeSenderSigningKey(before, remote.sender);
+        if (!senderKey) return yield* vaultError('authentication');
         const payload = yield* Effect.fromResult(
-          authenticateEpochEnvelopeSignature(context, remote.frame)
+          authenticateEpochEnvelopeSignature(context, senderKey, remote.frame)
         );
         keyValue = yield* openEpochKeyHpke(
           identity.encryption,
@@ -365,7 +373,7 @@ export const makeWorkspaceRecovery = Effect.fnUntraced(function* (input: Workspa
             genesis,
             epoch: yield* Effect.fromResult(Bytes.epochNumber(epoch)),
             sender: remote.sender,
-            recipient: identity.publicKey,
+            recipient: self,
           },
           pair: identity.encryption,
           frame: remote.frame,

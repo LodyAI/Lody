@@ -5,7 +5,7 @@ import { decodeRecord, LedgerError, type LedgerView } from '../internal/ledger';
 
 /**
  * The host's evidence check for one append, against the genuine `view` the
- * record extends: an admission (tag 1 or tag 4) must carry the exact evidence
+ * record extends: an admission (tag 1, 4 or 14) must carry the exact evidence
  * whose digest is its `possessionDigest`, signed by the admitted key bundle
  * over the record's own fields (tag 4 binds the approving signer's membership);
  * any other record must carry none. `bad-proof` on any mismatch;

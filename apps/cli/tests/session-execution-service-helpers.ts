@@ -842,11 +842,11 @@ const runProductionSignedTurn = async (
           context: {
             genesis: genesis.genesis,
             epoch: Result.getOrThrow(Bytes.epochNumber(0)),
-            sender: owner.publicKey,
-            recipient: machine.publicKey,
+            sender: Result.getOrThrow(Bytes.deviceId(owner.ledgerSigner.deviceId)),
+            recipient: Result.getOrThrow(Bytes.deviceId(machine.ledgerSigner.deviceId)),
           },
           key: Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(20))),
-          signer: owner,
+          signer: owner.ledgerSigner,
           ledger: () => Effect.succeed(view),
         });
         const binding = yield* makeStreamsUpdateBinding({
@@ -854,12 +854,13 @@ const runProductionSignedTurn = async (
           resource: 'doc:session-production-session',
           model: 'loro',
           writeEpoch: 'current',
-          signer: originalSigner,
+          signer: originalSigner.ledgerSigner,
           ledger: () => Effect.succeed(view),
           readEpochKey: () => Effect.fromResult(Bytes.epochKey(new Uint8Array(32).fill(20))),
         });
         const inputConfig = { prompt: 'hi', cliType: 'builtin', agentType: 'codex' };
         // The sending device signs what will run, stored in the row itself.
+        const ledgerPosition = view.length - 1;
         const intentSignature = yield* signExecutionIntent({
           kind: E2EE_INTENT_KIND.memberInput,
           genesis: genesis.genesis,
@@ -868,7 +869,9 @@ const runProductionSignedTurn = async (
           scope: sessionId,
           messageId: 'turn-user-1',
           contentDigest: Buffer.from(turnExecutionDigest({ inputConfig })!, 'hex'),
-          signer: originalSigner,
+          ledgerPosition,
+          ledgerHead: view.head,
+          signer: originalSigner.ledgerSigner,
         });
         const row = source.getList('history').insertContainer(0, new LoroMap());
         row.set('id', 'turn-user-1');
@@ -883,8 +886,10 @@ const runProductionSignedTurn = async (
             'e2eeIntent',
             encodeE2eeIntentRecord({
               kind: E2EE_INTENT_KIND.memberInput,
-              signer: originalSigner.publicKey.toBytes(),
-              signature: intentSignature.toBytes(),
+              signerDeviceId: originalSigner.deviceId,
+              ledgerPosition,
+              ledgerHead: view.head.toBytes(),
+              signature: intentSignature,
             })
           );
         source.commit();
@@ -919,7 +924,7 @@ const runProductionSignedTurn = async (
           resource: 'doc:session-production-session',
           model: 'loro',
           writeEpoch: 'current',
-          signer: machine,
+          signer: machine.ledgerSigner,
           ledger: () => Effect.succeed(view),
           readEpochKey: () => Effect.fromResult(Bytes.epochKey(new Uint8Array(32).fill(20))),
         });
@@ -966,7 +971,7 @@ const runProductionSignedTurn = async (
           revision: 1,
           previousDigest: null,
           requestId: '81'.repeat(16),
-          signer: hex(owner.publicKey.toBytes()),
+          signer: hex(owner.deviceId),
           issuedAt: Date.now(),
         };
         const leaf = yield* scopedDocumentKey(
@@ -994,7 +999,7 @@ const runProductionSignedTurn = async (
           policy: sharingPolicy,
           epoch: 0,
           documentKey: leaf,
-          signer: owner,
+          signer: owner.ledgerSigner,
           ledger: () => Effect.succeed(view),
         });
         const sharingVersion = {
@@ -1018,6 +1023,7 @@ const runProductionSignedTurn = async (
           },
           frame,
           sender: hex(owner.publicKey.toBytes()),
+          senderDeviceId: hex(owner.ledgerSigner.deviceId),
           machine: hex(machine.publicKey.toBytes()),
           sealed,
           context,
@@ -1080,7 +1086,7 @@ const runProductionSignedTurn = async (
       mailboxCall: async (method: string, input: { slot?: unknown }) => {
         if (method === 'fetch')
           return {
-            items: [{ sender: fixture.sender, frameHex: hex(fixture.frame) }],
+            items: [{ sender: fixture.senderDeviceId, frameHex: hex(fixture.frame) }],
             next: null,
           };
         if (method === 'status')
@@ -1906,6 +1912,9 @@ function registerTestTurnRuntime(
         get initializationStalled() {
           return createdHandle.isInitStalled;
         },
+        workHoldId: `turn:${sessionId}:${fields.turnId}`,
+        workHoldActive: false,
+        awaitingPermissionRequestIds: new Set<string>(),
         yieldedFinalization: Promise.resolve(),
         afterRelease: [],
         ...rest,

@@ -1,14 +1,19 @@
 import type { ClientPluginRegistry, PluginThemeTokens } from '@lody/plugin-sdk/client';
+import type { PluginThemeContribution } from '@lody/plugin-sdk/manifest';
 import type { PluginManifest } from '@lody/shared/plugins/manifest-schema';
 import { resolveVSCodeThemeSync } from '../lib/vscode-theme/vscode-theme-loader';
 import type { LodyResolvedVSCodeTheme } from '../lib/vscode-theme/vscode-theme-schemas';
 import type { StaticAssetFiles } from './client-host';
 import { pluginSafeMode } from './safe-mode';
 
-type Palette = { theme: LodyResolvedVSCodeTheme; tokens?: PluginThemeTokens };
-type Theme = NonNullable<PluginManifest['themes']>[number];
+type Palette = {
+  theme: LodyResolvedVSCodeTheme;
+  tokens?: PluginThemeTokens;
+  mountStyles(): HTMLStyleElement[];
+};
 const listeners = new Set<() => void>();
 const palettes = new Map<string, Palette>();
+let selectedStyles: HTMLStyleElement[] = [];
 let selected: Palette | undefined;
 export const getActivePluginPalette = () => selected;
 export function subscribePluginPalette(fn: () => void) {
@@ -19,6 +24,9 @@ export function subscribePluginPalette(fn: () => void) {
 }
 function select(value?: Palette) {
   if (value === selected) return;
+  const next = value?.mountStyles() ?? [];
+  for (const node of selectedStyles) node.remove();
+  selectedStyles = next;
   selected = value;
   for (const fn of listeners) fn();
 }
@@ -30,6 +38,12 @@ export function activatePluginTheme(key: Key, id: string) {
   const palette = palettes.get(themeKey(key, id));
   if (!palette || pluginSafeMode()) throw Error('Plugin theme unavailable');
   select(palette);
+}
+export function isPluginThemeActive(key: Key, id: string): boolean {
+  return selected?.theme.id === themeKey(key, id);
+}
+export function deactivatePluginTheme(key: Key, id: string) {
+  if (isPluginThemeActive(key, id)) select();
 }
 export function createPluginAppearance(
   key: Key,
@@ -57,12 +71,12 @@ export function createPluginAppearance(
     },
     { once: true }
   );
-  function addTheme(spec: Theme) {
+  function addTheme(spec: PluginThemeContribution) {
     check();
     const id = themeKey(key, spec.id);
     if (owned.has(id)) throw Error('Duplicate plugin theme');
     const seed = 'seed' in spec ? spec.seed : undefined;
-    const path = 'path' in spec ? spec.path : 'theme.json';
+    const path = spec.path ?? 'theme.json';
     const theme = resolveVSCodeThemeSync({
       id,
       label: spec.label,
@@ -91,13 +105,30 @@ export function createPluginAppearance(
             })
         : (p) => decoder.decode(files(p)),
     });
-    const palette = { theme, tokens: spec.tokens };
+    const css = (spec.styles ?? []).map((path) => decoder.decode(files(path)));
+    const palette = {
+      theme,
+      tokens: spec.tokens,
+      mountStyles() {
+        const nodes: HTMLStyleElement[] = [];
+        try {
+          for (const text of css) nodes.push(mountStyle(text));
+          return nodes;
+        } catch (error) {
+          for (const node of nodes) node.remove();
+          throw error;
+        }
+      },
+    };
     owned.set(id, palette);
     palettes.set(id, palette);
   }
   function addStyle({ id, css }: { id: string; css: string }) {
     check();
     if (styles.has(id)) throw Error('Duplicate plugin stylesheet');
+    styles.set(id, mountStyle(css));
+  }
+  function mountStyle(css: string) {
     const node = document.createElement('style');
     node.dataset.lodyPlugin = key.pluginId;
     document.head.appendChild(node);
@@ -105,7 +136,7 @@ export function createPluginAppearance(
       if (!node.sheet) throw Error('Plugin stylesheet unavailable');
       // insertRule accepts one rule, so a closing brace cannot inject an unlayered sibling.
       node.sheet.insertRule('@layer lody-plugin {' + css + '\n}');
-      styles.set(id, node);
+      return node;
     } catch (error) {
       node.remove();
       throw error;

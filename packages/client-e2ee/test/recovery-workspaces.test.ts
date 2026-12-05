@@ -214,7 +214,7 @@ it('ingests appendRecord historyPage to skip redundant history refresh, falls ba
   const recoveryDevicesA = s1.records
     .find((row) => row.id === 'A')!
     .devices.filter((d) => d.kind === 'recovery')
-    .map((d) => d.id);
+    .map((d) => d.deviceId);
   expect(s1.mailboxStatuses.length).toBeGreaterThan(0);
   expect(s1.mailboxStatuses.every((row) => recoveryDevicesA.includes(row.recipient))).toBe(true);
 

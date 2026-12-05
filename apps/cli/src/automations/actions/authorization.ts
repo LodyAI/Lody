@@ -239,6 +239,19 @@ export async function canAcceptPendingWork(
   );
 }
 
+/** PR linkage lives on the owner meta; a child Tab's events stay scoped to itself. */
+async function readPullRequestOwnerMeta(
+  manager: LoroDocumentManager,
+  sessionId: string
+): Promise<SessionMeta | undefined> {
+  const read = await readSessionMeta(manager, sessionId as SessionId);
+  if (read.status !== 'ok') return undefined;
+  if (resolveSessionPullRequests(read.meta).length > 0 || !read.meta.parentSessionId)
+    return read.meta;
+  const owner = await readSessionMeta(manager, read.meta.parentSessionId);
+  return owner.status === 'ok' ? owner.meta : read.meta;
+}
+
 export async function observeCurrentPr(
   deps: { manager: LoroDocumentManager; ledger: AutomationLedger },
   receipt: AutomationReceipt,
@@ -246,9 +259,9 @@ export async function observeCurrentPr(
 ): Promise<ConditionObservation> {
   const sessionId = receipt.event.scope.sessionId;
   if (!sessionId) return { value: 'unknown', reason: 'source_session_unlinked' };
-  const read = await readSessionMeta(deps.manager, sessionId as SessionId);
-  if (read.status !== 'ok') return { value: 'unknown', reason: 'source_session_unavailable' };
-  const linked = resolveSessionPullRequests(read.meta);
+  const meta = await readPullRequestOwnerMeta(deps.manager, sessionId);
+  if (!meta) return { value: 'unknown', reason: 'source_session_unavailable' };
+  const linked = resolveSessionPullRequests(meta);
   const repository = parseGitHubPullRequestUrl(prUrl)?.repoFullName.toLowerCase();
   const pr = linked
     .filter(
@@ -312,13 +325,11 @@ export async function evaluateAutomationCondition(
     }
     case 'session.group.settled': {
       if (typeof parameters.rootId !== 'string') throw new Error('AUTOMATION_CONDITION_INVALID');
-      const handler = receipt.rule.handler;
-      const autoDeliver = handler.kind === 'policy' && handler.policy === 'auto-deliver';
       return authority.settled(
         parameters.rootId as SessionId,
         receipt.rule.ownerUserId,
         receipt.id,
-        autoDeliver ? 'contained' : 'tree'
+        'contained'
       );
     }
     case 'session.turn.finalized': {

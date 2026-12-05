@@ -12,10 +12,74 @@ const lifecycleControlParams = z.strictObject({
   projectId: z.string().min(1).max(256).optional(),
   clientDigest: digest.optional(),
 });
+export const pluginLifecyclePhaseSchema = z.enum([
+  'disabled',
+  'pending_configuration',
+  'starting',
+  'running',
+  'draining',
+  'closing',
+  'start_failed',
+  'cleanup_failed',
+  'faulted',
+]);
+export type PluginLifecyclePhase = z.infer<typeof pluginLifecyclePhaseSchema>;
+
+export const pluginErrorStageSchema = z.enum([
+  'configuration',
+  'workflow',
+  'start',
+  'service',
+  'event',
+  'invoke',
+  'cleanup',
+  'catalog',
+]);
+export type PluginErrorStage = z.infer<typeof pluginErrorStageSchema>;
+
+export const pluginLastErrorSchema = z.strictObject({
+  stage: pluginErrorStageSchema,
+  message: z.string().max(1024),
+  code: z.string().max(128).optional(),
+  at: z.string().max(64),
+});
+export type PluginLastError = z.infer<typeof pluginLastErrorSchema>;
+
+export const pluginRestartBlockerCodeSchema = z.enum([
+  'missing_configuration',
+  'pending_work',
+  'closing',
+  'cleanup_failed',
+  'retired_cleanup_failed',
+]);
+export type PluginRestartBlockerCode = z.infer<typeof pluginRestartBlockerCodeSchema>;
+
+export const pluginRestartBlockerSchema = z.strictObject({
+  code: pluginRestartBlockerCodeSchema,
+  missingFields: z.array(z.string()).max(64).optional(),
+});
+export type PluginRestartBlocker = z.infer<typeof pluginRestartBlockerSchema>;
+
+export const pluginRecoveryActionSchema = z.enum([
+  'enable',
+  'configure',
+  'reload',
+  'disable',
+  'wait_pending_work',
+  'wait_cleanup',
+  'restart_daemon',
+]);
+export type PluginRecoveryAction = z.infer<typeof pluginRecoveryActionSchema>;
+
 export const pluginInspectionSchema = z.object({
   lifecycle: z.string(),
+  phase: pluginLifecyclePhaseSchema.optional(),
   pid: z.number().optional(),
   registrations: z.array(z.string()),
+  pendingWork: z.array(z.string()).max(64).optional(),
+  lastError: pluginLastErrorSchema.optional(),
+  restartBlocker: pluginRestartBlockerSchema.optional(),
+  recoveryActions: z.array(pluginRecoveryActionSchema).max(16).optional(),
   diagnostics: z.array(z.string()),
   logs: z.array(z.string()).max(500),
   preferences: configValues,

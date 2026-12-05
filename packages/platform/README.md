@@ -103,7 +103,7 @@ readiness are separate. Credentials and private keys never cross this port.
 `E2eeMachineSharingTransport` is an unconnected host transport interface using the
 canonical `@lody/cloud-api` DTOs. It supplies no provider or renderer capability.
 The host retains exact original frames, reconciles uncertain writes, verifies
-only the latest v3 policy with monotonic local pins and owns execution freshness before using the core
+only the latest v4 policy with monotonic local pins and owns execution freshness before using the core
 pure authorization decision. Every scope includes the ledger-qualified machine binding generation. Removal
 closes the old resource; readmission starts at revision one in a new resource,
 while atomic replacement preserves generation. Storage tombstones cannot replace

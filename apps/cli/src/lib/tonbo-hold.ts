@@ -42,6 +42,7 @@ export const noopTonboHoldHandle: TonboHoldHandle = {
 
 export interface TonboHoldManagerOptions {
   socketPath?: string;
+  holdPath?: string;
   ttlSeconds?: number;
   idleWindowMs?: number;
   renewIntervalMs?: number;
@@ -132,6 +133,7 @@ function wantsHold(state: HoldState): boolean {
 export class TonboHoldManager implements TonboHoldHandle {
   readonly isEnabled: boolean;
   readonly socketPath: string;
+  readonly holdPath: string;
   readonly ttlSeconds: number;
   readonly idleWindowMs: number;
   readonly renewIntervalMs: number;
@@ -152,6 +154,12 @@ export class TonboHoldManager implements TonboHoldHandle {
   constructor(options: TonboHoldManagerOptions = {}) {
     const env = options.env ?? process.env;
     this.socketPath = options.socketPath ?? resolveTonboHoldSocketPath(env);
+    const configuredHoldPath = options.holdPath?.trim();
+    this.holdPath = configuredHoldPath
+      ? configuredHoldPath.startsWith('/')
+        ? configuredHoldPath
+        : `/holds/${configuredHoldPath}`
+      : TONBO_HOLD_PATH;
     this.ttlSeconds =
       options.ttlSeconds !== undefined
         ? clampTtlSeconds(options.ttlSeconds)
@@ -420,7 +428,7 @@ export class TonboHoldManager implements TonboHoldHandle {
           {
             socketPath: this.socketPath,
             host: 'tonbo',
-            path: TONBO_HOLD_PATH,
+            path: this.holdPath,
             method,
             agent: false,
             headers: body
@@ -437,7 +445,7 @@ export class TonboHoldManager implements TonboHoldHandle {
             res.resume();
             const status = res.statusCode ?? 0;
             if (status >= 200 && status < 300) {
-              this.logger?.debug(`[tonbo-hold] ${method} ${TONBO_HOLD_PATH} -> ${status}`);
+              this.logger?.debug(`[tonbo-hold] ${method} ${this.holdPath} -> ${status}`);
               finish(true);
             } else {
               finish(false, `HTTP ${status}`);
@@ -464,7 +472,7 @@ export class TonboHoldManager implements TonboHoldHandle {
   }
 
   private logSocketError(method: 'PUT' | 'DELETE', detail: string): void {
-    const message = `[tonbo-hold] ${method} ${TONBO_HOLD_PATH} failed (${this.socketPath}): ${detail}`;
+    const message = `[tonbo-hold] ${method} ${this.holdPath} failed (${this.socketPath}): ${detail}`;
     if (!this.hasLoggedSocketError) {
       this.hasLoggedSocketError = true;
       this.logger?.warn(message);

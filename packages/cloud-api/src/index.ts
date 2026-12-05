@@ -76,6 +76,16 @@ import type {
   E2eeWorkspaceMemberProfilesRequest,
   E2eeWorkspaceMemberProfiles,
 } from './e2ee-workspaces';
+export {
+  E2EE_HISTORY_LEGACY_PAGE_RECORDS,
+  E2EE_HISTORY_MAX_PAGE_RECORDS,
+  E2EE_HISTORY_MAX_PAGE_BYTES,
+  E2EE_SNAPSHOT_CHUNK_MAX_BYTES,
+  E2EE_SNAPSHOT_CREDENTIAL_HEADER,
+  E2EE_SNAPSHOT_CLI_TOKEN_HEADER,
+  e2eeSnapshotManifestPath,
+  e2eeSnapshotChunkPath,
+} from './e2ee-workspaces';
 export type {
   WorkspaceAdmissionDescriptor,
   WorkspaceModeDescriptor,
@@ -147,6 +157,7 @@ export type {
 import type { ModelUsage } from 'acp-extension-core';
 import type {
   MachinePairingView,
+  ScheduleTrigger,
   WorktreeCleanupScriptConfig,
   WorktreeSetupScriptConfig,
 } from '@lody/shared';
@@ -1102,6 +1113,21 @@ export type CloudApi = {
     >;
     sleep: Action<{ workspaceId: string; lodyMachineId: string }, { machine: CloudMachineSummary }>;
     remove: Action<{ workspaceId: string; lodyMachineId: string }, { removed: true }>;
+    upsertScheduleAlarm: Mutation<
+      {
+        workspaceId: string;
+        lodyMachineId: string;
+        scheduleId: string;
+        enabled: boolean;
+        trigger: ScheduleTrigger;
+        activeFrom: number;
+      },
+      { synced: false } | { synced: true; nextWakeAt: number | null }
+    >;
+    deleteScheduleAlarm: Mutation<
+      { workspaceId: string; lodyMachineId: string; scheduleId: string },
+      { deleted: boolean }
+    >;
   };
   machines: {
     /** Account-member directory of grants only; this never grants machine execution. */

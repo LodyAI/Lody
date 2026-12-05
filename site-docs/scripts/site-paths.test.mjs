@@ -58,13 +58,17 @@ await test('compare docs are prerendered even when omitted from sidebar meta', (
   assert.equal(sidebar.includes('share-link-vs-live-handoff'), false);
 });
 
-await test('sitemap omits compatibility homes and 404 documents for all 8 locales', () => {
+await test('sitemap omits compatibility homes, 404s, nightly downloads, and changelog detail pages for all 8 locales', () => {
   for (const locale of SITE_LOCALES) {
     const prefix = localePrefix(locale);
     assert.equal(isSitemapPath(prefix || '/'), true);
     assert.equal(isSitemapPath(`${prefix}/docs`), true);
+    assert.equal(isSitemapPath(`${prefix}/download`), true);
+    assert.equal(isSitemapPath(`${prefix}/changelog`), true);
     assert.equal(isSitemapPath(`${prefix}/home`), false);
     assert.equal(isSitemapPath(`${prefix}/404`), false);
+    assert.equal(isSitemapPath(`${prefix}/download/nightly`), false);
+    assert.equal(isSitemapPath(`${prefix}/changelog/20260929-0.102.0`), false);
   }
 });
 
@@ -197,11 +201,42 @@ await test('generated sitemap index and 8 locale sitemaps use canonical director
     );
   }
 
-  const dottedReleases = allPaths.filter((p) => /^\/(?:zh\/)?changelog\/.*\./u.test(p));
+  // Changelog detail pages and nightly downloads stay prerendered for users, but are excluded from sitemaps.
+  const prerenderedPaths = collectSitePaths(packageRoot);
+  const dottedReleases = prerenderedPaths.filter((p) => /^\/(?:zh\/)?changelog\/.*\./u.test(p));
   assert.ok(dottedReleases.length > 0);
   for (const release of dottedReleases) {
-    assert.ok(seenUrls.has(`https://lody.ai${release}/`));
+    assert.equal(seenUrls.has(`https://lody.ai${release}/`), false);
   }
+  for (const locale of SITE_LOCALES) {
+    const prefix = localePrefix(locale);
+    assert.equal(seenUrls.has(`https://lody.ai${prefix}/changelog/`), true);
+    assert.equal(seenUrls.has(`https://lody.ai${prefix}/download/`), true);
+    assert.equal(seenUrls.has(`https://lody.ai${prefix}/download/nightly/`), false);
+  }
+});
+
+await test('generated docs-search.json emits canonical trailing-slash URLs for all 8 locales', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { pageHref } = await import('../lib/site-url.mjs');
+
+  execFileSync(process.execPath, [path.join(packageRoot, 'scripts/generate-docs-search.mjs')]);
+  const entries = JSON.parse(
+    readFileSync(path.join(packageRoot, 'public/docs-search.json'), 'utf8')
+  );
+  assert.ok(Array.isArray(entries) && entries.length > 0);
+
+  const localesSeen = new Set();
+  for (const entry of entries) {
+    localesSeen.add(entry.locale);
+    assert.equal(
+      entry.url,
+      pageHref(entry.url),
+      `Search entry URL must use canonical trailing slash: ${entry.url}`
+    );
+    assert.ok(entry.url.endsWith('/'), `Search entry URL must end with /: ${entry.url}`);
+  }
+  assert.deepEqual([...localesSeen].sort(), [...SITE_LOCALES].sort());
 });
 
 await test('sitemap lastmod derives from content changes and omits fabricated dates on shallow clones', async () => {

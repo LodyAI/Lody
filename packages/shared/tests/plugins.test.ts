@@ -1,6 +1,6 @@
 import { LocalMachineRpcRequestSchema } from '../src/local-machine-rpc';
 import { isE2eeFeatureMethod } from '../src/e2ee-rpc';
-import { pluginRpcResultSchema } from '../src/plugins/machine-rpc';
+import { pluginInspectionSchema, pluginRpcResultSchema } from '../src/plugins/machine-rpc';
 import { describe, it, expect } from 'vitest';
 import { pluginManifestSchema } from '../src/plugins/manifest-schema';
 const manifest = {
@@ -61,5 +61,38 @@ describe('plugin wire boundaries', () => {
       { client: 'C:\\secret' },
     ])
       expect(pluginManifestSchema.safeParse({ ...manifest, ...extra }).success).toBe(false);
+  });
+  it('accepts legacy and structured host inspection diagnostics while rejecting unknown enums', () => {
+    const legacy = {
+      lifecycle: 'Running',
+      registrations: ['query: status'],
+      diagnostics: [],
+      logs: [],
+      preferences: {},
+      configured: [],
+    };
+    expect(pluginInspectionSchema.safeParse(legacy).success).toBe(true);
+    expect(
+      pluginInspectionSchema.safeParse({
+        ...legacy,
+        lifecycle: 'Stopping',
+        phase: 'draining',
+        pendingWork: ['event: session.turn.completed'],
+        lastError: {
+          stage: 'cleanup',
+          message: 'Handle busy',
+          code: 'EBUSY',
+          at: '2026-12-05T10:00:00.000Z',
+        },
+        restartBlocker: { code: 'pending_work' },
+        recoveryActions: ['wait_pending_work', 'restart_daemon'],
+      }).success
+    ).toBe(true);
+    expect(
+      pluginInspectionSchema.safeParse({
+        ...legacy,
+        phase: 'unknown_phase',
+      }).success
+    ).toBe(false);
   });
 });

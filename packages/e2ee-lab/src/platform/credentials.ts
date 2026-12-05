@@ -289,6 +289,17 @@ export function makeLabCredentials(input: {
           })
         ),
       authenticate: (token: string) => sql(() => lookup(token)),
+      /** The deviceId the genuine current ledger admitted for a credential's transport key;
+       * key-mailbox routes name devices by deviceId (formats-v1 §13). Grants nothing. */
+      deviceIdOf: (device: Bytes.SigningPublicKey, genesis: Bytes.GenesisHash) =>
+        operations.run(
+          Effect.gen(function* () {
+            const view = yield* Effect.uninterruptible(ledger(genesis, operations.signal));
+            const active = deviceByTransportKey(view.inspectState(), device);
+            if (!view.genesis.equals(genesis) || !active) return yield* fail('unauthorized');
+            return active.deviceId;
+          })
+        ),
       /** Original bind-once synthetic token behavior. Revalidates stored identity,
        * invalidation and unchanged TTL after borrowed current-ledger lookup.
        * Binding never grants membership; each actual route still authorizes current state. */

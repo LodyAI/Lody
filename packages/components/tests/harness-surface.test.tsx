@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { initI18n } from '../src/i18n';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -443,7 +444,8 @@ describe('harness providers page: custom endpoints', () => {
     models: [],
   };
 
-  beforeEach(() => {
+  beforeEach(async () => {
+    await initI18n('en');
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     window.localStorage.clear();
     harness.reset();
@@ -489,14 +491,13 @@ describe('harness providers page: custom endpoints', () => {
     expect(container.textContent).not.toContain('Other X');
   });
 
-  it('edits the endpoint in place', async () => {
+  it('edits the endpoint in place in Chinese', async () => {
+    await initI18n('zh_CN');
     await render();
     await act(async () => {
-      button('Edit Magpie Gateway')!.click();
+      button('编辑Magpie Gateway')!.click();
     });
-    const name = container.querySelector(
-      'input[placeholder="Company gateway"]'
-    ) as HTMLInputElement;
+    const name = container.querySelector('input[placeholder="公司网关"]') as HTMLInputElement;
     expect(name.value).toBe('Magpie Gateway');
     await act(async () => {
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;

@@ -51,7 +51,7 @@ and u32be-framed records.
 
 An application ledger host handles one append in this order. (1) Parse the body with
 `parseLedgerAppend`: a `u32be` length and the exact record, then, only for an admission
-(tag 1 or tag 4), a `u32be` length and the exact possession evidence (at most 16 KiB).
+(tag 1, 4 or 14), a `u32be` length and the exact possession evidence (at most 16 KiB).
 (2) Validate signature, authority and parent against the verified history, and run
 `verifyAppendEvidence`: the evidence digest must equal the record's `possessionDigest`
 and its signatures must verify over the record's fields; any other record carries no
@@ -65,6 +65,17 @@ operations are exempt. (4) Attempt the CAS append. A refusal returns
 `self-service-rate-limited` with absolute millisecond `retryAt`. The public reference is
 Lab `control-gateway.ts` with SQLite storage; private Cloud enforcement/deployment needs
 separate verification. See [control-plane availability](../../../specs/e2ee/control-plane-availability.md).
+
+### Checkpoint snapshots
+
+Before accepting the tag 13 checkpoint at position `p = 129 * k`, build its
+snapshot with `buildSnapshotArchive(view)` on the verified view of length `p`, and
+store the manifest and chunks under `(workspaceId, stateDigest)`; the archive's
+`stateDigest` is the one the checkpoint must carry. Serve them as raw bytes through the
+streamed HTTP routes `e2eeSnapshotManifestPath` and `e2eeSnapshotChunkPath` from
+`@lody/cloud-api` (exact `Content-Length`, no `Content-Encoding`), with the read rules of the
+[checkpoint join Spec](../../../specs/e2ee/snapshot-join.md#read-authorization).
+Clients check every field against their own budget and the verified checkpoint.
 
 ## 2. Key mailbox
 
@@ -126,9 +137,10 @@ Immutable storage for a rotation's complete envelope group, keyed by
 `EpochStagedGroupKeyDto` and their `decode…`/`encode…` helpers.
 
 - **Stage**: the principal must be the record's signing device named by the
-  group. Optional tier: verify the principal's signature over
-  `epochStagingRequestSigningBytes({ operation: 'stage', workspaceId, group })`,
-  where `workspaceId` is your own workspace identifier, and run
+  group. Optional tier: check the principal's v2 device signature with
+  `verifyEpochStagingRequest({ principal, request: { operation: 'stage', workspaceId, group }, proof })`
+  (P-384 over `epochStagingRequestSigningBytes`, signer named by deviceId), where
+  `workspaceId` is your own workspace identifier, and run
   `checkEpochStageRequest({ genesis, principal, group })`. Store the group if
   absent. A retry must match every byte, otherwise refuse. Clients verify a
   staged group with `authenticateEpochStagedGroup` before using it.
@@ -152,11 +164,11 @@ writer sealed. It does not decrypt them; readers still verify the AEAD.
   current write permission, and the frame's epoch is published and not later
   than the current one. Earlier frames of an active writer stay valid after a
   rotation.
-- `admitStreamsUpdateBatch` for a `@loro-dev/streams-crdt` update batch (`loro`,
+- `admitStreamsUpdateBatchEffect` for a `@loro-dev/streams-crdt` update batch (`loro`,
   `flock`, or `roost` / `roost-update` purpose 10): framing, header 3 and every
   frame's signature and permission. The batch is accepted or rejected as a whole,
   and the unchanged original bytes are forwarded.
-- `admitStreamsSnapshot` for a `loro` or `flock` snapshot (header 4; `roost` is
+- `admitStreamsSnapshotEffect` for a `loro` or `flock` snapshot (header 4; `roost` is
   rejected): additionally, a `StreamsRecordBoundaryPort` must prove the signed
   continuation offset is a record boundary no later than the head. String
   ordering is not proof.
@@ -212,7 +224,7 @@ same internal mutation as full scope/status/revision/digest CAS, request-intent
 deduplication and original/head insertion. Action-level verification alone cannot
 fence a removal between verification and commit. Every new generation starts at
 revision 1/null parent. Within it, increment by one and reference the complete
-original ciphertext's SHA-256 digest; the frame limit remains 262287 bytes.
+original ciphertext's SHA-256 digest; the frame limit is 262319 bytes.
 
 Removal permanently closes the old generation and captures its cleanup cutoff.
 Readmission, even for the same member and machineId, has a new initial key and

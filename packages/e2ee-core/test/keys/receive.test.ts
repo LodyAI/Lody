@@ -13,7 +13,7 @@ import * as Reports from '@lody/e2ee-core/protocol';
 import type { LedgerView } from '@lody/e2ee-core/protocol';
 import type { DeviceSigner } from '@lody/e2ee-core/protocol';
 import { ContentError } from '../../src/internal/foundation/errors';
-import { envelopeFixture, recipientPair } from './fixture';
+import { envelopeFixture, recipientPair, withSignDevice } from './fixture';
 import { synthetic } from './protection-fixture';
 const ok = Result.getOrThrow,
   hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
@@ -29,7 +29,7 @@ afterEach(() => {
 const target = (f: ReturnType<typeof envelopeFixture>) => ({
   genesis: hex(f.context.genesis.toBytes()),
   epoch: 0,
-  recipient: hex(f.phone.raw),
+  recipient: hex(f.phone.deviceId.toBytes()),
 });
 const rows = (file: string) => {
   const db = new Database(file);
@@ -62,8 +62,8 @@ describe('durable finite epoch receive and original-report queue', () => {
             genesis: f.context.genesis,
             ledger: f.ledger,
           });
-          const sender = ok(host.bind(f.owner.publicKey)),
-            recipient = ok(host.bind(f.phone.publicKey));
+          const sender = ok(host.bind(f.owner.deviceId)),
+            recipient = ok(host.bind(f.phone.deviceId));
           yield* sender.put('01'.repeat(16), frame);
           let loseAck = true;
           const remote: ReceiveMailboxRemote = {
@@ -79,34 +79,33 @@ describe('durable finite epoch receive and original-report queue', () => {
                 return undefined;
               }),
           };
-          const signer: DeviceSigner = {
-            publicKey: f.phone.publicKey,
-            sign: (message) =>
-              Effect.gen(function* () {
-                // Actual fresh disk read/decrypt, not a mock-call-count ordering assertion.
-                yield* Effect.scoped(
-                  Effect.gen(function* () {
-                    const store = yield* makeSqliteProtectedEpochKeys({
-                      path: keyFile,
-                      mode: 'open',
-                      genesis: f.context.genesis,
-                      recipient: f.phone.publicKey,
-                      ledger: f.ledger,
-                      protector: native.protector,
-                    });
-                    const key = yield* store.read(0);
-                    expect(ok(commitEpochKey(f.context.genesis, 0, key))).toEqual(
-                      ok(commitEpochKey(f.context.genesis, 0, f.secret))
-                    );
-                  })
-                );
-                return yield* f.phone.signer.sign(message);
-              }).pipe(Effect.mapError(() => new ContentError({ code: 'sign-failed' }))),
-          };
+          const ledgerSigner = withSignDevice(f.phone, (domain, encoding) =>
+            Effect.gen(function* () {
+              // Actual fresh disk read/decrypt, not a mock-call-count ordering assertion.
+              yield* Effect.scoped(
+                Effect.gen(function* () {
+                  const store = yield* makeSqliteProtectedEpochKeys({
+                    path: keyFile,
+                    mode: 'open',
+                    genesis: f.context.genesis,
+                    recipient: f.phone.publicKey,
+                    ledger: f.ledger,
+                    protector: native.protector,
+                  });
+                  const key = yield* store.read(0);
+                  expect(ok(commitEpochKey(f.context.genesis, 0, key))).toEqual(
+                    ok(commitEpochKey(f.context.genesis, 0, f.secret))
+                  );
+                })
+              );
+              return yield* f.phone.ledgerSigner.signDevice(domain, encoding);
+            }).pipe(Effect.mapError(() => new ContentError({ code: 'sign-failed' })))
+          );
           const config = {
             path: journal,
             genesis: f.context.genesis,
-            signer,
+            signer: f.phone.signer,
+            ledgerSigner,
             pair,
             ledger: f.ledger,
             remote,
@@ -119,7 +118,7 @@ describe('durable finite epoch receive and original-report queue', () => {
                 mode: 'create',
                 keyStore: { path: keyFile, mode: 'create', protector: native.protector },
               });
-              const result = yield* receiver.receive(f.owner.publicKey, frame);
+              const result = yield* receiver.receive(f.owner.deviceId, frame);
               id = result.id;
               expect(result.outcome).toBe('Installed');
               expect(rows(journal)[0]!.phase).toBe('Report');
@@ -143,6 +142,9 @@ describe('durable finite epoch receive and original-report queue', () => {
                   publicKey: f.phone.publicKey,
                   sign: () => Effect.fail(new ContentError({ code: 'sign-failed' })),
                 },
+                ledgerSigner: withSignDevice(f.phone, () =>
+                  Effect.fail(new ContentError({ code: 'sign-failed' }))
+                ),
                 keyStore: { path: keyFile, mode: 'open', protector: native.protector },
               });
               expect(yield* receiver.flushReports()).toEqual({
@@ -159,7 +161,7 @@ describe('durable finite epoch receive and original-report queue', () => {
                 blocked: [],
                 next: null,
               });
-              expect((yield* receiver.receive(f.owner.publicKey, frame)).outcome).toBe('Installed');
+              expect((yield* receiver.receive(f.owner.deviceId, frame)).outcome).toBe('Installed');
             })
           );
         })
@@ -184,13 +186,14 @@ describe('durable finite epoch receive and original-report queue', () => {
             genesis: f.context.genesis,
             ledger: f.ledger,
           });
-          const sender = ok(host.bind(f.owner.publicKey)),
-            recipient = ok(host.bind(f.phone.publicKey));
+          const sender = ok(host.bind(f.owner.deviceId)),
+            recipient = ok(host.bind(f.phone.deviceId));
           yield* sender.put('02'.repeat(16), frame);
           const config = {
             path: journal,
             genesis: f.context.genesis,
             signer: f.phone.signer,
+            ledgerSigner: f.phone.ledgerSigner,
             pair,
             ledger: f.ledger,
             remote: recipient,
@@ -213,7 +216,7 @@ describe('durable finite epoch receive and original-report queue', () => {
                 },
               });
               expect(
-                Result.isFailure(yield* Effect.result(receiver.receive(f.owner.publicKey, frame)))
+                Result.isFailure(yield* Effect.result(receiver.receive(f.owner.deviceId, frame)))
               ).toBe(true);
               const task = rows(journal)[0]!;
               expect(task.phase).toBe('Install');
@@ -310,7 +313,7 @@ describe('durable finite epoch receive and original-report queue', () => {
       journal = path.join(dir, 'receive.sqlite');
     const good = await Effect.runPromise(f.prepare()),
       mutated = new Uint8Array(good);
-    mutated[mutated.length - 65] ^= 1;
+    mutated[mutated.length - 97] ^= 1;
     const frame = f.resign(mutated);
     await Effect.runPromise(
       Effect.scoped(
@@ -321,8 +324,8 @@ describe('durable finite epoch receive and original-report queue', () => {
             genesis: f.context.genesis,
             ledger: f.ledger,
           });
-          const sender = ok(host.bind(f.owner.publicKey)),
-            recipient = ok(host.bind(f.phone.publicKey));
+          const sender = ok(host.bind(f.owner.deviceId)),
+            recipient = ok(host.bind(f.phone.deviceId));
           yield* sender.put('03'.repeat(16), frame);
           yield* Effect.scoped(
             Effect.gen(function* () {
@@ -342,13 +345,14 @@ describe('durable finite epoch receive and original-report queue', () => {
             mode: 'create',
             genesis: f.context.genesis,
             signer: f.phone.signer,
+            ledgerSigner: f.phone.ledgerSigner,
             pair,
             ledger: f.ledger,
             remote: recipient,
             keyStore: { path: keyFile, mode: 'open', protector: native.protector },
           });
           expect(
-            Result.isFailure(yield* Effect.result(receiver.receive(f.owner.publicKey, frame)))
+            Result.isFailure(yield* Effect.result(receiver.receive(f.owner.deviceId, frame)))
           ).toBe(true);
           const id = rows(journal)[0]!.id;
           expect(rows(journal)[0]!.phase).toBe('Install');
@@ -377,30 +381,31 @@ describe('durable finite epoch receive and original-report queue', () => {
             genesis: f.context.genesis,
             ledger: f.ledger,
           });
-          const sender = ok(host.bind(f.owner.publicKey)),
-            recipient = ok(host.bind(f.phone.publicKey));
+          const sender = ok(host.bind(f.owner.deviceId)),
+            recipient = ok(host.bind(f.phone.deviceId));
           yield* sender.put('04'.repeat(16), frame);
           const receiver = yield* makeSqliteEpochReceiver({
             path: journal,
             mode: 'create',
             genesis: f.context.genesis,
             signer: f.phone.signer,
+            ledgerSigner: f.phone.ledgerSigner,
             pair,
             ledger: f.ledger,
             remote: recipient,
             keyStore: { path: keyFile, mode: 'create', protector: native.protector },
           });
-          const first = yield* receiver.receive(f.owner.publicKey, frame);
+          const first = yield* receiver.receive(f.owner.deviceId, frame);
           yield* receiver.flushReports();
           const lost = new Database(keyFile);
           lost.exec('DELETE FROM installed_epoch_keys');
           lost.close();
           expect(
-            Result.isFailure(yield* Effect.result(receiver.receive(f.owner.publicKey, frame)))
+            Result.isFailure(yield* Effect.result(receiver.receive(f.owner.deviceId, frame)))
           ).toBe(true);
           yield* recipient.repair(target(f), 'lost-synthetic-key');
           expect((yield* recipient.status(target(f))).status).toBe('EnvelopeStored');
-          const second = yield* receiver.receive(f.owner.publicKey, frame);
+          const second = yield* receiver.receive(f.owner.deviceId, frame);
           expect(second.id).not.toBe(first.id);
           expect(yield* receiver.flushReports()).toEqual({ processed: 1, blocked: [], next: null });
           expect((yield* recipient.status(target(f))).status).toBe('InstallationReported');
@@ -428,12 +433,13 @@ describe('durable finite epoch receive and original-report queue', () => {
               genesis: f.context.genesis,
               ledger: f.ledger,
             }),
-            owner = ok(host.bind(f.owner.publicKey));
+            owner = ok(host.bind(f.owner.deviceId));
           const receiver = yield* makeSqliteEpochReceiver({
             path: journal,
             mode: 'create',
             genesis: f.context.genesis,
             signer: f.owner.signer,
+            ledgerSigner: f.owner.ledgerSigner,
             pair,
             ledger: f.ledger,
             remote: owner,
@@ -467,9 +473,10 @@ describe('durable finite epoch receive and original-report queue', () => {
             Result.isFailure(yield* Effect.result(receiver.recordLocalInstallation(bad)))
           ).toBe(true);
           expect(yield* receiver.flushReports()).toEqual({ processed: 1, blocked: [], next: null });
-          expect((yield* owner.status({ ...target(f), recipient: hex(f.owner.raw) })).status).toBe(
-            'InstallationReported'
-          );
+          expect(
+            (yield* owner.status({ ...target(f), recipient: hex(f.owner.deviceId.toBytes()) }))
+              .status
+          ).toBe('InstallationReported');
         })
       )
     );
@@ -497,13 +504,14 @@ describe('durable finite epoch receive and original-report queue', () => {
               genesis: f.context.genesis,
               ledger: f.ledger,
             });
-            const sender = ok(host.bind(f.owner.publicKey)),
-              remote = ok(host.bind(f.phone.publicKey));
+            const sender = ok(host.bind(f.owner.deviceId)),
+              remote = ok(host.bind(f.phone.deviceId));
             yield* sender.put('ab'.repeat(16), frame);
             const config = {
               path: journal,
               genesis: f.context.genesis,
               signer: f.phone.signer,
+              ledgerSigner: f.phone.ledgerSigner,
               pair,
               ledger: f.ledger,
               remote,
@@ -516,7 +524,7 @@ describe('durable finite epoch receive and original-report queue', () => {
                   mode: 'create',
                   keyStore: { path: keyFile, mode: 'create', protector: native.protector },
                 });
-                id = (yield* receiver.receive(f.owner.publicKey, frame)).id;
+                id = (yield* receiver.receive(f.owner.deviceId, frame)).id;
               })
             );
             const disk = new Database(journal);
@@ -539,7 +547,7 @@ describe('durable finite epoch receive and original-report queue', () => {
                   keyStore: { path: keyFile, mode: 'open', protector: native.protector },
                 });
                 expect(
-                  Result.isFailure(yield* Effect.result(receiver.receive(f.owner.publicKey, frame)))
+                  Result.isFailure(yield* Effect.result(receiver.receive(f.owner.deviceId, frame)))
                 ).toBe(true);
                 expect(rows(journal)).toEqual([{ id, phase, report: null }]);
                 expect((yield* remote.status(target(f))).status).toBe('EnvelopeStored');
@@ -575,13 +583,14 @@ describe('durable finite epoch receive and original-report queue', () => {
               genesis: f.context.genesis,
               ledger,
             }),
-            sender = ok(host.bind(f.owner.publicKey)),
-            recipient = ok(host.bind(f.phone.publicKey));
+            sender = ok(host.bind(f.owner.deviceId)),
+            recipient = ok(host.bind(f.phone.deviceId));
           const receiver = yield* makeSqliteEpochReceiver({
             path: journal,
             mode: 'create',
             genesis: f.context.genesis,
             signer: f.phone.signer,
+            ledgerSigner: f.phone.ledgerSigner,
             pair,
             ledger,
             remote: recipient,
@@ -591,11 +600,11 @@ describe('durable finite epoch receive and original-report queue', () => {
           for (let index = 0; index < 16; index++) {
             frame = yield* f.prepare(ledger);
             yield* sender.put(index.toString(16).padStart(32, '0'), frame);
-            yield* receiver.receive(f.owner.publicKey, frame);
+            yield* receiver.receive(f.owner.deviceId, frame);
           }
           const originals = rows(journal).map((task) => new Uint8Array(task.report!));
           yield* recipient.repair(target(f), 'new-repair-round');
-          const current = yield* receiver.receive(f.owner.publicKey, frame!);
+          const current = yield* receiver.receive(f.owner.deviceId, frame!);
           let cursor: string | null = null,
             total = 0;
           const blocked: string[] = [];
@@ -639,14 +648,15 @@ describe('durable finite epoch receive and original-report queue', () => {
               genesis: f.context.genesis,
               ledger: f.ledger,
             }),
-            sender = ok(host.bind(f.owner.publicKey)),
-            recipient = ok(host.bind(f.phone.publicKey));
+            sender = ok(host.bind(f.owner.deviceId)),
+            recipient = ok(host.bind(f.phone.deviceId));
           yield* sender.put('05'.repeat(16), frame);
           const receiver = yield* makeSqliteEpochReceiver({
             path: path.join(dir, 'receive.sqlite'),
             mode: 'create',
             genesis: f.context.genesis,
             signer: f.phone.signer,
+            ledgerSigner: f.phone.ledgerSigner,
             pair,
             ledger: f.ledger,
             remote: recipient,
@@ -656,10 +666,10 @@ describe('durable finite epoch receive and original-report queue', () => {
               protector: native.protector,
             },
           });
-          const installed = yield* receiver.receive(f.owner.publicKey, frame);
+          const installed = yield* receiver.receive(f.owner.deviceId, frame);
           f.append([5, f.owner.deviceId.toBytes()]);
           expect(
-            Result.isFailure(yield* Effect.result(receiver.receive(f.owner.publicKey, frame)))
+            Result.isFailure(yield* Effect.result(receiver.receive(f.owner.deviceId, frame)))
           ).toBe(true);
           expect(yield* receiver.flushReports()).toEqual({ processed: 1, blocked: [], next: null });
           expect(yield* receiver.results()).toEqual([{ id: installed.id, outcome: 'Reported' }]);
@@ -684,14 +694,15 @@ describe('durable finite epoch receive and original-report queue', () => {
               genesis: f.context.genesis,
               ledger: f.ledger,
             }),
-            sender = ok(host.bind(f.owner.publicKey)),
-            recipient = ok(host.bind(f.phone.publicKey));
+            sender = ok(host.bind(f.owner.deviceId)),
+            recipient = ok(host.bind(f.phone.deviceId));
           yield* sender.put('06'.repeat(16), frame);
           const receiver = yield* makeSqliteEpochReceiver({
             path: journal,
             mode: 'create',
             genesis: f.context.genesis,
             signer: f.phone.signer,
+            ledgerSigner: f.phone.ledgerSigner,
             pair,
             ledger: f.ledger,
             remote: recipient,
@@ -701,14 +712,14 @@ describe('durable finite epoch receive and original-report queue', () => {
               protector: native.protector,
             },
           });
-          const installed = yield* receiver.receive(f.owner.publicKey, frame),
+          const installed = yield* receiver.receive(f.owner.deviceId, frame),
             original = new Uint8Array(rows(journal)[0]!.report!);
           f.append([5, f.phone.deviceId.toBytes()]);
           expect(yield* receiver.flushReports()).toEqual({ processed: 1, blocked: [], next: null });
           expect(yield* receiver.results()).toEqual([{ id: installed.id, outcome: 'Revoked' }]);
           expect(new Uint8Array(rows(journal)[0]!.report!)).toEqual(original);
           expect(
-            Result.isFailure(yield* Effect.result(receiver.receive(f.owner.publicKey, frame)))
+            Result.isFailure(yield* Effect.result(receiver.receive(f.owner.deviceId, frame)))
           ).toBe(true);
           expect(yield* receiver.flushReports()).toEqual({ processed: 0, blocked: [], next: null });
         })
@@ -731,27 +742,26 @@ describe('durable finite epoch receive and original-report queue', () => {
               genesis: f.context.genesis,
               ledger: f.ledger,
             }),
-            sender = ok(host.bind(f.owner.publicKey)),
-            recipient = ok(host.bind(f.phone.publicKey));
+            sender = ok(host.bind(f.owner.deviceId)),
+            recipient = ok(host.bind(f.phone.deviceId));
           yield* sender.put('07'.repeat(16), frame);
           const entered = yield* Deferred.make<void>(),
             release = yield* Deferred.make<void>(),
             scope = yield* Effect.acquireRelease(Scope.make(), (child) =>
               Scope.close(child, Exit.void)
             );
-          const signer: DeviceSigner = {
-            publicKey: f.phone.publicKey,
-            sign: (message) =>
-              Deferred.succeed(entered, undefined).pipe(
-                Effect.andThen(Deferred.await(release)),
-                Effect.andThen(f.phone.signer.sign(message))
-              ),
-          };
+          const ledgerSigner = withSignDevice(f.phone, (domain, encoding) =>
+            Deferred.succeed(entered, undefined).pipe(
+              Effect.andThen(Deferred.await(release)),
+              Effect.andThen(f.phone.ledgerSigner.signDevice(domain, encoding))
+            )
+          );
           const receiver = yield* makeSqliteEpochReceiver({
             path: journal,
             mode: 'create',
             genesis: f.context.genesis,
-            signer,
+            signer: f.phone.signer,
+            ledgerSigner,
             pair,
             ledger: f.ledger,
             remote: recipient,
@@ -762,7 +772,7 @@ describe('durable finite epoch receive and original-report queue', () => {
             },
           }).pipe(Effect.provideService(Scope.Scope, scope));
           const callerFrame = new Uint8Array(frame),
-            worker = yield* Effect.forkChild(receiver.receive(f.owner.publicKey, callerFrame));
+            worker = yield* Effect.forkChild(receiver.receive(f.owner.deviceId, callerFrame));
           yield* Deferred.await(entered);
           callerFrame.fill(0);
           expect(rows(journal)[0]!.phase).toBe('Install');
@@ -792,8 +802,8 @@ describe('durable finite epoch receive and original-report queue', () => {
               genesis: f.context.genesis,
               ledger: f.ledger,
             }),
-            sender = ok(host.bind(f.owner.publicKey)),
-            recipient = ok(host.bind(f.phone.publicKey));
+            sender = ok(host.bind(f.owner.deviceId)),
+            recipient = ok(host.bind(f.phone.deviceId));
           yield* sender.put('08'.repeat(16), frame);
           const entered = yield* Deferred.make<void>(),
             release = yield* Deferred.make<void>();
@@ -808,6 +818,7 @@ describe('durable finite epoch receive and original-report queue', () => {
               return yield* f.ledger();
             });
           const signer = { publicKey: f.phone.publicKey, sign: f.phone.signer.sign },
+            ledgerSigner = withSignDevice(f.phone, f.phone.ledgerSigner.signDevice),
             mutablePair = { ...pair },
             remote = { status: recipient.status, report: recipient.report };
           const config = {
@@ -815,6 +826,7 @@ describe('durable finite epoch receive and original-report queue', () => {
             mode: 'create' as const,
             genesis: f.context.genesis,
             signer,
+            ledgerSigner,
             pair: mutablePair,
             ledger: lookup,
             remote,
@@ -826,11 +838,12 @@ describe('durable finite epoch receive and original-report queue', () => {
           };
           const receiver = yield* makeSqliteEpochReceiver(config),
             callerFrame = new Uint8Array(frame),
-            worker = yield* Effect.forkChild(receiver.receive(f.owner.publicKey, callerFrame));
+            worker = yield* Effect.forkChild(receiver.receive(f.owner.deviceId, callerFrame));
           yield* Deferred.await(entered);
           callerFrame.fill(0);
           signer.publicKey = f.owner.publicKey;
           signer.sign = () => Effect.fail(new ContentError({ code: 'sign-failed' }));
+          ledgerSigner.signDevice = () => Effect.fail(new ContentError({ code: 'sign-failed' }));
           mutablePair.privateKey = pair.publicKey;
           config.ledger = () => Effect.fail(new ContentError({ code: 'sign-failed' }));
           remote.report = () => Effect.fail(new ContentError({ code: 'sign-failed' }));
@@ -859,8 +872,8 @@ describe('durable finite epoch receive and original-report queue', () => {
               genesis: f.context.genesis,
               ledger: f.ledger,
             }),
-            sender = ok(host.bind(f.owner.publicKey)),
-            recipient = ok(host.bind(f.phone.publicKey));
+            sender = ok(host.bind(f.owner.deviceId)),
+            recipient = ok(host.bind(f.phone.deviceId));
           yield* sender.put('09'.repeat(16), frame);
           let id = '';
           yield* Effect.scoped(
@@ -870,12 +883,13 @@ describe('durable finite epoch receive and original-report queue', () => {
                 mode: 'create',
                 genesis: f.context.genesis,
                 signer: f.phone.signer,
+                ledgerSigner: f.phone.ledgerSigner,
                 pair,
                 ledger: f.ledger,
                 remote: recipient,
                 keyStore: { path: keys, mode: 'create', protector: native.protector },
               });
-              id = (yield* receiver.receive(f.owner.publicKey, frame)).id;
+              id = (yield* receiver.receive(f.owner.deviceId, frame)).id;
             })
           );
           const original = new Uint8Array(rows(journal)[0]!.report!);

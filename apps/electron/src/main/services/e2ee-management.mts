@@ -11,7 +11,12 @@ import {
   VerifiedLedger,
   WorkspaceControl
 } from '@lody/e2ee-core'
-import { Bytes, decodeRecord, type LedgerCommand } from '@lody/e2ee-core/protocol'
+import {
+  Bytes,
+  decodeRecord,
+  isEpochPublication,
+  type LedgerCommand
+} from '@lody/e2ee-core/protocol'
 import {
   BackendError,
   EpochCandidateStore,
@@ -38,9 +43,12 @@ import { E2eeStagingCapacityError } from './e2ee-cloud-client.mjs'
 export type DesktopE2eeManagementCommand =
   | { type: 'rotate' }
   | { type: 'revoke'; target: string; confirmedRecoveryOnly?: boolean }
+  | { type: 'revokeAndRotate'; target: string }
   | { type: 'removeMember'; membershipId: string }
   | { type: 'setRole'; membershipId: string; role: 'admin' | 'member' | 'guest' }
   | { type: 'transferOwner'; membershipId: string }
+  /** Tag 16: retire an active cloud machine (cloudDeviceId hex) and publish the next epoch. */
+  | { type: 'revokeCloudMachine'; target: string }
 
 export type DesktopE2eeManagementRemote = {
   log: LedgerLog['Service'] & {
@@ -274,7 +282,10 @@ export const makeDesktopE2eeManagement = Effect.fnUntraced(function* (input: {
   const publisher = Context.get(services, EpochPublisher),
     control = Context.get(services, WorkspaceControl)
   const journal = Context.get(services, LedgerSubmission)
-  const finishRotation = Effect.fnUntraced(function* (start: boolean) {
+  const finishRotation = Effect.fnUntraced(function* (
+    start: boolean,
+    revoking?: { readonly kind: 'device' | 'cloud'; readonly id: Bytes.DeviceId }
+  ) {
     // Reception can repair a previously committed candidate before installation/ACK retry.
     yield* refreshIfNeeded
     if (start) {
@@ -293,7 +304,13 @@ export const makeDesktopE2eeManagement = Effect.fnUntraced(function* (input: {
       yield* invalidateTurnSync
       yield* Effect.result(input.ports.receive())
     }
-    let result = yield* start ? publisher.publish() : publisher.resume()
+    let result = yield* start
+      ? revoking?.kind === 'device'
+        ? publisher.publishRevokingDevice(revoking.id)
+        : revoking?.kind === 'cloud'
+          ? publisher.publishRevokingCloudMachine(revoking.id)
+          : publisher.publish()
+      : publisher.resume()
     if (!result) return null
     yield* refreshIfNeeded
     // A lost CAS leaves this device's staged envelope group behind. Core deletes it
@@ -309,13 +326,16 @@ export const makeDesktopE2eeManagement = Effect.fnUntraced(function* (input: {
     const entry = yield* journal.pending()
     if (entry.record) {
       const parsed = yield* Effect.fromResult(decodeRecord(entry.record))
-      if (
-        parsed.body.type === 'ordinary' &&
-        (parsed.body.operation.type === 'publishEpoch' ||
-          parsed.body.operation.type === 'removeMemberAndPublishEpoch')
-      ) {
+      if (parsed.body.type === 'ordinary' && isEpochPublication(parsed.body.operation)) {
         const outcome = yield* finishRotation(false)
-        if (command.type === 'rotate' || outcome === 'Conflict') return outcome
+        if (
+          command.type === 'rotate' ||
+          outcome === 'Conflict' ||
+          (command.type === 'revokeCloudMachine' &&
+            parsed.body.operation.type === 'revokeCloudMachineAndPublishEpoch' &&
+            Buffer.from(parsed.body.operation.target.toBytes()).toString('hex') === command.target)
+        )
+          return outcome
       } else {
         const result = yield* control.resume()
         if (result) {
@@ -359,6 +379,30 @@ export const makeDesktopE2eeManagement = Effect.fnUntraced(function* (input: {
       const current = yield* input.verified.current()
       if (!current.inspectState().epoch.rotationRequired) return 'Committed'
       return yield* finishRotation(true)
+    }
+    if (command.type === 'revokeAndRotate') {
+      yield* Effect.fromResult(
+        Bytes.signingPublicKey(new Uint8Array(Buffer.from(command.target, 'hex')))
+      )
+      const state = (yield* input.verified.current()).inspectState()
+      const entry = deviceByTransportKey(state, command.target)
+      if (entry) return yield* finishRotation(true, { kind: 'device', id: entry.deviceId })
+      return state.epoch.rotationRequired ? yield* finishRotation(true) : 'Committed'
+    }
+    if (command.type === 'revokeCloudMachine') {
+      const target = yield* Effect.fromResult(
+        Bytes.deviceId(new Uint8Array(Buffer.from(command.target, 'hex')))
+      )
+      const active = () =>
+        Effect.map(input.verified.current(), (view) =>
+          view.inspectState().cloudMachines.has(command.target as never)
+        )
+      if (yield* Context.get(input.stores, EpochCandidateStore).active()) {
+        const outcome = yield* finishRotation(false)
+        if (outcome === 'Conflict' || !(yield* active())) return outcome ?? 'Committed'
+      }
+      if (!(yield* active())) return 'Committed'
+      return yield* finishRotation(true, { kind: 'cloud', id: target })
     }
     // Only rotate recovers an uncommitted candidate. Every independent command
     // still reconciles a pending CAS above using its exact signed original.

@@ -60,9 +60,9 @@ const NO_INVITATION_DIGEST = new Uint8Array(32);
 const NO_INVITATION = new Uint8Array([0]);
 const isHistoryRow = (digest: Uint8Array) => digest.every((byte) => byte === 0);
 const WORKSPACE_CONCURRENCY = 4;
-/** The new device's Ed25519 transport key, from the row's evidence (validated on decode). */
-const rowTransportKey = (row: PairingRequestRow): Uint8Array =>
-  Result.getOrThrow(evidenceKeyBundle(row.possessionEvidence)).transportPublicKey;
+/** The new device's deviceId, from the row's evidence (validated on decode); key delivery names it. */
+const rowDeviceId = (row: PairingRequestRow): Uint8Array =>
+  deviceIdOf(Result.getOrThrow(evidenceKeyBundle(row.possessionEvidence)));
 /**
  * The approver journal key of a row: its deviceId followed by its `possessionDigest`.
  * Evidence signatures are randomized, so a later request for the same keys carries new
@@ -214,6 +214,7 @@ export interface AccountPairingApproverWorkspace {
   readonly batch?: AccountPairingApproverBatch;
   /** Retains and authenticates the original envelope locally, without network. */
   prepareDelivery?(
+    /** The new device's deviceId. */
     recipient: Uint8Array,
     requestId: string
   ): Effect.Effect<{ id: string; frameHex: string } | null, unknown>;
@@ -254,8 +255,8 @@ export interface AccountPairingApproverWorkspace {
    * after a retry backoff); the approval waits on it, bounded, before publishing, so the
    * new device's first activation finds its key. Waiting never interrupts the delivery. */
   deliverKeys?(
-    /** The new device's Ed25519 transport key, which envelopes still name until phase 4. */
-    signingPublicKey: Uint8Array,
+    /** The new device's deviceId, which envelopes name (formats-v1 §13). */
+    deviceId: Uint8Array,
     requestId: string
   ): Effect.Effect<Effect.Effect<void, never> | void, unknown>;
 }
@@ -1272,10 +1273,7 @@ export function makeAccountPairing(input: {
             for (const { workspace, row, journaled } of committed) {
               if (inlineRelay && workspace.prepareDelivery) {
                 const prepared = yield* Effect.result(
-                  workspace.prepareDelivery(
-                    new Uint8Array(rowTransportKey(row)),
-                    journaled.request_id
-                  )
+                  workspace.prepareDelivery(new Uint8Array(rowDeviceId(row)), journaled.request_id)
                 );
                 if (Result.isSuccess(prepared) && prepared.success) {
                   preparedDeliveries.set(workspace.workspaceId, prepared.success);
@@ -1286,7 +1284,7 @@ export function makeAccountPairing(input: {
               }
               if (!workspace.deliverKeys) continue;
               const scheduled = yield* Effect.result(
-                workspace.deliverKeys(new Uint8Array(rowTransportKey(row)), journaled.request_id)
+                workspace.deliverKeys(new Uint8Array(rowDeviceId(row)), journaled.request_id)
               );
               if (Result.isFailure(scheduled))
                 rememberDesktopE2eeFailure('account-pairing-key-delivery', scheduled.failure);
@@ -1404,17 +1402,11 @@ export function makeAccountPairing(input: {
                   if (delivered.has(item.workspace.workspaceId)) {
                     if (item.workspace.delivered)
                       yield* Effect.result(
-                        item.workspace.delivered(
-                          rowTransportKey(item.row),
-                          item.journaled.request_id
-                        )
+                        item.workspace.delivered(rowDeviceId(item.row), item.journaled.request_id)
                       );
                   } else if (item.workspace.deliverKeys)
                     yield* Effect.result(
-                      item.workspace.deliverKeys(
-                        rowTransportKey(item.row),
-                        item.journaled.request_id
-                      )
+                      item.workspace.deliverKeys(rowDeviceId(item.row), item.journaled.request_id)
                     );
                 }
               }

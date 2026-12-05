@@ -780,7 +780,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
         model,
         // A cached provider selection cannot authorize new writes at an old epoch.
         writeEpoch: 'current',
-        signer: options.device,
+        signer: options.device.ledgerSigner,
         ledger: () =>
           verified
             .current()
@@ -793,22 +793,37 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
             ),
         readEpochKey: (epoch) => history.read(epoch),
       }).pipe(Effect.provideService(VerifiedLedger, verified)),
-    /** This device's execution intent signature (owner decision 2026-11-10). */
+    /** This device's execution intent v2 signature and verified ledger claim (formats-v1 §14). */
     signExecutionIntent: (request: E2eeIntentSigningRequest) =>
       guard().pipe(
-        // No outbound intent while halted (formats-v1 §4.5); the signature itself reads no ledger.
         Effect.andThen(verified.upgradeRequired()),
         Effect.flatMap((stop) =>
           stop === null ? Effect.void : Effect.fail(failure('upgrade-required'))
         ),
-        Effect.andThen(signExecutionIntent({ ...request, genesis, signer: options.device })),
-        Effect.map((signature) => signature.toBytes())
+        Effect.andThen(verified.current()),
+        Effect.flatMap((view) => {
+          const ledgerPosition = view.length - 1;
+          return signExecutionIntent({
+            ...request,
+            genesis,
+            ledgerPosition,
+            ledgerHead: view.head,
+            signer: options.device.ledgerSigner,
+          }).pipe(
+            Effect.map((signature) => ({
+              signerDeviceId: options.device.deviceId,
+              ledgerPosition,
+              ledgerHead: view.head.toBytes(),
+              signature,
+            }))
+          );
+        })
       ),
     realtimeBinding: (resource: string) =>
       makeRealtimeContentBinding({
         genesis,
         resource,
-        signer: options.device,
+        signer: options.device.ledgerSigner,
         ledger: () => guard().pipe(Effect.andThen(verified.current())),
         readEpochKey: (epoch) => history.read(epoch),
       }),
@@ -832,7 +847,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
                   .pipe(Effect.catch(() => Effect.succeed(null)));
                 if (
                   group?.envelopes.some(
-                    (row) => row.recipient === hex(options.device.publicKey.toBytes())
+                    (row) => row.recipient === hex(options.device.ledgerSigner.deviceId)
                   )
                 )
                   yield* receiver.receiveStagedGroup(group);

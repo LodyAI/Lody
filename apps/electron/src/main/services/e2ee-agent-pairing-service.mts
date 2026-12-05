@@ -1,5 +1,5 @@
 import { Cause, Data, Effect, Exit, Result } from 'effect'
-import { decodeRecord, evidenceKeyBundle } from '@lody/e2ee-core/protocol'
+import { decodeRecord, deviceIdOf, evidenceKeyBundle } from '@lody/e2ee-core/protocol'
 import { LocalE2eeRecoveryFailureSchema } from '@lody/shared/e2ee-local-pairing'
 import { normalizeHttpsOrigin } from '@lody/shared/e2ee-remote-pairing'
 import type { E2eeRefreshOptions } from '@lody/platform'
@@ -52,15 +52,13 @@ class AgentPairingPublicError extends Data.TaggedError('AgentPairingPublicError'
 }> {}
 const publicError = (code: string, diagnostic?: unknown) =>
   new AgentPairingPublicError(diagnostic === undefined ? { code } : { code, diagnostic })
-/** The machine's Ed25519 transport key, read from the key bundle its evidence names. */
-function machineTransport(material: { possessionEvidenceHex: string } | null | undefined) {
+/** The machine's deviceId hex (the key-delivery recipient), from the key bundle its evidence names. */
+function machineDeviceId(material: { possessionEvidenceHex: string } | null | undefined) {
   if (!material) return null
   const bundle = evidenceKeyBundle(
     new Uint8Array(Buffer.from(material.possessionEvidenceHex, 'hex'))
   )
-  return Result.isSuccess(bundle)
-    ? Buffer.from(bundle.success.transportPublicKey).toString('hex')
-    : null
+  return Result.isSuccess(bundle) ? Buffer.from(deviceIdOf(bundle.success)).toString('hex') : null
 }
 /** Public code for a failed local prepare: a typed recovery code, a pending agent, or
  * unavailable. */
@@ -227,8 +225,8 @@ export function makeDesktopAgentPairing(ports: DesktopAgentPairingPorts) {
       yield* promised(() =>
         ports.refresh(workspaceId, {
           keyMode: holdsKey ? 'distribute' : 'full',
-          ...(machineTransport(current.material)
-            ? { recipients: [machineTransport(current.material)!] }
+          ...(machineDeviceId(current.material)
+            ? { recipients: [machineDeviceId(current.material)!] }
             : {})
         })
       )
@@ -359,7 +357,7 @@ export function makeDesktopAgentPairing(ports: DesktopAgentPairingPorts) {
           decoded.success.body.operation.type === 'admitDevice'
         ) {
           admittedRecipients = [
-            Buffer.from(decoded.success.body.operation.keyBundle.transportPublicKey).toString('hex')
+            Buffer.from(deviceIdOf(decoded.success.body.operation.keyBundle)).toString('hex')
           ]
         }
         const cloud = yield* cloudOf(pending.accountId)

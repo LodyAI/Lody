@@ -291,14 +291,17 @@ function setupOpenContentHarness(prefix: string, workspaceId: string, pairingSee
                       context: {
                         genesis: binding.genesis,
                         epoch: Result.getOrThrow(Bytes.epochNumber(0)),
-                        sender: f.owner.publicKey,
-                        recipient: binding.device,
+                        sender: f.owner.deviceId,
+                        recipient: binding.deviceId,
                       },
                       key: f.secret,
-                      signer: f.owner.signer,
+                      signer: f.owner.ledgerSigner,
                       ledger: () => Effect.succeed(current),
                     });
-                    return { items: [{ sender: hex(f.owner.raw), frame }], next: null };
+                    return {
+                      items: [{ sender: hex(f.owner.deviceId.toBytes()), frame }],
+                      next: null,
+                    };
                   }).pipe(Effect.orDie),
                 status: (slot) =>
                   Effect.succeed({
@@ -311,7 +314,7 @@ function setupOpenContentHarness(prefix: string, workspaceId: string, pairingSee
                     authenticateInstallationReport({
                       view: view(),
                       genesis: binding.genesis,
-                      authenticatedRecipient: binding.device,
+                      authenticatedRecipient: binding.deviceId,
                       report,
                     })
                   ).pipe(Effect.asVoid, Effect.orDie),

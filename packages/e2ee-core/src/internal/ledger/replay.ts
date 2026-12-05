@@ -51,6 +51,7 @@ import {
   INITIAL_CAPABILITIES,
   hashRecordBody,
   CHECKPOINT_INTERVAL,
+  isEpochPublication,
 } from './records';
 
 /** A ledger tip (head at a length), independently obtained as an expected endpoint. Not a tag 13 checkpoint, nor proof of global freshness. */
@@ -203,12 +204,7 @@ function replay(
             return yield* fail('state-digest-mismatch');
         }
         yield* applyAuthorizedOrdinary(state, body);
-        if (
-          body.operation.type === 'abandonEpoch' ||
-          body.operation.type === 'publishEpoch' ||
-          body.operation.type === 'removeMemberAndPublishEpoch' ||
-          body.operation.type === 'revokeDeviceAndPublishEpoch'
-        )
+        if (isEpochPublication(body.operation))
           state.epochPublications = HashMap.set(
             state.epochPublications ?? HashMap.empty(),
             body.operation.epoch,
@@ -789,6 +785,38 @@ export function historicalDeviceIdentity(
       memberInstance: record.membershipId,
     })
   );
+}
+
+/**
+ * The registered 97-byte device P-384 signing key of a device this view ever admitted,
+ * by deviceId (current or historical), for verifying its device signatures (formats-v1 §11.2).
+ * Grants nothing; `unauthorized` when the view never admitted the device.
+ */
+export function historicalDeviceSigningKey(
+  view: LedgerView,
+  deviceId: import('../foundation/bytes').DeviceId
+): Result.Result<Uint8Array<ArrayBuffer>, LedgerError> {
+  const state = states.get(view);
+  if (!state) return fail('unauthorized');
+  const record = stateGet(state.deviceHistory, keyId(deviceId.toBytes()));
+  return record ? Result.succeed(new Uint8Array(record.signingPublicKey)) : fail('unauthorized');
+}
+/** {@link contentPermissions} of the current device with this deviceId. */
+export function deviceContentPermissions(
+  view: LedgerView,
+  deviceId: import('../foundation/bytes').DeviceId
+): Result.Result<ContentPermissions, LedgerError> {
+  const state = states.get(view);
+  if (!state) return fail('unauthorized');
+  const active = activeDevice(state, keyId(deviceId.toBytes()));
+  const member = active && stateGet(state.members, keyId(active.membershipId.toBytes()));
+  const mayWriteDocument = !!(
+    active &&
+    CONTENT_WRITER_KINDS.has(active.kind) &&
+    member &&
+    member.role !== 'guest'
+  );
+  return Result.succeed(Object.freeze({ mayWriteDocument, maySealNewContent: mayWriteDocument }));
 }
 
 /**

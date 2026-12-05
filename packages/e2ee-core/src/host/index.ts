@@ -18,9 +18,12 @@
  *   `@lody/e2ee-core/adapters/node-sqlite`.
  *
  * - Documents: {@link admitDocument} before storing a sealed frame, and
- *   {@link admitStreamsUpdateBatch} / {@link admitStreamsSnapshot} for
+ *   {@link admitStreamsUpdateBatchEffect} / {@link admitStreamsSnapshotEffect} for
  *   `@loro-dev/streams-crdt` batches and snapshots (with a
  *   {@link StreamsRecordBoundaryPort} proving snapshot offsets).
+ *
+ * - Checkpoint snapshots: {@link buildSnapshotArchive} builds and chunks the v7
+ *   snapshot the host stores, by `stateDigest`, before it accepts a tag 13 checkpoint.
  *
  * - Recovery vaults ({@link RecoveryVaultStore}): DTO schemas and
  *   `encode…`/`decode…` helpers in `recovery-vault.ts`.
@@ -54,12 +57,11 @@ export {
 export { authenticateEpochEnvelope } from '../internal/keys/envelope';
 export type { KeyMailboxStatus } from '../services/keys';
 export type { EpochStagingStore, KeyMailbox } from '../services/keys';
+export { buildSnapshotArchive, type SnapshotArchive } from '../internal/ledger/snapshot-archive';
 export { admitDocument } from '../internal/content';
 export { admitMachineSharingFrame } from '../internal/machine-sharing';
 export {
-  admitStreamsSnapshot,
   admitStreamsSnapshotEffect,
-  admitStreamsUpdateBatch,
   admitStreamsUpdateBatchEffect,
   authenticateStreamsSnapshotEffect,
 } from '../internal/content/streams';

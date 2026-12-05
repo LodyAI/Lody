@@ -261,7 +261,16 @@ import {
   useAutoWakeCloudMachineOnIntent,
   useEnsureCloudMachineAwake,
 } from '@/hooks/use-ensure-cloud-machine-awake';
-import { isReadyCloudMachineLifecycle } from '@/lib/cloud-machines';
+import {
+  CloudMachineScheduleAlarmError,
+  useCloudMachineScheduleAlarms,
+} from '@/hooks/use-cloud-machine-schedule-alarms';
+import {
+  buildCloudMachineDisplayInfo,
+  canMachineRunScheduledMessages,
+  canUserRunScheduleOnMachine,
+  isHostedCloudMachineTarget,
+} from '@/lib/cloud-machines';
 import { useDelayedFlag } from '@/hooks/use-delayed-flag';
 import { resolveSessionStatusStripState } from './session-status-strip';
 import { isSyncingRoomSyncState } from '@/lib/room-sync-state';
@@ -282,6 +291,7 @@ import SessionChatStream, {
   type GoalCommand,
   type MessageFileDiffEntriesByTurn,
   type SessionChatStreamHandle,
+  type UnreadEntryAnchor,
   type UserMessageEditMentionContext,
   type UserMessageEditSubmission,
 } from '../ai-gui';
@@ -483,6 +493,7 @@ import {
 import {
   getEffectiveSessionLastMessageAt,
   resolveManualUnreadLatch,
+  sessionHasUnreadMessages,
   shouldAcknowledgeSessionFailure,
   shouldMarkSessionRead,
   type ReadReceiptSnapshot,
@@ -3241,13 +3252,21 @@ export const SessionChatInterface = memo(
     const { machinesById: cloudMachinesById, wakingMachineIds: wakingCloudMachineIds } =
       useWorkspaceCloudMachines();
     const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
+    const { syncUpsertScheduleAlarm } = useCloudMachineScheduleAlarms();
     const sessionCloudMachine = cloudMachinesById.get(session.machineId);
-    const isSessionCloudMachineWaking = Boolean(
-      sessionCloudMachine &&
-      isReadyCloudMachineLifecycle(sessionCloudMachine.lifecycleState) &&
-      !realOnlineMachineIds.has(session.machineId) &&
-      (wakingCloudMachineIds.has(session.machineId) || sessionCloudMachine.powerState === 'waking')
-    );
+    const sessionCloudDisplay = sessionCloudMachine
+      ? buildCloudMachineDisplayInfo({
+          cloudMachine: sessionCloudMachine,
+          isRealOnline: realOnlineMachineIds.has(session.machineId),
+          isWaking: wakingCloudMachineIds.has(session.machineId),
+        })
+      : null;
+    const isSessionCloudMachineWaking =
+      sessionCloudDisplay?.displayState === 'waking' ||
+      sessionCloudDisplay?.displayState === 'updating_spec';
+    const isSessionCloudMachineSleeping =
+      sessionCloudDisplay?.displayState === 'asleep' ||
+      sessionCloudDisplay?.displayState === 'stopping';
 
     useAutoWakeCloudMachineOnIntent({
       intentKey: `${session.id}:${session.machineId}`,
@@ -3811,6 +3830,7 @@ export const SessionChatInterface = memo(
           machineRemoved: isMachineRemoved,
           machineOnlineStatus: sessionMachineOnlineStatus,
           cloudMachineWaking: isSessionCloudMachineWaking,
+          cloudMachineSleeping: isSessionCloudMachineSleeping,
           machineName: sessionMachine?.name ?? null,
         }),
       [
@@ -3818,6 +3838,7 @@ export const SessionChatInterface = memo(
         presenceAvailable,
         isMachineRemoved,
         sessionMachineOnlineStatus,
+        isSessionCloudMachineSleeping,
         isSessionCloudMachineWaking,
         sessionMachine?.name,
       ]
@@ -5323,6 +5344,47 @@ export const SessionChatInterface = memo(
     const historyLive = useHistoryLiveWindow(
       resolveHistoryLiveSync(sessionDocSyncState, browserOnline)
     );
+    const streamSurfaceVisible = isVisible && !preparingWindow && !hideMessageArea;
+    const [unreadEntryState, setUnreadEntryState] = useState<{
+      sessionId: SessionId;
+      wasVisible: boolean;
+      token: number;
+      active: boolean;
+    }>(() => ({
+      sessionId: session.id,
+      wasVisible: streamSurfaceVisible,
+      token: streamSurfaceVisible ? 1 : 0,
+      active: streamSurfaceVisible && sessionHasUnreadMessages(session),
+    }));
+    if (
+      unreadEntryState.sessionId !== session.id ||
+      unreadEntryState.wasVisible !== streamSurfaceVisible
+    ) {
+      const becameVisible =
+        streamSurfaceVisible &&
+        (unreadEntryState.sessionId !== session.id || !unreadEntryState.wasVisible);
+      setUnreadEntryState({
+        sessionId: session.id,
+        wasVisible: streamSurfaceVisible,
+        token: becameVisible ? unreadEntryState.token + 1 : unreadEntryState.token,
+        active: becameVisible
+          ? sessionHasUnreadMessages(session)
+          : unreadEntryState.sessionId === session.id
+            ? unreadEntryState.active
+            : false,
+      });
+    }
+    const unreadEntry = useMemo<UnreadEntryAnchor | null>(
+      () =>
+        unreadEntryState.active && unreadEntryState.token > 0
+          ? {
+              token: unreadEntryState.token,
+              active: true,
+              synced: historyLive.sync === 'live',
+            }
+          : null,
+      [historyLive.sync, unreadEntryState.active, unreadEntryState.token]
+    );
 
     /**
      * A direct send holds its message at the top of the viewport while the
@@ -6725,58 +6787,145 @@ export const SessionChatInterface = memo(
         setScheduledTimeEdit(null);
         const definition = document.definition;
         try {
-          await saveScheduledMessage({
-            runtime,
-            actorId: currentUser.id,
-            scheduleId: item.scheduleId,
-            activationId: uuidv4(),
-            activityId: uuidv4(),
-            create: false,
-            draft: {
-              title: definition.title,
-              machineId: definition.machineId,
-              agent: definition.agent,
-              destination: definition.destination,
-              misfirePolicy: definition.misfirePolicy,
-              overlapPolicy: definition.overlapPolicy,
-              retryPolicy: definition.retryPolicy,
-              prompt: document.prompt,
-              ...(document.message ? { message: document.message } : {}),
-              trigger: { kind: 'once', at },
-            },
-          });
-        } catch {
-          toast.error(t('scheduledMessage.saveError'));
+          const savedWorkspaceId = runtime.workspaceId;
+          const isEncrypted = runtime.contentMode === 'e2ee';
+          const nextTrigger = { kind: 'once' as const, at };
+          const nextActiveFrom = Date.parse(at);
+          const didSyncAlarm = !isEncrypted
+            ? await syncUpsertScheduleAlarm({
+                workspaceId: savedWorkspaceId,
+                isEncryptedWorkspace: false,
+                lodyMachineId: definition.machineId,
+                machineOwnerUserId: sessionMachine?.ownerUserId,
+                scheduleId: item.scheduleId,
+                enabled: definition.enabled,
+                trigger: nextTrigger,
+                activeFrom: nextActiveFrom,
+              })
+            : false;
+          try {
+            await saveScheduledMessage({
+              runtime,
+              actorId: currentUser.id,
+              scheduleId: item.scheduleId,
+              activationId: uuidv4(),
+              activityId: uuidv4(),
+              create: false,
+              draft: {
+                title: definition.title,
+                machineId: definition.machineId,
+                agent: definition.agent,
+                destination: definition.destination,
+                misfirePolicy: definition.misfirePolicy,
+                overlapPolicy: definition.overlapPolicy,
+                retryPolicy: definition.retryPolicy,
+                prompt: document.prompt,
+                ...(document.message ? { message: document.message } : {}),
+                trigger: nextTrigger,
+              },
+            });
+          } catch (saveError) {
+            if (didSyncAlarm) {
+              void syncUpsertScheduleAlarm({
+                workspaceId: savedWorkspaceId,
+                isEncryptedWorkspace: false,
+                lodyMachineId: definition.machineId,
+                machineOwnerUserId: sessionMachine?.ownerUserId,
+                scheduleId: item.scheduleId,
+                enabled: definition.enabled,
+                trigger: definition.trigger,
+                activeFrom: definition.activeFrom,
+              }).catch(() => {});
+            }
+            throw saveError;
+          }
+        } catch (err) {
+          toast.error(
+            err instanceof CloudMachineScheduleAlarmError
+              ? err.message
+              : t('scheduledMessage.saveError')
+          );
         }
       },
-      [currentUser, runtime, scheduledTimeEdit, t]
+      [
+        currentUser,
+        runtime,
+        scheduledTimeEdit,
+        sessionMachine?.ownerUserId,
+        syncUpsertScheduleAlarm,
+        t,
+      ]
     );
 
     const cancelScheduledMessage = useCallback(
       async (item: ScheduledQueueItem) => {
         if (!runtime || !currentUser) return false;
+        const savedWorkspaceId = runtime.workspaceId;
+        const isEncrypted = runtime.contentMode === 'e2ee';
         try {
           const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
-          await runtime.withScheduleStore(item.scheduleId, () =>
-            new ScheduleRepository(runtime.repo, runtime.workspaceId, {
-              protectedContent: runtime.contentMode === 'e2ee',
-              signDeclaration: runtime.signScheduleDeclaration,
-            }).setEnabled({
-              scheduleId: item.scheduleId,
-              actorId: currentUser.id,
-              enabled: false,
-              now: getServerNow(),
-              activationId: uuidv4(),
-              requestId: uuidv4(),
-            })
-          );
+          const now = getServerNow();
+          const activeFrom = item.at || now;
+          const trigger = { kind: 'once' as const, at: new Date(item.at).toISOString() };
+          const didSyncAlarm = !isEncrypted
+            ? await syncUpsertScheduleAlarm({
+                workspaceId: savedWorkspaceId,
+                isEncryptedWorkspace: false,
+                lodyMachineId: session.machineId,
+                machineOwnerUserId: sessionMachine?.ownerUserId,
+                scheduleId: item.scheduleId,
+                enabled: false,
+                trigger,
+                activeFrom,
+              })
+            : false;
+          try {
+            await runtime.withScheduleStore(item.scheduleId, () =>
+              new ScheduleRepository(runtime.repo, runtime.workspaceId, {
+                protectedContent: runtime.contentMode === 'e2ee',
+                signDeclaration: runtime.signScheduleDeclaration,
+              }).setEnabled({
+                scheduleId: item.scheduleId,
+                actorId: currentUser.id,
+                enabled: false,
+                now,
+                activationId: uuidv4(),
+                requestId: uuidv4(),
+              })
+            );
+          } catch (saveError) {
+            if (didSyncAlarm) {
+              void syncUpsertScheduleAlarm({
+                workspaceId: savedWorkspaceId,
+                isEncryptedWorkspace: false,
+                lodyMachineId: session.machineId,
+                machineOwnerUserId: sessionMachine?.ownerUserId,
+                scheduleId: item.scheduleId,
+                enabled: true,
+                trigger,
+                activeFrom,
+              }).catch(() => {});
+            }
+            throw saveError;
+          }
           return true;
-        } catch {
-          toast.error(t('scheduledMessage.saveError'));
+        } catch (err) {
+          toast.error(
+            err instanceof CloudMachineScheduleAlarmError
+              ? err.message
+              : t('scheduledMessage.saveError')
+          );
           return false;
         }
       },
-      [currentUser, runtime, t]
+      [
+        currentUser,
+        runtime,
+        session.machineId,
+        sessionMachine?.ownerUserId,
+        syncUpsertScheduleAlarm,
+        t,
+      ]
     );
 
     const scheduledMessageDisabledReason =
@@ -6784,10 +6933,28 @@ export const SessionChatInterface = memo(
         ? t('scheduledMessage.ownMachine')
         : !sessionMachine
           ? t('scheduledMessage.waiting')
-          : sessionMachine.ownerUserId !== currentUser.id
+          : !canUserRunScheduleOnMachine({
+                machine: sessionMachine,
+                userId: currentUser.id,
+                cloudMachinesById,
+                isE2eeWorkspace: runtime?.contentMode === 'e2ee',
+              })
             ? t('scheduledMessage.ownMachine')
-            : !machineSupportsScheduledMessagesProtocol(sessionMachine)
-              ? t('scheduledMessage.upgrade')
+            : !canMachineRunScheduledMessages({
+                  machine: sessionMachine,
+                  workspaceId: runtime?.workspaceId,
+                  cloudMachinesById,
+                })
+              ? isHostedCloudMachineTarget({
+                  machine: sessionMachine,
+                  workspaceId: runtime?.workspaceId,
+                  cloudMachinesById,
+                }) && machineSupportsScheduledMessagesProtocol(sessionMachine)
+                ? t(
+                    'cloudMachines.schedules.upgrade',
+                    'Update this Cloud Machine to use schedules.'
+                  )
+                : t('scheduledMessage.upgrade')
               : session.isArchived
                 ? t('scheduledMessage.archived')
                 : undefined;
@@ -8457,6 +8624,7 @@ export const SessionChatInterface = memo(
                                   showSenderIdentity={isMultiMember}
                                   view={conversationView}
                                   isVisible={isVisible}
+                                  unreadEntry={unreadEntry}
                                   sessionCreatedAt={session?.createdAt}
                                   dividerLabel={sessionDividerLabel}
                                   {...stylex.props(styles.stream)}
@@ -8616,6 +8784,9 @@ export const SessionChatInterface = memo(
 
                       {/* The one place a pending permission request is answered; it stands in for the composer. */}
                       <FloatingPermissionRequest
+                        onRespond={() => {
+                          void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
+                        }}
                         onResolved={(requestId, kind, outcome, turnId) => {
                           if (workspaceId) {
                             const { workspace, session: ref } = eventRefs(workspaceId, session);
@@ -8672,6 +8843,7 @@ export const SessionChatInterface = memo(
                                   sessionMachine.ownerUserId === currentUser.id,
                                 isCurrent: localMachineId ? isLocalSession : undefined,
                                 onlineStatus: sessionMachineOnlineStatus,
+                                cloud: sessionCloudDisplay,
                               }
                             : null
                         }

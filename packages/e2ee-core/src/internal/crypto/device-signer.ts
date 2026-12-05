@@ -8,7 +8,7 @@ import {
   deviceKeyBundle,
   type DeviceKeyBundle,
 } from './device-keys';
-import { signDeviceP384, verifyDeviceSignature } from './p384';
+import { deviceSigningInput, signDeviceP384, verifyP384 } from './p384';
 import { SIGNATURE_SEED_BYTES } from './pq-signature-wasm';
 
 /**
@@ -43,6 +43,19 @@ const copyBundle = (bundle: DeviceKeyBundle): DeviceKeyBundle =>
     encryptionPublicKey: new Uint8Array(bundle.encryptionPublicKey),
     transportPublicKey: new Uint8Array(bundle.transportPublicKey),
   }) as DeviceKeyBundle;
+
+/**
+ * A frozen capture of a borrowed signer: `deviceId` and `keyBundle` copied once, signing
+ * methods bound. Workflows that read the signer's identity across awaits capture it first.
+ */
+export function captureDeviceKeySigner(signer: DeviceKeySigner): DeviceKeySigner {
+  return Object.freeze({
+    deviceId: new Uint8Array(signer.deviceId),
+    keyBundle: copyBundle(signer.keyBundle),
+    signControl: signer.signControl.bind(signer),
+    signDevice: signer.signDevice.bind(signer),
+  });
+}
 
 /**
  * Builds a signer from a device's signature seed and the public halves of its
@@ -140,12 +153,12 @@ export function makeDeviceKeySigner(input: {
       signDevice: (domain: Uint8Array, encoding: Uint8Array) =>
         Effect.flatMap(Effect.suspend(borrowed), (owned) =>
           signDeviceP384(owned.deviceP384Key, domain, encoding).pipe(
-            Effect.flatMap((signature) =>
-              Result.isSuccess(
-                verifyDeviceSignature(ownBundle.signingPublicKey, domain, encoding, signature)
+            Effect.tap((signature) =>
+              verifyP384(
+                ownBundle.signingPublicKey,
+                deviceSigningInput(domain, encoding),
+                signature
               )
-                ? Effect.succeed(signature)
-                : Effect.fail(signFailed())
             ),
             Effect.mapError(() => signFailed())
           )

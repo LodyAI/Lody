@@ -106,6 +106,10 @@ provider. New sessions see gateways added through Lody without restarting the sh
 service or interrupting existing sessions. Awaiting-auth and failed pending configs keep their saved endpoint rows
 editable, with retry available after correcting a failed setup. Only publication
 enables progression to session-default configuration.
+If creation is not acknowledged, the form keeps the submitted fields and offers a
+check of that machine’s endpoint list before another submission. A matching row
+or an acknowledged save leads to the same next step: reload sign-in methods,
+without creating another endpoint.
 Preparation, failure and retry stay in the current Provider section; they never
 replace the wizard with another setup page. Switching workspace
 or machine resets local action state without discarding durable tasks.
@@ -114,14 +118,26 @@ check display, but completion also requires an online device, a published config
 a readable connected provider and an available selected model. Optional MCP
 synchronization remains visible without blocking completion.
 
+**Open chat** opens the workspace composer (the new-chat sheet on narrow screens)
+without sending. An empty draft can use the configured machine and Agent once,
+without changing the workspace’s remembered Agent. A draft with content, run-setting
+edits, a Role or a conflicting project keeps its selection. If settings already
+covers the composer, its project and pin-section address stay intact. In the local
+context the draft needs a project to send, so the first visible project on the
+configured machine is selected — including when that machine's project data only
+arrives after the intent — while projects on other machines stay untouched.
+Opening chat does not change any run settings: a selected Role supplies its run
+configuration; “Use for new conversations” saves a permission in the Provider’s
+`sessionDefaults`, not in the device’s last-used values.
+
 The Lody Agent page exposes saved connections and custom endpoints while the
 initial setup is awaiting authentication, using the pending config on the target
 machine. Completing authentication lets the daemon resume verification; only a
 successful verification publishes the Agent config. Runtime preparation and
 verification do not mount connection-management probes. Selecting a sign-in method
-opens a dialog for its progress, input and errors. Each custom endpoint retains an
-API key action while the advertised-method cache refreshes; the daemon validates
-the selected method against the agent before requesting credentials.
+opens a dialog for its progress, input and errors. A custom endpoint offers the
+API key action advertised by the machine; the daemon validates that method
+before requesting credentials.
 
 Connection management uses the target machine’s local capabilities for same-machine
 IPC. Remote access requires the operation's encrypted `Remote` capability or its

@@ -323,18 +323,21 @@ void test('a different account retains its KeyPackage, joins as Member, exchange
       })
       const ownerDevice = yield* owner.custody.openDevice(genesis)
       const ownerPort = Context.get(
-        yield* Layer.build(referenceKeyMailbox(mailbox, ownerDevice.publicKey)),
+        yield* Layer.build(
+          referenceKeyMailbox(
+            mailbox,
+            Result.getOrThrow(Bytes.deviceId(ownerDevice.ledgerSigner.deviceId))
+          )
+        ),
         KeyMailbox
       )
       const memberPort = Context.get(
-        yield* Layer.build(
-          referenceKeyMailbox(mailbox, Result.getOrThrow(Bytes.signingPublicKey(memberKey)))
-        ),
+        yield* Layer.build(referenceKeyMailbox(mailbox, memberState.deviceId)),
         KeyMailbox
       )
       // A blocked target is not delivered: the round still succeeds, so only the
       // mailbox's envelope for that recipient is positive evidence.
-      const memberDevice = hex(memberKey)
+      const memberDevice = hex(memberState.deviceId.toBytes())
       // The host builds its delivery layer from the first round's port, so one port
       // refuses envelope storage only while `refusing` is set.
       let refusing = true
@@ -474,7 +477,12 @@ void test('a different account retains its KeyPackage, joins as Member, exchange
       )
       const additionalDevice = yield* additional.custody.openDevice(genesis)
       const additionalPort = Context.get(
-        yield* Layer.build(referenceKeyMailbox(mailbox, additionalDevice.publicKey)),
+        yield* Layer.build(
+          referenceKeyMailbox(
+            mailbox,
+            Result.getOrThrow(Bytes.deviceId(additionalDevice.ledgerSigner.deviceId))
+          )
+        ),
         KeyMailbox
       )
       yield* member.host.keyRound(workspaceId, () => memberPort)
@@ -901,11 +909,21 @@ for (const installation of ['member', 'personal-history', 'personal-snapshot']) 
         const ownerDevice = yield* owner.custody.openDevice(genesis)
         const freshDevice = yield* removed.custody.openDevice(genesis)
         const ownerPort = Context.get(
-          yield* Layer.build(referenceKeyMailbox(mailbox, ownerDevice.publicKey)),
+          yield* Layer.build(
+            referenceKeyMailbox(
+              mailbox,
+              Result.getOrThrow(Bytes.deviceId(ownerDevice.ledgerSigner.deviceId))
+            )
+          ),
           KeyMailbox
         )
         const freshPort = Context.get(
-          yield* Layer.build(referenceKeyMailbox(mailbox, freshDevice.publicKey)),
+          yield* Layer.build(
+            referenceKeyMailbox(
+              mailbox,
+              Result.getOrThrow(Bytes.deviceId(freshDevice.ledgerSigner.deviceId))
+            )
+          ),
           KeyMailbox
         )
         yield* owner.host.keyRound(workspaceId, () => ownerPort)
@@ -1541,7 +1559,9 @@ void test('a slow mailbox round does not hold the local workspace lock and repor
         genesis,
         ledger: () => Effect.succeed(view)
       })
-      const context = yield* Layer.build(referenceKeyMailbox(host, device.publicKey))
+      const context = yield* Layer.build(
+        referenceKeyMailbox(host, Result.getOrThrow(Bytes.deviceId(device.ledgerSigner.deviceId)))
+      )
       const mailbox = Context.get(context, KeyMailbox)
       const entered = Promise.withResolvers()
       const release = Promise.withResolvers()
@@ -1563,7 +1583,7 @@ void test('a slow mailbox round does not hold the local workspace lock and repor
         (yield* mailbox.status({
           genesis: prepared.genesisHashHex,
           epoch: 0,
-          recipient: hex(device.publicKey.toBytes())
+          recipient: hex(device.ledgerSigner.deviceId)
         })).status,
         'InstallationReported'
       )
@@ -1608,7 +1628,12 @@ void test('workspace close fences and drains a held key round without blocking a
         ledger: () => Effect.succeed(view)
       })
       const mailbox = Context.get(
-        yield* Layer.build(referenceKeyMailbox(mailboxHost, device.publicKey)),
+        yield* Layer.build(
+          referenceKeyMailbox(
+            mailboxHost,
+            Result.getOrThrow(Bytes.deviceId(device.ledgerSigner.deviceId))
+          )
+        ),
         KeyMailbox
       )
       const entered = Promise.withResolvers(),
