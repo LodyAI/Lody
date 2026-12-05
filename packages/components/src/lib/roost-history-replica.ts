@@ -1,3 +1,4 @@
+import type { PayloadProtectionProvider } from '@loro-dev/streams-crdt';
 import { LodyHistory, type VisibleMessageEntry } from '@loro-dev/roost/lody-history';
 import { logicalWorkScope } from '@loro-dev/roost/sync';
 import {
@@ -32,6 +33,7 @@ import {
 } from './roost-replica/channel-rpc';
 import { createDirectWriteOperations } from './roost-replica/direct-writes';
 import {
+  RoostLocalReadOnlyError,
   deserializeChannelError,
   isTerminalRefusalStatus,
   normalizeReplicaFailure,
@@ -51,6 +53,8 @@ import {
   decodeCursor,
   filterLatestVisibleEntries,
   projectVisibleEntries,
+  selectAuthoritativePrimaryTurnIds,
+  selectAuthoritativeVisibleEntry,
   toDirectoryPage,
 } from './roost-replica/projection';
 import {
@@ -62,6 +66,7 @@ import {
   computeRemoteId,
   createPendingUploadTracker,
   getOrCreateRoostDeviceIdentity,
+  hex,
   readBackwardState,
   readCurrentBackwardState,
   resetRoostDeviceIdentityCacheForTests,
@@ -74,6 +79,7 @@ export { ROOST_HISTORY_REPLICA_DB_PREFIX, resetRoostDeviceIdentityCacheForTests 
 export type RoostStreamsTransportAccess = {
   readonly token: string;
   readonly gatewayBaseUrl: string;
+  readonly bucketId?: string;
   readonly shardHostSuffix?: string;
 };
 
@@ -86,6 +92,14 @@ export type RoostHistoryReplicaOptions = {
     readonly previousToken?: string;
     readonly signal?: AbortSignal;
   }) => Promise<RoostStreamsTransportAccess>;
+  readonly bucketId?: string;
+  readonly resolveBucketId?: () => string | null | undefined;
+  readonly e2ee?: {
+    readonly provider: PayloadProtectionProvider;
+    readonly readPolicy?: 'encrypted-only';
+    readonly writePolicy?: 'encrypt';
+  };
+  readonly canWrite?: () => boolean;
   readonly isSyncAllowed?: () => boolean;
   readonly webSocketEnabled?: boolean;
   readonly wsAuthPoolKey?: string;
@@ -119,6 +133,7 @@ export type RoostHistoryReplica = {
   ): Promise<boolean>;
   suspendSync(): Promise<void>;
   refresh(): void;
+  close(): Promise<void>;
   dispose(): void;
 };
 
@@ -143,6 +158,7 @@ export function createRoostHistoryReplica(
   let activePurge: Promise<void> = Promise.resolve();
   let leaderReadyReject: ((error: unknown) => void) | undefined;
   let releaseLockResolve: (() => void) | undefined;
+  let yieldActiveLeader: (() => void) | undefined;
   let leaderStarted = false;
   let activeRecovery: Promise<void> | undefined;
 
@@ -175,6 +191,7 @@ export function createRoostHistoryReplica(
     },
     assertWritable() {
       core.assertNotRefused();
+      if (options.canWrite && !options.canWrite()) throw new RoostCloudHistoryRequestError(403);
       if (core.writeBlockedError) throw core.writeBlockedError;
       if (!core.isSyncAllowed()) throw new RoostCloudHistoryTransportError();
     },
@@ -186,7 +203,9 @@ export function createRoostHistoryReplica(
           ? {
               ...next,
               writeBlocked: true,
-              ...(next.httpStatus === undefined ? { httpStatus: core.writeBlockedError.status } : {}),
+              ...(next.httpStatus === undefined
+                ? { httpStatus: core.writeBlockedError.status }
+                : {}),
             }
           : next;
       if (
@@ -223,7 +242,8 @@ export function createRoostHistoryReplica(
       channel.broadcastSyncStatus(refusedStatus, false);
       releaseLockResolve?.();
       const closed = leaderOps.teardownLeaderRuntime();
-      if (error.status === 401 || error.status === 403 || error.status === 410) {
+      // Only verified access loss can erase the protected replica and its outbox.
+      if (!options.e2ee && (error.status === 401 || error.status === 403 || error.status === 410)) {
         const purge = closed
           .then(async () => {
             const existing = openedLocal;
@@ -337,22 +357,41 @@ export function createRoostHistoryReplica(
     }
     if (openedPromise) return await raceWithSignal(openedPromise, ensureOptions?.signal);
     openedPromise = (async () => {
+      let resolvedBucketId: string | undefined;
+      if (options.e2ee) {
+        const transportSignal = ensureOptions?.signal
+          ? AbortSignal.any([abort.signal, ensureOptions.signal])
+          : abort.signal;
+        resolvedBucketId =
+          options.bucketId ??
+          options.resolveBucketId?.() ??
+          (await options.resolveStreamsTransport({ signal: transportSignal })).bucketId;
+        if (!resolvedBucketId || resolvedBucketId === LORO_STREAMS_BUCKET_ID) {
+          throw new Error('e2ee_content_bucket_unavailable');
+        }
+      } else {
+        resolvedBucketId = options.bucketId ?? LORO_STREAMS_BUCKET_ID;
+      }
       const [lease, remoteId] = await Promise.all([
         acquireDatabase(dbName),
-        computeRemoteId(LORO_STREAMS_BUCKET_ID, physicalStreamId),
+        computeRemoteId(resolvedBucketId, physicalStreamId),
       ]);
       if (abort.signal.aborted) {
         await lease.release().catch(() => {});
         throw new Error('Roost history replica is disposed');
       }
       const stream = lease.store.stream(physicalStreamId);
-      const history = new LodyHistory(stream, getOrCreateRoostDeviceIdentity(options.deviceSeed));
+      const identity = getOrCreateRoostDeviceIdentity(options.deviceSeed);
+      const history = new LodyHistory(stream, identity);
       openedLocal = {
         lease,
         stream,
         history,
         explicitSync: lease.explicitSync,
         scope: logicalWorkScope(remoteId, physicalStreamId),
+        bucketId: resolvedBucketId,
+        encrypted: Boolean(options.e2ee),
+        localOwnerHex: hex(identity.owner()),
         remoteId,
         physicalStreamId,
       };
@@ -390,6 +429,12 @@ export function createRoostHistoryReplica(
     lastAttemptWasLeader = false;
     const attemptSeq = ++core.leaderAttemptSeq;
     const runSignal = AbortSignal.any([abort.signal, core.syncAbort.signal]);
+    let yieldedForWriter = false;
+    const yieldThisAttempt = () => {
+      if (attemptSeq !== core.leaderAttemptSeq || !usesWebLocks || yieldedForWriter) return;
+      yieldedForWriter = true;
+      releaseLockResolve?.();
+    };
     let resolveThisAttempt!: () => void;
     let rejectThisAttempt!: (error: unknown) => void;
     core.leaderReadyPromise = new Promise<void>((resolve, reject) => {
@@ -418,12 +463,14 @@ export function createRoostHistoryReplica(
         return;
       }
       core.isLeader = true;
+      yieldActiveLeader = yieldThisAttempt;
       core.pendingUploads.reset();
       lastAttemptWasLeader = true;
       channel.notifyLeaderPromoted();
       let runSucceeded = false;
       let runError: unknown;
       let myLeader: LeaderRuntime | undefined;
+      let attemptReleaseResolve: (() => void) | undefined;
       try {
         myLeader = await leaderOps.startLeaderRuntime(runSignal, attemptSeq);
         if (attemptSeq !== core.leaderAttemptSeq || runSignal.aborted) {
@@ -432,8 +479,14 @@ export function createRoostHistoryReplica(
         runSucceeded = true;
         resolveThisAttempt();
         await new Promise<void>((resolve) => {
+          attemptReleaseResolve = resolve;
           if (attemptSeq === core.leaderAttemptSeq) releaseLockResolve = resolve;
-          if (attemptSeq !== core.leaderAttemptSeq || runSignal.aborted || core.refusedError) {
+          if (
+            attemptSeq !== core.leaderAttemptSeq ||
+            runSignal.aborted ||
+            core.refusedError ||
+            yieldedForWriter
+          ) {
             return resolve();
           }
           runSignal.addEventListener('abort', () => resolve(), { once: true });
@@ -456,6 +509,10 @@ export function createRoostHistoryReplica(
           }
         }
       } finally {
+        if (yieldActiveLeader === yieldThisAttempt) yieldActiveLeader = undefined;
+        if (attemptReleaseResolve && releaseLockResolve === attemptReleaseResolve) {
+          releaseLockResolve = undefined;
+        }
         if (myLeader) {
           if (core.leaderRuntime === myLeader) core.leaderRuntime = undefined;
           if (core.bootingLeader === myLeader) core.bootingLeader = undefined;
@@ -481,6 +538,18 @@ export function createRoostHistoryReplica(
     if (locks && typeof locks.request === 'function') {
       const run = locks
         .request(lockName, { signal: runSignal }, () => runAsLeader())
+        .then(() => {
+          if (
+            yieldedForWriter &&
+            attemptSeq === core.leaderAttemptSeq &&
+            !abort.signal.aborted &&
+            !runSignal.aborted &&
+            !core.refusedError &&
+            core.isSyncAllowed()
+          ) {
+            ensureLeadershipStarted();
+          }
+        })
         .catch((error) => {
           if (attemptSeq === core.leaderAttemptSeq && !abort.signal.aborted && !core.refusedError) {
             leaderStarted = false;
@@ -563,7 +632,11 @@ export function createRoostHistoryReplica(
     if (core.refusedError) {
       const refused = core.refusedError;
       if (msg.kind === 'request-sync-status') {
-        channel.broadcastSyncStatus({ phase: 'refused', httpStatus: refused.status }, false, msg.requestId);
+        channel.broadcastSyncStatus(
+          { phase: 'refused', httpStatus: refused.status },
+          false,
+          msg.requestId
+        );
       } else if (msg.kind === 'request-older' || msg.kind === 'request-backfill') {
         channel.post({
           kind: msg.kind === 'request-older' ? 'older-done' : 'backfill-done',
@@ -588,7 +661,13 @@ export function createRoostHistoryReplica(
     if (msg.kind === 'local-write') {
       core.pendingUploads.markPending();
       if (!core.isSyncAllowed()) return;
-      if (core.isLeader) nudgeLeaderWrites(core.leaderRuntime, core.localWriteWakes);
+      if (core.isLeader) {
+        if (options.canWrite && !options.canWrite() && usesWebLocks) {
+          yieldActiveLeader?.();
+        } else {
+          nudgeLeaderWrites(core.leaderRuntime, core.localWriteWakes);
+        }
+      }
       core.notifyLocalChange({ kind: 'structure' });
       return;
     }
@@ -634,7 +713,12 @@ export function createRoostHistoryReplica(
           } else {
             await leaderOps.backfillToStartOnLeader(local, activeLeader);
           }
-          channel.post({ kind: replyKind, fromTabId: channel.tabId, requestId: msg.requestId, ok: true });
+          channel.post({
+            kind: replyKind,
+            fromTabId: channel.tabId,
+            requestId: msg.requestId,
+            ok: true,
+          });
         } catch (error) {
           channel.post({
             kind: replyKind,
@@ -648,17 +732,60 @@ export function createRoostHistoryReplica(
       return;
     }
     if (msg.kind === 'request-upload-ack') {
+      const replyUnacked = () =>
+        channel.post({
+          kind: 'upload-acked',
+          fromTabId: channel.tabId,
+          requestId: msg.requestId,
+          acked: false,
+        });
+      const handleLocalReadOnly = () => {
+        if (usesWebLocks) {
+          yieldActiveLeader?.();
+          return;
+        }
+        replyUnacked();
+      };
+      if (!core.isSyncAllowed()) {
+        replyUnacked();
+        return;
+      }
+      if (options.canWrite && !options.canWrite()) {
+        handleLocalReadOnly();
+        return;
+      }
       void (async () => {
         try {
           const activeLeader = await awaitReadyLeaderOnChannel();
           if (core.refusedError) throw core.refusedError;
+          if (!core.isSyncAllowed()) {
+            replyUnacked();
+            return;
+          }
+          if (options.canWrite && !options.canWrite()) {
+            handleLocalReadOnly();
+            return;
+          }
           if (!msg.resumeWriteBlocked && core.writeBlockedError) throw core.writeBlockedError;
           const acked = activeLeader
             ? await leaderOps.awaitUploadedOnLeader(activeLeader, undefined, {
                 resumeWriteBlocked: msg.resumeWriteBlocked,
               })
             : false;
-          channel.post({ kind: 'upload-acked', fromTabId: channel.tabId, requestId: msg.requestId, acked });
+          if (!core.isSyncAllowed()) {
+            replyUnacked();
+            return;
+          }
+          if (options.canWrite && !options.canWrite()) {
+            handleLocalReadOnly();
+            return;
+          }
+          channel.post({
+            kind: 'upload-acked',
+            fromTabId: channel.tabId,
+            requestId: msg.requestId,
+            acked,
+          });
         } catch (error) {
           if (core.refusedError) {
             channel.post({
@@ -670,6 +797,13 @@ export function createRoostHistoryReplica(
               httpStatus: core.refusedError.status,
               refused: true,
             });
+          } else if (!core.isSyncAllowed()) {
+            replyUnacked();
+          } else if (
+            error instanceof RoostLocalReadOnlyError ||
+            (options.canWrite && !options.canWrite())
+          ) {
+            handleLocalReadOnly();
           } else if (error instanceof RoostCloudHistoryRequestError) {
             channel.post({
               kind: 'upload-acked',
@@ -681,12 +815,7 @@ export function createRoostHistoryReplica(
               writeBlocked: true,
             });
           } else {
-            channel.post({
-              kind: 'upload-acked',
-              fromTabId: channel.tabId,
-              requestId: msg.requestId,
-              acked: false,
-            });
+            replyUnacked();
           }
         }
       })();
@@ -946,15 +1075,17 @@ export function createRoostHistoryReplica(
   };
 
   const readTurnById = async (turnId: string): Promise<SessionTurnRead> => {
-    const { local, value: visible } = await readWithBackwardFill(
+    const { local, value: entry } = await readWithBackwardFill(
       core.localWrittenIds.has(turnId),
-      (opened) => opened.history.readVisibleByBusinessId(turnId),
-      (entries) => entries.length > 0
+      async (opened) =>
+        selectAuthoritativeVisibleEntry(opened, await opened.history.readVisibleByBusinessId(turnId)),
+      (found) => found !== undefined
     );
-    const entry = visible.at(-1);
     if (!entry) return { state: 'missing' };
     const [projected] = await projectVisibleEntries(local, [entry]);
-    return projected ? { state: 'ready', turn: clone(projected) as SessionTurn } : { state: 'missing' };
+    return projected
+      ? { state: 'ready', turn: clone(projected) as SessionTurn }
+      : { state: 'missing' };
   };
 
   const readTurnsByIds = async (
@@ -978,21 +1109,24 @@ export function createRoostHistoryReplica(
       return map;
     };
     const idsMap = await loadIdsMap(turnIds);
-    const missingIds = turnIds.filter((id) => !idsMap.get(id)?.length);
+    let selectedIds = await selectAuthoritativePrimaryTurnIds(local, idsMap);
+    const missingIds = turnIds.filter((id) => !selectedIds.has(id));
     if (missingIds.length > 0) {
       await prepareLatestWindow();
       core.assertNotRefused();
       await ensureBackwardSatisfied(local, async () => {
         const found = await loadIdsMap(missingIds);
-        return missingIds.every((id) => (found.get(id)?.length ?? 0) > 0);
+        const valid = await selectAuthoritativePrimaryTurnIds(local, found);
+        return missingIds.every((id) => valid.has(id));
       });
       core.assertNotRefused();
       for (const [businessId, list] of await loadIdsMap(missingIds)) {
         idsMap.set(businessId, list);
       }
+      selectedIds = await selectAuthoritativePrimaryTurnIds(local, idsMap);
     }
     const physicalIds = turnIds
-      .map((id) => idsMap.get(id)?.at(-1))
+      .map((id) => selectedIds.get(id))
       .filter((id): id is Uint8Array => id !== undefined);
     const primaries = physicalIds.length
       ? await local.history.readVisibleMessagesByTurnIds(physicalIds)
@@ -1016,13 +1150,17 @@ export function createRoostHistoryReplica(
     leftTurnId: string,
     rightTurnId: string
   ): Promise<number | null> => {
-    const { value: found } = await readWithBackwardFill(
+    const { value: selected } = await readWithBackwardFill(
       core.localWrittenIds.has(leftTurnId) && core.localWrittenIds.has(rightTurnId),
-      (opened) => opened.history.readVisiblePrimaryTurnIdsByBusinessIds([leftTurnId, rightTurnId]),
-      (map) => Boolean(map.get(leftTurnId)?.length && map.get(rightTurnId)?.length)
+      async (opened) =>
+        selectAuthoritativePrimaryTurnIds(
+          opened,
+          await opened.history.readVisiblePrimaryTurnIdsByBusinessIds([leftTurnId, rightTurnId])
+        ),
+      (map) => map.has(leftTurnId) && map.has(rightTurnId)
     );
-    const left = found.get(leftTurnId)?.at(-1);
-    const right = found.get(rightTurnId)?.at(-1);
+    const left = selected.get(leftTurnId);
+    const right = selected.get(rightTurnId);
     if (!left || !right) return null;
     const len = Math.min(left.length, right.length);
     for (let i = 0; i < len; i += 1) {
@@ -1071,7 +1209,11 @@ export function createRoostHistoryReplica(
       const local = await prepareLocal();
       await ensureBackwardSatisfied(
         local,
-        async () => (await local.history.readVisibleByBusinessId(userTurnId)).length > 0
+        async () =>
+          selectAuthoritativeVisibleEntry(
+            local,
+            await local.history.readVisibleByBusinessId(userTurnId)
+          ) !== undefined
       );
       core.assertNotRefused();
       await local.history.catchUpIndex();
@@ -1154,8 +1296,10 @@ export function createRoostHistoryReplica(
     channel.post({ kind: 'request-refresh', fromTabId: channel.tabId });
   };
 
-  const dispose = (): void => {
-    if (abort.signal.aborted) return;
+  let closePromise: Promise<void> | undefined;
+
+  const close = (): Promise<void> => {
+    if (closePromise) return closePromise;
     abort.abort();
     core.syncAbort.abort();
     releaseLockResolve?.();
@@ -1168,7 +1312,7 @@ export function createRoostHistoryReplica(
     core.localWriteWakes.clear();
     channel.close();
     const leaderClose = leaderOps.teardownLeaderRuntime();
-    void Promise.allSettled([
+    closePromise = Promise.allSettled([
       activeLeaderRun,
       leaderClose,
       leaderOps.getActiveTeardown(),
@@ -1178,8 +1322,13 @@ export function createRoostHistoryReplica(
       await openedPromise?.catch(() => undefined);
       const local = openedLocal;
       openedLocal = undefined;
-      if (local) void local.lease.release().catch(() => {});
+      if (local) await local.lease.release().catch(() => {});
     });
+    return closePromise;
+  };
+
+  const dispose = (): void => {
+    void close();
   };
 
   return {
@@ -1199,6 +1348,7 @@ export function createRoostHistoryReplica(
     respondPermission: directWrites.respondPermission,
     suspendSync,
     refresh,
+    close,
     dispose,
   };
 }
