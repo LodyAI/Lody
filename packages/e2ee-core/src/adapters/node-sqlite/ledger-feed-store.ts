@@ -68,7 +68,7 @@ export const sqliteLedgerFeedStore = (options: SqliteFileOptions) =>
           catch: (error) =>
             error instanceof LocalStoreError ? error : fail(db.open ? 'storage' : 'closed'),
         });
-      const meta = () => {
+      const meta = (maxBytes?: number) => {
         const row = db
           .prepare(
             'SELECT genesis,origin,origin_count,head,count,offset,bootstrap,bytes FROM feed_meta WHERE id=1'
@@ -87,6 +87,8 @@ export const sqliteLedgerFeedStore = (options: SqliteFileOptions) =>
           typeof row.bytes !== 'number'
         )
           throw fail('corrupt');
+        if (maxBytes !== undefined && (row.origin.byteLength > maxBytes || row.bytes > maxBytes))
+          throw fail('capacity');
         return {
           origin: new Uint8Array(row.origin),
           originCount: row.origin_count,
@@ -104,22 +106,40 @@ export const sqliteLedgerFeedStore = (options: SqliteFileOptions) =>
           .prepare('UPDATE feed_meta SET head=?,count=?,offset=?,bootstrap=?,bytes=? WHERE id=1')
           .run(tail.head, tail.count, tail.offset, tail.bootstrap ? 1 : 0, tail.bytes);
       return LedgerFeedStore.of({
-        load: (maxRecords) =>
+        load: (maxRecords, maxBytes) =>
           sql(() =>
             db
               .transaction(() => {
-                const stored = meta();
+                if (maxBytes !== undefined && (!Number.isSafeInteger(maxBytes) || maxBytes < 1))
+                  throw fail('capacity');
+                if (maxBytes !== undefined) {
+                  const sizes = db
+                    .prepare('SELECT length(origin) AS origin_len, bytes FROM feed_meta WHERE id=1')
+                    .get() as { origin_len: unknown; bytes: unknown } | undefined;
+                  if (
+                    sizes &&
+                    sizes.origin_len !== null &&
+                    (typeof sizes.origin_len !== 'number' ||
+                      sizes.origin_len > maxBytes ||
+                      (typeof sizes.bytes === 'number' && sizes.bytes > maxBytes))
+                  )
+                    throw fail('capacity');
+                }
+                const stored = meta(maxBytes);
                 if (!stored) return null;
                 if (stored.tail.count - stored.originCount > maxRecords) throw fail('capacity');
                 const rows = db
                   .prepare('SELECT position,record FROM feed_records ORDER BY position LIMIT ?')
                   .all(maxRecords + 1) as { position: unknown; record: unknown }[];
+                let totalBytes = stored.origin.byteLength;
                 const records = rows.map((row, index) => {
                   if (
                     row.position !== stored.originCount + index + 1 ||
                     !(row.record instanceof Uint8Array)
                   )
                     throw fail('corrupt');
+                  totalBytes += row.record.byteLength;
+                  if (maxBytes !== undefined && totalBytes > maxBytes) throw fail('capacity');
                   return new Uint8Array(row.record);
                 });
                 return { ...stored, records };

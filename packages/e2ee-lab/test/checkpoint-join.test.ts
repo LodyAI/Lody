@@ -376,6 +376,35 @@ describe('checkpoint join through the Lab host (specs/e2ee/snapshot-join.md)', (
             expect(refusalOf(yield* joinWith(tampering))).toEqual(
               expect.objectContaining({ code: 'checkpoint-mismatch' })
             );
+
+            const controlOffsets: string[] = [];
+            const observingFetch: typeof globalThis.fetch = async (input, init) => {
+              const url = new URL(new Request(input, init).url);
+              if (url.pathname.endsWith('/control')) {
+                controlOffsets.push(url.searchParams.get('offset') ?? '');
+              }
+              return joinerAuth.fetch(input, init);
+            };
+            const indexedRead = yield* Effect.gen(function* () {
+              const src = yield* LedgerJoinSource;
+              yield* src.readRecords(0, 1);
+              const beforeSecond = controlOffsets.length;
+              const page = yield* src.readRecords(129, 1);
+              return { page, secondOffsets: controlOffsets.slice(beforeSecond) };
+            }).pipe(
+              Effect.provide(
+                labJoinSource({
+                  baseUrl: host.baseUrl,
+                  genesis: f.anchor,
+                  fetch: observingFetch,
+                })
+              )
+            );
+            expect(indexedRead.page.records.length).toBe(1);
+            expect(indexedRead.secondOffsets.length).toBeGreaterThan(0);
+            expect(indexedRead.secondOffsets[0]).not.toBe('-1');
+            expect(indexedRead.secondOffsets[0]).toMatch(/^[0-9]{20}$/);
+            expect(Number(indexedRead.secondOffsets[0])).toBeGreaterThan(0);
           })
         )
       );

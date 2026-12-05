@@ -1384,7 +1384,10 @@ export function claimedRetainedHead(value: CborValue): Uint8Array | undefined {
  * checks as {@link decodeRetainedStateV7} (`canonical` / `checkpoint-mismatch`)
  * so a caller never persists bytes it could not restore.
  */
-export function encodeRetainedStateV7(state: RetainedStateV7): Res<Uint8Array<ArrayBuffer>> {
+export function encodeRetainedStateV7(
+  state: RetainedStateV7,
+  budget?: number
+): Res<Uint8Array<ArrayBuffer>> {
   return guarded(() =>
     Result.gen(function* () {
       const snapshot = yield* snapshotValue(state.tables);
@@ -1417,10 +1420,18 @@ export function encodeRetainedStateV7(state: RetainedStateV7): Res<Uint8Array<Ar
         publications.push(u32be(p.epoch), u16be(p.record.length), p.record);
         pubBytes += 6 + p.record.length;
       }
-      const retainedLimit = Math.max(
-        MAX_RETAINED_STATE_BYTES,
-        (state.tables.position + 2) * 4096 + state.hashes.length * 32 + pubBytes + 4096
-      );
+      const retainedLimit =
+        budget ??
+        Math.max(
+          MAX_RETAINED_STATE_BYTES,
+          (state.tables.position + 2) * 4096 + state.hashes.length * 32 + pubBytes + 4096
+        );
+      if (
+        !Number.isSafeInteger(retainedLimit) ||
+        retainedLimit < 0 ||
+        state.hashes.length * 32 + pubBytes > retainedLimit
+      )
+        return yield* fail('oversize');
       return yield* liftCbor(
         encodeRetainedCbor(
           [

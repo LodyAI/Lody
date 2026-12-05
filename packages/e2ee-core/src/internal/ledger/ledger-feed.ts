@@ -412,7 +412,7 @@ export class LedgerFeed extends Context.Service<
           !(retained && originResult.failure.code === 'retained-cache-invalid')
         )
           return yield* originResult.failure;
-        const loaded = yield* Effect.result(local(store.load(budget.maxRecords)));
+        const loaded = yield* Effect.result(local(store.load(budget.maxRecords, budget.maxBytes)));
         if (Result.isFailure(loaded) && loaded.failure.code !== 'corrupt')
           return yield* loaded.failure;
         let contents = Result.isSuccess(loaded) ? loaded.success : null;
@@ -585,8 +585,14 @@ export class LedgerFeed extends Context.Service<
             if (Result.isFailure(included) || !included.success)
               return yield* fail('local-evidence-conflict');
           }
-          const saved = yield* Effect.fromResult(exportVerifiedState(rebuilt)).pipe(
-            Effect.mapError(toLedgerError)
+          const saved = yield* Effect.fromResult(
+            exportVerifiedState(rebuilt, budget.maxBytes)
+          ).pipe(
+            Effect.mapError((error) =>
+              error.code === 'oversize'
+                ? new LedgerFeedError({ code: 'read-too-large' })
+                : toLedgerError(error)
+            )
           );
           if (saved.bytes.length > budget.maxBytes) return yield* fail('read-too-large');
           const next = tailOf({ view: rebuilt, offset, bootstrap: false }, saved.bytes.length);
@@ -727,8 +733,14 @@ export class LedgerFeed extends Context.Service<
           yield* verified
             .ensureCurrent(state.view)
             .pipe(Effect.mapError(() => fail('local-evidence-conflict')));
-          const saved = yield* Effect.fromResult(exportVerifiedState(state.view)).pipe(
-            Effect.mapError(toLedgerError)
+          const saved = yield* Effect.fromResult(
+            exportVerifiedState(state.view, budget.maxBytes)
+          ).pipe(
+            Effect.mapError((error) =>
+              error.code === 'oversize'
+                ? new LedgerFeedError({ code: 'read-too-large' })
+                : toLedgerError(error)
+            )
           );
           if (saved.bytes.length > budget.maxBytes) return yield* fail('read-too-large');
           // Never let interruption reverse the required durable ordering.

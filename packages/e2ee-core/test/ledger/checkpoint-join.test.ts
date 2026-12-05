@@ -5,6 +5,7 @@ import { join as joinPath } from 'node:path';
 import { LedgerFeed } from '../../src/index';
 import {
   LedgerFeedSource,
+  LedgerFeedStore,
   LedgerJoinSource,
   LedgerLogError,
   WorkspaceScope,
@@ -517,6 +518,7 @@ describe('checkpoint join (formats-v1 §4.7, §7–§8)', () => {
           )
         );
         expect(code(tooBig)).toBe('read-too-large');
+        expect(code(exportVerifiedState(atCheckpoint.view, 100))).toBe('oversize');
 
         await Effect.runPromise(
           Effect.scoped(
@@ -660,6 +662,22 @@ describe('checkpoint join (formats-v1 §4.7, §7–§8)', () => {
         expect(reopened.length).toBe(largeLength);
         expect(reopened.head.equals(largeHead)).toBe(true);
         expect(reopened.offset).toBe('after-large');
+
+        const overByteBudget = await Effect.runPromise(
+          Effect.result(
+            Effect.scoped(
+              Effect.gen(function* () {
+                const ctx = yield* Layer.build(
+                  sqliteLedgerFeedStore({ path: feedPath, mode: 'open' }).pipe(
+                    Layer.provide(scopeLayer)
+                  )
+                );
+                return yield* Context.get(ctx, LedgerFeedStore).load(1000, 1024);
+              })
+            )
+          )
+        );
+        expect(Result.isFailure(overByteBudget) && overByteBudget.failure.reason).toBe('capacity');
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }

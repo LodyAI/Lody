@@ -4,6 +4,8 @@ import type { LedgerView } from '@lody/e2ee-core';
 import {
   decodeRecord,
   deviceByTransportKey,
+  hashRecordBytes,
+  hasVerifiedTip,
   historicalContentIdentity,
 } from '@lody/e2ee-core/protocol';
 import type { LabCredential } from './credentials';
@@ -169,7 +171,32 @@ export function makeLabStreamReader(input: {
               const identity = historicalContentIdentity(view, captured.device);
               return Result.isSuccess(identity) ? identity.success : null;
             };
+            const invalidatesIdentity = (
+              recordBytes: Uint8Array,
+              identity: ReturnType<typeof historicalControlOf> & object
+            ) => {
+              const decoded = decodeRecord(recordBytes);
+              if (Result.isFailure(decoded)) throw refuse(502);
+              const body = decoded.success.body;
+              if (body.type !== 'ordinary') return false;
+              const op = body.operation;
+              return (
+                ((op.type === 'revokeDevice' || op.type === 'revokeDeviceAndPublishEpoch') &&
+                  op.target.equals(identity.deviceId)) ||
+                (op.type === 'admitDevice' && op.replaces?.equals(identity.deviceId) === true) ||
+                ((op.type === 'removeMember' || op.type === 'removeMemberAndPublishEpoch') &&
+                  op.membershipId.equals(identity.memberInstance))
+              );
+            };
+            const verifyRecordAt = (view: LedgerView, index: number, recordBytes: Uint8Array) => {
+              const checked = hasVerifiedTip(view, {
+                length: index + 1,
+                head: hashRecordBytes(recordBytes),
+              });
+              if (Result.isFailure(checked) || !checked.success) throw refuse(502);
+            };
             const readTruncatedControl = (
+              view: LedgerView,
               identity: ReturnType<typeof historicalControlOf> & object,
               prior?: LabStreamReply
             ) =>
@@ -184,13 +211,60 @@ export function makeLabStreamReader(input: {
                   Effect.tryPromise({
                     try: async () => {
                       guard();
-                      const boundaries = new Set<number>([0]);
+                      const verifyPriorFromZero =
+                        prior &&
+                        prior.status === 200 &&
+                        captured.method === 'GET' &&
+                        startByte === 0;
+                      if (verifyPriorFromZero) {
+                        let pos = 0;
+                        let idx = 0;
+                        let hitCutoff = false;
+                        while (pos < prior.body.length) {
+                          if (pos + 4 > prior.body.length) throw refuse(502);
+                          const len =
+                            ((prior.body[pos]! << 24) |
+                              (prior.body[pos + 1]! << 16) |
+                              (prior.body[pos + 2]! << 8) |
+                              prior.body[pos + 3]!) >>>
+                            0;
+                          if (len < 1 || len > 8192) throw refuse(502);
+                          const end = pos + 4 + len;
+                          if (end > prior.body.length) throw refuse(502);
+                          const recordBytes = prior.body.subarray(pos + 4, end);
+                          verifyRecordAt(view, idx, recordBytes);
+                          const invalidated = invalidatesIdentity(recordBytes, identity);
+                          pos = end;
+                          idx++;
+                          if (invalidated) {
+                            hitCutoff = true;
+                            break;
+                          }
+                        }
+                        const priorUpToDate =
+                          prior.headers.find(([name]) => name === 'stream-up-to-date')?.[1] ??
+                          'false';
+                        return new LabStreamReply({
+                          status: 200,
+                          headers: [
+                            ['content-type', 'application/octet-stream'],
+                            ['stream-next-offset', String(pos).padStart(20, '0')],
+                            ['stream-up-to-date', hitCutoff ? 'true' : priorUpToDate],
+                          ],
+                          body: new Uint8Array(prior.body.subarray(0, pos)),
+                        });
+                      }
+                      const offsetToIndex = new Map<number, number>([[0, 0]]);
                       const retained: Uint8Array[] = [];
                       let retainedBytes = 0;
                       let absoluteOffset = 0;
+                      let recordIndex = 0;
                       let pending: Uint8Array = new Uint8Array(0);
+                      let cutoffIndex: number | null = null;
                       let cutoffOffset: number | null = null;
                       let nextOffset = '-1';
+                      const collectBody =
+                        captured.method !== 'HEAD' && !(prior && prior.status === 200);
                       for (let page = 0; page < 4096 && cutoffOffset === null; page++) {
                         const response = await transport(
                           `${source}/ds/${org}/control?offset=${encodeURIComponent(nextOffset)}`,
@@ -229,34 +303,24 @@ export function makeLabStreamReader(input: {
                               const end = pos + 4 + len;
                               if (end > pending.length) break;
                               const frame = pending.subarray(pos, end);
-                              const decoded = decodeRecord(frame.subarray(4));
-                              if (Result.isFailure(decoded)) throw refuse(502);
+                              const recordBytes = frame.subarray(4);
+                              verifyRecordAt(view, recordIndex, recordBytes);
+                              const invalidated = invalidatesIdentity(recordBytes, identity);
                               const recordStart = absoluteOffset;
                               const recordEnd = absoluteOffset + frame.length;
-                              if (recordStart >= startByte) {
+                              if (collectBody && recordStart >= startByte) {
                                 retainedBytes += frame.length;
                                 if (retainedBytes > maxBytes) throw refuse(413);
                                 retained.push(new Uint8Array(frame));
                               }
                               absoluteOffset = recordEnd;
-                              boundaries.add(absoluteOffset);
+                              recordIndex++;
+                              offsetToIndex.set(absoluteOffset, recordIndex);
                               pos = end;
-                              const body = decoded.success.body;
-                              if (body.type === 'ordinary') {
-                                const op = body.operation;
-                                const invalidated =
-                                  ((op.type === 'revokeDevice' ||
-                                    op.type === 'revokeDeviceAndPublishEpoch') &&
-                                    op.target.equals(identity.deviceId)) ||
-                                  (op.type === 'admitDevice' &&
-                                    op.replaces?.equals(identity.deviceId) === true) ||
-                                  ((op.type === 'removeMember' ||
-                                    op.type === 'removeMemberAndPublishEpoch') &&
-                                    op.membershipId.equals(identity.memberInstance));
-                                if (invalidated) {
-                                  cutoffOffset = absoluteOffset;
-                                  break;
-                                }
+                              if (invalidated) {
+                                cutoffIndex = recordIndex - 1;
+                                cutoffOffset = absoluteOffset;
+                                break;
                               }
                             }
                             pending =
@@ -273,8 +337,7 @@ export function makeLabStreamReader(input: {
                         if (!headerOffset || headerOffset === nextOffset) throw refuse(502);
                         nextOffset = headerOffset;
                       }
-                      if (cutoffOffset === null || (pending.length > 0 && cutoffOffset === null))
-                        throw refuse(403);
+                      if (cutoffIndex === null || cutoffOffset === null) throw refuse(403);
                       const cutoffToken = String(cutoffOffset).padStart(20, '0');
                       const headers: Array<readonly [string, string]> = [
                         ['content-type', 'application/octet-stream'],
@@ -284,29 +347,41 @@ export function makeLabStreamReader(input: {
                       if (captured.method === 'HEAD' || startByte >= cutoffOffset) {
                         return new LabStreamReply({ status: 200, headers, body: new Uint8Array() });
                       }
-                      if (!boundaries.has(startByte)) throw refuse(400);
-                      const readable = Buffer.concat(retained);
-                      if (prior) {
-                        const priorEnd = startByte + prior.body.length;
-                        if (
-                          prior.body.length <= readable.length &&
-                          boundaries.has(priorEnd) &&
-                          Buffer.from(prior.body).equals(readable.subarray(0, prior.body.length))
-                        ) {
-                          const priorUpToDate =
-                            prior.headers.find(([name]) => name === 'stream-up-to-date')?.[1] ??
-                            (priorEnd === cutoffOffset ? 'true' : 'false');
-                          return new LabStreamReply({
-                            status: 200,
-                            headers: [
-                              ['content-type', 'application/octet-stream'],
-                              ['stream-next-offset', String(priorEnd).padStart(20, '0')],
-                              ['stream-up-to-date', priorUpToDate],
-                            ],
-                            body: new Uint8Array(prior.body),
-                          });
+                      const startIndex = offsetToIndex.get(startByte);
+                      if (startIndex === undefined) throw refuse(400);
+                      if (prior && prior.status === 200) {
+                        let pos = 0;
+                        let idx = startIndex;
+                        while (pos < prior.body.length && idx <= cutoffIndex) {
+                          if (pos + 4 > prior.body.length) throw refuse(502);
+                          const len =
+                            ((prior.body[pos]! << 24) |
+                              (prior.body[pos + 1]! << 16) |
+                              (prior.body[pos + 2]! << 8) |
+                              prior.body[pos + 3]!) >>>
+                            0;
+                          if (len < 1 || len > 8192) throw refuse(502);
+                          const end = pos + 4 + len;
+                          if (end > prior.body.length) throw refuse(502);
+                          verifyRecordAt(view, idx, prior.body.subarray(pos + 4, end));
+                          pos = end;
+                          idx++;
                         }
+                        const priorUpToDate =
+                          prior.headers.find(([name]) => name === 'stream-up-to-date')?.[1] ??
+                          'false';
+                        const priorEnd = startByte + pos;
+                        return new LabStreamReply({
+                          status: 200,
+                          headers: [
+                            ['content-type', 'application/octet-stream'],
+                            ['stream-next-offset', String(priorEnd).padStart(20, '0')],
+                            ['stream-up-to-date', idx > cutoffIndex ? 'true' : priorUpToDate],
+                          ],
+                          body: new Uint8Array(prior.body.subarray(0, pos)),
+                        });
                       }
+                      const readable = Buffer.concat(retained);
                       return new LabStreamReply({
                         status: 200,
                         headers,
@@ -322,7 +397,7 @@ export function makeLabStreamReader(input: {
             const authorizedView = yield* authorize();
             const isHistoricalControlRead = historicalControlOf(authorizedView);
             if (isHistoricalControlRead !== null)
-              return yield* readTruncatedControl(isHistoricalControlRead);
+              return yield* readTruncatedControl(authorizedView, isHistoricalControlRead);
             const url = `${source}/ds/${org}/${captured.stream}${captured.sub ? '/' + captured.sub : ''}${captured.snapshotOffset !== undefined ? '/' + encodeURIComponent(captured.snapshotOffset) : ''}${captured.query ? '?' + captured.query : ''}`;
             const result = yield* Effect.uninterruptible(
               Effect.tryPromise({
@@ -406,7 +481,7 @@ export function makeLabStreamReader(input: {
             const afterView = yield* authorize();
             const afterHistorical = historicalControlOf(afterView);
             if (afterHistorical !== null)
-              return yield* readTruncatedControl(afterHistorical, result);
+              return yield* readTruncatedControl(afterView, afterHistorical, result);
             return result;
           })
         ),

@@ -558,16 +558,77 @@ describe('actual authenticated finite SDK read routes, not snapshot authority', 
             expect(tightReply.status).toBe(200);
             expect(tightReply.body.length).toBe(cutoffBytes);
 
+            const headReader = yield* makeLabStreamReader({
+              genesis: f.anchor,
+              baseUrl: f.server.baseUrl,
+              ledger: () => Effect.sync(() => current),
+              maxBytes: 1,
+            });
+            const headReply = yield* headReader.read({
+              credential: {
+                account: 'synthetic-owner',
+                device: machine.publicKey,
+                genesis: f.anchor,
+                token: 'tok',
+                issuedAt: 0,
+                expiresAt: 1000,
+              },
+              method: 'HEAD',
+              stream: 'control',
+              query: '',
+            });
+            expect(headReply.status).toBe(200);
+            expect(headReply.body.length).toBe(0);
+            expect(headReply.headers.find(([name]) => name === 'stream-next-offset')?.[1]).toBe(
+              String(cutoffBytes).padStart(20, '0')
+            );
+
+            const forgedBody = Buffer.concat([framed[0]!, framed[2]!]);
+            const forgedReader = yield* makeLabStreamReader({
+              genesis: f.anchor,
+              baseUrl: f.server.baseUrl,
+              ledger: () => Effect.sync(() => current),
+              maxBytes: 1024 * 1024,
+              fetch: async () =>
+                new Response(forgedBody, {
+                  status: 200,
+                  headers: {
+                    'content-type': 'application/octet-stream',
+                    'stream-next-offset': String(forgedBody.length).padStart(20, '0'),
+                    'stream-up-to-date': 'true',
+                  },
+                }),
+            });
+            const forgedOutcome = yield* Effect.result(
+              forgedReader.read({
+                credential: {
+                  account: 'synthetic-owner',
+                  device: machine.publicKey,
+                  genesis: f.anchor,
+                  token: 'tok',
+                  issuedAt: 0,
+                  expiresAt: 1000,
+                },
+                method: 'GET',
+                stream: 'control',
+                query: 'offset=-1',
+              })
+            );
+            expect(
+              Result.isFailure(forgedOutcome) &&
+                (forgedOutcome.failure as { status?: number }).status
+            ).toBe(502);
+
             const entered = yield* Deferred.make<void>();
             const gate = new Promise<void>((resolve) => {
               release = resolve;
             });
             let viewNow = preRevokeView;
-            let firstCall = true;
+            let fetchCalls = 0;
             const lyingFetch: typeof fetch = async (input, init) => {
+              fetchCalls++;
               const real = await fetch(input, init);
-              if (firstCall) {
-                firstCall = false;
+              if (fetchCalls === 1) {
                 await Effect.runPromise(Deferred.succeed(entered, undefined));
                 await gate;
                 const body = new Uint8Array(await real.arrayBuffer());
@@ -603,6 +664,7 @@ describe('actual authenticated finite SDK read routes, not snapshot authority', 
             viewNow = current;
             release();
             const reply = yield* Fiber.join(fiber);
+            expect(fetchCalls).toBe(1);
             expect(reply.body.length).toBe(cutoffBytes);
             expect(reply.headers.find(([name]) => name === 'stream-next-offset')?.[1]).toBe(
               String(cutoffBytes).padStart(20, '0')

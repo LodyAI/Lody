@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { ledgerSignerFor } from './ledger-signer';
-import { Cause, Effect, Exit, ManagedRuntime, Result } from 'effect';
+import { Cause, Effect, Exit, Fiber, ManagedRuntime, Result } from 'effect';
 import { TestClock } from 'effect/testing';
 import { getFunctionName } from 'convex/server';
 import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
@@ -1946,9 +1946,8 @@ it('coalesces concurrent snapshot reads on one download and tightens feed limit 
   );
   const ledger = network.ledger('ab'.repeat(32));
 
-  // Item #7: concurrent reads for the same digest share one download (1 manifest + 1 chunk fetch).
   const p1 = Effect.runPromise(
-    ledger.join.readSnapshot(digestOf(snapshotVector.stateDigest), snapshotBudget)
+    ledger.join.readSnapshot(digestOf(snapshotVector.stateDigest), snapshotBudget * 2)
   );
   await entered;
   const p2 = Effect.runPromise(
@@ -1961,16 +1960,75 @@ it('coalesces concurrent snapshot reads on one download and tightens feed limit 
   expect(manifestCalls).toBe(1);
   expect(chunkCalls).toBe(1);
 
-  // Item #8 + #9: maxRecords tightens limit on first page, and a failed continuation retries with cursor alone.
   const first = await Effect.runPromise(ledger.source.readAfter('-1', { maxRecords: 50 }));
   expect(first.nextOffset).toBe('pos-1');
-  const failed = await Effect.runPromiseExit(ledger.source.readAfter('pos-1'));
+  const failed = await Effect.runPromiseExit(ledger.source.readAfter('pos-1', { maxRecords: 49 }));
   expect(Exit.isFailure(failed)).toBe(true);
-  const retried = await Effect.runPromise(ledger.source.readAfter('pos-1'));
+  const retried = await Effect.runPromise(ledger.source.readAfter('pos-1', { maxRecords: 49 }));
   expect(retried.nextOffset).toBe('pos-2');
   expect(calls).toEqual([
     { workspaceId: scope.workspaceId, credential: 'ab'.repeat(32), fromIndex: 0, limit: 50 },
-    { workspaceId: scope.workspaceId, credential: 'ab'.repeat(32), cursor: 'cur-1' },
-    { workspaceId: scope.workspaceId, credential: 'ab'.repeat(32), cursor: 'cur-1' },
+    { workspaceId: scope.workspaceId, credential: 'ab'.repeat(32), cursor: 'cur-1', limit: 49 },
+    { workspaceId: scope.workspaceId, credential: 'ab'.repeat(32), cursor: 'cur-1', limit: 49 },
   ]);
+});
+
+it('cleans up in-flight snapshot state and wakes waiters when a download is interrupted', async () => {
+  const fromHex = (value: string) => new Uint8Array(Buffer.from(value, 'hex'));
+  const manifestBytes = fromHex(snapshotVector.manifestHex);
+  const chunkBytes = fromHex(snapshotVector.snapshotHex);
+  let releaseFirstChunk!: () => void;
+  let firstChunkBlocked = true;
+  const firstChunkGate = new Promise<void>((resolve) => {
+    releaseFirstChunk = resolve;
+  });
+  let chunkEntered!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    chunkEntered = resolve;
+  });
+  const routes = {
+    origin: 'https://deployment.example',
+    sessionToken: () => Effect.succeed('session'),
+    fetch: (async (input: URL | RequestInfo, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname;
+      if (path.endsWith('/manifest')) {
+        return new Response(manifestBytes, {
+          status: 200,
+          headers: { 'content-length': String(manifestBytes.length) },
+        });
+      }
+      if (firstChunkBlocked) {
+        firstChunkBlocked = false;
+        chunkEntered();
+        await new Promise<void>((resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), {
+            once: true,
+          });
+          firstChunkGate.then(resolve);
+        });
+      }
+      return new Response(chunkBytes, {
+        status: 200,
+        headers: { 'content-length': String(chunkBytes.length) },
+      });
+    }) as typeof globalThis.fetch,
+  };
+  const { network } = fixture(async () => page([]), scope, { snapshotRoutes: routes });
+  const ledger = network.ledger('ab'.repeat(32));
+  const digest = digestOf(snapshotVector.stateDigest);
+
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const leader = yield* Effect.forkChild(ledger.join.readSnapshot(digest, snapshotBudget));
+      yield* Effect.promise(() => entered);
+      const waiter = yield* Effect.forkChild(ledger.join.readSnapshot(digest, snapshotBudget));
+      yield* Effect.yieldNow;
+      yield* Fiber.interrupt(leader);
+      const waiterExit = yield* Fiber.await(waiter);
+      expect(Exit.isFailure(waiterExit)).toBe(true);
+      releaseFirstChunk();
+      const retried = yield* ledger.join.readSnapshot(digest, snapshotBudget);
+      expect(Buffer.from(retried).toString('hex')).toBe(snapshotVector.snapshotHex);
+    })
+  );
 });

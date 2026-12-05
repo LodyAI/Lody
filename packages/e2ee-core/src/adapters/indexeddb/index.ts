@@ -614,9 +614,11 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
               })
             )
           ),
-        load: (maxRecords) =>
+        load: (maxRecords, maxBytes) =>
           attempt('LedgerFeedStore', () => {
             if (!integer(maxRecords)) throw failure('LedgerFeedStore', 'capacity');
+            if (maxBytes !== undefined && (!integer(maxBytes) || maxBytes < 1))
+              throw failure('LedgerFeedStore', 'capacity');
             return run('LedgerFeedStore', ['feed', 'records'], 'readonly', (tx, done) =>
               tx.request(tx.store('feed').get(0), (v) => {
                 const r = feedRow(v);
@@ -624,11 +626,17 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
                   done(null);
                   return;
                 }
+                if (
+                  maxBytes !== undefined &&
+                  (r.origin.byteLength > maxBytes || r.tail.bytes > maxBytes)
+                )
+                  throw failure('LedgerFeedStore', 'capacity');
+                if (r.tail.count - r.originCount > maxRecords)
+                  throw failure('LedgerFeedStore', 'capacity');
                 const origin = new Uint8Array(r.origin),
                   tail = copyTail('LedgerFeedStore', r.tail),
                   originCount = r.originCount;
-                if (tail.count - originCount > maxRecords)
-                  throw failure('LedgerFeedStore', 'capacity');
+                let totalBytes = origin.byteLength;
                 const records: Uint8Array[] = [];
                 readSuffix(
                   tx,
@@ -636,6 +644,9 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
                   originCount,
                   tail,
                   (value) => {
+                    totalBytes += value.byteLength;
+                    if (maxBytes !== undefined && totalBytes > maxBytes)
+                      throw failure('LedgerFeedStore', 'capacity');
                     records.push(new Uint8Array(value));
                   },
                   () => done({ origin, originCount, tail, records })

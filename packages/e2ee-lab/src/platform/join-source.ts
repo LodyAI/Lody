@@ -48,15 +48,19 @@ export const labJoinSource = (input: {
         retry: { maxAttempts: 1 },
       });
       const reader = yield* makeLedgerStreamReader({ read: sdk.read.bind(sdk) });
+      const offsets: number[] = [0];
+      let knownTip: { readonly head: Bytes.RecordHash; readonly length: number } | null = null;
       const readWindow = (fromIndex: number, limit: number) =>
         Effect.gen(function* () {
           const slice: Uint8Array[] = [];
-          let index = 0;
-          let byteOffset = 0;
+          const startIndex = Math.min(fromIndex, offsets.length - 1);
+          let index = startIndex;
+          let byteOffset = offsets[startIndex]!;
           let sliceEndByte: number | null = null;
           let lastHash: Bytes.RecordHash | null = null;
-          let offset = '-1';
+          let offset = startIndex === 0 ? '-1' : String(byteOffset).padStart(20, '0');
           const wantEnd = fromIndex + limit;
+          const needTipScan = fromIndex === 0 && knownTip === null;
           for (let pages = 0; pages < 4096; pages++) {
             const page = yield* reader.readAfter(offset);
             for (const record of page.records) {
@@ -67,15 +71,27 @@ export const labJoinSource = (input: {
               }
               lastHash = hashRecordBytes(record);
               index++;
+              if (index >= offsets.length) offsets.push(byteOffset);
+              if (!needTipScan && index >= wantEnd) break;
             }
             offset = page.nextOffset;
-            if (page.upToDate) {
-              if (index === 0 || !lastHash || !offsetToken.test(offset))
+            if (page.upToDate && lastHash && index >= (knownTip?.length ?? 0)) {
+              knownTip = { head: lastHash, length: index };
+            }
+            const reachedWindow = !needTipScan && index >= wantEnd;
+            if (page.upToDate || reachedWindow) {
+              const tip =
+                knownTip && knownTip.length >= index
+                  ? knownTip
+                  : index > 0 && lastHash
+                    ? { head: lastHash, length: index }
+                    : null;
+              if (!tip || (!reachedWindow && !offsetToken.test(offset)))
                 return yield* refused(null, 'invalid-offset');
               const after = sliceEndByte ?? byteOffset;
               return {
                 records: slice,
-                tip: { head: lastHash, length: index },
+                tip,
                 nextOffset: String(after).padStart(20, '0'),
               };
             }

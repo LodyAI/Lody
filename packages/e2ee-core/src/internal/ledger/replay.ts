@@ -362,11 +362,12 @@ export interface RetainedLedgerState {
 }
 /** Canonical state of a genuine view, for its holder's own storage. */
 export function exportVerifiedState(
-  view: LedgerView
+  view: LedgerView,
+  budget?: number
 ): Result.Result<RetainedLedgerState, LedgerError> {
   const state = states.get(view);
   if (!state) return fail('unauthorized');
-  return Result.map(encodeRetainedState(state), ({ bytes, stateDigest }) =>
+  return Result.map(encodeRetainedState(state, budget), ({ bytes, stateDigest }) =>
     Object.freeze({
       bytes,
       genesis: view.genesis,

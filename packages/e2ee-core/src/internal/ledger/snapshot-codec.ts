@@ -497,27 +497,31 @@ export function encodeSignedSnapshot(
 }
 /** A party's own retained state bytes (retained state v7) and the canonical state digest. */
 export function encodeRetainedState(
-  s: InternalState
+  s: InternalState,
+  budget?: number
 ): Result.Result<{ bytes: Uint8Array; stateDigest: Bytes.RecordHash }, LedgerError> {
   return Result.gen(function* () {
     const origin = s.verification === 'endorsed-snapshot' ? s.origin : undefined;
     if (s.verification === 'endorsed-snapshot' && !origin) return yield* fail('canonical');
-    const bytes = yield* encodeRetainedStateV7({
-      tables: yield* tablesOf(s),
-      source: origin
-        ? {
-            kind: 'checkpoint-join',
-            anchorPosition: origin.position,
-            anchorHead: origin.head.toBytes(),
-            anchorStateDigest: origin.stateDigest.toBytes(),
-          }
-        : { kind: 'full-history' },
-      hashesOffset: s.hashesOffset,
-      hashes: Array.from(s.hashes, (hash) => hash.toBytes()),
-      epochPublications: Array.from(s.epochPublications ?? HashMap.empty<number, Uint8Array>())
-        .sort(([a], [b]) => a - b)
-        .map(([epoch, record]) => ({ epoch, record })),
-    });
+    const bytes = yield* encodeRetainedStateV7(
+      {
+        tables: yield* tablesOf(s),
+        source: origin
+          ? {
+              kind: 'checkpoint-join',
+              anchorPosition: origin.position,
+              anchorHead: origin.head.toBytes(),
+              anchorStateDigest: origin.stateDigest.toBytes(),
+            }
+          : { kind: 'full-history' },
+        hashesOffset: s.hashesOffset,
+        hashes: Array.from(s.hashes, (hash) => hash.toBytes()),
+        epochPublications: Array.from(s.epochPublications ?? HashMap.empty<number, Uint8Array>())
+          .sort(([a], [b]) => a - b)
+          .map(([epoch, record]) => ({ epoch, record })),
+      },
+      budget
+    );
     return { bytes, stateDigest: yield* stateDigestOf(s) };
   });
 }
