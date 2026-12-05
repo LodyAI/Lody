@@ -1279,6 +1279,89 @@ describe('Chat-mode schedules carry no project', () => {
     ).toBe(false);
   });
 
+  it('stops a retained replay once the row moved and lets a fresh edit keep the pause', async () => {
+    const docs = new Map<string, LoroDoc>();
+    const rows = new Map<string, unknown>();
+    let interruptPublication = false;
+    let publishPauseDuringFlush = false;
+    let interruptedPauseRow: unknown;
+    const port: ScheduleRepositoryPort = {
+      openPersistedDoc: async (id) => {
+        if (!docs.has(id)) docs.set(id, new LoroDoc());
+        return { doc: docs.get(id)! };
+      },
+      openFlockDoc: async () => ({
+        flock: {
+          scan: () => [...rows].map(([key, value]) => ({ key: JSON.parse(key), value })),
+          get: (key) => rows.get(JSON.stringify(key)),
+          set: (key, value) => {
+            if (interruptPublication) {
+              interruptedPauseRow = value;
+              throw new Error('interrupted publication');
+            }
+            return rows.set(JSON.stringify(key), value);
+          },
+        },
+      }),
+      flush: async () => {
+        if (!publishPauseDuringFlush) return;
+        publishPauseDuringFlush = false;
+        rows.set(JSON.stringify(scheduleRegistryKeys.schedule('guarded')), interruptedPauseRow);
+      },
+    };
+    const repository = new ScheduleRepository(port, 'workspace' as never);
+    await repository.save({
+      scheduleId: 'guarded',
+      draft: chatDraft(),
+      actorId: 'owner',
+      now: 1,
+      activationId: 'activation-1',
+      activityId: 'created',
+      create: true,
+    });
+    interruptPublication = true;
+    await expect(
+      repository.setEnabled({
+        scheduleId: 'guarded',
+        enabled: false,
+        actorId: 'owner',
+        now: 2,
+        activationId: 'activation-P',
+        requestId: 'pause-1',
+        expectedActivationId: 'activation-1',
+      })
+    ).rejects.toThrow('interrupted publication');
+    interruptPublication = false;
+    const rename = {
+      scheduleId: 'guarded',
+      draft: { ...chatDraft(), title: 'Renamed' },
+      actorId: 'owner',
+      now: 3,
+      activationId: 'activation-2',
+      activityId: 'edit',
+      expectedActivationId: 'activation-P',
+    };
+    publishPauseDuringFlush = true;
+    await expect(repository.save(rename)).rejects.toThrow(
+      'Schedule changed while this write was persisting'
+    );
+    await expect(repository.save(rename)).rejects.toThrow('Schedule changed');
+    await repository.save({
+      ...rename,
+      draft: { ...chatDraft(), title: 'Second edit' },
+      now: 4,
+      activationId: 'activation-3',
+      activityId: 'edit-2',
+      expectedActivationId: 'activation-2',
+    });
+    const publishedRow = rows.get(
+      JSON.stringify(scheduleRegistryKeys.schedule('guarded'))
+    ) as { enabled: boolean; activationId: string };
+    expect(publishedRow.enabled).toBe(false);
+    expect(publishedRow.activationId).toBe('activation-3');
+    expect((await repository.read('guarded'))?.definition.title).toBe('Second edit');
+  });
+
   it('a guarded write never overwrites a row published during its durability wait', async () => {
     const docs = new Map<string, LoroDoc>();
     const rows = new Map<string, unknown>();
