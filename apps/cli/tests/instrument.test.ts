@@ -95,30 +95,23 @@ describe('CLI exception ingestion using the real SDK', () => {
     expect(JSON.stringify(bodies)).toContain('redacted_exception');
   });
 
-  it('strips machine, command and error details from real CLI batches while retaining normalized agent provider', async () => {
+  it('uploads every CLI event with its properties except denylisted and SDK-reserved keys', async () => {
     const { writeUsageSharing } = await import('@lody/shared/node/usage-sharing');
     writeUsageSharing(true);
     const { initCliAnalytics, captureCli, flushCliAnalytics } =
       await import('../src/lib/analytics/posthog');
     initCliAnalytics();
-    captureCli('managed_runtime/install_failed', { error_message: 'PRIVATE_DROPPED_EVENT' });
+    captureCli('session/init_completed', {
+      session_id: 'synthetic_session',
+      total_init_ms: 42,
+      error_message: 'PRIVATE_PATH',
+      path: 'PRIVATE_PATH',
+      $lib: 'PRIVATE_SDK_OVERRIDE',
+      platform: 'PRIVATE_PLATFORM',
+    });
     captureCli(
       'acp/agent_config_used',
-      {
-        machine_id: 'PRIVATE_MACHINE',
-        error_message: 'PRIVATE_PATH',
-        cli_type: 'builtin',
-        agent_type: 'codex',
-        nested: { command: 'PRIVATE_COMMAND' },
-      },
-      { tier: 'A', distinctId: 'PRIVATE_OVERRIDE' }
-    );
-    captureCli(
-      'acp/agent_config_used',
-      {
-        cli_type: 'custom',
-        agent_type: 'PRIVATE_CUSTOM_AGENT',
-      },
+      { cli_type: 'custom', agent_type: 'my-agent', nested: { ok: true } },
       { tier: 'A' }
     );
     await flushCliAnalytics();
@@ -127,27 +120,59 @@ describe('CLI exception ingestion using the real SDK', () => {
     expect(bodies[0]).toMatchObject({
       batch: [
         {
-          event: 'acp/agent_config_used',
+          event: 'session/init_completed',
           properties: {
             $lib: 'lody-cli',
             $process_person_profile: false,
             platform: 'cli',
-            cli_type: 'builtin',
-            agent_type: 'codex',
+            session_id: 'synthetic_session',
+            total_init_ms: 42,
           },
         },
         {
           event: 'acp/agent_config_used',
           properties: {
             $lib: 'lody-cli',
-            $process_person_profile: false,
             platform: 'cli',
             cli_type: 'custom',
-            agent_type: 'other',
+            agent_type: 'my-agent',
+            nested: { ok: true },
           },
         },
       ],
     });
+  });
+
+  it('reports a received Session create with its dispatch source and no status transitions', async () => {
+    const { writeUsageSharing } = await import('@lody/shared/node/usage-sharing');
+    writeUsageSharing(true);
+    const { initCliAnalytics, flushCliAnalytics } = await import('../src/lib/analytics/posthog');
+    initCliAnalytics();
+    const { runSilentPromptTurn } = await import('./session-execution-service-helpers');
+    await runSilentPromptTurn({
+      sessionId: 'synthetic-create',
+      hasPromptEventsForTurn: true,
+      prepared: true,
+      create: true,
+      dispatchSource: 'crdt',
+    });
+    await flushCliAnalytics();
+    const events = bodies.flatMap(
+      (body) =>
+        (body as { batch: Array<{ event: string; properties: Record<string, unknown> }> }).batch
+    );
+    expect(events.filter((event) => event.event === 'session/create_received')).toEqual([
+      expect.objectContaining({
+        properties: expect.objectContaining({
+          session_id: 'synthetic-create',
+          dispatch_source: 'crdt',
+          cli_type: 'builtin',
+          agent_type: 'codex',
+          project_kind: 'none',
+        }),
+      }),
+    ]);
+    expect(events.map((event) => event.event)).not.toContain('session/status_changed');
   });
 
   it('honors DO_NOT_TRACK=1 for standalone cloud CLI telemetry', async () => {

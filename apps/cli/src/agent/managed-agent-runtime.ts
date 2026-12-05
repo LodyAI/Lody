@@ -181,7 +181,6 @@ export type ManagedRuntimeDiagnostics = {
   runtimeName: ManagedRuntimeName;
   version: string;
   platformArch: string;
-  runtimeBaseHost?: string;
   proxyEnvPresent: boolean;
   proxyConfiguredForRuntimeUrl: boolean;
 };
@@ -673,18 +672,10 @@ export class ManagedAgentRuntimeManager {
       archive && this.runtimeBaseUrl
         ? this.artifactUrl(name, definition.version, platformArch, archive.fileName)
         : this.runtimeBaseUrl;
-    let runtimeBaseHost: string | undefined;
-    try {
-      runtimeBaseHost = this.runtimeBaseUrl ? new URL(this.runtimeBaseUrl).host : undefined;
-    } catch {
-      runtimeBaseHost = undefined;
-    }
-
     return {
       runtimeName: name,
       version: definition.version,
       platformArch,
-      runtimeBaseHost,
       proxyEnvPresent: resolveCliHttpTransportConfig().proxyEnvPresent,
       proxyConfiguredForRuntimeUrl: targetUrl
         ? Boolean(resolveProxyUrl(targetUrl).proxyUrl)

@@ -1,10 +1,7 @@
 import { usageSharingRevision } from '@lody/shared/node/usage-sharing';
 import {
   getServerNow,
-  isAgentProviderTelemetryEvent,
-  isPostHogProductEvent,
-  isTelemetryCliType,
-  normalizeTelemetryAgentType,
+  POSTHOG_PROPERTY_DENYLIST,
   shouldSampleEvent,
   type AnalyticsSamplingTier,
 } from '@lody/shared';
@@ -17,6 +14,7 @@ const FLUSH_INTERVAL_MS = 30_000;
 const MAX_BUFFER = 100;
 const DEFAULT_FLUSH_TIMEOUT_MS = 2000;
 const VALID_ACCOUNT_ID = /^[a-zA-Z0-9_-]{1,128}$/;
+const DENIED_PROPERTIES = new Set(POSTHOG_PROPERTY_DENYLIST);
 
 interface CliAnalyticsEvent {
   event: string;
@@ -127,7 +125,9 @@ export function isCliAnalyticsEnabled(): boolean {
 }
 
 /**
- * Sample before buffering. Only registered event names and SDK attribution leave the process.
+ * Sample before buffering. Events upload with their own properties except the
+ * shared property denylist; SDK attribution fields are set here and cannot be
+ * overridden by callers.
  */
 export function captureCli(
   eventName: string,
@@ -135,7 +135,7 @@ export function captureCli(
   opts?: { tier?: AnalyticsSamplingTier; sampleRate?: number; distinctId?: string }
 ): void {
   try {
-    if (!state || !isPostHogProductEvent(eventName)) return;
+    if (!state) return;
     const revision = usageSharingRevision();
     if (state.revision !== revision) {
       state.buffer = [];
@@ -148,23 +148,20 @@ export function captureCli(
 
     const serverNow = getServerNow();
     const osName = coarseOsName(process.platform);
-    const props: Record<string, unknown> = {
+    const props: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(properties ?? {})) {
+      if (value !== undefined && !key.startsWith('$') && !DENIED_PROPERTIES.has(key)) {
+        props[key] = value;
+      }
+    }
+    Object.assign(props, {
       $lib: 'lody-cli',
       $lib_version: pkg.version,
       ...(osName ? { $os: osName } : {}),
       $process_person_profile: false,
       platform: 'cli',
       ...(state.accountUserId ? { user_id: state.accountUserId } : {}),
-    };
-    if (isAgentProviderTelemetryEvent(eventName) && properties) {
-      if (isTelemetryCliType(properties.cli_type)) {
-        props.cli_type = properties.cli_type;
-      }
-      const agentType = normalizeTelemetryAgentType(properties.agent_type);
-      if (agentType !== undefined) {
-        props.agent_type = agentType;
-      }
-    }
+    });
 
     state.buffer.push({
       event: eventName,
