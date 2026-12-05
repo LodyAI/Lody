@@ -5729,6 +5729,35 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
               expect(activeGrant2.isCurrent()).toBe(false);
             }
             expect(peerCancelNotices).toBe(2);
+            const clearSecondHaltDb = new DatabaseSync(join(identityDir, 'upgrade-halts.sqlite'));
+            clearSecondHaltDb
+              .prepare('DELETE FROM upgrade_halts WHERE genesis_hash=?')
+              .run(fx.genesisHex);
+            clearSecondHaltDb.close();
+            const activeGrant3 = yield* reopenedAfterHalt.authorizeExecution(
+              'workspace',
+              hex(fx.owner.publicKey.toBytes())
+            );
+            expect(activeGrant3._tag).toBe('Authorized');
+            if (activeGrant3._tag === 'Authorized') {
+              expect(activeGrant3.isCurrent()).toBe(true);
+            }
+            const pinOnlyDir = join(identityDir, 'runtime', materialTransport(prepared));
+            const pinOnlyHaltDb = new DatabaseSync(join(pinOnlyDir, 'ledger-pin.sqlite'));
+            pinOnlyHaltDb.exec(
+              'CREATE TABLE IF NOT EXISTS upgrade_halts(position INTEGER NOT NULL,head BLOB NOT NULL CHECK(length(head)=32),PRIMARY KEY(position,head))'
+            );
+            pinOnlyHaltDb
+              .prepare('INSERT OR IGNORE INTO upgrade_halts(position,head) VALUES(?,?)')
+              .run(fx.checkpointPosition, Buffer.from(fx.checkpointHash, 'hex'));
+            pinOnlyHaltDb.close();
+            if (activeGrant3._tag === 'Authorized') {
+              expect(activeGrant3.isCurrent()).toBe(false);
+            }
+            expect(peerCancelNotices).toBe(3);
+            const cleanPinOnlyDb = new DatabaseSync(join(pinOnlyDir, 'ledger-pin.sqlite'));
+            cleanPinOnlyDb.prepare('DELETE FROM upgrade_halts').run();
+            cleanPinOnlyDb.close();
           } finally {
             yield* Effect.promise(() => reopenedAfterHalt.close());
           }
@@ -5812,7 +5841,12 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
             expect(readGrant.isCurrent?.()).toBe(false);
           }
           let deliveredAcks = 0;
+          let claimCalls = 0;
+          let offerCalls = 0;
           let rpcGrantCurrent = true;
+          let dropDuringRetain = true;
+          let storedResponse: Uint8Array | null = null;
+          let claimedOnce = false;
           const rpcReceiver = makeEncryptedRpcReceiver({
             workspaceId: 'workspace',
             genesis: fx.genesisHex,
@@ -5826,16 +5860,30 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
                   frame: new Uint8Array([1]),
                   args: { userTurnId: 'turn-1' },
                 }),
-              retainIncoming: () => Effect.void,
+              retainIncoming: () =>
+                Effect.sync(() => {
+                  if (dropDuringRetain) {
+                    dropDuringRetain = false;
+                    rpcGrantCurrent = false;
+                  }
+                }),
               sealAck: () => Effect.succeed(new Uint8Array([2])),
               responseStream: () => 'resp',
             } as never,
             journal: () =>
               ({
                 receive: () => undefined,
-                readResponse: () => null,
-                claim: () => ({ state: 'claimed', permit: {} }),
-                retainResponse: () => new Uint8Array([2]),
+                readResponse: () => storedResponse,
+                claim: () => {
+                  claimCalls++;
+                  if (claimedOnce) return { state: 'existing' };
+                  claimedOnce = true;
+                  return { state: 'claimed', permit: {} };
+                },
+                retainResponse: (_permit: unknown, entry: { frame: Uint8Array }) => {
+                  storedResponse = entry.frame;
+                  return entry.frame;
+                },
               }) as never,
             authorize: () =>
               Effect.succeed({
@@ -5844,6 +5892,7 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
               }),
             isOpen: () => true,
             offer: async () => {
+              offerCalls++;
               rpcGrantCurrent = false;
               return { accepted: true } as never;
             },
@@ -5856,7 +5905,100 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
               },
             }
           );
+          expect(claimCalls).toBe(0);
+          expect(offerCalls).toBe(0);
           expect(deliveredAcks).toBe(0);
+          rpcGrantCurrent = true;
+          yield* rpcReceiver(
+            { id: 'req-halt', frame: '01' },
+            {
+              deliver: async () => {
+                deliveredAcks++;
+              },
+            }
+          );
+          expect(claimCalls).toBe(1);
+          expect(offerCalls).toBe(1);
+          expect(deliveredAcks).toBe(0);
+          rpcGrantCurrent = true;
+          yield* rpcReceiver(
+            { id: 'req-halt', frame: '01' },
+            {
+              deliver: async () => {
+                deliveredAcks++;
+              },
+            }
+          );
+          expect(offerCalls).toBe(1);
+          expect(deliveredAcks).toBe(1);
+
+          const { attachNativeEncryptedWorkspace } = yield* Effect.promise(
+            () => import('@lody/shared/node/native-encrypted-workspace')
+          );
+          let holdSealingCalls = 0;
+          let lastSnapshotEnabled: boolean | undefined;
+          let configureRemoteCalls = 0;
+          const inFlightSync = Promise.withResolvers<{ mayWrite: boolean }>();
+          let syncAttempt = 0;
+          const fakeNativeClient = {
+            setSnapshotPolicy: async (_ws: string, policy: { enabled: boolean }) => {
+              lastSnapshotEnabled = policy.enabled;
+            },
+            setLiveTransport: async () => undefined,
+            configureRemote: async () => {
+              configureRemoteCalls++;
+            },
+            createRoom: async () => undefined,
+            holdRoomInterest: async () => ({ release: async () => undefined }),
+            subscribeRemoteStatus: async () => ({ unsubscribe: async () => undefined }),
+            onConnectionStateChange: () => () => undefined,
+            keyringHoldSealing: async () => {
+              holdSealingCalls++;
+            },
+            setAuthToken: async () => undefined,
+            registerAuthProvider: async () => undefined,
+            subscribeAuthErrors: async () => ({ unsubscribe: async () => undefined }),
+          };
+          const attachedNative = yield* Effect.promise(() =>
+            attachNativeEncryptedWorkspace({
+              client: fakeNativeClient as never,
+              workspaceId: 'workspace',
+              genesisHash: fx.genesisHex,
+              writer: 'writer-1',
+              contentToken: async () => ({
+                token: 'tok-1',
+                bucketId: 'bucket-1',
+                gatewayBaseUrl: 'https://synthetic.convex.site',
+                expiresIn: 600,
+              }),
+              syncKeyring: () => {
+                syncAttempt++;
+                return syncAttempt === 1
+                  ? Promise.resolve({ mayWrite: true })
+                  : inFlightSync.promise;
+              },
+              pendingWipe: {
+                read: async () => false,
+                write: async () => undefined,
+                clear: async () => undefined,
+              },
+              identities: {
+                record: async () => undefined,
+                list: async () => ['writer-1'],
+                decideRevocation: async () => false,
+                clear: async () => undefined,
+              },
+            })
+          );
+          expect(lastSnapshotEnabled).toBe(true);
+          expect(configureRemoteCalls).toBe(1);
+          const refreshFlight = attachedNative.refresh();
+          const haltFlight = attachedNative.haltSealing();
+          inFlightSync.resolve({ mayWrite: true });
+          yield* Effect.promise(() => Promise.all([refreshFlight, haltFlight]));
+          expect(holdSealingCalls).toBeGreaterThanOrEqual(1);
+          expect(lastSnapshotEnabled).toBe(false);
+          attachedNative.close();
 
           const extraValidRecord = yield* signLedgerRecord(
             Result.getOrThrow(
@@ -5982,6 +6124,55 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
             .get() as { count: number };
           pinCheckDb.close();
           expect(pinBeforeRecovery.count).toBe(131);
+          let injectedConcurrentStop = false;
+          yield* Effect.promise(() =>
+            expect(
+              openCliE2eeWorkspaceLegacy({
+                accountId: 'account',
+                workspaceId: 'workspace',
+                genesisHash: fx.genesisHex,
+                cloud: makeCloud(async (input) => {
+                  const start = input.cursor === 'page-2' ? 132 : (input.fromIndex ?? 0);
+                  const end = Math.min(recordsWithTwoExtra.length, start + 1);
+                  if (!injectedConcurrentStop && start === 131) {
+                    injectedConcurrentStop = true;
+                    const concurrentDb = new DatabaseSync(
+                      join(identityDir, 'upgrade-halts.sqlite')
+                    );
+                    concurrentDb
+                      .prepare(
+                        'INSERT OR IGNORE INTO upgrade_halts(genesis_hash, position, head_hash, required_version, required_capabilities) VALUES(?,?,?,?,?)'
+                      )
+                      .run(fx.genesisHex, 132, 'ee'.repeat(32), 0, '');
+                    concurrentDb.close();
+                  }
+                  return {
+                    ...page(recordsWithTwoExtra, start, end),
+                    nextCursor: end < recordsWithTwoExtra.length ? 'page-2' : null,
+                    workspaceId: 'workspace',
+                    genesisHash: fx.genesisHex,
+                  };
+                }, fetchMock),
+                keyring: noKeyring,
+                onUnavailable: () => undefined,
+              })
+            ).rejects.toThrow('e2ee_upgrade_required')
+          );
+          const pinAfterConcurrentDb = new DatabaseSync(
+            join(runtimeDirForBoth, 'ledger-pin.sqlite')
+          );
+          const pinAfterConcurrent = pinAfterConcurrentDb
+            .prepare('SELECT count FROM ledger_pin WHERE id=1')
+            .get() as { count: number };
+          pinAfterConcurrentDb.close();
+          expect(pinAfterConcurrent.count).toBe(131);
+          const removeConcurrentStopDb = new DatabaseSync(
+            join(identityDir, 'upgrade-halts.sqlite')
+          );
+          removeConcurrentStopDb
+            .prepare('DELETE FROM upgrade_halts WHERE genesis_hash=? AND head_hash=?')
+            .run(fx.genesisHex, 'ee'.repeat(32));
+          removeConcurrentStopDb.close();
           const caughtUpHost = yield* Effect.promise(() =>
             openCliE2eeWorkspaceLegacy({
               accountId: 'account',
@@ -6158,6 +6349,7 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
           expect(Result.isSuccess(cachedP2)).toBe(true);
           expect(chunk0Fetches).toBe(1);
           clearPersistedSnapshotDownloads(abortDir, dedupSession);
+          expect(existsSync(join(abortDir, 'snapshot-downloads.sqlite'))).toBe(true);
 
           const runtimeDir = join(identityDir, 'runtime', materialTransport(prepared));
           const pinDb = new DatabaseSync(join(runtimeDir, 'ledger-pin.sqlite'));

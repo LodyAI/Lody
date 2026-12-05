@@ -280,6 +280,7 @@ export interface NativeEncryptedWorkspace {
    * new epoch, a ledger advance, a lost permission. Serialized; idempotent.
    */
   refresh(): Promise<void>;
+  haltSealing(): Promise<void>;
   /**
    * Removes this workspace's content from the device after credential-confirmed
    * member removal: writes the pending-wipe marker, clears the keyring,
@@ -421,8 +422,25 @@ export async function attachNativeEncryptedWorkspace(
 
   let serial: Promise<unknown> = Promise.resolve();
   let closed = false;
+  let halted = false;
+  let syncEpoch = 0;
   let slot: { source?: TokenSource } | undefined;
   let interest: Promise<{ release(): Promise<void> } | undefined> | undefined;
+  const pauseRemoteAndSealing = async () => {
+    cancelRetry?.();
+    cancelRetry = undefined;
+    if (slot?.source === options.contentToken) slot.source = undefined;
+    setNativeNamespaceRemote(client, workspaceId, undefined);
+    remoteConfigured = false;
+    void interest?.then((held) => held?.release()).catch(() => {});
+    interest = undefined;
+    setNativeWriterState(client, workspaceId, 'read-only');
+    await client.keyringHoldSealing(workspaceId, options.writer);
+    await client.setSnapshotPolicy(workspaceId, {
+      ...NATIVE_ENCRYPTED_SNAPSHOT_POLICY,
+      enabled: false,
+    });
+  };
   const holdLiveRooms = async () => {
     const rooms = nativeLiveRooms(workspaceId, options.machineId);
     for (const room of rooms)
@@ -430,16 +448,30 @@ export async function attachNativeEncryptedWorkspace(
     return client.holdRoomInterest(workspaceId, rooms);
   };
   const install = async () => {
-    const { mayWrite } = await options.syncKeyring();
-    if (!closed) setNativeWriterState(client, workspaceId, mayWrite ? 'bound' : 'read-only');
+    const myEpoch = syncEpoch;
+    if (closed || halted) return;
+    let mayWrite: boolean;
+    try {
+      ({ mayWrite } = await options.syncKeyring());
+    } catch (error) {
+      await pauseRemoteAndSealing().catch(() => {});
+      throw error;
+    }
+    if (closed || halted || myEpoch !== syncEpoch) {
+      await pauseRemoteAndSealing().catch(() => {});
+      return;
+    }
+    setNativeWriterState(client, workspaceId, mayWrite ? 'bound' : 'read-only');
     await client.setSnapshotPolicy(workspaceId, {
       ...NATIVE_ENCRYPTED_SNAPSHOT_POLICY,
       enabled: mayWrite,
     });
     if (options.webSocket === false) await client.setLiveTransport(workspaceId, { mode: 'sse' });
-    if (!closed) slot ??= await serveTokens(client, workspaceId, options.contentToken, mayWrite);
-    if (!closed && !remoteConfigured) await configureContentRemote().catch(() => {});
-    if (!closed && remoteConfigured)
+    if (!closed && !halted && myEpoch === syncEpoch)
+      slot ??= await serveTokens(client, workspaceId, options.contentToken, mayWrite);
+    if (!closed && !halted && myEpoch === syncEpoch && !remoteConfigured)
+      await configureContentRemote().catch(() => {});
+    if (!closed && !halted && myEpoch === syncEpoch && remoteConfigured)
       interest ??= holdLiveRooms().catch(() => {
         interest = undefined;
         return undefined;
@@ -467,7 +499,7 @@ export async function attachNativeEncryptedWorkspace(
   let cancelRetry: (() => void) | undefined;
   const scheduleRetry = options.scheduleRetry ?? timerRetry;
   const armRetry = () => {
-    if (closed || remoteConfigured || cancelRetry) return;
+    if (closed || halted || remoteConfigured || cancelRetry) return;
     const delay = retryDelay;
     retryDelay = Math.min(retryDelay * 2, REMOTE_RETRY_MAX_MS);
     cancelRetry = scheduleRetry(() => {
@@ -526,10 +558,19 @@ export async function attachNativeEncryptedWorkspace(
   return {
     refresh: () => {
       if (closed) return Promise.resolve();
+      halted = false;
+      syncEpoch += 1;
       cancelRetry?.();
       cancelRetry = undefined;
       retryDelay = REMOTE_RETRY_FIRST_MS;
       return reinstall();
+    },
+    haltSealing: () => {
+      halted = true;
+      syncEpoch += 1;
+      return run(async () => {
+        await pauseRemoteAndSealing();
+      });
     },
     wipe: () =>
       run(async () => {

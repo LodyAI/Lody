@@ -1,4 +1,4 @@
-import { Clock, Effect } from 'effect';
+import { Clock, Effect, Result } from 'effect';
 import type { E2eeDispatchInput, E2eeDispatchAck } from '@lody/shared/e2ee-rpc';
 import {
   makeEncryptedStreamsEnvelopeDelivery,
@@ -31,6 +31,7 @@ export function makeEncryptedRpcReceiver(options: {
   trace?: (event: E2eeRpcTiming) => void;
 }) {
   const pendingResponses = new Map<string, { permit: RealtimeStartPermit; frame: Uint8Array }>();
+  const pendingAcks = new Map<string, { permit: RealtimeStartPermit; ack: E2eeDispatchAck }>();
   const deliver = options.client ? makeEncryptedStreamsEnvelopeDelivery(options.client) : null;
   return Effect.fnUntraced(function* (
     envelope: { id: string; frame: string },
@@ -79,20 +80,40 @@ export function makeEncryptedRpcReceiver(options: {
       }
     }
     if (!response) {
-      if (pendingResponses.size >= 32) return;
+      const pendingAck = pendingAcks.get(opened.requestId);
+      if (pendingAck) {
+        if (!options.isOpen() || authorization.isCurrent?.() === false) return;
+        response = yield* options.native.sealAck(options.machineId, opened, pendingAck.ack);
+        const originalResponse = response;
+        pendingResponses.set(opened.requestId, {
+          permit: pendingAck.permit,
+          frame: originalResponse,
+        });
+        pendingAcks.delete(opened.requestId);
+        yield* attempt(() =>
+          journal.retainResponse(pendingAck.permit, { index: 0, frame: originalResponse })
+        );
+        pendingResponses.delete(opened.requestId);
+      }
+    }
+    if (!response) {
+      if (pendingResponses.size + pendingAcks.size >= 32) return;
       yield* options.native.retainIncoming(options.machineId, opened);
+      if (!options.isOpen() || authorization.isCurrent?.() === false) return;
       const claim = yield* attempt(() => journal.claim(request));
-      if (claim.state !== 'claimed' || !options.isOpen() || authorization.isCurrent?.() === false)
-        return;
+      if (claim.state !== 'claimed') return;
       yield* mark('journal', opened.args.userTurnId);
       const ack = yield* Effect.tryPromise({
         try: () => options.offer(opened.args),
         catch: (cause) => cause,
       });
-      if (!options.isOpen() || authorization.isCurrent?.() === false) return;
-      response = yield* options.native.sealAck(options.machineId, opened, ack);
+      pendingAcks.set(opened.requestId, { permit: claim.permit, ack });
+      const sealed = yield* Effect.result(options.native.sealAck(options.machineId, opened, ack));
+      if (Result.isFailure(sealed)) return;
+      response = sealed.success;
       const originalResponse = response;
       pendingResponses.set(opened.requestId, { permit: claim.permit, frame: originalResponse });
+      pendingAcks.delete(opened.requestId);
       yield* attempt(() =>
         journal.retainResponse(claim.permit, { index: 0, frame: originalResponse })
       );

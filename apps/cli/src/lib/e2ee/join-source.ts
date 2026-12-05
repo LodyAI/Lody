@@ -1,4 +1,4 @@
-import { mkdirSync, unlinkSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Data, Deferred, Effect, Result } from 'effect';
@@ -309,20 +309,8 @@ export function clearPersistedSnapshotDownloads(directory: string, pairingSessio
     } catch {
       db.exec('ROLLBACK');
     }
-    const remaining = db.prepare('SELECT COUNT(*) AS n FROM downloads').get() as
-      | { n?: number }
-      | undefined;
     db.close();
     db = undefined;
-    if (remaining?.n === 0) {
-      for (const suffix of ['', '-wal', '-shm']) {
-        try {
-          unlinkSync(dbPath + suffix);
-        } catch {
-          undefined;
-        }
-      }
-    }
   } catch {
     try {
       db?.close();
@@ -433,7 +421,7 @@ export function makeCliLedgerJoinSource(options: {
           | undefined;
         if (!row) {
           db.exec('COMMIT');
-          return { status: 'reserved' };
+          return { status: 'contended' };
         }
         const effectiveCap = Math.min(row.budget, cap, totalBytes);
         if (row.exhausted === 1 || row.consumed + expectedLen > effectiveCap) {

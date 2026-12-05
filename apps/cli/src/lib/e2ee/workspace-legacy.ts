@@ -1227,6 +1227,7 @@ async function openWorkspaceOwned(
   };
   let authorityConfirmedAt: AuthorityStamp | undefined;
   let credentialFailureHandler: (cause: unknown) => void = () => {};
+  let onNativeUpgradeHalt: (() => void) | undefined;
   const directory = cliE2eeIdentityDirectory(options.accountId, options.workspaceId);
   let activation: z.infer<typeof Activation> | undefined;
   if (requireActivation) {
@@ -1706,7 +1707,10 @@ async function openWorkspaceOwned(
         ...(genesisRecord ? { genesisRecord } : {}),
         ...(checkpointJoin ? { checkpointJoin } : {}),
         ...(!genesisRecord && !checkpointJoin ? { genesisHash: genesis } : {}),
-        onUpgradeRequired: () => hooks.onUpgradeRequired?.(),
+        onUpgradeRequired: () => {
+          onNativeUpgradeHalt?.();
+          hooks.onUpgradeRequired?.();
+        },
         checkWorkspaceUpgradeHalt: () =>
           earliestUpgradeRequiredPosition(directory, binding.genesisHash),
         onVerifiedLedger: (
@@ -1922,24 +1926,40 @@ async function openWorkspaceOwned(
               } while (catchupCursor && candidateView.length <= maxSupportedStopPos);
               formalView = candidateView;
             }
-            for (const stop of stopsAfterCommit) {
-              if (!canClearUpgradeStop(stop, formalView, hasVerifiedTip, Bytes.recordHash)) {
-                return yield* Effect.fail(new Error('e2ee_upgrade_required'));
-              }
-            }
-            for (const pinStop of pinStopsAfterCommit) {
-              const head = Bytes.recordHash(bytes(pinStop.headHex));
-              if (Result.isFailure(head)) {
-                return yield* Effect.fail(new Error('e2ee_upgrade_required'));
-              }
-              const verifiedPast = hasVerifiedTip(formalView, {
-                head: head.success,
-                length: pinStop.position + 1,
+            const verifyStopsAgainstView = (
+              wsStops: readonly PersistedUpgradeStop[],
+              pStops: readonly { readonly position: number; readonly headHex: string }[],
+              view: import('@lody/e2ee-core/protocol').LedgerView
+            ) =>
+              Effect.gen(function* () {
+                for (const stop of wsStops) {
+                  if (!canClearUpgradeStop(stop, view, hasVerifiedTip, Bytes.recordHash)) {
+                    return yield* Effect.fail(new Error('e2ee_upgrade_required'));
+                  }
+                }
+                for (const pinStop of pStops) {
+                  const head = Bytes.recordHash(bytes(pinStop.headHex));
+                  if (Result.isFailure(head)) {
+                    return yield* Effect.fail(new Error('e2ee_upgrade_required'));
+                  }
+                  const verifiedPast = hasVerifiedTip(view, {
+                    head: head.success,
+                    length: pinStop.position + 1,
+                  });
+                  if (Result.isFailure(verifiedPast) || !verifiedPast.success) {
+                    return yield* Effect.fail(new Error('e2ee_upgrade_required'));
+                  }
+                }
               });
-              if (Result.isFailure(verifiedPast) || !verifiedPast.success) {
-                return yield* Effect.fail(new Error('e2ee_upgrade_required'));
-              }
-            }
+            yield* verifyStopsAgainstView(stopsAfterCommit, pinStopsAfterCommit, formalView);
+            const preCommitWorkspaceStops = yield* Effect.try({
+              try: () => readUpgradeRequiredStops(directory, binding.genesisHash),
+              catch: () => new Error('e2ee_upgrade_required'),
+            });
+            const preCommitPinStops = yield* runtime
+              .pendingPinUpgradeStops()
+              .pipe(Effect.mapError(() => new Error('e2ee_upgrade_required')));
+            yield* verifyStopsAgainstView(preCommitWorkspaceStops, preCommitPinStops, formalView);
             if (catchupPageCount > 0) {
               let committed = 0;
               for (const row of catchupDb
@@ -1951,19 +1971,19 @@ async function openWorkspaceOwned(
                   .ingest(page, 'cloud', { deferVerifiedCheck: committed < catchupPageCount })
                   .pipe(Effect.mapError(() => new Error('e2ee_upgrade_required')));
               }
-            } else if (pinStopsAfterCommit.length > 0) {
+            } else if (preCommitPinStops.length > 0) {
               yield* runtime
                 .reconcilePinUpgradeStops()
                 .pipe(Effect.mapError(() => new Error('e2ee_upgrade_required')));
             }
+            for (const stop of preCommitWorkspaceStops) {
+              yield* Effect.try({
+                try: () => clearUpgradeRequiredStop(directory, stop),
+                catch: () => new Error('e2ee_upgrade_required'),
+              });
+            }
           })
         );
-        for (const stop of stopsAfterCommit) {
-          yield* Effect.try({
-            try: () => clearUpgradeRequiredStop(directory, stop),
-            catch: () => new Error('e2ee_upgrade_required'),
-          });
-        }
         const recheckedStops = yield* Effect.try({
           try: () => readUpgradeRequiredStops(directory, binding.genesisHash),
           catch: () => new Error('e2ee_upgrade_required'),
@@ -2409,6 +2429,9 @@ async function openWorkspaceOwned(
   /** This machine's writer in the native engine keyring (K1: bound to this connection). */
   const nativeWriter = `machine:${opened.signingPublicKey}`;
   let nativeEngine: { handle: NativeEncryptedWorkspace; dataDir: string } | undefined;
+  onNativeUpgradeHalt = () => {
+    void nativeEngine?.handle.haltSealing().catch(() => undefined);
+  };
   /**
    * Native engine mode (specs/native-engine-cloud-e2ee.md, phase 1): the engine
    * seals and opens this workspace's rooms with keys this verified runtime installs.
@@ -2416,6 +2439,7 @@ async function openWorkspaceOwned(
    */
   const attachNativeEngine = async (client: RepoClient, dataDir: string) => {
     if (closed) throw new Error('e2ee_closed');
+    if (opened.runtime.hasExternalUpgradeHalt()) throw new Error('e2ee_upgrade_required');
     if (nativeEngine) throw new Error('e2ee_native_engine_attached');
     const { Bytes } = await import('@lody/e2ee-core/protocol');
     const genesis = Result.getOrThrow(Bytes.genesisHash(bytes(binding.genesisHash)));

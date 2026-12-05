@@ -38,6 +38,7 @@ import {
   CandidateProtector,
   DeviceIdentity,
   EngineKeyringSink,
+  EngineKeyringSinkError,
   InstalledKeyStore,
   KeyProtector,
   KeyMailbox,
@@ -751,10 +752,33 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
     );
   const guard = () => (closed ? Effect.fail(failure('closed')) : Effect.void);
   let retainedWriteEpoch: number | undefined;
+  const pinDbPath = join(options.directory, 'ledger-pin.sqlite');
+  const readPinUpgradeHaltSync = (): number | null => {
+    if (!existsSync(pinDbPath)) return null;
+    try {
+      const pinDb = new DatabaseSync(pinDbPath, { readOnly: true });
+      try {
+        const hasTable = pinDb
+          .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='upgrade_halts'")
+          .get();
+        if (!hasTable) return null;
+        const row = pinDb.prepare('SELECT MIN(position) AS pos FROM upgrade_halts').get() as
+          | { pos?: number | null }
+          | undefined;
+        return typeof row?.pos === 'number' ? row.pos : null;
+      } finally {
+        pinDb.close();
+      }
+    } catch {
+      return 0;
+    }
+  };
   let externalHaltNotified = false;
   const checkExternalUpgradeHalt = (): number | null => {
     const external = options.checkWorkspaceUpgradeHalt?.() ?? null;
-    if (external === null) {
+    const pin = readPinUpgradeHaltSync();
+    const stop = external === null ? pin : pin === null ? external : Math.min(external, pin);
+    if (stop === null) {
       externalHaltNotified = false;
       return null;
     }
@@ -769,7 +793,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
         undefined;
       }
     }
-    return external;
+    return stop;
   };
   const effectiveUpgradeRequired = () =>
     verified.upgradeRequired().pipe(
@@ -1101,25 +1125,47 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
           if (!ingestOptions?.deferVerifiedCheck) {
             const updatedVerifiedView = yield* verified.current();
             options.onVerifiedLedger?.(updatedVerifiedView, executionGeneration);
-            if (length - compactedAt >= 64) {
-              const compacted = yield* Effect.result(
-                Effect.gen(function* () {
-                  const origin = yield* feed
-                    .rebase()
-                    .pipe(Effect.provideService(VerifiedLedger, verified));
-                  yield* sql(() => saveRetainedOrigin(db, origin));
+          }
+          if (length - compactedAt >= 64) {
+            const compacted = yield* Effect.result(
+              Effect.gen(function* () {
+                const rebaseVerified = ingestOptions?.deferVerifiedCheck
+                  ? (() => {
+                      let acceptedView: import('@lody/e2ee-core/protocol').LedgerView | undefined;
+                      return {
+                        prepare: () =>
+                          feed.current().pipe(
+                            Effect.map((s) => {
+                              acceptedView = s.view;
+                            })
+                          ),
+                        service: {
+                          ...verified,
+                          current: () =>
+                            acceptedView
+                              ? Effect.succeed(acceptedView)
+                              : Effect.fail(new VerifiedLedgerError({ reason: 'storage' })),
+                          ensureCurrent: () => Effect.void,
+                        },
+                      };
+                    })()
+                  : undefined;
+                if (rebaseVerified) yield* rebaseVerified.prepare();
+                const origin = yield* feed
+                  .rebase()
+                  .pipe(Effect.provideService(VerifiedLedger, rebaseVerified?.service ?? verified));
+                yield* sql(() => saveRetainedOrigin(db, origin));
+              })
+            );
+            if (Result.isFailure(compacted)) {
+              // Only safe diagnostics: the accepted ledger and pin remain durable.
+              yield* Effect.sync(() =>
+                console.warn('[E2EE] Ledger compaction pending', {
+                  code: 'e2ee_ledger_compaction_pending',
                 })
-              );
-              if (Result.isFailure(compacted)) {
-                // Only safe diagnostics: the accepted ledger and pin remain durable.
-                yield* Effect.sync(() =>
-                  console.warn('[E2EE] Ledger compaction pending', {
-                    code: 'e2ee_ledger_compaction_pending',
-                  })
-                ).pipe(Effect.ignoreCause);
-              }
-              compactedAt = length;
+              ).pipe(Effect.ignoreCause);
             }
+            compactedAt = length;
           }
           return yield* status();
         })
@@ -1257,9 +1303,50 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
      * epoch, and its own writer or a hold. Idempotent; key bytes reach only `sink`.
      */
     syncEngineKeyring: (sink: EngineKeyringSink['Service']) =>
-      guard().pipe(
-        Effect.andThen(
-          Effect.scoped(
+      serial.withPermit(
+        Effect.gen(function* () {
+          yield* guard();
+          const initialStop = yield* effectiveUpgradeRequired();
+          if (initialStop !== null) {
+            yield* sink.holdSealing().pipe(Effect.ignoreCause);
+            return yield* failure('upgrade-required');
+          }
+          const guardedSink: EngineKeyringSink['Service'] = {
+            ...sink,
+            installSigner: () =>
+              Effect.gen(function* () {
+                const stop = yield* effectiveUpgradeRequired().pipe(
+                  Effect.mapError(
+                    (cause) => new EngineKeyringSinkError({ operation: 'installSigner', cause })
+                  )
+                );
+                if (stop !== null) {
+                  yield* sink.holdSealing().pipe(Effect.ignoreCause);
+                  return yield* new EngineKeyringSinkError({
+                    operation: 'installSigner',
+                    cause: failure('upgrade-required'),
+                  });
+                }
+                return yield* sink.installSigner();
+              }),
+            releaseSealing: () =>
+              Effect.gen(function* () {
+                const stop = yield* effectiveUpgradeRequired().pipe(
+                  Effect.mapError(
+                    (cause) => new EngineKeyringSinkError({ operation: 'releaseSealing', cause })
+                  )
+                );
+                if (stop !== null) {
+                  yield* sink.holdSealing().pipe(Effect.ignoreCause);
+                  return yield* new EngineKeyringSinkError({
+                    operation: 'releaseSealing',
+                    cause: failure('upgrade-required'),
+                  });
+                }
+                return yield* sink.releaseSealing();
+              }),
+          };
+          return yield* Effect.scoped(
             Effect.flatMap(
               Layer.build(
                 EngineKeyringSync.layer.pipe(
@@ -1272,6 +1359,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
                           Effect.gen(function* () {
                             const stop = yield* effectiveUpgradeRequired();
                             if (stop !== null) {
+                              yield* sink.holdSealing().pipe(Effect.ignoreCause);
                               return yield* new VerifiedLedgerError({
                                 reason: 'upgrade-required',
                               });
@@ -1280,15 +1368,15 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
                           }),
                         upgradeRequired: () => effectiveUpgradeRequired(),
                       }),
-                      Layer.succeed(EngineKeyringSink, sink)
+                      Layer.succeed(EngineKeyringSink, guardedSink)
                     )
                   )
                 )
               ),
               (built) => Context.get(built, EngineKeyringSync).sync()
             )
-          )
-        )
+          );
+        })
       ),
     /** This device's execution intent v2 signature and verified ledger claim (formats-v1 §14). */
     signExecutionIntent: (request: E2eeIntentSigningRequest) =>
