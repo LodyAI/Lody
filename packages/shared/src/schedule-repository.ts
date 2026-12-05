@@ -204,11 +204,12 @@ export class ScheduleRepository {
     pause = false,
     assertCurrent?: () => void,
     expectedActivationId?: string,
-    replayActivationId?: string
+    replayActivationId?: string,
+    activityKind?: 'edited' | 'created' | 'deleted' | 'manual_run' | 'paused' | 'resumed'
   ): Promise<void> {
     if (pause && document.definition.enabled)
       throw new Error('Schedule pause must disable execution');
-    const row = buildScheduleRegistryRow(document);
+    let row = buildScheduleRegistryRow(document);
     const e2eeIntent = pause ? undefined : await this.declaration(document);
     const handle = await this.repo.openPersistedDoc(getScheduleRoomId(row.scheduleId));
     const mirror = new Mirror({
@@ -231,20 +232,34 @@ export class ScheduleRepository {
         ) as { activationId?: string } | undefined;
         const documentVersion = current?.definition.activationId;
         const lastEntry = current?.timeline.at(-1);
-        const completingInterruptedEdit =
+        // Completion requires the committed document view and a row still at
+        // the entry's base; edits over toggles keep the published enabled state.
+        const completingInterruptedPublish =
           documentVersion === expectedActivationId &&
           published?.activationId !== undefined &&
-          lastEntry?.kind === 'edited' &&
-          published.activationId === lastEntry.baseActivationId;
+          published.activationId === lastEntry?.baseActivationId;
         const documentMoved =
           documentVersion !== expectedActivationId &&
           !(replayActivationId !== undefined && documentVersion === replayActivationId);
         const rowMoved =
           published?.activationId !== expectedActivationId &&
           !(replayActivationId !== undefined && published?.activationId === replayActivationId) &&
-          !completingInterruptedEdit;
-        if (completingInterruptedEdit && published?.activationId !== undefined)
+          !completingInterruptedPublish;
+        if (completingInterruptedPublish && published?.activationId !== undefined) {
           publishBaseline = published.activationId;
+          const entry = document.timeline.at(-1);
+          if (entry !== undefined) entry.baseActivationId = publishBaseline;
+          if (
+            activityKind === 'edited' &&
+            (lastEntry?.kind === 'paused' || lastEntry?.kind === 'resumed')
+          ) {
+            const publishedRow = published as { enabled?: boolean };
+            if (typeof publishedRow.enabled === 'boolean') {
+              document.definition.enabled = publishedRow.enabled;
+              row = buildScheduleRegistryRow(document);
+            }
+          }
+        }
         if (documentMoved || rowMoved)
           throw new ScheduleChangedError('Schedule changed since this edit was started');
       }
@@ -432,7 +447,14 @@ export class ScheduleRepository {
       ...(message ? { message } : {}),
       timeline: [...(previous?.timeline ?? []), activity],
     };
-    await this.write(document, false, args.assertCurrent, args.expectedActivationId);
+    await this.write(
+      document,
+      false,
+      args.assertCurrent,
+      args.expectedActivationId,
+      undefined,
+      activity.kind
+    );
     return document;
   }
 
@@ -487,7 +509,14 @@ export class ScheduleRepository {
         baseActivationId: toggleBase,
       })
     );
-    await this.write(document, !args.enabled, undefined, args.expectedActivationId);
+    await this.write(
+      document,
+      !args.enabled,
+      undefined,
+      args.expectedActivationId,
+      undefined,
+      kind
+    );
   }
 
   /**
