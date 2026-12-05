@@ -209,6 +209,7 @@ const readChunk = (
   hooks?: {
     readonly reserve?: (index: number, expectedLen: number) => ReserveResult;
     readonly settle?: (
+      index: number,
       reservedLen: number,
       actualBytes: number,
       accepted?: { readonly index: number; readonly data: Uint8Array },
@@ -242,7 +243,7 @@ const readChunk = (
     ) => {
       if (settled) return;
       settled = true;
-      hooks?.settle?.(expectedLen, actualBytes, accepted, exhausted);
+      hooks?.settle?.(index, expectedLen, actualBytes, accepted, exhausted);
     };
     return attemptRoute(access, async (signal) => {
       const response = await requestRoute(
@@ -270,6 +271,11 @@ const readChunk = (
         Effect.sync(() => {
           settleOnce(undefined, error.code === 'oversize');
         })
+      ),
+      Effect.onInterrupt(() =>
+        Effect.sync(() => {
+          settleOnce(undefined, false);
+        })
       )
     );
   });
@@ -280,7 +286,7 @@ function openSnapshotDownloadsDb(directory: string): DatabaseSync {
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(join(directory, SNAPSHOT_DOWNLOADS_DB));
   db.exec(
-    'PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS downloads(session_id TEXT NOT NULL, state_digest TEXT NOT NULL, budget INTEGER NOT NULL, consumed INTEGER NOT NULL, reserved INTEGER NOT NULL DEFAULT 0, exhausted INTEGER NOT NULL DEFAULT 0, manifest BLOB, PRIMARY KEY(session_id, state_digest)); CREATE TABLE IF NOT EXISTS chunks(session_id TEXT NOT NULL, state_digest TEXT NOT NULL, chunk_index INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(session_id, state_digest, chunk_index));'
+    'PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS downloads(session_id TEXT NOT NULL, state_digest TEXT NOT NULL, budget INTEGER NOT NULL, consumed INTEGER NOT NULL, reserved INTEGER NOT NULL DEFAULT 0, exhausted INTEGER NOT NULL DEFAULT 0, manifest BLOB, PRIMARY KEY(session_id, state_digest)); CREATE TABLE IF NOT EXISTS chunks(session_id TEXT NOT NULL, state_digest TEXT NOT NULL, chunk_index INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(session_id, state_digest, chunk_index)); CREATE TABLE IF NOT EXISTS inflight(session_id TEXT NOT NULL, state_digest TEXT NOT NULL, chunk_index INTEGER NOT NULL, reserved_len INTEGER NOT NULL, PRIMARY KEY(session_id, state_digest, chunk_index));'
   );
   const cols = db.prepare('PRAGMA table_info(downloads)').all() as Array<{ name?: string }>;
   if (!cols.some((col) => col.name === 'reserved')) {
@@ -296,6 +302,7 @@ export function clearPersistedSnapshotDownloads(directory: string, pairingSessio
     db = new DatabaseSync(dbPath);
     db.exec('BEGIN IMMEDIATE');
     try {
+      db.prepare('DELETE FROM inflight WHERE session_id=?').run(pairingSessionId);
       db.prepare('DELETE FROM chunks WHERE session_id=?').run(pairingSessionId);
       db.prepare('DELETE FROM downloads WHERE session_id=?').run(pairingSessionId);
       db.exec('COMMIT');
@@ -410,6 +417,13 @@ export function makeCliLedgerJoinSource(options: {
           db.exec('COMMIT');
           return { status: 'cached', data: new Uint8Array(cachedRow.data) };
         }
+        const inflightRow = db
+          .prepare('SELECT 1 FROM inflight WHERE session_id=? AND state_digest=? AND chunk_index=?')
+          .get(options.persistence.pairingSessionId, digestHex, index);
+        if (inflightRow !== undefined) {
+          db.exec('COMMIT');
+          return { status: 'contended' };
+        }
         const row = db
           .prepare(
             'SELECT budget,consumed,reserved,exhausted FROM downloads WHERE session_id=? AND state_digest=?'
@@ -431,6 +445,9 @@ export function makeCliLedgerJoinSource(options: {
           return { status: 'contended' };
         }
         db.prepare(
+          'INSERT INTO inflight(session_id,state_digest,chunk_index,reserved_len) VALUES(?,?,?,?)'
+        ).run(options.persistence.pairingSessionId, digestHex, index, expectedLen);
+        db.prepare(
           'UPDATE downloads SET reserved=reserved+? WHERE session_id=? AND state_digest=?'
         ).run(expectedLen, options.persistence.pairingSessionId, digestHex);
         db.exec('COMMIT');
@@ -445,6 +462,7 @@ export function makeCliLedgerJoinSource(options: {
   };
   const settleChunk = (
     digestHex: string,
+    index: number,
     reservedLen: number,
     actualBytes: number,
     accepted?: { readonly index: number; readonly data: Uint8Array },
@@ -455,6 +473,9 @@ export function makeCliLedgerJoinSource(options: {
     try {
       db.exec('BEGIN IMMEDIATE');
       try {
+        db.prepare(
+          'DELETE FROM inflight WHERE session_id=? AND state_digest=? AND chunk_index=?'
+        ).run(options.persistence.pairingSessionId, digestHex, index);
         if (accepted) {
           db.prepare(
             'INSERT OR REPLACE INTO chunks(session_id,state_digest,chunk_index,data) VALUES(?,?,?,?)'
@@ -686,8 +707,8 @@ export function makeCliLedgerJoinSource(options: {
                     active!.budget,
                     active!.manifest.totalBytes
                   ),
-                settle: (reservedLen, actualBytes, accepted, exhausted) =>
-                  settleChunk(digestHex, reservedLen, actualBytes, accepted, exhausted),
+                settle: (index, reservedLen, actualBytes, accepted, exhausted) =>
+                  settleChunk(digestHex, index, reservedLen, actualBytes, accepted, exhausted),
               })
             );
             if (Result.isFailure(chunk)) {

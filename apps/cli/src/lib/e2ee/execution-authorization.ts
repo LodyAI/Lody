@@ -387,6 +387,7 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
               return denied('not-authorized');
             const isCurrent = () =>
               !closed &&
+              !(options.runtime.hasExternalUpgradeHalt?.() ?? false) &&
               options.runtime.executionGeneration() === generation &&
               shared.isCurrent() &&
               current({

@@ -752,7 +752,11 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
   let externalHaltNotified = false;
   const checkExternalUpgradeHalt = (): number | null => {
     const external = options.checkWorkspaceUpgradeHalt?.() ?? null;
-    if (external !== null && !externalHaltNotified) {
+    if (external === null) {
+      externalHaltNotified = false;
+      return null;
+    }
+    if (!externalHaltNotified) {
       externalHaltNotified = true;
       executionGeneration += 1;
       executionAuthority.abort(new Error('e2ee_upgrade_required'));
@@ -940,6 +944,40 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
           };
         })
       ),
+    pendingPinUpgradeStops: () =>
+      serial.withPermit(
+        Effect.gen(function* () {
+          yield* guard();
+          return yield* sql(() => {
+            const pinDb = new DatabaseSync(join(options.directory, 'ledger-pin.sqlite'), {
+              readOnly: true,
+            });
+            try {
+              const hasTable = pinDb
+                .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='upgrade_halts'")
+                .get();
+              if (!hasTable) return [];
+              const rows = pinDb
+                .prepare('SELECT position, head FROM upgrade_halts ORDER BY position ASC')
+                .all() as Array<{ position: number; head: Uint8Array }>;
+              return rows.map((row) => ({
+                position: Number(row.position),
+                headHex: hex(new Uint8Array(row.head)),
+              }));
+            } finally {
+              pinDb.close();
+            }
+          });
+        })
+      ),
+    reconcilePinUpgradeStops: () =>
+      serial.withPermit(
+        Effect.gen(function* () {
+          yield* guard();
+          const updatedVerifiedView = yield* verified.current();
+          options.onVerifiedLedger?.(updatedVerifiedView, executionGeneration);
+        })
+      ),
     /** The caller supplies raw, bounded cloud DTO pages. Every suffix is verified locally.
      * `local-handoff` admits one same-user desktop page of at most 2048 untrusted records,
      * verified identically; verification precedes persistence, so a rejection keeps nothing. */
@@ -951,7 +989,8 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
         nextCursor: string | null;
         checkpoint: { length: number; headHash: string };
       },
-      source: 'cloud' | 'local-handoff' = 'cloud'
+      source: 'cloud' | 'local-handoff' = 'cloud',
+      ingestOptions?: { readonly deferVerifiedCheck?: boolean }
     ) =>
       serial.withPermit(
         Effect.gen(function* () {
@@ -1057,26 +1096,28 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
                   : Effect.void;
               })
             );
-          const updatedVerifiedView = yield* verified.current();
-          options.onVerifiedLedger?.(updatedVerifiedView, executionGeneration);
-          if (length - compactedAt >= 64) {
-            const compacted = yield* Effect.result(
-              Effect.gen(function* () {
-                const origin = yield* feed
-                  .rebase()
-                  .pipe(Effect.provideService(VerifiedLedger, verified));
-                yield* sql(() => saveRetainedOrigin(db, origin));
-              })
-            );
-            if (Result.isFailure(compacted)) {
-              // Only safe diagnostics: the accepted ledger and pin remain durable.
-              yield* Effect.sync(() =>
-                console.warn('[E2EE] Ledger compaction pending', {
-                  code: 'e2ee_ledger_compaction_pending',
+          if (!ingestOptions?.deferVerifiedCheck) {
+            const updatedVerifiedView = yield* verified.current();
+            options.onVerifiedLedger?.(updatedVerifiedView, executionGeneration);
+            if (length - compactedAt >= 64) {
+              const compacted = yield* Effect.result(
+                Effect.gen(function* () {
+                  const origin = yield* feed
+                    .rebase()
+                    .pipe(Effect.provideService(VerifiedLedger, verified));
+                  yield* sql(() => saveRetainedOrigin(db, origin));
                 })
-              ).pipe(Effect.ignoreCause);
+              );
+              if (Result.isFailure(compacted)) {
+                // Only safe diagnostics: the accepted ledger and pin remain durable.
+                yield* Effect.sync(() =>
+                  console.warn('[E2EE] Ledger compaction pending', {
+                    code: 'e2ee_ledger_compaction_pending',
+                  })
+                ).pipe(Effect.ignoreCause);
+              }
+              compactedAt = length;
             }
-            compactedAt = length;
           }
           return yield* status();
         })
@@ -1239,8 +1280,20 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
         genesis,
         resource,
         signer: options.device.ledgerSigner,
-        ledger: () => guard().pipe(Effect.andThen(verified.current())),
-        readEpochKey: (epoch) => history.read(epoch),
+        ledger: () =>
+          Effect.gen(function* () {
+            yield* guard();
+            const stop = yield* effectiveUpgradeRequired();
+            if (stop !== null) return yield* failure('upgrade-required');
+            return yield* verified.current();
+          }),
+        readEpochKey: (epoch) =>
+          Effect.gen(function* () {
+            yield* guard();
+            const stop = yield* effectiveUpgradeRequired();
+            if (stop !== null) return yield* failure('upgrade-required');
+            return yield* history.read(epoch);
+          }),
       }),
     /** Coalescing belongs to the caller's single background refresh owner. */
     receiveKeys: () =>

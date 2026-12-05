@@ -82,12 +82,14 @@ export function makeEncryptedRpcReceiver(options: {
       if (pendingResponses.size >= 32) return;
       yield* options.native.retainIncoming(options.machineId, opened);
       const claim = yield* attempt(() => journal.claim(request));
-      if (claim.state !== 'claimed' || !options.isOpen()) return;
+      if (claim.state !== 'claimed' || !options.isOpen() || authorization.isCurrent?.() === false)
+        return;
       yield* mark('journal', opened.args.userTurnId);
       const ack = yield* Effect.tryPromise({
         try: () => options.offer(opened.args),
         catch: (cause) => cause,
       });
+      if (!options.isOpen() || authorization.isCurrent?.() === false) return;
       response = yield* options.native.sealAck(options.machineId, opened, ack);
       const originalResponse = response;
       pendingResponses.set(opened.requestId, { permit: claim.permit, frame: originalResponse });
@@ -97,7 +99,7 @@ export function makeEncryptedRpcReceiver(options: {
       pendingResponses.delete(opened.requestId);
       // ACK remains progress. Never finish the distinct agent-start execution claim here.
     }
-    if (!options.isOpen()) return;
+    if (!options.isOpen() || authorization.isCurrent?.() === false) return;
     const saved = response;
     if (sink) {
       yield* Effect.tryPromise({

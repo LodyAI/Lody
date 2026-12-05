@@ -1784,76 +1784,162 @@ async function openWorkspaceOwned(
         try: () => readUpgradeRequiredStops(directory, binding.genesisHash),
         catch: () => new Error('e2ee_upgrade_required'),
       });
-      if (stopsAfterCommit.length > 0 || pendingUpgradeStops.length > 0) {
+      const pinStopsAfterCommit = yield* runtime
+        .pendingPinUpgradeStops()
+        .pipe(Effect.mapError(() => new Error('e2ee_upgrade_required')));
+      if (
+        stopsAfterCommit.length > 0 ||
+        pendingUpgradeStops.length > 0 ||
+        pinStopsAfterCommit.length > 0
+      ) {
         const { extendLedgerEffect, hasVerifiedTip } = yield* Effect.promise(
           () => import('@lody/e2ee-core/protocol')
         );
+        const { upgradeHaltOf } = yield* Effect.promise(() => import('@lody/e2ee-core'));
         let formalView = yield* runtime.verifiedViewForMaintenance();
-        const maxSupportedStopPos = stopsAfterCommit
-          .filter((stop) => isStopSupportedByClient(stop))
-          .reduce((max, stop) => Math.max(max, stop.position), -1);
-        const catchupPages: E2eeWorkspaceHistoryPage[] = [];
-        if (
-          stopsAfterCommit.every((stop) => isStopSupportedByClient(stop)) &&
-          maxSupportedStopPos >= formalView.length
-        ) {
-          let candidateView = formalView;
-          let catchupCursor: string | undefined;
-          let catchupCheckpoint: Parameters<CloudE2eePort['getHistory']>[0]['checkpoint'];
-          do {
-            const expectedNextIndex = candidateView.length;
-            const nextPage = yield* Effect.tryPromise({
-              try: () =>
-                options.cloud.getHistory(
-                  {
-                    workspaceId: options.workspaceId,
-                    credential,
-                    ...(catchupCursor
-                      ? { cursor: catchupCursor, checkpoint: catchupCheckpoint }
-                      : {
-                          fromIndex: expectedNextIndex,
-                          limit: E2EE_HISTORY_MAX_PAGE_RECORDS,
-                        }),
-                  },
-                  options.signal
-                ),
-              catch: () => new Error('e2ee_upgrade_required'),
-            });
-            catchupCheckpoint ??= { ...nextPage.checkpoint };
+        const maxSupportedStopPos = [
+          ...stopsAfterCommit
+            .filter((stop) => isStopSupportedByClient(stop))
+            .map((stop) => stop.position),
+          ...pinStopsAfterCommit.map((stop) => stop.position),
+        ].reduce((max, pos) => Math.max(max, pos), -1);
+        const catchupDbFile = join(
+          directory,
+          `recovery-catchup-${randomBytes(12).toString('hex')}.sqlite`
+        );
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* Effect.addFinalizer(() =>
+              Effect.tryPromise({
+                try: async () => {
+                  for (const suffix of ['', '-wal', '-shm']) {
+                    await unlink(catchupDbFile + suffix).catch(() => undefined);
+                  }
+                },
+                catch: () => undefined,
+              }).pipe(Effect.ignoreCause)
+            );
+            const catchupDb = yield* Effect.acquireRelease(
+              Effect.sync(() => {
+                const connection = new DatabaseSync(catchupDbFile);
+                connection.exec(
+                  'PRAGMA journal_mode=WAL; CREATE TABLE pages(seq INTEGER PRIMARY KEY AUTOINCREMENT, page_json TEXT NOT NULL)'
+                );
+                return connection;
+              }),
+              (connection) =>
+                Effect.sync(() => {
+                  try {
+                    connection.close();
+                  } catch {
+                    undefined;
+                  }
+                })
+            );
+            const insertCatchupPage = catchupDb.prepare('INSERT INTO pages(page_json) VALUES(?)');
+            let catchupPageCount = 0;
             if (
-              nextPage.workspaceId !== options.workspaceId ||
-              nextPage.genesisHash !== binding.genesisHash ||
-              nextPage.checkpoint.length !== catchupCheckpoint.length ||
-              nextPage.checkpoint.headHash !== catchupCheckpoint.headHash ||
-              nextPage.startIndex !== expectedNextIndex ||
-              nextPage.recordsHex.length > E2EE_HISTORY_MAX_PAGE_RECORDS ||
-              expectedNextIndex + nextPage.recordsHex.length > catchupCheckpoint.length ||
-              (nextPage.nextCursor !== null && nextPage.recordsHex.length === 0)
+              stopsAfterCommit.every((stop) => isStopSupportedByClient(stop)) &&
+              maxSupportedStopPos >= formalView.length
             ) {
-              return yield* Effect.fail(new Error('e2ee_upgrade_required'));
+              let candidateView = formalView;
+              let catchupCursor: string | undefined;
+              let catchupCheckpoint: Parameters<CloudE2eePort['getHistory']>[0]['checkpoint'];
+              do {
+                const expectedNextIndex = candidateView.length;
+                const nextPage = yield* Effect.tryPromise({
+                  try: () =>
+                    options.cloud.getHistory(
+                      {
+                        workspaceId: options.workspaceId,
+                        credential,
+                        ...(catchupCursor
+                          ? { cursor: catchupCursor, checkpoint: catchupCheckpoint }
+                          : {
+                              fromIndex: expectedNextIndex,
+                              limit: E2EE_HISTORY_MAX_PAGE_RECORDS,
+                            }),
+                      },
+                      options.signal
+                    ),
+                  catch: () => new Error('e2ee_upgrade_required'),
+                });
+                catchupCheckpoint ??= { ...nextPage.checkpoint };
+                if (
+                  nextPage.workspaceId !== options.workspaceId ||
+                  nextPage.genesisHash !== binding.genesisHash ||
+                  nextPage.checkpoint.length !== catchupCheckpoint.length ||
+                  nextPage.checkpoint.headHash !== catchupCheckpoint.headHash ||
+                  nextPage.startIndex !== expectedNextIndex ||
+                  nextPage.recordsHex.length > E2EE_HISTORY_MAX_PAGE_RECORDS ||
+                  expectedNextIndex + nextPage.recordsHex.length > catchupCheckpoint.length ||
+                  (nextPage.nextCursor !== null && nextPage.recordsHex.length === 0)
+                ) {
+                  return yield* Effect.fail(new Error('e2ee_upgrade_required'));
+                }
+                if (nextPage.recordsHex.length > 0) {
+                  const rawRecords = nextPage.recordsHex.map(bytes);
+                  candidateView = yield* extendLedgerEffect(candidateView, rawRecords, {
+                    length: candidateView.length + rawRecords.length,
+                    head: hashRecordBytes(rawRecords.at(-1)!),
+                  }).pipe(
+                    Effect.catch((error) => {
+                      const halt = upgradeHaltOf(error);
+                      if (!halt) return Effect.fail(new Error('e2ee_upgrade_required'));
+                      return Effect.try({
+                        try: () => recordUpgradeRequiredStop(directory, binding.genesisHash, halt),
+                        catch: () => new Error('e2ee_upgrade_required'),
+                      }).pipe(
+                        Effect.andThen(
+                          Effect.sync(() => hooks.onUpgradeRequired?.()).pipe(Effect.ignoreCause)
+                        ),
+                        Effect.andThen(Effect.fail(new Error('e2ee_upgrade_required')))
+                      );
+                    })
+                  );
+                  insertCatchupPage.run(JSON.stringify(nextPage));
+                  catchupPageCount += 1;
+                }
+                catchupCursor = nextPage.nextCursor ?? undefined;
+              } while (catchupCursor && candidateView.length <= maxSupportedStopPos);
+              formalView = candidateView;
             }
-            if (nextPage.recordsHex.length > 0) {
-              const rawRecords = nextPage.recordsHex.map(bytes);
-              candidateView = yield* extendLedgerEffect(candidateView, rawRecords, {
-                length: candidateView.length + rawRecords.length,
-                head: hashRecordBytes(rawRecords.at(-1)!),
-              }).pipe(Effect.mapError(() => new Error('e2ee_upgrade_required')));
-              catchupPages.push(nextPage);
+            for (const stop of stopsAfterCommit) {
+              if (!canClearUpgradeStop(stop, formalView, hasVerifiedTip, Bytes.recordHash)) {
+                return yield* Effect.fail(new Error('e2ee_upgrade_required'));
+              }
             }
-            catchupCursor = nextPage.nextCursor ?? undefined;
-          } while (catchupCursor && candidateView.length <= maxSupportedStopPos);
-          formalView = candidateView;
-        }
-        for (const stop of stopsAfterCommit) {
-          if (!canClearUpgradeStop(stop, formalView, hasVerifiedTip, Bytes.recordHash)) {
-            return yield* Effect.fail(new Error('e2ee_upgrade_required'));
-          }
-        }
-        for (const page of catchupPages) {
-          yield* runtime
-            .ingest(page)
-            .pipe(Effect.mapError(() => new Error('e2ee_upgrade_required')));
-        }
+            for (const pinStop of pinStopsAfterCommit) {
+              const head = Bytes.recordHash(bytes(pinStop.headHex));
+              if (Result.isFailure(head)) {
+                return yield* Effect.fail(new Error('e2ee_upgrade_required'));
+              }
+              const verifiedPast = hasVerifiedTip(formalView, {
+                head: head.success,
+                length: pinStop.position + 1,
+              });
+              if (Result.isFailure(verifiedPast) || !verifiedPast.success) {
+                return yield* Effect.fail(new Error('e2ee_upgrade_required'));
+              }
+            }
+            if (catchupPageCount > 0) {
+              let committed = 0;
+              for (const row of catchupDb
+                .prepare('SELECT page_json FROM pages ORDER BY seq ASC')
+                .iterate() as Iterable<{ page_json: string }>) {
+                committed += 1;
+                const page = JSON.parse(row.page_json) as E2eeWorkspaceHistoryPage;
+                yield* runtime
+                  .ingest(page, 'cloud', { deferVerifiedCheck: committed < catchupPageCount })
+                  .pipe(Effect.mapError(() => new Error('e2ee_upgrade_required')));
+              }
+            } else if (pinStopsAfterCommit.length > 0) {
+              yield* runtime
+                .reconcilePinUpgradeStops()
+                .pipe(Effect.mapError(() => new Error('e2ee_upgrade_required')));
+            }
+          })
+        );
         for (const stop of stopsAfterCommit) {
           yield* Effect.try({
             try: () => clearUpgradeRequiredStop(directory, stop),
@@ -1864,7 +1950,10 @@ async function openWorkspaceOwned(
           try: () => readUpgradeRequiredStops(directory, binding.genesisHash),
           catch: () => new Error('e2ee_upgrade_required'),
         });
-        if (recheckedStops.length > 0) {
+        const recheckedPinStops = yield* runtime
+          .pendingPinUpgradeStops()
+          .pipe(Effect.mapError(() => new Error('e2ee_upgrade_required')));
+        if (recheckedStops.length > 0 || recheckedPinStops.length > 0) {
           return yield* Effect.fail(new Error('e2ee_upgrade_required'));
         }
       }

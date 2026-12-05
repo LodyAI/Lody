@@ -43,6 +43,7 @@ import {
   prepareEpochEnvelope,
   prepareLedgerRecord,
   sealHistoryPacket,
+  transportKeyHex,
   evidenceKeyBundle,
   verifyLedger,
 } from '@lody/e2ee-core/protocol';
@@ -58,6 +59,8 @@ import {
 import { makeNodeE2eeCustody } from '@lody/e2ee-core/adapters/node-custody';
 import { makeCliE2eeCustody } from '../src/lib/e2ee/custody';
 import { makeCliE2eeRuntime } from '../src/lib/e2ee/runtime';
+import { makeCliE2eeExecutionAuthorization } from '../src/lib/e2ee/execution-authorization';
+import { makeEncryptedRpcReceiver } from '../src/lib/e2ee/realtime-rpc';
 import { openMachinePairingJournal } from '../src/lib/e2ee/pairing-journal';
 import { Lody } from '../src/lib/lody';
 import { makeDesktopLocalPairing } from '../../electron/src/main/services/e2ee-local-pairing.mts';
@@ -5687,6 +5690,27 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
             if (activeGrant._tag === 'Authorized') {
               expect(activeGrant.isCurrent()).toBe(true);
             }
+            const resolvedContent = reopenedAfterHalt.content.resolve({
+              kind: 'doc',
+              docId: 'peer-halt',
+            });
+            expect(resolvedContent.mode).toBe('protected');
+            if (resolvedContent.mode !== 'protected') {
+              throw new Error('Expected protected content mode');
+            }
+            const validDocInput = {
+              context: {
+                protocol: 'loro-streams-crdt-payload-protection',
+                version: 2,
+                kind: 'update_batch',
+              } as const,
+              plaintext: new TextEncoder().encode('peer-halt-doc-edit'),
+              additionalData: () => new Uint8Array([7]),
+            };
+            const sealedBeforeHalt = yield* Effect.promise(() =>
+              resolvedContent.config.provider.seal(validDocInput)
+            );
+            expect(sealedBeforeHalt).toHaveProperty('sealed');
             const peerHaltsDb = new DatabaseSync(join(identityDir, 'upgrade-halts.sqlite'));
             peerHaltsDb
               .prepare(
@@ -5709,27 +5733,41 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
               _tag: 'Denied',
               reason: 'e2ee_upgrade_required',
             });
-            const resolvedContent = reopenedAfterHalt.content.resolve({
-              kind: 'doc',
-              docId: 'peer-halt',
-            });
-            expect(resolvedContent.mode).toBe('protected');
-            if (resolvedContent.mode !== 'protected') {
-              throw new Error('Expected protected content mode');
-            }
+            yield* Effect.promise(() =>
+              expect(resolvedContent.config.provider.seal(validDocInput)).rejects.toThrow()
+            );
             yield* Effect.promise(() =>
               expect(
-                resolvedContent.config.provider.seal({
-                  plaintext: new Uint8Array([1, 2, 3]),
-                  context: {
-                    docId: 'session:peer-halt',
-                    roomId: 'session:peer-halt',
-                    seq: 1,
-                    kind: 'update',
-                  },
+                reopenedAfterHalt.requestFeature({
+                  type: 'list-sessions',
+                  timeoutMs: 1_000,
                 } as never)
               ).rejects.toThrow()
             );
+            const clearFirstHaltDb = new DatabaseSync(join(identityDir, 'upgrade-halts.sqlite'));
+            clearFirstHaltDb
+              .prepare('DELETE FROM upgrade_halts WHERE genesis_hash=?')
+              .run(fx.genesisHex);
+            clearFirstHaltDb.close();
+            const activeGrant2 = yield* reopenedAfterHalt.authorizeExecution(
+              'workspace',
+              hex(fx.owner.publicKey.toBytes())
+            );
+            expect(activeGrant2._tag).toBe('Authorized');
+            if (activeGrant2._tag === 'Authorized') {
+              expect(activeGrant2.isCurrent()).toBe(true);
+            }
+            const peerHaltsDb2 = new DatabaseSync(join(identityDir, 'upgrade-halts.sqlite'));
+            peerHaltsDb2
+              .prepare(
+                'INSERT INTO upgrade_halts(genesis_hash, position, head_hash, required_version, required_capabilities) VALUES(?,?,?,?,?)'
+              )
+              .run(fx.genesisHex, fx.checkpointPosition, fx.checkpointHash, 99, '');
+            peerHaltsDb2.close();
+            if (activeGrant2._tag === 'Authorized') {
+              expect(activeGrant2.isCurrent()).toBe(false);
+            }
+            expect(peerCancelNotices).toBe(2);
           } finally {
             yield* Effect.promise(() => reopenedAfterHalt.close());
           }
@@ -5738,6 +5776,126 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
               rm(join(identityDir, `upgrade-halts.sqlite${suffix}`), { force: true })
             );
           }
+
+          let simulatedExternalHalt: number | null = null;
+          const admittedState = admittedView.inspectState();
+          const ownerDeviceInfo = admittedState.devices.get(hex(fx.owner.deviceId))!;
+          const ownerMembershipHex = hex(ownerDeviceInfo.membershipId.toBytes());
+          const memberEntry = [...admittedState.devices.values()].find(
+            (d) =>
+              hex(d.membershipId.toBytes()) !== ownerMembershipHex &&
+              admittedState.members.has(hex(d.membershipId.toBytes())) &&
+              d.kind !== 'recovery'
+          )!;
+          const memberDeviceKeyHex = transportKeyHex(memberEntry);
+          const memberReadGate = yield* makeCliE2eeExecutionAuthorization({
+            workspaceId: 'workspace',
+            credential: 'cred-1',
+            cloud: makeCloud(async (input) => {
+              const start = input.fromIndex ?? 0;
+              return {
+                ...page(admittedRecords, start, admittedRecords.length),
+                workspaceId: 'workspace',
+                genesisHash: fx.genesisHex,
+              };
+            }, fetchMock),
+            sessionSharing: () => Effect.succeed({ allowed: true, isCurrent: () => true }),
+            runtime: {
+              status: () =>
+                Effect.succeed({
+                  writeEpoch: 0,
+                  length: admittedView.length,
+                  headHash: hex(admittedView.head.toBytes()),
+                  position: `p1:workspace:${admittedView.length}:0`,
+                  epoch: 0,
+                  rotationRequired: false,
+                  hasCurrentKey: true,
+                  devicePublicKey: materialTransport(prepared),
+                  deviceId: prepared.deviceId,
+                  membershipId: ownerMembershipHex,
+                  protection: 'local',
+                  upgradeRequired: simulatedExternalHalt,
+                }),
+              ingest: () =>
+                Effect.succeed({
+                  writeEpoch: 0,
+                  length: admittedView.length,
+                  headHash: hex(admittedView.head.toBytes()),
+                  position: `p1:workspace:${admittedView.length}:0`,
+                  epoch: 0,
+                  rotationRequired: false,
+                  hasCurrentKey: true,
+                  devicePublicKey: materialTransport(prepared),
+                  deviceId: prepared.deviceId,
+                  membershipId: ownerMembershipHex,
+                  protection: 'local',
+                  upgradeRequired: simulatedExternalHalt,
+                }),
+              executionLedger: () => Effect.succeed(admittedView),
+              executionGeneration: () => 1,
+              upgradeRequired: () => Effect.succeed(simulatedExternalHalt),
+              hasExternalUpgradeHalt: () => simulatedExternalHalt !== null,
+            },
+          });
+          const readGrant = yield* memberReadGate.authorizeSessionRead(
+            'workspace',
+            memberDeviceKeyHex,
+            'shared-session'
+          );
+          expect(readGrant._tag === 'Authorized' ? 'Authorized' : readGrant.reason).toBe(
+            'Authorized'
+          );
+          if (readGrant._tag === 'Authorized') {
+            expect(readGrant.isCurrent?.()).toBe(true);
+            simulatedExternalHalt = fx.checkpointPosition;
+            expect(readGrant.isCurrent?.()).toBe(false);
+          }
+          let deliveredAcks = 0;
+          let rpcGrantCurrent = true;
+          const rpcReceiver = makeEncryptedRpcReceiver({
+            workspaceId: 'workspace',
+            genesis: fx.genesisHex,
+            machineId: prepared.deviceId,
+            native: {
+              openDispatch: () =>
+                Effect.succeed({
+                  requestId: 'req-halt',
+                  requesterDevice: hex(fx.owner.publicKey.toBytes()),
+                  expiresAt: Date.now() + 60_000,
+                  frame: new Uint8Array([1]),
+                  args: { userTurnId: 'turn-1' },
+                }),
+              retainIncoming: () => Effect.void,
+              sealAck: () => Effect.succeed(new Uint8Array([2])),
+              responseStream: () => 'resp',
+            } as never,
+            journal: () =>
+              ({
+                receive: () => undefined,
+                readResponse: () => null,
+                claim: () => ({ state: 'claimed', permit: {} }),
+                retainResponse: () => new Uint8Array([2]),
+              }) as never,
+            authorize: () =>
+              Effect.succeed({
+                _tag: 'Authorized' as const,
+                isCurrent: () => rpcGrantCurrent,
+              }),
+            isOpen: () => true,
+            offer: async () => {
+              rpcGrantCurrent = false;
+              return { accepted: true } as never;
+            },
+          });
+          yield* rpcReceiver(
+            { id: 'req-halt', frame: '01' },
+            {
+              deliver: async () => {
+                deliveredAcks++;
+              },
+            }
+          );
+          expect(deliveredAcks).toBe(0);
 
           const extraValidRecord = yield* signLedgerRecord(
             Result.getOrThrow(
@@ -5748,6 +5906,27 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
             ),
             fx.owner
           );
+          const extraValidView = Result.getOrThrow(
+            extendLedger(admittedView, [extraValidRecord], {
+              length: admittedView.length + 1,
+              head: hashRecordBytes(extraValidRecord),
+            })
+          );
+          const extraValidRecord2 = yield* signLedgerRecord(
+            Result.getOrThrow(
+              prepareLedgerCommand(extraValidView, fx.owner.publicKey, {
+                _tag: 'DeclareCapabilities',
+                capabilities: [1, 2],
+              })
+            ),
+            fx.owner
+          );
+          const newCapBody = [hashRecordBytes(admitRecord).toBytes(), fx.owner.deviceId, [9, [3]]];
+          const newCapSig = yield* fx.owner.ledgerSigner.signControl(
+            new TextEncoder().encode('lody-e2ee/sig/v2\0'),
+            Result.getOrThrow(encodeCbor(newCapBody))
+          );
+          const unsupportedCapRecord = Result.getOrThrow(encodeCbor([newCapBody, newCapSig]));
           const forkedExtraRecord = yield* signLedgerRecord(
             Result.getOrThrow(
               prepareLedgerCommand(admittedView, fx.owner.publicKey, {
@@ -5757,10 +5936,12 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
             ),
             fx.owner
           );
-          const recordsWithExtra = [...admittedRecords, extraValidRecord];
+          const recordsWithTwoExtra = [...admittedRecords, extraValidRecord, extraValidRecord2];
+          const recordsWithUnsupportedCap = [...admittedRecords, unsupportedCapRecord];
           const recordsWithFork = [...admittedRecords, forkedExtraRecord];
-          const extraHash = hashRecordBytes(extraValidRecord);
-          const extraHashHex = hex(extraHash.toBytes());
+          const extraHash2 = hashRecordBytes(extraValidRecord2);
+          const extraHash2Hex = hex(extraHash2.toBytes());
+          const unsupportedCapHashHex = hex(hashRecordBytes(unsupportedCapRecord).toBytes());
           const catchupHaltsDb = new DatabaseSync(join(identityDir, 'upgrade-halts.sqlite'));
           catchupHaltsDb.exec(
             "CREATE TABLE IF NOT EXISTS upgrade_halts(genesis_hash TEXT NOT NULL, position INTEGER NOT NULL, head_hash TEXT NOT NULL, required_version INTEGER NOT NULL DEFAULT 0, required_capabilities TEXT NOT NULL DEFAULT '', PRIMARY KEY(genesis_hash, position, head_hash, required_version, required_capabilities))"
@@ -5769,7 +5950,7 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
             .prepare(
               'INSERT INTO upgrade_halts(genesis_hash, position, head_hash, required_version, required_capabilities) VALUES(?,?,?,?,?)'
             )
-            .run(fx.genesisHex, 131, extraHashHex, 0, '');
+            .run(fx.genesisHex, 132, extraHash2Hex, 0, '');
           catchupHaltsDb.close();
           const runtimeDirForBoth = join(identityDir, 'runtime', materialTransport(prepared));
           const pinHaltsDb = new DatabaseSync(join(runtimeDirForBoth, 'ledger-pin.sqlite'));
@@ -5778,8 +5959,39 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
           );
           pinHaltsDb
             .prepare('INSERT OR IGNORE INTO upgrade_halts(position,head) VALUES(?,?)')
-            .run(131, extraHash.toBytes());
+            .run(132, extraHash2.toBytes());
           pinHaltsDb.close();
+          yield* Effect.promise(() =>
+            expect(
+              openCliE2eeWorkspaceLegacy({
+                accountId: 'account',
+                workspaceId: 'workspace',
+                genesisHash: fx.genesisHex,
+                cloud: makeCloud(async (input) => {
+                  const start = input.fromIndex ?? 0;
+                  const end = Math.min(
+                    recordsWithUnsupportedCap.length,
+                    start + (input.limit ?? recordsWithUnsupportedCap.length)
+                  );
+                  return {
+                    ...page(recordsWithUnsupportedCap, start, end),
+                    workspaceId: 'workspace',
+                    genesisHash: fx.genesisHex,
+                  };
+                }, fetchMock),
+                keyring: noKeyring,
+                onUnavailable: () => undefined,
+              })
+            ).rejects.toThrow('e2ee_upgrade_required')
+          );
+          expect(readUpgradeRequiredStops(identityDir, fx.genesisHex)).toContainEqual(
+            expect.objectContaining({ position: 131, headHash: unsupportedCapHashHex })
+          );
+          const cleanNewStopDb = new DatabaseSync(join(identityDir, 'upgrade-halts.sqlite'));
+          cleanNewStopDb
+            .prepare('DELETE FROM upgrade_halts WHERE genesis_hash=? AND position=131')
+            .run(fx.genesisHex);
+          cleanNewStopDb.close();
           yield* Effect.promise(() =>
             expect(
               openCliE2eeWorkspaceLegacy({
@@ -5815,13 +6027,11 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
               workspaceId: 'workspace',
               genesisHash: fx.genesisHex,
               cloud: makeCloud(async (input) => {
-                const start = input.fromIndex ?? 0;
-                const end = Math.min(
-                  recordsWithExtra.length,
-                  start + (input.limit ?? recordsWithExtra.length)
-                );
+                const start = input.cursor === 'page-2' ? 132 : (input.fromIndex ?? 0);
+                const end = Math.min(recordsWithTwoExtra.length, start + 1);
                 return {
-                  ...page(recordsWithExtra, start, end),
+                  ...page(recordsWithTwoExtra, start, end),
+                  nextCursor: end < recordsWithTwoExtra.length ? 'page-2' : null,
                   workspaceId: 'workspace',
                   genesisHash: fx.genesisHex,
                 };
@@ -5832,7 +6042,13 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
           );
           try {
             expect(readUpgradeRequiredStops(identityDir, fx.genesisHex)).toHaveLength(0);
-            expect((yield* Effect.promise(() => caughtUpHost.status())).length).toBe(132);
+            expect((yield* Effect.promise(() => caughtUpHost.status())).length).toBe(133);
+            const pinAfterDb = new DatabaseSync(join(runtimeDirForBoth, 'ledger-pin.sqlite'));
+            const remainingPinHalts = pinAfterDb
+              .prepare('SELECT COUNT(*) AS n FROM upgrade_halts')
+              .get() as { n: number };
+            pinAfterDb.close();
+            expect(remainingPinHalts.n).toBe(0);
           } finally {
             yield* Effect.promise(() => caughtUpHost.close());
           }
@@ -5919,6 +6135,68 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
           );
           expect(Result.isSuccess(a4)).toBe(true);
           clearPersistedSnapshotDownloads(abortDir, 'bb'.repeat(16));
+
+          let chunk0Fetches = 0;
+          const chunk0Started = Promise.withResolvers<void>();
+          const chunk0Gate = Promise.withResolvers<void>();
+          const gatedFetch: typeof fetch = async (input, init) => {
+            const url =
+              typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+            if (url.includes('/chunks/0')) {
+              chunk0Fetches++;
+              chunk0Started.resolve();
+              await chunk0Gate.promise;
+            }
+            return fetchMock(input, init);
+          };
+          const dedupSession = 'cc'.repeat(16);
+          const dedupSrc1 = makeCliLedgerJoinSource({
+            workspaceId: 'workspace',
+            genesisHex: fx.genesisHex,
+            credential: 'cred-1',
+            persistence: { directory: abortDir, pairingSessionId: dedupSession },
+            cloud: {
+              getHistory: async () => {
+                throw new Error('unused');
+              },
+              snapshotRoutes: { origin: 'https://synthetic.convex.site', fetch: gatedFetch },
+            },
+          });
+          const dedupSrc2 = makeCliLedgerJoinSource({
+            workspaceId: 'workspace',
+            genesisHex: fx.genesisHex,
+            credential: 'cred-1',
+            persistence: { directory: abortDir, pairingSessionId: dedupSession },
+            cloud: {
+              getHistory: async () => {
+                throw new Error('unused');
+              },
+              snapshotRoutes: { origin: 'https://synthetic.convex.site', fetch: gatedFetch },
+            },
+          });
+          const inFlightP1 = Effect.runPromise(
+            Effect.result(
+              dedupSrc1.readSnapshot(stateDigest, fx.archive.snapshotBytes.byteLength * 10)
+            )
+          );
+          yield* Effect.promise(() => chunk0Started.promise);
+          const contendedP2 = yield* Effect.result(
+            dedupSrc2.readSnapshot(stateDigest, fx.archive.snapshotBytes.byteLength * 10)
+          );
+          expect(Result.isFailure(contendedP2)).toBe(true);
+          expect(chunk0Fetches).toBe(1);
+          const dedupExhaustedRow = new DatabaseSync(join(abortDir, 'snapshot-downloads.sqlite'))
+            .prepare('SELECT exhausted FROM downloads WHERE session_id=?')
+            .get(dedupSession) as { exhausted: number };
+          expect(dedupExhaustedRow.exhausted).toBe(0);
+          chunk0Gate.resolve();
+          expect(Result.isSuccess(yield* Effect.promise(() => inFlightP1))).toBe(true);
+          const cachedP2 = yield* Effect.result(
+            dedupSrc2.readSnapshot(stateDigest, fx.archive.snapshotBytes.byteLength * 10)
+          );
+          expect(Result.isSuccess(cachedP2)).toBe(true);
+          expect(chunk0Fetches).toBe(1);
+          clearPersistedSnapshotDownloads(abortDir, dedupSession);
 
           const runtimeDir = join(identityDir, 'runtime', materialTransport(prepared));
           const pinDb = new DatabaseSync(join(runtimeDir, 'ledger-pin.sqlite'));
