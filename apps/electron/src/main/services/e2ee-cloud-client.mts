@@ -17,6 +17,7 @@ import {
 import { ConvexHttpClient } from 'convex/browser'
 import {
   api,
+  E2EE_HISTORY_MAX_PAGE_RECORDS,
   makeBatchMailboxStatus,
   makeInlineMailboxFetch,
   makeInlineMailboxPut,
@@ -96,7 +97,7 @@ const historyPage = z.object({
   genesisHash: hash,
   checkpoint,
   startIndex: nonnegative,
-  recordsHex: z.array(bytesHex(16_384)).max(64),
+  recordsHex: z.array(bytesHex(16_384)).max(E2EE_HISTORY_MAX_PAGE_RECORDS),
   position: z.string().min(1),
   nextCursor: z.string().min(1).nullable()
 })

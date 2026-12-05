@@ -10,7 +10,9 @@ import {
 } from '@lody/e2ee-core/adapters/node-sqlite';
 import {
   commitEpochKey,
+  exportVerifiedState,
   hashRecordBytes,
+  prepareLedgerCommand,
   prepareLedgerRecord,
   sealHistoryPacket,
   signLedgerRecord,
@@ -507,6 +509,365 @@ describe('personalLedgerControl submission recovery', () => {
       const badTip = { head: hashRecordBytes(allRecords[1]!), length: 1 };
       const rejected = await runOnce(badTip);
       expect(Result.isFailure(rejected)).toBe(true);
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  it('5D P1-1: personalLedgerControl pins round checkpoint and rejects mid-round head shift or truncated terminal page', async () => {
+    const fx = await setupLedgerControlFixture('workspace-p1-1');
+    try {
+      const all = [...fx.records, fx.nextRecord];
+      const finalTip = { head: hashRecordBytes(all.at(-1)!), length: all.length };
+      const shiftedTip = { head: hashRecordBytes(all[1]!), length: all.length };
+      let step = 0;
+      const runWithSource = (
+        label: string,
+        readAfter: (offset: string) => Effect.Effect<any, any>
+      ) =>
+        Effect.runPromise(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const ctx = yield* Layer.build(
+                personalLedgerControl({ approval: fx.approval }).pipe(
+                  Layer.provide(
+                    Layer.mergeAll(
+                      fx.stores(label),
+                      Layer.succeed(LedgerFeedSource, { readAfter }),
+                      Layer.succeed(LedgerLog, {
+                        read: () => Effect.fail(new LedgerLogError({})),
+                        appendCas: () => Effect.fail(new LedgerLogError({})),
+                      })
+                    )
+                  )
+                )
+              );
+              return yield* Effect.result(Context.get(ctx, LedgerSync).refresh());
+            })
+          )
+        );
+
+      // Mid-round checkpoint shift on page 2 must fail with conflict.
+      const shifted = await runWithSource('shifted', (offset) =>
+        Effect.sync(() => {
+          step++;
+          if (step === 1) {
+            return {
+              requestOffset: offset,
+              nextOffset: `p1:workspace-p1-1:${fx.records.length}:mid:0`,
+              records: [],
+              upToDate: false,
+              startIndex: fx.records.length,
+              checkpoint: finalTip,
+            };
+          }
+          return {
+            requestOffset: offset,
+            nextOffset: `p1:workspace-p1-1:${all.length}:end:0`,
+            records: [fx.nextRecord],
+            upToDate: true,
+            startIndex: fx.records.length,
+            checkpoint: shiftedTip,
+          };
+        })
+      );
+      expect(Result.isFailure(shifted)).toBe(true);
+
+      // Terminal page claiming upToDate before reaching pinned round length must fail with conflict.
+      const truncated = await runWithSource('truncated', (offset) =>
+        Effect.succeed({
+          requestOffset: offset,
+          nextOffset: `p1:workspace-p1-1:${fx.records.length}:short:0`,
+          records: [],
+          upToDate: true,
+          startIndex: fx.records.length,
+          checkpoint: finalTip,
+        })
+      );
+      expect(Result.isFailure(truncated)).toBe(true);
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  it('5D P1-3: persistedRecoveryLedger preserves anti-rollback pin on chunk read failure and verifies tips before committing', async () => {
+    const fx = await setupLedgerControlFixture('workspace-p1-3');
+    try {
+      const allRecords = [...fx.records, fx.nextRecord];
+      const fullHead = hex(hashRecordBytes(allRecords.at(-1)!).toBytes());
+      const shorterRecords = allRecords.slice(0, allRecords.length - 1);
+      const shorterHead = hex(hashRecordBytes(shorterRecords.at(-1)!).toBytes());
+      const mem = new Map<string, Uint8Array>();
+      const local = {
+        read: (key: string) => Effect.sync(() => mem.get(key)?.slice() ?? null),
+        compareAndSwap: (key: string, expected: Uint8Array | null, next: Uint8Array) =>
+          Effect.sync(() => {
+            const cur = mem.get(key) ?? null;
+            const same =
+              cur === null
+                ? expected === null
+                : expected !== null &&
+                  cur.length === expected.length &&
+                  cur.every((b, i) => b === expected[i]);
+            if (!same) return 'Conflict' as const;
+            mem.set(key, next.slice());
+            return 'Committed' as const;
+          }),
+        list: (prefix: string) =>
+          Effect.sync(() =>
+            [...mem.entries()]
+              .filter(([k]) => k.startsWith(prefix))
+              .map(([key, value]) => ({ key, value: value.slice() }))
+          ),
+        delete: (key: string) =>
+          Effect.sync(() => {
+            mem.delete(key);
+          }),
+      };
+
+      // First run persists full progress at length = allRecords.length.
+      const initial = await Effect.runPromise(
+        Effect.result(
+          persistedRecoveryLedger({
+            workspaceId: 'workspace-p1-3',
+            genesis: fx.f.context.genesis,
+            local,
+            readPage: (query) => {
+              const start = 'cursor' in query ? Number(query.cursor) : query.fromIndex;
+              const slice = allRecords.slice(start);
+              return Effect.succeed({
+                startIndex: start,
+                recordsHex: slice.map(hex),
+                nextCursor: null,
+                checkpoint: { headHash: fullHead, length: allRecords.length },
+              });
+            },
+          })()
+        )
+      );
+      expect(Result.isSuccess(initial)).toBe(true);
+      const savedMetaBefore = mem.get('restore-ledger/workspace-p1-3/meta')!.slice();
+
+      // Corrupt/delete all persisted chunks while leaving meta intact.
+      for (const k of [...mem.keys()]) {
+        if (k.includes('/c/')) mem.delete(k);
+      }
+
+      // Server attempts rollback to shorter chain: must fail closed and NOT overwrite meta.
+      const rollback = await Effect.runPromise(
+        Effect.result(
+          persistedRecoveryLedger({
+            workspaceId: 'workspace-p1-3',
+            genesis: fx.f.context.genesis,
+            local,
+            readPage: (query) => {
+              const start = 'cursor' in query ? Number(query.cursor) : query.fromIndex;
+              const slice = shorterRecords.slice(start, start + 1);
+              const end = start + slice.length;
+              return Effect.succeed({
+                startIndex: start,
+                recordsHex: slice.map(hex),
+                nextCursor: end < shorterRecords.length ? String(end) : null,
+                checkpoint: { headHash: shorterHead, length: shorterRecords.length },
+              });
+            },
+          })()
+        )
+      );
+      expect(Result.isFailure(rollback)).toBe(true);
+      expect(mem.get('restore-ledger/workspace-p1-3/meta')).toEqual(savedMetaBefore);
+
+      // Rebuilding from genesis through the persisted pin succeeds once the server serves the full chain.
+      const rebuilt = await Effect.runPromise(
+        Effect.result(
+          persistedRecoveryLedger({
+            workspaceId: 'workspace-p1-3',
+            genesis: fx.f.context.genesis,
+            local,
+            readPage: (query) => {
+              const start = 'cursor' in query ? Number(query.cursor) : query.fromIndex;
+              const slice = allRecords.slice(start, start + 1);
+              const end = start + slice.length;
+              return Effect.succeed({
+                startIndex: start,
+                recordsHex: slice.map(hex),
+                nextCursor: end < allRecords.length ? String(end) : null,
+                checkpoint: { headHash: fullHead, length: allRecords.length },
+              });
+            },
+          })()
+        )
+      );
+      expect(Result.isSuccess(rebuilt)).toBe(true);
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  it('5D P1-5: personalLedgerControl compacts via feed.rebase() when approaching feed byte budget and continues catch-up', async () => {
+    const fx = await setupLedgerControlFixture('workspace-p1-5');
+    try {
+      // Build 2 extra records after fx.records so we can force a tight byte budget to trigger compaction.
+      const r1 = fx.nextRecord;
+      const viewAfterR1 = Result.getOrThrow(
+        verifyLedger({
+          anchor: fx.f.context.genesis,
+          records: [...fx.records, r1],
+          checkpoint: { head: hashRecordBytes(r1), length: fx.records.length + 1 },
+        })
+      );
+      const r2 = await Effect.runPromise(
+        signLedgerRecord(
+          Result.getOrThrow(
+            prepareLedgerCommand(viewAfterR1, fx.f.owner.deviceId, {
+              _tag: 'RevokeDevice',
+              target: fx.f.phone.deviceId,
+            })
+          ),
+          fx.f.owner.ledgerSigner
+        )
+      );
+      const originBytes = fx.records.reduce((n, r) => n + r.length, 0);
+      // Set maxBytes just above the retained state + 1 record, but strictly below originBytes + r1 + r2.
+      const tightBudget = { maxBytes: originBytes + r1.length + 128 };
+      let pageIdx = 0;
+      const pages = [
+        {
+          nextOffset: `p1:workspace-p1-5:${fx.records.length + 1}:p1:0`,
+          records: [r1],
+          upToDate: false,
+          startIndex: fx.records.length,
+        },
+        {
+          nextOffset: `p1:workspace-p1-5:${fx.records.length + 2}:p2:0`,
+          records: [r2],
+          upToDate: true,
+          startIndex: fx.records.length + 1,
+        },
+      ];
+      const finalTip = { head: hashRecordBytes(r2), length: fx.records.length + 2 };
+
+      const state = await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const ctx = yield* Layer.build(
+              personalLedgerControl({ approval: fx.approval, budget: tightBudget }).pipe(
+                Layer.provide(
+                  Layer.mergeAll(
+                    fx.stores('p1-5'),
+                    Layer.succeed(LedgerFeedSource, {
+                      readAfter: (offset) =>
+                        Effect.sync(() => {
+                          const p = pages[pageIdx++]!;
+                          return {
+                            requestOffset: offset,
+                            nextOffset: p.nextOffset,
+                            records: p.records,
+                            upToDate: p.upToDate,
+                            startIndex: p.startIndex,
+                            checkpoint: finalTip,
+                          };
+                        }),
+                    }),
+                    Layer.succeed(LedgerLog, {
+                      read: () => Effect.fail(new LedgerLogError({})),
+                      appendCas: () => Effect.fail(new LedgerLogError({})),
+                    })
+                  )
+                )
+              )
+            );
+            return yield* Context.get(ctx, LedgerSync).refresh();
+          })
+        )
+      );
+      expect(state.view.length).toBe(fx.records.length + 2);
+      expect(state.view.head.equals(hashRecordBytes(r2))).toBe(true);
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  it('5D P1-8: persistedRecoveryLedger allows idempotent chunk rewrites, reconciles meta CAS conflicts, and reclaims old chunks', async () => {
+    const fx = await setupLedgerControlFixture('workspace-p1-8');
+    try {
+      const allRecords = [...fx.records, fx.nextRecord];
+      const finalHead = hex(hashRecordBytes(allRecords.at(-1)!).toBytes());
+      const mem = new Map<string, Uint8Array>();
+      let failMetaOnceWithWinner = false;
+      const deletedKeys: string[] = [];
+      const local = {
+        read: (key: string) => Effect.sync(() => mem.get(key)?.slice() ?? null),
+        compareAndSwap: (key: string, expected: Uint8Array | null, next: Uint8Array) =>
+          Effect.sync(() => {
+            if (key.endsWith('/meta') && failMetaOnceWithWinner) {
+              failMetaOnceWithWinner = false;
+              // Simulate another tab committing the same page first (CAS conflict with valid continuation).
+              mem.set(key, next.slice());
+              return 'Conflict' as const;
+            }
+            const cur = mem.get(key) ?? null;
+            const same =
+              cur === null
+                ? expected === null
+                : expected !== null &&
+                  cur.length === expected.length &&
+                  cur.every((b, i) => b === expected[i]);
+            if (!same) return 'Conflict' as const;
+            mem.set(key, next.slice());
+            return 'Committed' as const;
+          }),
+        list: (prefix: string) =>
+          Effect.sync(() =>
+            [...mem.entries()]
+              .filter(([k]) => k.startsWith(prefix))
+              .map(([key, value]) => ({ key, value: value.slice() }))
+          ),
+        delete: (key: string) =>
+          Effect.sync(() => {
+            deletedKeys.push(key);
+            mem.delete(key);
+          }),
+      };
+
+      // Pre-seed an identical half-written chunk for gen=1, length=1 (simulating crash before meta commit).
+      const firstView = Result.getOrThrow(
+        verifyLedger({
+          anchor: fx.f.context.genesis,
+          records: [allRecords[0]!],
+          checkpoint: { head: hashRecordBytes(allRecords[0]!), length: 1 },
+        })
+      );
+      const firstExport = Result.getOrThrow(exportVerifiedState(firstView));
+      const halfChunkKey = `restore-ledger/workspace-p1-8/c/1/1/${hex(firstView.head.toBytes()).slice(0, 16)}/0`;
+      mem.set(halfChunkKey, firstExport.bytes.slice());
+
+      // Trigger a meta CAS conflict on the first commit as well.
+      failMetaOnceWithWinner = true;
+
+      const view = await Effect.runPromise(
+        persistedRecoveryLedger({
+          workspaceId: 'workspace-p1-8',
+          genesis: fx.f.context.genesis,
+          local,
+          readPage: (query) => {
+            const start = 'cursor' in query ? Number(query.cursor) : query.fromIndex;
+            const slice = allRecords.slice(start, start + 1);
+            const end = start + slice.length;
+            return Effect.succeed({
+              startIndex: start,
+              recordsHex: slice.map(hex),
+              nextCursor: end < allRecords.length ? String(end) : null,
+              checkpoint: { headHash: finalHead, length: allRecords.length },
+            });
+          },
+        })()
+      );
+      expect(view.length).toBe(allRecords.length);
+      // Old chunks must have been reclaimed after newer generations committed.
+      expect(deletedKeys.length).toBeGreaterThan(0);
+      const remainingChunks = [...mem.keys()].filter((k) => k.includes('/c/'));
+      expect(remainingChunks.length).toBe(1);
     } finally {
       await fx.cleanup();
     }

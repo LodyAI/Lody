@@ -1854,3 +1854,36 @@ void test('only an explicit recovery-disabled response reports disabled; transpo
     )
   }
 })
+
+void test('5D P1-4: desktop history decode accepts 129-record pages and refuses 130-record pages', async () => {
+  const makePage = (count) => ({
+    workspaceId: 'workspace-p1-4',
+    genesisHash: '11'.repeat(32),
+    checkpoint: { headHash: '22'.repeat(32), length: count },
+    startIndex: 0,
+    recordsHex: Array.from({ length: count }, () => 'aa'),
+    position: `p1:workspace-p1-4:${count}:tail:0`,
+    nextCursor: null
+  })
+  const accepted = await Effect.runPromise(
+    Effect.scoped(
+      Effect.flatMap(
+        build(async () => response(makePage(129))),
+        (client) => client.history({ workspaceId: 'workspace-p1-4', fromIndex: 0, limit: 129 })
+      )
+    )
+  )
+  assert.equal(accepted.recordsHex.length, 129)
+
+  await assert.rejects(
+    Effect.runPromise(
+      Effect.scoped(
+        Effect.flatMap(
+          build(async () => response(makePage(130))),
+          (client) => client.history({ workspaceId: 'workspace-p1-4', fromIndex: 0, limit: 129 })
+        )
+      )
+    ),
+    (error) => error.reason === 'invalid-response'
+  )
+})

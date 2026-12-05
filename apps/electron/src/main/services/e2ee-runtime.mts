@@ -105,6 +105,7 @@ import {
 } from '@lody/shared/e2ee-execution-intent'
 import type { ScheduleDocument } from '@lody/shared'
 import { encryptedWorkspaceRoom } from '@lody/shared/workspace-streams-content'
+import { E2EE_HISTORY_MAX_PAGE_RECORDS } from '@lody/cloud-api'
 type E2eeWorkspaceHistoryPage = Parameters<E2eeWorkspaceRuntime['ingestLedgerRecords']>[1]
 import type { E2eeRuntimeLedgerView, E2eeRuntimeStatus } from '@lody/platform'
 import { originalAccountAdmission } from '@lody/e2ee-client/account-pairing'
@@ -460,12 +461,17 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
       })
       const openingObservation = observed ? yield* readObservation(observed) : undefined
       const invitation = creation.invitation
+      const retainedOrigin = 'retainedOrigin' in creation ? creation.retainedOrigin : undefined
       const initialOrigin: Parameters<typeof LedgerFeed.layer>[0]['origin'] = invitation
         ? { kind: 'snapshot', snapshot: invitation.snapshot }
-        : { kind: 'genesis', record: creation.record }
+        : retainedOrigin
+          ? { kind: 'retained', state: retainedOrigin.state, offset: retainedOrigin.offset }
+          : { kind: 'genesis', record: creation.record }
       const initialPoint = invitation
         ? { head: invitation.view.head, length: invitation.view.length }
-        : { head: hashRecordBytes(creation.record), length: 1 }
+        : retainedOrigin
+          ? { head: retainedOrigin.view.head, length: retainedOrigin.view.length }
+          : { head: hashRecordBytes(creation.record), length: 1 }
       const initialCount = initialPoint.length
       const directory = join(options.directory, 'workspaces', workspaceId)
       yield* Effect.tryPromise({
@@ -691,11 +697,19 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
                   .map((row) => row.record),
                 endpoint
               )
-            : verifyLedgerEffect({
-                anchor: genesis,
-                records: rows().map((row) => row.record),
-                checkpoint: endpoint
-              })
+            : retainedOrigin
+              ? extendLedgerEffect(
+                  retainedOrigin.view,
+                  rows()
+                    .filter((row) => row.position >= initialCount)
+                    .map((row) => row.record),
+                  endpoint
+                )
+              : verifyLedgerEffect({
+                  anchor: genesis,
+                  records: rows().map((row) => row.record),
+                  checkpoint: endpoint
+                })
         const currentLocator = () => {
           const row = db
             .prepare(
@@ -704,7 +718,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             .get()
           return typeof row?.locator === 'string'
             ? row.locator
-            : (invitation?.snapshot.offset ?? null)
+            : (invitation?.snapshot.offset ?? retainedOrigin?.offset ?? null)
         }
         // Core calls append only after authenticating the complete page. Persist
         // its originals first so a crash can never leave the pin ahead of them.
@@ -803,7 +817,11 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             )
             compactedAt = origin.kind === 'retained' ? origin.state.length : initialCount
             // A retained cache ahead of the independent pin is invalid, never new authority.
-            if (origin.kind === 'retained' && (!pin || pin.length < origin.state.length))
+            if (
+              origin.kind === 'retained' &&
+              !retainedOrigin &&
+              (!pin || pin.length < origin.state.length)
+            )
               return yield* fail('corrupt')
             const opened = yield* openFeed(
               String(cache.name),
@@ -1645,9 +1663,10 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             !Number.isSafeInteger(page.startIndex) ||
             page.startIndex < 0 ||
             (!bootstrapGenesisSuffix && page.startIndex > start) ||
-            (invitation !== undefined && page.startIndex < initialCount) ||
+            ((invitation !== undefined || retainedOrigin !== undefined) &&
+              page.startIndex < initialCount) ||
             !Array.isArray(page.recordsHex) ||
-            page.recordsHex.length > 64 ||
+            page.recordsHex.length > E2EE_HISTORY_MAX_PAGE_RECORDS ||
             !Number.isSafeInteger(page.checkpoint?.length) ||
             page.checkpoint.length < page.startIndex ||
             !/^[0-9a-f]{64}$/.test(page.checkpoint.headHash)
@@ -1835,16 +1854,45 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           Effect.gen(function* () {
             const after = (yield* status()).position ?? undefined
             let cursor: string | undefined
+            let pinned: { readonly headHash: string; readonly length: number } | undefined
+            let expectedStart: number | undefined
             while (true) {
               if (closing) return yield* fail('closed')
               const page = yield* readHistory({
                 workspaceId,
-                ...(cursor ? { cursor } : { limit: 129, ...(after ? { after } : { fromIndex: 0 }) })
+                ...(cursor
+                  ? { cursor }
+                  : {
+                      limit: E2EE_HISTORY_MAX_PAGE_RECORDS,
+                      ...(after ? { after } : { fromIndex: 0 })
+                    })
               })
-              yield* serial.withPermit(
-                Effect.suspend(() => (closing ? Effect.fail(fail('closed')) : ingest(page)))
+              if (!pinned) {
+                pinned = page.checkpoint
+              } else if (
+                page.checkpoint.length !== pinned.length ||
+                page.checkpoint.headHash !== pinned.headHash ||
+                (expectedStart !== undefined && page.startIndex !== expectedStart)
+              ) {
+                return yield* fail('invalid-ledger')
+              }
+              expectedStart = page.startIndex + page.recordsHex.length
+              const stateAfter = yield* serial.withPermit(
+                Effect.suspend(() =>
+                  closing
+                    ? Effect.fail(fail('closed'))
+                    : ingest(page).pipe(Effect.andThen(feed.current()))
+                )
               )
-              if (!page.nextCursor) return undefined
+              if (!page.nextCursor) {
+                if (
+                  expectedStart !== pinned.length ||
+                  stateAfter.view.length !== pinned.length ||
+                  hex(stateAfter.view.head.toBytes()) !== pinned.headHash
+                )
+                  return yield* fail('invalid-ledger')
+                return undefined
+              }
               if (!page.recordsHex.length || page.nextCursor === cursor)
                 return yield* fail('invalid-ledger')
               cursor = page.nextCursor

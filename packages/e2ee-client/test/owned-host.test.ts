@@ -615,3 +615,393 @@ describe('makePersonalWorkspaceRuntime contentStreamsToken', () => {
     }
   });
 });
+
+describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained install', () => {
+  it('installs directly from R verified retained state without calling input.pages(), and rejects cached approvals behind R final verified head', async () => {
+    const {
+      accountUserId,
+      generateRecoveryPackage,
+      importRecoveryIdentity,
+      prepareDeviceAdmission,
+      wipeRecoveryPackage,
+    } = await import('@lody/e2ee-core/protocol');
+    const { createRecoveryVault } = await import('../../e2ee-core/src/internal/recovery/vault');
+    const { makePersonalDeviceHost } = await import('../src/host');
+    const dir = await mkdtemp(join(tmpdir(), 'lody-e2ee-p1-2-6-'));
+    const scope = await Effect.runPromise(Scope.make());
+    const accountId = 'k17p1260000000000000000000000000';
+    const f = envelopeFixture(0, 100, Result.getOrThrow(accountUserId(accountId)).toBytes());
+    const workspaceId = 'ws-p1-2-6';
+    const genesisHash = hex(f.context.genesis.toBytes());
+    const membershipId = '0a'.repeat(16);
+    const records: Uint8Array[] = f.records();
+    const view = () =>
+      Result.getOrThrow(
+        verifyLedger({
+          anchor: f.context.genesis,
+          records,
+          checkpoint: { head: hashRecordBytes(records.at(-1)!), length: records.length },
+        })
+      );
+    const memLocal = new Map<string, Uint8Array>();
+    const local = {
+      read: (key: string) => Effect.sync(() => memLocal.get(key)?.slice() ?? null),
+      compareAndSwap: (key: string, expected: Uint8Array | null, next: Uint8Array) =>
+        Effect.sync(() => {
+          const cur = memLocal.get(key) ?? null;
+          const same =
+            cur === null
+              ? expected === null
+              : expected !== null &&
+                cur.length === expected.length &&
+                cur.every((b, i) => b === expected[i]);
+          if (!same) return 'Conflict' as const;
+          memLocal.set(key, next.slice());
+          return 'Committed' as const;
+        }),
+      list: (prefix: string) =>
+        Effect.sync(() =>
+          [...memLocal.entries()]
+            .filter(([k]) => k.startsWith(prefix))
+            .map(([key, value]) => ({ key, value: value.slice() }))
+        ),
+      delete: (key: string) =>
+        Effect.sync(() => {
+          memLocal.delete(key);
+        }),
+    };
+    const entries = new Map<string, any>();
+    let vaultIndex: any = null;
+    const vaultStore = {
+      putImmutable: (_vault: any, entry: any) =>
+        Effect.sync(() => {
+          entries.set(entry.entryId, entry);
+        }),
+      readEntry: (_vault: any, id: string) => Effect.sync(() => entries.get(id) ?? null),
+      readIndex: () => Effect.sync(() => vaultIndex),
+      compareAndSwapIndex: (_vault: any, _expected: any, next: any) =>
+        Effect.sync(() => {
+          vaultIndex = next;
+          return 'Committed' as const;
+        }),
+      deleteUnreferenced: () => Effect.void,
+    };
+
+    try {
+      const { vault, reference, rEnvelope } = await Effect.runPromise(
+        Effect.gen(function* () {
+          const { vault, recoveryFile } = yield* createRecoveryVault({
+            locator: 'p1-2-6',
+            store: vaultStore,
+            local,
+          });
+          recoveryFile.fill(0);
+          const bundle = yield* generateRecoveryPackage({
+            genesis: genesisHash,
+            membershipId,
+            generation: 0,
+            trust: {
+              source: 'synthetic',
+              genesisRecord: f.genesisRecord,
+              head: hex(view().head.toBytes()),
+              length: view().length,
+            },
+          });
+          const rId = yield* importRecoveryIdentity(bundle);
+          const reference = yield* vault.upload(bundle);
+          wipeRecoveryPackage(bundle);
+          yield* vault.reserve(reference);
+          const admission = yield* prepareDeviceAdmission({
+            genesis: f.context.genesis,
+            membershipId: Result.getOrThrow(Bytes.membershipId(Buffer.from(membershipId, 'hex'))),
+            signer: rId.ledgerSigner,
+            kind: 'recovery',
+          });
+          records.push(
+            yield* signLedgerRecord(
+              Result.getOrThrow(prepareLedgerCommand(view(), f.owner.deviceId, admission.command)),
+              f.owner.ledgerSigner
+            )
+          );
+          const rEnvelope = yield* prepareEpochEnvelope({
+            context: { ...f.context, recipient: Result.getOrThrow(Bytes.deviceId(rId.deviceId)) },
+            key: f.secret,
+            signer: f.owner.ledgerSigner,
+            ledger: () => Effect.sync(view),
+          });
+          return { vault, reference, rEnvelope };
+        }).pipe(Scope.provide(scope))
+      );
+
+      let currentInstallation: ClientInstallation | null = null;
+      const pairingOriginals = new Map<
+        string,
+        {
+          key: ClientPairingKey;
+          value: { revision: number; original: Uint8Array; receipt: Uint8Array | null };
+        }
+      >();
+      const evidencePages = new Map<string, readonly Uint8Array[]>();
+      const pairingKeyId = (k: ClientPairingKey) =>
+        JSON.stringify([
+          k.accountId,
+          k.workspaceId,
+          hex(k.genesis.toBytes()),
+          hex(k.device.toBytes()),
+          k.installationId,
+          k.pairingSessionId,
+          k.purpose,
+        ]);
+      const scopeSpec = { accountId, workspaceId, genesis: f.context.genesis };
+      const wsLayer = Layer.succeed(WorkspaceScope, { genesis: f.context.genesis });
+      const controlStores = Layer.mergeAll(
+        sqliteLedgerFeedStore({ path: join(dir, 'ledger-feed.sqlite'), mode: 'create-or-open' }),
+        sqliteLedgerPinStore({ path: join(dir, 'ledger-pin.sqlite'), mode: 'create-or-open' }),
+        sqliteSubmissionJournal({ path: join(dir, 'submissions.sqlite') })
+      ).pipe(Layer.provide(wsLayer));
+      const sqliteStores = sqliteLocalStores({ directory: dir, mode: 'create-or-open' });
+
+      const identityOriginalsByInstall = new Map<string, Map<ClientKeyPurpose, Uint8Array>>();
+      const readyInstalls = new Set<string>();
+      const platformLayer = Layer.succeed(PersonalHostPlatform, {
+        scope: scopeSpec,
+        protection: 'web-crypto',
+        custody: (binding) => {
+          let originals = identityOriginalsByInstall.get(binding.installationId);
+          if (!originals) {
+            originals = new Map();
+            identityOriginalsByInstall.set(binding.installationId, originals);
+          }
+          const map = originals;
+          return Layer.merge(
+            Layer.succeed(ClientKeyCustody, {
+              binding,
+              status: () =>
+                Effect.sync(() =>
+                  readyInstalls.has(binding.installationId)
+                    ? ('available' as const)
+                    : ('missing' as const)
+                ),
+              create: () =>
+                Effect.sync(() => {
+                  readyInstalls.add(binding.installationId);
+                }),
+              wrap: (purpose: ClientKeyPurpose, plaintext: Uint8Array) =>
+                Effect.sync(() => {
+                  const copy = new Uint8Array(plaintext);
+                  if (
+                    (CLIENT_IDENTITY_PURPOSES as readonly string[]).includes(purpose) &&
+                    !map.has(purpose)
+                  ) {
+                    map.set(purpose, new Uint8Array(copy));
+                  }
+                  return copy;
+                }),
+              unwrap: (_purpose: ClientKeyPurpose, blob: Uint8Array) =>
+                Effect.sync(() => new Uint8Array(blob)),
+              delete: () =>
+                Effect.sync(() => {
+                  readyInstalls.delete(binding.installationId);
+                }),
+            }),
+            Layer.succeed(ClientIdentityOriginals, {
+              binding,
+              read: () =>
+                Effect.sync(() =>
+                  [...map.entries()].map(([purpose, blob]) => ({
+                    purpose: purpose as (typeof CLIENT_IDENTITY_PURPOSES)[number],
+                    blob: new Uint8Array(blob),
+                  }))
+                ),
+            })
+          );
+        },
+        control: (_binding, _credential, approval) =>
+          personalLedgerControl({ approval }).pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                controlStores,
+                wsLayer,
+                Layer.succeed(LedgerFeedSource, {
+                  readAfter: (offset) =>
+                    Effect.succeed({
+                      requestOffset: offset,
+                      nextOffset: offset,
+                      records: [],
+                      upToDate: true,
+                    }),
+                }),
+                Layer.succeed(LedgerLog, {
+                  read: () => Effect.fail(new LedgerLogError({})),
+                  appendCas: () => Effect.fail(new LedgerLogError({})),
+                })
+              )
+            )
+          ),
+        keys: () =>
+          Layer.mergeAll(
+            sqliteStores,
+            Layer.succeed(KeyMailbox, {
+              status: (slot) =>
+                Effect.succeed({
+                  ...slot,
+                  revision: 0,
+                  status: 'InstallationReported' as const,
+                }),
+              fetch: () => Effect.succeed({ items: [], next: null }),
+              report: () => Effect.void,
+              repair: () => Effect.void,
+              put: () => Effect.void,
+              read: () => Effect.succeed(null),
+            }),
+            Layer.succeed(EpochStagingStore, {
+              stageGroup: () => Effect.void,
+              readGroup: () => Effect.succeed(null),
+              deleteGroup: () => Effect.void,
+            }),
+            Layer.succeed(EpochPublicationSource, {
+              current: () => Effect.succeed(records[0]!),
+            })
+          ),
+        evidence: () =>
+          Layer.succeed(ClientApprovalEvidenceStore, {
+            load: (sessionId) => Effect.sync(() => evidencePages.get(sessionId) ?? null),
+            retain: (sessionId, pages) =>
+              Effect.sync(() => {
+                const copy = pages.map((p) => new Uint8Array(p));
+                evidencePages.set(sessionId, copy);
+                return copy;
+              }),
+          }),
+      });
+
+      const hostLayer = Layer.mergeAll(
+        platformLayer,
+        Layer.succeed(PersonalHostRemote, {
+          accountId,
+          exchange: () => Effect.fail(new Error('unused')),
+        }),
+        Layer.succeed(ClientInstallationStore, {
+          scope: scopeSpec,
+          read: () => Effect.sync(() => currentInstallation),
+          readRetired: () => Effect.succeed(null),
+          compareAndSet: (expected, next) =>
+            Effect.sync(() => {
+              if ((currentInstallation?.revision ?? null) !== expected) throw new Error('cas');
+              currentInstallation = {
+                ...next,
+                wrapped: next.wrapped.map((row) => ({
+                  purpose: row.purpose,
+                  blob: new Uint8Array(row.blob),
+                })),
+              };
+            }),
+          replace: () => Effect.void,
+        }),
+        Layer.succeed(ClientCustodyWriter, { scope: scopeSpec, run: (work) => work }),
+        Layer.succeed(ClientPairingOriginalStore, {
+          load: (key) => Effect.sync(() => pairingOriginals.get(pairingKeyId(key))?.value ?? null),
+          compareAndSet: (key, expectedRevision, next) =>
+            Effect.sync(() => {
+              const id = pairingKeyId(key);
+              const existing = pairingOriginals.get(id)?.value ?? null;
+              if ((existing?.revision ?? null) !== expectedRevision) throw new Error('cas');
+              pairingOriginals.set(id, {
+                key,
+                value: {
+                  revision: next.revision,
+                  original: new Uint8Array(next.original),
+                  receipt: next.receipt ? new Uint8Array(next.receipt) : null,
+                },
+              });
+            }),
+          list: (binding) =>
+            Effect.sync(() => ({
+              entries: [...pairingOriginals.values()].filter(
+                (item) =>
+                  item.key.installationId === binding.installationId &&
+                  item.key.device.equals(binding.device)
+              ),
+              next: null,
+            })),
+        })
+      );
+
+      const host = await Effect.runPromise(
+        makePersonalDeviceHost().pipe(Effect.provide(hostLayer), Scope.provide(scope))
+      );
+
+      // P1-6: restoreRecovery with `input.ledger` installs directly from R's verified state without ever calling `input.pages()`.
+      let pagesCalled = 0;
+      const committed = await Effect.runPromise(
+        host.restoreRecovery({
+          vault,
+          local,
+          reference,
+          pages: () =>
+            Effect.sync(() => {
+              pagesCalled++;
+              throw new Error('input.pages() must not be called when input.ledger is provided');
+            }),
+          ledger: () =>
+            Effect.sync(() => ({
+              view: view(),
+              offset: `p1:${workspaceId}:${records.length}:tail:0`,
+            })),
+          fetchCurrentEnvelope: () =>
+            Effect.succeed({ sender: f.owner.deviceId, frame: rEnvelope }),
+          submitOriginalAsRecovery: (record) =>
+            Effect.sync(() => {
+              records.push(new Uint8Array(record));
+              return { outcome: 'Committed' as const, record: new Uint8Array(record) };
+            }),
+        })
+      );
+      expect(committed.outcome).toBe('Committed');
+      expect(pagesCalled).toBe(0);
+
+      // P1-2: advance the ledger by 1 more record so R's final verified head is strictly ahead of the cached approval.
+      // Re-running restoreRecovery must fail closed with conflict because the cached approval does NOT contain R's newer head.
+      records.push(
+        await Effect.runPromise(
+          signLedgerRecord(
+            Result.getOrThrow(
+              prepareLedgerCommand(view(), f.owner.deviceId, {
+                _tag: 'DeclareCapabilities',
+                capabilities: [1],
+              })
+            ),
+            f.owner.ledgerSigner
+          )
+        )
+      );
+      const staleCached = await Effect.runPromise(
+        Effect.result(
+          host.restoreRecovery({
+            vault,
+            local,
+            reference,
+            pages: () => Effect.die('unused'),
+            ledger: () =>
+              Effect.sync(() => ({
+                view: view(),
+                offset: `p1:${workspaceId}:${records.length}:tail:0`,
+              })),
+            fetchCurrentEnvelope: () =>
+              Effect.succeed({ sender: f.owner.deviceId, frame: rEnvelope }),
+            submitOriginalAsRecovery: (record) =>
+              Effect.succeed({ outcome: 'Committed' as const, record: new Uint8Array(record) }),
+          })
+        )
+      );
+      expect(Result.isFailure(staleCached)).toBe(true);
+      if (Result.isFailure(staleCached)) {
+        expect((staleCached.failure as { code?: string }).code).toBe('conflict');
+      }
+    } finally {
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+      disposeEpochKey(f.secret);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

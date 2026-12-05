@@ -565,7 +565,14 @@ export function makePersonalCloudNetwork(
   } => {
     let inline: z.infer<typeof historyPage> | undefined;
     let lastRead: z.infer<typeof historyPage> | undefined;
-    let pendingCursor: { position: string; cursor: string } | undefined;
+    let pendingCursor:
+      | {
+          readonly position: string;
+          readonly cursor: string;
+          readonly checkpoint: { readonly headHash: string; readonly length: number };
+          readonly expectedStart: number;
+        }
+      | undefined;
     type ActiveDownload =
       | (Effect.Success<ReturnType<typeof readSnapshotManifest>> & {
           readonly exhausted: false;
@@ -600,10 +607,11 @@ export function makePersonalCloudNetwork(
             const matched =
               page &&
               (bootstrap || offset.startsWith(`p1:${scope.workspaceId}:${page.startIndex}:`));
-            const continuation =
+            const activeContinuation =
               !matched && pendingCursor && pendingCursor.position === offset
-                ? pendingCursor.cursor
+                ? pendingCursor
                 : undefined;
+            const continuation = activeContinuation?.cursor;
             const requestLimit =
               options?.maxRecords !== undefined
                 ? Math.min(E2EE_HISTORY_MAX_PAGE_RECORDS, options.maxRecords)
@@ -633,18 +641,54 @@ export function makePersonalCloudNetwork(
                 if (requestLimit !== undefined && value.recordsHex.length > requestLimit) {
                   return Effect.fail(new LedgerFeedError({ code: 'read-too-large' }));
                 }
+                const checkpointHead = Bytes.recordHash(raw(value.checkpoint.headHash));
+                const endIndex = value.startIndex + value.recordsHex.length;
+                if (
+                  Result.isFailure(checkpointHead) ||
+                  !Number.isSafeInteger(value.startIndex) ||
+                  value.startIndex < 0 ||
+                  !Number.isSafeInteger(value.checkpoint.length) ||
+                  value.checkpoint.length < endIndex
+                ) {
+                  pendingCursor = undefined;
+                  return Effect.fail(new LedgerFeedError({ code: 'invalid-frame' }));
+                }
+                if (
+                  activeContinuation &&
+                  (value.checkpoint.headHash !== activeContinuation.checkpoint.headHash ||
+                    value.checkpoint.length !== activeContinuation.checkpoint.length ||
+                    value.startIndex !== activeContinuation.expectedStart)
+                ) {
+                  pendingCursor = undefined;
+                  return Effect.fail(new LedgerFeedError({ code: 'conflict' }));
+                }
+                if ((value.nextCursor === null) !== (endIndex === value.checkpoint.length)) {
+                  pendingCursor = undefined;
+                  return Effect.fail(new LedgerFeedError({ code: 'conflict' }));
+                }
+                const decoded = bootstrap
+                  ? [verifiedGenesisRecord!.slice(), ...value.recordsHex.map(raw)]
+                  : value.recordsHex.map(raw);
                 lastRead = value;
                 pendingCursor =
                   value.nextCursor !== null
-                    ? { position: value.position, cursor: value.nextCursor }
+                    ? {
+                        position: value.position,
+                        cursor: value.nextCursor,
+                        checkpoint: value.checkpoint,
+                        expectedStart: endIndex,
+                      }
                     : undefined;
                 return Effect.succeed({
                   requestOffset: offset,
                   nextOffset: value.position,
-                  records: bootstrap
-                    ? [verifiedGenesisRecord!.slice(), ...value.recordsHex.map(raw)]
-                    : value.recordsHex.map(raw),
+                  records: decoded,
                   upToDate: value.nextCursor === null,
+                  startIndex: bootstrap ? 0 : value.startIndex,
+                  checkpoint: {
+                    head: checkpointHead.success,
+                    length: value.checkpoint.length,
+                  },
                 });
               })
             );

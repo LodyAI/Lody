@@ -2045,3 +2045,116 @@ void test('one-step password and passkey replacement, replacingMethods reporting
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+void test('5D P1-7: desktop recoveryRestoreTarget persists paged progress via persistedRecoveryLedger and reuses verified view on resume and adopt', async () => {
+  const { envelopeFixture } = await import('../../../../../packages/e2ee-core/test/keys/fixture.ts')
+  const { Bytes, hashRecordBytes } = await import('@lody/e2ee-core/protocol')
+  const f = envelopeFixture()
+  const allRecords = f.records()
+  const hex = (b) => Buffer.from(b).toString('hex')
+  const finalHead = hex(hashRecordBytes(allRecords.at(-1)).toBytes())
+  const mem = new Map()
+  const local = {
+    read: (key) => Effect.sync(() => mem.get(key)?.slice() ?? null),
+    compareAndSwap: (key, expected, next) =>
+      Effect.sync(() => {
+        const cur = mem.get(key) ?? null
+        const same =
+          cur === null
+            ? expected === null
+            : expected !== null &&
+              cur.length === expected.length &&
+              cur.every((b, i) => b === expected[i])
+        if (!same) return 'Conflict'
+        mem.set(key, next.slice())
+        return 'Committed'
+      }),
+    list: (prefix) =>
+      Effect.sync(() =>
+        [...mem.entries()]
+          .filter(([k]) => k.startsWith(prefix))
+          .map(([key, value]) => ({ key, value: value.slice() }))
+      ),
+    delete: (key) =>
+      Effect.sync(() => {
+        mem.delete(key)
+      })
+  }
+  const queries = []
+  let failAtOne = true
+  const adopted = []
+  const target = recoveryRestoreTarget({
+    id: 'desktop-p1-7',
+    name: 'Desktop P1-7',
+    genesisHash: hex(f.context.genesis.toBytes()),
+    hasIdentity: () => false,
+    append: () => Effect.succeed({ status: 'committed' }),
+    history: (next) =>
+      Effect.suspend(() => {
+        queries.push(next)
+        const start = next?.cursor !== undefined ? Number(next.cursor) : (next?.fromIndex ?? 0)
+        if (start === 1 && failAtOne) {
+          failAtOne = false
+          return Effect.fail(new Error('interrupted'))
+        }
+        const slice = allRecords.slice(start, start + 1)
+        const end = start + slice.length
+        return Effect.succeed({
+          workspaceId: 'desktop-p1-7',
+          genesisHash: hex(f.context.genesis.toBytes()),
+          startIndex: start,
+          recordsHex: slice.map(hex),
+          nextCursor: end < allRecords.length ? String(end) : null,
+          checkpoint: { headHash: finalHead, length: allRecords.length },
+          position: `p1:desktop-p1-7:${end}:tail:0`
+        })
+      }),
+    mailbox: () => ({ fetch: () => Effect.succeed({ items: [] }) }),
+    stagedGroup: () => Effect.succeed(null),
+    identity: () =>
+      Effect.succeed({
+        device: {
+          enc: f.phone.enc,
+          publicKey: f.phone.publicKey,
+          ledgerSigner: f.phone.ledgerSigner
+        },
+        credentialHash: 'c'.repeat(64)
+      }),
+    adopt: (join) =>
+      Effect.sync(() => {
+        adopted.push(join)
+      })
+  })
+  const anchor = {
+    genesis: f.context.genesis,
+    membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(1))),
+    recovery: f.phone.publicKey,
+    genesisRecord: f.genesisRecord,
+    trustTip: { head: hashRecordBytes(allRecords[0]), length: 1 },
+    local
+  }
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const ports = yield* target.connect(anchor)
+        // First read persists index 0 then fails at index 1.
+        const first = yield* Effect.result(ports.ledger())
+        assert.equal(Result.isFailure(first), true)
+        assert.equal(mem.has('restore-ledger/desktop-p1-7/meta'), true)
+        // Second read resumes from fromIndex: 1 (never re-reading index 0) and completes.
+        const view = yield* ports.ledger()
+        assert.equal(view.length, allRecords.length)
+        // Adopt reuses the cached verified view + offset with zero additional history reads.
+        const readsBeforeAdopt = queries.length
+        yield* ports.adopt([])
+        assert.equal(queries.length, readsBeforeAdopt)
+        assert.equal(adopted.length, 1)
+        assert.equal(adopted[0].view.length, allRecords.length)
+        assert.equal(adopted[0].offset, `p1:desktop-p1-7:${allRecords.length}:tail:0`)
+      })
+    )
+  )
+  assert.deepEqual(queries[0], { fromIndex: 0, limit: 129 })
+  assert.deepEqual(queries[1], { cursor: '1' })
+  assert.deepEqual(queries[2], { fromIndex: 1, limit: 129 })
+})

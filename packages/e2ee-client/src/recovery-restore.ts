@@ -17,6 +17,7 @@ import {
   extendLedger,
   hashRecordBytes,
   hasVerifiedTip,
+  requireLedgerContinuation,
   restoreVerifiedState,
   verifyLedger,
   wipeRecoveryPackage,
@@ -89,6 +90,10 @@ export interface VaultRestoreAnchor {
   readonly membershipId: Bytes.MembershipId;
   readonly recovery: Bytes.SigningPublicKey;
   readonly genesisRecord: Uint8Array;
+  /** Package pre-anchor checkpoint tip (`head`, `length`) for persisted paged restore. */
+  readonly trustTip?: { readonly head: Bytes.RecordHash; readonly length: number };
+  /** Durable local store for persisted paged restore progress. */
+  readonly local?: WorkspaceRecoveryInput['local'];
 }
 
 /** The platform's connections, opened only once the package names the workspace. */
@@ -127,6 +132,11 @@ export const prepareVaultRestore = Effect.fnUntraced(function* (input: VaultRest
             membershipId: Result.getOrThrow(Bytes.membershipId(fromHex(bundle.membershipId))),
             recovery: Result.getOrThrow(Bytes.signingPublicKey(bundle.transportPublic)),
             genesisRecord: new Uint8Array(bundle.trust.genesisRecord),
+            trustTip: {
+              head: Result.getOrThrow(Bytes.recordHash(fromHex(bundle.trust.head))),
+              length: bundle.trust.length,
+            },
+            local: input.local,
           },
           trust: { ...bundle.trust, genesisRecord: new Uint8Array(bundle.trust.genesisRecord) },
         }),
@@ -161,6 +171,7 @@ export interface RecoveryHistoryPage {
   readonly recordsHex: readonly string[];
   readonly nextCursor: string | null;
   readonly checkpoint: unknown;
+  readonly position?: string;
 }
 
 /** Read a complete history without an arbitrary page-count cap; continuations carry the
@@ -194,6 +205,7 @@ const RecoveryLedgerMetaSchema = Schema.Struct({
   head: Schema.String,
   chunkCount: Schema.Number,
   totalBytes: Schema.Number,
+  offset: Schema.optional(Schema.String),
 });
 
 export interface PersistedRecoveryLedgerInput<P extends RecoveryHistoryPage, E> {
@@ -214,42 +226,57 @@ export interface PersistedRecoveryLedgerInput<P extends RecoveryHistoryPage, E> 
  * the last verified length via `fromIndex`, sending only `cursor` on continuations, and
  * re-verifying the pre-anchor `expectedTip` both on resume and at completion.
  */
-export const persistedRecoveryLedger =
+export const persistedRecoveryLedgerWithOffset =
   <P extends RecoveryHistoryPage, E>(input: PersistedRecoveryLedgerInput<P, E>) =>
   () =>
     Effect.gen(function* () {
       const genesisHex = toHex(input.genesis.toBytes());
       const metaKey = `restore-ledger/${input.workspaceId}/meta`;
-      const chunkKey = (gen: number, index: number) =>
-        `restore-ledger/${input.workspaceId}/c/${gen}/${index}`;
+      const chunkPrefix = `restore-ledger/${input.workspaceId}/c/`;
+      const chunkKey = (gen: number, length: number, headHex: string, index: number) =>
+        `${chunkPrefix}${gen}/${length}/${headHex.slice(0, 16)}/${index}`;
+      const legacyChunkKey = (gen: number, index: number) => `${chunkPrefix}${gen}/${index}`;
       const encodeJson = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
-      let metaRaw = yield* input.local.read(metaKey);
-      let nextGen = 1;
-      let view: LedgerView | undefined;
-
-      if (metaRaw) {
-        const restored = yield* Effect.result(
-          Effect.gen(function* () {
-            const parsed = Result.getOrThrow(
-              Schema.decodeUnknownResult(RecoveryLedgerMetaSchema)(
-                JSON.parse(new TextDecoder().decode(metaRaw!))
-              )
-            );
-            nextGen = parsed.gen + 1;
-            if (
-              parsed.genesis !== genesisHex ||
-              !Number.isSafeInteger(parsed.length) ||
-              parsed.length < 1 ||
-              !Number.isSafeInteger(parsed.chunkCount) ||
-              parsed.chunkCount < 1 ||
-              !Number.isSafeInteger(parsed.totalBytes) ||
-              parsed.totalBytes < 1
+      const sameBytes = (a: Uint8Array, b: Uint8Array) =>
+        a.byteLength === b.byteLength && a.every((byte, idx) => byte === b[idx]);
+      const parseMeta = (raw: Uint8Array) => {
+        try {
+          const parsed = Result.getOrThrow(
+            Schema.decodeUnknownResult(RecoveryLedgerMetaSchema)(
+              JSON.parse(new TextDecoder().decode(raw))
             )
-              return undefined;
+          );
+          if (
+            parsed.genesis !== genesisHex ||
+            !Number.isSafeInteger(parsed.gen) ||
+            parsed.gen < 1 ||
+            !Number.isSafeInteger(parsed.length) ||
+            parsed.length < 1 ||
+            !Number.isSafeInteger(parsed.chunkCount) ||
+            parsed.chunkCount < 1 ||
+            !Number.isSafeInteger(parsed.totalBytes) ||
+            parsed.totalBytes < 1
+          )
+            return undefined;
+          const head = Bytes.recordHash(fromHex(parsed.head));
+          if (Result.isFailure(head)) return undefined;
+          return { ...parsed, headHash: head.success };
+        } catch {
+          return undefined;
+        }
+      };
+      const loadViewFromMeta = (
+        parsed: NonNullable<ReturnType<typeof parseMeta>>
+      ): Effect.Effect<LedgerView | undefined> =>
+        Effect.result(
+          Effect.gen(function* () {
             const chunks: Uint8Array[] = [];
             let total = 0;
             for (let i = 0; i < parsed.chunkCount; i++) {
-              const chunk = yield* input.local.read(chunkKey(parsed.gen, i));
+              let chunk = yield* input.local.read(
+                chunkKey(parsed.gen, parsed.length, parsed.head, i)
+              );
+              if (!chunk) chunk = yield* input.local.read(legacyChunkKey(parsed.gen, i));
               if (!chunk) return undefined;
               chunks.push(chunk);
               total += chunk.byteLength;
@@ -265,54 +292,170 @@ export const persistedRecoveryLedger =
               restoreVerifiedState({
                 bytes: combined,
                 genesis: input.genesis,
-                head: Result.getOrThrow(Bytes.recordHash(fromHex(parsed.head))),
+                head: parsed.headHash,
                 length: parsed.length,
               })
             );
             if (loaded.length !== parsed.length || toHex(loaded.head.toBytes()) !== parsed.head)
               return undefined;
+            return loaded;
+          })
+        ).pipe(Effect.map((r) => (Result.isSuccess(r) ? r.success : undefined)));
+
+      const reclaimOldChunks = (committedGen: number) =>
+        Effect.gen(function* () {
+          if (!input.local.delete) return;
+          const entries = yield* input.local.list(chunkPrefix);
+          for (const entry of entries) {
+            const rest = entry.key.slice(chunkPrefix.length);
+            const slash = rest.indexOf('/');
+            if (slash <= 0) continue;
+            const entryGen = Number(rest.slice(0, slash));
+            if (Number.isSafeInteger(entryGen) && entryGen < committedGen) {
+              yield* input.local.delete(entry.key);
+            }
+          }
+        }).pipe(Effect.catch(() => Effect.void));
+
+      let metaRaw = yield* input.local.read(metaKey);
+      let nextGen = 1;
+      let persistedPin: { readonly head: Bytes.RecordHash; readonly length: number } | undefined;
+      let lastOffset: string | undefined;
+      let view: LedgerView | undefined;
+
+      if (metaRaw) {
+        const parsed = parseMeta(metaRaw);
+        if (parsed) {
+          nextGen = parsed.gen + 1;
+          // Retain the last confirmed (length, head) anti-rollback floor even if chunks are unreadable.
+          persistedPin = { head: parsed.headHash, length: parsed.length };
+          if (typeof parsed.offset === 'string' && parsed.offset.length > 0)
+            lastOffset = parsed.offset;
+          const loaded = yield* loadViewFromMeta(parsed);
+          if (loaded) {
             if (
               input.expectedTip &&
               loaded.length >= input.expectedTip.length &&
               !Result.getOrElse(hasVerifiedTip(loaded, input.expectedTip), () => false)
             )
-              return undefined;
-            return loaded;
-          })
-        );
-        if (Result.isSuccess(restored) && restored.success) {
-          view = restored.success;
+              return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
+            view = loaded;
+          }
         }
       }
 
-      const persist = (current: LedgerView) =>
+      const checkRequiredTips = (candidate: LedgerView, isTerminal: boolean) =>
         Effect.gen(function* () {
-          const exported = exportVerifiedState(current);
-          if (Result.isFailure(exported)) return;
-          const bytes = exported.success.bytes;
-          const chunkCount = Math.ceil(bytes.byteLength / RECOVERY_LEDGER_CHUNK_BYTES);
-          const gen = nextGen++;
-          for (let i = 0; i < chunkCount; i++) {
-            const start = i * RECOVERY_LEDGER_CHUNK_BYTES;
-            const slice = bytes.slice(
-              start,
-              Math.min(start + RECOVERY_LEDGER_CHUNK_BYTES, bytes.byteLength)
+          if (
+            input.expectedTip &&
+            (isTerminal || candidate.length >= input.expectedTip.length) &&
+            (candidate.length < input.expectedTip.length ||
+              !Result.getOrElse(hasVerifiedTip(candidate, input.expectedTip), () => false))
+          )
+            return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
+          if (
+            persistedPin &&
+            (isTerminal || candidate.length >= persistedPin.length) &&
+            (candidate.length < persistedPin.length ||
+              !Result.getOrElse(hasVerifiedTip(candidate, persistedPin), () => false))
+          )
+            return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
+        });
+
+      const persist = (current: LedgerView): Effect.Effect<LedgerView, RecoveryVaultError> =>
+        Effect.gen(function* () {
+          // Never regress the persisted anti-rollback pin while rebuilding from genesis.
+          if (persistedPin && current.length < persistedPin.length) return current;
+          let target = current;
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const exported = exportVerifiedState(target);
+            if (Result.isFailure(exported)) return target;
+            const bytes = exported.success.bytes;
+            const chunkCount = Math.ceil(bytes.byteLength / RECOVERY_LEDGER_CHUNK_BYTES);
+            const gen = nextGen++;
+            const headHex = toHex(target.head.toBytes());
+            let chunksOk = true;
+            for (let i = 0; i < chunkCount; i++) {
+              const start = i * RECOVERY_LEDGER_CHUNK_BYTES;
+              const slice = bytes.slice(
+                start,
+                Math.min(start + RECOVERY_LEDGER_CHUNK_BYTES, bytes.byteLength)
+              );
+              const key = chunkKey(gen, target.length, headHex, i);
+              const wrote = yield* input.local
+                .compareAndSwap(key, null, slice)
+                .pipe(Effect.catch(() => Effect.succeed('Conflict' as const)));
+              if (wrote === 'Committed') continue;
+              // Allow idempotent rewrite of an identical half-written chunk.
+              const existing = yield* input.local
+                .read(key)
+                .pipe(Effect.catch(() => Effect.succeed(null)));
+              if (!existing || !sameBytes(existing, slice)) {
+                chunksOk = false;
+                break;
+              }
+            }
+            if (!chunksOk) return target;
+            const nextMeta = encodeJson({
+              v: 1,
+              genesis: genesisHex,
+              gen,
+              length: target.length,
+              head: headHex,
+              chunkCount,
+              totalBytes: bytes.byteLength,
+              ...(lastOffset ? { offset: lastOffset } : {}),
+            });
+            const swapped = yield* input.local
+              .compareAndSwap(metaKey, metaRaw, nextMeta)
+              .pipe(Effect.catch(() => Effect.succeed('Conflict' as const)));
+            if (swapped === 'Committed') {
+              metaRaw = nextMeta;
+              persistedPin = { head: target.head, length: target.length };
+              yield* reclaimOldChunks(gen);
+              return target;
+            }
+            // Meta CAS conflict: re-read winning progress and verify continuity.
+            const winningRaw = yield* input.local
+              .read(metaKey)
+              .pipe(Effect.catch(() => Effect.succeed(null)));
+            if (!winningRaw) return target;
+            const winningMeta = parseMeta(winningRaw);
+            if (!winningMeta)
+              return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
+            metaRaw = winningRaw;
+            nextGen = Math.max(nextGen, winningMeta.gen + 1);
+            persistedPin = { head: winningMeta.headHash, length: winningMeta.length };
+            const winningView = yield* loadViewFromMeta(winningMeta);
+            if (!winningView) {
+              if (target.length >= winningMeta.length) {
+                if (
+                  !Result.getOrElse(
+                    hasVerifiedTip(target, {
+                      head: winningMeta.headHash,
+                      length: winningMeta.length,
+                    }),
+                    () => false
+                  )
+                )
+                  return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
+                continue;
+              }
+              return target;
+            }
+            if (winningView.length >= target.length) {
+              yield* Effect.fromResult(requireLedgerContinuation(target, winningView)).pipe(
+                Effect.mapError(() => new RecoveryVaultError({ code: 'authentication' }))
+              );
+              yield* checkRequiredTips(winningView, false);
+              return winningView;
+            }
+            yield* Effect.fromResult(requireLedgerContinuation(winningView, target)).pipe(
+              Effect.mapError(() => new RecoveryVaultError({ code: 'authentication' }))
             );
-            const wrote = yield* input.local.compareAndSwap(chunkKey(gen, i), null, slice);
-            if (wrote !== 'Committed') return;
           }
-          const nextMeta = encodeJson({
-            v: 1,
-            genesis: genesisHex,
-            gen,
-            length: current.length,
-            head: toHex(current.head.toBytes()),
-            chunkCount,
-            totalBytes: bytes.byteLength,
-          });
-          const swapped = yield* input.local.compareAndSwap(metaKey, metaRaw, nextMeta);
-          if (swapped === 'Committed') metaRaw = nextMeta;
-        }).pipe(Effect.catch(() => Effect.void));
+          return target;
+        });
 
       let cursor: string | undefined;
       let fixed: { readonly headHash: string; readonly length: number } | undefined;
@@ -333,26 +476,54 @@ export const persistedRecoveryLedger =
         if (boundary.headHash !== fixed.headHash || boundary.length !== fixed.length)
           return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
         const expectedStart = view ? view.length : 0;
-        if (fixed.length < expectedStart || page.startIndex !== expectedStart)
+        const pageEnd = page.startIndex + page.recordsHex.length;
+        if (fixed.length < expectedStart)
           return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
+        if (cursor !== undefined) {
+          if (page.startIndex !== expectedStart)
+            return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
+        } else if (
+          page.startIndex > expectedStart ||
+          (page.startIndex < expectedStart && pageEnd < expectedStart)
+        ) {
+          return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
+        }
+        if (typeof page.position === 'string' && page.position.length > 0)
+          lastOffset = page.position;
         if (page.recordsHex.length > 0) {
-          const records = yield* Effect.try({
+          const allRecords = yield* Effect.try({
             try: () => page.recordsHex.map(fromHex),
             catch: () => new RecoveryVaultError({ code: 'authentication' }),
           });
-          const nextLength = expectedStart + records.length;
-          if (nextLength > fixed.length)
-            return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
-          const nextCheckpoint = {
-            head: hashRecordBytes(records.at(-1)!),
-            length: nextLength,
-          };
-          view = yield* Effect.fromResult(
-            view
-              ? extendLedger(view, records, nextCheckpoint)
-              : verifyLedger({ anchor: input.genesis, records, checkpoint: nextCheckpoint })
-          ).pipe(Effect.mapError(() => new RecoveryVaultError({ code: 'authentication' })));
-          yield* persist(view);
+          const skip = expectedStart - page.startIndex;
+          if (skip > 0 && view) {
+            if (!hashRecordBytes(allRecords[skip - 1]!).equals(view.head))
+              return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
+          }
+          const records = skip > 0 ? allRecords.slice(skip) : allRecords;
+          if (records.length > 0) {
+            const nextLength = expectedStart + records.length;
+            if (nextLength > fixed.length)
+              return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
+            const nextCheckpoint = {
+              head: hashRecordBytes(records.at(-1)!),
+              length: nextLength,
+            };
+            const candidate = yield* Effect.fromResult(
+              view
+                ? extendLedger(view, records, nextCheckpoint)
+                : verifyLedger({ anchor: input.genesis, records, checkpoint: nextCheckpoint })
+            ).pipe(Effect.mapError(() => new RecoveryVaultError({ code: 'authentication' })));
+            if (
+              page.nextCursor === null &&
+              (candidate.length !== fixed.length ||
+                toHex(candidate.head.toBytes()) !== fixed.headHash)
+            )
+              return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
+            // Verify pre-anchor expectedTip and persisted anti-rollback pin BEFORE committing.
+            yield* checkRequiredTips(candidate, page.nextCursor === null);
+            view = yield* persist(candidate);
+          }
         }
         if (page.nextCursor === null) {
           if (
@@ -361,18 +532,19 @@ export const persistedRecoveryLedger =
             toHex(view.head.toBytes()) !== fixed.headHash
           )
             return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
-          if (
-            input.expectedTip &&
-            !Result.getOrElse(hasVerifiedTip(view, input.expectedTip), () => false)
-          )
-            return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
-          return view;
+          yield* checkRequiredTips(view, true);
+          return { view, ...(lastOffset ? { offset: lastOffset } : {}) };
         }
         if (!page.recordsHex.length || page.nextCursor === cursor)
           return yield* Effect.fail(new RecoveryVaultError({ code: 'storage' }));
         cursor = page.nextCursor;
       }
-    }) as Effect.Effect<LedgerView, unknown>;
+    }) as Effect.Effect<{ readonly view: LedgerView; readonly offset?: string }, unknown>;
+
+export const persistedRecoveryLedger =
+  <P extends RecoveryHistoryPage, E>(input: PersistedRecoveryLedgerInput<P, E>) =>
+  () =>
+    Effect.map(persistedRecoveryLedgerWithOffset(input)(), ({ view }) => view);
 
 /** Replay the complete served history from the package's genesis. Each call rereads it,
  * because a restore must see its own admission. */
@@ -640,7 +812,10 @@ export interface PersonalHostRecoveryInput {
   readonly reference: RecoveryEntryReference;
   readonly pages: () => Effect.Effect<import('./admission').PersonalHistoryPages, unknown>;
   /** Optional persisted paged ledger reader (5D-2) that resumes R recovery across interruptions. */
-  readonly ledger?: () => Effect.Effect<LedgerView, unknown>;
+  readonly ledger?: () => Effect.Effect<
+    LedgerView | { readonly view: LedgerView; readonly offset?: string },
+    unknown
+  >;
   readonly fetchCurrentEnvelope: WorkspaceRecoveryInput['fetchCurrentEnvelope'];
   readonly submitOriginalAsRecovery: (
     ...args: [

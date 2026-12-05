@@ -2022,3 +2022,71 @@ void test('manage preserves management_pending and self_service_rate_limited ret
     })
   )
 })
+
+void test('5D P1-1 & P1-4: desktop runtime pins round head during management history refresh and accepts 129-record ingest pages', async (t) => {
+  const directory = await fixture(t)
+  await execute(
+    Effect.gen(function* () {
+      const owner = yield* ownerWithHost(directory)
+      const prepared = yield* bind(owner)
+      yield* owner.host.open(workspaceId)
+
+      // P1-4: 129-record page must pass the page-size limit (failing only on ledger content, not invalid-input from >64 cap).
+      const genesisHex = prepared.genesisRecordHex
+      const largePage = {
+        workspaceId,
+        genesisHash: prepared.genesisHashHex,
+        checkpoint: { headHash: prepared.genesisHashHex, length: 129 },
+        startIndex: 0,
+        recordsHex: Array.from({ length: 129 }, () => genesisHex),
+        position: `p1:${workspaceId}:129:tail:0`,
+        nextCursor: null
+      }
+      const largeResult = yield* Effect.result(
+        owner.host.ingestLedgerRecords(workspaceId, largePage)
+      )
+      assert.equal(Result.isFailure(largeResult), true)
+      // Must reach ledger verification (not rejected at the 64-record page-size check).
+      assert.notEqual(largeResult.failure.code, 'invalid-input')
+
+      // P1-1: management history refresh rejects a continuation page whose checkpoint shifts mid-round.
+      let call = 0
+      const shifted = yield* Effect.result(
+        owner.host.manage(workspaceId, { type: 'rotate' }, () => ({
+          log: {
+            read: () => Effect.die('unused'),
+            appendCas: () => Effect.die('unused')
+          },
+          staging: () => ({}),
+          mailbox: () => ({}),
+          history: () =>
+            Effect.sync(() => {
+              call++
+              if (call === 1) {
+                return {
+                  workspaceId,
+                  genesisHash: prepared.genesisHashHex,
+                  checkpoint: { headHash: '11'.repeat(32), length: 2 },
+                  startIndex: 0,
+                  recordsHex: [genesisHex],
+                  position: `p1:${workspaceId}:1:p1:0`,
+                  nextCursor: 'cur-1'
+                }
+              }
+              return {
+                workspaceId,
+                genesisHash: prepared.genesisHashHex,
+                checkpoint: { headHash: '22'.repeat(32), length: 2 },
+                startIndex: 1,
+                recordsHex: [genesisHex],
+                position: `p1:${workspaceId}:2:p2:0`,
+                nextCursor: null
+              }
+            })
+        }))
+      )
+      assert.equal(Result.isFailure(shifted), true)
+      assert.equal(shifted.failure.code, 'invalid-ledger')
+    })
+  )
+})

@@ -30,8 +30,11 @@ import {
 import {
   Bytes,
   deviceIdHex,
+  exportVerifiedState,
   hasVerifiedTip,
+  ledgerStateDigest,
   requireLedgerContinuation,
+  restoreVerifiedState,
   type LedgerView,
 } from '@lody/e2ee-core/protocol';
 import {
@@ -244,6 +247,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
         )
       )
     ).pipe(Effect.map((ctx) => Context.get(ctx, ClientApprovalEvidenceStore)));
+  const RETAINED_EVIDENCE_CHUNK_BYTES = 200 * 1024;
   const verifyApproval = (
     p: PreparedPersonalIdentity,
     descriptor: {
@@ -252,8 +256,14 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
       origin?: { invitationHex: string; endorser: string };
       /** Account pairing only: the approver named by the authenticated approval. */
       endorser?: string;
+      /** Retained state approval metadata (5D-2 R recovery). */
+      headHex?: string;
+      length?: number;
+      stateDigestHex?: string;
+      offset?: string;
     },
-    pages?: unknown
+    pages?: unknown,
+    retainedBytes?: Uint8Array
   ) =>
     Effect.gen(function* () {
       const request = yield* Effect.fromResult(verifyPersonalRequest(p.offer, p.requestHex));
@@ -294,6 +304,52 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           : undefined;
         approval = { kind: 'history', offer: p.offer, pages, view, originalOrigin };
         if (originalOrigin) yield* qualifyPersonalLedgerOrigin(approval);
+      } else if (
+        descriptor.kind === 'retained' &&
+        retainedBytes instanceof Uint8Array &&
+        typeof descriptor.headHex === 'string' &&
+        typeof descriptor.length === 'number' &&
+        Number.isSafeInteger(descriptor.length) &&
+        descriptor.length >= 1 &&
+        typeof descriptor.offset === 'string' &&
+        descriptor.offset.length > 0
+      ) {
+        const head = yield* Effect.fromResult(Bytes.recordHash(fromHex(descriptor.headHex))).pipe(
+          Effect.mapError((cause) => fail('corrupt', cause))
+        );
+        const expectedDigest =
+          typeof descriptor.stateDigestHex === 'string'
+            ? yield* Effect.fromResult(Bytes.recordHash(fromHex(descriptor.stateDigestHex))).pipe(
+                Effect.mapError((cause) => fail('corrupt', cause))
+              )
+            : undefined;
+        const view = yield* Effect.fromResult(
+          restoreVerifiedState({
+            bytes: retainedBytes,
+            genesis: p.binding.genesis,
+            head,
+            length: descriptor.length,
+            ...(expectedDigest ? { stateDigest: expectedDigest } : {}),
+          })
+        ).pipe(Effect.mapError((cause) => fail('corrupt', cause)));
+        const stateDigest =
+          expectedDigest ??
+          (yield* Effect.fromResult(ledgerStateDigest(view)).pipe(
+            Effect.mapError((cause) => fail('corrupt', cause))
+          ));
+        approval = {
+          kind: 'retained',
+          offer: p.offer,
+          view,
+          state: {
+            bytes: new Uint8Array(retainedBytes),
+            genesis: p.binding.genesis,
+            head: view.head,
+            length: view.length,
+            stateDigest,
+          },
+          offset: descriptor.offset,
+        };
       } else return yield* fail('approval-required');
       yield* Effect.fromResult(assertPersonalAdmission(p.binding, request, approval.view));
       return approval;
@@ -314,6 +370,10 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           invitationHex?: string;
           origin?: { invitationHex: string; endorser: string };
           endorser?: string;
+          headHex?: string;
+          length?: number;
+          stateDigestHex?: string;
+          offset?: string;
         }>(row.original);
         if (
           saved.version !== 1 ||
@@ -322,13 +382,25 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
         )
           return yield* fail('conflict');
         let pages: unknown;
+        let retainedBytes: Uint8Array | undefined;
         if (saved.kind === 'history') {
           const store = yield* evidence(p, identity),
             chunks = yield* store.load(p.offer.pairingSessionId);
           if (!chunks) return yield* fail('corrupt');
           pages = yield* Effect.forEach(chunks, (chunk) => parse(chunk));
+        } else if (saved.kind === 'retained') {
+          const store = yield* evidence(p, identity),
+            chunks = yield* store.load(p.offer.pairingSessionId);
+          if (!chunks || chunks.length === 0) return yield* fail('corrupt');
+          const total = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+          retainedBytes = new Uint8Array(total);
+          let pos = 0;
+          for (const chunk of chunks) {
+            retainedBytes.set(chunk, pos);
+            pos += chunk.byteLength;
+          }
         }
-        const approved = yield* verifyApproval(p, saved, pages);
+        const approved = yield* verifyApproval(p, saved, pages, retainedBytes);
         if (approved.kind !== 'snapshot' || !history) return approved;
         // Keep the immutable approval, feed origin and pin. Only its missing
         // signed prefix is added to the existing bound approval-evidence store.
@@ -504,7 +576,8 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
   const activateReplacement = (p: PreparedPersonalIdentity, approval: PersonalApproval) =>
     Effect.gen(function* () {
       if (!p.replacing) return undefined;
-      if (!drainOld || approval.kind !== 'history') return yield* fail('unsupported');
+      if (!drainOld || (approval.kind !== 'history' && approval.kind !== 'retained'))
+        return yield* fail('unsupported');
       // Qualify existing durable pins with the replacement's actual full signed history before draining any healthy owner.
       yield* withIdentity(p, (identity) =>
         Effect.gen(function* () {
@@ -634,7 +707,11 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
     holds?: (view: LedgerView) => boolean
   ) =>
     Effect.gen(function* () {
-      if (yield* pairings.load(key(p, 'approval'))) return yield* loadApproval(p);
+      if (yield* pairings.load(key(p, 'approval'))) {
+        const approved = yield* loadApproval(p);
+        if (holds && !holds(approved.view)) return yield* fail('conflict');
+        return approved;
+      }
       const pages = yield* Effect.fromResult(captureHistoryPages(source));
       const descriptor = { kind: 'history' as const };
       return yield* withIdentity(p, (identity) =>
@@ -646,6 +723,59 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
             p.offer.pairingSessionId,
             pages.map((page) => encode(page))
           );
+          yield* pairings.compareAndSet(key(p, 'approval'), null, {
+            revision: 1,
+            original: encode({
+              version: 1,
+              offer: p.offer,
+              requestHex: p.requestHex,
+              ...descriptor,
+            }),
+            receipt: null,
+          });
+          return approval;
+        })
+      );
+    });
+  /** Persist a directly verified retained ledger state (e.g. from paged R recovery) without rereading all history pages. */
+  const acceptRetainedFor = (
+    p: PreparedPersonalIdentity,
+    view: LedgerView,
+    offset: string,
+    holds?: (view: LedgerView) => boolean
+  ) =>
+    Effect.gen(function* () {
+      if (yield* pairings.load(key(p, 'approval'))) {
+        const approved = yield* loadApproval(p);
+        if (holds && !holds(approved.view)) return yield* fail('conflict');
+        return approved;
+      }
+      if (holds && !holds(view)) return yield* fail('conflict');
+      const exported = yield* Effect.fromResult(exportVerifiedState(view)).pipe(
+        Effect.mapError((cause) => fail('corrupt', cause))
+      );
+      const descriptor = {
+        kind: 'retained' as const,
+        headHex: toHex(exported.head.toBytes()),
+        length: exported.length,
+        stateDigestHex: toHex(exported.stateDigest.toBytes()),
+        offset,
+      };
+      return yield* withIdentity(p, (identity) =>
+        Effect.gen(function* () {
+          const approval = yield* verifyApproval(p, descriptor, undefined, exported.bytes);
+          if (holds && !holds(approval.view)) return yield* fail('conflict');
+          const chunks: Uint8Array[] = [];
+          for (let pos = 0; pos < exported.bytes.byteLength; pos += RETAINED_EVIDENCE_CHUNK_BYTES) {
+            chunks.push(
+              exported.bytes.slice(
+                pos,
+                Math.min(pos + RETAINED_EVIDENCE_CHUNK_BYTES, exported.bytes.byteLength)
+              )
+            );
+          }
+          const store = yield* evidence(p, identity);
+          yield* store.retain(p.offer.pairingSessionId, chunks);
           yield* pairings.compareAndSet(key(p, 'approval'), null, {
             revision: 1,
             original: encode({
@@ -728,12 +858,24 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
         };
         const readInitial = () =>
           input.ledger
-            ? Effect.map(input.ledger(), (view) => ({
-                pages: undefined as import('./admission').PersonalHistoryPages | undefined,
-                view,
-              }))
+            ? Effect.map(input.ledger(), (loaded) => {
+                const isWrapped =
+                  typeof loaded === 'object' &&
+                  loaded !== null &&
+                  'view' in loaded &&
+                  typeof (loaded as { view?: unknown }).view === 'object';
+                return {
+                  pages: undefined as import('./admission').PersonalHistoryPages | undefined,
+                  view: isWrapped ? (loaded as { view: LedgerView }).view : (loaded as LedgerView),
+                  offset: isWrapped ? (loaded as { offset?: string }).offset : undefined,
+                };
+              })
             : Effect.flatMap(input.pages(), (pages) =>
-                Effect.map(verifyPersonalHistory(offer, pages), (view) => ({ pages, view }))
+                Effect.map(verifyPersonalHistory(offer, pages), (view) => ({
+                  pages,
+                  view,
+                  offset: pages.at(-1)?.position,
+                }))
               );
         let snapshot = yield* readInitial();
         if (!Result.getOrElse(hasVerifiedTip(snapshot.view, trustTip), () => false))
@@ -815,8 +957,17 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
         );
         if (result.outcome !== 'Committed') return { outcome: result.outcome, offer };
         if (dirty) yield* current();
-        const approvalPages = snapshot.pages ?? (yield* input.pages());
-        const approval = yield* acceptHistoryFor(p, approvalPages);
+        const verifiedTip = { head: snapshot.view.head, length: snapshot.view.length };
+        const holdsVerified = (view: LedgerView) =>
+          Result.getOrElse(hasVerifiedTip(view, verifiedTip), () => false);
+        const approval = input.ledger
+          ? yield* acceptRetainedFor(
+              p,
+              snapshot.view,
+              snapshot.offset ?? `p1:${platform.scope.workspaceId}:${snapshot.view.length}:0`,
+              holdsVerified
+            )
+          : yield* acceptHistoryFor(p, snapshot.pages ?? (yield* input.pages()), holdsVerified);
         yield* activateReplacement(p, approval);
         // Only the admitted session installs recovered opaque keys, through the same
         // InstalledEpochKeys commitment/protection/readback boundary as normal reception.

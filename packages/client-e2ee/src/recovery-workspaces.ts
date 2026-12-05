@@ -8,7 +8,7 @@ import {
   type PersonalPairingOffer,
 } from '@lody/e2ee-client';
 import {
-  persistedRecoveryLedger,
+  persistedRecoveryLedgerWithOffset,
   readRecoveryHistory,
   restoreOutcome,
   scopedRecoveryVault,
@@ -24,6 +24,7 @@ import {
   getCommittedEpochStagingKey,
   decodeRecord,
   hashRecordBytes,
+  hasVerifiedRecordHash,
   wipeRecoveryPackage,
 } from '@lody/e2ee-core/protocol';
 import { decodeEpochStagedGroup, ownEpochStagedGroupKey } from '@lody/e2ee-core/host';
@@ -256,63 +257,36 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
             (bundle) => Effect.sync(() => wipeRecoveryPackage(bundle))
           );
           let cachedPages: E2eeWorkspaceHistoryPage[] | null = null;
-          let retainedPages: E2eeWorkspaceHistoryPage[] | null = null;
-          let cachedView: import('@lody/e2ee-core').LedgerView | null = null;
+          let cachedState: {
+            readonly view: import('@lody/e2ee-core').LedgerView;
+            readonly offset?: string;
+          } | null = null;
           const read = () =>
             cachedPages
               ? Effect.succeed(cachedPages)
               : Effect.tap(pages(workspace.id), (rows) =>
                   Effect.sync(() => {
                     cachedPages = rows;
-                    retainedPages = rows;
                   })
                 );
-          let roundPages: E2eeWorkspaceHistoryPage[] = [];
-          const loadPersistedView = persistedRecoveryLedger({
+          const loadPersistedState = persistedRecoveryLedgerWithOffset({
             workspaceId: workspace.id,
             genesis,
             local,
             expectedTip: trustTip,
-            readPage: (query) =>
-              Effect.tap(readHistoryPage(workspace.id, query), (page) =>
-                Effect.sync(() => {
-                  roundPages.push(page);
-                })
-              ),
+            readPage: (query) => readHistoryPage(workspace.id, query),
           });
-          const persistedView = () =>
-            cachedView
-              ? Effect.succeed(cachedView)
-              : Effect.gen(function* () {
-                  roundPages = [];
-                  const v = yield* loadPersistedView();
-                  cachedView = v;
-                  const first = roundPages[0];
-                  const last = roundPages.at(-1);
-                  if (first && last) {
-                    if (first.startIndex === 0) {
-                      cachedPages = roundPages;
-                      retainedPages = roundPages;
-                    } else if (
-                      retainedPages &&
-                      retainedPages.reduce((n, p) => n + p.recordsHex.length, 0) ===
-                        first.startIndex
-                    ) {
-                      const combined = [
-                        ...retainedPages.map((p) => ({
-                          ...p,
-                          checkpoint: last.checkpoint,
-                          nextCursor: 'resumed',
-                        })),
-                        ...roundPages,
-                      ];
-                      cachedPages = combined;
-                      retainedPages = combined;
-                    }
-                  }
-                  return v;
-                });
-          const fetchCurrentEnvelope = envelope(workspace.id, persistedView);
+          const persistedState = () =>
+            cachedState
+              ? Effect.succeed(cachedState)
+              : Effect.tap(loadPersistedState(), (state) =>
+                  Effect.sync(() => {
+                    cachedState = state;
+                  })
+                );
+          const fetchCurrentEnvelope = envelope(workspace.id, () =>
+            Effect.map(persistedState(), ({ view }) => view)
+          );
           const routed = () =>
             Effect.map(pins.read(options.accountId, workspace.id), (pin) =>
               pin && pin.phase !== 'cancelled' ? pin.offer : undefined
@@ -334,16 +308,22 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
               reference,
               offer: retained,
               pages: read,
-              ledger: persistedView,
+              ledger: persistedState,
               fetchCurrentEnvelope,
               submitOriginalAsRecovery: (record, _identity, credential, evidence, credentialHash) =>
                 Effect.acquireUseRelease(
                   Effect.succeed(credential),
                   (borrowed) =>
                     Effect.gen(function* () {
-                      const existing = yield* read();
-                      const landed = landedOriginal(existing, record);
-                      if (landed) return { outcome: 'Committed' as const, record: landed };
+                      const currentState = yield* persistedState();
+                      if (
+                        Result.getOrElse(
+                          hasVerifiedRecordHash(currentState.view, hashRecordBytes(record)),
+                          () => false
+                        )
+                      ) {
+                        return { outcome: 'Committed' as const, record: new Uint8Array(record) };
+                      }
                       const signerCredential = hex(borrowed);
                       const reply = yield* rpc(() =>
                         options.client.action(api.e2eeWorkspaces.appendRecord, {
@@ -357,7 +337,7 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
                         Effect.ensuring(
                           Effect.sync(() => {
                             cachedPages = null;
-                            cachedView = null;
+                            cachedState = null;
                           })
                         )
                       );

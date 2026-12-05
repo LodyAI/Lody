@@ -10,10 +10,13 @@ import {
   type WorkspaceRecoveryInput
 } from '@lody/e2ee-core'
 import {
+  exportVerifiedState,
   getCommittedEpochStagingKey,
   hashRecordBytes,
+  hasVerifiedRecordHash,
   type DeviceKeySigner,
-  type DeviceSigner
+  type DeviceSigner,
+  type LedgerView
 } from '@lody/e2ee-core/protocol'
 import { E2eePasskeyCancelled, type E2eePasskeyPort } from '@lody/platform/e2ee-passkey'
 import {
@@ -22,6 +25,7 @@ import {
   unlockVaultWithPasskey
 } from '@lody/e2ee-client/passkey-unlock'
 import {
+  persistedRecoveryLedgerWithOffset,
   readRecoveryHistory,
   recoveryLedger,
   recoveryRestoreIncomplete,
@@ -834,8 +838,10 @@ export const recoveryRestoreTarget = <P extends RecoveryHistoryPage>(input: {
   readonly append: RecoveryWorkspaceTarget['append']
   readonly hasIdentity: () => boolean | 'unknown'
   readonly history: (next?: {
-    readonly cursor: string
-    readonly checkpoint: P['checkpoint']
+    readonly fromIndex?: number
+    readonly limit?: number
+    readonly cursor?: string
+    readonly checkpoint?: P['checkpoint']
   }) => Effect.Effect<P, unknown>
   readonly mailbox: RecoveryWorkspaceTarget['mailbox']
   readonly stagedGroup: (
@@ -862,13 +868,19 @@ export const recoveryRestoreTarget = <P extends RecoveryHistoryPage>(input: {
     readonly endorser: string
     readonly pairingSessionId: string
     readonly pages: readonly P[]
+    readonly view?: LedgerView
+    readonly offset?: string
     readonly recovered: readonly (readonly [number, Bytes.EpochKey])[]
   }) => Effect.Effect<void, unknown>
 }): RecoveryRestoreTarget => {
   let prepared: Exit.Exit<P, unknown> | undefined
   const read = (next?: Parameters<typeof input.history>[0]) =>
     Effect.suspend(() => {
-      if (next || prepared === undefined) return input.history(next)
+      if (
+        (next && ('cursor' in next || (next.fromIndex !== undefined && next.fromIndex !== 0))) ||
+        prepared === undefined
+      )
+        return input.history(next)
       const page = prepared
       prepared = undefined
       return Exit.isSuccess(page) ? Effect.succeed(page.value) : Effect.failCause(page.cause)
@@ -879,7 +891,7 @@ export const recoveryRestoreTarget = <P extends RecoveryHistoryPage>(input: {
     genesisHash: input.genesisHash,
     hasIdentity: input.hasIdentity,
     prepareHistory: () =>
-      Effect.map(Effect.exit(input.history()), (page) => {
+      Effect.map(Effect.exit(input.history({ fromIndex: 0, limit: 129 })), (page) => {
         prepared = page
       }),
     connect: (anchor) =>
@@ -894,10 +906,59 @@ export const recoveryRestoreTarget = <P extends RecoveryHistoryPage>(input: {
         })
         const keys = memoryRecoveryEpochKeys()
         yield* Effect.addFinalizer(() => Effect.sync(() => keys.dispose()))
-        const ledger = recoveryLedger({
-          genesis: anchor.genesis,
-          pages: () => readRecoveryHistory(read)
-        })
+        let cachedState: { readonly view: LedgerView; readonly offset?: string } | undefined
+        let cachedPages: P[] = []
+        const loadLedger = anchor.local
+          ? persistedRecoveryLedgerWithOffset({
+              workspaceId: input.id,
+              genesis: anchor.genesis,
+              local: anchor.local,
+              expectedTip: anchor.trustTip,
+              readPage: (query) =>
+                Effect.tap(
+                  'cursor' in query
+                    ? input.history({ cursor: query.cursor })
+                    : query.fromIndex === 0
+                      ? read({ fromIndex: 0, limit: query.limit })
+                      : input.history({ fromIndex: query.fromIndex, limit: query.limit }),
+                  (page) =>
+                    Effect.sync(() => {
+                      if (page.startIndex === 0) {
+                        cachedPages = [page]
+                      } else if (
+                        cachedPages.length > 0 &&
+                        cachedPages.at(-1)!.startIndex + cachedPages.at(-1)!.recordsHex.length ===
+                          page.startIndex
+                      ) {
+                        cachedPages.push(page)
+                      }
+                    })
+                )
+            })
+          : () =>
+              Effect.map(
+                recoveryLedger({
+                  genesis: anchor.genesis,
+                  pages: () =>
+                    Effect.tap(
+                      readRecoveryHistory<P, unknown>((next) => read(next)),
+                      (rows) =>
+                        Effect.sync(() => {
+                          cachedPages = [...rows]
+                        })
+                    )
+                })(),
+                (view) => ({ view, offset: cachedPages.at(-1)?.position })
+              )
+        const ledgerState = () =>
+          cachedState
+            ? Effect.succeed(cachedState)
+            : Effect.tap(loadLedger(), (state) =>
+                Effect.sync(() => {
+                  cachedState = state
+                })
+              )
+        const ledger = () => Effect.map(ledgerState(), ({ view }) => view)
         // Identity-bound across first admission, failed adoption and later R-only key repair.
         const pairingSessionId = createHash('sha256')
           .update('lody-e2ee/recovery-personal-join/v1\0')
@@ -926,19 +987,40 @@ export const recoveryRestoreTarget = <P extends RecoveryHistoryPage>(input: {
           submitOriginalAsRecovery: (record, _identity, credential, evidence) =>
             Effect.gen(function* () {
               const admission = hexOf(hashRecordBytes(record).toBytes())
-              // A retry after a failed install: the admission already landed.
-              const pages = yield* readRecoveryHistory(input.history)
-              if (pages.some((page) => page.recordsHex.includes(hexOf(record)))) {
-                credential.fill(0)
-                return { outcome: 'Committed', record: new Uint8Array(record) } as const
+              // A retry after a failed install: reuse the verified persisted view instead of rereading from genesis.
+              if (anchor.local) {
+                const current = yield* ledgerState()
+                if (
+                  Result.getOrElse(
+                    hasVerifiedRecordHash(current.view, hashRecordBytes(record)),
+                    () => false
+                  )
+                ) {
+                  credential.fill(0)
+                  return { outcome: 'Committed', record: new Uint8Array(record) } as const
+                }
+              } else {
+                const pages = yield* readRecoveryHistory((next) => input.history(next))
+                if (pages.some((page) => page.recordsHex.includes(hexOf(record)))) {
+                  credential.fill(0)
+                  return { outcome: 'Committed', record: new Uint8Array(record) } as const
+                }
               }
-              const reply = yield* input.append({
-                workspaceId: input.id,
-                requestId: admission,
-                recordHex: hexOf(record),
-                ...(evidence ? { evidenceHex: hexOf(evidence), credentialHash } : {}),
-                signerCredential: hexOf(credential)
-              })
+              const reply = yield* input
+                .append({
+                  workspaceId: input.id,
+                  requestId: admission,
+                  recordHex: hexOf(record),
+                  ...(evidence ? { evidenceHex: hexOf(evidence), credentialHash } : {}),
+                  signerCredential: hexOf(credential)
+                })
+                .pipe(
+                  Effect.ensuring(
+                    Effect.sync(() => {
+                      cachedState = undefined
+                    })
+                  )
+                )
               credential.fill(0)
               return {
                 outcome: reply.status === 'committed' ? 'Committed' : 'Conflict',
@@ -948,16 +1030,31 @@ export const recoveryRestoreTarget = <P extends RecoveryHistoryPage>(input: {
           acquirePersonal: () => Effect.fail({ code: 'invalid-input' }),
           recovered: keys.entries,
           adopt: (recovered) =>
-            Effect.flatMap(readRecoveryHistory(input.history), (pages) =>
-              input.adopt({
-                genesisRecordHex,
-                membershipId,
-                endorser: hexOf(anchor.recovery.toBytes()),
-                pairingSessionId,
-                pages,
-                recovered
-              })
-            )
+            anchor.local
+              ? Effect.flatMap(ledgerState(), (finalState) =>
+                  input.adopt({
+                    genesisRecordHex,
+                    membershipId,
+                    endorser: hexOf(anchor.recovery.toBytes()),
+                    pairingSessionId,
+                    pages: cachedPages,
+                    view: finalState.view,
+                    offset: finalState.offset,
+                    recovered
+                  })
+                )
+              : Effect.flatMap(
+                  readRecoveryHistory<P, unknown>((next) => input.history(next)),
+                  (pages) =>
+                    input.adopt({
+                      genesisRecordHex,
+                      membershipId,
+                      endorser: hexOf(anchor.recovery.toBytes()),
+                      pairingSessionId,
+                      pages,
+                      recovered
+                    })
+                )
         }
       })
   }
@@ -1025,12 +1122,20 @@ export const adoptRecoveredWorkspace = Effect.fnUntraced(function* (input: {
     readonly endorser: string
     readonly pairingSessionId: string
     readonly pages: readonly import('@lody/cloud-api').E2eeWorkspaceHistoryPage[]
+    readonly view?: LedgerView
+    readonly offset?: string
     readonly recovered: readonly (readonly [number, Bytes.EpochKey])[]
   }
   readonly bootstrap: Pick<
     Effect.Success<ReturnType<typeof import('./e2ee-bootstrap.mjs').makeDesktopE2eeBootstrap>>,
     'creationFor' | 'prepareRecoveryPersonalJoin' | 'acceptPersonalHistory'
-  >
+  > &
+    Partial<
+      Pick<
+        Effect.Success<ReturnType<typeof import('./e2ee-bootstrap.mjs').makeDesktopE2eeBootstrap>>,
+        'acceptPersonalRetained'
+      >
+    >
   readonly host: Pick<
     Effect.Success<ReturnType<typeof import('./e2ee-runtime.mjs').makeDesktopE2eeRuntimeHost>>,
     'open' | 'ingestLedgerRecords' | 'installRecoveredKeys'
@@ -1055,19 +1160,27 @@ export const adoptRecoveredWorkspace = Effect.fnUntraced(function* (input: {
       )
     )
       return yield* Effect.fail(error)
-    yield* bootstrap.prepareRecoveryPersonalJoin(
-      {
-        version: 1,
+    const offer = {
+      version: 1 as const,
+      workspaceId,
+      genesisHash,
+      genesisRecordHex: join.genesisRecordHex,
+      endorser: join.endorser,
+      membershipId: join.membershipId,
+      pairingSessionId: join.pairingSessionId
+    }
+    if (join.view && bootstrap.acceptPersonalRetained) {
+      const exported = yield* Effect.fromResult(exportVerifiedState(join.view))
+      yield* bootstrap.prepareRecoveryPersonalJoin(offer, join.view)
+      yield* bootstrap.acceptPersonalRetained(
         workspaceId,
-        genesisHash,
-        genesisRecordHex: join.genesisRecordHex,
-        endorser: join.endorser,
-        membershipId: join.membershipId,
-        pairingSessionId: join.pairingSessionId
-      },
-      join.pages
-    )
-    yield* bootstrap.acceptPersonalHistory(workspaceId, join.pages)
+        exported,
+        join.offset ?? `p1:${workspaceId}:${join.view.length}:0`
+      )
+    } else {
+      yield* bootstrap.prepareRecoveryPersonalJoin(offer, join.pages)
+      yield* bootstrap.acceptPersonalHistory(workspaceId, join.pages)
+    }
   }
   let current = yield* host.open(workspaceId)
   if (current.genesisHash !== genesisHash) return yield* Effect.fail({ code: 'conflict' })
@@ -1083,5 +1196,7 @@ export const adoptRecoveredWorkspace = Effect.fnUntraced(function* (input: {
       recordsHex: page.recordsHex.slice(start - page.startIndex)
     })
   }
+  if (join.view && current.length < join.view.length)
+    return yield* Effect.fail({ code: 'conflict' })
   yield* host.installRecoveredKeys(workspaceId, join.recovered)
 })

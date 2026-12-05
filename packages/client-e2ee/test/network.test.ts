@@ -1129,11 +1129,12 @@ it.each(['committed', 'conflict'] as const)(
     expect(calls.map((call) => call.name)).toEqual(['e2eeWorkspaces:appendRecord']);
     const offset = `p1:${scope.workspaceId}:1:original-tail:0`;
     const inline = await Effect.runPromise(ledger.source.readAfter(offset));
-    expect(inline).toEqual({
+    expect(inline).toMatchObject({
       requestOffset: offset,
       nextOffset: f.inline.position,
       records: [f.record],
       upToDate: true,
+      startIndex: f.inline.startIndex,
     });
     expect(calls).toHaveLength(1);
     // Consumed pages are not replayed, even if the caller asks for the same position.
@@ -2069,7 +2070,7 @@ it('preserves verified snapshot chunks across a tighter concurrent budget and re
   };
   const calls: unknown[] = [];
   let overLimitOnce = true;
-  const cp = { length: 3, headHash: '22'.repeat(32) };
+  const cp = { length: 2, headHash: '22'.repeat(32) };
   const { network } = fixture(
     async (_name, args) => {
       calls.push(args);
@@ -2130,4 +2131,66 @@ it('preserves verified snapshot chunks across a tighter concurrent budget and re
     { workspaceId: scope.workspaceId, credential: 'ab'.repeat(32), cursor: 'cur-1', limit: 1 },
     { workspaceId: scope.workspaceId, credential: 'ab'.repeat(32), cursor: 'cur-1', limit: 1 },
   ]);
+});
+
+it('5D P1-1: rejects continuation pages whose checkpoint shifts or startIndex jumps, and terminal pages ending short of checkpoint', async () => {
+  const cp1 = { length: 3, headHash: '11'.repeat(32) };
+  const cp2 = { length: 3, headHash: '22'.repeat(32) };
+  let mode: 'shift-checkpoint' | 'jump-start' | 'short-terminal' = 'shift-checkpoint';
+  let call = 0;
+  const { network } = fixture(async () => {
+    call++;
+    if (mode === 'short-terminal') {
+      return {
+        ...page(['aa']),
+        checkpoint: cp1,
+        startIndex: 0,
+        position: 'pos-1',
+        nextCursor: null,
+      };
+    }
+    if (call === 1) {
+      return {
+        ...page(['aa']),
+        checkpoint: cp1,
+        startIndex: 0,
+        position: 'pos-1',
+        nextCursor: 'cur-1',
+      };
+    }
+    if (mode === 'shift-checkpoint') {
+      return {
+        ...page(['bb', 'cc']),
+        checkpoint: cp2,
+        startIndex: 1,
+        position: 'pos-3',
+        nextCursor: null,
+      };
+    }
+    return {
+      ...page(['cc']),
+      checkpoint: cp1,
+      startIndex: 2,
+      position: 'pos-3',
+      nextCursor: null,
+    };
+  }, scope);
+
+  const ledger1 = network.ledger('ab'.repeat(32));
+  await Effect.runPromise(ledger1.source.readAfter('-1'));
+  const shifted = await Effect.runPromiseExit(ledger1.source.readAfter('pos-1'));
+  expect(Exit.isFailure(shifted)).toBe(true);
+
+  mode = 'jump-start';
+  call = 0;
+  const ledger2 = network.ledger('ab'.repeat(32));
+  await Effect.runPromise(ledger2.source.readAfter('-1'));
+  const jumped = await Effect.runPromiseExit(ledger2.source.readAfter('pos-1'));
+  expect(Exit.isFailure(jumped)).toBe(true);
+
+  mode = 'short-terminal';
+  call = 0;
+  const ledger3 = network.ledger('ab'.repeat(32));
+  const shortTerm = await Effect.runPromiseExit(ledger3.source.readAfter('-1'));
+  expect(Exit.isFailure(shortTerm)).toBe(true);
 });
