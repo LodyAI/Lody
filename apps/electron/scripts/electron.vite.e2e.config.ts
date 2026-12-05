@@ -1,9 +1,6 @@
 import { defineConfig } from 'electron-vite'
 import original from '../electron.vite.config'
 
-// Fast unminified Electron build config for E2E regression runs.
-// Supports selective targets via LODY_E2E_ELECTRON_TARGETS (e.g. "main,preload" or "renderer").
-// Release builds continue to use electron.vite.config.ts unchanged.
 export default defineConfig(async (env) => {
   const config = await (typeof original === 'function' ? original(env) : original)
   const requested = process.env.LODY_E2E_ELECTRON_TARGETS?.trim()
