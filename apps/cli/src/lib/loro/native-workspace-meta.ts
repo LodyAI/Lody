@@ -25,8 +25,15 @@ import {
   isNativeDocId,
   isNativeFlockDocId,
   isNativePreviewCommentDocId,
+  isNativeShortcutDocId,
   ownedLegacyFlockDocIds,
 } from '@lody/shared/native-workspace-meta-ipc';
+import {
+  forgetRecordedShortcutRooms,
+  listNativeShortcutRooms,
+  nativeShortcutHandoffDir,
+  writeNativeShortcutHandoffs,
+} from '@lody/shared/node/native-shortcut-handoff';
 import {
   connectNativeRepo,
   clearMigrationMarkers,
@@ -370,7 +377,7 @@ export async function writeBackNativeWorkspaceMeta(
           workspaceId,
           connectCliNativeRepo
         );
-    if (pending === 0) return;
+    if (pending === 0 && !(await hasNativeShortcutRooms(workspaceId))) return;
   } else {
     if (getCliPlatformKind() !== 'local') return;
     const owner = await readNativeMetaWriteBackMarker(repoDir);
@@ -407,7 +414,7 @@ export async function writeBackNativeWorkspaceMeta(
     for (const row of await legacyRepo.listDoc()) docIds.add(row.docId);
     let written = 0;
     for (const docId of docIds) {
-      if (!isNativeDocId(docId)) continue;
+      if (!isNativeDocId(docId) || isNativeShortcutDocId(docId)) continue;
       const room = { kind: 'loro_doc' as const, id: docId };
       if (encrypted) {
         const causal = await client.inspectDocCausal(workspaceId, room).catch(missingRoom);
@@ -425,11 +432,26 @@ export async function writeBackNativeWorkspaceMeta(
       await legacyStorage.save({ type: 'doc-update', docId, update: exported.bytes });
       written += 1;
     }
+    const handoffs = await writeNativeShortcutHandoffs(
+      client,
+      workspaceId,
+      nativeShortcutHandoffDir(encrypted ? 'cloud' : 'local')
+    );
     await clearMigrationMarkers(client, workspaceId);
+    forgetRecordedShortcutRooms(client, workspaceId);
     await rm(marker, { force: true });
     logger.info(
-      `[${workspaceId}] Native Workspace Meta written back to the legacy replica (${written} documents)`
+      `[${workspaceId}] Native Workspace Meta written back to the legacy replica (${written} documents, ${handoffs.length} Prompt Shortcut handoffs)`
     );
+  } finally {
+    await connection.close();
+  }
+}
+
+async function hasNativeShortcutRooms(workspaceId: string) {
+  const connection = await connectCliNativeRepo();
+  try {
+    return (await listNativeShortcutRooms(connection.client, workspaceId)).length > 0;
   } finally {
     await connection.close();
   }

@@ -47,6 +47,13 @@ import {
 } from '@lody/shared/node/native-docs';
 import { createRemoteHistoryCommands } from '@lody/shared/session-data';
 import { connectEngine } from '@loro-dev/loro-repo-client/node';
+import { Flock } from '@loro-dev/flock-wasm';
+import { commitFlockPayloads } from '@lody/shared/node/native-flock-docs';
+import {
+  nativeShortcutHandoffDir,
+  readNativeShortcutHandoff,
+  recordNativeShortcutRoom,
+} from '@lody/shared/node/native-shortcut-handoff';
 import { bindTestPresenceApplication } from './presence-application-fixture';
 import {
   applyLocalPlatformEnv,
@@ -309,6 +316,11 @@ describe('native Workspace Meta in the CLI daemon', () => {
     } finally {
       await daemon.close();
     }
+    const shortcutLedger = {
+      kind: 'flock' as const,
+      id: `shortcut-local:${encodeURIComponent(wsId)}:${encodeURIComponent(identity.userId)}`,
+    };
+    const shortcutBody = { kind: 'loro_doc' as const, id: `${wsId}:shortcut:sc-1` };
     const restarted = await open(workspace, identity.userId);
     const patchedDoc = getSessionRoomId('patched-only' as SessionId);
     let nativeOnly: string;
@@ -331,6 +343,21 @@ describe('native Workspace Meta in the CLI daemon', () => {
         version: 0,
         entries: {},
       }));
+      const ledgerRows = new Flock('desktop');
+      ledgerRows.put(['shortcut', 'sc-1'], 'unpublished');
+      await connection.client.createRoom(wsId, shortcutLedger, 'plaintext');
+      await commitFlockPayloads(connection.client, wsId, shortcutLedger.id, [
+        new TextEncoder().encode(JSON.stringify(ledgerRows.exportJson())),
+      ]);
+      const body = new LoroDoc();
+      body.getMap('revisions').set('rev-1', { parents: [] });
+      body.commit();
+      await createDocRoom(connection.client, wsId, shortcutBody.id);
+      await commitDocUpdates(connection.client, wsId, shortcutBody.id, [
+        body.export({ mode: 'update' }),
+      ]);
+      for (const room of [shortcutLedger, shortcutBody])
+        await recordNativeShortcutRoom(connection.client, wsId, room);
     } finally {
       await restarted.close();
     }
@@ -374,6 +401,17 @@ describe('native Workspace Meta in the CLI daemon', () => {
         await checked.close();
       }
       await appendTurn(legacyAgain.manager, 'offline-turn');
+      const handoff = await readNativeShortcutHandoff(
+        nativeShortcutHandoffDir('local'),
+        wsId,
+        identity.userId
+      );
+      const ledgerFile = handoff?.flocks.find((room) => room.id === shortcutLedger.id)?.file;
+      expect(ledgerFile && Flock.fromFile(ledgerFile).get(['shortcut', 'sc-1'])).toBe(
+        'unpublished'
+      );
+      expect(handoff?.docs.map((doc) => doc.id)).toEqual([shortcutBody.id]);
+      expect(await legacyAgain.manager.repo.getDocMeta(shortcutBody.id)).toBeUndefined();
     } finally {
       await legacyAgain.close();
     }

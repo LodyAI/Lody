@@ -18,7 +18,11 @@ import {
   setNativeWriterState,
 } from './native-repo';
 import { fileLocksLegacy } from './file-lock';
-import { nativeFlockDocIds } from '../native-workspace-meta-ipc';
+import {
+  NATIVE_LOCAL_ONLY_DOC_PREFIXES,
+  NATIVE_LOCAL_ONLY_FLOCK_PREFIXES,
+  nativeFlockDocIds,
+} from '../native-workspace-meta-ipc';
 import { getMachineFlockDocId } from '../machine-flock';
 import type { MachineId, WorkspaceId } from '../ids';
 import { recordNativeNamespace } from './native-diagnostics';
@@ -537,8 +541,8 @@ export async function attachNativeEncryptedWorkspace(
       snapshot_zstd: true,
       aadDomain: encryptedWorkspaceNamespace(options.genesisHash),
       routes: createLodyWorkspaceRoutes(workspaceId, {
-        excludePrefixes: ['session-comment-'],
-        excludeFlockPrefixes: ['lody-migrations'],
+        excludePrefixes: ['session-comment-', ...NATIVE_LOCAL_ONLY_DOC_PREFIXES],
+        excludeFlockPrefixes: ['lody-migrations', ...NATIVE_LOCAL_ONLY_FLOCK_PREFIXES],
       }),
     });
     remoteConfigured = true;
