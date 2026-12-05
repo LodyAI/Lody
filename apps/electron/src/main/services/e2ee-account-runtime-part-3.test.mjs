@@ -2490,13 +2490,14 @@ void test('desktop account pairing host recovers locally activated sibling on co
 
   const { makeDesktopAccountPairingWorkspaces } = await import('./e2ee-account-pairing-host.mts')
   const genesisHex = genesisHash.toLowerCase()
+  const spoofedGenesis = 'bb'.repeat(32)
   const otherGenesis = 'aa'.repeat(32)
-  const workspaces = makeDesktopAccountPairingWorkspaces({
+  const workspacesWithSpoofedHint = makeDesktopAccountPairingWorkspaces({
     db: newDevice.db,
     accountId: newDevice.accountId,
     deviceName: 'New Device',
     workspaces: () => [
-      { workspaceId: f.workspaceId, name: 'Team', genesisHash: genesisHex },
+      { workspaceId: f.workspaceId, name: 'Team', genesisHash: spoofedGenesis },
       { workspaceId: 'ws-halted', name: 'Halted', genesisHash: otherGenesis }
     ],
     cloud,
@@ -2511,8 +2512,41 @@ void test('desktop account pairing host recovers locally activated sibling on co
       ),
     run: (effect) => Effect.runPromise(effect)
   })
-  const locallyJoined = await Effect.runPromise(
-    workspaces.locallyJoinedWorkspaces(new Set([genesisHex, otherGenesis]))
+  assert.deepEqual(
+    await Effect.runPromise(
+      workspacesWithSpoofedHint.locallyJoinedWorkspaces(new Set([spoofedGenesis, otherGenesis]))
+    ),
+    []
   )
-  assert.deepEqual(locallyJoined, [{ workspaceId: f.workspaceId, genesisHex }])
+  assert.deepEqual(
+    await Effect.runPromise(
+      workspacesWithSpoofedHint.locallyJoinedWorkspaces(new Set([genesisHex, otherGenesis]))
+    ),
+    [{ workspaceId: f.workspaceId, genesisHex }]
+  )
+
+  const workspacesOfflineCold = makeDesktopAccountPairingWorkspaces({
+    db: newDevice.db,
+    accountId: newDevice.accountId,
+    deviceName: 'New Device',
+    workspaces: () => [],
+    localWorkspaceIds: () => [f.workspaceId],
+    cloud,
+    withOwner: (_workspaceId, work) =>
+      Effect.runPromise(
+        work({
+          accountId: newDevice.accountId,
+          host: newDevice.host,
+          bootstrap: newDevice.bootstrap,
+          readers: new Map()
+        })
+      ),
+    run: (effect) => Effect.runPromise(effect)
+  })
+  assert.deepEqual(
+    await Effect.runPromise(
+      workspacesOfflineCold.locallyJoinedWorkspaces(new Set([genesisHex, otherGenesis]))
+    ),
+    [{ workspaceId: f.workspaceId, genesisHex }]
+  )
 })

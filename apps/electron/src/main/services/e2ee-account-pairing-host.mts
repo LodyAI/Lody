@@ -186,6 +186,7 @@ export interface DesktopAccountPairingHostInput {
   /** Display and routing hints for the account's encrypted workspaces. Every
    * workspace's genesis is still verified against its own ledger or request tag. */
   workspaces: () => readonly AccountPairingWorkspaceHint[]
+  localWorkspaceIds?: () => readonly string[]
   /** Starts the main-owned member key delivery (distribute-only key round, per-device
    * mailbox evidence, retry and status) for one device the verified ledger admitted.
    * Must return at once. It may return a handle that settles when the first delivery
@@ -653,18 +654,22 @@ export function makeDesktopAccountPairingWorkspaces(
 
   const locallyJoinedWorkspaces = (geneses: ReadonlySet<string>) =>
     Effect.gen(function* () {
-      const matched = input
-        .workspaces()
-        .filter((hint) => geneses.has(hint.genesisHash.toLowerCase()))
+      const candidateIds = new Set<string>()
+      for (const hint of input.workspaces()) candidateIds.add(hint.workspaceId)
+      for (const id of input.localWorkspaceIds?.() ?? []) candidateIds.add(id)
       const results = yield* Effect.forEach(
-        matched,
-        (hint) =>
-          statusOf(hint.workspaceId).pipe(
-            Effect.map((status) =>
-              status?.deviceKind === 'personal' && status.hasCurrentKey
-                ? { workspaceId: hint.workspaceId, genesisHex: hint.genesisHash.toLowerCase() }
+        [...candidateIds],
+        (workspaceId) =>
+          statusOf(workspaceId).pipe(
+            Effect.map((status) => {
+              const verifiedGenesis = status?.genesisHash?.toLowerCase()
+              return status?.deviceKind === 'personal' &&
+                status.hasCurrentKey &&
+                verifiedGenesis &&
+                geneses.has(verifiedGenesis)
+                ? { workspaceId, genesisHex: verifiedGenesis }
                 : null
-            ),
+            }),
             Effect.catch(() => Effect.succeed(null))
           ),
         { concurrency: 4 }

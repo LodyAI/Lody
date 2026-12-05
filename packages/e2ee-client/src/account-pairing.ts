@@ -409,6 +409,9 @@ export interface AccountPairingStore {
   insertRequest(record: AccountPairingRequestRecord): Effect.Effect<void, unknown>;
   joined(lookupId: string): Effect.Effect<ReadonlySet<string>, unknown>;
   addJoined(lookupId: string, workspaceId: string): Effect.Effect<void, unknown>;
+  addJoinedBatch?(
+    entries: readonly { lookupId: string; workspaceId: string }[]
+  ): Effect.Effect<void, unknown>;
   /** The approver's retained copy of the request it authenticated. */
   approvedRequest(
     lookupId: string
@@ -574,12 +577,21 @@ export function makeAccountPairing(input: {
   };
   const persistedWorkspaceHalts = () =>
     Effect.map(sql(store.joined(WORKSPACE_HALT_SCOPE)), parseHaltEntries);
-  const recordWorkspaceHalt = (lookupId: string, workspace: AccountPairingRequesterWorkspace) =>
-    Effect.gen(function* () {
-      const entry = `halt:${hex(workspace.genesis)}:${workspace.workspaceId}`;
-      yield* sql(store.addJoined(WORKSPACE_HALT_SCOPE, entry));
-      yield* sql(store.addJoined(lookupId, entry));
-    });
+  const addJoinedAll = (entries: readonly { lookupId: string; workspaceId: string }[]) =>
+    entries.length === 0
+      ? Effect.void
+      : store.addJoinedBatch
+        ? sql(store.addJoinedBatch(entries))
+        : Effect.forEach(entries, ({ lookupId, workspaceId }) =>
+            sql(store.addJoined(lookupId, workspaceId))
+          ).pipe(Effect.asVoid);
+  const recordWorkspaceHalt = (lookupId: string, workspace: AccountPairingRequesterWorkspace) => {
+    const entry = `halt:${hex(workspace.genesis)}:${workspace.workspaceId}`;
+    return addJoinedAll([
+      { lookupId: WORKSPACE_HALT_SCOPE, workspaceId: entry },
+      { lookupId, workspaceId: entry },
+    ]);
+  };
   const pendingJoinedWrites = new Map<string, Map<string, string>>();
   const upgradeHalted = new Set<string>();
   const isHalted = (lookupId: string, requestBytes?: Uint8Array) =>
@@ -1270,22 +1282,16 @@ export function makeAccountPairing(input: {
             succeededWorkspaces.push(workspace);
           }
           if (haltedWorkspaces.length > 0) {
-            for (const workspace of haltedWorkspaces) {
-              yield* sql(
-                store.addJoined(
-                  WORKSPACE_HALT_SCOPE,
-                  `halt:${hex(workspace.genesis)}:${workspace.workspaceId}`
-                )
-              );
-            }
-            for (const workspace of haltedWorkspaces) {
-              yield* sql(
-                store.addJoined(
-                  row.lookup_id,
-                  `halt:${hex(workspace.genesis)}:${workspace.workspaceId}`
-                )
-              );
-            }
+            yield* addJoinedAll([
+              ...haltedWorkspaces.map((workspace) => ({
+                lookupId: WORKSPACE_HALT_SCOPE,
+                workspaceId: `halt:${hex(workspace.genesis)}:${workspace.workspaceId}`,
+              })),
+              ...haltedWorkspaces.map((workspace) => ({
+                lookupId: row.lookup_id,
+                workspaceId: `halt:${hex(workspace.genesis)}:${workspace.workspaceId}`,
+              })),
+            ]);
             yield* recordHalt(row.lookup_id);
           }
           for (const workspace of succeededWorkspaces) {

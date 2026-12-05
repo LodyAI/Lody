@@ -141,6 +141,21 @@ export function makeSqliteAccountPairingStore(db: DatabaseSync): AccountPairingS
           'INSERT OR IGNORE INTO account_pairing_joined(lookup_id,workspace_id) VALUES(?,?)'
         ).run(lookupId, workspaceId)
       }),
+    addJoinedBatch: (entries) =>
+      sql(() => {
+        if (entries.length === 0) return
+        const stmt = db.prepare(
+          'INSERT OR IGNORE INTO account_pairing_joined(lookup_id,workspace_id) VALUES(?,?)'
+        )
+        db.exec('BEGIN IMMEDIATE')
+        try {
+          for (const { lookupId, workspaceId } of entries) stmt.run(lookupId, workspaceId)
+          db.exec('COMMIT')
+        } catch (error) {
+          db.exec('ROLLBACK')
+          throw error
+        }
+      }),
     approvedRequest: (lookupId) =>
       sql(() => {
         const row = db

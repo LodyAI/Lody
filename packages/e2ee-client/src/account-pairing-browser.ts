@@ -233,6 +233,16 @@ export function makeIndexedDbAccountPairingStore(options: {
         tx.objectStore('joined').put({ lookupId, workspaceId });
         return () => undefined;
       }),
+    addJoinedBatch: (entries) =>
+      entries.length === 0
+        ? Effect.void
+        : transact(['joined'], 'readwrite', (tx) => {
+            const objectStore = tx.objectStore('joined');
+            for (const { lookupId, workspaceId } of entries) {
+              objectStore.put({ lookupId, workspaceId });
+            }
+            return () => undefined;
+          }),
     approvedRequest: (lookupId) =>
       transact(['approved'], 'readonly', (tx) => {
         const row = read(tx.objectStore('approved').get(lookupId));

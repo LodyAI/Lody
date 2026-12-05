@@ -7,10 +7,10 @@ import {
   sharingChangeSchema
 } from '@lody/e2ee-machine-sharing/schemas'
 import { randomUUID } from 'node:crypto'
-import { chmodSync, mkdirSync } from 'node:fs'
+import { chmodSync, mkdirSync, readdirSync } from 'node:fs'
 import { open as openFile, readFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
-import { dirname } from 'node:path'
+import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { app, BrowserWindow, dialog } from 'electron'
 import {
@@ -1867,6 +1867,15 @@ export class E2eeIpc extends ProductWindowIpcService {
             withDesktopE2eeAccount((owner) => work(owner), workspaceId, create),
           run: (effect) => runDesktopE2eeOperation(accountId, effect),
           workspaces: () => holder.hints,
+          localWorkspaceIds: () => {
+            try {
+              return readdirSync(join(dirname(path), 'identities'), { withFileTypes: true })
+                .filter((entry) => entry.isDirectory() && /^[A-Za-z0-9_-]{1,128}$/.test(entry.name))
+                .map((entry) => entry.name)
+            } catch {
+              return []
+            }
+          },
           // The same main-owned delivery as a member approval: distribute-only round,
           // per-device mailbox evidence, backoff retry and `memberKeyDeliveries` status.
           // The approval waits, bounded, on its first pass before publishing.
