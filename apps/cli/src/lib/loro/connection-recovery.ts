@@ -219,21 +219,19 @@ export class LoroConnectionRecoveryController {
       this.metaRoomStatus = 'joined';
       this.initialMetaSyncCompleted = true;
       this.onMetaRoomReady();
-    } else {
-      void options.initialMetaSyncPromise
-        .then((completed) => {
-          if (completed) this.initialMetaSyncCompleted = true;
-        })
-        .catch(() => {});
-      this.attachMetaRoomStatusLogger(options.initialMetaSub, {
-        emitReadyIfJoined: !this.initialMetaSyncCompleted,
-      });
+      return;
     }
+
+    void options.initialMetaSyncPromise
+      .then((completed) => {
+        if (completed) this.initialMetaSyncCompleted = true;
+      })
+      .catch(() => {});
+    this.attachMetaRoomStatusLogger(options.initialMetaSub, {
+      emitReadyIfJoined: !this.initialMetaSyncCompleted,
+    });
     this.startAutoReconnectWatchdog();
-    if (
-      (!this.externalMetadata && !options.initialMetaSub) ||
-      this.transportStatus === 'disconnected'
-    ) {
+    if (!options.initialMetaSub || this.transportStatus === 'disconnected') {
       this.scheduleReconnect('startup-unhealthy');
     }
   }
@@ -245,10 +243,7 @@ export class LoroConnectionRecoveryController {
    * machine offline. Without a meta room this falls back to the aggregate.
    */
   isTransportConnected(): boolean {
-    return (
-      (!this.externalMetadata && this.metaRoomStatus === 'joined') ||
-      this.transportStatus === 'connected'
-    );
+    return this.metaRoomStatus === 'joined' || this.transportStatus === 'connected';
   }
 
   isRecovering(): boolean {
