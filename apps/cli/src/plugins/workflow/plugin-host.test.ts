@@ -269,12 +269,24 @@ it('bounds stalled teardown, revokes authority and fences replacement until the 
     const stopping = runtime.runPromise(host.disable(spec.pluginId)).catch((error) => error);
     await vi.advanceTimersByTimeAsync(2000);
     expect(await stopping).toMatchObject({ message: expect.stringContaining('remains fenced') });
-    expect(host.inspect(spec.pluginId).lifecycle).toBe('Faulted');
-    expect(host.inspect(spec.pluginId).instanceId).toBeUndefined();
+    expect(host.inspect(spec.pluginId)).toMatchObject({
+      lifecycle: 'Stopping',
+      phase: 'draining',
+      instanceId: undefined,
+      pendingWork: ['event: session.turn.completed'],
+      restartBlocker: { code: 'pending_work' },
+      lastError: undefined,
+    });
     const other = await next.runPromise(PluginHost);
     const replacement = next.runPromise(other.reload(spec)).catch((error) => error);
     await vi.advanceTimersByTimeAsync(2000);
     expect(await replacement).toBeInstanceOf(Error);
+    expect(other.inspect(spec.pluginId)).toMatchObject({
+      lifecycle: 'Stopping',
+      phase: 'draining',
+      pendingWork: ['event: session.turn.completed'],
+      restartBlocker: { code: 'pending_work' },
+    });
     await next.runPromise(
       other.reload({
         ...spec,
@@ -290,19 +302,161 @@ it('bounds stalled teardown, revokes authority and fences replacement until the 
         manifest: internalExtensions.get('independent')!.manifest,
       })
     );
+    const hostLogsBeforeDispose = await runtime.runPromise(host.logs(spec.pluginId));
+    expect(hostLogsBeforeDispose.some((line) => line.includes('Stopping generation #1'))).toBe(
+      true
+    );
+    expect(hostLogsBeforeDispose.some((line) => line.includes('Shutdown wait timed out'))).toBe(
+      true
+    );
     const disposed = runtime.dispose().catch((error) => error);
     await vi.advanceTimersByTimeAsync(2000);
     expect(await disposed).toBeInstanceOf(Error);
-    expect(host.inspect('independent').lifecycle).toBe('Faulted');
+    expect(host.inspect('independent')).toMatchObject({
+      lifecycle: 'Stopped',
+      phase: 'stopped',
+    });
     release({ value: null });
     await event;
     await next.runPromise(other.reload(spec));
-    expect(other.inspect(spec.pluginId).lifecycle).toBe('Running');
+    expect(other.inspect(spec.pluginId)).toMatchObject({
+      lifecycle: 'Running',
+      phase: 'running',
+      pendingWork: [],
+      restartBlocker: undefined,
+    });
     expect(lateWrites).toBe(0);
   } finally {
     release({ value: null });
     await next.dispose();
     internalExtensions.delete('independent');
+    vi.useRealTimers();
+  }
+});
+
+it('distinguishes startup failure, cleanup still in progress, retryable cleanup failure, and retired-host cleanup failure', async () => {
+  const { vi } = await import('vitest');
+  const { ManagedRuntime } = await import('effect');
+  vi.useFakeTimers();
+
+  let failStart = true;
+  let stallCleanup: Promise<void> | undefined;
+  let failCleanup = false;
+
+  const definition = registerTestExtension(
+    defineMachinePlugin((machine) => {
+      machine.onStart(async () => {
+        if (failStart) throw new Error('Migration v3 failed');
+      });
+      return async () => {
+        if (stallCleanup) await stallCleanup;
+        if (failCleanup) throw new Error('Lock file busy');
+      };
+    })
+  );
+
+  const runtime = ManagedRuntime.make(
+    makePluginHostLayer(undefined, undefined, undefined, {
+      workspaceId: 'diag-ws',
+      machineId: 'diag-m',
+    })
+  );
+  const successor = ManagedRuntime.make(
+    makePluginHostLayer(undefined, undefined, undefined, {
+      workspaceId: 'diag-ws',
+      machineId: 'diag-m',
+    })
+  );
+  const spec = {
+    pluginId: definition.manifest.id,
+    workspaceId: 'diag-ws',
+    machineId: 'diag-m',
+    dataDir: 'diag-data-retryable',
+    config: {},
+    manifest: definition.manifest,
+  };
+
+  try {
+    const host = await runtime.runPromise(PluginHost);
+    const other = await successor.runPromise(PluginHost);
+
+    await expect(runtime.runPromise(host.reload(spec))).rejects.toThrow('Migration v3 failed');
+    expect(host.inspect(spec.pluginId)).toMatchObject({
+      lifecycle: 'Faulted',
+      phase: 'start_failed',
+      pendingWork: [],
+      restartBlocker: undefined,
+      lastError: { stage: 'start', message: 'Migration v3 failed' },
+    });
+
+    failStart = false;
+    await runtime.runPromise(host.reload(spec));
+    expect(host.inspect(spec.pluginId)).toMatchObject({
+      lifecycle: 'Running',
+      phase: 'running',
+    });
+
+    let finishCleanup!: () => void;
+    stallCleanup = new Promise<void>((resolve) => {
+      finishCleanup = resolve;
+    });
+    const disabling = runtime.runPromise(host.disable(spec.pluginId)).catch((e) => e);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await disabling).toMatchObject({ message: expect.stringContaining('remains fenced') });
+    expect(host.inspect(spec.pluginId)).toMatchObject({
+      lifecycle: 'Stopping',
+      phase: 'closing',
+      pendingWork: ['cleanup'],
+      restartBlocker: { code: 'closing' },
+      lastError: undefined,
+    });
+    finishCleanup();
+    stallCleanup = undefined;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(host.inspect(spec.pluginId)).toMatchObject({
+      lifecycle: 'Stopped',
+      phase: 'stopped',
+      pendingWork: [],
+      restartBlocker: undefined,
+    });
+
+    await runtime.runPromise(host.reload(spec));
+    failCleanup = true;
+    await expect(runtime.runPromise(host.disable(spec.pluginId))).rejects.toThrow('Lock file busy');
+    expect(host.inspect(spec.pluginId)).toMatchObject({
+      lifecycle: 'Faulted',
+      phase: 'cleanup_failed',
+      pendingWork: [],
+      restartBlocker: { code: 'cleanup_failed' },
+      lastError: { stage: 'cleanup', message: 'Lock file busy' },
+    });
+
+    failCleanup = false;
+    await runtime.runPromise(host.reload(spec));
+    expect(host.inspect(spec.pluginId)).toMatchObject({
+      lifecycle: 'Running',
+      phase: 'running',
+      lastError: undefined,
+      restartBlocker: undefined,
+    });
+
+    const retiredSpec = { ...spec, dataDir: 'diag-data-retired' };
+    await runtime.runPromise(host.reload(retiredSpec));
+    failCleanup = true;
+    await expect(runtime.dispose()).rejects.toThrow('Internal extension shutdown incomplete');
+    await expect(successor.runPromise(other.reload(retiredSpec))).rejects.toThrow('Lock file busy');
+    expect(other.inspect(retiredSpec.pluginId)).toMatchObject({
+      lifecycle: 'Faulted',
+      phase: 'cleanup_failed',
+      pendingWork: [],
+      restartBlocker: { code: 'retired_cleanup_failed' },
+      lastError: { stage: 'cleanup', message: 'Lock file busy' },
+    });
+    const logs = await successor.runPromise(other.logs(retiredSpec.pluginId));
+    expect(logs.some((line) => line.includes('cleanup failed in a retired host'))).toBe(true);
+  } finally {
+    failCleanup = false;
+    await successor.dispose();
     vi.useRealTimers();
   }
 });

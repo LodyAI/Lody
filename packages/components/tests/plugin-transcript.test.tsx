@@ -356,3 +356,132 @@ it('mounts workspace settings without a machine and restricts machine and projec
     scope.abort();
   }
 });
+
+it('surfaces unfinished work separately from failed cleanup and wires recovery actions in PluginInspector', async () => {
+  await import('../src/i18n');
+  const { PluginInspector } = await import('../src/components/settings/plugin-inspector');
+  const { pluginManifestSchema } = await import('@lody/shared/plugins/manifest-schema');
+
+  const manifest = pluginManifestSchema.parse({
+    id: 'workflow-monitor',
+    sdk: '^1.0.0',
+    version: '1.0.0',
+    title: 'Workflow Monitor',
+    machine: 'internal',
+  });
+  const actions: string[] = [];
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+
+  const findButton = (text: string) =>
+    [...container.querySelectorAll('button')].find((b) => b.textContent?.includes(text));
+
+  try {
+    await act(async () =>
+      root.render(
+        <PluginInspector
+          canControl
+          perform={async (action) => {
+            actions.push(action);
+          }}
+          inspection={{
+            manifest,
+            lifecycle: 'Stopping',
+            phase: 'draining',
+            registrations: ['event: session.turn.completed'],
+            pendingWork: ['event: session.turn.completed'],
+            restartBlocker: { code: 'pending_work' },
+            recoveryActions: ['wait_pending_work', 'restart_daemon'],
+            diagnostics: [],
+            logs: ['2026-12-05T10:00:00.000Z [stop] Stopping generation #1'],
+            preferences: {},
+            configured: [],
+          }}
+        />
+      )
+    );
+    expect(container.querySelector('[data-phase="draining"]')).not.toBeNull();
+    expect(container.textContent).toContain('event: session.turn.completed');
+    expect(findButton('Reload')?.disabled).toBe(true);
+    const refreshBtn = findButton('Refresh status');
+    expect(refreshBtn?.disabled).toBe(false);
+    await act(async () => {
+      refreshBtn?.click();
+    });
+    expect(actions).toEqual(['inspect']);
+
+    await act(async () =>
+      root.render(
+        <PluginInspector
+          canControl
+          perform={async (action) => {
+            actions.push(action);
+          }}
+          inspection={{
+            manifest,
+            lifecycle: 'Faulted',
+            phase: 'cleanup_failed',
+            registrations: [],
+            pendingWork: [],
+            lastError: {
+              stage: 'cleanup',
+              message: 'SQLite lock busy',
+              at: '2026-12-05T10:01:00.000Z',
+            },
+            restartBlocker: { code: 'cleanup_failed' },
+            recoveryActions: ['reload', 'disable', 'restart_daemon'],
+            diagnostics: ['[cleanup] SQLite lock busy'],
+            logs: ['2026-12-05T10:01:00.000Z [cleanup] Cleanup failed: SQLite lock busy'],
+            preferences: {},
+            configured: [],
+          }}
+        />
+      )
+    );
+    expect(container.querySelector('[data-phase="cleanup_failed"]')).not.toBeNull();
+    expect(container.textContent).toContain('SQLite lock busy');
+    const retryReload = findButton('Retry cleanup & reload');
+    const retryDisable = findButton('Retry cleanup & disable');
+    expect(retryReload?.disabled).toBe(false);
+    expect(retryDisable?.disabled).toBe(false);
+    await act(async () => {
+      retryReload?.click();
+    });
+    expect(actions).toEqual(['inspect', 'reload']);
+
+    await act(async () =>
+      root.render(
+        <PluginInspector
+          canControl
+          perform={async (action) => {
+            actions.push(action);
+          }}
+          inspection={{
+            manifest,
+            lifecycle: 'Faulted',
+            phase: 'cleanup_failed',
+            registrations: [],
+            pendingWork: [],
+            lastError: {
+              stage: 'cleanup',
+              message: 'Orphaned handle',
+              at: '2026-12-05T10:02:00.000Z',
+            },
+            restartBlocker: { code: 'retired_cleanup_failed' },
+            recoveryActions: ['restart_daemon'],
+            diagnostics: [],
+            logs: [],
+            preferences: {},
+            configured: [],
+          }}
+        />
+      )
+    );
+    expect(findButton('Reload')?.disabled).toBe(true);
+    expect(findButton('Disable')?.disabled).toBe(true);
+    expect(container.textContent).toContain('daemon');
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});

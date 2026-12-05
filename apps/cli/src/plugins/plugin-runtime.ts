@@ -36,7 +36,8 @@ export function makePluginRuntime(
             return dispatch(call, signal);
           },
           state,
-          readmit
+          readmit,
+          { workspaceId, machineId }
         );
         return registryLayer(root, workspaceId, machineId, warn, vault, state, projectStore).pipe(
           Layer.provideMerge(host),

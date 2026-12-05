@@ -258,6 +258,14 @@ export const makePluginWorkflowHarness = Effect.fnUntraced(function* () {
       };
     },
     catalog: () => [...generations.values()].filter((g) => !g.closing).map((g) => g.rows),
+    inspect: (pluginId: string) => {
+      const gen = generations.get(pluginId);
+      return {
+        closing: gen?.closing ?? false,
+        activeSessions: gen?.managed.size ?? 0,
+        unreleasedProcesses: gen?.leases.size ?? 0,
+      };
+    },
     start,
   };
 });
