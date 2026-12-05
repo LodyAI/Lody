@@ -230,6 +230,7 @@ import {
   waitForActiveMachineFlockRoomSync,
 } from '@/hooks/use-machine-flock-rows';
 import { createCodeCollabFileIndexCache } from '@/lib/code-collab-file-index-cache';
+import { nativeCodeCollabFileIndexOpener } from '@/lib/code-collab-file-index-native';
 import { getIpcServices, onIpcEvent, sendLocalSessionControl } from '@/lib/electron-ipc-client';
 import { createRoostHistoryReplica } from '@/lib/roost-history-replica';
 import { getRoostCloudHistoryReadGrant } from '@/lib/preview-control-api';
@@ -6776,7 +6777,10 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   }, RECONNECT_BACKSTOP_INTERVAL_MS);
 
   if (!deps.signal?.aborted) window.repo = repo;
-  const codeCollabFileIndexCache = createCodeCollabFileIndexCache(repo);
+  const codeCollabFileIndexCache = createCodeCollabFileIndexCache(
+    repo,
+    nativeMeta ? nativeCodeCollabFileIndexOpener(deps.workspaceId) : undefined
+  );
   const sendResources = createSessionSendResources({
     acquire: sessionStoreCache.acquire,
     releaseRef: sessionStoreCache.releaseRef,

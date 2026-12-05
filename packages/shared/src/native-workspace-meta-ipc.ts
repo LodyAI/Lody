@@ -9,6 +9,7 @@ import type { WorkspaceId } from './ids';
 import { getWorkspaceFlockDocId } from './workspace-flock';
 import { getScheduleRegistryFlockDocId } from './schedule-registry';
 import { MACHINE_FLOCK_DOC_STREAM_SEGMENT } from './machine-flock';
+import { parseCodeCollabFileIndexFlockDocId } from './loro-streams-routing';
 import {
   LOCAL_SHORTCUT_LEDGER_PREFIX,
   LOCAL_SHORTCUT_WORKING_DOC_PREFIX,
@@ -54,13 +55,27 @@ export const isNativeSharedShortcutRoom = (room: { kind: string; id: string }) =
     ? room.id.endsWith(':shortcut-index')
     : room.kind === 'loro_doc' && SHORTCUT_BODY_DOC_ID.test(room.id);
 
-/** Every owned named Flock document: the fixed ones, each machine's Flock and the Shortcut rooms. */
+/**
+ * A Session's Code Collab file index or its signal (`<ws>:fi:<session>`,
+ * `<ws>:fis:<session>`): written by the daemon, read by renderers through main
+ * without a replica (specs/native-engine-cloud-e2ee.md, section 9).
+ */
+export const isNativeFileIndexFlockDocId = (workspaceId: string, flockDocId: string): boolean =>
+  parseCodeCollabFileIndexFlockDocId(flockDocId)?.workspaceId === workspaceId;
+/** The Session document whose read rules govern a file index room, or undefined. */
+export const fileIndexSessionDocId = (workspaceId: string, flockDocId: string) => {
+  const index = parseCodeCollabFileIndexFlockDocId(flockDocId);
+  return index?.workspaceId === workspaceId ? `session-${index.sessionId}` : undefined;
+};
+
+/** Every owned named Flock document: the fixed ones, machine Flocks, Shortcut and file index rooms. */
 export const isNativeFlockDocId = (workspaceId: string, flockDocId: string): boolean => {
   const machinePrefix = `${workspaceId}:${MACHINE_FLOCK_DOC_STREAM_SEGMENT}:`;
   return (
     nativeFlockDocIds(workspaceId).includes(flockDocId) ||
     (flockDocId.startsWith(machinePrefix) && flockDocId.length > machinePrefix.length) ||
-    isNativeShortcutFlockDocId(workspaceId, flockDocId)
+    isNativeShortcutFlockDocId(workspaceId, flockDocId) ||
+    isNativeFileIndexFlockDocId(workspaceId, flockDocId)
   );
 };
 /**
@@ -198,6 +213,19 @@ export const NativeMetaImportSchema = Workspace.extend({
     })
     .passthrough(),
 }).strict();
+
+/** A window's key-state view of one Code Collab file index room. No replica. */
+export const NativeFileIndexObserveSchema = Workspace.extend({
+  flockDocId: Id,
+  observationId: Observation,
+}).strict();
+export type NativeFileIndexEvent = {
+  observationId: string;
+  event:
+    | { kind: 'snapshot' | 'changes'; entries: { key: unknown[]; value?: unknown; deleted: boolean }[] }
+    | { kind: 'invalidated' };
+};
+export const NATIVE_FILE_INDEX_CHANNEL = 'nativeWorkspaceMeta.fileIndex' as const;
 
 /** A bounded pull of one Prompt Shortcut room from the workspace's remote. */
 export const NativeShortcutSyncSchema = Workspace.extend({

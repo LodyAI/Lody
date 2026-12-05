@@ -157,7 +157,7 @@ merges idempotently.
 The workspace catalog (`<ws>:wf:workspace`), every machine Flock
 (`<ws>:mf:<machine>`) and the schedule registry (`<ws>:sr`) are owned natively by
 the same switch (`isNativeFlockDocId`), which also covers the
-[Prompt Shortcut](#prompt-shortcuts) rooms. Its consumers keep using `repo.openFlockDoc` and the in-memory wasm
+[Prompt Shortcut](#prompt-shortcuts) and [Code Collab file index](#code-collab-file-index) rooms. Its consumers keep using `repo.openFlockDoc` and the in-memory wasm
 Flock: the repo is given loro-repo's external Flock owner
 ([`native-flock-docs.ts`](../../packages/shared/src/node/native-flock-docs.ts)), so the
 replica is loaded from the native room's raw export, receives changes with clocks,
@@ -430,6 +430,36 @@ matches what was read. Flock and Loro imports are idempotent, so a crash before
 the removal merges the same file again and creates no Shortcut twice. An
 encrypted workspace writes back when Shortcut rooms are recorded even with
 nothing pending upload, because the ledger never uploads.
+
+## Code Collab file index
+
+A Session's file index `<ws>:fi:<session>` and its signal `<ws>:fis:<session>`
+are owned by the same switch (`isNativeFileIndexFlockDocId`), as the owner decided
+on 2026-12-05 ([Spec section 9](../../specs/native-engine-cloud-e2ee.md)).
+
+- **Daemon writes.** The daemon publishes through `repo.openFlockDoc` as before.
+  Its replica (at most the file index budget) commits to the engine room through
+  the external Flock owner.
+- **Renderer reads without a replica.** A renderer never opens or commits these
+  rooms as Flock replicas; main refuses both. It reads through
+  `observeFileIndex`: main pulls the room once, bounded, and sends its rows and
+  then changed rows (`observeNativeFlockRows`). The renderer keeps only the
+  projection (`lib/code-collab-file-index-native.ts`) and builds it with the
+  same functions as the legacy reader.
+- **Encrypted workspaces.** The room follows its Session's read rules.
+- **Catalogues.** The rooms never enter the document catalogue (`e`/`m`). The
+  repo still registers them in the Flock registry with `expiresAt`, as the legacy
+  path and Web do, because the daemon passes the same `flockDocRetentionMs`.
+- **Retention.** The streams keep their 180-day `Stream-TTL` from the route
+  table. Locally, the engine's room expiry (`setRoomExpiry`, capability
+  `room_expiry`) is set once per room per process on the daemon's first commit,
+  with the same TTL:
+  - the room expires 180 days after its last change;
+  - a room with rows still to upload never expires;
+  - an engine without the capability keeps the room, as before.
+- **Migration and write-back** are those of every owned named Flock: the CLI
+  imports each one in its legacy inventory, and write-back merges each one the
+  Flock registry lists.
 
 ## Workspace Meta
 
