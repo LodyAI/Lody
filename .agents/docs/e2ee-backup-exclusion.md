@@ -25,7 +25,7 @@ system backups ([Spec §6](../../specs/native-engine-cloud-e2ee.md)).
 
 | Platform | How |
 | --- | --- |
-| macOS | `tmutil addexclusion <dir>` without `-p` (`backup-exclusion.ts`). This is the sticky exclusion, the same extended attribute as `NSURLIsExcludedFromBackupKey`. It travels with the directory and covers files created in it later. It needs no administrator rights and shows no prompt; only the fixed-path form `-p` needs root. |
+| macOS | `backup-exclusion.ts` writes the extended attribute `com.apple.metadata:com_apple_backup_excludeItem` with the exact bytes `tmutil addexclusion` (without `-p`) writes: a binary plist of the string `com.apple.backupd`. This is the sticky exclusion `NSURLIsExcludedFromBackupKey` sets. It travels with the directory, covers files created in it later, needs no administrator rights and shows no prompt. It writes and reads with `/usr/bin/xattr`, which takes milliseconds, where `tmutil` was measured at about 11 s. The result is read back from the attribute, never inferred from an exit status. |
 | Windows | No system-wide mechanism. File History and third-party tools keep their own exclusion lists. |
 | Linux | No system-wide mechanism. Each backup tool has its own exclusion list. |
 

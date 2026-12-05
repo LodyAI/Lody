@@ -2,29 +2,36 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { createSystemBackupExcluder } from '../src/node/backup-exclusion';
+import {
+  BACKUP_EXCLUDE_VALUE_HEX,
+  createSystemBackupExcluder,
+  readBackupExclusionAttribute,
+} from '../src/node/backup-exclusion';
 import { runCommandTextLegacy } from '../src/node/process';
+
+const tmutil = (args: string[]) =>
+  runCommandTextLegacy({ command: '/usr/bin/tmutil', args, timeout: '120 seconds', check: 'exit-0' });
 
 describe('system backup exclusion', () => {
   it.runIf(process.platform === 'darwin')(
-    'excludes a directory from Time Machine without privileges, including files created in it later',
+    'writes the exact attribute tmutil writes, and Time Machine excludes files created later',
     async () => {
-      const directory = await mkdtemp(join(tmpdir(), 'lody-backup-exclusion-'));
+      const ours = await mkdtemp(join(tmpdir(), 'lody-backup-exclusion-'));
+      const theirs = await mkdtemp(join(tmpdir(), 'lody-backup-exclusion-tmutil-'));
       try {
-        expect(await createSystemBackupExcluder().exclude(directory)).toBe('excluded');
-        await writeFile(join(directory, 'repo.sqlite3-wal'), 'later');
-        for (const path of [directory, join(directory, 'repo.sqlite3-wal')]) {
-          const { stdout } = await runCommandTextLegacy({
-            command: '/usr/bin/tmutil',
-            args: ['isexcluded', path],
-            check: 'exit-0',
-          });
-          expect(stdout).toContain('[Excluded]');
-        }
+        expect(await createSystemBackupExcluder().exclude(ours)).toBe('excluded');
+        expect(await readBackupExclusionAttribute(ours)).toBe(BACKUP_EXCLUDE_VALUE_HEX);
+        await tmutil(['addexclusion', theirs]);
+        expect(await readBackupExclusionAttribute(theirs)).toBe(BACKUP_EXCLUDE_VALUE_HEX);
+        await writeFile(join(ours, 'repo.sqlite3-wal'), 'later');
+        for (const path of [ours, join(ours, 'repo.sqlite3-wal')])
+          expect((await tmutil(['isexcluded', path])).stdout).toContain('[Excluded]');
       } finally {
-        await rm(directory, { recursive: true, force: true });
+        await rm(ours, { recursive: true, force: true });
+        await rm(theirs, { recursive: true, force: true });
       }
-    }
+    },
+    300_000
   );
 
   it.runIf(process.platform !== 'darwin')(
