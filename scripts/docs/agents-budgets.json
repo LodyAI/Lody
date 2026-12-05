@@ -17,6 +17,7 @@
     "packages/components/src/hooks/AGENTS.md": 1320,
     "packages/e2ee-client/AGENTS.md": 1400,
     "apps/electron/src/main/services/AGENTS.md": 1340,
+    "apps/electron/AGENTS.md": 1250,
     "apps/electron/src/AGENTS.md": 1260,
     ".github/AGENTS.md": 1250,
     "packages/components/src/lib/AGENTS.md": 1240,

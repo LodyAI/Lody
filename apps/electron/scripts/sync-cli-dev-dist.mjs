@@ -8,6 +8,7 @@ import {
   installEmbeddedEsbuildBinary,
   installEmbeddedRoostBinding,
   installEmbeddedSqliteBinding,
+  installSorbetTargetBinaries,
   stageCliRuntimePackages
 } from './cli-native-deps.mjs'
 
@@ -59,6 +60,7 @@ writeCliPackageMetadata()
 
 fs.rmSync(path.resolve(__dirname, '../resources/roost'), { recursive: true, force: true })
 stageCliRuntimePackages()
+installSorbetTargetBinaries({ platform: process.platform, arch: process.arch })
 installEmbeddedSqliteBinding({ platform: process.platform, arch: process.arch })
 installEmbeddedNodePtyBinding({ platform: process.platform, arch: process.arch })
 installEmbeddedKeyringBinding({ platform: process.platform, arch: process.arch })

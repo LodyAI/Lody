@@ -77,6 +77,11 @@ Root rules apply. For `src/**`, read module, IPC and window contracts in
   `scripts/cli-native-deps.mjs`.
   Roost's client, Worker, and binding retain relative paths; stage only the target prebuild,
   from the main package or its exact-version optional platform package.
+- `@sorbetai/acp` is bundled via esbuild in `scripts/cli-native-deps.mjs` (`typescript` excluded)
+  with only minified `effect` (`dist/` without `http-api/`), `@anthropic-ai/sandbox-runtime`
+  (bundled JS plus target-only `vendor/`), `@silvia-odwyer/photon-node`, `quickjs-wasi`, and
+  target `@sorbetai/acp-<platform>-<arch>` kept external, and `installSorbetTargetBinaries`
+  swaps target binaries across `--arm64 --x64` passes.
 - `@lydell/node-pty` and `better-sqlite3 >= 13.0.2` use N-API prebuilds. Stage the
   target platform/arch; never run `install-app-deps` or rebuild these by Electron ABI.
 - Every embedded-CLI descendant launched through `process.execPath` must inherit
