@@ -335,7 +335,7 @@ def main() -> None:
         "v": 1,
         "input": {
             "prompt": "run tests",
-            "cliType": "claude",
+            "cliType": "builtin",
             "agentType": "claude",
             "inputBlocks": [{"type": "text", "text": "run tests"}],
             "configOptionValues": {
@@ -367,7 +367,7 @@ def main() -> None:
         "v": 1,
         "input": {
             "prompt": "automated follow-up",
-            "cliType": "claude",
+            "cliType": "builtin",
             "agentType": "claude",
             "inputBlocks": [{"type": "text", "text": "automated follow-up"}],
         },

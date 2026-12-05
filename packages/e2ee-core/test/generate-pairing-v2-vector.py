@@ -59,6 +59,7 @@ DOMAIN_SIG_V2 = b"lody-e2ee/sig/v2\0"
 DOMAIN_REC_V2 = b"lody-e2ee/rec/v2\0"
 DOMAIN_POSSESS_V3 = b"lody-e2ee/possess/v3\0"
 DOMAIN_POSSESS_EVIDENCE_V1 = b"lody-e2ee/possess-evidence/v1\0"
+DOMAIN_EPOCH_KEY_V1 = b"lody-e2ee/epoch-key/v1\0"
 
 PAIR_SALT = b"lody-e2ee/pair/v1\0"
 PAIR_CHECK_DOMAIN = b"lody-e2ee/pair-check/v1\0"
@@ -201,15 +202,49 @@ def make_possess_v3(genesis: bytes, membership_id: bytes, subject: Device) -> tu
     return ev, sha256(DOMAIN_POSSESS_EVIDENCE_V1 + ev)
 
 
-def make_tag4_admission_hash(
-    prev_hash: bytes, approver: Device, joiner: Device, possession_digest: bytes
-) -> tuple[bytes, bytes]:
-    body = [prev_hash, approver.device_id, [4, 0, joiner.key_bundle, possession_digest]]
+def sign_ledger_record(body: list, signer: Device) -> tuple[bytes, bytes]:
     body_bytes = encode_dag_cbor(body)
-    sig = approver.sign_control(DOMAIN_SIG_V2, body_bytes)
+    sig = signer.sign_control(DOMAIN_SIG_V2, body_bytes)
     rec = encode_dag_cbor([body, sig])
     assert len(rec) <= 8192
     return rec, sha256(DOMAIN_REC_V2 + body_bytes)
+
+
+def build_workspace_chain(
+    *,
+    approver: Device,
+    joiner: Device,
+    user_id: bytes,
+    membership_id: bytes,
+    k0: bytes,
+    cred_hash: bytes,
+) -> dict:
+    """Build a valid 3-record v2 ledger chain: pos 0 genesis -> pos 1 tag 9 [1,2] -> pos 2 tag 4."""
+    k0_commit = sha256(DOMAIN_EPOCH_KEY_V1 + k0)
+    genesis_rec, genesis_hash = sign_ledger_record(
+        [2, 1, approver.key_bundle, user_id, membership_id, k0_commit], approver
+    )
+    tag9_rec, tag9_hash = sign_ledger_record(
+        [genesis_hash, approver.device_id, [9, [1, 2]]], approver
+    )
+    ev, poss_digest = make_possess_v3(genesis_hash, membership_id, joiner)
+    admit_rec, admit_hash = sign_ledger_record(
+        [tag9_hash, approver.device_id, [4, 0, joiner.key_bundle, poss_digest]], approver
+    )
+    return {
+        "genesis": genesis_hash,
+        "membershipId": membership_id,
+        "approver": approver,
+        "joiner": joiner,
+        "evidence": ev,
+        "possessionDigest": poss_digest,
+        "credentialHash": cred_hash,
+        "genesisRecord": genesis_rec,
+        "tag9Record": tag9_rec,
+        "tag9RecordHash": tag9_hash,
+        "admissionRecord": admit_rec,
+        "admissionRecordHash": admit_hash,
+    }
 
 
 def main() -> None:
@@ -221,24 +256,44 @@ def main() -> None:
     request_key = hkdf_sha256(secret, PAIR_SALT, b"request-mac", 32)
     approval_key = hkdf_sha256(secret, PAIR_SALT, b"approval-mac", 32)
 
-    # Two distinct workspaces with DISTINCT approving device identities on the same physical device!
-    # Supply workspace B (0x22*32) before workspace A (0x11*32) to test strict ascending genesis sort.
-    ws_a_genesis = bytes([0x11]) * 32
-    ws_b_genesis = bytes([0x22]) * 32
-    ws_a_mem = bytes([0xB1]) * 16
-    ws_b_mem = bytes([0xB2]) * 16
+    # Two distinct workspaces with DISTINCT approving device identities on the same physical device,
+    # each with a real 3-record chain (pos 0 genesis -> pos 1 tag 9 [1, 2] -> pos 2 tag 4).
+    approver_1 = Device(bytes([0x01]) * 32, bytes([0x42]) * 32, bytes([0x11]) * 32)
+    approver_2 = Device(bytes([0x02]) * 32, bytes([0x43]) * 32, bytes([0x12]) * 32)
+    assert approver_1.device_id != approver_2.device_id
 
-    approver_ws_a = Device(bytes([0x01]) * 32, bytes([0x42]) * 32, bytes([0x11]) * 32)
-    approver_ws_b = Device(bytes([0x02]) * 32, bytes([0x43]) * 32, bytes([0x12]) * 32)
-    assert approver_ws_a.device_id != approver_ws_b.device_id
+    joiner_1 = Device(bytes([0x04]) * 32, bytes([0x45]) * 32, bytes([0x14]) * 32)
+    joiner_2 = Device(bytes([0x05]) * 32, bytes([0x46]) * 32, bytes([0x15]) * 32)
 
-    joiner_ws_a = Device(bytes([0x04]) * 32, bytes([0x45]) * 32, bytes([0x14]) * 32)
-    joiner_ws_b = Device(bytes([0x05]) * 32, bytes([0x46]) * 32, bytes([0x15]) * 32)
-
-    ev_a, digest_a = make_possess_v3(ws_a_genesis, ws_a_mem, joiner_ws_a)
-    ev_b, digest_b = make_possess_v3(ws_b_genesis, ws_b_mem, joiner_ws_b)
-    cred_a = sha256(b"lody-e2ee/pair-v2-cred/ws-a")
-    cred_b = sha256(b"lody-e2ee/pair-v2-cred/ws-b")
+    ws_raw_1 = build_workspace_chain(
+        approver=approver_1,
+        joiner=joiner_1,
+        user_id=bytes([0xA1]) * 32,
+        membership_id=bytes([0xB1]) * 16,
+        k0=bytes([0xE0]) * 32,
+        cred_hash=sha256(b"lody-e2ee/pair-v2-cred/ws-1"),
+    )
+    ws_raw_2 = build_workspace_chain(
+        approver=approver_2,
+        joiner=joiner_2,
+        user_id=bytes([0xA1]) * 32,
+        membership_id=bytes([0xB2]) * 16,
+        k0=bytes([0xE1]) * 32,
+        cred_hash=sha256(b"lody-e2ee/pair-v2-cred/ws-2"),
+    )
+    assert ws_raw_1["genesis"] != ws_raw_2["genesis"]
+    # Order by genesis(32) ascending so ws_a is strictly first and ws_b is strictly second
+    ws_a, ws_b = sorted([ws_raw_1, ws_raw_2], key=lambda w: w["genesis"])
+    assert ws_a["genesis"] < ws_b["genesis"]
+    ws_a_genesis, ws_b_genesis = ws_a["genesis"], ws_b["genesis"]
+    approver_ws_a, approver_ws_b = ws_a["approver"], ws_b["approver"]
+    joiner_ws_a, joiner_ws_b = ws_a["joiner"], ws_b["joiner"]
+    ev_a, ev_b = ws_a["evidence"], ws_b["evidence"]
+    digest_a, digest_b = ws_a["possessionDigest"], ws_b["possessionDigest"]
+    cred_a, cred_b = ws_a["credentialHash"], ws_b["credentialHash"]
+    rec_a, admit_hash_a = ws_a["admissionRecord"], ws_a["admissionRecordHash"]
+    rec_b, admit_hash_b = ws_b["admissionRecord"], ws_b["admissionRecordHash"]
+    ws_a_mem, ws_b_mem = ws_a["membershipId"], ws_b["membershipId"]
 
     # 1. PairingRequestV2 (§17.1): sorted strictly ascending by genesis(32) -> [ws_a, ws_b]
     unsorted_req_rows = [
@@ -261,11 +316,7 @@ def main() -> None:
     req_digest = sha256(req_bytes)
     req_tag = hmac.new(request_key, req_bytes, hashlib.sha256).digest()
 
-    # 2. Tag 4 admission records for each workspace, signed by its own approver
-    rec_a, admit_hash_a = make_tag4_admission_hash(ws_a_genesis, approver_ws_a, joiner_ws_a, digest_a)
-    rec_b, admit_hash_b = make_tag4_admission_hash(ws_b_genesis, approver_ws_b, joiner_ws_b, digest_b)
-
-    # 3. PairingApprovalV2 (§17.2): 2-element rows sorted by genesis(32);
+    # 2. PairingApprovalV2 (§17.2): 2-element rows sorted by genesis(32);
     #    approverDeviceId MUST be approver_ws_a.device_id (first row after sorting by genesis).
     unsorted_app_rows = [
         [ws_b_genesis, admit_hash_b],
@@ -420,6 +471,9 @@ def main() -> None:
                 "joinerDeviceId": joiner_ws_a.device_id.hex(),
                 "possessionDigest": digest_a.hex(),
                 "credentialHash": cred_a.hex(),
+                "genesisRecordHex": ws_a["genesisRecord"].hex(),
+                "tag9RecordHash": ws_a["tag9RecordHash"].hex(),
+                "tag9RecordHex": ws_a["tag9Record"].hex(),
                 "admissionRecordHash": admit_hash_a.hex(),
                 "admissionRecordHex": rec_a.hex(),
             },
@@ -431,6 +485,9 @@ def main() -> None:
                 "joinerDeviceId": joiner_ws_b.device_id.hex(),
                 "possessionDigest": digest_b.hex(),
                 "credentialHash": cred_b.hex(),
+                "genesisRecordHex": ws_b["genesisRecord"].hex(),
+                "tag9RecordHash": ws_b["tag9RecordHash"].hex(),
+                "tag9RecordHex": ws_b["tag9Record"].hex(),
                 "admissionRecordHash": admit_hash_b.hex(),
                 "admissionRecordHex": rec_b.hex(),
             },
