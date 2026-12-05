@@ -32,7 +32,7 @@ import {
   envelopeSenderSigningKey,
 } from '../keys/envelope';
 import {
-  authenticateEpochStagedGroup,
+  authenticateEpochStagedGroupEffect,
   EpochStagingError,
   type EpochStagedGroup,
 } from '../keys/staging';
@@ -324,9 +324,7 @@ export const makeWorkspaceRecovery = Effect.fnUntraced(function* (input: Workspa
       if ('pending' in remote) return yield* vaultError('pending');
       let keyValue: Bytes.EpochKey;
       if ('staged' in remote) {
-        const qualified = yield* Effect.fromResult(
-          authenticateEpochStagedGroup(before, remote.staged)
-        );
+        const qualified = yield* authenticateEpochStagedGroupEffect(before, remote.staged);
         if (qualified.group.epoch !== epoch) return yield* vaultError('authentication');
         const row = qualified.group.envelopes.find(
           (item) => item.recipient === hex(self.toBytes())

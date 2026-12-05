@@ -5,6 +5,7 @@ import * as EpochKeys from '@lody/e2ee-core/protocol';
 import * as KeyMaterial from '../src/internal/foundation/epoch-key';
 import { concat } from '../src/internal/foundation/concat';
 import type { DeviceKeySigner } from '../src/internal/crypto/device-signer';
+import { verifyDeviceSignature } from '../src/internal/crypto/p384';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Deferred, Effect, Exit, Fiber, Result } from 'effect';
 import * as Public from '../src/protocol';
@@ -495,6 +496,61 @@ describe('authorized signed epoch envelopes through the public subentry', () => 
       )
     ).toMatchObject({ code: 'unauthorized' });
     expect(!!deviceByTransportKey(f.view().inspectState(), f.phone.raw)).toBe(false);
+  });
+  it('public envelope and staged-group checks verify every signature before succeeding', async () => {
+    const f = envelopeFixture(),
+      frame = await Effect.runPromise(f.prepare()),
+      senderKey = f.owner.ledgerSigner.keyBundle.signingPublicKey,
+      forged = new Uint8Array(frame);
+    forged[forged.length - 1] ^= 1;
+    const loose = (fn: unknown, ...args: unknown[]) =>
+      (fn as (...input: unknown[]) => Result.Result<unknown, unknown>)(...args, []);
+    expect(
+      Result.isFailure(
+        loose(Envelopes.authenticateEpochEnvelopeSignature, f.context, senderKey, forged)
+      )
+    ).toBe(true);
+    expect(
+      Result.isFailure(loose(Envelopes.authenticateEpochEnvelope, f.view(), f.context, forged))
+    ).toBe(true);
+  });
+  it('caches and returns only the exact frame whose signature it verified', async () => {
+    const f = envelopeFixture();
+    const signer: DeviceKeySigner = {
+      deviceId: f.owner.ledgerSigner.deviceId,
+      keyBundle: f.owner.ledgerSigner.keyBundle,
+      signControl: f.owner.ledgerSigner.signControl,
+      signDevice: (domain, encoding) =>
+        Effect.sync(() => {
+          const signature = new Uint8Array(f.owner.device(domain, encoding));
+          queueMicrotask(() => {
+            signature[95] ^= 1;
+          });
+          return signature;
+        }),
+    };
+    const result = await Effect.runPromise(
+      Effect.result(
+        Envelopes.prepareEpochEnvelope({
+          context: f.context,
+          key: f.secret,
+          signer,
+          ledger: f.ledger,
+        })
+      )
+    );
+    if (Result.isFailure(result)) return;
+    const frame = result.success;
+    const fresh = verifyDeviceSignature(
+      f.owner.ledgerSigner.keyBundle.signingPublicKey,
+      new TextEncoder().encode('lody-e2ee/epoch-env/v3\0'),
+      frame.subarray(0, -96),
+      frame.subarray(-96)
+    );
+    expect(Result.isSuccess(fresh)).toBe(true);
+    expect(Result.isSuccess(Envelopes.authenticateEpochEnvelope(f.view(), f.context, frame))).toBe(
+      true
+    );
   });
   it('permits machine key forwarding but rejects Recovery as a sender', async () => {
     for (const kind of [1, 2] as const) {

@@ -1,6 +1,7 @@
 import {
   Context,
   Effect,
+  Fiber,
   HashMap,
   HashSet,
   Layer,
@@ -140,6 +141,12 @@ const MAX_ENVELOPES = MAX_CANDIDATE_ENVELOPES_BYTES;
 const purpose = new TextEncoder().encode('lody-e2ee/local-epoch-candidate/v1\0');
 const HEADER = purpose.length + 32 * 6 + 4 * 3;
 const publication = isEpochPublication;
+/**
+ * Upper bound of one wait for candidate protection (for example a browser's IndexedDB
+ * custody). It is separate from any remote deadline. On expiry the publication fails as
+ * `native-failed`; the native call keeps the plaintext and wipes it only once it settles.
+ */
+export const CANDIDATE_PROTECTION_WAIT_MS = 30_000;
 const localCrypto = <A, E, R>(work: Effect.Effect<A, E, R>) =>
   Effect.flatMap(Effect.serviceOption(LocalCryptoWork), (port) =>
     Option.isSome(port) ? port.value.run(work) : work
@@ -707,37 +714,41 @@ export class EpochPublisher extends Context.Service<
         const proposedState = internalViewState(proposed);
         if (!proposedState) return yield* fail('corrupt');
         const candidate = verifiedEpochCandidate(view, record, proposed);
-        const envelopes: { recipient: string; frame: Uint8Array }[] = [];
-        for (const recipient of [...HashMap.keys(proposedState.activeDeviceIds)].sort((a, b) =>
-          a.localeCompare(b)
-        )) {
-          envelopes.push({
-            recipient,
-            frame: yield* prepareEpochEnvelope({
-              context: {
-                genesis: anchor,
-                epoch,
-                sender: deviceId,
-                recipient: yield* Effect.fromResult(Bytes.deviceId(fromHex(recipient))),
-              },
-              key,
-              signer: ledgerSigner,
-              ledger: () => Effect.succeed(view),
-              candidate,
-            }),
-          });
-        }
-        const originals = yield* Effect.fromResult(
-          ownEpochStagedGroup({
-            genesis: org,
-            epoch,
-            commitment: keyId(commitment.toBytes()),
-            recordHash: keyId(hashRecordBytes(record).toBytes()),
-            record,
-            envelopes,
-          })
-        );
-        yield* authenticateEpochStagedGroupEffect(proposed, originals, true);
+        const sealGroup = Effect.gen(function* () {
+          const envelopes: { recipient: string; frame: Uint8Array }[] = [];
+          for (const recipient of [...HashMap.keys(proposedState.activeDeviceIds)].sort((a, b) =>
+            a.localeCompare(b)
+          )) {
+            envelopes.push({
+              recipient,
+              frame: yield* prepareEpochEnvelope({
+                context: {
+                  genesis: anchor,
+                  epoch,
+                  sender: deviceId,
+                  recipient: yield* Effect.fromResult(Bytes.deviceId(fromHex(recipient))),
+                },
+                key,
+                signer: ledgerSigner,
+                ledger: () => Effect.succeed(view),
+                candidate,
+              }),
+            });
+          }
+          const originals = yield* Effect.fromResult(
+            ownEpochStagedGroup({
+              genesis: org,
+              epoch,
+              commitment: keyId(commitment.toBytes()),
+              recordHash: keyId(hashRecordBytes(record).toBytes()),
+              record,
+              envelopes,
+            })
+          );
+          yield* authenticateEpochStagedGroupEffect(proposed, originals, true);
+          return originals;
+        });
+        const originals = yield* localCrypto(sealGroup);
         const envelopeBytes = yield* Effect.fromResult(
           encodeCandidateEnvelopesCbor(
             originals.envelopes.map((item) => [fromHex(item.recipient), item.frame])
@@ -757,20 +768,34 @@ export class EpochPublisher extends Context.Service<
           binding: null,
           consumed: false,
         };
-        const blob = yield* Effect.acquireUseRelease(
-          Effect.sync(() => payload(row, key)),
-          (raw) =>
-            Effect.uninterruptible(protector.protect(raw)).pipe(
+        let expired = false;
+        const output = yield* Effect.acquireUseRelease(
+          Effect.gen(function* () {
+            const raw = payload(row, key);
+            const native = yield* Effect.forkDetach(
+              Effect.uninterruptible(Effect.exit(protector.protect(raw)))
+            );
+            return { raw, native };
+          }),
+          ({ native }) =>
+            Fiber.join(native).pipe(
+              Effect.flatten,
               Effect.mapError(() => fail('native-failed')),
-              Effect.flatMap((output) =>
-                output instanceof Uint8Array && output.length > 0 && output.length <= MAX_BLOB
-                  ? Effect.succeed(new Uint8Array(output))
-                  : Effect.fail(fail('corrupt'))
-              )
+              Effect.timeoutOption(CANDIDATE_PROTECTION_WAIT_MS),
+              Effect.flatMap((waited) => {
+                if (Option.isSome(waited)) return Effect.succeed(waited.value);
+                expired = true;
+                return Effect.fail(fail('native-failed'));
+              })
             ),
-          (raw) => Effect.sync(() => raw.fill(0))
+          ({ raw, native }) => {
+            const wipe = Fiber.await(native).pipe(Effect.andThen(Effect.sync(() => raw.fill(0))));
+            return expired ? Effect.asVoid(Effect.forkDetach(wipe)) : wipe;
+          }
         );
-        return { ...row, blob };
+        if (!(output instanceof Uint8Array) || output.length < 1 || output.length > MAX_BLOB)
+          return yield* fail('corrupt');
+        return { ...row, blob: new Uint8Array(output) };
       });
 
       const settleCheckpoint = Effect.fnUntraced(function* (
@@ -872,7 +897,7 @@ export class EpochPublisher extends Context.Service<
                 },
                 catch: () => fail('storage'),
               }),
-              (key) => localCrypto(generate(view, target, previous, key, baseEpoch)),
+              (key) => generate(view, target, previous, key, baseEpoch),
               (key) => Effect.sync(() => disposeEpochKey(key))
             ),
           (previous) => Effect.sync(() => disposeEpochKey(previous))

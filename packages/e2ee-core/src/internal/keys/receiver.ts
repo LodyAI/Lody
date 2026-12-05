@@ -27,7 +27,7 @@ import type { EpochStagingError } from './staging';
 import { HpkePrimitiveError } from '../crypto/hpke';
 import * as Reports from './reports';
 import {
-  authenticateEpochStagedGroup,
+  authenticateEpochStagedGroupEffect,
   ownEpochStagedGroup,
   type EpochStagedGroup,
 } from './staging';
@@ -511,7 +511,7 @@ export class KeyReceiver extends Context.Service<
       const receiveStagedGroup = Effect.fnUntraced(function* (inputGroup: EpochStagedGroup) {
         const original = yield* Effect.fromResult(ownEpochStagedGroup(inputGroup));
         const view = yield* current();
-        const { sender } = yield* Effect.fromResult(authenticateEpochStagedGroup(view, original));
+        const { sender } = yield* authenticateEpochStagedGroupEffect(view, original);
         const senderKey = envelopeSenderSigningKey(view, sender);
         if (!senderKey) return yield* fail('context-changed');
         const mine = original.envelopes.find((row) => row.recipient === self);
@@ -538,7 +538,7 @@ export class KeyReceiver extends Context.Service<
               if (keyId(commitment.toBytes()) !== original.commitment)
                 return yield* fail('corrupt');
               const after = yield* current();
-              yield* Effect.fromResult(authenticateEpochStagedGroup(after, original));
+              yield* authenticateEpochStagedGroupEffect(after, original);
               const active = after.inspectState().devices.get(self);
               if (
                 !active ||

@@ -12,8 +12,8 @@ import {
 } from '../ledger';
 import { internalViewState } from '../ledger/replay';
 import {
-  authenticateEpochEnvelope,
-  authenticateEpochEnvelopeSignature,
+  checkEligibleEpochEnvelope,
+  checkEpochEnvelope,
   envelopeSenderSigningKey,
   verifyDeferredEnvelopeSignatures,
   type DeferredEnvelopeSignature,
@@ -113,8 +113,15 @@ export const sameEpochStagedGroup = (a: EpochStagedGroup, b: EpochStagedGroup) =
 export function authenticateEpochStagedGroup(
   view: LedgerView,
   input: EpochStagedGroup,
-  complete = false,
-  deferred?: DeferredEnvelopeSignature[]
+  complete = false
+) {
+  return checkEpochStagedGroup(view, input, complete, undefined);
+}
+function checkEpochStagedGroup(
+  view: LedgerView,
+  input: EpochStagedGroup,
+  complete: boolean,
+  deferred: DeferredEnvelopeSignature[] | undefined
 ) {
   return Result.gen(function* () {
     const group = yield* ownEpochStagedGroup(input);
@@ -144,8 +151,8 @@ export function authenticateEpochStagedGroup(
       // Later revocation of an unrelated recipient cannot block an eligible
       // receiver's recovery. Its own current eligibility is checked before open.
       yield* complete
-        ? authenticateEpochEnvelope(view, context, row.frame, deferred)
-        : authenticateEpochEnvelopeSignature(context, senderKey, row.frame, deferred);
+        ? checkEligibleEpochEnvelope(view, context, row.frame, deferred)
+        : checkEpochEnvelope(context, senderKey, row.frame, deferred);
     }
     if (complete) {
       const state = internalViewState(view);
@@ -172,9 +179,7 @@ export const authenticateEpochStagedGroupEffect = (
 ) =>
   Effect.gen(function* () {
     const deferred: DeferredEnvelopeSignature[] = [];
-    const result = yield* Effect.fromResult(
-      authenticateEpochStagedGroup(view, input, complete, deferred)
-    );
+    const result = yield* Effect.fromResult(checkEpochStagedGroup(view, input, complete, deferred));
     yield* verifyDeferredEnvelopeSignatures(deferred);
     return result;
   });

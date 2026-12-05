@@ -145,8 +145,20 @@ function recheck(before: LedgerView, after: LedgerView, context: EpochEnvelopeCo
 export function authenticateEpochEnvelopeSignature(
   inputContext: EpochEnvelopeContext,
   senderSigningKey: Uint8Array,
+  input: Uint8Array
+) {
+  return checkEpochEnvelope(inputContext, senderSigningKey, input, undefined);
+}
+/**
+ * Module-internal: the checks of {@link authenticateEpochEnvelopeSignature}, with an
+ * uncached signature appended to `deferred` instead of verified. Its success is not
+ * authentication until {@link verifyDeferredEnvelopeSignatures} has checked `deferred`.
+ */
+export function checkEpochEnvelope(
+  inputContext: EpochEnvelopeContext,
+  senderSigningKey: Uint8Array,
   input: Uint8Array,
-  deferred?: DeferredEnvelopeSignature[]
+  deferred: DeferredEnvelopeSignature[] | undefined
 ) {
   return Result.gen(function* () {
     const context = yield* ownContext(inputContext);
@@ -184,13 +196,21 @@ export function authenticateEpochEnvelopeSignature(
 export function authenticateEpochEnvelope(
   view: LedgerView,
   inputContext: EpochEnvelopeContext,
+  input: Uint8Array
+) {
+  return checkEligibleEpochEnvelope(view, inputContext, input, undefined);
+}
+/** Module-internal: {@link authenticateEpochEnvelope} with signatures deferred as in {@link checkEpochEnvelope}. */
+export function checkEligibleEpochEnvelope(
+  view: LedgerView,
+  inputContext: EpochEnvelopeContext,
   input: Uint8Array,
-  deferred?: DeferredEnvelopeSignature[]
+  deferred: DeferredEnvelopeSignature[] | undefined
 ) {
   return Result.gen(function* () {
     const context = yield* ownContext(inputContext);
     const bound = yield* eligibility(view, context);
-    return yield* authenticateEpochEnvelopeSignature(context, bound.senderKey, input, deferred);
+    return yield* checkEpochEnvelope(context, bound.senderKey, input, deferred);
   });
 }
 /**
@@ -218,6 +238,11 @@ const rememberVerified = (memo: string) => {
     if (!oldest.done) verifiedFrames.delete(oldest.value);
   }
   verifiedFrames.add(memo);
+};
+/** Internal: drops every memoized result, as a new process starts; nothing is authenticated by it. */
+export const forgetVerifiedEnvelopeSignatures = () => {
+  verifiedFrames.clear();
+  importedKeys.clear();
 };
 const importedKeys = new Map<string, Promise<CryptoKey>>();
 const importedKey = (key: Uint8Array) => {
@@ -359,8 +384,12 @@ export const prepareEpochEnvelope = Effect.fnUntraced(function* <E, R>(input: {
     return yield* Effect.fail(new ContentError({ code: 'commitment-mismatch' }));
   const sealed = yield* sealEpochKeyHpke(bound.recipientKey, input.key, context);
   const unsigned = concat([bound.aad, sealed.enc, sealed.ct]);
-  const signature = yield* input.signer.signDevice(DOMAIN, unsigned);
-  yield* verifyP384(bound.senderKey, deviceSigningInput(DOMAIN, unsigned), signature).pipe(
+  const frame = concat([unsigned, yield* input.signer.signDevice(DOMAIN, unsigned)]);
+  yield* verifyP384(
+    bound.senderKey,
+    deviceSigningInput(DOMAIN, frame.subarray(0, -SIGNATURE_BYTES)),
+    frame.subarray(-SIGNATURE_BYTES)
+  ).pipe(
     Effect.mapError(
       (error) =>
         new ContentError({
@@ -368,10 +397,9 @@ export const prepareEpochEnvelope = Effect.fnUntraced(function* <E, R>(input: {
         })
     )
   );
+  rememberVerified(verifiedMemoKey(bound.senderKey, frame));
   const after = yield* lookup();
   yield* Effect.fromResult(recheck(before, after, context));
-  const frame = concat([unsigned, signature]);
-  rememberVerified(verifiedMemoKey(bound.senderKey, frame));
   if (
     sealed.enc.byteLength !== HPKE_ENC_BYTES ||
     sealed.ct.byteLength !== HPKE_CT_BYTES ||
