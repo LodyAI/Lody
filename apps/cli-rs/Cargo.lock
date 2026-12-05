@@ -2038,6 +2038,7 @@ dependencies = [
  "hex",
  "lody-app",
  "lody-telemetry",
+ "lody-wire",
  "loro",
  "parking_lot",
  "serde",
@@ -2145,6 +2146,15 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "lody-wire"
+version = "0.1.0"
+dependencies = [
+ "lody-ports",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

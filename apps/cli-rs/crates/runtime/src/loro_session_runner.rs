@@ -189,26 +189,30 @@ impl LoroSessionRunner {
             }
         };
 
-        let (resolved_ws, state, turn_started_at, last_output_at, current_action) =
+        let (resolved_ws, state, reason, turn_started_at, last_output_at, current_action) =
             if let Some((ws, slot)) = slot_opt {
                 let guard = slot.lock();
                 let snap = guard.fsm.live_snapshot();
                 (
                     ws,
                     snap.state.to_string(),
+                    None,
                     snap.turn_started_at,
                     snap.last_output_at,
                     snap.current_action,
                 )
             } else {
-                let exists_in_meta = self
-                    .data_plane
-                    .read_session_meta_entry(workspace_id, session_id)
-                    .ok()
-                    .flatten()
-                    .is_some();
-                let st = if exists_in_meta { "idle" } else { "unknown" };
-                (workspace_id.clone(), st.to_string(), None, None, None)
+                (
+                    workspace_id.clone(),
+                    "unknown".to_string(),
+                    Some(
+                        "No active session presence or pending daemon work was observed."
+                            .to_string(),
+                    ),
+                    None,
+                    None,
+                    None,
+                )
             };
 
         let activity = if include_activity {
@@ -230,7 +234,7 @@ impl LoroSessionRunner {
         SessionLiveStatus {
             state,
             observed_at_ms: now,
-            reason: None,
+            reason,
             activity,
         }
     }

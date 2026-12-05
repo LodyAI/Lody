@@ -8,7 +8,12 @@ use lody_app::{
     AppCommand, AppQuery, AppResponse, ErrorCode, PortError, PortErrorKind, ScheduleEditPatch,
     SessionId, UserId, VerifiedPrincipal, WorkspaceId,
 };
-use serde_json::{Value, json};
+use lody_wire::{
+    ControlErrResponse, ControlOkResponse, ScheduleListResult, SchedulePauseResult,
+    ScheduleShowResult,
+};
+use serde::Serialize;
+use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -17,6 +22,14 @@ fn local_host_caller(st: &ServerState) -> VerifiedPrincipal {
         caller_pid: None,
         account_id: Some(UserId(st.local_user_id.clone())),
     }
+}
+
+fn control_ok<T: Serialize>(result: T) -> axum::response::Response {
+    (StatusCode::OK, Json(ControlOkResponse::new(result))).into_response()
+}
+
+fn control_err(status: StatusCode, error: impl Into<String>) -> axum::response::Response {
+    (status, Json(ControlErrResponse::new(error, None))).into_response()
 }
 
 pub(crate) async fn handle_schedule_control(
@@ -42,24 +55,10 @@ pub(crate) async fn handle_schedule_control(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
     else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "ok": false,
-                "error": "workspaceId is required",
-            })),
-        )
-            .into_response();
+        return control_err(StatusCode::BAD_REQUEST, "workspaceId is required");
     };
     let Some(cmd_obj) = payload.get("command").and_then(Value::as_object) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "ok": false,
-                "error": "command is required",
-            })),
-        )
-            .into_response();
+        return control_err(StatusCode::BAD_REQUEST, "command is required");
     };
     let action = cmd_obj
         .get("action")
@@ -100,24 +99,10 @@ pub(crate) async fn handle_schedule_control(
             };
             let res = tokio::task::spawn_blocking(move || service.query(&caller, q)).await;
             match res {
-                Ok(Ok(AppResponse::SchedulesListed { schedules })) => (
-                    StatusCode::OK,
-                    Json(json!({
-                        "ok": true,
-                        "result": {
-                            "schedules": schedules,
-                        },
-                    })),
-                )
-                    .into_response(),
-                Ok(Ok(_)) => (
-                    StatusCode::OK,
-                    Json(json!({
-                        "ok": false,
-                        "error": "unexpected schedule response",
-                    })),
-                )
-                    .into_response(),
+                Ok(Ok(AppResponse::SchedulesListed { schedules })) => {
+                    control_ok(ScheduleListResult { schedules })
+                }
+                Ok(Ok(_)) => control_err(StatusCode::OK, "unexpected schedule response"),
                 Ok(Err(err)) => error_map::ok_false_envelope(&err),
                 Err(err) => error_map::http_json_error(&PortError::new(
                     PortErrorKind::Internal,
@@ -139,19 +124,10 @@ pub(crate) async fn handle_schedule_control(
             };
             let res = tokio::task::spawn_blocking(move || service.query(&caller, q)).await;
             match res {
-                Ok(Ok(AppResponse::ScheduleRead { schedule })) => (
-                    StatusCode::OK,
-                    Json(json!({
-                        "ok": true,
-                        "result": { "schedule": schedule },
-                    })),
-                )
-                    .into_response(),
-                Ok(Ok(_)) => (
-                    StatusCode::OK,
-                    Json(json!({ "ok": false, "error": "unexpected schedule response" })),
-                )
-                    .into_response(),
+                Ok(Ok(AppResponse::ScheduleRead { schedule })) => {
+                    control_ok(ScheduleShowResult { schedule })
+                }
+                Ok(Ok(_)) => control_err(StatusCode::OK, "unexpected schedule response"),
                 Ok(Err(err)) => error_map::ok_false_envelope(&err),
                 Err(err) => error_map::http_json_error(&PortError::new(
                     PortErrorKind::Internal,
@@ -183,19 +159,12 @@ pub(crate) async fn handle_schedule_control(
                 Ok(Ok(AppResponse::SchedulePaused {
                     schedule_id,
                     changed,
-                })) => (
-                    StatusCode::OK,
-                    Json(json!({
-                        "ok": true,
-                        "result": { "scheduleId": schedule_id, "paused": true, "changed": changed },
-                    })),
-                )
-                    .into_response(),
-                Ok(Ok(_)) => (
-                    StatusCode::OK,
-                    Json(json!({ "ok": false, "error": "unexpected schedule response" })),
-                )
-                    .into_response(),
+                })) => control_ok(SchedulePauseResult {
+                    schedule_id,
+                    paused: true,
+                    changed,
+                }),
+                Ok(Ok(_)) => control_err(StatusCode::OK, "unexpected schedule response"),
                 Ok(Err(err)) => error_map::ok_false_envelope(&err),
                 Err(err) => error_map::http_json_error(&PortError::new(
                     PortErrorKind::Internal,
@@ -205,11 +174,7 @@ pub(crate) async fn handle_schedule_control(
         }
         "propose" => {
             let Some(sid) = invoking_session_id else {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "ok": false, "error": "requesterSessionId is required" })),
-                )
-                    .into_response();
+                return control_err(StatusCode::BAD_REQUEST, "requesterSessionId is required");
             };
             let cmd = AppCommand::ProposeSchedule {
                 workspace_id,
@@ -233,16 +198,8 @@ pub(crate) async fn handle_schedule_control(
             };
             let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;
             match res {
-                Ok(Ok(AppResponse::ScheduleProposed(outcome))) => (
-                    StatusCode::OK,
-                    Json(json!({ "ok": true, "result": outcome })),
-                )
-                    .into_response(),
-                Ok(Ok(_)) => (
-                    StatusCode::OK,
-                    Json(json!({ "ok": false, "error": "unexpected schedule response" })),
-                )
-                    .into_response(),
+                Ok(Ok(AppResponse::ScheduleProposed(outcome))) => control_ok(outcome),
+                Ok(Ok(_)) => control_err(StatusCode::OK, "unexpected schedule response"),
                 Ok(Err(err)) => error_map::ok_false_envelope(&err),
                 Err(err) => error_map::http_json_error(&PortError::new(
                     PortErrorKind::Internal,
@@ -252,11 +209,7 @@ pub(crate) async fn handle_schedule_control(
         }
         "propose_edit" => {
             let Some(sid) = invoking_session_id else {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "ok": false, "error": "requesterSessionId is required" })),
-                )
-                    .into_response();
+                return control_err(StatusCode::BAD_REQUEST, "requesterSessionId is required");
             };
             let patch_obj = cmd_obj.get("patch").and_then(Value::as_object);
             let patch = ScheduleEditPatch {
@@ -287,16 +240,8 @@ pub(crate) async fn handle_schedule_control(
             };
             let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;
             match res {
-                Ok(Ok(AppResponse::ScheduleProposed(outcome))) => (
-                    StatusCode::OK,
-                    Json(json!({ "ok": true, "result": outcome })),
-                )
-                    .into_response(),
-                Ok(Ok(_)) => (
-                    StatusCode::OK,
-                    Json(json!({ "ok": false, "error": "unexpected schedule response" })),
-                )
-                    .into_response(),
+                Ok(Ok(AppResponse::ScheduleProposed(outcome))) => control_ok(outcome),
+                Ok(Ok(_)) => control_err(StatusCode::OK, "unexpected schedule response"),
                 Ok(Err(err)) => error_map::ok_false_envelope(&err),
                 Err(err) => error_map::http_json_error(&PortError::new(
                     PortErrorKind::Internal,
@@ -304,14 +249,10 @@ pub(crate) async fn handle_schedule_control(
                 )),
             }
         }
-        other => (
+        other => control_err(
             StatusCode::BAD_REQUEST,
-            Json(json!({
-                "ok": false,
-                "error": format!("unsupported schedule action '{other}'"),
-            })),
-        )
-            .into_response(),
+            format!("unsupported schedule action '{other}'"),
+        ),
     }
 }
 
@@ -338,14 +279,7 @@ pub(crate) async fn handle_automation_control(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
     else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "ok": false,
-                "error": "workspaceId is required",
-            })),
-        )
-            .into_response();
+        return control_err(StatusCode::BAD_REQUEST, "workspaceId is required");
     };
     let requester_sid = payload
         .get("requesterSessionId")
@@ -353,14 +287,7 @@ pub(crate) async fn handle_automation_control(
         .filter(|s| !s.trim().is_empty())
         .map(|s| SessionId(s.to_string()));
     let Some(command_val) = payload.get("command") else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "ok": false,
-                "error": "command is required",
-            })),
-        )
-            .into_response();
+        return control_err(StatusCode::BAD_REQUEST, "command is required");
     };
     let caller = local_host_caller(&st);
     let workspace_id = WorkspaceId(ws_str.to_string());
@@ -373,14 +300,7 @@ pub(crate) async fn handle_automation_control(
     )
     .await
     {
-        Ok(result) => (
-            StatusCode::OK,
-            Json(json!({
-                "ok": true,
-                "result": result,
-            })),
-        )
-            .into_response(),
+        Ok(result) => control_ok(result),
         Err(err) => error_map::ok_false_envelope(&err),
     }
 }
@@ -408,14 +328,7 @@ pub(crate) async fn handle_workspace_bundle(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
     else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "ok": false,
-                "error": "workspaceId is required",
-            })),
-        )
-            .into_response();
+        return control_err(StatusCode::BAD_REQUEST, "workspaceId is required");
     };
     let operation = payload
         .get("operation")
@@ -423,14 +336,7 @@ pub(crate) async fn handle_workspace_bundle(
         .unwrap_or("")
         .trim();
     let Some(bundle_port) = st.service.workspace_bundle() else {
-        return (
-            StatusCode::OK,
-            Json(json!({
-                "ok": false,
-                "error": "workspace bundle service unavailable",
-            })),
-        )
-            .into_response();
+        return control_err(StatusCode::OK, "workspace bundle service unavailable");
     };
     let workspace_id = WorkspaceId(ws_str.to_string());
 
@@ -442,11 +348,7 @@ pub(crate) async fn handle_workspace_bundle(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             else {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "ok": false, "error": "out path is required" })),
-                )
-                    .into_response();
+                return control_err(StatusCode::BAD_REQUEST, "out path is required");
             };
             let out_path = PathBuf::from(out_str);
             let res = tokio::task::spawn_blocking(move || {
@@ -454,14 +356,7 @@ pub(crate) async fn handle_workspace_bundle(
             })
             .await;
             match res {
-                Ok(Ok(summary)) => (
-                    StatusCode::OK,
-                    Json(json!({
-                        "ok": true,
-                        "result": summary,
-                    })),
-                )
-                    .into_response(),
+                Ok(Ok(summary)) => control_ok(summary),
                 Ok(Err(err)) => error_map::ok_false_envelope(&err),
                 Err(err) => error_map::http_json_error(&PortError::new(
                     PortErrorKind::Internal,
@@ -476,11 +371,7 @@ pub(crate) async fn handle_workspace_bundle(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             else {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "ok": false, "error": "file path is required" })),
-                )
-                    .into_response();
+                return control_err(StatusCode::BAD_REQUEST, "file path is required");
             };
             let dry_run = payload
                 .get("dryRun")
@@ -492,14 +383,7 @@ pub(crate) async fn handle_workspace_bundle(
             })
             .await;
             match res {
-                Ok(Ok(outcome)) => (
-                    StatusCode::OK,
-                    Json(json!({
-                        "ok": true,
-                        "result": outcome,
-                    })),
-                )
-                    .into_response(),
+                Ok(Ok(outcome)) => control_ok(outcome),
                 Ok(Err(err)) => error_map::ok_false_envelope(&err),
                 Err(err) => error_map::http_json_error(&PortError::new(
                     PortErrorKind::Internal,
@@ -507,13 +391,9 @@ pub(crate) async fn handle_workspace_bundle(
                 )),
             }
         }
-        other => (
+        other => control_err(
             StatusCode::BAD_REQUEST,
-            Json(json!({
-                "ok": false,
-                "error": format!("unsupported workspace-bundle operation '{other}'"),
-            })),
-        )
-            .into_response(),
+            format!("unsupported workspace-bundle operation '{other}'"),
+        ),
     }
 }

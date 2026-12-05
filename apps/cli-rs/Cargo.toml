@@ -6,6 +6,7 @@ members = [
   "crates/env",
   "crates/telemetry",
   "crates/ports",
+  "crates/wire",
   "crates/kernel",
   "crates/app",
   "crates/runtime",
@@ -40,6 +41,7 @@ unimplemented = "deny"
 lody-env = { path = "crates/env" }
 lody-telemetry = { path = "crates/telemetry" }
 lody-ports = { path = "crates/ports" }
+lody-wire = { path = "crates/wire" }
 lody-kernel = { path = "crates/kernel" }
 lody-app = { path = "crates/app" }
 lody-runtime = { path = "crates/runtime" }

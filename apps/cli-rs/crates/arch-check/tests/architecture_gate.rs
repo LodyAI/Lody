@@ -11,6 +11,7 @@ const MAX_PRODUCTION_INSTANT_NOW: usize = 2;
 const MAX_PRODUCTION_LET_UNDERSCORE: usize = 0;
 const MAX_PRODUCTION_UNWRAP: usize = 0;
 const MAX_PRODUCTION_EXPECT: usize = 42;
+const MAX_ENTRY_JSON_MACROS: usize = 230;
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -94,6 +95,7 @@ fn crate_dependency_dag_matches_hexagonal_rules() {
     allowed_internal.insert("lody-ports", BTreeSet::new());
     allowed_internal.insert("lody-env", BTreeSet::new());
     allowed_internal.insert("lody-telemetry", BTreeSet::new());
+    allowed_internal.insert("lody-wire", BTreeSet::from(["lody-ports"]));
     allowed_internal.insert(
         "lody-app",
         BTreeSet::from(["lody-kernel", "lody-ports", "lody-telemetry"]),
@@ -104,7 +106,13 @@ fn crate_dependency_dag_matches_hexagonal_rules() {
     );
     allowed_internal.insert(
         "lody-entry",
-        BTreeSet::from(["lody-app", "lody-ports", "lody-env", "lody-telemetry"]),
+        BTreeSet::from([
+            "lody-app",
+            "lody-ports",
+            "lody-env",
+            "lody-telemetry",
+            "lody-wire",
+        ]),
     );
     for leaf in [
         "lody-sqlite",
@@ -148,8 +156,10 @@ fn crate_dependency_dag_matches_hexagonal_rules() {
                     "hexagonal boundary violation: {pkg_name} -> {dep_name}"
                 ));
             }
-            if matches!(pkg_name, "lody-kernel" | "lody-ports" | "lody-env")
-                && forbidden_io_deps.contains(dep_name)
+            if matches!(
+                pkg_name,
+                "lody-kernel" | "lody-ports" | "lody-env" | "lody-wire"
+            ) && forbidden_io_deps.contains(dep_name)
             {
                 violations.push(format!(
                     "purity violation: {pkg_name} must not depend on IO/async crate {dep_name}"
@@ -207,7 +217,13 @@ fn library_crates_never_write_directly_to_stdout_or_stderr() {
     let forbidden = ["println!(", "print!(", "eprintln!(", "eprint!("];
 
     for (crate_name, file) in production_src_files(&root) {
-        if crate_name == "lody" {
+        if crate_name == "lody"
+            || file
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                == Some("bin")
+        {
             continue;
         }
         let content = fs::read_to_string(&file).expect("read rs file");
@@ -241,9 +257,10 @@ fn side_effect_and_swallow_ratchet_never_regresses() {
     let mut let_underscore = 0usize;
     let mut prod_unwrap = 0usize;
     let mut prod_expect = 0usize;
+    let mut entry_json_macros = 0usize;
     let mut clock_violations = Vec::new();
 
-    for (_, file) in production_src_files(&root) {
+    for (crate_name, file) in production_src_files(&root) {
         let content = fs::read_to_string(&file).expect("read rs file");
         let prod = strip_cfg_test_tail(&content);
         let file_system_time = prod.matches("SystemTime::now").count();
@@ -259,6 +276,9 @@ fn side_effect_and_swallow_ratchet_never_regresses() {
         let_underscore += prod.matches("let _ =").count();
         prod_unwrap += prod.matches(".unwrap()").count();
         prod_expect += prod.matches(".expect(").count();
+        if crate_name == "entry" {
+            entry_json_macros += prod.matches("json!(").count();
+        }
     }
 
     assert!(
@@ -285,6 +305,10 @@ fn side_effect_and_swallow_ratchet_never_regresses() {
     assert!(
         prod_expect <= MAX_PRODUCTION_EXPECT,
         "production .expect() ratchet exceeded: {prod_expect} > {MAX_PRODUCTION_EXPECT}"
+    );
+    assert!(
+        entry_json_macros <= MAX_ENTRY_JSON_MACROS,
+        "crates/entry json! ratchet exceeded: {entry_json_macros} > {MAX_ENTRY_JSON_MACROS}"
     );
 }
 

@@ -42,11 +42,10 @@ pub fn http_json_error(err: &PortError) -> Response {
     let status = http_status_for(err);
     (
         status,
-        Json(json!({
-            "ok": false,
-            "code": err.code,
-            "error": err.message,
-        })),
+        Json(lody_wire::ControlErrResponse::new(
+            err.message.clone(),
+            Some(err.code),
+        )),
     )
         .into_response()
 }
@@ -55,11 +54,10 @@ pub fn ok_false_envelope(err: &PortError) -> Response {
     log_if_server_error(err);
     (
         StatusCode::OK,
-        Json(json!({
-            "ok": false,
-            "code": err.code,
-            "error": err.message,
-        })),
+        Json(lody_wire::ControlErrResponse::new(
+            err.message.clone(),
+            Some(err.code),
+        )),
     )
         .into_response()
 }

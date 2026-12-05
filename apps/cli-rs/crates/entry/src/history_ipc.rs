@@ -6,10 +6,17 @@ use axum::body::Body;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use lody_app::{AppQuery, AppResponse, SessionId, VerifiedPrincipal, WorkspaceId};
+use lody_wire::{
+    SessionHistoryReadResponse, SessionHistorySubscriptionResponse, SessionHistoryWriteResponse,
+};
 use serde_json::{Value, json};
 use std::io;
 use std::sync::Arc;
 use tokio::sync::mpsc;
+
+fn wire_value<T: serde::Serialize>(dto: &T) -> Value {
+    serde_json::to_value(dto).unwrap_or(Value::Null)
+}
 
 pub(crate) async fn execute_history_read_value(
     st: &Arc<ServerState>,
@@ -26,29 +33,30 @@ pub(crate) async fn execute_history_read_value(
         let res = tokio::task::spawn_blocking(move || rpc.read_history(&ws_rpc, &sid_rpc, &query_rpc))
             .await
             .map_err(|e| e.to_string())?;
-        if let Ok(out) = res {
-            let mut resp = serde_json::Map::new();
-            resp.insert("type".to_string(), json!("session/history-read_response"));
-            resp.insert("sessionId".to_string(), json!(session_id_str));
-            resp.insert("success".to_string(), json!(true));
-            resp.insert("result".to_string(), out.result);
-            resp.insert("historyRevision".to_string(), json!(out.history_revision));
-            resp.insert("historyCount".to_string(), json!(out.history_count));
-            if let Some(ch) = out.history_change {
-                resp.insert("historyChange".to_string(), ch);
+        match res {
+            Ok(out) => {
+                return Ok(wire_value(&SessionHistoryReadResponse {
+                    kind: "session/history-read_response".to_string(),
+                    session_id: session_id_str,
+                    success: true,
+                    result: Some(out.result),
+                    history_revision: Some(out.history_revision),
+                    history_count: Some(out.history_count as u64),
+                    history_change: out.history_change,
+                    page_turns: out.page_turns,
+                    code: None,
+                    error: None,
+                }));
             }
-            if let Some(pt) = out.page_turns {
-                resp.insert("pageTurns".to_string(), Value::Array(pt));
+            Err(err) => {
+                if err.kind != lody_app::PortErrorKind::NotFound {
+                    return Ok(crate::error_map::session_control_err_envelope(
+                        "session/history-read_response",
+                        &session_id_str,
+                        &err,
+                    ));
+                }
             }
-            return Ok(Value::Object(resp));
-        }
-        let err = res.unwrap_err();
-        if err.kind != lody_app::PortErrorKind::NotFound {
-            return Ok(crate::error_map::session_control_err_envelope(
-                "session/history-read_response",
-                &session_id_str,
-                &err,
-            ));
         }
     }
 
@@ -64,11 +72,17 @@ pub(crate) async fn execute_history_read_value(
     match res {
         Ok(AppResponse::SessionHistory { turns }) => {
             if turns.is_empty() && st.service.session_history_rpc().is_some() {
-                return Ok(json!({
-                    "type": "session/history-read_response",
-                    "sessionId": session_id_str,
-                    "success": false,
-                    "error": format!("session '{session_id_str}' not found"),
+                return Ok(wire_value(&SessionHistoryReadResponse {
+                    kind: "session/history-read_response".to_string(),
+                    session_id: session_id_str.clone(),
+                    success: false,
+                    result: None,
+                    history_revision: None,
+                    history_count: None,
+                    history_change: None,
+                    page_turns: None,
+                    code: None,
+                    error: Some(format!("session '{session_id_str}' not found")),
                 }));
             }
             let hist = format_history_json(&session_id_str, &turns);
@@ -91,7 +105,7 @@ pub(crate) async fn execute_history_read_value(
                     {
                         json!({ "count": count, "checkpoint": format!("rev:{count}") })
                     } else {
-                        json!(count)
+                        Value::from(count)
                     }
                 }
                 "readAt" => {
@@ -144,26 +158,42 @@ pub(crate) async fn execute_history_read_value(
                 }
                 _ => Value::Array(entries),
             };
-            Ok(json!({
-                "type": "session/history-read_response",
-                "sessionId": session_id_str,
-                "success": true,
-                "result": result_val,
-                "historyRevision": count,
-                "historyCount": count,
+            Ok(wire_value(&SessionHistoryReadResponse {
+                kind: "session/history-read_response".to_string(),
+                session_id: session_id_str,
+                success: true,
+                result: Some(result_val),
+                history_revision: Some(count as u64),
+                history_count: Some(count as u64),
+                history_change: None,
+                page_turns: None,
+                code: None,
+                error: None,
             }))
         }
-        Ok(_) => Ok(json!({
-            "type": "session/history-read_response",
-            "sessionId": session_id_str,
-            "success": false,
-            "error": "unexpected query response",
+        Ok(_) => Ok(wire_value(&SessionHistoryReadResponse {
+            kind: "session/history-read_response".to_string(),
+            session_id: session_id_str,
+            success: false,
+            result: None,
+            history_revision: None,
+            history_count: None,
+            history_change: None,
+            page_turns: None,
+            code: None,
+            error: Some("unexpected query response".to_string()),
         })),
-        Err(e) => Ok(json!({
-            "type": "session/history-read_response",
-            "sessionId": session_id_str,
-            "success": false,
-            "error": e.to_string(),
+        Err(e) => Ok(wire_value(&SessionHistoryReadResponse {
+            kind: "session/history-read_response".to_string(),
+            session_id: session_id_str,
+            success: false,
+            result: None,
+            history_revision: None,
+            history_count: None,
+            history_change: None,
+            page_turns: None,
+            code: None,
+            error: Some(e.to_string()),
         })),
     }
 }
@@ -177,12 +207,17 @@ pub(crate) async fn execute_history_write_value(
 ) -> Result<Value, String> {
     let session_id_str = session_id.0.clone();
     let Some(rpc) = st.service.session_history_rpc() else {
-        return Ok(json!({
-            "type": "session/history-write_response",
-            "sessionId": session_id_str,
-            "operation": operation,
-            "success": false,
-            "error": "session history write unavailable",
+        return Ok(wire_value(&SessionHistoryWriteResponse {
+            kind: "session/history-write_response".to_string(),
+            session_id: session_id_str,
+            operation,
+            success: false,
+            result: None,
+            history_revision: None,
+            history_count: None,
+            history_change: None,
+            code: None,
+            error: Some("session history write unavailable".to_string()),
         }));
     };
     let op_owned = operation.clone();
@@ -192,29 +227,31 @@ pub(crate) async fn execute_history_write_value(
     .await
     .map_err(|e| e.to_string())?;
     match res {
-        Ok(out) => {
-            let mut resp = serde_json::Map::new();
-            resp.insert("type".to_string(), json!("session/history-write_response"));
-            resp.insert("sessionId".to_string(), json!(session_id_str));
-            resp.insert("operation".to_string(), json!(out.operation));
-            resp.insert("success".to_string(), json!(true));
-            if let Some(r) = out.result {
-                resp.insert("result".to_string(), r);
-            }
-            resp.insert("historyRevision".to_string(), json!(out.history_revision));
-            resp.insert("historyCount".to_string(), json!(out.history_count));
-            resp.insert("historyChange".to_string(), out.history_change);
-            Ok(Value::Object(resp))
-        }
+        Ok(out) => Ok(wire_value(&SessionHistoryWriteResponse {
+            kind: "session/history-write_response".to_string(),
+            session_id: session_id_str,
+            operation: out.operation,
+            success: true,
+            result: out.result,
+            history_revision: Some(out.history_revision),
+            history_count: Some(out.history_count as u64),
+            history_change: Some(out.history_change),
+            code: None,
+            error: None,
+        })),
         Err(err) => {
             crate::error_map::log_if_server_error(&err);
-            Ok(json!({
-                "type": "session/history-write_response",
-                "sessionId": session_id_str,
-                "operation": operation,
-                "success": false,
-                "code": err.code,
-                "error": err.message,
+            Ok(wire_value(&SessionHistoryWriteResponse {
+                kind: "session/history-write_response".to_string(),
+                session_id: session_id_str,
+                operation,
+                success: false,
+                result: None,
+                history_revision: None,
+                history_count: None,
+                history_change: None,
+                code: Some(err.code),
+                error: Some(err.message),
             }))
         }
     }
@@ -228,7 +265,10 @@ pub(crate) async fn handle_session_history_read(
     session_id: SessionId,
     payload: &Value,
 ) -> Response {
-    let query_obj = payload.get("query").cloned().unwrap_or_else(|| json!({}));
+    let query_obj = payload
+        .get("query")
+        .cloned()
+        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
     match execute_history_read_value(st, caller, workspace_id, session_id, query_obj).await {
         Ok(resp) => session_control_ok(headers, &[resp]),
         Err(e) => session_control_err(headers, &e),
@@ -251,7 +291,10 @@ pub(crate) async fn handle_session_history_write(
     if operation.is_empty() {
         return session_control_err(headers, "missing operation");
     }
-    let write_payload = payload.get("payload").cloned().unwrap_or_else(|| json!({}));
+    let write_payload = payload
+        .get("payload")
+        .cloned()
+        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
     match execute_history_write_value(st, workspace_id, session_id, operation, write_payload).await
     {
         Ok(resp) => session_control_ok(headers, &[resp]),
@@ -382,11 +425,13 @@ pub(crate) async fn handle_session_history_subscription(
             match res {
                 Ok(Ok(_)) => session_control_ok(
                     headers,
-                    &[json!({
-                        "type": "session/history-subscription_response",
-                        "sessionId": session_id_str,
-                        "subscriptionId": sub_id,
-                        "event": "closed",
+                    &[wire_value(&SessionHistorySubscriptionResponse {
+                        kind: "session/history-subscription_response".to_string(),
+                        session_id: session_id_str,
+                        subscription_id: sub_id,
+                        event: "closed".to_string(),
+                        publication: None,
+                        error: None,
                     })],
                 ),
                 Ok(Err(e)) => session_control_err(headers, &e.to_string()),

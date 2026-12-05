@@ -6,19 +6,20 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use lody_app::{AppCommand, ErrorCode, PortError, PortErrorKind, SessionId, VerifiedPrincipal, WorkspaceId};
-use serde_json::{Value, json};
+use lody_app::{
+    AppCommand, ErrorCode, PortError, PortErrorKind, SessionId, VerifiedPrincipal, WorkspaceId,
+};
+use lody_wire::{
+    LocalMachineRpcOkResponse, MachineAcpBinaryStatusResponse, MachinePingResponse,
+    MachineStatusResponse, SessionCancelResponse, SessionLiveActivityWire, SessionLiveStateWire,
+    SessionLiveStatusErrResponse, SessionLiveStatusOkResponse,
+};
+use serde::Serialize;
+use serde_json::Value;
 use std::sync::Arc;
 
-fn rpc_ok(result: Value) -> axum::response::Response {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "ok": true,
-            "result": result,
-        })),
-    )
-        .into_response()
+fn rpc_ok<T: Serialize>(result: T) -> axum::response::Response {
+    (StatusCode::OK, Json(LocalMachineRpcOkResponse::new(result))).into_response()
 }
 
 fn rpc_port_err(err: &PortError) -> axum::response::Response {
@@ -50,7 +51,10 @@ pub(crate) async fn handle_machine_rpc(
         .unwrap_or("")
         .trim();
     if method.is_empty() {
-        return rpc_port_err(&PortError::new(PortErrorKind::InvalidInput, "missing method"));
+        return rpc_port_err(&PortError::new(
+            PortErrorKind::InvalidInput,
+            "missing method",
+        ));
     }
     let ws_str = payload
         .get("workspaceId")
@@ -59,7 +63,10 @@ pub(crate) async fn handle_machine_rpc(
         .filter(|s| !s.is_empty())
         .unwrap_or("local");
     let workspace_id = WorkspaceId(ws_str.to_string());
-    let params = payload.get("params").cloned().unwrap_or_else(|| json!({}));
+    let params = payload
+        .get("params")
+        .cloned()
+        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: None,
         account_id: None,
@@ -91,32 +98,19 @@ pub(crate) async fn handle_machine_rpc(
             })
             .await;
             match res {
-                Ok(Ok(live)) => {
-                    let mut result = serde_json::Map::new();
-                    result.insert("type".to_string(), json!("session/live-status_response"));
-                    result.insert("machineId".to_string(), json!(st.machine_id));
-                    result.insert("sessionId".to_string(), json!(sid_str));
-                    result.insert("success".to_string(), json!(true));
-                    result.insert("state".to_string(), json!(live.state));
-                    result.insert("observedAtMs".to_string(), json!(live.observed_at_ms));
-                    if let Some(reason) = live.reason {
-                        result.insert("reason".to_string(), json!(reason));
-                    }
-                    if let Some(activity) = live.activity
-                        && let Ok(act_val) = serde_json::to_value(activity)
-                    {
-                        result.insert("activity".to_string(), act_val);
-                    }
-                    rpc_ok(Value::Object(result))
-                }
-                Ok(Err(err)) => rpc_ok(json!({
-                    "type": "session/live-status_response",
-                    "machineId": st.machine_id,
-                    "sessionId": sid_str,
-                    "success": false,
-                    "state": "unknown",
-                    "error": err.to_string(),
-                })),
+                Ok(Ok(live)) => rpc_ok(SessionLiveStatusOkResponse::new(
+                    st.machine_id.clone(),
+                    sid_str,
+                    SessionLiveStateWire::from_status_str(&live.state),
+                    live.observed_at_ms,
+                    live.reason,
+                    live.activity.map(SessionLiveActivityWire::from),
+                )),
+                Ok(Err(err)) => rpc_ok(SessionLiveStatusErrResponse::new(
+                    st.machine_id.clone(),
+                    sid_str,
+                    err.to_string(),
+                )),
                 Err(err) => rpc_port_err(&PortError::new(PortErrorKind::Internal, err.to_string())),
             }
         }
@@ -141,17 +135,8 @@ pub(crate) async fn handle_machine_rpc(
             };
             let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;
             match res {
-                Ok(Ok(_)) => rpc_ok(json!({
-                    "type": "session/cancel_response",
-                    "sessionId": sid_str,
-                    "success": true,
-                })),
-                Ok(Err(err)) => rpc_ok(json!({
-                    "type": "session/cancel_response",
-                    "sessionId": sid_str,
-                    "success": false,
-                    "error": err.to_string(),
-                })),
+                Ok(Ok(_)) => rpc_ok(SessionCancelResponse::ok(sid_str)),
+                Ok(Err(err)) => rpc_ok(SessionCancelResponse::err(sid_str, err.to_string())),
                 Err(err) => rpc_port_err(&PortError::new(PortErrorKind::Internal, err.to_string())),
             }
         }
@@ -161,19 +146,13 @@ pub(crate) async fn handle_machine_rpc(
                 .and_then(Value::as_str)
                 .unwrap_or("ping")
                 .to_string();
-            rpc_ok(json!({
-                "type": "machine/ping_response",
-                "machineId": st.machine_id,
-                "requestId": request_id,
-                "success": true,
-                "message": "pong",
-            }))
+            rpc_ok(MachinePingResponse::pong(st.machine_id.clone(), request_id))
         }
-        "machine/status" => rpc_ok(json!({
-            "type": "machine/status_response",
-            "machineId": st.machine_id,
-            "success": true,
-        })),
+        "machine/status" => rpc_ok(MachineStatusResponse::ok(
+            st.machine_id.clone(),
+            None,
+            None,
+        )),
         "machine/acp-binary-status" => {
             let agent_type = params
                 .get("agentType")
@@ -195,14 +174,20 @@ pub(crate) async fn handle_machine_rpc(
             .await;
             match res {
                 Ok(Ok(status)) => rpc_ok(format_acp_binary_status_response(&st.machine_id, &status)),
-                Ok(Err(err)) => rpc_ok(json!({
-                    "type": "machine/acp-binary-status_response",
-                    "machineId": st.machine_id,
-                    "agentType": agent_type,
-                    "success": false,
-                    "status": "not-installed",
-                    "error": err.to_string(),
-                })),
+                Ok(Err(err)) => rpc_ok(MachineAcpBinaryStatusResponse {
+                    kind: "machine/acp-binary-status_response".to_string(),
+                    machine_id: st.machine_id.clone(),
+                    agent_type,
+                    success: false,
+                    status: "not-installed".to_string(),
+                    command: None,
+                    platform_arch: None,
+                    install_path: None,
+                    version: None,
+                    current: None,
+                    required: None,
+                    error: Some(err.to_string()),
+                }),
                 Err(err) => rpc_port_err(&PortError::new(PortErrorKind::Internal, err.to_string())),
             }
         }
@@ -219,7 +204,10 @@ pub(crate) async fn handle_machine_rpc(
                     "missing params.sessionId",
                 ));
             }
-            let query_obj = params.get("query").cloned().unwrap_or_else(|| json!({}));
+            let query_obj = params
+                .get("query")
+                .cloned()
+                .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
             match execute_history_read_value(
                 &st,
                 &caller,
@@ -252,7 +240,10 @@ pub(crate) async fn handle_machine_rpc(
                     "missing params.sessionId or params.operation",
                 ));
             }
-            let write_payload = params.get("payload").cloned().unwrap_or_else(|| json!({}));
+            let write_payload = params
+                .get("payload")
+                .cloned()
+                .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
             match execute_history_write_value(
                 &st,
                 workspace_id,

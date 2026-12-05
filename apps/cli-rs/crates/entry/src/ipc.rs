@@ -219,10 +219,7 @@ pub(crate) fn send_ndjson_response_frame(
     tx: &mpsc::UnboundedSender<Result<String, io::Error>>,
     resp: &Value,
 ) {
-    if let Ok(mut line) = serde_json::to_string(&json!({
-        "kind": "response",
-        "response": resp,
-    })) {
+    if let Ok(mut line) = serde_json::to_string(&lody_wire::NdjsonResponseFrame::response(resp)) {
         line.push('\n');
         tx.send(Ok(line)).log_trace_if_err("ipc.ndjson_frame_send");
     }
@@ -232,11 +229,7 @@ pub(crate) fn session_control_ok(headers: &HeaderMap, responses: &[Value]) -> ax
     if wants_ndjson(headers) {
         ndjson_frames(responses).into_response()
     } else {
-        Json(json!({
-            "ok": true,
-            "responses": responses,
-        }))
-        .into_response()
+        Json(lody_wire::SessionControlHttpResponse::new(responses.to_vec())).into_response()
     }
 }
 
@@ -287,49 +280,43 @@ fn ndjson_error(msg: &str) -> impl IntoResponse {
 async fn handle_healthz(
     State(st): State<Arc<ServerState>>,
     headers: HeaderMap,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+) -> Result<Json<lody_wire::HealthzResponse>, (StatusCode, Json<Value>)> {
     check_token(&headers, &st.token)?;
-    Ok(Json(json!({
-        "ok": true,
-        "machineId": st.machine_id,
-        "pid": std::process::id(),
-        "cliVersion": st.version,
-        "homeDir": st.home_dir,
-        "protocolCapabilities": {
-            "localProjectFileSearch": true,
-            "localProjectBranchPagination": true,
-        }
-    })))
+    Ok(Json(lody_wire::HealthzResponse {
+        ok: true,
+        machine_id: st.machine_id.clone(),
+        pid: std::process::id(),
+        cli_version: st.version.clone(),
+        home_dir: st.home_dir.clone(),
+        protocol_capabilities: lody_wire::ProtocolCapabilitiesWire::default(),
+    }))
 }
 
 async fn handle_probe_state(
     State(st): State<Arc<ServerState>>,
     headers: HeaderMap,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+) -> Result<Json<lody_wire::DaemonStateResponse>, (StatusCode, Json<Value>)> {
     check_token(&headers, &st.token)?;
-    Ok(Json(json!({
-        "schemaVersion": 1,
-        "phase": "running",
-        "startupStage": "ready",
-        "machineId": st.machine_id,
-        "userId": st.local_user_id,
-        "pid": std::process::id(),
-        "updatedAtMs": st.service.clock().now_epoch_ms().as_u64(),
-        "issues": [],
-        "protocolCapabilities": {
-            "localProjectFileSearch": true,
-            "localProjectBranchPagination": true,
-        }
-    })))
+    Ok(Json(lody_wire::DaemonStateResponse {
+        schema_version: 1,
+        phase: "running".to_string(),
+        startup_stage: "ready".to_string(),
+        machine_id: st.machine_id.clone(),
+        user_id: st.local_user_id.clone(),
+        pid: std::process::id(),
+        updated_at_ms: st.service.clock().now_epoch_ms().as_u64(),
+        issues: Vec::new(),
+        protocol_capabilities: lody_wire::ProtocolCapabilitiesWire::default(),
+    }))
 }
 
 async fn handle_daemon_shutdown(
     State(st): State<Arc<ServerState>>,
     headers: HeaderMap,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+) -> Result<Json<lody_wire::DaemonShutdownResponse>, (StatusCode, Json<Value>)> {
     check_token(&headers, &st.token)?;
     st.shutdown.notify_waiters();
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(lody_wire::DaemonShutdownResponse { ok: true }))
 }
 
 async fn handle_session_control(
@@ -680,32 +667,30 @@ async fn handle_session_control(
                 .and_then(Value::as_str)
                 .unwrap_or("ping")
                 .to_string();
-            session_control_ok(
-                &headers,
-                &[json!({
-                    "type": "machine/ping_response",
-                    "machineId": st.machine_id,
-                    "requestId": request_id,
-                    "success": true,
-                    "message": "pong",
-                })],
-            )
+            let resp = serde_json::to_value(lody_wire::MachinePingResponse::pong(
+                st.machine_id.clone(),
+                request_id,
+            ))
+            .unwrap_or(Value::Null);
+            session_control_ok(&headers, &[resp])
         }
-        "machine/status" => session_control_ok(
-            &headers,
-            &[json!({
-                "type": "machine/status_response",
-                "machineId": st.machine_id,
-                "success": true,
-            })],
-        ),
-        "machine/dsh-providers" => session_control_ok(
-            &headers,
-            &[json!({
-                "type": "machine/dsh-providers_response",
-                "providers": [],
-            })],
-        ),
+        "machine/status" => {
+            let resp = serde_json::to_value(lody_wire::MachineStatusResponse::ok(
+                st.machine_id.clone(),
+                None,
+                None,
+            ))
+            .unwrap_or(Value::Null);
+            session_control_ok(&headers, &[resp])
+        }
+        "machine/dsh-providers" => {
+            let resp = serde_json::to_value(lody_wire::MachineDshProvidersResponse {
+                kind: "machine/dsh-providers_response".to_string(),
+                providers: Vec::new(),
+            })
+            .unwrap_or(Value::Null);
+            session_control_ok(&headers, &[resp])
+        }
         "machine/provider-rate-limits-refresh" => {
             let config_id = payload
                 .get("configId")
@@ -742,17 +727,24 @@ async fn handle_session_control(
                     &headers,
                     &[format_acp_binary_status_response(&st.machine_id, &status)],
                 ),
-                Ok(Err(e)) => session_control_ok(
-                    &headers,
-                    &[json!({
-                        "type": "machine/acp-binary-status_response",
-                        "machineId": st.machine_id,
-                        "agentType": agent_type,
-                        "success": false,
-                        "status": "not-installed",
-                        "error": e.to_string(),
-                    })],
-                ),
+                Ok(Err(e)) => {
+                    let resp = serde_json::to_value(lody_wire::MachineAcpBinaryStatusResponse {
+                        kind: "machine/acp-binary-status_response".to_string(),
+                        machine_id: st.machine_id.clone(),
+                        agent_type,
+                        success: false,
+                        status: "not-installed".to_string(),
+                        command: None,
+                        platform_arch: None,
+                        install_path: None,
+                        version: None,
+                        current: None,
+                        required: None,
+                        error: Some(e.to_string()),
+                    })
+                    .unwrap_or(Value::Null);
+                    session_control_ok(&headers, &[resp])
+                }
                 Err(e) => session_control_err(&headers, &e.to_string()),
             }
         }

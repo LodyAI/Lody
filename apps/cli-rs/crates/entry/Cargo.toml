@@ -14,6 +14,7 @@ futures-core.workspace = true
 hex.workspace = true
 lody-app.workspace = true
 lody-telemetry.workspace = true
+lody-wire.workspace = true
 loro.workspace = true
 parking_lot.workspace = true
 serde.workspace = true

@@ -5,9 +5,19 @@ use lody_app::{
     LocalImageSource, PrepareAttachmentRequest, PrepareLocalImageRequest, ResolveLocalImageRequest,
     SendLocalFilesRequest, SessionId, WorkspaceId,
 };
-use serde_json::{Value, json};
+use lody_wire::{
+    SessionAttachmentPrepareResponse, SessionFileSendLocalResponse,
+    SessionImagePrepareLocalResponse, SessionImageResolveLocalResponse,
+};
+use serde::Serialize;
+use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+fn wire_response<T: Serialize>(headers: &HeaderMap, item: &T) -> Response {
+    let val = serde_json::to_value(item).unwrap_or(Value::Null);
+    session_control_ok(headers, &[val])
+}
 
 pub(crate) async fn handle_session_image_prepare_local(
     st: &Arc<ServerState>,
@@ -18,14 +28,16 @@ pub(crate) async fn handle_session_image_prepare_local(
 ) -> Response {
     let session_id_str = session_id.0.clone();
     let Some(store) = st.service.session_attachments() else {
-        return session_control_ok(
+        return wire_response(
             headers,
-            &[json!({
-                "type": "session/image-prepare-local_response",
-                "sessionId": session_id_str,
-                "success": false,
-                "error": "session attachment store unavailable",
-            })],
+            &SessionImagePrepareLocalResponse {
+                kind: "session/image-prepare-local_response".to_string(),
+                session_id: session_id_str,
+                success: false,
+                image: None,
+                code: None,
+                error: Some("session attachment store unavailable".to_string()),
+            },
         );
     };
     let image_id = payload
@@ -57,26 +69,30 @@ pub(crate) async fn handle_session_image_prepare_local(
                     path: PathBuf::from(p),
                 }
             } else {
-                return session_control_ok(
+                return wire_response(
                     headers,
-                    &[json!({
-                        "type": "session/image-prepare-local_response",
-                        "sessionId": session_id_str,
-                        "success": false,
-                        "error": "missing source.base64 or source.path",
-                    })],
+                    &SessionImagePrepareLocalResponse {
+                        kind: "session/image-prepare-local_response".to_string(),
+                        session_id: session_id_str,
+                        success: false,
+                        image: None,
+                        code: None,
+                        error: Some("missing source.base64 or source.path".to_string()),
+                    },
                 );
             }
         }
         None => {
-            return session_control_ok(
+            return wire_response(
                 headers,
-                &[json!({
-                    "type": "session/image-prepare-local_response",
-                    "sessionId": session_id_str,
-                    "success": false,
-                    "error": "missing source",
-                })],
+                &SessionImagePrepareLocalResponse {
+                    kind: "session/image-prepare-local_response".to_string(),
+                    session_id: session_id_str,
+                    success: false,
+                    image: None,
+                    code: None,
+                    error: Some("missing source".to_string()),
+                },
             );
         }
     };
@@ -91,14 +107,16 @@ pub(crate) async fn handle_session_image_prepare_local(
     };
     let res = tokio::task::spawn_blocking(move || store.prepare_local_image(&req)).await;
     match res {
-        Ok(Ok(image)) => session_control_ok(
+        Ok(Ok(image)) => wire_response(
             headers,
-            &[json!({
-                "type": "session/image-prepare-local_response",
-                "sessionId": session_id_str,
-                "success": true,
-                "image": image,
-            })],
+            &SessionImagePrepareLocalResponse {
+                kind: "session/image-prepare-local_response".to_string(),
+                session_id: session_id_str,
+                success: true,
+                image: Some(image),
+                code: None,
+                error: None,
+            },
         ),
         Ok(Err(err)) => session_control_ok(
             headers,
@@ -108,14 +126,16 @@ pub(crate) async fn handle_session_image_prepare_local(
                 &err,
             )],
         ),
-        Err(err) => session_control_ok(
+        Err(err) => wire_response(
             headers,
-            &[json!({
-                "type": "session/image-prepare-local_response",
-                "sessionId": session_id_str,
-                "success": false,
-                "error": err.to_string(),
-            })],
+            &SessionImagePrepareLocalResponse {
+                kind: "session/image-prepare-local_response".to_string(),
+                session_id: session_id_str,
+                success: false,
+                image: None,
+                code: None,
+                error: Some(err.to_string()),
+            },
         ),
     }
 }
@@ -129,58 +149,76 @@ pub(crate) async fn handle_session_image_resolve_local(
 ) -> Response {
     let session_id_str = session_id.0.clone();
     let Some(store) = st.service.session_attachments() else {
-        return session_control_ok(
+        return wire_response(
             headers,
-            &[json!({
-                "type": "session/image-resolve-local_response",
-                "sessionId": session_id_str,
-                "success": false,
-                "error": "session attachment store unavailable",
-            })],
+            &SessionImageResolveLocalResponse {
+                kind: "session/image-resolve-local_response".to_string(),
+                session_id: session_id_str,
+                success: false,
+                path: None,
+                code: None,
+                error: Some("session attachment store unavailable".to_string()),
+            },
         );
     };
-    let Some(img) = payload.get("image").and_then(Value::as_object) else {
-        return session_control_ok(
+    let Some(img_obj) = payload.get("image").and_then(Value::as_object) else {
+        return wire_response(
             headers,
-            &[json!({
-                "type": "session/image-resolve-local_response",
-                "sessionId": session_id_str,
-                "success": false,
-                "error": "missing image payload",
-            })],
+            &SessionImageResolveLocalResponse {
+                kind: "session/image-resolve-local_response".to_string(),
+                session_id: session_id_str,
+                success: false,
+                path: None,
+                code: None,
+                error: Some("missing image object".to_string()),
+            },
         );
     };
+    let image_id = img_obj
+        .get("imageId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let local_image_id = img_obj
+        .get("localImageId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let storage_session_id = img_obj
+        .get("storageSessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let machine_id = img_obj
+        .get("machineId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
     let req = ResolveLocalImageRequest {
         workspace_id,
         session_id,
-        image_id: img
-            .get("imageId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        local_image_id: img
-            .get("localImageId")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        storage_session_id: img
-            .get("storageSessionId")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        machine_id: img
-            .get("machineId")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
+        image_id,
+        local_image_id,
+        storage_session_id,
+        machine_id,
     };
     let res = tokio::task::spawn_blocking(move || store.resolve_local_image(&req)).await;
     match res {
-        Ok(Ok(path)) => session_control_ok(
+        Ok(Ok(path)) => wire_response(
             headers,
-            &[json!({
-                "type": "session/image-resolve-local_response",
-                "sessionId": session_id_str,
-                "success": true,
-                "path": path.to_string_lossy(),
-            })],
+            &SessionImageResolveLocalResponse {
+                kind: "session/image-resolve-local_response".to_string(),
+                session_id: session_id_str,
+                success: true,
+                path: Some(path.to_string_lossy().into_owned()),
+                code: None,
+                error: None,
+            },
         ),
         Ok(Err(err)) => session_control_ok(
             headers,
@@ -190,14 +228,16 @@ pub(crate) async fn handle_session_image_resolve_local(
                 &err,
             )],
         ),
-        Err(err) => session_control_ok(
+        Err(err) => wire_response(
             headers,
-            &[json!({
-                "type": "session/image-resolve-local_response",
-                "sessionId": session_id_str,
-                "success": false,
-                "error": err.to_string(),
-            })],
+            &SessionImageResolveLocalResponse {
+                kind: "session/image-resolve-local_response".to_string(),
+                session_id: session_id_str,
+                success: false,
+                path: None,
+                code: None,
+                error: Some(err.to_string()),
+            },
         ),
     }
 }
@@ -211,14 +251,16 @@ pub(crate) async fn handle_session_attachment_prepare(
 ) -> Response {
     let session_id_str = session_id.0.clone();
     let Some(store) = st.service.session_attachments() else {
-        return session_control_ok(
+        return wire_response(
             headers,
-            &[json!({
-                "type": "session/attachment-prepare_response",
-                "sessionId": session_id_str,
-                "success": false,
-                "error": "session attachment store unavailable",
-            })],
+            &SessionAttachmentPrepareResponse {
+                kind: "session/attachment-prepare_response".to_string(),
+                session_id: session_id_str,
+                success: false,
+                attachment: None,
+                code: None,
+                error: Some("session attachment store unavailable".to_string()),
+            },
         );
     };
     let raw_path = payload
@@ -245,14 +287,16 @@ pub(crate) async fn handle_session_attachment_prepare(
         .unwrap_or("application/octet-stream")
         .to_string();
     if raw_path.is_empty() || kind.is_empty() || file_name.is_empty() {
-        return session_control_ok(
+        return wire_response(
             headers,
-            &[json!({
-                "type": "session/attachment-prepare_response",
-                "sessionId": session_id_str,
-                "success": false,
-                "error": "missing path, kind, or fileName",
-            })],
+            &SessionAttachmentPrepareResponse {
+                kind: "session/attachment-prepare_response".to_string(),
+                session_id: session_id_str,
+                success: false,
+                attachment: None,
+                code: None,
+                error: Some("missing path, kind, or fileName".to_string()),
+            },
         );
     }
     let req = PrepareAttachmentRequest {
@@ -265,14 +309,16 @@ pub(crate) async fn handle_session_attachment_prepare(
     };
     let res = tokio::task::spawn_blocking(move || store.prepare_attachment(&req)).await;
     match res {
-        Ok(Ok(attachment)) => session_control_ok(
+        Ok(Ok(attachment)) => wire_response(
             headers,
-            &[json!({
-                "type": "session/attachment-prepare_response",
-                "sessionId": session_id_str,
-                "success": true,
-                "attachment": attachment,
-            })],
+            &SessionAttachmentPrepareResponse {
+                kind: "session/attachment-prepare_response".to_string(),
+                session_id: session_id_str,
+                success: true,
+                attachment: Some(attachment),
+                code: None,
+                error: None,
+            },
         ),
         Ok(Err(err)) => session_control_ok(
             headers,
@@ -282,14 +328,16 @@ pub(crate) async fn handle_session_attachment_prepare(
                 &err,
             )],
         ),
-        Err(err) => session_control_ok(
+        Err(err) => wire_response(
             headers,
-            &[json!({
-                "type": "session/attachment-prepare_response",
-                "sessionId": session_id_str,
-                "success": false,
-                "error": err.to_string(),
-            })],
+            &SessionAttachmentPrepareResponse {
+                kind: "session/attachment-prepare_response".to_string(),
+                session_id: session_id_str,
+                success: false,
+                attachment: None,
+                code: None,
+                error: Some(err.to_string()),
+            },
         ),
     }
 }
@@ -309,14 +357,18 @@ pub(crate) async fn handle_session_file_send_local(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
     let Some(store) = st.service.session_attachments() else {
-        return session_control_ok(
+        return wire_response(
             headers,
-            &[json!({
-                "type": "session/file-send-local_response",
-                "sessionId": session_id_str,
-                "success": false,
-                "error": "session attachment store unavailable",
-            })],
+            &SessionFileSendLocalResponse {
+                kind: "session/file-send-local_response".to_string(),
+                session_id: session_id_str,
+                workspace_id: ws_opt,
+                success: false,
+                files: None,
+                code: None,
+                error: Some("session attachment store unavailable".to_string()),
+                message: None,
+            },
         );
     };
     let paths: Vec<PathBuf> = payload
@@ -332,14 +384,18 @@ pub(crate) async fn handle_session_file_send_local(
         })
         .unwrap_or_default();
     if paths.is_empty() {
-        return session_control_ok(
+        return wire_response(
             headers,
-            &[json!({
-                "type": "session/file-send-local_response",
-                "sessionId": session_id_str,
-                "success": false,
-                "error": "missing paths",
-            })],
+            &SessionFileSendLocalResponse {
+                kind: "session/file-send-local_response".to_string(),
+                session_id: session_id_str,
+                workspace_id: ws_opt,
+                success: false,
+                files: None,
+                code: None,
+                error: Some("missing paths".to_string()),
+                message: None,
+            },
         );
     }
     let req = SendLocalFilesRequest {
@@ -349,20 +405,19 @@ pub(crate) async fn handle_session_file_send_local(
     };
     let res = tokio::task::spawn_blocking(move || store.send_local_files(&req)).await;
     match res {
-        Ok(Ok(files)) => {
-            let mut resp = serde_json::Map::new();
-            resp.insert(
-                "type".to_string(),
-                json!("session/file-send-local_response"),
-            );
-            resp.insert("sessionId".to_string(), json!(session_id_str));
-            if let Some(ws) = ws_opt {
-                resp.insert("workspaceId".to_string(), json!(ws));
-            }
-            resp.insert("success".to_string(), json!(true));
-            resp.insert("files".to_string(), json!(files));
-            session_control_ok(headers, &[Value::Object(resp)])
-        }
+        Ok(Ok(files)) => wire_response(
+            headers,
+            &SessionFileSendLocalResponse {
+                kind: "session/file-send-local_response".to_string(),
+                session_id: session_id_str,
+                workspace_id: ws_opt,
+                success: true,
+                files: Some(files),
+                code: None,
+                error: None,
+                message: None,
+            },
+        ),
         Ok(Err(err)) => session_control_ok(
             headers,
             &[crate::error_map::session_control_err_envelope(
@@ -371,14 +426,18 @@ pub(crate) async fn handle_session_file_send_local(
                 &err,
             )],
         ),
-        Err(err) => session_control_ok(
+        Err(err) => wire_response(
             headers,
-            &[json!({
-                "type": "session/file-send-local_response",
-                "sessionId": session_id_str,
-                "success": false,
-                "error": err.to_string(),
-            })],
+            &SessionFileSendLocalResponse {
+                kind: "session/file-send-local_response".to_string(),
+                session_id: session_id_str,
+                workspace_id: ws_opt,
+                success: false,
+                files: None,
+                code: None,
+                error: Some(err.to_string()),
+                message: None,
+            },
         ),
     }
 }
