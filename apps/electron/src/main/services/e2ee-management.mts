@@ -38,6 +38,7 @@ import { E2eeStagingCapacityError } from './e2ee-cloud-client.mjs'
 export type DesktopE2eeManagementCommand =
   | { type: 'rotate' }
   | { type: 'revoke'; target: string; confirmedRecoveryOnly?: boolean }
+  | { type: 'revokeAndRotate'; target: string }
   | { type: 'removeMember'; membershipId: string }
   | { type: 'setRole'; membershipId: string; role: 'admin' | 'member' | 'guest' }
   | { type: 'transferOwner'; membershipId: string }
@@ -274,7 +275,7 @@ export const makeDesktopE2eeManagement = Effect.fnUntraced(function* (input: {
   const publisher = Context.get(services, EpochPublisher),
     control = Context.get(services, WorkspaceControl)
   const journal = Context.get(services, LedgerSubmission)
-  const finishRotation = Effect.fnUntraced(function* (start: boolean) {
+  const finishRotation = Effect.fnUntraced(function* (start: boolean, revoking?: Bytes.DeviceId) {
     // Reception can repair a previously committed candidate before installation/ACK retry.
     yield* refreshIfNeeded
     if (start) {
@@ -293,7 +294,11 @@ export const makeDesktopE2eeManagement = Effect.fnUntraced(function* (input: {
       yield* invalidateTurnSync
       yield* Effect.result(input.ports.receive())
     }
-    let result = yield* start ? publisher.publish() : publisher.resume()
+    let result = yield* start
+      ? revoking
+        ? publisher.publishRevokingDevice(revoking)
+        : publisher.publish()
+      : publisher.resume()
     if (!result) return null
     yield* refreshIfNeeded
     // A lost CAS leaves this device's staged envelope group behind. Core deletes it
@@ -312,10 +317,22 @@ export const makeDesktopE2eeManagement = Effect.fnUntraced(function* (input: {
       if (
         parsed.body.type === 'ordinary' &&
         (parsed.body.operation.type === 'publishEpoch' ||
-          parsed.body.operation.type === 'removeMemberAndPublishEpoch')
+          parsed.body.operation.type === 'removeMemberAndPublishEpoch' ||
+          parsed.body.operation.type === 'revokeDeviceAndPublishEpoch')
       ) {
+        const operation = parsed.body.operation
         const outcome = yield* finishRotation(false)
-        if (command.type === 'rotate' || outcome === 'Conflict') return outcome
+        if (
+          command.type === 'rotate' ||
+          outcome === 'Conflict' ||
+          (command.type === 'revokeAndRotate' &&
+            operation.type === 'revokeDeviceAndPublishEpoch' &&
+            deviceByTransportKey(
+              (yield* input.verified.current()).inspectState(),
+              command.target
+            ) === undefined)
+        )
+          return outcome
       } else {
         const result = yield* control.resume()
         if (result) {
@@ -359,6 +376,17 @@ export const makeDesktopE2eeManagement = Effect.fnUntraced(function* (input: {
       const current = yield* input.verified.current()
       if (!current.inspectState().epoch.rotationRequired) return 'Committed'
       return yield* finishRotation(true)
+    }
+    if (command.type === 'revokeAndRotate') {
+      yield* Effect.fromResult(
+        Bytes.signingPublicKey(new Uint8Array(Buffer.from(command.target, 'hex')))
+      )
+      const entry = deviceByTransportKey(
+        (yield* input.verified.current()).inspectState(),
+        command.target
+      )
+      if (!entry) return 'Committed'
+      return yield* finishRotation(true, entry.deviceId)
     }
     // Only rotate recovers an uncommitted candidate. Every independent command
     // still reconciles a pending CAS above using its exact signed original.

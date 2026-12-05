@@ -10,11 +10,11 @@ import {
   hashRecordBytes,
   type LedgerView,
 } from '../ledger';
-import { deviceHasTransportKey, deviceTransportKey, internalViewState } from '../ledger/replay';
+import { internalViewState } from '../ledger/replay';
 import {
   authenticateEpochEnvelope,
   authenticateEpochEnvelopeSignature,
-  claimedEnvelopeSender,
+  envelopeSenderSigningKey,
 } from './envelope';
 import * as Bytes from '../foundation/bytes';
 
@@ -25,7 +25,7 @@ export interface EpochStagedGroupKey {
   readonly commitment: string;
   readonly recordHash: string;
 }
-/** One rotation's staged envelope group: its key plus the signed record and one envelope frame per recipient. */
+/** One rotation's staged envelope group: its key plus the signed record (tag 7, 8, 11 or 12) and one envelope frame per recipient deviceId. */
 export interface EpochStagedGroup extends EpochStagedGroupKey {
   readonly record: Uint8Array;
   readonly envelopes: readonly { readonly recipient: string; readonly frame: Uint8Array }[];
@@ -128,31 +128,26 @@ export function authenticateEpochStagedGroup(
       record.body.type !== 'ordinary'
     )
       return yield* Result.fail(fail('uncommitted'));
-    const signer = record.body.signer;
-    let sender = Result.getOrUndefined(deviceTransportKey(view, signer));
-    if (!sender) {
-      const claimed = claimedEnvelopeSender(group.envelopes[0]!.frame);
-      if (!claimed || !Result.getOrElse(deviceHasTransportKey(view, signer, claimed), () => false))
-        return yield* Result.fail(fail('invalid-group'));
-      sender = claimed;
-    }
+    const sender = record.body.signer;
+    const senderKey = envelopeSenderSigningKey(view, sender);
+    if (!senderKey) return yield* Result.fail(fail('invalid-group'));
     for (const row of group.envelopes) {
       const context = {
         genesis: view.genesis,
         epoch: yield* Bytes.epochNumber(group.epoch),
         sender,
-        recipient: yield* Bytes.signingPublicKey(fromHex(row.recipient)),
+        recipient: yield* Bytes.deviceId(fromHex(row.recipient)),
       };
       // Later revocation of an unrelated recipient cannot block an eligible
       // receiver's recovery. Its own current eligibility is checked before open.
       yield* complete
         ? authenticateEpochEnvelope(view, context, row.frame)
-        : authenticateEpochEnvelopeSignature(context, row.frame);
+        : authenticateEpochEnvelopeSignature(context, senderKey, row.frame);
     }
     if (complete) {
       const state = internalViewState(view);
       if (!state) return yield* Result.fail(fail('incomplete'));
-      const targets = [...HashMap.keys(state.devices)].sort();
+      const targets = [...HashMap.keys(state.activeDeviceIds)].sort();
       if (
         targets.length !== group.envelopes.length ||
         targets.some((key, i) => key !== group.envelopes[i]!.recipient)

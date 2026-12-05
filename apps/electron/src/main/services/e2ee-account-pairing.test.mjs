@@ -7,6 +7,7 @@ import {
   Bytes,
   decodePairingRequest,
   deriveDeviceKeySet,
+  deviceIdOf,
   encodeCbor,
   evidenceKeyBundle,
   hashRecordBytes,
@@ -932,7 +933,11 @@ void test('an admission the ledger settled differently is retired and signed onc
   )
   // Only the committed admission's device, under that admission's id.
   assert.deepEqual(a.log.delivered, [
-    { workspaceId: 'w1', device: hex(DEVICE_0), requestId: 'admit-w1-2' }
+    {
+      workspaceId: 'w1',
+      device: hex(deviceIdOf(Result.getOrThrow(evidenceKeyBundle(EVIDENCE[0])))),
+      requestId: 'admit-w1-2'
+    }
   ])
 })
 

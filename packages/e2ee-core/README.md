@@ -185,8 +185,9 @@ envelope through the mailbox. The new device runs `KeyReceiver.fetchAndInstall`.
 `sealDocument` / `openDocument`. See [workflows](docs/workflows.md#documents).
 
 **How do I rotate the key or remove a member?** `EpochPublisher.publish()` /
-`publishRemoving(membershipId)`. Removal and rotation are one signed record, so
-there is no window where a removed member can read new content. An unknown CAS
+`publishRemoving(membershipId)`, or `publishRevokingDevice(deviceId)` for another device
+of your own membership. Removal and rotation are one signed record, so
+there is no window where a removed member or device can read new content. An unknown CAS
 resumes a matching retained submission instead of staging again
 ([pending publication recovery](../../.agents/notes/implemented/bug-fix/2026-10-28-e2ee-pending-publication-recovery.md)).
 

@@ -123,6 +123,7 @@ interface PersonalPairing {
     {
       pairingSessionId: string
       signingPublicKey: string
+      deviceId: string
       encryptionPublicKey: string
       credentialHash: string
       protection: 'os-keystore' | 'web-crypto'
@@ -785,6 +786,8 @@ export function makeDesktopPersonalPairing(input: {
     return {
       pairingSessionId: request.pairingSessionId,
       signingPublicKey: request.signingPublicKey,
+      /** The verified request's deviceId; key delivery names the device by it. */
+      deviceId: request.deviceId,
       encryptionPublicKey: request.encryptionPublicKey,
       credentialHash: request.credentialHash,
       protection: request.protection

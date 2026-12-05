@@ -6935,6 +6935,8 @@
   "e2ee.security.revokeConfirmTitle": "Revoke device access?",
   "e2ee.security.revokeConfirmBody": "This device will lose access and must be approved again to rejoin.",
   "e2ee.security.revokeSelfWarning": "Revoking this device locks you out immediately.",
+  "e2ee.security.revokeAndRotate": "Revoke and update key",
+  "e2ee.security.revokeAndRotateHint": "Revoke this device and replace the workspace key in one signed step, so it cannot read anything new. Your other devices, including this one, receive the new key.",
   "e2ee.security.error.restart.title": "Restart Lody",
   "e2ee.security.error.restart.body": "Encryption is still closing. Restart Lody, then refresh keys.",
   "e2ee.security.error.localRecovery.title": "Encrypted data on this device needs recovery",

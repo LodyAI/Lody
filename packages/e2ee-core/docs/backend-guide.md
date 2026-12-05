@@ -126,9 +126,10 @@ Immutable storage for a rotation's complete envelope group, keyed by
 `EpochStagedGroupKeyDto` and their `decode…`/`encode…` helpers.
 
 - **Stage**: the principal must be the record's signing device named by the
-  group. Optional tier: verify the principal's signature over
-  `epochStagingRequestSigningBytes({ operation: 'stage', workspaceId, group })`,
-  where `workspaceId` is your own workspace identifier, and run
+  group. Optional tier: check the principal's v2 device signature with
+  `verifyEpochStagingRequest({ principal, request: { operation: 'stage', workspaceId, group }, proof })`
+  (P-384 over `epochStagingRequestSigningBytes`, signer named by deviceId), where
+  `workspaceId` is your own workspace identifier, and run
   `checkEpochStageRequest({ genesis, principal, group })`. Store the group if
   absent. A retry must match every byte, otherwise refuse. Clients verify a
   staged group with `authenticateEpochStagedGroup` before using it.

@@ -2724,12 +2724,12 @@ describe('retained verified state', () => {
         epochHpkeAad({
           genesis: live.genesis,
           epoch: ok(Bytes.epochNumber(1)),
-          sender: sender.publicKey,
-          recipient: f.owner.publicKey,
+          sender: sender.deviceId,
+          recipient: f.owner.deviceId,
         })
       );
       const unsigned = new Uint8Array([...aad, ...new Uint8Array(HPKE_ENC_BYTES + HPKE_CT_BYTES)]);
-      const signature = sender.signBytes(new Uint8Array([...domain('epoch-env/v2'), ...unsigned]));
+      const signature = sender.device(domain('epoch-env/v3'), unsigned);
       return new Uint8Array([...unsigned, ...signature]);
     };
     const group = (sender: TestDevice): EpochKeys.EpochStagedGroup => ({
@@ -2738,11 +2738,11 @@ describe('retained verified state', () => {
       commitment: keyId(filled(61)),
       recordHash: hex(Ledger.hashRecordBytes(record)),
       record,
-      envelopes: [{ recipient: keyId(f.owner.raw), frame: frame(sender) }],
+      envelopes: [{ recipient: keyId(f.owner.deviceId.toBytes()), frame: frame(sender) }],
     });
     for (const view of [live, restarted]) {
       const authenticated = ok(EpochKeys.authenticateEpochStagedGroup(view, group(f.phone)));
-      expect(keyId(authenticated.sender.toBytes())).toBe(keyId(f.phone.raw));
+      expect(keyId(authenticated.sender.toBytes())).toBe(keyId(f.phone.deviceId.toBytes()));
       expect(code(EpochKeys.authenticateEpochStagedGroup(view, group(f.owner)))).not.toBe(
         'accepted'
       );
@@ -2759,7 +2759,7 @@ describe('retained verified state', () => {
     const context = (recipient: TestDevice): EpochKeys.InstallationContext => ({
       genesis: hex(live.genesis),
       epoch: 1,
-      recipient: keyId(recipient.raw),
+      recipient: keyId(recipient.deviceId.toBytes()),
       commitment: keyId(filled(61)),
       revision: 0,
       source: { _tag: 'LocalPublication', recordHash: hex(Ledger.hashRecordBytes(record)) },

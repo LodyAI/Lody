@@ -31,6 +31,8 @@ import {
   type LedgerView,
 } from '../ledger';
 import { internalViewState } from '../ledger/replay';
+import { activeDevice } from '../ledger/policy';
+import type { Operation } from '../ledger/records';
 import { prepareLedgerRecord, signLedgerRecord } from '../ledger/signing';
 import { VerifiedLedger, type VerifiedLedgerError } from '../ledger/verified-ledger';
 import { makeAdmissionGate, own, ownIdentity } from '../lifecycle';
@@ -138,6 +140,22 @@ const MAX_ENVELOPES = MAX_CANDIDATE_ENVELOPES_BYTES;
 const purpose = new TextEncoder().encode('lody-e2ee/local-epoch-candidate/v1\0');
 const HEADER = purpose.length + 32 * 6 + 4 * 3;
 const publication = isEpochPublication;
+/** What a rotation also removes: a membership (tag 8) or another device of the signer's own membership (tag 12). */
+type Target =
+  | { readonly kind: 'member'; readonly id: Bytes.MembershipId }
+  | { readonly kind: 'device'; readonly id: Bytes.DeviceId };
+const matchesOperation = (
+  operation: Operation,
+  target: Target | undefined,
+  baseEpoch: number | undefined
+) =>
+  baseEpoch !== undefined
+    ? operation.type === 'abandonEpoch' && operation.baseEpoch === baseEpoch
+    : target?.kind === 'member'
+      ? operation.type === 'removeMemberAndPublishEpoch' && operation.membershipId.equals(target.id)
+      : target?.kind === 'device'
+        ? operation.type === 'revokeDeviceAndPublishEpoch' && operation.target.equals(target.id)
+        : operation.type === 'publishEpoch';
 const fromHex = (hex: string) => Uint8Array.from(hex.match(/../g) ?? [], (x) => parseInt(x, 16));
 const same = (a: EpochCandidateRow, b: EpochCandidateRow) =>
   a.id === b.id &&
@@ -164,7 +182,10 @@ const same = (a: EpochCandidateRow, b: EpochCandidateRow) =>
  * rotation after a crash instead of generating another key.
  *
  * Only an owner or admin personal device may rotate; only an owner may remove a
- * member (`publishRemoving`). Results stay until `acknowledge`.
+ * member (`publishRemoving`). `publishRevokingDevice` revokes another device of
+ * the signer's own membership in the same record (tag 12); its envelopes go to
+ * the devices left after that revocation, the publisher included. Results stay
+ * until `acknowledge`.
  *
  * @category Workflows
  */
@@ -176,6 +197,13 @@ export class EpochPublisher extends Context.Service<
     /** Remove `membership`'s devices and publish the next epoch in one signed record. */
     publishRemoving(
       membership: Bytes.MembershipId
+    ): Effect.Effect<EpochPublishResult, EpochPublishFailure>;
+    /**
+     * Revoke `device`, another active device of this device's own membership, and
+     * publish the next epoch in one signed record (formats-v1 §4.6, tag 12).
+     */
+    publishRevokingDevice(
+      device: Bytes.DeviceId
     ): Effect.Effect<EpochPublishResult, EpochPublishFailure>;
     /** Owner-only recovery from a held, non-abandoned base key; requires declared capability 2. */
     publishAbandoning(baseEpoch: number): Effect.Effect<EpochPublishResult, EpochPublishFailure>;
@@ -224,7 +252,7 @@ export class EpochPublisher extends Context.Service<
         yield* gate.guard;
         return view;
       });
-      const manager = (view: LedgerView, removing?: Bytes.MembershipId) => {
+      const manager = (view: LedgerView, target?: Target) => {
         const state = internalViewState(view);
         if (!state) return Effect.fail(fail('unauthorized'));
         const device = Option.getOrUndefined(HashMap.get(state.devices, publisher)),
@@ -238,12 +266,21 @@ export class EpochPublisher extends Context.Service<
         )
           return Effect.fail(fail('unauthorized'));
         if (
-          removing &&
+          target?.kind === 'member' &&
           (member.role !== 'owner' ||
-            removing.equals(state.owner) ||
-            !HashMap.has(state.members, keyId(removing.toBytes())))
+            target.id.equals(state.owner) ||
+            !HashMap.has(state.members, keyId(target.id.toBytes())))
         )
           return Effect.fail(fail('unauthorized'));
+        if (target?.kind === 'device') {
+          const revoked = activeDevice(state, keyId(target.id.toBytes()));
+          if (
+            !revoked ||
+            target.id.equals(deviceId) ||
+            !revoked.membershipId.equals(device.membershipId)
+          )
+            return Effect.fail(fail('unauthorized'));
+        }
         return Effect.void;
       };
       const validate = (row: EpochCandidateRow): EpochCandidateRow => {
@@ -603,7 +640,7 @@ export class EpochPublisher extends Context.Service<
 
       const generate = Effect.fnUntraced(function* (
         view: LedgerView,
-        target: Bytes.MembershipId | undefined,
+        target: Target | undefined,
         previous: Bytes.EpochKey,
         key: Bytes.EpochKey,
         baseEpoch?: number
@@ -648,7 +685,13 @@ export class EpochPublisher extends Context.Service<
             baseEpoch !== undefined
               ? [11, epoch, commitment.toBytes(), baseEpoch, packet]
               : target
-                ? [8, target.toBytes(), epoch, commitment.toBytes(), packet]
+                ? [
+                    target.kind === 'member' ? 8 : 12,
+                    target.id.toBytes(),
+                    epoch,
+                    commitment.toBytes(),
+                    packet,
+                  ]
                 : [7, epoch, commitment.toBytes(), packet],
           ])
         );
@@ -661,7 +704,7 @@ export class EpochPublisher extends Context.Service<
         if (!proposedState) return yield* fail('corrupt');
         const candidate = verifiedEpochCandidate(view, record, proposed);
         const envelopes: { recipient: string; frame: Uint8Array }[] = [];
-        for (const recipient of [...HashMap.keys(proposedState.devices)].sort((a, b) =>
+        for (const recipient of [...HashMap.keys(proposedState.activeDeviceIds)].sort((a, b) =>
           a.localeCompare(b)
         )) {
           envelopes.push({
@@ -670,11 +713,11 @@ export class EpochPublisher extends Context.Service<
               context: {
                 genesis: anchor,
                 epoch,
-                sender: publicKey,
-                recipient: yield* Effect.fromResult(Bytes.signingPublicKey(fromHex(recipient))),
+                sender: deviceId,
+                recipient: yield* Effect.fromResult(Bytes.deviceId(fromHex(recipient))),
               },
               key,
-              signer,
+              signer: ledgerSigner,
               ledger: current,
               candidate,
             }),
@@ -738,26 +781,26 @@ export class EpochPublisher extends Context.Service<
         yield* submit(submission.acknowledge(done));
       });
 
-      const publish = Effect.fnUntraced(function* (
-        removing?: Bytes.MembershipId,
-        baseEpoch?: number
-      ) {
-        const target = removing
-          ? yield* Effect.fromResult(Bytes.membershipId(removing.toBytes()))
-          : undefined;
+      const publish = Effect.fnUntraced(function* (removing?: Target, baseEpoch?: number) {
+        const target: Target | undefined =
+          removing?.kind === 'member'
+            ? {
+                kind: 'member',
+                id: yield* Effect.fromResult(Bytes.membershipId(removing.id.toBytes())),
+              }
+            : removing?.kind === 'device'
+              ? {
+                  kind: 'device',
+                  id: yield* Effect.fromResult(Bytes.deviceId(removing.id.toBytes())),
+                }
+              : undefined;
         let view = yield* current();
         const existing = yield* loadActive();
         if (existing) {
           const decoded = yield* Effect.fromResult(decodeRecord(existing.record));
           const matches =
             decoded.body.type === 'ordinary' &&
-            (baseEpoch !== undefined
-              ? decoded.body.operation.type === 'abandonEpoch' &&
-                decoded.body.operation.baseEpoch === baseEpoch
-              : target
-                ? decoded.body.operation.type === 'removeMemberAndPublishEpoch' &&
-                  decoded.body.operation.membershipId.equals(target)
-                : decoded.body.operation.type === 'publishEpoch');
+            matchesOperation(decoded.body.operation, target, baseEpoch);
           if (!matches) {
             if (!(yield* discardUnsubmittedDraft(existing))) return yield* fail('busy');
           } else {
@@ -782,15 +825,7 @@ export class EpochPublisher extends Context.Service<
           if (decoded.body.type !== 'ordinary' || !publication(decoded.body.operation))
             return yield* fail('busy');
           const operation = decoded.body.operation;
-          if (
-            baseEpoch !== undefined
-              ? operation.type !== 'abandonEpoch' || operation.baseEpoch !== baseEpoch
-              : target
-                ? operation.type !== 'removeMemberAndPublishEpoch' ||
-                  !operation.membershipId.equals(target)
-                : operation.type !== 'publishEpoch'
-          )
-            return yield* fail('busy');
+          if (!matchesOperation(operation, target, baseEpoch)) return yield* fail('busy');
           const recovered = yield* recoverMissing();
           return recovered ?? (yield* fail('candidate-missing'));
         }
@@ -933,7 +968,12 @@ export class EpochPublisher extends Context.Service<
         }),
         publishRemoving: Effect.fn('@lody/e2ee-core/EpochPublisher.publishRemoving')(
           function* (membership) {
-            return yield* lease(publish(membership));
+            return yield* lease(publish({ kind: 'member', id: membership }));
+          }
+        ),
+        publishRevokingDevice: Effect.fn('@lody/e2ee-core/EpochPublisher.publishRevokingDevice')(
+          function* (device) {
+            return yield* lease(publish({ kind: 'device', id: device }));
           }
         ),
         publishAbandoning: Effect.fn('@lody/e2ee-core/EpochPublisher.publishAbandoning')(

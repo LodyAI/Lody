@@ -800,9 +800,9 @@ describe('recovery admission during an undelivered epoch', () => {
           envelopes.set(
             0,
             yield* prepareEpochEnvelope({
-              context: { ...f.context, recipient: identity.publicKey },
+              context: { ...f.context, recipient: ok(Bytes.deviceId(identity.deviceId)) },
               key: keys[0]!,
-              signer: f.owner.signer,
+              signer: f.owner.ledgerSigner,
               ledger: () => Effect.sync(view),
             })
           );
@@ -836,10 +836,10 @@ describe('recovery admission during an undelivered epoch', () => {
                 context: {
                   ...f.context,
                   epoch: ok(Bytes.epochNumber(1)),
-                  recipient: identity.publicKey,
+                  recipient: ok(Bytes.deviceId(identity.deviceId)),
                 },
                 key: keys[1]!,
-                signer: f.owner.signer,
+                signer: f.owner.ledgerSigner,
                 ledger: () => Effect.sync(view),
               });
               if (mode === 'corrupt') frame[frame.length - 1] ^= 1;
@@ -897,9 +897,7 @@ describe('recovery admission during an undelivered epoch', () => {
                 : Effect.sync(() => {
                     credential.fill(0);
                     const frame = envelopes.get(epoch);
-                    return frame
-                      ? { sender: f.owner.publicKey, frame }
-                      : { pending: true as const };
+                    return frame ? { sender: f.owner.deviceId, frame } : { pending: true as const };
                   }),
             installed: {
               saveAndReload: (epoch, key) =>
@@ -956,9 +954,9 @@ describe('recovery admission during an undelivered epoch', () => {
               envelopes.set(
                 0,
                 yield* prepareEpochEnvelope({
-                  context: { ...f.context, recipient: identity.publicKey },
+                  context: { ...f.context, recipient: ok(Bytes.deviceId(identity.deviceId)) },
                   key: f.secret,
-                  signer: f.owner.signer,
+                  signer: f.owner.ledgerSigner,
                   ledger: () => Effect.sync(view),
                 })
               );
@@ -1094,10 +1092,10 @@ describe('recovery admission during an undelivered epoch', () => {
                 const frame = yield* prepareEpochEnvelope({
                   context: { ...f.context, epoch: ok(Bytes.epochNumber(epoch)), recipient },
                   key: f.secret,
-                  signer: f.owner.signer,
+                  signer: f.owner.ledgerSigner,
                   ledger: () => Effect.sync(view),
                 });
-                return { sender: f.owner.publicKey, frame };
+                return { sender: f.owner.deviceId, frame };
               }),
             installed: {
               saveAndReload: (epoch, key) =>

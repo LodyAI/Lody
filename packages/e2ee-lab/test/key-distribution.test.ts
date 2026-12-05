@@ -124,7 +124,7 @@ describe('Lab finite key rounds using public HPKE/SQLite/HTTP owners', () => {
       const slot = {
         genesis: Buffer.from(genesis.genesis.toBytes()).toString('hex'),
         epoch: 0,
-        recipient: Buffer.from(recovery.publicKey.toBytes()).toString('hex'),
+        recipient: Buffer.from(recovery.deviceId.toBytes()).toString('hex'),
       };
       await Effect.runPromise(
         Effect.scoped(

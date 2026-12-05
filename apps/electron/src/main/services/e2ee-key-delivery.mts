@@ -52,7 +52,7 @@ const KEY_DELIVERY_NOT_INGESTED = 'e2ee_admission_not_ingested'
 const KEY_DELIVERY_INTERRUPTED = 'e2ee_key_delivery_interrupted'
 export type MemberKeyDelivery = {
   state: 'pending' | 'delivering' | 'delivered' | 'failed'
-  /** Signing key from the verified KeyPackage; '' if it could not be decoded. */
+  /** deviceId hex from the verified KeyPackage; '' if it could not be decoded. */
   device: string
   code?: string
   attempts: number

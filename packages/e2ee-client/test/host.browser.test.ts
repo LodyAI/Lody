@@ -216,7 +216,7 @@ it.each(['chromium', 'webkit'] as const)(
       expect(sealed.ok, JSON.stringify(sealed)).toBe(true);
       expect((await call(page, 'openBody')).value).toEqual([72, 105]);
       expect((await call(page, 'events')).value).toContain('installation-report');
-      expect(record(await call(page, 'receipt')).recipient).toBe(record(prepared).signingPublicKey);
+      expect(record(await call(page, 'receipt')).transport).toBe(record(prepared).signingPublicKey);
       expect((await call(page, 'addMachine')).ok).toBe(true);
       expect((await call(page, 'refresh')).ok).toBe(true);
       const rpc = await call(page, 'rpc');

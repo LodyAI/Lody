@@ -55,7 +55,7 @@ Loro / Durable Streams 直接提供这些能力：`@lody/e2ee-core/adapters/loro
 
 一次换代完整信封组的不可变存储，键为 `(genesis, epoch, commitment, recordHash)`。使用 DTO `EpochStagedGroupDto` / `EpochStagedGroupKeyDto` 及其 `decode…`/`encode…` 辅助函数。
 
-- **暂存**：主体必须是该组声明的记录签名设备。可选层：验证主体对 `epochStagingRequestSigningBytes({ operation: 'stage', workspaceId, group })` 的签名（`workspaceId` 为你自己的工作区标识），并执行 `checkEpochStageRequest({ genesis, principal, group })`。组不存在时保存；重试必须每个字节一致，否则拒绝。客户端使用暂存组之前，用 `authenticateEpochStagedGroup` 验证。
+- **暂存**：主体必须是该组声明的记录签名设备。可选层：用 `verifyEpochStagingRequest({ principal, request: { operation: 'stage', workspaceId, group }, proof })` 检查主体的 v2 设备签名（对 `epochStagingRequestSigningBytes` 的 P-384 签名，签名者以 deviceId 指代；`workspaceId` 为你自己的工作区标识），并执行 `checkEpochStageRequest({ genesis, principal, group })`。组不存在时保存；重试必须每个字节一致，否则拒绝。客户端使用暂存组之前，用 `authenticateEpochStagedGroup` 验证。
 - **读取**：返回已存组或空。工作区内任何人都可以读取（组是密文）。
 - **删除**：只能由记录的签名设备（即主体）发起，请求需注明一个与该组承诺不同的 `occupied` 纪元与承诺。可选层：同时要求请求签名。所有权检查与删除必须原子完成；客户端已验证占用的承诺是真实的。
 

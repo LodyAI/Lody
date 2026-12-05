@@ -63,8 +63,12 @@ Behavior: [workflows](../../../docs/workflows.md). Ports: [services](../../../do
   head change, revocation or rollback, and disposes borrowed keys via
   `acquireUseRelease` on any non-success exit.
 
-- Envelopes keep `AAD || enc1120 || ct48 || signature64` (max 2,048 bytes) and `lody-e2ee/epoch-env/v2\0` with X-Wing (`0x647A`) HPKE (`lody-e2ee/hpke-epoch/v2\0`, [decision](../../../../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.md));
-  context comes from the caller, never the frame. Check the outer signature before
-  decryption and current authority after it. Recovery devices cannot send.
+- Envelopes are epoch-env/v3 (formats-v1 §13): `AAD || enc1120 || ct48 || deviceSignature96`
+  (max 2,048 bytes), AAD naming sender and recipient by deviceId, signed with the
+  sender's P-384 key under `lody-e2ee/epoch-env/v3\0`, with X-Wing (`0x647A`) HPKE (`lody-e2ee/hpke-epoch/v2\0`, [decision](../../../../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.md));
+  context and the sender's signing key come from the caller's genuine ledger, never the frame.
+  Check the outer signature before decryption and current authority after it.
+  Recovery devices cannot send. Installation reports (`key-installed/v2`) and staging
+  requests (`epoch-staging-request/v2`) use the same deviceIds and P-384 signatures (§15).
 - Ordinary history packets keep the v1 commitment/AAD domains and epoch-zero exception; tag11 uses a distinct abandonment AAD bound to both epochs. No
   nonce override. `recoverLedgerHistory` requires a genuine view and returns the complete reachable chain or no keys, skipping abandoned epochs.

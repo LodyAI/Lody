@@ -1,12 +1,12 @@
-import { Effect, Exit, HashMap, Option, Result } from 'effect';
+import { Effect, Exit, HashMap, Result } from 'effect';
 import * as Bytes from '../foundation/bytes';
 import { bytesEqual, copyBytes } from '../foundation/cbor';
 import { concat } from '../foundation/concat';
 import { keyId } from '../foundation/identifiers';
 import { ContentError } from '../foundation/errors';
 import { disposeEpochKey } from '../foundation/epoch-key';
-import { verifySignature } from '../foundation/signature';
-import { signVerified, type DeviceSigner } from '../foundation/signing';
+import { deviceSigningInput, verifyDeviceSignature, verifyP384 } from '../crypto/p384';
+import type { DeviceKeySigner } from '../crypto/device-signer';
 import {
   isEpochPublication,
   decodeRecord,
@@ -16,7 +16,8 @@ import {
   requireLedgerContinuation,
   type LedgerView,
 } from '../ledger';
-import { deviceHasTransportKey, internalViewState } from '../ledger/replay';
+import { internalViewState } from '../ledger/replay';
+import { activeDevice, stateGet } from '../ledger/policy';
 import {
   HPKE_CT_BYTES,
   HPKE_ENC_BYTES,
@@ -28,17 +29,18 @@ import {
 import { commitEpochKey } from './history';
 
 const fail = (code: string) => Result.fail(new ContentError({ code }));
-const ENVELOPE_OVERHEAD = HPKE_ENC_BYTES + HPKE_CT_BYTES + 64;
+const SIGNATURE_BYTES = 96;
+/** Bytes after `EpochEnvAad`: `enc(1120) || ct(48) || deviceSignature(96)` (formats-v1 §13). */
+export const ENVELOPE_OVERHEAD = HPKE_ENC_BYTES + HPKE_CT_BYTES + SIGNATURE_BYTES;
 const MAX_ENVELOPE_BYTES = 2048;
-const signingBytes = (bytes: Uint8Array) =>
-  concat([new TextEncoder().encode('lody-e2ee/epoch-env/v2\0'), bytes]);
+const DOMAIN = new TextEncoder().encode('lody-e2ee/epoch-env/v3\0');
 /**
- * The sender transport key a frame's AAD claims. AAD is the canonical CBOR
- * `[genesis, epoch, sender, recipient]`, so it ends with two 34-byte
- * `0x58 0x20 || key` items. A claim only: callers must bind it to a ledger
- * device (by digest) and then authenticate the frame against the full context.
+ * The sender deviceId a frame's AAD claims. AAD is the canonical CBOR
+ * `[genesis, epoch, senderDeviceId, recipientDeviceId]`, so it ends with two
+ * 34-byte `0x58 0x20 || deviceId` items. A claim only: callers must bind it to
+ * a ledger device and then authenticate the frame against the full context.
  */
-export function claimedEnvelopeSender(frame: Uint8Array): Bytes.SigningPublicKey | undefined {
+export function claimedEnvelopeSender(frame: Uint8Array): Bytes.DeviceId | undefined {
   if (!(frame instanceof Uint8Array)) return undefined;
   const aad = frame.length - ENVELOPE_OVERHEAD;
   if (aad < 1 + 34 + 1 + 68 || frame.length > MAX_ENVELOPE_BYTES) return undefined;
@@ -49,7 +51,20 @@ export function claimedEnvelopeSender(frame: Uint8Array): Bytes.SigningPublicKey
     frame[aad - 33] !== 0x20
   )
     return undefined;
-  return Result.getOrUndefined(Bytes.signingPublicKey(frame.subarray(aad - 66, aad - 34)));
+  return Result.getOrUndefined(Bytes.deviceId(frame.subarray(aad - 66, aad - 34)));
+}
+/**
+ * The P-384 signing key the ledger admitted for `deviceId`, current or retired
+ * (replay keeps it for attribution). It verifies a frame's signature only; it
+ * grants no sender authority.
+ */
+export function envelopeSenderSigningKey(
+  view: LedgerView,
+  deviceId: Bytes.DeviceId
+): Uint8Array | undefined {
+  const state = internalViewState(view);
+  const record = state && stateGet(state.deviceHistory, keyId(deviceId.toBytes()));
+  return record && new Uint8Array(record.signingPublicKey);
 }
 /** Independently expected routing, not values decoded from the incoming frame. */
 export type EpochEnvelopeContext = EpochHpkeContext;
@@ -61,8 +76,8 @@ function ownContext(input: EpochEnvelopeContext) {
           return Object.freeze({
             genesis: yield* Bytes.genesisHash(input.genesis.toBytes()),
             epoch: yield* Bytes.epochNumber(input.epoch),
-            sender: yield* Bytes.signingPublicKey(input.sender.toBytes()),
-            recipient: yield* Bytes.signingPublicKey(input.recipient.toBytes()),
+            sender: yield* Bytes.deviceId(input.sender.toBytes()),
+            recipient: yield* Bytes.deviceId(input.recipient.toBytes()),
           });
         })
       ),
@@ -79,12 +94,8 @@ function eligibility(view: LedgerView, context: EpochEnvelopeContext) {
     if (!view.genesis.equals(context.genesis)) return yield* fail('content-context-mismatch');
     const state = internalViewState(view);
     if (!state || state.epoch.number !== context.epoch) return yield* fail('unauthorized');
-    const sender = Option.getOrUndefined(
-      HashMap.get(state.devices, keyId(context.sender.toBytes()))
-    );
-    const recipient = Option.getOrUndefined(
-      HashMap.get(state.devices, keyId(context.recipient.toBytes()))
-    );
+    const sender = activeDevice(state, keyId(context.sender.toBytes()));
+    const recipient = activeDevice(state, keyId(context.recipient.toBytes()));
     if (
       !sender ||
       sender.kind === 'recovery' ||
@@ -93,7 +104,12 @@ function eligibility(view: LedgerView, context: EpochEnvelopeContext) {
       !HashMap.has(state.members, keyId(recipient.membershipId.toBytes()))
     )
       return yield* fail('unauthorized');
-    return { aad, recipientKey: recipient.encryptionPublicKey, commitment: fact.commitment };
+    return {
+      aad,
+      recipientKey: recipient.encryptionPublicKey,
+      senderKey: sender.keyBundle.signingPublicKey,
+      commitment: fact.commitment,
+    };
   });
 }
 function recheck(before: LedgerView, after: LedgerView, context: EpochEnvelopeContext) {
@@ -106,16 +122,22 @@ function recheck(before: LedgerView, after: LedgerView, context: EpochEnvelopeCo
       latest = yield* eligibility(after, context);
     if (
       !first.recipientKey.equals(latest.recipientKey) ||
+      !bytesEqual(first.senderKey, latest.senderKey) ||
       !first.commitment.equals(latest.commitment)
     )
       return yield* fail('content-context-mismatch');
     return latest;
   });
 }
-/** Fixed outer signature and expected routing only; grants no ledger permission,
- * committed publication, decryption or key-possession evidence. */
+/**
+ * Fixed outer device signature under `senderSigningKey` and expected routing
+ * only; grants no ledger permission, committed publication, decryption or
+ * key-possession evidence. The caller takes the key from a genuine ledger
+ * ({@link envelopeSenderSigningKey}), never from the frame.
+ */
 export function authenticateEpochEnvelopeSignature(
   inputContext: EpochEnvelopeContext,
+  senderSigningKey: Uint8Array,
   input: Uint8Array
 ) {
   return Result.gen(function* () {
@@ -129,16 +151,17 @@ export function authenticateEpochEnvelopeSignature(
       return yield* fail('invalid-envelope');
     const bytes = copyBytes(input);
     yield* Result.mapError(
-      verifySignature(
-        context.sender.toBytes(),
-        signingBytes(bytes.subarray(0, -64)),
-        bytes.subarray(-64)
+      verifyDeviceSignature(
+        senderSigningKey,
+        DOMAIN,
+        bytes.subarray(0, -SIGNATURE_BYTES),
+        bytes.subarray(-SIGNATURE_BYTES)
       ),
       () => new ContentError({ code: 'bad-signature' })
     );
     return {
       enc: bytes.slice(aad.length, aad.length + HPKE_ENC_BYTES),
-      ct: bytes.slice(aad.length + HPKE_ENC_BYTES, -64),
+      ct: bytes.slice(aad.length + HPKE_ENC_BYTES, -SIGNATURE_BYTES),
     };
   });
 }
@@ -150,8 +173,8 @@ export function authenticateEpochEnvelope(
 ) {
   return Result.gen(function* () {
     const context = yield* ownContext(inputContext);
-    yield* eligibility(view, context);
-    return yield* authenticateEpochEnvelopeSignature(context, input);
+    const bound = yield* eligibility(view, context);
+    return yield* authenticateEpochEnvelopeSignature(context, bound.senderKey, input);
   });
 }
 const verifiedCandidates = new WeakMap<
@@ -172,7 +195,7 @@ export function verifiedEpochCandidate(
 export const prepareEpochEnvelope = Effect.fnUntraced(function* <E, R>(input: {
   readonly context: EpochEnvelopeContext;
   readonly key: Bytes.EpochKey;
-  readonly signer: DeviceSigner;
+  readonly signer: DeviceKeySigner;
   readonly ledger: () => Effect.Effect<LedgerView, E, R>;
   /** Original signed publication; fixed replay derives its genuine candidate poststate. */
   readonly candidate?: { readonly before: LedgerView; readonly record: Uint8Array };
@@ -196,10 +219,7 @@ export const prepareEpochEnvelope = Effect.fnUntraced(function* <E, R>(input: {
       record.body.type !== 'ordinary' ||
       !isEpochPublication(record.body.operation) ||
       record.body.operation.epoch !== context.epoch ||
-      !Result.getOrElse(
-        deviceHasTransportKey(candidate.before, record.body.signer, context.sender),
-        () => false
-      )
+      !record.body.signer.equals(context.sender)
     )
       return yield* Effect.fail(new ContentError({ code: 'unauthorized' }));
   }
@@ -239,7 +259,10 @@ export const prepareEpochEnvelope = Effect.fnUntraced(function* <E, R>(input: {
     : input.ledger;
   const before = yield* lookup();
   const bound = yield* Effect.fromResult(eligibility(before, context));
-  if (!input.signer.publicKey.equals(context.sender))
+  if (
+    !bytesEqual(input.signer.deviceId, context.sender.toBytes()) ||
+    !bytesEqual(input.signer.keyBundle.signingPublicKey, bound.senderKey)
+  )
     return yield* Effect.fail(new ContentError({ code: 'unauthorized' }));
   const commitment = yield* Effect.fromResult(
     commitEpochKey(context.genesis, context.epoch, input.key)
@@ -248,10 +271,18 @@ export const prepareEpochEnvelope = Effect.fnUntraced(function* <E, R>(input: {
     return yield* Effect.fail(new ContentError({ code: 'commitment-mismatch' }));
   const sealed = yield* sealEpochKeyHpke(bound.recipientKey, input.key, context);
   const unsigned = concat([bound.aad, sealed.enc, sealed.ct]);
-  const signature = yield* signVerified(input.signer, signingBytes(unsigned));
+  const signature = yield* input.signer.signDevice(DOMAIN, unsigned);
+  yield* verifyP384(bound.senderKey, deviceSigningInput(DOMAIN, unsigned), signature).pipe(
+    Effect.mapError(
+      (error) =>
+        new ContentError({
+          code: error._tag === 'NativeSignatureError' ? 'native-unavailable' : 'bad-signature',
+        })
+    )
+  );
   const after = yield* lookup();
   yield* Effect.fromResult(recheck(before, after, context));
-  const frame = concat([unsigned, signature.toBytes()]);
+  const frame = concat([unsigned, signature]);
   if (
     sealed.enc.byteLength !== HPKE_ENC_BYTES ||
     sealed.ct.byteLength !== HPKE_CT_BYTES ||

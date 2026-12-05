@@ -6934,6 +6934,8 @@
   "e2ee.security.revokeConfirmTitle": "撤销设备访问权限？",
   "e2ee.security.revokeConfirmBody": "此设备将失去访问权限，重新加入需再次批准。",
   "e2ee.security.revokeSelfWarning": "撤销此设备将立即退出当前访问。",
+  "e2ee.security.revokeAndRotate": "撤销并更新密钥",
+  "e2ee.security.revokeAndRotateHint": "在同一次签名操作中撤销此设备并更换工作区密钥，使它无法读取任何新内容。你的其他设备（包括当前设备）会收到新密钥。",
   "e2ee.security.error.restart.title": "需要重启 Lody",
   "e2ee.security.error.restart.body": "加密会话尚未关闭，请重启 Lody 后刷新密钥。",
   "e2ee.security.error.localRecovery.title": "这台设备上的加密数据需要恢复",

@@ -1,4 +1,4 @@
-import { deviceByTransportKey, transportKeyHex } from '@lody/e2ee-core/protocol'
+import { deviceByTransportKey, transportKeyHex, type DeviceIdHex } from '@lody/e2ee-core/protocol'
 import {
   makeLazyMachineSharingHost,
   MachineSharingError,
@@ -1282,7 +1282,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
                           .pipe(Effect.catch(() => Effect.succeed(null)))
                         if (
                           group?.envelopes.some(
-                            (row) => row.recipient === hex(device.publicKey.toBytes())
+                            (row) => row.recipient === hex(device.ledgerSigner.deviceId)
                           )
                         )
                           yield* currentReceiver.receiveStagedGroup(group)
@@ -1788,6 +1788,12 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
                 personalCounts.get(hex(entry.membershipId.toBytes())) === 1,
               machineId: entry.machineId ?? null,
               self: transportKeyHex(entry) === ownKey,
+              mayRevokeAndRotate:
+                mayRotate &&
+                entry.kind !== 'recovery' &&
+                !!self &&
+                transportKeyHex(entry) !== ownKey &&
+                entry.membershipId.equals(self.membershipId),
               mayRevoke: Result.isSuccess(
                 checkLedgerCommand(view, Result.getOrThrow(Bytes.deviceId(device.deviceId)), {
                   _tag: 'RevokeDevice',
@@ -2015,11 +2021,11 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
                   : []
               )
             }),
-          // Same selection as KeyDistributor: an admitted device of an active member.
+          // Same selection as KeyDistributor: an admitted device (deviceId hex) of an active member.
           keyDeliveryTarget: (device: string) =>
             Effect.map(verified.current(), (view) => {
               const state = view.inspectState()
-              const admitted = deviceByTransportKey(state, device)
+              const admitted = state.devices.get(device as DeviceIdHex)
               return Boolean(admitted && state.members.has(hex(admitted.membershipId.toBytes())))
             }),
           // Local half of delivery evidence: a code when this device cannot have sent the
@@ -2028,7 +2034,7 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             Effect.gen(function* () {
               const view = yield* verified.current()
               const state = view.inspectState()
-              const admitted = deviceByTransportKey(state, recipient)
+              const admitted = state.devices.get(recipient as DeviceIdHex)
               if (!admitted || !state.members.has(hex(admitted.membershipId.toBytes())))
                 return 'e2ee_admission_not_ingested'
               // KeyDistributor's sender eligibility: a non-recovery device of an active member.

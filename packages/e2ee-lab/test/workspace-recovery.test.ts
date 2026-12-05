@@ -80,11 +80,11 @@ it('uses the public facade to set up/test a real R via HTTP, then restores into 
                 }
                 const row = page.items[0];
                 if (!row) throw new Error('actual-R-envelope-required');
-                expect(recipient.equals(identity.publicKey)).toBe(true);
+                expect(
+                  Buffer.from(recipient.toBytes()).equals(Buffer.from(identity.deviceId))
+                ).toBe(true);
                 return {
-                  sender: ok(
-                    Bytes.signingPublicKey(new Uint8Array(Buffer.from(row.sender, 'hex')))
-                  ),
+                  sender: ok(Bytes.deviceId(new Uint8Array(Buffer.from(row.sender, 'hex')))),
                   frame: row.frame,
                 };
               })
@@ -363,9 +363,7 @@ it('resumes a replacement interrupted between selecting the candidate and re-poi
                       const row = page.items[0];
                       if (!row) throw new Error('actual-R-envelope-required');
                       return {
-                        sender: ok(
-                          Bytes.signingPublicKey(new Uint8Array(Buffer.from(row.sender, 'hex')))
-                        ),
+                        sender: ok(Bytes.deviceId(new Uint8Array(Buffer.from(row.sender, 'hex')))),
                         frame: row.frame,
                       };
                     })

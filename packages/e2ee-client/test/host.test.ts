@@ -5,7 +5,7 @@ import type {
 import { describe, expect, it } from 'vitest';
 import { Deferred, Effect, Exit, Fiber, Result } from 'effect';
 import { TestClock } from 'effect/testing';
-import { Bytes, signLedgerSnapshot, transportKeyHex } from '@lody/e2ee-core/protocol';
+import { Bytes, deviceIdHex, signLedgerSnapshot } from '@lody/e2ee-core/protocol';
 import { envelopeFixture } from '../../e2ee-core/test/keys/fixture';
 import { deriveXWingPublicKey } from '@lody/e2ee-core/internal';
 import { assertPersonalAdmission, verifyPersonalHistory } from '../src/admission';
@@ -218,7 +218,7 @@ it.each(['partial', 'adopt-failure', 'blocked-peer'] as const)(
           );
           const envelopes = new Map<
             number,
-            { sender: typeof f.owner.publicKey; frame: Uint8Array }
+            { sender: typeof f.owner.deviceId; frame: Uint8Array }
           >();
           const fetchEnvelope: import('@lody/e2ee-core').WorkspaceRecoveryInput['fetchCurrentEnvelope'] =
             (recipient, epoch, _identity, credential) =>
@@ -226,11 +226,11 @@ it.each(['partial', 'adopt-failure', 'blocked-peer'] as const)(
                 credential.fill(0);
                 if (!envelopes.has(epoch) && epoch === 0)
                   envelopes.set(epoch, {
-                    sender: f.owner.publicKey,
+                    sender: f.owner.deviceId,
                     frame: yield* prepareEpochEnvelope({
                       context: { ...f.context, recipient },
                       key: f.secret,
-                      signer: f.owner.signer,
+                      signer: f.owner.ledgerSigner,
                       ledger: () => Effect.sync(view),
                     }),
                   });
@@ -260,10 +260,10 @@ it.each(['partial', 'adopt-failure', 'blocked-peer'] as const)(
             submitOriginal: submit,
           });
           yield* setup.setup();
-          const recoveryKey = transportKeyHex(
+          const recoveryKey = deviceIdHex(
             [...view().inspectState().devices.values()].find(
               (device) => device.kind === 'recovery'
-            )!
+            )!.deviceId
           );
           const body = ok(
             encodeCbor([
@@ -288,15 +288,15 @@ it.each(['partial', 'adopt-failure', 'blocked-peer'] as const)(
             yield* signLedgerRecord(ok(prepareLedgerRecord(view(), body)), f.owner.ledgerSigner)
           );
           const latest = {
-            sender: f.owner.publicKey,
+            sender: f.owner.deviceId,
             frame: yield* prepareEpochEnvelope({
               context: {
                 ...f.context,
                 epoch: ok(Bytes.epochNumber(1)),
-                recipient: ok(Bytes.signingPublicKey(Buffer.from(recoveryKey, 'hex'))),
+                recipient: ok(Bytes.deviceId(Buffer.from(recoveryKey, 'hex'))),
               },
               key: next,
-              signer: f.owner.signer,
+              signer: f.owner.ledgerSigner,
               ledger: () => Effect.sync(view),
             }),
           };

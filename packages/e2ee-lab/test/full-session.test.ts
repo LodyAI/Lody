@@ -901,7 +901,7 @@ it('continues blocked repair pages, retries a lost HTTP ACK after reopen and exp
           const blocked = yield* owner.keyRound(1);
           expect(blocked.reconciliation.scheduled).toBe(0);
           expect(blocked.reconciliation.blocked).toEqual([
-            Buffer.from(f.peer.publicKey.toBytes()).toString('hex'),
+            Buffer.from(f.peer.deviceId.toBytes()).toString('hex'),
           ]);
           expect((yield* owner.deliveryResults()).items).toEqual([firstDelivery]);
           yield* owner.acknowledgeDelivery(firstDelivery.id);

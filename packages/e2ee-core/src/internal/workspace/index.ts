@@ -340,7 +340,7 @@ export const makeE2eeWorkspace = Effect.fn('E2eeWorkspace.acquire')(function* (
         const key = yield* Effect.fromResult(located),
           group = yield* staging.readGroup(key);
         if (!group) return { staged: false, installed: false } as const;
-        const self = keyId(signer.publicKey.toBytes());
+        const self = keyId(ledgerSigner.deviceId);
         if (!group.envelopes.some((row) => row.recipient === self))
           return { staged: true, installed: false } as const;
         yield* receiver.receiveStagedGroup(group);

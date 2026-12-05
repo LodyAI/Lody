@@ -7355,6 +7355,8 @@
   "e2ee.security.revokeConfirmTitle": "デバイスのアクセスを取り消しますか？",
   "e2ee.security.revokeConfirmBody": "このデバイスはアクセス権を失い、再参加には再承認が必要です。",
   "e2ee.security.revokeSelfWarning": "このデバイスを取り消すと直ちにロックアウトされます。",
+  "e2ee.security.revokeAndRotate": "取り消して鍵を更新",
+  "e2ee.security.revokeAndRotateHint": "1 回の署名操作でこのデバイスのアクセスを取り消し、ワークスペースの鍵を更新します。このデバイスは新しい内容を読めなくなります。このデバイスを含むほかのデバイスには新しい鍵が届きます。",
   "e2ee.recovery.methodSaved": "保存済み",
   "e2ee.recovery.methodVerified": "確認済み",
   "e2ee.auto.syncing.slow": "通常より時間がかかっています。再試行またはキャンセルしてください。",

@@ -185,7 +185,10 @@ _Requires `WorkspaceScope`, `DeviceIdentity`, `VerifiedLedger`,
 `LedgerSubmission`, `EpochCandidateStore`._
 
 Rotates the epoch key (`publish`), or removes a member and rotates in one
-signed record (`publishRemoving`, owner only).
+signed record (`publishRemoving`, owner only). `publishRevokingDevice(deviceId)`
+revokes another device of the signer's own membership and rotates in one tag 12
+record (owner or admin personal device); its envelopes go to the devices left
+after the revocation, the publisher included.
 
 Local candidate envelope lists use their own canonical CBOR budget: at most 4096
 envelopes and 8 MiB encoded bytes. Ledger records and endorsed snapshots keep

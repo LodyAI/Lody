@@ -7356,6 +7356,8 @@
   "e2ee.security.revokeConfirmTitle": "¿Revocar el acceso del dispositivo?",
   "e2ee.security.revokeConfirmBody": "Este dispositivo perderá acceso y deberá aprobarse de nuevo para volver.",
   "e2ee.security.revokeSelfWarning": "Revocar este dispositivo te bloqueará el acceso de inmediato.",
+  "e2ee.security.revokeAndRotate": "Revocar y actualizar clave",
+  "e2ee.security.revokeAndRotateHint": "Revoca este dispositivo y sustituye la clave del espacio de trabajo en un solo paso firmado, para que no pueda leer nada nuevo. Tus otros dispositivos, incluido este, reciben la clave nueva.",
   "e2ee.recovery.methodSaved": "Guardado",
   "e2ee.recovery.methodVerified": "Verificado",
   "e2ee.auto.syncing.slow": "Tarda más de lo habitual. Reintenta la sincronización o cancela.",

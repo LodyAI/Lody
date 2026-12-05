@@ -384,11 +384,21 @@ void test('a second personal desktop verifies its pinned snapshot, installs thro
       const firstDevice = yield* first.custody.openDevice(genesis)
       const secondDevice = yield* second.custody.openDevice(genesis)
       const firstMailbox = Context.get(
-        yield* Layer.build(referenceKeyMailbox(mailboxHost, firstDevice.publicKey)),
+        yield* Layer.build(
+          referenceKeyMailbox(
+            mailboxHost,
+            Result.getOrThrow(Bytes.deviceId(firstDevice.ledgerSigner.deviceId))
+          )
+        ),
         KeyMailbox
       )
       const secondMailbox = Context.get(
-        yield* Layer.build(referenceKeyMailbox(mailboxHost, secondDevice.publicKey)),
+        yield* Layer.build(
+          referenceKeyMailbox(
+            mailboxHost,
+            Result.getOrThrow(Bytes.deviceId(secondDevice.ledgerSigner.deviceId))
+          )
+        ),
         KeyMailbox
       )
       yield* first.host.keyRound(workspaceId, () => firstMailbox)
@@ -719,11 +729,21 @@ void test('a snapshot-joined desktop installs only the current epoch and derives
       })
       const secondSigner = yield* second.custody.openDevice(genesis)
       const firstMailbox = Context.get(
-        yield* Layer.build(referenceKeyMailbox(mailboxHost, signer.publicKey)),
+        yield* Layer.build(
+          referenceKeyMailbox(
+            mailboxHost,
+            Result.getOrThrow(Bytes.deviceId(signer.ledgerSigner.deviceId))
+          )
+        ),
         KeyMailbox
       )
       const secondMailbox = Context.get(
-        yield* Layer.build(referenceKeyMailbox(mailboxHost, secondSigner.publicKey)),
+        yield* Layer.build(
+          referenceKeyMailbox(
+            mailboxHost,
+            Result.getOrThrow(Bytes.deviceId(secondSigner.ledgerSigner.deviceId))
+          )
+        ),
         KeyMailbox
       )
       yield* first.host.keyRound(workspaceId, () => firstMailbox)
@@ -1029,17 +1049,17 @@ for (const source of ['staging', 'temporary-io'])
             context: {
               genesis,
               epoch: Result.getOrThrow(Bytes.epochNumber(1)),
-              sender: signer.publicKey,
-              recipient: signer.publicKey
+              sender: Result.getOrThrow(Bytes.deviceId(signer.ledgerSigner.deviceId)),
+              recipient: Result.getOrThrow(Bytes.deviceId(signer.ledgerSigner.deviceId))
             },
             key: next,
-            signer,
+            signer: signer.ledgerSigner,
             ledger: () => Effect.succeed(view)
           })
           group = {
             ...Result.getOrThrow(getCommittedEpochStagingKey(view, 1)),
             record,
-            envelopes: [{ recipient: hex(signer.publicKey.toBytes()), frame }]
+            envelopes: [{ recipient: hex(signer.ledgerSigner.deviceId), frame }]
           }
         } finally {
           disposeEpochKey(next)
@@ -1085,7 +1105,12 @@ for (const source of ['staging', 'temporary-io'])
           ledger: () => Effect.succeed(view)
         })
         const mailbox = Context.get(
-          yield* Layer.build(referenceKeyMailbox(mailboxHost, signer.publicKey)),
+          yield* Layer.build(
+            referenceKeyMailbox(
+              mailboxHost,
+              Result.getOrThrow(Bytes.deviceId(signer.ledgerSigner.deviceId))
+            )
+          ),
           KeyMailbox
         )
         let unavailable = true
@@ -1196,7 +1221,12 @@ for (const damaged of [false, true, 'header'])
             ledger: () => Effect.succeed(view)
           })
           const mailbox = Context.get(
-            yield* Layer.build(referenceKeyMailbox(mailboxHost, signer.publicKey)),
+            yield* Layer.build(
+              referenceKeyMailbox(
+                mailboxHost,
+                Result.getOrThrow(Bytes.deviceId(signer.ledgerSigner.deviceId))
+              )
+            ),
             KeyMailbox
           )
           const ports = () => ({
@@ -1506,7 +1536,12 @@ void test('manual rotation retains turnSync across inline push-ingested appendCa
         ledger: () => Effect.succeed(view)
       })
       const mailbox = Context.get(
-        yield* Layer.build(referenceKeyMailbox(mailboxHost, signer.publicKey)),
+        yield* Layer.build(
+          referenceKeyMailbox(
+            mailboxHost,
+            Result.getOrThrow(Bytes.deviceId(signer.ledgerSigner.deviceId))
+          )
+        ),
         KeyMailbox
       )
       const ports = () => ({
