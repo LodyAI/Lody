@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   AgentActivityRow,
   AssistantTurnFooter,
+  buildAssistantTurnConfigRows,
   MOBILE_TURN_ACTION_LEADING_INSET_PX,
   SessionChatActionContext,
 } from '../src/components/ai-gui/view';
@@ -339,5 +340,23 @@ describe('desktop live-turn duration', () => {
 
     await act(async () => root.unmount());
     container.remove();
+  });
+});
+
+describe('buildAssistantTurnConfigRows mode labels', () => {
+  it('formats kebab-case accept-edits consistently with camelCase acceptEdits', () => {
+    expect(buildAssistantTurnConfigRows(null, { modeId: 'accept-edits' })).toEqual([
+      { label: 'Mode', value: 'Accept edits' },
+    ]);
+    expect(buildAssistantTurnConfigRows(null, { modeId: 'accept-edits' })).toEqual(
+      buildAssistantTurnConfigRows(null, { modeId: 'acceptEdits' })
+    );
+    expect(buildAssistantTurnConfigRows(null, { modeId: 'default' })).toEqual([
+      { label: 'Mode', value: 'Default' },
+    ]);
+    expect(buildAssistantTurnConfigRows(null, { modeId: 'plan' })).toContainEqual({
+      label: 'Mode',
+      value: 'Plan',
+    });
   });
 });
