@@ -870,6 +870,12 @@ export const recoveryRestoreTarget = <P extends RecoveryHistoryPage>(input: {
     readonly pages: readonly P[]
     readonly view?: LedgerView
     readonly offset?: string
+    readonly fetchHistory?: (next?: {
+      readonly fromIndex?: number
+      readonly limit?: number
+      readonly cursor?: string
+      readonly checkpoint?: P['checkpoint']
+    }) => Effect.Effect<P, unknown>
     readonly recovered: readonly (readonly [number, Bytes.EpochKey])[]
   }) => Effect.Effect<void, unknown>
 }): RecoveryRestoreTarget => {
@@ -1040,6 +1046,7 @@ export const recoveryRestoreTarget = <P extends RecoveryHistoryPage>(input: {
                     pages: cachedPages,
                     view: finalState.view,
                     offset: finalState.offset,
+                    fetchHistory: input.history,
                     recovered
                   })
                 )
@@ -1124,6 +1131,12 @@ export const adoptRecoveredWorkspace = Effect.fnUntraced(function* (input: {
     readonly pages: readonly import('@lody/cloud-api').E2eeWorkspaceHistoryPage[]
     readonly view?: LedgerView
     readonly offset?: string
+    readonly fetchHistory?: (next?: {
+      readonly fromIndex?: number
+      readonly limit?: number
+      readonly cursor?: string
+      readonly checkpoint?: import('@lody/cloud-api').E2eeWorkspaceHistoryPage['checkpoint']
+    }) => Effect.Effect<import('@lody/cloud-api').E2eeWorkspaceHistoryPage, unknown>
     readonly recovered: readonly (readonly [number, Bytes.EpochKey])[]
   }
   readonly bootstrap: Pick<
@@ -1139,7 +1152,13 @@ export const adoptRecoveredWorkspace = Effect.fnUntraced(function* (input: {
   readonly host: Pick<
     Effect.Success<ReturnType<typeof import('./e2ee-runtime.mjs').makeDesktopE2eeRuntimeHost>>,
     'open' | 'ingestLedgerRecords' | 'installRecoveredKeys'
-  >
+  > &
+    Partial<
+      Pick<
+        Effect.Success<ReturnType<typeof import('./e2ee-runtime.mjs').makeDesktopE2eeRuntimeHost>>,
+        'hasVerifiedTip'
+      >
+    >
 }) {
   const { workspaceId, genesisHash, join, bootstrap, host } = input
   const existing = yield* Effect.result(bootstrap.creationFor(workspaceId))
@@ -1185,10 +1204,9 @@ export const adoptRecoveredWorkspace = Effect.fnUntraced(function* (input: {
   let current = yield* host.open(workspaceId)
   if (current.genesisHash !== genesisHash) return yield* Effect.fail({ code: 'conflict' })
   for (const page of join.pages) {
-    // A completed snapshot origin need not retain the earlier prefix. Feed only
-    // the verified suffix, retaining each original page's exact end locator.
     const end = page.startIndex + page.recordsHex.length
     if (end <= current.length) continue
+    if (page.startIndex > current.length) break
     const start = Math.max(page.startIndex, current.length)
     current = yield* host.ingestLedgerRecords(workspaceId, {
       ...page,
@@ -1196,7 +1214,53 @@ export const adoptRecoveredWorkspace = Effect.fnUntraced(function* (input: {
       recordsHex: page.recordsHex.slice(start - page.startIndex)
     })
   }
-  if (join.view && current.length < join.view.length)
-    return yield* Effect.fail({ code: 'conflict' })
+  if (join.view && current.length < join.view.length && join.fetchHistory) {
+    let cursor: string | undefined
+    let pinned: { readonly headHash: string; readonly length: number } | undefined
+    let expectedStart: number | undefined
+    while (current.length < join.view.length) {
+      const page = yield* cursor
+        ? join.fetchHistory({ cursor })
+        : join.fetchHistory({ fromIndex: current.length, limit: 129 })
+      if (!pinned) {
+        pinned = page.checkpoint
+      } else if (
+        page.checkpoint.length !== pinned.length ||
+        page.checkpoint.headHash !== pinned.headHash ||
+        (expectedStart !== undefined && page.startIndex !== expectedStart)
+      ) {
+        return yield* Effect.fail({ code: 'conflict' })
+      }
+      expectedStart = page.startIndex + page.recordsHex.length
+      if (expectedStart > current.length) {
+        if (page.startIndex > current.length) return yield* Effect.fail({ code: 'conflict' })
+        const start = Math.max(page.startIndex, current.length)
+        current = yield* host.ingestLedgerRecords(workspaceId, {
+          ...page,
+          startIndex: start,
+          recordsHex: page.recordsHex.slice(start - page.startIndex)
+        })
+      }
+      if (!page.nextCursor) break
+      if (!page.recordsHex.length || page.nextCursor === cursor)
+        return yield* Effect.fail({ code: 'conflict' })
+      cursor = page.nextCursor
+    }
+  }
+  if (join.view) {
+    if (current.length < join.view.length) return yield* Effect.fail({ code: 'conflict' })
+    if (host.hasVerifiedTip) {
+      const matched = yield* host.hasVerifiedTip(workspaceId, {
+        head: join.view.head,
+        length: join.view.length
+      })
+      if (!matched) return yield* Effect.fail({ code: 'conflict' })
+    } else if (
+      current.length === join.view.length &&
+      current.headHash !== Buffer.from(join.view.head.toBytes()).toString('hex')
+    ) {
+      return yield* Effect.fail({ code: 'conflict' })
+    }
+  }
   yield* host.installRecoveredKeys(workspaceId, join.recovered)
 })

@@ -256,7 +256,6 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
       origin?: { invitationHex: string; endorser: string };
       /** Account pairing only: the approver named by the authenticated approval. */
       endorser?: string;
-      /** Retained state approval metadata (5D-2 R recovery). */
       headHex?: string;
       length?: number;
       stateDigestHex?: string;
@@ -737,7 +736,6 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
         })
       );
     });
-  /** Persist a directly verified retained ledger state (e.g. from paged R recovery) without rereading all history pages. */
   const acceptRetainedFor = (
     p: PreparedPersonalIdentity,
     view: LedgerView,
@@ -959,7 +957,12 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
         if (dirty) yield* current();
         const verifiedTip = { head: snapshot.view.head, length: snapshot.view.length };
         const holdsVerified = (view: LedgerView) =>
-          Result.getOrElse(hasVerifiedTip(view, verifiedTip), () => false);
+          view.length >= verifiedTip.length
+            ? Result.getOrElse(hasVerifiedTip(view, verifiedTip), () => false)
+            : Result.getOrElse(
+                hasVerifiedTip(snapshot.view, { head: view.head, length: view.length }),
+                () => false
+              );
         const approval = input.ledger
           ? yield* acceptRetainedFor(
               p,
@@ -973,6 +976,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
         // InstalledEpochKeys commitment/protection/readback boundary as normal reception.
         yield* openPersonalSession({ ...p, replacing: null }, approval, {
           recovered: keys.entries(),
+          requiredTip: verifiedTip,
         }).pipe(Effect.provide(base));
         yield* progress.finish(result.partialEpochKey);
         return {

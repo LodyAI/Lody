@@ -338,6 +338,10 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
         installRecoveredKeys: (
           recovered: readonly (readonly [number, Bytes.EpochKey])[]
         ) => Effect.Effect<void, unknown>
+        hasVerifiedTip: (tip: {
+          readonly head: Bytes.RecordHash
+          readonly length: number
+        }) => Effect.Effect<boolean, unknown>
         recoveryOwner: (
           ports: DesktopWorkspaceRecoveryPorts
         ) => Effect.Effect<
@@ -2041,8 +2045,16 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
         ) {
           for (const [epoch, key] of recovered) yield* keys.saveAndReload(epoch, key)
         })
+        const hasVerifiedTipEntry = (tip: {
+          readonly head: Bytes.RecordHash
+          readonly length: number
+        }) =>
+          Effect.map(feed.current(), (state) =>
+            Result.getOrElse(hasVerifiedTip(state.view, tip), () => false)
+          )
         return {
           installRecoveredKeys,
+          hasVerifiedTip: hasVerifiedTipEntry,
           recoveryOwner,
           abandonRecovery,
           manage,
@@ -2788,6 +2800,11 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
         run(openWorkspace(workspaceId)).pipe(
           Effect.flatMap((entry) => entry.installRecoveredKeys(recovered))
         ),
+      hasVerifiedTip: (
+        workspaceId: string,
+        tip: { readonly head: Bytes.RecordHash; readonly length: number }
+      ) =>
+        run(openWorkspace(workspaceId)).pipe(Effect.flatMap((entry) => entry.hasVerifiedTip(tip))),
       /** Default-off: a recovery owner for one workspace, in the caller's Scope. */
       workspaceRecovery: (workspaceId: string, ports: DesktopWorkspaceRecoveryPorts) =>
         run(openWorkspace(workspaceId)).pipe(Effect.flatMap((entry) => entry.recoveryOwner(ports))),

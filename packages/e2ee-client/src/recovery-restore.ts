@@ -90,9 +90,7 @@ export interface VaultRestoreAnchor {
   readonly membershipId: Bytes.MembershipId;
   readonly recovery: Bytes.SigningPublicKey;
   readonly genesisRecord: Uint8Array;
-  /** Package pre-anchor checkpoint tip (`head`, `length`) for persisted paged restore. */
   readonly trustTip?: { readonly head: Bytes.RecordHash; readonly length: number };
-  /** Durable local store for persisted paged restore progress. */
   readonly local?: WorkspaceRecoveryInput['local'];
 }
 
@@ -203,6 +201,7 @@ const RecoveryLedgerMetaSchema = Schema.Struct({
   gen: Schema.Number,
   length: Schema.Number,
   head: Schema.String,
+  stateDigest: Schema.optional(Schema.String),
   chunkCount: Schema.Number,
   totalBytes: Schema.Number,
   offset: Schema.optional(Schema.String),
@@ -212,20 +211,12 @@ export interface PersistedRecoveryLedgerInput<P extends RecoveryHistoryPage, E> 
   readonly workspaceId: string;
   readonly genesis: Bytes.GenesisHash;
   readonly local: WorkspaceRecoveryInput['local'];
-  /** Optional pre-anchor / package checkpoint tip that must hold on the verified chain. */
   readonly expectedTip?: { readonly head: Bytes.RecordHash; readonly length: number };
-  /** Fetch one page: first page uses `{ fromIndex, limit }`, continuations send `{ cursor }` only. */
   readonly readPage: (
     query: { readonly fromIndex: number; readonly limit: number } | { readonly cursor: string }
   ) => Effect.Effect<P, E>;
 }
 
-/**
- * Paged recovery ledger reader with durable local progress in `RecoveryVaultLocalStore`.
- * Each verified page is exported and chunk-persisted so interrupted R restores resume from
- * the last verified length via `fromIndex`, sending only `cursor` on continuations, and
- * re-verifying the pre-anchor `expectedTip` both on resume and at completion.
- */
 export const persistedRecoveryLedgerWithOffset =
   <P extends RecoveryHistoryPage, E>(input: PersistedRecoveryLedgerInput<P, E>) =>
   () =>
@@ -260,7 +251,12 @@ export const persistedRecoveryLedgerWithOffset =
             return undefined;
           const head = Bytes.recordHash(fromHex(parsed.head));
           if (Result.isFailure(head)) return undefined;
-          return { ...parsed, headHash: head.success };
+          let stateDigestHash: Bytes.RecordHash | undefined;
+          if (typeof parsed.stateDigest === 'string') {
+            const digest = Bytes.recordHash(fromHex(parsed.stateDigest));
+            if (Result.isSuccess(digest)) stateDigestHash = digest.success;
+          }
+          return { ...parsed, headHash: head.success, stateDigestHash };
         } catch {
           return undefined;
         }
@@ -270,6 +266,7 @@ export const persistedRecoveryLedgerWithOffset =
       ): Effect.Effect<LedgerView | undefined> =>
         Effect.result(
           Effect.gen(function* () {
+            if (!parsed.stateDigestHash) return undefined;
             const chunks: Uint8Array[] = [];
             let total = 0;
             for (let i = 0; i < parsed.chunkCount; i++) {
@@ -294,6 +291,7 @@ export const persistedRecoveryLedgerWithOffset =
                 genesis: input.genesis,
                 head: parsed.headHash,
                 length: parsed.length,
+                stateDigest: parsed.stateDigestHash,
               })
             );
             if (loaded.length !== parsed.length || toHex(loaded.head.toBytes()) !== parsed.head)
@@ -364,17 +362,17 @@ export const persistedRecoveryLedgerWithOffset =
 
       const persist = (current: LedgerView): Effect.Effect<LedgerView, RecoveryVaultError> =>
         Effect.gen(function* () {
-          // Never regress the persisted anti-rollback pin while rebuilding from genesis.
           if (persistedPin && current.length < persistedPin.length) return current;
-          let target = current;
+          const target = current;
+          const storageError = () => new RecoveryVaultError({ code: 'storage' });
           for (let attempt = 0; attempt < 3; attempt++) {
             const exported = exportVerifiedState(target);
-            if (Result.isFailure(exported)) return target;
+            if (Result.isFailure(exported)) return yield* Effect.fail(storageError());
             const bytes = exported.success.bytes;
+            const stateDigestHex = toHex(exported.success.stateDigest.toBytes());
             const chunkCount = Math.ceil(bytes.byteLength / RECOVERY_LEDGER_CHUNK_BYTES);
             const gen = nextGen++;
             const headHex = toHex(target.head.toBytes());
-            let chunksOk = true;
             for (let i = 0; i < chunkCount; i++) {
               const start = i * RECOVERY_LEDGER_CHUNK_BYTES;
               const slice = bytes.slice(
@@ -384,48 +382,42 @@ export const persistedRecoveryLedgerWithOffset =
               const key = chunkKey(gen, target.length, headHex, i);
               const wrote = yield* input.local
                 .compareAndSwap(key, null, slice)
-                .pipe(Effect.catch(() => Effect.succeed('Conflict' as const)));
+                .pipe(Effect.mapError(storageError));
               if (wrote === 'Committed') continue;
-              // Allow idempotent rewrite of an identical half-written chunk.
-              const existing = yield* input.local
-                .read(key)
-                .pipe(Effect.catch(() => Effect.succeed(null)));
-              if (!existing || !sameBytes(existing, slice)) {
-                chunksOk = false;
-                break;
-              }
+              const existing = yield* input.local.read(key).pipe(Effect.mapError(storageError));
+              if (!existing || !sameBytes(existing, slice))
+                return yield* Effect.fail(storageError());
             }
-            if (!chunksOk) return target;
             const nextMeta = encodeJson({
               v: 1,
               genesis: genesisHex,
               gen,
               length: target.length,
               head: headHex,
+              stateDigest: stateDigestHex,
               chunkCount,
               totalBytes: bytes.byteLength,
               ...(lastOffset ? { offset: lastOffset } : {}),
             });
             const swapped = yield* input.local
               .compareAndSwap(metaKey, metaRaw, nextMeta)
-              .pipe(Effect.catch(() => Effect.succeed('Conflict' as const)));
+              .pipe(Effect.mapError(storageError));
             if (swapped === 'Committed') {
               metaRaw = nextMeta;
               persistedPin = { head: target.head, length: target.length };
               yield* reclaimOldChunks(gen);
               return target;
             }
-            // Meta CAS conflict: re-read winning progress and verify continuity.
-            const winningRaw = yield* input.local
-              .read(metaKey)
-              .pipe(Effect.catch(() => Effect.succeed(null)));
-            if (!winningRaw) return target;
+            const winningRaw = yield* input.local.read(metaKey).pipe(Effect.mapError(storageError));
+            if (!winningRaw) return yield* Effect.fail(storageError());
             const winningMeta = parseMeta(winningRaw);
             if (!winningMeta)
               return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
             metaRaw = winningRaw;
             nextGen = Math.max(nextGen, winningMeta.gen + 1);
             persistedPin = { head: winningMeta.headHash, length: winningMeta.length };
+            if (typeof winningMeta.offset === 'string' && winningMeta.offset.length > 0)
+              lastOffset = winningMeta.offset;
             const winningView = yield* loadViewFromMeta(winningMeta);
             if (!winningView) {
               if (target.length >= winningMeta.length) {
@@ -441,7 +433,7 @@ export const persistedRecoveryLedgerWithOffset =
                   return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
                 continue;
               }
-              return target;
+              return yield* Effect.fail(storageError());
             }
             if (winningView.length >= target.length) {
               yield* Effect.fromResult(requireLedgerContinuation(target, winningView)).pipe(
@@ -454,7 +446,7 @@ export const persistedRecoveryLedgerWithOffset =
               Effect.mapError(() => new RecoveryVaultError({ code: 'authentication' }))
             );
           }
-          return target;
+          return yield* Effect.fail(storageError());
         });
 
       let cursor: string | undefined;
@@ -520,9 +512,14 @@ export const persistedRecoveryLedgerWithOffset =
                 toHex(candidate.head.toBytes()) !== fixed.headHash)
             )
               return yield* Effect.fail(new RecoveryVaultError({ code: 'authentication' }));
-            // Verify pre-anchor expectedTip and persisted anti-rollback pin BEFORE committing.
             yield* checkRequiredTips(candidate, page.nextCursor === null);
-            view = yield* persist(candidate);
+            const persisted = yield* persist(candidate);
+            view = persisted;
+            if (persisted.length > candidate.length) {
+              cursor = undefined;
+              fixed = undefined;
+              continue;
+            }
           }
         }
         if (page.nextCursor === null) {

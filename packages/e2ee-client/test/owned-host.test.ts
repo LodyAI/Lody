@@ -824,11 +824,19 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
                 wsLayer,
                 Layer.succeed(LedgerFeedSource, {
                   readAfter: (offset) =>
-                    Effect.succeed({
-                      requestOffset: offset,
-                      nextOffset: offset,
-                      records: [],
-                      upToDate: true,
+                    Effect.sync(() => {
+                      const parts = offset.split(':');
+                      const start = offset === '-1' ? 0 : Number(parts[2] ?? '0');
+                      const slice = records.slice(start);
+                      const nextLength = start + slice.length;
+                      return {
+                        requestOffset: offset,
+                        nextOffset: `p1:${workspaceId}:${nextLength}:tail:0`,
+                        records: slice,
+                        upToDate: true,
+                        startIndex: start,
+                        checkpoint: { head: view().head, length: records.length },
+                      };
                     }),
                 }),
                 Layer.succeed(LedgerLog, {
@@ -931,7 +939,6 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
         makePersonalDeviceHost().pipe(Effect.provide(hostLayer), Scope.provide(scope))
       );
 
-      // P1-6: restoreRecovery with `input.ledger` installs directly from R's verified state without ever calling `input.pages()`.
       let pagesCalled = 0;
       const committed = await Effect.runPromise(
         host.restoreRecovery({
@@ -960,8 +967,10 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
       expect(committed.outcome).toBe('Committed');
       expect(pagesCalled).toBe(0);
 
-      // P1-2: advance the ledger by 1 more record so R's final verified head is strictly ahead of the cached approval.
-      // Re-running restoreRecovery must fail closed with conflict because the cached approval does NOT contain R's newer head.
+      const approvalRowsBefore = [...pairingOriginals.entries()]
+        .filter(([, entry]) => entry.key.purpose === 'approval')
+        .map(([k, entry]) => [k, hex(entry.value.original)]);
+
       records.push(
         await Effect.runPromise(
           signLedgerRecord(
@@ -975,7 +984,62 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
           )
         )
       );
-      const staleCached = await Effect.runPromise(
+      const sameChainRetry = await Effect.runPromise(
+        host.restoreRecovery({
+          vault,
+          local,
+          reference,
+          pages: () => Effect.die('unused'),
+          ledger: () =>
+            Effect.sync(() => ({
+              view: view(),
+              offset: `p1:${workspaceId}:${records.length}:tail:0`,
+            })),
+          fetchCurrentEnvelope: () =>
+            Effect.succeed({ sender: f.owner.deviceId, frame: rEnvelope }),
+          submitOriginalAsRecovery: (record) =>
+            Effect.succeed({ outcome: 'Committed' as const, record: new Uint8Array(record) }),
+        })
+      );
+      expect(sameChainRetry.outcome).toBe('Committed');
+      const approvalRowsAfter = [...pairingOriginals.entries()]
+        .filter(([, entry]) => entry.key.purpose === 'approval')
+        .map(([k, entry]) => [k, hex(entry.value.original)]);
+      expect(approvalRowsAfter).toEqual(approvalRowsBefore);
+
+      const forkedRecords = records.slice(0, records.length - 1);
+      const forkedBase = Result.getOrThrow(
+        verifyLedger({
+          anchor: f.context.genesis,
+          records: forkedRecords,
+          checkpoint: {
+            head: hashRecordBytes(forkedRecords.at(-1)!),
+            length: forkedRecords.length,
+          },
+        })
+      );
+      const forkedTipRecord = await Effect.runPromise(
+        signLedgerRecord(
+          Result.getOrThrow(
+            prepareLedgerCommand(forkedBase, f.owner.deviceId, {
+              _tag: 'DeclareCapabilities',
+              capabilities: [1, 2],
+            })
+          ),
+          f.owner.ledgerSigner
+        )
+      );
+      const forkedView = Result.getOrThrow(
+        verifyLedger({
+          anchor: f.context.genesis,
+          records: [...forkedRecords, forkedTipRecord],
+          checkpoint: {
+            head: hashRecordBytes(forkedTipRecord),
+            length: forkedRecords.length + 1,
+          },
+        })
+      );
+      const forkedRetry = await Effect.runPromise(
         Effect.result(
           host.restoreRecovery({
             vault,
@@ -983,10 +1047,10 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
             reference,
             pages: () => Effect.die('unused'),
             ledger: () =>
-              Effect.sync(() => ({
-                view: view(),
-                offset: `p1:${workspaceId}:${records.length}:tail:0`,
-              })),
+              Effect.succeed({
+                view: forkedView,
+                offset: `p1:${workspaceId}:${forkedView.length}:fork:0`,
+              }),
             fetchCurrentEnvelope: () =>
               Effect.succeed({ sender: f.owner.deviceId, frame: rEnvelope }),
             submitOriginalAsRecovery: (record) =>
@@ -994,9 +1058,9 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
           })
         )
       );
-      expect(Result.isFailure(staleCached)).toBe(true);
-      if (Result.isFailure(staleCached)) {
-        expect((staleCached.failure as { code?: string }).code).toBe('conflict');
+      expect(Result.isFailure(forkedRetry)).toBe(true);
+      if (Result.isFailure(forkedRetry)) {
+        expect((forkedRetry.failure as { code?: string }).code).toBe('conflict');
       }
     } finally {
       await Effect.runPromise(Scope.close(scope, Exit.void));

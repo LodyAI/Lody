@@ -132,6 +132,7 @@ export const personalLedgerControl = (input: {
           budget: {
             maxRecords: input.budget?.maxRecords ?? 1_000_000,
             maxBytes: input.budget?.maxBytes ?? 32 * 1024 * 1024,
+            maxStateBytes: input.budget?.maxStateBytes ?? 512 * 1024 * 1024,
           },
         }).pipe(Layer.provide(feedDeps))
       );

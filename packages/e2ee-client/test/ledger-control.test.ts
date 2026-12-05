@@ -547,7 +547,6 @@ describe('personalLedgerControl submission recovery', () => {
           )
         );
 
-      // Mid-round checkpoint shift on page 2 must fail with conflict.
       const shifted = await runWithSource('shifted', (offset) =>
         Effect.sync(() => {
           step++;
@@ -573,7 +572,6 @@ describe('personalLedgerControl submission recovery', () => {
       );
       expect(Result.isFailure(shifted)).toBe(true);
 
-      // Terminal page claiming upToDate before reaching pinned round length must fail with conflict.
       const truncated = await runWithSource('truncated', (offset) =>
         Effect.succeed({
           requestOffset: offset,
@@ -625,7 +623,6 @@ describe('personalLedgerControl submission recovery', () => {
           }),
       };
 
-      // First run persists full progress at length = allRecords.length.
       const initial = await Effect.runPromise(
         Effect.result(
           persistedRecoveryLedger({
@@ -648,12 +645,10 @@ describe('personalLedgerControl submission recovery', () => {
       expect(Result.isSuccess(initial)).toBe(true);
       const savedMetaBefore = mem.get('restore-ledger/workspace-p1-3/meta')!.slice();
 
-      // Corrupt/delete all persisted chunks while leaving meta intact.
       for (const k of [...mem.keys()]) {
         if (k.includes('/c/')) mem.delete(k);
       }
 
-      // Server attempts rollback to shorter chain: must fail closed and NOT overwrite meta.
       const rollback = await Effect.runPromise(
         Effect.result(
           persistedRecoveryLedger({
@@ -677,7 +672,6 @@ describe('personalLedgerControl submission recovery', () => {
       expect(Result.isFailure(rollback)).toBe(true);
       expect(mem.get('restore-ledger/workspace-p1-3/meta')).toEqual(savedMetaBefore);
 
-      // Rebuilding from genesis through the persisted pin succeeds once the server serves the full chain.
       const rebuilt = await Effect.runPromise(
         Effect.result(
           persistedRecoveryLedger({
@@ -707,7 +701,6 @@ describe('personalLedgerControl submission recovery', () => {
   it('5D P1-5: personalLedgerControl compacts via feed.rebase() when approaching feed byte budget and continues catch-up', async () => {
     const fx = await setupLedgerControlFixture('workspace-p1-5');
     try {
-      // Build 2 extra records after fx.records so we can force a tight byte budget to trigger compaction.
       const r1 = fx.nextRecord;
       const viewAfterR1 = Result.getOrThrow(
         verifyLedger({
@@ -727,9 +720,7 @@ describe('personalLedgerControl submission recovery', () => {
           fx.f.owner.ledgerSigner
         )
       );
-      const originBytes = fx.records.reduce((n, r) => n + r.length, 0);
-      // Set maxBytes just above the retained state + 1 record, but strictly below originBytes + r1 + r2.
-      const tightBudget = { maxBytes: originBytes + r1.length + 128 };
+      const tightBudget = { maxBytes: r1.length + 128, maxStateBytes: 1024 * 1024 };
       let pageIdx = 0;
       const pages = [
         {
@@ -868,6 +859,142 @@ describe('personalLedgerControl submission recovery', () => {
       expect(deletedKeys.length).toBeGreaterThan(0);
       const remainingChunks = [...mem.keys()].filter((k) => k.includes('/c/'));
       expect(remainingChunks.length).toBe(1);
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  it('5D P1-4, P1-6 & P1-7: persistedRecoveryLedger checks stateDigest, resets cursor on concurrent advance, and fails on storage error', async () => {
+    const fx = await setupLedgerControlFixture('workspace-p1-467');
+    try {
+      const allRecords = [...fx.records, fx.nextRecord];
+      const finalHead = hex(hashRecordBytes(allRecords.at(-1)!).toBytes());
+      const mem = new Map<string, Uint8Array>();
+      let failStorageWrite = false;
+      let injectConcurrentAdvance = false;
+      const local = {
+        read: (key: string) => Effect.sync(() => mem.get(key)?.slice() ?? null),
+        compareAndSwap: (key: string, expected: Uint8Array | null, next: Uint8Array) =>
+          Effect.suspend(() => {
+            if (failStorageWrite) return Effect.fail(new Error('disk_full'));
+            if (key.endsWith('/meta') && injectConcurrentAdvance) {
+              injectConcurrentAdvance = false;
+              const aheadView = Result.getOrThrow(
+                verifyLedger({
+                  anchor: fx.f.context.genesis,
+                  records: allRecords.slice(0, 2),
+                  checkpoint: { head: hashRecordBytes(allRecords[1]!), length: 2 },
+                })
+              );
+              const aheadExport = Result.getOrThrow(exportVerifiedState(aheadView));
+              const aheadHead = hex(aheadView.head.toBytes());
+              mem.set(
+                `restore-ledger/workspace-p1-467/c/2/2/${aheadHead.slice(0, 16)}/0`,
+                aheadExport.bytes.slice()
+              );
+              mem.set(
+                key,
+                new TextEncoder().encode(
+                  JSON.stringify({
+                    v: 1,
+                    genesis: hex(fx.f.context.genesis.toBytes()),
+                    gen: 2,
+                    length: 2,
+                    head: aheadHead,
+                    stateDigest: hex(aheadExport.stateDigest.toBytes()),
+                    chunkCount: 1,
+                    totalBytes: aheadExport.bytes.byteLength,
+                  })
+                )
+              );
+              return Effect.succeed('Conflict' as const);
+            }
+            const cur = mem.get(key) ?? null;
+            const same =
+              cur === null
+                ? expected === null
+                : expected !== null &&
+                  cur.length === expected.length &&
+                  cur.every((b, i) => b === expected[i]);
+            if (!same) return Effect.succeed('Conflict' as const);
+            mem.set(key, next.slice());
+            return Effect.succeed('Committed' as const);
+          }),
+        list: (prefix: string) =>
+          Effect.sync(() =>
+            [...mem.entries()]
+              .filter(([k]) => k.startsWith(prefix))
+              .map(([key, value]) => ({ key, value: value.slice() }))
+          ),
+        delete: (key: string) =>
+          Effect.sync(() => {
+            mem.delete(key);
+          }),
+      };
+
+      const queries: Array<{ fromIndex?: number; limit?: number; cursor?: string }> = [];
+      const readPage = (
+        query: { readonly fromIndex: number; readonly limit: number } | { readonly cursor: string }
+      ) =>
+        Effect.sync(() => {
+          queries.push(query);
+          const start = 'cursor' in query ? Number(query.cursor) : query.fromIndex;
+          const slice = allRecords.slice(start, start + 1);
+          const end = start + slice.length;
+          return {
+            startIndex: start,
+            recordsHex: slice.map(hex),
+            nextCursor: end < allRecords.length ? String(end) : null,
+            checkpoint: { headHash: finalHead, length: allRecords.length },
+          };
+        });
+
+      failStorageWrite = true;
+      const failedWrite = await Effect.runPromise(
+        Effect.result(
+          persistedRecoveryLedger({
+            workspaceId: 'workspace-p1-467',
+            genesis: fx.f.context.genesis,
+            local,
+            readPage,
+          })()
+        )
+      );
+      expect(Result.isFailure(failedWrite)).toBe(true);
+      if (Result.isFailure(failedWrite)) {
+        expect((failedWrite.failure as { code?: string }).code).toBe('storage');
+      }
+      failStorageWrite = false;
+
+      queries.length = 0;
+      injectConcurrentAdvance = true;
+      const advanced = await Effect.runPromise(
+        persistedRecoveryLedger({
+          workspaceId: 'workspace-p1-467',
+          genesis: fx.f.context.genesis,
+          local,
+          readPage,
+        })()
+      );
+      expect(advanced.length).toBe(allRecords.length);
+      expect(queries[0]).toEqual({ fromIndex: 0, limit: 129 });
+      expect(queries[1]).toEqual({ fromIndex: 2, limit: 129 });
+
+      const metaKey = 'restore-ledger/workspace-p1-467/meta';
+      const metaObj = JSON.parse(new TextDecoder().decode(mem.get(metaKey)!));
+      metaObj.stateDigest = '00'.repeat(32);
+      mem.set(metaKey, new TextEncoder().encode(JSON.stringify(metaObj)));
+      queries.length = 0;
+      const replayed = await Effect.runPromise(
+        persistedRecoveryLedger({
+          workspaceId: 'workspace-p1-467',
+          genesis: fx.f.context.genesis,
+          local,
+          readPage,
+        })()
+      );
+      expect(replayed.length).toBe(allRecords.length);
+      expect(queries[0]).toEqual({ fromIndex: 0, limit: 129 });
     } finally {
       await fx.cleanup();
     }
