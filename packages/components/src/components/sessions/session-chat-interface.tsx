@@ -242,11 +242,15 @@ import {
   useAutoWakeCloudMachineOnIntent,
   useEnsureCloudMachineAwake,
 } from '@/hooks/use-ensure-cloud-machine-awake';
-import { useCloudMachineScheduleAlarms } from '@/hooks/use-cloud-machine-schedule-alarms';
+import {
+  CloudMachineScheduleAlarmError,
+  useCloudMachineScheduleAlarms,
+} from '@/hooks/use-cloud-machine-schedule-alarms';
 import {
   buildCloudMachineDisplayInfo,
   canMachineRunScheduledMessages,
   canUserRunScheduleOnMachine,
+  isHostedCloudMachineTarget,
 } from '@/lib/cloud-machines';
 import { useDelayedFlag } from '@/hooks/use-delayed-flag';
 import { resolveSessionStatusStripState } from './session-status-strip';
@@ -6596,88 +6600,144 @@ export const SessionChatInterface = memo(
         const definition = document.definition;
         try {
           const savedWorkspaceId = runtime.workspaceId;
-          const savedUserId = currentUser.id;
           const isEncrypted = runtime.contentMode === 'e2ee';
-          const saved = await saveScheduledMessage({
-            runtime,
-            actorId: currentUser.id,
-            scheduleId: item.scheduleId,
-            activationId: uuidv4(),
-            activityId: uuidv4(),
-            create: false,
-            draft: {
-              title: definition.title,
-              machineId: definition.machineId,
-              agent: definition.agent,
-              destination: definition.destination,
-              misfirePolicy: definition.misfirePolicy,
-              overlapPolicy: definition.overlapPolicy,
-              retryPolicy: definition.retryPolicy,
-              prompt: document.prompt,
-              ...(document.message ? { message: document.message } : {}),
-              trigger: { kind: 'once', at },
-            },
-          });
-          if (!isEncrypted) {
-            void syncUpsertScheduleAlarm({
-              workspaceId: savedWorkspaceId,
-              userId: savedUserId,
-              isEncryptedWorkspace: false,
-              lodyMachineId: saved.definition.machineId,
-              scheduleId: saved.definition.scheduleId,
-              enabled: saved.definition.enabled,
-              trigger: saved.definition.trigger,
-              activeFrom: saved.definition.activeFrom,
+          const nextTrigger = { kind: 'once' as const, at };
+          const nextActiveFrom = Date.parse(at);
+          const didSyncAlarm = !isEncrypted
+            ? await syncUpsertScheduleAlarm({
+                workspaceId: savedWorkspaceId,
+                isEncryptedWorkspace: false,
+                lodyMachineId: definition.machineId,
+                machineOwnerUserId: sessionMachine?.ownerUserId,
+                scheduleId: item.scheduleId,
+                enabled: definition.enabled,
+                trigger: nextTrigger,
+                activeFrom: nextActiveFrom,
+              })
+            : false;
+          try {
+            await saveScheduledMessage({
+              runtime,
+              actorId: currentUser.id,
+              scheduleId: item.scheduleId,
+              activationId: uuidv4(),
+              activityId: uuidv4(),
+              create: false,
+              draft: {
+                title: definition.title,
+                machineId: definition.machineId,
+                agent: definition.agent,
+                destination: definition.destination,
+                misfirePolicy: definition.misfirePolicy,
+                overlapPolicy: definition.overlapPolicy,
+                retryPolicy: definition.retryPolicy,
+                prompt: document.prompt,
+                ...(document.message ? { message: document.message } : {}),
+                trigger: nextTrigger,
+              },
             });
+          } catch (saveError) {
+            if (didSyncAlarm) {
+              void syncUpsertScheduleAlarm({
+                workspaceId: savedWorkspaceId,
+                isEncryptedWorkspace: false,
+                lodyMachineId: definition.machineId,
+                machineOwnerUserId: sessionMachine?.ownerUserId,
+                scheduleId: item.scheduleId,
+                enabled: definition.enabled,
+                trigger: definition.trigger,
+                activeFrom: definition.activeFrom,
+              }).catch(() => {});
+            }
+            throw saveError;
           }
-        } catch {
-          toast.error(t('scheduledMessage.saveError'));
+        } catch (err) {
+          toast.error(
+            err instanceof CloudMachineScheduleAlarmError
+              ? err.message
+              : t('scheduledMessage.saveError')
+          );
         }
       },
-      [currentUser, runtime, scheduledTimeEdit, syncUpsertScheduleAlarm, t]
+      [
+        currentUser,
+        runtime,
+        scheduledTimeEdit,
+        sessionMachine?.ownerUserId,
+        syncUpsertScheduleAlarm,
+        t,
+      ]
     );
 
     const cancelScheduledMessage = useCallback(
       async (item: ScheduledQueueItem) => {
         if (!runtime || !currentUser) return false;
         const savedWorkspaceId = runtime.workspaceId;
-        const savedUserId = currentUser.id;
         const isEncrypted = runtime.contentMode === 'e2ee';
         try {
           const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
           const now = getServerNow();
-          await runtime.withScheduleStore(item.scheduleId, () =>
-            new ScheduleRepository(runtime.repo, runtime.workspaceId, {
-              protectedContent: runtime.contentMode === 'e2ee',
-              signDeclaration: runtime.signScheduleDeclaration,
-            }).setEnabled({
-              scheduleId: item.scheduleId,
-              actorId: currentUser.id,
-              enabled: false,
-              now,
-              activationId: uuidv4(),
-              requestId: uuidv4(),
-            })
-          );
-          if (!isEncrypted) {
-            void syncUpsertScheduleAlarm({
-              workspaceId: savedWorkspaceId,
-              userId: savedUserId,
-              isEncryptedWorkspace: false,
-              lodyMachineId: session.machineId,
-              scheduleId: item.scheduleId,
-              enabled: false,
-              trigger: { kind: 'once', at: new Date(item.at).toISOString() },
-              activeFrom: item.at || now,
-            });
+          const activeFrom = item.at || now;
+          const trigger = { kind: 'once' as const, at: new Date(item.at).toISOString() };
+          const didSyncAlarm = !isEncrypted
+            ? await syncUpsertScheduleAlarm({
+                workspaceId: savedWorkspaceId,
+                isEncryptedWorkspace: false,
+                lodyMachineId: session.machineId,
+                machineOwnerUserId: sessionMachine?.ownerUserId,
+                scheduleId: item.scheduleId,
+                enabled: false,
+                trigger,
+                activeFrom,
+              })
+            : false;
+          try {
+            await runtime.withScheduleStore(item.scheduleId, () =>
+              new ScheduleRepository(runtime.repo, runtime.workspaceId, {
+                protectedContent: runtime.contentMode === 'e2ee',
+                signDeclaration: runtime.signScheduleDeclaration,
+              }).setEnabled({
+                scheduleId: item.scheduleId,
+                actorId: currentUser.id,
+                enabled: false,
+                now,
+                activationId: uuidv4(),
+                requestId: uuidv4(),
+              })
+            );
+          } catch (saveError) {
+            if (didSyncAlarm) {
+              void syncUpsertScheduleAlarm({
+                workspaceId: savedWorkspaceId,
+                isEncryptedWorkspace: false,
+                lodyMachineId: session.machineId,
+                machineOwnerUserId: sessionMachine?.ownerUserId,
+                scheduleId: item.scheduleId,
+                enabled: true,
+                trigger,
+                activeFrom,
+              }).catch(() => {});
+            }
+            throw saveError;
           }
           return true;
-        } catch {
-          toast.error(t('scheduledMessage.saveError'));
+        } catch (err) {
+          toast.error(
+            err instanceof CloudMachineScheduleAlarmError
+              ? err.message
+              : t('scheduledMessage.saveError')
+          );
           return false;
         }
       },
-      [currentUser, runtime, session.machineId, syncUpsertScheduleAlarm, t]
+      [
+        currentUser,
+        runtime,
+        session.machineId,
+        sessionMachine?.ownerUserId,
+        syncUpsertScheduleAlarm,
+        t,
+      ]
     );
 
     const scheduledMessageDisabledReason =
@@ -6692,9 +6752,16 @@ export const SessionChatInterface = memo(
                 isE2eeWorkspace: runtime?.contentMode === 'e2ee',
               })
             ? t('scheduledMessage.ownMachine')
-            : !canMachineRunScheduledMessages({ machine: sessionMachine, cloudMachinesById })
-              ? cloudMachinesById.has(sessionMachine.id as never) &&
-                machineSupportsScheduledMessagesProtocol(sessionMachine)
+            : !canMachineRunScheduledMessages({
+                  machine: sessionMachine,
+                  workspaceId: runtime?.workspaceId,
+                  cloudMachinesById,
+                })
+              ? isHostedCloudMachineTarget({
+                  machine: sessionMachine,
+                  workspaceId: runtime?.workspaceId,
+                  cloudMachinesById,
+                }) && machineSupportsScheduledMessagesProtocol(sessionMachine)
                 ? t(
                     'cloudMachines.schedules.upgrade',
                     'Update this Cloud Machine to use schedules.'

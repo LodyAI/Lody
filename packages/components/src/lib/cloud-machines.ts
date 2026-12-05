@@ -164,6 +164,26 @@ export function isCloudMachineWakeable(
   return machine?.lifecycleState === 'ready';
 }
 
+export function isWorkspaceServicePrincipalForWorkspace(
+  ownerUserId: string | null | undefined,
+  workspaceId: string | null | undefined
+): boolean {
+  if (!ownerUserId || !workspaceId) return false;
+  return ownerUserId === `svc_ws_${workspaceId}`;
+}
+
+export function isHostedCloudMachineTarget(args: {
+  machine: { id: string; ownerUserId?: string | null } | null | undefined;
+  workspaceId?: string | null;
+  cloudMachinesById?: ReadonlyMap<MachineId, CloudMachineSummary> | null;
+}): boolean {
+  if (!args.machine) return false;
+  if (isWorkspaceServicePrincipalForWorkspace(args.machine.ownerUserId, args.workspaceId)) {
+    return true;
+  }
+  return Boolean(args.cloudMachinesById?.has(args.machine.id as MachineId));
+}
+
 export function machineSupportsManagedCloudSchedules(
   machine:
     | {
@@ -179,26 +199,46 @@ export function machineSupportsManagedCloudSchedules(
 }
 
 export function canMachineRunSchedules(args: {
-  machine: (NonNullable<ScheduleCapabilityCarrier> & { id: string }) | null | undefined;
+  machine:
+    | (NonNullable<ScheduleCapabilityCarrier> & { id: string; ownerUserId?: string | null })
+    | null
+    | undefined;
+  workspaceId?: string | null;
   cloudMachinesById?: ReadonlyMap<MachineId, CloudMachineSummary> | null;
 }): boolean {
   if (!args.machine || !machineSupportsSchedulesProtocol(args.machine)) {
     return false;
   }
-  if (args.cloudMachinesById?.has(args.machine.id as MachineId)) {
+  if (
+    isHostedCloudMachineTarget({
+      machine: args.machine,
+      workspaceId: args.workspaceId,
+      cloudMachinesById: args.cloudMachinesById,
+    })
+  ) {
     return machineSupportsManagedCloudSchedules(args.machine);
   }
   return true;
 }
 
 export function canMachineRunScheduledMessages(args: {
-  machine: (NonNullable<ScheduleCapabilityCarrier> & { id: string }) | null | undefined;
+  machine:
+    | (NonNullable<ScheduleCapabilityCarrier> & { id: string; ownerUserId?: string | null })
+    | null
+    | undefined;
+  workspaceId?: string | null;
   cloudMachinesById?: ReadonlyMap<MachineId, CloudMachineSummary> | null;
 }): boolean {
   if (!args.machine || !machineSupportsScheduledMessagesProtocol(args.machine)) {
     return false;
   }
-  if (args.cloudMachinesById?.has(args.machine.id as MachineId)) {
+  if (
+    isHostedCloudMachineTarget({
+      machine: args.machine,
+      workspaceId: args.workspaceId,
+      cloudMachinesById: args.cloudMachinesById,
+    })
+  ) {
     return machineSupportsManagedCloudSchedules(args.machine);
   }
   return true;

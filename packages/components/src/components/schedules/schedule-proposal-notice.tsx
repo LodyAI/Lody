@@ -38,7 +38,7 @@ import { useVisibleLocalProjects } from '@/hooks/use-visible-local-projects';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useWorkspaceAgentRoles } from '@/hooks/use-workspace-agent-roles';
 import { workspaceCloudMachinesByIdAtom } from '@/atoms/cloud-machines';
-import { canUserRunScheduleOnMachine } from '@/lib/cloud-machines';
+import { canUserRunScheduleOnMachine, isHostedCloudMachineTarget } from '@/lib/cloud-machines';
 import { useWorkspaceCloudMachines } from '@/hooks/use-workspace-cloud-machines';
 import {
   isShortIntervalForCloudRecurrence,
@@ -305,7 +305,7 @@ export function ScheduleProposalNotice({
   const { roles } = useWorkspaceAgentRoles();
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: true });
   const { machinesById: cloudMachinesById } = useWorkspaceCloudMachines();
-  const { syncUpsertScheduleAlarm } = useCloudMachineScheduleAlarms();
+  const { syncUpsertScheduleAlarm, syncDeleteScheduleAlarm } = useCloudMachineScheduleAlarms();
   const local = useVisibleLocalProjects({ includeMachineFlock: true });
   const [busy, setBusy] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -417,7 +417,13 @@ export function ScheduleProposalNotice({
           agent: target.agent,
           agentConfig: target.agentConfig,
           machine,
-          machineIsCloudMachine: Boolean(machine && cloudMachinesById.has(machine.id)),
+          machineIsCloudMachine: Boolean(
+            isHostedCloudMachineTarget({
+              machine,
+              workspaceId: runtime?.workspaceId,
+              cloudMachinesById,
+            })
+          ),
           machineIsReadyCloudMachine: Boolean(
             machine &&
             canUserRunScheduleOnMachine({
@@ -474,48 +480,60 @@ export function ScheduleProposalNotice({
         // write cannot create two schedules.
         const scheduleId = meta.proposalId;
         const savedWorkspaceId = runtime.workspaceId;
-        const savedUserId = user.id;
         const isEncrypted = runtime.contentMode === 'e2ee';
         const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
-        const saved = await runtime.withScheduleStore(
-          scheduleId,
-          () =>
-            new ScheduleRepository(runtime.repo, runtime.workspaceId, {
-              protectedContent: runtime.contentMode === 'e2ee',
-              signDeclaration: runtime.signScheduleDeclaration,
-            }).save({
+        const didSyncAlarm = !isEncrypted
+          ? await syncUpsertScheduleAlarm({
+              workspaceId: savedWorkspaceId,
+              isEncryptedWorkspace: false,
+              lodyMachineId: final.target.agentConfig.machineId,
+              machineOwnerUserId: latestMachine?.ownerUserId,
               scheduleId,
-              activationId: uuid(),
-              activityId: `proposal-${meta.proposalId}`,
-              actorId: user.id,
-              now,
-              create: true,
-              draft: {
-                title: title.trim(),
-                prompt,
-                trigger,
-                machineId: final.target.agentConfig.machineId,
-                agent: final.target.agent,
-                ...(final.target.project ? { project: final.target.project } : {}),
-                destination: final.target.destination,
-                misfirePolicy: { kind: 'run_once' },
-                overlapPolicy: 'queue_one',
-                retryPolicy: { dispatchMaxAttempts: 5, dispatchMaxAgeMs: 86_400_000 },
-              },
-            }),
-          { create: true }
-        );
-        if (!isEncrypted) {
-          void syncUpsertScheduleAlarm({
-            workspaceId: savedWorkspaceId,
-            userId: savedUserId,
-            isEncryptedWorkspace: false,
-            lodyMachineId: saved.definition.machineId,
-            scheduleId: saved.definition.scheduleId,
-            enabled: saved.definition.enabled,
-            trigger: saved.definition.trigger,
-            activeFrom: saved.definition.activeFrom,
-          });
+              enabled: true,
+              trigger,
+              activeFrom: now,
+            })
+          : false;
+        try {
+          await runtime.withScheduleStore(
+            scheduleId,
+            () =>
+              new ScheduleRepository(runtime.repo, runtime.workspaceId, {
+                protectedContent: runtime.contentMode === 'e2ee',
+                signDeclaration: runtime.signScheduleDeclaration,
+              }).save({
+                scheduleId,
+                activationId: uuid(),
+                activityId: `proposal-${meta.proposalId}`,
+                actorId: user.id,
+                now,
+                create: true,
+                draft: {
+                  title: title.trim(),
+                  prompt,
+                  trigger,
+                  machineId: final.target.agentConfig.machineId,
+                  agent: final.target.agent,
+                  ...(final.target.project ? { project: final.target.project } : {}),
+                  destination: final.target.destination,
+                  misfirePolicy: { kind: 'run_once' },
+                  overlapPolicy: 'queue_one',
+                  retryPolicy: { dispatchMaxAttempts: 5, dispatchMaxAgeMs: 86_400_000 },
+                },
+              }),
+            { create: true }
+          );
+        } catch (saveError) {
+          if (didSyncAlarm) {
+            void syncDeleteScheduleAlarm({
+              workspaceId: savedWorkspaceId,
+              isEncryptedWorkspace: false,
+              lodyMachineId: final.target.agentConfig.machineId,
+              machineOwnerUserId: latestMachine?.ownerUserId,
+              scheduleId,
+            }).catch(() => {});
+          }
+          throw saveError;
         }
         await writeOutcome({ ...meta, outcome: 'created', scheduleId });
       } catch (error) {
@@ -804,47 +822,71 @@ export function ScheduleEditProposalNotice({
         if (await readOutcome()) return;
         if (outcome === 'applied') {
           const savedWorkspaceId = runtime.workspaceId;
-          const savedUserId = user.id;
           const isEncrypted = runtime.contentMode === 'e2ee';
           const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
-          const saved = await runtime.withScheduleStore(meta.scheduleId, async () => {
-            const repository = new ScheduleRepository(runtime.repo, runtime.workspaceId, {
-              protectedContent: runtime.contentMode === 'e2ee',
-              signDeclaration: runtime.signScheduleDeclaration,
+          const now = getServerNow();
+          const currentDoc = document;
+          const previewDraft = currentDoc
+            ? applyScheduleEditProposal(meta, currentDoc, now, machineTimeZone, activityId)
+            : null;
+          if (!previewDraft || !currentDoc) throw new Error(stale);
+          const targetMachine = machines.get(previewDraft.machineId as MachineId);
+          const didSyncAlarm = !isEncrypted
+            ? await syncUpsertScheduleAlarm({
+                workspaceId: savedWorkspaceId,
+                isEncryptedWorkspace: false,
+                lodyMachineId: previewDraft.machineId,
+                machineOwnerUserId: targetMachine?.ownerUserId,
+                scheduleId: meta.scheduleId,
+                enabled: currentDoc.definition.enabled,
+                trigger: previewDraft.trigger,
+                activeFrom: now,
+              })
+            : false;
+          try {
+            await runtime.withScheduleStore(meta.scheduleId, async () => {
+              const repository = new ScheduleRepository(runtime.repo, runtime.workspaceId, {
+                protectedContent: runtime.contentMode === 'e2ee',
+                signDeclaration: runtime.signScheduleDeclaration,
+              });
+              const latest = await repository.read(meta.scheduleId);
+              if (!latest)
+                throw new Error(
+                  t('schedules.notFound', 'This schedule is unavailable or deleted.')
+                );
+              const draft = applyScheduleEditProposal(
+                meta,
+                latest,
+                now,
+                machines.get(latest.definition.machineId as MachineId)?.timeZone ??
+                  getDeviceTimeZone(),
+                activityId
+              );
+              if (!draft) throw new Error(stale);
+              return repository.save({
+                scheduleId: meta.scheduleId,
+                draft,
+                actorId: user.id,
+                now,
+                activationId: uuid(),
+                activityId,
+              });
             });
-            const latest = await repository.read(meta.scheduleId);
-            if (!latest)
-              throw new Error(t('schedules.notFound', 'This schedule is unavailable or deleted.'));
-            const now = getServerNow();
-            const draft = applyScheduleEditProposal(
-              meta,
-              latest,
-              now,
-              machines.get(latest.definition.machineId as MachineId)?.timeZone ??
-                getDeviceTimeZone(),
-              activityId
-            );
-            if (!draft) throw new Error(stale);
-            return repository.save({
-              scheduleId: meta.scheduleId,
-              draft,
-              actorId: user.id,
-              now,
-              activationId: uuid(),
-              activityId,
-            });
-          });
-          if (!isEncrypted) {
-            void syncUpsertScheduleAlarm({
-              workspaceId: savedWorkspaceId,
-              userId: savedUserId,
-              isEncryptedWorkspace: false,
-              lodyMachineId: saved.definition.machineId,
-              scheduleId: saved.definition.scheduleId,
-              enabled: saved.definition.enabled,
-              trigger: saved.definition.trigger,
-              activeFrom: saved.definition.activeFrom,
-            });
+          } catch (saveError) {
+            if (didSyncAlarm) {
+              void syncUpsertScheduleAlarm({
+                workspaceId: savedWorkspaceId,
+                isEncryptedWorkspace: false,
+                lodyMachineId: currentDoc.definition.machineId,
+                machineOwnerUserId: machines.get(currentDoc.definition.machineId as MachineId)
+                  ?.ownerUserId,
+                scheduleId: meta.scheduleId,
+                enabled: currentDoc.definition.enabled,
+                trigger: currentDoc.definition.trigger,
+                activeFrom: currentDoc.definition.activeFrom,
+              }).catch(() => {});
+            }
+            throw saveError;
           }
         } else if (notOwner) {
           throw new Error(t('schedules.ownerOnly', 'Only the schedule owner can save changes.'));
@@ -906,7 +948,13 @@ export function ScheduleEditProposalNotice({
               agent: definition.agent as AgentRunRef,
               agentConfig: agents.find((config) => config.id === definition.agent.agentConfigId),
               machine,
-              machineIsCloudMachine: Boolean(machine && cloudMachinesById.has(machine.id)),
+              machineIsCloudMachine: Boolean(
+                isHostedCloudMachineTarget({
+                  machine,
+                  workspaceId: runtime?.workspaceId,
+                  cloudMachinesById,
+                })
+              ),
               machineIsReadyCloudMachine: Boolean(
                 machine &&
                 canUserRunScheduleOnMachine({

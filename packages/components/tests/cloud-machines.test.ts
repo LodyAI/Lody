@@ -27,16 +27,18 @@ import {
   formatCloudMachineShapeCompactLabel,
   formatCloudMachineShapeLabel,
   isCloudMachineWakeable,
+  isHostedCloudMachineTarget,
   isReadyCloudMachineLifecycle,
+  isWorkspaceServicePrincipalForWorkspace,
   machineSupportsManagedCloudSchedules,
   mapCloudMachineOperationError,
   mapCloudMachineRedemptionError,
   resolveCloudMachineDisplayState,
 } from '../src/lib/cloud-machines';
 import {
-  CLOUD_MACHINE_PENDING_ALARM_STORAGE_KEY,
-  createCloudMachineScheduleAlarmCoordinator,
-  getCloudMachinePendingAlarmStorageKey,
+  CloudMachineScheduleAlarmError,
+  isShortIntervalForCloudRecurrence,
+  isShortIntervalForCloudTrigger,
 } from '../src/hooks/use-cloud-machine-schedule-alarms';
 import { isLocalProjectMachineOffline } from '../src/lib/chat-landing-git-state';
 import { buildVisibleMachineIndex } from '../src/lib/visible-machine-index';
@@ -877,6 +879,37 @@ describe('resolveCloudMachineDisplayState and status strip sleeping state', () =
       protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
     };
 
+    const unloadedServiceCloudMachine = {
+      id: 'cloud-unloaded' as MachineId,
+      ownerUserId: 'svc_ws_ws-1',
+      protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+    };
+
+    expect(isWorkspaceServicePrincipalForWorkspace('svc_ws_ws-1', 'ws-1')).toBe(true);
+    expect(isWorkspaceServicePrincipalForWorkspace('svc_ws_ws-2', 'ws-1')).toBe(false);
+    expect(isWorkspaceServicePrincipalForWorkspace('owner', 'ws-1')).toBe(false);
+    expect(
+      isHostedCloudMachineTarget({
+        machine: unloadedServiceCloudMachine,
+        workspaceId: 'ws-1',
+        cloudMachinesById: new Map(),
+      })
+    ).toBe(true);
+    expect(
+      canMachineRunSchedules({
+        machine: unloadedServiceCloudMachine,
+        workspaceId: 'ws-1',
+        cloudMachinesById: new Map(),
+      })
+    ).toBe(false);
+    expect(
+      canMachineRunScheduledMessages({
+        machine: unloadedServiceCloudMachine,
+        workspaceId: 'ws-1',
+        cloudMachinesById: new Map(),
+      })
+    ).toBe(false);
+
     expect(machineSupportsManagedCloudSchedules(legacyCloudMachine)).toBe(false);
     expect(machineSupportsManagedCloudSchedules(capableCloudMachine)).toBe(true);
     expect(canMachineRunSchedules({ machine: legacyCloudMachine, cloudMachinesById })).toBe(false);
@@ -948,300 +981,28 @@ describe('resolveCloudMachineDisplayState and status strip sleeping state', () =
   });
 });
 
-describe('createCloudMachineScheduleAlarmCoordinator', () => {
-  afterEach(() => {
-    vi.useRealTimers();
-  });
+describe('cloud machine synchronous alarm helpers', () => {
+  it('detects short intervals and constructs readable CloudMachineScheduleAlarmError instances', () => {
+    expect(isShortIntervalForCloudRecurrence({ kind: 'minutes', every: 1 })).toBe(true);
+    expect(isShortIntervalForCloudRecurrence({ kind: 'minutes', every: 15 })).toBe(false);
+    expect(
+      isShortIntervalForCloudTrigger({
+        kind: 'interval',
+        everyMs: 60_000,
+        anchorAt: '2026-12-05T00:00:00.000Z',
+      })
+    ).toBe(true);
+    expect(
+      isShortIntervalForCloudTrigger({
+        kind: 'interval',
+        everyMs: 900_000,
+        anchorAt: '2026-12-05T00:00:00.000Z',
+      })
+    ).toBe(false);
 
-  it('queues syncs while catalog is loading and flushes once loaded, retrying transient errors with bounded backoff', async () => {
-    vi.useFakeTimers();
-    let nowMs = 1_000;
-    let catalogLoaded = false;
-    const knownCloudMachines = new Set(['cloud-1']);
-    const upserts: Array<{ scheduleId: string; enabled: boolean }> = [];
-    let failCount = 1;
-
-    const coordinator = createCloudMachineScheduleAlarmCoordinator({
-      now: () => nowMs,
-      retryDelaysMs: [500, 1_500],
-      getCurrentUserId: () => 'user-1',
-    });
-    const ctx = {
-      getCurrentUserId: () => 'user-1',
-      isEncryptedWorkspace: () => false,
-      isCatalogLoadedForWorkspace: () => catalogLoaded,
-      isCloudMachine: (_ws: string, id: string) => knownCloudMachines.has(id),
-      dispatchUpsert: async (op: { scheduleId: string; enabled: boolean }) => {
-        if (failCount > 0) {
-          failCount -= 1;
-          throw new Error('network glitch');
-        }
-        upserts.push({ scheduleId: op.scheduleId, enabled: op.enabled });
-        return { synced: true as const, nextWakeAt: nowMs + 60_000 };
-      },
-      dispatchDelete: async () => ({ deleted: true }),
-    };
-
-    await coordinator.enqueue(
-      {
-        kind: 'upsert',
-        userId: 'user-1',
-        workspaceId: 'ws-1',
-        lodyMachineId: 'cloud-1',
-        scheduleId: 'sched-1',
-        enabled: true,
-        trigger: { kind: 'interval', everyMs: 3_600_000, anchorAt: '2026-12-05T00:00:00.000Z' },
-        activeFrom: nowMs,
-      },
-      ctx
-    );
-    expect(upserts).toHaveLength(0);
-    expect(coordinator.getSnapshot().pending).toHaveLength(1);
-
-    catalogLoaded = true;
-    await coordinator.flush(ctx);
-    expect(upserts).toHaveLength(0);
-    expect(coordinator.getSnapshot().pending[0]?.attempt).toBe(1);
-
-    nowMs += 500;
-    await vi.advanceTimersByTimeAsync(500);
-    expect(upserts).toEqual([{ scheduleId: 'sched-1', enabled: true }]);
-    expect(coordinator.getSnapshot().pending).toHaveLength(0);
-    coordinator.dispose();
-  });
-
-  it('stops on synced: false without infinite retry, retains awaiting-reconnect entries across 4 bounded retries, persists per user, and delivers attempt #5 on online recovery', async () => {
-    vi.useFakeTimers();
-    let nowMs = 5_000;
-    let mode: 'not_cloud' | 'throw' | 'succeed' = 'not_cloud';
-    let attemptCalls = 0;
-    let activeUser = 'user-1';
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const backing = new Map<string, string>();
-    const storage = {
-      getItem: (key: string) => backing.get(key) ?? null,
-      setItem: (key: string, value: string) => {
-        backing.set(key, value);
-      },
-      removeItem: (key: string) => {
-        backing.delete(key);
-      },
-    };
-
-    const coordinator = createCloudMachineScheduleAlarmCoordinator({
-      now: () => nowMs,
-      retryDelaysMs: [100, 200, 400],
-      storage,
-      getCurrentUserId: () => activeUser,
-    });
-    const ctx = {
-      getCurrentUserId: () => activeUser,
-      isEncryptedWorkspace: (ws: string) => ws === 'ws-e2ee',
-      isCatalogLoadedForWorkspace: () => true,
-      isCloudMachine: () => true,
-      dispatchUpsert: async () => {
-        attemptCalls += 1;
-        if (mode === 'not_cloud') {
-          return { synced: false as const };
-        }
-        if (mode === 'throw') {
-          throw new Error('server 503');
-        }
-        return { synced: true as const, nextWakeAt: nowMs + 60_000 };
-      },
-      dispatchDelete: async () => {
-        if (mode === 'throw') {
-          throw new Error('offline delete');
-        }
-        return { deleted: true };
-      },
-    };
-
-    await coordinator.enqueue(
-      {
-        kind: 'upsert',
-        userId: 'user-1',
-        workspaceId: 'ws-e2ee',
-        lodyMachineId: 'cloud-1',
-        scheduleId: 'sched-e2ee',
-        enabled: true,
-        trigger: { kind: 'manual' },
-        activeFrom: nowMs,
-      },
-      ctx
-    );
-    expect(coordinator.getSnapshot().pending).toHaveLength(0);
-    expect(backing.size).toBe(0);
-
-    await coordinator.enqueue(
-      {
-        kind: 'upsert',
-        userId: 'user-1',
-        workspaceId: 'ws-1',
-        lodyMachineId: 'cloud-1',
-        scheduleId: 'sched-not-cloud',
-        enabled: true,
-        trigger: { kind: 'manual' },
-        activeFrom: nowMs,
-      },
-      ctx
-    );
-    expect(coordinator.getSnapshot().pending).toHaveLength(0);
-    expect(coordinator.getSnapshot().lastFailure?.reason).toBe('not_cloud_machine');
-    expect(backing.has(getCloudMachinePendingAlarmStorageKey('user-1'))).toBe(false);
-
-    attemptCalls = 0;
-    mode = 'throw';
-    await coordinator.enqueue(
-      {
-        kind: 'upsert',
-        userId: 'user-1',
-        workspaceId: 'ws-1',
-        lodyMachineId: 'cloud-1',
-        scheduleId: 'sched-fail',
-        enabled: true,
-        trigger: { kind: 'manual' },
-        activeFrom: nowMs,
-      },
-      ctx
-    );
-    expect(attemptCalls).toBe(1);
-    expect(coordinator.getSnapshot().pending).toHaveLength(1);
-
-    for (const delay of [100, 200, 400]) {
-      nowMs += delay;
-      await vi.advanceTimersByTimeAsync(delay);
-    }
-    expect(attemptCalls).toBe(4);
-    expect(coordinator.getSnapshot().lastFailure?.reason).toBe('max_retries_exceeded');
-    expect(coordinator.getSnapshot().pending).toHaveLength(1);
-    expect(coordinator.getSnapshot().pending[0]?.awaitingReconnect).toBe(true);
-    expect(backing.get(getCloudMachinePendingAlarmStorageKey('user-1'))).toContain('sched-fail');
-
-    nowMs += 60_000;
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(attemptCalls).toBe(4);
-
-    mode = 'succeed';
-    coordinator.resetBackoffForOnlineRecovery(ctx);
-    await vi.waitFor(() => expect(attemptCalls).toBe(5));
-    expect(coordinator.getSnapshot().pending).toHaveLength(0);
-    expect(backing.has(getCloudMachinePendingAlarmStorageKey('user-1'))).toBe(false);
-
-    mode = 'throw';
-    await coordinator.enqueue(
-      {
-        kind: 'delete',
-        userId: 'user-1',
-        workspaceId: 'ws-reload',
-        lodyMachineId: 'cloud-1',
-        scheduleId: 'sched-reload',
-      },
-      ctx
-    );
-    coordinator.dispose();
-
-    const reloadedWrongUser = createCloudMachineScheduleAlarmCoordinator({
-      now: () => nowMs,
-      storage,
-      getCurrentUserId: () => 'user-2',
-    });
-    expect(reloadedWrongUser.getSnapshot().pending).toHaveLength(0);
-    const wrongUserDeleted: string[] = [];
-    await reloadedWrongUser.flush({
-      getCurrentUserId: () => 'user-2',
-      isEncryptedWorkspace: () => false,
-      isCatalogLoadedForWorkspace: () => true,
-      isCloudMachine: () => true,
-      dispatchUpsert: async () => ({ synced: true, nextWakeAt: null }),
-      dispatchDelete: async (op) => {
-        wrongUserDeleted.push(op.scheduleId);
-        return { deleted: true };
-      },
-    });
-    expect(wrongUserDeleted).toEqual([]);
-    reloadedWrongUser.dispose();
-
-    const reloaded = createCloudMachineScheduleAlarmCoordinator({
-      now: () => nowMs,
-      storage,
-      getCurrentUserId: () => 'user-1',
-    });
-    expect(reloaded.getSnapshot().pending.map((entry) => entry.scheduleId)).toEqual([
-      'sched-reload',
-    ]);
-    let deletedAfterReload: string[] = [];
-    await reloaded.flush({
-      getCurrentUserId: () => 'user-1',
-      isEncryptedWorkspace: () => false,
-      isCatalogLoadedForWorkspace: (ws) => ws === 'ws-reload',
-      isCloudMachine: () => true,
-      dispatchUpsert: async () => ({ synced: true, nextWakeAt: null }),
-      dispatchDelete: async (op) => {
-        deletedAfterReload.push(op.scheduleId);
-        return { deleted: true };
-      },
-    });
-    expect(deletedAfterReload).toEqual(['sched-reload']);
-    expect(reloaded.getSnapshot().pending).toHaveLength(0);
-    expect(backing.has(getCloudMachinePendingAlarmStorageKey('user-1'))).toBe(false);
-
-    const tab1 = createCloudMachineScheduleAlarmCoordinator({
-      now: () => nowMs,
-      storage,
-      getCurrentUserId: () => 'user-1',
-    });
-    const tab2 = createCloudMachineScheduleAlarmCoordinator({
-      now: () => nowMs,
-      storage,
-      getCurrentUserId: () => 'user-1',
-    });
-    const offlineCtx = {
-      getCurrentUserId: () => 'user-1',
-      isEncryptedWorkspace: () => false,
-      isCatalogLoadedForWorkspace: () => false,
-      isCloudMachine: () => true,
-      dispatchUpsert: async () => ({ synced: true as const, nextWakeAt: null }),
-      dispatchDelete: async () => ({ deleted: true }),
-    };
-
-    await tab1.enqueue(
-      {
-        kind: 'upsert',
-        userId: 'user-1',
-        workspaceId: 'ws-1',
-        lodyMachineId: 'cloud-1',
-        scheduleId: 'tab1-sched',
-        enabled: true,
-        trigger: { kind: 'manual' },
-        activeFrom: nowMs,
-      },
-      offlineCtx
-    );
-    nowMs += 10;
-    await tab2.enqueue(
-      {
-        kind: 'upsert',
-        userId: 'user-1',
-        workspaceId: 'ws-1',
-        lodyMachineId: 'cloud-2',
-        scheduleId: 'tab2-sched',
-        enabled: false,
-        trigger: { kind: 'manual' },
-        activeFrom: nowMs,
-      },
-      offlineCtx
-    );
-
-    const mergedRaw = JSON.parse(
-      backing.get(getCloudMachinePendingAlarmStorageKey('user-1')) ?? '[]'
-    ) as Array<{ scheduleId: string; userId: string }>;
-    expect(mergedRaw.map((entry) => entry.scheduleId).sort()).toEqual(['tab1-sched', 'tab2-sched']);
-    expect(mergedRaw.every((entry) => entry.userId === 'user-1')).toBe(true);
-
-    tab1.dispose();
-    tab2.dispose();
-    warnSpy.mockRestore();
-    reloaded.dispose();
+    const err = new CloudMachineScheduleAlarmError('Connect to the internet');
+    expect(err).toBeInstanceOf(Error);
+    expect(err.name).toBe('CloudMachineScheduleAlarmError');
+    expect(err.message).toBe('Connect to the internet');
   });
 });

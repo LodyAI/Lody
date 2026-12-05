@@ -7746,5 +7746,7 @@
   "cloudMachines.compute.confirmSpecProcessesStopped": "Les tâches d’agent et processus en arrière-plan en cours seront arrêtés pendant le redémarrage de 10–20 secondes.",
   "cloudMachines.compute.confirmSpecActiveSessionsWarning": "{{count}} session(s) active(s) sur cette machine cloud seront interrompues par le redémarrage.",
   "cloudMachines.compute.errorFallback": "La machine cloud a rencontré une erreur. Essayez de la réveiller ou supprimez-la puis recréez-la.",
-  "cloudMachines.schedules.upgrade": "Mettez à jour cette machine cloud pour utiliser les tâches planifiées."
+  "cloudMachines.schedules.upgrade": "Mettez à jour cette machine cloud pour utiliser les tâches planifiées.",
+  "cloudMachines.schedules.offlineRequired": "Connectez-vous à Internet avant d’enregistrer ou de mettre à jour une tâche planifiée sur une machine cloud.",
+  "cloudMachines.schedules.syncFailed": "Impossible de synchroniser l’alarme de la tâche planifiée sur la machine cloud. Vérifiez votre connexion et réessayez."
 }

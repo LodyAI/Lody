@@ -23,7 +23,10 @@ import { userAtom } from '@/atoms';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { useResolvedWorkspaceScope } from '@/hooks/use-resolved-workspace-scope';
 import { useResolvedMachineMeta } from '@/hooks/use-resolved-machine-meta';
-import { useCloudMachineScheduleAlarms } from '@/hooks/use-cloud-machine-schedule-alarms';
+import {
+  CloudMachineScheduleAlarmError,
+  useCloudMachineScheduleAlarms,
+} from '@/hooks/use-cloud-machine-schedule-alarms';
 import { ChatComposer } from '@/components/chat/chat-composer';
 import { formatFileSize } from '@/lib/session-file-presentation';
 import { splitImageAndFileAttachments } from '@/lib/file-drop';
@@ -162,38 +165,55 @@ export function ScheduledMessageEditor({
           retryPolicy,
         } = document.definition;
         const savedWorkspaceId = runtime.workspaceId;
-        const savedUserId = user.id;
         const isEncrypted = runtime.contentMode === 'e2ee';
-        const saved = await saveScheduledMessage({
-          runtime,
-          actorId: user.id,
-          scheduleId,
-          ...identity,
-          create: false,
-          draft: {
-            title,
-            machineId,
-            agent,
-            destination,
-            misfirePolicy,
-            overlapPolicy,
-            retryPolicy,
-            prompt: text,
-            message,
-            trigger: { kind: 'once', at },
-          },
-        });
-        if (!isEncrypted) {
-          void syncUpsertScheduleAlarm({
-            workspaceId: savedWorkspaceId,
-            userId: savedUserId,
-            isEncryptedWorkspace: false,
-            lodyMachineId: saved.definition.machineId,
-            scheduleId: saved.definition.scheduleId,
-            enabled: saved.definition.enabled,
-            trigger: saved.definition.trigger,
-            activeFrom: saved.definition.activeFrom,
+        const nextTrigger = { kind: 'once' as const, at };
+        const nextActiveFrom = Date.parse(at);
+        const didSyncAlarm = !isEncrypted
+          ? await syncUpsertScheduleAlarm({
+              workspaceId: savedWorkspaceId,
+              isEncryptedWorkspace: false,
+              lodyMachineId: machineId,
+              machineOwnerUserId: machine?.ownerUserId,
+              scheduleId,
+              enabled: document.definition.enabled,
+              trigger: nextTrigger,
+              activeFrom: nextActiveFrom,
+            })
+          : false;
+        try {
+          await saveScheduledMessage({
+            runtime,
+            actorId: user.id,
+            scheduleId,
+            ...identity,
+            create: false,
+            draft: {
+              title,
+              machineId,
+              agent,
+              destination,
+              misfirePolicy,
+              overlapPolicy,
+              retryPolicy,
+              prompt: text,
+              message,
+              trigger: nextTrigger,
+            },
           });
+        } catch (saveError) {
+          if (didSyncAlarm) {
+            void syncUpsertScheduleAlarm({
+              workspaceId: savedWorkspaceId,
+              isEncryptedWorkspace: false,
+              lodyMachineId: document.definition.machineId,
+              machineOwnerUserId: machine?.ownerUserId,
+              scheduleId,
+              enabled: document.definition.enabled,
+              trigger: document.definition.trigger,
+              activeFrom: document.definition.activeFrom,
+            }).catch(() => {});
+          }
+          throw saveError;
         }
       });
       onSaved();
@@ -201,7 +221,9 @@ export function ScheduledMessageEditor({
       setError(
         cause instanceof Error && cause.message === 'SCHEDULE_TIME_PASSED'
           ? t('scheduledMessage.futureTime')
-          : t('scheduledMessage.saveError')
+          : cause instanceof CloudMachineScheduleAlarmError
+            ? cause.message
+            : t('scheduledMessage.saveError')
       );
     } finally {
       setSaving(false);

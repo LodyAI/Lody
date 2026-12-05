@@ -7746,5 +7746,7 @@
   "cloudMachines.compute.confirmSpecProcessesStopped": "重新啟動期間（約 10–20 秒）正在執行的 Agent 任務與背景處理程序將會停止。",
   "cloudMachines.compute.confirmSpecActiveSessionsWarning": "此雲端機器目前有 {{count}} 個活躍工作階段，重新啟動將會中斷這些工作階段。",
   "cloudMachines.compute.errorFallback": "雲端機器發生錯誤。請嘗試重新喚醒，或移除後重新建立。",
-  "cloudMachines.schedules.upgrade": "請升級此雲端機器版本後再使用排程任務。"
+  "cloudMachines.schedules.upgrade": "請升級此雲端機器版本後再使用排程任務。",
+  "cloudMachines.schedules.offlineRequired": "請連線至網際網路後再儲存或更新雲端機器排程任務。",
+  "cloudMachines.schedules.syncFailed": "無法同步雲端機器排程鬧鐘，請檢查網路後重試。"
 }

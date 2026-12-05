@@ -7746,5 +7746,7 @@
   "cloudMachines.compute.confirmSpecProcessesStopped": "Las tareas de agente y procesos en segundo plano en ejecución se detendrán durante el reinicio de 10–20 segundos.",
   "cloudMachines.compute.confirmSpecActiveSessionsWarning": "{{count}} sesión(es) activa(s) en esta máquina en la nube se interrumpirán por el reinicio.",
   "cloudMachines.compute.errorFallback": "La máquina en la nube encontró un error. Intenta activarla de nuevo o elimínala y vuelve a crearla.",
-  "cloudMachines.schedules.upgrade": "Actualiza esta máquina en la nube para usar programaciones."
+  "cloudMachines.schedules.upgrade": "Actualiza esta máquina en la nube para usar programaciones.",
+  "cloudMachines.schedules.offlineRequired": "Conéctate a internet antes de guardar o actualizar una programación de máquina en la nube.",
+  "cloudMachines.schedules.syncFailed": "No se pudo sincronizar la alarma de programación de la máquina en la nube. Verifica tu conexión e inténtalo de nuevo."
 }

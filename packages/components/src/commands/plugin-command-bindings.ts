@@ -152,7 +152,6 @@ export function usePluginCommandBindings(
       await guard([]);
       check();
       const savedWorkspaceId = runtime!.workspaceId;
-      const savedUserId = actor!;
       const isEncrypted = runtime!.contentMode === 'e2ee';
       const isCloudMachine = store.get(workspaceCloudMachinesByIdAtom).has(machineId as MachineId);
       return (await executeScheduleCommand(
@@ -165,15 +164,21 @@ export function usePluginCommandBindings(
         check,
         {
           isCloudMachine,
-          onEnabledChanged: (info) => {
-            if (!isEncrypted) {
-              void syncUpsertScheduleAlarm({
-                workspaceId: savedWorkspaceId,
-                userId: savedUserId,
-                isEncryptedWorkspace: false,
-                ...info,
-              });
-            }
+          beforeEnabledChanged: async (info) => {
+            if (isEncrypted) return false;
+            return await syncUpsertScheduleAlarm({
+              workspaceId: savedWorkspaceId,
+              isEncryptedWorkspace: false,
+              ...info,
+            });
+          },
+          rollbackEnabledChanged: async (info) => {
+            if (isEncrypted) return false;
+            return await syncUpsertScheduleAlarm({
+              workspaceId: savedWorkspaceId,
+              isEncryptedWorkspace: false,
+              ...info,
+            });
           },
           onRunNow: (targetMachineId) => {
             void ensureCloudMachineAwake(targetMachineId, { reason: 'send' });
