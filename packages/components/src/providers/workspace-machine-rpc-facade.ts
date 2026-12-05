@@ -1,6 +1,3 @@
-import { requireEncryptedRoostOwner } from '../lib/encrypted-roost-history';
-import { RoostHistoryError } from '../lib/roost-history-error';
-import { v5 as uuidv5 } from 'uuid';
 import {
   type CodeCollabOpenDiffManifestRequest,
   type CodeCollabOpenDiffManifestResponse,
@@ -73,9 +70,6 @@ import {
   IosSimulatorResponseSchema,
   type IosSimulatorCommand,
   type IosSimulatorResponse,
-  SessionHistoryReadQuerySchema,
-  SessionHistoryReadResponseSchema,
-  SessionHistoryWriteResponseSchema,
   type MachineProtocolCapabilities,
   type AgentConfigId,
   type CodeCollabRole,
@@ -131,10 +125,6 @@ import {
   type SessionEditAndResendResponse,
   type SessionEditAndResendSpec,
   type SessionTurnInputConfig,
-  type SessionHistoryReadResponse,
-  type SessionHistoryReadQuery,
-  type SessionHistoryWriteOperation,
-  type SessionHistoryWriteResponse,
   type WorkspaceId,
   sessionForkFailure,
   sessionEditAndResendFailure,
@@ -318,82 +308,6 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     options?.ownerSessionId === undefined
       ? {}
       : { ownerSessionId: options.ownerSessionId.toString() };
-
-  const requireSessionHistoryCapability = async (machineId: MachineId): Promise<void> => {
-    await deps.waitForContentAdmission?.();
-    if (!deps.protectedContent) {
-      throw new Error('Plaintext remote Roost history RPC is unavailable; use Streams sync.');
-    }
-    const machine = { protocolCapabilities: await deps.getMachineProtocolCapabilities(machineId) };
-    requireEncryptedRoostOwner(machine);
-  };
-
-  const requestSessionHistoryRead = async (
-    machineId: MachineId,
-    sessionId: SessionId,
-    query: SessionHistoryReadQuery,
-    options?: { timeoutMs?: number }
-  ): Promise<SessionHistoryReadResponse> => {
-    await requireSessionHistoryCapability(machineId);
-    if (!deps.requestEncryptedFeature) throw new Error('e2ee_feature_unavailable');
-    const response = await deps.requestEncryptedFeature({
-      method: 'session/history-read',
-      machineId,
-      workspaceId,
-      params: { sessionId, query: SessionHistoryReadQuerySchema.parse(query) },
-      timeoutMs: options?.timeoutMs ?? 30_000,
-    });
-    if (!response.ok) throw new Error(response.code ?? 'session_history_read_denied');
-    const read = SessionHistoryReadResponseSchema.parse(response.result);
-    if (read.sessionId !== sessionId) throw new Error('e2ee_rpc_request_binding');
-    if (!read.success) throw new RoostHistoryError('read', read.error ?? '', read.retryReason);
-    return read as SessionHistoryReadResponse;
-  };
-
-  const requestSessionHistoryWrite = async (
-    machineId: MachineId,
-    args: {
-      sessionId: SessionId;
-      operation: SessionHistoryWriteOperation;
-      payload: Record<string, unknown>;
-    },
-    options?: { timeoutMs?: number }
-  ): Promise<SessionHistoryWriteResponse> => {
-    await requireSessionHistoryCapability(machineId);
-    const { sessionId, operation, payload } = args;
-    const entry = payload.entry;
-    if (
-      !deps.requestEncryptedFeature ||
-      (operation !== 'accept_input' && operation !== 'accept_input_and_dispatch') ||
-      !entry ||
-      typeof entry !== 'object' ||
-      !('id' in entry) ||
-      typeof entry.id !== 'string' ||
-      !('e2eeIntent' in entry) ||
-      !entry.e2eeIntent
-    )
-      throw new Error('e2ee_history_write_unavailable');
-    const requestId = uuidv5(
-      JSON.stringify([workspaceId, machineId, sessionId, operation, entry.id]),
-      uuidv5.URL
-    ).replaceAll('-', '');
-    const response = await deps.requestEncryptedFeature(
-      {
-        method: 'session/history-write',
-        workspaceId,
-        machineId,
-        params: { sessionId, operation, payload: { entry: { ...entry } } },
-        timeoutMs: options?.timeoutMs ?? 30_000,
-      },
-      { requestId }
-    );
-    if (!response.ok) throw new Error(response.code ?? response.error);
-    const write = SessionHistoryWriteResponseSchema.parse(response.result);
-    if (write.sessionId !== sessionId || write.operation !== operation)
-      throw new Error('e2ee_rpc_request_binding');
-    if (!write.success) throw new RoostHistoryError('write', write.error ?? '');
-    return write as SessionHistoryWriteResponse;
-  };
 
   /**
    * File Preview v3. Its own transport wrapper (rather than `requestCodeCollab`)
@@ -2632,8 +2546,6 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     requestSessionFork,
     requestSessionEditAndResend,
     requestSessionDispatchTurn,
-    requestSessionHistoryRead,
-    requestSessionHistoryWrite,
     requestFilePreview,
     requestFileDownloadChunk,
     requestLocalCodeCollabFileIndex,

@@ -1,6 +1,7 @@
 import * as stylex from '@stylexjs/stylex';
 import { clearSessionImageCache } from '../lib/session-image-cache';
 import { roostHistoryDatabase } from '../lib/roost-history-cache';
+import { encryptedRoostReplicaDbName } from '../lib/roost-replica/db-names';
 import { subscribeAttachmentWorkspaceMode } from '@/lib/attachment-workspace-access';
 import { subscribeE2eeLedgerChanges } from './e2ee-runtime-notifications';
 import { onIpcEvent } from '@/lib/electron-ipc-client';
@@ -963,16 +964,16 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         if (!contentDisposal) {
           const contentAttempt = initialization.then(async () => {
             const results = await Promise.allSettled([
-              contentClosed ? undefined : encryptedAccess?.close(),
               workspaceClosed ? undefined : workspaceRuntime?.dispose(),
+              contentClosed ? undefined : encryptedAccess?.close(),
             ]);
             const failures: unknown[] = [];
             for (const [index, result] of results.entries()) {
               if (result.status === 'fulfilled') {
-                if (index === 0) contentClosed = true;
-                else workspaceClosed = true;
+                if (index === 0) workspaceClosed = true;
+                else contentClosed = true;
               } else {
-                const stage = index === 0 ? 'content' : 'runtime';
+                const stage = index === 0 ? 'runtime' : 'content';
                 if (!reportedCloseFailures.has(stage)) {
                   reportedCloseFailures.add(stage);
                   reportWorkspaceCloseFailure(stage, result.reason);
@@ -1365,7 +1366,12 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         // lody* IndexedDB + Cache Storage now — before the runtime opens the repo
         // DB, while nothing holds those databases open. No-op on normal boots.
         await maybeClearLodyCacheOnBoot([
-          ...(localIdentity ? [roostHistoryDatabase(encryptedLocalInstance(localIdentity))] : []),
+          ...(localIdentity
+            ? [
+                roostHistoryDatabase(encryptedLocalInstance(localIdentity)),
+                encryptedRoostReplicaDbName(encryptedLocalInstance(localIdentity)),
+              ]
+            : []),
           `lody-loro-repo-db-${effectiveWorkspaceId}`,
           `lody-loro-stream-cursors-${effectiveWorkspaceId}`,
         ]);

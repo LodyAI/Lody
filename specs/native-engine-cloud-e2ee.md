@@ -1,6 +1,6 @@
 # Cloud sync and encrypted workspaces on the native engine
 
-Status: approved · [approval](https://github.com/LodyAI/Lody/pull/2955#issuecomment-7028570219)
+Status: draft
 Translation: current
 
 [中文](native-engine-cloud-e2ee.zh.md)
@@ -280,15 +280,26 @@ plaintext.
 Roost and native cloud sync **coexist**; neither migrates into the other in
 this design.
 
-Roost history stays with its owner machine and is read through owner
-subscription and RPC. Native Streams rooms carry Meta, catalogs and the Session
-control document. LSCE does not cover Roost streams. The engine's own RoostStream
-rooms are not used by Lody here.
+Plaintext and encrypted Roost history streams both sync directly over workspace
+Loro Streams (`{workspaceId}:sh:{sessionId}`) via explicit mode. Plaintext uses
+bucket `lody`; encrypted workspaces use bucket `lody-ec` protected with `LSCE v2`
+(`roost-update`, purpose code `10`, update batches only — never snapshots),
+with independent inner Roost author keys and signed `e2eeIntent` execution
+verification for both user turns (`entry.e2eeIntent`) and tool permission
+responses (`outcome.e2eeIntent`, kind `4`, binding the rendered prompt and
+outcome). Under workspace-wide epoch keys, Roost shares the same accepted
+shared-workspace content boundary as Loro ([session access](session-access.md#accepted-trust-boundary-and-later-phases));
+cryptographic isolation against unshared members is enforced on execution and
+permission verification rather than per-session stream encryption. Encrypted
+Roost history RPC (`session/history-read` and `session/history-write`) is
+removed. Native Streams rooms carry Meta, catalogs, and the Session control
+document; the engine's own `RoostStream` rooms are not used by Lody here
+(encrypted Roost currently runs through the JS Streams bridge and keeps the
+same wire format for future native adoption).
 
-Session read authority is backend independent. When Roost becomes the default
-history backend, and when E2EE gains Roost, both use the same
-[session read admission](session-access.md). This design adds no
-backend-specific grant.
+Session read authority is backend independent. Plaintext and encrypted Roost
+both use the same [session read admission](session-access.md). This design adds
+no backend-specific grant.
 
 ### 8. Web and the mobile webview
 

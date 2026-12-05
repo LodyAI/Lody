@@ -1485,24 +1485,6 @@ export class LoroDocumentManager {
     return this.encryptedWorkspace.signScheduleDeclaration(document, manualRunKey);
   }
 
-  async verifyRoostInput(sessionId: string, entry: SessionHistoryInput, signer: string) {
-    if (!this.encryptedWorkspace || entry.role !== 'user' || !entry.e2eeIntent)
-      throw new Error('e2ee_signature_missing');
-    const result = await Effect.runPromise(
-      this.encryptedWorkspace.resolveVerifiedExecutionOriginal(
-        {
-          workspaceId: this.workspaceId,
-          sessionId,
-          userTurnId: entry.id,
-          inputConfig: entry.inputConfig,
-        },
-        { readUserTurn: async () => entry }
-      )
-    );
-    if (!result || !('requesterDevice' in result) || result.requesterDevice !== signer)
-      throw new Error('e2ee_signature_invalid');
-  }
-
   /** Encrypted workspaces: the signed intent for an input this machine writes itself, to
    * store with it in the same commit. Ordinary workspaces need none. */
   async signMachineInput(

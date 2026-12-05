@@ -9,10 +9,6 @@ import {
   LocalMachineRpcRequestSchema,
   getServerNow,
   sessionHistoryWriteIntentDigest,
-  type SessionHistoryReadResponse,
-  SessionHistoryReadQuerySchema,
-  SessionHistoryReadResponseSchema,
-  SessionHistoryWriteResponseSchema,
   getMachineRoomId,
   getSessionRoomId,
   isContainedSession,
@@ -48,6 +44,7 @@ import {
 import { AuthClient } from '@/lib/auth';
 import { LoroDocumentManager } from '@/lib/loro/doc';
 import { createRoostSessionBackendFactory } from '@/session/roost-session-backend';
+import { createRoostNodeSessionServices } from '@/session/roost-node-session';
 import { createRoostRpcSessionServices } from '@/session/roost-rpc-session';
 import {
   callEncryptedReadFeature,
@@ -582,6 +579,17 @@ export function createCommandSessionHistoryFactory(
     const meta = await doc.getMetaState();
     if (!meta?.machineId || meta.id !== doc.sessionId)
       throw new Error('Session history owner is unavailable');
+    if (manager.isEncryptedWorkspace()) {
+      if (meta.machineId !== auth.machineId) {
+        throw new Error(
+          'Standalone CLI history access for encrypted Roost requires a session owned by this machine.'
+        );
+      }
+      if (!doc.encryptedRepositoryDirectory) {
+        throw new Error('The local encrypted Roost store is unavailable.');
+      }
+      return await createRoostNodeSessionServices(doc);
+    }
     const target = { auth, workspaceId, machineId: meta.machineId };
     const machine = (await manager.repo.getDocMeta(getMachineRoomId(meta.machineId)))?.meta as
       | MachineMeta
@@ -605,65 +613,6 @@ export function createCommandSessionHistoryFactory(
         localProjectId: child.project?.kind === 'local' ? child.project.localProjectId : undefined,
       };
     };
-    if (manager.isEncryptedWorkspace()) {
-      if (
-        !machineSupportsProtocolCapability(machine, MACHINE_PROTOCOL_CAPABILITIES.e2eeRoostHistory)
-      )
-        throw new Error('Update the owner machine to access encrypted Roost history.');
-      const send = async (request: Parameters<typeof manager.requestEncryptedFeature>[0]) => {
-        const requester = getSessionHistoryRequester();
-        const checkRequester = async () => {
-          if (!requester || requester.userId === auth.userId) return;
-          if (
-            request.method !== 'session/history-read' ||
-            requester.machineId !== auth.machineId ||
-            !(await manager.authorizeEncryptedSessionRead({
-              ...(await historyTarget()),
-              machineId: meta.machineId,
-              requesterUserId: requester.userId,
-            }))
-          )
-            throw new Error('e2ee_feature_requester');
-        };
-        await checkRequester();
-        const response = await manager.requestEncryptedFeature(request);
-        if (!response?.ok) throw new Error(response?.error ?? 'Encrypted owner history timed out');
-        await checkRequester();
-        return response.result;
-      };
-      const owner = { workspaceId, machineId: meta.machineId };
-      return createRoostRpcSessionServices(doc, {
-        coherentInspection: machineSupportsSessionHistoryInspection(machine),
-        encryptedInputOwner: meta.machineId,
-        read: async (query) => {
-          const response = SessionHistoryReadResponseSchema.parse(
-            await send({
-              ...owner,
-              method: 'session/history-read',
-              params: {
-                sessionId: doc.sessionId,
-                query: SessionHistoryReadQuerySchema.parse(query),
-              },
-            })
-          );
-          return response as SessionHistoryReadResponse;
-        },
-        write: async (operation, payload) => {
-          if (operation !== 'accept_input' && operation !== 'accept_input_and_dispatch')
-            throw new Error('Encrypted owner history operation unavailable');
-          const entry = payload.entry;
-          if (!entry || typeof entry !== 'object' || Array.isArray(entry))
-            throw new Error('Invalid encrypted history input');
-          return SessionHistoryWriteResponseSchema.parse(
-            await send({
-              ...owner,
-              method: 'session/history-write',
-              params: { sessionId: doc.sessionId, operation, payload: { entry: { ...entry } } },
-            })
-          );
-        },
-      });
-    }
     const mintReadProof = async () => {
       return await mintCliSessionHistoryReadProof({
         ...(await historyTarget()),

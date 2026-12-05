@@ -2006,4 +2006,63 @@ describe('RuntimeProvider warm workspace preparation', () => {
       setItem.call(this, key, value);
     });
   }
+
+  it('starts workspaceRuntime.dispose before encryptedAccess.close drops codeCollabRole and preserves runtime close failure stage', async () => {
+    ordinaryCloud();
+    listEncrypted();
+    const status = {
+      genesisHash: '11'.repeat(32),
+      signingPublicKey: '22'.repeat(32),
+      epoch: 0,
+      hasCurrentKey: true,
+      rotationRequired: false,
+      memberRole: 'member' as const,
+    };
+    environment.e2eeWorkspaces!.describe = async () => encryptedDescriptor('local:workspace');
+    environment.e2eeWorkspaces!.runtime = {
+      open: async () => status,
+      status: async () => status,
+      refresh: async () => status,
+      close: async () => {},
+    } as unknown as E2eeWorkspaceRuntime;
+
+    const events: string[] = [];
+    let unsubRole: (() => void) | undefined;
+    let shouldFailDispose = false;
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const reports = vi.spyOn(clientLog, 'recordClientLog');
+    vi.mocked(createWorkspaceRuntime).mockImplementation(async (deps) => {
+      unsubRole = deps.e2ee?.codeCollabRole?.subscribe(() => {
+        events.push(`role:${deps.e2ee?.codeCollabRole?.get()}`);
+      });
+      const baseDispose = prepared.dispose.bind(prepared);
+      prepared.dispose = async () => {
+        events.push('runtime.dispose');
+        if (shouldFailDispose) throw new Error('runtime dispose boom');
+        await baseDispose();
+      };
+      return prepared;
+    });
+
+    try {
+      await render();
+      expect(store.get(runtimeAtom)).toBe(prepared);
+      events.length = 0;
+
+      shouldFailDispose = true;
+      await act(async () => store.set(currentWorkspaceSlugAtom, null));
+      expect(events).toEqual(['runtime.dispose', 'role:read']);
+      expect(reports).toHaveBeenCalledWith(
+        'error',
+        'runtime.close_failed',
+        'Workspace close failed',
+        expect.objectContaining({ stage: 'runtime' })
+      );
+      shouldFailDispose = false;
+    } finally {
+      unsubRole?.();
+      errors.mockRestore();
+      reports.mockRestore();
+    }
+  });
 });

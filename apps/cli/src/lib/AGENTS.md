@@ -15,7 +15,7 @@ Before changing `machine-identity.ts`, `credentials-file.ts`, or `machine-identi
 
 ## Composition and transports
 
-- Encrypted local RPC allows iOS simulators; `session/dispatch-turn` stays blocked.
+- Encrypted local IPC serves iOS simulators and [Roost reads](../session/README.md#encrypted-roost-history). `session/dispatch-turn` stays blocked.
 
 - `session-command-environment.ts` `resolveDaemonTarget` is the sole binding and local-authority gate for daemon-hosted commands (`sameReplica`, `localHost`, `authority`, `nativeOwnerAccess`): bound ordinary daemon owners act on same-machine Sessions locally, while other accounts, remote targets, and `revoked`/`unauthorized`/`unknown` daemon states require cloud checks or fail closed.
 

@@ -226,15 +226,10 @@ import {
 } from '@/hooks/use-machine-flock-rows';
 import { createCodeCollabFileIndexCache } from '@/lib/code-collab-file-index-cache';
 import { getIpcServices, onIpcEvent, sendLocalSessionControl } from '@/lib/electron-ipc-client';
-import {
-  createRoostHistoryReplica,
-  type RoostHistoryReplica,
-} from '@/lib/roost-history-replica';
-import { requireEncryptedRoostOwner } from '../lib/encrypted-roost-history';
-import {
-  createRemoteRoostSessionDataFactory,
-  createRoostSessionDataFactoryForMachine,
-} from '@/lib/roost-session-bridge';
+import { createRoostHistoryReplica, type RoostHistoryReplica } from '@/lib/roost-history-replica';
+import { encryptedRoostReplicaDbName } from '@/lib/roost-replica/db-names';
+import { requireEncryptedRoostStreamsOwner } from '@/lib/encrypted-roost-streams';
+import { createRoostSessionDataFactoryForMachine } from '@/lib/roost-session-bridge';
 
 declare global {
   interface Window {
@@ -750,6 +745,19 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   let authTokenResolved = deps.token === null;
   const authTokenWaiters = new Set<() => void>();
   const activeRoostReplicas = new Set<RoostHistoryReplica>();
+  const closingRoostReplicas = new Set<Promise<void>>();
+  const unsubscribeRoostRole = protectedContent
+    ? deps.e2ee?.codeCollabRole?.subscribe(() => {
+        if (disposePromise || deps.e2ee?.codeCollabRole?.get() !== 'write') return;
+        for (const replica of activeRoostReplicas) replica.refresh();
+      })
+    : undefined;
+  const unsubscribeRoostEpochReady = protectedContent
+    ? deps.e2ee?.epochReady?.subscribe(() => {
+        if (disposePromise) return;
+        for (const replica of activeRoostReplicas) replica.refresh();
+      })
+    : undefined;
   const notifyAuthTokenWaiters = () => {
     for (const wake of authTokenWaiters) wake();
     authTokenWaiters.clear();
@@ -2367,8 +2375,6 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestSessionFork,
     requestSessionEditAndResend,
     requestSessionDispatchTurn,
-    requestSessionHistoryRead,
-    requestSessionHistoryWrite,
     requestFilePreview,
     requestFileDownloadChunk,
     requestLocalCodeCollabFileIndex,
@@ -4474,7 +4480,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           await pendingAttach.catch(() => undefined);
         }
         if (!authToken || disposePromise !== null) {
-          await Promise.allSettled([...activeRoostReplicas].map((replica) => replica.suspendSync()));
+          await Promise.allSettled(
+            [...activeRoostReplicas].map((replica) => replica.suspendSync())
+          );
         }
         cloudReconnectLoop?.stop();
         cloudMetaTracker?.dispose();
@@ -5573,10 +5581,11 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         if (!machineId) {
           throw new Error(`Roost session ${sessionId} has no owning machine`);
         }
-        if (protectedContent)
-          requireEncryptedRoostOwner({
+        if (protectedContent) {
+          requireEncryptedRoostStreamsOwner({
             protocolCapabilities: await getMachineProtocolCapabilities(machineId),
           });
+        }
         const machineRoomId = getMachineRoomId(machineId);
         let ownerMachineMeta: MachineMeta | undefined;
         const readerWakes = new Set<() => void>();
@@ -5649,83 +5658,94 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           workspaceId,
           machineId,
         };
-        rendererSessionDataFactory = protectedContent
-          ? createRemoteRoostSessionDataFactory({
-              ...sharedBridgeOptions,
-              cacheNamespace: encryptedLocalInstance(deps.e2eeLocalIdentity!),
-              live: () => false,
-              pollIntervalMs: 5000,
-              requestHistoryRead: async (targetMachineId, targetSessionId, query) =>
-                await requestSessionHistoryRead(targetMachineId, targetSessionId, query),
-              requestHistoryWrite: async ({
-                machineId: targetMachineId,
-                sessionId: targetSessionId,
-                operation,
-                payload,
-              }) =>
-                await requestSessionHistoryWrite(targetMachineId, {
-                  sessionId: targetSessionId,
-                  operation,
-                  payload,
-                }),
-            })
-          : createRoostSessionDataFactoryForMachine({
-              ...sharedBridgeOptions,
-              ...(cloudPlaneEnabled && Boolean(deps.accountId?.trim())
-                ? {
-                    onHistorySync: (next: RoostHistorySyncState) => {
-                      historySync = next;
-                      for (const listener of historySyncListeners) listener();
-                    },
-                    cloudHistory: (targetSessionId: SessionId) => {
-                      const replica = createRoostHistoryReplica({
-                        accountId: deps.accountId,
-                        workspaceId,
-                        sessionId: targetSessionId,
-                        webSocketEnabled: streamsWebSocketEnabled,
-                        wsAuthPoolKey,
-                        ...(streamsWebSocketEnabled
-                          ? { webSocketAuth: workspaceStreamsWebSocketAuth }
+        rendererSessionDataFactory = createRoostSessionDataFactoryForMachine({
+          ...sharedBridgeOptions,
+          ...(protectedContent
+            ? { cacheNamespace: encryptedLocalInstance(deps.e2eeLocalIdentity!) }
+            : {}),
+          ...(cloudPlaneEnabled && Boolean(deps.accountId?.trim())
+            ? {
+                onHistorySync: (next: RoostHistorySyncState) => {
+                  historySync = next;
+                  for (const listener of historySyncListeners) listener();
+                },
+                cloudHistory: (targetSessionId: SessionId) => {
+                  const roostE2ee = protectedContent
+                    ? (() => {
+                        const resolveRoost = deps.e2ee?.resolveRoost;
+                        if (!resolveRoost) throw new Error('e2ee_content_unavailable');
+                        return {
+                          provider: resolveRoost(targetSessionId),
+                          readPolicy: 'encrypted-only' as const,
+                          writePolicy: 'encrypt' as const,
+                        };
+                      })()
+                    : undefined;
+                  const replica = createRoostHistoryReplica({
+                    accountId: deps.accountId,
+                    workspaceId,
+                    sessionId: targetSessionId,
+                    ...(protectedContent
+                      ? {
+                          dbName: encryptedRoostReplicaDbName(
+                            encryptedLocalInstance(deps.e2eeLocalIdentity!)
+                          ),
+                          resolveBucketId: () => deps.e2ee?.bucketId(),
+                          e2ee: roostE2ee,
+                          canWrite: () => deps.e2ee?.codeCollabRole?.get() === 'write',
+                        }
+                      : {}),
+                    webSocketEnabled: streamsWebSocketEnabled,
+                    wsAuthPoolKey,
+                    ...(streamsWebSocketEnabled
+                      ? { webSocketAuth: workspaceStreamsWebSocketAuth }
+                      : {}),
+                    isSyncAllowed: () =>
+                      !disposePromise && (Boolean(authToken) || !authTokenResolved),
+                    resolveStreamsTransport: (accessOptions) =>
+                      getWorkspaceStreamsGrant({
+                        forceRefresh: accessOptions?.forceRefresh,
+                        ...(accessOptions?.previousToken !== undefined
+                          ? { previousToken: accessOptions.previousToken }
                           : {}),
-                        isSyncAllowed: () =>
-                          !disposePromise && (Boolean(authToken) || !authTokenResolved),
-                        resolveStreamsTransport: (accessOptions) =>
-                          getWorkspaceStreamsGrant({
-                            forceRefresh: accessOptions?.forceRefresh,
-                            ...(accessOptions?.previousToken !== undefined
-                              ? { previousToken: accessOptions.previousToken }
-                              : {}),
-                            signal: accessOptions?.signal
-                              ? AbortSignal.any([accessOptions.signal, sessionReaderAbort.signal])
-                              : sessionReaderAbort.signal,
-                          }),
-                      });
-                      activeRoostReplicas.add(replica);
-                      const originalDispose = replica.dispose;
-                      return {
-                        ...replica,
-                        dispose: () => {
-                          activeRoostReplicas.delete(replica);
-                          originalDispose();
-                        },
-                      };
+                        signal: accessOptions?.signal
+                          ? AbortSignal.any([accessOptions.signal, sessionReaderAbort.signal])
+                          : sessionReaderAbort.signal,
+                      }),
+                  });
+                  activeRoostReplicas.add(replica);
+                  const closeTracked = (): Promise<void> => {
+                    activeRoostReplicas.delete(replica);
+                    const closing = replica.close().finally(() => {
+                      closingRoostReplicas.delete(closing);
+                    });
+                    closingRoostReplicas.add(closing);
+                    return closing;
+                  };
+                  return {
+                    ...replica,
+                    close: closeTracked,
+                    dispose: () => {
+                      void closeTracked();
                     },
-                  }
-                : {}),
-              live: () => machineSupportsSessionHistorySubscription(ownerMachineMeta),
-              resolvePlane: async (targetMachineId) => {
-                await waitForContentAdmission();
-                const plane = await targetRouter.resolvePlaneForMachine(targetMachineId, {
-                  timeoutMs: LOCAL_MACHINE_ID_READY_TIMEOUT_MS,
-                });
-                if (plane === 'local' && !getIpcServices()) {
-                  throw new Error(
-                    `Roost session ${sessionId} is local, but the Electron session-control bridge is unavailable`
-                  );
-                }
-                return plane;
-              },
+                  };
+                },
+              }
+            : {}),
+          live: () => machineSupportsSessionHistorySubscription(ownerMachineMeta),
+          resolvePlane: async (targetMachineId) => {
+            await waitForContentAdmission();
+            const plane = await targetRouter.resolvePlaneForMachine(targetMachineId, {
+              timeoutMs: LOCAL_MACHINE_ID_READY_TIMEOUT_MS,
             });
+            if (plane === 'local' && !getIpcServices()) {
+              throw new Error(
+                `Roost session ${sessionId} is local, but the Electron session-control bridge is unavailable`
+              );
+            }
+            return plane;
+          },
+        });
       }
       conversation = createConversationSession(sessionDoc, {
         sessionId,
@@ -6338,6 +6358,10 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   // the CLI over the local plane (specs/local-first-two-plane.md 作者规则).
   const workspaceWriter = createDirectWorkspaceWriter({
     repo,
+    protectedContent,
+    ...(protectedContent && deps.e2ee?.signPermissionResponse
+      ? { signPermissionResponse: deps.e2ee.signPermissionResponse }
+      : {}),
     acquireSessionStore: sessionStoreCache.acquire,
     releaseSessionStoreRef: sessionStoreCache.releaseRef,
     acquirePreviewVisualCommentStore: previewVisualCommentStoreCache.acquire,
@@ -6661,15 +6685,19 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         await encryptedDispatch?.close();
         encryptedDispatch = undefined;
       });
-      await closeStep('readers', () => {
+      await closeStep('readers', async () => {
         authTokenResolved = true;
         notifyAuthTokenWaiters();
-        for (const replica of activeRoostReplicas) replica.dispose();
+        const replicas = [...activeRoostReplicas];
         activeRoostReplicas.clear();
         sessionReaderAbort.abort();
         windowBootstrap?.close();
         sharedWindowDocuments.clear();
         streamsTokenAbort?.abort();
+        await Promise.allSettled([
+          ...replicas.map((replica) => replica.close()),
+          ...closingRoostReplicas,
+        ]);
       });
       const reconnectsClosed = Promise.all([
         localReconnectLoop?.close(),
@@ -6710,6 +6738,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         untrackPresenceSync();
         unsubscribeStartupAcpCapabilitiesPresence();
         unsubscribePresenceSyncState?.();
+        unsubscribeRoostRole?.();
+        unsubscribeRoostEpochReady?.();
         untrackMachineMonitorSync();
         untrackPromptSuggestionSync();
         document.removeEventListener('visibilitychange', handleVisibilityChange);
@@ -6803,6 +6833,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       await closeStep('io-drain', async () => {
         await Promise.allSettled([
           ...pendingWebAttaches,
+          ...closingRoostReplicas,
           metaRoomJoinPromise,
           localTransportAttachPromise,
           localStartupPromise,
@@ -7059,6 +7090,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     ...(prepareEncryptedDispatch ? { prepareEncryptedDispatch } : {}),
     ...(protectedContent && deps.e2ee?.signScheduleDeclaration
       ? { signScheduleDeclaration: deps.e2ee.signScheduleDeclaration }
+      : {}),
+    ...(protectedContent && deps.e2ee?.signPermissionResponse
+      ? { signPermissionResponse: deps.e2ee.signPermissionResponse }
       : {}),
     repo,
     accountId: deps.accountId ?? null,

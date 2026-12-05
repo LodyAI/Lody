@@ -120,6 +120,13 @@ import {
   HistoryEntryWriteSchema,
   parseHistoryWrite,
   PermissionOutcomeSchema,
+  applyPermissionRequestToToolCall,
+  extractPermissionResponsePrompt,
+  extractPermissionResponsePromptFromRequest,
+  permissionResponsePromptKey,
+  planAgentHistoryMutation,
+  stripPermissionOutcomeE2eeIntent,
+  type PermissionResponsePromptBinding,
   MachineId,
   WorkspaceId,
   SessionId,
@@ -192,7 +199,7 @@ import {
   E2EE_ACP_INTERACTION_PROTOCOL_VERSION,
   E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION,
   E2EE_REMOTE_CONTROL_PROTOCOL_VERSION,
-  E2EE_ROOST_HISTORY_PROTOCOL_VERSION,
+  E2EE_ROOST_STREAMS_PROTOCOL_VERSION,
   E2EE_SESSION_FORK_PROTOCOL_VERSION,
   SORBET_CREDENTIALS_PROTOCOL_VERSION,
   SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
@@ -981,6 +988,14 @@ export class MessageHandler {
   // Track permission wait time: requestId -> timestamp when permission was requested
   private readonly permissionRequestStartTimes = new Map<string, number>();
   private readonly pendingPermissionRequests = new Map<SessionId, Set<string>>();
+  private readonly authenticToolCallsBySession = new Map<
+    SessionId,
+    Map<string, SessionHistoryInput>
+  >();
+  private authenticToolCallListenersBySession?: Map<
+    SessionId,
+    Map<string, Set<(toolCall: Extract<MessageContent, { type: 'tool_call' }>) => void>>
+  >;
   private static readonly MACHINE_ACCESS_REGISTRATION_CACHE_TTL_MS = 20 * 60_000;
   private machineAccessRegistrationInFlight: Promise<void> | null = null;
   private machineAccessRegistrationExpiresAtMs = 0;
@@ -4769,7 +4784,7 @@ export class MessageHandler {
                 e2eeSessionFork: E2EE_SESSION_FORK_PROTOCOL_VERSION,
                 e2eeSessionEditAndResend: E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION,
                 e2eeRemoteControl: E2EE_REMOTE_CONTROL_PROTOCOL_VERSION,
-                e2eeRoostHistory: E2EE_ROOST_HISTORY_PROTOCOL_VERSION,
+                e2eeRoostStreams: E2EE_ROOST_STREAMS_PROTOCOL_VERSION,
               }
             : {}),
           ...(this.sorbetCredentials
@@ -5429,6 +5444,7 @@ export class MessageHandler {
     // Some best-effort deletion tails may consult transient session state for
     // diagnostics. Re-assert the deletion barrier before returning so those
     // reads cannot leave an empty state record behind.
+    this.authenticToolCallsBySession?.delete(sessionId);
     this.store.deleteSession(sessionId);
     void this.worktreeGc.schedule();
   }
@@ -5916,6 +5932,7 @@ export class MessageHandler {
       state.acpUpdateBuffer = [];
     }
     await this.quiesceCodeCollabTurnPersistenceForDeletion(sessionId);
+    this.authenticToolCallsBySession?.delete(sessionId);
     this.store.deleteSession(sessionId);
   }
 
@@ -6176,6 +6193,199 @@ export class MessageHandler {
     return out;
   }
 
+  private recordAuthenticEncryptedToolCalls(
+    sessionId: SessionId,
+    assistantEntryId: string,
+    persistedNotifications: readonly AcpSessionNotification[],
+    model?: ModelInfo
+  ): void {
+    if (!this.workspaceDocument.isEncryptedWorkspace?.()) return;
+    const toolUpdates = persistedNotifications.filter((notification) => {
+      if (
+        notification.update.sessionUpdate !== 'tool_call' &&
+        notification.update.sessionUpdate !== 'tool_call_update'
+      ) {
+        return false;
+      }
+      const toolCallId = (notification.update as { toolCallId?: unknown }).toolCallId;
+      return typeof toolCallId === 'string' && toolCallId.length > 0;
+    });
+    if (toolUpdates.length === 0) return;
+    let turns = this.authenticToolCallsBySession?.get(sessionId);
+    if (!turns) {
+      turns = new Map<string, SessionHistoryInput>();
+      this.authenticToolCallsBySession?.set(sessionId, turns);
+    }
+    const seed: SessionHistoryInput[] = [...turns.values()];
+    if (!turns.has(assistantEntryId)) {
+      seed.push({
+        id: assistantEntryId,
+        role: 'assistant',
+        timestamp: new Date(getServerNow()).toISOString(),
+        items: [],
+        fileDiff: [],
+      });
+    }
+    const next = planAgentHistoryMutation(
+      seed,
+      toolUpdates.map((value) => ({ kind: 'notification' as const, value })),
+      model,
+      { targetAssistantEntryId: assistantEntryId }
+    ).history;
+    for (const entry of next) {
+      if (entry.role !== 'assistant' || !entry.id) continue;
+      if (turns.has(entry.id)) turns.delete(entry.id);
+      turns.set(entry.id, entry);
+    }
+    while (turns.size > 16) {
+      const oldestTurnId = turns.keys().next().value;
+      if (oldestTurnId === undefined) break;
+      turns.delete(oldestTurnId);
+    }
+    const sessionListeners = this.authenticToolCallListenersBySession?.get(sessionId);
+    if (sessionListeners && sessionListeners.size > 0) {
+      const touchedIds = new Set<string>();
+      for (const notification of toolUpdates) {
+        const toolCallId = (notification.update as { toolCallId?: unknown }).toolCallId;
+        if (typeof toolCallId === 'string' && sessionListeners.has(toolCallId)) {
+          touchedIds.add(toolCallId);
+        }
+      }
+      for (const toolCallId of touchedIds) {
+        const latest = this.findAuthenticEncryptedToolCall(sessionId, assistantEntryId, toolCallId);
+        if (
+          !latest ||
+          typeof latest !== 'object' ||
+          Array.isArray(latest) ||
+          (latest as { type?: unknown }).type !== 'tool_call'
+        ) {
+          continue;
+        }
+        const listeners = sessionListeners.get(toolCallId);
+        if (!listeners) continue;
+        for (const listener of [...listeners]) {
+          listener(latest as Extract<MessageContent, { type: 'tool_call' }>);
+        }
+      }
+    }
+  }
+
+  private subscribeAuthenticEncryptedToolCall(
+    sessionId: SessionId,
+    toolCallId: string,
+    listener: (toolCall: Extract<MessageContent, { type: 'tool_call' }>) => void
+  ): () => void {
+    this.authenticToolCallListenersBySession ??= new Map();
+    let byTool = this.authenticToolCallListenersBySession.get(sessionId);
+    if (!byTool) {
+      byTool = new Map();
+      this.authenticToolCallListenersBySession.set(sessionId, byTool);
+    }
+    let listeners = byTool.get(toolCallId);
+    if (!listeners) {
+      listeners = new Set();
+      byTool.set(toolCallId, listeners);
+    }
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+      if (listeners.size === 0) byTool.delete(toolCallId);
+      if (byTool.size === 0) this.authenticToolCallListenersBySession?.delete(sessionId);
+    };
+  }
+
+  private recordAuthenticEncryptedPermissionToolCall(
+    sessionId: SessionId,
+    assistantEntryId: string | undefined,
+    requestId: string,
+    request: RequestPermissionRequest
+  ): Extract<MessageContent, { type: 'tool_call' }> {
+    const prior = this.findAuthenticEncryptedToolCall(
+      sessionId,
+      assistantEntryId,
+      request.toolCall.toolCallId
+    );
+    const merged = applyPermissionRequestToToolCall(requestId, request, prior);
+    if (assistantEntryId && this.workspaceDocument.isEncryptedWorkspace?.()) {
+      let turns = this.authenticToolCallsBySession?.get(sessionId);
+      if (!turns) {
+        turns = new Map<string, SessionHistoryInput>();
+        this.authenticToolCallsBySession?.set(sessionId, turns);
+      }
+      let targetTurnId = assistantEntryId;
+      if (
+        !turns
+          .get(targetTurnId)
+          ?.items?.some(
+            (item) => item.type === 'tool_call' && item.toolCallId === merged.toolCallId
+          )
+      ) {
+        for (const [id, entry] of [...turns.entries()].reverse()) {
+          if (
+            entry.role === 'assistant' &&
+            Array.isArray(entry.items) &&
+            entry.items.some(
+              (item) => item.type === 'tool_call' && item.toolCallId === merged.toolCallId
+            )
+          ) {
+            targetTurnId = id;
+            break;
+          }
+        }
+      }
+      const existing = turns.get(targetTurnId);
+      const items = Array.isArray(existing?.items) ? [...existing.items] : [];
+      const existingIdx = items.findIndex(
+        (item) => item.type === 'tool_call' && item.toolCallId === merged.toolCallId
+      );
+      if (existingIdx >= 0) items[existingIdx] = merged;
+      else items.push(merged);
+      const updated: SessionHistoryInput = existing
+        ? { ...existing, items }
+        : {
+            id: targetTurnId,
+            role: 'assistant',
+            timestamp: new Date(getServerNow()).toISOString(),
+            items,
+            fileDiff: [],
+          };
+      turns.delete(targetTurnId);
+      turns.set(targetTurnId, updated);
+      while (turns.size > 16) {
+        const oldestTurnId = turns.keys().next().value;
+        if (oldestTurnId === undefined) break;
+        turns.delete(oldestTurnId);
+      }
+    }
+    return merged;
+  }
+
+  private findAuthenticEncryptedToolCall(
+    sessionId: SessionId,
+    turnId: string | undefined,
+    toolCallId: string
+  ): unknown {
+    const turns = this.authenticToolCallsBySession?.get(sessionId);
+    if (!turns || turns.size === 0) return undefined;
+    const findInEntry = (entry: SessionHistoryInput | undefined) => {
+      if (!entry || entry.role !== 'assistant' || !Array.isArray(entry.items)) return undefined;
+      for (const item of entry.items) {
+        if (item.type === 'tool_call' && item.toolCallId === toolCallId) return item;
+      }
+      return undefined;
+    };
+    if (turnId) {
+      const direct = findInEntry(turns.get(turnId));
+      if (direct) return direct;
+    }
+    for (const entry of [...turns.values()].reverse()) {
+      if (turnId && entry.id === turnId) continue;
+      const found = findInEntry(entry);
+      if (found) return found;
+    }
+    return undefined;
+  }
+
   private async appendACPUpdatesToAssistantEntry(args: {
     sessionId: SessionId;
     sessionDoc: SessionDocument;
@@ -6219,6 +6429,14 @@ export class MessageHandler {
               const ownerTurnId = assistantEntryId ?? args.turnId;
               await this.collectCodeCollabStandardDiffs(args.sessionId, ownerTurnId, diffs);
               if (ownerTurnId !== args.turnId) lateEvidenceOwners.add(ownerTurnId);
+            },
+            onPersistedBatch: (persistedBatch, targetAssistantEntryId) => {
+              this.recordAuthenticEncryptedToolCalls(
+                args.sessionId,
+                targetAssistantEntryId ?? args.assistantEntryId,
+                persistedBatch,
+                args.modelInfo
+              );
             },
             backend,
           },
@@ -7347,7 +7565,7 @@ export class MessageHandler {
                 e2eeSessionFork: E2EE_SESSION_FORK_PROTOCOL_VERSION,
                 e2eeSessionEditAndResend: E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION,
                 e2eeRemoteControl: E2EE_REMOTE_CONTROL_PROTOCOL_VERSION,
-                e2eeRoostHistory: E2EE_ROOST_HISTORY_PROTOCOL_VERSION,
+                e2eeRoostStreams: E2EE_ROOST_STREAMS_PROTOCOL_VERSION,
               }
             : {}),
           ...(this.sorbetCredentials
@@ -8345,12 +8563,9 @@ export class MessageHandler {
 
   async handleLocalMachineRpc(
     request: LocalMachineRpcRequestValidated,
-    signal?: AbortSignal,
-    context?: import('./e2ee/feature-rpc').EncryptedFeatureContext
+    signal?: AbortSignal
   ): Promise<LocalMachineRpcResponse> {
     try {
-      if (request.method === 'session/history-write' && context)
-        return await this.handleEncryptedHistoryWrite(request, context);
       const result = await this.dispatchLocalMachineRpc(request, signal);
       return { ok: true, result };
     } catch (error) {
@@ -8537,17 +8752,6 @@ export class MessageHandler {
     };
 
     switch (request.method) {
-      case 'session/history-write':
-        throw new Error('e2ee_verified_request_required');
-      case 'session/history-read':
-        return SessionHistoryReadResponseSchema.parse(
-          await this.readSessionHistoryForRpc(
-            request.params.sessionId,
-            request.params.query,
-            signal
-          )
-        );
-
       case 'machine/acp-interaction':
         throw new Error('e2ee_feature_unavailable');
       case 'machine/status':
@@ -9262,33 +9466,6 @@ export class MessageHandler {
     return await this.withdrawQueuedInput(args);
   }
 
-  private async handleEncryptedHistoryWrite(
-    request: Extract<LocalMachineRpcRequestValidated, { method: 'session/history-write' }>,
-    context: import('./e2ee/feature-rpc').EncryptedFeatureContext
-  ): Promise<LocalMachineRpcResponse> {
-    const { sessionId, operation, payload } = request.params;
-    const entry = parseHistoryWrite(HistoryEntryWriteSchema, payload.entry) as SessionHistoryInput;
-    if (!context.requester || entry.userId !== context.requester.accountId)
-      throw new Error('e2ee_feature_requester');
-    await this.workspaceDocument.verifyRoostInput(sessionId, entry, context.requesterDevice);
-    const assertCurrent = () => {
-      if (
-        !context.authority ||
-        context.authority.signal.aborted ||
-        context.signal.aborted ||
-        !context.authority.isCurrent()
-      )
-        throw new Error('e2ee_authority_changed');
-    };
-    assertCurrent();
-    return {
-      ok: true,
-      result: SessionHistoryWriteResponseSchema.parse(
-        await this.writeSessionHistoryForRpc(sessionId, operation, { entry }, assertCurrent)
-      ),
-    };
-  }
-
   /** Session and project work the encrypted receiver admitted for a verified signer. It
    * runs as the signer's execution identity, passed beside the signed request. */
   async handleEncryptedSessionWork(
@@ -9524,9 +9701,12 @@ export class MessageHandler {
   private async readSessionHistoryForRpc(
     sessionId: SessionId,
     query: SessionHistoryReadQuery & { inlineOnly?: true },
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    source: MessageDispatchSource = 'runtime'
   ): Promise<SessionHistoryReadResponse> {
     try {
+      if (this.encryptedAttachments && source !== 'local')
+        throw new Error('e2ee_history_backend_unavailable');
       await this.resolveSessionHistoryOwnerSessionId(sessionId, { signal });
       this.touchSession(sessionId);
       const sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
@@ -9882,8 +10062,7 @@ export class MessageHandler {
   private async writeSessionHistoryForRpc(
     sessionId: SessionId,
     operation: SessionHistoryWriteOperation,
-    rawPayload: Record<string, unknown>,
-    assertCurrent?: () => void
+    rawPayload: Record<string, unknown>
   ): Promise<SessionHistoryWriteResponse> {
     try {
       await this.resolveSessionHistoryOwnerSessionId(sessionId);
@@ -9893,9 +10072,7 @@ export class MessageHandler {
       if (backend.kind !== 'roost') {
         throw new Error(`Session ${sessionId} does not use Roost history.`);
       }
-      if (this.encryptedAttachments && !assertCurrent)
-        throw new Error('e2ee_verified_request_required');
-      assertCurrent?.();
+      if (this.encryptedAttachments) throw new Error('e2ee_verified_request_required');
       const payload = rawPayload;
       let result: unknown;
       switch (operation) {
@@ -9903,8 +10080,7 @@ export class MessageHandler {
           if (!backend.inputAcceptance?.acceptAndDispatch)
             throw new Error('Input dispatch is unavailable');
           const receipt = await backend.inputAcceptance.acceptAndDispatch(
-            parseHistoryWrite(HistoryEntryWriteSchema, payload.entry) as never,
-            assertCurrent
+            parseHistoryWrite(HistoryEntryWriteSchema, payload.entry) as never
           );
           result = receipt;
           if (receipt.status === 'accepted' && receipt.active && !this.cleanedUp)
@@ -9914,8 +10090,7 @@ export class MessageHandler {
         case 'accept_input':
           if (!backend.inputAcceptance) throw new Error('Input acceptance is unavailable');
           result = await backend.inputAcceptance.accept(
-            parseHistoryWrite(HistoryEntryWriteSchema, payload.entry) as never,
-            assertCurrent
+            parseHistoryWrite(HistoryEntryWriteSchema, payload.entry) as never
           );
           break;
         case 'append':
@@ -10019,7 +10194,8 @@ export class MessageHandler {
   ): Promise<void> {
     if (
       message.workspaceId !== this.workspaceId ||
-      (this.encryptedAttachments && dispatchContext.source !== 'local')
+      (this.encryptedAttachments &&
+        (dispatchContext.source !== 'local' || message.machineId !== this.machineId))
     ) {
       dispatchContext.send({
         type: 'session/history-read_response',
@@ -10029,7 +10205,14 @@ export class MessageHandler {
       });
       return;
     }
-    dispatchContext.send(await this.readSessionHistoryForRpc(message.sessionId, message.query));
+    dispatchContext.send(
+      await this.readSessionHistoryForRpc(
+        message.sessionId,
+        message.query,
+        undefined,
+        dispatchContext.source
+      )
+    );
   }
 
   private async handleSessionHistorySubscription(
@@ -10064,13 +10247,16 @@ export class MessageHandler {
     message: SessionHistoryWriteRequest,
     dispatchContext: MessageDispatchContext
   ): Promise<void> {
-    if (message.workspaceId !== this.workspaceId) {
+    if (message.workspaceId !== this.workspaceId || this.encryptedAttachments) {
       dispatchContext.send({
         type: 'session/history-write_response',
         sessionId: message.sessionId,
         operation: message.operation,
         success: false,
-        error: `Workspace mismatch for session ${message.sessionId}`,
+        error:
+          message.workspaceId !== this.workspaceId
+            ? `Workspace mismatch for session ${message.sessionId}`
+            : 'Session history write access was refused.',
       });
       return;
     }
@@ -11846,13 +12032,23 @@ export class MessageHandler {
       : agentClient?.getAutomaticToolPermissionOutcome(request, false);
     if (automaticOutcome) {
       try {
-        await updatePermissionOutcomeInHistory(
-          doc,
-          requestId,
-          automaticOutcome,
-          this.logger,
-          backend
-        );
+        if (
+          backend.kind === 'roost' &&
+          backend.adoptPermissionOutcome &&
+          this.workspaceDocument.isEncryptedWorkspace?.()
+        ) {
+          await backend.adoptPermissionOutcome(requestId, automaticOutcome, {
+            ...(permissionTurnId ? { turnId: permissionTurnId } : {}),
+          });
+        } else {
+          await updatePermissionOutcomeInHistory(
+            doc,
+            requestId,
+            automaticOutcome,
+            this.logger,
+            backend
+          );
+        }
       } catch (error) {
         this.logger.error(
           `[${sessionId}] Failed to persist automatic permission outcome: ${formatErrorMessage(error)}`
@@ -11861,6 +12057,54 @@ export class MessageHandler {
       }
       capturePermissionResolved('allow', { resolutionSource: 'run_config_auto_approve' });
       return { outcome: automaticOutcome };
+    }
+
+    const authenticPermissionPrompts = new Map<string, PermissionResponsePromptBinding>();
+    const recordAuthenticPermissionPrompt = (
+      prompt: PermissionResponsePromptBinding | undefined
+    ) => {
+      const key = prompt ? permissionResponsePromptKey(prompt) : undefined;
+      if (!prompt || !key) return;
+      if (authenticPermissionPrompts.has(key)) authenticPermissionPrompts.delete(key);
+      authenticPermissionPrompts.set(key, prompt);
+      while (authenticPermissionPrompts.size > 32) {
+        const oldestKey = authenticPermissionPrompts.keys().next().value;
+        if (oldestKey === undefined) break;
+        authenticPermissionPrompts.delete(oldestKey);
+      }
+    };
+    const recordAuthenticToolCallPrompt = (toolCall: unknown) => {
+      if (!toolCall || typeof toolCall !== 'object' || Array.isArray(toolCall)) return;
+      const permissionRequest = (toolCall as { permissionRequest?: unknown }).permissionRequest;
+      if (permissionRequest !== undefined) {
+        const candidateRequestId =
+          typeof permissionRequest === 'object' &&
+          permissionRequest !== null &&
+          !Array.isArray(permissionRequest)
+            ? (permissionRequest as { requestId?: unknown }).requestId
+            : undefined;
+        if (candidateRequestId !== requestId) return;
+        recordAuthenticPermissionPrompt(extractPermissionResponsePrompt(toolCall));
+        return;
+      }
+      recordAuthenticPermissionPrompt(
+        extractPermissionResponsePromptFromRequest(requestId, request, toolCall)
+      );
+    };
+    let unsubscribeAuthenticToolCall: (() => void) | undefined;
+    if (this.workspaceDocument.isEncryptedWorkspace?.()) {
+      unsubscribeAuthenticToolCall = this.subscribeAuthenticEncryptedToolCall(
+        sessionId,
+        request.toolCall.toolCallId,
+        recordAuthenticToolCallPrompt
+      );
+      const initialToolCall = this.recordAuthenticEncryptedPermissionToolCall(
+        sessionId,
+        permissionTurnId,
+        requestId,
+        request
+      );
+      recordAuthenticToolCallPrompt(initialToolCall);
     }
 
     const pendingRequests = this.pendingPermissionRequests.get(sessionId) ?? new Set<string>();
@@ -11946,6 +12190,8 @@ export class MessageHandler {
       let resolving = false;
 
       const cleanup = () => {
+        unsubscribeAuthenticToolCall?.();
+        unsubscribeAuthenticToolCall = undefined;
         unsubscribeConfig?.();
         unsubscribeConfig = undefined;
         if (unsubscribe) {
@@ -11965,24 +12211,46 @@ export class MessageHandler {
       ) => {
         if (resolved || resolving) return;
         resolving = true;
-        let effectiveOutcome = outcome;
+        let effectiveOutcome = stripPermissionOutcomeE2eeIntent(
+          outcome as PermissionOutcome
+        ) as RequestPermissionResponse['outcome'];
 
         if (persistOutcome) {
           try {
-            const applied = await updatePermissionOutcomeInHistory(
-              doc,
-              requestId,
-              outcome,
-              this.logger,
-              backend
-            );
-            if (!applied) {
-              // A user decision may have committed while the automatic path was
-              // awaiting its history read. The history writer is conditional;
-              // adopt the already-persisted outcome instead of returning the
-              // automatic result that lost the race.
+            if (
+              backend.kind === 'roost' &&
+              backend.adoptPermissionOutcome &&
+              this.workspaceDocument.isEncryptedWorkspace?.()
+            ) {
+              // Encrypted Roost writes machine-decided outcomes onto the
+              // authoritative assistant turn via `adoptPermissionOutcome` below
+              // instead of emitting an unsigned `permission_response` record.
               const storedOutcome = await readStoredOutcome();
-              effectiveOutcome = storedOutcome ?? { outcome: 'cancelled' };
+              if (storedOutcome) {
+                effectiveOutcome = stripPermissionOutcomeE2eeIntent(
+                  storedOutcome as PermissionOutcome
+                ) as RequestPermissionResponse['outcome'];
+              }
+            } else {
+              const applied = await updatePermissionOutcomeInHistory(
+                doc,
+                requestId,
+                effectiveOutcome,
+                this.logger,
+                backend
+              );
+              if (!applied) {
+                // A user decision may have committed while the automatic path was
+                // awaiting its history read. The history writer is conditional;
+                // adopt the already-persisted outcome instead of returning the
+                // automatic result that lost the race.
+                const storedOutcome = await readStoredOutcome();
+                effectiveOutcome = storedOutcome
+                  ? (stripPermissionOutcomeE2eeIntent(
+                      storedOutcome as PermissionOutcome
+                    ) as RequestPermissionResponse['outcome'])
+                  : { outcome: 'cancelled' };
+              }
             }
           } catch (error) {
             this.logger.error(
@@ -12100,26 +12368,89 @@ export class MessageHandler {
       };
 
       // Check if outcome already exists (e.g., from a previous device). Reads the
-      // exact assistant turn when its identity is available.
+      // exact assistant turn when its identity is available. On encrypted workspaces,
+      // every history-sourced outcome must carry a valid `e2eeIntent` signed by a
+      // device authorized to execute on this machine and session's local projects.
       const readStoredOutcome = async (): Promise<
         RequestPermissionResponse['outcome'] | undefined
       > => {
-        const history = permissionTurnId
-          ? await backend
-              .readTurn(permissionTurnId)
-              .then((read) => (read.state === 'ready' ? [read.turn as SessionHistoryInput] : []))
-          : await backend.readHistorySelection((rows) => {
-              const first = rows.findIndex((row) =>
-                row.items?.some(
-                  (item) =>
-                    item.type === 'tool_call' &&
-                    (item.permissionRequest as { requestId?: unknown } | undefined)?.requestId ===
-                      requestId
-                )
-              );
-              return first < 0 ? [] : [first];
+        const readTurnOutcome = async () => {
+          const history = permissionTurnId
+            ? await backend
+                .readTurn(permissionTurnId)
+                .then((read) => (read.state === 'ready' ? [read.turn as SessionHistoryInput] : []))
+            : await backend.readHistorySelection((rows) => {
+                const first = rows.findIndex((row) =>
+                  row.items?.some(
+                    (item) =>
+                      item.type === 'tool_call' &&
+                      (item.permissionRequest as { requestId?: unknown } | undefined)?.requestId ===
+                        requestId
+                  )
+                );
+                return first < 0 ? [] : [first];
+              });
+          return findPermissionOutcomeInHistory(history, requestId);
+        };
+        if (!this.workspaceDocument.isEncryptedWorkspace?.()) {
+          return await readTurnOutcome();
+        }
+        const candidates: PermissionOutcome[] = [];
+        if (backend.readPermissionResponses) {
+          candidates.push(
+            ...(await backend.readPermissionResponses(
+              requestId,
+              permissionTurnId ? { turnId: permissionTurnId } : undefined
+            ))
+          );
+        }
+        const turnOutcome = await readTurnOutcome();
+        if (turnOutcome) candidates.push(turnOutcome as PermissionOutcome);
+        if (!candidates.length) return undefined;
+        let localProjectIds: readonly string[];
+        try {
+          localProjectIds = await this.resolveSessionExecutionScope(sessionId);
+        } catch (error) {
+          this.logger.debug(
+            `[${sessionId}] Refusing encrypted permission outcome ${requestId}: execution scope unavailable (${formatErrorMessage(error)})`
+          );
+          return undefined;
+        }
+        const latestTrackedToolCall = this.findAuthenticEncryptedToolCall(
+          sessionId,
+          permissionTurnId,
+          request.toolCall.toolCallId
+        );
+        if (latestTrackedToolCall) {
+          recordAuthenticToolCallPrompt(latestTrackedToolCall);
+        }
+        if (authenticPermissionPrompts.size === 0) {
+          this.logger.debug(
+            `[${sessionId}] Refusing encrypted permission outcome ${requestId}: prompt binding unavailable`
+          );
+          return undefined;
+        }
+        const promptsToCheck = [...authenticPermissionPrompts.values()].reverse();
+        for (const candidate of candidates) {
+          let lastReason: string | undefined;
+          for (const prompt of promptsToCheck) {
+            const verified = await this.workspaceDocument.verifyEncryptedPermissionResponse({
+              sessionId,
+              requestId,
+              outcome: candidate,
+              prompt,
+              localProjectIds,
             });
-        return findPermissionOutcomeInHistory(history, requestId);
+            if (verified.allowed) {
+              return verified.outcome as RequestPermissionResponse['outcome'];
+            }
+            lastReason = verified.reason;
+          }
+          this.logger.debug(
+            `[${sessionId}] Ignoring unverified encrypted permission outcome ${requestId}: ${lastReason}`
+          );
+        }
+        return undefined;
       };
       let checkingHistory = false;
       let historyCheckRequested = false;
@@ -12198,21 +12529,32 @@ export class MessageHandler {
             resolutionSource: usesProviderAutoResolution ? 'provider_auto_resolution' : 'timeout',
           });
 
-          // Update history to mark as cancelled due to timeout
-          try {
-            await updatePermissionOutcomeInHistory(
-              doc,
-              requestId,
-              { outcome: 'cancelled' },
-              this.logger,
-              backend
-            );
-          } catch (error) {
-            this.logger.error(
-              `[${sessionId}] Failed to update permission timeout in history: ${formatErrorMessage(
-                error
-              )}`
-            );
+          // Update history to mark as cancelled due to timeout. On encrypted Roost,
+          // `resolveWithOutcome` below writes the authoritative cancellation onto the
+          // assistant turn via `adoptPermissionOutcome` without emitting an unsigned
+          // `permission_response` record.
+          if (
+            !(
+              backend.kind === 'roost' &&
+              backend.adoptPermissionOutcome &&
+              this.workspaceDocument.isEncryptedWorkspace?.()
+            )
+          ) {
+            try {
+              await updatePermissionOutcomeInHistory(
+                doc,
+                requestId,
+                { outcome: 'cancelled' },
+                this.logger,
+                backend
+              );
+            } catch (error) {
+              this.logger.error(
+                `[${sessionId}] Failed to update permission timeout in history: ${formatErrorMessage(
+                  error
+                )}`
+              );
+            }
           }
 
           void resolveWithOutcome({ outcome: 'cancelled' });
@@ -13052,6 +13394,7 @@ export class MessageHandler {
   cancelPendingPermissionRequests(): void {
     this.permissionRequestStartTimes.clear();
     this.pendingPermissionRequests.clear();
+    this.authenticToolCallsBySession?.clear();
   }
 
   /**
@@ -13707,6 +14050,7 @@ export class MessageHandler {
 
     // 4. Drop transient tracking last — only after all cleanup succeeded,
     //    so getTrackedSessionIds() can still see it for retry if steps above throw.
+    this.authenticToolCallsBySession?.delete(sessionId);
     this.store.deleteSession(sessionId);
 
     this.logger.debug(`[GC] Session ${sessionId} cleaned`);

@@ -339,7 +339,7 @@ export function SessionHistoryReader({
   const canReadThroughStreams =
     backend === 'roost' &&
     runtime?.cloudStreamsEnabled &&
-    runtime.contentMode === 'plaintext';
+    (runtime.contentMode === 'plaintext' || runtime.contentMode === 'e2ee');
   const machineUnavailable =
     backend === 'roost' && onlineStatus === 'offline' && !canReadThroughStreams;
   const { history, historySync, ready, synced, loadError } = useSessionDoc(sessionId, {
