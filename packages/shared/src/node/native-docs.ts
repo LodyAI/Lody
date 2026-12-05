@@ -11,14 +11,12 @@ import { scheduleDocSchema } from '../schedule-schema';
 import { isNativePreviewCommentDocId, isNativeScheduleDocId } from '../native-workspace-meta-ipc';
 import { previewVisualCommentDocSchema } from '../preview-comment-schema';
 import {
-  isNativeNamespaceReceiveHalted,
   MIGRATIONS_ROOM,
   nativeLocalImportOptions,
   nativeRoomEncryption,
   nativeWriteOptions,
   observeLoroDoc,
   observeLoroPaths,
-  onNativeNamespaceReceiveHalt,
   syncNativeColdRooms,
   withNativeWriter,
 } from './native-repo';
@@ -219,13 +217,14 @@ export function createNativeDocs(
       if (legacy)
         await importLegacyDoc(client, namespace, docId, legacy.source, () => legacy.load(docId));
       let first: Uint8Array | undefined;
+      let opened = false;
       const observation = await observeNativeDoc(
         client,
         namespace,
         docId,
         (event) => {
           if (event.kind === 'snapshot') {
-            if (first === undefined) first = event.file;
+            if (!opened && first === undefined) first = event.file;
             else onUpdate(event.file);
           } else if (event.kind === 'changes') {
             for (const update of event.updates) onUpdate(update);
@@ -239,6 +238,7 @@ export function createNativeDocs(
         await observation.release().catch(() => {});
         throw error;
       }
+      opened = true;
       const close = () => observation.release();
       if (!first?.byteLength) return { close };
       return known ? { update: first, close } : { snapshot: first, close };
@@ -333,25 +333,20 @@ export function createNativeRemoteHistoryPort(
       let stopped = false;
       const observation = (async () => {
         await created;
-        if (stopped || isNativeNamespaceReceiveHalted(client, namespace)) {
+        if (stopped) {
           return { ready: Promise.resolve(), release: async () => undefined };
         }
         return observeLoroPaths(client, namespace, room, (event) => {
-          if (stopped || isNativeNamespaceReceiveHalted(client, namespace)) return;
+          if (stopped) return;
           if (event.kind === 'reset') listener({ kind: 'reset' });
           else if (event.kind === 'changes') listener({ kind: 'changes', changes: event.changes });
         });
       })();
-      const releaseObservation = () => {
-        stopped = true;
-        void observation.then((handle) => handle.release()).catch(() => {});
-      };
-      const offHalt = onNativeNamespaceReceiveHalt(client, namespace, releaseObservation);
       return {
         ready: observation.then((handle) => handle.ready),
         close: () => {
-          offHalt();
-          releaseObservation();
+          stopped = true;
+          void observation.then((handle) => handle.release()).catch(() => {});
         },
       };
     },

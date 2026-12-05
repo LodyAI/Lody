@@ -7,7 +7,7 @@ import {
 import type { makeE2eeRpcNative } from '@lody/loro-streams-rpc/e2ee-native';
 import type { LoroStreamsJsonStreamClient } from '@lody/loro-streams-rpc';
 import type { AuthorizeEncryptedExecution } from './agent-execution';
-import { RealtimeJournal, type RealtimeStartPermit } from './realtime-journal';
+import { RealtimeJournal } from './realtime-journal';
 
 const attempt = <A>(body: () => A) => Effect.try({ try: body, catch: (cause) => cause });
 /** Where a receiver writes response frames for one request. Streams appends to the
@@ -30,7 +30,6 @@ export function makeEncryptedRpcReceiver(options: {
   client?: LoroStreamsJsonStreamClient;
   trace?: (event: E2eeRpcTiming) => void;
 }) {
-  const pendingResponses = new Map<string, { permit: RealtimeStartPermit; frame: Uint8Array }>();
   const deliver = options.client ? makeEncryptedStreamsEnvelopeDelivery(options.client) : null;
   return Effect.fnUntraced(function* (
     envelope: { id: string; frame: string },
@@ -70,15 +69,15 @@ export function makeEncryptedRpcReceiver(options: {
     const prior = yield* attempt(() => journal.readResponse(request, 0));
     let response = prior;
     if (response) {
-      pendingResponses.delete(opened.requestId);
+      journal.deletePendingResponse?.(request);
     }
     if (!response) {
-      const pending = pendingResponses.get(opened.requestId);
+      const pending = journal.readPendingResponse?.(request) ?? null;
       if (pending) {
         response = yield* attempt(() =>
           journal.retainResponse(pending.permit, { index: 0, frame: pending.frame })
         );
-        pendingResponses.delete(opened.requestId);
+        journal.deletePendingResponse?.(request);
       }
     }
     if (!response) {
@@ -94,29 +93,36 @@ export function makeEncryptedRpcReceiver(options: {
       }
     }
     if (!response) {
-      if (pendingResponses.size >= 32 || journal.hasPendingAckCapacity?.() === false) return;
-      yield* options.native.retainIncoming(options.machineId, opened);
-      if (!options.isOpen() || authorization.isCurrent?.() === false) return;
-      const claim = yield* attempt(() => journal.claim(request));
-      if (claim.state !== 'claimed') return;
-      yield* mark('journal', opened.args.userTurnId);
-      const ack = yield* Effect.tryPromise({
-        try: () => options.offer(opened.args),
-        catch: (cause) => cause,
-      });
-      yield* Effect.result(
-        attempt(() => journal.retainPendingAck?.(claim.permit, JSON.stringify(ack)))
-      );
-      const sealed = yield* Effect.result(options.native.sealAck(options.machineId, opened, ack));
-      if (Result.isFailure(sealed)) return;
-      response = sealed.success;
-      const originalResponse = response;
-      pendingResponses.set(opened.requestId, { permit: claim.permit, frame: originalResponse });
-      yield* attempt(() =>
-        journal.retainResponse(claim.permit, { index: 0, frame: originalResponse })
-      );
-      pendingResponses.delete(opened.requestId);
-      // ACK remains progress. Never finish the distinct agent-start execution claim here.
+      const reserved =
+        journal.reservePendingSlot !== undefined
+          ? journal.reservePendingSlot(request)
+          : journal.hasPendingAckCapacity?.() !== false;
+      if (!reserved) return;
+      response = yield* Effect.gen(function* () {
+        yield* options.native.retainIncoming(options.machineId, opened);
+        if (!options.isOpen() || authorization.isCurrent?.() === false) return null;
+        const claim = yield* attempt(() => journal.claim(request));
+        if (claim.state !== 'claimed') return null;
+        yield* mark('journal', opened.args.userTurnId);
+        const ack = yield* Effect.tryPromise({
+          try: () => options.offer(opened.args),
+          catch: (cause) => cause,
+        });
+        yield* Effect.result(
+          attempt(() => journal.retainPendingAck?.(claim.permit, JSON.stringify(ack)))
+        );
+        const sealed = yield* Effect.result(options.native.sealAck(options.machineId, opened, ack));
+        if (Result.isFailure(sealed)) return null;
+        const originalResponse = sealed.success;
+        journal.retainMemoryPendingResponse?.(claim.permit, originalResponse);
+        yield* attempt(() =>
+          journal.retainResponse(claim.permit, { index: 0, frame: originalResponse })
+        );
+        journal.deletePendingResponse?.(request);
+        // ACK remains progress. Never finish the distinct agent-start execution claim here.
+        return originalResponse;
+      }).pipe(Effect.ensuring(Effect.sync(() => journal.releasePendingSlot?.(request))));
+      if (!response) return;
     }
     if (!options.isOpen() || authorization.isCurrent?.() === false) return;
     const saved = response;

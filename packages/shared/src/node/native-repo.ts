@@ -183,37 +183,54 @@ export const nativeLocalImportOptions = (client: RepoClient, namespace: string) 
  */
 const namespaceRemote = new WeakMap<RepoClient, Map<string, string>>();
 const namespaceReceiveHalted = new WeakMap<RepoClient, Map<string, boolean>>();
-const namespaceReceiveHaltListeners = new WeakMap<RepoClient, Map<string, Set<() => void>>>();
+const namespaceReceiveHaltListeners = new WeakMap<
+  RepoClient,
+  Map<string, Set<(halted: boolean) => void | Promise<void>>>
+>();
 export function isNativeNamespaceReceiveHalted(client: RepoClient, namespace: string): boolean {
   return namespaceReceiveHalted.get(client)?.get(namespace) === true;
 }
-export function setNativeNamespaceReceiveHalted(
+export async function setNativeNamespaceReceiveHalted(
   client: RepoClient,
   namespace: string,
   halted: boolean
-): void {
+): Promise<void> {
   let byNamespace = namespaceReceiveHalted.get(client);
   if (!byNamespace) namespaceReceiveHalted.set(client, (byNamespace = new Map()));
+  const wasHalted = byNamespace.get(namespace) === true;
   if (halted) {
     byNamespace.set(namespace, true);
     const listeners = namespaceReceiveHaltListeners.get(client)?.get(namespace);
     if (listeners) {
+      const pending: Promise<void>[] = [];
       for (const listener of [...listeners]) {
-        try {
-          listener();
-        } catch {
-          undefined;
+        const result = listener(true);
+        if (result && typeof (result as Promise<void>).then === 'function') {
+          pending.push(result as Promise<void>);
         }
       }
+      if (pending.length > 0) await Promise.all(pending);
     }
   } else {
     byNamespace.delete(namespace);
+    if (wasHalted) {
+      const listeners = namespaceReceiveHaltListeners.get(client)?.get(namespace);
+      if (listeners) {
+        for (const listener of [...listeners]) {
+          try {
+            void listener(false);
+          } catch {
+            undefined;
+          }
+        }
+      }
+    }
   }
 }
 export function onNativeNamespaceReceiveHalt(
   client: RepoClient,
   namespace: string,
-  listener: () => void
+  listener: (halted: boolean) => void | Promise<void>
 ): () => void {
   let byNamespace = namespaceReceiveHaltListeners.get(client);
   if (!byNamespace) namespaceReceiveHaltListeners.set(client, (byNamespace = new Map()));
@@ -540,6 +557,7 @@ type Loader<U> = (
  */
 function observe<U extends Update>(
   client: RepoClient,
+  namespace: string,
   subscribe: (onUpdate: (update: U) => void) => Opening,
   load: Loader<U>,
   onChanges: (update: U) => void,
@@ -555,22 +573,25 @@ function observe<U extends Update>(
     rejectReady = reject;
   });
   ready.catch(() => {});
+  const isHalted = () => isNativeNamespaceReceiveHalted(client, namespace);
   const stopState = client.onConnectionStateChange((state) => {
     if (active && state !== 'connected') onInvalidated();
   });
   const begin = () => {
+    if (!active || isHalted()) return;
     const opening: Opening = subscribe((update) => {
-      if (!active || current !== opening) return;
+      if (!active || current !== opening || isHalted()) return;
       if (update.kind === 'gap') {
         onInvalidated();
         void opening.handle.release().catch(() => {});
         begin();
       } else if (update.kind === 'snapshot') {
-        const isCurrent = () => active && current === opening && loading === pending;
+        const isCurrent = () => active && current === opening && loading === pending && !isHalted();
         const pending = load(update, isCurrent);
         loading = pending;
         void (async () => {
           if (client.connectionState !== 'connected') await client.whenConnected();
+          if (!isCurrent()) return;
           if (await pending.run()) {
             if (loading === pending) loading = undefined;
             resolveReady();
@@ -591,7 +612,22 @@ function observe<U extends Update>(
       if (current === opening) rejectReady(error);
     });
   };
-  begin();
+  const stopHalt = onNativeNamespaceReceiveHalt(client, namespace, async (halted) => {
+    if (!active) return;
+    if (halted) {
+      loading = undefined;
+      const opening = current;
+      current = undefined;
+      if (!opening) return;
+      const result = await opening.handle.release();
+      if (result.status !== 'acknowledged' && client.connectionState === 'connected')
+        throw new Error('native_repo_release_unconfirmed');
+    } else if (!current) {
+      begin();
+    }
+  });
+  if (isHalted()) resolveReady();
+  else begin();
   return {
     ready,
     whenVisible: (txId) => {
@@ -601,6 +637,7 @@ function observe<U extends Update>(
     async release() {
       active = false;
       stopState();
+      stopHalt();
       const opening = current;
       if (!opening) return;
       const result = await opening.handle.release();
@@ -625,6 +662,7 @@ export function observeFlock(
 ): FlockObservation {
   return observe<FlockChangesUpdate>(
     client,
+    namespace,
     (onUpdate) =>
       client.beginFlockChangesSubscription(namespace, room, prefix, onUpdate, { snapshot: false }),
     (_update, isCurrent) => {
@@ -686,6 +724,7 @@ export function observeFlockRegisters(
 ): FlockObservation {
   return observe<FlockChangesUpdate>(
     client,
+    namespace,
     (onUpdate) =>
       client.beginFlockChangesSubscription(namespace, room, [], onUpdate, {
         snapshot: false,
@@ -733,6 +772,7 @@ export function observeLoroDoc(
 ): FlockObservation {
   return observe<LoroUpdates>(
     client,
+    namespace,
     (onUpdate) => client.beginLoroUpdatesSubscription(namespace, room, onUpdate),
     (_update, isCurrent) => {
       const buffered: Uint8Array[] = [];
@@ -773,12 +813,14 @@ export function observeLoroPaths(
 ): FlockObservation {
   return observe<LoroPathChanges>(
     client,
+    namespace,
     (onUpdate) => client.beginLoroPathsSubscription(namespace, room, onUpdate),
-    (update) => {
+    (update, isCurrent) => {
       const buffered: LoroPathChange[] = [];
       return {
         buffer: (next) => buffered.push(...next.changes),
         async run() {
+          if (!isCurrent()) return false;
           listener({ kind: 'reset', txId: update.roomTxId });
           if (buffered.length)
             listener({ kind: 'changes', changes: buffered, txId: update.roomTxId });

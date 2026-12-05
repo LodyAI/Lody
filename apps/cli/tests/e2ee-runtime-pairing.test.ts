@@ -6044,6 +6044,148 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
           expect(recoveredToken.token).toBe('tok-1');
           attachedNative.close();
 
+          const {
+            observeFlockRegisters,
+            observeLoroDoc,
+            observeLoroPaths,
+            setNativeNamespaceReceiveHalted,
+          } = yield* Effect.promise(() => import('@lody/shared/node/native-repo'));
+          let obsSubscribes = 0;
+          let obsReleases = 0;
+          const docCallbacks: Array<(u: unknown) => void> = [];
+          const flockCallbacks: Array<(u: unknown) => void> = [];
+          const pathCallbacks: Array<(u: unknown) => void> = [];
+          const obsClient = {
+            connectionState: 'connected',
+            whenConnected: async () => undefined,
+            onConnectionStateChange: () => () => undefined,
+            beginLoroUpdatesSubscription: (
+              _ns: string,
+              _r: unknown,
+              onUpdate: (u: unknown) => void
+            ) => {
+              obsSubscribes++;
+              docCallbacks.push(onUpdate);
+              queueMicrotask(() => onUpdate({ kind: 'snapshot', roomTxId: obsSubscribes }));
+              return {
+                ready: Promise.resolve(),
+                handle: {
+                  release: async () => {
+                    obsReleases++;
+                    return { status: 'acknowledged' };
+                  },
+                  whenVisible: async () => undefined,
+                },
+              };
+            },
+            exportLoroRaw: async () => ({ bytes: new Uint8Array([1, 2]), roomTxId: obsSubscribes }),
+            beginFlockChangesSubscription: (
+              _ns: string,
+              _r: unknown,
+              _p: unknown,
+              onUpdate: (u: unknown) => void
+            ) => {
+              obsSubscribes++;
+              flockCallbacks.push(onUpdate);
+              queueMicrotask(() => onUpdate({ kind: 'snapshot', roomTxId: obsSubscribes }));
+              return {
+                ready: Promise.resolve(),
+                handle: {
+                  release: async () => {
+                    obsReleases++;
+                    return { status: 'acknowledged' };
+                  },
+                  whenVisible: async () => undefined,
+                },
+              };
+            },
+            exportFlockRaw: async () => ({
+              bytes: new Uint8Array([3, 4]),
+              roomTxId: obsSubscribes,
+            }),
+            beginLoroPathsSubscription: (
+              _ns: string,
+              _r: unknown,
+              onUpdate: (u: unknown) => void
+            ) => {
+              obsSubscribes++;
+              pathCallbacks.push(onUpdate);
+              queueMicrotask(() => onUpdate({ kind: 'snapshot', roomTxId: obsSubscribes }));
+              return {
+                ready: Promise.resolve(),
+                handle: {
+                  release: async () => {
+                    obsReleases++;
+                    return { status: 'acknowledged' };
+                  },
+                  whenVisible: async () => undefined,
+                },
+              };
+            },
+          };
+          const docEvents: string[] = [];
+          const flockEvents: string[] = [];
+          const pathEvents: string[] = [];
+          const resumedAll = Promise.withResolvers<void>();
+          const checkResumed = () => {
+            if (docEvents.length >= 2 && flockEvents.length >= 2 && pathEvents.length >= 2) {
+              resumedAll.resolve();
+            }
+          };
+          const obsDoc = observeLoroDoc(
+            obsClient as never,
+            'workspace',
+            { kind: 'loro_doc', id: 'd1' },
+            (e) => {
+              docEvents.push(e.kind);
+              checkResumed();
+            }
+          );
+          const obsFlock = observeFlockRegisters(
+            obsClient as never,
+            'workspace',
+            { kind: 'flock', id: 'f1' },
+            (e) => {
+              flockEvents.push(e.kind);
+              checkResumed();
+            }
+          );
+          const obsPaths = observeLoroPaths(
+            obsClient as never,
+            'workspace',
+            { kind: 'loro_doc', id: 'p1' },
+            (e) => {
+              pathEvents.push(e.kind);
+              checkResumed();
+            }
+          );
+          yield* Effect.promise(() => Promise.all([obsDoc.ready, obsFlock.ready, obsPaths.ready]));
+          expect(obsSubscribes).toBe(3);
+          expect(docEvents).toEqual(['snapshot']);
+          expect(flockEvents).toEqual(['snapshot']);
+          expect(pathEvents).toEqual(['reset']);
+          yield* Effect.promise(() =>
+            setNativeNamespaceReceiveHalted(obsClient as never, 'workspace', true)
+          );
+          expect(obsReleases).toBe(3);
+          docCallbacks[0]!({ kind: 'changes', updates: [new Uint8Array([9])], txId: 99 });
+          flockCallbacks[0]!({ kind: 'changes', registers: [{ key: ['a'] }], txId: 99 });
+          pathCallbacks[0]!({ kind: 'changes', changes: [{ path: ['a'] }], txId: 99 });
+          expect(docEvents).toEqual(['snapshot']);
+          expect(flockEvents).toEqual(['snapshot']);
+          expect(pathEvents).toEqual(['reset']);
+          yield* Effect.promise(() =>
+            setNativeNamespaceReceiveHalted(obsClient as never, 'workspace', false)
+          );
+          yield* Effect.promise(() => resumedAll.promise);
+          expect(obsSubscribes).toBe(6);
+          expect(docEvents).toEqual(['snapshot', 'snapshot']);
+          expect(flockEvents).toEqual(['snapshot', 'snapshot']);
+          expect(pathEvents).toEqual(['reset', 'reset']);
+          yield* Effect.promise(() =>
+            Promise.all([obsDoc.release(), obsFlock.release(), obsPaths.release()])
+          );
+
           let tokenGate: ReturnType<
             typeof Promise.withResolvers<{
               token: string;
@@ -6431,6 +6573,45 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
             .get() as { maxPos: number };
           historyCheckDb.close();
           expect(historyMaxBeforeRecovery.maxPos).toBe(130);
+          let injectedRecordConflict = false;
+          yield* Effect.promise(() =>
+            expect(
+              openCliE2eeWorkspaceLegacy({
+                accountId: 'account',
+                workspaceId: 'workspace',
+                genesisHash: fx.genesisHex,
+                cloud: makeCloud(async (input) => {
+                  const start = input.cursor === 'page-2' ? 132 : (input.fromIndex ?? 0);
+                  const end = Math.min(recordsWithTwoExtra.length, start + 1);
+                  if (!injectedRecordConflict && start === 131) {
+                    injectedRecordConflict = true;
+                    const conflictDb = new DatabaseSync(join(runtimeDirForBoth, 'history.sqlite'));
+                    conflictDb
+                      .prepare('INSERT INTO records(position,record,locator) VALUES(?,?,?)')
+                      .run(131, forkedExtraRecord, 'p1:workspace:132:conflict');
+                    conflictDb.close();
+                  }
+                  return {
+                    ...page(recordsWithTwoExtra, start, end),
+                    nextCursor: end < recordsWithTwoExtra.length ? 'page-2' : null,
+                    workspaceId: 'workspace',
+                    genesisHash: fx.genesisHex,
+                  };
+                }, fetchMock),
+                keyring: noKeyring,
+                onUnavailable: () => undefined,
+              })
+            ).rejects.toThrow()
+          );
+          const pinAfterConflictDb = new DatabaseSync(join(runtimeDirForBoth, 'ledger-pin.sqlite'));
+          const pinAfterConflict = pinAfterConflictDb
+            .prepare('SELECT count FROM ledger_pin WHERE id=1')
+            .get() as { count: number };
+          pinAfterConflictDb.close();
+          expect(pinAfterConflict.count).toBe(131);
+          const cleanConflictDb = new DatabaseSync(join(runtimeDirForBoth, 'history.sqlite'));
+          cleanConflictDb.prepare('DELETE FROM records WHERE position=131').run();
+          cleanConflictDb.close();
           let injectedConcurrentStop = false;
           yield* Effect.promise(() =>
             expect(
@@ -6659,6 +6840,124 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
           expect(existsSync(join(abortDir, 'snapshot-downloads.sqlite'))).toBe(true);
 
           const runtimeDir = join(identityDir, 'runtime', materialTransport(prepared));
+          const crashHistoryDb = new DatabaseSync(join(runtimeDir, 'history.sqlite'));
+          const crashedRows = crashHistoryDb
+            .prepare(
+              'SELECT position,record,locator FROM records WHERE position >= 131 ORDER BY position ASC'
+            )
+            .all() as Array<{ position: number; record: Uint8Array; locator: string | null }>;
+          const crashedCache = crashHistoryDb
+            .prepare('SELECT name FROM cache WHERE id=1')
+            .get() as { name: string };
+          if (crashedRows.length > 0) {
+            crashHistoryDb.exec('BEGIN IMMEDIATE');
+            crashHistoryDb.prepare('DELETE FROM records WHERE position >= 131').run();
+            for (const row of crashedRows) {
+              crashHistoryDb
+                .prepare(
+                  'INSERT OR REPLACE INTO pending_recovery(position,record,locator) VALUES(?,?,?)'
+                )
+                .run(row.position, row.record, row.locator);
+            }
+            crashHistoryDb
+              .prepare(
+                'INSERT OR REPLACE INTO pending_recovery_meta(id,cache_name,target_length,target_head) VALUES(1,?,?,?)'
+              )
+              .run(crashedCache.name, 133, extraHash2.toBytes());
+            crashHistoryDb.exec('COMMIT');
+            crashHistoryDb.close();
+            const recoveredWs = yield* Effect.promise(() =>
+              openCliE2eeWorkspaceLegacy({
+                accountId: 'account',
+                workspaceId: 'workspace',
+                genesisHash: fx.genesisHex,
+                cloud: makeCloud(
+                  async () => ({
+                    ...page(
+                      recordsWithTwoExtra,
+                      recordsWithTwoExtra.length,
+                      recordsWithTwoExtra.length
+                    ),
+                    workspaceId: 'workspace',
+                    genesisHash: fx.genesisHex,
+                  }),
+                  fetchMock
+                ),
+                keyring: noKeyring,
+                onUnavailable: () => undefined,
+              })
+            );
+            let closeRetryHoldCalls = 0;
+            let failFirstHoldOnCloseTest = true;
+            const retryNativeClient = {
+              keyringConfigure: async () => undefined,
+              keyringAdmitDevices: async () => undefined,
+              keyringInstallEpoch: async () => undefined,
+              keyringSetSealEpoch: async () => undefined,
+              keyringSetDeviceSigner: async () => undefined,
+              keyringHoldSealing: async () => {
+                closeRetryHoldCalls++;
+                if (failFirstHoldOnCloseTest) {
+                  throw new Error('transient_hold_failure');
+                }
+              },
+              keyringReleaseSealing: async () => undefined,
+              setSnapshotPolicy: async () => undefined,
+              setLiveTransport: async () => undefined,
+              configureRemote: async () => undefined,
+              removeRemote: async () => undefined,
+              createRoom: async () => undefined,
+              holdRoomInterest: async () => ({ release: async () => undefined }),
+              subscribeRemoteStatus: async () => ({ unsubscribe: async () => undefined }),
+              onConnectionStateChange: () => () => undefined,
+              setAuthToken: async () => undefined,
+              registerAuthProvider: async () => undefined,
+              getRemoteStatus: async () => [],
+              flockBatch: async () => undefined,
+              subscribeAuthErrors: async () => ({ unsubscribe: async () => undefined }),
+            };
+            vi.useFakeTimers();
+            try {
+              const attachDuringHalt = recoveredWs.attachNativeEngine(
+                retryNativeClient as never,
+                directory
+              );
+              const lateStopDb = new DatabaseSync(join(identityDir, 'upgrade-halts.sqlite'));
+              lateStopDb
+                .prepare(
+                  'INSERT OR IGNORE INTO upgrade_halts(genesis_hash, position, head_hash, required_version, required_capabilities) VALUES(?,?,?,?,?)'
+                )
+                .run(fx.genesisHex, 200, 'dd'.repeat(32), 0, '');
+              lateStopDb.close();
+              yield* Effect.promise(() =>
+                expect(attachDuringHalt).rejects.toThrow('e2ee_upgrade_required')
+              );
+              const callsBeforeClose = closeRetryHoldCalls;
+              yield* Effect.promise(() => recoveredWs.close());
+              failFirstHoldOnCloseTest = false;
+              yield* Effect.promise(() => vi.advanceTimersByTimeAsync(1_100));
+              expect(closeRetryHoldCalls).toBeGreaterThan(callsBeforeClose);
+            } finally {
+              vi.useRealTimers();
+              const cleanLateStopDb = new DatabaseSync(join(identityDir, 'upgrade-halts.sqlite'));
+              cleanLateStopDb
+                .prepare('DELETE FROM upgrade_halts WHERE genesis_hash=? AND position=200')
+                .run(fx.genesisHex);
+              cleanLateStopDb.close();
+            }
+            const verifyCrashHistoryDb = new DatabaseSync(join(runtimeDir, 'history.sqlite'));
+            const recoveredMax = verifyCrashHistoryDb
+              .prepare('SELECT MAX(position) AS maxPos FROM records')
+              .get() as { maxPos: number };
+            const pendingMetaAfter = verifyCrashHistoryDb
+              .prepare('SELECT COUNT(*) AS cnt FROM pending_recovery_meta')
+              .get() as { cnt: number };
+            verifyCrashHistoryDb.close();
+            expect(recoveredMax.maxPos).toBe(132);
+            expect(pendingMetaAfter.cnt).toBe(0);
+          } else {
+            crashHistoryDb.close();
+          }
           const pinDb = new DatabaseSync(join(runtimeDir, 'ledger-pin.sqlite'));
           pinDb
             .prepare('UPDATE ledger_pin SET count=?,head=? WHERE id=1')

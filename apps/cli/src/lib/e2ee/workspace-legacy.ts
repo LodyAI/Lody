@@ -93,6 +93,33 @@ import {
 } from '@lody/e2ee-core/services';
 import type { RepoClient } from '@loro-dev/loro-repo-client';
 import { finishPendingNativeWipe } from '../loro/native-workspace-meta';
+
+const processPendingHaltHandles = new Set<NativeEncryptedWorkspace>();
+let processNativeHaltRetryTimer: ReturnType<typeof setTimeout> | undefined;
+const scheduleProcessNativeHaltRetry = () => {
+  if (processNativeHaltRetryTimer !== undefined || processPendingHaltHandles.size === 0) return;
+  processNativeHaltRetryTimer = setTimeout(() => {
+    processNativeHaltRetryTimer = undefined;
+    for (const handle of [...processPendingHaltHandles]) {
+      void handle.haltSealing().then(
+        () => {
+          if (processPendingHaltHandles.delete(handle)) {
+            handle.close();
+          }
+        },
+        (cause) => {
+          getLogger('e2ee').warn('[e2ee] native engine haltSealing failed; retrying', { cause });
+          scheduleProcessNativeHaltRetry();
+        }
+      );
+    }
+  }, 1_000);
+  processNativeHaltRetryTimer.unref?.();
+};
+const handOffPendingHaltHandle = (handle: NativeEncryptedWorkspace) => {
+  processPendingHaltHandles.add(handle);
+  scheduleProcessNativeHaltRetry();
+};
 import {
   attachNativeEncryptedWorkspace,
   nativeLocalIdentities,
@@ -2473,7 +2500,7 @@ async function openWorkspaceOwned(
   /** This machine's writer in the native engine keyring (K1: bound to this connection). */
   const nativeWriter = `machine:${opened.signingPublicKey}`;
   let nativeEngine: { handle: NativeEncryptedWorkspace; dataDir: string } | undefined;
-  const pendingHaltHandles = new Set<NativeEncryptedWorkspace>();
+  let nativeEngineHaltPending = false;
   let nativeHaltRetryTimer: ReturnType<typeof setTimeout> | undefined;
   const clearNativeHaltRetry = () => {
     if (nativeHaltRetryTimer !== undefined) {
@@ -2485,7 +2512,7 @@ async function openWorkspaceOwned(
     if (closed || nativeHaltRetryTimer !== undefined) return;
     nativeHaltRetryTimer = setTimeout(() => {
       nativeHaltRetryTimer = undefined;
-      if (!closed && (opened.runtime.hasExternalUpgradeHalt() || pendingHaltHandles.size > 0)) {
+      if (!closed && opened.runtime.hasExternalUpgradeHalt()) {
         enforceNativeHalt();
       }
     }, 1_000);
@@ -2494,21 +2521,22 @@ async function openWorkspaceOwned(
   const enforceNativeHalt = () => {
     clearNativeHaltRetry();
     if (closed) return;
-    const handles = new Set<NativeEncryptedWorkspace>(pendingHaltHandles);
-    if (nativeEngine?.handle) handles.add(nativeEngine.handle);
-    for (const handle of handles) {
-      void handle.haltSealing().then(
-        () => {
-          if (pendingHaltHandles.delete(handle)) {
-            handle.close();
-          }
-        },
-        (cause) => {
-          getLogger('e2ee').warn('[e2ee] native engine haltSealing failed; retrying', { cause });
+    const handle = nativeEngine?.handle;
+    if (!handle) return;
+    nativeEngineHaltPending = true;
+    void handle.haltSealing().then(
+      () => {
+        if (nativeEngine?.handle === handle) nativeEngineHaltPending = false;
+      },
+      (cause) => {
+        getLogger('e2ee').warn('[e2ee] native engine haltSealing failed; retrying', { cause });
+        if (closed) {
+          handOffPendingHaltHandle(handle);
+        } else {
           scheduleNativeHaltRetry();
         }
-      );
-    }
+      }
+    );
   };
   onNativeUpgradeHalt = enforceNativeHalt;
   /**
@@ -2582,16 +2610,14 @@ async function openWorkspaceOwned(
       throw new Error('e2ee_closed');
     }
     if (opened.runtime.hasExternalUpgradeHalt()) {
-      pendingHaltHandles.add(attached);
       try {
         await attached.haltSealing();
-        pendingHaltHandles.delete(attached);
         attached.close();
       } catch (cause) {
         getLogger('e2ee').warn('[e2ee] native engine haltSealing failed during attach; retrying', {
           cause,
         });
-        scheduleNativeHaltRetry();
+        handOffPendingHaltHandle(attached);
       }
       throw new Error('e2ee_upgrade_required');
     }
@@ -2703,8 +2729,6 @@ async function openWorkspaceOwned(
     clearRefreshRetry();
     clearAuthorityCheck();
     clearNativeHaltRetry();
-    for (const handle of pendingHaltHandles) handle.close();
-    pendingHaltHandles.clear();
     contentCatchUp.close();
     removalRecorded = (async (): Promise<boolean> => {
       if (!memberRemoved && !deviceRevoked) return false;
@@ -3073,10 +3097,14 @@ async function openWorkspaceOwned(
     clearRefreshRetry();
     clearAuthorityCheck();
     clearNativeHaltRetry();
-    for (const handle of pendingHaltHandles) handle.close();
-    pendingHaltHandles.clear();
     contentCatchUp.close();
-    nativeEngine?.handle.close();
+    if (nativeEngine?.handle) {
+      if (nativeEngineHaltPending || opened.runtime.hasExternalUpgradeHalt()) {
+        handOffPendingHaltHandle(nativeEngine.handle);
+      } else {
+        nativeEngine.handle.close();
+      }
+    }
     return (closeReceipt ??= (async () => {
       await stopRpc();
       await epochTransition.close();

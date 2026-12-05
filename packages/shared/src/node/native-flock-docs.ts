@@ -60,9 +60,10 @@ export function createNativeFlockDocs(
     owns,
     async open(flockDocId, onChange): Promise<ExternalFlockDocFeed> {
       let snapshot: Uint8Array | undefined;
+      let opened = false;
       const observation = await observeNativeFlockDoc(client, namespace, flockDocId, (event) => {
         if (event.kind === 'snapshot') {
-          if (snapshot === undefined) snapshot = event.file;
+          if (!opened && snapshot === undefined) snapshot = event.file;
           else onChange(fileToBundle(event.file));
         } else if (event.kind === 'changes' && event.registers.length) {
           onChange(registersToBundle(event.registers));
@@ -74,6 +75,7 @@ export function createNativeFlockDocs(
         await observation.release().catch(() => {});
         throw error;
       }
+      opened = true;
       return { snapshot, close: () => observation.release() };
     },
     commit: (flockDocId, payloads) => commitFlockPayloads(client, namespace, flockDocId, payloads),

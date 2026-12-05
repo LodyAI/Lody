@@ -474,11 +474,19 @@ export async function attachNativeEncryptedWorkspace(
   let slot: { source?: TokenSource } | undefined;
   let interest: Promise<{ release(): Promise<void> } | undefined> | undefined;
   const isEffectivelyHalted = () => halted || (options.isHalted?.() ?? false);
-  const pauseRemoteAndSealing = async (pauseOptions: { preservePending: boolean }) => {
+  const pauseRemoteAndSealing = async (pauseOptions: {
+    preservePending: boolean;
+    haltReceive: boolean;
+  }) => {
     cancelRetry?.();
     cancelRetry = undefined;
-    setNativeNamespaceReceiveHalted(client, workspaceId, true);
-    await client.keyringHoldSealing(workspaceId, options.writer);
+    const sealPromise = client.keyringHoldSealing(workspaceId, options.writer);
+    const receivePromise = pauseOptions.haltReceive
+      ? setNativeNamespaceReceiveHalted(client, workspaceId, true)
+      : Promise.resolve();
+    const [receiveRes, sealRes] = await Promise.allSettled([receivePromise, sealPromise]);
+    if (sealRes.status === 'rejected') throw sealRes.reason;
+    if (receiveRes.status === 'rejected') throw receiveRes.reason;
     if (slot?.source === options.contentToken) slot.source = undefined;
     setNativeNamespaceRemote(client, workspaceId, undefined);
     remoteConfigured = false;
@@ -500,7 +508,7 @@ export async function attachNativeEncryptedWorkspace(
     const myEpoch = syncEpoch;
     if (closed || isEffectivelyHalted()) {
       if (isEffectivelyHalted()) {
-        await pauseRemoteAndSealing({ preservePending: false }).catch(() => {});
+        await pauseRemoteAndSealing({ preservePending: false, haltReceive: true }).catch(() => {});
       }
       return;
     }
@@ -509,18 +517,23 @@ export async function attachNativeEncryptedWorkspace(
     try {
       ({ mayWrite } = await options.syncKeyring());
     } catch (error) {
+      const haltedNow = isEffectivelyHalted();
       await pauseRemoteAndSealing({
-        preservePending: !isEffectivelyHalted() && !everInstalled,
+        preservePending: !haltedNow && !everInstalled,
+        haltReceive: haltedNow,
       }).catch(() => {});
       throw error;
     }
     if (closed || isEffectivelyHalted() || myEpoch !== syncEpoch) {
-      await pauseRemoteAndSealing({ preservePending: false }).catch(() => {});
+      await pauseRemoteAndSealing({
+        preservePending: false,
+        haltReceive: isEffectivelyHalted(),
+      }).catch(() => {});
       return;
     }
     everInstalled = true;
     keyringInstalled = true;
-    setNativeNamespaceReceiveHalted(client, workspaceId, false);
+    await setNativeNamespaceReceiveHalted(client, workspaceId, false);
     setNativeWriterState(client, workspaceId, mayWrite ? 'bound' : 'read-only');
     await client.setSnapshotPolicy(workspaceId, {
       ...NATIVE_ENCRYPTED_SNAPSHOT_POLICY,
@@ -529,7 +542,10 @@ export async function attachNativeEncryptedWorkspace(
     if (options.webSocket === false) await client.setLiveTransport(workspaceId, { mode: 'sse' });
     recordNativeNamespace(workspaceId, options.webSocket === false ? 'sse' : 'engine-default');
     if (closed || isEffectivelyHalted() || myEpoch !== syncEpoch) {
-      await pauseRemoteAndSealing({ preservePending: false }).catch(() => {});
+      await pauseRemoteAndSealing({
+        preservePending: false,
+        haltReceive: isEffectivelyHalted(),
+      }).catch(() => {});
       return;
     }
     slot = await serveTokens(client, workspaceId, options.contentToken, mayWrite);
@@ -538,7 +554,10 @@ export async function attachNativeEncryptedWorkspace(
         options.onRemoteConfigureFailure?.(error)
       );
     if (closed || isEffectivelyHalted() || myEpoch !== syncEpoch) {
-      await pauseRemoteAndSealing({ preservePending: false }).catch(() => {});
+      await pauseRemoteAndSealing({
+        preservePending: false,
+        haltReceive: isEffectivelyHalted(),
+      }).catch(() => {});
       return;
     }
     if (remoteConfigured)
@@ -646,9 +665,10 @@ export async function attachNativeEncryptedWorkspace(
     haltSealing: async () => {
       halted = true;
       syncEpoch += 1;
-      await pauseRemoteAndSealing({ preservePending: false });
+      await pauseRemoteAndSealing({ preservePending: false, haltReceive: true });
       void run(async () => {
-        if (isEffectivelyHalted()) await pauseRemoteAndSealing({ preservePending: false });
+        if (isEffectivelyHalted())
+          await pauseRemoteAndSealing({ preservePending: false, haltReceive: true });
       }).catch(() => {});
     },
     wipe: () =>

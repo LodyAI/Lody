@@ -210,6 +210,11 @@ export class RealtimeJournal {
     string,
     { permit: RealtimeStartPermit; ackJson: string }
   >();
+  private readonly memoryPendingResponses = new Map<
+    string,
+    { permit: RealtimeStartPermit; frame: Uint8Array }
+  >();
+  private readonly reservedPendingSlots = new Set<string>();
 
   private journalId?: string;
 
@@ -1316,7 +1321,10 @@ export class RealtimeJournal {
             );
           }
           if (index === 0) {
-            this.memoryPendingAcks.delete(JSON.stringify(keyValues(owned.request)));
+            const memKey = JSON.stringify(keyValues(owned.request));
+            this.memoryPendingAcks.delete(memKey);
+            this.memoryPendingResponses.delete(memKey);
+            this.reservedPendingSlots.delete(memKey);
           }
           return retained;
         })
@@ -1333,15 +1341,71 @@ export class RealtimeJournal {
     return this.retainResponse(permit, owned.pendingResponse);
   }
 
+  private occupiedPendingSlotCount(): number {
+    const keys = new Set<string>(this.reservedPendingSlots);
+    for (const key of this.memoryPendingAcks.keys()) keys.add(key);
+    for (const key of this.memoryPendingResponses.keys()) keys.add(key);
+    return keys.size;
+  }
+
   hasPendingAckCapacity(): boolean {
-    return this.memoryPendingAcks.size < 32;
+    return this.occupiedPendingSlotCount() < 32;
+  }
+
+  reservePendingSlot(input: RealtimeJournalRequest): boolean {
+    const memKey = JSON.stringify(keyValues(copyRequest(input)));
+    if (
+      this.reservedPendingSlots.has(memKey) ||
+      this.memoryPendingAcks.has(memKey) ||
+      this.memoryPendingResponses.has(memKey)
+    ) {
+      return true;
+    }
+    if (this.occupiedPendingSlotCount() >= 32) return false;
+    this.reservedPendingSlots.add(memKey);
+    return true;
+  }
+
+  releasePendingSlot(input: RealtimeJournalRequest): void {
+    const memKey = JSON.stringify(keyValues(copyRequest(input)));
+    this.reservedPendingSlots.delete(memKey);
+  }
+
+  retainMemoryPendingResponse(permit: RealtimeStartPermit, frame: Uint8Array): void {
+    const owned = this.permits.get(permit);
+    if (!owned) throw new RealtimeJournalError('permit');
+    const memKey = JSON.stringify(keyValues(owned.request));
+    if (
+      this.occupiedPendingSlotCount() < 32 ||
+      this.reservedPendingSlots.has(memKey) ||
+      this.memoryPendingAcks.has(memKey) ||
+      this.memoryPendingResponses.has(memKey)
+    ) {
+      this.memoryPendingResponses.set(memKey, { permit, frame: Uint8Array.from(frame) });
+    }
+  }
+
+  readPendingResponse(
+    input: RealtimeJournalRequest
+  ): { permit: RealtimeStartPermit; frame: Uint8Array } | null {
+    const memKey = JSON.stringify(keyValues(copyRequest(input)));
+    return this.memoryPendingResponses.get(memKey) ?? null;
+  }
+
+  deletePendingResponse(input: RealtimeJournalRequest): void {
+    const memKey = JSON.stringify(keyValues(copyRequest(input)));
+    this.memoryPendingResponses.delete(memKey);
   }
 
   retainPendingAck(permit: RealtimeStartPermit, ackJson: string): void {
     const owned = this.permits.get(permit);
     if (!owned) throw new RealtimeJournalError('permit');
     const memKey = JSON.stringify(keyValues(owned.request));
-    if (this.memoryPendingAcks.size < 32 || this.memoryPendingAcks.has(memKey)) {
+    if (
+      this.occupiedPendingSlotCount() < 32 ||
+      this.reservedPendingSlots.has(memKey) ||
+      this.memoryPendingAcks.has(memKey)
+    ) {
       this.memoryPendingAcks.set(memKey, { permit, ackJson });
     }
     this.withDatabase((db) =>
@@ -1360,6 +1424,7 @@ export class RealtimeJournal {
         .immediate()
     );
     this.memoryPendingAcks.delete(memKey);
+    this.reservedPendingSlots.delete(memKey);
   }
 
   readPendingAck(input: RealtimeJournalRequest): string | null {
@@ -1439,6 +1504,8 @@ export class RealtimeJournal {
         .immediate()
     );
     this.memoryPendingAcks.delete(memKey);
+    this.memoryPendingResponses.delete(memKey);
+    this.reservedPendingSlots.delete(memKey);
     return saved;
   }
 
