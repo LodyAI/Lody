@@ -1471,7 +1471,10 @@ for (const kind of ['update_batch', 'snapshot'])
           { kind: 'flock', flockDocId: `${workspaceId}:wf:workspace` },
           { kind: 'doc', docId: 'preview-comment-synthetic' },
           { kind: 'flock', flockDocId: `${workspaceId}:fi:synthetic` },
-          { kind: 'flock', flockDocId: `${workspaceId}:fis:synthetic` }
+          { kind: 'flock', flockDocId: `${workspaceId}:fis:synthetic` },
+          ...(kind === 'update_batch'
+            ? [{ kind: 'roost', streamId: `${workspaceId}:sh:synthetic-session` }]
+            : [])
         ]) {
           const sealed = yield* owner.host.seal(workspaceId, {
             epoch: 0,
@@ -1513,6 +1516,53 @@ for (const kind of ['update_batch', 'snapshot'])
               owner.host.seal(workspaceId, {
                 epoch: 0,
                 room: { kind: 'flock', flockDocId: 'code-index' },
+                context,
+                plaintext,
+                additionalData
+              })
+            )
+          ),
+          true
+        )
+        const snapshotContext = {
+          protocol: 'loro-streams-crdt-payload-protection',
+          version: 2,
+          kind: 'snapshot'
+        }
+        assert.equal(
+          Result.isFailure(
+            yield* Effect.result(
+              owner.host.seal(workspaceId, {
+                epoch: 0,
+                room: { kind: 'roost', streamId: `${workspaceId}:sh:synthetic-session` },
+                context: snapshotContext,
+                plaintext,
+                additionalData
+              })
+            )
+          ),
+          true
+        )
+        assert.equal(
+          Result.isFailure(
+            yield* Effect.result(
+              owner.host.openContent(workspaceId, {
+                room: { kind: 'roost', streamId: `${workspaceId}:sh:synthetic-session` },
+                context: snapshotContext,
+                header: new Uint8Array([4]),
+                sealed: plaintext,
+                additionalData
+              })
+            )
+          ),
+          true
+        )
+        assert.equal(
+          Result.isFailure(
+            yield* Effect.result(
+              owner.host.seal(workspaceId, {
+                epoch: 0,
+                room: { kind: 'roost', streamId: 'other-workspace:sh:synthetic-session' },
                 context,
                 plaintext,
                 additionalData

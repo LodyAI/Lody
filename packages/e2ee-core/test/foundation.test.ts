@@ -931,13 +931,14 @@ describe('execution intent v2', () => {
       })
     );
   });
-  it('rejects any altered field, ledger claim, or malformed input (including deleted kind 4)', async () => {
+  it('rejects any altered field, ledger claim, or malformed input', async () => {
     await withSigner((signer) =>
       Effect.gen(function* () {
         const signature = yield* signExecutionIntent({ ...intent, signer });
         for (const altered of [
           { ...intent, kind: 2 },
           { ...intent, kind: 3 },
+          { ...intent, kind: 4 },
           { ...intent, scope: 'other-session' },
           { ...intent, messageId: 'other-turn' },
           { ...intent, targetMachineId: 'other-machine' },
@@ -958,10 +959,10 @@ describe('execution intent v2', () => {
     );
     for (const malformed of [
       { ...intent, kind: 0 },
-      { ...intent, kind: 4 },
       { ...intent, kind: 5 },
       { ...intent, kind: 1, targetMachineId: '' },
       { ...intent, kind: 2, targetMachineId: '' },
+      { ...intent, kind: 4, targetMachineId: '' },
       { ...intent, contentDigest: new Uint8Array(31) },
       { ...intent, messageId: 'x'.repeat(1025) },
       { ...intent, ledgerPosition: -1 },

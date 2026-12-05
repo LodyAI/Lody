@@ -357,6 +357,8 @@ export function CloudPlatformProvider({
                 native.prepareDispatch(workspaceId, machineId, input),
               signScheduleDeclaration: (workspaceId, document, manualRunKey) =>
                 native.signScheduleDeclaration(workspaceId, document, manualRunKey),
+              signPermissionResponse: (workspaceId, input) =>
+                native.signPermissionResponse(workspaceId, input),
               acceptDispatchResponse: (workspaceId, machineId, input, frame) =>
                 native.acceptDispatchResponse(workspaceId, machineId, input, frame),
               irohPath: (workspaceId, machineId) => native.irohPath(workspaceId, machineId),

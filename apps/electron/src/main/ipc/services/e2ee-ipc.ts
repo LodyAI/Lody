@@ -2239,6 +2239,24 @@ export class E2eeIpc extends ProductWindowIpcService {
       )
     )
   }
+  /** Sign a permission response this window is writing; the host derives the digest. */
+  @IpcMethod()
+  async signPermissionResponse(
+    workspaceId: string,
+    input: Parameters<NonNullable<E2eeWorkspaceRuntime['signPermissionResponse']>>[1]
+  ) {
+    const id = sender()
+    return observeClientLossOperation('seal', workspaceId, id, () =>
+      withDesktopE2eeAccount(
+        (owner) =>
+          owner.readers.get(workspaceId)?.has(id)
+            ? owner.host.signPermissionResponse(workspaceId, input)
+            : refuseUnopened(owner, workspaceId),
+        workspaceId,
+        false
+      )
+    )
+  }
   @IpcMethod()
   async openContent(
     workspaceId: string,

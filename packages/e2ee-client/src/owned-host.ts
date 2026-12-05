@@ -277,6 +277,8 @@ export const makeOwnedPersonalDeviceHost = Effect.fnUntraced(function* <E>(
           call(raw.prepareDispatch(...args)),
         signScheduleDeclaration: (...args: Parameters<RawSession['signScheduleDeclaration']>) =>
           call(raw.signScheduleDeclaration(...args)),
+        signPermissionResponse: (...args: Parameters<RawSession['signPermissionResponse']>) =>
+          call(raw.signPermissionResponse(...args)),
         acceptResponse: (...args: Parameters<RawSession['acceptResponse']>) =>
           call(raw.acceptResponse(...args)),
         prepareFeature: (...args: Parameters<RawSession['prepareFeature']>) =>

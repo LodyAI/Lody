@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { PermissionOutcomeSchema } from '../message-schemas';
+import { decodeE2eeIntentRecord, E2EE_INTENT_KIND } from '../e2ee-execution-intent';
 import type { PermissionOutcome } from '../message';
 import type { SessionEntry } from './domain';
 
@@ -204,7 +205,8 @@ export function collectPendingPermissionRequestIds(entry: unknown): string[] {
  */
 export function applyRoostPermissionResponses<T>(
   entry: T,
-  permissionResponses: readonly RoostPermissionResponseRecord[]
+  permissionResponses: readonly RoostPermissionResponseRecord[],
+  options?: { readonly requireE2eeIntent?: boolean }
 ): T {
   if (
     !permissionResponses.length ||
@@ -222,6 +224,10 @@ export function applyRoostPermissionResponses<T>(
     if (earliestByRequest.has(response.requestId)) continue;
     const parsed = PermissionOutcomeSchema.safeParse(response.outcome);
     if (!parsed.success) continue;
+    if (options?.requireE2eeIntent) {
+      const intent = decodeE2eeIntentRecord((parsed.data as { e2eeIntent?: unknown }).e2eeIntent);
+      if (!intent || intent.kind !== E2EE_INTENT_KIND.permissionResponse) continue;
+    }
     earliestByRequest.set(response.requestId, parsed.data as PermissionOutcome);
   }
   if (!earliestByRequest.size) return entry;
