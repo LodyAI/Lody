@@ -26,4 +26,5 @@ export class LedgerError extends Data.TaggedError('LedgerError')<{
   readonly position?: number;
   readonly head?: Uint8Array;
   readonly requiredVersion?: number;
+  readonly requiredCapabilities?: readonly number[];
 }> {}

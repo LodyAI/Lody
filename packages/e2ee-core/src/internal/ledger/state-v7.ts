@@ -782,7 +782,11 @@ function decodeSnapshotValue(
     if (!Array.isArray(capsValue)) return yield* fail('canonical');
     const capabilities = yield* checkCapabilities(capsValue as number[]);
     const supported = options.supportedCapabilities ?? SUPPORTED_STATE_CAPABILITIES;
-    if (capabilities.some((c) => !supported.has(c))) return yield* fail('upgrade-required');
+    const unsupported = capabilities.filter((c) => !supported.has(c));
+    if (unsupported.length > 0)
+      return yield* Result.fail(
+        new LedgerError({ code: 'upgrade-required', requiredCapabilities: unsupported })
+      );
 
     const genesis = yield* bytesAt(fields[1], 32);
     if ((yield* uintAt(fields[2])) !== SUITE_ID) return yield* fail('unknown-version');

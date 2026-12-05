@@ -737,6 +737,7 @@ type PairingIntent = {
 };
 
 const SUPPORTED_SNAPSHOT_VERSION = 7;
+const SUPPORTED_STATE_CAPABILITIES = new Set<number>([1, 2]);
 const UPGRADE_HALTS_DB = 'upgrade-halts.sqlite';
 
 type UpgradeRequiredStopEntry = {
@@ -744,7 +745,27 @@ type UpgradeRequiredStopEntry = {
   readonly position: number;
   readonly headHash: string;
   readonly requiredVersion: number;
+  readonly requiredCapabilities: readonly number[];
 };
+
+function encodeCapabilities(caps?: readonly number[]): string {
+  if (!caps || caps.length === 0) return '';
+  return [...new Set(caps)].sort((a, b) => a - b).join(',');
+}
+
+function decodeCapabilities(raw: unknown): number[] {
+  if (typeof raw !== 'string') throw new Error('e2ee_upgrade_required');
+  if (raw === '') return [];
+  const parts = raw.split(',');
+  const out: number[] = [];
+  for (const part of parts) {
+    if (!/^\d+$/.test(part)) throw new Error('e2ee_upgrade_required');
+    const num = Number(part);
+    if (!Number.isSafeInteger(num) || num < 0) throw new Error('e2ee_upgrade_required');
+    out.push(num);
+  }
+  return out;
+}
 
 function openUpgradeHaltsDb(directory: string, create: boolean): DatabaseSync | null {
   const dbPath = join(directory, UPGRADE_HALTS_DB);
@@ -753,8 +774,14 @@ function openUpgradeHaltsDb(directory: string, create: boolean): DatabaseSync | 
   const db = new DatabaseSync(dbPath);
   try {
     db.exec(
-      'PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS upgrade_halts(genesis_hash TEXT NOT NULL, position INTEGER NOT NULL, head_hash TEXT NOT NULL, required_version INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(genesis_hash, position, head_hash, required_version))'
+      "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS upgrade_halts(genesis_hash TEXT NOT NULL, position INTEGER NOT NULL, head_hash TEXT NOT NULL, required_version INTEGER NOT NULL DEFAULT 0, required_capabilities TEXT NOT NULL DEFAULT '', PRIMARY KEY(genesis_hash, position, head_hash, required_version, required_capabilities))"
     );
+    const cols = db.prepare('PRAGMA table_info(upgrade_halts)').all() as Array<{ name?: string }>;
+    if (!cols.some((col) => col.name === 'required_capabilities')) {
+      db.exec(
+        "ALTER TABLE upgrade_halts ADD COLUMN required_capabilities TEXT NOT NULL DEFAULT ''"
+      );
+    }
     return db;
   } catch (error) {
     try {
@@ -776,13 +803,14 @@ export function readUpgradeRequiredStops(
     if (!db) return [];
     const rows = db
       .prepare(
-        'SELECT genesis_hash, position, head_hash, required_version FROM upgrade_halts WHERE genesis_hash=? ORDER BY position ASC, required_version ASC'
+        'SELECT genesis_hash, position, head_hash, required_version, required_capabilities FROM upgrade_halts WHERE genesis_hash=? ORDER BY position ASC, required_version ASC'
       )
       .all(genesisHash) as Array<{
       genesis_hash?: unknown;
       position?: unknown;
       head_hash?: unknown;
       required_version?: unknown;
+      required_capabilities?: unknown;
     }>;
     const stops: UpgradeRequiredStopEntry[] = [];
     for (const row of rows) {
@@ -804,6 +832,7 @@ export function readUpgradeRequiredStops(
         position: row.position,
         headHash: row.head_hash,
         requiredVersion: row.required_version,
+        requiredCapabilities: decodeCapabilities(row.required_capabilities ?? ''),
       });
     }
     return stops;
@@ -818,6 +847,15 @@ export function readUpgradeRequiredStops(
   }
 }
 
+function earliestUpgradeRequiredPosition(directory: string, genesisHash: string): number | null {
+  try {
+    const stops = readUpgradeRequiredStops(directory, genesisHash);
+    return stops.length > 0 ? stops[0]!.position : null;
+  } catch {
+    return 0;
+  }
+}
+
 function recordUpgradeRequiredStop(
   directory: string,
   genesisHash: string,
@@ -825,6 +863,7 @@ function recordUpgradeRequiredStop(
     readonly position: number;
     readonly head: { toBytes(): Uint8Array };
     readonly requiredVersion?: number;
+    readonly requiredCapabilities?: readonly number[];
   }
 ): void {
   const db = openUpgradeHaltsDb(directory, true)!;
@@ -832,8 +871,14 @@ function recordUpgradeRequiredStop(
     db.exec('BEGIN IMMEDIATE');
     try {
       db.prepare(
-        'INSERT OR IGNORE INTO upgrade_halts(genesis_hash, position, head_hash, required_version) VALUES(?,?,?,?)'
-      ).run(genesisHash, halt.position, hex(halt.head.toBytes()), halt.requiredVersion ?? 0);
+        'INSERT OR IGNORE INTO upgrade_halts(genesis_hash, position, head_hash, required_version, required_capabilities) VALUES(?,?,?,?,?)'
+      ).run(
+        genesisHash,
+        halt.position,
+        hex(halt.head.toBytes()),
+        halt.requiredVersion ?? 0,
+        encodeCapabilities(halt.requiredCapabilities)
+      );
       db.exec('COMMIT');
     } catch (error) {
       db.exec('ROLLBACK');
@@ -851,8 +896,14 @@ function clearUpgradeRequiredStop(directory: string, stop: UpgradeRequiredStopEn
     db.exec('BEGIN IMMEDIATE');
     try {
       db.prepare(
-        'DELETE FROM upgrade_halts WHERE genesis_hash=? AND position=? AND head_hash=? AND required_version=?'
-      ).run(stop.genesisHash, stop.position, stop.headHash, stop.requiredVersion);
+        'DELETE FROM upgrade_halts WHERE genesis_hash=? AND position=? AND head_hash=? AND required_version=? AND required_capabilities=?'
+      ).run(
+        stop.genesisHash,
+        stop.position,
+        stop.headHash,
+        stop.requiredVersion,
+        encodeCapabilities(stop.requiredCapabilities)
+      );
       db.exec('COMMIT');
     } catch (error) {
       db.exec('ROLLBACK');
@@ -863,13 +914,18 @@ function clearUpgradeRequiredStop(directory: string, stop: UpgradeRequiredStopEn
   }
 }
 
+function isStopSupportedByClient(stop: UpgradeRequiredStopEntry): boolean {
+  if (stop.requiredVersion > SUPPORTED_SNAPSHOT_VERSION) return false;
+  return stop.requiredCapabilities.every((code) => SUPPORTED_STATE_CAPABILITIES.has(code));
+}
+
 function canClearUpgradeStop(
   stop: UpgradeRequiredStopEntry,
   view: import('@lody/e2ee-core/protocol').LedgerView,
   hasVerifiedTipFn: typeof import('@lody/e2ee-core/protocol').hasVerifiedTip,
   recordHashFn: typeof import('@lody/e2ee-core/protocol').Bytes.recordHash
 ): boolean {
-  if (stop.requiredVersion > SUPPORTED_SNAPSHOT_VERSION) return false;
+  if (!isStopSupportedByClient(stop)) return false;
   const head = recordHashFn(bytes(stop.headHash));
   if (Result.isFailure(head)) return false;
   return Result.getOrElse(
@@ -1336,6 +1392,7 @@ async function openWorkspaceOwned(
                   readonly position: number;
                   readonly head: { toBytes(): Uint8Array };
                   readonly requiredVersion?: number;
+                  readonly requiredCapabilities?: readonly number[];
                 }
               | undefined = halt ?? undefined;
             if (!stop) {
@@ -1363,11 +1420,29 @@ async function openWorkspaceOwned(
                     (rawCause as { requiredVersion: number }).requiredVersion >
                       SUPPORTED_SNAPSHOT_VERSION
                       ? (rawCause as { requiredVersion: number }).requiredVersion
-                      : SUPPORTED_SNAPSHOT_VERSION + 1;
+                      : undefined;
+                  const detectedCaps =
+                    rawCause &&
+                    typeof rawCause === 'object' &&
+                    'requiredCapabilities' in rawCause &&
+                    Array.isArray(
+                      (rawCause as { requiredCapabilities?: unknown }).requiredCapabilities
+                    )
+                      ? (
+                          rawCause as { requiredCapabilities: unknown[] }
+                        ).requiredCapabilities.filter(
+                          (item): item is number =>
+                            typeof item === 'number' && Number.isSafeInteger(item) && item >= 0
+                        )
+                      : undefined;
                   stop = {
                     position: pairingAnchor.anchor.checkpointPosition,
                     head: anchorHead.success,
-                    requiredVersion: detectedVersion,
+                    ...(detectedVersion !== undefined
+                      ? { requiredVersion: detectedVersion }
+                      : detectedCaps && detectedCaps.length > 0
+                        ? { requiredCapabilities: detectedCaps }
+                        : { requiredVersion: SUPPORTED_SNAPSHOT_VERSION + 1 }),
                   };
                 }
               }
@@ -1614,6 +1689,8 @@ async function openWorkspaceOwned(
         ...(checkpointJoin ? { checkpointJoin } : {}),
         ...(!genesisRecord && !checkpointJoin ? { genesisHash: genesis } : {}),
         onUpgradeRequired: () => hooks.onUpgradeRequired?.(),
+        checkWorkspaceUpgradeHalt: () =>
+          earliestUpgradeRequiredPosition(directory, binding.genesisHash),
         onVerifiedLedger: (
           view: import('@lody/e2ee-core/protocol').LedgerView,
           generation: number
@@ -1688,7 +1765,7 @@ async function openWorkspaceOwned(
       }
       if (committedAdmissionCheck) {
         const { hasVerifiedTip } = yield* Effect.promise(() => import('@lody/e2ee-core/protocol'));
-        const formalView = yield* runtime.executionLedger();
+        const formalView = yield* runtime.verifiedViewForMaintenance();
         const admitHead = yield* Effect.fromResult(
           Bytes.recordHash(bytes(committedAdmissionCheck.hash))
         );
@@ -1709,7 +1786,51 @@ async function openWorkspaceOwned(
       });
       if (stopsAfterCommit.length > 0 || pendingUpgradeStops.length > 0) {
         const { hasVerifiedTip } = yield* Effect.promise(() => import('@lody/e2ee-core/protocol'));
-        const formalView = yield* runtime.executionLedger();
+        let formalView = yield* runtime.verifiedViewForMaintenance();
+        const maxSupportedStopPos = stopsAfterCommit
+          .filter((stop) => isStopSupportedByClient(stop))
+          .reduce((max, stop) => Math.max(max, stop.position), -1);
+        if (
+          stopsAfterCommit.every((stop) => isStopSupportedByClient(stop)) &&
+          maxSupportedStopPos >= formalView.length
+        ) {
+          let catchupCursor: string | undefined;
+          let catchupCheckpoint: Parameters<CloudE2eePort['getHistory']>[0]['checkpoint'];
+          do {
+            const nextPage = yield* Effect.tryPromise({
+              try: () =>
+                options.cloud.getHistory(
+                  {
+                    workspaceId: options.workspaceId,
+                    credential,
+                    ...(catchupCursor
+                      ? { cursor: catchupCursor, checkpoint: catchupCheckpoint }
+                      : {
+                          fromIndex: formalView.length,
+                          limit: E2EE_HISTORY_MAX_PAGE_RECORDS,
+                        }),
+                  },
+                  options.signal
+                ),
+              catch: () => new Error('e2ee_upgrade_required'),
+            });
+            catchupCheckpoint ??= { ...nextPage.checkpoint };
+            if (
+              nextPage.checkpoint.length !== catchupCheckpoint.length ||
+              nextPage.checkpoint.headHash !== catchupCheckpoint.headHash ||
+              (nextPage.nextCursor !== null && nextPage.recordsHex.length === 0)
+            ) {
+              return yield* Effect.fail(new Error('e2ee_upgrade_required'));
+            }
+            if (nextPage.recordsHex.length > 0) {
+              yield* runtime
+                .ingest(nextPage)
+                .pipe(Effect.mapError(() => new Error('e2ee_upgrade_required')));
+              formalView = yield* runtime.verifiedViewForMaintenance();
+            }
+            catchupCursor = nextPage.nextCursor ?? undefined;
+          } while (catchupCursor && formalView.length <= maxSupportedStopPos);
+        }
         for (const stop of stopsAfterCommit) {
           if (canClearUpgradeStop(stop, formalView, hasVerifiedTip, Bytes.recordHash)) {
             yield* Effect.try({
@@ -2193,8 +2314,14 @@ async function openWorkspaceOwned(
               position: single.position,
             });
           }
-          const evidence = yield* opened.runtime.pairingEvidence();
-          return yield* journal.confirm(retained.expected, evidence.view, evidence.records);
+          const found = yield* opened.runtime.findAdmissionRecord(
+            retained.expected.machineId,
+            retained.material.deviceId
+          );
+          return yield* journal.confirm(retained.expected, found.view, {
+            admissionRecord: found.admissionRecord,
+            position: found.position,
+          });
         })
       )
     );

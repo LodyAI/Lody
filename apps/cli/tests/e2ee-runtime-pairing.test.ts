@@ -5663,18 +5663,93 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
           );
           try {
             expect(readUpgradeRequiredStops(identityDir, fx.genesisHex)).toHaveLength(0);
+            expect((yield* Effect.promise(() => reopenedAfterHalt.status())).upgradeRequired).toBe(
+              null
+            );
+            const peerHaltsDb = new DatabaseSync(join(identityDir, 'upgrade-halts.sqlite'));
+            peerHaltsDb
+              .prepare(
+                'INSERT INTO upgrade_halts(genesis_hash, position, head_hash, required_version, required_capabilities) VALUES(?,?,?,?,?)'
+              )
+              .run(fx.genesisHex, fx.checkpointPosition, fx.checkpointHash, 99, '');
+            peerHaltsDb.close();
+            expect((yield* Effect.promise(() => reopenedAfterHalt.status())).upgradeRequired).toBe(
+              fx.checkpointPosition
+            );
+            const deniedByPeerHalt = yield* reopenedAfterHalt.authorizeExecution(
+              'workspace',
+              hex(fx.owner.publicKey.toBytes())
+            );
+            expect(deniedByPeerHalt).toMatchObject({
+              _tag: 'Denied',
+              reason: 'e2ee_upgrade_required',
+            });
           } finally {
             yield* Effect.promise(() => reopenedAfterHalt.close());
+          }
+          for (const suffix of ['', '-wal', '-shm']) {
+            yield* Effect.promise(() =>
+              rm(join(identityDir, `upgrade-halts.sqlite${suffix}`), { force: true })
+            );
+          }
+
+          const extraValidRecord = yield* signLedgerRecord(
+            Result.getOrThrow(
+              prepareLedgerCommand(admittedView, fx.owner.publicKey, {
+                _tag: 'DeclareCapabilities',
+                capabilities: [1, 2],
+              })
+            ),
+            fx.owner
+          );
+          const recordsWithExtra = [...admittedRecords, extraValidRecord];
+          const extraHashHex = hex(hashRecordBytes(extraValidRecord).toBytes());
+          const catchupHaltsDb = new DatabaseSync(join(identityDir, 'upgrade-halts.sqlite'));
+          catchupHaltsDb.exec(
+            "CREATE TABLE IF NOT EXISTS upgrade_halts(genesis_hash TEXT NOT NULL, position INTEGER NOT NULL, head_hash TEXT NOT NULL, required_version INTEGER NOT NULL DEFAULT 0, required_capabilities TEXT NOT NULL DEFAULT '', PRIMARY KEY(genesis_hash, position, head_hash, required_version, required_capabilities))"
+          );
+          catchupHaltsDb
+            .prepare(
+              'INSERT INTO upgrade_halts(genesis_hash, position, head_hash, required_version, required_capabilities) VALUES(?,?,?,?,?)'
+            )
+            .run(fx.genesisHex, 131, extraHashHex, 0, '');
+          catchupHaltsDb.close();
+          const caughtUpHost = yield* Effect.promise(() =>
+            openCliE2eeWorkspaceLegacy({
+              accountId: 'account',
+              workspaceId: 'workspace',
+              genesisHash: fx.genesisHex,
+              cloud: makeCloud(async (input) => {
+                const start = input.fromIndex ?? 0;
+                const end = Math.min(
+                  recordsWithExtra.length,
+                  start + (input.limit ?? recordsWithExtra.length)
+                );
+                return {
+                  ...page(recordsWithExtra, start, end),
+                  workspaceId: 'workspace',
+                  genesisHash: fx.genesisHex,
+                };
+              }, fetchMock),
+              keyring: noKeyring,
+              onUnavailable: () => undefined,
+            })
+          );
+          try {
+            expect(readUpgradeRequiredStops(identityDir, fx.genesisHex)).toHaveLength(0);
+            expect((yield* Effect.promise(() => caughtUpHost.status())).length).toBe(132);
+          } finally {
+            yield* Effect.promise(() => caughtUpHost.close());
           }
 
           const abortDir = join(directory, 'pre-reserve-budget');
           let abortChunkCalls = 0;
-          const abortChunkFetch: typeof fetch = async (input, init) => {
+          const zeroByteFailFetch: typeof fetch = async (input, init) => {
             const url =
               typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
             if (url.includes('/chunks/')) {
               abortChunkCalls++;
-              throw new Error('simulated-sigkill-mid-chunk');
+              throw new Error('transient-zero-byte-network-error');
             }
             return fetchMock(input, init);
           };
@@ -5687,7 +5762,7 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
               getHistory: async () => {
                 throw new Error('unused');
               },
-              snapshotRoutes: { origin: 'https://synthetic.convex.site', fetch: abortChunkFetch },
+              snapshotRoutes: { origin: 'https://synthetic.convex.site', fetch: zeroByteFailFetch },
             },
           });
           const a1 = yield* Effect.result(
@@ -5704,13 +5779,36 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
               getHistory: async () => {
                 throw new Error('unused');
               },
-              snapshotRoutes: { origin: 'https://synthetic.convex.site', fetch: abortChunkFetch },
+              snapshotRoutes: { origin: 'https://synthetic.convex.site', fetch: fetchMock },
             },
           });
           const a2 = yield* Effect.result(
             abortSrc2.readSnapshot(stateDigest, fx.archive.snapshotBytes.byteLength)
           );
-          expect(Result.isFailure(a2)).toBe(true);
+          expect(Result.isSuccess(a2)).toBe(true);
+
+          const crashDb = new DatabaseSync(join(abortDir, 'snapshot-downloads.sqlite'));
+          crashDb.prepare('DELETE FROM chunks WHERE session_id=?').run('bb'.repeat(16));
+          crashDb
+            .prepare('UPDATE downloads SET consumed=0, reserved=? WHERE session_id=?')
+            .run(fx.archive.snapshotBytes.byteLength, 'bb'.repeat(16));
+          crashDb.close();
+          const abortSrc3 = makeCliLedgerJoinSource({
+            workspaceId: 'workspace',
+            genesisHex: fx.genesisHex,
+            credential: 'cred-1',
+            persistence: { directory: abortDir, pairingSessionId: 'bb'.repeat(16) },
+            cloud: {
+              getHistory: async () => {
+                throw new Error('unused');
+              },
+              snapshotRoutes: { origin: 'https://synthetic.convex.site', fetch: zeroByteFailFetch },
+            },
+          });
+          const a3 = yield* Effect.result(
+            abortSrc3.readSnapshot(stateDigest, fx.archive.snapshotBytes.byteLength)
+          );
+          expect(Result.isFailure(a3)).toBe(true);
           expect(abortChunkCalls).toBe(1);
           clearPersistedSnapshotDownloads(abortDir, 'bb'.repeat(16));
 

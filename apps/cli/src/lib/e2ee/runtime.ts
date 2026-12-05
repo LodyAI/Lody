@@ -21,6 +21,7 @@ import {
   Bytes,
   LedgerError,
   decodeRecord,
+  deviceIdOf,
   extendLedgerEffect,
   hashRecordBytes,
   getCommittedEpochStagingKey,
@@ -327,6 +328,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
   ) => void;
   /** The formats-v1 §4.5 halt was recorded: running turns must stop. */
   onUpgradeRequired?: () => void;
+  checkWorkspaceUpgradeHalt?: () => number | null;
   staging?: Pick<EpochStagingStore['Service'], 'readGroup'>;
 }) {
   const genesisRecord = options.genesisRecord ? new Uint8Array(options.genesisRecord) : undefined;
@@ -416,14 +418,13 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
   const local = yield* Layer.buildWithScope(stores, scope).pipe(Effect.mapError(pinFailure));
   const pins = Context.get(local, LedgerPinStore);
   const pin = yield* pins.read().pipe(Effect.mapError(pinFailure));
-  const originals = yield* sql(
+  const lastOriginal = yield* sql(
     () =>
       db
-        .prepare('SELECT position,record,locator FROM records ORDER BY position')
-        .all() as unknown as HistoryRow[]
+        .prepare('SELECT position,record,locator FROM records ORDER BY position DESC LIMIT 1')
+        .get() as unknown as HistoryRow | undefined
   );
   // Creation journals the genesis original and the cache row; their absence is local damage.
-  const lastOriginal = originals.at(-1);
   if (!lastOriginal) return yield* failure('storage');
   const endpoint = {
     head: hashRecordBytes(lastOriginal.record),
@@ -533,11 +534,27 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
       yield* Effect.sync(() => options.onUpgradeRequired?.()).pipe(Effect.ignoreCause);
       return yield* failure('upgrade-required');
     }
+    const loadOriginalsPaged = (afterPosition: number) =>
+      sql(() => {
+        const selectBatch = db.prepare(
+          'SELECT position,record,locator FROM records WHERE position > ? ORDER BY position ASC LIMIT 128'
+        );
+        const collected: HistoryRow[] = [];
+        let cursorPos = afterPosition;
+        for (;;) {
+          const rows = selectBatch.all(cursorPos) as unknown as HistoryRow[];
+          if (rows.length === 0) break;
+          for (const row of rows) {
+            collected.push(row);
+            cursorPos = row.position;
+          }
+        }
+        return collected;
+      });
     if (options.checkpointJoin) {
       const cp = options.checkpointJoin.origin.checkpoint;
-      const suffixOriginals = originals
-        .filter((row) => row.position > cp.join.position)
-        .map((row) => row.record);
+      const suffixRows = yield* loadOriginalsPaged(cp.join.position);
+      const suffixOriginals = suffixRows.map((row) => row.record);
       const rebuiltView =
         suffixOriginals.length > 0
           ? yield* extendLedgerEffect(options.checkpointJoin.view, suffixOriginals, endpoint).pipe(
@@ -585,9 +602,10 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
         }).pipe(Effect.catch(() => Effect.void));
     } else {
       if (!genesisRecord) return yield* failure('local-history-recovery-required');
+      const allOriginals = yield* loadOriginalsPaged(-1);
       const view = yield* verifyLedgerEffect({
         anchor: genesis,
-        records: originals.map((row) => row.record),
+        records: allOriginals.map((row) => row.record),
         checkpoint: endpoint,
       }).pipe(
         Effect.mapError((error) =>
@@ -615,7 +633,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
           {
             requestOffset: '-1',
             nextOffset: lastOriginal.locator,
-            records: originals.map((row) => row.record),
+            records: allOriginals.map((row) => row.record),
             upToDate: true,
           },
           endpoint
@@ -730,12 +748,21 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
     );
   const guard = () => (closed ? Effect.fail(failure('closed')) : Effect.void);
   let retainedWriteEpoch: number | undefined;
+  const effectiveUpgradeRequired = () =>
+    verified.upgradeRequired().pipe(
+      Effect.map((pinStop) => {
+        const external = options.checkWorkspaceUpgradeHalt?.() ?? null;
+        if (pinStop === null) return external;
+        if (external === null) return pinStop;
+        return Math.min(pinStop, external);
+      })
+    );
   const status = Effect.fnUntraced(function* () {
     yield* guard();
     const state = yield* feed.current();
     // After an unsupported capability declaration nothing is authorized; status still
     // describes the last verified state so the host can show "Update Lody".
-    const upgradeRequired = yield* verified.upgradeRequired();
+    const upgradeRequired = yield* effectiveUpgradeRequired();
     if (upgradeRequired !== null) {
       const stopped = state.view.inspectState();
       return {
@@ -804,9 +831,18 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
   return {
     status: () => serial.withPermit(status()),
     /** The durable `upgrade-required` stop position, or null; while set nothing is authorized. */
-    upgradeRequired: () => verified.upgradeRequired(),
+    upgradeRequired: () => effectiveUpgradeRequired(),
     /** Current verified authority only; execution freshness must come from an authenticated read. */
     executionLedger: () =>
+      serial.withPermit(
+        Effect.gen(function* () {
+          yield* guard();
+          if ((yield* effectiveUpgradeRequired()) !== null)
+            return yield* failure('upgrade-required');
+          return yield* verified.current();
+        })
+      ),
+    verifiedViewForMaintenance: () =>
       serial.withPermit(
         Effect.gen(function* () {
           yield* guard();
@@ -839,6 +875,50 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
             view,
             admissionRecord: row?.record instanceof Uint8Array ? new Uint8Array(row.record) : null,
             position,
+          };
+        })
+      ),
+    findAdmissionRecord: (machineId: string, deviceId: string) =>
+      serial.withPermit(
+        Effect.gen(function* () {
+          yield* guard();
+          const view = yield* verified.current();
+          const found = yield* sql(() => {
+            const selectBatch = db.prepare(
+              'SELECT position,record FROM records WHERE position > ? AND position < ? ORDER BY position ASC LIMIT 128'
+            );
+            let cursorPos = -1;
+            for (;;) {
+              const rows = selectBatch.all(cursorPos, view.length) as Array<{
+                position: number;
+                record: Uint8Array;
+              }>;
+              if (rows.length === 0) return null;
+              for (const row of rows) {
+                cursorPos = row.position;
+                if (!(row.record instanceof Uint8Array)) continue;
+                const decoded = decodeRecord(row.record);
+                if (Result.isFailure(decoded)) continue;
+                const body = decoded.success.body;
+                if (
+                  body.type === 'ordinary' &&
+                  body.operation.type === 'admitDevice' &&
+                  body.operation.kind === 'machine' &&
+                  body.operation.machineId === machineId &&
+                  hex(deviceIdOf(body.operation.keyBundle)) === deviceId
+                ) {
+                  return {
+                    admissionRecord: new Uint8Array(row.record),
+                    position: row.position,
+                  };
+                }
+              }
+            }
+          });
+          return {
+            view,
+            admissionRecord: found ? found.admissionRecord : null,
+            position: found ? found.position : null,
           };
         })
       ),
@@ -1095,7 +1175,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
     /** This device's execution intent v2 signature and verified ledger claim (formats-v1 §14). */
     signExecutionIntent: (request: E2eeIntentSigningRequest) =>
       guard().pipe(
-        Effect.andThen(verified.upgradeRequired()),
+        Effect.andThen(effectiveUpgradeRequired()),
         Effect.flatMap((stop) =>
           stop === null ? Effect.void : Effect.fail(failure('upgrade-required'))
         ),
