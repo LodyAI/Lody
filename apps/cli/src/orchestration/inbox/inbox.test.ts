@@ -351,25 +351,61 @@ describe('durable Operation inbox', () => {
     expect(b.chainDepth).toBe(0);
     expect(b.config.prompt).toBe('current human request');
     expect(f.sql.members(b)[0].chainDepth).toBe(15);
-    expect(batchDepth({ ...f.input, kind: 'automatic' }, [15])).toBe(16);
+    expect(batchDepth({ ...f.input, kind: 'automatic' }, [0])).toBe(0);
+    expect(batchDepth({ ...f.input, kind: 'automatic' }, [15])).toBe(15);
   });
-  it('delivers results from the last permitted hop to an automatic continuation at the cap', () => {
+  it('delivers receipts without adding an extra hop across repeated exchanges', () => {
+    const f = fixture();
+    for (let round = 1; round <= 3; round++) {
+      f.add(`round-${round}`, 0);
+      const [intent] = f.sql.pending('workspace');
+      const batch = f.sql.prepare(intent.input, 'owner', intent.intentId)!;
+      expect(batch.chainDepth).toBe(0);
+      expect(f.sql.begin(batch, `auto-${round}`)).toBe(true);
+      expect(f.sql.fence(batch, `auto-${round}`)).toBe(true);
+      f.sql.settle(batch, 'submitted');
+      f.sql.release({
+        ...batch,
+        config: { ...batch.config, chainDepth: batch.chainDepth },
+        executionId: `auto-${round}`,
+        outcome: 'normal',
+      });
+    }
+    expect(f.sql.depthLimitedIntents('workspace')).toEqual([]);
+  });
+  it('delivers results from the last permitted hop without advancing past the cap', () => {
     const f = fixture();
     f.add('final-hop', LODY_MAX_CHAIN_DEPTH - 1);
     const [intent] = f.sql.pending('workspace');
     const batch = f.sql.prepare(intent.input, 'owner', intent.intentId)!;
-    expect(batch.chainDepth).toBe(LODY_MAX_CHAIN_DEPTH);
+    expect(batch.chainDepth).toBe(LODY_MAX_CHAIN_DEPTH - 1);
     expect(f.sql.members(batch).map((m) => m.operationId)).toEqual(['final-hop']);
     expect(f.sql.depthLimitedIntents('workspace')).toEqual([]);
   });
-  it('keeps results past the cap for the next human input and reports them once', () => {
+  it('delivers results arriving during a capped turn at the cap without advancing past it', () => {
     const f = fixture();
     const capped = { ...f.input, config: { prompt: 'last hop', chainDepth: LODY_MAX_CHAIN_DEPTH } };
     expect(f.sql.accept(capped)).toBe(true);
     expect(f.sql.begin(capped, 'execution-1')).toBe(true);
     f.add('late', LODY_MAX_CHAIN_DEPTH - 1);
-    f.add('later', LODY_MAX_CHAIN_DEPTH - 1);
     f.sql.release({ ...capped, executionId: 'execution-1', outcome: 'normal' });
+    const [intent] = f.sql.pending('workspace');
+    const batch = f.sql.prepare(intent.input, 'owner', intent.intentId)!;
+    expect(batch.chainDepth).toBe(LODY_MAX_CHAIN_DEPTH);
+    expect(f.sql.members(batch).map((m) => m.operationId)).toEqual(['late']);
+    expect(f.sql.depthLimitedIntents('workspace')).toEqual([]);
+  });
+  it('keeps results past the cap for the next human input and reports them once', () => {
+    const f = fixture();
+    const overCap = {
+      ...f.input,
+      config: { prompt: 'over cap', chainDepth: LODY_MAX_CHAIN_DEPTH + 1 },
+    };
+    expect(f.sql.accept(overCap)).toBe(true);
+    expect(f.sql.begin(overCap, 'execution-1')).toBe(true);
+    f.add('late', LODY_MAX_CHAIN_DEPTH - 1);
+    f.add('later', LODY_MAX_CHAIN_DEPTH - 1);
+    f.sql.release({ ...overCap, executionId: 'execution-1', outcome: 'normal' });
     const [intent] = f.sql.pending('workspace');
     expect(f.sql.prepare(intent.input, 'owner', intent.intentId)).toBeUndefined();
     expect(f.sql.pending('workspace')).toEqual([]);
@@ -385,6 +421,73 @@ describe('durable Operation inbox', () => {
     expect(f.sql.accept(human)).toBe(true);
     const delivered = f.sql.prepare(human, 'owner')!;
     expect(f.sql.members(delivered).map((m) => m.operationId)).toEqual(['late', 'later']);
+  });
+  it('prevents an older idle receipt from regressing a session below its intervening agent turn depth', () => {
+    const f = fixture();
+    const deepTask = {
+      ...f.input,
+      inputId: 'from-agent-c',
+      kind: 'task' as const,
+      config: { prompt: 'from C', chainDepth: LODY_MAX_CHAIN_DEPTH },
+    };
+    expect(f.sql.accept(deepTask)).toBe(true);
+    expect(f.sql.begin(deepTask, 'exec-deep')).toBe(true);
+    f.sql.release({ ...deepTask, executionId: 'exec-deep', outcome: 'normal' });
+    f.add('earlier-depth-0', 0);
+    const [intent] = f.sql.pending('workspace');
+    const batch = f.sql.prepare(intent.input, 'owner', intent.intentId)!;
+    expect(batch.chainDepth).toBe(LODY_MAX_CHAIN_DEPTH);
+    const human = { ...f.input, inputId: 'fresh-human', kind: 'human' as const };
+    expect(f.sql.accept(human)).toBe(true);
+    expect(f.sql.begin(human, 'exec-human')).toBe(true);
+    f.sql.release({ ...human, executionId: 'exec-human', outcome: 'normal' });
+    f.add('after-human', 0);
+    const [freshIntent] = f.sql.pending('workspace');
+    const freshBatch = f.sql.prepare(freshIntent.input, 'owner', freshIntent.intentId)!;
+    expect(freshBatch.chainDepth).toBe(0);
+  });
+  it('scopes depthLimitedIntents to the intent user and supersedes them on fresh input acceptance', () => {
+    const f = fixture();
+    const overCap = {
+      ...f.input,
+      config: { prompt: 'over cap', chainDepth: LODY_MAX_CHAIN_DEPTH + 1 },
+    };
+    expect(f.sql.accept(overCap)).toBe(true);
+    expect(f.sql.begin(overCap, 'execution-1')).toBe(true);
+    f.add('u1-result', LODY_MAX_CHAIN_DEPTH - 1);
+    f.sql.indexCompletion({
+      workspaceId: 'workspace',
+      ownerMachineId: 'machine-1' as never,
+      requesterSessionId: 'A' as never,
+      requesterUserId: 'other-user',
+      operationId: 'u2-result',
+      kind: 'session_chat',
+      fingerprint: 'fp-u2',
+      canonicalCommand: {},
+      frozenContinuationConfig: { inputConfig: { prompt: 'u2', chainDepth: 0 } },
+      initiatorChainDepth: 0,
+      createdAt: '2026-10-12T00:00:00.000Z',
+      deadlineAt: '2026-10-12T01:00:00.000Z',
+      state: 'finished',
+      items: [],
+      completion: { type: 'result', value: { items: [] } },
+      finishedAt: '2026-10-12T00:00:01.000Z',
+    });
+    f.sql.release({ ...overCap, executionId: 'execution-1', outcome: 'normal' });
+    const [intent] = f.sql.pending('workspace');
+    let notified = 0;
+    expect(
+      f.sql.prepare(intent.input, 'owner', intent.intentId, () => {
+        notified += 1;
+      })
+    ).toBeUndefined();
+    expect(notified).toBe(1);
+    expect(f.sql.depthLimitedIntents('workspace')).toEqual([
+      { intentId: intent.intentId, sessionId: 'A', pendingResults: 1 },
+    ]);
+    const human = { ...f.input, inputId: 'user-2' };
+    expect(f.sql.accept(human)).toBe(true);
+    expect(f.sql.depthLimitedIntents('workspace')).toEqual([]);
   });
   it('a newer human acceptance invalidates automatic preparation before submission', () => {
     const f = fixture();

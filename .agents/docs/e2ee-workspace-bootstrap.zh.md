@@ -87,6 +87,8 @@ sequenceDiagram
 
 已认证的普通或 legacy 准入可以打开当前运行时，即使存储配额已满、无法写入离线缓存。此时影响的是下次启动的离线准入，不是当前已验证的准入。描述符校验、证据读取和加密身份写入仍在失败时阻止启动；不能把信任锚冲突、损坏证据或模式降级当成缓存写入异常忽略。
 
+桌面主进程用一条本地记录选择离线时的 E2EE 账户：它把会话 token 的哈希绑定到该 token 解析出的用户 ID（`apps/electron/src/main/auth-storage.ts` 的 `makeOfflineAuthIdentityCache`）。它只用于选择目录，从不充当凭据。Better Auth 把会话 cookie 存成签名形式 `token.signature`，会话响应和渲染进程 bearer 携带的是原始 token，因此记录以原始 token 为键，签名 cookie 取最后一个 `.` 之前的部分即可匹配；早先以签名形式写入的记录仍能被该 cookie 匹配。窗口通过 `e2ee.account` 绑定的 bearer 始终是记住的 token：内嵌 CLI 的引导可以拿到 cookie token，但未经确认的 cookie 不会替换它，连不上网络的校验也不会丢弃它。没有这些规则时，离线冷启动会在 CLI 启动后丢失身份，之后的 E2EE 调用都以 `e2ee_account_unavailable` 失败。主进程把非公开失败遮盖成 `e2ee_host_operation_failed` 时，会记一条 `[E2EE] masked failure` 警告，只带短错误码（错误的 `code`、消息中 `e2ee_*` 的后缀，或 `_tag`/`name`），从不记录消息文本。
+
 ## 账本实时更新
 
 打开的控制台可以订阅可选的云端账本头提示。相同账本头不会触发读取；连续通知会合并，
