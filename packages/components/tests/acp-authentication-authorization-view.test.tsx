@@ -79,8 +79,13 @@ describe('AcpAuthenticationAuthorizationView', () => {
     }
   });
 
-  it('submits the final browser URL to the remote Antigravity sign-in and shows success', async () => {
-    vi.spyOn(window, 'open').mockReturnValue(null);
+  it.each([false, true])('recovers Google sign-in with unknown receipt=%s', async (unknown) => {
+    const signInUrl = 'https://accounts.google.com/o/oauth2/auth?state=synthetic';
+    let canOpen = true;
+    const browser = vi.spyOn(window, 'open').mockImplementation((url) => {
+      if (canOpen && url === signInUrl) return { opener: null } as Window;
+      return null;
+    });
     const store = createStore();
     const machineId = 'remote' as MachineId;
     const workspaceId = 'workspace' as WorkspaceId;
@@ -93,19 +98,22 @@ describe('AcpAuthenticationAuthorizationView', () => {
       } as never,
     });
     let onProgress: ((progress: MachineAcpAuthenticationProgressMessage) => void) | undefined;
-    const waiters = new Map<string, (value: MachineAcpAuthenticateResponse) => void>();
+    const waiters = new Map<string, (value: MachineAcpAuthenticateResponse | null) => void>();
     let startRequestId: string | undefined;
+    const submitted: string[] = [];
     const requestBase = { machineId, agentType: 'antigravity' };
     const respond = (
       requestId: string,
-      disposition: MachineAcpAuthenticateResponse['disposition']
+      disposition: MachineAcpAuthenticateResponse['disposition'],
+      error?: string
     ) =>
       waiters.get(requestId)?.({
         type: 'machine/acp-authenticate_response',
         ...requestBase,
         requestId,
-        success: true,
+        success: disposition !== 'error',
         disposition,
+        error,
       });
     const runtime = {
       workspaceId,
@@ -120,7 +128,9 @@ describe('AcpAuthenticationAuthorizationView', () => {
         };
       },
       waitForMachineAcpAuthenticateResponse: (_machine: MachineId, requestId: string) =>
-        new Promise<MachineAcpAuthenticateResponse>((resolve) => waiters.set(requestId, resolve)),
+        new Promise<MachineAcpAuthenticateResponse | null>((resolve) =>
+          waiters.set(requestId, resolve)
+        ),
       sendControl: (message: ClientToServer) => {
         expect(message).toMatchObject({ type: 'machine/acp-authenticate', machineId, workspaceId });
         if (message.type !== 'machine/acp-authenticate') return;
@@ -133,15 +143,14 @@ describe('AcpAuthenticationAuthorizationView', () => {
               ...requestBase,
               requestId: message.requestId,
               status: 'authorization',
-              authorizationUrl: 'https://accounts.google.com/o/oauth2/auth?state=synthetic',
+              authorizationUrl: signInUrl,
               acceptsAuthorizationCode: true,
             })
           );
         } else if (message.action === 'submit-code') {
           expect(message.authorizationCode).toBe(redirect);
           expect(message.authenticationRequestId).toBe(startRequestId);
-          respond(message.requestId, 'input-accepted');
-          respond(message.authenticationRequestId, 'authenticated');
+          submitted.push(message.requestId);
         }
       },
     } as unknown as WorkspaceRuntime;
@@ -160,13 +169,33 @@ describe('AcpAuthenticationAuthorizationView', () => {
         </Provider>
       );
     });
-    const signIn = Array.from(container.querySelectorAll('button')).find((button) =>
-      button.textContent?.includes('Sign in with')
-    );
+    const button = (label: string) =>
+      Array.from(container.querySelectorAll('button')).find(
+        (item) => item.textContent?.trim() === label
+      );
+    const signIn = button('Sign in with Google');
     expect(signIn?.disabled).toBe(false);
     await act(async () => signIn?.click());
+    expect(browser.mock.calls.filter(([url]) => url === signInUrl)).toHaveLength(1);
+    const reopen = button('Open authorization page');
+    expect(reopen?.disabled).toBe(false);
+    canOpen = false;
+    await act(async () => reopen?.click());
+    expect(browser.mock.calls.filter(([url]) => url === signInUrl)).toHaveLength(2);
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+      'Could not open the authorization page'
+    );
+    canOpen = true;
+    await act(async () => reopen?.click());
+    expect(browser.mock.calls.filter(([url]) => url === signInUrl)).toHaveLength(3);
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+
     const input = container.querySelector('input');
+    expect(input?.type).toBe('password');
     expect(input?.placeholder).toBe('Paste the code or final redirect URL');
+    expect(container.textContent).toContain(
+      'After signing in, paste the authorization code or final URL here.'
+    );
     expect(container.textContent).not.toContain('Only needed if');
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(
@@ -175,13 +204,52 @@ describe('AcpAuthenticationAuthorizationView', () => {
       );
       input?.dispatchEvent(new Event('input', { bubbles: true }));
     });
-    const submit = Array.from(container.querySelectorAll('button')).find(
-      (button) => button.textContent?.trim() === 'Continue'
-    );
+    const submit = button('Continue');
     expect(submit?.disabled).toBe(false);
+    const pressEnter = (isComposing = false) =>
+      input?.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, isComposing })
+      );
+    await act(async () => pressEnter(true));
+    expect(submitted).toHaveLength(0);
+    await act(async () => {
+      pressEnter();
+      pressEnter();
+    });
+    expect(submitted).toHaveLength(1);
+    expect(input?.readOnly).toBe(true);
+    expect(submit?.disabled).toBe(true);
+    await act(async () => pressEnter());
+    expect(submitted).toHaveLength(1);
+
+    const [submitRequestId] = submitted;
+    if (!submitRequestId || !startRequestId) throw new Error('Missing sign-in requests');
+    await act(async () => respond(submitRequestId, 'error', 'Could not send the result'));
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe(
+      'Could not send the result'
+    );
+    expect(input?.readOnly).toBe(false);
+    expect(input?.value).toBe(redirect);
     await act(async () => submit?.click());
-    expect(container.textContent).toContain('sign-in completed');
+    const [, retryRequestId] = submitted;
+    if (!retryRequestId) throw new Error('Missing retry');
+    if (unknown) {
+      await act(async () => waiters.get(retryRequestId)?.(null));
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+        'The response may have been received'
+      );
+      expect(button('Cancel')?.disabled).toBe(false);
+      expect(button('Open authorization page')).toBeUndefined();
+    } else {
+      await act(async () => respond(retryRequestId, 'input-accepted'));
+      expect(container.textContent).toContain('Submitted');
+    }
+    expect(container.textContent).not.toContain('Google sign-in completed');
     expect(container.querySelector('input')).toBeNull();
+    await act(async () => respond(startRequestId, 'authenticated'));
+    expect(container.textContent).toContain('Google sign-in completed');
+    expect(container.querySelector('input')).toBeNull();
+    expect(container.querySelector('[role="alert"]')).toBeNull();
   });
 
   it('ignores an old authenticated result after machine and config change', async () => {
@@ -646,11 +714,13 @@ describe('AcpAuthenticationAuthorizationView', () => {
         />
       );
     });
-    expect(container.textContent).toContain('Authorization result');
+    expect(container.textContent).toContain('Authorization code or URL');
     expect(container.querySelector('input')?.placeholder).toBe(
       'Paste the code or final redirect URL'
     );
-    expect(container.textContent).toContain('Paste the code or return URL');
+    expect(container.textContent).toContain(
+      'After signing in, paste the authorization code or final URL here.'
+    );
     expect(container.textContent).not.toContain('returning automatically');
   });
 
