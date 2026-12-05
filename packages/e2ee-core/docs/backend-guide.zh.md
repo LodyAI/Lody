@@ -28,6 +28,10 @@ Loro / Durable Streams 直接提供这些能力：`@lody/e2ee-core/adapters/loro
 
 应用层账本宿主按以下顺序处理一次追加。(1) 用 `parseLedgerAppend` 解析请求体：`u32be` 长度加确切记录；仅准入记录（tag 1、4 或 14）随后再带 `u32be` 长度加确切持有证据（不超过 16 KiB）。(2) 按已验证历史验证签名、权限与父节点，并运行 `verifyAppendEvidence`：证据摘要必须等于记录的 `possessionDigest`，其签名必须覆盖记录自身的字段；其它记录不得携带证据。(3) 在同一个事务里持久保存确切证据（保留到工作区生命周期结束），并为 tag 4、5、12 预留自助字节配额（`selfServiceChargeBytes`、`selfServiceRetryAt`；默认每个成员身份每滚动小时 96 KiB、每 24 小时 256 KiB）；预留被拒时不保存证据。同一份原件只计一次是宿主的义务：按原件的确切字节去重，不能按记录哈希，因为同一正文可以有两份合法签名。结果未知时保留预留；检查点和管理操作不计入。(4) 尝试 CAS 追加。拒绝时返回 `self-service-rate-limited` 与绝对毫秒时间 `retryAt`。公开参考实现是 Lab `control-gateway.ts` 的 SQLite 存储；私有 Cloud 的实现与部署须独立验证。见[控制面可用性](../../../specs/e2ee/control-plane-availability.zh.md)。
 
+### 检查点快照
+
+接受位置 `p = 129 * k` 的 tag 13 检查点之前，先在长度为 `p` 的已验证视图上用 `buildSnapshotArchive(view)` 生成快照，并按 `(workspaceId, stateDigest)` 存下清单和分块；存档中的 `stateDigest` 就是该检查点必须携带的值。通过 `@lody/cloud-api` 定义的流式 HTTP 路由 `e2eeSnapshotManifestPath` 与 `e2eeSnapshotChunkPath` 以原始字节提供（准确的 `Content-Length`，不压缩），读取权限见[检查点加入 Spec](../../../specs/e2ee/snapshot-join.md#read-authorization)。客户端会按自己的预算与已验证的检查点检查每个字段。
+
 ## 2. 密钥邮箱
 
 服务器按（工作区、纪元、接收者）保存：已存信封、**修复版本号**、安装报告、被拒帧摘要和修复请求 ID。判断资格需要该工作区当前的已验证账本视图，例如在服务器上运行 `LedgerFeed`。

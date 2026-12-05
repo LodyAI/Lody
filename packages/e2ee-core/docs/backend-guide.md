@@ -66,6 +66,17 @@ operations are exempt. (4) Attempt the CAS append. A refusal returns
 Lab `control-gateway.ts` with SQLite storage; private Cloud enforcement/deployment needs
 separate verification. See [control-plane availability](../../../specs/e2ee/control-plane-availability.md).
 
+### Checkpoint snapshots
+
+Before accepting the tag 13 checkpoint at position `p = 129 * k`, build its
+snapshot with `buildSnapshotArchive(view)` on the verified view of length `p`, and
+store the manifest and chunks under `(workspaceId, stateDigest)`; the archive's
+`stateDigest` is the one the checkpoint must carry. Serve them as raw bytes through the
+streamed HTTP routes `e2eeSnapshotManifestPath` and `e2eeSnapshotChunkPath` from
+`@lody/cloud-api` (exact `Content-Length`, no `Content-Encoding`), with the read rules of the
+[checkpoint join Spec](../../../specs/e2ee/snapshot-join.md#read-authorization).
+Clients check every field against their own budget and the verified checkpoint.
+
 ## 2. Key mailbox
 
 The server keeps, per workspace, epoch and recipient: stored envelopes, a

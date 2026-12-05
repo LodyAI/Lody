@@ -119,6 +119,11 @@ test('staged Loro supports CommonJS resolution and ESM worker snapshot round tri
       destination
     )
     assert.deepEqual((await readdir(destination)).sort(), ['LICENSE', 'nodejs', 'package.json'])
+    const nodejsEntries = await readdir(path.join(destination, 'nodejs'))
+    assert.deepEqual(
+      nodejsEntries.filter((name) => /\.(?:d\.[cm]?ts|map|md|markdown)$/i.test(name)),
+      []
+    )
     const require = createRequire(path.join(directory, 'probe.cjs'))
     const { LoroDoc } = require('loro-crdt')
     assert.equal(require.resolve('loro-crdt'), require.resolve('loro-crdt/nodejs'))
@@ -359,6 +364,12 @@ test('runtime closure preserves conflicting dependency versions and rejects miss
         JSON.stringify({ name, version, dependencies, main: 'index.cjs' })
       )
       await writeFile(path.join(dir, 'index.cjs'), `module.exports = ${JSON.stringify(version)}`)
+      await writeFile(path.join(dir, 'index.d.ts'), 'export declare const x: string;\n')
+      await writeFile(path.join(dir, 'index.d.mts'), 'export declare const x: string;\n')
+      await writeFile(path.join(dir, 'index.d.cts'), 'export declare const x: string;\n')
+      await writeFile(path.join(dir, 'index.cjs.map'), '{}')
+      await writeFile(path.join(dir, 'index.d.ts.map'), '{}')
+      await writeFile(path.join(dir, 'prompt.md'), '# runtime prompt\n')
     }
     await put('node_modules/agent', 'agent', '1', { a: '1', b: '1' })
     await put('node_modules/a', 'a', '1', { value: '1', c: '0' })
@@ -373,6 +384,18 @@ test('runtime closure preserves conflicting dependency versions and rejects miss
     assert.equal(createRequire(path.join(agent, 'a/index.cjs'))('value'), '1')
     assert.equal(createRequire(path.join(agent, 'b/index.cjs'))('value'), '2')
     assert.equal(createRequire(path.join(agent, 'b/node_modules/c/index.cjs'))('value'), '1')
+    for (const stagedDir of [
+      path.join(output, 'agent'),
+      path.join(agent, 'a'),
+      path.join(agent, 'b')
+    ]) {
+      const files = await readdir(stagedDir)
+      assert.deepEqual(
+        files.filter((name) => /\.(?:d\.[cm]?ts|map)$/i.test(name)),
+        []
+      )
+      assert.equal(files.includes('prompt.md'), true)
+    }
     await rm(source, { recursive: true, force: true })
     assert.equal(createRequire(path.join(agent, 'b/index.cjs'))('value'), '2')
     assert.equal(createRequire(path.join(agent, 'b/node_modules/c/index.cjs'))('value'), '1')
@@ -399,6 +422,14 @@ test('staged Sorbet Node entry reports the selected release outside the workspac
     })
     assert.equal(result.status, 0, result.stderr)
     assert.equal(result.stdout.trim(), '0.1.0-alpha.34')
+    const stagedEntries = fs.readdirSync(path.join(root, 'node_modules'), {
+      recursive: true,
+      encoding: 'utf8'
+    })
+    assert.deepEqual(
+      stagedEntries.filter((entry) => /\.(?:d\.[cm]?ts|map)$/i.test(path.basename(entry))),
+      []
+    )
   } finally {
     await rm(root, { recursive: true, force: true })
   }

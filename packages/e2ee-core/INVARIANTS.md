@@ -72,10 +72,10 @@
   in the authorized integration; never expand `sealDocument` for these purposes.
 - Machine-sharing policies remain independent of ledger records. Execution requires
   the current machine owner's historically admitted personal-device signature on the latest
-  service-accepted v3 policy; revocation prompts review without withdrawing its grants.
+  service-accepted v4 policy (composite-signed with signer key bundle); revocation prompts review without withdrawing its grants.
   New seals/commits still require an active owner device. Local high-water pins reject rollback and
-  same-revision forks; parent digests order server CAS writes, not client history proofs. Generation evidence must qualify
-  the current machine through ledger-included initial/replacement admissions; removal
+  same-revision forks; parent digests order server CAS writes, not client history proofs. Generation evidence qualifies
+  the current machine from its verified ledger state (`generationId`); removal
   starts a new signed resource, while atomic replacement preserves its root.
   Hosts own latest-head freshness,
   resource-bound durable pins and actual local-project resolution. See the
