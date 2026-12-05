@@ -6,6 +6,7 @@ import type {
   OpenSystemNotificationSettingsResult,
 } from '@lody/shared';
 import { useAtom, useAtomValue } from 'jotai';
+import { usePlatformCapability } from '@lody/platform/react';
 import { Spinner } from '@lody/ui/spinner';
 import { Switch } from '@lody/ui/switch';
 import { toast } from '@/lib/toast';
@@ -13,6 +14,7 @@ import {
   electronSessionCompletionNotificationsEnabledAtom,
   iosLiveActivitiesEnabledAtom,
   mobileKeyboardActionAtom,
+  openPrInLodyAtom,
   queuedMessageBehaviorAtom,
   sessionSidebarCodeChangesOnlyAtom,
   userAtom,
@@ -108,6 +110,8 @@ export function MobileGeneralSettings() {
   const [sessionSidebarCodeChangesOnly, setSessionSidebarCodeChangesOnly] = useAtom(
     sessionSidebarCodeChangesOnlyAtom
   );
+  const [openPrInLody, setOpenPrInLody] = useAtom(openPrInLodyAtom);
+  const hasHostedGitHub = usePlatformCapability('githubIntegration');
   const [queuedMessageBehavior, setQueuedMessageBehavior] = useAtom(queuedMessageBehaviorAtom);
   const [preventSleepEnabled, setPreventSleepEnabled] = useState(true);
   const clearCache = useClearCache();
@@ -725,6 +729,24 @@ export function MobileGeneralSettings() {
                     onCheckedChange={setSessionSidebarCodeChangesOnly}
                   />
                 </MobileSettingsRow>
+                {hasHostedGitHub ? (
+                  <MobileSettingsRow
+                    label={t('settings.general.openPrInLody.label', 'Open pull requests in Lody')}
+                    helper={t(
+                      'settings.general.openPrInLody.helper',
+                      'When off, open pull requests on GitHub instead.'
+                    )}
+                  >
+                    <Switch
+                      aria-label={t(
+                        'settings.general.openPrInLody.label',
+                        'Open pull requests in Lody'
+                      )}
+                      checked={openPrInLody}
+                      onCheckedChange={setOpenPrInLody}
+                    />
+                  </MobileSettingsRow>
+                ) : null}
                 <MobileSettingsRow
                   label={
                     <p {...stylex.props(styles.rowLabel)}>{t('settings.cache.clearCache.label')}</p>

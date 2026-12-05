@@ -80,7 +80,7 @@ const meta = {
   tags: ['autodocs'],
   decorators: [
     (Story) => (
-      <SettingsStoryProviders>
+      <SettingsStoryProviders capabilities={['githubIntegration']}>
         <RoutedStory>
           <Story />
         </RoutedStory>

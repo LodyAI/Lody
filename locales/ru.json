@@ -121,6 +121,8 @@
   "cookieConsent.accept": "Принять аналитические cookie",
   "settings.general.usageSharing.label": "Делиться данными об использовании приложения",
   "settings.general.usageSharing.helper": "Применяется к вашему аккаунту в десктопном, веб-, мобильном приложении и CLI.",
+  "settings.general.openPrInLody.label": "Открывать пул-реквесты в Lody",
+  "settings.general.openPrInLody.helper": "Если отключено, пул-реквесты открываются на GitHub.",
   "settings.general.prImages.label": "Автоматически загружать изображения в PR",
   "settings.general.prImages.helper": "Когда отключено, изображения можно загружать по отдельности. Сторонние сайты с изображениями могут видеть ваш IP-адрес.",
   "sessions.prImage.image": "Изображение",
