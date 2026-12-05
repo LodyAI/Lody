@@ -47,6 +47,7 @@ import {
   nativeLocalIdentities,
   nativePendingWipeMarker,
 } from '@lody/shared/node/native-encrypted-workspace';
+import { nativeCloudPendingUpload } from '@lody/shared/node/native-cloud-workspace';
 import {
   createNativeDocs,
   createNativeRemoteHistoryPort,
@@ -93,21 +94,23 @@ function cliNativeRepoHostLauncher(): NativeRepoHostLauncher {
 }
 
 /**
- * Local unencrypted workspaces, or (phase 1 of specs/native-engine-cloud-e2ee.md)
- * cloud encrypted workspaces with both switches on. Cloud plaintext workspaces
- * stay legacy; the OSS desktop has no cloud Meta.
+ * Local and plaintext cloud workspaces (phase 2 of
+ * specs/native-engine-cloud-e2ee.md) with `LODY_NATIVE_WORKSPACE_META=1`, or
+ * cloud encrypted workspaces (phase 1) with both switches on. The OSS desktop
+ * runs on the `local` platform and makes no cloud requests.
  */
 export const usesNativeWorkspaceMeta = (encrypted: boolean) =>
   isNativeWorkspaceMetaEnabled() &&
   (encrypted
     ? getCliPlatformKind() === 'cloud' && isNativeEncryptedWorkspaceEnabled()
-    : getCliPlatformKind() === 'local');
+    : getCliPlatformKind() === 'local' || getCliPlatformKind() === 'cloud');
 
 /**
- * Whether one workspace runs on the native engine: the switches. An encrypted
- * workspace switched off with rows its namespace never uploaded runs legacy too:
- * the start-up write-back (`writeBackNativeWorkspaceMeta`) carries them into the
- * legacy replica, which uploads them. They stay in the namespace until then.
+ * Whether one workspace runs on the native engine: the switches. A cloud
+ * workspace (encrypted or plaintext) switched off with rows its namespace never
+ * uploaded runs legacy too: the start-up write-back
+ * (`writeBackNativeWorkspaceMeta`) carries them into the legacy replica, which
+ * uploads them. They stay in the namespace until then.
  */
 export async function usesNativeWorkspaceMetaFor(
   workspaceId: string,
@@ -115,8 +118,8 @@ export async function usesNativeWorkspaceMetaFor(
   logger: Logger
 ): Promise<boolean> {
   if (usesNativeWorkspaceMeta(encrypted)) return true;
-  if (encrypted && getCliPlatformKind() === 'cloud') {
-    const backlog = await nativeEncryptedBacklog(workspaceId).catch(() => undefined);
+  if (getCliPlatformKind() === 'cloud') {
+    const backlog = await nativeCloudBacklog(workspaceId, encrypted).catch(() => undefined);
     if (backlog && backlog.pending > 0)
       logger.warn(
         `[${workspaceId}] Native engine switch is off with ${backlog.pending} rows not uploaded; ` +
@@ -126,11 +129,15 @@ export async function usesNativeWorkspaceMetaFor(
   return false;
 }
 
-/** What an encrypted namespace has not uploaded and why: counts, health and blocked rooms. */
-async function nativeEncryptedBacklog(workspaceId: string) {
+/** What a cloud namespace has not uploaded and why: counts, health and blocked rooms. */
+async function nativeCloudBacklog(workspaceId: string, encrypted: boolean) {
   const dataDir = nativeRepoDataDir('cloud');
   if (!existsSync(dataDir)) return undefined;
-  const pending = await nativeEncryptedPendingUpload(dataDir, workspaceId, connectCliNativeRepo);
+  const pending = await (encrypted ? nativeEncryptedPendingUpload : nativeCloudPendingUpload)(
+    dataDir,
+    workspaceId,
+    connectCliNativeRepo
+  );
   if (pending === 0) return { pending, detail: '' };
   const { client } = await connectCliNativeRepo();
   const statuses = await client.getRemoteStatus(workspaceId).catch(() => []);
@@ -234,14 +241,15 @@ async function openNativeWorkspaceMetaOnce(
   legacyDbPath: string,
   logger: Logger,
   /**
-   * An encrypted workspace's verified runtime, attached before any room is read.
-   * Its rooms also sync from the content bucket. The legacy replica imports as
-   * synced up to what its remote confirmed (`confirmed`, the legacy cursors'
-   * lower bounds, absent when a stream was never synced); the rest
-   * is queued under this process's writer, as the legacy client would have
-   * uploaded it next. Nothing the remote already confirmed is re-signed.
+   * A cloud workspace's remote runtime (encrypted or plaintext), attached before
+   * any room is read. Its rooms sync from its Loro Streams bucket. The legacy
+   * replica imports as synced up to what its remote confirmed (`confirmed`, the
+   * legacy cursors' lower bounds, absent when a stream was never synced); the
+   * rest is queued for upload, as the legacy client would have uploaded it next.
+   * Nothing the remote already confirmed is re-uploaded or re-signed.
    */
-  encrypted?: {
+  remote?: {
+    kind?: 'encrypted' | 'cloud';
     attachNativeEngine(client: RepoClient, dataDir: string): Promise<void>;
     confirmed: ReturnType<typeof legacyConfirmedVersions>;
   }
@@ -250,12 +258,13 @@ async function openNativeWorkspaceMetaOnce(
   flockDocs: ExternalFlockDocsAdapter;
   docs: ExternalDocsAdapter;
 }> {
+  const isEncrypted = remote !== undefined && (remote.kind ?? 'encrypted') === 'encrypted';
   // Before anything attaches: a replica whose confirmations cannot be read yet stays legacy.
-  if (encrypted && !encrypted.confirmed.known()) throw new LegacyConfirmationUnavailableError();
+  if (remote && !remote.confirmed.known()) throw new LegacyConfirmationUnavailableError();
   const { client, dataDir } = await connectCliNativeRepo();
-  if (encrypted) await encrypted.attachNativeEngine(client, dataDir);
+  if (remote) await remote.attachNativeEngine(client, dataDir);
   if (
-    encrypted &&
+    isEncrypted &&
     nativeWriterState(client, workspaceId) === 'pending' &&
     !(await isLegacyRoomPublished(client, workspaceId, META_ROOM, CLI_SOURCE))
   )
@@ -268,16 +277,14 @@ async function openNativeWorkspaceMetaOnce(
     return {
       snapshot: legacy.export({ mode: 'snapshot' }),
       version: Object.fromEntries(legacy.oplogVersion().toJSON()),
-      ...(encrypted
-        ? { unsynced: unconfirmedDoc(legacy, await encrypted.confirmed.doc(docId)) }
-        : {}),
+      ...(remote ? { unsynced: unconfirmedDoc(legacy, await remote.confirmed.doc(docId)) } : {}),
     };
   };
-  /** A legacy Flock's state beyond what its stream's remote confirmed (encrypted only). */
+  /** A legacy Flock's state beyond what its stream's remote confirmed (cloud workspaces). */
   const unsyncedFlock =
     (load: () => Promise<{ flock: Flock; confirmed?: ConfirmedVersion } | undefined>) =>
     async (): Promise<LegacyFlockBundle | undefined> => {
-      const replica = encrypted && (await load());
+      const replica = remote && (await load());
       return replica
         ? (unconfirmedFlock(replica.flock, replica.confirmed) as LegacyFlockBundle)
         : undefined;
@@ -289,7 +296,7 @@ async function openNativeWorkspaceMetaOnce(
       META_ROOM,
       CLI_SOURCE,
       async () => (await legacyStorage.loadMeta())?.exportJson() as LegacyFlockBundle | undefined,
-      unsyncedFlock(async () => encrypted?.confirmed.meta())
+      unsyncedFlock(async () => remote?.confirmed.meta())
     ),
   ];
   for (const id of ownedLegacyFlockDocIds(workspaceId, stored))
@@ -301,7 +308,7 @@ async function openNativeWorkspaceMetaOnce(
         CLI_SOURCE,
         async () =>
           (await legacyStorage.loadFlockDoc?.(id))?.exportJson() as LegacyFlockBundle | undefined,
-        unsyncedFlock(async () => encrypted?.confirmed.flock(id))
+        unsyncedFlock(async () => remote?.confirmed.flock(id))
       )
     );
   let rendererDocsImported = 0;
@@ -314,8 +321,13 @@ async function openNativeWorkspaceMetaOnce(
     )
       rendererDocsImported += 1;
   await writeFile(publishedMarker(legacyDbPath), workspaceId);
+  const remoteLabel = isEncrypted
+    ? ' (encrypted, synced from the content bucket)'
+    : remote
+      ? ' (cloud, synced from Loro Streams)'
+      : '';
   logger.info(
-    `[${workspaceId}] Native Workspace Meta${encrypted ? ' (encrypted, synced from the content bucket)' : ''}: ` +
+    `[${workspaceId}] Native Workspace Meta${remoteLabel}: ` +
       `legacy CLI sources ${results.join(', ')}; ${rendererDocsImported} renderer-only documents imported`
   );
   return nativeAdapters(client, workspaceId, { source: CLI_SOURCE, load: loadLegacyDoc });
@@ -363,17 +375,18 @@ export async function writeBackNativeWorkspaceMeta(
   encrypted = false
 ): Promise<void> {
   const marker = publishedMarker(legacyDbPath);
-  if (encrypted) {
-    if (getCliPlatformKind() !== 'cloud' || !existsSync(nativeRepoDataDir('cloud'))) return;
+  const isCloud = getCliPlatformKind() === 'cloud';
+  if (isCloud) {
+    if (!existsSync(nativeRepoDataDir('cloud'))) return;
     const pending = existsSync(marker)
       ? 1
-      : await nativeEncryptedPendingUpload(
+      : await (encrypted ? nativeEncryptedPendingUpload : nativeCloudPendingUpload)(
           nativeRepoDataDir('cloud'),
           workspaceId,
           connectCliNativeRepo
         );
     if (pending === 0) return;
-  } else if (getCliPlatformKind() !== 'local' || !existsSync(marker)) return;
+  } else if (encrypted || !existsSync(marker)) return;
   const connection = await connectCliNativeRepo();
   try {
     const { client } = connection;
@@ -388,7 +401,7 @@ export async function writeBackNativeWorkspaceMeta(
     }
     const registered = (await legacyRepo.listFlockDoc()).map((row) => row.flockDocId);
     for (const id of ownedLegacyFlockDocIds(workspaceId, registered)) {
-      if (!encrypted) await client.createRoom(workspaceId, flockRoom(id), 'plaintext');
+      if (!isCloud) await client.createRoom(workspaceId, flockRoom(id), 'plaintext');
       const exported = await client.exportFlockRaw(workspaceId, flockRoom(id)).catch(missingRoom);
       if (!exported) continue;
       const handle = await legacyRepo.openFlockDoc(id);
@@ -401,7 +414,7 @@ export async function writeBackNativeWorkspaceMeta(
     for (const docId of docIds) {
       if (!isNativeDocId(docId)) continue;
       const room = { kind: 'loro_doc' as const, id: docId };
-      if (encrypted) {
+      if (isCloud) {
         const causal = await client.inspectDocCausal(workspaceId, room).catch(missingRoom);
         if (!causal) continue;
         const legacy = new Map<string, number>(

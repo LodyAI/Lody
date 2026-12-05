@@ -94,6 +94,9 @@ import {
   isSensitiveAcpConfigOptionId,
   BuiltinRuntimeOverridesSchema,
   CustomAcpLaunchSpecSchema,
+  getLoroStreamsBaseUrl,
+  isNativeLoroStreamsWebSocketEnabled,
+  LORO_STREAMS_BUCKET_ID,
 } from '@lody/shared';
 import { LocalLoroDataPlaneServerLegacy } from '@lody/shared/local-loro-data-plane-server';
 import { getProcessLocalLoroWriterLegacy } from '@lody/shared/local-loro-writer/legacy';
@@ -383,6 +386,10 @@ import { Flock } from '@loro-dev/flock-wasm';
 import { ConcurrentQueue } from '../concurrent-queue';
 import type { CliSqliteRepoStore } from './sqlite-repo-store';
 import type { NativeWorkspaceMeta } from '@lody/shared/node/native-workspace-meta';
+import {
+  attachNativeCloudWorkspace,
+  type NativeCloudWorkspace,
+} from '@lody/shared/node/native-cloud-workspace';
 import {
   openNativeSessionReader,
   openNativeWorkspaceMeta,
@@ -752,6 +759,10 @@ export class LoroDocumentManager {
   }
   /** Native Workspace Meta owner; released after the repo on destroy. */
   private nativeMeta: NativeWorkspaceMeta | null = null;
+  private nativeCloudWorkspace: {
+    workspace: NativeCloudWorkspace;
+    closeTokens: () => Promise<void>;
+  } | null = null;
 
   /**
    * Workspace Meta as raw Flock bytes when the engine holds it; null under legacy
@@ -941,9 +952,63 @@ export class LoroDocumentManager {
     let presenceRuntime: CliPresenceRuntimeLegacy | null = null;
     let manager: LoroDocumentManager | null = null;
     let nativeMeta: NativeWorkspaceMeta | null = null;
+    let nativeCloud: {
+      workspace: NativeCloudWorkspace;
+      closeTokens: () => Promise<void>;
+    } | null = null;
     try {
       const createRepoStartMs = Date.now();
       const encryptedWorkspace = options.encryptedWorkspace;
+      const plainCloudRemote =
+        !encryptedWorkspace && options.streamsTokens
+          ? {
+              kind: 'cloud' as const,
+              attachNativeEngine: async (
+                client: Parameters<typeof attachNativeCloudWorkspace>[0]['client']
+              ) => {
+                const tokenProvider = options.streamsTokens!.createTokenProviderLegacy({
+                  workspaceId,
+                });
+                const auth = tokenProvider.createAuthCallback();
+                let configureFailures = 0;
+                const workspace = await attachNativeCloudWorkspace({
+                  client,
+                  workspaceId,
+                  streamsToken: async (rejectedToken) => {
+                    const token = await auth(
+                      rejectedToken
+                        ? { reason: 'unauthorized', previousToken: rejectedToken }
+                        : { reason: 'request' }
+                    );
+                    if (!token) throw new Error('native_cloud_streams_token_unavailable');
+                    return {
+                      token,
+                      expiresIn: 300,
+                      gatewayBaseUrl: getLoroStreamsBaseUrl(tokenProvider.getGatewayBaseUrl()),
+                      bucketId: LORO_STREAMS_BUCKET_ID,
+                    };
+                  },
+                  onRemoteConfigureFailure: (error) => {
+                    if (configureFailures++ % 10 === 0)
+                      logger.warn(
+                        `[${workspaceId}] Native cloud remote not configured yet; retrying (attempt=${configureFailures}): ${formatErrorMessage(error)}`
+                      );
+                  },
+                  webSocket: isNativeLoroStreamsWebSocketEnabled(
+                    process.env.LODY_LORO_STREAMS_WS_ENABLED
+                  ),
+                });
+                nativeCloud = {
+                  workspace,
+                  closeTokens: () => tokenProvider.close().catch(() => {}),
+                };
+              },
+              confirmed: cliLegacyConfirmedVersions(
+                cliSqliteRepoStore,
+                () => LORO_STREAMS_BUCKET_ID
+              ),
+            }
+          : undefined;
       const native = (await usesNativeWorkspaceMetaFor(
         workspaceId,
         !!options.encryptedWorkspace,
@@ -954,13 +1019,16 @@ export class LoroDocumentManager {
             cliSqliteRepoStore.storageAdapter,
             cliSqliteRepoStore.dbPath,
             logger,
-            encryptedWorkspace && {
-              attachNativeEngine: (client, dataDir) =>
-                encryptedWorkspace.attachNativeEngine(client, dataDir),
-              confirmed: cliLegacyConfirmedVersions(cliSqliteRepoStore, () =>
-                encryptedWorkspace.bucketId()
-              ),
-            }
+            encryptedWorkspace
+              ? {
+                  kind: 'encrypted',
+                  attachNativeEngine: (client, dataDir) =>
+                    encryptedWorkspace.attachNativeEngine(client, dataDir),
+                  confirmed: cliLegacyConfirmedVersions(cliSqliteRepoStore, () =>
+                    encryptedWorkspace.bucketId()
+                  ),
+                }
+              : plainCloudRemote
           ).catch((error: unknown) => {
             if (!isNativeMigrationDeferred(error)) throw error;
             logger.warn(
@@ -1071,6 +1139,7 @@ export class LoroDocumentManager {
         ownerHistoryRouter: options.ownerHistoryRouter,
       });
       manager.nativeMeta = externalMeta;
+      manager.nativeCloudWorkspace = nativeCloud;
       if (options.keepWorkspaceCatalogJoined && !externalMeta) {
         manager.catalogSync = new WorkspaceCatalogSyncLegacy(
           createdRepo,
@@ -1081,6 +1150,16 @@ export class LoroDocumentManager {
       }
     } catch (error) {
       const failures: unknown[] = [error];
+      try {
+        const cloud = nativeCloud as {
+          workspace: NativeCloudWorkspace;
+          closeTokens: () => Promise<void>;
+        } | null;
+        cloud?.workspace.close();
+        await cloud?.closeTokens();
+      } catch (cleanup) {
+        failures.push(cleanup);
+      }
       try {
         await presenceRuntime?.stop();
       } catch (cleanup) {
@@ -1378,6 +1457,7 @@ export class LoroDocumentManager {
       }
       this.remoteStreamsAttached = true;
       this.remoteStreamsGeneration += 1;
+      void this.nativeCloudWorkspace?.workspace.refresh().catch(() => {});
       this.logger.info(`[${this.workspaceId}] Remote Streams transport attached`);
       // addTransport resolves even when individual rooms failed to attach at
       // the repo level (their bindings sit in 'error', and repo.reconnect does
@@ -2838,6 +2918,9 @@ export class LoroDocumentManager {
       );
     }
     await this.destroyRepo({ fast: options.fast });
+    this.nativeCloudWorkspace?.workspace.close();
+    await this.nativeCloudWorkspace?.closeTokens();
+    this.nativeCloudWorkspace = null;
     await this.encryptedWorkspace?.close();
     if (cleanupFailure) throw cleanupFailure;
   }
