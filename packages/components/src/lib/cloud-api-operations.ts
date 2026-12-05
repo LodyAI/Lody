@@ -22,6 +22,7 @@ import type { FunctionArgs, FunctionReference, FunctionReturnType } from 'convex
 import type { MachinePairingView } from '@lody/shared';
 
 type ConvexApi = typeof import('@lody/cloud-api').api;
+type NativeEngineRemoteSwitch = import('@lody/cloud-api').NativeEngineRemoteSwitch;
 
 type QueryDescriptor<Reference extends FunctionReference<'query'>> = CloudQuery<
   FunctionArgs<Reference>,
@@ -392,6 +393,18 @@ const action = <Reference extends FunctionReference<'action'>>(
  * public cloud client contract, never from generated server API declarations.
  */
 export const cloudOperations = {
+  nativeEngine: {
+    getSwitch: defineCloudQuery<Record<string, never>, NativeEngineRemoteSwitch>(
+      'cloudSync',
+      'nativeEngine:getSwitch',
+      (raw) =>
+        raw !== null &&
+        typeof raw === 'object' &&
+        typeof (raw as { disabled?: unknown }).disabled === 'boolean'
+          ? { ok: true, data: { disabled: (raw as NativeEngineRemoteSwitch).disabled } }
+          : { ok: false, error: new Error('nativeEngine:getSwitch returned an invalid switch') }
+    ),
+  },
   analytics: {
     getUsageSharing: defineCloudQuery<Record<string, never>, boolean>(
       'telemetry',

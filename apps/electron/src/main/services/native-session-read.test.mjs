@@ -1,10 +1,20 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  authorizeSessionPatch,
+  isNativeFlockDocId,
+  isNativeReplicaDocId,
+  isNativeSessionDocId,
   NativeDocCommitSchema,
   NativeDocLegacySchema,
   NativeDocOpenSchema
 } from '@lody/shared/native-workspace-meta-ipc'
+import { legacyConfirmedVersions, replayLegacyBacklog } from '@lody/shared/native-legacy-backlog'
+import { createHistoryWriter } from '@lody/shared/history-writer'
+import { createRequire } from 'node:module'
+const { LoroDoc, LoroMap } = createRequire(
+  new URL('../../../../../packages/shared/package.json', import.meta.url)
+)('loro-crdt')
 import { authorizeNativeSessionAccess } from './native-session-read.ts'
 import { createNativeViews } from './native-views.ts'
 
@@ -226,4 +236,125 @@ void test('access loss releases established views and discards replies in flight
   assert.equal(writes, 0)
   assert.equal(kept.view.released, 1)
   assert.equal(other.view.released, 0)
+})
+
+/**
+ * A desktop's legacy replica holding one unconfirmed turn (and, optionally, a
+ * receipt) in `docId`, replayed through a port that checks each patch exactly as
+ * main's applyDocPatch does: the Session write rules, then the patch rules.
+ */
+async function replayInto(docId, { receiptUserId, change, failure } = {}) {
+  const legacy = new LoroDoc()
+  createHistoryWriter(legacy).append({
+    id: 'offline-turn',
+    role: 'user',
+    timestamp: '2026-01-01T00:00:00Z',
+    items: [{ type: 'text', text: 'offline-turn' }],
+    fileDiff: []
+  })
+  if (receiptUserId)
+    legacy
+      .getMap('humanInputReceipts')
+      .setContainer('u-1', new LoroMap())
+      .set('userId', receiptUserId)
+  legacy.commit()
+  const engine = { history: [], humanInputReceipts: {}, mq: [], tx: 0 }
+  const storage = {
+    inventory: async () => ({ docIds: [docId], flockDocIds: [] }),
+    loadDoc: async () => legacy,
+    loadMeta: async () => undefined,
+    loadFlockDoc: async () => undefined
+  }
+  const port = {
+    readListFields: async () => ({
+      start: 0,
+      len: engine.history.length,
+      roomTxId: engine.tx,
+      rows: engine.history.map((turn) => [turn.id])
+    }),
+    readPathAt: async (path) => ({ value: engine[path[0]], roomTxId: engine.tx }),
+    applyPatch: async (ops, precondition) => {
+      if (failure) throw failure
+      await authorizeNativeSessionAccess(access({}, change), meta, 'ws', docId, 'write')
+      authorizeSessionPatch(ops, 'me')
+      for (const op of ops) {
+        if (op.op === 'arr_splice') engine[op.path[0]].splice(op.at, op.del, ...op.items)
+        else if (op.op === 'set' && op.path.length === 2) engine[op.path[0]][op.path[1]] = op.value
+      }
+      engine.tx += 1
+      void precondition
+      return { frontiers: [] }
+    }
+  }
+  const replay = replayLegacyBacklog({
+    storage,
+    confirmed: legacyConfirmedVersions({
+      workspaceId: 'ws',
+      bucketId: () => 'bucket',
+      storage,
+      docCursors: { load: async () => null, save: async () => {} },
+      docStreamUrls: async () => []
+    }),
+    progress: { settled: new Set(), settle: async () => {} },
+    ownsFlock: (id) => isNativeFlockDocId('ws', id),
+    isSessionDoc: isNativeSessionDocId,
+    isReplicaDoc: isNativeReplicaDocId,
+    ports: {
+      commitMeta: async () => {},
+      commitFlock: async () => {},
+      commitReplicaDoc: async () => {},
+      sessionPort: () => port,
+      sessionVersion: async () => ({ pulled: true, version: {} })
+    }
+  })
+  return { replay, engine }
+}
+
+void test("a replayed legacy backlog passes main's Session write checks, and is refused where they refuse", async () => {
+  const allowed = await replayInto('session-mine')
+  assert.equal((await allowed.replay).written, 1)
+  assert.deepEqual(
+    allowed.engine.history.map((turn) => turn.id),
+    ['offline-turn']
+  )
+
+  for (const [docId, options, keys, reason] of [
+    ['session-private', {}, ['turn:session-private:offline-turn'], /native_doc_write_denied/],
+    [
+      'session-mine',
+      { change: { mayWrite: false } },
+      ['turn:session-mine:offline-turn'],
+      /native_doc_write_denied/
+    ],
+    [
+      'session-mine',
+      { receiptUserId: 'other' },
+      ['receipt:session-mine:u-1'],
+      /native_doc_patch_denied:receipt_user/
+    ]
+  ]) {
+    const { replay, engine } = await replayInto(docId, options)
+    const result = await replay
+    assert.deepEqual(
+      result.refused.map((each) => each.key),
+      keys
+    )
+    assert.ok(result.refused.every((each) => reason.test(each.reason)))
+    if (!options.receiptUserId) assert.deepEqual(engine.history, [])
+    assert.deepEqual(engine.humanInputReceipts, {})
+  }
+})
+
+void test('a replay failure it does not recognize as a refusal is retried later, never dropped', async () => {
+  for (const failure of [
+    new Error('RepoWriterLocked: another writer holds the store'),
+    new Error('connection closed while the host hands off'),
+    new Error('something never seen before')
+  ]) {
+    const { replay, engine } = await replayInto('session-mine', { failure })
+    const result = await replay
+    assert.deepEqual(result.refused, [])
+    assert.deepEqual(result.deferred, ['turn:session-mine:offline-turn'])
+    assert.deepEqual(engine.history, [])
+  }
 })

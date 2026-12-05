@@ -6,6 +6,7 @@ import {
   engineIsOlder,
   engineSatisfies,
   readEngineEndpoint,
+  type EngineNotServingError,
 } from '@loro-dev/loro-repo-client/node';
 import { RepoRpcError } from '@loro-dev/loro-repo-client';
 import type {
@@ -20,8 +21,8 @@ import type {
   RepoClient,
   RoomKey,
 } from '@loro-dev/loro-repo-client';
-import { startDetachedProcessLegacy } from './process';
 import { getLodyDataDir } from './installation-profile';
+import { recordNativeEvent } from './native-diagnostics';
 import type { PlatformKind } from '../platform-kind';
 
 /**
@@ -103,6 +104,10 @@ const writerEntry = (client: RepoClient, namespace: string) => {
   }
   return entry;
 };
+/** This process's writer state for `namespace` on `client` (`pending` until its keys install). */
+export const nativeWriterState = (client: RepoClient, namespace: string): WriterState =>
+  writerEntry(client, namespace).state;
+
 export function setNativeWriterState(client: RepoClient, namespace: string, state: WriterState) {
   const entry = writerEntry(client, namespace);
   if (entry.state === state) return;
@@ -229,6 +234,39 @@ export async function syncNativeColdRooms(
     for (const room of pending) synced.add(key(room));
 }
 
+/**
+ * Pulls `rooms` from the namespace's remote and reports whether the pull
+ * completed: false without a configured remote, on a failure or timeout, or
+ * with a room blocked. A stream the remote does not hold completes empty.
+ */
+export async function pullNativeRooms(
+  client: RepoClient,
+  namespace: string,
+  rooms: readonly RoomKey[],
+  timeoutMs = NATIVE_COLD_SYNC_MS
+): Promise<boolean> {
+  const remoteId = namespaceRemote.get(client)?.get(namespace);
+  if (!remoteId) return false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    client.syncRooms(namespace, rooms, remoteId).then(
+      (report) => report.blockedRooms === 0,
+      () => false
+    ),
+    new Promise<false>((resolve) => {
+      timer = setTimeout(() => resolve(false), timeoutMs);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+/** Whether the namespace's remote is configured and replicating (not paused or refused). */
+export async function nativeRemoteReady(client: RepoClient, namespace: string) {
+  const remoteId = namespaceRemote.get(client)?.get(namespace);
+  if (!remoteId) return false;
+  const statuses = await client.getRemoteStatus(namespace, remoteId).catch(() => []);
+  return statuses.some((status) => ['current', 'idle', 'catching_up'].includes(status.health));
+}
+
 /** Explicit opt-in. Both daemon and desktop read the same variable. */
 export const isNativeWorkspaceMetaEnabled = (env: NodeJS.ProcessEnv = process.env) =>
   env.LODY_NATIVE_WORKSPACE_META === '1';
@@ -240,12 +278,21 @@ export interface NativeRepoHostLauncher {
   readonly command: string;
   readonly args: readonly string[];
   readonly env?: NodeJS.ProcessEnv;
+  /**
+   * The engine package's `spawnDetachedHost`, for a process whose own bundle
+   * does not ship the engine (desktop main loads it from the embedded CLI).
+   * Without it, this process imports the engine package itself.
+   */
+  readonly spawn?: (command: string, args: string[], env: Record<string, string>) => number;
 }
 
 const RECONNECT_MAX_DELAY_MS = 2_000;
+/** How long a host this process launched may take to publish `engine.json`. */
 const START_WAIT_MS = 10_000;
 /** A takeover waits for the older host to drain its requests in flight (up to 10 s). */
 const TAKEOVER_WAIT_MS = 30_000;
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /** The running host serves less than this build's engine: an earlier Lody started it. */
 class OutdatedHostError extends Error {
@@ -262,36 +309,75 @@ async function openTransport(dataDir: string) {
   return connectSocketTransport(endpoint.socket);
 }
 
+const ENGINE_PACKAGE = '@loro-dev/loro-repo-engine';
+
+/** This process's own engine package: the CLI and tests ship it beside this module. */
+async function engineSpawn(): Promise<NonNullable<NativeRepoHostLauncher['spawn']>> {
+  const engine = (await import(
+    /* @vite-ignore */ ENGINE_PACKAGE
+  )) as typeof import('@loro-dev/loro-repo-engine');
+  return (command, args, env) => engine.spawnDetachedHost(command, args, { env });
+}
+
 /**
  * The host outlives whoever launched it, so it must not keep that process's
  * descriptors or handles: a pipe it held would keep the launcher's own parent
- * waiting for end-of-file (a test runner waiting for Electron to close).
- * `startDetachedProcessLegacy` gives it none, on every platform. The host owns
- * its own lifetime (files.lock + idle exit); this process never stops it.
+ * waiting for end-of-file (a test runner waiting for Electron to close). The
+ * engine's `spawnDetachedHost` gives it only stdio on the null device, on every
+ * platform. The host owns its own lifetime (files.lock + idle exit); this
+ * process never stops it.
  */
-function launchHost(dataDir: string, resolveLauncher: () => NativeRepoHostLauncher) {
+async function launchHost(dataDir: string, resolveLauncher: () => NativeRepoHostLauncher) {
   const launcher = resolveLauncher();
-  startDetachedProcessLegacy({
-    command: launcher.command,
-    args: [...launcher.args, dataDir],
-    env: launcher.env ?? process.env,
-  });
+  const spawn = launcher.spawn ?? (await engineSpawn());
+  const env = Object.fromEntries(
+    Object.entries(launcher.env ?? process.env).filter(
+      (entry): entry is [string, string] => entry[1] !== undefined
+    )
+  );
+  recordNativeEvent('hostLaunch');
+  spawn(launcher.command, [...launcher.args, dataDir], env);
 }
 
-async function connectOrLaunch(dataDir: string, launcher: () => NativeRepoHostLauncher) {
-  try {
-    return await openTransport(dataDir);
-  } catch {
-    launchHost(dataDir, launcher);
-    const deadline = Date.now() + TAKEOVER_WAIT_MS;
-    for (let delay = 25; ; delay = Math.min(delay * 2, 500)) {
-      try {
-        return await openTransport(dataDir);
-      } catch (error) {
-        if (String(error).includes('ENGINE_PROTOCOL_MISMATCH') || Date.now() > deadline)
+/**
+ * `files.lock` is held without `engine.json`: the holder is starting or
+ * stopping. The engine bounds both phases and reports `stalled` past its limit.
+ */
+const notServing = (error: unknown): error is EngineNotServingError =>
+  error instanceof Error &&
+  'code' in error &&
+  (error.code === 'ENGINE_STARTING' || error.code === 'ENGINE_STOPPING');
+
+/**
+ * Connects to the serving host. A holder of `files.lock` that is still starting
+ * or stopping is waited for, never joined by a second launch. One past the
+ * engine's limit is recorded and thrown: a dedicated host exits on a stall and
+ * releases the lock, so the caller's next attempt launches. With no holder (or
+ * only a dead host's `engine.json`) this launches once and waits for that host
+ * to publish; for an earlier build's host, for this build's host to take it over.
+ */
+async function connectOrLaunch(
+  dataDir: string,
+  launcher: () => NativeRepoHostLauncher,
+  wait: (ms: number) => Promise<void>
+) {
+  let deadline: number | undefined;
+  for (let delay = 25; ; delay = Math.min(delay * 2, 500)) {
+    try {
+      return await openTransport(dataDir);
+    } catch (error) {
+      if (String(error).includes('ENGINE_PROTOCOL_MISMATCH')) throw error;
+      if (notServing(error)) {
+        if (error.stalled) {
+          recordNativeEvent('hostStall');
           throw error;
-        await new Promise((resolve) => setTimeout(resolve, delay));
-      }
+        }
+      } else if (deadline === undefined) {
+        const takeover = error instanceof OutdatedHostError;
+        await launchHost(dataDir, launcher);
+        deadline = Date.now() + (takeover ? TAKEOVER_WAIT_MS : START_WAIT_MS);
+      } else if (Date.now() > deadline) throw error;
+      await wait(delay);
     }
   }
 }
@@ -310,11 +396,17 @@ export interface NativeRepoConnection {
 
 const connections = new Map<string, Promise<NativeRepoConnection>>();
 
+/** This process's connection to `dataDir`'s host, if it already opened one. */
+export const existingNativeRepoConnection = (dataDir: string) => connections.get(dataDir);
+
 export function connectNativeRepo(options: {
   /** Resolved only when a host must be started. */
   launcher: () => NativeRepoHostLauncher;
   dataDir?: string;
+  /** Pauses between attempts while a host starts; tests pass an explicit signal. */
+  wait?: (ms: number) => Promise<void>;
 }): Promise<NativeRepoConnection> {
+  const wait = options.wait ?? sleep;
   const dataDir = options.dataDir ?? nativeRepoDataDir();
   const existing = connections.get(dataDir);
   if (existing) return existing;
@@ -324,20 +416,29 @@ export function connectNativeRepo(options: {
     const reconnect = async () => {
       for (let delay = 25; ; delay = Math.min(delay * 2, RECONNECT_MAX_DELAY_MS)) {
         try {
-          return await connectOrLaunch(dataDir, options.launcher);
+          return await connectOrLaunch(dataDir, options.launcher, wait);
         } catch (error) {
           if (closed || String(error).includes('ENGINE_PROTOCOL_MISMATCH')) throw error;
-          await new Promise((resolve) => setTimeout(resolve, delay));
+          await sleep(delay);
         }
       }
     };
     const clientOptions = { reconnect, queueWhileReconnecting: false };
-    await connectOrLaunch(dataDir, options.launcher).then((transport) => transport.close());
+    await connectOrLaunch(dataDir, options.launcher, wait).then((transport) => transport.close());
     const running = await readEngineEndpoint(dataDir).catch(() => undefined);
-    if (running && engineIsOlder(running)) launchHost(dataDir, options.launcher);
-    const client = await connectEngine(dataDir, clientOptions).catch(() => {
-      launchHost(dataDir, options.launcher);
+    if (running && engineIsOlder(running)) {
+      recordNativeEvent('hostTakeover');
+      await launchHost(dataDir, options.launcher);
+    }
+    const client = await connectEngine(dataDir, clientOptions).catch(async () => {
+      await connectOrLaunch(dataDir, options.launcher, wait).then((transport) => transport.close());
       return connectEngine(dataDir, { ...clientOptions, waitForEndpointMs: START_WAIT_MS });
+    });
+    let lost = false;
+    client.onConnectionStateChange((state) => {
+      if (state === 'reconnecting' && !lost) recordNativeEvent('hostDisconnect');
+      if (state === 'connected' && lost) recordNativeEvent('hostReconnect');
+      lost = state !== 'connected';
     });
     const connection: NativeRepoConnection = {
       client,
@@ -754,12 +855,26 @@ export async function importLegacyRoom(
   namespace: string,
   room: RoomKey,
   source: string,
-  load: () => Promise<LegacyFlockBundle | undefined>
+  load: () => Promise<LegacyFlockBundle | undefined>,
+  /**
+   * What the replica holds beyond what its remote confirmed. It is queued for
+   * upload under this process's writer, as the legacy client would have sent it
+   * next; the rest imports as synced.
+   */
+  unsynced?: () => Promise<LegacyFlockBundle | undefined>
 ): Promise<LegacyRoomImport> {
   const marker = [room.kind, room.id, source];
   await client.createRoom(namespace, MIGRATIONS_ROOM, 'plaintext');
   if ((await client.flockGet(namespace, MIGRATIONS_ROOM, marker)).found) return 'already-published';
   await client.createRoom(namespace, room, nativeRoomEncryption(client, namespace));
+  const pending = await unsynced?.();
+  if (pending && Object.keys(pending.entries).length > 0)
+    await withNativeWriter(client, namespace, () =>
+      client.importRoomState(namespace, room, {
+        updates: [new TextEncoder().encode(JSON.stringify(pending))],
+        ...nativeLocalImportOptions(client, namespace),
+      })
+    );
   const bundle = await load();
   const entries = bundle ? Object.keys(bundle.entries).length : 0;
   if (bundle && entries > 0) {
@@ -775,6 +890,71 @@ export async function importLegacyRoom(
     { op: 'put', key: marker, value: { publishedAt: Date.now(), entries } },
   ]);
   return 'imported';
+}
+
+/**
+ * A replica's legacy backlog progress: items replayed or refused for good, kept
+ * in the migrations room so that a write-back (`clearMigrationMarkers`) resets it
+ * and enabling the engine again replays what the replica holds by then.
+ */
+export async function readLegacyBacklogProgress(
+  client: RepoClient,
+  namespace: string,
+  source: string
+): Promise<Set<string>> {
+  await client.createRoom(namespace, MIGRATIONS_ROOM, 'plaintext');
+  const settled = new Set<string>();
+  let start: (string | number)[] | undefined;
+  for (;;) {
+    const page = await client.flockScanPage(
+      namespace,
+      MIGRATIONS_ROOM,
+      {
+        prefix: ['backlog', source],
+        ...(start ? { start: { bound: 'exclusive', key: start } } : {}),
+      },
+      PAGE_BUDGET
+    );
+    for (const entry of page.entries)
+      if (!entry.deleted && typeof entry.key[2] === 'string') settled.add(entry.key[2]);
+    if (page.eof) return settled;
+    const last = page.entries.at(-1);
+    if (!last) throw new Error('native_repo_page_without_progress');
+    start = last.key as (string | number)[];
+  }
+}
+
+/**
+ * Forgets a replica's backlog progress, so its next replay reads all of it
+ * again: the replica was written on the legacy path after its last complete
+ * replay. Replaying is safe to repeat (turns already present are skipped; Meta
+ * and Flock merge).
+ */
+export async function resetLegacyBacklogProgress(
+  client: RepoClient,
+  namespace: string,
+  source: string
+) {
+  const settled = await readLegacyBacklogProgress(client, namespace, source);
+  if (settled.size === 0) return;
+  await client.flockBatch(
+    namespace,
+    MIGRATIONS_ROOM,
+    [...settled].map((key) => ({ op: 'delete' as const, key: ['backlog', source, key] }))
+  );
+}
+
+export async function settleLegacyBacklogItem(
+  client: RepoClient,
+  namespace: string,
+  source: string,
+  key: string,
+  outcome: 'written' | 'refused' | 'skipped'
+) {
+  await client.createRoom(namespace, MIGRATIONS_ROOM, 'plaintext');
+  await client.flockBatch(namespace, MIGRATIONS_ROOM, [
+    { op: 'put', key: ['backlog', source, key], value: { outcome, at: Date.now() } },
+  ]);
 }
 
 /** Whether a source's replica of a room was already migrated. */

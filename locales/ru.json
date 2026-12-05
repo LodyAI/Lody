@@ -7942,5 +7942,21 @@
   "cloudMachines.compute.errorFallback": "На облачной машине произошла ошибка. Попробуйте разбудить её снова или удалите и создайте заново.",
   "cloudMachines.schedules.upgrade": "Обновите эту облачную машину, чтобы использовать расписания.",
   "cloudMachines.schedules.offlineRequired": "Подключитесь к интернету перед сохранением или обновлением расписания облачной машины.",
-  "cloudMachines.schedules.syncFailed": "Не удалось синхронизировать расписание облачной машины. Проверьте подключение и повторите попытку."
+  "cloudMachines.schedules.syncFailed": "Не удалось синхронизировать расписание облачной машины. Проверьте подключение и повторите попытку.",
+  "settings.nativeEngine.label": "Эксперимент: нативный движок",
+  "settings.nativeEngine.helperCloud": "Зашифрованные рабочие пространства синхронизируются через нативный движок на этом компьютере.",
+  "settings.nativeEngine.helperLocal": "Данные рабочего пространства на этом компьютере хранит нативный движок.",
+  "settings.nativeEngine.environment": "Задано переменной окружения.",
+  "settings.nativeEngine.restartPending": "Перезапустите Lody, чтобы применить изменение.",
+  "settings.nativeEngine.restartNote": "Изменения вступят в силу после перезапуска Lody.",
+  "settings.nativeEngine.restart": "Перезапустить сейчас",
+  "settings.nativeEngine.remote": "Временно отключено Lody.",
+  "nativeEngine.remoteDisabled.title": "Перезапустите Lody, чтобы завершить отключение нативного движка",
+  "nativeEngine.remoteDisabled.description": "Lody отключил экспериментальный нативный движок. Данные сохранятся и вернутся к прежнему способу после перезапуска.",
+  "bugReport.nativeDiagnosticsInclude": "Приложить диагностику нативного движка",
+  "bugReport.nativeDiagnosticsHint": "Только счётчики, минуты с момента событий и состояния: без содержимого, ключей, токенов и ID. Именно это и будет отправлено.",
+  "bugReport.nativeDiagnosticsPreview": "Показать, что будет отправлено",
+  "bugReport.nativeDiagnosticsUploading": "Диагностика нативного движка загружается. Это окно можно закрыть.",
+  "bugReport.nativeDiagnosticsFailed": "Отчёт сохранён, но диагностику нативного движка приложить не удалось. Повторите попытку.",
+  "bugReport.nativeDiagnosticsUploaded": "Диагностика нативного движка загружена."
 }
