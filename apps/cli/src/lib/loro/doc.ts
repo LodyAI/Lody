@@ -4611,7 +4611,13 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       'repo.upsertDocMeta(commitAgentSwitch)',
       this.sessionId
     );
-    await this.clearAcpRuntimeConfig(args.acpSessionId);
+    try {
+      await this.clearAcpRuntimeConfig(args.acpSessionId);
+    } catch (error) {
+      this.logger.warn(
+        `[${this.sessionId}] commitAgentSwitch: failed to clear runtime config: ${formatErrorMessage(error)}`
+      );
+    }
   }
 
   async setACPSessionId(acpSessionId: ACPSessionId) {

@@ -128,8 +128,13 @@ this page is the full text of the rules summarised there.
   (`'unlocked' | 'switch-only' | 'locked'`; keep `agent_preset` locked in
   `'switch-only'` mode and lock switching during `queuedEdit` while hiding the
   switch banner): staging a switch captures a revision-fenced draft state in
-  `useSessionAgentSwitch`, keeps `committedAgentConfig` isolated for non-composer
-  consumers (skills, queued-item config summaries, share images, capacity recovery),
+  `useSessionAgentSwitch`, resolves the baseline across active queue items
+  (skipping paused rows) and any in-flight promoted switch turn via
+  `resolveInFlightTurnAgentConfigId` before falling back to committed
+  `SessionMeta`, keeps `committedAgentConfig` isolated for non-composer
+  consumers (skills, queued-item config summaries, share images, and capacity
+  auto-retry, which pins its `agentConfigOverride` and durable run config to
+  the committed agent without consuming staged switch drafts),
   resets run-config preferences and permissions to target defaults so higher
   source permissions never carry over, omits `agentConfigId` from turn inputs
   when targeting daemons without `sessionAgentSwitch`, surfaces an explicit

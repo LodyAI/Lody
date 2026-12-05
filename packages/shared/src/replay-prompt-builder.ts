@@ -12,6 +12,7 @@
 
 import type { MessageContent, ToolCallContent, ResumeFromExternalChatHistoryMeta } from './ai';
 import type { SessionHistoryInput } from './schema';
+import { isAgentSwitchedEntry } from './session-agent-switch';
 
 export const DEFAULT_MAX_CHARS = 100_000;
 export const DEFAULT_TERMINAL_TAIL_CHARS = 1024;
@@ -89,7 +90,9 @@ interface CollectedPath {
 type SanitizedCrossProviderText = string & { readonly __sanitizedCrossProvider: unique symbol };
 
 /**
- * Redact sensitive tokens from text.
+ * Apply best-effort pattern redaction for common credential formats in free text.
+ * Cross-provider safety relies primarily on structural exclusion of raw tool bodies,
+ * command arguments, terminal output, and thoughts rather than regex completeness.
  *
  * Also used by `conversation-markdown.ts`, which renders the same history for
  * the clipboard.
@@ -97,11 +100,17 @@ type SanitizedCrossProviderText = string & { readonly __sanitizedCrossProvider: 
 export function redactSensitiveTokens(text: string): string {
   let output = text;
 
-  output = output.replace(/\bghp_[A-Za-z0-9]{20,}\b/g, 'ghp_***');
+  output = output.replace(/\b(gh[pousr]_)([A-Za-z0-9]{20,})\b/g, '$1***');
   output = output.replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, 'github_pat_***');
   output = output.replace(/\bBearer\s+[A-Za-z0-9\-_.=]{20,}\b/gi, 'Bearer ***');
-  output = output.replace(/\bsk-[A-Za-z0-9]{20,}\b/g, 'sk-***');
-  output = output.replace(/(https?:\/\/)[^@\s]+@/gi, '$1***@');
+  output = output.replace(/\bBasic\s+[A-Za-z0-9+/=]{12,}\b/gi, 'Basic ***');
+  output = output.replace(/\bsk-[A-Za-z0-9_-]{20,}\b/g, 'sk-***');
+  output = output.replace(/\b(AKIA|ASIA)[A-Z0-9]{16}\b/g, '$1***');
+  output = output.replace(
+    /-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----[\s\S]{1,16384}?-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----/g,
+    '[REDACTED PRIVATE KEY]'
+  );
+  output = output.replace(/\b([a-z][a-z0-9+.-]{0,23}:\/\/)[^/\s'"`<>]+@/gi, '$1***@');
 
   return output;
 }
@@ -694,11 +703,22 @@ function createAgentSwitchReplayBuilder(options: AgentSwitchReplayPromptBuilderO
 
 /**
  * Accumulate budget-sized replay prompt candidates from session history entries.
+ * If history crosses a persisted `agent_switched` boundary, `resume` mode
+ * automatically switches to sanitized cross-provider output so raw history from
+ * earlier providers is never sent to later providers on native-resume failure.
  */
 export function createReplayPromptBuilder(options: ReplayPromptBuilderOptions = {}) {
   if (options.mode === 'agent_switch') {
     return createAgentSwitchReplayBuilder(options);
   }
+
+  const sanitizedBuilder = createAgentSwitchReplayBuilder({
+    excludeTurnId: options.excludeTurnId,
+    ...(options.maxChars !== undefined ? { maxChars: options.maxChars } : {}),
+    mode: 'agent_switch',
+  });
+  let sawAgentSwitch = false;
+  let reachedExclude = false;
 
   const maxChars = options.maxChars ?? DEFAULT_MAX_CHARS;
   const terminalTailChars = options.terminalTailChars ?? DEFAULT_TERMINAL_TAIL_CHARS;
@@ -727,7 +747,17 @@ export function createReplayPromptBuilder(options: ReplayPromptBuilderOptions = 
   const paths = new Map<string, PathKind>();
   return {
     add(entry: SessionHistoryInput): void {
-      if (isReplayEntryExcluded(entry, options.excludeTurnId) || entry.role === 'system') return;
+      if (isReplayEntryExcluded(entry, options.excludeTurnId)) {
+        reachedExclude = true;
+        sanitizedBuilder.add(entry);
+        return;
+      }
+      if (isAgentSwitchedEntry(entry)) {
+        if (!reachedExclude) sawAgentSwitch = true;
+        return;
+      }
+      sanitizedBuilder.add(entry);
+      if (entry.role === 'system') return;
       for (const item of entry.items ?? []) {
         if (item.type === 'tool_call') {
           for (const collected of collectPathsFromToolCall(item)) {
@@ -751,6 +781,15 @@ export function createReplayPromptBuilder(options: ReplayPromptBuilderOptions = 
       }
     },
     finish(): ReplayPromptResult {
+      if (sawAgentSwitch) {
+        const sanitized = sanitizedBuilder.finish();
+        const { messagesOmitted: _omitted, ...resumeStats } = sanitized.stats;
+        return {
+          promptText: sanitized.promptText,
+          stats: resumeStats,
+          noticeMeta: sanitized.noticeMeta,
+        };
+      }
       let footer = '';
       if (paths.size) {
         footer = '=== Files Referenced ===\n';

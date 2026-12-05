@@ -1147,11 +1147,15 @@ invoked uniformly by both `startSession` and `continueSession`:
   Already consumed or `delivery_unknown` handover turns yield
   `{ kind: 'none', clearStaleHandoverMarker: true }` without suppressing fallback notices.
 - **Atomic commit & bounded compensation (`commitTurnHandover`)**: Wrapped in
-  `Effect.uninterruptibleMask` + `Effect.onExit`. Failure or fiber interruption after writing a
-  new `agent-switched:<triggerUserTurnId>` notice and before `commitSwitchedAgentMeta` succeeds
+  `Effect.uninterruptibleMask` + `Effect.onExit`, with explicit `restore(Effect.void)`
+  interruption checkpoints strictly between `writeNotice`, `commitSwitchedAgentMeta`, and
+  `persistPendingChanges` so non-cancelable local writes always settle before rollback or
+  post-commit continuation runs. Failure or fiber interruption after writing a
+  new `agent-switched:<triggerUserTurnId>` notice and before `commitSwitchedAgentMeta` settles
   triggers a bounded 5-second `removeNotice` rollback that logs warnings rather than throwing past
-  `AgentSwitchCommitError`; once `commitSwitchedAgentMeta` commits, notice rollback is suppressed
-  so recovery can resume from `pendingAgentSwitchHandover`.
+  `AgentSwitchCommitError`; once `commitSwitchedAgentMeta` succeeds, notice rollback is suppressed
+  so recovery can resume from `pendingAgentSwitchHandover`, and `clearAcpRuntimeConfig` stays
+  best-effort after metadata commit.
 - **Symmetric runtime retirement (`shouldRetireMountedSessionForAgentIdentity`)**: Retires any
   mounted ACP session whenever `pendingAgentSwitchHandover` is active, when mounted identity
   differs symmetrically from committed `SessionMeta` (preventing uncommitted switched processes

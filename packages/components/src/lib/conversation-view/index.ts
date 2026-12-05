@@ -26,6 +26,7 @@ export {
   isLatestAssistantForkBlockedByAgentSwitch,
   loadedStart,
   resolveActiveAssistantTurnIdFromIndex,
+  resolveInFlightTurnAgentConfigId,
   resolveLastAssistantTurnIds,
   resolveTailStart,
 } from './index-queries';

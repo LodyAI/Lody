@@ -290,41 +290,108 @@ describe('session-agent-switch', () => {
           expectedPriorHistory: true,
         };
 
+        let notifyNoticeStarted!: () => void;
+        const noticeStarted = new Promise<void>((resolve) => {
+          notifyNoticeStarted = resolve;
+        });
+        let resolveNoticeWrite!: () => void;
+        const noticeWriteDeferred = new Promise<void>((resolve) => {
+          resolveNoticeWrite = resolve;
+        });
+        const writePhaseEvents: string[] = [];
+        const noticeWarnings: string[] = [];
+        const interruptNoticeFiber = yield* Effect.forkChild(
+          commitTurnHandover({
+            plan: switchPlan,
+            acpSessionId: 'acp-claude-0' as ACPSessionId,
+            ports: {
+              sessionId,
+              now: () => 500,
+              async writeNotice() {
+                writePhaseEvents.push('writeNotice:start');
+                notifyNoticeStarted();
+                await noticeWriteDeferred;
+                writePhaseEvents.push('writeNotice:resolved');
+              },
+              async removeNotice(turnId) {
+                writePhaseEvents.push(`removeNotice:${turnId}`);
+              },
+              async commitSwitchedAgentMeta() {
+                writePhaseEvents.push('commitSwitchedAgentMeta');
+              },
+              async persistPendingChanges() {},
+              logWarn: (msg) => noticeWarnings.push(msg),
+            },
+          })
+        );
+        yield* Effect.promise(() => noticeStarted);
+        const noticeInterruptWaiter = yield* Effect.forkChild(
+          Fiber.interrupt(interruptNoticeFiber)
+        );
+        yield* Effect.yieldNow;
+        resolveNoticeWrite();
+        yield* Fiber.await(noticeInterruptWaiter);
+        const interruptedNoticeExit = yield* Fiber.await(interruptNoticeFiber);
+        expect(Exit.isFailure(interruptedNoticeExit)).toBe(true);
+        if (Exit.isFailure(interruptedNoticeExit)) {
+          expect(Cause.hasInterruptsOnly(interruptedNoticeExit.cause)).toBe(true);
+        }
+        expect(writePhaseEvents).toEqual([
+          'writeNotice:start',
+          'writeNotice:resolved',
+          'removeNotice:agent-switched:u-2',
+        ]);
+        expect(noticeWarnings).toEqual([]);
+
         let notifyEnteredMeta!: () => void;
         const enteredMeta = new Promise<void>((resolve) => {
           notifyEnteredMeta = resolve;
         });
-        const rolledBack: string[] = [];
+        let resolveMetaCommit!: () => void;
+        const metaCommitDeferred = new Promise<void>((resolve) => {
+          resolveMetaCommit = resolve;
+        });
+        const metaPhaseEvents: string[] = [];
         const warnings: string[] = [];
-        const interruptPorts: TurnHandoverCommitPorts = {
+        const interruptMetaPorts: TurnHandoverCommitPorts = {
           sessionId,
           now: () => 1_000,
-          async writeNotice() {},
+          async writeNotice() {
+            metaPhaseEvents.push('writeNotice');
+          },
           async removeNotice(turnId) {
-            rolledBack.push(turnId);
+            metaPhaseEvents.push(`removeNotice:${turnId}`);
           },
-          commitSwitchedAgentMeta() {
+          async commitSwitchedAgentMeta() {
+            metaPhaseEvents.push('commitMeta:start');
             notifyEnteredMeta();
-            return new Promise<void>(() => undefined);
+            await metaCommitDeferred;
+            metaPhaseEvents.push('commitMeta:resolved');
           },
-          async persistPendingChanges() {},
+          async persistPendingChanges() {
+            metaPhaseEvents.push('persistPendingChanges');
+          },
           logWarn: (msg) => warnings.push(msg),
         };
 
         const interruptedFiber = yield* Effect.forkChild(
-          Effect.exit(
-            commitTurnHandover({
-              plan: switchPlan,
-              acpSessionId: 'acp-claude-1' as ACPSessionId,
-              ports: interruptPorts,
-            })
-          )
+          commitTurnHandover({
+            plan: switchPlan,
+            acpSessionId: 'acp-claude-1' as ACPSessionId,
+            ports: interruptMetaPorts,
+          })
         );
         yield* Effect.promise(() => enteredMeta);
-        yield* Fiber.interrupt(interruptedFiber);
+        const metaInterruptWaiter = yield* Effect.forkChild(Fiber.interrupt(interruptedFiber));
+        yield* Effect.yieldNow;
+        resolveMetaCommit();
+        yield* Fiber.await(metaInterruptWaiter);
         const interruptedExit = yield* Fiber.await(interruptedFiber);
-        expect(Exit.isSuccess(interruptedExit)).toBe(false);
-        expect(rolledBack).toEqual(['agent-switched:u-2']);
+        expect(Exit.isFailure(interruptedExit)).toBe(true);
+        if (Exit.isFailure(interruptedExit)) {
+          expect(Cause.hasInterruptsOnly(interruptedExit.cause)).toBe(true);
+        }
+        expect(metaPhaseEvents).toEqual(['writeNotice', 'commitMeta:start', 'commitMeta:resolved']);
         expect(warnings).toEqual([]);
 
         let committedPayload:

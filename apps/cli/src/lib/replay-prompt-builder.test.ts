@@ -711,5 +711,143 @@ describe('buildReplayPromptFromHistory', () => {
       expect(dupResult.promptText).toContain('continue ');
       expect(dupResult.stats.messagesIncluded).toBeGreaterThanOrEqual(2);
     });
+
+    it('redacts database and non-http credentialed URIs, tokens, and private keys in free text while preserving @ path segments', () => {
+      const privateKey = [
+        '-----BEGIN OPENSSH PRIVATE KEY-----',
+        'b3BlbnNzaC1rZXktdjEAAAAABG5vbmU=',
+        '-----END OPENSSH PRIVATE KEY-----',
+      ].join('\n');
+      const result = buildReplayPromptFromHistory({
+        mode: 'agent_switch',
+        sessionId: 'sess-uri-secrets',
+        history: [
+          {
+            id: 'u-1',
+            role: 'user',
+            timestamp: '2026-10-01T00:00:00Z',
+            fileDiff: [],
+            items: [
+              {
+                type: 'text',
+                text: [
+                  'DB=postgresql://dbuser:Sup3rS3cretPw@db.internal:5432/app',
+                  'MONGO=mongodb+srv://muser:MongoPass99@cluster0.example.net/prod',
+                  'REDIS=redis://:RedisAuthPass@cache.internal:6379/0',
+                  'BASIC=Basic dXNlcjpzZWNyZXRwYXNzd29yZA==',
+                  'OPENAI=sk-proj-1234567890abcdefghijklmnop',
+                  'AWS=AKIA1234567890ABCDEF',
+                  'NPM=https://registry.npmjs.org/@scope/pkg-name',
+                  privateKey,
+                ].join('\n'),
+              },
+            ],
+          },
+        ],
+      });
+
+      expect(result.promptText).not.toContain('Sup3rS3cretPw');
+      expect(result.promptText).not.toContain('MongoPass99');
+      expect(result.promptText).not.toContain('RedisAuthPass');
+      expect(result.promptText).not.toContain('dXNlcjpzZWNyZXRwYXNzd29yZA==');
+      expect(result.promptText).not.toContain('1234567890abcdefghijklmnop');
+      expect(result.promptText).not.toContain('AKIA1234567890ABCDEF');
+      expect(result.promptText).not.toContain('b3BlbnNzaC1rZXktdjE=');
+      expect(result.promptText).toContain('postgresql://***@db.internal:5432/app');
+      expect(result.promptText).toContain('mongodb+srv://***@cluster0.example.net/prod');
+      expect(result.promptText).toContain('redis://***@cache.internal:6379/0');
+      expect(result.promptText).toContain('Basic ***');
+      expect(result.promptText).toContain('sk-***');
+      expect(result.promptText).toContain('AKIA***');
+      expect(result.promptText).toContain('[REDACTED PRIVATE KEY]');
+      expect(result.promptText).toContain('https://registry.npmjs.org/@scope/pkg-name');
+    });
+
+    it('upgrades default resume replay to sanitized output when history contains an agent_switched boundary', () => {
+      const result = buildReplayPromptFromHistory({
+        excludeTurnId: 'u-3',
+        history: [
+          {
+            id: 'u-1',
+            role: 'user',
+            timestamp: '2026-10-01T00:00:00Z',
+            fileDiff: [],
+            items: [{ type: 'text', text: 'Connect to postgresql://ops:DbPass999@db.local/app' }],
+          },
+          {
+            id: 'assistant:u-1',
+            role: 'assistant',
+            timestamp: '2026-10-01T00:00:05Z',
+            fileDiff: [],
+            items: [
+              { type: 'thought', text: 'PROVIDER_A_INTERNAL_THOUGHT' },
+              {
+                type: 'tool_call',
+                toolCallId: 'tc-a1',
+                status: 'completed',
+                kind: 'execute',
+                title: 'env-dump TITLE_SECRET_A',
+                content: [
+                  {
+                    type: 'terminal_command',
+                    command: 'psql',
+                    args: ['CMD_ARG_SECRET_A'],
+                  },
+                  {
+                    type: 'terminal_output',
+                    output: 'TERMINAL_STDOUT_SECRET_A',
+                  },
+                  {
+                    type: 'content',
+                    content: { type: 'text', text: 'TOOL_TEXT_BODY_SECRET_A' },
+                  },
+                ],
+              },
+              { type: 'text', text: 'Provider A checked DB health.' },
+            ],
+          },
+          {
+            id: 'agent-switched:u-2',
+            role: 'system',
+            timestamp: '2026-10-01T00:01:00Z',
+            fileDiff: [],
+            items: [
+              {
+                type: 'system_notice',
+                name: 'agent_switched',
+                meta: { toCliType: 'builtin', toAgentType: 'claude' },
+              },
+            ],
+          },
+          {
+            id: 'u-2',
+            role: 'user',
+            timestamp: '2026-10-01T00:01:01Z',
+            fileDiff: [],
+            items: [{ type: 'text', text: 'Continue with Provider B' }],
+          },
+          {
+            id: 'u-3',
+            role: 'user',
+            timestamp: '2026-10-01T00:02:00Z',
+            fileDiff: [],
+            items: [{ type: 'text', text: 'Resume failed follow-up turn' }],
+          },
+        ],
+      });
+
+      expect(result.promptText).not.toContain('PROVIDER_A_INTERNAL_THOUGHT');
+      expect(result.promptText).not.toContain('TITLE_SECRET_A');
+      expect(result.promptText).not.toContain('CMD_ARG_SECRET_A');
+      expect(result.promptText).not.toContain('TERMINAL_STDOUT_SECRET_A');
+      expect(result.promptText).not.toContain('TOOL_TEXT_BODY_SECRET_A');
+      expect(result.promptText).not.toContain('DbPass999');
+      expect(result.promptText).toContain('postgresql://***@db.local/app');
+      expect(result.promptText).toContain('Provider A checked DB health.');
+      expect(result.promptText).toContain('Continue with Provider B');
+      expect(result.stats.thinkingOmitted).toBe(true);
+      expect(result.stats.terminalOmitted).toBe(true);
+      expect('messagesOmitted' in result.stats).toBe(false);
+    });
   });
 });

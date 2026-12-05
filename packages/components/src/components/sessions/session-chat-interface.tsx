@@ -511,6 +511,7 @@ import {
   collectConversationConfigSources,
   countUserTurns,
   isLatestAssistantForkBlockedByAgentSwitch,
+  resolveInFlightTurnAgentConfigId,
   resolveLastAssistantTurnIds,
 } from '@/lib/conversation-view';
 import {
@@ -2696,6 +2697,13 @@ export type SessionChatInterfaceHandle = {
   ) => boolean;
 };
 
+type DispatchAgentConfigOverride = {
+  agentConfigId?: AgentConfigId;
+  cliType: AgentConfigCliType;
+  agentType: string;
+  resume?: ACPSessionId;
+};
+
 export type DispatchInputBlocksOptions = {
   attachments?: SessionAttachmentDraft[];
   forceQueue?: boolean;
@@ -2705,6 +2713,8 @@ export type DispatchInputBlocksOptions = {
   modeIdOverride?: string | null;
   modelIdOverride?: string | null;
   configOptionValuesOverride?: Record<string, AcpConfigOptionValue>;
+  /** Explicit committed-agent override for background retries that must bypass staged switches. */
+  agentConfigOverride?: DispatchAgentConfigOverride;
   /** Role identity frozen beside this Turn's run config; null is explicit None. */
   agentRole?: SessionTurnAgentRoleSelection;
   /** The MCP selection captured when the user pressed send. */
@@ -3036,10 +3046,27 @@ export const SessionChatInterface = memo(
       return sessionHistoryLength === 0;
     }, [effectiveDocReady, sessionHistoryLength]);
     const isChildSession = isChildTab || !!session.parentSessionId;
+    const inFlightSwitchAgentConfigId = useMemo(
+      () =>
+        hasPendingConfig
+          ? sessionConversationConfig.agentConfigId
+          : conversationView
+            ? resolveInFlightTurnAgentConfigId(conversationView, session)
+            : undefined,
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      [
+        conversationVersion,
+        conversationView,
+        hasPendingConfig,
+        session,
+        sessionConversationConfig.agentConfigId,
+      ]
+    );
     const agentSwitch = useSessionAgentSwitch({
       session,
       agentConfigs,
       mq: sessionDoc?.mq,
+      inFlightAgentConfigId: inFlightSwitchAgentConfigId,
       isEmptyConversation,
       isChildSession,
       hasRuntime: Boolean(runtime),
@@ -5382,12 +5409,15 @@ export const SessionChatInterface = memo(
           modeIdOverride?: string | null;
           modelIdOverride?: string | null;
           configOptionValuesOverride?: Record<string, AcpConfigOptionValue>;
+          agentConfigOverride?: DispatchAgentConfigOverride;
           agentRole?: SessionTurnAgentRoleSelection;
           mcpServerIds?: readonly McpServerId[];
         }
       ): Promise<boolean> => {
         try {
-          const stagedSwitchRevision = agentSwitch.captureStagedRevision();
+          const stagedSwitchRevision = options?.agentConfigOverride
+            ? null
+            : agentSwitch.captureStagedRevision();
           const turnModeId =
             options?.modeIdOverride !== undefined ? options.modeIdOverride : selectedModeId;
           const turnModelId =
@@ -5406,6 +5436,7 @@ export const SessionChatInterface = memo(
             cliType: turnCliType,
             agentType: turnAgentType,
             resume: turnResume,
+            includeAgentConfigId,
           } = resolveTurnInputAgentSwitchFields({
             session,
             isSwitchingAgent,
@@ -5413,10 +5444,13 @@ export const SessionChatInterface = memo(
             effectiveCliType,
             effectiveAgentType,
             machine: sessionMachine,
+            agentConfigOverride: options?.agentConfigOverride,
           });
           const inputConfig = buildSessionTurnInputConfig({
             inputBlocks,
-            ...(turnAgentConfigId ? { agentConfigId: turnAgentConfigId } : {}),
+            ...(includeAgentConfigId && turnAgentConfigId
+              ? { agentConfigId: turnAgentConfigId }
+              : {}),
             cliType: turnCliType,
             agentType: turnAgentType,
             modeId: turnModeId,
@@ -5435,7 +5469,9 @@ export const SessionChatInterface = memo(
             resume: turnResume,
           });
 
-          const onAccepted = captureRunConfigForSend(inputConfig);
+          const onAccepted = options?.agentConfigOverride
+            ? undefined
+            : captureRunConfigForSend(inputConfig);
           let userTurnId = options?.existingUserTurnId?.trim() || null;
           if (!userTurnId && options?.createHistory) {
             const pendingHistoryEntry = buildDraftUserHistoryEntry(
@@ -5568,12 +5604,7 @@ export const SessionChatInterface = memo(
           | 'agentRole'
           | 'mcpServerIds'
         > & {
-          agentConfigOverride?: {
-            agentConfigId?: AgentConfigId;
-            cliType: AgentConfigCliType;
-            agentType: string;
-            resume?: ACPSessionId;
-          };
+          agentConfigOverride?: DispatchAgentConfigOverride;
         }
       ) => {
         const turnModeId =
@@ -5668,13 +5699,16 @@ export const SessionChatInterface = memo(
           | 'modeIdOverride'
           | 'modelIdOverride'
           | 'configOptionValuesOverride'
+          | 'agentConfigOverride'
           | 'agentRole'
           | 'attachments'
           | 'mcpServerIds'
         >
       ): Promise<boolean> => {
         try {
-          const stagedSwitchRevision = agentSwitch.captureStagedRevision();
+          const stagedSwitchRevision = options?.agentConfigOverride
+            ? null
+            : agentSwitch.captureStagedRevision();
           const { inputConfig, queuedInputConfig } = buildQueuedTurnConfig(inputBlocks, options);
           const derivedUserId =
             (runtime?.contentMode === 'e2ee' ? runtime.accountId : null) ??
@@ -5685,7 +5719,9 @@ export const SessionChatInterface = memo(
             return false;
           }
           const userTurnId = uuidv4();
-          const onAccepted = captureRunConfigForSend(inputConfig);
+          const onAccepted = options?.agentConfigOverride
+            ? undefined
+            : captureRunConfigForSend(inputConfig);
           await pushMessageQueue(
             {
               task: queueTask(inputBlocks, options?.attachments),
@@ -5739,6 +5775,7 @@ export const SessionChatInterface = memo(
           | 'modeIdOverride'
           | 'modelIdOverride'
           | 'configOptionValuesOverride'
+          | 'agentConfigOverride'
           | 'agentRole'
           | 'attachments'
           | 'mcpServerIds'
@@ -5751,6 +5788,7 @@ export const SessionChatInterface = memo(
           modeIdOverride: options?.modeIdOverride,
           modelIdOverride: options?.modelIdOverride,
           configOptionValuesOverride: turnConfigOptionValues,
+          agentConfigOverride: options?.agentConfigOverride,
           agentRole: options?.agentRole,
           attachments: options?.attachments,
           mcpServerIds: options?.mcpServerIds,
@@ -5821,6 +5859,7 @@ export const SessionChatInterface = memo(
             modeIdOverride: turnModeId,
             modelIdOverride: turnModelId,
             configOptionValuesOverride: turnConfigOptionValues,
+            agentConfigOverride: options?.agentConfigOverride,
             agentRole: options?.agentRole,
             attachments: options?.attachments,
             mcpServerIds: options?.mcpServerIds,
@@ -5844,6 +5883,7 @@ export const SessionChatInterface = memo(
             modeIdOverride: turnModeId,
             modelIdOverride: turnModelId,
             configOptionValuesOverride: turnConfigOptionValues,
+            agentConfigOverride: options?.agentConfigOverride,
             agentRole: options?.agentRole,
             attachments: options?.attachments,
             mcpServerIds: options?.mcpServerIds,
@@ -5875,6 +5915,7 @@ export const SessionChatInterface = memo(
           modeIdOverride: turnModeId,
           modelIdOverride: turnModelId,
           configOptionValuesOverride: turnConfigOptionValues,
+          agentConfigOverride: options?.agentConfigOverride,
           agentRole: options?.agentRole,
           attachments: options?.attachments,
           mcpServerIds: options?.mcpServerIds,
@@ -5982,11 +6023,13 @@ export const SessionChatInterface = memo(
           options?.configOptionValuesOverride !== undefined;
         const agentRole = resolveProgrammaticTurnAgentRole({
           requested: options?.agentRole,
-          composer: inputArea
-            ? inputArea.getAgentRoleSelection(options)
-            : hasRunConfigOverride
-              ? null
-              : undefined,
+          composer: options?.agentConfigOverride
+            ? undefined
+            : inputArea
+              ? inputArea.getAgentRoleSelection(options)
+              : hasRunConfigOverride
+                ? null
+                : undefined,
           durableRoleId: sessionConversationConfig.agentRoleId,
           durableRoleRevision: sessionConversationConfig.agentRoleRevision,
           durableMemory: sessionConversationConfig.memory,
@@ -6100,7 +6143,22 @@ export const SessionChatInterface = memo(
         !isExternalHistoryRefreshing,
       onRetry: async () =>
         await dispatchPrompt(
-          t('sessions.capacityRetry.continuationPrompt', CAPACITY_RETRY_CONTINUATION_PROMPT)
+          t('sessions.capacityRetry.continuationPrompt', CAPACITY_RETRY_CONTINUATION_PROMPT),
+          {
+            agentConfigOverride: {
+              agentConfigId: session.agentConfigId,
+              cliType: session.cliType,
+              agentType: session.agentType,
+              resume: session.acpSessionId ?? undefined,
+            },
+            ...(isSwitchingAgent
+              ? {
+                  modeIdOverride: durableConversationConfig.modeId ?? null,
+                  modelIdOverride: durableConversationConfig.modelId ?? null,
+                  configOptionValuesOverride: durableConversationConfig.configOptionValues ?? {},
+                }
+              : {}),
+          }
         ),
       onRetryAttempt: ({ trigger, attempt }) =>
         captureSessionEvent('session/agent_busy_retry', { trigger, attempt }),

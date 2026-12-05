@@ -100,6 +100,7 @@ const replayResultSchema = z
         thinkingOmitted: z.boolean(),
         pathsCount: z.number().int().nonnegative(),
         messagesIncluded: z.number().int().nonnegative(),
+        messagesOmitted: z.number().int().nonnegative().optional(),
       })
       .strict(),
     noticeMeta: ResumeFromExternalChatHistoryMetaSchema,

@@ -6,7 +6,12 @@ import {
   type SessionId,
 } from '@lody/shared';
 import { describe, expect, it } from 'vitest';
-import { isLatestAssistantForkBlockedByAgentSwitch, type ConversationView, type TurnIndexRow } from '../src/lib/conversation-view';
+import {
+  isLatestAssistantForkBlockedByAgentSwitch,
+  resolveInFlightTurnAgentConfigId,
+  type ConversationView,
+  type TurnIndexRow,
+} from '../src/lib/conversation-view';
 import {
   doConversationPreferencesMatchAgent,
   reconcilePendingAgentSwitchOnSendSettled,
@@ -31,21 +36,80 @@ function makeIndexView(
 }
 
 describe('session-agent-switch frontend logic', () => {
-  it('derives the effective base agentConfigId from the tail queued item before session meta', () => {
+  it('derives the effective base agentConfigId across active queue items, in-flight turns, and session meta', () => {
     const metaId = 'cfg-meta' as AgentConfigId;
     const queuedId = 'cfg-queued' as AgentConfigId;
+    const pausedId = 'cfg-paused' as AgentConfigId;
+    const inFlightId = 'cfg-inflight' as AgentConfigId;
 
     expect(
       resolveSessionSwitchBaseAgentConfigId(
         [
           { acpSessionConfig: { agentConfigId: '   ' } },
           { acpSessionConfig: { agentConfigId: queuedId } },
+          { paused: true, acpSessionConfig: { agentConfigId: pausedId } },
           { acpSessionConfig: {} },
         ],
-        metaId
+        metaId,
+        inFlightId
       )
     ).toBe(queuedId);
+    expect(
+      resolveSessionSwitchBaseAgentConfigId(
+        [{ paused: true, acpSessionConfig: { agentConfigId: pausedId } }],
+        metaId,
+        inFlightId
+      )
+    ).toBe(inFlightId);
+    expect(resolveSessionSwitchBaseAgentConfigId([], metaId, inFlightId)).toBe(inFlightId);
     expect(resolveSessionSwitchBaseAgentConfigId([], metaId)).toBe(metaId);
+  });
+
+  it('resolves in-flight switch agentConfigId only while the latest user turn awaits dispatch or execution', () => {
+    const switchTargetId = 'cfg-claude' as AgentConfigId;
+
+    expect(
+      resolveInFlightTurnAgentConfigId(
+        makeIndexView([
+          {
+            id: 'u-2',
+            role: 'user',
+            timestamp: '2026-10-01T00:00:03Z',
+            status: 'processing',
+            inputConfig: { agentConfigId: switchTargetId, cliType: 'builtin', agentType: 'claude' },
+          },
+        ])
+      )
+    ).toBe(switchTargetId);
+
+    expect(
+      resolveInFlightTurnAgentConfigId(
+        makeIndexView([
+          {
+            id: 'u-2',
+            role: 'user',
+            timestamp: '2026-10-01T00:00:03Z',
+            status: 'handled',
+            inputConfig: { agentConfigId: switchTargetId, cliType: 'builtin', agentType: 'claude' },
+          },
+        ])
+      )
+    ).toBeUndefined();
+
+    expect(
+      resolveInFlightTurnAgentConfigId(
+        makeIndexView([
+          {
+            id: 'u-2',
+            role: 'user',
+            timestamp: '2026-10-01T00:00:03Z',
+            status: 'pending',
+            inputConfig: { agentConfigId: switchTargetId, cliType: 'builtin', agentType: 'claude' },
+          },
+        ]),
+        { lastMissingHistoryUserMsgId: 'u-2' }
+      )
+    ).toBeUndefined();
   });
 
   it('prevents cross-agent preference reuse while switching or when identity mismatches', () => {
@@ -135,6 +199,51 @@ describe('session-agent-switch frontend logic', () => {
       agentType: 'claude',
       isTurnSwitchingMeta: true,
       includeAgentConfigId: true,
+    });
+
+    const pinnedRetrySupported = resolveTurnInputAgentSwitchFields({
+      session,
+      isSwitchingAgent: true,
+      effectiveAgentConfigId: claudeId,
+      effectiveCliType: 'builtin',
+      effectiveAgentType: 'claude',
+      machine: { protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES },
+      agentConfigOverride: {
+        agentConfigId: codexId,
+        cliType: 'builtin',
+        agentType: 'codex',
+        resume: 'acp-codex-1' as ACPSessionId,
+      },
+    });
+    expect(pinnedRetrySupported).toEqual({
+      agentConfigId: codexId,
+      cliType: 'builtin',
+      agentType: 'codex',
+      resume: 'acp-codex-1',
+      isTurnSwitchingMeta: false,
+      includeAgentConfigId: true,
+    });
+
+    const pinnedRetryLegacy = resolveTurnInputAgentSwitchFields({
+      session,
+      isSwitchingAgent: false,
+      effectiveAgentConfigId: codexId,
+      effectiveCliType: 'builtin',
+      effectiveAgentType: 'codex',
+      machine: { protocolCapabilities: {} },
+      agentConfigOverride: {
+        agentConfigId: codexId,
+        cliType: 'builtin',
+        agentType: 'codex',
+        resume: 'acp-codex-1' as ACPSessionId,
+      },
+    });
+    expect(pinnedRetryLegacy).toEqual({
+      cliType: 'builtin',
+      agentType: 'codex',
+      resume: 'acp-codex-1',
+      isTurnSwitchingMeta: false,
+      includeAgentConfigId: false,
     });
   });
 

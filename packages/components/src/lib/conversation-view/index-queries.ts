@@ -1,7 +1,11 @@
 import {
   isAgentSwitchedEntry,
+  isMissingHistoryUserTurn,
+  isSessionHistoryPendingForDispatch,
   resolveActiveAssistantTurnId,
+  type AgentConfigId,
   type SessionHistory,
+  type SessionMeta,
 } from '@lody/shared';
 import { isEmptyAssistantIndexRow } from './index-row';
 import {
@@ -203,4 +207,32 @@ export function isLatestAssistantForkBlockedByAgentSwitch(
     if (isAgentSwitchedEntry(view.turn(i) ?? row)) return true;
   }
   return false;
+}
+
+/**
+ * Resolve the target `agentConfigId` from the latest in-flight user turn index row
+ * (pending/seen/processing, excluding missing-history tombstones) so queue removal
+ * during switch startup never temporarily falls back to the old session agent.
+ */
+export function resolveInFlightTurnAgentConfigId(
+  view: Pick<ConversationView, 'turnCount' | 'index' | 'loadedFrom'>,
+  missingHistoryMeta?: Pick<
+    SessionMeta,
+    'lastMissingHistoryUserMsgId' | 'missingHistoryUserMsgIds'
+  >
+): AgentConfigId | undefined {
+  const index = lastUserTurnIndex(view);
+  if (index < 0) return undefined;
+  const row = view.index(index);
+  if (!row || isUnloadedTurnId(row.id)) return undefined;
+  if (!isSessionHistoryPendingForDispatch({ role: row.role, status: row.status })) {
+    return undefined;
+  }
+  if (isMissingHistoryUserTurn(missingHistoryMeta, row.id)) {
+    return undefined;
+  }
+  const candidate = row.inputConfig?.agentConfigId;
+  return typeof candidate === 'string' && candidate.trim().length > 0
+    ? (candidate as AgentConfigId)
+    : undefined;
 }

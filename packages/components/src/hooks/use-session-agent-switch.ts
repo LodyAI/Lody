@@ -1,6 +1,7 @@
 import { useCallback, useMemo, useRef, useState } from 'react';
 import {
   machineSupportsSessionAgentSwitch,
+  type AgentConfigId,
   type AgentConfigMeta,
   type SessionMeta,
 } from '@lody/shared';
@@ -18,7 +19,11 @@ export function useSessionAgentSwitch(args: {
     'id' | 'machineId' | 'agentConfigId' | 'cliType' | 'agentType' | 'isArchived'
   >;
   agentConfigs: readonly AgentConfigMeta[];
-  mq: readonly { acpSessionConfig?: { agentConfigId?: unknown } | null }[] | null | undefined;
+  mq:
+    | readonly { paused?: unknown; acpSessionConfig?: { agentConfigId?: unknown } | null }[]
+    | null
+    | undefined;
+  inFlightAgentConfigId?: AgentConfigId;
   isEmptyConversation: boolean;
   isChildSession: boolean;
   hasRuntime: boolean;
@@ -28,6 +33,7 @@ export function useSessionAgentSwitch(args: {
     session,
     agentConfigs,
     mq,
+    inFlightAgentConfigId,
     isEmptyConversation,
     isChildSession,
     hasRuntime,
@@ -53,8 +59,8 @@ export function useSessionAgentSwitch(args: {
   );
 
   const baseAgentConfigId = useMemo(
-    () => resolveSessionSwitchBaseAgentConfigId(mq, session.agentConfigId),
-    [mq, session.agentConfigId]
+    () => resolveSessionSwitchBaseAgentConfigId(mq, session.agentConfigId, inFlightAgentConfigId),
+    [inFlightAgentConfigId, mq, session.agentConfigId]
   );
 
   const baseAgentConfig = useMemo(

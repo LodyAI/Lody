@@ -601,6 +601,8 @@ export const commitTurnHandover = (args: {
     let metaCommitted = false;
 
     return Effect.gen(function* () {
+      yield* restore(Effect.void);
+
       if (shouldWriteNotice) {
         const noticeMeta = buildAgentSwitchedNoticeMeta({
           fromMeta: plan.kind === 'switch' ? plan.fromMeta : undefined,
@@ -617,44 +619,44 @@ export const commitTurnHandover = (args: {
           plan.triggerUserTurnId
         );
         noticeWriteStarted = true;
-        yield* restore(
-          Effect.tryPromise({
-            try: () => ports.writeNotice(entry, plan.triggerUserTurnId),
-            catch: (cause) =>
-              new AgentSwitchCommitError({
-                sessionId: ports.sessionId,
-                message: `Failed to write agent-switched notice: ${formatErrorMessage(cause)}`,
-                cause,
-              }),
-          })
-        );
-      }
-
-      yield* restore(
-        Effect.tryPromise({
-          try: () =>
-            ports.commitSwitchedAgentMeta({
-              ...(plan.targetAgentConfigId !== undefined
-                ? { agentConfigId: plan.targetAgentConfigId }
-                : {}),
-              cliType: plan.cliType,
-              agentType: plan.agentType,
-              acpSessionId,
-              pendingAgentSwitchHandover: {
-                triggerUserTurnId: plan.triggerUserTurnId,
-                acpSessionId,
-                ...(plan.expectedPriorHistory ? { expectedPriorHistory: true } : {}),
-              },
-            }),
+        yield* Effect.tryPromise({
+          try: () => ports.writeNotice(entry, plan.triggerUserTurnId),
           catch: (cause) =>
             new AgentSwitchCommitError({
               sessionId: ports.sessionId,
-              message: `Failed to commit switched agent metadata: ${formatErrorMessage(cause)}`,
+              message: `Failed to write agent-switched notice: ${formatErrorMessage(cause)}`,
               cause,
             }),
-        })
-      );
+        });
+      }
+
+      yield* restore(Effect.void);
+
+      yield* Effect.tryPromise({
+        try: () =>
+          ports.commitSwitchedAgentMeta({
+            ...(plan.targetAgentConfigId !== undefined
+              ? { agentConfigId: plan.targetAgentConfigId }
+              : {}),
+            cliType: plan.cliType,
+            agentType: plan.agentType,
+            acpSessionId,
+            pendingAgentSwitchHandover: {
+              triggerUserTurnId: plan.triggerUserTurnId,
+              acpSessionId,
+              ...(plan.expectedPriorHistory ? { expectedPriorHistory: true } : {}),
+            },
+          }),
+        catch: (cause) =>
+          new AgentSwitchCommitError({
+            sessionId: ports.sessionId,
+            message: `Failed to commit switched agent metadata: ${formatErrorMessage(cause)}`,
+            cause,
+          }),
+      });
       metaCommitted = true;
+
+      yield* restore(Effect.void);
 
       yield* restore(
         Effect.tryPromise({

@@ -19,19 +19,27 @@ export type PendingAgentSwitchState = {
 
 /**
  * Derive the effective base AgentConfigId for Composer handover controls.
- * Only queued follow-ups or committed `SessionMeta` define the active baseline.
+ * Active queued follow-ups win first, then any in-flight promoted turn awaiting
+ * handover commit, then committed `SessionMeta`. Paused queue drafts never steer
+ * subsequent sends.
  */
 export function resolveSessionSwitchBaseAgentConfigId(
-  mq: readonly { acpSessionConfig?: { agentConfigId?: unknown } | null }[] | null | undefined,
-  sessionAgentConfigId: AgentConfigId | undefined
+  mq: readonly { paused?: unknown; acpSessionConfig?: { agentConfigId?: unknown } | null }[] | null | undefined,
+  sessionAgentConfigId: AgentConfigId | undefined,
+  inFlightAgentConfigId?: AgentConfigId
 ): AgentConfigId | undefined {
   if (Array.isArray(mq)) {
     for (let index = mq.length - 1; index >= 0; index -= 1) {
-      const candidate = mq[index]?.acpSessionConfig?.agentConfigId;
+      const item = mq[index];
+      if (item?.paused === true) continue;
+      const candidate = item?.acpSessionConfig?.agentConfigId;
       if (typeof candidate === 'string' && candidate.trim().length > 0) {
         return candidate as AgentConfigId;
       }
     }
+  }
+  if (typeof inFlightAgentConfigId === 'string' && inFlightAgentConfigId.trim().length > 0) {
+    return inFlightAgentConfigId;
   }
   return sessionAgentConfigId;
 }
@@ -104,9 +112,8 @@ export function resolveTurnInputAgentSwitchFields(args: {
         cliType: turnCliType,
         agentType: turnAgentType,
       }));
-  const includeAgentConfigId = args.agentConfigOverride
-    ? Boolean(turnAgentConfigId)
-    : machineSupportsSessionAgentSwitch(args.machine) && Boolean(turnAgentConfigId);
+  const includeAgentConfigId =
+    machineSupportsSessionAgentSwitch(args.machine) && Boolean(turnAgentConfigId);
   const resume = args.agentConfigOverride
     ? args.agentConfigOverride.resume
     : isTurnSwitchingMeta
