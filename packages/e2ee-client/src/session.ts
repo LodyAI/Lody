@@ -43,6 +43,7 @@ import {
   signExecutionIntent,
   verifyDeviceCredentialBinding,
   type LedgerCommand,
+  type DeviceIdHex,
   Bytes,
   deviceByTransportKey,
   deviceIdHex,
@@ -579,10 +580,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
         const group = yield* Context.get(ctx, EpochStagingStore)
           .readGroup(located.success)
           .pipe(Effect.catch(() => Effect.succeed(null)));
-        if (
-          group !== null &&
-          group.envelopes.some((row) => row.recipient === toHex(device.publicKey.toBytes()))
-        )
+        if (group !== null && group.envelopes.some((row) => row.recipient === selfDevice))
           yield* Context.get(ctx, KeyReceiver).receiveStagedGroup(group);
         return undefined;
       });
@@ -740,7 +738,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
         Effect.gen(function* () {
           const view = yield* admitted(),
             state = view.inspectState();
-          const target = deviceByTransportKey(state, recipient);
+          const target = state.devices.get(recipient as DeviceIdHex);
           if (!target || !state.members.has(toHex(target.membershipId.toBytes())))
             return 'e2ee_admission_not_ingested';
           // KeyDistributor's sender eligibility: a non-recovery device of an active member.
@@ -777,7 +775,6 @@ export const openPersonalSession = Effect.fnUntraced(function* (
           const view = yield* admitted(),
             state = view.inspectState();
           const epoch = state.epoch.number;
-          const selfHex = toHex(device.publicKey.toBytes());
           const own = state.devices.get(selfDevice);
           const selfMembership = own ? toHex(own.membershipId.toBytes()) : null;
           const ownerMembership = toHex(state.owner.toBytes());
@@ -808,8 +805,8 @@ export const openPersonalSession = Effect.fnUntraced(function* (
           }
           const candidates: { readonly recipient: string; readonly membershipId: string }[] = [];
           for (const entry of state.devices.values()) {
-            const recipient = transportKeyHex(entry);
-            if (recipient === selfHex || entry.kind === 'recovery') continue;
+            const recipient = deviceIdHex(entry.deviceId);
+            if (recipient === selfDevice || entry.kind === 'recovery') continue;
             const membershipId = toHex(entry.membershipId.toBytes());
             if (membershipId === selfMembership || !state.members.has(membershipId)) continue;
             if (epoch === 0 && membershipId === ownerMembership) continue;
@@ -848,10 +845,9 @@ export const openPersonalSession = Effect.fnUntraced(function* (
       Effect.gen(function* () {
         const view = yield* admitted(),
           state = view.inspectState();
-        const selfHex = toHex(device.publicKey.toBytes());
         for (const entry of state.devices.values()) {
-          const recipient = transportKeyHex(entry);
-          if (recipient === selfHex || entry.kind === 'recovery') continue;
+          const recipient = deviceIdHex(entry.deviceId);
+          if (recipient === selfDevice || entry.kind === 'recovery') continue;
           if (toHex(entry.membershipId.toBytes()) === requestId && state.members.has(requestId))
             return recipient;
         }
@@ -1551,7 +1547,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
             const proof = yield* memberProof(material.keyPackageHex);
             if (toHex(proof.request.requestId.toBytes()) !== requestId)
               return yield* fail('conflict');
-            const device = toHex(proof.request.keyBundle.transportPublicKey);
+            const device = deviceIdHex(deviceIdOf(proof.request.keyBundle));
             const state = (yield* admitted()).inspectState();
             const existing = state.devices.get(deviceIdHex(deviceIdOf(proof.request.keyBundle)));
             if (existing) {

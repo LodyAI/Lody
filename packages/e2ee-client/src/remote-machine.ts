@@ -14,6 +14,7 @@ import {
   type DeviceSigner,
   deviceByTransportKey,
   deviceIdHex,
+  deviceIdOf,
   type LedgerView,
 } from '@lody/e2ee-core/protocol';
 import { verifyDevicePossession } from './pairing';
@@ -97,6 +98,7 @@ export function makeRemoteMachinePairing(
     /** Append the due position-1 declaration or checkpoint before this host signs its own record. */
     appendDuePrefix(): Effect.Effect<unknown, unknown>;
     local<A>(work: Effect.Effect<A, unknown>): Effect.Effect<A, unknown>;
+    /** Run a key round for `recipient`, the admitted machine's deviceId hex. */
     keyRound(recipient: string): Effect.Effect<unknown, unknown>;
   }
 ) {
@@ -379,10 +381,10 @@ export function makeRemoteMachinePairing(
         }
       })
     );
-    const transport = yield* Effect.fromResult(
+    const bundle = yield* Effect.fromResult(
       evidenceKeyBundle(fromHex(pending.material!.possessionEvidenceHex))
     );
-    yield* input.keyRound(toHex(transport.transportPublicKey));
+    yield* input.keyRound(toHex(deviceIdOf(bundle)));
     const result = yield* inspect(session);
     return {
       admitted: result.status === 'admitted' || result.status === 'ready',

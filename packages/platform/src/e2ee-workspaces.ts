@@ -105,7 +105,7 @@ export interface PlatformE2eeWorkspaces {
 export type E2eeRefreshKeyMode = 'none' | 'receive' | 'distribute' | 'full';
 export interface E2eeRefreshOptions {
   readonly keyMode?: E2eeRefreshKeyMode;
-  /** Optional narrowing filter (device signing keys) for immediate post-admission distribution. */
+  /** Optional narrowing filter (recipient deviceId hex) for immediate post-admission distribution. */
   readonly recipients?: readonly string[];
 }
 export interface E2eeRuntimeStatus {
@@ -161,6 +161,9 @@ export interface E2eeManagementState {
     machineId: string | null;
     self: boolean;
     mayRevoke: boolean;
+    /** This device may revoke the row and publish a new key in one record (tag 12): another
+     * active device of its own membership, signed by an owner or admin personal device. */
+    mayRevokeAndRotate?: boolean;
     /** Removing this member's last personal device leaves recovery credentials as its only way back. */
     requiresRecoveryConfirmation?: boolean;
     /** Whether this member has an active recovery device in the verified ledger. */
@@ -236,6 +239,9 @@ export interface E2eeWorkspaceRuntime
     signingPublicKey: string,
     confirmation?: { confirmedRecoveryOnly: true }
   ): Promise<void>;
+  /** Revoke another device of this member and publish a new key in one signed record;
+   * the remaining devices, this one included, receive the new key. */
+  revokeDeviceAndRotate?(workspaceId: string, signingPublicKey: string): Promise<void>;
   /** Explicit management intent; the host signs once and retains the exact original. */
   removeMember?(workspaceId: string, membershipId: string): Promise<void>;
   /** Owner-only Admin promotion/demotion, checked against the latest verified ledger. */

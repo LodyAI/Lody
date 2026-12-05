@@ -7533,6 +7533,8 @@
   "e2ee.security.revokeConfirmTitle": "撤銷裝置存取權限？",
   "e2ee.security.revokeConfirmBody": "此裝置將失去存取權限，重新加入須再次核准。",
   "e2ee.security.revokeSelfWarning": "撤銷此裝置將立即登出目前存取。",
+  "e2ee.security.revokeAndRotate": "撤銷並更新金鑰",
+  "e2ee.security.revokeAndRotateHint": "在同一次簽署操作中撤銷此裝置並更換工作區金鑰，使它無法讀取任何新內容。你的其他裝置（包括目前裝置）會收到新金鑰。",
   "e2ee.recovery.methodSaved": "已儲存",
   "e2ee.recovery.methodVerified": "已驗證",
   "e2ee.auto.syncing.slow": "同步耗時較長，可重試或取消。",

@@ -7359,6 +7359,8 @@
   "e2ee.security.revokeConfirmTitle": "기기 액세스를 취소하시겠습니까?",
   "e2ee.security.revokeConfirmBody": "이 기기는 접근 권한을 잃으며 다시 참여하려면 재승인이 필요합니다.",
   "e2ee.security.revokeSelfWarning": "이 기기를 해지하면 즉시 잠깁니다.",
+  "e2ee.security.revokeAndRotate": "취소하고 키 업데이트",
+  "e2ee.security.revokeAndRotateHint": "한 번의 서명 작업으로 이 기기의 액세스를 취소하고 워크스페이스 키를 교체하여 새 내용을 읽을 수 없게 합니다. 현재 기기를 포함한 다른 기기에는 새 키가 전달됩니다.",
   "e2ee.recovery.methodSaved": "저장됨",
   "e2ee.recovery.methodVerified": "확인됨",
   "e2ee.auto.syncing.slow": "평소보다 오래 걸리고 있습니다. 동기화를 다시 시도하거나 취소하세요.",

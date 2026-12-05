@@ -295,6 +295,8 @@ function memberRequestFor(keyPackageHex: string, accountId: string): E2eeMemberR
 }
 /** A synthetic joining device's public key package, signed by its own fresh key. With an
  * email invitation its request id is the one that invitation derives. */
+/** Each synthetic applicant's deviceId by its transport key hex: mailbox slots name deviceIds. */
+const applicantDeviceIds = new Map<string, string>();
 const memberApplicant = (seed: number, requestByte: number, email?: E2eeMemberOffer) =>
   Effect.gen(function* () {
     const genesis = Result.getOrThrow(Bytes.genesisHash(fromHex(offer.genesisHash)));
@@ -303,6 +305,7 @@ const memberApplicant = (seed: number, requestByte: number, email?: E2eeMemberOf
       encryptionPrivate: new Uint8Array(32).fill(seed + 1),
     }).pipe(Scope.provide(scope));
     const applicantLedger = yield* ledgerSignerOf(applicant, seed + 4);
+    applicantDeviceIds.set(toHex(applicant.publicKey.toBytes()), toHex(applicantLedger.deviceId));
     const joined = yield* prepareMemberJoin({
       genesis,
       requestId: Result.getOrThrow(
@@ -843,19 +846,19 @@ export async function boot(
                     context: {
                       genesis: binding.genesis,
                       epoch: Result.getOrThrow(Bytes.epochNumber(epoch)),
-                      sender: owner.publicKey,
-                      recipient: binding.device,
+                      sender: ownerDeviceId(),
+                      recipient: binding.deviceId,
                     },
                     key:
                       epoch === 1
                         ? Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(0x72)))
                         : key,
-                    signer: owner,
+                    signer: ownerLedger,
                     ledger: () => Effect.succeed(current),
                   });
                   const frame = prepared;
                   return {
-                    items: [{ sender: toHex(owner.publicKey.toBytes()), frame }],
+                    items: [{ sender: toHex(ownerLedger.deviceId), frame }],
                     next: null,
                   };
                 }).pipe(Effect.orDie),
@@ -864,7 +867,7 @@ export async function boot(
                   authenticateInstallationReport({
                     view: view(),
                     genesis: binding.genesis,
-                    authenticatedRecipient: binding.device,
+                    authenticatedRecipient: binding.deviceId,
                     report,
                   })
                 ).pipe(
@@ -1389,7 +1392,7 @@ export async function invoke(action: string) {
               session: () => Effect.succeed(session!),
               onKeyDelivery: (event) => {
                 deliveries.push(
-                  [event.state, event.device === toHex(fresh.publicKey.toBytes()), event.code]
+                  [event.state, event.device === toHex(freshLedger.deviceId), event.code]
                     .filter((part) => part !== undefined)
                     .join(':')
                 );
@@ -1427,10 +1430,10 @@ export async function invoke(action: string) {
             // device in the background. The first store is refused; the approver's own due
             // retry stores the journaled envelope under the same id, with no other call.
             refusePuts = true;
-            watched = new Set([toHex(fresh.publicKey.toBytes())]);
+            watched = new Set([toHex(freshLedger.deviceId)]);
             watchedFrom = putAttempts.length;
             if (!workspace!.deliverKeys) return { delivery: 'not-scheduled' };
-            yield* workspace!.deliverKeys(fresh.publicKey.toBytes(), signed.requestId);
+            yield* workspace!.deliverKeys(freshLedger.deviceId, signed.requestId);
             yield* Effect.promise(() => settled);
             const refused = putAttempts
               .slice(watchedFrom)
@@ -1867,18 +1870,16 @@ export async function invoke(action: string) {
               locator = Result.getOrThrow(getCommittedEpochStagingKey(current, epoch)),
               next = Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(0x72)));
             const envelopes = [];
-            for (const recipient of [...current.inspectState().devices.values()].map(
-              transportKeyHex
-            )) {
+            for (const recipient of [...current.inspectState().devices.keys()]) {
               const frame = yield* prepareEpochEnvelope({
                 context: {
                   genesis: Result.getOrThrow(Bytes.genesisHash(fromHex(offer.genesisHash))),
                   epoch: Result.getOrThrow(Bytes.epochNumber(epoch)),
-                  sender: owner.publicKey,
-                  recipient: Result.getOrThrow(Bytes.signingPublicKey(fromHex(recipient))),
+                  sender: ownerDeviceId(),
+                  recipient: Result.getOrThrow(Bytes.deviceId(fromHex(recipient))),
                 },
                 key: next,
-                signer: owner,
+                signer: ownerLedger,
                 ledger: () => Effect.succeed(current),
               });
               envelopes.push({ recipient, frame });
@@ -1951,10 +1952,18 @@ export async function invoke(action: string) {
             retain();
             return true;
           }
-          case 'receipt':
-            return Result.getOrThrow(
+          case 'receipt': {
+            const context = Result.getOrThrow(
               decodeInstallationReport(fromHex(localStorage.getItem('installation-report')!))
             ).context;
+            const device = view()
+              .inspectState()
+              .devices.get(context.recipient as never);
+            return {
+              ...context,
+              transport: device ? toHex(device.keyBundle.transportPublicKey) : null,
+            };
+          }
           case 'events':
             return [...events];
           case 'close':
@@ -2841,7 +2850,7 @@ export async function runtimeInvoke(action: string) {
       // The mailbox refuses every envelope; only the applicant's slot reports its stores.
       case 'memberRefuseKeys':
         refusePuts = true;
-        watched = new Set([memberRelay.item!.signingPublicKey]);
+        watched = new Set([applicantDeviceIds.get(memberRelay.item!.signingPublicKey)!]);
         watchedFrom = putAttempts.length;
         value = true;
         break;
@@ -2864,7 +2873,7 @@ export async function runtimeInvoke(action: string) {
       // A further applicant; the earlier one stays admitted and is no longer listed.
       case 'memberNextApplicant':
         memberRelay.item = await Effect.runPromise(memberApplicant(43, 0x53));
-        watched.add(memberRelay.item.signingPublicKey);
+        watched.add(applicantDeviceIds.get(memberRelay.item.signingPublicKey)!);
         value = memberRelay.item.requestId;
         break;
       case 'memberDeliveries':
@@ -3274,7 +3283,7 @@ export async function recoverBrowser(
         const sourceKeys = memoryRecoveryEpochKeys();
         yield* Effect.addFinalizer(() => Effect.sync(() => sourceKeys.dispose()));
         yield* sourceKeys.saveAndReload(0, key);
-        let retainedEnvelope: { sender: Bytes.SigningPublicKey; frame: Uint8Array } | undefined;
+        let retainedEnvelope: { sender: Bytes.DeviceId; frame: Uint8Array } | undefined;
         const envelope: import('@lody/e2ee-core').WorkspaceRecoveryInput['fetchCurrentEnvelope'] = (
           recipient,
           _epoch,
@@ -3287,21 +3296,21 @@ export async function recoverBrowser(
             return Effect.succeed(
               options.blockedEpoch === 'missing'
                 ? { pending: true as const }
-                : { sender: owner.publicKey, frame: new Uint8Array([1, 2, 3]) }
+                : { sender: ownerDeviceId(), frame: new Uint8Array([1, 2, 3]) }
             );
           }
           return prepareEpochEnvelope({
             context: {
               genesis: view().genesis,
               epoch: Result.getOrThrow(Bytes.epochNumber(0)),
-              sender: owner.publicKey,
+              sender: ownerDeviceId(),
               recipient,
             },
             key,
-            signer: owner,
+            signer: ownerLedger,
             ledger: () => Effect.succeed(view()),
           }).pipe(
-            Effect.map((frame) => (retainedEnvelope = { sender: owner.publicKey, frame })),
+            Effect.map((frame) => (retainedEnvelope = { sender: ownerDeviceId(), frame })),
             Effect.ensuring(Effect.sync(() => credential.fill(0)))
           );
         };

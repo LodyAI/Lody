@@ -297,7 +297,7 @@ async function pairedMachine(
           items:
             kind === 'missing-key'
               ? []
-              : [{ sender: fixture.sender, frameHex: hex(fixture.frame) }],
+              : [{ sender: fixture.senderDeviceId, frameHex: hex(fixture.frame) }],
           next: null,
         };
       return null;

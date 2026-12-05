@@ -306,16 +306,16 @@ const replacementFixture = Effect.fnUntraced(function* (dir: string) {
       if (envelopeFails) return yield* Effect.fail(new Error('synthetic no envelope'));
       if (envelopeHeld) return { pending: true as const };
       return {
-        sender: f.owner.publicKey,
+        sender: f.owner.deviceId,
         frame: yield* prepareEpochEnvelope({
           context: {
             genesis: f.initial.genesis,
             epoch: ok(Bytes.epochNumber(epoch)),
-            sender: f.owner.publicKey,
+            sender: f.owner.deviceId,
             recipient,
           },
           key: f.epochKey,
-          signer: f.owner,
+          signer: f.owner.ledgerSigner,
           ledger: () => Effect.sync(f.view),
         }),
       };
@@ -1018,15 +1018,15 @@ describe('encrypted recovery vault and genuine workflow', () => {
                     const context = {
                       genesis: f.initial.genesis,
                       epoch: ok(Bytes.epochNumber(epoch)),
-                      sender: f.owner.publicKey,
+                      sender: f.owner.deviceId,
                       recipient,
                     };
                     return {
-                      sender: f.owner.publicKey,
+                      sender: f.owner.deviceId,
                       frame: yield* prepareEpochEnvelope({
                         context,
                         key: currentKey,
-                        signer: f.owner,
+                        signer: f.owner.ledgerSigner,
                         ledger: () => Effect.sync(f.view),
                       }),
                     };
@@ -1216,15 +1216,15 @@ describe('encrypted recovery vault and genuine workflow', () => {
                   const context = {
                     genesis: f.initial.genesis,
                     epoch: ok(Bytes.epochNumber(epoch)),
-                    sender: f.owner.publicKey,
+                    sender: f.owner.deviceId,
                     recipient,
                   };
                   return {
-                    sender: f.owner.publicKey,
+                    sender: f.owner.deviceId,
                     frame: yield* prepareEpochEnvelope({
                       context,
                       key: f.epochKey,
-                      signer: f.owner,
+                      signer: f.owner.ledgerSigner,
                       ledger: () => Effect.sync(f.view),
                     }),
                   };
@@ -1534,7 +1534,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
       },
       { requestId: hex(hashRecordBytes(record).toBytes()), recordHex: hex(record) },
     ]);
-    const sender = hex(f.owner.publicKey.toBytes());
+    const sender = hex(f.owner.deviceId.toBytes());
     let items: { sender: string; frame: Uint8Array }[] = [];
     let delivered = 0;
     const seen: string[] = [];
@@ -1549,7 +1549,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
           items = [{ sender, frame: new Uint8Array([7]) }];
         }),
     });
-    const recipient = f.personal.publicKey;
+    const recipient = f.personal.deviceId;
     const found = await Effect.runPromise(
       fetch(recipient, 0, undefined as never, new Uint8Array(32).fill(8))
     );
@@ -2187,20 +2187,20 @@ describe('encrypted recovery vault and genuine workflow', () => {
                 head: hex(f.view().head.toBytes()),
                 length: 1,
               },
-              fetchCurrentEnvelope: (recipient: Bytes.SigningPublicKey, epoch: number) =>
+              fetchCurrentEnvelope: (recipient: Bytes.DeviceId, epoch: number) =>
                 Effect.gen(function* () {
                   const context = {
                     genesis: f.initial.genesis,
                     epoch: ok(Bytes.epochNumber(epoch)),
-                    sender: f.owner.publicKey,
+                    sender: f.owner.deviceId,
                     recipient,
                   };
                   return {
-                    sender: f.owner.publicKey,
+                    sender: f.owner.deviceId,
                     frame: yield* prepareEpochEnvelope({
                       context,
                       key: f.epochKey,
-                      signer: f.owner,
+                      signer: f.owner.ledgerSigner,
                       ledger: () => Effect.sync(f.view),
                     }),
                   };

@@ -1,4 +1,3 @@
-import { transportKeyHex } from '@lody/e2ee-core/protocol';
 import Database from 'better-sqlite3';
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -166,7 +165,7 @@ it('hard-kills after HTTP staging but before CAS, resumes exact originals, then 
           const group = yield* f.staging.readGroup(key);
           expect(group).not.toBeNull();
           expect(group!.envelopes.map((row) => row.recipient).sort()).toEqual(
-            [...f.view().inspectState().devices.values()].map(transportKeyHex).sort()
+            [...f.view().inspectState().devices.keys()].sort()
           );
           expect(f.point().head.equals(before.head)).toBe(true);
           expect(f.point().length).toBe(before.length);
@@ -409,11 +408,11 @@ it('uses one genuine atomic removal publication and stages only its active posts
           const key = ok(getCommittedEpochStagingKey(after, 1));
           const group = yield* owner.epochStaging.readGroup(key);
           expect(group!.envelopes.map((row) => row.recipient).sort()).toEqual(
-            [...after.inspectState().devices.values()].map(transportKeyHex).sort()
+            [...after.inspectState().devices.keys()].sort()
           );
           for (const id of ['witness', 'guest-recovery'])
             expect(group!.envelopes.map((row) => row.recipient)).not.toContain(
-              hex(f.devices.get(id)!.publicKey.toBytes())
+              hex(f.devices.get(id)!.deviceId.toBytes())
             );
           expect(yield* survivor.receiveCommittedEpoch()).toEqual({
             staged: true,

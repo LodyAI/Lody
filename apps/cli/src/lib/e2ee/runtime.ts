@@ -847,7 +847,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
                   .pipe(Effect.catch(() => Effect.succeed(null)));
                 if (
                   group?.envelopes.some(
-                    (row) => row.recipient === hex(options.device.publicKey.toBytes())
+                    (row) => row.recipient === hex(options.device.ledgerSigner.deviceId)
                   )
                 )
                   yield* receiver.receiveStagedGroup(group);

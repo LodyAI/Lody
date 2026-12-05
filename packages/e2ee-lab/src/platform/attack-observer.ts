@@ -1,4 +1,4 @@
-import { deviceIdOfTransportKey, transportKeyHex } from '@lody/e2ee-core/protocol';
+import { deviceIdHex, deviceIdOfTransportKey } from '@lody/e2ee-core/protocol';
 import { Data, Effect, Result, Schema } from 'effect';
 import { type EpochStagedGroup } from '@lody/e2ee-core';
 import { authenticateEpochStagedGroup } from '@lody/e2ee-core/protocol';
@@ -237,7 +237,7 @@ export const makeLabAttackObserver = Effect.fn('Lab.makeAttackObserver')(functio
         completeGroups = worstVerdict(
           rows.success.map(({ view, record, group }) => {
             const recipients = [...view.inspectState().devices.values()]
-              .map(transportKeyHex)
+              .map((device) => deviceIdHex(device.deviceId))
               .sort();
             if (!group) {
               committedGroupFacts.push({

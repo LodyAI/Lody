@@ -29,8 +29,10 @@ export class HpkePrimitiveError extends Data.TaggedError('HpkePrimitiveError')<{
 export interface EpochHpkeContext {
   readonly genesis: Bytes.GenesisHash;
   readonly epoch: Bytes.EpochNumber;
-  readonly sender: Bytes.SigningPublicKey;
-  readonly recipient: Bytes.SigningPublicKey;
+  /** Sending device's deviceId (formats-v1 §13). */
+  readonly sender: Bytes.DeviceId;
+  /** Receiving device's deviceId. */
+  readonly recipient: Bytes.DeviceId;
 }
 
 /** Unsigned HPKE payload only, not an authorized or ready-to-deliver envelope. */
@@ -39,7 +41,7 @@ export interface SealedEpochHpke {
   readonly ct: Uint8Array;
 }
 
-/** Preserve the existing ledger envelope's exact canonical AAD. */
+/** `EpochEnvAad = encodeCbor([genesis, epoch, senderDeviceId, recipientDeviceId])` (formats-v1 §13). */
 export function epochHpkeAad(
   context: EpochHpkeContext
 ): Result.Result<Uint8Array, ValidationError> {
@@ -57,8 +59,8 @@ export function epochHpkeAad(
       Result.gen(function* () {
         yield* Bytes.genesisHash(value.genesis);
         yield* Bytes.epochNumber(value.epoch);
-        yield* Bytes.signingPublicKey(value.sender);
-        yield* Bytes.signingPublicKey(value.recipient);
+        yield* Bytes.deviceId(value.sender);
+        yield* Bytes.deviceId(value.recipient);
         return yield* encodeCbor([value.genesis, value.epoch, value.sender, value.recipient]);
       })
   );

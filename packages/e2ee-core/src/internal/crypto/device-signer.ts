@@ -8,7 +8,7 @@ import {
   deviceKeyBundle,
   type DeviceKeyBundle,
 } from './device-keys';
-import { signDeviceP384, verifyDeviceSignature } from './p384';
+import { deviceSigningInput, signDeviceP384, verifyP384 } from './p384';
 import { SIGNATURE_SEED_BYTES } from './pq-signature-wasm';
 
 /**
@@ -153,12 +153,12 @@ export function makeDeviceKeySigner(input: {
       signDevice: (domain: Uint8Array, encoding: Uint8Array) =>
         Effect.flatMap(Effect.suspend(borrowed), (owned) =>
           signDeviceP384(owned.deviceP384Key, domain, encoding).pipe(
-            Effect.flatMap((signature) =>
-              Result.isSuccess(
-                verifyDeviceSignature(ownBundle.signingPublicKey, domain, encoding, signature)
+            Effect.tap((signature) =>
+              verifyP384(
+                ownBundle.signingPublicKey,
+                deviceSigningInput(domain, encoding),
+                signature
               )
-                ? Effect.succeed(signature)
-                : Effect.fail(signFailed())
             ),
             Effect.mapError(() => signFailed())
           )

@@ -340,6 +340,8 @@ export function CloudPlatformProvider({
               updateKeys: (workspaceId) => native.updateKeys(workspaceId),
               revokeDevice: (workspaceId, signingPublicKey, confirmation) =>
                 native.revokeDevice(workspaceId, signingPublicKey, confirmation),
+              revokeDeviceAndRotate: (workspaceId, signingPublicKey) =>
+                native.revokeDeviceAndRotate(workspaceId, signingPublicKey),
               refresh: (workspaceId, options) => native.refresh(workspaceId, options),
               contentStreamsToken: (workspaceId, rejectedToken, rpcOnly) =>
                 native.contentStreamsToken(workspaceId, rejectedToken, rpcOnly),

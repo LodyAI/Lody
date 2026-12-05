@@ -61,6 +61,7 @@ import {
   prepareEpochEnvelope,
   signExecutionIntent,
   verifyLedger,
+  deviceByTransportKey,
 } from '@lody/e2ee-core/protocol';
 import {
   prepareDeviceAdmission,
@@ -217,7 +218,7 @@ describe('machine E2EE local runtime', () => {
           mailboxCall: async (method) => {
             if (method === 'fetch')
               return {
-                items: [{ sender: fixture.sender, frameHex: hex(fixture.frame) }],
+                items: [{ sender: fixture.senderDeviceId, frameHex: hex(fixture.frame) }],
                 next: null,
               };
             if (method === 'report') return null;
@@ -487,7 +488,7 @@ describe('machine E2EE local runtime', () => {
             return {
               items:
                 (input as E2eeMailboxRequests['fetch']).epoch === 0
-                  ? [{ sender: fixture.sender, frameHex: hex(fixture.frame) }]
+                  ? [{ sender: fixture.senderDeviceId, frameHex: hex(fixture.frame) }]
                   : [],
               next: null,
             };
@@ -611,7 +612,7 @@ describe('machine E2EE local runtime', () => {
             return {
               items:
                 (input as E2eeMailboxRequests['fetch']).epoch === 0
-                  ? [{ sender: fixture.sender, frameHex: hex(fixture.frame) }]
+                  ? [{ sender: fixture.senderDeviceId, frameHex: hex(fixture.frame) }]
                   : [],
               next: null,
             };
@@ -766,7 +767,7 @@ describe('machine E2EE local runtime', () => {
               return {
                 items:
                   (input as E2eeMailboxRequests['fetch']).epoch === 0
-                    ? [{ sender: fixture.sender, frameHex: hex(fixture.frame) }]
+                    ? [{ sender: fixture.senderDeviceId, frameHex: hex(fixture.frame) }]
                     : [],
                 next: null,
               };
@@ -940,7 +941,7 @@ describe('machine E2EE local runtime', () => {
             if (mailboxDown) throw new Error('synthetic mailbox failure');
             if (method === 'fetch')
               return {
-                items: [{ sender: fixture.sender, frameHex: hex(fixture.frame) }],
+                items: [{ sender: fixture.senderDeviceId, frameHex: hex(fixture.frame) }],
                 next: null,
               };
             if (method === 'status')
@@ -1220,7 +1221,7 @@ describe('machine E2EE local runtime', () => {
               return {
                 items:
                   (input as E2eeMailboxRequests['fetch']).epoch === 0
-                    ? [{ sender: fixture.sender, frameHex: hex(fixture.frame) }]
+                    ? [{ sender: fixture.senderDeviceId, frameHex: hex(fixture.frame) }]
                     : [],
                 next: null,
               };
@@ -1596,11 +1597,11 @@ describe('machine E2EE local runtime', () => {
                 context: {
                   genesis: fixture.genesis,
                   epoch: Result.getOrThrow(Bytes.epochNumber(0)),
-                  sender: owner.publicKey,
-                  recipient,
+                  sender: Result.getOrThrow(Bytes.deviceId(owner.ledgerSigner.deviceId)),
+                  recipient: deviceByTransportKey(view.inspectState(), recipient)!.deviceId,
                 },
                 key: Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(20))),
-                signer: owner,
+                signer: owner.ledgerSigner,
                 ledger: () => Effect.succeed(view),
               });
               report = false;
@@ -1618,7 +1619,7 @@ describe('machine E2EE local runtime', () => {
           ) => {
             if (method === 'fetch')
               return {
-                items: frame ? [{ sender: fixture.sender, frameHex: hex(frame) }] : [],
+                items: frame ? [{ sender: fixture.senderDeviceId, frameHex: hex(frame) }] : [],
                 next: null,
               };
             if (method === 'status')
@@ -2919,7 +2920,7 @@ describe('machine E2EE local runtime', () => {
             return {
               items:
                 (input as E2eeMailboxRequests['fetch']).epoch === 0
-                  ? [{ sender: fixture.sender, frameHex: hex(fixture.frame) }]
+                  ? [{ sender: fixture.senderDeviceId, frameHex: hex(fixture.frame) }]
                   : [],
               next: null,
             };

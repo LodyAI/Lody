@@ -7360,6 +7360,8 @@
   "e2ee.security.revokeConfirmTitle": "Révoquer l’accès de l’appareil ?",
   "e2ee.security.revokeConfirmBody": "Cet appareil perdra l’accès et devra être réapprouvé pour revenir.",
   "e2ee.security.revokeSelfWarning": "Révoquer cet appareil vous déconnecte immédiatement.",
+  "e2ee.security.revokeAndRotate": "Révoquer et mettre à jour la clé",
+  "e2ee.security.revokeAndRotateHint": "Révoque cet appareil et remplace la clé de l’espace de travail en une seule étape signée, pour qu’il ne puisse plus rien lire de nouveau. Vos autres appareils, y compris celui-ci, reçoivent la nouvelle clé.",
   "e2ee.recovery.methodSaved": "Enregistré",
   "e2ee.recovery.methodVerified": "Vérifié",
   "e2ee.auto.syncing.slow": "Cela prend plus de temps que prévu. Réessayez ou annulez.",

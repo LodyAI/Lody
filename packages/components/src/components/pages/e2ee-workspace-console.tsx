@@ -199,6 +199,12 @@ function StandaloneDevicesSection({
           await runtime.revokeDevice(workspaceId, key, confirmation);
         })
       }
+      {...(runtime.revokeDeviceAndRotate
+        ? {
+            onRevokeAndRotate: (key: string) =>
+              perform(() => runtime.revokeDeviceAndRotate!(workspaceId, key)),
+          }
+        : {})}
     />
   );
 }

@@ -721,9 +721,9 @@ for (const scenario of ['rotated-recovery', 'unfinished-join']) {
           })
         const r1 = yield* enroll(0)
         const envelope0 = yield* prepareEpochEnvelope({
-          context: { ...f.context, recipient: r1.publicKey },
+          context: { ...f.context, recipient: ok(Bytes.deviceId(r1.deviceId)) },
           key: f.secret,
-          signer: f.owner.signer,
+          signer: f.owner.ledgerSigner,
           ledger: () => Effect.sync(view)
         })
         const body = ok(
@@ -776,20 +776,20 @@ for (const scenario of ['rotated-recovery', 'unfinished-join']) {
             fetch: (epoch) =>
               Effect.gen(function* () {
                 if (epoch === 0 && currentRecovery === r1)
-                  return { items: [{ sender: hex(f.owner.raw), frame: envelope0 }] }
+                  return { items: [{ sender: hex(f.owner.deviceId.toBytes()), frame: envelope0 }] }
                 if (epoch === 1 && latestDelivered)
                   return {
                     items: [
                       {
-                        sender: hex(f.owner.raw),
+                        sender: hex(f.owner.deviceId.toBytes()),
                         frame: yield* prepareEpochEnvelope({
                           context: {
                             ...f.context,
                             epoch: ok(Bytes.epochNumber(1)),
-                            recipient: currentRecovery.publicKey
+                            recipient: ok(Bytes.deviceId(currentRecovery.deviceId))
                           },
                           key: next,
-                          signer: f.owner.signer,
+                          signer: f.owner.ledgerSigner,
                           ledger: () => Effect.sync(view)
                         })
                       }

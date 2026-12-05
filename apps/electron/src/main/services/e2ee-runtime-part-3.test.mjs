@@ -251,7 +251,7 @@ void test('a device admitted during an older full round receives its key before 
         ...f.mailbox,
         status: (slot) =>
           Effect.gen(function* () {
-            if (!held && slot.recipient === hex(existing.publicKey.toBytes())) {
+            if (!held && slot.recipient === hex(existing.ledgerSigner.deviceId)) {
               held = true
               yield* Deferred.succeed(entered, undefined)
               yield* Deferred.await(release)
@@ -262,7 +262,7 @@ void test('a device admitted during an older full round receives its key before 
       const full = yield* Effect.forkChild(f.owner.host.keyRound(workspaceId, () => mailbox))
       yield* Deferred.await(entered)
       const joining = yield* admit()
-      const recipient = hex(joining.publicKey.toBytes())
+      const recipient = hex(joining.ledgerSigner.deviceId)
       const targeted = yield* Effect.forkChild(
         f.owner.host.distributeKeys(workspaceId, () => mailbox, [recipient]),
         { startImmediately: true }
@@ -398,11 +398,11 @@ void test('unknown mailbox sender requests verified ledger refresh and retries e
             context: {
               genesis: f.genesis,
               epoch: 0,
-              sender: joining.publicKey,
-              recipient: f.device.publicKey
+              sender: Result.getOrThrow(Bytes.deviceId(joining.ledgerSigner.deviceId)),
+              recipient: Result.getOrThrow(Bytes.deviceId(f.device.ledgerSigner.deviceId))
             },
             key,
-            signer: joining,
+            signer: joining.ledgerSigner,
             ledger: () => Effect.succeed(latest)
           }),
         (key) => Effect.sync(() => disposeEpochKey(key))
@@ -412,7 +412,7 @@ void test('unknown mailbox sender requests verified ledger refresh and retries e
         ...f.mailbox,
         fetch: () =>
           Effect.succeed({
-            items: [{ sender: hex(joining.publicKey.toBytes()), frame }],
+            items: [{ sender: hex(joining.ledgerSigner.deviceId), frame }],
             next: null
           })
       }
@@ -581,8 +581,8 @@ for (const senderHint of ['registered', 'unknown']) {
                           ...row,
                           sender:
                             senderHint === 'registered'
-                              ? hex(joining.publicKey.toBytes())
-                              : hex(unregistered.publicKey.toBytes())
+                              ? hex(joining.ledgerSigner.deviceId)
+                              : hex(unregistered.ledgerSigner.deviceId)
                         }
                         return laterHonestRow ? [changed, row] : [changed]
                       })

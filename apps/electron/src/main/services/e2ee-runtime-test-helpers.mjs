@@ -593,9 +593,14 @@ const maintenanceFixture = (directory) =>
       keys.read(0),
       (key) =>
         prepareEpochEnvelope({
-          context: { genesis, epoch: 0, sender: device.publicKey, recipient: device.publicKey },
+          context: {
+            genesis,
+            epoch: 0,
+            sender: Result.getOrThrow(Bytes.deviceId(device.ledgerSigner.deviceId)),
+            recipient: Result.getOrThrow(Bytes.deviceId(device.ledgerSigner.deviceId))
+          },
           key,
-          signer: device,
+          signer: device.ledgerSigner,
           ledger: () => Effect.succeed(view)
         }),
       (key) => Effect.sync(() => disposeEpochKey(key))
@@ -608,7 +613,12 @@ const maintenanceFixture = (directory) =>
       ledger: () => Effect.succeed(view)
     })
     const mailbox = Context.get(
-      yield* Layer.build(referenceKeyMailbox(backend, device.publicKey)),
+      yield* Layer.build(
+        referenceKeyMailbox(
+          backend,
+          Result.getOrThrow(Bytes.deviceId(device.ledgerSigner.deviceId))
+        )
+      ),
       KeyMailbox
     )
     yield* mailbox.put('ab'.repeat(16), frame)
