@@ -1393,6 +1393,51 @@ describe('PrPollScheduler', () => {
     expect(workspace.metas.get(sid('owner'))?.pullRequests).toEqual([prMeta(11, 'closed')]);
   });
 
+  it('scopes owner observations to contained Tabs for automation consumers', async () => {
+    const workspace = new FakeWorkspace('ws1');
+    workspace.metas.set(sid('owner'), makeMeta({ id: sid('owner'), pullRequests: [prMeta(11)] }));
+    workspace.metas.set(
+      sid('child'),
+      makeMeta({ id: sid('child'), parentSessionId: sid('owner') })
+    );
+    const observed: Array<{ metaId: string; members: string[] }> = [];
+    workspace.automationHooks = {
+      recordObservations: async (meta, _repo, _prs, _observedAt, members) => {
+        observed.push({
+          metaId: meta.id,
+          members: (members ?? []).map((member) => member.id),
+        });
+      },
+    };
+    await startWith([workspace]);
+    await advance(config.lowStatusIntervalMs);
+
+    expect(observed).not.toHaveLength(0);
+    for (const batch of observed) {
+      expect(batch.metaId).toBe(sid('owner'));
+      expect(batch.members).toEqual([sid('owner'), sid('child')]);
+    }
+  });
+
+  it('raises an owner to the delivery lane when only its child Tab enables Auto delivery', async () => {
+    const workspace = new FakeWorkspace('ws1');
+    workspace.metas.set(
+      sid('owner'),
+      makeMeta({
+        pullRequests: [prMeta(11)],
+        lastMessageAt: now - config.activityWindowMs - 60_000,
+      })
+    );
+    workspace.metas.set(sid('child'), makeMeta({ parentSessionId: sid('owner') }));
+    workspace.automationHooks = {
+      deliveryObservationOwners: () => new Set([sid('child')]),
+    };
+    await startWith([workspace]);
+    const initial = calls().length;
+    await advance(config.highIntervalMs);
+    expect(calls().length).toBeGreaterThan(initial);
+  });
+
   it('charges the retried call to the replacement credential scope', async () => {
     const workspace = new FakeWorkspace('ws1');
     workspace.metas.set(sid('s1'), makeMeta({ pullRequests: [prMeta(11)] }));

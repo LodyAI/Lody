@@ -153,35 +153,39 @@ export function observePullRequests(
   meta: SessionMeta,
   repoFullName: string,
   observations: readonly PrObservation[],
-  now: number
+  now: number,
+  members?: readonly SessionMeta[]
 ): void {
+  const targets = members && members.length > 0 ? members : [meta];
   for (const observation of observations) {
     const providerUpdatedAt = Date.parse(observation.updatedAt);
     if (!Number.isFinite(providerUpdatedAt)) continue;
-    observeNormalizedPullRequest(
-      ledger,
-      meta,
-      {
-        provider: 'github',
-        url: observation.url,
-        repoFullName,
-        number: observation.number,
-        status: observation.status,
-        ...(observation.headSha ? { headSha: observation.headSha } : {}),
-        branch: observation.headRefName,
-        ...(observation.headRepository ? { headRepository: observation.headRepository } : {}),
-        checks: mapGitHubCiState(observation.ciState),
-        mergeability: observation.queuedForMerge
-          ? 'queued'
-          : mapGitHubMergeState(observation.mergeState),
-        observedAt: now,
-        providerUpdatedAt,
-      },
-      {
-        ciState: observation.ciState,
-        mergeState: observation.mergeState,
-        updatedAtRaw: observation.updatedAt,
-      }
-    );
+    for (const target of targets) {
+      observeNormalizedPullRequest(
+        ledger,
+        target,
+        {
+          provider: 'github',
+          url: observation.url,
+          repoFullName,
+          number: observation.number,
+          status: observation.status,
+          ...(observation.headSha ? { headSha: observation.headSha } : {}),
+          branch: observation.headRefName,
+          ...(observation.headRepository ? { headRepository: observation.headRepository } : {}),
+          checks: mapGitHubCiState(observation.ciState),
+          mergeability: observation.queuedForMerge
+            ? 'queued'
+            : mapGitHubMergeState(observation.mergeState),
+          observedAt: now,
+          providerUpdatedAt,
+        },
+        {
+          ciState: observation.ciState,
+          mergeState: observation.mergeState,
+          updatedAtRaw: observation.updatedAt,
+        }
+      );
+    }
   }
 }
