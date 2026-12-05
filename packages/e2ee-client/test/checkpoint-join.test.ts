@@ -884,6 +884,132 @@ describe('checkpoint joins for member invitations and account pairing', () => {
       },
     };
     expect(replayedMemberAdmission(joinedBefore, expected)).toBe(true);
+    const checkpointBeforeAdmission = {
+      view: f.view,
+      origin: {
+        kind: 'genesis' as const,
+        record: f.records[0]!,
+        suffix: {
+          records: [f.records[129]!, ...f.records.slice(1)],
+          offset: `offset/${f.records.length}`,
+        },
+      },
+    };
+    expect(replayedMemberAdmission(checkpointBeforeAdmission, expected)).toBe(false);
+  });
+
+  it('personalLedgerControl clamps high-position checkpoint feed budget within LedgerFeed limits', async () => {
+    const { personalLedgerControl } = await import('../src/ledger');
+    const {
+      LedgerFeedSource,
+      LedgerFeedStore,
+      LedgerLog,
+      LedgerPinStore,
+      SubmissionJournal,
+      WorkspaceScope,
+    } = await import('@lody/e2ee-core/services');
+    const f = await buildCheckpointedLedger();
+    const approval = {
+      kind: 'checkpoint' as const,
+      offer: {
+        version: 1 as const,
+        workspaceId: 'ws-high-pos',
+        genesisHash: toHex(f.genesis.toBytes()),
+        genesisRecordHex: toHex(f.records[0]!),
+        endorser: '00'.repeat(32),
+        membershipId: '01'.repeat(16),
+        pairingSessionId: '02'.repeat(16),
+        expiresAt: 1_900_000_000_000,
+      },
+      view: f.view,
+      origin: {
+        kind: 'checkpoint' as const,
+        checkpoint: {
+          join: {
+            genesis: f.genesis,
+            position: 129,
+            checkpointRecord: f.records[129]!,
+            checkpointHash: f.checkpointHash,
+            snapshot: f.snapshotBytes,
+            budget: 245_101 * 4096,
+          },
+          offset: 'offset/130',
+          suffix: { records: f.records.slice(130), offset: `offset/${f.records.length}` },
+        },
+      },
+    };
+    let stored: {
+      origin: Uint8Array;
+      originCount: number;
+      tail: { head: Uint8Array; count: number; offset: string };
+      records: Uint8Array[];
+    } | null = null;
+    const layer = personalLedgerControl({ approval }).pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.succeed(WorkspaceScope, { genesis: f.genesis }),
+          Layer.succeed(LedgerPinStore, {
+            read: () => Effect.succeed(null),
+            write: () => Effect.void,
+            upgradeRequired: {
+              read: () => Effect.succeed(null),
+              record: () => Effect.void,
+              clear: () => Effect.void,
+            },
+          }),
+          Layer.succeed(LedgerLog, {
+            read: () =>
+              Effect.succeed({
+                records: [],
+                checkpoint: { head: f.view.head, length: f.view.length },
+              }),
+            appendCas: () => Effect.void,
+          } as never),
+          Layer.succeed(SubmissionJournal, {} as never),
+          Layer.succeed(LedgerFeedStore, {
+            tail: () => Effect.succeed(stored ? stored.tail : null),
+            load: () => Effect.succeed(stored),
+            initialize: (
+              origin: Uint8Array,
+              originCount: number,
+              tail: { head: Uint8Array; count: number; offset: string }
+            ) =>
+              Effect.sync(() => {
+                stored = { origin, originCount, tail, records: [] };
+              }),
+            append: () => Effect.void,
+          } as never),
+          Layer.succeed(LedgerFeedSource, {
+            readAfter: () =>
+              Effect.succeed({
+                requestOffset: `offset/${f.records.length}`,
+                nextOffset: `offset/${f.records.length}`,
+                records: [],
+                upToDate: true,
+              }),
+          })
+        )
+      )
+    );
+    await Effect.runPromise(Effect.scoped(Layer.build(layer)));
+  });
+
+  it('extendLedgerChunked replays suffixes across multiple byte-capped batches without oversize', async () => {
+    const { extendLedgerChunked } = await import('../src/checkpoint-join');
+    const { verifyLedgerEffect } = await import('@lody/e2ee-core/protocol');
+    const f = await buildCheckpointedLedger();
+    const genesisView = await Effect.runPromise(
+      verifyLedgerEffect({
+        anchor: f.genesis,
+        records: [f.records[0]!],
+        checkpoint: { head: hashRecordBytes(f.records[0]!), length: 1 },
+      })
+    );
+    const replayed = await Effect.runPromise(
+      extendLedgerChunked(genesisView, f.records.slice(1), 4096)
+    );
+    expect(replayed.length).toBe(f.view.length);
+    expect(toHex(replayed.head.toBytes())).toBe(toHex(f.view.head.toBytes()));
   });
 
   it('personalLedgerControl aligns LedgerFeed suffix budget above 16384 records for checkpoint joins', async () => {
@@ -939,11 +1065,19 @@ describe('checkpoint joins for member invitations and account pairing', () => {
               clear: () => Effect.void,
             },
           }),
-          Layer.succeed(LedgerLog, {} as never),
+          Layer.succeed(LedgerLog, {
+            read: () =>
+              Effect.succeed({
+                records: [],
+                checkpoint: { head: f.view.head, length: f.view.length },
+              }),
+            appendCas: () => Effect.void,
+          } as never),
           Layer.succeed(SubmissionJournal, {} as never),
           Layer.succeed(LedgerFeedStore, {
             tail: () => Effect.succeed(null),
             load: () => Effect.succeed(null),
+            initialize: () => Effect.void,
             append: () => Effect.void,
           } as never),
           Layer.succeed(LedgerFeedSource, {

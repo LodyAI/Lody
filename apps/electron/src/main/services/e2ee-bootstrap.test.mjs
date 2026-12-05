@@ -973,3 +973,23 @@ void test('workspace removal cleanup clears member_join_checkpoints and personal
     })
   )
 })
+
+void test('persists member join upgrade-required halt per workspace across reopen', async (t) => {
+  const directory = await fixture(t)
+  await execute(
+    Effect.gen(function* () {
+      const { bootstrap } = yield* openOwner(directory)
+      assert.equal(yield* bootstrap.isMemberJoinUpgradeHalted('ws-v8'), false)
+      yield* bootstrap.recordMemberJoinUpgradeHalt('ws-v8')
+      assert.equal(yield* bootstrap.isMemberJoinUpgradeHalted('ws-v8'), true)
+      assert.equal(yield* bootstrap.isMemberJoinUpgradeHalted('ws-other'), false)
+    })
+  )
+  await execute(
+    Effect.gen(function* () {
+      const { bootstrap } = yield* openOwner(directory)
+      assert.equal(yield* bootstrap.isMemberJoinUpgradeHalted('ws-v8'), true)
+      assert.equal(yield* bootstrap.isMemberJoinUpgradeHalted('ws-other'), false)
+    })
+  )
+})

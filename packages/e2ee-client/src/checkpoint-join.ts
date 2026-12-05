@@ -1,5 +1,5 @@
 import { Cause, Effect, Result } from 'effect';
-import { joinFromAnchor, type LedgerJoin } from '@lody/e2ee-core';
+import { joinFromAnchor, type LedgerJoin, type LedgerView } from '@lody/e2ee-core';
 import {
   Bytes,
   decodeCbor,
@@ -130,6 +130,7 @@ export function replayedMemberAdmission(
     const decoded = decodeRecord(raw);
     if (Result.isFailure(decoded) || decoded.success.body.type !== 'ordinary') continue;
     const op = decoded.success.body.operation;
+    if (op.type === 'checkpoint') return false;
     if (op.type !== 'admitMember') continue;
     if (
       toHex(op.request.requestId.toBytes()) === expectedRequestIdHex &&
@@ -434,6 +435,34 @@ export function encodeCheckpointOrigin(origin: LedgerJoin['origin']): readonly U
   return [meta, new Uint8Array(join.checkpointRecord), ...snapshotPages, ...suffixPages];
 }
 
+const MAX_EXTEND_BATCH_BYTES = 32 * 1024 * 1024;
+
+export const extendLedgerChunked = Effect.fnUntraced(function* (
+  initial: LedgerView,
+  records: readonly Uint8Array[],
+  maxBatchBytes = MAX_EXTEND_BATCH_BYTES
+): Effect.fn.Return<LedgerView, PersonalHostError> {
+  let view = initial;
+  let start = 0;
+  while (start < records.length) {
+    let end = start;
+    let bytes = 0;
+    while (end < records.length) {
+      const nextBytes = records[end]!.byteLength;
+      if (end > start && bytes + nextBytes > maxBatchBytes) break;
+      bytes += nextBytes;
+      end++;
+    }
+    const batch = records.slice(start, end);
+    view = yield* extendLedgerEffect(view, batch, {
+      head: hashRecordBytes(batch.at(-1)!),
+      length: view.length + batch.length,
+    }).pipe(Effect.mapError((cause) => fail('corrupt', cause)));
+    start = end;
+  }
+  return view;
+});
+
 /** Decode and cryptographically re-verify a stored checkpoint/genesis join origin. */
 export const decodeCheckpointOrigin = Effect.fnUntraced(function* (
   genesis: Bytes.GenesisHash,
@@ -497,10 +526,7 @@ export const decodeCheckpointOrigin = Effect.fnUntraced(function* (
       checkpoint: { head: hashRecordBytes(record), length: 1 },
     }).pipe(Effect.mapError((cause) => fail('corrupt', cause)));
     if (suffix && suffix.records.length > 0) {
-      view = yield* extendLedgerEffect(view, suffix.records, {
-        head: hashRecordBytes(suffix.records.at(-1)!),
-        length: 1 + suffix.records.length,
-      }).pipe(Effect.mapError((cause) => fail('corrupt', cause)));
+      view = yield* extendLedgerChunked(view, suffix.records);
     }
     return {
       origin: {
@@ -577,10 +603,7 @@ export const decodeCheckpointOrigin = Effect.fnUntraced(function* (
       Effect.mapError((cause) => fail('corrupt', cause))
     );
     if (suffix && suffix.records.length > 0) {
-      view = yield* extendLedgerEffect(view, suffix.records, {
-        head: hashRecordBytes(suffix.records.at(-1)!),
-        length: view.length + suffix.records.length,
-      }).pipe(Effect.mapError((cause) => fail('corrupt', cause)));
+      view = yield* extendLedgerChunked(view, suffix.records);
     }
     return {
       origin: {

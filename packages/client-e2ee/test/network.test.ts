@@ -2304,3 +2304,75 @@ it('5D P1-1: rejects continuation pages whose checkpoint shifts or startIndex ju
   const shortTerm = await Effect.runPromiseExit(ledger3.source.readAfter('-1'));
   expect(Exit.isFailure(shortTerm)).toBe(true);
 });
+
+it('isolates snapshot download budgets and in-flight coalescing across distinct device credentials', async () => {
+  const vector = snapshotVector;
+  const manifestBytes = new Uint8Array(Buffer.from(vector.manifestHex, 'hex'));
+  const chunkBytes = new Uint8Array(Buffer.from(vector.snapshotHex, 'hex'));
+  const digest = digestOf(vector.stateDigest);
+  const seenCredentials: string[] = [];
+  let releaseFirst!: () => void;
+  let markFirstEntered!: () => void;
+  const firstEntered = new Promise<void>((resolve) => {
+    markFirstEntered = resolve;
+  });
+  const firstGate = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  let failCredA = false;
+  const routes = {
+    origin: 'https://snapshots.example.test',
+    sessionToken: () => Effect.succeed('session-tok'),
+    fetch: async (url: string | URL | Request, init?: RequestInit) => {
+      const target = String(url);
+      const headers = new Headers(init?.headers);
+      const cred = headers.get('x-lody-e2ee-credential') ?? '';
+      if (target.endsWith('/manifest')) {
+        seenCredentials.push(cred);
+        return new Response(manifestBytes, {
+          status: 200,
+          headers: { 'content-length': String(manifestBytes.length) },
+        });
+      }
+      if (cred === 'aa'.repeat(32) && failCredA) {
+        return new Response(chunkBytes.subarray(0, Math.max(1, chunkBytes.length - 1)), {
+          status: 200,
+          headers: { 'content-length': String(chunkBytes.length) },
+        });
+      }
+      if (cred === 'aa'.repeat(32)) {
+        markFirstEntered();
+        await firstGate;
+      }
+      return new Response(chunkBytes, {
+        status: 200,
+        headers: { 'content-length': String(chunkBytes.length) },
+      });
+    },
+  };
+  const { network } = fixture(async () => ({}), scope, { snapshotRoutes: routes });
+  const credA = new Uint8Array(32).fill(0xaa);
+  const credB = new Uint8Array(32).fill(0xbb);
+  const readA = Effect.runPromise(
+    network.remote.joinSource!(credA).readSnapshot(digest, snapshotBudget)
+  );
+  await firstEntered;
+  const readB = await Effect.runPromise(
+    network.remote.joinSource!(credB).readSnapshot(digest, snapshotBudget)
+  );
+  releaseFirst();
+  const doneA = await readA;
+  expect(doneA).toEqual(chunkBytes);
+  expect(readB).toEqual(chunkBytes);
+  expect(seenCredentials).toEqual(['aa'.repeat(32), 'bb'.repeat(32)]);
+
+  failCredA = true;
+  const exhausted = await Effect.runPromiseExit(
+    network.remote.joinSource!(credA).readSnapshot(digest, chunkBytes.length)
+  );
+  expect(Exit.isFailure(exhausted)).toBe(true);
+  const stillWorksForB = await Effect.runPromise(
+    network.remote.joinSource!(credB).readSnapshot(digest, chunkBytes.length)
+  );
+  expect(stillWorksForB).toEqual(chunkBytes);
+});

@@ -1404,6 +1404,13 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
       if (!found || found.p.offer.pairingSessionId !== requestId)
         return yield* fail('approval-required');
       const { p, saved } = found;
+      const claimRow = yield* pairings.load(key(p, 'claim'));
+      if (claimRow?.receipt) {
+        const receipt = yield* parse<{ kind?: unknown }>(claimRow.receipt).pipe(
+          Effect.catch(() => Effect.succeed(null))
+        );
+        if (receipt?.kind === 'upgrade-required') return yield* fail('upgrade-required');
+      }
       if (yield* pairings.load(key(p, 'approval'))) {
         yield* loadApproval(p);
         return { state: 'committed' as const };
@@ -1457,6 +1464,21 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           const result = yield* bounded(
             joinWorkspaceFromAnchor({ anchor }).pipe(
               Effect.provide(Layer.succeed(LedgerJoinSource, joinSource(identity.credential)))
+            )
+          ).pipe(
+            Effect.tapError((error) =>
+              (error as { code?: unknown }).code === 'upgrade-required'
+                ? Effect.gen(function* () {
+                    const row = yield* pairings.load(key(p, 'claim'));
+                    if (row && !row.receipt) {
+                      yield* pairings.compareAndSet(key(p, 'claim'), row.revision, {
+                        ...row,
+                        revision: row.revision + 1,
+                        receipt: encode({ version: 1, kind: 'upgrade-required' }),
+                      });
+                    }
+                  }).pipe(Effect.ignore)
+                : Effect.void
             )
           );
           yield* guard;

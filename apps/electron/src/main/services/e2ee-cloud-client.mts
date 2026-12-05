@@ -1545,8 +1545,9 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
             if (running) {
               running.minBudget = Math.min(running.minBudget, budget)
               const bytes = yield* Deferred.await(running.done)
-              if (isClosedOrSwitched() || bytes.byteLength > budget)
-                return yield* new LedgerLogError({})
+              if (isClosedOrSwitched()) return yield* new LedgerLogError({})
+              if (bytes.byteLength > budget)
+                return yield* new LedgerLogError({ cause: { code: 'snapshot-budget-exceeded' } })
               return bytes
             }
             const done = Deferred.makeUnsafe<Uint8Array<ArrayBuffer>, LedgerLogError>()
@@ -1582,7 +1583,8 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
               let active = snapshotDownloads.get(downloadKey)
               if (active?.exhausted) {
                 const cap = Math.min(budget, entry.minBudget)
-                if (cap <= active.budget) return yield* new LedgerLogError({})
+                if (cap <= active.budget)
+                  return yield* new LedgerLogError({ cause: { code: 'snapshot-budget-exceeded' } })
                 const started = yield* readSnapshotManifest(routeAccess, cap, digest).pipe(
                   Effect.mapError((cause) => new LedgerLogError({ cause }))
                 )
@@ -1625,7 +1627,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
                   download.consumed() + download.chunkLength(nextIndex) > cap
                 ) {
                   releaseIfOwnBudgetExhausted()
-                  return yield* new LedgerLogError({ cause: { code: 'oversize' } })
+                  return yield* new LedgerLogError({ cause: { code: 'snapshot-budget-exceeded' } })
                 }
                 const chunkExit = yield* Effect.exit(
                   readSnapshotChunk(routeAccess, download).pipe(
@@ -1640,7 +1642,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
               if (isClosedOrSwitched()) return yield* new LedgerLogError({})
               const finalCap = Math.min(budget, entry.minBudget)
               if (manifest.totalBytes > finalCap)
-                return yield* new LedgerLogError({ cause: { code: 'oversize' } })
+                return yield* new LedgerLogError({ cause: { code: 'snapshot-budget-exceeded' } })
               const bytes = yield* Effect.fromResult(download.complete()).pipe(
                 Effect.mapError((cause) => new LedgerLogError({ cause }))
               )

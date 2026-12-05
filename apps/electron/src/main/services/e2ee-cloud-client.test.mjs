@@ -2342,4 +2342,56 @@ void test('joinSource reads positional history and streams checkpoint snapshots 
     )
   )
   assert.equal(fetchedPaths.filter((p) => p.endsWith('/chunks/0')).length, 1)
+
+  const tightDigestBytes = new Uint8Array(32).fill(0xef)
+  const tightDigest = Result.getOrThrow(Bytes.stateDigest(tightDigestBytes))
+  const tightManifest = Result.getOrThrow(
+    encodeCbor([7, tightDigestBytes, fullSnapshot.byteLength, 2_097_152, chunkDigests])
+  )
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const tightCloud = yield* build(
+          async (url) => {
+            const path = new URL(String(url)).pathname
+            if (path.endsWith('/manifest')) {
+              return new Response(tightManifest, {
+                status: 200,
+                headers: { 'content-length': String(tightManifest.byteLength) }
+              })
+            }
+            if (path.endsWith('/chunks/0')) {
+              return new Response(chunk0, {
+                status: 200,
+                headers: { 'content-length': String(chunk0.byteLength) }
+              })
+            }
+            if (path.endsWith('/chunks/1')) {
+              return new Response(chunk1.subarray(0, 32), {
+                status: 200,
+                headers: { 'content-length': String(chunk1.byteLength) }
+              })
+            }
+            return new Response('', { status: 404 })
+          },
+          {
+            snapshotRoutes: {
+              origin: 'https://synthetic.convex.site',
+              sessionToken: async () => 'tok'
+            }
+          }
+        )
+        const exactBudget = fullSnapshot.byteLength
+        const first = yield* Effect.result(
+          tightCloud.joinSource('workspace', genesis).readSnapshot(tightDigest, exactBudget)
+        )
+        assert.equal(Result.isFailure(first), true)
+        const retry = yield* Effect.result(
+          tightCloud.joinSource('workspace', genesis).readSnapshot(tightDigest, exactBudget)
+        )
+        assert.equal(Result.isFailure(retry), true)
+        assert.equal(retry.failure?.cause?.code, 'snapshot-budget-exceeded')
+      })
+    )
+  )
 })

@@ -89,7 +89,7 @@ type JoinRow = { offer: string; key_package: string | null; history: string | nu
 export function makeDesktopMemberJoins(input: { db: DatabaseSync; custody: DesktopE2eeCustody }) {
   const { db, custody } = input
   db.exec(
-    'CREATE TABLE IF NOT EXISTS member_joins(workspace_id TEXT PRIMARY KEY,offer TEXT NOT NULL,key_package TEXT,history TEXT); CREATE TABLE IF NOT EXISTS member_join_checkpoints(workspace_id TEXT PRIMARY KEY,origin BLOB NOT NULL)'
+    'CREATE TABLE IF NOT EXISTS member_joins(workspace_id TEXT PRIMARY KEY,offer TEXT NOT NULL,key_package TEXT,history TEXT); CREATE TABLE IF NOT EXISTS member_join_checkpoints(workspace_id TEXT PRIMARY KEY,origin BLOB NOT NULL); CREATE TABLE IF NOT EXISTS member_join_upgrade_halts(workspace_id TEXT PRIMARY KEY,halted_at INTEGER NOT NULL)'
   )
   const rowFor = (id: string) =>
     db.prepare('SELECT * FROM member_joins WHERE workspace_id=?').get(id) as JoinRow | undefined
@@ -338,6 +338,20 @@ export function makeDesktopMemberJoins(input: { db: DatabaseSync; custody: Deskt
       yield* origin(workspaceId)
       return undefined
     }),
+    isUpgradeHalted: (workspaceId: string) =>
+      sql(() =>
+        Boolean(
+          db
+            .prepare('SELECT 1 FROM member_join_upgrade_halts WHERE workspace_id=?')
+            .get(workspaceId)
+        )
+      ),
+    recordUpgradeHalt: (workspaceId: string) =>
+      sql(() => {
+        db.prepare(
+          'INSERT OR IGNORE INTO member_join_upgrade_halts(workspace_id,halted_at) VALUES(?,?)'
+        ).run(workspaceId, Date.now())
+      }),
     origin
   }
 }

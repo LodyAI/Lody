@@ -710,6 +710,10 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
     prepareMemberJoin: (offer: E2eeMemberOffer) =>
       withLock(Effect.flatMap(ledgerUserId, (userId) => memberJoins.prepare(offer, userId))),
     acceptedMemberJoin: (workspaceId: string) => withLock(memberJoins.accepted(workspaceId)),
+    isMemberJoinUpgradeHalted: (workspaceId: string) =>
+      withLock(memberJoins.isUpgradeHalted(workspaceId)),
+    recordMemberJoinUpgradeHalt: (workspaceId: string) =>
+      withLock(memberJoins.recordUpgradeHalt(workspaceId)),
     acceptMemberJoin: (workspaceId: string, pages: readonly E2eeWorkspaceHistoryPage[]) =>
       acceptJoin(
         workspaceId,

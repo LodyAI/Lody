@@ -1101,6 +1101,12 @@ export class E2eeIpc extends ProductWindowIpcService {
     const cloud = await desktopE2eeCloudClient()
     // Already committed and accepted here for this exact request: the verified history is
     // local, so a retry only needs this device's key (no relay claim, history or accept).
+    const upgradeHalted = await scope((owner) =>
+      owner.accountId === cloud.accountId
+        ? owner.bootstrap.isMemberJoinUpgradeHalted(workspaceId)
+        : Effect.fail(new Error('e2ee_account_mismatch'))
+    )
+    if (upgradeHalted) throw new Error('e2ee_upgrade-required')
     const accepted = await scope((owner) =>
       owner.accountId === cloud.accountId
         ? owner.bootstrap.acceptedMemberJoin(workspaceId)
@@ -1151,6 +1157,17 @@ export class E2eeIpc extends ProductWindowIpcService {
       joinWorkspaceFromAnchor({ anchor }).pipe(
         Effect.provide(
           Layer.succeed(LedgerJoinSource, cloud.client.joinSource(workspaceId, genesis))
+        ),
+        Effect.tapError((error) =>
+          error instanceof PersonalHostError && error.code === 'upgrade-required'
+            ? Effect.tryPromise(() =>
+                scope((owner) =>
+                  owner.accountId === cloud.accountId
+                    ? owner.bootstrap.recordMemberJoinUpgradeHalt(workspaceId)
+                    : Effect.void
+                )
+              ).pipe(Effect.ignore)
+            : Effect.void
         ),
         Effect.mapError((error) => {
           if (error instanceof PersonalHostError && error.code === 'snapshot-budget-exceeded')
@@ -1815,7 +1832,7 @@ export class E2eeIpc extends ProductWindowIpcService {
         if (previous && previous.genesisHash !== hint.genesisHash)
           throw new Error('e2ee_pairing-tampered')
         if (!previous) retained.set(hint.workspaceId, { ...hint })
-        else if (!previous.membershipId && hint.membershipId)
+        else if (hint.membershipId && previous.membershipId !== hint.membershipId)
           retained.set(hint.workspaceId, { ...previous, membershipId: hint.membershipId })
       }
       current.hints = [...retained.values()]

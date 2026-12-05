@@ -1425,7 +1425,94 @@ describe('encrypted team joining', () => {
         await vi.advanceTimersByTimeAsync(30_000);
       });
       expect(claimCalls).toBe(1);
-      expect(container.querySelector('[data-testid="e2ee-upgrade-required-panel"]')).not.toBeNull();
+      const upgradePanel = container.querySelector('[data-testid="e2ee-upgrade-required-panel"]');
+      expect(upgradePanel).not.toBeNull();
+      expect(upgradePanel?.textContent).toContain('e2ee.team.joinUpgrade');
+      expect(upgradePanel?.textContent).not.toContain('e2ee.team.downloadDesktop');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('re-shows recovery anchor input and stops polling when submitted recovery anchor is rejected', async () => {
+    vi.useFakeTimers();
+    try {
+      const emailOffer = {
+        version: 2 as const,
+        workspaceId: 'ws-email-bad-anchor',
+        token: '33'.repeat(32),
+        genesisHash: '11'.repeat(32),
+        expiresAt: Date.now() + 60_000,
+        mode: 'email' as const,
+      };
+      let claimCalls = 0;
+      const runtime = {
+        prepareMemberJoin: async () => ({ requestId: 'r-bad-anchor', state: 'pending' as const }),
+        pendingMemberJoin: async () => ({
+          offer: emailOffer,
+          requestId: 'r-bad-anchor',
+          joined: false,
+        }),
+        claimMemberJoin: async (
+          _ws: string,
+          _req: string,
+          recoveryAnchor?: { checkpointPosition: number; checkpointHash: string }
+        ) => {
+          claimCalls++;
+          if (!recoveryAnchor) throw new Error('e2ee_snapshot-budget-exceeded');
+          throw new Error('e2ee_conflict');
+        },
+      };
+      await render(
+        <E2eeMemberJoin
+          offer={emailOffer}
+          runtime={runtime}
+          accountId="u1"
+          emailVerified
+          preview={{
+            status: 'available',
+            workspaceName: 'Team',
+            workspaceSlug: 'team-slug',
+            offer: emailOffer,
+            recipientEmailMasked: null,
+            matchesRecipient: true,
+          }}
+          onSignInRequested={() => {}}
+          onEmailVerificationRequested={() => {}}
+          onWorkspaceRequested={() => {}}
+          onHomeRequested={() => {}}
+        />
+      );
+      await settle();
+      expect(claimCalls).toBe(1);
+      const input = container.querySelector(
+        '[data-testid="e2ee-recovery-anchor-input"]'
+      ) as HTMLInputElement;
+      expect(input).not.toBeNull();
+      const badAnchor = `129:${'ab'.repeat(32)}`;
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+        setter.call(input, badAnchor);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => {
+        (
+          container.querySelector(
+            '[data-testid="e2ee-recovery-anchor-submit"]'
+          ) as HTMLButtonElement
+        ).click();
+      });
+      await settle();
+      expect(claimCalls).toBe(2);
+      const reopenedInput = container.querySelector(
+        '[data-testid="e2ee-recovery-anchor-input"]'
+      ) as HTMLInputElement;
+      expect(reopenedInput).not.toBeNull();
+      expect(reopenedInput.value).toBe(badAnchor);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      expect(claimCalls).toBe(2);
     } finally {
       vi.useRealTimers();
     }

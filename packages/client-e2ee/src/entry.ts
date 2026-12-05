@@ -1208,7 +1208,6 @@ export function personalEntry(options: PersonalEntryOptions) {
                     const opened = await target(input);
                     await execute(action(opened.requester));
                     check(owner);
-                    await execute(options.pins.finish(owner, opened.entry.offer, 'ready'));
                   };
                   return {
                     workspaceId,
@@ -1236,6 +1235,8 @@ export function personalEntry(options: PersonalEntryOptions) {
                           if (opened.runtime.activateAccountPairing)
                             await opened.runtime.activateAccountPairing(workspaceId, preview);
                           else await opened.runtime.refresh(workspaceId, { keyMode: 'receive' });
+                          check(owner);
+                          await execute(options.pins.finish(owner, opened.entry.offer, 'ready'));
                         } finally {
                           await opened.runtime.close(workspaceId, owner, state.readerOwner);
                         }

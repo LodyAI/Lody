@@ -913,17 +913,18 @@ export function makePersonalCloudNetwork(
               .sessionToken()
               .pipe(Effect.mapError(() => new LedgerLogError({})));
             const digestHex = hex(digest);
-            const running = snapshotInFlight.get(digestHex);
+            const downloadKey = `${credential}\0${digestHex}`;
+            const running = snapshotInFlight.get(downloadKey);
             if (running) {
               running.minBudget = Math.min(running.minBudget, budget);
               const bytes = yield* Deferred.await(running.done);
               if (bytes.byteLength > budget)
-                return yield* new LedgerLogError({ cause: { code: 'oversize' } });
+                return yield* new LedgerLogError({ cause: { code: 'snapshot-budget-exceeded' } });
               return bytes;
             }
             const done = Deferred.makeUnsafe<Uint8Array<ArrayBuffer>, LedgerLogError>();
             const entry = { minBudget: budget, done };
-            snapshotInFlight.set(digestHex, entry);
+            snapshotInFlight.set(downloadKey, entry);
             const work = Effect.gen(function* () {
               const access: SnapshotRouteAccess = {
                 origin: snapshotRoutes.origin,
@@ -933,11 +934,13 @@ export function makePersonalCloudNetwork(
                 ...(sessionToken ? { sessionToken } : {}),
                 ...(snapshotRoutes.fetch ? { fetch: snapshotRoutes.fetch } : {}),
               };
-              let active = snapshotDownloads.get(digestHex);
+              let active = snapshotDownloads.get(downloadKey);
               if (active?.exhausted) {
                 const cap = Math.min(budget, entry.minBudget);
                 if (cap <= active.budget)
-                  return yield* new LedgerLogError({ cause: { code: 'oversize' } });
+                  return yield* new LedgerLogError({
+                    cause: { code: 'snapshot-budget-exceeded' },
+                  });
                 const started = yield* readSnapshotManifest(access, cap, digest).pipe(
                   Effect.mapError((cause) => new LedgerLogError({ cause }))
                 );
@@ -947,14 +950,14 @@ export function makePersonalCloudNetwork(
                   );
                 }
                 active = { ...started, exhausted: false, budget: cap };
-                snapshotDownloads.set(digestHex, active);
+                snapshotDownloads.set(downloadKey, active);
               } else if (!active) {
                 const cap = Math.min(budget, entry.minBudget);
                 const started = yield* readSnapshotManifest(access, cap, digest).pipe(
                   Effect.mapError((cause) => new LedgerLogError({ cause }))
                 );
                 active = { ...started, exhausted: false, budget: cap };
-                snapshotDownloads.set(digestHex, active);
+                snapshotDownloads.set(downloadKey, active);
               }
               const current = active;
               const { manifest, download } = current;
@@ -964,7 +967,7 @@ export function makePersonalCloudNetwork(
                   nextIndex < manifest.totalChunks &&
                   download.remaining() < download.chunkLength(nextIndex)
                 ) {
-                  snapshotDownloads.set(digestHex, {
+                  snapshotDownloads.set(downloadKey, {
                     exhausted: true,
                     consumed: download.consumed(),
                     budget: current.budget,
@@ -979,7 +982,9 @@ export function makePersonalCloudNetwork(
                   download.consumed() + download.chunkLength(nextIndex) > cap
                 ) {
                   releaseIfOwnBudgetExhausted();
-                  return yield* new LedgerLogError({});
+                  return yield* new LedgerLogError({
+                    cause: { code: 'snapshot-budget-exceeded' },
+                  });
                 }
                 const chunkExit = yield* Effect.exit(
                   readSnapshotChunk(access, download).pipe(
@@ -992,19 +997,20 @@ export function makePersonalCloudNetwork(
                 }
               }
               const finalCap = Math.min(budget, entry.minBudget);
-              if (manifest.totalBytes > finalCap) return yield* new LedgerLogError({});
+              if (manifest.totalBytes > finalCap)
+                return yield* new LedgerLogError({ cause: { code: 'snapshot-budget-exceeded' } });
               yield* guard().pipe(Effect.mapError(() => new LedgerLogError({})));
               const bytes = yield* Effect.fromResult(download.complete()).pipe(
                 Effect.mapError((cause) => new LedgerLogError({ cause }))
               );
-              snapshotDownloads.delete(digestHex);
+              snapshotDownloads.delete(downloadKey);
               return bytes;
             });
             return yield* work.pipe(
               Effect.onExit((exit) =>
                 Effect.suspend(() => {
-                  if (snapshotInFlight.get(digestHex) === entry) {
-                    snapshotInFlight.delete(digestHex);
+                  if (snapshotInFlight.get(downloadKey) === entry) {
+                    snapshotInFlight.delete(downloadKey);
                   }
                   if (Exit.isSuccess(exit)) {
                     return Deferred.succeed(done, exit.value).pipe(Effect.asVoid);

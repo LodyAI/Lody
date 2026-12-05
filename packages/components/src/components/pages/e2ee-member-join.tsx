@@ -519,6 +519,13 @@ function JoinSession({
             return;
           }
           if (isSnapshotBudgetExceeded(cause)) {
+            setRecoveryAnchor(null);
+            setBudgetExceeded(true);
+            setError(memberJoinFailureKey(cause));
+            return;
+          }
+          if (recoveryAnchor && !isRequestUnavailable(cause)) {
+            setRecoveryAnchor(null);
             setBudgetExceeded(true);
             setError(memberJoinFailureKey(cause));
             return;
@@ -676,7 +683,7 @@ function JoinSession({
             ) : upgradeRequired ? (
               <div data-testid="e2ee-upgrade-required-panel" {...stylex.props(styles.waitingPanel)}>
                 <p role="status" {...stylex.props(styles.muted)}>
-                  {t('e2ee.team.downloadDesktop')}
+                  {t('e2ee.team.joinUpgrade')}
                 </p>
                 <div {...stylex.props(styles.actions)}>
                   <Button
@@ -684,7 +691,7 @@ function JoinSession({
                       <a href={DESKTOP_DOWNLOAD_URL} target="_blank" rel="noopener noreferrer" />
                     }
                   >
-                    {t('e2ee.team.downloadDesktop')}
+                    {t('e2ee.team.updateClient', 'Update Lody')}
                   </Button>
                 </div>
               </div>

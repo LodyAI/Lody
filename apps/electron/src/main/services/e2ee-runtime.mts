@@ -882,10 +882,12 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
                   ? (origin.suffix?.records ?? [])
                   : []
             const suffixBytes = suffixRecords.reduce((sum, rec) => sum + rec.byteLength, 0)
-            const originBudget =
-              (origin.kind === 'checkpoint' ? origin.checkpoint.join.budget : 0) +
-              suffixBytes +
-              64 * 1024 * 1024
+            const originBudget = Math.min(
+              1_000_000_000,
+              (origin.kind === 'checkpoint' ? origin.checkpoint.join.snapshot.byteLength : 0) +
+                suffixBytes +
+                64 * 1024 * 1024
+            )
             const layer = LedgerFeed.layer({
               origin,
               expected,
