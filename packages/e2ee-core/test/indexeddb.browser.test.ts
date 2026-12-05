@@ -372,6 +372,66 @@ it.each(['chromium', 'webkit'] as const)(
       expect((await api(page, 'largeSize')).value).toEqual(large);
       await stop(page);
 
+      await boot(page, 'legacy-feed');
+      await api(page, 'initialize');
+      await stop(page);
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            const opening = indexedDB.open('legacy-feed', 1);
+            opening.onerror = () => reject(opening.error);
+            opening.onsuccess = () => {
+              const db = opening.result;
+              const tx = db.transaction(['meta', 'feed'], 'readwrite');
+              tx.oncomplete = () => {
+                db.close();
+                resolve();
+              };
+              tx.onerror = () => reject(tx.error);
+              tx.objectStore('meta').delete('feed-origin-external-v1');
+              const feed = tx.objectStore('feed');
+              feed.delete(1);
+              feed.put(
+                {
+                  version: 1,
+                  revision: 1,
+                  origin: new Uint8Array(64 * 1024).fill(9),
+                  originCount: 1,
+                  tail: {
+                    head: new Uint8Array(32).fill(1),
+                    count: 1,
+                    offset: 'legacy-1',
+                    bootstrap: false,
+                    bytes: 64 * 1024,
+                  },
+                },
+                0
+              );
+            };
+          })
+      );
+      await page.evaluate(() => {
+        const get = IDBObjectStore.prototype.get;
+        const w = globalThis as any;
+        w.legacyFeedReads = 0;
+        w.restoreGet = () => {
+          IDBObjectStore.prototype.get = get;
+        };
+        IDBObjectStore.prototype.get = function (key: IDBValidKey | IDBKeyRange) {
+          if (this.name === 'feed' && key === 0) w.legacyFeedReads++;
+          return Reflect.apply(get, this, [key]);
+        };
+      });
+      await boot(page, 'legacy-feed', undefined, 'open-existing');
+      const legacyReads = await page.evaluate(() => {
+        const w = globalThis as any;
+        w.restoreGet();
+        return w.legacyFeedReads as number;
+      });
+      expect(legacyReads).toBe(0);
+      expect((await api(page, 'snapshot')).value.feed).toBeNull();
+      await stop(page);
+
       // Hold a genuine native transaction using test-only requests, then close its owner.
       await boot(page, 'closing');
       await page.evaluate(() => {
