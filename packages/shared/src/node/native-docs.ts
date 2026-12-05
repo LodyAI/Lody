@@ -11,12 +11,14 @@ import { scheduleDocSchema } from '../schedule-schema';
 import { isNativePreviewCommentDocId, isNativeScheduleDocId } from '../native-workspace-meta-ipc';
 import { previewVisualCommentDocSchema } from '../preview-comment-schema';
 import {
+  isNativeNamespaceReceiveHalted,
   MIGRATIONS_ROOM,
   nativeLocalImportOptions,
   nativeRoomEncryption,
   nativeWriteOptions,
   observeLoroDoc,
   observeLoroPaths,
+  onNativeNamespaceReceiveHalt,
   syncNativeColdRooms,
   withNativeWriter,
 } from './native-repo';
@@ -328,16 +330,29 @@ export function createNativeRemoteHistoryPort(
       return { frontiers: (await client.inspectDocCausal(namespace, room)).frontiers };
     },
     observePaths(listener) {
+      let stopped = false;
       const observation = (async () => {
         await created;
+        if (stopped || isNativeNamespaceReceiveHalted(client, namespace)) {
+          return { ready: Promise.resolve(), release: async () => undefined };
+        }
         return observeLoroPaths(client, namespace, room, (event) => {
+          if (stopped || isNativeNamespaceReceiveHalted(client, namespace)) return;
           if (event.kind === 'reset') listener({ kind: 'reset' });
           else if (event.kind === 'changes') listener({ kind: 'changes', changes: event.changes });
         });
       })();
+      const releaseObservation = () => {
+        stopped = true;
+        void observation.then((handle) => handle.release()).catch(() => {});
+      };
+      const offHalt = onNativeNamespaceReceiveHalt(client, namespace, releaseObservation);
       return {
         ready: observation.then((handle) => handle.ready),
-        close: () => void observation.then((handle) => handle.release()).catch(() => {}),
+        close: () => {
+          offHalt();
+          releaseObservation();
+        },
       };
     },
   };

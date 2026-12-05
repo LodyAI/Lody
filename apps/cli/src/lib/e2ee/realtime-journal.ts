@@ -1333,6 +1333,10 @@ export class RealtimeJournal {
     return this.retainResponse(permit, owned.pendingResponse);
   }
 
+  hasPendingAckCapacity(): boolean {
+    return this.memoryPendingAcks.size < 32;
+  }
+
   retainPendingAck(permit: RealtimeStartPermit, ackJson: string): void {
     const owned = this.permits.get(permit);
     if (!owned) throw new RealtimeJournalError('permit');

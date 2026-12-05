@@ -13,6 +13,7 @@ import {
   MIGRATIONS_ROOM,
   nativeRoomEncryption,
   setNativeNamespaceEncryption,
+  setNativeNamespaceReceiveHalted,
   setNativeNamespaceRemote,
   setNativeNamespaceWriter,
   setNativeWriterState,
@@ -476,6 +477,7 @@ export async function attachNativeEncryptedWorkspace(
   const pauseRemoteAndSealing = async (pauseOptions: { preservePending: boolean }) => {
     cancelRetry?.();
     cancelRetry = undefined;
+    setNativeNamespaceReceiveHalted(client, workspaceId, true);
     await client.keyringHoldSealing(workspaceId, options.writer);
     if (slot?.source === options.contentToken) slot.source = undefined;
     setNativeNamespaceRemote(client, workspaceId, undefined);
@@ -484,10 +486,6 @@ export async function attachNativeEncryptedWorkspace(
     if (!pauseOptions.preservePending) {
       setNativeWriterState(client, workspaceId, 'read-only');
     }
-    await client.setSnapshotPolicy(workspaceId, {
-      ...NATIVE_ENCRYPTED_SNAPSHOT_POLICY,
-      enabled: false,
-    });
     const heldInterest = interest;
     interest = undefined;
     await heldInterest?.then((held) => held?.release()).catch(() => {});
@@ -522,6 +520,7 @@ export async function attachNativeEncryptedWorkspace(
     }
     everInstalled = true;
     keyringInstalled = true;
+    setNativeNamespaceReceiveHalted(client, workspaceId, false);
     setNativeWriterState(client, workspaceId, mayWrite ? 'bound' : 'read-only');
     await client.setSnapshotPolicy(workspaceId, {
       ...NATIVE_ENCRYPTED_SNAPSHOT_POLICY,

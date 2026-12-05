@@ -1992,27 +1992,17 @@ async function openWorkspaceOwned(
               .pendingPinUpgradeStops()
               .pipe(Effect.mapError(() => new Error('e2ee_upgrade_required')));
             yield* verifyStopsAgainstView(preCommitWorkspaceStops, preCommitPinStops, formalView);
-            const startCommitLength = (yield* runtime.verifiedViewForMaintenance()).length;
             if (catchupPageCount > 0) {
-              let committed = 0;
-              for (const row of catchupDb
-                .prepare('SELECT page_json FROM pages ORDER BY seq ASC')
-                .iterate() as Iterable<{ page_json: string }>) {
-                committed += 1;
-                const page = JSON.parse(row.page_json) as E2eeWorkspaceHistoryPage;
-                const step = yield* Effect.result(
-                  runtime.ingest(page, 'cloud', {
-                    deferVerifiedCheck: committed < catchupPageCount,
-                    atomicPinHaltCheck: committed === catchupPageCount,
-                  })
-                );
-                if (Result.isFailure(step)) {
-                  yield* runtime
-                    .rollbackUncommittedRecords(startCommitLength)
-                    .pipe(Effect.ignoreCause);
-                  return yield* Effect.fail(new Error('e2ee_upgrade_required'));
+              const readCatchupPages = function* (): Generator<E2eeWorkspaceHistoryPage> {
+                for (const row of catchupDb
+                  .prepare('SELECT page_json FROM pages ORDER BY seq ASC')
+                  .iterate() as Iterable<{ page_json: string }>) {
+                  yield JSON.parse(row.page_json) as E2eeWorkspaceHistoryPage;
                 }
-              }
+              };
+              yield* runtime
+                .commitVerifiedRecoveryPages(readCatchupPages)
+                .pipe(Effect.mapError(() => new Error('e2ee_upgrade_required')));
             } else if (preCommitPinStops.length > 0) {
               yield* runtime
                 .reconcilePinUpgradeStops()
@@ -2483,7 +2473,7 @@ async function openWorkspaceOwned(
   /** This machine's writer in the native engine keyring (K1: bound to this connection). */
   const nativeWriter = `machine:${opened.signingPublicKey}`;
   let nativeEngine: { handle: NativeEncryptedWorkspace; dataDir: string } | undefined;
-  let nativeAttachHalted = false;
+  const pendingHaltHandles = new Set<NativeEncryptedWorkspace>();
   let nativeHaltRetryTimer: ReturnType<typeof setTimeout> | undefined;
   const clearNativeHaltRetry = () => {
     if (nativeHaltRetryTimer !== undefined) {
@@ -2491,21 +2481,34 @@ async function openWorkspaceOwned(
       nativeHaltRetryTimer = undefined;
     }
   };
-  const enforceNativeHalt = () => {
-    nativeAttachHalted = true;
-    clearNativeHaltRetry();
-    const attachedHandle = nativeEngine?.handle;
-    if (!attachedHandle || closed) return;
-    void attachedHandle.haltSealing().catch((cause) => {
-      getLogger('e2ee').warn('[e2ee] native engine haltSealing failed; retrying', { cause });
-      if (!closed && nativeEngine?.handle === attachedHandle) {
-        nativeHaltRetryTimer = setTimeout(() => {
-          nativeHaltRetryTimer = undefined;
-          if (!closed && opened.runtime.hasExternalUpgradeHalt()) enforceNativeHalt();
-        }, 1_000);
-        nativeHaltRetryTimer.unref?.();
+  const scheduleNativeHaltRetry = () => {
+    if (closed || nativeHaltRetryTimer !== undefined) return;
+    nativeHaltRetryTimer = setTimeout(() => {
+      nativeHaltRetryTimer = undefined;
+      if (!closed && (opened.runtime.hasExternalUpgradeHalt() || pendingHaltHandles.size > 0)) {
+        enforceNativeHalt();
       }
-    });
+    }, 1_000);
+    nativeHaltRetryTimer.unref?.();
+  };
+  const enforceNativeHalt = () => {
+    clearNativeHaltRetry();
+    if (closed) return;
+    const handles = new Set<NativeEncryptedWorkspace>(pendingHaltHandles);
+    if (nativeEngine?.handle) handles.add(nativeEngine.handle);
+    for (const handle of handles) {
+      void handle.haltSealing().then(
+        () => {
+          if (pendingHaltHandles.delete(handle)) {
+            handle.close();
+          }
+        },
+        (cause) => {
+          getLogger('e2ee').warn('[e2ee] native engine haltSealing failed; retrying', { cause });
+          scheduleNativeHaltRetry();
+        }
+      );
+    }
   };
   onNativeUpgradeHalt = enforceNativeHalt;
   /**
@@ -2515,7 +2518,6 @@ async function openWorkspaceOwned(
    */
   const attachNativeEngine = async (client: RepoClient, dataDir: string) => {
     if (closed) throw new Error('e2ee_closed');
-    nativeAttachHalted = false;
     if (opened.runtime.hasExternalUpgradeHalt()) throw new Error('e2ee_upgrade_required');
     if (nativeEngine) throw new Error('e2ee_native_engine_attached');
     const { Bytes } = await import('@lody/e2ee-core/protocol');
@@ -2573,15 +2575,24 @@ async function openWorkspaceOwned(
       onOpenPending: () => contentCatchUp.pending(),
       ...(options.machineId ? { machineId: options.machineId } : {}),
       webSocket: isNativeLoroStreamsWebSocketEnabled(process.env.LODY_LORO_STREAMS_WS_ENABLED),
-      isHalted: () => nativeAttachHalted || opened.runtime.hasExternalUpgradeHalt(),
+      isHalted: () => opened.runtime.hasExternalUpgradeHalt(),
     });
     if (closed) {
       attached.close();
       throw new Error('e2ee_closed');
     }
-    if (nativeAttachHalted || opened.runtime.hasExternalUpgradeHalt()) {
-      await attached.haltSealing();
-      attached.close();
+    if (opened.runtime.hasExternalUpgradeHalt()) {
+      pendingHaltHandles.add(attached);
+      try {
+        await attached.haltSealing();
+        pendingHaltHandles.delete(attached);
+        attached.close();
+      } catch (cause) {
+        getLogger('e2ee').warn('[e2ee] native engine haltSealing failed during attach; retrying', {
+          cause,
+        });
+        scheduleNativeHaltRetry();
+      }
       throw new Error('e2ee_upgrade_required');
     }
     nativeEngine = { handle: attached, dataDir };
@@ -2692,6 +2703,8 @@ async function openWorkspaceOwned(
     clearRefreshRetry();
     clearAuthorityCheck();
     clearNativeHaltRetry();
+    for (const handle of pendingHaltHandles) handle.close();
+    pendingHaltHandles.clear();
     contentCatchUp.close();
     removalRecorded = (async (): Promise<boolean> => {
       if (!memberRemoved && !deviceRevoked) return false;
@@ -3060,6 +3073,8 @@ async function openWorkspaceOwned(
     clearRefreshRetry();
     clearAuthorityCheck();
     clearNativeHaltRetry();
+    for (const handle of pendingHaltHandles) handle.close();
+    pendingHaltHandles.clear();
     contentCatchUp.close();
     nativeEngine?.handle.close();
     return (closeReceipt ??= (async () => {

@@ -489,18 +489,23 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
   const openFeed = Effect.fnUntraced(function* (
     name: string,
     origin: FeedOrigin,
-    expected = endpoint
+    expected = endpoint,
+    persistToHistory = true,
+    targetScope: Scope.Scope = scope
   ) {
     if (!/^ledger-feed(?:-[0-9a-f-]{36})?\.sqlite$/.test(name)) return yield* failure('storage');
     const sized = cliFeedBudget(origin);
     const feedScope = yield* Scope.make();
+    const storeLayer = persistToHistory
+      ? journalStore(name)
+      : sqliteLedgerFeedStore({ path: join(options.directory, name), mode: 'create-or-open' });
     const opened = yield* Effect.result(
       Layer.buildWithScope(
         LedgerFeed.layer({
           origin: sized.origin,
           expected,
           budget: sized.budget,
-        }).pipe(Layer.provideMerge(journalStore(name)), Layer.provideMerge(base)),
+        }).pipe(Layer.provideMerge(storeLayer), Layer.provideMerge(base)),
         feedScope
       )
     );
@@ -508,7 +513,7 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
       yield* Scope.close(feedScope, Exit.void);
       return yield* opened.failure;
     }
-    yield* Effect.addFinalizer(() => Scope.close(feedScope, Exit.void));
+    yield* Scope.addFinalizer(targetScope, Scope.close(feedScope, Exit.void));
     return Context.get(opened.success, LedgerFeed);
   });
   let compactedAt = 1;
@@ -538,72 +543,142 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
       yield* Effect.sync(() => options.onUpgradeRequired?.()).pipe(Effect.ignoreCause);
       return yield* failure('upgrade-required');
     }
-    const loadOriginalsPaged = (afterPosition: number) =>
-      sql(() => {
-        const selectBatch = db.prepare(
-          'SELECT position,record,locator FROM records WHERE position > ? ORDER BY position ASC LIMIT 128'
-        );
-        const collected: HistoryRow[] = [];
-        let cursorPos = afterPosition;
-        for (;;) {
-          const rows = selectBatch.all(cursorPos) as unknown as HistoryRow[];
-          if (rows.length === 0) break;
-          for (const row of rows) {
-            collected.push(row);
-            cursorPos = row.position;
+    const rebuildFeedChunked = Effect.fnUntraced(function* (params: {
+      readonly origin: FeedOrigin;
+      readonly startTip: { readonly length: number; readonly head: Bytes.RecordHash };
+      readonly startOffset: string;
+      readonly afterPosition: number;
+      readonly clearOriginChunks: boolean;
+      readonly isGenesisBootstrap?: boolean;
+    }) {
+      const name = `ledger-feed-${randomUUID()}.sqlite`;
+      const tempScope = yield* Scope.make();
+      return yield* Effect.gen(function* () {
+        const tempFeed = yield* openFeed(name, params.origin, params.startTip, false, tempScope);
+        let rebuildCompactedAt = params.startTip.length;
+        const needsReplay = params.isGenesisBootstrap
+          ? Boolean(lastOriginal.locator)
+          : endpoint.length > params.startTip.length && Boolean(lastOriginal.locator);
+        if (needsReplay && lastOriginal.locator) {
+          let currentOffset = params.startOffset;
+          let cursorPos = params.afterPosition;
+          const selectBatch = db.prepare(
+            'SELECT position,record,locator FROM records WHERE position > ? ORDER BY position ASC LIMIT 1000'
+          );
+          for (;;) {
+            const rawRows = yield* sql(() => selectBatch.all(cursorPos) as unknown as HistoryRow[]);
+            if (rawRows.length === 0) break;
+            let batchIdx = 0;
+            while (batchIdx < rawRows.length) {
+              const chunkRows: HistoryRow[] = [];
+              let chunkBytes = 0;
+              while (batchIdx < rawRows.length) {
+                const row = rawRows[batchIdx]!;
+                if (chunkRows.length > 0 && chunkBytes + row.record.byteLength > 8 * 1024 * 1024)
+                  break;
+                chunkRows.push(row);
+                chunkBytes += row.record.byteLength;
+                batchIdx++;
+              }
+              const chunkRecords = chunkRows.map((row) => row.record);
+              const lastChunkRow = chunkRows.at(-1)!;
+              const chunkLength = lastChunkRow.position + 1;
+              const isFinalChunk = chunkLength === endpoint.length;
+              const chunkNextOffset = isFinalChunk
+                ? lastOriginal.locator
+                : (lastChunkRow.locator ?? `rebuild:${lastChunkRow.position}`);
+              yield* tempFeed
+                .accept(
+                  {
+                    requestOffset: currentOffset,
+                    nextOffset: chunkNextOffset,
+                    records: chunkRecords,
+                    upToDate: isFinalChunk,
+                  },
+                  { length: chunkLength, head: hashRecordBytes(lastChunkRow.record) }
+                )
+                .pipe(
+                  Effect.mapError((error) => {
+                    const cause =
+                      error && typeof error === 'object' && 'cause' in error
+                        ? (error as { cause?: unknown }).cause
+                        : undefined;
+                    if (
+                      cause instanceof LedgerError &&
+                      [
+                        'native-unavailable',
+                        'upgrade-required',
+                        'unknown-version',
+                        'unknown-operation',
+                      ].includes(cause.code)
+                    ) {
+                      return error;
+                    }
+                    return failure('local-history-recovery-required');
+                  })
+                );
+              currentOffset = chunkNextOffset;
+              cursorPos = lastChunkRow.position;
+              if (!isFinalChunk && chunkLength - rebuildCompactedAt >= 64) {
+                const acceptedView = (yield* tempFeed.current()).view;
+                yield* tempFeed
+                  .rebase()
+                  .pipe(
+                    Effect.provideService(VerifiedLedger, {
+                      current: () => Effect.succeed(acceptedView),
+                      ensureCurrent: () => Effect.void,
+                      upgradeRequired: () => Effect.succeed(null),
+                      canWriteRetainedEpoch: () => Effect.succeed(false),
+                    })
+                  )
+                  .pipe(Effect.ignoreCause);
+                rebuildCompactedAt = chunkLength;
+              }
+            }
           }
         }
-        return collected;
-      });
+        const rebuiltView = (yield* tempFeed.current()).view;
+        if (
+          rebuiltView.length !== endpoint.length ||
+          !rebuiltView.head.equals(endpoint.head) ||
+          (pin && !Result.getOrThrow(hasVerifiedTip(rebuiltView, pin)))
+        ) {
+          return yield* failure('local-evidence-conflict');
+        }
+        yield* Scope.close(tempScope, Exit.void);
+        const promotedFeed = yield* openFeed(name, params.origin, endpoint, true, scope);
+        compactedAt = rebuildCompactedAt;
+        yield* sql(() => {
+          if (params.clearOriginChunks) {
+            db.prepare('DELETE FROM origin_chunks').run();
+            db.prepare('UPDATE cache SET name=?,origin=NULL WHERE id=1').run(name);
+          } else {
+            db.prepare('UPDATE cache SET name=? WHERE id=1').run(name);
+          }
+        });
+        // A retired cache is disposable. Cleanup must never undo a verified rebuild.
+        for (const suffix of /^ledger-feed(?:-[0-9a-f-]{36})?\.sqlite$/.test(String(cache.name))
+          ? ['', '-wal', '-shm']
+          : [])
+          yield* Effect.tryPromise({
+            try: () => unlink(join(options.directory, String(cache.name) + suffix)),
+            catch: () => failure('storage'),
+          }).pipe(Effect.catch(() => Effect.void));
+        return promotedFeed;
+      }).pipe(Effect.ensuring(Scope.close(tempScope, Exit.void)));
+    });
     if (options.checkpointJoin) {
       const cp = options.checkpointJoin.origin.checkpoint;
-      const suffixRows = yield* loadOriginalsPaged(cp.join.position);
-      const suffixOriginals = suffixRows.map((row) => row.record);
-      const rebuiltView =
-        suffixOriginals.length > 0
-          ? yield* extendLedgerEffect(options.checkpointJoin.view, suffixOriginals, endpoint).pipe(
-              Effect.mapError((error) =>
-                error instanceof LedgerError &&
-                ![
-                  'native-unavailable',
-                  'upgrade-required',
-                  'unknown-version',
-                  'unknown-operation',
-                ].includes(error.code)
-                  ? failure('local-history-recovery-required')
-                  : error
-              )
-            )
-          : options.checkpointJoin.view;
-      if (pin && !Result.getOrThrow(hasVerifiedTip(rebuiltView, pin)))
-        return yield* failure('local-evidence-conflict');
-      const name = `ledger-feed-${randomUUID()}.sqlite`;
-      feed = yield* openFeed(name, options.checkpointJoin.origin, {
-        length: cp.join.position + 1,
-        head: cp.join.checkpointHash,
+      feed = yield* rebuildFeedChunked({
+        origin: options.checkpointJoin.origin,
+        startTip: {
+          length: cp.join.position + 1,
+          head: cp.join.checkpointHash ?? options.checkpointJoin.view.head,
+        },
+        startOffset: cp.offset,
+        afterPosition: cp.join.position,
+        clearOriginChunks: true,
       });
-      if (suffixOriginals.length > 0 && lastOriginal.locator) {
-        yield* feed.accept(
-          {
-            requestOffset: cp.offset,
-            nextOffset: lastOriginal.locator,
-            records: suffixOriginals,
-            upToDate: true,
-          },
-          endpoint
-        );
-      }
-      yield* sql(() => {
-        db.prepare('DELETE FROM origin_chunks').run();
-        db.prepare('UPDATE cache SET name=?,origin=NULL WHERE id=1').run(name);
-      });
-      for (const suffix of /^ledger-feed(?:-[0-9a-f-]{36})?\.sqlite$/.test(String(cache.name))
-        ? ['', '-wal', '-shm']
-        : [])
-        yield* Effect.tryPromise({
-          try: () => unlink(join(options.directory, String(cache.name) + suffix)),
-          catch: () => failure('storage'),
-        }).pipe(Effect.catch(() => Effect.void));
     } else if (!genesisRecord && typeof cache.origin === 'string') {
       const retainedOrigin = yield* sql(() => loadRetainedOrigin(db, cache.origin as string));
       if (!pin || pin.length < retainedOrigin.state.length)
@@ -613,143 +688,34 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
       ).pipe(Effect.mapError(() => failure('local-history-recovery-required')));
       if (!restoredOriginView.genesis.equals(genesis))
         return yield* failure('local-evidence-conflict');
-      const name = `ledger-feed-${randomUUID()}.sqlite`;
-      const tempFeed = yield* openFeed(name, retainedOrigin, {
-        length: retainedOrigin.state.length,
-        head: restoredOriginView.head,
+      feed = yield* rebuildFeedChunked({
+        origin: retainedOrigin,
+        startTip: { length: retainedOrigin.state.length, head: restoredOriginView.head },
+        startOffset: retainedOrigin.offset,
+        afterPosition: retainedOrigin.state.length - 1,
+        clearOriginChunks: false,
       });
-      let rebuildCompactedAt = retainedOrigin.state.length;
-      if (endpoint.length > retainedOrigin.state.length && lastOriginal.locator) {
-        let currentOffset = retainedOrigin.offset;
-        let cursorPos = retainedOrigin.state.length - 1;
-        const selectBatch = db.prepare(
-          'SELECT position,record,locator FROM records WHERE position > ? ORDER BY position ASC LIMIT 1000'
-        );
-        for (;;) {
-          const rawRows = yield* sql(() => selectBatch.all(cursorPos) as unknown as HistoryRow[]);
-          if (rawRows.length === 0) break;
-          let batchIdx = 0;
-          while (batchIdx < rawRows.length) {
-            const chunkRows: HistoryRow[] = [];
-            let chunkBytes = 0;
-            while (batchIdx < rawRows.length) {
-              const row = rawRows[batchIdx]!;
-              if (chunkRows.length > 0 && chunkBytes + row.record.byteLength > 8 * 1024 * 1024)
-                break;
-              chunkRows.push(row);
-              chunkBytes += row.record.byteLength;
-              batchIdx++;
-            }
-            const chunkRecords = chunkRows.map((row) => row.record);
-            const lastChunkRow = chunkRows.at(-1)!;
-            const chunkLength = lastChunkRow.position + 1;
-            const isFinalChunk = chunkLength === endpoint.length;
-            const chunkNextOffset = isFinalChunk
-              ? lastOriginal.locator
-              : (lastChunkRow.locator ?? `rebuild:${lastChunkRow.position}`);
-            yield* tempFeed.accept(
-              {
-                requestOffset: currentOffset,
-                nextOffset: chunkNextOffset,
-                records: chunkRecords,
-                upToDate: isFinalChunk,
-              },
-              { length: chunkLength, head: hashRecordBytes(lastChunkRow.record) }
-            );
-            currentOffset = chunkNextOffset;
-            cursorPos = lastChunkRow.position;
-            if (!isFinalChunk && chunkLength - rebuildCompactedAt >= 64) {
-              const acceptedView = (yield* tempFeed.current()).view;
-              yield* tempFeed
-                .rebase()
-                .pipe(
-                  Effect.provideService(VerifiedLedger, {
-                    current: () => Effect.succeed(acceptedView),
-                    ensureCurrent: () => Effect.void,
-                    upgradeRequired: () => Effect.succeed(null),
-                    canWriteRetainedEpoch: () => Effect.succeed(false),
-                  })
-                )
-                .pipe(Effect.ignoreCause);
-              rebuildCompactedAt = chunkLength;
-            }
-          }
-        }
-      }
-      const rebuiltView = (yield* tempFeed.current()).view;
-      if (
-        rebuiltView.length !== endpoint.length ||
-        !rebuiltView.head.equals(endpoint.head) ||
-        !Result.getOrThrow(hasVerifiedTip(rebuiltView, pin))
-      ) {
-        return yield* failure('local-evidence-conflict');
-      }
-      feed = tempFeed;
-      compactedAt = rebuildCompactedAt;
-      yield* sql(() => {
-        db.prepare('UPDATE cache SET name=? WHERE id=1').run(name);
-      });
-      for (const suffix of /^ledger-feed(?:-[0-9a-f-]{36})?\.sqlite$/.test(String(cache.name))
-        ? ['', '-wal', '-shm']
-        : [])
-        yield* Effect.tryPromise({
-          try: () => unlink(join(options.directory, String(cache.name) + suffix)),
-          catch: () => failure('storage'),
-        }).pipe(Effect.catch(() => Effect.void));
     } else {
       if (!genesisRecord) return yield* failure('local-history-recovery-required');
-      const allOriginals = yield* loadOriginalsPaged(-1);
-      const view = yield* verifyLedgerEffect({
-        anchor: genesis,
-        records: allOriginals.map((row) => row.record),
-        checkpoint: endpoint,
-      }).pipe(
-        Effect.mapError((error) =>
-          error instanceof LedgerError &&
-          ![
-            'native-unavailable',
-            'upgrade-required',
-            'unknown-version',
-            'unknown-operation',
-          ].includes(error.code)
-            ? failure('local-history-recovery-required')
-            : error
-        )
-      );
-      if (pin && !Result.getOrThrow(hasVerifiedTip(view, pin)))
-        return yield* failure('local-evidence-conflict');
-      const name = `ledger-feed-${randomUUID()}.sqlite`;
-      feed = yield* openFeed(
-        name,
-        { kind: 'genesis', record: genesisRecord },
-        { length: 1, head: hashRecordBytes(genesisRecord) }
-      );
-      if (lastOriginal.locator)
-        yield* feed.accept(
-          {
-            requestOffset: '-1',
-            nextOffset: lastOriginal.locator,
-            records: allOriginals.map((row) => row.record),
-            upToDate: true,
-          },
-          endpoint
-        );
-      yield* sql(() => {
-        db.prepare('DELETE FROM origin_chunks').run();
-        db.prepare('UPDATE cache SET name=?,origin=NULL WHERE id=1').run(name);
+      feed = yield* rebuildFeedChunked({
+        origin: { kind: 'genesis', record: genesisRecord },
+        startTip: { length: 1, head: hashRecordBytes(genesisRecord) },
+        startOffset: '-1',
+        afterPosition: -1,
+        clearOriginChunks: true,
+        isGenesisBootstrap: true,
       });
-      // A retired cache is disposable. Cleanup must never undo a verified rebuild.
-      for (const suffix of /^ledger-feed(?:-[0-9a-f-]{36})?\.sqlite$/.test(String(cache.name))
-        ? ['', '-wal', '-shm']
-        : [])
-        yield* Effect.tryPromise({
-          try: () => unlink(join(options.directory, String(cache.name) + suffix)),
-          catch: () => failure('storage'),
-        }).pipe(Effect.catch(() => Effect.void));
     }
   }
+  const feedProxy: LedgerFeed['Service'] = {
+    current: () => feed.current(),
+    accept: (page, checkpoint) => feed.accept(page, checkpoint),
+    rebase: () => feed.rebase(),
+  };
   const verifiedLayer = VerifiedLedger.layer.pipe(
-    Layer.provideMerge(LedgerFeed.viewSource.pipe(Layer.provide(Layer.succeed(LedgerFeed, feed)))),
+    Layer.provideMerge(
+      LedgerFeed.viewSource.pipe(Layer.provide(Layer.succeed(LedgerFeed, feedProxy)))
+    ),
     Layer.provideMerge(Layer.succeed(LedgerPinStore, pins)),
     Layer.provideMerge(base)
   );
@@ -1168,13 +1134,182 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
           });
         })
       ),
-    rollbackUncommittedRecords: (fromLength: number) =>
+    commitVerifiedRecoveryPages: (
+      readPages: () => Iterable<{
+        startIndex: number;
+        recordsHex: readonly string[];
+        position: string;
+        nextCursor: string | null;
+        checkpoint: { length: number; headHash: string };
+      }>
+    ) =>
       serial.withPermit(
         Effect.gen(function* () {
           yield* guard();
-          yield* sql(() => {
-            db.prepare('DELETE FROM records WHERE position >= ?').run(fromLength);
-          });
+          const startState = yield* feed.current();
+          const startOrigin = yield* feed.rebase().pipe(
+            Effect.provideService(VerifiedLedger, {
+              ...verified,
+              current: () => Effect.succeed(startState.view),
+              ensureCurrent: () => Effect.void,
+            })
+          );
+          const tempName = `ledger-feed-${randomUUID()}.sqlite`;
+          const tempScope = yield* Scope.make();
+          let committed = false;
+          const cleanupTemp = () =>
+            Effect.forEach(['', '-wal', '-shm'], (suffix) =>
+              Effect.tryPromise({
+                try: () => unlink(join(options.directory, tempName + suffix)),
+                catch: () => undefined,
+              }).pipe(Effect.ignoreCause)
+            );
+          yield* Effect.gen(function* () {
+            const tempFeed = yield* openFeed(
+              tempName,
+              startOrigin,
+              { length: startState.view.length, head: startState.view.head },
+              false,
+              tempScope
+            );
+            let tempCompactedAt = startState.view.length;
+            let expectedStart = startState.view.length;
+            let currentOffset = startState.offset;
+            for (const page of readPages()) {
+              if (
+                !Number.isSafeInteger(page.startIndex) ||
+                page.startIndex < 0 ||
+                page.startIndex > expectedStart ||
+                page.recordsHex.length > E2EE_HISTORY_MAX_PAGE_RECORDS ||
+                !page.position.startsWith(
+                  `p1:${options.workspaceId}:${page.startIndex + page.recordsHex.length}:`
+                )
+              )
+                return yield* failure('invalid-input');
+              const records = yield* sql(() => page.recordsHex.map(unhex));
+              const length = page.startIndex + records.length;
+              if (
+                length > page.checkpoint.length ||
+                (page.nextCursor === null) !== (length === page.checkpoint.length)
+              )
+                return yield* failure('invalid-input');
+              const overlap = Math.max(0, Math.min(length, expectedStart) - page.startIndex);
+              if (length <= expectedStart) continue;
+              const head = hashRecordBytes(records.at(-1)!);
+              if (
+                length === page.checkpoint.length &&
+                hex(head.toBytes()) !== page.checkpoint.headHash
+              )
+                return yield* failure('local-evidence-conflict');
+              yield* tempFeed.accept(
+                {
+                  requestOffset: currentOffset,
+                  nextOffset: page.position,
+                  records: records.slice(overlap),
+                  upToDate: page.nextCursor === null,
+                },
+                { length, head }
+              );
+              expectedStart = length;
+              currentOffset = page.position;
+              if (length - tempCompactedAt >= 64) {
+                const acceptedView = (yield* tempFeed.current()).view;
+                yield* tempFeed
+                  .rebase()
+                  .pipe(
+                    Effect.provideService(VerifiedLedger, {
+                      ...verified,
+                      current: () => Effect.succeed(acceptedView),
+                      ensureCurrent: () => Effect.void,
+                    })
+                  )
+                  .pipe(Effect.ignoreCause);
+                tempCompactedAt = length;
+              }
+            }
+            const candidateFinalState = yield* tempFeed.current();
+            yield* atomicVerifyAndAdvancePin(candidateFinalState.view);
+            const finalOrigin = yield* tempFeed.rebase().pipe(
+              Effect.provideService(VerifiedLedger, {
+                ...verified,
+                current: () => Effect.succeed(candidateFinalState.view),
+                ensureCurrent: () => Effect.void,
+              })
+            );
+            yield* Scope.close(tempScope, Exit.void);
+            const oldCacheRow = yield* sql(() =>
+              db.prepare('SELECT name FROM cache WHERE id=1').get()
+            );
+            yield* sql(() => {
+              db.exec('BEGIN IMMEDIATE');
+              try {
+                let expectedPos = startState.view.length;
+                for (const page of readPages()) {
+                  const records = page.recordsHex.map(unhex);
+                  const overlap = Math.max(
+                    0,
+                    Math.min(page.startIndex + records.length, expectedPos) - page.startIndex
+                  );
+                  for (let i = overlap; i < records.length; i++) {
+                    const pos = page.startIndex + i;
+                    db.prepare('INSERT OR IGNORE INTO records(position,record) VALUES(?,?)').run(
+                      pos,
+                      records[i]!
+                    );
+                  }
+                  const endPos = page.startIndex + records.length;
+                  if (endPos > expectedPos) {
+                    db.prepare('UPDATE records SET locator=? WHERE position=?').run(
+                      page.position,
+                      endPos - 1
+                    );
+                    expectedPos = endPos;
+                  }
+                }
+                db.prepare('UPDATE cache SET name=? WHERE id=1').run(tempName);
+                db.exec('COMMIT');
+              } catch (error) {
+                db.exec('ROLLBACK');
+                throw error;
+              }
+            });
+            yield* sql(() => saveRetainedOrigin(db, finalOrigin));
+            const promotedFeed = yield* openFeed(
+              tempName,
+              finalOrigin,
+              { length: candidateFinalState.view.length, head: candidateFinalState.view.head },
+              true,
+              scope
+            );
+            feed = promotedFeed;
+            compactedAt = candidateFinalState.view.length;
+            pendingDeferredCompaction = false;
+            committed = true;
+            executionGeneration++;
+            executionAuthority.abort();
+            executionAuthority = new AbortController();
+            const updatedVerifiedView = yield* verified.current();
+            options.onVerifiedLedger?.(updatedVerifiedView, executionGeneration);
+            const oldName = oldCacheRow?.name ? String(oldCacheRow.name) : '';
+            if (oldName && oldName !== tempName) {
+              for (const suffix of /^ledger-feed(?:-[0-9a-f-]{36})?\.sqlite$/.test(oldName)
+                ? ['', '-wal', '-shm']
+                : [])
+                yield* Effect.tryPromise({
+                  try: () => unlink(join(options.directory, oldName + suffix)),
+                  catch: () => undefined,
+                }).pipe(Effect.ignoreCause);
+            }
+          }).pipe(
+            Effect.ensuring(
+              Effect.gen(function* () {
+                yield* Scope.close(tempScope, Exit.void);
+                if (!committed) {
+                  yield* cleanupTemp();
+                }
+              })
+            )
+          );
         })
       ),
     reconcilePinUpgradeStops: () =>

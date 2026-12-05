@@ -31,7 +31,6 @@ export function makeEncryptedRpcReceiver(options: {
   trace?: (event: E2eeRpcTiming) => void;
 }) {
   const pendingResponses = new Map<string, { permit: RealtimeStartPermit; frame: Uint8Array }>();
-  const pendingAcks = new Map<string, { permit: RealtimeStartPermit; ack: E2eeDispatchAck }>();
   const deliver = options.client ? makeEncryptedStreamsEnvelopeDelivery(options.client) : null;
   return Effect.fnUntraced(function* (
     envelope: { id: string; frame: string },
@@ -72,7 +71,6 @@ export function makeEncryptedRpcReceiver(options: {
     let response = prior;
     if (response) {
       pendingResponses.delete(opened.requestId);
-      pendingAcks.delete(opened.requestId);
     }
     if (!response) {
       const pending = pendingResponses.get(opened.requestId);
@@ -93,40 +91,10 @@ export function makeEncryptedRpcReceiver(options: {
         response = yield* attempt(() =>
           journal.retainResponseForPendingAck(request, sealed.success)
         );
-        pendingAcks.delete(opened.requestId);
       }
     }
     if (!response) {
-      const pendingAck = pendingAcks.get(opened.requestId);
-      if (pendingAck) {
-        if (!options.isOpen() || authorization.isCurrent?.() === false) return;
-        const retriedPersist = yield* Effect.result(
-          attempt(() =>
-            journal.retainPendingAck?.(pendingAck.permit, JSON.stringify(pendingAck.ack))
-          )
-        );
-        if (Result.isSuccess(retriedPersist)) {
-          pendingAcks.delete(opened.requestId);
-        }
-        const sealed = yield* Effect.result(
-          options.native.sealAck(options.machineId, opened, pendingAck.ack)
-        );
-        if (Result.isFailure(sealed)) return;
-        response = sealed.success;
-        const originalResponse = response;
-        pendingResponses.set(opened.requestId, {
-          permit: pendingAck.permit,
-          frame: originalResponse,
-        });
-        pendingAcks.delete(opened.requestId);
-        yield* attempt(() =>
-          journal.retainResponse(pendingAck.permit, { index: 0, frame: originalResponse })
-        );
-        pendingResponses.delete(opened.requestId);
-      }
-    }
-    if (!response) {
-      if (pendingResponses.size + pendingAcks.size >= 32) return;
+      if (pendingResponses.size >= 32 || journal.hasPendingAckCapacity?.() === false) return;
       yield* options.native.retainIncoming(options.machineId, opened);
       if (!options.isOpen() || authorization.isCurrent?.() === false) return;
       const claim = yield* attempt(() => journal.claim(request));
@@ -136,19 +104,14 @@ export function makeEncryptedRpcReceiver(options: {
         try: () => options.offer(opened.args),
         catch: (cause) => cause,
       });
-      pendingAcks.set(opened.requestId, { permit: claim.permit, ack });
-      const persistedAck = yield* Effect.result(
+      yield* Effect.result(
         attempt(() => journal.retainPendingAck?.(claim.permit, JSON.stringify(ack)))
       );
-      if (Result.isSuccess(persistedAck)) {
-        pendingAcks.delete(opened.requestId);
-      }
       const sealed = yield* Effect.result(options.native.sealAck(options.machineId, opened, ack));
       if (Result.isFailure(sealed)) return;
       response = sealed.success;
       const originalResponse = response;
       pendingResponses.set(opened.requestId, { permit: claim.permit, frame: originalResponse });
-      pendingAcks.delete(opened.requestId);
       yield* attempt(() =>
         journal.retainResponse(claim.permit, { index: 0, frame: originalResponse })
       );

@@ -5935,6 +5935,9 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
           const { attachNativeEncryptedWorkspace } = yield* Effect.promise(
             () => import('@lody/shared/node/native-encrypted-workspace')
           );
+          const { isNativeNamespaceReceiveHalted, onNativeNamespaceReceiveHalt } =
+            yield* Effect.promise(() => import('@lody/shared/node/native-repo'));
+          let receiveHaltCallbacks = 0;
           let holdSealingCalls = 0;
           let removeRemoteCalls = 0;
           let lastSnapshotEnabled: boolean | undefined;
@@ -6009,19 +6012,34 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
           );
           expect(lastSnapshotEnabled).toBe(true);
           expect(configureRemoteCalls).toBe(1);
+          const unsubReceiveHalt = onNativeNamespaceReceiveHalt(
+            fakeNativeClient as never,
+            'workspace',
+            () => {
+              receiveHaltCallbacks++;
+            }
+          );
           const refreshFlight = attachedNative.refresh();
           yield* Effect.promise(() => attachedNative.haltSealing());
+          unsubReceiveHalt();
           expect(holdSealingCalls).toBeGreaterThanOrEqual(1);
           expect(removeRemoteCalls).toBe(0);
-          expect(lastSnapshotEnabled).toBe(false);
+          expect(lastSnapshotEnabled).toBe(true);
+          expect(receiveHaltCallbacks).toBeGreaterThanOrEqual(1);
+          expect(isNativeNamespaceReceiveHalted(fakeNativeClient as never, 'workspace')).toBe(true);
+          expect(isNativeNamespaceReceiveHalted(fakeNativeClient as never, 'other-workspace')).toBe(
+            false
+          );
           yield* Effect.promise(() =>
             expect(registeredGetToken!({})).rejects.toThrow('native_content_token_unavailable')
           );
           inFlightSync.resolve({ mayWrite: true });
           yield* Effect.promise(() => refreshFlight);
-          expect(lastSnapshotEnabled).toBe(false);
+          expect(isNativeNamespaceReceiveHalted(fakeNativeClient as never, 'workspace')).toBe(true);
           yield* Effect.promise(() => attachedNative.refresh());
-          expect(lastSnapshotEnabled).toBe(true);
+          expect(isNativeNamespaceReceiveHalted(fakeNativeClient as never, 'workspace')).toBe(
+            false
+          );
           const recoveredToken = yield* Effect.promise(() => registeredGetToken!({}));
           expect(recoveredToken.token).toBe('tok-1');
           attachedNative.close();
@@ -6109,6 +6127,10 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
           yield* Effect.promise(() =>
             expect(raceNative.haltSealing()).rejects.toThrow('hold_sealing_failed')
           );
+          externalAttachHalted = false;
+          tokenGate = null;
+          yield* Effect.promise(() => raceNative.refresh());
+          expect(staleConfigureRemoteCalls).toBe(1);
           raceNative.close();
 
           let crossConnOffers = 0;
@@ -6197,56 +6219,67 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
           let transientOffers = 0;
           let transientDelivered = 0;
           let transientSaved: Uint8Array | null = null;
+          let transientMemAck: string | null = null;
           let transientClaimed = false;
-          const transientRpcReceiver = makeEncryptedRpcReceiver({
-            workspaceId: 'workspace',
-            genesis: fx.genesisHex,
-            machineId: prepared.deviceId,
-            native: {
-              openDispatch: () =>
-                Effect.succeed({
-                  requestId: 'req-transient-persist',
-                  requesterDevice: hex(fx.owner.publicKey.toBytes()),
-                  expiresAt: Date.now() + 60_000,
-                  frame: new Uint8Array([1]),
-                  args: { userTurnId: 'turn-transient' },
-                }),
-              retainIncoming: () => Effect.void,
-              sealAck: () =>
-                transientSealOk
-                  ? Effect.succeed(new Uint8Array([7]))
-                  : Effect.fail(new Error('e2ee_upgrade_required')),
-              responseStream: () => 'resp',
-            } as never,
-            journal: () =>
-              ({
-                receive: () => undefined,
-                readResponse: () => transientSaved,
-                readPendingAck: () => null,
-                claim: () => {
-                  if (transientClaimed) return { state: 'existing' };
-                  transientClaimed = true;
-                  return { state: 'claimed', permit: {} };
-                },
-                retainPendingAck: () => {
-                  if (transientPersistFailures > 0) {
-                    transientPersistFailures--;
-                    throw new Error('sqlite_busy');
-                  }
-                },
-                retainResponse: (_permit: unknown, entry: { frame: Uint8Array }) => {
-                  transientSaved = entry.frame;
-                  return entry.frame;
-                },
-              }) as never,
-            authorize: () => Effect.succeed({ _tag: 'Authorized' as const, isCurrent: () => true }),
-            isOpen: () => true,
-            offer: async () => {
-              transientOffers++;
-              return { accepted: true } as never;
+          const sharedTransientJournal = {
+            receive: () => undefined,
+            readResponse: () => transientSaved,
+            readPendingAck: () => transientMemAck,
+            hasPendingAckCapacity: () => true,
+            claim: () => {
+              if (transientClaimed) return { state: 'existing' };
+              transientClaimed = true;
+              return { state: 'claimed', permit: {} };
             },
-          });
-          yield* transientRpcReceiver(
+            retainPendingAck: (_permit: unknown, ackJson: string) => {
+              transientMemAck = ackJson;
+              if (transientPersistFailures > 0) {
+                transientPersistFailures--;
+                throw new Error('sqlite_busy');
+              }
+            },
+            retainResponseForPendingAck: (_req: unknown, frame: Uint8Array) => {
+              transientSaved = frame;
+              transientMemAck = null;
+              return frame;
+            },
+            retainResponse: (_permit: unknown, entry: { frame: Uint8Array }) => {
+              transientSaved = entry.frame;
+              transientMemAck = null;
+              return entry.frame;
+            },
+          };
+          const makeTransientReceiver = () =>
+            makeEncryptedRpcReceiver({
+              workspaceId: 'workspace',
+              genesis: fx.genesisHex,
+              machineId: prepared.deviceId,
+              native: {
+                openDispatch: () =>
+                  Effect.succeed({
+                    requestId: 'req-transient-persist',
+                    requesterDevice: hex(fx.owner.publicKey.toBytes()),
+                    expiresAt: Date.now() + 60_000,
+                    frame: new Uint8Array([1]),
+                    args: { userTurnId: 'turn-transient' },
+                  }),
+                retainIncoming: () => Effect.void,
+                sealAck: () =>
+                  transientSealOk
+                    ? Effect.succeed(new Uint8Array([7]))
+                    : Effect.fail(new Error('e2ee_upgrade_required')),
+                responseStream: () => 'resp',
+              } as never,
+              journal: () => sharedTransientJournal as never,
+              authorize: () =>
+                Effect.succeed({ _tag: 'Authorized' as const, isCurrent: () => true }),
+              isOpen: () => true,
+              offer: async () => {
+                transientOffers++;
+                return { accepted: true } as never;
+              },
+            });
+          yield* makeTransientReceiver()(
             { id: 'req-transient-persist', frame: '01' },
             {
               deliver: async () => {
@@ -6257,7 +6290,7 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
           expect(transientOffers).toBe(1);
           expect(transientDelivered).toBe(0);
           transientSealOk = true;
-          yield* transientRpcReceiver(
+          yield* makeTransientReceiver()(
             { id: 'req-transient-persist', frame: '01' },
             {
               deliver: async () => {
@@ -6392,6 +6425,12 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
             .get() as { count: number };
           pinCheckDb.close();
           expect(pinBeforeRecovery.count).toBe(131);
+          const historyCheckDb = new DatabaseSync(join(runtimeDirForBoth, 'history.sqlite'));
+          const historyMaxBeforeRecovery = historyCheckDb
+            .prepare('SELECT MAX(position) AS maxPos FROM records')
+            .get() as { maxPos: number };
+          historyCheckDb.close();
+          expect(historyMaxBeforeRecovery.maxPos).toBe(130);
           let injectedConcurrentStop = false;
           yield* Effect.promise(() =>
             expect(

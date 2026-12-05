@@ -182,6 +182,48 @@ export const nativeLocalImportOptions = (client: RepoClient, namespace: string) 
  * encrypted content remote). A plaintext namespace has none, and its reads are local.
  */
 const namespaceRemote = new WeakMap<RepoClient, Map<string, string>>();
+const namespaceReceiveHalted = new WeakMap<RepoClient, Map<string, boolean>>();
+const namespaceReceiveHaltListeners = new WeakMap<RepoClient, Map<string, Set<() => void>>>();
+export function isNativeNamespaceReceiveHalted(client: RepoClient, namespace: string): boolean {
+  return namespaceReceiveHalted.get(client)?.get(namespace) === true;
+}
+export function setNativeNamespaceReceiveHalted(
+  client: RepoClient,
+  namespace: string,
+  halted: boolean
+): void {
+  let byNamespace = namespaceReceiveHalted.get(client);
+  if (!byNamespace) namespaceReceiveHalted.set(client, (byNamespace = new Map()));
+  if (halted) {
+    byNamespace.set(namespace, true);
+    const listeners = namespaceReceiveHaltListeners.get(client)?.get(namespace);
+    if (listeners) {
+      for (const listener of [...listeners]) {
+        try {
+          listener();
+        } catch {
+          undefined;
+        }
+      }
+    }
+  } else {
+    byNamespace.delete(namespace);
+  }
+}
+export function onNativeNamespaceReceiveHalt(
+  client: RepoClient,
+  namespace: string,
+  listener: () => void
+): () => void {
+  let byNamespace = namespaceReceiveHaltListeners.get(client);
+  if (!byNamespace) namespaceReceiveHaltListeners.set(client, (byNamespace = new Map()));
+  let listeners = byNamespace.get(namespace);
+  if (!listeners) byNamespace.set(namespace, (listeners = new Set()));
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
 const coldSynced = new WeakMap<RepoClient, Set<string>>();
 export function setNativeNamespaceRemote(
   client: RepoClient,
