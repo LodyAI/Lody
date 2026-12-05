@@ -126,6 +126,7 @@ describe('CodeCollabV2Service text RPC boundary', () => {
         await git('init', `--object-format=${objectFormat}`, '-b', 'main');
         await git('config', 'user.name', 'Test');
         await git('config', 'user.email', 'test@example.com');
+        await git('config', 'core.autocrlf', 'false');
         const oldText = '\uFEFF旧版本\r\n🙂\r\n';
         const newText = '\uFEFF新版本\r\n🙂\r\n';
         await writeFile(path.join(workspaceRoot, 'a.txt'), oldText);

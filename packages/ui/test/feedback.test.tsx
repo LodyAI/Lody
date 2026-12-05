@@ -1,5 +1,5 @@
 import { Skeleton } from '../src/feedback/skeleton';
-import { Spinner } from '../src/feedback/spinner';
+import { Spinner, SpinnerLabelContext } from '../src/feedback/spinner';
 
 import * as stylex from '@stylexjs/stylex';
 import { createRef } from 'react';
@@ -186,6 +186,16 @@ describe('Toast', () => {
 });
 
 describe('Spinner', () => {
+  test('host translation updates defaults without overriding explicit or decorative labels', async () => {
+    const view = (label: string) => <SpinnerLabelContext value={label}><Spinner /><Spinner label="Saving" /><Spinner label={null} /></SpinnerLabelContext>;
+    mounted = await mount(view('Loading...'));
+    await step(() => mounted!.root.render(view('加载中...')));
+    const glyphs = mounted.container.querySelectorAll('svg');
+    expect(glyphs[0]?.getAttribute('aria-label')).toBe('加载中...');
+    expect(glyphs[1]?.getAttribute('aria-label')).toBe('Saving');
+    expect(glyphs[2]?.getAttribute('aria-hidden')).toBe('true');
+    expect(glyphs[2]?.hasAttribute('aria-label')).toBe(false);
+  });
   test('a changing diameter sizes the same turning box and leaves SVG attributes on the glyph', async () => {
     const errors: unknown[][] = [];
     const errorLog = vi.spyOn(console, 'error').mockImplementation((...args) => errors.push(args));

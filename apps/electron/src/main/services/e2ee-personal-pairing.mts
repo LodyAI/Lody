@@ -8,6 +8,7 @@ import {
   encodePersonalInvitation,
   decodePersonalInvitation,
   personalInvitationPin as invitationPin,
+  verifyDevicePossession,
   type PersonalPairingOffer,
   type PersonalPairingRequest
 } from '@lody/e2ee-client/pairing'
@@ -22,15 +23,18 @@ import {
   Bytes,
   hashRecordBytes,
   decodeRecord,
-  recordSigningBytes,
-  verifySignature,
+  evidenceKeyBundle,
+  possessionDigestOf,
+  verifyDeviceEvidence,
   prepareDeviceAdmission,
+  checkLedgerCommand,
   prepareLedgerCommand,
   signLedgerRecord,
   signLedgerSnapshot,
   signDeviceCredentialBinding,
   verifyDeviceCredentialBinding,
   verifyLedgerEffect,
+  type DeviceKeySigner,
   type DeviceSigner,
   type LedgerView
 } from '@lody/e2ee-core/protocol'
@@ -67,10 +71,9 @@ interface PersonalJoinOrigin {
   invitationHex?: string
   historyPages?: E2eeWorkspaceHistoryPage[]
 }
+/** One workspace's account-pairing identity: `possess/v3` evidence naming its key bundle. */
 export interface AccountIdentity {
-  signingPublicKey: Uint8Array
-  encryptionPublicKey: Uint8Array
-  possessionProof: Uint8Array
+  possessionEvidence: Uint8Array
   credentialHash: Uint8Array
 }
 interface PersonalJoins {
@@ -79,7 +82,10 @@ interface PersonalJoins {
     genesisRecordHex: string
     membershipId: string
   }): Effect.Effect<
-    { device: DeviceSigner & { enc: Bytes.EncryptionPublicKey }; credentialHash: string },
+    {
+      device: DeviceSigner & { enc: Bytes.EncryptionPublicKey; ledgerSigner: DeviceKeySigner }
+      credentialHash: string
+    },
     unknown
   >
   accountIdentity(pin: {
@@ -128,6 +134,8 @@ interface PersonalPairing {
       pairingSessionId: string
       requestId: string
       recordHex: string
+      /** The request's exact possession evidence, submitted with the admission. */
+      evidenceHex: string
       credentialHash: string
     },
     unknown
@@ -136,10 +144,8 @@ interface PersonalPairing {
   /** Account-wide pairing: sign one personal admission for an authenticated request
    * row. No journaling here; the account journal retains the original first. */
   signAccount(row: {
-    signingPublicKey: Uint8Array
-    encryptionPublicKey: Uint8Array
-    possessionProof: Uint8Array
-  }): Effect.Effect<{ requestId: string; record: Uint8Array }, unknown>
+    possessionEvidence: Uint8Array
+  }): Effect.Effect<{ requestId: string; record: Uint8Array; evidence: Uint8Array }, unknown>
   /** The snapshot invitation for an admission this device signed, once it is in the
    * verified ledger; `null` for a Member signer, which cannot endorse a snapshot. */
   accountInvitation(record: Uint8Array): Effect.Effect<Uint8Array | null, unknown>
@@ -256,12 +262,12 @@ export function makeDesktopPersonalJoins(input: {
       : custody.createDevice(genesis)
     const credential =
       row.request_hex || row.retiredRequest
-        ? yield* custody.deviceCredential(genesis, device.publicKey).pipe(
+        ? yield* custody.deviceCredential(genesis, device.deviceId).pipe(
             Effect.map((value) => ({
               credentialHash: createHash('sha256').update(raw(value)).digest('hex')
             }))
           )
-        : yield* custody.prepareDeviceCredential(genesis, device.publicKey)
+        : yield* custody.prepareDeviceCredential(genesis, device.deviceId)
     if (
       row.retiredRequest &&
       (hex(device.publicKey.toBytes()) !== row.retiredRequest.signingPublicKey ||
@@ -273,9 +279,8 @@ export function makeDesktopPersonalJoins(input: {
       const admission = yield* prepareDeviceAdmission({
         genesis,
         membershipId: Result.getOrThrow(Bytes.membershipId(raw(pin.membershipId))),
-        encryptionPublicKey: device.enc,
         kind: 'personal',
-        signer: device
+        signer: device.ledgerSigner
       })
       const bound = yield* signDeviceCredentialBinding({
         genesis,
@@ -286,10 +291,11 @@ export function makeDesktopPersonalJoins(input: {
       })
       const request: PersonalPairingRequest = {
         ...pin,
+        deviceId: hex(device.deviceId),
         signingPublicKey: hex(device.publicKey.toBytes()),
         encryptionPublicKey: hex(device.enc.toBytes()),
         credentialHash: credential.credentialHash,
-        possessionSignature: hex(admission.possessionSignature.toBytes()),
+        possessionEvidence: hex(admission.evidence),
         bindingSignature: hex(bound.toBytes()),
         protection: 'os-keystore'
       }
@@ -305,6 +311,7 @@ export function makeDesktopPersonalJoins(input: {
     const original = yield* sql(() => rowFor(pin.workspaceId)!.request_hex!)
     const request = yield* sql(() => decodeRequest(original))
     if (
+      request.deviceId !== hex(device.deviceId) ||
       request.signingPublicKey !== hex(device.publicKey.toBytes()) ||
       request.encryptionPublicKey !== hex(device.enc.toBytes()) ||
       request.credentialHash !== credential.credentialHash
@@ -343,18 +350,15 @@ export function makeDesktopPersonalJoins(input: {
     if (hex(hashRecordBytes(originalGenesis).toBytes()) !== pin.genesisHash)
       return yield* Effect.fail(fail('invalid-input'))
     const device = yield* custody.createDevice(genesis)
-    const credential = yield* custody.prepareDeviceCredential(genesis, device.publicKey)
+    const credential = yield* custody.prepareDeviceCredential(genesis, device.deviceId)
     const admission = yield* prepareDeviceAdmission({
       genesis,
       membershipId: Result.getOrThrow(Bytes.membershipId(raw(pin.membershipId))),
-      encryptionPublicKey: device.enc,
       kind: 'personal',
-      signer: device
+      signer: device.ledgerSigner
     })
     return {
-      signingPublicKey: device.publicKey.toBytes(),
-      encryptionPublicKey: device.enc.toBytes(),
-      possessionProof: admission.possessionSignature.toBytes(),
+      possessionEvidence: admission.evidence,
       credentialHash: raw(credential.credentialHash)
     }
   })
@@ -369,7 +373,7 @@ export function makeDesktopPersonalJoins(input: {
     // A retry after a pending restore reuses this device: core's journal is bound to it.
     const retained = yield* Effect.result(custody.openDevice(genesis))
     if (Result.isSuccess(retained)) {
-      const credential = yield* custody.deviceCredential(genesis, retained.success.publicKey)
+      const credential = yield* custody.deviceCredential(genesis, retained.success.deviceId)
       return {
         device: retained.success,
         credentialHash: createHash('sha256').update(raw(credential)).digest('hex')
@@ -409,7 +413,7 @@ export function makeDesktopPersonalJoins(input: {
         return yield* Effect.fail(fail('invalid-ledger'))
       const credential = yield* custody.deviceCredential(
         Result.getOrThrow(Bytes.genesisHash(raw(pin.genesisHash))),
-        device.publicKey
+        device.deviceId
       )
       if (createHash('sha256').update(raw(credential)).digest('hex') !== request.credentialHash)
         return yield* Effect.fail(fail('corrupt'))
@@ -443,7 +447,7 @@ export function makeDesktopPersonalJoins(input: {
       hex(device.enc.toBytes()) !== request.encryptionPublicKey
     )
       return yield* Effect.fail(fail('invalid-ledger'))
-    const credential = yield* custody.deviceCredential(checked.pin.genesis, device.publicKey)
+    const credential = yield* custody.deviceCredential(checked.pin.genesis, device.deviceId)
     if (createHash('sha256').update(raw(credential)).digest('hex') !== request.credentialHash)
       return yield* Effect.fail(fail('corrupt'))
     return {
@@ -585,11 +589,29 @@ export function makeDesktopPersonalPairing(input: {
   workspaceId: string
   genesis: Bytes.GenesisHash
   genesisRecord: Uint8Array
+  /** Ed25519 transport signer: snapshot endorsements and the offer endorser key. */
   signer: DeviceSigner
+  /** Post-quantum signer of admission records. */
+  ledgerSigner: DeviceKeySigner
   current: () => Effect.Effect<LedgerView, unknown>
   offset: () => Effect.Effect<string, unknown>
 }): PersonalPairing {
   const { db } = input
+  const selfDeviceId = Result.getOrThrow(Bytes.deviceId(input.ledgerSigner.deviceId))
+  /** The request's possess/v3 evidence, verified for admission into `membershipId`. */
+  const requestPossession = (request: PersonalPairingRequest, membershipId: Bytes.MembershipId) =>
+    Result.mapError(
+      verifyDevicePossession({
+        genesis: input.genesis,
+        membershipId,
+        kind: 'personal',
+        evidence: raw(request.possessionEvidence),
+        deviceId: raw(request.deviceId),
+        transportPublicKey: raw(request.signingPublicKey),
+        encryptionPublicKey: raw(request.encryptionPublicKey)
+      }),
+      () => fail('invalid-input')
+    )
   db.exec(
     'CREATE TABLE IF NOT EXISTS personal_pairing(session TEXT PRIMARY KEY,pin TEXT NOT NULL,request_hex TEXT,request_id TEXT,record BLOB,invitation_hex TEXT,retired INTEGER NOT NULL DEFAULT 0 CHECK(retired IN(0,1)),completed INTEGER NOT NULL DEFAULT 0 CHECK(completed IN(0,1)))'
   )
@@ -635,17 +657,7 @@ export function makeDesktopPersonalPairing(input: {
     if (!row.record && !row.request_id) return 'unsigned'
     if (!row.record || !row.request_id) throw fail('corrupt')
     const signed = Result.getOrThrow(decodeRecord(row.record))
-    if (
-      signed.body.type !== 'ordinary' ||
-      !signed.body.signer.equals(input.signer.publicKey) ||
-      Result.isFailure(
-        verifySignature(
-          signed.body.signer.toBytes(),
-          recordSigningBytes(signed.bodyBytes),
-          signed.signature.toBytes()
-        )
-      )
-    )
+    if (signed.body.type !== 'ordinary' || !signed.body.signer.equals(selfDeviceId))
       throw fail('corrupt')
     const originalHash = hashRecordBytes(row.record)
     const originals = db.prepare('SELECT record FROM records WHERE position < ?').all(view.length)
@@ -742,24 +754,24 @@ export function makeDesktopPersonalPairing(input: {
         raw(request.bindingSignature)
       )
     )
+    const possession = yield* Effect.fromResult(
+      requestPossession(request, yield* sql(() => manager(view)))
+    )
     const admitted = view.inspectState().devices.get(request.signingPublicKey)
     if (admitted) {
       if (
         admitted.kind !== 'personal' ||
         hex(admitted.membershipId.toBytes()) !== request.membershipId ||
-        hex(admitted.encryptionPublicKey.toBytes()) !== request.encryptionPublicKey
+        hex(admitted.deviceId.toBytes()) !== request.deviceId
       )
         return yield* Effect.fail(fail('conflict'))
     } else {
       yield* Effect.fromResult(
-        prepareLedgerCommand(view, input.signer.publicKey, {
+        checkLedgerCommand(view, selfDeviceId, {
           _tag: 'AdmitDevice',
           kind: 'personal',
-          signingPublicKey,
-          encryptionPublicKey: Result.getOrThrow(
-            Bytes.encryptionPublicKey(raw(request.encryptionPublicKey))
-          ),
-          possessionSignature: Result.getOrThrow(Bytes.signature(raw(request.possessionSignature)))
+          keyBundle: possession.keyBundle,
+          possessionDigest: possession.possessionDigest
         })
       )
     }
@@ -813,18 +825,18 @@ export function makeDesktopPersonalPairing(input: {
       )
     )
     if (!row.record) {
+      const possession = yield* Effect.fromResult(
+        requestPossession(request, yield* sql(() => manager(view)))
+      )
       const proposal = yield* Effect.fromResult(
-        prepareLedgerCommand(view, input.signer.publicKey, {
+        prepareLedgerCommand(view, selfDeviceId, {
           _tag: 'AdmitDevice',
           kind: 'personal',
-          signingPublicKey,
-          encryptionPublicKey: Result.getOrThrow(
-            Bytes.encryptionPublicKey(raw(request.encryptionPublicKey))
-          ),
-          possessionSignature: Result.getOrThrow(Bytes.signature(raw(request.possessionSignature)))
+          keyBundle: possession.keyBundle,
+          possessionDigest: possession.possessionDigest
         })
       )
-      const record = yield* signLedgerRecord(proposal, input.signer)
+      const record = yield* signLedgerRecord(proposal, input.ledgerSigner)
       yield* sql(() =>
         db
           .prepare(
@@ -841,6 +853,7 @@ export function makeDesktopPersonalPairing(input: {
       pairingSessionId: request.pairingSessionId,
       requestId: original.request_id,
       recordHex: hex(original.record),
+      evidenceHex: request.possessionEvidence,
       credentialHash: request.credentialHash
     }
   })
@@ -857,7 +870,7 @@ export function makeDesktopPersonalPairing(input: {
         !admitted ||
         admitted.kind !== 'personal' ||
         hex(admitted.membershipId.toBytes()) !== request.membershipId ||
-        hex(admitted.encryptionPublicKey.toBytes()) !== request.encryptionPublicKey ||
+        hex(admitted.deviceId.toBytes()) !== request.deviceId ||
         !originals.some(
           (r) => r.record instanceof Uint8Array && Buffer.from(r.record).equals(row.record!)
         )
@@ -895,26 +908,31 @@ export function makeDesktopPersonalPairing(input: {
     }
     return { invitationHex: yield* sql(() => rowFor(pairingSessionId)!.invitation_hex!) }
   })
-  const signAccount = Effect.fnUntraced(function* (row: {
-    signingPublicKey: Uint8Array
-    encryptionPublicKey: Uint8Array
-    possessionProof: Uint8Array
-  }) {
+  const signAccount = Effect.fnUntraced(function* (row: { possessionEvidence: Uint8Array }) {
     const view = yield* input.current()
-    yield* sql(() => manager(view))
-    const proposal = yield* Effect.fromResult(
-      prepareLedgerCommand(view, input.signer.publicKey, {
-        _tag: 'AdmitDevice',
+    const membershipId = yield* sql(() => manager(view))
+    const evidence = new Uint8Array(row.possessionEvidence)
+    const keyBundle = yield* Effect.fromResult(evidenceKeyBundle(evidence))
+    const possessionDigest = possessionDigestOf(evidence)
+    yield* Effect.fromResult(
+      verifyDeviceEvidence(evidence, {
+        genesis: input.genesis,
+        targetMembershipId: membershipId,
         kind: 'personal',
-        signingPublicKey: yield* Effect.fromResult(Bytes.signingPublicKey(row.signingPublicKey)),
-        encryptionPublicKey: yield* Effect.fromResult(
-          Bytes.encryptionPublicKey(row.encryptionPublicKey)
-        ),
-        possessionSignature: yield* Effect.fromResult(Bytes.signature(row.possessionProof))
+        keyBundle,
+        possessionDigest
       })
     )
-    const record = yield* signLedgerRecord(proposal, input.signer)
-    return { requestId: `account-device-${randomUUID()}`, record }
+    const proposal = yield* Effect.fromResult(
+      prepareLedgerCommand(view, selfDeviceId, {
+        _tag: 'AdmitDevice',
+        kind: 'personal',
+        keyBundle,
+        possessionDigest
+      })
+    )
+    const record = yield* signLedgerRecord(proposal, input.ledgerSigner)
+    return { requestId: `account-device-${randomUUID()}`, record, evidence }
   })
   const accountInvitation = Effect.fnUntraced(function* (record: Uint8Array) {
     const view = yield* input.current()
@@ -923,10 +941,10 @@ export function makeDesktopPersonalPairing(input: {
       signed.body.type !== 'ordinary' ||
       signed.body.operation.type !== 'admitDevice' ||
       signed.body.operation.kind !== 'personal' ||
-      !signed.body.signer.equals(input.signer.publicKey)
+      !signed.body.signer.equals(selfDeviceId)
     )
       return yield* Effect.fail(fail('invalid-input'))
-    const target = hex(signed.body.operation.signingPublicKey.toBytes())
+    const target = hex(signed.body.operation.keyBundle.transportPublicKey)
     yield* sql(() => {
       const membershipId = manager(view)
       const admitted = view.inspectState().devices.get(target)

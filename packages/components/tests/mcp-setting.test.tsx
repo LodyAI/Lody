@@ -16,6 +16,7 @@ import type { WorkspaceRuntime } from '../src/atoms/runtime';
 import { localProbeResultAtom } from '../src/atoms/local-probe';
 import { Tooltip } from '@lody/ui/tooltip';
 import { McpSetting } from '../src/components/settings/mcp-setting';
+import { SettingsPaneHeaderProvider } from '../src/components/settings/settings-page-header';
 import { deriveMcpLocalState, liveMachineState } from '../src/components/settings/mcp-row-state';
 import { userAtom } from '../src/atoms';
 import { initI18n } from '../src/i18n';
@@ -714,4 +715,101 @@ it('trusts what this window saw over an older observation from the machine', () 
   expect(deriveMcpLocalState({ probe: { status: 'error' }, authentication: signedIn })).toEqual({
     kind: 'failed',
   });
+});
+
+it('centres the wide add picker on the settings window instead of the right pane', async () => {
+  await initI18n('en');
+  catalog.servers = [
+    {
+      id: 'srv-1' as McpServerId,
+      name: 'Files',
+      transport: 'stdio',
+      connection: { transport: 'stdio', command: 'synthetic' },
+      createdAt: 1,
+      updatedAt: 1,
+    },
+  ];
+  const store = createStore();
+  store.set(userAtom, { id: 'owner', email: 'owner@example.test', name: 'Owner' });
+  store.set(localProbeResultAtom, { ok: true, machineId: 'local' });
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+  );
+  const pane = document.createElement('div');
+  pane.getBoundingClientRect = () => new DOMRect(410, 45, 860, 810);
+  document.body.append(pane);
+  const actions = document.createElement('div');
+  const container = document.createElement('div');
+  pane.append(actions, container);
+  const root = createRoot(container);
+  try {
+    await act(async () =>
+      root.render(
+        <Provider store={store}>
+          <Tooltip.Provider>
+            <SettingsPaneHeaderProvider value={{ actions, lead: null, pane }}>
+              <McpSetting />
+            </SettingsPaneHeaderProvider>
+          </Tooltip.Provider>
+        </Provider>
+      )
+    );
+
+    const addServer = [...actions.querySelectorAll('button')].find(
+      (button) => button.textContent === 'Add server'
+    );
+    if (!addServer) throw new Error('Missing Add server button');
+    await act(async () => addServer.click());
+
+    const pickerDialog = document.querySelector<HTMLElement>('[role="dialog"]');
+    if (!pickerDialog) throw new Error('Missing add dialog');
+    expect(pickerDialog.style.width).toBe('860px');
+    expect(pickerDialog.getAttribute('style') ?? '').not.toContain('inset-inline-start');
+
+    const customTab = [...pickerDialog.querySelectorAll<HTMLElement>('[role="tab"]')].find(
+      (tab) => tab.textContent === 'Custom'
+    );
+    if (!customTab) throw new Error('Missing Custom tab');
+    await act(async () => customTab.click());
+    expect(pickerDialog.style.width).toBe('860px');
+    expect(pickerDialog.getAttribute('style') ?? '').not.toContain('inset-inline-start');
+
+    const integrationsTab = [...pickerDialog.querySelectorAll<HTMLElement>('[role="tab"]')].find(
+      (tab) => tab.textContent === 'Integrations'
+    );
+    if (!integrationsTab) throw new Error('Missing Integrations tab');
+    await act(async () => integrationsTab.click());
+
+    const linearCard = pickerDialog.querySelector('[data-testid="mcp-official-linear"]');
+    const addOfficial = [...(linearCard?.querySelectorAll('button') ?? [])].find(
+      (button) => button.textContent === 'Add'
+    );
+    if (!addOfficial) throw new Error('Missing Linear Add button');
+    await act(async () => addOfficial.click());
+    expect(pickerDialog.style.width).toBe('620px');
+    expect(pickerDialog.getAttribute('style') ?? '').toContain(', 840px, ');
+
+    const closeButton = pickerDialog.querySelector<HTMLButtonElement>('button[aria-label="Close"]');
+    if (!closeButton) throw new Error('Missing Close button');
+    await act(async () => closeButton.click());
+
+    const editRow = [...container.querySelectorAll('button')].find((button) =>
+      button.textContent?.includes('Files')
+    );
+    if (!editRow) throw new Error('Missing Files edit row');
+    await act(async () => editRow.click());
+    const editDialog = document.querySelector<HTMLElement>('[role="dialog"]');
+    if (!editDialog) throw new Error('Missing edit dialog');
+    expect(editDialog.style.width).toBe('620px');
+    expect(editDialog.getAttribute('style') ?? '').toContain(', 840px, ');
+  } finally {
+    await act(async () => root.unmount());
+    pane.remove();
+    vi.unstubAllGlobals();
+  }
 });

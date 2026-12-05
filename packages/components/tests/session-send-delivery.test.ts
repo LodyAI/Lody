@@ -20,6 +20,7 @@ import {
   type SessionSendRuntime,
 } from '../src/lib/session-send-delivery';
 import { SessionInputNotSentError } from '../src/lib/session-accepted-inputs';
+import { createEncryptedDispatchLegacy } from '../src/providers/encrypted-dispatch-legacy';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -246,6 +247,51 @@ describe('deliverUserTurn force-interrupt delivery', () => {
       expect(onGuideOutcome).toHaveBeenLastCalledWith(sessionId, 'user-guide', activeTurnId, false);
     }
   );
+});
+
+describe('a host halted after upgrade-required asks to update Lody instead of a generic send error', () => {
+  it.each([
+    ['portable host', Object.assign(new Error('PersonalHostError'), { code: 'upgrade-required' })],
+    [
+      'desktop host',
+      new Error(
+        "Error invoking remote method 'e2ee.prepareDispatch': Error: e2ee_upgrade-required"
+      ),
+    ],
+  ])('%s', async (_host, halt) => {
+    vi.spyOn(i18next, 't').mockImplementation((key) => String(key));
+    const dispatcher = createEncryptedDispatchLegacy({
+      workspaceId: 'workspace-halted',
+      prepare: async () => {
+        throw halt;
+      },
+      accept: async () => ({}) as never,
+      client: async () => {
+        throw new Error('no Streams client is needed');
+      },
+    });
+    try {
+      const runtime = {
+        ...makeRuntime(null),
+        prepareEncryptedDispatch: dispatcher.prepare,
+      } as unknown as SessionSendRuntime;
+      await expect(
+        prepareSignedIntent(runtime, 'sess-1' as SessionId, {
+          id: 'turn-1',
+          userId: 'user-1',
+          timestamp: '2026-11-26T00:00:00.000Z',
+          machineId: 'machine-1' as MachineId,
+          inputConfig: {
+            cliType: 'builtin',
+            agentType: 'codex',
+            inputBlocks: [{ type: 'text', text: 'hello' }],
+          },
+        })
+      ).rejects.toEqual(new SessionInputNotSentError('sessions.sendError.e2eeUpgradeRequired'));
+    } finally {
+      await dispatcher.close();
+    }
+  });
 });
 
 describe('M4 Roost activation, upload-ACK gated dispatch, and steer semantics', () => {

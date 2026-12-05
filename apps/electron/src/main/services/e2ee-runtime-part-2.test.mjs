@@ -1,3 +1,4 @@
+import { signDeviceCredentialBindingV2 } from '@lody/shared/e2ee-device-signature'
 import {
   Bytes,
   Clock,
@@ -42,13 +43,15 @@ import {
   prepareLedgerRecord,
   referenceKeyMailbox,
   sealHistoryPacket,
-  signDeviceCredentialBinding,
   signLedgerRecord,
   sqliteInstalledKeyStore,
   sqliteLedgerPinStore,
   test,
   verifyLedger,
-  workspaceId
+  workspaceId,
+  ledgerId,
+  declareThroughHost,
+  declaredRecords
 } from './e2ee-runtime-test-helpers.mjs'
 
 for (const outcome of ['unsigned', 'uncertain', 'committed', 'competing', 'admitted', 'revoked']) {
@@ -60,6 +63,7 @@ for (const outcome of ['unsigned', 'uncertain', 'committed', 'competing', 'admit
         const owner = yield* ownerWithHost(directory)
         const prepared = yield* bind(owner)
         yield* owner.host.open(workspaceId)
+        const declared = yield* declareThroughHost(owner, prepared)
         const context = yield* owner.host.localPairingContext(workspaceId)
         const genesis = Result.getOrThrow(
           Bytes.genesisHash(Buffer.from(context.genesisHash, 'hex'))
@@ -71,28 +75,28 @@ for (const outcome of ['unsigned', 'uncertain', 'committed', 'competing', 'admit
           membershipId: Result.getOrThrow(
             Bytes.membershipId(Buffer.from(context.membershipId, 'hex'))
           ),
-          encryptionPublicKey: machine.enc,
           kind: 'machine',
           machineId: 'synthetic-machine',
-          signer: machine
+          signer: machine.ledgerSigner
         })
-        const signature = yield* signDeviceCredentialBinding({
-          genesis,
-          pairingSessionId: Buffer.from(context.pairingSessionId, 'hex'),
-          signingPublicKey: machine.publicKey,
-          credentialHash,
-          signer: machine
-        })
+        const signature = yield* signDeviceCredentialBindingV2(
+          {
+            genesis: genesis.toBytes(),
+            pairingSessionId: Buffer.from(context.pairingSessionId, 'hex'),
+            credentialHash
+          },
+          machine.ledgerSigner
+        )
         const material = {
           ok: true,
+          version: 2,
           type: 'prepare',
           machineId: 'synthetic-machine',
           pairingSessionId: context.pairingSessionId,
-          signingPublicKey: hex(machine.publicKey.toBytes()),
-          encryptionPublicKey: hex(machine.enc.toBytes()),
-          possessionSignature: hex(possession.possessionSignature.toBytes()),
+          deviceId: hex(machine.deviceId),
+          possessionEvidenceHex: hex(possession.evidence),
           credentialHash: hex(credentialHash),
-          bindingSignature: hex(signature.toBytes()),
+          bindingSignature: hex(signature),
           protection: 'file'
         }
         yield* owner.host.stageLocalPairing(workspaceId, material)
@@ -103,35 +107,31 @@ for (const outcome of ['unsigned', 'uncertain', 'committed', 'competing', 'admit
         if (outcome === 'admitted' || outcome === 'revoked') {
           // Another verified admission can settle staged material even when this
           // local journal never signed a request (approve then returns null).
-          const records = [Buffer.from(prepared.genesisRecordHex, 'hex')]
+          const records = declared
           const view = Result.getOrThrow(
             verifyLedger({
               anchor: genesis,
               records,
-              checkpoint: { length: 1, head: hashRecordBytes(records[0]) }
+              checkpoint: { length: 2, head: hashRecordBytes(records[1]) }
             })
           )
           const signer = yield* owner.custody.openDevice(genesis)
           const record = yield* signLedgerRecord(
             Result.getOrThrow(
-              prepareLedgerCommand(view, signer.publicKey, {
+              prepareLedgerCommand(view, ledgerId(signer), {
                 _tag: 'AdmitDevice',
                 kind: 'machine',
                 machineId: material.machineId,
-                signingPublicKey: machine.publicKey,
-                encryptionPublicKey: machine.enc,
-                possessionSignature: possession.possessionSignature
+                keyBundle: possession.command.keyBundle,
+                possessionDigest: possession.command.possessionDigest
               })
             ),
-            signer
+            signer.ledgerSigner
           )
           request = { recordHex: hex(record) }
         }
         if (outcome === 'committed' || outcome === 'admitted' || outcome === 'revoked') {
-          const records = [
-            Buffer.from(prepared.genesisRecordHex, 'hex'),
-            Buffer.from(request.recordHex, 'hex')
-          ]
+          const records = [...declared, Buffer.from(request.recordHex, 'hex')]
           if (outcome === 'revoked') {
             const view = Result.getOrThrow(
               verifyLedger({
@@ -144,12 +144,12 @@ for (const outcome of ['unsigned', 'uncertain', 'committed', 'competing', 'admit
             records.push(
               yield* signLedgerRecord(
                 Result.getOrThrow(
-                  prepareLedgerCommand(view, signer.publicKey, {
+                  prepareLedgerCommand(view, ledgerId(signer), {
                     _tag: 'RevokeDevice',
-                    target: machine.publicKey
+                    target: ledgerId(machine)
                   })
                 ),
-                signer
+                signer.ledgerSigner
               )
             )
           }
@@ -159,7 +159,7 @@ for (const outcome of ['unsigned', 'uncertain', 'committed', 'competing', 'admit
           )
         } else if (outcome === 'competing') {
           // Include enough records to compact: terminal evidence must survive retained reopen.
-          const records = yield* makeRecords(owner.custody, prepared, 70)
+          const records = yield* makeRecords(owner.custody, prepared, 70, declared)
           for (let start = 0; start < records.length; start += 64)
             yield* owner.host.ingestLedgerRecords(
               workspaceId,
@@ -191,7 +191,7 @@ for (const outcome of ['unsigned', 'uncertain', 'committed', 'competing', 'admit
           const conflict = yield* Effect.result(
             owner.host.stageLocalPairing(workspaceId, {
               ...original.material,
-              signingPublicKey: '11'.repeat(32)
+              protection: original.material.protection === 'file' ? 'os-keystore' : 'file'
             })
           )
           assert.equal(conflict.failure.code, 'conflict')
@@ -211,26 +211,25 @@ for (const outcome of ['unsigned', 'uncertain', 'committed', 'competing', 'admit
             membershipId: Result.getOrThrow(
               Bytes.membershipId(Buffer.from(context.membershipId, 'hex'))
             ),
-            encryptionPublicKey: replacement.enc,
             kind: 'machine',
             machineId: original.material.machineId,
-            signer: replacement
+            signer: replacement.ledgerSigner
           })
-          const signature = yield* signDeviceCredentialBinding({
-            genesis,
-            pairingSessionId: Buffer.from(context.pairingSessionId, 'hex'),
-            signingPublicKey: replacement.publicKey,
-            credentialHash,
-            signer: replacement
-          })
+          const signature = yield* signDeviceCredentialBindingV2(
+            {
+              genesis: genesis.toBytes(),
+              pairingSessionId: Buffer.from(context.pairingSessionId, 'hex'),
+              credentialHash
+            },
+            replacement.ledgerSigner
+          )
           const staged = yield* owner.host.stageLocalPairing(workspaceId, {
             ...original.material,
             pairingSessionId: context.pairingSessionId,
-            signingPublicKey: hex(replacement.publicKey.toBytes()),
-            encryptionPublicKey: hex(replacement.enc.toBytes()),
-            possessionSignature: hex(possession.possessionSignature.toBytes()),
+            deviceId: hex(replacement.deviceId),
+            possessionEvidenceHex: hex(possession.evidence),
             credentialHash: hex(credentialHash),
-            bindingSignature: hex(signature.toBytes())
+            bindingSignature: hex(signature)
           })
           assert.equal(staged.admitted, false)
           const request = yield* owner.host.approveLocalPairing(
@@ -249,7 +248,7 @@ for (const outcome of ['unsigned', 'uncertain', 'committed', 'competing', 'admit
 void test('a second personal desktop verifies its pinned snapshot, installs through mailbox, exchanges encrypted content and reopens offline', async (t) => {
   const directory = await fixture(t)
   const secondDirectory = join(directory, 'second-desktop')
-  let offered, prepared, request, admission, invitation, ciphertext
+  let offered, prepared, request, admission, invitation, ciphertext, declared
   const room = { kind: 'meta' }
   const context = {
     protocol: 'loro-streams-crdt-payload-protection',
@@ -263,10 +262,7 @@ void test('a second personal desktop verifies its pinned snapshot, installs thro
       const first = yield* ownerWithHost(directory)
       prepared = yield* bind(first)
       yield* first.host.open(workspaceId)
-      yield* first.host.ingestLedgerRecords(
-        workspaceId,
-        page([Buffer.from(prepared.genesisRecordHex, 'hex')], prepared.genesisHashHex, 0)
-      )
+      declared = yield* declareThroughHost(first, prepared)
       offered = yield* first.host.personalPairingOffer(workspaceId)
       assert.deepEqual(yield* first.host.personalPairingOffer(workspaceId), offered)
       const second = yield* ownerWithHost(secondDirectory)
@@ -282,7 +278,7 @@ void test('a second personal desktop verifies its pinned snapshot, installs thro
       )
       const inspected = yield* first.host.previewPersonalAdmission(workspaceId, request.requestHex)
       assert.equal(inspected.signingPublicKey, request.signingPublicKey)
-      assert.equal((yield* first.host.status(workspaceId)).length, 1)
+      assert.equal((yield* first.host.status(workspaceId)).length, 2)
       admission = yield* first.host.preparePersonalAdmission(workspaceId, request.requestHex)
       assert.deepEqual(
         yield* first.host.preparePersonalAdmission(workspaceId, request.requestHex),
@@ -306,11 +302,8 @@ void test('a second personal desktop verifies its pinned snapshot, installs thro
         yield* first.host.preparePersonalAdmission(workspaceId, request.requestHex),
         admission
       )
-      const records = [
-        Buffer.from(prepared.genesisRecordHex, 'hex'),
-        Buffer.from(admission.recordHex, 'hex')
-      ]
-      yield* first.host.ingestLedgerRecords(workspaceId, page(records, prepared.genesisHashHex, 1))
+      const records = [...declared, Buffer.from(admission.recordHex, 'hex')]
+      yield* first.host.ingestLedgerRecords(workspaceId, page(records, prepared.genesisHashHex, 2))
       invitation = yield* first.host.personalInvitation(workspaceId, offered.pairingSessionId)
       assert.deepEqual(
         yield* first.host.personalInvitation(workspaceId, offered.pairingSessionId),
@@ -340,36 +333,36 @@ void test('a second personal desktop verifies its pinned snapshot, installs thro
         },
         [page(records, prepared.genesisHashHex, 0)]
       )
-      assert.equal(joined.length, 2)
+      assert.equal(joined.length, 3)
       assert.equal(joined.deviceKind, 'personal')
       assert.equal(joined.hasDeviceCredential, true)
       assert.equal(joined.hasCurrentKey, false)
-      assert.equal(joined.position, `p1:${workspaceId}:2:source-2:0`)
-      const unrelated = (yield* makeRecords(first.custody, prepared, 2))[1]
+      assert.equal(joined.position, `p1:${workspaceId}:3:source-3:0`)
+      const unrelated = (yield* makeRecords(first.custody, prepared, 3))[2]
       const forgedSuffix = [...records, unrelated]
       assert.ok(
         Result.isFailure(
           yield* Effect.result(
             second.host.ingestLedgerRecords(workspaceId, {
-              ...page(forgedSuffix, prepared.genesisHashHex, 2),
-              startIndex: 3
+              ...page(forgedSuffix, prepared.genesisHashHex, 3),
+              startIndex: 4
             })
           )
         )
       )
-      assert.equal((yield* second.host.status(workspaceId)).length, 2)
+      assert.equal((yield* second.host.status(workspaceId)).length, 3)
       assert.ok(
         Result.isFailure(
           yield* Effect.result(
             second.host.ingestLedgerRecords(
               workspaceId,
-              page(forgedSuffix, prepared.genesisHashHex, 2)
+              page(forgedSuffix, prepared.genesisHashHex, 3)
             )
           )
         )
       )
       const restoredAfterBadSuffix = yield* second.host.open(workspaceId)
-      assert.equal(restoredAfterBadSuffix.length, 2)
+      assert.equal(restoredAfterBadSuffix.length, 3)
       assert.equal(restoredAfterBadSuffix.position, joined.position)
       const genesis = Result.getOrThrow(
         Bytes.genesisHash(Buffer.from(prepared.genesisHashHex, 'hex'))
@@ -378,7 +371,7 @@ void test('a second personal desktop verifies its pinned snapshot, installs thro
         verifyLedger({
           anchor: genesis,
           records,
-          checkpoint: { head: hashRecordBytes(records.at(-1)), length: 2 }
+          checkpoint: { head: hashRecordBytes(records.at(-1)), length: 3 }
         })
       )
       const mailboxHost = yield* makeSqliteKeyMailbox({
@@ -427,14 +420,14 @@ void test('a second personal desktop verifies its pinned snapshot, installs thro
         yield* first.host.openContent(workspaceId, { room, context, ...reply, additionalData }),
         plaintext
       )
-      assert.deepEqual((yield* second.host.ledgerView(workspaceId)).recordPositions, [0, 1])
+      assert.deepEqual((yield* second.host.ledgerView(workspaceId)).recordPositions, [0, 1, 2])
     })
   )
   await execute(
     Effect.gen(function* () {
       const second = yield* ownerWithHost(secondDirectory)
       const reopened = yield* second.host.open(workspaceId)
-      assert.equal(reopened.length, 2)
+      assert.equal(reopened.length, 3)
       assert.equal(reopened.hasCurrentKey, true)
       assert.deepEqual(
         yield* second.host.openContent(workspaceId, {
@@ -457,8 +450,8 @@ void test('a second personal desktop verifies its pinned snapshot, installs thro
   )
 })
 
-for (const observedLength of [1, 2])
-  for (const nativePin of [false, true, ...(observedLength === 2 ? ['genesis'] : [])]) {
+for (const observedLength of [1, 3])
+  for (const nativePin of [false, true, ...(observedLength === 3 ? ['genesis'] : [])]) {
     void test(`snapshot join proves an earlier observation at ${observedLength} (native pin: ${nativePin}) and reopens offline`, async (t) => {
       const directory = await fixture(t)
       const secondDirectory = join(directory, 'second-desktop')
@@ -467,7 +460,7 @@ for (const observedLength of [1, 2])
         Effect.gen(function* () {
           const first = yield* ownerWithHost(directory)
           prepared = yield* bind(first)
-          records = yield* makeRecords(first.custody, prepared, observedLength)
+          records = yield* makeRecords(first.custody, prepared, Math.max(2, observedLength))
           yield* first.host.open(workspaceId)
           yield* first.host.ingestLedgerRecords(
             workspaceId,
@@ -475,7 +468,7 @@ for (const observedLength of [1, 2])
           )
           observed = {
             genesisHash: prepared.genesisHashHex,
-            headHash: hex(hashRecordBytes(records.at(-1)).toBytes()),
+            headHash: hex(hashRecordBytes(records[observedLength - 1]).toBytes()),
             length: observedLength
           }
           const offer = yield* first.host.personalPairingOffer(workspaceId)
@@ -488,7 +481,7 @@ for (const observedLength of [1, 2])
           records.push(Buffer.from(admission.recordHex, 'hex'))
           yield* first.host.ingestLedgerRecords(
             workspaceId,
-            page(records, prepared.genesisHashHex, observedLength)
+            page(records, prepared.genesisHashHex, records.length - 1)
           )
           const invitation = yield* first.host.personalInvitation(
             workspaceId,
@@ -516,7 +509,7 @@ for (const observedLength of [1, 2])
               head: hashRecordBytes(records[nativePin === 'genesis' ? 0 : observedLength - 1])
             })
           // The usual claim opens without a renderer observation, before the control page supplies it.
-          else assert.equal((yield* second.host.open(workspaceId)).length, observedLength + 1)
+          else assert.equal((yield* second.host.open(workspaceId)).length, records.length)
           const oldPin = yield* pins.read()
           const missing = yield* Effect.result(second.host.open(workspaceId, observed))
           assert.equal(missing.failure.code, 'snapshot-history-required')
@@ -588,7 +581,7 @@ for (const observedLength of [1, 2])
             )
           }
           const status = yield* second.host.open(workspaceId, observed, proof)
-          assert.equal(status.length, observedLength + 1)
+          assert.equal(status.length, records.length)
           assert.equal(status.continuityPending, false)
           // Even a real head from a sibling fork at n cannot replace the retained observation.
           const conflict = yield* Effect.result(
@@ -601,14 +594,14 @@ for (const observedLength of [1, 2])
             })
           )
           assert.equal(conflict.failure.code, 'local-evidence-conflict')
-          assert.equal((yield* second.host.status(workspaceId)).length, observedLength + 1)
+          assert.equal((yield* second.host.status(workspaceId)).length, records.length)
         })
       )
       await execute(
         Effect.gen(function* () {
           const second = yield* ownerWithHost(secondDirectory)
           const status = yield* second.host.open(workspaceId, observed)
-          assert.equal(status.length, observedLength + 1)
+          assert.equal(status.length, records.length)
           assert.equal(status.continuityPending, false)
         })
       )
@@ -638,12 +631,12 @@ void test('a snapshot-joined desktop installs only the current epoch and derives
         Bytes.genesisHash(Buffer.from(prepared.genesisHashHex, 'hex'))
       )
       const signer = yield* first.custody.openDevice(genesis)
-      const records = [Buffer.from(prepared.genesisRecordHex, 'hex')]
+      const records = yield* declareThroughHost(first, prepared)
       let view = Result.getOrThrow(
         verifyLedger({
           anchor: genesis,
           records,
-          checkpoint: { head: hashRecordBytes(records.at(-1)), length: 1 }
+          checkpoint: { head: hashRecordBytes(records.at(-1)), length: 2 }
         })
       )
       const keysLayer = InstalledEpochKeys.layer.pipe(
@@ -661,7 +654,12 @@ void test('a snapshot-joined desktop installs only the current epoch and derives
             Layer.succeed(LedgerViewSource, { current: () => Effect.succeed(view) }),
             Layer.succeed(LedgerPinStore, {
               read: () => Effect.succeed(null),
-              write: () => Effect.void
+              write: () => Effect.void,
+              upgradeRequired: {
+                read: () => Effect.succeed(null),
+                record: () => Effect.void,
+                clear: () => Effect.void
+              }
             })
           )
         )
@@ -679,17 +677,17 @@ void test('a snapshot-joined desktop installs only the current epoch and derives
             const body = Result.getOrThrow(
               encodeCbor([
                 view.head.toBytes(),
-                signer.publicKey.toBytes(),
+                signer.deviceId,
                 [7, 1, commitment.toBytes(), previousEpochKey]
               ])
             )
             const rotation = yield* signLedgerRecord(
               Result.getOrThrow(prepareLedgerRecord(view, body)),
-              signer
+              signer.ledgerSigner
             )
             records.push(rotation)
             view = Result.getOrThrow(
-              extendLedger(view, [rotation], { head: hashRecordBytes(rotation), length: 2 })
+              extendLedger(view, [rotation], { head: hashRecordBytes(rotation), length: 3 })
             )
             yield* first.host.ingestLedgerRecords(
               workspaceId,
@@ -706,9 +704,9 @@ void test('a snapshot-joined desktop installs only the current epoch and derives
       const admission = yield* first.host.preparePersonalAdmission(workspaceId, request.requestHex)
       records.push(Buffer.from(admission.recordHex, 'hex'))
       view = Result.getOrThrow(
-        extendLedger(view, [records.at(-1)], { head: hashRecordBytes(records.at(-1)), length: 3 })
+        extendLedger(view, [records.at(-1)], { head: hashRecordBytes(records.at(-1)), length: 4 })
       )
-      yield* first.host.ingestLedgerRecords(workspaceId, page(records, prepared.genesisHashHex, 2))
+      yield* first.host.ingestLedgerRecords(workspaceId, page(records, prepared.genesisHashHex, 3))
       const invitation = yield* first.host.personalInvitation(workspaceId, offer.pairingSessionId)
       yield* second.bootstrap.acceptPersonalJoin(workspaceId, invitation.invitationHex)
       assert.equal((yield* second.host.open(workspaceId)).epoch, 1)
@@ -768,8 +766,9 @@ void test('the approval display pins the exact request and canceled unsigned ses
   await execute(
     Effect.gen(function* () {
       const first = yield* ownerWithHost(directory)
-      yield* bind(first)
+      const prepared = yield* bind(first)
       yield* first.host.open(workspaceId)
+      yield* declareThroughHost(first, prepared)
       const offer = yield* first.host.personalPairingOffer(workspaceId)
       const second = yield* ownerWithHost(join(directory, 'second'))
       const third = yield* ownerWithHost(join(directory, 'third'))
@@ -781,7 +780,7 @@ void test('the approval display pins the exact request and canceled unsigned ses
         first.host.preparePersonalAdmission(workspaceId, b.requestHex)
       )
       assert.equal(substituted.failure.code, 'conflict')
-      assert.equal((yield* first.host.status(workspaceId)).length, 1)
+      assert.equal((yield* first.host.status(workspaceId)).length, 2)
       // Caller has reconciled the backend terminal canceled state before these narrow local operations.
       yield* second.bootstrap.retirePersonalJoin(workspaceId, offer.pairingSessionId)
       yield* second.bootstrap.retirePersonalJoin(workspaceId, offer.pairingSessionId)
@@ -827,6 +826,7 @@ void test('a verified competing parent settles a lost personal admission without
       const first = yield* ownerWithHost(directory),
         prepared = yield* bind(first)
       yield* first.host.open(workspaceId)
+      const declared = yield* declareThroughHost(first, prepared)
       const offer = yield* first.host.personalPairingOffer(workspaceId)
       const second = yield* ownerWithHost(join(directory, 'second'))
       const request = yield* second.bootstrap.preparePersonalJoin(offer)
@@ -843,7 +843,7 @@ void test('a verified competing parent settles a lost personal admission without
         signed
       )
       // A valid, different CAS winner at the exact signed parent is ledger proof.
-      const competing = yield* makeRecords(first.custody, prepared, 2)
+      const competing = yield* makeRecords(first.custody, prepared, 3, declared)
       yield* first.host.ingestLedgerRecords(
         workspaceId,
         page(competing, prepared.genesisHashHex, 0)
@@ -871,19 +871,20 @@ void test('a verified competing parent settles a lost personal admission without
       assert.equal(renewed.credentialHash, request.credentialHash)
       const nextSigned = yield* first.host.preparePersonalAdmission(workspaceId, renewed.requestHex)
       assert.notEqual(nextSigned.recordHex, signed.recordHex)
-      assert.equal((yield* first.host.status(workspaceId)).length, 2)
+      assert.equal((yield* first.host.status(workspaceId)).length, 3)
     })
   )
 })
 
 void test('terminal cancellation can archive a signed pre-reservation intent, while unknown or committed admissions remain protected', async (t) => {
   const directory = await fixture(t)
-  let request, signed, offer
+  let request, signed, offer, declared
   await execute(
     Effect.gen(function* () {
       const first = yield* ownerWithHost(directory)
-      yield* bind(first)
+      const prepared = yield* bind(first)
       yield* first.host.open(workspaceId)
+      declared = yield* declareThroughHost(first, prepared)
       offer = yield* first.host.personalPairingOffer(workspaceId)
       const second = yield* ownerWithHost(join(directory, 'second'))
       request = yield* second.bootstrap.preparePersonalJoin(offer)
@@ -921,10 +922,7 @@ void test('terminal cancellation can archive a signed pre-reservation intent, wh
       assert.equal(renewed.signingPublicKey, request.signingPublicKey)
       assert.equal(renewed.credentialHash, request.credentialHash)
       const committed = yield* first.host.preparePersonalAdmission(workspaceId, renewed.requestHex)
-      const records = [
-        Buffer.from(next.genesisRecordHex, 'hex'),
-        Buffer.from(committed.recordHex, 'hex')
-      ]
+      const records = [...declared, Buffer.from(committed.recordHex, 'hex')]
       yield* first.host.ingestLedgerRecords(workspaceId, page(records, next.genesisHash, 0))
       assert.ok(
         Result.isFailure(
@@ -936,7 +934,7 @@ void test('terminal cancellation can archive a signed pre-reservation intent, wh
           yield* Effect.result(first.host.retirePersonalPairing(workspaceId, next.pairingSessionId))
         )
       )
-      assert.equal((yield* first.host.status(workspaceId)).length, 2)
+      assert.equal((yield* first.host.status(workspaceId)).length, 3)
     })
   )
 })
@@ -970,21 +968,21 @@ for (const source of ['staging', 'temporary-io'])
           Bytes.genesisHash(Buffer.from(prepared.genesisHashHex, 'hex'))
         )
         const signer = yield* owner.custody.openDevice(genesis)
-        records = [Buffer.from(prepared.genesisRecordHex, 'hex')]
-        let view = Result.getOrThrow(
-          verifyLedger({
-            anchor: genesis,
-            records,
-            checkpoint: { head: hashRecordBytes(records[0]), length: 1 }
-          })
-        )
+        const declared = yield* declaredRecords(owner.custody, prepared)
+        records = declared.records
+        let view = declared.view
         const ports = Layer.mergeAll(
           desktopE2eePorts(owner.custody, signer),
           Layer.succeed(WorkspaceScope, { genesis }),
           Layer.succeed(LedgerViewSource, { current: () => Effect.succeed(view) }),
           Layer.succeed(LedgerPinStore, {
             read: () => Effect.succeed(null),
-            write: () => Effect.void
+            write: () => Effect.void,
+            upgradeRequired: {
+              read: () => Effect.succeed(null),
+              record: () => Effect.void,
+              clear: () => Effect.void
+            }
           })
         )
         const keys = Context.get(
@@ -1016,19 +1014,15 @@ for (const source of ['staging', 'temporary-io'])
           )
           const commitment = Result.getOrThrow(commitEpochKey(genesis, 1, next))
           const body = Result.getOrThrow(
-            encodeCbor([
-              view.head.toBytes(),
-              signer.publicKey.toBytes(),
-              [7, 1, commitment.toBytes(), packet]
-            ])
+            encodeCbor([view.head.toBytes(), signer.deviceId, [7, 1, commitment.toBytes(), packet]])
           )
           const record = yield* signLedgerRecord(
             Result.getOrThrow(prepareLedgerRecord(view, body)),
-            signer
+            signer.ledgerSigner
           )
           records.push(record)
           view = Result.getOrThrow(
-            extendLedger(view, [record], { head: hashRecordBytes(record), length: 2 })
+            extendLedger(view, [record], { head: hashRecordBytes(record), length: 3 })
           )
           const frame = yield* prepareEpochEnvelope({
             context: {
@@ -1152,7 +1146,7 @@ for (const damaged of [false, true, 'header'])
       Effect.gen(function* () {
         const owner = yield* ownerWithHost(directory)
         prepared = yield* bind(owner)
-        records = [Buffer.from(prepared.genesisRecordHex, 'hex')]
+        records = (yield* declaredRecords(owner.custody, prepared)).records
         genesis = Result.getOrThrow(Bytes.genesisHash(Buffer.from(prepared.genesisHashHex, 'hex')))
         view = Result.getOrThrow(
           verifyLedger({
@@ -1163,17 +1157,16 @@ for (const damaged of [false, true, 'header'])
         )
         const signer = yield* owner.custody.openDevice(genesis)
         const machine = yield* owner.custody.prepareDevice()
-        const command = yield* prepareDeviceAdmission({
+        const command = (yield* prepareDeviceAdmission({
           genesis,
           membershipId: view.inspectState().owner,
-          signer: machine,
-          encryptionPublicKey: machine.enc,
+          signer: machine.ledgerSigner,
           kind: 'machine',
           machineId: 'synthetic-machine'
-        })
+        })).command
         const record = yield* signLedgerRecord(
-          Result.getOrThrow(prepareLedgerCommand(view, signer.publicKey, command)),
-          signer
+          Result.getOrThrow(prepareLedgerCommand(view, ledgerId(signer), command)),
+          signer.ledgerSigner
         )
         records.push(record)
         view = Result.getOrThrow(
@@ -1443,7 +1436,7 @@ for (const damaged of [false, true, 'header'])
       )
   })
 
-void test('manual rotation retains turnSync across inline push-ingested appendCas without redundant post-CAS refresh or readFrom', async (t) => {
+void test('manual rotation retains turnSync across inline push-ingested appendCas with one exact-bytes suffix read and no post-CAS refresh', async (t) => {
   const directory = await fixture(t)
   let prepared, records, view, genesis
   const groups = new Map()
@@ -1456,7 +1449,7 @@ void test('manual rotation retains turnSync across inline push-ingested appendCa
     Effect.gen(function* () {
       const owner = yield* ownerWithHost(directory)
       prepared = yield* bind(owner)
-      records = [Buffer.from(prepared.genesisRecordHex, 'hex')]
+      records = (yield* declaredRecords(owner.custody, prepared)).records
       genesis = Result.getOrThrow(Bytes.genesisHash(Buffer.from(prepared.genesisHashHex, 'hex')))
       view = Result.getOrThrow(
         verifyLedger({
@@ -1467,17 +1460,16 @@ void test('manual rotation retains turnSync across inline push-ingested appendCa
       )
       const signer = yield* owner.custody.openDevice(genesis)
       const machine = yield* owner.custody.prepareDevice()
-      const admitCommand = yield* prepareDeviceAdmission({
+      const admitCommand = (yield* prepareDeviceAdmission({
         genesis,
         membershipId: view.inspectState().owner,
-        signer: machine,
-        encryptionPublicKey: machine.enc,
+        signer: machine.ledgerSigner,
         kind: 'machine',
         machineId: 'synthetic-machine'
-      })
+      })).command
       const admitRecord = yield* signLedgerRecord(
-        Result.getOrThrow(prepareLedgerCommand(view, signer.publicKey, admitCommand)),
-        signer
+        Result.getOrThrow(prepareLedgerCommand(view, ledgerId(signer), admitCommand)),
+        signer.ledgerSigner
       )
       records = [...records, admitRecord]
       view = Result.getOrThrow(
@@ -1488,13 +1480,13 @@ void test('manual rotation retains turnSync across inline push-ingested appendCa
       )
       const revokeRecord = yield* signLedgerRecord(
         Result.getOrThrow(
-          prepareLedgerCommand(view, signer.publicKey, {
+          prepareLedgerCommand(view, ledgerId(signer), {
             _tag: 'RevokeDevice',
-            target: machine.publicKey,
+            target: ledgerId(machine),
             confirmedRecoveryOnly: true
           })
         ),
-        signer
+        signer.ledgerSigner
       )
       records = [...records, revokeRecord]
       view = Result.getOrThrow(
@@ -1575,7 +1567,7 @@ void test('manual rotation retains turnSync across inline push-ingested appendCa
       assert.equal((yield* owner.host.managementState(workspaceId)).updatePending, false)
       assert.equal(historyCalls, 1)
       assert.equal(observeCalls, 1)
-      assert.equal(readFromCalls, 0)
+      assert.equal(readFromCalls, 1)
       assert.equal(readCalls, 0)
     })
   )

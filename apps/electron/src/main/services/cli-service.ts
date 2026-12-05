@@ -18,8 +18,8 @@ import {
   type TerminationPolicy
 } from '@lody/shared/node/process'
 import type {
-  LocalE2eePrepareRequest,
-  LocalE2eeActivateRequest
+  LocalE2eePrepareRequestV2 as LocalE2eePrepareRequest,
+  LocalE2eeActivateRequestV2 as LocalE2eeActivateRequest
 } from '@lody/shared/e2ee-local-pairing'
 import { isLocalSessionControlRequest } from '@lody/shared/node/local-session-control'
 import { isLocalProjectControlRequest } from '@lody/shared/node/local-project-control'
@@ -39,6 +39,7 @@ import {
   inspectLocalCliHost,
   type LocalCliHostLease
 } from '@lody/shared/node/local-cli-host-lease'
+import { isLocalCliWorkerAlive } from '@lody/shared/node/local-cli-worker-lease'
 import {
   LocalMachineRpcRequestSchema,
   type LocalMachineRpcRequest
@@ -405,7 +406,8 @@ function buildCliRuntimeEnvOverrides(): NodeJS.ProcessEnv {
     // The public source is shared by local and cloud composition roots. Make
     // the selected platform explicit because the standalone source defaults
     // to local when no selector is present.
-    LODY_PLATFORM: mainPlatformKind
+    LODY_PLATFORM: mainPlatformKind,
+    ...(process.argv.includes('--safe-mode') ? { LODY_PLUGIN_SAFE_MODE: '1' } : {})
   }
 
   if (isLocalPlatform()) {
@@ -585,6 +587,8 @@ export class CliService {
           return null
         }
       },
+      isWorkerAlive: async ({ timeoutMs }) =>
+        await isLocalCliWorkerAlive({ timeoutMs, platform: mainPlatformKind }),
       decideExit: (result) => traceEmbeddedCliExitDecision(result, decideEmbeddedCliExit(result)),
       processOptions: CLI_PROCESS_OPTIONS,
       existingRuntimePolicy:

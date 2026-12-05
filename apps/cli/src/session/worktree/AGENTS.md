@@ -121,6 +121,7 @@ and file responsibilities: [../README.md](../README.md).
   materialized again.
 - `worktree-config-resolver.ts` follows the durable launch-config rule in
   [../AGENTS.md](../AGENTS.md): do not write per-session `sessionLaunchConfig`.
+- `resolveBaseRef` fails closed with `BRANCH_NOT_FOUND` for missing explicit remote branches except synthesized `main`/`master`.
 - Worktree archive/delete keeps branches and requires a backup commit. `worktree-gc.ts`
   reconciles Session state (no command/acknowledgement): only archived/deleted root owners
   remove worktrees after complete metadata; unknown stays intact. Root owners that remain

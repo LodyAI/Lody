@@ -582,6 +582,133 @@ describe('trusted-host encrypted dispatch originals', () => {
     }
   });
 
+  it('refuses to sign plugin queries for a Guest even when the descriptor only reads data', async () => {
+    const f = encryptedRpcFixture({ guest: true });
+    fixtures.push(f);
+    const target = {
+      workspaceId: f.workspaceId,
+      machineId: f.machineId,
+      sessionId: f.input.sessionId,
+    };
+    const input = E2eeFeatureInputSchema.parse({
+      requestId: 'ad'.repeat(16),
+      request: {
+        workspaceId: f.workspaceId,
+        machineId: f.machineId,
+        method: 'plugin/query',
+        params: { pluginId: 'sample', descriptorId: 'demo', scope: 'session', target, input: null },
+      },
+    });
+    await expect(Effect.runPromise(f.sender.prepareFeature(input))).rejects.toThrow(
+      'e2ee_rpc_denied'
+    );
+  });
+  it('reopens only the exact owner-signed project approval after restart; another member cannot issue it', async () => {
+    const f = encryptedRpcFixture({ teammate: true });
+    fixtures.push(f);
+    const signer = Buffer.from(f.ledger.owner.raw).toString('hex'),
+      targetDevice = Buffer.from(f.ledger.phone.raw).toString('hex');
+    const input = E2eeFeatureInputSchema.parse({
+      requestId: 'bd'.repeat(16),
+      request: {
+        workspaceId: f.workspaceId,
+        machineId: f.machineId,
+        method: 'plugin/control',
+        params: {
+          action: 'manage-workflow-grant',
+          grant: {
+            plugin_id: 'architect',
+            grant_id: '00000000-0000-4000-8000-000000000002',
+            workspace_id: f.workspaceId,
+            machine_id: f.machineId,
+            issued_by_user_id: signer,
+            issued_at_ms: Date.now(),
+            allowed_project_ids: ['selected'],
+            allowed_role_ids: '*',
+            allowed_ops: ['sessions.create'],
+            machineDigest: 'aa'.repeat(32),
+            targetDevice,
+            action: 'grant',
+          },
+        },
+      },
+    });
+    await expect(Effect.runPromise(f.native('teammate').prepareFeature(input))).rejects.toThrow(
+      'e2ee_machine_not_owned'
+    );
+    const original = await Effect.runPromise(f.sender.prepareFeature(input));
+    const verified = await Effect.runPromise(
+      f.receiver.openFeature(f.machineId, original.frameHex)
+    );
+    if (!verified) throw Error('Expected signed approval');
+    await Effect.runPromise(f.receiver.retainFeatureRequest(f.machineId, verified));
+    const restart = f.native('phone');
+    const signature = Buffer.from(verified.frame).toString('hex');
+    expect(
+      await Effect.runPromise(restart.openDeclaredWorkflowGrant(f.machineId, signature))
+    ).toEqual({ request: input.request, signer });
+    await expect(
+      Effect.runPromise(restart.openDeclaredWorkflowGrant('different-machine', signature))
+    ).rejects.toThrow();
+    await expect(
+      Effect.runPromise(restart.openDeclaredWorkflowGrant(f.machineId, signature.slice(0, -2)))
+    ).rejects.toThrow();
+  });
+  it('returns encrypted plugin catalog pages to a shared member but refuses machine-scoped handlers and remote control', async () => {
+    const f = encryptedRpcFixture({ teammate: true });
+    fixtures.push(f);
+    const codec = f.native('teammate', 'teammate');
+    const base = { workspaceId: f.workspaceId, machineId: f.machineId };
+    const input = E2eeFeatureInputSchema.parse({
+      requestId: 'ab'.repeat(16),
+      request: { ...base, method: 'plugin/catalog', params: {} },
+    });
+    const prepared = await Effect.runPromise(codec.prepareFeature(input));
+    const opened = await Effect.runPromise(f.receiver.openFeature(f.machineId, prepared.frameHex));
+    if (!opened) throw new Error('missing catalog request');
+    const reply = {
+      ok: true as const,
+      result: { type: 'plugin/catalog' as const, installations: [] },
+    };
+    const frames = await Effect.runPromise(
+      f.receiver.sealFeatureResult(f.machineId, opened, reply)
+    );
+    expect(
+      await Effect.runPromise(
+        codec.acceptFeatureResponse(input, Buffer.from(frames[0]!).toString('hex'))
+      )
+    ).toEqual(reply);
+    const ownerCall = E2eeFeatureInputSchema.parse({
+      ...input,
+      requestId: 'ac'.repeat(16),
+      request: {
+        ...base,
+        method: 'plugin/query',
+        params: {
+          scope: 'machine',
+          target: base,
+          input: null,
+          pluginId: 'sample',
+          descriptorId: 'demo',
+        },
+      },
+    });
+    await expect(Effect.runPromise(codec.prepareFeature(ownerCall))).rejects.toThrow(
+      'e2ee_machine_not_owned'
+    );
+    const control = E2eeFeatureInputSchema.parse({
+      ...input,
+      request: {
+        ...base,
+        method: 'plugin/control',
+        params: { pluginId: 'sample', action: 'reload' },
+      },
+    });
+    await expect(Effect.runPromise(codec.prepareFeature(control))).rejects.toThrow(
+      'e2ee_machine_not_owned'
+    );
+  });
+
   it("signs another member's dispatch on a host with no sharing policy reader", async () => {
     const f = encryptedRpcFixture({ teammate: true });
     fixtures.push(f);
@@ -618,6 +745,94 @@ describe('trusted-host encrypted dispatch originals', () => {
     expect(await Effect.runPromise(reopened.prepareDispatch(f.machineId, f.input))).toEqual(first);
   });
 
+  it('signs exactly the final composer transformation approved after Role and mention expansion', async () => {
+    const { prepareFirstComposerInput, registerComposerTransform } =
+      await import('../../components/src/plugins/composer-before-send');
+    const f = fixture();
+    const lifetime = new AbortController();
+    const displayed: string[] = [];
+    const expanded = 'Review as maintainer\n\nInspect /project/docs/file.md';
+    registerComposerTransform(f.workspaceId, lifetime.signal, ({ text }) =>
+      text.replace('/project', '/public')
+    );
+    registerComposerTransform(
+      f.workspaceId,
+      lifetime.signal,
+      ({ text }) => `  ${text}\nInclude findings  `
+    );
+    try {
+      const submit = async (approve: boolean) => {
+        const controls = Object.assign(new EventTarget(), {
+          confirm: (message: string) => {
+            displayed.push(message);
+            return approve;
+          },
+        });
+        vi.stubGlobal('window', controls);
+        const input = await prepareFirstComposerInput({
+          workspace: f.workspaceId,
+          inputBlocks: [{ type: 'text', text: 'Inspect /project/docs/file.md' }],
+          rolePrompt: 'Review as maintainer',
+          signal: lifetime.signal,
+          isCurrent: () => true,
+        });
+        if (!input) return;
+        const inputConfig = buildSessionTurnInputConfig({
+          ...input,
+          cliType: 'builtin',
+          agentType: 'codex',
+        });
+        return Effect.runPromise(
+          f.sender.prepareDispatch(f.machineId, { ...f.input, inputConfig })
+        );
+      };
+      expect(await submit(false)).toBeUndefined();
+      const signed = await submit(true);
+      expect(displayed).toEqual(
+        Array(2).fill(
+          'Send this plugin-modified message?\n\nReview as maintainer\n\nInspect /public/docs/file.md\nInclude findings'
+        )
+      );
+      const confirmed = displayed[1]!.split('message?\n\n')[1]!;
+      const received = await Effect.runPromise(
+        f.receiver.openDispatch(f.machineId, signed!.frameHex)
+      );
+      const record = decodeE2eeIntentRecord(received.e2eeIntent)!;
+      expect(received.args.inputConfig).toMatchObject({
+        prompt: confirmed,
+        inputBlocks: [{ type: 'text', text: confirmed }],
+      });
+      const verifies = (prompt: string) =>
+        Result.isSuccess(
+          verifyExecutionIntent(
+            {
+              genesis: f.ledger.context.genesis,
+              workspaceId: f.workspaceId,
+              targetMachineId: f.machineId,
+              kind: E2EE_INTENT_KIND.memberInput,
+              scope: f.input.sessionId,
+              messageId: f.input.userTurnId,
+              contentDigest: Buffer.from(
+                turnExecutionDigest({
+                  inputConfig: {
+                    ...(received.args.inputConfig as Record<string, unknown>),
+                    prompt,
+                  },
+                })!,
+                'hex'
+              ),
+            },
+            record.signer,
+            record.signature
+          )
+        );
+      expect(verifies(confirmed!)).toBe(true);
+      expect(verifies(expanded)).toBe(false);
+    } finally {
+      lifetime.abort();
+      vi.unstubAllGlobals();
+    }
+  });
   it('signs one execution intent that the receiver gets back and a retry reuses', async () => {
     const f = fixture();
     const original = await Effect.runPromise(f.sender.prepareDispatch(f.machineId, f.input));
@@ -1465,7 +1680,7 @@ describe('cross-epoch RPC original self-healing and revocation preservation', ()
       );
       expect(openedFeature1?.epoch).toBe(1);
 
-      f.ledger.append([5, f.ledger.phone.raw]);
+      f.ledger.append([5, f.ledger.phone.deviceId.toBytes()]);
       await expect(
         Effect.runPromise(receiver.prepareDispatch(f.machineId, f.input))
       ).rejects.toThrow('e2ee_device_revoked');

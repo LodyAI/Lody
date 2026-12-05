@@ -1,7 +1,8 @@
 import { Result, Schema } from 'effect';
 import * as Bytes from '../internal/foundation/bytes';
 import { keyId } from '../internal/foundation/identifiers';
-import { verifySignature } from '../internal/foundation/signature';
+import { verifyCompositeSync } from '../internal/crypto/composite-signature';
+import { deviceIdOf, type DeviceKeyBundle } from '../internal/crypto/device-keys';
 import { authenticateEpochEnvelopeSignature } from '../internal/keys/envelope';
 import { fromHex } from '../internal/keys/reports';
 import {
@@ -11,7 +12,7 @@ import {
   type EpochStagedGroup,
   type EpochStagedGroupKey,
 } from '../internal/keys/staging';
-import { decodeRecord, recordSigningBytes } from '../internal/ledger';
+import { decodeRecord, RECORD_SIGNATURE_CONTEXT } from '../internal/ledger';
 
 const Hash = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/));
 const Hex = (maxBytes: number) =>
@@ -32,7 +33,7 @@ export const EpochStagedGroupKeyDto = Schema.Struct({
 export type EpochStagedGroupKeyDto = typeof EpochStagedGroupKeyDto.Type;
 
 /** Wire form of one staged envelope. @category Staging wire contract */
-export const EpochStagedEnvelopeDto = Schema.Struct({ recipient: Hash, frameHex: Hex(512) });
+export const EpochStagedEnvelopeDto = Schema.Struct({ recipient: Hash, frameHex: Hex(2048) });
 export type EpochStagedEnvelopeDto = typeof EpochStagedEnvelopeDto.Type;
 
 /**
@@ -181,7 +182,7 @@ export function epochStagingRequestSigningBytes(
     const count = group.envelopes.length;
     for (let index = 0; index < count; index++) {
       const row = group.envelopes[index];
-      if (!row || !hash(row.recipient) || !hex(row.frameHex, 512) || seen.has(row.recipient))
+      if (!row || !hash(row.recipient) || !hex(row.frameHex, 2048) || seen.has(row.recipient))
         return invalid();
       seen.add(row.recipient);
       rows.push([row.recipient, row.frameHex]);
@@ -215,7 +216,8 @@ export function epochStagingRequestSigningBytes(
  */
 export function checkEpochStageRequest(input: {
   readonly genesis: Bytes.GenesisHash;
-  readonly principal: Bytes.SigningPublicKey;
+  /** The staging device's key bundle, taken from the host's verified ledger state. */
+  readonly principal: DeviceKeyBundle;
   readonly group: EpochStagedGroup;
 }) {
   return Result.gen(function* () {
@@ -223,20 +225,26 @@ export function checkEpochStageRequest(input: {
     const group = yield* ownEpochStagedGroup(input.group);
     if (group.genesis !== keyId(input.genesis.toBytes())) return yield* unauthorized();
     const record = yield* decodeRecord(group.record);
-    if (record.body.type !== 'ordinary' || !record.body.signer.equals(input.principal))
+    const principalId = yield* Bytes.deviceId(deviceIdOf(input.principal));
+    if (record.body.type !== 'ordinary' || !record.body.signer.equals(principalId))
       return yield* unauthorized();
-    yield* verifySignature(
-      input.principal.toBytes(),
-      recordSigningBytes(record.bodyBytes),
-      record.signature.toBytes()
+    yield* Result.mapError(
+      verifyCompositeSync(
+        input.principal.controlPublicKey,
+        RECORD_SIGNATURE_CONTEXT,
+        record.bodyBytes,
+        record.signature.toBytes()
+      ),
+      () => new EpochStagingError({ code: 'invalid-group' })
     );
+    const sender = yield* Bytes.signingPublicKey(input.principal.transportPublicKey);
     const epoch = yield* Bytes.epochNumber(group.epoch);
     for (const row of group.envelopes)
       yield* authenticateEpochEnvelopeSignature(
         {
           genesis: input.genesis,
           epoch,
-          sender: input.principal,
+          sender,
           recipient: yield* Bytes.signingPublicKey(fromHex(row.recipient)),
         },
         row.frame

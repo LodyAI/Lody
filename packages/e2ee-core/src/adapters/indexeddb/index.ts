@@ -4,7 +4,12 @@ import { Context, Effect, Layer, Result, Schema } from 'effect';
 import * as Bytes from '../../internal/foundation/bytes';
 import { bytesEqual } from '../../internal/foundation/cbor';
 import { keyId } from '../../internal/foundation/identifiers';
-import { LedgerPinStore, SubmissionJournal, type SubmissionOutcome } from '../../services/ledger';
+import {
+  LedgerPinStore,
+  SubmissionJournal,
+  type SubmissionOutcome,
+  type UpgradeHalt,
+} from '../../services/ledger';
 import { LedgerFeedStore, type LedgerFeedTail } from '../../services/stores';
 import { WorkspaceScope } from '../../services/workspace';
 import { LocalStoreError } from '../../services/errors';
@@ -59,6 +64,8 @@ const Submission = Schema.Struct({
   version: Schema.Literal(1),
   revision: Schema.Int,
   record: Schema.NullOr(Schema.Uint8Array),
+  /** Possession evidence journaled with an admission original. */
+  evidence: Schema.optionalKey(Schema.NullOr(Schema.Uint8Array)),
   outcome: Schema.NullOr(Schema.Literals(['Committed', 'Conflict'])),
   checkpoint: Schema.NullOr(Checkpoint),
 });
@@ -67,6 +74,7 @@ const Binding = Schema.Struct({
   workspaceId: Schema.String,
   genesis: Schema.String,
   device: Schema.String,
+  deviceId: Schema.String,
   installationId: Schema.String,
 });
 const Pairing = Schema.Struct({
@@ -178,6 +186,7 @@ const submissionRow = (value: unknown) =>
     if (
       !integer(r.revision) ||
       (r.record !== null && !blob(r.record, 8192)) ||
+      (r.evidence != null && (r.record === null || !blob(r.evidence, 16384))) ||
       (r.outcome !== null && (r.record === null || r.checkpoint === null)) ||
       (r.revision === 0 && (r.record !== null || r.outcome !== null || r.checkpoint !== null)) ||
       (r.revision > 0 && r.record === null && r.checkpoint === null) ||
@@ -191,6 +200,7 @@ const sameBinding = (a: typeof Binding.Type, b: typeof Binding.Type) =>
   a.workspaceId === b.workspaceId &&
   a.genesis === b.genesis &&
   a.device === b.device &&
+  a.deviceId === b.deviceId &&
   a.installationId === b.installationId;
 const pairingId = (b: typeof Binding.Type, purpose: string, session: string) =>
   JSON.stringify([
@@ -353,7 +363,123 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
           throw failure('EpochWriteObservations', 'corrupt');
         return new Uint8Array(value);
       };
+      const legacyUpgradeKey = 'upgrade-halt';
+      const upgradeKey = 'upgrade-halts';
+      const upgradeHalt = (value: unknown) => {
+        const row = value as { position?: unknown; head?: unknown } | null;
+        const head = Bytes.recordHash(row?.head);
+        if (
+          typeof row?.position !== 'number' ||
+          !Number.isSafeInteger(row.position) ||
+          row.position < 0 ||
+          Result.isFailure(head)
+        )
+          throw failure('LedgerPinStore', 'corrupt');
+        return { position: row.position, head: head.success };
+      };
+      /** Every recorded halt, earliest first. A single-slot row from an earlier build counts too. */
+      const upgradeHalts = (value: unknown, legacy: unknown) => {
+        if (value !== undefined && !Array.isArray(value))
+          throw failure('LedgerPinStore', 'corrupt');
+        const halts = [
+          ...(value ?? []).map(upgradeHalt),
+          ...(legacy === undefined ? [] : [upgradeHalt(legacy)]),
+        ];
+        return halts
+          .filter((halt, index) => halts.findIndex((other) => sameHalt(other, halt)) === index)
+          .sort(
+            (x, y) => x.position - y.position || compareBytes(x.head.toBytes(), y.head.toBytes())
+          );
+      };
+      const sameHalt = (x: UpgradeHalt, y: UpgradeHalt) =>
+        x.position === y.position && x.head.equals(y.head);
+      const compareBytes = (x: Uint8Array, y: Uint8Array) => {
+        for (let i = 0; i < Math.min(x.length, y.length); i++)
+          if (x[i] !== y[i]) return x[i]! - y[i]!;
+        return x.length - y.length;
+      };
+      /** The pin read's same-transaction halt, valid only until the next `record`/`clear`
+       * starts or ends (and at most one tick); never a cache of "not halted". */
+      let haltGeneration = 0;
+      let prefetchedHalt: { generation: number; value: UpgradeHalt | null } | undefined;
+      const invalidateHalt = () => {
+        haltGeneration++;
+        prefetchedHalt = undefined;
+      };
+      const readHalts = (tx: Transaction, next: (halts: UpgradeHalt[]) => void) =>
+        tx.request(tx.store('meta').get(upgradeKey), (value) =>
+          tx.request(tx.store('meta').get(legacyUpgradeKey), (legacy) =>
+            next(upgradeHalts(value, legacy))
+          )
+        );
+      const writeHalts = (tx: Transaction, halts: readonly UpgradeHalt[], done: () => void) =>
+        tx.request(
+          tx.store('meta').put(
+            halts.map((halt) => ({ position: halt.position, head: halt.head.toBytes() })),
+            upgradeKey
+          ),
+          () => tx.request(tx.store('meta').delete(legacyUpgradeKey), done)
+        );
+      const changeHalts = (
+        change: (halts: UpgradeHalt[]) => UpgradeHalt[] | null,
+        check: (halts: UpgradeHalt[]) => boolean
+      ) =>
+        Effect.suspend(() => {
+          invalidateHalt();
+          return run<void>('LedgerPinStore', ['meta'], 'readwrite', (tx, done) =>
+            readHalts(tx, (halts) => {
+              const next = change(halts);
+              if (next === null) {
+                done(undefined);
+                return;
+              }
+              writeHalts(tx, next, () =>
+                readHalts(tx, (saved) => {
+                  if (!check(saved)) throw failure('LedgerPinStore', 'corrupt');
+                  done(undefined);
+                })
+              );
+            })
+          ).pipe(Effect.ensuring(Effect.sync(invalidateHalt)));
+        });
+      const checkedHalt = (halt: UpgradeHalt) =>
+        Number.isSafeInteger(halt.position) && halt.position >= 0
+          ? Effect.void
+          : Effect.fail(failure('LedgerPinStore', 'corrupt'));
       const pins = LedgerPinStore.of({
+        upgradeRequired: {
+          read: () => {
+            const prefetched = prefetchedHalt;
+            prefetchedHalt = undefined;
+            return prefetched !== undefined && prefetched.generation === haltGeneration
+              ? Effect.succeed(prefetched.value)
+              : run<UpgradeHalt | null>('LedgerPinStore', ['meta'], 'readonly', (tx, done) =>
+                  readHalts(tx, (halts) => done(halts[0] ?? null))
+                );
+          },
+          record: (halt) =>
+            attempt('LedgerPinStore', () =>
+              checkedHalt(halt).pipe(
+                Effect.andThen(
+                  changeHalts(
+                    (halts) => (halts.some((h) => sameHalt(h, halt)) ? null : [...halts, halt]),
+                    (saved) => saved.some((h) => sameHalt(h, halt))
+                  )
+                )
+              )
+            ),
+          clear: (halt) =>
+            attempt('LedgerPinStore', () =>
+              checkedHalt(halt).pipe(
+                Effect.andThen(
+                  changeHalts(
+                    (halts) => halts.filter((h) => !sameHalt(h, halt)),
+                    (saved) => !saved.some((h) => sameHalt(h, halt))
+                  )
+                )
+              )
+            ),
+        },
         writeGrace: {
           read: () =>
             run<Uint8Array | null>('EpochWriteObservations', ['meta'], 'readonly', (tx, done) =>
@@ -389,9 +515,22 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
             }),
         },
         read: () =>
-          run<typeof Pin.Type>('LedgerPinStore', ['pin'], 'readonly', (tx, done) =>
-            tx.request(tx.store('pin').get(0), (v) => done(pinRow(v)))
-          ).pipe(
+          run<typeof Pin.Type>('LedgerPinStore', ['pin', 'meta'], 'readonly', (tx, done) => {
+            const generation = haltGeneration;
+            readHalts(tx, (halts) =>
+              tx.request(tx.store('pin').get(0), (v) => {
+                const pin = pinRow(v);
+                if (generation === haltGeneration) {
+                  const prefetch = { generation, value: halts[0] ?? null };
+                  prefetchedHalt = prefetch;
+                  setTimeout(() => {
+                    if (prefetchedHalt === prefetch) prefetchedHalt = undefined;
+                  }, 0);
+                }
+                done(pin);
+              })
+            );
+          }).pipe(
             Effect.map((r) => {
               pinRevision = r.revision;
               return publicCheckpoint(r.checkpoint);
@@ -451,6 +590,29 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
               const r = feedRow(v);
               done(r.tail ? copyTail('LedgerFeedStore', r.tail) : null);
             })
+          ),
+        recordAt: (count) =>
+          attempt('LedgerFeedStore', () =>
+            run<Uint8Array | null>('LedgerFeedStore', ['feed', 'records'], 'readonly', (tx, done) =>
+              tx.request(tx.store('feed').get(0), (v) => {
+                const r = feedRow(v);
+                if (
+                  !r.origin ||
+                  !r.tail ||
+                  !integer(count) ||
+                  count <= r.originCount ||
+                  count > r.tail.count
+                ) {
+                  done(null);
+                  return;
+                }
+                tx.request(tx.store('records').get(count), (record) => {
+                  if (!(record instanceof Uint8Array) || !blob(record, 8192))
+                    throw failure('LedgerFeedStore', 'corrupt');
+                  done(new Uint8Array(record));
+                });
+              })
+            )
           ),
         load: (maxRecords) =>
           attempt('LedgerFeedStore', () => {
@@ -696,6 +858,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
             a.revision === b.revision &&
             a.outcome === b.outcome &&
             sameBytes(a.record, b.record) &&
+            sameBytes(a.evidence ?? null, b.evidence ?? null) &&
             sameCheckpoint(a.checkpoint, b.checkpoint),
           () => done(undefined),
           'SubmissionJournal'
@@ -755,21 +918,26 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
                 const r = submissionRow(v);
                 done({
                   record: r.record === null ? null : new Uint8Array(r.record),
+                  evidence: r.evidence == null ? null : new Uint8Array(r.evidence),
                   outcome: r.outcome,
                   checkpoint: publicCheckpoint(r.checkpoint),
                 });
               })
             );
           }),
-        prepare: (anchor, input) =>
+        prepare: (anchor, input, evidenceInput) =>
           attempt('SubmissionJournal', () => {
             checkAnchor(anchor);
             const record = ownedRecord(input);
+            if (evidenceInput !== null && !blob(evidenceInput, 16384))
+              throw failure('SubmissionJournal', 'corrupt');
+            const evidence = evidenceInput && new Uint8Array(evidenceInput);
             return submission<number | null>((tx, done) =>
               tx.request(tx.store('submission').get(0), (v) => {
                 const r = submissionRow(v);
                 if (r.record !== null) {
-                  if (!bytesEqual(r.record, record)) throw failure('SubmissionJournal', 'conflict');
+                  if (!bytesEqual(r.record, record) || !sameBytes(r.evidence ?? null, evidence))
+                    throw failure('SubmissionJournal', 'conflict');
                   done(null);
                   return;
                 }
@@ -779,6 +947,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
                     ...r,
                     revision: nextRevision('SubmissionJournal', r.revision),
                     record,
+                    evidence,
                     outcome: null,
                   },
                   () => done(r.revision + 1)
@@ -816,6 +985,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
                     ...r,
                     revision: nextRevision('SubmissionJournal', r.revision),
                     record: null,
+                    evidence: null,
                     outcome: null,
                   },
                   () => done(true)
@@ -839,6 +1009,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
                     ...r,
                     revision: nextRevision('SubmissionJournal', r.revision),
                     record: null,
+                    evidence: null,
                     outcome: null,
                   },
                   done
@@ -850,7 +1021,8 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
       const ownBinding = (binding: ClientCustodyBinding) =>
         parse('ClientPairingOriginalStore', () => {
           const g = Result.getOrThrow(Bytes.genesisHash(binding.genesis.toBytes())),
-            device = Result.getOrThrow(Bytes.signingPublicKey(binding.device.toBytes()));
+            device = Result.getOrThrow(Bytes.signingPublicKey(binding.device.toBytes())),
+            deviceId = Result.getOrThrow(Bytes.deviceId(binding.deviceId.toBytes()));
           if (
             binding.accountId !== bound.accountId ||
             binding.workspaceId !== bound.workspaceId ||
@@ -861,6 +1033,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
           const raw = {
             ...bound,
             device: keyId(device.toBytes()),
+            deviceId: keyId(deviceId.toBytes()),
             installationId: binding.installationId,
           };
           return {
@@ -870,6 +1043,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
               workspaceId: bound.workspaceId,
               genesis: g,
               device,
+              deviceId,
               installationId: binding.installationId,
             },
           };

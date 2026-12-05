@@ -413,6 +413,7 @@ export const messageQueueItemSchema = schema.LoroMap({
   acpSessionConfig: acpSessionConfigSchema,
   /** Optional origin metadata preserved when the queued item promotes to history. */
   author: schema.Any({ required: false }),
+  derivedFrom: schema.LoroMap({sessionId:schema.String(),userTurnId:schema.String()},{required:false}),
   /** Encrypted only: the author's signed execution intent; promotion copies it. */
   e2eeIntent: schema.String({ required: false }),
 });
@@ -455,6 +456,8 @@ const sessionAcpRuntimeConfigDocSchema = schema.LoroMap(
       schema.LoroMap({
         name: schema.String(),
         description: schema.String({ required: false }),
+        kind: schema.String<'command' | 'skill'>({ required: false }),
+        inputHint: schema.String({ required: false }),
       }),
       undefined,
       { required: false }

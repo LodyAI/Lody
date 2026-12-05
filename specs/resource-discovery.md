@@ -67,11 +67,15 @@ Daemon-hosted discovery reads the daemon's current catalogs without forcing meta
 or Flock synchronization. The daemon holds a workspace Flock reader room even without
 a renderer or selected external MCP. Queried authorized machine catalogs also keep
 one background reader per key for the daemon lifetime. Acquisition runs in the background with capped
-I/O retry backoff; existing transport recovery owns reconnects. Startup never waits for
-network catch-up. Reads share a short first-baseline budget; before confirmation they
-return cached rows with `sync.state: syncing`, downgrade catalog-dependent negative
+I/O retry backoff; existing transport recovery owns reconnects. Startup never waits for network catch-up. Reads are local-first: they share a short
+sync wait budget for fresh remote updates, while this Machine's own Flock and any
+Flock or metadata with a persisted SQLite remote checkpoint remain immediately usable
+on timeout. Only genuinely cold catalogs without persisted state return
+`sync: { state: "syncing", reason: "catalog_syncing", listComplete: false }` (never
+`retryable: true` on an `ok: true` response), downgrade catalog-dependent negative
 verdicts to `unknown/catalog_syncing`, and report missing get results as retryable
-`CATALOG_SYNCING`. After a baseline, reads do not wait again. Role proposal target
+`CATALOG_SYNCING`; one cold remote Machine degrades only its own rows and never marks
+an already-populated Role list as syncing. After a baseline, reads do not wait again. Role proposal target
 validation separately synchronizes metadata and the authorized target Machine catalog;
 synchronization failure is retryable and publishes no proposal. Workspace shutdown releases reader interest before destroying the same Repo. Standalone CLI
 catalog synchronization failures fail the read rather than claiming an empty result.

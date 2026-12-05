@@ -50,6 +50,15 @@ PR review Markdown offers per-image HTTPS loading; automatic loading is a
 device-local preference, off by default. The isolated desktop image document
 keeps the main renderer's image policy unchanged. [Decision](../../../../../.agents/notes/implemented/feature/2026-11-02-pr-remote-images.md).
 
+## Plugins
+
+Settings → Plugins lists workspace pins and machine installations. Open a plugin to see its workspace page without an online machine, or select an installation for its machine page. Machine detail also hosts machine pages; Project Settings hosts project pages. `useLody().settings.open()` opens the caller's detail; pass `pageId` or `pluginId:pageId` to select a custom page.
+
+Custom pages can embed `PluginConfigForm` for declarative fields or `PluginSecretField` to open the host's password editor. Only the host handles the submitted value; the callback receives configured status after `plugin/control` saves to the selected machine. Approving a remote digest and granting a machine owner's development session permission to hot-reload are separate actions. **Dev HMR Trusted · Revoke** revokes the development lease without opening Settings.
+The setup dialog keeps existing credentials masked; leaving a configured field untouched
+preserves its stored value. Web startup with `?safeMode=1` and desktop startup with
+`--safe-mode` bypass client bundles, themes and styles.
+
 ## Helper text and info buttons
 
 A visible helper under a row, field or form section is reserved for what the
@@ -90,8 +99,14 @@ provider-list fallback when catalog discovery fails.
 
 Its Provider login and API-key actions prepare or resume the selected
 machine's durable ProviderSetupTask, then authenticate that pending config in the
-existing authentication panel. Preparation, failure and retry stay in the Provider
-action; they never replace the wizard with another setup page. Switching workspace
+existing authentication panel. Add endpoint opens the existing form and starts the
+same preparation in the background; saving waits for a management target. A first
+connection can therefore be a custom gateway without logging into a built-in
+provider. Awaiting-auth and failed pending configs keep their saved endpoint rows
+editable, with retry available after correcting a failed setup. Only publication
+enables progression to session-default configuration.
+Preparation, failure and retry stay in the current Provider section; they never
+replace the wizard with another setup page. Switching workspace
 or machine resets local action state without discarding durable tasks.
 Skipping the wizard does not mark it complete. Review retains its progressive
 check display, but completion also requires an online device, a published config,
@@ -129,6 +144,10 @@ and disables every write, including sign-in: a mirrored list says what the machi
 holds, not what it would accept. The page offers sign-in only where it can read the
 runtime's authentication directory and confirm the result. With RPC available its
 answer always wins; the rows are never merged with it.
+
+The Support tab patches only `harnessFeedback.enabled` in Sorbet Host settings on the
+selected machine. It defaults to off; ACP and TUI register `harness_feedback` when
+assembling a new Session, so changing it leaves existing tool lists intact.
 
 ### Session defaults
 

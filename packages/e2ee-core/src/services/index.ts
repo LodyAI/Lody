@@ -49,6 +49,7 @@ export {
   type SubmissionEntry,
   type SubmissionOutcome,
   type SubmissionResult,
+  type UpgradeHalt,
 } from './ledger';
 export {
   DeliveryOutbox,
@@ -74,6 +75,7 @@ export {
   ClientCustodyError,
   ClientKeyCustody,
   ClientInstallationStore,
+  CLIENT_IDENTITY_PURPOSES,
   CLIENT_KEY_PURPOSES,
   type ClientCustodyBinding,
   type ClientCustodyScope,

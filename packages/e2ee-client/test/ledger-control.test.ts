@@ -17,9 +17,14 @@ import {
   signLedgerSnapshot,
   verifyLedger,
 } from '@lody/e2ee-core/protocol';
-import { Bytes } from '@lody/e2ee-core';
+import { Bytes, LedgerSubmission, VerifiedLedger } from '@lody/e2ee-core';
 import {
   LedgerFeedSource,
+  LedgerFeedStore,
+  LedgerPinStore,
+  LedgerViewSource,
+  LedgerViewSourceError,
+  SubmissionJournal,
   LedgerLog,
   LedgerLogError,
   LedgerSync,
@@ -64,7 +69,7 @@ async function setupLedgerControlFixture(workspaceId: string) {
   const nextBody = ok(
     encodeCbor([
       verified.view.head.toBytes(),
-      f.owner.raw,
+      f.owner.deviceId.toBytes(),
       [
         7,
         1,
@@ -81,18 +86,20 @@ async function setupLedgerControlFixture(workspaceId: string) {
     ])
   );
   const nextRecord = await Effect.runPromise(
-    signLedgerRecord(ok(prepareLedgerRecord(verified.view, nextBody)), f.owner.signer)
+    signLedgerRecord(ok(prepareLedgerRecord(verified.view, nextBody)), f.owner.ledgerSigner)
   );
   const ws = Layer.succeed(WorkspaceScope, { genesis: f.context.genesis });
   const stores = (suffix: string) =>
     Layer.mergeAll(
       ws,
-      sqliteLedgerFeedStore({ path: join(dir, `feed-${suffix}.sqlite`), mode: 'create' }).pipe(
-        Layer.provide(ws)
-      ),
-      sqliteLedgerPinStore({ path: join(dir, `pins-${suffix}.sqlite`), mode: 'create' }).pipe(
-        Layer.provide(ws)
-      ),
+      sqliteLedgerFeedStore({
+        path: join(dir, `feed-${suffix}.sqlite`),
+        mode: 'create-or-open',
+      }).pipe(Layer.provide(ws)),
+      sqliteLedgerPinStore({
+        path: join(dir, `pins-${suffix}.sqlite`),
+        mode: 'create-or-open',
+      }).pipe(Layer.provide(ws)),
       sqliteSubmissionJournal({ path: join(dir, `journal-${suffix}.sqlite`) }).pipe(
         Layer.provide(ws)
       )
@@ -213,6 +220,86 @@ describe('personalLedgerControl suffix readFrom', () => {
           )
         );
       }
+    } finally {
+      await fx.cleanup();
+    }
+  });
+});
+
+describe('personalLedgerControl submission recovery', () => {
+  it('after a restart, settles an uncertain append from the retained feed frame without a full log read', async () => {
+    const fx = await setupLedgerControlFixture('workspace-B');
+    try {
+      let fullReads = 0;
+      const feedSource = Layer.succeed(LedgerFeedSource, {
+        readAfter: (offset) =>
+          Effect.sync(() => {
+            const start = Number(offset.split('/')[1] ?? '0');
+            return {
+              requestOffset: offset,
+              nextOffset: `opaque/${fx.records.length}`,
+              records: fx.records.slice(start),
+              upToDate: true,
+            };
+          }),
+      });
+      const log = Layer.succeed(LedgerLog, {
+        read: () =>
+          Effect.suspend(() => {
+            fullReads++;
+            return Effect.fail(new LedgerLogError({}));
+          }),
+        appendCas: () => Effect.fail(new LedgerLogError({})),
+      });
+      const attempt = <A, E>(
+        use: (submission: LedgerSubmission['Service']) => Effect.Effect<A, E>
+      ) =>
+        Effect.runPromise(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const ctx = yield* Layer.build(
+                personalLedgerControl({ approval: fx.approval }).pipe(
+                  Layer.provide(Layer.mergeAll(fx.stores('r'), feedSource, log))
+                )
+              );
+              const sync = Context.get(ctx, LedgerSync);
+              const ports = Layer.succeedContext(
+                Context.pick(LedgerLog, LedgerPinStore, LedgerFeedStore, SubmissionJournal)(ctx)
+              );
+              const ws = Layer.succeed(WorkspaceScope, { genesis: fx.f.context.genesis });
+              const verified = VerifiedLedger.layer.pipe(
+                Layer.provide(ports),
+                Layer.provide(ws),
+                Layer.provide(
+                  Layer.succeed(LedgerViewSource, {
+                    current: () =>
+                      sync.refresh().pipe(
+                        Effect.map((state) => state.view),
+                        Effect.mapError((cause) => new LedgerViewSourceError({ cause }))
+                      ),
+                  })
+                )
+              );
+              const built = yield* Layer.build(
+                LedgerSubmission.layer.pipe(
+                  Layer.provideMerge(verified),
+                  Layer.provide(ports),
+                  Layer.provide(ws)
+                )
+              );
+              return yield* use(Context.get(built, LedgerSubmission));
+            })
+          )
+        );
+      const uncertain = await attempt((submission) =>
+        Effect.result(submission.submit(fx.nextRecord))
+      );
+      expect(Result.isFailure(uncertain)).toBe(true);
+      // The append landed after all; only the restarted process learns of it.
+      fx.records.push(fx.nextRecord);
+      const settled = await attempt((submission) => submission.resume());
+      expect(settled?.outcome).toBe('Committed');
+      expect(fullReads).toBe(0);
     } finally {
       await fx.cleanup();
     }

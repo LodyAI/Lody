@@ -1,3 +1,4 @@
+import { parseLedgerAppend } from '@lody/e2ee-core/protocol';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,13 +11,14 @@ import { Bytes } from '@lody/e2ee-core';
 import {
   signGenesisRecord,
   prepareDeviceAdmission,
-  prepareJoinRequest,
+  prepareMemberJoin,
   prepareLedgerCommand,
 } from '@lody/e2ee-core/protocol';
 import { hashRecordBytes, verifyLedger } from '@lody/e2ee-core/protocol';
 import { signLedgerRecord } from '@lody/e2ee-core/protocol';
 import { frameLedgerRecord } from '@lody/e2ee-core/protocol';
 import { makeSqliteProtectedEpochKeys } from '@lody/e2ee-core/internal';
+import { withInitialDeclaration } from './ledger-fixture';
 import { generateDevice } from '../src/platform/device';
 import { makeLabHostSession } from '../src/platform/host-session';
 import { makeLabHttpIdentity } from '../src/platform/http-identity';
@@ -40,11 +42,10 @@ it('closes and reopens the actual whole host, reconciles committed CAS/Pending s
           const material = new Uint8Array(32).fill(191);
           const membership = ok(Bytes.membershipId(new Uint8Array(16).fill(192)));
           const genesis = yield* signGenesisRecord({
-            signer: owner,
+            signer: owner.ledgerSigner,
             initialKey: ok(Bytes.epochKey(material)),
             membershipId: membership,
             userId: ok(Bytes.userId(new Uint8Array(32).fill(193))),
-            encryptionPublicKey: owner.enc,
           });
           // Pins are independently witnessed signed originals, never host receipts,
           // endpoint JSON or SQLite-selected head/count.
@@ -85,7 +86,9 @@ it('closes and reopens the actual whole host, reconciles committed CAS/Pending s
             const candidate =
               request.method === 'POST' &&
               new URL(request.url).pathname.endsWith('/control/append-cas')
-                ? new Uint8Array(await request.clone().arrayBuffer()).subarray(4)
+                ? Result.getOrThrow(
+                    parseLedgerAppend(new Uint8Array(await request.clone().arrayBuffer()))
+                  ).record
                 : undefined;
             const response = await fetch(request);
             if (candidate) {
@@ -187,11 +190,10 @@ it('closes and reopens the actual whole host, reconciles committed CAS/Pending s
           const proof = yield* prepareDeviceAdmission({
             genesis: genesis.genesis,
             membershipId: membership,
-            signer: peer,
-            encryptionPublicKey: peer.enc,
+            signer: peer.ledgerSigner,
             kind: 'personal',
           });
-          const admission = yield* first.submit(proof);
+          const admission = yield* first.submit(proof.command, proof.evidence);
           expect(admission.outcome).toBe('Committed');
           expect(originals.at(-1)).toEqual(admission.record);
           yield* first.acknowledge(admission);
@@ -205,10 +207,9 @@ it('closes and reopens the actual whole host, reconciles committed CAS/Pending s
             expect(yield* second.text(model)).toBe(`before-${model}`);
           }
           const joinAuth = yield* identity.authenticate(joiner, 'unbound');
-          const joinRequest = yield* prepareJoinRequest({
+          const joinRequest = yield* prepareMemberJoin({
             genesis: genesis.genesis,
-            signer: joiner,
-            encryptionPublicKey: joiner.enc,
+            signer: joiner.ledgerSigner,
             userId: ok(Bytes.userId(new Uint8Array(32).fill(194))),
             requestId: ok(Bytes.requestId(new Uint8Array(16).fill(195))),
             expiresAt: null,
@@ -246,11 +247,14 @@ it('closes and reopens the actual whole host, reconciles committed CAS/Pending s
           const thirdProof = yield* prepareDeviceAdmission({
             genesis: genesis.genesis,
             membershipId: membership,
-            signer: third,
-            encryptionPublicKey: third.enc,
+            signer: third.ledgerSigner,
             kind: 'personal',
           });
-          expect(Result.isFailure(yield* Effect.result(first.submit(thirdProof)))).toBe(true);
+          expect(
+            Result.isFailure(
+              yield* Effect.result(first.submit(thirdProof.command, thirdProof.evidence))
+            )
+          ).toBe(true);
           const journal = new Database(join(directory, 'owner-journal.sqlite'), { readonly: true });
           let pendingRecord: Uint8Array;
           try {
@@ -278,10 +282,11 @@ it('closes and reopens the actual whole host, reconciles committed CAS/Pending s
             )
           );
           expect(originals.at(-1)).toEqual(pendingRecord);
+          // Genesis, the creator's initial [9, [1, 2]], the first admission and the pending one.
           expect(
             ok(verifyLedger({ anchor: genesis.genesis, records: originals, checkpoint: point() }))
               .length
-          ).toBe(3);
+          ).toBe(4);
           expect(Result.isFailure(yield* Effect.result(host.current()))).toBe(true);
           const localOwner = (yield* first.current()).view;
           const localPeer = (yield* second.current()).view;
@@ -318,12 +323,12 @@ it('closes and reopens the actual whole host, reconciles committed CAS/Pending s
           });
           try {
             expect(reopenedCheckpoint.prepare('SELECT count FROM creation').get()).toEqual({
-              count: 3,
+              count: 4,
             });
           } finally {
             reopenedCheckpoint.close();
           }
-          expect((yield* reopenedHost.current()).view.length).toBe(3);
+          expect((yield* reopenedHost.current()).view.length).toBe(4);
           expect((yield* reopenedHost.registry.get(genesis.genesis))?.record).toEqual(
             genesis.record
           );
@@ -340,7 +345,7 @@ it('closes and reopens the actual whole host, reconciles committed CAS/Pending s
           expect(resumed?.outcome).toBe('Committed');
           expect(resumed?.record).toEqual(pendingRecord);
           yield* ownerAgain.acknowledge(resumed!);
-          expect((yield* reopenedHost.current()).view.length).toBe(3);
+          expect((yield* reopenedHost.current()).view.length).toBe(4);
           const credentialDb = new Database(join(hostDirectory, 'credentials.sqlite'), {
             readonly: true,
           });
@@ -403,11 +408,10 @@ it('denies output while a witnessed revocation checkpoint cannot persist, then p
             peer = yield* generateDevice();
           const membership = ok(Bytes.membershipId(new Uint8Array(16).fill(201)));
           const genesis = yield* signGenesisRecord({
-            signer: owner,
+            signer: owner.ledgerSigner,
             initialKey: ok(Bytes.epochKey(new Uint8Array(32).fill(202))),
             membershipId: membership,
             userId: ok(Bytes.userId(new Uint8Array(32).fill(203))),
-            encryptionPublicKey: owner.enc,
           });
           const host = yield* makeLabHostSession({
             directory: join(directory, 'host'),
@@ -423,28 +427,44 @@ it('denies output while a witnessed revocation checkpoint cannot persist, then p
           });
           const unbound = yield* identity.authenticate(owner, 'unbound');
           yield* unbound.createWorkspace(genesis.record);
-          const initial = ok(
-            verifyLedger({
-              anchor: genesis.genesis,
-              records: [genesis.record],
-              checkpoint: { head: hashRecordBytes(genesis.record), length: 1 },
-            })
+          const declared = yield* withInitialDeclaration(
+            ok(
+              verifyLedger({
+                anchor: genesis.genesis,
+                records: [genesis.record],
+                checkpoint: { head: hashRecordBytes(genesis.record), length: 1 },
+              })
+            ),
+            owner.deviceId,
+            owner.ledgerSigner
           );
+          const initial = declared.view;
           const proof = yield* prepareDeviceAdmission({
             genesis: genesis.genesis,
             membershipId: membership,
-            signer: peer,
-            encryptionPublicKey: peer.enc,
+            signer: peer.ledgerSigner,
             kind: 'personal',
           });
           const admitted = yield* signLedgerRecord(
-            ok(prepareLedgerCommand(initial, owner.publicKey, proof)),
-            owner
+            ok(prepareLedgerCommand(initial, owner.deviceId, proof.command)),
+            owner.ledgerSigner
           );
           const position = (yield* host.current()).offset;
-          const inserted = yield* Effect.promise(() =>
+          const declaredAt = yield* Effect.promise(() =>
             host.creation.stream.appendCas({
               expectedOffset: position,
+              part: {
+                contentType: 'application/octet-stream',
+                body: ok(frameLedgerRecord(declared.record)),
+              },
+            })
+          );
+          if (!declaredAt.ok || declaredAt.result.kind !== 'ok')
+            throw new Error('declaration append refused');
+          const afterDeclaration = declaredAt.result.value.nextOffset;
+          const inserted = yield* Effect.promise(() =>
+            host.creation.stream.appendCas({
+              expectedOffset: afterDeclaration,
               part: {
                 contentType: 'application/octet-stream',
                 body: ok(frameLedgerRecord(admitted)),
@@ -456,18 +476,18 @@ it('denies output while a witnessed revocation checkpoint cannot persist, then p
           const before = ok(
             verifyLedger({
               anchor: genesis.genesis,
-              records: [genesis.record, admitted],
-              checkpoint: { head: hashRecordBytes(admitted), length: 2 },
+              records: [genesis.record, declared.record, admitted],
+              checkpoint: { head: hashRecordBytes(admitted), length: 3 },
             })
           );
           const revoked = yield* signLedgerRecord(
             ok(
-              prepareLedgerCommand(before, owner.publicKey, {
+              prepareLedgerCommand(before, owner.deviceId, {
                 _tag: 'RevokeDevice',
-                target: peer.publicKey,
+                target: peer.deviceId,
               })
             ),
-            owner
+            owner.ledgerSigner
           );
           const ownerAuth = yield* identity.authenticate(owner),
             peerAuth = yield* identity.authenticate(peer);
@@ -511,7 +531,7 @@ it('denies output while a witnessed revocation checkpoint cannot persist, then p
           expect(actual.ok && actual.result.payload.body).toEqual(
             new Uint8Array(
               Buffer.concat(
-                [genesis.record, admitted, revoked].map((record) =>
+                [genesis.record, declared.record, admitted, revoked].map((record) =>
                   Buffer.from(ok(frameLedgerRecord(record)))
                 )
               )
@@ -551,8 +571,8 @@ it('denies output while a witnessed revocation checkpoint cannot persist, then p
           const removed = ok(
             verifyLedger({
               anchor: genesis.genesis,
-              records: [genesis.record, admitted, revoked],
-              checkpoint: { head: hashRecordBytes(revoked), length: 3 },
+              records: [genesis.record, declared.record, admitted, revoked],
+              checkpoint: { head: hashRecordBytes(revoked), length: 4 },
             })
           );
           expect(
@@ -582,9 +602,8 @@ it('rereads native control before authorizing a new content stream and refuses m
         Effect.gen(function* () {
           const owner = yield* generateDevice();
           const genesis = yield* signGenesisRecord({
-            signer: owner,
+            signer: owner.ledgerSigner,
             initialKey: ok(Bytes.epochKey(new Uint8Array(32).fill(221))),
-            encryptionPublicKey: owner.enc,
             membershipId: ok(Bytes.membershipId(new Uint8Array(16).fill(222))),
             userId: ok(Bytes.userId(new Uint8Array(32).fill(223))),
           });

@@ -16,10 +16,12 @@ import {
   decodeCandidateEnvelopesCbor,
   encodeCbor,
   encodeCandidateEnvelopesCbor,
+  MAX_CANDIDATE_ENVELOPES_BYTES,
 } from '../foundation/cbor';
 import { copyEpochKeyBytes, disposeEpochKey } from '../foundation/epoch-key';
 import { keyId } from '../foundation/identifiers';
 import {
+  isEpochPublication,
   decodeRecord,
   epochHistoryPacket,
   extendLedger,
@@ -27,13 +29,13 @@ import {
   hasVerifiedCheckpoint,
   hasVerifiedRecordHash,
   type LedgerView,
-  type Operation,
 } from '../ledger';
 import { internalViewState } from '../ledger/replay';
 import { prepareLedgerRecord, signLedgerRecord } from '../ledger/signing';
 import { VerifiedLedger, type VerifiedLedgerError } from '../ledger/verified-ledger';
 import { makeAdmissionGate, own, ownIdentity } from '../lifecycle';
 import { LedgerSubmission, SubmissionError, type SubmissionFailure } from '../submission';
+import { appendDueCheckpoint, isWriterPrefixRecord } from '../submission/checkpoint';
 import type { ContentError, ValidationError } from '../foundation/errors';
 import type { LedgerError } from '../ledger/errors';
 import type { HpkePrimitiveError } from '../crypto/hpke';
@@ -132,18 +134,10 @@ export interface EpochPublishResult extends SubmissionResult {
 }
 
 const MAX_BLOB = 24576;
-const MAX_ENVELOPES = 2 * 1024 * 1024;
+const MAX_ENVELOPES = MAX_CANDIDATE_ENVELOPES_BYTES;
 const purpose = new TextEncoder().encode('lody-e2ee/local-epoch-candidate/v1\0');
 const HEADER = purpose.length + 32 * 6 + 4 * 3;
-const publication = (
-  operation: Operation
-): operation is Extract<
-  Operation,
-  { type: 'publishEpoch' | 'removeMemberAndPublishEpoch' | 'abandonEpoch' }
-> =>
-  operation.type === 'abandonEpoch' ||
-  operation.type === 'publishEpoch' ||
-  operation.type === 'removeMemberAndPublishEpoch';
+const publication = isEpochPublication;
 const fromHex = (hex: string) => Uint8Array.from(hex.match(/../g) ?? [], (x) => parseInt(x, 16));
 const same = (a: EpochCandidateRow, b: EpochCandidateRow) =>
   a.id === b.id &&
@@ -204,8 +198,11 @@ export class EpochPublisher extends Context.Service<
     EpochPublisher,
     Effect.gen(function* () {
       const anchor = (yield* WorkspaceScope).genesis;
-      const signer = ownIdentity(yield* DeviceIdentity).signer;
+      const identity = ownIdentity(yield* DeviceIdentity);
+      const signer = identity.signer;
       const publicKey = signer.publicKey;
+      const ledgerSigner = identity.ledgerSigner;
+      const deviceId = Result.getOrThrow(Bytes.deviceId(ledgerSigner.deviceId));
       const ledger = yield* VerifiedLedger;
       const installed = yield* InstalledEpochKeys;
       const protector = own(yield* CandidateProtector);
@@ -274,7 +271,7 @@ export class EpochPublisher extends Context.Service<
         const decoded = Result.getOrThrow(decodeRecord(row.record));
         if (
           decoded.body.type !== 'ordinary' ||
-          !decoded.body.signer.equals(publicKey) ||
+          !decoded.body.signer.equals(deviceId) ||
           !bytesEqual(decoded.body.previousHash.toBytes(), row.parent) ||
           !publication(decoded.body.operation) ||
           decoded.body.operation.epoch !== row.epoch ||
@@ -526,7 +523,7 @@ export class EpochPublisher extends Context.Service<
         if (!entry.record) return null;
         const parsed = yield* Effect.fromResult(decodeRecord(entry.record));
         if (parsed.body.type !== 'ordinary' || !publication(parsed.body.operation)) return null;
-        if (!parsed.body.signer.equals(publicKey)) return yield* fail('corrupt');
+        if (!parsed.body.signer.equals(deviceId)) return yield* fail('corrupt');
         const known = yield* current();
         const locator = getCommittedEpochStagingKey(known, parsed.body.operation.epoch);
         const published =
@@ -649,7 +646,7 @@ export class EpochPublisher extends Context.Service<
         const body = yield* Effect.fromResult(
           encodeCbor([
             view.head.toBytes(),
-            publicKey.toBytes(),
+            deviceId.toBytes(),
             baseEpoch !== undefined
               ? [11, epoch, commitment.toBytes(), baseEpoch, packet]
               : target
@@ -658,7 +655,7 @@ export class EpochPublisher extends Context.Service<
           ])
         );
         const proposal = yield* Effect.fromResult(prepareLedgerRecord(view, body));
-        const record = yield* signLedgerRecord(proposal, signer);
+        const record = yield* signLedgerRecord(proposal, ledgerSigner);
         const proposed = yield* Effect.fromResult(
           extendLedger(view, [record], { head: hashRecordBytes(record), length: view.length + 1 })
         );
@@ -731,6 +728,18 @@ export class EpochPublisher extends Context.Service<
         return { ...row, blob };
       });
 
+      const settleCheckpoint = Effect.fnUntraced(function* (
+        submitted: Effect.Effect<SubmissionResult | null, SubmissionFailure>
+      ) {
+        const done = yield* submit(submitted);
+        if (!done) return yield* fail('context-changed');
+        const entry = yield* submit(submission.pending());
+        const view = yield* current();
+        if (!entry.checkpoint || !Result.getOrThrow(hasVerifiedCheckpoint(view, entry.checkpoint)))
+          return yield* fail('context-changed');
+        yield* submit(submission.acknowledge(done));
+      });
+
       const publish = Effect.fnUntraced(function* (
         removing?: Bytes.MembershipId,
         baseEpoch?: number
@@ -738,7 +747,7 @@ export class EpochPublisher extends Context.Service<
         const target = removing
           ? yield* Effect.fromResult(Bytes.membershipId(removing.toBytes()))
           : undefined;
-        const view = yield* current();
+        let view = yield* current();
         const existing = yield* loadActive();
         if (existing) {
           const decoded = yield* Effect.fromResult(decodeRecord(existing.record));
@@ -768,7 +777,9 @@ export class EpochPublisher extends Context.Service<
           }
         }
         const pending = yield* submit(submission.pending());
-        if (pending.record) {
+        if (pending.record && isWriterPrefixRecord(pending.record))
+          yield* settleCheckpoint(submission.resume());
+        else if (pending.record) {
           const decoded = yield* Effect.fromResult(decodeRecord(pending.record));
           if (decoded.body.type !== 'ordinary' || !publication(decoded.body.operation))
             return yield* fail('busy');
@@ -785,6 +796,12 @@ export class EpochPublisher extends Context.Service<
           const recovered = yield* recoverMissing();
           return recovered ?? (yield* fail('candidate-missing'));
         }
+        view = yield* appendDueCheckpoint(
+          current,
+          ledgerSigner,
+          (record) => settleCheckpoint(submission.submit(record)),
+          () => fail('context-changed')
+        );
         yield* manager(view, target);
         const viewState = internalViewState(view);
         if (!viewState) return yield* fail('unauthorized');

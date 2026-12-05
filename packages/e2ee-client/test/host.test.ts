@@ -5,8 +5,9 @@ import type {
 import { describe, expect, it } from 'vitest';
 import { Deferred, Effect, Exit, Fiber, Result } from 'effect';
 import { TestClock } from 'effect/testing';
-import { signLedgerSnapshot } from '@lody/e2ee-core/protocol';
+import { Bytes, signLedgerSnapshot } from '@lody/e2ee-core/protocol';
 import { envelopeFixture } from '../../e2ee-core/test/keys/fixture';
+import { deriveXWingPublicKey } from '@lody/e2ee-core/internal';
 import { assertPersonalAdmission, verifyPersonalHistory } from '../src/admission';
 import {
   encodePersonalInvitation,
@@ -40,28 +41,33 @@ describe('portable personal host admission boundary', () => {
       workspaceId: offer.workspaceId,
       genesis: f.context.genesis,
       device: f.phone.publicKey,
+      deviceId: f.phone.deviceId,
       installationId: 'aa'.repeat(32),
     };
     const request = {
       ...offer,
+      deviceId: hex(f.phone.deviceId.toBytes()),
       signingPublicKey: hex(f.phone.raw),
-      encryptionPublicKey: f
-        .view()
-        .inspectState()
-        .devices.get(hex(f.phone.raw))!
-        .encryptionPublicKey.toBytes()
-        .reduce((s, n) => s + n.toString(16).padStart(2, '0'), ''),
     };
     expect(Result.isSuccess(assertPersonalAdmission(binding, request, approval.view))).toBe(true);
     for (const wrong of [
       { ...request, membershipId: 'bb'.repeat(16) },
-      { ...request, encryptionPublicKey: 'cc'.repeat(32) },
       { ...request, signingPublicKey: hex(f.owner.raw) },
+      { ...request, deviceId: hex(f.owner.deviceId.toBytes()) },
     ])
       expect(Result.isFailure(assertPersonalAdmission(binding, wrong, approval.view))).toBe(true);
     expect(
       Result.isFailure(
         assertPersonalAdmission({ ...binding, workspaceId: 'foreign' }, request, approval.view)
+      )
+    ).toBe(true);
+    expect(
+      Result.isFailure(
+        assertPersonalAdmission(
+          { ...binding, deviceId: f.owner.deviceId },
+          { ...request, deviceId: hex(f.owner.deviceId.toBytes()) },
+          approval.view
+        )
       )
     ).toBe(true);
     expect(encodePersonalInvitation(receipt).length).toBeGreaterThan(0);
@@ -241,7 +247,7 @@ it.each(['partial', 'adopt-failure', 'blocked-peer'] as const)(
             local,
             genesis: f.context.genesis,
             membershipId: ok(Bytes.membershipId(new Uint8Array(16).fill(10))),
-            personalSigner: f.owner.signer,
+            personalSigner: f.owner.ledgerSigner,
             ledger: () => Effect.sync(view),
             installed,
             trust: {
@@ -260,7 +266,7 @@ it.each(['partial', 'adopt-failure', 'blocked-peer'] as const)(
           const body = ok(
             encodeCbor([
               view().head.toBytes(),
-              f.owner.raw,
+              f.owner.deviceId.toBytes(),
               [
                 7,
                 1,
@@ -277,7 +283,7 @@ it.each(['partial', 'adopt-failure', 'blocked-peer'] as const)(
             ])
           );
           records.push(
-            yield* signLedgerRecord(ok(prepareLedgerRecord(view(), body)), f.owner.signer)
+            yield* signLedgerRecord(ok(prepareLedgerRecord(view(), body)), f.owner.ledgerSigner)
           );
           const latest = {
             sender: f.owner.publicKey,
@@ -297,7 +303,10 @@ it.each(['partial', 'adopt-failure', 'blocked-peer'] as const)(
             failAdoption = failure === 'adopt-failure';
           const personal = {
             ...f.ed(23).signer,
-            encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(23))),
+            encryptionPublicKey: ok(
+              Bytes.encryptionPublicKey(deriveXWingPublicKey(new Uint8Array(32).fill(23))!)
+            ),
+            ledgerSigner: f.ed(23).ledgerSigner,
           };
           const target: import('../src/recovery-restore').RecoveryRestoreTarget = {
             id: 'workspace',
@@ -312,7 +321,7 @@ it.each(['partial', 'adopt-failure', 'blocked-peer'] as const)(
                 yield* Effect.addFinalizer(() => Effect.sync(() => keys.dispose()));
                 return {
                   personal,
-                  personalSigner: personal,
+                  personalSigner: personal.ledgerSigner,
                   ledger: () => Effect.sync(view),
                   installed: keys,
                   fetchCurrentEnvelope: fetchEnvelope,

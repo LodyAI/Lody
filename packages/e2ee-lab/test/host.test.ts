@@ -1,17 +1,16 @@
 import { StreamsClient } from '@loro-dev/streams-client';
-import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
 import Database from 'better-sqlite3';
 import { Effect, Result } from 'effect';
 import { describe, expect, it } from 'vitest';
 import { Bytes } from '@lody/e2ee-core';
-import { decodeCbor, encodeCbor, verifySignature, type CborValue } from '@lody/e2ee-core/protocol';
-import { hashRecordBytes, verifyLedger, recordSigningBytes } from '@lody/e2ee-core/protocol';
+import { decodeCbor, type CborValue } from '@lody/e2ee-core/protocol';
+import { hashRecordBytes, verifyLedger, frameLedgerAppend } from '@lody/e2ee-core/protocol';
 import { prepareDeviceAdmission, prepareLedgerCommand } from '@lody/e2ee-core/protocol';
 import { signLedgerRecord } from '@lody/e2ee-core/protocol';
-import { frameLedgerRecord } from '@lody/e2ee-core/protocol';
 import { fixture } from './ledger-fixture';
+import { signRecord, testDevice } from '../../e2ee-core/test/ledger-devices';
 import { makeLabCredentials, labPossessionMessage } from '../src/platform/credentials';
 import { makeLabControlGateway, LabControlGatewayError } from '../src/platform/control-gateway';
 import { makeLabHttpHost } from '../src/platform/host';
@@ -19,27 +18,10 @@ import { makeLabHttpIdentity } from '../src/platform/http-identity';
 import { authorizeLabStream } from '../src/platform/gateway';
 const ok = Result.getOrThrow;
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
-function syntheticSigner(seed: number) {
-  const privateKey = createPrivateKey({
-    key: Buffer.concat([
-      Buffer.from('302e020100300506032b657004220420', 'hex'),
-      Buffer.alloc(32, seed),
-    ]),
-    format: 'der',
-    type: 'pkcs8',
-  });
-  return {
-    publicKey: ok(
-      Bytes.signingPublicKey(
-        new Uint8Array(
-          createPublicKey(privateKey).export({ format: 'der', type: 'spki' }).subarray(-32)
-        )
-      )
-    ),
-    sign: (message: Uint8Array) =>
-      Effect.sync(() => ok(Bytes.signature(new Uint8Array(sign(null, message, privateKey))))),
-  };
-}
+const syntheticSigner = (seed: number) => {
+  const device = testDevice(seed);
+  return { ...device, sign: device.signer.sign };
+};
 describe('real loopback Lab credentials and control HTTP composition', () => {
   it('authenticates possession and current Org, rejects malformed routes/records, pins actual SDK CAS despite hostile headers and refuses replay/expired tokens', async () => {
     const f = await fixture();
@@ -132,15 +114,14 @@ describe('real loopback Lab credentials and control HTTP composition', () => {
             const command = yield* prepareDeviceAdmission({
               genesis: f.anchor,
               membershipId: f.membership,
-              encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(120))),
               kind: 'personal',
-              signer,
+              signer: signer.ledgerSigner,
             });
             const record = yield* signLedgerRecord(
-              ok(prepareLedgerCommand(f.view, f.owner.publicKey, command)),
-              f.owner
+              ok(prepareLedgerCommand(f.view, f.device.deviceId, command.command)),
+              f.owner.ledgerSigner
             );
-            const frame = ok(frameLedgerRecord(record));
+            const frame = ok(frameLedgerAppend(record, command.evidence));
             const path = `/ds/${hex(f.anchor.toBytes())}/control/append-cas`;
             const append = (route: string, bytes: Uint8Array, credential?: string) =>
               Effect.promise(() =>
@@ -163,13 +144,13 @@ describe('real loopback Lab credentials and control HTTP composition', () => {
               (yield* append(path.replace(hex(f.anchor.toBytes()), 'aa'.repeat(32)), frame, token))
                 .status
             ).toBe(404);
-            expect((yield* append(path, new Uint8Array([...frame, ...frame]), token)).status).toBe(
+            expect((yield* append(path, new Uint8Array([...frame, 1, 2, 3]), token)).status).toBe(
               400
             );
             const bad = frame.slice();
             bad[bad.length - 1] ^= 1;
             expect((yield* append(path, bad, token)).status).toBe(403);
-            expect(originals.length).toBe(2);
+            expect(originals.length).toBe(3);
             for (const [code, status] of [
               ['self-service-rate-limited', 429],
               ['quota-storage', 500],
@@ -202,7 +183,7 @@ describe('real loopback Lab credentials and control HTTP composition', () => {
             if (!accepted.ok || accepted.result.kind !== 'ok')
               throw new Error('published SDK rejected host acknowledgement');
             expect(typeof accepted.result.value.nextOffset).toBe('string');
-            expect(originals.length).toBe(3);
+            expect(originals.length).toBe(4);
             expect(originals.at(-1)).toEqual(record);
             expect((yield* append(path, frame, token)).status).toBe(403);
             // A real SDK read proves hostile lifecycle headers did not close/delete the stream.
@@ -242,27 +223,29 @@ describe('real loopback Lab credentials and control HTTP composition', () => {
               genesis: f.anchor,
               membershipId: f.membership,
               kind: 'recovery',
-              signer: recovery,
-              encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(123))),
+              signer: recovery.ledgerSigner,
             });
             const recoveryRecord = yield* signLedgerRecord(
-              ok(prepareLedgerCommand(currentView(), f.owner.publicKey, recoveryCommand)),
-              f.owner
+              ok(prepareLedgerCommand(currentView(), f.device.deviceId, recoveryCommand.command)),
+              f.owner.ledgerSigner
             );
-            expect((yield* append(path, ok(frameLedgerRecord(recoveryRecord)), token)).status).toBe(
-              200
-            );
+            expect(
+              (yield* append(
+                path,
+                ok(frameLedgerAppend(recoveryRecord, recoveryCommand.evidence)),
+                token
+              )).status
+            ).toBe(200);
             const recoveryToken = yield* mint(recovery);
             const personalCommand = yield* prepareDeviceAdmission({
               genesis: f.anchor,
               membershipId: f.membership,
               kind: 'personal',
-              signer: newPersonal,
-              encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(124))),
+              signer: newPersonal.ledgerSigner,
             });
             const personalRecord = yield* signLedgerRecord(
-              ok(prepareLedgerCommand(currentView(), recovery.publicKey, personalCommand)),
-              recovery
+              ok(prepareLedgerCommand(currentView(), recovery.deviceId, personalCommand.command)),
+              recovery.ledgerSigner
             );
             // Raw adversarial vectors only: public encoding and signature domain. The
             // public preparer correctly refuses these, so it cannot construct attacks.
@@ -270,21 +253,7 @@ describe('real loopback Lab credentials and control HTTP composition', () => {
             const body = root[0] as CborValue[];
             const operation = body[2] as CborValue[];
             const signedAttack = (replacement: CborValue[]) =>
-              Effect.gen(function* () {
-                const attackBody = [body[0]!, body[1]!, replacement];
-                const encoded = ok(encodeCbor(attackBody));
-                const signature = yield* recovery.sign(recordSigningBytes(encoded));
-                expect(
-                  ok(
-                    verifySignature(
-                      recovery.publicKey.toBytes(),
-                      recordSigningBytes(encoded),
-                      signature.toBytes()
-                    )
-                  )
-                ).toBeUndefined();
-                return ok(encodeCbor([attackBody, signature.toBytes()]));
-              });
+              Effect.sync(() => signRecord(recovery, [body[0]!, body[1]!, replacement]));
             const before = originals.map((stored) => new Uint8Array(stored));
             const beforeRead = yield* Effect.promise(() => f.sdk.read({ offset: '0' }));
             expect(beforeRead.ok).toBe(true);
@@ -294,21 +263,26 @@ describe('real loopback Lab credentials and control HTTP composition', () => {
               genesis: f.anchor,
               membershipId: otherMembership,
               kind: 'personal',
-              signer: newPersonal,
-              encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(124))),
+              signer: newPersonal.ledgerSigner,
             });
             const foreignOperation = [...operation];
-            foreignOperation[4] = foreignProof.possessionSignature.toBytes();
-            const attacks = [
-              yield* signedAttack(foreignOperation),
-              yield* signedAttack([operation[0]!, 1, ...operation.slice(2)]),
-              yield* signedAttack([operation[0]!, 2, ...operation.slice(2)]),
-              yield* signedAttack([5, f.owner.publicKey.toBytes()]),
-              record, // Owner's valid record is not this authenticated R's signature.
+            foreignOperation[3] = foreignProof.command.possessionDigest.toBytes();
+            const attacks: [Uint8Array, Uint8Array | null][] = [
+              [yield* signedAttack(foreignOperation), foreignProof.evidence],
+              [
+                yield* signedAttack([operation[0]!, 1, ...operation.slice(2)]),
+                personalCommand.evidence,
+              ],
+              [
+                yield* signedAttack([operation[0]!, 2, ...operation.slice(2)]),
+                personalCommand.evidence,
+              ],
+              [yield* signedAttack([5, f.device.deviceId.toBytes()]), null],
+              [record, command.evidence], // Owner's valid record is not this authenticated R's signature.
             ];
             const badPersonal = personalRecord.slice();
             badPersonal[badPersonal.length - 1] ^= 1;
-            attacks.push(badPersonal);
+            attacks.push([badPersonal, personalCommand.evidence]);
             const routePermission = (controlRecord: Uint8Array) =>
               authorizeLabStream({
                 view: currentView(),
@@ -321,12 +295,12 @@ describe('real loopback Lab credentials and control HTTP composition', () => {
               });
             // The foreign-member PoP reaches public submission verification; shape
             // screening and a valid outer R signature are not admission evidence.
-            expect(ok(routePermission(attacks[0]!))).toBeUndefined();
-            for (const attack of attacks.slice(1, 5))
+            expect(ok(routePermission(attacks[0]![0]))).toBeUndefined();
+            for (const [attack] of attacks.slice(1, 5))
               expect(Result.isFailure(routePermission(attack))).toBe(true);
-            for (const attack of attacks) {
+            for (const [attack, evidence] of attacks) {
               expect(
-                (yield* append(path, ok(frameLedgerRecord(attack)), recoveryToken)).status
+                (yield* append(path, ok(frameLedgerAppend(attack, evidence)), recoveryToken)).status
               ).toBe(403);
               expect(originals).toEqual(before);
             }
@@ -345,7 +319,7 @@ describe('real loopback Lab credentials and control HTTP composition', () => {
                 expectedOffset: '0',
                 part: {
                   contentType: 'application/octet-stream',
-                  body: ok(frameLedgerRecord(personalRecord)),
+                  body: ok(frameLedgerAppend(personalRecord, personalCommand.evidence)),
                 },
               })
             );
@@ -360,17 +334,23 @@ describe('real loopback Lab credentials and control HTTP composition', () => {
             expect(admitted?.membershipId.equals(f.membership)).toBe(true);
             const revoke = yield* signLedgerRecord(
               ok(
-                prepareLedgerCommand(currentView(), f.owner.publicKey, {
+                prepareLedgerCommand(currentView(), f.device.deviceId, {
                   _tag: 'RevokeDevice',
-                  target: recovery.publicKey,
+                  target: recovery.deviceId,
                 })
               ),
-              f.owner
+              f.owner.ledgerSigner
             );
-            expect((yield* append(path, ok(frameLedgerRecord(revoke)), token)).status).toBe(200);
+            expect((yield* append(path, ok(frameLedgerAppend(revoke, null)), token)).status).toBe(
+              200
+            );
             const finalHistory = originals.map((stored) => new Uint8Array(stored));
             expect(
-              (yield* append(path, ok(frameLedgerRecord(personalRecord)), recoveryToken)).status
+              (yield* append(
+                path,
+                ok(frameLedgerAppend(personalRecord, personalCommand.evidence)),
+                recoveryToken
+              )).status
             ).toBe(403);
             expect(originals).toEqual(finalHistory);
             now = 110;

@@ -24,10 +24,17 @@ sign-in or API-key action prepares its agent configuration when needed. An unfin
 complete authentication or retry a failed attempt. Choose an available model before
 finishing setup; optional MCP servers and plugins are not required.
 
+Your first connection can also be a custom gateway: choose **Add endpoint**, enter
+its name, protocol and base URL, then add its API key on the saved row. You do not
+need to sign in to a built-in provider first. If discovery fails, the endpoint stays
+editable so you can correct it and retry setup.
+
 Provider sign-in and model discovery are separate results. If sign-in succeeds but
 model discovery fails, the credential remains saved and the page reports the refresh
 error. Retry the failed step rather than repeating a successful sign-in. Skipping or
 closing setup does not mark the agent ready.
+
+In **Settings → Lody Agent → Support**, you can let the agent report problems with its tools through `harness_feedback`. The switch is off by default and applies only to the selected machine. Open a new session after changing it; existing sessions keep their tool lists.
 
 ## Registry Runtimes
 

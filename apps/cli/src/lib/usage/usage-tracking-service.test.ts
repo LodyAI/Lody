@@ -3,7 +3,7 @@ import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { ConvexHttpClient } from 'convex/browser';
 import type { Logger } from '@/utils/logger';
 import { UsageTrackingService, type RecordSessionUsageInput } from './usage-tracking-service';
-import { parseLodyExtensionMessage } from '@/agent/lody-acp-extension';
+import { parseLodyExtensionMessage } from '@/agent/drivers/extensions/lody-extensions';
 import { LODY_EXTENSION_METHODS } from 'acp-extension-core';
 
 type Payload = Omit<RecordSessionUsageInput, 'update'> & RecordSessionUsageInput['update'];

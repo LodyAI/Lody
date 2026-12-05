@@ -1,3 +1,14 @@
+import { getWorkspaceFlockDocId } from '@lody/shared';
+import { projectConfigStore } from '../plugins/project-config-store';
+import {
+  resolveDeclaredWorkflow,
+  bindDeclaredGrantActor,
+} from '../plugins/workflow/declared-workflow';
+import { encryptedPluginDispatch } from '../plugins/machine-host-port';
+import {
+  composeMachineHostDispatch,
+  type ResolveStandalonePluginOperation,
+} from '../plugins/workflow/daemon-command-executor';
 import type { LodyPresenceStateMap, ManagedDaemonUpgradeOptions } from '@lody/shared';
 import { daemonLossObserver } from './e2ee/client-loss-observer';
 import type { AuthorizeEncryptedExecution, EncryptedAgentExecution } from './e2ee/agent-execution';
@@ -10,8 +21,11 @@ import { createSorbetCredentialsHandler } from '@/lib/sorbet-credentials';
 import { startSorbetStoreMirrorLoop, type SorbetStoreMirrorLoop } from '@/lib/sorbet-store-mirror';
 import { Logger } from '@/utils/logger';
 import {
+  getServerNow,
   CliType,
   getScheduleRoomId,
+  getSessionRoomId,
+  type SessionMeta,
   type ScheduleAuthorizationRequest,
   getManagedBuiltinRuntimeByAgentType,
   type LocalProjectId,
@@ -41,11 +55,18 @@ import type { CloudPort } from '@lody/platform';
 import { assertRetainedE2eeModeAllowsOpen } from '@/lib/e2ee/retained-binding';
 import { encryptedRuntimeCloudPort } from '@/lib/e2ee/runtime-cloud-port';
 import type { DaemonWorkspaceAccess } from '@/lib/session-command-environment';
+import type { TonboHoldHandle } from '@/lib/tonbo-hold';
+
+import { Effect } from 'effect';
+import type { PluginRuntime } from '../plugins/plugin-runtime';
+import type { InternalMachineInput } from '@lody/shared/plugins/internal-machine-contract';
 
 const BUILTIN_AGENT_CONFIG_INITIAL_RETRY_DELAY_MS = 10_000;
 const BUILTIN_AGENT_CONFIG_MAX_RETRY_DELAY_MS = 5 * 60_000;
 
 interface LodyOptions {
+  resolveStandalonePluginOperation?: ResolveStandalonePluginOperation;
+  localPlugin?: () => PluginRuntime | undefined;
   /** A successful authenticated ledger read of this encrypted workspace; see Fleet. */
   onEncryptedAuthorityConfirmed?: (startedAt: AuthorityStamp) => void;
   /** True while execution relies on an outage window, with that window's ends. */
@@ -60,7 +81,7 @@ interface LodyOptions {
       requesterUserId: string;
       operation: import('@lody/shared/automations').RemoteAutomationOperation;
       proof: import('@lody/shared/automations').RemoteAutomationProof;
-      responseKey: import('@lody/shared').RpcSecretPublicKey;
+      responseKey: import('@lody/shared').AnyRpcSecretPublicKey;
     }) => Promise<import('@lody/shared/automations').RemoteAutomationRpcResult>;
   };
   logger: Logger;
@@ -107,6 +128,7 @@ interface LodyOptions {
   sealMachineIdentityRestore?: () => boolean;
   workspaceWatchCoordinator?: WorkspaceWatchCoordinatorApi;
   readWorkspaceAccess?: () => DaemonWorkspaceAccess;
+  tonboHold?: TonboHoldHandle;
   cloudPort: CloudPort;
   /** A verified encrypted owner promoted in place by local pairing activation. `create`
    * takes ownership: it closes this handle itself if it fails before returning. */
@@ -123,6 +145,8 @@ export class Lody {
   private runtime: MachineRuntime;
   private supportRegistryAgentTypes: string[];
   private cleanedUp = false;
+  private startingEncryptedHost?: PluginRuntime;
+  private encryptedPlugin?: Promise<PluginRuntime | undefined>;
   private encryptedWorkspace?: CliE2eeWorkspaceLegacy;
   private encryptedRevocation: 'e2ee_member_removed' | 'e2ee_device_revoked' | undefined;
   private startReceipt?: Promise<void>;
@@ -178,6 +202,11 @@ export class Lody {
       const callbacks = {
         onUnavailable: () => options.logger.debug('e2ee_background_unavailable'),
         onAuthorityConfirmed: options.onEncryptedAuthorityConfirmed,
+        onUpgradeRequired: () => {
+          void removalOwner
+            .then((owner) => owner?.runtime.cancelActiveTurns())
+            .catch((cause) => options.logger.warn('e2ee_upgrade_cancel_failed', { cause }));
+        },
         onRemoved: async (
           reason: 'member-removed' | 'device-revoked',
           recorded: boolean
@@ -227,7 +256,6 @@ export class Lody {
     if (e2ee) {
       if (!options.genesisHash) throw new Error('e2ee_workspace_unavailable');
       const { join } = await import('node:path');
-      const { Effect } = await import('effect');
       const { makeEncryptedAgentExecution, lazyExecutionJournal } =
         await import('./e2ee/agent-execution');
       encryptedExecution = makeEncryptedAgentExecution({
@@ -414,6 +442,44 @@ export class Lody {
       machineId: this.machineId,
       logger: this.logger,
     });
+    documentManager.workflowSessionAuthority = async (id, installation, project, role) => {
+      const identity = this.encryptedWorkspace,
+        daemon = this.startingEncryptedHost ?? (await this.encryptedPlugin);
+      if (!identity || !daemon) throw Error('Workflow authorization unavailable');
+      const { Registry } = await import('../plugins/workflow/plugin-registry');
+      const lease = await daemon.runPromise(Effect.map(Registry, (r) => r.workflowLease(id)));
+      if (!lease || lease.installationId !== installation)
+        throw Error('Workflow installation changed');
+      const proof = await identity.verifyDeclaredWorkflowGrant(lease.signature, this.machineId);
+      const a = proof.approval;
+      if (
+        a.action !== 'grant' ||
+        !a.allowed_ops.includes('sessions.create') ||
+        a.plugin_id !== id ||
+        a.machineDigest !== lease.machineDigest ||
+        a.targetDevice !== identity.signingPublicKey ||
+        (a.allowed_role_ids !== '*' && !a.allowed_role_ids.includes(role)) ||
+        (a.allowed_project_ids !== '*' && !a.allowed_project_ids.includes(project))
+      )
+        throw Error('Workflow approval mismatch');
+      return () => {
+        identity.pluginAuthoritySignal.throwIfAborted();
+        if (!lease.isCurrent() || !proof.isCurrent()) throw Error('Workflow approval withdrawn');
+      };
+    };
+    documentManager.workflowMachineId = this.machineId;
+    documentManager.pluginRuntime = async () => {
+      if (
+        this.cleanedUp ||
+        this.encryptedRevocation ||
+        this.encryptedWorkspace?.pluginAuthoritySignal.aborted ||
+        process.env.LODY_PLUGIN_SAFE_MODE === '1'
+      )
+        return undefined;
+      return options.contentMode === 'e2ee'
+        ? (this.startingEncryptedHost ?? (await this.encryptedPlugin))
+        : options.localPlugin?.();
+    };
     this.runtime = new MachineRuntime({
       sessionManagerFactory: () =>
         new SessionManager(
@@ -427,6 +493,39 @@ export class Lody {
       workspaceDocument: documentManager,
       memoryPressure: options.memoryPressure,
       handlerConfig: {
+        pluginRpc: async (request, actor, signal) => {
+          if (this.cleanedUp || process.env.LODY_PLUGIN_SAFE_MODE === '1')
+            throw new Error('Plugin host unavailable');
+          const daemon =
+            options.contentMode === 'e2ee' ? await this.encryptedPlugin : options.localPlugin?.();
+          if (
+            !daemon ||
+            this.cleanedUp ||
+            this.encryptedRevocation ||
+            this.encryptedWorkspace?.pluginAuthoritySignal.aborted
+          )
+            throw new Error('Plugin host unavailable');
+          const { Registry } = await import('../plugins/workflow/plugin-registry');
+          signal?.throwIfAborted();
+          const identity = this.encryptedWorkspace;
+          if (
+            request.method === 'plugin/control' &&
+            request.params.action === 'manage-workflow-grant'
+          )
+            actor = await bindDeclaredGrantActor({
+              params: request.params.grant,
+              actor,
+              identity,
+              machineId: this.machineId,
+              projectExists: (id) => this.runtime.workflowProjectExists(id),
+            });
+          return daemon.runPromise(
+            Effect.flatMap(Registry, (r) =>
+              r.machineRpc(request, { ...actor, targetDevice: identity?.signingPublicKey })
+            ),
+            { signal }
+          );
+        },
         sorbetCredentials: createSorbetCredentialsHandler(documentManager, this.machineId),
         refreshSorbetStoreMirror: () => this.sorbetStoreMirror.refresh(),
         token: this.token,
@@ -458,22 +557,67 @@ export class Lody {
         workspaceWatchCoordinator: options.workspaceWatchCoordinator,
         readWorkspaceAccess: options.readWorkspaceAccess,
         remoteAutomation: options.remoteAutomation,
+        tonboHold: options.tonboHold,
         cloudPort: options.cloudPort,
       },
       logger: this.logger,
     });
   }
 
+  async admitPluginEvent(
+    frame: Omit<Extract<InternalMachineInput, { type: 'event' }>, 'contextId'>
+  ) {
+    const payload = frame.payload as {
+      session?: {
+        workspaceId?: string;
+        machineId?: string;
+        sessionId?: string;
+        projectId?: string;
+      };
+    };
+    const s = payload?.session;
+    if (
+      !s?.sessionId ||
+      s.workspaceId !== this.workspaceId ||
+      s.machineId !== this.machineId ||
+      this.cleanedUp ||
+      this.encryptedRevocation
+    )
+      return false;
+    const record = await this.documentManager.repo.getDocMeta(
+      getSessionRoomId(s.sessionId as SessionId)
+    );
+    const m = record?.meta as SessionMeta | undefined;
+    if (
+      record?.deleted ||
+      !m ||
+      m.id !== s.sessionId ||
+      m.machineId !== this.machineId ||
+      m.userId !== this.userId ||
+      !!m.isArchived !== (frame.eventType === 'session.archived') ||
+      (m.project?.kind === 'local' ? m.project.localProjectId : undefined) !== s.projectId
+    )
+      return false;
+    return (
+      !this.encryptedWorkspace ||
+      (!this.encryptedWorkspace.pluginAuthoritySignal.aborted &&
+        !m.parentSessionId &&
+        (await this.documentManager.authorizeEncryptedSessionRead({
+          machineId: m.machineId,
+          rootSessionId: m.id,
+          requesterUserId: this.userId,
+          sessionOwnerUserId: m.userId,
+          localProjectId: m.project?.kind === 'local' ? m.project.localProjectId : undefined,
+        })))
+    );
+  }
   async start(): Promise<void> {
     if (this.encryptedRevocation) throw new Error(this.encryptedRevocation);
     return (this.startReceipt = this.startRuntime());
   }
 
   private async startRuntime(): Promise<void> {
-    // Warm the login-shell env probe (~100-300ms) concurrently with startup so
-    // synchronous terminal environment callbacks usually read a populated PATH.
-    // ACP startup awaits the same cached probe before spawning. The Legacy cache
-    // retains and reports failures; launchers receive them on later reads.
+    // Warm PATH for synchronous terminal callbacks; launchers still observe cached probe failures.
     void getLoginShellEnvLegacy().catch(() => undefined);
     await traceAsync(
       this.logger,
@@ -481,6 +625,76 @@ export class Lody {
       { workspaceId: this.workspaceId },
       async () => await this.runtime.initialize()
     );
+    if (this.encryptedWorkspace && process.env.LODY_PLUGIN_SAFE_MODE !== '1') {
+      const identity = this.encryptedWorkspace;
+      this.encryptedPlugin ??= (async () => {
+        const [{ makePluginRuntime, Registry }, { identityPluginVault }, { join }] =
+          await Promise.all([
+            import('../plugins/plugin-runtime'),
+            import('../plugins/identity-plugin-vault'),
+            import('node:path'),
+          ]);
+        const root = join(identity.repositoryDirectory, 'plugins');
+        if (this.cleanedUp || this.encryptedRevocation || identity.pluginAuthoritySignal.aborted)
+          throw Error('Plugin identity closed');
+        const resolve: ResolveStandalonePluginOperation = resolveDeclaredWorkflow({
+          workspaceId: this.workspaceId,
+          machineId: this.machineId,
+          identity,
+          manager: this.documentManager,
+          lease: (id, instance) =>
+            host.runPromise(Effect.map(Registry, (r) => r.workflowLease(id, instance))),
+          projectExists: (id) => this.runtime.workflowProjectExists(id),
+          stopSession: (sid, turn) => {
+            const h = this.runtime.getMessageHandler();
+            if (!h) throw Error('Runtime unavailable');
+            return h.stopDeclaredWorkflowSession(sid, turn);
+          },
+          forkSession: (sid, turn, principal, authorize) => {
+            const h = this.runtime.getMessageHandler();
+            if (!h) throw Error('Runtime unavailable');
+            return h.forkDeclaredWorkflowSession(sid, turn, principal, authorize);
+          },
+          sessionScope: (id) => this.runtime.resolveSessionExecutionScope(id),
+        });
+        const host: PluginRuntime = makePluginRuntime(
+          root,
+          this.workspaceId,
+          this.machineId,
+          (m) => this.logger.warn(m),
+          identityPluginVault(root),
+          encryptedPluginDispatch(composeMachineHostDispatch(resolve)),
+          (frame) => this.admitPluginEvent(frame),
+          projectConfigStore(() => this.documentManager, this.workspaceId, this.machineId)
+        );
+        this.startingEncryptedHost = host;
+        const stop = () => {
+          void host.dispose().catch(() => this.logger.warn('Plugin shutdown failed'));
+        };
+        identity.pluginAuthoritySignal.addEventListener('abort', stop, { once: true });
+        try {
+          await host.runPromise(
+            Effect.flatMap(Registry, (r) => r.start),
+            { signal: identity.pluginAuthoritySignal }
+          );
+          identity.pluginAuthoritySignal.throwIfAborted();
+          if (this.cleanedUp || this.encryptedRevocation) throw Error('Plugin identity closed');
+          return host;
+        } catch (error) {
+          identity.pluginAuthoritySignal.removeEventListener('abort', stop);
+          await host.dispose();
+          throw error;
+        } finally {
+          this.startingEncryptedHost = undefined;
+        }
+      })().catch(() => {
+        this.logger.warn('Encrypted plugin host unavailable');
+        return undefined;
+      });
+      await this.encryptedPlugin;
+      identity.pluginAuthoritySignal.throwIfAborted();
+      if (this.encryptedRevocation || this.cleanedUp) throw Error('Plugin identity closed');
+    }
     await this.encryptedWorkspace?.startRpc(
       this.machineId,
       (input) => this.runtime.offerEncryptedRpcTurn(input),
@@ -508,8 +722,7 @@ export class Lody {
         `[agent-config] Initial meta sync is not complete for workspace ${this.workspaceId}; deferring builtin agent registration`
       );
       let detachMetaSyncedListener: (() => void) | null = null;
-      // Both the meta-synced listener and the initial-sync promise below can
-      // fire for the same sync; run the registration exactly once.
+      // The listener and initial-sync promise can signal the same sync.
       let registered = false;
       const registerAfterMetaSync = async () => {
         detachMetaSyncedListener?.();
@@ -681,10 +894,30 @@ export class Lody {
       await this.encryptedWorkspace?.stopRpc();
       this.clientLossRpcStopped = true;
     } finally {
-      await this.runtime.cleanup();
+      try {
+        await this.runtime.cleanup();
+      } finally {
+        await (await this.encryptedPlugin)?.dispose();
+      }
     }
   };
 
+  async dispatchEncryptedPluginControl(
+    command: import('../plugins/plugin-control-approval').PluginControlEnvelope['command']
+  ) {
+    const identity = this.encryptedWorkspace;
+    const host = await this.encryptedPlugin;
+    if (
+      !identity ||
+      !host ||
+      this.encryptedRevocation ||
+      this.cleanedUp ||
+      identity.pluginAuthoritySignal.aborted
+    )
+      throw Error('Encrypted plugin owner unavailable');
+    const { Registry } = await import('../plugins/workflow/plugin-registry');
+    return host.runPromise(Effect.flatMap(Registry, (r) => r.dispatch(command)));
+  }
   async dispatchLocalControl(
     message: LocalSessionControlRequest,
     options: { onResponse?: (response: LocalSessionControlResponse) => void } = {}
@@ -763,14 +996,14 @@ export class Lody {
   /** Local pairing completion wakes ledger verification and key installation, never trusts a remote admission hint. */
   async confirmEncryptedWorkspacePairing(intent: {
     pairingSessionId: string;
-    frontendSigningPublicKey: string;
-    signingPublicKey: string;
+    approverDeviceId: string;
+    deviceId: string;
   }): Promise<boolean> {
     if (!this.encryptedWorkspace) throw new Error('e2ee_workspace_unavailable');
-    if ((await this.encryptedWorkspace.status()).devicePublicKey !== intent.signingPublicKey)
-      return false;
+    const status = await this.encryptedWorkspace.status();
+    if (status.deviceId !== intent.deviceId) return false;
     await this.encryptedWorkspace.confirmPairing(intent);
-    await this.refreshEncryptedWorkspace(intent.signingPublicKey);
+    await this.refreshEncryptedWorkspace(status.devicePublicKey);
     return true;
   }
 

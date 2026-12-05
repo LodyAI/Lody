@@ -5,7 +5,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import { chromium, webkit, type Page, type BrowserContext } from '@playwright/test';
 import { expect, it } from 'vitest';
-import vector from './ledger-v1-vector.json';
+import ledgerV2 from './ledger-v2-vector.json';
+const vector = {
+  anchor: ledgerV2.genesis.recordHash,
+  records: ledgerV2.records.map((hex, index) => ({ hex, hash: ledgerV2.recordHashes[index]! })),
+};
 
 type Fixture = {
   boot(
@@ -173,6 +177,9 @@ it.each(['chromium', 'webkit'] as const)(
       await page.goto(url);
       await boot(page, 'originals');
       expect(await api(page, 'readPin')).toEqual({ ok: true, value: null });
+      const prefetch = await api(page, 'haltPrefetch');
+      expect(prefetch).toMatchObject({ ok: true, value: { seen: [5, 9, null] } });
+      expect(prefetch.value.heldExpiries).toBeGreaterThan(0);
       for (const action of ['writePin', 'initialize', 'prepare', 'pairPrepare'])
         expect((await api(page, action)).ok).toBe(true);
       const retained = await api(page, 'snapshot');
@@ -191,7 +198,7 @@ it.each(['chromium', 'webkit'] as const)(
       await page.goto(url);
       await boot(page, 'originals', undefined, 'open-existing');
       expect(await api(page, 'snapshot')).toEqual(retained);
-      expect(await api(page, 'prepare')).toEqual({ ok: true, value: undefined });
+      expect(await api(page, 'prepare')).toEqual({ ok: true, value: null });
       expect((await api(page, 'prepare', 2)).reason).toBe('conflict');
       expect((await api(page, 'snapshot')).value.submission.record).toBe(vector.records[1]!.hex);
       expect((await api(page, 'acknowledge')).reason).toBe('conflict');
@@ -200,6 +207,7 @@ it.each(['chromium', 'webkit'] as const)(
       expect((await api(page, 'acknowledge')).ok).toBe(true);
       expect((await api(page, 'snapshot')).value.submission).toEqual({
         record: null,
+        evidence: null,
         outcome: null,
         checkpoint: { head: vector.records[1]!.hash, length: 2 },
       });

@@ -20,12 +20,22 @@ import { resolveProjectFileRoots } from './worktree/project-member-access';
 import { type AcpLauncher, resolveAcpLauncher } from '@/agent/acp-analytics';
 import type { LodyRateLimitsCapability } from 'acp-extension-core';
 import { queryLocalAcpRateLimits, AcpQuotaCleanupError } from '@/agent/acp-runner';
+import type { SubmissionOutcome } from '@lody/shared/agent-domain';
+import {
+  awaitPromptHandoffTailEffect,
+  classifyTurnSubmissionFailure,
+  createPromptHandoffRun as makePromptHandoffRun,
+  drainCancelledPromptEffect,
+  resolveOperationBatchDeliveryStatus,
+  type PromptHandoffRun,
+} from './turn-prompt-lifecycle';
 import { isLoroRepoDocDeleted, normalizeSessionTurnInputConfig } from '@lody/shared';
 import {
   isSubscriptionQuotaEligible,
   type MachineProviderRateLimitsRefreshResponse,
 } from '@lody/shared';
 import { ProviderQuotaRefreshCache } from './provider-quota-refresh-cache';
+import type { TonboHoldHandle } from '@/lib/tonbo-hold';
 import type { TurnOutcome, TurnOutcomeFact, TurnResultAudience } from '@lody/shared/notifications';
 import {
   AcpAuthenticationManager,
@@ -86,7 +96,7 @@ import {
 } from './session-start-stage';
 import type { Logger } from '@/utils/logger';
 import { startTraceSpan, traceAsync } from '@/utils/trace-span';
-import type { AuthMethod, ContentBlock } from '@agentclientprotocol/sdk';
+import type { AuthMethod, ContentBlock } from '@/agent/drivers/protocol-driver';
 import type { ModelInfo } from '@lody/shared';
 import {
   type AcpCapabilityCacheEntry,
@@ -254,7 +264,9 @@ function resolveRestoreAcpPlan(input: {
   return { plan: { kind: 'fresh' }, storedOwnedAcpSessionId };
 }
 
+type PluginStopReason = import('@lody/plugin-sdk').TurnStopReason;
 type FinalizeTurnContext = {
+  stopReason?: PluginStopReason;
   sessionId: SessionId;
   session: ISession;
   sessionDoc: SessionDocument;
@@ -346,7 +358,19 @@ const SILENT_TURN_FAILURE_MESSAGE =
   'new session if this conversation has grown too long.';
 
 type TurnFinalizationEffects = {
-  finalizeACPState: (sessionId: SessionId, turnId?: string) => Promise<void>;
+  onRecoveredTurnFinished?: (
+    sessionId: SessionId,
+    sessionDoc: SessionDocument,
+    backend: SessionBackend,
+    turnId: string,
+    endedAt: number,
+    stopReason: 'cancelled' | 'error' | 'unknown'
+  ) => void;
+  finalizeACPState: (
+    sessionId: SessionId,
+    turnId?: string,
+    stopReason?: PluginStopReason
+  ) => Promise<void>;
   persistCodeCollabTurnDiffs?: (
     sessionId: SessionId,
     turnId: string,
@@ -373,14 +397,6 @@ type TurnFinalizationEffects = {
 
 type ApplyModeAndModelConfig = SessionTurnInputConfig & {
   configOptionValues?: Record<string, AcpConfigOptionValue>;
-};
-
-type PromptHandoffRun = {
-  turnId: string;
-  promptOutcome: Promise<{ status: 'fulfilled' } | { status: 'rejected'; error: unknown }>;
-  successor?: PromptHandoffRun;
-  successorReady: Promise<void>;
-  signalSuccessor: () => void;
 };
 
 class SteerWaitEnded extends Error {}
@@ -420,6 +436,7 @@ type SessionStopFailurePhase = 'cancel' | 'timeout' | 'terminate';
 
 type TurnRuntimeState = {
   readonly handle: TurnHandle<TurnRuntimeState>;
+  pluginStopReason?: PluginStopReason;
   sessionId: SessionId;
   /** Logical chain tail exposed to Web, cancel, and optimistic steer validation. */
   readonly turnId: string;
@@ -459,6 +476,8 @@ type TurnRuntimeState = {
   releaseFailure?: unknown;
   releaseParentAdmission?: () => void;
   rawPromptCompletion?: Promise<void>;
+  /** Authoritative L3 submission verdict (`inserted` | `rejected_before_insert` | `transport_ambiguous`). */
+  submissionOutcome?: SubmissionOutcome;
   disconnectedTransport?: boolean;
   inboxOwner?: InboxExecutionHandle;
   /** Withdraw rather than release the unsubmitted Inbox execution at turn end. */
@@ -739,6 +758,7 @@ export type SessionExecutionServiceDeps = {
   userId: string;
   workspaceId: WorkspaceId;
   preferredBaseBranch: string;
+  tonboHold?: TonboHoldHandle;
   touchSession: (sessionId: SessionId) => void;
   holdSessionActivePresence: (
     sessionId: SessionId,
@@ -1658,75 +1678,61 @@ export class SessionExecutionService {
     turnId: string;
     promptPromise: Promise<unknown>;
   }): PromptHandoffRun {
-    let signalSuccessor!: () => void;
-    const successorReady = new Promise<void>((resolve) => {
-      signalSuccessor = resolve;
-    });
-    return {
-      turnId: options.turnId,
-      promptOutcome: options.promptPromise.then(
-        () => ({ status: 'fulfilled' as const }),
-        (error: unknown) => ({ status: 'rejected' as const, error })
-      ),
-      successorReady,
-      signalSuccessor,
-    };
+    return makePromptHandoffRun(options);
   }
 
   private async awaitPromptHandoffTail(
     runtime: TurnRuntimeState,
     initialRun: PromptHandoffRun
   ): Promise<void> {
-    let run = initialRun;
-    runtime.activePromptRun = run;
+    const stopReason = await Effect.runPromise(
+      awaitPromptHandoffTailEffect({
+        initialRun,
+        setActiveRun: (run) => {
+          runtime.activePromptRun = run;
+        },
+        isHandoffVerdictPending: () =>
+          Boolean(runtime.pendingHandoffSteerOutcome) && !runtime.cancelRequested,
+        onPromptSettledWithoutSuccessor: () => {
+          runtime.steerWaitController?.abort();
+        },
+        resolveTransition: (run, settled) =>
+          Effect.tryPromise({
+            try: () =>
+              this.steerMutationQueue.enqueue(runtime.sessionId, async () => {
+                if (
+                  this.turnControl.get(runtime.sessionId)?.data !== runtime ||
+                  !runtime.promptInFlight
+                ) {
+                  return { type: 'owner-closed' as const };
+                }
 
-    while (true) {
-      const settled = await Promise.race([
-        run.promptOutcome.then((outcome) => ({ type: 'prompt' as const, outcome })),
-        run.successorReady.then(() => ({ type: 'successor' as const })),
-      ]);
-      // A handoff adapter answers the yielded prompt BEFORE it confirms the
-      // steer. Keep that steer's wait alive: the decision below queues behind
-      // the steer, so `applied` hands off to its successor and a refusal falls
-      // through to completion. Draining here would wait on the next turn.
-      const handoffVerdictPending =
-        !!runtime.pendingHandoffSteerOutcome && !runtime.cancelRequested;
-      if (settled.type === 'prompt' && !run.successor && !handoffVerdictPending) {
-        runtime.steerWaitController?.abort();
-      }
-      const decision = await this.steerMutationQueue.enqueue(runtime.sessionId, async () => {
-        if (this.turnControl.get(runtime.sessionId)?.data !== runtime || !runtime.promptInFlight) {
-          return { type: 'owner-closed' as const };
-        }
+                const successor = run.successor;
+                if (successor) {
+                  run.successor = undefined;
+                  return { type: 'successor' as const, run: successor };
+                }
 
-        const successor = run.successor;
-        if (successor) {
-          run.successor = undefined;
-          return { type: 'successor' as const, run: successor };
-        }
+                if (settled.type === 'successor') {
+                  throw new Error(`Prompt ${run.turnId} signalled handoff without a successor`);
+                }
 
-        if (settled.type === 'successor') {
-          throw new Error(`Prompt ${run.turnId} signalled handoff without a successor`);
-        }
-
-        Effect.runSync(runtime.handle.setPhase('finalizing'));
-        runtime.activePromptRun = undefined;
-        return { type: 'completed' as const, outcome: settled.outcome };
-      });
-
-      if (decision.type === 'owner-closed') {
-        return;
-      }
-      if (decision.type === 'successor') {
-        run = decision.run;
-        continue;
-      }
-      if (runtime.session) await this.drainCancelledPrompt(runtime.session, runtime);
-      if (decision.outcome.status === 'rejected') {
-        throw decision.outcome.error;
-      }
-      return;
-    }
+                Effect.runSync(runtime.handle.setPhase('finalizing'));
+                runtime.activePromptRun = undefined;
+                return { type: 'completed' as const, outcome: settled.outcome };
+              }),
+            catch: (cause) => cause,
+          }),
+        drainIfNeeded: () =>
+          runtime.session
+            ? Effect.tryPromise({
+                try: () => this.drainCancelledPrompt(runtime.session!, runtime),
+                catch: (cause) => cause,
+              })
+            : Effect.void,
+      })
+    );
+    if (stopReason !== undefined) runtime.pluginStopReason = stopReason;
   }
 
   private getAssistantEntryIdForUserTurn(userTurnId: string): string {
@@ -2504,6 +2510,9 @@ export class SessionExecutionService {
     const steerCapability = agentClient?.getAcknowledgedSteerCapability();
     if (!agentClient || !acpSessionId || !steerCapability) {
       return await rejectAndPromote('unsupported');
+    }
+    if (this.deps.sessionManager.hasTurnScopedPluginTools?.(runtime.session)) {
+      return await rejectAndPromote('unsupported', 'Turn-scoped plugin tools require a new turn.');
     }
     if (steerCapability.configPolicy === 'active') {
       const mismatch = agentClient.findSteerConfigMismatch(
@@ -3460,6 +3469,7 @@ export class SessionExecutionService {
       )
     );
     if (!handle) return undefined;
+    this.deps.tonboHold?.beginWork(`turn:${options.sessionId}:${options.turnId}`);
     this.releasedTurnBySession.delete(options.sessionId);
     // A newer Turn owns the Session's completion signals from here on.
     this.withdrawNativeWorkCompletion(options.sessionId);
@@ -3604,6 +3614,7 @@ export class SessionExecutionService {
     const { sessionId, turnId } = runtime;
     const releasedOwner = Effect.runSync(runtime.handle.release());
     if (releasedOwner) {
+      this.deps.tonboHold?.endWork(`turn:${sessionId}:${turnId}`);
       const rawPrompt =
         runtime.session?.agentClient?.pendingPromptCompletion ?? runtime.rawPromptCompletion;
       if (runtime.releaseFailure && rawPrompt) {
@@ -3823,53 +3834,62 @@ export class SessionExecutionService {
     turnId = runtime?.turnId
   ): Promise<void> {
     if (runtime?.cancellationDrain) return runtime.cancellationDrain;
-    const requests = () =>
+    const getPendingWork = () =>
       [
         runtime?.rawPromptCompletion,
         session.agentClient?.pendingPromptCompletion,
         ...(runtime?.pendingSteerConfig ?? []),
       ].filter((work): work is Promise<void> => !!work);
-    const pending = requests();
-    if (pending.length === 0) return Promise.resolve();
-    const pendingPrompt = Promise.allSettled(pending).then(() => undefined);
+    if (getPendingWork().length === 0) return Promise.resolve();
 
-    const drain = withTimeout(
-      pendingPrompt,
-      TURN_BUDGETS.cancelDrainMs,
-      'ACP prompt cancellation timed out'
-    ).catch(async (timeoutError: unknown) => {
-      // A terminal response may have won just after the timeout fired.
-      if (requests().length === 0) return;
-      if (runtime && this.getTurnRuntime(runtime.sessionId, runtime.turnId) !== runtime) return;
-      this.deps.logger.warn(
-        `[${session.sessionId}] ACP prompt did not finish after cancellation; terminating session before reuse`
-      );
-      if (turnId) {
-        this.reportSessionStopFailure(session.sessionId, turnId, 'timeout', timeoutError, runtime);
-      }
-      try {
-        await session.terminate(true);
-      } catch (error) {
-        this.deps.logger.warn(
-          `[${session.sessionId}] Failed to terminate cancelled session; retiring Agent: ${formatErrorMessage(error)}`
-        );
-        if (turnId) {
-          this.reportSessionStopFailure(
-            session.sessionId,
-            turnId,
-            'terminate',
-            new Error(`${formatErrorMessage(error)}; continuing with a new Agent`),
-            runtime
-          );
-        }
-        // Failed termination is not permission to reuse a busy agent.
-        if (runtime) {
-          runtime.releaseFailure = error;
-          this.requestTurnInterrupt(runtime);
-        }
-        throw error;
-      }
-    });
+    const drain = Effect.runPromise(
+      drainCancelledPromptEffect({
+        cancelDrainMs: TURN_BUDGETS.cancelDrainMs,
+        getPendingWork,
+        isStillCurrentOwner: () =>
+          !runtime || this.getTurnRuntime(runtime.sessionId, runtime.turnId) === runtime,
+        onDrainTimeout: (timeoutError) =>
+          Effect.sync(() => {
+            this.deps.logger.warn(
+              `[${session.sessionId}] ACP prompt did not finish after cancellation; terminating session before reuse`
+            );
+            if (turnId) {
+              this.reportSessionStopFailure(
+                session.sessionId,
+                turnId,
+                'timeout',
+                timeoutError,
+                runtime
+              );
+            }
+          }),
+        terminateSessionForce: () =>
+          Effect.tryPromise({
+            try: () => session.terminate(true),
+            catch: (cause) => cause,
+          }),
+        onTerminateFailed: (error) =>
+          Effect.sync(() => {
+            this.deps.logger.warn(
+              `[${session.sessionId}] Failed to terminate cancelled session; retiring Agent: ${formatErrorMessage(error)}`
+            );
+            if (turnId) {
+              this.reportSessionStopFailure(
+                session.sessionId,
+                turnId,
+                'terminate',
+                new Error(`${formatErrorMessage(error)}; continuing with a new Agent`),
+                runtime
+              );
+            }
+            // Failed termination is not permission to reuse a busy agent.
+            if (runtime) {
+              runtime.releaseFailure = error;
+              this.requestTurnInterrupt(runtime);
+            }
+          }),
+      })
+    );
     if (runtime) runtime.cancellationDrain = drain;
     return drain;
   }
@@ -4052,7 +4072,11 @@ export class SessionExecutionService {
           options.sessionId,
           'Failed to settle context compaction after cancelled ACP prompt stopped',
           self.tryPromise(async () => {
-            await self.deps.turnFinalization.finalizeACPState(options.sessionId, options.turnId);
+            await self.deps.turnFinalization.finalizeACPState(
+              options.sessionId,
+              options.turnId,
+              'cancelled'
+            );
             await self.runWorkspaceFinalization(
               options.sessionId,
               options.turnId,
@@ -4221,12 +4245,23 @@ export class SessionExecutionService {
       await backend.flushLocalWrites();
     }
     for (const entry of output) {
-      if (entry.role === 'assistant' && typeof entry.endedAt !== 'number')
-        await backend.applyHistoryAction({
+      if (entry.role === 'assistant' && typeof entry.endedAt !== 'number') {
+        const endedAt = Date.now();
+        const persisted = await backend.applyHistoryAction({
           kind: 'finish-assistant',
           turnId: entry.id,
-          endedAt: Date.now(),
+          endedAt,
         });
+        if (persisted.matched)
+          this.deps.turnFinalization.onRecoveredTurnFinished?.(
+            sessionId,
+            sessionDoc,
+            backend,
+            entry.id,
+            endedAt,
+            'error'
+          );
+      }
     }
     await this.setTerminalUserTurnStatus(sessionId, sessionDoc, userTurnId, 'failed');
     const meta = await this.getSessionMeta(sessionId);
@@ -4666,7 +4701,7 @@ export class SessionExecutionService {
     const providerDisconnected = error ? isAgentDisconnectedError(error) : false;
     const turnId = this.turnControl.get(sessionId)?.turnId;
     try {
-      await this.deps.turnFinalization.finalizeACPState(sessionId, turnId);
+      await this.deps.turnFinalization.finalizeACPState(sessionId, turnId, 'error');
     } catch (finalizationError) {
       // The normal path fails on unfinished history. Error settlement must still
       // run independent status, failure attention and release bookkeeping.
@@ -4909,7 +4944,7 @@ export class SessionExecutionService {
   private async finalizeTurn(ctx: FinalizeTurnContext): Promise<void> {
     const { sessionId, sessionDoc, turnId } = ctx;
     await this.runTurnFinalizationStage(sessionId, turnId, 'finalizeACPState', () =>
-      this.deps.turnFinalization.finalizeACPState(sessionId, turnId)
+      this.deps.turnFinalization.finalizeACPState(sessionId, turnId, ctx.stopReason)
     );
     const notificationRuntime = this.getTurnRuntime(sessionId, turnId);
     if (notificationRuntime)
@@ -5793,9 +5828,17 @@ export class SessionExecutionService {
                                 throw new Error('AUTOMATION_NATIVE_COMPACT_UNAVAILABLE');
                             }
                             runtime.promptStarted = true;
+                            runtime.submissionOutcome = undefined;
                             const raw = agentClient.prompt(acpSessionId, promptBlocks, {
                               signal,
                               ...(runtime.goalControl ? { goalControl: runtime.goalControl } : {}),
+                              ...(agentClient.getProtocolVersion?.() === 2
+                                ? {
+                                    onSubmissionOutcome: (outcome) => {
+                                      runtime.submissionOutcome = outcome;
+                                    },
+                                  }
+                                : {}),
                             });
                             if (daemonLossObserver.enabled) {
                               const rawAcp = agentClient.pendingPromptCompletion;
@@ -5804,7 +5847,14 @@ export class SessionExecutionService {
                             runtime.rawPromptCompletion = raw.then(
                               () => undefined,
                               (cause) => {
-                                runtime.disconnectedTransport = isAgentDisconnectedError(cause);
+                                const classified = classifyTurnSubmissionFailure(
+                                  cause,
+                                  runtime.submissionOutcome
+                                );
+                                if (classified.outcome && !runtime.submissionOutcome) {
+                                  runtime.submissionOutcome = classified.outcome;
+                                }
+                                runtime.disconnectedTransport = classified.disconnectedTransport;
                               }
                             );
                             void self.clientLossRawWork.track(runtime.rawPromptCompletion);
@@ -6099,13 +6149,22 @@ export class SessionExecutionService {
       return 'cancelled';
     }
     const parsedError = parseACPError(error);
+    const submissionClassification = classifyTurnSubmissionFailure(
+      error,
+      runtime.submissionOutcome
+    );
+    if (submissionClassification.outcome && !runtime.submissionOutcome) {
+      runtime.submissionOutcome = submissionClassification.outcome;
+    }
     runtime.capacityFailure = classifyCapacityFailure(error);
-    runtime.notificationOutcome = isAgentDisconnectedError(error)
-      ? { kind: 'unknown', code: 'agent_disconnected' }
-      : {
-          kind: 'failed',
-          code: parsedError ? mapACPErrorToFailureReason(parsedError) : errorContext.code,
-        };
+    runtime.notificationOutcome = submissionClassification.isAuthRequired
+      ? { kind: 'failed', code: 'acp_auth_required' }
+      : submissionClassification.isAmbiguousTransport
+        ? { kind: 'unknown', code: 'agent_disconnected' }
+        : {
+            kind: 'failed',
+            code: parsedError ? mapACPErrorToFailureReason(parsedError) : errorContext.code,
+          };
     await this.handleVisibleTurnUnhandledError({
       sessionId,
       sessionDoc,
@@ -6214,11 +6273,12 @@ export class SessionExecutionService {
                   inboxBatch.kind === 'automatic'
                     ? inboxBatch.inputId
                     : `operation-batch:${inboxBatch.batchId}`,
-                status: !runtime.promptStarted
-                  ? 'not_submitted'
-                  : outcome === 'completed' && !runtime.promptFailed
-                    ? 'settled'
-                    : 'unknown',
+                status: resolveOperationBatchDeliveryStatus({
+                  promptStarted: runtime.promptStarted,
+                  promptFailed: runtime.promptFailed,
+                  outcome,
+                  submissionOutcome: runtime.submissionOutcome,
+                }),
               });
             })
           );
@@ -6639,6 +6699,33 @@ export class SessionExecutionService {
     )
       return { kind: 'member', ...runtime.encryptedOrigin };
     return undefined;
+  }
+
+  capturePluginToolTurn(sessionId: SessionId) {
+    // Released ACP processes may still serve ordinary Session tools, never this turn's lease.
+    const runtime = this.readInvokingRuntime(sessionId);
+    const principal = this.getActiveInvocationContext(sessionId);
+    if (
+      !runtime ||
+      !principal ||
+      principal.sender?.kind !== 'user' ||
+      ((this.deps.encryptedExecution || this.deps.encryptedWorkspace) &&
+        runtime.encryptedPrincipal !== 'owner' &&
+        runtime.encryptedPrincipal !== 'member')
+    )
+      return;
+    const invocation = runtime.invocation;
+    const turnId = runtime.turnId;
+    return {
+      turnId,
+      sourceTurnId: principal.sourceTurnId,
+      userId: principal.requesterUserId,
+      isCurrent: () =>
+        runtime.turnId === turnId &&
+        this.readInvokingRuntime(sessionId) === runtime &&
+        runtime.invocation === invocation &&
+        this.getActiveInvocationContext(sessionId)?.sourceTurnId === principal.sourceTurnId,
+    };
   }
 
   getActiveInvocationContext(sessionId: SessionId):
@@ -7916,7 +8003,7 @@ export class SessionExecutionService {
               };
         const now = getServerNow();
         const systemNotice: SessionHistoryInput = {
-          id: `system-notice-${now}`,
+          id: `system-notice-${randomUUID()}`,
           role: 'system',
           timestamp: new Date(now).toISOString(),
           read: undefined,
@@ -8001,7 +8088,8 @@ export class SessionExecutionService {
           Effect.catch((error) =>
             Effect.gen(function* () {
               const hasPromptEvents =
-                self.deps.hasPromptEventsForTurn?.(sessionId, runtime.turnId) ?? true;
+                (self.deps.hasPromptEventsForTurn?.(sessionId, runtime.turnId) ?? true) ||
+                runtime.submissionOutcome?.status === 'inserted';
               if (
                 self.deps.encryptedWorkspace ||
                 Boolean(self.deps.encryptedExecution) ||
@@ -8138,6 +8226,7 @@ export class SessionExecutionService {
           { sessionId, turnId: completedTurnId },
           async () =>
             await self.finalizeTurn({
+              stopReason: runtime.pluginStopReason,
               sessionId,
               session: activeSession,
               sessionDoc,
@@ -8286,6 +8375,7 @@ export class SessionExecutionService {
           const retireIfReconfigured = (mounted: ISession) =>
             Effect.gen(function* () {
               const reconfigure =
+                self.deps.sessionManager.pluginToolMountExpired?.(mounted) ||
                 JSON.stringify(mounted.getMemoryBinding?.() ?? null) !==
                   JSON.stringify(acpSessionConfig.memory ?? null) ||
                 (yield* self.tryPromise(() =>
@@ -8986,6 +9076,7 @@ export class SessionExecutionService {
               { sessionId, turnId: completedTurnId },
               async () =>
                 await self.finalizeTurn({
+                  stopReason: runtime.pluginStopReason,
                   sessionId,
                   session,
                   sessionDoc,
@@ -9177,12 +9268,22 @@ export class SessionExecutionService {
           });
         }
       }
-      await backend.applyHistoryAction({
+      const endedAt = getServerNow();
+      const persisted = await backend.applyHistoryAction({
         kind: 'finish-assistant',
         turnId,
-        endedAt: getServerNow(),
+        endedAt,
         force: true,
       });
+      if (persisted.matched)
+        this.deps.turnFinalization.onRecoveredTurnFinished?.(
+          sessionId,
+          sessionDoc,
+          backend,
+          turnId,
+          endedAt,
+          userSettled ? 'unknown' : 'cancelled'
+        );
       await sessionDoc.setStatus(SessionStatusFactory.idle());
       return true;
     } finally {

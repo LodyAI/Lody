@@ -1,15 +1,15 @@
 import { unexpectedE2eeWorkspaceOperation } from './fixtures/e2ee-workspaces';
-import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { Result } from 'effect';
 import { ClientCustodyError } from '@lody/e2ee-core/services';
 import { PersonalHostError } from '@lody/e2ee-client';
 import {
+  RECORD_SIGNATURE_CONTEXT,
   encodeCbor,
   hashRecordBytes,
-  recordSigningBytes,
   type CborValue,
 } from '@lody/e2ee-core/protocol';
+import { testDevice } from '../../e2ee-core/test/ledger-devices';
 import type { E2eeWorkspaceHistoryPage } from '@lody/cloud-api';
 import type { PlatformE2eeWorkspaces } from '@lody/platform';
 import {
@@ -68,27 +68,32 @@ class MemoryStorage implements Storage {
 
 const fill = (size: number, value: number) => new Uint8Array(size).fill(value);
 function historyFixture(commitment = 6) {
-  const privateKey = createPrivateKey({
-    key: Buffer.concat([
-      Buffer.from('302e020100300506032b657004220420', 'hex'),
-      Buffer.from(fill(32, 1)),
-    ]),
-    format: 'der',
-    type: 'pkcs8',
-  });
-  const publicKey = new Uint8Array(
-    createPublicKey(privateKey).export({ format: 'der', type: 'spki' }).subarray(-32)
-  );
+  // A synthetic owner device; ledger v2 records name it by deviceId and carry its
+  // composite control signature (formats-v1 §4.1).
+  const owner = testDevice(1);
+  const publicKey = owner.deviceId.toBytes();
   const signed = (body: CborValue) => {
     const bytes = Result.getOrThrow(encodeCbor(body));
-    return Result.getOrThrow(
-      encodeCbor([body, new Uint8Array(sign(null, recordSigningBytes(bytes), privateKey))])
-    );
+    return Result.getOrThrow(encodeCbor([body, owner.control(RECORD_SIGNATURE_CONTEXT, bytes)]));
   };
-  const genesis = signed([1, publicKey, fill(32, 2), fill(16, 3), fill(32, 4), fill(32, 5)]);
+  const genesis = signed([
+    2,
+    1,
+    [
+      owner.bundle.controlPublicKey,
+      owner.bundle.signingPublicKey,
+      owner.bundle.encryptionPublicKey,
+      owner.bundle.transportPublicKey,
+    ],
+    fill(32, 2),
+    fill(16, 3),
+    fill(32, 5),
+  ]);
   const genesisHash = bytesToHex(hashRecordBytes(genesis).toBytes());
+  // Every ledger declares [1, 2] at position 1 (formats-v1 §4.5).
+  const initial = signed([hashRecordBytes(genesis).toBytes(), publicKey, [9, [1, 2]]]);
   const second = signed([
-    hashRecordBytes(genesis).toBytes(),
+    hashRecordBytes(initial).toBytes(),
     publicKey,
     [7, 1, fill(32, commitment), fill(72, 7)],
   ]);
@@ -99,7 +104,7 @@ function historyFixture(commitment = 6) {
   ]);
   // A genuine Owner capability declaration that this client version cannot verify past.
   const declaration = signed([hashRecordBytes(second).toBytes(), publicKey, [9, [3]]]);
-  const checkpoint = { headHash: bytesToHex(hashRecordBytes(second).toBytes()), length: 2 };
+  const checkpoint = { headHash: bytesToHex(hashRecordBytes(second).toBytes()), length: 3 };
   const firstPage: E2eeWorkspaceHistoryPage = {
     workspaceId: 'workspace-1',
     genesisHash,
@@ -112,7 +117,7 @@ function historyFixture(commitment = 6) {
   const secondPage: E2eeWorkspaceHistoryPage = {
     ...firstPage,
     startIndex: 1,
-    recordsHex: [bytesToHex(second)],
+    recordsHex: [bytesToHex(initial), bytesToHex(second)],
     nextCursor: null,
   };
   return {
@@ -132,10 +137,10 @@ describe('encrypted workspace history', () => {
     expect(prefix.records[0]?.body.type).toBe('genesis');
     expect(prefix.locallyPinned).toBe(true);
     const complete = appendLedgerHistory(prefix, fixture.secondPage, fixture.expected);
-    expect(complete.view.length).toBe(2);
+    expect(complete.view.length).toBe(3);
     expect(complete.page.nextCursor).toBeNull();
     expect(complete.view.inspectState().epoch.number).toBe(1);
-    expect(ledgerRecordFields(complete.records[1]!.body)).toMatchObject({
+    expect(ledgerRecordFields(complete.records[2]!.body)).toMatchObject({
       epoch: 1,
       commitment: bytesToHex(fill(32, 6)),
     });
@@ -166,7 +171,7 @@ describe('encrypted workspace history', () => {
     expect(() =>
       appendLedgerHistory(
         prefix,
-        { ...fixture.secondPage, checkpoint: { ...fixture.secondPage.checkpoint, length: 3 } },
+        { ...fixture.secondPage, checkpoint: { ...fixture.secondPage.checkpoint, length: 4 } },
         fixture.expected
       )
     ).toThrow();
@@ -217,7 +222,7 @@ describe('encrypted workspace history', () => {
     expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')).toEqual(observed);
     const checkpoint = {
       headHash: bytesToHex(hashRecordBytes(fixture.third).toBytes()),
-      length: 3,
+      length: 4,
     };
     const refreshedPrefix = appendLedgerHistory(
       null,
@@ -237,11 +242,11 @@ describe('encrypted workspace history', () => {
       expected
     );
     expect(retainObservedLedgerCheckpoint(storage, 'account', 'workspace-1', longer)).toBe(true);
-    expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')?.length).toBe(3);
+    expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')?.length).toBe(4);
     expect(retainObservedLedgerCheckpoint(storage, 'account', 'workspace-1', refreshedPrefix)).toBe(
       false
     );
-    expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')?.length).toBe(3);
+    expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')?.length).toBe(4);
   });
 });
 
@@ -388,6 +393,16 @@ const failureOf = (run: () => unknown) => {
   }
   throw new Error('expected a failure');
 };
+it('a portable host halted after upgrade-required asks for an update, as desktop does', () => {
+  expect(classifyE2eeControlFailure(new PersonalHostError({ code: 'upgrade-required' }))).toEqual({
+    kind: 'upgrade',
+    code: 'upgrade-required',
+  });
+  expect(classifyE2eeControlFailure(new Error('e2ee_upgrade-required'))).toEqual({
+    kind: 'upgrade',
+    code: 'upgrade-required',
+  });
+});
 it('does not infer custody recovery from an error message or unwrap a mixed runtime failure', () => {
   expect(classifyE2eeControlFailure(new Error('LOCKED indeterminate'))).toMatchObject({
     kind: 'network',
@@ -406,7 +421,7 @@ describe('encrypted workspace recovery classification', () => {
     const fixture = historyFixture();
     const checkpoint = {
       headHash: bytesToHex(hashRecordBytes(fixture.declaration).toBytes()),
-      length: 3,
+      length: 4,
     };
     const single = appendLedgerHistory(
       null,
@@ -422,12 +437,12 @@ describe('encrypted workspace recovery classification', () => {
       },
       fixture.expected
     );
-    expect(single.upgradeRequiredAt).toBe(2);
-    expect(single.view.length).toBe(2);
-    expect(single.records.map((record) => record.index)).toEqual([0, 1]);
+    expect(single.upgradeRequiredAt).toBe(3);
+    expect(single.view.length).toBe(3);
+    expect(single.records.map((record) => record.index)).toEqual([0, 1, 2]);
     const storage = new MemoryStorage();
     expect(retainObservedLedgerCheckpoint(storage, 'account', 'workspace-1', single)).toBe(true);
-    expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')?.length).toBe(2);
+    expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')?.length).toBe(3);
 
     const first = appendLedgerHistory(
       null,
@@ -443,13 +458,13 @@ describe('encrypted workspace recovery classification', () => {
       {
         ...fixture.secondPage,
         checkpoint,
-        startIndex: 2,
+        startIndex: 3,
         recordsHex: [bytesToHex(fixture.declaration)],
       },
       fixture.expected
     );
-    expect(paged.upgradeRequiredAt).toBe(2);
-    expect(paged.records).toHaveLength(2);
+    expect(paged.upgradeRequiredAt).toBe(3);
+    expect(paged.records).toHaveLength(3);
     expect(paged.view).toBe(first.view);
   });
 
@@ -780,7 +795,7 @@ it('checks observed checkpoints against the verified view when native originals 
         ...fixture.secondPage.recordsHex,
         bytesToHex(fixture.third),
       ],
-      checkpoint: { length: 3, headHash: bytesToHex(hashRecordBytes(fixture.third).toBytes()) },
+      checkpoint: { length: 4, headHash: bytesToHex(hashRecordBytes(fixture.third).toBytes()) },
       nextCursor: null,
     },
     fixture.expected
@@ -790,7 +805,7 @@ it('checks observed checkpoints against the verified view when native originals 
   expect(
     retainObservedLedgerCheckpoint(storage, 'account', 'workspace-1', { ...extended, records: [] })
   ).toBe(true);
-  expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')?.length).toBe(3);
+  expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')?.length).toBe(4);
   const fork = historyFixture(8);
   const forked = appendLedgerHistory(
     null,
@@ -801,7 +816,7 @@ it('checks observed checkpoints against the verified view when native originals 
         ...fork.secondPage.recordsHex,
         bytesToHex(fork.third),
       ],
-      checkpoint: { length: 3, headHash: bytesToHex(hashRecordBytes(fork.third).toBytes()) },
+      checkpoint: { length: 4, headHash: bytesToHex(hashRecordBytes(fork.third).toBytes()) },
       nextCursor: null,
     },
     fork.expected
@@ -816,7 +831,7 @@ it('checks observed checkpoints against the verified view when native originals 
   expect(
     retainObservedLedgerCheckpoint(storage, 'account', 'workspace-1', { ...extended, records: [] })
   ).toBe(true);
-  expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')?.length).toBe(3);
+  expect(readObservedLedgerCheckpoint(storage, 'account', 'workspace-1')?.length).toBe(4);
 });
 
 it('shows a portable continuity conflict as stopped verification rather than a network failure', () => {
@@ -835,6 +850,7 @@ it.each([
   // Only a host failure that says so is an availability problem.
   ['network', 'network', undefined],
   ['closed', 'network', undefined],
+  ['wasm-unavailable', 'wasm-unavailable', 'e2ee_wasm_unavailable'],
 ] as const)(
   'shows a portable %s failure as %s, never as offline unless it is',
   (code, kind, shown) => {
@@ -868,13 +884,29 @@ it('round-trips structured E2EE IPC errors and classifies desktop storage/custod
     code: 'self_service_rate_limited',
     retryAt: 1_800_000_000_000,
   });
-  const mismatch = encodeE2eeIpcError({
-    kind: 'pairing-code-mismatch',
-    code: 'pairing-code-mismatch',
-    attemptsLeft: 2,
-  });
+  const mismatch = encodeE2eeIpcError({ kind: 'code', code: 'pairing-code-mismatch' });
   const err = await withAccountPairingCode(
     Promise.reject(new Error(`Error invoking remote: Error: ${mismatch}`))
   ).catch((cause: unknown) => cause);
-  expect(err).toMatchObject({ code: 'pairing-code-mismatch', attemptsLeft: 2 });
+  expect(err).toMatchObject({ code: 'pairing-code-mismatch' });
+  expect(classifyE2eeControlFailure(new Error('e2ee_wasm_unavailable'))).toEqual({
+    kind: 'wasm-unavailable',
+    code: 'e2ee_wasm_unavailable',
+  });
+  expect(classifyE2eeControlFailure({ _tag: 'ContentError', code: 'wasm-unavailable' })).toEqual({
+    kind: 'wasm-unavailable',
+    code: 'e2ee_wasm_unavailable',
+  });
+  expect(
+    classifyE2eeControlFailure({ _tag: 'RecoveryVaultError', code: 'wasm-unavailable' })
+  ).toEqual({
+    kind: 'wasm-unavailable',
+    code: 'e2ee_wasm_unavailable',
+  });
+  expect(
+    classifyE2eeControlFailure({ _tag: 'NodeE2eeCustodyError', code: 'wasm-unavailable' })
+  ).toEqual({
+    kind: 'wasm-unavailable',
+    code: 'e2ee_wasm_unavailable',
+  });
 });

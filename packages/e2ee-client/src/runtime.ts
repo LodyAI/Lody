@@ -13,6 +13,7 @@ import {
   hasVerifiedCheckpoint,
   hashRecordBytes,
   inspectContentFrame,
+  isWebAssemblyCryptoAvailable,
   type LedgerView,
 } from '@lody/e2ee-core/protocol';
 import { ContentError } from '@lody/e2ee-core';
@@ -33,7 +34,6 @@ import {
   verifiedAccessLoss,
 } from './errors';
 import { fromHex, toHex } from './bytes';
-import { decodeMemberKeyPackage } from './member';
 import { captureSeal, captureOpen, capturePage } from './runtime-input';
 import type { PersonalKeyRoundMode } from './maintenance';
 
@@ -322,6 +322,9 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
       writeEpoch,
       hasDeviceCredential: true,
       continuityPending: false,
+      ...('upgradeRequired' in current && typeof current.upgradeRequired === 'number'
+        ? { upgradeRequiredAt: current.upgradeRequired }
+        : {}),
     };
   });
   const hasKey = Effect.fnUntraced(function* (session: Session) {
@@ -355,6 +358,16 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
     if (saved.pairingSessionId !== sessionId) return yield* fail('scope-mismatch');
     return saved;
   });
+  /** The device a journaled original admitted for exactly this join request, if it is one. */
+  const resumedMemberAdmission = (record: Uint8Array, requestId: string) => {
+    const decoded = decodeRecord(new Uint8Array(record));
+    if (Result.isFailure(decoded) || decoded.success.body.type !== 'ordinary') return undefined;
+    const operation = decoded.success.body.operation;
+    return operation.type === 'admitMember' &&
+      toHex(operation.request.requestId.toBytes()) === requestId
+      ? toHex(operation.request.keyBundle.transportPublicKey)
+      : undefined;
+  };
   /** Whether a journaled original carries exactly this governance command. */
   const sameIntent = (record: Uint8Array, command: Parameters<Session['execute']>[0]) => {
     const decoded = decodeRecord(new Uint8Array(record));
@@ -586,29 +599,26 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
                 // An earlier approval whose reply was lost left its signed original in the
                 // journal: resubmit those exact bytes and settle them before anything new.
                 const resumed = yield* session.resume();
+                let device: string | undefined;
                 if (resumed) {
                   yield* session.acknowledge(resumed);
                   if (resumed.outcome !== 'Committed') return { admitted: false, keyPending: true };
+                  device = resumedMemberAdmission(resumed.record, requestId);
                 }
-                // Decided against the verified ledger: an applicant the resumed original
-                // admitted needs no second signature.
-                const command = yield* session.members.admission(requestId, mode);
-                let device: string;
-                if (command) {
-                  // The session journals the signed original; a lost reply is settled from
-                  // the verified ledger and never signed again.
-                  const result = yield* session.execute(command);
-                  yield* session.acknowledge(result);
-                  if (result.outcome !== 'Committed') return { admitted: false, keyPending: true };
-                  device = toHex(command.request.signingPublicKey.toBytes());
-                } else {
-                  const material = yield* session.members.read(requestId);
-                  if (material.state !== 'committed') return { admitted: false, keyPending: true };
-                  device = toHex(
-                    decodeMemberKeyPackage(
-                      material.keyPackageHex
-                    ).request.signingPublicKey.toBytes()
-                  );
+                if (device !== undefined && session.members.previewed(requestId)) {
+                  const verified = yield* session.members.admission(requestId, mode);
+                  if (verified.command || verified.device !== device)
+                    return yield* fail('conflict');
+                }
+                if (device === undefined) {
+                  const verified = yield* session.members.admission(requestId, mode);
+                  if (verified.command) {
+                    const result = yield* session.execute(verified.command, verified.evidence);
+                    yield* session.acknowledge(result);
+                    if (result.outcome !== 'Committed')
+                      return { admitted: false, keyPending: true };
+                  }
+                  device = verified.device;
                 }
                 if (!deliveries.has(requestId))
                   deliveries.set(requestId, { device, state: 'pending' });
@@ -822,11 +832,8 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
           return {
             release,
             device: toHex(lease.session.binding.device.toBytes()),
-            sign: (row: {
-              signingPublicKey: Uint8Array;
-              encryptionPublicKey: Uint8Array;
-              possessionProof: Uint8Array;
-            }) => run(approval.sign(row)),
+            deviceId: toHex(lease.session.binding.deviceId.toBytes()),
+            sign: (row: { possessionEvidence: Uint8Array }) => run(approval.sign(row)),
             settle: (record: Uint8Array, refresh = true) => run(approval.settle(record, refresh)),
             checkpoint: () => run(approval.checkpoint()),
             ingest: (page: Parameters<typeof approval.ingest>[0]) => run(approval.ingest(page)),
@@ -846,6 +853,7 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
         })
       ),
     open: (id, supplied, expected, requestedOwner) => {
+      if (!isWebAssemblyCryptoAvailable()) return Promise.reject(fail('wasm-unavailable'));
       const observed = supplied ? { ...supplied } : undefined;
       const readerOwner = requestedOwner ?? `${ownerId}:${++nextReader}`;
       return opened(id, observed, expected, readerOwner).then((value) => {
@@ -886,6 +894,8 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
         })
       ),
     status: (id) => run(withSession(id, status)),
+    upgradeHalt: (id) =>
+      run(withSession(id, (session) => session.upgradeHalt(), undefined, 'read')),
     activateAccountPairing: (id, preview) =>
       run(withSession(id, (session) => session.activateAccountPairing(preview))),
     refresh: (id, input) =>
@@ -1253,7 +1263,7 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
               yield* finish(session, {
                 _tag: 'RevokeDevice',
                 confirmedRecoveryOnly: confirmation?.confirmedRecoveryOnly === true,
-                target: Result.getOrThrow(Bytes.signingPublicKey(fromHex(key))),
+                target: yield* session.currentDeviceId(key),
               });
               return undefined;
             }),

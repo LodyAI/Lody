@@ -89,7 +89,9 @@ const contains = (haystack: Uint8Array, needle: Uint8Array) =>
 const seedOf = (pkcs8: Uint8Array) => pkcs8.slice(16, 48);
 const privateLeaves = (value: unknown): Uint8Array[] =>
   value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? (['signingPrivate', 'encryptionPrivate'] as const).flatMap((field) => {
+    ? (
+        ['signatureSeed', 'transportPrivate', 'encryptionPrivate', 'credentialSecret'] as const
+      ).flatMap((field) => {
         const leaf = (value as Record<string, unknown>)[field];
         return leaf instanceof Uint8Array ? [leaf] : [];
       })
@@ -242,33 +244,48 @@ describe('recovery package plaintext ownership', () => {
               length: 1,
             },
           });
-          const seeds = [seedOf(bundle.signingPrivate), seedOf(bundle.encryptionPrivate)];
+          const seeds = [
+            seedOf(bundle.transportPrivate),
+            bundle.signatureSeed.slice(),
+            bundle.encryptionPrivate.slice(),
+            bundle.credentialSecret.slice(),
+          ];
           const withPublic = new Uint8Array([
             0x30,
             0x51,
             0x02,
             0x01,
             0x01,
-            ...bundle.signingPrivate.slice(5, 48),
+            ...bundle.transportPrivate.slice(5, 48),
             0x81,
             0x21,
             0x00,
-            ...bundle.signingPublic,
+            ...bundle.transportPublic,
           ]);
+          const wrongOidSigning = new Uint8Array(bundle.transportPrivate);
+          wrongOidSigning[11] = 0x6e;
           const { formatVersion: _omitted, ...unversioned } = bundle;
           const invalid: Record<string, unknown> = {
             'missing version': unversioned,
-            'other version': { ...bundle, formatVersion: 2 },
-            'v2 with public key': { ...bundle, signingPrivate: withPublic },
-            'wrong OID': {
+            'other version': { ...bundle, formatVersion: 1 },
+            'v2 with public key': { ...bundle, transportPrivate: withPublic },
+            'wrong OID': { ...bundle, transportPrivate: wrongOidSigning },
+            'short transport encoding': {
               ...bundle,
-              signingPrivate: bundle.encryptionPrivate,
-              encryptionPrivate: bundle.signingPrivate,
+              transportPrivate: bundle.transportPrivate.slice(0, 47),
             },
-            'short encoding': { ...bundle, signingPrivate: bundle.signingPrivate.slice(0, 47) },
-            'long encoding': {
+            'short signature seed': {
+              ...bundle,
+              signatureSeed: bundle.signatureSeed.slice(0, 31),
+            },
+            'uppercase device id': { ...bundle, deviceId: bundle.deviceId.toUpperCase() },
+            'long encryption encoding': {
               ...bundle,
               encryptionPrivate: new Uint8Array([...bundle.encryptionPrivate, 0]),
+            },
+            'short credential secret': {
+              ...bundle,
+              credentialSecret: bundle.credentialSecret.slice(0, 31),
             },
           };
           const seal = (value: unknown, entryId: string) => {
@@ -310,14 +327,15 @@ describe('recovery package plaintext ownership', () => {
           const ref = yield* vault.upload(bundle);
           resetProbe();
           const read: RecoveryPrivatePackage = yield* vault.readEntry(ref);
-          expect(read.formatVersion).toBe(1);
-          expect(read.signingPrivate).toEqual(bundle.signingPrivate);
+          expect(read.formatVersion).toBe(2);
+          expect(read.signatureSeed).toEqual(bundle.signatureSeed);
+          expect(read.transportPrivate).toEqual(bundle.transportPrivate);
           expect(read.encryptionPrivate).toEqual(bundle.encryptionPrivate);
           expectWiped(seeds);
           resetProbe();
           const candidate = (yield* vault.readCandidate(ref.entryId))!;
           expect(candidate.reference).toEqual(ref);
-          expect(candidate.value.signingPrivate).toEqual(bundle.signingPrivate);
+          expect(candidate.value.signatureSeed).toEqual(bundle.signatureSeed);
           expectWiped(seeds);
           wipeRecoveryPackage(read);
           wipeRecoveryPackage(candidate.value);
@@ -329,56 +347,72 @@ describe('recovery package plaintext ownership', () => {
   });
 });
 
-// Owner-approved derivation (specs/e2ee/recovery-vault.md). Expected values were
-// computed independently with node:crypto hkdfSync and createPublicKey.
-const vector = {
-  seed: '11'.repeat(32),
-  genesis: '22'.repeat(32),
-  signingPublic: 'd04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737',
-  credential: '877eeebbad52db5846de3cb827c84740496b6ecb8144e633c55c91d0634aec4f',
-  credentialHash: '5fd92a223e8ab19ba207dc14962438830c5ee113eb221658af906376c01b28a8',
-};
+// Independent Python vector (test/generate-recovery-vault-vector.py).
 const hexBytes = (value: string) => Uint8Array.from(Buffer.from(value, 'hex'));
 const vectorPackage = (): RecoveryPrivatePackage => ({
-  formatVersion: 1,
-  genesis: vector.genesis,
-  membershipId: '33'.repeat(16),
-  signingPublic: hexBytes(vector.signingPublic),
-  encryptionPublic: new Uint8Array(32).fill(4),
-  signingPrivate: hexBytes('302e020100300506032b657004220420' + vector.seed),
-  encryptionPrivate: hexBytes('302e020100300506032b656e04220420' + '55'.repeat(32)),
-  generation: 0,
+  ...vaultVector.package,
+  formatVersion: 2,
+  signatureSeed: hexBytes(vaultVector.package.signatureSeed),
+  transportPublic: hexBytes(vaultVector.package.transportPublic),
+  encryptionPublic: hexBytes(vaultVector.package.encryptionPublic),
+  transportPrivate: hexBytes(vaultVector.package.transportPrivate),
+  encryptionPrivate: hexBytes(vaultVector.package.encryptionPrivate),
+  credentialSecret: hexBytes(vaultVector.package.credentialSecret),
   trust: {
-    source: 'synthetic',
-    genesisRecord: new Uint8Array(8).fill(6),
-    head: '77'.repeat(32),
-    length: 1,
+    ...vaultVector.package.trust,
+    genesisRecord: hexBytes(vaultVector.package.trust.genesisRecord),
   },
 });
 
 describe('recovery access credential', () => {
-  it('derives the pinned credential and hash from R seed, genesis and public key', () => {
+  it('derives the pinned credential and hash from independent credentialSecret, genesis and membershipId', () => {
     const input = vectorPackage();
     const derived = deriveRecoveryAccessCredential(input);
-    expect(Buffer.from(derived.credential).toString('hex')).toBe(vector.credential);
-    expect(Buffer.from(derived.credentialHash).toString('hex')).toBe(vector.credentialHash);
+    expect(Buffer.from(derived.credential).toString('hex')).toBe(
+      vaultVector.recoveryCredential.credential
+    );
+    expect(Buffer.from(derived.credentialHash).toString('hex')).toBe(
+      vaultVector.recoveryCredential.credentialHash
+    );
     // The caller's package is borrowed, never wiped or changed.
-    expect(input.signingPrivate).toEqual(vectorPackage().signingPrivate);
+    expect(input.credentialSecret).toEqual(vectorPackage().credentialSecret);
+    // Decoupled from signing key material so signature migrations keep credentials stable.
+    const differentSigning = deriveRecoveryAccessCredential({
+      ...input,
+      transportPublic: new Uint8Array(32).fill(9),
+      signatureSeed: new Uint8Array(32).fill(9),
+    });
+    expect(differentSigning.credentialHash).toEqual(derived.credentialHash);
     const otherGenesis = deriveRecoveryAccessCredential({ ...input, genesis: '23'.repeat(32) });
     expect(otherGenesis.credentialHash).not.toEqual(derived.credentialHash);
+    const otherMembership = deriveRecoveryAccessCredential({
+      ...input,
+      membershipId: '89'.repeat(16),
+    });
+    expect(otherMembership.credentialHash).not.toEqual(derived.credentialHash);
   });
 
-  it('refuses a public key that the seed does not derive and a non-RFC 8410 key', () => {
+  it('refuses a malformed credential secret or non-RFC 8410 signing key', () => {
     const input = vectorPackage();
-    expect(() =>
-      deriveRecoveryAccessCredential({ ...input, signingPublic: new Uint8Array(32).fill(9) })
-    ).toThrow(expect.objectContaining({ code: 'authentication' }));
     expect(() =>
       deriveRecoveryAccessCredential({
         ...input,
-        signingPrivate: input.signingPrivate.slice(0, 47),
+        credentialSecret: input.credentialSecret.slice(0, 31),
       })
     ).toThrow(expect.objectContaining({ code: 'invalid-input' }));
+    expect(() =>
+      deriveRecoveryAccessCredential({
+        ...input,
+        transportPrivate: input.transportPrivate.slice(0, 47),
+      })
+    ).toThrow(expect.objectContaining({ code: 'invalid-input' }));
+    for (const extended of [
+      { ...input, transportSeed: new Uint8Array(32) },
+      { ...input, trust: { ...input.trust, endpoint: 'https://other.example' } },
+    ])
+      expect(() => ownRecoveryPackage(extended as RecoveryPrivatePackage)).toThrow(
+        expect.objectContaining({ code: 'invalid-input' })
+      );
   });
 });
 
@@ -406,14 +440,20 @@ describe('recovery access credential lifetime', () => {
   const holds = (buffer: Uint8Array, secret: Uint8Array) =>
     Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength).includes(Buffer.from(secret));
   // Independent node:crypto values for the pinned vector.
-  const prk = createHmac('sha256', hexBytes(vector.genesis)).update(hexBytes(vector.seed)).digest();
-  const credential = hexBytes(vector.credential);
+  const prk = createHmac('sha256', hexBytes(vaultVector.package.genesis))
+    .update(hexBytes(vaultVector.package.credentialSecret))
+    .digest();
+  const credential = hexBytes(vaultVector.recoveryCredential.credential);
 
   it('leaves no credential or PRK in any temporary after success, and the returned copy is usable', () => {
     const input = vectorPackage();
     const { result, allocated } = recordAllocations(() => deriveRecoveryAccessCredential(input));
-    expect(Buffer.from(result!.credential).toString('hex')).toBe(vector.credential);
-    expect(Buffer.from(result!.credentialHash).toString('hex')).toBe(vector.credentialHash);
+    expect(Buffer.from(result!.credential).toString('hex')).toBe(
+      vaultVector.recoveryCredential.credential
+    );
+    expect(Buffer.from(result!.credentialHash).toString('hex')).toBe(
+      vaultVector.recoveryCredential.credentialHash
+    );
     expect(allocated.length).toBeGreaterThan(0);
     for (const buffer of allocated) {
       expect(holds(buffer, prk)).toBe(false);
@@ -426,9 +466,9 @@ describe('recovery access credential lifetime', () => {
   });
 
   it('leaves no credential or PRK after a refused derivation', () => {
-    const input = { ...vectorPackage(), signingPublic: new Uint8Array(32).fill(9) };
+    const input = { ...vectorPackage(), credentialSecret: new Uint8Array(31).fill(9) };
     const { error, allocated } = recordAllocations(() => deriveRecoveryAccessCredential(input));
-    expect(error).toMatchObject({ code: 'authentication' });
+    expect(error).toMatchObject({ code: 'invalid-input' });
     for (const buffer of allocated) {
       expect(holds(buffer, prk)).toBe(false);
       expect(holds(buffer, credential)).toBe(false);
@@ -447,10 +487,12 @@ describe('independently encoded recovery vault', () => {
   const v = vaultVector;
   const expectedPackage = {
     ...v.package,
-    signingPublic: bytes(v.package.signingPublic),
+    signatureSeed: bytes(v.package.signatureSeed),
+    transportPublic: bytes(v.package.transportPublic),
     encryptionPublic: bytes(v.package.encryptionPublic),
-    signingPrivate: bytes(v.package.signingPrivate),
+    transportPrivate: bytes(v.package.transportPrivate),
     encryptionPrivate: bytes(v.package.encryptionPrivate),
+    credentialSecret: bytes(v.package.credentialSecret),
     trust: { ...v.package.trust, genesisRecord: bytes(v.package.trust.genesisRecord) },
   };
   const populated = (index: VaultCiphertext) =>
@@ -466,6 +508,62 @@ describe('independently encoded recovery vault', () => {
       Effect.flip,
       Effect.map((error) => (error as { code?: string }).code)
     );
+
+  it('a disposed recovery identity can no longer sign ledger records, device objects or transport messages, even through effects built before dispose', async () => {
+    const { importRecoveryIdentity, disposeRecoveryIdentity } =
+      await import('../src/internal/recovery/identity');
+    const identity = await Effect.runPromise(importRecoveryIdentity(vectorPackage()));
+    const borrowed = identity.ledgerSigner;
+    const message = new TextEncoder().encode('after dispose');
+    const domain = new TextEncoder().encode('lody-e2ee/test/v1\0');
+    expect((await Effect.runPromise(borrowed.signDevice(domain, message))).length).toBe(96);
+    expect((await Effect.runPromise(identity.sign(message))).toBytes().length).toBe(64);
+    // Built while open, run only after dispose (as a retry would).
+    const pending = [
+      borrowed.signDevice(domain, message),
+      borrowed.signControl(domain, message),
+      identity.sign(message),
+    ] as const;
+    await Effect.runPromise(disposeRecoveryIdentity(identity));
+    for (const effect of [
+      ...pending,
+      borrowed.signDevice(domain, message),
+      borrowed.signControl(domain, message),
+      identity.sign(message),
+    ])
+      expect(await Effect.runPromise(failureCode(effect as Effect.Effect<unknown, unknown>))).toBe(
+        'closed'
+      );
+  });
+
+  it('imports R only when the package seeds reproduce its deviceId and public keys', async () => {
+    const { importRecoveryIdentity, disposeRecoveryIdentity } =
+      await import('../src/internal/recovery/identity');
+    const attempt = (value: RecoveryPrivatePackage) =>
+      Effect.runPromise(
+        Effect.result(
+          Effect.acquireUseRelease(
+            importRecoveryIdentity(value),
+            (identity) => Effect.succeed(hexOf(identity.deviceId)),
+            disposeRecoveryIdentity
+          )
+        )
+      );
+    // The independent generator derived this deviceId with dilithium-py and OpenSSL P-384.
+    expect(await attempt(vectorPackage())).toEqual(Result.succeed(v.package.deviceId));
+    const otherSeed = vectorPackage();
+    otherSeed.signatureSeed.fill(0x57);
+    for (const changed of [
+      { ...vectorPackage(), deviceId: '00'.repeat(32) },
+      otherSeed,
+      { ...vectorPackage(), transportPublic: new Uint8Array(32).fill(9) },
+    ]) {
+      const result = await attempt(changed);
+      expect(Result.isFailure(result)).toBe(true);
+      if (Result.isFailure(result))
+        expect(result.failure).toMatchObject({ code: 'authentication' });
+    }
+  });
 
   it('keeps the recovery file, every wrap and the package bytes', () => {
     // Created outside this codebase; a failure means existing vaults stop opening.
@@ -613,6 +711,7 @@ describe('recovery admission during an undelivered epoch', () => {
     'readback-failure',
     'native-failure',
     'unavailable',
+    'checkpoint',
   ] as const)('restores only authenticated committed keys: %s', async (mode) => {
     const { envelopeFixture } = await import('./keys/fixture');
     const { Bytes, makeWorkspaceRecovery } = await import('@lody/e2ee-core');
@@ -631,9 +730,24 @@ describe('recovery admission during an undelivered epoch', () => {
     const { copyEpochKeyBytes, disposeEpochKey } =
       await import('../src/internal/foundation/epoch-key');
     const { encodeCbor } = await import('../src/internal/foundation/cbor');
+    const { deriveXWingPublicKey } = await import('../src/internal/crypto/xwing');
     const { prepareLedgerRecord: prepareRecord } = await import('@lody/e2ee-core/protocol');
     const ok = Result.getOrThrow;
     const f = envelopeFixture();
+    if (mode === 'checkpoint') {
+      const { testDevice, admitDeviceOperation } = await import('./ledger-devices');
+      for (let n = 110; f.records().length < 127; n++) {
+        const device = testDevice(n);
+        f.append(
+          admitDeviceOperation(device, {
+            genesis: f.context.genesis.toBytes(),
+            membershipId: new Uint8Array(16).fill(10),
+            kind: 'personal',
+          })
+        );
+        if (f.records().length < 127) f.append([5, device.deviceId.toBytes()]);
+      }
+    }
     const records: Uint8Array[] = f.records();
     const view = () =>
       ok(
@@ -663,17 +777,16 @@ describe('recovery admission during an undelivered epoch', () => {
           const reference = yield* vault.upload(bundle);
           yield* vault.reserve(reference);
           wipeRecoveryPackage(bundle);
-          const admit = yield* prepareDeviceAdmission({
+          const { command: admit } = yield* prepareDeviceAdmission({
             genesis: f.context.genesis,
             membershipId: ok(Bytes.membershipId(new Uint8Array(16).fill(10))),
-            encryptionPublicKey: identity.encryptionPublicKey,
             kind: 'recovery',
-            signer: identity,
+            signer: identity.ledgerSigner,
           });
           records.push(
             yield* signLedgerRecord(
-              ok(prepareLedgerCommand(view(), f.owner.publicKey, admit)),
-              f.owner.signer
+              ok(prepareLedgerCommand(view(), f.owner.deviceId, admit)),
+              f.owner.ledgerSigner
             )
           );
           const envelopes = new Map<number, Uint8Array>();
@@ -710,11 +823,13 @@ describe('recovery admission during an undelivered epoch', () => {
             const body = ok(
               encodeCbor([
                 view().head.toBytes(),
-                f.owner.raw,
+                f.owner.deviceId.toBytes(),
                 op as import('../src/internal/foundation/cbor').CborValue,
               ])
             );
-            records.push(yield* signLedgerRecord(ok(prepareRecord(view(), body)), f.owner.signer));
+            records.push(
+              yield* signLedgerRecord(ok(prepareRecord(view(), body)), f.owner.ledgerSigner)
+            );
             if (mode !== 'missing') {
               const frame = yield* prepareEpochEnvelope({
                 context: {
@@ -736,7 +851,7 @@ describe('recovery admission during an undelivered epoch', () => {
             const body = ok(
               encodeCbor([
                 view().head.toBytes(),
-                f.owner.raw,
+                f.owner.deviceId.toBytes(),
                 [
                   7,
                   2,
@@ -752,7 +867,9 @@ describe('recovery admission during an undelivered epoch', () => {
                 ],
               ])
             );
-            records.push(yield* signLedgerRecord(ok(prepareRecord(view(), body)), f.owner.signer));
+            records.push(
+              yield* signLedgerRecord(ok(prepareRecord(view(), body)), f.owner.ledgerSigner)
+            );
           }
           if (mode === 'unavailable') envelopes.clear();
           const installed = new Map<number, Uint8Array>();
@@ -761,7 +878,7 @@ describe('recovery admission during an undelivered epoch', () => {
             local: stores.local,
             genesis: f.context.genesis,
             membershipId: ok(Bytes.membershipId(new Uint8Array(16).fill(10))),
-            personalSigner: f.owner.signer,
+            personalSigner: f.owner.ledgerSigner,
             ledger: () => Effect.sync(view),
             trust: {
               source: 'synthetic',
@@ -804,7 +921,8 @@ describe('recovery admission during an undelivered epoch', () => {
           });
           const personal = {
             ...f.ed(23).signer,
-            encryptionPublicKey: ok(Bytes.encryptionPublicKey(new Uint8Array(32).fill(23))),
+            encryptionPublicKey: f.ed(23).encryptionPublicKey,
+            ledgerSigner: f.ed(23).ledgerSigner,
           };
           const restore = () =>
             workflow.restoreFromRecovery({
@@ -854,13 +972,28 @@ describe('recovery admission during an undelivered epoch', () => {
             }
             return;
           }
+          const complete = mode === 'complete' || mode === 'checkpoint';
           expect(restored.outcome).toBe('Committed');
           expect(admitted).toBe(true);
-          expect(restored.partialEpochKey).toBe(mode !== 'complete');
-          expect(restored.epoch).toBe(mode === 'complete' || mode === 'intermediate' ? 1 : 0);
+          expect(restored.partialEpochKey).toBe(!complete);
+          expect(restored.epoch).toBe(complete || mode === 'intermediate' ? 1 : 0);
           expect([...installed.keys()].sort()).toEqual(
-            mode === 'complete' || mode === 'intermediate' ? [0, 1] : [0]
+            complete || mode === 'intermediate' ? [0, 1] : [0]
           );
+          if (mode === 'checkpoint') {
+            const { decodeRecord } = yield* Effect.promise(
+              () => import('@lody/e2ee-core/protocol')
+            );
+            const checkpoint = ok(decodeRecord(records[129]!)).body;
+            expect(checkpoint.type === 'ordinary' && checkpoint.operation.type).toBe('checkpoint');
+            expect(
+              checkpoint.type === 'ordinary' &&
+                Buffer.from(checkpoint.signer.toBytes()).equals(
+                  Buffer.from(identity.ledgerSigner.deviceId)
+                )
+            ).toBe(true);
+            expect(records).toHaveLength(131);
+          }
         })
       )
     );
@@ -940,7 +1073,7 @@ describe('recovery admission during an undelivered epoch', () => {
             local: countedLocal,
             genesis: f.context.genesis,
             membershipId: ok(Bytes.membershipId(new Uint8Array(16).fill(10))),
-            personalSigner: f.owner.signer,
+            personalSigner: f.owner.ledgerSigner,
             ledger: () => Effect.sync(view),
             trust: {
               source: 'synthetic',
@@ -1010,6 +1143,146 @@ describe('recovery admission during an undelivered epoch', () => {
           wipeRecoveryPackage(nextPkg);
           const conflict = yield* vault.reserve(nextRef, staleBefore);
           expect(conflict.outcome).toBe('Conflict');
+        })
+      )
+    );
+  });
+
+  it('disposes and wipes imported X-Wing recovery handles when cancelled during importRecoveryIdentity', async () => {
+    const { envelopeFixture } = await import('./keys/fixture');
+    const { Bytes, makeWorkspaceRecovery } = await import('@lody/e2ee-core');
+    const { hashRecordBytes, verifyLedger } = await import('@lody/e2ee-core/protocol');
+    const { validateRecoveryPackage } = await import('../src/internal/recovery/identity');
+    const { openEncryptionHandleCountForTests } =
+      await import('../src/internal/foundation/encryption-handle');
+    const ok = Result.getOrThrow;
+    const f = envelopeFixture();
+    const records = f.records();
+    const view = () =>
+      ok(
+        verifyLedger({
+          anchor: f.context.genesis,
+          records,
+          checkpoint: { head: hashRecordBytes(records.at(-1)!), length: records.length },
+        })
+      );
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const stores = memoryStores();
+          const { vault } = yield* createRecoveryVault({ locator: 'cancel-test', ...stores });
+          const bundle = yield* generateRecoveryPackage({
+            genesis: Buffer.from(f.context.genesis.toBytes()).toString('hex'),
+            membershipId: '0a'.repeat(16),
+            generation: 0,
+            trust: {
+              source: 'synthetic',
+              genesisRecord: records[0]!,
+              head: Buffer.from(view().head.toBytes()).toString('hex'),
+              length: view().length,
+            },
+          });
+          const reference = yield* vault.upload(bundle);
+          yield* vault.reserve(reference);
+
+          const interceptSecondImport = () => {
+            const subtle = globalThis.crypto.subtle;
+            const original = subtle.importKey.bind(subtle);
+            let entered!: () => void;
+            let release!: () => void;
+            const paused = new Promise<void>((resolve) => {
+              entered = resolve;
+            });
+            const gate = new Promise<void>((resolve) => {
+              release = resolve;
+            });
+            let blocked = false;
+            subtle.importKey = (async (...args: Parameters<SubtleCrypto['importKey']>) => {
+              if (!blocked && args[0] === 'pkcs8' && args[3] === false) {
+                blocked = true;
+                entered();
+                await gate;
+              }
+              return await original(...args);
+            }) as SubtleCrypto['importKey'];
+            return {
+              paused,
+              release,
+              restore: () => {
+                subtle.importKey = original;
+                release();
+              },
+            };
+          };
+
+          const beforeValidate = openEncryptionHandleCountForTests();
+          const hook1 = interceptSecondImport();
+          try {
+            const fiber = yield* Effect.forkChild(validateRecoveryPackage(bundle));
+            yield* Effect.promise(() => hook1.paused);
+            expect(openEncryptionHandleCountForTests()).toBe(beforeValidate + 1);
+            const interrupting = yield* Effect.forkChild(Fiber.interrupt(fiber));
+            yield* Effect.yieldNow;
+            hook1.release();
+            yield* Fiber.await(interrupting);
+            const exit = yield* Fiber.await(fiber);
+            expect(Exit.hasInterrupts(exit)).toBe(true);
+            expect(openEncryptionHandleCountForTests()).toBe(beforeValidate);
+          } finally {
+            hook1.restore();
+          }
+
+          const workflow = yield* makeWorkspaceRecovery({
+            vault,
+            local: stores.local,
+            genesis: f.context.genesis,
+            membershipId: ok(Bytes.membershipId(new Uint8Array(16).fill(10))),
+            personalSigner: f.owner.ledgerSigner,
+            ledger: () => Effect.sync(view),
+            trust: {
+              source: 'synthetic',
+              genesisRecord: records[0]!,
+              head: Buffer.from(view().head.toBytes()).toString('hex'),
+              length: view().length,
+            },
+            submitOriginal: () => Effect.die('unexpected submit'),
+            fetchCurrentEnvelope: () => Effect.die('unexpected fetch'),
+            installed: {
+              saveAndReload: () => Effect.void,
+              read: () => Effect.die('unexpected read'),
+            },
+          });
+          const beforeUseIdentity = openEncryptionHandleCountForTests();
+          const hook2 = interceptSecondImport();
+          try {
+            const fiber = yield* Effect.forkChild(
+              workflow.restoreFromRecovery({
+                personal: {
+                  ...f.owner.signer,
+                  encryptionPublicKey: ok(Bytes.encryptionPublicKey(bundle.encryptionPublic)),
+                  ledgerSigner: f.owner.ledgerSigner,
+                },
+                submitOriginalAsRecovery: () => Effect.die('unexpected submit'),
+              })
+            );
+            const reached = yield* Effect.race(
+              Effect.promise(() => hook2.paused).pipe(Effect.as('paused' as const)),
+              Fiber.await(fiber).pipe(Effect.map((early) => ({ early })))
+            );
+            expect(reached).toBe('paused');
+            expect(openEncryptionHandleCountForTests()).toBe(beforeUseIdentity + 1);
+            const interrupting = yield* Effect.forkChild(Fiber.interrupt(fiber));
+            yield* Effect.yieldNow;
+            hook2.release();
+            yield* Fiber.await(interrupting);
+            const exit = yield* Fiber.await(fiber);
+            expect(Exit.hasInterrupts(exit)).toBe(true);
+            expect(openEncryptionHandleCountForTests()).toBe(beforeUseIdentity);
+          } finally {
+            hook2.restore();
+            wipeRecoveryPackage(bundle);
+          }
         })
       )
     );

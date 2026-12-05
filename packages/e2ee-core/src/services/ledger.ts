@@ -1,5 +1,5 @@
 import { Context, type Effect } from 'effect';
-import type { GenesisHash } from '../internal/foundation/bytes';
+import type { GenesisHash, RecordHash } from '../internal/foundation/bytes';
 import type { LedgerCheckpoint, LedgerView } from '../internal/ledger';
 import type {
   LedgerFeedError,
@@ -56,11 +56,17 @@ export class LedgerLog extends Context.Service<
       { readonly records: readonly Uint8Array[]; readonly checkpoint: LedgerCheckpoint },
       LedgerLogError
     >;
-    /** Atomically append at `expected`; only an explicitly typed pre-CAS quota refusal establishes non-dispatch for this attempt. */
+    /**
+     * Atomically append at `expected`; only an explicitly typed pre-CAS quota refusal
+     * establishes non-dispatch for this attempt. `evidence` is the exact off-ledger
+     * possession evidence of an admission (tag 1/4) and null for every other record;
+     * the writer verifies and retains it before the CAS and never appends it to the log.
+     */
     appendCas(
       anchor: GenesisHash,
       expected: LedgerCheckpoint,
-      record: Uint8Array
+      record: Uint8Array,
+      evidence: Uint8Array | null
     ): Effect.Effect<void, LedgerLogError>;
   }
 >()('@lody/e2ee-core/LedgerLog') {}
@@ -118,6 +124,16 @@ export class LedgerViewSource extends Context.Service<
 >()('@lody/e2ee-core/LedgerViewSource') {}
 
 /**
+ * A durable `upgrade-required` authorization halt (formats-v1 §4.5): the position and
+ * hash of the record (or snapshot head) a genuine verification stopped at. Only a view
+ * that verified exactly that record at that position lifts it.
+ */
+export interface UpgradeHalt {
+  readonly position: number;
+  readonly head: RecordHash;
+}
+
+/**
  * Durable local memory of the newest ledger checkpoint this device accepted.
  *
  * It is a rollback guard, not a permission certificate: after restart the
@@ -144,6 +160,25 @@ export class LedgerPinStore extends Context.Service<
         expected: Uint8Array | null,
         next: Uint8Array
       ): Effect.Effect<boolean, LocalStoreError>;
+    };
+    /**
+     * Durable {@link UpgradeHalt}. While set, `VerifiedLedger.current()` refuses, so no
+     * workflow or host authorizes anything, even from an older verified view (a device
+     * revoked after the declaration still looks active there). Every read returns the
+     * persisted value, so all instances over the same store agree. It survives restarts
+     * and cache rebuilds and is cleared only once a verified view contains the exact
+     * record it names (an upgraded client). Never reset it from remote hints.
+     */
+    readonly upgradeRequired: {
+      /** The earliest persisted halt, or `null` when verification never stopped; failure is
+       * never absence. Later halts stay stored behind it. */
+      read(): Effect.Effect<UpgradeHalt | null, LocalStoreError>;
+      /** Persist the halt alongside any others, earlier or later; recording the same halt again
+       * is a no-op. Success follows durable readback. */
+      record(halt: UpgradeHalt): Effect.Effect<void, LocalStoreError>;
+      /** Remove exactly this halt (same position and head), only after a verified view contains
+       * the record it names. Other halts, including ones recorded since it was read, remain. */
+      clear(halt: UpgradeHalt): Effect.Effect<void, LocalStoreError>;
     };
   }
 >()('@lody/e2ee-core/LedgerPinStore') {}
@@ -184,6 +219,8 @@ export interface SubmissionResult {
  */
 export interface SubmissionEntry {
   readonly record: Uint8Array | null;
+  /** Exact possession evidence saved with an admission original; null otherwise. */
+  readonly evidence: Uint8Array | null;
   readonly outcome: SubmissionOutcome | null;
   readonly checkpoint: LedgerCheckpoint | null;
 }
@@ -217,8 +254,12 @@ export class SubmissionJournal extends Context.Service<
   {
     /** Read the bound workspace's slot and retained checkpoint; an unused slot contains null fields. */
     load(anchor: GenesisHash): Effect.Effect<SubmissionEntry, LocalStoreError>;
-    /** Persist before I/O. Return the unique creation revision, or null for an identical occupied original; another record conflicts. */
-    prepare(anchor: GenesisHash, record: Uint8Array): Effect.Effect<number | null, LocalStoreError>;
+    /** Persist the original and its evidence before I/O. Return the unique creation revision, or null for an identical occupied original (same evidence); anything else conflicts. */
+    prepare(
+      anchor: GenesisHash,
+      record: Uint8Array,
+      evidence: Uint8Array | null
+    ): Effect.Effect<number | null, LocalStoreError>;
     /** Clear a freshly prepared, explicitly refused self-service original only if no competing attempt changed its revision. Preserve the checkpoint. */
     rejectUnsent(
       anchor: GenesisHash,

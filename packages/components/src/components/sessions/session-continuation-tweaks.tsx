@@ -1,6 +1,13 @@
 import * as stylex from '@stylexjs/stylex';
 import { useTranslation } from 'react-i18next';
-import { Archive, BatteryCharging, Layers, Rocket, Sparkles, type LucideIcon } from 'lucide-react';
+import {
+  Archive,
+  BatteryCharging,
+  Layers,
+  Rocket,
+  SlidersHorizontal,
+  type LucideIcon,
+} from 'lucide-react';
 import type { AutoDeliverOptions } from '@lody/shared/automations';
 import { AutoDeliveryOptionsFields } from './session-auto-delivery';
 import { Separator } from '@lody/ui/separator';
@@ -144,7 +151,7 @@ export function SessionContinuationTweaks({
   return (
     <div {...rootSx} className={cn(rootSx.className, className)}>
       <div {...stylex.props(styles.header)}>
-        <Sparkles {...stylex.props(styles.headerIcon)} size={14} strokeWidth={1.8} />
+        <SlidersHorizontal {...stylex.props(styles.headerIcon)} size={14} strokeWidth={1.8} />
         <span {...stylex.props(styles.headerTitle)}>
           {t('sessions.continuation.tweaks.title', '自动化设置')}
         </span>

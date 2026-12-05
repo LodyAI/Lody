@@ -1,6 +1,8 @@
+import { toIntlLocaleOrEn } from '../lib/intl-locale';
 import { notificationMessages } from '@lody/shared/notifications';
 import i18next from 'i18next';
-import { initReactI18next } from 'react-i18next';
+import { SpinnerLabelContext } from '@lody/ui/spinner';
+import { initReactI18next, useTranslation } from 'react-i18next';
 import React, { useEffect } from 'react';
 import { Select } from '@lody/ui/select';
 import { useAtom } from 'jotai';
@@ -190,6 +192,12 @@ export function detectBrowserLanguage(): SupportedLanguage | null {
   return null;
 }
 
+function syncDocumentLanguage() {
+  if (typeof document !== 'undefined') {
+    document.documentElement.lang = toIntlLocaleOrEn(i18next.resolvedLanguage ?? i18next.language);
+  }
+}
+
 function ensureI18nInitialized(): Promise<void> {
   if (!initializationPromise) {
     try {
@@ -217,7 +225,7 @@ function ensureI18nInitialized(): Promise<void> {
           },
           initImmediate: false,
         })
-        .then(() => undefined);
+        .then(() => syncDocumentLanguage());
     } catch (error) {
       // `use`/`init` throws synchronously when the react-i18next plugin is a
       // partial mock in tests — keep the promise resolved so callers and the
@@ -249,11 +257,13 @@ export const initI18n = async (language: string) => {
   }
 
   if (i18next.resolvedLanguage === nextLanguage || i18next.language === nextLanguage) {
+    syncDocumentLanguage();
     return;
   }
 
   try {
     await i18next.changeLanguage(nextLanguage);
+    syncDocumentLanguage();
   } catch (error) {
     console.warn(`i18n changeLanguage(${nextLanguage}) failed:`, error);
   }
@@ -316,6 +326,7 @@ export const LanguageSelector = ({ triggerClassName }: { triggerClassName?: stri
 
 // sub window language change
 export const LanguageProvider = ({ children }: { children: React.ReactNode }) => {
+  const { t } = useTranslation();
   useEffect(() => {
     const handler = (e: StorageEvent) => {
       if (e.key === LANGUAGE_STORAGE_KEY) {
@@ -331,7 +342,7 @@ export const LanguageProvider = ({ children }: { children: React.ReactNode }) =>
       window.removeEventListener('storage', handler);
     };
   }, []);
-  return children;
+  return <SpinnerLabelContext value={t('common.loading')}>{children}</SpinnerLabelContext>;
 };
 
 // @ts-ignore

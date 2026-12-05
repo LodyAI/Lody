@@ -7,7 +7,7 @@ import { Bytes } from '@lody/e2ee-core';
 import {
   signGenesisRecord,
   prepareDeviceAdmission,
-  prepareJoinRequest,
+  prepareMemberJoin,
   prepareLedgerCommand,
 } from '@lody/e2ee-core/protocol';
 import { signLedgerRecord } from '@lody/e2ee-core/protocol';
@@ -64,9 +64,8 @@ export const makeLabScenarioFixture = Effect.fn('Lab.prepareExistingFixture')(fu
     : yield* signGenesisRecord({
         userId: ok(Bytes.userId(new Uint8Array(32).fill(119))),
         membershipId: membership,
-        encryptionPublicKey: owner.enc,
         initialKey,
-        signer: owner,
+        signer: owner.ledgerSigner,
       });
   const records: Uint8Array[] = [new Uint8Array(genesis.record)];
   const point = () => ({ head: hashRecordBytes(records.at(-1)!), length: records.length });
@@ -97,6 +96,17 @@ export const makeLabScenarioFixture = Effect.fn('Lab.prepareExistingFixture')(fu
   if (!replay) {
     // Every initial permission is installed by the same public signed commands as
     // later user actions. The reference receives these witnessed originals only.
+    records.push(
+      yield* signLedgerRecord(
+        ok(
+          prepareLedgerCommand(view(), owner.deviceId, {
+            _tag: 'DeclareCapabilities',
+            capabilities: [1, 2],
+          })
+        ),
+        owner.ledgerSigner
+      )
+    );
     let seed = 120;
     for (const row of configuration.filter(
       (configured) => configured.id !== primary.id && !configured.memberOf
@@ -104,37 +114,36 @@ export const makeLabScenarioFixture = Effect.fn('Lab.prepareExistingFixture')(fu
       const device = devices.get(row.id)!;
       const member = ok(Bytes.membershipId(new Uint8Array(16).fill(seed++)));
       memberships.set(row.id, member);
-      const request = yield* prepareJoinRequest({
+      const { request } = yield* prepareMemberJoin({
         genesis: genesis.genesis,
         requestId: ok(Bytes.requestId(new Uint8Array(16).fill(seed++))),
         userId: ok(Bytes.userId(new Uint8Array(32).fill(seed++))),
-        encryptionPublicKey: device.enc,
         expiresAt: null,
-        signer: device,
+        signer: device.ledgerSigner,
       });
       records.push(
         yield* signLedgerRecord(
           ok(
-            prepareLedgerCommand(view(), owner.publicKey, {
+            prepareLedgerCommand(view(), owner.deviceId, {
               _tag: 'AdmitMember',
               membershipId: member,
               request,
             })
           ),
-          owner
+          owner.ledgerSigner
         )
       );
       if (row.role === 'admin' || row.role === 'guest')
         records.push(
           yield* signLedgerRecord(
             ok(
-              prepareLedgerCommand(view(), owner.publicKey, {
+              prepareLedgerCommand(view(), owner.deviceId, {
                 _tag: 'SetRole',
                 membershipId: member,
                 role: row.role,
               })
             ),
-            owner
+            owner.ledgerSigner
           )
         );
     }
@@ -149,15 +158,14 @@ export const makeLabScenarioFixture = Effect.fn('Lab.prepareExistingFixture')(fu
       const admission = yield* prepareDeviceAdmission({
         genesis: genesis.genesis,
         membershipId: member,
-        encryptionPublicKey: device.enc,
         kind: row.kind ?? 'personal',
         ...(row.kind === 'machine' ? { machineId: row.id } : {}),
-        signer: device,
+        signer: device.ledgerSigner,
       });
       records.push(
         yield* signLedgerRecord(
-          ok(prepareLedgerCommand(view(), author.publicKey, admission)),
-          author
+          ok(prepareLedgerCommand(view(), author.deviceId, admission.command)),
+          author.ledgerSigner
         )
       );
     }
@@ -167,12 +175,12 @@ export const makeLabScenarioFixture = Effect.fn('Lab.prepareExistingFixture')(fu
       records.push(
         yield* signLedgerRecord(
           ok(
-            prepareLedgerCommand(view(), owner.publicKey, {
+            prepareLedgerCommand(view(), owner.deviceId, {
               _tag: 'RevokeDevice',
-              target: devices.get(row.id)!.publicKey,
+              target: devices.get(row.id)!.deviceId,
             })
           ),
-          owner
+          owner.ledgerSigner
         )
       );
   } else {

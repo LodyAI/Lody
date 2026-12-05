@@ -9,7 +9,7 @@ import { makeSqliteKeyMailbox } from '@lody/e2ee-core/adapters/node-sqlite';
 import { envelopeFixture, recipientPair } from './fixture';
 import { synthetic } from './protection-fixture';
 import { ContentError, prepareEpochEnvelope } from '@lody/e2ee-core/protocol';
-import { Bytes, possessionSigningBytes } from '@lody/e2ee-core/protocol';
+import { admitDeviceOperation, testDevice } from '../ledger-devices';
 import { mailboxDigest } from '@lody/e2ee-core/protocol';
 const ok = Result.getOrThrow,
   hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
@@ -40,27 +40,16 @@ describe('real recipient receive/repair/fetch composition', () => {
       const f = envelopeFixture(),
         dir = directory(),
         pair = await recipientPair();
-      const third = f.ed(12),
-        enc = new Uint8Array(32).fill(12);
+      const third = testDevice(12);
       const membershipId = f.view().inspectState().devices.get(hex(f.owner.raw))!.membershipId;
       const admit = () =>
-        f.append([
-          4,
-          0,
-          third.raw,
-          enc,
-          third.signBytes(
-            ok(
-              possessionSigningBytes({
-                genesis: f.context.genesis,
-                targetMembershipId: membershipId,
-                signingPublicKey: third.publicKey,
-                encryptionPublicKey: ok(Bytes.encryptionPublicKey(enc)),
-                kind: 'personal',
-              })
-            )
-          ),
-        ]);
+        f.append(
+          admitDeviceOperation(third, {
+            genesis: f.context.genesis.toBytes(),
+            membershipId: membershipId.toBytes(),
+            kind: 'personal',
+          })
+        );
       const oldView = f.view();
       admit();
       const senderFrame = await Effect.runPromise(
@@ -71,7 +60,7 @@ describe('real recipient receive/repair/fetch composition', () => {
           ledger: f.ledger,
         })
       );
-      if (kind === 'retired') f.append([5, third.raw]);
+      if (kind === 'retired') f.append([5, third.deviceId.toBytes()]);
       let local = kind === 'unknown' ? oldView : f.view();
       const good = await Effect.runPromise(f.prepare());
       await Effect.runPromise(
@@ -489,17 +478,17 @@ describe('real recipient receive/repair/fetch composition', () => {
                         frame,
                       });
                       if (fault === 'shrink-rows')
-                        items.push({ sender: row.sender, frame: new Uint8Array(513) });
+                        items.push({ sender: row.sender, frame: new Uint8Array(2049) });
                       return { items, next: 'unchecked-next' };
                     }
                     if (fault === 'revoked-during-fetch') {
-                      f.append([5, f.phone.raw]);
+                      f.append([5, f.phone.deviceId.toBytes()]);
                       return { items: [row], next: null };
                     }
                     if (fault === 'empty-next') return { items: [], next: 'unproven-next' };
                     if (fault === 'too-many')
                       return { items: Array.from({ length: 101 }, () => row), next: null };
-                    const items = [row, { sender: hex(f.owner.raw), frame: new Uint8Array(513) }];
+                    const items = [row, { sender: hex(f.owner.raw), frame: new Uint8Array(2049) }];
                     if (fault === 'hidden-bad-row')
                       Object.defineProperty(items, Symbol.iterator, {
                         value: function* () {
@@ -576,7 +565,7 @@ describe('real recipient receive/repair/fetch composition', () => {
             const client = yield* makeSqliteRecipientMailbox({ ...config, remote });
             expect(yield* client.fetchAndInstall()).toEqual({ processed: 0, next: null });
             yield* sender.put('bd'.repeat(16), frame);
-            f.append([5, f.phone.raw]);
+            f.append([5, f.phone.deviceId.toBytes()]);
             view = f.view();
             if (fault !== 'none') {
               const broken = new Database(pinPath);

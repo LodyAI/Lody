@@ -48,6 +48,14 @@ the same Session, and configures native quota recovery, merge archive and idle
 compaction. See the [module guide](src/automations/README.md) for the API, execution
 authority and examples. Existing recurring Schedules retain their execution owner.
 
+## Internal extensions
+
+Extension definitions are statically registered and bundled with the CLI. External source directories, archives and npm releases cannot install executable extensions. Built-in workflows start disabled and use the same business authorization as other callers.
+
+Use `lody plugin logs <id>`, `reload <id>` or `disable <id>` for the implicit local workspace. Pass `--encrypted-workspace <id>` to select a running encrypted workspace identity; an unavailable identity is an error, never a fallback to the local workspace. Reload does not grant background execution authority.
+
+For contribution ownership, MCP/ACP isolation and workflow authorization, see [Workflow contributions](src/plugins/workflow/README.md) ([中文](src/plugins/workflow/README.zh.md)).
+
 ## Encrypted remote execution authorization
 
 The encrypted workspace host exposes

@@ -1407,6 +1407,9 @@ export function AccountSettingsPure({
               <Input
                 id="confirmText"
                 value={deleteConfirmText}
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
                 onChange={(e) => setDeleteConfirmText(e.target.value)}
                 placeholder={t('workspace.danger.deleteWorkspace.inputPlaceholder')}
               />

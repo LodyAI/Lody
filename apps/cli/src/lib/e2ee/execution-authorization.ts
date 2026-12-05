@@ -28,6 +28,8 @@ export type ExecutionAuthorization =
         | 'e2ee_signature_missing'
         | 'e2ee_signature_invalid'
         | 'e2ee_machine_not_shared'
+        /** The ledger declared a capability this version cannot verify; update Lody. */
+        | 'e2ee_upgrade_required'
         | 'unavailable'
         | 'closed';
     };
@@ -71,7 +73,7 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
     onWindowNotice?: (active: boolean, window?: E2eeAccessWindow) => void;
     runtime: Pick<
       Effect.Success<ReturnType<typeof makeCliE2eeRuntime>>,
-      'status' | 'ingest' | 'executionLedger' | 'executionGeneration'
+      'status' | 'ingest' | 'executionLedger' | 'executionGeneration' | 'upgradeRequired'
     >;
   }) {
     const scope = yield* Effect.scope;
@@ -197,7 +199,8 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
         access: 'read' | 'execute' | 'owned-execute' | 'session-read',
         localProjectId?: string,
         sessionId?: string,
-        sessionOwnerUserId?: string
+        sessionOwnerUserId?: string,
+        requireFresh = false
       ): Effect.fn.Return<ExecutionAuthorization, unknown> {
         if (closed) return denied('closed');
         if (
@@ -227,6 +230,12 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
           if (relaxed) start = lastRead;
         }
         if (closed) return denied('closed');
+        // A durable upgrade stop refuses everything, including cached grants and the
+        // last verified view (a device revoked after the declaration still looks active).
+        if ((yield* options.runtime.upgradeRequired()) !== null) {
+          grants.clear();
+          return denied('e2ee_upgrade_required');
+        }
         if (!start || (!relaxed && !fresh(start, yield* stamp))) return denied('unavailable');
         const grantedFrom = start;
         const grantedInWindow = windowGeneration;
@@ -265,7 +274,7 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
               ? OUTAGE_READ_WINDOW_MS
               : OUTAGE_EXECUTION_WINDOW_MS;
         const current = (at: Stamp) => {
-          if (!relaxed) return fresh(grantedFrom, at);
+          if (!relaxed || requireFresh) return fresh(grantedFrom, at);
           if (windowGeneration !== grantedInWindow) return false;
           return withinAuthorityLimit(grantedFrom, at, windowMs);
         };
@@ -379,10 +388,35 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
       )
     );
     return {
-      authorizeExecution: (workspaceId: string, requesterDevice: string, localProjectId?: string) =>
-        authorize(workspaceId, requesterDevice, 'execute', localProjectId),
-      authorizeOwnedExecution: (workspaceId: string, requesterDevice: string) =>
-        authorize(workspaceId, requesterDevice, 'owned-execute'),
+      authorizeExecution: (
+        workspaceId: string,
+        requesterDevice: string,
+        localProjectId?: string,
+        requireFresh = false
+      ) =>
+        authorize(
+          workspaceId,
+          requesterDevice,
+          'execute',
+          localProjectId,
+          undefined,
+          undefined,
+          requireFresh
+        ),
+      authorizeOwnedExecution: (
+        workspaceId: string,
+        requesterDevice: string,
+        requireFresh = false
+      ) =>
+        authorize(
+          workspaceId,
+          requesterDevice,
+          'owned-execute',
+          undefined,
+          undefined,
+          undefined,
+          requireFresh
+        ),
       refreshLedger: Effect.gen(function* () {
         const freshRef = yield* FreshAuthorizeLedgerAt;
         if (freshRef && !freshRef.used && !closed) {

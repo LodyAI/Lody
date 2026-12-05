@@ -188,8 +188,12 @@ Rotates the epoch key (`publish`), or removes a member and rotates in one
 signed record (`publishRemoving`, owner only).
 
 Local candidate envelope lists use their own canonical CBOR budget: at most 4096
-envelopes and 2 MiB encoded bytes. Ledger records and endorsed snapshots keep
-their 32-item array limit.
+envelopes and 8 MiB encoded bytes. Ledger records and endorsed snapshots keep
+their 32-item array limit. An endorsed snapshot has no fixed total size: the
+2 MiB of formats-v1 §7.2 limits each chunk. `verifyLedgerSnapshot`,
+`verifyWorkspaceInvitationSnapshot` and `decodeSnapshotV7` take the receiver's
+download `budget` (default: the bytes already held); a snapshot-origin `LedgerFeed`
+uses its `budget.maxBytes`; encoders accept an optional `budget`.
 
 `publishAbandoning(baseEpoch)` requires capability 2 and an Owner personal device. It reads the held, non-abandoned base key and signs tag11 through the same candidate/staging flow, skipping abandoned epochs in history recovery. The caller owns explicit confirmation. Every retry retains original bytes. See [control-plane availability](../../../specs/e2ee/control-plane-availability.md).
 
@@ -277,12 +281,18 @@ current (setup, test, replace, skip) and performs a restore. `revokeOtherRecover
 revokes every other recovery device of the membership from the verified ledger, for
 whole-vault replacement. A restore stops unless the
 ledger contains the package's `head` and `length` checkpoint. A recovery device
-admits a new personal device after installing authenticated epoch keys. It tries the current epoch first, then the highest available committed epoch and its complete history chain. Missing or invalid envelopes do not prevent admission when an older committed key is available; at epoch zero the authenticated recovery identity alone permits admission. `partialEpochKey` distinguishes this governance recovery from current-key readiness; `epoch` is the highest recovered epoch, or null if none. Newer epochs still need repair or abandonment; account restore retains a retryable `partial` marker until current-key recovery finishes. An epoch-zero envelope still in flight remains `Pending` without admitting a zero-key device. Ledger, native-crypto and storage failures remain failures. Each private package is canonical CBOR with `formatVersion: 1`; a missing or
-other version, or private keys that are not the exact 48-byte RFC 8410 PKCS#8
-Ed25519/X25519 encodings, fail with `invalid-input` before upload and on read.
+admits a new personal device after installing authenticated epoch keys. It tries the current epoch first, then the highest available committed epoch and its complete history chain. Missing or invalid envelopes do not prevent admission when an older committed key is available; at epoch zero the authenticated recovery identity alone permits admission. `partialEpochKey` distinguishes this governance recovery from current-key readiness; `epoch` is the highest recovered epoch, or null if none. Newer epochs still need repair or abandonment; account restore retains a retryable `partial` marker until current-key recovery finishes. An epoch-zero envelope still in flight remains `Pending` without admitting a zero-key device. Ledger, native-crypto and storage failures remain failures. Each private package is canonical CBOR with `formatVersion: 2`; a missing or
+other version, a `deviceId` that is not 64 lowercase hex characters, a `signatureSeed` that is
+not 32 bytes, a `transportPrivate` that is not the exact 48-byte RFC 8410 PKCS#8
+Ed25519 encoding, an `encryptionPublic` that is not a valid 1,216-byte X-Wing
+public key, an `encryptionPrivate` that is not a 32-byte X-Wing seed, or a
+`credentialSecret` that is not 32 bytes fail with `invalid-input` before upload and on read.
+Importing R derives its key set from `signatureSeed`, the X-Wing seed and the transport key, and
+fails with `authentication` unless the recomputed deviceId, `transportPublic` and `encryptionPublic`
+all match (formats-v1 §9).
 `deriveRecoveryAccessCredential` derives R's service access credential (HKDF-SHA256
-over R's seed, salt genesis, info `lody-e2ee/recovery-credential/v1\0` plus R's
-public key). Setup passes its SHA-256 to `submitOriginal` with R's admission and
+over R's independent 32-byte `credentialSecret`, salt genesis, info
+`lody-e2ee/recovery-credential/v2\0` plus `membershipId`). Setup passes its SHA-256 to `submitOriginal` with R's admission and
 `null` with every other record; `E2eeWorkspace` hands it to the platform's
 `registerRecoveryCredential` before submitting, because its ledger port carries no credential. The
 scheme is specified in the whitepaper's backup and recovery section and
@@ -335,14 +345,14 @@ failures propagate.
 
 ### Retained feed origin
 
-A retained origin contains this caller's local v5 export and source `offset`.
+A retained origin contains this caller's local v6 export and source `offset`.
 It preserves provenance, every verified hash already held by that view, and original
 epoch publications as a length-delimited binary table, without the CBOR array count limit.
 The retained codec and feed adapters share a 64 MiB ceiling; each feed still enforces
 its configured byte budget. Rebase therefore cannot discard anchors used by pending submissions,
 candidates or installations. These retained facts remain bounded by the feed byte budget;
 capacity failure preserves the existing cache and journals. Remote snapshots, comparison
-digests and local retained envelopes use v5. Snapshot imports invent no older hashes or
+digests and local retained envelopes use v6. Snapshot imports invent no older hashes or
 publications: current keys can arrive through the ordinary authenticated mailbox, and
 later ledger publications enable staging discovery normally.
 

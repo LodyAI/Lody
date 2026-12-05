@@ -11,12 +11,13 @@ import {
   Result,
 } from 'effect';
 import { VerifiedLedger, makeWorkspaceRecovery, memoryRecoveryEpochKeys } from '@lody/e2ee-core';
-import { wipeRecoveryPackage, accountUserId, prepareJoinRequest } from '@lody/e2ee-core/protocol';
+import { wipeRecoveryPackage, accountUserId, prepareMemberJoin } from '@lody/e2ee-core/protocol';
 import type { E2eeMemberOffer } from '@lody/cloud-api';
 import {
   decodeMemberKeyPackage,
   encodeMemberKeyPackage,
   memberPairingOffer,
+  memberCheckpointHolds,
   memberPairingOfferFor,
   MemberOfferSchema,
 } from './member';
@@ -26,7 +27,7 @@ import {
   scopedRecoveryVault,
   type PersonalHostRecoveryInput,
 } from './recovery-restore';
-import { Bytes, requireLedgerContinuation } from '@lody/e2ee-core/protocol';
+import { Bytes, requireLedgerContinuation, type LedgerView } from '@lody/e2ee-core/protocol';
 import {
   ClientApprovalEvidenceStore,
   ClientCustodyWriter,
@@ -230,6 +231,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
             Layer.succeed(WorkspaceScope, { genesis: p.binding.genesis }),
             Layer.succeed(DeviceIdentity, {
               signer: identity.device,
+              ledgerSigner: identity.ledgerSigner,
               encryptionKeyPair: identity.device.encryption,
             })
           )
@@ -665,7 +667,12 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
    * signed history and this device's admission, then retain the pages and approval. */
   /** Verify the complete signed history and this identity's admission, then retain
    * the pages and the approval original. */
-  const acceptHistoryFor = (p: PreparedPersonalIdentity, source: unknown) =>
+  const acceptHistoryFor = (
+    p: PreparedPersonalIdentity,
+    source: unknown,
+    /** A further condition on the verified history, checked before anything is retained. */
+    holds?: (view: LedgerView) => boolean
+  ) =>
     Effect.gen(function* () {
       if (yield* pairings.load(key(p, 'approval'))) return yield* loadApproval(p);
       const pages = yield* Effect.fromResult(captureHistoryPages(source));
@@ -673,6 +680,7 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
       return yield* withIdentity(p, (identity) =>
         Effect.gen(function* () {
           const approval = yield* verifyApproval(p, descriptor, pages);
+          if (holds && !holds(approval.view)) return yield* fail('conflict');
           const store = yield* evidence(p, identity);
           yield* store.retain(
             p.offer.pairingSessionId,
@@ -793,16 +801,17 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
                   )
                     return yield* fail('scope-mismatch');
                   return {
-                    personalSigner: identity.device,
+                    personalSigner: identity.ledgerSigner,
                     ledger: current,
                     fetchCurrentEnvelope: input.fetchCurrentEnvelope,
                     installed: keys,
-                    submitOriginalAsRecovery: (record, recovery, credential) =>
+                    submitOriginalAsRecovery: (record, recovery, credential, evidence) =>
                       input
                         .submitOriginalAsRecovery(
                           record,
                           recovery,
                           credential,
+                          evidence,
                           identity.request.credentialHash
                         )
                         .pipe(
@@ -818,7 +827,11 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
             });
             const workflow = yield* makeWorkspaceRecovery(plan.workflow);
             return yield* workflow.restoreFromRecovery({
-              personal: { ...identity.device, encryptionPublicKey: identity.device.enc },
+              personal: {
+                ...identity.device,
+                encryptionPublicKey: identity.device.enc,
+                ledgerSigner: identity.ledgerSigner,
+              },
               submitOriginalAsRecovery: plan.submitOriginalAsRecovery,
             });
           })
@@ -961,19 +974,18 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
               identity: Effect.Success<ReturnType<typeof openPreparedIdentity>>
             ) =>
               Effect.gen(function* () {
-                const request = yield* prepareJoinRequest({
+                const joined = yield* prepareMemberJoin({
                   genesis: p.binding.genesis,
                   requestId: Result.getOrThrow(
                     Bytes.requestId(fromHex(pairingOffer.pairingSessionId))
                   ),
                   userId: yield* Effect.fromResult(accountUserId(platform.scope.accountId)),
-                  encryptionPublicKey: identity.device.enc,
                   expiresAt: offer.expiresAt,
-                  signer: identity.device,
+                  signer: identity.ledgerSigner,
                 });
                 // The identity already bound its credential to this request id.
                 return encodeMemberKeyPackage({
-                  request,
+                  evidence: joined.evidence,
                   credentialHash: identity.request.credentialHash,
                   bindingSignature: fromHex(identity.request.bindingSignature),
                 });
@@ -1062,7 +1074,12 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           return pages;
         })
       );
-      yield* acceptHistoryFor(p, pages);
+      const invitation = yield* Effect.try({
+        try: () => MemberOfferSchema.parse(saved.offer),
+        catch: (cause) => fail('corrupt', cause),
+      });
+      // The history must hold the checkpoint the inviter vouched for in the link.
+      yield* acceptHistoryFor(p, pages, (view) => memberCheckpointHolds(view, invitation));
       return { state: 'committed' as const };
     });
   return Object.freeze({

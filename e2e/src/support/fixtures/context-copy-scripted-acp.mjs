@@ -73,8 +73,8 @@ function waitForCancel(sessionId) {
 
 const agent = acp
   .agent({ name: 'lody-context-copy-e2e-agent' })
-  .onRequest(acp.methods.agent.initialize, async ({ params }) => ({
-    protocolVersion: params.protocolVersion,
+  .onRequest(acp.methods.agent.initialize, async () => ({
+    protocolVersion: acp.PROTOCOL_VERSION,
     // This fixture deliberately lacks the optional native ACP fork capability.
     agentCapabilities: {},
     agentInfo: { name: 'Lody Context Copy E2E Agent', version: '2' },

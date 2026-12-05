@@ -92,6 +92,7 @@ const explicitlyExternal = new Set([
   // Tinypool resolves its own entry/worker.js relative to its package dir, so it
   // cannot be inlined. Kept external and staged into the Electron app like the
   // other external runtime deps (apps/electron/scripts/cli-native-deps.mjs).
+  'esbuild',
   'tinypool',
 ]);
 

@@ -41,7 +41,7 @@ import {
   page,
   prepareDeviceAdmission,
   prepareEpochEnvelope,
-  prepareJoinRequest,
+  prepareMemberJoin,
   prepareLedgerCommand,
   prepareLedgerRecord,
   scheduleDeclarationSubject,
@@ -52,7 +52,9 @@ import {
   test,
   verifyExecutionIntent,
   verifyLedger,
-  workspaceId
+  workspaceId,
+  ledgerId,
+  declaredRecords
 } from './e2ee-runtime-test-helpers.mjs'
 
 for (const commandType of ['revoke', 'removeMember']) {
@@ -140,26 +142,22 @@ void test('native content uses a durable bounded grace and immediately prefers a
       const body = Result.getOrThrow(
         encodeCbor([
           f.view().head.toBytes(),
-          f.device.publicKey.toBytes(),
+          f.device.deviceId,
           [7, 1, Result.getOrThrow(commitEpochKey(f.genesis, 1, next)).toBytes(), packet]
         ])
       )
       const record = yield* signLedgerRecord(
         Result.getOrThrow(prepareLedgerRecord(f.view(), body)),
-        f.device
+        f.device.ledgerSigner
       )
       f.setView(
         Result.getOrThrow(
-          extendLedger(f.view(), [record], { head: hashRecordBytes(record), length: 2 })
+          extendLedger(f.view(), [record], { head: hashRecordBytes(record), length: 3 })
         )
       )
       yield* f.owner.host.ingestLedgerRecords(
         workspaceId,
-        page(
-          [Buffer.from(f.prepared.genesisRecordHex, 'hex'), record],
-          f.prepared.genesisHashHex,
-          0
-        )
+        page([...f.records, record], f.prepared.genesisHashHex, 0)
       )
       for (const kind of ['update_batch', 'snapshot']) {
         const request = {
@@ -215,20 +213,19 @@ void test('a device admitted during an older full round receives its key before 
   await execute(
     Effect.gen(function* () {
       const f = yield* maintenanceFixture(directory)
-      const records = [Buffer.from(f.prepared.genesisRecordHex, 'hex')]
+      const records = [...f.records]
       const admit = Effect.fnUntraced(function* () {
         const initial = f.view()
         const joining = yield* f.owner.custody.prepareDevice()
-        const command = yield* prepareDeviceAdmission({
+        const command = (yield* prepareDeviceAdmission({
           genesis: f.genesis,
           membershipId: initial.inspectState().owner,
-          encryptionPublicKey: joining.enc,
           kind: 'personal',
-          signer: joining
-        })
+          signer: joining.ledgerSigner
+        })).command
         const record = yield* signLedgerRecord(
-          Result.getOrThrow(prepareLedgerCommand(initial, f.device.publicKey, command)),
-          f.device
+          Result.getOrThrow(prepareLedgerCommand(initial, ledgerId(f.device), command)),
+          f.device.ledgerSigner
         )
         records.push(record)
         f.setView(
@@ -328,7 +325,7 @@ void test('an unreadable installed blob keeps ledger open and is replaced only b
       const status = yield* owner.host.open(workspaceId)
       assert.equal(status.hasCurrentKey, false)
       assert.equal(status.writeEpoch, null)
-      assert.equal((yield* owner.host.ledgerView(workspaceId)).status.length, 1)
+      assert.equal((yield* owner.host.ledgerView(workspaceId)).status.length, 2)
       yield* owner.host.keyRound(workspaceId, () => mailbox)
       assert.equal((yield* owner.host.status(workspaceId)).hasCurrentKey, true)
     })
@@ -374,25 +371,23 @@ void test('unknown mailbox sender requests verified ledger refresh and retries e
       const possession = yield* prepareDeviceAdmission({
         genesis: f.genesis,
         membershipId,
-        encryptionPublicKey: joining.enc,
         kind: 'personal',
-        signer: joining
+        signer: joining.ledgerSigner
       })
       const record = yield* signLedgerRecord(
         Result.getOrThrow(
-          prepareLedgerCommand(initial, f.device.publicKey, {
+          prepareLedgerCommand(initial, ledgerId(f.device), {
             _tag: 'AdmitDevice',
             kind: 'personal',
-            signingPublicKey: joining.publicKey,
-            encryptionPublicKey: joining.enc,
-            possessionSignature: possession.possessionSignature
+            keyBundle: possession.command.keyBundle,
+            possessionDigest: possession.command.possessionDigest
           })
         ),
-        f.device
+        f.device.ledgerSigner
       )
-      const records = [Buffer.from(f.prepared.genesisRecordHex, 'hex'), record]
+      const records = [...f.records, record]
       const latest = Result.getOrThrow(
-        extendLedger(initial, [record], { head: hashRecordBytes(record), length: 2 })
+        extendLedger(initial, [record], { head: hashRecordBytes(record), length: 3 })
       )
       const frame = yield* Effect.acquireUseRelease(
         f.keys.read(0),
@@ -423,9 +418,9 @@ void test('unknown mailbox sender requests verified ledger refresh and retries e
         workspaceId,
         () => mailbox,
         undefined,
-        () => () => Effect.succeed(page(records, f.prepared.genesisHashHex, 0, 2))
+        () => () => Effect.succeed(page(records, f.prepared.genesisHashHex, 0, 3))
       )
-      assert.equal((yield* f.owner.host.ledgerView(workspaceId)).status.length, 2)
+      assert.equal((yield* f.owner.host.ledgerView(workspaceId)).status.length, 3)
       const receive = new DatabaseSync(join(directory, 'workspaces', workspaceId, 'receive.sqlite'))
       assert.equal(
         receive.prepare("SELECT count(*) AS n FROM receive_tasks WHERE phase='Reported'").get().n,
@@ -446,33 +441,47 @@ void test('desktop reconciliation reaches more than one hundred genuine ledger r
     Effect.gen(function* () {
       const f = yield* maintenanceFixture(directory)
       let view = f.view()
-      const records = [Buffer.from(f.prepared.genesisRecordHex, 'hex')]
+      const records = [...f.records]
       const membershipId = view
         .inspectState()
         .devices.get(hex(f.device.publicKey.toBytes())).membershipId
       for (let index = 0; index < 105; index++) {
         const joining = yield* f.owner.custody.prepareDevice()
         const machineId = `synthetic-recipient-${index}`
-        const possession = yield* prepareDeviceAdmission({
-          genesis: f.genesis,
-          membershipId,
-          encryptionPublicKey: joining.enc,
-          kind: 'machine',
-          machineId,
-          signer: joining
-        })
+        const command =
+          index < 30
+            ? yield* Effect.gen(function* () {
+                const possession = yield* prepareDeviceAdmission({
+                  genesis: f.genesis,
+                  membershipId,
+                  kind: 'machine',
+                  machineId,
+                  signer: joining.ledgerSigner
+                })
+                return {
+                  _tag: 'AdmitDevice',
+                  kind: 'machine',
+                  machineId,
+                  keyBundle: possession.command.keyBundle,
+                  possessionDigest: possession.command.possessionDigest
+                }
+              })
+            : {
+                _tag: 'AdmitMember',
+                membershipId: Result.getOrThrow(
+                  Bytes.membershipId(new Uint8Array(16).fill(index + 100))
+                ),
+                request: (yield* prepareMemberJoin({
+                  genesis: f.genesis,
+                  requestId: Result.getOrThrow(Bytes.requestId(new Uint8Array(16).fill(index))),
+                  userId: Result.getOrThrow(Bytes.userId(new Uint8Array(32).fill(index + 100))),
+                  expiresAt: null,
+                  signer: joining.ledgerSigner
+                })).request
+              }
         const record = yield* signLedgerRecord(
-          Result.getOrThrow(
-            prepareLedgerCommand(view, f.device.publicKey, {
-              _tag: 'AdmitDevice',
-              kind: 'machine',
-              machineId,
-              signingPublicKey: joining.publicKey,
-              encryptionPublicKey: joining.enc,
-              possessionSignature: possession.possessionSignature
-            })
-          ),
-          f.device
+          Result.getOrThrow(prepareLedgerCommand(view, ledgerId(f.device), command)),
+          f.device.ledgerSigner
         )
         records.push(record)
         view = Result.getOrThrow(
@@ -527,23 +536,22 @@ for (const senderHint of ['registered', 'unknown']) {
             Result.getOrThrow(
               prepareLedgerCommand(
                 f.view(),
-                f.device.publicKey,
-                yield* prepareDeviceAdmission({
+                ledgerId(f.device),
+                (yield* prepareDeviceAdmission({
                   genesis: f.genesis,
                   membershipId,
-                  encryptionPublicKey: joining.enc,
                   kind: 'machine',
                   machineId: 'metadata-hint-target',
-                  signer: joining
-                })
+                  signer: joining.ledgerSigner
+                })).command
               )
             ),
-            f.device
+            f.device.ledgerSigner
           )
-          const records = [Buffer.from(f.prepared.genesisRecordHex, 'hex'), admission]
+          const records = [...f.records, admission]
           f.setView(
             Result.getOrThrow(
-              extendLedger(f.view(), [admission], { head: hashRecordBytes(admission), length: 2 })
+              extendLedger(f.view(), [admission], { head: hashRecordBytes(admission), length: 3 })
             )
           )
           yield* f.owner.host.ingestLedgerRecords(
@@ -621,7 +629,7 @@ void test('member controls use ordinary durable records and keep the old epoch a
     Effect.gen(function* () {
       const owner = yield* ownerWithHost(directory)
       const prepared = yield* bind(owner)
-      const records = yield* makeRecords(owner.custody, prepared, 2)
+      const records = yield* makeRecords(owner.custody, prepared, 3)
       yield* owner.host.open(workspaceId)
       yield* owner.host.ingestLedgerRecords(workspaceId, page(records, prepared.genesisHashHex, 0))
       const remote = () => ({
@@ -691,7 +699,7 @@ void test('member controls use ordinary durable records and keep the old epoch a
         records
           .slice(-2)
           .map((record) => Result.getOrThrow(decodeRecord(record)).body.operation.type),
-        ['declareCapabilities', 'removeMember']
+        ['setRole', 'removeMember']
       )
     })
   )
@@ -703,7 +711,7 @@ void test('ownership transfer signs one ordinary record and leaves the former ow
     Effect.gen(function* () {
       const owner = yield* ownerWithHost(directory)
       const prepared = yield* bind(owner)
-      const records = yield* makeRecords(owner.custody, prepared, 2)
+      const records = yield* makeRecords(owner.custody, prepared, 3)
       yield* owner.host.open(workspaceId)
       yield* owner.host.ingestLedgerRecords(workspaceId, page(records, prepared.genesisHashHex, 0))
       const remote = () => ({
@@ -824,7 +832,7 @@ void test('member removal reopens its uncertain original and never signs a repla
     Effect.gen(function* () {
       const owner = yield* ownerWithHost(directory)
       prepared = yield* bind(owner)
-      records = yield* makeRecords(owner.custody, prepared, 2)
+      records = yield* makeRecords(owner.custody, prepared, 3)
       yield* owner.host.open(workspaceId)
       yield* owner.host.ingestLedgerRecords(workspaceId, page(records, prepared.genesisHashHex, 0))
       assert.equal(
@@ -912,21 +920,20 @@ for (const difference of ['role', 'type', 'membershipId']) {
       Effect.gen(function* () {
         const owner = yield* ownerWithHost(directory)
         prepared = yield* bind(owner)
-        records = yield* makeRecords(owner.custody, prepared, 2)
+        records = yield* makeRecords(owner.custody, prepared, 3)
         if (difference === 'membershipId') {
           const genesis = Result.getOrThrow(
             Bytes.genesisHash(Buffer.from(prepared.genesisHashHex, 'hex'))
           )
           const signer = yield* owner.custody.openDevice(genesis),
             joining = yield* owner.custody.prepareDevice()
-          const request = yield* prepareJoinRequest({
+          const request = (yield* prepareMemberJoin({
             genesis,
             requestId: Result.getOrThrow(Bytes.requestId(Buffer.alloc(16, 34))),
             userId: Result.getOrThrow(Bytes.userId(Buffer.alloc(32, 35))),
-            encryptionPublicKey: joining.enc,
             expiresAt: null,
-            signer: joining
-          })
+            signer: joining.ledgerSigner
+          })).request
           const view = Result.getOrThrow(
             verifyLedger({
               anchor: genesis,
@@ -937,13 +944,13 @@ for (const difference of ['role', 'type', 'membershipId']) {
           records.push(
             yield* signLedgerRecord(
               Result.getOrThrow(
-                prepareLedgerCommand(view, signer.publicKey, {
+                prepareLedgerCommand(view, ledgerId(signer), {
                   _tag: 'AdmitMember',
                   membershipId: Result.getOrThrow(Bytes.membershipId(Buffer.from(secondId, 'hex'))),
                   request
                 })
               ),
-              signer
+              signer.ledgerSigner
             )
           )
           yield* owner.custody.discardDevice(joining)
@@ -987,7 +994,7 @@ void test('member operation history releases on workspace close without reenteri
     Effect.gen(function* () {
       const owner = yield* ownerWithHost(directory),
         prepared = yield* bind(owner)
-      const records = yield* makeRecords(owner.custody, prepared, 2)
+      const records = yield* makeRecords(owner.custody, prepared, 3)
       yield* owner.host.open(workspaceId)
       yield* owner.host.ingestLedgerRecords(workspaceId, page(records, prepared.genesisHashHex, 0))
       const entered = Deferred.makeUnsafe(),
@@ -1033,7 +1040,7 @@ void test('member operation history releases on workspace close without reenteri
       const reopened = yield* owner.host.open(workspaceId)
       assert.equal(reopened.epoch, 0)
       assert.equal(reopened.rotationRequired, false)
-      assert.equal(records.length, 2)
+      assert.equal(records.length, 3)
     })
   )
 })
@@ -1086,31 +1093,22 @@ void test('sharing host retains an unknown owner original across reopen and pres
       )
       const signer = yield* owner.custody.openDevice(genesis)
       const machine = yield* owner.custody.prepareDevice()
-      let view = Result.getOrThrow(
-        verifyLedger({
-          anchor: genesis,
-          records: [Buffer.from(prepared.genesisRecordHex, 'hex')],
-          checkpoint: {
-            length: 1,
-            head: hashRecordBytes(Buffer.from(prepared.genesisRecordHex, 'hex'))
-          }
-        })
-      )
-      const admission = yield* prepareDeviceAdmission({
+      const declared = yield* declaredRecords(owner.custody, prepared)
+      let view = declared.view
+      const admission = (yield* prepareDeviceAdmission({
         genesis,
         membershipId: view.inspectState().owner,
-        encryptionPublicKey: machine.enc,
         kind: 'machine',
         machineId: 'synthetic-machine',
-        signer: machine
-      })
+        signer: machine.ledgerSigner
+      })).command
       const record = yield* signLedgerRecord(
-        Result.getOrThrow(prepareLedgerCommand(view, signer.publicKey, admission)),
-        signer
+        Result.getOrThrow(prepareLedgerCommand(view, ledgerId(signer), admission)),
+        signer.ledgerSigner
       )
       yield* owner.host.ingestLedgerRecords(
         workspaceId,
-        page([Buffer.from(prepared.genesisRecordHex, 'hex'), record], prepared.genesisHashHex, 0)
+        page([...declared.records, record], prepared.genesisHashHex, 0)
       )
       assert.deepEqual(
         yield* owner.host.updateMachineSharing(
@@ -1290,18 +1288,17 @@ for (const change of ['member revocation', 'device revocation', 'epoch', 'genera
             membershipId: Result.getOrThrow(Bytes.membershipId(Buffer.alloc(16, 17)))
           })
         } else {
-          yield* f.append({ _tag: 'RevokeDevice', target: f.machine.publicKey })
+          yield* f.append({ _tag: 'RevokeDevice', target: ledgerId(f.machine) })
           if (change === 'generation') {
             const replacement = yield* f.owner.custody.prepareDevice()
             yield* f.append(
-              yield* prepareDeviceAdmission({
+              (yield* prepareDeviceAdmission({
                 genesis: f.genesis,
                 membershipId: f.view().inspectState().owner,
-                encryptionPublicKey: replacement.enc,
                 kind: 'machine',
                 machineId: 'cache-machine',
-                signer: replacement
-              })
+                signer: replacement.ledgerSigner
+              })).command
             )
             yield* f.owner.custody.discardDevice(replacement)
           } else if (change === 'epoch') {
@@ -1309,7 +1306,7 @@ for (const change of ['member revocation', 'device revocation', 'epoch', 'genera
               Result.getOrThrow(
                 encodeCbor([
                   f.view().head.toBytes(),
-                  f.signer.publicKey.toBytes(),
+                  f.signer.deviceId,
                   [7, 1, Buffer.alloc(32, 81), Buffer.alloc(72, 82)]
                 ])
               )
@@ -1419,21 +1416,14 @@ void test('desktop status skips an abandoned retained write hint with only K1 in
         Bytes.genesisHash(Buffer.from(prepared.genesisHashHex, 'hex'))
       )
       const signer = yield* owner.custody.openDevice(genesis),
-        records = [Buffer.from(prepared.genesisRecordHex, 'hex')]
-      let view = Result.getOrThrow(
-        verifyLedger({
-          anchor: genesis,
-          records,
-          checkpoint: { head: hashRecordBytes(records[0]), length: 1 }
-        })
-      )
+        declared = yield* declaredRecords(owner.custody, prepared),
+        records = declared.records
+      let view = declared.view
       const append = Effect.fnUntraced(function* (op) {
-        const body = Result.getOrThrow(
-          encodeCbor([view.head.toBytes(), signer.publicKey.toBytes(), op])
-        )
+        const body = Result.getOrThrow(encodeCbor([view.head.toBytes(), signer.deviceId, op]))
         const record = yield* signLedgerRecord(
           Result.getOrThrow(prepareLedgerRecord(view, body)),
-          signer
+          signer.ledgerSigner
         )
         records.push(record)
         view = Result.getOrThrow(
@@ -1446,7 +1436,12 @@ void test('desktop status skips an abandoned retained write hint with only K1 in
         Layer.succeed(LedgerViewSource, { current: () => Effect.succeed(view) }),
         Layer.succeed(LedgerPinStore, {
           read: () => Effect.succeed(null),
-          write: () => Effect.void
+          write: () => Effect.void,
+          upgradeRequired: {
+            read: () => Effect.succeed(null),
+            record: () => Effect.void,
+            clear: () => Effect.void
+          }
         })
       )
       const path = join(directory, 'workspaces', workspaceId, 'installed-keys.sqlite')
@@ -1533,29 +1528,23 @@ for (const inlineHistory of [true, false]) {
         )
         const signer = yield* owner.custody.openDevice(genesis)
         const machine = yield* owner.custody.prepareDevice()
-        let records = [Buffer.from(prepared.genesisRecordHex, 'hex')]
-        let view = Result.getOrThrow(
-          verifyLedger({
-            anchor: genesis,
-            records,
-            checkpoint: { head: hashRecordBytes(records[0]), length: 1 }
-          })
-        )
-        const admission = yield* prepareDeviceAdmission({
+        const declared = yield* declaredRecords(owner.custody, prepared)
+        let records = declared.records
+        let view = declared.view
+        const admission = (yield* prepareDeviceAdmission({
           genesis,
           membershipId: view.inspectState().owner,
-          signer: machine,
-          encryptionPublicKey: machine.enc,
+          signer: machine.ledgerSigner,
           kind: 'machine',
           machineId: 'revocation-performance'
-        })
+        })).command
         const admitted = yield* signLedgerRecord(
-          Result.getOrThrow(prepareLedgerCommand(view, signer.publicKey, admission)),
-          signer
+          Result.getOrThrow(prepareLedgerCommand(view, ledgerId(signer), admission)),
+          signer.ledgerSigner
         )
         records.push(admitted)
         view = Result.getOrThrow(
-          extendLedger(view, [admitted], { head: hashRecordBytes(admitted), length: 2 })
+          extendLedger(view, [admitted], { head: hashRecordBytes(admitted), length: 3 })
         )
         target = hex(machine.publicKey.toBytes())
         yield* owner.custody.discardDevice(machine)
@@ -1578,7 +1567,7 @@ for (const inlineHistory of [true, false]) {
             let value
             if (path === 'e2eeWorkspaces:history') {
               assert.ok(args.after, 'bootstrapped management must use an opaque suffix position')
-              value = page(records, prepared.genesisHashHex, 2)
+              value = page(records, prepared.genesisHashHex, 3)
             } else {
               assert.equal(path, 'e2eeWorkspaces:appendRecord')
               assert.deepEqual(Object.keys(args).sort(), ['recordHex', 'requestId', 'workspaceId'])
@@ -1593,7 +1582,7 @@ for (const inlineHistory of [true, false]) {
               value = {
                 status: 'committed',
                 recordHash: hex(hashRecordBytes(record).toBytes()),
-                ...(inlineHistory ? { historyPage: page(records, prepared.genesisHashHex, 2) } : {})
+                ...(inlineHistory ? { historyPage: page(records, prepared.genesisHashHex, 3) } : {})
               }
             }
             return Response.json({ status: 'success', value })
@@ -1615,7 +1604,7 @@ for (const inlineHistory of [true, false]) {
         )
         assert.equal(result, 'Committed')
         const local = yield* owner.host.status(workspaceId)
-        assert.equal(local.length, 3)
+        assert.equal(local.length, 4)
         assert.equal(local.headHash, hex(view.head.toBytes()))
         assert.equal(
           (yield* owner.host.managementState(workspaceId)).devices.some(
@@ -1634,7 +1623,7 @@ for (const inlineHistory of [true, false]) {
       Effect.gen(function* () {
         const reopened = yield* ownerWithHost(directory)
         yield* reopened.host.open(workspaceId)
-        assert.equal((yield* reopened.host.status(workspaceId)).length, 3)
+        assert.equal((yield* reopened.host.status(workspaceId)).length, 4)
         assert.equal(
           (yield* reopened.host.managementState(workspaceId)).devices.some(
             (device) => device.key === target

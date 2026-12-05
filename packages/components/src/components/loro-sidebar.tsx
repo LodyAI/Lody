@@ -1,3 +1,4 @@
+import { PluginSidebar } from '../plugins/shell-surfaces';
 import { duration, radius, space } from '@lody/ui/tokens/scales.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { avatar as avatarTokens } from '@lody/ui/avatar/avatar.tokens.stylex';
@@ -229,20 +230,8 @@ const shellStyles = stylex.create({
     paddingLeft: 'calc(12px + env(safe-area-inset-left, 0px))',
     paddingRight: 'calc(12px + env(safe-area-inset-right, 0px))',
   },
-  /**
-   * The focus state these rows had before the migration. The header's icon
-   * button carried `focus-visible:ring-1 focus-visible:ring-sidebar-ring/40`,
-   * the footer's icon button carried
-   * `focus-visible:ring-1 focus-visible:ring-sidebar-ring/40`, the navigation
-   * row carried `focus-visible:ring-1 focus-visible:ring-sidebar-ring/30`, and
-   * the footer's workspace row carried
-   * `focus-visible:ring-1 focus-visible:ring-sidebar-ring/30`. Each of them
-   * declared a full box-shadow in the utilities layer, which erased the app's
-   * global inset focus ring, and the app forces Tailwind's own ring
-   * transparent — so the focused row painted NO focus indicator of its own.
-   * Keep that: no resting shadow, and no focus shadow.
-   */
-  noFocusRing: { boxShadow: { default: null, ':focus-visible': 'none' } },
+
+  focusRing: { boxShadow: { default: null, ':focus-visible': 'inset 0 0 0 2px hsl(var(--sidebar-ring))' } },
   /** A navigation row's own box. */
   navRow: { position: 'relative', display: 'flex', width: '100%', alignItems: 'center' },
   /** The navigation row's icon slot. */
@@ -1138,7 +1127,7 @@ const IconButton = forwardRef<HTMLButtonElement, IconButtonProps>(function IconB
             active && sidebarSurface.selected,
             shellStyles.unselectable,
             shellStyles.nativeControl,
-            shellStyles.noFocusRing
+            shellStyles.focusRing
           ).className,
           className
         )}
@@ -1185,7 +1174,7 @@ function useCommandBinding(id: ShortcutCommandId): string | null {
   return binding || null;
 }
 
-function NavButton({
+export function NavButton({
   active,
   isMobile,
   label,
@@ -1197,7 +1186,7 @@ function NavButton({
 }: {
   active: boolean;
   isMobile: boolean;
-  label: string;
+  label: ReactNode;
   icon: ReactNode;
   onClick?: () => void;
   /**
@@ -1242,7 +1231,7 @@ function NavButton({
             // truncate under it.
             Boolean(action) && sidebarSurface.navAction
           ).className,
-          stylex.props(shellStyles.noFocusRing).className
+          stylex.props(shellStyles.focusRing).className
         )}
       >
         {/* The slot is the 16px icon box itself, not a padded frame. On desktop,
@@ -1731,7 +1720,7 @@ export const LoroSidebar = memo(function LoroSidebar({
         interactive && sidebarSurface.hover
       ).className,
       stylex.props(shellStyles.desktopIdentity).className,
-      interactive && stylex.props(shellStyles.noFocusRing).className
+      interactive && stylex.props(shellStyles.focusRing).className
     );
   const windowDrag = isElectron && !isElectronFullscreen;
   const mobileWorkspaceIdentityClassName = cn(
@@ -2146,6 +2135,7 @@ export const LoroSidebar = memo(function LoroSidebar({
           }
         >
           <div {...stylex.props(shellStyles.relative)}>
+            <PluginSidebar workspaceId={currentWorkspaceId} activeSessionId={updatedSelectedItemId ?? sessionListProps?.selectedSessionId}>
             {hasPinnedItems ? (
               <div
                 className={
@@ -2176,18 +2166,7 @@ export const LoroSidebar = memo(function LoroSidebar({
               </div>
             ) : null}
             {organizeMode !== 'workspace' ? (
-              // Design intent: 'updated' mode is a flat firehose of recent
-              // sessions. It deliberately drops Workspace-mode structure
-              // (per-repo groups with collapse/reorder, per-project headers
-              // with rename/remove, per-group "+" new-session affordance,
-              // GitHub Worktrees / Local Projects section headers). Users who
-              // need that structure switch back via the footer popover; the
-              // sidebar-state.sidebarOrganizeModeAtom persists the choice.
-              // Per-row actions (rename, pin, archive, copy URL, copy branch,
-              // open PR) are wired through the props below so the two modes
-              // are at parity for individual sessions even though section-
-              // level affordances diverge. 'status' mode lists the same rows,
-              // split into status groups.
+              // Organize-mode structure and action parity: README.md#sidebar-and-session-rows.
               !hasPinnedItems || updatedIsLoading || Boolean(updatedItems?.length) ? (
                 <div
                   className={
@@ -2325,6 +2304,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                 </div>
               </div>
             ) : null}
+          </PluginSidebar>
           </div>
         </ScrollArea>
 

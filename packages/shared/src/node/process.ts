@@ -34,6 +34,7 @@ import {
   Exit,
   Fiber,
   Layer,
+  Queue,
   References,
   Ref,
   Option,
@@ -56,6 +57,7 @@ const formatErrorMessage = (error: unknown): string =>
  * child, a real signal, or the host platform.
  */
 export interface NodeProcessApi {
+  readonly spawnIpcChild: typeof spawnIpcChild;
   readonly platform: NodeJS.Platform;
   /** Application-owned observation; never grants signal authority by itself. */
   readonly observeTree?: (tree: ProcessTree) => void;
@@ -78,6 +80,8 @@ export interface NodeProcessApi {
    * check after a bounded wait, never for a polling loop.
    */
   readonly listProcessGroup?: (pgid: number) => readonly ProcessGroupMember[] | null;
+  /** Optional `/proc` reader override for deterministic Linux process-table tests. */
+  readonly readProcFile?: (filePath: string) => string | null;
 }
 
 export interface ProcessGroupMember {
@@ -198,6 +202,7 @@ const listPsProcessGroup = (pgid: number): readonly ProcessGroupMember[] | null 
 };
 
 export const nodeProcessLive: NodeProcessApi = {
+  spawnIpcChild: (spec) => spawnIpcChild(spec),
   platform: process.platform,
   spawn: (command, args, options) => {
     if (process.platform !== 'win32') return spawn(command, [...args], options);
@@ -1213,6 +1218,86 @@ export const spawnProcess = Effect.fnUntraced(function* (
   return (handle as ProcessHandleWithDetails)[processDetails];
 });
 
+export class ProcessIpcError extends Data.TaggedError('ProcessIpcError')<{ cause: unknown }> {}
+
+export const spawnIpcChild = Effect.fnUntraced(function* (spec: {
+  command: string;
+  args: readonly string[];
+  options?: Pick<SpawnOptions, 'cwd' | 'env' | 'windowsHide'>;
+}) {
+  const inbox = yield* Queue.bounded<unknown, ProcessIpcError | Cause.Done>(256);
+  const lines: string[] = [];
+  let bytes = 0;
+  const capture = (source: NodeJS.ReadableStream | null) => {
+    let pending = Buffer.alloc(0);
+    const flush = () => {
+      let line = pending.toString('utf8');
+      if (Buffer.byteLength(line) > 16384) {
+        const encoded = Buffer.from(line);
+        let end = 16384;
+        while ((encoded.readUInt8(end) & 0xc0) === 0x80) end--;
+        line = encoded.toString('utf8', 0, end);
+      }
+      pending = Buffer.alloc(0);
+      lines.push(line);
+      bytes += Buffer.byteLength(line);
+      while (lines.length > 500 || bytes > 262144) bytes -= Buffer.byteLength(lines.shift()!);
+    };
+    source
+      ?.on('data', (chunk: Buffer) => {
+        let start = 0;
+        while (start < chunk.length) {
+          const end = chunk.indexOf(10, start);
+          const limit = Math.min(end < 0 ? chunk.length : end, start + 16384 - pending.length);
+          if (limit > start) pending = Buffer.concat([pending, chunk.subarray(start, limit)]);
+          if (end < 0) break;
+          flush();
+          start = end + 1;
+        }
+      })
+      .once('end', () => {
+        if (pending.length) flush();
+      });
+  };
+  const managed = yield* spawnProcess({
+    ...spec,
+    processGroup: true,
+    options: { ...spec.options, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] },
+    onSpawned(child) {
+      capture(child.stdout);
+      capture(child.stderr);
+      child.on('message', (message) => {
+        if (!Queue.offerUnsafe(inbox, message))
+          Queue.failCauseUnsafe(
+            inbox,
+            Cause.fail(new ProcessIpcError({ cause: new Error('IPC receive backlog exceeded') }))
+          );
+      });
+      child.once('error', (cause) =>
+        Queue.failCauseUnsafe(inbox, Cause.fail(new ProcessIpcError({ cause })))
+      );
+      child.once('disconnect', () => Queue.endUnsafe(inbox));
+      child.once('close', () => Queue.endUnsafe(inbox));
+    },
+  });
+  return {
+    pid: yield* managed.started,
+    messages: Stream.fromQueue(inbox),
+    exit: managed.closed,
+    ringBuffer: Effect.sync((): readonly string[] => lines.slice()),
+    send: (message: Parameters<ChildProcess['send']>[0]) =>
+      Effect.callback<void, ProcessIpcError>((resume) => {
+        try {
+          managed.child.send(message, (error) =>
+            resume(error ? Effect.fail(new ProcessIpcError({ cause: error })) : Effect.void)
+          );
+        } catch (cause) {
+          resume(Effect.fail(new ProcessIpcError({ cause })));
+        }
+      }),
+  };
+});
+
 // ---- command --------------------------------------------------
 
 /** Node's `execFile` default, so migrated callers keep their output ceiling. */
@@ -1527,6 +1612,64 @@ export const probePid = (pid: number): Effect.Effect<PidState, never, NodeProces
 export const isPidAlive = (pid: number): Effect.Effect<boolean, never, NodeProcess> =>
   Effect.map(probePid(pid), (state) => state !== 'missing');
 
+/** Extract field 22 (`starttime`) from `/proc/<pid>/stat`, parsing past the last `)`. */
+export const parseLinuxProcStatStarttime = (stat: string): string | null => {
+  const rparen = stat.lastIndexOf(')');
+  if (rparen < 0) return null;
+  const rest = stat.slice(rparen + 1).trim();
+  if (!rest) return null;
+  const starttime = rest.split(/\s+/u)[19];
+  return starttime && /^\d+$/u.test(starttime) ? starttime : null;
+};
+
+const formatLinuxProcStartIdentity = (stat: string, bootId: string): string | null => {
+  const starttime = parseLinuxProcStatStarttime(stat);
+  const trimmedBootId = bootId.trim();
+  return starttime && trimmedBootId ? `${trimmedBootId}:${starttime}` : null;
+};
+
+const PROCESS_START_IDENTITY_TIMEOUT = Duration.seconds(2);
+
+/**
+ * Stable per-process start identity for PID-reuse detection, or `null` when
+ * unavailable on the current platform or the process does not exist.
+ */
+export const readProcessStartIdentity = Effect.fnUntraced(function* (
+  pid: number
+): Effect.fn.Return<string | null, never, NodeProcess | ChildProcessSpawner.ChildProcessSpawner> {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  const np = yield* NodeProcess;
+  if (np.platform === 'linux') {
+    const readProc = (filePath: string): string | null => {
+      try {
+        return np.readProcFile ? np.readProcFile(filePath) : readFileSync(filePath, 'utf8');
+      } catch {
+        return null;
+      }
+    };
+    const stat = readProc(`/proc/${pid}/stat`);
+    const bootId = readProc('/proc/sys/kernel/random/boot_id');
+    return stat !== null && bootId !== null ? formatLinuxProcStartIdentity(stat, bootId) : null;
+  }
+  if (np.platform === 'darwin') {
+    const result = yield* Effect.result(
+      runCommand({
+        command: 'ps',
+        args: ['-o', 'lstart=', '-p', String(pid)],
+        timeout: PROCESS_START_IDENTITY_TIMEOUT,
+        maxOutputBytes: 4096,
+        abandonPolicy: READ_ONLY_ABANDON_POLICY,
+      })
+    );
+    if (Result.isFailure(result)) return null;
+    const { code, signal, stdout } = result.success;
+    if (code !== 0 || signal !== null) return null;
+    const lstart = stdout.toString('utf8').trim();
+    return lstart && !lstart.includes('\n') ? lstart : null;
+  }
+  return null;
+});
+
 // ---- promise facades ----------------------------------------------------
 
 /*
@@ -1779,3 +1922,13 @@ export const isPidAliveSyncLegacy = (pid: number, options: ProcessFacadeOptions 
  */
 export const probePidSyncLegacy = (pid: number, options: ProcessFacadeOptions = {}): PidState =>
   runSyncSquashed(Effect.provide(probePid(pid), processLayer(options)));
+
+/**
+ * @deprecated Only for unmigrated Promise callers. Compose
+ * readProcessStartIdentity in new Effect workflows and execute at the owning
+ * application entry point.
+ */
+export const readProcessStartIdentityLegacy = (
+  pid: number,
+  options: ProcessFacadeOptions = {}
+): Promise<string | null> => makeProcessRunnerLegacy(options)(readProcessStartIdentity(pid));

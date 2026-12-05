@@ -10,11 +10,12 @@ import {
   createSessionShareSecret,
   createSessionShareUrl,
   hashSessionShareSecret,
-  encryptShareDelivery,
+  encryptShareDeliveryForRequest,
   type ShareDeliveryEnvelope,
   uploadPreparedShare,
   type PreparedSharePackage,
 } from '@lody/shared/session-sharing';
+import { xwingSealedBoxPort } from '@lody/loro-streams-rpc';
 import { userAtom } from '@/atoms';
 import { activeWorkspaceRuntimeAtom, authTokenAtom, type WorkspaceRuntime } from '@/atoms/runtime';
 import { sessionMetaCacheAtom } from '@/atoms/doc-meta';
@@ -283,7 +284,12 @@ type PlaintextShareConsent = {
   selectedIds: string[];
   entry: SessionShareManagement | undefined;
   recordVersion: string;
-  confirmation?: { requestId: string; sessionIds: string[]; deliveryPublicKey: string };
+  confirmation?: {
+    requestId: string;
+    sessionIds: string[];
+    deliveryPublicKey: string;
+    deliveryXWingPublicKey?: string;
+  };
 };
 class ShareConsentChangedError extends Error {
   constructor() {
@@ -314,7 +320,12 @@ export function useSessionShareManagement(
   sessionId: string,
   candidateIds: string[],
   shareId?: string,
-  confirmation?: { requestId: string; sessionIds: string[]; deliveryPublicKey: string }
+  confirmation?: {
+    requestId: string;
+    sessionIds: string[];
+    deliveryPublicKey: string;
+    deliveryXWingPublicKey?: string;
+  }
 ) {
   const sharingAllowed = useWorkspaceFeature('sharing');
   const scope = useResolvedWorkspaceScope({ workspaceId, enabled: sharingAllowed });
@@ -394,6 +405,7 @@ export function useSessionShareManagement(
     selectedSetKey(selected),
     confirmation?.requestId,
     confirmation?.deliveryPublicKey,
+    confirmation?.deliveryXWingPublicKey,
   ]);
   const currentPublication = useRef({ scopeKey: '', entry, candidateIds, selected });
   currentPublication.current = {
@@ -528,11 +540,13 @@ export function useSessionShareManagement(
       const origin = new URL(
         createSessionShareUrl('validation', secret, import.meta.env.VITE_SESSION_SHARE_ORIGIN)
       ).origin;
-      value.delivery = await encryptShareDelivery(
-        requestConfirmation.deliveryPublicKey,
+      // Version 2 (X-Wing) when the CLI offered its key and this client has WebAssembly.
+      value.delivery = await encryptShareDeliveryForRequest(
+        requestConfirmation,
         requestConfirmation.requestId,
         origin,
-        secret
+        secret,
+        xwingSealedBoxPort
       );
     }
     setPhase('uploading');

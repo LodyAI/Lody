@@ -123,8 +123,8 @@ Share Promise Repo; close readers first. Timeouts end waiters.
 Retry baseline errors in-place. Only metadata and the workspace Flock stay joined;
 any other catalog is released after `TRANSIENT_CATALOG_IDLE_MS` without a read
 and stops retrying then. Role writes confirm remote sync.
-Default MCP fallback requires an actual persisted remote cursor for that workspace
-Flock, not local rows or an empty checkpoint generation. Keep the pinned SQLite
+Local-first catalog and default MCP fallback require an actual persisted remote cursor
+for metadata (`'meta'`) or that Flock (`'flock:<id>'`), not local rows or an empty generation. Keep the pinned SQLite
 checkpoint reader read-only; cover receipt, restart and purge through real Streams
 persistence when changing this SDK-format compatibility boundary.
 

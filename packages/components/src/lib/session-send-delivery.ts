@@ -64,7 +64,6 @@ export type SessionSendRuntime = Pick<
   WorkspaceRuntime,
   'writer' | 'sendResources' | 'requestSessionDispatchTurn' | 'requestSessionSteer'
 > & {
-  // Writers await local commits; whole-Repo persistence stays independent of delivery.
   repo: Pick<WorkspaceRuntime['repo'], 'getDocMeta'>;
 } & Partial<
     Pick<
@@ -361,6 +360,8 @@ export async function prepareSignedIntent(
       throw notSent('sessions.sendError.e2eeNotReady');
     if (/^(?:e2ee_)?(?:revoked|unauthorized|device_revoked|member_removed)$/.test(code ?? ''))
       throw notSent('sessions.sendError.e2eeRevoked');
+    if (/^(?:e2ee_)?upgrade[-_]required$/.test(code ?? ''))
+      throw notSent('sessions.sendError.e2eeUpgradeRequired');
     throw notSent('sessions.sendError');
   }
 }

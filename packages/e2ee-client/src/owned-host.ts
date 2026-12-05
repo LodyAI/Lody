@@ -210,6 +210,8 @@ export const makeOwnedPersonalDeviceHost = Effect.fnUntraced(function* <E>(
           call(raw.keyPending(...args)),
         status: () => call(raw.status()),
         execute: (...args: Parameters<RawSession['execute']>) => call(raw.execute(...args)),
+        currentDeviceId: (...args: Parameters<RawSession['currentDeviceId']>) =>
+          call(raw.currentDeviceId(...args)),
         resume: () => call(raw.resume()),
         acknowledge: (...args: Parameters<RawSession['acknowledge']>) =>
           call(raw.acknowledge(...args)),
@@ -227,6 +229,7 @@ export const makeOwnedPersonalDeviceHost = Effect.fnUntraced(function* <E>(
           call(raw.readMachineSharing(...args)),
         updateMachineSharing: (...args: Parameters<RawSession['updateMachineSharing']>) =>
           call(raw.updateMachineSharing(...args)),
+        upgradeHalt: () => call(raw.upgradeHalt()),
         ledgerState: () => call(raw.ledgerState()),
         ingest: (page: Parameters<RawSession['ingest']>[0]) => call(raw.ingest(page)),
         activateAccountPairing: (...args: Parameters<RawSession['activateAccountPairing']>) =>
@@ -260,6 +263,7 @@ export const makeOwnedPersonalDeviceHost = Effect.fnUntraced(function* <E>(
           pending: () => call(raw.members.pending()),
           admission: (...args: Parameters<RawSession['members']['admission']>) =>
             call(raw.members.admission(...args)),
+          previewed: (requestId: string) => raw.members.previewed(requestId),
           read: (...args: Parameters<RawSession['members']['read']>) =>
             call(raw.members.read(...args)),
           reject: (...args: Parameters<RawSession['members']['reject']>) =>
