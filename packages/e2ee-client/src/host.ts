@@ -534,7 +534,8 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
   const activateReplacement = (p: PreparedPersonalIdentity, approval: PersonalApproval) =>
     Effect.gen(function* () {
       if (!p.replacing) return undefined;
-      if (!drainOld || approval.kind !== 'history') return yield* fail('unsupported');
+      if (!drainOld || (approval.kind !== 'history' && approval.kind !== 'checkpoint'))
+        return yield* fail('unsupported');
       // Qualify existing durable pins with the replacement's actual full signed history before draining any healthy owner.
       yield* withIdentity(p, (identity) =>
         Effect.gen(function* () {
@@ -708,18 +709,42 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           const approval = yield* verifyApproval(p, descriptor, undefined, verified);
           if (holds && !holds(approval.view)) return yield* fail('conflict');
           const store = yield* evidence(p, identity);
-          yield* store.retain(p.offer.pairingSessionId, chunks);
-          yield* pairings.compareAndSet(key(p, 'approval'), null, {
-            revision: 1,
-            original: encode({
-              version: 1,
-              offer: p.offer,
-              requestHex: p.requestHex,
-              ...descriptor,
-            }),
-            receipt: null,
+          const recoverExisting = Effect.gen(function* () {
+            const existing = yield* store.load(p.offer.pairingSessionId);
+            if (!existing) return null;
+            const recovered = yield* decodeCheckpointOrigin(p.binding.genesis, existing);
+            const recoveredApproval = yield* verifyApproval(p, descriptor, undefined, recovered);
+            if (holds && !holds(recoveredApproval.view)) return yield* fail('conflict');
+            return recoveredApproval;
           });
-          return approval;
+          let finalApproval = yield* recoverExisting;
+          if (!finalApproval) {
+            const retained = yield* Effect.result(store.retain(p.offer.pairingSessionId, chunks));
+            if (Result.isFailure(retained)) {
+              const recoveredApproval = yield* recoverExisting;
+              if (!recoveredApproval) return yield* Effect.fail(retained.failure);
+              finalApproval = recoveredApproval;
+            } else {
+              finalApproval = approval;
+            }
+          }
+          const cas = yield* Effect.result(
+            pairings.compareAndSet(key(p, 'approval'), null, {
+              revision: 1,
+              original: encode({
+                version: 1,
+                offer: p.offer,
+                requestHex: p.requestHex,
+                ...descriptor,
+              }),
+              receipt: null,
+            })
+          );
+          if (Result.isFailure(cas)) {
+            if (yield* pairings.load(key(p, 'approval'))) return yield* loadApproval(p);
+            return yield* Effect.fail(cas.failure);
+          }
+          return finalApproval;
         })
       );
     });
@@ -1074,7 +1099,11 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
     });
   /** The relay's `committed` is only a hint: admission is accepted from this device's
    * own verified full signed history, through the same approval original as pairing. */
-  const claimMember = (pairingOffer: PersonalPairingOffer, requestId: string) =>
+  const claimMember = (
+    pairingOffer: PersonalPairingOffer,
+    requestId: string,
+    recoveryAnchor?: { readonly checkpointPosition: number; readonly checkpointHash: string }
+  ) =>
     Effect.gen(function* () {
       const ports = yield* relay();
       const found = yield* retainedMember(pairingOffer);
@@ -1084,6 +1113,14 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
       if (yield* pairings.load(key(p, 'approval'))) {
         yield* loadApproval(p);
         return { state: 'committed' as const };
+      }
+      if (recoveryAnchor !== undefined) {
+        if (
+          !Number.isSafeInteger(recoveryAnchor.checkpointPosition) ||
+          recoveryAnchor.checkpointPosition < 0 ||
+          !/^[0-9a-f]{64}$/.test(recoveryAnchor.checkpointHash)
+        )
+          return yield* fail('invalid-input');
       }
       yield* guard;
       const reply = yield* bounded(ports.claim({ workspaceId: p.binding.workspaceId, requestId }));
@@ -1101,8 +1138,16 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
         try: () => MemberOfferSchema.parse(saved.offer),
         catch: (cause) => fail('corrupt', cause),
       });
-      const anchor: JoinAnchor =
-        invitation.mode === 'email'
+      const anchor: JoinAnchor = recoveryAnchor
+        ? {
+            kind: 'checkpoint',
+            genesis: p.binding.genesis,
+            position: recoveryAnchor.checkpointPosition,
+            checkpointHash: Result.getOrThrow(
+              Bytes.recordHash(fromHex(recoveryAnchor.checkpointHash))
+            ),
+          }
+        : invitation.mode === 'email'
           ? { kind: 'first-use', genesis: p.binding.genesis }
           : {
               kind: 'checkpoint',
@@ -1138,8 +1183,11 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
     prepareMember: (offer: E2eeMemberOffer) => run(prepareMember(offer)),
     /** Accept this device's admission once its signed history shows it; the retained
      * identity offer then opens the workspace like any approved pairing. */
-    claimMember: (pairingOffer: PersonalPairingOffer, requestId: string) =>
-      run(claimMember(pairingOffer, requestId)),
+    claimMember: (
+      pairingOffer: PersonalPairingOffer,
+      requestId: string,
+      recoveryAnchor?: { readonly checkpointPosition: number; readonly checkpointHash: string }
+    ) => run(claimMember(pairingOffer, requestId, recoveryAnchor)),
     /** The retained invitation behind an identity offer, or null for a personal pairing. */
     memberJoin: (pairingOffer: PersonalPairingOffer) =>
       run(

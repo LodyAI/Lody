@@ -1300,4 +1300,86 @@ describe('encrypted team joining', () => {
       setXWingHpkeWasmEnabled(true);
     }
   });
+
+  it('stops first-use polling on snapshot-budget-exceeded and retries with an admin checkpoint anchor', async () => {
+    vi.useFakeTimers();
+    try {
+      const claims: Array<{
+        workspaceId: string;
+        requestId: string;
+        recoveryAnchor?: { checkpointPosition: number; checkpointHash: string };
+      }> = [];
+      const emailOffer = { ...offer, mode: 'email' as const };
+      const runtime = {
+        prepareMemberJoin: async () => ({ requestId: 'r-budget', state: 'pending' as const }),
+        pendingMemberJoin: async () => ({
+          offer: emailOffer,
+          requestId: 'r-budget',
+          joined: false,
+        }),
+        claimMemberJoin: async (
+          workspaceId: string,
+          requestId: string,
+          recoveryAnchor?: { checkpointPosition: number; checkpointHash: string }
+        ) => {
+          claims.push({ workspaceId, requestId, recoveryAnchor });
+          if (!recoveryAnchor) throw new Error('e2ee_snapshot-budget-exceeded');
+          return { state: 'committed' as const, ready: true };
+        },
+      };
+      await render(
+        <E2eeMemberJoin
+          offer={emailOffer}
+          runtime={runtime}
+          accountId="u1"
+          emailVerified
+          preview={{
+            status: 'available',
+            workspaceName: 'Team',
+            workspaceSlug: 'team-slug',
+            offer: emailOffer,
+            recipientEmailMasked: null,
+            matchesRecipient: true,
+          }}
+          onSignInRequested={() => {}}
+          onEmailVerificationRequested={() => {}}
+          onWorkspaceRequested={() => {}}
+          onHomeRequested={() => {}}
+        />
+      );
+      await settle();
+      expect(claims).toHaveLength(1);
+      expect(claims[0]!.recoveryAnchor).toBeUndefined();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      expect(claims).toHaveLength(1);
+      const panel = container.querySelector('[data-testid="e2ee-recovery-anchor-panel"]');
+      expect(panel).not.toBeNull();
+      const input = container.querySelector(
+        '[data-testid="e2ee-recovery-anchor-input"]'
+      ) as HTMLInputElement;
+      const hash = 'ab'.repeat(32);
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      await act(async () => {
+        setter.call(input, `129:${hash}`);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      const submitBtn = container.querySelector(
+        '[data-testid="e2ee-recovery-anchor-submit"]'
+      ) as HTMLButtonElement;
+      await act(async () => {
+        submitBtn.click();
+      });
+      await settle();
+      expect(claims).toHaveLength(2);
+      expect(claims[1]).toEqual({
+        workspaceId: emailOffer.workspaceId,
+        requestId: 'r-budget',
+        recoveryAnchor: { checkpointPosition: 129, checkpointHash: hash },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

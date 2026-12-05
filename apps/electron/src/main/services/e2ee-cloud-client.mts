@@ -428,6 +428,20 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
   const inlineMailboxReads = new Map<string, string>()
   const inlineMailboxStatuses = new Map<string, z.infer<typeof status>>()
   const inlineStagedGroups = new Map<string, unknown>()
+  type ActiveSnapshotDownload =
+    | (Effect.Success<ReturnType<typeof readSnapshotManifest>> & {
+        readonly exhausted: false
+        readonly budget: number
+      })
+    | { readonly exhausted: true; readonly consumed: number; readonly budget: number }
+  const snapshotDownloads = new Map<string, ActiveSnapshotDownload>()
+  const snapshotInFlight = new Map<
+    string,
+    {
+      minBudget: number
+      readonly done: Deferred.Deferred<Uint8Array<ArrayBuffer>, LedgerLogError>
+    }
+  >()
   const cacheBounded = <V extends unknown>(map: Map<string, V>, key: string, value: V) => {
     if (map.size >= 512 && !map.has(key)) {
       const oldest = map.keys().next().value
@@ -441,6 +455,8 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
     inlineMailboxReads.clear()
     inlineMailboxStatuses.clear()
     inlineStagedGroups.clear()
+    snapshotDownloads.clear()
+    snapshotInFlight.clear()
     owner.abort()
   })
   yield* Effect.addFinalizer(() => close)
@@ -1470,20 +1486,6 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
       signal?: AbortSignal
     ): LedgerJoinSource['Service'] => {
       const genesisHex = hex(genesis.toBytes())
-      type ActiveDownload =
-        | (Effect.Success<ReturnType<typeof readSnapshotManifest>> & {
-            readonly exhausted: false
-            readonly budget: number
-          })
-        | { readonly exhausted: true; readonly consumed: number; readonly budget: number }
-      const snapshotDownloads = new Map<string, ActiveDownload>()
-      const snapshotInFlight = new Map<
-        string,
-        {
-          minBudget: number
-          readonly done: Deferred.Deferred<Uint8Array<ArrayBuffer>, LedgerLogError>
-        }
-      >()
       const snapshotRoutes = input.snapshotRoutes && { ...input.snapshotRoutes }
       return LedgerJoinSource.of({
         readRecords: (fromIndex, limit) =>
@@ -1521,12 +1523,13 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
         readSnapshot: (stateDigest, budget) => {
           const digest = stateDigest.toBytes()
           const digestHex = hex(digest)
+          const downloadKey = `${workspaceId}:${genesisHex}:${digestHex}`
           return Effect.gen(function* () {
             if (!snapshotRoutes || !snapshotRoutes.origin) return yield* new LedgerLogError({})
             const isClosedOrSwitched = () =>
               owner.signal.aborted || signal?.aborted === true || !isAccountActive()
             if (isClosedOrSwitched()) return yield* new LedgerLogError({})
-            const running = snapshotInFlight.get(digestHex)
+            const running = snapshotInFlight.get(downloadKey)
             if (running) {
               running.minBudget = Math.min(running.minBudget, budget)
               const bytes = yield* Deferred.await(running.done)
@@ -1536,7 +1539,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
             }
             const done = Deferred.makeUnsafe<Uint8Array<ArrayBuffer>, LedgerLogError>()
             const entry = { minBudget: budget, done }
-            snapshotInFlight.set(digestHex, entry)
+            snapshotInFlight.set(downloadKey, entry)
             const combinedSignal = (inner?: AbortSignal | null) => {
               const list = [owner.signal, ...(signal ? [signal] : []), ...(inner ? [inner] : [])]
               return list.length === 1 ? list[0]! : AbortSignal.any(list)
@@ -1564,7 +1567,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
                 ...(access?.cliToken ? { cliToken: access.cliToken } : {}),
                 fetch: scopedFetch
               }
-              let active = snapshotDownloads.get(digestHex)
+              let active = snapshotDownloads.get(downloadKey)
               if (active?.exhausted) {
                 const cap = Math.min(budget, entry.minBudget)
                 if (cap <= active.budget) return yield* new LedgerLogError({})
@@ -1577,14 +1580,14 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
                   )
                 }
                 active = { ...started, exhausted: false, budget: cap }
-                snapshotDownloads.set(digestHex, active)
+                snapshotDownloads.set(downloadKey, active)
               } else if (!active) {
                 const cap = Math.min(budget, entry.minBudget)
                 const started = yield* readSnapshotManifest(routeAccess, cap, digest).pipe(
                   Effect.mapError((cause) => new LedgerLogError({ cause }))
                 )
                 active = { ...started, exhausted: false, budget: cap }
-                snapshotDownloads.set(digestHex, active)
+                snapshotDownloads.set(downloadKey, active)
               }
               const current = active
               const { manifest, download } = current
@@ -1594,7 +1597,7 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
                   nextIndex < manifest.totalChunks &&
                   download.remaining() < download.chunkLength(nextIndex)
                 ) {
-                  snapshotDownloads.set(digestHex, {
+                  snapshotDownloads.set(downloadKey, {
                     exhausted: true,
                     consumed: download.consumed(),
                     budget: current.budget
@@ -1629,13 +1632,14 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
               const bytes = yield* Effect.fromResult(download.complete()).pipe(
                 Effect.mapError((cause) => new LedgerLogError({ cause }))
               )
-              snapshotDownloads.delete(digestHex)
+              snapshotDownloads.delete(downloadKey)
               return bytes
             })
             return yield* work.pipe(
               Effect.onExit((exit) =>
                 Effect.suspend(() => {
-                  if (snapshotInFlight.get(digestHex) === entry) snapshotInFlight.delete(digestHex)
+                  if (snapshotInFlight.get(downloadKey) === entry)
+                    snapshotInFlight.delete(downloadKey)
                   if (Exit.isSuccess(exit)) {
                     return Deferred.succeed(done, exit.value).pipe(Effect.asVoid)
                   }

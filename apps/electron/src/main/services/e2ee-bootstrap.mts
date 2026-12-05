@@ -594,7 +594,9 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
         db.prepare('DELETE FROM personal_joins WHERE workspace_id=?').run(workspaceId)
         db.prepare('DELETE FROM retired_personal_joins WHERE workspace_id=?').run(workspaceId)
         db.prepare('DELETE FROM personal_join_histories WHERE workspace_id=?').run(workspaceId)
+        db.prepare('DELETE FROM personal_join_checkpoints WHERE workspace_id=?').run(workspaceId)
         db.prepare('DELETE FROM member_joins WHERE workspace_id=?').run(workspaceId)
+        db.prepare('DELETE FROM member_join_checkpoints WHERE workspace_id=?').run(workspaceId)
         db.exec('COMMIT')
       } catch (cause) {
         db.exec('ROLLBACK')

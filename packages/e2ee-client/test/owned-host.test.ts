@@ -38,6 +38,7 @@ import {
   LedgerFeedSource,
   LedgerLog,
   LedgerLogError,
+  LocalStoreError,
   WorkspaceScope,
   type ClientCustodyBinding,
   type ClientInstallation,
@@ -49,6 +50,7 @@ import {
 import { disposeEpochKey } from '../../e2ee-core/src/internal/foundation/epoch-key';
 import { envelopeFixture } from '../../e2ee-core/test/keys/fixture';
 import { PersonalHostError } from '../src/errors';
+import { makePersonalDeviceHost } from '../src/host';
 import { personalLedgerControl } from '../src/ledger';
 import {
   makeOwnedPersonalDeviceHost,
@@ -612,6 +614,263 @@ describe('makePersonalWorkspaceRuntime contentStreamsToken', () => {
       await Effect.runPromise(Scope.close(scope, Exit.void));
       disposeEpochKey(f.secret);
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('recovers checkpoint approval when interrupted between evidence retain and approval marker write', async () => {
+    const f = await envelopeFixture();
+    const scope = Effect.runSync(Scope.make());
+    try {
+      const workspaceId = 'ws-recover-approval';
+      const records: Uint8Array[] = [f.genesisRecord];
+      const view = () =>
+        Result.getOrThrow(
+          verifyLedger({
+            anchor: f.context.genesis,
+            records,
+            checkpoint: { length: records.length, head: hashRecordBytes(records.at(-1)!) },
+          })
+        );
+      const caps = Result.getOrThrow(
+        prepareLedgerCommand(view(), f.owner.deviceId, {
+          _tag: 'DeclareCapabilities',
+          capabilities: [1, 2],
+        })
+      );
+      records.push(await Effect.runPromise(signLedgerRecord(caps, f.owner.ledgerSigner)));
+      const membershipId = [...view().inspectState().members.keys()][0]!;
+      let installation: ClientInstallation | null = null;
+      let kek: CryptoKey | null = null;
+      const identityOriginals = new Map<ClientWrappedKey['purpose'], Uint8Array>();
+      const pairingOriginals = new Map<
+        string,
+        { key: ClientPairingKey; value: ClientPairingOriginal }
+      >();
+      const retainedEvidence = new Map<string, Uint8Array[]>();
+      const pairingKeyId = (key: ClientPairingKey) =>
+        `${key.installationId}:${hex(key.device.toBytes())}:${key.purpose}:${key.pairingSessionId}`;
+      let failApprovalCasOnce = true;
+
+      const scopeSpec = { accountId: 'acc', workspaceId, genesis: f.context.genesis };
+      const ports = Layer.mergeAll(
+        Layer.succeed(ClientInstallationStore, {
+          scope: scopeSpec,
+          read: () => Effect.sync(() => installation),
+          readRetired: () => Effect.succeed(null),
+          compareAndSet: (expected, next) =>
+            Effect.gen(function* () {
+              if ((installation?.revision ?? null) !== expected)
+                return yield* Effect.fail(
+                  new LocalStoreError({ store: 'ClientInstallationStore', reason: 'conflict' })
+                );
+              installation = next;
+            }),
+          replace: (_expected, next) =>
+            Effect.sync(() => {
+              installation = next;
+            }),
+        }),
+        Layer.succeed(ClientCustodyWriter, { scope: scopeSpec, run: (work) => work }),
+        Layer.succeed(ClientPairingOriginalStore, {
+          load: (key) => Effect.sync(() => pairingOriginals.get(pairingKeyId(key))?.value ?? null),
+          compareAndSet: (key, expectedRevision, next) =>
+            Effect.gen(function* () {
+              if (key.purpose === 'approval' && failApprovalCasOnce) {
+                failApprovalCasOnce = false;
+                return yield* Effect.fail(
+                  new LocalStoreError({ store: 'ClientPairingOriginalStore', reason: 'storage' })
+                );
+              }
+              const id = pairingKeyId(key);
+              const existing = pairingOriginals.get(id)?.value ?? null;
+              if ((existing?.revision ?? null) !== expectedRevision)
+                return yield* Effect.fail(
+                  new LocalStoreError({ store: 'ClientPairingOriginalStore', reason: 'conflict' })
+                );
+              pairingOriginals.set(id, {
+                key: { ...key },
+                value: {
+                  revision: next.revision,
+                  original: new Uint8Array(next.original),
+                  receipt: next.receipt ? new Uint8Array(next.receipt) : null,
+                },
+              });
+            }),
+          list: (binding) =>
+            Effect.sync(() => ({
+              entries: [...pairingOriginals.values()].filter(
+                ({ key }) =>
+                  key.installationId === binding.installationId && key.device.equals(binding.device)
+              ),
+              next: null,
+            })),
+        }),
+        Layer.succeed(PersonalHostPlatform, {
+          scope: { accountId: 'acc', workspaceId, genesis: f.context.genesis },
+          protection: 'web-crypto',
+          custody: (binding) =>
+            Layer.mergeAll(
+              Layer.succeed(ClientKeyCustody, {
+                binding,
+                status: () =>
+                  Effect.sync(() => (kek ? ('available' as const) : ('missing' as const))),
+                create: () =>
+                  Effect.promise(async () => {
+                    kek ??= await crypto.subtle.generateKey(
+                      { name: 'AES-GCM', length: 256 },
+                      false,
+                      ['encrypt', 'decrypt']
+                    );
+                  }),
+                wrap: (purpose, body) =>
+                  Effect.promise(async () => {
+                    if (!kek) throw new Error('missing kek');
+                    const iv = crypto.getRandomValues(new Uint8Array(12));
+                    const aad = new TextEncoder().encode(`${binding.installationId}:${purpose}`);
+                    const ct = new Uint8Array(
+                      await crypto.subtle.encrypt(
+                        {
+                          name: 'AES-GCM',
+                          iv: new Uint8Array(iv),
+                          additionalData: new Uint8Array(aad),
+                        },
+                        kek,
+                        new Uint8Array(body)
+                      )
+                    );
+                    const blob = new Uint8Array(1 + 12 + ct.byteLength);
+                    blob[0] = 1;
+                    blob.set(iv, 1);
+                    blob.set(ct, 13);
+                    if (
+                      (CLIENT_IDENTITY_PURPOSES as readonly string[]).includes(purpose) &&
+                      !identityOriginals.has(purpose as ClientWrappedKey['purpose'])
+                    ) {
+                      identityOriginals.set(
+                        purpose as ClientWrappedKey['purpose'],
+                        new Uint8Array(blob)
+                      );
+                    }
+                    return blob;
+                  }),
+                unwrap: (purpose, blob) =>
+                  Effect.promise(async () => {
+                    if (!kek) throw new Error('missing kek');
+                    const iv = blob.subarray(1, 13);
+                    const ct = blob.subarray(13);
+                    const aad = new TextEncoder().encode(`${binding.installationId}:${purpose}`);
+                    return new Uint8Array(
+                      await crypto.subtle.decrypt(
+                        {
+                          name: 'AES-GCM',
+                          iv: new Uint8Array(iv),
+                          additionalData: new Uint8Array(aad),
+                        },
+                        kek,
+                        new Uint8Array(ct)
+                      )
+                    );
+                  }),
+                delete: () =>
+                  Effect.sync(() => {
+                    kek = null;
+                  }),
+              }),
+              Layer.succeed(ClientIdentityOriginals, {
+                binding,
+                read: () =>
+                  Effect.sync(() =>
+                    [...identityOriginals.entries()].map(([purpose, blob]) => ({
+                      purpose,
+                      blob: new Uint8Array(blob),
+                    }))
+                  ),
+              })
+            ),
+          evidence: () =>
+            Layer.succeed(ClientApprovalEvidenceStore, {
+              retain: (sessionId, chunks) =>
+                Effect.gen(function* () {
+                  if (retainedEvidence.has(sessionId))
+                    return yield* Effect.fail(
+                      new LocalStoreError({
+                        store: 'ClientApprovalEvidenceStore',
+                        reason: 'conflict',
+                      })
+                    );
+                  const copies = chunks.map((c) => new Uint8Array(c));
+                  retainedEvidence.set(sessionId, copies);
+                  return copies;
+                }),
+              load: (sessionId) =>
+                Effect.sync(
+                  () => retainedEvidence.get(sessionId)?.map((c) => new Uint8Array(c)) ?? null
+                ),
+            }),
+          control: () => Layer.empty as never,
+          keys: () => Layer.empty as never,
+        }),
+        Layer.succeed(PersonalHostRemote, {
+          accountId: 'acc',
+          exchange: () => Effect.fail(new Error('unused')),
+        })
+      );
+
+      const host = await Effect.runPromise(
+        makePersonalDeviceHost().pipe(Effect.provide(ports), Scope.provide(scope))
+      );
+      const prepared = await Effect.runPromise(
+        host.prepareAccount({
+          genesisRecordHex: hex(f.genesisRecord),
+          membershipId,
+        })
+      );
+      const decodedReq = decodePersonalRequest(prepared.requestHex);
+      const evidenceBytes = unhex(decodedReq.possessionEvidence);
+      const admit = Result.getOrThrow(
+        prepareLedgerCommand(view(), f.owner.deviceId, {
+          _tag: 'AdmitDevice',
+          kind: 'personal',
+          keyBundle: Result.getOrThrow(evidenceKeyBundle(evidenceBytes)),
+          possessionDigest: possessionDigestOf(evidenceBytes),
+        })
+      );
+      const admittedRecord = await Effect.runPromise(signLedgerRecord(admit, f.owner.ledgerSigner));
+      records.push(admittedRecord);
+      const joined = {
+        view: view(),
+        origin: {
+          kind: 'genesis' as const,
+          record: f.genesisRecord,
+          suffix: { records: records.slice(1), offset: `opaque/${records.length}` },
+        },
+      };
+
+      const first = await Effect.runPromise(
+        Effect.result(
+          host.acceptAccountCheckpoint({
+            genesisRecordHex: hex(f.genesisRecord),
+            membershipId,
+            joined,
+          })
+        )
+      );
+      expect(Result.isFailure(first)).toBe(true);
+      expect(retainedEvidence.size).toBe(1);
+
+      await Effect.runPromise(
+        host.acceptAccountCheckpoint({
+          genesisRecordHex: hex(f.genesisRecord),
+          membershipId,
+          joined,
+        })
+      );
+      expect([...pairingOriginals.values()].some(({ key }) => key.purpose === 'approval')).toBe(
+        true
+      );
+    } finally {
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+      disposeEpochKey(f.secret);
     }
   });
 });

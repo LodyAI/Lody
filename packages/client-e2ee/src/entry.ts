@@ -913,7 +913,7 @@ export function personalEntry(options: PersonalEntryOptions) {
         if (entry.retired) throw fail('closed');
         return value;
       },
-      claimMemberJoin: async (id, requestId) => {
+      claimMemberJoin: async (id, requestId, recoveryAnchor) => {
         const currentAccount = identity();
         const held = admittedJoins.get(id);
         if (
@@ -941,7 +941,7 @@ export function personalEntry(options: PersonalEntryOptions) {
         }
         if (held) await releaseAdmittedJoin(id);
         const { runtime, accountId, entry } = await get(id);
-        const value = await runtime.claimMemberJoin!(id, requestId);
+        const value = await runtime.claimMemberJoin!(id, requestId, recoveryAnchor);
         check(accountId);
         if (entry.retired) throw fail('closed');
         if (value.state === 'rejected' || value.state === 'cancelled') {

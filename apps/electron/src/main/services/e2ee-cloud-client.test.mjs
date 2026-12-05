@@ -2188,4 +2188,75 @@ void test('joinSource reads positional history and streams checkpoint snapshots 
     )
   )
   assert.equal(fiberSignalAborted, true)
+
+  const chunk0 = new Uint8Array(64).fill(0x31)
+  const chunk1 = new Uint8Array(64).fill(0x32)
+  const fullSnapshot = new Uint8Array([...chunk0, ...chunk1])
+  const digest0 = createHash('sha256').update(chunk0).digest('hex')
+  const digest1 = createHash('sha256').update(chunk1).digest('hex')
+  const fullDigestBytes = createHash('sha256').update(fullSnapshot).digest()
+  const fullDigest = Result.getOrThrow(Bytes.recordHash(new Uint8Array(fullDigestBytes)))
+  const manifestBody = JSON.stringify({
+    version: 7,
+    stateDigest: fullDigestBytes.toString('hex'),
+    totalBytes: fullSnapshot.byteLength,
+    chunkSize: 64,
+    totalChunks: 2,
+    chunks: [digest0, digest1]
+  })
+  const fetchedPaths = []
+  let failChunk1Once = true
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const sharedCloud = yield* build(
+          async (url) => {
+            const path = new URL(String(url)).pathname
+            fetchedPaths.push(path)
+            if (path.endsWith('/manifest')) {
+              return new Response(manifestBody, {
+                status: 200,
+                headers: {
+                  'content-type': 'application/json',
+                  'content-length': String(Buffer.byteLength(manifestBody))
+                }
+              })
+            }
+            if (path.endsWith('/chunks/0')) {
+              return new Response(chunk0, {
+                status: 200,
+                headers: { 'content-length': String(chunk0.byteLength) }
+              })
+            }
+            if (path.endsWith('/chunks/1')) {
+              if (failChunk1Once) {
+                failChunk1Once = false
+                return new Response('transient', { status: 503 })
+              }
+              return new Response(chunk1, {
+                status: 200,
+                headers: { 'content-length': String(chunk1.byteLength) }
+              })
+            }
+            return new Response('', { status: 404 })
+          },
+          {
+            snapshotRoutes: {
+              origin: 'https://synthetic.convex.site',
+              sessionToken: async () => 'tok'
+            }
+          }
+        )
+        const firstAttempt = yield* Effect.result(
+          sharedCloud.joinSource('workspace', genesis).readSnapshot(fullDigest, 4096)
+        )
+        assert.equal(Result.isFailure(firstAttempt), true)
+        const secondAttempt = yield* sharedCloud
+          .joinSource('workspace', genesis)
+          .readSnapshot(fullDigest, 4096)
+        assert.deepEqual(secondAttempt, fullSnapshot)
+      })
+    )
+  )
+  assert.equal(fetchedPaths.filter((p) => p.endsWith('/chunks/0')).length, 1)
 })

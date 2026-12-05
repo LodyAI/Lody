@@ -10,6 +10,8 @@ import {
   Exit,
   Fiber,
   KEY_DELIVERY_RETRY_DELAYS,
+  LedgerJoinSource,
+  LedgerLogError,
   KeyMailbox,
   Layer,
   ObservedLedgerStorage,
@@ -1384,6 +1386,27 @@ void test('IPC requestAccountPairing decouples preserveExisting from multi-works
   const desktop = await nativeAccountFixture(t)
   const client = {
     history: ({ workspaceId }) => Effect.promise(() => ledgerPage(workspaceId)),
+    joinSource: (workspaceId) =>
+      LedgerJoinSource.of({
+        readRecords: (fromIndex, limit) =>
+          Effect.promise(async () => {
+            const page = await ledgerPage(workspaceId)
+            const sliced = page.recordsHex
+              .slice(fromIndex, fromIndex + limit)
+              .map((entry) => new Uint8Array(Buffer.from(entry, 'hex')))
+            return {
+              records: sliced,
+              tip: {
+                length: page.checkpoint.length,
+                head: Result.getOrThrow(
+                  Bytes.recordHash(new Uint8Array(Buffer.from(page.checkpoint.headHash, 'hex')))
+                )
+              },
+              nextOffset: page.position
+            }
+          }),
+        readSnapshot: () => Effect.fail(new LedgerLogError({}))
+      }),
     pairingSubmit: (request) =>
       Effect.sync(() => {
         submitted.push(request)
@@ -1732,9 +1755,12 @@ void test(
     }
     // The invitation names a checkpoint hash the genuine, self-admitting history lacks.
     const original = rewrite((offer) =>
-      JSON.stringify({ ...JSON.parse(offer), checkpointHash: 'ab'.repeat(32) })
+      JSON.stringify({ ...JSON.parse(offer), mode: 'link', checkpointHash: 'ab'.repeat(32) })
     )
-    await assert.rejects(f.joiner.claimMemberJoin('team', submitted.requestId), /invalid-ledger/)
+    await assert.rejects(
+      f.joiner.claimMemberJoin('team', submitted.requestId),
+      /invalid-ledger|conflict/
+    )
     rewrite(() => original)
     assert.equal((await f.joiner.claimMemberJoin('team', submitted.requestId)).ready, true)
   }
@@ -1814,7 +1840,10 @@ void test(
       const row = db
         .prepare('SELECT offer,history FROM member_joins WHERE workspace_id=?')
         .get('team')
-      assert.ok(row.history)
+      const checkpoint = db
+        .prepare('SELECT origin FROM member_join_checkpoints WHERE workspace_id=?')
+        .get('team')
+      assert.ok(row.history || checkpoint?.origin)
       const { signature, ...unsigned } = JSON.parse(row.offer)
       assert.ok(signature)
       db.prepare('UPDATE member_joins SET offer=? WHERE workspace_id=?').run(

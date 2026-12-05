@@ -198,6 +198,7 @@ async function fixture() {
   // Further account workspaces the service lists, and every workspace whose history was read.
   const listed: { id: string; name: string; genesisHash: string }[] = [];
   const historyReads: string[] = [];
+  const positionalHistoryReads: string[] = [];
   const workspaceListReads = { count: 0 };
   const current = () =>
     Result.getOrThrow(
@@ -324,7 +325,11 @@ async function fixture() {
       workspaceListReads.count += 1;
       return [{ id: offer.workspaceId, name: 'Team A', genesisHash: offer.genesisHash }, ...listed];
     }
-    if (name === 'e2eeWorkspaces:history') historyReads.push(String(input.workspaceId));
+    if (name === 'e2eeWorkspaces:history') {
+      historyReads.push(String(input.workspaceId));
+      if (typeof input.fromIndex === 'number')
+        positionalHistoryReads.push(String(input.workspaceId));
+    }
     if (name === 'e2eeAccountPairing:submit') {
       pairingSubmission = input as E2eeAccountPairingRequests['submit'];
       return {
@@ -372,13 +377,22 @@ async function fixture() {
       };
     }
     if (name === 'e2eeWorkspaces:history') {
-      const start = input.after ? Number(String(input.after).split(':')[2]) : 0;
+      const start =
+        typeof input.fromIndex === 'number'
+          ? input.fromIndex
+          : input.after
+            ? Number(String(input.after).split(':')[2])
+            : 0;
+      const sliced =
+        typeof input.limit === 'number'
+          ? records.slice(start, start + input.limit)
+          : records.slice(start);
       return {
         workspaceId: offer.workspaceId,
         genesisHash: offer.genesisHash,
         checkpoint: { headHash: hex(current().head.toBytes()), length: records.length },
         startIndex: start,
-        recordsHex: records.slice(start).map(hex),
+        recordsHex: sliced.map(hex),
         position: position(),
         nextCursor: null,
         ledgerCapacity: {
@@ -629,6 +643,7 @@ async function fixture() {
       listed.push(workspace);
     },
     historyReads,
+    positionalHistoryReads,
     workspaceListReads,
     /** A new phone of the account that owns this workspace's ledger membership. */
     pairedSession: createStore<PlatformSessionState>({
@@ -1476,6 +1491,7 @@ it('a new phone requests account pairing for every account workspace, and a desk
     status: 'joined',
     workspaces: [{ workspaceId: id, state: 'joined' }],
   });
+  expect(f.positionalHistoryReads).toContain(id);
   await expectUnlocked(phone.runtime, id);
 });
 

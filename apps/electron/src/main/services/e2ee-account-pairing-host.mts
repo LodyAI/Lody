@@ -166,6 +166,7 @@ export interface AccountPairingWorkspaceHint {
   workspaceId: string
   name: string
   genesisHash: string
+  membershipId?: string
 }
 
 /** Inputs of the desktop account-pairing host. */

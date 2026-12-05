@@ -251,7 +251,14 @@ function pairingHints(value: unknown): AccountPairingWorkspaceHint[] {
       !/^[0-9a-f]{64}$/.test(item.genesisHash)
     )
       throw new Error('e2ee_invalid-input')
-    return { workspaceId: item.workspaceId, name: item.name, genesisHash: item.genesisHash }
+    return {
+      workspaceId: item.workspaceId,
+      name: item.name,
+      genesisHash: item.genesisHash,
+      ...(typeof item.membershipId === 'string' && /^[0-9a-f]{32}$/.test(item.membershipId)
+        ? { membershipId: item.membershipId }
+        : {})
+    }
   })
 }
 /** The journal holds no secret, but stays private to this user like the rest of E2EE state. */
@@ -1071,10 +1078,25 @@ export class E2eeIpc extends ProductWindowIpcService {
     return this.memberResult(access, cloud.client.memberRevoke({ ...access, token }))
   }
   @IpcMethod()
-  async claimMemberJoin(workspaceId: string, requestId: string) {
+  async claimMemberJoin(
+    workspaceId: string,
+    requestId: string,
+    recoveryAnchor?: { readonly checkpointPosition: number; readonly checkpointHash: string }
+  ) {
     const reader = sender()
     const scope = this.memberScope(workspaceId)
     await scope(() => Effect.void)
+    if (recoveryAnchor !== undefined) {
+      if (
+        !recoveryAnchor ||
+        typeof recoveryAnchor !== 'object' ||
+        !Number.isSafeInteger(recoveryAnchor.checkpointPosition) ||
+        recoveryAnchor.checkpointPosition < 0 ||
+        typeof recoveryAnchor.checkpointHash !== 'string' ||
+        !/^[0-9a-f]{64}$/.test(recoveryAnchor.checkpointHash)
+      )
+        throw new Error('e2ee_invalid-input')
+    }
     const cloud = await desktopE2eeCloudClient()
     // Already committed and accepted here for this exact request: the verified history is
     // local, so a retry only needs this device's key (no relay claim, history or accept).
@@ -1103,17 +1125,25 @@ export class E2eeIpc extends ProductWindowIpcService {
     )
     if (!pending || pending.legacy) throw new Error('e2ee_missing-binding')
     const genesis = Result.getOrThrow(
-      Bytes.genesisHash(new Uint8Array(Buffer.from(pending.offer.genesisHash, 'hex')))
+      Bytes.genesisHash(Buffer.from(pending.offer.genesisHash, 'hex'))
     )
-    const anchor: JoinAnchor =
-      pending.offer.mode === 'email'
+    const anchor: JoinAnchor = recoveryAnchor
+      ? {
+          kind: 'checkpoint',
+          genesis,
+          position: recoveryAnchor.checkpointPosition,
+          checkpointHash: Result.getOrThrow(
+            Bytes.recordHash(Buffer.from(recoveryAnchor.checkpointHash, 'hex'))
+          )
+        }
+      : pending.offer.mode === 'email'
         ? { kind: 'first-use', genesis }
         : {
             kind: 'checkpoint',
             genesis,
             position: pending.offer.checkpointPosition,
             checkpointHash: Result.getOrThrow(
-              Bytes.recordHash(new Uint8Array(Buffer.from(pending.offer.checkpointHash, 'hex')))
+              Bytes.recordHash(Buffer.from(pending.offer.checkpointHash, 'hex'))
             )
           }
     const joined = await Effect.runPromise(
@@ -1780,6 +1810,8 @@ export class E2eeIpc extends ProductWindowIpcService {
         if (previous && previous.genesisHash !== hint.genesisHash)
           throw new Error('e2ee_pairing-tampered')
         if (!previous) retained.set(hint.workspaceId, { ...hint })
+        else if (!previous.membershipId && hint.membershipId)
+          retained.set(hint.workspaceId, { ...previous, membershipId: hint.membershipId })
       }
       current.hints = [...retained.values()]
     }

@@ -17,22 +17,19 @@ import { toHex } from './bytes';
 import { fail, PersonalHostError } from './errors';
 
 const LATEST_CHECKPOINT = (length: number) => Math.floor((length - 1) / 129) * 129;
-const DEFAULT_SUFFIX_BUDGET = { maxRecords: 16384, maxBytes: 32 * 1024 * 1024 } as const;
-const MAX_ADMISSION_SEARCH_WINDOWS = 256;
-const MAX_SUFFIX_PAGES = 256;
+const MAX_ADMISSION_SEARCH_WINDOWS = 16_384;
+const MAX_AUTHENTICATED_SUFFIX_PAGES = 16_384;
+const CHUNK_PAGE_MAX = 1_500_000;
 
-/** Whether a failure (or its bounded cause chain) indicates a checkpoint snapshot or first-use suffix budget refusal. */
-export function isSnapshotBudgetExceeded(error: unknown): boolean {
+const findErrorCode = (error: unknown, codes: ReadonlySet<string>): string | null => {
   const seen = new Set<unknown>();
-  const visit = (value: unknown, depth: number): boolean => {
-    if (depth > 8 || value === null || typeof value !== 'object' || seen.has(value)) return false;
+  const visit = (value: unknown, depth: number): string | null => {
+    if (depth > 8 || value === null || typeof value !== 'object' || seen.has(value)) return null;
     seen.add(value);
-    if (value instanceof PersonalHostError && value.code === 'snapshot-budget-exceeded')
-      return true;
+    if (value instanceof PersonalHostError && codes.has(value.code)) return value.code;
     if ('code' in value) {
       const code = (value as { code: unknown }).code;
-      if (code === 'oversize' || code === 'read-too-large' || code === 'snapshot-budget-exceeded')
-        return true;
+      if (typeof code === 'string' && codes.has(code)) return code;
     }
     if (Cause.isCause(value)) {
       for (const reason of value.reasons) {
@@ -41,30 +38,36 @@ export function isSnapshotBudgetExceeded(error: unknown): boolean {
           : Cause.isDieReason(reason)
             ? reason.defect
             : undefined;
-        if (visit(inner, depth + 1)) return true;
+        const found = visit(inner, depth + 1);
+        if (found) return found;
       }
-      return false;
+      return null;
     }
     if ('cause' in value) return visit((value as { cause: unknown }).cause, depth + 1);
-    return false;
+    return null;
   };
   return visit(error, 0);
+};
+
+const BUDGET_CODES = new Set(['oversize', 'read-too-large', 'snapshot-budget-exceeded']);
+const UPGRADE_CODES = new Set(['upgrade-required']);
+const CONFLICT_CODES = new Set([
+  'checkpoint-mismatch',
+  'wrong-parent',
+  'canonical',
+  'invalid-signature',
+]);
+
+/** Whether a failure (or its bounded cause chain) indicates a checkpoint snapshot or first-use suffix budget refusal. */
+export function isSnapshotBudgetExceeded(error: unknown): boolean {
+  return findErrorCode(error, BUDGET_CODES) !== null;
 }
 
 const mapJoinFailure = (error: unknown): PersonalHostError => {
   if (error instanceof PersonalHostError) return error;
+  if (findErrorCode(error, UPGRADE_CODES) !== null) return fail('upgrade-required', error);
   if (isSnapshotBudgetExceeded(error)) return fail('snapshot-budget-exceeded', error);
-  if (error && typeof error === 'object' && 'code' in error) {
-    const code = (error as { code: unknown }).code;
-    if (code === 'upgrade-required') return fail('upgrade-required', error);
-    if (
-      code === 'checkpoint-mismatch' ||
-      code === 'wrong-parent' ||
-      code === 'canonical' ||
-      code === 'invalid-signature'
-    )
-      return fail('conflict', error);
-  }
+  if (findErrorCode(error, CONFLICT_CODES) !== null) return fail('conflict', error);
   return fail('network', error);
 };
 
@@ -95,7 +98,8 @@ const attachSuffix = (
 
 /**
  * Join a workspace from an authenticated anchor and catch up its verified suffix over
- * {@link LedgerJoinSource}. Maps budget refusals to `snapshot-budget-exceeded`.
+ * {@link LedgerJoinSource}. Maps budget refusals to `snapshot-budget-exceeded` and
+ * newer-version halts to `upgrade-required`.
  */
 export const joinWorkspaceFromAnchor = Effect.fnUntraced(function* (input: {
   readonly anchor: JoinAnchor;
@@ -109,7 +113,7 @@ export const joinWorkspaceFromAnchor = Effect.fnUntraced(function* (input: {
   ).pipe(Effect.mapError(mapJoinFailure));
 
   const source = yield* LedgerJoinSource;
-  const suffixLimit = joined.suffixBudget ?? DEFAULT_SUFFIX_BUDGET;
+  const suffixBudget = joined.suffixBudget;
   const initialSuffix =
     joined.origin.kind === 'checkpoint'
       ? (joined.origin.checkpoint.suffix?.records ?? [])
@@ -122,21 +126,45 @@ export const joinWorkspaceFromAnchor = Effect.fnUntraced(function* (input: {
     joined.origin.kind === 'checkpoint'
       ? (joined.origin.checkpoint.suffix?.offset ?? joined.origin.checkpoint.offset)
       : (joined.origin.suffix?.offset ?? '');
+  let lastTipLength = view.length;
+  let caughtUp = false;
 
-  for (let pageIndex = 0; pageIndex < MAX_SUFFIX_PAGES; pageIndex++) {
-    const page = yield* source.readRecords(view.length, 129).pipe(Effect.mapError(mapJoinFailure));
+  const maxPages = suffixBudget ? 129 : MAX_AUTHENTICATED_SUFFIX_PAGES;
+  for (let pageIndex = 0; pageIndex < maxPages; pageIndex++) {
+    let requestLimit = 129;
+    if (suffixBudget) {
+      const remaining = suffixBudget.maxRecords - totalRecords;
+      if (remaining <= 0) {
+        if (lastTipLength > view.length) return yield* fail('snapshot-budget-exceeded');
+        const probe = yield* source
+          .readRecords(view.length, 1)
+          .pipe(Effect.mapError(mapJoinFailure));
+        if (probe.records.length > 0 || probe.tip.length > view.length)
+          return yield* fail('snapshot-budget-exceeded');
+        caughtUp = true;
+        break;
+      }
+      requestLimit = Math.min(129, remaining);
+    }
+    const page = yield* source
+      .readRecords(view.length, requestLimit)
+      .pipe(Effect.mapError(mapJoinFailure));
+    if (page.records.length > requestLimit)
+      return yield* fail(suffixBudget ? 'snapshot-budget-exceeded' : 'conflict');
+    lastTipLength = Math.max(lastTipLength, page.tip.length);
     if (page.records.length === 0) {
       if (page.tip.length > view.length) return yield* fail('conflict');
+      caughtUp = true;
       break;
     }
     const pageBytes = page.records.reduce((sum, rec) => sum + rec.byteLength, 0);
     if (
-      totalRecords + page.records.length > suffixLimit.maxRecords ||
-      totalBytes + pageBytes > suffixLimit.maxBytes
+      suffixBudget &&
+      (totalRecords + page.records.length > suffixBudget.maxRecords ||
+        totalBytes + pageBytes > suffixBudget.maxBytes ||
+        totalRecords + (page.tip.length - view.length) > suffixBudget.maxRecords)
     ) {
-      return yield* fail(
-        input.anchor.kind === 'first-use' ? 'snapshot-budget-exceeded' : 'invalid-input'
-      );
+      return yield* fail('snapshot-budget-exceeded');
     }
     const nextLength = view.length + page.records.length;
     const last = page.records.at(-1)!;
@@ -148,7 +176,17 @@ export const joinWorkspaceFromAnchor = Effect.fnUntraced(function* (input: {
     totalRecords += page.records.length;
     totalBytes += pageBytes;
     lastOffset = page.nextOffset;
-    if (view.length >= page.tip.length) break;
+    if (view.length >= page.tip.length) {
+      caughtUp = true;
+      break;
+    }
+    if (suffixBudget && totalRecords >= suffixBudget.maxRecords) {
+      return yield* fail('snapshot-budget-exceeded');
+    }
+  }
+
+  if (!caughtUp || view.length < lastTipLength) {
+    return yield* fail(suffixBudget ? 'snapshot-budget-exceeded' : 'invalid-input');
   }
 
   const origin = attachSuffix(joined.origin, appended, lastOffset);
@@ -231,31 +269,100 @@ export const joinWorkspaceFromAdmission = Effect.fnUntraced(function* (input: {
   };
 });
 
-/** Encode a verified checkpoint/genesis join origin into binary chunks (chunk 0 = CBOR metadata, followed by optional snapshot and suffix records). */
+const sliceBytes = (bytes: Uint8Array, maxPage: number): Uint8Array[] => {
+  if (bytes.byteLength === 0) return [new Uint8Array()];
+  const out: Uint8Array[] = [];
+  for (let pos = 0; pos < bytes.byteLength; pos += maxPage) {
+    out.push(new Uint8Array(bytes.subarray(pos, Math.min(bytes.byteLength, pos + maxPage))));
+  }
+  return out;
+};
+
+const packRecords = (records: readonly Uint8Array[], maxPage: number): Uint8Array[] => {
+  if (records.length === 0) return [];
+  const pages: Uint8Array[] = [];
+  let batch: Uint8Array[] = [];
+  let batchBytes = 4;
+  const flush = () => {
+    if (batch.length === 0) return;
+    const out = new Uint8Array(batchBytes);
+    const view = new DataView(out.buffer, out.byteOffset, batchBytes);
+    view.setUint32(0, batch.length, false);
+    let pos = 4;
+    for (const rec of batch) {
+      view.setUint32(pos, rec.byteLength, false);
+      pos += 4;
+      out.set(rec, pos);
+      pos += rec.byteLength;
+    }
+    pages.push(out);
+    batch = [];
+    batchBytes = 4;
+  };
+  for (const rec of records) {
+    const entryBytes = 4 + rec.byteLength;
+    if (batch.length > 0 && batchBytes + entryBytes > maxPage) flush();
+    batch.push(rec);
+    batchBytes += entryBytes;
+    if (batchBytes >= maxPage) flush();
+  }
+  flush();
+  return pages;
+};
+
+const unpackRecords = (pages: readonly Uint8Array[]): Uint8Array[] | null => {
+  const records: Uint8Array[] = [];
+  for (const page of pages) {
+    if (page.byteLength < 4) return null;
+    const view = new DataView(page.buffer, page.byteOffset, page.byteLength);
+    const count = view.getUint32(0, false);
+    let pos = 4;
+    for (let i = 0; i < count; i++) {
+      if (pos + 4 > page.byteLength) return null;
+      const len = view.getUint32(pos, false);
+      pos += 4;
+      if (pos + len > page.byteLength) return null;
+      records.push(new Uint8Array(page.subarray(pos, pos + len)));
+      pos += len;
+    }
+    if (pos !== page.byteLength) return null;
+  }
+  return records;
+};
+
+const concatBytes = (slices: readonly Uint8Array[]): Uint8Array => {
+  const total = slices.reduce((sum, s) => sum + s.byteLength, 0);
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (const s of slices) {
+    out.set(s, pos);
+    pos += s.byteLength;
+  }
+  return out;
+};
+
+/** Encode a verified checkpoint/genesis join origin into <= 1.5 MiB binary pages so large genesis records, snapshots and suffixes fit within IndexedDB page caps. */
 export function encodeCheckpointOrigin(origin: LedgerJoin['origin']): readonly Uint8Array[] {
   const utf8 = (value: string) => new TextEncoder().encode(value);
-  const encodeSuffixMeta = (suffix?: {
-    readonly records: readonly Uint8Array[];
-    readonly offset: string;
-  }): CborValue => (suffix ? ([utf8(suffix.offset), suffix.records.length] as CborValue[]) : null);
   const encodeBudget = (budget?: {
     readonly maxRecords: number;
     readonly maxBytes: number;
   }): CborValue => (budget ? ([budget.maxRecords, budget.maxBytes] as CborValue[]) : null);
   if (origin.kind === 'genesis') {
-    const suffixRecords = origin.suffix?.records.map((r) => new Uint8Array(r)) ?? [];
-    const payload: CborValue[] = [
-      1,
-      0,
-      new Uint8Array(origin.record),
-      encodeSuffixMeta(origin.suffix),
-      encodeBudget(origin.suffixBudget),
-    ];
+    const suffixPages = origin.suffix ? packRecords(origin.suffix.records, CHUNK_PAGE_MAX) : [];
+    const suffixMeta: CborValue = origin.suffix
+      ? ([utf8(origin.suffix.offset), suffixPages.length] as CborValue[])
+      : null;
+    const payload: CborValue[] = [2, 0, suffixMeta, encodeBudget(origin.suffixBudget)];
     const meta = Result.getOrThrow(encodeCbor(payload));
-    return [meta, ...suffixRecords];
+    return [meta, new Uint8Array(origin.record), ...suffixPages];
   }
   const { join, offset, suffix, suffixBudget } = origin.checkpoint;
-  const suffixRecords = suffix?.records.map((r) => new Uint8Array(r)) ?? [];
+  const snapshotPages = sliceBytes(join.snapshot, CHUNK_PAGE_MAX);
+  const suffixPages = suffix ? packRecords(suffix.records, CHUNK_PAGE_MAX) : [];
+  const suffixMeta: CborValue = suffix
+    ? ([utf8(suffix.offset), suffixPages.length] as CborValue[])
+    : null;
   const anchorState: CborValue = join.anchorState
     ? ([
         join.anchorState.position,
@@ -264,19 +371,19 @@ export function encodeCheckpointOrigin(origin: LedgerJoin['origin']): readonly U
       ] as CborValue[])
     : null;
   const payload: CborValue[] = [
-    1,
+    2,
     1,
     join.position,
-    new Uint8Array(join.checkpointRecord),
     join.checkpointHash ? join.checkpointHash.toBytes() : null,
     anchorState,
     join.budget,
     utf8(offset),
-    encodeSuffixMeta(suffix),
+    snapshotPages.length,
+    suffixMeta,
     encodeBudget(suffixBudget),
   ];
   const meta = Result.getOrThrow(encodeCbor(payload));
-  return [meta, new Uint8Array(join.snapshot), ...suffixRecords];
+  return [meta, new Uint8Array(join.checkpointRecord), ...snapshotPages, ...suffixPages];
 }
 
 /** Decode and cryptographically re-verify a stored checkpoint/genesis join origin. */
@@ -284,7 +391,7 @@ export const decodeCheckpointOrigin = Effect.fnUntraced(function* (
   genesis: Bytes.GenesisHash,
   chunks: readonly Uint8Array[]
 ): Effect.fn.Return<LedgerJoin, PersonalHostError> {
-  if (chunks.length < 1) return yield* fail('corrupt');
+  if (chunks.length < 2) return yield* fail('corrupt');
   const decoded = decodeCbor(chunks[0]!);
   if (Result.isFailure(decoded) || !Array.isArray(decoded.success)) return yield* fail('corrupt');
   const arr = decoded.success;
@@ -309,10 +416,9 @@ export const decodeCheckpointOrigin = Effect.fnUntraced(function* (
       return null;
     const offset = decodeUtf8(value[0]);
     if (offset === null) return null;
-    return {
-      offset,
-      records: chunks.slice(startChunk).map((r) => new Uint8Array(r)),
-    };
+    const records = unpackRecords(chunks.slice(startChunk));
+    if (records === null) return null;
+    return { offset, records };
   };
   const parseBudget = (value: unknown) => {
     if (value === null) return undefined;
@@ -330,12 +436,12 @@ export const decodeCheckpointOrigin = Effect.fnUntraced(function* (
     return { maxRecords: value[0], maxBytes: value[1] };
   };
 
-  if (arr[0] !== 1) return yield* fail('corrupt');
+  if (arr[0] !== 2) return yield* fail('corrupt');
   if (arr[1] === 0) {
-    if (arr.length !== 5 || !(arr[2] instanceof Uint8Array)) return yield* fail('corrupt');
-    const record = new Uint8Array(arr[2]);
-    const suffix = parseSuffixMeta(arr[3], 1);
-    const suffixBudget = parseBudget(arr[4]);
+    if (arr.length !== 4) return yield* fail('corrupt');
+    const record = new Uint8Array(chunks[1]!);
+    const suffix = parseSuffixMeta(arr[2], 2);
+    const suffixBudget = parseBudget(arr[3]);
     if (suffix === null || suffixBudget === null) return yield* fail('corrupt');
     let view = yield* verifyLedgerEffect({
       anchor: genesis,
@@ -360,25 +466,28 @@ export const decodeCheckpointOrigin = Effect.fnUntraced(function* (
     };
   }
   if (arr[1] === 1) {
-    const offset = decodeUtf8(arr[7]);
+    const offset = decodeUtf8(arr[6]);
+    const snapshotPageCount = arr[7];
     if (
       arr.length !== 10 ||
-      chunks.length < 2 ||
       typeof arr[2] !== 'number' ||
       !Number.isSafeInteger(arr[2]) ||
-      !(arr[3] instanceof Uint8Array) ||
-      typeof arr[6] !== 'number' ||
-      !Number.isSafeInteger(arr[6]) ||
-      offset === null
+      typeof arr[5] !== 'number' ||
+      !Number.isSafeInteger(arr[5]) ||
+      offset === null ||
+      typeof snapshotPageCount !== 'number' ||
+      !Number.isSafeInteger(snapshotPageCount) ||
+      snapshotPageCount < 1 ||
+      chunks.length < 2 + snapshotPageCount
     )
       return yield* fail('corrupt');
     const position = arr[2];
-    const checkpointRecord = new Uint8Array(arr[3]);
+    const checkpointRecord = new Uint8Array(chunks[1]!);
     const checkpointHash =
-      arr[4] === null
+      arr[3] === null
         ? undefined
-        : arr[4] instanceof Uint8Array
-          ? Result.getOrUndefined(Bytes.recordHash(arr[4]))
+        : arr[3] instanceof Uint8Array
+          ? Result.getOrUndefined(Bytes.recordHash(arr[3]))
           : null;
     if (checkpointHash === null) return yield* fail('corrupt');
     let anchorState:
@@ -388,25 +497,25 @@ export const decodeCheckpointOrigin = Effect.fnUntraced(function* (
           readonly stateDigest: Bytes.StateDigest;
         }
       | undefined;
-    if (arr[5] !== null) {
+    if (arr[4] !== null) {
       if (
-        !Array.isArray(arr[5]) ||
-        arr[5].length !== 3 ||
-        typeof arr[5][0] !== 'number' ||
-        !(arr[5][1] instanceof Uint8Array) ||
-        !(arr[5][2] instanceof Uint8Array)
+        !Array.isArray(arr[4]) ||
+        arr[4].length !== 3 ||
+        typeof arr[4][0] !== 'number' ||
+        !(arr[4][1] instanceof Uint8Array) ||
+        !(arr[4][2] instanceof Uint8Array)
       )
         return yield* fail('corrupt');
-      const head = Result.getOrUndefined(Bytes.recordHash(arr[5][1]));
-      const stateDigest = Result.getOrUndefined(Bytes.stateDigest(arr[5][2]));
+      const head = Result.getOrUndefined(Bytes.recordHash(arr[4][1]));
+      const stateDigest = Result.getOrUndefined(Bytes.stateDigest(arr[4][2]));
       if (!head || !stateDigest) return yield* fail('corrupt');
-      anchorState = { position: arr[5][0], head, stateDigest };
+      anchorState = { position: arr[4][0], head, stateDigest };
     }
-    const budget = arr[6];
-    const suffix = parseSuffixMeta(arr[8], 2);
+    const budget = arr[5];
+    const suffix = parseSuffixMeta(arr[8], 2 + snapshotPageCount);
     const suffixBudget = parseBudget(arr[9]);
     if (suffix === null || suffixBudget === null) return yield* fail('corrupt');
-    const snapshot = new Uint8Array(chunks[1]!);
+    const snapshot = concatBytes(chunks.slice(2, 2 + snapshotPageCount));
     const join = {
       genesis,
       position,
@@ -467,7 +576,7 @@ export const decodeCheckpointOriginBlob = (
   if (!(blob instanceof Uint8Array) || blob.byteLength < 4) return fail('corrupt');
   const view = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
   const count = view.getUint32(0, false);
-  if (count < 1 || count > 20_000) return fail('corrupt');
+  if (count < 2 || count > 20_000) return fail('corrupt');
   const chunks: Uint8Array[] = [];
   let pos = 4;
   for (let i = 0; i < count; i++) {

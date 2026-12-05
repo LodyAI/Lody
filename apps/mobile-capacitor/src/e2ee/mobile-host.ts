@@ -144,6 +144,9 @@ export function mobilePersonalHost(
         },
         history: pairingPorts.requester.history,
         historyBatch: pairingPorts.requester.historyBatch,
+        ...(pairingPorts.requester.joinSource
+          ? { joinSource: pairingPorts.requester.joinSource }
+          : {}),
       },
       ...(testing.keyDeliveryRetry ? { keyDeliveryRetry: testing.keyDeliveryRetry } : {}),
     },

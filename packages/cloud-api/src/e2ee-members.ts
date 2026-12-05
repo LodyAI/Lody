@@ -109,6 +109,8 @@ export type E2eeMemberWorkspace = {
   contentModeVersion: number;
   cryptoOrgId: string;
   genesisHash: string;
+  /** Unverified server hint for this account's ledger membershipId (32 hex chars); approver verifies it. */
+  membershipId?: string;
   role: 'owner' | 'admin' | 'member' | 'guest';
   members: Array<{
     id: string;

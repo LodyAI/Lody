@@ -534,6 +534,65 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
                 throw cause
               }
             }
+            if (checkpointOrigin) {
+              const seeded: Array<{ position: number; record: Uint8Array; locator?: string }> = []
+              if (checkpointOrigin.origin.kind === 'genesis') {
+                const suffix = checkpointOrigin.origin.suffix
+                if (suffix) {
+                  suffix.records.forEach((rec, index) => {
+                    seeded.push({
+                      position: 1 + index,
+                      record: rec,
+                      ...(index === suffix.records.length - 1 ? { locator: suffix.offset } : {})
+                    })
+                  })
+                }
+              } else {
+                const { join, offset, suffix } = checkpointOrigin.origin.checkpoint
+                seeded.push({
+                  position: join.position,
+                  record: join.checkpointRecord,
+                  ...(!suffix || suffix.records.length === 0 ? { locator: offset } : {})
+                })
+                if (suffix) {
+                  suffix.records.forEach((rec, index) => {
+                    seeded.push({
+                      position: join.position + 1 + index,
+                      record: rec,
+                      ...(index === suffix.records.length - 1 ? { locator: suffix.offset } : {})
+                    })
+                  })
+                }
+              }
+              if (seeded.length) {
+                connection.exec('BEGIN IMMEDIATE')
+                try {
+                  for (const item of seeded) {
+                    const prior = connection
+                      .prepare('SELECT record FROM records WHERE position=?')
+                      .get(item.position)
+                    if (
+                      prior &&
+                      (!(prior.record instanceof Uint8Array) ||
+                        hex(prior.record) !== hex(item.record))
+                    )
+                      throw fail('local-evidence-conflict')
+                    connection
+                      .prepare('INSERT OR IGNORE INTO records(position,record) VALUES(?,?)')
+                      .run(item.position, item.record)
+                    if (item.locator)
+                      connection
+                        .prepare('UPDATE records SET locator=COALESCE(locator,?) WHERE position=?')
+                        .run(item.locator, item.position)
+                  }
+                  connection.exec('COMMIT')
+                } catch (cause) {
+                  connection.exec('ROLLBACK')
+                  connection.close()
+                  throw cause
+                }
+              }
+            }
             connection
               .prepare('INSERT OR IGNORE INTO cache(id,name) VALUES(1,?)')
               .run('ledger-feed.sqlite')
@@ -1721,9 +1780,19 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
                   )
                   .all(page.startIndex, page.startIndex + overlap) as unknown as HistoryRow[]
             )
+            const floor =
+              checkpointOrigin?.origin.kind === 'checkpoint'
+                ? checkpointOrigin.origin.checkpoint.join.position
+                : 0
+            const expectedKnown = Math.max(
+              0,
+              Math.min(length, start) - Math.max(page.startIndex, floor)
+            )
             if (
-              known.length !== overlap ||
-              known.some((row, index) => !Buffer.from(row.record).equals(records[index]!))
+              known.filter((row) => row.position >= floor).length !== expectedKnown ||
+              known.some(
+                (row) => !Buffer.from(row.record).equals(records[row.position - page.startIndex]!)
+              )
             )
               return yield* fail('local-evidence-conflict')
           }

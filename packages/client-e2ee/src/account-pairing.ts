@@ -244,6 +244,10 @@ export function makePersonalCloudAccountPairingPorts(
           workspaceId: workspace.id,
           name: workspace.name,
           genesisHash: workspace.genesisHash,
+          ...(typeof workspace.membershipId === 'string' &&
+          /^[0-9a-f]{32}$/.test(workspace.membershipId)
+            ? { membershipId: workspace.membershipId }
+            : {}),
         })),
       history: (request: E2eeWorkspaceHistoryRequest) => {
         const original = structuredClone(request);
@@ -251,25 +255,31 @@ export function makePersonalCloudAccountPairingPorts(
           historyPage.parse(await input.client.action(api.e2eeWorkspaces.history, original))
         );
       },
-      ...(input.snapshotRoutes
-        ? {
-            joinSource: (
-              accountId: string,
-              workspaceId: string,
-              genesis: Bytes.GenesisHash
-            ): LedgerJoinSource['Service'] =>
-              makePersonalCloudNetwork({
-                client: input.client,
-                currentAccount: input.currentAccount,
-                scope: { accountId, workspaceId, genesis },
-                ...(input.requestTimeoutMs !== undefined
-                  ? { requestTimeoutMs: input.requestTimeoutMs }
-                  : {}),
-                ...(input.retryBackoffMs ? { retryBackoffMs: input.retryBackoffMs } : {}),
-                snapshotRoutes: input.snapshotRoutes,
-              }).ledger('').join,
+      joinSource: (() => {
+        const sources = new Map<string, LedgerJoinSource['Service']>();
+        return (
+          accountId: string,
+          workspaceId: string,
+          genesis: Bytes.GenesisHash
+        ): LedgerJoinSource['Service'] => {
+          const key = `${accountId}:${workspaceId}:${Array.from(genesis.toBytes(), (b) => b.toString(16).padStart(2, '0')).join('')}`;
+          let source = sources.get(key);
+          if (!source) {
+            source = makePersonalCloudNetwork({
+              client: input.client,
+              currentAccount: input.currentAccount,
+              scope: { accountId, workspaceId, genesis },
+              ...(input.requestTimeoutMs !== undefined
+                ? { requestTimeoutMs: input.requestTimeoutMs }
+                : {}),
+              ...(input.retryBackoffMs ? { retryBackoffMs: input.retryBackoffMs } : {}),
+              ...(input.snapshotRoutes ? { snapshotRoutes: input.snapshotRoutes } : {}),
+            }).ledger('').join;
+            sources.set(key, source);
           }
-        : {}),
+          return source;
+        };
+      })(),
     },
   };
 }

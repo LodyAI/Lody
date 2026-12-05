@@ -271,8 +271,8 @@ export function CloudPlatformProvider({
                 native.rejectMemberJoin(workspaceId, requestId),
               revokeMemberInvitation: (workspaceId, token) =>
                 native.revokeMemberInvitation(workspaceId, token),
-              claimMemberJoin: (workspaceId, requestId) =>
-                native.claimMemberJoin(workspaceId, requestId),
+              claimMemberJoin: (workspaceId, requestId, recoveryAnchor) =>
+                native.claimMemberJoin(workspaceId, requestId, recoveryAnchor),
               personalPairingOffer: (workspaceId) => native.personalPairingOffer(workspaceId),
               preparePersonalJoin: (offer) => native.preparePersonalJoin(offer),
               pendingPersonalJoin: (workspaceId) => native.pendingPersonalJoin(workspaceId),

@@ -566,12 +566,13 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
               return yield* host.memberJoin(parsed);
             })
           ),
-        claimMemberJoin: (id, requestId) =>
+        claimMemberJoin: (id, requestId, recoveryAnchor) =>
           run(
             Effect.gen(function* () {
               const result = yield* host.claimMember(
                 yield* retainedRequest(id, requestId),
-                requestId
+                requestId,
+                recoveryAnchor
               );
               yield* guard(id);
               return { ready: result.state === 'committed', state: result.state };

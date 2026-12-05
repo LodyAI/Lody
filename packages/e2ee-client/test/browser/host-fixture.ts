@@ -1025,28 +1025,27 @@ export async function boot(
                     },
                   ];
                 }),
-              joinSource: (_credential: Uint8Array) => ({
-                readRecords: (fromIndex: number, limit: number) =>
-                  Effect.gen(function* () {
-                    if (localStorage.getItem('synthetic-offline'))
-                      return yield* new LedgerLogError({});
-                    const historyRecords = localStorage.getItem('truncate-approval-history')
-                      ? records.slice(0, 1)
-                      : records;
-                    const slice = historyRecords.slice(fromIndex, fromIndex + limit);
-                    return {
-                      records: slice.map((r) => new Uint8Array(r)),
-                      tip: {
-                        length: historyRecords.length,
-                        head: hashRecordBytes(historyRecords.at(-1)!),
-                      },
-                      nextOffset: 'opaque/' + (fromIndex + slice.length),
-                    };
-                  }),
-                readSnapshot: () => Effect.fail(new LedgerLogError({})),
-              }),
             }
           : {}),
+        joinSource: (_credential: Uint8Array) => ({
+          readRecords: (fromIndex: number, limit: number) =>
+            Effect.gen(function* () {
+              if (localStorage.getItem('synthetic-offline')) return yield* new LedgerLogError({});
+              const historyRecords = localStorage.getItem('truncate-approval-history')
+                ? records.slice(0, 1)
+                : records;
+              const slice = historyRecords.slice(fromIndex, fromIndex + limit);
+              return {
+                records: slice.map((r) => new Uint8Array(r)),
+                tip: {
+                  length: historyRecords.length,
+                  head: hashRecordBytes(historyRecords.at(-1)!),
+                },
+                nextOffset: 'opaque/' + (fromIndex + slice.length),
+              };
+            }),
+          readSnapshot: () => Effect.fail(new LedgerLogError({})),
+        }),
         exchange: (request: PersonalExchange) =>
           Effect.gen(function* () {
             if (hang === 'exchange') return yield* hung<never>();

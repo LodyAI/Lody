@@ -23,7 +23,7 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { useStableSession } from '@/hooks/useStableSession';
 import { E2eeMemberWaitingArt } from '../e2ee/e2ee-illustrations';
 import { cloudOperations } from '@/lib/cloud-api-operations';
-import { desktopMemberJoinLink, sameMemberOffer } from '@/lib/e2ee-member-offer';
+import { desktopMemberJoinLink, parseMemberOffer, sameMemberOffer } from '@/lib/e2ee-member-offer';
 import { memberOfferWithGenesis } from '@lody/e2ee-client/member';
 import {
   attemptDesktopInviteHandoff,
@@ -127,6 +127,19 @@ const styles = stylex.create({
     lineHeight: text.footnoteLeading,
   },
   link: { color: colors.label, textDecoration: 'underline', textUnderlineOffset: '3px' },
+  anchorInput: {
+    width: '100%',
+    paddingBlock: space[2],
+    paddingInline: space[3],
+    borderRadius: radius.medium,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    backgroundColor: colors.background,
+    color: colors.label,
+    fontSize: text.footnoteSize,
+    fontFamily: 'monospace',
+  },
 });
 
 const JOIN_STEPS = ['accept', 'approval', 'key', 'open'] as const;
@@ -249,6 +262,73 @@ export function E2eeMemberJoinSurface(
     />
   );
 }
+function isSnapshotBudgetExceeded(cause: unknown): boolean {
+  const code = requestFailureCode(cause);
+  if (code === 'snapshot-budget-exceeded' || code === 'e2ee_snapshot-budget-exceeded') return true;
+  if (cause && typeof cause === 'object' && 'code' in cause) {
+    if ((cause as { code?: unknown }).code === 'snapshot-budget-exceeded') return true;
+  }
+  return cause instanceof Error && cause.message.includes('snapshot-budget-exceeded');
+}
+function parseRecoveryAnchor(
+  raw: string,
+  expected: { workspaceId: string; genesisHash: string }
+): { checkpointPosition: number; checkpointHash: string } | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 20_480) return null;
+  const pair = /^(\d+):([0-9a-f]{64})$/i.exec(trimmed);
+  if (pair) {
+    const position = Number(pair[1]);
+    if (Number.isSafeInteger(position) && position >= 0) {
+      return { checkpointPosition: position, checkpointHash: pair[2]!.toLowerCase() };
+    }
+    return null;
+  }
+  let candidateJson = trimmed;
+  const e2eeIndex = trimmed.lastIndexOf('e2ee=');
+  if (e2eeIndex >= 0) {
+    const extracted = new URLSearchParams(trimmed.slice(e2eeIndex)).get('e2ee');
+    if (extracted) candidateJson = extracted;
+  } else if (trimmed.includes('memberOffer=')) {
+    const queryIndex = trimmed.indexOf('?');
+    if (queryIndex >= 0) {
+      const extracted = new URLSearchParams(trimmed.slice(queryIndex + 1)).get('memberOffer');
+      if (extracted) candidateJson = extracted;
+    }
+  }
+  const offer = parseMemberOffer(candidateJson);
+  if (offer) {
+    if (offer.workspaceId !== expected.workspaceId || offer.genesisHash !== expected.genesisHash)
+      return null;
+    return {
+      checkpointPosition: offer.checkpointPosition,
+      checkpointHash: offer.checkpointHash,
+    };
+  }
+  try {
+    const parsed = JSON.parse(candidateJson) as Record<string, unknown>;
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      Number.isSafeInteger(parsed.checkpointPosition) &&
+      (parsed.checkpointPosition as number) >= 0 &&
+      typeof parsed.checkpointHash === 'string' &&
+      /^[0-9a-f]{64}$/.test(parsed.checkpointHash)
+    ) {
+      if (parsed.workspaceId !== undefined && parsed.workspaceId !== expected.workspaceId)
+        return null;
+      if (parsed.genesisHash !== undefined && parsed.genesisHash !== expected.genesisHash)
+        return null;
+      return {
+        checkpointPosition: parsed.checkpointPosition as number,
+        checkpointHash: parsed.checkpointHash,
+      };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
 function memberJoinFailureKey(cause: unknown) {
   if (isWasmUnavailableError(cause)) return 'e2ee.failure.wasmUnavailable.body';
   if (isLocalStorageFailure(cause)) return localStorageFailureKey('team');
@@ -316,6 +396,12 @@ function JoinSession({
   const [recovering, setRecovering] = useState(Boolean(accountId && runtime?.pendingMemberJoin));
   const [error, setError] = useState<ReturnType<typeof memberJoinFailureKey> | null>(null);
   const [checkingKey, setCheckingKey] = useState(false);
+  const [budgetExceeded, setBudgetExceeded] = useState(false);
+  const [recoveryAnchor, setRecoveryAnchor] = useState<{
+    checkpointPosition: number;
+    checkpointHash: string;
+  } | null>(null);
+  const [anchorInput, setAnchorInput] = useState('');
   const wake = useRef<((reset?: boolean) => void) | undefined>(undefined);
   // The fast claim window ended while committed: say why the member is still waiting.
   const [slowWait, setSlowWait] = useState(false);
@@ -364,7 +450,11 @@ function JoinSession({
   const requestId = request?.requestId;
   const requestTerminal = request ? ['rejected', 'cancelled'].includes(request.state) : false;
   const claimActive = Boolean(
-    requestId && runtime?.claimMemberJoin && (!ready || unconfirmed) && !requestTerminal
+    requestId &&
+    runtime?.claimMemberJoin &&
+    (!ready || unconfirmed) &&
+    !requestTerminal &&
+    !budgetExceeded
   );
   useEffect(() => {
     if (!requestId || !runtime?.claimMemberJoin || !claimActive) return undefined;
@@ -387,13 +477,18 @@ function JoinSession({
       checking = true;
       setCheckingKey(true);
       try {
-        const result = await runtime.claimMemberJoin!(offer.workspaceId, requestId);
+        const result = await runtime.claimMemberJoin!(
+          offer.workspaceId,
+          requestId,
+          recoveryAnchor ?? undefined
+        );
         if (disposed) return;
         setRequest((previous) =>
           previous?.requestId === requestId ? { ...previous, state: result.state } : previous
         );
         setReady(result.ready);
         setUnconfirmed(false);
+        setBudgetExceeded(false);
         setError(null);
         if (result.ready || ['rejected', 'cancelled'].includes(result.state)) return;
         if (result.state === 'committed') {
@@ -407,7 +502,14 @@ function JoinSession({
           }
         }
       } catch (cause) {
-        if (!disposed) setError(memberJoinFailureKey(cause));
+        if (!disposed) {
+          if (isSnapshotBudgetExceeded(cause)) {
+            setBudgetExceeded(true);
+            setError(memberJoinFailureKey(cause));
+            return;
+          }
+          setError(memberJoinFailureKey(cause));
+        }
       } finally {
         checking = false;
         if (!disposed) setCheckingKey(false);
@@ -443,7 +545,7 @@ function JoinSession({
       clearTimeout(slowTimer);
       window.removeEventListener('online', reconnect);
     };
-  }, [runtime, offer.workspaceId, requestId, claimActive]);
+  }, [runtime, offer.workspaceId, requestId, claimActive, recoveryAnchor]);
   const accept = async () => {
     if (working.current || !runtime?.prepareMemberJoin) return;
     working.current = true;
@@ -556,6 +658,43 @@ function JoinSession({
             )}
             {wasmUnavailable ? (
               <E2eeWasmUnavailableCard />
+            ) : budgetExceeded && requestId ? (
+              <div data-testid="e2ee-recovery-anchor-panel" {...stylex.props(styles.waitingPanel)}>
+                {error && (
+                  <p role="status" {...stylex.props(styles.muted)}>
+                    {t(error)}
+                  </p>
+                )}
+                <input
+                  data-testid="e2ee-recovery-anchor-input"
+                  type="text"
+                  value={anchorInput}
+                  onChange={(event) => setAnchorInput(event.target.value)}
+                  placeholder="position:checkpointHash"
+                  {...stylex.props(styles.anchorInput)}
+                />
+                <div {...stylex.props(styles.actions)}>
+                  <Button
+                    data-testid="e2ee-recovery-anchor-submit"
+                    disabled={checkingKey}
+                    onClick={() => {
+                      const parsed = parseRecoveryAnchor(anchorInput, {
+                        workspaceId: offer.workspaceId,
+                        genesisHash: offer.genesisHash,
+                      });
+                      if (!parsed) {
+                        setError('e2ee.team.retryOriginal');
+                        return;
+                      }
+                      setError(null);
+                      setRecoveryAnchor(parsed);
+                      setBudgetExceeded(false);
+                    }}
+                  >
+                    {t('e2ee.team.retry')}
+                  </Button>
+                </div>
+              </div>
             ) : message === 'e2ee.team.waitingKey' ? (
               <div {...stylex.props(styles.waitingPanel)}>
                 <h2 {...stylex.props(styles.waitingTitle)}>
