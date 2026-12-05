@@ -2031,7 +2031,6 @@ void test('5D P1-1 & P1-4: desktop runtime pins round head during management his
       const prepared = yield* bind(owner)
       yield* owner.host.open(workspaceId)
 
-      // P1-4: 129-record page must pass the page-size limit (failing only on ledger content, not invalid-input from >64 cap).
       const genesisHex = prepared.genesisRecordHex
       const largePage = {
         workspaceId,
@@ -2046,10 +2045,8 @@ void test('5D P1-1 & P1-4: desktop runtime pins round head during management his
         owner.host.ingestLedgerRecords(workspaceId, largePage)
       )
       assert.equal(Result.isFailure(largeResult), true)
-      // Must reach ledger verification (not rejected at the 64-record page-size check).
       assert.notEqual(largeResult.failure.code, 'invalid-input')
 
-      // P1-1: management history refresh rejects a continuation page whose checkpoint shifts mid-round.
       let call = 0
       const shifted = yield* Effect.result(
         owner.host.manage(workspaceId, { type: 'rotate' }, () => ({
