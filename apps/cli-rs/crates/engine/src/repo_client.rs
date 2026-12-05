@@ -113,7 +113,7 @@ impl RepoEngineClient {
             del: 0,
             items: vec![wire_item.0],
         }]);
-        let _ = self.hub.execute(ClientRequest::DocApplyPatch {
+        drop(self.hub.execute(ClientRequest::DocApplyPatch {
             namespace: workspace_id.0.clone(),
             room,
             patch: WirePatch(patch),
@@ -121,7 +121,7 @@ impl RepoEngineClient {
             precondition: None,
             root_containers: session_root_containers(),
             doc_schema: None,
-        })?;
+        })?);
         Ok(())
     }
 
@@ -174,7 +174,7 @@ impl RepoEngineClient {
             ]),
             value: wire.0,
         }]);
-        let _ = self.hub.execute(ClientRequest::DocApplyPatch {
+        drop(self.hub.execute(ClientRequest::DocApplyPatch {
             namespace: workspace_id.0.clone(),
             room,
             patch: WirePatch(patch),
@@ -182,7 +182,7 @@ impl RepoEngineClient {
             precondition: None,
             root_containers: roots,
             doc_schema: None,
-        })?;
+        })?);
         Ok(())
     }
 
@@ -309,7 +309,7 @@ impl EnginePort for RepoEngineClient {
             del: 1,
             items: Vec::new(),
         }]);
-        let _ = self.hub.execute(ClientRequest::DocApplyPatch {
+        drop(self.hub.execute(ClientRequest::DocApplyPatch {
             namespace: workspace_id.0.clone(),
             room,
             patch: WirePatch(patch),
@@ -317,7 +317,7 @@ impl EnginePort for RepoEngineClient {
             precondition: None,
             root_containers: session_root_containers(),
             doc_schema: None,
-        })?;
+        })?);
         Ok(Some(first))
     }
 
@@ -337,7 +337,7 @@ impl EnginePort for RepoEngineClient {
             ]),
             value: JsonValue::Bool(paused),
         }]);
-        let _ = self.hub.execute(ClientRequest::DocApplyPatch {
+        drop(self.hub.execute(ClientRequest::DocApplyPatch {
             namespace: workspace_id.0.clone(),
             room,
             patch: WirePatch(patch),
@@ -345,7 +345,7 @@ impl EnginePort for RepoEngineClient {
             precondition: None,
             root_containers: session_root_containers(),
             doc_schema: None,
-        })?;
+        })?);
         if let Some(mut meta) = self.read_session_meta(workspace_id, session_id)? {
             meta.queue_paused = paused;
             self.upsert_session_meta(&meta)?;

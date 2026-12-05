@@ -126,11 +126,16 @@ impl WorkspaceBundlePort for LocalWorkspaceBundleService {
             .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
         #[cfg(unix)]
         {
+            use lody_telemetry::ResultObserveExt as _;
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
+                .log_debug_if_err("workspace_bundle.chmod_tmp");
         }
         if let Err(err) = fs::rename(&tmp_path, out_path) {
-            let _ = fs::remove_file(&tmp_path);
+            lody_telemetry::ResultObserveExt::log_trace_if_err(
+                fs::remove_file(&tmp_path),
+                "workspace_bundle.remove_tmp",
+            );
             return Err(PortError::new(PortErrorKind::Unavailable, err.to_string()));
         }
 

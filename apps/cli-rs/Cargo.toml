@@ -4,6 +4,7 @@ members = [
   "bins/lody",
   "crates/arch-check",
   "crates/env",
+  "crates/telemetry",
   "crates/ports",
   "crates/kernel",
   "crates/app",
@@ -31,11 +32,13 @@ unused_must_use = "deny"
 
 [workspace.lints.clippy]
 dbg_macro = "deny"
+let_underscore_must_use = "deny"
 todo = "deny"
 unimplemented = "deny"
 
 [workspace.dependencies]
 lody-env = { path = "crates/env" }
+lody-telemetry = { path = "crates/telemetry" }
 lody-ports = { path = "crates/ports" }
 lody-kernel = { path = "crates/kernel" }
 lody-app = { path = "crates/app" }

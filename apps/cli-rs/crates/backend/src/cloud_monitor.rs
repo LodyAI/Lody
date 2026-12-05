@@ -5,6 +5,7 @@ use lody_ports::{
     ClockPort, LODY_MACHINE_MONITOR_STATE_TTL_MS, MachineMonitorObserverState,
     MachineMonitorSampler, get_machine_monitor_snapshot_key, platform_machine_monitor_sample_ms,
 };
+use lody_telemetry::{ResultObserveExt as _, monitor_span};
 use loro::LoroValue;
 use loro::awareness::EphemeralStore;
 use serde_json::Value;
@@ -154,7 +155,7 @@ impl CloudMachineMonitor {
                 let ws = workspace_id.clone();
                 let tok = token.clone();
                 let gw = gateway.clone();
-                let _ = monitor
+                monitor
                     .streams
                     .open_sse_once(&sse_url, &token, &monitor.shutdown, move |ev| {
                         let m = Arc::clone(&m);
@@ -170,7 +171,8 @@ impl CloudMachineMonitor {
                             }
                         }
                     })
-                    .await;
+                    .await
+                    .log_debug_if_err("cloud_monitor.sse_stream");
                 tokio::select! {
                     _ = monitor.shutdown.notified() => return,
                     _ = tokio::time::sleep(SSE_RECONNECT_DELAY) => {}
@@ -277,6 +279,10 @@ impl CloudMachineMonitor {
             self.mark_stopped(&workspace_id);
             return;
         };
+        let span = monitor_span("cloud_sampling_loop", &self.machine_id);
+        span.in_scope(|| {
+            lody_telemetry::tracing::debug!(workspace_id = %workspace_id, "starting cloud monitor sampling loop");
+        });
         let post_url = machine_monitor_stream_url(&gateway, &workspace_id);
         let sample_interval_ms = platform_machine_monitor_sample_ms();
         loop {
@@ -290,8 +296,21 @@ impl CloudMachineMonitor {
             {
                 let key =
                     get_machine_monitor_snapshot_key(&snapshot.machine_id, &snapshot.instance_id);
-                if let Some(bytes) = self.encode_snapshot(&workspace_id, &key, &val) {
-                    let _ = self.streams.post_raw(&post_url, &token, bytes).await;
+                if let Some(bytes) = self.encode_snapshot(&workspace_id, &key, &val)
+                    && self
+                        .streams
+                        .post_raw(&post_url, &token, bytes)
+                        .await
+                        .warn_on_err("cloud_monitor.post_snapshot")
+                        .is_some()
+                {
+                    lody_telemetry::emit_parity_event(
+                        &lody_telemetry::ParityTraceEvent::MonitorSnapshotPublished {
+                            workspace_id: workspace_id.clone(),
+                            machine_id: self.machine_id.clone(),
+                            source: "cloud".to_string(),
+                        },
+                    );
                 }
             }
             let deadline = self.clock.now_monotonic_ms().add_ms(sample_interval_ms);

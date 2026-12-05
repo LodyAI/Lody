@@ -12,6 +12,7 @@ ed25519-dalek.workspace = true
 flock-rs.workspace = true
 hex.workspace = true
 lody-ports.workspace = true
+lody-telemetry.workspace = true
 loro.workspace = true
 loro-json-patch.workspace = true
 loro-repo-crypto.workspace = true

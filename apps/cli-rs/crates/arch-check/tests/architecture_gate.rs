@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 const MAX_LINES_PER_FILE: usize = 3000;
 const MAX_PRODUCTION_SYSTEM_TIME_NOW: usize = 2;
 const MAX_PRODUCTION_INSTANT_NOW: usize = 2;
-const MAX_PRODUCTION_LET_UNDERSCORE: usize = 355;
+const MAX_PRODUCTION_LET_UNDERSCORE: usize = 0;
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -269,7 +269,39 @@ fn side_effect_and_swallow_ratchet_never_regresses() {
         "Instant::now ratchet exceeded: {instant_now} > {MAX_PRODUCTION_INSTANT_NOW}"
     );
     assert!(
-        let_underscore <= MAX_PRODUCTION_LET_UNDERSCORE,
+        let_underscore == MAX_PRODUCTION_LET_UNDERSCORE,
         "let _ = swallow ratchet exceeded: {let_underscore} > {MAX_PRODUCTION_LET_UNDERSCORE}"
+    );
+}
+
+#[test]
+fn tracing_subscriber_initialization_is_isolated_to_telemetry_crate() {
+    let root = workspace_root();
+    let mut violations = Vec::new();
+    let forbidden = ["tracing_subscriber", "set_global_default", ".try_init("];
+
+    for (crate_name, file) in production_src_files(&root) {
+        if crate_name == "telemetry" {
+            continue;
+        }
+        let content = fs::read_to_string(&file).expect("read rs file");
+        let prod = strip_cfg_test_tail(&content);
+        for (idx, line) in prod.lines().enumerate() {
+            for pat in forbidden {
+                if line.contains(pat) {
+                    violations.push(format!(
+                        "tracing subscriber init pattern '{pat}' outside crates/telemetry in {}:{}",
+                        file.display(),
+                        idx + 1
+                    ));
+                }
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Observability isolation violations:\n{}",
+        violations.join("\n")
     );
 }

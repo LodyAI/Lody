@@ -805,7 +805,10 @@ impl InboxStorePort for SqliteStore {
         tx.commit().map_err(map_sql_err)?;
         let auto_db = self.layout.automation_workspace_db(&workspace_id.0);
         if auto_db.exists() {
-            let _ = fs::remove_file(auto_db);
+            lody_telemetry::ResultObserveExt::log_warn_if_err(
+                fs::remove_file(auto_db),
+                "sqlite.remove_automation_db",
+            );
         }
         Ok(())
     }

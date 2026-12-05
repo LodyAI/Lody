@@ -212,11 +212,13 @@ pub async fn poll_github_targets(
                 "updatedAt": pr_snap.updated_at_ms,
             }
         });
-        let _ =
+        lody_telemetry::ResultObserveExt::log_warn_if_err(
             runtime
                 .deps
                 .automation_store
-                .write_source_checkpoint(&auto_scope, &pr_cp_id, &pr_cp);
+                .write_source_checkpoint(&auto_scope, &pr_cp_id, &pr_cp),
+            "pr_poller.write_pr_checkpoint",
+        );
 
         if pr_snap.state == "open" && !pr_snap.merged && !pr_snap.head_sha.is_empty() {
             let client = std::sync::Arc::clone(&runtime.deps.github_poller);
@@ -245,10 +247,13 @@ pub async fn poll_github_targets(
                         "runs": wf_snap.runs,
                     }
                 });
-                let _ = runtime.deps.automation_store.write_source_checkpoint(
-                    &auto_scope,
-                    &wf_cp_id,
-                    &wf_cp,
+                lody_telemetry::ResultObserveExt::log_warn_if_err(
+                    runtime.deps.automation_store.write_source_checkpoint(
+                        &auto_scope,
+                        &wf_cp_id,
+                        &wf_cp,
+                    ),
+                    "pr_poller.write_workflow_checkpoint",
                 );
             }
         }

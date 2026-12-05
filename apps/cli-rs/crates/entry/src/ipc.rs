@@ -18,6 +18,7 @@ use lody_app::{
     PortErrorKind, PortResult, RemoteSyncBridge, RemoteSyncContext, SessionId, TurnId,
     TurnTerminalOutcome, UserId, VerifiedPrincipal, WorkspaceId,
 };
+use lody_telemetry::{ParityTraceEvent, ResultObserveExt as _, emit_parity_event, ipc_span};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -223,7 +224,7 @@ pub(crate) fn send_ndjson_response_frame(
         "response": resp,
     })) {
         line.push('\n');
-        let _ = tx.send(Ok(line));
+        tx.send(Ok(line)).log_trace_if_err("ipc.ndjson_frame_send");
     }
 }
 
@@ -778,7 +779,7 @@ async fn handle_session_control(
                         Ok(outcome) => {
                             let val = format_acp_binary_install_response(&machine_id, &outcome);
                             send_ndjson_response_frame(&tx, &val);
-                            let _ = tx.send(Ok("{\"kind\":\"complete\"}\n".to_string()));
+                            tx.send(Ok("{\"kind\":\"complete\"}\n".to_string())).log_trace_if_err("ipc.ndjson_complete_send");
                         }
                         Err(err) => {
                             let val = json!({
@@ -789,7 +790,7 @@ async fn handle_session_control(
                                 "error": err.to_string(),
                             });
                             send_ndjson_response_frame(&tx, &val);
-                            let _ = tx.send(Ok("{\"kind\":\"complete\"}\n".to_string()));
+                            tx.send(Ok("{\"kind\":\"complete\"}\n".to_string())).log_trace_if_err("ipc.ndjson_complete_send");
                         }
                     }
                 });
@@ -905,7 +906,7 @@ async fn handle_session_control(
                         }),
                     };
                     send_ndjson_response_frame(&tx, &final_val);
-                    let _ = tx.send(Ok("{\"kind\":\"complete\"}\n".to_string()));
+                    tx.send(Ok("{\"kind\":\"complete\"}\n".to_string())).log_trace_if_err("ipc.ndjson_complete_send");
                 });
                 (
                     StatusCode::OK,
@@ -1123,7 +1124,7 @@ async fn handle_session_control(
                         }),
                     };
                     send_ndjson_response_frame(&tx, &final_val);
-                    let _ = tx.send(Ok("{\"kind\":\"complete\"}\n".to_string()));
+                    tx.send(Ok("{\"kind\":\"complete\"}\n".to_string())).log_trace_if_err("ipc.ndjson_complete_send");
                 });
                 (
                     StatusCode::OK,
@@ -1453,15 +1454,15 @@ pub async fn serve_local_daemon_with_remote_sync(
 
     let (probe_path, control_path) = resolve_socket_paths(data_dir)
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
-    let _ = fs::remove_file(&probe_path);
-    let _ = fs::remove_file(&control_path);
+    fs::remove_file(&probe_path).log_trace_if_err("ipc.rm_probe");
+    fs::remove_file(&control_path).log_trace_if_err("ipc.rm_control");
 
     let probe_listener = UnixListener::bind(&probe_path)
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
     let control_listener = UnixListener::bind(&control_path)
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
-    let _ = fs::set_permissions(&probe_path, fs::Permissions::from_mode(0o600));
-    let _ = fs::set_permissions(&control_path, fs::Permissions::from_mode(0o600));
+    fs::set_permissions(&probe_path, fs::Permissions::from_mode(0o600)).log_debug_if_err("ipc.chmod_probe");
+    fs::set_permissions(&control_path, fs::Permissions::from_mode(0o600)).log_debug_if_err("ipc.chmod_control");
 
     let shutdown = Arc::new(Notify::new());
     let token = service.ids().next_secret_hex();
@@ -1630,9 +1631,16 @@ pub async fn serve_local_daemon_with_remote_sync(
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
     fs::write(&tmp_file, raw_meta)
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
-    let _ = fs::set_permissions(&tmp_file, fs::Permissions::from_mode(0o600));
+    fs::set_permissions(&tmp_file, fs::Permissions::from_mode(0o600)).log_debug_if_err("ipc.chmod_meta");
     fs::rename(&tmp_file, &run_file)
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+    ipc_span("daemon_started", &machine_id).in_scope(|| {
+        emit_parity_event(&ParityTraceEvent::DaemonStarted {
+            machine_id: machine_id.clone(),
+            version: version.to_string(),
+            pid: my_pid,
+        });
+    });
 
     let mcp_dispatcher = Arc::new(crate::mcp_http::McpDispatcher::new(
         Arc::clone(&service),
@@ -1713,28 +1721,37 @@ pub async fn serve_local_daemon_with_remote_sync(
             control_shutdown.notified().await;
         });
 
-    let _ = tokio::join!(probe_srv, control_srv, term_task);
+    let (probe_res, control_res, term_res) = tokio::join!(probe_srv, control_srv, term_task);
+    probe_res.log_warn_if_err("ipc.probe_serve");
+    control_res.log_warn_if_err("ipc.control_serve");
+    term_res.log_warn_if_err("ipc.terminal_task_join");
     if let Some(rh) = remote_handle {
         rh.shutdown();
     }
     if let Some(task) = dp_task {
-        let _ = task.await;
+        task.await.log_warn_if_err("ipc.data_plane_task_join");
     }
     if let Some(task) = mcp_task {
-        let _ = task.await;
+        task.await.log_warn_if_err("ipc.mcp_task_join");
     }
 
     let svc_for_drain = Arc::clone(&shared.service);
-    let _ = tokio::task::spawn_blocking(move || svc_for_drain.drain_for_shutdown()).await;
+    tokio::task::spawn_blocking(move || svc_for_drain.drain_for_shutdown())
+        .await
+        .log_warn_if_err("ipc.drain_shutdown_join");
 
     if DaemonRunMetadata::read(data_dir).is_some_and(|m| m.pid == my_pid) {
-        let _ = fs::remove_file(&run_file);
-        let _ = fs::remove_file(&probe_path);
-        let _ = fs::remove_file(&control_path);
+        fs::remove_file(&run_file).log_trace_if_err("ipc.rm_run_file");
+        fs::remove_file(&probe_path).log_trace_if_err("ipc.rm_probe_file");
+        fs::remove_file(&control_path).log_trace_if_err("ipc.rm_control_file");
         if let Some(p) = dp_path {
-            let _ = fs::remove_file(&p);
+            fs::remove_file(&p).log_trace_if_err("ipc.rm_dp_file");
         }
     }
+    emit_parity_event(&ParityTraceEvent::DaemonStopped {
+        machine_id: shared.machine_id.clone(),
+        pid: my_pid,
+    });
     Ok(())
 }
 
@@ -1890,7 +1907,7 @@ pub fn send_unix_http_with_headers(
             reader.read_exact(&mut buf)?;
             acc.extend_from_slice(&buf);
             let mut crlf = [0u8; 2];
-            let _ = reader.read_exact(&mut crlf);
+            reader.read_exact(&mut crlf).log_trace_if_err("ipc.chunked_crlf");
         }
         acc
     } else if let Some(n) = content_len {

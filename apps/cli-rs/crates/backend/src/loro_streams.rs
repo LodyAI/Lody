@@ -249,7 +249,10 @@ impl StreamsHttpClient {
                 )
             })?;
         if resp.status() == StatusCode::NOT_FOUND {
-            let _ = self.ensure_stream(stream_url, token).await;
+            lody_telemetry::ResultObserveExt::log_debug_if_err(
+                self.ensure_stream(stream_url, token).await,
+                "loro_streams.ensure_stream_on_404",
+            );
             return Ok(BootstrapResult {
                 items: Vec::new(),
                 next_offset: "00000000000000000000".to_string(),

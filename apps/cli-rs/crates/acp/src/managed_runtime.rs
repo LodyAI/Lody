@@ -626,29 +626,33 @@ fn compute_percent(downloaded: u64, total: u64) -> Option<u8> {
 fn mark_executable(path: &Path) {
     #[cfg(unix)]
     {
+        use lody_telemetry::ResultObserveExt as _;
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+            .log_debug_if_err("managed_runtime.chmod_executable");
     }
     #[cfg(not(unix))]
     {
-        let _ = path;
+        drop(path);
     }
 }
 
 fn publish_bin_symlink(install_root: &Path, runtime_name: &str, cmd_path: &Path) {
     #[cfg(unix)]
     {
+        use lody_telemetry::ResultObserveExt as _;
         let bin_dir = install_root.join("bin");
         if fs::create_dir_all(&bin_dir).is_err() {
             return;
         }
         let link = bin_dir.join(sanitize_segment(runtime_name));
-        let _ = fs::remove_file(&link);
-        let _ = std::os::unix::fs::symlink(cmd_path, &link);
+        fs::remove_file(&link).log_trace_if_err("managed_runtime.remove_old_symlink");
+        std::os::unix::fs::symlink(cmd_path, &link)
+            .log_warn_if_err("managed_runtime.create_bin_symlink");
     }
     #[cfg(not(unix))]
     {
-        let _ = (install_root, runtime_name, cmd_path);
+        drop((install_root, runtime_name, cmd_path));
     }
 }
 
@@ -975,7 +979,10 @@ fn finalize_install_from_archive(
     let (actual_sha, actual_size) = sha256_file_hex_and_size(archive_path)?;
     if actual_size != archive.size {
         if remove_archive_on_success {
-            let _ = fs::remove_file(archive_path);
+            lody_telemetry::ResultObserveExt::log_trace_if_err(
+                fs::remove_file(archive_path),
+                "managed_runtime.remove_archive",
+            );
         }
         return Err(PortError::new(
             PortErrorKind::Conflict,
@@ -987,7 +994,10 @@ fn finalize_install_from_archive(
     }
     if !actual_sha.eq_ignore_ascii_case(&archive.sha256) {
         if remove_archive_on_success {
-            let _ = fs::remove_file(archive_path);
+            lody_telemetry::ResultObserveExt::log_trace_if_err(
+                fs::remove_file(archive_path),
+                "managed_runtime.remove_archive",
+            );
         }
         return Err(PortError::new(
             PortErrorKind::Conflict,
@@ -1106,7 +1116,10 @@ fn finalize_install_from_archive(
         publish_bin_symlink(install_root, archive.runtime_name, &final_cmd);
     }
     if remove_archive_on_success {
-        let _ = fs::remove_file(archive_path);
+        lody_telemetry::ResultObserveExt::log_trace_if_err(
+            fs::remove_file(archive_path),
+            "managed_runtime.remove_archive_done",
+        );
     }
 
     let cmd_str = final_cmd.to_string_lossy().into_owned();
@@ -1229,7 +1242,10 @@ pub(crate) fn install_acp_binary_deduped(
         let (tx, rx) = std::sync::mpsc::channel::<AcpBinaryProgress>();
         let listener: Arc<dyn Fn(AcpBinaryProgress) + Send + Sync> =
             Arc::new(move |ev: AcpBinaryProgress| {
-                let _ = tx.send(ev);
+                lody_telemetry::ResultObserveExt::log_trace_if_err(
+                    tx.send(ev),
+                    "managed_runtime.progress_send",
+                );
             });
         {
             let mut st = slot.0.lock().expect("slot lock");
@@ -1257,10 +1273,11 @@ pub(crate) fn install_acp_binary_deduped(
                 }
                 return outcome;
             }
-            let _ = slot
-                .1
-                .wait_timeout(st, Duration::from_millis(100))
-                .expect("slot condvar");
+            drop(
+                slot.1
+                    .wait_timeout(st, Duration::from_millis(100))
+                    .expect("slot condvar"),
+            );
         }
     }
 

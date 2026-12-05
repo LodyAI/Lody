@@ -403,7 +403,7 @@ fn maybe_dispatch_when_idle(state: &mut SessionState, actions: &mut Vec<KernelAc
         state
             .durable_user_turn_ids
             .insert(goal_turn.turn_id.clone());
-        let _ = state.inbox.admit(goal_turn, state.workspace_encrypted);
+        state.inbox.admit(goal_turn, state.workspace_encrypted);
         if let Some(claimed) = state.inbox.claim_next_for_execution(
             &state.default_requester_user_id,
             &state.default_adapter_id,
@@ -799,7 +799,7 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
             match &mut state.phase {
                 SessionPhase::Running(running) => {
                     if invocation.mcp_selection_digest != running.invocation.mcp_selection_digest {
-                        let _ = state.inbox.admit(invocation, state.workspace_encrypted);
+                        state.inbox.admit(invocation, state.workspace_encrypted);
                         return (state, actions);
                     }
                     if !matches!(running.steer_flight, SteerFlightState::None) {
@@ -850,7 +850,7 @@ pub fn step(mut state: SessionState, event: KernelEvent) -> (SessionState, Vec<K
                         running.invocation = replacement;
                     }
                     SteerOutcome::NotApplied => {
-                        let _ = state.inbox.admit(replacement, state.workspace_encrypted);
+                        state.inbox.admit(replacement, state.workspace_encrypted);
                     }
                     SteerOutcome::Unknown => {
                         state.inbox.mark_uncertain_and_retire(&replacement.turn_id);

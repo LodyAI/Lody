@@ -40,6 +40,7 @@ use lody_kernel::{
     ChildRejectReason, FrozenTurnInvocation, SessionPhase, TurnSourceKind,
     next_supervisor_wake_deadline_ms,
 };
+use lody_telemetry::ResultObserveExt as _;
 use lody_ports::{
     AcpAuthenticateAction, AcpAuthenticateOutcome, AcpAuthenticateRequest,
     AcpAuthenticationProgress, AcpBinaryProgress, AcpCapabilityRefreshOutcome,
@@ -500,7 +501,7 @@ impl DaemonRuntime {
     fn wake_workspace_supervisor(&self, workspace_id: &WorkspaceId) {
         if let Ok(mode) = self.resolve_workspace_mode(workspace_id) {
             let mut guard = self.workspaces.write().expect("workspaces lock");
-            let _ = guard.get_or_insert_mount(workspace_id, mode);
+            drop(guard.get_or_insert_mount(workspace_id, mode));
         }
         self.ensure_workspace_supervisor(workspace_id);
         let wake_opt = self
@@ -525,7 +526,7 @@ impl DaemonRuntime {
     )> {
         if let Ok(mode) = self.resolve_workspace_mode(workspace_id) {
             let mut guard = self.workspaces.write().expect("workspaces lock");
-            let _ = guard.get_or_insert_mount(workspace_id, mode);
+            drop(guard.get_or_insert_mount(workspace_id, mode));
         }
         self.workspaces
             .read()
@@ -597,9 +598,12 @@ impl DaemonRuntime {
             } => {
                 let drained = sessions.len();
                 supervisor.managed_runs.stop_all();
-                let _ = supervisor.shutdown_tx.send(true);
+                supervisor
+                    .shutdown_tx
+                    .send(true)
+                    .log_trace_if_err("runtime.supervisor_shutdown_send");
                 if let Some(task) = supervisor.task {
-                    let _ = task.await;
+                    task.await.log_debug_if_err("runtime.supervisor_join");
                 }
                 for sid in &session_ids {
                     self.deps.pty.close_session_terminals(sid);
@@ -844,7 +848,7 @@ impl DaemonRuntime {
                 | VerifiedPrincipal::AgentSession { .. }
                 | VerifiedPrincipal::EncryptedMember { .. }
         );
-        let _ = self.deps.inbox.admit_turn(&AdmittedTurnInput {
+        self.deps.inbox.admit_turn(&AdmittedTurnInput {
             workspace_id: workspace_id.clone(),
             session_id: session_id.clone(),
             turn_id: turn_id.clone(),
@@ -895,35 +899,38 @@ impl DaemonRuntime {
                     if meta.base_branch.is_none() {
                         meta.base_branch = explicit_base_branch.clone();
                     }
-                    let _ = self.deps.engine.upsert_session_meta(&meta);
+                    self.deps
+                        .engine
+                        .upsert_session_meta(&meta)
+                        .log_warn_if_err("runtime.upsert_session_meta");
                 }
                 Ok(None) => {
                     let root_sid = parent_delegation
                         .as_ref()
                         .map(|p| p.parent_session_id.clone())
                         .unwrap_or_else(|| session_id.clone());
-                    let _ =
-                        self.deps
-                            .engine
-                            .upsert_session_meta(&lody_ports::SessionMetaSnapshot {
-                                workspace_id: workspace_id.clone(),
-                                session_id: session_id.clone(),
-                                root_session_id: root_sid,
-                                owner_user_id: requester.clone(),
-                                owner_machine_id: self.deps.machine_id.clone(),
-                                deleted: false,
-                                local_project_id: local_project_id.clone(),
-                                base_branch: explicit_base_branch.clone(),
-                                title: None,
-                                status: lody_ports::SessionRunStatus::Running,
-                                queue_paused: false,
-                                queued_count: 0,
-                                agent_config_id: None,
-                                agent_config_fingerprint: None,
-                                latest_user_msg_id: Some(turn_id.clone()),
-                                last_handled_user_msg_id: None,
-                                linked_pull_requests: Vec::new(),
-                            });
+                    self.deps
+                        .engine
+                        .upsert_session_meta(&lody_ports::SessionMetaSnapshot {
+                            workspace_id: workspace_id.clone(),
+                            session_id: session_id.clone(),
+                            root_session_id: root_sid,
+                            owner_user_id: requester.clone(),
+                            owner_machine_id: self.deps.machine_id.clone(),
+                            deleted: false,
+                            local_project_id: local_project_id.clone(),
+                            base_branch: explicit_base_branch.clone(),
+                            title: None,
+                            status: lody_ports::SessionRunStatus::Running,
+                            queue_paused: false,
+                            queued_count: 0,
+                            agent_config_id: None,
+                            agent_config_fingerprint: None,
+                            latest_user_msg_id: Some(turn_id.clone()),
+                            last_handled_user_msg_id: None,
+                            linked_pull_requests: Vec::new(),
+                        })
+                        .log_warn_if_err("runtime.upsert_initial_session_meta");
                 }
                 Err(_) => {}
             }
@@ -1306,9 +1313,9 @@ impl DaemonRuntime {
                 session_id,
                 pause_inbox,
             } => {
-                let _ = self.resolve_session_dispatch_requester(caller).await?;
+                drop(self.resolve_session_dispatch_requester(caller).await?);
                 if let Some(runner) = &self.loro_runner {
-                    let _ = runner.cancel_session(&workspace_id, &session_id.0);
+                    runner.cancel_session(&workspace_id, &session_id.0);
                 }
                 if let Some(handle) = self.session_handle(&workspace_id, &session_id) {
                     handle.cancel(pause_inbox).await?;
@@ -1318,10 +1325,10 @@ impl DaemonRuntime {
                         .set_inbox_paused(&workspace_id, &session_id, pause_inbox)?;
                 }
                 if pause_inbox && self.deps.engine.is_connected() {
-                    let _ =
-                        self.deps
-                            .engine
-                            .set_message_queue_paused(&workspace_id, &session_id, true);
+                    self.deps
+                        .engine
+                        .set_message_queue_paused(&workspace_id, &session_id, true)
+                        .log_warn_if_err("runtime.pause_mq_on_cancel");
                 }
                 Ok(AppResponse::SessionCancelled { session_id })
             }
@@ -1332,7 +1339,7 @@ impl DaemonRuntime {
             } => {
                 let request_id = decision.request_id.clone();
                 if let Some(runner) = &self.loro_runner {
-                    let _ = runner.reply_permission(&workspace_id, &session_id.0, &decision);
+                    runner.reply_permission(&workspace_id, &session_id.0, &decision);
                 }
                 if let Some(handle) = self.session_handle(&workspace_id, &session_id) {
                     handle.reply_permission(decision).await?;
@@ -1433,7 +1440,10 @@ impl DaemonRuntime {
                         .read_session_meta(&workspace_id, &session_id)
                 {
                     meta.status = lody_ports::SessionRunStatus::Archived;
-                    let _ = self.deps.engine.upsert_session_meta(&meta);
+                    self.deps
+                        .engine
+                        .upsert_session_meta(&meta)
+                        .log_warn_if_err("runtime.upsert_archived_session_meta");
                 }
                 Ok(AppResponse::SessionArchived { session_id })
             }
@@ -1608,7 +1618,7 @@ impl DaemonRuntime {
                             "AUTOMATION_EXEC_WORKSPACE_UNAVAILABLE",
                         )
                     })?;
-                let _ = resolve_contained_workdir(&root, run_spec.cwd.as_deref())?;
+                drop(resolve_contained_workdir(&root, run_spec.cwd.as_deref())?);
                 let scope = AutomationWorkspaceScope {
                     machine_id: self.deps.machine_id.clone(),
                     workspace_id: workspace_id.clone(),
@@ -1679,10 +1689,11 @@ impl DaemonRuntime {
                         &principal_uid,
                     )
                     .await?;
-                    let _ = self
-                        .deps
-                        .automation_store
-                        .cancel_item(&scope, &wait.id, now_ms)?;
+                    drop(
+                        self.deps
+                            .automation_store
+                            .cancel_item(&scope, &wait.id, now_ms)?,
+                    );
                     if wait.run.is_some()
                         && let Some((runs, _, _)) = self.managed_runs_for_workspace(&workspace_id)
                     {
@@ -2122,9 +2133,11 @@ impl DaemonRuntime {
             .drain_all();
         for sup in supervisors {
             sup.managed_runs.stop_all();
-            let _ = sup.shutdown_tx.send(true);
+            sup.shutdown_tx
+                .send(true)
+                .log_trace_if_err("runtime.shutdown_supervisor_send");
             if let Some(task) = sup.task {
-                let _ = task.await;
+                task.await.log_debug_if_err("runtime.shutdown_supervisor_join");
             }
         }
         for handle in handles {
@@ -2562,34 +2575,37 @@ impl DaemonRuntime {
                     &outcome,
                     self.deps.clock.now_epoch_ms().as_u64(),
                 );
-                let _ = dp.write_acp_capabilities(
+                dp.write_acp_capabilities(
                     &request.workspace_id,
                     &self.deps.machine_id.0,
                     &request.config_id,
                     &entry,
-                );
+                )
+                .log_warn_if_err("runtime.write_acp_capabilities");
                 if !outcome.observed_model_config_options.is_empty() {
                     let per_model: BTreeMap<String, Value> = outcome
                         .observed_model_config_options
                         .iter()
                         .map(|(m, opts)| (m.clone(), json!(opts)))
                         .collect();
-                    let _ = dp.write_acp_model_config_options(
+                    dp.write_acp_model_config_options(
                         &request.workspace_id,
                         &self.deps.machine_id.0,
                         &request.config_id,
                         &outcome.source_version,
                         &per_model,
-                    );
+                    )
+                    .log_warn_if_err("runtime.write_acp_model_config_options");
                 }
             } else if outcome.auth_required && !outcome.auth_methods.is_empty() {
                 let methods = Value::Array(normalize_auth_methods_json(&outcome.auth_methods));
-                let _ = dp.write_acp_auth_methods(
+                dp.write_acp_auth_methods(
                     &request.workspace_id,
                     &self.deps.machine_id.0,
                     &request.config_id,
                     &methods,
-                );
+                )
+                .log_warn_if_err("runtime.write_acp_auth_methods");
             }
         }
         Ok(outcome)

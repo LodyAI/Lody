@@ -700,6 +700,7 @@ pub fn graceful_shutdown_child(child: &mut Child, stdin: Option<ChildStdin>, gra
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    use lody_telemetry::ResultObserveExt as _;
+    child.kill().log_trace_if_err("acp.graceful_shutdown_kill");
+    child.wait().log_trace_if_err("acp.graceful_shutdown_wait");
 }

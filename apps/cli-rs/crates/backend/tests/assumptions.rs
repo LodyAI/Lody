@@ -116,7 +116,7 @@ async fn http_control_plane_discovers_profile_persists_atomically_and_maps_auth_
         .with_state(state);
 
     let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        drop(axum::serve(listener, app).await);
     });
 
     let origin_for_blocking = origin.clone();

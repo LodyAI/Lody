@@ -2,12 +2,19 @@ use fd_lock::RwLock;
 use lody_ports::{
     ClockPort, PortError, PortErrorKind, PortResult, StorageLeaseMode, StorageLeasePort,
 };
+use lody_telemetry::ResultObserveExt as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+
+fn join_lock_holder(handle: JoinHandle<()>) {
+    if handle.join().is_err() {
+        lody_telemetry::tracing::warn!(op = "lease.holder_join", "fd lock holder thread panicked");
+    }
+}
 
 struct HeldFdLock {
     release_tx: Option<mpsc::Sender<()>>,
@@ -34,7 +41,9 @@ impl HeldFdLock {
             {
                 Ok(f) => f,
                 Err(e) => {
-                    let _ = ready_tx.send(Err(e.to_string()));
+                    ready_tx
+                        .send(Err(e.to_string()))
+                        .log_trace_if_err("lease.ready_open_err_send");
                     return;
                 }
             };
@@ -42,14 +51,18 @@ impl HeldFdLock {
             match lock.try_write() {
                 Ok(_guard) => {
                     if ready_tx.send(Ok(true)).is_ok() {
-                        let _ = release_rx.recv();
+                        release_rx.recv().log_trace_if_err("lease.release_recv");
                     }
                 }
                 Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                    let _ = ready_tx.send(Ok(false));
+                    ready_tx
+                        .send(Ok(false))
+                        .log_trace_if_err("lease.ready_would_block_send");
                 }
                 Err(err) => {
-                    let _ = ready_tx.send(Err(err.to_string()));
+                    ready_tx
+                        .send(Err(err.to_string()))
+                        .log_trace_if_err("lease.ready_lock_err_send");
                 }
             }
         });
@@ -60,15 +73,15 @@ impl HeldFdLock {
                 holder_thread: Some(handle),
             })),
             Ok(Ok(false)) => {
-                let _ = handle.join();
+                join_lock_holder(handle);
                 Ok(None)
             }
             Ok(Err(msg)) => {
-                let _ = handle.join();
+                join_lock_holder(handle);
                 Err(PortError::new(PortErrorKind::Unavailable, msg))
             }
             Err(e) => {
-                let _ = handle.join();
+                join_lock_holder(handle);
                 Err(PortError::new(PortErrorKind::Internal, e.to_string()))
             }
         }
@@ -91,9 +104,9 @@ impl HeldFdLock {
 
 impl Drop for HeldFdLock {
     fn drop(&mut self) {
-        let _ = self.release_tx.take();
+        drop(self.release_tx.take());
         if let Some(handle) = self.holder_thread.take() {
-            let _ = handle.join();
+            join_lock_holder(handle);
         }
     }
 }
@@ -130,11 +143,13 @@ impl FileStorageLease {
                     ));
                 };
 
-                let _ = fs::write(&yield_signal_path, std::process::id().to_string());
+                fs::write(&yield_signal_path, std::process::id().to_string())
+                    .log_debug_if_err("lease.write_yield_signal");
 
                 loop {
                     if let Some(storage_guard) = HeldFdLock::try_acquire(&storage_lock_path)? {
-                        let _ = fs::remove_file(&yield_signal_path);
+                        fs::remove_file(&yield_signal_path)
+                            .log_trace_if_err("lease.remove_yield_signal");
                         return Ok(Self {
                             mode,
                             yield_signal_path,
@@ -143,7 +158,8 @@ impl FileStorageLease {
                         });
                     }
                     if clock.now_monotonic_ms() >= deadline {
-                        let _ = fs::remove_file(&yield_signal_path);
+                        fs::remove_file(&yield_signal_path)
+                            .log_trace_if_err("lease.remove_yield_signal_timeout");
                         return Err(PortError::new(
                             PortErrorKind::Timeout,
                             "timed out waiting for storage-only holder to yield storage lease",

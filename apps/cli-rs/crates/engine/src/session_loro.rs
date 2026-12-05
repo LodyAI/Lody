@@ -111,15 +111,16 @@ fn commit_session_doc_delta(
     if delta.is_empty() {
         return Ok(());
     }
-    let _ = hub
-        .engine()
-        .execute(ClientRequest::LoroImportRaw {
-            namespace: workspace_id.0.clone(),
-            room: room.clone(),
-            bytes_b64: STANDARD.encode(delta),
-            writer: None,
-        })
-        .map_err(map_v2_err)?;
+    drop(
+        hub.engine()
+            .execute(ClientRequest::LoroImportRaw {
+                namespace: workspace_id.0.clone(),
+                room: room.clone(),
+                bytes_b64: STANDARD.encode(delta),
+                writer: None,
+            })
+            .map_err(map_v2_err)?,
+    );
     Ok(())
 }
 
@@ -474,13 +475,13 @@ pub(crate) fn roost_append_raw_entry(
         .filter(|s| !s.is_empty())
         .map(|s| STANDARD.encode(s.as_bytes()));
     let content = json!({ "rawEntry": entry });
-    let _ = hub.execute(ClientRequest::RoostCreateTurn {
+    drop(hub.execute(ClientRequest::RoostCreateTurn {
         namespace: workspace_id.0.clone(),
         room,
         writer_seed_b64: seed,
         create_key_b64: create_key,
         content: value_to_wire(&content)?,
-    })?;
+    })?);
     Ok(())
 }
 
@@ -671,7 +672,10 @@ pub(crate) fn update_loro_session_meta_fields(
     let room_id = format!("session-{session_id}");
     for (k, v) in fields {
         if v.is_null() {
-            let _ = hub.flock_delete(workspace_id, &meta_room, &["m", &room_id, k]);
+            lody_telemetry::ResultObserveExt::log_debug_if_err(
+                hub.flock_delete(workspace_id, &meta_room, &["m", &room_id, k]),
+                "engine.session_meta_delete_field",
+            );
         } else {
             hub.flock_put(workspace_id, &meta_room, &["m", &room_id, k], v)?;
         }
@@ -728,8 +732,10 @@ pub(crate) fn mutate_loro_session_doc(
                     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
                 map.insert("finished", false)
                     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                let _ = map.insert_container("items", LoroList::new());
-                let _ = map.insert_container("fileDiff", LoroList::new());
+                map.insert_container("items", LoroList::new())
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                map.insert_container("fileDiff", LoroList::new())
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
                 if let Some(mi) = model_info {
                     map.insert("modelInfo", json_to_loro_value(mi))
                         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
@@ -889,9 +895,11 @@ pub(crate) fn mutate_loro_session_doc(
                     map.insert("inputConfig", json_to_loro_value(cfg))
                         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
                 }
-                let _ = map.insert_container("fileDiff", LoroList::new());
+                map.insert_container("fileDiff", LoroList::new())
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
                 append_streaming_text_item(&map, "text", task)?;
-                let _ = mq.delete(idx, 1);
+                mq.delete(idx, 1)
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
                 returned_id = Some(turn_id);
             }
         }
@@ -917,22 +925,31 @@ pub(crate) fn drain_machine_flock_session_commands(
         if key.len() == 3 && !key[2].trim().is_empty() {
             let sid = key[2].clone();
             let room_id = format!("session-{sid}");
-            let _ = hub.flock_put(
-                workspace_id,
-                &meta_room,
-                &["m", &room_id, "isArchived"],
-                &json!(true),
+            lody_telemetry::ResultObserveExt::log_warn_if_err(
+                hub.flock_put(
+                    workspace_id,
+                    &meta_room,
+                    &["m", &room_id, "isArchived"],
+                    &json!(true),
+                ),
+                "engine.archive_session_mark_archived",
             );
-            let _ = hub.flock_put(
-                workspace_id,
-                &meta_room,
-                &["m", &room_id, "status"],
-                &json!({ "type": "idle" }),
+            lody_telemetry::ResultObserveExt::log_warn_if_err(
+                hub.flock_put(
+                    workspace_id,
+                    &meta_room,
+                    &["m", &room_id, "status"],
+                    &json!({ "type": "idle" }),
+                ),
+                "engine.archive_session_mark_idle",
             );
-            let _ = hub.flock_delete(
-                workspace_id,
-                &machine_flock,
-                &["cmd", "archiveSession", &sid],
+            lody_telemetry::ResultObserveExt::log_warn_if_err(
+                hub.flock_delete(
+                    workspace_id,
+                    &machine_flock,
+                    &["cmd", "archiveSession", &sid],
+                ),
+                "engine.archive_session_clear_cmd",
             );
             commands.push(MachineFlockSessionCommand::Archive { session_id: sid });
         }
@@ -944,11 +961,17 @@ pub(crate) fn drain_machine_flock_session_commands(
         if key.len() == 3 && !key[2].trim().is_empty() {
             let sid = key[2].clone();
             let room_id = format!("session-{sid}");
-            let _ = hub.flock_delete(workspace_id, &meta_room, &["e", &room_id]);
-            let _ = hub.flock_delete(
-                workspace_id,
-                &machine_flock,
-                &["cmd", "deleteSession", &sid],
+            lody_telemetry::ResultObserveExt::log_warn_if_err(
+                hub.flock_delete(workspace_id, &meta_room, &["e", &room_id]),
+                "engine.delete_session_meta",
+            );
+            lody_telemetry::ResultObserveExt::log_warn_if_err(
+                hub.flock_delete(
+                    workspace_id,
+                    &machine_flock,
+                    &["cmd", "deleteSession", &sid],
+                ),
+                "engine.delete_session_clear_cmd",
             );
             commands.push(MachineFlockSessionCommand::Delete { session_id: sid });
         }

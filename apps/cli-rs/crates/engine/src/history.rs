@@ -217,7 +217,7 @@ impl HistoryPort for RoostHistoryStore {
             .get(&key)
             .cloned();
         if tracked.is_none() {
-            let _ = self.read_and_hydrate(workspace_id, session_id)?;
+            drop(self.read_and_hydrate(workspace_id, session_id)?);
             tracked = self
                 .turn_index
                 .read()

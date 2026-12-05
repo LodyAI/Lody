@@ -4,6 +4,9 @@ use lody_app::{
     IdGeneratorPort, LocalMachineRegistration, MachineMonitorSampler, PortError, PortErrorKind,
     PortResult, RemoteCatalogBootstrap, SequentialIdGenerator, VirtualClock, WorkspaceId,
 };
+use lody_telemetry::{
+    ParityTraceEvent, ResultObserveExt as _, data_plane_span, emit_parity_event,
+};
 use serde_json::{Map, Value, json};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
@@ -223,6 +226,8 @@ impl DataPlaneHub {
         let Some(reg) = self.registration_for_workspace(workspace_id) else {
             return;
         };
+        let reg_mid = reg.machine_id.clone();
+        let reg_name = reg.machine_name.clone();
         let sync_port = Arc::clone(&self.sync_port);
         let ws = WorkspaceId(workspace_id.to_string());
         let ok = tokio::task::spawn_blocking(move || sync_port.register_local_machine(&ws, &reg))
@@ -234,6 +239,13 @@ impl DataPlaneHub {
                 .lock()
                 .expect("dp reg lock")
                 .insert(workspace_id.to_string());
+            data_plane_span("register_local_machine", workspace_id, "meta").in_scope(|| {
+                emit_parity_event(&ParityTraceEvent::MachineRegistered {
+                    workspace_id: workspace_id.to_string(),
+                    machine_id: reg_mid,
+                    machine_name: reg_name,
+                });
+            });
         }
     }
 
@@ -256,6 +268,11 @@ impl DataPlaneHub {
                     "dataBase64": data_b64,
                 }),
             );
+            emit_parity_event(&ParityTraceEvent::PresencePublished {
+                workspace_id: workspace_id.to_string(),
+                machine_id: cfg.registration.machine_id.clone(),
+                online: true,
+            });
         }
     }
 
@@ -488,7 +505,8 @@ impl DataPlaneHub {
     fn broadcast_raw(&self, line: &str) {
         let conns = self.connections.lock().expect("dp conn lock");
         for tx in conns.values() {
-            let _ = tx.send(line.to_string());
+            tx.send(line.to_string())
+                .log_trace_if_err("data_plane.broadcast_line");
         }
     }
 }
@@ -666,8 +684,9 @@ pub(crate) fn write_remote_workspace_catalog(
     if let Ok(raw_cat) = serde_json::to_vec_pretty(&catalog)
         && fs::write(&tmp_catalog, raw_cat).is_ok()
     {
-        let _ = fs::set_permissions(&tmp_catalog, fs::Permissions::from_mode(0o600));
-        let _ = fs::rename(&tmp_catalog, catalog_path);
+        fs::set_permissions(&tmp_catalog, fs::Permissions::from_mode(0o600))
+            .log_debug_if_err("data_plane.chmod_catalog_tmp");
+        fs::rename(&tmp_catalog, catalog_path).log_warn_if_err("data_plane.rename_catalog");
     }
 }
 
@@ -703,8 +722,10 @@ pub(crate) fn ensure_local_identity_and_catalog(
             if let Ok(raw_id) = serde_json::to_vec_pretty(&doc)
                 && fs::write(&tmp_id, raw_id).is_ok()
             {
-                let _ = fs::set_permissions(&tmp_id, fs::Permissions::from_mode(0o600));
-                let _ = fs::rename(&tmp_id, &identity_path);
+                fs::set_permissions(&tmp_id, fs::Permissions::from_mode(0o600))
+                    .log_debug_if_err("data_plane.chmod_identity_tmp");
+                fs::rename(&tmp_id, &identity_path)
+                    .log_warn_if_err("data_plane.rename_identity");
             }
             derived_user_id.to_string()
         });
@@ -742,8 +763,10 @@ pub(crate) fn ensure_local_identity_and_catalog(
         if let Ok(raw_cat) = serde_json::to_vec_pretty(&default_catalog)
             && fs::write(&tmp_catalog, raw_cat).is_ok()
         {
-            let _ = fs::set_permissions(&tmp_catalog, fs::Permissions::from_mode(0o600));
-            let _ = fs::rename(&tmp_catalog, catalog_path);
+            fs::set_permissions(&tmp_catalog, fs::Permissions::from_mode(0o600))
+                .log_debug_if_err("data_plane.chmod_default_catalog");
+            fs::rename(&tmp_catalog, catalog_path)
+                .log_warn_if_err("data_plane.rename_default_catalog");
         }
     }
     uid
@@ -838,7 +861,7 @@ fn encode_delta_payloads(
 fn send_json(tx: &mpsc::UnboundedSender<String>, value: &Value) {
     if let Ok(mut line) = serde_json::to_string(value) {
         line.push('\n');
-        let _ = tx.send(line);
+        tx.send(line).log_trace_if_err("data_plane.send_json");
     }
 }
 
@@ -1389,10 +1412,11 @@ pub async fn start_local_loro_data_plane_server_with_broadcaster(
 
     let socket_path = resolve_data_plane_socket_path(data_dir, namespace)
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
-    let _ = fs::remove_file(&socket_path);
+    fs::remove_file(&socket_path).log_trace_if_err("data_plane.rm_stale_socket");
     let listener = UnixListener::bind(&socket_path)
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
-    let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600));
+    fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))
+        .log_debug_if_err("data_plane.chmod_socket");
 
     let defer_initial_reg = local_machine
         .as_ref()
@@ -1520,13 +1544,17 @@ pub async fn start_local_loro_data_plane_server_with_broadcaster(
 
                         hub.unregister_connection(conn_id);
                         drop(tx);
-                        let _ = writer_task.await;
+                        writer_task
+                            .await
+                            .log_debug_if_err("data_plane.writer_task_join");
                     });
                 }
             }
         }
-        let _ = heartbeat_task.await;
-        let _ = fs::remove_file(&sock_for_cleanup);
+        heartbeat_task
+            .await
+            .log_debug_if_err("data_plane.heartbeat_task_join");
+        fs::remove_file(&sock_for_cleanup).log_trace_if_err("data_plane.rm_socket_on_shutdown");
     });
 
     Ok((socket_path, broadcaster, handle))

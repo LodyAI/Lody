@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 hex.workspace = true
 lody-ports.workspace = true
+lody-telemetry.workspace = true
 portable-pty.workspace = true
 reqwest.workspace = true
 serde.workspace = true

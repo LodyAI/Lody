@@ -1,4 +1,4 @@
-#![allow(clippy::disallowed_methods)]
+#![allow(clippy::disallowed_methods, clippy::let_underscore_must_use)]
 
 use lody_entry::{
     DaemonRunMetadata, find_peer_uid_in_proc_net_tcp, resolve_terminal_socket_path, send_unix_http,

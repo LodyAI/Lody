@@ -8,6 +8,7 @@ use lody_ports::{
     AutomationWaitCompletion, AutomationWaitRecord, AutomationWaitState, AutomationWorkspaceScope,
     PortError, PortErrorKind, PortResult, SessionId, TurnId, UserId,
 };
+use lody_telemetry::ResultObserveExt as _;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -184,7 +185,8 @@ fn ensure_private_dir(dir: &Path) -> PortResult<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .log_debug_if_err("automation_db.chmod_dir");
     }
     Ok(())
 }
@@ -193,7 +195,8 @@ fn restrict_private_file(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .log_debug_if_err("automation_db.chmod_file");
     }
 }
 
@@ -2114,10 +2117,10 @@ impl AutomationStorePort for SqliteAutomationStore {
         let db_path = self.layout.automation_workspace_db(&storage_key);
         for suffix in ["", "-wal", "-shm"] {
             let target = PathBuf::from(format!("{}{suffix}", db_path.display()));
-            let _ = fs::remove_file(target);
+            fs::remove_file(target).log_trace_if_err("automation_db.remove_file");
         }
         let logs_dir = self.workspace_run_logs_dir(scope);
-        let _ = fs::remove_dir_all(logs_dir);
+        fs::remove_dir_all(logs_dir).log_trace_if_err("automation_db.remove_logs_dir");
         Ok(())
     }
 }

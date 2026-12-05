@@ -13,6 +13,7 @@ clap.workspace = true
 futures-core.workspace = true
 hex.workspace = true
 lody-app.workspace = true
+lody-telemetry.workspace = true
 loro.workspace = true
 serde.workspace = true
 serde_json.workspace = true

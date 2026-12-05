@@ -210,17 +210,19 @@ impl WorktreePort for GitWorktreeManager {
     }
 
     fn release_worktree(&self, lease: &WorktreeLease) -> PortResult<()> {
+        use lody_telemetry::ResultObserveExt as _;
         if !lease.worktree_path.exists() || is_worktree_dirty(&lease.worktree_path) {
             return Ok(());
         }
         let wt_str = lease.worktree_path.to_string_lossy();
-        let _ = Command::new("git")
+        Command::new("git")
             .args(["worktree", "remove", "--force", wt_str.as_ref()])
             .current_dir(&lease.worktree_path)
             .stdin(Stdio::null())
-            .output();
+            .output()
+            .log_debug_if_err("worktree.git_remove");
         if lease.worktree_path.exists() {
-            let _ = fs::remove_dir_all(&lease.worktree_path);
+            fs::remove_dir_all(&lease.worktree_path).log_warn_if_err("worktree.remove_dir_all");
         }
         Ok(())
     }

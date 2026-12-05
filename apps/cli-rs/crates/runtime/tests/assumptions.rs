@@ -605,11 +605,11 @@ async fn control_cancel_preempts_backlog_coalesces_writes_and_isolates_sibling_f
 
     let writes_before_stream = history.upsert_calls.load(Ordering::SeqCst);
     for i in 0..300 {
-        let _ = handle.try_send_event(KernelEvent::AgentOutputChunk {
+        drop(handle.try_send_event(KernelEvent::AgentOutputChunk {
             generation: Generation(1),
             text: format!("c{i};"),
             observed_at_ms: 1000,
-        });
+        }));
     }
 
     runtime

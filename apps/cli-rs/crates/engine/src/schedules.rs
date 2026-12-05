@@ -65,7 +65,7 @@ impl EngineScheduleRepo {
             path: JsonPath::from(vec![PathSeg::Key("definition".to_string())]),
             value: wire.0,
         }]);
-        let _ = self.hub.execute(ClientRequest::DocApplyPatch {
+        drop(self.hub.execute(ClientRequest::DocApplyPatch {
             namespace: record.workspace_id.0.clone(),
             room: doc_room,
             patch: WirePatch(patch),
@@ -73,7 +73,7 @@ impl EngineScheduleRepo {
             precondition: None,
             root_containers: roots,
             doc_schema: None,
-        })?;
+        })?);
         Ok(())
     }
 
@@ -226,7 +226,7 @@ impl ScheduleRepoPort for EngineScheduleRepo {
         let schedule_id = validate_schedule_identifier("scheduleId", schedule_id)?;
         let request_id = validate_schedule_identifier("requestId", request_id)?;
         if let Some(ref title) = patch.title {
-            let _ = validate_schedule_title(title)?;
+            drop(validate_schedule_title(title)?);
         }
         if let Some(ref prompt) = patch.prompt_text {
             validate_schedule_prompt(prompt)?;
@@ -307,7 +307,7 @@ impl ScheduleRepoPort for EngineScheduleRepo {
         request_id: &str,
     ) -> PortResult<bool> {
         let schedule_id = validate_schedule_identifier("scheduleId", schedule_id)?;
-        let _ = validate_schedule_identifier("requestId", request_id)?;
+        drop(validate_schedule_identifier("requestId", request_id)?);
         let Some(mut record) = self.get_schedule(workspace_id, &schedule_id)? else {
             return Err(PortError::new(
                 PortErrorKind::NotFound,

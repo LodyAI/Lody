@@ -84,7 +84,7 @@ fn ensure_managed_binary_for_launch(
             let bg_agent = agent_type.to_string();
             std::thread::spawn(move || {
                 let noop = |_p: AcpBinaryProgress| {};
-                let _ = install_acp_binary_deduped(
+                let outcome = install_acp_binary_deduped(
                     &bg_reg,
                     &bg_source,
                     &bg_root,
@@ -92,6 +92,14 @@ fn ensure_managed_binary_for_launch(
                     &bg_agent,
                     &noop,
                 );
+                if !outcome.success {
+                    lody_telemetry::tracing::warn!(
+                        op = "acp.bg_binary_refresh",
+                        agent_type = %bg_agent,
+                        error = ?outcome.error,
+                        "background ACP binary refresh failed"
+                    );
+                }
             });
         }
         return Ok((cmd, st.version));

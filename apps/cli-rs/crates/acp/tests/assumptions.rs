@@ -1,3 +1,5 @@
+#![allow(clippy::let_underscore_must_use)]
+
 use lody_acp::{ManagedArtifactInstaller, PortablePtyManager, StdioAcpLauncher};
 use lody_ports::{
     AcpAuthenticateAction, AcpAuthenticateRequest, AcpAuthenticationProgress, AcpBinaryProgress,

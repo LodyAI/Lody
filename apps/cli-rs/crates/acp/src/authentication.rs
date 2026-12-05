@@ -63,7 +63,7 @@ impl ActiveAuthHandle {
             self.interaction_cv.notify_all();
         }
         let mut stdin_guard = self.stdin.lock().expect("auth stdin lock");
-        let _ = stdin_guard.take();
+        drop(stdin_guard.take());
     }
 
     fn submit_code(&self, code: &str) -> bool {
@@ -622,18 +622,22 @@ fn run_builtin_cli_auth(
     let t_out = stdout.map(|out| {
         let tx = line_tx.clone();
         std::thread::spawn(move || {
+            use lody_telemetry::ResultObserveExt as _;
             let reader = BufReader::new(out);
             for line in reader.lines().map_while(Result::ok) {
-                let _ = tx.send(("stdout".to_string(), line));
+                tx.send(("stdout".to_string(), line))
+                    .log_trace_if_err("acp_auth.stdout_line_send");
             }
         })
     });
     let t_err = stderr.map(|err| {
         let tx = line_tx.clone();
         std::thread::spawn(move || {
+            use lody_telemetry::ResultObserveExt as _;
             let reader = BufReader::new(err);
             for line in reader.lines().map_while(Result::ok) {
-                let _ = tx.send(("stderr".to_string(), line));
+                tx.send(("stderr".to_string(), line))
+                    .log_trace_if_err("acp_auth.stderr_line_send");
             }
         })
     });
@@ -705,13 +709,17 @@ fn run_builtin_cli_auth(
         }
     }
 
-    if let Some(t) = t_out {
-        let _ = t.join();
+    if let Some(t) = t_out
+        && t.join().is_err()
+    {
+        lody_telemetry::tracing::warn!(op = "acp_auth.stdout_join", "auth stdout reader panicked");
     }
-    if let Some(t) = t_err {
-        let _ = t.join();
+    if let Some(t) = t_err
+        && t.join().is_err()
+    {
+        lody_telemetry::tracing::warn!(op = "acp_auth.stderr_join", "auth stderr reader panicked");
     }
-    let _ = handle.stdin.lock().expect("auth stdin lock").take();
+    drop(handle.stdin.lock().expect("auth stdin lock").take());
     let status = child
         .wait()
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
@@ -913,9 +921,12 @@ fn run_protocol_auth(
         if mode == "url" {
             let url = params.get("url").and_then(Value::as_str).unwrap_or("");
             if !is_allowed_auth_url(url) {
-                let _ = write_jsonrpc_line(
-                    &mut stdin,
-                    &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": { "action": "decline" } }),
+                lody_telemetry::ResultObserveExt::log_warn_if_err(
+                    write_jsonrpc_line(
+                        &mut stdin,
+                        &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": { "action": "decline" } }),
+                    ),
+                    "acp_auth.write_url_decline",
                 );
                 return;
             }
@@ -934,9 +945,12 @@ fn run_protocol_auth(
                 InteractionReply::Cancel => json!({ "action": "cancel" }),
                 InteractionReply::Decline => json!({ "action": "decline" }),
             };
-            let _ = write_jsonrpc_line(
-                &mut stdin,
-                &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": reply }),
+            lody_telemetry::ResultObserveExt::log_warn_if_err(
+                write_jsonrpc_line(
+                    &mut stdin,
+                    &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": reply }),
+                ),
+                "acp_auth.write_url_reply",
             );
             return;
         }
@@ -962,9 +976,12 @@ fn run_protocol_auth(
             InteractionReply::Cancel => json!({ "action": "cancel" }),
             InteractionReply::Decline => json!({ "action": "decline" }),
         };
-        let _ = write_jsonrpc_line(
-            &mut stdin,
-            &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": reply }),
+        lody_telemetry::ResultObserveExt::log_warn_if_err(
+            write_jsonrpc_line(
+                &mut stdin,
+                &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": reply }),
+            ),
+            "acp_auth.write_form_reply",
         );
     });
 

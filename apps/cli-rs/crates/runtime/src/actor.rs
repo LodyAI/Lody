@@ -14,6 +14,10 @@ use lody_ports::{
     McpServerTransport, PermissionDecision, PortError, PortErrorKind, PortResult, SessionId,
     SteerVerdict, SubmissionStage, TurnId, TurnTerminalOutcome, UserId, WorkspaceId, WorktreeLease,
 };
+use lody_telemetry::{
+    ParityTraceEvent, ResultObserveExt as _, ResultOpaqueObserveExt as _, emit_parity_event,
+    session_turn_span,
+};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -133,7 +137,7 @@ impl SessionHandle {
             })
             .await
             .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor closed"))?;
-        let _ = rx.await;
+        rx.await.log_trace_if_err("actor.cancel_reply");
         Ok(())
     }
 
@@ -146,7 +150,7 @@ impl SessionHandle {
             })
             .await
             .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor closed"))?;
-        let _ = rx.await;
+        rx.await.log_trace_if_err("actor.reply_permission_ack");
         Ok(())
     }
 
@@ -249,7 +253,7 @@ impl SessionHandle {
             .await
             .is_ok()
         {
-            let _ = rx.await;
+            rx.await.log_trace_if_err("actor.shutdown_reply");
         }
     }
 }
@@ -317,7 +321,9 @@ impl AcpEventSink for ActorAcpSink {
             }),
         };
         if let Some(ev) = mapped {
-            let _ = self.event_tx.blocking_send(ActorEvent::Kernel(ev));
+            self.event_tx
+                .blocking_send(ActorEvent::Kernel(ev))
+                .log_debug_if_err("actor.acp_event_send");
         }
     }
 }
@@ -499,11 +505,11 @@ impl SessionActor {
     async fn run(mut self) {
         let mut flush_interval = tokio::time::interval(STREAM_FLUSH_INTERVAL);
         flush_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let _ = flush_interval.tick().await;
+        flush_interval.tick().await;
 
         let mut presence_interval = tokio::time::interval(PRESENCE_RECONCILE_INTERVAL);
         presence_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let _ = presence_interval.tick().await;
+        presence_interval.tick().await;
 
         loop {
             let dirty = self.has_dirty_turn();
@@ -527,7 +533,7 @@ impl SessionActor {
                     }
                 }
                 _ = flush_interval.tick(), if dirty => {
-                    let _ = self.flush_active_turn();
+                    self.flush_active_turn();
                 }
                 _ = presence_interval.tick(), if late_timer => {
                     self.process_event_loop(KernelEvent::AdvanceClock {
@@ -538,7 +544,7 @@ impl SessionActor {
                 }
             }
         }
-        let _ = self.flush_active_turn();
+        self.flush_active_turn();
         self.cleanup_resources();
     }
 
@@ -566,7 +572,9 @@ impl SessionActor {
                 );
                 if !expected {
                     if let Ok(stale_port) = result {
-                        let _ = stale_port.terminate();
+                        stale_port
+                            .terminate()
+                            .log_debug_if_err("actor.terminate_stale_prepare");
                     }
                     return;
                 }
@@ -692,16 +700,15 @@ impl SessionActor {
         match cmd {
             ControlCommand::Cancel { pause_inbox, reply } => {
                 self.abort_pending_prepare();
-                let _ = self.deps.inbox.set_inbox_paused(
-                    &self.opts.workspace_id,
-                    &self.opts.session_id,
-                    pause_inbox,
-                );
+                self.deps
+                    .inbox
+                    .set_inbox_paused(&self.opts.workspace_id, &self.opts.session_id, pause_inbox)
+                    .log_warn_if_err("actor.set_inbox_paused");
                 self.process_event_loop(KernelEvent::CancelRequested { pause_inbox })
                     .await;
-                let _ = self.flush_active_turn();
+                self.flush_active_turn();
                 self.maybe_claim_from_durable_inbox().await;
-                let _ = reply.send(());
+                reply.send(()).log_trace_opaque("actor.cancel_reply_send");
                 false
             }
             ControlCommand::ReplyPermission { decision, reply } => {
@@ -719,19 +726,21 @@ impl SessionActor {
                         }
                     }
                 }
-                let _ = self.flush_active_turn();
+                self.flush_active_turn();
                 self.process_event_loop(KernelEvent::UserRepliedPermission {
                     request_id: decision.request_id,
                     selected_option_id: decision.selected_option_id,
                     cancelled: decision.cancelled,
                 })
                 .await;
-                let _ = reply.send(());
+                reply
+                    .send(())
+                    .log_trace_opaque("actor.permission_reply_send");
                 false
             }
             ControlCommand::Steer { invocation, reply } => {
                 let res = self.execute_steer(invocation).await;
-                let _ = reply.send(res);
+                reply.send(res).log_trace_opaque("actor.steer_reply_send");
                 false
             }
             ControlCommand::AdmitChildDelegation {
@@ -770,58 +779,76 @@ impl SessionActor {
                         _ => {}
                     }
                 }
-                let _ = reply.send(result);
+                reply
+                    .send(result)
+                    .log_trace_opaque("actor.child_delegation_reply_send");
                 false
             }
             ControlCommand::Archive { reply } => {
                 self.abort_pending_prepare();
                 self.process_event_loop(KernelEvent::CancelRequested { pause_inbox: true })
                     .await;
-                let _ = self.flush_active_turn();
+                self.flush_active_turn();
                 self.cleanup_resources();
                 if let Some((spec, native_sid)) = self.last_acp_archive_target.take() {
                     let deps_for_arch = Arc::clone(&self.deps);
-                    let _ = tokio::task::spawn_blocking(move || {
+                    if let Some(res) = tokio::task::spawn_blocking(move || {
                         deps_for_arch
                             .acp
                             .set_session_archived(&spec, &native_sid, true)
                     })
-                    .await;
+                    .await
+                    .warn_on_err("actor.acp_archive_join")
+                    {
+                        res.log_debug_if_err("actor.acp_set_session_archived");
+                    }
                 }
                 let res = self.release_worktree_if_held();
-                let _ = reply.send(res);
+                reply.send(res).log_trace_opaque("actor.archive_reply_send");
                 true
             }
             ControlCommand::InspectPhase { reply } => {
-                let _ = reply.send(self.state.phase.clone());
+                reply
+                    .send(self.state.phase.clone())
+                    .log_trace_opaque("actor.inspect_phase_send");
                 false
             }
             ControlCommand::InspectStatus { now_ms, reply } => {
                 let live_out_of_turn = self.state.has_live_out_of_turn_work(now_ms);
-                let _ = reply.send((self.state.phase.clone(), live_out_of_turn));
+                reply
+                    .send((self.state.phase.clone(), live_out_of_turn))
+                    .log_trace_opaque("actor.inspect_status_send");
                 false
             }
             ControlCommand::InspectWorkdir { reply } => {
-                let _ = reply.send(self.current_workdir());
+                reply
+                    .send(self.current_workdir())
+                    .log_trace_opaque("actor.inspect_workdir_send");
                 false
             }
             ControlCommand::InspectDrivingUser { reply } => {
                 let uid = (!self.state.default_requester_user_id.is_empty())
                     .then(|| UserId(self.state.default_requester_user_id.clone()));
-                let _ = reply.send(uid);
+                reply
+                    .send(uid)
+                    .log_trace_opaque("actor.inspect_driving_user_send");
                 false
             }
             ControlCommand::InspectInboxPaused { reply } => {
-                let _ = reply.send(self.state.inbox.paused);
+                reply
+                    .send(self.state.inbox.paused)
+                    .log_trace_opaque("actor.inspect_inbox_paused_send");
                 false
             }
             ControlCommand::Shutdown { reply } => {
                 self.abort_pending_prepare();
                 self.process_event_loop(KernelEvent::CancelRequested { pause_inbox: false })
                     .await;
-                let _ = self.flush_active_turn();
+                self.flush_active_turn();
                 self.cleanup_resources();
-                let _ = reply.send(());
+                reply
+                    .send(())
+                    .log_trace_opaque("actor.shutdown_reply_send");
                 true
             }
         }
@@ -894,18 +921,21 @@ impl SessionActor {
                     TurnSourceKind::HostAutomation => InboxCategory::Automation,
                     _ => InboxCategory::Human,
                 };
-                let _ = self.deps.inbox.admit_turn(&AdmittedTurnInput {
-                    workspace_id: self.opts.workspace_id.clone(),
-                    session_id: self.opts.session_id.clone(),
-                    turn_id: TurnId(invocation.turn_id.clone()),
-                    category: cat,
-                    verified_requester: UserId(invocation.requester_user_id.clone()),
-                    prompt_text: invocation.prompt_text.clone(),
-                    adapter_id: invocation.adapter_id.clone(),
-                    custom_acp: self.opts.custom_acp.clone(),
-                    signed_intent_verified: invocation.signed_intent_verified,
-                    signature_hex: None,
-                });
+                self.deps
+                    .inbox
+                    .admit_turn(&AdmittedTurnInput {
+                        workspace_id: self.opts.workspace_id.clone(),
+                        session_id: self.opts.session_id.clone(),
+                        turn_id: TurnId(invocation.turn_id.clone()),
+                        category: cat,
+                        verified_requester: UserId(invocation.requester_user_id.clone()),
+                        prompt_text: invocation.prompt_text.clone(),
+                        adapter_id: invocation.adapter_id.clone(),
+                        custom_acp: self.opts.custom_acp.clone(),
+                        signed_intent_verified: invocation.signed_intent_verified,
+                        signature_hex: None,
+                    })
+                    .log_warn_if_err("actor.admit_turn");
                 let rec = HistoryTurnRecord {
                     turn_id: TurnId(invocation.turn_id.clone()),
                     author_user_id: Some(UserId(invocation.requester_user_id.clone())),
@@ -913,11 +943,10 @@ impl SessionActor {
                     assistant_blocks: Vec::new(),
                     outcome: None,
                 };
-                let _ = self.deps.history.upsert_turn_record(
-                    &self.opts.workspace_id,
-                    &self.opts.session_id,
-                    &rec,
-                );
+                self.deps
+                    .history
+                    .upsert_turn_record(&self.opts.workspace_id, &self.opts.session_id, &rec)
+                    .log_debug_if_err("actor.upsert_turn_record");
                 self.active_turn = Some(ActiveTurnBuffer {
                     record: rec,
                     dirty: false,
@@ -960,18 +989,21 @@ impl SessionActor {
                     TurnSourceKind::HostAutomation => InboxCategory::Automation,
                     _ => InboxCategory::Human,
                 };
-                let _ = self.deps.inbox.admit_turn(&AdmittedTurnInput {
-                    workspace_id: self.opts.workspace_id.clone(),
-                    session_id: self.opts.session_id.clone(),
-                    turn_id: TurnId(invocation.turn_id.clone()),
-                    category: cat,
-                    verified_requester: UserId(invocation.requester_user_id.clone()),
-                    prompt_text: invocation.prompt_text.clone(),
-                    adapter_id: invocation.adapter_id.clone(),
-                    custom_acp: self.opts.custom_acp.clone(),
-                    signed_intent_verified: invocation.signed_intent_verified,
-                    signature_hex: None,
-                });
+                self.deps
+                    .inbox
+                    .admit_turn(&AdmittedTurnInput {
+                        workspace_id: self.opts.workspace_id.clone(),
+                        session_id: self.opts.session_id.clone(),
+                        turn_id: TurnId(invocation.turn_id.clone()),
+                        category: cat,
+                        verified_requester: UserId(invocation.requester_user_id.clone()),
+                        prompt_text: invocation.prompt_text.clone(),
+                        adapter_id: invocation.adapter_id.clone(),
+                        custom_acp: self.opts.custom_acp.clone(),
+                        signed_intent_verified: invocation.signed_intent_verified,
+                        signature_hex: None,
+                    })
+                    .log_warn_if_err("actor.admit_turn");
                 let rec = HistoryTurnRecord {
                     turn_id: TurnId(invocation.turn_id.clone()),
                     author_user_id: Some(UserId(invocation.requester_user_id.clone())),
@@ -979,11 +1011,10 @@ impl SessionActor {
                     assistant_blocks: Vec::new(),
                     outcome: None,
                 };
-                let _ = self.deps.history.upsert_turn_record(
-                    &self.opts.workspace_id,
-                    &self.opts.session_id,
-                    &rec,
-                );
+                self.deps
+                    .history
+                    .upsert_turn_record(&self.opts.workspace_id, &self.opts.session_id, &rec)
+                    .log_debug_if_err("actor.upsert_turn_record");
                 self.active_turn = Some(ActiveTurnBuffer {
                     record: rec,
                     dirty: false,
@@ -1114,16 +1145,16 @@ impl SessionActor {
                     .unwrap_or_else(|e| {
                         Err(PortError::new(PortErrorKind::Internal, e.to_string()))
                     });
-                    let _ = tx
-                        .send(ActorEvent::PrepareCompleted {
-                            generation,
-                            adapter_id,
-                            mcp_selection_digest,
-                            spawn_spec: spec,
-                            active_generation,
-                            result,
-                        })
-                        .await;
+                    tx.send(ActorEvent::PrepareCompleted {
+                        generation,
+                        adapter_id,
+                        mcp_selection_digest,
+                        spawn_spec: spec,
+                        active_generation,
+                        result,
+                    })
+                    .await
+                    .log_debug_if_err("actor.prepare_completed_send");
                 });
                 self.prepare_abort = Some(task.abort_handle());
             }
@@ -1158,7 +1189,9 @@ impl SessionActor {
                     .is_some_and(|slot| slot.instance_id == agent_instance_id)
                     && let Some(slot) = self.live_agent.take()
                 {
-                    let _ = slot.port.terminate();
+                    slot.port
+                        .terminate()
+                        .log_debug_if_err("actor.retire_agent_terminate");
                 }
             }
             KernelAction::StartAgentPrompt {
@@ -1166,12 +1199,27 @@ impl SessionActor {
                 prompt_text,
                 generation,
             } => {
-                let _ = self.deps.inbox.update_submission_stage(
-                    &self.opts.workspace_id,
-                    &self.opts.session_id,
-                    &TurnId(turn_id),
-                    SubmissionStage::Submitted,
+                let span = session_turn_span(
+                    &self.opts.workspace_id.0,
+                    &self.opts.session_id.0,
+                    &turn_id,
                 );
+                span.in_scope(|| {
+                    emit_parity_event(&ParityTraceEvent::TurnAdmitted {
+                        workspace_id: self.opts.workspace_id.0.clone(),
+                        session_id: self.opts.session_id.0.clone(),
+                        turn_id: turn_id.clone(),
+                    });
+                });
+                self.deps
+                    .inbox
+                    .update_submission_stage(
+                        &self.opts.workspace_id,
+                        &self.opts.session_id,
+                        &TurnId(turn_id),
+                        SubmissionStage::Submitted,
+                    )
+                    .log_warn_if_err("actor.mark_submitted");
                 if let Some(slot) = &self.live_agent
                     && let Err(err) = slot.port.send_prompt(&prompt_text)
                 {
@@ -1201,7 +1249,7 @@ impl SessionActor {
                     false
                 };
                 if should_flush {
-                    let _ = self.flush_active_turn();
+                    self.flush_active_turn();
                 }
             }
             KernelAction::RecordToolStatus {
@@ -1235,6 +1283,11 @@ impl SessionActor {
                 request_id,
                 tool_call_id,
             } => {
+                emit_parity_event(&ParityTraceEvent::PermissionRequested {
+                    workspace_id: self.opts.workspace_id.0.clone(),
+                    session_id: self.opts.session_id.0.clone(),
+                    request_id: request_id.clone(),
+                });
                 if let Some(buf) = &mut self.active_turn
                     && buf.record.turn_id.0 == turn_id
                 {
@@ -1247,7 +1300,7 @@ impl SessionActor {
                         });
                     buf.dirty = true;
                 }
-                let _ = self.flush_active_turn();
+                self.flush_active_turn();
             }
             KernelAction::ForwardPermissionReply {
                 request_id,
@@ -1255,18 +1308,30 @@ impl SessionActor {
                 cancelled,
                 ..
             } => {
+                emit_parity_event(&ParityTraceEvent::PermissionResolved {
+                    workspace_id: self.opts.workspace_id.0.clone(),
+                    session_id: self.opts.session_id.0.clone(),
+                    request_id: request_id.clone(),
+                    option_id: selected_option_id
+                        .clone()
+                        .unwrap_or_else(|| "cancelled".to_string()),
+                });
                 if let Some(slot) = &self.live_agent {
-                    let _ = slot.port.reply_permission(&PermissionDecision {
-                        request_id,
-                        selected_option_id,
-                        cancelled,
-                        notes: None,
-                    });
+                    slot.port
+                        .reply_permission(&PermissionDecision {
+                            request_id,
+                            selected_option_id,
+                            cancelled,
+                            notes: None,
+                        })
+                        .log_warn_if_err("actor.reply_permission");
                 }
             }
             KernelAction::InterruptAgent { .. } => {
                 if let Some(slot) = &self.live_agent {
-                    let _ = slot.port.cancel_turn();
+                    slot.port
+                        .cancel_turn()
+                        .log_debug_if_err("actor.interrupt_agent");
                 }
             }
             KernelAction::BeginSettling {
@@ -1290,8 +1355,8 @@ impl SessionActor {
                 let timeout_dur = self.opts.settling_timeout;
                 let now_ms = self.deps.clock.now_epoch_ms().as_i64();
                 let res = tokio::time::timeout(timeout_dur, async move {
-                    if let Some(dir) = workdir {
-                        let _ = tokio::task::spawn_blocking(move || {
+                    if let Some(dir) = workdir
+                        && let Some(cap_res) = tokio::task::spawn_blocking(move || {
                             deps.diff_store.capture_turn_snapshot(
                                 &workspace_id,
                                 &session_id,
@@ -1301,7 +1366,10 @@ impl SessionActor {
                                 now_ms,
                             )
                         })
-                        .await;
+                        .await
+                        .warn_on_err("actor.diff_capture_join")
+                    {
+                        cap_res.log_debug_if_err("actor.diff_capture_snapshot");
                     }
                 })
                 .await;
@@ -1318,6 +1386,12 @@ impl SessionActor {
                     | TurnTerminalReason::SilentNoOutput
                     | TurnTerminalReason::StartupInterruptedUnknown => TurnTerminalOutcome::Failed,
                 };
+                emit_parity_event(&ParityTraceEvent::TurnFinished {
+                    workspace_id: self.opts.workspace_id.0.clone(),
+                    session_id: self.opts.session_id.0.clone(),
+                    turn_id: turn_id.clone(),
+                    outcome: format!("{outcome:?}").to_ascii_lowercase(),
+                });
                 if let Some(buf) = &mut self.active_turn
                     && buf.record.turn_id.0 == turn_id
                 {
@@ -1325,12 +1399,15 @@ impl SessionActor {
                     buf.dirty = true;
                 }
                 if self.flush_active_turn() {
-                    let _ = self.deps.inbox.update_submission_stage(
-                        &self.opts.workspace_id,
-                        &self.opts.session_id,
-                        &TurnId(turn_id.clone()),
-                        SubmissionStage::Settled,
-                    );
+                    self.deps
+                        .inbox
+                        .update_submission_stage(
+                            &self.opts.workspace_id,
+                            &self.opts.session_id,
+                            &TurnId(turn_id.clone()),
+                            SubmissionStage::Settled,
+                        )
+                        .log_warn_if_err("actor.mark_settled");
                     self.notify_parent_if_delegated(outcome, &reason);
                 }
                 if let Some(wake) = &self.opts.supervisor_wake {
@@ -1399,9 +1476,10 @@ impl SessionActor {
                 succeeded,
             };
             tokio::spawn(async move {
-                let _ = parent_handle
+                parent_handle
                     .send_event(KernelEvent::EnqueueDelegationReceipt { receipt })
-                    .await;
+                    .await
+                    .log_warn_if_err("actor.send_delegation_receipt");
             });
         }
     }
@@ -1447,7 +1525,9 @@ impl SessionActor {
     fn cleanup_resources(&mut self) {
         self.abort_pending_prepare();
         if let Some(slot) = self.live_agent.take() {
-            let _ = slot.port.terminate();
+            slot.port
+                .terminate()
+                .log_debug_if_err("actor.cleanup_terminate");
         }
     }
 }

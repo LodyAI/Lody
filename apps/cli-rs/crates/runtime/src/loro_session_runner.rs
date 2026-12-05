@@ -9,6 +9,9 @@ use lody_ports::{
     McpServerTransport, PermissionDecision, ResolveLocalImageRequest, SessionAttachmentPort,
     SessionId, SessionLiveActivity, SessionLiveStatus, WorkspaceId,
 };
+use lody_telemetry::{
+    ParityTraceEvent, ResultObserveExt as _, emit_parity_event, session_turn_span,
+};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -38,7 +41,8 @@ impl RoutingAcpSink {
 impl AcpEventSink for RoutingAcpSink {
     fn on_acp_event(&self, event: AcpInboundEvent) {
         if let Some(tx) = self.target.lock().expect("routing sink lock").as_ref() {
-            let _ = tx.send(event);
+            tx.send(event)
+                .log_trace_if_err("loro_runner.acp_event_send");
         }
     }
 }
@@ -174,7 +178,7 @@ impl LoroSessionRunner {
                 guard.warm.as_ref().map(|w| Arc::clone(&w.port))
             };
             if let Some(p) = port {
-                let _ = p.cancel_turn();
+                p.cancel_turn().log_debug_if_err("loro_runner.cancel_turn");
             }
         }
         any
@@ -285,11 +289,20 @@ impl LoroSessionRunner {
             if let Some(p) = port {
                 let ok = p.reply_permission(decision).is_ok();
                 if ok {
+                    emit_parity_event(&ParityTraceEvent::PermissionResolved {
+                        workspace_id: ws.0.clone(),
+                        session_id: session_id.to_string(),
+                        request_id: decision.request_id.clone(),
+                        option_id: decision
+                            .selected_option_id
+                            .clone()
+                            .unwrap_or_else(|| "cancelled".to_string()),
+                    });
                     let mut fields = BTreeMap::new();
                     fields.insert("status".to_string(), json!({ "type": "running" }));
-                    let _ = self
-                        .data_plane
-                        .update_loro_session_meta_fields(&ws, session_id, &fields);
+                    self.data_plane
+                        .update_loro_session_meta_fields(&ws, session_id, &fields)
+                        .log_warn_if_err("loro_runner.permission_reply_update_meta");
                     self.push_presence(&ws.0, session_id, Some(json!({ "type": "running" })));
                     self.notify_room(&ws.0, DataPlaneRoom::Meta);
                     return true;
@@ -311,7 +324,9 @@ impl LoroSessionRunner {
                 guard.warm.take()
             };
             if let Some(w) = warm {
-                let _ = w.port.terminate();
+                w.port
+                    .terminate()
+                    .log_debug_if_err("loro_runner.shutdown_terminate");
             }
         }
     }
@@ -346,8 +361,13 @@ impl LoroSessionRunner {
                             guard.cancel_requested.store(true, Ordering::SeqCst);
                             guard.warm.take()
                         };
-                        if let Some(w) = warm {
-                            let _ = tokio::task::spawn_blocking(move || w.port.terminate()).await;
+                        if let Some(w) = warm
+                            && let Some(res) =
+                                tokio::task::spawn_blocking(move || w.port.terminate())
+                                    .await
+                                    .warn_on_err("loro_runner.flock_cmd_terminate_join")
+                        {
+                            res.log_debug_if_err("loro_runner.flock_cmd_terminate");
                         }
                         self.push_presence(&workspace_id.0, &sid, None);
                     }
@@ -389,9 +409,13 @@ impl LoroSessionRunner {
                                 guard.current_action = None;
                                 guard.warm.take()
                             };
-                            if let Some(w) = warm {
-                                let _ =
-                                    tokio::task::spawn_blocking(move || w.port.terminate()).await;
+                            if let Some(w) = warm
+                                && let Some(res) =
+                                    tokio::task::spawn_blocking(move || w.port.terminate())
+                                        .await
+                                        .warn_on_err("loro_runner.archived_terminate_join")
+                            {
+                                res.log_debug_if_err("loro_runner.archived_terminate");
                             }
                             self.push_presence(&workspace_id.0, &info.session_id, None);
                         }
@@ -443,7 +467,7 @@ impl LoroSessionRunner {
                                 .get("optionId")
                                 .and_then(Value::as_str)
                                 .map(ToOwned::to_owned);
-                            let _ = self.reply_permission(
+                            self.reply_permission(
                                 &workspace_id,
                                 &session_id,
                                 &PermissionDecision {
@@ -481,7 +505,7 @@ impl LoroSessionRunner {
             }
         };
         if should_cancel {
-            let _ = self.cancel_session(workspace_id, session_id);
+            self.cancel_session(workspace_id, session_id);
         }
     }
 
@@ -592,11 +616,9 @@ impl LoroSessionRunner {
         if let Some(promoted_id) = promoted {
             let mut fields = BTreeMap::new();
             fields.insert("latestUserMsgId".to_string(), json!(promoted_id));
-            let _ = self.data_plane.update_loro_session_meta_fields(
-                workspace_id,
-                session_id,
-                &fields,
-            );
+            self.data_plane
+                .update_loro_session_meta_fields(workspace_id, session_id, &fields)
+                .log_warn_if_err("loro_runner.promote_mq_update_meta");
             self.notify_room(
                 &workspace_id.0,
                 DataPlaneRoom::Doc {
@@ -770,8 +792,17 @@ impl LoroSessionRunner {
             guard.cancel_requested.store(false, Ordering::SeqCst);
         }
 
-        let _ = self
-            .mutate_doc(
+        let turn_span = session_turn_span(&workspace_id.0, session_id, &turn_id);
+        turn_span.in_scope(|| {
+            emit_parity_event(&ParityTraceEvent::TurnAdmitted {
+                workspace_id: workspace_id.0.clone(),
+                session_id: session_id.to_string(),
+                turn_id: turn_id.clone(),
+            });
+        });
+
+        drop(
+            self.mutate_doc(
                 workspace_id,
                 session_id,
                 LoroSessionDocMutation::SetUserTurnStatus {
@@ -780,7 +811,8 @@ impl LoroSessionRunner {
                     mark_read: true,
                 },
             )
-            .await;
+            .await,
+        );
         let init_status = json!({ "type": "initializing", "stage": "acp" });
         let mut start_meta = BTreeMap::new();
         start_meta.insert("status".to_string(), init_status.clone());
@@ -797,8 +829,8 @@ impl LoroSessionRunner {
                 "name": m,
             })
         });
-        let _ = self
-            .mutate_doc(
+        drop(
+            self.mutate_doc(
                 workspace_id,
                 session_id,
                 LoroSessionDocMutation::EnsureAssistantTurn {
@@ -809,7 +841,8 @@ impl LoroSessionRunner {
                     model_info,
                 },
             )
-            .await;
+            .await,
+        );
         self.notify_room(&workspace_id.0, doc_room.clone());
 
         let cfg = self.resolve_turn_config(workspace_id, meta, &turn).await;
@@ -849,25 +882,32 @@ impl LoroSessionRunner {
         let model_opt = turn.model_id.clone();
         let mode_opt = turn.mode_id.clone();
         let extra_opts = turn.config_option_values.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             if let Some(model_id) = model_opt
                 && !model_id.trim().is_empty()
             {
-                let _ = port_for_cfg.set_config_option("model", &json!(model_id));
+                port_for_cfg
+                    .set_config_option("model", &json!(model_id))
+                    .log_debug_if_err("loro_runner.set_model_option");
             }
             if let Some(mode_id) = mode_opt
                 && !mode_id.trim().is_empty()
             {
-                let _ = port_for_cfg.set_config_option("mode", &json!(mode_id));
+                port_for_cfg
+                    .set_config_option("mode", &json!(mode_id))
+                    .log_debug_if_err("loro_runner.set_mode_option");
             }
             for (k, v) in extra_opts {
                 if k == "model" || k == "mode" {
                     continue;
                 }
-                let _ = port_for_cfg.set_config_option(&k, &v);
+                port_for_cfg
+                    .set_config_option(&k, &v)
+                    .log_debug_if_err("loro_runner.set_config_option");
             }
         })
-        .await;
+        .await
+        .log_warn_if_err("loro_runner.apply_config_options_join");
 
         {
             let mut guard = slot.lock().expect("slot lock");
@@ -959,21 +999,24 @@ impl LoroSessionRunner {
                             content,
                         } => {
                             self.flush_buffers(workspace_id, session_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
-                            let _ = self.mutate_doc(
-                                workspace_id,
-                                session_id,
-                                LoroSessionDocMutation::UpsertAssistantToolCall {
-                                    assistant_id: assistant_id.clone(),
-                                    tool_call_id,
-                                    title,
-                                    status,
-                                    kind,
-                                    raw_input,
-                                    raw_output,
-                                    content,
-                                    permission_request: None,
-                                },
-                            ).await;
+                            drop(
+                                self.mutate_doc(
+                                    workspace_id,
+                                    session_id,
+                                    LoroSessionDocMutation::UpsertAssistantToolCall {
+                                        assistant_id: assistant_id.clone(),
+                                        tool_call_id,
+                                        title,
+                                        status,
+                                        kind,
+                                        raw_input,
+                                        raw_output,
+                                        content,
+                                        permission_request: None,
+                                    },
+                                )
+                                .await,
+                            );
                             self.notify_room(&workspace_id.0, doc_room.clone());
                         }
                         AcpInboundEvent::PermissionOptions {
@@ -982,6 +1025,11 @@ impl LoroSessionRunner {
                             title,
                             options,
                         } => {
+                            emit_parity_event(&ParityTraceEvent::PermissionRequested {
+                                workspace_id: workspace_id.0.clone(),
+                                session_id: session_id.to_string(),
+                                request_id: request_id.clone(),
+                            });
                             self.flush_buffers(workspace_id, session_id, &assistant_id, &mut thought_buf, &mut text_buf).await;
                             {
                                 let mut guard = slot.lock().expect("slot lock");
@@ -994,21 +1042,24 @@ impl LoroSessionRunner {
                                 "requestId": request_id,
                                 "options": options,
                             });
-                            let _ = self.mutate_doc(
-                                workspace_id,
-                                session_id,
-                                LoroSessionDocMutation::UpsertAssistantToolCall {
-                                    assistant_id: assistant_id.clone(),
-                                    tool_call_id,
-                                    title: Some(title),
-                                    status: "pending".to_string(),
-                                    kind: None,
-                                    raw_input: None,
-                                    raw_output: None,
-                                    content: None,
-                                    permission_request: Some(pr),
-                                },
-                            ).await;
+                            drop(
+                                self.mutate_doc(
+                                    workspace_id,
+                                    session_id,
+                                    LoroSessionDocMutation::UpsertAssistantToolCall {
+                                        assistant_id: assistant_id.clone(),
+                                        tool_call_id,
+                                        title: Some(title),
+                                        status: "pending".to_string(),
+                                        kind: None,
+                                        raw_input: None,
+                                        raw_output: None,
+                                        content: None,
+                                        permission_request: Some(pr),
+                                    },
+                                )
+                                .await,
+                            );
                             let perm_status = json!({ "type": "requestPermission" });
                             let mut perm_meta = BTreeMap::new();
                             perm_meta.insert("status".to_string(), perm_status.clone());
@@ -1092,8 +1143,12 @@ impl LoroSessionRunner {
             }
             guard.warm.take()
         };
-        if let Some(old) = old_warm {
-            let _ = tokio::task::spawn_blocking(move || old.port.terminate()).await;
+        if let Some(old) = old_warm
+            && let Some(res) = tokio::task::spawn_blocking(move || old.port.terminate())
+                .await
+                .warn_on_err("loro_runner.old_warm_terminate_join")
+        {
+            res.log_debug_if_err("loro_runner.old_warm_terminate");
         }
 
         let mcp_mounts = self.build_mcp_mounts(workspace_id, session_id, cwd);
@@ -1140,7 +1195,9 @@ impl LoroSessionRunner {
         let warm = slot.lock().expect("slot lock").warm.take();
         if let Some(w) = warm {
             std::thread::spawn(move || {
-                let _ = w.port.terminate();
+                w.port
+                    .terminate()
+                    .log_debug_if_err("loro_runner.drop_warm_terminate");
             });
         }
     }
@@ -1156,8 +1213,8 @@ impl LoroSessionRunner {
         let mut changed = false;
         if !thought_buf.is_empty() {
             let chunk = std::mem::take(thought_buf);
-            let _ = self
-                .mutate_doc(
+            drop(
+                self.mutate_doc(
                     workspace_id,
                     session_id,
                     LoroSessionDocMutation::AppendAssistantThought {
@@ -1165,13 +1222,14 @@ impl LoroSessionRunner {
                         text: chunk,
                     },
                 )
-                .await;
+                .await,
+            );
             changed = true;
         }
         if !text_buf.is_empty() {
             let chunk = std::mem::take(text_buf);
-            let _ = self
-                .mutate_doc(
+            drop(
+                self.mutate_doc(
                     workspace_id,
                     session_id,
                     LoroSessionDocMutation::AppendAssistantText {
@@ -1179,7 +1237,8 @@ impl LoroSessionRunner {
                         text: chunk,
                     },
                 )
-                .await;
+                .await,
+            );
             changed = true;
         }
         if changed {
@@ -1204,8 +1263,8 @@ impl LoroSessionRunner {
         slot: &Arc<Mutex<SessionSlot>>,
     ) {
         let ended_ms = self.deps.clock.now_epoch_ms().as_u64();
-        let _ = self
-            .mutate_doc(
+        drop(
+            self.mutate_doc(
                 workspace_id,
                 session_id,
                 LoroSessionDocMutation::FinishAssistantTurn {
@@ -1214,9 +1273,10 @@ impl LoroSessionRunner {
                     error_text,
                 },
             )
-            .await;
-        let _ = self
-            .mutate_doc(
+            .await,
+        );
+        drop(
+            self.mutate_doc(
                 workspace_id,
                 session_id,
                 LoroSessionDocMutation::SetUserTurnStatus {
@@ -1225,7 +1285,14 @@ impl LoroSessionRunner {
                     mark_read: true,
                 },
             )
-            .await;
+            .await,
+        );
+        emit_parity_event(&ParityTraceEvent::TurnFinished {
+            workspace_id: workspace_id.0.clone(),
+            session_id: session_id.to_string(),
+            turn_id: turn_id.to_string(),
+            outcome: user_status.to_string(),
+        });
 
         let mut end_meta = BTreeMap::new();
         end_meta.insert("status".to_string(), json!({ "type": "idle" }));
@@ -1278,10 +1345,14 @@ impl LoroSessionRunner {
         let dp = Arc::clone(&self.data_plane);
         let ws = workspace_id.clone();
         let sid = session_id.to_string();
-        let _ = tokio::task::spawn_blocking(move || {
+        if let Some(res) = tokio::task::spawn_blocking(move || {
             dp.update_loro_session_meta_fields(&ws, &sid, &fields)
         })
-        .await;
+        .await
+        .warn_on_err("loro_runner.update_meta_join")
+        {
+            res.log_warn_if_err("loro_runner.update_meta");
+        }
     }
 
     async fn build_prompt_blocks(

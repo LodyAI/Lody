@@ -26,6 +26,7 @@ lody-ports.workspace = true
 lody-runtime.workspace = true
 lody-sandbox.workspace = true
 lody-sqlite.workspace = true
+lody-telemetry.workspace = true
 lody-worktree.workspace = true
 serde_json = { workspace = true, optional = true }
 tokio.workspace = true

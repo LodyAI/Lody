@@ -150,13 +150,16 @@ fn ensure_dir_private(dir: &Path) -> PortResult<()> {
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
     #[cfg(unix)]
     {
+        use lody_telemetry::ResultObserveExt as _;
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .log_debug_if_err("attachments.chmod_dir");
     }
     Ok(())
 }
 
 fn write_file_atomic(dest: &Path, bytes: &[u8], ids: &dyn IdGeneratorPort) -> PortResult<()> {
+    use lody_telemetry::ResultObserveExt as _;
     if let Some(parent) = dest.parent() {
         ensure_dir_private(parent)?;
     }
@@ -171,10 +174,11 @@ fn write_file_atomic(dest: &Path, bytes: &[u8], ids: &dyn IdGeneratorPort) -> Po
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
+            .log_debug_if_err("attachments.chmod_tmp");
     }
     if let Err(err) = fs::rename(&tmp_path, dest) {
-        let _ = fs::remove_file(&tmp_path);
+        fs::remove_file(&tmp_path).log_trace_if_err("attachments.remove_tmp");
         return Err(PortError::new(PortErrorKind::Unavailable, err.to_string()));
     }
     Ok(())

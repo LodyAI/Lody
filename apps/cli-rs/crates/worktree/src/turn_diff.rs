@@ -9,6 +9,7 @@ use lody_ports::{
     DiffCaptureScope, DiffFileEntry, DiffStorePort, PortError, PortErrorKind, PortResult,
     SessionId, TurnDiffCompression, TurnDiffEventInput, TurnDiffSummary, TurnId, WorkspaceId,
 };
+use lody_telemetry::ResultObserveExt as _;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -833,7 +834,8 @@ impl SqliteTurnDiffStore {
             ));
         }
         let mut conn = self.conn.lock().expect("turn-diff lock");
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .log_warn_if_err("turn_diff.wal_checkpoint");
         let size_gc_triggered = self.total_storage_bytes() > self.cfg.max_storage_bytes;
 
         let mut deleted_turns = 0usize;
@@ -901,7 +903,8 @@ impl SqliteTurnDiffStore {
                 .map_err(map_sql)?;
         }
 
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .log_warn_if_err("turn_diff.wal_checkpoint");
         let after_bytes = self.total_storage_bytes();
         Ok(TurnDiffGcStats {
             deleted_turns,
@@ -1696,7 +1699,7 @@ fn collect_candidate_changed_paths(
                 paths.insert(raw_path);
             }
             if status.contains(&b'R') || status.contains(&b'C') {
-                let _ = iter.next();
+                iter.next();
             }
         }
 
@@ -1901,17 +1904,18 @@ impl DiffStorePort for LocalTurnDiffStore {
     }
 
     fn erase_workspace_diffs(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
-        let _ = self
-            .stores
-            .lock()
-            .expect("diff stores lock")
-            .remove(&workspace_id.0);
+        drop(
+            self.stores
+                .lock()
+                .expect("diff stores lock")
+                .remove(&workspace_id.0),
+        );
         let dir = self
             .data_dir
             .join("code-collab-v2")
             .join(safe_workspace_segment(&workspace_id.0));
         if dir.exists() {
-            let _ = fs::remove_dir_all(dir);
+            fs::remove_dir_all(dir).log_warn_if_err("turn_diff.erase_workspace_dir");
         }
         Ok(())
     }

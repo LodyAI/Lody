@@ -254,7 +254,7 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> io::Result<Vec<u8>> {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         if chunk_len == 0 {
             let mut trailer = String::new();
-            let _ = reader.read_line(&mut trailer);
+            drop(reader.read_line(&mut trailer));
             break;
         }
         let mut chunk = vec![0u8; chunk_len];

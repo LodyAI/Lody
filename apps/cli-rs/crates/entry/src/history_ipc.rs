@@ -293,7 +293,10 @@ pub(crate) async fn handle_session_history_subscription(
                     if let Some(sender) = guard.as_ref() {
                         send_ndjson_response_frame(sender, &frame);
                         if is_closed {
-                            let _ = sender.send(Ok("{\"kind\":\"complete\"}\n".to_string()));
+                            lody_telemetry::ResultObserveExt::log_trace_if_err(
+                                sender.send(Ok("{\"kind\":\"complete\"}\n".to_string())),
+                                "history_ipc.send_complete",
+                            );
                         }
                     }
                     if is_closed {
@@ -322,7 +325,10 @@ pub(crate) async fn handle_session_history_subscription(
                 let sub_id_shutdown = sub_id.clone();
                 tokio::spawn(async move {
                     shutdown.notified().await;
-                    let _ = rpc_shutdown.close_subscription(&sid_shutdown, &sub_id_shutdown);
+                    lody_telemetry::ResultObserveExt::log_debug_if_err(
+                        rpc_shutdown.close_subscription(&sid_shutdown, &sub_id_shutdown),
+                        "history_ipc.close_sub_on_shutdown",
+                    );
                 });
 
                 (
@@ -346,7 +352,10 @@ pub(crate) async fn handle_session_history_subscription(
                 let sub_id_close = sub_id.clone();
                 let res = tokio::task::spawn_blocking(move || {
                     rpc_open.open_subscription(&workspace_id, &session_id, &sub_id_open, sink)?;
-                    let _ = rpc_open.close_subscription(&sid_close, &sub_id_close);
+                    lody_telemetry::ResultObserveExt::log_debug_if_err(
+                        rpc_open.close_subscription(&sid_close, &sub_id_close),
+                        "history_ipc.close_sub_after_open",
+                    );
                     Ok::<(), lody_app::PortError>(())
                 })
                 .await;

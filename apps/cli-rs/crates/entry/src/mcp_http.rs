@@ -93,10 +93,13 @@ pub fn ip_to_proc_net_hexes(addr: IpAddr) -> Vec<String> {
             let octets = v6.octets();
             let mut out = String::with_capacity(32);
             for chunk in octets.as_chunks::<4>().0 {
-                let _ = write!(
-                    out,
-                    "{:02X}{:02X}{:02X}{:02X}",
-                    chunk[3], chunk[2], chunk[1], chunk[0]
+                lody_telemetry::ResultObserveExt::log_trace_if_err(
+                    write!(
+                        out,
+                        "{:02X}{:02X}{:02X}{:02X}",
+                        chunk[3], chunk[2], chunk[1], chunk[0]
+                    ),
+                    "mcp_http.format_proc_net_ipv6",
                 );
             }
             if let Some(v4) = v6.to_ipv4_mapped() {
@@ -1717,7 +1720,11 @@ async fn handle_mcp_endpoint(
         return jsonrpc_http_error(StatusCode::FORBIDDEN, -32000, "Forbidden", false);
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (peer_addr, local_addr);
+    lody_telemetry::tracing::trace!(
+        peer = %peer_addr,
+        local = %local_addr,
+        "accepted local MCP HTTP request"
+    );
 
     let Some(ctx) = parse_mcp_context_headers(&headers) else {
         return jsonrpc_http_error(
@@ -1759,7 +1766,11 @@ pub async fn start_mcp_http_server(
         .local_addr()
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
 
-    let _ = machine_id;
+    lody_telemetry::tracing::info!(
+        machine_id = machine_id,
+        port = local_addr.port(),
+        "started local MCP HTTP server"
+    );
     let token = service.ids().next_secret_hex();
     let endpoint = McpHttpEndpointConfig {
         url: format!("http://127.0.0.1:{}/mcp", local_addr.port()),
@@ -1778,11 +1789,14 @@ pub async fn start_mcp_http_server(
         .into_make_service_with_connect_info::<SocketAddr>();
 
     let task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                shutdown.notified().await;
-            })
-            .await;
+        lody_telemetry::ResultObserveExt::log_warn_if_err(
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    shutdown.notified().await;
+                })
+                .await,
+            "mcp_http.serve",
+        );
     });
 
     Ok((endpoint, task))

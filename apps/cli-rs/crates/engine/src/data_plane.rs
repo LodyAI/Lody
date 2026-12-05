@@ -225,15 +225,16 @@ impl DataPlaneSyncPort for LoroEngineHub {
         self.ensure_room(workspace_id, &key, BTreeMap::new())?;
         match (room, payload) {
             (DataPlaneRoom::Doc { .. }, DataPlaneDelta::DocUpdate { data_base64 }) => {
-                let _ = self
-                    .engine()
-                    .execute(ClientRequest::LoroImportRaw {
-                        namespace: workspace_id.0.clone(),
-                        room: key.clone(),
-                        bytes_b64: data_base64,
-                        writer: None,
-                    })
-                    .map_err(map_v2_err)?;
+                drop(
+                    self.engine()
+                        .execute(ClientRequest::LoroImportRaw {
+                            namespace: workspace_id.0.clone(),
+                            room: key.clone(),
+                            bytes_b64: data_base64,
+                            writer: None,
+                        })
+                        .map_err(map_v2_err)?,
+                );
                 let doc = self.load_doc_replica(workspace_id, &key)?;
                 Ok(Some(STANDARD.encode(doc.oplog_vv().encode())))
             }
@@ -258,17 +259,18 @@ impl DataPlaneSyncPort for LoroEngineHub {
                     let file_bytes = replica
                         .export_file_bytes()
                         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                    let _ = self
-                        .engine()
-                        .execute(ClientRequest::ImportRoomState {
-                            namespace: workspace_id.0.clone(),
-                            room: key.clone(),
-                            snapshot_b64: Some(STANDARD.encode(file_bytes)),
-                            updates_b64: Vec::new(),
-                            enqueue_outbox: true,
-                            writer: None,
-                        })
-                        .map_err(map_v2_err)?;
+                    drop(
+                        self.engine()
+                            .execute(ClientRequest::ImportRoomState {
+                                namespace: workspace_id.0.clone(),
+                                room: key.clone(),
+                                snapshot_b64: Some(STANDARD.encode(file_bytes)),
+                                updates_b64: Vec::new(),
+                                enqueue_outbox: true,
+                                writer: None,
+                            })
+                            .map_err(map_v2_err)?,
+                    );
                     let server_vv = replica.version();
                     return Ok(Some(encode_flock_vv(&server_vv)?));
                 }
@@ -333,13 +335,13 @@ impl DataPlaneSyncPort for LoroEngineHub {
             });
         }
 
-        let _ = self.execute(ClientRequest::FlockBatch {
+        drop(self.execute(ClientRequest::FlockBatch {
             namespace: workspace_id.0.clone(),
             room: meta_room,
             ops,
             precondition: None,
             writer: None,
-        })?;
+        })?);
 
         self.ensure_room(
             workspace_id,

@@ -234,11 +234,14 @@ impl LoroEngineHub {
         };
         let mode_val = serde_json::to_value(&mode)
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-        let _ = self.flock_put(
-            workspace_id,
-            &RoomKey::meta(),
-            &["workspace", "securityMode"],
-            &mode_val,
+        lody_telemetry::ResultObserveExt::log_warn_if_err(
+            self.flock_put(
+                workspace_id,
+                &RoomKey::meta(),
+                &["workspace", "securityMode"],
+                &mode_val,
+            ),
+            "engine.persist_workspace_security_mode",
         );
         Ok(signing_pubkey)
     }
@@ -300,18 +303,18 @@ impl LoroEngineHub {
         workspace_id: &WorkspaceId,
         remote: RemoteConfig,
     ) -> PortResult<()> {
-        let _ = self.execute(ClientRequest::ConfigureRemote {
+        drop(self.execute(ClientRequest::ConfigureRemote {
             namespace: workspace_id.0.clone(),
             remote,
-        })?;
+        })?);
         Ok(())
     }
 
     pub fn remove_remote(&self, workspace_id: &WorkspaceId, remote_id: &str) -> PortResult<()> {
-        let _ = self.execute(ClientRequest::RemoveRemote {
+        drop(self.execute(ClientRequest::RemoveRemote {
             namespace: workspace_id.0.clone(),
             remote_id: remote_id.to_string(),
-        })?;
+        })?);
         Ok(())
     }
 
@@ -507,7 +510,7 @@ impl LoroEngineHub {
     ) -> PortResult<()> {
         self.ensure_room(workspace_id, room, BTreeMap::new())?;
         let wire = value_to_wire(value)?;
-        let _ = self.execute(ClientRequest::FlockBatch {
+        drop(self.execute(ClientRequest::FlockBatch {
             namespace: workspace_id.0.clone(),
             room: room.clone(),
             ops: vec![FlockOp::Put {
@@ -516,7 +519,7 @@ impl LoroEngineHub {
             }],
             precondition: None,
             writer: None,
-        })?;
+        })?);
         Ok(())
     }
 
@@ -527,7 +530,7 @@ impl LoroEngineHub {
         key: &[&str],
     ) -> PortResult<()> {
         self.ensure_room(workspace_id, room, BTreeMap::new())?;
-        let _ = self.execute(ClientRequest::FlockBatch {
+        drop(self.execute(ClientRequest::FlockBatch {
             namespace: workspace_id.0.clone(),
             room: room.clone(),
             ops: vec![FlockOp::Delete {
@@ -535,7 +538,7 @@ impl LoroEngineHub {
             }],
             precondition: None,
             writer: None,
-        })?;
+        })?);
         Ok(())
     }
 
@@ -549,9 +552,12 @@ impl LoroEngineHub {
             .expect("e2ee lock")
             .remove(workspace_id);
         self.keyring.clear_namespace(&workspace_id.0);
-        let _ = self.engine.execute(ClientRequest::DropNamespace {
-            namespace: workspace_id.0.clone(),
-        });
+        lody_telemetry::ResultObserveExt::log_warn_if_err(
+            self.engine.execute(ClientRequest::DropNamespace {
+                namespace: workspace_id.0.clone(),
+            }),
+            "engine.drop_namespace",
+        );
         Ok(())
     }
 }

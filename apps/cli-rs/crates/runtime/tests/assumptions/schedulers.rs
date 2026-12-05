@@ -1380,9 +1380,11 @@ async fn encrypted_signing_gate_process_containment_real_reads_and_supervisor_de
     if let Ok(raw_pid) = std::fs::read_to_string(&leak_pid_file)
         && let Ok(bg_pid) = raw_pid.trim().parse::<u32>()
     {
-        let _ = std::process::Command::new("/bin/kill")
-            .args(["-KILL", &bg_pid.to_string()])
-            .status();
+        drop(
+            std::process::Command::new("/bin/kill")
+                .args(["-KILL", &bg_pid.to_string()])
+                .status(),
+        );
     }
 
     let child_pid_file = workdir_root.join("cancel_child.pid");

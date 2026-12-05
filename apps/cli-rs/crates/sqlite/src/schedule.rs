@@ -14,15 +14,18 @@ const SCHEDULE_LEDGER_USER_VERSION: i64 = 1;
 fn set_private_permissions(db_path: &Path) {
     #[cfg(unix)]
     {
+        use lody_telemetry::ResultObserveExt as _;
         use std::os::unix::fs::PermissionsExt;
         if let Some(parent) = db_path.parent() {
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+                .log_debug_if_err("schedule_db.chmod_dir");
         }
-        let _ = fs::set_permissions(db_path, fs::Permissions::from_mode(0o600));
+        fs::set_permissions(db_path, fs::Permissions::from_mode(0o600))
+            .log_debug_if_err("schedule_db.chmod_file");
     }
     #[cfg(not(unix))]
     {
-        let _ = db_path;
+        drop(db_path);
     }
 }
 

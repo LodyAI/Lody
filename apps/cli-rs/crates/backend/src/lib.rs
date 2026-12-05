@@ -176,7 +176,10 @@ pub fn save_backend_profile(base_data_dir: &Path, profile: &BackendProfile) -> P
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        lody_telemetry::ResultObserveExt::log_debug_if_err(
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)),
+            "backend.chmod_profile_tmp",
+        );
     }
     fs::rename(&tmp, &target)
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;

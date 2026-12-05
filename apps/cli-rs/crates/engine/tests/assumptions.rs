@@ -577,7 +577,7 @@ fn hex_encode_32(bytes: &[u8; 32]) -> String {
     let mut out = String::with_capacity(64);
     for b in bytes {
         use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
+        write!(&mut out, "{b:02x}").expect("hex write");
     }
     out
 }

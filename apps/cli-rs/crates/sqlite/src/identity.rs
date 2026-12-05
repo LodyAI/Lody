@@ -3,6 +3,7 @@ use lody_ports::{
     AnchorSyncStatus, ClockPort, MachineId, MachineIdentityPort, MachineIdentityRestoreOutcome,
     PortError, PortErrorKind, PortResult, VirtualClock, parse_machine_id,
 };
+use lody_telemetry::ResultObserveExt as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -233,7 +234,8 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .log_debug_if_err("identity.chmod_dir");
     }
     Ok(())
 }
@@ -267,7 +269,7 @@ fn write_private_file_atomic(target: &Path, content: &str) -> std::io::Result<()
 
     let rename_res = fs::rename(&temp, target);
     if rename_res.is_err() {
-        let _ = fs::remove_file(&temp);
+        fs::remove_file(&temp).log_trace_if_err("identity.remove_temp_after_rename_err");
     }
     rename_res
 }
@@ -356,7 +358,7 @@ fn create_machine_id_file_exclusive(candidate: &MachineId, data_dir: &Path) -> M
                 f.sync_all()?;
                 fs::hard_link(&temp, &target)
             })();
-            let _ = fs::remove_file(&temp);
+            fs::remove_file(&temp).log_trace_if_err("identity.remove_temp_file");
             write_res
         }
         #[cfg(not(unix))]
@@ -375,7 +377,8 @@ fn create_machine_id_file_exclusive(candidate: &MachineId, data_dir: &Path) -> M
     if let Some(existing) = read_persisted_machine_id(data_dir) {
         return existing;
     }
-    let _ = write_private_file_atomic(&target, &candidate.0);
+    write_private_file_atomic(&target, &candidate.0)
+        .log_warn_if_err("identity.write_machine_id_file");
     read_persisted_machine_id(data_dir).unwrap_or_else(|| candidate.clone())
 }
 
@@ -521,16 +524,17 @@ impl MachineIdentityPort for LocalMachineIdentityStore {
         let persisted = read_persisted_machine_id(&self.cfg.data_dir);
         if let Some(cred_id) = read_credentials_machine_id_lenient(&self.cfg.data_dir) {
             if persisted.as_ref() != Some(&cred_id) {
-                let _ = self.persist_machine_id(&cred_id, false);
+                self.persist_machine_id(&cred_id, false)
+                    .log_warn_if_err("identity.persist_cred_machine_id");
             } else if self.cfg.is_default_data_dir {
-                let _ = self.sync_anchor(&cred_id, false);
+                self.sync_anchor(&cred_id, false);
             }
             return Ok(cred_id);
         }
 
         if let Some(existing) = persisted {
             if self.cfg.is_default_data_dir {
-                let _ = self.sync_anchor(&existing, false);
+                self.sync_anchor(&existing, false);
             }
             return Ok(existing);
         }
@@ -544,7 +548,7 @@ impl MachineIdentityPort for LocalMachineIdentityStore {
 
         let created = create_machine_id_file_exclusive(&candidate, &self.cfg.data_dir);
         if self.cfg.is_default_data_dir {
-            let _ = self.sync_anchor(&created, false);
+            self.sync_anchor(&created, false);
         }
         Ok(created)
     }

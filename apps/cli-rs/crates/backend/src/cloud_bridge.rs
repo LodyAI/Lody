@@ -14,6 +14,9 @@ use lody_ports::{
     PortErrorKind, PortResult, RemoteCatalogBootstrap, RemoteSyncBridge, RemoteSyncContext,
     RemoteSyncHandle, WorkspaceId,
 };
+use lody_telemetry::{
+    ParityTraceEvent, ResultObserveExt as _, cloud_sync_span, emit_parity_event,
+};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -295,7 +298,7 @@ impl CloudCoordinator {
                 let room_cb = room.clone();
                 let entry_cb = Arc::clone(&entry);
                 let token_cb = token.clone();
-                let _ = coord
+                coord
                     .streams
                     .open_sse_once(&sse_url, &token, &coord.shutdown, move |ev| {
                         let offset_cb = Arc::clone(&offset_cb);
@@ -325,7 +328,8 @@ impl CloudCoordinator {
                             }
                         }
                     })
-                    .await;
+                    .await
+                    .log_debug_if_err("cloud_bridge.crdt_sse_stream");
                 offset = next_offset_holder.lock().expect("sse offset lock").clone();
                 tokio::select! {
                     _ = coord.shutdown.notified() => return,
@@ -393,8 +397,18 @@ impl CloudCoordinator {
             &self.presence_instance_id,
             now_ms,
         ) && let Ok(raw) = STANDARD.decode(&b64)
+            && self
+                .streams
+                .post_raw(&presence_url, token, raw)
+                .await
+                .warn_on_err("cloud_bridge.post_machine_presence")
+                .is_some()
         {
-            let _ = self.streams.post_raw(&presence_url, token, raw).await;
+            emit_parity_event(&ParityTraceEvent::PresencePublished {
+                workspace_id: workspace_id.to_string(),
+                machine_id: self.ctx.machine_id.clone(),
+                online: true,
+            });
         }
         let active_sessions: Vec<(String, Value)> = {
             let map = self
@@ -415,7 +429,10 @@ impl CloudCoordinator {
                 now_ms,
             ) && let Ok(raw) = STANDARD.decode(&b64)
             {
-                let _ = self.streams.post_raw(&presence_url, token, raw).await;
+                self.streams
+                    .post_raw(&presence_url, token, raw)
+                    .await
+                    .log_warn_if_err("cloud_bridge.post_session_presence");
             }
         }
     }
@@ -433,10 +450,11 @@ impl CloudCoordinator {
         tokio::spawn(async move {
             let sse_url = format!("{}&live=sse", presence_stream_url(&sse_gw, &sse_ws));
             loop {
-                let _ = sse_coord
+                sse_coord
                     .streams
                     .open_sse_once(&sse_url, &sse_tok, &sse_coord.shutdown, |_| async {})
-                    .await;
+                    .await
+                    .log_debug_if_err("cloud_bridge.presence_sse_stream");
                 tokio::select! {
                     _ = sse_coord.shutdown.notified() => return,
                     _ = tokio::time::sleep(SSE_RECONNECT_DELAY) => {}
@@ -460,7 +478,16 @@ impl CloudCoordinator {
     }
 
     async fn bootstrap_workspace(self: &Arc<Self>, workspace_id: &str) {
-        let _ = self.convex.fetch_server_time_ms().await;
+        let span = cloud_sync_span("bootstrap_workspace", &self.ctx.machine_id);
+        span.in_scope(|| {
+            lody_telemetry::tracing::info!(workspace_id = workspace_id, "bootstrapping cloud workspace");
+        });
+        if self.convex.fetch_server_time_ms().await.is_none() {
+            lody_telemetry::tracing::debug!(
+                op = "cloud_bridge.fetch_server_time",
+                "cloud server time probe returned none"
+            );
+        }
         let LoroStreamsAuthToken {
             token,
             gateway_base_url,
@@ -471,10 +498,16 @@ impl CloudCoordinator {
             .await
         {
             Ok(t) => t,
-            Err(_) => return,
+            Err(err) => {
+                emit_parity_event(&ParityTraceEvent::CloudStreamError {
+                    machine_id: self.ctx.machine_id.clone(),
+                    op: "fetch_loro_streams_token".to_string(),
+                    message: err.to_string(),
+                });
+                return;
+            }
         };
-        let _ = self
-            .convex
+        self.convex
             .upsert_machine_registration(
                 workspace_id,
                 &self.ctx.machine_id,
@@ -482,7 +515,8 @@ impl CloudCoordinator {
                 &self.ctx.os,
                 &self.ctx.cli_version,
             )
-            .await;
+            .await
+            .log_warn_if_err("cloud_bridge.upsert_machine_registration");
         self.workspace_auth.lock().expect("cloud auth lock").insert(
             workspace_id.to_string(),
             WorkspaceRemoteAuth {
@@ -505,10 +539,23 @@ impl CloudCoordinator {
             cli_version: self.ctx.cli_version.clone(),
             os: self.ctx.os.clone(),
         };
+        let reg_name = reg.machine_name.clone();
         let sync_port = Arc::clone(&self.ctx.sync_port);
         let ws_owned = WorkspaceId(workspace_id.to_string());
-        let _ = tokio::task::spawn_blocking(move || sync_port.register_local_machine(&ws_owned, &reg))
-            .await;
+        if let Some(res) =
+            tokio::task::spawn_blocking(move || sync_port.register_local_machine(&ws_owned, &reg))
+                .await
+                .warn_on_err("cloud_bridge.register_local_machine_join")
+            && res
+                .warn_on_err("cloud_bridge.register_local_machine")
+                .is_some()
+        {
+            emit_parity_event(&ParityTraceEvent::MachineRegistered {
+                workspace_id: workspace_id.to_string(),
+                machine_id: self.ctx.machine_id.clone(),
+                machine_name: reg_name,
+            });
+        }
 
         {
             let _guard = meta_entry.lock.lock().await;
@@ -561,9 +608,14 @@ impl CloudCoordinator {
             .iter()
             .map(|w| w.workspace_id.clone())
             .collect();
+        let workspace_count = workspace_ids.len();
         for ws_id in workspace_ids {
             self.bootstrap_workspace(&ws_id).await;
         }
+        emit_parity_event(&ParityTraceEvent::CloudStreamBootstrapped {
+            machine_id: self.ctx.machine_id.clone(),
+            workspace_count,
+        });
     }
 }
 
@@ -617,7 +669,10 @@ impl DataPlanePushSink for CloudSyncHandle {
         let url = presence_stream_url(&gateway, workspace_id);
         let streams = self.coordinator.streams.clone();
         self.rt.spawn(async move {
-            let _ = streams.post_raw(&url, &token, raw).await;
+            streams
+                .post_raw(&url, &token, raw)
+                .await
+                .log_warn_if_err("cloud_bridge.push_session_presence");
         });
     }
 }
@@ -696,9 +751,13 @@ impl RemoteSyncBridge for CloudSyncBridge {
         let boot_coord = Arc::clone(&coordinator);
         rt.spawn(async move {
             boot_coord.bootstrap_all_workspaces().await;
-            let _ = ready_tx.send(());
+            ready_tx
+                .send(())
+                .log_trace_if_err("cloud_bridge.bootstrap_ready_send");
         });
-        let _ = ready_rx.recv_timeout(Duration::from_secs(10));
+        ready_rx
+            .recv_timeout(Duration::from_secs(10))
+            .log_warn_if_err("cloud_bridge.bootstrap_ready_wait");
         Ok(Arc::new(CloudSyncHandle {
             coordinator,
             shutdown,

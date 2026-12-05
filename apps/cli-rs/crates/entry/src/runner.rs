@@ -140,8 +140,10 @@ pub fn save_runner_state(data_dir: &Path, state: &RunnerStateRecord) -> PortResu
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
     #[cfg(unix)]
     {
+        use lody_telemetry::ResultObserveExt as _;
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
+            .log_debug_if_err("runner.chmod_state_tmp");
     }
     fs::rename(&tmp, &path)
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
@@ -182,12 +184,15 @@ fn request_graceful_stop_and_confirm(
     if let Some(meta) = DaemonRunMetadata::read(data_dir)
         && let Some(token) = meta.token.as_deref()
     {
-        let _ = send_unix_http(
-            Path::new(&meta.control_socket_path),
-            "POST",
-            "/daemon-shutdown",
-            Some(token),
-            Some(&serde_json::json!({})),
+        lody_telemetry::ResultObserveExt::log_debug_if_err(
+            send_unix_http(
+                Path::new(&meta.control_socket_path),
+                "POST",
+                "/daemon-shutdown",
+                Some(token),
+                Some(&serde_json::json!({})),
+            ),
+            "runner.shutdown_request",
         );
     }
     let drain_ms = u64::try_from(drain_timeout.as_millis()).unwrap_or(u64::MAX);
@@ -198,7 +203,7 @@ fn request_graceful_stop_and_confirm(
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let _ = child.kill();
+    lody_telemetry::ResultObserveExt::log_debug_if_err(child.kill(), "runner.kill_child");
     let kill_started = clock.now_monotonic_ms();
     while clock.now_monotonic_ms().elapsed_since(kill_started) < 2_000 {
         if matches!(child.try_wait(), Ok(Some(_))) {
@@ -295,7 +300,7 @@ pub fn execute_managed_upgrade_step(
                 candidate_healthy = true;
                 *active_child = Some(cand_child);
             } else {
-                let _ = request_graceful_stop_and_confirm(
+                request_graceful_stop_and_confirm(
                     &cfg.data_dir,
                     &mut cand_child,
                     Duration::from_secs(2),
@@ -348,7 +353,7 @@ pub fn execute_managed_upgrade_step(
                 save_runner_state(&cfg.data_dir, state)?;
                 Ok(outcome)
             } else {
-                let _ = request_graceful_stop_and_confirm(
+                request_graceful_stop_and_confirm(
                     &cfg.data_dir,
                     &mut rollback_child,
                     Duration::from_secs(2),

@@ -494,14 +494,17 @@ pub(crate) fn probe_acp_capabilities(
         && let Some(acp_session_id) = session_resp.get("sessionId").and_then(Value::as_str)
     {
         let close_id = next_id;
-        let _ = write_jsonrpc_line(
-            &mut stdin,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": close_id,
-                "method": "session/close",
-                "params": { "sessionId": acp_session_id },
-            }),
+        lody_telemetry::ResultObserveExt::log_debug_if_err(
+            write_jsonrpc_line(
+                &mut stdin,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": close_id,
+                    "method": "session/close",
+                    "params": { "sessionId": acp_session_id },
+                }),
+            ),
+            "acp.capabilities_probe_close_session",
         );
     }
 

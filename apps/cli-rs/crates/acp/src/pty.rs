@@ -143,19 +143,21 @@ fn broadcast_event(sinks: &[Arc<dyn TerminalEventSink>], event: TerminalOutbound
 }
 
 fn terminate_entry(mut entry: TerminalEntry) {
-    let _ = entry.writer.take();
-    let _ = entry.killer.kill();
+    use lody_telemetry::ResultObserveExt as _;
+    drop(entry.writer.take());
+    entry.killer.kill().log_trace_if_err("pty.terminate_kill");
     #[cfg(unix)]
     if let Some(pid) = entry.pid
         && pid > 0
     {
         let neg_pgid = format!("-{pid}");
-        let _ = std::process::Command::new("kill")
+        std::process::Command::new("kill")
             .args(["-HUP", &neg_pgid])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status();
+            .status()
+            .log_trace_if_err("pty.terminate_hup_pgid");
     }
 }
 
@@ -280,9 +282,10 @@ impl PtyPort for PortablePtyManager {
                 .get(&spec.session_id.0)
                 .map_or(0, BTreeSet::len);
             if current_count >= TERMINAL_MAX_PER_SESSION {
+                use lody_telemetry::ResultObserveExt as _;
                 drop(writer);
-                let _ = child.kill();
-                let _ = child.wait();
+                child.kill().log_trace_if_err("pty.limit_exceeded_kill");
+                child.wait().log_trace_if_err("pty.limit_exceeded_wait");
                 return Err(PortError::new(
                     PortErrorKind::Conflict,
                     format!("terminal_limit_exceeded:{}", spec.session_id.0),
@@ -422,12 +425,15 @@ impl PtyPort for PortablePtyManager {
                 format!("terminal_not_found:{terminal_id}"),
             )
         })?;
-        let _ = entry.master.resize(PtySize {
-            rows: rows.max(1),
-            cols: cols.max(1),
-            pixel_width: 0,
-            pixel_height: 0,
-        });
+        lody_telemetry::ResultObserveExt::log_debug_if_err(
+            entry.master.resize(PtySize {
+                rows: rows.max(1),
+                cols: cols.max(1),
+                pixel_width: 0,
+                pixel_height: 0,
+            }),
+            "pty.attach_resize",
+        );
         Ok(TerminalAttachReplay {
             title: entry.title.clone(),
             scrollback: entry.scrollback.clone(),

@@ -225,6 +225,10 @@ impl MachineMonitorPlane {
         workspace_id: String,
         force_notify: Arc<Notify>,
     ) {
+        let span = lody_telemetry::monitor_span("local_sampling_loop", &self.machine_id);
+        span.in_scope(|| {
+            lody_telemetry::tracing::debug!(workspace_id = %workspace_id, "starting local monitor sampling loop");
+        });
         let sample_interval_ms = platform_machine_monitor_sample_ms();
         loop {
             if !self.has_active_observer(&workspace_id) {
@@ -240,6 +244,13 @@ impl MachineMonitorPlane {
                     get_machine_monitor_snapshot_key(&snapshot.machine_id, &snapshot.instance_id);
                 if let Some(data_b64) = self.store_snapshot_and_encode(&workspace_id, &key, &val) {
                     (self.broadcast)(&workspace_id, &data_b64);
+                    lody_telemetry::emit_parity_event(
+                        &lody_telemetry::ParityTraceEvent::MonitorSnapshotPublished {
+                            workspace_id: workspace_id.clone(),
+                            machine_id: self.machine_id.clone(),
+                            source: "local".to_string(),
+                        },
+                    );
                 }
             }
 

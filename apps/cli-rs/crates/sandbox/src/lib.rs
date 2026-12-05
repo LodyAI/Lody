@@ -5,6 +5,7 @@ use lody_ports::{
     AutomationProgramEvaluation, AutomationSandboxPort, ClockPort, MonotonicMs, PortError,
     PortErrorKind, PortResult, VirtualClock,
 };
+use lody_telemetry::ResultObserveExt as _;
 use reqwest::Url;
 use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -314,18 +315,20 @@ fn terminate_process_group_sync(pgid: u32) {
         return;
     }
     let neg = format!("-{pgid}");
-    let _ = Command::new("/bin/kill")
+    Command::new("/bin/kill")
         .args(["-TERM", &neg])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
-    let _ = Command::new("/bin/kill")
+        .status()
+        .log_trace_if_err("sandbox.kill_pgid_term");
+    Command::new("/bin/kill")
         .args(["-KILL", &neg])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .status()
+        .log_trace_if_err("sandbox.kill_pgid_kill");
 }
 
 #[cfg(not(unix))]
@@ -442,7 +445,7 @@ fn execute_bounded_command(
             }
             Ok(buf)
         })();
-        let _ = out_tx.send(res);
+        out_tx.send(res).log_trace_if_err("sandbox.stdout_send");
     });
 
     let (err_tx, err_rx) = std::sync::mpsc::sync_channel(1);
@@ -464,7 +467,7 @@ fn execute_bounded_command(
             }
             Ok(buf)
         })();
-        let _ = err_tx.send(res);
+        err_tx.send(res).log_trace_if_err("sandbox.stderr_send");
     });
 
     let status = loop {
@@ -476,8 +479,8 @@ fn execute_bounded_command(
             Ok(None) => {
                 if clock.now_monotonic_ms() >= deadline {
                     terminate_process_group_sync(pgid);
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    child.kill().log_debug_if_err("sandbox.timeout_kill");
+                    child.wait().log_debug_if_err("sandbox.timeout_wait");
                     return Err(PortError::new(
                         PortErrorKind::InvalidInput,
                         "AUTOMATION_PROGRAM_TIMEOUT",
@@ -487,7 +490,7 @@ fn execute_bounded_command(
             }
             Err(e) => {
                 terminate_process_group_sync(pgid);
-                let _ = child.kill();
+                child.kill().log_debug_if_err("sandbox.wait_err_kill");
                 return Err(PortError::new(PortErrorKind::Internal, e.to_string()));
             }
         }

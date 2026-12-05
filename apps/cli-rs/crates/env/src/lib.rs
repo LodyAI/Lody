@@ -24,6 +24,7 @@ pub mod keys {
     pub const LODY_RUNTIME_BASE_URL: &str = "LODY_RUNTIME_BASE_URL";
     pub const LODY_LOG_LEVEL: &str = "LODY_LOG_LEVEL";
     pub const LODY_LOG_TRACE: &str = "LODY_LOG_TRACE";
+    pub const LODY_TRACE_EVENTS_PATH: &str = "LODY_TRACE_EVENTS_PATH";
     pub const LODY_SESSION_ID: &str = "LODY_SESSION_ID";
     pub const LODY_WORKSPACE_SESSION_ID: &str = "LODY_WORKSPACE_SESSION_ID";
     pub const LODY_AUTH_URL: &str = "LODY_AUTH_URL";
@@ -169,6 +170,7 @@ pub struct HostEnv {
     pub runtime_base_url_override: Option<String>,
     pub log_level: Option<String>,
     pub log_trace: bool,
+    pub trace_events_path: Option<PathBuf>,
     pub mcp_http_disabled: bool,
     pub max_concurrent_acp_starts: usize,
     pub electron_run_as_node: Option<String>,
@@ -238,6 +240,7 @@ impl HostEnv {
         let log_level = trimmed(keys::LODY_LOG_LEVEL);
         let log_trace = trimmed(keys::LODY_LOG_TRACE)
             .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+        let trace_events_path = trimmed(keys::LODY_TRACE_EVENTS_PATH).map(PathBuf::from);
         let mcp_http_disabled = trimmed(keys::LODY_MCP_HTTP_DISABLED)
             .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
         let max_concurrent_acp_starts = trimmed(keys::LODY_MAX_CONCURRENT_ACP_SESSION_STARTS)
@@ -310,6 +313,7 @@ impl HostEnv {
             runtime_base_url_override,
             log_level,
             log_trace,
+            trace_events_path,
             mcp_http_disabled,
             max_concurrent_acp_starts,
             electron_run_as_node,

@@ -288,6 +288,18 @@ fn main() -> ExitCode {
         }
     };
     let (effective_data_dir, backend) = resolve_effective_data_dir(&host_env);
+    let is_foreground_daemon = matches!(
+        plan,
+        DispatchPlan::RunDaemonForeground | DispatchPlan::RunDaemonRunner
+    );
+    let _telemetry_guard = lody_telemetry::init_telemetry(lody_telemetry::TelemetryConfig {
+        level: host_env.log_level.clone(),
+        trace_enabled: host_env.log_trace,
+        log_dir: is_foreground_daemon.then(|| effective_data_dir.join("logs")),
+        stderr_enabled: is_foreground_daemon
+            && (host_env.log_level.is_some() || host_env.log_trace),
+        trace_events_path: host_env.trace_events_path.clone(),
+    });
     let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
     let ids: Arc<dyn IdGeneratorPort> = Arc::new(SystemIdGenerator::new());
 
@@ -379,7 +391,7 @@ fn main() -> ExitCode {
             }
             #[cfg(not(feature = "connected"))]
             {
-                let _ = &server;
+                drop(server);
                 let msg = "connected backend feature is disabled in this local-only build";
                 if json {
                     println!("{{\"ok\":false,\"error\":\"{msg}\"}}");

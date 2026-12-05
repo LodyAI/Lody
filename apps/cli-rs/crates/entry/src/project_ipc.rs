@@ -156,7 +156,10 @@ fn delete_worktree_script_dir(data_dir: &Path, local_project_id: &str) {
         return;
     }
     let dir = data_dir.join("local-project-setup").join(local_project_id);
-    let _ = fs::remove_dir_all(dir);
+    lody_telemetry::ResultObserveExt::log_debug_if_err(
+        fs::remove_dir_all(dir),
+        "project_ipc.remove_setup_dir",
+    );
 }
 
 pub(crate) async fn handle_project_control(

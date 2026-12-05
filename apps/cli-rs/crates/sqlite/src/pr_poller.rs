@@ -5,6 +5,7 @@ use lody_ports::{
     PortError, PortErrorKind, PortResult, PrPollerRepoCooldown, PrPollerScopeBucket,
     PrPollerStorePort, WorkspaceId,
 };
+use lody_telemetry::ResultObserveExt as _;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -38,7 +39,8 @@ fn open_and_init(path: &Path) -> Result<Connection, rusqlite::Error> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .log_debug_if_err("pr_poller_db.chmod_file");
     }
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
@@ -77,7 +79,8 @@ impl SqlitePrPollerStore {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+                    .log_debug_if_err("pr_poller_db.chmod_dir");
             }
         }
         let conn = match open_and_init(db_path) {
@@ -85,7 +88,7 @@ impl SqlitePrPollerStore {
             Err(err) if is_corrupt_error(&err) => {
                 for suffix in ["", "-wal", "-shm"] {
                     let candidate = PathBuf::from(format!("{}{suffix}", db_path.display()));
-                    let _ = fs::remove_file(candidate);
+                    fs::remove_file(candidate).log_trace_if_err("pr_poller_db.remove_corrupt_file");
                 }
                 open_and_init(db_path).map_err(map_sql_err)?
             }

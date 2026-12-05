@@ -326,11 +326,14 @@ pub async fn tick_workspace_schedules(
                         );
                         obj.insert("updatedAt".to_string(), json!(now_ms));
                     }
-                    let _ = runtime.deps.schedule_ledger.transition_run(
-                        &old_key,
-                        &[ScheduleRunState::Pending],
-                        ScheduleRunState::Skipped,
-                        &old_payload.to_string(),
+                    lody_telemetry::ResultObserveExt::log_warn_if_err(
+                        runtime.deps.schedule_ledger.transition_run(
+                            &old_key,
+                            &[ScheduleRunState::Pending],
+                            ScheduleRunState::Skipped,
+                            &old_payload.to_string(),
+                        ),
+                        "schedule_runner.supersede_pending_run",
                     );
                 }
             }
@@ -373,10 +376,13 @@ pub async fn tick_workspace_schedules(
                 planned_at: now_ms,
                 payload_json: run_payload.to_string(),
             };
-            let _ = runtime
-                .deps
-                .schedule_ledger
-                .commit_planned_slot(&new_cursor, Some(&run_rec));
+            lody_telemetry::ResultObserveExt::log_warn_if_err(
+                runtime
+                    .deps
+                    .schedule_ledger
+                    .commit_planned_slot(&new_cursor, Some(&run_rec)),
+                "schedule_runner.commit_planned_slot",
+            );
         } else if cursor
             .as_ref()
             .is_none_or(|c| c.next_slot != eval.next_slot_ms)
@@ -390,10 +396,13 @@ pub async fn tick_workspace_schedules(
                 next_slot: eval.next_slot_ms,
                 updated_at: now_ms,
             };
-            let _ = runtime
-                .deps
-                .schedule_ledger
-                .commit_planned_slot(&new_cursor, None);
+            lody_telemetry::ResultObserveExt::log_warn_if_err(
+                runtime
+                    .deps
+                    .schedule_ledger
+                    .commit_planned_slot(&new_cursor, None),
+                "schedule_runner.commit_cursor_advance",
+            );
         }
     }
 
@@ -795,11 +804,14 @@ fn mark_run_state(
             }
         }
     }
-    let _ = runtime.deps.schedule_ledger.transition_run(
-        run_key,
-        allowed_from,
-        next_state,
-        &payload.to_string(),
+    lody_telemetry::ResultObserveExt::log_warn_if_err(
+        runtime.deps.schedule_ledger.transition_run(
+            run_key,
+            allowed_from,
+            next_state,
+            &payload.to_string(),
+        ),
+        "schedule_runner.transition_run",
     );
     Ok(())
 }
@@ -820,7 +832,7 @@ async fn dispatch_scheduled_turn(
         schedule.prompt_text.clone(),
         schedule.adapter_id.clone(),
     )?;
-    let _ = runtime.deps.inbox.admit_turn(&admitted)?;
+    runtime.deps.inbox.admit_turn(&admitted)?;
 
     if let Ok(false) = runtime
         .deps

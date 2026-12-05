@@ -74,7 +74,10 @@ struct SocketSinkForwarder {
 
 impl TerminalEventSink for SocketSinkForwarder {
     fn on_terminal_event(&self, event: TerminalOutboundEvent) {
-        let _ = self.tx.send(event);
+        lody_telemetry::ResultObserveExt::log_trace_if_err(
+            self.tx.send(event),
+            "terminal.outbound_event_send",
+        );
     }
 }
 
@@ -91,7 +94,10 @@ pub fn resolve_terminal_socket_path(data_dir: &Path, namespace: &str) -> io::Res
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700));
+        lody_telemetry::ResultObserveExt::log_debug_if_err(
+            fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700)),
+            "terminal.chmod_run_dir",
+        );
     }
     let primary = run_dir.join(format!("{namespace}-terminal.sock"));
     if primary.to_string_lossy().len() <= MAX_UNIX_SOCKET_PATH_BYTES {
@@ -546,15 +552,20 @@ async fn handle_client_message<W: AsyncWriteExt + Unpin>(
                 .await;
             }
             let svc = Arc::clone(service);
-            let _ = tokio::task::spawn_blocking(move || {
-                svc.execute(
-                    &caller,
-                    AppCommand::TerminalCloseSession {
-                        session_id: SessionId(session_id),
-                    },
-                )
-            })
-            .await;
+            if let Some(res) = lody_telemetry::ResultObserveExt::warn_on_err(
+                tokio::task::spawn_blocking(move || {
+                    svc.execute(
+                        &caller,
+                        AppCommand::TerminalCloseSession {
+                            session_id: SessionId(session_id),
+                        },
+                    )
+                })
+                .await,
+                "terminal.close_session_join",
+            ) {
+                lody_telemetry::ResultObserveExt::log_debug_if_err(res, "terminal.close_session");
+            }
             true
         }
     }
@@ -604,7 +615,7 @@ async fn run_single_terminal_connection(
                 }
                 line_buffer.push_str(&decode_utf8_stream_chunk(&mut utf8_pending, &read_buf[..n]));
                 if line_buffer.len() > MAX_TERMINAL_LINE_BUFFER_BYTES {
-                    let _ = write_ndjson_frame(
+                    write_ndjson_frame(
                         &mut writer,
                         &build_error_frame(
                             None,
@@ -690,10 +701,16 @@ pub async fn start_local_terminal_server(
 
     let socket_path = resolve_terminal_socket_path(data_dir, namespace)
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
-    let _ = fs::remove_file(&socket_path);
+    lody_telemetry::ResultObserveExt::log_trace_if_err(
+        fs::remove_file(&socket_path),
+        "terminal.remove_stale_socket",
+    );
     let listener = UnixListener::bind(&socket_path)
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
-    let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600));
+    lody_telemetry::ResultObserveExt::log_debug_if_err(
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)),
+        "terminal.chmod_socket",
+    );
 
     let sock_for_cleanup = socket_path.clone();
     let task = tokio::spawn(async move {
@@ -733,7 +750,10 @@ pub async fn start_local_terminal_server(
         for h in handles {
             h.abort();
         }
-        let _ = fs::remove_file(&sock_for_cleanup);
+        lody_telemetry::ResultObserveExt::log_trace_if_err(
+            fs::remove_file(&sock_for_cleanup),
+            "terminal.remove_socket_on_shutdown",
+        );
     });
 
     Ok((socket_path, task))

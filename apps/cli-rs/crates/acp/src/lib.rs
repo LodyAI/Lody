@@ -20,6 +20,7 @@ use lody_ports::{
     InstalledArtifact, ManagedArtifactSource, McpHttpHeader, McpServerMount, McpServerTransport,
     PermissionDecision, PortError, PortErrorKind, PortResult, SteerVerdict,
 };
+use lody_telemetry::{ResultObserveExt as _, acp_span};
 pub use pty::PortablePtyManager;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -103,11 +104,12 @@ impl ManagedArtifactInstaller {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+                .log_debug_if_err("acp.chmod_runtime");
         }
         #[cfg(not(unix))]
         {
-            let _ = path;
+            drop(path);
         }
     }
 
@@ -547,11 +549,11 @@ impl AcpLauncherPort for StdioAcpLauncher {
             } else {
                 "_lody/session/unarchive"
             };
-            let _ = shared.call_blocking(
+            drop(shared.call_blocking(
                 method,
                 json!({ "sessionId": native_session_id }),
                 self.handshake_timeout,
-            )?;
+            )?);
             Ok(match mode {
                 AcpSessionArchiveMode::Native => AcpSessionArchiveOutcome::Native,
                 AcpSessionArchiveMode::TitleMarker => AcpSessionArchiveOutcome::TitleMarker,
@@ -686,7 +688,7 @@ impl SharedProcessState {
         if self.terminated.swap(true, Ordering::SeqCst) {
             return;
         }
-        let _ = self.stdin.lock().expect("acp stdin lock").take();
+        drop(self.stdin.lock().expect("acp stdin lock").take());
         for _ in 0..10 {
             if let Ok(mut child) = self.child.lock()
                 && let Ok(Some(_)) = child.try_wait()
@@ -698,16 +700,17 @@ impl SharedProcessState {
         #[cfg(unix)]
         if self.pid > 0 {
             let neg_pgid = format!("-{}", self.pid);
-            let _ = Command::new("kill")
+            Command::new("kill")
                 .args(["-KILL", &neg_pgid])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status();
+                .status()
+                .log_trace_if_err("acp.kill_pgid");
         }
         if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
-            let _ = child.wait();
+            child.kill().log_trace_if_err("acp.child_kill");
+            child.wait().log_trace_if_err("acp.child_wait");
         }
     }
 }
@@ -716,6 +719,7 @@ fn spawn_acp_process(
     spec: &AcpSpawnSpec,
     sink: Arc<dyn AcpEventSink>,
 ) -> PortResult<Arc<SharedProcessState>> {
+    let _span = acp_span("spawn_process", &spec.adapter_id).entered();
     let mut cmd = Command::new(&spec.command);
     cmd.args(&spec.args)
         .current_dir(&spec.cwd)
@@ -741,16 +745,16 @@ fn spawn_acp_process(
     let stdin = match child.stdin.take() {
         Some(s) => s,
         None => {
-            let _ = child.kill();
-            let _ = child.wait();
+            child.kill().log_trace_if_err("acp.missing_stdin_kill");
+            child.wait().log_trace_if_err("acp.missing_stdin_wait");
             return Err(PortError::new(PortErrorKind::Internal, "missing acp stdin"));
         }
     };
     let stdout = match child.stdout.take() {
         Some(s) => s,
         None => {
-            let _ = child.kill();
-            let _ = child.wait();
+            child.kill().log_trace_if_err("acp.missing_stdout_kill");
+            child.wait().log_trace_if_err("acp.missing_stdout_wait");
             return Err(PortError::new(
                 PortErrorKind::Internal,
                 "missing acp stdout",
@@ -1061,11 +1065,11 @@ impl AcpSessionPort for StdioAcpSession {
                     "value": value,
                 })
             };
-            let _ = self.shared.call_blocking(
+            drop(self.shared.call_blocking(
                 "session/set_config_option",
                 params,
                 Duration::from_secs(10),
-            )?;
+            )?);
             return Ok(());
         }
 
@@ -1084,27 +1088,27 @@ impl AcpSessionPort for StdioAcpSession {
         if config_id == "mode"
             && let Some(mode_id) = value.as_str()
         {
-            let _ = self.shared.call_blocking(
+            drop(self.shared.call_blocking(
                 "session/set_mode",
                 json!({
                     "sessionId": self.acp_session_id,
                     "modeId": mode_id,
                 }),
                 Duration::from_secs(10),
-            )?;
+            )?);
             return Ok(());
         }
         if config_id == "model"
             && let Some(model_id) = value.as_str()
         {
-            let _ = self.shared.call_blocking(
+            drop(self.shared.call_blocking(
                 "session/set_model",
                 json!({
                     "sessionId": self.acp_session_id,
                     "modelId": model_id,
                 }),
                 Duration::from_secs(10),
-            )?;
+            )?);
             return Ok(());
         }
         res.map(|_| ())
@@ -1353,7 +1357,10 @@ fn handle_steer_rpc_response(shared: &SharedProcessState, rpc_id: u64, msg: &Val
             } else {
                 SteerVerdict::Unknown
             };
-            let _ = waiter.verdict_tx.send(verdict);
+            waiter
+                .verdict_tx
+                .send(verdict)
+                .log_trace_if_err("acp.steer_verdict_send");
         }
         return true;
     }
@@ -1362,7 +1369,10 @@ fn handle_steer_rpc_response(shared: &SharedProcessState, rpc_id: u64, msg: &Val
     let is_prompt_transport = guard.get(&key).is_some_and(|w| w.is_prompt_transport);
     if is_prompt_transport {
         if let Some(waiter) = guard.remove(&key) {
-            let _ = waiter.verdict_tx.send(SteerVerdict::Unknown);
+            waiter
+                .verdict_tx
+                .send(SteerVerdict::Unknown)
+                .log_trace_if_err("acp.steer_verdict_send");
         }
         return true;
     }
@@ -1370,7 +1380,10 @@ fn handle_steer_rpc_response(shared: &SharedProcessState, rpc_id: u64, msg: &Val
     match res.get("outcome").and_then(Value::as_str) {
         Some("failed") => {
             if let Some(waiter) = guard.remove(&key) {
-                let _ = waiter.verdict_tx.send(SteerVerdict::NotApplied);
+                waiter
+                    .verdict_tx
+                    .send(SteerVerdict::NotApplied)
+                    .log_trace_if_err("acp.steer_verdict_send");
             }
         }
         Some("injected") => {
@@ -1381,12 +1394,18 @@ fn handle_steer_rpc_response(shared: &SharedProcessState, rpc_id: u64, msg: &Val
                 false
             };
             if settle_unknown && let Some(waiter) = guard.remove(&key) {
-                let _ = waiter.verdict_tx.send(SteerVerdict::Unknown);
+                waiter
+                    .verdict_tx
+                    .send(SteerVerdict::Unknown)
+                    .log_trace_if_err("acp.steer_verdict_send");
             }
         }
         _ => {
             if let Some(waiter) = guard.remove(&key) {
-                let _ = waiter.verdict_tx.send(SteerVerdict::Unknown);
+                waiter
+                    .verdict_tx
+                    .send(SteerVerdict::Unknown)
+                    .log_trace_if_err("acp.steer_verdict_send");
             }
         }
     }
@@ -1406,7 +1425,10 @@ fn notify_steer_waiters_on_turn_end(shared: &SharedProcessState, finished_prompt
     }
     for key in ready_unknown {
         if let Some(waiter) = guard.remove(&key) {
-            let _ = waiter.verdict_tx.send(SteerVerdict::Unknown);
+            waiter
+                .verdict_tx
+                .send(SteerVerdict::Unknown)
+                .log_trace_if_err("acp.steer_verdict_send");
         }
     }
 }
@@ -1414,7 +1436,10 @@ fn notify_steer_waiters_on_turn_end(shared: &SharedProcessState, finished_prompt
 fn drain_steer_waiters_as_unknown(shared: &SharedProcessState) {
     let mut guard = shared.steer_waiters.lock().expect("steer_waiters lock");
     for (_, waiter) in guard.drain() {
-        let _ = waiter.verdict_tx.send(SteerVerdict::Unknown);
+        waiter
+            .verdict_tx
+            .send(SteerVerdict::Unknown)
+            .log_trace_if_err("acp.steer_verdict_send");
     }
 }
 
@@ -1452,7 +1477,10 @@ fn try_apply_steer_notification(
                 .store(waiter.rpc_id, Ordering::SeqCst);
             shared.prompt_in_flight.store(true, Ordering::SeqCst);
         }
-        let _ = waiter.verdict_tx.send(SteerVerdict::Applied);
+        waiter
+            .verdict_tx
+            .send(SteerVerdict::Applied)
+            .log_trace_if_err("acp.steer_verdict_send");
     }
     true
 }
@@ -1507,9 +1535,11 @@ fn run_stdout_reader(
                     .remove(&id_num)
                 {
                     if let Some(err) = msg.get("error") {
-                        let _ = tx.send(Err(err.clone()));
+                        tx.send(Err(err.clone()))
+                            .log_trace_if_err("acp.rpc_err_reply_send");
                     } else {
-                        let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
+                        tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)))
+                            .log_trace_if_err("acp.rpc_ok_reply_send");
                     }
                     continue;
                 }
@@ -1631,7 +1661,9 @@ fn run_stdout_reader(
                                 outcome.get("result").cloned().unwrap_or_else(|| json!({})),
                             );
                         }
-                        let _ = shared_reply.write_json(&Value::Object(reply));
+                        shared_reply
+                            .write_json(&Value::Object(reply))
+                            .log_warn_if_err("acp.mcp_bridge_reply_write");
                     });
                 }
             }

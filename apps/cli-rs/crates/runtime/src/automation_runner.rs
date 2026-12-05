@@ -17,6 +17,7 @@ use lody_ports::{
     AutomationRunOutcome, AutomationWaitCompletion, AutomationWaitRecord, AutomationWorkspaceScope,
     InboxCategory, SessionMetaSnapshot, SessionRunStatus, WorkspaceSecurityMode,
 };
+use lody_telemetry::ResultObserveExt as _;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -57,21 +58,23 @@ async fn terminate_process_group(pgid: Option<u32>) {
         return;
     };
     let neg = format!("-{pid}");
-    let _ = Command::new("/bin/kill")
+    Command::new("/bin/kill")
         .args(["-TERM", &neg])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .await;
+        .await
+        .log_trace_if_err("automation.kill_pgid_term");
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let _ = Command::new("/bin/kill")
+    Command::new("/bin/kill")
         .args(["-KILL", &neg])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .await;
+        .await
+        .log_trace_if_err("automation.kill_pgid_kill");
 }
 
 #[cfg(not(unix))]
@@ -92,7 +95,7 @@ impl ManagedRunRegistry {
             .expect("managed runs lock")
             .remove(wait_id)
         {
-            let _ = cancel_tx.send(true);
+            cancel_tx.send(true).log_trace_if_err("automation.stop_send");
         }
     }
 
@@ -105,7 +108,9 @@ impl ManagedRunRegistry {
             .map(|(_, tx)| tx)
             .collect();
         for cancel_tx in handles {
-            let _ = cancel_tx.send(true);
+            cancel_tx
+                .send(true)
+                .log_trace_if_err("automation.stop_all_send");
         }
     }
 
@@ -130,7 +135,7 @@ impl ManagedRunRegistry {
             let scope = spec.scope.clone();
             let now_start = deps.clock.now_epoch_ms().as_i64();
             if let Some(parent) = spec.log_path.parent() {
-                let _ = fs::create_dir_all(parent);
+                fs::create_dir_all(parent).log_debug_if_err("automation.create_log_dir");
                 prune_old_logs(parent, now_start);
             }
 
@@ -171,20 +176,22 @@ impl ManagedRunRegistry {
                         .lock()
                         .expect("managed runs lock")
                         .remove(&wait_id);
-                    let _ = deps.automation_store.record_run_exit(
-                        &scope,
-                        &wait_id,
-                        &AutomationRunExit {
-                            ended_at: deps.clock.now_epoch_ms().as_i64(),
-                            outcome: AutomationRunOutcome::SpawnFailed,
-                            exit_code: None,
-                            signal: None,
-                            error: Some(err.to_string().chars().take(2_000).collect()),
-                            tail: String::new(),
-                            log_truncated: false,
-                        },
-                        deps.clock.now_epoch_ms().as_i64(),
-                    );
+                    deps.automation_store
+                        .record_run_exit(
+                            &scope,
+                            &wait_id,
+                            &AutomationRunExit {
+                                ended_at: deps.clock.now_epoch_ms().as_i64(),
+                                outcome: AutomationRunOutcome::SpawnFailed,
+                                exit_code: None,
+                                signal: None,
+                                error: Some(err.to_string().chars().take(2_000).collect()),
+                                tail: String::new(),
+                                log_truncated: false,
+                            },
+                            deps.clock.now_epoch_ms().as_i64(),
+                        )
+                        .log_warn_if_err("automation.record_spawn_failed");
                     wake_notify.notify_one();
                     return;
                 }
@@ -192,12 +199,14 @@ impl ManagedRunRegistry {
 
             let child_pid = child.id();
             if let Some(pid) = child_pid {
-                let _ = deps.automation_store.record_run_pid(
-                    &scope,
-                    &wait_id,
-                    pid,
-                    deps.clock.now_epoch_ms().as_i64(),
-                );
+                deps.automation_store
+                    .record_run_pid(
+                        &scope,
+                        &wait_id,
+                        pid,
+                        deps.clock.now_epoch_ms().as_i64(),
+                    )
+                    .log_warn_if_err("automation.record_run_pid");
             }
 
             let mut stdout = child.stdout.take();
@@ -262,7 +271,9 @@ impl ManagedRunRegistry {
                     {
                         stderr_task.abort();
                     }
-                    let _ = log_file.as_mut().map(Write::flush);
+                    if let Some(ref mut f) = log_file {
+                        f.flush().log_trace_if_err("automation.log_flush");
+                    }
                     registry
                         .active
                         .lock()
@@ -293,15 +304,15 @@ impl ManagedRunRegistry {
                             log_truncated: truncated,
                         },
                     };
-                    let _ = deps
-                        .automation_store
-                        .record_run_exit(&scope, &wait_id, &exit, ended_at);
+                    deps.automation_store
+                        .record_run_exit(&scope, &wait_id, &exit, ended_at)
+                        .log_warn_if_err("automation.record_run_exit");
                     wake_notify.notify_one();
                 }
                 None => {
                     terminate_process_group(child_pid).await;
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+                    child.kill().await.log_trace_if_err("automation.cancel_kill");
+                    child.wait().await.log_trace_if_err("automation.cancel_wait");
                     stdout_task.abort();
                     stderr_task.abort();
                     registry
@@ -339,13 +350,15 @@ fn append_run_output(state: &Arc<Mutex<(Vec<u8>, usize, bool)>>, log_path: &Path
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
         if guard.1 + chunk.len() > MANAGED_RUN_LOG_LIMIT_BYTES {
             guard.2 = true;
-            let _ = writeln!(
+            writeln!(
                 file,
                 "\n[Lody: log limit of {MANAGED_RUN_LOG_LIMIT_BYTES} bytes reached]"
-            );
+            )
+            .log_trace_if_err("automation.log_limit_write");
         } else {
             guard.1 += chunk.len();
-            let _ = file.write_all(chunk);
+            file.write_all(chunk)
+                .log_trace_if_err("automation.log_chunk_write");
         }
     }
 }
@@ -365,7 +378,7 @@ fn prune_old_logs(dir: &Path, now_ms: i64) {
         {
             let mtime_ms = i64::try_from(dur.as_millis()).unwrap_or(now_ms);
             if now_ms.saturating_sub(mtime_ms) > MANAGED_RUN_LOG_RETENTION_MS {
-                let _ = fs::remove_file(path);
+                fs::remove_file(path).log_trace_if_err("automation.prune_old_log");
             }
         }
     }
@@ -1197,14 +1210,14 @@ pub async fn tick_workspace_automations(
                 resume_text,
                 payload,
             } => {
-                let _ = runtime.deps.automation_store.finish_wait_matched(
+                drop(runtime.deps.automation_store.finish_wait_matched(
                     &scope,
                     &completion,
                     &AutomationMatchResult {
                         resume_text,
                         payload,
                     },
-                )?;
+                )?);
             }
         }
     }
@@ -1250,7 +1263,7 @@ async fn evaluate_claimed_managed_run(
             tail: exit.tail.clone(),
             log_truncated: exit.log_truncated,
         });
-        let _ = runtime.deps.automation_store.finish_wait_matched(
+        drop(runtime.deps.automation_store.finish_wait_matched(
             scope,
             &AutomationWaitCompletion {
                 wait_id: claimed.id.clone(),
@@ -1262,7 +1275,7 @@ async fn evaluate_claimed_managed_run(
                 resume_text: summary.resume_text,
                 payload: Some(summary.payload),
             },
-        )?;
+        )?);
         return Ok(());
     }
 
@@ -1290,12 +1303,12 @@ async fn evaluate_claimed_managed_run(
             tail: String::new(),
             log_truncated: false,
         };
-        let _ = runtime.deps.automation_store.record_run_exit(
+        drop(runtime.deps.automation_store.record_run_exit(
             scope,
             &claimed.id,
             &interrupted_exit,
             now_ms,
-        )?;
+        )?);
         let summary = format_managed_run_summary(&ManagedRunSummaryInput {
             command: run.command.clone(),
             args: run.args.clone(),
@@ -1311,7 +1324,7 @@ async fn evaluate_claimed_managed_run(
             tail: String::new(),
             log_truncated: false,
         });
-        let _ = runtime.deps.automation_store.finish_wait_matched(
+        drop(runtime.deps.automation_store.finish_wait_matched(
             scope,
             &AutomationWaitCompletion {
                 wait_id: claimed.id.clone(),
@@ -1323,7 +1336,7 @@ async fn evaluate_claimed_managed_run(
                 resume_text: summary.resume_text,
                 payload: Some(summary.payload),
             },
-        )?;
+        )?);
         return Ok(());
     }
 
@@ -1397,12 +1410,12 @@ async fn evaluate_claimed_managed_run(
                 tail: String::new(),
                 log_truncated: false,
             };
-            let _ = runtime.deps.automation_store.record_run_exit(
+            drop(runtime.deps.automation_store.record_run_exit(
                 scope,
                 &claimed.id,
                 &failed_exit,
                 now_ms,
-            )?;
+            )?);
             let summary = format_managed_run_summary(&ManagedRunSummaryInput {
                 command: run.command,
                 args: run.args,
@@ -1418,7 +1431,7 @@ async fn evaluate_claimed_managed_run(
                 tail: String::new(),
                 log_truncated: false,
             });
-            let _ = runtime.deps.automation_store.finish_wait_matched(
+            drop(runtime.deps.automation_store.finish_wait_matched(
                 scope,
                 &AutomationWaitCompletion {
                     wait_id: claimed.id.clone(),
@@ -1430,7 +1443,7 @@ async fn evaluate_claimed_managed_run(
                     resume_text: summary.resume_text,
                     payload: Some(summary.payload),
                 },
-            )?;
+            )?);
         }
     }
     Ok(())
@@ -1586,7 +1599,7 @@ async fn dispatch_actionable_receipts(
                     }
                 };
 
-                let _ = runtime.deps.inbox.admit_turn(&admitted)?;
+                runtime.deps.inbox.admit_turn(&admitted)?;
 
                 if let Ok(false) = runtime.deps.history.is_user_turn_durable(
                     &scope.workspace_id,

@@ -389,12 +389,15 @@ pub fn stop_running_daemon(data_dir: &Path, clock: &dyn ClockPort) -> Result<(),
     let Some(meta) = DaemonRunMetadata::read(data_dir) else {
         return Ok(());
     };
-    let _ = send_unix_http(
-        Path::new(&meta.control_socket_path),
-        "POST",
-        "/daemon-shutdown",
-        meta.token.as_deref(),
-        Some(&json!({})),
+    lody_telemetry::ResultObserveExt::log_debug_if_err(
+        send_unix_http(
+            Path::new(&meta.control_socket_path),
+            "POST",
+            "/daemon-shutdown",
+            meta.token.as_deref(),
+            Some(&json!({})),
+        ),
+        "entry.stop_daemon_request",
     );
     let started = clock.now_monotonic_ms();
     while clock.now_monotonic_ms().elapsed_since(started) < 10_000 {
@@ -797,13 +800,13 @@ pub fn execute_offline_oneshot(
                 .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))
         }
         OneShotAction::SessionArchive { session_id, .. } => {
-            let _ = service.execute(
+            drop(service.execute(
                 &caller,
                 AppCommand::ArchiveSession {
                     workspace_id: WorkspaceId("local".to_string()),
                     session_id: SessionId(session_id.clone()),
                 },
-            )?;
+            )?);
             serde_json::to_string(&json!({
                 "ok": true,
                 "sessionId": session_id,

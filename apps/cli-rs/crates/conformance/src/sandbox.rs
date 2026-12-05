@@ -242,7 +242,7 @@ impl ConformanceSandbox {
 
 impl Drop for ConformanceSandbox {
     fn drop(&mut self) {
-        let _ = self.stop_daemon();
+        drop(self.stop_daemon());
     }
 }
 
