@@ -7,6 +7,9 @@ import type {
   E2eeWorkspaceRuntime,
 } from '@lody/platform';
 import type { WorkspaceId } from '@lody/shared';
+import { Alert } from '@lody/ui/alert';
+import { Button } from '@lody/ui/button';
+import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
 import {
   workspaceContentModeAtom,
   type WorkspaceContentMode,
@@ -226,6 +229,98 @@ export function MachineSharingController({
   );
 }
 
+type ForkConflictItem = {
+  readonly conflictSignerDeviceId: string;
+  readonly conflictPosition: number;
+  readonly localHead: string;
+  readonly claimedHead: string;
+  readonly recordedAt: number;
+};
+
+export function MachineForkConflictBanner({
+  machineId,
+  workspaceRuntime,
+}: {
+  machineId: string;
+  workspaceRuntime: Pick<
+    WorkspaceRuntime,
+    'requestMachineListForkConflicts' | 'resolveMachinePendingForkConflicts'
+  > | null;
+}) {
+  const [conflicts, setConflicts] = useState<readonly ForkConflictItem[]>([]);
+  const [resolving, setResolving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const loadConflicts = useCallback(async () => {
+    if (!workspaceRuntime?.requestMachineListForkConflicts) return;
+    try {
+      const response = await workspaceRuntime.requestMachineListForkConflicts(machineId);
+      if (
+        response.ok &&
+        'type' in response.result &&
+        response.result.type === 'machine/list-fork-conflicts'
+      ) {
+        setConflicts(response.result.conflicts);
+        setError(null);
+      }
+    } catch {
+      return;
+    }
+  }, [machineId, workspaceRuntime]);
+
+  useEffect(() => {
+    void loadConflicts();
+  }, [loadConflicts]);
+
+  if (conflicts.length === 0) return null;
+
+  const handleResolve = async () => {
+    if (!workspaceRuntime?.resolveMachinePendingForkConflicts || resolving) return;
+    setResolving(true);
+    setError(null);
+    try {
+      const outcome = await workspaceRuntime.resolveMachinePendingForkConflicts(machineId);
+      if (outcome.resumed || outcome.pendingOwnerConflicts === 0) {
+        setConflicts([]);
+      } else {
+        await loadConflicts();
+      }
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setResolving(false);
+    }
+  };
+
+  return (
+    <Alert.Root tone="danger" data-testid="e2ee-machine-fork-conflict">
+      <Alert.Title>Machine execution halted by ledger fork conflict</Alert.Title>
+      <Alert.Description>
+        {conflicts.map((conflict) => (
+          <div
+            key={`${conflict.conflictSignerDeviceId}:${conflict.conflictPosition}:${conflict.claimedHead}`}
+          >
+            Position {conflict.conflictPosition} · local {conflict.localHead} · claimed{' '}
+            {conflict.claimedHead}
+          </div>
+        ))}
+        {error ? <div>{error}</div> : null}
+        {workspaceRuntime?.resolveMachinePendingForkConflicts ? (
+          <Button
+            variant="secondary"
+            disabled={resolving}
+            data-testid="e2ee-machine-fork-resolve"
+            onClick={() => {
+              void handleResolve();
+            }}
+          >
+            {resolving ? 'Resolving...' : 'Resolve conflict and resume machine'}
+          </Button>
+        ) : null}
+      </Alert.Description>
+    </Alert.Root>
+  );
+}
+
 function ScopedMachineSharing({
   mode,
   machineId,
@@ -237,6 +332,7 @@ function ScopedMachineSharing({
 }) {
   const platform = usePlatform(),
     session = usePlatformSession();
+  const workspaceRuntime = useAtomValue(activeWorkspaceRuntimeAtom);
   const scope = useResolvedWorkspaceScope({ workspaceId: mode.workspaceId as WorkspaceId | null });
   if (
     !scope.enabled ||
@@ -247,14 +343,17 @@ function ScopedMachineSharing({
   )
     return null;
   return (
-    <MachineSharingController
-      key={JSON.stringify([mode.accountId, scope.workspaceId, machineId])}
-      accountId={mode.accountId}
-      workspaceId={scope.workspaceId}
-      machineId={machineId}
-      runtime={platform.e2eeWorkspaces?.runtime}
-      projects={projects}
-    />
+    <>
+      <MachineForkConflictBanner machineId={machineId} workspaceRuntime={workspaceRuntime} />
+      <MachineSharingController
+        key={JSON.stringify([mode.accountId, scope.workspaceId, machineId])}
+        accountId={mode.accountId}
+        workspaceId={scope.workspaceId}
+        machineId={machineId}
+        runtime={platform.e2eeWorkspaces?.runtime}
+        projects={projects}
+      />
+    </>
   );
 }
 export function E2eeMachineSharingSettings({

@@ -4346,7 +4346,7 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
           expect(
             yield* auth.checkLedgerClaim({
               signerDeviceId: ownerDeviceId,
-              ledgerPosition: 0,
+              ledgerPosition: 1,
               ledgerHead: claimedAtZero,
               evidence: Uint8Array.of(5, 1),
             })
@@ -4363,7 +4363,7 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
           expect(
             yield* auth.checkLedgerClaim({
               signerDeviceId: ownerDeviceId,
-              ledgerPosition: 0,
+              ledgerPosition: 1,
               ledgerHead: claimedAtZero,
               evidence: Uint8Array.of(5, 2),
             })
@@ -4378,7 +4378,7 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
       )
   );
 
-  effectIt.effect(
+  effectIt.live(
     'resolves a halted machine remotely over the encrypted feature RPC control channel',
     () =>
       withDirectory((directory) =>
@@ -4485,9 +4485,11 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
           const { makeForkClaimFeatureHandler } = yield* Effect.promise(
             () => import('../src/lib/e2ee/workspace-legacy')
           );
-          const { makeEncryptedRpcListener, makeEncryptedStreamsChannel } = yield* Effect.promise(
-            () => import('@lody/loro-streams-rpc/e2ee-streams')
-          );
+          const {
+            createMachineForkClaimRpc,
+            makeEncryptedRpcListener,
+            makeEncryptedStreamsChannel,
+          } = yield* Effect.promise(() => import('@lody/loro-streams-rpc/e2ee-streams'));
           let resolveListenerReady!: () => void;
           const listenerReady = new Promise<void>((resolve) => {
             resolveListenerReady = resolve;
@@ -4606,86 +4608,63 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
               (await Effect.runPromise(personalRpc.acceptFeatureResponse(call.input, frame))) ??
               undefined,
           });
-          const listInput: import('@lody/shared/e2ee-rpc').E2eeFeatureInput = {
-            requestId: '5a'.repeat(16),
-            request: {
-              workspaceId: 'workspace',
-              machineId: 'machine',
-              method: 'machine/list-fork-conflicts',
-              params: {},
-            },
-          };
-          const listResponse = yield* personalChannel.send(
-            yield* personalRpc.prepareFeature(listInput),
-            { input: listInput },
-            5000
-          );
-          expect(listResponse).toEqual({
-            ok: true,
-            result: {
-              type: 'machine/list-fork-conflicts',
-              workspaceId: 'workspace',
-              genesis: hex(fixture.genesis.toBytes()),
-              targetMachineDeviceId: hex(machineDeviceId.toBytes()),
-              conflicts: [
-                {
-                  conflictSignerDeviceId: hex(ownerDeviceId.toBytes()),
-                  conflictPosition: 0,
-                  localHead: hex(hashRecordBytes(fixture.records[0]!).toBytes()),
-                  claimedHead: hex(fakeHead.toBytes()),
-                  recordedAt: expect.any(Number),
-                },
-              ],
-            },
-          });
-          const listed =
-            listResponse &&
-            listResponse.ok &&
-            listResponse.result.type === 'machine/list-fork-conflicts'
-              ? listResponse.result
-              : undefined;
-          const listedConflict = listed!.conflicts[0]!;
-          const resolutionEnvelope = yield* signForkClaimResolution({
+          const forkClaimRpc = createMachineForkClaimRpc({
             workspaceId: 'workspace',
-            genesis: fixture.genesis,
-            targetMachineDeviceId: Result.getOrThrow(
-              Bytes.deviceId(Uint8Array.from(Buffer.from(listed!.targetMachineDeviceId!, 'hex')))
-            ),
-            conflictSignerDeviceId: Result.getOrThrow(
-              Bytes.deviceId(
-                Uint8Array.from(Buffer.from(listedConflict.conflictSignerDeviceId, 'hex'))
-              )
-            ),
-            conflictPosition: listedConflict.conflictPosition,
-            localHead: Result.getOrThrow(
-              Bytes.recordHash(Uint8Array.from(Buffer.from(listedConflict.localHead, 'hex')))
-            ),
-            claimedHead: Result.getOrThrow(
-              Bytes.recordHash(Uint8Array.from(Buffer.from(listedConflict.claimedHead, 'hex')))
-            ),
-            requestId: Result.getOrThrow(Bytes.requestId(new Uint8Array(16).fill(91))),
-            signer: fixture.owner.ledgerSigner,
+            ensureEncryptedRpc: async () => ({
+              requestFeature: async (request, callOptions) => {
+                const featureInput: import('@lody/shared/e2ee-rpc').E2eeFeatureInput = {
+                  requestId: callOptions?.requestId ?? '5b'.repeat(16),
+                  request,
+                };
+                const prepared = await Effect.runPromise(personalRpc.prepareFeature(featureInput));
+                const reply = await Effect.runPromise(
+                  personalChannel.send(prepared, { input: featureInput }, 5000)
+                );
+                if (!reply) throw new Error('e2ee_rpc_timeout');
+                return reply;
+              },
+            }),
+            signForkClaimResolution: async (input) => {
+              const envelope = await Effect.runPromise(
+                signForkClaimResolution({
+                  workspaceId: 'workspace',
+                  genesis: fixture.genesis,
+                  targetMachineDeviceId: Result.getOrThrow(
+                    Bytes.deviceId(
+                      Uint8Array.from(Buffer.from(input.targetMachineDeviceIdHex, 'hex'))
+                    )
+                  ),
+                  conflictSignerDeviceId: Result.getOrThrow(
+                    Bytes.deviceId(
+                      Uint8Array.from(Buffer.from(input.conflictSignerDeviceIdHex, 'hex'))
+                    )
+                  ),
+                  conflictPosition: input.conflictPosition,
+                  localHead: Result.getOrThrow(
+                    Bytes.recordHash(Uint8Array.from(Buffer.from(input.localHeadHex, 'hex')))
+                  ),
+                  claimedHead: Result.getOrThrow(
+                    Bytes.recordHash(Uint8Array.from(Buffer.from(input.claimedHeadHex, 'hex')))
+                  ),
+                  requestId: Result.getOrThrow(
+                    Bytes.requestId(
+                      Uint8Array.from(Buffer.from(input.requestIdHex ?? '5b'.repeat(16), 'hex'))
+                    )
+                  ),
+                  signer: fixture.owner.ledgerSigner,
+                })
+              );
+              return { envelopeHex: hex(envelope) };
+            },
           });
-          const featureInput: import('@lody/shared/e2ee-rpc').E2eeFeatureInput = {
-            requestId: '5b'.repeat(16),
-            request: {
-              workspaceId: 'workspace',
-              machineId: 'machine',
-              method: 'machine/resolve-fork-claim',
-              params: { envelopeHex: hex(resolutionEnvelope) },
-            },
-          };
-          const prepared = yield* personalRpc.prepareFeature(featureInput);
-          const response = yield* personalChannel.send(prepared, { input: featureInput }, 5000);
+          const outcome = yield* Effect.promise(() =>
+            forkClaimRpc.resolveMachinePendingForkConflicts('machine')
+          );
           yield* Fiber.interrupt(listenerFiber);
-          expect(response).toEqual({
-            ok: true,
-            result: {
-              type: 'machine/resolve-fork-claim',
-              outcome: 'resolved',
-              pendingOwnerConflicts: 0,
-              resumed: true,
-            },
+          expect(outcome).toEqual({
+            resolved: 1,
+            pendingOwnerConflicts: 0,
+            resumed: true,
           });
           expect(
             (yield* auth.authorizeExecution('workspace', hex(fixture.owner.publicKey.toBytes())))
@@ -4750,6 +4729,7 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
 
           const auth1 = yield* makeAuth();
           io.offline = true;
+          historicalOverride = { status: 'unavailable' };
           expect(
             yield* auth1.checkLedgerClaim({
               signerDeviceId: ownerDeviceId,
@@ -4758,6 +4738,7 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
               evidence: Uint8Array.of(8, 1),
             })
           ).toEqual({ status: 'conflict', ownerMembership: false, halted: false });
+          historicalOverride = undefined;
           expect(
             forkJournal().hasPendingOwnerForkConflict({
               workspaceId: 'workspace',
@@ -4928,6 +4909,147 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
             })
           ).toBeNull();
 
+          const { E2EE_HISTORY_MAX_PAGE_RECORDS } = yield* Effect.promise(
+            () => import('@lody/cloud-api')
+          );
+          const { e2eeHistoryPageSchema } = yield* Effect.promise(
+            () => import('../src/lib/cloud-e2ee-replies')
+          );
+          const basePage = {
+            workspaceId: 'workspace',
+            genesisHash: genesisHex,
+            checkpoint: { headHash: genesisHex, length: E2EE_HISTORY_MAX_PAGE_RECORDS },
+            startIndex: 0,
+            position: String(E2EE_HISTORY_MAX_PAGE_RECORDS),
+            nextCursor: null,
+          };
+          expect(
+            e2eeHistoryPageSchema.safeParse({
+              ...basePage,
+              recordsHex: Array.from({ length: E2EE_HISTORY_MAX_PAGE_RECORDS }, () => 'aa'),
+            }).success
+          ).toBe(true);
+          expect(
+            e2eeHistoryPageSchema.safeParse({
+              ...basePage,
+              recordsHex: Array.from({ length: E2EE_HISTORY_MAX_PAGE_RECORDS + 1 }, () => 'aa'),
+            }).success
+          ).toBe(false);
+
+          const defaultLimitRequests: Array<{ fromIndex?: number; limit?: number }> = [];
+          const defaultLimitBackfill = makeSegmentedBeforeAnchorBackfill({
+            workspaceId: 'workspace',
+            genesisHex,
+            credential: fixture.credential,
+            ledger: () => trackedRuntime.executionLedger(),
+            forkJournal: journal,
+            getHistory: async (input) => {
+              defaultLimitRequests.push({
+                ...(input.fromIndex !== undefined ? { fromIndex: input.fromIndex } : {}),
+                ...(input.limit !== undefined ? { limit: input.limit } : {}),
+              });
+              return {
+                workspaceId: 'workspace',
+                genesisHash: genesisHex,
+                checkpoint: {
+                  headHash: hex(fixture.current.head.toBytes()),
+                  length: fixture.records.length,
+                },
+                recordsHex: fixture.records.map((r) => hex(r)),
+                startIndex: 0,
+                position: String(fixture.records.length),
+                nextCursor: null,
+              };
+            },
+          });
+          expect(yield* defaultLimitBackfill(0)).toEqual(hashRecordBytes(fixture.records[0]!));
+          expect(defaultLimitRequests[0]).toEqual({
+            fromIndex: 0,
+            limit: E2EE_HISTORY_MAX_PAGE_RECORDS,
+          });
+
+          const misalignedBackfill = makeSegmentedBeforeAnchorBackfill({
+            workspaceId: 'workspace',
+            genesisHex,
+            credential: fixture.credential,
+            ledger: () => trackedRuntime.executionLedger(),
+            forkJournal: journal,
+            pageLimit: 1,
+            getHistory: async (input) =>
+              input.cursor === 'bad-overlap'
+                ? {
+                    workspaceId: 'workspace',
+                    genesisHash: genesisHex,
+                    checkpoint: {
+                      headHash: hex(fixture.current.head.toBytes()),
+                      length: fixture.records.length,
+                    },
+                    recordsHex: fixture.records.slice(0, 2).map((r) => hex(r)),
+                    startIndex: 0,
+                    position: String(fixture.records.length),
+                    nextCursor: null,
+                  }
+                : {
+                    workspaceId: 'workspace',
+                    genesisHash: genesisHex,
+                    checkpoint: {
+                      headHash: hex(fixture.current.head.toBytes()),
+                      length: fixture.records.length,
+                    },
+                    recordsHex: [hex(fixture.records[0]!)],
+                    startIndex: 0,
+                    position: '1',
+                    nextCursor: 'bad-overlap',
+                  },
+          });
+          expect(yield* misalignedBackfill(0)).toBeNull();
+          journal().clearBackfillProgress({
+            workspaceId: 'workspace',
+            genesis: genesisHex,
+            targetPosition: 0,
+          });
+
+          let serveCorruptTip = true;
+          const tipMismatchBackfill = makeSegmentedBeforeAnchorBackfill({
+            workspaceId: 'workspace',
+            genesisHex,
+            credential: fixture.credential,
+            ledger: () =>
+              trackedRuntime.executionLedger().pipe(
+                Effect.map((view) =>
+                  serveCorruptTip
+                    ? {
+                        ...view,
+                        head: Result.getOrThrow(Bytes.recordHash(new Uint8Array(32).fill(0xee))),
+                      }
+                    : view
+                )
+              ),
+            forkJournal: journal,
+            getHistory: async () => ({
+              workspaceId: 'workspace',
+              genesisHash: genesisHex,
+              checkpoint: {
+                headHash: hex(fixture.current.head.toBytes()),
+                length: fixture.records.length,
+              },
+              recordsHex: fixture.records.map((r) => hex(r)),
+              startIndex: 0,
+              position: String(fixture.records.length),
+              nextCursor: null,
+            }),
+          });
+          expect(yield* tipMismatchBackfill(0)).toBeNull();
+          expect(
+            journal().readBackfillProgress({
+              workspaceId: 'workspace',
+              genesis: genesisHex,
+              targetPosition: 0,
+            })
+          ).toBeNull();
+          serveCorruptTip = false;
+          expect(yield* tipMismatchBackfill(0)).toEqual(hashRecordBytes(fixture.records[0]!));
+
           const memberCustody = yield* makeNodeE2eeCustody({
             directory: join(directory, 'non-owner-sharing'),
             wrapper,
@@ -4973,18 +5095,27 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
             join(directory, 'sharing-unavailable.sqlite'),
             () => io.wall
           );
-          let sharingAvailable = false;
+          let sharingMode: 'throw' | 'policy-unavailable' | 'allowed' = 'policy-unavailable';
+          const refreshInputs: Array<{ fromIndex?: number; limit?: number }> = [];
           const sharingAuth = yield* makeCliE2eeExecutionAuthorization({
             workspaceId: 'workspace',
             credential: fixture.credential,
             runtime: trackedRuntime,
             forkJournal: sharingJournal,
             sharing: () =>
-              sharingAvailable
+              sharingMode === 'allowed'
                 ? Effect.succeed({ allowed: true } as const)
-                : Effect.fail(new Error('sharing-policy-temporarily-unavailable')),
+                : sharingMode === 'policy-unavailable'
+                  ? Effect.succeed({ allowed: false, reason: 'policy-unavailable' } as const)
+                  : Effect.fail(new Error('sharing-policy-temporarily-unavailable')),
             cloud: {
-              getHistory: async () => page(fixture.records, fixture.records.length),
+              getHistory: async (input) => {
+                refreshInputs.push({
+                  ...(input.fromIndex !== undefined ? { fromIndex: input.fromIndex } : {}),
+                  ...(input.limit !== undefined ? { limit: input.limit } : {}),
+                });
+                return page(fixture.records, fixture.records.length);
+              },
             },
           }).pipe(Effect.provideService(Clock.Clock, clock));
 
@@ -4997,6 +5128,10 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
               evidence: Uint8Array.of(9, 1),
             })
           ).toEqual({ status: 'conflict', ownerMembership: false, halted: false });
+          expect(refreshInputs[0]).toEqual({
+            fromIndex: fixture.records.length,
+            limit: E2EE_HISTORY_MAX_PAGE_RECORDS,
+          });
           expect(
             sharingJournal().listPendingLedgerClaims({
               workspaceId: 'workspace',
@@ -5007,7 +5142,16 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
             sharingJournal().listForkConflicts({ workspaceId: 'workspace', genesis: genesisHex })
           ).toHaveLength(0);
 
-          sharingAvailable = true;
+          sharingMode = 'throw';
+          expect(yield* sharingAuth.retryPendingLedgerClaims()).toBe(0);
+          expect(
+            sharingJournal().listPendingLedgerClaims({
+              workspaceId: 'workspace',
+              genesis: genesisHex,
+            })
+          ).toHaveLength(1);
+
+          sharingMode = 'allowed';
           expect(yield* sharingAuth.retryPendingLedgerClaims()).toBe(1);
           expect(
             sharingJournal().listPendingLedgerClaims({

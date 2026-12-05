@@ -1,4 +1,5 @@
 import { deviceByTransportKey, transportKeyHex } from '@lody/e2ee-core/protocol';
+import { E2EE_HISTORY_MAX_PAGE_RECORDS } from '@lody/cloud-api';
 import { decodeE2eeIntentRecord } from '@lody/shared';
 import { verifyExecutionIntent } from '@lody/e2ee-core/protocol';
 import { eraseIdentityPluginCustody } from '../../plugins/identity-plugin-vault';
@@ -744,7 +745,7 @@ export function makeSegmentedBeforeAnchorBackfill(options: {
   readonly pageLimit?: number;
   readonly signal?: AbortSignal;
 }) {
-  const limit = options.pageLimit ?? 256;
+  const limit = options.pageLimit ?? E2EE_HISTORY_MAX_PAGE_RECORDS;
   return (position: number) =>
     Effect.gen(function* () {
       const view = yield* options.ledger();
@@ -778,10 +779,16 @@ export function makeSegmentedBeforeAnchorBackfill(options: {
             ),
           catch: () => null,
         });
-        if (!historyPage || historyPage.recordsHex.length === 0) return null;
+        if (
+          !historyPage ||
+          historyPage.recordsHex.length === 0 ||
+          historyPage.startIndex !== nextIndex
+        ) {
+          return null;
+        }
         for (let idx = 0; idx < historyPage.recordsHex.length; idx++) {
-          const pos = historyPage.startIndex + idx;
-          if (pos < position || pos >= view.length) continue;
+          const pos = nextIndex + idx;
+          if (pos >= view.length) break;
           const raw = bytes(historyPage.recordsHex[idx]!);
           const actual = hex(hashRecordBytes(raw).toBytes());
           if (pos > position) {
@@ -798,22 +805,27 @@ export function makeSegmentedBeforeAnchorBackfill(options: {
           }
           hashByPosition.set(pos, actual);
         }
-        nextIndex = historyPage.startIndex + historyPage.recordsHex.length;
+        nextIndex = Math.min(view.length, nextIndex + historyPage.recordsHex.length);
         cursor = historyPage.nextCursor;
-        options.forkJournal().saveBackfillProgress({
-          ...progressScope,
-          nextIndex,
-          cursor,
-          verifiedHashes: Object.fromEntries(
-            [...hashByPosition.entries()].map(([k, v]) => [String(k), v])
-          ),
-        });
-        if (!cursor) break;
+        if (nextIndex < view.length) {
+          options.forkJournal().saveBackfillProgress({
+            ...progressScope,
+            nextIndex,
+            cursor,
+            verifiedHashes: Object.fromEntries(
+              [...hashByPosition.entries()].map(([k, v]) => [String(k), v])
+            ),
+          });
+          if (!cursor) break;
+        }
       }
       if (nextIndex < view.length) return null;
       const headAtTip = hashByPosition.get(view.length - 1);
       const targetHash = hashByPosition.get(position);
-      if (!headAtTip || !targetHash || headAtTip !== hex(view.head.toBytes())) return null;
+      if (!headAtTip || !targetHash || headAtTip !== hex(view.head.toBytes())) {
+        options.forkJournal().clearBackfillProgress(progressScope);
+        return null;
+      }
       options.forkJournal().clearBackfillProgress(progressScope);
       return Result.getOrThrow(Bytes.recordHash(bytes(targetHash)));
     }).pipe(Effect.catch(() => Effect.succeed(null)));

@@ -10,6 +10,7 @@ import {
 } from '@lody/e2ee-core/protocol';
 import { Cause, Clock, Context, Effect, Fiber, Result } from 'effect';
 import { z } from 'zod';
+import { E2EE_HISTORY_MAX_PAGE_RECORDS } from '@lody/cloud-api';
 import type { CloudE2eePort, E2eeMachineSharingView } from '@lody/platform';
 import { CloudE2eeLedgerOutage } from '../cloud-e2ee-errors';
 import { withinAuthorityLimit, type AuthorityStamp } from './authority-clock';
@@ -115,7 +116,7 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
     sharing?: (
       requesterDevice: string,
       localProjectId?: string
-    ) => Effect.Effect<{ allowed: boolean; isCurrent?: () => boolean }, unknown>;
+    ) => Effect.Effect<{ allowed: boolean; reason?: string; isCurrent?: () => boolean }, unknown>;
     sessionSharing?: (
       requesterDevice: string,
       sessionId: string,
@@ -191,9 +192,7 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
               credential: options.credential,
               ...(cursor
                 ? { cursor, checkpoint }
-                : status.position
-                  ? { after: status.position }
-                  : {}),
+                : { fromIndex: status.length, limit: E2EE_HISTORY_MAX_PAGE_RECORDS }),
             }),
           catch: (cause) => {
             options.onCredentialFailure?.(cause);
@@ -505,6 +504,9 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
         return { status: 'unavailable' as const };
       }
       if (!sharedResult.success.allowed) {
+        if (sharedResult.success.reason === 'policy-unavailable') {
+          return { status: 'unavailable' as const };
+        }
         return { status: 'denied' as const };
       }
       return {
@@ -708,6 +710,7 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
       if (!refreshed) {
         if (classified.status === 'conflict') {
           if (
+            input.ledgerPosition > 0 &&
             input.ledgerPosition < view.length - 1 &&
             options.runtime.resolveVerifiedHistoricalHash
           ) {
@@ -741,14 +744,23 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
       if (input.ledgerPosition < view.length - 1 && options.runtime.resolveVerifiedHistoricalHash) {
         const resolved = yield* options.runtime.resolveVerifiedHistoricalHash(input.ledgerPosition);
         if (resolved.status !== 'verified') {
-          scheduleBackgroundVerification(genesisHex, input, 'pending-verification');
-          return { status: 'unknown', reason: 'pending-verification' };
-        }
-        if (resolved.hash.equals(input.ledgerHead)) {
+          if (input.ledgerPosition === 0) {
+            const genesisRecordHash = Result.getOrThrow(Bytes.recordHash(view.genesis.toBytes()));
+            if (genesisRecordHash.equals(input.ledgerHead)) {
+              clearPending();
+              return { status: 'match' };
+            }
+            localHead = genesisRecordHash;
+          } else {
+            scheduleBackgroundVerification(genesisHex, input, 'pending-verification');
+            return { status: 'unknown', reason: 'pending-verification' };
+          }
+        } else if (resolved.hash.equals(input.ledgerHead)) {
           clearPending();
           return { status: 'match' };
+        } else {
+          localHead = resolved.hash;
         }
-        localHead = resolved.hash;
       } else if (classified.status === 'match') {
         clearPending();
         return { status: 'match' };
