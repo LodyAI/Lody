@@ -56,20 +56,25 @@ Translation: current
    - **清单路径：** `GET {httpOrigin}/e2ee/workspaces/{workspaceId}/snapshots/{stateDigest}/manifest` → 原始规范 CBOR `SnapshotManifestV7` 字节。
    - **分块路径：** `GET {httpOrigin}/e2ee/workspaces/{workspaceId}/snapshots/{stateDigest}/chunks/{chunkIndex}` → 原始分块字节，单块不超过 `2,097,152 B`（`E2EE_SNAPSHOT_CHUNK_MAX_BYTES`）。
    - **路径编码与不可变性：** 路径分段经 URI 编码；`stateDigest` 为 `tag 13` 检查点记录中的 `64` 位小写 hex；`chunkIndex` 为从 `0` 开始的非负整数（`0 <= chunkIndex < totalChunks`）。两类资源均按内容寻址且不可变。
-   - **认证头：**
+   - **认证头与 CORS：**
      - `Authorization: Bearer <account session token>`（活跃成员账号会话）；
      - `x-lody-e2ee-credential`（已绑定设备凭据，语义同 RPC 的 `credential`）；
      - `x-lody-cli-token`（CLI 令牌，语义同 RPC 的 `cliToken`）。
-     *（浏览器端需对 `GET` 与上述认证头配置 CORS。）*
+     - 浏览器 CORS 必须放行 `GET` 与上述认证头，并通过 `Access-Control-Expose-Headers` 暴露 `Content-Encoding` 与 `Content-Length`。
    - **响应格式：**
-     - `200`：`Content-Type: application/octet-stream`，返回未压缩的原始字节，必须带准确的 `Content-Length`，且**不得压缩**（无 `Content-Encoding`，确保传输字节与客户端预算一致）。
+     - `200`：`Content-Type: application/octet-stream`，返回未压缩的原始字节，必须带准确的 `Content-Length`，且不压缩（省略 `Content-Encoding` 或为 `identity`，并通过 `Access-Control-Expose-Headers` 暴露 `Content-Encoding` 与 `Content-Length`）。
      - `404`：对应快照清单或分块未存储。
-     - 其他拒绝（如 `401`、`403`）：`Content-Type: application/json`，返回 `{ "code": string }`（例如 `{ "code": "e2ee_device_revoked" }`）。
+     - 其他拒绝（如 `401`、`403`）：`Content-Type: application/json`，响应体**不超过 `1 KiB`（`1,024 B`）**，返回 `{ "code": string }`，其中 `code` 匹配 `^[a-z0-9_-]{1,64}$`（例如 `{ "code": "e2ee_device_revoked" }`）。
 
 3. **客户端流式读取与核验流程（与 `formats-v1` §7.2 一致）：**
-   - **读取前与流式限长：** 读取响应体之前，客户端若发现 `Content-Length` 缺失、格式非法或超出预算（清单不得超过 `64 + ceil(B / 2,097,152) * 32` 原始字节——`32 MiB` 邮件预算下 **`<= 576 B`**；分块不得超过 `2,097,152 B` 及预期分块大小），必须立即拒绝。流式读取响应体时，每收到字节即计入累计下载预算（被拒或重试不退还），一旦已收字节**超出剩余下载预算或超出声明的 `Content-Length`**，立即中止读取；最终收到的字节少于 `Content-Length` 时同样拒绝。
-   - 先请求清单路径，执行上述读取前与流式限长，检查 `snapshotVersion`（`> 7` 立即 `upgrade-required` 停机），并要求 `SnapshotManifestV7[1] == expectedStateDigest` 且 `0 < totalBytes <= B`。
-   - 按 `chunkIndex = 0 .. totalChunks - 1` 请求分块路径（可续跑），执行上述读取前与流式限长，按 `formats-v1` §7.2 核验每块的精确字节长度与 `chunkDigest[chunkIndex]` 后再保留。
+   - **读体前响应头校验：** 读取任何 `200` 响应体之前，客户端只要看到 `Content-Encoding` 存在且不是 `identity`，或 `Content-Length` 缺失、格式非法、超出对应上限，必须立即拒绝。
+   - **受限错误体解析：** 对 `404` 以外的非 `200` 响应，客户端流式最多读取 **`1 KiB`（`1,024 B`）** 再解析 JSON `{ "code": string }`；若超出 `1 KiB`、格式非法或 `code` 不匹配 `^[a-z0-9_-]{1,64}$`，则取消读取并按拒绝处理；合法的 `code` 原样上报。
+   - **清单单独限长与分块累计预算 `min(B, totalBytes)`：**
+     - **清单**单独限长为 `64 + ceil(B / 2,097,152) * 32` 原始字节（`32 MiB` 邮件预算下 **`<= 576 B`**），在读体前按 `Content-Length` 校验并在流式读取时执行；清单字节不计入分块预算 `B`。
+     - 预算 `B` **仅用于所有分块的尝试**，累计收到的分块字节不得超过 **`min(B, totalBytes)`**；失败和重试时已经收到的字节均**不退还**。
+     - 流式读取任何 `200` 清单或分块响应体时，一旦已收字节超出声明的 `Content-Length`、清单上限或剩余 `min(B, totalBytes)` 分块预算，立即中止读取；最终收到的字节少于 `Content-Length` 时同样拒绝。
+   - 先请求清单路径，执行上述读体前与流式校验，检查 `snapshotVersion`（`> 7` 立即 `upgrade-required` 停机），并要求 `SnapshotManifestV7[1] == expectedStateDigest` 且 `0 < totalBytes <= B`。
+   - 按 `chunkIndex = 0 .. totalChunks - 1` 请求分块路径（可续跑），执行上述读体前与流式校验（受 `min(B, totalBytes)` 与预期单块长度 `<= 2,097,152 B` 约束），按 `formats-v1` §7.2 核验每块的精确字节长度与 `chunkDigest[chunkIndex]` 后再保留。
    - 拼接 `snapshotBytes`、解码 `SnapshotV7`、验证 §7.1 全部不变量并确认重算的 `stateDigest == expectedStateDigest`，之后才原子替换本地快照与加入锚点。
 
 ### 读权限

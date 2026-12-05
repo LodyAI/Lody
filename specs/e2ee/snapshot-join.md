@@ -154,36 +154,53 @@ position-based ledger paging, aligned with [formats-v1 §7.2](formats-v1.md#72-c
      record; `chunkIndex` is a zero-based non-negative integer
      (`0 <= chunkIndex < totalChunks`). Both resources are content-addressed and
      immutable.
-   - **Authentication headers:**
+   - **Authentication headers & CORS:**
      - `Authorization: Bearer <account session token>` (active member account session);
      - `x-lody-e2ee-credential` (bound device credential, same semantics as RPC `credential`);
      - `x-lody-cli-token` (CLI token, same semantics as RPC `cliToken`).
-     *(Browser clients require CORS allowance for `GET` and these auth headers.)*
+     - Browser CORS MUST allow `GET` and these auth headers, and MUST expose
+       `Content-Encoding` and `Content-Length` via `Access-Control-Expose-Headers`.
    - **Responses:**
      - `200`: `Content-Type: application/octet-stream`, raw uncompressed bytes
-       with an exact `Content-Length` header and **no** `Content-Encoding`
-       (compression is forbidden so wire bytes match the client's byte budget).
+       with an exact `Content-Length` header and no compression (`Content-Encoding`
+       omitted or `identity`, exposed via `Access-Control-Expose-Headers` alongside
+       `Content-Length`).
      - `404`: snapshot manifest or chunk is not stored.
      - Other refusals (e.g. `401`, `403`): `Content-Type: application/json` body
-       `{ "code": string }` (for example, `{ "code": "e2ee_device_revoked" }`).
+       of **at most `1 KiB` (`1,024 B`)** carrying `{ "code": string }` where
+       `code` matches `^[a-z0-9_-]{1,64}$` (for example,
+       `{ "code": "e2ee_device_revoked" }`).
 
 3. **Client streaming read and verification sequence (aligned with `formats-v1` §7.2):**
-   - **Pre-body and streaming bounds:** Before reading the response body, the
-     client MUST refuse a missing, malformed, or over-budget `Content-Length`
-     (including a manifest `Content-Length` exceeding
-     `64 + ceil(B / 2,097,152) * 32` raw bytes — **`<= 576 B`** under the
-     `32 MiB` email budget — or a chunk `Content-Length` exceeding
-     `2,097,152 B` / expected chunk size). While streaming the body, the client
-     charges every received byte against the cumulative download budget (never
-     refunded on rejection or retry), **aborts immediately** as soon as received
-     bytes exceed either the declared `Content-Length` or the remaining download
-     budget, and refuses any truncated/short body whose final length is less than
-     `Content-Length`.
-   - Fetch the manifest route, enforce the pre-body and streaming bounds above,
+   - **Pre-body header checks:** Before reading any `200` response body, the
+     client MUST reject the response if `Content-Encoding` is present and not
+     `identity`, or if `Content-Length` is missing, malformed, or exceeds the
+     applicable limit.
+   - **Bounded error-body parsing:** For any non-`200` response other than `404`,
+     the client stream-reads **at most `1 KiB` (`1,024 B`)** and parses JSON
+     `{ "code": string }`; if the body exceeds `1 KiB`, is malformed, or `code`
+     does not match `^[a-z0-9_-]{1,64}$`, the client cancels reading and treats
+     the response as a refusal; a valid `code` is surfaced verbatim.
+   - **Separate manifest cap & cumulative chunk budget `min(B, totalBytes)`:**
+     - The **manifest** has its own separate raw-byte cap of
+       `64 + ceil(B / 2,097,152) * 32` bytes (**`<= 576 B`** under the `32 MiB`
+       email budget), enforced both via `Content-Length` before reading and while
+       streaming; manifest bytes are not charged against the chunk budget `B`.
+     - Budget `B` applies to **all chunk download attempts combined**: cumulative
+       received chunk bytes MUST NOT exceed **`min(B, totalBytes)`**. Every
+       received byte is charged immediately and **never refunded** on chunk
+       rejection or retry.
+     - While streaming any `200` manifest or chunk body, the client **aborts
+       immediately** as soon as received bytes exceed the declared
+       `Content-Length`, the manifest cap, or the remaining `min(B, totalBytes)`
+       chunk budget, and refuses any truncated/short body whose final length is
+       less than `Content-Length`.
+   - Fetch the manifest route, enforce the pre-body and streaming checks above,
      check `snapshotVersion` (`> 7 -> upgrade-required` halt), and require
      `SnapshotManifestV7[1] == expectedStateDigest` and `0 < totalBytes <= B`.
    - Fetch the chunk route for `chunkIndex = 0 .. totalChunks - 1` (resumably),
-     enforcing the pre-body and streaming bounds, exact byte length, and
+     enforcing the pre-body and streaming checks (against `min(B, totalBytes)`
+     and the expected chunk byte length `<= 2,097,152 B`), exact byte length, and
      `chunkDigest[chunkIndex]` per `formats-v1` §7.2 before retaining each chunk.
    - Reassemble `snapshotBytes`, decode `SnapshotV7`, verify all §7.1 invariants
      and recomputed `stateDigest == expectedStateDigest`, and only then atomically
