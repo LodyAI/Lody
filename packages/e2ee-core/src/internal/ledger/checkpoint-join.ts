@@ -1,9 +1,9 @@
 import { Result } from 'effect';
 import * as Bytes from '../foundation/bytes';
-import { bytesEqual } from '../foundation/cbor';
+import { bytesEqual, decodeRetainedCbor } from '../foundation/cbor';
 import { LedgerError, type LedgerErrorCode } from './errors';
 import { decodeRecord, hashRecordBytes, isCheckpointPosition, isEpochPublication } from './records';
-import { extendLedger, restoreVerifiedState, type LedgerView } from './replay';
+import { exportVerifiedState, extendLedger, restoreVerifiedState, type LedgerView } from './replay';
 import { decodeSnapshotV7, encodeRetainedStateV7, type RetainedEpochPublication } from './state-v7';
 
 type Res<A> = Result.Result<A, LedgerError>;
@@ -111,6 +111,41 @@ export function resolveAdmissionAnchor(input: {
   });
 }
 
+/**
+ * The point a device joined from, retained with its state (formats-v1 §8.1 `joinAnchor`): the
+ * snapshot's position `p - 1`, head and `stateDigest`. A rejoin after a local storage format
+ * change fetches the checkpoint at `position + 1` and its snapshot by this digest.
+ */
+export interface JoinAnchorState {
+  readonly position: number;
+  readonly head: Bytes.RecordHash;
+  readonly stateDigest: Bytes.StateDigest;
+}
+
+/**
+ * The join anchor of a genuine view, read from this device's own retained export: `null` for a
+ * full-history view (its anchor chain starts at genesis), `unauthorized` for an unknown view.
+ */
+export function joinAnchorOf(view: LedgerView): Res<JoinAnchorState | null> {
+  return Result.gen(function* () {
+    const exported = yield* exportVerifiedState(view);
+    const root = decodeRetainedCbor(exported.bytes);
+    if (Result.isFailure(root) || !Array.isArray(root.success)) return yield* fail('canonical');
+    const fields = root.success as readonly unknown[];
+    if (fields[2] === 0) return null;
+    const anchor = fields[3];
+    if (!Array.isArray(anchor) || anchor.length !== 3) return yield* fail('canonical');
+    const [position, head, stateDigest] = anchor as unknown[];
+    if (typeof position !== 'number' || !Number.isSafeInteger(position))
+      return yield* fail('canonical');
+    return Object.freeze({
+      position,
+      head: yield* lift(Bytes.recordHash(head)),
+      stateDigest: yield* lift(Bytes.stateDigest(stateDigest)),
+    });
+  });
+}
+
 /** What {@link verifyCheckpointJoin} verifies; the anchor's facts come from the entry path. */
 export interface CheckpointJoinInput {
   readonly genesis: Bytes.GenesisHash;
@@ -118,8 +153,13 @@ export interface CheckpointJoinInput {
   readonly position: number;
   /** The tag 13 record at `position`. */
   readonly checkpointRecord: Uint8Array;
-  /** Its out-of-band authenticated hash; omitted only on an email invitation's first use. */
+  /** Its out-of-band authenticated hash; omitted only on an email invitation's first use or a rejoin. */
   readonly checkpointHash?: Bytes.RecordHash | undefined;
+  /**
+   * A retained {@link JoinAnchorState} this device verified before (a rejoin after a local
+   * format change): the checkpoint must follow exactly that head and carry that digest.
+   */
+  readonly anchorState?: JoinAnchorState | undefined;
   /** `SnapshotV7` bytes the checkpoint's `stateDigest` must match. */
   readonly snapshot: Uint8Array;
   /** The download budget the snapshot was fetched under. */
@@ -157,6 +197,14 @@ export function verifyCheckpointJoin(input: CheckpointJoinInput): Res<LedgerView
     )
       return yield* fail('checkpoint-mismatch');
     const stateDigest = body.operation.stateDigest.toBytes();
+    const pinned = input.anchorState;
+    if (
+      pinned !== undefined &&
+      (pinned.position !== position - 1 ||
+        !pinned.head.equals(body.previousHash) ||
+        !bytesEqual(pinned.stateDigest.toBytes(), stateDigest))
+    )
+      return yield* fail('checkpoint-mismatch');
     const decoded = yield* decodeSnapshotV7(input.snapshot, {
       expectedStateDigest: stateDigest,
       budget: input.budget,

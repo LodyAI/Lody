@@ -11,6 +11,7 @@ import {
   LedgerPinStore,
 } from '../../services/ledger';
 import { claimedRetainedHead } from './state-v7';
+import { verifyCheckpointJoin, type CheckpointJoinInput } from './checkpoint-join';
 import { LedgerViewSourceError } from '../../services/errors';
 import { LedgerFeedStore, type LedgerFeedTail } from '../../services/stores';
 import { WorkspaceScope } from '../../services/workspace';
@@ -79,9 +80,20 @@ export interface SnapshotFeedOrigin {
   readonly offset: string;
 }
 
-/** Where a {@link LedgerFeed} starts: genesis, an endorsed snapshot, or this caller's retained v5 state and source position. */
+/**
+ * A checkpoint a feed starts from instead of genesis (specs/e2ee/snapshot-join.md): the join
+ * input whose anchor the entry path authenticated, verified again on every open, and the source
+ * offset right after the checkpoint record. Stored bytes and offsets never select the anchor.
+ */
+export interface CheckpointFeedOrigin {
+  readonly join: CheckpointJoinInput;
+  readonly offset: string;
+}
+
+/** Where a {@link LedgerFeed} starts: genesis, a checkpoint join, an endorsed snapshot, or this caller's retained state and source position. */
 export type LedgerFeedOrigin =
   | { readonly kind: 'genesis'; readonly record: Uint8Array }
+  | { readonly kind: 'checkpoint'; readonly checkpoint: CheckpointFeedOrigin }
   | { readonly kind: 'snapshot'; readonly snapshot: SnapshotFeedOrigin }
   | { readonly kind: 'retained'; readonly state: RetainedLedgerState; readonly offset: string };
 
@@ -128,6 +140,27 @@ const verifyOrigin = (anchor: Bytes.GenesisHash, origin: LedgerFeedOrigin, maxBy
           })
         );
         return { bytes, view, offset: '-1', bootstrap: true };
+      }
+      if (origin.kind === 'checkpoint') {
+        const source = origin.checkpoint;
+        const join = source.join;
+        if (
+          !(join.snapshot instanceof Uint8Array) ||
+          join.snapshot.length < 1 ||
+          join.snapshot.length > maxBytes ||
+          !validLedgerOffset(source.offset)
+        )
+          throw fail('invalid-frame');
+        if (!anchor.equals(join.genesis)) throw fail('wrong-parent');
+        const view = Result.getOrThrow(
+          verifyCheckpointJoin({ ...join, budget: Math.min(join.budget, maxBytes) })
+        );
+        return {
+          bytes: new Uint8Array(join.snapshot),
+          view,
+          offset: source.offset,
+          bootstrap: false,
+        };
       }
       if (origin.kind === 'retained') {
         if (!validLedgerOffset(origin.offset)) throw fail('retained-cache-invalid');

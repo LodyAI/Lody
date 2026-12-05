@@ -1,8 +1,15 @@
-import { Result } from 'effect';
+import { Context, Effect, Layer, Result } from 'effect';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join as joinPath } from 'node:path';
+import { LedgerFeed } from '../../src/index';
+import { LedgerFeedSource, WorkspaceScope } from '../../src/services';
+import { sqliteLedgerFeedStore, sqliteLedgerPinStore } from '../../src/adapters/node-sqlite';
 import { describe, expect, it } from 'vitest';
 import * as Bytes from '../../src/internal/foundation/bytes';
 import {
   authenticateBackwardChain,
+  joinAnchorOf,
   resolveAdmissionAnchor,
   verifyCheckpointJoin,
 } from '../../src/internal/ledger/checkpoint-join';
@@ -120,5 +127,76 @@ describe('checkpoint join (formats-v1 §4.7, §7–§8)', () => {
         })
       )
     ).toBe('canonical');
+  });
+
+  it('keeps the join anchor and rejoins from it after a local format change', () => {
+    const view = Result.getOrThrow(join());
+    expect(Result.getOrThrow(joinAnchorOf(full))).toBe(null);
+    const anchor = Result.getOrThrow(joinAnchorOf(view))!;
+    expect(anchor.position).toBe(128);
+    expect(anchor.head.equals(hashOf(128))).toBe(true);
+    expect(toHex(anchor.stateDigest.toBytes())).toBe(vector.snapshotV7.stateDigest);
+    const rejoined = Result.getOrThrow(join({ checkpointHash: undefined, anchorState: anchor }));
+    expect(rejoined.head.equals(hashOf(129))).toBe(true);
+    expect(
+      code(join({ checkpointHash: undefined, anchorState: { ...anchor, head: hashOf(127) } }))
+    ).toBe('checkpoint-mismatch');
+  });
+
+  it('opens and reopens a LedgerFeed from the checkpoint origin and refuses a wrong anchor', async () => {
+    const directory = mkdtempSync(joinPath(tmpdir(), 'checkpoint-feed-'));
+    const stores = Layer.mergeAll(
+      sqliteLedgerFeedStore({ path: joinPath(directory, 'feed.sqlite'), mode: 'create-or-open' }),
+      sqliteLedgerPinStore({ path: joinPath(directory, 'pin.sqlite'), mode: 'create-or-open' })
+    ).pipe(Layer.provideMerge(Layer.succeed(WorkspaceScope, { genesis })));
+    const source = Layer.succeed(LedgerFeedSource, {
+      readAfter: (offset: string) =>
+        Effect.succeed({ requestOffset: offset, nextOffset: offset, records: [], upToDate: true }),
+    });
+    const open = (checkpointHash: Bytes.RecordHash) =>
+      Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const ctx = yield* Layer.build(
+              LedgerFeed.layer({
+                origin: {
+                  kind: 'checkpoint',
+                  checkpoint: {
+                    join: {
+                      genesis,
+                      position: 129,
+                      checkpointRecord: records[129]!,
+                      checkpointHash,
+                      snapshot,
+                      budget,
+                    },
+                    offset: 'after-129',
+                  },
+                },
+                expected: { head: hashOf(129), length: 130 },
+                budget: { maxRecords: 1000, maxBytes: 8_000_000 },
+              }).pipe(Layer.provide(stores), Layer.provide(source))
+            );
+            const state = yield* Context.get(ctx, LedgerFeed).current();
+            return {
+              head: state.view.head,
+              length: state.view.length,
+              offset: state.offset,
+              anchor: Result.getOrThrow(joinAnchorOf(state.view)),
+            };
+          })
+        )
+      );
+    try {
+      const first = await open(hashOf(129));
+      expect(first.length).toBe(130);
+      expect(first.offset).toBe('after-129');
+      expect(first.anchor?.position).toBe(128);
+      const again = await open(hashOf(129));
+      expect(again.head.equals(first.head)).toBe(true);
+      await expect(open(hashOf(127))).rejects.toMatchObject({ _tag: 'LedgerFeedError' });
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 });
