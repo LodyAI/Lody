@@ -78,6 +78,12 @@ import {
   resolveNativeWindowTheme
 } from '../../window-theme'
 import { writeStartupThemeSource } from '../../theme-settings'
+import {
+  collectDesktopNativeDiagnostics,
+  nativeEngineSwitchView,
+  recordNativeEngineRemote,
+  setNativeEngineSetting
+} from '../../native-engine-switch'
 import { formatUnknownError, normalizeExternalHttpUrl } from '../../utils'
 import {
   applyAutoLaunchSettings,
@@ -753,6 +759,40 @@ export class AppIpc extends ProductWindowIpcService {
   @IpcMethod()
   async getPreventSleepEnabled() {
     return { enabled: getIpcServiceDeps().cliService.getPreventSleepEnabled() }
+  }
+
+  @IpcMethod()
+  async getNativeEngineSwitch() {
+    return nativeEngineSwitchView()
+  }
+
+  /** Stores the choice; it applies after Lody restarts. */
+  @IpcMethod()
+  async setNativeEngineEnabled(enabledRaw: boolean) {
+    if (typeof enabledRaw !== 'boolean') return nativeEngineSwitchView()
+    return setNativeEngineSetting(enabledRaw)
+  }
+
+  /** The remote switch a signed-in cloud window received; ignored by local builds. */
+  @IpcMethod()
+  async reportNativeEngineRemote(disabledRaw: boolean) {
+    if (typeof disabledRaw !== 'boolean') return nativeEngineSwitchView()
+    return recordNativeEngineRemote(disabledRaw)
+  }
+
+  /** Counts-only native engine diagnostics for an encrypted workspace's bug report. */
+  @IpcMethod()
+  async collectNativeDiagnostics(workspaceId: unknown) {
+    assertProductWindowSender(getIpcContext().event)
+    if (typeof workspaceId !== 'string' || !workspaceId) throw new Error('Invalid workspace')
+    return collectDesktopNativeDiagnostics(workspaceId)
+  }
+
+  /** Applies a changed native engine switch through the normal quit barrier. */
+  @IpcMethod()
+  async relaunchForNativeEngine(): Promise<RelaunchQuitOutcome> {
+    assertProductWindowSender(getIpcContext().event)
+    return quitAndRelaunch()
   }
 
   @IpcMethod()

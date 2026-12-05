@@ -7800,5 +7800,21 @@
   "cloudMachines.compute.errorFallback": "La máquina en la nube encontró un error. Intenta activarla de nuevo o elimínala y vuelve a crearla.",
   "cloudMachines.schedules.upgrade": "Actualiza esta máquina en la nube para usar programaciones.",
   "cloudMachines.schedules.offlineRequired": "Conéctate a internet antes de guardar o actualizar una programación de máquina en la nube.",
-  "cloudMachines.schedules.syncFailed": "No se pudo sincronizar la alarma de programación de la máquina en la nube. Verifica tu conexión e inténtalo de nuevo."
+  "cloudMachines.schedules.syncFailed": "No se pudo sincronizar la alarma de programación de la máquina en la nube. Verifica tu conexión e inténtalo de nuevo.",
+  "settings.nativeEngine.label": "Experimental: motor nativo",
+  "settings.nativeEngine.helperCloud": "Los espacios de trabajo cifrados se sincronizan con el motor nativo en este ordenador.",
+  "settings.nativeEngine.helperLocal": "Los datos del espacio de trabajo de este ordenador los guarda el motor nativo.",
+  "settings.nativeEngine.environment": "Definido por una variable de entorno.",
+  "settings.nativeEngine.restartPending": "Reinicia Lody para aplicar este cambio.",
+  "settings.nativeEngine.restartNote": "Los cambios se aplican al reiniciar Lody.",
+  "settings.nativeEngine.restart": "Reiniciar ahora",
+  "settings.nativeEngine.remote": "Desactivado por Lody por ahora.",
+  "nativeEngine.remoteDisabled.title": "Reinicia Lody para terminar de desactivar el motor nativo",
+  "nativeEngine.remoteDisabled.description": "Lody ha desactivado el motor nativo experimental. Tus datos se conservan y vuelven al método anterior al reiniciar.",
+  "bugReport.nativeDiagnosticsInclude": "Incluir diagnósticos del motor nativo",
+  "bugReport.nativeDiagnosticsHint": "Solo recuentos, minutos desde cada evento y estados: sin contenido, claves, tokens ni ID. Esto es exactamente lo que se envía.",
+  "bugReport.nativeDiagnosticsPreview": "Mostrar lo que se enviará",
+  "bugReport.nativeDiagnosticsUploading": "Se están subiendo los diagnósticos del motor nativo. Puedes cerrar esta ventana.",
+  "bugReport.nativeDiagnosticsFailed": "Tu informe se guardó, pero no se pudieron adjuntar los diagnósticos del motor nativo. Vuelve a intentarlo.",
+  "bugReport.nativeDiagnosticsUploaded": "Se subieron los diagnósticos del motor nativo."
 }

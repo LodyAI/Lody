@@ -230,6 +230,26 @@ const PatchOp = z.discriminatedUnion('op', [
     .strict(),
   z.object({ op: z.literal('move'), from: DocPath, to: DocPath }).strict(),
 ]);
+/** A renderer replica's legacy backlog: its claim, and each item it settles. */
+export const NativeLegacyBacklogSchema = Workspace.extend({ source: RendererSource }).strict();
+/** `restart`: the replica was written on the legacy path since its last complete replay. */
+export const NativeLegacyBacklogBeginSchema = NativeLegacyBacklogSchema.extend({
+  restart: z.boolean().optional(),
+}).strict();
+export const NativeLegacyBacklogSettleSchema = NativeLegacyBacklogSchema.extend({
+  key: z.string().min(1).max(1024),
+  outcome: z.enum(['written', 'refused', 'skipped']),
+}).strict();
+/** A Session's engine version, read before a backlog replay writes into it. */
+export const NativeSessionVersionSchema = SessionDocTarget.strict();
+export const NativeRemoteWaitSchema = Workspace.extend({
+  timeoutMs: z
+    .number()
+    .int()
+    .positive()
+    .max(5 * 60_000),
+}).strict();
+
 export const NativeDocPatchSchema = SessionDocTarget.extend({
   ops: z.array(PatchOp).min(1).max(256),
   precondition: z.union([

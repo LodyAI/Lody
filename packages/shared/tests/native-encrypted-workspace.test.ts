@@ -1,5 +1,6 @@
 import { createPrivateKey, createPublicKey } from 'node:crypto';
 import { createServer, request as httpRequest } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
 import type { AddressInfo } from 'node:net';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -7,11 +8,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startDevServer } from '@loro-dev/sqlite-riverrun';
-import type { RepoClient } from '@loro-dev/loro-repo-client';
-import { connectEngine } from '@loro-dev/loro-repo-client/node';
+import { META_ROOM, type RepoClient } from '@loro-dev/loro-repo-client';
+import { connectEngine, EngineNotServingError } from '@loro-dev/loro-repo-client/node';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { connectNativeRepo } from '../src/node/native-repo';
-import { LoroDoc } from 'loro-crdt';
+import {
+  clearMigrationMarkers,
+  connectNativeRepo,
+  readLegacyBacklogProgress,
+  resetLegacyBacklogProgress,
+  nativeRemoteReady,
+  pullNativeRooms,
+  settleLegacyBacklogItem,
+} from '../src/node/native-repo';
+import { LoroDoc, LoroMap } from 'loro-crdt';
 import {
   commitDocUpdates,
   createDocRoom,
@@ -32,6 +41,29 @@ import {
 } from '../src/node/native-encrypted-workspace';
 import { createLoroStreamUrl, getLoroStreamIdForDocId, type WorkspaceId } from '../src';
 import { isNativeLoroStreamsWebSocketEnabled } from '../src/loro-streams-websocket';
+import { ExternalMetadataNotCommittedError, LoroRepo, type JsonObject } from 'loro-repo';
+import { FileSystemStorageAdaptor } from 'loro-repo/storage/filesystem';
+import { createHistoryWriter } from '../src/history-writer';
+import {
+  deferredScope,
+  isPermanentReplayRefusal,
+  legacyConfirmedVersions,
+  replayLegacyBacklog,
+  replayLegacyBacklogUntilDone,
+  type LegacyBacklogReplay,
+  type LegacyBacklogScope,
+} from '../src/native-legacy-backlog';
+import { createNativeWorkspaceMeta } from '../src/node/native-workspace-meta';
+import { collectNativeEngineDiagnostics } from '../src/node/native-diagnostics';
+import { createRemoteHistoryCommands } from '../src/session-data/remote-document';
+import { commitFlockPayloads } from '../src/node/native-flock-docs';
+import {
+  authorizeSessionPatch,
+  isNativeFlockDocId,
+  isNativeReplicaDocId,
+  isNativeSessionDocId,
+} from '../src/native-workspace-meta-ipc';
+import type { SessionHistory } from '../src';
 
 const hostScript = fileURLToPath(new URL('./fixtures/native-repo-host.mjs', import.meta.url));
 /** While set, a relaunch starts nothing: the host stays down. */
@@ -243,6 +275,41 @@ const revoke = (
   });
 
 describe('native encrypted workspace', () => {
+  it('reports a content remote whose certificate nobody trusts as tls_untrusted, never its URL', async () => {
+    const pem = (name: string) =>
+      readFile(fileURLToPath(new URL(`./fixtures/untrusted-tls/${name}`, import.meta.url)));
+    const server = createHttpsServer(
+      { key: await pem('key.pem'), cert: await pem('cert.pem') },
+      (_request, response) => response.end()
+    );
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    cleanups.push(
+      () => new Promise<void>((resolve) => server.close(() => resolve()).closeAllConnections())
+    );
+    const a = await device('a', `https://127.0.0.1:${(server.address() as AddressInfo).port}`);
+    const wa = await a.attach();
+    cleanups.push(async () => wa.close());
+    await createDocRoom(a.client, ws, room.id);
+    await write(a.client, 'over a certificate nobody trusts');
+    const report = () =>
+      collectNativeEngineDiagnostics({
+        switch: { workspaceMeta: true, encrypted: true, source: 'environment' },
+        dataDir: a.dataDir,
+        workspaceId: ws,
+        client: a.client,
+      });
+    await expect
+      .poll(async () => (await report()).workspace.remotes.map((each) => each.lastErrorClass), {
+        timeout: 30_000,
+      })
+      .toContain('tls_untrusted');
+    const [status] = await a.client.getRemoteStatus(ws, NATIVE_CONTENT_REMOTE_ID);
+    expect(status?.lastError).toMatch(/certificate/i);
+    const text = JSON.stringify(await report());
+    for (const secret of ['127.0.0.1', 'https', 'UnknownIssuer'])
+      expect(text).not.toContain(secret);
+  }, 60_000);
+
   it('replicates encrypted rooms through the legacy stream URL, and the server sees only ciphertext', async () => {
     const baseUrl = await streamsServer();
     const a = await device('a', baseUrl);
@@ -286,6 +353,87 @@ describe('native encrypted workspace', () => {
       })
     ).toBe(0);
     expect(connected).toBe(false);
+  }, 60_000);
+
+  it('counts the writes of a first attach made offline as not uploaded, until the remote takes them', async () => {
+    const baseUrl = await streamsServer();
+    const a = await device('a', baseUrl);
+    a.network.online = false;
+    const wa = await a.attach();
+    cleanups.push(async () => wa.close());
+    await createDocRoom(a.client, ws, room.id);
+    await write(a.client, 'offline-first');
+    const connect = async () => ({ client: a.client });
+    await expect(a.client.getRemoteStatus(ws, NATIVE_CONTENT_REMOTE_ID)).rejects.toThrow(
+      /not configured/
+    );
+    expect(await nativeEncryptedPendingUpload(a.dataDir, ws, connect)).toBeGreaterThan(0);
+
+    a.network.online = true;
+    await wa.refresh();
+    expect((await a.client.syncNamespace(ws, NATIVE_CONTENT_REMOTE_ID)).blockedRooms).toBe(0);
+    await expect
+      .poll(() => nativeEncryptedPendingUpload(a.dataDir, ws, connect), { timeout: 20_000 })
+      .toBe(0);
+  }, 60_000);
+
+  it('an attachment whose first key install fails still attaches, and a write made meanwhile lands once keys install', async () => {
+    const baseUrl = await streamsServer();
+    const a = await device('a', baseUrl);
+    const b = await device('b', baseUrl);
+
+    let accountOpen = false;
+    const failures: unknown[] = [];
+    const retries: Array<() => void> = [];
+    const wa = await attachNativeEncryptedWorkspace({
+      client: a.client,
+      workspaceId: ws,
+      genesisHash,
+      writer: a.writer,
+      contentToken: async () => ({
+        token: 'token-a',
+        bucketId,
+        gatewayBaseUrl: baseUrl,
+        expiresIn: 480,
+      }),
+      syncKeyring: async () => {
+        if (!accountOpen) throw new Error('e2ee_account_unavailable');
+        await a.client.keyringConfigure(ws, genesis);
+        await a.client.keyringAdmit(ws, a.ledger.admitted);
+        await a.client.keyringInstallEpoch(ws, 0, epochKey);
+        await a.client.keyringSetSigner(ws, a.writer, seeds.a);
+        await a.client.keyringSetSealEpoch(ws, 0);
+        return { mayWrite: true };
+      },
+      pendingWipe: memoryWipe(),
+      identities: nativeLocalIdentities(a.dataDir, ws),
+      onInstallFailure: (error) => failures.push(error),
+      scheduleRetry: (retry) => {
+        retries.push(retry);
+        return () => {};
+      },
+    });
+    cleanups.push(async () => wa.close());
+    expect(failures).toHaveLength(1);
+    expect(retries).toHaveLength(1);
+
+    await createDocRoom(a.client, ws, room.id);
+    const pending = write(a.client, 'from-a-while-locked');
+    accountOpen = true;
+    retries.shift()!();
+    await pending;
+    await vi.waitFor(
+      async () =>
+        expect((await a.client.syncNamespace(ws, NATIVE_CONTENT_REMOTE_ID)).blockedRooms).toBe(0),
+      { timeout: 20_000, interval: 100 }
+    );
+    const wb = await b.attach();
+    cleanups.push(async () => wb.close());
+    expect(
+      await createNativeRemoteHistoryPort(b.client, ws, room.id).readPath(['session'])
+    ).toEqual({
+      note: 'from-a-while-locked',
+    });
   }, 60_000);
 
   it('a first read of a room another device wrote pulls it before answering', async () => {
@@ -363,7 +511,7 @@ describe('native encrypted workspace', () => {
     expect(JSON.stringify((await b.client.readDoc(ws, room)).value)).toContain('written-offline');
   }, 60_000);
 
-  it('an attachment opened offline configures its remote on a backoff, without a refresh', async () => {
+  it('an attachment opened offline configures its remote on a backoff capped at 30 s, without a refresh', async () => {
     const baseUrl = await streamsServer();
     const a = await device('a', baseUrl);
     const b = await device('b', baseUrl);
@@ -374,8 +522,14 @@ describe('native encrypted workspace', () => {
     await write(a.client, 'written-offline');
     expect(a.retries.map((entry) => entry.delayMs)).toEqual([1_000]);
 
-    a.retries.shift()!.retry();
-    await vi.waitFor(() => expect(a.retries.map((entry) => entry.delayMs)).toEqual([2_000]));
+    const delays = [1_000];
+    for (let attempt = 0; attempt < 7; attempt += 1) {
+      const failed = a.retries.length;
+      a.retries.shift()!.retry();
+      await vi.waitFor(() => expect(a.retries).toHaveLength(failed));
+      delays.push(a.retries[0]!.delayMs);
+    }
+    expect(delays).toEqual([1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000]);
 
     a.network.online = true;
     a.retries.shift()!.retry();
@@ -586,11 +740,8 @@ describe('native encrypted workspace', () => {
       cleanups.push(async () => wa.close());
       cleanups.push(async () => wb.close());
       for (const d of [a, b]) await createDocRoom(d.client, ws, room.id);
-      /**
-       * A live room of `a` reads `b`'s write over the expected transport; when
-       * `exclusive`, never over the other.
-       */
-      const readsLive = async (note: string, exclusive: boolean) => {
+      /** A live room of `a` reads `b`'s write over the expected transport, never the other. */
+      const readsLive = async (note: string) => {
         const from = proxy.seen.length;
         const interest = await a.client.holdRoomInterest(ws, [room]);
         await write(b.client, note);
@@ -604,15 +755,537 @@ describe('native encrypted workspace', () => {
           .poll(() => proxy.seen.slice(from), { timeout: 30_000 })
           .toContain(row.expected);
         await interest.release();
-        if (exclusive && row.absent) expect(proxy.seen.slice(from)).not.toContain(row.absent);
+        if (row.absent) expect(proxy.seen.slice(from)).not.toContain(row.absent);
       };
-      await readsLive('live-before-restart', true);
+      await readsLive('live-before-restart');
 
       const before = a.syncs();
       process.kill(await hostPid(a.dataDir), 'SIGKILL');
       await expect.poll(() => a.syncs() > before, { timeout: 30_000 }).toBe(true);
-      await readsLive('live-after-restart', false);
+      await readsLive('live-after-restart');
     },
     90_000
   );
+});
+
+describe("a desktop's legacy backlog on the native engine", () => {
+  const turn = (id: string, items?: unknown[]) =>
+    ({
+      id,
+      role: 'user',
+      timestamp: '2026-01-01T00:00:00Z',
+      items: items ?? [{ type: 'text', text: id }],
+      fileDiff: [],
+    }) as SessionHistory;
+  const source = 'renderer:replica';
+  type Device = Awaited<ReturnType<typeof device>>;
+  const room = (docId: string) => ({ kind: 'loro_doc' as const, id: docId });
+  const metaOf = (d: Device) => {
+    const meta = createNativeWorkspaceMeta(d.client, ws, (reason) => new Error(reason));
+    cleanups.push(() => meta.close());
+    return meta;
+  };
+  const uploaded = (d: Device) =>
+    vi.waitFor(
+      async () => expect(await nativeEncryptedPendingUpload(d.dataDir, ws, async () => d)).toBe(0),
+      { timeout: 30_000, interval: 200 }
+    );
+  const historyOn = async (d: Device, docId: string) => {
+    await createDocRoom(d.client, ws, docId);
+    await d.client.syncRooms(ws, [room(docId)], NATIVE_CONTENT_REMOTE_ID);
+    const value = await createNativeRemoteHistoryPort(d.client, ws, docId).readPath(['history']);
+    return Array.isArray(value) ? (value as { id: string; items?: unknown[] }[]) : [];
+  };
+  /** A Session another device already uploaded. */
+  const serverSession = async (d: Device, docId: string, turns: SessionHistory[]) => {
+    await createDocRoom(d.client, ws, docId);
+    const commands = createRemoteHistoryCommands(
+      createNativeRemoteHistoryPort(d.client, ws, docId)
+    );
+    for (const each of turns) await commands.appendTurn(each);
+    await uploaded(d);
+  };
+  /**
+   * The released desktop's replica: `docId` as `from` holds it, recorded as
+   * confirmed by its remote (or an empty replica when `from` is absent).
+   */
+  const legacyReplica = async (from?: { d: Device; docId: string }) => {
+    const dir = await mkdtemp(join(tmpdir(), 'lody-legacy-renderer-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const cursors = new Map<string, { version: Record<string, number> }>();
+    const repo = () =>
+      LoroRepo.create<JsonObject>({
+        storageAdapter: new FileSystemStorageAdaptor({ baseDir: dir }),
+        metaDebounceCommitMs: 0,
+      });
+    if (from) {
+      const released = await repo();
+      const { doc } = await released.openPersistedDoc(from.docId);
+      doc.import((await from.d.client.exportLoroRaw(ws, room(from.docId))).bytes);
+      await released.persistDocNow(from.docId, doc);
+      cursors.set(from.docId, { version: Object.fromEntries(doc.oplogVersion().toJSON()) });
+      await released.flush();
+      await released.destroy();
+    }
+    /** An edit made by the released desktop while offline. */
+    const offline = async (edit: (repo: LoroRepo<JsonObject>) => Promise<void>) => {
+      const released = await repo();
+      await edit(released);
+      await released.flush();
+      await released.destroy();
+    };
+    const url = (docId: string) => `https://gateway.test/ds/${bucketId}/${docId}`;
+    return { dir, cursors, offline, repo, url };
+  };
+  /** The window's replay, with main's checks, progress and writer as in production. */
+  const replay = async (
+    d: Device,
+    replica: Awaited<ReturnType<typeof legacyReplica>>,
+    options: {
+      scope?: LegacyBacklogScope;
+      loaded?: string[];
+      failOnce?: string;
+      /** The content bucket as the window knows it at each round. */
+      bucket?: () => string | undefined;
+    } = {}
+  ) => {
+    const files = new FileSystemStorageAdaptor({ baseDir: replica.dir });
+    const storage = Object.assign(Object.create(files) as FileSystemStorageAdaptor, {
+      loadDoc: (docId: string) => {
+        options.loaded?.push(docId);
+        return files.loadDoc(docId);
+      },
+    });
+    const meta = metaOf(d);
+    const settled = await readLegacyBacklogProgress(d.client, ws, source);
+    return replayLegacyBacklog({
+      storage,
+      confirmed: legacyConfirmedVersions({
+        workspaceId: ws,
+        bucketId: options.bucket ?? (() => bucketId),
+        storage,
+        docCursors: {
+          load: async (url) => {
+            const docId = [...replica.cursors.keys()].find((id) => replica.url(id) === url);
+            const cursor = docId && replica.cursors.get(docId);
+            return cursor
+              ? {
+                  streamUrl: url,
+                  nextOffset: '1',
+                  serverLowerBoundVersion: cursor.version,
+                  updatedAtMs: 1,
+                }
+              : null;
+          },
+          save: async () => {},
+        },
+        docStreamUrls: async (docId) => (replica.cursors.has(docId) ? [replica.url(docId)] : []),
+      }),
+      progress: {
+        settled,
+        settle: (key, outcome) => settleLegacyBacklogItem(d.client, ws, source, key, outcome),
+      },
+      ownsFlock: (id) => isNativeFlockDocId(ws, id),
+      isSessionDoc: isNativeSessionDocId,
+      isReplicaDoc: isNativeReplicaDocId,
+      ...(options.scope ? { scope: options.scope } : {}),
+      ports: {
+        commitMeta: (command) => meta.commit(command),
+        commitFlock: (id, bundle) => commitFlockPayloads(d.client, ws, id, [bundle]),
+        commitReplicaDoc: (id, update) => commitDocUpdates(d.client, ws, id, [update]),
+        sessionPort: (docId) => {
+          const port = createNativeRemoteHistoryPort(d.client, ws, docId);
+          return {
+            ...port,
+            applyPatch: async (ops, precondition) => {
+              if (options.failOnce === docId) {
+                delete options.failOnce;
+                throw new Error('connection closed');
+              }
+              authorizeSessionPatch(ops as never, 'member-a');
+              return port.applyPatch(ops, precondition);
+            },
+          };
+        },
+        sessionVersion: async (docId) => {
+          await createDocRoom(d.client, ws, docId);
+          const pulled = await pullNativeRooms(d.client, ws, [room(docId)]);
+          return {
+            pulled,
+            version: (await d.client.inspectDocCausal(ws, room(docId))).version,
+            deleted: (await meta.readDoc(docId))?.deleted === true,
+          };
+        },
+      },
+    });
+  };
+
+  /** The window's loop: rounds until nothing waits, woken when the remote replicates. */
+  const replayUntilDone = (
+    d: Device,
+    replica: Awaited<ReturnType<typeof legacyReplica>>,
+    rounds: LegacyBacklogReplay[] = [],
+    bucket?: () => string | undefined,
+    attempts?: { count: number }
+  ) => {
+    const controller = new AbortController();
+    cleanups.push(async () => controller.abort());
+    return replayLegacyBacklogUntilDone({
+      round: (scope) => {
+        if (attempts) attempts.count += 1;
+        return replay(d, replica, { ...(scope ? { scope } : {}), ...(bucket ? { bucket } : {}) });
+      },
+      waitForRemote: async (timeoutMs) => {
+        const deadline = Date.now() + timeoutMs;
+        while (!(await nativeRemoteReady(d.client, ws)) && Date.now() < deadline)
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        return nativeRemoteReady(d.client, ws);
+      },
+      signal: controller.signal,
+      onRound: (each) => rounds.push(each),
+      firstDelayMs: 50,
+      maxDelayMs: 500,
+    });
+  };
+
+  it.each([
+    ['b', 'a'],
+    ['a', 'b'],
+  ] as const)(
+    'an offline turn lands after the history the remote already holds (history by %s, replay on %s)',
+    async (writerName, replayerName) => {
+      const baseUrl = await streamsServer();
+      const writer = await device(writerName, baseUrl);
+      const replayer = await device(replayerName, baseUrl);
+      const ww = await writer.attach();
+      cleanups.push(async () => ww.close());
+      const docId = 'session-history';
+      await serverSession(writer, docId, [turn('t1'), turn('t2')]);
+      const replica = await legacyReplica({ d: writer, docId });
+      await replica.offline(async (repo) => {
+        const { doc } = await repo.openPersistedDoc(docId);
+        createHistoryWriter(doc).append(turn('t3'));
+        await repo.persistDocNow(docId, doc);
+      });
+
+      replayer.network.online = false;
+      const wr = await replayer.attach();
+      cleanups.push(async () => wr.close());
+      const rounds: LegacyBacklogReplay[] = [];
+      const done = replayUntilDone(replayer, replica, rounds);
+      await vi.waitFor(() => expect(rounds[0]?.deferred).toEqual([`session:${docId}`]));
+      expect(
+        (await createNativeRemoteHistoryPort(replayer.client, ws, docId).readPath(['history'])) ??
+          []
+      ).toEqual([]);
+
+      replayer.network.online = true;
+      replayer.retries.shift()!.retry();
+      expect((await done)?.deferred).toEqual([]);
+      await uploaded(replayer);
+      expect((await historyOn(writer, docId)).map((each) => each.id)).toEqual(['t1', 't2', 't3']);
+    },
+    90_000
+  );
+
+  it('a window that opens before its content bucket is known replays once it is, never as unsynced', async () => {
+    const baseUrl = await streamsServer();
+    const writer = await device('b', baseUrl);
+    const replayer = await device('a', baseUrl);
+    const ww = await writer.attach();
+    cleanups.push(async () => ww.close());
+    const docId = 'session-bucket-later';
+    await serverSession(writer, docId, [turn('t1'), turn('t2')]);
+    const replica = await legacyReplica({ d: writer, docId });
+    await replica.offline(async (repo) => {
+      const { doc } = await repo.openPersistedDoc(docId);
+      createHistoryWriter(doc).append(turn('t3'));
+      await repo.persistDocNow(docId, doc);
+    });
+
+    let known: string | undefined;
+    const wr = await replayer.attach();
+    cleanups.push(async () => wr.close());
+    const rounds: LegacyBacklogReplay[] = [];
+    const attempts = { count: 0 };
+    const done = replayUntilDone(replayer, replica, rounds, () => known, attempts);
+    await vi.waitFor(() => expect(attempts.count).toBeGreaterThanOrEqual(2), { timeout: 10_000 });
+    expect(rounds).toEqual([]);
+    await uploaded(replayer);
+    expect((await historyOn(writer, docId)).map((each) => each.id)).toEqual(['t1', 't2']);
+
+    known = bucketId;
+    expect((await done)?.deferred).toEqual([]);
+    await uploaded(replayer);
+    expect((await historyOn(writer, docId)).map((each) => each.id)).toEqual(['t1', 't2', 't3']);
+  }, 90_000);
+
+  it('a Session with history on the remote but no confirmed record in the replica is never replayed twice', async () => {
+    const baseUrl = await streamsServer();
+    const writer = await device('b', baseUrl);
+    const replayer = await device('a', baseUrl);
+    const ww = await writer.attach();
+    cleanups.push(async () => ww.close());
+    const docId = 'session-unrecorded';
+    await serverSession(writer, docId, [turn('t1'), turn('t2')]);
+    const replica = await legacyReplica({ d: writer, docId });
+    replica.cursors.delete(docId);
+    await replica.offline(async (repo) => {
+      const { doc } = await repo.openPersistedDoc(docId);
+      createHistoryWriter(doc).append(turn('t3'));
+      await repo.persistDocNow(docId, doc);
+    });
+    replayer.network.online = false;
+    const wr = await replayer.attach();
+    cleanups.push(async () => wr.close());
+    const rounds: LegacyBacklogReplay[] = [];
+    const done = replayUntilDone(replayer, replica, rounds);
+    await vi.waitFor(() => expect(rounds[0]?.deferred).toEqual([`session:${docId}`]));
+    replayer.network.online = true;
+    replayer.retries.shift()!.retry();
+    expect((await done)?.deferred).toEqual([]);
+    await uploaded(replayer);
+    expect((await historyOn(writer, docId)).map((each) => each.id)).toEqual(['t1', 't2', 't3']);
+  }, 90_000);
+
+  it("adds a desktop's permission answer to a turn without undoing what the machine wrote since", async () => {
+    const baseUrl = await streamsServer();
+    const machine = await device('a', baseUrl);
+    const desktop = await device('b', baseUrl);
+    const wm = await machine.attach();
+    cleanups.push(async () => wm.close());
+    const docId = 'session-permission';
+    const asking = turn('a-1', [
+      { type: 'text', text: 'working' },
+      {
+        type: 'tool_call',
+        toolCallId: 'tc-1',
+        title: 'Run',
+        status: 'pending',
+        permissionRequest: { requestId: 'p-1', options: [] },
+      },
+    ]);
+    await serverSession(machine, docId, [{ ...asking, role: 'assistant' } as SessionHistory]);
+    const replica = await legacyReplica({ d: machine, docId });
+    await replica.offline(async (repo) => {
+      const { doc } = await repo.openPersistedDoc(docId);
+      createHistoryWriter(doc).respondPermission(
+        'p-1',
+        { outcome: 'selected', optionId: 'allow' } as never,
+        { turnId: 'a-1' }
+      );
+      await repo.persistDocNow(docId, doc);
+    });
+    const port = createNativeRemoteHistoryPort(machine.client, ws, docId);
+    const items = await port.readPathAt(['history', 0, 'items']);
+    await port.applyPatch(
+      [
+        {
+          op: 'arr_splice',
+          path: ['history', 0, 'items'],
+          at: (items.value as unknown[]).length,
+          del: 0,
+          items: [{ type: 'text', text: 'later output' }],
+        },
+      ],
+      { mode: 'rebase', base_room_tx_id: items.roomTxId }
+    );
+    await uploaded(machine);
+
+    const wd = await desktop.attach();
+    cleanups.push(async () => wd.close());
+    expect((await replay(desktop, replica)).deferred).toEqual([]);
+    await uploaded(desktop);
+    const [answered] = await historyOn(machine, docId);
+    const answeredItems = (answered?.items ?? []) as Record<string, unknown>[];
+    expect(answeredItems.map((item) => item.text ?? item.type)).toEqual([
+      'working',
+      'tool_call',
+      'later output',
+    ]);
+    expect(answeredItems[1]?.permissionRequest).toMatchObject({
+      outcome: { outcome: 'selected', optionId: 'allow' },
+    });
+  }, 90_000);
+
+  it('retries an item the host refused while starting or stopping, bare or inside a metadata refusal', () => {
+    for (const code of ['ENGINE_STARTING', 'ENGINE_STOPPING'] as const) {
+      const holder = new EngineNotServingError(code, 4242, 1_200, 30_000, 'open_storage', false);
+      expect(isPermanentReplayRefusal(holder)).toBe(false);
+      expect(isPermanentReplayRefusal(new ExternalMetadataNotCommittedError(String(holder)))).toBe(
+        false
+      );
+    }
+    expect(
+      isPermanentReplayRefusal(new ExternalMetadataNotCommittedError('native_meta_scope_denied'))
+    ).toBe(true);
+  });
+
+  it('a refused item stays refused while the rest is replayed, and a second run sends nothing', async () => {
+    const baseUrl = await streamsServer();
+    const desktop = await device('a', baseUrl);
+    const other = await device('b', baseUrl);
+    const wd = await desktop.attach();
+    cleanups.push(async () => wd.close());
+    const replica = await legacyReplica();
+    await replica.offline(async (repo) => {
+      await repo.upsertDocMeta('session-ok', { title: 'kept' });
+      const ok = await repo.openPersistedDoc('session-ok');
+      createHistoryWriter(ok.doc).append(turn('ok-turn'));
+      await repo.persistDocNow('session-ok', ok.doc);
+      const bad = await repo.openPersistedDoc('session-bad');
+      bad.doc
+        .getMap('humanInputReceipts')
+        .setContainer('u-1', new LoroMap())
+        .set('userId', 'other');
+      bad.doc.commit();
+      await repo.persistDocNow('session-bad', bad.doc);
+    });
+    const first = await replay(desktop, replica);
+    expect(first.refused.map((each) => each.key)).toEqual(['receipt:session-bad:u-1']);
+    expect(first.deferred).toEqual([]);
+    await uploaded(desktop);
+    const wo = await other.attach();
+    cleanups.push(async () => wo.close());
+    await other.client.syncRooms(ws, [META_ROOM], NATIVE_CONTENT_REMOTE_ID);
+    expect((await metaOf(other).readDoc('session-ok'))?.meta).toMatchObject({ title: 'kept' });
+    expect((await historyOn(other, 'session-ok')).map((each) => each.id)).toEqual(['ok-turn']);
+
+    const second = await replay(desktop, replica);
+    expect(second).toEqual({ written: 0, refused: [], deferred: [], unrecognized: [] });
+  }, 90_000);
+
+  it('turned off and on again, the engine replays what the desktop wrote offline in between', async () => {
+    const baseUrl = await streamsServer();
+    const desktop = await device('a', baseUrl);
+    const other = await device('b', baseUrl);
+    const wd = await desktop.attach();
+    cleanups.push(async () => wd.close());
+    const docId = 'session-cycle';
+    const replica = await legacyReplica();
+    const append = (id: string) =>
+      replica.offline(async (repo) => {
+        const { doc } = await repo.openPersistedDoc(docId);
+        createHistoryWriter(doc).append(turn(id));
+        await repo.persistDocNow(docId, doc);
+      });
+    await append('before');
+    await replay(desktop, replica);
+    await clearMigrationMarkers(desktop.client, ws);
+    await append('between');
+    await replay(desktop, replica);
+    await uploaded(desktop);
+    const wo = await other.attach();
+    cleanups.push(async () => wo.close());
+    expect((await historyOn(other, docId)).map((each) => each.id)).toEqual(['before', 'between']);
+  }, 90_000);
+
+  it('a replica written on the legacy path after a full replay is replayed again once its progress is reset', async () => {
+    const baseUrl = await streamsServer();
+    const desktop = await device('a', baseUrl);
+    const other = await device('b', baseUrl);
+    const wd = await desktop.attach();
+    cleanups.push(async () => wd.close());
+    const docId = 'session-fallback';
+    const replica = await legacyReplica();
+    const append = (id: string) =>
+      replica.offline(async (repo) => {
+        const { doc } = await repo.openPersistedDoc(docId);
+        createHistoryWriter(doc).append(turn(id));
+        await repo.persistDocNow(docId, doc);
+      });
+    await append('before');
+    expect((await replay(desktop, replica)).deferred).toEqual([]);
+    await append('during-fallback');
+    expect((await replay(desktop, replica)).written).toBe(0);
+    await resetLegacyBacklogProgress(desktop.client, ws, source);
+    expect((await replay(desktop, replica)).deferred).toEqual([]);
+    await uploaded(desktop);
+    const wo = await other.attach();
+    cleanups.push(async () => wo.close());
+    expect((await historyOn(other, docId)).map((each) => each.id)).toEqual([
+      'before',
+      'during-fallback',
+    ]);
+  }, 90_000);
+
+  it('once a replica is replayed in full, a later start reads none of its documents', async () => {
+    const baseUrl = await streamsServer();
+    const desktop = await device('a', baseUrl);
+    const wd = await desktop.attach();
+    cleanups.push(async () => wd.close());
+    const replica = await legacyReplica();
+    await replica.offline(async (repo) => {
+      for (const docId of ['session-one', 'session-two']) {
+        const { doc } = await repo.openPersistedDoc(docId);
+        createHistoryWriter(doc).append(turn(`${docId}-turn`));
+        await repo.persistDocNow(docId, doc);
+      }
+    });
+    const first: string[] = [];
+    expect((await replay(desktop, replica, { loaded: first })).deferred).toEqual([]);
+    expect(first.sort()).toEqual(['session-one', 'session-two']);
+    const later: string[] = [];
+    expect(await replay(desktop, replica, { loaded: later })).toEqual({
+      written: 0,
+      refused: [],
+      deferred: [],
+      unrecognized: [],
+    });
+    expect(later).toEqual([]);
+  }, 90_000);
+
+  it('a retry round reads only the documents the previous round deferred', async () => {
+    const baseUrl = await streamsServer();
+    const desktop = await device('a', baseUrl);
+    const wd = await desktop.attach();
+    cleanups.push(async () => wd.close());
+    const replica = await legacyReplica();
+    await replica.offline(async (repo) => {
+      for (const docId of ['session-ready', 'session-flaky']) {
+        const { doc } = await repo.openPersistedDoc(docId);
+        createHistoryWriter(doc).append(turn(`${docId}-turn`));
+        await repo.persistDocNow(docId, doc);
+      }
+    });
+    const options: Parameters<typeof replay>[2] = { failOnce: 'session-flaky' };
+    const first = await replay(desktop, replica, options);
+    expect(first.deferred).toEqual(['turn:session-flaky:session-flaky-turn']);
+    const loaded: string[] = [];
+    const retry = await replay(desktop, replica, {
+      scope: deferredScope(first.deferred),
+      loaded,
+    });
+    expect(loaded).toEqual(['session-flaky']);
+    expect(retry.deferred).toEqual([]);
+    expect(retry.written).toBe(1);
+  }, 90_000);
+
+  it('a confirmed Session the remote no longer holds is refused as deleted, not deferred forever', async () => {
+    const baseUrl = await streamsServer();
+    const writer = await device('b', baseUrl);
+    const desktop = await device('a', baseUrl);
+    const ww = await writer.attach();
+    cleanups.push(async () => ww.close());
+    const docId = 'session-gone';
+    await serverSession(writer, docId, [turn('t1')]);
+    const replica = await legacyReplica({ d: writer, docId });
+    await replica.offline(async (repo) => {
+      const { doc } = await repo.openPersistedDoc(docId);
+      createHistoryWriter(doc).append(turn('t2'));
+      await repo.persistDocNow(docId, doc);
+    });
+    const stream = createLoroStreamUrl({
+      bucketId,
+      streamId: getLoroStreamIdForDocId(ws as WorkspaceId, docId),
+      baseUrl,
+    });
+    expect((await fetch(stream, { method: 'DELETE' })).ok).toBe(true);
+    const wd = await desktop.attach();
+    cleanups.push(async () => wd.close());
+    const result = await replay(desktop, replica);
+    expect(result.refused).toEqual([{ key: `session:${docId}`, reason: 'session_deleted' }]);
+    expect(result.deferred).toEqual([]);
+    expect((await replay(desktop, replica)).refused).toEqual([]);
+  }, 90_000);
 });

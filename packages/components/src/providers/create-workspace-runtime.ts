@@ -67,6 +67,8 @@ import { createNativeRemoteSessionStore } from './native-remote-session-store';
 import {
   createRendererNativeDocs,
   createRendererNativeFlockDocs,
+  markLegacyReplicaUse,
+  replayRendererLegacyBacklog,
   openRendererNativeWorkspaceMeta,
 } from './native-workspace-meta';
 import {
@@ -684,6 +686,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           protectedContent
         )
       : null;
+  if (!nativeMeta && protectedContent && getIpcServices()?.nativeWorkspaceMeta)
+    markLegacyReplicaUse(cacheIdentity.repoDbName);
   const repo = nativeMeta
     ? await LoroRepo.createWithExternalMetadata(
         {
@@ -745,6 +749,39 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       });
     },
   });
+
+  // Writes the encrypted legacy replica never uploaded reach the engine as this
+  // window's ordinary writes; startup never waits for it.
+  const legacyBacklogReplay = new AbortController();
+  const e2ee = protectedContent ? deps.e2ee : undefined;
+  if (nativeMeta && e2ee)
+    void replayRendererLegacyBacklog({
+      workspaceId: deps.workspaceId,
+      replicaName: cacheIdentity.repoDbName,
+      // Read per round: the bucket is known only after the first content token.
+      bucketId: () => e2ee.bucketId() ?? undefined,
+      gatewayOrigins: [import.meta.env.VITE_LORO_STREAMS_BASE_URL].filter(
+        (url): url is string => typeof url === 'string' && url.length > 0
+      ),
+      storage: repoStorage,
+      docCursors: remoteCursorStore,
+      meta: nativeMeta,
+      signal: legacyBacklogReplay.signal,
+      // Warn level so main's log keeps every round: it runs only on the native engine.
+      onRound: (replay) =>
+        console.warn('[native-meta] legacy backlog replay round', {
+          workspaceId: deps.workspaceId,
+          written: replay.written,
+          refused: replay.refused.length,
+          deferred: replay.deferred.length,
+          unrecognized: replay.unrecognized.length,
+        }),
+    }).catch((error: unknown) => {
+      console.warn('[native-meta] legacy backlog replay failed; retrying on next start', {
+        workspaceId: deps.workspaceId,
+        error: String((error as Error | undefined)?.message ?? error),
+      });
+    });
 
   const transportReady = createDeferred<void>();
   // Runtime dispose intentionally rejects this deferred; swallow that expected rejection.
@@ -6686,6 +6723,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   };
 
   const dispose = () => {
+    legacyBacklogReplay.abort();
     if (disposeAttempt) return disposeAttempt;
     // loro-repo marks itself destroyed before closing its children. A failed
     // terminal destroy has no retry/drain receipt; its later no-op is not proof.

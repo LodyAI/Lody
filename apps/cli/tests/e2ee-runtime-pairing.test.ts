@@ -5957,6 +5957,8 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
             },
             setAuthToken: async () => undefined,
             registerAuthProvider: async () => undefined,
+            getRemoteStatus: async () => [],
+            flockBatch: async () => undefined,
             subscribeAuthErrors: async () => ({ unsubscribe: async () => undefined }),
           };
           const attachedNative = yield* Effect.promise(() =>
