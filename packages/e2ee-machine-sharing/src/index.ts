@@ -14,7 +14,10 @@ import {
   authorizeMachineExecution,
   updateMachineSharingState,
   deviceByTransportKey,
+  deviceIdHex,
+  deviceKeyBundle,
   transportKeyHex,
+  verifyMachineSharingGeneration,
   type DeviceKeySigner,
   type LedgerView,
   type MachineSharingBinding,
@@ -22,7 +25,6 @@ import {
   type MachineSharingHead,
   type VerifiedMachineSharingPolicy,
 } from '@lody/e2ee-core/protocol';
-import { machineSharingGenerationFromHistory } from './generation';
 import type {
   E2eeMachineSharingTransport,
   E2eeMachineSharingHeadState,
@@ -139,10 +141,10 @@ export const makeMachineSharingHost = Effect.fn('MachineSharingHost.make')(funct
   store: OpenMachineSharingStore;
   workspaceId: string;
   genesisHash: string;
-  /** This personal device's post-quantum signer; policies name its Ed25519 transport key. */
+  /** This personal device's post-quantum signer; policies name its deviceId. */
   signer: DeviceKeySigner;
   ledger: () => Effect.Effect<LedgerView, unknown>;
-  admissionHistory: (
+  admissionHistory?: (
     ledger: LedgerView
   ) => Effect.Effect<readonly MachineSharingAdmission[], unknown>;
   readEpochKey: (epoch: number) => Effect.Effect<Bytes.EpochKey, unknown>;
@@ -157,10 +159,22 @@ export const makeMachineSharingHost = Effect.fn('MachineSharingHost.make')(funct
     typeof options.credential === 'string'
       ? Effect.succeed(options.credential)
       : options.credential();
-  const self = hex(options.signer.keyBundle.transportPublicKey);
-  const selfKey = Result.getOrThrow(
-    Bytes.signingPublicKey(options.signer.keyBundle.transportPublicKey)
-  );
+  const signer: DeviceKeySigner = Object.freeze({
+    deviceId: new Uint8Array(options.signer.deviceId),
+    keyBundle: yield* Effect.fromResult(
+      deviceKeyBundle({
+        controlPublicKey: options.signer.keyBundle.controlPublicKey,
+        signingPublicKey: options.signer.keyBundle.signingPublicKey,
+        encryptionPublicKey: options.signer.keyBundle.encryptionPublicKey,
+        transportPublicKey: options.signer.keyBundle.transportPublicKey,
+      })
+    ),
+    signControl: options.signer.signControl.bind(options.signer),
+    signDevice: options.signer.signDevice.bind(options.signer),
+  });
+  const self = hex(signer.keyBundle.transportPublicKey);
+  const selfDeviceId = hex(signer.deviceId);
+  const selfKey = Result.getOrThrow(Bytes.signingPublicKey(signer.keyBundle.transportPublicKey));
   const cache = new Map<string, { policy: VerifiedMachineSharingPolicy; stamp: Stamp }>();
   // A late read may not refill a cache retired by a newer verified ledger view.
   let invalidationToken = {};
@@ -182,12 +196,13 @@ export const makeMachineSharingHost = Effect.fn('MachineSharingHost.make')(funct
     if (devices.length !== 1) return yield* fail('machine_not_shared');
     const machine = devices[0]!,
       device = transportKeyHex(machine);
-    const machineGeneration = yield* machineSharingGenerationFromHistory({
-      ledger,
-      machineId,
-      device: yield* Effect.fromResult(Bytes.signingPublicKey(unhex(device))),
-      originals: yield* options.admissionHistory(ledger),
-    });
+    const machineGeneration = yield* Effect.fromResult(
+      verifyMachineSharingGeneration({
+        ledger,
+        machineId,
+        device: yield* Effect.fromResult(Bytes.signingPublicKey(unhex(device))),
+      })
+    );
     return {
       binding: {
         workspaceId: options.workspaceId,
@@ -575,7 +590,8 @@ export const makeMachineSharingHost = Effect.fn('MachineSharingHost.make')(funct
           sessions: body?.sessions ?? [],
           canManage,
           signer: body?.signer ?? null,
-          needsResign: !!body && !deviceByTransportKey(current.ledger.inspectState(), body.signer),
+          needsResign:
+            !!body && !current.ledger.inspectState().devices.has(deviceIdHex(unhex(body.signer))),
           ...(!decision.allowed ? { deniedReason: 'e2ee_machine_not_shared' as const } : {}),
           removed: saved?.head?.status === 'removed',
           ...(unfinished ? { pendingRequest: unfinished } : {}),
@@ -817,12 +833,12 @@ export const makeMachineSharingHost = Effect.fn('MachineSharingHost.make')(funct
                   revision: (expectedHead?.revision ?? 0) + 1,
                   previousDigest: expectedHead?.digest ?? null,
                   requestId: rid,
-                  signer: self,
+                  signer: selfDeviceId,
                   issuedAt: yield* Clock.currentTimeMillis,
                 },
                 epoch,
                 documentKey,
-                signer: options.signer,
+                signer,
                 ledger: () =>
                   options
                     .ledger()

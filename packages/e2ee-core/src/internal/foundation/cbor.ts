@@ -318,6 +318,12 @@ export const decodeMachineSharingCbor = (input: unknown): Result<CborValue> =>
   decodeBounded(input, 256 * 1024, 4096, 256);
 export const encodeMachineSharingCbor = (value: CborValue): Result<Uint8Array<ArrayBuffer>> =>
   encodeBounded(value, 256 * 1024, 4096, 256);
+/** Outer MachineSharingPlaintextV4 budget (§18.2): 256 KiB policy + 7,168 B bundle/signature/CBOR headroom. */
+export const MACHINE_SHARING_OUTER_MAX_BYTES = 269_312;
+export const decodeMachineSharingOuterCbor = (input: unknown): Result<CborValue> =>
+  decodeBounded(input, MACHINE_SHARING_OUTER_MAX_BYTES, 32, 256 * 1024);
+export const encodeMachineSharingOuterCbor = (value: CborValue): Result<Uint8Array<ArrayBuffer>> =>
+  encodeBounded(value, MACHINE_SHARING_OUTER_MAX_BYTES, 32, 256 * 1024);
 
 /** Local candidate envelope lists share staging's 4096-recipient limit, independently of ledger/snapshot arrays. */
 export const decodeCandidateEnvelopesCbor = (input: unknown): Result<CborValue> =>
