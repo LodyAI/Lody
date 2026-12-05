@@ -971,7 +971,7 @@ const runProductionSignedTurn = async (
           revision: 1,
           previousDigest: null,
           requestId: '81'.repeat(16),
-          signer: hex(owner.publicKey.toBytes()),
+          signer: hex(owner.deviceId),
           issuedAt: Date.now(),
         };
         const leaf = yield* scopedDocumentKey(
