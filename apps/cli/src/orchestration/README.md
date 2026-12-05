@@ -189,13 +189,21 @@ shape strictly
 
 ## Chain depth cap
 
-An automatic batch at `LODY_MAX_CHAIN_DEPTH` still runs: that Turn can read its results
-and report, but the MCP guard stops it from delegating. A deeper batch marks its intent
-`depth_limited` and leaves its results queued, so the next human input claims them.
-`CoordinatorWorkflow.reportDepthLimitedResults` upserts one `agent_warning` notice
-(`source: delegationChainResultsHeld`) per such intent, then marks it
-`depth_limited_reported`. A failed write warns and is retried on the next reconciliation;
-it never blocks other reconciliation. Rationale:
+Automatic receipt continuations keep
+`Math.max(current, sessionLastChainDepth, ...memberDepths)` without adding a hop, so
+receiving a delegated target's completion receipt does not accumulate hops across
+back-and-forth exchanges while chained dispatches (`A -> B -> C -> ...`) still advance
+by one per hop and an older idle receipt cannot regress a Session below an intervening
+agent turn's depth (until a fresh human input resets `last_chain_depth`). An automatic
+batch at `LODY_MAX_CHAIN_DEPTH` still runs: that Turn can read its results and report,
+but the MCP guard stops it from delegating. A deeper batch marks its intent
+`depth_limited`, wakes reconciliation via `onDepthLimited`, and leaves its results
+queued so the next human input claims them (and supersedes any unreported
+`depth_limited` intent for that user). `CoordinatorWorkflow.reportDepthLimitedResults`
+upserts one `agent_warning` notice (`source: delegationChainResultsHeld`) per such
+intent with a positive user-scoped pending count, retiring zero-count intents silently,
+then marks it `depth_limited_reported`. A failed write warns and is retried on the next
+reconciliation; it never blocks other reconciliation. Rationale:
 [bound agent message chains](../../../../.agents/notes/implemented/bug-fix/2026-10-11-bound-agent-message-chains.md).
 
 ## Message-author snapshots

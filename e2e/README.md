@@ -14,7 +14,7 @@ signal cannot make the merge gate untrustworthy.
 
 ## Internal extension verification
 
-[Internal extension integration CI](../.github/workflows/plugin-integration.yml) checks the bundled extension contracts, lifecycle and workflow resources. External package installation, dynamic module delivery and plugin development hot reload are no longer product capabilities. These focused checks do not establish desktop or mobile UI acceptance.
+The `Tests` jobs in [CI](../.github/workflows/ci.yml) check the bundled extension contracts, lifecycle and workflow resources. External package installation, dynamic module delivery and plugin development hot reload are no longer product capabilities. These focused checks do not establish desktop or mobile UI acceptance.
 
 ## Architecture
 
