@@ -85,6 +85,38 @@ export type ForkConflictRecord = ForkConflictKey & {
   readonly resolvedAt: number | null;
 };
 
+const pendingLedgerClaimKeySchema = z.object({
+  workspaceId: z.string().min(1),
+  genesis: hex64,
+  signerDeviceId: hex64,
+  ledgerPosition: z.number().int().nonnegative().safe(),
+  claimedHead: hex64,
+});
+const pendingLedgerClaimInputSchema = pendingLedgerClaimKeySchema.extend({
+  reason: z.enum(['behind', 'before-anchor', 'pending-verification']),
+  localProjectId: z.string().min(1).optional(),
+  evidence: z.instanceof(Uint8Array).refine((bytes) => bytes.byteLength > 0),
+});
+const pendingLedgerClaimRowSchema = z.object({
+  workspace_id: z.string().min(1),
+  genesis: hex64,
+  signer_device_id: hex64,
+  ledger_position: z.number().int().nonnegative().safe(),
+  claimed_head: hex64,
+  reason: z.enum(['behind', 'before-anchor', 'pending-verification']),
+  local_project_id: z.string().min(1).nullable(),
+  evidence: z.instanceof(Uint8Array),
+  recorded_at: timestamp,
+});
+export type PendingLedgerClaimKey = z.infer<typeof pendingLedgerClaimKeySchema>;
+export type PendingLedgerClaimInput = z.infer<typeof pendingLedgerClaimInputSchema>;
+export type PendingLedgerClaimRecord = PendingLedgerClaimKey & {
+  readonly reason: 'behind' | 'before-anchor' | 'pending-verification';
+  readonly localProjectId: string | undefined;
+  readonly evidence: Uint8Array;
+  readonly recordedAt: number;
+};
+
 export type RealtimeRequestKey = z.infer<typeof keySchema>;
 /** Internal host input only. The caller must independently verify and authorize the frame. */
 export type RealtimeJournalRequest = z.infer<typeof requestSchema>;
@@ -249,7 +281,7 @@ export class RealtimeJournal {
           CREATE TABLE pending_reset (id INTEGER PRIMARY KEY CHECK(id = 1),
             archive_path TEXT NOT NULL, replacement_id TEXT NOT NULL, reason TEXT NOT NULL);
           PRAGMA user_version = 1;`);
-      } else if (version !== 1 && version !== 2 && version !== 3)
+      } else if (version !== 1 && version !== 2 && version !== 3 && version !== 4)
         throw new Error('Unsupported realtime journal control store');
       if (version === 0 || version === 1) {
         database.exec(`CREATE TABLE IF NOT EXISTS derived_claims (
@@ -277,6 +309,20 @@ export class RealtimeJournal {
           CHECK ((status = 'pending' AND resolution IS NULL AND resolved_at IS NULL)
             OR (status = 'resolved' AND resolution IS NOT NULL AND resolved_at IS NOT NULL))
         ) WITHOUT ROWID; PRAGMA user_version = 3;`);
+      }
+      if (version === 0 || version === 1 || version === 2 || version === 3) {
+        database.exec(`CREATE TABLE IF NOT EXISTS pending_ledger_claims (
+          workspace_id TEXT NOT NULL,
+          genesis TEXT NOT NULL,
+          signer_device_id TEXT NOT NULL,
+          ledger_position INTEGER NOT NULL CHECK(typeof(ledger_position) = 'integer' AND ledger_position >= 0),
+          claimed_head TEXT NOT NULL,
+          reason TEXT NOT NULL CHECK(reason IN ('behind', 'before-anchor', 'pending-verification')),
+          local_project_id TEXT,
+          evidence BLOB NOT NULL,
+          recorded_at INTEGER NOT NULL,
+          PRIMARY KEY (workspace_id, genesis, signer_device_id, ledger_position, claimed_head)
+        ) WITHOUT ROWID; PRAGMA user_version = 4;`);
       }
       const result = body(database);
       // A confirmed main commit stays successful even if its handle cannot close.
@@ -763,6 +809,125 @@ export class RealtimeJournal {
          WHERE ${where} AND owner_membership = 1 AND status = 'pending'`
       ).run(Buffer.from(parsed.resolution), resolvedAt, ...key);
       return { outcome: 'resolved' as const, pendingOwnerConflicts: countPending() };
+    });
+  }
+
+  findForkConflict(input: {
+    readonly workspaceId: string;
+    readonly genesis: string;
+    readonly conflictSignerDeviceId: string;
+    readonly conflictPosition: number;
+    readonly claimedHead: string;
+  }): ForkConflictRecord | null {
+    const parsed = z
+      .object({
+        workspaceId: z.string().min(1),
+        genesis: hex64,
+        conflictSignerDeviceId: hex64,
+        conflictPosition: z.number().int().nonnegative().safe(),
+        claimedHead: hex64,
+      })
+      .parse(input);
+    return this.withControl((db) => {
+      const row = db
+        .prepare(
+          `SELECT * FROM fork_conflicts
+           WHERE workspace_id = ? AND genesis = ? AND conflict_signer_device_id = ?
+             AND conflict_position = ? AND claimed_head = ?
+           ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END
+           LIMIT 1`
+        )
+        .get(
+          parsed.workspaceId,
+          parsed.genesis,
+          parsed.conflictSignerDeviceId,
+          parsed.conflictPosition,
+          parsed.claimedHead
+        );
+      return row === undefined ? null : this.toForkConflict(row);
+    });
+  }
+
+  private toPendingLedgerClaim(raw: unknown): PendingLedgerClaimRecord {
+    const row = pendingLedgerClaimRowSchema.parse(raw);
+    return {
+      workspaceId: row.workspace_id,
+      genesis: row.genesis,
+      signerDeviceId: row.signer_device_id,
+      ledgerPosition: row.ledger_position,
+      claimedHead: row.claimed_head,
+      reason: row.reason,
+      localProjectId: row.local_project_id ?? undefined,
+      evidence: Uint8Array.from(row.evidence),
+      recordedAt: row.recorded_at,
+    };
+  }
+
+  recordPendingLedgerClaim(input: PendingLedgerClaimInput): PendingLedgerClaimRecord {
+    const parsed = pendingLedgerClaimInputSchema.parse(input);
+    const key = [
+      parsed.workspaceId,
+      parsed.genesis,
+      parsed.signerDeviceId,
+      parsed.ledgerPosition,
+      parsed.claimedHead,
+    ] as const;
+    const where =
+      'workspace_id = ? AND genesis = ? AND signer_device_id = ? AND ledger_position = ? AND claimed_head = ?';
+    return this.withControl((db) => {
+      const recordedAt = timestamp.parse(this.now());
+      db.prepare(
+        `INSERT INTO pending_ledger_claims (
+          workspace_id, genesis, signer_device_id, ledger_position, claimed_head,
+          reason, local_project_id, evidence, recorded_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(workspace_id, genesis, signer_device_id, ledger_position, claimed_head)
+        DO UPDATE SET reason = excluded.reason,
+          local_project_id = COALESCE(excluded.local_project_id, pending_ledger_claims.local_project_id)`
+      ).run(
+        ...key,
+        parsed.reason,
+        parsed.localProjectId ?? null,
+        Buffer.from(parsed.evidence),
+        recordedAt
+      );
+      return this.toPendingLedgerClaim(
+        db.prepare(`SELECT * FROM pending_ledger_claims WHERE ${where}`).get(...key)
+      );
+    });
+  }
+
+  listPendingLedgerClaims(scope: {
+    readonly workspaceId: string;
+    readonly genesis: string;
+  }): PendingLedgerClaimRecord[] {
+    const parsed = z.object({ workspaceId: z.string().min(1), genesis: hex64 }).parse(scope);
+    return this.withControl((db) =>
+      db
+        .prepare(
+          `SELECT * FROM pending_ledger_claims
+           WHERE workspace_id = ? AND genesis = ?
+           ORDER BY ledger_position ASC, signer_device_id ASC, claimed_head ASC`
+        )
+        .all(parsed.workspaceId, parsed.genesis)
+        .map((row) => this.toPendingLedgerClaim(row))
+    );
+  }
+
+  deletePendingLedgerClaim(input: PendingLedgerClaimKey): void {
+    const parsed = pendingLedgerClaimKeySchema.parse(input);
+    this.withControl((db) => {
+      db.prepare(
+        `DELETE FROM pending_ledger_claims
+         WHERE workspace_id = ? AND genesis = ? AND signer_device_id = ?
+           AND ledger_position = ? AND claimed_head = ?`
+      ).run(
+        parsed.workspaceId,
+        parsed.genesis,
+        parsed.signerDeviceId,
+        parsed.ledgerPosition,
+        parsed.claimedHead
+      );
     });
   }
 

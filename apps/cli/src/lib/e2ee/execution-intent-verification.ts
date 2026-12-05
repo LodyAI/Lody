@@ -192,7 +192,6 @@ export function makeVerifiedExecutionIntent(options: {
       if (options.checkLedgerClaim) {
         const signerDeviceIdBytes = Bytes.deviceId(decoded.signerDeviceId);
         if (Result.isFailure(signerDeviceIdBytes)) return refused('e2ee_signature_invalid');
-        let mayCheckClaim = true;
         if (options.authorizeExecution) {
           const targets: readonly (string | undefined)[] = intent.localProjectIds?.length
             ? [...new Set(intent.localProjectIds)]
@@ -200,27 +199,29 @@ export function makeVerifiedExecutionIntent(options: {
           for (const target of targets) {
             const auth = yield* options.authorizeExecution(options.workspaceId, signer, target);
             if (auth._tag !== 'Authorized' && auth.reason !== 'e2ee_fork_halted') {
-              mayCheckClaim = false;
-              break;
+              if (auth.reason === 'unavailable') return { state: 'pending-evidence' };
+              if (auth.reason === 'e2ee_machine_not_shared')
+                return refused('e2ee_machine_not_shared');
+              if (auth.reason === 'e2ee_machine_not_member')
+                return refused('e2ee_machine_not_member');
+              return refused('e2ee_sender_not_authorized');
             }
           }
         }
-        if (mayCheckClaim) {
-          const signedBody = executionIntentBytes(intentPayload);
-          const evidence = Result.isSuccess(signedBody)
-            ? encodeCbor([signedBody.success, decoded.signature])
-            : Result.fail(undefined);
-          if (Result.isFailure(evidence)) return refused('e2ee_signature_invalid');
-          const claim = yield* options.checkLedgerClaim({
-            signerDeviceId: signerDeviceIdBytes.success,
-            ledgerPosition: decoded.ledgerPosition,
-            ledgerHead: ledgerHead.success,
-            evidence: evidence.success,
-            localProjectId: intent.localProjectIds?.[0],
-          });
-          if (claim.status === 'conflict') {
-            return refused(claim.halted ? 'e2ee_fork_halted' : 'e2ee_ledger_fork_conflict');
-          }
+        const signedBody = executionIntentBytes(intentPayload);
+        const evidence = Result.isSuccess(signedBody)
+          ? encodeCbor([signedBody.success, decoded.signature])
+          : Result.fail(undefined);
+        if (Result.isFailure(evidence)) return refused('e2ee_signature_invalid');
+        const claim = yield* options.checkLedgerClaim({
+          signerDeviceId: signerDeviceIdBytes.success,
+          ledgerPosition: decoded.ledgerPosition,
+          ledgerHead: ledgerHead.success,
+          evidence: evidence.success,
+          localProjectId: intent.localProjectIds?.[0],
+        });
+        if (claim.status === 'conflict') {
+          return refused(claim.halted ? 'e2ee_fork_halted' : 'e2ee_ledger_fork_conflict');
         }
       }
       const derivedFrom =

@@ -356,8 +356,20 @@ describe('encrypted execution intent verification', () => {
         )(intent, doc)
       )
     ).toEqual({
-      requesterDevice: hex(member.publicKey.toBytes()),
-      requesterCryptoUserId: '14',
+      state: 'refused',
+      reason: 'e2ee_sender_not_authorized',
+    });
+    expect(checkCalls).toBe(0);
+
+    expect(
+      await Effect.runPromise(
+        withClaim(
+          { status: 'conflict', ownerMembership: true, halted: true },
+          { _tag: 'Denied', reason: 'unavailable' }
+        )(intent, doc)
+      )
+    ).toEqual({
+      state: 'pending-evidence',
     });
     expect(checkCalls).toBe(0);
   });

@@ -4482,11 +4482,84 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
 
           const { makeEncryptedFeatureReceiver, makeEncryptedFeatureAuthorization } =
             yield* Effect.promise(() => import('../src/lib/e2ee/feature-rpc'));
-          const replyFrames: string[] = [];
-          let replyResolved!: () => void;
-          const replyDone = new Promise<void>((resolve) => {
-            replyResolved = resolve;
+          const { makeForkClaimFeatureHandler } = yield* Effect.promise(
+            () => import('../src/lib/e2ee/workspace-legacy')
+          );
+          const { makeEncryptedRpcListener, makeEncryptedStreamsChannel } = yield* Effect.promise(
+            () => import('@lody/loro-streams-rpc/e2ee-streams')
+          );
+          let resolveListenerReady!: () => void;
+          const listenerReady = new Promise<void>((resolve) => {
+            resolveListenerReady = resolve;
           });
+          const streamItems = new Map<string, unknown[]>();
+          const streamWaiters = new Map<
+            string,
+            Set<
+              (batch: {
+                messages: unknown[];
+                nextOffset: string;
+                upToDate: boolean;
+              }) => Promise<void> | void
+            >
+          >();
+          const streamsClient = {
+            ensureJsonStream: async (streamId: string) => {
+              if (!streamItems.has(streamId)) streamItems.set(streamId, []);
+            },
+            appendJson: async (streamId: string, payload: unknown) => {
+              const items = streamItems.get(streamId) ?? [];
+              items.push(payload);
+              streamItems.set(streamId, items);
+              const subs = streamWaiters.get(streamId);
+              if (!subs) return;
+              const nextOffset = String(items.length);
+              for (const fn of [...subs]) {
+                await fn({ messages: [payload], nextOffset, upToDate: true });
+              }
+            },
+            readJsonLive: async (
+              streamId: string,
+              _state: unknown,
+              onBatch: (batch: {
+                messages: unknown[];
+                nextOffset: string;
+                upToDate: boolean;
+              }) => Promise<void> | void,
+              opts?: { signal?: AbortSignal }
+            ) => {
+              const items = streamItems.get(streamId) ?? [];
+              if (items.length > 0) {
+                await onBatch({
+                  messages: [...items],
+                  nextOffset: String(items.length),
+                  upToDate: true,
+                });
+              }
+              let set = streamWaiters.get(streamId);
+              if (!set) {
+                set = new Set();
+                streamWaiters.set(streamId, set);
+              }
+              set.add(onBatch);
+              if (streamId.includes('rpc')) resolveListenerReady();
+              await new Promise<void>((resolve) => {
+                if (opts?.signal?.aborted) {
+                  set?.delete(onBatch);
+                  resolve();
+                  return;
+                }
+                opts?.signal?.addEventListener(
+                  'abort',
+                  () => {
+                    set?.delete(onBatch);
+                    resolve();
+                  },
+                  { once: true }
+                );
+              });
+            },
+          };
           const receiveFeature = yield* makeEncryptedFeatureReceiver({
             workspaceId: 'workspace',
             genesis: hex(fixture.genesis.toBytes()),
@@ -4498,38 +4571,25 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
               executionAuthoritySignal: () => runtime.executionAuthoritySignal(),
             }),
             isOpen: () => true,
-            handle: async (request) => {
-              if (request.method === 'machine/resolve-fork-claim') {
-                const outcome = await Effect.runPromise(
-                  auth.applyForkClaimResolution(
-                    new Uint8Array(Buffer.from(request.params.envelopeHex, 'hex'))
-                  )
-                );
-                return outcome._tag === 'Applied'
-                  ? {
-                      ok: true,
-                      result: {
-                        type: 'machine/resolve-fork-claim',
-                        outcome: outcome.outcome,
-                        pendingOwnerConflicts: outcome.pendingOwnerConflicts,
-                        resumed: outcome.resumed,
-                      },
-                    }
-                  : { ok: false, error: outcome.reason, code: outcome.reason };
-              }
-              return { ok: false, error: 'unsupported', code: 'unsupported' };
-            },
-            client: {
-              ensureJsonStream: async () => {},
-              appendJson: async (_streamId, payload) => {
-                const body = payload as { frame?: string };
-                if (typeof body.frame === 'string') {
-                  replyFrames.push(body.frame);
-                  replyResolved();
-                }
-              },
-            } as unknown as Parameters<typeof makeEncryptedFeatureReceiver>[0]['client'],
+            handle: makeForkClaimFeatureHandler((envelopeBytes) =>
+              Effect.runPromise(auth.applyForkClaimResolution(envelopeBytes))
+            ),
+            client: streamsClient as unknown as Parameters<
+              typeof makeEncryptedFeatureReceiver
+            >[0]['client'],
           });
+
+          const listenerFiber = yield* Effect.forkScoped(
+            makeEncryptedRpcListener({
+              workspaceId: 'workspace',
+              machineId: 'machine',
+              client: streamsClient as unknown as Parameters<
+                typeof makeEncryptedRpcListener
+              >[0]['client'],
+              receive: (envelope) => receiveFeature(envelope).pipe(Effect.asVoid),
+            })
+          );
+          yield* Effect.promise(() => listenerReady);
 
           const resolutionEnvelope = yield* signForkClaimResolution({
             workspaceId: 'workspace',
@@ -4552,12 +4612,21 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
             },
           };
           const prepared = yield* personalRpc.prepareFeature(featureInput);
-          expect(yield* receiveFeature({ id: prepared.requestId, frame: prepared.frameHex })).toBe(
-            true
-          );
-          yield* Effect.promise(() => replyDone);
-          expect(replyFrames).toHaveLength(1);
-          const response = yield* personalRpc.acceptFeatureResponse(featureInput, replyFrames[0]!);
+          const personalChannel = yield* makeEncryptedStreamsChannel<
+            { input: import('@lody/shared/e2ee-rpc').E2eeFeatureInput },
+            import('@lody/shared/local-machine-rpc').LocalMachineRpcResponse
+          >({
+            workspaceId: 'workspace',
+            requesterDevice: hex(fixture.owner.publicKey.toBytes()),
+            client: streamsClient as unknown as Parameters<
+              typeof makeEncryptedRpcListener
+            >[0]['client'],
+            acceptResponse: async (_prepared, call, frame) =>
+              (await Effect.runPromise(personalRpc.acceptFeatureResponse(call.input, frame))) ??
+              undefined,
+          });
+          const response = yield* personalChannel.send(prepared, { input: featureInput }, 5000);
+          yield* Fiber.interrupt(listenerFiber);
           expect(response).toEqual({
             ok: true,
             result: {
@@ -4571,6 +4640,137 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
             (yield* auth.authorizeExecution('workspace', hex(fixture.owner.publicKey.toBytes())))
               ._tag
           ).toBe('Authorized');
+        })
+      )
+  );
+
+  effectIt.effect(
+    'does not halt when refresh fails, persists and retries pending claims after restart, rejects corrupted historical cache matches, and permanently refuses already-resolved conflicts during read failures',
+    () =>
+      withDirectory((directory) =>
+        Effect.gen(function* () {
+          const { fixture, runtime, io, device } = yield* executionFixture(directory);
+          const journalPath = join(directory, 'fork-claims-p1.sqlite');
+          const forkJournal = lazyExecutionJournal(journalPath, () => io.wall);
+          const baseClock = yield* Clock.Clock;
+          const clock: Clock.Clock = {
+            currentTimeMillisUnsafe: () => io.wall,
+            currentTimeMillis: Effect.sync(() => io.wall),
+            currentTimeNanosUnsafe: () => BigInt(io.wall) * 1_000_000n,
+            currentTimeNanos: Effect.sync(() => BigInt(io.wall) * 1_000_000n),
+            monotonicTimeNanosUnsafe: () => BigInt(io.monotonic) * 1_000_000n,
+            monotonicTimeNanos: Effect.sync(() => BigInt(io.monotonic) * 1_000_000n),
+            sleep: (duration) => baseClock.sleep(duration),
+          };
+          const genesisHex = hex(fixture.genesis.toBytes());
+          const ownerDeviceId = Result.getOrThrow(Bytes.deviceId(fixture.owner.deviceId));
+          const machineDeviceId = Result.getOrThrow(Bytes.deviceId(device.deviceId));
+          const realZeroHash = hashRecordBytes(fixture.records[0]!);
+          const fakeHead = Result.getOrThrow(Bytes.recordHash(new Uint8Array(32).fill(0x7d)));
+          let historicalOverride:
+            | { readonly status: 'verified'; readonly hash: Bytes.RecordHash }
+            | { readonly status: 'unavailable' }
+            | undefined;
+
+          const makeAuth = () =>
+            makeCliE2eeExecutionAuthorization({
+              workspaceId: 'workspace',
+              credential: fixture.credential,
+              runtime: {
+                ...runtime,
+                resolveVerifiedHistoricalHash: (pos) =>
+                  historicalOverride
+                    ? Effect.succeed(historicalOverride)
+                    : runtime.resolveVerifiedHistoricalHash(pos),
+              },
+              forkJournal: () =>
+                new (forkJournal()
+                  .constructor as typeof import('../src/lib/e2ee/realtime-journal').RealtimeJournal)(
+                  journalPath,
+                  () => io.wall
+                ),
+              cloud: {
+                getHistory: async (input) => {
+                  if (io.offline) throw new Error('offline');
+                  return io.respond(input);
+                },
+              },
+            }).pipe(Effect.provideService(Clock.Clock, clock));
+
+          const auth1 = yield* makeAuth();
+          io.offline = true;
+          expect(
+            yield* auth1.checkLedgerClaim({
+              signerDeviceId: ownerDeviceId,
+              ledgerPosition: 0,
+              ledgerHead: fakeHead,
+              evidence: Uint8Array.of(8, 1),
+            })
+          ).toEqual({ status: 'unknown', reason: 'pending-verification' });
+          expect(
+            forkJournal().hasPendingOwnerForkConflict({
+              workspaceId: 'workspace',
+              genesis: genesisHex,
+            })
+          ).toBe(false);
+          expect(
+            forkJournal().listPendingLedgerClaims({ workspaceId: 'workspace', genesis: genesisHex })
+          ).toHaveLength(1);
+
+          io.offline = false;
+          io.respond = async () => page(fixture.records, fixture.records.length);
+          const auth2 = yield* makeAuth();
+          expect(yield* auth2.retryPendingLedgerClaims()).toBe(1);
+          expect(
+            forkJournal().hasPendingOwnerForkConflict({
+              workspaceId: 'workspace',
+              genesis: genesisHex,
+            })
+          ).toBe(true);
+          expect(
+            forkJournal().listPendingLedgerClaims({ workspaceId: 'workspace', genesis: genesisHex })
+          ).toHaveLength(0);
+
+          const resolution = yield* signForkClaimResolution({
+            workspaceId: 'workspace',
+            genesis: fixture.genesis,
+            targetMachineDeviceId: machineDeviceId,
+            conflictSignerDeviceId: ownerDeviceId,
+            conflictPosition: 0,
+            localHead: realZeroHash,
+            claimedHead: fakeHead,
+            requestId: Result.getOrThrow(Bytes.requestId(new Uint8Array(16).fill(92))),
+            signer: fixture.owner.ledgerSigner,
+          });
+          expect(yield* auth2.applyForkClaimResolution(resolution)).toEqual({
+            _tag: 'Applied',
+            outcome: 'resolved',
+            pendingOwnerConflicts: 0,
+            resumed: true,
+          });
+
+          historicalOverride = { status: 'unavailable' };
+          expect(
+            yield* auth2.checkLedgerClaim({
+              signerDeviceId: ownerDeviceId,
+              ledgerPosition: 0,
+              ledgerHead: fakeHead,
+              evidence: Uint8Array.of(8, 1),
+            })
+          ).toEqual({ status: 'conflict', ownerMembership: true, halted: false });
+
+          const differentPersistedHash = Result.getOrThrow(
+            Bytes.recordHash(new Uint8Array(32).fill(0x5a))
+          );
+          historicalOverride = { status: 'verified', hash: differentPersistedHash };
+          expect(
+            yield* auth2.checkLedgerClaim({
+              signerDeviceId: ownerDeviceId,
+              ledgerPosition: 0,
+              ledgerHead: realZeroHash,
+              evidence: Uint8Array.of(8, 2),
+            })
+          ).toEqual({ status: 'conflict', ownerMembership: true, halted: true });
         })
       )
   );

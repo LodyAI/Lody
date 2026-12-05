@@ -734,6 +734,32 @@ async function openWorkspace(
   }
 }
 
+export function makeForkClaimFeatureHandler(
+  applyForkClaimResolution: (
+    envelopeBytes: Uint8Array
+  ) => Promise<import('./execution-authorization').ForkClaimResolutionOutcome>,
+  handleFeature?: EncryptedFeatureHandler
+): EncryptedFeatureHandler {
+  return async (request, context) => {
+    if (request.method === 'machine/resolve-fork-claim') {
+      const outcome = await applyForkClaimResolution(bytes(request.params.envelopeHex));
+      return outcome._tag === 'Applied'
+        ? {
+            ok: true,
+            result: {
+              type: 'machine/resolve-fork-claim',
+              outcome: outcome.outcome,
+              pendingOwnerConflicts: outcome.pendingOwnerConflicts,
+              resumed: outcome.resumed,
+            },
+          }
+        : { ok: false, error: outcome.reason, code: outcome.reason };
+    }
+    if (!handleFeature) return { ok: false, error: 'not_supported', code: 'not_supported' };
+    return handleFeature(request, context);
+  };
+}
+
 async function openWorkspaceOwned(
   scope: Scope.Closeable,
   options: CliE2eeWorkspaceOptions,
@@ -808,6 +834,8 @@ async function openWorkspaceOwned(
   let clientLossAuthority:
     | { view: import('@lody/e2ee-core/protocol').LedgerView; generation: number }
     | undefined;
+  let onUnknownClaimHook: (() => void) | undefined;
+  let onVerifiedLedgerRetryHook: (() => void) | undefined;
   const opened = await run(
     Effect.gen(function* () {
       const custody = yield* makeCliE2eeCustody({
@@ -854,17 +882,16 @@ async function openWorkspaceOwned(
         device,
         genesisRecord,
         onUpgradeRequired: () => hooks.onUpgradeRequired?.(),
-        ...(daemonLossProbeEnabled
-          ? {
-              onVerifiedLedger: (
-                view: import('@lody/e2ee-core/protocol').LedgerView,
-                generation: number
-              ) => {
-                clientLossAuthority = { view, generation };
-                daemonLossObserver.changed();
-              },
-            }
-          : {}),
+        onVerifiedLedger: (
+          view: import('@lody/e2ee-core/protocol').LedgerView,
+          generation: number
+        ) => {
+          if (daemonLossProbeEnabled) {
+            clientLossAuthority = { view, generation };
+            daemonLossObserver.changed();
+          }
+          onVerifiedLedgerRetryHook?.();
+        },
         mailbox: mailbox(options.cloud, options.workspaceId, credential, options.signal),
         staging: readEpochGroup
           ? {
@@ -911,6 +938,53 @@ async function openWorkspaceOwned(
         credential,
         cloud: options.cloud,
         forkJournal,
+        onUnknownLedgerClaim: () => onUnknownClaimHook?.(),
+        backfillBeforeAnchor: (position) =>
+          Effect.gen(function* () {
+            const view = yield* runtime.executionLedger();
+            const collected = new Map<number, Uint8Array>();
+            let cursor: string | null = null;
+            for (let pageCount = 0; pageCount < 256; pageCount++) {
+              const historyPage = yield* Effect.tryPromise({
+                try: () =>
+                  options.cloud.getHistory(
+                    {
+                      workspaceId: options.workspaceId,
+                      credential,
+                      ...(cursor ? { cursor } : {}),
+                    },
+                    options.signal
+                  ),
+                catch: () => null,
+              });
+              if (!historyPage) return null;
+              for (let idx = 0; idx < historyPage.recordsHex.length; idx++) {
+                const pos = historyPage.startIndex + idx;
+                if (pos >= position && pos < view.length) {
+                  collected.set(pos, bytes(historyPage.recordsHex[idx]!));
+                }
+              }
+              if (historyPage.startIndex + historyPage.recordsHex.length >= view.length) break;
+              if (!historyPage.nextCursor) break;
+              cursor = historyPage.nextCursor;
+            }
+            const { decodeRecord, hashRecordBytes } = yield* Effect.promise(
+              () => import('@lody/e2ee-core/protocol')
+            );
+            let cursorHash = view.head;
+            for (let pos = view.length - 1; pos >= position; pos--) {
+              const raw = collected.get(pos);
+              if (!raw) return null;
+              const actual = hashRecordBytes(raw);
+              if (!actual.equals(cursorHash)) return null;
+              if (pos === position) return actual;
+              const decoded = decodeRecord(raw);
+              if (Result.isFailure(decoded) || decoded.success.body.type !== 'ordinary')
+                return null;
+              cursorHash = decoded.success.body.previousHash;
+            }
+            return null;
+          }).pipe(Effect.catch(() => Effect.succeed(null))),
         sessionSharing: (requester, sessionId, sessionOwnerUserId) =>
           Effect.gen(function* () {
             const state = (yield* runtime.executionLedger()).inspectState();
@@ -1711,6 +1785,19 @@ async function openWorkspaceOwned(
   // In J08 the daemon's machine credential stays valid, so the ledger refresh is
   // what observes the revoked desktop; a revoked machine takes the exact-code path.
   startAuthorityCheck();
+  onUnknownClaimHook = () => requestAuthorityCheck();
+  let retryingPendingClaims = false;
+  const triggerPendingClaimRetry = () => {
+    if (closed || retryingPendingClaims) return;
+    retryingPendingClaims = true;
+    void run(opened.executionAuthorization.retryPendingLedgerClaims())
+      .catch(() => undefined)
+      .finally(() => {
+        retryingPendingClaims = false;
+      });
+  };
+  onVerifiedLedgerRetryHook = triggerPendingClaimRetry;
+  triggerPendingClaimRetry();
   const intentGenesis = Result.getOrThrow(IntentBytes.genesisHash(bytes(binding.genesisHash)));
   const authorizeScheduleExecution = (
     request: ScheduleAuthorizationRequest,
@@ -2013,28 +2100,11 @@ async function openWorkspaceOwned(
                 })
               ),
           });
-          const resolveForkClaimFeature: EncryptedFeatureHandler = async (request, context) => {
-            if (request.method === 'machine/resolve-fork-claim') {
-              const outcome = await run(
-                opened.executionAuthorization.applyForkClaimResolution(
-                  bytes(request.params.envelopeHex)
-                )
-              );
-              return outcome._tag === 'Applied'
-                ? {
-                    ok: true,
-                    result: {
-                      type: 'machine/resolve-fork-claim',
-                      outcome: outcome.outcome,
-                      pendingOwnerConflicts: outcome.pendingOwnerConflicts,
-                      resumed: outcome.resumed,
-                    },
-                  }
-                : { ok: false, error: outcome.reason, code: outcome.reason };
-            }
-            if (!handleFeature) return { ok: false, error: 'not_supported', code: 'not_supported' };
-            return handleFeature(request, context);
-          };
+          const resolveForkClaimFeature = makeForkClaimFeatureHandler(
+            (envelopeBytes) =>
+              run(opened.executionAuthorization.applyForkClaimResolution(envelopeBytes)),
+            handleFeature
+          );
           let attempts = 0;
           rpcFiber = yield* Effect.forkIn(
             Effect.scoped(
@@ -2249,6 +2319,7 @@ async function openWorkspaceOwned(
       if (authorityConfirmedAt) hooks.onAuthorityConfirmed?.(authorityConfirmedAt);
       else void refreshInBackground();
       startAuthorityCheck();
+      triggerPendingClaimRetry();
     },
     /** Join the current refresh without requesting another round. */
     settleRefresh: () => refresh ?? Promise.resolve(),

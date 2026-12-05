@@ -79,7 +79,10 @@ export type EncryptedRefusalReason =
   | 'e2ee_fork_halted'
   | 'e2ee_ledger_fork_conflict'
   | 'e2ee_ledger_claim_unverifiable';
-export type RefusedExecutionOriginal = { state: 'refused'; reason: EncryptedRefusalReason };
+export type RefusedExecutionOriginal = {
+  state: 'refused';
+  reason: 'e2ee_machine_not_shared' | EncryptedRefusalReason;
+};
 export type ResolveVerifiedExecutionOriginal = (
   intent: EncryptedExecutionIntent,
   lookup?: { readonly origin?: boolean; readonly pluginTool?: boolean }

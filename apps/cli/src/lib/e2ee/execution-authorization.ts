@@ -553,6 +553,7 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
     });
 
     const scheduleBackgroundVerification = (
+      genesisHex: string,
       input: {
         readonly signerDeviceId: Bytes.DeviceId;
         readonly ledgerPosition: number;
@@ -562,6 +563,16 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
       },
       reason: 'behind' | 'before-anchor' | 'pending-verification'
     ) => {
+      options.forkJournal?.().recordPendingLedgerClaim({
+        workspaceId: options.workspaceId,
+        genesis: genesisHex,
+        signerDeviceId: deviceIdHex(input.signerDeviceId),
+        ledgerPosition: input.ledgerPosition,
+        claimedHead: hex(input.ledgerHead.toBytes()),
+        reason,
+        ...(input.localProjectId ? { localProjectId: input.localProjectId } : {}),
+        evidence: Uint8Array.from(input.evidence),
+      });
       options.onUnknownLedgerClaim?.({
         signerDeviceId: input.signerDeviceId,
         ledgerPosition: input.ledgerPosition,
@@ -576,11 +587,28 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
           const backfilledHash = yield* backfill(input.ledgerPosition).pipe(
             Effect.orElseSucceed(() => null)
           );
-          if (closed || !backfilledHash || backfilledHash.equals(input.ledgerHead)) return;
+          if (closed || !backfilledHash) return;
+          if (backfilledHash.equals(input.ledgerHead)) {
+            options.forkJournal?.().deletePendingLedgerClaim({
+              workspaceId: options.workspaceId,
+              genesis: genesisHex,
+              signerDeviceId: deviceIdHex(input.signerDeviceId),
+              ledgerPosition: input.ledgerPosition,
+              claimedHead: hex(input.ledgerHead.toBytes()),
+            });
+            return;
+          }
           const refreshed = yield* refreshOnce;
           if (closed || !refreshed) return;
           const view = yield* options.runtime.executionLedger();
           yield* recordVerifiedConflict(view, input, backfilledHash);
+          options.forkJournal?.().deletePendingLedgerClaim({
+            workspaceId: options.workspaceId,
+            genesis: genesisHex,
+            signerDeviceId: deviceIdHex(input.signerDeviceId),
+            ledgerPosition: input.ledgerPosition,
+            claimedHead: hex(input.ledgerHead.toBytes()),
+          });
         }).pipe(Effect.ignore)
       );
     };
@@ -593,33 +621,144 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
       readonly localProjectId?: string;
     }): Effect.fn.Return<LedgerClaimCheckResult, unknown> {
       let view = yield* options.runtime.executionLedger();
+      const genesisHex = hex(view.genesis.toBytes());
+      const signerIdHex = deviceIdHex(input.signerDeviceId);
+      const claimedHeadHex = hex(input.ledgerHead.toBytes());
+      const existingConflict = options.forkJournal?.().findForkConflict({
+        workspaceId: options.workspaceId,
+        genesis: genesisHex,
+        conflictSignerDeviceId: signerIdHex,
+        conflictPosition: input.ledgerPosition,
+        claimedHead: claimedHeadHex,
+      });
+      if (existingConflict) {
+        options.forkJournal?.().deletePendingLedgerClaim({
+          workspaceId: options.workspaceId,
+          genesis: genesisHex,
+          signerDeviceId: signerIdHex,
+          ledgerPosition: input.ledgerPosition,
+          claimedHead: claimedHeadHex,
+        });
+        return {
+          status: 'conflict',
+          ownerMembership: existingConflict.ownerMembership,
+          halted: existingConflict.status === 'pending' && existingConflict.ownerMembership,
+        };
+      }
+      const clearPending = () =>
+        options.forkJournal?.().deletePendingLedgerClaim({
+          workspaceId: options.workspaceId,
+          genesis: genesisHex,
+          signerDeviceId: signerIdHex,
+          ledgerPosition: input.ledgerPosition,
+          claimedHead: claimedHeadHex,
+        });
       let classified = yield* Effect.fromResult(
         classifyLedgerClaim(view, input.ledgerPosition, input.ledgerHead)
       );
-      if (classified.status === 'match') return { status: 'match' };
-      yield* refreshOnce;
+      if (classified.status === 'match') {
+        if (
+          input.ledgerPosition < view.length - 1 &&
+          options.runtime.resolveVerifiedHistoricalHash
+        ) {
+          const resolved = yield* options.runtime.resolveVerifiedHistoricalHash(
+            input.ledgerPosition
+          );
+          if (resolved.status !== 'verified') {
+            scheduleBackgroundVerification(genesisHex, input, 'pending-verification');
+            return { status: 'unknown', reason: 'pending-verification' };
+          }
+          if (resolved.hash.equals(input.ledgerHead)) {
+            clearPending();
+            return { status: 'match' };
+          }
+          classified = { status: 'conflict', localHead: resolved.hash };
+        } else {
+          clearPending();
+          return { status: 'match' };
+        }
+      }
+      const refreshed = yield* refreshOnce;
+      if (!refreshed) {
+        const reason = classified.status === 'unknown' ? classified.reason : 'pending-verification';
+        scheduleBackgroundVerification(genesisHex, input, reason);
+        return { status: 'unknown', reason };
+      }
       view = yield* options.runtime.executionLedger();
       classified = yield* Effect.fromResult(
         classifyLedgerClaim(view, input.ledgerPosition, input.ledgerHead)
       );
-      if (classified.status === 'match') return { status: 'match' };
       if (classified.status === 'unknown') {
-        scheduleBackgroundVerification(input, classified.reason);
+        scheduleBackgroundVerification(genesisHex, input, classified.reason);
         return { status: 'unknown', reason: classified.reason };
       }
       let localHead = classified.localHead;
       if (input.ledgerPosition < view.length - 1 && options.runtime.resolveVerifiedHistoricalHash) {
         const resolved = yield* options.runtime.resolveVerifiedHistoricalHash(input.ledgerPosition);
         if (resolved.status !== 'verified') {
-          scheduleBackgroundVerification(input, 'pending-verification');
+          scheduleBackgroundVerification(genesisHex, input, 'pending-verification');
           return { status: 'unknown', reason: 'pending-verification' };
         }
         if (resolved.hash.equals(input.ledgerHead)) {
+          clearPending();
           return { status: 'match' };
         }
         localHead = resolved.hash;
+      } else if (classified.status === 'match') {
+        clearPending();
+        return { status: 'match' };
       }
-      return yield* recordVerifiedConflict(view, input, localHead);
+      const conflictResult = yield* recordVerifiedConflict(view, input, localHead);
+      clearPending();
+      return conflictResult;
+    });
+
+    const retryPendingLedgerClaims = Effect.fnUntraced(function* () {
+      if (closed || !options.forkJournal) return 0;
+      const view = yield* options.runtime.executionLedger();
+      const genesisHex = hex(view.genesis.toBytes());
+      const pending = options.forkJournal().listPendingLedgerClaims({
+        workspaceId: options.workspaceId,
+        genesis: genesisHex,
+      });
+      let settled = 0;
+      for (const item of pending) {
+        if (closed) break;
+        const signerDeviceId = Bytes.deviceId(Buffer.from(item.signerDeviceId, 'hex'));
+        const ledgerHead = Bytes.recordHash(Buffer.from(item.claimedHead, 'hex'));
+        if (Result.isFailure(signerDeviceId) || Result.isFailure(ledgerHead)) {
+          options.forkJournal().deletePendingLedgerClaim(item);
+          continue;
+        }
+        const claimInput = {
+          signerDeviceId: signerDeviceId.success,
+          ledgerPosition: item.ledgerPosition,
+          ledgerHead: ledgerHead.success,
+          evidence: item.evidence,
+          ...(item.localProjectId ? { localProjectId: item.localProjectId } : {}),
+        };
+        if (item.reason === 'before-anchor' && options.backfillBeforeAnchor) {
+          const backfilledHash = yield* options
+            .backfillBeforeAnchor(item.ledgerPosition)
+            .pipe(Effect.orElseSucceed(() => null));
+          if (!backfilledHash) continue;
+          if (backfilledHash.equals(ledgerHead.success)) {
+            options.forkJournal().deletePendingLedgerClaim(item);
+            settled += 1;
+            continue;
+          }
+          const refreshed = yield* refreshOnce;
+          if (!refreshed) continue;
+          const freshView = yield* options.runtime.executionLedger();
+          yield* recordVerifiedConflict(freshView, claimInput, backfilledHash);
+          options.forkJournal().deletePendingLedgerClaim(item);
+          settled += 1;
+          continue;
+        }
+        const result = yield* checkLedgerClaim(claimInput);
+        if (result.status !== 'unknown') settled += 1;
+      }
+      return settled;
     });
 
     const applyForkClaimResolution = Effect.fnUntraced(function* (
@@ -691,6 +830,7 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
 
     return {
       checkLedgerClaim,
+      retryPendingLedgerClaims,
       applyForkClaimResolution,
       listForkConflicts,
       authorizeExecution: (
