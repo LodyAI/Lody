@@ -1,4 +1,6 @@
 import { z } from 'zod';
+
+export const NATIVE_WORKSPACE_META_IPC_ARGUMENT = '--lody-native-workspace-meta-ipc';
 import type { ExternalMetadataCommand, IncrementalExternalMetadataUpdate, JsonObject } from 'loro-repo';
 import type { FlockRegisterEntry } from '@loro-dev/loro-repo-client';
 import type { WorkspaceId } from './ids';

@@ -153,7 +153,7 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     sends.get('terminal.input')(event, { data: 'synthetic' })
     assert.equal(running, false)
   }
-  const { mkdtemp, rm, readFile: readText } = await import('node:fs/promises')
+  const { mkdir, mkdtemp, rm, writeFile, readFile: readText } = await import('node:fs/promises')
   const { tmpdir } = await import('node:os')
   const { join } = await import('node:path')
   const { fileURLToPath } = await import('node:url')
@@ -161,16 +161,21 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
   const nativeMeta = await import('@lody/shared/node/native-workspace-meta')
   const nativeIpc = await import('@lody/shared/native-workspace-meta-ipc')
   const nativeFlockDocs = await import('@lody/shared/node/native-flock-docs')
-  const nativeDir = await mkdtemp(join(tmpdir(), 'lody-native-meta-ipc-'))
+  const registryProtocol = {
+    '@lody/shared/electron-ipc': await import('@lody/shared/electron-ipc'),
+    '@lody/shared/local-loro-data-plane': await import('@lody/shared/local-loro-data-plane'),
+    '@lody/shared/terminal-protocol': await import('@lody/shared/terminal-protocol')
+  }
+  const fixtureDir = await mkdtemp(join(tmpdir(), 'lody-native-meta-ipc-'))
+  const nativeDir = join(fixtureDir, 'engine')
   const hostScript = fileURLToPath(
     new URL('../../../../../packages/shared/tests/fixtures/native-repo-host.mjs', import.meta.url)
   )
-  let nativeEnabled = false
   const meta = await load('./services/native-workspace-meta-ipc.ts', {
     'electron-ipc-decorator': decoratorExports,
     '../product-window-ipc-service': service,
     '../../platform': {
-      isLocalPlatform: () => true,
+      nativeWorkspaceMetaEnabled: true,
       readLocalPlatformSnapshot: async () => ({ workspace: { workspaceId: 'lw_test' } })
     },
     '../../services/cli-service': {
@@ -178,7 +183,6 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     },
     '@lody/shared/node/native-repo': {
       ...nativeRepo,
-      isNativeWorkspaceMetaEnabled: () => nativeEnabled,
       connectNativeRepo: (options) =>
         nativeRepo.connectNativeRepo({ ...options, dataDir: nativeDir })
     },
@@ -186,11 +190,77 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     '@lody/shared/node/native-flock-docs': nativeFlockDocs,
     '@lody/shared/native-workspace-meta-ipc': nativeIpc
   })
-  new meta.NativeWorkspaceMetaIpc()
+  const otherIpc = [
+    ['app', 'AppIpc', { installNativeThemeWatch: () => {} }],
+    ['auth', 'AuthIpc'],
+    ['cli', 'CliIpc'],
+    ['e2ee', 'E2eeIpc', { installE2eePowerLifecycle: () => {} }],
+    ['image', 'ImageIpc'],
+    ['local-projects', 'LocalProjectsIpc'],
+    ['loro', 'LoroIpc'],
+    ['machine-rpc', 'MachineRpcIpc'],
+    ['notifications', 'NotificationsIpc'],
+    ['public-browser', 'PublicBrowserIpc'],
+    ['session-control', 'SessionControlIpc'],
+    ['storage-guard', 'StorageGuardIpc'],
+    ['terminal', 'TerminalIpc'],
+    ['updater', 'UpdaterIpc'],
+    ['workspace-bundle', 'WorkspaceBundleIpc']
+  ]
+  const legacyDir = join(fixtureDir, 'legacy')
+  const localSnapshot = { userId: 'local:synthetic', workspace: { workspaceId: 'lw_test' } }
+  const register = async (nativeWorkspaceMetaEnabled) => {
+    const localPlatform = await load('./services/local-platform-ipc.ts', {
+      'electron-ipc-decorator': decoratorExports,
+      '../product-window-ipc-service': service,
+      '../../platform': {
+        nativeWorkspaceMetaEnabled,
+        isLocalPlatform: () => true,
+        readLocalPlatformSnapshot: async () => localSnapshot
+      },
+      '@lody/shared/node/installation-profile': { getLoroRepoStorageBaseDir: () => legacyDir },
+      '@lody/shared/node/native-repo': nativeRepo
+    })
+    const registry = await load('./register-services.ts', {
+      'electron-ipc-decorator': decoratorExports,
+      '../platform': { nativeWorkspaceMetaEnabled },
+      '../services/e2ee-client-loss-probe': { registerClientLossProbe: () => {} },
+      './ipc-service-deps': { setIpcServiceDeps: () => {} },
+      './product-window-ipc-service': service,
+      './services/native-workspace-meta-ipc': meta,
+      './services/local-platform-ipc': localPlatform,
+      ...registryProtocol,
+      ...Object.fromEntries(
+        otherIpc.map(([group, name, exports]) => [
+          `./services/${group}-ipc`,
+          {
+            [name]: class {
+              static groupName = group
+            },
+            ...exports
+          }
+        ])
+      )
+    })
+    registry.registerIpcServices({})
+  }
   const scope = { workspaceId: 'lw_test' }
   try {
-    assert.equal(await handlers.get('nativeWorkspaceMeta.available')(primary, scope), false)
-    nativeEnabled = true
+    await register(false)
+    assert.deepEqual(
+      [...handlers.keys()].filter((key) => key.startsWith('nativeWorkspaceMeta.')),
+      []
+    )
+    await assert.rejects(readText(join(nativeDir, 'engine.json')), { code: 'ENOENT' })
+    const localBootstrap = handlers.get('localPlatform.getSnapshot')
+    assert.deepEqual(await localBootstrap(primary), localSnapshot)
+    await mkdir(legacyDir)
+    const marker = nativeRepo.nativeMetaWriteBackMarker(legacyDir)
+    await writeFile(marker, 'lw_test')
+    await assert.rejects(localBootstrap(primary), /native_meta_write_back_pending/)
+    await rm(marker)
+    assert.deepEqual(await localBootstrap(primary), localSnapshot)
+    await register(true)
     await assert.rejects(
       handlers.get('nativeWorkspaceMeta.available')(unknown, scope),
       /untrusted renderer/
@@ -223,6 +293,18 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     assert.equal(delivered.observationId, second)
     assert.equal(delivered.update.changes.revision, receipt.revision)
     assert.deepEqual(delivered.update.changes.docs[0].meta, { title: 'Synthetic' })
+    primary.sender.emit(
+      'did-start-navigation',
+      { isSameDocument: true },
+      'file:///app/out/renderer/index.html#local',
+      true,
+      true
+    )
+    const afterNavigation = await handlers.get('nativeWorkspaceMeta.commit')(auxiliary, {
+      ...scope,
+      command: { kind: 'upsert-doc', docId: 'session-a', patch: { title: 'After routing' } }
+    })
+    assert.equal(primaryUpdates.at(-1).update.changes.revision, afterNavigation.revision)
     primary.sender.emit('did-start-navigation', {}, 'file:///other', false, true)
     const seen = primaryUpdates.length
     await handlers.get('nativeWorkspaceMeta.commit')(auxiliary, {
@@ -269,25 +351,30 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     assert.deepEqual(changed[0].key, ['mcpServer', 'a'])
     assert.equal(changed[0].clockEncoded, '1,0,renderer')
   } finally {
-    const connection = await nativeRepo.connectNativeRepo({
-      dataDir: nativeDir,
-      launcher: () => {}
+    const raw = await readText(join(nativeDir, 'engine.json'), 'utf8').catch((error) => {
+      if (error.code !== 'ENOENT') throw error
     })
-    const pid = JSON.parse(await readText(join(nativeDir, 'engine.json'), 'utf8')).pid
-    await connection.close()
-    process.kill(pid, 'SIGTERM')
-    while (
-      (() => {
-        try {
-          process.kill(pid, 0)
-          return true
-        } catch {
-          return false
-        }
-      })()
-    )
-      await new Promise((resolve) => setImmediate(resolve))
-    await rm(nativeDir, { recursive: true, force: true })
+    if (raw) {
+      const connection = await nativeRepo.connectNativeRepo({
+        dataDir: nativeDir,
+        launcher: () => {}
+      })
+      await connection.close()
+      const { pid } = JSON.parse(raw)
+      process.kill(pid, 'SIGTERM')
+      while (
+        (() => {
+          try {
+            process.kill(pid, 0)
+            return true
+          } catch {
+            return false
+          }
+        })()
+      )
+        await new Promise((resolve) => setImmediate(resolve))
+    }
+    await rm(fixtureDir, { recursive: true, force: true })
   }
   let recovered = false
   let reported = false
@@ -383,7 +470,13 @@ void test('preload exposes only the filtered IPC bridge and no raw Electron proc
   const ts = require('typescript')
   const shared = await import('@lody/shared/electron-ipc')
   const policy = await import('../../preload/ipc-invoke-policy.ts')
-  for (const contextIsolated of [true, false]) {
+  const nativeIpc = await import('@lody/shared/native-workspace-meta-ipc')
+  for (const [contextIsolated, nativeEnabled] of [
+    [true, false],
+    [true, true],
+    [false, false],
+    [false, true]
+  ]) {
     const exposed = {}
     const transmitted = []
     const electron = {
@@ -423,7 +516,7 @@ void test('preload exposes only the filtered IPC bridge and no raw Electron proc
             arch: 'arm64',
             versions: {},
             env: { SYNTHETIC_SECRET: 'must-stay-in-preload' },
-            argv: [],
+            argv: nativeEnabled ? [nativeIpc.NATIVE_WORKSPACE_META_IPC_ARGUMENT] : [],
             getSystemVersion: () => 'synthetic'
           },
           require: (id) => {
@@ -437,6 +530,7 @@ void test('preload exposes only the filtered IPC bridge and no raw Electron proc
     const bridge = await load('../../preload/ipc-bridge.ts', {
       electron,
       '@lody/shared/electron-ipc': shared,
+      '@lody/shared/native-workspace-meta-ipc': nativeIpc,
       './ipc-invoke-policy': policy
     })
     await load('../../preload/index.ts', {
@@ -460,7 +554,17 @@ void test('preload exposes only the filtered IPC bridge and no raw Electron proc
     assert.equal(await exposed.ipc.invoke('cli.getState'), 'state')
     await assert.rejects(exposed.ipc.invoke('arbitrary.channel'), /Blocked IPC invoke/)
     assert.throws(() => exposed.ipc.send('arbitrary.channel'), /Blocked IPC send/)
-    assert.deepEqual(transmitted, ['cli.getState'])
+    assert.equal(exposed.ipc.nativeWorkspaceMeta, nativeEnabled)
+    if (nativeEnabled) {
+      assert.equal(await exposed.ipc.invoke('nativeWorkspaceMeta.available'), 'state')
+      assert.deepEqual(transmitted, ['cli.getState', 'nativeWorkspaceMeta.available'])
+    } else {
+      await assert.rejects(
+        exposed.ipc.invoke('nativeWorkspaceMeta.available'),
+        /Blocked IPC invoke/
+      )
+      assert.deepEqual(transmitted, ['cli.getState'])
+    }
   }
 })
 

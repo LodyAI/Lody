@@ -159,7 +159,8 @@ export async function listDocMetaEntries(
   signal?: AbortSignal
 ): Promise<DocMetaEntry[]> {
   signal?.throwIfAborted();
-  const batchedEntries = await tryListDocMetaEntriesFromFlock(repo, signal);
+  const batchedEntries =
+    repo.metadataMode === 'external' ? null : await tryListDocMetaEntriesFromFlock(repo, signal);
   signal?.throwIfAborted();
   if (batchedEntries) return batchedEntries;
   const entries = await repo.listDoc();

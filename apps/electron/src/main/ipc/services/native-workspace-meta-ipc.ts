@@ -1,10 +1,6 @@
 import type { WebContents } from 'electron'
 import { getIpcContext, IpcMethod } from 'electron-ipc-decorator'
-import {
-  connectNativeRepo,
-  importLegacyRoom,
-  isNativeWorkspaceMetaEnabled
-} from '@lody/shared/node/native-repo'
+import { connectNativeRepo, importLegacyRoom } from '@lody/shared/node/native-repo'
 import { commitFlockPayloads, observeNativeFlockDoc } from '@lody/shared/node/native-flock-docs'
 import {
   createNativeWorkspaceMeta,
@@ -23,15 +19,14 @@ import {
   type NativeMetaCommand
 } from '@lody/shared/native-workspace-meta-ipc'
 import { ProductWindowIpcService } from '../product-window-ipc-service'
-import { isLocalPlatform, readLocalPlatformSnapshot } from '../../platform'
+import { nativeWorkspaceMetaEnabled, readLocalPlatformSnapshot } from '../../platform'
 import { bundledNativeRepoHostLauncher } from '../../services/cli-service'
 
 class NotCommitted extends Error {}
 
 /** Host-controlled; renderer input cannot enable it or choose another workspace. */
-const enabled = () => isLocalPlatform() && isNativeWorkspaceMetaEnabled()
 async function admit(workspaceId: string, flockDocId?: string) {
-  if (!enabled()) throw new Error('native_meta_disabled')
+  if (!nativeWorkspaceMetaEnabled) throw new Error('native_meta_disabled')
   const snapshot = await readLocalPlatformSnapshot()
   if (snapshot?.workspace.workspaceId !== workspaceId) throw new Error('native_meta_scope_denied')
   if (flockDocId !== undefined && !isNativeFlockDocId(workspaceId, flockDocId))
@@ -53,23 +48,33 @@ function workspaceMeta(workspaceId: string) {
   return meta
 }
 
-/** Window-owned view registrations; a closed or navigated window drops its own. */
+/** Window-owned views survive in-document routing but not renderer replacement. */
 const views = new Map<WebContents, Map<string, () => void>>()
+const watchedSenders = new WeakSet<WebContents>()
+
+function dropViews(sender: WebContents) {
+  const owned = views.get(sender)
+  if (!owned) return
+  views.delete(sender)
+  for (const unsubscribe of owned.values()) unsubscribe()
+  owned.clear()
+}
+
 function windowViews(sender: WebContents) {
-  let owned = views.get(sender)
-  if (owned) return owned
-  const created = new Map<string, () => void>()
-  views.set(sender, created)
-  const drop = () => {
-    views.delete(sender)
-    for (const unsubscribe of created.values()) unsubscribe()
-    created.clear()
+  const existing = views.get(sender)
+  if (existing) return existing
+  const owned = new Map<string, () => void>()
+  views.set(sender, owned)
+  if (!watchedSenders.has(sender)) {
+    watchedSenders.add(sender)
+    sender.once('destroyed', () => dropViews(sender))
+    sender.on('did-start-navigation', (details, _url, inPlace, isMainFrame) => {
+      if ((details.isMainFrame ?? isMainFrame) && !(details.isSameDocument ?? inPlace)) {
+        dropViews(sender)
+      }
+    })
   }
-  sender.once('destroyed', drop)
-  sender.on('did-start-navigation', (_event, _url, _inPlace, isMainFrame) => {
-    if (isMainFrame) drop()
-  })
-  return (owned = created)
+  return owned
 }
 
 /** Finite domain IPC: approved views and Meta commands only. */
@@ -78,7 +83,7 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
 
   @IpcMethod()
   async available(input: unknown) {
-    if (!enabled()) return false
+    if (!nativeWorkspaceMetaEnabled) return false
     await admit(NativeMetaOpenSchema.pick({ workspaceId: true }).parse(input).workspaceId)
     return true
   }

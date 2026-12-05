@@ -21,6 +21,7 @@ import {
 } from '../src/lib/cli-platform';
 import { LoroDocumentManager } from '../src/lib/loro/doc';
 import { listAliveRoomIds } from '../src/lib/loro/repo-existence';
+import { getLoroRepoSqliteDbPath } from '../src/lib/loro/sqlite-repo-store';
 import { makeLocalWorkspaceCatalog } from '../src/lib/local-workspace-catalog';
 import type { Logger } from '../src/utils/logger';
 
@@ -53,6 +54,7 @@ describe('native Workspace Meta in the CLI daemon', () => {
     presence = bindTestPresenceApplication(logger());
     originalEnv = { ...process.env };
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-native-meta-daemon-'));
+    delete process.env.LODY_NATIVE_WORKSPACE_META;
     process.env.LODY_PLATFORM = 'local';
     process.env.LODY_DATA_DIR = path.join(tempDir, '.lody-oss');
     applyLocalPlatformEnv();
@@ -91,6 +93,9 @@ describe('native Workspace Meta in the CLI daemon', () => {
     const manager = await LoroDocumentManager.create(workspaceId, userId, logger(), {
       streamsTokens: cloudPort.streamsTokens,
       cloudBilling: cloudPort.billing,
+    }).catch(async (error: unknown) => {
+      await cloudPort.dispose();
+      throw error;
     });
     return {
       manager,
@@ -101,7 +106,7 @@ describe('native Workspace Meta in the CLI daemon', () => {
     };
   };
 
-  it('migrates legacy Meta, keeps native state across restarts and writes it back when disabled', async () => {
+  const setupWorkspace = async () => {
     const identity = await loadOrCreateLocalIdentity(logger());
     const workspace = await ensureImplicitLocalWorkspace({
       catalog: makeLocalWorkspaceCatalog({
@@ -114,7 +119,50 @@ describe('native Workspace Meta in the CLI daemon', () => {
       machineName: 'local-host',
       logger: logger(),
     });
+    return { identity, workspace };
+  };
 
+  const markerPath = (workspaceId: string) =>
+    path.join(
+      path.dirname(getLoroRepoSqliteDbPath(workspaceId as WorkspaceId)),
+      'native-meta-published'
+    );
+
+  it('serves a never-enabled installation in legacy mode without touching engine storage', async () => {
+    const { identity, workspace } = await setupWorkspace();
+    // This switch belongs to a later batch and must not affect the local engine.
+    process.env.LODY_NATIVE_E2EE = '1';
+    const daemon = await open(workspace, identity.userId);
+    try {
+      expect(daemon.manager.repo.metadataMode).toBe('legacy');
+      const id = await daemon.manager.createSession('local-machine', 'builtin', 'claude');
+      await daemon.manager.repo.upsertDocMeta(getSessionRoomId(id), { title: 'legacy' });
+      expect((await daemon.manager.repo.getDocMeta(getSessionRoomId(id)))?.meta.title).toBe(
+        'legacy'
+      );
+      await expect(fs.stat(nativeRepoDataDir())).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(fs.stat(markerPath(workspace.id))).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      await daemon.close();
+    }
+  });
+
+  it('retains a durable write-back marker and refuses a stale legacy repo if native data is missing', async () => {
+    const { identity, workspace } = await setupWorkspace();
+    const marker = markerPath(workspace.id);
+    await fs.mkdir(path.dirname(marker), { recursive: true });
+    await fs.writeFile(marker, workspace.id);
+    for (let start = 0; start < 2; start++) {
+      await expect(open(workspace, identity.userId)).rejects.toThrow(
+        /native_meta_write_back_data_unavailable/
+      );
+      expect(await fs.readFile(marker, 'utf8')).toBe(workspace.id);
+      await expect(fs.stat(nativeRepoDataDir())).rejects.toMatchObject({ code: 'ENOENT' });
+    }
+  });
+
+  it('migrates legacy Meta, writes it back once, and imports subsequent legacy edits', async () => {
+    const { identity, workspace } = await setupWorkspace();
     const legacy = await open(workspace, identity.userId);
     const kept = await legacy.manager.createSession('local-machine', 'builtin', 'claude');
     const removed = await legacy.manager.createSession('local-machine', 'builtin', 'claude');
@@ -147,6 +195,7 @@ describe('native Workspace Meta in the CLI daemon', () => {
     const daemon = await open(workspace, identity.userId);
     try {
       expect(daemon.manager.repo.metadataMode).toBe('external');
+      expect(await daemon.manager.waitUntilMetaSynced({ reason: 'native-startup' })).toBe(true);
       expect((await daemon.manager.repo.getDocMeta(getSessionRoomId(kept)))?.meta).toMatchObject({
         title: 'kept',
       });
@@ -178,8 +227,11 @@ describe('native Workspace Meta in the CLI daemon', () => {
     }
 
     delete process.env.LODY_NATIVE_WORKSPACE_META;
+    const marker = markerPath(workspace.id);
+    expect(await fs.readFile(marker, 'utf8')).toBe(workspace.id);
     const legacyAgain = await open(workspace, identity.userId);
     try {
+      await expect(fs.stat(marker)).rejects.toMatchObject({ code: 'ENOENT' });
       expect(legacyAgain.manager.repo.metadataMode).toBe('legacy');
       expect((await legacyAgain.manager.repo.getDocMeta(getSessionRoomId(kept)))?.meta.title).toBe(
         'renamed'
@@ -197,6 +249,17 @@ describe('native Workspace Meta in the CLI daemon', () => {
       await putRow(legacyAgain.manager, ['mcpServer', 'offline'], { name: 'offline' });
     } finally {
       await legacyAgain.close();
+    }
+
+    const nextLegacyStart = await open(workspace, identity.userId);
+    try {
+      expect(nextLegacyStart.manager.repo.metadataMode).toBe('legacy');
+      expect(
+        (await nextLegacyStart.manager.repo.getDocMeta(getSessionRoomId(kept)))?.meta.title
+      ).toBe('offline');
+      await expect(fs.stat(marker)).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      await nextLegacyStart.close();
     }
 
     process.env.LODY_NATIVE_WORKSPACE_META = '1';

@@ -37,7 +37,8 @@ import { createRendererProcessGoneHandling } from './renderer-process-gone'
 import { createRendererHangWatchdog } from './renderer-hang-watchdog'
 import { recordRendererHang, registerRendererHangDocument } from './renderer-hang-diagnostics'
 import { installTodayEmbedReferrer } from './embed-frames'
-import { desktopInstallationProfile } from './platform'
+import { desktopInstallationProfile, nativeWorkspaceMetaEnabled } from './platform'
+import { NATIVE_WORKSPACE_META_IPC_ARGUMENT } from '@lody/shared/native-workspace-meta-ipc'
 import { resolveMainWindowRuntimePolicy } from './window-runtime-policy'
 import { E2EE_CLIENT_LOSS_PROBE, type ElectronWindowTarget } from '@lody/shared/electron-ipc'
 import { clientLossProbeEnabled } from './services/e2ee-client-loss-gate'
@@ -434,7 +435,8 @@ export function createMainWindow(options: CreateMainWindowOptions): BrowserWindo
       additionalArguments: [
         serializePreferredSystemLanguagesArgument(app.getPreferredSystemLanguages()),
         // Preload admits the probe channels only when main registered them.
-        ...(clientLossProbeEnabled() ? [E2EE_CLIENT_LOSS_PROBE.argument] : [])
+        ...(clientLossProbeEnabled() ? [E2EE_CLIENT_LOSS_PROBE.argument] : []),
+        ...(nativeWorkspaceMetaEnabled ? [NATIVE_WORKSPACE_META_IPC_ARGUMENT] : [])
       ],
       sandbox: false,
       nodeIntegration: false,

@@ -50,6 +50,9 @@ export function getLodyDataDir(platform?: PlatformKind, homeDir: string = os.hom
   return path.join(homeDir, getInstallationProfile(platform).dataDirectoryName);
 }
 
+export const getLoroRepoStorageBaseDir = (workspaceId: string, platform?: PlatformKind) =>
+  path.join(getLodyDataDir(platform), 'loro-repo', workspaceId);
+
 export const LODY_DATA_DIR_UNAVAILABLE_CODE = 'lody_data_dir_unavailable' as const;
 
 /**

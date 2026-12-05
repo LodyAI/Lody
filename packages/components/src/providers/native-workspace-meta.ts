@@ -30,6 +30,7 @@ export async function openRendererNativeWorkspaceMeta(
   legacyStorage: StorageAdapter,
   replicaName: string
 ): Promise<IncrementalExternalMetadataAdapter<JsonObject> | null> {
+  if (typeof window === 'undefined' || !window.ipc?.nativeWorkspaceMeta) return null;
   const api = getIpcServices()?.nativeWorkspaceMeta;
   if (!api || !(await api.available({ workspaceId }))) return null;
 

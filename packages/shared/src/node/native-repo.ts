@@ -1,4 +1,4 @@
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   connectEngine,
@@ -18,6 +18,18 @@ import { getLodyDataDir } from './installation-profile';
 
 /** One engine directory per installation; namespaces are workspace ids. */
 export const nativeRepoDataDir = () => join(getLodyDataDir('local'), 'native-repo', 'v1');
+
+export const nativeMetaWriteBackMarker = (repoDir: string) =>
+  join(repoDir, 'native-meta-published');
+
+export async function readNativeMetaWriteBackMarker(repoDir: string): Promise<string | null> {
+  try {
+    return await readFile(nativeMetaWriteBackMarker(repoDir), 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+}
 
 /** Explicit opt-in. Both daemon and desktop read the same variable. */
 export const isNativeWorkspaceMetaEnabled = (env: NodeJS.ProcessEnv = process.env) =>

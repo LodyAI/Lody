@@ -1378,10 +1378,6 @@ export class LoroDocumentManager {
           createdRepo,
           cliSqliteRepoStore.dbPath,
           logger
-        ).catch((error: unknown) =>
-          logger.warn(
-            `[${workspaceId}] Native Workspace Meta write-back failed; retrying on next start: ${formatErrorMessage(error)}`
-          )
         );
       logger.debug(`[${workspaceId}] LoroRepo created in ${Date.now() - createRepoStartMs}ms`);
       // Presence is produced locally regardless of remote sync so local-first

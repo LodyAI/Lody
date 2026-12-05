@@ -5,12 +5,15 @@ document catalogue) through the native loro-repo-rs engine instead of their two
 legacy Meta Flock replicas. Binding rules live in
 [`packages/shared/src/node/AGENTS.md`](../../packages/shared/src/node/AGENTS.md#native-repo-native-repots-native-workspace-metats);
 the decisions and rejected alternatives are in the
-[proposal note](../notes/proposed/architecture/2026-11-19-native-workspace-meta.md).
+[decision note](../notes/implemented/architecture/2026-11-19-native-workspace-meta.md).
 
 The mode is opt-in with `LODY_NATIVE_WORKSPACE_META=1`, read by both the daemon and
 desktop main. It applies only to the local platform and unencrypted workspaces: the
 OSS desktop has no cloud Meta, and cloud replication of a native room is a separate,
-unstarted slice.
+unstarted slice. The settings page does not enable the mode. Main registers the
+native service only when enabled and tells the product window's preload whether
+that service is present. With it off, the renderer uses its legacy Repo without
+calling native IPC.
 
 ## Processes and connections
 
@@ -40,7 +43,7 @@ flowchart LR
 - **Renderer.** A window never sees the engine. Main admits only the local
   platform's single workspace and exposes `available/open/release/commit/importLegacy`
   ([`native-workspace-meta-ipc.ts`](../../apps/electron/src/main/ipc/services/native-workspace-meta-ipc.ts)).
-  Views are owned per window and dropped on navigation or destruction.
+  Views are owned per window and dropped only when the window is destroyed or its document is replaced. In-page routing retains views.
 
 ## One observation lifecycle
 
@@ -101,7 +104,10 @@ into rows. It implements loro-repo's incremental external metadata adapter
 - updates carry only changed rows to the controller and the UI event bus.
 
 The daemon passes the adapter to `LoroRepo.createWithExternalMetadata` and joins no
-legacy Meta room. The renderer does the same through an IPC adapter
+legacy Meta room. Its recovery treats local external Meta as ready while still
+sweeping independent Session rooms. The renderer bootstraps document metadata
+using the Repo's projected rows, not a legacy Meta Flock. It accesses them
+through an IPC adapter
 ([`providers/native-workspace-meta.ts`](../../packages/components/src/providers/native-workspace-meta.ts)).
 The four CLI helpers that scanned the raw Meta Flock read `repo.listDoc()` in this mode.
 
@@ -135,8 +141,13 @@ and tombstones) into its legacy Meta Flock, persists it, and removes the
 `cli-sqlite` marker and the file. Renderers then receive the merged catalogue over
 the existing local data plane. Because the marker is gone, enabling the flag again
 re-imports the replica, including edits made while the flag was off. Native mode
-has no released data, so this is a development switch-back with no compatibility
-handling; a failed write-back is logged and retried on the next start.
+is developer-only. A never-enabled profile has no marker and neither creates
+the engine directory nor launches a host. A marked profile can restart the host
+for write-back. The daemon publishes the legacy Repo only after write-back and
+SQLite persistence succeed. The renderer's local workspace bootstrap also waits
+for the marker to clear before opening its legacy replica. Missing engine storage
+or a write-back error retains the marker and refuses the stale workspace, so the
+next start can retry.
 
 ## Slices and budgets
 

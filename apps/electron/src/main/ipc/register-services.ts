@@ -23,6 +23,7 @@ import { WorkspaceBundleIpc } from './services/workspace-bundle-ipc'
 import { setIpcServiceDeps, type IpcServiceDeps } from './ipc-service-deps'
 import { onProductWindowMessage } from './product-window-ipc-service'
 import { registerClientLossProbe } from '../services/e2ee-client-loss-probe'
+import { nativeWorkspaceMetaEnabled } from '../platform'
 
 type TerminalFireAndForgetType = 'attach' | 'input' | 'resize' | 'close' | 'close_session'
 
@@ -47,7 +48,11 @@ export const IPC_SERVICE_CONSTRUCTORS = [
 ] as const
 
 function createRegisteredIpcServices() {
-  return createServices(IPC_SERVICE_CONSTRUCTORS)
+  return createServices(
+    IPC_SERVICE_CONSTRUCTORS.filter(
+      (service) => nativeWorkspaceMetaEnabled || service !== NativeWorkspaceMetaIpc
+    )
+  )
 }
 
 export type ElectronIpcServices = MergeIpcService<ReturnType<typeof createRegisteredIpcServices>>

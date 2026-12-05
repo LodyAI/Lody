@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { rm, writeFile } from 'node:fs/promises';
+import { rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { META_ROOM } from '@loro-dev/loro-repo-client';
@@ -15,6 +15,9 @@ import {
   connectNativeRepo,
   importLegacyRoom,
   isNativeWorkspaceMetaEnabled,
+  nativeMetaWriteBackMarker,
+  nativeRepoDataDir,
+  readNativeMetaWriteBackMarker,
   unpublishLegacyRoom,
   type LegacyFlockBundle,
   type NativeRepoHostLauncher,
@@ -30,10 +33,6 @@ import type { Logger } from '@/utils/logger';
 
 const HOST_ENTRY = 'native-repo-host.js';
 const CLI_SOURCE = 'cli-sqlite';
-
-/** Next to the legacy SQLite store: native Meta holds this replica's data. */
-const publishedMarker = (legacyDbPath: string) =>
-  path.join(path.dirname(legacyDbPath), 'native-meta-published');
 
 /** The emitted sibling entry; chunked modules resolve it from their parent. */
 function cliNativeRepoHostLauncher(): NativeRepoHostLauncher {
@@ -78,7 +77,7 @@ export async function openNativeWorkspaceMeta(
         return legacy?.exportJson() as LegacyFlockBundle | undefined;
       })
     );
-  await writeFile(publishedMarker(legacyDbPath), workspaceId);
+  await writeFile(nativeMetaWriteBackMarker(path.dirname(legacyDbPath)), workspaceId);
   logger.info(`[${workspaceId}] Native Workspace Meta: legacy CLI sources ${results.join(', ')}`);
   return {
     meta: createNativeWorkspaceMeta(
@@ -108,9 +107,17 @@ export async function writeBackNativeWorkspaceMeta(
   legacyDbPath: string,
   logger: Logger
 ): Promise<void> {
-  const marker = publishedMarker(legacyDbPath);
-  if (getCliPlatformKind() !== 'local' || !existsSync(marker)) return;
-  const connection = await connectNativeRepo({ launcher: cliNativeRepoHostLauncher });
+  if (getCliPlatformKind() !== 'local') return;
+  const repoDir = path.dirname(legacyDbPath);
+  const owner = await readNativeMetaWriteBackMarker(repoDir);
+  if (owner === null) return;
+  if (owner !== workspaceId) throw new Error('native_meta_write_back_marker_mismatch');
+  const dataDir = nativeRepoDataDir();
+  const data = await stat(dataDir).catch((error: unknown) => {
+    throw new Error('native_meta_write_back_data_unavailable', { cause: error });
+  });
+  if (!data.isDirectory()) throw new Error('native_meta_write_back_data_unavailable');
+  const connection = await connectNativeRepo({ dataDir, launcher: cliNativeRepoHostLauncher });
   try {
     const { client } = connection;
     legacyRepo.getMeta().importFile((await client.exportFlockRaw(workspaceId, META_ROOM)).bytes);
@@ -124,7 +131,7 @@ export async function writeBackNativeWorkspaceMeta(
       await unpublishLegacyRoom(client, workspaceId, flockRoom(id), CLI_SOURCE);
     }
     await unpublishLegacyRoom(client, workspaceId, META_ROOM, CLI_SOURCE);
-    await rm(marker, { force: true });
+    await rm(nativeMetaWriteBackMarker(repoDir), { force: true });
     logger.info(`[${workspaceId}] Native Workspace Meta written back to the legacy replica`);
   } finally {
     await connection.close();

@@ -1,6 +1,6 @@
 # 在现有 Repo API 之下接入 native Workspace Meta
 
-Status: proposed
+Status: implemented
 Translation: current
 Language: [English](2026-11-19-native-workspace-meta.md)
 
@@ -10,11 +10,10 @@ Language: [English](2026-11-19-native-workspace-meta.md)
 IndexedDB）迁到一个 native loro-repo-rs 房间。独立宿主进程持有引擎；daemon 和桌面 main
 各保持一条连接；renderer 经 main 的领域 IPC 访问。现有 `LoroRepo` 调用方保持原 API，
 因为 repo 使用增量 external metadata 适配器。旧 Meta 经 LWW 导入迁移，并做有界覆盖校验。
-实现需要两个 SDK 新增能力，已作为 loro-repo #306、#307 合入 main（`0fa4fb92`），尚未发版。验证仅在 Linux：真实宿主进程、
-真实 CLI document manager 与 1 万/10 万基准；未跑打包桌面。实现设计见
+所需的 SDK 能力已随固定版本 `0.2.0-next.0` 发布。设计页记录了原 Linux 基准的条件和限制。实现设计见
 [native Workspace Meta](../../../docs/native-workspace-meta.md)。这是
 [被拒的 native Repo 记录](../../rejected/architecture/2026-10-16-native-workspace-repo.zh.md)
-要求的新提案；[WorkspaceData 提案](2026-10-14-workspace-data-services.zh.md)仍拥有长期目录契约，两者都保持有效。
+要求的本地设计；[WorkspaceData 提案](../../proposed/architecture/2026-10-14-workspace-data-services.zh.md)仍拥有长期目录契约，两者都保持有效。
 
 ## 决策与被否方案
 
@@ -43,6 +42,6 @@ IndexedDB）迁到一个 native loro-repo-rs 房间。独立宿主进程持有�
 
 - 启动加载仍与目录大小成正比（10 万文档 3.4 秒），因为界面要列出全部文档；逐操作延迟保持平稳
   （见设计页）。写入 p99 长尾与引擎自动压缩吻合，属 SDK 后续事项。
-- 关闭开关时把 native 房间的完整原始导出合并回 CLI 副本；否决了「开关只作开发用、关掉直接回到过期旧副本」的做法，因为回写复用同一个 LWW 导入、不需要任何兼容处理。宿主死亡时已发出的提交会锁住该
+- 关闭开关时把 native 房间的完整原始导出合并回 CLI 副本；否决了「开关只作开发用、关掉直接回到过期旧副本」的做法，因为回写复用同一个 LWW 导入。只有持久化标记才允许自动写回。写回失败保留标记，旧副本不可用。宿主死亡时已发出的提交会锁住该
   repo 的 Meta 写入，直到重建（SDK 契约）。
 - 云端与加密工作区不在范围内：OSS 桌面只做本地。

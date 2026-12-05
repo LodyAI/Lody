@@ -1,6 +1,6 @@
 # Native Workspace Meta behind the existing Repo API
 
-Status: proposed
+Status: implemented
 Translation: current
 Language: [中文](2026-11-19-native-workspace-meta.zh.md)
 
@@ -12,11 +12,9 @@ process owns the engine; the daemon and desktop main each hold one connection; t
 renderer uses domain IPC through main. Existing `LoroRepo` callers keep their API
 because the repo runs with an incremental external metadata adapter. Legacy Meta
 migrates by LWW import with bounded coverage verification. The change needed two
-SDK additions, merged as loro-repo #306 and #307 (main `0fa4fb92`) but not yet released. Verified with real
-host processes, a real CLI document manager and a 10k/100k benchmark on Linux only;
-no packaged desktop run. Implementation design: [native Workspace Meta](../../../docs/native-workspace-meta.md).
-This is the new proposal the [rejected native Repo record](../../rejected/architecture/2026-10-16-native-workspace-repo.md)
-asks for; the [WorkspaceData proposal](2026-10-14-workspace-data-services.md) still
+SDK additions shipped in the pinned `0.2.0-next.0`. The design page records
+the conditions and limits of the original Linux benchmark. Implementation design: [native Workspace Meta](../../../docs/native-workspace-meta.md).
+This is the local design requested by the [rejected native Repo record](../../rejected/architecture/2026-10-16-native-workspace-repo.md); the [WorkspaceData proposal](../../proposed/architecture/2026-10-14-workspace-data-services.md) still
 owns the long-term directory contract, and both stay active.
 
 ## Decisions and rejected alternatives
@@ -63,6 +61,8 @@ owns the long-term directory contract, and both stay active.
 - Flag-off writes the native room back into the CLI replica by importing its
   complete raw export; the alternative of a development-only flag that silently
   reopened the stale replica was rejected because the merge reuses the same LWW
-  import and needs no compatibility handling. A commit already sent when the host dies latches that repo's
+  import. Only the durable marker authorizes automatic write-back. Failure to
+  restore the current data retains the marker and keeps the stale Repo unavailable.
+  A commit already sent when the host dies latches that repo's
   Meta writes until it is recreated (SDK contract).
 - Cloud and encrypted workspaces are out of scope: the OSS desktop is local-only.
