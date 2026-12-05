@@ -65,6 +65,7 @@ function observation(prNumber: number, overrides: Partial<PrObservation> = {}): 
     url: `https://github.com/owner/repo/pull/${prNumber}`,
     status: 'open',
     headRefName: 'feat/x',
+    headRepository: 'owner/repo',
     updatedAt: '2026-07-17T00:00:00Z',
     ciState: null,
     mergeState: null,
@@ -78,6 +79,7 @@ function successOutcome(batch: PrPollBatchQuery): PrPollQueryOutcome {
   return {
     kind: 'success',
     batch: {
+      defaultBranch: 'main',
       pullRequests: batch.statusAliases.map(({ prNumber }) => ({
         prNumber,
         pr: observation(prNumber),
@@ -367,6 +369,7 @@ describe('PrPollScheduler', () => {
         ? {
             kind: 'success',
             batch: {
+              defaultBranch: 'main',
               pullRequests: [],
               discoveries: [],
               workflowRuns: [],
@@ -439,6 +442,7 @@ describe('PrPollScheduler', () => {
     clientHandler = async (query) => ({
       kind: 'success',
       batch: {
+        defaultBranch: 'main',
         pullRequests: query.statusAliases.map(({ prNumber }) => ({
           prNumber,
           pr: observation(prNumber, { headRefName: 'feat/auto-deliver' }),
@@ -898,7 +902,7 @@ describe('PrPollScheduler', () => {
     }
   );
 
-  it('clears an earlier fingerprint so a terminal observation with failed association retries after restart', async () => {
+  it('clears an earlier fingerprint so a discovery with failed association retries after restart', async () => {
     const workspace = new FakeWorkspace('ws1');
     workspace.associateResult = false;
     workspace.metas.set(
@@ -915,12 +919,11 @@ describe('PrPollScheduler', () => {
     clientHandler = async (batch) => {
       const outcome = successOutcome(batch);
       if (outcome.kind === 'success')
-        for (const discovery of outcome.batch.discoveries)
-          discovery.prs = [observation(55, { status: 'merged' })];
+        for (const discovery of outcome.batch.discoveries) discovery.prs = [observation(55)];
       return outcome;
     };
     await startWith([workspace]);
-    expect(workspace.metas.get(sid('s1'))?.pullRequests).toEqual([prMeta(55, 'merged')]);
+    expect(workspace.metas.get(sid('s1'))?.pullRequests).toEqual([prMeta(55)]);
     expect(stateStore.getStored().discoveryFingerprints['ws1:s1']).toBeUndefined();
     scheduler.stop();
     await scheduler.settle();
@@ -930,9 +933,54 @@ describe('PrPollScheduler', () => {
     expect(stateStore.getStored().discoveryFingerprints['ws1:s1']).toBe(
       computeDiscoveryFingerprint('owner/repo', 'feat/x')
     );
+    expect(workspace.associateCalls).toHaveLength(2);
     const callsAfterRecovery = calls().length;
     await advance(config.lowDiscoveryIntervalMs);
-    expect(calls()).toHaveLength(callsAfterRecovery);
+    expect(calls().length).toBeGreaterThan(callsAfterRecovery);
+  });
+
+  it('does not associate an open discovery candidate while the runtime branch is the repository default branch', async () => {
+    const workspace = new FakeWorkspace('ws1');
+    workspace.metas.set(
+      sid('s1'),
+      makeMeta({
+        project: { kind: 'github', repoFullName: 'owner/repo' } as SessionMeta['project'],
+        branchName: 'main',
+      })
+    );
+    clientHandler = async (batch) => {
+      const outcome = successOutcome(batch);
+      if (outcome.kind === 'success')
+        for (const discovery of outcome.batch.discoveries)
+          discovery.prs = [observation(55, { headRefName: 'main' })];
+      return outcome;
+    };
+
+    await startWith([workspace]);
+
+    expect(workspace.metas.get(sid('s1'))?.pullRequests).toBeUndefined();
+  });
+
+  it('does not associate a fork-headed discovery candidate on a non-default branch', async () => {
+    const workspace = new FakeWorkspace('ws1');
+    workspace.metas.set(
+      sid('s1'),
+      makeMeta({
+        project: { kind: 'github', repoFullName: 'owner/repo' } as SessionMeta['project'],
+        branchName: 'feat/x',
+      })
+    );
+    clientHandler = async (batch) => {
+      const outcome = successOutcome(batch);
+      if (outcome.kind === 'success')
+        for (const discovery of outcome.batch.discoveries)
+          discovery.prs = [observation(55, { headRepository: 'someone-else/repo' })];
+      return outcome;
+    };
+
+    await startWith([workspace]);
+
+    expect(workspace.metas.get(sid('s1'))?.pullRequests).toBeUndefined();
   });
 
   it.each(['branch', 'repo', 'deleted', 'migrated'] as const)(

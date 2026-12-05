@@ -62,22 +62,51 @@ const createService = (options: { logger: Logger; workspaceDocument?: LoroDocume
     prAssociation: null,
   });
 
+const createPrDetectionExec = (options: {
+  branch: string;
+  pushRepo?: string;
+  defaultBranch?: string;
+  prs?: Array<Record<string, unknown>>;
+}) => {
+  const pushRepo = options.pushRepo ?? 'owner/repo';
+  const prs = options.prs ?? [
+    {
+      number: 42,
+      url: 'https://github.com/owner/repo/pull/42',
+      state: 'OPEN',
+      isDraft: false,
+      headRefName: options.branch,
+      baseRefName: 'main',
+      headRepository: { name: 'repo' },
+      headRepositoryOwner: { login: 'owner' },
+    },
+  ];
+  return vi.fn(async (command: string, args: string[]) => {
+    if (command === 'git') {
+      if (args[0] === 'config') return '';
+      if (args[0] === 'remote' && args.length === 1) return 'origin\n';
+      if (args[0] === 'remote' && args[1] === 'get-url')
+        return `https://github.com/${pushRepo}.git\n`;
+      throw new Error(`Unexpected git args: ${args.join(' ')}`);
+    }
+    if (command === 'gh' && args[0] === 'repo') {
+      return JSON.stringify({
+        nameWithOwner: 'owner/repo',
+        defaultBranchRef: { name: options.defaultBranch ?? 'main' },
+      });
+    }
+    if (command === 'gh' && args[0] === 'pr') {
+      return JSON.stringify(prs);
+    }
+    throw new Error(`Unexpected command: ${command} ${args.join(' ')}`);
+  });
+};
+
 describe('TurnPostProcessingService', () => {
   it('detects a PR for a GitHub-capable direct local project', async () => {
     const logger = createLogger();
     const service = createService({ logger });
-    const exec = vi.fn(async () =>
-      JSON.stringify([
-        {
-          number: 42,
-          url: 'https://github.com/owner/repo/pull/42',
-          state: 'OPEN',
-          isDraft: false,
-          headRefName: 'feature/local',
-          baseRefName: 'main',
-        },
-      ])
-    );
+    const exec = createPrDetectionExec({ branch: 'feature/local' });
     const session = {
       getWorkdir: () => '/repo',
       exec,
@@ -92,24 +121,12 @@ describe('TurnPostProcessingService', () => {
     });
 
     expect(detected?.prNumber).toBe(42);
-    expect(exec).toHaveBeenCalledTimes(1);
   });
 
   it('still detects a PR for a local-project worktree', async () => {
     const logger = createLogger();
     const service = createService({ logger });
-    const exec = vi.fn(async () =>
-      JSON.stringify([
-        {
-          number: 42,
-          url: 'https://github.com/owner/repo/pull/42',
-          state: 'OPEN',
-          isDraft: false,
-          headRefName: 'feature/worktree',
-          baseRefName: 'main',
-        },
-      ])
-    );
+    const exec = createPrDetectionExec({ branch: 'feature/worktree' });
     const session = {
       getWorkdir: () => '/repo',
       exec,
@@ -124,7 +141,118 @@ describe('TurnPostProcessingService', () => {
     });
 
     expect(detected?.prNumber).toBe(42);
-    expect(exec).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects an open PR whose head repository does not match the branch push target', async () => {
+    const logger = createLogger();
+    const service = createService({ logger });
+    const exec = createPrDetectionExec({
+      branch: 'feature/local',
+      prs: [
+        {
+          number: 42,
+          url: 'https://github.com/owner/repo/pull/42',
+          state: 'OPEN',
+          isDraft: false,
+          headRefName: 'feature/local',
+          baseRefName: 'main',
+          headRepository: { name: 'repo' },
+          headRepositoryOwner: { login: 'someone-else' },
+        },
+      ],
+    });
+    const session = { getWorkdir: () => '/repo', exec } as unknown as ISession;
+
+    const detected = await service.detectAndAssociatePR({
+      sessionId,
+      session,
+      sessionDoc: createSessionDoc(),
+      project: localProject,
+      branchName: 'feature/local',
+    });
+
+    expect(detected).toBeNull();
+  });
+
+  it('accepts a fork-to-upstream PR when the branch push target is that fork', async () => {
+    const logger = createLogger();
+    const service = createService({ logger });
+    const exec = createPrDetectionExec({
+      branch: 'feature/local',
+      pushRepo: 'contributor/repo',
+      prs: [
+        {
+          number: 42,
+          url: 'https://github.com/owner/repo/pull/42',
+          state: 'OPEN',
+          isDraft: false,
+          headRefName: 'feature/local',
+          baseRefName: 'main',
+          headRepository: { name: 'repo' },
+          headRepositoryOwner: { login: 'contributor' },
+        },
+      ],
+    });
+    const session = { getWorkdir: () => '/repo', exec } as unknown as ISession;
+
+    const detected = await service.detectAndAssociatePR({
+      sessionId,
+      session,
+      sessionDoc: createSessionDoc(),
+      project: localProject,
+      branchName: 'feature/local',
+    });
+
+    expect(detected).toMatchObject({ prNumber: 42, repoFullName: 'owner/repo' });
+  });
+
+  it('skips automatic detection on the repository default branch even when the head repository matches', async () => {
+    const logger = createLogger();
+    const service = createService({ logger });
+    const exec = createPrDetectionExec({ branch: 'main' });
+    const session = { getWorkdir: () => '/repo', exec } as unknown as ISession;
+
+    const detected = await service.detectAndAssociatePR({
+      sessionId,
+      session,
+      sessionDoc: createSessionDoc(),
+      project: localProject,
+      branchName: 'main',
+    });
+
+    expect(detected).toBeNull();
+  });
+
+  it('preserves a fork-to-upstream PR when the fork default branch is the push target', async () => {
+    const logger = createLogger();
+    const service = createService({ logger });
+    const exec = createPrDetectionExec({
+      branch: 'main',
+      pushRepo: 'contributor/repo',
+      prs: [
+        {
+          number: 42,
+          url: 'https://github.com/owner/repo/pull/42',
+          state: 'OPEN',
+          isDraft: false,
+          headRefName: 'main',
+          baseRefName: 'main',
+          headRepository: { name: 'repo' },
+          headRepositoryOwner: { login: 'contributor' },
+        },
+      ],
+    });
+    const session = { getWorkdir: () => '/repo', exec } as unknown as ISession;
+
+    const detected = await service.detectAndAssociatePR({
+      sessionId,
+      session,
+      sessionDoc: createSessionDoc(),
+      project: localProject,
+      branchName: 'main',
+    });
+
+    expect(detected).toMatchObject({ prNumber: 42, repoFullName: 'owner/repo' });
   });
 
   it('publishes a child session\u2019s dirty worktree onto the owning parent meta', async () => {

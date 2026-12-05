@@ -95,9 +95,12 @@ Effect adapters: `pr-poller-workspace.ts` (Loro repo + presence + credentials
   reset freeze/cooldown/bucket state. A token-invalid retry must pass the
   replacement scope's own gates before the second call.
 - **Discovery requires `branchName` (Member `branch` for Project groups).** Never query by `baseBranch` (the
-  starting ref — would associate unrelated PRs). Discovery continues while an
-  open/draft PR exists (newer-PR detection); only idle-terminal owners
-  (terminal PR + checkpoint matching repo, branch and owner/child activity) stop.
+  starting ref — would associate unrelated PRs). New branch-discovery associations are
+  open-only, same-repository, and never on the repository default branch; terminal
+  candidates only retry linkage for existing associations. Explicit links remain the
+  authority there. Discovery continues while an open/draft PR exists (newer-PR detection);
+  only idle-terminal owners (terminal PR + checkpoint matching repo, branch and
+  owner/child activity) stop.
 - **GitHub-capable direct local projects are tracked.** A local project using
   its original directory gets the same PR discovery and status targets when
   `githubRepoFullName` and runtime `branchName` are present. Its branch is shared

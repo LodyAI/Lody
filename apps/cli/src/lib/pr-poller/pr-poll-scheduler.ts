@@ -1340,6 +1340,7 @@ export class PrPollScheduler {
           linked,
           queriedBranch,
           memberId,
+          defaultBranch: results.defaultBranch,
         })
       );
       if (unreadableLinks.length > 0)
@@ -1359,6 +1360,7 @@ export class PrPollScheduler {
       linked?: PrObservation[];
       queriedBranch: string | null;
       memberId?: string;
+      defaultBranch: string | null;
     }
   ): Promise<OwnerEffectResult> {
     const { logger } = this.deps;
@@ -1391,6 +1393,8 @@ export class PrPollScheduler {
         observations: args.observations,
         discovered,
         runtimeBranch: freshContext.branch,
+        discoveryRepoFullName: repoFullName,
+        defaultBranch: args.defaultBranch,
         confirmedAssociationUrls: runtime.handle.associatePullRequest
           ? (runtime.confirmedAssociations.get(ownerSessionId) ?? new Set())
           : undefined,
