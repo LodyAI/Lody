@@ -171,9 +171,9 @@ results: see PR.
   `beforeunload` prompt (notably on mobile), and a workspace switch does not ask.
 - No packaged-device or native-mobile acceptance was run.
 
-Supersedes [local-first session sending](2026-09-29-local-first-session-send.md),
+Supersedes local-first session sending,
 the journal parts of the [deferred attachment design](../architecture/2026-09-14-deferred-attachment-send.md)
-and the [daemon-owned guide outcome](../bug-fix/2026-09-28-daemon-owned-guide-outcome.md).
+and the daemon-owned guide outcome.
 Partially supersedes [local queue rows](../feature/2026-09-28-local-queue-pending-rows.md)
 and [sidebar send status](../feature/2026-09-28-sidebar-send-status.md). Spec:
 [Session files](../../../../specs/session-files.md).

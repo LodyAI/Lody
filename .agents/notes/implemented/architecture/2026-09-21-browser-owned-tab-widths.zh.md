@@ -42,6 +42,6 @@ null 的更新，覆盖渲染阶段刚建立的冻结。
 观察初始 DOM 几何与激活项宽度过渡。三个浏览器用例和
 `tests/session-tab-bar.test.tsx` 的 23 个状态机用例均通过，组件类型检查也通过。
 
-此前的[实时尺寸补丁](../../archived/bug-fix/2026-09-21-tab-width-live-resize.md)在 JS
+此前的实时尺寸补丁在 JS
 分配期间抑制过渡。浏览器布局避免了逐帧测量和回写。完整打包 Electron 的启动仍不在
 本次组件级验证范围内。

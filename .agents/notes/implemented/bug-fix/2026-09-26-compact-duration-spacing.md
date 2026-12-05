@@ -22,7 +22,7 @@ no internal spaces. English templates and formatting remain unchanged.
 The [earlier separator decision](2026-09-25-duration-unit-separator.md)
 continues to explain the shared formatter's unit-group spacing. This decision
 changes the surrounding label. Current behavior is specified in the
-[compact duration Spec](../../../../specs/compact-duration-spacing.md).
+compact duration Spec.
 
 ## Verification and limits
 
