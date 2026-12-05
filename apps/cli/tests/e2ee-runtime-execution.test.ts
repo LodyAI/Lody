@@ -4211,27 +4211,11 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
     const { makeVerifiedPermissionResponse } =
       await import('../src/lib/e2ee/execution-intent-verification');
     const { Bytes, signExecutionIntent } = await import('@lody/e2ee-core/protocol');
-    const nodeCrypto = await import('node:crypto');
-    const makeE2eSigner = () => {
-      const { publicKey, privateKey } = nodeCrypto.generateKeyPairSync('ed25519');
-      const rawPub = new Uint8Array(
-        publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)
-      );
-      return {
-        publicKey: Result.getOrThrow(Bytes.signingPublicKey(rawPub)),
-        sign: (data: Uint8Array) =>
-          Effect.sync(() =>
-            Result.getOrThrow(
-              Bytes.signature(new Uint8Array(nodeCrypto.sign(null, data, privateKey)))
-            )
-          ),
-      };
-    };
     const e2eGenesis = Result.getOrThrow(Bytes.genesisHash(new Uint8Array(32).fill(0x55)));
-    const e2eMachineSigner = makeE2eSigner();
-    const e2eOwnerSigner = makeE2eSigner();
-    const e2eMachineHex = Buffer.from(e2eMachineSigner.publicKey.toBytes()).toString('hex');
-    const e2eOwnerHex = Buffer.from(e2eOwnerSigner.publicKey.toBytes()).toString('hex');
+    const e2eLedgerHead = Result.getOrThrow(Bytes.recordHash(e2eGenesis.toBytes()));
+    const e2eMachineSigner = testDevice(54);
+    const e2eOwnerSigner = testDevice(55);
+    const e2eMachineHex = hex(e2eMachineSigner.raw);
     const e2eMembership = new Uint8Array(16).fill(1);
     const e2eUser = new Uint8Array(16).fill(2);
     const e2eVerify = makeVerifiedPermissionResponse({
@@ -4244,17 +4228,19 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
           inspectState: () => ({
             devices: new Map([
               [
-                e2eMachineHex,
+                hex(e2eMachineSigner.ledgerSigner.deviceId),
                 {
                   machineId: 'machine-enc',
                   kind: 'machine',
+                  keyBundle: e2eMachineSigner.bundle,
                   membershipId: { toBytes: () => e2eMembership },
                 },
               ],
               [
-                e2eOwnerHex,
+                hex(e2eOwnerSigner.ledgerSigner.deviceId),
                 {
                   kind: 'personal',
+                  keyBundle: e2eOwnerSigner.bundle,
                   membershipId: { toBytes: () => e2eMembership },
                 },
               ],
@@ -4290,14 +4276,18 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
           scope: subject.scope,
           messageId: subject.messageId,
           contentDigest: Buffer.from(subject.contentDigest, 'hex'),
-          signer: e2eOwnerSigner,
+          ledgerPosition: 0,
+          ledgerHead: e2eLedgerHead,
+          signer: e2eOwnerSigner.ledgerSigner,
         })
       );
       return Object.assign({}, outcome, {
         e2eeIntent: encodeE2eeIntentRecord({
           kind: subject.kind,
-          signer: e2eOwnerSigner.publicKey.toBytes(),
-          signature: signature.toBytes(),
+          signerDeviceId: e2eOwnerSigner.ledgerSigner.deviceId,
+          ledgerPosition: 0,
+          ledgerHead: e2eLedgerHead.toBytes(),
+          signature,
         }),
       }) as PermissionOutcome;
     };
@@ -4320,6 +4310,7 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
     ];
     const adopted: Array<{ requestId: string; outcome: unknown }> = [];
     const docChangeListeners = new Set<() => void>();
+    const checkedStoredResponses = Promise.withResolvers<boolean>();
     const sessionDoc = {
       sessionId: 'sess-perm-e2e' as SessionId,
       getMetaState: async () => ({
@@ -4372,6 +4363,9 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
       typeof MessageHandler
     >;
     Object.assign(permHandler, {
+      executionService: { capturePermissionWaitHandle: () => undefined },
+      authenticToolCallsBySession: new Map(),
+      pluginTurnEvents: { publish: () => {} },
       encryptedAttachments: true,
       workspaceId: 'ws-enc',
       machineId: 'machine-enc',
@@ -4401,8 +4395,11 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
       workspaceDocument: {
         isEncryptedWorkspace: () => true,
         getOrCreateSessionDoc: async () => sessionDoc,
-        verifyEncryptedPermissionResponse: (args: Parameters<typeof e2eVerify>[0]) =>
-          Effect.runPromise(e2eVerify(args)),
+        verifyEncryptedPermissionResponse: async (args: Parameters<typeof e2eVerify>[0]) => {
+          const result = await Effect.runPromise(e2eVerify(args));
+          if (args.outcome === baitAndSwitchSigned) checkedStoredResponses.resolve(result.allowed);
+          return result;
+        },
       },
     });
 
@@ -4430,12 +4427,16 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
         return res;
       });
 
-    await Promise.resolve();
-    await Promise.resolve();
-    for (const cb of docChangeListeners) cb();
-    await Promise.resolve();
-    await Promise.resolve();
+    expect(
+      await Promise.race([
+        checkedStoredResponses.promise,
+        resultPromise.then(() => {
+          throw new Error('Permission request resolved before verifying the stored responses');
+        }),
+      ])
+    ).toBe(false);
     expect(settled).toBe(false);
+    expect(adopted).toEqual([]);
 
     const validOwnerSigned = await signE2eOutcome(
       { outcome: 'selected', optionId: 'allow_once' },
@@ -5312,27 +5313,11 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
       await import('../src/lib/e2ee/execution-intent-verification');
     const { Bytes, signExecutionIntent } = await import('@lody/e2ee-core/protocol');
     const { createSessionBackend } = await import('../src/session/session-backend');
-    const nodeCrypto = await import('node:crypto');
-    const makeSigner = () => {
-      const { publicKey, privateKey } = nodeCrypto.generateKeyPairSync('ed25519');
-      const rawPub = new Uint8Array(
-        publicKey.export({ type: 'spki', format: 'der' }).subarray(-32)
-      );
-      return {
-        publicKey: Result.getOrThrow(Bytes.signingPublicKey(rawPub)),
-        sign: (data: Uint8Array) =>
-          Effect.sync(() =>
-            Result.getOrThrow(
-              Bytes.signature(new Uint8Array(nodeCrypto.sign(null, data, privateKey)))
-            )
-          ),
-      };
-    };
     const genesis = Result.getOrThrow(Bytes.genesisHash(new Uint8Array(32).fill(0x66)));
-    const machineSigner = makeSigner();
-    const ownerSigner = makeSigner();
-    const machineHex = Buffer.from(machineSigner.publicKey.toBytes()).toString('hex');
-    const ownerHex = Buffer.from(ownerSigner.publicKey.toBytes()).toString('hex');
+    const ledgerHead = Result.getOrThrow(Bytes.recordHash(genesis.toBytes()));
+    const machineSigner = testDevice(65);
+    const ownerSigner = testDevice(66);
+    const machineHex = hex(machineSigner.raw);
     const membership = new Uint8Array(16).fill(3);
     const user = new Uint8Array(16).fill(4);
     const verify = makeVerifiedPermissionResponse({
@@ -5345,17 +5330,19 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
           inspectState: () => ({
             devices: new Map([
               [
-                machineHex,
+                hex(machineSigner.ledgerSigner.deviceId),
                 {
                   machineId: 'machine-loro',
                   kind: 'machine',
+                  keyBundle: machineSigner.bundle,
                   membershipId: { toBytes: () => membership },
                 },
               ],
               [
-                ownerHex,
+                hex(ownerSigner.ledgerSigner.deviceId),
                 {
                   kind: 'personal',
+                  keyBundle: ownerSigner.bundle,
                   membershipId: { toBytes: () => membership },
                 },
               ],
@@ -5393,14 +5380,18 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
           scope: subject.scope,
           messageId: subject.messageId,
           contentDigest: Buffer.from(subject.contentDigest, 'hex'),
-          signer: ownerSigner,
+          ledgerPosition: 0,
+          ledgerHead,
+          signer: ownerSigner.ledgerSigner,
         })
       );
       return Object.assign({}, outcome, {
         e2eeIntent: encodeE2eeIntentRecord({
           kind: subject.kind,
-          signer: ownerSigner.publicKey.toBytes(),
-          signature: signature.toBytes(),
+          signerDeviceId: ownerSigner.ledgerSigner.deviceId,
+          ledgerPosition: 0,
+          ledgerHead: ledgerHead.toBytes(),
+          signature,
         }),
       }) as PermissionOutcome;
     };
@@ -5430,11 +5421,13 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
 
       let waitingGate = Promise.withResolvers<void>();
       let verificationCount = 0;
-      let verifyGate: ReturnType<typeof Promise.withResolvers<void>> | undefined;
+      let verifyGate: ReturnType<typeof Promise.withResolvers<boolean>> | undefined;
       const handler = Object.create(MessageHandler.prototype) as InstanceType<
         typeof MessageHandler
       >;
       Object.assign(handler, {
+        executionService: { capturePermissionWaitHandle: () => undefined },
+        pluginTurnEvents: { publish: () => {} },
         encryptedAttachments: true,
         workspaceId: 'ws-loro-e2ee',
         machineId: 'machine-loro',
@@ -5472,7 +5465,7 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
           verifyEncryptedPermissionResponse: async (args: Parameters<typeof verify>[0]) => {
             const res = await Effect.runPromise(verify(args));
             verificationCount += 1;
-            verifyGate?.resolve();
+            verifyGate?.resolve(res.allowed);
             return res;
           },
         },
@@ -5535,9 +5528,14 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
           return res;
         });
 
-      await waitingGate.promise;
+      await Promise.race([
+        waitingGate.promise,
+        promise.then(() => {
+          throw new Error('Permission request resolved before entering its wait');
+        }),
+      ]);
 
-      verifyGate = Promise.withResolvers<void>();
+      verifyGate = Promise.withResolvers<boolean>();
       const tamperedSig = await signOutcome(
         sessionId,
         'req-loro-1',
@@ -5556,7 +5554,7 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
       await doc.sessionData.commands.respondPermission('req-loro-1', tamperedSig, {
         turnId: 'loro-asst-1',
       });
-      await verifyGate.promise;
+      expect(await verifyGate.promise).toBe(false);
       expect(verificationCount).toBeGreaterThanOrEqual(1);
       expect(settled).toBe(false);
 
@@ -5644,10 +5642,15 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
           return res;
         });
 
-      await waitingGate.promise;
+      await Promise.race([
+        waitingGate.promise,
+        promise2.then(() => {
+          throw new Error('Permission request resolved before entering its wait');
+        }),
+      ]);
 
       const beforeVerify2 = verificationCount;
-      verifyGate = Promise.withResolvers<void>();
+      verifyGate = Promise.withResolvers<boolean>();
       const tamperedSig2 = await signOutcome(
         sessionId,
         'req-loro-2',
@@ -5665,7 +5668,7 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
       await doc.sessionData.commands.respondPermission('req-loro-2', tamperedSig2, {
         turnId: 'loro-asst-1',
       });
-      await verifyGate.promise;
+      expect(await verifyGate.promise).toBe(false);
       expect(verificationCount).toBeGreaterThan(beforeVerify2);
       expect(settled2).toBe(false);
 
@@ -5799,7 +5802,12 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
           { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
         ],
       });
-      await waitingGate.promise;
+      await Promise.race([
+        waitingGate.promise,
+        promise3.then(() => {
+          throw new Error('Permission request resolved before entering its wait');
+        }),
+      ]);
 
       await appendUpdates({
         sessionId,
@@ -5828,9 +5836,7 @@ describe('encrypted permissionResponse verification and local IPC fail-closed gu
       const persistedKimiPrompt = extractPermissionResponsePrompt(
         (
           persistedKimiTurn as { state: 'ready'; turn: { items: Array<Record<string, unknown>> } }
-        ).turn.items.find(
-          (item) => item.type === 'tool_call' && item.toolCallId === 'tc-kimi-1'
-        )
+        ).turn.items.find((item) => item.type === 'tool_call' && item.toolCallId === 'tc-kimi-1')
       );
       expect(persistedKimiPrompt?.title).toBe('Shell: echo hello refined');
       expect(persistedKimiPrompt?.content).toBeUndefined();
