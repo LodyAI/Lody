@@ -1,0 +1,315 @@
+import { META_ROOM, RepoRpcError } from '@loro-dev/loro-repo-client';
+import type {
+  FlockOp,
+  FlockReadSelector,
+  FlockStateEntry,
+  JsonValue,
+  RepoClient,
+} from '@loro-dev/loro-repo-client';
+import type {
+  ExternalMetadataCommand,
+  ExternalMetadataSnapshot,
+  IncrementalExternalMetadataAdapter,
+  IncrementalExternalMetadataUpdate,
+  JsonObject,
+  RepoDocMeta,
+  RepoFlockDocMeta,
+} from 'loro-repo';
+import { observeFlock, type FlockObservation } from './native-repo';
+
+/**
+ * Native Workspace Meta uses the legacy Meta Flock layout unchanged, so the
+ * migrated file and new writes share one keyspace: `e/<doc>` existence,
+ * `m/<doc>/<field>` metadata, `f|ld/<doc>/...` and `ts/<doc>` body bookkeeping,
+ * `ef/<flock>` existence and `efx/<flock>` expiry.
+ */
+const DOC_BODY_PREFIXES = ['m', 'f', 'ld'] as const;
+const READ_BUDGET = { maxRows: 4096, maxBytes: 1024 * 1024 };
+const MAX_CONFLICT_RETRIES = 4;
+
+type DocState = { exists?: boolean; meta: JsonObject };
+type FlockState = { exists?: boolean; expiresAtMs?: number };
+
+/** Incremental projection; each entry touches one doc or Flock row. */
+class Projection {
+  readonly docs = new Map<string, DocState>();
+  readonly flocks = new Map<string, FlockState>();
+  apply(entries: readonly FlockStateEntry[], docIds: Set<string>, flockIds: Set<string>) {
+    for (const entry of entries) {
+      const [family, id, field] = entry.key;
+      if (typeof id !== 'string') continue;
+      if (family === 'e' && entry.key.length === 2) {
+        const doc = this.doc(id);
+        doc.exists = !entry.deleted && typeof entry.value === 'boolean' ? entry.value : undefined;
+        docIds.add(id);
+      } else if (family === 'm' && entry.key.length === 3 && typeof field === 'string') {
+        const doc = this.doc(id);
+        if (entry.deleted) delete doc.meta[field];
+        else doc.meta[field] = entry.value as JsonObject[string];
+        docIds.add(id);
+      } else if (family === 'ef' && entry.key.length === 2) {
+        this.flock(id).exists =
+          !entry.deleted && typeof entry.value === 'boolean' ? entry.value : undefined;
+        flockIds.add(id);
+      } else if (family === 'efx' && entry.key.length === 2) {
+        const value = entry.value;
+        this.flock(id).expiresAtMs =
+          !entry.deleted && typeof value === 'number' && Number.isFinite(value) && value >= 0
+            ? value
+            : undefined;
+        flockIds.add(id);
+      }
+    }
+  }
+  private doc(id: string) {
+    let doc = this.docs.get(id);
+    if (!doc) this.docs.set(id, (doc = { meta: Object.create(null) as JsonObject }));
+    return doc;
+  }
+  private flock(id: string) {
+    let flock = this.flocks.get(id);
+    if (!flock) this.flocks.set(id, (flock = {}));
+    return flock;
+  }
+  docRow(id: string): RepoDocMeta<JsonObject> | undefined {
+    const doc = this.docs.get(id);
+    if (doc?.exists === undefined) return undefined;
+    return { docId: id, deleted: !doc.exists, meta: { ...doc.meta } };
+  }
+  flockRow(id: string): RepoFlockDocMeta | undefined {
+    const flock = this.flocks.get(id);
+    if (flock?.exists === undefined) return undefined;
+    return {
+      flockDocId: id,
+      deleted: !flock.exists,
+      ...(flock.expiresAtMs === undefined ? {} : { expiresAtMs: flock.expiresAtMs }),
+    };
+  }
+  snapshot(revision: number): ExternalMetadataSnapshot<JsonObject> {
+    const docs: RepoDocMeta<JsonObject>[] = [];
+    const flockDocs: RepoFlockDocMeta[] = [];
+    for (const id of this.docs.keys()) {
+      const row = this.docRow(id);
+      if (row) docs.push(row);
+    }
+    for (const id of this.flocks.keys()) {
+      const row = this.flockRow(id);
+      if (row) flockDocs.push(row);
+    }
+    return { revision, docs, flockDocs };
+  }
+}
+
+type Listener = (update: IncrementalExternalMetadataUpdate<JsonObject>) => void;
+
+const selectorsFor = (command: ExternalMetadataCommand<JsonObject>): FlockReadSelector[] => {
+  if ('flockDocId' in command)
+    return [
+      { kind: 'key', key: ['ef', command.flockDocId] },
+      { kind: 'key', key: ['efx', command.flockDocId] },
+    ];
+  const id = command.docId;
+  if (command.kind === 'purge-doc')
+    return [
+      { kind: 'key', key: ['e', id] },
+      { kind: 'key', key: ['ts', id] },
+      ...DOC_BODY_PREFIXES.map((family) => ({ kind: 'prefix' as const, prefix: [family, id] })),
+    ];
+  if (command.kind === 'upsert-doc')
+    return [
+      { kind: 'key', key: ['e', id] },
+      ...Object.keys(command.patch).map((field) => ({
+        kind: 'key' as const,
+        key: ['m', id, field],
+      })),
+    ];
+  return [{ kind: 'key', key: ['e', id] }];
+};
+
+const live = (rows: FlockStateEntry[] | undefined) => rows?.find((row) => !row.deleted);
+
+/** Ops implementing the loro-repo external command semantics against the read. */
+function opsFor(
+  command: ExternalMetadataCommand<JsonObject>,
+  results: FlockStateEntry[][]
+): FlockOp[] {
+  const exists = live(results[0])?.value;
+  const known = typeof exists === 'boolean';
+  if ('docId' in command) {
+    const id = command.docId;
+    switch (command.kind) {
+      case 'ensure-doc':
+        return known ? [] : [{ op: 'put', key: ['e', id], value: true }];
+      case 'delete-doc':
+        return exists === false ? [] : [{ op: 'put', key: ['e', id], value: false }];
+      case 'restore-doc':
+        return exists === false ? [{ op: 'put', key: ['e', id], value: true }] : [];
+      case 'purge-doc':
+        return results.flatMap((rows) =>
+          rows.filter((row) => !row.deleted).map((row) => ({ op: 'delete' as const, key: row.key }))
+        );
+      case 'upsert-doc': {
+        const ops: FlockOp[] = known ? [] : [{ op: 'put', key: ['e', id], value: true }];
+        Object.entries(command.patch).forEach(([field, value], index) => {
+          const current = live(results[index + 1]);
+          if (value === undefined) {
+            if (current) ops.push({ op: 'delete', key: ['m', id, field] });
+          } else if (!current || JSON.stringify(current.value) !== JSON.stringify(value)) {
+            ops.push({ op: 'put', key: ['m', id, field], value: value as JsonValue });
+          }
+        });
+        return ops;
+      }
+    }
+  }
+  const id = command.flockDocId;
+  const expiry = live(results[1])?.value;
+  switch (command.kind) {
+    case 'ensure-flock': {
+      const ops: FlockOp[] = known ? [] : [{ op: 'put', key: ['ef', id], value: true }];
+      const next = command.expiresAtMs;
+      if (
+        next !== undefined &&
+        Number.isFinite(next) &&
+        next >= 0 &&
+        !(typeof expiry === 'number' && expiry >= next)
+      )
+        ops.push({ op: 'put', key: ['efx', id], value: next });
+      return ops;
+    }
+    case 'delete-flock':
+      return exists === false ? [] : [{ op: 'put', key: ['ef', id], value: false }];
+    case 'restore-flock':
+      return exists === false ? [{ op: 'put', key: ['ef', id], value: true }] : [];
+    case 'purge-flock':
+      return results.flatMap((rows) =>
+        rows.filter((row) => !row.deleted).map((row) => ({ op: 'delete' as const, key: row.key }))
+      );
+  }
+}
+
+/** Type-only loro-repo use keeps its WASM out of the Electron main bundle. */
+const INCREMENTAL_CAPABILITY = 'loro-external-metadata-v2' as const;
+
+/** Builds the caller's proven-non-commit error (loro-repo's class in the daemon). */
+export type NotCommitted = (reason: string) => Error;
+
+export interface NativeWorkspaceMeta extends IncrementalExternalMetadataAdapter<JsonObject> {
+  /** Releases the shared observation once every listener has unsubscribed. */
+  close(): Promise<void>;
+}
+
+/**
+ * Workspace Meta over the process-wide native connection. One observation per
+ * workspace feeds every listener (a LoroRepo in the daemon, or each window in
+ * main). Reads are bounded key/prefix reads; writes are read-set conditional.
+ */
+export function createNativeWorkspaceMeta(
+  client: RepoClient,
+  namespace: string,
+  notCommitted: NotCommitted
+): NativeWorkspaceMeta {
+  const projection = new Projection();
+  const listeners = new Set<Listener>();
+  let revision = 0;
+  let observation: FlockObservation | undefined;
+  let opening: Promise<void> | undefined;
+
+  const emit = (update: IncrementalExternalMetadataUpdate<JsonObject>) => {
+    for (const listener of listeners) {
+      try {
+        listener(update);
+      } catch {}
+    }
+  };
+
+  const start = () =>
+    (opening ??= (async () => {
+      await client.createRoom(namespace, META_ROOM, 'plaintext');
+      observation = observeFlock(client, namespace, META_ROOM, [], (event) => {
+        if (event.kind === 'invalidated') return;
+        const docIds = new Set<string>();
+        const flockIds = new Set<string>();
+        if (event.kind === 'snapshot') {
+          projection.docs.clear();
+          projection.flocks.clear();
+        }
+        projection.apply(event.entries, docIds, flockIds);
+        revision += 1;
+        if (event.kind === 'snapshot') {
+          emit({ kind: 'snapshot', snapshot: projection.snapshot(revision), by: 'live' });
+          return;
+        }
+        const docs: RepoDocMeta<JsonObject>[] = [];
+        const removedDocIds: string[] = [];
+        for (const id of docIds) {
+          const row = projection.docRow(id);
+          if (row) docs.push(row);
+          else removedDocIds.push(id);
+        }
+        const flockDocs: RepoFlockDocMeta[] = [];
+        const removedFlockDocIds: string[] = [];
+        for (const id of flockIds) {
+          const row = projection.flockRow(id);
+          if (row) flockDocs.push(row);
+          else removedFlockDocIds.push(id);
+        }
+        emit({
+          kind: 'changes',
+          changes: { revision, docs, flockDocs, removedDocIds, removedFlockDocIds },
+          by: 'sync',
+        });
+      });
+      await observation.ready;
+    })().catch((error: unknown) => {
+      opening = undefined;
+      const failed = observation;
+      observation = undefined;
+      void failed?.release().catch(() => {});
+      throw error;
+    }));
+
+  const commit = async (command: ExternalMetadataCommand<JsonObject>) => {
+    await start();
+    const selectors = selectorsFor(command);
+    for (let attempt = 0; attempt < MAX_CONFLICT_RETRIES; attempt++) {
+      if (client.connectionState !== 'connected') throw notCommitted('native_repo_disconnected');
+      const read = await client.flockReadMany(namespace, META_ROOM, selectors, READ_BUDGET);
+      const ops = opsFor(command, read.results);
+      if (ops.length === 0) return { outcome: 'committed' as const, revision };
+      let txId: number;
+      try {
+        txId = (await client.flockBatchConditional(namespace, META_ROOM, ops, read.readSet)).txId;
+      } catch (error) {
+        if (error instanceof RepoRpcError && error.code === 'precondition_failed') continue;
+        throw error;
+      }
+      await observation!.whenVisible(txId);
+      return { outcome: 'committed' as const, revision };
+    }
+    throw notCommitted('native_meta_conflict');
+  };
+
+  return {
+    capability: INCREMENTAL_CAPABILITY,
+    async open(listener) {
+      await start();
+      listeners.add(listener);
+      return {
+        snapshot: projection.snapshot(revision),
+        unsubscribe: () => {
+          listeners.delete(listener);
+        },
+      };
+    },
+    commit,
+    flush: async () => ({ outcome: 'committed' as const, revision }),
+    async close() {
+      listeners.clear();
+      const current = observation;
+      observation = undefined;
+      opening = undefined;
+      await current?.release();
+    },
+  };
+}

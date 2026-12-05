@@ -1,0 +1,279 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createLocalCloudPort } from '@lody/platform';
+import {
+  getMachineFlockDocId,
+  getScheduleRegistryFlockDocId,
+  getSessionRoomId,
+  getWorkspaceFlockDocId,
+  type MachineId,
+  type WorkspaceId,
+} from '@lody/shared';
+import { connectNativeRepo, nativeRepoDataDir } from '@lody/shared/node/native-repo';
+import { bindTestPresenceApplication } from './presence-application-fixture';
+import {
+  applyLocalPlatformEnv,
+  ensureImplicitLocalWorkspace,
+  loadOrCreateLocalIdentity,
+} from '../src/lib/cli-platform';
+import { LoroDocumentManager } from '../src/lib/loro/doc';
+import { listAliveRoomIds } from '../src/lib/loro/repo-existence';
+import { getLoroRepoSqliteDbPath } from '../src/lib/loro/sqlite-repo-store';
+import { makeLocalWorkspaceCatalog } from '../src/lib/local-workspace-catalog';
+import type { Logger } from '../src/utils/logger';
+
+const logger = (): Logger => ({
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+  success: () => {},
+  debug: () => {},
+  trace: () => {},
+  setLevel: () => {},
+  setDebug: () => {},
+  child: () => logger(),
+  close: async () => {},
+});
+
+/**
+ * The test pre-opens the process-wide connection with the shared host fixture;
+ * the daemon composition then reuses it exactly as it reuses its own.
+ */
+const hostScript = fileURLToPath(
+  new URL('../../../packages/shared/tests/fixtures/native-repo-host.mjs', import.meta.url)
+);
+
+describe('native Workspace Meta in the CLI daemon', () => {
+  let tempDir: string;
+  let originalEnv: NodeJS.ProcessEnv;
+  let presence: ReturnType<typeof bindTestPresenceApplication>;
+  beforeEach(async () => {
+    presence = bindTestPresenceApplication(logger());
+    originalEnv = { ...process.env };
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-native-meta-daemon-'));
+    delete process.env.LODY_NATIVE_WORKSPACE_META;
+    process.env.LODY_PLATFORM = 'local';
+    process.env.LODY_DATA_DIR = path.join(tempDir, '.lody-oss');
+    applyLocalPlatformEnv();
+  });
+  afterEach(async () => {
+    await presence.closeLegacy();
+    const engine = path.join(nativeRepoDataDir(), 'engine.json');
+    const pid = await fs
+      .readFile(engine, 'utf8')
+      .then((raw) => (JSON.parse(raw) as { pid: number }).pid)
+      .catch(() => undefined);
+    if (pid) {
+      process.kill(pid, 'SIGTERM');
+      while (
+        (() => {
+          try {
+            process.kill(pid, 0);
+            return true;
+          } catch {
+            return false;
+          }
+        })()
+      )
+        await new Promise((resolve) => setImmediate(resolve));
+    }
+    process.env = originalEnv;
+    await fs.rm(tempDir, { recursive: true, force: true });
+  });
+
+  const open = async (workspace: { id: string }, userId: string) => {
+    const workspaceId = workspace.id as WorkspaceId;
+    const cloudPort = createLocalCloudPort({
+      identity: { userId },
+      workspaces: [workspace as never],
+    });
+    const manager = await LoroDocumentManager.create(workspaceId, userId, logger(), {
+      streamsTokens: cloudPort.streamsTokens,
+      cloudBilling: cloudPort.billing,
+    }).catch(async (error: unknown) => {
+      await cloudPort.dispose();
+      throw error;
+    });
+    return {
+      manager,
+      close: async () => {
+        await manager.cleanUp({ fast: false, preserveSessionStatus: true });
+        await cloudPort.dispose();
+      },
+    };
+  };
+
+  const setupWorkspace = async () => {
+    const identity = await loadOrCreateLocalIdentity(logger());
+    const workspace = await ensureImplicitLocalWorkspace({
+      catalog: makeLocalWorkspaceCatalog({
+        filePath: path.join(tempDir, '.lody-oss', 'workspace-catalog.json'),
+        lockName: `native-meta-${process.pid}`,
+        cacheTtlMs: Number.POSITIVE_INFINITY,
+      }),
+      identity,
+      machineId: 'local-machine',
+      machineName: 'local-host',
+      logger: logger(),
+    });
+    return { identity, workspace };
+  };
+
+  const markerPath = (workspaceId: string) =>
+    path.join(
+      path.dirname(getLoroRepoSqliteDbPath(workspaceId as WorkspaceId)),
+      'native-meta-published'
+    );
+
+  it('serves a never-enabled installation in legacy mode without touching engine storage', async () => {
+    const { identity, workspace } = await setupWorkspace();
+    // This switch belongs to a later batch and must not affect the local engine.
+    process.env.LODY_NATIVE_E2EE = '1';
+    const daemon = await open(workspace, identity.userId);
+    try {
+      expect(daemon.manager.repo.metadataMode).toBe('legacy');
+      const id = await daemon.manager.createSession('local-machine', 'builtin', 'claude');
+      await daemon.manager.repo.upsertDocMeta(getSessionRoomId(id), { title: 'legacy' });
+      expect((await daemon.manager.repo.getDocMeta(getSessionRoomId(id)))?.meta.title).toBe(
+        'legacy'
+      );
+      await expect(fs.stat(nativeRepoDataDir())).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(fs.stat(markerPath(workspace.id))).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      await daemon.close();
+    }
+  });
+
+  it('retains a durable write-back marker and refuses a stale legacy repo if native data is missing', async () => {
+    const { identity, workspace } = await setupWorkspace();
+    const marker = markerPath(workspace.id);
+    await fs.mkdir(path.dirname(marker), { recursive: true });
+    await fs.writeFile(marker, workspace.id);
+    for (let start = 0; start < 2; start++) {
+      await expect(open(workspace, identity.userId)).rejects.toThrow(
+        /native_meta_write_back_data_unavailable/
+      );
+      expect(await fs.readFile(marker, 'utf8')).toBe(workspace.id);
+      await expect(fs.stat(nativeRepoDataDir())).rejects.toMatchObject({ code: 'ENOENT' });
+    }
+  });
+
+  it('migrates legacy Meta, writes it back once, and imports subsequent legacy edits', async () => {
+    const { identity, workspace } = await setupWorkspace();
+    const legacy = await open(workspace, identity.userId);
+    const kept = await legacy.manager.createSession('local-machine', 'builtin', 'claude');
+    const removed = await legacy.manager.createSession('local-machine', 'builtin', 'claude');
+    await legacy.manager.repo.upsertDocMeta(getSessionRoomId(kept), { title: 'kept' });
+    const wsId = workspace.id as WorkspaceId;
+    const ownedIds = [
+      getWorkspaceFlockDocId(wsId),
+      getMachineFlockDocId(wsId, 'local-machine' as MachineId),
+      getScheduleRegistryFlockDocId(wsId),
+    ];
+    const rows = async (manager: LoroDocumentManager, key: string[]) =>
+      Promise.all(ownedIds.map(async (id) => (await manager.repo.openFlockDoc(id)).flock.get(key)));
+    const putRow = async (manager: LoroDocumentManager, key: string[], value: unknown) => {
+      for (const id of ownedIds) {
+        const flock = (await manager.repo.openFlockDoc(id)).flock;
+        flock.put(key, value as never);
+        await manager.repo.persistFlockDocNow(id, flock);
+      }
+    };
+    const everywhere = (value: unknown) => ownedIds.map(() => value);
+    const newMachineId = getMachineFlockDocId(wsId, 'native-machine' as MachineId);
+    await putRow(legacy.manager, ['mcpServer', 'legacy'], { name: 'legacy' });
+    await legacy.manager.repo.deleteDoc(getSessionRoomId(removed));
+    await legacy.close();
+
+    process.env.LODY_NATIVE_WORKSPACE_META = '1';
+    const connection = await connectNativeRepo({
+      launcher: () => ({ command: process.execPath, args: [hostScript] }),
+    });
+    const daemon = await open(workspace, identity.userId);
+    try {
+      expect(daemon.manager.repo.metadataMode).toBe('external');
+      expect(await daemon.manager.waitUntilMetaSynced({ reason: 'native-startup' })).toBe(true);
+      expect((await daemon.manager.repo.getDocMeta(getSessionRoomId(kept)))?.meta).toMatchObject({
+        title: 'kept',
+      });
+      expect((await daemon.manager.repo.getDocMeta(getSessionRoomId(removed)))?.deleted).toBe(true);
+      expect(await listAliveRoomIds(daemon.manager, (id) => id.startsWith('session-'))).toEqual([
+        getSessionRoomId(kept),
+      ]);
+
+      await daemon.manager.repo.upsertDocMeta(getSessionRoomId(kept), { title: 'renamed' });
+      expect(await rows(daemon.manager, ['mcpServer', 'legacy'])).toEqual(
+        everywhere({ name: 'legacy' })
+      );
+      await putRow(daemon.manager, ['mcpServer', 'native'], { name: 'native' });
+      const created = (await daemon.manager.repo.openFlockDoc(newMachineId)).flock;
+      created.put(['machine'], 'new');
+      await daemon.manager.repo.persistFlockDocNow(newMachineId, created);
+    } finally {
+      await daemon.close();
+    }
+    const restarted = await open(workspace, identity.userId);
+    let nativeOnly: string;
+    try {
+      expect((await restarted.manager.repo.getDocMeta(getSessionRoomId(kept)))?.meta.title).toBe(
+        'renamed'
+      );
+      nativeOnly = await restarted.manager.createSession('local-machine', 'builtin', 'claude');
+    } finally {
+      await restarted.close();
+    }
+
+    delete process.env.LODY_NATIVE_WORKSPACE_META;
+    const marker = markerPath(workspace.id);
+    expect(await fs.readFile(marker, 'utf8')).toBe(workspace.id);
+    const legacyAgain = await open(workspace, identity.userId);
+    try {
+      await expect(fs.stat(marker)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(legacyAgain.manager.repo.metadataMode).toBe('legacy');
+      expect((await legacyAgain.manager.repo.getDocMeta(getSessionRoomId(kept)))?.meta.title).toBe(
+        'renamed'
+      );
+      expect(
+        (await legacyAgain.manager.repo.getDocMeta(getSessionRoomId(nativeOnly)))?.deleted
+      ).toBe(false);
+      expect(await rows(legacyAgain.manager, ['mcpServer', 'native'])).toEqual(
+        everywhere({ name: 'native' })
+      );
+      expect(
+        (await legacyAgain.manager.repo.openFlockDoc(newMachineId)).flock.get(['machine'])
+      ).toBe('new');
+      await legacyAgain.manager.repo.upsertDocMeta(getSessionRoomId(kept), { title: 'offline' });
+      await putRow(legacyAgain.manager, ['mcpServer', 'offline'], { name: 'offline' });
+    } finally {
+      await legacyAgain.close();
+    }
+
+    const nextLegacyStart = await open(workspace, identity.userId);
+    try {
+      expect(nextLegacyStart.manager.repo.metadataMode).toBe('legacy');
+      expect(
+        (await nextLegacyStart.manager.repo.getDocMeta(getSessionRoomId(kept)))?.meta.title
+      ).toBe('offline');
+      await expect(fs.stat(marker)).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      await nextLegacyStart.close();
+    }
+
+    process.env.LODY_NATIVE_WORKSPACE_META = '1';
+    const nativeAgain = await open(workspace, identity.userId);
+    try {
+      expect((await nativeAgain.manager.repo.getDocMeta(getSessionRoomId(kept)))?.meta.title).toBe(
+        'offline'
+      );
+      expect(await rows(nativeAgain.manager, ['mcpServer', 'offline'])).toEqual(
+        everywhere({ name: 'offline' })
+      );
+    } finally {
+      await nativeAgain.close();
+      await connection.close();
+    }
+  });
+});

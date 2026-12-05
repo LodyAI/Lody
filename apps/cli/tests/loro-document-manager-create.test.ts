@@ -300,6 +300,7 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
     mocks.transportStatus = 'connected';
     tempHomeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-loro-doc-manager-home-'));
     useTestDataDirectory(tempHomeDir);
+    vi.stubEnv('LODY_NATIVE_WORKSPACE_META', undefined);
     delete process.env.LODY_LORO_SYNC_META_TIMEOUT_MS;
     delete process.env.LODY_LORO_AUTO_RECONNECT_DELAY_MS;
     delete process.env.LODY_LORO_AUTO_RECONNECT_MAX_DELAY_MS;

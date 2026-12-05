@@ -99,6 +99,19 @@ describe('doc-meta-bootstrap', () => {
 });
 
 describe('doc-meta-batch', () => {
+  it('reads the native Meta projection from a repo with external metadata', async () => {
+    const rows = [{ docId: 'session-a', meta: { title: 'Native bootstrap' } }];
+    const repo = {
+      metadataMode: 'external',
+      getMeta: () => {
+        throw new Error('Legacy Meta Flock is not available');
+      },
+      listDoc: async () => rows,
+    } as unknown as LoroRepo;
+
+    await expect(listDocMetaEntries(repo)).resolves.toEqual(rows);
+  });
+
   describe('listDocMetaEntries', () => {
     it('skips metadata rows without an active existence marker', async () => {
       const scan = vi.fn(async ({ prefix }: { prefix?: readonly unknown[] } = {}) => {
