@@ -1,5 +1,5 @@
 import { selectTranscriptHistoryPositions } from '@lody/shared/session-data';
-import type { SessionBackend } from '@/session/session-backend';
+import type { SessionBackend, SessionTranscriptSource } from '@/session/session-backend';
 import {
   readProjectDefaultMcpIds,
   syncMcpCatalog,
@@ -205,7 +205,11 @@ import {
 import { flushTelemetry } from '@/instrument';
 import { captureSessionCommandEvent } from './analytics-events';
 import { readMachineAccessWithBoundedRetry } from '@/session/session-access-retry';
-import { createSessionBackend, readHistoryEntry } from '@/session/session-backend';
+import {
+  createSessionBackend,
+  openSessionReadPort,
+  readHistoryEntry,
+} from '@/session/session-backend';
 import { Effect } from 'effect';
 import { createSessionObserveWriter, resolveObserveSelection } from './session-observe';
 import { acquireSessionObservation } from './session-observe-runtime';
@@ -768,39 +772,49 @@ export function selectSessionTranscriptEntries(
   return selected;
 }
 
-/** Count visible rows and hydrate the requested transcript positions. */
+/**
+ * The visible transcript: the last `limit` visible turns (or all of them), with
+ * `hasMore` and, where the reader counts them, `total`. A local replica selects
+ * over its whole history and always reports `total`; a native engine reader
+ * reads back from the tail only and reports `hasMore` alone.
+ */
 export async function readSessionTranscript(
-  backend: Pick<SessionBackend, 'readHistory' | 'readHistorySelection' | 'readHistoryTranscript'>,
+  backend: Pick<SessionBackend, 'readHistory'> & SessionTranscriptSource,
   options: { all?: boolean; limit?: number; reverse?: boolean }
-): Promise<{ total: number; entries: SessionTranscriptEntry[] }> {
+): Promise<{ total?: number; hasMore: boolean; entries: SessionTranscriptEntry[] }> {
   if (options.all) {
     const transcript = toSessionTranscriptEntries(await backend.readHistory());
     return {
       total: transcript.length,
+      hasMore: false,
       entries: selectSessionTranscriptEntries(transcript, options),
     };
   }
-  let total = 0,
+  let hasMore = false,
+    total: number | undefined,
     positions: number[] = [];
   let selected: SessionHistoryInput[];
   if (backend.readHistoryTranscript) {
     const result = await backend.readHistoryTranscript(options);
     total = result.total;
+    hasMore = result.hasMore;
     positions = result.positions;
     selected = result.entries;
-  } else {
+  } else if ('readHistorySelection' in backend) {
     selected = await backend.readHistorySelection(
       (rows) => {
         const result = selectTranscriptHistoryPositions(rows, options);
         total = result.total;
+        hasMore = result.total > result.positions.length;
         positions = result.positions;
         return positions;
       },
       { transcriptVisibility: true }
     );
-  }
+  } else throw new Error('session_transcript_unavailable');
   return {
-    total,
+    ...(total === undefined ? {} : { total }),
+    hasMore,
     entries: selected.flatMap((entry, index) => {
       const formatted = toSessionTranscriptEntry(positions[index]!, entry);
       return formatted ? [formatted] : [];
@@ -5167,8 +5181,7 @@ async function buildSessionShowResult(
   sessionId: SessionId
 ): Promise<SessionShowResult> {
   const session = await resolveSessionMetaOrThrow(manager, sessionId);
-  const sessionDoc = await manager.getOrCreateSessionDoc(sessionId);
-  const backend = await createSessionBackend(sessionDoc, await sessionDoc.getMetaState());
+  const backend = await openSessionReadPort(manager, sessionId);
   const [directory, queue] = await Promise.all([
     backend.readHistoryDirectory(0, Number.MAX_SAFE_INTEGER),
     backend.getMessageQueue(),
@@ -5398,8 +5411,7 @@ async function buildSessionStatusResult(
   sessionId: SessionId
 ): Promise<SessionStatusResult> {
   const session = await resolveSessionMetaOrThrow(manager, sessionId);
-  const sessionDoc = await manager.getOrCreateSessionDoc(sessionId);
-  const backend = await createSessionBackend(sessionDoc, await sessionDoc.getMetaState());
+  const backend = await openSessionReadPort(manager, sessionId);
   const history = await readSessionHistoryMetadata(backend.history);
   const assistantTurnId = resolveActiveAssistantTurnId(history);
   const live = await readSessionLiveStatus({
@@ -6346,10 +6358,10 @@ const sessionHistoryCommand = new Command('history')
   .option('--workspace <selector>', 'Target workspace id, slug, or name')
   .option(
     '--limit <count>',
-    `Maximum number of transcript turns to print (default: ${DEFAULT_SESSION_HISTORY_LIMIT})`,
+    `Print the latest transcript turns, at most this many (default: ${DEFAULT_SESSION_HISTORY_LIMIT}); JSON reports hasMore, and total for a local Session`,
     parsePositiveIntOption
   )
-  .option('--all', 'Include all transcript turns')
+  .option('--all', 'Include all transcript turns; JSON also reports the total')
   .option('--reverse', 'Print newest transcript turns first')
   .option('--offline', 'Read the local cache without syncing first')
   .option('--json', 'Print JSON output')
@@ -6383,9 +6395,8 @@ const sessionHistoryCommand = new Command('history')
           `session.history:${sessionId}`
         );
         await resolveSessionMetaOrThrow(manager, sessionId);
-        const sessionDoc = await manager.getOrCreateSessionDoc(sessionId);
-        const backend = await createSessionBackend(sessionDoc, await sessionDoc.getMetaState());
-        const { total, entries } = await readSessionTranscript(backend, {
+        const backend = await openSessionReadPort(manager, sessionId);
+        const { total, hasMore, entries } = await readSessionTranscript(backend, {
           all: options.all,
           limit: options.limit,
           reverse: options.reverse,
@@ -6396,7 +6407,8 @@ const sessionHistoryCommand = new Command('history')
             ok: true,
             workspaceId: workspace.id,
             sessionId,
-            total,
+            ...(total === undefined ? {} : { total }),
+            hasMore,
             returned: entries.length,
             entries,
           });

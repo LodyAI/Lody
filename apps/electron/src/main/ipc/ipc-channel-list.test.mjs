@@ -161,6 +161,10 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
   const nativeMeta = await import('@lody/shared/node/native-workspace-meta')
   const nativeIpc = await import('@lody/shared/native-workspace-meta-ipc')
   const nativeFlockDocs = await import('@lody/shared/node/native-flock-docs')
+  const nativeDocs = await import('@lody/shared/node/native-docs')
+  const { LoroDoc } = createRequire(
+    new URL('../../../../../packages/shared/package.json', import.meta.url)
+  )('loro-crdt')
   const registryProtocol = {
     '@lody/shared/electron-ipc': await import('@lody/shared/electron-ipc'),
     '@lody/shared/local-loro-data-plane': await import('@lody/shared/local-loro-data-plane'),
@@ -176,7 +180,10 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     '../product-window-ipc-service': service,
     '../../platform': {
       nativeWorkspaceMetaEnabled: true,
-      readLocalPlatformSnapshot: async () => ({ workspace: { workspaceId: 'lw_test' } })
+      readLocalPlatformSnapshot: async () => ({
+        userId: 'local:me',
+        workspace: { workspaceId: 'lw_test' }
+      })
     },
     '../../services/cli-service': {
       bundledNativeRepoHostLauncher: () => ({ command: process.execPath, args: [hostScript] })
@@ -188,6 +195,7 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     },
     '@lody/shared/node/native-workspace-meta': nativeMeta,
     '@lody/shared/node/native-flock-docs': nativeFlockDocs,
+    '@lody/shared/node/native-docs': nativeDocs,
     '@lody/shared/native-workspace-meta-ipc': nativeIpc
   })
   const otherIpc = [
@@ -350,6 +358,114 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     const changed = flockEvents.find((event) => event.event.kind === 'changes').event.registers
     assert.deepEqual(changed[0].key, ['mcpServer', 'a'])
     assert.equal(changed[0].clockEncoded, '1,0,renderer')
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.openDoc')(auxiliary, {
+        ...scope,
+        docId: 'task-x',
+        observationId: '00000000-0000-4000-8000-000000000005'
+      })
+    )
+    const docEvents = []
+    auxiliary.sender.on(nativeIpc.NATIVE_DOC_CHANNEL, (event) => docEvents.push(event))
+    await handlers.get('nativeWorkspaceMeta.openDoc')(auxiliary, {
+      ...scope,
+      docId: 'session-a',
+      observationId: '00000000-0000-4000-8000-000000000006'
+    })
+    assert.equal(docEvents[0].event.kind, 'snapshot')
+    const authored = new LoroDoc()
+    authored.getList('history').push('turn')
+    authored.commit()
+    await handlers.get('nativeWorkspaceMeta.commitDoc')(primary, {
+      ...scope,
+      docId: 'session-a',
+      updates: [authored.export({ mode: 'update' })]
+    })
+    while (!docEvents.some((event) => event.event.kind === 'changes'))
+      await new Promise((resolve) => setImmediate(resolve))
+    const replica = new LoroDoc()
+    replica.import(docEvents[0].event.file)
+    for (const event of docEvents.filter((e) => e.event.kind === 'changes'))
+      for (const update of event.event.updates) replica.import(update)
+    assert.deepEqual(replica.getList('history').toJSON(), ['turn'])
+    const version = Object.fromEntries(replica.oplogVersion().toJSON())
+    const later = new LoroDoc()
+    later.import(replica.export({ mode: 'snapshot' }))
+    later.getList('history').push('later')
+    later.commit()
+    await handlers.get('nativeWorkspaceMeta.commitDoc')(primary, {
+      ...scope,
+      docId: 'session-a',
+      updates: [later.export({ mode: 'update', from: replica.oplogVersion() })]
+    })
+    const reopened = []
+    auxiliary.sender.on(nativeIpc.NATIVE_DOC_CHANNEL, (event) => {
+      if (event.observationId === '00000000-0000-4000-8000-000000000007') reopened.push(event.event)
+    })
+    await handlers.get('nativeWorkspaceMeta.openDoc')(auxiliary, {
+      ...scope,
+      docId: 'session-a',
+      observationId: '00000000-0000-4000-8000-000000000007',
+      since: version
+    })
+    assert.equal(reopened[0].kind, 'snapshot')
+    assert.equal(reopened[0].delta, true)
+    assert.ok(reopened[0].file.byteLength < later.export({ mode: 'snapshot' }).byteLength)
+    replica.import(reopened[0].file)
+    assert.deepEqual(replica.getList('history').toJSON(), ['turn', 'later'])
+    const remote = { ...scope, docId: 'session-remote' }
+    const pathEvents = []
+    auxiliary.sender.on(nativeIpc.NATIVE_DOC_PATHS_CHANNEL, (event) => pathEvents.push(event))
+    await handlers.get('nativeWorkspaceMeta.observeDocPaths')(auxiliary, {
+      ...remote,
+      observationId: '00000000-0000-4000-8000-000000000008'
+    })
+    const queued = { task: 'next', userId: 'local:me', timestamp: 't' }
+    const { roomTxId } = await handlers.get('nativeWorkspaceMeta.readDocPath')(primary, {
+      ...remote,
+      path: ['mq']
+    })
+    await handlers.get('nativeWorkspaceMeta.applyDocPatch')(primary, {
+      ...remote,
+      ops: [
+        { op: 'arr_splice', path: ['mq'], at: 0, del: 0, items: [queued] },
+        { op: 'set', path: ['humanInputReceipts', 'u-1'], value: { userId: 'local:me' } }
+      ],
+      precondition: { mode: 'rebase', base_room_tx_id: roomTxId }
+    })
+    while (!pathEvents.some((e) => e.event.kind === 'changes'))
+      await new Promise((resolve) => setImmediate(resolve))
+    assert.ok(
+      pathEvents.some(
+        (e) => e.event.kind === 'changes' && e.event.changes.some((c) => c.path[0] === 'mq')
+      )
+    )
+    const mq = await handlers.get('nativeWorkspaceMeta.readDocPath')(auxiliary, {
+      ...remote,
+      path: ['mq']
+    })
+    assert.equal(mq.value.length, 1)
+    assert.equal(mq.value[0].task, 'next')
+    assert.equal(typeof mq.value[0].$cid, 'string')
+    for (const ops of [
+      [{ op: 'set', path: ['humanInputReceipts', 'u-2'], value: { userId: 'local:other' } }],
+      [{ op: 'unset', path: ['humanInputReceipts', 'u-1'] }],
+      [{ op: 'set', path: ['session', 'title'], value: 'x' }]
+    ])
+      await assert.rejects(
+        handlers.get('nativeWorkspaceMeta.applyDocPatch')(primary, {
+          ...remote,
+          ops,
+          precondition: { mode: 'rebase', base_room_tx_id: roomTxId }
+        }),
+        /native_doc_patch_denied/
+      )
+    const page = await handlers.get('nativeWorkspaceMeta.readDocListFields')(primary, {
+      ...remote,
+      start: 0,
+      fields: [{ path: ['id'] }]
+    })
+    assert.equal(page.len, 0)
   } finally {
     const raw = await readText(join(nativeDir, 'engine.json'), 'utf8').catch((error) => {
       if (error.code !== 'ENOENT') throw error

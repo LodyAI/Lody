@@ -3,11 +3,29 @@ import { getIpcContext, IpcMethod } from 'electron-ipc-decorator'
 import { connectNativeRepo, importLegacyRoom } from '@lody/shared/node/native-repo'
 import { commitFlockPayloads, observeNativeFlockDoc } from '@lody/shared/node/native-flock-docs'
 import {
+  commitDocUpdates,
+  createNativeRemoteHistoryPort,
+  importLegacyDoc,
+  isLegacyDocPublished,
+  observeNativeDoc
+} from '@lody/shared/node/native-docs'
+import {
   createNativeWorkspaceMeta,
   type NativeWorkspaceMeta
 } from '@lody/shared/node/native-workspace-meta'
 import {
+  authorizeSessionPatch,
+  NATIVE_DOC_PATHS_CHANNEL,
+  NativeDocListFieldsSchema,
+  NativeDocObservePathsSchema,
+  NativeDocPatchSchema,
+  NativeDocReadSchema,
+  NATIVE_DOC_CHANNEL,
   NATIVE_FLOCK_CHANNEL,
+  NativeDocCommitSchema,
+  NativeDocLegacyCheckSchema,
+  NativeDocLegacySchema,
+  NativeDocOpenSchema,
   NATIVE_META_CHANNEL,
   NativeFlockCommitSchema,
   NativeFlockOpenSchema,
@@ -186,4 +204,139 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
     const { client } = await connect()
     await commitFlockPayloads(client, workspaceId, flockDocId, payloads)
   }
+
+  /** A window's update view of one owned Loro document (Session). */
+  @IpcMethod()
+  async openDoc(input: unknown) {
+    const { workspaceId, docId, observationId, since } = NativeDocOpenSchema.parse(input)
+    await admit(workspaceId)
+    const sender = getIpcContext().event.sender
+    const owned = windowViews(sender)
+    if (owned.has(observationId) || owned.size >= 64) throw new Error('native_meta_view_denied')
+    const { client } = await connect()
+    const observation = await observeNativeDoc(
+      client,
+      workspaceId,
+      docId,
+      (event) => {
+        if (!sender.isDestroyed()) sender.send(NATIVE_DOC_CHANNEL, { observationId, event })
+      },
+      since
+    )
+    const release = () => void observation.release().catch(() => {})
+    if (views.get(sender) !== owned) {
+      release()
+      throw new Error('native_meta_view_closed')
+    }
+    owned.set(observationId, release)
+    try {
+      await observation.ready
+    } catch (error) {
+      owned.delete(observationId)
+      release()
+      throw error
+    }
+  }
+
+  /** Resolves only after the updates are durably committed. */
+  @IpcMethod()
+  async commitDoc(input: unknown) {
+    const { workspaceId, docId, updates } = NativeDocCommitSchema.parse(input)
+    await admit(workspaceId)
+    const { client } = await connect()
+    await commitDocUpdates(client, workspaceId, docId, updates)
+  }
+
+  /** Whether this window's legacy replica of a document still needs importing. */
+  @IpcMethod()
+  async needsLegacyDoc(input: unknown) {
+    const { workspaceId, docId, source } = NativeDocLegacyCheckSchema.parse(input)
+    await admit(workspaceId)
+    const { client } = await connect()
+    return !(await isLegacyDocPublished(client, workspaceId, docId, source))
+  }
+
+  @IpcMethod()
+  async importLegacyDoc(input: unknown) {
+    const { workspaceId, docId, source, snapshot, version } = NativeDocLegacySchema.parse(input)
+    await admit(workspaceId)
+    const { client } = await connect()
+    return importLegacyDoc(client, workspaceId, docId, source, async () => ({
+      snapshot,
+      version
+    }))
+  }
+
+  /** One JSON path of a remote Session document and the head it was read at. */
+  @IpcMethod()
+  async readDocPath(input: unknown) {
+    const { workspaceId, docId, path } = NativeDocReadSchema.parse(input)
+    await admit(workspaceId)
+    return (await remoteDoc(workspaceId, docId)).readPathAt(path)
+  }
+
+  /** Bounded, field-aligned rows of a remote Session document's history. */
+  @IpcMethod()
+  async readDocListFields(input: unknown) {
+    const { workspaceId, docId, start, end, fields } = NativeDocListFieldsSchema.parse(input)
+    await admit(workspaceId)
+    return (await remoteDoc(workspaceId, docId)).readListFields(start, end, fields)
+  }
+
+  /** A window's changed-path view of one remote Session document. */
+  @IpcMethod()
+  async observeDocPaths(input: unknown) {
+    const { workspaceId, docId, observationId } = NativeDocObservePathsSchema.parse(input)
+    await admit(workspaceId)
+    const sender = getIpcContext().event.sender
+    const owned = windowViews(sender)
+    if (owned.has(observationId) || owned.size >= 64) throw new Error('native_meta_view_denied')
+    const observation = (await remoteDoc(workspaceId, docId)).observePaths((event) => {
+      if (!sender.isDestroyed()) sender.send(NATIVE_DOC_PATHS_CHANNEL, { observationId, event })
+    })
+    if (views.get(sender) !== owned) {
+      observation.close()
+      throw new Error('native_meta_view_closed')
+    }
+    owned.set(observationId, () => observation.close())
+    try {
+      await observation.ready
+    } catch (error) {
+      owned.delete(observationId)
+      observation.close()
+      throw error
+    }
+  }
+
+  /**
+   * Applies a renderer's checked JSON patch. A conflict or an unknown outcome
+   * is reported as such: an unknown outcome is never a non-write.
+   */
+  @IpcMethod()
+  async applyDocPatch(input: unknown) {
+    const { workspaceId, docId, ops, precondition } = NativeDocPatchSchema.parse(input)
+    await admit(workspaceId)
+    const snapshot = await readLocalPlatformSnapshot()
+    if (!snapshot) throw new Error('native_meta_scope_denied')
+    authorizeSessionPatch(ops, snapshot.userId)
+    try {
+      return await (await remoteDoc(workspaceId, docId)).applyPatch(ops, precondition)
+    } catch (error) {
+      const name = (error as { name?: unknown } | null)?.name
+      if (name === 'RemoteWriteConflictError') throw new Error('native_doc_write_conflict')
+      if (name === 'RemoteWriteIndeterminateError')
+        throw new Error('native_doc_write_indeterminate')
+      throw error
+    }
+  }
+}
+
+/** One port per document on main's shared connection. */
+const remoteDocs = new Map<string, ReturnType<typeof createNativeRemoteHistoryPort>>()
+async function remoteDoc(workspaceId: string, docId: string) {
+  const { client } = await connect()
+  const key = `${workspaceId}\0${docId}`
+  let port = remoteDocs.get(key)
+  if (!port) remoteDocs.set(key, (port = createNativeRemoteHistoryPort(client, workspaceId, docId)))
+  return port
 }

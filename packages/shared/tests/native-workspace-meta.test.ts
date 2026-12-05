@@ -16,11 +16,35 @@ const notCommitted = (reason: string) => new ExternalMetadataNotCommittedError(r
 import { Flock } from '@loro-dev/flock-wasm';
 import { createNativeFlockDocs } from '../src/node/native-flock-docs';
 import {
+  createDocRoom,
+  createNativeDocs,
+  createNativeRemoteHistoryPort,
+  importLegacyDoc,
+  listNativeDocIds,
+} from '../src/node/native-docs';
+import { LoroDoc, LoroList, LoroMap, isContainer, type Container } from 'loro-crdt';
+import { createHistoryWriter } from '../src/history-writer';
+import { createSessionControlPlaneMirror } from '../src/session-control-plane';
+import {
+  createLoroSessionData,
+  createRemoteControlState,
+  createRemoteHistoryCommands,
+  createRemoteLoroHistoryReader,
+  readRemoteHistoryTranscript,
+  readRemoteLatestGoal,
+  selectTranscriptHistoryPositions,
+  shareObservation,
+  type SessionDataChange,
+} from '../src/session-data';
+import type { SessionHistory, SessionId } from '../src';
+import {
   connectNativeRepo,
   importLegacyRoom,
   type LegacyFlockBundle,
 } from '../src/node/native-repo';
 import { createNativeWorkspaceMeta } from '../src/node/native-workspace-meta';
+import { ScheduleRepository, type ScheduleRepositoryPort } from '../src/schedule-repository';
+import { isNativeDocId } from '../src/native-workspace-meta-ipc';
 
 const hostScript = fileURLToPath(new URL('./fixtures/native-repo-host.mjs', import.meta.url));
 const launcher = () => ({ command: process.execPath, args: [hostScript] });
@@ -323,5 +347,646 @@ describe('natively owned named Flock documents', () => {
       (await connection.client.exportFlockRaw(ns, { kind: 'flock', id: CATALOG })).bytes
     );
     expect(native.get(['row'])).toBe('offline');
+  });
+});
+
+describe('remote Session history reader', () => {
+  const DOC = 'session-remote';
+  const turn = (index: number, extra: Partial<SessionHistory> = {}): SessionHistory =>
+    ({
+      id: `turn-${index}`,
+      role: index % 2 === 0 ? 'user' : 'assistant',
+      timestamp: '2026-01-01T00:00:00Z',
+      items: [{ type: 'text', text: `body ${index}` }],
+      fileDiff: [],
+      ...(index % 2 === 0
+        ? { inputConfig: { prompt: 'secret prompt', agentRoleId: 'role-a', mcpServerIds: [] } }
+        : { userTurnId: `turn-${index - 1}` }),
+      ...extra,
+    }) as SessionHistory;
+  const until = async (check: () => boolean) => {
+    while (!check()) await new Promise((resolve) => setImmediate(resolve));
+  };
+
+  /** The daemon's writing replica and a second process's remote reader. */
+  async function open() {
+    const { dataDir, connection } = await setup();
+    const repo = await LoroRepo.create({
+      externalDocs: createNativeDocs(connection.client, ns, (id) => id === DOC),
+    });
+    cleanups.push(() => repo.destroy());
+    const { doc } = await repo.openPersistedDoc(DOC);
+    const data = createLoroSessionData({ sessionId: 'remote' as SessionId, doc });
+    const commit = () => repo.persistDocNow(DOC, doc);
+    const port = createNativeRemoteHistoryPort(await peer(dataDir), ns, DOC);
+    const remote = createRemoteLoroHistoryReader(port);
+    return { data, commit, remote, port };
+  }
+
+  it('reads the latest page, turns and outputs as the in-process reader does', async () => {
+    const { data, commit, remote } = await open();
+    for (let i = 0; i < 90; i++) await data.commands.appendTurn(turn(i));
+    await commit();
+    const local = await data.history.readLatestDirectoryPage!(40);
+    const page = await remote.readLatestDirectoryPage!(40);
+    const facts = (rows: typeof page.rows) =>
+      rows.map((row) => ({ ...row, inputConfig: row.inputConfig }));
+    expect(facts(page.rows)).toEqual(facts(local.rows));
+    expect(page).toMatchObject({ startPosition: 50, totalCount: 90, hasMoreOlder: true });
+    expect(JSON.stringify(page.rows)).not.toContain('secret prompt');
+    const older = await remote.readOlderDirectoryPage!(page.cursor!, 40);
+    expect(older.rows.map((row) => row.turnId)).toEqual(
+      Array.from({ length: 40 }, (_, i) => `turn-${10 + i}`)
+    );
+    expect(await remote.readTurn('turn-3')).toEqual(data.history.readTurn('turn-3'));
+    expect(await remote.readTurn('turn-404')).toEqual({ state: 'missing' });
+    expect(await remote.readTurnOutput('turn-88')).toEqual(data.history.readTurnOutput('turn-88'));
+  });
+
+  it('reads a whole directory past the page byte limit and the newest goal as the in-process reader does', async () => {
+    const { data, commit, remote, port } = await open();
+    const goal = (status: string) => ({
+      type: 'goal',
+      threadId: 'thread-1',
+      turnId: null,
+      objective: 'ship the release',
+      status,
+      tokenBudget: null,
+      tokensUsed: 1,
+      timeUsedSeconds: 1,
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    expect(await readRemoteLatestGoal(port)).toBeNull();
+    const big = 'x'.repeat(8192);
+    for (let i = 0; i < 400; i++)
+      await data.commands.appendTurn(
+        i === 41
+          ? turn(i, { items: [goal('complete'), goal('active')] } as never)
+          : turn(i, i % 2 === 0 ? ({ inputConfig: { agentRoleId: big } } as never) : {})
+      );
+    await commit();
+    const whole = await remote.readDirectory(0, 400);
+    expect(whole.map((row) => row.turnId)).toEqual(
+      data.history.readDirectory(0, 400).map((row) => row.turnId)
+    );
+    expect(await readRemoteLatestGoal(port)).toEqual(data.readLatestGoal());
+    expect(data.readLatestGoal()).toMatchObject({ status: 'active' });
+  });
+
+  it('selects the same visible transcript tail as the in-process history', async () => {
+    const { data, commit, port } = await open();
+    for (let i = 0; i < 120; i++)
+      await data.commands.appendTurn(
+        i % 7 === 0
+          ? turn(i, { items: [{ type: 'text', text: '   ' }] } as never)
+          : i % 11 === 0
+            ? turn(i, {
+                items: [
+                  {
+                    type: 'image',
+                    imageId: 'synthetic-image',
+                    mimeType: 'image/png',
+                    sizeBytes: 9,
+                  },
+                ],
+              } as never)
+            : turn(i)
+      );
+    await commit();
+    for (const options of [{ limit: 10 }, { limit: 500, reverse: true }]) {
+      const local = selectTranscriptHistoryPositions(
+        data.writer.readQuery({ transcriptVisibility: true }),
+        options
+      );
+      const remote = await readRemoteHistoryTranscript(port, options);
+      expect(remote.positions).toEqual(local.positions);
+      expect(remote.hasMore).toBe(local.total > local.positions.length);
+      expect(remote.entries).toEqual(
+        data.writer.readSelected(() => local.positions, { transcriptVisibility: true })
+      );
+    }
+  });
+
+  it('reads the same rows for the latest transcript turns whatever the history length', async () => {
+    const { data, commit, port } = await open();
+    let rowsRead = 0;
+    const counting: typeof port = {
+      ...port,
+      readListFields: async (start, end, fields) => {
+        const page = await port.readListFields(start, end, fields);
+        rowsRead += page.rows.length;
+        return page;
+      },
+    };
+    const readTail = async () => {
+      rowsRead = 0;
+      const result = await readRemoteHistoryTranscript(counting, { limit: 50 });
+      return { result, rowsRead };
+    };
+    for (let i = 0; i < 300; i++) await data.commands.appendTurn(turn(i));
+    await commit();
+    const short = await readTail();
+    for (let i = 300; i < 3000; i++) await data.commands.appendTurn(turn(i));
+    await commit();
+    const long = await readTail();
+    expect(long.rowsRead).toBe(short.rowsRead);
+    expect(long.rowsRead).toBeLessThanOrEqual(64 + 50);
+    expect(long.result.hasMore).toBe(true);
+    expect(long.result.positions).toEqual(Array.from({ length: 50 }, (_, i) => 2950 + i));
+    const all = await readRemoteHistoryTranscript(port, { limit: 3000 });
+    expect(all.hasMore).toBe(false);
+    expect((await readRemoteHistoryTranscript(port, { limit: 2999 })).hasMore).toBe(true);
+  });
+
+  it('notifies appends structurally and field edits by turn id, never by content', async () => {
+    const { data, commit, remote } = await open();
+    for (let i = 0; i < 4; i++) await data.commands.appendTurn(turn(i));
+    await commit();
+    const changes: SessionDataChange[] = [];
+    const observation = remote.observe((change) => changes.push(change));
+    await observation.initial;
+    await remote.readLatestDirectoryPage!(40);
+
+    await data.commands.appendTurn(turn(4));
+    await commit();
+    await until(() => changes.some((change) => change.kind === 'structure'));
+    expect(changes).toEqual([{ kind: 'structure', from: 4, to: 5 }]);
+
+    await data.commands.applyHistoryAction({
+      kind: 'user-status',
+      turnId: 'turn-2',
+      status: 'failed',
+    });
+    await commit();
+    await until(() => changes.some((change) => change.kind === 'changed'));
+    expect(changes.at(-1)).toEqual({ kind: 'changed', ids: ['turn-2'] });
+    expect((await remote.readTurn('turn-2')).state).toBe('ready');
+    observation.unsubscribe();
+  });
+});
+
+describe('remote Session writes', () => {
+  /** Container kind at every path, then the plain JSON, of a document. */
+  const shape = (doc: LoroDoc) => {
+    const kinds: Record<string, string> = {};
+    const walk = (value: unknown, path: string) => {
+      if (!isContainer(value)) return;
+      const container = value as Container;
+      kinds[path] = container.kind();
+      if (container.kind() === 'Map') {
+        const map = container as unknown as { keys(): string[]; get(k: string): unknown };
+        for (const key of map.keys()) walk(map.get(key), `${path}.${key}`);
+      } else if (container.kind() === 'List' || container.kind() === 'MovableList') {
+        const list = container as unknown as { length: number; get(i: number): unknown };
+        for (let i = 0; i < list.length; i++) walk(list.get(i), `${path}[${i}]`);
+      }
+    };
+    const roots = doc.getShallowValue() as Record<string, unknown>;
+    const json = doc.toJSON() as Record<string, unknown>;
+    const empty = (value: unknown) =>
+      value === undefined ||
+      (Array.isArray(value) ? value.length === 0 : Object.keys(value as object).length === 0);
+    for (const name of Object.keys(roots)) {
+      if (empty(json[name])) continue;
+      const kind = String(roots[name]).split(':').pop() ?? '';
+      const root =
+        kind === 'List'
+          ? doc.getList(name)
+          : kind === 'MovableList'
+            ? doc.getMovableList(name)
+            : kind === 'Text'
+              ? doc.getText(name)
+              : doc.getMap(name);
+      walk(root, name);
+    }
+    return {
+      kinds,
+      json: Object.fromEntries(Object.entries(json).filter(([, value]) => !empty(value))),
+    };
+  };
+
+  it('creates the containers the HistoryWriter and the control Mirror create', async () => {
+    const { connection } = await setup();
+    const client = connection.client;
+    const turn = {
+      id: 'u-1',
+      role: 'user',
+      timestamp: '2026-01-01T00:00:00Z',
+      status: 'pending',
+      items: [{ type: 'text', text: 'hello' }],
+      fileDiff: [],
+      plan: [{ content: 'step', status: 'pending', priority: 'medium' }],
+      inputConfig: { prompt: 'hello', agentRoleId: 'role-a', mcpServerIds: ['m'] },
+    } as unknown as SessionHistory;
+    const queued = {
+      task: 'next',
+      userId: 'local:me',
+      timestamp: '2026-01-01T00:00:00Z',
+      project: { kind: 'local', id: 'p' },
+      acpSessionConfig: { prompt: 'next', cliType: 'codex', agentType: 'codex' },
+    };
+
+    const local = new LoroDoc();
+    createHistoryWriter(local).append(turn);
+    const mirror = createSessionControlPlaneMirror({
+      doc: local,
+      initialState: { session: { id: 'remote' } } as never,
+    });
+    mirror.setState((draft) => {
+      draft.mq = [queued as never];
+      draft.humanInputReceipts = { 'u-1': { userId: 'local:me' } } as never;
+      draft.cancelRequest = { id: 'c-1', turnId: 'u-1' } as never;
+    });
+    local.commit();
+    await createDocRoom(client, ns, 'session-reference');
+    await client.importRoomState(
+      ns,
+      { kind: 'loro_doc', id: 'session-reference' },
+      {
+        snapshot: local.export({ mode: 'snapshot' }),
+      }
+    );
+
+    await createDocRoom(client, ns, 'session-remote-writes');
+    const room = { kind: 'loro_doc' as const, id: 'session-remote-writes' };
+    await client.applyDocPatch(ns, room, [
+      { op: 'arr_splice', path: ['history'], at: 0, del: 0, items: [turn as never] },
+      { op: 'arr_splice', path: ['mq'], at: 0, del: 0, items: [queued as never] },
+      { op: 'set', path: ['humanInputReceipts', 'u-1'], value: { userId: 'local:me' } },
+      { op: 'set', path: ['cancelRequest', 'id'], value: 'c-1' },
+      { op: 'set', path: ['cancelRequest', 'turnId'], value: 'u-1' },
+    ]);
+
+    const load = async (id: string) =>
+      LoroDoc.fromSnapshot((await client.exportLoroRaw(ns, { kind: 'loro_doc', id })).bytes);
+    const reference = shape(await load('session-reference'));
+    const remote = shape(await load('session-remote-writes'));
+    expect(remote.kinds).toEqual(reference.kinds);
+    expect(remote.json).toEqual(reference.json);
+  });
+
+  const CONTROL_ROOTS = ['mq', 'humanInputReceipts', 'cancelRequest'] as const;
+  type Control = Record<(typeof CONTROL_ROOTS)[number], unknown>;
+  const until = async (check: () => boolean) => {
+    while (!check()) await new Promise((resolve) => setImmediate(resolve));
+  };
+
+  /** The daemon's writing replica plus two renderer-side remote views. */
+  async function openRemote(docId: string) {
+    const { dataDir, connection } = await setup();
+    const repo = await LoroRepo.create({
+      externalDocs: createNativeDocs(connection.client, ns, (id) => id === docId),
+    });
+    cleanups.push(() => repo.destroy());
+    const { doc } = await repo.openPersistedDoc(docId);
+    const daemon = {
+      doc,
+      data: createLoroSessionData({ sessionId: 'remote' as SessionId, doc }),
+      mirror: createSessionControlPlaneMirror({
+        doc,
+        initialState: { session: { id: 'remote' } } as never,
+      }),
+      commit: () => repo.persistDocNow(docId, doc),
+    };
+    const view = async () => {
+      const port = shareObservation(createNativeRemoteHistoryPort(await peer(dataDir), ns, docId));
+      const control = createRemoteControlState<Control>(port, CONTROL_ROOTS, {} as Control);
+      cleanups.push(async () => control.close());
+      await control.ready;
+      return { port, control, commands: createRemoteHistoryCommands(port) };
+    };
+    return { daemon, a: await view(), b: await view() };
+  }
+
+  it('queues, edits, reorders and removes control rows by identity across replicas', async () => {
+    const { daemon, a, b } = await openRemote('session-control');
+    const item = (task: string) => ({
+      task,
+      userId: 'local:me',
+      timestamp: '2026-01-01T00:00:00Z',
+      acpSessionConfig: { prompt: task, cliType: 'codex', agentType: 'codex' },
+    });
+    const mq = (state: Control) => (state.mq ?? []) as { $cid?: string; task: string }[];
+    await a.control.update((draft) => {
+      draft.mq = [...mq(draft), item('one'), item('two')];
+      draft.humanInputReceipts = { 'u-1': { userId: 'local:me' } };
+    });
+    await until(() => mq(b.control.getState()).length === 2);
+    const [one, two] = mq(b.control.getState());
+    expect(one?.$cid).toEqual(expect.any(String));
+
+    await until(() => (daemon.mirror.getState().mq ?? []).length === 2);
+    expect(daemon.mirror.getState().mq?.map((row) => row.$cid)).toEqual([one!.$cid, two!.$cid]);
+
+    daemon.mirror.setState((draft) => {
+      draft.mq = (draft.mq ?? []).filter((row) => row.$cid !== one!.$cid);
+    });
+    daemon.doc.commit();
+    await daemon.commit();
+    await b.control.update((draft) => {
+      draft.mq = mq(draft)
+        .map((row) => (row.$cid === two!.$cid ? { ...row, task: 'two (edited)' } : row))
+        .concat([item('three') as never]);
+    });
+    await until(
+      () =>
+        JSON.stringify(mq(a.control.getState()).map((row) => row.task)) ===
+        JSON.stringify(['two (edited)', 'three'])
+    );
+    expect(daemon.mirror.getState().humanInputReceipts).toEqual({ 'u-1': { userId: 'local:me' } });
+  });
+
+  it('appends, edits and answers turns with the writer planners under concurrent writes', async () => {
+    const { daemon, a } = await openRemote('session-history');
+    await daemon.data.commands.appendTurn({
+      id: 'u-1',
+      role: 'user',
+      timestamp: '2026-01-01T00:00:00Z',
+      status: 'pending',
+      items: [{ type: 'text', text: 'hi' }],
+      fileDiff: [],
+    } as never);
+    await daemon.data.commands.appendTurn({
+      id: 'a-1',
+      role: 'assistant',
+      timestamp: '2026-01-01T00:00:00Z',
+      userTurnId: 'u-1',
+      items: [
+        { type: 'text', text: 'working' },
+        {
+          type: 'tool_call',
+          toolCallId: 'tc-1',
+          title: 'Run',
+          status: 'pending',
+          permissionRequest: { requestId: 'p-1', options: [] },
+        },
+      ],
+      fileDiff: [],
+    } as never);
+    await daemon.commit();
+
+    const writing = (async () => {
+      for (let i = 0; i < 10; i++) {
+        await daemon.data.commands.appendTurn({
+          id: `n-${i}`,
+          role: 'assistant',
+          timestamp: '2026-01-01T00:00:00Z',
+          items: [{ type: 'text', text: `note ${i}` }],
+          fileDiff: [],
+        } as never);
+        await daemon.commit();
+      }
+    })();
+    const answered = await a.commands.respondPermission(
+      'p-1',
+      { outcome: 'selected', optionId: 'allow' } as never,
+      { turnId: 'a-1' }
+    );
+    await writing;
+    expect(answered).toBe(true);
+
+    await a.commands.appendTurn({
+      id: 'u-2',
+      role: 'user',
+      timestamp: '2026-01-01T00:00:01Z',
+      status: 'pending',
+      items: [{ type: 'text', text: 'next' }],
+      fileDiff: [],
+    } as never);
+    await a.commands.applyHistoryAction({
+      kind: 'user-status',
+      turnId: 'u-2',
+      status: 'processing',
+    } as never);
+
+    await until(() => daemon.data.history.count() === 13);
+    const answer = daemon.data.history.readTurn('a-1');
+    expect(answer.state).toBe('ready');
+    const tool = (
+      answer as { turn: { items: { permissionRequest?: { outcome?: unknown } }[] } }
+    ).turn.items.find((item) => item.permissionRequest);
+    expect(tool?.permissionRequest?.outcome).toEqual({ outcome: 'selected', optionId: 'allow' });
+    await until(() => {
+      const read = daemon.data.history.readTurn('u-2');
+      return read.state === 'ready' && read.turn.status === 'processing';
+    });
+  });
+
+  it('writes the same history as the HistoryWriter for every renderer command', async () => {
+    const { connection } = await setup();
+    await createDocRoom(connection.client, ns, 'session-parity');
+    const port = createNativeRemoteHistoryPort(connection.client, ns, 'session-parity');
+    const remote = createRemoteHistoryCommands(port);
+    const doc = new LoroDoc();
+    const local = createLoroSessionData({ sessionId: 'parity' as SessionId, doc }).commands;
+    const user = (id: string, text: string, extra: object = {}) =>
+      ({
+        id,
+        role: 'user',
+        timestamp: '2026-01-01T00:00:00Z',
+        status: 'pending',
+        items: [{ type: 'text', text }],
+        fileDiff: [],
+        inputConfig: { prompt: text, mcpServerIds: [], configOptionValues: { effort: 'high' } },
+        ...extra,
+      }) as never;
+    const steps: [string, (c: typeof local) => Promise<unknown>][] = [
+      ['append user', (c) => c.appendTurn(user('u-1', 'hello'))],
+      [
+        'append assistant with a request',
+        (c) =>
+          c.appendTurn({
+            id: 'a-1',
+            role: 'assistant',
+            timestamp: '2026-01-01T00:00:00Z',
+            userTurnId: 'u-1',
+            items: [
+              { type: 'text', text: 'working' },
+              {
+                type: 'tool_call',
+                toolCallId: 'tc-1',
+                title: 'Run',
+                status: 'pending',
+                permissionRequest: { requestId: 'p-1', options: [] },
+              },
+            ],
+            plan: [{ content: 'step', status: 'pending', priority: 'medium' }],
+            fileDiff: [],
+          } as never),
+      ],
+      ['replace user', (c) => c.replaceTurn('u-1', user('u-1', 'hello again', { read: true }))],
+      [
+        'answer request',
+        (c) =>
+          c.respondPermission('p-1', { outcome: 'selected', optionId: 'allow' } as never, {
+            turnId: 'a-1',
+          }),
+      ],
+      [
+        'answer again (never overwrites)',
+        (c) => c.respondPermission('p-1', { outcome: 'cancelled' } as never),
+      ],
+      [
+        'answer an unknown request',
+        (c) => c.respondPermission('p-404', { outcome: 'cancelled' } as never),
+      ],
+      [
+        'status processing',
+        (c) =>
+          c.applyHistoryAction({
+            kind: 'user-status',
+            turnId: 'u-1',
+            status: 'processing',
+          } as never),
+      ],
+      [
+        'guarded status refused once started',
+        (c) =>
+          c.applyHistoryAction({
+            kind: 'user-status',
+            turnId: 'u-1',
+            status: 'canceled',
+            onlyAwaitingStart: true,
+          } as never),
+      ],
+      ['duplicate copy', (c) => c.appendTurn(user('u-1', 'copy'))],
+      [
+        'status of every copy',
+        (c) =>
+          c.applyHistoryAction({
+            kind: 'user-status',
+            turnId: 'u-1',
+            status: 'completed',
+          } as never),
+      ],
+      ['invalid append', (c) => c.appendTurn({ id: 'bad', role: 'user', items: 'nope' } as never)],
+      ['replace missing', (c) => c.replaceTurn('nope', user('nope', 'x'))],
+    ];
+    const outcome = async (run: () => Promise<unknown>) => {
+      try {
+        return { ok: await run() };
+      } catch (error) {
+        return { error: (error as Error).name };
+      }
+    };
+    for (const [label, step] of steps) {
+      const a = await outcome(() => step(local));
+      const b = await outcome(() => step(remote as never));
+      expect({ label, result: b }).toEqual({ label, result: a });
+    }
+    const stored = LoroDoc.fromSnapshot(
+      (await connection.client.exportLoroRaw(ns, { kind: 'loro_doc', id: 'session-parity' })).bytes
+    );
+    expect(shape(stored)).toEqual(shape(doc));
+  });
+});
+
+describe('natively owned Schedule documents', () => {
+  it('writes a Schedule in one replica and reads it in another through the same owner', async () => {
+    const { dataDir, connection } = await setup();
+    const rows = new Map<string, unknown>();
+    /** One process's repository over its own connection; the registry rows are shared. */
+    const open = async (client: RepoClient) => {
+      const repo = await LoroRepo.create({
+        externalDocs: createNativeDocs(client, ns, isNativeDocId),
+      });
+      cleanups.push(() => repo.destroy());
+      const opened = new Map<string, LoroDoc>();
+      const port: ScheduleRepositoryPort = {
+        openPersistedDoc: async (id) => {
+          const { doc } = await repo.openPersistedDoc(id);
+          opened.set(id, doc);
+          return { doc };
+        },
+        openFlockDoc: async () => ({
+          flock: {
+            scan: () => [...rows].map(([key, value]) => ({ key: JSON.parse(key), value })),
+            get: (key) => rows.get(JSON.stringify(key)),
+            set: (key, value) => rows.set(JSON.stringify(key), value),
+          },
+        }),
+        flush: async () => {
+          for (const [id, doc] of opened) await repo.persistDocNow(id, doc);
+        },
+      };
+      return new ScheduleRepository(port, ns as never);
+    };
+    const daemon = await open(connection.client);
+    const saved = await daemon.save({
+      scheduleId: 'native',
+      draft: {
+        title: 'Nightly',
+        machineId: 'machine',
+        trigger: { kind: 'interval', everyMs: 60_000, anchorAt: '2026-01-01T00:00:00Z' },
+        agent: { agentConfigId: 'agent', modeId: 'safe' },
+        misfirePolicy: { kind: 'skip' },
+        overlapPolicy: 'queue_one',
+        retryPolicy: { dispatchMaxAttempts: 5, dispatchMaxAgeMs: 86_400_000 },
+        prompt: 'summarize the day',
+      },
+      actorId: 'owner',
+      now: 1,
+      activationId: 'activation',
+      activityId: 'created',
+      create: true,
+    });
+    const desktop = await open(await peer(dataDir));
+    expect(await desktop.read('native')).toEqual(saved);
+    const stored = LoroDoc.fromSnapshot(
+      (await connection.client.exportLoroRaw(ns, { kind: 'loro_doc', id: 'schedule-native' })).bytes
+    );
+    expect(stored.getText('prompt').toString()).toBe('summarize the day');
+  });
+});
+
+describe('natively owned Preview comment documents', () => {
+  it('imports a replica the owning process never opens, then serves it to a renderer replica', async () => {
+    const { dataDir, connection } = await setup();
+    const docId = 'preview-comment-session-1';
+    const legacy = new LoroDoc();
+    legacy.getMap('meta').set('sessionId', 'session-1');
+    const turn = legacy.getMap('turns').setContainer('turn-1', new LoroMap());
+    turn.set('turnId', 'turn-1');
+    const comment = turn.setContainer('comments', new LoroList()).insertContainer(0, new LoroMap());
+    comment.set('id', 'comment-1');
+    comment.set('body', 'tighten the header');
+    legacy.commit();
+    const load = async () => ({
+      snapshot: legacy.export({ mode: 'snapshot' }),
+      version: Object.fromEntries(legacy.oplogVersion().toJSON()),
+    });
+    expect(await importLegacyDoc(connection.client, ns, docId, 'cli-sqlite', load)).toBe(
+      'imported'
+    );
+    expect(await importLegacyDoc(connection.client, ns, docId, 'cli-sqlite', load)).toBe(
+      'already-published'
+    );
+
+    const renderer = await LoroRepo.create({
+      externalDocs: createNativeDocs(await peer(dataDir), ns, isNativeDocId),
+    });
+    cleanups.push(() => renderer.destroy());
+    const { doc } = await renderer.openPersistedDoc(docId);
+    expect(doc.toJSON()).toEqual(legacy.toJSON());
+  });
+});
+
+describe('native document ownership', () => {
+  it('leaves legacy session-comment documents on the legacy store', async () => {
+    const { connection } = await setup();
+    const repo = await LoroRepo.create({
+      externalDocs: createNativeDocs(connection.client, ns, isNativeDocId),
+    });
+    cleanups.push(() => repo.destroy());
+    for (const id of ['session-owned', 'session-comment-legacy']) {
+      const { doc } = await repo.openPersistedDoc(id);
+      doc.getMap('probe').set('id', id);
+      doc.commit();
+      await repo.persistDocNow(id, doc);
+    }
+    const native = await listNativeDocIds(connection.client, ns);
+    expect(native).toContain('session-owned');
+    expect(native).not.toContain('session-comment-legacy');
   });
 });

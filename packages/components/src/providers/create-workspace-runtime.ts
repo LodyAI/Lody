@@ -62,9 +62,12 @@ import {
   type RepoRoomSubscription,
   type RepoWatchHandle,
 } from 'loro-repo';
+import { isNativeSessionDocId } from '@lody/shared/native-workspace-meta-ipc';
+import { createNativeRemoteSessionStore } from './native-remote-session-store';
 import {
-  openRendererNativeWorkspaceMeta,
+  createRendererNativeDocs,
   createRendererNativeFlockDocs,
+  openRendererNativeWorkspaceMeta,
 } from './native-workspace-meta';
 import {
   createWorkspaceRepoStorage,
@@ -674,7 +677,15 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       : null;
   const repo = nativeMeta
     ? await LoroRepo.createWithExternalMetadata(
-        { ...repoOptions, externalFlockDocs: createRendererNativeFlockDocs(deps.workspaceId) },
+        {
+          ...repoOptions,
+          externalFlockDocs: createRendererNativeFlockDocs(deps.workspaceId),
+          externalDocs: createRendererNativeDocs(
+            deps.workspaceId,
+            repoStorage,
+            cacheIdentity.repoDbName
+          ),
+        },
         nativeMeta
       )
     : await LoroRepo.create(repoOptions);
@@ -5536,6 +5547,14 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
 
   const createSessionStore = async (sessionId: SessionId): Promise<SessionDocStore> => {
     const roomId = getSessionRoomId(sessionId);
+    if (nativeMeta && isNativeSessionDocId(roomId))
+      return createNativeRemoteSessionStore({
+        sessionId,
+        roomId,
+        workspaceId: deps.workspaceId,
+        legacyStorage: repoStorage,
+        replicaName: cacheIdentity.repoDbName,
+      });
     // Backend selection is part of the persisted session identity, so resolve it
     // before composing the reader even when this runtime has no injected factory.
     // That lets createConversationSession fail closed for a Roost session instead

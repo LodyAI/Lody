@@ -8,6 +8,7 @@ import {
 } from '../../plugins/session-create-receipts';
 import { createHistoryWriter } from '@lody/shared/history-writer';
 import { createSessionControlPlaneMirror } from '@lody/shared/session-control-plane';
+import { isNativeSessionDocId } from '@lody/shared/native-workspace-meta-ipc';
 import { Cause, Effect } from 'effect';
 import { isDeepStrictEqual } from 'node:util';
 import { reportIfLoroMemoryLimit } from './wasm-memory-recovery';
@@ -45,6 +46,7 @@ import {
   isCodeCollabFileIndexSignalFlockDocId,
   CODE_COLLAB_FILE_INDEX_FLOCK_TTL_MS,
   SessionMeta,
+  resolveSessionHistoryBackendKind,
   type SessionHistoryBackendKind,
   type SessionQueuePromotionRecord,
   type SessionSteerOperationRecord,
@@ -395,6 +397,7 @@ import { ConcurrentQueue } from '../concurrent-queue';
 import type { CliSqliteRepoStore } from './sqlite-repo-store';
 import type { NativeWorkspaceMeta } from '@lody/shared/node/native-workspace-meta';
 import {
+  openNativeSessionReader,
   openNativeWorkspaceMeta,
   usesNativeWorkspaceMeta,
   writeBackNativeWorkspaceMeta,
@@ -1360,7 +1363,7 @@ export class LoroDocumentManager {
         // loro-repo's default 5 s trailing debounce let a crash drop new Sessions.
         metaPersistDebounceMs: 0,
         flockDocRetentionMs: getFlockDocRetentionMs,
-        ...(native ? { externalFlockDocs: native.flockDocs } : {}),
+        ...(native ? { externalFlockDocs: native.flockDocs, externalDocs: native.docs } : {}),
       };
       const externalMeta = nativeMeta;
       repo = await traceAsync(
@@ -1381,6 +1384,7 @@ export class LoroDocumentManager {
         await writeBackNativeWorkspaceMeta(
           workspaceId,
           createdRepo,
+          cliSqliteRepoStore.storageAdapter,
           cliSqliteRepoStore.dbPath,
           logger
         );
@@ -3604,6 +3608,21 @@ export class LoroDocumentManager {
   /** When a cached Session doc was last handed to a caller; `undefined` if it is not cached. */
   cachedSessionDocLastAccessMs(sessionId: SessionId): number | undefined {
     return this.sessions.has(sessionId) ? this.sessionDocLastAccessMs.get(sessionId) : undefined;
+  }
+
+  /**
+   * A read-only remote view of an idle native Session: only when native mode is
+   * on and this process holds no replica of it. Callers fall back to the
+   * replica otherwise. Reads through it never open, adopt or arm the document.
+   */
+  async openIdleSessionReader(sessionId: SessionId) {
+    if (!this.nativeMeta || this.peekSessionDoc(sessionId)) return undefined;
+    const roomId = getSessionRoomId(sessionId);
+    if (!isNativeSessionDocId(roomId)) return undefined;
+    const record = await this.repo.getDocMeta(roomId);
+    const meta = record?.meta as Pick<SessionMeta, 'historyBackend'> | undefined;
+    if (!meta || resolveSessionHistoryBackendKind(meta) !== 'loro') return undefined;
+    return openNativeSessionReader(this.workspaceId, roomId);
   }
 
   /** A cached, live Session doc without opening one or counting as an access. */

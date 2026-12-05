@@ -10,6 +10,9 @@ import type {
   FlockKey,
   FlockRegisterEntry,
   FlockStateEntry,
+  LoroPathChange,
+  LoroPathChanges,
+  LoroUpdates,
   RepoClient,
   RoomKey,
 } from '@loro-dev/loro-repo-client';
@@ -156,11 +159,15 @@ export interface FlockObservation {
 }
 
 const PAGE_BUDGET = { maxRows: 4096, maxBytes: 1024 * 1024 };
-type Opening = ReturnType<RepoClient['beginFlockChangesSubscription']>;
-type Loader = (
-  update: FlockChangesUpdate,
+type Update = { kind: 'snapshot' | 'changes' | 'gap' };
+type Opening = {
+  handle: { release(): Promise<{ status: string }>; whenVisible(txId: number): Promise<void> };
+  ready: Promise<unknown>;
+};
+type Loader<U> = (
+  update: U,
   isCurrent: () => boolean
-) => { buffer(update: FlockChangesUpdate): void; run(): Promise<boolean> };
+) => { buffer(update: U): void; run(): Promise<boolean> };
 
 /**
  * The single observation lifecycle. The engine subscription starts at the head
@@ -170,19 +177,16 @@ type Loader = (
  * SDK resubscribes after reconnect (and a gap is resubscribed here), and both
  * reload. Domains own no retry, release or reconnect state.
  */
-function observe(
+function observe<U extends Update>(
   client: RepoClient,
-  namespace: string,
-  room: RoomKey,
-  prefix: FlockKey,
-  registers: boolean,
-  load: Loader,
-  onChanges: (update: FlockChangesUpdate) => void,
+  subscribe: (onUpdate: (update: U) => void) => Opening,
+  load: Loader<U>,
+  onChanges: (update: U) => void,
   onInvalidated: () => void
 ): FlockObservation {
   let active = true;
   let current: Opening | undefined;
-  let loading: ReturnType<Loader> | undefined;
+  let loading: ReturnType<Loader<U>> | undefined;
   let resolveReady!: () => void;
   let rejectReady!: (error: unknown) => void;
   const ready = new Promise<void>((resolve, reject) => {
@@ -194,39 +198,33 @@ function observe(
     if (active && state !== 'connected') onInvalidated();
   });
   const begin = () => {
-    const opening: Opening = client.beginFlockChangesSubscription(
-      namespace,
-      room,
-      prefix,
-      (update) => {
-        if (!active || current !== opening) return;
-        if (update.kind === 'gap') {
+    const opening: Opening = subscribe((update) => {
+      if (!active || current !== opening) return;
+      if (update.kind === 'gap') {
+        onInvalidated();
+        void opening.handle.release().catch(() => {});
+        begin();
+      } else if (update.kind === 'snapshot') {
+        const isCurrent = () => active && current === opening && loading === pending;
+        const pending = load(update, isCurrent);
+        loading = pending;
+        void (async () => {
+          if (client.connectionState !== 'connected') await client.whenConnected();
+          if (await pending.run()) {
+            if (loading === pending) loading = undefined;
+            resolveReady();
+          }
+        })().catch((error: unknown) => {
+          if (!isCurrent()) return;
+          rejectReady(error);
           onInvalidated();
-          void opening.handle.release().catch(() => {});
-          begin();
-        } else if (update.kind === 'snapshot') {
-          const isCurrent = () => active && current === opening && loading === pending;
-          const pending = load(update, isCurrent);
-          loading = pending;
-          void (async () => {
-            if (client.connectionState !== 'connected') await client.whenConnected();
-            if (await pending.run()) {
-              if (loading === pending) loading = undefined;
-              resolveReady();
-            }
-          })().catch((error: unknown) => {
-            if (!isCurrent()) return;
-            rejectReady(error);
-            onInvalidated();
-          });
-        } else if (loading) {
-          loading.buffer(update);
-        } else {
-          onChanges(update);
-        }
-      },
-      { snapshot: false, registers }
-    );
+        });
+      } else if (loading) {
+        loading.buffer(update);
+      } else {
+        onChanges(update);
+      }
+    });
     current = opening;
     opening.ready.catch((error: unknown) => {
       if (current === opening) rejectReady(error);
@@ -264,12 +262,10 @@ export function observeFlock(
   prefix: FlockKey,
   listener: (event: FlockObservationEvent) => void
 ): FlockObservation {
-  return observe(
+  return observe<FlockChangesUpdate>(
     client,
-    namespace,
-    room,
-    prefix,
-    false,
+    (onUpdate) =>
+      client.beginFlockChangesSubscription(namespace, room, prefix, onUpdate, { snapshot: false }),
     (_update, isCurrent) => {
       const buffered: { entries: FlockStateEntry[]; txId: number }[] = [];
       return {
@@ -327,12 +323,13 @@ export function observeFlockRegisters(
   room: RoomKey,
   listener: (event: FlockRegisterObservationEvent) => void
 ): FlockObservation {
-  return observe(
+  return observe<FlockChangesUpdate>(
     client,
-    namespace,
-    room,
-    [],
-    true,
+    (onUpdate) =>
+      client.beginFlockChangesSubscription(namespace, room, [], onUpdate, {
+        snapshot: false,
+        registers: true,
+      }),
     (_update, isCurrent) => {
       const buffered: FlockChangesUpdate[] = [];
       return {
@@ -352,13 +349,94 @@ export function observeFlockRegisters(
   );
 }
 
+/**
+ * Loro document mode: the room's raw snapshot (with `since`, only the ops past
+ * that version: `delta`), then binary updates.
+ */
+export type LoroDocObservationEvent =
+  | { kind: 'snapshot'; file: Uint8Array; delta: boolean; txId: number }
+  | { kind: 'changes'; updates: Uint8Array[]; txId: number }
+  | { kind: 'invalidated' };
+
+/**
+ * Update view for an in-memory Loro replica. Initial state is the room's raw
+ * export, or the ops past `since` for a replica that kept an earlier state;
+ * buffered or repeated updates import in any order.
+ */
+export function observeLoroDoc(
+  client: RepoClient,
+  namespace: string,
+  room: RoomKey,
+  listener: (event: LoroDocObservationEvent) => void,
+  since?: Readonly<Record<string, number>>
+): FlockObservation {
+  return observe<LoroUpdates>(
+    client,
+    (onUpdate) => client.beginLoroUpdatesSubscription(namespace, room, onUpdate),
+    (_update, isCurrent) => {
+      const buffered: Uint8Array[] = [];
+      return {
+        buffer: (update) => buffered.push(...update.updates),
+        async run() {
+          const { bytes, roomTxId } = since
+            ? await client.exportLoroSince(namespace, room, since)
+            : await client.exportLoroRaw(namespace, room);
+          if (!isCurrent()) return false;
+          listener({ kind: 'snapshot', file: bytes, delta: since !== undefined, txId: roomTxId });
+          if (buffered.length) listener({ kind: 'changes', updates: buffered, txId: roomTxId });
+          return true;
+        },
+      };
+    },
+    (update) => listener({ kind: 'changes', updates: update.updates, txId: update.txId }),
+    () => listener({ kind: 'invalidated' })
+  );
+}
+
+/** Changed-path mode: `reset` when (re)established at the head, then path changes. */
+export type LoroPathObservationEvent =
+  | { kind: 'reset'; txId: number }
+  | { kind: 'changes'; changes: LoroPathChange[]; txId: number }
+  | { kind: 'invalidated' };
+
+/**
+ * Changed-path view of a Loro document that is read on demand rather than
+ * replicated: no initial state is loaded; a reader re-reads what it holds on
+ * each `reset`. Path changes carry no contents.
+ */
+export function observeLoroPaths(
+  client: RepoClient,
+  namespace: string,
+  room: RoomKey,
+  listener: (event: LoroPathObservationEvent) => void
+): FlockObservation {
+  return observe<LoroPathChanges>(
+    client,
+    (onUpdate) => client.beginLoroPathsSubscription(namespace, room, onUpdate),
+    (update) => {
+      const buffered: LoroPathChange[] = [];
+      return {
+        buffer: (next) => buffered.push(...next.changes),
+        async run() {
+          listener({ kind: 'reset', txId: update.roomTxId });
+          if (buffered.length)
+            listener({ kind: 'changes', changes: buffered, txId: update.roomTxId });
+          return true;
+        },
+      };
+    },
+    (update) => listener({ kind: 'changes', changes: update.changes, txId: update.txId }),
+    () => listener({ kind: 'invalidated' })
+  );
+}
+
 /** A legacy Flock replica's complete JSON export, tombstones and clocks included. */
 export interface LegacyFlockBundle {
   readonly version: number;
   readonly entries: Readonly<Record<string, { readonly c: string; readonly d?: unknown }>>;
 }
 
-const MIGRATIONS_ROOM: RoomKey = { kind: 'flock', id: 'lody-migrations' };
+export const MIGRATIONS_ROOM: RoomKey = { kind: 'flock', id: 'lody-migrations' };
 
 const PAGE = { maxRows: 4096, maxBytes: 1024 * 1024 };
 const READ_CHUNK = 1024;

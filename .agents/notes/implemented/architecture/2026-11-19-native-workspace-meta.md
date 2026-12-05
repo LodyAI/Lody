@@ -49,6 +49,24 @@ owns the long-term directory contract, and both stay active.
   loro-repo's external Flock owner keeps the replica in memory, loads it from the
   room's raw export, applies changes that carry clocks (added for this), and
   commits through the existing persistence barriers.
+- **Session Loro documents through an SDK document owner.** About 170 call sites
+  use the `LoroDoc` from `openPersistedDoc`, through `DocManager`. The same reasoning
+  as for named Flock documents applies, so loro-repo gained an external Loro
+  document owner. The engine gained a binary update subscription because its
+  existing document subscription re-projects and JSON-diffs the whole document per
+  commit. Migration is lazy per document and source, so opening a workspace never
+  imports every Session.
+- **Session documents stay in the engine; the renderer holds no replica.** The
+  owner chose this over keeping a renderer replica or splitting the document: Loro
+  imports lazily, so the cost was transferring and holding the whole bytes, not
+  partial loading. Reads use bounded list-field reads and changed-path
+  subscriptions (generic SDK primitives); JSONPath was measured and rejected for
+  them (unaligned projections, ~150 ms first query at 100k items, unbounded
+  results), and so was per-commit `diff` (160–1,150 ms at 100k). Writes are JSON
+  patches main checks and the engine applies under a Mirror-derived schema, with
+  the HistoryWriter's planners. A write replica in main was rejected because
+  `loro-crdt` ships only with the embedded CLI, and daemon-side writes because the
+  CLI forbids proxy authoring.
 - **One host process, launched by either side.** The daemon owning the engine (#2895)
   would couple Meta availability to the daemon; a host per side would race
   `files.lock`. The host idles out after its last connection.
@@ -65,4 +83,9 @@ owns the long-term directory contract, and both stay active.
   restore the current data retains the marker and keeps the stale Repo unavailable.
   A commit already sent when the host dies latches that repo's
   Meta writes until it is recreated (SDK contract).
+- With no renderer replica, a 100,000-turn Session's first screen takes about
+  11 ms warm and 305 ms after a host restart (including host launch); renderer
+  memory does not grow with history. The daemon holds replicas only for Sessions
+  it runs; status and history reports on idle Sessions read the engine (four idle
+  50k-turn Sessions: daemon +0.6 MB instead of +254 MB, warm status 6 ms).
 - Cloud and encrypted workspaces are out of scope: the OSS desktop is local-only.

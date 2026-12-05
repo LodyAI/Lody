@@ -6,11 +6,17 @@ import { META_ROOM } from '@loro-dev/loro-repo-client';
 import { Flock } from '@loro-dev/flock-wasm';
 import {
   ExternalMetadataNotCommittedError,
+  type ExternalDocsAdapter,
   type ExternalFlockDocsAdapter,
   type LoroRepo,
   type StorageAdapter,
 } from 'loro-repo';
-import { isNativeFlockDocId, ownedLegacyFlockDocIds } from '@lody/shared/native-workspace-meta-ipc';
+import {
+  isNativeDocId,
+  isNativeFlockDocId,
+  isNativePreviewCommentDocId,
+  ownedLegacyFlockDocIds,
+} from '@lody/shared/native-workspace-meta-ipc';
 import {
   connectNativeRepo,
   importLegacyRoom,
@@ -23,6 +29,21 @@ import {
 } from '@lody/shared/node/native-repo';
 import { isNativeWorkspaceMetaEnabled } from '@lody/shared/node/installation-profile';
 import { createNativeFlockDocs } from '@lody/shared/node/native-flock-docs';
+import {
+  createNativeDocs,
+  createNativeRemoteHistoryPort,
+  importLegacyDoc,
+  listNativeDocIds,
+  unpublishLegacyDoc,
+} from '@lody/shared/node/native-docs';
+import {
+  createRemoteLoroHistoryReader,
+  readRemoteHistoryTranscript,
+  readRemoteLatestGoal,
+  readSessionHistory,
+  shareObservation,
+} from '@lody/shared/session-data';
+import type { MessageQueueItem, SessionHistoryInput } from '@lody/shared';
 import {
   createNativeWorkspaceMeta,
   type NativeWorkspaceMeta,
@@ -61,9 +82,22 @@ export async function openNativeWorkspaceMeta(
   legacyStorage: StorageAdapter,
   legacyDbPath: string,
   logger: Logger
-): Promise<{ meta: NativeWorkspaceMeta; flockDocs: ExternalFlockDocsAdapter }> {
+): Promise<{
+  meta: NativeWorkspaceMeta;
+  flockDocs: ExternalFlockDocsAdapter;
+  docs: ExternalDocsAdapter;
+}> {
   const { client } = await connectNativeRepo({ launcher: cliNativeRepoHostLauncher });
-  const stored = (await legacyStorage.inventory?.())?.flockDocIds ?? [];
+  const inventory = await legacyStorage.inventory?.();
+  const stored = inventory?.flockDocIds ?? [];
+  const loadLegacyDoc = async (docId: string) => {
+    const legacy = await legacyStorage.loadDoc(docId);
+    if (!legacy) return undefined;
+    return {
+      snapshot: legacy.export({ mode: 'snapshot' }),
+      version: Object.fromEntries(legacy.oplogVersion().toJSON()),
+    };
+  };
   const results = [
     await importLegacyRoom(client, workspaceId, META_ROOM, CLI_SOURCE, async () => {
       const legacy = await legacyStorage.loadMeta();
@@ -77,8 +111,20 @@ export async function openNativeWorkspaceMeta(
         return legacy?.exportJson() as LegacyFlockBundle | undefined;
       })
     );
+  let rendererDocsImported = 0;
+  for (const docId of inventory?.docIds ?? [])
+    if (
+      isNativePreviewCommentDocId(docId) &&
+      (await importLegacyDoc(client, workspaceId, docId, CLI_SOURCE, () =>
+        loadLegacyDoc(docId)
+      )) === 'imported'
+    )
+      rendererDocsImported += 1;
   await writeFile(nativeMetaWriteBackMarker(path.dirname(legacyDbPath)), workspaceId);
-  logger.info(`[${workspaceId}] Native Workspace Meta: legacy CLI sources ${results.join(', ')}`);
+  logger.info(
+    `[${workspaceId}] Native Workspace Meta: legacy CLI sources ${results.join(', ')}; ` +
+      `${rendererDocsImported} renderer-only documents imported`
+  );
   return {
     meta: createNativeWorkspaceMeta(
       client,
@@ -91,6 +137,10 @@ export async function openNativeWorkspaceMeta(
       (id) => isNativeFlockDocId(workspaceId, id),
       (file) => Flock.fromFile(file).exportJson()
     ),
+    docs: createNativeDocs(client, workspaceId, isNativeDocId, {
+      source: CLI_SOURCE,
+      load: loadLegacyDoc,
+    }),
   };
 }
 
@@ -104,6 +154,7 @@ export async function openNativeWorkspaceMeta(
 export async function writeBackNativeWorkspaceMeta(
   workspaceId: string,
   legacyRepo: LoroRepo,
+  legacyStorage: StorageAdapter,
   legacyDbPath: string,
   logger: Logger
 ): Promise<void> {
@@ -130,10 +181,56 @@ export async function writeBackNativeWorkspaceMeta(
       await legacyRepo.persistFlockDocNow(id, handle.flock);
       await unpublishLegacyRoom(client, workspaceId, flockRoom(id), CLI_SOURCE);
     }
+    for (const docId of await listNativeDocIds(client, workspaceId)) {
+      if (!isNativeDocId(docId)) continue;
+      const room = { kind: 'loro_doc' as const, id: docId };
+      const { bytes } = await client.exportLoroRaw(workspaceId, room);
+      await legacyStorage.save({ type: 'doc-update', docId, update: bytes });
+      await unpublishLegacyDoc(client, workspaceId, docId, CLI_SOURCE);
+    }
     await unpublishLegacyRoom(client, workspaceId, META_ROOM, CLI_SOURCE);
     await rm(nativeMetaWriteBackMarker(repoDir), { force: true });
     logger.info(`[${workspaceId}] Native Workspace Meta written back to the legacy replica`);
   } finally {
     await connection.close();
   }
+}
+
+/**
+ * Read-only access to an idle native Session without a replica: bounded history
+ * reads and the queue root, served by the engine on the shared connection.
+ * Nothing here writes, arms auto-seen or enters the session cache.
+ */
+export async function openNativeSessionReader(workspaceId: string, roomId: string) {
+  const { client } = await connectNativeRepo({ launcher: cliNativeRepoHostLauncher });
+  const port = shareObservation(createNativeRemoteHistoryPort(client, workspaceId, roomId));
+  const history = createRemoteLoroHistoryReader(port);
+  return {
+    history,
+    readHistoryDirectory: async (from: number, to: number) => history.readDirectory(from, to),
+    readTurn: async (turnId: string) => history.readTurn(turnId),
+    /** Every turn in one consistent read, as `SessionBackend.readHistory`. */
+    readHistory: async () => {
+      const all = await history.readAll();
+      return readSessionHistory({ readAll: () => all }) as SessionHistoryInput[];
+    },
+    readHistoryTranscript: async (options: { limit?: number; reverse?: boolean }) =>
+      readRemoteHistoryTranscript(port, options),
+    getMessageQueue: async () => {
+      const value = await port.readPath(['mq']);
+      return (Array.isArray(value) ? value : []) as readonly MessageQueueItem[];
+    },
+    readLatestGoal: async () => readRemoteLatestGoal(port),
+    /** The document's `session` metadata root, as `SessionDocument.getMetaState`. */
+    getMetaState: async () =>
+      (await port.readPath(['session'])) as Record<string, unknown> | undefined,
+    /** Fires when a root other than `history` changes, as `SessionDocument.subscribeControl`. */
+    subscribeControl: (listener: () => void) => {
+      const observation = port.observePaths((event) => {
+        if (event.kind === 'reset' || event.changes.some((change) => change.path[0] !== 'history'))
+          listener();
+      });
+      return () => observation.close();
+    },
+  };
 }
