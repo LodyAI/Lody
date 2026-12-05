@@ -17,6 +17,7 @@ import { normalizeMcpServerIdSelection, resolveSessionConversationConfig } from 
 import type { SessionLiveActivity } from '@lody/shared/local-machine-rpc';
 import {
   getMachineRoomId,
+  machineSupportsE2eeRoostStreams,
   machineSupportsProtocolCapability,
   MACHINE_PROTOCOL_CAPABILITIES,
   OPERATION_INBOX_PROTOCOL_VERSION,
@@ -171,6 +172,7 @@ import {
   syncWorkspaceMetaForRead,
   type AuthContext,
   type CommonCommandOptions,
+  assertStandaloneEncryptedRoostOwner,
 } from '@/lib/command-runtime';
 import { LoroDocumentManager, type SessionDocument } from '@/lib/loro/doc';
 import { renderTerminalTable } from '@/lib/terminal-table';
@@ -185,7 +187,10 @@ import {
   type WorkspaceSummary,
 } from '@/lib/workspace';
 import { readMachineLocalProjects } from '@/lib/local-project-meta';
-import { getSessionCommandEnvironment } from '@/lib/session-command-environment';
+import {
+  getEncryptedCommandManager,
+  getSessionCommandEnvironment,
+} from '@/lib/session-command-environment';
 import { listMergedAgentConfigs } from '@/lib/agent-config-machine-flock';
 import {
   applyAgentRoleCreateTarget,
@@ -3952,6 +3957,9 @@ async function resolveCreateContext(args: {
     requester: args.requester,
     parentSessionId,
   });
+  if (getEncryptedCommandManager()?.manager === args.manager) {
+    assertStandaloneEncryptedRoostOwner(targetMachine.id, args.auth.machineId);
+  }
   await assertMachineAccess({
     auth: args.auth,
     workspaceId,
@@ -4482,10 +4490,22 @@ export async function prepareSessionInput(
     isArchived: false,
     cliType: agentConfig.cliType,
     agentType: agentConfig.agentType,
-    historyBackend: resolveNewSessionHistoryBackend(targetMachine, {
-      requested: options.historyBackend,
-      preferred: NEW_SESSION_HISTORY_BACKEND,
-    }),
+    historyBackend:
+      (options.historyBackend ?? NEW_SESSION_HISTORY_BACKEND) === 'roost' &&
+      (workspace.contentMode === 'e2ee' || manager.isEncryptedWorkspace()) &&
+      !machineSupportsE2eeRoostStreams(targetMachine)
+        ? (() => {
+            if (options.historyBackend === 'roost') {
+              throw new Error(
+                'Update Lody on the conversation machine to use encrypted Roost history.'
+              );
+            }
+            return 'loro' as const;
+          })()
+        : resolveNewSessionHistoryBackend(targetMachine, {
+            requested: options.historyBackend,
+            preferred: NEW_SESSION_HISTORY_BACKEND,
+          }),
     agentConfigId: agentConfig.id,
     ...(title ? { title, titleSource: 'user' as const } : {}),
     ...(draftTitle ? { title: draftTitle, titleSource: 'draft' as const } : {}),

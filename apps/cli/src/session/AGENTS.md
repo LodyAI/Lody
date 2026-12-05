@@ -107,9 +107,9 @@ and the isolation of Roost reads alongside authorization and execution boundarie
   Native proofs gate path reuse/goal read elision; head/watch replaces Loro cursor.
   Scan catch-up receipts outside the writer queue and yield between body pages.
   Verify retained bodies against one checkpoint; shared bounded repair cancels on retirement/shutdown.
-  Sync plaintext Roost streams via Effect `makeDurableStream` on `{workspaceId}:sh:{sessionId}`;
-  remote-owned daemon reads use isolated read-only partial replicas (`roost-remote-cache.sqlite3`)
-  while Stage 1 writes stay on owner RPC.
+  Sync Roost streams via Effect `makeDurableStream` on `{workspaceId}:sh:{sessionId}` (`lody`
+  plaintext; `lody-ec` `LSCE v2` `roost-update` under `<encryptedRepositoryDirectory>/roost/`);
+  remote-owned reads use read-only partial replicas (`roost-remote-cache.sqlite3` or encrypted `remote-read.sqlite3`).
 - `Session.createAgent` gates ACP spawn; failures reject JSON-RPC. Terminals: argv (shell for
   unsplit lines only), direct exit and bounded drain. Managed Codex reused-refresh retries once after process cleanup, delay and live Provider recheck; other auth errors do not.
 - Child tabs reuse parent workspace. No per-session paths in `MachineMeta`:

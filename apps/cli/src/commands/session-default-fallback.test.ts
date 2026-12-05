@@ -28,6 +28,8 @@ import { FlockSyncTimeoutError } from '@/lib/loro/timeout-utils';
 import { applyAgentRoleCreateTarget, resolveAgentRoleCreate } from '@/lib/agent-role-create';
 import {
   createLocalSessionCommandEnvironment,
+  runWithEncryptedCommandAccess,
+  runWithEncryptedCommandManager,
   runWithSessionCommandEnvironment,
 } from '@/lib/session-command-environment';
 import { createSessionBackend } from '@/session/session-backend';
@@ -726,6 +728,37 @@ describe.each(['create', 'chat'] as const)('%s inherited catalog fallback', (com
       });
     }
   );
+});
+
+it('refuses to materialize an encrypted Session on a foreign machine from a one-shot command', async () => {
+  const fixture = createFixture('codex');
+  fixture.manager.isEncryptedWorkspace = () => true;
+  const auth = {
+    ...fixture.environment.auth,
+    machineId: 'standalone-machine' as MachineId,
+  };
+  await expect(
+    runWithEncryptedCommandAccess(
+      async () => ({ allowed: true }),
+      () =>
+        runWithEncryptedCommandManager({ workspaceId, manager: fixture.manager }, () =>
+          createSessionResult(
+            auth,
+            { ...fixture.environment.workspace, contentMode: 'e2ee' },
+            fixture.manager,
+            'Start on the conversation machine',
+            {
+              machine: machineId,
+              agentConfig: fixture.agentConfig.id,
+              sessionId,
+              bypassSessionQuota: true,
+            },
+            {}
+          )
+        )
+    )
+  ).rejects.toThrow('Standalone CLI history access for encrypted Roost');
+  expect(fixture.metadata.has(getSessionRoomId(sessionId))).toBe(false);
 });
 
 describe('create inherited configuration replay', () => {

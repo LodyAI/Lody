@@ -264,6 +264,7 @@ export class LodyFleet {
   private hasControlReconnectingIssue = false;
   private lastConnectivity: CliRuntimeConnectivity | null = null;
   private invalidTokenReported = false;
+  private pairedMachineRemoval?: Promise<void>;
   private lastCachedWorkspaceSignature: string | null = null;
   private remoteBridgeOfflineTimer: NodeJS.Timeout | null = null;
   private remoteBridgeOfflineRefused = false;
@@ -705,21 +706,32 @@ export class LodyFleet {
         void this.handleRemoteBridgeOffline();
         this.settleFirstRemoteWorkspaceList();
         const error = new Error(message);
-        if (!initialResolved) {
-          initialResolved = true;
-          if (options.waitForInitial) {
+        const duringStartup = !initialResolved;
+        initialResolved = true;
+        const finish = () => {
+          if (duringStartup && options.waitForInitial) {
             reject(error);
           } else {
             this.onFatalAuthFailure?.(error);
-            resolve();
+            if (duringStartup) resolve();
           }
+        };
+        if (this.cloudPort.e2eeMachineScope) {
+          void this.settleRejectedMachineAccess()
+            .catch((cause: unknown) =>
+              this.logger.warn(
+                `[fleet] Machine access cleanup failed: ${formatErrorMessage(cause)}`
+              )
+            )
+            .finally(finish);
         } else {
-          this.onFatalAuthFailure?.(error);
+          finish();
         }
       };
 
       const unsubscribe = this.cloudPort.access.watchWorkspaceAccess(
         (result) => {
+          if (this.invalidTokenReported) return;
           if (result.status === 'unauthorized') {
             rejectRemoteAuthentication(result.reason);
             return;
@@ -819,6 +831,35 @@ export class LodyFleet {
     void initial.catch((error: unknown) => {
       this.logger.warn(`[fleet] Workspace subscription failed: ${formatErrorMessage(error)}`);
     });
+  }
+
+  private async settleRejectedMachineAccess(): Promise<void> {
+    const scope = this.cloudPort.e2eeMachineScope;
+    const cloud = this.cloudPort.e2ee;
+    if (!scope || !cloud) return;
+    this.parkForPairing(scope.workspaceId);
+    if (this.pairedMachineRemoval) return this.pairedMachineRemoval;
+    const running = this.runtimes.get(scope.workspaceId);
+    if (running) {
+      await running.lody.settleRejectedMachineAccess();
+      return;
+    }
+    await this.startInFlight.get(scope.workspaceId);
+    if (this.pairedMachineRemoval) return this.pairedMachineRemoval;
+    if (this.stopped) return;
+    const { openCliE2eeWorkspaceLegacy } = await import('@/lib/e2ee/workspace-legacy');
+    const workspace = await openCliE2eeWorkspaceLegacy({
+      ...scope,
+      machineId: this.machineId,
+      accountId: this.userId,
+      cloud,
+      onUnavailable: () => {},
+    });
+    try {
+      await workspace.settleRejectedMachineAccess();
+    } finally {
+      await workspace.close();
+    }
   }
 
   async prepareForShutdown(): Promise<void> {
@@ -1334,6 +1375,14 @@ export class LodyFleet {
           onEncryptedAccessLost: async (owner, reason) => {
             // Either loss stops this owner and any start still in flight for it.
             accessLost = true;
+            if (this.cloudPort.e2eeMachineScope?.workspaceId === workspace.id) {
+              const removal = owner.encryptedRemovalCleanup();
+              this.pairedMachineRemoval = removal;
+              const release = () => {
+                if (this.pairedMachineRemoval === removal) this.pairedMachineRemoval = undefined;
+              };
+              void removal.then(release, release);
+            }
             const state = this.runtimes.get(workspace.id);
             if (!state || state.lody === owner) {
               // Only a removed member loses the workspace. A revoked machine identity

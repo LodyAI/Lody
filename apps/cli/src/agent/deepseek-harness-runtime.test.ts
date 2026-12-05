@@ -657,7 +657,7 @@ describe('DeepSeek system Node environment', () => {
     }
   );
 
-  it.skipIf(process.platform === 'win32').each([
+  it.each([
     { node: '24.1.0', napi: '10' },
     { node: '24.22.1', napi: '9' },
     { node: '24.22.1', napi: '10', electron: '44.9.3' },
@@ -665,12 +665,28 @@ describe('DeepSeek system Node environment', () => {
     const root = await mkdtemp(join(tmpdir(), 'lody-dsh-node-version-'));
     temporaryRoots.push(root);
     await writeFile(
-      join(root, 'node'),
-      "#!/bin/sh\nprintf '%s\n' " +
-        JSON.stringify(JSON.stringify({ execPath: process.execPath, ...runtime })) +
-        '\n',
-      { mode: 0o700 }
+      join(root, process.platform === 'win32' ? 'node.exe' : 'node'),
+      'synthetic executable'
     );
-    await expect(prepareNode({ PATH: root })).rejects.toThrow('[DSH_NODE_UNSUPPORTED]');
+    const table = new FakeProcessTable('linux');
+    const spawned = Promise.withResolvers<ChildProcess>();
+    const nodeProcess = {
+      ...table.api,
+      spawn: (...args: Parameters<typeof table.api.spawn>) => {
+        const child = table.api.spawn(...args);
+        spawned.resolve(child);
+        return child;
+      },
+    };
+    const pending = runPromiseSquashedLegacy(
+      prepareDeepSeekNodeEnvironment({ PATH: root }).pipe(
+        Effect.provide(processLayer({ nodeProcess }))
+      )
+    );
+    const rejected = expect(pending).rejects.toThrow('[DSH_NODE_UNSUPPORTED]');
+    const child = await spawned.promise;
+    child.stdout!.push(JSON.stringify({ execPath: process.execPath, ...runtime }));
+    table.exitOnItsOwn(child.pid!);
+    await rejected;
   });
 });

@@ -708,6 +708,108 @@ describe('LodyFleet remote authentication boundary', () => {
     expect(runtimeStateReporter.setBackendConnection).toHaveBeenCalledWith('disconnected');
     expect(onFatalAuthFailure).toHaveBeenCalledOnce();
   });
+
+  it.each(['cold', 'running'] as const)(
+    'lets a %s paired machine settle its own access before ending service',
+    async (phase) => {
+      const workspace = {
+        id: 'paired',
+        name: 'Private',
+        slug: 'private',
+        role: 'owner',
+        contentMode: 'e2ee',
+        genesisHash: 'ab'.repeat(32),
+      };
+      const entered = Promise.withResolvers<void>();
+      const erasure = Promise.withResolvers<void>();
+      const fatal = Promise.withResolvers<Error>();
+      const subscribed =
+        Promise.withResolvers<Parameters<CloudPort['access']['watchWorkspaceAccess']>[0]>();
+      const settleRejectedMachineAccess = async () => {
+        entered.resolve();
+        await erasure.promise;
+      };
+      const legacy = await import('../src/lib/e2ee/workspace-legacy');
+      const coldOwner = vi.spyOn(legacy, 'openCliE2eeWorkspaceLegacy').mockResolvedValue({
+        settleRejectedMachineAccess,
+        close: async () => {},
+      } as never);
+      const runtimeStateReporter = { ...createRuntimeStateReporter(), setStartupStage: () => {} };
+      const monitored = new LodyFleet({
+        logger: createSilentLogger(),
+        builtinAgentConfigCliTypes: [],
+        cliToken: 'token',
+        userId: 'user-1',
+        machineId: 'machine-1' as MachineId,
+        machineName: 'host',
+        runtimeStateReporter: runtimeStateReporter as never,
+        cloudPort: {
+          ...createTestCloudPort((onValue) => {
+            subscribed.resolve(onValue);
+            return () => {};
+          }),
+          streamsTokens: null,
+          e2ee: {} as NonNullable<CloudPort['e2ee']>,
+          e2eeMachineScope: { workspaceId: workspace.id, genesisHash: workspace.genesisHash },
+        },
+        localWorkspaceCatalog: createCatalogStub(() => Effect.succeed(catalogSnapshot({}))),
+        onFatalAuthFailure: fatal.resolve,
+        machineLifecycleCapability: {
+          launchMode: 'foreground',
+          canRemoteRestart: false,
+          canRemoteUpgrade: false,
+          reason: 'not_daemon',
+        },
+      });
+      const fleet = monitored as unknown as {
+        applyRemoteWorkspaceList(): Promise<void>;
+        runtimes: Map<string, unknown>;
+        startWorkspaceSubscription(options: { waitForInitial: boolean }): Promise<void>;
+        stopRuntimeStateLoop(): void;
+      };
+      fleet.applyRemoteWorkspaceList = async () => {};
+      if (phase === 'running') {
+        fleet.runtimes.set(workspace.id, {
+          workspace,
+          lody: {
+            settleRejectedMachineAccess,
+            detachRemoteBridge: async () => {},
+            isControlPlaneReady: () => true,
+            isControlPlaneRecovering: () => false,
+            isRemoteBridgeAttached: () => true,
+            getActiveSessionCount: () => 0,
+            getConnectedRoomCount: () => 0,
+          },
+        });
+      }
+      const exit = Promise.withResolvers<unknown>();
+      try {
+        const start = fleet.startWorkspaceSubscription({ waitForInitial: true });
+        if (phase === 'cold') void start.catch(exit.resolve);
+        else void fatal.promise.then(exit.resolve);
+        const push = await subscribed.promise;
+        if (phase === 'running') {
+          push({ status: 'authorized', userId: 'user-1', workspaces: [workspace] });
+          await start;
+        }
+        push({ status: 'unauthorized', reason: 'Machine access ended.' });
+        expect(
+          await Promise.race([entered.promise.then(() => true), exit.promise.then(() => false)])
+        ).toBe(true);
+        expect(monitored.readWorkspaceAccess(workspace.id)).toEqual({ status: 'unauthorized' });
+        const stillSettling = Symbol();
+        expect(await Promise.race([exit.promise, Promise.resolve(stillSettling)])).toBe(
+          stillSettling
+        );
+        erasure.resolve();
+        await expect(exit.promise).resolves.toMatchObject({ message: 'Machine access ended.' });
+      } finally {
+        erasure.resolve();
+        fleet.stopRuntimeStateLoop();
+        coldOwner.mockRestore();
+      }
+    }
+  );
 });
 
 describe('LodyFleet local E2EE pairing during startup', () => {

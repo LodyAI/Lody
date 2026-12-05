@@ -4,7 +4,7 @@ import type { OpenSourceAttributionBundle } from './open-source-attributions';
 // Do not edit manually.
 export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
   schemaVersion: 1,
-  generatedAt: '2026-12-03T08:27:53.855Z',
+  generatedAt: '2026-12-05T10:02:46.365Z',
   entries: [
     {
       id: 'bundled-theme-ayu',
@@ -2807,7 +2807,17 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       author: 'Loro Team',
       description:
         'Single-node SQLite-backed Durable Streams dev server for local CRDT development.',
-      versions: ['0.3.0'],
+      versions: ['0.5.0'],
+    },
+    {
+      id: 'pkg-loro-dev-sqlite-riverrun-darwin-arm64-mit',
+      kind: 'package',
+      scope: 'production-dependency',
+      name: '@loro-dev/sqlite-riverrun-darwin-arm64',
+      license: 'MIT',
+      homepage: 'https://github.com/loro-dev/loro-streams#readme',
+      description: 'Native SQLite Riverrun server for macOS arm64',
+      versions: ['0.5.0'],
     },
     {
       id: 'pkg-loro-dev-streams-client-mit',
