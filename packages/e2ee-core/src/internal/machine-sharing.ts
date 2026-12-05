@@ -10,7 +10,7 @@ import {
   encodeContentContext,
   type ContentScope,
 } from './foundation/content-format';
-import type { DeviceKeySigner } from './crypto/device-signer';
+import { captureDeviceKeySigner, type DeviceKeySigner } from './crypto/device-signer';
 import { decodeMachineId, encodeMachineId } from './ledger/machine-id';
 import {
   contentPermissions,
@@ -452,13 +452,13 @@ export const sealMachineSharingPolicy = Effect.fnUntraced(function* (input: {
   readonly ledger: () => Effect.Effect<LedgerView, ContentError>;
   readonly machineGeneration: VerifiedMachineSharingGeneration;
 }) {
+  const signer = captureDeviceKeySigner(input.signer);
   return yield* Effect.acquireUseRelease(
     Effect.suspend(() => Effect.fromResult(encodeMachineSharingPolicy(input.policy))),
     (plaintext) =>
       Effect.gen(function* () {
         const policy = yield* Effect.fromResult(decodeMachineSharingPolicy(plaintext));
         const scope = yield* Effect.fromResult(machineSharingContentScope(policy, input.epoch));
-        const signer = input.signer;
         if (keyId(signer.keyBundle.transportPublicKey) !== policy.signer)
           return yield* new ContentError({ code: 'policy-signer-ineligible' });
         const lookup = input.ledger;

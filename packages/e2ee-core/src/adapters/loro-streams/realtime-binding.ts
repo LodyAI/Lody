@@ -3,7 +3,7 @@ import * as Bytes from '../../internal/foundation/bytes';
 import { ContentError } from '../../internal/foundation/errors';
 import { disposeEpochKey } from '../../internal/foundation/epoch-key';
 import { inspectContentFrame } from '../../internal/foundation/content-format';
-import type { DeviceKeySigner } from '../../internal/crypto/device-signer';
+import { captureDeviceKeySigner, type DeviceKeySigner } from '../../internal/crypto/device-signer';
 import {
   historicalDeviceSigningKey,
   requireLedgerContinuation,
@@ -63,7 +63,8 @@ export const makeRealtimeContentBinding = Effect.fnUntraced(function* (input: {
     if (closed || !view.genesis.equals(input.genesis)) yield* fail();
     return view;
   });
-  const self = hex(input.signer.deviceId);
+  const signer = captureDeviceKeySigner(input.signer);
+  const self = hex(signer.deviceId);
   const permitted = (view: LedgerView, signer: string) =>
     Effect.gen(function* () {
       const state = view.inspectState();
@@ -92,7 +93,7 @@ export const makeRealtimeContentBinding = Effect.fnUntraced(function* (input: {
             if (selected !== view.inspectState().epoch.number) yield* fail('epoch-mismatch');
             const registeredSigningKey = yield* Effect.fromResult(
               Result.mapError(
-                Result.flatMap(Bytes.deviceId(input.signer.deviceId), (deviceId) =>
+                Result.flatMap(Bytes.deviceId(signer.deviceId), (deviceId) =>
                   historicalDeviceSigningKey(view, deviceId)
                 ),
                 () => fail()
@@ -106,7 +107,7 @@ export const makeRealtimeContentBinding = Effect.fnUntraced(function* (input: {
                   epoch: selected,
                 },
                 epochKey,
-                signer: input.signer,
+                signer,
                 registeredSigningKey,
                 plaintext: owned,
               })

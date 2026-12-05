@@ -455,6 +455,39 @@ describe('purpose-specific opaque realtime content', () => {
     expect(Result.isFailure(sealed)).toBe(true);
   });
 
+  it('seals RPC frames under the signer deviceId captured at binding creation, not re-read across awaits', async () => {
+    const f = envelopeFixture(1);
+    const owner = f.owner.ledgerSigner;
+    const deviceId = new Uint8Array(owner.deviceId);
+    const borrowed: P.DeviceKeySigner = Object.freeze({
+      ...owner,
+      deviceId,
+      signDevice: owner.signDevice.bind(owner),
+      signControl: owner.signControl.bind(owner),
+    });
+    const frame = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const binding = yield* makeRealtimeContentBinding({
+            genesis: f.context.genesis,
+            resource: 'rpc:target',
+            signer: borrowed,
+            ledger: f.ledger,
+            readEpochKey: () =>
+              Effect.sync(() => {
+                deviceId.set(f.phone.deviceId.toBytes());
+                return read(P.Bytes.epochKey(copyEpochKeyBytes(f.secret)));
+              }),
+          });
+          return yield* binding.sealRequest(new Uint8Array([1, 2, 3]));
+        })
+      )
+    );
+    expect(read(P.inspectContentFrame(frame, 'rpc-request')).signerDeviceId).toBe(
+      hex(f.owner.deviceId.toBytes())
+    );
+  });
+
   it('distinguishes active-device epoch-mismatch from revoked-device unauthorized in realtime binding', async () => {
     const f = envelopeFixture(1);
     const epochKeys = new Map<number, Uint8Array>([
