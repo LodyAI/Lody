@@ -622,6 +622,7 @@ export function makePortableAccountPairingRequester(input: {
         input.host(hint.workspaceId, hint).pipe(
           Effect.catch((error) => {
             remember('account-pairing-host', error);
+            if (filter?.workspaceId !== undefined) return Effect.fail(error);
             return Effect.succeed(null);
           })
         ),

@@ -99,6 +99,7 @@ export interface E2eeAccountPairingRuntime {
     expiresAt?: number;
     /** Refuse replacing a different retained request in the native account owner. */
     preserveExisting?: true;
+    workspaceId?: string;
     workspace?: { workspaceId: string; name: string; genesisHash: string; membershipId?: string };
   }): Promise<E2eeAccountPairingRequestState>;
   /** The retained request and its latest verified progress; never creates one. */

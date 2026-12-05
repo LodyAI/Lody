@@ -651,16 +651,17 @@ export function makeAccountPairing(input: {
           listedByGenesis.get(genesisHex);
         const workspaceId =
           workspace?.workspaceId ?? joinedIdByGenesis.get(genesisHex) ?? genesisHex;
+        const isJoined = joined.has(workspaceId) || joinedIdByGenesis.has(genesisHex);
         return {
           workspaceId,
           name: workspace?.name ?? workspaceId,
-          state: joined.has(workspaceId)
+          state: isJoined
             ? ('joined' as const)
             : blocked.get(row.lookup_id)?.has(workspaceId)
               ? ('blocked' as const)
               : ('pending' as const),
           approval:
-            joined.has(workspaceId) || covered?.approved.has(hex(item.genesis))
+            isJoined || covered?.approved.has(hex(item.genesis))
               ? ('approved' as const)
               : covered?.seen
                 ? ('omitted' as const)
@@ -698,8 +699,36 @@ export function makeAccountPairing(input: {
   const expireStale = Effect.fnUntraced(function* () {
     const row = yield* sql(latestRequest());
     if (!row || (yield* terminal(row.lookup_id)) || (yield* isHalted(row.lookup_id))) return row;
-    if (now() >= row.expires_at || !secrets.has(row.lookup_id))
+    if (now() >= row.expires_at || !secrets.has(row.lookup_id)) {
+      const decoded = decodePairingRequest(row.request);
+      if (Result.isSuccess(decoded) && decoded.success.rows.length > 0) {
+        let joined = yield* sql(joinedSet(row.lookup_id));
+        const joinedIdByGenesis = new Map<string, string>();
+        let repaired = false;
+        for (const entry of joined) {
+          if (entry.startsWith('genesis:') && entry.length > 73 && entry[72] === ':') {
+            const genesisHex = entry.slice(8, 72);
+            const wsId = entry.slice(73);
+            joinedIdByGenesis.set(genesisHex, wsId);
+            if (!joined.has(wsId)) {
+              yield* sql(store.addJoined(row.lookup_id, wsId));
+              repaired = true;
+            }
+          }
+        }
+        if (repaired) joined = yield* sql(joinedSet(row.lookup_id));
+        if (
+          decoded.success.rows.every((item) => {
+            const wsId = joinedIdByGenesis.get(hex(item.genesis));
+            return wsId !== undefined && joined.has(wsId);
+          })
+        ) {
+          yield* settle(row.lookup_id, 'requester', 'approved');
+          return row;
+        }
+      }
       yield* settle(row.lookup_id, 'requester', 'expired');
+    }
     return row;
   });
 
@@ -749,7 +778,7 @@ export function makeAccountPairing(input: {
         const resolved = yield* requesterWorkspaces(hints, {
           workspaceId: targetWorkspaceId,
         }).pipe(Effect.catch(() => Effect.succeed(null)));
-        if (resolved === null) return true;
+        if (resolved === null || resolved.length === 0) return true;
         return resolved.some(
           (w) => w.workspaceId === targetWorkspaceId && rowGeneses.has(hex(w.genesis))
         );
@@ -1013,14 +1042,30 @@ export function makeAccountPairing(input: {
       })
     );
     if (yield* isHalted(row.lookup_id)) return yield* stateOf(row, workspaces);
-    const joined = yield* sql(joinedSet(row.lookup_id));
+    let joined = yield* sql(joinedSet(row.lookup_id));
+    const joinedIdByGenesis = new Map<string, string>();
+    let repairedJoined = false;
+    for (const entry of joined) {
+      if (entry.startsWith('genesis:') && entry.length > 73 && entry[72] === ':') {
+        const genesisHex = entry.slice(8, 72);
+        const wsId = entry.slice(73);
+        joinedIdByGenesis.set(genesisHex, wsId);
+        if (!joined.has(wsId)) {
+          yield* sql(store.addJoined(row.lookup_id, wsId));
+          repairedJoined = true;
+        }
+      }
+    }
+    if (repairedJoined) joined = yield* sql(joinedSet(row.lookup_id));
     const requested = request.rows.flatMap((item) => {
+      const genesisHex = hex(item.genesis);
       const workspace =
-        workspaces.find((candidate) => hex(candidate.genesis) === hex(item.genesis)) ??
-        listedByGenesis.get(hex(item.genesis));
-      return workspace ? [workspace.workspaceId] : [];
+        workspaces.find((candidate) => hex(candidate.genesis) === genesisHex) ??
+        listedByGenesis.get(genesisHex);
+      const id = workspace?.workspaceId ?? joinedIdByGenesis.get(genesisHex);
+      return id ? [id] : [];
     });
-    if (requested.length > 0 && requested.every((id) => joined.has(id)))
+    if (requested.length === request.rows.length && requested.every((id) => joined.has(id)))
       yield* settle(row.lookup_id, 'requester', 'approved');
     else if (now() >= row.expires_at) yield* settle(row.lookup_id, 'requester', 'expired');
     return yield* stateOf(row, workspaces);

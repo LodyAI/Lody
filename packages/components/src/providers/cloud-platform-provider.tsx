@@ -286,18 +286,27 @@ export function CloudPlatformProvider({
                 native.claimPersonalJoin(workspaceId, pairingSessionId),
               cancelPersonalJoin: (workspaceId, pairingSessionId) =>
                 native.cancelPersonalJoin(workspaceId, pairingSessionId),
-              requestAccountPairing: (input) =>
-                withAccountPairingCode(
+              requestAccountPairing: (input) => {
+                const allHints = accountPairingHints(workspacesStore.get());
+                const targetWorkspaceId = input.workspace?.workspaceId ?? input.workspaceId;
+                const matchedHint = targetWorkspaceId
+                  ? allHints.find((item) => item.workspaceId === targetWorkspaceId)
+                  : undefined;
+                const hints = input.workspace
+                  ? [matchedHint ? { ...matchedHint, ...input.workspace } : input.workspace]
+                  : allHints;
+                return withAccountPairingCode(
                   native.requestAccountPairing(
                     {
                       pairingString: input.pairingString,
                       expiresAt: input.expiresAt,
                       preserveExisting: input.preserveExisting,
-                      workspaceId: input.workspace?.workspaceId,
+                      workspaceId: targetWorkspaceId,
                     },
-                    input.workspace ? [input.workspace] : accountPairingHints(workspacesStore.get())
+                    hints
                   )
-                ),
+                );
+              },
               accountPairingRequest: () =>
                 withAccountPairingCode(
                   native.accountPairingRequest(accountPairingHints(workspacesStore.get()))

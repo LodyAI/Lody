@@ -2036,4 +2036,490 @@ describe('checkpoint joins for member invitations and account pairing', () => {
       true
     );
   });
+
+  it('account requester propagates workspaceId host read failure so cold restart fails closed on halt', async () => {
+    const { makePortableAccountPairingRequester } = await import('../src/account-requester');
+    const { makeAccountPairing, pairingApprovalOf } = await import('../src/account-pairing');
+    const { derivePairingKeys, encodePairingApproval, pairingApprovalTag, parsePairingString } =
+      await import('@lody/e2ee-core/protocol');
+    const { sha256 } = await import('@noble/hashes/sha2.js');
+    const f = await buildCheckpointedLedger();
+    const genesisV8 = new Uint8Array(32).fill(0x5a);
+    const approverId = new Uint8Array(32).fill(7);
+    const halted = new Set<string>();
+    const terminals = new Map<string, string>();
+    const joinedByLookup = new Map<string, Set<string>>();
+    const requests: {
+      lookupId: string;
+      request: Uint8Array;
+      requestTag: string;
+      direction: 'requester-shows' | 'approver-shows';
+      expiresAt: number;
+    }[] = [];
+    const store = {
+      terminal: (id: string) => Effect.succeed((terminals.get(id) as never) ?? null),
+      settle: (id: string, _role: 'requester' | 'approver', state: string) =>
+        Effect.sync(() => {
+          if (!terminals.has(id)) terminals.set(id, state);
+        }),
+      isUpgradeHalted: (id: string) => Effect.succeed(halted.has(id)),
+      recordUpgradeHalt: (id: string) =>
+        Effect.sync(() => {
+          halted.add(id);
+        }),
+      latestRequest: () => Effect.succeed(requests.at(-1) ?? null),
+      hasRequest: (id: string) => Effect.succeed(requests.some((r) => r.lookupId === id)),
+      insertRequest: (row: (typeof requests)[number]) =>
+        Effect.sync(() => {
+          requests.push(row);
+        }),
+      joined: (id: string) => Effect.succeed(new Set(joinedByLookup.get(id) ?? [])),
+      addJoined: (id: string, ws: string) =>
+        Effect.sync(() => {
+          const set = joinedByLookup.get(id) ?? new Set<string>();
+          set.add(ws);
+          joinedByLookup.set(id, set);
+        }),
+      approvedRequest: () => Effect.succeed(null),
+      insertApprovedRequest: () => Effect.void,
+      admissionsByLookup: () => Effect.succeed([]),
+      admissionByKey: () => Effect.succeed(null),
+      insertAdmission: () => Effect.void,
+      setAdmissionInvitation: () => Effect.void,
+    };
+    let submitCalls = 0;
+    let submitted: {
+      lookupId: string;
+      requestHex: string;
+      approvalHex?: string;
+      approvalTagHex?: string;
+    } | null = null;
+    const makeRelay = () => ({
+      submit: (req: { lookupId: string; requestHex: string }) =>
+        Effect.sync(() => {
+          submitCalls++;
+          submitted = { lookupId: req.lookupId, requestHex: req.requestHex };
+        }),
+      claim: () =>
+        Effect.sync(() => ({
+          status: 'approved' as const,
+          approvals: submitted?.approvalHex
+            ? [
+                {
+                  approvalHex: submitted.approvalHex,
+                  approvalTagHex: submitted.approvalTagHex!,
+                  invitations: [],
+                },
+              ]
+            : [],
+          invitations: [],
+        })),
+      lookup: () => Effect.succeed(null),
+      approve: () => Effect.void,
+      decline: () => Effect.void,
+    });
+    const initialPairing = makeAccountPairing({
+      account: 'acct1111',
+      store: store as never,
+      relay: makeRelay() as never,
+      deviceName: 'Test Device',
+      approverWorkspaces: () => Effect.succeed([]),
+      requesterWorkspaces: () =>
+        Effect.succeed([
+          {
+            workspaceId: 'ws-v8',
+            name: 'V8 Team',
+            genesis: genesisV8,
+            identity: () =>
+              Effect.succeed({
+                possessionEvidence: f.newDeviceAdmission.evidence,
+                credentialHash: new Uint8Array(32).fill(1),
+              }),
+            admissionSigner: () => Effect.succeed(approverId),
+            acceptHistory: () =>
+              Effect.fail(
+                Object.assign(new Error('e2ee_upgrade-required'), { code: 'upgrade-required' })
+              ),
+          },
+        ]),
+    });
+    const started = await Effect.runPromise(
+      initialPairing.requestAccountPairing({ workspaceId: 'ws-v8' })
+    );
+    const secret = ok(parsePairingString(started.pairingString!));
+    const keys = ok(derivePairingKeys(secret));
+    const requestBytes = new Uint8Array(Buffer.from(submitted!.requestHex, 'hex'));
+    const approval = pairingApprovalOf(sha256(requestBytes), [
+      { genesis: genesisV8, approver: approverId, record: f.admissionRecord },
+    ]);
+    submitted!.approvalHex = toHex(ok(encodePairingApproval(approval)));
+    submitted!.approvalTagHex = toHex(ok(pairingApprovalTag(keys, approval)));
+    const haltedState = await Effect.runPromise(initialPairing.accountPairingRequest());
+    expect(haltedState?.status).toBe('upgrade-required');
+
+    const failingRequester = makePortableAccountPairingRequester({
+      accountId: 'acct1111',
+      workspaces: () => [{ workspaceId: 'ws-v8', name: 'V8 Team', genesisHash: toHex(genesisV8) }],
+      host: () => Effect.fail(new Error('indexeddb read failed')),
+      history: () => Effect.fail(new Error('unused')),
+    });
+    await expect(
+      Effect.runPromise(failingRequester(undefined, { workspaceId: 'ws-v8' }))
+    ).rejects.toThrow('indexeddb read failed');
+
+    const coldPairing = makeAccountPairing({
+      account: 'acct1111',
+      store: store as never,
+      relay: makeRelay() as never,
+      deviceName: 'Test Device',
+      approverWorkspaces: () => Effect.succeed([]),
+      requesterWorkspaces: failingRequester,
+    });
+    const preserved = await Effect.runPromise(
+      coldPairing.requestAccountPairing({ workspaceId: 'ws-v8' })
+    );
+    expect(preserved.status).toBe('upgrade-required');
+    expect(preserved.lookupId).toBe(started.lookupId);
+    expect(submitCalls).toBe(1);
+    expect(terminals.get(started.lookupId)).toBeUndefined();
+  });
+
+  it('automatic pairing runtime preserves workspace scope across retries and allows omitted siblings to pair independently', async () => {
+    const { makeAutomaticPairingRuntime } = await import('../src/automatic-pairing-runtime');
+    const { encodePairingSecret } = await import('@lody/e2ee-core/protocol');
+    const validPairingString = ok(encodePairingSecret(new Uint8Array(16).fill(0x44)));
+    const genesisA = 'aa'.repeat(32);
+    const genesisB = 'bb'.repeat(32);
+    const calls: { workspaceId?: string; workspace?: { workspaceId: string } }[] = [];
+    let failFirstSubmit = true;
+    const auto = makeAutomaticPairingRuntime({
+      account: () => 'acct1111',
+      workspaces: () => [
+        { workspaceId: 'ws-halted', name: 'Halted', genesisHash: genesisA },
+        { workspaceId: 'ws-healthy', name: 'Healthy', genesisHash: genesisB },
+      ],
+      deviceName: 'Test Device',
+      canPresent: () => true,
+      accessLoss: () => null,
+      crypto: globalThis.crypto,
+      run: Effect.runPromise,
+      runtime: {
+        accountPairingRequest: async () => ({
+          lookupId: '11'.repeat(16),
+          direction: 'requester-shows',
+          pairingString: null,
+          expiresAt: Date.now() + 60_000,
+          status: 'upgrade-required',
+          workspaces: [
+            { workspaceId: 'ws-halted', name: 'Halted', state: 'pending', approval: 'approved' },
+            { workspaceId: 'ws-healthy', name: 'Healthy', state: 'pending', approval: 'omitted' },
+          ],
+        }),
+        cancelAccountPairing: async () => undefined,
+        requestAccountPairing: async (opts?: {
+          workspaceId?: string;
+          workspace?: { workspaceId: string; name: string; genesisHash: string };
+          expiresAt?: number;
+        }) => {
+          calls.push({ workspaceId: opts?.workspaceId, workspace: opts?.workspace });
+          if (failFirstSubmit) {
+            failFirstSubmit = false;
+            throw new Error('transient submit failure');
+          }
+          return {
+            lookupId: '22'.repeat(16),
+            direction: 'requester-shows',
+            pairingString: validPairingString,
+            expiresAt: opts?.expiresAt ?? Date.now() + 60_000,
+            status: 'waiting',
+            workspaces: [
+              { workspaceId: 'ws-healthy', name: 'Healthy', state: 'pending', approval: 'waiting' },
+            ],
+          };
+        },
+      } as never,
+      relay: {
+        exchange: (req: Record<string, unknown>) =>
+          Effect.succeed({ ...req, state: 'pending' as const }),
+        read: () => Effect.succeed(null),
+        pending: () => Effect.succeed([]),
+      } as never,
+    });
+    await expect(auto.startAutomaticPairing('ws-healthy')).rejects.toThrow(
+      'transient submit failure'
+    );
+    const retried = await auto.automaticPairingState('ws-healthy');
+    expect(retried?.phase).toBe('waiting');
+    expect(calls).toHaveLength(2);
+    expect(calls[0]?.workspaceId).toBe('ws-healthy');
+    expect(calls[0]?.workspace?.workspaceId).toBe('ws-healthy');
+    expect(calls[1]?.workspaceId).toBe('ws-healthy');
+    expect(calls[1]?.workspace?.workspaceId).toBe('ws-healthy');
+  });
+
+  it('automatic pairing runtime reads persisted upgrade-required after waking past expiry without cancelling', async () => {
+    const { makeAutomaticPairingRuntime } = await import('../src/automatic-pairing-runtime');
+    const { encodePairingSecret } = await import('@lody/e2ee-core/protocol');
+    const validPairingString = ok(encodePairingSecret(new Uint8Array(16).fill(0x55)));
+    const genesisHash = '99'.repeat(32);
+    let nowMs = 1_700_000_000_000;
+    let halted = false;
+    let cancelCalls = 0;
+    const auto = makeAutomaticPairingRuntime({
+      account: () => 'acct1111',
+      workspaces: () => [{ workspaceId: 'ws-sleep', name: 'Sleep', genesisHash }],
+      deviceName: 'Test Device',
+      canPresent: () => true,
+      accessLoss: () => null,
+      crypto: globalThis.crypto,
+      now: () => nowMs,
+      run: Effect.runPromise,
+      runtime: {
+        accountPairingRequest: async () =>
+          halted
+            ? {
+                lookupId: 'aa'.repeat(16),
+                direction: 'requester-shows',
+                pairingString: null,
+                expiresAt: nowMs - 1_000,
+                status: 'upgrade-required',
+                workspaces: [
+                  { workspaceId: 'ws-sleep', name: 'Sleep', state: 'pending', approval: 'waiting' },
+                ],
+              }
+            : null,
+        requestAccountPairing: async (opts?: { expiresAt?: number }) => ({
+          lookupId: 'aa'.repeat(16),
+          direction: 'requester-shows',
+          pairingString: validPairingString,
+          expiresAt: opts?.expiresAt ?? nowMs + 60_000,
+          status: 'waiting',
+          workspaces: [
+            { workspaceId: 'ws-sleep', name: 'Sleep', state: 'pending', approval: 'waiting' },
+          ],
+        }),
+        cancelAccountPairing: async () => {
+          cancelCalls++;
+        },
+      } as never,
+      relay: {
+        exchange: (req: Record<string, unknown>) =>
+          Effect.succeed({ ...req, state: 'pending' as const }),
+        read: () => Effect.succeed(null),
+        pending: () => Effect.succeed([]),
+      } as never,
+    });
+    const waiting = await auto.startAutomaticPairing('ws-sleep');
+    expect(waiting.phase).toBe('waiting');
+
+    halted = true;
+    nowMs += 700_000;
+    const afterWake = await auto.automaticPairingState('ws-sleep');
+    expect(afterWake?.phase).toBe('upgrade-required');
+    const restarted = await auto.startAutomaticPairing('ws-sleep');
+    expect(restarted.phase).toBe('upgrade-required');
+    expect(cancelCalls).toBe(0);
+  });
+
+  it('self-heals missing workspaceId joined entry even when requesterWorkspaces skips ready workspaces', async () => {
+    const { makeAccountPairing, pairingApprovalOf } = await import('../src/account-pairing');
+    const { derivePairingKeys, encodePairingApproval, pairingApprovalTag, parsePairingString } =
+      await import('@lody/e2ee-core/protocol');
+    const { sha256 } = await import('@noble/hashes/sha2.js');
+    const f = await buildCheckpointedLedger();
+    const genesisOk = new Uint8Array(32).fill(0x9a);
+    const approverId = new Uint8Array(32).fill(7);
+    const halted = new Set<string>();
+    const terminals = new Map<string, string>();
+    const joinedByLookup = new Map<string, Set<string>>();
+    let failWorkspaceIdWriteOnce = true;
+    let workspaceReady = false;
+    const requests: {
+      lookupId: string;
+      request: Uint8Array;
+      requestTag: string;
+      direction: 'requester-shows' | 'approver-shows';
+      expiresAt: number;
+    }[] = [];
+    const store = {
+      terminal: (id: string) => Effect.succeed((terminals.get(id) as never) ?? null),
+      settle: (id: string, _role: 'requester' | 'approver', state: string) =>
+        Effect.sync(() => {
+          if (!terminals.has(id)) terminals.set(id, state);
+        }),
+      isUpgradeHalted: (id: string) => Effect.succeed(halted.has(id)),
+      recordUpgradeHalt: (id: string) =>
+        Effect.sync(() => {
+          halted.add(id);
+        }),
+      latestRequest: () => Effect.succeed(requests.at(-1) ?? null),
+      hasRequest: (id: string) => Effect.succeed(requests.some((r) => r.lookupId === id)),
+      insertRequest: (row: (typeof requests)[number]) =>
+        Effect.sync(() => {
+          requests.push(row);
+        }),
+      joined: (id: string) => Effect.succeed(new Set(joinedByLookup.get(id) ?? [])),
+      addJoined: (id: string, ws: string) =>
+        Effect.suspend(() => {
+          if (ws === 'ws-mobile-ok' && failWorkspaceIdWriteOnce) {
+            failWorkspaceIdWriteOnce = false;
+            return Effect.fail(new Error('second joined write failed'));
+          }
+          const set = joinedByLookup.get(id) ?? new Set<string>();
+          set.add(ws);
+          joinedByLookup.set(id, set);
+          return Effect.void;
+        }),
+      approvedRequest: () => Effect.succeed(null),
+      insertApprovedRequest: () => Effect.void,
+      admissionsByLookup: () => Effect.succeed([]),
+      admissionByKey: () => Effect.succeed(null),
+      insertAdmission: () => Effect.void,
+      setAdmissionInvitation: () => Effect.void,
+    };
+    let submitted: {
+      lookupId: string;
+      requestHex: string;
+      approvalHex?: string;
+      approvalTagHex?: string;
+    } | null = null;
+    const makeRelay = () => ({
+      submit: (req: { lookupId: string; requestHex: string }) =>
+        Effect.sync(() => {
+          submitted = { lookupId: req.lookupId, requestHex: req.requestHex };
+        }),
+      claim: () =>
+        Effect.sync(() => ({
+          status: 'approved' as const,
+          approvals: submitted?.approvalHex
+            ? [
+                {
+                  approvalHex: submitted.approvalHex,
+                  approvalTagHex: submitted.approvalTagHex!,
+                  invitations: [],
+                },
+              ]
+            : [],
+          invitations: [],
+        })),
+      lookup: () => Effect.succeed(null),
+      approve: () => Effect.void,
+      decline: () => Effect.void,
+    });
+    const makeRequester = () =>
+      workspaceReady
+        ? Effect.succeed([])
+        : Effect.succeed([
+            {
+              workspaceId: 'ws-mobile-ok',
+              name: 'Mobile Team',
+              genesis: genesisOk,
+              identity: () =>
+                Effect.succeed({
+                  possessionEvidence: f.newDeviceAdmission.evidence,
+                  credentialHash: new Uint8Array(32).fill(2),
+                }),
+              admissionSigner: () => Effect.succeed(approverId),
+              acceptHistory: () =>
+                Effect.sync(() => {
+                  workspaceReady = true;
+                }),
+            },
+          ]);
+    const pairing = makeAccountPairing({
+      account: 'acct1111',
+      store: store as never,
+      relay: makeRelay() as never,
+      deviceName: 'Mobile Device',
+      approverWorkspaces: () => Effect.succeed([]),
+      requesterWorkspaces: makeRequester,
+    });
+    const started = await Effect.runPromise(pairing.requestAccountPairing({}));
+    const secret = ok(parsePairingString(started.pairingString!));
+    const keys = ok(derivePairingKeys(secret));
+    const requestBytes = new Uint8Array(Buffer.from(submitted!.requestHex, 'hex'));
+    const approval = pairingApprovalOf(sha256(requestBytes), [
+      { genesis: genesisOk, approver: approverId, record: f.admissionRecord },
+    ]);
+    submitted!.approvalHex = toHex(ok(encodePairingApproval(approval)));
+    submitted!.approvalTagHex = toHex(ok(pairingApprovalTag(keys, approval)));
+
+    await expect(Effect.runPromise(pairing.accountPairingRequest())).rejects.toThrow();
+    expect(workspaceReady).toBe(true);
+    expect(
+      joinedByLookup.get(started.lookupId)?.has(`genesis:${toHex(genesisOk)}:ws-mobile-ok`)
+    ).toBe(true);
+    expect(joinedByLookup.get(started.lookupId)?.has('ws-mobile-ok')).toBe(false);
+
+    const coldMobile = makeAccountPairing({
+      account: 'acct1111',
+      store: store as never,
+      relay: makeRelay() as never,
+      deviceName: 'Mobile Device',
+      approverWorkspaces: () => Effect.succeed([]),
+      requesterWorkspaces: makeRequester,
+    });
+    const healed = await Effect.runPromise(coldMobile.accountPairingRequest());
+    expect(healed?.status).toBe('joined');
+    expect(joinedByLookup.get(started.lookupId)?.has('ws-mobile-ok')).toBe(true);
+  });
+
+  it('re-pairing after device revocation ignores historical joined pairing record and submits a new request', async () => {
+    const { makeAutomaticPairingRuntime } = await import('../src/automatic-pairing-runtime');
+    const { encodePairingSecret } = await import('@lody/e2ee-core/protocol');
+    const validPairingString = ok(encodePairingSecret(new Uint8Array(16).fill(0x66)));
+    const genesisHash = 'cc'.repeat(32);
+    let submitCalls = 0;
+    const auto = makeAutomaticPairingRuntime({
+      account: () => 'acct1111',
+      workspaces: () => [{ workspaceId: 'ws-revoked', name: 'Revoked', genesisHash }],
+      deviceName: 'Test Device',
+      canPresent: () => true,
+      accessLoss: (cause) =>
+        String(cause).includes('e2ee_device_revoked') ? 'e2ee_device_revoked' : null,
+      crypto: globalThis.crypto,
+      run: Effect.runPromise,
+      runtime: {
+        status: async () => {
+          throw new Error('e2ee_device_revoked');
+        },
+        accountPairingRequest: async () => ({
+          lookupId: '00'.repeat(16),
+          direction: 'requester-shows',
+          pairingString: null,
+          expiresAt: Date.now() - 60_000,
+          status: 'joined',
+          workspaces: [
+            { workspaceId: 'ws-revoked', name: 'Revoked', state: 'joined', approval: 'approved' },
+          ],
+        }),
+        requestAccountPairing: async (opts?: { expiresAt?: number }) => {
+          submitCalls++;
+          return {
+            lookupId: 'ff'.repeat(16),
+            direction: 'requester-shows',
+            pairingString: validPairingString,
+            expiresAt: opts?.expiresAt ?? Date.now() + 60_000,
+            status: 'waiting',
+            workspaces: [
+              { workspaceId: 'ws-revoked', name: 'Revoked', state: 'pending', approval: 'waiting' },
+            ],
+          };
+        },
+      } as never,
+      relay: {
+        exchange: (req: Record<string, unknown>) =>
+          Effect.succeed({ ...req, state: 'pending' as const }),
+        read: () => Effect.succeed(null),
+        pending: () => Effect.succeed([]),
+      } as never,
+    });
+    const first = await auto.startAutomaticPairing('ws-revoked');
+    expect(first.phase).toBe('revoked');
+    expect(submitCalls).toBe(0);
+
+    const repair = await auto.startAutomaticPairing('ws-revoked');
+    expect(repair.phase).toBe('waiting');
+    expect(submitCalls).toBe(1);
+  });
 });

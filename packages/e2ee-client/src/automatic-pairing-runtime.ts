@@ -96,6 +96,8 @@ type RequesterState =
        * retained open request with this deadline is this device's own original. */
       readonly _tag: 'Preparing';
       readonly attempted: boolean;
+      readonly targetOnly?: boolean;
+      readonly fresh?: boolean;
     }
   | {
       readonly _tag: 'Waiting';
@@ -664,7 +666,59 @@ export function makeAutomaticPairingRuntime(options: {
     return true;
   });
 
+  const stateHaltedForWorkspace = (
+    state: E2eeAccountPairingRequestState | null | undefined,
+    workspaceId: string,
+    genesisHash: string
+  ) =>
+    Boolean(
+      state?.status === 'upgrade-required' &&
+      state.workspaces.some(
+        (w) =>
+          (w.workspaceId === workspaceId || w.workspaceId === genesisHash) &&
+          w.state !== 'joined' &&
+          w.approval !== 'omitted'
+      )
+    );
+
+  const syncPersistedUpgradeHalt = Effect.fnUntraced(function* (value: RequesterEntry) {
+    if (
+      !runtime.accountPairingRequest ||
+      isRequesterAdmitted(value.state) ||
+      isRequesterLost(value.state) ||
+      isRequesterUpgradeHalted(value.state)
+    )
+      return false;
+    const persisted = yield* Effect.result(promise(() => runtime.accountPairingRequest!()));
+    if (Result.isFailure(persisted) || !persisted.success) return false;
+    const expectedLookupId = requesterLookupIdOf(value.state);
+    if (
+      expectedLookupId &&
+      persisted.success.lookupId &&
+      persisted.success.lookupId !== expectedLookupId
+    )
+      return false;
+    if (
+      stateHaltedForWorkspace(
+        persisted.success,
+        value.context.workspaceId,
+        value.context.genesisHash
+      )
+    ) {
+      settleRequesterTerminal(value, 'upgrade-required');
+      return true;
+    }
+    return false;
+  });
+
   const requesterTick = Effect.fnUntraced(function* (value: RequesterEntry) {
+    if (
+      value.state._tag !== 'Terminal' &&
+      value.state._tag !== 'AdmittedSyncing' &&
+      (yield* now) >= value.context.expiresAt
+    ) {
+      if (yield* syncPersistedUpgradeHalt(value)) return snapshotRequester(value);
+    }
     if (yield* expiresRequester(value)) {
       if (value.state._tag === 'Terminal' && value.state.outcome === 'joined')
         yield* recheckJoined(value);
@@ -687,12 +741,6 @@ export function makeAutomaticPairingRuntime(options: {
     const hint = workspace(value.context.workspaceId);
     if (!hint || hint.genesisHash !== value.context.genesisHash || !runtime.requestAccountPairing)
       return yield* Effect.fail(refuse('pairing-unavailable'));
-    const stateTargetsWorkspace = (state: E2eeAccountPairingRequestState | null | undefined) =>
-      Boolean(
-        state?.workspaces.some(
-          (w) => w.workspaceId === hint.workspaceId || w.workspaceId === hint.genesisHash
-        )
-      );
     const stateJoinedWorkspace = (state: E2eeAccountPairingRequestState | null | undefined) =>
       Boolean(
         state?.workspaces.some(
@@ -714,15 +762,16 @@ export function makeAutomaticPairingRuntime(options: {
         return snapshotRequester(value);
       });
     if (value.state._tag === 'Preparing') {
-      let targetOnly = false;
+      let targetOnly = Boolean(value.state.targetOnly);
+      const fresh = Boolean(value.state.fresh);
       if (!value.state.attempted) {
         const retained = yield* promise(
           () => runtime.accountPairingRequest?.() ?? Promise.resolve(null)
         );
-        if (retained && stateJoinedWorkspace(retained))
+        if (!fresh && retained && retained.status !== 'joined' && stateJoinedWorkspace(retained))
           return yield* completeJoinedWorkspace(retained);
         if (retained?.status === 'upgrade-required') {
-          if (stateTargetsWorkspace(retained)) {
+          if (stateHaltedForWorkspace(retained, hint.workspaceId, hint.genesisHash)) {
             settleRequesterTerminal(value, 'upgrade-required');
             return snapshotRequester(value);
           }
@@ -734,18 +783,33 @@ export function makeAutomaticPairingRuntime(options: {
           targetOnly = true;
         }
         if (retained?.status === 'waiting') return yield* Effect.fail(refuse('pairing-elsewhere'));
-        advanceRequester(value, 'Preparing', { _tag: 'Preparing', attempted: true });
+        advanceRequester(value, 'Preparing', {
+          _tag: 'Preparing',
+          attempted: true,
+          ...(targetOnly ? { targetOnly: true } : {}),
+          ...(fresh ? { fresh: true } : {}),
+        });
       }
       const submitted = yield* promise(() =>
         runtime.requestAccountPairing!({
           expiresAt: value.context.expiresAt,
           preserveExisting: true,
-          ...(targetOnly ? { workspaceId: hint.workspaceId } : {}),
+          ...(targetOnly
+            ? {
+                workspaceId: hint.workspaceId,
+                workspace: {
+                  workspaceId: hint.workspaceId,
+                  name: hint.name,
+                  genesisHash: hint.genesisHash,
+                },
+              }
+            : {}),
         })
       );
       yield* check();
-      if (stateJoinedWorkspace(submitted)) return yield* completeJoinedWorkspace(submitted);
-      if (submitted.status === 'upgrade-required' && stateTargetsWorkspace(submitted)) {
+      if (!fresh && submitted.status !== 'joined' && stateJoinedWorkspace(submitted))
+        return yield* completeJoinedWorkspace(submitted);
+      if (stateHaltedForWorkspace(submitted, hint.workspaceId, hint.genesisHash)) {
         settleRequesterTerminal(value, 'upgrade-required');
         return snapshotRequester(value);
       }
@@ -775,7 +839,7 @@ export function makeAutomaticPairingRuntime(options: {
     const state = yield* promise(() => runtime.accountPairingRequest!());
     yield* check();
     if (state && stateJoinedWorkspace(state)) return yield* completeJoinedWorkspace(state);
-    if (state?.status === 'upgrade-required' && stateTargetsWorkspace(state)) {
+    if (stateHaltedForWorkspace(state, hint.workspaceId, hint.genesisHash)) {
       settleRequesterTerminal(value, 'upgrade-required');
       return snapshotRequester(value);
     }
@@ -854,6 +918,7 @@ export function makeAutomaticPairingRuntime(options: {
             return yield* Effect.fail(refuse('pairing-elsewhere'));
         }
         let retained = requesting.get(workspaceId);
+        if (retained) yield* syncPersistedUpgradeHalt(retained);
         if (
           retained &&
           (yield* expiresRequester(retained)) &&
@@ -875,6 +940,9 @@ export function makeAutomaticPairingRuntime(options: {
         // A device whose access loss ended its request pairs again only when asked, and
         // then as a new pairing: its retained credential is the revoked one.
         const revoked = retained?.state._tag === 'Terminal' && retained.state.outcome === 'revoked';
+        const fresh =
+          retained?.state._tag === 'Terminal' &&
+          (retained.state.outcome === 'revoked' || retained.state.outcome === 'removed');
         if (
           !retained ||
           (retained.state._tag === 'Terminal' &&
@@ -882,7 +950,11 @@ export function makeAutomaticPairingRuntime(options: {
               retained.state.outcome
             ))
         ) {
-          let initialState: RequesterState = { _tag: 'Preparing', attempted: false };
+          let initialState: RequesterState = {
+            _tag: 'Preparing',
+            attempted: false,
+            ...(fresh ? { fresh: true } : {}),
+          };
           if (runtime.status && !revoked) {
             const currentStatus = yield* Effect.result(promise(() => runtime.status(workspaceId)));
             const loss = Result.isFailure(currentStatus)
