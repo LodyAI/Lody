@@ -2,7 +2,8 @@
  * still awaits cancellation, and cancellation failure still releases the reader. */
 export async function readBoundedBody(
   body: ReadableStream<Uint8Array>,
-  maxBytes: number
+  maxBytes: number,
+  onChunk?: (byteLength: number) => void
 ): Promise<Uint8Array | undefined> {
   const reader = body.getReader();
   const chunks: Uint8Array[] = [];
@@ -15,6 +16,7 @@ export async function readBoundedBody(
         complete = true;
         break;
       }
+      if (part.value.byteLength > 0) onChunk?.(part.value.byteLength);
       size += part.value.byteLength;
       if (size > maxBytes) return undefined;
       chunks.push(new Uint8Array(part.value));

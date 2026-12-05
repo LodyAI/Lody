@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { Effect, Result } from 'effect';
+import { Deferred, Effect, Exit, Fiber, Result } from 'effect';
 import { describe, expect, it } from 'vitest';
 import { StreamsClient } from '@loro-dev/streams-client';
 import { e2eeSnapshotChunkPath, e2eeSnapshotManifestPath } from '@lody/cloud-api';
@@ -387,10 +387,11 @@ describe('checkpoint join through the Lab host (specs/e2ee/snapshot-join.md)', (
             };
             const indexedRead = yield* Effect.gen(function* () {
               const src = yield* LedgerJoinSource;
-              yield* src.readRecords(0, 1);
+              const first = yield* src.readRecords(0, 1);
+              const repeated = yield* src.readRecords(0, 1);
               const beforeSecond = controlOffsets.length;
               const page = yield* src.readRecords(129, 1);
-              return { page, secondOffsets: controlOffsets.slice(beforeSecond) };
+              return { first, repeated, page, secondOffsets: controlOffsets.slice(beforeSecond) };
             }).pipe(
               Effect.provide(
                 labJoinSource({
@@ -400,6 +401,13 @@ describe('checkpoint join through the Lab host (specs/e2ee/snapshot-join.md)', (
                 })
               )
             );
+            const expectedTipHead = hashRecordBytes(records[records.length - 1]!);
+            expect(indexedRead.first.tip.length).toBe(records.length);
+            expect(indexedRead.first.tip.head.equals(expectedTipHead)).toBe(true);
+            expect(indexedRead.repeated.tip.length).toBe(records.length);
+            expect(indexedRead.repeated.tip.head.equals(expectedTipHead)).toBe(true);
+            expect(indexedRead.page.tip.length).toBe(records.length);
+            expect(indexedRead.page.tip.head.equals(expectedTipHead)).toBe(true);
             expect(indexedRead.page.records.length).toBe(1);
             expect(indexedRead.secondOffsets.length).toBeGreaterThan(0);
             expect(indexedRead.secondOffsets[0]).not.toBe('-1');
@@ -410,9 +418,9 @@ describe('checkpoint join through the Lab host (specs/e2ee/snapshot-join.md)', (
               joinerAuth.fetch,
               e2eeSnapshotChunkPath(workspace, stateDigest, 0)
             );
+            const digest = ok(Bytes.stateDigest(Buffer.from(stateDigest, 'hex')));
             const retryBudgetOutcome = yield* Effect.gen(function* () {
               const src = yield* LedgerJoinSource;
-              const digest = ok(Bytes.stateDigest(Buffer.from(stateDigest, 'hex')));
               const first = yield* Effect.result(src.readSnapshot(digest, chunk0.body.length));
               const second = yield* Effect.result(src.readSnapshot(digest, chunk0.body.length));
               return { first, second };
@@ -431,6 +439,89 @@ describe('checkpoint join through the Lab host (specs/e2ee/snapshot-join.md)', (
             expect(refusalOf(retryBudgetOutcome.second)).toEqual(
               expect.objectContaining({ code: 'oversize' })
             );
+
+            let chunkFetchAttempts = 0;
+            const midStreamDisconnect: typeof globalThis.fetch = async (input, init) => {
+              const url = new Request(input, init).url;
+              if (!url.includes('/chunks/')) return joinerAuth.fetch(input, init);
+              chunkFetchAttempts++;
+              const half = Math.max(1, Math.ceil(chunk0.body.length / 2));
+              let sent = false;
+              const body = new ReadableStream<Uint8Array>({
+                pull(controller) {
+                  if (!sent) {
+                    sent = true;
+                    controller.enqueue(chunk0.body.subarray(0, half));
+                    return;
+                  }
+                  controller.error(new Error('stream-reset'));
+                },
+              });
+              return new Response(body, {
+                status: 200,
+                headers: { 'content-length': String(chunk0.body.length) },
+              });
+            };
+            const midStreamOutcome = yield* Effect.gen(function* () {
+              const src = yield* LedgerJoinSource;
+              const first = yield* Effect.result(src.readSnapshot(digest, chunk0.body.length));
+              const second = yield* Effect.result(src.readSnapshot(digest, chunk0.body.length));
+              return { first, second };
+            }).pipe(
+              Effect.provide(
+                labJoinSource({
+                  baseUrl: host.baseUrl,
+                  genesis: f.anchor,
+                  fetch: midStreamDisconnect,
+                })
+              )
+            );
+            expect(Result.isFailure(midStreamOutcome.first)).toBe(true);
+            expect(refusalOf(midStreamOutcome.second)).toEqual(
+              expect.objectContaining({ code: 'oversize' })
+            );
+            expect(chunkFetchAttempts).toBe(1);
+
+            let manifestFetches = 0;
+            let chunkFetches = 0;
+            const manifestEntered = yield* Deferred.make<void>();
+            const manifestRelease = yield* Deferred.make<void>();
+            const gatedFetch: typeof globalThis.fetch = async (input, init) => {
+              const url = new Request(input, init).url;
+              if (url.endsWith('/manifest')) {
+                manifestFetches++;
+                Deferred.doneUnsafe(manifestEntered, Exit.void);
+                await Effect.runPromise(Deferred.await(manifestRelease));
+              } else if (url.includes('/chunks/')) {
+                chunkFetches++;
+              }
+              return joinerAuth.fetch(input, init);
+            };
+            const coalesced = yield* Effect.gen(function* () {
+              const src = yield* LedgerJoinSource;
+              const firstFiber = yield* Effect.forkChild(
+                src.readSnapshot(digest, chunk0.body.length)
+              );
+              yield* Deferred.await(manifestEntered);
+              const secondFiber = yield* Effect.forkChild(
+                src.readSnapshot(digest, chunk0.body.length)
+              );
+              yield* Effect.yieldNow;
+              Deferred.doneUnsafe(manifestRelease, Exit.void);
+              const [a, b] = yield* Effect.all([Fiber.join(firstFiber), Fiber.join(secondFiber)]);
+              return { a, b };
+            }).pipe(
+              Effect.provide(
+                labJoinSource({
+                  baseUrl: host.baseUrl,
+                  genesis: f.anchor,
+                  fetch: gatedFetch,
+                })
+              )
+            );
+            expect(manifestFetches).toBe(1);
+            expect(chunkFetches).toBe(1);
+            expect(Buffer.from(coalesced.a).equals(Buffer.from(coalesced.b))).toBe(true);
           })
         )
       );
