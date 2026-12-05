@@ -60,7 +60,12 @@ import {
   type RepoRoomSubscription,
   type RepoWatchHandle,
 } from 'loro-repo';
-import { isNativeSessionDocId } from '@lody/shared/native-workspace-meta-ipc';
+import {
+  isNativeDocId,
+  isNativeReplicaDocId,
+  isNativeSessionDocId,
+  isNativeTodayDocId,
+} from '@lody/shared/native-workspace-meta-ipc';
 import { createNativeRemoteSessionStore } from './native-remote-session-store';
 import {
   createRendererNativeDocs,
@@ -677,6 +682,13 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   if (!nativeMeta && protectedContent && getIpcServices()?.nativeWorkspaceMeta)
     markLegacyReplicaUse(cacheIdentity.repoDbName);
   const nativeFlockDocs = nativeMeta ? createRendererNativeFlockDocs(deps.workspaceId) : null;
+  const nativeOwnsToday =
+    nativeMeta !== null &&
+    (await getIpcServices()?.nativeWorkspaceMeta?.ownsTodayPages({
+      workspaceId: deps.workspaceId,
+    })) === true;
+  const ownsNativeDoc = (docId: string) =>
+    isNativeDocId(docId) && (nativeOwnsToday || !isNativeTodayDocId(docId));
   const repo =
     nativeMeta && nativeFlockDocs
       ? await LoroRepo.createWithExternalMetadata(
@@ -686,7 +698,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
             externalDocs: createRendererNativeDocs(
               deps.workspaceId,
               repoStorage,
-              cacheIdentity.repoDbName
+              cacheIdentity.repoDbName,
+              ownsNativeDoc
             ),
           },
           nativeMeta
@@ -756,6 +769,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       storage: repoStorage,
       docCursors: remoteCursorStore,
       meta: nativeMeta,
+      isReplicaDoc: (docId) => isNativeReplicaDocId(docId) && ownsNativeDoc(docId),
       signal: legacyBacklogReplay.signal,
       // Warn level so main's log keeps every round: it runs only on the native engine.
       onRound: (replay) =>

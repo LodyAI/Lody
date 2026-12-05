@@ -68,6 +68,8 @@ import {
   type ShortcutPublicationPort,
 } from '../src/prompt-shortcuts';
 import { mergeShortcutHandoffRooms } from '../src/prompt-shortcuts/handoff';
+import { createTodayPageUndo, openTodayOutline } from '../src/today-outline';
+import { getTodayDocId, type TodayDate } from '../src/today-types';
 import {
   readNativeShortcutHandoff,
   recordNativeShortcutRoom,
@@ -1623,5 +1625,101 @@ describe('natively owned Prompt Shortcuts', () => {
     expect(await readNativeShortcutHandoff(dir, ns, 'member')).not.toBeNull();
     expect(await removeNativeShortcutHandoff(dir, ns, 'member', handoff!.digest)).toBe(true);
     expect(await readNativeShortcutHandoff(dir, ns, 'member')).toBeNull();
+  });
+});
+
+describe('natively owned Today pages', () => {
+  const pageId = getTodayDocId('local:member', '2026-12-05' as TodayDate);
+  /** One device's renderer: a replica through the engine, with the editor's outline and undo. */
+  const open = async (client: RepoClient) => {
+    const repo = await LoroRepo.create({ externalDocs: createNativeDocs(client, ns, isNativeDocId) });
+    cleanups.push(() => repo.destroy());
+    const { doc } = await repo.openPersistedDoc(pageId);
+    const outline = openTodayOutline(doc);
+    const undo = createTodayPageUndo(doc, { setTimer: () => () => {} });
+    cleanups.push(async () => {
+      undo.dispose();
+      outline.dispose();
+    });
+    const texts = () => outline.getAllNodes().map((node) => node.text);
+    const type = (index: number, at: number, value: string) => {
+      const node = outline.getAllNodes()[index]!;
+      undo.editText(outline.getText(node.id)!, (text) => text.insert(at, value));
+      undo.endGroup();
+    };
+    return { repo, doc, outline, undo, texts, type, save: () => repo.persistDocNow(pageId, doc) };
+  };
+  const until = async (check: () => boolean) => {
+    while (!check()) await new Promise((resolve) => setImmediate(resolve));
+  };
+
+  it('undoes only this device’s edits while another device edits the same page', async () => {
+    const { dataDir, connection } = await setup();
+    const a = await open(connection.client);
+    a.undo.structural(() => a.outline.insertFirst('plan'));
+    await a.save();
+    const b = await open(await peer(dataDir));
+    await until(() => b.texts()[0] === 'plan');
+
+    a.type(0, 4, ' A');
+    b.type(0, 0, 'B ');
+    await Promise.all([a.save(), b.save()]);
+    await until(() => a.texts()[0] === 'B plan A' && b.texts()[0] === 'B plan A');
+
+    expect(a.undo.undo()).toBe(true);
+    expect(a.texts()[0]).toBe('B plan');
+    await a.save();
+    await until(() => b.texts()[0] === 'B plan');
+    expect(a.undo.redo()).toBe(true);
+    expect(a.texts()[0]).toBe('B plan A');
+    await a.save();
+    await until(() => b.texts()[0] === 'B plan A');
+    // The peer's edit is not in this device's history.
+    expect(b.undo.undo()).toBe(true);
+    expect(b.texts()[0]).toBe('plan A');
+  });
+
+  it('merges concurrent edits of one line from two devices', async () => {
+    const { dataDir, connection } = await setup();
+    const a = await open(connection.client);
+    a.undo.structural(() => a.outline.insertFirst('base'));
+    await a.save();
+    const b = await open(await peer(dataDir));
+    await until(() => b.texts()[0] === 'base');
+    a.type(0, 0, 'a-');
+    b.type(0, 4, '-b');
+    a.undo.structural(() => a.outline.split(a.outline.getAllNodes()[0]!.id, 6));
+    await Promise.all([a.save(), b.save()]);
+    await until(() => JSON.stringify(a.doc.toJSON()) === JSON.stringify(b.doc.toJSON()));
+    expect(a.texts().join('|')).toContain('a-base');
+    expect(a.texts().join('')).toContain('-b');
+  });
+
+  it('keeps an edit made while the host is down and commits it once the host is back', async () => {
+    const { dataDir, connection } = await setup();
+    const a = await open(connection.client);
+    a.undo.structural(() => a.outline.insertFirst('online'));
+    await a.save();
+    const reconnected = new Promise<void>((resolve) => {
+      const stop = connection.client.onConnectionStateChange((state) => {
+        if (state === 'connected') {
+          stop();
+          resolve();
+        }
+      });
+    });
+    await killHost(dataDir, 'SIGKILL');
+    a.type(0, 6, ' offline');
+    await expect(a.save()).rejects.toThrow();
+    expect(a.texts()[0]).toBe('online offline');
+    await reconnected;
+    await a.repo.flush();
+    const stored = LoroDoc.fromSnapshot(
+      (await connection.client.exportLoroRaw(ns, { kind: 'loro_doc', id: pageId })).bytes
+    );
+    // A JS client (Web, mobile) reads the engine's bytes as the same page.
+    expect(openTodayOutline(stored).getAllNodes()[0]?.text).toBe('online offline');
+    const b = await open(await peer(dataDir));
+    expect(b.texts()).toEqual(['online offline']);
   });
 });
