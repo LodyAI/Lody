@@ -26,7 +26,13 @@ migration or write-back failures with whole minutes since the latest ones, the
 host's hardening records, and for the reported workspace the live transport
 requested and each remote's outbox counts, blocked rooms, open failures and
 last-error class (`classifyRemoteError`: `tls_untrusted`, `network`, `auth`,
-`server` or `other`, from the engine's text, which stays on the device). It
+`server` or `other`, from the engine's text, which stays on the device). With
+the engine's `diagnostics` capability it adds, from `getDiagnostics` matched to
+each remote by its id (which is not sent), live rooms per transport,
+WebSocket-to-SSE fallbacks and reconnects, whole minutes since the last pull and
+push (null when none since the engine started), and the workspace's open
+failures by reason; without the capability, or if the call fails, those fields
+are left out and the rest of the report is unchanged. It
 holds counts, minutes, states and short codes only; never add IDs, absolute
 times, key material, plaintext, tokens, URLs or the engine's free-text errors.
 An encrypted workspace's desktop report attaches desktop main's copy alone,
@@ -58,26 +64,32 @@ flowchart LR
   calls `ensureEngineHost`, closes its own client and exits when the engine idles out
   sixty seconds after the last connection closes. A second launch loses `files.lock`
   and exits.
-  Before anything else, it closes the descriptors it inherited and calls the
-  engine's `hardenHostProcess`. That sets a zero core-file limit, and on Linux it
-  also makes the process undumpable, so a crash leaves no core file holding keys.
-  The result, with no key material, is appended to `host.log` in the data
-  directory; the launch ignores the host's stdio.
-  The host is started by `startDetachedProcessLegacy`, which gives it none of
-  the launcher's descriptors or handles. Otherwise the long-lived host would keep
-  whatever started Lody (a test runner, a script, an IDE) waiting for
-  end-of-file until it idles out. Electron main leaves what it inherited
-  without close-on-exec, and the host cannot tell those from its runtime's own.
-  On Linux and macOS the launch maps every descriptor slot from 3 up to the
-  launcher's highest open one to /dev/null. On Windows libuv starts every child
-  with handle inheritance on, so the host is started through PowerShell's
-  `Start-Process` (ShellExecuteEx), which passes no handles; PowerShell exits
-  once the host has started.
+  Before anything else, it calls the engine's `hardenHostProcess`. That sets a
+  zero core-file limit, and on Linux it also makes the process undumpable, so a
+  crash leaves no core file holding keys. The result, with no key material, is
+  appended to `host.log` in the data directory.
+  The host is started by the engine's `spawnDetachedHost`, which gives it none of
+  the launcher's descriptors or handles, only stdio on the null device. Otherwise
+  the long-lived host would keep whatever started Lody (a test runner, a script,
+  an IDE) waiting for end-of-file until it idles out: Electron main leaves what it
+  inherited without close-on-exec, and on Windows libuv would start the host with
+  handle inheritance on. On POSIX the host gets its own session and no descriptor
+  above stderr; on Windows `CreateProcessW` passes it only the null device, with
+  no console, in a new process group. The daemon loads the engine package itself;
+  desktop main, whose bundle does not ship it, loads the embedded CLI's copy from
+  the CLI entry (`bundledNativeRepoHostLauncher`).
 - **Connection.** [`connectNativeRepo`](../../packages/shared/src/node/native-repo.ts)
-  is process-wide and memoized per data directory. If no endpoint answers, it launches
-  the host (the daemon with its own Node, desktop main with the embedded CLI runtime)
-  and waits for publication. Its reconnect factory never gives up: after a host crash,
-  whichever process reconnects first relaunches the host. Neither side ever stops the
+  is process-wide and memoized per data directory. If nothing holds `files.lock` (or
+  only a dead host's `engine.json` remains), it launches the host once (the daemon
+  with its own Node, desktop main with the embedded CLI runtime) and waits up to ten
+  seconds for publication. A holder that is still starting or stopping
+  (`EngineNotServingError`) is waited for, never joined by a second launch: the
+  engine bounds both phases (30 s each), and the host runs with `exitOnStall`, so
+  one past its limit records `engine.stalled.json` and exits, releasing the lock.
+  A stalled holder is counted (`hostStall`) and the attempt fails; the next one
+  launches. Only an earlier build's host gets a longer bounded wait, for this
+  build's host to take it over. Its reconnect factory never gives up: after a host
+  crash, whichever process reconnects first relaunches the host. Neither side ever stops the
   host, so one side quitting does not affect the other.
 - **Renderer.** A window never sees the engine. Main admits only the local
   platform's single workspace and exposes `available/open/release/commit/importLegacy`

@@ -2,7 +2,7 @@ import { appendFile, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { RemoteStatus, RepoClient } from '@loro-dev/loro-repo-client';
+import type { NamespaceDiagnostics, RemoteStatus, RepoClient } from '@loro-dev/loro-repo-client';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   classifyRemoteError,
@@ -88,6 +88,15 @@ describe('native engine diagnostics', () => {
       blockedRooms: [blocked('open', 3), blocked('seal', 0)],
       lastError: `401 Bearer ${TOKEN} at ${PATH}`,
     };
+    /** What the engine counts for that remote, and for one this report does not list. */
+    const activity = (remoteId: string, lastPullAtMs: number | null) => ({
+      remoteId,
+      liveRooms: { websocket: 1, sse: 4, longPoll: 2 },
+      websocketFallbacks: 3,
+      websocketReconnects: 5,
+      lastPullAtMs,
+      lastPushAtMs: null,
+    });
     const reporting = new Proxy(client, {
       get: (target, property, receiver) =>
         property === 'getRemoteStatus'
@@ -95,7 +104,25 @@ describe('native engine diagnostics', () => {
               ...(await target.getRemoteStatus(namespace)),
               ...(namespace === ns ? [remote] : []),
             ]
-          : Reflect.get(target, property, receiver),
+          : property === 'getDiagnostics'
+            ? async (namespace: string): Promise<NamespaceDiagnostics> => {
+                const engine = await target.getDiagnostics(namespace);
+                return {
+                  ...engine,
+                  remotes: [
+                    ...engine.remotes,
+                    activity(remote.remoteId, now - 3 * 60_000),
+                    activity(`wss://${KEY}.example/${TOKEN}`, now),
+                  ],
+                  openFailures: {
+                    ...engine.openFailures,
+                    decryptFailed: 6,
+                    missingKey: 2,
+                    [`future-${PLAINTEXT}`]: 9,
+                  } as NamespaceDiagnostics['openFailures'],
+                };
+              }
+            : Reflect.get(target, property, receiver),
     }) as RepoClient;
 
     const diagnostics = await collectNativeEngineDiagnostics({
@@ -143,10 +170,23 @@ describe('native engine diagnostics', () => {
             blockedSeal: 1,
             openFailures: 3,
             lastErrorClass: 'auth',
+            liveRooms: { websocket: 1, sse: 4, longPoll: 2 },
+            websocketFallbacks: 3,
+            websocketReconnects: 5,
+            lastPullMinutesAgo: 3,
+            lastPushMinutesAgo: null,
           },
         ],
+        openFailures: {
+          decryptFailed: 6,
+          badSignature: 0,
+          unadmittedWriter: 0,
+          missingKey: 2,
+          noProvider: 0,
+        },
       },
     });
+    expect(diagnostics.workspace.remotes).toHaveLength(1);
     expect(report).not.toContain('Bearer');
     expect(diagnostics.hostLog.at(-1)).toEqual({
       minutesAgo: 30,
@@ -160,10 +200,70 @@ describe('native engine diagnostics', () => {
     });
   });
 
+  it('still reports remotes when the engine cannot say what its sync has done', async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), 'lody-native-diag-'));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+    const remote: RemoteStatus = {
+      namespace: 'ws-diagnostics',
+      remoteId: 'cloud',
+      health: 'current',
+      pendingOutbox: 1,
+      unsealedOutbox: 0,
+      sealedOutbox: 1,
+      blockedRooms: [],
+    };
+    const engine = (capabilities: string[], getDiagnostics: () => Promise<never>) =>
+      ({
+        connectionState: 'connected',
+        engineInfo: async () => ({
+          protocolVersion: 2,
+          version: '0.2.0',
+          build: 'b',
+          capabilities,
+        }),
+        getRemoteStatus: async () => [remote],
+        getDiagnostics,
+      }) as unknown as RepoClient;
+    recordNativeNamespace('ws-diagnostics', 'engine-default');
+    for (const client of [
+      engine(['doc_list_fields'], () => {
+        throw new Error('an engine without the capability is never asked');
+      }),
+      engine(['diagnostics'], () => Promise.reject(new Error('get_diagnostics failed'))),
+    ]) {
+      const diagnostics = await collectNativeEngineDiagnostics({
+        switch: { workspaceMeta: true, encrypted: true, source: 'environment' },
+        dataDir,
+        workspaceId: 'ws-diagnostics',
+        client,
+      });
+      expect(diagnostics.workspace).toEqual({
+        attached: true,
+        liveTransport: 'engine-default',
+        remotes: [
+          {
+            health: 'current',
+            pendingOutbox: 1,
+            unsealedOutbox: 0,
+            sealedOutbox: 1,
+            blockedRooms: 0,
+            blockedOpen: 0,
+            blockedSeal: 0,
+            openFailures: 0,
+          },
+        ],
+      });
+    }
+  });
+
   it("names the class of a remote's last error, never its text", () => {
     const cases: Array<[string, string]> = [
       [
         'network error: error sending request for url (https://gw.test/ds/b/s/bootstrap): client error (Connect): invalid peer certificate: UnknownIssuer',
+        'tls_untrusted',
+      ],
+      [
+        'error sending request for url (https://gw.test/ds/b/ws%3Ameta/bootstrap): client error (Connect): invalid peer certificate: UnknownIssuer',
         'tls_untrusted',
       ],
       [

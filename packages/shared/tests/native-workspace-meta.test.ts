@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -49,12 +49,19 @@ import {
   type LegacyFlockBundle,
 } from '../src/node/native-repo';
 import { createNativeWorkspaceMeta } from '../src/node/native-workspace-meta';
+import {
+  collectNativeEngineDiagnostics,
+  resetNativeDiagnosticsForTest,
+} from '../src/node/native-diagnostics';
 import { ScheduleRepository, type ScheduleRepositoryPort } from '../src/schedule-repository';
 import { isNativeDocId } from '../src/native-workspace-meta-ipc';
 
 const hostScript = fileURLToPath(new URL('./fixtures/native-repo-host.mjs', import.meta.url));
 const earlierHostScript = fileURLToPath(
   new URL('./fixtures/native-repo-host-earlier.mjs', import.meta.url)
+);
+const launcherScript = fileURLToPath(
+  new URL('./fixtures/native-repo-launcher.mjs', import.meta.url)
 );
 const launcher = () => ({ command: process.execPath, args: [hostScript] });
 const ns = 'ws-native-meta';
@@ -199,6 +206,116 @@ describe('native Workspace Meta', () => {
       const limits = await readFile(`/proc/${pid}/limits`, 'utf8');
       expect(limits).toMatch(/^Max core file size\s+0\s+0\s/m);
     }
+  });
+
+  /**
+   * Whatever waits on a pipe to the launcher (Playwright on Electron, a script)
+   * must not wait on the host too. bash duplicates the pipe to descriptor 50,
+   * which Node leaves without close-on-exec, as Electron main leaves the
+   * descriptors it inherited; end-of-file arrives only once no process holds it.
+   */
+  it.skipIf(process.platform === 'win32')(
+    "the host keeps none of its launcher's descriptors",
+    async () => {
+      const dataDir = await mkdtemp(join(tmpdir(), 'lody-native-detached-'));
+      cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+      cleanups.push(() => killHost(dataDir, 'SIGTERM'));
+      const launching = startProcessLegacy({
+        command: 'bash',
+        args: ['-c', 'exec 50>&1; exec "$0" "$1" "$2"', process.execPath, launcherScript, dataDir],
+        options: { stdio: ['ignore', 'pipe', 'ignore'] },
+      });
+      let output = '';
+      for await (const chunk of launching.child.stdout!) output += String(chunk);
+      expect(output.trim()).toBe('connected');
+      expect(alive(await hostPid(dataDir))).toBe(true);
+    },
+    30_000
+  );
+
+  describe('while files.lock is held without engine.json', () => {
+    /** What a host records while it holds `files.lock` starting; `pid` must be alive. */
+    const holding = (dataDir: string, stalled: boolean) =>
+      writeFile(
+        join(dataDir, 'engine.state.json'),
+        JSON.stringify({
+          phase: 'starting',
+          pid: process.pid,
+          since_ms: Date.now(),
+          limit_ms: 30_000,
+          step: 'open_storage',
+          stalled,
+        })
+      );
+    const events = async (dataDir: string) =>
+      (
+        await collectNativeEngineDiagnostics({
+          switch: { workspaceMeta: true, encrypted: false, source: 'environment' },
+          dataDir,
+          workspaceId: ns,
+        })
+      ).events;
+    const emptyDir = async () => {
+      resetNativeDiagnosticsForTest();
+      const dataDir = await mkdtemp(join(tmpdir(), 'lody-native-holder-'));
+      cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+      return dataDir;
+    };
+
+    it('waits for a starting holder without launching a second host', async () => {
+      const dataDir = await emptyDir();
+      cleanups.push(() => killHost(dataDir, 'SIGTERM'));
+      await holding(dataDir, false);
+      let launches = 0;
+      const counting = () => {
+        launches += 1;
+        return launcher();
+      };
+      let waiting!: () => void;
+      const waited = new Promise<void>((resolve) => (waiting = resolve));
+      let finish!: () => void;
+      const finished = new Promise<void>((resolve) => (finish = resolve));
+      const connecting = connectNativeRepo({
+        launcher: counting,
+        dataDir,
+        wait: async () => {
+          waiting();
+          await finished;
+          await new Promise((resolve) => setImmediate(resolve));
+        },
+      });
+      await waited;
+      expect(launches).toBe(0);
+      /** The holder finishes starting: a host this test starts itself. */
+      startProcessLegacy({
+        command: process.execPath,
+        args: [hostScript, dataDir],
+        options: { stdio: 'ignore' },
+      }).child.once('error', () => {});
+      finish();
+      const connection = await connecting;
+      cleanups.push(() => connection.close());
+    });
+
+    it('records a stalled holder and leaves the next attempt to the caller', async () => {
+      const dataDir = await emptyDir();
+      await holding(dataDir, true);
+      await expect(connectNativeRepo({ launcher, dataDir })).rejects.toMatchObject({
+        code: 'ENGINE_STARTING',
+        stalled: true,
+      });
+      const recorded = await events(dataDir);
+      expect(recorded.hostStall).toMatchObject({ count: 1 });
+      expect(recorded.hostLaunch).toBeUndefined();
+    });
+
+    it('launches one host when nothing holds the lock and waits while it starts', async () => {
+      const dataDir = await emptyDir();
+      cleanups.push(() => killHost(dataDir, 'SIGTERM'));
+      const connection = await connectNativeRepo({ launcher, dataDir });
+      cleanups.push(() => connection.close());
+      expect((await events(dataDir)).hostLaunch).toMatchObject({ count: 1 });
+    });
   });
 
   it('shares one host between processes; one side closing leaves the other working', async () => {
