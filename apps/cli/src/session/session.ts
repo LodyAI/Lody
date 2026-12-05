@@ -753,8 +753,6 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
               if (this.status === 'stopping' || this.status === 'terminated') return;
               client.handleUnexpectedProcessExit(code, signal);
             };
-            // Let buffered stdout frames drain to the ACP reader before closing the wire;
-            // bound the wait so a grandchild holding stdout open still disconnects promptly.
             const stdout = agentProcess.stdout;
             if (stdout && !stdout.readableEnded && !stdout.destroyed) {
               let settled = false;
