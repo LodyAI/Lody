@@ -30,14 +30,34 @@ history; global freshness still depends on the log not hiding records.
 _Requires `WorkspaceScope`, `LedgerFeedStore`. Options: origin, expected
 checkpoint, budget._
 
-The local verified copy of the ledger. The origin is either the genesis record
-or an endorsed snapshot whose `trust` is supplied again on every open. Opening
+The local verified copy of the ledger. The origin is the genesis record, a
+checkpoint join (see below), or an endorsed snapshot whose `trust` is supplied
+again on every open. Opening
 re-verifies every stored byte up to the independently supplied `expected`
 checkpoint. `accept(page, checkpoint)` verifies a `LedgerFeedSource` page,
 rejecting duplicate, older or rewound pages, and appends it atomically. The
 in-memory view changes only after the write commits. Budgets fail closed and
 never delete committed history. `LedgerFeed.viewSource` turns the feed into a
 `LedgerViewSource`.
+
+## Checkpoint joins
+
+_`joinFromAnchor` and `rejoinFromAnchor` require `LedgerJoinSource`._
+
+A new device joins from an anchor its entry path authenticated outside the server
+([checkpoint joins](../../../specs/e2ee/snapshot-join.md)): `genesis`, a
+`checkpoint` (position `129·k` and record hash), an account-pairing `admission`
+record hash (walked back to the nearest checkpoint with `resolveAdmissionAnchor`,
+located by an untrusted position hint), or an email invitation's `first-use`
+(the server's latest checkpoint under the 32 MiB first-use budget). A checkpoint's
+snapshot is read by its `stateDigest` under `B = (p + 1) * 4,096 B` and checked
+by `verifyCheckpointJoin`, which then verifies the checkpoint record itself on top
+of the restored state; positions before the anchor are trusted only through
+`authenticateBackwardChain`. The returned `origin` starts the device's
+`LedgerFeed`, which catches up in pages from its offset. The view keeps its join
+anchor (`joinAnchorOf`); after a local storage format change `rejoinFromAnchor`
+rebuilds from it instead of from genesis. Recovery device R still replays from
+genesis.
 
 ## LedgerSubmission
 
