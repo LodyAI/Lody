@@ -736,8 +736,8 @@ def main() -> None:
     # Scenario A: 64 active cloud machines (64 active, 64 lifetime) -> in-place rekey succeeds, 65th initial fails
     st_64 = LedgerState()
     st_64.genesis = state.genesis
-    st_64.position = 128
-    st_64.head = seed_for("quota64-head-128")
+    st_64.position = 130
+    st_64.head = seed_for("quota64-head-130")
     st_64.capabilities = [1, 2]
     st_64.memberships[mem_owner] = MembershipState(mem_owner, user_owner, 1)
     st_64.add_device(owner, mem_owner, 0)
@@ -769,8 +769,8 @@ def main() -> None:
     # Scenario B: 512 lifetime cloud machines (1 active, 511 retired) -> both initial AND rekey fail
     st_512 = LedgerState()
     st_512.genesis = state.genesis
-    st_512.position = 515
-    st_512.head = seed_for("quota512-head-515")
+    st_512.position = 517
+    st_512.head = seed_for("quota512-head-517")
     st_512.capabilities = [1, 2]
     st_512.memberships[mem_owner] = MembershipState(mem_owner, user_owner, 1)
     st_512.add_device(owner, mem_owner, 0)
@@ -1000,10 +1000,10 @@ def main() -> None:
     output = {
         "source": (
             "Independent Python reference for specs/e2ee/formats-v1.md cloud-machine registry "
-            "(PR #3859 feat/e2ee-cloud-machines-v1-base @ 64d3fef97) using cryptography==51.0.1, "
+            "(main after PR #3859) using cryptography==51.0.1, "
             "dilithium-py==1.5.1, kyber-py==1.2.0, and pynacl==1.6.2."
         ),
-        "specRevision": "feat/e2ee-cloud-machines-v1-base@64d3fef97",
+        "specRevision": "main",
         "identities": {
             "ownerDeviceId": owner.device_id.hex(),
             "bobDeviceId": bob.device_id.hex(),
