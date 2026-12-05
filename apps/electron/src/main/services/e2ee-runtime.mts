@@ -64,6 +64,7 @@ import {
   verifyLedgerEffect,
   extendLedgerEffect,
   signExecutionIntent,
+  signForkClaimResolution,
   signWriterPrefix,
   type RetainedLedgerState
 } from '@lody/e2ee-core/protocol'
@@ -383,6 +384,14 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           recipient: string,
           mailbox: (signal: AbortSignal) => KeyMailbox['Service']
         ) => Effect.Effect<{ id: string; frameHex: string } | null, unknown>
+        signForkClaimResolution: (input: {
+          readonly targetMachineDeviceIdHex: string
+          readonly conflictSignerDeviceIdHex: string
+          readonly conflictPosition: number
+          readonly localHeadHex: string
+          readonly claimedHeadHex: string
+          readonly requestIdHex?: string
+        }) => Effect.Effect<{ readonly envelopeHex: string }, unknown>
         keyDeliveryTarget: (device: string) => Effect.Effect<boolean, unknown>
         accountAdmissionInstallable: (record: Uint8Array) => Effect.Effect<boolean, unknown>
         accountAdmissionOriginal: (row: {
@@ -2119,6 +2128,47 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             }),
           keyRound,
           prepareKeyDelivery,
+          signForkClaimResolution: (input: {
+            readonly targetMachineDeviceIdHex: string
+            readonly conflictSignerDeviceIdHex: string
+            readonly conflictPosition: number
+            readonly localHeadHex: string
+            readonly claimedHeadHex: string
+            readonly requestIdHex?: string
+          }) =>
+            Effect.gen(function* () {
+              const targetMachineDeviceId = yield* Effect.fromResult(
+                Bytes.deviceId(unhex(input.targetMachineDeviceIdHex))
+              )
+              const conflictSignerDeviceId = yield* Effect.fromResult(
+                Bytes.deviceId(unhex(input.conflictSignerDeviceIdHex))
+              )
+              const localHead = yield* Effect.fromResult(
+                Bytes.recordHash(unhex(input.localHeadHex))
+              )
+              const claimedHead = yield* Effect.fromResult(
+                Bytes.recordHash(unhex(input.claimedHeadHex))
+              )
+              const requestId = yield* Effect.fromResult(
+                Bytes.requestId(
+                  input.requestIdHex
+                    ? unhex(input.requestIdHex)
+                    : crypto.getRandomValues(new Uint8Array(16))
+                )
+              )
+              const envelope = yield* signForkClaimResolution({
+                workspaceId,
+                genesis,
+                targetMachineDeviceId,
+                conflictSignerDeviceId,
+                conflictPosition: input.conflictPosition,
+                localHead,
+                claimedHead,
+                requestId,
+                signer: device.ledgerSigner
+              })
+              return { envelopeHex: hex(envelope) }
+            }),
           stop,
           isClosing: () => closing,
           close: closeEntry,
@@ -2630,6 +2680,59 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
         input: import('@lody/shared/e2ee-rpc').E2eeFeatureInput
       ) =>
         run(Effect.flatMap(openWorkspace(workspaceId), (entry) => entry.rpc.prepareFeature(input))),
+      signForkClaimResolution: (
+        workspaceId: string,
+        input: {
+          readonly targetMachineDeviceIdHex: string
+          readonly conflictSignerDeviceIdHex: string
+          readonly conflictPosition: number
+          readonly localHeadHex: string
+          readonly claimedHeadHex: string
+          readonly requestIdHex?: string
+        }
+      ) =>
+        run(
+          Effect.flatMap(openWorkspace(workspaceId), (entry) =>
+            entry.signForkClaimResolution(input)
+          )
+        ),
+      prepareForkClaimResolutionRpc: (
+        workspaceId: string,
+        input: {
+          readonly targetMachineId: string
+          readonly targetMachineDeviceIdHex: string
+          readonly conflictSignerDeviceIdHex: string
+          readonly conflictPosition: number
+          readonly localHeadHex: string
+          readonly claimedHeadHex: string
+          readonly requestIdHex?: string
+          readonly timeoutMs?: number
+        }
+      ) =>
+        run(
+          Effect.flatMap(openWorkspace(workspaceId), (entry) =>
+            Effect.gen(function* () {
+              const requestIdHex =
+                input.requestIdHex ?? hex(crypto.getRandomValues(new Uint8Array(16)))
+              const { envelopeHex } = yield* entry.signForkClaimResolution({
+                ...input,
+                requestIdHex
+              })
+              const featureInput: import('@lody/shared/e2ee-rpc').E2eeFeatureInput = {
+                requestId: requestIdHex,
+                request: {
+                  workspaceId,
+                  machineId: input.targetMachineId,
+                  method: 'machine/resolve-fork-claim',
+                  params: { envelopeHex },
+                  ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {})
+                }
+              }
+              const prepared = yield* entry.rpc.prepareFeature(featureInput)
+              return { prepared, input: featureInput, envelopeHex }
+            })
+          )
+        ),
       acceptFeatureRpcResponse: (
         workspaceId: string,
         input: import('@lody/shared/e2ee-rpc').E2eeFeatureInput,

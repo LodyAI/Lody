@@ -614,6 +614,14 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
     params: z.object({ requestId: z.string().trim().min(1) }).strict(),
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('machine/resolve-fork-claim'),
+    params: z
+      .object({
+        envelopeHex: z.string().regex(/^(?:[0-9a-f]{2})+$/),
+      })
+      .strict(),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('machine/acp-binary-status'),
     params: z.object({ agentType: z.string().trim().min(1) }).strict(),
   }).strict(),
@@ -1153,6 +1161,14 @@ export const LocalMachineRpcResultSchema = z.union([
   MachineAcpBinaryInstallResponseSchema,
   MachineProviderRateLimitsRefreshResponseSchema,
   SessionWithdrawInputResponseSchema,
+  z
+    .object({
+      type: z.literal('machine/resolve-fork-claim'),
+      outcome: z.enum(['resolved', 'already-resolved', 'not-found']),
+      pendingOwnerConflicts: z.number().int().nonnegative(),
+      resumed: z.boolean(),
+    })
+    .strict(),
 ]);
 export type SorbetCredentialsListRequest = Extract<
   LocalMachineRpcRequest,

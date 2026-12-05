@@ -9803,6 +9803,9 @@ export class MessageHandler {
           inputConfig,
         });
       }
+      case 'machine/resolve-fork-claim': {
+        throw new Error('machine/resolve-fork-claim requires an encrypted workspace RPC channel');
+      }
       default: {
         const exhaustive: never = request;
         throw new Error(`Unsupported local Machine RPC method: ${String(exhaustive)}`);

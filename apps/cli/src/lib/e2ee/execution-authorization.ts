@@ -6,7 +6,6 @@ import {
   decodeForkClaimResolution,
   deviceByTransportKey,
   deviceIdHex,
-  historicalDeviceIdentity,
   verifyForkClaimResolution,
 } from '@lody/e2ee-core/protocol';
 import { Cause, Clock, Context, Effect, Fiber, Result } from 'effect';
@@ -53,8 +52,19 @@ export type ExecutionAuthorization =
 
 export type LedgerClaimCheckResult =
   | { readonly status: 'match' }
-  | { readonly status: 'unknown'; readonly reason: 'behind' | 'before-anchor' }
+  | {
+      readonly status: 'unknown';
+      readonly reason: 'behind' | 'before-anchor' | 'pending-verification';
+    }
   | { readonly status: 'conflict'; readonly ownerMembership: boolean; readonly halted: boolean };
+
+export type PendingLedgerClaimVerification = {
+  readonly signerDeviceId: Bytes.DeviceId;
+  readonly ledgerPosition: number;
+  readonly ledgerHead: Bytes.RecordHash;
+  readonly reason: 'behind' | 'before-anchor' | 'pending-verification';
+  readonly evidence: Uint8Array;
+};
 
 export type ForkClaimResolutionOutcome =
   | {
@@ -76,6 +86,7 @@ export type ForkClaimResolutionOutcome =
     };
 
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
+const utf8Bytes = (value: string) => Buffer.from(new TextEncoder().encode(value));
 const denied = (reason: Extract<ExecutionAuthorization, { _tag: 'Denied' }>['reason']) =>
   ({ _tag: 'Denied', reason }) as const;
 const requesterSchema = z.string().regex(/^[0-9a-f]{64}$/);
@@ -114,16 +125,16 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
     /** True while a window is in use, with its wall-clock ends (display only); false once
      * access is confirmed or refused again. */
     onWindowNotice?: (active: boolean, window?: E2eeAccessWindow) => void;
-    /** Durable control store for fork-claim conflicts and owner resolutions (formats-v1 §15.1). */
     forkJournal?: () => RealtimeJournal;
-    /** Invoked when a pending owner-membership fork conflict halts execution. */
     onForkHalt?: () => void;
+    onUnknownLedgerClaim?: (claim: PendingLedgerClaimVerification) => void;
+    backfillBeforeAnchor?: (position: number) => Effect.Effect<Bytes.RecordHash | null, unknown>;
     runtime: Pick<
       Effect.Success<ReturnType<typeof makeCliE2eeRuntime>>,
       'status' | 'ingest' | 'executionLedger' | 'executionGeneration' | 'upgradeRequired'
     > &
       Partial<
-        Pick<Effect.Success<ReturnType<typeof makeCliE2eeRuntime>>, 'verifyHistoricalRecordHash'>
+        Pick<Effect.Success<ReturnType<typeof makeCliE2eeRuntime>>, 'resolveVerifiedHistoricalHash'>
       >;
   }) {
     const scope = yield* Effect.scope;
@@ -455,11 +466,131 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
         Cause.hasInterrupts(cause) ? Effect.interrupt : Effect.succeed(denied('unavailable'))
       )
     );
+    const confirmRefreshedExecutionAuthority = Effect.fnUntraced(function* (
+      view: import('@lody/e2ee-core/protocol').LedgerView,
+      signerDeviceId: Bytes.DeviceId,
+      localProjectId?: string
+    ) {
+      const state = view.inspectState();
+      const ownMachine = deviceByTransportKey(state, self);
+      if (!ownMachine || !state.members.has(hex(ownMachine.membershipId.toBytes()))) {
+        return { authorized: false as const, ownerMembership: false as const };
+      }
+      const activeSigner = state.devices.get(deviceIdHex(signerDeviceId));
+      if (
+        !activeSigner ||
+        activeSigner.kind === 'recovery' ||
+        !state.members.has(hex(activeSigner.membershipId.toBytes()))
+      ) {
+        return { authorized: false as const, ownerMembership: false as const };
+      }
+      const signerKey = Bytes.signingPublicKey(activeSigner.keyBundle.transportPublicKey);
+      if (Result.isFailure(signerKey)) {
+        return { authorized: false as const, ownerMembership: false as const };
+      }
+      const perms = contentPermissions(view, signerKey.success);
+      if (Result.isFailure(perms) || !perms.success.mayWriteDocument) {
+        return { authorized: false as const, ownerMembership: false as const };
+      }
+      if (activeSigner.membershipId.equals(ownMachine.membershipId)) {
+        return { authorized: true as const, ownerMembership: true as const };
+      }
+      if (!options.sharing) {
+        return { authorized: false as const, ownerMembership: false as const };
+      }
+      const shared = yield* options
+        .sharing(hex(activeSigner.keyBundle.transportPublicKey), localProjectId)
+        .pipe(Effect.orElseSucceed(() => ({ allowed: false })));
+      return {
+        authorized: shared.allowed,
+        ownerMembership: false as const,
+      };
+    });
+
+    const recordVerifiedConflict = Effect.fnUntraced(function* (
+      view: import('@lody/e2ee-core/protocol').LedgerView,
+      input: {
+        readonly signerDeviceId: Bytes.DeviceId;
+        readonly ledgerPosition: number;
+        readonly ledgerHead: Bytes.RecordHash;
+        readonly evidence: Uint8Array;
+        readonly localProjectId?: string;
+      },
+      localHead: Bytes.RecordHash
+    ) {
+      const authority = yield* confirmRefreshedExecutionAuthority(
+        view,
+        input.signerDeviceId,
+        input.localProjectId
+      );
+      if (!authority.authorized) {
+        return { status: 'conflict' as const, ownerMembership: false, halted: false };
+      }
+      const signerIdHex = deviceIdHex(input.signerDeviceId);
+      let halted = false;
+      if (options.forkJournal) {
+        const recorded = options.forkJournal().recordForkConflict({
+          workspaceId: options.workspaceId,
+          genesis: hex(view.genesis.toBytes()),
+          conflictSignerDeviceId: signerIdHex,
+          conflictPosition: input.ledgerPosition,
+          localHead: hex(localHead.toBytes()),
+          claimedHead: hex(input.ledgerHead.toBytes()),
+          ownerMembership: authority.ownerMembership,
+          evidence: Uint8Array.from(input.evidence),
+        });
+        halted = recorded.status === 'pending' && recorded.ownerMembership;
+        if (halted) {
+          grants.clear();
+          options.onForkHalt?.();
+        }
+      } else if (authority.ownerMembership) {
+        halted = true;
+        grants.clear();
+        options.onForkHalt?.();
+      }
+      return { status: 'conflict' as const, ownerMembership: authority.ownerMembership, halted };
+    });
+
+    const scheduleBackgroundVerification = (
+      input: {
+        readonly signerDeviceId: Bytes.DeviceId;
+        readonly ledgerPosition: number;
+        readonly ledgerHead: Bytes.RecordHash;
+        readonly evidence: Uint8Array;
+        readonly localProjectId?: string;
+      },
+      reason: 'behind' | 'before-anchor' | 'pending-verification'
+    ) => {
+      options.onUnknownLedgerClaim?.({
+        signerDeviceId: input.signerDeviceId,
+        ledgerPosition: input.ledgerPosition,
+        ledgerHead: input.ledgerHead,
+        reason,
+        evidence: Uint8Array.from(input.evidence),
+      });
+      if (closed || reason !== 'before-anchor' || !options.backfillBeforeAnchor) return;
+      const backfill = options.backfillBeforeAnchor;
+      Effect.runFork(
+        Effect.gen(function* () {
+          const backfilledHash = yield* backfill(input.ledgerPosition).pipe(
+            Effect.orElseSucceed(() => null)
+          );
+          if (closed || !backfilledHash || backfilledHash.equals(input.ledgerHead)) return;
+          const refreshed = yield* refreshOnce;
+          if (closed || !refreshed) return;
+          const view = yield* options.runtime.executionLedger();
+          yield* recordVerifiedConflict(view, input, backfilledHash);
+        }).pipe(Effect.ignore)
+      );
+    };
+
     const checkLedgerClaim = Effect.fnUntraced(function* (input: {
       readonly signerDeviceId: Bytes.DeviceId;
       readonly ledgerPosition: number;
       readonly ledgerHead: Bytes.RecordHash;
       readonly evidence: Uint8Array;
+      readonly localProjectId?: string;
     }): Effect.fn.Return<LedgerClaimCheckResult, unknown> {
       let view = yield* options.runtime.executionLedger();
       let classified = yield* Effect.fromResult(
@@ -473,55 +604,22 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
       );
       if (classified.status === 'match') return { status: 'match' };
       if (classified.status === 'unknown') {
+        scheduleBackgroundVerification(input, classified.reason);
         return { status: 'unknown', reason: classified.reason };
       }
-      const localHead = classified.localHead;
-      if (input.ledgerPosition < view.length - 1 && options.runtime.verifyHistoricalRecordHash) {
-        const verifiedHistory = yield* options.runtime
-          .verifyHistoricalRecordHash(input.ledgerPosition, localHead)
-          .pipe(Effect.orElseSucceed(() => false));
-        if (!verifiedHistory) {
-          return { status: 'conflict', ownerMembership: false, halted: false };
+      let localHead = classified.localHead;
+      if (input.ledgerPosition < view.length - 1 && options.runtime.resolveVerifiedHistoricalHash) {
+        const resolved = yield* options.runtime.resolveVerifiedHistoricalHash(input.ledgerPosition);
+        if (resolved.status !== 'verified') {
+          scheduleBackgroundVerification(input, 'pending-verification');
+          return { status: 'unknown', reason: 'pending-verification' };
         }
-      }
-      const state = view.inspectState();
-      const ownMachine = deviceByTransportKey(state, self);
-      const signerIdHex = deviceIdHex(input.signerDeviceId);
-      const activeSigner = state.devices.get(signerIdHex);
-      const historicalSigner = activeSigner
-        ? undefined
-        : historicalDeviceIdentity(view, input.signerDeviceId);
-      const signerMembershipId = activeSigner
-        ? activeSigner.membershipId
-        : historicalSigner && Result.isSuccess(historicalSigner)
-          ? historicalSigner.success.memberInstance
-          : undefined;
-      const ownerMembership = Boolean(
-        ownMachine && signerMembershipId && ownMachine.membershipId.equals(signerMembershipId)
-      );
-      let halted = false;
-      if (options.forkJournal) {
-        const recorded = options.forkJournal().recordForkConflict({
-          workspaceId: options.workspaceId,
-          genesis: hex(view.genesis.toBytes()),
-          conflictSignerDeviceId: signerIdHex,
-          conflictPosition: input.ledgerPosition,
-          localHead: hex(localHead.toBytes()),
-          claimedHead: hex(input.ledgerHead.toBytes()),
-          ownerMembership,
-          evidence: Uint8Array.from(input.evidence),
-        });
-        halted = recorded.status === 'pending' && recorded.ownerMembership;
-        if (halted) {
-          grants.clear();
-          options.onForkHalt?.();
+        if (resolved.hash.equals(input.ledgerHead)) {
+          return { status: 'match' };
         }
-      } else if (ownerMembership) {
-        halted = true;
-        grants.clear();
-        options.onForkHalt?.();
+        localHead = resolved.hash;
       }
-      return { status: 'conflict', ownerMembership, halted };
+      return yield* recordVerifiedConflict(view, input, localHead);
     });
 
     const applyForkClaimResolution = Effect.fnUntraced(function* (
@@ -539,7 +637,10 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
       const view = yield* options.runtime.executionLedger();
       const state = view.inspectState();
       const { body } = decoded.success;
-      if (body.workspaceId !== options.workspaceId || !body.genesis.equals(view.genesis))
+      if (
+        !utf8Bytes(body.workspaceId).equals(utf8Bytes(options.workspaceId)) ||
+        !body.genesis.equals(view.genesis)
+      )
         return { _tag: 'Rejected', reason: 'target-mismatch' };
       const ownMachine = deviceByTransportKey(state, self);
       if (!ownMachine || !body.targetMachineDeviceId.equals(ownMachine.deviceId))
@@ -570,7 +671,7 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
         _tag: 'Applied',
         outcome: result.outcome,
         pendingOwnerConflicts: result.pendingOwnerConflicts,
-        resumed: result.pendingOwnerConflicts === 0,
+        resumed: result.outcome === 'resolved' && result.pendingOwnerConflicts === 0,
       };
     });
 

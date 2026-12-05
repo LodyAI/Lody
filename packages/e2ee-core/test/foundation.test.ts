@@ -1213,6 +1213,30 @@ describe('ForkClaimResolutionV1 and classifyLedgerClaim (formats-v1 §8.2, §15.
     expect(
       Result.isFailure(decodeForkClaimResolution(ok(encodeCbor([badUtf8Body, decoded.signature]))))
     ).toBe(true);
+
+    const bomWorkspaceBytes = new Uint8Array([
+      0xef,
+      0xbb,
+      0xbf,
+      ...new TextEncoder().encode('ws_fork_resolution_1'),
+    ]);
+    const bomBody = ok(
+      encodeCbor([
+        1,
+        bomWorkspaceBytes,
+        genesis.toBytes(),
+        targetMachineDeviceId.toBytes(),
+        resolver.deviceId.toBytes(),
+        conflictSignerDeviceId.toBytes(),
+        0,
+        localHead.toBytes(),
+        claimedHead.toBytes(),
+        requestId.toBytes(),
+      ])
+    );
+    const decodedBom = ok(decodeForkClaimResolution(ok(encodeCbor([bomBody, decoded.signature]))));
+    expect(decodedBom.body.workspaceId).toBe('\uFEFFws_fork_resolution_1');
+    expect(decodedBom.body.workspaceId).not.toBe('ws_fork_resolution_1');
   });
 
   it('classifies ledger claims as match, unknown (behind), or conflict', async () => {

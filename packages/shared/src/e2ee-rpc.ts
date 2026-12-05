@@ -76,6 +76,7 @@ export const E2EE_RPC_POLICIES = {
   'code-collab/read-blob': sessionRead,
   'machine/status': machineRead,
   'machine/ping': machineRead,
+  'machine/resolve-fork-claim': machineRead,
   'machine/acp-binary-status': machineRead,
   'file/preview': machineRead,
   'file/download-chunk': machineRead,

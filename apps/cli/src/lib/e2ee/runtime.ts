@@ -744,14 +744,21 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
       ),
     executionGeneration: () => executionGeneration,
     executionAuthoritySignal: () => executionAuthority.signal,
-    verifyHistoricalRecordHash: (position: number, expectedHash: Bytes.RecordHash) =>
+    resolveVerifiedHistoricalHash: (
+      position: number
+    ): Effect.Effect<
+      | { readonly status: 'verified'; readonly hash: Bytes.RecordHash }
+      | { readonly status: 'missing' }
+      | { readonly status: 'unavailable' },
+      never
+    > =>
       serial.withPermit(
         Effect.gen(function* () {
           yield* guard();
           const view = yield* verified.current();
           if (!Number.isSafeInteger(position) || position < 0 || position >= view.length)
-            return false;
-          if (position === view.length - 1) return view.head.equals(expectedHash);
+            return { status: 'missing' as const };
+          if (position === view.length - 1) return { status: 'verified' as const, hash: view.head };
           const rows = yield* sql(
             () =>
               db
@@ -760,22 +767,23 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
                 )
                 .all(position, view.length) as Array<{ position: number; record: unknown }>
           );
-          if (rows.length !== view.length - position) return false;
+          if (rows.length !== view.length - position) return { status: 'missing' as const };
           let cursorHash = view.head;
           for (let index = 0; index < rows.length; index++) {
             const expectedPos = view.length - 1 - index;
             const row = rows[index];
             if (!row || Number(row.position) !== expectedPos || !(row.record instanceof Uint8Array))
-              return false;
+              return { status: 'missing' as const };
             const actualHash = hashRecordBytes(row.record);
-            if (!actualHash.equals(cursorHash)) return false;
-            if (expectedPos === position) return actualHash.equals(expectedHash);
+            if (!actualHash.equals(cursorHash)) return { status: 'missing' as const };
+            if (expectedPos === position) return { status: 'verified' as const, hash: actualHash };
             const decoded = decodeRecord(row.record);
-            if (Result.isFailure(decoded) || decoded.success.body.type !== 'ordinary') return false;
+            if (Result.isFailure(decoded) || decoded.success.body.type !== 'ordinary')
+              return { status: 'missing' as const };
             cursorHash = decoded.success.body.previousHash;
           }
-          return false;
-        })
+          return { status: 'missing' as const };
+        }).pipe(Effect.catch(() => Effect.succeed({ status: 'unavailable' as const })))
       ),
     readSharingEpochKey: (epoch: number) => history.read(epoch),
     /** Pending-key / bounded ledger-lag verdict for a failed content open, matching desktop/portable. */

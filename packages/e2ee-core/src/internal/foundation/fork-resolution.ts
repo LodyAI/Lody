@@ -10,7 +10,7 @@ export const FORK_RESOLUTION_DOMAIN = 'lody-e2ee/fork-resolution/v1\0';
 
 const domain = new TextEncoder().encode(FORK_RESOLUTION_DOMAIN);
 const utf8Encoder = new TextEncoder();
-const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const MAX_WORKSPACE_ID_BYTES = 128;
 const P384_SIGNATURE_BYTES = 96;
 

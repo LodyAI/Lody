@@ -1738,6 +1738,7 @@ async function openWorkspaceOwned(
     openDispatch: dispatchNative.openDispatch,
     ledger: () => opened.runtime.executionLedger(),
     refreshLedger: opened.executionAuthorization.refreshLedger,
+    authorizeExecution: opened.executionAuthorization.authorizeExecution,
     checkLedgerClaim: opened.executionAuthorization.checkLedgerClaim,
   });
   /** This machine's own signed intent for an input it writes, in the same commit
@@ -2012,6 +2013,28 @@ async function openWorkspaceOwned(
                 })
               ),
           });
+          const resolveForkClaimFeature: EncryptedFeatureHandler = async (request, context) => {
+            if (request.method === 'machine/resolve-fork-claim') {
+              const outcome = await run(
+                opened.executionAuthorization.applyForkClaimResolution(
+                  bytes(request.params.envelopeHex)
+                )
+              );
+              return outcome._tag === 'Applied'
+                ? {
+                    ok: true,
+                    result: {
+                      type: 'machine/resolve-fork-claim',
+                      outcome: outcome.outcome,
+                      pendingOwnerConflicts: outcome.pendingOwnerConflicts,
+                      resumed: outcome.resumed,
+                    },
+                  }
+                : { ok: false, error: outcome.reason, code: outcome.reason };
+            }
+            if (!handleFeature) return { ok: false, error: 'not_supported', code: 'not_supported' };
+            return handleFeature(request, context);
+          };
           let attempts = 0;
           rpcFiber = yield* Effect.forkIn(
             Effect.scoped(
@@ -2034,19 +2057,17 @@ async function openWorkspaceOwned(
                   client,
                   trace,
                 });
-                const receiveFeature = handleFeature
-                  ? yield* makeEncryptedFeatureReceiver({
-                      workspaceId: options.workspaceId,
-                      genesis: binding.genesisHash,
-                      machineId,
-                      native: dispatchNative,
-                      journal: rpcJournal,
-                      ...featureAuthorization,
-                      isOpen: () => !closed,
-                      handle: handleFeature,
-                      client,
-                    })
-                  : undefined;
+                const receiveFeature = yield* makeEncryptedFeatureReceiver({
+                  workspaceId: options.workspaceId,
+                  genesis: binding.genesisHash,
+                  machineId,
+                  native: dispatchNative,
+                  journal: rpcJournal,
+                  ...featureAuthorization,
+                  isOpen: () => !closed,
+                  handle: resolveForkClaimFeature,
+                  client,
+                });
                 let failureReported = false;
                 yield* makeEncryptedRpcListener({
                   workspaceId: options.workspaceId,
@@ -2112,18 +2133,16 @@ async function openWorkspaceOwned(
                   offer,
                   trace,
                 });
-                const receiveFeature = handleFeature
-                  ? yield* makeEncryptedFeatureReceiver({
-                      workspaceId: options.workspaceId,
-                      genesis: binding.genesisHash,
-                      machineId,
-                      native: dispatchNative,
-                      journal: rpcJournal,
-                      ...featureAuthorization,
-                      isOpen: () => !closed,
-                      handle: handleFeature,
-                    })
-                  : undefined;
+                const receiveFeature = yield* makeEncryptedFeatureReceiver({
+                  workspaceId: options.workspaceId,
+                  genesis: binding.genesisHash,
+                  machineId,
+                  native: dispatchNative,
+                  journal: rpcJournal,
+                  ...featureAuthorization,
+                  isOpen: () => !closed,
+                  handle: resolveForkClaimFeature,
+                });
                 return yield* runMachineIrohListener({
                   native: iroh,
                   relays,
