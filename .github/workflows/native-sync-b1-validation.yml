@@ -13,8 +13,8 @@ env:
   COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
   NODE_OPTIONS: --max-old-space-size=6144
   npm_config_prefer_offline: 'false'
-  CANDIDATE_SHA: 'fb9b8aba04876e8ce9814b8cbf30915f5be44ec2'
-  BASE_SHA: '18ffeb5c3163654b2d6a826401b4c0a20263c8de'
+  CANDIDATE_SHA: '90db86cf5b45c03c6271c950bd3c446ac22b540e'
+  BASE_SHA: '16e6aa8c4774faa8dd1bb7faa87d854df7eb2ad8'
 
 jobs:
   package:
@@ -23,7 +23,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-2022]
-        revision: [b1]
+        revision: [b1, main]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 50
     defaults:
