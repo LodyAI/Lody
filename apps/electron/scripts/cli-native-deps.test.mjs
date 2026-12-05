@@ -442,6 +442,7 @@ test('repacking the embedded compiler selects only the requested esbuild executa
   const wrapper = path.join(root, 'esbuild'),
     scope = path.join(root, 'out', '@esbuild')
   await mkdir(wrapper)
+  await mkdir(path.join(root, '@esbuild'))
   await writeFile(
     path.join(wrapper, 'package.json'),
     JSON.stringify({
@@ -453,11 +454,13 @@ test('repacking the embedded compiler selects only the requested esbuild executa
     ['win32', 'x64', 'esbuild.exe']
   ]) {
     const name = `@esbuild/${platform}-${arch}`,
-      pkg = path.join(root, name)
+      pkg = path.join(root, 'store', name)
     await mkdir(path.dirname(path.join(pkg, bin)), { recursive: true })
     await writeFile(path.join(pkg, bin), name)
     await writeFile(path.join(pkg, 'package.json'), JSON.stringify({ name, version: '1.2.3' }))
+    fs.symlinkSync(pkg, path.join(root, name), 'junction')
     stageEsbuildBinary(wrapper, scope, { platform, arch })
+    assert.ok(fs.lstatSync(path.join(scope, `${platform}-${arch}`)).isDirectory())
     assert.deepEqual(await readdir(scope), [`${platform}-${arch}`])
     assert.equal(await readFile(path.join(scope, `${platform}-${arch}`, bin), 'utf8'), name)
     await writeFile(path.join(pkg, 'package.json'), JSON.stringify({ name, version: '1.2.4' }))
