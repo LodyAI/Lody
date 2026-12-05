@@ -215,8 +215,8 @@ function LodyThemeProvider({
 
     root.classList.remove('light', 'dark', ...UI_PALETTE_CLASSES);
     root.classList.add(resolvedTheme, ...uiPaletteClassNames(resolvedTheme));
-    root.style.colorScheme = theme === 'system' ? 'light dark' : resolvedTheme;
-  }, [resolvedTheme, theme]);
+    root.style.colorScheme = !palette && theme === 'system' ? 'light dark' : resolvedTheme;
+  }, [palette, resolvedTheme, theme]);
 
   // On Electron, keep the OS-drawn window chrome (notably the Windows title bar)
   // matching the in-app theme. Preserve `system` as the native source. This

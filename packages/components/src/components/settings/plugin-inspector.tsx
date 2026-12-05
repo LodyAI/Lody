@@ -3,6 +3,12 @@ import { useState, useRef, type FormEvent } from 'react';
 import { Button } from '@lody/ui/button';
 import { Dialog } from '@/ui/dialog';
 import { pluginCapabilities } from '@lody/shared/plugins/capabilities';
+import {
+  activatePluginTheme,
+  deactivatePluginTheme,
+  isPluginThemeActive,
+  subscribePluginPalette,
+} from '../../plugins/appearance';
 import { pluginSafeMode } from '../../plugins/safe-mode';
 import type { ClientCatalogInstallation } from '../../plugins/client-host-provider';
 import { useVisibleLocalProjects } from '@/hooks/use-visible-local-projects';
@@ -32,14 +38,12 @@ export function PluginInspector({
   projects,
   canControl,
   clientConfig,
-  chooseTheme,
   perform,
 }: {
   inspection: PluginInspection;
   projects?: readonly { id: string; name: string }[];
   canControl: boolean;
   clientConfig?: boolean;
-  chooseTheme?: (themeId: string) => void;
   perform: (
     action: InspectorAction,
     changes?: Record<string, Value>,
@@ -53,7 +57,6 @@ export function PluginInspector({
       inspection={p}
       clientConfig={clientConfig}
       canControl={canControl}
-      chooseTheme={chooseTheme}
       perform={perform}
     />
   );
@@ -63,7 +66,6 @@ function Inspection({
   projects,
   canControl,
   clientConfig,
-  chooseTheme,
   perform,
 }: Parameters<typeof PluginInspector>[0]) {
   const { t } = useTranslation();
@@ -141,22 +143,6 @@ function Inspection({
           .join(', ') || t('settings.plugins.declarative')}
       </p>
       <fieldset disabled={busy || pluginSafeMode()}>
-        {chooseTheme &&
-          p.manifest.themes?.map((theme) => (
-            <Button
-              variant="secondary"
-              key={theme.id}
-              onClick={() => {
-                try {
-                  chooseTheme(theme.id);
-                } catch {
-                  setError(t('settings.plugins.themeUnavailable'));
-                }
-              }}
-            >
-              {theme.label}
-            </Button>
-          ))}
         {canControl ? (
           <>
             <Button
@@ -447,6 +433,43 @@ export function WorkflowApproval({ entry }: { entry: ClientCatalogInstallation }
     </fieldset>
   );
 }
+function ExtensionThemeToggle({
+  entry,
+  theme,
+}: {
+  entry: ClientCatalogInstallation;
+  theme: NonNullable<PluginManifest['themes']>[number];
+}) {
+  const { t } = useTranslation();
+  const [failed, setFailed] = useState(false);
+  const active = useSyncExternalStore(
+    subscribePluginPalette,
+    () => isPluginThemeActive(entry, theme.id),
+    () => false
+  );
+  return (
+    <>
+      <Button
+        variant={active ? 'primary' : 'secondary'}
+        aria-pressed={active}
+        disabled={pluginSafeMode()}
+        onClick={() => {
+          try {
+            if (active) deactivatePluginTheme(entry, theme.id);
+            else activatePluginTheme(entry, theme.id);
+            setFailed(false);
+          } catch {
+            setFailed(true);
+          }
+        }}
+      >
+        {theme.label}
+      </Button>
+      {failed && <span role="alert">{t('settings.plugins.themeUnavailable')}</span>}
+    </>
+  );
+}
+
 type PluginsSettingsProps = { pluginId?: string; page?: string; machineId?: string };
 export function PluginsSettings(props: PluginsSettingsProps = {}) {
   const owner = useWorkspaceClientPlugins();
@@ -489,6 +512,11 @@ function WorkspacePluginsSettings({
             ) : (
               <h2>{entry.dev.manifest.title}</h2>
             )}
+            {entry.enabled &&
+              entry.sourceKey === 'workspace' &&
+              entry.dev.manifest.themes?.map((theme) => (
+                <ExtensionThemeToggle key={theme.id} entry={entry} theme={theme} />
+              ))}
             {entry.workflowApproval && <WorkflowApproval entry={entry} />}
             <PluginInstallationSettings entry={entry} page={page} />
           </section>
