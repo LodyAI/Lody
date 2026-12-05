@@ -1533,7 +1533,6 @@ describe('natively owned Prompt Shortcuts', () => {
       workspaceId: ns,
       userId: 'member',
     });
-    // Saved offline on the legacy path: the ledger and the working copy only.
     await legacyStore.save({ value: shortcut('sc-1', 'review'), base: null });
     await legacyRepo.flush();
     await legacyRepo.destroy();
@@ -1550,7 +1549,6 @@ describe('natively owned Prompt Shortcuts', () => {
           settle: (key, outcome) => settleLegacyBacklogItem(client, ns, source, key, outcome),
           end: async () => {},
         },
-        // As main commits: the room is created and recorded first.
         commitFlock: async (id, bundle) => {
           await recordNativeShortcutRoom(client, ns, { kind: 'flock', id });
           await commitFlockPayloads(client, ns, id, [bundle]);
@@ -1568,7 +1566,6 @@ describe('natively owned Prompt Shortcuts', () => {
 
     const desktop = await open(client);
     expect(desktop.store.get('sc-1')).toMatchObject({ operation: 'save' });
-    // Published from the engine now: the runtime finishes what the legacy path left.
     await desktop.runtime.flush();
     expect(desktop.store.get('sc-1')?.operation).toBeNull();
     const index = Flock.fromFile(
@@ -1594,7 +1591,6 @@ describe('natively owned Prompt Shortcuts', () => {
       { kind: 'loro_doc' as const, id: 'shortcut-working:sc-1' },
     ])
       await recordNativeShortcutRoom(connection.client, ns, room);
-    // An offline edit not yet published: it lives only in the device-local ledger.
     await desktop.store.save({ value: shortcut('sc-3', 'draft'), base: null });
 
     const dir = await mkdtemp(join(tmpdir(), 'lody-shortcut-handoff-'));
@@ -1680,7 +1676,6 @@ describe('natively owned Today pages', () => {
     expect(a.texts()[0]).toBe('B plan A');
     await a.save();
     await until(() => b.texts()[0] === 'B plan A');
-    // The peer's edit is not in this device's history.
     expect(b.undo.undo()).toBe(true);
     expect(b.texts()[0]).toBe('plan A');
   });
@@ -1723,7 +1718,6 @@ describe('natively owned Today pages', () => {
     const stored = LoroDoc.fromSnapshot(
       (await connection.client.exportLoroRaw(ns, { kind: 'loro_doc', id: pageId })).bytes
     );
-    // A JS client (Web, mobile) reads the engine's bytes as the same page.
     expect(openTodayOutline(stored).getAllNodes()[0]?.text).toBe('online offline');
     const b = await open(await peer(dataDir));
     expect(b.texts()).toEqual(['online offline']);

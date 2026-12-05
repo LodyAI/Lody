@@ -94,6 +94,7 @@ export function replayLegacyShortcuts(input: {
  * creates nothing twice. Must run before the store opens its ledger.
  */
 export async function mergeShortcutHandoff(repo: LoroRepo, workspaceId: string) {
+  if (typeof window === 'undefined' || window.ipc?.nativeWorkspaceMeta !== true) return false;
   const api = getIpcServices()?.nativeWorkspaceMeta;
   if (!api) return false;
   const handoff = await api.readShortcutHandoff({ workspaceId });

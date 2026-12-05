@@ -78,7 +78,6 @@ export function createNativeFlockDocs(
   const retain = async (flockDocId: string) => {
     const ttlMs = retentionMs?.(flockDocId);
     if (ttlMs === undefined || retained.has(flockDocId)) return;
-    // The commit already succeeded; a failed expiry is set on the next commit instead.
     const set = await setNativeRoomExpiry(
       client,
       namespace,

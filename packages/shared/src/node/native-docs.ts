@@ -218,7 +218,6 @@ export async function commitDocUpdates(
   docId: string,
   updates: readonly Uint8Array[]
 ) {
-  // A replayed legacy replica may write before any window opened the room.
   await createDocRoom(client, namespace, docId);
   const local = nativeLocalImportOptions(client, namespace);
   for (const update of updates)
