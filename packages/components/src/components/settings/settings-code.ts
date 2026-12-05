@@ -36,7 +36,9 @@ export const loadMachineAgentSettings = settingsCodeLoader(() =>
   import('./machine-agent-settings').then((module) => ({ default: module.MachineAgentSettings }))
 );
 export const loadHarness = settingsCodeLoader(() =>
-  import('@/components/harness').then((module) => ({ default: module.Harness }))
+  import('@/components/harness/workspace-harness').then((module) => ({
+    default: module.WorkspaceHarness,
+  }))
 );
 export const loadIntegrationsSettingsComponent = settingsCodeLoader(() =>
   import('./integrations-setting').then((module) => ({

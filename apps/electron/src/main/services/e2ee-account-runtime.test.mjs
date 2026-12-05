@@ -839,6 +839,73 @@ void test('confirmed identity reopens offline after restart, matches bearer or c
   assert.equal(new AuthService().getCachedSessionIdentity(bearer('other-token')).userId, null)
 })
 
+void test('offline identity survives CLI cookie bootstrap and matches the signed session cookie', async () => {
+  const storage = new Map()
+  const offlineAuthIdentity = makeOfflineAuthIdentityCache({
+    get: (key) => storage.get(key),
+    set: (key, value) => storage.set(key, value),
+    delete: (key) => storage.delete(key)
+  })
+  const signedCookie = `better-auth.session_token=${encodeURIComponent('raw-token.synthetic+sig/=')}`
+  let cookie = ''
+  let offline = false
+  const { AuthService } = await load(
+    './auth-service.ts',
+    {
+      electron: { app: {}, safeStorage: {}, shell: {} },
+      '../auth': {
+        offlineAuthIdentity,
+        authClient: {
+          getCookie: () => cookie,
+          getSession: async () => {
+            if (offline) throw new Error('synthetic offline')
+            return { data: { user: { id: 'acc1' }, session: { token: 'raw-token' } } }
+          },
+          signOut: async () => {}
+        }
+      },
+      '../posthog-error-reporting': {},
+      './desktop-login': {
+        DesktopLogin: class {
+          cancel() {}
+        }
+      },
+      '../platform': { desktopInstallationProfile: { releaseChannel: 'stable' } },
+      '@lody/shared/electron-ipc': {}
+    },
+    { warn: () => {} }
+  )
+  await new AuthService().getSession()
+  offline = true
+  cookie = signedCookie
+  assert.equal(new AuthService().getCachedSessionIdentity().userId, 'acc1')
+  const restarted = new AuthService()
+  const bearer = { fetchOptions: { headers: { Authorization: 'Bearer raw-token' } } }
+  assert.equal(restarted.getCachedSessionIdentity(bearer).userId, 'acc1')
+  cookie = `better-auth.session_token=${encodeURIComponent('other-token.synthetic-sig')}`
+  assert.equal(
+    JSON.stringify(await restarted.getBootstrapSession()),
+    JSON.stringify({ token: 'other-token.synthetic-sig', userId: null })
+  )
+  cookie = ''
+  assert.equal(restarted.getCachedSessionIdentity().userId, 'acc1')
+  assert.equal(await restarted.getBootstrapSession(), null)
+  assert.equal(restarted.getCachedSessionIdentity().userId, 'acc1')
+})
+
+void test('a masked host failure logs only its short code', async () => {
+  const { api, warnings } = await account()
+  await assert.rejects(
+    api.withDesktopE2eeAccount(() => Effect.fail(new Error('e2ee_not_open'))),
+    /^Error: e2ee_host_operation_failed$/
+  )
+  assert.equal(
+    JSON.stringify(warnings),
+    JSON.stringify([['[E2EE] masked failure', { code: 'not_open' }]])
+  )
+  await api.closeDesktopE2eeAccount()
+})
+
 void test('confirmed identity changes release old custody without waiting for another E2EE request', async () => {
   const { api, publishIdentity } = await account()
   const released = Promise.withResolvers()
