@@ -57,13 +57,21 @@ encrypted workspaces once all platforms can use a device-to-device route.
   the seed and hands it to the native opener. The native layer wipes the JavaScript
   buffer immediately and its own copy when the endpoint closes; it exposes no
   signing or export API and never crosses IPC. The seed signs only TLS 1.3 and iroh
-  relay handshakes (`iroh-relay handshake v1` domain-separated); Pkarr records are
-  not used. A process-wide registry allows one live endpoint per device key.
+  relay handshakes (domain-separated; relay protocol v3 also binds the challenge
+  signature to the dialed relay URL); Pkarr records are not used. A process-wide
+  registry allows one live endpoint per device key.
 - **Reachability.** Every dial adds all configured relay URLs to the target's
   `EndpointAddr`; iroh sends QUIC Initial packets to all known paths, so the packet
   reaches the peer on whichever relay it chose as home. No DNS, Pkarr or Convex
   address lookup is configured. The target is Lody-run `iroh-relay` servers with
   shared-token access control (deployment package in the private repository).
+- **Relay protocol v3.** Endpoints require relay protocol v3 (iroh 1.6.0). Before
+  v3 the challenge signature is not bound to a relay, so any relay an endpoint
+  authenticates to can replay it at the endpoint's home relay and evict the
+  endpoint there ([GHSA-6c8f-xpqm-ff3v](https://github.com/n0-computer/iroh/security/advisories/GHSA-6c8f-xpqm-ff3v)). Every configured relay therefore
+  runs iroh-relay 1.6.0 or later with its relay URLs configured, and relays are
+  upgraded before clients that require v3 ship; an endpoint refuses an older relay
+  instead of negotiating down, and its host keeps Streams RPC.
 - **Interim relays.** On 2026-11-10 the owner chose n0's four public relays
   (`use1-1`, `usw1-1`, `euc1-1`, `aps1-1` under `relay.n0.iroh.link`, as listed in
   `iroh/src/defaults.rs` at v1.4.1; no token) until Lody relays are deployed. The
@@ -95,8 +103,8 @@ encrypted workspaces once all platforms can use a device-to-device route.
   segmentation offload (GSO) off: iroh 1.4.1 caches the socket's segment limit when
   it creates the sender, so after a NIC refuses a segmented send, open connections
   keep sending batches that fail
-  ([iroh #4555](https://github.com/n0-computer/iroh/issues/4555), fix pending in
-  [#4645](https://github.com/n0-computer/iroh/pull/4645)). RPC frames are small, so
+  ([iroh #4555](https://github.com/n0-computer/iroh/issues/4555), fixed in 1.6.0
+  by [#4645](https://github.com/n0-computer/iroh/pull/4645)). RPC frames are small, so
   batching saves nothing; re-enable it only on a release that reads the limit per send.
 - **Mobile seed handoff.** The mobile app runs the portable host in its WebView, which
   already holds the device seed. `BrowserDevice.withTransportSeed` passes a copy once
@@ -150,12 +158,20 @@ Inspected iroh source at v1.4.1:
 - `iroh/src/tls.rs`: 1.x TLS uses RFC 7250 raw public keys.
 - `iroh-base/src/key.rs`: `SecretKey::from_bytes(&[u8; 32])`.
 
+Inspected at v1.6.0: `iroh-relay/src/http.rs` (`ProtocolVersion::V3`) covers the
+canonical dialed relay URL in the challenge signature, and relays offer v3 only with
+relay URLs configured, which `iroh-relay/src/main.rs` derives from `tls.hostname`.
+`iroh/src/endpoint.rs` (`Builder::min_relay_protocol_version`) makes an endpoint
+refuse relays below the minimum. On 2026-12-03 an endpoint requiring v3 came online
+on n0's four public relays and completed a relayed call.
+
 External facts:
 
 - [iroh #3813](https://github.com/n0-computer/iroh/issues/3813) shows relay eviction
   when two endpoints share a key.
 - [GHSA-7cq4-mhxw-xw78](https://github.com/n0-computer/iroh/security/advisories/GHSA-7cq4-mhxw-xw78)
-  (fixed in 1.1.0) sets the 1.4.1 floor.
+  (fixed in 1.1.0) and [GHSA-6c8f-xpqm-ff3v](https://github.com/n0-computer/iroh/security/advisories/GHSA-6c8f-xpqm-ff3v) (relay protocol
+  v3, 1.6.0) set the 1.6.0 floor.
 - [fedimint #9378](https://github.com/fedimint/fedimint/issues/9378) records the iOS
   Local Network prompt caused by port mapping.
 - n0 documents that public relays are rate limited and not recommended for
@@ -193,7 +209,8 @@ External facts:
 
 - `packages/iroh-native/core/src/tests.rs` covers multi-reply calls, connection
   reuse, dialing a peer homed on a relay the dialer names among others, the one-key
-  rule, oversized requests, unreachable peers and rejected streams.
+  rule, oversized requests, unreachable peers, rejected streams and refusing a relay
+  that offers only protocols before v3.
 - `packages/iroh-native/test/endpoint.test.ts` covers the binding: seed wiping, the
   one-key rule, invalid seeds and close.
 - `apps/cli/src/lib/e2ee/realtime-rpc.test.ts` serves one signed original through a

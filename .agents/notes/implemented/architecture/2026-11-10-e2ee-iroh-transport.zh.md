@@ -43,12 +43,18 @@ iroh Endpoint，在 ALPN `lody/e2ee-rpc/1` 上传送相同的签名帧；Streams
   短暂持有它，而 iroh 没有外接签名器的接口，因此 node custody 新增一个用途受限的
   操作：解密种子并交给原生打开函数。原生层立即擦除 JavaScript buffer，Endpoint
   关闭时擦除自己的副本；不暴露签名或导出接口，也不经过 IPC。种子只签 TLS 1.3 和
-  iroh 中继握手（`iroh-relay handshake v1` 域分隔）；不使用 Pkarr 记录。进程级
+  iroh 中继握手（有域分隔；中继协议 v3 还把 challenge 签名绑定到所拨的中继 URL）；
+  不使用 Pkarr 记录。进程级
   注册表保证每把设备密钥最多一个存活的 Endpoint。
 - **可达性。** 每次拨号把全部已配置中继 URL 加入目标的 `EndpointAddr`；iroh 会把
   QUIC Initial 包发到所有已知路径，于是首包到达对端选作主中继的那一个。不配置 DNS、
   Pkarr 或 Convex 地址查找。目标形态是 Lody 自营、用共享 token 做访问控制的
   `iroh-relay`（部署包在私有仓）。
+- **中继协议 v3。** Endpoint 要求中继协议 v3（iroh 1.6.0）。v3 之前 challenge 签名
+  不绑定中继，Endpoint 认证过的任何中继都能把它重放到该 Endpoint 的主中继，把它从
+  那里踢下线（[GHSA-6c8f-xpqm-ff3v](https://github.com/n0-computer/iroh/security/advisories/GHSA-6c8f-xpqm-ff3v)）。因此每个已配置中继都运行
+  iroh-relay 1.6.0 或更高版本并配置了自身的中继 URL，且中继先于要求 v3 的客户端
+  升级；Endpoint 拒绝旧中继而不是降级协商，宿主继续使用 Streams RPC。
 - **过渡期中继。** 2026-11-10 owner 决定，在 Lody 中继部署之前使用 n0 的 4 个公共
   中继（`relay.n0.iroh.link` 下的 `use1-1`、`usw1-1`、`euc1-1`、`aps1-1`，见 v1.4.1
   的 `iroh/src/defaults.rs`；无需 token）。切换只改配置（`VITE_IROH_RELAYS`）。接受
@@ -72,8 +78,8 @@ iroh Endpoint，在 ALPN `lody/e2ee-rpc/1` 上传送相同的签名帧；Streams
   napi-rs 绑定。移动端使用同一 crate 的 UniFFI 绑定（`uniffi/`），只拨号，关闭端口映射。
   所有 Endpoint 都关闭 UDP 分段卸载（GSO）：iroh 1.4.1 在创建发送器时缓存 socket 的
   分段上限，网卡拒绝一次分段发送后，已打开的连接仍持续发送失败的批次
-  （[iroh #4555](https://github.com/n0-computer/iroh/issues/4555)，修复待合入
-  [#4645](https://github.com/n0-computer/iroh/pull/4645)）。RPC 帧很小，批量发送省不了
+  （[iroh #4555](https://github.com/n0-computer/iroh/issues/4555)，1.6.0 已由
+  [#4645](https://github.com/n0-computer/iroh/pull/4645) 修复）。RPC 帧很小，批量发送省不了
   什么；只有在按次读取上限的版本上才重新开启。
 - **移动端种子交接。** 移动 App 在 WebView 里运行 portable host，它本来就持有设备种子。
   `BrowserDevice.withTransportSeed` 每个会话把一份副本交给一个原生插件一次（打开、
@@ -117,12 +123,19 @@ iroh Endpoint，在 ALPN `lody/e2ee-rpc/1` 上传送相同的签名帧；Streams
 - `iroh/src/tls.rs`：1.x 的 TLS 使用 RFC 7250 裸公钥。
 - `iroh-base/src/key.rs`：`SecretKey::from_bytes(&[u8; 32])`。
 
+检查过的 v1.6.0 源码：`iroh-relay/src/http.rs`（`ProtocolVersion::V3`）让 challenge
+签名覆盖所拨中继的规范 URL，且中继只在配置了中继 URL 时提供 v3；
+`iroh-relay/src/main.rs` 从 `tls.hostname` 推导这些 URL。`iroh/src/endpoint.rs`
+（`Builder::min_relay_protocol_version`）让 Endpoint 拒绝低于最低版本的中继。
+2026-12-03，一个要求 v3 的 Endpoint 在 n0 的 4 个公共中继上成功上线并完成一次中继调用。
+
 外部事实：
 
 - [iroh #3813](https://github.com/n0-computer/iroh/issues/3813) 说明两个 Endpoint
   共用一把密钥会导致中继互相踢下线。
 - [GHSA-7cq4-mhxw-xw78](https://github.com/n0-computer/iroh/security/advisories/GHSA-7cq4-mhxw-xw78)
-  （1.1.0 修复）决定了 1.4.1 这一最低版本。
+  （1.1.0 修复）和 [GHSA-6c8f-xpqm-ff3v](https://github.com/n0-computer/iroh/security/advisories/GHSA-6c8f-xpqm-ff3v)（中继协议 v3，1.6.0）
+  决定了 1.6.0 这一最低版本。
 - [fedimint #9378](https://github.com/fedimint/fedimint/issues/9378) 记录了端口映射
   在 iOS 上引发「本地网络」权限弹窗。
 - n0 文档说明公共中继限流，不建议用于生产。
@@ -152,7 +165,8 @@ iroh Endpoint，在 ALPN `lody/e2ee-rpc/1` 上传送相同的签名帧；Streams
 ## 验证
 
 - `packages/iroh-native/core/src/tests.rs` 覆盖多回复调用、连接复用、拨通挂在拨号方
-  所列中继之一上的对端、一钥一 Endpoint 规则、超大请求、不可达对端和被拒绝的流。
+  所列中继之一上的对端、一钥一 Endpoint 规则、超大请求、不可达对端、被拒绝的流，
+  以及拒绝只提供 v3 之前协议的中继。
 - `packages/iroh-native/test/endpoint.test.ts` 覆盖绑定层：种子擦除、一钥一
   Endpoint、无效种子和关闭。
 - `apps/cli/src/lib/e2ee/realtime-rpc.test.ts` 让一份签名原件经真实 iroh 监听器和
