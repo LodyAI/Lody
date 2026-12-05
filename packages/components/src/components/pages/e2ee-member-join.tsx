@@ -193,6 +193,7 @@ type Props = {
   offer: E2eeMemberOffer;
   runtime?: Runtime;
   watchClaim?: boolean;
+  initialUpgradeRequired?: boolean;
   accountId: string | null;
   email?: string;
   emailVerified?: boolean;
@@ -217,6 +218,21 @@ const KEY_WAIT_SLOW_UI_MS = 20_000;
 const LOADING_WORKSPACES = { status: 'loading' as const };
 const NOOP_SUBSCRIBE = () => () => {};
 
+function MemberJoinPreviewRoute(props: Omit<Props, 'preview' | 'previewError' | 'onRetryPreview'>) {
+  const {
+    data: preview,
+    error: previewError,
+    retry: retryPreview,
+  } = useCloudQueryState(cloudOperations.e2eeMembers.preview, { token: props.offer.token });
+  return (
+    <E2eeMemberJoin
+      {...props}
+      preview={preview}
+      previewError={previewError}
+      onRetryPreview={retryPreview}
+    />
+  );
+}
 export function E2eeMemberJoinSurface(
   props: Pick<
     Props,
@@ -228,6 +244,7 @@ export function E2eeMemberJoinSurface(
   >
 ) {
   const platform = usePlatform();
+  const runtime = platform.e2eeWorkspaces?.runtime;
   const workspacesStore = platform.workspaces?.state;
   const workspaces = useSyncExternalStore(
     workspacesStore ? (listener) => workspacesStore.subscribe(listener) : NOOP_SUBSCRIBE,
@@ -235,32 +252,55 @@ export function E2eeMemberJoinSurface(
     () => LOADING_WORKSPACES
   );
   const session = useStableSession();
-  const {
-    data: preview,
-    error: previewError,
-    retry: retryPreview,
-  } = useCloudQueryState(cloudOperations.e2eeMembers.preview, { token: props.offer.token });
+  const [haltState, setHaltState] = useState<'checking' | 'clear' | 'halted'>(
+    runtime?.pendingMemberJoin ? 'checking' : 'clear'
+  );
+  useEffect(() => {
+    let disposed = false;
+    if (!runtime?.pendingMemberJoin) {
+      setHaltState('clear');
+      return undefined;
+    }
+    setHaltState('checking');
+    void runtime
+      .pendingMemberJoin(props.offer.workspaceId)
+      .then((pending) => {
+        if (!disposed) setHaltState(pending?.upgradeRequired ? 'halted' : 'clear');
+      })
+      .catch((cause: unknown) => {
+        if (!disposed) setHaltState(isUpgradeRequired(cause) ? 'halted' : 'clear');
+      });
+    return () => {
+      disposed = true;
+    };
+  }, [runtime, props.offer.workspaceId]);
   const sessionLoading = session.isPending || session.isRetrying || session.isOptimistic;
   const existingWorkspace =
     workspaces.status === 'ready'
       ? workspaces.workspaces.find((workspace) => workspace.id === props.offer.workspaceId)
       : undefined;
-  return (
-    <E2eeMemberJoin
-      {...props}
-      runtime={platform.e2eeWorkspaces?.runtime}
-      watchClaim
-      accountId={session.data?.user?.id ?? null}
-      email={session.data?.user?.email}
-      emailVerified={session.isOptimistic ? undefined : session.data?.user?.emailVerified}
-      loading={sessionLoading}
-      preview={preview}
-      previewError={previewError}
-      alreadyMember={Boolean(existingWorkspace)}
-      alreadyMemberSlug={existingWorkspace?.slug ?? null}
-      onRetryPreview={retryPreview}
-    />
-  );
+  const shared = {
+    ...props,
+    runtime,
+    accountId: session.data?.user?.id ?? null,
+    email: session.data?.user?.email,
+    emailVerified: session.isOptimistic ? undefined : session.data?.user?.emailVerified,
+    loading: sessionLoading || haltState === 'checking',
+    alreadyMember: Boolean(existingWorkspace),
+    alreadyMemberSlug: existingWorkspace?.slug ?? null,
+  };
+  if (haltState !== 'clear') {
+    return (
+      <E2eeMemberJoin
+        {...shared}
+        watchClaim={false}
+        initialUpgradeRequired={haltState === 'halted'}
+        preview={undefined}
+        previewError={null}
+      />
+    );
+  }
+  return <MemberJoinPreviewRoute {...shared} watchClaim />;
 }
 function isSnapshotBudgetExceeded(cause: unknown): boolean {
   const code = requestFailureCode(cause);
@@ -287,8 +327,10 @@ function parseRecoveryAnchor(
   const pair = /^(\d+):([0-9a-f]{64})$/i.exec(trimmed);
   if (pair) {
     const position = Number(pair[1]);
+    const checkpointHash = pair[2]!.toLowerCase();
     if (Number.isSafeInteger(position) && position >= 0) {
-      return { checkpointPosition: position, checkpointHash: pair[2]!.toLowerCase() };
+      if (position === 0 && checkpointHash !== expected.genesisHash) return null;
+      return { checkpointPosition: position, checkpointHash };
     }
     return null;
   }
@@ -326,6 +368,8 @@ function parseRecoveryAnchor(
       if (parsed.workspaceId !== undefined && parsed.workspaceId !== expected.workspaceId)
         return null;
       if (parsed.genesisHash !== undefined && parsed.genesisHash !== expected.genesisHash)
+        return null;
+      if (parsed.checkpointPosition === 0 && parsed.checkpointHash !== expected.genesisHash)
         return null;
       return {
         checkpointPosition: parsed.checkpointPosition as number,
@@ -380,6 +424,7 @@ function JoinSession({
   offer,
   runtime,
   watchClaim,
+  initialUpgradeRequired,
   accountId,
   email,
   emailVerified,
@@ -405,7 +450,8 @@ function JoinSession({
   const [error, setError] = useState<ReturnType<typeof memberJoinFailureKey> | null>(null);
   const [checkingKey, setCheckingKey] = useState(false);
   const [budgetExceeded, setBudgetExceeded] = useState(false);
-  const [upgradeRequired, setUpgradeRequired] = useState(false);
+  const [upgradeRequiredState, setUpgradeRequired] = useState(Boolean(initialUpgradeRequired));
+  const upgradeRequired = upgradeRequiredState || Boolean(initialUpgradeRequired);
   const [recoveryAnchor, setRecoveryAnchor] = useState<{
     checkpointPosition: number;
     checkpointHash: string;
@@ -435,7 +481,12 @@ function JoinSession({
     void runtime
       .pendingMemberJoin(offer.workspaceId)
       .then((pending) => {
-        if (!disposed && pending?.requestId && sameMemberOffer(pending.offer, offer)) {
+        if (disposed) return;
+        if (pending?.upgradeRequired) {
+          setUpgradeRequired(true);
+          return;
+        }
+        if (pending?.requestId && sameMemberOffer(pending.offer, offer)) {
           setRequest({
             requestId: pending.requestId,
             state: pending.joined ? 'committed' : 'pending',
@@ -447,7 +498,13 @@ function JoinSession({
         }
       })
       .catch((cause: unknown) => {
-        if (!disposed) setError(memberJoinFailureKey(cause));
+        if (!disposed) {
+          if (isUpgradeRequired(cause)) {
+            setUpgradeRequired(true);
+            return;
+          }
+          setError(memberJoinFailureKey(cause));
+        }
       })
       .finally(() => {
         if (!disposed) setRecovering(false);

@@ -744,6 +744,8 @@ async function memberIpcFixture(options = {}) {
       pendingMemberJoin: () => Effect.succeed(null),
       // No locally accepted join: every claim asks the relay first.
       acceptedMemberJoin: () => Effect.succeed(null),
+      isMemberJoinUpgradeHalted: () => Effect.succeed(false),
+      recordMemberJoinUpgradeHalt: () => Effect.void,
       ...options.bootstrap
     },
     host: {

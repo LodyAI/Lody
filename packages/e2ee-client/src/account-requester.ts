@@ -363,29 +363,6 @@ export interface AccountPairingWorkspaceHint {
  * assigns to this account's crypto user. On accept, the admission record is found
  * by its tag-authenticated ledger hash and its signer becomes the endorser.
  */
-const TERMINAL_ACCESS_LOSS_CODES = new Set([
-  'revoked',
-  'removed',
-  'device-revoked',
-  'member-removed',
-  'e2ee_device_revoked',
-  'e2ee_member_removed',
-  'local-evidence-conflict',
-  'e2ee_local-evidence-conflict',
-]);
-
-function isTerminalAccessLoss(error: unknown, depth = 0): boolean {
-  if (!error || depth > 8) return false;
-  if (error instanceof Error && TERMINAL_ACCESS_LOSS_CODES.has(error.message)) return true;
-  if (typeof error === 'object') {
-    const obj = error as Record<string, unknown>;
-    if (typeof obj.code === 'string' && TERMINAL_ACCESS_LOSS_CODES.has(obj.code)) return true;
-    if (typeof obj.reason === 'string' && TERMINAL_ACCESS_LOSS_CODES.has(obj.reason)) return true;
-    if ('cause' in obj && isTerminalAccessLoss(obj.cause, depth + 1)) return true;
-  }
-  return false;
-}
-
 export function makePortableAccountPairingRequester(input: {
   workspaces: () => readonly AccountPairingWorkspaceHint[];
   /** The workspace's host, or `null` when this device already has an active
@@ -804,12 +781,13 @@ export function makePortableAccountPairingRequester(input: {
                 ...endorserOf(joined.view, decoded.success.body.signer),
               });
               if (host.activate)
-                yield* host.activate(hints?.mailboxPreview).pipe(
-                  Effect.catch((error) => {
-                    if (isTerminalAccessLoss(error)) return Effect.fail(error);
-                    return Effect.sync(() => remember('account-pairing-activate', error));
-                  })
-                );
+                yield* host
+                  .activate(hints?.mailboxPreview)
+                  .pipe(
+                    Effect.tapError((error) =>
+                      Effect.sync(() => remember('account-pairing-activate', error))
+                    )
+                  );
               return undefined;
             }
             const checked = yield* verified(hint);
@@ -840,12 +818,13 @@ export function makePortableAccountPairingRequester(input: {
               ...endorserOf(checked.view, decoded.success.body.signer),
             });
             if (host.activate)
-              yield* host.activate(hints?.mailboxPreview).pipe(
-                Effect.catch((error) => {
-                  if (isTerminalAccessLoss(error)) return Effect.fail(error);
-                  return Effect.sync(() => remember('account-pairing-activate', error));
-                })
-              );
+              yield* host
+                .activate(hints?.mailboxPreview)
+                .pipe(
+                  Effect.tapError((error) =>
+                    Effect.sync(() => remember('account-pairing-activate', error))
+                  )
+                );
             return undefined;
           }),
       });

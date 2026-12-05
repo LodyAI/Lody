@@ -179,6 +179,14 @@ export type AccountPairingRefusal =
   | 'pairing-elsewhere';
 const fail = (code: AccountPairingRefusal | 'invalid-input' | 'storage' | 'corrupt') =>
   Object.assign(new Error(`e2ee_${code}`), { code });
+const isUpgradeRequiredFailure = (error: unknown): boolean => {
+  if (error instanceof Error && error.message.includes('upgrade-required')) return true;
+  const code =
+    error && typeof error === 'object' && 'code' in error
+      ? (error as { code: unknown }).code
+      : null;
+  return code === 'upgrade-required' || code === 'e2ee_upgrade-required';
+};
 const isTerminalInstallFailure = (error: unknown): boolean => {
   if (
     error instanceof Error &&
@@ -391,6 +399,8 @@ export interface AccountPairingStore {
     state: AccountPairingTerminal,
     at: number
   ): Effect.Effect<void, unknown>;
+  isUpgradeHalted?(lookupId: string): Effect.Effect<boolean, unknown>;
+  recordUpgradeHalt?(lookupId: string, at: number): Effect.Effect<void, unknown>;
   /** This device's most recently created request. */
   latestRequest(): Effect.Effect<AccountPairingRequestRecord | null, unknown>;
   hasRequest(lookupId: string): Effect.Effect<boolean, unknown>;
@@ -429,7 +439,7 @@ export interface AccountPairingState {
   direction: 'requester-shows' | 'approver-shows';
   pairingString: string | null;
   expiresAt: number;
-  status: 'waiting' | 'joined' | 'declined' | 'expired';
+  status: 'waiting' | 'joined' | 'declined' | 'expired' | 'upgrade-required';
   workspaces: {
     workspaceId: string;
     name: string;
@@ -543,6 +553,29 @@ export function makeAccountPairing(input: {
   const usingCode = <A, E, R>(code: string, use: (secret: Uint8Array) => Effect.Effect<A, E, R>) =>
     Effect.acquireUseRelease(parseCode(code), use, (secret) => Effect.sync(() => secret.fill(0)));
 
+  const upgradeHalted = new Set<string>();
+  const isHalted = (lookupId: string) =>
+    upgradeHalted.has(lookupId)
+      ? Effect.succeed(true)
+      : store.isUpgradeHalted
+        ? Effect.tap(sql(store.isUpgradeHalted(lookupId)), (halted) =>
+            Effect.sync(() => {
+              if (halted) upgradeHalted.add(lookupId);
+            })
+          )
+        : Effect.succeed(false);
+  const recordHalt = (lookupId: string) =>
+    Effect.flatMap(
+      store.recordUpgradeHalt ? sql(store.recordUpgradeHalt(lookupId, now())) : Effect.void,
+      () =>
+        Effect.sync(() => {
+          upgradeHalted.add(lookupId);
+          secrets.get(lookupId)?.fill(0);
+          secrets.delete(lookupId);
+          permanentlyFailed.delete(lookupId);
+          verifiedSigners.delete(lookupId);
+        })
+    );
   const terminal = (lookupId: string) =>
     Effect.map(sql(store.terminal(lookupId)), (state) => (state ? { state } : undefined));
   /** First terminal state wins; it is never replaced or revived. */
@@ -583,10 +616,12 @@ export function makeAccountPairing(input: {
       knownWorkspaces ?? (yield* requesterWorkspaces(undefined, requestedGeneses(request)));
     const joined = yield* sql(joinedSet(row.lookup_id));
     const settled = (yield* terminal(row.lookup_id))?.state;
+    const halted = yield* isHalted(row.lookup_id);
     const secret = secrets.get(row.lookup_id);
     const covered = coverage.get(row.lookup_id);
-    const status: AccountPairingState['status'] =
-      settled === 'approved'
+    const status: AccountPairingState['status'] = halted
+      ? 'upgrade-required'
+      : settled === 'approved'
         ? 'joined'
         : settled === 'declined'
           ? 'declined'
@@ -653,7 +688,7 @@ export function makeAccountPairing(input: {
   /** Ends the latest request locally if it is past its own expiry or its secret is gone. */
   const expireStale = Effect.fnUntraced(function* () {
     const row = yield* sql(latestRequest());
-    if (!row || (yield* terminal(row.lookup_id))) return row;
+    if (!row || (yield* terminal(row.lookup_id)) || (yield* isHalted(row.lookup_id))) return row;
     if (now() >= row.expires_at || !secrets.has(row.lookup_id))
       yield* settle(row.lookup_id, 'requester', 'expired');
     return row;
@@ -778,7 +813,8 @@ export function makeAccountPairing(input: {
   const accountPairingRequest = Effect.fnUntraced(function* () {
     const row = yield* expireStale();
     if (!row) return null;
-    if (yield* terminal(row.lookup_id)) return yield* stateOf(row);
+    if ((yield* terminal(row.lookup_id)) || (yield* isHalted(row.lookup_id)))
+      return yield* stateOf(row);
     const request = yield* fromResult(decodePairingRequest(row.request), 'corrupt');
     const secret = secrets.get(row.lookup_id)!;
     const claim = yield* relay.claim(row.lookup_id);
@@ -818,6 +854,10 @@ export function makeAccountPairing(input: {
             );
             if (Result.isFailure(signer)) {
               rememberDesktopE2eeFailure('account-pairing-approver', signer.failure);
+              if (isUpgradeRequiredFailure(signer.failure)) {
+                yield* recordHalt(row.lookup_id);
+                return;
+              }
               continue;
             }
             signerHex = hex(signer.success);
@@ -884,6 +924,10 @@ export function makeAccountPairing(input: {
           for (const { workspace, accepted } of installed) {
             if (Result.isFailure(accepted)) {
               rememberDesktopE2eeFailure('account-pairing-accept', accepted.failure);
+              if (isUpgradeRequiredFailure(accepted.failure)) {
+                yield* recordHalt(row.lookup_id);
+                return;
+              }
               const code =
                 accepted.failure &&
                 typeof accepted.failure === 'object' &&

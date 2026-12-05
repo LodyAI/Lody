@@ -1012,6 +1012,196 @@ describe('checkpoint joins for member invitations and account pairing', () => {
     expect(toHex(replayed.head.toBytes())).toBe(toHex(f.view.head.toBytes()));
   });
 
+  it('rejects position-0 checkpoint anchor when checkpointHash does not match genesis', async () => {
+    const { Cause } = await import('effect');
+    const f = await buildCheckpointedLedger();
+    const wrongHash = ok(Bytes.recordHash(new Uint8Array(32).fill(0xee)));
+    const exit = await Effect.runPromiseExit(
+      joinWorkspaceFromAnchor({
+        anchor: { kind: 'checkpoint', genesis: f.genesis, position: 0, checkpointHash: wrongHash },
+      }).pipe(
+        Effect.provide(Layer.succeed(LedgerJoinSource, makeMemoryJoinSource(f.records, new Map())))
+      )
+    );
+    expect(exit._tag).toBe('Failure');
+    if (exit._tag === 'Failure') {
+      const err = Cause.squash(exit.cause);
+      expect((err as { code?: string }).code).toBe('conflict');
+    }
+  });
+
+  it('propagates transient activation errors in account pairing instead of marking joined', async () => {
+    const f = await buildCheckpointedLedger();
+    const snapshots = new Map([[toHex(f.stateDigest.toBytes()), f.snapshotBytes]]);
+    const joinSource = makeMemoryJoinSource(f.records, snapshots);
+    const membershipId = '01'.repeat(16);
+    const requester = makePortableAccountPairingRequester({
+      accountId: 'acct1111',
+      workspaces: () => [
+        {
+          workspaceId: 'ws-transient',
+          name: 'Team',
+          genesisHash: toHex(f.genesis.toBytes()),
+          membershipId,
+        },
+      ],
+      history: () => Effect.fail(new Error('unexpected legacy history call')),
+      joinSource: () => joinSource,
+      host: () =>
+        Effect.succeed({
+          workspaceId: 'ws-transient',
+          genesisHash: toHex(f.genesis.toBytes()),
+          pendingPersonalJoin: () => Effect.succeed(null),
+          prepareAccountIdentity: () =>
+            Effect.succeed({
+              possessionEvidence: f.newDeviceAdmission.evidence,
+              credentialHash: new Uint8Array(32).fill(2),
+            }),
+          acceptAccountHistory: () => Effect.fail(new Error('unexpected legacy accept')),
+          acceptAccountCheckpoint: () => Effect.void,
+          activate: () => Effect.fail(new Error('e2ee_network_unavailable')),
+        }),
+    });
+    const list = await Effect.runPromise(requester());
+    const admissionHash = hashRecordBytes(f.admissionRecord).toBytes();
+    const exit = await Effect.runPromiseExit(
+      list[0]!.acceptHistory(admissionHash, {
+        possessionEvidence: f.newDeviceAdmission.evidence,
+        credentialHash: new Uint8Array(32).fill(2),
+      })
+    );
+    expect(exit._tag).toBe('Failure');
+  });
+
+  it('persists upgrade-required halt in account pairing and stops polling', async () => {
+    const { makeAccountPairing, pairingApprovalOf } = await import('../src/account-pairing');
+    const { derivePairingKeys, encodePairingApproval, pairingApprovalTag, parsePairingString } =
+      await import('@lody/e2ee-core/protocol');
+    const f = await buildCheckpointedLedger();
+    const halted = new Set<string>();
+    const terminals = new Map<string, string>();
+    const requests: {
+      lookupId: string;
+      request: Uint8Array;
+      requestTag: string;
+      direction: 'requester-shows' | 'approver-shows';
+      expiresAt: number;
+    }[] = [];
+    const store = {
+      terminal: (id: string) => Effect.succeed((terminals.get(id) as never) ?? null),
+      settle: (id: string, _role: 'requester' | 'approver', state: string) =>
+        Effect.sync(() => {
+          if (!terminals.has(id)) terminals.set(id, state);
+        }),
+      isUpgradeHalted: (id: string) => Effect.succeed(halted.has(id)),
+      recordUpgradeHalt: (id: string) =>
+        Effect.sync(() => {
+          halted.add(id);
+        }),
+      latestRequest: () => Effect.succeed(requests.at(-1) ?? null),
+      hasRequest: (id: string) => Effect.succeed(requests.some((r) => r.lookupId === id)),
+      insertRequest: (row: (typeof requests)[number]) =>
+        Effect.sync(() => {
+          requests.push(row);
+        }),
+      joined: () => Effect.succeed(new Set<string>()),
+      addJoined: () => Effect.void,
+      approvedRequest: () => Effect.succeed(null),
+      insertApprovedRequest: () => Effect.void,
+      admissionsByLookup: () => Effect.succeed([]),
+      admissionByKey: () => Effect.succeed(null),
+      insertAdmission: () => Effect.void,
+      setAdmissionInvitation: () => Effect.void,
+    };
+    let claimCalls = 0;
+    let submitted: {
+      lookupId: string;
+      requestHex: string;
+      requestTagHex: string;
+      approvalHex?: string;
+      approvalTagHex?: string;
+    } | null = null;
+    const pairing = makeAccountPairing({
+      account: 'acct1111',
+      store: store as never,
+      relay: {
+        submit: (req: { lookupId: string; requestHex: string; requestTagHex: string }) =>
+          Effect.sync(() => {
+            submitted = {
+              lookupId: req.lookupId,
+              requestHex: req.requestHex,
+              requestTagHex: req.requestTagHex,
+            };
+          }),
+        claim: () =>
+          Effect.sync(() => {
+            claimCalls++;
+            return {
+              status: 'approved' as const,
+              approvals: submitted?.approvalHex
+                ? [
+                    {
+                      approvalHex: submitted.approvalHex,
+                      approvalTagHex: submitted.approvalTagHex!,
+                    },
+                  ]
+                : [],
+              invitations: [],
+            };
+          }),
+        lookup: () => Effect.succeed(null),
+        approve: () => Effect.void,
+        decline: () => Effect.void,
+      } as never,
+      deviceName: 'Test Device',
+      approverWorkspaces: () => Effect.succeed([]),
+      requesterWorkspaces: () =>
+        Effect.succeed([
+          {
+            workspaceId: 'ws-v8',
+            name: 'V8 Team',
+            genesis: f.genesis.toBytes(),
+            identity: () =>
+              Effect.succeed({
+                possessionEvidence: f.newDeviceAdmission.evidence,
+                credentialHash: new Uint8Array(32).fill(2),
+              }),
+            admissionSigner: () =>
+              Effect.fail(
+                Object.assign(new Error('e2ee_upgrade-required'), { code: 'upgrade-required' })
+              ),
+            acceptHistory: () => Effect.void,
+          },
+        ]),
+    });
+    const started = await Effect.runPromise(pairing.requestAccountPairing({}));
+    expect(started.status).toBe('waiting');
+    const secret = ok(parsePairingString(started.pairingString!));
+    const keys = ok(derivePairingKeys(secret));
+    const requestBytes = new Uint8Array(Buffer.from(submitted!.requestHex, 'hex'));
+    const { sha256 } = await import('@noble/hashes/sha2.js');
+    const approval = pairingApprovalOf(sha256(requestBytes), [
+      {
+        genesis: f.genesis.toBytes(),
+        approver: new Uint8Array(32).fill(7),
+        record: f.admissionRecord,
+      },
+    ]);
+    const approvalBytes = ok(encodePairingApproval(approval));
+    const approvalTag = ok(pairingApprovalTag(keys, approval));
+    submitted!.approvalHex = toHex(approvalBytes);
+    submitted!.approvalTagHex = toHex(approvalTag);
+
+    const polled = await Effect.runPromise(pairing.accountPairingRequest());
+    expect(polled?.status).toBe('upgrade-required');
+    expect(halted.has(started.lookupId)).toBe(true);
+    expect(claimCalls).toBe(1);
+
+    const polledAgain = await Effect.runPromise(pairing.accountPairingRequest());
+    expect(polledAgain?.status).toBe('upgrade-required');
+    expect(claimCalls).toBe(1);
+  });
+
   it('personalLedgerControl aligns LedgerFeed suffix budget above 16384 records for checkpoint joins', async () => {
     const { personalLedgerControl } = await import('../src/ledger');
     const {

@@ -1211,11 +1211,19 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
     offer: E2eeMemberOffer;
     keyPackageHex: string;
   };
+  const isUpgradeRequiredReceipt = (row: { readonly receipt: Uint8Array | null } | null) =>
+    Effect.gen(function* () {
+      if (!row?.receipt) return false;
+      const decoded = yield* parse<{ kind?: unknown }>(row.receipt).pipe(
+        Effect.catch(() => Effect.succeed(null))
+      );
+      return decoded?.kind === 'upgrade-required';
+    });
   const memberOriginal = (p: PreparedPersonalIdentity) =>
     Effect.gen(function* () {
       const row = yield* pairings.load(key(p, 'claim'));
       // A settled join (its terminal receipt written) is over: never pending or claimable.
-      if (!row || row.receipt) return null;
+      if (!row || (row.receipt && !(yield* isUpgradeRequiredReceipt(row)))) return null;
       const saved = yield* parse<MemberOriginal>(row.original);
       if (saved.version !== 1 || saved.kind !== 'member') return yield* fail('conflict');
       return saved;
@@ -1531,10 +1539,13 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           // accepted from the verified history. It is a display hint for a reopened page,
           // which still claims once; it grants nothing.
           const joined = !!(yield* pairings.load(key(found.p, 'approval')));
+          const claimRow = yield* pairings.load(key(found.p, 'claim'));
+          const upgradeRequired = yield* isUpgradeRequiredReceipt(claimRow);
           return {
             offer: found.saved.offer,
             requestId: found.p.offer.pairingSessionId,
             ...(joined ? { joined: true as const } : {}),
+            ...(upgradeRequired ? { upgradeRequired: true as const } : {}),
           };
         })
       ),

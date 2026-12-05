@@ -458,7 +458,13 @@ export function E2eeAccountPairingRequest(props: {
         </p>
       )}
 
-      {terminal && <p role="status">{t(`e2ee.accountPair.request.${state.status}`)}</p>}
+      {terminal && (
+        <p role="status">
+          {state.status === 'upgrade-required'
+            ? t('e2ee.team.joinUpgrade')
+            : t(`e2ee.accountPair.request.${state.status}`)}
+        </p>
+      )}
       {entering && (
         <>
           {canScan &&

@@ -55,7 +55,7 @@ export type E2eeAccountPairingRequestState = {
   pairingString: string | null;
   /** The authenticated expiry this device created; never extended by a retry. */
   expiresAt: number;
-  status: 'waiting' | 'joined' | 'declined' | 'expired';
+  status: 'waiting' | 'joined' | 'declined' | 'expired' | 'upgrade-required';
   /** `blocked`: an unrelated, unfinished per-workspace pairing on this device must be
    * finished or cancelled before this workspace can be installed. */
   workspaces: (E2eeAccountPairingWorkspace & {

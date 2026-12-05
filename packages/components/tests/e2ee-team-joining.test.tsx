@@ -1518,6 +1518,45 @@ describe('encrypted team joining', () => {
     }
   });
 
+  it('rejects position-0 recovery anchor whose hash does not match genesis and immediately halts reopened upgrade-required joins', async () => {
+    const emailOffer = {
+      version: 2 as const,
+      workspaceId: 'ws-email-pos0',
+      token: '44'.repeat(32),
+      genesisHash: '11'.repeat(32),
+      expiresAt: Date.now() + 60_000,
+      mode: 'email' as const,
+    };
+    let claimCalls = 0;
+    await render(
+      <E2eeMemberJoin
+        offer={emailOffer}
+        runtime={{
+          prepareMemberJoin: async () => ({ requestId: 'r-pos0', state: 'pending' as const }),
+          pendingMemberJoin: async () => ({
+            offer: emailOffer,
+            requestId: 'r-pos0',
+            upgradeRequired: true,
+          }),
+          claimMemberJoin: async () => {
+            claimCalls++;
+            return { ready: false, state: 'pending' as const };
+          },
+        }}
+        accountId="u1"
+        emailVerified
+        preview={undefined}
+        onSignInRequested={() => {}}
+        onEmailVerificationRequested={() => {}}
+        onWorkspaceRequested={() => {}}
+        onHomeRequested={() => {}}
+      />
+    );
+    await settle();
+    expect(claimCalls).toBe(0);
+    expect(container.querySelector('[data-testid="e2ee-upgrade-required-panel"]')).not.toBeNull();
+  });
+
   it('accountPairingHints preserves valid membershipId for non-owner members', async () => {
     const { accountPairingHints } = await import('@/lib/e2ee-account-pairing-ipc');
     const membershipId = '22'.repeat(16);

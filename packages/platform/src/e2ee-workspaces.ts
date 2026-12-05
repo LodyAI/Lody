@@ -271,6 +271,7 @@ export interface E2eeWorkspaceRuntime
     offer: import('@lody/cloud-api').E2eeMemberOffer;
     requestId: string | null;
     joined?: boolean;
+    upgradeRequired?: boolean;
   } | null>;
   memberJoinRequests?(
     workspaceId: string

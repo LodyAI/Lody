@@ -820,18 +820,24 @@ export class E2eeIpc extends ProductWindowIpcService {
     sender()
     const scope = this.memberScope(workspaceId)
     return scope((owner) =>
-      Effect.map(owner.bootstrap.pendingMemberJoin(workspaceId), (pending) =>
-        pending && !pending.legacy
-          ? {
-              offer: pending.offer,
-              requestId: pending.keyPackageHex
-                ? Buffer.from(
-                    decodeMemberKeyPackage(pending.keyPackageHex).request.requestId.toBytes()
-                  ).toString('hex')
-                : null
-            }
+      Effect.gen(function* () {
+        const upgradeHalted = yield* owner.bootstrap.isMemberJoinUpgradeHalted(workspaceId)
+        const pending = yield* owner.bootstrap.pendingMemberJoin(workspaceId)
+        if (pending && !pending.legacy) {
+          return {
+            offer: pending.offer,
+            requestId: pending.keyPackageHex
+              ? Buffer.from(
+                  decodeMemberKeyPackage(pending.keyPackageHex).request.requestId.toBytes()
+                ).toString('hex')
+              : null,
+            ...(upgradeHalted ? { upgradeRequired: true } : {})
+          }
+        }
+        return upgradeHalted
+          ? { offer: null as never, requestId: null, upgradeRequired: true }
           : null
-      )
+      })
     ).catch((error) => {
       if (error instanceof Error && error.message === 'e2ee_missing-binding') return null
       throw error

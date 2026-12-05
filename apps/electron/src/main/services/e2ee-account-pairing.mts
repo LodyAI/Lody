@@ -32,6 +32,7 @@ export type {
 export function makeSqliteAccountPairingStore(db: DatabaseSync): AccountPairingStore {
   db.exec(`
     CREATE TABLE IF NOT EXISTS account_pairing_terminal(lookup_id TEXT PRIMARY KEY,role TEXT NOT NULL CHECK(role IN('requester','approver')),state TEXT NOT NULL CHECK(state IN('approved','declined','expired','cancelled')),settled_at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS account_pairing_upgrade_halts(lookup_id TEXT PRIMARY KEY,halted_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS account_pairing_requests(lookup_id TEXT PRIMARY KEY,request BLOB NOT NULL,request_tag TEXT NOT NULL,direction TEXT NOT NULL,expires_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS account_pairing_joined(lookup_id TEXT NOT NULL,workspace_id TEXT NOT NULL,PRIMARY KEY(lookup_id,workspace_id));
     CREATE TABLE IF NOT EXISTS account_pairing_approved_requests(lookup_id TEXT PRIMARY KEY,request BLOB NOT NULL,request_tag TEXT NOT NULL);
@@ -69,6 +70,18 @@ export function makeSqliteAccountPairingStore(db: DatabaseSync): AccountPairingS
         db.prepare(
           'INSERT OR IGNORE INTO account_pairing_terminal(lookup_id,role,state,settled_at) VALUES(?,?,?,?)'
         ).run(lookupId, role, state, at)
+      }),
+    isUpgradeHalted: (lookupId) =>
+      sql(() =>
+        Boolean(
+          db.prepare('SELECT 1 FROM account_pairing_upgrade_halts WHERE lookup_id=?').get(lookupId)
+        )
+      ),
+    recordUpgradeHalt: (lookupId, at) =>
+      sql(() => {
+        db.prepare(
+          'INSERT OR IGNORE INTO account_pairing_upgrade_halts(lookup_id,halted_at) VALUES(?,?)'
+        ).run(lookupId, at)
       }),
     latestRequest: () =>
       sql(() => {

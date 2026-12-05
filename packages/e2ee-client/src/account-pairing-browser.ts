@@ -175,6 +175,22 @@ export function makeIndexedDbAccountPairingStore(options: {
         };
         return () => undefined;
       }),
+    isUpgradeHalted: (lookupId) =>
+      transact(['terminal'], 'readonly', (tx) => {
+        const row = read(tx.objectStore('terminal').get(`upgrade:${lookupId}`));
+        return () => Boolean(row());
+      }),
+    recordUpgradeHalt: (lookupId, at) =>
+      transact(['terminal'], 'readwrite', (tx) => {
+        const store = tx.objectStore('terminal');
+        const key = `upgrade:${lookupId}`;
+        const existing = store.get(key);
+        existing.onsuccess = () => {
+          if (!existing.result)
+            store.add({ lookupId: key, role: 'requester', state: 'upgrade', at });
+        };
+        return () => undefined;
+      }),
     latestRequest: () =>
       transact(['requests'], 'readonly', (tx) => {
         const cursor = tx.objectStore('requests').openCursor(null, 'prev');
