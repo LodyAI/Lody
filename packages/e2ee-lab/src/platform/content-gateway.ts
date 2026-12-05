@@ -175,6 +175,19 @@ export const makeLabContentGateway = Effect.fnUntraced(function* (input: {
       headers: accepted ? [['stream-snapshot-offset', accepted.offset]] : [],
     });
   });
+  /** After every awaited signature check: the genuine current view continues the admitted one
+   * and still lets the principal write. Callers dispatch with no await in between. */
+  const writable = (admitted: LedgerView, principal: Bytes.SigningPublicKey) =>
+    Effect.gen(function* () {
+      const fresh = yield* current();
+      yield* Effect.fromResult(requireLedgerContinuation(admitted, fresh)).pipe(
+        Effect.mapError(() => new LabContentGatewayError({ status: 403 }))
+      );
+      const permission = yield* Effect.fromResult(contentPermissions(fresh, principal)).pipe(
+        Effect.mapError(() => new LabContentGatewayError({ status: 403 }))
+      );
+      if (!permission.mayWriteDocument) return yield* new LabContentGatewayError({ status: 403 });
+    });
   const write = (request: Request & { readonly method: 'PUT' | 'POST' }) =>
     operations.run(
       serial.withPermit(
@@ -183,19 +196,12 @@ export const makeLabContentGateway = Effect.fnUntraced(function* (input: {
             method = request.method;
           if (!['PUT', 'POST'].includes(method) || (method === 'PUT' && body.length))
             return yield* new LabContentGatewayError({ status: 403 });
-          const authorize = Effect.fnUntraced(function* () {
-            const view = yield* current(),
-              permission = yield* Effect.fromResult(contentPermissions(view, principal));
-            if (!permission.mayWriteDocument)
-              return yield* new LabContentGatewayError({ status: 403 });
-            if (method === 'POST') {
-              const admission = { genesis: anchor, resource, model, view, device: principal, body };
-              yield* admitStreamsUpdateBatchEffect(admission);
-            }
-            return undefined;
-          });
-          yield* authorize();
-          yield* authorize();
+          const view = yield* current();
+          if (method === 'POST') {
+            const admission = { genesis: anchor, resource, model, view, device: principal, body };
+            yield* admitStreamsUpdateBatchEffect(admission);
+          }
+          yield* writable(view, principal);
           return yield* invoke(url, method, method === 'POST' ? body : undefined);
         })
       )
@@ -268,12 +274,11 @@ export const makeLabContentGateway = Effect.fnUntraced(function* (input: {
           if (tail.status !== 200 || !(yield* snapshotBoundary(offset)))
             return yield* new LabContentGatewayError({ status: 409 });
           if (!row) row = yield* store.reserve({ offset, signer, body, issuedAt, expiresAt });
-          // HEAD and fixed native verification awaited: recheck the genuine current
-          // epoch/writer and original credential window immediately before dispatch.
-          const fresh = yield* current();
+          const admitted = yield* current();
+          yield* admitStreamsSnapshotEffect(admission(admitted));
           yield* credentialsValid();
           yield* credentialsValid(row);
-          yield* admitStreamsSnapshotEffect(admission(fresh));
+          yield* writable(admitted, principal);
           if (row.body === null) return yield* new LabContentGatewayError({ status: 409 });
           const reply = yield* invoke(
             `${url}/snapshot/${encodeURIComponent(offset)}`,

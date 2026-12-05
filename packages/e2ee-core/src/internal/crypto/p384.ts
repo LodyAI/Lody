@@ -316,19 +316,22 @@ export function verifyDeviceSignatureEffect(
   encoding: Uint8Array,
   signature: unknown
 ): Effect.Effect<void, ValidationError | NativeSignatureError> {
+  const key = publicKey instanceof Uint8Array ? new Uint8Array(publicKey) : undefined;
+  const sig = signature instanceof Uint8Array ? new Uint8Array(signature) : undefined;
+  const data =
+    domain instanceof Uint8Array && encoding instanceof Uint8Array
+      ? deviceSigningInput(domain, encoding)
+      : undefined;
   return Effect.suspend(() => {
-    if (!(publicKey instanceof Uint8Array) || !p384SignatureValid(signature))
+    if (!key || !data || !p384SignatureValid(sig))
       return Effect.fail(new ValidationError({ code: 'bad-signature' }));
-    const id = hexOf(publicKey);
-    if (!deviceVerifyKeys.has(id) && !p384PublicKeyValid(publicKey))
+    if (!deviceVerifyKeys.has(hexOf(key)) && !p384PublicKeyValid(key))
       return Effect.fail(new ValidationError({ code: 'invalid-key' }));
-    const sig = new Uint8Array(signature as Uint8Array);
-    const data = deviceSigningInput(domain, encoding);
     return Effect.uninterruptible(
       Effect.tryPromise({
         try: async () => {
-          const key = await deviceVerifyKey(publicKey);
-          if ((await subtle().verify(ECDSA_SHA384, key, sig, data)) !== true)
+          const imported = await deviceVerifyKey(key);
+          if ((await subtle().verify(ECDSA_SHA384, imported, sig!, data)) !== true)
             throw new ValidationError({ code: 'bad-signature' });
         },
         catch: nativeFailure,

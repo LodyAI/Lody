@@ -1,3 +1,4 @@
+import { openAuthenticatedDocument } from '../src/internal/content';
 import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import {
   admitDeviceOperation,
@@ -2419,6 +2420,53 @@ describe('ledger-bound signed document workflows', () => {
     expect(code(await openDocP(f.view(), f.scope, f.key, broken))).toBe(
       'content-authentication-failed'
     );
+  });
+  it('authenticates and opens with the scope and binding captured at the call, not across the await', async () => {
+    const f = ledgerFixture();
+    const binding = new Uint8Array([5, 6, 7]);
+    const frame = await Effect.runPromise(
+      Documents.sealDocument({
+        scope: f.scope,
+        documentKey: f.key,
+        signer: f.owner.ledgerSigner,
+        ledger: () => Effect.succeed(f.view()),
+        plaintext: new Uint8Array([7, 8]),
+        additionalData: binding,
+      })
+    );
+    const scope = { ...f.scope };
+    const additionalData = new Uint8Array(binding);
+    const authenticating = Effect.runPromise(
+      Documents.authenticateDocument(f.view(), scope, frame, additionalData)
+    );
+    scope.resource = 'other-resource';
+    additionalData.fill(0);
+    const authenticated = await authenticating;
+    expect(authenticated.header.resource).toBe(f.scope.resource);
+    const opened = Result.getOrThrow(openAuthenticatedDocument(authenticated, f.key));
+    expect([...opened.plaintext]).toEqual([7, 8]);
+  });
+  it('refuses to seal with a signer whose key is not the one the ledger registered for its deviceId', async () => {
+    const f = ledgerFixture();
+    const impostor = f.phone.ledgerSigner;
+    const forged = Object.freeze({
+      ...impostor,
+      deviceId: f.owner.ledgerSigner.deviceId,
+      signDevice: impostor.signDevice.bind(impostor),
+      signControl: impostor.signControl.bind(impostor),
+    });
+    const sealed = await Effect.runPromise(
+      Effect.result(
+        Documents.sealDocument({
+          scope: f.scope,
+          documentKey: f.key,
+          signer: forged,
+          ledger: () => Effect.succeed(f.view()),
+          plaintext: new Uint8Array([7]),
+        })
+      )
+    );
+    expect(code(sealed)).toBe('invalid-signer-device');
   });
   it('retains revoked historical authors while rejecting new seals and changed scope', async () => {
     const f = ledgerFixture();

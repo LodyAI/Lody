@@ -2,6 +2,7 @@ import { Effect, Result } from 'effect';
 import * as Bytes from '../foundation/bytes';
 import { ContentError } from '../foundation/errors';
 import { concat } from '../foundation/concat';
+import { bytesEqual } from '../foundation/cbor';
 import { keyId } from '../foundation/identifiers';
 import {
   deviceContentPermissions,
@@ -98,7 +99,7 @@ export function sealDocument(input: {
           () => new ContentError({ code: 'invalid-signer-device' })
         )
       );
-      const signingKey = new Uint8Array(capability.keyBundle.signingPublicKey);
+      const claimedKey = new Uint8Array(capability.keyBundle.signingPublicKey);
       const lookup = input.ledger;
       const continuationOffset = input.continuationOffset;
       return yield* Effect.acquireUseRelease(
@@ -107,6 +108,14 @@ export function sealDocument(input: {
           Effect.gen(function* () {
             const view = yield* lookup();
             yield* Effect.fromResult(boundAuthority(view, scope, signer, 'seal'));
+            const signingKey = yield* Effect.fromResult(
+              Result.mapError(
+                historicalDeviceSigningKey(view, signer),
+                () => new ContentError({ code: 'unauthorized' })
+              )
+            );
+            if (!bytesEqual(signingKey, claimedKey))
+              return yield* new ContentError({ code: 'invalid-signer-device' });
             const header: ContentHeader = {
               ...scope,
               docEpoch: 0,
@@ -163,8 +172,14 @@ export function authenticateDocument(
   frame: Uint8Array,
   additionalData?: Uint8Array
 ): Effect.Effect<AuthenticatedContent, ContentError> {
-  return Effect.flatMap(Effect.fromResult(parseContentFrame(frame, scope.purpose)), (parsed) =>
-    authenticateParsed(view, scope, parsed, additionalData)
+  const owned = Result.gen(function* () {
+    const ownedScope: ContentScope = Object.freeze({ ...scope });
+    const binding = yield* copyContentAdditionalData(additionalData);
+    const parsed = yield* parseContentFrame(frame, ownedScope.purpose);
+    return { ownedScope, binding, parsed };
+  });
+  return Effect.flatMap(Effect.fromResult(owned), ({ ownedScope, binding, parsed }) =>
+    authenticateParsed(view, ownedScope, parsed, binding)
   );
 }
 
@@ -189,11 +204,12 @@ const authenticatedProofs = new WeakMap<
   }
 >();
 
+/** `scope`, `parsed` and `additionalData` are owned by the caller's entry point, never a borrowed argument. */
 function authenticateParsed(
   view: LedgerView,
-  scope: ContentScope,
+  scope: Readonly<ContentScope>,
   parsed: ParsedContentFrame,
-  additionalData?: Uint8Array
+  additionalData: Uint8Array
 ): Effect.Effect<AuthenticatedContent, ContentError> {
   return Effect.gen(function* () {
     const signer = yield* Effect.fromResult(
@@ -227,7 +243,7 @@ function authenticateParsed(
       author,
     }) as AuthenticatedContent;
     authenticatedProofs.set(result, {
-      scope: Object.freeze({ ...scope }),
+      scope,
       parsed,
       additionalData,
     });
