@@ -739,6 +739,12 @@ export interface SessionChatInputAreaProps {
   /** This session's turns; Up/Down in an empty composer steps through its sent messages. */
   messageHistory?: ConversationView | null;
   disableImageUpload?: boolean;
+  /**
+   * The session's runtime explicitly refused image prompts. Images from paste,
+   * drop or the picker are skipped with a visible reason; other files stay
+   * attachable.
+   */
+  imageInputUnsupported?: boolean;
   /** Called when a comment reference chip is clicked to navigate to the comment */
   onNavigateToComment?: (reference: CommentReferencePayload) => void;
   /** Called whenever comment references currently attached to the input change. */
@@ -856,6 +862,7 @@ export const SessionChatInputArea = memo(
       onInputValueChange,
       messageHistory,
       disableImageUpload = false,
+      imageInputUnsupported = false,
       onNavigateToComment,
       onCommentReferencesChange,
       onVisualAnnotationReferencesChange,
@@ -1100,6 +1107,10 @@ export const SessionChatInputArea = memo(
     const imageSelectionSkippedLabel = t(
       'sessions.imageSelectionSkipped',
       'Some images were not added'
+    );
+    const imageInputUnsupportedMessage = t(
+      'sessions.imageInputUnsupported',
+      'This Agent or model does not support image input.'
     );
     const showImageSelectionIssues = useCallback(
       (issues: string[]) => {
@@ -1651,8 +1662,15 @@ export const SessionChatInputArea = memo(
         if (files.length > 0) {
           const { images: selectedImages, attachments: selectedAttachments } =
             splitImageAndFileAttachments(files);
-          const images = disableImageUpload ? [] : selectedImages;
-          const attachments = disableImageUpload ? files : selectedAttachments;
+          if (imageInputUnsupported && selectedImages.length > 0) {
+            showImageSelectionIssues([imageInputUnsupportedMessage]);
+          }
+          const images = disableImageUpload || imageInputUnsupported ? [] : selectedImages;
+          const attachments = imageInputUnsupported
+            ? selectedAttachments
+            : disableImageUpload
+              ? files
+              : selectedAttachments;
           if (images.length > 0) {
             handleAddFiles(images, 'file_input');
           }
@@ -1662,7 +1680,14 @@ export const SessionChatInputArea = memo(
         }
         event.target.value = '';
       },
-      [disableImageUpload, enqueueFileAttachments, handleAddFiles]
+      [
+        disableImageUpload,
+        enqueueFileAttachments,
+        handleAddFiles,
+        imageInputUnsupported,
+        imageInputUnsupportedMessage,
+        showImageSelectionIssues,
+      ]
     );
 
     const handleAttachmentAddClick = useCallback(() => {
@@ -1831,8 +1856,15 @@ export const SessionChatInputArea = memo(
         // ones); everything else is a file attachment.
         const { images: pastedImages, attachments: pastedAttachments } =
           splitImageAndFileAttachments(files);
-        const images = disableImageUpload ? [] : pastedImages;
-        const attachments = disableImageUpload ? files : pastedAttachments;
+        if (imageInputUnsupported && pastedImages.length > 0) {
+          showImageSelectionIssues([imageInputUnsupportedMessage]);
+        }
+        const images = disableImageUpload || imageInputUnsupported ? [] : pastedImages;
+        const attachments = imageInputUnsupported
+          ? pastedAttachments
+          : disableImageUpload
+            ? files
+            : pastedAttachments;
         if (images.length > 0) {
           handleAddFiles(images, 'paste');
         }
@@ -1840,7 +1872,14 @@ export const SessionChatInputArea = memo(
           enqueueFileAttachments(attachments);
         }
       },
-      [disableImageUpload, enqueueFileAttachments, handleAddFiles]
+      [
+        disableImageUpload,
+        enqueueFileAttachments,
+        handleAddFiles,
+        imageInputUnsupported,
+        imageInputUnsupportedMessage,
+        showImageSelectionIssues,
+      ]
     );
     const insertSessionMention = useCallback(
       (sessionId: string, options?: { at?: number; replaceEnd?: number }) => {
@@ -1942,8 +1981,15 @@ export const SessionChatInputArea = memo(
         }
         const { images: droppedImages, attachments: droppedAttachments } =
           splitImageAndFileAttachments(files);
-        const images = disableImageUpload ? [] : droppedImages;
-        const attachments = disableImageUpload ? files : droppedAttachments;
+        if (imageInputUnsupported && droppedImages.length > 0) {
+          showImageSelectionIssues([imageInputUnsupportedMessage]);
+        }
+        const images = disableImageUpload || imageInputUnsupported ? [] : droppedImages;
+        const attachments = imageInputUnsupported
+          ? droppedAttachments
+          : disableImageUpload
+            ? files
+            : droppedAttachments;
         if (images.length > 0) {
           handleAddFiles(images, 'drop');
         }
@@ -1951,7 +1997,15 @@ export const SessionChatInputArea = memo(
           enqueueFileAttachments(attachments);
         }
       },
-      [disableImageUpload, enqueueFileAttachments, handleAddFiles, isArchived]
+      [
+        disableImageUpload,
+        enqueueFileAttachments,
+        handleAddFiles,
+        imageInputUnsupported,
+        imageInputUnsupportedMessage,
+        isArchived,
+        showImageSelectionIssues,
+      ]
     );
     const handleDirectoryDrop = useCallback(
       (directories: File[]) => {
@@ -1973,6 +2027,7 @@ export const SessionChatInputArea = memo(
         if (
           selection.image &&
           (disableImageUpload ||
+            imageInputUnsupported ||
             pendingImages.length >= SESSION_IMAGE_MAX_COUNT ||
             validateSessionImageFile(selection.image))
         )
@@ -1997,6 +2052,7 @@ export const SessionChatInputArea = memo(
         isArchived,
         submissionPending,
         disableImageUpload,
+        imageInputUnsupported,
         pendingImages.length,
         insertLargePastedTextAtSelection,
         handleAddFiles,
@@ -2218,6 +2274,10 @@ export const SessionChatInputArea = memo(
             workspace_id: workspaceId ?? null,
             session_id: session.id,
           });
+          return;
+        }
+        if (imageInputUnsupported && pendingImages.length > 0) {
+          showImageSelectionIssues([imageInputUnsupportedMessage]);
           return;
         }
         if (
@@ -2515,6 +2575,9 @@ export const SessionChatInputArea = memo(
         clearPendingImages,
         clearPendingFiles,
         freeTurnLimitNotice,
+        imageInputUnsupported,
+        imageInputUnsupportedMessage,
+        showImageSelectionIssues,
         isArchived,
         durableAgentRoleReady,
         mcp,
@@ -3092,6 +3155,7 @@ export const SessionChatInputArea = memo(
         // blocked when the session is archived or the machine was removed;
         // a merely offline machine still accepts input (deferred execution).
         imageDropDisabled={submissionPending || isArchived || isMachineRemoved}
+        imageUnsupportedReason={imageInputUnsupported ? imageInputUnsupportedMessage : undefined}
         promptPlaceholder={promptPlaceholder}
         compactPlaceholderName={compactPlaceholderName}
         promptDisabled={submissionPending || isArchived}

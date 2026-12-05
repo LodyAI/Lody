@@ -2956,6 +2956,7 @@
   "sessions.history": "履歴",
   "sessions.historyLoadFailed": "{{provider}} の会話の読み込みに失敗しました",
   "sessions.imageCountLimit": "画像は最大 {{count}} 枚まで追加できます",
+  "sessions.imageInputUnsupported": "この Agent またはモデルは画像入力に対応していません。",
   "sessions.imageLoadFailed": "画像の読み込みに失敗しました",
   "sessions.imageLoadUnavailable": "画像を読み込めません",
   "sessions.imagePreview": "画像プレビュー",

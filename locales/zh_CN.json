@@ -3021,6 +3021,7 @@
   "sessions.history": "历史记录",
   "sessions.historyLoadFailed": "加载 {{provider}} 对话失败",
   "sessions.imageCountLimit": "最多允许 {{count}} 张图片",
+  "sessions.imageInputUnsupported": "此 Agent 或模型不支持图片输入。",
   "sessions.imageLoadFailed": "图片加载失败",
   "sessions.imageLoadUnavailable": "无法加载图片",
   "sessions.imagePreview": "图片预览",

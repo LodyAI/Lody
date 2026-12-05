@@ -58,6 +58,7 @@ import {
 import { useSessionMcpSelection } from '@/hooks/use-session-mcp-selection';
 import { canShowSubscriptionRateLimits } from '@/lib/session-usage';
 import { canShowCodexResetForecast } from '@/lib/codex-reset-forecast';
+import { sessionImageInputUnsupported } from '@/lib/session-image-input-capability';
 import { useResolvedTheme } from '../../theme-provider';
 import {
   SessionChatInputArea,
@@ -490,6 +491,10 @@ export const DraftSessionChatInterface = memo(
         () => agentConfigs.find((config) => config.id === draft.agentConfigId),
         [agentConfigs, draft.agentConfigId]
       );
+      const imageInputUnsupported = sessionImageInputUnsupported(
+        draft.agentConfigId ? sessionMachine?.acpCapabilities?.[draft.agentConfigId] : undefined,
+        sessionAgentConfig?.runtimeOverrides
+      );
       const sessionMachineLocalProjects = useMemo(
         () => ({
           ...(sessionMachine?.localProjects ?? {}),
@@ -673,6 +678,7 @@ export const DraftSessionChatInterface = memo(
             sessionLocalProjectRootPath={sessionLocalProjectRootPath}
             isMachineRemoved={!sessionMachine && docMetaCacheReady}
             isAgentBusy={false}
+            imageInputUnsupported={imageInputUnsupported}
             isDark={isDark}
             isEmptyConversation={true}
             commandsEnabled={commandsEnabled}

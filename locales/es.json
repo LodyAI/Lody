@@ -2956,6 +2956,7 @@
   "sessions.history": "Historial",
   "sessions.historyLoadFailed": "No se pudo cargar la conversación de {{provider}}",
   "sessions.imageCountLimit": "Se permite un máximo de {{count}} imágenes",
+  "sessions.imageInputUnsupported": "Este Agent o modelo no admite la entrada de imágenes.",
   "sessions.imageLoadFailed": "No se pudo cargar la imagen",
   "sessions.imageLoadUnavailable": "No es posible cargar la imagen",
   "sessions.imagePreview": "Vista previa de imagen",

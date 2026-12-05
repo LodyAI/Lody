@@ -531,4 +531,48 @@ describe('MachineDocument quota publication', () => {
       configOptions: [thinkingModelOptions[0]],
     });
   });
+
+  it('records an explicit image refusal and preserves it across session-created updates', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-11-18T00:00:00Z'));
+    const flock = new Flock();
+    const document = new MachineDocument(
+      { openFlockDoc: async () => ({ flock }), flush: async () => {} } as unknown as LoroRepo,
+      'workspace-1' as WorkspaceId,
+      'machine-1' as MachineId,
+      () => {}
+    );
+    const configId = 'image-provider' as AgentConfigId;
+    const write = (options: { imagePrompts?: boolean; sessionTitle?: boolean }) =>
+      document.updateAcpCapabilities(
+        configId,
+        'builtin',
+        'deepseek',
+        [],
+        [],
+        undefined,
+        undefined,
+        false,
+        'runtime-1',
+        undefined,
+        false,
+        undefined,
+        options
+      );
+
+    expect((await write({ imagePrompts: false })).imagePrompts).toBe(false);
+    expect((await document.getAcpCapabilities(configId))?.imagePrompts).toBe(false);
+    expect((await write({ sessionTitle: true })).imagePrompts).toBe(false);
+    expect((await write({ imagePrompts: true })).imagePrompts).toBe(true);
+
+    const normalized = normalizeAcpSessionCapabilities(
+      {},
+      { agent: { cliType: 'builtin', agentType: 'deepseek' }, imagePrompts: false }
+    );
+    expect(normalized.imagePrompts).toBe(false);
+    expect(
+      normalizeAcpSessionCapabilities({}, { agent: { cliType: 'builtin', agentType: 'deepseek' } })
+        .imagePrompts
+    ).toBeUndefined();
+  });
 });
