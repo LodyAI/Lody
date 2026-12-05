@@ -1,16 +1,21 @@
 # Code validation
 
-[`ci.yml`](ci.yml) runs static checks and affected package tests on pull requests,
-and full checks on merge groups, main pushes and manual dispatch. `Plan tests`
-selects the [runner groups](../../.agents/notes/implemented/testing/2026-09-26-ci-test-groups-and-pnpm-store-cache.md)
-once per PR. Empty plans still report `Tests`, and uncertain plans run all groups.
+[`ci.yml`](ci.yml) runs static checks and affected package tests on ready PRs,
+and full required checks on merge groups and manual dispatch. The `ready_for_review`
+event starts that PR validation even without a new commit. Drafts run static checks
+and report a successful `Tests` aggregate without test runners. `Plan tests` selects
+the [runner groups](../../.agents/notes/implemented/testing/2026-09-26-ci-test-groups-and-pnpm-store-cache.md)
+once per ready PR. Empty plans still report `Tests`, and uncertain plans run all groups.
 [Merge admission](../workflow-security.md#merge-admission) uses both required
 checks on each queued commit without cancelling in-flight merge groups. See the
 [queue and test planning decision](../../.agents/notes/implemented/testing/2026-12-05-merge-queue-ci.md).
 Every Lody typecheck uses tsgo ([typecheck decision](../../.agents/notes/implemented/testing/2026-11-23-ci-typecheck-tsgo.md)).
 
-Linux iroh native coverage runs on relevant main pushes (including uncertain
-diffs) and manual dispatch. The advisory E2EE browser job runs on affected non-draft
+The queue replaces repeated static checks and test groups on main pushes. Main
+keeps additional coverage rather than rerunning the required checks. Linux iroh
+native coverage runs on relevant main pushes (including uncertain diffs) and
+manual dispatch. Main pushes have independent concurrency groups so a later push
+cannot replace a pending run responsible for a different native diff. The advisory E2EE browser job runs on affected non-draft
 PRs, main pushes and manual dispatch, not merge groups. It reuses matching Chromium
 and WebKit downloads by Playwright version on the same image and architecture.
 
