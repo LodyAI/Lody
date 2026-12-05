@@ -1,4 +1,4 @@
-name: Native sync B1 package comparison
+name: Native sync B1 validation
 
 on:
   push:
@@ -13,38 +13,30 @@ env:
   COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
   NODE_OPTIONS: --max-old-space-size=6144
   npm_config_prefer_offline: 'false'
-  CANDIDATE_SHA: '7608ded53e94409e90da955bff93afd7bbaac354'
+  CANDIDATE_SHA: '5493488c7bc73a252264286b946dfae7a83aad2d'
   BASE_SHA: '18ffeb5c3163654b2d6a826401b4c0a20263c8de'
 
 jobs:
-  package:
-    name: Package and measure (${{ matrix.os }}, ${{ matrix.revision }})
+  check:
+    name: Exact head full validation (flag ${{ matrix.mode }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022]
-        revision: [b1, main]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 50
-    defaults:
-      run:
-        shell: bash
+        mode: ['off', 'on']
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 2
           persist-credentials: false
-      - name: Select immutable input and retain only validation helpers
-        run: |
-          cp .github/scripts/native-sync-b1-measure.cjs "$RUNNER_TEMP"
-          cp .github/scripts/native-sync-b1-smoke.cjs "$RUNNER_TEMP"
-          if [[ "${{ matrix.revision }}" == main ]]; then
+      - run: |
+          git fetch --no-tags --depth 1 origin "$CANDIDATE_SHA"
+          git checkout --detach "$CANDIDATE_SHA"
+          git update-ref refs/remotes/origin/main "$BASE_SHA" || {
             git fetch --no-tags --depth 1 origin "$BASE_SHA"
-            git checkout --detach "$BASE_SHA"
-          else
-            git fetch --no-tags --depth 1 origin "$CANDIDATE_SHA"
-            git checkout --detach "$CANDIDATE_SHA"
-          fi
+            git update-ref refs/remotes/origin/main "$BASE_SHA"
+          }
           git submodule update --init --recursive --depth 1
           git rev-parse HEAD
       - uses: ./.github/actions/setup-workspace
@@ -54,35 +46,18 @@ jobs:
         with:
           bun-version: 1.4.4
       - run: pnpm install --frozen-lockfile
-      - name: Build OSS desktop
-        run: pnpm --dir apps/electron build
-      - name: Package without publishing
+      - name: Run public boundary and documentation checks
+        if: matrix.mode == 'off'
         run: |
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            args=(--win nsis --x64)
+          pnpm check:public-boundary
+          pnpm run docs check --base "$BASE_SHA"
+      - run: pnpm --filter lody prepare:acp-adapters
+      - name: Run complete check or full suite in the selected mode
+        run: |
+          unset LODY_PLATFORM LODY_NATIVE_E2EE FORCE_COLOR NO_COLOR LODY_NATIVE_WORKSPACE_META
+          if [[ "${{ matrix.mode }}" == on ]]; then
+            export LODY_NATIVE_WORKSPACE_META=1
+            pnpm test:ci
           else
-            args=(--linux AppImage --x64)
+            pnpm check
           fi
-          pnpm --dir apps/electron run package -- "${args[@]}" --publish never "--config.directories.output=$RUNNER_TEMP/b1-package"
-      - name: Record bytes and inspect target engine payload
-        run: |
-          set -o pipefail
-          mkdir -p "$RUNNER_TEMP/b1-evidence"
-          node "$RUNNER_TEMP/native-sync-b1-measure.cjs" "$RUNNER_TEMP/b1-package" "${{ matrix.revision }}" "$(git rev-parse HEAD)" | tee "$RUNNER_TEMP/b1-evidence/bytes.json"
-      - name: Smoke packaged OSS desktop in both modes
-        if: matrix.revision == 'b1'
-        run: |
-          set -o pipefail
-          bin=$(node -e 'console.log(require(process.argv[1]).executable)' "$RUNNER_TEMP/b1-evidence/bytes.json")
-          runner=()
-          if [[ "$RUNNER_OS" == Linux ]]; then runner=(xvfb-run -a); fi
-          for mode in off on; do
-            "${runner[@]}" node "$RUNNER_TEMP/native-sync-b1-smoke.cjs" "$mode" "$bin" | tee "$RUNNER_TEMP/b1-evidence/$mode.json"
-          done
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: native-b1-${{ runner.os }}-${{ matrix.revision }}-${{ github.run_id }}
-          path: ${{ runner.temp }}/b1-evidence/
-          if-no-files-found: ignore
-          retention-days: 14
