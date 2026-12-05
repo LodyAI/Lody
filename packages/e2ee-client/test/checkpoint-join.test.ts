@@ -51,7 +51,7 @@ const buildCheckpointedLedger = async () => {
       checkpoint: { head: hashRecordBytes(genesisRecord), length: 1 },
     })
   );
-  const append = async (command: LedgerCommand, evidence: Uint8Array | null = null) => {
+  const append = async (command: LedgerCommand) => {
     const prefix = await Effect.runPromise(signWriterPrefix(view, owner.ledgerSigner));
     if (prefix) {
       records.push(prefix);
@@ -59,7 +59,7 @@ const buildCheckpointedLedger = async () => {
         extendLedger(view, [prefix], { head: hashRecordBytes(prefix), length: records.length })
       );
     }
-    const prepared = ok(prepareLedgerCommand(view, owner.deviceId, command, evidence));
+    const prepared = ok(prepareLedgerCommand(view, owner.deviceId, command));
     const signed = await Effect.runPromise(signLedgerRecord(prepared, owner.ledgerSigner));
     records.push(signed);
     view = ok(
@@ -79,14 +79,11 @@ const buildCheckpointedLedger = async () => {
       signer: member.ledgerSigner,
     })
   );
-  await append(
-    {
-      _tag: 'AdmitMember',
-      membershipId: dummyMember,
-      request: memberJoin.request,
-    },
-    memberJoin.evidence
-  );
+  await append({
+    _tag: 'AdmitMember',
+    membershipId: dummyMember,
+    request: memberJoin.request,
+  });
   while (records.length < 129) {
     toggle = !toggle;
     await append({
@@ -112,7 +109,7 @@ const buildCheckpointedLedger = async () => {
       signer: newDevice.ledgerSigner,
     })
   );
-  const admissionRecord = await append(newDeviceAdmission.command, newDeviceAdmission.evidence);
+  const admissionRecord = await append(newDeviceAdmission.command);
   toggle = !toggle;
   await append({ _tag: 'SetRole', membershipId: dummyMember, role: toggle ? 'admin' : 'member' });
   const decodedCheckpoint = ok(decodeRecord(checkpointRecord)).body;
@@ -369,7 +366,6 @@ describe('checkpoint joins for member invitations and account pairing', () => {
 
     await Effect.runPromise(
       ws!.acceptHistory(admissionHash.toBytes(), {
-        genesis: f.genesis.toBytes(),
         possessionEvidence: f.newDeviceAdmission.evidence,
         credentialHash: new Uint8Array(32).fill(5),
       })
