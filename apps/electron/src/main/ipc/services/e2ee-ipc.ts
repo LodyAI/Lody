@@ -85,6 +85,7 @@ import {
   recoveryVaultLocator,
   replaceAccountRecoveryVault,
   restoreAccountWorkspaces,
+  scopedRecoveryOwner,
   saveAccountRecoveryFile,
   saveRecoveryFile,
   setRecoveryPassword,
@@ -3910,8 +3911,16 @@ export class E2eeIpc extends ProductWindowIpcService {
                 journalPath,
                 onResult,
                 unlock: this.bindRecoveryUnlock(unlock, replacement),
-                workspaces: rows.map((row) =>
-                  recoveryRestoreTarget<E2eeWorkspaceHistoryPage>({
+                workspaces: rows.map((row) => {
+                  const withRecoveryOwner = scopedRecoveryOwner<Owner>({
+                    expectedAccountId: accountId,
+                    expectedGeneration: identity.generation,
+                    currentIdentity: () =>
+                      getIpcServiceDeps().authService.getCachedSessionIdentity(),
+                    withAccount: (use) =>
+                      Effect.tryPromise(() => withDesktopE2eeAccount(use, row.id))
+                  })
+                  return recoveryRestoreTarget<E2eeWorkspaceHistoryPage>({
                     ...row,
                     hasIdentity: () => row.has,
                     append: (request) => client.appendRecord(request),
@@ -3920,28 +3929,26 @@ export class E2eeIpc extends ProductWindowIpcService {
                     stagedGroup: (credential, key) =>
                       client.staging({ workspaceId: row.id, credential }).readGroup(key),
                     identity: (pin) =>
-                      Effect.tryPromise(() =>
-                        withDesktopE2eeAccount(
-                          (owner) => owner.bootstrap.recoveryIdentity(pin),
-                          row.id
-                        )
-                      ),
+                      withRecoveryOwner((owner) => owner.bootstrap.recoveryIdentity(pin)),
                     adopt: (join) =>
-                      Effect.tryPromise(() =>
-                        withDesktopE2eeAccount(
-                          (owner) =>
-                            adoptRecoveredWorkspace({
-                              workspaceId: row.id,
-                              genesisHash: row.genesisHash,
-                              join,
+                      adoptRecoveredWorkspace({
+                        workspaceId: row.id,
+                        genesisHash: row.genesisHash,
+                        expectedAccountId: accountId,
+                        expectedGeneration: identity.generation,
+                        join,
+                        withOwner: (use) =>
+                          withRecoveryOwner((owner) =>
+                            use({
+                              accountId: owner.accountId,
+                              generation: owner.generation,
                               bootstrap: owner.bootstrap,
                               host: owner.host
-                            }),
-                          row.id
-                        )
-                      )
+                            })
+                          )
+                      })
                   })
-                )
+                })
               })
           )
       )

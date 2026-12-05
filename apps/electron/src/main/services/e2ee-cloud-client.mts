@@ -1188,7 +1188,8 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
                   let fixed: E2eeWorkspaceHistoryPage['checkpoint'] | undefined
                   const records: Uint8Array[] = []
                   let bytes = 0
-                  for (let pageNumber = 0; pageNumber < 256; pageNumber++) {
+                  let pageNumber = 0
+                  while (true) {
                     const page =
                       pageNumber === 0 &&
                       retained &&
@@ -1201,7 +1202,12 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
                             (client) =>
                               client.action(api.e2eeWorkspaces.history, {
                                 workspaceId,
-                                ...(cursor ? { cursor, checkpoint: fixed } : after ? { after } : {})
+                                ...(cursor
+                                  ? { cursor }
+                                  : {
+                                      limit: 129,
+                                      ...(after ? { after } : { fromIndex: base.length })
+                                    })
                               }),
                             historyPage,
                             signal
@@ -1232,9 +1238,11 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
                         }
                       }
                     }
+                    if (!page.recordsHex.length || page.nextCursor === cursor)
+                      return yield* unavailable()
                     cursor = page.nextCursor
+                    pageNumber++
                   }
-                  return yield* unavailable()
                 }).pipe(Effect.mapError((cause) => new LedgerLogError({ cause })))
             }
           : {}),
@@ -1246,16 +1254,20 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
             let cursor: string | undefined,
               fixed: { length: number; headHash: string } | undefined,
               bytes = 0
-            for (let pageNumber = 0; pageNumber < 256; pageNumber++) {
+            let pageNumber = 0
+            while (true) {
               const page = yield* request(
                 (client) =>
                   client.action(api.e2eeWorkspaces.history, {
                     workspaceId,
                     ...(cursor
-                      ? { cursor, checkpoint: fixed }
-                      : cached && cached.anchorHex === anchorHex
-                        ? { after: cached.position }
-                        : {})
+                      ? { cursor }
+                      : {
+                          limit: 129,
+                          ...(cached && cached.anchorHex === anchorHex
+                            ? { after: cached.position }
+                            : { fromIndex: 0 })
+                        })
                   }),
                 historyPage,
                 signal
@@ -1302,9 +1314,10 @@ export const makeE2eeCloudClient = Effect.fnUntraced(function* (input: {
                   }
                 }
               }
+              if (!page.recordsHex.length || page.nextCursor === cursor) return yield* unavailable()
               cursor = page.nextCursor
+              pageNumber++
             }
-            return yield* unavailable()
           }).pipe(
             Effect.tap((value) =>
               Effect.sync(() => {

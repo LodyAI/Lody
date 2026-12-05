@@ -75,5 +75,7 @@ export class RecoveryVaultLocalStore extends Context.Service<
     list(
       prefix: string
     ): Effect.Effect<readonly { readonly key: string; readonly value: Uint8Array }[], unknown>;
+    /** Optionally delete a single obsolete key (e.g. superseded recovery progress chunks). */
+    delete?(key: string): Effect.Effect<void, unknown>;
   }
 >()('@lody/e2ee-core/RecoveryVaultLocalStore') {}

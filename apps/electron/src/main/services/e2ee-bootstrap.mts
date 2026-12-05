@@ -17,7 +17,9 @@ import {
   deviceIdOf,
   hashRecordBytes,
   signGenesisRecord,
-  verifyLedgerEffect
+  verifyLedgerEffect,
+  type LedgerView,
+  type RetainedLedgerState
 } from '@lody/e2ee-core/protocol'
 import {
   InstalledKeyStore,
@@ -718,8 +720,8 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
     /** Recovery alone may rebind an unfinished join after verifying this device's admission. Completed anchors remain immutable. */
     prepareRecoveryPersonalJoin: (
       offer: PersonalPairingOffer,
-      pages: readonly E2eeWorkspaceHistoryPage[]
-    ) => withLock(joins.prepareRecovery(offer, pages)),
+      pagesOrView: readonly E2eeWorkspaceHistoryPage[] | LedgerView
+    ) => withLock(joins.prepareRecovery(offer, pagesOrView)),
     /** The new device a restore admits through R; see `recoveryIdentity`. */
     recoveryIdentity: (pin: {
       genesisHash: string
@@ -736,6 +738,12 @@ export const makeDesktopE2eeBootstrap = Effect.fn('DesktopE2eeBootstrap.open')(f
       acceptJoin(workspaceId, joins.accept(workspaceId, invitationHex), joins.origin(workspaceId)),
     acceptPersonalHistory: (workspaceId: string, pages: readonly E2eeWorkspaceHistoryPage[]) =>
       acceptJoin(workspaceId, joins.acceptHistory(workspaceId, pages), joins.origin(workspaceId)),
+    acceptPersonalRetained: (workspaceId: string, state: RetainedLedgerState, offset: string) =>
+      acceptJoin(
+        workspaceId,
+        joins.acceptRetained(workspaceId, state, offset),
+        joins.origin(workspaceId)
+      ),
     prepareCreation: (input: DesktopE2eeCreationIntent) => withLock(prepare(input)),
     recordCreated,
     creationFor,
