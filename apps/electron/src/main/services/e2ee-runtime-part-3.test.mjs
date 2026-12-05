@@ -1199,7 +1199,9 @@ void test('signs a schedule declaration over the fingerprint it computes itself'
       const prepared = yield* bind(owner)
       yield* owner.host.open(workspaceId)
       const status = yield* owner.host.status(workspaceId)
-      const genesisRecord = Result.getOrThrow(decodeRecord(prepared.genesisRecord))
+      const genesisRecord = Result.getOrThrow(
+        decodeRecord(new Uint8Array(Buffer.from(prepared.genesisRecordHex, 'hex')))
+      )
       const ownerP384Key = genesisRecord.body.keyBundle.signingPublicKey
       const manualRunKey = 'ab'.repeat(32)
       const record = decodeE2eeIntentRecord(

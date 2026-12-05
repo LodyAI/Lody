@@ -829,7 +829,7 @@ describe('Production Roost history semantics', () => {
         return target;
       },
       getAgentConfigById: async () => ({}),
-      signMachineInput: async () => 'B'.repeat(131),
+      signMachineInput: async () => 'B'.repeat(227),
       persistPendingChanges: async () => {},
     };
     const agentClient = {
