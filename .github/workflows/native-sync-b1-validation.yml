@@ -1,8 +1,8 @@
-name: Native sync B2 final verification
+name: Native sync B3 final verification
 
 on:
   push:
-    branches: [validation/native-sync-b2-20261206]
+    branches: [validation/native-sync-b3-20261206]
 
 permissions:
   contents: read
@@ -13,8 +13,8 @@ env:
   COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
   NODE_OPTIONS: --max-old-space-size=6144
   npm_config_prefer_offline: 'false'
-  CANDIDATE_SHA: 'c0498b332be3b35633b505b92e974f598d485c39'
-  BASE_SHA: '6ba67da5ca7448bbc0191f28971f91eebc856651'
+  CANDIDATE_SHA: 'caae82323fbd0bab3dcfbb7a423d9e803acdf40d'
+  BASE_SHA: '846edf1de96468127f417f45a2c26461fd755068'
 
 jobs:
   package:
@@ -23,7 +23,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-2022, macos-15]
-        revision: [b2]
+        revision: [b3]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 50
     defaults:
@@ -72,7 +72,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/b1-evidence"
           node "$RUNNER_TEMP/native-sync-b1-measure.cjs" "$RUNNER_TEMP/b1-package" "${{ matrix.revision }}" "$(git rev-parse HEAD)" | tee "$RUNNER_TEMP/b1-evidence/bytes.json"
       - name: Smoke packaged OSS desktop in both modes
-        if: matrix.revision == 'b2'
+        if: matrix.revision == 'b3'
         run: |
           set -o pipefail
           bin=$(node -e 'console.log(require(process.argv[1]).executable)' "$RUNNER_TEMP/b1-evidence/bytes.json")
@@ -84,7 +84,7 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: native-b2-${{ runner.os }}-${{ matrix.revision }}-${{ github.run_id }}
+          name: native-b3-${{ runner.os }}-${{ matrix.revision }}-${{ github.run_id }}
           path: ${{ runner.temp }}/b1-evidence/
           if-no-files-found: ignore
           retention-days: 14
