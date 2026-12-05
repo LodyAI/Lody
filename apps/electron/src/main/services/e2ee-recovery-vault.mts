@@ -1171,20 +1171,21 @@ const verifyPageMatchesView = (
   return Result.getOrElse(hasVerifiedTip(view, { head, length: checkLength }), () => false)
 }
 
-export const scopedRecoveryOwner =
-  <O extends { readonly accountId: string }>(input: {
-    readonly expectedAccountId: string
-    readonly expectedGeneration: number
-    readonly currentIdentity: () => {
-      readonly userId: string | null | undefined
-      readonly generation: number
-    }
-    readonly withAccount: <A>(
-      use: (owner: O) => Effect.Effect<A, unknown>
-    ) => Effect.Effect<A, unknown>
-  }) =>
-  <A,>(use: (owner: O & { readonly generation: number }) => Effect.Effect<A, unknown>) =>
-    input.withAccount((owner) => {
+export function scopedRecoveryOwner<O extends { readonly accountId: string }>(input: {
+  readonly expectedAccountId: string
+  readonly expectedGeneration: number
+  readonly currentIdentity: () => {
+    readonly userId: string | null | undefined
+    readonly generation: number
+  }
+  readonly withAccount: <A>(
+    use: (owner: O) => Effect.Effect<A, unknown>
+  ) => Effect.Effect<A, unknown>
+}) {
+  return function runScoped<A>(
+    use: (owner: O & { readonly generation: number }) => Effect.Effect<A, unknown>
+  ): Effect.Effect<A, unknown> {
+    return input.withAccount((owner) => {
       const latest = input.currentIdentity()
       if (
         owner.accountId !== input.expectedAccountId ||
@@ -1194,6 +1195,8 @@ export const scopedRecoveryOwner =
         return Effect.fail({ code: 'conflict' })
       return use({ ...owner, generation: latest.generation })
     })
+  }
+}
 
 export const adoptRecoveredWorkspace = Effect.fnUntraced(function* (input: {
   readonly workspaceId: string

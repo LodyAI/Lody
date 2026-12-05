@@ -3866,7 +3866,7 @@ export class E2eeIpc extends ProductWindowIpcService {
                 onResult,
                 unlock: this.bindRecoveryUnlock(unlock, replacement),
                 workspaces: rows.map((row) => {
-                  const withRecoveryOwner = scopedRecoveryOwner({
+                  const withRecoveryOwner = scopedRecoveryOwner<Owner>({
                     expectedAccountId: accountId,
                     expectedGeneration: identity.generation,
                     currentIdentity: () =>

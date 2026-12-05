@@ -793,17 +793,18 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
     holds?: (view: LedgerView) => boolean
   ) =>
     Effect.gen(function* () {
-      if (yield* pairings.load(key(p, 'approval'))) {
-        const approved = yield* loadApproval(p);
-        if (holds && !holds(approved.view)) return yield* fail('conflict');
-        return approved;
-      }
       const pages = yield* Effect.fromResult(captureHistoryPages(source));
       const descriptor = { kind: 'history' as const };
+      const approval = yield* verifyApproval(p, descriptor, pages);
+      if (holds && !holds(approval.view)) return yield* fail('conflict');
+      if (yield* pairings.load(key(p, 'approval'))) {
+        const approved = yield* loadApproval(p);
+        if (!sameChain(approved.view, approval.view) || (holds && !holds(approved.view)))
+          return yield* fail('conflict');
+        return approved;
+      }
       return yield* withIdentity(p, (identity) =>
         Effect.gen(function* () {
-          const approval = yield* verifyApproval(p, descriptor, pages);
-          if (holds && !holds(approval.view)) return yield* fail('conflict');
           const store = yield* evidence(p, identity);
           const priorChunks = yield* store.load(p.offer.pairingSessionId);
           if (priorChunks && priorChunks.length > 0) {
@@ -838,12 +839,13 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
     holds?: (view: LedgerView) => boolean
   ) =>
     Effect.gen(function* () {
+      if (holds && !holds(view)) return yield* fail('conflict');
       if (yield* pairings.load(key(p, 'approval'))) {
         const approved = yield* loadApproval(p);
-        if (holds && !holds(approved.view)) return yield* fail('conflict');
+        if (!sameChain(approved.view, view) || (holds && !holds(approved.view)))
+          return yield* fail('conflict');
         return approved;
       }
-      if (holds && !holds(view)) return yield* fail('conflict');
       return yield* withIdentity(p, (identity) =>
         Effect.gen(function* () {
           const store = yield* evidence(p, identity);

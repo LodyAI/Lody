@@ -992,6 +992,7 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
       );
 
       let pagesCalled = 0;
+      let admittedRecordHash: Uint8Array | undefined;
       failApprovalCasOnce = true;
       const halfWritten = await Effect.runPromise(
         Effect.result(
@@ -1013,6 +1014,7 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
               Effect.succeed({ sender: f.owner.deviceId, frame: rEnvelope }),
             submitOriginalAsRecovery: (record) =>
               Effect.sync(() => {
+                admittedRecordHash = hashRecordBytes(record).toBytes();
                 records.push(new Uint8Array(record));
                 return { outcome: 'Committed' as const, record: new Uint8Array(record) };
               }),
@@ -1237,6 +1239,84 @@ describe('5D P1-2 & P1-6: restoreRecovery verified head constraint and retained 
         })
       );
       expect(switchedToPaged.outcome).toBe('Committed');
+      expect(admittedRecordHash).toBeDefined();
+
+      for (const [k, entry] of [...pairingOriginals.entries()]) {
+        if (entry.key.purpose === 'approval') pairingOriginals.delete(k);
+      }
+      evidencePages.clear();
+      await Effect.runPromise(
+        host.acceptAccountHistory({
+          genesisRecordHex: hex(f.genesisRecord),
+          membershipId,
+          admissionRecordHash: admittedRecordHash!,
+          pages: [
+            {
+              workspaceId,
+              genesisHash: hex(f.context.genesis.toBytes()),
+              startIndex: 0,
+              recordsHex: records.map(hex),
+              nextCursor: null,
+              checkpoint: {
+                headHash: hex(hashRecordBytes(records.at(-1)!).toBytes()),
+                length: records.length,
+              },
+              position: `p1:${workspaceId}:${records.length}:tail:0`,
+            },
+          ],
+        })
+      );
+
+      const postAdmissionPrefix = records.slice(0, records.length - 1);
+      const postAdmissionView = Result.getOrThrow(
+        verifyLedger({
+          anchor: f.context.genesis,
+          records: postAdmissionPrefix,
+          checkpoint: {
+            head: hashRecordBytes(postAdmissionPrefix.at(-1)!),
+            length: postAdmissionPrefix.length,
+          },
+        })
+      );
+      const postAdmissionFork = await Effect.runPromise(
+        signLedgerRecord(
+          Result.getOrThrow(
+            prepareLedgerCommand(postAdmissionView, f.owner.deviceId, {
+              _tag: 'DeclareCapabilities',
+              capabilities: [1, 2],
+            })
+          ),
+          f.owner.ledgerSigner
+        )
+      );
+      const forkedAfterTag4 = [...postAdmissionPrefix, postAdmissionFork];
+      const rejectedAfterTag4 = await Effect.runPromise(
+        Effect.result(
+          host.acceptAccountHistory({
+            genesisRecordHex: hex(f.genesisRecord),
+            membershipId,
+            admissionRecordHash: admittedRecordHash!,
+            pages: [
+              {
+                workspaceId,
+                genesisHash: hex(f.context.genesis.toBytes()),
+                startIndex: 0,
+                recordsHex: forkedAfterTag4.map(hex),
+                nextCursor: null,
+                checkpoint: {
+                  headHash: hex(hashRecordBytes(postAdmissionFork).toBytes()),
+                  length: forkedAfterTag4.length,
+                },
+                position: `p1:${workspaceId}:${forkedAfterTag4.length}:fork-after-tag4:0`,
+              },
+            ],
+          })
+        )
+      );
+      expect(Result.isFailure(rejectedAfterTag4)).toBe(true);
+      if (Result.isFailure(rejectedAfterTag4)) {
+        expect((rejectedAfterTag4.failure as { code?: string }).code).toBe('conflict');
+      }
 
       for (const [k, entry] of [...pairingOriginals.entries()]) {
         if (entry.key.purpose === 'approval') pairingOriginals.delete(k);
