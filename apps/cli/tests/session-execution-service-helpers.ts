@@ -1912,6 +1912,9 @@ function registerTestTurnRuntime(
         get initializationStalled() {
           return createdHandle.isInitStalled;
         },
+        workHoldId: `turn:${sessionId}:${fields.turnId}`,
+        workHoldActive: false,
+        awaitingPermissionRequestIds: new Set<string>(),
         yieldedFinalization: Promise.resolve(),
         afterRelease: [],
         ...rest,
