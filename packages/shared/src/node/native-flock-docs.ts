@@ -115,13 +115,10 @@ export function createNativeFlockDocs(
   };
 }
 
-type ExpiringClient = RepoClient & {
-  setRoomExpiry?: (namespace: string, room: RoomKey, ttlMs: number | null) => Promise<unknown>;
-};
 /**
  * The engine's room expiry (`room_expiry`): the room is deleted locally `ttlMs`
  * after its last change and stops syncing; its stream keeps the same TTL. An
- * engine without the request keeps the room, as before; false then.
+ * engine without the capability keeps the room, as before; false then.
  */
 export async function setNativeRoomExpiry(
   client: RepoClient,
@@ -129,8 +126,6 @@ export async function setNativeRoomExpiry(
   room: RoomKey,
   ttlMs: number
 ) {
-  const expiring = client as ExpiringClient;
-  if (typeof expiring.setRoomExpiry !== 'function') return false;
   let supported = expirySupport.get(client);
   if (!supported) {
     supported = client.engineInfo().then((info) => info.capabilities.includes('room_expiry'));
@@ -138,7 +133,7 @@ export async function setNativeRoomExpiry(
     supported.catch(() => expirySupport.delete(client));
   }
   if (!(await supported)) return false;
-  await expiring.setRoomExpiry(namespace, room, ttlMs);
+  await client.setRoomExpiry(namespace, room, ttlMs);
   return true;
 }
 const expirySupport = new WeakMap<RepoClient, Promise<boolean>>();
