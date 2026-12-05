@@ -103,13 +103,13 @@ impl CloudSessionConfig {
             .or_else(|| auth_url.clone())
             .or_else(|| auth_site_url.clone())
             .unwrap_or_else(|| fallback.clone());
-        let convex_base_url = auth_site_url
+        let convex_base_url = auth_url
             .clone()
-            .or_else(|| auth_url.clone())
+            .or_else(|| auth_site_url.clone())
             .or_else(|| server_url.clone())
             .unwrap_or_else(|| fallback.clone());
-        let auth_base_url = auth_url
-            .or(auth_site_url)
+        let auth_base_url = auth_site_url
+            .or(auth_url)
             .or(server_url)
             .unwrap_or(fallback);
 

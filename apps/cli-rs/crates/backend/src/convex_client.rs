@@ -261,16 +261,15 @@ impl ConvexAsyncClient {
     pub async fn fetch_loro_streams_token(
         &self,
         workspace_id: &str,
-        machine_id: &str,
+        _machine_id: &str,
     ) -> PortResult<LoroStreamsAuthToken> {
-        let url = format!("{}/api/loro-streams/token", self.cfg.api_base_url);
+        let url = format!("{}/api/loro-streams/token", self.cfg.auth_base_url);
         let resp = self
             .http
             .post(&url)
             .bearer_auth(&self.cfg.credentials.token)
             .json(&json!({
                 "workspaceId": workspace_id,
-                "machineId": machine_id,
             }))
             .send()
             .await
