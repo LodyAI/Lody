@@ -173,7 +173,10 @@ export const labJoinSource = (input: {
             const bytes = response.body
               ? await readBoundedBody(
                   response.body,
-                  () => (declared > cap() ? -1 : cap()),
+                  () => {
+                    const current = cap();
+                    return declared > current ? -1 : Math.min(declared, current);
+                  },
                   options?.onChunk,
                   options?.watchCap
                 )

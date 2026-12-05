@@ -673,6 +673,46 @@ describe('checkpoint join through the Lab host (specs/e2ee/snapshot-join.md)', (
               expect.objectContaining({ status: 200, code: 'oversize' })
             );
             expect(stalledStreamCancelled).toBe(true);
+
+            let overDeclaredCancelled = false;
+            const overDeclaredFetch: typeof globalThis.fetch = async (input, init) => {
+              const url = new Request(input, init).url;
+              if (!url.endsWith('/manifest')) return joinerAuth.fetch(input, init);
+              let sent = false;
+              const body = new ReadableStream<Uint8Array>({
+                pull(controller) {
+                  if (!sent) {
+                    sent = true;
+                    controller.enqueue(new Uint8Array(81));
+                    return;
+                  }
+                  return new Promise<void>(() => {});
+                },
+                cancel() {
+                  overDeclaredCancelled = true;
+                },
+              });
+              return new Response(body, {
+                status: 200,
+                headers: { 'content-length': '80' },
+              });
+            };
+            const overDeclaredOutcome = yield* Effect.gen(function* () {
+              const src = yield* LedgerJoinSource;
+              return yield* Effect.result(src.readSnapshot(digest, 4 * 1024 * 1024));
+            }).pipe(
+              Effect.provide(
+                labJoinSource({
+                  baseUrl: host.baseUrl,
+                  genesis: f.anchor,
+                  fetch: overDeclaredFetch,
+                })
+              )
+            );
+            expect(refusalOf(overDeclaredOutcome)).toEqual(
+              expect.objectContaining({ status: 200, code: 'oversize' })
+            );
+            expect(overDeclaredCancelled).toBe(true);
           })
         )
       );
