@@ -10,7 +10,7 @@ const command = z.discriminatedUnion('action', [
     purgeData: z.literal(true).optional(),
   }),
   z.strictObject({
-    action: z.enum(['reload', 'disable', 'logs']),
+    action: z.enum(['inspect', 'reload', 'disable', 'logs']),
     pluginId: z.string().min(1),
   }),
 ]);

@@ -46,7 +46,7 @@ A separate client database retains installation and key/snapshot journals; brows
 
 The protocol entry includes `sealPresenceContent` / `openPresenceContent`,
 `sealRpcRequestContent` / `openRpcRequestContent` and `sealRpcResponseContent` /
-`openRpcResponseContent`. They compose existing content v0 cryptography for
+`openRpcResponseContent`. They compose content frame v1 cryptography for
 purposes 7/8/9 over opaque payload bytes. Callers supply trusted resource scope,
 installed epoch key and expected signer; the helpers own and dispose their derived
 leaf. They do not validate an RPC body, request/result correlation, presence TTL,

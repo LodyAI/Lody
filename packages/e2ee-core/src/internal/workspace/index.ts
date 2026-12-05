@@ -365,7 +365,7 @@ export const makeE2eeWorkspace = Effect.fn('E2eeWorkspace.acquire')(function* (
               resource,
               model,
               writeEpoch: 'current',
-              signer,
+              signer: ledgerSigner,
               ledger,
               readEpochKey: (epoch) => history.read(epoch),
             }).pipe(Effect.provideService(VerifiedLedger, verified)),

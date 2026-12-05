@@ -67,7 +67,7 @@ describe('public update provider with released CRDT SDK', () => {
               resource: 'document-A',
               model: 'loro',
               writeEpoch: 0,
-              signer: f.owner,
+              signer: f.owner.ledgerSigner,
               ledger: () => Effect.succeed(view),
               readEpochKey: keys.read,
             });
@@ -212,7 +212,7 @@ describe('public update provider with released CRDT SDK', () => {
               resource: 'flock-A',
               model: 'flock',
               writeEpoch: 0,
-              signer: f.owner,
+              signer: f.owner.ledgerSigner,
               ledger: () => Effect.succeed(view),
               readEpochKey: keys.read,
             });
@@ -318,7 +318,7 @@ describe('public update provider with released CRDT SDK', () => {
               resource: 'flock-A',
               model: 'loro',
               writeEpoch: 0,
-              signer: f.owner,
+              signer: f.owner.ledgerSigner,
               ledger: () => Effect.succeed(view),
               readEpochKey: keys.read,
             });
@@ -410,7 +410,7 @@ describe('public update provider with released CRDT SDK', () => {
             const common = {
               genesis: genesis.genesis,
               writeEpoch: 0,
-              signer: f.owner,
+              signer: f.owner.ledgerSigner,
               ledger: () => Effect.succeed(view),
               readEpochKey: () => Effect.sync(() => ok(Bytes.epochKey(material))),
               fetch: (url: string, init?: RequestInit) => fetch(url, init),
@@ -507,8 +507,9 @@ describe('public update provider with released CRDT SDK', () => {
               streamUrl: url,
               path: join(f.dir, 'local-A.sqlite'),
               signer: {
-                publicKey: f.owner.publicKey,
-                sign: () => Effect.die('synthetic signing unavailable'),
+                ...f.owner.ledgerSigner,
+                signControl: () => Effect.die('synthetic signing unavailable'),
+                signDevice: () => Effect.die('synthetic signing unavailable'),
               },
             });
             expect(Exit.isFailure(yield* Effect.exit(local.append('local A')))).toBe(true);
@@ -577,7 +578,7 @@ it('keeps transport and permission failures retryable while stopping authenticat
           const common = {
             genesis: genesis.genesis,
             writeEpoch: 0,
-            signer: f.owner,
+            signer: f.owner.ledgerSigner,
             ledger: () => Effect.succeed(view),
             readEpochKey: () => Effect.sync(() => ok(Bytes.epochKey(material))),
             mode: 'create' as const,

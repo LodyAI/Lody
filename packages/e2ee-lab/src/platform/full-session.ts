@@ -332,7 +332,7 @@ export const makeLabWorkspacePlatform = Effect.fn('Lab.makeWorkspacePlatform')(f
           const config = {
             ...doc,
             genesis,
-            signer,
+            signer: ledgerSigner,
             binding,
             writeEpoch: 'current' as const,
             ledger: () => verified.current(),

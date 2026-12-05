@@ -75,7 +75,7 @@ describe('trusted-host encrypted dispatch originals', () => {
             const binding = yield* makeRealtimeContentBinding({
               genesis: f.ledger.context.genesis,
               resource,
-              signer: f.ledger[who].signer,
+              signer: f.ledger[who].ledgerSigner,
               ledger: f.ledger.ledger,
               readEpochKey: () =>
                 Effect.sync(() =>
@@ -152,7 +152,7 @@ describe('trusted-host encrypted dispatch originals', () => {
           const binding = yield* makeRealtimeContentBinding({
             genesis: f.ledger.context.genesis,
             resource: e2eeRpcResource(f.machineId),
-            signer: f.ledger.owner.signer,
+            signer: f.ledger.owner.ledgerSigner,
             ledger: f.ledger.ledger,
             readEpochKey: () =>
               Effect.sync(() =>
@@ -991,7 +991,7 @@ describe('trusted-host encrypted dispatch originals', () => {
           const binding = yield* makeRealtimeContentBinding({
             genesis: f.ledger.context.genesis,
             resource: e2eeRpcResource(f.machineId),
-            signer: f.ledger.phone.signer,
+            signer: f.ledger.phone.ledgerSigner,
             ledger: f.ledger.ledger,
             readEpochKey: () =>
               Effect.sync(() =>
@@ -1000,7 +1000,7 @@ describe('trusted-host encrypted dispatch originals', () => {
           });
           return (yield* binding.openResponse(
             valid,
-            Buffer.from(f.ledger.phone.raw).toString('hex'),
+            Buffer.from(f.ledger.phone.deviceId.toBytes()).toString('hex'),
             0
           )).plaintext;
         })
@@ -1020,7 +1020,7 @@ describe('trusted-host encrypted dispatch originals', () => {
             const binding = yield* makeRealtimeContentBinding({
               genesis: f.ledger.context.genesis,
               resource: e2eeRpcResource(f.machineId),
-              signer: f.ledger.phone.signer,
+              signer: f.ledger.phone.ledgerSigner,
               ledger: f.ledger.ledger,
               readEpochKey: () =>
                 Effect.sync(() =>
@@ -1631,7 +1631,7 @@ describe('cross-epoch RPC original self-healing and revocation preservation', ()
           makeRealtimeContentBinding({
             genesis: f.ledger.context.genesis,
             resource,
-            signer: f.ledger[who].signer,
+            signer: f.ledger[who].ledgerSigner,
             ledger: f.ledger.ledger,
             readEpochKey: (epoch) =>
               Effect.sync(() =>

@@ -218,7 +218,10 @@ export function makeInternalMachineRuntime(
       : undefined,
     async close(id?: string) {
       life.abort();
-      if (id) await uninstall?.(context(id, AbortSignal.timeout(10000)), undefined);
+      if (id && uninstall) {
+        await uninstall(context(id, AbortSignal.timeout(10000)), undefined);
+        uninstall = undefined;
+      }
       await cleanup?.();
       cleanup = undefined;
     },

@@ -1,9 +1,8 @@
 import { z } from 'zod';
 
-/** Candidate M5 profile: the complete content-v0 RPC frame fits in 1 MiB. */
+/** Candidate M5 profile: the complete content-v1 RPC frame fits in 1 MiB (formats-v1 §12). */
 export const E2EE_RPC_MAX_FRAME_BYTES = 1024 * 1024;
-// Existing content v0: header39 + nonce24 + tag16 + signature64.
-const MAX_RPC_BODY_BYTES = E2EE_RPC_MAX_FRAME_BYTES - 143;
+const MAX_RPC_BODY_BYTES = E2EE_RPC_MAX_FRAME_BYTES - 175;
 const RPC_RESPONSE_PREFIX_BYTES = 58;
 const MAX_PRESENCE_BODY_BYTES = 64 * 1024;
 const MAX_PRESENCE_TTL_MS = 60_000;

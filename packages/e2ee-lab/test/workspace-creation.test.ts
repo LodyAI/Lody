@@ -774,7 +774,7 @@ describe('current signed-genesis workspace publication', () => {
               resource: 'document-A',
               model: 'loro',
               writeEpoch: 0,
-              signer: f.peer,
+              signer: f.peer.ledgerSigner,
               ledger: f.ledger,
               readEpochKey: () => Effect.succeed(ok(Bytes.epochKey(new Uint8Array(32).fill(117)))),
             });

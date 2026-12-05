@@ -673,15 +673,14 @@ const queuedInputHarness = Effect.fnUntraced(function* (directory: string, share
   );
   const { composeTestSessionDoc } = yield* Effect.promise(() => import('./session-doc-fixture'));
   const readEpochKey = () => Effect.fromResult(Bytes.epochKey(new Uint8Array(32).fill(20)));
-  const rpcBinding =
-    (signer: Parameters<typeof makeRealtimeContentBinding>[0]['signer']) => (resource: string) =>
-      makeRealtimeContentBinding({
-        genesis: fixture.genesis,
-        resource,
-        signer,
-        ledger: runtime.executionLedger,
-        readEpochKey,
-      });
+  const rpcBinding = (signer: typeof device) => (resource: string) =>
+    makeRealtimeContentBinding({
+      genesis: fixture.genesis,
+      resource,
+      signer: signer.ledgerSigner,
+      ledger: runtime.executionLedger,
+      readEpochKey,
+    });
   const machineKey = hex(device.publicKey.toBytes());
   const receiver = makeE2eeRpcNative({
     workspaceId: 'workspace',
@@ -691,10 +690,7 @@ const queuedInputHarness = Effect.fnUntraced(function* (directory: string, share
     signIntent: testIntentSigner(fixture.genesis, device),
     binding: rpcBinding(device),
   });
-  const sender = (
-    name: string,
-    signer: Parameters<typeof makeRealtimeContentBinding>[0]['signer']
-  ) =>
+  const sender = (name: string, signer: typeof device) =>
     makeE2eeRpcNative({
       workspaceId: 'workspace',
       requesterDevice: hex(signer.publicKey.toBytes()),

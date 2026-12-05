@@ -227,6 +227,25 @@ describe('actual authenticated finite SDK read routes, not snapshot authority', 
       await f.close();
     }
   });
+  it('starts owned SDK work synchronously, with no microtask between the final check and transport', async () => {
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const owner = yield* makeLabSdkOwner(() => ({ close: async () => undefined }));
+          let started = false;
+          const fiber = Effect.runFork(
+            owner.invoke(async () => {
+              started = true;
+              return 1;
+            })
+          );
+          expect(started).toBe(true);
+          expect(yield* Fiber.join(fiber)).toBe(1);
+        })
+      )
+    );
+  });
+
   it('refuses snapshot redirects to another origin/Org/stream without touching actual endpoint storage', async () => {
     const f = await readFixture(),
       db = new Database(join(f.dir, 'redirect-audit.sqlite'));

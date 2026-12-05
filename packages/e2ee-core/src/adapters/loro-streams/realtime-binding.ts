@@ -1,14 +1,13 @@
-import { Deferred, Effect } from 'effect';
+import { Deferred, Effect, Result } from 'effect';
 import * as Bytes from '../../internal/foundation/bytes';
 import { ContentError } from '../../internal/foundation/errors';
 import { disposeEpochKey } from '../../internal/foundation/epoch-key';
 import { inspectContentFrame } from '../../internal/foundation/content-format';
-import { parseContentFrame } from '../../internal/foundation/content-format';
-import { verifyParsedContentSignature } from '../../internal/foundation/signature';
-import type { DeviceSigner } from '../../internal/foundation/signing';
+import { captureDeviceKeySigner, type DeviceKeySigner } from '../../internal/crypto/device-signer';
 import {
-  deviceByTransportKey,
+  historicalDeviceSigningKey,
   requireLedgerContinuation,
+  type DeviceIdHex,
   type LedgerView,
 } from '../../internal/ledger';
 import {
@@ -27,7 +26,8 @@ import {
 export const makeRealtimeContentBinding = Effect.fnUntraced(function* (input: {
   readonly genesis: Bytes.GenesisHash;
   readonly resource: string;
-  readonly signer: DeviceSigner;
+  /** The device's post-quantum signer; frames carry its deviceId and P-384 signature. */
+  readonly signer: DeviceKeySigner;
   readonly ledger: () => Effect.Effect<LedgerView, unknown>;
   readonly readEpochKey: (epoch: number) => Effect.Effect<Bytes.EpochKey, unknown>;
 }) {
@@ -63,10 +63,12 @@ export const makeRealtimeContentBinding = Effect.fnUntraced(function* (input: {
     if (closed || !view.genesis.equals(input.genesis)) yield* fail();
     return view;
   });
-  const permitted = (view: LedgerView, signer: Bytes.SigningPublicKey) =>
+  const signer = captureDeviceKeySigner(input.signer);
+  const self = hex(signer.deviceId);
+  const permitted = (view: LedgerView, signer: string) =>
     Effect.gen(function* () {
       const state = view.inspectState();
-      const device = deviceByTransportKey(state, signer.toBytes());
+      const device = state.devices.get(signer as DeviceIdHex);
       if (
         !device ||
         device.kind === 'recovery' ||
@@ -86,9 +88,17 @@ export const makeRealtimeContentBinding = Effect.fnUntraced(function* (input: {
         (owned) =>
           Effect.gen(function* () {
             const view = yield* current();
-            yield* permitted(view, input.signer.publicKey);
+            yield* permitted(view, self);
             const selected = epoch ?? view.inspectState().epoch.number;
             if (selected !== view.inspectState().epoch.number) yield* fail('epoch-mismatch');
+            const registeredSigningKey = yield* Effect.fromResult(
+              Result.mapError(
+                Result.flatMap(Bytes.deviceId(signer.deviceId), (deviceId) =>
+                  historicalDeviceSigningKey(view, deviceId)
+                ),
+                () => fail()
+              )
+            );
             const frame = yield* withKey(selected, (epochKey) =>
               (purpose === 'request' ? sealRpcRequestContent : sealRpcResponseContent)({
                 scope: {
@@ -97,13 +107,14 @@ export const makeRealtimeContentBinding = Effect.fnUntraced(function* (input: {
                   epoch: selected,
                 },
                 epochKey,
-                signer: input.signer,
+                signer,
+                registeredSigningKey,
                 plaintext: owned,
               })
             );
             const latest = yield* current();
             yield* Effect.fromResult(requireLedgerContinuation(view, latest));
-            yield* permitted(latest, input.signer.publicKey);
+            yield* permitted(latest, self);
             if (latest.inspectState().epoch.number !== selected) yield* fail('epoch-mismatch');
             return frame;
           }),
@@ -121,13 +132,18 @@ export const makeRealtimeContentBinding = Effect.fnUntraced(function* (input: {
         const view = yield* current();
         const contentPurpose = purpose === 'request' ? 'rpc-request' : 'rpc-response';
         const metadata = yield* Effect.fromResult(inspectContentFrame(frame, contentPurpose));
-        if (expected !== undefined && metadata.device !== expected) yield* fail();
-        const signer = yield* Effect.fromResult(
-          Bytes.signingPublicKey(
-            Uint8Array.from(metadata.device.match(/../g) ?? [], (byte) => Number.parseInt(byte, 16))
+        const signer = metadata.signerDeviceId;
+        if (expected !== undefined && signer !== expected) yield* fail();
+        yield* permitted(view, signer);
+        const signingPublicKey = yield* Effect.fromResult(
+          Result.mapError(
+            Result.flatMap(
+              Bytes.deviceId(Uint8Array.from(signer.match(/../g)!, (byte) => parseInt(byte, 16))),
+              (deviceId) => historicalDeviceSigningKey(view, deviceId)
+            ),
+            () => fail()
           )
         );
-        yield* permitted(view, signer);
         const selected = epoch ?? view.inspectState().epoch.number;
         if (metadata.epoch !== selected) yield* fail('epoch-mismatch');
         const scope = {
@@ -135,19 +151,13 @@ export const makeRealtimeContentBinding = Effect.fnUntraced(function* (input: {
           resource: input.resource,
           epoch: selected,
         };
-        const parsed = yield* Effect.fromResult(parseContentFrame(frame, contentPurpose));
-        yield* Effect.fromResult(
-          verifyParsedContentSignature(parsed, { ...scope, purpose: contentPurpose }, signer)
-        );
         const plaintext = yield* withKey(selected, (epochKey) =>
-          Effect.fromResult(
-            (purpose === 'request' ? openRpcRequestContent : openRpcResponseContent)({
-              scope,
-              epochKey,
-              expectedSigner: signer,
-              frame,
-            })
-          )
+          (purpose === 'request' ? openRpcRequestContent : openRpcResponseContent)({
+            scope,
+            epochKey,
+            expectedSigner: { deviceId: signer, signingPublicKey },
+            frame,
+          })
         );
         yield* Effect.gen(function* () {
           const latest = yield* current();
@@ -156,7 +166,7 @@ export const makeRealtimeContentBinding = Effect.fnUntraced(function* (input: {
           if (purpose === 'request' && latest.inspectState().epoch.number !== selected)
             yield* fail('epoch-mismatch');
         }).pipe(Effect.onError(() => Effect.sync(() => plaintext.fill(0))));
-        return { plaintext, signer: metadata.device, epoch: selected };
+        return { plaintext, signer, epoch: selected };
       })
     );
   return {
@@ -166,7 +176,7 @@ export const makeRealtimeContentBinding = Effect.fnUntraced(function* (input: {
     sealResponse: (plaintext: Uint8Array, epoch: number) => seal(plaintext, 'response', epoch),
     /** Authenticate current purpose 8; returned plaintext is caller-owned and must be wiped. */
     openRequest: (frame: Uint8Array) => open(frame, 'request'),
-    /** Authenticate purpose 9 against the original target signer/epoch, still currently valid. */
+    /** Authenticate purpose 9 against the original target signer (deviceId hex) and epoch, still currently valid. */
     openResponse: (frame: Uint8Array, signer: string, epoch: number) =>
       open(frame, 'response', signer, epoch),
   };

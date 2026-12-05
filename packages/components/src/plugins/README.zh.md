@@ -20,7 +20,7 @@
 | `workspace-plugin-registry.ts` / `surface-factory.tsx` | 查询、命令、配置与界面扩展绑定 |
 | `workspace-client.ts` / `workspace-resources.ts` | 可见工作区投影与授权资源读取 |
 | `shell-surfaces.tsx` / `plugin-route.tsx` | 侧栏、screen、项目页、设置和 Session 面板 |
-| `../components/settings/plugin-inspector.tsx` | 内部扩展控制与工作流分享入口 |
+| `../components/settings/plugin-inspector.tsx` | 内部扩展控制、生命周期与隔离诊断及工作流分享入口 |
 
 ## 生命周期与调用
 

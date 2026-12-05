@@ -5,17 +5,22 @@ import {
   declaredWorkflowGrant,
   type DeclaredGrantSignature,
   pluginInspectionSchema,
+  type PluginErrorStage,
+  type PluginLastError,
+  type PluginLifecyclePhase,
   type PluginMachineRequest,
   type PluginMachineResult,
+  type PluginRecoveryAction,
+  type PluginRestartBlocker,
 } from '@lody/shared/plugins/machine-rpc';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile, rm } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { z } from 'zod';
-import { Layer, Effect, Context, Deferred, Semaphore, Cause } from 'effect';
+import { Layer, Effect, Context, Deferred, Semaphore, Cause, Exit } from 'effect';
 import { pluginManifestSchema, pluginIdSchema } from '@lody/shared/plugins/manifest-schema';
 import { makePluginWorkflowHarness, readWorkflowContributions } from './plugin-workflow-harness';
-import { PluginHost } from './plugin-host';
+import { PluginHost, sanitizePluginDiagnosticText, summarizePendingWork } from './plugin-host';
 
 import {
   machineConfig,
@@ -133,11 +138,59 @@ export function registryLayer(
     Effect.gen(function* () {
       const host = yield* PluginHost;
       const workflow = yield* makePluginWorkflowHarness();
-      const disable = (id: string) => workflow.remove(id).pipe(Effect.andThen(host.disable(id)));
-      const generations = join(root, 'generations'),
-        catalog = join(root, 'catalog.json');
+      type RegistryIssue = {
+        phase?: 'start_failed' | 'cleanup_failed';
+        lastError: PluginLastError;
+      };
+      const catalog = join(root, 'catalog.json');
       const items = new Map<string, Item>(),
-        diagnostics = new Map<string, string>();
+        registryIssues = new Map<string, RegistryIssue>();
+      const makeLastError = (stage: PluginErrorStage, error: unknown): PluginLastError => ({
+        stage,
+        message: sanitizePluginDiagnosticText(error),
+        at: new Date().toISOString(),
+      });
+      const recordIssue = (
+        id: string,
+        stage: PluginErrorStage,
+        error: unknown,
+        phase?: RegistryIssue['phase']
+      ): PluginLastError => {
+        const lastError = makeLastError(stage, error);
+        registryIssues.set(id, { ...(phase ? { phase } : {}), lastError });
+        host.recordLog(id, stage, lastError.message);
+        return lastError;
+      };
+      const isFenced = (id: string) => {
+        const status = host.inspect(id);
+        const wf = workflow.inspect(id);
+        return (
+          status.phase === 'draining' ||
+          status.phase === 'closing' ||
+          status.phase === 'cleanup_failed' ||
+          wf.closing ||
+          wf.unreleasedProcesses > 0
+        );
+      };
+      const disable = (id: string) =>
+        Effect.gen(function* () {
+          const [wfExit, hostExit] = yield* Effect.all([
+            Effect.exit(workflow.remove(id)),
+            Effect.exit(host.disable(id)),
+          ]);
+          if (Exit.isFailure(wfExit)) {
+            const reason = Cause.squash(wfExit.cause);
+            const unreleased = workflow.inspect(id).unreleasedProcesses > 0;
+            recordIssue(
+              id,
+              unreleased ? 'cleanup' : 'workflow',
+              reason,
+              unreleased ? 'cleanup_failed' : undefined
+            );
+          }
+          if (Exit.isFailure(hostExit)) return yield* Effect.failCause(hostExit.cause);
+          if (Exit.isFailure(wfExit)) return yield* Effect.failCause(wfExit.cause);
+        });
       const turns = new Map<string, Deferred.Deferred<void>>();
       const catalogLock = yield* Semaphore.make(1);
       const serialize = <T, E>(id: string, work: Effect.Effect<T, E>) =>
@@ -179,7 +232,7 @@ export function registryLayer(
           }).pipe(
             Effect.tapError(() =>
               Effect.sync(() => {
-                diagnostics.set(id, 'Catalog persistence failed');
+                recordIssue(id, 'catalog', 'Catalog persistence failed');
                 warn(`Plugin ${id} catalog persistence failed`);
               })
             )
@@ -202,10 +255,21 @@ export function registryLayer(
         }
         const config = yield* io(() =>
           machineConfig(b.manifest, workspaceId, machineId, vault).resolve(item.preferences)
+        ).pipe(
+          Effect.tapError((e) =>
+            Effect.sync(() => {
+              if (!(e instanceof MissingPluginConfiguration))
+                recordIssue(pluginId, 'configuration', e, 'start_failed');
+            })
+          )
         );
         yield* io(() => mkdir(dataDir, { recursive: true, mode: 0o700 }));
         const definition = internalExtensions.get(pluginId);
-        if (!definition) return yield* Effect.fail(new Error('Unknown internal extension'));
+        if (!definition) {
+          const err = new Error('Unknown internal extension');
+          recordIssue(pluginId, 'start', err, 'start_failed');
+          return yield* Effect.fail(err);
+        }
         const qualify = (id: string) => `plugin:${pluginId}:${id}`;
         const rows: Awaited<ReturnType<typeof readWorkflowContributions>> = {
           root: b.directory,
@@ -236,7 +300,19 @@ export function registryLayer(
             ])
           ),
         };
-        const replaced = yield* workflow.install(pluginId, rows, config);
+        const replaced = yield* workflow.install(pluginId, rows, config).pipe(
+          Effect.tapError((e) =>
+            Effect.sync(() => {
+              const unreleased = workflow.inspect(pluginId).unreleasedProcesses > 0;
+              recordIssue(
+                pluginId,
+                unreleased ? 'cleanup' : 'workflow',
+                e,
+                unreleased ? 'cleanup_failed' : 'start_failed'
+              );
+            })
+          )
+        );
         yield* host
           .reload({
             ...b,
@@ -254,6 +330,145 @@ export function registryLayer(
             )
           );
       });
+      const buildInspection = Effect.fnUntraced(function* (id: string, item: Item) {
+        const manifest = item.current.manifest;
+        const status = host.inspect(id);
+        const wf = workflow.inspect(id);
+        const regIssue = registryIssues.get(id);
+        const preferences = Object.fromEntries(
+          Object.entries(item.preferences ?? {}).filter(([k]) => {
+            const f = manifest.config?.[k];
+            return f && f.type !== 'secret' && f.scope !== 'machine';
+          })
+        );
+        const configured = yield* io(() =>
+          machineConfig(manifest, workspaceId, machineId, vault).configured(preferences)
+        );
+        const missingFields = Object.entries(manifest.config ?? {})
+          .filter(([, f]) => f.scope !== 'project' && f.required)
+          .map(([k]) => k)
+          .filter((k) => !configured.includes(k));
+        const hasConfig = Object.keys(manifest.config ?? {}).length > 0;
+        const pendingWork = summarizePendingWork([
+          ...status.pendingWork,
+          ...(wf.closing && wf.activeSessions > 0 ? [`acp-session (${wf.activeSessions})`] : []),
+          ...(wf.unreleasedProcesses > 0 ? [`mcp-subprocess (${wf.unreleasedProcesses})`] : []),
+        ]);
+        let phase: PluginLifecyclePhase;
+        let lifecycle: string;
+        if (
+          status.phase === 'draining' ||
+          status.phase === 'closing' ||
+          status.phase === 'cleanup_failed'
+        ) {
+          phase = status.phase;
+          lifecycle = status.lifecycle;
+        } else if (wf.unreleasedProcesses > 0) {
+          phase = 'cleanup_failed';
+          lifecycle = 'Faulted';
+        } else if (wf.closing) {
+          phase = 'closing';
+          lifecycle = 'Stopping';
+        } else if (
+          status.phase === 'starting' ||
+          status.phase === 'running' ||
+          status.phase === 'faulted'
+        ) {
+          phase = status.phase;
+          lifecycle = status.lifecycle;
+        } else if (item.pendingConfiguration || (item.enabled && missingFields.length > 0)) {
+          phase = 'pending_configuration';
+          lifecycle = 'PendingConfiguration';
+        } else if (status.phase === 'start_failed' || regIssue?.phase === 'start_failed') {
+          phase = 'start_failed';
+          lifecycle = 'Faulted';
+        } else if (!item.enabled) {
+          phase = 'disabled';
+          lifecycle = 'Disabled';
+        } else {
+          phase = 'faulted';
+          lifecycle = 'Faulted';
+        }
+        const lastError = status.lastError ?? regIssue?.lastError;
+        const restartBlocker: PluginRestartBlocker | undefined =
+          status.restartBlocker ??
+          (wf.unreleasedProcesses > 0
+            ? { code: 'cleanup_failed' }
+            : wf.closing
+              ? { code: 'closing' }
+              : phase === 'pending_configuration' ||
+                  (missingFields.length > 0 && (item.enabled || phase === 'start_failed'))
+                ? {
+                    code: 'missing_configuration',
+                    ...(missingFields.length > 0 ? { missingFields } : {}),
+                  }
+                : undefined);
+        const retryStart: PluginRecoveryAction = item.enabled ? 'reload' : 'enable';
+        let recoveryActions: PluginRecoveryAction[];
+        if (restartBlocker?.code === 'retired_cleanup_failed') {
+          recoveryActions = ['restart_daemon'];
+        } else if (restartBlocker?.code === 'cleanup_failed') {
+          recoveryActions = item.enabled
+            ? ['reload', 'disable', 'restart_daemon']
+            : ['disable', 'enable', 'restart_daemon'];
+        } else if (restartBlocker?.code === 'pending_work') {
+          recoveryActions = ['wait_pending_work', 'restart_daemon'];
+        } else if (restartBlocker?.code === 'closing') {
+          recoveryActions = ['wait_cleanup', 'restart_daemon'];
+        } else if (restartBlocker?.code === 'missing_configuration') {
+          recoveryActions = item.enabled ? ['configure', 'disable'] : ['configure'];
+        } else if (phase === 'start_failed' || phase === 'faulted') {
+          recoveryActions = [...(hasConfig ? (['configure'] as const) : []), retryStart, 'disable'];
+        } else if (phase === 'running' && lastError) {
+          recoveryActions = [...(hasConfig ? (['configure'] as const) : []), 'reload'];
+        } else {
+          recoveryActions = [];
+        }
+        const diagnosticsList: string[] = [];
+        if (phase === 'draining') {
+          diagnosticsList.push(
+            `Draining unfinished work (${pendingWork.join(', ') || 'in-flight callbacks'}); authority is revoked and replacement waits for completion.`
+          );
+        } else if (phase === 'closing') {
+          diagnosticsList.push(
+            `Cleanup in progress (${pendingWork.join(', ') || 'cleanup'}); replacement waits for cleanup to finish.`
+          );
+        } else if (phase === 'cleanup_failed') {
+          diagnosticsList.push(
+            restartBlocker?.code === 'retired_cleanup_failed'
+              ? 'Cleanup failed in a retired host; generation remains fenced until daemon restart.'
+              : 'Cleanup failed; generation remains fenced until cleanup retry succeeds.'
+          );
+        }
+        if (restartBlocker?.code === 'missing_configuration') {
+          diagnosticsList.push(
+            missingFields.length > 0
+              ? `Missing required configuration: ${missingFields.join(', ')}.`
+              : 'Missing required configuration.'
+          );
+        }
+        if (lastError) {
+          diagnosticsList.push(
+            `[${lastError.stage}] ${lastError.message}${lastError.code ? ` (${lastError.code})` : ''}`
+          );
+        }
+        const logs = (yield* host.logs(id)).slice(-500);
+        return {
+          ...status,
+          lifecycle,
+          phase,
+          manifest,
+          clientDigest: item.current.clientDigest,
+          preferences,
+          configured,
+          pendingWork,
+          lastError,
+          restartBlocker,
+          recoveryActions,
+          logs,
+          diagnostics: [...new Set(diagnosticsList)],
+        };
+      });
       function change(
         r: Exclude<Request, { action: 'list' }>,
         id: string,
@@ -263,35 +478,15 @@ export function registryLayer(
           const old = items.get(id);
           if (!old) return yield* Effect.fail(new Error('Plugin not installed'));
           if (r.action === 'inspect') {
-            const item = old!,
-              manifest = item.current.manifest;
-            const status = host.inspect(id);
-            const preferences = Object.fromEntries(
-              Object.entries(item.preferences ?? {}).filter(([k]) => {
-                const f = manifest.config?.[k];
-                return f && f.type !== 'secret' && f.scope !== 'machine';
-              })
-            );
-            return {
-              ...status,
-              lifecycle: !item.enabled
-                ? 'Disabled'
-                : item.pendingConfiguration
-                  ? 'PendingConfiguration'
-                  : status.lifecycle,
-              manifest,
-              clientDigest: item.current.clientDigest,
-              preferences,
-              configured: yield* io(() =>
-                machineConfig(manifest, workspaceId, machineId, vault).configured(preferences)
-              ),
-              logs: (yield* host.logs(id)).slice(-500),
-              diagnostics: diagnostics.has(id) ? [diagnostics.get(id)!] : [],
-            };
+            return yield* buildInspection(id, old);
           }
           if (r.action === 'remove') {
-            yield* host.remove(id);
-            yield* workflow.remove(id);
+            const [hostExit, wfExit] = yield* Effect.all([
+              Effect.exit(host.remove(id)),
+              Effect.exit(workflow.remove(id)),
+            ]);
+            if (Exit.isFailure(hostExit)) return yield* Effect.failCause(hostExit.cause);
+            if (Exit.isFailure(wfExit)) return yield* Effect.failCause(wfExit.cause);
             if (r.purgeData) {
               if (!state) return yield* Effect.fail(new Error('Plugin state store unavailable'));
               yield* io(async () => {
@@ -300,31 +495,45 @@ export function registryLayer(
               });
             }
             yield* commit(id, undefined);
-            diagnostics.delete(id);
+            registryIssues.delete(id);
             return { pluginId: id, removed: true };
           }
-          if (r.action === 'logs')
+          if (r.action === 'logs') {
+            const inspected = yield* buildInspection(id, old);
             return {
               logs: [
-                ...(yield* host.logs(id)),
-                ...(diagnostics.has(id) ? [diagnostics.get(id)!] : []),
+                ...inspected.logs,
+                ...inspected.diagnostics.filter(
+                  (line) => !inspected.logs.some((logLine) => logLine.includes(line))
+                ),
               ],
             };
+          }
           let item: Item;
           if (r.action === 'disable') {
-            yield* disable(id);
             item = {
-              ...old!,
+              ...old,
               declaredGrant: undefined,
               enabled: false,
               pendingConfiguration: false,
+            };
+            yield* commit(id, item);
+            yield* disable(id);
+            registryIssues.delete(id);
+            host.clearDiagnostics(id);
+            host.recordLog(id, 'stop', 'Extension disabled');
+            return {
+              pluginId: id,
+              enabled: false,
+              pendingConfiguration: false,
+              clientDigest: item.current.clientDigest,
             };
           } else if (
             r.action === 'configure' ||
             r.action === 'configure-many' ||
             r.action === 'enable'
           ) {
-            item = { ...old!, enabled: r.action === 'enable' || old!.enabled };
+            item = { ...old, enabled: r.action === 'enable' || old.enabled };
             const manifest = item.current.manifest;
             const updates =
               r.action === 'configure' ? [[r.key, r.value] as const] : Object.entries(r.changes);
@@ -372,18 +581,22 @@ export function registryLayer(
           } else {
             if (r.action !== 'reload')
               return yield* Effect.fail(new Error('Unsupported internal extension operation'));
-            item = { ...old!, enabled: old!.enabled };
+            item = { ...old, enabled: old.enabled };
           }
           const restoreCommitted = Effect.gen(function* () {
-            if (old?.enabled && !old.pendingConfiguration) yield* launch(old);
-            else yield* disable(id);
+            if (isFenced(id)) return;
+            if (old.enabled && !old.pendingConfiguration) {
+              if (r.action !== 'reload') yield* launch(old);
+            } else {
+              yield* disable(id);
+            }
           }).pipe(
             Effect.catchCause(() =>
               Effect.sync(() => warn(`Plugin ${id} runtime restoration failed`))
             )
           );
           if (item.enabled) {
-            yield* launch(item, old?.current.manifest.version).pipe(
+            yield* launch(item, old.current.manifest.version).pipe(
               Effect.tap(() =>
                 Effect.sync(() => {
                   item.pendingConfiguration = false;
@@ -392,19 +605,45 @@ export function registryLayer(
               Effect.catch((e) => {
                 if (e instanceof MissingPluginConfiguration) {
                   item.pendingConfiguration = true;
-                  return old?.enabled && !old.pendingConfiguration ? disable(id) : Effect.void;
+                  registryIssues.delete(id);
+                  host.clearDiagnostics(id);
+                  host.recordLog(id, 'configuration', sanitizePluginDiagnosticText(e));
+                  return old.enabled && !old.pendingConfiguration ? disable(id) : Effect.void;
                 }
-                diagnostics.set(id, 'Generation failed to start');
-                if (!old)
-                  return commit(id, { ...item, enabled: false }).pipe(
-                    Effect.andThen(Effect.fail(e))
-                  );
-                return restoreCommitted.pipe(Effect.andThen(Effect.fail(e)));
+                const captured =
+                  host.inspect(id).lastError ??
+                  registryIssues.get(id)?.lastError ??
+                  makeLastError('start', e);
+                const persistPreferences =
+                  old.pendingConfiguration || (!old.enabled && item.preferences !== old.preferences)
+                    ? commit(id, {
+                        ...old,
+                        preferences: item.preferences,
+                        pendingConfiguration: false,
+                      }).pipe(Effect.catch(() => Effect.void))
+                    : Effect.void;
+                return persistPreferences.pipe(
+                  Effect.andThen(restoreCommitted),
+                  Effect.tap(() =>
+                    Effect.sync(() => {
+                      const post = host.inspect(id);
+                      if (!post.lastError) {
+                        registryIssues.set(id, {
+                          ...(post.phase === 'running' || isFenced(id)
+                            ? {}
+                            : { phase: 'start_failed' }),
+                          lastError: captured,
+                        });
+                      }
+                    })
+                  ),
+                  Effect.andThen(Effect.fail(e))
+                );
               })
             );
           }
           yield* commit(id, item).pipe(Effect.tapError(() => restoreCommitted));
-          diagnostics.delete(id);
+          if (!item.pendingConfiguration) registryIssues.delete(id);
           return {
             pluginId: id,
             enabled: item.enabled,
@@ -459,10 +698,16 @@ export function registryLayer(
               ).pipe(
                 Effect.catchCause((c) =>
                   Effect.sync(() => {
-                    if (Cause.squash(c) instanceof MissingPluginConfiguration)
+                    const err = Cause.squash(c);
+                    if (err instanceof MissingPluginConfiguration) {
                       item.pendingConfiguration = true;
-                    diagnostics.set(id, 'Generation failed to start');
-                    warn(`Plugin ${id} failed to start`);
+                      host.recordLog(id, 'configuration', sanitizePluginDiagnosticText(err));
+                    } else {
+                      if (!host.inspect(id).lastError && !registryIssues.has(id)) {
+                        recordIssue(id, 'start', err, 'start_failed');
+                      }
+                      warn(`Plugin ${id} failed to start`);
+                    }
                   })
                 )
               ),

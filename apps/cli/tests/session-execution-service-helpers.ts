@@ -854,7 +854,7 @@ const runProductionSignedTurn = async (
           resource: 'doc:session-production-session',
           model: 'loro',
           writeEpoch: 'current',
-          signer: originalSigner,
+          signer: originalSigner.ledgerSigner,
           ledger: () => Effect.succeed(view),
           readEpochKey: () => Effect.fromResult(Bytes.epochKey(new Uint8Array(32).fill(20))),
         });
@@ -924,7 +924,7 @@ const runProductionSignedTurn = async (
           resource: 'doc:session-production-session',
           model: 'loro',
           writeEpoch: 'current',
-          signer: machine,
+          signer: machine.ledgerSigner,
           ledger: () => Effect.succeed(view),
           readEpochKey: () => Effect.fromResult(Bytes.epochKey(new Uint8Array(32).fill(20))),
         });
@@ -999,7 +999,7 @@ const runProductionSignedTurn = async (
           policy: sharingPolicy,
           epoch: 0,
           documentKey: leaf,
-          signer: owner,
+          signer: owner.ledgerSigner,
           ledger: () => Effect.succeed(view),
         });
         const sharingVersion = {
