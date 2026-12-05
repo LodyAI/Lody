@@ -27,6 +27,7 @@ import {
   isNativeFlockDocId,
   isNativePreviewCommentDocId,
   isNativeShortcutDocId,
+  isNativeTodayDocId,
   ownedLegacyFlockDocIds,
 } from '@lody/shared/native-workspace-meta-ipc';
 import {
@@ -62,6 +63,7 @@ import {
   createNativeRemoteHistoryPort,
   importLegacyDoc,
   listNativeDocIds,
+  nativeRoutesTodayPages,
 } from '@lody/shared/node/native-docs';
 import {
   createRemoteLoroHistoryReader,
@@ -314,9 +316,10 @@ async function openNativeWorkspaceMetaOnce(
       )
     );
   let rendererDocsImported = 0;
+  const importsToday = !encrypted || (await nativeRoutesTodayPages(client));
   for (const docId of inventory?.docIds ?? [])
     if (
-      isNativePreviewCommentDocId(docId) &&
+      (isNativePreviewCommentDocId(docId) || (importsToday && isNativeTodayDocId(docId))) &&
       (await importLegacyDoc(client, workspaceId, docId, CLI_SOURCE, () =>
         loadLegacyDoc(docId)
       )) === 'imported'

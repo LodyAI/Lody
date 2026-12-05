@@ -198,9 +198,10 @@ export async function migrateRendererLegacyDoc(
 export function createRendererNativeDocs(
   workspaceId: string,
   legacyStorage: StorageAdapter,
-  replicaName: string
+  replicaName: string,
+  owns: (docId: string) => boolean = isNativeDocId
 ): ExternalDocsAdapter {
-  return rendererNativeDocs(workspaceId, isNativeDocId, (docId) =>
+  return rendererNativeDocs(workspaceId, owns, (docId) =>
     migrateRendererLegacyDoc(workspaceId, legacyStorage, replicaName, docId)
   );
 }
@@ -381,6 +382,8 @@ export async function replayRendererLegacyBacklog(input: {
   storage: StorageAdapter;
   docCursors: Parameters<typeof legacyConfirmedVersions>[0]['docCursors'];
   meta: IncrementalExternalMetadataAdapter<JsonObject>;
+  /** Replica documents the engine owns here (Today pages only once it routes them). */
+  isReplicaDoc?: (docId: string) => boolean;
   signal: AbortSignal;
   onRound?: (replay: LegacyBacklogReplay) => void;
 }) {
@@ -415,7 +418,7 @@ export async function replayRendererLegacyBacklog(input: {
         },
         ownsFlock: (id) => isNativeFlockDocId(workspaceId, id),
         isSessionDoc: isNativeSessionDocId,
-        isReplicaDoc: isNativeReplicaDocId,
+        isReplicaDoc: input.isReplicaDoc ?? isNativeReplicaDocId,
         ...(scope ? { scope } : {}),
         ports: {
           commitMeta: (command) => input.meta.commit(command),

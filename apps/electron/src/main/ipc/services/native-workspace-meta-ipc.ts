@@ -35,6 +35,7 @@ import {
   createNativeRemoteHistoryPort,
   importLegacyDoc,
   isLegacyDocPublished,
+  nativeRoutesTodayPages,
   observeNativeDoc,
   createDocRoom
 } from '@lody/shared/node/native-docs'
@@ -70,6 +71,7 @@ import {
   NATIVE_FILE_INDEX_CHANNEL,
   NativeFileIndexObserveSchema,
   isNativeShortcutFlockDocId,
+  isNativeTodayDocId,
   NativeShortcutHandoffAckSchema,
   NativeShortcutHandoffReadSchema,
   NativeShortcutSyncSchema,
@@ -136,9 +138,23 @@ async function admit(
   return undefined
 }
 
+/**
+ * Whether the engine owns this workspace's Today pages. An encrypted workspace
+ * needs an engine that routes them to their streams (`route_tail`); until then
+ * they stay on the legacy path, so the engine never uploads one to a wrong stream.
+ */
+async function ownsTodayPages(access: NativeEncryptedAccess | undefined) {
+  if (!access) return true
+  return nativeRoutesTodayPages((await connect()).client)
+}
+
 /** Admission plus, in an encrypted workspace, the session read or edit rules for `docId`. */
 async function admitDoc(workspaceId: string, docId: string, mode: 'read' | 'write' = 'read') {
   const access = await admit(workspaceId)
+  if (isNativeTodayDocId(docId)) {
+    if (!(await ownsTodayPages(access))) throw new Error('native_today_unrouted')
+    if (mode === 'write' && access && !access.mayWrite) throw new Error('native_doc_write_denied')
+  }
   if (access)
     await authorizeNativeSessionAccess(
       access,
@@ -654,6 +670,13 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
         }
       }
     })
+  }
+
+  /** Whether this window's Today pages are engine replicas (see `ownsTodayPages`). */
+  @IpcMethod()
+  async ownsTodayPages(input: unknown) {
+    const { workspaceId } = NativeMetaOpenSchema.pick({ workspaceId: true }).parse(input)
+    return ownsTodayPages(await admit(workspaceId))
   }
 
   /** A bounded pull of one Prompt Shortcut room; false when it did not complete. */

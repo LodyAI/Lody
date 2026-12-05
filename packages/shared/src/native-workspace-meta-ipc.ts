@@ -10,6 +10,7 @@ import { getWorkspaceFlockDocId } from './workspace-flock';
 import { getScheduleRegistryFlockDocId } from './schedule-registry';
 import { MACHINE_FLOCK_DOC_STREAM_SEGMENT } from './machine-flock';
 import { parseCodeCollabFileIndexFlockDocId } from './loro-streams-routing';
+import { parseTodayDocId } from './today-types';
 import {
   LOCAL_SHORTCUT_LEDGER_PREFIX,
   LOCAL_SHORTCUT_WORKING_DOC_PREFIX,
@@ -89,18 +90,28 @@ export const isNativeScheduleDocId = (docId: string): boolean => hasPrefix(docId
 /** Preview comment documents (`preview-comment-*`): renderer-only, small, kept as replicas. */
 export const isNativePreviewCommentDocId = (docId: string): boolean =>
   hasPrefix(docId, 'preview-comment-');
+/**
+ * Today pages (`today-<user>-<date>`): renderer replicas, so the editor keeps its
+ * Loro document, cursor and undo. An encrypted workspace hands them to the
+ * engine only while it can route them to `<ws>:td:<user>:<date>` (`route_tail`).
+ */
+export const isNativeTodayDocId = (docId: string): boolean => parseTodayDocId(docId) !== null;
 /** Loro documents the native mode owns. */
 export const isNativeDocId = (docId: string): boolean =>
   isNativeSessionDocId(docId) ||
   isNativeScheduleDocId(docId) ||
   isNativePreviewCommentDocId(docId) ||
-  isNativeShortcutDocId(docId);
+  isNativeShortcutDocId(docId) ||
+  isNativeTodayDocId(docId);
 /**
  * Owned documents a renderer may hold as a replica and commit raw Loro updates to.
  * Sessions are never among them: their only renderer write is a checked patch.
  */
 export const isNativeReplicaDocId = (docId: string): boolean =>
-  isNativeScheduleDocId(docId) || isNativePreviewCommentDocId(docId) || isNativeShortcutDocId(docId);
+  isNativeScheduleDocId(docId) ||
+  isNativePreviewCommentDocId(docId) ||
+  isNativeShortcutDocId(docId) ||
+  isNativeTodayDocId(docId);
 
 /** Owned ids among a legacy replica's documents, plus the fixed ones. */
 export const ownedLegacyFlockDocIds = (workspaceId: string, stored: readonly string[]) => [

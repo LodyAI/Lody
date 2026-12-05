@@ -62,7 +62,12 @@ import {
   type RepoRoomSubscription,
   type RepoWatchHandle,
 } from 'loro-repo';
-import { isNativeSessionDocId } from '@lody/shared/native-workspace-meta-ipc';
+import {
+  isNativeDocId,
+  isNativeReplicaDocId,
+  isNativeSessionDocId,
+  isNativeTodayDocId,
+} from '@lody/shared/native-workspace-meta-ipc';
 import { createNativeRemoteSessionStore } from './native-remote-session-store';
 import {
   createRendererNativeDocs,
@@ -689,20 +694,30 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       : null;
   if (!nativeMeta && protectedContent && getIpcServices()?.nativeWorkspaceMeta)
     markLegacyReplicaUse(cacheIdentity.repoDbName);
-  const repo = nativeMeta
-    ? await LoroRepo.createWithExternalMetadata(
-        {
-          ...repoOptions,
-          externalFlockDocs: createRendererNativeFlockDocs(deps.workspaceId),
-          externalDocs: createRendererNativeDocs(
-            deps.workspaceId,
-            repoStorage,
-            cacheIdentity.repoDbName
-          ),
-        },
-        nativeMeta
-      )
-    : await LoroRepo.create(repoOptions);
+  const nativeFlockDocs = nativeMeta ? createRendererNativeFlockDocs(deps.workspaceId) : null;
+  const nativeOwnsToday =
+    nativeMeta !== null &&
+    (await getIpcServices()?.nativeWorkspaceMeta?.ownsTodayPages({
+      workspaceId: deps.workspaceId,
+    })) === true;
+  const ownsNativeDoc = (docId: string) =>
+    isNativeDocId(docId) && (nativeOwnsToday || !isNativeTodayDocId(docId));
+  const repo =
+    nativeMeta && nativeFlockDocs
+      ? await LoroRepo.createWithExternalMetadata(
+          {
+            ...repoOptions,
+            externalFlockDocs: nativeFlockDocs,
+            externalDocs: createRendererNativeDocs(
+              deps.workspaceId,
+              repoStorage,
+              cacheIdentity.repoDbName,
+              ownsNativeDoc
+            ),
+          },
+          nativeMeta
+        )
+      : await LoroRepo.create(repoOptions);
   // Bound to this replica's immutable account/workspace/content admission.
   // Cloud adapter replacement must not renew its incomplete-recovery budget.
   const incompleteRecoveryScope = {};
@@ -767,6 +782,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       storage: repoStorage,
       docCursors: remoteCursorStore,
       meta: nativeMeta,
+      isReplicaDoc: (docId) => isNativeReplicaDocId(docId) && ownsNativeDoc(docId),
       signal: legacyBacklogReplay.signal,
       // Warn level so main's log keeps every round: it runs only on the native engine.
       onRound: (replay) =>

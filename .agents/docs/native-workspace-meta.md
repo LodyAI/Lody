@@ -464,6 +464,36 @@ on 2026-12-05 ([Spec section 9](../../specs/native-engine-cloud-e2ee.md)).
   imports each one in its legacy inventory, and write-back merges each one the
   Flock registry lists.
 
+## Today pages
+
+Today pages (`today-<user>-<date>`, stream `<ws>:td:<user>:<date>`) are engine
+replicas in the renderer, as the owner decided on 2026-12-05
+([Spec section 9](../../specs/native-engine-cloud-e2ee.md)).
+
+- **Editing stays in the renderer.** Lexical, the LoroText binding, the cursor
+  and the `UndoManager` keep working on the page's Loro document. The engine
+  delivers remote changes as imports, so undo and redo cover only this device's
+  edits, as before. Local commits reach the engine on loro-repo's persistence
+  path.
+- **Opening a page.** A page's room is created locally when a page is opened, but
+  nothing uploads until there is content. Joining is immediate, because the
+  engine already pulled the room when it was opened.
+- **Routing.** The room keeps its document id, so the encrypted AAD is
+  unchanged. Its stream needs the SDK route rule with a fixed-length tail
+  (`route_tail`), because `{rest}` cannot turn the dash between user and date
+  into `:`. An encrypted workspace's engine owns Today pages only while it
+  advertises `route_tail` (`ownsTodayPages`). Until then they stay on the legacy
+  path everywhere: in the renderer's owner, its backlog replay, main's admission
+  and the CLI's import. So an engine never uploads a page to a wrong stream.
+  Local workspaces have no remote and always use the engine.
+- **Access.** In an encrypted workspace a write needs the write role. Every
+  member reads every member's page, as on the legacy path.
+- **Migration.** The CLI imports every Today page in its legacy store when native
+  mode starts, as for Preview comments. A renderer imports its own replica of a
+  page on first open. Encrypted unconfirmed edits are replayed through main.
+  Write-back is that of every owned document. Web and mobile keep the legacy path
+  and read the same bytes.
+
 ## Workspace Meta
 
 [`native-workspace-meta.ts`](../../packages/shared/src/node/native-workspace-meta.ts)
@@ -799,6 +829,12 @@ enforces submitter = signer.
 | —        | Cloud replication of native rooms (needs remote Meta design)                                          | separate proposal     |
 
 ## Performance
+
+**Today page open** (300 lines, `LODY_NATIVE_META_BENCH=1`, Linux x64, 200
+samples): engine replica p50 7.1 ms, p95 21.5 ms; legacy store p50 8.1 ms,
+p95 36.6 ms. The legacy side is loro-repo's filesystem storage, not IndexedDB.
+The engine side opens over a second connection without Electron main's IPC hop,
+which adds one structured clone of the page's bytes.
 
 Linux x64, Node 26.13.1, release engine from loro-repo `0fa4fb92` (identical
 to the build measured before #306/#307 merged). One host process; the daemon-side repo and a second
