@@ -160,6 +160,9 @@ async function resolveBareSpecifier(pluginBuild, args, deferredSpecifiers) {
 
 /** @returns {import('esbuild').BuildOptions} */
 export function createDevBuildOptions(deferredSpecifiers = new Set()) {
+  const platform = process.env.LODY_PLATFORM?.trim() || 'local';
+  const cloud = platform === 'cloud';
+  const runtimeEnv = cloud ? (process.env.LODY_ENV ?? '') : '';
   return {
     entryPoints,
     outdir: devBuildDirectory,
@@ -177,15 +180,27 @@ export function createDevBuildOptions(deferredSpecifiers = new Set()) {
     chunkNames: '[name]-[hash]',
     // Cheap to produce and Node reads them with `--enable-source-maps`, which the
     // dev runner turns on — a dev build with unmapped stack traces is a downgrade.
-    sourcemap: true,
+    sourcemap: process.env.LODY_CLI_DEV_SOURCEMAP !== '0',
     logLevel: 'warning',
     logOverride: {
       // The CLI legitimately has top-level awaits in ESM entries.
       'empty-import-meta': 'silent',
     },
-    // Keep the two `ws` opt-outs the production build inlines so dev and prod
-    // agree on which optional native ws addons are skipped.
+    // Match vite.config.ts compile-time defines so fast dev/E2E bundles share
+    // the exact platform and WebSocket configuration as production bundles.
     define: {
+      __LODY_E2E_CLOCK_BUILD__: 'false',
+      __LODY_E2E_DAEMON_LOSS__: JSON.stringify(
+        process.env.LODY_E2E_DAEMON_LOSS_BUILD === '1' &&
+          !process.env.LODY_ENV &&
+          !process.env.LODY_RELEASE_CHANNEL
+      ),
+      'process.env.LODY_PLATFORM': JSON.stringify(platform),
+      'process.env.LODY_ENV': JSON.stringify(runtimeEnv),
+      __LODY_LORO_STREAMS_WS_DEFAULT__: JSON.stringify(
+        cloud && process.env.LODY_LORO_STREAMS_WS_ENABLED === '1'
+      ),
+      __LODY_DESKTOP_BUILD_JSON__: JSON.stringify(null),
       'process.env.WS_NO_BUFFER_UTIL': JSON.stringify('true'),
       'process.env.WS_NO_UTF_8_VALIDATE': JSON.stringify('true'),
     },

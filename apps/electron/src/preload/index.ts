@@ -28,7 +28,10 @@ if (process.contextIsolated) {
     contextBridge.exposeInMainWorld('__LODY_ELECTRON__', true)
     contextBridge.exposeInMainWorld('__LODY_PLATFORM__', platformInfo)
     if (bootProfiler) contextBridge.exposeInMainWorld('__LODY_E2E_BOOT__', bootProfiler)
-    if (clientLossProbe) contextBridge.exposeInMainWorld('__LODY_E2E_CLIENT_LOSS__', true)
+    if (clientLossProbe) {
+      contextBridge.exposeInMainWorld('__LODY_E2E__', true)
+      contextBridge.exposeInMainWorld('__LODY_E2E_CLIENT_LOSS__', true)
+    }
     contextBridge.exposeInMainWorld('ipc', ipcBridge)
   } catch (error) {
     console.error(error)
@@ -40,8 +43,10 @@ if (process.contextIsolated) {
   // @ts-ignore (define in dts)
   window.__LODY_PLATFORM__ = platformInfo
   if (bootProfiler) legacyWindow.__LODY_E2E_BOOT__ = bootProfiler
-  if (clientLossProbe)
-    (window as { __LODY_E2E_CLIENT_LOSS__?: true }).__LODY_E2E_CLIENT_LOSS__ = true
+  if (clientLossProbe) {
+    ;(window as { __LODY_E2E__?: true }).__LODY_E2E__ = true
+    ;(window as { __LODY_E2E_CLIENT_LOSS__?: true }).__LODY_E2E_CLIENT_LOSS__ = true
+  }
   // @ts-ignore (define in dts)
   window.ipc = ipcBridge
 }

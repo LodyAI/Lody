@@ -100,6 +100,7 @@ import { LocalPlatformAuthProvider } from '../providers/local-platform-auth-prov
 import { CloudPlatformProvider } from '../providers/cloud-platform-provider';
 import { TodayCompanionHost } from '@/components/today/today-companion-host';
 import { useOpenToday } from '@/components/today/use-open-today';
+import { E2eBridgeMount } from '@/lib/e2e-bridge';
 
 const PENDING_MACHINE_PAIRING_KEY = 'lody:pending-machine-pairing-request';
 
@@ -270,6 +271,7 @@ function RootApp() {
                 {isElectron && <StorageFullGuard />}
                 <ErrorBoundary name="RootRuntime" variant="page" propagateAuthErrors={false}>
                   <RuntimeProvider>
+                    <E2eBridgeMount />
                     <RootOutletBoundary />
                     {isElectron && isLocalAppPlatform() && <TodayCompanionHost />}
                   </RuntimeProvider>

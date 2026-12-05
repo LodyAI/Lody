@@ -159,7 +159,6 @@ const pairingClaim = z
               z.object({
                 workspaceId: z.string().min(1),
                 genesisHash: hash,
-                invitationHex: bytesHex(3 * 1024 * 1024),
                 admissionRecordHex: bytesHex(8192).optional().catch(undefined),
                 mailboxPreview: z
                   .object({
