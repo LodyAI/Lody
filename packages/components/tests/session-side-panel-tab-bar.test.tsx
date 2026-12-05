@@ -8,6 +8,7 @@ import {
   type SessionSidePanelTabItem,
 } from '../src/components/sessions/session-side-panel-tab-bar';
 import type { SidePanelTabSplit } from '../src/components/sessions/side-panel';
+import { WINDOW_DRAG_EXEMPT_CLASS } from '../src/ui/window-drag-region';
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -130,5 +131,94 @@ describe('SessionSidePanelTabBar motion projection boundary', () => {
     await act(async () => root?.render(null));
     await settleLayout();
     for (const id of layoutIds) expect(projectionRoot.sharedNodes.has(id)).toBe(false);
+  });
+
+  it('handles rapid clicks without leaving a stuck drag state and keeps drag-exempt triggers flat', async () => {
+    const selected: string[] = [];
+    const opened: string[] = [];
+    const tabs: SessionSidePanelTabItem[] = [
+      { id: 'files', label: 'Files', kind: 'files', closeable: true },
+      { id: 'changes', label: 'Changes', kind: 'changes', closeable: true },
+    ];
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () =>
+      root?.render(
+        createElement(SessionSidePanelTabBar, {
+          tabs,
+          activeTabId: 'files',
+          availablePanels: [{ id: 'browser', kind: 'browser', label: 'Browser' }],
+          onTabSelect: (id) => selected.push(id),
+          onTabClose: () => undefined,
+          onPanelOpen: (id) => opened.push(id),
+          onTabReorder: () => undefined,
+          onTabDetach: () => undefined,
+          closeTabLabel: (label) => `Close ${label}`,
+        })
+      )
+    );
+
+    const [filesTab, changesTab] = Array.from(
+      container.querySelectorAll<HTMLDivElement>('[role="tab"]')
+    );
+    expect(filesTab?.className).toContain(WINDOW_DRAG_EXEMPT_CLASS);
+    expect(changesTab?.className).toContain(WINDOW_DRAG_EXEMPT_CLASS);
+
+    const addButton = container.querySelector<HTMLButtonElement>('button[aria-label="Add panel"]');
+    expect(addButton).not.toBeNull();
+    expect(addButton?.querySelector('button')).toBeNull();
+
+    const makePointerEvent = (
+      type: string,
+      init: { clientX: number; clientY: number; button?: number; buttons?: number }
+    ) => {
+      const event = new MouseEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        clientX: init.clientX,
+        clientY: init.clientY,
+        button: init.button ?? 0,
+        buttons: init.buttons ?? 0,
+      });
+      Object.defineProperties(event, {
+        pointerId: { value: 1 },
+        pointerType: { value: 'mouse' },
+      });
+      return event;
+    };
+
+    // Fast click: pointerdown + pointerup + click inside one synchronous turn
+    // before React effects can commit.
+    await act(async () => {
+      changesTab!.dispatchEvent(
+        makePointerEvent('pointerdown', { clientX: 120, clientY: 20, buttons: 1 })
+      );
+      window.dispatchEvent(
+        makePointerEvent('pointerup', { clientX: 120, clientY: 20, buttons: 0 })
+      );
+      changesTab!.click();
+    });
+    expect(selected).toEqual(['changes']);
+
+    // Moving the pointer freely afterward must not resurrect a drag ghost or
+    // swallow the next tab click.
+    await act(async () => {
+      window.dispatchEvent(
+        makePointerEvent('pointermove', { clientX: 260, clientY: 90, buttons: 0 })
+      );
+    });
+    expect(document.querySelector('[data-side-panel-drag-ghost]')).toBeNull();
+
+    await act(async () => {
+      filesTab!.dispatchEvent(
+        makePointerEvent('pointerdown', { clientX: 40, clientY: 20, buttons: 1 })
+      );
+      window.dispatchEvent(makePointerEvent('pointerup', { clientX: 40, clientY: 20, buttons: 0 }));
+      filesTab!.click();
+    });
+    expect(selected).toEqual(['changes', 'files']);
+    expect(opened).toEqual([]);
   });
 });

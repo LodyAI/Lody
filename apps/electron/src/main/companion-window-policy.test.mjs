@@ -43,13 +43,10 @@ describe('companion-window-policy', () => {
     assert.equal(second, 'lody-detached-panel-2')
     assert.equal(store.prepare(ownerA, { width: 400, height: 500 }), null)
 
-    // Wrong owner cannot consume another owner's preparation token.
     assert.equal(store.consume(ownerB, first), null)
-    // Single-use consume succeeds once, then rejects replay.
     assert.equal(store.consume(ownerA, first)?.name, first)
     assert.equal(store.consume(ownerA, first), null)
 
-    // Expired preparation cannot be consumed and frees capacity for new preparations.
     clock += 5_001
     assert.equal(store.consume(ownerA, second), null)
     const third = store.prepare(ownerA, { width: 400, height: 500 })

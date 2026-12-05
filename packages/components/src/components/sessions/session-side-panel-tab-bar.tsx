@@ -141,7 +141,7 @@ type SessionSidePanelTabBarProps = {
   xstyle?: stylex.StyleXStyles;
 };
 
-const DRAG_ACTIVATION_DISTANCE_PX = 5;
+const DRAG_ACTIVATION_DISTANCE_PX = 8;
 const LONG_PRESS_DETACH_MS = 220;
 
 const pulse = stylex.keyframes({ '0%, 100%': { opacity: 1 }, '50%': { opacity: 0.5 } });
@@ -796,7 +796,7 @@ function SidePanelTab({
 
   return (
     <ContextMenu.Root>
-      <ContextMenu.Trigger>{tabNode}</ContextMenu.Trigger>
+      <ContextMenu.Trigger render={tabNode} />
       <ContextMenu.Content minWidth={180}>
         {canDetach && onDetach ? (
           <ContextMenu.Item icon={<ExternalLink size={14} />} onClick={onDetach}>
@@ -888,9 +888,7 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
   const groupRef = useRef<HTMLDivElement>(null);
   const viewportRef = useHorizontalWheelScroll();
   const [drag, setDrag] = useState<ActiveDragState | null>(null);
-  const dragRef = useRef<ActiveDragState | null>(null);
-  dragRef.current = drag;
-  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pressCleanupRef = useRef<(() => void) | null>(null);
   const suppressClickRef = useRef(false);
 
   const effectiveSplit = getEffectiveSidePanelTabSplit(
@@ -1025,17 +1023,9 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
     };
   };
 
-  const clearDragState = () => {
-    if (longPressTimerRef.current !== null) {
-      clearTimeout(longPressTimerRef.current);
-      longPressTimerRef.current = null;
-    }
-    setDrag(null);
-  };
-
   const dragHandlersRef = useRef({
     resolveIntentAt,
-    clearDragState,
+    detachEnabled,
     onTabDetach,
     onTabsSplit,
     onTabUnsplit,
@@ -1043,82 +1033,145 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
   });
   dragHandlersRef.current = {
     resolveIntentAt,
-    clearDragState,
+    detachEnabled,
     onTabDetach,
     onTabsSplit,
     onTabUnsplit,
     onTabReorder,
   };
 
-  const activeDragPointerId = drag?.pointerId ?? null;
+  useEffect(
+    () => () => {
+      pressCleanupRef.current?.();
+    },
+    []
+  );
 
-  useEffect(() => {
-    if (activeDragPointerId === null) return undefined;
+  const startTabPointerPress = (
+    tab: SessionSidePanelTabItem,
+    event: ReactPointerEvent<HTMLDivElement>
+  ) => {
+    pressCleanupRef.current?.();
+    suppressClickRef.current = false;
 
-    const handlePointerMove = (event: PointerEvent) => {
-      if (event.pointerId !== activeDragPointerId) return;
-      const current = dragRef.current;
-      if (!current) return;
-      const dx = event.clientX - current.startX;
-      const dy = event.clientY - current.startY;
-      const distance = Math.hypot(dx, dy);
-      if (!current.dragging && distance < DRAG_ACTIVATION_DISTANCE_PX) return;
-      if (!current.dragging && longPressTimerRef.current !== null) {
-        clearTimeout(longPressTimerRef.current);
-        longPressTimerRef.current = null;
+    const targetElement = event.currentTarget;
+    const pointerId = event.pointerId;
+    const startX = event.clientX;
+    const startY = event.clientY;
+    let dragging = false;
+    let detachArmed = false;
+    let pointerCaptured = false;
+    let longPressTimer: ReturnType<typeof setTimeout> | null = null;
+    let finished = false;
+
+    const cleanup = () => {
+      if (finished) return;
+      finished = true;
+      if (longPressTimer !== null) {
+        clearTimeout(longPressTimer);
+        longPressTimer = null;
+      }
+      if (pointerCaptured) {
+        pointerCaptured = false;
+        try {
+          if (targetElement.hasPointerCapture(pointerId)) {
+            targetElement.releasePointerCapture(pointerId);
+          }
+        } catch {
+          // Element may already have detached or lost capture.
+        }
+      }
+      window.removeEventListener('pointermove', handlePointerMove, true);
+      window.removeEventListener('pointerup', handlePointerUp, true);
+      window.removeEventListener('pointercancel', handlePointerCancel, true);
+      window.removeEventListener('blur', handleWindowBlur);
+      window.removeEventListener('keydown', handleKeyDown, true);
+      if (pressCleanupRef.current === cleanup) {
+        pressCleanupRef.current = null;
+      }
+      setDrag((prev) => (prev?.pointerId === pointerId ? null : prev));
+    };
+
+    const handlePointerMove = (moveEvent: PointerEvent) => {
+      if (finished || moveEvent.pointerId !== pointerId) return;
+      if (moveEvent.pointerType === 'mouse' && (moveEvent.buttons & 1) === 0) {
+        cleanup();
+        return;
+      }
+      const dx = moveEvent.clientX - startX;
+      const dy = moveEvent.clientY - startY;
+      if (!dragging && Math.hypot(dx, dy) < DRAG_ACTIVATION_DISTANCE_PX) return;
+      if (!dragging) {
+        dragging = true;
+        if (longPressTimer !== null) {
+          clearTimeout(longPressTimer);
+          longPressTimer = null;
+        }
+        try {
+          targetElement.setPointerCapture(pointerId);
+          pointerCaptured = true;
+        } catch {
+          // Synthetic pointer events in tests may not support capture.
+        }
       }
       const { intent, indicatorRect } = dragHandlersRef.current.resolveIntentAt(
-        current.tab,
-        event.clientX,
-        event.clientY,
-        current.detachArmed
+        tab,
+        moveEvent.clientX,
+        moveEvent.clientY,
+        detachArmed
       );
       setDrag((prev) => {
-        if (!prev || prev.pointerId !== event.pointerId) return prev;
         if (
+          prev &&
+          prev.pointerId === pointerId &&
           prev.dragging &&
-          prev.clientX === event.clientX &&
-          prev.clientY === event.clientY &&
+          prev.detachArmed === detachArmed &&
+          prev.clientX === moveEvent.clientX &&
+          prev.clientY === moveEvent.clientY &&
           isSameDropIntent(prev.intent, intent)
         ) {
           return prev;
         }
         return {
-          ...prev,
+          tabId: tab.id,
+          tab,
+          pointerId,
+          startX,
+          startY,
+          clientX: moveEvent.clientX,
+          clientY: moveEvent.clientY,
           dragging: true,
-          clientX: event.clientX,
-          clientY: event.clientY,
+          detachArmed,
           intent,
           indicatorRect,
         };
       });
     };
 
-    const handlePointerUp = (event: PointerEvent) => {
-      if (event.pointerId !== activeDragPointerId) return;
-      const current = dragRef.current;
-      const handlers = dragHandlersRef.current;
-      handlers.clearDragState();
-      if (!current || !current.dragging) return;
+    const handlePointerUp = (upEvent: PointerEvent) => {
+      if (finished || upEvent.pointerId !== pointerId) return;
+      const wasDragging = dragging;
+      const wasArmed = detachArmed;
+      cleanup();
+      if (!wasDragging) return;
 
       suppressClickRef.current = true;
       requestAnimationFrame(() => {
         suppressClickRef.current = false;
       });
 
-      const { intent } = handlers.resolveIntentAt(
-        current.tab,
-        event.clientX,
-        event.clientY,
-        current.detachArmed
-      );
+      const handlers = dragHandlersRef.current;
+      const { intent } = handlers.resolveIntentAt(tab, upEvent.clientX, upEvent.clientY, wasArmed);
       if (!intent) return;
       switch (intent.kind) {
         case 'detach':
-          handlers.onTabDetach?.(intent.tabId, { screenX: event.screenX, screenY: event.screenY });
+          handlers.onTabDetach?.(intent.tabId, {
+            screenX: upEvent.screenX,
+            screenY: upEvent.screenY,
+          });
           break;
         case 'split':
-          handlers.onTabsSplit?.(intent.split, current.tabId);
+          handlers.onTabsSplit?.(intent.split, tab.id);
           break;
         case 'unsplit':
           handlers.onTabUnsplit?.(intent.tabId, intent.targetSlotIndex);
@@ -1129,71 +1182,47 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
       }
     };
 
-    const handlePointerCancel = (event: PointerEvent) => {
-      if (event.pointerId !== activeDragPointerId) return;
-      dragHandlersRef.current.clearDragState();
+    const handlePointerCancel = (cancelEvent: PointerEvent) => {
+      if (cancelEvent.pointerId !== pointerId) return;
+      cleanup();
     };
 
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') dragHandlersRef.current.clearDragState();
+    const handleWindowBlur = () => {
+      cleanup();
     };
 
+    const handleKeyDown = (keyEvent: KeyboardEvent) => {
+      if (keyEvent.key === 'Escape') cleanup();
+    };
+
+    pressCleanupRef.current = cleanup;
     window.addEventListener('pointermove', handlePointerMove, true);
     window.addEventListener('pointerup', handlePointerUp, true);
     window.addEventListener('pointercancel', handlePointerCancel, true);
+    window.addEventListener('blur', handleWindowBlur);
     window.addEventListener('keydown', handleKeyDown, true);
-    return () => {
-      window.removeEventListener('pointermove', handlePointerMove, true);
-      window.removeEventListener('pointerup', handlePointerUp, true);
-      window.removeEventListener('pointercancel', handlePointerCancel, true);
-      window.removeEventListener('keydown', handleKeyDown, true);
-    };
-  }, [activeDragPointerId]);
 
-  useEffect(
-    () => () => {
-      if (longPressTimerRef.current !== null) {
-        clearTimeout(longPressTimerRef.current);
-      }
-    },
-    []
-  );
-
-  const startTabPointerPress = (
-    tab: SessionSidePanelTabItem,
-    event: ReactPointerEvent<HTMLDivElement>
-  ) => {
-    try {
-      event.currentTarget.setPointerCapture(event.pointerId);
-    } catch {
-      // Synthetic pointer events in tests may not support capture.
-    }
-    if (longPressTimerRef.current !== null) {
-      clearTimeout(longPressTimerRef.current);
-      longPressTimerRef.current = null;
-    }
-    const nextDrag: ActiveDragState = {
-      tabId: tab.id,
-      tab,
-      pointerId: event.pointerId,
-      startX: event.clientX,
-      startY: event.clientY,
-      clientX: event.clientX,
-      clientY: event.clientY,
-      dragging: false,
-      detachArmed: false,
-      intent: null,
-      indicatorRect: null,
-    };
-    setDrag(nextDrag);
-
-    if (detachEnabled && isDetachableSidePanelKind(tab.kind)) {
-      longPressTimerRef.current = setTimeout(() => {
-        longPressTimerRef.current = null;
+    if (dragHandlersRef.current.detachEnabled && isDetachableSidePanelKind(tab.kind)) {
+      longPressTimer = setTimeout(() => {
+        longPressTimer = null;
+        if (finished) return;
+        detachArmed = true;
         setDrag((prev) =>
-          prev && prev.tabId === tab.id && prev.pointerId === event.pointerId
+          prev && prev.pointerId === pointerId
             ? { ...prev, detachArmed: true }
-            : prev
+            : {
+                tabId: tab.id,
+                tab,
+                pointerId,
+                startX,
+                startY,
+                clientX: startX,
+                clientY: startY,
+                dragging: false,
+                detachArmed: true,
+                intent: null,
+                indicatorRect: null,
+              }
         );
       }, LONG_PRESS_DETACH_MS);
     }
@@ -1336,19 +1365,10 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
               disabled={availablePanels.length === 0}
               aria-label={addPanelLabel}
               className={cn(stylex.props(styles.addButton).className, WINDOW_DRAG_EXEMPT_CLASS)}
-            >
-              <Plus {...stylex.props(styles.addGlyph)} />
-            </button>
+            />
           }
         >
-          <button
-            type="button"
-            disabled={availablePanels.length === 0}
-            aria-label={addPanelLabel}
-            className={cn(stylex.props(styles.addButton).className, WINDOW_DRAG_EXEMPT_CLASS)}
-          >
-            <Plus {...stylex.props(styles.addGlyph)} />
-          </button>
+          <Plus {...stylex.props(styles.addGlyph)} />
         </Menu.Trigger>
         <Menu.Content align="end" xstyle={styles.addMenu}>
           {availablePanels.map((panel) => (
