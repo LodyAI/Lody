@@ -4368,9 +4368,65 @@ describe('checkpoint joins for member invitations and account pairing', () => {
       'e2ee_storage'
     );
     expect(joinedByLookup.get('upgrade-halt:workspace')).toBeUndefined();
+    expect(halted.has(started.lookupId)).toBe(true);
 
-    const retried = await Effect.runPromise(pairing.accountPairingRequest());
-    expect(retried?.status).toBe('upgrade-required');
+    let coldSubmitCalls = 0;
+    const coldAfterRollback = makeAccountPairing({
+      account: 'acct1111',
+      store: store as never,
+      relay: {
+        submit: () =>
+          Effect.sync(() => {
+            coldSubmitCalls++;
+          }),
+        claim: () => Effect.fail(new Error('should not claim')),
+        lookup: () => Effect.succeed(null),
+        approve: () => Effect.void,
+        decline: () => Effect.void,
+      } as never,
+      deviceName: 'Test Device',
+      approverWorkspaces: () => Effect.succeed([]),
+      requesterWorkspaces: () =>
+        Effect.succeed([
+          {
+            workspaceId: 'ws-a',
+            name: 'Halted A',
+            genesis: genesisA,
+            identity: () =>
+              Effect.succeed({
+                possessionEvidence: f.newDeviceAdmission.evidence,
+                credentialHash: new Uint8Array(32).fill(1),
+              }),
+            admissionSigner: () => Effect.succeed(approverId),
+            acceptHistory: () => Effect.fail(new Error('unused')),
+          },
+          {
+            workspaceId: 'ws-b',
+            name: 'Halted B',
+            genesis: genesisB,
+            identity: () =>
+              Effect.succeed({
+                possessionEvidence: f.newDeviceAdmission.evidence,
+                credentialHash: new Uint8Array(32).fill(2),
+              }),
+            admissionSigner: () => Effect.succeed(approverId),
+            acceptHistory: () => Effect.fail(new Error('unused')),
+          },
+        ]),
+    });
+    const coldState = await Effect.runPromise(coldAfterRollback.accountPairingRequest());
+    expect(coldState?.status).toBe('upgrade-required');
+    const coldSelectB = await Effect.runPromise(
+      coldAfterRollback.requestAccountPairing({ workspaceId: 'ws-b' })
+    );
+    expect(coldSelectB.status).toBe('upgrade-required');
+    expect(coldSelectB.lookupId).toBe(started.lookupId);
+    expect(coldSubmitCalls).toBe(0);
+
+    const immediateRetryB = await Effect.runPromise(
+      pairing.requestAccountPairing({ workspaceId: 'ws-b' })
+    );
+    expect(immediateRetryB.status).toBe('upgrade-required');
     expect(batchCalls).toHaveLength(2);
     expect(batchCalls[1]).toHaveLength(4);
     expect(joinedByLookup.get('upgrade-halt:workspace')?.has(`halt:${toHex(genesisA)}:ws-a`)).toBe(
