@@ -827,6 +827,21 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
           return { view, records };
         })
       ),
+    pairingEvidenceAt: (position: number) =>
+      serial.withPermit(
+        Effect.gen(function* () {
+          yield* guard();
+          const view = yield* verified.current();
+          const row = yield* sql(() =>
+            db.prepare('SELECT record FROM records WHERE position=?').get(position)
+          );
+          return {
+            view,
+            admissionRecord: row?.record instanceof Uint8Array ? new Uint8Array(row.record) : null,
+            position,
+          };
+        })
+      ),
     /** The caller supplies raw, bounded cloud DTO pages. Every suffix is verified locally.
      * `local-handoff` admits one same-user desktop page of at most 2048 untrusted records,
      * verified identically; verification precedes persistence, so a rejection keeps nothing. */

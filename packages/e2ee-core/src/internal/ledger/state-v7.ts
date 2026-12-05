@@ -764,7 +764,7 @@ interface DecodeValueOptions extends DecodeSnapshotV7Options {
 const snapshotVersion = (v: CborValue | undefined): Res<void> =>
   Result.flatMap(uintAt(v), (version) =>
     version > SNAPSHOT_VERSION_V7
-      ? fail('upgrade-required')
+      ? Result.fail(new LedgerError({ code: 'upgrade-required', requiredVersion: version }))
       : version === SNAPSHOT_VERSION_V7
         ? Result.succeed(undefined)
         : fail('unknown-version')

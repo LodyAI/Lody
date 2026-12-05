@@ -1005,8 +1005,22 @@ export class Lody {
     if (!this.encryptedWorkspace) throw new Error('e2ee_workspace_unavailable');
     const status = await this.encryptedWorkspace.status();
     if (status.deviceId !== intent.deviceId) return false;
-    await this.encryptedWorkspace.confirmPairing(intent);
+    const confirmedTip = await this.encryptedWorkspace.confirmPairing(intent);
     await this.refreshEncryptedWorkspace(status.devicePublicKey);
+    const finalStatus = await this.encryptedWorkspace.status();
+    if (
+      finalStatus.length !== confirmedTip.length ||
+      finalStatus.headHash !== confirmedTip.headHash
+    ) {
+      const reconfirmedTip = await this.encryptedWorkspace.confirmPairing(intent);
+      const afterReconfirm = await this.encryptedWorkspace.status();
+      if (
+        afterReconfirm.length !== reconfirmedTip.length ||
+        afterReconfirm.headHash !== reconfirmedTip.headHash
+      ) {
+        throw new Error('e2ee_pairing_unconfirmed');
+      }
+    }
     return true;
   }
 

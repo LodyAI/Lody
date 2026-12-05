@@ -100,6 +100,7 @@ type Row = {
   context: string;
   material: string | null;
   admission: Uint8Array | null;
+  admission_position: number | null;
   creating: number;
 };
 
@@ -168,7 +169,7 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
       db.exec('BEGIN IMMEDIATE');
       try {
         db.exec(
-          'CREATE TABLE pairings(session TEXT PRIMARY KEY,context TEXT NOT NULL,material TEXT,admission BLOB,creating INTEGER NOT NULL DEFAULT 0); CREATE TABLE current_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1),session TEXT NOT NULL); PRAGMA user_version=3; PRAGMA application_id=1279602762'
+          'CREATE TABLE pairings(session TEXT PRIMARY KEY,context TEXT NOT NULL,material TEXT,admission BLOB,admission_position INTEGER,creating INTEGER NOT NULL DEFAULT 0); CREATE TABLE current_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1),session TEXT NOT NULL); PRAGMA user_version=3; PRAGMA application_id=1279602762'
         );
         db.exec('COMMIT');
       } catch (cause) {
@@ -176,10 +177,16 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
         throw cause;
       }
     } else if (version !== 3 || id !== 1279602762) throw failure('corrupt');
+    const columns = db.prepare('PRAGMA table_info(pairings)').all() as Array<{ name?: string }>;
+    if (!columns.some((col) => col.name === 'admission_position')) {
+      db.exec('ALTER TABLE pairings ADD COLUMN admission_position INTEGER');
+    }
   });
   const read = (session: string) =>
     db
-      .prepare('SELECT context,material,admission,creating FROM pairings WHERE session=?')
+      .prepare(
+        'SELECT context,material,admission,admission_position,creating FROM pairings WHERE session=?'
+      )
       .get(session) as Row | undefined;
   const context = (input: MachinePairingContext) => {
     const parsed = ContextSchema.safeParse(input);
@@ -564,7 +571,13 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
           loaded.row.admission instanceof Uint8Array
             ? hex(hashRecordBytes(loaded.row.admission).toBytes())
             : null;
-        return { ...loaded, anchor, admissionHash };
+        const admissionPosition =
+          typeof loaded.row.admission_position === 'number' &&
+          Number.isSafeInteger(loaded.row.admission_position) &&
+          loaded.row.admission_position >= 0
+            ? loaded.row.admission_position
+            : null;
+        return { ...loaded, anchor, admissionHash, admissionPosition };
       }),
     /** Core already authenticated these original records. Success additionally
      * requires a retained original admission, the approving device's current same-member
@@ -582,6 +595,7 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
       const viewAnchor = yield* Effect.fromResult(joinAnchorOf(view));
       let audited: LedgerView;
       let candidateRecords: readonly Uint8Array[];
+      let recordBasePosition = 0;
       if (Array.isArray(recordsOrAdmission)) {
         const records = recordsOrAdmission as readonly Uint8Array[];
         if (viewAnchor === null && records.length === view.length) {
@@ -590,6 +604,7 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
             records,
             checkpoint: { head: view.head, length: view.length },
           });
+          recordBasePosition = 0;
         } else {
           if (viewAnchor === null) return yield* failure('conflict');
           const anchorPosition = viewAnchor.position + 1;
@@ -606,6 +621,7 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
             return yield* failure('conflict');
           }
           audited = view;
+          recordBasePosition = anchorPosition;
         }
         candidateRecords = records;
       } else {
@@ -626,6 +642,7 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
         if (!admittedOnChain) return yield* failure('conflict');
         audited = view;
         candidateRecords = [streamed.admissionRecord];
+        recordBasePosition = streamed.position;
       }
       const preparations = yield* sql(
         () =>
@@ -685,7 +702,7 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
         // An interrupted first activation may be continued by a different active personal
         // device of the same member, but the original admission must still match a retained
         // preparation from its actual signer, including the credential.
-        const found = candidateRecords.find((record) => {
+        const foundIndex = candidateRecords.findIndex((record) => {
           const body = Result.getOrThrow(decodeRecord(record)).body;
           return (
             body.type === 'ordinary' &&
@@ -713,17 +730,28 @@ export const openMachinePairingJournalLocked = Effect.fnUntraced(function* (dire
             })
           );
         });
-        if (!found) throw failure('not-admitted');
+        if (foundIndex < 0) throw failure('not-admitted');
+        const found = candidateRecords[foundIndex]!;
+        const foundPosition = recordBasePosition + foundIndex;
         if (row.admission && !hashRecordBytes(row.admission).equals(hashRecordBytes(found)))
           throw failure('conflict');
-        db.prepare('UPDATE pairings SET admission=? WHERE session=? AND admission IS NULL').run(
-          found,
-          expected.pairingSessionId
-        );
+        if (typeof row.admission_position === 'number' && row.admission_position !== foundPosition)
+          throw failure('conflict');
+        db.prepare(
+          'UPDATE pairings SET admission=COALESCE(admission, ?), admission_position=COALESCE(admission_position, ?) WHERE session=?'
+        ).run(found, foundPosition, expected.pairingSessionId);
         const actual = read(expected.pairingSessionId);
-        if (!actual?.admission || !Buffer.from(actual.admission).equals(found))
+        if (
+          !actual?.admission ||
+          !Buffer.from(actual.admission).equals(found) ||
+          actual.admission_position !== foundPosition
+        )
           throw failure('corrupt');
       });
+      return {
+        length: audited.length,
+        headHash: hex(audited.head.toBytes()),
+      };
     }),
   };
 });

@@ -5189,7 +5189,7 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
             createHash('sha256').update('account').digest('hex'),
             'workspace'
           );
-          expect(existsSync(join(identityDir, 'upgrade-required.json'))).toBe(true);
+          expect(existsSync(join(identityDir, 'upgrade-halts.sqlite'))).toBe(true);
           expect(existsSync(join(identityDir, 'activation.json'))).toBe(false);
 
           yield* Effect.promise(() =>
@@ -5223,7 +5223,11 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
           );
           expect(existsSync(join(identityDir, 'activation.json'))).toBe(false);
 
-          yield* Effect.promise(() => rm(join(identityDir, 'upgrade-required.json')));
+          for (const suffix of ['', '-wal', '-shm']) {
+            yield* Effect.promise(() =>
+              rm(join(identityDir, `upgrade-halts.sqlite${suffix}`), { force: true })
+            );
+          }
           const fullCloud = makeCloud(async (input) => {
             const start = input.fromIndex ?? 0;
             const end = Math.min(
@@ -5549,16 +5553,49 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
             createHash('sha256').update('account').digest('hex'),
             'workspace'
           );
-          const stopFile = JSON.parse(
-            yield* Effect.promise(() =>
-              readFile(join(identityDir, 'upgrade-required.json'), 'utf8')
-            )
-          ) as { v: number; stops: Array<{ position: number; headHash: string }> };
-          expect(stopFile.v).toBe(2);
-          expect(stopFile.stops).toHaveLength(2);
-          expect(stopFile.stops.map((s) => s.position)).toEqual([129, 131]);
+          const { readUpgradeRequiredStops } = yield* Effect.promise(
+            () => import('../src/lib/e2ee/workspace-legacy')
+          );
+          const stops = readUpgradeRequiredStops(identityDir, fx.genesisHex);
+          expect(stops).toHaveLength(2);
+          expect(stops.map((s) => s.position)).toEqual([129, 131]);
+          expect(stops[0]!.requiredVersion).toBe(99);
 
-          yield* Effect.promise(() => rm(join(identityDir, 'upgrade-required.json')));
+          yield* Effect.promise(() =>
+            expect(
+              activateCliE2eeWorkspaceLegacy({
+                accountId: 'account',
+                workspaceId: 'workspace',
+                genesisHash: fx.genesisHex,
+                pairingSessionId: session,
+                approverDeviceId: hex(fx.owner.deviceId),
+                approverSigningPublicKey: fx.fx.approverPins.approverSigningPublicKey,
+                expectedDeviceId: prepared.deviceId,
+                checkpointPosition: fx.checkpointPosition,
+                checkpointHash: fx.checkpointHash,
+                cloud: makeCloud(async (input) => {
+                  const start = input.fromIndex ?? 0;
+                  const end = Math.min(
+                    admittedRecords.length,
+                    start + (input.limit ?? admittedRecords.length)
+                  );
+                  return {
+                    ...page(admittedRecords, start, end),
+                    workspaceId: 'workspace',
+                    genesisHash: fx.genesisHex,
+                  };
+                }, fetchMock),
+                keyring: noKeyring,
+                onUnavailable: () => undefined,
+              })
+            ).rejects.toThrow('e2ee_upgrade_required')
+          );
+
+          for (const suffix of ['', '-wal', '-shm']) {
+            yield* Effect.promise(() =>
+              rm(join(identityDir, `upgrade-halts.sqlite${suffix}`), { force: true })
+            );
+          }
           let confirmedStamp: { wall: number; monotonic: bigint } | undefined;
           let historyResolvedMonotonic = 0n;
           const promoted = yield* Effect.promise(() =>
@@ -5601,6 +5638,81 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
           } finally {
             yield* Effect.promise(() => promoted.close());
           }
+
+          const haltsDb = new DatabaseSync(join(identityDir, 'upgrade-halts.sqlite'));
+          haltsDb.exec(
+            'CREATE TABLE IF NOT EXISTS upgrade_halts(genesis_hash TEXT NOT NULL, position INTEGER NOT NULL, head_hash TEXT NOT NULL, required_version INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(genesis_hash, position, head_hash, required_version))'
+          );
+          haltsDb
+            .prepare(
+              'INSERT INTO upgrade_halts(genesis_hash, position, head_hash, required_version) VALUES(?,?,?,?)'
+            )
+            .run(fx.genesisHex, fx.checkpointPosition, fx.checkpointHash, 7);
+          haltsDb.close();
+          const reopenedAfterHalt = yield* Effect.promise(() =>
+            openCliE2eeWorkspaceLegacy({
+              accountId: 'account',
+              workspaceId: 'workspace',
+              genesisHash: fx.genesisHex,
+              cloud: makeCloud(async () => {
+                throw new Error('offline');
+              }, fetchMock),
+              keyring: noKeyring,
+              onUnavailable: () => undefined,
+            })
+          );
+          try {
+            expect(readUpgradeRequiredStops(identityDir, fx.genesisHex)).toHaveLength(0);
+          } finally {
+            yield* Effect.promise(() => reopenedAfterHalt.close());
+          }
+
+          const abortDir = join(directory, 'pre-reserve-budget');
+          let abortChunkCalls = 0;
+          const abortChunkFetch: typeof fetch = async (input, init) => {
+            const url =
+              typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+            if (url.includes('/chunks/')) {
+              abortChunkCalls++;
+              throw new Error('simulated-sigkill-mid-chunk');
+            }
+            return fetchMock(input, init);
+          };
+          const abortSrc1 = makeCliLedgerJoinSource({
+            workspaceId: 'workspace',
+            genesisHex: fx.genesisHex,
+            credential: 'cred-1',
+            persistence: { directory: abortDir, pairingSessionId: 'bb'.repeat(16) },
+            cloud: {
+              getHistory: async () => {
+                throw new Error('unused');
+              },
+              snapshotRoutes: { origin: 'https://synthetic.convex.site', fetch: abortChunkFetch },
+            },
+          });
+          const a1 = yield* Effect.result(
+            abortSrc1.readSnapshot(stateDigest, fx.archive.snapshotBytes.byteLength)
+          );
+          expect(Result.isFailure(a1)).toBe(true);
+          expect(abortChunkCalls).toBe(1);
+          const abortSrc2 = makeCliLedgerJoinSource({
+            workspaceId: 'workspace',
+            genesisHex: fx.genesisHex,
+            credential: 'cred-1',
+            persistence: { directory: abortDir, pairingSessionId: 'bb'.repeat(16) },
+            cloud: {
+              getHistory: async () => {
+                throw new Error('unused');
+              },
+              snapshotRoutes: { origin: 'https://synthetic.convex.site', fetch: abortChunkFetch },
+            },
+          });
+          const a2 = yield* Effect.result(
+            abortSrc2.readSnapshot(stateDigest, fx.archive.snapshotBytes.byteLength)
+          );
+          expect(Result.isFailure(a2)).toBe(true);
+          expect(abortChunkCalls).toBe(1);
+          clearPersistedSnapshotDownloads(abortDir, 'bb'.repeat(16));
 
           const runtimeDir = join(identityDir, 'runtime', materialTransport(prepared));
           const pinDb = new DatabaseSync(join(runtimeDir, 'ledger-pin.sqlite'));

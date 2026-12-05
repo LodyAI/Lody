@@ -201,11 +201,14 @@ const readChunk = (
   access: RouteAccess,
   download: SnapshotDownload,
   onChunkAccepted?: (index: number, chunk: Uint8Array, consumed: number) => void,
+  onReserve?: (reservedConsumed: number) => void,
   onConsumed?: (consumed: number) => void
 ) =>
   Effect.suspend(() => {
     const index = download.next();
-    if (download.remaining() < download.chunkLength(index)) return Effect.fail(failed('oversize'));
+    const expectedLen = download.chunkLength(index);
+    if (download.remaining() < expectedLen) return Effect.fail(failed('oversize'));
+    onReserve?.(download.consumed() + expectedLen);
     return attemptRoute(access, async (signal) => {
       const response = await requestRoute(
         access,
@@ -213,7 +216,7 @@ const readChunk = (
         signal
       );
       try {
-        return await readBounded(response, download.chunkLength(index), signal, (bytes) =>
+        return await readBounded(response, expectedLen, signal, (bytes) =>
           Result.isSuccess(download.charge(bytes))
         );
       } finally {
@@ -569,6 +572,7 @@ export function makeCliLedgerJoinSource(options: {
                 routeAccess,
                 active.download,
                 (index, bytes, consumed) => persistChunk(digestHex, index, bytes, consumed),
+                (reserved) => persistConsumed(digestHex, reserved),
                 (consumed) => persistConsumed(digestHex, consumed)
               )
             );
