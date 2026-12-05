@@ -157,22 +157,33 @@ async function scan() {
             const data = await snapshot(page);
             assert.ok(data.title.trim().length > 0);
             assert.ok(data.description?.length > 5);
-            const isHomeCompat =
-              urlPath === '/home' || /^\/(?:zh-hant|zh|ja|ko|es|fr|ru)\/home$/u.test(urlPath);
-            if (isHomeCompat) {
+            const isIntentionalNoindex =
+              urlPath === '/home' ||
+              /^\/(?:zh-hant|zh|ja|ko|es|fr|ru)\/home$/u.test(urlPath) ||
+              /^\/(?:(?:zh-hant|zh|ja|ko|es|fr|ru)\/)?download\/nightly$/u.test(urlPath) ||
+              /^\/(?:(?:zh-hant|zh|ja|ko|es|fr|ru)\/)?changelog\/.+$/u.test(urlPath);
+            if (isIntentionalNoindex) {
               assert.match(
                 data.robots ?? '',
                 /noindex/u,
-                'Compatibility /home route must be noindex'
+                `Non-indexable route ${urlPath} must be noindex`
               );
               assert.equal(
                 data.canonical,
                 undefined,
-                'Compatibility /home route must omit canonical'
+                `Non-indexable route ${urlPath} must omit canonical`
               );
-              assert.equal(data.ogUrl, undefined, 'Compatibility /home route must omit og:url');
-              assert.deepEqual(data.alternates, [], 'Compatibility /home route must omit hreflang');
-              assert.deepEqual(data.jsonLd, [], 'Compatibility /home route must omit JSON-LD');
+              assert.equal(
+                data.ogUrl,
+                undefined,
+                `Non-indexable route ${urlPath} must omit og:url`
+              );
+              assert.deepEqual(
+                data.alternates,
+                [],
+                `Non-indexable route ${urlPath} must omit hreflang`
+              );
+              assert.deepEqual(data.jsonLd, [], `Non-indexable route ${urlPath} must omit JSON-LD`);
             } else {
               assert.doesNotMatch(
                 data.robots ?? '',

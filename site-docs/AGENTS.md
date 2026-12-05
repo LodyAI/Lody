@@ -97,7 +97,11 @@ tuning shortcut are in [`README.md`](README.md).
 - Canonical page URLs should match Cloudflare Pages' directory form (`/`, `/<locale>/`,
   `/docs/.../`, `/<locale>/docs/.../`); file URLs keep their extension. `/home` and
   `/<locale>/home` are compatibility routes that stay `noindex,follow`, omit
-  `canonical`/`og:url`/`hreflang`/JSON-LD, and receive no internal links.
+  `canonical`/`og:url`/`hreflang`/JSON-LD, and receive no internal links. Per-release
+  `/(<locale>/)?changelog/<slug>/` detail pages and `/(<locale>/)?download/nightly/`
+  stay prerendered and user-accessible, but remain `noindex,follow` (omitting
+  `canonical`/`og:url`/`hreflang`/JSON-LD) and excluded from sitemaps so crawl budget
+  stays on indexable landing, docs, blog, pricing, download, and `/changelog/` index pages.
 - Unmatched URLs must not SPA-fallback to the homepage: prerender `/404` to
   `out/client/404.html` (Cloudflare Pages serves that file with HTTP 404). The 404
   document is `noindex,follow` and must not canonicalize to `/`. Do not add a Vite
