@@ -8,10 +8,9 @@ type PendingScheduleWrite = { run: () => Promise<unknown>; replaying?: Promise<u
 const pendingScheduleWrites = new Map<string, PendingScheduleWrite>();
 
 /**
- * An interrupted schedule write can leave the document ahead of the registry
- * row; replaying the failed write's original identity finishes it. Only post-commit
- * failures are stored; concurrent attempts share one replay, and the stored write
- * is dropped only once it is confirmed stale.
+ * Replays a failed schedule write's original identity after an interrupted
+ * publish; only post-commit failures are stored and concurrent attempts
+ * share one replay.
  */
 export async function withPendingScheduleWrite<T>(
   key: string,
@@ -24,11 +23,16 @@ export async function withPendingScheduleWrite<T>(
     });
     try {
       await entry.replaying;
+      pendingScheduleWrites.delete(key);
     } catch (error) {
-      if (isScheduleWriteStaleError(error)) pendingScheduleWrites.delete(key);
-      throw error;
+      // An expired one-time send is superseded by the caller's fresh write.
+      if (error instanceof Error && error.message === 'SCHEDULE_TIME_PASSED') {
+        pendingScheduleWrites.delete(key);
+      } else {
+        if (isScheduleWriteStaleError(error)) pendingScheduleWrites.delete(key);
+        throw error;
+      }
     }
-    pendingScheduleWrites.delete(key);
   }
   try {
     return await run();

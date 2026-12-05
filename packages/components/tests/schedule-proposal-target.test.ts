@@ -872,6 +872,75 @@ describe('pending schedule write retry', () => {
     ]);
     expect(replayCount - replaysBefore).toBe(1);
   });
+
+  it('lets a fresh write supersede an expired pending operation', async () => {
+    const docs = new Map<string, LoroDoc>();
+    const rows = new Map<string, unknown>();
+    let interruptPublication = false;
+    const port: ScheduleRepositoryPort = {
+      openPersistedDoc: async (id) => {
+        if (!docs.has(id)) docs.set(id, new LoroDoc());
+        return { doc: docs.get(id)! };
+      },
+      openFlockDoc: async () => ({
+        flock: {
+          scan: () => [...rows].map(([key, value]) => ({ key: JSON.parse(key), value })),
+          get: (key) => rows.get(JSON.stringify(key)),
+          set: (key, value) => {
+            if (interruptPublication) throw new Error('interrupted publication');
+            rows.set(JSON.stringify(key), value);
+          },
+        },
+      }),
+      flush: async () => {},
+    };
+    const open = () => new ScheduleRepository(port, 'workspace' as never);
+    const rowFor = () =>
+      rows.get(JSON.stringify(scheduleRegistryKeys.schedule('expired'))) as
+        | { activationId: string }
+        | undefined;
+    await open().save({
+      scheduleId: 'expired',
+      draft,
+      actorId: 'owner',
+      now: 1,
+      activationId: 'activation-1',
+      activityId: 'created',
+      create: true,
+    });
+    interruptPublication = true;
+    let expireOnReplay = false;
+    const storedRun = async () => {
+      if (expireOnReplay) throw new Error('SCHEDULE_TIME_PASSED');
+      return open().save({
+        scheduleId: 'expired',
+        draft: { ...draft, title: 'Retitled' },
+        actorId: 'owner',
+        now: 2,
+        activationId: 'activation-2',
+        activityId: 'edit',
+        expectedActivationId: 'activation-1',
+      });
+    };
+    await expect(
+      withPendingScheduleWrite('workspace:expired:message', storedRun)
+    ).rejects.toThrow('interrupted publication');
+    interruptPublication = false;
+    expireOnReplay = true;
+    await withPendingScheduleWrite('workspace:expired:message', () =>
+      open().save({
+        scheduleId: 'expired',
+        draft: { ...draft, title: 'New time' },
+        actorId: 'owner',
+        now: 3,
+        activationId: 'activation-3',
+        activityId: 'edit-2',
+        expectedActivationId: 'activation-2',
+      })
+    );
+    expect(rowFor()?.activationId).toBe('activation-3');
+    expect((await open().read('expired'))?.definition.title).toBe('New time');
+  });
 });
 
 describe('the prompt diff on an edit proposal card', () => {

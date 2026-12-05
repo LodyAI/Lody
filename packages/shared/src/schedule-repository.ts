@@ -223,18 +223,28 @@ export class ScheduleRepository {
           ? undefined
           : await this.repo.openFlockDoc(getScheduleRegistryFlockDocId(this.workspaceId));
       assertCurrent?.();
+      let publishBaseline: string | undefined;
       if (expectedActivationId !== undefined) {
         const current = scheduleDocumentFromMirrorState(mirror.getState(), row.scheduleId);
         const published = guardRegistry?.flock.get(
           scheduleRegistryKeys.schedule(row.scheduleId)
         ) as { activationId?: string } | undefined;
         const documentVersion = current?.definition.activationId;
+        const lastEntry = current?.timeline.at(-1);
+        const completingInterruptedEdit =
+          documentVersion === expectedActivationId &&
+          published?.activationId !== undefined &&
+          lastEntry?.kind === 'edited' &&
+          published.activationId === lastEntry.baseActivationId;
         const documentMoved =
           documentVersion !== expectedActivationId &&
           !(replayActivationId !== undefined && documentVersion === replayActivationId);
         const rowMoved =
           published?.activationId !== expectedActivationId &&
-          !(replayActivationId !== undefined && published?.activationId === replayActivationId);
+          !(replayActivationId !== undefined && published?.activationId === replayActivationId) &&
+          !completingInterruptedEdit;
+        if (completingInterruptedEdit && published?.activationId !== undefined)
+          publishBaseline = published.activationId;
         if (documentMoved || rowMoved)
           throw new ScheduleChangedError('Schedule changed since this edit was started');
       }
@@ -259,8 +269,6 @@ export class ScheduleRepository {
         if (this.options.protectedContent && !pause)
           recordScheduleAuthorization(handle.doc as LoroDoc, document, undefined, e2eeIntent);
         await this.repo.flush();
-        // This publication is the execution gate. An interrupted first flush
-        // leaves an orphan definition; no discovery/repair may enable it.
         const registry = await this.repo.openFlockDoc(
           getScheduleRegistryFlockDocId(this.workspaceId)
         );
@@ -272,6 +280,22 @@ export class ScheduleRepository {
           throw new Error('Schedule was deleted');
         }
         assertCurrent?.();
+        if (expectedActivationId !== undefined) {
+          const publishedNow = registry.flock.get(
+            scheduleRegistryKeys.schedule(row.scheduleId)
+          ) as { activationId?: string } | undefined;
+          const documentNow = scheduleDocumentFromMirrorState(mirror.getState(), row.scheduleId);
+          const publishable =
+            publishedNow?.activationId === undefined ||
+            publishedNow.activationId === expectedActivationId ||
+            publishedNow.activationId === publishBaseline ||
+            (replayActivationId !== undefined && publishedNow.activationId === replayActivationId);
+          if (
+            !publishable ||
+            documentNow?.definition.activationId !== row.activationId
+          )
+            throw new ScheduleChangedError('Schedule changed while this write was persisting');
+        }
         registry.flock.set(scheduleRegistryKeys.schedule(row.scheduleId), row as never);
         await this.repo.flush();
       } catch (error) {
@@ -400,6 +424,7 @@ export class ScheduleRepository {
       actorId: args.actorId,
       createdAt: args.now,
       activationId: definition.activationId,
+      baseActivationId: previous?.definition.activationId,
     });
     const document = {
       definition,
@@ -443,6 +468,7 @@ export class ScheduleRepository {
       );
       return;
     }
+    const toggleBase = document.definition.activationId;
     document.definition = {
       ...document.definition,
       enabled: args.enabled,
@@ -458,6 +484,7 @@ export class ScheduleRepository {
         actorId: args.actorId,
         createdAt: args.now,
         activationId: args.activationId,
+        baseActivationId: toggleBase,
       })
     );
     await this.write(document, !args.enabled, undefined, args.expectedActivationId);
@@ -579,7 +606,6 @@ export class ScheduleRepository {
     actorId: string;
     manualRunId: string;
     now: number;
-    /** Version the caller's view was based on; a moved document fails the request. */
     expectedActivationId?: string;
   }): Promise<void> {
     if (!/^[a-zA-Z0-9_-]{1,50}$/.test(args.manualRunId)) throw new Error('Invalid manual run id');
