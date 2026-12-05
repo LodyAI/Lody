@@ -1,7 +1,7 @@
 import { E2eeDeviceRevokedError, E2eeMemberRemovedError } from './e2ee-cloud-errors.mts'
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createPrivateKey, createPublicKey, sign } from 'node:crypto'
+import { createHash, createPrivateKey, createPublicKey, sign } from 'node:crypto'
 import { Bytes, encodeCbor, hashRecordBytes } from '@lody/e2ee-core/protocol'
 import { encodeEpochStagedGroup } from '@lody/e2ee-core/host'
 import { Effect, Fiber, Result, Scope, Exit } from 'effect'
@@ -1810,4 +1810,99 @@ void test('only an explicit recovery-disabled response reports disabled; transpo
       )
     )
   }
+})
+
+void test('joinSource reads positional history and streams checkpoint snapshots over snapshotRoutes', async () => {
+  const genesisHex = '11'.repeat(32)
+  const genesis = Result.getOrThrow(Bytes.genesisHash(Buffer.from(genesisHex, 'hex')))
+  const snapshotBody = new Uint8Array([10, 20, 30, 40, 50])
+  const digestBytes = new Uint8Array(32).fill(0xab)
+  const stateDigest = Result.getOrThrow(Bytes.stateDigest(digestBytes))
+  const chunkDigest = new Uint8Array(
+    createHash('sha256')
+      .update('lody-e2ee/snapshot-chunk/v1\0')
+      .update(new Uint8Array([0, 0, 0, 0]))
+      .update(snapshotBody)
+      .digest()
+  )
+  const manifestBytes = Result.getOrThrow(
+    encodeCbor([7, digestBytes, snapshotBody.length, 2_097_152, chunkDigest])
+  )
+  const archive = { manifest: manifestBytes, chunks: [snapshotBody] }
+  const seenHeaders = []
+  const client = build(
+    async (url, init) => {
+      const targetUrl = String(url)
+      if (targetUrl.startsWith('https://synthetic.convex.site/')) {
+        seenHeaders.push({
+          url: targetUrl,
+          auth: new Headers(init?.headers).get('authorization'),
+          credential: new Headers(init?.headers).get('x-lody-e2ee-credential')
+        })
+        if (targetUrl.endsWith('/manifest')) {
+          return new Response(archive.manifest, {
+            status: 200,
+            headers: { 'content-length': String(archive.manifest.length) }
+          })
+        }
+        return new Response(archive.chunks[0], {
+          status: 200,
+          headers: { 'content-length': String(archive.chunks[0].length) }
+        })
+      }
+      const {
+        path,
+        args: [args]
+      } = JSON.parse(init.body)
+      assert.equal(path, 'e2eeWorkspaces:history')
+      assert.equal(args.fromIndex, 129)
+      assert.equal(args.limit, 1)
+      return response({
+        workspaceId: 'workspace',
+        genesisHash: genesisHex,
+        checkpoint: { length: 130, headHash: '22'.repeat(32) },
+        startIndex: 129,
+        recordsHex: ['aabb'],
+        position: 'p1:workspace:130:next',
+        nextCursor: null
+      })
+    },
+    {
+      snapshotRoutes: {
+        origin: 'https://synthetic.convex.site',
+        sessionToken: async () => 'desktop-session-token'
+      }
+    }
+  )
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const cloud = yield* client
+        const join = cloud.joinSource('workspace', genesis, {
+          credential: 'synthetic-device-credential'
+        })
+        const page = yield* join.readRecords(129, 1)
+        assert.equal(page.records.length, 1)
+        assert.equal(page.tip.length, 130)
+        assert.equal(page.nextOffset, 'p1:workspace:130:next')
+        const downloaded = yield* join.readSnapshot(stateDigest, 4096)
+        assert.deepEqual(downloaded, snapshotBody)
+      })
+    )
+  )
+  assert.equal(seenHeaders.length, 2)
+  assert.equal(seenHeaders[0].auth, 'Bearer desktop-session-token')
+  assert.equal(seenHeaders[0].credential, 'synthetic-device-credential')
+
+  const withoutRoutes = build(async () => new Response('', { status: 500 }))
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const cloud = yield* withoutRoutes
+        const join = cloud.joinSource('workspace', genesis)
+        const outcome = yield* Effect.result(join.readSnapshot(stateDigest, 4096))
+        assert.equal(Result.isFailure(outcome), true)
+      })
+    )
+  )
 })

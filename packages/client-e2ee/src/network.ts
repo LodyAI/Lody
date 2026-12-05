@@ -217,6 +217,11 @@ export const accessRefusal = (error: unknown): E2eeAccessRefusal | null =>
   error.cause instanceof E2eeAccessRefusal
     ? error.cause
     : null;
+export type SnapshotRoutesConfig = {
+  readonly origin: string;
+  readonly sessionToken: () => Effect.Effect<string | null, unknown>;
+  readonly fetch?: typeof fetch;
+};
 export type PersonalCloudConnection = {
   /** Already authenticated product client. The session owner retains and retires it. */
   readonly client: {
@@ -234,6 +239,7 @@ export type PersonalCloudConnection = {
     ): Promise<FunctionReturnType<A>>;
   };
   readonly remoteMachineEndpoints?: { deploymentUrl: string; ingressUrl: string };
+  readonly snapshotRoutes?: SnapshotRoutesConfig;
   readonly currentAccount: () => Effect.Effect<string | null, unknown>;
 };
 
@@ -297,14 +303,6 @@ export function makePersonalCloudNetwork(
     readonly requestTimeoutMs?: number;
     readonly retryBackoffMs?: readonly number[];
     readonly genesisRecordHex?: string;
-    /** Checkpoint snapshot HTTP routes for {@link LedgerJoinSource}; without them `readSnapshot` fails. */
-    readonly snapshotRoutes?: {
-      /** The deployment's HTTP origin. */
-      readonly origin: string;
-      /** Current account session token, sent with this device's credential. */
-      readonly sessionToken: () => Effect.Effect<string | null, unknown>;
-      readonly fetch?: typeof fetch;
-    };
   }
 ) {
   const { client, currentAccount } = input;

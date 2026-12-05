@@ -799,12 +799,21 @@ export async function desktopE2eeCloudClient(): Promise<{
         const { makeE2eeCloudClient } = yield* Effect.promise(
           () => import('./e2ee-cloud-client.mjs')
         )
+        const siteOrigin = (import.meta.env.VITE_CONVEX_SITE_URL ?? '').trim()
         owner.cloud = yield* makeE2eeCloudClient({
           platformKind: 'cloud',
           deploymentUrl: import.meta.env.VITE_CONVEX_DEPLOY_URL ?? '',
           // The request's signal reaches the sign-in request itself: quitting or a host stop
           // must not wait on a slow auth server, and no token request outlives it.
           convexToken: (signal) => getIpcServiceDeps().authService.convexToken(undefined, signal),
+          ...(siteOrigin
+            ? {
+                snapshotRoutes: {
+                  origin: siteOrigin,
+                  sessionToken: () => getIpcServiceDeps().authService.getSessionToken()
+                }
+              }
+            : {}),
           fetch: createDesktopAuthFetch({
             whenReady: () => app.whenReady(),
             fetch: (input, init) => net.fetch(input, init)
