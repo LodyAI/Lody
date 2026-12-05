@@ -474,3 +474,5 @@ export function createEncryptedDispatchLegacy(options: {
     },
   };
 }
+
+export { createMachineForkClaimRpc } from '@lody/loro-streams-rpc/e2ee-streams';

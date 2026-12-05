@@ -93,9 +93,6 @@ async function tryListDocMetaEntriesFromFlock(
   repo: LoroRepo,
   signal?: AbortSignal
 ): Promise<DocMetaEntry[] | null> {
-  const scanner = (repo as RepoWithMetaScanner).getMeta?.();
-  if (!scanner) return null;
-
   const entries: DocMetaEntry[] = [];
   let yielder: ReturnType<typeof createScanYielder> | undefined;
   const addActiveEntries = (
@@ -108,6 +105,8 @@ async function tryListDocMetaEntriesFromFlock(
   };
 
   try {
+    const scanner = (repo as RepoWithMetaScanner).getMeta?.();
+    if (!scanner) return null;
     if (!scanner.scanValues) {
       const [metadataRows, existenceRows] = await Promise.all([
         scanner.scan({ prefix: ['m'] }),

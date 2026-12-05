@@ -2405,6 +2405,52 @@ export class E2eeIpc extends ProductWindowIpcService {
       false
     )
   }
+  @IpcMethod()
+  async signForkClaimResolution(
+    workspaceId: string,
+    input: {
+      readonly targetMachineDeviceIdHex: string
+      readonly conflictSignerDeviceIdHex: string
+      readonly conflictPosition: number
+      readonly localHeadHex: string
+      readonly claimedHeadHex: string
+      readonly requestIdHex?: string
+    }
+  ) {
+    const id = sender()
+    return withDesktopE2eeAccount(
+      (owner) =>
+        owner.readers.get(workspaceId)?.has(id)
+          ? owner.host.signForkClaimResolution(workspaceId, input)
+          : refuseUnopened(owner, workspaceId),
+      workspaceId,
+      false
+    )
+  }
+  @IpcMethod()
+  async prepareForkClaimResolutionRpc(
+    workspaceId: string,
+    input: {
+      readonly targetMachineId: string
+      readonly targetMachineDeviceIdHex: string
+      readonly conflictSignerDeviceIdHex: string
+      readonly conflictPosition: number
+      readonly localHeadHex: string
+      readonly claimedHeadHex: string
+      readonly requestIdHex?: string
+      readonly timeoutMs?: number
+    }
+  ) {
+    const id = sender()
+    return withDesktopE2eeAccount(
+      (owner) =>
+        owner.readers.get(workspaceId)?.has(id)
+          ? owner.host.prepareForkClaimResolutionRpc(workspaceId, input)
+          : refuseUnopened(owner, workspaceId),
+      workspaceId,
+      false
+    )
+  }
   /** Whether an iroh connection to the machine is live; starts one when not.
    * Only route resolution runs under the account lock; the check runs after it. */
   @IpcMethod()

@@ -71,6 +71,15 @@ export {
   verifyExecutionIntent,
   type ExecutionIntent,
 } from '../internal/foundation/execution-intent';
+export {
+  FORK_RESOLUTION_DOMAIN,
+  encodeForkClaimResolutionBody,
+  decodeForkClaimResolution,
+  signForkClaimResolution,
+  verifyForkClaimResolution,
+  type ForkClaimResolutionV1,
+  type DecodedForkClaimResolutionV1,
+} from '../internal/foundation/fork-resolution';
 
 // Content format and primitives
 export {
