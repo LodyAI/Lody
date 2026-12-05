@@ -99,7 +99,7 @@ from native Meta and the host's verified ledger and sharing view; never copy the
 here. Reads need a visible Session and writes an editable one; a Preview comment
 document follows its Session. Machine ownership is the verified owner membership,
 never a Meta field. Renderers commit raw Loro updates only to replica documents
-(Schedule, Preview comment); a Session is written only through checked patches.
+(Schedule, Preview comment, Prompt Shortcut); a Session is written only through checked patches.
 Every request runs under the workspace's access fence: a view is registered only if
 access survived its establishment, and replies started before a loss are discarded.
 Design: [encrypted workspaces](../../../../../.agents/docs/native-workspace-meta.md#encrypted-workspaces).

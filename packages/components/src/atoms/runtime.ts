@@ -253,6 +253,8 @@ export type WorkspaceRuntime = {
   readonly streamsContent?: import('@lody/shared/workspace-streams-content').WorkspaceStreamsContent;
   readonly localDataScope?: import('../lib/e2ee-local-data').E2eeLocalDataScope;
   readonly shortcutRole?: { get(): 'read' | 'write'; subscribe(listener: () => void): () => void };
+  /** The runtime's rooms are owned by the native engine through main (desktop, behind its switch). */
+  readonly nativeEngine?: boolean;
   readonly cloudStreamsEnabled?: boolean;
   readonly streamsWebSocketEnabled?: boolean;
   readonly getWorkspaceStreamsGrant?: (options?: {

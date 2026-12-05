@@ -11,6 +11,7 @@ import {
 } from './session-data/remote-document';
 import type { WorkspaceId } from './ids';
 import { createLoroStreamUrl, getLoroMetaStreamId } from './loro-streams-routing';
+import { isNativeShortcutDocId, isNativeShortcutFlockDocId } from './native-workspace-meta-ipc';
 
 /** A Streams cursor store, as loro-repo's replica loads hand one out. */
 type RemoteCursorStore = Awaited<
@@ -539,4 +540,75 @@ export async function replayLegacyBacklogUntilDone(input: {
     delay = Math.min(delay * 2, input.maxDelayMs ?? 5 * 60_000);
   }
   return undefined;
+}
+
+/**
+ * Replays one member's legacy Prompt Shortcut store into the engine as ordinary
+ * writes (specs/native-engine-cloud-e2ee.md, section 9): Flock rooms as bundles,
+ * documents as their whole history. The store keeps no confirmed version the
+ * engine could trust, and an operation the engine already holds merges as a
+ * no-op, so all of it is replayed. Progress is the engine's, through `backlog`;
+ * a write-back resets it, so edits made while the switch was off come along when
+ * it is on again. The first round is awaited; what it defers keeps retrying in
+ * the background until `signal` aborts.
+ */
+export async function replayLegacyShortcutStore(input: {
+  workspaceId: string;
+  storage: StorageAdapter;
+  signal: AbortSignal;
+  backlog: {
+    /** The settled item keys, or null while another window replays this store. */
+    begin(): Promise<readonly string[] | null>;
+    settle(key: string, outcome: 'written' | 'refused' | 'skipped'): Promise<void>;
+    end(): Promise<void>;
+  };
+  commitFlock(flockDocId: string, bundle: Uint8Array): Promise<void>;
+  commitDoc(docId: string, update: Uint8Array): Promise<void>;
+  waitForRemote(timeoutMs: number): Promise<boolean>;
+}) {
+  const { workspaceId, storage, backlog } = input;
+  const confirmed: ReturnType<typeof legacyConfirmedVersions> = {
+    known: () => true,
+    doc: async () => undefined,
+    meta: async () => undefined,
+    flock: async (flockDocId: string) => {
+      const flock = await storage.loadFlockDoc?.(flockDocId);
+      return flock ? { flock, confirmed: undefined } : undefined;
+    },
+  };
+  const unsupported = (): never => {
+    throw new Error('native_meta_scope_denied');
+  };
+  const round = async (scope?: LegacyBacklogScope) => {
+    const settled = await backlog.begin();
+    if (!settled) return undefined;
+    try {
+      return await replayLegacyBacklog({
+        storage,
+        confirmed,
+        progress: { settled: new Set(settled), settle: backlog.settle },
+        ownsFlock: (id) => isNativeShortcutFlockDocId(workspaceId, id),
+        isSessionDoc: () => false,
+        isReplicaDoc: isNativeShortcutDocId,
+        ...(scope ? { scope } : {}),
+        ports: {
+          commitMeta: unsupported,
+          commitFlock: input.commitFlock,
+          commitReplicaDoc: input.commitDoc,
+          sessionPort: unsupported,
+          sessionVersion: unsupported,
+        },
+      });
+    } finally {
+      await backlog.end().catch(() => {});
+    }
+  };
+  const first = await round();
+  if (first?.deferred.length)
+    void replayLegacyBacklogUntilDone({
+      round,
+      waitForRemote: input.waitForRemote,
+      signal: input.signal,
+    }).catch(() => {});
+  return first;
 }

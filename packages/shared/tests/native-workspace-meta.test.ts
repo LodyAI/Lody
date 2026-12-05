@@ -46,15 +46,34 @@ import type { SessionHistory, SessionId } from '../src';
 import {
   connectNativeRepo,
   importLegacyRoom,
+  readLegacyBacklogProgress,
+  settleLegacyBacklogItem,
   type LegacyFlockBundle,
 } from '../src/node/native-repo';
+import { commitFlockPayloads } from '../src/node/native-flock-docs';
+import { commitDocUpdates } from '../src/node/native-docs';
+import { replayLegacyShortcutStore } from '../src/native-legacy-backlog';
+import { FileSystemStorageAdaptor } from 'loro-repo/storage/filesystem';
 import { createNativeWorkspaceMeta } from '../src/node/native-workspace-meta';
 import {
   collectNativeEngineDiagnostics,
   resetNativeDiagnosticsForTest,
 } from '../src/node/native-diagnostics';
 import { ScheduleRepository, type ScheduleRepositoryPort } from '../src/schedule-repository';
-import { isNativeDocId } from '../src/native-workspace-meta-ipc';
+import { isNativeDocId, isNativeFlockDocId } from '../src/native-workspace-meta-ipc';
+import {
+  LocalShortcutStore,
+  PromptShortcutRuntime,
+  type PromptShortcut,
+  type ShortcutPublicationPort,
+} from '../src/prompt-shortcuts';
+import { mergeShortcutHandoffRooms } from '../src/prompt-shortcuts/handoff';
+import {
+  readNativeShortcutHandoff,
+  recordNativeShortcutRoom,
+  removeNativeShortcutHandoff,
+  writeNativeShortcutHandoffs,
+} from '../src/node/native-shortcut-handoff';
 
 const hostScript = fileURLToPath(new URL('./fixtures/native-repo-host.mjs', import.meta.url));
 const earlierHostScript = fileURLToPath(
@@ -1426,5 +1445,183 @@ describe('native document ownership', () => {
     const native = await listNativeDocIds(connection.client, ns);
     expect(native).toContain('session-owned');
     expect(native).not.toContain('session-comment-legacy');
+  });
+});
+
+describe('natively owned Prompt Shortcuts', () => {
+  const INDEX = `${ns}:shortcut-index`;
+  const shortcut = (id: string, slug: string): PromptShortcut => ({
+    v: 1,
+    id,
+    workspaceId: ns,
+    ownerUserId: 'member',
+    name: slug,
+    slug,
+    prompt: `Prompt ${slug}`,
+    mentions: [],
+    scope: {},
+    revision: `${id}-rev-1`,
+    createdAt: 1,
+    updatedAt: 1,
+  });
+  /** A renderer's repo in native mode: every room is an engine replica, nothing is stored. */
+  const nativeRepo = async (client: RepoClient) => {
+    const repo = await LoroRepo.create({
+      externalFlockDocs: createNativeFlockDocs(
+        client,
+        ns,
+        (id) => isNativeFlockDocId(ns, id),
+        (file) => Flock.fromFile(file).exportJson()
+      ),
+      externalDocs: createNativeDocs(client, ns, isNativeDocId),
+    });
+    cleanups.push(() => repo.destroy());
+    return repo;
+  };
+  /** The engine's remote: rooms are live while open and the engine uploads. */
+  const engineRemote: ShortcutPublicationPort = {
+    canWrite: () => true,
+    acquire: async () => ({ join: async () => {}, sync: async () => {}, release: async () => {} }),
+    dispose: async () => {},
+  };
+  const open = async (client: RepoClient) => {
+    const repo = await nativeRepo(client);
+    const store = await LocalShortcutStore.open({ repo, workspaceId: ns, userId: 'member' });
+    const runtime = new PromptShortcutRuntime(store, engineRemote);
+    cleanups.push(() => runtime.dispose());
+    return { repo, store, runtime };
+  };
+  const until = async (check: () => boolean) => {
+    while (!check()) await new Promise((resolve) => setImmediate(resolve));
+  };
+
+  it('publishes a saved Shortcut into the engine, and another process lists it', async () => {
+    const { dataDir, connection } = await setup();
+    const desktop = await open(connection.client);
+    await desktop.runtime.save({ value: shortcut('sc-1', 'review'), base: null });
+    await desktop.runtime.flush();
+    expect(desktop.runtime.getSnapshot().errors).toEqual({});
+    expect(desktop.store.get('sc-1')?.operation).toBeNull();
+
+    const index = Flock.fromFile(
+      (await connection.client.exportFlockRaw(ns, { kind: 'flock', id: INDEX })).bytes
+    );
+    expect([...index.scan()].some((row) => JSON.stringify(row.value).includes('review'))).toBe(
+      true
+    );
+    const other = await open(await peer(dataDir));
+    expect(other.store.get('sc-1')?.entry.slug).toBe('review');
+    await until(() => other.runtime.getSnapshot().entries.some((entry) => entry.id === 'sc-1'));
+  });
+
+  it("replays a member's legacy store into the engine once, offline edits and all", async () => {
+    const { connection } = await setup();
+    const { client } = connection;
+    const dir = await mkdtemp(join(tmpdir(), 'lody-shortcut-legacy-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const legacyRepo = await LoroRepo.create({
+      storageAdapter: new FileSystemStorageAdaptor({ baseDir: dir }),
+    });
+    const legacyStore = await LocalShortcutStore.open({
+      repo: legacyRepo,
+      workspaceId: ns,
+      userId: 'member',
+    });
+    // Saved offline on the legacy path: the ledger and the working copy only.
+    await legacyStore.save({ value: shortcut('sc-1', 'review'), base: null });
+    await legacyRepo.flush();
+    await legacyRepo.destroy();
+
+    const storage = new FileSystemStorageAdaptor({ baseDir: dir });
+    const source = 'renderer:shortcuts.test';
+    const replay = () =>
+      replayLegacyShortcutStore({
+        workspaceId: ns,
+        storage,
+        signal: new AbortController().signal,
+        backlog: {
+          begin: async () => [...(await readLegacyBacklogProgress(client, ns, source))],
+          settle: (key, outcome) => settleLegacyBacklogItem(client, ns, source, key, outcome),
+          end: async () => {},
+        },
+        // As main commits: the room is created and recorded first.
+        commitFlock: async (id, bundle) => {
+          await recordNativeShortcutRoom(client, ns, { kind: 'flock', id });
+          await commitFlockPayloads(client, ns, id, [bundle]);
+        },
+        commitDoc: async (id, update) => {
+          await recordNativeShortcutRoom(client, ns, { kind: 'loro_doc', id });
+          await commitDocUpdates(client, ns, id, [update]);
+        },
+        waitForRemote: async () => false,
+      });
+    const first = await replay();
+    expect(first).toMatchObject({ refused: [], deferred: [] });
+    expect(first?.written).toBeGreaterThanOrEqual(2);
+    expect((await replay())?.written).toBe(0);
+
+    const desktop = await open(client);
+    expect(desktop.store.get('sc-1')).toMatchObject({ operation: 'save' });
+    // Published from the engine now: the runtime finishes what the legacy path left.
+    await desktop.runtime.flush();
+    expect(desktop.store.get('sc-1')?.operation).toBeNull();
+    const index = Flock.fromFile(
+      (await client.exportFlockRaw(ns, { kind: 'flock', id: INDEX })).bytes
+    );
+    expect([...index.scan()].some((row) => JSON.stringify(row.value).includes('review'))).toBe(
+      true
+    );
+  });
+
+  it('hands every room back on write-back; merging twice creates nothing twice', async () => {
+    const { connection } = await setup();
+    const desktop = await open(connection.client);
+    await desktop.runtime.save({ value: shortcut('sc-1', 'review'), base: null });
+    await desktop.runtime.save({ value: shortcut('sc-2', 'ship'), base: null });
+    await desktop.runtime.flush();
+    const ledger = `shortcut-local:${ns}:member`;
+    for (const room of [
+      { kind: 'flock' as const, id: INDEX },
+      { kind: 'flock' as const, id: ledger },
+      { kind: 'loro_doc' as const, id: `${ns}:shortcut:sc-1` },
+      { kind: 'loro_doc' as const, id: `${ns}:shortcut:sc-2` },
+      { kind: 'loro_doc' as const, id: 'shortcut-working:sc-1' },
+    ])
+      await recordNativeShortcutRoom(connection.client, ns, room);
+    // An offline edit not yet published: it lives only in the device-local ledger.
+    await desktop.store.save({ value: shortcut('sc-3', 'draft'), base: null });
+
+    const dir = await mkdtemp(join(tmpdir(), 'lody-shortcut-handoff-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    expect(await writeNativeShortcutHandoffs(connection.client, ns, dir)).toEqual(['member']);
+    const handoff = await readNativeShortcutHandoff(dir, ns, 'member');
+    expect(handoff).not.toBeNull();
+    expect(await readNativeShortcutHandoff(dir, ns, 'someone-else')).toBeNull();
+
+    const legacy = await LoroRepo.create({});
+    cleanups.push(() => legacy.destroy());
+    await mergeShortcutHandoffRooms(legacy, handoff!);
+    await mergeShortcutHandoffRooms(legacy, handoff!);
+    const store = await LocalShortcutStore.open({
+      repo: legacy,
+      workspaceId: ns,
+      userId: 'member',
+    });
+    expect(
+      store
+        .list()
+        .map((record) => record.entry.slug)
+        .sort()
+    ).toEqual(['draft', 'review', 'ship']);
+    expect(store.get('sc-3')?.operation).toBe('save');
+    const catalog = await legacy.acquireFlockDoc(INDEX);
+    const published = [...catalog.flock.scan()].filter((row) => row.value !== undefined);
+    expect(published).toHaveLength(new Set(published.map((row) => JSON.stringify(row.key))).size);
+    await catalog.release();
+
+    expect(await removeNativeShortcutHandoff(dir, ns, 'member', '0'.repeat(64))).toBe(false);
+    expect(await readNativeShortcutHandoff(dir, ns, 'member')).not.toBeNull();
+    expect(await removeNativeShortcutHandoff(dir, ns, 'member', handoff!.digest)).toBe(true);
+    expect(await readNativeShortcutHandoff(dir, ns, 'member')).toBeNull();
   });
 });

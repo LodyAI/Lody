@@ -1,13 +1,14 @@
 # Cloud sync and encrypted workspaces on the native engine
 
-Status: approved · [approval](https://github.com/LodyAI/Lody/pull/2955#issuecomment-7028570219)
+Status: draft · revision approved 2026-11-20 ([approval](https://github.com/LodyAI/Lody/pull/2955#issuecomment-7028570219)); section 9 awaits approval
 Translation: current
 
 [中文](native-engine-cloud-e2ee.zh.md)
 
 On the desktop and the daemon, local workspaces can already use the native
 loro-repo-rs engine for Workspace Meta, the `wf`/`mf`/`sr` Flock tables and the
-Session, `schedule-*` and Preview comment Loro documents. That path is behind a
+Session, `schedule-*` and Preview comment Loro documents. Section 9 adds Prompt
+Shortcuts, the Code Collab file index and Today pages. That path is behind a
 default-off switch. Cloud and encrypted (E2EE) workspaces still use the legacy
 JS loro-repo path.
 
@@ -42,7 +43,8 @@ Native rooms sync to the **existing Loro Streams streams in the existing
 formats**:
 
 - the same bucket, the same `<workspaceId>:meta`, `:s:`, `:schedule:`, `:pc:`,
-  `:wf:`, `:mf:` and `:sr` stream ids (the SDK's Lody route table);
+  `:wf:`, `:mf:`, `:sr`, `:shortcut-index`, `:shortcut:`, `:fi:`, `:fis:` and
+  `:td:` stream ids (the SDK's Lody route table);
 - length-prefixed update appends, the shared snapshot codec and HEAD/bootstrap
   catch-up;
 - for encrypted workspaces, LSCE v2 with provider headers `[3]`/`[4]`, the
@@ -97,8 +99,9 @@ These rooms are always live while their workspace is open:
 - Meta;
 - the `wf`, `mf` and `sr` catalogs.
 
-A Session, schedule or Preview comment room is live while a renderer view or a
-daemon replica has it open. Any other room is pulled when it is opened.
+A Session, schedule, Preview comment, Prompt Shortcut, Code Collab file index or
+Today room is live while a renderer view or a daemon replica has it open. Any
+other room is pulled when it is opened.
 
 The daemon learns of new remote input through the Meta and machine rooms it
 already watches, as it does today.
@@ -371,6 +374,37 @@ identical (section 1). That is why format equality is a release gate.
 
 A WASM build of the engine is not part of this design.
 
+### 9. Prompt Shortcuts, the Code Collab file index and Today pages
+
+The owner decided on 2026-12-05, in the coordinating session, that these three
+move to the engine under the same switch, in this order. Each keeps its streams
+and formats (section 1), so Web and mobile stay on the legacy path and
+interoperate.
+
+| Data | Rooms | Shape on desktop and daemon | Why |
+| --- | --- | --- | --- |
+| Prompt Shortcuts | Flock `<ws>:shortcut-index`, documents `<ws>:shortcut:<body>`; local-only Flock `shortcut-local:*` and documents `shortcut-working:*` | A renderer replica through main, as for schedules. The engine stores and syncs; the renderer's separate shortcut repo, IndexedDB and Streams connections are not opened. | Small and edited in the renderer; one data process per device (section 2). |
+| Code Collab file index | Flock `<ws>:fi:<session>` and `<ws>:fis:<session>` | The daemon writes the engine room; a renderer reads rows through main on demand and keeps no replica. | Written only by the daemon, read when a file tree is shown. |
+| Today | documents `today-<user>-<date>`, stream `<ws>:td:<user>:<date>` | A renderer replica, as for schedules and Preview comments. The editor, cursor and undo stay in the renderer's Loro document. | Rich-text editing needs a local document; the owner accepts the JS engine in the renderer for it. |
+
+- **Visibility does not change.** Every member of a workspace reads its Prompt
+  Shortcuts and Today pages, encrypted workspaces included. A write needs the
+  existing write role, which main checks on every commit, not only the renderer.
+- **Local-only rooms stay local.** Shortcut working copies and their outbox
+  ledger never reach a remote.
+- **File index retention.** The 180-day retention is an SDK room-expiry
+  primitive: an expired room is deleted locally and stops syncing, and it is
+  never longer than the stream's own TTL. The rooms keep their Flock registry
+  entry with `expiresAt`, as today, and never enter the document catalogue
+  (`e`/`m`).
+- **Today routing.** A Today room keeps its document id, so its AAD does not
+  change. Mapping it to its stream needs a generic SDK route rule that splits a
+  fixed-length tail.
+- **Switching off** writes back as for every other room. Shortcuts live in a
+  renderer store the daemon cannot write, so the daemon leaves a handoff file
+  that the renderer merges once; the
+  [design document](../.agents/docs/native-workspace-meta.md) defines it.
+
 ## SDK primitives
 
 They are ordered by what they block. The names are drafts. The SDK stays free
@@ -386,6 +420,8 @@ of Lody domain concepts.
 | S3  | cloud, E2EE | Snapshot upload policy per remote: `{debounceMs, minBytes, maxBytes}`, a pushed `setSnapshotUpload(ns, allowed)` gate, and `uploadSnapshotNow(ns, room)` for repair requests. Snapshot bytes must match the legacy codec.                                                                                                                                                                         |
 | S4  | cloud       | Remote imports are never rejected by a local `docSchema`. Verify this first; add the primitive only if it fails.                                                                                                                                                                                                                                                                                  |
 | E1  | E2EE        | `dropNamespace(ns)`: drain, close and durably delete a namespace's database and outbox. A durable reply confirms completion.                                                                                                                                                                                                                                                                      |
+| R1  | file index  | Room expiry: `setRoomExpiry(ns, room, expiresAt)`. An expired room is deleted locally and stops syncing; local expiry never outlives the stream TTL.                                                                                                                                                                                           |
+| R2  | Today       | A route rule that splits a fixed-length tail of `{rest}` into `{head}` and `{tail}`.                                                                                                                                                                                                                                                                |
 | N2  | —           | Streaming live transport (SSE or WebSocket) instead of long-poll.                                                                                                                                                                                                                                                                                                                                 |
 
 The npm releases must contain every primitive the shipping build uses. 0.1.0
@@ -401,7 +437,7 @@ Encrypted workspaces ship first (owner decision 2).
 | 0     | Prove format equality. Land K0–K2, S1–S4 and E1 in a release.                                                                                                                                                                                                         | Keyring frames open in the real `@lody/e2ee-core`, and core frames open in the keyring. Coverage: Loro and Flock updates and snapshots, rotation with old-epoch reads, held sealing, authors revoked later, and tampered AAD, document or epoch. Recorded plaintext and encrypted frames from the product client and the server writers. | None needed.                                                                                                                                             | ~400 (tests) |
 | 1     | **Encrypted** workspaces on desktop and daemon, behind their own switch: the sync core (remotes after admission, token provider, live interest, legacy adoption, terminal drain), the install and notification table, pending-wipe cleanup, and renderer read gating. | Private E2E with a native device: persistence, snapshots, recovery, collaboration, the canary egress audit; layer-B `skew-convex-slow` (live rotation) and `transient-503`. A mixed native desktop and JS Web device. Host kill and handoff with reinstall. Removal while the host is down.                                              | Switch off (environment variables, or the remote switch on cloud builds): the legacy store re-syncs from the cloud and unuploaded rows are written back. | ~1700        |
 | 2     | Plaintext cloud workspaces on the same core.                                                                                                                                                                                                                          | CLOUDSYNC-001 and the cloud journeys with native on; layer-B WAN profiles; W6 clock skew; switch off and on again.                                                                                                                                                                                                                       | Same as phase 1.                                                                                                                                         | ~500         |
-| 3     | Default on after soak, then remove the legacy desktop and daemon path. Web and mobile are unchanged.                                                                                                                                                                  | Full `verify:release`.                                                                                                                                                                                                                                                                                                                   | Release revert.                                                                                                                                          | net negative |
+| 3     | Default on after soak, then remove the legacy desktop and daemon path. Web and mobile are unchanged. `streams-crdt` stays: presence, machine-monitor and prompt-suggestions use it as ephemeral channels.                                                                                                                                                                  | Full `verify:release`.                                                                                                                                                                                                                                                                                                                   | Release revert.                                                                                                                                          | net negative |
 
 The private harness has no native device actor yet; phase 1 adds one.
 
@@ -417,6 +453,9 @@ None.
   - Owner decisions 1–4 given in the coordinating session on 2026-11-20 and
     recorded on [#2955](https://github.com/LodyAI/Lody/pull/2955).
   - The owner approved this revision (`f4bd8d1c0`) on 2026-11-20 ([record](https://github.com/LodyAI/Lody/pull/2955#issuecomment-7028570219)).
+  - Section 9: owner decisions of 2026-12-05 in the coordinating session (the
+    three data kinds, their shapes and Shortcut visibility); awaiting approval
+    on its PR.
 - **Inspected.**
   - The native stack: draft PRs #2902–#2942 (top `native-desktop-acceptance-fixes`
     @ `840f6d05`) and its design doc `.agents/docs/native-workspace-meta.md`.

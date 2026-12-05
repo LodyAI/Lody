@@ -199,13 +199,32 @@ export function createRendererNativeDocs(
   legacyStorage: StorageAdapter,
   replicaName: string
 ): ExternalDocsAdapter {
+  return rendererNativeDocs(workspaceId, isNativeDocId, (docId) =>
+    migrateRendererLegacyDoc(workspaceId, legacyStorage, replicaName, docId)
+  );
+}
+
+/**
+ * Owned replica documents of one kind, through main, with no per-document
+ * migration: their legacy store is replayed as a whole (Prompt Shortcuts).
+ */
+export function createRendererNativeReplicaDocs(
+  workspaceId: string,
+  owns: (docId: string) => boolean
+): ExternalDocsAdapter {
+  return rendererNativeDocs(workspaceId, owns, async () => {});
+}
+
+function rendererNativeDocs(
+  workspaceId: string,
+  owns: (docId: string) => boolean,
+  migrate: (docId: string) => Promise<void>
+): ExternalDocsAdapter {
   const api = getIpcServices()?.nativeWorkspaceMeta;
   if (!api) throw new Error('native_meta_ipc_unavailable');
-  const migrate = (docId: string) =>
-    migrateRendererLegacyDoc(workspaceId, legacyStorage, replicaName, docId);
   return {
     capability: EXTERNAL_DOCS_CAPABILITY,
-    owns: isNativeDocId,
+    owns,
     async open(docId, onUpdate, known) {
       await migrate(docId);
       const observationId = crypto.randomUUID();
