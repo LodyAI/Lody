@@ -2152,6 +2152,7 @@ it('records an exact device revocation so the next offer uses a fresh identity o
       JSON.stringify({ genesisHash: binding.genesisHash, signingPublicKey: key })
     );
     let revoked = false;
+    let confirmed = false;
     const removed: string[] = [];
     host = await openCliE2eeWorkspaceLegacy({
       accountId,
@@ -2167,7 +2168,8 @@ it('records an exact device revocation so the next offer uses a fresh identity o
           return page(fixture.records);
         },
         getContentToken: async () => {
-          throw new CloudE2eeDeviceRevoked();
+          if (confirmed) throw new CloudE2eeDeviceRevoked();
+          throw new Error('unauthorized');
         },
         mailboxCall: async (method: string) => {
           if (method === 'fetch') return { items: [], next: null };
@@ -2213,8 +2215,13 @@ it('records an exact device revocation so the next offer uses a fresh identity o
       await fs.writeFile(join(history, name), 'synthetic');
     await fs.writeFile(join(sibling, 'history.sqlite3'), 'sibling history');
     revoked = true;
-    await host.refresh();
-    await host.removalCleanup();
+    await host.settleRejectedMachineAccess();
+    expect(await fs.readFile(join(history, 'history.sqlite3'), 'utf8')).toBe('synthetic');
+    await expect(fs.access(join(root, 'revoked-device.json'))).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+    confirmed = true;
+    await host.settleRejectedMachineAccess();
     await expect(fs.stat(history)).rejects.toMatchObject({ code: 'ENOENT' });
     expect(await fs.readFile(join(sibling, 'history.sqlite3'), 'utf8')).toBe('sibling history');
     expect(credentials).toEqual(

@@ -2341,6 +2341,12 @@ async function openWorkspaceOwned(
             epochPhase: epochTransition.phase(),
           })),
     refresh: () => refreshInBackground(),
+    settleRejectedMachineAccess: async () => {
+      opened.executionAuthorization.invalidate();
+      clearAuthorityCheck();
+      await refreshInBackground();
+      await removalReceipt;
+    },
     /** Actual terminal cleanup receipt; owner close itself never waits for its caller. */
     removalCleanup: () => removalReceipt ?? Promise.resolve(),
     close,

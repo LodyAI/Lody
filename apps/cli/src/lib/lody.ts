@@ -1029,6 +1029,14 @@ export class Lody {
     return true;
   }
 
+  async settleRejectedMachineAccess(): Promise<void> {
+    await this.encryptedWorkspace?.settleRejectedMachineAccess();
+  }
+
+  async encryptedRemovalCleanup(): Promise<void> {
+    await this.encryptedWorkspace?.removalCleanup();
+  }
+
   async attachRemoteBridge(): Promise<void> {
     void this.encryptedWorkspace?.refresh();
     await this.runtime.attachRemoteBridge();
