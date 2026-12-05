@@ -439,7 +439,12 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
       const srt = await import(req.resolve('@anthropic-ai/sandbox-runtime'));
       assert.ok(srt.SandboxManager);
       assert.equal(srt.VENDORED_SRT_WIN_EXE, ${JSON.stringify(expectedSrtWinExe)});
-      const deps = await srt.SandboxManager.checkDependenciesAsync();
+      const deps =
+        process.platform === 'win32'
+          ? await srt.checkWindowsDependenciesAsync({
+              srtWin: srt.resolveSrtWin({ path: srt.VENDORED_SRT_WIN_EXE })
+            })
+          : await srt.SandboxManager.checkDependenciesAsync();
       if (process.platform === 'linux') {
         assert.equal(
           deps.warnings.some((warning) => warning.includes('seccomp not available')),
@@ -475,7 +480,9 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
       .trim()
       .split('\n')
       .filter((line) => line.length > 0)
-    const { sandboxAvailable } = JSON.parse(moduleProbeLines[moduleProbeLines.length - 1])
+    const { sandboxAvailable, sandboxErrors } = JSON.parse(
+      moduleProbeLines[moduleProbeLines.length - 1]
+    )
     if (process.platform === 'darwin') {
       assert.equal(sandboxAvailable, true)
     }
@@ -599,6 +606,16 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
         }
       }
     } else {
+      if (process.platform === 'linux') {
+        assert.ok(
+          Array.isArray(sandboxErrors) &&
+            sandboxErrors.length > 0 &&
+            sandboxErrors.every((error) =>
+              /bubblewrap|bwrap|socat|ripgrep|rg|uid 0|CAP_SETFCAP/i.test(error)
+            ),
+          `Unexpected Linux sandbox errors: ${JSON.stringify(sandboxErrors)}`
+        )
+      }
       const sandboxFailProbe = spawnSync(
         process.execPath,
         [entry, '--standalone', '--no-session-title'],
