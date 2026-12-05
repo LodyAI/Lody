@@ -657,6 +657,7 @@ describe('machine execution authorization freshness', () => {
             workspaceId: 'workspace',
             genesis: fixture.genesis,
             doc: scheduleDoc,
+            ledger: () => runtime.executionLedger(),
             authorizeExecution: sourceGate.authorizeExecution,
             isExecutionOpen: () => true,
           };
@@ -905,7 +906,7 @@ describe('machine execution authorization freshness', () => {
               | { e2eeIntent?: string }
               | undefined;
             const record = decodeE2eeIntentRecord(value?.e2eeIntent);
-            return record ? hex(record.signer) : undefined;
+            return record ? hex(record.signerDeviceId) : undefined;
           };
           // Caller-controlled actorId is only an ordinary CRDT field, not signer evidence.
           yield* Effect.promise(() =>
@@ -994,7 +995,7 @@ describe('machine execution authorization freshness', () => {
           );
           if (!forged) throw new Error('missing forged schedule');
           // Caller-controlled actorId names the owner; the signature names the attacker.
-          expect(declarationSigner(targetDoc.doc)).toBe(hex(attacker.publicKey.toBytes()));
+          expect(declarationSigner(targetDoc.doc)).toBe(hex(attacker.deviceId));
           const machineRepository = new ScheduleRepository(repo, ws);
           type Prepared = {
             prompt: string;
@@ -1028,6 +1029,7 @@ describe('machine execution authorization freshness', () => {
                     genesis: fixture.genesis,
                     request,
                     doc: targetDoc.doc,
+                    ledger: () => runtime.executionLedger(),
                     authorizeExecution: authorization.authorizeExecution,
                     isExecutionOpen: () => true,
                   })
@@ -1098,7 +1100,7 @@ describe('machine execution authorization freshness', () => {
             })
           );
           yield* transfer(reviewDoc, reviewRegistry.flock, fixture.owner, reviewFrom);
-          expect(declarationSigner(targetDoc.doc)).toBe(hex(fixture.owner.publicKey.toBytes()));
+          expect(declarationSigner(targetDoc.doc)).toBe(hex(fixture.owner.deviceId));
           if (scenario !== 'owner-resave') {
             const cancelFrom = reviewDoc.version();
             if (scenario === 'concurrent-cancel') {
@@ -1232,28 +1234,15 @@ describe('machine execution authorization freshness', () => {
         );
         const ws = 'workspace' as WorkspaceId;
         /** A setter's device signs the declaration over the fingerprint it computes. */
-        const declarationSigner =
-          (signer: Parameters<typeof signExecutionIntent>[0]['signer']) =>
-          async (
-            declared: Parameters<typeof scheduleDeclarationSubject>[0],
-            manualRunKey?: string
-          ) => {
-            const subject = scheduleDeclarationSubject(declared, manualRunKey);
-            const signature = await Effect.runPromise(
-              signExecutionIntent({
-                ...subject,
-                genesis: fixture.genesis,
-                workspaceId: ws,
-                contentDigest: Buffer.from(subject.contentDigest, 'hex'),
-                signer,
-              })
-            );
-            return encodeE2eeIntentRecord({
-              kind: subject.kind,
-              signer: signer.publicKey.toBytes(),
-              signature: signature.toBytes(),
-            });
-          };
+        const declarationSigner = (
+          signer:
+            | Parameters<typeof signExecutionIntent>[0]['signer']
+            | { readonly ledgerSigner: Parameters<typeof signExecutionIntent>[0]['signer'] }
+        ) =>
+          testDeclarationSigner(fixture.genesis, ws, signer, () => ({
+            ledgerPosition: fixture.current.length - 1,
+            ledgerHead: fixture.current.head,
+          }));
         const repository = new ScheduleRepository(repo, ws, {
           protectedContent: true,
           signDeclaration: declarationSigner(writer),
@@ -1290,6 +1279,7 @@ describe('machine execution authorization freshness', () => {
             genesis: fixture.genesis,
             request,
             doc,
+            ledger: () => runtime.executionLedger(),
             isExecutionOpen: () => true,
             authorizeExecution: (workspaceId, signer) =>
               gate.authorizeExecution(workspaceId, signer).pipe(
@@ -1323,6 +1313,7 @@ describe('machine execution authorization freshness', () => {
                 genesis: fixture.genesis,
                 request,
                 doc: snapshot,
+                ledger: () => runtime.executionLedger(),
                 isExecutionOpen: () => true,
                 authorizeExecution: gate.authorizeExecution,
               }))._tag

@@ -63,29 +63,93 @@ describe('encrypted execution intent', () => {
     expect(partial).not.toBe(turnExecutionDigest({ inputConfig: { prompt: 'other' } }));
   });
 
-  it('encodes a strict 98-byte record and survives a real document write', () => {
+  it('enforces §14.1 canonical JSON key order and IEEE-754 number serialization', () => {
+    expect(
+      canonicalIntentJson({
+        '10': 'ten',
+        '2': 'two',
+        '01': 'leading-zero',
+        '4294967295': 'not-array-index',
+        '4294967294': 'max-array-index',
+        b: 1,
+        a: -0,
+        big: 1000000000000000128,
+        omitted: undefined,
+      })
+    ).toBe(
+      '{"2":"two","10":"ten","4294967294":"max-array-index","01":"leading-zero","4294967295":"not-array-index","a":0,"b":1,"big":1000000000000000100}'
+    );
+  });
+
+  it('encodes a strict 170-byte v2 record (227 base64url chars) and survives a real document write', () => {
     const record = encodeE2eeIntentRecord({
       kind: E2EE_INTENT_KIND.memberInput,
-      signer: new Uint8Array(32).fill(7),
-      signature: new Uint8Array(64).fill(9),
+      signerDeviceId: new Uint8Array(32).fill(7),
+      ledgerPosition: 42,
+      ledgerHead: new Uint8Array(32).fill(5),
+      signature: new Uint8Array(96).fill(9),
     });
-    expect(record).toHaveLength(131);
-    expect(record.slice(0, 8)).toBe('AQEHBwcH');
+    expect(record).toHaveLength(227);
+    expect(record.slice(0, 8)).toBe('AgEHBwcH');
     expect(decodeE2eeIntentRecord(record)).toEqual({
       kind: 1,
-      signer: new Uint8Array(32).fill(7),
-      signature: new Uint8Array(64).fill(9),
+      signerDeviceId: new Uint8Array(32).fill(7),
+      ledgerPosition: 42,
+      ledgerHead: new Uint8Array(32).fill(5),
+      signature: new Uint8Array(96).fill(9),
     });
+    const v1Version = Buffer.from(record, 'base64url');
+    v1Version[0] = 1;
+    const overMaxPos = Buffer.from(record, 'base64url');
+    overMaxPos.writeBigUInt64BE(BigInt(Number.MAX_SAFE_INTEGER) + 1n, 34);
+    const kind4 = Buffer.from(record, 'base64url');
+    kind4[1] = 4;
     for (const bad of [
       record.slice(1),
       `C${record.slice(1)}`,
-      `${record.slice(0, 130)}B`,
+      v1Version.toString('base64url'),
+      `${record.slice(0, 226)}B`,
+      overMaxPos.toString('base64url'),
+      kind4.toString('base64url'),
       'hex',
       null,
     ])
       expect(decodeE2eeIntentRecord(bad)).toBeUndefined();
     expect(() =>
-      encodeE2eeIntentRecord({ kind: 1, signer: new Uint8Array(31), signature: new Uint8Array(64) })
+      encodeE2eeIntentRecord({
+        kind: 1,
+        signerDeviceId: new Uint8Array(31),
+        ledgerPosition: 0,
+        ledgerHead: new Uint8Array(32),
+        signature: new Uint8Array(96),
+      })
+    ).toThrow('e2ee_intent_record_invalid');
+    expect(() =>
+      encodeE2eeIntentRecord({
+        kind: 4 as never,
+        signerDeviceId: new Uint8Array(32),
+        ledgerPosition: 0,
+        ledgerHead: new Uint8Array(32),
+        signature: new Uint8Array(96),
+      })
+    ).toThrow('e2ee_intent_record_invalid');
+    expect(() =>
+      encodeE2eeIntentRecord({
+        kind: 1,
+        signerDeviceId: new Uint8Array(32),
+        ledgerPosition: -1,
+        ledgerHead: new Uint8Array(32),
+        signature: new Uint8Array(96),
+      })
+    ).toThrow('e2ee_intent_record_invalid');
+    expect(() =>
+      encodeE2eeIntentRecord({
+        kind: 1,
+        signerDeviceId: new Uint8Array(32),
+        ledgerPosition: 0,
+        ledgerHead: new Uint8Array(32),
+        signature: new Uint8Array(64),
+      })
     ).toThrow('e2ee_intent_record_invalid');
 
     const doc = new LoroDoc();
