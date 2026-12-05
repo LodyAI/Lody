@@ -19,7 +19,7 @@ import type {
   LocalE2eeActivateResponse,
 } from '@lody/shared/e2ee-local-pairing';
 import { workspaceSupports } from '@lody/shared/workspace-streams-content';
-import { initCliAnalytics } from '@/lib/analytics/posthog';
+import { initCliAnalytics, setCliAnalyticsUserId } from '@/lib/analytics/posthog';
 import { ensureImplicitLocalWorkspace } from '@/lib/cli-platform';
 import { CliRuntimeStateReporter } from '@/lib/cli-runtime-state';
 import { WorkspaceWatchCoordinator } from '@/lib/code-collab/workspace-watch-coordinator';
@@ -372,6 +372,7 @@ export class LodyFleet {
     if (this.cloudPort.usage) {
       // Start the analytics poster before any events fire (idempotent; no-op
       // without a key). Local platform: telemetry is off by contract (D-O12).
+      setCliAnalyticsUserId(this.userId);
       initCliAnalytics();
     }
     this.memoryPressure.start();
