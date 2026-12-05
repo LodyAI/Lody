@@ -20,7 +20,7 @@ and perceived transition acceptance remain with the user.
 ## Decision and scope
 
 This supersedes the layout and machine-locking choices in the
-[earlier compose-sheet decision](2026-10-27-mobile-new-chat-compose-sheet.md).
+earlier compose-sheet decision.
 That work adapted [#491](https://github.com/LodyAI/Lody/pull/491) by
 [@natsustan](https://github.com/natsustan); its attribution remains applicable.
 

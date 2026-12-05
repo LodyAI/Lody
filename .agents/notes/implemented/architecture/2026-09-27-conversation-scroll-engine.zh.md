@@ -63,7 +63,7 @@ spacer 可见时若上方内容变高，Chromium 可能自行调整 `scrollTop`�
 
 相关修复：#674、#695、#856、#888、#896、#940、#945。
 
-- **风险被点名过，但只针对揭示之后。**[keyed fork 笔记](../../implemented/architecture/2026-09-24-virtua-keyed-fork.zh.md)
+- **风险被点名过，但只针对揭示之后。**keyed fork 笔记
   否决了持续的第二写入方，因为它"会撤销一个 scroll 事件尚未到达的程序化跳变"。揭示前的重放
   （#896，被带入 #940）正是这种写入方，#945 没有重新审视它；#940 与 #945 同日合并。
 - **没有测试把相互作用的部分放在一起。**hook 测试的 mock handle 把 `scrollOffset` 映射到 DOM，

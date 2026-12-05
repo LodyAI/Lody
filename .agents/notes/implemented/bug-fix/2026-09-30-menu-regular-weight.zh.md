@@ -17,7 +17,7 @@ PR: [#1163](https://github.com/LodyAI/Lody/pull/1163)
 
 [菜单组件决策](../feature/2026-09-11-ui-menu-primitives.md)仍负责共享菜单行为。
 本次部分替代其中将通用控件文字规则用于命令行的选择。当前意图见
-[菜单字重 Spec](../../../../specs/menu-typography.zh.md)，构造规则仍由
+菜单字重 Spec，构造规则仍由
 [token 使用规则](../../../../packages/ui/src/tokens/RULES.md#menus)负责。
 
 在 `popupMenu` 中覆盖字重，而不修改基础浮层：Select 和 Combobox 字段保留控件字重，

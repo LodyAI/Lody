@@ -8,6 +8,7 @@ import {
 } from '../../plugins/session-create-receipts';
 import { createHistoryWriter } from '@lody/shared/history-writer';
 import { createSessionControlPlaneMirror } from '@lody/shared/session-control-plane';
+import { isNativeSessionDocId } from '@lody/shared/native-workspace-meta-ipc';
 import { Cause, Effect } from 'effect';
 import { isDeepStrictEqual } from 'node:util';
 import { reportIfLoroMemoryLimit } from './wasm-memory-recovery';
@@ -45,6 +46,7 @@ import {
   isCodeCollabFileIndexSignalFlockDocId,
   CODE_COLLAB_FILE_INDEX_FLOCK_TTL_MS,
   SessionMeta,
+  resolveSessionHistoryBackendKind,
   type SessionHistoryBackendKind,
   type SessionQueuePromotionRecord,
   type SessionSteerOperationRecord,
@@ -393,6 +395,13 @@ import {
 import { FlockSyncUnavailableError } from './flock-sync-errors';
 import { ConcurrentQueue } from '../concurrent-queue';
 import type { CliSqliteRepoStore } from './sqlite-repo-store';
+import type { NativeWorkspaceMeta } from '@lody/shared/node/native-workspace-meta';
+import {
+  openNativeSessionReader,
+  openNativeWorkspaceMeta,
+  usesNativeWorkspaceMeta,
+  writeBackNativeWorkspaceMeta,
+} from './native-workspace-meta';
 import { systemBackupExcluder, type BackupExcluder } from '@lody/shared/node/backup-exclusion';
 import { mentionsSqliteBusy, sqliteLockReporterLegacy } from './sqlite-lock-diagnostics';
 import type { CloudBillingPort, CloudStreamsTokenPort } from '@lody/platform';
@@ -430,6 +439,8 @@ export interface LoroDocumentManagerOptions {
   workspaceId: WorkspaceId;
   userId: string;
   metaSub: RepoRoomSubscription | null;
+  /** Native Workspace Meta: the engine replaces the legacy Meta room. */
+  externalMetadata?: boolean;
   logger: Logger;
   initialTransportStatus?: TransportConnectionStatus;
   initialMetaSyncPromise?: Promise<boolean>;
@@ -1157,6 +1168,8 @@ export class LoroDocumentManager {
   prioritizeRoostCloudHistory(sessionId: SessionId): void {
     this.roostCloudHistory?.sync?.prioritize(sessionId);
   }
+  /** Native Workspace Meta owner; released after the repo on destroy. */
+  private nativeMeta: NativeWorkspaceMeta | null = null;
 
   /** Reader interest belongs to the daemon, never to a discovery request. */
   isEncryptedWorkspace(): boolean {
@@ -1333,27 +1346,50 @@ export class LoroDocumentManager {
     let repo: LoroRepo | null = null;
     let presenceRuntime: CliPresenceRuntimeLegacy | null = null;
     let manager: LoroDocumentManager | null = null;
+    let nativeMeta: NativeWorkspaceMeta | null = null;
     try {
       const createRepoStartMs = Date.now();
+      const native = usesNativeWorkspaceMeta(!!options.encryptedWorkspace)
+        ? await openNativeWorkspaceMeta(
+            workspaceId,
+            cliSqliteRepoStore.storageAdapter,
+            cliSqliteRepoStore.dbPath,
+            logger
+          )
+        : undefined;
+      nativeMeta = native?.meta ?? null;
+      const repoOptions = {
+        storageAdapter: cliSqliteRepoStore.storageAdapter,
+        metaDebounceCommitMs: 0,
+        // Session metadata (what lists a Session) must reach disk with its history;
+        // loro-repo's default 5 s trailing debounce let a crash drop new Sessions.
+        metaPersistDebounceMs: 0,
+        flockDocRetentionMs: getFlockDocRetentionMs,
+        ...(native ? { externalFlockDocs: native.flockDocs, externalDocs: native.docs } : {}),
+      };
+      const externalMeta = nativeMeta;
       repo = await traceAsync(
         logger,
         'startup.loro_repo_create',
         { workspaceId },
         async () =>
           await withTimeout(
-            LoroRepo.create({
-              storageAdapter: cliSqliteRepoStore.storageAdapter,
-              metaDebounceCommitMs: 0,
-              // Session metadata (what lists a Session) must reach disk with its history;
-              // loro-repo's default 5 s trailing debounce let a crash drop new Sessions.
-              metaPersistDebounceMs: 0,
-              flockDocRetentionMs: getFlockDocRetentionMs,
-            }),
+            externalMeta
+              ? LoroRepo.createWithExternalMetadata(repoOptions, externalMeta)
+              : LoroRepo.create(repoOptions),
             createRepoTimeoutMs,
             `Timeout waiting for LoroRepo.create (workspace=${workspaceId})`
           )
       );
       const createdRepo = repo;
+      if (!externalMeta && !options.encryptedWorkspace)
+        await writeBackNativeWorkspaceMeta(
+          workspaceId,
+          createdRepo,
+          cliSqliteRepoStore.storageAdapter,
+          cliSqliteRepoStore.dbPath,
+          logger
+        );
       logger.debug(`[${workspaceId}] LoroRepo created in ${Date.now() - createRepoStartMs}ms`);
       // Presence is produced locally regardless of remote sync so local-first
       // renderers get machine/session liveness over the data plane; the cloud
@@ -1374,22 +1410,25 @@ export class LoroDocumentManager {
         machineMonitorRuntime,
         promptSuggestions
       );
-      const metaSub = await traceAsync(
-        logger,
-        'startup.loro_meta_join',
-        { workspaceId },
-        async () =>
-          await withTimeout(
-            createdRepo.joinMetaRoom(),
-            joinMetaTimeoutMs,
-            `Timeout waiting for repo.joinMetaRoom (workspace=${workspaceId})`
-          )
-      );
+      const metaSub = externalMeta
+        ? null
+        : await traceAsync(
+            logger,
+            'startup.loro_meta_join',
+            { workspaceId },
+            async () =>
+              await withTimeout(
+                createdRepo.joinMetaRoom(),
+                joinMetaTimeoutMs,
+                `Timeout waiting for repo.joinMetaRoom (workspace=${workspaceId})`
+              )
+          );
       manager = new LoroDocumentManager({
         repo: createdRepo,
         workspaceId,
         userId,
         metaSub,
+        externalMetadata: externalMeta !== null,
         logger,
         // Local-only is a healthy state: with no transport registered, nothing
         // needs recovering. The Streams adapter's own status drives this once
@@ -1412,7 +1451,8 @@ export class LoroDocumentManager {
         sessionHistoryFactory: options.sessionHistoryFactory,
         ownerHistoryRouter: options.ownerHistoryRouter,
       });
-      if (options.keepWorkspaceCatalogJoined) {
+      manager.nativeMeta = externalMeta;
+      if (options.keepWorkspaceCatalogJoined && !externalMeta) {
         manager.catalogSync = new WorkspaceCatalogSyncLegacy(
           createdRepo,
           workspaceId,
@@ -1430,7 +1470,9 @@ export class LoroDocumentManager {
       try {
         if (repo) {
           await repo.destroy();
+          await nativeMeta?.close();
         } else {
+          await nativeMeta?.close();
           cliSqliteRepoStore.sqliteStore.close();
         }
       } catch (closeError) {
@@ -1534,6 +1576,7 @@ export class LoroDocumentManager {
       workspaceId: this.workspaceId,
       logger: this.logger,
       initialMetaSub: options.metaSub,
+      externalMetadata: options.externalMetadata,
       initialTransportStatus,
       initialMetaSyncPromise: this.initialMetaSyncPromise,
       initialMetaSyncCompleted,
@@ -2231,7 +2274,14 @@ export class LoroDocumentManager {
   }
 
   private async destroyRepo(options: { fast?: boolean }): Promise<void> {
-    const repoDestroyPromise = this.repo.destroy();
+    const nativeMeta = this.nativeMeta;
+    const repoDestroyPromise = this.repo.destroy().finally(() =>
+      nativeMeta?.close().catch((error: unknown) => {
+        this.logger.debug(
+          `[${this.workspaceId}] Native Meta observation release failed: ${formatErrorMessage(error)}`
+        );
+      })
+    );
     if (!options.fast) {
       await repoDestroyPromise;
       return;
@@ -3562,6 +3612,21 @@ export class LoroDocumentManager {
   /** When a cached Session doc was last handed to a caller; `undefined` if it is not cached. */
   cachedSessionDocLastAccessMs(sessionId: SessionId): number | undefined {
     return this.sessions.has(sessionId) ? this.sessionDocLastAccessMs.get(sessionId) : undefined;
+  }
+
+  /**
+   * A read-only remote view of an idle native Session: only when native mode is
+   * on and this process holds no replica of it. Callers fall back to the
+   * replica otherwise. Reads through it never open, adopt or arm the document.
+   */
+  async openIdleSessionReader(sessionId: SessionId) {
+    if (!this.nativeMeta || this.peekSessionDoc(sessionId)) return undefined;
+    const roomId = getSessionRoomId(sessionId);
+    if (!isNativeSessionDocId(roomId)) return undefined;
+    const record = await this.repo.getDocMeta(roomId);
+    const meta = record?.meta as Pick<SessionMeta, 'historyBackend'> | undefined;
+    if (!meta || resolveSessionHistoryBackendKind(meta) !== 'loro') return undefined;
+    return openNativeSessionReader(this.workspaceId, roomId);
   }
 
   /** A cached, live Session doc without opening one or counting as an access. */

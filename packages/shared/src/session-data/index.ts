@@ -23,6 +23,29 @@ export {
 
 export { createLoroSessionData, type LoroSessionData, type LoroSessionDataOptions } from './loro';
 export {
+  createRemoteLoroHistoryReader,
+  readRemoteHistoryTranscript,
+  readRemoteLatestGoal,
+  type RemoteListField,
+  type RemoteLoroHistoryPort,
+  type RemotePathChange,
+  type RemotePathEvent,
+} from './remote-loro';
+export {
+  createRemoteControlState,
+  createRemoteHistoryCommands,
+  diffJson,
+  RemoteWriteConflictError,
+  RemoteWriteIndeterminateError,
+  RemoteWriteRejectedError,
+  shareObservation,
+  type RemoteControlState,
+  type RemotePatchOp,
+  type RemotePatchPrecondition,
+  type RemoteSessionDocPort,
+} from './remote-document';
+export { engineDocSchemaFromMirror } from './engine-doc-schema';
+export {
   createRoostHistoryReader,
   createRoostSessionData,
   projectRoostSegments,
@@ -89,6 +112,7 @@ export {
   summarizeHistoryQuery,
   historyQueryRow,
   selectTranscriptHistoryPositions,
+  selectTranscriptTail,
   selectHistoryActionRows,
   selectAgentHistoryRows,
   type HistoryQueryRow,

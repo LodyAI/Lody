@@ -41,6 +41,7 @@ export function mobilePersonalHost(
   /** Owning tests only: inject the account-pairing key-delivery retry clock. */
   testing: {
     keyDeliveryRetry?: NonNullable<PersonalEntryOptions['accountPairing']>['keyDeliveryRetry'];
+    snapshotRoutes?: PersonalCloudConnection['snapshotRoutes'];
   } = {},
   iroh: ReturnType<typeof nativeIrohPort> = nativeIrohPort()
 ) {
@@ -68,6 +69,7 @@ export function mobilePersonalHost(
         namespace: 'mobile',
         protection: 'os-keystore',
         client,
+        ...(testing.snapshotRoutes ? { snapshotRoutes: testing.snapshotRoutes } : {}),
         custody: (binding, databaseName) => {
           const bridge = plugin;
           if (!bridge) return Layer.effectContext(Effect.fail(fail('unavailable')));
@@ -91,7 +93,12 @@ export function mobilePersonalHost(
       const bridge = plugin;
       if (!bridge) return Layer.effectContext(Effect.fail(fail('unavailable')));
       return personalCloudHostPorts(
-        { ...input, platformNamespace: 'mobile', client },
+        {
+          ...input,
+          platformNamespace: 'mobile',
+          client,
+          ...(testing.snapshotRoutes ? { snapshotRoutes: testing.snapshotRoutes } : {}),
+        },
         {
           protection: 'os-keystore',
           ...(iroh ? { iroh } : {}),

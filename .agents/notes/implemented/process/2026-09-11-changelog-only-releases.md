@@ -31,4 +31,4 @@ Validation covers the version-edit operation and workflow structure locally; liv
 tag publication is not exercised. Full repository checks are limited by this nested
 checkout's missing dependencies and uninitialized submodules.
 
-Intent: [tag releases](../../../../specs/tag-releases.md).
+Intent: tag releases.

@@ -62,6 +62,13 @@ import {
   type RepoRoomSubscription,
   type RepoWatchHandle,
 } from 'loro-repo';
+import { isNativeSessionDocId } from '@lody/shared/native-workspace-meta-ipc';
+import { createNativeRemoteSessionStore } from './native-remote-session-store';
+import {
+  createRendererNativeDocs,
+  createRendererNativeFlockDocs,
+  openRendererNativeWorkspaceMeta,
+} from './native-workspace-meta';
 import {
   createWorkspaceRepoStorage,
   createWorkspaceIncompleteRecoveryStore,
@@ -651,15 +658,37 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   const repoStorage = createWorkspaceRepoStorage(cacheIdentity.repoDbName);
   const incompleteRecoveryStore = createWorkspaceIncompleteRecoveryStore(cacheIdentity.repoDbName);
   const openSessionWithSnapshot = createSessionSnapshotLoader(repoStorage);
-  const repo = await LoroRepo.create({
+  const repoOptions = {
     storageAdapter: repoStorage,
     metaDebounceCommitMs: 0,
     // Session metadata (what lists a Session) must reach disk with its history;
     // loro-repo's default 5 s trailing debounce let a crash drop new Sessions.
     metaPersistDebounceMs: 0,
-    resolveRoomTransports: (room) =>
-      resolveRoomTransportsImpl?.(room) ?? { transportIds: ['cloud'] },
-  });
+    resolveRoomTransports: (room: WorkspaceTransportRoom) =>
+      resolveRoomTransportsImpl?.(room) ?? { transportIds: ['cloud' as const] },
+  };
+  const nativeMeta =
+    !protectedContent && deps.syncMode === 'local'
+      ? await openRendererNativeWorkspaceMeta(
+          deps.workspaceId,
+          repoStorage,
+          cacheIdentity.repoDbName
+        )
+      : null;
+  const repo = nativeMeta
+    ? await LoroRepo.createWithExternalMetadata(
+        {
+          ...repoOptions,
+          externalFlockDocs: createRendererNativeFlockDocs(deps.workspaceId),
+          externalDocs: createRendererNativeDocs(
+            deps.workspaceId,
+            repoStorage,
+            cacheIdentity.repoDbName
+          ),
+        },
+        nativeMeta
+      )
+    : await LoroRepo.create(repoOptions);
   // Bound to this replica's immutable account/workspace/content admission.
   // Cloud adapter replacement must not renew its incomplete-recovery budget.
   const incompleteRecoveryScope = {};
@@ -814,7 +843,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   // synced before the cloud plane existed, so only the cloud binding's first
   // sync after such a delete may clear the marker.
   let cloudAttachDroppedSuspectCheckpoint = false;
-  const metaSyncState = (): RoomSyncState => metaTracker?.getSyncState() ?? 'idle';
+  const metaSyncState = (): RoomSyncState =>
+    repo.metadataMode === 'external' ? 'synced' : (metaTracker?.getSyncState() ?? 'idle');
 
   const workspaceId: WorkspaceId = deps.workspaceId;
   const streamsWebSocketEnabled = isLoroStreamsWebSocketEnabled(
@@ -4756,6 +4786,15 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     if (metaSub) {
       return;
     }
+    if (repo.metadataMode === 'external') {
+      initialMetaSyncCompleted = true;
+      initialMetaSyncFailed = false;
+      resumePendingInputs?.();
+      workspaceMetaFirstSynced = true;
+      notifyConnectionStateInputsChanged();
+      scheduleStartupAcpCapabilitiesRefresh();
+      return;
+    }
     if (metaRoomJoinPromise) {
       await metaRoomJoinPromise;
       // A join retired by sign-out cannot supply the replacement generation.
@@ -5512,6 +5551,14 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
 
   const createSessionStore = async (sessionId: SessionId): Promise<SessionDocStore> => {
     const roomId = getSessionRoomId(sessionId);
+    if (nativeMeta && isNativeSessionDocId(roomId))
+      return createNativeRemoteSessionStore({
+        sessionId,
+        roomId,
+        workspaceId: deps.workspaceId,
+        legacyStorage: repoStorage,
+        replicaName: cacheIdentity.repoDbName,
+      });
     // Backend selection is part of the persisted session identity, so resolve it
     // before composing the reader even when this runtime has no injected factory.
     // That lets createConversationSession fail closed for a Roost session instead
@@ -7055,6 +7102,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         }
       : {}),
     cloudStreamsEnabled: cloudPlaneEnabled,
+    engineOwnsMachineFlocks: nativeMeta !== null && !protectedContent && deps.syncMode === 'local',
     streamsWebSocketEnabled: isLoroStreamsWebSocketEnabled(
       deps.streamsWebSocketEnabled,
       import.meta.env.VITE_LORO_STREAMS_WS_ENABLED

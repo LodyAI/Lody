@@ -558,6 +558,31 @@ describe('actual authenticated finite SDK read routes, not snapshot authority', 
             expect(tightReply.status).toBe(200);
             expect(tightReply.body.length).toBe(cutoffBytes);
 
+            const pagedReader = yield* makeLabStreamReader({
+              genesis: f.anchor,
+              baseUrl: f.server.baseUrl,
+              ledger: () => Effect.sync(() => current),
+              maxBytes: framed[0]!.length + 1,
+            });
+            const page1 = yield* pagedReader.read({
+              credential: {
+                account: 'synthetic-owner',
+                device: machine.publicKey,
+                genesis: f.anchor,
+                token: 'tok',
+                issuedAt: 0,
+                expiresAt: 1000,
+              },
+              method: 'GET',
+              stream: 'control',
+              query: 'offset=-1',
+            });
+            expect(page1.status).toBe(200);
+            expect(page1.body.length).toBe(framed[0]!.length);
+            expect(page1.headers.find(([name]) => name === 'stream-up-to-date')?.[1]).toBe('false');
+            const nextTok = page1.headers.find(([name]) => name === 'stream-next-offset')?.[1];
+            expect(nextTok).toBe(String(framed[0]!.length).padStart(20, '0'));
+
             const headReader = yield* makeLabStreamReader({
               genesis: f.anchor,
               baseUrl: f.server.baseUrl,

@@ -2,9 +2,10 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import {
-  installSorbetEsbuildBinary,
+  installSorbetTargetBinaries,
   installEmbeddedKeyringBinding,
   installEmbeddedEsbuildBinary,
+  installEmbeddedNativeRepoEngineBinding,
   installEmbeddedRoostBinding,
   installEmbeddedNodePtyBinding,
   installEmbeddedSqliteBinding
@@ -48,10 +49,11 @@ export default async function beforePack(context) {
     }
     console.log(`[icon.icns] validated ${path.basename(icnsPath)}`)
   }
-  installSorbetEsbuildBinary({ platform, arch: archName })
+  installSorbetTargetBinaries({ platform, arch: archName })
   installEmbeddedSqliteBinding({ platform, arch: archName })
   installEmbeddedNodePtyBinding({ platform, arch: archName })
   installEmbeddedKeyringBinding({ platform, arch: archName })
   installEmbeddedEsbuildBinary({ platform, arch: archName })
+  installEmbeddedNativeRepoEngineBinding({ platform, arch: archName })
   installEmbeddedRoostBinding({ platform, arch: archName })
 }

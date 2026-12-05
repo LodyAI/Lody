@@ -893,6 +893,115 @@ void test('offline identity survives CLI cookie bootstrap and matches the signed
   assert.equal(restarted.getCachedSessionIdentity().userId, 'acc1')
 })
 
+void test('getSessionToken forwards AbortSignal to authClient.getSession and aborts without falling back', async () => {
+  const storage = new Map()
+  const offlineAuthIdentity = makeOfflineAuthIdentityCache({
+    get: (key) => storage.get(key),
+    set: (key, value) => storage.set(key, value),
+    delete: (key) => storage.delete(key)
+  })
+  let authRequestAborted = false
+  let sessionEntered
+  const entered = new Promise((resolve) => {
+    sessionEntered = resolve
+  })
+  const { AuthService } = await load(
+    './auth-service.ts',
+    {
+      electron: { app: {}, safeStorage: {}, shell: {} },
+      '../auth': {
+        offlineAuthIdentity,
+        authClient: {
+          getCookie: () => 'better-auth.session_token=fallback-cookie-token',
+          getSession: async (options) => {
+            sessionEntered()
+            const sig = options?.fetchOptions?.signal
+            return await new Promise((_resolve, reject) => {
+              sig?.addEventListener(
+                'abort',
+                () => {
+                  authRequestAborted = true
+                  reject(new DOMException('Aborted', 'AbortError'))
+                },
+                { once: true }
+              )
+            })
+          },
+          signOut: async () => {}
+        }
+      },
+      '../posthog-error-reporting': {},
+      './desktop-login': {
+        DesktopLogin: class {
+          cancel() {}
+        }
+      },
+      '../platform': { desktopInstallationProfile: { releaseChannel: 'stable' } },
+      '@lody/shared/electron-ipc': {}
+    },
+    { warn: () => {} }
+  )
+  const service = new AuthService()
+  const controller = new AbortController()
+  const pending = service.getSessionToken(undefined, controller.signal)
+  await entered
+  controller.abort()
+  await assert.rejects(pending)
+  assert.equal(authRequestAborted, true)
+
+  let fallbackAborted = false
+  let fallbackEntered
+  const waitFallback = new Promise((resolve) => {
+    fallbackEntered = resolve
+  })
+  let calls = 0
+  const { AuthService: FallbackAuthService } = await load(
+    './auth-service.ts',
+    {
+      electron: { app: {}, safeStorage: {}, shell: {} },
+      '../auth': {
+        offlineAuthIdentity,
+        authClient: {
+          getCookie: () => 'better-auth.session_token=fallback-cookie-token',
+          getSession: async (options) => {
+            calls++
+            if (calls === 1) return { data: null }
+            fallbackEntered()
+            const sig = options?.fetchOptions?.signal
+            return await new Promise((_resolve, reject) => {
+              sig?.addEventListener(
+                'abort',
+                () => {
+                  fallbackAborted = true
+                  reject(new DOMException('Aborted', 'AbortError'))
+                },
+                { once: true }
+              )
+            })
+          },
+          signOut: async () => {}
+        }
+      },
+      '../posthog-error-reporting': {},
+      './desktop-login': {
+        DesktopLogin: class {
+          cancel() {}
+        }
+      },
+      '../platform': { desktopInstallationProfile: { releaseChannel: 'stable' } },
+      '@lody/shared/electron-ipc': {}
+    },
+    { warn: () => {} }
+  )
+  const fallbackService = new FallbackAuthService()
+  const fallbackController = new AbortController()
+  const fallbackPending = fallbackService.getSessionToken(undefined, fallbackController.signal)
+  await waitFallback
+  fallbackController.abort()
+  await assert.rejects(fallbackPending)
+  assert.equal(fallbackAborted, true)
+})
+
 void test('a masked host failure logs only its short code', async () => {
   const { api, warnings } = await account()
   await assert.rejects(

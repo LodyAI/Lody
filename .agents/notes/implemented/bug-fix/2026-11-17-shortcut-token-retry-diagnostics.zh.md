@@ -22,7 +22,7 @@ repo meta 或持久状态。不同故障码、阶段、状态和操作仍保留�
 已处理错误带专用类型，deferred reporter、SDK `before_send` 和 React boundary
 不会重复上报。认证错误保留已有 ConvexError 的名称、symbol 和 data 合同。Streams 刷新保留 auth-provider 的原始 cause，不将已处理失败重新包成通用异常。
 首份诊断只含固定故障码，在受限遥测范围也遵守
-[隐私投影](2026-10-29-workspace-telemetry-privacy.zh.md)，不改变授权规则。
+[隐私投影](../simplification/2026-12-05-remove-telemetry-allowlist.zh.md)，不改变授权规则。
 
 先部署新增后端 V2，再发布客户端；V1 的成功 Token 和抛错合同保留。
 新客户端只在明确缺少 V2 时协商使用 V1，这不是权限缓存。
