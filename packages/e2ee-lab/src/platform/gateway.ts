@@ -1,9 +1,10 @@
 import { deviceByTransportKey } from '@lody/e2ee-core/protocol';
 import { Data, Result } from 'effect';
 import { Bytes } from '@lody/e2ee-core';
-import { historicalContentIdentity } from '@lody/e2ee-core/protocol';
+import { historicalContentIdentity, historicalDeviceIdentity } from '@lody/e2ee-core/protocol';
 import { type LedgerView } from '@lody/e2ee-core';
 import { contentPermissions, decodeRecord } from '@lody/e2ee-core/protocol';
+import { LabCheckpointSnapshotError } from './checkpoint-snapshots';
 
 export class LabGatewayError extends Data.TaggedError('LabGatewayError')<{
   readonly status: 403 | 404;
@@ -116,4 +117,45 @@ export function authorizeLabStream(input: {
       }),
     catch: () => new LabGatewayError({ status: 403, code: 'unauthorized' }),
   }).pipe(Result.flatMap((value) => value));
+}
+
+/** Checkpoint snapshot route gate (specs/e2ee/snapshot-join.md, Read authorization): an active
+ * non-recovery device reads any checkpoint; a bound, genuinely historical non-recovery device
+ * returns its deviceId for the caller's strictly-before-invalidation check. Recovery devices,
+ * whether current or historical, and unknown or unbound devices are refused. */
+export function authorizeLabCheckpointSnapshot(input: {
+  readonly view: LedgerView;
+  readonly authenticatedCredential: {
+    readonly device: Bytes.SigningPublicKey;
+    readonly genesis: Bytes.GenesisHash | null;
+  };
+  readonly requestGenesis: Bytes.GenesisHash;
+}) {
+  const refuse = (code: string) => new LabCheckpointSnapshotError({ status: 403, code });
+  return Result.try({
+    try: () => {
+      const { view, authenticatedCredential, requestGenesis } = input;
+      const device = Result.getOrThrow(
+        Bytes.signingPublicKey(authenticatedCredential.device.toBytes())
+      );
+      Result.getOrThrow(contentPermissions(view, device));
+      const request = Result.getOrThrow(Bytes.genesisHash(requestGenesis.toBytes()));
+      if (authenticatedCredential.genesis === null) throw refuse('e2ee_unauthorized');
+      const bound = Result.getOrThrow(Bytes.genesisHash(authenticatedCredential.genesis.toBytes()));
+      if (!view.genesis.equals(request) || !bound.equals(request))
+        throw refuse('e2ee_unauthorized');
+      const state = view.inspectState();
+      const active = deviceByTransportKey(state, device);
+      if (active && state.members.has(hex(active.membershipId))) {
+        if (active.kind === 'recovery') throw refuse('e2ee_recovery_device');
+        return { historical: null };
+      }
+      const identity = Result.getOrThrow(historicalContentIdentity(view, device));
+      if (Result.getOrThrow(historicalDeviceIdentity(view, identity.deviceId)).kind === 'recovery')
+        throw refuse('e2ee_recovery_device');
+      return { historical: identity.deviceId };
+    },
+    catch: (error) =>
+      error instanceof LabCheckpointSnapshotError ? error : refuse('e2ee_unauthorized'),
+  });
 }

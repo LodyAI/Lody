@@ -1,4 +1,4 @@
-import { MAX_RETAINED_STATE_BYTES } from '../../internal/foundation/cbor';
+import { MAX_FEED_ORIGIN_BYTES } from '../../internal/foundation/cbor';
 /** Browser persistence only. Stored bytes and receipts never establish approval or ledger authority. @module */
 import { Context, Effect, Layer, Result, Schema } from 'effect';
 import * as Bytes from '../../internal/foundation/bytes';
@@ -57,6 +57,7 @@ const Feed = Schema.Struct({
   version: Schema.Literal(1),
   revision: Schema.Int,
   origin: Schema.NullOr(Schema.Uint8Array),
+  originBytes: Schema.optionalKey(Schema.Int),
   originCount: Schema.Int,
   tail: Schema.NullOr(Tail),
 });
@@ -155,25 +156,30 @@ const pinRow = (value: unknown) =>
       throw failure('LedgerPinStore', 'corrupt');
     return r;
   });
+const feedOriginLength = (r: typeof Feed.Type): number | null =>
+  r.originBytes !== undefined ? r.originBytes : null;
 const feedRow = (value: unknown) =>
   parse('LedgerFeedStore', () => {
     const r = decodeFeed(value);
+    const originLength = feedOriginLength(r);
     if (
       !integer(r.revision) ||
       !integer(r.originCount) ||
-      (r.origin === null) !== (r.tail === null) ||
-      (r.origin === null) !== (r.revision === 0)
+      r.origin !== null ||
+      (originLength === null) !== (r.tail === null) ||
+      (originLength === null) !== (r.revision === 0)
     )
       throw failure('LedgerFeedStore', 'corrupt');
-    if (r.origin === null) {
+    if (originLength === null) {
       if (r.originCount !== 0) throw failure('LedgerFeedStore', 'corrupt');
     } else {
       if (
-        !blob(r.origin, MAX_RETAINED_STATE_BYTES) ||
+        !integer(originLength, 1) ||
+        originLength > MAX_FEED_ORIGIN_BYTES ||
         !integer(r.originCount, 1) ||
         !r.tail ||
         r.tail.count < r.originCount ||
-        r.tail.bytes < r.origin.length
+        r.tail.bytes < originLength
       )
         throw failure('LedgerFeedStore', 'corrupt');
       copyTail('LedgerFeedStore', r.tail);
@@ -259,14 +265,14 @@ function verifiedWrite<A>(
 /** Load and destructive rebase must accept exactly the same stored suffix structure. */
 function readSuffix(
   tx: Transaction,
-  origin: Uint8Array,
+  originLength: number,
   originCount: number,
   tail: LedgerFeedTail,
   accept: ((record: Uint8Array) => void) | undefined,
   done: () => void
 ) {
   let position = originCount,
-    total = origin.length;
+    total = originLength;
   tx.request(tx.store('records').openCursor(), (cursor) => {
     if (!cursor) {
       if (position !== tail.count || total !== tail.bytes)
@@ -338,9 +344,46 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
           )
             throw failure('IndexedDbClientStores', 'corrupt');
         });
-      yield* db.run('IndexedDbClientStores', [], 'readonly', checkBinding, (_tx, done) =>
-        done(undefined)
+      const feedLayoutKey = 'feed-origin-external-v1';
+      const hasExternalFeedLayout = yield* db.run<boolean>(
+        'IndexedDbClientStores',
+        ['meta'],
+        'readonly',
+        checkBinding,
+        (tx, done) => tx.request(tx.store('meta').get(feedLayoutKey), (v) => done(v === 1))
       );
+      if (!hasExternalFeedLayout) {
+        yield* db.run<void>(
+          'IndexedDbClientStores',
+          ['meta', 'feed', 'records'],
+          'readwrite',
+          checkBinding,
+          (tx, done) =>
+            tx.request(tx.store('meta').get(feedLayoutKey), (current) => {
+              if (current === 1) {
+                done(undefined);
+                return;
+              }
+              tx.request(tx.store('feed').clear(), () =>
+                tx.request(tx.store('records').clear(), () =>
+                  tx.request(
+                    tx.store('feed').put(
+                      {
+                        version: 1 as const,
+                        revision: 0,
+                        origin: null,
+                        originCount: 0,
+                        tail: null,
+                      },
+                      0
+                    ),
+                    () => tx.request(tx.store('meta').put(1, feedLayoutKey), () => done(undefined))
+                  )
+                )
+              );
+            })
+        );
+      }
       const run = <A>(
         store: string,
         tables: readonly (typeof TABLES)[number][],
@@ -597,7 +640,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
               tx.request(tx.store('feed').get(0), (v) => {
                 const r = feedRow(v);
                 if (
-                  !r.origin ||
+                  feedOriginLength(r) === null ||
                   !r.tail ||
                   !integer(count) ||
                   count <= r.originCount ||
@@ -614,32 +657,47 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
               })
             )
           ),
-        load: (maxRecords) =>
+        load: (maxRecords, maxBytes) =>
           attempt('LedgerFeedStore', () => {
             if (!integer(maxRecords)) throw failure('LedgerFeedStore', 'capacity');
+            if (maxBytes !== undefined && (!integer(maxBytes) || maxBytes < 1))
+              throw failure('LedgerFeedStore', 'capacity');
             return run('LedgerFeedStore', ['feed', 'records'], 'readonly', (tx, done) =>
               tx.request(tx.store('feed').get(0), (v) => {
                 const r = feedRow(v);
-                if (!r.origin || !r.tail) {
+                const originLength = feedOriginLength(r);
+                if (originLength === null || !r.tail) {
                   done(null);
                   return;
                 }
-                const origin = new Uint8Array(r.origin),
-                  tail = copyTail('LedgerFeedStore', r.tail),
-                  originCount = r.originCount;
-                if (tail.count - originCount > maxRecords)
+                if (maxBytes !== undefined && (originLength > maxBytes || r.tail.bytes > maxBytes))
                   throw failure('LedgerFeedStore', 'capacity');
-                const records: Uint8Array[] = [];
-                readSuffix(
-                  tx,
-                  origin,
-                  originCount,
-                  tail,
-                  (value) => {
-                    records.push(new Uint8Array(value));
-                  },
-                  () => done({ origin, originCount, tail, records })
-                );
+                if (r.tail.count - r.originCount > maxRecords)
+                  throw failure('LedgerFeedStore', 'capacity');
+                const tail = copyTail('LedgerFeedStore', r.tail),
+                  originCount = r.originCount;
+                const finishWithOrigin = (origin: Uint8Array) => {
+                  let totalBytes = origin.byteLength;
+                  const records: Uint8Array[] = [];
+                  readSuffix(
+                    tx,
+                    origin.length,
+                    originCount,
+                    tail,
+                    (value) => {
+                      totalBytes += value.byteLength;
+                      if (maxBytes !== undefined && totalBytes > maxBytes)
+                        throw failure('LedgerFeedStore', 'capacity');
+                      records.push(new Uint8Array(value));
+                    },
+                    () => done({ origin, originCount, tail, records })
+                  );
+                };
+                tx.request(tx.store('feed').get(1), (rawOrigin) => {
+                  if (!(rawOrigin instanceof Uint8Array) || rawOrigin.length !== originLength)
+                    throw failure('LedgerFeedStore', 'corrupt');
+                  finishWithOrigin(new Uint8Array(rawOrigin));
+                });
               })
             );
           }),
@@ -647,7 +705,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
           attempt('LedgerFeedStore', () => {
             if (
               !(input instanceof Uint8Array) ||
-              !blob(input, MAX_RETAINED_STATE_BYTES) ||
+              !blob(input, MAX_FEED_ORIGIN_BYTES) ||
               !integer(originCount, 1)
             )
               throw failure('LedgerFeedStore', 'corrupt');
@@ -658,23 +716,40 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
             return run<void>('LedgerFeedStore', ['feed', 'records'], 'readwrite', (tx, done) =>
               tx.request(tx.store('feed').get(0), (v) => {
                 const r = feedRow(v);
-                if (r.origin) throw failure('LedgerFeedStore', 'conflict');
+                if (feedOriginLength(r) !== null) throw failure('LedgerFeedStore', 'conflict');
                 tx.request(tx.store('records').count(), (count) => {
                   if (count !== 0) throw failure('LedgerFeedStore', 'corrupt');
-                  const updated = { version: 1 as const, revision: 1, origin, originCount, tail };
-                  verifiedWrite(
-                    tx,
-                    'feed',
-                    0,
-                    updated,
-                    feedRow,
-                    (a, b) =>
-                      a.revision === b.revision &&
-                      a.originCount === b.originCount &&
-                      sameBytes(a.origin, b.origin) &&
-                      sameTail(a.tail, b.tail),
-                    () => done(undefined),
-                    'LedgerFeedStore'
+                  const updated = {
+                    version: 1 as const,
+                    revision: 1,
+                    origin: null,
+                    originBytes: origin.length,
+                    originCount,
+                    tail,
+                  };
+                  tx.request(tx.store('feed').put(origin, 1), () =>
+                    tx.request(tx.store('feed').get(1), (actualOrigin) => {
+                      if (
+                        !(actualOrigin instanceof Uint8Array) ||
+                        !bytesEqual(actualOrigin, origin)
+                      )
+                        throw failure('LedgerFeedStore', 'corrupt');
+                      verifiedWrite(
+                        tx,
+                        'feed',
+                        0,
+                        updated,
+                        feedRow,
+                        (a, b) =>
+                          a.revision === b.revision &&
+                          a.originCount === b.originCount &&
+                          a.originBytes === b.originBytes &&
+                          sameBytes(a.origin, b.origin) &&
+                          sameTail(a.tail, b.tail),
+                        () => done(undefined),
+                        'LedgerFeedStore'
+                      );
+                    })
                   );
                 });
               })
@@ -698,7 +773,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
             return run<void>('LedgerFeedStore', ['feed', 'records'], 'readwrite', (tx, done) =>
               tx.request(tx.store('feed').get(0), (v) => {
                 const r = feedRow(v);
-                if (!r.origin || !sameTail(r.tail, expected))
+                if (feedOriginLength(r) === null || !sameTail(r.tail, expected))
                   throw failure('LedgerFeedStore', 'conflict');
                 const write = (i: number): void => {
                   if (i === records.length) {
@@ -716,6 +791,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
                       (a, b) =>
                         a.revision === b.revision &&
                         a.originCount === b.originCount &&
+                        a.originBytes === b.originBytes &&
                         sameBytes(a.origin, b.origin) &&
                         sameTail(a.tail, b.tail),
                       () => done(undefined),
@@ -742,7 +818,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
               tail = copyTail('LedgerFeedStore', tailInput),
               origin = new Uint8Array(input);
             if (
-              !blob(origin, MAX_RETAINED_STATE_BYTES) ||
+              !blob(origin, MAX_FEED_ORIGIN_BYTES) ||
               originCount !== tail.count ||
               tail.count < expected.count ||
               tail.bootstrap ||
@@ -753,29 +829,40 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
             return run<void>('LedgerFeedStore', ['feed', 'records'], 'readwrite', (tx, done) =>
               tx.request(tx.store('feed').get(0), (v) => {
                 const r = feedRow(v);
-                if (!r.origin || !sameTail(r.tail, expected))
+                if (feedOriginLength(r) === null || !sameTail(r.tail, expected))
                   throw failure('LedgerFeedStore', 'conflict');
                 tx.request(tx.store('records').clear(), () => {
                   const updated = {
-                    ...r,
+                    version: 1 as const,
                     revision: nextRevision('LedgerFeedStore', r.revision),
-                    origin,
+                    origin: null,
+                    originBytes: origin.length,
                     originCount,
                     tail,
                   };
-                  verifiedWrite(
-                    tx,
-                    'feed',
-                    0,
-                    updated,
-                    feedRow,
-                    (a, b) =>
-                      a.revision === b.revision &&
-                      a.originCount === b.originCount &&
-                      sameBytes(a.origin, b.origin) &&
-                      sameTail(a.tail, b.tail),
-                    () => done(undefined),
-                    'LedgerFeedStore'
+                  tx.request(tx.store('feed').put(origin, 1), () =>
+                    tx.request(tx.store('feed').get(1), (actualOrigin) => {
+                      if (
+                        !(actualOrigin instanceof Uint8Array) ||
+                        !bytesEqual(actualOrigin, origin)
+                      )
+                        throw failure('LedgerFeedStore', 'corrupt');
+                      verifiedWrite(
+                        tx,
+                        'feed',
+                        0,
+                        updated,
+                        feedRow,
+                        (a, b) =>
+                          a.revision === b.revision &&
+                          a.originCount === b.originCount &&
+                          a.originBytes === b.originBytes &&
+                          sameBytes(a.origin, b.origin) &&
+                          sameTail(a.tail, b.tail),
+                        () => done(undefined),
+                        'LedgerFeedStore'
+                      );
+                    })
                   );
                 });
               })
@@ -787,7 +874,7 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
               tail = copyTail('LedgerFeedStore', tailInput);
             if (
               !(input instanceof Uint8Array) ||
-              !blob(input, MAX_RETAINED_STATE_BYTES) ||
+              !blob(input, MAX_FEED_ORIGIN_BYTES) ||
               originCount !== expected.count ||
               tail.count !== originCount ||
               tail.bootstrap ||
@@ -800,7 +887,8 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
             return run<void>('LedgerFeedStore', ['feed', 'records'], 'readwrite', (tx, done) =>
               tx.request(tx.store('feed').get(0), (v) => {
                 const r = feedRow(v);
-                if (!r.origin || !sameTail(r.tail, expected))
+                const priorOriginLength = feedOriginLength(r);
+                if (priorOriginLength === null || !sameTail(r.tail, expected))
                   throw failure('LedgerFeedStore', 'conflict');
                 const finish = () =>
                   tx.request(tx.store('records').count(), (count) => {
@@ -808,28 +896,39 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
                     const updated = {
                       version: 1 as const,
                       revision: nextRevision('LedgerFeedStore', r.revision),
-                      origin,
+                      origin: null,
+                      originBytes: origin.length,
                       originCount,
                       tail,
                     };
-                    verifiedWrite(
-                      tx,
-                      'feed',
-                      0,
-                      updated,
-                      feedRow,
-                      (a, b) =>
-                        a.revision === b.revision &&
-                        a.originCount === b.originCount &&
-                        sameBytes(a.origin, b.origin) &&
-                        sameTail(a.tail, b.tail),
-                      () => done(undefined),
-                      'LedgerFeedStore'
+                    tx.request(tx.store('feed').put(origin, 1), () =>
+                      tx.request(tx.store('feed').get(1), (actualOrigin) => {
+                        if (
+                          !(actualOrigin instanceof Uint8Array) ||
+                          !bytesEqual(actualOrigin, origin)
+                        )
+                          throw failure('LedgerFeedStore', 'corrupt');
+                        verifiedWrite(
+                          tx,
+                          'feed',
+                          0,
+                          updated,
+                          feedRow,
+                          (a, b) =>
+                            a.revision === b.revision &&
+                            a.originCount === b.originCount &&
+                            a.originBytes === b.originBytes &&
+                            sameBytes(a.origin, b.origin) &&
+                            sameTail(a.tail, b.tail),
+                          () => done(undefined),
+                          'LedgerFeedStore'
+                        );
+                      })
                     );
                   });
                 // Validate every row before any deletion, under the same readwrite lock.
                 // A count or a numeric range alone misses fractional/extra keys and malformed rows.
-                readSuffix(tx, r.origin, r.originCount, expected, undefined, () => {
+                readSuffix(tx, priorOriginLength, r.originCount, expected, undefined, () => {
                   if (originCount === r.originCount) finish();
                   else
                     tx.request(

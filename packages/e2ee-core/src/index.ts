@@ -31,8 +31,10 @@ export {
   LedgerFeed,
   type LedgerFeedOptions,
   type LedgerFeedOrigin,
+  type CheckpointFeedOrigin,
   type SnapshotFeedOrigin,
 } from './internal/ledger/ledger-feed';
+export { joinFromAnchor, rejoinFromAnchor, type LedgerJoin } from './internal/ledger/join';
 export { LedgerSubmission, SubmissionError, type SubmissionFailure } from './internal/submission';
 
 // Epoch keys
