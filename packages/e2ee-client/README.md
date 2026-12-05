@@ -225,8 +225,20 @@ of an inline proof:
 - Account pairing request rows are `[genesis, possessionEvidence, credentialHash]`
   (formats-v1 §17.1). The approving session verifies each row against its own
   membership before signing; the approval names `approverDeviceId` and binds each
-  row's v2 admission record hash. Its `invitationDigest` stays until phase 5 retires
-  snapshot invitations.
+  row's v2 admission record hash as `[genesis, admissionRecordHash]` (formats-v1
+  §17.2). No snapshot invitation is carried: the new device installs every approved
+  workspace from its verified history. The approver reports a row only when that exact
+  record is on its verified chain and its device is still a current personal device of
+  the signer's membership. When the row's device is already admitted (an expired or
+  replaced request for the same keys), the approver verifies the row's evidence and
+  delivers the admission still in force (`originalAccountAdmission`) instead of signing
+  again; the row then names that record and its signer. Before installing anything, the
+  new device requires the first row's admission record to be signed by `approverDeviceId`,
+  and remembers that check for the exact approval while the request lives, so later
+  rounds for the remaining rows do not need the first workspace again. Before each
+  install, the record must be a current personal tag 4 admitting this request row's key
+  bundle, which must be this device's retained key bundle, into this account's membership;
+  the row's own evidence must verify for that membership.
 - A member key package is `version: 2`, one JSON object without an outer hex layer,
   carrying `join-evidence/v1` evidence (formats-v1 §18.1).
 

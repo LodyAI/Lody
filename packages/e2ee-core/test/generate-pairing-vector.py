@@ -81,8 +81,8 @@ request_digest = hashlib.sha256(request).digest()
 request_tag = hmac.new(request_key, request, hashlib.sha256).digest()
 approval_rows = sorted(
     [
-        [bytes([0x22]) * 32, bytes([0x27]) * 32, bytes([0x28]) * 32],
-        [bytes([0x11]) * 32, bytes([0x16]) * 32, bytes([0x17]) * 32],
+        [bytes([0x22]) * 32, bytes([0x27]) * 32],
+        [bytes([0x11]) * 32, bytes([0x16]) * 32],
     ],
     key=lambda row: row[0],
 )

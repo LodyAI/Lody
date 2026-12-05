@@ -1,5 +1,8 @@
 import {
   deviceByTransportKey,
+  deviceIdHex,
+  deviceIdOf,
+  hasVerifiedRecordHash,
   isEpochPublication,
   transportKeyHex,
   type DeviceIdHex
@@ -52,6 +55,7 @@ import {
   inspectContentFrame,
   exportVerifiedState,
   hashRecordBytes,
+  historicalDeviceIdentity,
   ledgerStateDigest,
   checkLedgerCommand,
   hasVerifiedTip,
@@ -103,6 +107,7 @@ import type { ScheduleDocument } from '@lody/shared'
 import { encryptedWorkspaceRoom } from '@lody/shared/workspace-streams-content'
 type E2eeWorkspaceHistoryPage = Parameters<E2eeWorkspaceRuntime['ingestLedgerRecords']>[1]
 import type { E2eeRuntimeLedgerView, E2eeRuntimeStatus } from '@lody/platform'
+import { originalAccountAdmission } from '@lody/e2ee-client/account-pairing'
 import { desktopE2eePorts, type DesktopE2eeCustody } from '../e2ee-custody.mjs'
 import type { makeDesktopE2eeBootstrap } from './e2ee-bootstrap.mjs'
 
@@ -379,6 +384,10 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
           mailbox: (signal: AbortSignal) => KeyMailbox['Service']
         ) => Effect.Effect<{ id: string; frameHex: string } | null, unknown>
         keyDeliveryTarget: (device: string) => Effect.Effect<boolean, unknown>
+        accountAdmissionInstallable: (record: Uint8Array) => Effect.Effect<boolean, unknown>
+        accountAdmissionOriginal: (row: {
+          possessionEvidence: Uint8Array
+        }) => Effect.Effect<Uint8Array | null, unknown>
         keyDeliveryEvidence: (
           recipient: string
         ) => Effect.Effect<
@@ -2047,6 +2056,45 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
               const admitted = state.devices.get(device as DeviceIdHex)
               return Boolean(admitted && state.members.has(hex(admitted.membershipId.toBytes())))
             }),
+          accountAdmissionOriginal: (row: { possessionEvidence: Uint8Array }) =>
+            Effect.gen(function* () {
+              const view = yield* verified.current()
+              const records = yield* sql(() => rows().map((item) => new Uint8Array(item.record)))
+              return yield* Effect.fromResult(
+                originalAccountAdmission({
+                  view,
+                  signer: device.ledgerSigner.deviceId,
+                  possessionEvidence: row.possessionEvidence,
+                  records
+                })
+              )
+            }),
+          accountAdmissionInstallable: (record: Uint8Array) =>
+            Effect.map(verified.current(), (view) => {
+              const decoded = decodeRecord(record)
+              if (
+                Result.isFailure(decoded) ||
+                decoded.success.body.type !== 'ordinary' ||
+                decoded.success.body.operation.type !== 'admitDevice' ||
+                decoded.success.body.operation.kind !== 'personal' ||
+                !Result.getOrElse(hasVerifiedRecordHash(view, hashRecordBytes(record)), () => false)
+              )
+                return false
+              const state = view.inspectState()
+              const target = state.devices.get(
+                deviceIdHex(deviceIdOf(decoded.success.body.operation.keyBundle))
+              )
+              const own = state.devices.get(deviceIdHex(device.ledgerSigner.deviceId))
+              const signer = historicalDeviceIdentity(view, decoded.success.body.signer)
+              return Boolean(
+                target?.kind === 'personal' &&
+                own?.kind === 'personal' &&
+                Result.isSuccess(signer) &&
+                target.membershipId.equals(own.membershipId) &&
+                target.membershipId.equals(signer.success.memberInstance) &&
+                state.members.has(hex(target.membershipId.toBytes()))
+              )
+            }),
           // Local half of delivery evidence: a code when this device cannot have sent the
           // current key to `device`, else the slot to confirm remotely outside the lock.
           keyDeliveryEvidence: (recipient: string) =>
@@ -2349,12 +2397,6 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             entry.personalPairing.signAccount(row)
           )
         ),
-      accountInvitation: (workspaceId: string, record: Uint8Array) =>
-        run(
-          Effect.flatMap(openWorkspace(workspaceId), (entry) =>
-            entry.personalPairing.accountInvitation(record)
-          )
-        ),
       resetLocalPairing: (workspaceId: string, resetId: string) =>
         withPairing(workspaceId, (pairing) => pairing.reset(resetId)),
       localPairingContext: (workspaceId: string) =>
@@ -2644,6 +2686,19 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
       /** Whether this device's verified ledger makes `device` a key distribution target. */
       keyDeliveryTarget: (workspaceId: string, device: string) =>
         run(Effect.flatMap(openWorkspace(workspaceId), (entry) => entry.keyDeliveryTarget(device))),
+      /** The admission still in force for the row's device, to deliver again instead of signing. */
+      accountAdmissionOriginal: (workspaceId: string, row: { possessionEvidence: Uint8Array }) =>
+        run(
+          Effect.flatMap(openWorkspace(workspaceId), (entry) => entry.accountAdmissionOriginal(row))
+        ),
+      /** Whether `record` is a personal admission on this device's verified chain whose
+       * device is still a current personal device of its signer's active membership. */
+      accountAdmissionInstallable: (workspaceId: string, record: Uint8Array) =>
+        run(
+          Effect.flatMap(openWorkspace(workspaceId), (entry) =>
+            entry.accountAdmissionInstallable(record)
+          )
+        ),
       /** Positive evidence only: 'delivered' when the mailbox holds an envelope for `device`
        * at the current epoch (the check KeyDistributor uses for `Observed`), else a code.
        * The status read runs after releasing the host lock. */

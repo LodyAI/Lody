@@ -243,7 +243,6 @@ export function makeIndexedDbAccountPairingStore(options: {
             ? {
                 ...value,
                 record: copy(value.record),
-                invitation: value.invitation ? copy(value.invitation) : null,
               }
             : null;
         };
@@ -253,18 +252,7 @@ export function makeIndexedDbAccountPairingStore(options: {
         tx.objectStore('admissions').add({
           ...record,
           record: copy(record.record),
-          invitation: record.invitation ? copy(record.invitation) : null,
         });
-        return () => undefined;
-      }),
-    setAdmissionInvitation: (workspaceId, signingKey, invitation) =>
-      transact(['admissions'], 'readwrite', (tx) => {
-        const store = tx.objectStore('admissions');
-        const existing = store.get([workspaceId, signingKey]);
-        existing.onsuccess = () => {
-          const row = existing.result as AccountPairingAdmissionRecord | undefined;
-          if (row && !row.invitation) store.put({ ...row, invitation: copy(invitation) });
-        };
         return () => undefined;
       }),
     deleteAdmission: (workspaceId, signingKey, requestId) =>

@@ -54,7 +54,6 @@ import type {
   E2eeMemberOffer,
   E2eeMemberRequest,
 } from '@lody/cloud-api';
-import { sha256 } from '@noble/hashes/sha2.js';
 
 const boundary = vi.hoisted(() => ({
   queued: undefined as (() => void) | undefined,
@@ -343,7 +342,6 @@ async function fixture() {
             invitations: pairingPublished.invitations.map((item) => ({
               workspaceId: item.workspaceId,
               genesisHash: item.genesisHash,
-              invitationHex: item.invitationHex,
             })),
           },
         ],
@@ -494,7 +492,7 @@ async function fixture() {
   /** The desktop approves the new phone's account-pairing request for the code it shows:
    * it checks the request tag, signs the personal `AdmitDevice`, and publishes the tagged
    * approval with a signed snapshot invitation, or none (`history`, a Member approver). */
-  const approveAccountPairing = async (pairingString: string, delivery: 'snapshot' | 'history') => {
+  const approveAccountPairing = async (pairingString: string) => {
     const submitted = pairingSubmission!;
     expect(submitted.deviceName).toBe('Lody iOS');
     const keys = Result.getOrThrow(
@@ -516,15 +514,6 @@ async function fixture() {
     pairedDevice = hex(
       Result.getOrThrow(evidenceKeyBundle(row.possessionEvidence)).transportPublicKey
     );
-    let invitationBytes = Uint8Array.of(0);
-    if (delivery === 'snapshot') {
-      const receipt = await run(
-        signLedgerSnapshot({ signer: desktop, ledger: () => Effect.succeed(current()) })
-      );
-      invitationBytes = raw(
-        encodePersonalInvitation({ ...receipt, workspaceId: offer.workspaceId, offset: position() })
-      );
-    }
     const approval = {
       requestDigest: Result.getOrThrow(pairingRequestDigest(pairing)),
       approverDeviceId: desktopLedger.deviceId,
@@ -532,7 +521,6 @@ async function fixture() {
         {
           genesis: row.genesis,
           admissionRecordHash: hashRecordBytes(record).toBytes(),
-          invitationDigest: delivery === 'snapshot' ? sha256(invitationBytes) : new Uint8Array(32),
         },
       ],
     };
@@ -545,7 +533,6 @@ async function fixture() {
           workspaceId: offer.workspaceId,
           credential: 'synthetic-desktop-credential',
           genesisHash: offer.genesisHash,
-          invitationHex: hex(invitationBytes),
         },
       ],
     };
@@ -1457,7 +1444,7 @@ async function expectUnlocked(runtime: E2eeWorkspaceRuntime, id: string) {
   }
 }
 
-it('a new phone requests account pairing for every account workspace, and a desktop approval with a snapshot unlocks it', async () => {
+it('a new phone requests account pairing for every account workspace, and a desktop approval unlocks it from verified history', async () => {
   const f = await fixture(),
     id = f.offer.workspaceId;
   const phone = f.boot(undefined, f.pairedSession);
@@ -1474,7 +1461,7 @@ it('a new phone requests account pairing for every account workspace, and a desk
   await expect(phone.runtime.accountPairingRequest!()).resolves.toMatchObject({
     status: 'waiting',
   });
-  await f.approveAccountPairing(requested.pairingString!.replaceAll('-', ''), 'snapshot');
+  await f.approveAccountPairing(requested.pairingString!.replaceAll('-', ''));
   await expect(phone.runtime.accountPairingRequest!()).resolves.toMatchObject({
     status: 'joined',
     workspaces: [{ workspaceId: id, state: 'joined' }],
@@ -1493,7 +1480,7 @@ it('a new phone pairing for one named workspace joins through a history-only app
   expect(requested.workspaces.map((workspace) => workspace.workspaceId)).toEqual([id]);
   // Only the named workspace prepares an identity; the other listed one is never touched.
   expect(f.historyReads).not.toContain('workspace-B');
-  await f.approveAccountPairing(requested.pairingString!.replaceAll('-', ''), 'history');
+  await f.approveAccountPairing(requested.pairingString!.replaceAll('-', ''));
   await expect(phone.runtime.accountPairingRequest!()).resolves.toMatchObject({
     status: 'joined',
   });
@@ -1803,7 +1790,7 @@ it('finishes a retained account request and installs its key while workspace dir
     workspace: { workspaceId: id, name: 'Team A', genesisHash: f.offer.genesisHash },
   });
   expect(f.workspaceListReads.count).toBe(1);
-  await f.approveAccountPairing(requested.pairingString!.replaceAll('-', ''), 'history');
+  await f.approveAccountPairing(requested.pairingString!.replaceAll('-', ''));
   f.workspaceListReads.count = 0;
   f.refuse('e2eeMembers:workspaces', 'directory_unavailable');
   await expect(phone.runtime.accountPairingRequest!()).resolves.toMatchObject({
