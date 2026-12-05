@@ -282,6 +282,22 @@ export type DeleteScheduleAlarmForCliInput = {
   scheduleId: string;
 };
 
+const UpsertScheduleAlarmResultSchema = z
+  .object({
+    synced: z.boolean(),
+    reason: z.string().optional(),
+  })
+  .passthrough();
+
+const DeleteScheduleAlarmResultSchema = z
+  .object({
+    deleted: z.boolean(),
+  })
+  .passthrough();
+
+export type UpsertScheduleAlarmForCliResult = z.infer<typeof UpsertScheduleAlarmResultSchema>;
+export type DeleteScheduleAlarmForCliResult = z.infer<typeof DeleteScheduleAlarmResultSchema>;
+
 const upsertScheduleAlarmForCliMutation = makeFunctionReference<
   'mutation',
   UpsertScheduleAlarmForCliInput,
@@ -296,16 +312,18 @@ const deleteScheduleAlarmForCliMutation = makeFunctionReference<
 
 export async function upsertScheduleAlarmForCliToken(
   input: UpsertScheduleAlarmForCliInput
-): Promise<void> {
+): Promise<UpsertScheduleAlarmForCliResult> {
   const client = createAuthConvexClient();
-  await client.mutation(upsertScheduleAlarmForCliMutation, input);
+  const raw = await client.mutation(upsertScheduleAlarmForCliMutation, input);
+  return UpsertScheduleAlarmResultSchema.parse(raw);
 }
 
 export async function deleteScheduleAlarmForCliToken(
   input: DeleteScheduleAlarmForCliInput
-): Promise<void> {
+): Promise<DeleteScheduleAlarmForCliResult> {
   const client = createAuthConvexClient();
-  await client.mutation(deleteScheduleAlarmForCliMutation, input);
+  const raw = await client.mutation(deleteScheduleAlarmForCliMutation, input);
+  return DeleteScheduleAlarmResultSchema.parse(raw);
 }
 
 /**

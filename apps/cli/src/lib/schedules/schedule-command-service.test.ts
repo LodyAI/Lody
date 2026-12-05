@@ -918,8 +918,8 @@ describe('proposing a change to an existing schedule', () => {
         scheduleId: 'alice-sched',
         requestId: 'cloud-pause',
       })
-    ).resolves.toMatchObject({ ok: true, scheduleId: 'alice-sched' });
-    expect((await h.repository.read('alice-sched'))?.definition.enabled).toBe(false);
+    ).rejects.toThrow('human confirmation');
+    expect((await h.repository.read('alice-sched'))?.definition.enabled).toBe(true);
 
     await expect(
       executeScheduleCommand(h.context, {
@@ -1003,7 +1003,7 @@ describe('proposing a change to an existing schedule', () => {
     capabilities = { schedules: 4, managedCloudSchedules: 1 };
     const upsertSpy = vi
       .spyOn(workspaceClient, 'upsertScheduleAlarmForCliToken')
-      .mockResolvedValue();
+      .mockResolvedValue({ synced: true });
     await expect(
       executeScheduleCommand(h.context, {
         action: 'resume',
@@ -1069,7 +1069,7 @@ describe('proposing a change to an existing schedule', () => {
       .mockResolvedValue({ allowed: true });
     const upsertSpy = vi
       .spyOn(workspaceClient, 'upsertScheduleAlarmForCliToken')
-      .mockResolvedValue();
+      .mockResolvedValue({ synced: true });
 
     await h.repository.save({
       scheduleId: 'alice-direct',
@@ -1166,10 +1166,10 @@ describe('proposing a change to an existing schedule', () => {
     vi.spyOn(workspaceClient, 'canRequestMachineForCliToken').mockResolvedValue({ allowed: true });
     const upsertSpy = vi
       .spyOn(workspaceClient, 'upsertScheduleAlarmForCliToken')
-      .mockResolvedValue();
+      .mockResolvedValue({ synced: true });
     const deleteSpy = vi
       .spyOn(workspaceClient, 'deleteScheduleAlarmForCliToken')
-      .mockResolvedValue();
+      .mockResolvedValue({ deleted: true });
 
     h.context.auth = {
       ...h.context.auth,
@@ -1322,5 +1322,212 @@ describe('proposing a change to an existing schedule', () => {
 
     expect(upsertSpy).not.toHaveBeenCalled();
     expect(deleteSpy).not.toHaveBeenCalled();
+  });
+
+  it('rejects { synced: false } before :sr write, keeps { deleted: false } idempotent, cleans up old alarm on machine change, skips replay, and rolls back on :sr write failure', async () => {
+    const h = await fixture();
+    h.targetAvailable();
+    h.context.localOnly = false;
+    const machines: Record<string, { ownerUserId: string }> = {
+      machine: { ownerUserId: 'svc_ws_workspace' },
+      'machine-b': { ownerUserId: 'svc_ws_workspace' },
+      'machine-private': { ownerUserId: 'member-alice' },
+    };
+    const originalGetDocMeta = h.context.manager.repo.getDocMeta.bind(h.context.manager.repo);
+    h.context.manager.repo.getDocMeta = async (id: string) => {
+      if (id.startsWith('machine-') && machines[id.slice('machine-'.length)]) {
+        const key = id.slice('machine-'.length);
+        return {
+          meta: {
+            id: key,
+            ownerUserId: machines[key]!.ownerUserId,
+            protocolCapabilities: { schedules: 4, managedCloudSchedules: 1 },
+          },
+        } as never;
+      }
+      if (id === 'agent-agent') {
+        return {
+          meta: {
+            id: 'agent',
+            machineId: 'machine',
+            name: 'Synthetic',
+            cliType: 'custom',
+            agentType: 'synthetic',
+          },
+        } as never;
+      }
+      return originalGetDocMeta(id);
+    };
+    const agentConfigModule = await import('../agent-config-machine-flock');
+    vi.spyOn(agentConfigModule, 'readMergedAgentConfigById').mockImplementation(
+      async (_repo, _workspaceId, targetMachineId, configId) => ({
+        config: {
+          id: configId,
+          machineId: targetMachineId,
+          name: 'Synthetic',
+          cliType: 'custom',
+          agentType: 'synthetic',
+        } as never,
+        source: 'machine-flock',
+      })
+    );
+
+    const sessionModule = await import('@/commands/session');
+    vi.spyOn(sessionModule, 'validateSessionCreateOptions').mockResolvedValue({} as never);
+    vi.spyOn(workspaceClient, 'canRequestMachineForCliToken').mockResolvedValue({ allowed: true });
+    const upsertSpy = vi
+      .spyOn(workspaceClient, 'upsertScheduleAlarmForCliToken')
+      .mockResolvedValue({ synced: true });
+    const deleteSpy = vi
+      .spyOn(workspaceClient, 'deleteScheduleAlarmForCliToken')
+      .mockResolvedValue({ deleted: true });
+
+    h.context.auth = {
+      ...h.context.auth,
+      userId: 'member-alice',
+      token: 'human-cli-token',
+      machineId: 'laptop-1',
+    };
+
+    upsertSpy.mockResolvedValueOnce({ synced: false, reason: 'machine_asleep_reject' });
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'create',
+        scheduleId: 'sync-false',
+        requestId: 'req-sync-false',
+        draft: h.draft,
+      })
+    ).rejects.toThrow('Failed to sync cloud schedule alarm');
+    expect(await h.repository.read('sync-false')).toBeNull();
+
+    await executeScheduleCommand(h.context, {
+      action: 'create',
+      scheduleId: 'move-sched',
+      requestId: 'req-move-create',
+      draft: h.draft,
+    });
+    upsertSpy.mockClear();
+    deleteSpy.mockClear();
+
+    await executeScheduleCommand(h.context, {
+      action: 'edit',
+      scheduleId: 'move-sched',
+      requestId: 'req-move-a-to-b',
+      draft: { ...h.draft, machineId: 'machine-b' },
+    });
+    expect(upsertSpy).toHaveBeenCalledTimes(1);
+    expect(upsertSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ lodyMachineId: 'machine-b', scheduleId: 'move-sched' })
+    );
+    expect(deleteSpy).toHaveBeenCalledTimes(1);
+    expect(deleteSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ lodyMachineId: 'machine', scheduleId: 'move-sched' })
+    );
+
+    upsertSpy.mockClear();
+    deleteSpy.mockClear();
+    await executeScheduleCommand(h.context, {
+      action: 'edit',
+      scheduleId: 'move-sched',
+      requestId: 'req-move-a-to-b',
+      draft: { ...h.draft, machineId: 'machine-b' },
+    });
+    expect(upsertSpy).not.toHaveBeenCalled();
+    expect(deleteSpy).not.toHaveBeenCalled();
+
+    upsertSpy.mockClear();
+    deleteSpy.mockClear();
+    await executeScheduleCommand(h.context, {
+      action: 'pause',
+      scheduleId: 'move-sched',
+      requestId: 'req-pause-once',
+    });
+    expect(upsertSpy).toHaveBeenCalledTimes(1);
+    await executeScheduleCommand(h.context, {
+      action: 'pause',
+      scheduleId: 'move-sched',
+      requestId: 'req-pause-once',
+    });
+    expect(upsertSpy).toHaveBeenCalledTimes(1);
+
+    upsertSpy.mockClear();
+    deleteSpy.mockClear();
+    await executeScheduleCommand(h.context, {
+      action: 'edit',
+      scheduleId: 'move-sched',
+      requestId: 'req-move-b-to-private',
+      draft: { ...h.draft, machineId: 'machine-private' },
+    });
+    expect(upsertSpy).not.toHaveBeenCalled();
+    expect(deleteSpy).toHaveBeenCalledTimes(1);
+    expect(deleteSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ lodyMachineId: 'machine-b', scheduleId: 'move-sched' })
+    );
+
+    await executeScheduleCommand(h.context, {
+      action: 'create',
+      scheduleId: 'rollback-sched',
+      requestId: 'req-rb-create',
+      draft: h.draft,
+    });
+    upsertSpy.mockClear();
+    deleteSpy.mockClear();
+
+    const originalOpenPersistedDoc = h.context.manager.repo.openPersistedDoc.bind(
+      h.context.manager.repo
+    );
+    let openCount = 0;
+    h.context.manager.repo.openPersistedDoc = async (docId: string) => {
+      openCount += 1;
+      if (docId === 'schedule-rollback-sched' && openCount >= 3) {
+        throw new Error('loro write failure');
+      }
+      return originalOpenPersistedDoc(docId);
+    };
+
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'edit',
+        scheduleId: 'rollback-sched',
+        requestId: 'req-rb-move',
+        draft: { ...h.draft, machineId: 'machine-b' },
+      })
+    ).rejects.toThrow('loro write failure');
+    expect(deleteSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ lodyMachineId: 'machine', scheduleId: 'rollback-sched' })
+    );
+    expect(deleteSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ lodyMachineId: 'machine-b', scheduleId: 'rollback-sched' })
+    );
+    expect(upsertSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ lodyMachineId: 'machine-b', scheduleId: 'rollback-sched' })
+    );
+    expect(upsertSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ lodyMachineId: 'machine', scheduleId: 'rollback-sched' })
+    );
+
+    openCount = 0;
+    upsertSpy.mockClear();
+    deleteSpy.mockClear();
+    await expect(
+      executeScheduleCommand(h.context, {
+        action: 'pause',
+        scheduleId: 'rollback-sched',
+        requestId: 'req-rb-pause',
+      })
+    ).rejects.toThrow('loro write failure');
+    expect(upsertSpy).toHaveBeenNthCalledWith(1, expect.objectContaining({ enabled: false }));
+    expect(upsertSpy).toHaveBeenNthCalledWith(2, expect.objectContaining({ enabled: true }));
+
+    h.context.manager.repo.openPersistedDoc = originalOpenPersistedDoc;
+    upsertSpy.mockClear();
+    deleteSpy.mockClear();
+    deleteSpy.mockResolvedValueOnce({ deleted: false });
+    await executeScheduleCommand(h.context, {
+      action: 'delete',
+      scheduleId: 'rollback-sched',
+    });
+    expect(deleteSpy).toHaveBeenCalledTimes(1);
+    expect((await h.repository.list()).some((r) => r.scheduleId === 'rollback-sched')).toBe(false);
   });
 });
