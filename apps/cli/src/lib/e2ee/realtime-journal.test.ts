@@ -1667,7 +1667,6 @@ describe('host-only E2EE realtime journal', () => {
       expect(conflictB.status).toBe('pending');
       expect(journal.hasPendingOwnerForkConflict(scope)).toBe(true);
 
-      // Journal reset must preserve pending owner conflicts in .control.sqlite.
       journal.reset();
       const reopened = new RealtimeJournal(filename, () => now);
       expect(reopened.hasPendingOwnerForkConflict(scope)).toBe(true);
@@ -1675,7 +1674,6 @@ describe('host-only E2EE realtime journal', () => {
         reopened.listForkConflicts(scope, { status: 'pending', ownerOnly: true })
       ).toHaveLength(2);
 
-      // Resolving A clears ONLY A; B keeps the workspace halted.
       const resA = reopened.resolveForkConflict({
         ...scope,
         conflictSignerDeviceId: signerA,
@@ -1687,7 +1685,6 @@ describe('host-only E2EE realtime journal', () => {
       expect(resA).toEqual({ outcome: 'resolved', pendingOwnerConflicts: 1 });
       expect(reopened.hasPendingOwnerForkConflict(scope)).toBe(true);
 
-      // Redelivering A's resolution is idempotent and never clears B.
       const redeliverA = reopened.resolveForkConflict({
         ...scope,
         conflictSignerDeviceId: signerA,
@@ -1699,7 +1696,6 @@ describe('host-only E2EE realtime journal', () => {
       expect(redeliverA).toEqual({ outcome: 'already-resolved', pendingOwnerConflicts: 1 });
       expect(reopened.hasPendingOwnerForkConflict(scope)).toBe(true);
 
-      // Re-observing conflict A after resolution never re-opens it to pending.
       const reobservedA = reopened.recordForkConflict({
         ...scope,
         conflictSignerDeviceId: signerA,
@@ -1711,7 +1707,6 @@ describe('host-only E2EE realtime journal', () => {
       });
       expect(reobservedA.status).toBe('resolved');
 
-      // Resolving B clears the last pending owner conflict and resumes execution.
       const resB = reopened.resolveForkConflict({
         ...scope,
         conflictSignerDeviceId: signerA,

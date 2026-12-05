@@ -644,11 +644,6 @@ export class RealtimeJournal {
     };
   }
 
-  /**
-   * Durably record a verified ledger fork-claim conflict in the control store (survives
-   * journal resets). Idempotent on the full conflict tuple; a previously resolved
-   * conflict is never re-opened to pending (formats-v1 §15.1).
-   */
   recordForkConflict(input: ForkConflictInput): ForkConflictRecord {
     const parsed = forkConflictInputSchema.parse(input);
     const key = [
@@ -687,7 +682,6 @@ export class RealtimeJournal {
     });
   }
 
-  /** Whether any owner-membership fork conflict is currently pending for this workspace. */
   hasPendingOwnerForkConflict(scope: {
     readonly workspaceId: string;
     readonly genesis: string;
@@ -705,7 +699,6 @@ export class RealtimeJournal {
     );
   }
 
-  /** List recorded fork conflicts for this workspace, optionally filtered by status or owner scope. */
   listForkConflicts(
     scope: { readonly workspaceId: string; readonly genesis: string },
     filter?: { readonly status?: 'pending' | 'resolved'; readonly ownerOnly?: boolean }
@@ -729,10 +722,6 @@ export class RealtimeJournal {
     });
   }
 
-  /**
-   * Clear one exact pending owner-membership fork conflict matched by its full tuple.
-   * Redelivery of an already-resolved tuple is idempotent and never clears any other conflict.
-   */
   resolveForkConflict(input: ForkConflictKey & { readonly resolution: Uint8Array }): {
     readonly outcome: 'resolved' | 'already-resolved' | 'not-found';
     readonly pendingOwnerConflicts: number;

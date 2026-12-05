@@ -744,11 +744,6 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
       ),
     executionGeneration: () => executionGeneration,
     executionAuthoritySignal: () => executionAuthority.signal,
-    /**
-     * Re-verify that `expectedHash` is the genuine record hash at `position` by walking
-     * the `previousHash` chain backward from `view.head` over persisted records
-     * (formats-v1 §8.2), never trusting restored `hashes[i]` bytes alone before halting.
-     */
     verifyHistoricalRecordHash: (position: number, expectedHash: Bytes.RecordHash) =>
       serial.withPermit(
         Effect.gen(function* () {

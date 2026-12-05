@@ -455,12 +455,6 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
         Cause.hasInterrupts(cause) ? Effect.interrupt : Effect.succeed(denied('unavailable'))
       )
     );
-    /**
-     * Classify a signed execution intent's `(ledgerPosition, ledgerHead)` claim against
-     * this machine's verified chain. When behind or conflicting, catches up once and
-     * rechecks before recording conflict evidence. Only conflicts involving a device of
-     * the machine owner's own membership halt new inputs (formats-v1 §8.2, §15.1).
-     */
     const checkLedgerClaim = Effect.fnUntraced(function* (input: {
       readonly signerDeviceId: Bytes.DeviceId;
       readonly ledgerPosition: number;
@@ -472,7 +466,6 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
         classifyLedgerClaim(view, input.ledgerPosition, input.ledgerHead)
       );
       if (classified.status === 'match') return { status: 'match' };
-      // Catch up once before concluding either behind or conflict.
       yield* refreshOnce;
       view = yield* options.runtime.executionLedger();
       classified = yield* Effect.fromResult(
@@ -483,8 +476,6 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
         return { status: 'unknown', reason: classified.reason };
       }
       const localHead = classified.localHead;
-      // formats-v1 §8.2: never halt on a historical hashes[i] without re-verifying
-      // the previousHash chain backward from head over persisted records.
       if (input.ledgerPosition < view.length - 1 && options.runtime.verifyHistoricalRecordHash) {
         const verifiedHistory = yield* options.runtime
           .verifyHistoricalRecordHash(input.ledgerPosition, localHead)
@@ -533,12 +524,6 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
       return { status: 'conflict', ownerMembership, halted };
     });
 
-    /**
-     * Verify and apply a `ForkClaimResolutionV1` envelope (formats-v1 §15.1).
-     * Accepted even while halted; verifies ledger freshness, exact target machine,
-     * active `kind = 0` personal device of the machine owner's membership, and P-384
-     * signature, then clears only the exact matching pending conflict tuple.
-     */
     const applyForkClaimResolution = Effect.fnUntraced(function* (
       envelopeBytes: Uint8Array
     ): Effect.fn.Return<ForkClaimResolutionOutcome, unknown> {

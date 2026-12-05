@@ -1136,19 +1136,16 @@ describe('ForkClaimResolutionV1 and classifyLedgerClaim (formats-v1 §8.2, §15.
     expect(verified.workspaceId).toBe('ws_fork_resolution_1');
     expect(verified.conflictPosition).toBe(7);
 
-    // Wrong signing public key fails verification.
     expect(
       Result.isFailure(verifyForkClaimResolution(envelope, other.bundle.signingPublicKey))
     ).toBe(true);
 
-    // Flipping any byte in the signature fails verification.
     const badSig = new Uint8Array(envelope);
     badSig[badSig.length - 1] ^= 0x01;
     expect(
       Result.isFailure(verifyForkClaimResolution(badSig, resolver.bundle.signingPublicKey))
     ).toBe(true);
 
-    // Replacing bodyBytes with an altered conflictPosition fails verification.
     const alteredBody = ok(
       encodeForkClaimResolutionBody({
         workspaceId: 'ws_fork_resolution_1',
@@ -1169,7 +1166,6 @@ describe('ForkClaimResolutionV1 and classifyLedgerClaim (formats-v1 §8.2, §15.
       )
     ).toBe(true);
 
-    // Reject empty or >128 byte workspaceId and invalid UTF-8 in decoded body.
     expect(
       Result.isFailure(
         encodeForkClaimResolutionBody({

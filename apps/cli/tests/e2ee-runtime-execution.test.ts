@@ -3878,7 +3878,6 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
             },
           }).pipe(Effect.provideService(Clock.Clock, clock));
 
-          // Admit a non-owner member so we can test non-owner vs owner-membership conflicts.
           const memberCustody = yield* makeNodeE2eeCustody({
             directory: join(directory, 'member'),
             wrapper,
@@ -3910,11 +3909,9 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
               head: hashRecordBytes(admitMemberRecord),
             })
           );
-          // Backend now serves the new record, while runtime hasn't ingested it yet (behind).
           const headAtNext = hashRecordBytes(admitMemberRecord);
           io.respond = async () => page(fixture.records, nextPosition);
 
-          // 1. Behind claim catches up once and matches.
           expect(
             yield* auth.checkLedgerClaim({
               signerDeviceId: Result.getOrThrow(Bytes.deviceId(fixture.owner.deviceId)),
@@ -3924,10 +3921,8 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
             })
           ).toEqual({ status: 'match' });
 
-          // Subsequent refreshes serve current head.
           io.respond = async () => page(fixture.records, fixture.records.length);
 
-          // Verify §8.2 backward previousHash chain verification over persisted records.
           expect(
             yield* runtime.verifyHistoricalRecordHash(0, hashRecordBytes(fixture.records[0]!))
           ).toBe(true);
@@ -3938,7 +3933,6 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
             )
           ).toBe(false);
 
-          // 2. Non-owner member conflict refuses input and records evidence, but does NOT halt.
           const fakeHeadMember = Result.getOrThrow(Bytes.recordHash(new Uint8Array(32).fill(0xb1)));
           expect(
             yield* auth.checkLedgerClaim({
@@ -3955,7 +3949,6 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
           );
           expect(ownerGrantBeforeHalt._tag).toBe('Authorized');
 
-          // 3. Two owner-membership conflicts (A at pos 0, B at pos nextPosition) halt execution.
           const fakeHeadA = Result.getOrThrow(Bytes.recordHash(new Uint8Array(32).fill(0xc1)));
           const fakeHeadB = Result.getOrThrow(Bytes.recordHash(new Uint8Array(32).fill(0xc2)));
           const ownerDeviceId = Result.getOrThrow(Bytes.deviceId(fixture.owner.deviceId));
@@ -3970,7 +3963,6 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
             })
           ).toEqual({ status: 'conflict', ownerMembership: true, halted: true });
           expect(haltCallbacks).toBe(1);
-          // Existing grant's isCurrent() fence immediately flips to false.
           if (ownerGrantBeforeHalt._tag === 'Authorized') {
             expect(ownerGrantBeforeHalt.isCurrent?.()).toBe(false);
           }
@@ -3984,12 +3976,10 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
             })
           ).toEqual({ status: 'conflict', ownerMembership: true, halted: true });
 
-          // Subsequent valid owner inputs are refused with e2ee_fork_halted.
           expect(
             yield* auth.authorizeExecution('workspace', hex(fixture.owner.publicKey.toBytes()))
           ).toEqual({ _tag: 'Denied', reason: 'e2ee_fork_halted' });
 
-          // 4. Reject unauthorized or mismatched resolutions.
           const wrongSignerEnv = yield* signForkClaimResolution({
             workspaceId: 'workspace',
             genesis: fixture.genesis,
@@ -4038,7 +4028,6 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
             reason: 'target-mismatch',
           });
 
-          // Valid resolution for A while offline is rejected (freshness required).
           const resolveA = yield* signForkClaimResolution({
             workspaceId: 'workspace',
             genesis: fixture.genesis,
@@ -4057,7 +4046,6 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
           });
           io.offline = false;
 
-          // 5. Resolving A clears ONLY A; machine stays halted because B is still pending.
           expect(yield* auth.applyForkClaimResolution(resolveA)).toEqual({
             _tag: 'Applied',
             outcome: 'resolved',
@@ -4068,7 +4056,6 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
             yield* auth.authorizeExecution('workspace', hex(fixture.owner.publicKey.toBytes()))
           ).toEqual({ _tag: 'Denied', reason: 'e2ee_fork_halted' });
 
-          // Redelivering A is idempotent and does NOT clear B.
           expect(yield* auth.applyForkClaimResolution(resolveA)).toEqual({
             _tag: 'Applied',
             outcome: 'already-resolved',
@@ -4076,7 +4063,6 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
             resumed: false,
           });
 
-          // 6. Resolving B clears the last pending owner conflict and resumes execution.
           const resolveB = yield* signForkClaimResolution({
             workspaceId: 'workspace',
             genesis: fixture.genesis,
@@ -4099,7 +4085,6 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
               ._tag
           ).toBe('Authorized');
 
-          // 7. Re-observing resolved conflict A refuses the input permanently without re-halting.
           expect(
             yield* auth.checkLedgerClaim({
               signerDeviceId: ownerDeviceId,
