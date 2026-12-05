@@ -21,7 +21,7 @@ OSS desktop verification cover the changed boundaries, not every native platform
 
 This extends the [five-tier interaction](2026-09-19-conversation-font-size-tiers.md)
 and replaces the independent output formulas from the
-[conversation scale](2026-09-14-conversation-font-size-scale.md).
+conversation scale.
 Current intent is in [Interface typography](../../../../specs/interface-typography.md)
 (draft, not human-approved).
 

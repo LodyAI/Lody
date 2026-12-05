@@ -37,7 +37,7 @@ submitted. Its results stay queued for the next human input, and the Session sho
 one notice saying how many wait.
 
 The experimental Review agent automation is retired. It no longer runs outside
-this delegation chain; see [Review agent retirement](review-agent-retirement.md).
+this delegation chain; see [Review agent retirement](../.agents/notes/implemented/simplification/2026-10-10-remove-review-agent.md).
 
 ## Replying to the current task sender
 

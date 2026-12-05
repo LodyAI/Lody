@@ -503,6 +503,24 @@ export function encodeRetainedState(
   return Result.gen(function* () {
     const origin = s.verification === 'endorsed-snapshot' ? s.origin : undefined;
     if (s.verification === 'endorsed-snapshot' && !origin) return yield* fail('canonical');
+    if (budget !== undefined) {
+      if (!Number.isSafeInteger(budget) || budget < 0) return yield* fail('oversize');
+      let lowerBound =
+        64 +
+        s.hashes.length * 32 +
+        HashMap.size(s.membershipUsers) * 65 +
+        HashMap.size(s.deviceHistory) * 265 +
+        HashSet.size(s.closedJoins) * 64 +
+        HashMap.size(s.historyPackets) * 32 +
+        HashMap.size(s.cloudMachines) * 193;
+      if (lowerBound > budget) return yield* fail('oversize');
+      if (s.epochPublications) {
+        for (const [, record] of s.epochPublications) {
+          lowerBound += 6 + record.length;
+          if (lowerBound > budget) return yield* fail('oversize');
+        }
+      }
+    }
     const bytes = yield* encodeRetainedStateV7(
       {
         tables: yield* tablesOf(s),

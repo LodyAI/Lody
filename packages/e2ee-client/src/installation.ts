@@ -224,9 +224,8 @@ const signRequest = Effect.fnUntraced(function* (
   const bound = yield* signDeviceCredentialBinding({
     genesis,
     pairingSessionId: fromHex(offer.pairingSessionId),
-    signingPublicKey: device.publicKey,
     credentialHash,
-    signer: device,
+    signer: ledgerSigner,
   });
   return toHex(
     encode({
@@ -236,7 +235,7 @@ const signRequest = Effect.fnUntraced(function* (
       encryptionPublicKey: toHex(device.enc.toBytes()),
       credentialHash: toHex(credentialHash),
       possessionEvidence: toHex(proof.evidence),
-      bindingSignature: toHex(bound.toBytes()),
+      bindingSignature: toHex(bound),
       protection,
     })
   );

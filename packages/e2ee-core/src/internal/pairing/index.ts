@@ -190,15 +190,13 @@ export interface PairingRequest {
   readonly rows: readonly PairingRequestRow[];
 }
 /**
- * One approved workspace: the v2 record hash of the tag 4 admission the
- * approver appended, and the digest of the snapshot invitation it published
- * (a fixed placeholder when the device joins from history). The invitation
- * digest stays until snapshot invitations are retired in phase 5.
+ * One approved workspace (formats-v1 §17.2): its genesis and the record hash of the
+ * tag 4 admission the approver appended. The new device joins from that workspace's
+ * verified history; no snapshot invitation is carried.
  */
 export interface PairingApprovalRow {
   readonly genesis: Uint8Array;
   readonly admissionRecordHash: Uint8Array;
-  readonly invitationDigest: Uint8Array;
 }
 /**
  * What an approver's tag binds for the new device. `approverDeviceId` is the
@@ -286,12 +284,7 @@ export function encodePairingApproval(
     rows.length > MAX_ROWS ||
     !isBytes(approval.requestDigest, 32) ||
     !isBytes(approval.approverDeviceId, 32) ||
-    rows.some(
-      (row) =>
-        !isBytes(row.genesis, 32) ||
-        !isBytes(row.admissionRecordHash, 32) ||
-        !isBytes(row.invitationDigest, 32)
-    )
+    rows.some((row) => !isBytes(row.genesis, 32) || !isBytes(row.admissionRecordHash, 32))
   )
     return fail('invalid-input');
   return Result.succeed(
@@ -299,7 +292,7 @@ export function encodePairingApproval(
       APPROVAL_DOMAIN,
       approval.requestDigest,
       approval.approverDeviceId,
-      rows.map((row) => [row.genesis, row.admissionRecordHash, row.invitationDigest]),
+      rows.map((row) => [row.genesis, row.admissionRecordHash]),
     ])
   );
 }
@@ -368,9 +361,9 @@ export const decodePairingApproval = (bytes: Uint8Array) =>
         requestDigest,
         approverDeviceId,
         rows: (rows as unknown[]).map((row) => {
-          if (!Array.isArray(row) || row.length !== 3) throw new Error('row');
-          const [genesis, admissionRecordHash, invitationDigest] = row;
-          return { genesis, admissionRecordHash, invitationDigest };
+          if (!Array.isArray(row) || row.length !== 2) throw new Error('row');
+          const [genesis, admissionRecordHash] = row;
+          return { genesis, admissionRecordHash };
         }),
       };
     },

@@ -157,7 +157,7 @@ const pinRow = (value: unknown) =>
     return r;
   });
 const feedOriginLength = (r: typeof Feed.Type): number | null =>
-  r.origin !== null ? r.origin.length : r.originBytes !== undefined ? r.originBytes : null;
+  r.originBytes !== undefined ? r.originBytes : null;
 const feedRow = (value: unknown) =>
   parse('LedgerFeedStore', () => {
     const r = decodeFeed(value);
@@ -165,7 +165,7 @@ const feedRow = (value: unknown) =>
     if (
       !integer(r.revision) ||
       !integer(r.originCount) ||
-      (r.origin !== null && r.originBytes !== undefined) ||
+      r.origin !== null ||
       (originLength === null) !== (r.tail === null) ||
       (originLength === null) !== (r.revision === 0)
     )
@@ -174,9 +174,8 @@ const feedRow = (value: unknown) =>
       if (r.originCount !== 0) throw failure('LedgerFeedStore', 'corrupt');
     } else {
       if (
-        (r.origin !== null && !blob(r.origin, MAX_FEED_ORIGIN_BYTES)) ||
-        (r.originBytes !== undefined &&
-          (!integer(r.originBytes, 1) || r.originBytes > MAX_FEED_ORIGIN_BYTES)) ||
+        !integer(originLength, 1) ||
+        originLength > MAX_FEED_ORIGIN_BYTES ||
         !integer(r.originCount, 1) ||
         !r.tail ||
         r.tail.count < r.originCount ||
@@ -345,9 +344,46 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
           )
             throw failure('IndexedDbClientStores', 'corrupt');
         });
-      yield* db.run('IndexedDbClientStores', [], 'readonly', checkBinding, (_tx, done) =>
-        done(undefined)
+      const feedLayoutKey = 'feed-origin-external-v1';
+      const hasExternalFeedLayout = yield* db.run<boolean>(
+        'IndexedDbClientStores',
+        ['meta'],
+        'readonly',
+        checkBinding,
+        (tx, done) => tx.request(tx.store('meta').get(feedLayoutKey), (v) => done(v === 1))
       );
+      if (!hasExternalFeedLayout) {
+        yield* db.run<void>(
+          'IndexedDbClientStores',
+          ['meta', 'feed', 'records'],
+          'readwrite',
+          checkBinding,
+          (tx, done) =>
+            tx.request(tx.store('meta').get(feedLayoutKey), (current) => {
+              if (current === 1) {
+                done(undefined);
+                return;
+              }
+              tx.request(tx.store('feed').clear(), () =>
+                tx.request(tx.store('records').clear(), () =>
+                  tx.request(
+                    tx.store('feed').put(
+                      {
+                        version: 1 as const,
+                        revision: 0,
+                        origin: null,
+                        originCount: 0,
+                        tail: null,
+                      },
+                      0
+                    ),
+                    () => tx.request(tx.store('meta').put(1, feedLayoutKey), () => done(undefined))
+                  )
+                )
+              );
+            })
+        );
+      }
       const run = <A>(
         store: string,
         tables: readonly (typeof TABLES)[number][],
@@ -657,10 +693,6 @@ export const indexedDbClientStores = (options: IndexedDbStoreOptions) => {
                     () => done({ origin, originCount, tail, records })
                   );
                 };
-                if (r.origin !== null) {
-                  finishWithOrigin(new Uint8Array(r.origin));
-                  return;
-                }
                 tx.request(tx.store('feed').get(1), (rawOrigin) => {
                   if (!(rawOrigin instanceof Uint8Array) || rawOrigin.length !== originLength)
                     throw failure('LedgerFeedStore', 'corrupt');

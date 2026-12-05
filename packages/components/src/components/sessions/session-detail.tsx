@@ -4683,7 +4683,6 @@ const SessionDetail = ({
         semanticRouterRef.current?.activate('side-panel');
       }
       captureSessionDetailEvent('session/viewer_tab_selected', {
-        viewer_tab_id: tabId,
         viewer_tab_type: getViewerTabAnalyticsType(tabId),
       });
     },
@@ -5021,7 +5020,6 @@ const SessionDetail = ({
           setIsSidebarOpen(false);
         }
         captureSessionDetailEvent('session/viewer_tab_closed', {
-          viewer_tab_id: tabId,
           viewer_tab_type: getViewerTabAnalyticsType(tabId),
           remaining_viewer_tab_count: Math.max(0, viewerTabs.length - 1),
         });

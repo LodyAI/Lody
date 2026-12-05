@@ -48,4 +48,4 @@ A message sent to a working conversation with attachments first appeared in the 
 - Handoff is a remount at the same position, not DOM reuse. The real row's thumbnail loads from the uploaded image and may briefly show its placeholder.
 - Only admission through the queue route sets `record.queue`. A guide send that falls back to a follow-up queue entry keeps its in-stream row until it is committed.
 
-Related: [Sidebar send status](2026-09-28-sidebar-send-status.md), [Daemon-owned guide outcome](../bug-fix/2026-09-28-daemon-owned-guide-outcome.md), [Deferred attachment send](../architecture/2026-09-14-deferred-attachment-send.md).
+Related: [Sidebar send status](2026-09-28-sidebar-send-status.md), Daemon-owned guide outcome, [Deferred attachment send](../architecture/2026-09-14-deferred-attachment-send.md).

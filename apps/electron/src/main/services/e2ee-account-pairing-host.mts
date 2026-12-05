@@ -101,15 +101,22 @@ export interface AccountPairingOwner {
       workspaceId: string,
       row: { possessionEvidence: Uint8Array }
     ): Effect.Effect<{ requestId: string; record: Uint8Array; evidence: Uint8Array }, unknown>
-    accountInvitation(
-      workspaceId: string,
-      record: Uint8Array
-    ): Effect.Effect<Uint8Array | null, unknown>
     ingestLedgerRecords(
       workspaceId: string,
       page: E2eeWorkspaceHistoryPage
     ): Effect.Effect<unknown, unknown>
     ledgerView(workspaceId: string): Effect.Effect<{ recordsHex: readonly string[] }, unknown>
+    /** The admission still in force for the row's device, delivered again instead of signed. */
+    accountAdmissionOriginal(
+      workspaceId: string,
+      row: { possessionEvidence: Uint8Array }
+    ): Effect.Effect<Uint8Array | null, unknown>
+    /** Whether a personal admission is on the verified chain and its device is still a
+     * current personal device of the signer's membership. */
+    accountAdmissionInstallable(
+      workspaceId: string,
+      record: Uint8Array
+    ): Effect.Effect<boolean, unknown>
     open(workspaceId: string): Effect.Effect<unknown, unknown>
     beginCloseWorkspace?(workspaceId: string): Effect.Effect<Effect.Effect<void, unknown>, unknown>
     closeWorkspace(workspaceId: string): Effect.Effect<unknown, unknown>
@@ -278,8 +285,10 @@ export function makeDesktopAccountPairingWorkspaces(
     } while (cursor)
   })
 
-  /** Where an original stands in the verified ledger: in it, displaced by another
-   * record at the same position, or not yet decided. */
+  /** Where an original stands in the verified ledger: in it with its device still a current
+   * personal device of the signer's membership, displaced by another record at the same
+   * position or left behind by a later revocation, or not yet decided. An approval names
+   * only a `committed` record, so the new device can always install it. */
   const disposition = Effect.fnUntraced(function* (workspaceId: string, record: Uint8Array) {
     const ledger = yield* owner(workspaceId, (current) => current.host.ledgerView(workspaceId))
     const original = decodeRecord(record)
@@ -288,7 +297,12 @@ export function makeDesktopAccountPairingWorkspaces(
     const previous = hex(original.success.body.previousHash.toBytes())
     let displaced = false
     for (const recordHex of ledger.recordsHex) {
-      if (recordHex === hex(record)) return 'committed' as const
+      if (recordHex === hex(record))
+        return (yield* owner(workspaceId, (current) =>
+          current.host.accountAdmissionInstallable(workspaceId, record)
+        ))
+          ? ('committed' as const)
+          : ('lost' as const)
       const other = decodeRecord(raw(recordHex))
       if (
         Result.isSuccess(other) &&
@@ -432,6 +446,8 @@ export function makeDesktopAccountPairingWorkspaces(
             current.host.signAccountAdmission(workspaceId, row)
           )
         }),
+      original: (row) =>
+        owner(workspaceId, (current) => current.host.accountAdmissionOriginal(workspaceId, row)),
       append: (requestId, record, credentialHash, evidence) =>
         Effect.gen(function* () {
           const appended = yield* Effect.result(
@@ -455,8 +471,6 @@ export function makeDesktopAccountPairingWorkspaces(
           if (Result.isFailure(appended)) return yield* Effect.fail(appended.failure)
           return yield* Effect.fail(fail('append_unconfirmed'))
         }),
-      invitation: (record) =>
-        owner(workspaceId, (current) => current.host.accountInvitation(workspaceId, record)),
       access: () =>
         owner(workspaceId, (current) =>
           Effect.map(current.bootstrap.deviceCredential(workspaceId), (credential) => ({
@@ -572,13 +586,7 @@ export function makeDesktopAccountPairingWorkspaces(
           owner(workspaceId, (current) => current.bootstrap.pendingPersonalJoin(workspaceId)),
           (pending) => (pending ? { pairingSessionId: pending.offer.pairingSessionId } : null)
         ),
-      acceptAccountInvitation: (accepted) =>
-        Effect.asVoid(
-          install(accepted, (current) =>
-            current.bootstrap.acceptPersonalJoin(workspaceId, accepted.invitationHex)
-          )
-        ),
-      // A Member approver sends no invitation: install from the verified full history.
+      // Every v2 approval installs from verified history (formats-v1 §17.2).
       acceptAccountHistory: (accepted) =>
         accepted.endorser
           ? Effect.asVoid(

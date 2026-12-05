@@ -1519,14 +1519,9 @@ export class SessionExecutionService {
   // this is pure per-session serialization, matching the old hand-rolled lock.
   private readonly steerMutationQueue = new ConcurrentQueue<SessionId>(Number.POSITIVE_INFINITY);
   private readonly steerStatusQueue = new ConcurrentQueue<SessionId>(Number.POSITIVE_INFINITY);
-  // Analytics-only state (spec §5b). Tracks per-turn timing + the last status
-  // we reported so status_changed can carry from→to + dwell time. Never read by
-  // product logic; kept here so capture stays side-effect-only.
+  // Analytics-only per-turn timing (spec §5b). Never read by product logic;
+  // kept here so capture stays side-effect-only.
   private readonly turnAnalyticsBySession = new Map<SessionId, TurnAnalyticsState>();
-  private readonly lastStatusBySession = new Map<
-    SessionId,
-    { status: string; stage?: string; atMs: number }
-  >();
   // Dedupes concurrent ACP capability refreshes for the same config and launch
   // inputs. Refreshes spawn
   // a fresh CLI subprocess and wait a few seconds; running it twice in parallel
@@ -1782,7 +1777,6 @@ export class SessionExecutionService {
       // Do not pass detail and do not call this per token or chunk.
       this.deps.setSessionActivePresencePhase(sessionId, 'finalizing');
       await sessionDoc.setStatus(SessionStatusFactory.idle());
-      this.captureStatusChanged(sessionId, 'idle', undefined, triggerReason);
     } catch (error) {
       this.deps.logger.warn(
         `[${sessionId}] Failed to mark prompt idle: ${formatErrorMessage(error)}`
@@ -1831,38 +1825,6 @@ export class SessionExecutionService {
       ...(extra?.cliType ? { cli_type: extra.cliType } : {}),
       ...(extra?.agentType ? { agent_type: extra.agentType } : {}),
     };
-  }
-
-  /**
-   * session/status_changed (spec §5b, P0). Reports from→to with dwell time in
-   * the previous state. Deduped: identical consecutive (status, stage) pairs are
-   * dropped so high-frequency activity sub-states do not spam events.
-   */
-  private captureStatusChanged(
-    sessionId: SessionId,
-    toStatus: string,
-    toStage: string | undefined,
-    triggerReason: string
-  ): void {
-    const previous = this.lastStatusBySession.get(sessionId);
-    if (previous && previous.status === toStatus && previous.stage === toStage) {
-      return;
-    }
-    const nowMs = getServerNow();
-    captureCli(
-      'session/status_changed',
-      {
-        ...this.baseSessionAnalyticsProps(sessionId),
-        ...(previous ? { from_status: previous.status } : {}),
-        to_status: toStatus,
-        ...(toStage ? { to_stage: toStage } : {}),
-        trigger_reason: triggerReason,
-        transition_at_ms: nowMs,
-        ...(previous ? { duration_in_previous_state_ms: nowMs - previous.atMs } : {}),
-      },
-      { tier: 'A' }
-    );
-    this.lastStatusBySession.set(sessionId, { status: toStatus, stage: toStage, atMs: nowMs });
   }
 
   /** session/turn_started (spec §5b, P0). */
@@ -4368,7 +4330,6 @@ export class SessionExecutionService {
       await this.markTurnFailed(options.sessionId, options.sessionDoc, options.userTurnId);
     }
     await options.sessionDoc.setStatus(SessionStatusFactory.idle());
-    this.captureStatusChanged(options.sessionId, 'idle', undefined, 'turn_failed');
   }
 
   /**
@@ -7675,7 +7636,6 @@ export class SessionExecutionService {
       yield* self.tryPromise(() =>
         sessionDoc.setStatus(SessionStatusFactory.initializing('resuming'))
       );
-      self.captureStatusChanged(sessionId, 'initializing', 'resuming', 'session_restore');
       self.deps.logger.debug(
         `[${sessionId}] Resuming status published; preparing session restore (plan=${restorePlan.kind} resumeSource=${restoreSource} targetId=${restoreTargetId})`
       );
@@ -8170,7 +8130,6 @@ export class SessionExecutionService {
               const restoredSession = yield* restoreRetiredSession();
               self.deps.setSessionActivePresencePhase(sessionId, 'thinking');
               yield* self.tryPromise(() => sessionDoc.setStatus(SessionStatusFactory.running()));
-              self.captureStatusChanged(sessionId, 'running', undefined, 'stale_acp_recovery');
               self.scheduleLiveActivitySummarySync(userId, {
                 sessionId,
                 triggerReason: 'stale_acp_recovery',
@@ -8198,7 +8157,6 @@ export class SessionExecutionService {
       yield* acpReplaySuppression.release;
       self.deps.setSessionActivePresencePhase(sessionId, 'thinking');
       yield* self.tryPromise(() => sessionDoc.setStatus(SessionStatusFactory.running()));
-      self.captureStatusChanged(sessionId, 'running', undefined, 'chat_dispatch');
       self.scheduleLiveActivitySummarySync(userId, {
         sessionId,
         triggerReason: 'chat_dispatch',
@@ -8412,7 +8370,6 @@ export class SessionExecutionService {
           // once the ACP session is ready. Runs after the duplicate-dispatch guard
           // so it can never overwrite a running turn's status.
           yield* self.tryPromise(() => sessionDoc.setStatus(SessionStatusFactory.initializing()));
-          self.captureStatusChanged(sessionId, 'initializing', undefined, 'chat_dispatch');
 
           let readySession = session;
           // MCP servers are mounted at ACP startup. Replace between prompts so the
@@ -8560,6 +8517,18 @@ export class SessionExecutionService {
       typeof message.userTurnId === 'string' && message.userTurnId.trim()
         ? message.userTurnId.trim()
         : undefined;
+    captureCli(
+      'session/create_received',
+      {
+        ...this.baseSessionAnalyticsProps(sessionId, {
+          cliType: acpSessionConfig.cliType,
+          agentType: acpSessionConfig.agentType,
+        }),
+        dispatch_source: dispatchOptions?.dispatchSource ?? 'rpc',
+        project_kind: message.project?.kind ?? 'none',
+      },
+      { tier: 'A' }
+    );
     let project = message.project;
     const workdir =
       project?.kind === 'local'
@@ -8795,7 +8764,6 @@ export class SessionExecutionService {
           }
           yield* self.tryPromise(async () => {
             await sessionDoc.setStatus(SessionStatusFactory.initializing(), dispatchStartPatch);
-            self.captureStatusChanged(sessionId, 'initializing', undefined, 'session_create');
           });
           yield* openAssistantEntry({
             analytics: turnAnalytics,
@@ -8846,7 +8814,6 @@ export class SessionExecutionService {
             yield* self.tryPromise(() =>
               sessionDoc.setStatus(SessionStatusFactory.initializing('git-clone'))
             );
-            self.captureStatusChanged(sessionId, 'initializing', 'git-clone', 'session_create');
           }
 
           const startPromptBlocksBuild = async (session: ISession) => {
@@ -8993,7 +8960,6 @@ export class SessionExecutionService {
 
           self.deps.setSessionActivePresencePhase(sessionId, 'thinking');
           yield* self.tryPromise(() => sessionDoc.setStatus(SessionStatusFactory.running()));
-          self.captureStatusChanged(sessionId, 'running', undefined, 'session_create');
           self.scheduleLiveActivitySummarySync(sessionConfig.requesterUserId, {
             sessionId,
             triggerReason: 'session_create',
@@ -10558,7 +10524,6 @@ export class SessionExecutionService {
                 runtime_name: resolved.runtimeName,
                 runtime_version: runtimeDiagnostics.version,
                 platform_arch: runtimeDiagnostics.platformArch,
-                runtime_base_host: runtimeDiagnostics.runtimeBaseHost,
                 proxy_env_present: runtimeDiagnostics.proxyEnvPresent,
                 proxy_configured_for_runtime_url: runtimeDiagnostics.proxyConfiguredForRuntimeUrl,
                 source: 'explicit_install',

@@ -24,10 +24,10 @@ export type E2eeMemberOffer = {
   signature?: string;
 };
 
-/** A signed core JoinRequest plus its exact device-credential binding; never secret keys. */
+/** A signed `join-evidence/v1` member join evidence plus its v2 P-384 device-credential binding (formats-v1 §18.1); never secret keys. */
 export type E2eeMemberKeyPackage = {
-  version: 1;
-  requestHex: string;
+  version: 2;
+  evidenceHex: string;
   credentialHash: string;
   bindingSignature: string;
 };

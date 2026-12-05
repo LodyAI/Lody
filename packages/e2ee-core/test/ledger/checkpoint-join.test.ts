@@ -1,4 +1,4 @@
-import { Context, Effect, Layer, Result } from 'effect';
+import { Chunk, Context, Effect, Layer, Result } from 'effect';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join as joinPath } from 'node:path';
@@ -25,7 +25,8 @@ import {
   encodeSnapshotV7,
   type RetainedStateV7,
 } from '../../src/internal/ledger/state-v7';
-import { exportVerifiedState } from '../../src/internal/ledger/replay';
+import { exportVerifiedState, internalViewState } from '../../src/internal/ledger/replay';
+import { encodeRetainedState } from '../../src/internal/ledger/snapshot-codec';
 import { hashRecordBytes } from '../../src/internal/ledger/records';
 import Database from 'better-sqlite3';
 import {
@@ -520,6 +521,20 @@ describe('checkpoint join (formats-v1 §4.7, §7–§8)', () => {
         );
         expect(code(tooBig)).toBe('read-too-large');
         expect(code(exportVerifiedState(atCheckpoint.view, 100))).toBe('oversize');
+        let copiedHashes = 0;
+        const baseState = internalViewState(atCheckpoint.view)!;
+        const sentinelHash = {
+          toBytes: () => {
+            copiedHashes++;
+            return new Uint8Array(32);
+          },
+        } as unknown as Bytes.RecordHash;
+        const longState = {
+          ...baseState,
+          hashes: Chunk.fromIterable(Array.from({ length: 100_000 }, () => sentinelHash)),
+        };
+        expect(code(encodeRetainedState(longState, 100))).toBe('oversize');
+        expect(copiedHashes).toBe(0);
         expect(
           code(encodeSnapshotV7(Result.getOrThrow(decodeSnapshotV7(snapshot)).tables, 100))
         ).toBe('oversize');

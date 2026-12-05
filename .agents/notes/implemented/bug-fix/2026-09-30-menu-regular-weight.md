@@ -19,7 +19,7 @@ change reduces menu emphasis without changing selection or navigation behavior.
 The [menu primitive decision](../feature/2026-09-11-ui-menu-primitives.md) remains
 the owner of shared menu behavior. This partially replaces its use of the
 general control typography rule for command rows. The current intent is in the
-[menu typography Spec](../../../../specs/menu-typography.md), and construction
+menu typography Spec, and construction
 rules remain in [token usage](../../../../packages/ui/src/tokens/RULES.md#menus).
 
 `popupMenu` overrides weight rather than changing the base popup: Select and

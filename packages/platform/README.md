@@ -5,14 +5,14 @@ This package contains platform-neutral composition contracts. The optional
 inspection with persistent host custody. It never enables document transports;
 see the [workspace bootstrap guide](../../.agents/docs/e2ee-workspace-bootstrap.md).
 
-Cloud analytics requires explicit opt-in consent after sign-in across desktop,
-web, mobile, and CLI, controlled by one unified account-level switch. When
-enabled, it emits only a minimal registered event set (message submissions,
-sign-ups, app launches/active heartbeats, agent provider usage, and redacted
-errors) with opaque identifiers, coarse platform/OS/SDK metadata, and fixed
-`cli_type` / normalized `agent_type` enums (custom agent names collapse to
-`other`). The browser projects newly captured events and queued requests to the
-same allowlist, avoids analytics cookies (`localStorage` persistence), and
+Cloud analytics across desktop, web, mobile, and CLI is on by default and
+follows one unified account-level usage sharing switch. Application events
+upload with the properties their callers capture; there is no event-name or
+per-event property allowlist. Every surface removes the keys in the shared
+`POSTHOG_PROPERTY_DENYLIST` (credentials, URLs, paths, names and error text),
+keeps SDK `$` fields to ingestion and coarse platform/OS/SDK metadata, and sends
+exceptions as fixed categories. The browser applies the same projection to
+queued requests, avoids analytics cookies (`localStorage` persistence), and
 disables session replay, DOM autocapture, and pageview/pageleave capture in
 every workspace. Local composition disables PostHog.
 

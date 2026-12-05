@@ -29,7 +29,7 @@ Translation: current
 
 此前审计与开发兼容建议已由合入的机器绑定格式取代：旧开发账本按 current-only
 重建，没有旧机器记录 reader 或文档同步例外。生产没有需要兼容的加密工作区。签名
-tag4 和机器 possession 绑定严格 UTF-8 machineId；credential-binding/v1 继续
+tag4 和机器 possession 绑定严格 UTF-8 machineId；凭证绑定（现为 v2，P-384）继续
 绑定配对 session。不另造机器绑定证明或 capability code。`rotationRequired` 只
 提示管理员，单独不阻断封装、发送或执行；当前授权和 epoch 钥检查保留。
 
