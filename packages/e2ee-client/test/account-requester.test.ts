@@ -42,8 +42,7 @@ function fixture() {
         };
       }),
     pendingPersonalJoin: () => Effect.succeed(pending),
-    acceptAccountInvitation: (value) =>
-      Effect.sync(() => void calls.push({ kind: 'accept', value })),
+    acceptAccountHistory: (value) => Effect.sync(() => void calls.push({ kind: 'accept', value })),
     activate: () => Effect.sync(() => void calls.push({ kind: 'activate' })),
   };
   const requester = (
@@ -67,48 +66,6 @@ function fixture() {
 }
 
 describe('portable account pairing requester', () => {
-  it('uses only a hash-authenticated admission original with a verified cached prefix when history is unavailable', async () => {
-    const { f, calls, requester, membershipId } = fixture();
-    const genesis = f.genesisRecord;
-    const original = f.records().at(-1)!;
-    let unavailable = false;
-    const [workspace] = await Effect.runPromise(
-      requester('acc1', {
-        history: () =>
-          unavailable
-            ? Effect.fail(new Error('history unavailable'))
-            : Effect.succeed({
-                workspaceId: 'w1',
-                genesisHash: hex(f.context.genesis.toBytes()),
-                startIndex: 0,
-                recordsHex: [hex(genesis)],
-                checkpoint: { headHash: hex(hashRecordBytes(genesis).toBytes()), length: 1 },
-                position: 'prefix',
-                nextCursor: null,
-              }),
-      })()
-    );
-    await Effect.runPromise(workspace!.identity());
-    unavailable = true;
-    await Effect.runPromise(
-      workspace!.accept(new Uint8Array([9]), hashRecordBytes(original).toBytes(), {
-        admissionRecordHex: hex(original),
-      })
-    );
-    expect(calls.find((call) => call.kind === 'accept')?.value).toMatchObject({
-      endorser: hex(f.owner.raw),
-      membershipId,
-      genesisRecordHex: hex(genesis),
-    });
-    const rejected = await Effect.runPromiseExit(
-      workspace!.accept(new Uint8Array([9]), new Uint8Array(32).fill(7), {
-        admissionRecordHex: hex(original),
-      })
-    );
-    expect(Exit.isFailure(rejected)).toBe(true);
-    expect(calls.filter((call) => call.kind === 'accept')).toHaveLength(1);
-  });
-
   it('proves possession for the membership the verified history gives this account', async () => {
     const { f, calls, requester, membershipId } = fixture();
     const [workspace] = await Effect.runPromise(requester()());
@@ -136,16 +93,16 @@ describe('portable account pairing requester', () => {
     const [workspace] = await Effect.runPromise(requester()());
     const admission = f.records().at(-1)!;
     const recordHash = hashRecordBytes(admission).toBytes();
-    await Effect.runPromise(workspace!.accept(new Uint8Array([9, 9]), recordHash));
+    await Effect.runPromise(workspace!.acceptHistory(recordHash));
     expect(calls).toEqual([
       {
         kind: 'accept',
         value: {
-          invitationHex: '0909',
           endorser: hex(f.owner.raw),
           genesisRecordHex: hex(f.genesisRecord),
           membershipId,
           pairingSessionId: hex(recordHash).slice(0, 32),
+          pages: [expect.objectContaining({ startIndex: 0, nextCursor: null })],
         },
       },
       { kind: 'activate' },
@@ -156,18 +113,18 @@ describe('portable account pairing requester', () => {
     const { f, calls, requester, setPending } = fixture();
     const [workspace] = await Effect.runPromise(requester()());
     const missing = await Effect.runPromiseExit(
-      workspace!.accept(new Uint8Array([1]), new Uint8Array(32).fill(7))
+      workspace!.acceptHistory(new Uint8Array(32).fill(7))
     );
     expect(Exit.isFailure(missing)).toBe(true);
     setPending({ pairingSessionId: 'aa'.repeat(16) });
     const blocked = await Effect.runPromiseExit(
-      workspace!.accept(new Uint8Array([1]), hashRecordBytes(f.records().at(-1)!).toBytes())
+      workspace!.acceptHistory(hashRecordBytes(f.records().at(-1)!).toBytes())
     );
     expect(JSON.stringify(blocked)).toContain('pairing-journal-busy');
     expect(calls).toEqual([]);
   });
 
-  it('reuses verified history from identity() and queries only incremental records on accept()', async () => {
+  it('reuses verified history from identity() and queries only incremental records on acceptHistory()', async () => {
     const f = envelopeFixture(0, 100, Result.getOrThrow(accountUserId('acc1')).toBytes());
     const genesisHash = hex(f.context.genesis.toBytes());
     const allRecords = f.records();
@@ -186,7 +143,7 @@ describe('portable account pairing requester', () => {
               credentialHash: new Uint8Array(32).fill(4),
             }),
           pendingPersonalJoin: () => Effect.succeed(null),
-          acceptAccountInvitation: () => Effect.void,
+          acceptAccountHistory: () => Effect.void,
           activate: () => Effect.void,
         }),
       history: (input) =>
@@ -221,9 +178,7 @@ describe('portable account pairing requester', () => {
     const [first] = await Effect.runPromise(req());
     await Effect.runPromise(first!.identity());
     const [second] = await Effect.runPromise(req());
-    await Effect.runPromise(
-      second!.accept(new Uint8Array([9, 9]), hashRecordBytes(admission).toBytes())
-    );
+    await Effect.runPromise(second!.acceptHistory(hashRecordBytes(admission).toBytes()));
     expect(queries).toEqual([{ workspaceId: 'w1' }, { workspaceId: 'w1', after: 'pos-1' }]);
   });
 
@@ -243,7 +198,7 @@ describe('portable account pairing requester', () => {
                   credentialHash: new Uint8Array(32).fill(4),
                 }),
               pendingPersonalJoin: () => Effect.succeed(null),
-              acceptAccountInvitation: () => Effect.void,
+              acceptAccountHistory: () => Effect.void,
             })
           : Effect.succeed(null),
       history: () =>
@@ -335,7 +290,6 @@ describe('portable account pairing approver key delivery', () => {
     accountApproval: {
       sign: () => Effect.die('unused'),
       settle: () => Effect.succeed('committed' as const),
-      invitation: () => Effect.succeed(null),
       access: () => Effect.succeed({ workspaceId: 'w1', credential: 'synthetic' }),
     },
     refresh: () => Effect.void,

@@ -47,7 +47,6 @@ export function makeSqliteAccountPairingStore(db: DatabaseSync): AccountPairingS
     lookup_id: string
     request_id: string
     record: Uint8Array
-    invitation: Uint8Array | null
   }
   const admission = (row: AdmissionRow): AccountPairingAdmissionRecord => ({
     workspaceId: row.workspace_id,
@@ -55,8 +54,7 @@ export function makeSqliteAccountPairingStore(db: DatabaseSync): AccountPairingS
     genesis: row.genesis,
     lookupId: row.lookup_id,
     requestId: row.request_id,
-    record: new Uint8Array(row.record),
-    invitation: row.invitation ? new Uint8Array(row.invitation) : null
+    record: new Uint8Array(row.record)
   })
   return {
     terminal: (lookupId) =>
@@ -166,12 +164,6 @@ export function makeSqliteAccountPairingStore(db: DatabaseSync): AccountPairingS
           record.requestId,
           record.record
         )
-      }),
-    setAdmissionInvitation: (workspaceId, signingKey, invitation) =>
-      sql(() => {
-        db.prepare(
-          'UPDATE account_pairing_admissions SET invitation=? WHERE workspace_id=? AND signing_key=? AND invitation IS NULL'
-        ).run(invitation, workspaceId, signingKey)
       }),
     deleteAdmission: (workspaceId, signingKey, requestId) =>
       sql(() => {

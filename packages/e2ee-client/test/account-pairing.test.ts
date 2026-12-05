@@ -6,13 +6,18 @@ import {
 import type { E2eeAutomaticPairingRecord } from '@lody/cloud-api';
 import {
   decodePairingRequest,
+  derivePairingKeys,
+  encodePairingApproval,
   encodePairingSecret,
   formatPairingString,
+  pairingApprovalTag,
 } from '@lody/e2ee-core/protocol';
+import pairingV2 from '../../e2ee-core/test/pairing-v2-vector.json';
 import { Deferred, Effect, Result } from 'effect';
 import { describe, expect, it, vi } from 'vitest';
 import {
   makeAccountPairing,
+  pairingApprovalOf,
   type AccountPairingAdmissionRecord,
   type AccountPairingRequestRecord,
   type AccountPairingStore,
@@ -86,12 +91,6 @@ function memoryStore(): AccountPairingStore {
         : Effect.sync(
             () => void admissions.set(key(record.workspaceId, record.signingKey), record)
           ),
-    setAdmissionInvitation: (workspaceId, signingKey, invitation) =>
-      Effect.sync(() => {
-        const current = admissions.get(key(workspaceId, signingKey));
-        if (current && !current.invitation)
-          admissions.set(key(workspaceId, signingKey), { ...current, invitation });
-      }),
     deleteAdmission: (workspaceId, signingKey, requestId) =>
       Effect.sync(() => {
         if (admissions.get(key(workspaceId, signingKey))?.requestId === requestId)
@@ -284,7 +283,7 @@ describe('portable account pairing workflow', () => {
                   possessionEvidence: pairingEvidence(0x30),
                   credentialHash: new Uint8Array(32).fill(0x60),
                 }),
-              accept: () => Effect.void,
+              acceptHistory: () => Effect.void,
             }))
           ),
       });
@@ -486,37 +485,27 @@ describe('portable account pairing workflow', () => {
   );
 
   it.each([
-    ['an Admin approver with a snapshot invitation', new Uint8Array([7]), 'w1', false, 'approve'],
-    ['an automatic Admin approval', new Uint8Array([7]), 'w1', true, 'approve'],
-    ['an automatic Member approval', null, 'history:w1', true, 'approve'],
-    ['a Member approver through full history', null, 'history:w1', false, 'approve'],
-    ['an automatic decline', null, 'history:w1', true, 'decline'],
-    ['an automatic cancellation', null, 'history:w1', true, 'cancel'],
+    ['an approver, installed from verified history', 'history:w1', false, 'approve'],
+    ['an automatic approval', 'history:w1', true, 'approve'],
+    ['an automatic decline', 'history:w1', true, 'decline'],
+    ['an automatic cancellation', 'history:w1', true, 'cancel'],
     [
       'a cancellation whose relay notice never settles, then a fresh request',
-      null,
       'history:w1',
       true,
       'offline-cancel',
     ],
-    ['an expired automatic approval', null, 'history:w1', true, 'expire'],
-    [
-      'an automatic approval first given a code from no request',
-      null,
-      'history:w1',
-      true,
-      'other-code',
-    ],
+    ['an expired automatic approval', 'history:w1', true, 'expire'],
+    ['an automatic approval first given a code from no request', 'history:w1', true, 'other-code'],
     [
       'a background device notification followed by foreground approval',
-      null,
       'history:w1',
       true,
       'background',
     ],
   ] as const)(
     'runs request, approval and install for %s',
-    async (_, invitation, install, automatic, action) => {
+    async (_, install, automatic, action) => {
       let time = 0;
       let foreground = action !== 'background';
       const notices: string[] = [];
@@ -573,7 +562,6 @@ describe('portable account pairing workflow', () => {
                   possessionEvidence: pairingEvidence(0x30),
                   credentialHash: fill(0x60),
                 }),
-              accept: () => Effect.sync(() => void installed.push('w1')),
               acceptHistory: () => Effect.sync(() => void installed.push('history:w1')),
             },
           ]),
@@ -595,7 +583,6 @@ describe('portable account pairing workflow', () => {
               sign: () => Effect.succeed({ requestId: 'admit-1', record: syntheticRecord(9) }),
               append: (_requestId, _record, _credentialHash, evidence) =>
                 Effect.sync(() => void appendedEvidence.push(evidence)),
-              invitation: () => Effect.succeed(invitation),
               access: () => Effect.succeed({ workspaceId: 'w1', credential: '99'.repeat(32) }),
             },
           ]),
@@ -1064,7 +1051,6 @@ describe('approval coverage across workspaces', () => {
   const fill = (byte: number, size = 32) => new Uint8Array(size).fill(byte);
   const setup = (options: {
     approverHas: string[];
-    invitationFails?: Set<string>;
     /** Records the order of key deliveries, invitations, accesses and publishes. */
     log?: string[];
     deliverKeys?: (
@@ -1138,7 +1124,7 @@ describe('approval coverage across workspaces', () => {
                 possessionEvidence: pairingEvidence(0x30 + index, Math.floor(identities++ / 2)),
                 credentialHash: fill(0x60 + index),
               })),
-            accept: () =>
+            acceptHistory: () =>
               Effect.suspend(() => {
                 const left = failingInstalls.get(workspaceId) ?? 0;
                 if (left > 0) {
@@ -1148,11 +1134,9 @@ describe('approval coverage across workspaces', () => {
                 installed.push(workspaceId);
                 return Effect.void;
               }),
-            acceptHistory: () => Effect.void,
           }))
         ),
     });
-    const invitationFails = options.invitationFails ?? new Set<string>();
     const approver = makeAccountPairing({
       store: memoryStore(),
       now: () => 0,
@@ -1182,13 +1166,6 @@ describe('approval coverage across workspaces', () => {
                   ? Effect.fail(new Error('synthetic unknown append outcome'))
                   : Effect.void;
               }),
-            invitation: () =>
-              around(
-                `invitation:${workspaceId}`,
-                invitationFails.has(workspaceId)
-                  ? Effect.fail(new Error('synthetic invitation outage'))
-                  : Effect.succeed(new Uint8Array([7]))
-              ),
             access: () =>
               around(
                 `access:${workspaceId}`,
@@ -1205,7 +1182,6 @@ describe('approval coverage across workspaces', () => {
       approver,
       installed,
       failingInstalls,
-      invitationFails,
       appended,
       signs: () => signs,
       publishes: () => publishes,
@@ -1272,37 +1248,6 @@ describe('approval coverage across workspaces', () => {
       w2: 'pending/omitted',
     });
     expect(harness.installed).toEqual(['w1']);
-  });
-
-  it('publishes nothing while one admitted workspace still lacks its invitation', async () => {
-    const harness = setup({ approverHas: ['w1', 'w2'], invitationFails: new Set(['w2']) });
-    const state = await Effect.runPromise(harness.requester.requestAccountPairing({}));
-    const approve = () =>
-      Effect.runPromise(
-        harness.approver.approveAccountPairing({
-          pairingString: state.pairingString!,
-          requestId: 'request-1',
-          workspaceIds: ['w1', 'w2'],
-        })
-      );
-    expect((await approve()).workspaces.map((item) => item.outcome)).toEqual([
-      'awaiting-delivery',
-      'awaiting-delivery',
-    ]);
-    expect(harness.publishes()).toBe(0);
-    expect(coverageOf(await Effect.runPromise(harness.requester.accountPairingRequest()))).toEqual({
-      w1: 'pending/waiting',
-      w2: 'pending/waiting',
-    });
-    harness.invitationFails.clear();
-    expect((await approve()).workspaces.map((item) => item.outcome)).toEqual([
-      'admitted',
-      'admitted',
-    ]);
-    expect(coverageOf(await Effect.runPromise(harness.requester.accountPairingRequest()))).toEqual({
-      w1: 'joined/approved',
-      w2: 'joined/approved',
-    });
   });
 
   const approveAll = (harness: ReturnType<typeof setup>, pairingString: string) =>
@@ -1389,7 +1334,7 @@ describe('approval coverage across workspaces', () => {
     }
   });
 
-  it('asks every admitted workspace for its invitation and access at once, and still publishes them in genesis order', async () => {
+  it('asks every admitted workspace for its access at once, and still publishes them in genesis order', async () => {
     const inFlight = new Map<string, number>();
     const peak = new Map<string, number>();
     const harness = setup({
@@ -1408,7 +1353,7 @@ describe('approval coverage across workspaces', () => {
     });
     const state = await Effect.runPromise(harness.requester.requestAccountPairing({}));
     await approveAll(harness, state.pairingString!);
-    expect(Object.fromEntries(peak)).toEqual({ invitation: 2, access: 2 });
+    expect(Object.fromEntries(peak)).toEqual({ access: 2 });
     expect(harness.published()[0]!.invitations.map((item) => item.genesisHash)).toEqual([
       '11'.repeat(32),
       '12'.repeat(32),
@@ -1694,5 +1639,28 @@ describe('approval coverage across workspaces', () => {
       pair.phone.disposeAutomaticPairing();
       pair.desktop.disposeAutomaticPairing();
     }
+  });
+});
+
+describe('account pairing approval v2 (formats-v1 §17.2)', () => {
+  it('builds the vector approval from journaled admissions, naming the approver of the first workspace by genesis', () => {
+    const bytes = (value: string) => Uint8Array.from(Buffer.from(value, 'hex'));
+    const hex = (value: Uint8Array) => Buffer.from(value).toString('hex');
+    const admissions = [...pairingV2.workspaces]
+      .sort((a, b) => (a.genesis < b.genesis ? 1 : -1))
+      .map((workspace) => ({
+        genesis: bytes(workspace.genesis),
+        approver: bytes(workspace.approverDeviceId),
+        record: bytes(workspace.admissionRecordHex),
+      }));
+    const approval = pairingApprovalOf(bytes(pairingV2.request.requestDigest), admissions);
+    expect(hex(approval.approverDeviceId)).toBe(pairingV2.approval.selectedApproverDeviceId);
+    expect(hex(Result.getOrThrow(encodePairingApproval(approval)))).toBe(
+      pairingV2.approval.approvalBytes
+    );
+    const keys = Result.getOrThrow(derivePairingKeys(bytes(pairingV2.secret)));
+    expect(hex(Result.getOrThrow(pairingApprovalTag(keys, approval)))).toBe(
+      pairingV2.approval.approvalTag
+    );
   });
 });

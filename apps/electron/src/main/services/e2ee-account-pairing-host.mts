@@ -101,10 +101,6 @@ export interface AccountPairingOwner {
       workspaceId: string,
       row: { possessionEvidence: Uint8Array }
     ): Effect.Effect<{ requestId: string; record: Uint8Array; evidence: Uint8Array }, unknown>
-    accountInvitation(
-      workspaceId: string,
-      record: Uint8Array
-    ): Effect.Effect<Uint8Array | null, unknown>
     ingestLedgerRecords(
       workspaceId: string,
       page: E2eeWorkspaceHistoryPage
@@ -455,8 +451,6 @@ export function makeDesktopAccountPairingWorkspaces(
           if (Result.isFailure(appended)) return yield* Effect.fail(appended.failure)
           return yield* Effect.fail(fail('append_unconfirmed'))
         }),
-      invitation: (record) =>
-        owner(workspaceId, (current) => current.host.accountInvitation(workspaceId, record)),
       access: () =>
         owner(workspaceId, (current) =>
           Effect.map(current.bootstrap.deviceCredential(workspaceId), (credential) => ({
@@ -572,13 +566,7 @@ export function makeDesktopAccountPairingWorkspaces(
           owner(workspaceId, (current) => current.bootstrap.pendingPersonalJoin(workspaceId)),
           (pending) => (pending ? { pairingSessionId: pending.offer.pairingSessionId } : null)
         ),
-      acceptAccountInvitation: (accepted) =>
-        Effect.asVoid(
-          install(accepted, (current) =>
-            current.bootstrap.acceptPersonalJoin(workspaceId, accepted.invitationHex)
-          )
-        ),
-      // A Member approver sends no invitation: install from the verified full history.
+      // Every v2 approval installs from verified history (formats-v1 §17.2).
       acceptAccountHistory: (accepted) =>
         accepted.endorser
           ? Effect.asVoid(

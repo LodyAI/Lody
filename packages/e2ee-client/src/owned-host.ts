@@ -253,8 +253,6 @@ export const makeOwnedPersonalDeviceHost = Effect.fnUntraced(function* <E>(
             call(raw.accountApproval.sign(...args)),
           settle: (...args: Parameters<RawSession['accountApproval']['settle']>) =>
             call(raw.accountApproval.settle(...args)),
-          invitation: (...args: Parameters<RawSession['accountApproval']['invitation']>) =>
-            call(raw.accountApproval.invitation(...args)),
           access: () => call(raw.accountApproval.access()),
         }),
         members: Object.freeze({
@@ -356,8 +354,6 @@ export const makeOwnedPersonalDeviceHost = Effect.fnUntraced(function* <E>(
       run(host!.restoreRecovery(...args)),
     prepareAccount: (...args: Parameters<RawHost['prepareAccount']>) =>
       run(host!.prepareAccount(...args)),
-    acceptAccount: (...args: Parameters<RawHost['acceptAccount']>) =>
-      run(host!.acceptAccount(...args)),
     acceptAccountHistory: (...args: Parameters<RawHost['acceptAccountHistory']>) =>
       run(host!.acceptAccountHistory(...args)),
     prepareMember: (...args: Parameters<RawHost['prepareMember']>) =>

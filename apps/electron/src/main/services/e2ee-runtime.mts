@@ -2349,12 +2349,6 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             entry.personalPairing.signAccount(row)
           )
         ),
-      accountInvitation: (workspaceId: string, record: Uint8Array) =>
-        run(
-          Effect.flatMap(openWorkspace(workspaceId), (entry) =>
-            entry.personalPairing.accountInvitation(record)
-          )
-        ),
       resetLocalPairing: (workspaceId: string, resetId: string) =>
         withPairing(workspaceId, (pairing) => pairing.reset(resetId)),
       localPairingContext: (workspaceId: string) =>

@@ -626,7 +626,6 @@ export function personalEntry(options: PersonalEntryOptions) {
                 guarded(() => approval.prepareDelivery!(recipient)),
             }
           : {}),
-        invitation: (record) => guarded(() => approval.invitation(record)),
         access: () => guarded(() => approval.access()),
         refresh: () =>
           guarded(async () => {
@@ -1108,7 +1107,6 @@ export function personalEntry(options: PersonalEntryOptions) {
                             promise(() => approval.prepareDelivery!(recipient)),
                         }
                       : {}),
-                    invitation: (bytes) => promise(() => approval.invitation(bytes)),
                     access: () => promise(() => approval.access()),
                   },
                   refresh: () => promise(() => approval.refresh()),
@@ -1198,9 +1196,7 @@ export function personalEntry(options: PersonalEntryOptions) {
                         execute((await target(pin)).requester.prepareAccountIdentity(pin))
                       ),
                     acceptAccountHistory: (input) =>
-                      call(() => accept(input, (host) => host.acceptAccountHistory!(input))),
-                    acceptAccountInvitation: (input) =>
-                      call(() => accept(input, (host) => host.acceptAccountInvitation(input))),
+                      call(() => accept(input, (host) => host.acceptAccountHistory(input))),
                     activate: (preview) =>
                       call(async () => {
                         const opened = await target();

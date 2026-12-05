@@ -1306,19 +1306,19 @@ export async function invoke(action: string) {
             );
             records.push(yield* signLedgerRecord(proposal, ownerLedger));
             retain();
-            const receipt = yield* signLedgerSnapshot({
-              signer: owner,
-              ledger: () => Effect.succeed(view()),
-            });
-            const invitationHex = encodePersonalInvitation({
-              ...receipt,
-              workspaceId: offer.workspaceId,
-              offset: 'opaque/' + records.length,
-            });
-            yield* host.acceptAccount({
+            yield* host.acceptAccountHistory({
               ...pin,
-              invitationHex,
-              endorser: toHex(owner.publicKey.toBytes()),
+              pages: [
+                {
+                  workspaceId: offer.workspaceId,
+                  genesisHash: offer.genesisHash,
+                  checkpoint: { length: records.length, headHash: toHex(view().head.toBytes()) },
+                  startIndex: 0,
+                  recordsHex: records.map(toHex),
+                  position: 'opaque/' + records.length,
+                  nextCursor: null,
+                },
+              ],
             });
             return true;
           }
@@ -1445,18 +1445,6 @@ export async function invoke(action: string) {
               refused.every((item) =>
                 stored.some((put) => put.id === item.id && put.frame === item.frame)
               );
-            const invitation = yield* workspace!.invitation(signed.record);
-            // The new device's own check: the snapshot verifies for this approver.
-            yield* Effect.fromResult(
-              verifyWorkspaceInvitationSnapshot(
-                {
-                  workspaceId: offer.workspaceId,
-                  genesis: Result.getOrThrow(Bytes.genesisHash(fromHex(offer.genesisHash))),
-                  endorser: session!.binding.device,
-                },
-                decodePersonalInvitation(toHex(invitation!))
-              )
-            );
             const access = yield* workspace!.access();
             return {
               before,
@@ -1465,7 +1453,6 @@ export async function invoke(action: string) {
               refused: refused.length > 0,
               retriedExactly,
               length: records.length,
-              invitation: invitation !== null,
               access: access.workspaceId === offer.workspaceId && access.credential.length === 64,
             };
           }

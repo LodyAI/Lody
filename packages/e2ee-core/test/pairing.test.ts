@@ -2,6 +2,7 @@ import { encode } from '@ipld/dag-cbor';
 import { Result } from 'effect';
 import { describe, expect, it } from 'vitest';
 import vector from './pairing-vector.json';
+import vectorV2 from './pairing-v2-vector.json';
 import {
   PAIRING_MAX_EVIDENCE_BYTES,
   PAIRING_MAX_WORKSPACES,
@@ -24,6 +25,8 @@ import {
   verifyPairingRequestTag,
   type PairingApproval,
   type PairingRequest,
+  hashRecordBytes,
+  possessionDigestOf,
 } from '../src/protocol';
 
 // Synthetic fixed vector produced by test/generate-pairing-vector.py, an
@@ -60,8 +63,8 @@ const approval = (requestDigest: Uint8Array): PairingApproval => ({
   requestDigest,
   approverDeviceId: fill(0x33),
   rows: [
-    { genesis: fill(0x22), admissionRecordHash: fill(0x27), invitationDigest: fill(0x28) },
-    { genesis: fill(0x11), admissionRecordHash: fill(0x16), invitationDigest: fill(0x17) },
+    { genesis: fill(0x22), admissionRecordHash: fill(0x27) },
+    { genesis: fill(0x11), admissionRecordHash: fill(0x16) },
   ],
 });
 
@@ -189,7 +192,6 @@ describe('pairing keys and tags', () => {
       rows(count).map((item) => ({
         genesis: item.genesis,
         admissionRecordHash: fill(0x16),
-        invitationDigest: fill(0x17),
       }));
     const base = approval(fill(0x01));
     expect(
@@ -316,5 +318,83 @@ describe('pairing decoding', () => {
     expect(failure(decodePairingApproval(bytes(vector.requestBytes)))).toMatchObject({
       code: 'invalid-input',
     });
+  });
+});
+
+describe('account pairing v2 vector (formats-v1 §17)', () => {
+  const v2 = vectorV2;
+  const keys = () => ok(derivePairingKeys(bytes(v2.secret)));
+  const sorted = [...v2.workspaces].sort((a, b) => (a.genesis < b.genesis ? -1 : 1));
+  const approvalOfVector = (): PairingApproval => ({
+    requestDigest: bytes(v2.request.requestDigest),
+    approverDeviceId: bytes(v2.approval.selectedApproverDeviceId),
+    rows: v2.workspaces.map((workspace) => ({
+      genesis: bytes(workspace.genesis),
+      admissionRecordHash: bytes(workspace.admissionRecordHash),
+    })),
+  });
+  it('derives the same string and keys', () => {
+    expect(ok(encodePairingSecret(bytes(v2.secret)))).toBe(v2.pairingString);
+    const derived = keys();
+    expect(hex(derived.lookupId)).toBe(v2.lookupId);
+    expect(hex(derived.requestKey)).toBe(v2.requestKey);
+    expect(hex(derived.approvalKey)).toBe(v2.approvalKey);
+  });
+  it('round-trips the request with real possess/v3 evidence and verifies its tag', () => {
+    const decoded = ok(decodePairingRequest(bytes(v2.request.requestBytes)));
+    expect(decoded).toMatchObject({
+      account: v2.request.account,
+      direction: v2.request.direction,
+      deviceName: v2.request.deviceName,
+      expiresAt: v2.request.expiresAt,
+    });
+    expect(decoded.rows.map((row) => hex(row.genesis))).toEqual(sorted.map((w) => w.genesis));
+    decoded.rows.forEach((row, index) => {
+      expect(hex(possessionDigestOf(row.possessionEvidence).toBytes())).toBe(
+        sorted[index]!.possessionDigest
+      );
+      expect(hex(row.credentialHash)).toBe(sorted[index]!.credentialHash);
+    });
+    expect(hex(ok(encodePairingRequest(decoded)))).toBe(v2.request.requestBytes);
+    expect(hex(ok(pairingRequestDigest(decoded)))).toBe(v2.request.requestDigest);
+    expect(hex(ok(pairingRequestTag(keys(), decoded)))).toBe(v2.request.requestTag);
+  });
+  it('encodes 2-element approval rows and names the approver of the first workspace by genesis', () => {
+    expect(new Set(v2.workspaces.map((w) => w.approverDeviceId)).size).toBe(2);
+    expect(v2.approval.selectedApproverDeviceId).toBe(sorted[0]!.approverDeviceId);
+    for (const workspace of v2.workspaces)
+      expect(hex(hashRecordBytes(bytes(workspace.admissionRecordHex)).toBytes())).toBe(
+        workspace.admissionRecordHash
+      );
+    const approval = approvalOfVector();
+    expect(hex(ok(encodePairingApproval(approval)))).toBe(v2.approval.approvalBytes);
+    expect(hex(ok(pairingApprovalTag(keys(), approval)))).toBe(v2.approval.approvalTag);
+    const decoded = ok(decodePairingApproval(bytes(v2.approval.approvalBytes)));
+    expect(decoded.rows.every((row) => Object.keys(row).length === 2)).toBe(true);
+    expect(hex(decoded.approverDeviceId)).toBe(v2.approval.selectedApproverDeviceId);
+  });
+  it('refuses every invalid case: wrong approver, unsorted or legacy rows, retired tag, tampering', () => {
+    const expected = approvalOfVector();
+    for (const item of v2.invalidCases) {
+      if ('approvalBytes' in item) {
+        const decoded = decodePairingApproval(bytes(item.approvalBytes!));
+        const accepted =
+          Result.isSuccess(decoded) &&
+          Result.isSuccess(
+            verifyPairingApprovalTag(keys(), decoded.success, bytes(item.approvalTag!))
+          ) &&
+          hex(ok(encodePairingApproval(decoded.success))) ===
+            hex(ok(encodePairingApproval(expected)));
+        expect(accepted, item.name).toBe(false);
+      } else {
+        const decoded = decodePairingRequest(bytes(item.requestBytes!));
+        const accepted =
+          Result.isSuccess(decoded) &&
+          Result.isSuccess(
+            verifyPairingRequestTag(keys(), decoded.success, bytes(item.requestTag!))
+          );
+        expect(accepted, item.name).toBe(false);
+      }
+    }
   });
 });

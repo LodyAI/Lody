@@ -98,7 +98,6 @@ it.each(['chromium', 'webkit'] as const)(
         refused: true,
         retriedExactly: true,
         length: 4,
-        invitation: true,
         access: true,
       });
     } finally {

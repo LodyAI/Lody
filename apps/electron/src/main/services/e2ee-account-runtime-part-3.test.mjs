@@ -946,7 +946,7 @@ void test('an unrelated unfinished per-workspace pairing blocks only that worksp
   void genesisHash
 })
 
-void test('account pairing keeps a control-page observation made before approval when the invitation snapshot is newer', async (t) => {
+void test('account pairing keeps a control-page observation made before approval when the joined history is newer', async (t) => {
   const { f, approver, newDevice, genesisHash, requester, approving } =
     await accountPairingFixture(t)
   // The desktop opened the control page before it joined and verified the
@@ -971,8 +971,8 @@ void test('account pairing keeps a control-page observation made before approval
   assert.equal(retainObservedLedgerTip(storage, newDevice.accountId, f.workspaceId, observed), true)
   assert.equal(readObservedLedgerTip(storage, newDevice.accountId, f.workspaceId).length, 1)
 
-  // Approval admits the desktop into a later snapshot. The join installs the
-  // endorsement and its own genesis original, but not the intervening record.
+  // Approval admits the desktop at a later position; the join installs from the
+  // complete verified history (approval v2, no snapshot invitation).
   const request = await Effect.runPromise(requester.requestAccountPairing({}))
   const preview = await Effect.runPromise(approving.inspectAccountPairing(request.pairingString))
   await Effect.runPromise(
@@ -985,14 +985,13 @@ void test('account pairing keeps a control-page observation made before approval
   assert.equal((await Effect.runPromise(requester.accountPairingRequest())).status, 'joined')
   assert.equal((await Effect.runPromise(newDevice.host.open(f.workspaceId))).deviceKind, 'personal')
 
-  // The control page publishes that host view. The signed snapshot cannot name
-  // the earlier checkpoint, but the retained genesis original proves it; the
-  // page must not claim a rollback or fork.
+  // The control page publishes that host view; it extends the earlier observation,
+  // so the page must not claim a rollback or fork.
   const published = hostLedgerHistory(
     await Effect.runPromise(newDevice.host.ledgerView(f.workspaceId))
   )
   assert.equal(published.view.length, 3)
-  assert.ok(published.records.length < published.view.length)
+  assert.equal(published.records.length, published.view.length)
   assert.equal(
     retainObservedLedgerTip(storage, newDevice.accountId, f.workspaceId, published),
     true

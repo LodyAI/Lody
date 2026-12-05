@@ -39,7 +39,6 @@ import {
   evidenceKeyBundle,
   possessionDigestOf,
   verifyDeviceEvidence,
-  signLedgerSnapshot,
   signExecutionIntent,
   verifyDeviceCredentialBinding,
   type LedgerCommand,
@@ -49,7 +48,7 @@ import {
   deviceIdHex,
   transportKeyHex,
 } from '@lody/e2ee-core/protocol';
-import { VerifiedLedgerError, verifyWorkspaceInvitationSnapshot } from '@lody/e2ee-core';
+import { VerifiedLedgerError } from '@lody/e2ee-core';
 import {
   makeStreamsUpdateBinding,
   makeRealtimeContentBinding,
@@ -102,7 +101,6 @@ import {
   scheduleDeclarationSubject,
 } from '@lody/shared/e2ee-execution-intent';
 import type { ScheduleDocument } from '@lody/shared';
-import { encodePersonalInvitation } from './pairing';
 import { decodeMemberKeyPackage, memberOfferCheckpoint, signMemberOffer } from './member';
 import { irohTargetDevice, makePersonalIrohRoute } from './iroh-route';
 import type { PersonalIrohEndpoint } from './platform';
@@ -1354,44 +1352,6 @@ export const openPersonalSession = Effect.fnUntraced(function* (
                 : ('lost' as const);
             })
           )
-        ),
-      /** A signed snapshot invitation for an admission this device signed, once the
-       * verified ledger contains it; `null` for a Member, which cannot endorse one. */
-      invitation: (record: Uint8Array) =>
-        run(
-          Effect.gen(function* () {
-            const { view, admittedDevice } = yield* ownAdmission(record);
-            if (!admittedDevice) return yield* fail('conflict');
-            const state = view.inspectState(),
-              own = state.devices.get(selfDevice);
-            const role = own && state.members.get(toHex(own.membershipId.toBytes()))?.role;
-            if (role !== 'owner' && role !== 'admin') return null;
-            // One feed position for both the snapshot and the offset it continues from.
-            const feed = yield* sync.current();
-            const snapshot = yield* signLedgerSnapshot({
-              signer: device,
-              ledger: () => Effect.succeed(feed.view),
-            });
-            const receipt = {
-              workspaceId: prepared.binding.workspaceId,
-              snapshot: snapshot.snapshot,
-              head: snapshot.head,
-              length: snapshot.length,
-              headSignature: snapshot.headSignature,
-              offset: feed.offset,
-            };
-            yield* Effect.fromResult(
-              verifyWorkspaceInvitationSnapshot(
-                {
-                  workspaceId: prepared.binding.workspaceId,
-                  genesis: prepared.binding.genesis,
-                  endorser: device.publicKey,
-                },
-                receipt
-              )
-            );
-            return fromHex(encodePersonalInvitation(receipt));
-          })
         ),
       /** Device access for the account pairing relay and its admission append. It
        * stays inside the host's account-pairing composition. */

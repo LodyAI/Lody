@@ -188,7 +188,6 @@ export interface E2eeAccountApprovalSession {
   checkpoint?(): Promise<{ headHash: string; length: number; position?: string }>;
   ingest?(page: E2eeWorkspaceHistoryPage): Promise<void>;
   prepareDelivery?(recipient: string): Promise<{ id: string; frameHex: string } | null>;
-  invitation(record: Uint8Array): Promise<Uint8Array | null>;
   access(): Promise<{ workspaceId: string; credential: string }>;
   refresh(): Promise<void>;
   /** Runs this session's existing key round once, so the device it just admitted

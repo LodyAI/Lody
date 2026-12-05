@@ -1,4 +1,3 @@
-import { sha256 as nobleSha256 } from '@noble/hashes/sha2.js';
 import { Effect, Exit, Result, Semaphore } from 'effect';
 import type {
   E2eeAccountPairingReplies,
@@ -51,14 +50,6 @@ import { fromHex, toHex } from './bytes';
 
 const hex = toHex;
 const raw = fromHex;
-const sha256 = (value: Uint8Array): Uint8Array => nobleSha256(value);
-/** An approval row whose invitation digest is all zeros carries no snapshot: the new
- * device installs from full verified history instead. The genesis and admission
- * record stay covered by the approval tag. */
-const NO_INVITATION_DIGEST = new Uint8Array(32);
-/** Placeholder relay body for such a row; the new device never reads it. */
-const NO_INVITATION = new Uint8Array([0]);
-const isHistoryRow = (digest: Uint8Array) => digest.every((byte) => byte === 0);
 const WORKSPACE_CONCURRENCY = 4;
 /** The new device's deviceId, from the row's evidence (validated on decode); key delivery names it. */
 const rowDeviceId = (row: PairingRequestRow): Uint8Array =>
@@ -94,28 +85,29 @@ export interface PairingApprovalAdmission {
   readonly approver: Uint8Array;
   /** The exact admission record this device appended. */
   readonly record: Uint8Array;
-  /** The snapshot invitation, or `null` when the new device installs from history. */
-  readonly invitation: Uint8Array | null;
 }
 
 /**
- * The approval the pairing secret's MAC covers: the request digest, the approving device
- * named by the first row, and per workspace its genesis and the `admissionRecordHash` of
- * the exact record appended, so the new device accepts only that record. Every field the
- * tag binds is chosen here. `admissions` are in ascending genesis order.
+ * The approval the pairing secret's MAC covers (formats-v1 §17.2): the request digest,
+ * the approving device named by the first row in ascending genesis order, and per
+ * workspace its genesis and the `admissionRecordHash` of the exact record appended, so
+ * the new device accepts only that record from verified history. Every field the tag
+ * binds is chosen here; rows are sorted by genesis whatever the input order.
  */
 export const pairingApprovalOf = (
   requestDigest: Uint8Array,
   admissions: readonly PairingApprovalAdmission[]
-): PairingApproval => ({
-  requestDigest,
-  approverDeviceId: admissions[0]!.approver,
-  rows: admissions.map((item) => ({
-    genesis: item.genesis,
-    admissionRecordHash: admissionRecordHash(item.record),
-    invitationDigest: item.invitation ? sha256(item.invitation) : NO_INVITATION_DIGEST,
-  })),
-});
+): PairingApproval => {
+  const sorted = [...admissions].sort((a, b) => (hex(a.genesis) < hex(b.genesis) ? -1 : 1));
+  return {
+    requestDigest,
+    approverDeviceId: sorted[0]!.approver,
+    rows: sorted.map((item) => ({
+      genesis: item.genesis,
+      admissionRecordHash: admissionRecordHash(item.record),
+    })),
+  };
+};
 /** Default bound on waiting for first key delivery attempts before publishing. */
 const FIRST_KEY_DELIVERY_WAIT_MS = 400;
 /** Typed refusals the UI explains (`@lody/platform` `E2eeAccountPairingErrorCode`). */
@@ -241,9 +233,6 @@ export interface AccountPairingApproverWorkspace {
     credentialHash: Uint8Array,
     evidence: Uint8Array
   ): Effect.Effect<void, unknown>;
-  /** A signed snapshot invitation once the admission is verified in the ledger, or
-   * `null` while it cannot be delivered yet. */
-  invitation(record: Uint8Array): Effect.Effect<Uint8Array | null, unknown>;
   /** Device access for the relay; it never leaves the main process. */
   access(): Effect.Effect<E2eeDeviceAccess, unknown>;
   /** Ends the workflow's use of this workspace when the operation finishes. */
@@ -269,18 +258,9 @@ export interface AccountPairingRequesterWorkspace {
   /** The retained identity for this workspace, created once and reused by every
    * later request; never replaced here. */
   identity(): Effect.Effect<Omit<PairingRequestRow, 'genesis'>, unknown>;
-  /** Verifies the invitation against the approved admission record and installs it. */
-  accept(
-    invitation: Uint8Array,
-    admissionRecordHash: Uint8Array,
-    hints?: {
-      admissionRecordHex?: string;
-      mailboxPreview?: E2eeAccountPairingMailboxPreview;
-    }
-  ): Effect.Effect<void, unknown>;
-  /** Installs from the workspace's complete verified history, for an approval row that
-   * carries no invitation (a Member approver cannot endorse a snapshot). */
-  acceptHistory?(
+  /** Installs from the workspace's verified history once it contains the approved
+   * admission record (formats-v1 §17.2); relay hints are untrusted indexes only. */
+  acceptHistory(
     admissionRecordHash: Uint8Array,
     hints?: { admissionRecordHex?: string; mailboxPreview?: E2eeAccountPairingMailboxPreview }
   ): Effect.Effect<void, unknown>;
@@ -303,7 +283,6 @@ type AdmissionRow = {
   lookup_id: string;
   request_id: string;
   record: Uint8Array;
-  invitation: Uint8Array | null;
 };
 
 /** One durable request of this device, exactly as first created. */
@@ -323,7 +302,6 @@ export interface AccountPairingAdmissionRecord {
   readonly lookupId: string;
   readonly requestId: string;
   readonly record: Uint8Array;
-  readonly invitation: Uint8Array | null;
 }
 export type AccountPairingTerminal = Terminal;
 
@@ -365,12 +343,6 @@ export interface AccountPairingStore {
   ): Effect.Effect<AccountPairingAdmissionRecord | null, unknown>;
   /** Fails if this workspace and signing key already have an admission. */
   insertAdmission(record: AccountPairingAdmissionRecord): Effect.Effect<void, unknown>;
-  /** Sets the invitation only while none is stored. */
-  setAdmissionInvitation(
-    workspaceId: string,
-    signingKey: string,
-    invitation: Uint8Array
-  ): Effect.Effect<void, unknown>;
   /** Deletes only that exact admission original. */
   deleteAdmission(
     workspaceId: string,
@@ -455,7 +427,6 @@ export function makeAccountPairing(input: {
     lookup_id: record.lookupId,
     request_id: record.requestId,
     record: record.record,
-    invitation: record.invitation,
   });
   /** Secrets of this device's own open requests, in memory only. */
   const secrets = new Map<string, Uint8Array>();
@@ -761,14 +732,12 @@ export function makeAccountPairing(input: {
               covers.approved.add(hex(approved.genesis));
           coverage.set(row.lookup_id, covers);
           const alreadyJoined = yield* sql(joinedSet(row.lookup_id));
-          const historyWorkspaces = approval.success.rows
-            .filter((item) => isHistoryRow(item.invitationDigest))
-            .flatMap((approved) => {
-              const workspace = workspaces.find(
-                (item) => hex(item.genesis) === hex(approved.genesis)
-              );
-              return workspace && !alreadyJoined.has(workspace.workspaceId) ? [workspace] : [];
-            });
+          const historyWorkspaces = approval.success.rows.flatMap((approved) => {
+            const workspace = workspaces.find(
+              (item) => hex(item.genesis) === hex(approved.genesis)
+            );
+            return workspace && !alreadyJoined.has(workspace.workspaceId) ? [workspace] : [];
+          });
           if (historyWorkspaces.length && historyWorkspaces[0]?.prepareHistoryBatch)
             yield* Effect.result(
               historyWorkspaces[0].prepareHistoryBatch(
@@ -792,24 +761,12 @@ export function makeAccountPairing(input: {
               !request.rows.some((item) => hex(item.genesis) === hex(approved.genesis))
             )
               continue;
-            let install: Effect.Effect<void, unknown>;
-            if (isHistoryRow(approved.invitationDigest)) {
-              if (!workspace.acceptHistory) continue;
-              const hints = published.invitations.find(
-                (item) =>
-                  item.workspaceId === workspace.workspaceId &&
-                  item.genesisHash === hex(approved.genesis)
-              );
-              install = workspace.acceptHistory(approved.admissionRecordHash, hints);
-            } else {
-              const invitation = published.invitations.find(
-                (item) => item.genesisHash === hex(approved.genesis)
-              );
-              if (!invitation) continue;
-              const bytes = raw(invitation.invitationHex);
-              if (hex(sha256(bytes)) !== hex(approved.invitationDigest)) continue;
-              install = workspace.accept(bytes, approved.admissionRecordHash, invitation);
-            }
+            const hints = published.invitations.find(
+              (item) =>
+                item.workspaceId === workspace.workspaceId &&
+                item.genesisHash === hex(approved.genesis)
+            );
+            const install = workspace.acceptHistory(approved.admissionRecordHash, hints);
             seenWorkspaces.add(workspace.workspaceId);
             tasks.push({ workspace, install });
           }
@@ -1174,7 +1131,6 @@ export function makeAccountPairing(input: {
                   lookupId,
                   requestId: signed.success.requestId,
                   record: signed.success.record,
-                  invitation: null,
                 })
               );
             }
@@ -1227,12 +1183,6 @@ export function makeAccountPairing(input: {
                 ),
               { concurrency: WORKSPACE_CONCURRENCY }
             );
-            const deliverable: {
-              workspace: AccountPairingApproverWorkspace;
-              journaled: AdmissionRow;
-              /** `null`: delivered through full history (Member approver). */
-              invitation: Uint8Array | null;
-            }[] = [];
             const committed: {
               workspace: AccountPairingApproverWorkspace;
               row: PairingRequestRow;
@@ -1263,9 +1213,9 @@ export function makeAccountPairing(input: {
               committed.push({ workspace, row, journaled });
             }
             // The admission is now in the verified ledger: the new device needs the
-            // current epoch key from an existing device, which the invitation does not
-            // carry. Only this admitted device is named; the port schedules it at once,
-            // so its first attempt runs alongside the invitations and accesses below.
+            // current epoch key from an existing device. Only this admitted device is
+            // named; the port schedules it at once, so its first attempt runs alongside
+            // the accesses below.
             const inlineRelay =
               found.relayed?.workspaces.some((item) => 'checkpoint' in item) === true;
             const preparedDeliveries = new Map<string, { id: string; frameHex: string }>();
@@ -1290,49 +1240,9 @@ export function makeAccountPairing(input: {
                 rememberDesktopE2eeFailure('account-pairing-key-delivery', scheduled.failure);
               else if (Effect.isEffect(scheduled.success)) firstPasses.push(scheduled.success);
             }
-            // Invitation network calls run concurrently; journaling stays sequential.
-            const issuedByWorkspace = yield* Effect.forEach(
-              committed,
-              (item) =>
-                Effect.map(
-                  item.journaled.invitation
-                    ? Effect.succeed(null)
-                    : Effect.result(
-                        item.workspace.invitation(new Uint8Array(item.journaled.record))
-                      ),
-                  (issued: Result.Result<Uint8Array | null, unknown> | null) => ({
-                    ...item,
-                    issued,
-                  })
-                ),
-              { concurrency: WORKSPACE_CONCURRENCY }
-            );
-            for (const { workspace, journaled, issued } of issuedByWorkspace) {
-              let invitation: Uint8Array | null = journaled.invitation
-                ? new Uint8Array(journaled.invitation)
-                : null;
-              let history = false;
-              if (issued) {
-                // A successful `null` means this signer cannot endorse a snapshot (a
-                // Member): deliver through history. A failure stays awaiting delivery.
-                invitation = Result.isSuccess(issued) ? issued.success : null;
-                history = Result.isSuccess(issued) && issued.success === null;
-                if (invitation)
-                  yield* sql(
-                    store.setAdmissionInvitation(
-                      workspace.workspaceId,
-                      journaled.signing_key,
-                      invitation
-                    )
-                  );
-              }
-              if (history) deliverable.push({ workspace, journaled, invitation: null });
-              else if (!invitation) outcomes.set(workspace.workspaceId, 'awaiting-delivery');
-              else deliverable.push({ workspace, journaled, invitation });
-            }
-            // One approval covers every workspace this device admitted: while any still
-            // awaits its invitation, nothing is published, so the new device never reads
-            // a partial approval as leaving a workspace out. The retry publishes it whole.
+            // Every committed admission is delivered through the new device's verified
+            // history (formats-v1 §17.2): no snapshot invitation is signed or relayed.
+            const deliverable = committed;
             const withheld = [...outcomes.values()].includes('awaiting-delivery');
             if (withheld)
               for (const item of deliverable)
@@ -1345,7 +1255,6 @@ export function makeAccountPairing(input: {
                   genesis: item.workspace.genesis,
                   approver: item.workspace.deviceId,
                   record: new Uint8Array(item.journaled.record),
-                  invitation: item.invitation,
                 }))
               );
               const bytes = yield* fromResult(encodePairingApproval(approval), 'invalid-input');
@@ -1374,7 +1283,6 @@ export function makeAccountPairing(input: {
                 deliverable.map((item, index) => ({
                   ...accesses[index]!,
                   genesisHash: item.journaled.genesis,
-                  invitationHex: hex(item.invitation ?? NO_INVITATION),
                   ...(inlineRelay ? { admissionRecordHex: hex(item.journaled.record) } : {}),
                   ...(preparedDeliveries.has(item.workspace.workspaceId)
                     ? { delivery: preparedDeliveries.get(item.workspace.workspaceId)! }

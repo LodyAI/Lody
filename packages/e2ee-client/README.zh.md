@@ -160,7 +160,8 @@ deviceId，包装 AAD 绑定 deviceId。打开身份时把种子解包成作用�
   加密公钥与所声明的一致。
 - 账号配对请求行为 `[genesis, possessionEvidence, credentialHash]`（formats-v1 §17.1）。
   批准方会话先按自己的成员身份校验每行证据再签名；批准消息写明 `approverDeviceId`，
-  并绑定每行的 v2 准入记录哈希。`invitationDigest` 保留到第 5 阶段停用快照邀请为止。
+  并以 `[genesis, admissionRecordHash]` 绑定每行的 v2 准入记录哈希（formats-v1 §17.2）。
+  不再携带快照邀请：新设备从已验证历史安装每个获批工作区。
 - 成员 key package 为 `version: 2`，是一个不带外层 hex 的 JSON 对象，携带
   `join-evidence/v1` 证据（formats-v1 §18.1）。
 
