@@ -87,6 +87,8 @@ export interface SnapshotDownload {
   readonly consumed: () => number;
   /** Bytes of accepted chunks, never above the manifest's `totalBytes`. */
   readonly retained: () => number;
+  /** Bytes still chargeable; a reader fetches chunk `next()` only when this covers its length. */
+  readonly remaining: () => number;
   /**
    * Charges `bytes` received from the network as they arrive; `oversize` once the total would
    * exceed `min(B, totalBytes)`, after which the reader must abort. Charges are never refunded,
@@ -125,6 +127,7 @@ export function makeSnapshotDownload(
       chunkLength: (index: number) => snapshotChunkLength(manifest, index),
       consumed: () => consumed,
       retained: () => retained,
+      remaining: () => Math.max(0, limit - consumed),
       charge: (bytes: number) => {
         if (!Number.isSafeInteger(bytes) || bytes < 0) return fail('canonical');
         consumed = Math.min(consumed + bytes, limit + 1);

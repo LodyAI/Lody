@@ -108,7 +108,7 @@ describe('checkpoint snapshot HTTP reader', () => {
     expect(code(await run(readSnapshotManifest(short.access, budget, digest)))).toBe('truncated');
   });
 
-  it('charges a rejected chunk against the budget and stops reading once it is spent', async () => {
+  it('charges a rejected chunk against the budget and refuses a retry it can no longer cover before requesting it', async () => {
     const tampered = new Uint8Array(snapshotBytes);
     tampered[3]! ^= 1;
     let served = 0;
@@ -126,9 +126,11 @@ describe('checkpoint snapshot HTTP reader', () => {
     const { download } = Result.getOrThrow(await run(readSnapshotManifest(access, tight, digest)));
     expect(code(await run(readSnapshotChunk(access, download)))).toBe('invalid');
     expect(download.consumed()).toBe(snapshot.totalBytes);
+    expect(download.remaining()).toBe(0);
     expect(code(await run(readSnapshotChunk(access, download)))).toBe('oversize');
-    expect(second.state.pulled).toBeLessThan(16);
-    expect(download.consumed()).toBe(snapshot.totalBytes + 1);
+    expect(served).toBe(1);
+    expect(second.state.pulled).toBe(0);
+    expect(download.consumed()).toBe(snapshot.totalBytes);
     expect(download.retained()).toBe(0);
   });
 

@@ -71,7 +71,8 @@ export type E2eeWorkspaceHistoryRequest = {
   /** CLI identity supplements account authentication, never ledger authority. */
   cliToken?: string;
   credential?: string;
-  /** Opaque nextCursor from the previous page; omit on the first page. */
+  /** Opaque nextCursor from the previous page; omit on the first page. A new-mode cursor pins
+   * the first page's ledger head, so it alone continues paging; `checkpoint` is not required. */
   cursor?: string;
   /** Endpoint-independent position from an earlier response; mutually exclusive with cursor. */
   after?: string;

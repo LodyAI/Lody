@@ -218,12 +218,14 @@ export const readSnapshotManifest = (
 /**
  * Streams chunk `download.next()` and accepts it: the body may not exceed that chunk's exact
  * length, and every received byte is charged to the download first, so a rejected or aborted
- * chunk still counts and the read stops once the download's limit is spent. Interruption aborts
- * the request and charges nothing further.
+ * chunk still counts and the read stops once the download's limit is spent. A chunk the remaining
+ * limit cannot cover is refused before any request. Interruption aborts the request and charges
+ * nothing further.
  */
 export const readSnapshotChunk = (access: SnapshotRouteAccess, download: SnapshotDownload) =>
   Effect.suspend(() => {
     const index = download.next();
+    if (download.remaining() < download.chunkLength(index)) return Effect.fail(failed('oversize'));
     return attempt(access, async (signal) => {
       const response = await request(
         access,
