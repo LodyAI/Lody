@@ -742,6 +742,7 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
           };
         }
       }
+      let preRefreshVerifiedLocalHead: Bytes.RecordHash | undefined;
       let classified = yield* Effect.fromResult(
         classifyLedgerClaim(view, input.ledgerPosition, input.ledgerHead)
       );
@@ -761,11 +762,17 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
             clearPending();
             return { status: 'match' };
           }
+          preRefreshVerifiedLocalHead = resolved.hash;
           classified = { status: 'conflict', localHead: resolved.hash };
         } else {
           clearPending();
           return { status: 'match' };
         }
+      } else if (
+        classified.status === 'conflict' &&
+        (input.ledgerPosition === view.length - 1 || input.ledgerPosition === 0)
+      ) {
+        preRefreshVerifiedLocalHead = classified.localHead;
       }
       const refreshed = yield* refreshOnce;
       if (!refreshed) {
@@ -816,46 +823,59 @@ export const makeCliE2eeExecutionAuthorization = Effect.fn('CliE2eeExecutionAuth
       classified = yield* Effect.fromResult(
         classifyLedgerClaim(view, input.ledgerPosition, input.ledgerHead)
       );
+      let localHead: Bytes.RecordHash;
       if (classified.status === 'unknown') {
-        scheduleBackgroundVerification(genesisHex, input, classified.reason);
-        return { status: 'unknown', reason: classified.reason };
-      }
-      let localHead = classified.localHead;
-      if (input.ledgerPosition < view.length - 1 && options.runtime.resolveVerifiedHistoricalHash) {
-        const resolved = yield* options.runtime.resolveVerifiedHistoricalHash(input.ledgerPosition);
-        if (resolved.status !== 'verified') {
-          if (input.ledgerPosition === 0) {
-            const genesisRecordHash = Result.getOrThrow(Bytes.recordHash(view.genesis.toBytes()));
-            if (genesisRecordHash.equals(input.ledgerHead)) {
-              clearPending();
-              return { status: 'match' };
-            }
-            localHead = genesisRecordHash;
-          } else {
-            const savedLocalHead = persistedVerifiedLocalHead();
-            const savedHash = savedLocalHead
-              ? Bytes.recordHash(Buffer.from(savedLocalHead, 'hex'))
-              : undefined;
-            if (savedHash && Result.isSuccess(savedHash)) {
-              if (savedHash.success.equals(input.ledgerHead)) {
+        if (preRefreshVerifiedLocalHead) {
+          localHead = preRefreshVerifiedLocalHead;
+        } else {
+          scheduleBackgroundVerification(genesisHex, input, classified.reason);
+          return { status: 'unknown', reason: classified.reason };
+        }
+      } else {
+        localHead = classified.localHead;
+        if (
+          input.ledgerPosition < view.length - 1 &&
+          options.runtime.resolveVerifiedHistoricalHash
+        ) {
+          const resolved = yield* options.runtime.resolveVerifiedHistoricalHash(
+            input.ledgerPosition
+          );
+          if (resolved.status !== 'verified') {
+            if (preRefreshVerifiedLocalHead) {
+              localHead = preRefreshVerifiedLocalHead;
+            } else if (input.ledgerPosition === 0) {
+              const genesisRecordHash = Result.getOrThrow(Bytes.recordHash(view.genesis.toBytes()));
+              if (genesisRecordHash.equals(input.ledgerHead)) {
                 clearPending();
                 return { status: 'match' };
               }
-              localHead = savedHash.success;
+              localHead = genesisRecordHash;
             } else {
-              scheduleBackgroundVerification(genesisHex, input, 'pending-verification');
-              return { status: 'unknown', reason: 'pending-verification' };
+              const savedLocalHead = persistedVerifiedLocalHead();
+              const savedHash = savedLocalHead
+                ? Bytes.recordHash(Buffer.from(savedLocalHead, 'hex'))
+                : undefined;
+              if (savedHash && Result.isSuccess(savedHash)) {
+                if (savedHash.success.equals(input.ledgerHead)) {
+                  clearPending();
+                  return { status: 'match' };
+                }
+                localHead = savedHash.success;
+              } else {
+                scheduleBackgroundVerification(genesisHex, input, 'pending-verification');
+                return { status: 'unknown', reason: 'pending-verification' };
+              }
             }
+          } else if (resolved.hash.equals(input.ledgerHead)) {
+            clearPending();
+            return { status: 'match' };
+          } else {
+            localHead = resolved.hash;
           }
-        } else if (resolved.hash.equals(input.ledgerHead)) {
+        } else if (classified.status === 'match') {
           clearPending();
           return { status: 'match' };
-        } else {
-          localHead = resolved.hash;
         }
-      } else if (classified.status === 'match') {
-        clearPending();
-        return { status: 'match' };
       }
       const conflictResult = yield* recordVerifiedConflict(view, input, localHead);
       if (conflictResult.settled) {

@@ -5423,6 +5423,54 @@ describe('5E fork claims and owner resolution (formats-v1 §8.2, §15.1)', () =>
               evidence: Uint8Array.of(12, 1),
             })
           ).toEqual({ status: 'conflict', ownerMembership: false, halted: false });
+
+          const tipPosBeforeAdvance = fixture.records.length - 1;
+          const extraMember = yield* memberCustody.prepareDevice();
+          const extraJoinReq = yield* prepareJoinRequest({
+            genesis: fixture.genesis,
+            requestId: Result.getOrThrow(Bytes.requestId(new Uint8Array(16).fill(86))),
+            userId: Result.getOrThrow(Bytes.userId(new Uint8Array(32).fill(87))),
+            encryptionPublicKey: extraMember.enc,
+            expiresAt: null,
+            signer: extraMember,
+          });
+          const extraRecord = yield* signLedgerRecord(
+            Result.getOrThrow(
+              prepareLedgerCommand(fixture.current, fixture.owner.publicKey, {
+                _tag: 'AdmitMember',
+                membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(88))),
+                request: extraJoinReq,
+              })
+            ),
+            fixture.owner
+          );
+          const advancedRecords = [...fixture.records, extraRecord];
+          const tipAdvanceJournal = lazyExecutionJournal(
+            join(directory, 'tip-advance-history-unavailable.sqlite'),
+            () => io.wall
+          );
+          const tipAdvanceAuth = yield* makeCliE2eeExecutionAuthorization({
+            workspaceId: 'workspace',
+            credential: fixture.credential,
+            runtime: {
+              ...trackedRuntime,
+              resolveVerifiedHistoricalHash: () =>
+                Effect.succeed({ status: 'unavailable' } as const),
+            },
+            forkJournal: tipAdvanceJournal,
+            cloud: {
+              getHistory: async (input) => page(advancedRecords, input.fromIndex ?? 0),
+            },
+          }).pipe(Effect.provideService(Clock.Clock, clock));
+          const fakeTipHead = Result.getOrThrow(Bytes.recordHash(new Uint8Array(32).fill(0x3f)));
+          expect(
+            yield* tipAdvanceAuth.checkLedgerClaim({
+              signerDeviceId: Result.getOrThrow(Bytes.deviceId(fixture.owner.deviceId)),
+              ledgerPosition: tipPosBeforeAdvance,
+              ledgerHead: fakeTipHead,
+              evidence: Uint8Array.of(13, 1),
+            })
+          ).toEqual({ status: 'conflict', ownerMembership: true, halted: true });
         })
       )
   );
