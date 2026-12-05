@@ -522,6 +522,101 @@ describe('checkpoint join through the Lab host (specs/e2ee/snapshot-join.md)', (
             expect(manifestFetches).toBe(1);
             expect(chunkFetches).toBe(1);
             expect(Buffer.from(coalesced.a).equals(Buffer.from(coalesced.b))).toBe(true);
+
+            let shortDeclaredAttempt = 0;
+            let shortBodyPulled = false;
+            const shortDeclaredFetch: typeof globalThis.fetch = async (input, init) => {
+              const url = new Request(input, init).url;
+              if (!url.includes('/chunks/') || shortDeclaredAttempt++ > 0) {
+                return joinerAuth.fetch(input, init);
+              }
+              const body = new ReadableStream<Uint8Array>(
+                {
+                  pull(controller) {
+                    shortBodyPulled = true;
+                    controller.enqueue(chunk0.body.subarray(0, chunk0.body.length - 1));
+                    controller.close();
+                  },
+                },
+                { highWaterMark: 0 }
+              );
+              return new Response(body, {
+                status: 200,
+                headers: { 'content-length': String(chunk0.body.length - 1) },
+              });
+            };
+            const shortDeclaredOutcome = yield* Effect.gen(function* () {
+              const src = yield* LedgerJoinSource;
+              const first = yield* Effect.result(src.readSnapshot(digest, chunk0.body.length));
+              const second = yield* src.readSnapshot(digest, chunk0.body.length);
+              return { first, second };
+            }).pipe(
+              Effect.provide(
+                labJoinSource({
+                  baseUrl: host.baseUrl,
+                  genesis: f.anchor,
+                  fetch: shortDeclaredFetch,
+                })
+              )
+            );
+            expect(refusalOf(shortDeclaredOutcome.first)).toEqual(
+              expect.objectContaining({ status: 200, code: 'truncated' })
+            );
+            expect(shortBodyPulled).toBe(false);
+            expect(shortDeclaredOutcome.second.length).toBe(chunk0.body.length);
+
+            let tightenedManifestFetches = 0;
+            let tightenedChunkFetches = 0;
+            const tightenedEntered = yield* Deferred.make<void>();
+            const tightenedRelease = yield* Deferred.make<void>();
+            const tightenedFetch: typeof globalThis.fetch = async (input, init) => {
+              const url = new Request(input, init).url;
+              if (url.endsWith('/manifest')) {
+                tightenedManifestFetches++;
+                if (tightenedManifestFetches === 1) {
+                  Deferred.doneUnsafe(tightenedEntered, Exit.void);
+                  await Effect.runPromise(Deferred.await(tightenedRelease));
+                }
+              } else if (url.includes('/chunks/')) {
+                tightenedChunkFetches++;
+              }
+              return joinerAuth.fetch(input, init);
+            };
+            const tightenedOutcome = yield* Effect.gen(function* () {
+              const src = yield* LedgerJoinSource;
+              const wideFiber = yield* Effect.forkChild(
+                Effect.result(src.readSnapshot(digest, chunk0.body.length))
+              );
+              yield* Deferred.await(tightenedEntered);
+              const tightFiber = yield* Effect.forkChild(
+                Effect.result(src.readSnapshot(digest, chunk0.body.length - 1))
+              );
+              yield* Effect.yieldNow;
+              Deferred.doneUnsafe(tightenedRelease, Exit.void);
+              const [wide, tight] = yield* Effect.all([
+                Fiber.join(wideFiber),
+                Fiber.join(tightFiber),
+              ]);
+              const retryWide = yield* src.readSnapshot(digest, chunk0.body.length);
+              return { wide, tight, retryWide };
+            }).pipe(
+              Effect.provide(
+                labJoinSource({
+                  baseUrl: host.baseUrl,
+                  genesis: f.anchor,
+                  fetch: tightenedFetch,
+                })
+              )
+            );
+            expect(refusalOf(tightenedOutcome.wide)).toEqual(
+              expect.objectContaining({ code: 'oversize' })
+            );
+            expect(refusalOf(tightenedOutcome.tight)).toEqual(
+              expect.objectContaining({ code: 'oversize' })
+            );
+            expect(tightenedManifestFetches).toBe(2);
+            expect(tightenedChunkFetches).toBe(1);
+            expect(tightenedOutcome.retryWide.length).toBe(chunk0.body.length);
           })
         )
       );

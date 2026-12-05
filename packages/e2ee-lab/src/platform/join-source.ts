@@ -125,9 +125,17 @@ export const labJoinSource = (input: {
             error instanceof LedgerLogError ? error : refused(null, error.code)
           )
         );
-      const fetchBody = (path: string, maxBytes: number, onChunk?: (byteLength: number) => void) =>
+      const fetchBody = (
+        path: string,
+        maxBytes: number | (() => number),
+        options?: {
+          readonly exactLength?: boolean;
+          readonly onChunk?: (byteLength: number) => void;
+        }
+      ) =>
         Effect.tryPromise({
           try: async (signal) => {
+            const cap = () => (typeof maxBytes === 'function' ? maxBytes() : maxBytes);
             const response = await transport(new URL(path, origin), {
               method: 'GET',
               redirect: 'error',
@@ -157,9 +165,15 @@ export const labJoinSource = (input: {
             if (encoding !== null && encoding.trim().toLowerCase() !== 'identity')
               throw fail('encoded');
             if (declared < 0) throw fail('missing-length');
-            if (declared > maxBytes) throw fail('oversize');
+            const limit = cap();
+            if (declared > limit) throw fail('oversize');
+            if (options?.exactLength && declared !== limit) throw fail('truncated');
             const bytes = response.body
-              ? await readBoundedBody(response.body, declared, onChunk)
+              ? await readBoundedBody(
+                  response.body,
+                  () => Math.min(declared, cap()),
+                  options?.onChunk
+                )
               : new Uint8Array();
             if (bytes === undefined) throw refused(200, 'oversize');
             if (bytes.length !== declared) throw refused(200, 'truncated');
@@ -197,35 +211,34 @@ export const labJoinSource = (input: {
             snapshotInFlight.set(digestHex, entry);
             const step = <A>(result: Result.Result<A, { readonly code: string }>) =>
               Effect.fromResult(Result.mapError(result, (error) => refused(null, error.code)));
+            const currentCap = () => Math.min(budget, entry.minBudget);
             const work = Effect.gen(function* () {
               let active = snapshotDownloads.get(digestHex);
               if (active?.exhausted) {
-                if (budget <= active.budget) return yield* refused(null, 'oversize');
-                const manifest = yield* step(
-                  decodeSnapshotManifest(
-                    yield* fetchBody(
-                      e2eeSnapshotManifestPath(workspace, digestHex),
-                      maxSnapshotManifestBytes(budget)
-                    ),
-                    budget
-                  )
+                if (currentCap() <= active.budget) return yield* refused(null, 'oversize');
+                const manifestBytes = yield* fetchBody(
+                  e2eeSnapshotManifestPath(workspace, digestHex),
+                  () => maxSnapshotManifestBytes(currentCap())
                 );
-                const download = yield* step(makeSnapshotDownload(manifest, digest, budget));
+                const manifestCap = currentCap();
+                if (manifestBytes.length > maxSnapshotManifestBytes(manifestCap))
+                  return yield* refused(null, 'oversize');
+                const manifest = yield* step(decodeSnapshotManifest(manifestBytes, manifestCap));
+                const download = yield* step(makeSnapshotDownload(manifest, digest, manifestCap));
                 if (active.consumed > 0) yield* step(download.charge(active.consumed));
-                active = { exhausted: false, manifest, download, budget };
+                active = { exhausted: false, manifest, download, budget: manifestCap };
                 snapshotDownloads.set(digestHex, active);
               } else if (!active) {
-                const manifest = yield* step(
-                  decodeSnapshotManifest(
-                    yield* fetchBody(
-                      e2eeSnapshotManifestPath(workspace, digestHex),
-                      maxSnapshotManifestBytes(budget)
-                    ),
-                    budget
-                  )
+                const manifestBytes = yield* fetchBody(
+                  e2eeSnapshotManifestPath(workspace, digestHex),
+                  () => maxSnapshotManifestBytes(currentCap())
                 );
-                const download = yield* step(makeSnapshotDownload(manifest, digest, budget));
-                active = { exhausted: false, manifest, download, budget };
+                const manifestCap = currentCap();
+                if (manifestBytes.length > maxSnapshotManifestBytes(manifestCap))
+                  return yield* refused(null, 'oversize');
+                const manifest = yield* step(decodeSnapshotManifest(manifestBytes, manifestCap));
+                const download = yield* step(makeSnapshotDownload(manifest, digest, manifestCap));
+                active = { exhausted: false, manifest, download, budget: manifestCap };
                 snapshotDownloads.set(digestHex, active);
               }
               const { manifest, download } = active;
@@ -243,7 +256,7 @@ export const labJoinSource = (input: {
                 }
               };
               while (download.next() < manifest.totalChunks) {
-                const cap = Math.min(budget, entry.minBudget);
+                const cap = currentCap();
                 const index = download.next();
                 const expected = download.chunkLength(index);
                 if (
@@ -255,14 +268,13 @@ export const labJoinSource = (input: {
                   return yield* refused(null, 'oversize');
                 }
                 const fetched = yield* Effect.result(
-                  fetchBody(
-                    e2eeSnapshotChunkPath(workspace, digestHex, index),
-                    expected,
-                    (byteLength) => {
+                  fetchBody(e2eeSnapshotChunkPath(workspace, digestHex, index), expected, {
+                    exactLength: true,
+                    onChunk: (byteLength) => {
                       const charged = download.charge(byteLength);
                       if (Result.isFailure(charged)) throw refused(null, charged.failure.code);
-                    }
-                  )
+                    },
+                  })
                 );
                 if (Result.isFailure(fetched)) {
                   markExhaustedIfNeeded();
