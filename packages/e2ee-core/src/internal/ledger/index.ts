@@ -66,3 +66,12 @@ export {
   verifiedRecordLength,
   checkpointDigestOfView,
 } from './replay';
+export {
+  EMAIL_FIRST_USE_SNAPSHOT_BUDGET_BYTES,
+  snapshotDownloadBudget,
+  decodeSnapshotManifest,
+  maxSnapshotManifestBytes,
+  makeSnapshotDownload,
+  type SnapshotDownload,
+} from './snapshot-archive';
+export type { SnapshotManifestV7 } from './state-v7';
