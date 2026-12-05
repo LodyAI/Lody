@@ -3,9 +3,9 @@ import { resolvePlatformKind, type PlatformKind } from '@lody/shared/platform-ki
 import { getLocalWorkspaceCatalogPath } from '@lody/shared/node/local-workspace-catalog'
 import {
   getInstallationProfile,
+  isNativeEncryptedWorkspaceEnabled,
   isNativeWorkspaceMetaEnabled
 } from '@lody/shared/node/installation-profile'
-import { isNativeEncryptedWorkspaceEnabled } from '@lody/shared/node/native-repo'
 import type { ElectronLocalPlatformSnapshot } from '@lody/shared/electron-ipc'
 import { parseLocalPlatformSnapshot } from './local-platform-snapshot'
 import { resolveDesktopProfile } from './desktop-channel'

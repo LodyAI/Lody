@@ -233,12 +233,7 @@ export async function syncNativeColdRooms(
 export const isNativeWorkspaceMetaEnabled = (env: NodeJS.ProcessEnv = process.env) =>
   env.LODY_NATIVE_WORKSPACE_META === '1';
 
-/**
- * Phase 1 of specs/native-engine-cloud-e2ee.md: encrypted workspaces on the
- * native engine. Read together with {@link isNativeWorkspaceMetaEnabled}.
- */
-export const isNativeEncryptedWorkspaceEnabled = (env: NodeJS.ProcessEnv = process.env) =>
-  env.LODY_NATIVE_E2EE === '1';
+export { isNativeEncryptedWorkspaceEnabled } from './installation-profile';
 
 /** How this process starts the separate host when none is running. */
 export interface NativeRepoHostLauncher {
