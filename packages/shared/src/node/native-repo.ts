@@ -8,7 +8,7 @@ import {
   readEngineEndpoint,
   type EngineNotServingError,
 } from '@loro-dev/loro-repo-client/node';
-import { RepoRpcError } from '@loro-dev/loro-repo-client';
+import { ENGINE_CAPABILITIES, RepoRpcError } from '@loro-dev/loro-repo-client';
 import type {
   FlockChangesUpdate,
   FlockKey,
@@ -188,12 +188,45 @@ export function setNativeNamespaceRemote(
 /** A cold read waits this long for its pull; an offline or slow remote then reads local state. */
 export const NATIVE_COLD_SYNC_MS = 5_000;
 
+type ColdSyncBatch = {
+  readonly rooms: Map<string, RoomKey>;
+  readonly done: Promise<boolean>;
+  readonly resolve: (pulled: boolean) => void;
+};
+const coldSyncBatches = new WeakMap<RepoClient, Map<string, ColdSyncBatch>>();
+
+function enqueueColdPull(
+  client: RepoClient,
+  namespace: string,
+  remoteId: string,
+  rooms: readonly RoomKey[]
+): Promise<boolean> {
+  let byTarget = coldSyncBatches.get(client);
+  if (!byTarget) coldSyncBatches.set(client, (byTarget = new Map()));
+  const batchKey = `${namespace}\0${remoteId}`;
+  let batch = byTarget.get(batchKey);
+  if (!batch) {
+    let resolve!: (pulled: boolean) => void;
+    const done = new Promise<boolean>((res) => (resolve = res));
+    const roomMap = new Map<string, RoomKey>();
+    batch = { rooms: roomMap, done, resolve };
+    byTarget.set(batchKey, batch);
+    const current = batch;
+    queueMicrotask(() => {
+      if (byTarget?.get(batchKey) === current) byTarget.delete(batchKey);
+      client.syncRooms(namespace, [...current.rooms.values()], remoteId, { pullOnly: true }).then(
+        () => current.resolve(true),
+        () => current.resolve(false)
+      );
+    });
+  }
+  for (const room of rooms) batch.rooms.set(`${room.kind}\0${room.id}`, room);
+  return batch.done;
+}
+
 /**
- * Pulls `rooms` from the namespace's remote before a read of state this process has
- * not observed: the engine otherwise answers from its local copy, empty for a room
- * another device wrote. Bounded; a failure or timeout leaves the local read.
- * `once` skips rooms this process already pulled (a live observation keeps them
- * current afterwards); a failed pull is retried by the next read.
+ * Pulls `rooms` from the namespace's remote (`pullOnly`, coalesced per microtask)
+ * before a cold read. Bounded; `once` skips rooms already pulled.
  */
 export async function syncNativeColdRooms(
   client: RepoClient,
@@ -210,10 +243,7 @@ export async function syncNativeColdRooms(
   if (!pending.length) return;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const pulled = await Promise.race([
-    client.syncRooms(namespace, pending, remoteId).then(
-      () => true,
-      () => false
-    ),
+    enqueueColdPull(client, namespace, remoteId, pending),
     new Promise<false>((resolve) => {
       timer = setTimeout(() => resolve(false), options.timeoutMs ?? NATIVE_COLD_SYNC_MS);
     }),
@@ -237,7 +267,7 @@ export async function pullNativeRooms(
   if (!remoteId) return false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([
-    client.syncRooms(namespace, rooms, remoteId).then(
+    client.syncRooms(namespace, rooms, remoteId, { pullOnly: true }).then(
       (report) => report.blockedRooms === 0,
       () => false
     ),
@@ -296,9 +326,15 @@ class OutdatedHostError extends Error {
   }
 }
 
+/** Capabilities this build requires from a running native engine host. */
+export const REQUIRED_NATIVE_ENGINE_CAPABILITIES: readonly string[] = [
+  ...new Set([...ENGINE_CAPABILITIES, 'route_tail', 'room_expiry', 'sync_rooms_pull_only']),
+];
+
 async function openTransport(dataDir: string) {
   const endpoint = await readEngineEndpoint(dataDir);
-  if (!engineSatisfies(endpoint)) throw new OutdatedHostError(endpoint.build);
+  if (!engineSatisfies(endpoint, REQUIRED_NATIVE_ENGINE_CAPABILITIES))
+    throw new OutdatedHostError(endpoint.build);
   return connectSocketTransport(endpoint.socket);
 }
 

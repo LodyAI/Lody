@@ -46,12 +46,16 @@ import type { SessionHistory, SessionId } from '../src';
 import {
   connectNativeRepo,
   importLegacyRoom,
+  pullNativeRooms,
   readLegacyBacklogProgress,
+  REQUIRED_NATIVE_ENGINE_CAPABILITIES,
+  setNativeNamespaceRemote,
   settleLegacyBacklogItem,
+  syncNativeColdRooms,
   type LegacyFlockBundle,
 } from '../src/node/native-repo';
-import { commitFlockPayloads } from '../src/node/native-flock-docs';
-import { commitDocUpdates } from '../src/node/native-docs';
+import { commitFlockPayloads, setNativeRoomExpiry } from '../src/node/native-flock-docs';
+import { commitDocUpdates, nativeRoutesTodayPages } from '../src/node/native-docs';
 import { replayLegacyShortcutStore } from '../src/native-legacy-backlog';
 import { FileSystemStorageAdaptor } from 'loro-repo/storage/filesystem';
 import { createNativeWorkspaceMeta } from '../src/node/native-workspace-meta';
@@ -1632,7 +1636,9 @@ describe('natively owned Today pages', () => {
   const pageId = getTodayDocId('local:member', '2026-12-05' as TodayDate);
   /** One device's renderer: a replica through the engine, with the editor's outline and undo. */
   const open = async (client: RepoClient) => {
-    const repo = await LoroRepo.create({ externalDocs: createNativeDocs(client, ns, isNativeDocId) });
+    const repo = await LoroRepo.create({
+      externalDocs: createNativeDocs(client, ns, isNativeDocId),
+    });
     cleanups.push(() => repo.destroy());
     const { doc } = await repo.openPersistedDoc(pageId);
     const outline = openTodayOutline(doc);
@@ -1721,5 +1727,70 @@ describe('natively owned Today pages', () => {
     expect(openTodayOutline(stored).getAllNodes()[0]?.text).toBe('online offline');
     const b = await open(await peer(dataDir));
     expect(b.texts()).toEqual(['online offline']);
+  });
+
+  it('requires route_tail, room_expiry, and sync_rooms_pull_only and supports expiry + Today routing on 0.2.0-next.3', async () => {
+    expect(REQUIRED_NATIVE_ENGINE_CAPABILITIES).toEqual(
+      expect.arrayContaining(['route_tail', 'room_expiry', 'sync_rooms_pull_only'])
+    );
+    const { dataDir, connection } = await setup();
+    const endpoint = await readEngineEndpoint(dataDir);
+    expect(engineSatisfies(endpoint, REQUIRED_NATIVE_ENGINE_CAPABILITIES)).toBe(true);
+    for (const omitted of ['route_tail', 'room_expiry', 'sync_rooms_pull_only']) {
+      expect(
+        engineSatisfies(
+          {
+            ...endpoint,
+            capabilities: endpoint.capabilities.filter((cap) => cap !== omitted),
+          },
+          REQUIRED_NATIVE_ENGINE_CAPABILITIES
+        )
+      ).toBe(false);
+    }
+    expect(await nativeRoutesTodayPages(connection.client)).toBe(true);
+    const fiRoom = { kind: 'flock' as const, id: `${ns}:fi:s-expiry` };
+    await connection.client.createRoom(ns, fiRoom, 'plaintext');
+    expect(await setNativeRoomExpiry(connection.client, ns, fiRoom, 60_000)).toBe(true);
+  });
+
+  it('coalesces concurrent same-turn cold pulls with pullOnly and passes pullOnly in pullNativeRooms', async () => {
+    const calls: Array<{
+      namespace: string;
+      rooms: readonly { kind: string; id: string }[];
+      remoteId: string | undefined;
+      options: { pullOnly?: boolean } | undefined;
+    }> = [];
+    const fakeClient = {
+      syncRooms: async (
+        namespace: string,
+        rooms: readonly { kind: string; id: string }[],
+        remoteId?: string,
+        options?: { pullOnly?: boolean }
+      ) => {
+        calls.push({ namespace, rooms, remoteId, options });
+        return { pulledRooms: rooms.length, pushedRows: 0, blockedRooms: 0 };
+      },
+    } as unknown as RepoClient;
+    setNativeNamespaceRemote(fakeClient, ns, 'remote-1');
+    const r1 = { kind: 'loro_doc' as const, id: 'session-a' };
+    const r2 = { kind: 'loro_doc' as const, id: 'session-b' };
+    const r3 = { kind: 'loro_doc' as const, id: 'session-c' };
+    await Promise.all([
+      syncNativeColdRooms(fakeClient, ns, [r1], { once: true }),
+      syncNativeColdRooms(fakeClient, ns, [r2, r1], { once: true }),
+      syncNativeColdRooms(fakeClient, ns, [r3], { once: true }),
+    ]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.options).toEqual({ pullOnly: true });
+    expect(calls[0]!.rooms.map((r) => r.id).sort()).toEqual([
+      'session-a',
+      'session-b',
+      'session-c',
+    ]);
+    await syncNativeColdRooms(fakeClient, ns, [r1, r2], { once: true });
+    expect(calls).toHaveLength(1);
+    expect(await pullNativeRooms(fakeClient, ns, [r1])).toBe(true);
+    expect(calls).toHaveLength(2);
+    expect(calls[1]!.options).toEqual({ pullOnly: true });
   });
 });
