@@ -613,76 +613,78 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
       ).pipe(Effect.mapError(() => failure('local-history-recovery-required')));
       if (!restoredOriginView.genesis.equals(genesis))
         return yield* failure('local-evidence-conflict');
-      const suffixRows = yield* loadOriginalsPaged(retainedOrigin.state.length - 1);
-      const suffixOriginals = suffixRows.map((row) => row.record);
-      const rebuiltView =
-        suffixOriginals.length > 0
-          ? yield* extendLedgerEffect(restoredOriginView, suffixOriginals, endpoint).pipe(
-              Effect.mapError((error) =>
-                error instanceof LedgerError &&
-                ![
-                  'native-unavailable',
-                  'upgrade-required',
-                  'unknown-version',
-                  'unknown-operation',
-                ].includes(error.code)
-                  ? failure('local-history-recovery-required')
-                  : error
-              )
-            )
-          : restoredOriginView;
-      if (!Result.getOrThrow(hasVerifiedTip(rebuiltView, pin)))
-        return yield* failure('local-evidence-conflict');
       const name = `ledger-feed-${randomUUID()}.sqlite`;
-      feed = yield* openFeed(name, retainedOrigin, {
+      const tempFeed = yield* openFeed(name, retainedOrigin, {
         length: retainedOrigin.state.length,
         head: restoredOriginView.head,
       });
       let rebuildCompactedAt = retainedOrigin.state.length;
-      if (suffixRows.length > 0 && lastOriginal.locator) {
+      if (endpoint.length > retainedOrigin.state.length && lastOriginal.locator) {
         let currentOffset = retainedOrigin.offset;
-        let idx = 0;
-        while (idx < suffixRows.length) {
-          const chunkRows: HistoryRow[] = [];
-          let chunkBytes = 0;
-          while (idx < suffixRows.length && chunkRows.length < 1000) {
-            const row = suffixRows[idx]!;
-            if (chunkRows.length > 0 && chunkBytes + row.record.byteLength > 8 * 1024 * 1024) break;
-            chunkRows.push(row);
-            chunkBytes += row.record.byteLength;
-            idx++;
-          }
-          const chunkRecords = chunkRows.map((row) => row.record);
-          const lastChunkRow = chunkRows.at(-1)!;
-          const chunkNextOffset = lastChunkRow.locator ?? lastOriginal.locator;
-          const chunkLength = lastChunkRow.position + 1;
-          yield* feed.accept(
-            {
-              requestOffset: currentOffset,
-              nextOffset: chunkNextOffset,
-              records: chunkRecords,
-              upToDate: idx === suffixRows.length,
-            },
-            { length: chunkLength, head: hashRecordBytes(lastChunkRow.record) }
-          );
-          currentOffset = chunkNextOffset;
-          if (idx < suffixRows.length && chunkLength - rebuildCompactedAt >= 64) {
-            const acceptedView = (yield* feed.current()).view;
-            yield* feed
-              .rebase()
-              .pipe(
-                Effect.provideService(VerifiedLedger, {
-                  current: () => Effect.succeed(acceptedView),
-                  ensureCurrent: () => Effect.void,
-                  upgradeRequired: () => Effect.succeed(null),
-                  canWriteRetainedEpoch: () => Effect.succeed(false),
-                })
-              )
-              .pipe(Effect.ignoreCause);
-            rebuildCompactedAt = chunkLength;
+        let cursorPos = retainedOrigin.state.length - 1;
+        const selectBatch = db.prepare(
+          'SELECT position,record,locator FROM records WHERE position > ? ORDER BY position ASC LIMIT 1000'
+        );
+        for (;;) {
+          const rawRows = yield* sql(() => selectBatch.all(cursorPos) as unknown as HistoryRow[]);
+          if (rawRows.length === 0) break;
+          let batchIdx = 0;
+          while (batchIdx < rawRows.length) {
+            const chunkRows: HistoryRow[] = [];
+            let chunkBytes = 0;
+            while (batchIdx < rawRows.length) {
+              const row = rawRows[batchIdx]!;
+              if (chunkRows.length > 0 && chunkBytes + row.record.byteLength > 8 * 1024 * 1024)
+                break;
+              chunkRows.push(row);
+              chunkBytes += row.record.byteLength;
+              batchIdx++;
+            }
+            const chunkRecords = chunkRows.map((row) => row.record);
+            const lastChunkRow = chunkRows.at(-1)!;
+            const chunkLength = lastChunkRow.position + 1;
+            const isFinalChunk = chunkLength === endpoint.length;
+            const chunkNextOffset = isFinalChunk
+              ? lastOriginal.locator
+              : (lastChunkRow.locator ?? `rebuild:${lastChunkRow.position}`);
+            yield* tempFeed.accept(
+              {
+                requestOffset: currentOffset,
+                nextOffset: chunkNextOffset,
+                records: chunkRecords,
+                upToDate: isFinalChunk,
+              },
+              { length: chunkLength, head: hashRecordBytes(lastChunkRow.record) }
+            );
+            currentOffset = chunkNextOffset;
+            cursorPos = lastChunkRow.position;
+            if (!isFinalChunk && chunkLength - rebuildCompactedAt >= 64) {
+              const acceptedView = (yield* tempFeed.current()).view;
+              yield* tempFeed
+                .rebase()
+                .pipe(
+                  Effect.provideService(VerifiedLedger, {
+                    current: () => Effect.succeed(acceptedView),
+                    ensureCurrent: () => Effect.void,
+                    upgradeRequired: () => Effect.succeed(null),
+                    canWriteRetainedEpoch: () => Effect.succeed(false),
+                  })
+                )
+                .pipe(Effect.ignoreCause);
+              rebuildCompactedAt = chunkLength;
+            }
           }
         }
       }
+      const rebuiltView = (yield* tempFeed.current()).view;
+      if (
+        rebuiltView.length !== endpoint.length ||
+        !rebuiltView.head.equals(endpoint.head) ||
+        !Result.getOrThrow(hasVerifiedTip(rebuiltView, pin))
+      ) {
+        return yield* failure('local-evidence-conflict');
+      }
+      feed = tempFeed;
       compactedAt = rebuildCompactedAt;
       yield* sql(() => {
         db.prepare('UPDATE cache SET name=? WHERE id=1').run(name);
@@ -874,17 +876,45 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
               del.run(row.position, row.head);
             }
           }
-          const currentPin = pinDb.prepare('SELECT count FROM ledger_pin WHERE id=1').get() as
-            | { count?: number }
-            | undefined;
-          if (
-            currentPin &&
-            typeof currentPin.count === 'number' &&
-            view.length > currentPin.count
-          ) {
-            pinDb
-              .prepare('UPDATE ledger_pin SET count=?, head=? WHERE id=1')
-              .run(view.length, view.head.toBytes());
+          const currentPin = pinDb
+            .prepare('SELECT genesis, count, head FROM ledger_pin WHERE id=1')
+            .get() as { genesis?: unknown; count?: unknown; head?: unknown } | undefined;
+          if (currentPin) {
+            if (
+              typeof currentPin.genesis !== 'string' ||
+              currentPin.genesis !== hex(genesis.toBytes())
+            ) {
+              throw failure('local-evidence-conflict');
+            }
+            if (currentPin.head === null && currentPin.count === null) {
+              pinDb
+                .prepare('UPDATE ledger_pin SET count=?, head=? WHERE id=1')
+                .run(view.length, view.head.toBytes());
+            } else {
+              if (
+                typeof currentPin.count !== 'number' ||
+                !Number.isSafeInteger(currentPin.count) ||
+                currentPin.count < 1 ||
+                !(currentPin.head instanceof Uint8Array)
+              ) {
+                throw failure('local-evidence-conflict');
+              }
+              const oldHead = Bytes.recordHash(new Uint8Array(currentPin.head));
+              if (Result.isFailure(oldHead)) throw failure('local-evidence-conflict');
+              if (view.length < currentPin.count) throw failure('local-evidence-conflict');
+              const continuesPin = hasVerifiedTip(view, {
+                length: currentPin.count,
+                head: oldHead.success,
+              });
+              if (Result.isFailure(continuesPin) || !continuesPin.success) {
+                throw failure('local-evidence-conflict');
+              }
+              if (view.length > currentPin.count) {
+                pinDb
+                  .prepare('UPDATE ledger_pin SET count=?, head=? WHERE id=1')
+                  .run(view.length, view.head.toBytes());
+              }
+            }
           }
           pinDb.exec('COMMIT');
         } catch (error) {
@@ -1135,6 +1165,15 @@ export const makeCliE2eeRuntime = Effect.fn('CliE2eeRuntime.open')(function* (op
             } finally {
               pinDb.close();
             }
+          });
+        })
+      ),
+    rollbackUncommittedRecords: (fromLength: number) =>
+      serial.withPermit(
+        Effect.gen(function* () {
+          yield* guard();
+          yield* sql(() => {
+            db.prepare('DELETE FROM records WHERE position >= ?').run(fromLength);
           });
         })
       ),

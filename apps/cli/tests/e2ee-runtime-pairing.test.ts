@@ -6012,7 +6012,7 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
           const refreshFlight = attachedNative.refresh();
           yield* Effect.promise(() => attachedNative.haltSealing());
           expect(holdSealingCalls).toBeGreaterThanOrEqual(1);
-          expect(removeRemoteCalls).toBeGreaterThanOrEqual(1);
+          expect(removeRemoteCalls).toBe(0);
           expect(lastSnapshotEnabled).toBe(false);
           yield* Effect.promise(() =>
             expect(registeredGetToken!({})).rejects.toThrow('native_content_token_unavailable')
@@ -6036,19 +6036,15 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
           > | null = null;
           const haltOrder: string[] = [];
           let staleConfigureRemoteCalls = 0;
-          let failNextRemoveRemote = false;
+          let failNextHoldSealing = false;
+          let externalAttachHalted = false;
           const raceClient = {
             setSnapshotPolicy: async () => undefined,
             setLiveTransport: async () => undefined,
             configureRemote: async () => {
               staleConfigureRemoteCalls++;
             },
-            removeRemote: async () => {
-              if (failNextRemoveRemote) {
-                failNextRemoveRemote = false;
-                throw new Error('remove_remote_failed');
-              }
-            },
+            removeRemote: async () => undefined,
             createRoom: async () => undefined,
             holdRoomInterest: async () => ({
               release: async () => {
@@ -6058,6 +6054,10 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
             subscribeRemoteStatus: async () => ({ unsubscribe: async () => undefined }),
             onConnectionStateChange: () => () => undefined,
             keyringHoldSealing: async () => {
+              if (failNextHoldSealing) {
+                failNextHoldSealing = false;
+                throw new Error('hold_sealing_failed');
+              }
               haltOrder.push('holdSealing');
             },
             setAuthToken: async () => undefined,
@@ -6066,52 +6066,49 @@ describe('5C-3a machine pairing and local handoff checkpoint join', () => {
             flockBatch: async () => undefined,
             subscribeAuthErrors: async () => ({ unsubscribe: async () => undefined }),
           };
-          const raceNative = yield* Effect.promise(() =>
-            attachNativeEncryptedWorkspace({
-              client: raceClient as never,
-              workspaceId: 'workspace-race',
-              genesisHash: fx.genesisHex,
-              writer: 'writer-race',
-              contentToken: () => {
-                if (tokenGate) return tokenGate.promise;
-                return Promise.resolve({
-                  token: 'tok-race',
-                  bucketId: 'bucket-race',
-                  gatewayBaseUrl: 'https://synthetic.convex.site',
-                  expiresIn: 600,
-                });
-              },
-              syncKeyring: async () => ({ mayWrite: true }),
-              pendingWipe: {
-                read: async () => false,
-                write: async () => undefined,
-                clear: async () => undefined,
-              },
-              identities: {
-                record: async () => undefined,
-                list: async () => ['writer-race'],
-                decideRevocation: async () => false,
-                clear: async () => undefined,
-              },
-            })
-          );
-          expect(staleConfigureRemoteCalls).toBe(1);
-          failNextRemoveRemote = true;
-          yield* Effect.promise(() =>
-            expect(raceNative.haltSealing()).rejects.toThrow('remove_remote_failed')
-          );
-          expect(haltOrder[0]).toBe('holdSealing');
           tokenGate = Promise.withResolvers();
-          const tokenRefreshFlight = raceNative.refresh();
-          yield* Effect.promise(() => raceNative.haltSealing());
+          const initialAttachFlight = attachNativeEncryptedWorkspace({
+            client: raceClient as never,
+            workspaceId: 'workspace-race',
+            genesisHash: fx.genesisHex,
+            writer: 'writer-race',
+            isHalted: () => externalAttachHalted,
+            contentToken: () => {
+              if (tokenGate) return tokenGate.promise;
+              return Promise.resolve({
+                token: 'tok-race',
+                bucketId: 'bucket-race',
+                gatewayBaseUrl: 'https://synthetic.convex.site',
+                expiresIn: 600,
+              });
+            },
+            syncKeyring: async () => ({ mayWrite: true }),
+            pendingWipe: {
+              read: async () => false,
+              write: async () => undefined,
+              clear: async () => undefined,
+            },
+            identities: {
+              record: async () => undefined,
+              list: async () => ['writer-race'],
+              decideRevocation: async () => false,
+              clear: async () => undefined,
+            },
+          });
+          externalAttachHalted = true;
           tokenGate.resolve({
-            token: 'tok-late',
+            token: 'tok-initial-halted',
             bucketId: 'bucket-race',
             gatewayBaseUrl: 'https://synthetic.convex.site',
             expiresIn: 600,
           });
-          yield* Effect.promise(() => tokenRefreshFlight);
-          expect(staleConfigureRemoteCalls).toBe(1);
+          const raceNative = yield* Effect.promise(() => initialAttachFlight);
+          expect(staleConfigureRemoteCalls).toBe(0);
+          expect(haltOrder[0]).toBe('holdSealing');
+          failNextHoldSealing = true;
+          yield* Effect.promise(() =>
+            expect(raceNative.haltSealing()).rejects.toThrow('hold_sealing_failed')
+          );
           raceNative.close();
 
           let crossConnOffers = 0;

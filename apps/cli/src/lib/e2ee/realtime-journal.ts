@@ -206,6 +206,10 @@ export class RealtimeJournal {
   >();
   private readonly pendingClose = new Map<Database.Database, unknown>();
   private readonly cleanupErrors: unknown[] = [];
+  private readonly memoryPendingAcks = new Map<
+    string,
+    { permit: RealtimeStartPermit; ackJson: string }
+  >();
 
   private journalId?: string;
 
@@ -1311,6 +1315,9 @@ export class RealtimeJournal {
               ...keyValues(owned.request)
             );
           }
+          if (index === 0) {
+            this.memoryPendingAcks.delete(JSON.stringify(keyValues(owned.request)));
+          }
           return retained;
         })
         .immediate()
@@ -1329,6 +1336,10 @@ export class RealtimeJournal {
   retainPendingAck(permit: RealtimeStartPermit, ackJson: string): void {
     const owned = this.permits.get(permit);
     if (!owned) throw new RealtimeJournalError('permit');
+    const memKey = JSON.stringify(keyValues(owned.request));
+    if (this.memoryPendingAcks.size < 32 || this.memoryPendingAcks.has(memKey)) {
+      this.memoryPendingAcks.set(memKey, { permit, ackJson });
+    }
     this.withDatabase((db) =>
       db
         .transaction(() => {
@@ -1344,10 +1355,21 @@ export class RealtimeJournal {
         })
         .immediate()
     );
+    this.memoryPendingAcks.delete(memKey);
   }
 
   readPendingAck(input: RealtimeJournalRequest): string | null {
     const request = copyRequest(input);
+    const memKey = JSON.stringify(keyValues(request));
+    const inMemory = this.memoryPendingAcks.get(memKey);
+    if (inMemory) {
+      try {
+        this.retainPendingAck(inMemory.permit, inMemory.ackJson);
+      } catch {
+        undefined;
+      }
+      return inMemory.ackJson;
+    }
     return this.withDatabase((db) => {
       this.matching(db, request);
       const hasTable = db
@@ -1363,31 +1385,35 @@ export class RealtimeJournal {
 
   retainResponseForPendingAck(input: RealtimeJournalRequest, frameBytes: Uint8Array): Uint8Array {
     const request = copyRequest(input);
+    const memKey = JSON.stringify(keyValues(request));
     const frame = Uint8Array.from(z.instanceof(Uint8Array).parse(frameBytes));
-    return this.withDatabase((db) =>
+    const saved = this.withDatabase((db) =>
       db
         .transaction(() => {
           const row = this.matching(db, request);
           if (row.state === 'received') throw new RealtimeJournalError('permit');
           const existing = this.response(db, request, 0);
-          if (existing) {
-            if (!sameBytes(existing, frame)) throw new RealtimeJournalError('response_conflict');
-            db.prepare(`DELETE FROM realtime_pending_acks WHERE ${whereKey}`).run(
-              ...keyValues(request)
-            );
-            return existing;
-          }
           const hasTable = db
             .prepare(
               "SELECT 1 FROM sqlite_master WHERE type='table' AND name='realtime_pending_acks'"
             )
             .get();
+          if (existing) {
+            if (!sameBytes(existing, frame)) throw new RealtimeJournalError('response_conflict');
+            if (hasTable) {
+              db.prepare(`DELETE FROM realtime_pending_acks WHERE ${whereKey}`).run(
+                ...keyValues(request)
+              );
+            }
+            return existing;
+          }
           const pending = hasTable
             ? db
                 .prepare(`SELECT ack_json FROM realtime_pending_acks WHERE ${whereKey}`)
                 .get(...keyValues(request))
             : undefined;
-          if (!pending) throw new RealtimeJournalError('permit');
+          if (!pending && !this.memoryPendingAcks.has(memKey))
+            throw new RealtimeJournalError('permit');
           db.prepare(`INSERT INTO realtime_responses
           (genesis, workspace_id, target_machine_id, request_id, position, frame, digest)
           VALUES (?, ?, ?, ?, ?, ?, ?)`).run(
@@ -1396,9 +1422,11 @@ export class RealtimeJournal {
             Buffer.from(frame),
             digest(frame)
           );
-          db.prepare(`DELETE FROM realtime_pending_acks WHERE ${whereKey}`).run(
-            ...keyValues(request)
-          );
+          if (hasTable) {
+            db.prepare(`DELETE FROM realtime_pending_acks WHERE ${whereKey}`).run(
+              ...keyValues(request)
+            );
+          }
           const retained = this.response(db, request, 0);
           if (retained === null || !sameBytes(retained, frame))
             throw new Error('Realtime response was not retained');
@@ -1406,6 +1434,8 @@ export class RealtimeJournal {
         })
         .immediate()
     );
+    this.memoryPendingAcks.delete(memKey);
+    return saved;
   }
 
   /** Match the full original request before reading an owned response copy.

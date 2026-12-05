@@ -1992,6 +1992,7 @@ async function openWorkspaceOwned(
               .pendingPinUpgradeStops()
               .pipe(Effect.mapError(() => new Error('e2ee_upgrade_required')));
             yield* verifyStopsAgainstView(preCommitWorkspaceStops, preCommitPinStops, formalView);
+            const startCommitLength = (yield* runtime.verifiedViewForMaintenance()).length;
             if (catchupPageCount > 0) {
               let committed = 0;
               for (const row of catchupDb
@@ -1999,12 +2000,18 @@ async function openWorkspaceOwned(
                 .iterate() as Iterable<{ page_json: string }>) {
                 committed += 1;
                 const page = JSON.parse(row.page_json) as E2eeWorkspaceHistoryPage;
-                yield* runtime
-                  .ingest(page, 'cloud', {
+                const step = yield* Effect.result(
+                  runtime.ingest(page, 'cloud', {
                     deferVerifiedCheck: committed < catchupPageCount,
                     atomicPinHaltCheck: committed === catchupPageCount,
                   })
-                  .pipe(Effect.mapError(() => new Error('e2ee_upgrade_required')));
+                );
+                if (Result.isFailure(step)) {
+                  yield* runtime
+                    .rollbackUncommittedRecords(startCommitLength)
+                    .pipe(Effect.ignoreCause);
+                  return yield* Effect.fail(new Error('e2ee_upgrade_required'));
+                }
               }
             } else if (preCommitPinStops.length > 0) {
               yield* runtime
@@ -2477,10 +2484,30 @@ async function openWorkspaceOwned(
   const nativeWriter = `machine:${opened.signingPublicKey}`;
   let nativeEngine: { handle: NativeEncryptedWorkspace; dataDir: string } | undefined;
   let nativeAttachHalted = false;
-  onNativeUpgradeHalt = () => {
-    nativeAttachHalted = true;
-    void nativeEngine?.handle.haltSealing().catch(() => undefined);
+  let nativeHaltRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearNativeHaltRetry = () => {
+    if (nativeHaltRetryTimer !== undefined) {
+      clearTimeout(nativeHaltRetryTimer);
+      nativeHaltRetryTimer = undefined;
+    }
   };
+  const enforceNativeHalt = () => {
+    nativeAttachHalted = true;
+    clearNativeHaltRetry();
+    const attachedHandle = nativeEngine?.handle;
+    if (!attachedHandle || closed) return;
+    void attachedHandle.haltSealing().catch((cause) => {
+      getLogger('e2ee').warn('[e2ee] native engine haltSealing failed; retrying', { cause });
+      if (!closed && nativeEngine?.handle === attachedHandle) {
+        nativeHaltRetryTimer = setTimeout(() => {
+          nativeHaltRetryTimer = undefined;
+          if (!closed && opened.runtime.hasExternalUpgradeHalt()) enforceNativeHalt();
+        }, 1_000);
+        nativeHaltRetryTimer.unref?.();
+      }
+    });
+  };
+  onNativeUpgradeHalt = enforceNativeHalt;
   /**
    * Native engine mode (specs/native-engine-cloud-e2ee.md, phase 1): the engine
    * seals and opens this workspace's rooms with keys this verified runtime installs.
@@ -2546,6 +2573,7 @@ async function openWorkspaceOwned(
       onOpenPending: () => contentCatchUp.pending(),
       ...(options.machineId ? { machineId: options.machineId } : {}),
       webSocket: isNativeLoroStreamsWebSocketEnabled(process.env.LODY_LORO_STREAMS_WS_ENABLED),
+      isHalted: () => nativeAttachHalted || opened.runtime.hasExternalUpgradeHalt(),
     });
     if (closed) {
       attached.close();
@@ -2663,6 +2691,7 @@ async function openWorkspaceOwned(
     clearLedgerRetry();
     clearRefreshRetry();
     clearAuthorityCheck();
+    clearNativeHaltRetry();
     contentCatchUp.close();
     removalRecorded = (async (): Promise<boolean> => {
       if (!memberRemoved && !deviceRevoked) return false;
@@ -3030,6 +3059,7 @@ async function openWorkspaceOwned(
     clearLedgerRetry();
     clearRefreshRetry();
     clearAuthorityCheck();
+    clearNativeHaltRetry();
     contentCatchUp.close();
     nativeEngine?.handle.close();
     return (closeReceipt ??= (async () => {
