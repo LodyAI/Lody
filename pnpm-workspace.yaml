@@ -78,11 +78,12 @@ minimumReleaseAge: 10080
 
 minimumReleaseAgeExclude:
   # Explicit GA delivery: only the selected ACP release bypasses the seven-day window.
-  - '@sorbetai/acp@0.1.0-alpha.34'
-  - '@sorbetai/acp-darwin-arm64@0.1.0-alpha.34'
-  - '@sorbetai/acp-darwin-x64@0.1.0-alpha.34'
-  - '@sorbetai/acp-linux-arm64@0.1.0-alpha.34'
-  - '@sorbetai/acp-linux-x64@0.1.0-alpha.34'
+  - '@sorbetai/acp@0.1.0-alpha.41'
+  - '@sorbetai/acp-darwin-arm64@0.1.0-alpha.41'
+  - '@sorbetai/acp-darwin-x64@0.1.0-alpha.41'
+  - '@sorbetai/acp-linux-arm64@0.1.0-alpha.41'
+  - '@sorbetai/acp-linux-x64@0.1.0-alpha.41'
+  - '@agentclientprotocol/sdk@2.12.1'
   # Sorbet control follows the explicitly approved alpha channel with its same-release runtime packages.
   - '@sorbetai/control'
   - '@sorbetai/artifacts'
@@ -90,6 +91,7 @@ minimumReleaseAgeExclude:
   - '@sorbetai/plugins'
   - '@sorbetai/runtime'
   - '@sorbetai/schema'
+  - '@sorbetai/providers'
   - 'effect@4.1.0'
   - 'acorn@8.19.0'
   - 'openai@7.59.0'
