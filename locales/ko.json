@@ -894,7 +894,7 @@
   "agents.authentication.failed": "인증에 실패했습니다",
   "agents.authentication.authorizationCode": "인증 코드",
   "agents.authentication.remoteSorbetHelp": "이 Lody Agent는 원격 머신에서 실행됩니다. 제공되는 경우 기기 로그인이나 코드 또는 반환 URL을 Lody에 복사할 수 있는 방법을 선택하세요. localhost 콜백은 이 기기가 아닌 원격 머신을 가리키므로 로컬 브라우저에서 완료되지 않습니다. Radius는 기기 로그인 또는 원격 머신에서의 콜백을 지원합니다.",
-  "agents.authentication.remoteSorbetCodeHelp": "로그인 페이지에서 제공했거나 에이전트가 요청한 코드 또는 반환 URL을 붙여넣으세요.",
+  "agents.authentication.authorizationResultHelp": "로그인 페이지에서 제공했거나 에이전트가 요청한 코드 또는 반환 URL을 붙여넣으세요.",
   "agents.authentication.authorizationCodeHelp": "브라우저가 자동으로 돌아오지 않고 코드를 표시하는 경우에만 필요합니다.",
   "agents.authentication.authorizationCodePlaceholder": "브라우저에서 받은 코드를 붙여넣으세요",
   "agents.authentication.additionalInformation": "추가 정보",

@@ -894,7 +894,7 @@
   "agents.authentication.failed": "認証に失敗しました",
   "agents.authentication.authorizationCode": "認可コード",
   "agents.authentication.remoteSorbetHelp": "この Lody Agent はリモートマシン上で動作します。選択肢がある場合は、デバイスサインイン、またはコードやリターン URL を Lody にコピーできる方法を選択してください。localhost コールバックはこのデバイスではなくリモートマシンを指すため、ローカルブラウザーでは完了しません。Radius はデバイスサインインまたはリモートマシン上のコールバックをサポートしています。",
-  "agents.authentication.remoteSorbetCodeHelp": "サインインページで表示された、またはエージェントから要求されたコードやリターン URL を貼り付けてください。",
+  "agents.authentication.authorizationResultHelp": "サインインページで表示された、またはエージェントから要求されたコードやリターン URL を貼り付けてください。",
   "agents.authentication.authorizationCodeHelp": "ブラウザーが自動的に戻らずコードが表示された場合のみ必要です。",
   "agents.authentication.authorizationCodePlaceholder": "ブラウザーのコードを貼り付け",
   "agents.authentication.additionalInformation": "追加情報",

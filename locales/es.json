@@ -894,7 +894,7 @@
   "agents.authentication.failed": "Error de autenticación",
   "agents.authentication.authorizationCode": "Código de autorización",
   "agents.authentication.remoteSorbetHelp": "Este Lody Agent se ejecuta en una máquina remota. Si está disponible, elige el inicio de sesión por dispositivo o un método que te permita copiar un código o una URL de retorno en Lody. Un callback a localhost apunta a la máquina remota, no a este dispositivo; no se completará en tu navegador local. Radius admite el inicio de sesión por dispositivo o un callback en la máquina remota.",
-  "agents.authentication.remoteSorbetCodeHelp": "Pega el código o la URL de retorno proporcionados por la página de inicio de sesión o solicitados por el agente.",
+  "agents.authentication.authorizationResultHelp": "Pega el código o la URL de retorno proporcionados por la página de inicio de sesión o solicitados por el agente.",
   "agents.authentication.authorizationCodeHelp": "Solo es necesario si el navegador muestra un código en lugar de regresar automáticamente.",
   "agents.authentication.authorizationCodePlaceholder": "Pega el código del navegador",
   "agents.authentication.additionalInformation": "Información adicional",

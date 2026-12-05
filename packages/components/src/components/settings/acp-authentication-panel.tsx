@@ -1114,7 +1114,9 @@ export function AcpAuthenticationPanel({
           onAuthorizationCodeChange={setAuthorizationCode}
           onSubmitAuthorizationCode={() => void handleSubmitAuthorizationCode()}
           authorizationConsentPending={submittingInteraction}
-          remoteSorbet={remoteSorbet}
+          manualAuthorizationResult={
+            remoteSorbet || (cliType === 'builtin' && agentType === 'antigravity')
+          }
         />
       ) : null}
       {phase === 'running' && interaction ? (
@@ -1281,7 +1283,7 @@ export function AcpAuthenticationAuthorizationView({
   onAuthorizationCodeChange,
   onSubmitAuthorizationCode,
   authorizationConsentPending = false,
-  remoteSorbet = false,
+  manualAuthorizationResult = false,
 }: {
   provider: string;
   authorization: AcpAuthorizationDetails;
@@ -1296,7 +1298,7 @@ export function AcpAuthenticationAuthorizationView({
   onAuthorizationCodeChange: (value: string) => void;
   onSubmitAuthorizationCode: () => void;
   authorizationConsentPending?: boolean;
-  remoteSorbet?: boolean;
+  manualAuthorizationResult?: boolean;
 }) {
   const { t } = useTranslation();
   const authorizationCodeInputId = useId();
@@ -1378,7 +1380,7 @@ export function AcpAuthenticationAuthorizationView({
       {authorization.acceptsAuthorizationCode ? (
         <div {...stylex.props(styles.stack)}>
           <UiField.Label htmlFor={authorizationCodeInputId}>
-            {remoteSorbet
+            {manualAuthorizationResult
               ? t('agents.authentication.authorizationResult', 'Authorization result')
               : t('agents.authentication.authorizationCode', 'Authorization code')}
           </UiField.Label>
@@ -1391,7 +1393,7 @@ export function AcpAuthenticationAuthorizationView({
                 autoComplete="one-time-code"
                 spellCheck={false}
                 placeholder={
-                  remoteSorbet
+                  manualAuthorizationResult
                     ? t(
                         'agents.authentication.authorizationResultPlaceholder',
                         'Paste the code or final redirect URL'
@@ -1432,9 +1434,9 @@ export function AcpAuthenticationAuthorizationView({
             </Button>
           </div>
           <p {...stylex.props(styles.hint)}>
-            {remoteSorbet
+            {manualAuthorizationResult
               ? t(
-                  'agents.authentication.remoteSorbetCodeHelp',
+                  'agents.authentication.authorizationResultHelp',
                   'Paste the code or return URL provided by the sign-in page or requested by the agent.'
                 )
               : t(

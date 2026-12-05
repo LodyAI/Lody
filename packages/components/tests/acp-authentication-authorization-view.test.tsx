@@ -8,10 +8,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   getMachineRoomId,
   type AgentConfigId,
+  type ClientToServer,
+  type MachineAcpAuthenticationProgressMessage,
   type MachineAcpAuthenticateResponse,
   type MachineId,
+  type WorkspaceId,
 } from '@lody/shared';
 import { machineMetaCacheAtom } from '../src/atoms/doc-meta';
+import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
+import { currentWorkspaceIdAtom } from '../src/atoms/workspace-context';
 import * as authenticationHook from '../src/hooks/use-machine-acp-authentication';
 import * as machineFlock from '../src/hooks/use-machine-flock-rows';
 
@@ -72,6 +77,111 @@ describe('AcpAuthenticationAuthorizationView', () => {
     } finally {
       Reflect.deleteProperty(window, '__LODY_ELECTRON__');
     }
+  });
+
+  it('submits the final browser URL to the remote Antigravity sign-in and shows success', async () => {
+    vi.spyOn(window, 'open').mockReturnValue(null);
+    const store = createStore();
+    const machineId = 'remote' as MachineId;
+    const workspaceId = 'workspace' as WorkspaceId;
+    const configId = 'provider-agy' as AgentConfigId;
+    const redirect = 'https://antigravity.google/oauth-callback?code=synthetic';
+    store.set(machineMetaCacheAtom, {
+      [getMachineRoomId(machineId)]: {
+        id: machineId,
+        protocolCapabilities: { acpAuthenticationInteractions: 2 },
+      } as never,
+    });
+    let onProgress: ((progress: MachineAcpAuthenticationProgressMessage) => void) | undefined;
+    const waiters = new Map<string, (value: MachineAcpAuthenticateResponse) => void>();
+    let startRequestId: string | undefined;
+    const requestBase = { machineId, agentType: 'antigravity' };
+    const respond = (
+      requestId: string,
+      disposition: MachineAcpAuthenticateResponse['disposition']
+    ) =>
+      waiters.get(requestId)?.({
+        type: 'machine/acp-authenticate_response',
+        ...requestBase,
+        requestId,
+        success: true,
+        disposition,
+      });
+    const runtime = {
+      workspaceId,
+      subscribeMachineAcpAuthenticationProgress: (
+        _machine: MachineId,
+        _requestId: string,
+        listener: typeof onProgress
+      ) => {
+        onProgress = listener;
+        return () => {
+          onProgress = undefined;
+        };
+      },
+      waitForMachineAcpAuthenticateResponse: (_machine: MachineId, requestId: string) =>
+        new Promise<MachineAcpAuthenticateResponse>((resolve) => waiters.set(requestId, resolve)),
+      sendControl: (message: ClientToServer) => {
+        expect(message).toMatchObject({ type: 'machine/acp-authenticate', machineId, workspaceId });
+        if (message.type !== 'machine/acp-authenticate') return;
+        if (message.action === 'start') {
+          expect(message.configId).toBe(configId);
+          startRequestId = message.requestId;
+          queueMicrotask(() =>
+            onProgress?.({
+              type: 'machine/acp-authentication-progress',
+              ...requestBase,
+              requestId: message.requestId,
+              status: 'authorization',
+              authorizationUrl: 'https://accounts.google.com/o/oauth2/auth?state=synthetic',
+              acceptsAuthorizationCode: true,
+            })
+          );
+        } else if (message.action === 'submit-code') {
+          expect(message.authorizationCode).toBe(redirect);
+          expect(message.authenticationRequestId).toBe(startRequestId);
+          respond(message.requestId, 'input-accepted');
+          respond(message.authenticationRequestId, 'authenticated');
+        }
+      },
+    } as unknown as WorkspaceRuntime;
+    store.set(currentWorkspaceIdAtom, workspaceId);
+    store.set(runtimeAtom, runtime);
+    vi.spyOn(machineFlock, 'resyncMachineFlockRows').mockResolvedValue(undefined as never);
+    await act(async () => {
+      root.render(
+        <Provider store={store}>
+          <AcpAuthenticationPanel
+            machineId={machineId}
+            configId={configId}
+            cliType="builtin"
+            agentType="antigravity"
+          />
+        </Provider>
+      );
+    });
+    const signIn = Array.from(container.querySelectorAll('button')).find((button) =>
+      button.textContent?.includes('Sign in with')
+    );
+    expect(signIn?.disabled).toBe(false);
+    await act(async () => signIn?.click());
+    const input = container.querySelector('input');
+    expect(input?.placeholder).toBe('Paste the code or final redirect URL');
+    expect(container.textContent).not.toContain('Only needed if');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(
+        input,
+        redirect
+      );
+      input?.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const submit = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === 'Continue'
+    );
+    expect(submit?.disabled).toBe(false);
+    await act(async () => submit?.click());
+    expect(container.textContent).toContain('sign-in completed');
+    expect(container.querySelector('input')).toBeNull();
   });
 
   it('ignores an old authenticated result after machine and config change', async () => {
@@ -532,7 +642,7 @@ describe('AcpAuthenticationAuthorizationView', () => {
           onCopyUserCode={vi.fn()}
           onAuthorizationCodeChange={vi.fn()}
           onSubmitAuthorizationCode={vi.fn()}
-          remoteSorbet
+          manualAuthorizationResult
         />
       );
     });
