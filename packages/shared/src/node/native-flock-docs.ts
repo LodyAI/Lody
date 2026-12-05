@@ -1,6 +1,12 @@
 import type { RepoClient } from '@loro-dev/loro-repo-client';
 import type { ExternalFlockDocFeed, ExternalFlockDocsAdapter } from 'loro-repo';
-import { observeFlockRegisters } from './native-repo';
+import {
+  nativeLocalImportOptions,
+  nativeRoomEncryption,
+  observeFlockRegisters,
+  syncNativeColdRooms,
+  withNativeWriter,
+} from './native-repo';
 import { registersToBundle, type FlockExportBundle } from '../native-flock-bundle';
 
 /** Type-only loro-repo use keeps its WASM out of the Electron main bundle. */
@@ -14,11 +20,13 @@ export async function commitFlockPayloads(
   payloads: readonly Uint8Array[]
 ) {
   const room = { kind: 'flock' as const, id: flockDocId };
+  const local = nativeLocalImportOptions(client, namespace);
   for (const payload of payloads)
-    await client.importRoomState(
-      namespace,
-      room,
-      payload[0] === 0x7b ? { updates: [payload] } : { snapshot: payload }
+    await withNativeWriter(client, namespace, () =>
+      client.importRoomState(namespace, room, {
+        ...(payload[0] === 0x7b ? { updates: [payload] } : { snapshot: payload }),
+        ...local,
+      })
     );
 }
 
@@ -30,7 +38,8 @@ export async function observeNativeFlockDoc(
   listener: Parameters<typeof observeFlockRegisters>[3]
 ) {
   const room = { kind: 'flock' as const, id: flockDocId };
-  await client.createRoom(namespace, room, 'plaintext');
+  await client.createRoom(namespace, room, nativeRoomEncryption(client, namespace));
+  await syncNativeColdRooms(client, namespace, [room], { once: true });
   return observeFlockRegisters(client, namespace, room, listener);
 }
 

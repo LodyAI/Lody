@@ -399,7 +399,7 @@ import type { NativeWorkspaceMeta } from '@lody/shared/node/native-workspace-met
 import {
   openNativeSessionReader,
   openNativeWorkspaceMeta,
-  usesNativeWorkspaceMeta,
+  usesNativeWorkspaceMetaFor,
   writeBackNativeWorkspaceMeta,
 } from './native-workspace-meta';
 import { systemBackupExcluder, type BackupExcluder } from '@lody/shared/node/backup-exclusion';
@@ -469,6 +469,7 @@ export interface LoroDocumentManagerOptions {
     | 'authorizeSessionTarget'
     | 'requestFeature'
     | 'resolveVerifiedExecutionOriginal'
+    | 'attachNativeEngine'
   >;
   streamsTokens?: CloudStreamsTokenPort | null;
   cloudBilling?: CloudBillingPort | null;
@@ -1295,6 +1296,7 @@ export class LoroDocumentManager {
         | 'authorizeSessionTarget'
         | 'requestFeature'
         | 'resolveVerifiedExecutionOriginal'
+        | 'attachNativeEngine'
       >;
       streamsTokens?: CloudStreamsTokenPort | null;
       cloudBilling?: CloudBillingPort | null;
@@ -1349,12 +1351,17 @@ export class LoroDocumentManager {
     let nativeMeta: NativeWorkspaceMeta | null = null;
     try {
       const createRepoStartMs = Date.now();
-      const native = usesNativeWorkspaceMeta(!!options.encryptedWorkspace)
+      const native = (await usesNativeWorkspaceMetaFor(
+        workspaceId,
+        !!options.encryptedWorkspace,
+        logger
+      ))
         ? await openNativeWorkspaceMeta(
             workspaceId,
             cliSqliteRepoStore.storageAdapter,
             cliSqliteRepoStore.dbPath,
-            logger
+            logger,
+            options.encryptedWorkspace
           )
         : undefined;
       nativeMeta = native?.meta ?? null;

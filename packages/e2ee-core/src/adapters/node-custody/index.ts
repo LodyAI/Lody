@@ -8,6 +8,7 @@ import { Data, Effect, Layer, Result } from 'effect';
 import { Bytes, ContentError } from '../../protocol/index';
 import { deriveDeviceKeySet, type DeviceKeyBundle } from '../../internal/crypto/device-keys';
 import { openDeviceKeySigner, type DeviceKeySigner } from '../../internal/crypto/device-signer';
+import { wasmP384Key } from '../../internal/crypto/pq-signature-wasm';
 import {
   deriveXWingPublicKey,
   openXWingHpkeBase,
@@ -858,6 +859,7 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
       opened.body.fill(0);
     }
   };
+
   return Object.freeze({
     protection,
     /** Explicit first preparation only. Publish encrypted original before returning;
@@ -970,6 +972,45 @@ export const makeNodeE2eeCustody = Effect.fnUntraced(function* (input: {
             return await open(seed);
           } finally {
             seed.fill(0);
+            opened.body.fill(0);
+          }
+        })
+      ),
+    /**
+     * Hands this retained device's derived P-384 device signing key (`content-v1`,
+     * never the signature seed or ML-DSA-65 key) and 32-byte `deviceId` to the local
+     * native engine keyring (`keyringSetDeviceSigner`) and wipes the PKCS#8 bytes
+     * after `install` settles. Purpose-limited like {@link withTransportSeed}.
+     */
+    withEngineDeviceKey: <A>(
+      inputGenesis: Bytes.GenesisHash,
+      key: Bytes.SigningPublicKey,
+      install: (device: {
+        readonly deviceId: Uint8Array;
+        readonly signingKey: Uint8Array;
+      }) => Promise<A>,
+      kind: 'personal' | 'machine' = 'personal'
+    ) =>
+      native(() =>
+        track(async () => {
+          if (!validKind(kind)) throw fail('invalid-input');
+          const genesis = ownGenesis(inputGenesis);
+          const opened = unseal(await readOwned(pathFor(genesis, kind), 32768));
+          let signingKey: Uint8Array | undefined;
+          try {
+            const { deviceId, keySet } = checkDevice(genesis, kind, opened);
+            if (!equal(keySet.bundle.transportPublicKey, key.toBytes()))
+              throw fail('invalid-input');
+            const derived = wasmP384Key(opened.body.subarray(80), 'device');
+            if (derived === undefined) throw fail('wasm-unavailable');
+            if (derived === null) throw fail('corrupt');
+            signingKey = derived.pkcs8;
+            return await install({
+              deviceId: new Uint8Array(deviceId),
+              signingKey,
+            });
+          } finally {
+            signingKey?.fill(0);
             opened.body.fill(0);
           }
         })
